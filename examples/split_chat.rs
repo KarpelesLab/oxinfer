@@ -1,0 +1,146 @@
+//! A chat through the engine, measured: for a model on one machine and the same one split
+//! across two ([`oxinfer::split`], docs/cluster.md), to compare their speed and their replies.
+//!
+//! ```text
+//! # on the other machine
+//! oxinfer split-worker MODEL --listen 10.100.80.2:8092 --key K
+//! # here: the split model, then the whole one
+//! cargo run --release --example split_chat -- MODEL --save split split=10.100.80.2:8092 split_key=K
+//! cargo run --release --example split_chat -- MODEL --save whole
+//! cmp split.turn1 whole.turn1
+//! ```
+//! Options: `--prompt TEXT`, `--follow TEXT` (a second user turn, sent with the first reply as
+//! a client returns it), `--think`, `--tools` (the built-in tools; a call is run and its result
+//! sent back), `--max-tokens N` (default 128), `--wait` (for a split model: until this side's
+//! weights are in memory, before the first turn), `--save PREFIX` (each turn's tokens and the
+//! log probabilities of their five most likely tokens, as `PREFIX.turnN`: equal files are equal
+//! replies, to the bit), and `key=value` engine options (`device=cpu`, `split=ADDR:PORT`,
+//! `stream=on`, ...). Decoding is greedy.
+
+use anyhow::{Context, Result};
+use oxinfer::engine::{Delta, Engine, EngineOptions, Flow, Message};
+use std::time::Instant;
+
+/// This process's resident memory in GB (Linux; 0 elsewhere).
+fn rss_gb() -> f64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            let l = s.lines().find(|l| l.starts_with("VmRSS:"))?;
+            l.split_whitespace().nth(1)?.parse::<f64>().ok()
+        })
+        .map_or(0.0, |kb| kb / 1048576.0)
+}
+
+fn main() -> Result<()> {
+    let usage = "usage: split_chat MODEL [--prompt TEXT] [--follow TEXT] [--think] [--tools] [--max-tokens N] [--wait] [--save PREFIX] [key=value ...]";
+    let mut args = std::env::args().skip(1);
+    let model = args.next().context(usage)?;
+    let mut prompt = "Why is the sky blue? Answer in three sentences.".to_string();
+    let (mut follow, mut save) = (None::<String>, None::<String>);
+    let (mut think, mut tools, mut wait, mut max_tokens) = (false, false, false, 128usize);
+    let mut opts = EngineOptions::default();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--prompt" => prompt = args.next().context(usage)?,
+            "--follow" => follow = Some(args.next().context(usage)?),
+            "--save" => save = Some(args.next().context(usage)?),
+            "--think" => think = true,
+            "--tools" => tools = true,
+            "--wait" => wait = true,
+            "--max-tokens" => max_tokens = args.next().context(usage)?.parse()?,
+            kv => {
+                let (k, v) = kv.split_once('=').with_context(|| format!("unknown argument {kv}\n{usage}"))?;
+                opts.set(k, v)?;
+            }
+        }
+    }
+    let t = Instant::now();
+    let mut e = Engine::load(&model, &opts)?;
+    let i = e.info().clone();
+    println!(
+        "load: {:.1} s; {} ({}, {:?}) on {} with {} threads; RSS {:.1} GB",
+        t.elapsed().as_secs_f64(),
+        i.model_type,
+        i.format,
+        i.quant,
+        i.device,
+        i.threads,
+        rss_gb()
+    );
+    if wait {
+        while !e.split_ready() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        println!("weights in memory after {:.1} s; RSS {:.1} GB", t.elapsed().as_secs_f64(), rss_gb());
+    }
+    let c = e.config_mut();
+    c.max_tokens = max_tokens;
+    c.think = think;
+    c.logprobs = Some(5);
+    if tools {
+        c.tools = oxinfer::tools::builtin_specs();
+    }
+    let mut convo = vec![Message::user(prompt)];
+    let mut n = 0;
+    let mut turn = |e: &mut Engine, convo: &[Message]| -> Result<oxinfer::engine::Reply> {
+        n += 1;
+        let t = Instant::now();
+        let mut first = None;
+        let r = e.chat(convo, &mut |_: &Delta| {
+            first.get_or_insert_with(|| t.elapsed().as_secs_f64());
+            Flow::Continue
+        })?;
+        let (wall, s) = (t.elapsed().as_secs_f64(), &r.stats);
+        println!(
+            "turn {n}: {} prompt tokens ({} cached), prefill {:.2} s = {:.2} tok/s, first token after {:.2} s, {} reply tokens in {:.2} s = {:.2} tok/s, wall {:.2} s, {:?}; RSS {:.1} GB",
+            s.prompt_tokens + s.cached_tokens,
+            s.cached_tokens,
+            s.prefill_secs,
+            s.prefill_tok_s(),
+            first.unwrap_or(wall),
+            s.generated_tokens,
+            s.decode_secs,
+            s.decode_tok_s(),
+            wall,
+            r.finish,
+            rss_gb()
+        );
+        if !r.thinking.is_empty() {
+            println!("thinking: {}", r.thinking.trim());
+        }
+        println!("reply: {}", r.text.trim());
+        for call in &r.tool_calls {
+            println!("call: {}({})", call.name, serde_json::Value::Object(call.arguments.clone()));
+        }
+        if let Some(p) = &save {
+            let mut out = String::new();
+            for (tok, lp) in r.tokens.iter().zip(&r.logprobs) {
+                out.push_str(&format!("{tok} {:08x}", lp.logprob.to_bits()));
+                for (t, l) in &lp.top {
+                    out.push_str(&format!(" {t}:{:08x}", l.to_bits()));
+                }
+                out.push('\n');
+            }
+            std::fs::write(format!("{p}.turn{n}"), out)?;
+        }
+        Ok(r)
+    };
+    let mut r = turn(&mut e, &convo)?;
+    // A tool call: its result goes back, and the model answers.
+    if !r.tool_calls.is_empty() {
+        convo.push(Message::assistant(r.text.clone()).with_tool_calls(r.tool_calls.clone()));
+        for call in &r.tool_calls {
+            let out = oxinfer::tools::run_builtin(call);
+            println!("result: {out}");
+            convo.push(Message::tool(call.name.clone(), out));
+        }
+        r = turn(&mut e, &convo)?;
+    }
+    if let Some(f) = follow {
+        convo.push(Message::assistant(r.text.clone()));
+        convo.push(Message::user(f));
+        turn(&mut e, &convo)?;
+    }
+    Ok(())
+}

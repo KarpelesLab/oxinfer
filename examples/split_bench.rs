@@ -1,5 +1,5 @@
-//! A Qwen-path model on one machine or split across two ([`oxinfer::split`], docs/cluster.md):
-//! prompt and decode speed, and the logits to compare between the two.
+//! A Qwen-path or GLM-5.3 model on one machine or split across two ([`oxinfer::split`],
+//! docs/cluster.md): prompt and decode speed, and the logits to compare between the two.
 //!
 //! ```text
 //! # on the other machine
@@ -13,10 +13,13 @@
 //! its own size), `--sessions B` (then also `M` steps of `B` sessions at once, default 4; 0:
 //! none), `--device D`, `--quant Q`. The prompt is pseudo-random tokens: the timings and the
 //! comparison need no text. `--dump FILE` writes the logits after the prompt and after each
-//! step as raw `f32`.
+//! step as raw `f32`. A whole GLM-5.3 checkpoint too big for this machine's memory streams from
+//! disk, as the engine has it.
 
 use oxinfer::config::QwenConfig;
 use oxinfer::engine::EngineOptions;
+use oxinfer::generate::TextLm;
+use oxinfer::glm5::{Glm5Config, Glm5Model};
 use oxinfer::qwen::QwenModel;
 use oxinfer::safetensors::ModelFiles;
 use oxinfer::sampler::argmax;
@@ -33,23 +36,37 @@ fn ids(n: usize, seed: u64, vocab: usize) -> Vec<u32> {
         .collect()
 }
 
+struct Bench {
+    n_prompt: usize,
+    n_decode: usize,
+    chunk: usize,
+    n_sess: usize,
+    dump: Option<String>,
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let usage = "usage: split_bench MODEL [--split ADDR --key KEY] [--prompt N] [--decode M] [--chunk C] [--sessions B] [--dump FILE]";
     let spec = args.next().expect(usage);
-    let (mut split, mut key, mut dump) = (None, std::env::var("OXINFER_SPLIT_KEY").unwrap_or_default(), None);
-    let (mut n_prompt, mut n_decode, mut chunk, mut n_sess) = (4096usize, 64usize, 1024usize, 4usize);
+    let (mut split, mut key) = (None, std::env::var("OXINFER_SPLIT_KEY").unwrap_or_default());
+    let mut b = Bench {
+        n_prompt: 4096,
+        n_decode: 64,
+        chunk: 1024,
+        n_sess: 4,
+        dump: None,
+    };
     let mut eo = EngineOptions::default();
     while let Some(a) = args.next() {
         let mut val = || args.next().expect(usage);
         match a.as_str() {
             "--split" => split = Some(val()),
             "--key" => key = val(),
-            "--dump" => dump = Some(val()),
-            "--prompt" => n_prompt = val().parse()?,
-            "--decode" => n_decode = val().parse()?,
-            "--chunk" => chunk = val().parse()?,
-            "--sessions" => n_sess = val().parse()?,
+            "--dump" => b.dump = Some(val()),
+            "--prompt" => b.n_prompt = val().parse()?,
+            "--decode" => b.n_decode = val().parse()?,
+            "--chunk" => b.chunk = val().parse()?,
+            "--sessions" => b.n_sess = val().parse()?,
             "--device" => eo.set("device", &val())?,
             "--quant" => eo.set("quant", &val())?,
             other => anyhow::bail!("unknown option {other}\n{usage}"),
@@ -59,23 +76,57 @@ fn main() -> anyhow::Result<()> {
     oxinfer::gpu::ensure(eo.device)?;
     let t0 = Instant::now();
     let files = ModelFiles::open(&dir, false)?;
-    let model = match &split {
-        Some(addr) => oxinfer::split::load_front(&dir, &files, eo.quant, addr, &key)?,
-        None => QwenModel::load(QwenConfig::load(&dir)?, &files, eo.quant)?,
+    let loaded = |layers: usize, h: usize| {
+        eprintln!(
+            "[{layers} layers here{}, hidden {h}, loaded in {:.1}s]",
+            split.as_ref().map(|a| format!(" (the rest on {a})")).unwrap_or_default(),
+            t0.elapsed().as_secs_f64()
+        );
     };
-    let (h, vocab) = (model.cfg.hidden_size, model.cfg.vocab_size);
-    eprintln!(
-        "[{} layers here{}, hidden {h}, loaded in {:.1}s]",
-        model.cfg.num_hidden_layers,
-        split.as_ref().map(|a| format!(" (the rest on {a})")).unwrap_or_default(),
-        t0.elapsed().as_secs_f64()
-    );
-    let chunk = model.prefill_chunk(chunk);
+    if oxinfer::glm5::is_model_type(&oxinfer::config::model_type(&dir)?) {
+        let mut model = match &split {
+            Some(addr) => oxinfer::split::load_front_glm5(&dir, &files, eo.quant, addr, &key)?,
+            None => Glm5Model::load(Glm5Config::load(&dir)?, &files, eo.quant)?,
+        };
+        // A whole checkpoint larger than memory: streamed, with the engine's budget.
+        let streamer = match &split {
+            None if oxinfer::glm5::too_big(files.total_bytes()) => {
+                Some(oxinfer::stream::attach_glm5(&mut model, &files, oxinfer::glm5::default_stream())?)
+            }
+            _ => None,
+        };
+        loaded(model.layer_range().len(), model.cfg.hidden_size);
+        // (A split model reads its half behind the load: the timings are of weights in memory.)
+        while !model.warmed() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let vocab = model.cfg.vocab_size;
+        let r = run(&model, vocab, &b);
+        model.set_stream(None);
+        if let Some(s) = streamer {
+            s.shutdown();
+        }
+        r
+    } else {
+        let model = match &split {
+            Some(addr) => oxinfer::split::load_front(&dir, &files, eo.quant, addr, &key)?,
+            None => QwenModel::load(QwenConfig::load(&dir)?, &files, eo.quant)?,
+        };
+        loaded(model.cfg.num_hidden_layers, model.cfg.hidden_size);
+        let vocab = model.cfg.vocab_size;
+        run(&model, vocab, &b)
+    }
+}
+
+fn run<M: TextLm>(model: &M, vocab: usize, b: &Bench) -> anyhow::Result<()> {
+    let h = model.hidden_size();
+    let (n_prompt, n_decode, n_sess) = (b.n_prompt, b.n_decode, b.n_sess);
+    let chunk = model.prefill_chunk(b.chunk);
     // Warm-up: the plans of both sides, and the weights paged in.
     let t0 = Instant::now();
     {
         let mut s = model.new_session();
-        let hs = oxinfer::generate::prefill(&model, &mut s, &ids(chunk.min(n_prompt).max(2), 7, vocab), chunk, &[]);
+        let hs = oxinfer::generate::prefill(model, &mut s, &ids(chunk.min(n_prompt).max(2), 7, vocab), chunk, &[]);
         let mut t = argmax(&model.logits(&hs[hs.len() - h..], 1));
         for _ in 0..4 {
             t = argmax(&model.forward(&mut s, &[t]));
@@ -88,10 +139,10 @@ fn main() -> anyhow::Result<()> {
     let mut s = model.new_session();
     let prompt = ids(n_prompt, 1, vocab);
     let t0 = Instant::now();
-    let hs = oxinfer::generate::prefill(&model, &mut s, &prompt, chunk, &[]);
+    let hs = oxinfer::generate::prefill(model, &mut s, &prompt, chunk, &[]);
     let l = model.logits(&hs[hs.len() - h..], 1);
     let dt = t0.elapsed().as_secs_f64();
-    println!("prompt: {n_prompt} tokens in {dt:.2}s = {:.0} tok/s", n_prompt as f64 / dt);
+    println!("prompt: {n_prompt} tokens in {dt:.2}s = {:.1} tok/s", n_prompt as f64 / dt);
     let mut t = argmax(&l);
     logits_out.extend_from_slice(&l);
     let t0 = Instant::now();
@@ -103,7 +154,7 @@ fn main() -> anyhow::Result<()> {
     }
     let dt = t0.elapsed().as_secs_f64();
     println!(
-        "decode: {n_decode} tokens in {dt:.2}s = {:.1} tok/s ({:.2} ms per token)",
+        "decode: {n_decode} tokens in {dt:.2}s = {:.2} tok/s ({:.2} ms per token)",
         n_decode as f64 / dt,
         dt * 1e3 / n_decode as f64
     );
@@ -113,7 +164,7 @@ fn main() -> anyhow::Result<()> {
         let mut sessions: Vec<_> = (0..n_sess).map(|_| model.new_session()).collect();
         let mut next = Vec::new();
         for (i, s) in sessions.iter_mut().enumerate() {
-            let hs = oxinfer::generate::prefill(&model, s, &ids(64, 100 + i as u64, vocab), chunk, &[]);
+            let hs = oxinfer::generate::prefill(model, s, &ids(64, 100 + i as u64, vocab), chunk, &[]);
             next.push(argmax(&model.logits(&hs[hs.len() - h..], 1)));
         }
         let t0 = Instant::now();
@@ -142,9 +193,9 @@ fn main() -> anyhow::Result<()> {
         logits_out.len() / vocab,
         &toks[..toks.len().min(8)]
     );
-    if let Some(path) = dump {
+    if let Some(path) = &b.dump {
         let bytes: Vec<u8> = logits_out.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::write(&path, bytes)?;
+        std::fs::write(path, bytes)?;
         eprintln!("[wrote {path}]");
     }
     Ok(())
