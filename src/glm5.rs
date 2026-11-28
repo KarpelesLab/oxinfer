@@ -2115,6 +2115,11 @@ mod tests {
     /// MLA layers, one of them sharing the previous layer's choice, hyper-connections, pools of
     /// 2) or GLM-5.3 (rotary MLA, a shared layer); returns its config.
     fn tiny_checkpoint(dir: &std::path::Path, flash: bool, topk: usize) -> Glm5Config {
+        tiny_checkpoint_vocab(dir, flash, topk, 32)
+    }
+
+    /// [`tiny_checkpoint`] with a vocabulary of `vocab` tokens.
+    fn tiny_checkpoint_vocab(dir: &std::path::Path, flash: bool, topk: usize, vocab: usize) -> Glm5Config {
         let kinds: &[&str] = if flash {
             &["linear_attention", "indexed_attention", "indexed_attention", "linear_attention"]
         } else {
@@ -2123,7 +2128,7 @@ mod tests {
         let full: Vec<&str> = (0..kinds.len()).map(|l| if l == 2 { "shared" } else { "full" }).collect();
         let mut j = serde_json::json!({
             "model_type": if flash { "glm5_next_text" } else { "glm_moe_dsa" },
-            "hidden_size": 16, "num_hidden_layers": kinds.len(), "num_attention_heads": 2, "vocab_size": 32,
+            "hidden_size": 16, "num_hidden_layers": kinds.len(), "num_attention_heads": 2, "vocab_size": vocab,
             "intermediate_size": 24, "moe_intermediate_size": 8, "n_routed_experts": 4, "num_experts_per_tok": 2,
             "routed_scaling_factor": 1.5, "kv_lora_rank": 6, "q_lora_rank": 8, "qk_nope_head_dim": 4,
             "qk_rope_head_dim": if flash { 0 } else { 4 }, "v_head_dim": 4, "index_topk": topk, "index_head_dim": 8,
@@ -2236,6 +2241,77 @@ mod tests {
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
         std::fs::write(dir.join("config.json"), j.to_string()).unwrap();
         c
+    }
+
+    /// Through the engine, with a tokenizer that has the chat format's tokens: a conversation of
+    /// two turns and the second one again give the same tokens from the split model as from the
+    /// whole one, and both go back to a checkpoint instead of reading the conversation again
+    /// (the second turn's rendering of the first reply is not the tokens the model wrote).
+    #[test]
+    fn engine_chat_split_matches_whole() {
+        use crate::engine::{Delta, Engine, EngineOptions, Flow, Message};
+        use crate::split::{Worker, WorkerOptions};
+        const KEY: &str = "link-key";
+        let special = [
+            "<|endoftext|>",
+            "[gMASK]",
+            "<sop>",
+            "<|system|>",
+            "<|user|>",
+            "<|assistant|>",
+            "<|observation|>",
+            "<think>",
+            "</think>",
+        ];
+        let dir = std::env::temp_dir().join(format!("oxinfer-glm5-engine-{}", std::process::id()));
+        tiny_checkpoint_vocab(&dir, true, 4, 256 + special.len());
+        let tok = crate::inkling::tiny::byte_tokenizer(&special, 256);
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+        std::fs::write(dir.join("generation_config.json"), r#"{"eos_token_id": 256}"#).unwrap();
+        let mut o = WorkerOptions {
+            listen: "127.0.0.1:0".into(),
+            key: KEY.into(),
+            log: false,
+            ..Default::default()
+        };
+        // (Lib tests share one process-wide backend: the CPU.)
+        o.engine.set("device", "cpu").unwrap();
+        // (The cut by weight: wherever it falls, the tokens are the whole model's.)
+        let w = Worker::start(dir.to_str().unwrap(), &o).unwrap();
+        let mut quiet = |_: &Delta| Flow::Continue;
+        let mut run = |split: bool| {
+            let mut o = EngineOptions::default();
+            o.set("device", "cpu").unwrap();
+            if split {
+                o.set("split", &w.addr().to_string()).unwrap();
+                o.set("split_key", KEY).unwrap();
+            }
+            let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+            assert!(!split || e.info().layers == 4);
+            e.config_mut().max_tokens = 24;
+            let mut convo = vec![
+                Message::system("You answer briefly. ".repeat(4)),
+                Message::user("Hello there, what is the weather like today?"),
+            ];
+            let r1 = e.chat(&convo, &mut quiet).unwrap();
+            convo.push(Message::assistant(r1.text.clone()));
+            convo.push(Message::user("And tomorrow?"));
+            let r2 = e.chat(&convo, &mut quiet).unwrap();
+            // The same conversation again: back to the checkpoint before its last prompt token.
+            let r3 = e.chat(&convo, &mut quiet).unwrap();
+            (
+                r1.tokens.clone(),
+                r2.tokens.clone(),
+                r3.tokens.clone(),
+                [r1.stats.prompt_tokens, r2.stats.cached_tokens, r3.stats.cached_tokens],
+            )
+        };
+        let (whole, split) = (run(false), run(true));
+        assert_eq!(whole, split);
+        assert!(!whole.0.is_empty() && !whole.1.is_empty());
+        assert!(whole.3[1] > 0 && whole.3[2] > whole.3[1], "{:?}", whole.3);
+        w.stop();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A model split across two "machines" (a worker and a front in this process, over
