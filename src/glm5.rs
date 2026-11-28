@@ -53,6 +53,11 @@ use crate::safetensors::ModelFiles;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Arc;
+
+#[path = "glm5_split.rs"]
+mod split_part;
+pub(crate) use split_part::{Part, weight_bytes};
 
 /// The indexer's LayerNorm epsilon (`nn.LayerNorm(head_dim, eps=1e-6)`).
 const INDEX_NORM_EPS: f32 = 1e-6;
@@ -581,15 +586,148 @@ struct MlaState {
     pend_g: Vec<f32>,
 }
 
+/// What a session needs, beside the caches it has, to go back to a position: the recurrent
+/// layers' states and the indexers' incomplete pools as they were there.
+struct Checkpoint {
+    pos: usize,
+    layers: Vec<LayerCheckpoint>,
+}
+
+enum LayerCheckpoint {
+    Kda {
+        conv: Vec<f32>,
+        s: Vec<f32>,
+    },
+    /// The incomplete pool, and how long the indexer's keys were.
+    Mla {
+        pend_k: Vec<f32>,
+        pend_g: Vec<f32>,
+        keys: usize,
+    },
+}
+
 #[derive(Clone)]
 pub struct Glm5Session {
+    /// The states of the layers the model holds (all of them, or one side's of a split model).
     layers: Vec<LayerState>,
     pub pos: usize,
     /// Runtime interventions ([`crate::intervene`]).
     pub iv: crate::intervene::State,
+    /// No layer of the whole model keeps a recurrent state or pools: any earlier position can be
+    /// cut back to (GLM-5.3).
+    free: bool,
+    /// Lowest position first ([`Glm5Session::checkpoint`]).
+    checkpoints: Vec<Arc<Checkpoint>>,
+    /// The session's other half on a worker, when the model is the front of a split one
+    /// ([`crate::split`]).
+    pub(crate) split: Option<Box<crate::split::Sess>>,
 }
 
 impl Glm5Session {
+    /// Whether the session takes [checkpoints](Glm5Session::checkpoint): the model has
+    /// recurrent layers or indexer pools (GLM-5.3-Flash), whose state cannot be cut back
+    /// otherwise.
+    pub fn checkpointable(&self) -> bool {
+        !self.free
+    }
+
+    /// Takes a checkpoint of the current position (none when there is one already, `max` is 0
+    /// or the session is not [checkpointable](Glm5Session::checkpointable)), keeping at most
+    /// `max`: past that the lowest one (a shared prefix, say) and the newest stay, the second
+    /// lowest goes. Each holds the KDA layers' states and convolution histories and the
+    /// indexers' incomplete pools: 143 MB for GLM-5.3-Flash (34 layers of 64 heads of 128 x
+    /// 128). The other half of a split model takes its own, of the same position.
+    pub fn checkpoint(&mut self, max: usize) {
+        let pos = self.pos;
+        if max == 0 || pos == 0 || self.free || self.has_checkpoint(pos) {
+            return;
+        }
+        let layers: Vec<LayerCheckpoint> = self
+            .layers
+            .iter()
+            .map(|l| match l {
+                LayerState::Kda { conv, s } => LayerCheckpoint::Kda {
+                    conv: conv.clone(),
+                    s: s.clone(),
+                },
+                LayerState::Mla(m) => LayerCheckpoint::Mla {
+                    pend_k: m.pend_k.clone(),
+                    pend_g: m.pend_g.clone(),
+                    keys: m.keys.len(),
+                },
+            })
+            .collect();
+        if let Some(sp) = &self.split
+            && let Err(e) = sp.checkpoint(pos, max)
+        {
+            panic!("split: the worker failed to take a checkpoint: {e:#}");
+        }
+        let at = self.checkpoints.partition_point(|c| c.pos < pos);
+        self.checkpoints.insert(at, Arc::new(Checkpoint { pos, layers }));
+        while self.checkpoints.len() > max {
+            self.checkpoints.remove(if max > 1 { 1 } else { 0 });
+        }
+    }
+
+    /// Whether there is a checkpoint of position `pos`.
+    pub fn has_checkpoint(&self, pos: usize) -> bool {
+        self.checkpoints.iter().any(|c| c.pos == pos)
+    }
+
+    /// The latest position up to `len` that the session can go back to ([`Self::cut_to`]): the
+    /// current one when `len` is not below it, any one without recurrent layers and pools, else
+    /// the latest checkpoint up to `len` (0 when none).
+    pub fn reachable(&self, len: usize) -> usize {
+        if len >= self.pos {
+            return self.pos;
+        }
+        if self.free {
+            return len;
+        }
+        self.checkpoints.iter().map(|c| c.pos).filter(|&p| p <= len).max().unwrap_or(0)
+    }
+
+    /// Goes back to position `len`, a checkpoint's (any position without recurrent layers and
+    /// pools). The logits from there are those of a session that ran the same tokens up to
+    /// `len` in the same passes and nothing after, bit for bit. (The other half of a split
+    /// model goes back at its next pass, which names the position it starts at.)
+    pub fn cut_to(&mut self, len: usize) -> Result<()> {
+        if len >= self.pos {
+            return Ok(());
+        }
+        if self.free {
+            if !self.truncate(len) {
+                bail!("GLM-5.3: cannot go back to position {len} (at {})", self.pos);
+            }
+            return Ok(());
+        }
+        let Some(cp) = self.checkpoints.iter().find(|c| c.pos == len).cloned() else {
+            bail!("GLM-5.3: no checkpoint of position {len} to go back to (at {})", self.pos);
+        };
+        let n = self.pos;
+        for (l, c) in self.layers.iter_mut().zip(&cp.layers) {
+            match (l, c) {
+                (LayerState::Kda { conv, s }, LayerCheckpoint::Kda { conv: c0, s: s0 }) => {
+                    conv.clone_from(c0);
+                    s.clone_from(s0);
+                }
+                (LayerState::Mla(m), LayerCheckpoint::Mla { pend_k, pend_g, keys }) => {
+                    for v in [&mut m.lat, &mut m.rot] {
+                        let w = v.len() / n;
+                        v.truncate(len * w);
+                    }
+                    m.keys.truncate(*keys);
+                    m.pend_k.clone_from(pend_k);
+                    m.pend_g.clone_from(pend_g);
+                }
+                _ => unreachable!("checkpoint of another model"),
+            }
+        }
+        self.pos = len;
+        self.checkpoints.retain(|c| c.pos <= len);
+        Ok(())
+    }
+
     /// Drops cached positions at or beyond `pos`. Only a model without recurrent layers and
     /// without indexer pools (GLM-5.3) can go back; returns whether it did.
     pub fn truncate(&mut self, pos: usize) -> bool {
@@ -624,16 +762,40 @@ type Selection = Vec<Option<Vec<u32>>>;
 pub struct Glm5Model<'a> {
     pub cfg: Glm5Config,
     pub quant: Quant,
-    embed: Table<'a>,
-    lm_head: Lin<'a>,
+    /// The whole model, or one side of a model split across two machines ([`crate::split`]).
+    part: Part,
+    /// None for the last layers of a split model.
+    embed: Option<Table<'a>>,
+    /// The LM head and the final norm: None and empty for the first layers of a split model.
+    lm_head: Option<Lin<'a>>,
     final_norm: Vec<f32>,
+    /// The layers held: `layers[i]` is the model's layer `first + i`.
     layers: Vec<Layer<'a>>,
+    first: usize,
+    /// Reads this side's weights into memory behind the load (a split model).
+    warm: Option<crate::stream::Warm>,
     /// The hyper-connection settings as [`crate::deepseek4`] takes them.
     mhc: DeepSeek4Config,
     /// Rotary inverse frequencies (`qk_rope_head_dim / 2`; empty without positions).
     inv_freq: Vec<f32>,
     /// Weight streaming: unit `l` is layer `l`, unit `num_hidden_layers` the LM head.
     stream: Option<crate::stream::StreamHook>,
+}
+
+/// `model.language_model.` (a `glm5_next` checkpoint) or `model.`.
+fn prefix_of(files: &ModelFiles) -> Result<&'static str> {
+    if files.has("model.language_model.embed_tokens.weight") {
+        Ok("model.language_model.")
+    } else if files.has("model.embed_tokens.weight") {
+        Ok("model.")
+    } else {
+        bail!("cannot find the token embedding (model.language_model.embed_tokens.weight) in the checkpoint")
+    }
+}
+
+/// Whether layer `l` is an MLA layer with an indexer of its own (it has the tensors).
+fn has_indexer(files: &ModelFiles, cfg: &Glm5Config, prefix: &str, l: usize) -> bool {
+    !cfg.kda[l] && files.has(&format!("{prefix}layers.{l}.self_attn.indexer.wk.weight"))
 }
 
 struct Loader<'a, 'c> {
@@ -947,14 +1109,33 @@ impl SendSel {
 
 impl<'a> Glm5Model<'a> {
     pub fn load(cfg: Glm5Config, files: &'a ModelFiles, quant: Quant) -> Result<Self> {
+        let n = cfg.num_hidden_layers;
+        Self::load_part(cfg, files, quant, 0..n, None)
+    }
+
+    /// [`Self::load`] of layers `range` only, for one side of a model split across two machines
+    /// ([`crate::split`]): with `front` (the worker that runs the rest) the embeddings and the
+    /// first layers, without it the last layers, the final norm and the LM head. Only the
+    /// tensors of that side are read.
+    pub(crate) fn load_part(
+        cfg: Glm5Config,
+        files: &'a ModelFiles,
+        quant: Quant,
+        range: std::ops::Range<usize>,
+        front: Option<Arc<crate::split::Client>>,
+    ) -> Result<Self> {
+        let total = cfg.num_hidden_layers;
+        let whole = range == (0..total);
+        if range.start >= range.end || range.end > total || (front.is_some() && range.start != 0) || (front.is_none() && range.end != total)
+        {
+            bail!(
+                "split: layers {}..{} of {total} cannot be one side of a split",
+                range.start,
+                range.end
+            );
+        }
         let quant = Quant::stored(files).unwrap_or(quant);
-        let prefix = if files.has("model.language_model.embed_tokens.weight") {
-            "model.language_model."
-        } else if files.has("model.embed_tokens.weight") {
-            "model."
-        } else {
-            bail!("cannot find the token embedding (model.language_model.embed_tokens.weight) in the checkpoint");
-        };
+        let prefix = prefix_of(files)?;
         let ld = Loader {
             files,
             cfg: &cfg,
@@ -964,12 +1145,22 @@ impl<'a> Glm5Model<'a> {
         let (h, v) = (cfg.hidden_size, cfg.vocab_size);
         let en = format!("{prefix}embed_tokens.weight");
         let tied = cfg.tie_word_embeddings || !files.has("lm_head.weight");
-        let embed = Table::load(files, &en, v, h, if tied { quant } else { table_quant(quant) })?;
-        let lm_head = ld.lin(if tied { &en } else { "lm_head.weight" }, v, h)?;
-        let final_norm = ld.getf(&format!("{prefix}norm.weight"), h)?;
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        let mut chosen = false;
-        for l in 0..cfg.num_hidden_layers {
+        let embed = match range.start {
+            0 => Some(Table::load(files, &en, v, h, if tied { quant } else { table_quant(quant) })?),
+            _ => None,
+        };
+        let (lm_head, final_norm) = if range.end == total {
+            (
+                Some(ld.lin(if tied { &en } else { "lm_head.weight" }, v, h)?),
+                ld.getf(&format!("{prefix}norm.weight"), h)?,
+            )
+        } else {
+            (None, Vec::new())
+        };
+        let mut layers = Vec::with_capacity(range.len());
+        // (A layer before this side's has an indexer when its tensors are there.)
+        let mut chosen = (0..range.start).any(|l| has_indexer(files, &cfg, prefix, l));
+        for l in range.clone() {
             let layer = ld.layer(l).with_context(|| format!("layer {l}"))?;
             if let Attn::Mla(m) = &layer.attn {
                 chosen |= m.indexer.is_some();
@@ -979,22 +1170,49 @@ impl<'a> Glm5Model<'a> {
             }
             layers.push(layer);
         }
+        // The indexer's choice crosses the cut when the first attention layer after it reuses
+        // one made before it.
+        let sel_crosses = |k: usize| {
+            (k..total)
+                .find(|&l| !cfg.kda[l])
+                .is_some_and(|l| !has_indexer(files, &cfg, prefix, l))
+        };
+        let part = match front {
+            _ if whole => Part::Whole,
+            Some(client) => Part::Front {
+                client,
+                send_sel: sel_crosses(range.end),
+            },
+            None => Part::Tail {
+                take_sel: sel_crosses(range.start),
+            },
+        };
         let dr = cfg.qk_rope_head_dim;
         let inv_freq = rope_inv_freq(dr, cfg.rope_theta, 1.0);
-        let m = Self {
+        // What this side holds: the whole checkpoint, or its share of it.
+        let held = if whole {
+            files.total_bytes()
+        } else {
+            let b = weight_bytes(files, &cfg)?;
+            b.layers[range.clone()].iter().sum::<u64>() + if range.start == 0 { b.embed } else { b.head }
+        };
+        let mut m = Self {
             mhc: cfg.mhc()?,
             cfg,
             quant,
+            part,
             embed,
             lm_head,
             final_norm,
             layers,
+            first: range.start,
+            warm: None,
             inv_freq,
             stream: None,
         };
         // Routed experts that cannot all stay in memory are read through the page cache as they
         // are routed: no accelerator mapping may pin them.
-        if too_big(files.total_bytes()) {
+        if too_big(held) {
             for l in &m.layers {
                 if let Ffn::Moe(moe) = &l.ffn {
                     for e in moe.experts.lins().into_iter().flatten() {
@@ -1003,12 +1221,28 @@ impl<'a> Glm5Model<'a> {
                 }
             }
         }
+        if !whole {
+            m.warm = m.start_warm();
+        }
         Ok(m)
+    }
+
+    /// Whether some layer of the whole model keeps a state that cannot be cut back (a KDA
+    /// layer's, an indexer's pools).
+    fn recurrent(&self) -> bool {
+        let c = &self.cfg;
+        c.index_kpool > 1 || c.kda[..c.num_hidden_layers].iter().any(|k| *k)
     }
 
     pub fn new_session(&self) -> Glm5Session {
         let c = &self.cfg;
         Glm5Session {
+            free: !self.recurrent(),
+            checkpoints: Vec::new(),
+            split: match &self.part {
+                Part::Front { client, .. } => Some(Box::new(crate::split::Sess::new(client, self.recurrent()))),
+                _ => None,
+            },
             layers: self
                 .layers
                 .iter()
@@ -1048,7 +1282,7 @@ impl<'a> Glm5Model<'a> {
 
     /// Weight bytes read per decoded token (the routed experts at top-k).
     pub fn streamed_bytes(&self) -> usize {
-        let mut n = self.lm_head.bytes();
+        let mut n = self.lm_head.as_ref().map_or(0, |w| w.bytes());
         for l in &self.layers {
             n += self.dense_lins(l).iter().map(|w| w.bytes()).sum::<usize>();
             if let Ffn::Moe(m) = &l.ffn {
@@ -1075,12 +1309,14 @@ impl<'a> Glm5Model<'a> {
                 },
             })
             .collect();
-        v.push(crate::stream::UnitSpec {
-            name: "lm_head".into(),
-            ranges: self.lm_head.mem_ranges(),
-            uses: 1.0,
-            parts: Vec::new(),
-        });
+        if let Some(head) = &self.lm_head {
+            v.push(crate::stream::UnitSpec {
+                name: "lm_head".into(),
+                ranges: head.mem_ranges(),
+                uses: 1.0,
+                parts: Vec::new(),
+            });
+        }
         v
     }
 
@@ -1098,8 +1334,9 @@ impl<'a> Glm5Model<'a> {
                 }
             }
         }
-        self.lm_head
-            .set_transient_device(streamed.get(self.layers.len()).copied().unwrap_or(false));
+        if let Some(head) = &self.lm_head {
+            head.set_transient_device(streamed.get(self.layers.len()).copied().unwrap_or(false));
+        }
     }
 
     /// Brackets every layer and the LM head with `hook`'s units (None stops streaming).
@@ -1110,24 +1347,35 @@ impl<'a> Glm5Model<'a> {
     /// LM-head logits `[t, vocab]` for final-normed hidden states `[t, hidden]`.
     pub fn logits(&self, hidden: &[f32], t: usize) -> Vec<f32> {
         let c = &self.cfg;
+        // (The worker of a split model holds the head.)
+        let Some(head) = &self.lm_head else {
+            return self.split_logits(hidden, t);
+        };
         let _timer = prof::start(Cat::Head);
         let mut logits = vec![0f32; t * c.vocab_size];
         let _unit = crate::stream::enter(&self.stream, self.layers.len());
-        linear(&self.lm_head, c.vocab_size, c.hidden_size, hidden, t, &mut logits);
+        linear(head, c.vocab_size, c.hidden_size, hidden, t, &mut logits);
         logits
+    }
+
+    fn embed(&self) -> &Table<'a> {
+        self.embed.as_ref().expect("the last layers of a split model have no embeddings")
     }
 
     /// The input embedding of `token` (`[hidden]`).
     pub fn embed_row(&self, token: u32, out: &mut [f32]) {
         let h = self.cfg.hidden_size;
         if let Some(s) = &self.stream {
-            s.need_ranges(&self.embed.row_ranges(token as usize, h));
+            s.need_ranges(&self.embed().row_ranges(token as usize, h));
         }
-        self.embed.row(token as usize, out);
+        self.embed().row(token as usize, out);
     }
 
     /// Runs `tokens` and returns the logits after the last one.
     pub fn forward(&self, sess: &mut Glm5Session, tokens: &[u32]) -> Vec<f32> {
+        if self.is_front() {
+            return self.split_pass(sess, tokens, true, crate::split::Rows::None).logits;
+        }
         let h = self.cfg.hidden_size;
         let hs = self.forward_hidden(sess, tokens);
         self.logits(&hs[hs.len() - h..], 1)
@@ -1143,28 +1391,62 @@ impl<'a> Glm5Model<'a> {
     /// residual stream (the mean of its copies) entering each of `layers`, `num_hidden_layers`
     /// standing for the last layer's output before the final norm.
     pub fn forward_capture(&self, sess: &mut Glm5Session, tokens: &[u32], layers: &[usize], feats: &mut Vec<f32>) -> Vec<f32> {
+        if self.is_front() {
+            if !layers.is_empty() {
+                panic!("split: captures are not supported for a split model");
+            }
+            return self.split_pass(sess, tokens, false, crate::split::Rows::All).rows;
+        }
+        let t = tokens.len();
+        let mut x = self.embed_rows(tokens);
+        let mut sel: Selection = Vec::new();
+        self.run_layers(sess, &mut x, t, &mut sel, layers, feats);
+        self.collapse(&x, t)
+    }
+
+    /// The residual stream `tokens` enter the first layer with: `hc_mult` copies of each
+    /// embedding (`[t, hc_mult * hidden]`).
+    fn embed_rows(&self, tokens: &[u32]) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
-        let c = &self.cfg;
-        let (h, n) = (c.hidden_size, c.hc_mult);
-        let eps = c.rms_norm_eps as f32;
-        let start = sess.pos;
-        let timer = prof::start(Cat::Embed);
+        let (h, n) = (self.cfg.hidden_size, self.cfg.hc_mult);
+        let embed = self.embed();
+        let _timer = prof::start(Cat::Embed);
         if let Some(s) = &self.stream {
-            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
+            let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| embed.row_ranges(tk as usize, h)).collect();
             s.need_ranges(&rows);
         }
-        // The residual stream: `n` copies of the embedding per token.
         let mut x = vec![0f32; t * n * h];
         for_chunks(&mut x, n * h, t > 1, |ti, row| {
-            self.embed.row(tokens[ti] as usize, &mut row[..h]);
+            embed.row(tokens[ti] as usize, &mut row[..h]);
             for k in 1..n {
                 row.copy_within(..h, k * h);
             }
         });
+        x
+    }
+
+    /// The final collapse (the mean of the copies) and norm of the residual stream `x`:
+    /// `[t, hidden]`.
+    fn collapse(&self, x: &[f32], t: usize) -> Vec<f32> {
+        let (h, n) = (self.cfg.hidden_size, self.cfg.hc_mult);
+        let mut out = vec![0f32; t * h];
+        for_chunks(&mut out, h, t > 1, |ti, row| mean_copies(&x[ti * n * h..(ti + 1) * n * h], row));
+        rmsnorm_f32w_rows_inplace(&mut out, h, &self.final_norm, self.cfg.rms_norm_eps as f32);
+        out
+    }
+
+    /// Runs the residual stream `x` (`[t, hc_mult * hidden]`, positions from `sess.pos`) through
+    /// the layers this model holds, appending to the caches. `sel` is the indexer's choice the
+    /// first layer may reuse (empty: none yet; the first layers of the whole model) and is left
+    /// as the last layer leaves it. `layers` / `feats`: see [`Self::forward_capture`].
+    fn run_layers(&self, sess: &mut Glm5Session, x: &mut [f32], t: usize, sel: &mut Selection, layers: &[usize], feats: &mut Vec<f32>) {
+        let c = &self.cfg;
+        let (h, n) = (c.hidden_size, c.hc_mult);
+        let eps = c.rms_norm_eps as f32;
+        let start = sess.pos;
         let positions: Vec<usize> = (start..start + t).collect();
         let (cos, sin) = rope_tables(&positions, &self.inv_freq);
-        drop(timer);
         let iv = sess.iv.active().then(|| sess.iv.clone());
         let point = |p: usize, x: &mut [f32]| {
             if let Some(iv) = &iv {
@@ -1175,7 +1457,9 @@ impl<'a> Glm5Model<'a> {
                 }
             }
         };
-        point(0, &mut x);
+        if self.first == 0 {
+            point(0, x);
+        }
         let nf = layers.len();
         feats.clear();
         feats.resize(t * nf * h, 0.0);
@@ -1189,11 +1473,12 @@ impl<'a> Glm5Model<'a> {
                 }
             }
         };
-        let mut sel: Selection = Vec::new();
         let mut hn = vec![0f32; t * h];
-        for (l, layer) in self.layers.iter().enumerate() {
-            capture(l, &x);
-            let _unit = crate::stream::enter(&self.stream, l);
+        for (i, layer) in self.layers.iter().enumerate() {
+            // The layer's index in the whole model.
+            let l = self.first + i;
+            capture(l, x);
+            let _unit = crate::stream::enter(&self.stream, i);
             // Before a block: the collapsed (or the only) stream, normed.
             let pre = |w: Option<&Hc>, norm: &[f32], x: &[f32], hn: &mut Vec<f32>| -> Option<(Vec<f32>, Vec<f32>)> {
                 match w {
@@ -1212,16 +1497,16 @@ impl<'a> Glm5Model<'a> {
                 Some((post, comb)) => hc_post(&self.mhc, x, o, &post, &comb, t),
                 None => add_inplace(x, o),
             };
-            let mix = pre(layer.hc.as_ref().map(|p| &p.0), &layer.ln_in, &x, &mut hn);
+            let mix = pre(layer.hc.as_ref().map(|p| &p.0), &layer.ln_in, x, &mut hn);
             let mut o = vec![0f32; t * h];
-            match (&layer.attn, &mut sess.layers[l]) {
+            match (&layer.attn, &mut sess.layers[i]) {
                 (Attn::Kda(k), LayerState::Kda { conv, s }) => self.kda_forward(k, &hn, t, conv, s, &mut o),
-                (Attn::Mla(a), LayerState::Mla(st)) => self.mla_forward(a, &hn, t, start, st, &mut sel, (&cos, &sin), &mut o),
+                (Attn::Mla(a), LayerState::Mla(st)) => self.mla_forward(a, &hn, t, start, st, sel, (&cos, &sin), &mut o),
                 _ => unreachable!("session of another model"),
             }
-            post(&mut x, &o, mix);
-            point(2 * l + 1, &mut x);
-            let mix = pre(layer.hc.as_ref().map(|p| &p.1), &layer.ln_post, &x, &mut hn);
+            post(x, &o, mix);
+            point(2 * l + 1, x);
+            let mix = pre(layer.hc.as_ref().map(|p| &p.1), &layer.ln_post, x, &mut hn);
             o.fill(0.0);
             let hook = iv.as_ref().and_then(|s| s.hook(l, start));
             match &layer.ffn {
@@ -1229,23 +1514,18 @@ impl<'a> Glm5Model<'a> {
                 Ffn::Moe(m) => {
                     let need = |ids: &[usize]| {
                         if let Some(s) = &self.stream {
-                            s.need_parts(l, ids)
+                            s.need_parts(i, ids)
                         }
                     };
                     let need: NeedExperts = self.stream.as_ref().map(|_| &need as &dyn Fn(&[usize]));
                     self.moe_forward(m, &hn, t, &mut o, need, hook.as_ref());
                 }
             }
-            post(&mut x, &o, mix);
-            point(2 * l + 2, &mut x);
+            post(x, &o, mix);
+            point(2 * l + 2, x);
         }
-        capture(self.layers.len(), &x);
-        // The final collapse is the mean of the copies.
-        let mut out = vec![0f32; t * h];
-        for_chunks(&mut out, h, t > 1, |ti, row| mean_copies(&x[ti * n * h..(ti + 1) * n * h], row));
-        rmsnorm_f32w_rows_inplace(&mut out, h, &self.final_norm, eps);
+        capture(self.first + self.layers.len(), x);
         sess.pos += t;
-        out
     }
 
     fn act(&self) -> Act {
@@ -1653,6 +1933,15 @@ impl crate::generate::TextLm for Glm5Model<'_> {
     fn forward_hidden_mm(&self, sess: &mut Glm5Session, tokens: &[u32], _mm: &[(usize, &[f32])]) -> Vec<f32> {
         Glm5Model::forward_hidden(self, sess, tokens)
     }
+    /// A prompt chunk nothing reads the hidden states of: the front of a split model does not
+    /// wait for the worker's half of it, and reads the last token's row alone of the last one.
+    fn prefill_hidden(&self, sess: &mut Glm5Session, tokens: &[u32], _mm: &[(usize, &[f32])], last: bool) -> Vec<f32> {
+        if self.is_front() {
+            let want = if last { crate::split::Rows::Last } else { crate::split::Rows::None };
+            return self.split_pass(sess, tokens, false, want).rows;
+        }
+        Glm5Model::forward_hidden(self, sess, tokens)
+    }
     fn logits(&self, hidden: &[f32], t: usize) -> Vec<f32> {
         Glm5Model::logits(self, hidden, t)
     }
@@ -1945,7 +2234,133 @@ mod tests {
         file.extend(data);
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        std::fs::write(dir.join("config.json"), j.to_string()).unwrap();
         c
+    }
+
+    /// A model split across two "machines" (a worker and a front in this process, over
+    /// loopback) gives the bits of the whole one: the logits after a prompt read in chunks,
+    /// after greedy steps, after a checkpoint and a cut back to it, the final hidden states of
+    /// a pass, and two copies of a session going their own ways. GLM-5.3-Flash cut before a
+    /// layer with an indexer, before one that reuses the choice made on the other side, and
+    /// before a KDA layer; GLM-5.3 likewise. And going back to a checkpoint gives the bits of
+    /// a session that never went further.
+    #[test]
+    fn split_matches_whole() {
+        use crate::sampler::argmax;
+        use crate::split::{Client, Worker, WorkerOptions};
+        const KEY: &str = "link-key";
+        let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        for flash in [true, false] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-glm5-split-{}-{flash}", std::process::id()));
+            let cfg = tiny_checkpoint(&dir, flash, 4);
+            let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+            let whole: &'static Glm5Model = Box::leak(Box::new(Glm5Model::load(cfg.clone(), files, Quant::Bf16).unwrap()));
+            let v = cfg.vocab_size as u32;
+            let ids: Vec<u32> = (0..41).map(|i| (i * 7 + 3) % v).collect();
+            // (Every output, the tokens the greedy steps chose.)
+            let run = |m: &'static Glm5Model<'static>, rewind: bool| -> (Vec<Vec<u32>>, Vec<u32>) {
+                let h = m.cfg.hidden_size;
+                let (mut out, mut toks) = (Vec::new(), Vec::new());
+                let mut s = m.new_session();
+                let hs = crate::generate::prefill(m, &mut s, &ids, 16, &[]);
+                let l = m.logits(&hs[hs.len() - h..], 1);
+                out.push(bits(&l));
+                let mut t = argmax(&l);
+                for _ in 0..6 {
+                    toks.push(t);
+                    let l = m.forward(&mut s, &[t]);
+                    t = argmax(&l);
+                    out.push(bits(&l));
+                }
+                // A checkpoint, more tokens, back to it; then the greedy decode goes on.
+                if rewind {
+                    s.checkpoint(4);
+                    let at = s.pos;
+                    // (GLM-5.3 needs none: it goes back to any position.)
+                    assert_eq!(s.has_checkpoint(at), flash);
+                    for i in 0..5 {
+                        m.forward(&mut s, &[(i * 5 + 1) % v]);
+                    }
+                    assert_eq!(
+                        (s.reachable(at + 3), s.reachable(at - 1)),
+                        if flash { (at, 0) } else { (at + 3, at - 1) }
+                    );
+                    s.cut_to(at).unwrap();
+                    assert_eq!(s.pos, at);
+                }
+                for _ in 0..6 {
+                    toks.push(t);
+                    let l = m.forward(&mut s, &[t]);
+                    t = argmax(&l);
+                    out.push(bits(&l));
+                }
+                // Final hidden states of a few tokens at once.
+                out.push(bits(&m.forward_hidden(&mut s, &[5, 17, 2])));
+                // A copy of the session, each going its own way.
+                let mut s2 = s.clone();
+                out.push(bits(&m.forward(&mut s2, &[7])));
+                out.push(bits(&m.forward(&mut s, &[9])));
+                out.push(bits(&m.forward(&mut s2, &[11])));
+                out.push(bits(&m.forward(&mut s, &[1])));
+                (out, toks)
+            };
+            let base = run(whole, true);
+            // (The same passes without the tokens that were cut away.)
+            assert!(base == run(whole, false), "flash {flash}: a session that went back differs");
+            let bytes = weight_bytes(files, &cfg).unwrap();
+            assert_eq!(bytes.layers.len(), cfg.num_hidden_layers);
+            assert!(bytes.embed > 0 && bytes.head > 0 && bytes.layers.iter().all(|b| *b > 0));
+            for from in 1..cfg.num_hidden_layers {
+                let mut o = WorkerOptions {
+                    listen: "127.0.0.1:0".into(),
+                    key: KEY.into(),
+                    from: Some(from),
+                    log: false,
+                    ..Default::default()
+                };
+                // (Lib tests share one process-wide backend: the CPU.)
+                o.engine.set("device", "cpu").unwrap();
+                let w = Worker::start(dir.to_str().unwrap(), &o).unwrap();
+                let plan = w.plan();
+                let before: u64 = bytes.layers[..from].iter().sum();
+                let all: u64 = bytes.layers.iter().sum();
+                assert_eq!(plan.bytes, Some((bytes.embed + before, bytes.head + all - before)));
+                let client = Client::connect(&w.addr().to_string(), KEY, crate::split::glm5_meta(&dir, &cfg)).unwrap();
+                assert_eq!(client.k(), from);
+                let front: &'static Glm5Model = Box::leak(Box::new(
+                    Glm5Model::load_part(cfg.clone(), files, Quant::Bf16, 0..from, Some(client)).unwrap(),
+                ));
+                assert_eq!(front.layer_range(), 0..from);
+                let split = run(front, true);
+                assert_eq!(base.1, split.1, "flash {flash}, cut at {from}: the greedy tokens differ");
+                for (i, (x, y)) in base.0.iter().zip(&split.0).enumerate() {
+                    assert!(x == y, "flash {flash}, cut at {from}: output {i} of the split model differs");
+                }
+                assert_eq!(base.0.len(), split.0.len());
+                // A Qwen-path front is refused: not the same rows.
+                let other = crate::split::Meta {
+                    row: cfg.hidden_size as u64 * 3,
+                    ..crate::split::glm5_meta(&dir, &cfg)
+                };
+                let e = Client::connect(&w.addr().to_string(), KEY, other).err().unwrap().to_string();
+                assert!(e.contains("not the same model"), "{e}");
+                w.stop();
+            }
+            // Left to itself, the worker cuts where the two sides weigh the same, as near as
+            // the layers allow.
+            let mut o = WorkerOptions::default();
+            o.engine.set("device", "cpu").unwrap();
+            let plan = crate::split::plan(dir.to_str().unwrap(), &o).unwrap();
+            let (a, b) = plan.bytes.unwrap();
+            let all: u64 = bytes.layers.iter().sum();
+            assert_eq!(a + b, bytes.embed + bytes.head + all);
+            for k in 1..cfg.num_hidden_layers {
+                let before: u64 = bytes.layers[..k].iter().sum();
+                assert!(a.max(b) <= (bytes.embed + before).max(bytes.head + all - before));
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// Without a reference (tools/glm5_tiny.py has it): on tiny random models of both kinds, the

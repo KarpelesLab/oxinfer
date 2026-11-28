@@ -354,11 +354,12 @@ pub struct EngineOptions {
     /// not Mistral Large 4, Qwen4-Exp, Core ML, nor the Gemma 4 assistant drafter's state (none:
     /// it keeps no cache).
     pub prompt_cache: Option<PathBuf>,
-    /// Dense Qwen-path models (Qwen3, Qwen3.5 / 3.6 / 3.8, Llama): run the model across two
-    /// machines ([`crate::split`], docs/cluster.md). The value is the `HOST:PORT` of an `oxinfer
-    /// split-worker` that holds the same model and runs its last layers; this side loads the
-    /// layers before those. Plain decoding only: drafts, MTP, prompt lookup, adapters,
-    /// interventions, weight streaming and the prompt cache are refused or off. Key `split`.
+    /// Dense Qwen-path models (Qwen3, Qwen3.5 / 3.6 / 3.8, Llama), GLM-5.3 and GLM-5.3-Flash:
+    /// run the model across two machines ([`crate::split`], docs/cluster.md). The value is the
+    /// `HOST:PORT` of an `oxinfer split-worker` that holds the same model and runs its last
+    /// layers; this side loads the layers before those. Plain decoding only: drafts, MTP,
+    /// prompt lookup, adapters, interventions, weight streaming and the prompt cache are refused
+    /// or off. Key `split`.
     pub split: Option<String>,
     /// The worker's key ([`EngineOptions::split`]; default `$OXINFER_SPLIT_KEY`). Key
     /// `split_key`.
@@ -1481,6 +1482,7 @@ impl Lm {
             Lm::Qwen { sess, .. } => sess.checkpointable(),
             Lm::QwenMtp { dec } => dec.sess.checkpointable(),
             Lm::QwenDspark { dec } => dec.sess.checkpointable(),
+            Lm::Glm5 { sess, .. } => sess.checkpointable(),
             _ => false,
         }
     }
@@ -1494,6 +1496,7 @@ impl Lm {
             Lm::Qwen { sess, .. } => sess.checkpoint(max),
             Lm::QwenMtp { dec } => dec.checkpoint(max),
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => dec.checkpoint(max),
+            Lm::Glm5 { sess, .. } => sess.checkpoint(max),
             _ => {}
         }
     }
@@ -1507,6 +1510,7 @@ impl Lm {
             Lm::Qwen { sess, .. } => sess.has_checkpoint(pos),
             Lm::QwenMtp { dec } => dec.has_checkpoint(pos),
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => dec.has_checkpoint(pos),
+            Lm::Glm5 { sess, .. } => sess.has_checkpoint(pos),
             _ => false,
         }
     }
@@ -1521,6 +1525,7 @@ impl Lm {
             Lm::Qwen { sess, .. } if sess.checkpointable() => sess.reachable(len),
             Lm::QwenMtp { dec } if dec.sess.checkpointable() => dec.reachable(len),
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => dec.reachable(len),
+            Lm::Glm5 { sess, .. } if sess.checkpointable() => sess.reachable(len),
             _ if self.truncatable() => len,
             _ => 0,
         }
@@ -1536,6 +1541,7 @@ impl Lm {
             Lm::Qwen { sess, .. } if sess.checkpointable() => Some(sess.cut_to(len)),
             Lm::QwenMtp { dec } if dec.sess.checkpointable() => Some(dec.cut_to(len)),
             Lm::QwenDspark { dec } if dec.sess.checkpointable() => Some(dec.cut_to(len)),
+            Lm::Glm5 { sess, .. } if sess.checkpointable() => Some(sess.cut_to(len)),
             _ => None,
         };
         if let Some(r) = r {
@@ -1584,6 +1590,7 @@ impl Lm {
             Lm::GemmaDspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             Lm::Inkling2 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::DeepSeek4 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
+            Lm::Glm5 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Inkling2Dspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             Lm::DeepSeek4Dspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             _ => bail!("not supported for this model family"),
@@ -2128,8 +2135,10 @@ impl Engine {
                 dir.display()
             );
         }
-        if opts.split.is_some() && !matches!(family, Family::Qwen | Family::Llama) {
-            bail!("split: running a model across two machines is for dense Qwen, Qwen3.5 / 3.8 and Llama models, not {model_type}");
+        if opts.split.is_some() && !matches!(family, Family::Qwen | Family::Llama | Family::Glm5) {
+            bail!(
+                "split: running a model across two machines is for dense Qwen, Qwen3.5 / 3.8, Llama and GLM-5.3 models, not {model_type}"
+            );
         }
         if !opts.loras.is_empty()
             && !matches!(
@@ -2680,7 +2689,18 @@ impl Engine {
                     bail!("speculative decoding is not supported for GLM-5.3");
                 }
                 decision = None;
-                let mut model = Glm5Model::load(crate::glm5::Glm5Config::load(&dir)?, files, opts.quant)?;
+                let mut model = match &opts.split {
+                    // The first layers here, the rest on the worker, which says where it starts.
+                    Some(addr) => {
+                        let key = opts
+                            .split_key
+                            .clone()
+                            .or_else(|| std::env::var("OXINFER_SPLIT_KEY").ok())
+                            .unwrap_or_default();
+                        crate::split::load_front_glm5(&dir, files, opts.quant, addr, &key)?
+                    }
+                    None => Glm5Model::load(crate::glm5::Glm5Config::load(&dir)?, files, opts.quant)?,
+                };
                 if let Some(so) = stream.clone() {
                     streamer = Some(crate::stream::attach_glm5(&mut model, files, so)?);
                 }
@@ -3077,6 +3097,16 @@ impl Engine {
     /// [`TokenLogprob`] entries are shown with, and what constrained decoding reads.
     pub fn token_vocab(&mut self) -> Arc<crate::constrain::Vocab> {
         self.constrain.vocab(&self.tok)
+    }
+
+    /// Whether this side's weights of a model split across two machines
+    /// ([`EngineOptions::split`]) are in memory: a GLM-5.3 front reads them behind its load,
+    /// and its first passes wait for the disk until it has. True for the other models.
+    pub fn split_ready(&self) -> bool {
+        match &self.lm {
+            Lm::Glm5 { model, .. } => model.warmed(),
+            _ => true,
+        }
     }
 
     pub fn set_sampling(&mut self, s: SamplingParams) {

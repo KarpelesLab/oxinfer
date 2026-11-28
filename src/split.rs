@@ -2,11 +2,15 @@
 //! worker (`oxinfer split-worker`), the hidden states of each pass crossing the link.
 //!
 //! The front (the engine option `split=HOST:PORT`) loads the embeddings and layers `0..k` of a
-//! Qwen-path model ([`crate::qwen::QwenModel`]), the worker layers `k..L`, the final norm and the
-//! LM head. Each side keeps the caches of its own layers. A pass on the front ends with the
-//! residual stream after layer `k - 1`, sent to the worker as raw `f32` rows (little-endian, as
-//! the host holds them: nothing is rounded on the way, so both halves compute what one machine
-//! would); the worker answers with the logits, or the final hidden states, the caller asked for.
+//! Qwen-path model ([`crate::qwen::QwenModel`]) or of a GLM-5.3 one
+//! ([`crate::glm5::Glm5Model`]), the worker layers `k..L`, the final norm and the LM head. Each
+//! side keeps the caches of its own layers. A pass on the front ends with the residual stream
+//! after layer `k - 1`, sent to the worker as raw `f32` rows (little-endian, as the host holds
+//! them: nothing is rounded on the way, so both halves compute what one machine would); the
+//! worker answers with the logits, or the final hidden states, the caller asked for. A row is
+//! what the model's layers pass each other for one token: the hidden state, or GLM-5.3-Flash's
+//! four hyper-connection copies of it. What else layer `k` needs of the layers before it rides
+//! behind the rows (GLM-5.3: the indexer's choice a "shared" layer reuses).
 //! A prompt chunk nothing reads the hidden states of is not waited for: the front starts the
 //! next chunk while the worker runs this one (the answers are read, in order, before the next
 //! one that is needed).
@@ -16,15 +20,21 @@
 //! position it starts at, and the worker cuts its session back to there first: a session
 //! rewound on the front needs no message of its own.
 //!
-//! Wire format (integers little-endian). Hello: `OXSPLIT1`, the key (`u32` length, bytes), six
-//! `u64`: hidden size, vocabulary, layers, checkpoint bytes, session id (0: none), the session
-//! to copy (0: a new one). Answered with `u32` status, `u32` message length, the message, and
-//! `u64` `k`. Then requests: `u32` op, `u32` flags, `u64` position, `u32` tokens, `u32` spans,
-//! `u64` aux, the vision spans (three `u64` each), the rows (`tokens x hidden` `f32`); each
-//! answered with `u32` status, `u32` message length, `u64` position, `u32` rows, `u32` logits,
-//! the message, the rows and the logits.
+//! Wire format (integers little-endian). Hello: `OXSPLIT2`, the key (`u32` length, bytes),
+//! seven `u64`: hidden size, vocabulary, layers, checkpoint bytes, floats per row, session id
+//! (0: none), the session to copy (0: a new one). Answered with `u32` status, `u32` message
+//! length, the message, and `u64` `k`. Then requests: `u32` op, `u32` flags, `u64` position,
+//! `u32` tokens, `u32` spans, `u64` aux, the vision spans (three `u64` each), the rows (`tokens
+//! x row` `f32`; `tokens x hidden` for the head alone) and, for a pass, `aux` bytes of what
+//! else the model sends; each answered with `u32` status, `u32` message length, `u64` position,
+//! `u32` rows, `u32` logits, the message, the rows and the logits.
+//!
+//! Another architecture joins by implementing [`Tail`] for its model (the worker's side of a
+//! pass), sending its front's passes through [`Sess`], and naming itself in [`plan`] and
+//! [`Worker::start`].
 
-use crate::qwen::{QwenModel, QwenSession, VisionSpan};
+use crate::glm5::{Glm5Config, Glm5Model};
+use crate::qwen::{QwenModel, VisionSpan};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -33,7 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-const MAGIC: &[u8; 8] = b"OXSPLIT1";
+const MAGIC: &[u8; 8] = b"OXSPLIT2";
 const OP_RUN: u32 = 1;
 const OP_LOGITS: u32 = 2;
 const OP_CHECKPOINT: u32 = 3;
@@ -64,8 +74,42 @@ pub(crate) enum Entry {
     Forward = 0,
     /// [`QwenModel::forward_hidden_mm`].
     Hidden = 1,
-    /// [`QwenModel::prefill_hidden`].
+    /// [`QwenModel::prefill_hidden`]; for GLM-5.3, a pass inside
+    /// [`crate::kernels::lm_prefill`].
     Prefill = 2,
+}
+
+/// The worker's half of a pass, as [`Tail::run`] takes it.
+pub(crate) struct Pass<'p> {
+    /// The position the pass starts at.
+    pub pos: usize,
+    pub t: usize,
+    /// The residual stream the front's layers ended with (`t` rows).
+    pub rows: Vec<f32>,
+    pub spans: &'p [VisionSpan],
+    /// What else the front's model sent (see the model's `Tail`).
+    pub extra: &'p [u8],
+    pub entry: Entry,
+    /// The logits after the last row are wanted.
+    pub logits: bool,
+    pub want: Rows,
+}
+
+/// The last layers of a model, as a worker serves them.
+pub(crate) trait Tail: Sync + 'static {
+    /// A session of these layers; a copy goes its own way.
+    type Sess: Clone + Send + 'static;
+    fn new_session(&self) -> Self::Sess;
+    /// The position of the session's next token.
+    fn position(&self, sess: &Self::Sess) -> usize;
+    /// Takes a checkpoint of the session's position, keeping at most `max`, as the front's
+    /// session does of its own.
+    fn checkpoint(&self, sess: &mut Self::Sess, max: usize);
+    /// The LM head: `t` rows of final hidden states to `t` rows of logits.
+    fn head(&self, hidden: &[f32], t: usize) -> Vec<f32>;
+    /// Runs a pass (a session further than its position goes back to it first): the final
+    /// hidden states and the logits it asks for.
+    fn run(&self, sess: &mut Self::Sess, pass: Pass) -> Result<(Vec<f32>, Vec<f32>)>;
 }
 
 /// The final hidden states a pass's caller wants back.
@@ -83,6 +127,25 @@ pub(crate) struct Meta {
     pub vocab: u64,
     pub layers: u64,
     pub bytes: u64,
+    /// Floats per token of the residual stream that crosses the link.
+    pub row: u64,
+}
+
+/// The first layer of the second side when the model is cut by weight: `layers[l]` bytes for
+/// layer `l`, `front` and `tail` what each side holds beside its layers (the embeddings, the LM
+/// head). The cut whose larger side is the smallest (the earliest of equals), with a layer on
+/// each side.
+pub(crate) fn balanced_cut(front: u64, layers: &[u64], tail: u64) -> usize {
+    let total: u64 = layers.iter().sum();
+    let (mut best, mut least, mut before) = (1, u64::MAX, 0u64);
+    for k in 1..layers.len() {
+        before += layers[k - 1];
+        let larger = (front + before).max(tail + total - before);
+        if larger < least {
+            (best, least) = (k, larger);
+        }
+    }
+    best
 }
 
 fn f32_bytes(v: &[f32]) -> std::borrow::Cow<'_, [u8]> {
@@ -264,7 +327,7 @@ impl Client {
         hello.extend_from_slice(&(self.key.len() as u32).to_le_bytes());
         hello.extend_from_slice(self.key.as_bytes());
         let m = self.meta;
-        for v in [m.hidden, m.vocab, m.layers, m.bytes, session, fork_of] {
+        for v in [m.hidden, m.vocab, m.layers, m.bytes, m.row, session, fork_of] {
             hello.extend_from_slice(&v.to_le_bytes());
         }
         s.write_all(&hello)?;
@@ -286,7 +349,7 @@ impl Client {
             *g = Some(self.open(0, 0)?.0);
         }
         let conn = g.as_mut().expect("opened above");
-        let r = request(conn, OP_LOGITS, 0, 0, t, &[], 0, hidden).and_then(|()| conn.reply());
+        let r = request(conn, OP_LOGITS, 0, 0, t, &[], 0, hidden, &[]).and_then(|()| conn.reply());
         if r.is_err() {
             *g = None;
         }
@@ -295,7 +358,17 @@ impl Client {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn request(conn: &mut Conn, op: u32, flags: u32, pos: usize, t: usize, spans: &[VisionSpan], aux: u64, rows: &[f32]) -> Result<()> {
+fn request(
+    conn: &mut Conn,
+    op: u32,
+    flags: u32,
+    pos: usize,
+    t: usize,
+    spans: &[VisionSpan],
+    aux: u64,
+    rows: &[f32],
+    extra: &[u8],
+) -> Result<()> {
     let mut head = Vec::with_capacity(32 + spans.len() * 24);
     head.extend_from_slice(&op.to_le_bytes());
     head.extend_from_slice(&flags.to_le_bytes());
@@ -308,7 +381,7 @@ fn request(conn: &mut Conn, op: u32, flags: u32, pos: usize, t: usize, spans: &[
             head.extend_from_slice(&(v as u64).to_le_bytes());
         }
     }
-    send(&mut conn.s, head, &[&f32_bytes(rows)])?;
+    send(&mut conn.s, head, &[&f32_bytes(rows), extra])?;
     Ok(())
 }
 
@@ -341,12 +414,23 @@ impl Sess {
         f(g.as_mut().expect("opened above"))
     }
 
-    /// Sends a pass of `t` rows starting at `pos` without waiting for its answer.
+    /// Sends a pass of `t` rows starting at `pos` (and `extra`, what else the worker's model
+    /// needs of this side's layers) without waiting for its answer.
     #[allow(clippy::too_many_arguments)]
-    pub fn send_run(&self, pos: usize, t: usize, rows: &[f32], spans: &[VisionSpan], entry: Entry, logits: bool, want: Rows) -> Result<()> {
+    pub fn send_run(
+        &self,
+        pos: usize,
+        t: usize,
+        rows: &[f32],
+        spans: &[VisionSpan],
+        extra: &[u8],
+        entry: Entry,
+        logits: bool,
+        want: Rows,
+    ) -> Result<()> {
         let flags = entry as u32 | (logits as u32) << 2 | (want as u32) << 3;
         self.with(|c| {
-            request(c, OP_RUN, flags, pos, t, spans, 0, rows)?;
+            request(c, OP_RUN, flags, pos, t, spans, extra.len() as u64, rows, extra)?;
             c.pending += 1;
             Ok(())
         })
@@ -372,7 +456,7 @@ impl Sess {
     pub fn checkpoint(&self, pos: usize, max: usize) -> Result<()> {
         self.with(|c| {
             c.drain()?;
-            request(c, OP_CHECKPOINT, 0, pos, 0, &[], max as u64, &[])?;
+            request(c, OP_CHECKPOINT, 0, pos, 0, &[], max as u64, &[], &[])?;
             c.reply().map(|_| ())
         })
     }
@@ -409,15 +493,94 @@ pub fn load_front<'a>(
     key: &str,
 ) -> Result<QwenModel<'a>> {
     let cfg = crate::config::QwenConfig::load(dir)?;
-    let meta = Meta {
+    let client = Client::connect(addr, key, qwen_meta(dir, &cfg))?;
+    let k = client.k();
+    QwenModel::load_part(cfg, files, quant, 0..k, Some(client))
+}
+
+/// [`load_front`] for a GLM-5.3 or GLM-5.3-Flash model.
+pub fn load_front_glm5<'a>(
+    dir: &std::path::Path,
+    files: &'a crate::safetensors::ModelFiles,
+    quant: crate::model::Quant,
+    addr: &str,
+    key: &str,
+) -> Result<Glm5Model<'a>> {
+    let cfg = Glm5Config::load(dir)?;
+    let client = Client::connect(addr, key, glm5_meta(dir, &cfg))?;
+    let k = client.k();
+    Glm5Model::load_part(cfg, files, quant, 0..k, Some(client))
+}
+
+pub(crate) fn qwen_meta(dir: &std::path::Path, cfg: &crate::config::QwenConfig) -> Meta {
+    Meta {
         hidden: cfg.hidden_size as u64,
         vocab: cfg.vocab_size as u64,
         layers: cfg.num_hidden_layers as u64,
         bytes: crate::safetensors::checkpoint_bytes(dir),
+        row: cfg.hidden_size as u64,
+    }
+}
+
+pub(crate) fn glm5_meta(dir: &std::path::Path, cfg: &Glm5Config) -> Meta {
+    Meta {
+        hidden: cfg.hidden_size as u64,
+        vocab: cfg.vocab_size as u64,
+        layers: cfg.num_hidden_layers as u64,
+        bytes: crate::safetensors::checkpoint_bytes(dir),
+        // The hyper-connection copies of a token (one for GLM-5.3).
+        row: (cfg.hc_mult * cfg.hidden_size) as u64,
+    }
+}
+
+/// Where a model is cut ([`plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Plan {
+    /// The first layer the worker runs.
+    pub from: usize,
+    /// The model's layers.
+    pub layers: usize,
+    /// The weights each side holds, in bytes (the front's, the worker's), where the tensor
+    /// table gives them per layer (GLM-5.3).
+    pub bytes: Option<(u64, u64)>,
+}
+
+/// Where the worker of `model` would cut it with these options: at [`WorkerOptions::from`], else
+/// where both sides hold as many bytes as the layers allow (GLM-5.3, whose dense and
+/// mixture-of-experts layers differ in size), else at half the layers. Reads the configuration
+/// and the tensor table only.
+pub fn plan(model: &str, opts: &WorkerOptions) -> Result<Plan> {
+    let dir = crate::engine::resolve_model(model, opts.engine.cache_dir.as_deref())?;
+    plan_of(&dir, opts.from).map(|p| p.0)
+}
+
+/// Which model code runs a checkpoint's last layers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Qwen,
+    Glm5,
+}
+
+fn plan_of(dir: &std::path::Path, from: Option<usize>) -> Result<(Plan, Kind)> {
+    let glm = crate::glm5::is_model_type(&crate::config::model_type(dir)?);
+    let (layers, k, bytes) = if glm {
+        let cfg = Glm5Config::load(dir)?;
+        let files = crate::safetensors::ModelFiles::open(dir, false)?;
+        let b = crate::glm5::weight_bytes(&files, &cfg)?;
+        let k = from.unwrap_or_else(|| balanced_cut(b.embed, &b.layers, b.head));
+        let before: u64 = b.layers[..k.min(b.layers.len())].iter().sum();
+        let after: u64 = b.layers.iter().sum::<u64>() - before;
+        (cfg.num_hidden_layers, k, Some((b.embed + before, b.head + after)))
+    } else {
+        let cfg = crate::config::QwenConfig::load(dir)?;
+        (cfg.num_hidden_layers, from.unwrap_or(cfg.num_hidden_layers / 2), None)
     };
-    let client = Client::connect(addr, key, meta)?;
-    let k = client.k();
-    QwenModel::load_part(cfg, files, quant, 0..k, Some(client))
+    if k == 0 || k >= layers {
+        bail!("split-worker: --from {k} leaves nothing for one side (the model has {layers} layers)");
+    }
+    let plan = Plan { from: k, layers, bytes };
+    Ok((plan, if glm { Kind::Glm5 } else { Kind::Qwen }))
 }
 
 // ---- the worker --------------------------------------------------------------------------------
@@ -450,9 +613,9 @@ impl Default for WorkerOptions {
     }
 }
 
-struct Shared {
-    model: &'static QwenModel<'static>,
-    sessions: Mutex<HashMap<u64, Arc<Mutex<QwenSession>>>>,
+struct Shared<M: Tail> {
+    model: &'static M,
+    sessions: Mutex<HashMap<u64, Arc<Mutex<M::Sess>>>>,
     key: String,
     meta: Meta,
     k: usize,
@@ -462,16 +625,15 @@ struct Shared {
 /// A running worker: the last layers of a model, served to a front.
 pub struct Worker {
     addr: SocketAddr,
-    k: usize,
-    layers: usize,
+    plan: Plan,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Worker {
     /// Loads layers `from..` of `model` (a path or a repo id, as the engine takes them; a
-    /// Qwen-path model of dense layers) and serves them on [`WorkerOptions::listen`]. The model
-    /// stays loaded for the life of the process.
+    /// Qwen-path model of dense layers, GLM-5.3 or GLM-5.3-Flash) and serves them on
+    /// [`WorkerOptions::listen`]. The model stays loaded for the life of the process.
     pub fn start(model: &str, opts: &WorkerOptions) -> Result<Worker> {
         if opts.key.is_empty() {
             bail!("split-worker: a key is needed (--key KEY, or OXINFER_SPLIT_KEY): the front gives the same one");
@@ -479,56 +641,41 @@ impl Worker {
         let eo = &opts.engine;
         let dir = crate::engine::resolve_model(model, eo.cache_dir.as_deref())?;
         crate::gpu::ensure(eo.device)?;
-        let cfg = crate::config::QwenConfig::load(&dir)?;
-        let layers = cfg.num_hidden_layers;
-        let k = opts.from.unwrap_or(layers / 2);
-        if k == 0 || k >= layers {
-            bail!("split-worker: --from {k} leaves nothing for one side (the model has {layers} layers)");
-        }
-        let meta = Meta {
-            hidden: cfg.hidden_size as u64,
-            vocab: cfg.vocab_size as u64,
-            layers: layers as u64,
-            bytes: crate::safetensors::checkpoint_bytes(&dir),
-        };
+        let (plan, kind) = plan_of(&dir, opts.from)?;
+        let range = plan.from..plan.layers;
         // Mapped: the first layers' weights are never read here.
         let files: &'static crate::safetensors::ModelFiles = Box::leak(Box::new(crate::safetensors::ModelFiles::open(&dir, false)?));
-        let model: &'static QwenModel<'static> = Box::leak(Box::new(QwenModel::load_part(cfg, files, eo.quant, k..layers, None)?));
-        let listener = TcpListener::bind(&opts.listen).with_context(|| format!("split-worker: bind {}", opts.listen))?;
-        listener.set_nonblocking(true)?;
-        let addr = listener.local_addr()?;
-        let shared = Arc::new(Shared {
-            model,
-            sessions: Mutex::new(HashMap::new()),
-            key: opts.key.clone(),
-            meta,
-            k,
-            log: opts.log,
-        });
+        let listen = || -> Result<TcpListener> {
+            let listener = TcpListener::bind(&opts.listen).with_context(|| format!("split-worker: bind {}", opts.listen))?;
+            listener.set_nonblocking(true)?;
+            Ok(listener)
+        };
         let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let thread = std::thread::Builder::new().name("oxinfer-split".into()).spawn(move || {
-            while !stopped.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((s, peer)) => {
-                        let shared = shared.clone();
-                        let _ = std::thread::Builder::new().name("oxinfer-split-conn".into()).spawn(move || {
-                            if let Err(e) = serve(&shared, s)
-                                && shared.log
-                            {
-                                eprintln!("[split-worker: {peer}: {e:#}]");
-                            }
-                        });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
-                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
-                }
+        let (addr, thread) = match kind {
+            Kind::Qwen => {
+                let cfg = crate::config::QwenConfig::load(&dir)?;
+                let meta = qwen_meta(&dir, &cfg);
+                let model: &'static QwenModel<'static> = Box::leak(Box::new(QwenModel::load_part(cfg, files, eo.quant, range, None)?));
+                let listener = listen()?;
+                (
+                    listener.local_addr()?,
+                    accept(model, listener, meta, opts, plan.from, stop.clone())?,
+                )
             }
-        })?;
+            Kind::Glm5 => {
+                let cfg = Glm5Config::load(&dir)?;
+                let meta = glm5_meta(&dir, &cfg);
+                let model: &'static Glm5Model<'static> = Box::leak(Box::new(Glm5Model::load_part(cfg, files, eo.quant, range, None)?));
+                let listener = listen()?;
+                (
+                    listener.local_addr()?,
+                    accept(model, listener, meta, opts, plan.from, stop.clone())?,
+                )
+            }
+        };
         Ok(Worker {
             addr,
-            k,
-            layers,
+            plan,
             stop,
             thread: Some(thread),
         })
@@ -541,7 +688,12 @@ impl Worker {
 
     /// The layers it runs: `from..total`.
     pub fn layers(&self) -> (usize, usize) {
-        (self.k, self.layers)
+        (self.plan.from, self.plan.layers)
+    }
+
+    /// Where the model is cut, and what each side holds.
+    pub fn plan(&self) -> Plan {
+        self.plan
     }
 
     /// Blocks until the worker stops.
@@ -556,6 +708,44 @@ impl Worker {
         self.stop.store(true, Ordering::Relaxed);
         self.wait();
     }
+}
+
+/// Serves `model` to the fronts that connect to `listener`, a thread each, until `stop`.
+fn accept<M: Tail>(
+    model: &'static M,
+    listener: TcpListener,
+    meta: Meta,
+    opts: &WorkerOptions,
+    k: usize,
+    stop: Arc<AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>> {
+    let shared = Arc::new(Shared {
+        model,
+        sessions: Mutex::new(HashMap::new()),
+        key: opts.key.clone(),
+        meta,
+        k,
+        log: opts.log,
+    });
+    let thread = std::thread::Builder::new().name("oxinfer-split".into()).spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((s, peer)) => {
+                    let shared = shared.clone();
+                    let _ = std::thread::Builder::new().name("oxinfer-split-conn".into()).spawn(move || {
+                        if let Err(e) = serve(&shared, s)
+                            && shared.log
+                        {
+                            eprintln!("[split-worker: {peer}: {e:#}]");
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    })?;
+    Ok(thread)
 }
 
 fn answer(s: &mut TcpStream, r: Result<(usize, Vec<f32>, Vec<f32>)>) -> std::io::Result<()> {
@@ -577,7 +767,7 @@ fn answer(s: &mut TcpStream, r: Result<(usize, Vec<f32>, Vec<f32>)>) -> std::io:
     send(s, head, &[&f32_bytes(&rows), &f32_bytes(&logits)])
 }
 
-fn serve(sh: &Arc<Shared>, mut s: TcpStream) -> Result<()> {
+fn serve<M: Tail>(sh: &Arc<Shared<M>>, mut s: TcpStream) -> Result<()> {
     s.set_nonblocking(false)?;
     s.set_nodelay(true)?;
     // The hello within a few seconds; a front may then stay silent for as long as it lives.
@@ -589,11 +779,11 @@ fn serve(sh: &Arc<Shared>, mut s: TcpStream) -> Result<()> {
     }
     let n = read_u32(&mut s)? as usize;
     let key = read_text(&mut s, n)?;
-    let mut v = [0u64; 6];
+    let mut v = [0u64; 7];
     for x in &mut v {
         *x = read_u64(&mut s)?;
     }
-    let [hidden, vocab, layers, bytes, session, fork_of] = v;
+    let [hidden, vocab, layers, bytes, row, session, fork_of] = v;
     let hello = |s: &mut TcpStream, status: u32, msg: &str| -> std::io::Result<()> {
         let mut out = status.to_le_bytes().to_vec();
         out.extend_from_slice(&(msg.len() as u32).to_le_bytes());
@@ -612,11 +802,12 @@ fn serve(sh: &Arc<Shared>, mut s: TcpStream) -> Result<()> {
         vocab,
         layers,
         bytes,
+        row,
     };
     if theirs != sh.meta {
         let msg = format!(
-            "not the same model: the front has hidden {hidden}, vocabulary {vocab}, {layers} layers, {bytes} bytes; the worker hidden {}, vocabulary {}, {} layers, {} bytes",
-            sh.meta.hidden, sh.meta.vocab, sh.meta.layers, sh.meta.bytes
+            "not the same model: the front has hidden {hidden}, vocabulary {vocab}, {layers} layers, {bytes} bytes, rows of {row}; the worker hidden {}, vocabulary {}, {} layers, {} bytes, rows of {}",
+            sh.meta.hidden, sh.meta.vocab, sh.meta.layers, sh.meta.bytes, sh.meta.row
         );
         hello(&mut s, 1, &msg)?;
         bail!("{msg}");
@@ -640,7 +831,7 @@ fn serve(sh: &Arc<Shared>, mut s: TcpStream) -> Result<()> {
     };
     hello(&mut s, 0, "")?;
     s.set_read_timeout(None)?;
-    let h = sh.meta.hidden as usize;
+    let (h, row) = (sh.meta.hidden as usize, sh.meta.row as usize);
     let r = (|| -> Result<()> {
         loop {
             let op = match read_u32(&mut s) {
@@ -661,19 +852,29 @@ fn serve(sh: &Arc<Shared>, mut s: TcpStream) -> Result<()> {
                 let (start, gh, gw) = (read_u64(&mut s)? as usize, read_u64(&mut s)? as usize, read_u64(&mut s)? as usize);
                 spans.push(VisionSpan { start, gh, gw });
             }
-            let rows = read_f32s(&mut s, t * h)?;
+            let rows = read_f32s(&mut s, t * if op == OP_LOGITS { h } else { row })?;
+            // What else a pass carries (`aux` is its length; a checkpoint's is its count).
+            let mut extra = Vec::new();
+            if op == OP_RUN {
+                if aux > 1 << 30 {
+                    bail!("bad request ({aux} more bytes)");
+                }
+                extra.resize(aux as usize, 0u8);
+                s.read_exact(&mut extra)?;
+            }
             let out = match op {
-                OP_LOGITS => Ok((0, Vec::new(), sh.model.logits(&rows, t))),
+                OP_LOGITS => Ok((0, Vec::new(), sh.model.head(&rows, t))),
                 OP_RUN | OP_CHECKPOINT => match &sess {
                     None => Err(anyhow!("no session on this connection")),
                     Some(sess) => {
                         let mut g = lock(sess);
                         if op == OP_CHECKPOINT {
-                            if g.pos == pos {
-                                g.checkpoint(aux as usize);
+                            let at = sh.model.position(&g);
+                            if at == pos {
+                                sh.model.checkpoint(&mut g, aux as usize);
                                 Ok((pos, Vec::new(), Vec::new()))
                             } else {
-                                Err(anyhow!("checkpoint of position {pos}: the worker's session is at {}", g.pos))
+                                Err(anyhow!("checkpoint of position {pos}: the worker's session is at {at}"))
                             }
                         } else {
                             let entry = match flags & 3 {
@@ -686,9 +887,19 @@ fn serve(sh: &Arc<Shared>, mut s: TcpStream) -> Result<()> {
                                 1 => Rows::Last,
                                 _ => Rows::All,
                             };
+                            let pass = Pass {
+                                pos,
+                                t,
+                                rows,
+                                spans: &spans,
+                                extra: &extra,
+                                entry,
+                                logits: flags & 4 != 0,
+                                want,
+                            };
                             sh.model
-                                .tail_run(&mut g, pos, &rows, t, &spans, entry, flags & 4 != 0, want)
-                                .map(|(rows, logits)| (g.pos, rows, logits))
+                                .run(&mut g, pass)
+                                .map(|(rows, logits)| (sh.model.position(&g), rows, logits))
                         }
                     }
                 },
@@ -738,12 +949,7 @@ mod tests {
     }
 
     fn meta(dir: &std::path::Path, cfg: &QwenConfig) -> Meta {
-        Meta {
-            hidden: cfg.hidden_size as u64,
-            vocab: cfg.vocab_size as u64,
-            layers: cfg.num_hidden_layers as u64,
-            bytes: crate::safetensors::checkpoint_bytes(dir),
-        }
+        qwen_meta(dir, cfg)
     }
 
     /// The whole model, and its front with a worker running the layers from `from`.
@@ -829,6 +1035,20 @@ mod tests {
             same_as_whole(&dir, 1);
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// The cut by weight: where the larger side is the smallest.
+    #[test]
+    fn balanced() {
+        // Three heavy layers first: half the layers would leave 31 against 4.
+        assert_eq!(balanced_cut(1, &[10, 10, 10, 1, 1, 1], 1), 2);
+        assert_eq!(balanced_cut(0, &[1, 1, 1, 1], 0), 2);
+        // What a side holds beside its layers counts.
+        assert_eq!(balanced_cut(5, &[2, 2, 2, 2], 0), 1);
+        assert_eq!(balanced_cut(0, &[2, 2, 2, 2], 5), 3);
+        // A layer on each side, whatever they weigh.
+        assert_eq!(balanced_cut(0, &[1, 100], 0), 1);
+        assert_eq!(balanced_cut(0, &[100, 1, 1], 0), 1);
     }
 
     /// The worker refuses another key and another model; a front says what it cannot do.

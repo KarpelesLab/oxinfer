@@ -1688,6 +1688,98 @@ fn touch(addr: usize, len: usize, page: usize) {
     std::hint::black_box(s);
 }
 
+/// Reads ranges of mapped weights into memory on background threads, in address order: what one
+/// side of a model split across two machines ([`crate::split`]) does behind its load, so that
+/// its layers and routed experts are in the page cache before the passes ask for them one fault
+/// at a time. Dropping it stops the threads and waits for them.
+pub(crate) struct Warm {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    left: Arc<AtomicU64>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Warm {
+    /// Starts reading `ranges` (address, bytes) with `threads` threads; `done` is called once,
+    /// when all of them were read, with their bytes and how many of those are in memory then
+    /// (None where the system does not say; fewer than were read when the machine is short of
+    /// memory). The ranges must stay mapped for as long as the value lives.
+    pub(crate) fn start(mut ranges: Vec<(usize, usize)>, threads: usize, done: impl FnOnce(u64, Option<u64>) + Send + 'static) -> Warm {
+        const STEP: usize = 8 << 20;
+        ranges.sort_unstable();
+        let mut chunks = Vec::new();
+        for (addr, len) in ranges {
+            let mut o = 0;
+            while o < len {
+                let n = (len - o).min(STEP);
+                chunks.push((addr + o, n));
+                o += n;
+            }
+        }
+        let total: u64 = chunks.iter().map(|c| c.1 as u64).sum();
+        let threads = threads.clamp(1, chunks.len().max(1));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let left = Arc::new(AtomicU64::new(threads as u64));
+        let (chunks, next) = (Arc::new(chunks), Arc::new(AtomicU64::new(0)));
+        let done = Arc::new(Mutex::new(Some(done)));
+        let page = sys::page_size();
+        let handles = (0..threads)
+            .filter_map(|_| {
+                let (stop, chunks, next, done) = (stop.clone(), chunks.clone(), next.clone(), done.clone());
+                let (left, unstarted) = (left.clone(), left.clone());
+                let run = move || {
+                    while !stop.load(Relaxed) {
+                        let Some(&(addr, len)) = chunks.get(next.fetch_add(1, Relaxed) as usize) else {
+                            break;
+                        };
+                        let first = addr & !(page - 1);
+                        sys::willneed(first, addr + len - first);
+                        touch(first, addr + len - first, page);
+                    }
+                    if left.fetch_sub(1, Relaxed) == 1
+                        && !stop.load(Relaxed)
+                        && let Some(f) = done.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        let resident = chunks
+                            .iter()
+                            .map(|&(addr, len)| {
+                                let first = addr & !(page - 1);
+                                sys::resident_bytes(first, addr + len - first, page).map(|b| b.min(len as u64))
+                            })
+                            .sum::<Option<u64>>();
+                        f(total, resident);
+                    }
+                };
+                match std::thread::Builder::new().name("oxinfer-warm".into()).spawn(run) {
+                    Ok(h) => Some(h),
+                    Err(_) => {
+                        unstarted.fetch_sub(1, Relaxed);
+                        None
+                    }
+                }
+            })
+            .collect();
+        Warm {
+            stop,
+            left,
+            threads: handles,
+        }
+    }
+
+    /// Whether everything was read (or the threads were stopped).
+    pub(crate) fn done(&self) -> bool {
+        self.left.load(Relaxed) == 0
+    }
+}
+
+impl Drop for Warm {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android"))]
 mod sys {
     use super::Span;
@@ -1784,6 +1876,11 @@ mod sys {
         }
     }
 
+    /// Asks the kernel to read the mapped range `[addr, addr + len)` (page-aligned) ahead.
+    pub fn willneed(addr: usize, len: usize) {
+        unsafe { madvise(addr as *mut c_void, len, MADV_WILLNEED) };
+    }
+
     pub fn pread(f: &std::fs::File, s: Span, scratch: &mut Vec<u8>) {
         use std::os::unix::fs::FileExt;
         scratch.resize(s.len, 0);
@@ -1836,6 +1933,7 @@ mod sys {
         false
     }
     pub fn advise(_f: &std::fs::File, _s: Span) {}
+    pub fn willneed(_addr: usize, _len: usize) {}
     pub fn pread(_f: &std::fs::File, _s: Span, _scratch: &mut Vec<u8>) {}
     pub fn lock(_s: Span) -> bool {
         false

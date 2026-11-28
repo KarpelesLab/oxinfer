@@ -3,7 +3,7 @@
 
 use super::{QwenModel, QwenSession, VisionSpan};
 use crate::config::QwenConfig;
-use crate::split::{Client, Entry, Reply, Rows};
+use crate::split::{Client, Entry, Pass, Reply, Rows};
 use anyhow::{Result, bail};
 use std::sync::Arc;
 
@@ -87,7 +87,7 @@ impl QwenModel<'_> {
         let (pos, t) = (sess.pos, tokens.len());
         let rows = self.front_rows(sess, tokens, mm, entry);
         let sp = sess.split.as_ref().expect("a front session");
-        let r = sp.send_run(pos, t, &rows, &sess.spans, entry, logits, want).and_then(|()| {
+        let r = sp.send_run(pos, t, &rows, &sess.spans, &[], entry, logits, want).and_then(|()| {
             if !logits && want == Rows::None {
                 return Ok(Reply {
                     rows: Vec::new(),
@@ -107,7 +107,7 @@ impl QwenModel<'_> {
             let pos = s.pos;
             let rows = self.front_rows(s, &[tok], &[], Entry::Forward);
             let sp = s.split.as_ref().expect("a front session");
-            if let Err(e) = sp.send_run(pos, 1, &rows, &s.spans, Entry::Forward, true, Rows::None) {
+            if let Err(e) = sp.send_run(pos, 1, &rows, &s.spans, &[], Entry::Forward, true, Rows::None) {
                 panic!("split: the worker failed at position {pos}: {e:#}");
             }
         }
@@ -186,5 +186,24 @@ impl QwenModel<'_> {
         };
         let l = if logits { self.logits(&hs[(t - 1) * h..], 1) } else { Vec::new() };
         Ok((keep(hs), l))
+    }
+}
+
+impl crate::split::Tail for QwenModel<'static> {
+    type Sess = QwenSession;
+    fn new_session(&self) -> QwenSession {
+        QwenModel::new_session(self)
+    }
+    fn position(&self, sess: &QwenSession) -> usize {
+        sess.pos
+    }
+    fn checkpoint(&self, sess: &mut QwenSession, max: usize) {
+        sess.checkpoint(max)
+    }
+    fn head(&self, hidden: &[f32], t: usize) -> Vec<f32> {
+        self.logits(hidden, t)
+    }
+    fn run(&self, sess: &mut QwenSession, pass: Pass) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.tail_run(sess, pass.pos, &pass.rows, pass.t, pass.spans, pass.entry, pass.logits, pass.want)
     }
 }
