@@ -635,8 +635,9 @@ impl Glm5Session {
     /// or the session is not [checkpointable](Glm5Session::checkpointable)), keeping at most
     /// `max`: past that the lowest one (a shared prefix, say) and the newest stay, the second
     /// lowest goes. Each holds the KDA layers' states and convolution histories and the
-    /// indexers' incomplete pools: 143 MB for GLM-5.3-Flash (34 layers of 64 heads of 128 x
-    /// 128). The other half of a split model takes its own, of the same position.
+    /// indexers' incomplete pools: 153 MB for GLM-5.3-Flash (34 layers of 64 heads of 128 x
+    /// 128, 4.2 MB, and 0.3 MB of history). The other half of a split model takes its own, of
+    /// the same position.
     pub fn checkpoint(&mut self, max: usize) {
         let pos = self.pos;
         if max == 0 || pos == 0 || self.free || self.has_checkpoint(pos) {

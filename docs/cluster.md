@@ -6,8 +6,8 @@ Two machines joined by a fast link can run oxinfer together in two ways:
   other machine's server when that one has the model, the conversation or the free capacity.
   Every model kind, every endpoint with a `model`.
 - **A split model**: one chat model's layers on both machines, the first on one, the rest on the
-  other, for a model that does not fit in one machine's memory. Dense Qwen-path models only
-  (Qwen3, Qwen3.5 / 3.6 / 3.8, Llama 3), plain decoding only.
+  other, for a model that does not fit in one machine's memory. Dense Qwen-path models (Qwen3,
+  Qwen3.5 / 3.6 / 3.8, Llama 3), GLM-5.3 and GLM-5.3-Flash; plain decoding only.
 
 Everything here was measured on two DGX Sparks (GB10, 121 GB unified memory, CUDA 13, Ubuntu
 24.04, aarch64) joined by their two 200 Gb/s ports with a direct cable, `10.100.80.1` and
@@ -232,7 +232,7 @@ Limits:
 ## A split model: one model, two machines
 
 ```sh
-# machine B: the last layers (by default the second half), on the link's address
+# machine B: the last layers, on the link's address
 oxinfer split-worker /path/to/model.gguf --listen 10.100.80.2:8092 --key "$KEY"
 
 # machine A: the first layers, and everything else (tokenizer, sampling, the API)
@@ -240,17 +240,29 @@ oxinfer serve --model big=/path/to/model.gguf,split=10.100.80.2:8092,split_key="
 ```
 
 Both machines hold the same model files (the worker checks the hidden size, the vocabulary, the
-number of layers and the files' size). The worker runs layers `K..L`, the final norm and the LM
-head (`--from K`, default half the layers); the front asks it for `K` and loads the embeddings
-and layers `0..K`. The weights are mapped, so each side reads its own layers only. Each side
-keeps the caches of its layers. `split_key` defaults to `$OXINFER_SPLIT_KEY`, as the worker's
-`--key` does; a worker does not start without one. As for peers: plain TCP, the key and the
-hidden states in the clear, for a cable and nothing wider.
+number of layers, the files' size and the size of a row). The worker runs layers `K..L`, the
+final norm and the LM head; the front asks it for `K` and loads the embeddings and layers
+`0..K`. `K` is `--from K`, else half the layers, and for GLM-5.3 and GLM-5.3-Flash, whose
+layers differ in size (three dense ones, then mixture-of-experts), the cut that leaves the
+larger side as small as the layers allow, by the bytes of each layer's tensors with the
+embeddings counted on the front and the LM head on the worker. `oxinfer split-worker MODEL
+--plan` prints the cut and what each side holds, and stops. The weights are mapped, so each side
+reads its own layers only. Each side keeps the caches of its layers. `split_key` defaults to
+`$OXINFER_SPLIT_KEY`, as the worker's `--key` does; a worker does not start without one. As for
+peers: plain TCP, the key and the hidden states in the clear, for a cable and nothing wider.
 
 Each pass, the front runs its layers and sends the residual stream after layer `K - 1` as raw
 `f32` rows; the worker answers with the logits, or the final hidden states, that the caller
 asked for. `f32`, not `f16`: nothing is rounded on the way, so the two halves compute exactly
 what one machine does (see the checks below), and the payload is too small to matter (above).
+A row is what the layers pass each other for one token: the hidden state, or the four
+hyper-connection copies of it that are GLM-5.3-Flash's residual stream (16,384 floats, 64 KB a
+token). Nothing else of the first layers is needed by the rest, with one exception that
+GLM-5.3-Flash's published layers do not have: a GLM-5.3 attention layer without an indexer of
+its own reuses the choice of the last one before it, and when that one is on the other side of
+the cut the choice (the positions each query of the pass attends to) follows the rows. The
+position a pass starts at is in its header; the KDA states, the latent caches and the indexer's
+pools are each layer's own and stay on its side.
 
 - **Decoding** takes the two halves in turn: one stream is no faster than on one machine. Its
   worth is the memory: a model up to about twice one machine's.
@@ -271,7 +283,8 @@ once, so the cut between layers is the one to extend to those models.
 
 Not supported with `split` (refused at load, or off): MTP and DSpark drafts, prompt lookup, LoRA
 adapters and profiles' adapters, interventions, weight streaming, the prompt cache and session
-snapshots, mixture-of-experts layers, Qwen4-Exp, LFM3, MiniMax's lightning attention, Granite 3.
+snapshots, the Qwen path's mixture-of-experts layers, Qwen4-Exp, LFM3, MiniMax's lightning
+attention, Granite 3.
 Images were not tried. If the worker stops, the requests in flight fail (the engine panics on
 their threads with the worker's error) and the model has to be loaded again once the worker is
 back: its half of every session is gone. A layer split of the automatic kind (when a model does
@@ -287,6 +300,13 @@ The split model gives the bits of the whole one:
   after decode steps, after a checkpoint and a cut back to it, from a copied session, from a
   batched step of two sessions, and the tokens of a three-request conversation through the
   engine with its cache reuse.
+- The same in the tests of `src/glm5.rs`, with tiny random GLM-5.3-Flash (KDA and MLA layers,
+  hyper-connections, pools, a sparse indexer) and GLM-5.3 checkpoints cut before every layer:
+  before a layer with an indexer, before one that reuses the choice made on the other side
+  (which then crosses), before a KDA layer. The logits after a prompt read in chunks, after
+  greedy steps, after a checkpoint and a cut back to it, the final hidden states of a pass,
+  two copies of a session, and a three-request conversation through the engine (a tokenizer
+  with the chat format's tokens), which goes back to its checkpoints on both sides.
 - On the two Sparks (CUDA on both), with `unsloth/Qwen3.8-27B-GGUF`'s `UD-Q4_K_M` (16.6 GB, 64
   layers, 32 on each machine): the logits after the prompt, after each of 64 greedy steps and
   after each of 64 steps of 4 sessions at once, 129 rows of 248,320, written to a file by the
@@ -326,8 +346,79 @@ the whole one on the front's machine, and `N` chat requests at once of 200 token
 server with the same plain decoding (`draft=none,lookup=0`) 10.6 for 1 and 14.0 for 4 (one run
 each).
 
-**A model larger than one machine was not run.** The nearest one the Qwen path loads is
-Llama-3.3-70B at `f16` (`bartowski/Llama-3.3-70B-Instruct-GGUF`, four files, 141 GB); the two
-Sparks downloaded at 6.1 and 2.7 MB/s at the same time (one uplink), which makes it four and a
-half hours, and it was not started. What the 27B model forced to split does not show: the load
-time and the page-cache behaviour when each half is most of a machine's memory.
+On the Qwen path a model larger than one machine was not run: the nearest one it loads is
+Llama-3.3-70B at `f16` (`bartowski/Llama-3.3-70B-Instruct-GGUF`, four files, 141 GB), which was
+not downloaded. After the handshake took the size of a row (what GLM-5.3-Flash needed), the 27B
+comparison was run once more (a 4096-token prompt, 32 greedy steps, 32 steps of 4 sessions, 65
+rows of logits): identical, 818 tok/s for the prompt on one Spark and 1038 split.
+
+### GLM-5.3-Flash at 4 bits
+
+`ggml-org/GLM-5.3-Flash-GGUF`'s `Q4_K` is 181.4 GB (a 9 MB file with the metadata, and one with
+the tensors): half as much again as a Spark's memory. One Spark can only stream it from disk
+([streaming](streaming.md#streaming-weights-from-flash-models-larger-than-ram)); two hold it.
+
+```sh
+# on 10.100.80.2: layers 24..45, the final norm and the LM head
+oxinfer split-worker GLM-5.3-Flash-Q4_K-00001-of-00002.gguf --listen 10.100.80.2:8092 \
+    --key "$KEY" --device cpu
+# on 10.100.80.1: the embeddings, layers 0..24 and the conversation
+cargo run --release --example split_chat -- GLM-5.3-Flash-Q4_K-00001-of-00002.gguf --wait \
+    --save split device=cpu split=10.100.80.2:8092 split_key="$KEY"
+# one Spark alone, streaming (`split_chat` without `split`), and the two replies compared
+cargo run --release --example split_chat -- GLM-5.3-Flash-Q4_K-00001-of-00002.gguf \
+    --save whole device=cpu
+cmp split.turn1 whole.turn1
+```
+
+(`split_chat` is the engine with `key=value` options; a server's model takes the same ones,
+`--model glm=FILE,device=cpu,split=10.100.80.2:8092,split_key=KEY`, which was not tried for
+GLM-5.3.)
+
+- **The cut** is by bytes (`split-worker --plan`, from the file's tensor table): layer 24 of
+  45, 91.2 GB on the front (the embeddings and 24 layers, three of them dense) and 90.2 GB on
+  the worker (21 layers and the LM head). Half the layers (`--from 22`) would be 82.6 and
+  98.7 GB; `--from 23` 86.9 and 94.5.
+- **Each side reads its half into memory behind the load**, four threads in file order, and
+  says when it has (`[split: layers 0..24 read, ...]`; `Engine::split_ready`; `split_chat
+  --wait`). Without it a pass meets the disk at every routed expert it uses for the first time
+  (8 of 288 per token and layer, 14 MB each). `OXINFER_SPLIT_WARM=0` leaves the reading to the
+  passes. The other half of the file is mapped and never read.
+- **Each pass** sends 64 KB a token (the four copies) and, for a decode step, reads the
+  154,880 logits back (620 KB): by the link's figures above, about a millisecond a token.
+- **A conversation goes back to its checkpoints on both sides**: the worker takes one when the
+  front does (81 MB of KDA states and convolution histories on the front and 72 MB on the
+  worker with this cut: 18 and 16 KDA layers) and goes back when a pass names an earlier
+  position.
+- **`device=cpu` on both sides** is what to ask for. The GLM-5.3 code has no CUDA path of its
+  own: with a device its matrices go through the general offload, which takes passes of 32
+  tokens or more (prompt chunks; a decode step runs on the CPU either way) and copies each
+  matrix it uses into device memory, which on a Spark is the same memory the mapped file's
+  pages are in.
+
+**The real weights were not run.** The file was still on its way to the two Sparks (181 GB
+through one uplink) when the site's link to here went down, and stayed down. What was run is
+the real file's metadata and tensor table with a hole in place of the data, so that every
+weight is a zero, on the two Sparks with the commands above:
+
+- Both sides load (0.5 to 0.8 s) and read their halves behind the load: 90.3 GB on the front,
+  90.0 GB on the worker (5 to 11 s for a hole; a disk's time was not measured). The processes
+  showed 84 to 85 GB resident each while `mincore` counted all of the 90: the gap was not
+  explained.
+- A conversation runs through the engine with the file's tokenizer and template: a prompt of
+  76 tokens, 160 tokens of reply, and a second turn that takes 75 of its 110 prompt tokens
+  from the checkpoint; with thinking 75 prompt tokens; with the built-in tools 341.
+- With zeros every token routes to the same experts and the reply is one token repeated: the
+  speeds say nothing of the model's. They do bound the split's own cost: 45 to 49 prompt
+  tokens/s and 7.2 decode tokens/s split, 7.26 decode tokens/s for the same hole streamed on
+  one Spark (`split_bench`, a 64-token prompt).
+- With `device=cuda` on both sides the 76-token prompt took 10.2 s the first time against
+  1.7 s on the CPU (the first copies of the matrices; 3.4 GB more in use on the worker), and
+  decoding stayed at 7.2 tokens/s. A long prompt on the device was not tried.
+
+Not measured, then, and to be read from the commands above once the file is there: the load
+time from disk and the memory with real pages, the prompt and decode speed, the same on one
+Spark streaming (the gain), whether the reply is coherent, and that the split model's tokens
+and log probabilities on the real weights are the whole model's (`cmp` of the `--save` files;
+`split_bench --dump` for whole rows of logits). The bit-identity is checked on the tiny models
+only (above).

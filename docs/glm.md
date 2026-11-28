@@ -51,6 +51,15 @@ and video are refused), the MTP layer (`layers.45`, the `mtp-*` GGUF files; tran
 run it either, so there is no reference), and speculative decoding of any kind: the KDA state
 cannot go back to an earlier position, which a rejected draft needs.
 
+A conversation does go back, to a checkpoint: the engine keeps the KDA states, the convolution
+histories and the indexers' incomplete pools of a few positions (`prompt_checkpoints`, 2 by
+default, as for Qwen3.5; 153 MB each for GLM-5.3-Flash: 34 layers of 64 heads of 128 x 128,
+4.2 MB, and 0.3 MB of history), taken at the end of the prefix every conversation with the same
+system prompt and tools shares and before the prompt's last token. The next turn, whose
+rendering of the last reply is not the tokens the model wrote (its thinking goes), or the same
+request again, starts from there instead of from the first token. A session that went back gives
+the bits of one that never went further (a unit test on the tiny models).
+
 ## Checkpoints
 
 - The safetensors releases (zai-org/GLM-5.3-Flash and nex-agi/Nex-N2.6, 328 GB; zai-org/GLM-5.3,
@@ -78,6 +87,19 @@ machine decodes at 1.9 to 2.7 tokens/s (32 threads).
 
 Prompt lookup (on by default elsewhere) is off for GLM-5.3-Flash: it verifies a draft in one
 pass and rolls back what the model refutes, and the KDA state cannot go back.
+
+## Across two machines
+
+A checkpoint larger than one machine's memory can be held by two: the engine option
+`split=HOST:PORT` loads the embeddings and the first layers and leaves the rest to an `oxinfer
+split-worker` on the other machine ([Two machines](cluster.md#a-split-model-one-model-two-machines)).
+What crosses the cut is the residual stream, four hyper-connection copies of each token for
+GLM-5.3-Flash (64 KB); the KDA states, the latent caches and the indexer's pools stay with their
+layers, and the indexer's choice crosses only where a layer without an indexer follows the cut
+(GLM-5.3; never in GLM-5.3-Flash's published layers). The cut is chosen by bytes: layer 24 of 45
+for ggml-org's Q4_K (91.2 and 90.2 GB), which two machines of 121 GB hold. On the tiny models
+the split model's logits are the whole model's bit for bit; the real weights were not run split
+(see there).
 
 ```sh
 ./target/release/oxinfer --model unsloth/GLM-5.3-Flash-GGUF:UD-Q2_K_XL -p "Why is the sky blue?"
