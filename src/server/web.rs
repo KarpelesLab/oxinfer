@@ -44,6 +44,7 @@ mod update;
 
 pub use update::{RESTART_ENV, Restart, allow_self_update};
 use update::{Updates, start_update, update_status};
+pub(crate) use update::{busy_reason, can_self_update, update_now};
 
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, ModelSpec, Output};
 use crate::server::registry::{Stage, detect_path};
@@ -83,7 +84,7 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
 }
 
 /// This machine's name (for the page title), without a `.local` / `.localdomain` suffix.
-fn hostname() -> Option<String> {
+pub(crate) fn hostname() -> Option<String> {
     #[cfg(unix)]
     let name = {
         unsafe extern "C" {

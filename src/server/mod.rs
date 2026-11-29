@@ -43,6 +43,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod activity;
+pub mod cluster;
 pub mod http;
 mod learn;
 mod media;
@@ -356,6 +357,10 @@ pub struct ServerOptions {
     /// server's own [`ServerOptions::api_key`]); a peer that answers without a key is not used.
     /// See docs/cluster.md.
     pub peers: Vec<PeerSpec>,
+    /// The cluster this server is a member of (keys `cluster`, `cluster_listen`, `cluster_dir`,
+    /// `join`, `cluster_secret`, `cluster_advertise`): see [`cluster::ClusterOptions`] and
+    /// docs/cluster.md.
+    pub cluster: cluster::ClusterOptions,
 }
 
 /// [`ServerOptions::parallel`]'s default.
@@ -394,6 +399,7 @@ impl Default for ServerOptions {
             learn_dir: Some(default_learn_dir()),
             opencode_context: None,
             peers: Vec::new(),
+            cluster: Default::default(),
         }
     }
 }
@@ -446,6 +452,13 @@ impl ServerOptions {
         "learn_dir",
         "opencode_context",
         "peer",
+        "cluster",
+        "cluster_resume",
+        "cluster_listen",
+        "cluster_dir",
+        "join",
+        "cluster_secret",
+        "cluster_advertise",
         "config",
     ];
 
@@ -530,6 +543,16 @@ impl ServerOptions {
                 }
             }
             "peer" | "peers" => self.peers.push(PeerSpec::parse(value)?),
+            "cluster" => {
+                self.cluster.enabled = parse_bool(key, value)?;
+                self.cluster.resume &= self.cluster.enabled;
+            }
+            "cluster_resume" => self.cluster.resume = parse_bool(key, value)?,
+            "cluster_listen" => self.cluster.listen = opt_str(value),
+            "cluster_dir" => self.cluster.dir = opt_str(value).map(PathBuf::from),
+            "join" => self.cluster.join = opt_str(value),
+            "cluster_secret" => self.cluster.secret = opt_str(value),
+            "cluster_advertise" => self.cluster.advertise.extend(opt_str(value)),
             "config" => {
                 let text = std::fs::read_to_string(value).with_context(|| format!("config: {value}"))?;
                 let v: Value = serde_json::from_str(&text).with_context(|| format!("config: {value}"))?;
@@ -615,6 +638,9 @@ pub struct ApiRequest {
     /// server's name for the request): it runs here, whatever [`ServerOptions::peers`] says, and
     /// that server can cancel it by this name (`POST /v1/cluster/cancel`).
     pub forwarded: Option<String>,
+    /// The request came over a cluster link from this member (its node id), which the link
+    /// authenticated: it stands in for the API key.
+    pub cluster: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -633,6 +659,7 @@ impl ApiRequest {
             peer: None,
             user_agent: None,
             session: None,
+            cluster: None,
             forwarded: None,
             body,
         }
@@ -828,8 +855,10 @@ pub struct Api {
     snap_index: std::sync::Mutex<status::SnapIndex>,
     /// The profiles' logs and adapters ([`ServerOptions::learn_dir`]).
     learn: learn::Learn,
-    /// The other servers requests may go to ([`ServerOptions::peers`]).
+    /// The other servers requests may go to ([`ServerOptions::peers`], and the cluster's members).
     peers: Arc<peer::Peers>,
+    /// This server's part in a cluster ([`ServerOptions::cluster`]).
+    cluster: Arc<cluster::Cluster>,
 }
 
 impl Api {
@@ -856,8 +885,10 @@ impl Api {
         models.parallel = opts.parallel;
         models.session_cache = opts.session_cache;
         let peers = peer::Peers::new(&opts)?;
+        let cluster = cluster::Cluster::new(&opts)?;
         let api = Arc::new(Api {
             peers,
+            cluster,
             models,
             web: opts.web.then(|| web::WebState::new(&opts)),
             signer: sign::ThinkingSigner::new(opts.thinking_key.as_deref()),
@@ -881,6 +912,7 @@ impl Api {
                 api.models.sweep(api.opts.idle_unload);
             }
         });
+        api.cluster.attach(&api)?;
         // The peers' state before the first request, then kept current.
         api.peers.refresh();
         peer::spawn_poller(&api);
@@ -972,6 +1004,14 @@ impl Api {
         status::status_json(self)
     }
 
+    /// Ends this server's part in its cluster ([`ServerOptions::cluster`]): the cluster port
+    /// closes and the members' connections end (the membership stays on disk, and a server
+    /// started on the same state directory rejoins). For a server stopped inside a process
+    /// that goes on.
+    pub fn stop_cluster(&self) {
+        self.cluster.shutdown();
+    }
+
     /// Asks the peers ([`ServerOptions::peers`]) for their state now, instead of at the next
     /// poll (every two seconds): their models, load and free memory.
     pub fn refresh_peers(&self) {
@@ -1034,10 +1074,16 @@ impl Api {
                 &json!({ "status": "ok", "degraded": !warnings.is_empty(), "warnings": warnings }),
             )));
         }
+        // What a node that joins asks the address it was given: the cluster port, without a key.
+        if path == "/v1/cluster/hello" && req.method.eq_ignore_ascii_case("GET") {
+            return Ok(Output::Full(ApiResponse::json(200, &cluster::hello(self))));
+        }
         self.check_auth(req)?;
         if req.body.len() > self.opts.max_body {
             return Err(ApiError::new(413, format!("request body over {} bytes", self.opts.max_body)));
         }
+        // A model that fits no member whole is split between two (the first layers here).
+        cluster::auto::split_for(self, req, &path)?;
         // Where it runs: here, or on a peer.
         let plan = self.peers.plan(self, req, &path);
         if plan.as_ref().is_none_or(|p| p.order.first() == Some(&0) && !p.auto) {
@@ -1056,7 +1102,10 @@ impl Api {
             activity::set_origin(&reg.task, name);
         }
         let scope = activity::enter(&reg.task);
-        let out = self.run(plan.as_ref(), req, &path);
+        // A panic of the model's code (the other half of a split model gone, say) is the
+        // request's error, not a connection that closes without a word.
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(plan.as_ref(), req, &path)))
+            .unwrap_or_else(|p| Err(panic_error(p)));
         drop(scope);
         let (out, guard) = match out {
             Ok((o, g)) => (Ok(o), g),
@@ -1075,18 +1124,29 @@ impl Api {
                         let _scope = activity::enter(&task);
                         // A cancel ends the body at its next write, with an error event.
                         let mut told = false;
-                        let mut write = |b: &[u8]| {
-                            if task.cancelled() {
-                                if !told && events {
-                                    told = true;
-                                    sink(cancel_event(kind, anthropic).as_bytes());
+                        let failed = {
+                            let mut write = |b: &[u8]| {
+                                if task.cancelled() {
+                                    if !told && events {
+                                        told = true;
+                                        sink(cancel_event(kind, anthropic).as_bytes());
+                                    }
+                                    return false;
                                 }
-                                return false;
-                            }
-                            sink(b)
+                                sink(b)
+                            };
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| producer(&mut write))).err()
                         };
-                        producer(&mut write);
-                        reg.finish("ok", Some(200));
+                        match failed {
+                            None => reg.finish("ok", Some(200)),
+                            Some(p) => {
+                                let e = panic_error(p);
+                                if events {
+                                    sink(error_event(&e, kind, anthropic).as_bytes());
+                                }
+                                reg.finish("error", Some(e.status));
+                            }
+                        }
                     }),
                 })
             }
@@ -1157,10 +1217,17 @@ impl Api {
         if let Some(out) = learn::route(self, req, path) {
             return out;
         }
+        if let Some(out) = cluster::route(self, req, path) {
+            return out;
+        }
         match path {
             "/v1/models" if get => Ok(Output::Full(ApiResponse::json(200, &self.models_json()))),
             // What this machine tells the servers that name it as a peer (docs/cluster.md).
-            "/v1/cluster" if get => Ok(Output::Full(ApiResponse::json(200, &peer::node_json(self)))),
+            "/v1/cluster" if get => {
+                let mut node = peer::node_json(self);
+                node["cluster"] = self.cluster.view(self, &node);
+                Ok(Output::Full(ApiResponse::json(200, &node)))
+            }
             // A front cancels a request it forwarded here, by the name it gave it.
             "/v1/cluster/cancel" if post => {
                 let v = json_body(req)?;
@@ -1244,7 +1311,7 @@ impl Api {
 
     /// Whether this request may list a model ([`ServerOptions::auto_models`]).
     fn may_admit(&self, req: &ApiRequest) -> bool {
-        if !self.opts.auto_models || !(self.loopback || self.opts.api_key.is_some()) {
+        if !self.opts.auto_models || !(self.loopback || self.opts.api_key.is_some() || req.cluster.is_some()) {
             return false;
         }
         // A page of another site (its own Origin), or one whose name resolves to this loopback
@@ -1267,7 +1334,8 @@ impl Api {
     /// The memory this machine can still give to models: what is left of the budget, and no
     /// more than the system can give now.
     pub(crate) fn memory_free(&self) -> Option<u64> {
-        let used: u64 = self.models.status().iter().map(|m| m.bytes).sum();
+        // (With the last layers this machine holds for other members' split models.)
+        let used: u64 = self.models.status().iter().map(|m| m.bytes).sum::<u64>() + self.cluster.auto.tail_bytes();
         let left = self.models.budget().map(|b| b.saturating_sub(used));
         match (left, crate::platform::memory_headroom()) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1319,6 +1387,10 @@ impl Api {
     }
 
     fn check_auth(&self, req: &ApiRequest) -> ApiResult<()> {
+        // (A cluster member: its link's certificate, which only holders of the secret have.)
+        if req.cluster.is_some() {
+            return Ok(());
+        }
         let Some(key) = &self.opts.api_key else { return Ok(()) };
         let given = req
             .authorization
@@ -1400,6 +1472,21 @@ impl Api {
             }
         }
         json!({ "object": "list", "data": data })
+    }
+}
+
+/// The error of a request whose model code panicked: a split model whose other half is gone
+/// (a 502, `split_unavailable`), else a 500 with the panic's message.
+fn panic_error(p: Box<dyn std::any::Any + Send>) -> ApiError {
+    let msg = p
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "the request's thread panicked".into());
+    if msg.starts_with("split:") {
+        ApiError::new(502, format!("{msg}; the model is unloaded and set up again by the next request")).code("split_unavailable")
+    } else {
+        ApiError::new(500, msg).code("internal_error")
     }
 }
 

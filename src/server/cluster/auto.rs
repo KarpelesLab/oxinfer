@@ -1,0 +1,692 @@
+//! What the cluster does by itself: a model that fits no member is split between two
+//! ([`split_for`] on the member that takes the request, [`serve_split`] on the one that runs the
+//! last layers), a member behind the others' version drains and updates ([`tick`]), and each
+//! member keeps the few figures of its load that the others and the GUI are shown.
+
+use super::super::{Api, ApiRequest, ApiResult, ModelSpec, activity, learn, registry};
+use super::link::Link;
+use super::{Cluster, lock};
+use crate::split::TailModel;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+/// What runs an update: the job's last state (see `web::update::update_now`).
+pub(crate) type Updater = Arc<dyn Fn(&Arc<Api>) -> Value + Send + Sync>;
+
+/// The last layers of a model, held here for a front member.
+struct TailSlot {
+    front: String,
+    model: String,
+    tail: Mutex<Option<Arc<TailModel>>>,
+    bytes: AtomicU64,
+    from: AtomicUsize,
+    idle_since: Mutex<Option<Instant>>,
+    /// The front's connections, to end them when it is gone.
+    conns: Mutex<Vec<TcpStream>>,
+}
+
+/// A model whose first layers are here and whose last layers a member runs.
+struct Front {
+    model: String,
+    worker: String,
+    /// The name of the link in [`crate::split::set_dialer`].
+    name: String,
+    hello: Value,
+    dead: AtomicBool,
+    why: Mutex<Option<String>>,
+    created: Instant,
+    conns: Mutex<Vec<TcpStream>>,
+    cluster: Weak<Cluster>,
+}
+
+impl crate::split::Dial for Front {
+    fn open(&self) -> anyhow::Result<Box<dyn crate::split::Stream>> {
+        let c = self.cluster.upgrade().ok_or_else(|| anyhow::anyhow!("the cluster is gone"))?;
+        let link = c
+            .dial(&self.worker, "split", &self.hello)
+            .map_err(|e| anyhow::anyhow!("split: member {}: {e}", &self.worker[..8]))?;
+        let secs = std::env::var("OXINFER_SPLIT_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1800);
+        link.tcp().set_read_timeout(Some(Duration::from_secs(secs)))?;
+        link.tcp().set_write_timeout(Some(Duration::from_secs(secs)))?;
+        if let Ok(t) = link.tcp().try_clone() {
+            lock(&self.conns).push(t);
+        }
+        Ok(Box::new(link))
+    }
+
+    fn failed(&self, why: &str) {
+        self.dead.store(true, Ordering::Relaxed);
+        lock(&self.why).get_or_insert_with(|| why.to_string());
+    }
+}
+
+#[derive(Default)]
+struct State {
+    draining: bool,
+    drain_since: Option<Instant>,
+    upgrading: bool,
+    /// Why the node is not updating though it is behind.
+    note: Option<String>,
+    upgrade_state: &'static str,
+    newest: Option<String>,
+    next_try: Option<Instant>,
+    samples: VecDeque<(Instant, u64)>,
+    rate: f64,
+    peak: f64,
+    model_peaks: BTreeMap<String, f64>,
+    tails: Vec<Arc<TailSlot>>,
+    fronts: Vec<Arc<Front>>,
+    updater: Option<Updater>,
+    can_update: Option<Result<(), String>>,
+}
+
+/// The automatic side of a [`Cluster`].
+#[derive(Default)]
+pub(crate) struct Auto {
+    st: Mutex<State>,
+}
+
+impl Auto {
+    /// The node asked the others to stop sending it work (it is about to update).
+    pub fn draining(&self) -> bool {
+        lock(&self.st).draining
+    }
+
+    pub fn upgrading(&self) -> bool {
+        lock(&self.st).upgrading
+    }
+
+    /// Replaces what installs an update and whether the node may (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_updater(&self, can: Result<(), String>, updater: Updater) {
+        let mut st = lock(&self.st);
+        st.can_update = Some(can);
+        st.updater = Some(updater);
+    }
+
+    fn can_update(&self, api: &Api) -> Result<(), String> {
+        if let Some(c) = &lock(&self.st).can_update {
+            return c.clone();
+        }
+        super::super::web::can_self_update(api)
+    }
+
+    /// `node.upgrade` of the advertisement: whether the node updates itself when behind, and
+    /// where it is in that.
+    pub fn upgrade_json(&self, _c: &Cluster, api: &Api) -> Value {
+        let can = self.can_update(api);
+        let st = lock(&self.st);
+        json!({
+            "can": can.is_ok(),
+            "blocked": can.err(),
+            "state": if st.upgrade_state.is_empty() { "current" } else { st.upgrade_state },
+            "newest": st.newest,
+            "note": st.note,
+        })
+    }
+
+    pub fn tail_bytes(&self) -> u64 {
+        lock(&self.st).tails.iter().map(|t| t.bytes.load(Ordering::Relaxed)).sum()
+    }
+
+    pub fn tails_json(&self) -> Value {
+        Value::Array(
+            lock(&self.st)
+                .tails
+                .iter()
+                .filter(|t| t.bytes.load(Ordering::Relaxed) > 0)
+                .map(|t| {
+                    json!({
+                        "front": t.front,
+                        "model": t.model,
+                        "from": t.from.load(Ordering::Relaxed),
+                        "bytes": t.bytes.load(Ordering::Relaxed),
+                        "connections": lock(&t.tail).as_ref().map_or(0, |m| m.active()),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// The split of model `id` whose first layers are here: the member that runs the rest.
+    pub fn front_of(&self, id: &str) -> Option<String> {
+        lock(&self.st).fronts.iter().find(|f| f.model == id).map(|f| f.worker.clone())
+    }
+
+    /// Whether this node is half of a split in use.
+    fn in_split(&self, api: &Api) -> bool {
+        let st = lock(&self.st);
+        let loaded: Vec<String> = api.models.status().into_iter().filter(|m| m.loaded).map(|m| m.spec.id).collect();
+        st.fronts.iter().any(|f| loaded.contains(&f.model))
+            || st.tails.iter().any(|t| lock(&t.tail).as_ref().is_some_and(|m| m.active() > 0))
+    }
+
+    /// `load` of the advertisement: requests in flight here, tokens per second over the last
+    /// seconds, and the best such rate seen since the start (per model too).
+    pub fn load_json(&self, api: &Api) -> Value {
+        let reqs = api.activity.requests();
+        let local: Vec<_> = reqs.iter().filter(|r| r.peer.is_none()).collect();
+        let st = lock(&self.st);
+        let mut models: BTreeMap<String, (f64, f64)> = st.model_peaks.iter().map(|(k, p)| (k.clone(), (0.0, *p))).collect();
+        for r in &local {
+            if let (Some(m), Some(rate)) = (&r.model, r.tokens_per_sec) {
+                models.entry(learn::base_model(m).to_string()).or_insert((0.0, 0.0)).0 += rate;
+            }
+        }
+        let round = |x: f64| (x * 10.0).round() / 10.0;
+        json!({
+            "requests": local.len(),
+            "forwarding": reqs.len() - local.len(),
+            "tokens_per_sec": round(st.rate),
+            "peak_tokens_per_sec": round(st.peak),
+            "tokens_total": api.activity.tokens_total(),
+            "models": models.iter().map(|(k, (now, peak))| (k.clone(), json!({
+                "tokens_per_sec": round(*now),
+                "peak_tokens_per_sec": round(peak.max(*now)),
+            }))).collect::<serde_json::Map<_, _>>(),
+        })
+    }
+
+    fn sample(&self, c: &Cluster, api: &Api) {
+        let now = Instant::now();
+        let window = if c.opts.fast {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(10)
+        };
+        let total = api.activity.tokens_total();
+        let reqs = api.activity.requests();
+        let mut st = lock(&self.st);
+        if st
+            .samples
+            .back()
+            .is_some_and(|(t, _)| now - *t < c.timing.tick.max(Duration::from_millis(500)))
+            && !c.opts.fast
+        {
+            return;
+        }
+        st.samples.push_back((now, total));
+        while st.samples.front().is_some_and(|(t, _)| now - *t > window) {
+            st.samples.pop_front();
+        }
+        st.rate = match (st.samples.front(), st.samples.back()) {
+            (Some((t0, n0)), Some((t1, n1))) if *t1 - *t0 >= Duration::from_millis(400) => (n1 - n0) as f64 / (*t1 - *t0).as_secs_f64(),
+            _ => 0.0,
+        };
+        st.peak = st.peak.max(st.rate);
+        let mut per: BTreeMap<String, f64> = BTreeMap::new();
+        for r in reqs.iter().filter(|r| r.peer.is_none()) {
+            if let (Some(m), Some(rate)) = (&r.model, r.tokens_per_sec) {
+                *per.entry(learn::base_model(m).to_string()).or_insert(0.0) += rate;
+            }
+        }
+        for (m, rate) in per {
+            let p = st.model_peaks.entry(m).or_insert(0.0);
+            *p = p.max(rate);
+        }
+    }
+}
+
+/// The members that answer now, with what each last said of itself.
+fn members_up(c: &Cluster) -> Vec<(String, Value)> {
+    lock(&c.st)
+        .members
+        .iter()
+        .filter(|(_, m)| m.peer.is_up() && m.incompatible.is_none())
+        .filter_map(|(id, m)| m.peer.raw().map(|r| (id.clone(), r)))
+        .collect()
+}
+
+fn draining(raw: &Value) -> bool {
+    raw.pointer("/node/draining").and_then(Value::as_bool) == Some(true)
+}
+
+fn model_entry<'a>(raw: &'a Value, id: &str) -> Option<&'a Value> {
+    raw.get("models")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("id").and_then(Value::as_str) == Some(id))
+}
+
+/// The model a member asks about, as this machine has it: a listed model of that id, else the
+/// same source (a repo id in the cache, a path that exists here too). With its files' size.
+fn resolve_local(api: &Api, id: &str, source: &str) -> Option<(ModelSpec, u64)> {
+    let listed = api.models.status().into_iter().find(|m| m.spec.id == id).map(|m| m.spec);
+    let spec = match listed {
+        Some(s) => s,
+        None => ModelSpec::new(source).ok()?,
+    };
+    let size = api.models.size_on_disk(&spec)?;
+    Some((spec, size))
+}
+
+/// `POST /v1/cluster/probe`: whether this member has a model's files (`bytes`).
+pub(crate) fn probe_answer(api: &Api, body: &Value) -> Value {
+    let s = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or_default();
+    let found = resolve_local(api, s("id"), s("source"));
+    json!({
+        "bytes": found.map(|f| f.1),
+        "version": api.cluster.version(),
+        "budget": api.models.budget(),
+    })
+}
+
+/// Before a request for a model is planned: when the model's files are here, it fits no member
+/// whole, and its architecture can be cut, sets up a split with this member as the front and
+/// the best-connected member that has the files and the room as the worker. The load that
+/// follows then takes the first layers only ([`registry::Registry::set_split`]).
+pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult<()> {
+    let c = &api.cluster;
+    if !c.enabled() || !req.method.eq_ignore_ascii_case("POST") || !matches!(activity::kind_of(path), Some("chat" | "completion")) {
+        return Ok(());
+    }
+    let Some(name) = super::super::requested_model(req) else {
+        return Ok(());
+    };
+    let model = if api.models.find(&name).is_ok() {
+        name
+    } else {
+        learn::base_model(&name).to_string()
+    };
+    let status = api.models.status().into_iter().find(|m| m.spec.id == model);
+    let spec = match &status {
+        Some(s) if s.loaded || s.split.is_some() => return Ok(()),
+        Some(s) => s.spec.clone(),
+        None => {
+            if !api.may_admit(req) || !registry::auto_name(&model) {
+                return Ok(());
+            }
+            match ModelSpec::new(&model) {
+                Ok(s) => s,
+                Err(_) => return Ok(()),
+            }
+        }
+    };
+    if spec.option("split").is_some() || spec.option("kind").is_some_and(|k| k != "chat") {
+        return Ok(());
+    }
+    let (Some(size), Some(budget)) = (api.models.size_on_disk(&spec), api.models.budget()) else {
+        return Ok(());
+    };
+    let whole = spec
+        .option("memory_gb")
+        .and_then(|g| g.parse::<f64>().ok())
+        .map_or(size, |g| (g * 1e9) as u64);
+    if whole <= budget {
+        return Ok(());
+    }
+    let members = members_up(c);
+    // A member that has it loaded (a split's front, say) takes the request; so does one whose
+    // memory holds it whole. The plan routes there.
+    for (_, raw) in &members {
+        let entry = model_entry(raw, &model);
+        if entry.is_some_and(|m| m.get("loaded").and_then(Value::as_bool) == Some(true)) {
+            return Ok(());
+        }
+        let takes = entry.is_some() || raw.get("auto_models").and_then(Value::as_bool) == Some(true);
+        let room = raw.pointer("/memory/budget").and_then(Value::as_u64).is_none_or(|b| whole <= b);
+        if takes && room && !draining(raw) {
+            return Ok(());
+        }
+    }
+    let Some(dir) = api.models.path_of(&spec) else { return Ok(()) };
+    // (Not an architecture that can be cut: the request goes on as without a cluster.)
+    let Ok(plan) = crate::split::plan_dir(&dir) else { return Ok(()) };
+    let (front_bytes, worker_bytes) = plan.bytes.unwrap_or((size / 2, size - size / 2));
+    if front_bytes > budget {
+        return Ok(());
+    }
+    let mut best: Option<(u64, String)> = None;
+    for (id, raw) in &members {
+        // Both halves must compute the same: the same oxinfer on both members.
+        if draining(raw) || raw.get("version").and_then(Value::as_str) != Some(c.version()) {
+            continue;
+        }
+        let free = raw.pointer("/memory/budget").and_then(Value::as_u64);
+        if free.is_some_and(|b| worker_bytes > b) {
+            continue;
+        }
+        let listed = model_entry(raw, &model).and_then(|m| m.get("size").and_then(Value::as_u64));
+        let has = listed == Some(size)
+            || c.rpc(id, "POST", "/v1/cluster/probe", &json!({"id": model, "source": spec.source}))
+                .and_then(|v| v.get("bytes").and_then(Value::as_u64))
+                == Some(size);
+        if !has {
+            continue;
+        }
+        let cost = c.cost(id).unwrap_or(u64::MAX);
+        if best.as_ref().is_none_or(|b| cost < b.0) {
+            best = Some((cost, id.clone()));
+        }
+    }
+    let Some((_, worker)) = best else { return Ok(()) };
+    if status.is_none() {
+        api.models.add(spec.clone())?;
+    }
+    let name = format!("{}/{}/{}", c.node_id(), worker, model);
+    let options: serde_json::Map<String, Value> = spec
+        .options
+        .iter()
+        .filter(|(k, _)| matches!(k.as_str(), "device" | "quant"))
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    let front = Arc::new(Front {
+        model: model.clone(),
+        worker: worker.clone(),
+        name: name.clone(),
+        hello: json!({"model": spec.source, "id": model, "options": options}),
+        dead: AtomicBool::new(false),
+        why: Mutex::new(None),
+        created: Instant::now(),
+        conns: Mutex::new(Vec::new()),
+        cluster: Arc::downgrade(c),
+    });
+    {
+        let mut st = lock(&c.auto.st);
+        st.fronts.retain(|f| f.model != model);
+        st.fronts.push(front.clone());
+    }
+    crate::split::set_dialer(&name, Some(front));
+    api.models.set_split(&model, Some((name, front_bytes)));
+    if api.opts.log {
+        eprintln!(
+            "[cluster: {model} fits no member whole ({:.1} GB): layers 0..{} here ({:.1} GB), {}..{} on member {} ({:.1} GB)]",
+            whole as f64 / 1e9,
+            plan.from,
+            front_bytes as f64 / 1e9,
+            plan.from,
+            plan.layers,
+            &worker[..8],
+            worker_bytes as f64 / 1e9
+        );
+    }
+    Ok(())
+}
+
+/// A front member's connection: loads the model's last layers if they are not in memory, then
+/// serves the connection as a split worker does.
+pub(crate) fn serve_split(c: &Arc<Cluster>, mut link: Link, hello: &Value, answer: &mut Value) {
+    let refuse = |link: &mut Link, msg: String| {
+        let _ = super::write_json_line(link, &json!({"ok": false, "error": msg}));
+    };
+    let Some(api) = c.api() else { return };
+    let s = |k: &str| hello.get(k).and_then(Value::as_str).unwrap_or_default();
+    if s("version") != c.version() {
+        return refuse(
+            &mut link,
+            format!(
+                "a model is only split between members of the same oxinfer version (this one is {}, the front {})",
+                c.version(),
+                s("version")
+            ),
+        );
+    }
+    let (id, source) = (s("id").to_string(), s("model").to_string());
+    let slot = {
+        let mut st = lock(&c.auto.st);
+        match st.tails.iter().find(|t| t.front == link.peer && t.model == id) {
+            Some(t) => t.clone(),
+            None => {
+                let t = Arc::new(TailSlot {
+                    front: link.peer.clone(),
+                    model: id.clone(),
+                    tail: Mutex::new(None),
+                    bytes: AtomicU64::new(0),
+                    from: AtomicUsize::new(0),
+                    idle_since: Mutex::new(None),
+                    conns: Mutex::new(Vec::new()),
+                });
+                st.tails.push(t.clone());
+                t
+            }
+        }
+    };
+    let tail = {
+        let mut g = lock(&slot.tail);
+        if g.is_none() {
+            let Some((spec, size)) = resolve_local(&api, &id, &source) else {
+                drop(g);
+                return refuse(&mut link, format!("this member does not have the files of {source}"));
+            };
+            let mut eo = crate::engine::EngineOptions {
+                cache_dir: api.models.cache_dir().map(std::path::Path::to_path_buf),
+                ..Default::default()
+            };
+            for (k, v) in hello.get("options").and_then(Value::as_object).into_iter().flatten() {
+                if let (true, Some(v)) = (matches!(k.as_str(), "device" | "quant"), v.as_str())
+                    && let Err(e) = eo.set(k, v)
+                {
+                    drop(g);
+                    return refuse(&mut link, format!("{e:#}"));
+                }
+            }
+            let planned = api.models.path_of(&spec).and_then(|d| crate::split::plan_dir(&d).ok());
+            let bytes = planned.and_then(|p| p.bytes).map_or(size - size / 2, |b| b.1);
+            // Room for it: idle models go, as for any load.
+            api.models.unload_idle(bytes);
+            if api.opts.log {
+                eprintln!(
+                    "[cluster: loading the last layers of {id} for member {} (~{:.1} GB)]",
+                    &link.peer[..8],
+                    bytes as f64 / 1e9
+                );
+            }
+            match TailModel::load(&spec.source, &eo, None, "") {
+                Ok(t) => {
+                    slot.bytes.store(bytes.max(1), Ordering::Relaxed);
+                    slot.from.store(t.plan().from, Ordering::Relaxed);
+                    *g = Some(Arc::new(t));
+                }
+                Err(e) => {
+                    drop(g);
+                    return refuse(&mut link, format!("{e:#}"));
+                }
+            }
+        }
+        g.clone().expect("loaded above")
+    };
+    *lock(&slot.idle_since) = None;
+    answer["from"] = json!(tail.plan().from);
+    if super::write_json_line(&mut link, answer).is_err() {
+        return;
+    }
+    if let Ok(t) = link.tcp().try_clone() {
+        let mut conns = lock(&slot.conns);
+        conns.retain(|c| c.peer_addr().is_ok());
+        conns.push(t);
+    }
+    let _ = link.tcp().set_read_timeout(None);
+    if let Err(e) = tail.serve(Box::new(link), &|| {})
+        && api.opts.log
+    {
+        eprintln!("[cluster: split of {id}: {e:#}]");
+    }
+}
+
+/// The periodic work: the load's figures, the splits whose other half is gone, the last layers
+/// nobody uses any more, and the update of a node behind the others.
+pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
+    let a = &c.auto;
+    a.sample(c, api);
+    let up = |id: &str| lock(&c.st).members.get(id).is_some_and(|m| m.peer.is_up());
+    // The fronts: a worker that is gone ends the model here, so that the next request sets
+    // the split up again (with whoever can take it then).
+    let fronts: Vec<Arc<Front>> = lock(&a.st).fronts.clone();
+    let status = api.models.status();
+    for f in fronts {
+        let st = status.iter().find(|m| m.spec.id == f.model);
+        let loaded = st.is_some_and(|m| m.loaded);
+        let dead = f.dead.load(Ordering::Relaxed) || (loaded && !up(&f.worker));
+        let unused = !loaded && !st.is_some_and(|m| m.busy) && f.created.elapsed() > c.timing.front_grace;
+        if !dead && !unused {
+            continue;
+        }
+        if dead {
+            let why = lock(&f.why).clone().unwrap_or_else(|| "the member does not answer".into());
+            eprintln!(
+                "[WARNING: cluster: the split of {} with member {} ended: {why}]",
+                f.model,
+                &f.worker[..8]
+            );
+            // Requests blocked on the member's answers end with an error now.
+            for t in lock(&f.conns).drain(..) {
+                let _ = t.shutdown(Shutdown::Both);
+            }
+            api.activity.cancel_model(&f.model);
+            let _ = api.models.unload_waiting(&f.model, Duration::from_secs(10));
+        }
+        lock(&a.st).fronts.retain(|x| !Arc::ptr_eq(x, &f));
+        // (Unless a later request set a new split up meanwhile.)
+        if !lock(&a.st).fronts.iter().any(|x| x.model == f.model) {
+            api.models.set_split(&f.model, None);
+            crate::split::set_dialer(&f.name, None);
+        }
+    }
+    // The last layers held for fronts.
+    let tails: Vec<Arc<TailSlot>> = lock(&a.st).tails.clone();
+    for t in tails {
+        let active = lock(&t.tail).as_ref().map_or(0, |m| m.active());
+        if active > 0 {
+            *lock(&t.idle_since) = None;
+            if !up(&t.front) {
+                for s in lock(&t.conns).drain(..) {
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+            }
+            continue;
+        }
+        let since = *lock(&t.idle_since).get_or_insert_with(Instant::now);
+        if since.elapsed() >= c.timing.tail_grace {
+            lock(&a.st).tails.retain(|x| !Arc::ptr_eq(x, &t));
+            if t.bytes.load(Ordering::Relaxed) > 0 && api.opts.log {
+                eprintln!(
+                    "[cluster: the last layers of {} are unloaded (member {} no longer uses them)]",
+                    t.model,
+                    &t.front[..8]
+                );
+            }
+        }
+    }
+    upgrade(c, api);
+}
+
+/// A member that sees a newer oxinfer in the cluster updates itself once it has no work: it
+/// first tells the others it is draining, so that they stop sending it requests, and one member
+/// does so at a time (the one with the lowest node id among those ready).
+fn upgrade(c: &Arc<Cluster>, api: &Arc<Api>) {
+    let a = &c.auto;
+    let mine = super::peer::version_fields(c.version());
+    let members = members_up(c);
+    let newest = members
+        .iter()
+        .filter_map(|(_, r)| r.get("version").and_then(Value::as_str))
+        .max_by_key(|v| super::peer::version_fields(v))
+        .filter(|v| super::peer::version_fields(v) > mine)
+        .map(str::to_string);
+    let set = |state: &'static str, note: Option<String>, draining: bool| {
+        let mut st = lock(&a.st);
+        st.upgrade_state = state;
+        st.note = note;
+        if !draining {
+            st.drain_since = None;
+        }
+        st.draining = draining;
+    };
+    lock(&a.st).newest = newest.clone();
+    let Some(newest) = newest else {
+        return set("current", None, false);
+    };
+    if let Err(why) = a.can_update(api) {
+        return set(
+            "blocked",
+            Some(format!(
+                "oxinfer {newest} is in the cluster; this member does not update itself: {why}"
+            )),
+            false,
+        );
+    }
+    if lock(&a.st).next_try.is_some_and(|t| Instant::now() < t) {
+        let note = lock(&a.st).note.clone();
+        return set("no_release", note, false);
+    }
+    let busy = if !api.activity.requests().is_empty() {
+        Some("requests are running".to_string())
+    } else if a.in_split(api) {
+        Some("it is half of a split model in use".to_string())
+    } else {
+        super::super::web::busy_reason(api)
+    };
+    if let Some(why) = busy {
+        return set("waiting", Some(format!("updates to oxinfer {newest} once idle ({why})")), false);
+    }
+    // One at a time.
+    let me = c.node_id();
+    let state_of = |r: &Value| {
+        r.pointer("/node/upgrade/state")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let others: Vec<(String, String, bool)> = members.iter().map(|(id, r)| (id.clone(), state_of(r), draining(r))).collect();
+    let turn = !others
+        .iter()
+        .any(|(id, s, d)| (*d || s == "upgrading") || ((s == "ready" || s == "draining") && *id < me));
+    if !turn {
+        return set("ready", Some(format!("updates to oxinfer {newest} after another member")), false);
+    }
+    let since = {
+        let mut st = lock(&a.st);
+        *st.drain_since.get_or_insert_with(Instant::now)
+    };
+    if since.elapsed() < c.timing.drain {
+        return set("draining", Some(format!("draining to update to oxinfer {newest}")), true);
+    }
+    {
+        let mut st = lock(&a.st);
+        st.upgrading = true;
+        st.upgrade_state = "upgrading";
+    }
+    if api.opts.log {
+        eprintln!("[cluster: oxinfer {newest} is in the cluster and this member is idle: updating]");
+    }
+    let updater = lock(&a.st).updater.clone();
+    let job = match updater {
+        Some(u) => u(api),
+        None => super::super::web::update_now(api),
+    };
+    // Still here: nothing was installed, or the restart failed.
+    let state = job.get("state").and_then(Value::as_str).unwrap_or("error");
+    let note = match state {
+        "up_to_date" => format!(
+            "oxinfer {newest} is in the cluster, but the latest published release ({}) is not newer than this member's {}",
+            job.get("version").and_then(Value::as_str).unwrap_or("?"),
+            c.version()
+        ),
+        "updated" => job
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("installed: restart oxinfer")
+            .to_string(),
+        _ => format!(
+            "the update failed: {}",
+            job.get("error").and_then(Value::as_str).unwrap_or("unknown error")
+        ),
+    };
+    if api.opts.log {
+        eprintln!("[cluster: {note}]");
+    }
+    let mut st = lock(&a.st);
+    st.upgrading = false;
+    st.draining = false;
+    st.drain_since = None;
+    st.upgrade_state = "no_release";
+    st.note = Some(note);
+    st.next_try = Some(Instant::now() + c.timing.upgrade_retry);
+}

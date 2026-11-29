@@ -27,6 +27,8 @@ use std::time::Instant;
 mod anemll_cli;
 mod arktts_cli;
 mod bagel_cli;
+#[cfg(feature = "server")]
+mod cluster_cli;
 mod depth_pro_cli;
 #[cfg(feature = "media")]
 mod fish_cli;
@@ -1599,6 +1601,11 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("web") {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
         return web_cli::run(&rest, "web", true);
+    }
+    #[cfg(feature = "server")]
+    if std::env::args().nth(1).as_deref() == Some("cluster") {
+        let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
+        return cluster_cli::run(&rest);
     }
     if std::env::args().nth(1).as_deref() == Some("split-worker") {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();

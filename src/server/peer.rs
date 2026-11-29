@@ -10,13 +10,15 @@
 //! forwarded request carries [`FORWARDED`] and is never forwarded again, so two servers may name
 //! each other.
 
+use super::cluster::{Cluster, link::Link};
 use super::{Api, ApiError, ApiRequest, ApiResponse, Kind, Output, activity, learn};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 /// The header of a request another oxinfer server forwarded (its value: that server's name for
@@ -37,11 +39,63 @@ const STALLED: Duration = Duration::from_secs(30);
 /// that is being stopped waits for its open connections.
 const IDLE_MAX: usize = 4;
 const IDLE_FOR: Duration = Duration::from_secs(2);
+/// The same for a cluster member's links, whose listener does not wait for idle connections.
+const IDLE_FOR_MEMBER: Duration = Duration::from_secs(30);
 /// Conversations remembered ([`Routes`]).
 const MEMORY: usize = 8192;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A connection to a peer: plain TCP to a static peer, the cluster's authenticated link to a
+/// member.
+pub(crate) enum Wire {
+    Plain(TcpStream),
+    Tls(Box<Link>),
+}
+
+impl Wire {
+    /// The socket underneath (timeouts, and ending the connection from another thread).
+    pub fn tcp(&self) -> &TcpStream {
+        match self {
+            Wire::Plain(s) => s,
+            Wire::Tls(l) => l.tcp(),
+        }
+    }
+}
+
+impl Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Wire::Plain(s) => s.read(buf),
+            Wire::Tls(l) => l.read(buf),
+        }
+    }
+}
+
+impl Write for Wire {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Wire::Plain(s) => s.write(buf),
+            Wire::Tls(l) => l.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Wire::Plain(s) => s.flush(),
+            Wire::Tls(l) => l.flush(),
+        }
+    }
+}
+
+/// How a peer is reached.
+pub(crate) enum Via {
+    /// `--peer HOST:PORT`: plain HTTP with the peer's API key.
+    Static,
+    /// A member of the cluster (the peer's `addr` is its node id): the cluster's links.
+    Member(Weak<Cluster>),
 }
 
 /// One peer of [`super::ServerOptions::peers`]: `ADDR[,key=KEY]`.
@@ -128,6 +182,8 @@ struct Info {
     /// Memory it can still give to models, and its budget for them.
     free: Option<u64>,
     budget: Option<u64>,
+    /// All it said (a cluster member's advertisement: docs/cluster.md).
+    raw: Value,
 }
 
 #[derive(Debug, Default)]
@@ -147,14 +203,92 @@ struct State {
 pub(crate) struct Peer {
     pub addr: String,
     key: String,
+    via: Via,
+    /// A member that left the cluster: never chosen, kept so that the others keep their place.
+    gone: AtomicBool,
     st: Mutex<State>,
     /// Requests forwarded to it and not finished, by model.
     inflight: Mutex<HashMap<String, usize>>,
     /// Their connections, to end them when the peer is gone.
     conns: Mutex<HashMap<u64, TcpStream>>,
     /// Connections whose last response was read to its end, with when.
-    idle: Mutex<Vec<(TcpStream, Instant)>>,
+    idle: Mutex<Vec<(Wire, Instant)>>,
     forwarded: AtomicU64,
+}
+
+/// A machine a request may run on, as [`Peers::plan`] ranks it.
+#[derive(Clone, Copy, Debug)]
+struct Cand {
+    /// The machine is draining (see [`Standing::draining`]).
+    draining: bool,
+    /// The model does not fit in the machine's memory budget (it would have to be loaded).
+    never: bool,
+    /// 0: loaded with a free session, 1: to load, 2: loaded, the request would wait.
+    class: u8,
+    /// To load, and it does not fit in the memory free now (idle models would be unloaded).
+    no_room: bool,
+    /// To load, and its files are not on the machine's disk.
+    no_files: bool,
+    version: [u64; 4],
+    /// 0: a GPU backend, 1: the CPU.
+    device: u8,
+    requests: usize,
+    /// How far the machine is, by its link's round trip (0: here).
+    far: u8,
+    /// 0: this machine, `i + 1`: peer `i`.
+    at: usize,
+}
+
+/// A machine a model listed on request may go to ([`Peers::plan_auto`]): does not fit the
+/// budget, no room now, no files, version, device, free memory, far, machine.
+type AutoCand = (bool, bool, bool, [u64; 4], u8, u64, u8, usize);
+
+/// Orders the machines a request may run on (see [`Peers::plan`]).
+fn rank(cands: &mut Vec<Cand>) {
+    cands.sort_by_key(|c| {
+        (
+            c.draining,
+            c.never,
+            c.class,
+            c.no_room,
+            c.no_files,
+            std::cmp::Reverse(c.version),
+            c.device,
+            c.requests,
+            c.far,
+            c.at,
+        )
+    });
+    // Left out when another machine can take the request: one that is draining, one whose
+    // memory the model does not fit in.
+    for skip in [|c: &Cand| c.draining, |c: &Cand| c.never] {
+        if cands.iter().any(|c| !skip(c)) {
+            cands.retain(|c| !skip(c));
+        }
+    }
+}
+
+/// A version as numbers to compare (`0.0.24` and `v0.0.24-rc1` alike: the first four runs of
+/// digits).
+pub(crate) fn version_fields(v: &str) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let parts = v.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty());
+    for (o, part) in out.iter_mut().zip(parts) {
+        *o = part.parse().unwrap_or(u64::MAX);
+    }
+    out
+}
+
+/// What the planner knows of a peer beside its models.
+pub(crate) struct Standing {
+    /// About to restart into a newer version: used only when no other machine can take the
+    /// request.
+    pub draining: bool,
+    pub version: [u64; 4],
+    pub device: u8,
+    pub far: u8,
+    pub free: Option<u64>,
+    pub budget: Option<u64>,
 }
 
 /// Where conversations ran last: a key of the conversation ([`conversation_key`]) to its machine
@@ -168,7 +302,8 @@ struct Routes {
 }
 
 pub(crate) struct Peers {
-    list: Vec<Arc<Peer>>,
+    /// Only ever appended to: a machine keeps its index (`i + 1` in a [`Plan`]).
+    list: RwLock<Vec<Arc<Peer>>>,
     routes: Mutex<Routes>,
     /// Requests of each model the plans sent to this machine and that are not finished.
     local: Mutex<HashMap<String, usize>>,
@@ -206,15 +341,14 @@ pub(crate) struct KeyGuard {
 
 impl Drop for KeyGuard {
     fn drop(&mut self) {
-        {
-            let mut f = lock(self.peers.counts(self.at));
+        self.peers.counts(self.at, |f| {
             if let Some(n) = f.get_mut(&self.model) {
                 *n -= 1;
                 if *n == 0 {
                     f.remove(&self.model);
                 }
             }
-        }
+        });
         if let Some(k) = self.key {
             let mut r = lock(&self.peers.routes);
             if let Some(n) = r.inflight.get_mut(&k) {
@@ -294,13 +428,13 @@ enum Framing {
 struct Reply {
     status: u16,
     content_type: String,
-    r: BufReader<TcpStream>,
+    r: BufReader<Wire>,
     framing: Framing,
     /// The peer closes the connection after this response.
     close: bool,
 }
 
-fn read_line(r: &mut BufReader<TcpStream>) -> std::io::Result<String> {
+fn read_line(r: &mut BufReader<Wire>) -> std::io::Result<String> {
     let mut line = Vec::new();
     r.by_ref().take(16 << 10).read_until(b'\n', &mut line)?;
     if !line.ends_with(b"\n") {
@@ -310,7 +444,7 @@ fn read_line(r: &mut BufReader<TcpStream>) -> std::io::Result<String> {
 }
 
 /// Sends a request and reads the response's head.
-fn request(mut s: TcpStream, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> std::io::Result<Reply> {
+fn request(mut s: Wire, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> std::io::Result<Reply> {
     let mut head = format!("{method} {target} HTTP/1.1\r\nContent-Length: {}\r\n", body.len());
     for (k, v) in headers {
         // (Header values come from this server's options and the client's request line.)
@@ -413,7 +547,7 @@ impl Reply {
     }
 
     /// The connection, when the response was read to its end and the peer keeps it open.
-    fn into_idle(self) -> Option<TcpStream> {
+    fn into_idle(self) -> Option<Wire> {
         (matches!(self.framing, Framing::Done) && !self.close && self.r.buffer().is_empty()).then(|| self.r.into_inner())
     }
 
@@ -428,9 +562,130 @@ impl Reply {
     }
 }
 
+/// One request on `w` and its whole response (at most `cap` bytes), answered within `timeout`.
+pub(crate) fn call(
+    w: Wire,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    timeout: Duration,
+    cap: usize,
+) -> std::io::Result<(u16, Vec<u8>, Option<Wire>)> {
+    w.tcp().set_read_timeout(Some(timeout))?;
+    let headers: &[(&str, &str)] = if body.is_empty() {
+        &[]
+    } else {
+        &[("Content-Type", "application/json")]
+    };
+    let mut r = request(w, method, target, headers, body)?;
+    let body = r.read_all(cap)?;
+    Ok((r.status, body, r.into_idle()))
+}
+
+/// One request to a server's HTTP listener, with its API key when it has one.
+pub(crate) fn call_with_key(
+    w: Wire,
+    method: &str,
+    target: &str,
+    key: Option<&str>,
+    body: &[u8],
+    host: &str,
+) -> std::io::Result<(u16, Vec<u8>)> {
+    w.tcp().set_read_timeout(Some(Duration::from_secs(30)))?;
+    let auth = key.map(|k| format!("Bearer {k}"));
+    let mut headers = vec![("Host", host), ("Content-Type", "application/json"), ("Connection", "close")];
+    if let Some(a) = &auth {
+        headers.push(("Authorization", a));
+    }
+    let mut r = request(w, method, target, &headers, body)?;
+    let body = r.read_all(16 << 20)?;
+    Ok((r.status, body))
+}
+
+/// A plain TCP connection to `addr` (`HOST:PORT`).
+pub(crate) fn connect_plain(addr: &str) -> std::io::Result<Wire> {
+    connect(addr).map(Wire::Plain)
+}
+
 // ---- the peers' state ------------------------------------------------------------------------
 
 impl Peer {
+    fn new(addr: &str, key: String, via: Via) -> Arc<Peer> {
+        Arc::new(Peer {
+            addr: addr.to_string(),
+            key,
+            via,
+            gone: AtomicBool::new(false),
+            st: Mutex::new(State::default()),
+            inflight: Mutex::new(HashMap::new()),
+            conns: Mutex::new(HashMap::new()),
+            idle: Mutex::new(Vec::new()),
+            forwarded: AtomicU64::new(0),
+        })
+    }
+
+    fn member(&self) -> Option<Arc<Cluster>> {
+        match &self.via {
+            Via::Static => None,
+            Via::Member(c) => c.upgrade(),
+        }
+    }
+
+    pub fn is_member(&self) -> bool {
+        matches!(self.via, Via::Member(_))
+    }
+
+    fn open(&self) -> std::io::Result<Wire> {
+        match &self.via {
+            Via::Static => connect(&self.addr).map(Wire::Plain),
+            Via::Member(c) => {
+                let c = c.upgrade().ok_or_else(|| io_err("the cluster is gone"))?;
+                let l = c.dial(&self.addr, "http", &Value::Null)?;
+                l.tcp().set_write_timeout(Some(ANSWER))?;
+                Ok(Wire::Tls(Box::new(l)))
+            }
+        }
+    }
+
+    /// Usable now.
+    pub fn is_up(&self) -> bool {
+        !self.gone.load(Ordering::Relaxed) && lock(&self.st).up
+    }
+
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
+    }
+
+    pub fn error(&self) -> Option<String> {
+        lock(&self.st).error.clone()
+    }
+
+    /// What it last said of itself (None before its first answer).
+    pub fn raw(&self) -> Option<Value> {
+        lock(&self.st).info.as_ref().map(|i| i.raw.clone())
+    }
+
+    pub fn seen_secs(&self) -> Option<u64> {
+        lock(&self.st).seen.map(|t| t.elapsed().as_secs())
+    }
+
+    pub fn counters(&self) -> (u64, usize) {
+        (self.forwarded.load(Ordering::Relaxed), lock(&self.inflight).values().sum())
+    }
+
+    /// Marks a member as gone (it left) or back; its connections end.
+    pub fn set_gone(&self, gone: bool) {
+        self.gone.store(gone, Ordering::Relaxed);
+        if gone {
+            let mut st = lock(&self.st);
+            st.up = false;
+            st.info = None;
+            drop(st);
+            self.end_flights();
+        }
+        lock(&self.idle).clear();
+    }
+
     /// Sends a request on a connection kept from an earlier one, else on a new one, and reads
     /// the response's head. `each` sees every connection tried, before it is used. The error
     /// says whether the peer took a connection.
@@ -443,6 +698,9 @@ impl Peer {
         answer_in: Option<Duration>,
         each: &mut dyn FnMut(&TcpStream),
     ) -> Result<Reply, (bool, std::io::Error)> {
+        if self.is_gone() {
+            return Err((false, io_err("the member left the cluster")));
+        }
         // (A poll, which closes its connection, takes a new one.)
         let kept = if headers.iter().any(|h| h.0 == "Connection") {
             None
@@ -453,11 +711,12 @@ impl Peer {
         let mut fresh = kept.is_none();
         let mut s = match kept {
             Some(s) => s,
-            None => connect(&self.addr).map_err(|e| (false, e))?,
+            None => self.open().map_err(|e| (false, e))?,
         };
         loop {
-            each(&s);
+            each(s.tcp());
             let r = s
+                .tcp()
                 .set_read_timeout(answer_in)
                 .and_then(|()| request(s, method, target, headers, body));
             match r {
@@ -465,16 +724,53 @@ impl Peer {
                 // A kept connection the peer had closed: once more on a new one.
                 Err(_) if !fresh => {
                     fresh = true;
-                    s = connect(&self.addr).map_err(|e| (false, e))?;
+                    s = self.open().map_err(|e| (false, e))?;
                 }
                 Err(e) => return Err((true, e)),
             }
         }
     }
 
+    /// `peer ADDR`, or `member NAME` for a cluster member (its host name when it gave one).
+    pub fn label(&self) -> String {
+        if !self.is_member() {
+            return format!("peer {}", self.addr);
+        }
+        let name = lock(&self.st)
+            .info
+            .as_ref()
+            .and_then(|i| i.raw.pointer("/node/name").and_then(Value::as_str).map(str::to_string));
+        match name {
+            Some(n) => format!("member {n}"),
+            None => format!("member {}", &self.addr[..self.addr.len().min(8)]),
+        }
+    }
+
+    /// The peer as a place to run requests now: None while it is down, has left or speaks
+    /// another protocol.
+    fn standing(&self, api: &Api) -> Option<Standing> {
+        if self.is_gone() {
+            return None;
+        }
+        // (Before this peer's state is locked: the cluster reads the peers' states under its
+        // own lock, never the other way round.)
+        let far = if self.is_member() { api.cluster.far(&self.addr) } else { 1 };
+        let st = lock(&self.st);
+        let info = st.info.as_ref().filter(|_| st.up)?;
+        Some(Standing {
+            draining: info.raw.pointer("/node/draining").and_then(Value::as_bool) == Some(true),
+            version: version_fields(&info.version),
+            device: (info.raw.pointer("/device/backend").and_then(Value::as_str) == Some("cpu")) as u8,
+            far,
+            free: info.free,
+            budget: info.budget,
+        })
+    }
+
     /// Closes the kept connections that were idle for too long.
     fn prune(&self) {
-        lock(&self.idle).retain(|(_, t)| t.elapsed() < IDLE_FOR);
+        let keep = if self.is_member() { IDLE_FOR_MEMBER } else { IDLE_FOR };
+        lock(&self.idle).retain(|(_, t)| t.elapsed() < keep);
     }
 
     /// Keeps the response's connection for the next request, when it can be.
@@ -526,7 +822,12 @@ impl Peer {
             st.up = false;
             (was.as_deref() != Some(msg.as_str())).then_some(Some(msg))
         };
-        let (status, body) = match self.get_cluster(true) {
+        let member = self.member();
+        let got = match &member {
+            Some(c) => self.gossip(c),
+            None => self.get_cluster(true),
+        };
+        let (status, body) = match got {
             Ok(r) => r,
             Err((connected, e)) => {
                 let change = fail(&mut lock(&self.st), connected, format!("unreachable ({e})"));
@@ -539,6 +840,12 @@ impl Peer {
                 return change;
             }
         };
+        let answer = serde_json::from_slice::<Value>(&body).ok();
+        // What a member knows of the other members rides with its own state (taken in before
+        // this peer's state is locked: the cluster reads the peers' states under its own lock).
+        if let (Some(c), Some(v), 200, false) = (&member, &answer, status, self.is_gone()) {
+            c.merge(&self.addr, v);
+        }
         let mut st = lock(&self.st);
         if status == 401 || status == 403 {
             return fail(
@@ -547,10 +854,17 @@ impl Peer {
                 "refuses this server's key (give the peer's --api-key as key=KEY)".into(),
             );
         }
-        let info = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .filter(|_| status == 200)
-            .and_then(|v| parse_info(&v));
+        // A member whose protocol this one cannot speak says so (and is shown as incompatible).
+        if let (Some(_), Some(msg)) = (
+            &member,
+            answer.as_ref().and_then(|v| v.pointer("/error/message")).and_then(Value::as_str),
+        ) {
+            return fail(&mut st, true, msg.to_string());
+        }
+        let info = answer.as_ref().filter(|_| status == 200).and_then(|v| match &member {
+            Some(_) => v.get("node").and_then(parse_info),
+            None => parse_info(v),
+        });
         let Some(mut info) = info else {
             return fail(
                 &mut st,
@@ -558,7 +872,7 @@ impl Peer {
                 format!("answered GET /v1/cluster with status {status}: not an oxinfer server with peers support?"),
             );
         };
-        if !st.key_checked {
+        if !st.key_checked && member.is_none() {
             drop(st);
             // The link is not an open door: a peer that answers without the key is not used.
             let open = matches!(self.get_cluster(false), Ok((200, _)));
@@ -586,7 +900,18 @@ impl Peer {
         was_down.then_some(None)
     }
 
-    fn end_flights(&self) {
+    /// A member's poll: this node's view of the cluster out, the member's state and view back.
+    fn gossip(&self, c: &Arc<Cluster>) -> Result<(u16, Vec<u8>), (bool, std::io::Error)> {
+        let body = c.gossip_body().to_string();
+        let headers = [("Content-Type", "application/json"), (FORWARDED, "poll")];
+        let mut r = self.exchange("POST", "/v1/cluster/gossip", &headers, body.as_bytes(), Some(ANSWER), &mut |_| {})?;
+        let out = r.read_all(4 << 20).map_err(|e| (true, e))?;
+        let status = r.status;
+        self.keep(r);
+        Ok((status, out))
+    }
+
+    pub(crate) fn end_flights(&self) {
         for s in lock(&self.conns).values() {
             let _ = s.shutdown(Shutdown::Both);
         }
@@ -664,6 +989,7 @@ fn parse_info(v: &Value) -> Option<Info> {
         auto_models: v.get("auto_models").and_then(Value::as_bool).unwrap_or(false),
         free: v.pointer("/memory/free").and_then(Value::as_u64),
         budget: v.pointer("/memory/budget").and_then(Value::as_u64),
+        raw: v.clone(),
     })
 }
 
@@ -722,18 +1048,10 @@ impl Peers {
             if list.iter().any(|q: &Arc<Peer>| q.addr == p.addr) {
                 anyhow::bail!("peer {} is listed twice", p.addr);
             }
-            list.push(Arc::new(Peer {
-                addr: p.addr.clone(),
-                key,
-                st: Mutex::new(State::default()),
-                inflight: Mutex::new(HashMap::new()),
-                conns: Mutex::new(HashMap::new()),
-                idle: Mutex::new(Vec::new()),
-                forwarded: AtomicU64::new(0),
-            }));
+            list.push(Peer::new(&p.addr, key, Via::Static));
         }
         Ok(Arc::new(Self {
-            list,
+            list: RwLock::new(list),
             routes: Mutex::new(Routes::default()),
             local: Mutex::new(HashMap::new()),
             planning: Mutex::new(()),
@@ -750,18 +1068,36 @@ impl Peers {
         }))
     }
 
+    /// The peers and members, in the order of their machine numbers.
+    fn peers(&self) -> Vec<Arc<Peer>> {
+        self.list.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn any(&self) -> bool {
-        !self.list.is_empty()
+        self.peers().iter().any(|p| !p.is_gone())
+    }
+
+    /// The cluster member `id` as a machine requests may go to (again, when it had left).
+    pub fn member(&self, cluster: &Arc<Cluster>, id: &str) -> Arc<Peer> {
+        let mut list = self.list.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = list.iter().find(|p| p.is_member() && p.addr == id) {
+            p.set_gone(false);
+            return p.clone();
+        }
+        let p = Peer::new(id, String::new(), Via::Member(Arc::downgrade(cluster)));
+        list.push(p.clone());
+        p
     }
 
     /// Asks every peer for its state (each within [`CONNECT`] + [`ANSWER`]), at once.
     pub fn refresh(&self) {
+        let list = self.peers();
         std::thread::scope(|s| {
-            for p in &self.list {
+            for p in list.iter().filter(|p| !p.is_gone()) {
                 p.prune();
                 s.spawn(move || match p.poll() {
-                    Some(Some(why)) => eprintln!("[WARNING: peer {} {why}]", p.addr),
-                    Some(None) if self.log => eprintln!("[peer {} is up]", p.addr),
+                    Some(Some(why)) => eprintln!("[WARNING: {} {why}]", p.label()),
+                    Some(None) if self.log => eprintln!("[{} is up]", p.label()),
                     _ => {}
                 });
             }
@@ -770,27 +1106,36 @@ impl Peers {
 
     /// The peers that cannot be used now, one line each (`/health`).
     pub fn warnings(&self) -> Vec<String> {
-        self.list
+        self.peers()
             .iter()
-            .filter_map(|p| lock(&p.st).error.as_ref().map(|e| format!("peer {} {e}", p.addr)))
+            .filter(|p| !p.is_gone())
+            .filter_map(|p| lock(&p.st).error.as_ref().map(|e| format!("{} {e}", p.label())))
             .collect()
     }
 
     pub fn status_json(&self) -> Value {
-        Value::Array(self.list.iter().map(|p| p.status_json()).collect())
+        Value::Array(self.peers().iter().filter(|p| !p.is_member()).map(|p| p.status_json()).collect())
     }
 
     /// The peers' models as `/v1/models` entries, with the peers that list each: `(id, entry,
     /// addresses)`, in the peers' order.
     pub fn models(&self) -> Vec<(String, Value, Vec<String>)> {
         let mut out: Vec<(String, Value, Vec<String>)> = Vec::new();
-        for p in &self.list {
+        for p in self.peers().iter().filter(|p| !p.is_gone()) {
             let st = lock(&p.st);
             let Some(info) = st.info.as_ref().filter(|_| st.up) else { continue };
+            // (A member is named by its host name, or its node id.)
+            let name = info
+                .raw
+                .pointer("/node/name")
+                .and_then(Value::as_str)
+                .filter(|_| p.is_member())
+                .unwrap_or(&p.addr)
+                .to_string();
             for m in &info.models {
                 match out.iter_mut().find(|(id, ..)| *id == m.id) {
-                    Some((_, _, at)) => at.push(p.addr.clone()),
-                    None => out.push((m.id.clone(), m.entry.clone(), vec![p.addr.clone()])),
+                    Some((_, _, at)) => at.push(name.clone()),
+                    None => out.push((m.id.clone(), m.entry.clone(), vec![name.clone()])),
                 }
             }
         }
@@ -799,29 +1144,34 @@ impl Peers {
 
     /// Where the request may run (None: here, as without peers): see the module's notes.
     /// The requests counted on machine `at` (0: this one), by model.
-    fn counts(&self, at: usize) -> &Mutex<HashMap<String, usize>> {
+    fn counts<R>(&self, at: usize, f: impl FnOnce(&mut HashMap<String, usize>) -> R) -> R {
         match at {
-            0 => &self.local,
-            i => &self.list[i - 1].inflight,
+            0 => f(&mut lock(&self.local)),
+            i => f(&mut lock(&self.peers()[i - 1].inflight)),
         }
     }
 
     pub fn plan(self: &Arc<Self>, api: &Api, req: &ApiRequest, path: &str) -> Option<Plan> {
-        if self.list.is_empty() || req.forwarded.is_some() || !req.method.eq_ignore_ascii_case("POST") || path.starts_with("/v1/videos") {
+        let list = self.peers();
+        if !list.iter().any(|p| !p.is_gone())
+            || req.forwarded.is_some()
+            || !req.method.eq_ignore_ascii_case("POST")
+            || path.starts_with("/v1/videos")
+        {
             return None;
         }
         let name = super::requested_model(req)?;
         // (`MODEL@PROFILE`, unless a machine lists that very name.)
-        let listed = |id: &str| api.models.find(id).is_ok() || self.list.iter().any(|p| p.model(id).is_some());
+        let listed = |id: &str| api.models.find(id).is_ok() || list.iter().any(|p| p.model(id).is_some());
         let (model, profile) = match learn::base_model(&name) {
             base if base != name && !listed(&name) => (base.to_string(), Some(name[base.len() + 1..].to_string())),
             _ => (name.clone(), None),
         };
         let local = api.models.status().into_iter().find(|m| m.spec.id == model);
-        let remote: Vec<Option<PeerModel>> = self.list.iter().map(|p| p.model(&model)).collect();
+        let remote: Vec<Option<PeerModel>> = list.iter().map(|p| p.model(&model)).collect();
         if local.is_none() && remote.iter().all(Option::is_none) {
             // Only a peer that does not answer now has it: an error that says so, not a 404.
-            if self.list.iter().any(|p| p.had(&model)) {
+            if list.iter().any(|p| p.had(&model)) {
                 return Some(Plan {
                     order: Vec::new(),
                     model,
@@ -843,7 +1193,7 @@ impl Peers {
                 i => remote[i - 1].as_ref().is_some_and(|m| m.profiles.contains(profile)),
             };
             let lists = |i: usize| if i == 0 { local.is_some() } else { remote[i - 1].is_some() };
-            let all = 0..=self.list.len();
+            let all = 0..=list.len();
             let at = all.clone().find(|&i| has(i)).or_else(|| all.clone().find(|&i| lists(i)))?;
             return Some(Plan {
                 order: vec![at],
@@ -856,14 +1206,17 @@ impl Peers {
         let key = conversation_key(req, path, &model);
         // One request at a time from here to its count on the machine chosen.
         let _one = lock(&self.planning);
-        // (class, requests, machine): a loaded model with a free session first, then one to
-        // load, then one whose requests would wait; fewer requests first; this machine first.
-        let mut cands: Vec<(u8, usize, usize)> = Vec::new();
+        // A loaded model with a free session first (class 0), then one to load (1), then one
+        // whose requests would wait (2). Among machines that would load it: one with the memory
+        // free now, one with the files. Then the newest oxinfer, a GPU before a CPU, fewer
+        // requests, the nearest, this machine. A machine whose memory the model can never fit
+        // in comes last, and is left out when another can take it.
         let class = |loaded: bool, n: usize, parallel: usize| match (loaded, n < parallel) {
             (true, true) => 0,
             (false, _) => 1,
             (true, false) => 2,
         };
+        let mut cands: Vec<Cand> = Vec::new();
         if let Some(m) = &local {
             let n = api
                 .activity
@@ -873,19 +1226,47 @@ impl Peers {
                 .count();
             // (Those chosen for this machine that have not reached it yet count too.)
             let n = n.max(lock(&self.local).get(&model).copied().unwrap_or(0));
-            cands.push((class(m.loaded, n, parallel_of(api, m)), n, 0));
+            let class = class(m.loaded, n, parallel_of(api, m));
+            let size = api.models.size_on_disk(&m.spec);
+            let need = api.models.need_of(&m.spec);
+            cands.push(Cand {
+                draining: api.cluster.auto.draining(),
+                never: class == 1 && api.models.budget().is_some_and(|b| need > b),
+                class,
+                no_room: class == 1 && api.memory_free().is_some_and(|f| need > f),
+                no_files: class == 1 && size.is_none(),
+                version: version_fields(api.cluster.version()),
+                device: api.cluster.device_rank(),
+                requests: n,
+                far: 0,
+                at: 0,
+            });
         }
         for (i, m) in remote.iter().enumerate() {
-            if let Some(m) = m {
-                let n = m.others + self.list[i].inflight(&model);
-                cands.push((class(m.loaded, n, m.parallel), n, i + 1));
-            }
+            let Some(m) = m else { continue };
+            let Some(s) = list[i].standing(api) else { continue };
+            let n = m.others + list[i].inflight(&model);
+            let class = class(m.loaded, n, m.parallel);
+            // (A peer that does not say: as before, taken to have the files and the room.)
+            let size = m.entry.get("need").and_then(Value::as_u64).unwrap_or(0);
+            cands.push(Cand {
+                draining: s.draining,
+                never: class == 1 && s.budget.is_some_and(|b| size > b),
+                class,
+                no_room: class == 1 && s.free.is_some_and(|f| size > f),
+                no_files: class == 1 && m.entry.get("on_disk").and_then(Value::as_bool) == Some(false),
+                version: s.version,
+                device: s.device,
+                requests: n,
+                far: s.far,
+                at: i + 1,
+            });
         }
-        cands.sort();
+        rank(&mut cands);
         if std::env::var_os("OXINFER_PEER_DEBUG").is_some() {
             let r = lock(&self.routes);
             eprintln!(
-                "[peers: {model}: (class, requests, machine) {cands:?}, conversation {key:x?} last on {:?}, running {}]",
+                "[peers: {model}: {cands:?}, conversation {key:x?} last on {:?}, running {}]",
                 key.and_then(|k| r.last.get(&k).map(|v| v.0)),
                 key.is_some_and(|k| r.inflight.contains_key(&k))
             );
@@ -896,13 +1277,13 @@ impl Peers {
             let r = lock(&self.routes);
             if let Some(&(at, _)) = r.last.get(&k)
                 && !r.inflight.contains_key(&k)
-                && let Some(pos) = cands.iter().position(|c| c.2 == at && c.0 == 0)
+                && let Some(pos) = cands.iter().position(|c| c.at == at && c.class == 0)
             {
                 let c = cands.remove(pos);
                 cands.insert(0, c);
             }
         }
-        let order: Vec<usize> = cands.into_iter().map(|c| c.2).collect();
+        let order: Vec<usize> = cands.into_iter().map(|c| c.at).collect();
         let first = order.first().map(|&at| self.guard(key, at, &model));
         Some(Plan {
             order,
@@ -914,33 +1295,73 @@ impl Peers {
     }
 
     /// A model no machine lists, which requests may list ([`super::ServerOptions::auto_models`]):
-    /// this machine when the model fits in its free memory, else the peer with the most free
-    /// memory that it fits in, else the machines that would have to unload idle models for it.
-    /// A model whose size is not known here (its files are not on this machine's disk) is tried
-    /// here first.
+    /// a machine the model fits in (its free memory, else its budget once idle models are
+    /// unloaded), one that has the files before one that would download them, the newest
+    /// oxinfer, a GPU before a CPU, then this machine, then the peer with the most free memory.
+    /// A model whose size no machine knows (nobody has its files) is tried here first.
     fn plan_auto(&self, api: &Api, req: &ApiRequest, model: &str) -> Option<Plan> {
         if !api.may_admit(req) || !super::registry::auto_name(model) {
             return None;
         }
-        let need = api.models.estimate_id(model);
-        // (fits now, fits the budget, free memory, machine)
-        let mut cands: Vec<(bool, bool, u64, usize)> = Vec::new();
+        let list = self.peers();
+        let on_disk = |raw: &Value| {
+            raw.get("disk")
+                .and_then(Value::as_array)
+                .and_then(|d| d.iter().find(|e| e.get("model").and_then(Value::as_str) == Some(model)))
+                .and_then(|e| e.get("bytes").and_then(Value::as_u64))
+        };
+        let here = api.models.estimate_id(model);
+        let there: Vec<Option<u64>> = list
+            .iter()
+            .map(|p| {
+                let st = lock(&p.st);
+                st.info.as_ref().filter(|_| st.up && !p.is_gone()).and_then(|i| on_disk(&i.raw))
+            })
+            .collect();
+        let need = if here > 0 {
+            here
+        } else {
+            there.iter().flatten().copied().max().unwrap_or(0)
+        };
         let fits = |free: Option<u64>, budget: Option<u64>| (free.is_none_or(|f| need <= f), budget.is_none_or(|b| need <= b));
+        // (does not fit the budget, no room now, no files, version, device, free memory, far, machine)
+        let mut cands: Vec<AutoCand> = Vec::new();
         let (now, ever) = fits(api.memory_free(), api.models.budget());
-        cands.push((now, ever, u64::MAX, 0));
-        for (i, p) in self.list.iter().enumerate() {
-            let st = lock(&p.st);
-            if let Some(info) = st.info.as_ref().filter(|i| st.up && i.auto_models) {
-                let (now, ever) = fits(info.free, info.budget);
-                cands.push((now, ever, info.free.unwrap_or(0), i + 1));
+        cands.push((
+            !ever,
+            !now,
+            here == 0 && need > 0,
+            version_fields(api.cluster.version()),
+            api.cluster.device_rank(),
+            u64::MAX,
+            0,
+            0,
+        ));
+        for (i, p) in list.iter().enumerate() {
+            let Some(s) = p.standing(api).filter(|s| !s.draining) else {
+                continue;
+            };
+            if !lock(&p.st).info.as_ref().is_some_and(|i| i.auto_models) {
+                continue;
             }
+            let (now, ever) = fits(s.free, s.budget);
+            cands.push((
+                !ever,
+                !now,
+                there[i].is_none() && need > 0,
+                s.version,
+                s.device,
+                s.free.unwrap_or(0),
+                s.far,
+                i + 1,
+            ));
         }
         if cands.len() < 2 {
             return None;
         }
-        cands.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)).then(a.3.cmp(&b.3)));
+        cands.sort_by_key(|c| (c.0, c.1, c.2, std::cmp::Reverse(c.3), c.4, std::cmp::Reverse(c.5), c.6, c.7));
         Some(Plan {
-            order: cands.into_iter().map(|c| c.3).collect(),
+            order: cands.into_iter().map(|c| c.7).collect(),
             model: model.to_string(),
             key: None,
             auto: true,
@@ -960,7 +1381,7 @@ impl Peers {
     }
 
     fn guard(self: &Arc<Self>, key: Option<u64>, at: usize, model: &str) -> KeyGuard {
-        *lock(self.counts(at)).entry(model.to_string()).or_insert(0) += 1;
+        self.counts(at, |f| *f.entry(model.to_string()).or_insert(0) += 1);
         if let Some(k) = key {
             let mut r = lock(&self.routes);
             r.tick += 1;
@@ -987,14 +1408,14 @@ impl Peers {
     /// refused the key) before anything of a response arrived, so another machine may take the
     /// request.
     pub fn forward(self: &Arc<Self>, plan: &Plan, at: usize, req: &ApiRequest, path: &str) -> Result<Output, Option<ApiError>> {
-        let peer = self.list[at - 1].clone();
+        let peer = self.peers()[at - 1].clone();
         let unreachable = |e: &dyn std::fmt::Display| {
             let msg = format!("unreachable ({e})");
             let mut st = lock(&peer.st);
             st.up = false;
             st.silent_since.get_or_insert_with(Instant::now);
             if st.error.as_deref() != Some(msg.as_str()) {
-                eprintln!("[WARNING: peer {} {msg}]", peer.addr);
+                eprintln!("[WARNING: {} {msg}]", peer.label());
                 st.error = Some(msg);
             }
         };
@@ -1004,7 +1425,7 @@ impl Peers {
         // does the peer going away.
         let task = activity::current();
         if let Some(t) = &task {
-            activity::set_peer(t, &peer.addr);
+            activity::set_peer(t, peer.label().trim_start_matches("peer "));
         }
         let mut ours = None;
         let mut each = |s: &TcpStream| {
@@ -1059,7 +1480,7 @@ impl Peers {
             Err((true, e)) => {
                 // (The request may have started there: not one to run again elsewhere.)
                 return Err(Some(
-                    ApiError::new(502, format!("peer {}: no response ({e})", peer.addr)).code("peer_unavailable"),
+                    ApiError::new(502, format!("{}: no response ({e})", peer.label())).code("peer_unavailable"),
                 ));
             }
         };
@@ -1069,7 +1490,7 @@ impl Peers {
             let mut st = lock(&peer.st);
             st.up = false;
             if st.error.as_deref() != Some(msg) {
-                eprintln!("[WARNING: peer {} {msg}]", peer.addr);
+                eprintln!("[WARNING: {} {msg}]", peer.label());
                 st.error = Some(msg.into());
             }
             return Err(None);
@@ -1089,7 +1510,7 @@ impl Peers {
                 Err(_) if cancelled() => return Err(Some(activity::cancelled_error())),
                 Err(e) => {
                     return Err(Some(
-                        ApiError::new(502, format!("peer {}: its response ended early ({e})", peer.addr)).code("peer_unavailable"),
+                        ApiError::new(502, format!("{}: its response ended early ({e})", peer.label())).code("peer_unavailable"),
                     ));
                 }
             };
@@ -1105,7 +1526,7 @@ impl Peers {
         let events = reply.content_type.starts_with("text/event-stream");
         let anthropic = super::openai::is_anthropic_path(path);
         let kind = activity::kind_of(path).unwrap_or("chat");
-        let addr = peer.addr.clone();
+        let addr = peer.label();
         Ok(Output::Stream {
             content_type: reply.content_type.clone(),
             producer: Box::new(move |sink| {
@@ -1125,7 +1546,7 @@ impl Peers {
                         }
                         Err(e) => {
                             if events {
-                                let e = ApiError::new(502, format!("peer {addr}: its response ended early ({e})")).code("peer_unavailable");
+                                let e = ApiError::new(502, format!("{addr}: its response ended early ({e})")).code("peer_unavailable");
                                 sink(super::error_event(&e, kind, anthropic).as_bytes());
                             }
                             break;
@@ -1152,13 +1573,12 @@ fn parallel_of(api: &Api, m: &super::registry::EntryStatus) -> usize {
 
 /// Polls the peers until the server is gone.
 pub(crate) fn spawn_poller(api: &Arc<Api>) {
-    if !api.peers.any() {
-        return;
-    }
+    // (Without static peers either: members may join while the server runs.)
     let weak = Arc::downgrade(api);
+    let every = api.cluster.poll_every();
     let _ = std::thread::Builder::new().name("oxinfer-peers".into()).spawn(move || {
         loop {
-            std::thread::sleep(POLL);
+            std::thread::sleep(every);
             let Some(api) = weak.upgrade() else { break };
             api.peers.refresh();
         }
@@ -1173,6 +1593,29 @@ pub(crate) fn node_json(api: &Api) -> Value {
     for m in &mut entries {
         let id = m["id"].as_str().unwrap_or_default().to_string();
         let st = status.iter().find(|s| s.spec.id == id);
+        // For the cluster's resolver: whether a load here would have to download first, how
+        // much it takes, and what the loaded model runs on.
+        if let Some(s) = st {
+            let size = api.models.size_on_disk(&s.spec);
+            m["source"] = json!(s.spec.source);
+            m["on_disk"] = json!(size.is_some());
+            m["size"] = json!(size);
+            m["need"] = json!(size.map(|_| api.models.need_of(&s.spec)));
+            m["options"] = json!(
+                s.spec
+                    .options
+                    .iter()
+                    .filter(|(k, _)| k != "split_key")
+                    .map(|(k, v)| (k.clone(), json!(v)))
+                    .collect::<serde_json::Map<_, _>>()
+            );
+            m["device"] = json!(s.details.as_ref().and_then(|d| d.device.clone()));
+            if s.loaded
+                && let Some(worker) = api.cluster.auto.front_of(&id)
+            {
+                m["split"] = json!({"worker": worker, "worker_name": api.cluster.name_of(&worker)});
+            }
+        }
         let n = requests
             .iter()
             .filter(|r| r.peer.is_none() && r.model.as_deref().is_some_and(|x| x == id || learn::base_model(x) == id))
@@ -1181,7 +1624,7 @@ pub(crate) fn node_json(api: &Api) -> Value {
         m["parallel"] = json!(st.map_or(1, |s| parallel_of(api, s)));
         m["memory"] = json!(st.map_or(0, |s| s.bytes));
     }
-    json!({
+    let mut node = json!({
         "object": "cluster.node",
         "version": env!("CARGO_PKG_VERSION"),
         "auto_models": api.opts.auto_models && api.admin(),
@@ -1192,7 +1635,9 @@ pub(crate) fn node_json(api: &Api) -> Value {
         },
         "models": entries,
         "peers": api.peers.status_json(),
-    })
+    });
+    api.cluster.advert(api, &mut node);
+    node
 }
 
 #[cfg(test)]
@@ -1216,6 +1661,57 @@ mod tests {
         assert_eq!((o.peers[1].addr.as_str(), o.peers[1].key.as_deref()), ("h:2", Some("x")));
         let o = super::super::ServerOptions::from_json(&json!({"peers": ["h:1,key=a", {"addr": "h:2"}], "api_key": "k"})).unwrap();
         assert_eq!((o.peers[0].key.as_deref(), o.peers[1].key.as_deref()), (Some("a"), None));
+    }
+
+    #[test]
+    fn ranking() {
+        let c = |at: usize, class: u8, version: &str| Cand {
+            draining: false,
+            never: false,
+            class,
+            no_room: false,
+            no_files: false,
+            version: version_fields(version),
+            device: 0,
+            requests: 0,
+            far: 1,
+            at,
+        };
+        let order = |mut v: Vec<Cand>| {
+            rank(&mut v);
+            v.iter().map(|c| c.at).collect::<Vec<_>>()
+        };
+        assert!(version_fields("0.0.24") < version_fields("0.0.25") && version_fields("v0.1.0-rc2") > version_fields("0.0.99"));
+        assert_eq!(version_fields("0.0.24"), [0, 0, 24, 0]);
+        // Among machines that would load the model: the newest oxinfer, whatever their order.
+        assert_eq!(order(vec![c(0, 1, "0.0.7"), c(1, 1, "0.0.9"), c(2, 1, "0.0.8")]), [1, 2, 0]);
+        // A model loaded on an older member is used before it is loaded afresh on a newer one;
+        // loaded on both, the newer one.
+        assert_eq!(order(vec![c(0, 1, "0.0.9"), c(1, 0, "0.0.7")]), [1, 0]);
+        assert_eq!(order(vec![c(1, 0, "0.0.7"), c(2, 0, "0.0.9")]), [2, 1]);
+        // The older member takes it when the newer one lacks the files, or the room.
+        let mut newer = c(1, 1, "0.0.9");
+        newer.no_files = true;
+        assert_eq!(order(vec![c(0, 1, "0.0.7"), newer]), [0, 1]);
+        newer.no_files = false;
+        newer.no_room = true;
+        assert_eq!(order(vec![c(0, 1, "0.0.7"), newer]), [0, 1]);
+        // A machine the model can never fit in is left out while another can take it, as is
+        // one that is draining; alone, each is still used.
+        let mut small = c(0, 1, "0.0.9");
+        small.never = true;
+        assert_eq!(order(vec![small, c(1, 1, "0.0.7")]), [1]);
+        assert_eq!(order(vec![small]), [0]);
+        let mut leaving = c(0, 0, "0.0.7");
+        leaving.draining = true;
+        assert_eq!(order(vec![leaving, c(1, 1, "0.0.7")]), [1]);
+        assert_eq!(order(vec![leaving]), [0]);
+        // Then a GPU before a CPU, fewer requests, the nearest, this machine.
+        let (mut cpu, mut busy, mut far) = (c(0, 0, "1"), c(1, 0, "1"), c(2, 0, "1"));
+        cpu.device = 1;
+        busy.requests = 2;
+        far.far = 3;
+        assert_eq!(order(vec![cpu, busy, far, c(3, 0, "1")]), [3, 2, 1, 0]);
     }
 
     #[test]

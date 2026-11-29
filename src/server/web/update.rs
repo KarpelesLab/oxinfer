@@ -358,6 +358,48 @@ fn run_update(api: &Arc<Api>, job: &Mutex<Value>) {
     }
 }
 
+/// Whether this server may install a release and restart into it without being asked from the
+/// GUI (a cluster member behind the others' version: docs/cluster.md): Err says why not. The
+/// same switches as the GUI's update: `update_check`, the `update` feature, a process that is
+/// the oxinfer program with a way to restart, and not offline.
+pub(crate) fn can_self_update(api: &Api) -> Result<(), String> {
+    let Some(w) = api.web.as_ref() else {
+        return Err("the server has no management API (web)".into());
+    };
+    if !w.updates.enabled {
+        return Err("updates are turned off (update_check=0, --no-update-check)".into());
+    }
+    if !cfg!(feature = "update") {
+        return Err("this build has no self-update (the `update` feature)".into());
+    }
+    #[cfg(feature = "hf")]
+    if crate::hf::offline() {
+        return Err("offline (--offline, HF_HUB_OFFLINE)".into());
+    }
+    match w.updates.restart.get() {
+        Some(Some(_)) => Ok(()),
+        _ => Err("this process cannot restart itself (not started as oxinfer serve / web)".into()),
+    }
+}
+
+/// What keeps the server from restarting now (a download, a model load, a request), if anything.
+pub(crate) fn busy_reason(api: &Api) -> Option<String> {
+    api.web.as_ref().and_then(|w| busy(api, w))
+}
+
+/// The update of `POST /api/web/update`, run to its end on this thread: the job's last state
+/// (`up_to_date` when the feed has nothing newer, `error`, `updated` when the restart failed).
+/// On success the process is replaced and this does not return.
+pub(crate) fn update_now(api: &Arc<Api>) -> Value {
+    let job = Arc::new(Mutex::new(json!({"state": "checking", "started": unix(SystemTime::now())})));
+    if let Some(w) = api.web.as_ref() {
+        *lock(&w.updates.job) = Some(job.clone());
+    }
+    #[cfg(feature = "update")]
+    run_update(api, &job);
+    lock(&job).clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

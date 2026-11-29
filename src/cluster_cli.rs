@@ -1,0 +1,211 @@
+//! `oxinfer cluster`: the cluster of a running server (docs/cluster.md), through its
+//! `/v1/cluster` endpoints; `secret` reads this machine's state directory.
+
+use anyhow::{Context, Result, bail};
+use oxinfer::server::cluster;
+use serde_json::{Value, json};
+
+pub const USAGE: &str = "usage: oxinfer cluster COMMAND [options]\n\
+\n\
+The cluster of the oxinfer server running on this machine (oxinfer serve / web): servers told of\n\
+one another once, which then share their models, route requests to the member that should run\n\
+them and split a model too large for one machine. See docs/cluster.md.\n\
+\n\
+commands:\n\
+\x20 status               the members, their state, versions, memory, models and links\n\
+\x20 secret               print this machine's cluster secret, to give to a machine that joins\n\
+\x20                      (read from the state directory; asks the server when there is none yet)\n\
+\x20 join HOST:PORT       join the cluster of the member at HOST:PORT (its HTTP or cluster port);\n\
+\x20                      the cluster's secret comes from --secret, --secret-file,\n\
+\x20                      $OXINFER_CLUSTER_SECRET, or a line on standard input\n\
+\x20 leave                leave the cluster (this machine takes a new secret of its own)\n\
+\x20 enable               open the cluster port of a server started without --cluster\n\
+\x20 forget ID            drop a member that is gone for good from the map (its node id)\n\
+\n\
+options:\n\
+\x20 --server HOST:PORT   the server's HTTP address (default 127.0.0.1:8080; plain HTTP)\n\
+\x20 --api-key KEY        its API key (default $OXINFER_API_KEY)\n\
+\x20 --secret SECRET      the secret of the cluster to join (visible to other users in the\n\
+\x20                      process list: prefer --secret-file or standard input)\n\
+\x20 --secret-file FILE   read it from a file\n\
+\x20 --cluster-dir DIR    the state directory (default ~/.cache/oxinfer/cluster)\n\
+\x20 --json               print the server's answer as JSON";
+
+fn gb(v: &Value) -> String {
+    v.as_u64().map_or("-".into(), |b| format!("{:.1}", b as f64 / 1e9))
+}
+
+fn print_status(v: &Value) {
+    let c = &v["cluster"];
+    if c["enabled"] != true {
+        println!("this server takes no part in a cluster (start it with --cluster, or: oxinfer cluster enable)");
+        return;
+    }
+    println!(
+        "cluster port {}, node {}",
+        c["listen"].as_str().unwrap_or("-"),
+        c["id"].as_str().unwrap_or("-")
+    );
+    for m in c["members"].as_array().into_iter().flatten() {
+        let s = |k: &str| m[k].as_str().unwrap_or("-").to_string();
+        println!(
+            "\n{}{}  {}  oxinfer {}  {}{}",
+            s("name"),
+            if m["self"] == true { " (this machine)" } else { "" },
+            s("state"),
+            s("version"),
+            m["device"]["backend"].as_str().unwrap_or("-"),
+            m["device"]["name"].as_str().map(|n| format!(" ({n})")).unwrap_or_default(),
+        );
+        println!(
+            "  memory {} GB of {} GB available, {} GB free for models; {} requests, {} tok/s (observed peak {})",
+            gb(&m["memory"]["available"]),
+            gb(&m["memory"]["total"]),
+            gb(&m["memory"]["free"]),
+            m["load"]["requests"].as_u64().unwrap_or(0),
+            m["load"]["tokens_per_sec"].as_f64().unwrap_or(0.0),
+            m["load"]["peak_tokens_per_sec"].as_f64().unwrap_or(0.0),
+        );
+        if let Some(e) = m["error"].as_str() {
+            println!("  {e}");
+        }
+        if let Some(n) = m["upgrade"]["note"].as_str() {
+            println!("  {n}");
+        }
+        for x in m["models"].as_array().into_iter().flatten() {
+            let split = x["split"]["worker_name"]
+                .as_str()
+                .map(|w| format!(", split with {w}"))
+                .unwrap_or_default();
+            println!("  model {} ({} GB{split})", x["id"].as_str().unwrap_or("-"), gb(&x["memory"]));
+        }
+        for x in m["tails"].as_array().into_iter().flatten() {
+            println!("  last layers of {} ({} GB)", x["model"].as_str().unwrap_or("-"), gb(&x["bytes"]));
+        }
+        for l in m["links"].as_array().into_iter().flatten() {
+            let n = |k: &str, unit: &str, div: f64| l[k].as_f64().map(|x| format!("{:.1} {unit}", x / div));
+            let mut parts: Vec<String> = Vec::new();
+            parts.extend(n("rtt_us", "ms", 1e3));
+            parts.extend(n("bytes_per_sec", "MB/s", 1e6));
+            parts.extend(l["mtu"].as_u64().map(|x| format!("MTU {x}")));
+            parts.extend(l["link_mbps"].as_u64().map(|x| format!("{x} Mb/s link")));
+            parts.extend(l["iface"].as_str().map(str::to_string));
+            parts.extend(l["error"].as_str().map(str::to_string));
+            println!(
+                "  {} {}  {}",
+                if l["preferred"] == true { "*" } else { " " },
+                l["addr"].as_str().unwrap_or("-"),
+                if l["ok"] == false && parts.is_empty() {
+                    "unreachable".into()
+                } else {
+                    parts.join(", ")
+                }
+            );
+        }
+    }
+    let t = &c["totals"];
+    println!(
+        "\n{} members ({} up), {} GB of {} GB memory available, {} requests, {} tok/s (observed peak {})",
+        t["members"]["total"],
+        t["members"]["up"],
+        gb(&t["memory"]["available"]),
+        gb(&t["memory"]["total"]),
+        t["requests"],
+        t["tokens_per_sec"],
+        t["peak_tokens_per_sec"]
+    );
+}
+
+pub fn run(args: &[String]) -> Result<()> {
+    let (mut server, mut key) = (
+        "127.0.0.1:8080".to_string(),
+        std::env::var("OXINFER_API_KEY").ok().filter(|k| !k.is_empty()),
+    );
+    let (mut secret, mut dir, mut as_json) = (std::env::var("OXINFER_CLUSTER_SECRET").ok().filter(|k| !k.is_empty()), None, false);
+    let mut words: Vec<&str> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().with_context(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "-h" | "--help" => {
+                eprintln!("{USAGE}");
+                std::process::exit(2);
+            }
+            "--server" => server = val()?,
+            "--api-key" => key = Some(val()?),
+            "--secret" => secret = Some(val()?),
+            "--secret-file" => {
+                let f = val()?;
+                secret = Some(std::fs::read_to_string(&f).with_context(|| format!("--secret-file {f}"))?);
+            }
+            "--cluster-dir" => dir = Some(std::path::PathBuf::from(val()?)),
+            "--json" => as_json = true,
+            w if !w.starts_with('-') => words.push(w),
+            _ => bail!("unknown option {a} (oxinfer cluster --help)"),
+        }
+    }
+    let call = |method: &str, path: &str, body: Option<Value>| -> Result<Value> {
+        let (status, v) = cluster::control(&server, key.as_deref(), method, path, body.as_ref())?;
+        if status != 200 {
+            bail!(
+                "the server at {server} answered {status}: {}",
+                v.pointer("/error/message").and_then(Value::as_str).unwrap_or("no message")
+            );
+        }
+        Ok(v)
+    };
+    let done = |v: &Value, text: &str| {
+        if as_json {
+            println!("{v}");
+        } else {
+            println!("{text}");
+        }
+    };
+    match words.as_slice() {
+        ["status"] | [] => {
+            let v = call("GET", "/v1/cluster", None)?;
+            if as_json {
+                println!("{v}");
+            } else {
+                print_status(&v);
+            }
+        }
+        ["secret"] => match cluster::stored_secret(dir.as_deref())? {
+            Some(s) => println!("{}", s.to_text()),
+            None => {
+                let v = call("POST", "/v1/cluster/secret", Some(json!({})))?;
+                println!("{}", v["secret"].as_str().context("the server gave no secret")?);
+            }
+        },
+        ["join", addr] => {
+            let secret = match secret {
+                Some(s) => s,
+                None => {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    line
+                }
+            };
+            let secret = secret.trim();
+            if secret.is_empty() {
+                bail!("join: the cluster's secret is needed (--secret-file FILE, $OXINFER_CLUSTER_SECRET, or on standard input)");
+            }
+            let v = call("POST", "/v1/cluster/join", Some(json!({"addr": addr, "secret": secret})))?;
+            done(&v, &format!("joined the cluster of {}", v["joined"].as_str().unwrap_or(addr)));
+        }
+        ["leave"] => {
+            let v = call("POST", "/v1/cluster/leave", Some(json!({})))?;
+            done(&v, "left the cluster; this machine has a new secret of its own");
+        }
+        ["enable"] => {
+            let v = call("POST", "/v1/cluster/enable", Some(json!({})))?;
+            done(&v, "the cluster port is open");
+        }
+        ["forget", id] => {
+            let v = call("POST", "/v1/cluster/forget", Some(json!({"id": id})))?;
+            done(&v, if v["forgotten"] == true { "forgotten" } else { "no such member" });
+        }
+        _ => bail!("{USAGE}"),
+    }
+    Ok(())
+}

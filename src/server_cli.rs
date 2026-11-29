@@ -11,10 +11,17 @@ pub type ExtraFlags<'a> = dyn FnMut(&str, &mut dyn FnMut() -> Result<String>) ->
 pub fn parse_options(o: &mut ServerOptions, args: &[String], usage: &str, command: &str, extra: &mut ExtraFlags) -> Result<()> {
     // The command line's server takes the models requests name (the library's default is off).
     o.set("auto_models", "1")?;
+    // And is again a member of the cluster it was in when it last ran (`--no-cluster`: not).
+    o.set("cluster_resume", "1")?;
     if let Ok(k) = std::env::var("OXINFER_API_KEY")
         && !k.is_empty()
     {
         o.set("api_key", &k)?;
+    }
+    if let Ok(k) = std::env::var("OXINFER_CLUSTER_SECRET")
+        && !k.is_empty()
+    {
+        o.set("cluster_secret", &k)?;
     }
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -40,6 +47,8 @@ pub fn parse_options(o: &mut ServerOptions, args: &[String], usage: &str, comman
             "m" | "model" => o.set("model", &val()?)?,
             "l" => o.set("listen", &val()?)?,
             "preload" | "download" | "self-signed" | "local-media" => o.set(&flag.replace('-', "_"), "1")?,
+            "cluster" if inline.is_none() => o.set("cluster", "1")?,
+            "no-cluster" => o.set("cluster", "0")?,
             "no-remote-media" => o.set("remote_media", "0")?,
             "no-update-check" => o.set("update_check", "0")?,
             "no-auto-models" => o.set("auto_models", "0")?,

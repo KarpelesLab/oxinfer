@@ -240,6 +240,10 @@ pub(crate) struct Entry {
     vision: Mutex<Option<bool>>,
     /// What the chat model can do, from its last load (kept after an unload).
     caps: Mutex<Option<crate::engine::Capabilities>>,
+    /// Set by the cluster for a model that does not fit this machine: the name of the link to
+    /// the member that runs its last layers (`split=cluster:NAME`), and the bytes this side
+    /// holds.
+    split: Mutex<Option<(String, u64)>>,
 }
 
 impl Entry {
@@ -274,6 +278,7 @@ impl Entry {
             fingerprint: Mutex::new(None),
             vision: Mutex::new(None),
             caps: Mutex::new(None),
+            split: Mutex::new(None),
         }
     }
 
@@ -324,6 +329,8 @@ pub(crate) struct EntryStatus {
     pub fingerprint: Option<String>,
     /// What the chat model could do when it was last loaded.
     pub caps: Option<crate::engine::Capabilities>,
+    /// The cluster link to the member that runs its last layers (an automatic split).
+    pub split: Option<String>,
 }
 
 pub(crate) struct Registry {
@@ -609,6 +616,42 @@ impl Registry {
         ModelSpec::new(id).map_or(0, |s| estimate(&s, self.cache_dir.as_deref()))
     }
 
+    /// The bytes of the model's files on this machine's disk (None: not here).
+    pub fn size_on_disk(&self, spec: &ModelSpec) -> Option<u64> {
+        local_path(&spec.source, self.cache_dir.as_deref()).map(|_| estimate(spec, self.cache_dir.as_deref()))
+    }
+
+    /// Where the model's files are on this machine's disk.
+    pub fn path_of(&self, spec: &ModelSpec) -> Option<PathBuf> {
+        local_path(&spec.source, self.cache_dir.as_deref())
+    }
+
+    /// The memory the model takes on this machine: its `memory_gb`, its side of a split, else
+    /// its files' size.
+    pub fn need_of(&self, spec: &ModelSpec) -> u64 {
+        if let Some(g) = spec.option("memory_gb").and_then(|g| g.parse::<f64>().ok()) {
+            return (g * 1e9) as u64;
+        }
+        if let Ok(e) = self.find(&spec.id)
+            && let Some((_, bytes)) = lock(&e.split).as_ref()
+        {
+            return *bytes;
+        }
+        estimate(spec, self.cache_dir.as_deref())
+    }
+
+    /// Makes the next load of chat model `id` a split one over cluster link `name`, this side
+    /// holding `bytes` (None: a whole load again). False when the model is not listed.
+    pub fn set_split(&self, id: &str, split: Option<(String, u64)>) -> bool {
+        match self.find(id) {
+            Ok(e) => {
+                *lock(&e.split) = split;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Unloads model `id` now: false when it was not loaded, a 409 while a request uses it.
     pub fn unload(&self, id: &str) -> ApiResult<bool> {
         let e = self.find(id)?;
@@ -650,6 +693,7 @@ impl Registry {
                 idle_secs: now_ms().saturating_sub(e.used_at.load(Ordering::Relaxed)) as f64 / 1e3,
                 fingerprint: lock(&e.fingerprint).clone(),
                 caps: *lock(&e.caps),
+                split: lock(&e.split).as_ref().map(|s| s.0.clone()),
             })
             .collect()
     }
@@ -1171,9 +1215,11 @@ impl Registry {
     fn load(&self, e: &Entry, kind: Kind, image: Option<ImageKind>) -> Result<Loaded> {
         let _l = lock(&self.loading);
         let spec = &e.spec;
-        let est = match spec.option("memory_gb") {
-            Some(g) => (g.parse::<f64>().context("memory_gb")? * 1e9) as u64,
-            None => estimate(spec, self.cache_dir.as_deref()),
+        let split = lock(&e.split).clone();
+        let est = match (spec.option("memory_gb"), &split) {
+            (Some(g), _) => (g.parse::<f64>().context("memory_gb")? * 1e9) as u64,
+            (None, Some((_, bytes))) => *bytes,
+            (None, None) => estimate(spec, self.cache_dir.as_deref()),
         };
         let budget = self.budget.unwrap_or(u64::MAX);
         // Chat models go to the GPU unless told otherwise; the device memory they take is
@@ -1203,6 +1249,11 @@ impl Registry {
                 };
                 for (k, v) in &opts {
                     o.set(k, v)?;
+                }
+                // The cluster's automatic split: plain decoding, the last layers on a member.
+                if let Some((name, _)) = &split {
+                    o.split = Some(format!("{}{name}", crate::split::CLUSTER_PREFIX));
+                    o.prompt_cache = None;
                 }
                 let n = match spec.option("parallel") {
                     Some(v) => v

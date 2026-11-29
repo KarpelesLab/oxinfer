@@ -71,6 +71,14 @@ options:\n\
 \x20 --peer HOST:PORT[,key=KEY]  another oxinfer server whose models are listed with this\n\
 \x20                       one's and take requests through it (repeatable; KEY is that server's\n\
 \x20                       --api-key, default this server's own); see docs/cluster.md\n\
+\x20 --cluster             take part in a cluster: open the cluster port (the HTTP port plus\n\
+\x20                       one, or --cluster-listen ADDR:PORT) for the members' encrypted,\n\
+\x20                       mutually authenticated links; see docs/cluster.md and oxinfer cluster\n\
+\x20 --join HOST:PORT      join the cluster of the member at HOST:PORT (its HTTP or cluster\n\
+\x20                       port), with --cluster-secret SECRET, --cluster-secret @FILE or\n\
+\x20                       $OXINFER_CLUSTER_SECRET; given once: the membership is kept in\n\
+\x20                       --cluster-dir DIR (default ~/.cache/oxinfer/cluster)\n\
+\x20 --cluster-advertise HOST[:PORT]  another address the members can reach this one at\n\
 \x20 --thinking-key KEY    key of the signatures of /v1/messages thinking blocks (default: random\n\
 \x20                       per start; set it to keep them valid across restarts)\n\
 \x20 --no-update-check     do not ask GitHub for the latest release (the GUI tells when a newer\n\
