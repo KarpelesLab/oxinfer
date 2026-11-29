@@ -20,10 +20,17 @@
 //! position it starts at, and the worker cuts its session back to there first: a session
 //! rewound on the front needs no message of its own.
 //!
-//! Wire format (integers little-endian). Hello: `OXSPLIT2`, the key (`u32` length, bytes),
+//! Which kernels a quantized matmul takes is not decided by the model and the pass alone: the
+//! thread that runs it says whether it is reading a prompt, which prefill GEMM is selected and
+//! up to how many tokens the decode kernels run ([`crate::kernels::PassKernels`]). The front's
+//! answer goes with every pass and every request for logits, and the worker runs its half under
+//! it, whatever its own process has set.
+//!
+//! Wire format (integers little-endian). Hello: `OXSPLIT3`, the key (`u32` length, bytes),
 //! seven `u64`: hidden size, vocabulary, layers, checkpoint bytes, floats per row, session id
 //! (0: none), the session to copy (0: a new one). Answered with `u32` status, `u32` message
-//! length, the message, and `u64` `k`. Then requests: `u32` op, `u32` flags, `u64` position,
+//! length, the message, and `u64` `k`. Then requests: `u32` op, `u32` flags (bits 0-1 the entry
+//! point, 2 logits wanted, 3-4 the rows wanted, 8-16 the kernels of the pass), `u64` position,
 //! `u32` tokens, `u32` spans, `u64` aux, the vision spans (three `u64` each), the rows (`tokens
 //! x row` `f32`; `tokens x hidden` for the head alone) and, for a pass, `aux` bytes of what
 //! else the model sends; each answered with `u32` status, `u32` message length, `u64` position,
@@ -43,7 +50,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-const MAGIC: &[u8; 8] = b"OXSPLIT2";
+/// (`OXSPLIT2` workers did not read the kernels of a pass: the two do not pair.)
+const MAGIC: &[u8; 8] = b"OXSPLIT3";
+/// Where a request's flags hold [`crate::kernels::PassKernels::bits`].
+const KERNELS_SHIFT: u32 = 8;
 const OP_RUN: u32 = 1;
 const OP_LOGITS: u32 = 2;
 const OP_CHECKPOINT: u32 = 3;
@@ -96,16 +106,17 @@ fn answer_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Which of the model's entry points a pass came through: the worker takes the same one, so
-/// that both halves choose their kernels as one machine would.
+/// Which of the model's entry points a pass came through: the worker takes the same one (a
+/// Qwen-path model's entry points differ in the plans they may take on a device). What the
+/// front's thread adds to the choice of kernels crosses beside it
+/// ([`crate::kernels::PassKernels`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Entry {
     /// [`QwenModel::forward`].
     Forward = 0,
     /// [`QwenModel::forward_hidden_mm`].
     Hidden = 1,
-    /// [`QwenModel::prefill_hidden`]; for GLM-5.3, a pass inside
-    /// [`crate::kernels::lm_prefill`].
+    /// [`QwenModel::prefill_hidden`].
     Prefill = 2,
 }
 
@@ -390,7 +401,9 @@ impl Client {
             hello.extend_from_slice(&v.to_le_bytes());
         }
         s.write_all(&hello)?;
-        let io = |e: std::io::Error| anyhow!("split: the worker at {addr} did not answer the hello ({e}): is it an oxinfer split-worker?");
+        let io = |e: std::io::Error| {
+            anyhow!("split: the worker at {addr} did not answer the hello ({e}): is it an oxinfer split-worker of this version?")
+        };
         let status = read_u32(&mut *s).map_err(io)?;
         let n = read_u32(&mut *s).map_err(io)? as usize;
         let msg = read_text(&mut *s, n).map_err(io)?;
@@ -408,7 +421,8 @@ impl Client {
             *g = Some(self.open(0, 0)?.0);
         }
         let conn = g.as_mut().expect("opened above");
-        let r = request(conn, OP_LOGITS, 0, 0, t, &[], 0, hidden, &[]).and_then(|()| conn.reply());
+        let flags = crate::kernels::PassKernels::current().bits() << KERNELS_SHIFT;
+        let r = request(conn, OP_LOGITS, flags, 0, t, &[], 0, hidden, &[]).and_then(|()| conn.reply());
         if r.is_err() {
             *g = None;
         }
@@ -488,7 +502,9 @@ impl Sess {
         logits: bool,
         want: Rows,
     ) -> Result<()> {
-        let flags = entry as u32 | (logits as u32) << 2 | (want as u32) << 3;
+        // (This thread ran the front's layers of the pass: its kernels are the pass's.)
+        let kernels = crate::kernels::PassKernels::current().bits() << KERNELS_SHIFT;
+        let flags = entry as u32 | (logits as u32) << 2 | (want as u32) << 3 | kernels;
         self.with(|c| {
             request(c, OP_RUN, flags, pos, t, spans, extra.len() as u64, rows, extra)?;
             c.pending += 1;
@@ -1013,9 +1029,12 @@ fn serve<M: Tail>(sh: &Arc<Shared<M>>, mut s: Box<dyn Stream>, ready: &dyn Fn())
                 extra.resize(aux as usize, 0u8);
                 s.read_exact(&mut extra)?;
             }
-            let out = match op {
-                OP_LOGITS => Ok((0, Vec::new(), sh.model.head(&rows, t))),
-                OP_RUN | OP_CHECKPOINT => match &sess {
+            // The front's thread chose its kernels by these: so does this one.
+            let kernels = crate::kernels::PassKernels::from_bits(flags >> KERNELS_SHIFT);
+            let out = match (op, kernels) {
+                (OP_RUN | OP_LOGITS, None) => Err(anyhow!("bad request (flags {flags:#x})")),
+                (OP_LOGITS, Some(k)) => Ok((0, Vec::new(), k.run(|| sh.model.head(&rows, t)))),
+                (OP_RUN | OP_CHECKPOINT, _) => match &sess {
                     None => Err(anyhow!("no session on this connection")),
                     Some(sess) => {
                         let mut g = lock(sess);
@@ -1048,13 +1067,13 @@ fn serve<M: Tail>(sh: &Arc<Shared<M>>, mut s: Box<dyn Stream>, ready: &dyn Fn())
                                 logits: flags & 4 != 0,
                                 want,
                             };
-                            sh.model
-                                .run(&mut g, pass)
+                            let k = kernels.expect("checked above for a pass");
+                            k.run(|| sh.model.run(&mut g, pass))
                                 .map(|(rows, logits)| (sh.model.position(&g), rows, logits))
                         }
                     }
                 },
-                other => Err(anyhow!("unknown op {other}")),
+                (other, _) => Err(anyhow!("unknown op {other}")),
             };
             answer(s, out)?;
         }
@@ -1087,6 +1106,10 @@ mod tests {
     }
 
     fn worker(dir: &std::path::Path, from: usize) -> Worker {
+        worker_quant(dir, from, Quant::Bf16)
+    }
+
+    fn worker_quant(dir: &std::path::Path, from: usize, quant: Quant) -> Worker {
         let mut o = WorkerOptions {
             listen: "127.0.0.1:0".into(),
             key: KEY.into(),
@@ -1096,6 +1119,7 @@ mod tests {
         };
         // (Lib tests share one process-wide backend: the CPU.)
         o.engine.set("device", "cpu").unwrap();
+        o.engine.quant = quant;
         Worker::start(dir.to_str().unwrap(), &o).unwrap()
     }
 
@@ -1104,16 +1128,14 @@ mod tests {
     }
 
     /// The whole model, and its front with a worker running the layers from `from`.
-    fn pair(dir: &std::path::Path, from: usize) -> (&'static QwenModel<'static>, &'static QwenModel<'static>, Worker) {
+    fn pair(dir: &std::path::Path, from: usize, quant: Quant) -> (&'static QwenModel<'static>, &'static QwenModel<'static>, Worker) {
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(dir, true).unwrap()));
         let cfg = QwenConfig::load(dir).unwrap();
-        let whole: &'static QwenModel = Box::leak(Box::new(QwenModel::load(cfg.clone(), files, Quant::Bf16).unwrap()));
-        let w = worker(dir, from);
+        let whole: &'static QwenModel = Box::leak(Box::new(QwenModel::load(cfg.clone(), files, quant).unwrap()));
+        let w = worker_quant(dir, from, quant);
         let client = Client::connect(&w.addr().to_string(), KEY, meta(dir, &cfg)).unwrap();
         assert_eq!(client.k(), from);
-        let front: &'static QwenModel = Box::leak(Box::new(
-            QwenModel::load_part(cfg, files, Quant::Bf16, 0..from, Some(client)).unwrap(),
-        ));
+        let front: &'static QwenModel = Box::leak(Box::new(QwenModel::load_part(cfg, files, quant, 0..from, Some(client)).unwrap()));
         assert_eq!(front.cfg.num_hidden_layers, from);
         (whole, front, w)
     }
@@ -1121,7 +1143,11 @@ mod tests {
     /// A prompt in chunks, decode steps, a checkpoint and a cut back to it, a copy of the
     /// session and a batched step: the same bits from the split model as from the whole one.
     fn same_as_whole(dir: &std::path::Path, from: usize) {
-        let (whole, front, w) = pair(dir, from);
+        same_as_whole_quant(dir, from, Quant::Bf16)
+    }
+
+    fn same_as_whole_quant(dir: &std::path::Path, from: usize, quant: Quant) {
+        let (whole, front, w) = pair(dir, from, quant);
         let run = |m: &'static QwenModel<'static>| -> Vec<Vec<u32>> {
             let mut out = Vec::new();
             let mut s = m.new_session();
@@ -1185,6 +1211,116 @@ mod tests {
             crate::qwen::tiny::write_dense(&dir, llama).unwrap();
             same_as_whole(&dir, 1);
             std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// Quantized weights: a prompt chunk of more tokens than the decode kernels take (16) runs
+    /// on the prefill GEMM, which rounds the activations to int8 inside a prompt where the CPU
+    /// has the kernel (aarch64, AVX-512 VNNI) and not outside one: the worker's half of a chunk
+    /// has to be a prompt's too. (Llama-3.2-1B Q4_K_M split on the CPU was not the whole model
+    /// after a prompt of 16 tokens or more. On a CPU without the int8 GEMM both sides take the
+    /// exact one either way, and this passes without showing it; the next test shows it
+    /// anywhere.)
+    #[test]
+    fn split_matches_whole_quantized() {
+        for quant in [Quant::Q8, Quant::Q4] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-split-quant-{quant:?}-{}", std::process::id()));
+            crate::qwen::tiny::write_dense(&dir, true).unwrap();
+            same_as_whole_quant(&dir, 1, quant);
+            same_as_whole_quant(&dir, 2, quant);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A tail that only notes the kernels each of its calls would choose by.
+    struct Notes(Mutex<Vec<crate::kernels::PassKernels>>);
+
+    impl Tail for Notes {
+        type Sess = usize;
+        fn new_session(&self) -> usize {
+            0
+        }
+        fn position(&self, sess: &usize) -> usize {
+            *sess
+        }
+        fn checkpoint(&self, _: &mut usize, _: usize) {}
+        fn head(&self, _: &[f32], t: usize) -> Vec<f32> {
+            lock(&self.0).push(crate::kernels::PassKernels::current());
+            vec![0.0; t]
+        }
+        fn run(&self, sess: &mut usize, pass: Pass) -> Result<(Vec<f32>, Vec<f32>)> {
+            // (As a model's matmuls see them: from a pool job too.)
+            let seen = Mutex::new(Vec::new());
+            crate::pool::run(4, &|_| lock(&seen).push(crate::kernels::PassKernels::current()));
+            let here = crate::kernels::PassKernels::current();
+            assert!(lock(&seen).iter().all(|k| *k == here));
+            lock(&self.0).push(here);
+            *sess = pass.pos + pass.t;
+            Ok((Vec::new(), vec![0.0]))
+        }
+    }
+
+    /// What the front's thread chooses its kernels by (a prompt or not, the prefill GEMM, the
+    /// decode kernels' limit) is what the worker's thread has for that pass, and for the head:
+    /// on any machine, whichever kernels it has. (The worker's thread used to have its own
+    /// process's: outside a prompt, always.)
+    #[test]
+    fn the_kernels_of_a_pass_cross_the_link() {
+        use crate::kernels::PassKernels;
+        let meta = Meta {
+            hidden: 2,
+            vocab: 1,
+            layers: 2,
+            bytes: 0,
+            row: 2,
+        };
+        let notes: &'static Notes = Box::leak(Box::new(Notes(Mutex::new(Vec::new()))));
+        let sh = Arc::new(Shared {
+            model: notes,
+            active: std::sync::atomic::AtomicUsize::new(0),
+            sessions: Mutex::new(HashMap::new()),
+            key: KEY.to_string(),
+            meta,
+            k: 1,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let sh = sh.clone();
+                std::thread::spawn(move || serve(&sh, Box::new(s), &|| {}));
+            }
+        });
+        let client = Client::connect(&addr, KEY, meta).unwrap();
+        let sess = Sess::new(&client, false);
+        let rows = [0f32; 2];
+        let pass = |pos: usize| -> PassKernels {
+            let here = PassKernels::current();
+            sess.send_run(pos, 1, &rows, &[], &[], Entry::Forward, true, Rows::None).unwrap();
+            sess.recv().unwrap();
+            client.logits(&rows, 1).unwrap();
+            here
+        };
+        // A decode step, a prompt's pass, one under a raised limit of the decode kernels, and a
+        // plain one again: the worker's thread keeps nothing of the pass before.
+        let mut sent = vec![pass(0)];
+        sent.push(crate::kernels::lm_prefill(|| pass(1)));
+        sent.push({
+            let _limit = crate::kernels::decode_max_scope(12);
+            pass(2)
+        });
+        sent.push(pass(3));
+        assert_ne!(sent[0], sent[1]);
+        assert_ne!(sent[0], sent[2]);
+        assert_eq!(sent[0], sent[3]);
+        // Each pass, then its head.
+        let seen = lock(&notes.0).clone();
+        let twice: Vec<PassKernels> = sent.iter().flat_map(|k| [*k, *k]).collect();
+        assert_eq!(seen, twice);
+        // Flags no front sends are refused, not run with some default.
+        assert!(PassKernels::from_bits(0).is_none());
+        for k in sent {
+            assert_eq!(PassKernels::from_bits(k.bits()), Some(k));
         }
     }
 

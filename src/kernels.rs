@@ -2268,6 +2268,10 @@ thread_local! {
     /// lib tests set it (see [`set_moe_batched`]).
     #[allow(clippy::missing_const_for_thread_local)]
     static MOE_BATCHED_HERE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// This thread's [`prefill_gemm`] over the process-wide one, as [`gemm_code`] numbers it (0:
+    /// none), set by [`PassKernels::run`] and carried into the pool jobs the thread runs.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static PREFILL_GEMM_HERE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// See [`set_decode_max_tokens`] (and [`decode_max_scope`], which overrides it on one thread).
@@ -2313,13 +2317,14 @@ pub(crate) fn decode_max_scope(n: usize) -> DecodeMaxScope {
 }
 
 /// The per-thread settings a pool job takes from the thread that runs the region: the
-/// prompt-processing flag ([`lm_prefill`]), [`decode_max_scope`]'s limit and (lib tests) the
-/// MoE batching switch.
+/// prompt-processing flag ([`lm_prefill`]), [`decode_max_scope`]'s limit, the prefill GEMM of a
+/// pass run for another machine ([`PassKernels::run`]) and (lib tests) the MoE batching switch.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct ThreadSettings {
     lm_prefill: bool,
     decode_max: usize,
     moe_batched: u8,
+    prefill_gemm: u8,
 }
 
 impl ThreadSettings {
@@ -2329,6 +2334,7 @@ impl ThreadSettings {
             lm_prefill: in_lm_prefill(),
             decode_max: DECODE_MAX_HERE.with(|c| c.get()),
             moe_batched: MOE_BATCHED_HERE.with(|c| c.get()),
+            prefill_gemm: PREFILL_GEMM_HERE.with(|c| c.get()),
         }
     }
 
@@ -2354,6 +2360,65 @@ impl ThreadSettings {
         LM_PREFILL.with(|c| c.set(self.lm_prefill));
         DECODE_MAX_HERE.with(|c| c.set(self.decode_max));
         MOE_BATCHED_HERE.with(|c| c.set(self.moe_batched));
+        PREFILL_GEMM_HERE.with(|c| c.set(self.prefill_gemm));
+    }
+}
+
+/// What decides, beside a pass's own tokens, which kernels its quantized matmuls take: read on
+/// the thread that runs the pass, none of it a property of the model. The two halves of a split
+/// model ([`crate::split`]) are two threads of two processes: the front's goes with each pass,
+/// and the worker runs its half under it ([`PassKernels::run`]), so that a matmul of the last
+/// layers is chosen as one machine would choose it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassKernels {
+    /// Inside [`lm_prefill`].
+    lm_prefill: bool,
+    /// The prefill GEMM selected, `Auto` and `Exact` resolved ([`prefill_effective`]): which
+    /// kernel that is on a machine is [`prefill_kernel`]'s matter, by what its CPU has.
+    prefill: PrefillGemm,
+    /// [`decode_max_tokens`].
+    decode_max: usize,
+}
+
+impl PassKernels {
+    /// The calling thread's.
+    pub(crate) fn current() -> Self {
+        PassKernels {
+            lm_prefill: in_lm_prefill(),
+            prefill: prefill_effective(),
+            decode_max: decode_max_tokens(),
+        }
+    }
+
+    /// As nine bits: the flag, the GEMM ([`gemm_code`]) and the limit.
+    pub(crate) fn bits(self) -> u32 {
+        self.lm_prefill as u32 | (gemm_code(self.prefill) as u32) << 1 | (self.decode_max as u32) << 5
+    }
+
+    /// From [`PassKernels::bits`]; None for what no thread has (a limit outside 7..=15, a GEMM
+    /// left to choose).
+    pub(crate) fn from_bits(b: u32) -> Option<Self> {
+        let (code, decode_max) = ((b >> 1 & 15) as u8, (b >> 5 & 15) as usize);
+        if b >> 9 != 0 || !(2..=7).contains(&code) || !(7..=15).contains(&decode_max) {
+            return None;
+        }
+        Some(PassKernels {
+            lm_prefill: b & 1 != 0,
+            prefill: gemm_of(code),
+            decode_max,
+        })
+    }
+
+    /// Runs `f` with these on the calling thread and in the pool jobs it runs, whatever the
+    /// process-wide settings are meanwhile; the thread's own come back afterwards.
+    pub(crate) fn run<R>(self, f: impl FnOnce() -> R) -> R {
+        ThreadSettings {
+            lm_prefill: self.lm_prefill,
+            decode_max: self.decode_max,
+            prefill_gemm: gemm_code(self.prefill),
+            ..ThreadSettings::current()
+        }
+        .run(f)
     }
 }
 
@@ -2484,7 +2549,12 @@ static PREFILL_GEMM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 /// `OXINFER_PREFILL_GEMM=auto|exact|sme|hybrid|fast|int8x2|int8|f32`). Decoding (up to [`decode_max_tokens`]
 /// tokens) is not affected.
 pub fn set_prefill_gemm(g: PrefillGemm) {
-    let v = match g {
+    PREFILL_GEMM.store(gemm_code(g), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A [`PrefillGemm`] as a number from 1 (0 stands for "not set").
+fn gemm_code(g: PrefillGemm) -> u8 {
+    match g {
         PrefillGemm::Auto => 1,
         PrefillGemm::Sme => 2,
         PrefillGemm::Hybrid => 3,
@@ -2493,21 +2563,11 @@ pub fn set_prefill_gemm(g: PrefillGemm) {
         PrefillGemm::Int8 => 6,
         PrefillGemm::F32 => 7,
         PrefillGemm::Exact => 8,
-    };
-    PREFILL_GEMM.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
-/// The CPU prefill GEMM selected (see [`prefill_kernel`] for the one that runs).
-pub fn prefill_gemm() -> PrefillGemm {
-    let mut v = PREFILL_GEMM.load(std::sync::atomic::Ordering::Relaxed);
-    if v == 0 {
-        let g = std::env::var("OXINFER_PREFILL_GEMM")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(PrefillGemm::Auto);
-        set_prefill_gemm(g);
-        v = PREFILL_GEMM.load(std::sync::atomic::Ordering::Relaxed);
-    }
+/// The [`PrefillGemm`] of a [`gemm_code`].
+fn gemm_of(v: u8) -> PrefillGemm {
     match v {
         1 => PrefillGemm::Auto,
         2 => PrefillGemm::Sme,
@@ -2518,6 +2578,25 @@ pub fn prefill_gemm() -> PrefillGemm {
         8 => PrefillGemm::Exact,
         _ => PrefillGemm::F32,
     }
+}
+
+/// The CPU prefill GEMM selected (see [`prefill_kernel`] for the one that runs).
+pub fn prefill_gemm() -> PrefillGemm {
+    // A pass run for another machine: that machine's choice.
+    let here = PREFILL_GEMM_HERE.with(|c| c.get());
+    if here != 0 {
+        return gemm_of(here);
+    }
+    let mut v = PREFILL_GEMM.load(std::sync::atomic::Ordering::Relaxed);
+    if v == 0 {
+        let g = std::env::var("OXINFER_PREFILL_GEMM")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(PrefillGemm::Auto);
+        set_prefill_gemm(g);
+        v = PREFILL_GEMM.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    gemm_of(v)
 }
 
 thread_local! {

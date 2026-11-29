@@ -190,15 +190,10 @@ impl Glm5Model<'_> {
         let mut sel: Selection = Vec::new();
         self.run_layers(sess, &mut x, t, &mut sel, &[], &mut Vec::new());
         let extra = if *send_sel { encode_sel(&sel, t) } else { Vec::new() };
-        // The worker's matmuls round as this side's do: a prompt's ([`crate::kernels::lm_prefill`])
-        // or not.
-        let entry = if crate::kernels::in_lm_prefill() {
-            Entry::Prefill
-        } else {
-            Entry::Forward
-        };
+        // (One entry point; the worker's matmuls round as this side's do by the kernels that go
+        // with the pass: a prompt's or not, [`crate::kernels::PassKernels`].)
         let sp = sess.split.as_ref().expect("a front session");
-        let r = sp.send_run(pos, t, &x, &[], &extra, entry, logits, want).and_then(|()| {
+        let r = sp.send_run(pos, t, &x, &[], &extra, Entry::Forward, logits, want).and_then(|()| {
             if !logits && want == Rows::None {
                 return Ok(Reply {
                     rows: Vec::new(),
@@ -243,19 +238,12 @@ impl Glm5Model<'_> {
             sess.cut_to(pos)?;
         }
         let mut sel = if *take_sel { decode_sel(pass.extra, t, pos)? } else { Vec::new() };
-        let mut run = || {
-            self.run_layers(sess, &mut rows, t, &mut sel, &[], &mut Vec::new());
-            let hs = self.collapse(&rows, t);
-            let l = if pass.logits {
-                self.logits(&hs[(t - 1) * h..], 1)
-            } else {
-                Vec::new()
-            };
-            (hs, l)
-        };
-        let (hs, l) = match pass.entry {
-            Entry::Prefill => crate::kernels::lm_prefill(run),
-            _ => run(),
+        self.run_layers(sess, &mut rows, t, &mut sel, &[], &mut Vec::new());
+        let hs = self.collapse(&rows, t);
+        let l = if pass.logits {
+            self.logits(&hs[(t - 1) * h..], 1)
+        } else {
+            Vec::new()
         };
         let rows = match pass.want {
             Rows::None => Vec::new(),
