@@ -544,14 +544,29 @@ from this machine: a loopback listener, or a client connecting from a loopback a
 engine's context without a cap (set the engine's `max_context` to bound it): only the server
 knows whether `max_context` was the user's choice.
 
-### Peers
+### Several machines
 
-`--peer HOST:PORT[,key=KEY]` (repeatable) names another `oxinfer serve` whose models are listed
-with this server's and take requests through it: a model only the peer has is forwarded there
-(streams passed through), a model both have goes to the machine that holds the conversation or
-has the free capacity. Peers need an API key. A chat model too large for one machine can run
-across two with the model option `split=HOST:PORT` and an `oxinfer split-worker` on the other
-one. Setup, what is routed how, the limits and the measurements: [Two machines](cluster.md).
+`--cluster` makes the server a member of a cluster, `--join HOST:PORT` (with the cluster's secret
+in `$OXINFER_CLUSTER_SECRET` or `--cluster-secret @FILE`) joins the cluster of another member;
+`oxinfer cluster status | secret | join | leave | enable | forget` does the same on a running
+server. Members authenticate each other from the secret (which is never sent), talk over
+mutual TLS on a port of their own (the HTTP port plus one), find each other's addresses,
+measure them, list each other's models, and send each request to the member that should run it:
+where the model is loaded, else where it fits and its files are, the newest version first. A
+chat model that fits no member is split between two by itself. `GET /v1/cluster` is the member's
+state and its view of the cluster. A server that is given none of this opens no other port and
+behaves as before. The design, the security of it, the rules and what was checked:
+[Several machines](cluster.md).
+
+`--peer HOST:PORT[,key=KEY]` (repeatable) is the older, static way: it names another `oxinfer
+serve` whose models are listed with this server's and take requests through it, over plain HTTP
+with the peer's API key. A chat model too large for one machine can also be split by hand with
+the model option `split=HOST:PORT` and an `oxinfer split-worker` on the other one. Both are
+described on the same page.
+
+A request whose model code panics (the other half of a split model gone, say) is answered with
+an error (a 502 `split_unavailable`, else a 500 `internal_error` with the panic's message; an
+error event on a stream) instead of a connection that closes.
 
 ### Models on request
 

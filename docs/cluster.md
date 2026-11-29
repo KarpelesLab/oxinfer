@@ -1,18 +1,430 @@
-# Two machines
+# Several machines
 
-Two machines joined by a fast link can run oxinfer together in two ways:
+Machines running oxinfer can work together in three ways:
 
-- **Peers**: one `oxinfer serve` is the endpoint clients talk to, and sends requests to the
-  other machine's server when that one has the model, the conversation or the free capacity.
-  Every model kind, every endpoint with a `model`.
-- **A split model**: one chat model's layers on both machines, the first on one, the rest on the
-  other, for a model that does not fit in one machine's memory. Dense Qwen-path models (Qwen3,
-  Qwen3.5 / 3.6 / 3.8, Llama 3), GLM-5.3 and GLM-5.3-Flash; plain decoding only.
+- **A cluster**: every machine runs the whole server, and is told once of one other member.
+  From then on the members find one another, measure the links between them, list each
+  other's models, send each request to the member that should run it, and split a model too
+  large for any of them between two. No machine is in charge. This page's first part.
+- **Static peers** (`--peer`): one server is the endpoint and forwards to the servers it was
+  given, over plain HTTP with their API key. What the cluster grew from; kept as it was.
+- **A split model by hand** (`split=HOST:PORT` and `oxinfer split-worker`): one chat model's
+  layers on two machines, over plain TCP with a shared key. Kept as it was; a cluster sets the
+  same thing up by itself, over its own links.
 
-Everything here was measured on two DGX Sparks (GB10, 121 GB unified memory, CUDA 13, Ubuntu
-24.04, aarch64) joined by their two 200 Gb/s ports with a direct cable, `10.100.80.1` and
-`10.100.80.2` on the first port. Nothing else was tried: no other hardware, no more than two
-machines, no switch in between.
+What was measured on real machines was measured on two DGX Sparks (GB10, 121 GB unified
+memory, CUDA 13, Ubuntu 24.04, aarch64) joined by their two 200 Gb/s ports with a direct cable
+(`10.100.80.1` and `10.100.80.2` on the first port, `10.100.81.1` and `10.100.81.2` on the
+second), and by Wi-Fi (`192.168.0.50` and `.51`). Nothing else was tried: no other hardware, no
+more than two real machines, no switch in between. Clusters of three and more members ran only
+in the tests, as servers of one process on loopback ports.
+
+## A cluster
+
+```sh
+# on the first machine: a server that takes part, and its secret
+oxinfer web --host 0.0.0.0 --cluster
+oxinfer cluster secret                      # prints oxc1-…
+
+# on every other machine: the address of any member, and that secret
+OXINFER_CLUSTER_SECRET=oxc1-… oxinfer web --host 0.0.0.0 --join 192.168.0.50:8080
+```
+
+That is all: the membership is kept on disk, so later starts need neither `--cluster` nor
+`--join` (`--no-cluster` to stay out). A server that is already running joins with
+`oxinfer cluster join HOST:PORT` (the secret on standard input, in `--secret-file`, or in
+`$OXINFER_CLUSTER_SECRET`) or from the web GUI's Cluster page; both need the server's management
+API to be writable (a loopback listener, or an API key). `oxinfer cluster status` prints the
+members, `oxinfer cluster leave` leaves, `oxinfer cluster forget ID` drops a member that is gone
+for good. `serve` takes the same options as `web`.
+
+| option | key | |
+|---|---|---|
+| `--cluster`, `--no-cluster` | `cluster` | take part (open the cluster port), or not even when the state says so |
+| `--join HOST:PORT` | `join` | a member's HTTP address or its cluster port |
+| `--cluster-secret S` | `cluster_secret` | the secret to join with; `@FILE` reads a file; default `$OXINFER_CLUSTER_SECRET` |
+| `--cluster-listen ADDR:PORT` | `cluster_listen` | where the cluster port listens |
+| `--cluster-advertise HOST[:PORT]` | `cluster_advertise` | one more address the others can reach this member at (repeatable) |
+| `--cluster-dir DIR` | `cluster_dir` | the state directory (default `~/.cache/oxinfer/cluster`) |
+
+Each installation makes a secret of its own the first time it takes part. Joining replaces it
+with the cluster's: a machine is in one cluster at a time, and whoever holds a cluster's secret
+is a member of it. The state directory (private to the user: mode 0700, the file 0600) holds
+the secret, this node's own key, the cluster port, and the members' addresses. One server per
+state directory: a second server on the same machine needs its own `--cluster-dir`.
+
+**The cluster port.** Members talk on a port of their own, not on the HTTP listener: by default
+the HTTP listener's address with its port plus one (`8081` beside `8080`; the next free one when
+that is taken; the same one again at the next start). The reasons: the HTTP listener is
+`httpsd`'s, which has no way to hand a connection over to another protocol, and may itself be
+plain HTTP or HTTPS with a certificate browsers accept; the members' links are mutual TLS with
+a private certificate authority, and carry long-lived streams (a split model's rows: megabytes
+per token, latency that matters) beside requests. A separate port can also be firewalled on its
+own. A server that takes no part opens nothing, reads no state and behaves as before. The
+address given to `--join` may be either port: the HTTP listener answers `GET /v1/cluster/hello`
+without a key with the cluster port's number and nothing else (what a port scan would find). An
+HTTPS listener is not asked: give the cluster port then.
+
+### Security
+
+Design, in the order the bytes are made:
+
+1. **The secret** is 32 bytes from the operating system's generator, written `oxc1-` and 64
+   hexadecimal digits. Only generated secrets are accepted, never a phrase someone chose.
+2. **The certificate authority.** `seed = HKDF-SHA-256(salt = "oxinfer cluster v1", key = the
+   secret, info = "ca ed25519 seed")` (RFC 5869), and the seed is an Ed25519 private key. Every
+   holder of the secret derives the same CA key; nobody else can.
+3. **A node's identity** is an Ed25519 key of its own, random, kept in the state directory. Its
+   node id is the first 16 bytes of the SHA-256 of its public key. At start the node signs
+   itself a certificate with the CA key: subject its node id, the fixed name
+   `node.oxinfer-cluster`.
+4. **Every connection** on the cluster port is TLS 1.3 (that version only) where both sides
+   present their certificate and accept only one signed by the CA they derived: the CA is the
+   only trust root. The node id is read from the verified certificate and must be the id of the
+   key it certifies. TLS, X.509, HKDF and Ed25519 are `purecrypto`'s (the crate behind the
+   server's HTTPS and the model downloads); nothing cryptographic was written for this.
+
+So the secret is never sent, nor a hash of it: it is only ever the input of the key derivation,
+on each machine. A test records a handshake and a megabyte of traffic between two members and
+looks for the secret's bytes, its text, their SHA-256 and SHA-512, a double SHA-256, the CA
+key's seed, and the application's plaintext: none is there.
+
+What others can do:
+
+- **Someone who listens** sees that two machines made a TLS 1.3 connection to a port, the
+  name `node.oxinfer-cluster` in its first message (so: that it is an oxinfer cluster), and the
+  sizes and timing of what follows. In TLS 1.3 the certificates travel encrypted, so not the
+  node ids either. The session keys come from an ephemeral key exchange: recorded traffic stays
+  unreadable to someone who learns the secret later.
+- **Someone who connects without the secret** receives the member's certificate (its node id,
+  its public key, the CA's signature) and is then refused, having no certificate of the CA to
+  show: the connection closes before any request is read. What it received is of no use for
+  finding the secret short of guessing 256 random bits. The log says `a connection from ADDR
+  was refused: the node that connected has a different cluster secret`.
+- **Someone who answers in a member's place** (a spoofed address, a machine in the middle)
+  cannot show a certificate of the CA: the connecting member refuses before it sends its own
+  certificate or anything else, and reports `the member has a different cluster secret`.
+- **Replay**: each handshake has fresh randomness from both sides and fresh keys; there is no
+  0-RTT data and no session resumption between members; every record is authenticated with
+  its sequence number. A recorded connection cannot be played back to either side.
+- **Denial of service** is not defended against beyond timeouts: anyone who reaches the port
+  can make a member spend a handshake (8 s at most each).
+- **A member is trusted entirely.** Whoever holds the secret can add nodes, send any `/v1`
+  request without an API key, have a member load models, and read the conversations routed
+  through it. The management endpoints (`join`, `leave`, `secret`, …) are not served over
+  cluster links, the GUI's management API neither.
+- **The secret at rest** is in the state file, readable by the user the server runs as (and by
+  root). **Shown or typed in the web GUI** it travels over the GUI's own connection: over plain
+  HTTP from another machine, in the clear. The page says so; `oxinfer cluster secret` on the
+  machine itself, a loopback or tunnelled GUI, or HTTPS avoid it. `--cluster-secret VALUE` is
+  visible in the process list: prefer `@FILE` or the environment.
+- **Not covered**: the clients' connections to the HTTP port (the API key and `--tls-cert` /
+  `--self-signed`, as before), and the two older mechanisms below (`--peer`, `split=HOST:PORT`),
+  which stay plain TCP with a shared key.
+
+**Changing the secret.** There is no rotation in place: a new secret is a new cluster. One
+member leaves (`oxinfer cluster leave`: it takes a fresh secret), and the others join it. A
+machine that still has the old secret is then refused by all of them. Certificates do not
+expire (the secret is what is trusted, and a member with a wrong clock must not lock itself
+out), so a secret that leaked has to be replaced this way.
+
+None of this was reviewed by anyone but its author.
+
+### The members and the map
+
+A member is known by its node id and reached at any of several addresses: those it lists
+(every IPv4 address of its interfaces when the cluster port listens on all of them, on Linux;
+the listen address otherwise; `--cluster-advertise`), and those the others saw it connect
+from. Every two seconds each member exchanges with each other member its own state and the
+list of members and addresses it knows: a node that joined through one member learns of the
+others from it, and they of it.
+
+Each address is tried, every 30 s (a failed one sooner at first), and what works is measured:
+
+- the **round trip** of a small request over the link (the least of three);
+- the **throughput** of a bounded burst through the encrypted link, at first contact and
+  every 10 minutes: at most 32 MB or 0.3 s when the round trip is under 2 ms, 4 MB under
+  20 ms, 512 KB under 100 ms, 128 KB beyond. A slow link (a VPN, a WAN) is never loaded with
+  more;
+- the **MTU**: the smaller of the two ends' interface MTUs (Linux; not a probed path MTU: a
+  smaller MTU on the way is not seen);
+- the **link speed**: the slower of the two ends' interface speeds, where the driver reports
+  one (Linux; not for Wi-Fi or virtual interfaces).
+
+An address costs its round trip plus the time a megabyte takes at the measured rate; the
+working address that costs least carries the member's traffic (the others stay as fallbacks,
+tried in order when it fails). Addresses that cannot work are normal (another network's
+address, a container bridge's that every machine has) and are shown as unreachable.
+
+A member that stops answering is shown **down** and tried again; back, it is used again. A
+member that restarts comes back by itself, as the same node, on the same cluster port. A
+member that **leaves** tells the others and is forgotten by them. A member that is down for
+good stays listed until `oxinfer cluster forget ID` (or the GUI's Forget).
+
+Two things are given up by themselves. A node that connected (it holds the secret) but was
+never reached, and has not connected again for two minutes, is dropped: a process that was a
+member for a run (`split_chat --cluster`, below), not a machine to keep trying. And an address
+remembered from before the last start is dropped when nobody answers there for two minutes:
+the member, if it is one still, knows this node's address and comes back by itself. The
+address given to join at is tried for as long as it takes. Only members that answered at least
+once are written to the state file.
+
+### `GET /v1/cluster`
+
+The answer is this member's own state (`object: "cluster.node"`, what it tells the others
+every two seconds) and, under `cluster`, its view of the whole. Fields not listed here are as
+for static peers below. Members ignore fields they do not know.
+
+| field | |
+|---|---|
+| `version` | the oxinfer version |
+| `node` | `id`, `name` (the host name), `protocol`, `protocol_min`, `port` (the cluster port), `addrs`, `draining`, `upgrade` (`can`, `blocked`, `state`: `current`, `blocked`, `waiting`, `ready`, `draining`, `upgrading`, `no_release`; `newest`, `note`) |
+| `device` | `backend` (`cuda`, `metal`, `vulkan`, `cpu`: the active backend, else the one a load would pick), `name`, `unified` (the GPU shares the machine's memory), `vram_total` / `vram_free` (a discrete GPU's own memory), `cpu`, `cores` |
+| `memory` | `total` and `available` (the machine's), `budget` (what loaded models may take), `models` (what they take), `free` (what a load can still take now), `tails` (the last layers held for other members' split models) |
+| `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers) |
+| `load` | `requests` (running here), `forwarding` (sent on to another member), `tokens_per_sec` (generated here, over the last 10 s), `peak_tokens_per_sec` (the best such figure since the start), `tokens_total`, `models.ID.tokens_per_sec` / `.peak_tokens_per_sec` |
+| `disk[]` | the models in the cache: `model` (the name that loads it), `bytes` |
+| `tails[]` | last layers held for a front: `front`, `model`, `from`, `bytes`, `connections` |
+| `cluster.enabled`, `.listen`, `.id`, `.protocol`, `.dir`, `.seeds[]` | this member's part; `seeds`: addresses it was given whose member it has not met yet |
+| `cluster.members[]` | this member first (`self`), then the others: `id`, `name`, `state` (`up`, `down`, `draining`, `upgrading`, `incompatible`), `error`, `version`, `protocol`, `seen_secs`, `addrs`, `device`, `memory`, `load`, `upgrade`, `models[]` (the loaded ones), `tails[]`, `forwarded`, `inflight`, and `links[]` |
+| `cluster.members[].links[]` | per address: `addr`, `ok`, `preferred`, `rtt_us`, `bytes_per_sec`, `mtu`, `link_mbps`, `iface` (this machine's interface), `cost_us`, `error` |
+| `cluster.totals` | `members` (`total`, `up`, `down`, `draining`, `incompatible`), `memory` (`total`, `used`, `available`, `for_models`: the sum of the members' `memory.free`; `unified_members`, `discrete_gpu_members`), `vram` (`total`, `free`; null without discrete GPUs), `compute[]` (`backend`, `name`, `count`), `requests`, `tokens_per_sec`, `peak_tokens_per_sec`, `models[]` (`id`, `members`, `split`) |
+
+The totals count the members that answer. `tokens_per_sec` counts tokens where they are
+generated (a forwarded request's on the member that runs it, a split model's on its front).
+`peak_tokens_per_sec` is the sum of each member's best rate seen so far: an observation, not a
+capacity; nothing is benchmarked to fill it. On machines with unified memory `memory` is also
+what their GPU uses; `vram` is only the discrete cards' own (`free` is null until every such
+member's backend runs and reports it). `available` is the operating system's figure, and Linux
+counts the pages of a mapped model as reclaimable: `for_models` is the one that knows what is
+loaded.
+
+Over cluster links only: `GET /v1/cluster/ping`, `POST /v1/cluster/gossip`, `/probe`, `/bye`.
+For the operator (the management API's rules): `POST /v1/cluster/enable`, `/join` (`addr`,
+`secret`), `/leave`, `/forget` (`id`), `/secret`.
+
+### Where a request runs
+
+Any member can be asked. A request that names a model goes, in this order of preference:
+
+1. to a member where the model is **loaded** and has a free session; a chat request to the
+   member its **conversation** last ran on, as with static peers below;
+2. else to a member that would **load** it: one with the memory free now before one that has
+   to unload idle models, one with the **files on disk** before one that would download them;
+3. else to a member where it is loaded and the request would **wait**.
+
+Among equals: the **newest oxinfer**, a **GPU** before a CPU, **fewer requests** in flight,
+the **nearest** (by the link's round trip), then the member that was asked. A member the model
+can never fit in (it exceeds its memory budget) is left out while another can take it, and so
+is a member that is draining. A model nobody lists (`auto_models`: a repo id, a preset) goes
+by the same rules to a member that takes models on request. A request another member forwarded
+is never forwarded again.
+
+A model loaded on an older member is used before it is loaded afresh on a newer one (a load
+costs seconds to minutes and the conversation caches are there); loaded on both, the newer one
+is used.
+
+### A model too large for one member
+
+When a chat model's files are on the member that got the request, the model fits in no
+member's memory budget, and its architecture can be cut (the list under
+[A split model](#a-split-model-by-hand-one-model-two-machines)), that member becomes the
+**front**: it loads the first layers and asks the best-connected member that has the same
+files, the room for the rest and the same oxinfer version to run the last layers. That member
+loads them inside its server, on request, over a cluster link: no `split-worker` to start, no
+key. The cut is where a worker would put it (by weight for GLM-5.3, else half the layers). The
+rows cross the cluster's best address between the two, encrypted.
+
+- The files must be on both members: the same listed model (same id, same size on disk), or
+  the same source found there (a repo in the cache, the same path).
+- Both halves must compute the same: only members of the same oxinfer version are paired.
+- The front is the member that was asked, when it has the files. A member without them
+  forwards the request to one that has, by the rules above, and that one becomes the front.
+- A request for the model that reaches another member goes to the front: from the moment a
+  member decides to be the front it says so, and the others leave the model to it. Two members
+  that decide at the same moment: the one with the lower node id stays the front and refuses
+  to be the other's worker, whose load fails; its next request goes to the front.
+- The model is shown once in the totals, with both members. The member that runs the last
+  layers counts their memory (`memory.tails`) and unloads idle models to make room for them.
+- When the front unloads the model (idle, or by hand), the other member lets go of the last
+  layers 20 s after the last connection closes.
+- What a split model does not do is as below (plain decoding, no prompt cache, no drafts…):
+  the front turns those off.
+- Only two members: a chain across three or more is not built.
+
+An engine outside the server's model list can use the same thing from the library:
+`Api::cluster_split(source, options, member)` sets up the link and returns the value for the
+engine's `split` option. `examples/split_chat` does so with `--cluster HOST:PORT
+--cluster-secret-file FILE [--cluster-member NAME]`: the process is a member of the cluster for
+the run, and leaves it when it ends.
+
+### Versions and updates
+
+Every member says its oxinfer version and the range of cluster protocol versions it speaks
+(now 1 to 1). Two members use the highest version both speak; when the ranges do not overlap
+the connection is refused with a message that says which side to update, and the member is
+shown as `incompatible`. Unknown fields are ignored, so a version can add fields without a new
+protocol version.
+
+Work prefers the newest version, as above. A member that sees a newer oxinfer in the cluster
+**updates itself once it has no work**, through the same updater as the GUI's Update button
+and with its switches: not with `--no-update-check`, not `--offline`, not in a build without
+the `update` feature, not when the process cannot restart itself (an application embedding the
+library). Such a member is only passed over when a newer one can take the work, and its
+`upgrade.blocked` says why. Otherwise:
+
+1. it waits until it has no request, no download or load, and is half of no split in use;
+2. one member at a time: it waits while another member is draining, and among the members
+   ready to update the one with the lowest node id goes first;
+3. it says it is **draining** (the others stop sending it work while another member can take
+   it) for 6 s, then installs the latest published release and restarts into it on the same
+   address; back up, it rejoins by itself.
+
+What it installs is the latest release of the update feed, checked as the updater checks it.
+When that is not newer than what the member runs (the newer member runs a build that was never
+published), nothing is installed: it stops draining, says so (`upgrade.state: no_release`) and
+asks again half an hour later. Members do not send each other binaries.
+
+### Failures
+
+- A member that dies while it runs a forwarded request: the client gets a 502
+  (`peer_unavailable`), or an error event on a stream, as with static peers.
+- The other half of a split model dies: requests in flight end with a 502
+  (`split_unavailable`; before, the connection just closed), the front unloads the model, and
+  the next request sets a split up again with whoever can take it then. A member that only
+  stops answering (no connection breaks) is taken for gone after 20 s of silence, not at the
+  first poll it misses: a loaded model is not torn down for a busy moment.
+- The front of a split dies: the member holding the last layers ends its connections (at once
+  when they break, after those 20 s when the front just falls silent) and unloads the layers
+  20 s later.
+- A member with another secret, or another protocol: refused, with the reason on both sides.
+
+### What was checked
+
+In the tests (`src/server/cluster/`: servers of one process on loopback ports, tiny random
+checkpoints on the CPU, intervals shortened):
+
+- the derivation: two machines with one secret derive one CA, another secret another; two
+  members authenticate each other and nothing derived from the secret is on the wire; a node
+  with another secret is refused, and both ends say why; a client that does not speak TLS gets
+  nothing;
+- a node joins by one member's address and secret; a third joins the second and the first
+  learns of it; every address is measured (round trip, throughput) and one preferred; the
+  members' own endpoints refuse clients; a member that stops is shown down and, started again
+  on its state directory, is the same node and up again; a member that leaves is forgotten and
+  stays so; a wrong secret changes nothing; a server that takes no part writes no state;
+- a model only another member lists is run there (complete and streamed replies); a model two
+  members list goes to the one whose memory it fits in; the load's counters reach the others;
+- members of two versions work together and the newer one takes the load; the older one says
+  why it does not update when it may not; when it may, the other member sees it draining
+  before the updater runs, once; when nothing newer is published it stops draining; a member
+  whose protocol range does not overlap is refused with the message, one whose range is wider
+  joins;
+- a model that fits neither of two members is split by itself, and two replies (24 tokens
+  each, with their log-probabilities) are equal to those of one machine holding the whole
+  model; the view shows it once with both members; asked of the member that holds the last
+  layers, the request is answered by the front; the other half stops: the next request gets an
+  error within the time allowed, and the model is unloaded; the member comes back and the
+  split works again; the front unloads and the last layers are let go;
+- an engine of the process given a link by `Api::cluster_split` answers two turns with the
+  tokens and the log-probability bits of the whole model, and the member lets go of the last
+  layers when the engine is gone;
+- the order of preference (`ranking` in `src/server/peer.rs`): versions, files, room, a member
+  the model cannot fit in, a draining one.
+
+Without a test of their own: the two give-ups after two minutes, the 20 s of silence before a
+split's other half is taken for gone, two members deciding at once to be the front, and the
+update itself (the tests stop at the updater being called: no release was installed by a
+cluster).
+
+### On two Sparks
+
+The two DGX Sparks of this page, each running `oxinfer web --listen 0.0.0.0:8080 --cluster
+--idle-unload 0 --model glm=…/GLM-5.3-Flash-Q4_K-00001-of-00002.gguf,device=cpu` (the second
+one a small model as well, `llama=bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M,device=cpu`), the
+first joined to the second once, with `--join 10.100.80.2:8085` and the secret in a file (on
+port 8085 at first; the servers were then moved to 8080 and kept their cluster port, 8086).
+One evening, one run of each thing unless a range is given.
+
+- **Joining, and the map.** Given the other's HTTP address on the direct link, the node found
+  its cluster port and, within 25 s, its four addresses:
+
+  | address of the other Spark | | round trip | burst through the link | MTU | link speed |
+  |---|---|---|---|---|---|
+  | `10.100.80.2` (first 200 Gb/s port) | in use at two starts of three | 31-47 us | 1.0-2.2 GB/s | 1500 | 200 Gb/s |
+  | `10.100.81.2` (second port) | in use at one | 31-150 us | 0.94-1.5 GB/s | 1500 | 200 Gb/s |
+  | `192.168.0.51` (Wi-Fi) | | 2.9-3.1 ms | 7.5-8.3 MB/s | 1500 | not reported |
+  | `172.17.0.1` (Docker's bridge, which both machines have) | refused: `this node itself` | | | | |
+
+  (Three starts; a burst is 32 MB of TLS on one connection.) The address in use was a
+  direct-link one every time; the two ports measure alike, and which one won changed from one
+  start to another. Given the Wi-Fi address to join at, earlier that evening, the node could
+  not: the access point carried nothing between the two machines then (`ping` and HTTP timed
+  out), and it said the member `does not answer yet`. An hour later the same address answered
+  the probes, as the table shows.
+- **A restart.** Both servers were stopped and started again several times (new builds) without
+  `--join`: each time they were members of each other again within the 25 s before the first
+  look.
+- **A small model routed.** `llama`, listed on the second Spark only and asked of the first:
+  answered (`Red, Blue, Green`) in 1.10 s the first time, with the load on the other machine,
+  and in 1.23 s later.
+- **A small automatic split.** Llama-3.2-1B `Q4_K_M` (0.81 GB) with `--memory-gb 0.6` on both
+  members: layers 0..8 on the Spark that was asked, 8..16 on the other. Two replies at
+  temperature 0 (120 and 32 tokens) have the text of the whole model's on one Spark. Their
+  log-probabilities are **not** the whole model's (they differ by up to 0.06); all 120 of the
+  first reply are those of the same model split by hand with a `split-worker`. So the
+  cluster's split computes what a split-worker's does; why a split of this model differs from
+  the whole one behind the server was not looked into (the tests, and the 27B comparison
+  below, found no such difference).
+- **GLM-5.3-Flash `Q4_K` (181.4 GB)**, asked of the first Spark through
+  `/v1/chat/completions`: the log says `glm fits no member whole (181.4 GB): layers 0..24 here
+  (91.2 GB), 24..45 on member bd492c81 (90.2 GB)`, each side read its half in a second (both
+  files were in the page cache from the split that ran before: not a cold start), and the
+  first reply (24 prompt tokens, 51 reply tokens) came 10.1 s after the request, a second turn
+  in 5.5 s. The two replies are those the same questions got an hour and a half earlier from
+  the split set up by hand (`split=10.100.80.2:8092` and a `split-worker`, the build of the
+  night before): the same 51 and 32 tokens, the same log-probabilities and the same five most
+  likely tokens at each. Asked of the second Spark, which holds the last layers, the request
+  went to the first and got the same replies (8.1 s and 5.5 s).
+- **Speed.** Decoding at 7.1 tokens/s over a reply of 300 tokens (the request's own rate, the
+  member's `load.tokens_per_sec` and the Cluster page said 7.1, 7.1 and 7.2), the model's best
+  7.3. With `split_chat --cluster` (the engine in its own process, the last layers inside the
+  other Spark's server, over the cluster's links): 7.14 to 7.25 tokens/s over five replies,
+  the prompts at 22.3-22.5 tokens/s (75 and 76 tokens) and 36.0 (341 tokens). The
+  `split-worker` run of the night before: 7.05 to 7.21, 21.5-22.2 and 33.4; a `split-worker`
+  run made minutes after the cluster's: 6.86 to 7.26, 21.8 and 31.3. Mutual TLS on the link
+  costs nothing that shows here.
+- **The bits of a split-worker.** What `split_chat --save` writes (each token and the bits of
+  the log-probabilities of the five most likely ones) is identical, file for file, between the
+  run over the cluster's links, a `split-worker` run of this build and a `split-worker` run of
+  the night before's binaries, all three within twenty minutes: replies of 90, 37, 22 and 98
+  tokens.
+- **Not the files of the night before.** None of those three is identical to the files the same
+  questions gave the night before with the same binaries, files and machines
+  (`real-split-*.turn*`): the token ids agree for the first 32, 12 and 17 tokens of three
+  replies and for the two replies of the tool conversation entirely (22 and 98 tokens), but
+  the log-probabilities differ from the first token on, by up to 0.22. A run was reproducible
+  within the evening, cluster or not, and not from one evening to the next; what changed
+  between the two was not found.
+- **The Cluster page**, rendered in headless Chrome from the first Spark during a GLM request:
+  2 of 2 up; 2 x cuda NVIDIA GB10 (what the machines have: both models were loaded with
+  `device=cpu`, which the members' rows say); `glm` once, split, with the first layers on one
+  and the rest on the other; 7.2 tokens/s now; the four links with the direct one in use. It
+  showed the front's half as 9 MB (the first file of the GGUF) and the memory as 233 GB free
+  of 261 GB: the first was a bug, fixed since (the front now counts its 91.2 GB); the second
+  is what Linux reports with 181 GB of mapped weights resident (it counts them as
+  reclaimable), which is why the page and the resolver go by the memory left for models
+  (14 GB on the member that held the last layers).
+- **Found by these runs and fixed** (none of them had shown in the tests): a member's own
+  requests filled the log; a size taken from the first file of a GGUF in several; a member
+  that connects but cannot be reached (`split_chat`) had its split ended by the other side,
+  which took it for down; such processes stayed in the map and in the state file after they
+  were gone.
+
+Not checked on the Sparks: a member or half of a split dying (the tests only; the nearest was
+the bug above, where the front reported `the worker failed at position 0`), members of two
+versions and an update, a cold load of GLM-5.3-Flash through the cluster, a split on the GPUs,
+the page's join form and buttons, and anything with more than two machines.
 
 ## The link
 
@@ -97,6 +509,11 @@ networkd-dispatcher or systemd unit (ethtool settings have no netplan key). Busy
 CPU time in every socket read of the machine, not only the link's.
 
 ## Peers: one endpoint, two machines
+
+Static peers: what there was before the cluster, unchanged. The peers are named on the command
+line, reached over plain HTTP with their API key, and only the server that names them forwards.
+A server can have static peers and be a member of a cluster at once: both kinds are machines a
+request may go to.
 
 ```sh
 # machine B (10.100.80.2): an ordinary server, on the link's address only, with a key
@@ -229,7 +646,7 @@ Limits:
 - The peer's prompt cache and sessions are the peer's: a conversation that moves to the other
   machine (its machine was full, or down) reads its prompt again there.
 
-## A split model: one model, two machines
+## A split model by hand: one model, two machines
 
 ```sh
 # machine B: the last layers, on the link's address
@@ -286,9 +703,10 @@ adapters and profiles' adapters, interventions, weight streaming, the prompt cac
 snapshots, the Qwen path's mixture-of-experts layers, Qwen4-Exp, LFM3, MiniMax's lightning
 attention, Granite 3.
 Images were not tried. If the worker stops, the requests in flight fail (the engine panics on
-their threads with the worker's error) and the model has to be loaded again once the worker is
-back: its half of every session is gone. A layer split of the automatic kind (when a model does
-not fit) is not there: `split` is asked for.
+their threads with the worker's error; behind the server that is a 502, `split_unavailable`)
+and the model has to be loaded again once the worker is back: its half of every session is
+gone. Without a cluster `split` is asked for; a split of the automatic kind, when a model does
+not fit, is the cluster's ([above](#a-model-too-large-for-one-member)).
 
 ### What was checked
 

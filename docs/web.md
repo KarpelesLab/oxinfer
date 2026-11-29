@@ -122,6 +122,36 @@ list must be loaded once from the GUI, or given with `--model`).
   Its system prompt and tool definitions are long, so the first request reads a long prompt, and
   a small model is a weak agent: use the largest chat model the machine runs well.
 
+### The Cluster page
+
+The Cluster tab is the server's part in a [cluster](cluster.md), a view of `GET /v1/cluster`
+read every two seconds:
+
+- **Alone**: a button to take part (it opens the cluster port), this machine's secret on
+  request (to give to a machine that joins), and a form to join another cluster with a member's
+  address and that cluster's secret. On a page that is not on HTTPS and not on this computer, a
+  warning: the secret then crosses the network unencrypted (`oxinfer cluster secret` on the
+  machine prints it without that).
+- **With two members or more**, beside those controls: the totals (members up, down, draining;
+  memory free and total, said to be unified with the GPU where it is, discrete GPUs' own memory
+  apart; the compute by backend and device name with its count; tokens per second now and the
+  best seen; requests running), the loaded models with the members they are on (a split model
+  once, with both), a row per member (state, version, backend and device, memory, loaded models
+  and last layers held for others, requests, tokens per second now and best seen, a note when it
+  waits to update or may not), and the links from this machine: every address of every member
+  with its round trip, throughput, MTU, link speed, interface, and which one is in use. A
+  member that is down can be forgotten.
+
+"Best seen" is each member's highest rate over ten seconds since it started, summed for the
+cluster: what was observed, not what the machines could do. Nothing runs a benchmark to fill it.
+The page's controls are disabled when the management API is read-only.
+
+Checked: the page was rendered in headless Chrome against two servers of one machine (the
+totals, a loaded model, both members, the link), and looked at on the two Sparks (see
+[the cluster's measurements](cluster.md#on-two-sparks)). The join form, the secret button and
+Forget were not clicked in a browser; their endpoints are what the tests and `oxinfer cluster`
+call.
+
 ## Updates
 
 When a newer oxinfer release is out, a line under the header says so (*oxinfer 0.2.0 is
