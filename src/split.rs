@@ -56,6 +56,36 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What the two halves talk over: a TCP connection, or a cluster member's authenticated link.
+pub trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
+
+/// How a front reaches its worker when that is not a `HOST:PORT` to connect to: the server's
+/// cluster gives one per split model (`split=cluster:NAME`, [`set_dialer`]).
+pub trait Dial: Send + Sync {
+    /// A new connection to the worker, ready for the hello.
+    fn open(&self) -> Result<Box<dyn Stream>>;
+    /// The worker stopped answering (called at each failure): the model has to be set up again.
+    fn failed(&self, _why: &str) {}
+}
+
+fn dialers() -> &'static Mutex<HashMap<String, Arc<dyn Dial>>> {
+    static D: std::sync::OnceLock<Mutex<HashMap<String, Arc<dyn Dial>>>> = std::sync::OnceLock::new();
+    D.get_or_init(Default::default)
+}
+
+/// Names a way to reach a worker: the engine option `split=cluster:NAME` then uses it. `None`
+/// forgets the name.
+pub fn set_dialer(name: &str, dial: Option<Arc<dyn Dial>>) {
+    match dial {
+        Some(d) => lock(dialers()).insert(name.to_string(), d),
+        None => lock(dialers()).remove(name),
+    };
+}
+
+/// The prefix of a [`set_dialer`] name in the `split` option.
+pub const CLUSTER_PREFIX: &str = "cluster:";
+
 /// The longest the worker may take to answer a pass (`OXINFER_SPLIT_TIMEOUT`, seconds; default
 /// 1800: a first pass pages its half of the weights in from disk).
 fn answer_timeout() -> Duration {
@@ -160,7 +190,7 @@ fn f32_bytes(v: &[f32]) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
-fn read_f32s(r: &mut impl Read, n: usize) -> std::io::Result<Vec<f32>> {
+fn read_f32s(r: &mut (impl Read + ?Sized), n: usize) -> std::io::Result<Vec<f32>> {
     let mut v = vec![0f32; n];
     #[cfg(target_endian = "little")]
     {
@@ -179,19 +209,19 @@ fn read_f32s(r: &mut impl Read, n: usize) -> std::io::Result<Vec<f32>> {
     Ok(v)
 }
 
-fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
+fn read_u32(r: &mut (impl Read + ?Sized)) -> std::io::Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(u32::from_le_bytes(b))
 }
 
-fn read_u64(r: &mut impl Read) -> std::io::Result<u64> {
+fn read_u64(r: &mut (impl Read + ?Sized)) -> std::io::Result<u64> {
     let mut b = [0u8; 8];
     r.read_exact(&mut b)?;
     Ok(u64::from_le_bytes(b))
 }
 
-fn read_text(r: &mut impl Read, n: usize) -> std::io::Result<String> {
+fn read_text(r: &mut (impl Read + ?Sized), n: usize) -> std::io::Result<String> {
     if n > MAX_TEXT {
         return Err(std::io::Error::other("text too long"));
     }
@@ -202,7 +232,7 @@ fn read_text(r: &mut impl Read, n: usize) -> std::io::Result<String> {
 
 /// A header and its payload: one write when small (a decode step's row), so that the pass
 /// leaves in one segment train.
-fn send(s: &mut TcpStream, mut head: Vec<u8>, payload: &[&[u8]]) -> std::io::Result<()> {
+fn send(s: &mut dyn Stream, mut head: Vec<u8>, payload: &[&[u8]]) -> std::io::Result<()> {
     let n: usize = payload.iter().map(|p| p.len()).sum();
     if n <= 256 << 10 {
         for p in payload {
@@ -229,6 +259,8 @@ pub(crate) struct Reply {
 pub struct Client {
     addr: String,
     key: String,
+    /// Set for `split=cluster:NAME`.
+    dial: Option<Arc<dyn Dial>>,
     meta: Meta,
     /// The first layer the worker runs: this side loads the layers before it.
     k: usize,
@@ -238,14 +270,14 @@ pub struct Client {
 }
 
 struct Conn {
-    s: TcpStream,
+    s: Box<dyn Stream>,
     /// Answers not read yet (passes nothing waited for).
     pending: usize,
 }
 
 impl Conn {
     fn reply(&mut self) -> Result<Reply> {
-        let s = &mut self.s;
+        let s = &mut *self.s;
         let status = read_u32(s)?;
         let msg_len = read_u32(s)? as usize;
         let _pos = read_u64(s)?;
@@ -275,7 +307,14 @@ impl Client {
     /// Connects to the worker at `addr` and checks that it holds the same model; the layers it
     /// runs are from [`Client::k`] on.
     pub(crate) fn connect(addr: &str, key: &str, meta: Meta) -> Result<Arc<Client>> {
-        if key.is_empty() {
+        let dial =
+            match addr.strip_prefix(CLUSTER_PREFIX) {
+                Some(name) => Some(lock(dialers()).get(name).cloned().with_context(|| {
+                    format!("split: no cluster link named {name:?} (split=cluster:... is set up by the server's cluster)")
+                })?),
+                None => None,
+            };
+        if key.is_empty() && dial.is_none() {
             bail!("split: the worker's key is needed (split_key=KEY, or OXINFER_SPLIT_KEY)");
         }
         // Session ids of this front: unlikely to meet another front's on the same worker.
@@ -285,7 +324,8 @@ impl Client {
             ^ ((std::process::id() as u64) << 32);
         let mut c = Client {
             addr: addr.to_string(),
-            key: key.to_string(),
+            key: if dial.is_some() { String::new() } else { key.to_string() },
+            dial,
             meta,
             k: 0,
             next: AtomicU64::new(seed | 1),
@@ -312,17 +352,36 @@ impl Client {
         &self.addr
     }
 
+    /// Tells the cluster that set this split up that its worker is gone.
+    fn fail<T>(&self, r: Result<T>) -> Result<T> {
+        if let (Err(e), Some(d)) = (&r, &self.dial) {
+            d.failed(&format!("{e:#}"));
+        }
+        r
+    }
+
     fn open(&self, session: u64, fork_of: u64) -> Result<(Conn, usize)> {
+        let r = self.open_inner(session, fork_of);
+        self.fail(r)
+    }
+
+    fn open_inner(&self, session: u64, fork_of: u64) -> Result<(Conn, usize)> {
         let addr = &self.addr;
-        let sa = addr
-            .to_socket_addrs()
-            .with_context(|| format!("split: worker address {addr:?}"))?
-            .next()
-            .with_context(|| format!("split: worker address {addr:?} resolves to nothing"))?;
-        let mut s = TcpStream::connect_timeout(&sa, CONNECT).with_context(|| format!("split: cannot reach the worker at {addr}"))?;
-        s.set_nodelay(true)?;
-        s.set_read_timeout(Some(answer_timeout()))?;
-        s.set_write_timeout(Some(answer_timeout()))?;
+        let mut s: Box<dyn Stream> = match &self.dial {
+            Some(d) => d.open()?,
+            None => {
+                let sa = addr
+                    .to_socket_addrs()
+                    .with_context(|| format!("split: worker address {addr:?}"))?
+                    .next()
+                    .with_context(|| format!("split: worker address {addr:?} resolves to nothing"))?;
+                let s = TcpStream::connect_timeout(&sa, CONNECT).with_context(|| format!("split: cannot reach the worker at {addr}"))?;
+                s.set_nodelay(true)?;
+                s.set_read_timeout(Some(answer_timeout()))?;
+                s.set_write_timeout(Some(answer_timeout()))?;
+                Box::new(s)
+            }
+        };
         let mut hello = MAGIC.to_vec();
         hello.extend_from_slice(&(self.key.len() as u32).to_le_bytes());
         hello.extend_from_slice(self.key.as_bytes());
@@ -332,10 +391,10 @@ impl Client {
         }
         s.write_all(&hello)?;
         let io = |e: std::io::Error| anyhow!("split: the worker at {addr} did not answer the hello ({e}): is it an oxinfer split-worker?");
-        let status = read_u32(&mut s).map_err(io)?;
-        let n = read_u32(&mut s).map_err(io)? as usize;
-        let msg = read_text(&mut s, n).map_err(io)?;
-        let k = read_u64(&mut s).map_err(io)? as usize;
+        let status = read_u32(&mut *s).map_err(io)?;
+        let n = read_u32(&mut *s).map_err(io)? as usize;
+        let msg = read_text(&mut *s, n).map_err(io)?;
+        let k = read_u64(&mut *s).map_err(io)? as usize;
         if status != 0 {
             bail!("split: the worker at {addr} refused: {msg}");
         }
@@ -353,7 +412,7 @@ impl Client {
         if r.is_err() {
             *g = None;
         }
-        Ok(r?.logits)
+        Ok(self.fail(r)?.logits)
     }
 }
 
@@ -381,7 +440,7 @@ fn request(
             head.extend_from_slice(&(v as u64).to_le_bytes());
         }
     }
-    send(&mut conn.s, head, &[&f32_bytes(rows), extra])?;
+    send(&mut *conn.s, head, &[&f32_bytes(rows), extra])?;
     Ok(())
 }
 
@@ -411,7 +470,8 @@ impl Sess {
         if g.is_none() {
             *g = Some(self.client.open(self.id, 0)?.0);
         }
-        f(g.as_mut().expect("opened above"))
+        let r = f(g.as_mut().expect("opened above"));
+        self.client.fail(r)
     }
 
     /// Sends a pass of `t` rows starting at `pos` (and `extra`, what else the worker's model
@@ -555,6 +615,11 @@ pub fn plan(model: &str, opts: &WorkerOptions) -> Result<Plan> {
     plan_of(&dir, opts.from).map(|p| p.0)
 }
 
+/// [`plan`] for a model's local directory or file, cut where a worker would by default.
+pub fn plan_dir(dir: &std::path::Path) -> Result<Plan> {
+    plan_of(dir, None).map(|p| p.0)
+}
+
 /// Which model code runs a checkpoint's last layers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -615,11 +680,12 @@ impl Default for WorkerOptions {
 
 struct Shared<M: Tail> {
     model: &'static M,
+    /// Connections being served.
+    active: std::sync::atomic::AtomicUsize,
     sessions: Mutex<HashMap<u64, Arc<Mutex<M::Sess>>>>,
     key: String,
     meta: Meta,
     k: usize,
-    log: bool,
 }
 
 /// A running worker: the last layers of a model, served to a front.
@@ -638,41 +704,44 @@ impl Worker {
         if opts.key.is_empty() {
             bail!("split-worker: a key is needed (--key KEY, or OXINFER_SPLIT_KEY): the front gives the same one");
         }
-        let eo = &opts.engine;
-        let dir = crate::engine::resolve_model(model, eo.cache_dir.as_deref())?;
-        crate::gpu::ensure(eo.device)?;
-        let (plan, kind) = plan_of(&dir, opts.from)?;
-        let range = plan.from..plan.layers;
-        // Mapped: the first layers' weights are never read here.
-        let files: &'static crate::safetensors::ModelFiles = Box::leak(Box::new(crate::safetensors::ModelFiles::open(&dir, false)?));
-        let listen = || -> Result<TcpListener> {
-            let listener = TcpListener::bind(&opts.listen).with_context(|| format!("split-worker: bind {}", opts.listen))?;
-            listener.set_nonblocking(true)?;
-            Ok(listener)
-        };
+        let tail = Arc::new(TailModel::load(model, &opts.engine, opts.from, &opts.key)?);
+        let listener = TcpListener::bind(&opts.listen).with_context(|| format!("split-worker: bind {}", opts.listen))?;
+        listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
-        let (addr, thread) = match kind {
-            Kind::Qwen => {
-                let cfg = crate::config::QwenConfig::load(&dir)?;
-                let meta = qwen_meta(&dir, &cfg);
-                let model: &'static QwenModel<'static> = Box::leak(Box::new(QwenModel::load_part(cfg, files, eo.quant, range, None)?));
-                let listener = listen()?;
-                (
-                    listener.local_addr()?,
-                    accept(model, listener, meta, opts, plan.from, stop.clone())?,
-                )
+        let addr = listener.local_addr()?;
+        let plan = tail.plan;
+        let (stop2, log) = (stop.clone(), opts.log);
+        let thread = std::thread::Builder::new().name("oxinfer-split".into()).spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((s, peer)) => {
+                        let tail = tail.clone();
+                        let _ = std::thread::Builder::new().name("oxinfer-split-conn".into()).spawn(move || {
+                            let r = s
+                                .set_nonblocking(false)
+                                .and_then(|()| s.set_nodelay(true))
+                                // The hello within a few seconds; a front may then stay silent
+                                // for as long as it lives.
+                                .and_then(|()| s.set_read_timeout(Some(Duration::from_secs(10))))
+                                .and_then(|()| s.try_clone())
+                                .map_err(anyhow::Error::from)
+                                .and_then(|clear| {
+                                    tail.serve(Box::new(s), &move || {
+                                        let _ = clear.set_read_timeout(None);
+                                    })
+                                });
+                            if let Err(e) = r
+                                && log
+                            {
+                                eprintln!("[split-worker: {peer}: {e:#}]");
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                }
             }
-            Kind::Glm5 => {
-                let cfg = Glm5Config::load(&dir)?;
-                let meta = glm5_meta(&dir, &cfg);
-                let model: &'static Glm5Model<'static> = Box::leak(Box::new(Glm5Model::load_part(cfg, files, eo.quant, range, None)?));
-                let listener = listen()?;
-                (
-                    listener.local_addr()?,
-                    accept(model, listener, meta, opts, plan.from, stop.clone())?,
-                )
-            }
-        };
+        })?;
         Ok(Worker {
             addr,
             plan,
@@ -710,45 +779,119 @@ impl Worker {
     }
 }
 
-/// Serves `model` to the fronts that connect to `listener`, a thread each, until `stop`.
-fn accept<M: Tail>(
-    model: &'static M,
-    listener: TcpListener,
-    meta: Meta,
-    opts: &WorkerOptions,
-    k: usize,
-    stop: Arc<AtomicBool>,
-) -> Result<std::thread::JoinHandle<()>> {
-    let shared = Arc::new(Shared {
-        model,
-        sessions: Mutex::new(HashMap::new()),
-        key: opts.key.clone(),
-        meta,
-        k,
-        log: opts.log,
-    });
-    let thread = std::thread::Builder::new().name("oxinfer-split".into()).spawn(move || {
-        while !stop.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((s, peer)) => {
-                    let shared = shared.clone();
-                    let _ = std::thread::Builder::new().name("oxinfer-split-conn".into()).spawn(move || {
-                        if let Err(e) = serve(&shared, s)
-                            && shared.log
-                        {
-                            eprintln!("[split-worker: {peer}: {e:#}]");
-                        }
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
-            }
-        }
-    })?;
-    Ok(thread)
+enum Served {
+    Qwen(Arc<Shared<QwenModel<'static>>>),
+    Glm5(Arc<Shared<Glm5Model<'static>>>),
 }
 
-fn answer(s: &mut TcpStream, r: Result<(usize, Vec<f32>, Vec<f32>)>) -> std::io::Result<()> {
+/// The last layers of a model in memory, served to fronts over whatever connections it is
+/// given: a [`Worker`]'s TCP listener, or a cluster member's links.
+pub struct TailModel {
+    served: Served,
+    plan: Plan,
+    /// Frees the model and its mapped files (which were leaked for the serving threads).
+    free: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl TailModel {
+    /// Loads layers `from..` of `model` (see [`Worker::start`]; `engine`'s `quant`, `device`
+    /// and `cache_dir` are read). `key`: what fronts must give in their hello (empty: none,
+    /// for connections that are authenticated already).
+    pub fn load(model: &str, engine: &crate::engine::EngineOptions, from: Option<usize>, key: &str) -> Result<TailModel> {
+        let eo = engine;
+        let dir = crate::engine::resolve_model(model, eo.cache_dir.as_deref())?;
+        crate::gpu::ensure(eo.device)?;
+        let (plan, kind) = plan_of(&dir, from)?;
+        let range = plan.from..plan.layers;
+        // Mapped: the first layers' weights are never read here.
+        let files: &'static crate::safetensors::ModelFiles = Box::leak(Box::new(crate::safetensors::ModelFiles::open(&dir, false)?));
+        let files_ptr = files as *const crate::safetensors::ModelFiles as usize;
+        fn shared<M: Tail>(model: &'static M, key: &str, meta: Meta, k: usize) -> Arc<Shared<M>> {
+            Arc::new(Shared {
+                model,
+                active: std::sync::atomic::AtomicUsize::new(0),
+                sessions: Mutex::new(HashMap::new()),
+                key: key.to_string(),
+                meta,
+                k,
+            })
+        }
+        let (served, free_model): (Served, Box<dyn FnOnce() + Send + Sync>) = match kind {
+            Kind::Qwen => {
+                let cfg = crate::config::QwenConfig::load(&dir)?;
+                let meta = qwen_meta(&dir, &cfg);
+                let model: &'static QwenModel<'static> = Box::leak(Box::new(QwenModel::load_part(cfg, files, eo.quant, range, None)?));
+                let p = model as *const QwenModel<'static> as usize;
+                (
+                    Served::Qwen(shared(model, key, meta, plan.from)),
+                    // SAFETY: called once, by `TailModel::drop`, after every user is gone.
+                    Box::new(move || drop(unsafe { Box::from_raw(p as *mut QwenModel<'static>) })),
+                )
+            }
+            Kind::Glm5 => {
+                let cfg = Glm5Config::load(&dir)?;
+                let meta = glm5_meta(&dir, &cfg);
+                let model: &'static Glm5Model<'static> = Box::leak(Box::new(Glm5Model::load_part(cfg, files, eo.quant, range, None)?));
+                let p = model as *const Glm5Model<'static> as usize;
+                (
+                    Served::Glm5(shared(model, key, meta, plan.from)),
+                    // SAFETY: as above.
+                    Box::new(move || drop(unsafe { Box::from_raw(p as *mut Glm5Model<'static>) })),
+                )
+            }
+        };
+        let free = Box::new(move || {
+            free_model();
+            // SAFETY: the model that borrowed the files was dropped just above.
+            drop(unsafe { Box::from_raw(files_ptr as *mut crate::safetensors::ModelFiles) });
+        });
+        Ok(TailModel {
+            served,
+            plan,
+            free: Some(free),
+        })
+    }
+
+    /// Where the model is cut, and what each side holds.
+    pub fn plan(&self) -> Plan {
+        self.plan
+    }
+
+    /// Connections being served now.
+    pub fn active(&self) -> usize {
+        match &self.served {
+            Served::Qwen(s) => s.active.load(Ordering::SeqCst),
+            Served::Glm5(s) => s.active.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Serves one front's connection until it closes. `ready` runs once the hello was answered
+    /// (a TCP worker lifts its read timeout there).
+    pub fn serve(&self, s: Box<dyn Stream>, ready: &dyn Fn()) -> Result<()> {
+        match &self.served {
+            Served::Qwen(sh) => serve(sh, s, ready),
+            Served::Glm5(sh) => serve(sh, s, ready),
+        }
+    }
+}
+
+impl Drop for TailModel {
+    fn drop(&mut self) {
+        // The serving threads borrow the model: it is freed once they are gone, and left in
+        // memory (as a standalone worker's is) should one outlive the wait.
+        let t0 = std::time::Instant::now();
+        while self.active() > 0 && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if self.active() == 0
+            && let Some(free) = self.free.take()
+        {
+            free();
+        }
+    }
+}
+
+fn answer(s: &mut dyn Stream, r: Result<(usize, Vec<f32>, Vec<f32>)>) -> std::io::Result<()> {
     let (status, msg, pos, rows, logits) = match r {
         Ok((pos, rows, logits)) => (0u32, String::new(), pos, rows, logits),
         Err(e) => {
@@ -767,24 +910,32 @@ fn answer(s: &mut TcpStream, r: Result<(usize, Vec<f32>, Vec<f32>)>) -> std::io:
     send(s, head, &[&f32_bytes(&rows), &f32_bytes(&logits)])
 }
 
-fn serve<M: Tail>(sh: &Arc<Shared<M>>, mut s: TcpStream) -> Result<()> {
-    s.set_nonblocking(false)?;
-    s.set_nodelay(true)?;
-    // The hello within a few seconds; a front may then stay silent for as long as it lives.
-    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+/// Counts a connection being served until dropped.
+struct Active<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn serve<M: Tail>(sh: &Arc<Shared<M>>, mut s: Box<dyn Stream>, ready: &dyn Fn()) -> Result<()> {
+    sh.active.fetch_add(1, Ordering::SeqCst);
+    let _active = Active(&sh.active);
+    let s = &mut *s;
     let mut magic = [0u8; 8];
     s.read_exact(&mut magic)?;
     if &magic != MAGIC {
         bail!("not a split front (bad magic)");
     }
-    let n = read_u32(&mut s)? as usize;
-    let key = read_text(&mut s, n)?;
+    let n = read_u32(s)? as usize;
+    let key = read_text(s, n)?;
     let mut v = [0u64; 7];
     for x in &mut v {
-        *x = read_u64(&mut s)?;
+        *x = read_u64(s)?;
     }
     let [hidden, vocab, layers, bytes, row, session, fork_of] = v;
-    let hello = |s: &mut TcpStream, status: u32, msg: &str| -> std::io::Result<()> {
+    let hello = |s: &mut dyn Stream, status: u32, msg: &str| -> std::io::Result<()> {
         let mut out = status.to_le_bytes().to_vec();
         out.extend_from_slice(&(msg.len() as u32).to_le_bytes());
         out.extend_from_slice(msg.as_bytes());
@@ -794,7 +945,7 @@ fn serve<M: Tail>(sh: &Arc<Shared<M>>, mut s: TcpStream) -> Result<()> {
     // Compared in constant time.
     let same = key.len() == sh.key.len() && key.bytes().zip(sh.key.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
     if !same {
-        hello(&mut s, 1, "wrong key")?;
+        hello(s, 1, "wrong key")?;
         bail!("wrong key");
     }
     let theirs = Meta {
@@ -809,7 +960,7 @@ fn serve<M: Tail>(sh: &Arc<Shared<M>>, mut s: TcpStream) -> Result<()> {
             "not the same model: the front has hidden {hidden}, vocabulary {vocab}, {layers} layers, {bytes} bytes, rows of {row}; the worker hidden {}, vocabulary {}, {} layers, {} bytes, rows of {}",
             sh.meta.hidden, sh.meta.vocab, sh.meta.layers, sh.meta.bytes, sh.meta.row
         );
-        hello(&mut s, 1, &msg)?;
+        hello(s, 1, &msg)?;
         bail!("{msg}");
     }
     let sess = if session == 0 {
@@ -820,7 +971,7 @@ fn serve<M: Tail>(sh: &Arc<Shared<M>>, mut s: TcpStream) -> Result<()> {
             f => match lock(&sh.sessions).get(&f).cloned() {
                 Some(src) => Some(lock(&src).clone()),
                 None => {
-                    hello(&mut s, 1, "the session to copy is gone")?;
+                    hello(s, 1, "the session to copy is gone")?;
                     bail!("session {f:x} to copy is gone");
                 }
             },
@@ -829,30 +980,30 @@ fn serve<M: Tail>(sh: &Arc<Shared<M>>, mut s: TcpStream) -> Result<()> {
         lock(&sh.sessions).insert(session, sess.clone());
         Some(sess)
     };
-    hello(&mut s, 0, "")?;
-    s.set_read_timeout(None)?;
+    hello(s, 0, "")?;
+    ready();
     let (h, row) = (sh.meta.hidden as usize, sh.meta.row as usize);
     let r = (|| -> Result<()> {
         loop {
-            let op = match read_u32(&mut s) {
+            let op = match read_u32(s) {
                 Ok(op) => op,
                 // The front closed the connection: its session ends.
                 Err(_) => return Ok(()),
             };
-            let flags = read_u32(&mut s)?;
-            let pos = read_u64(&mut s)? as usize;
-            let t = read_u32(&mut s)? as usize;
-            let n_spans = read_u32(&mut s)? as usize;
-            let aux = read_u64(&mut s)?;
+            let flags = read_u32(s)?;
+            let pos = read_u64(s)? as usize;
+            let t = read_u32(s)? as usize;
+            let n_spans = read_u32(s)? as usize;
+            let aux = read_u64(s)?;
             if t > 1 << 20 || n_spans > 1 << 16 {
                 bail!("bad request ({t} tokens, {n_spans} spans)");
             }
             let mut spans = Vec::with_capacity(n_spans);
             for _ in 0..n_spans {
-                let (start, gh, gw) = (read_u64(&mut s)? as usize, read_u64(&mut s)? as usize, read_u64(&mut s)? as usize);
+                let (start, gh, gw) = (read_u64(s)? as usize, read_u64(s)? as usize, read_u64(s)? as usize);
                 spans.push(VisionSpan { start, gh, gw });
             }
-            let rows = read_f32s(&mut s, t * if op == OP_LOGITS { h } else { row })?;
+            let rows = read_f32s(s, t * if op == OP_LOGITS { h } else { row })?;
             // What else a pass carries (`aux` is its length; a checkpoint's is its count).
             let mut extra = Vec::new();
             if op == OP_RUN {
@@ -905,7 +1056,7 @@ fn serve<M: Tail>(sh: &Arc<Shared<M>>, mut s: TcpStream) -> Result<()> {
                 },
                 other => Err(anyhow!("unknown op {other}")),
             };
-            answer(&mut s, out)?;
+            answer(s, out)?;
         }
     })();
     if session != 0 {
