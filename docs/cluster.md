@@ -371,9 +371,18 @@ cargo run --release --example split_chat -- GLM-5.3-Flash-Q4_K-00001-of-00002.gg
 cmp split.turn1 whole.turn1
 ```
 
-(`split_chat` is the engine with `key=value` options; a server's model takes the same ones,
-`--model glm=FILE,device=cpu,split=10.100.80.2:8092,split_key=KEY`, which was not tried for
-GLM-5.3.)
+`split_chat` is the engine with `key=value` options; a server's model takes the same ones. To
+serve the split model (the worker as above, then on the front's machine, with
+`OXINFER_SPLIT_KEY` set to the worker's key):
+
+```sh
+oxinfer web --listen 0.0.0.0:8080 \
+    --model glm=GLM-5.3-Flash-Q4_K-00001-of-00002.gguf,device=cpu,split=10.100.80.2:8092
+```
+
+Both machines need both files of the GGUF (each maps the whole file and reads its own half).
+Of the served model one chat completion was checked (a correct short answer); streaming,
+tools and a long conversation through the server were not.
 
 - **The cut** is by bytes (`split-worker --plan`, from the file's tensor table): layer 24 of
   45, 91.2 GB on the front (the embeddings and 24 layers, three of them dense) and 90.2 GB on
@@ -430,4 +439,4 @@ table with a hole in place of the data (every weight a zero):
 - The processes showed 84 to 85 GB resident each while `mincore` counted all of the 90 (as
   with the real weights): the gap was not explained.
 
-Not measured: a split GLM-5.3-Flash behind `oxinfer serve`, a long prompt, a cold load.
+Not measured: a long prompt, a cold load.
