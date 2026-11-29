@@ -360,7 +360,7 @@ One evening, one run of each thing unless a range is given.
   direct-link one every time; the two ports measure alike, and which one won changed from one
   start to another. Given the Wi-Fi address to join at, earlier that evening, the node could
   not: the access point carried nothing between the two machines then (`ping` and HTTP timed
-  out), and it said the member `does not answer yet`. An hour later the same address answered
+  out), and it said the member `does not answer yet`. Minutes later the same address answered
   the probes, as the table shows.
 - **A restart.** Both servers were stopped and started again several times (new builds) without
   `--join`: each time they were members of each other again within the 25 s before the first
@@ -381,7 +381,7 @@ One evening, one run of each thing unless a range is given.
   (91.2 GB), 24..45 on member bd492c81 (90.2 GB)`, each side read its half in a second (both
   files were in the page cache from the split that ran before: not a cold start), and the
   first reply (24 prompt tokens, 51 reply tokens) came 10.1 s after the request, a second turn
-  in 5.5 s. The two replies are those the same questions got an hour and a half earlier from
+  in 5.5 s. The two replies are those the same questions got half an hour earlier from
   the split set up by hand (`split=10.100.80.2:8092` and a `split-worker`, the build of the
   night before): the same 51 and 32 tokens, the same log-probabilities and the same five most
   likely tokens at each. Asked of the second Spark, which holds the last layers, the request
