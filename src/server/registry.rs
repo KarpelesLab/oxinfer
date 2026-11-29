@@ -616,9 +616,16 @@ impl Registry {
         ModelSpec::new(id).map_or(0, |s| estimate(&s, self.cache_dir.as_deref()))
     }
 
-    /// The bytes of the model's files on this machine's disk (None: not here).
+    /// The bytes of the model's files on this machine's disk (None: not here). Every file of a
+    /// GGUF model in several files is counted (the load's own estimate reads the first).
     pub fn size_on_disk(&self, spec: &ModelSpec) -> Option<u64> {
-        local_path(&spec.source, self.cache_dir.as_deref()).map(|_| estimate(spec, self.cache_dir.as_deref()))
+        let path = local_path(&spec.source, self.cache_dir.as_deref())?;
+        let est = estimate(spec, self.cache_dir.as_deref());
+        Some(if crate::gguf::is_gguf(&path) {
+            est.max(crate::safetensors::checkpoint_bytes(&path))
+        } else {
+            est
+        })
     }
 
     /// Where the model's files are on this machine's disk.
@@ -637,7 +644,7 @@ impl Registry {
         {
             return *bytes;
         }
-        estimate(spec, self.cache_dir.as_deref())
+        self.size_on_disk(spec).unwrap_or(0)
     }
 
     /// Makes the next load of chat model `id` a split one over cluster link `name`, this side

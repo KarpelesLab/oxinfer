@@ -1579,7 +1579,7 @@ impl Cluster {
         );
         let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
         let (mut total, mut used, mut avail) = (0u64, 0u64, 0u64);
-        let (mut vram_total, mut vram_free, mut any_vram) = (0u64, 0u64, false);
+        let (mut vram_total, mut vram_free, mut any_vram, mut free_known) = (0u64, 0u64, false, true);
         let (mut unified, mut discrete) = (0u64, 0u64);
         let mut compute: Vec<(String, Option<String>, u64)> = Vec::new();
         let (mut requests, mut rate, mut peak) = (0u64, 0f64, 0f64);
@@ -1610,7 +1610,11 @@ impl Cluster {
                 if let Some(t) = u("/device/vram_total") {
                     any_vram = true;
                     vram_total += t;
-                    vram_free += u("/device/vram_free").unwrap_or(0);
+                    // (Known once the member's GPU backend runs.)
+                    match u("/device/vram_free") {
+                        Some(f) => vram_free += f,
+                        None => free_known = false,
+                    }
                 }
                 let backend = v
                     .pointer("/device/backend")
@@ -1692,7 +1696,7 @@ impl Cluster {
                 // The machines' memory. On unified-memory machines this is also what their GPU
                 // uses; `vram` is the discrete cards' own memory, apart from it.
                 "memory": {"total": total, "used": used, "available": avail, "unified_members": unified, "discrete_gpu_members": discrete},
-                "vram": if any_vram { json!({"total": vram_total, "free": vram_free}) } else { Value::Null },
+                "vram": if any_vram { json!({"total": vram_total, "free": free_known.then_some(vram_free)}) } else { Value::Null },
                 "compute": compute.iter().map(|c| json!({"backend": c.0, "name": c.1, "count": c.2})).collect::<Vec<_>>(),
                 "requests": requests,
                 "tokens_per_sec": (rate * 10.0).round() / 10.0,

@@ -225,13 +225,13 @@ onUnmounted(() => {
               <div class="hint">
                 <template v-if="totals.memory.unified_members && !totals.memory.discrete_gpu_members">Unified memory: the GPUs use the same.</template>
                 <template v-else-if="totals.memory.unified_members">{{ totals.memory.unified_members }} of the machines share it with their GPU.</template>
-                <template v-if="totals.vram"> GPU memory: {{ fmtBytes(totals.vram.free) }} free of {{ fmtBytes(totals.vram.total) }}.</template>
+                <template v-if="totals.vram"> GPU memory: {{ totals.vram.free != null ? `${fmtBytes(totals.vram.free)} free of ` : '' }}{{ fmtBytes(totals.vram.total) }}.</template>
               </div>
             </div>
             <div class="tile">
               <div class="tile-label">Compute</div>
               <div v-for="k in totals.compute" :key="k.backend + k.name" class="tile-line">
-                <strong>{{ k.count }} × {{ k.backend }}</strong><span v-if="k.name" class="muted"> {{ k.name }}</span>
+                <strong>{{ k.count }} × {{ k.backend }}</strong><span v-if="k.name" class="muted gap">{{ k.name }}</span>
               </div>
             </div>
             <div class="tile">
@@ -259,7 +259,7 @@ onUnmounted(() => {
               </thead>
               <tbody>
                 <tr v-for="m in totals.models" :key="m.id + m.members.join()">
-                  <td><span class="mono">{{ m.id }}</span> <span v-if="m.split" class="badge flat">split</span></td>
+                  <td><span class="mono">{{ m.id }}</span><span v-if="m.split" class="badge flat gap">split</span></td>
                   <td>{{ m.split ? `${m.members[0]} (first layers) and ${m.members.slice(1).join(', ')} (the rest)` : m.members.join(', ') }}</td>
                 </tr>
               </tbody>
@@ -286,7 +286,7 @@ onUnmounted(() => {
               <tbody>
                 <tr v-for="m in members" :key="m.id">
                   <td>
-                    <strong>{{ m.name }}</strong><span v-if="m.self" class="hint"> this machine</span>
+                    <strong>{{ m.name }}</strong><span v-if="m.self" class="hint gap">this machine</span>
                     <div class="hint">oxinfer {{ m.version || '?' }} · <span class="mono">{{ m.id.slice(0, 8) }}</span></div>
                   </td>
                   <td>
@@ -306,12 +306,10 @@ onUnmounted(() => {
                   </td>
                   <td>
                     <div v-for="x in m.models || []" :key="x.id">
-                      <span class="mono">{{ x.id }}</span>
-                      <span class="hint"> {{ fmtBytes(x.memory) }}{{ x.device ? `, ${x.device}` : '' }}{{ x.split ? `, first layers; the rest on ${x.split.worker_name}` : '' }}</span>
+                      <span class="mono">{{ x.id }}</span><span class="hint gap">{{ fmtBytes(x.memory) }}{{ x.device ? `, ${x.device}` : '' }}{{ x.split ? `, first layers; the rest on ${x.split.worker_name}` : '' }}</span>
                     </div>
                     <div v-for="x in m.tails || []" :key="'t' + x.model + x.front">
-                      <span class="mono">{{ x.model }}</span>
-                      <span class="hint"> {{ fmtBytes(x.bytes) }}, last layers (from layer {{ x.from }})</span>
+                      <span class="mono">{{ x.model }}</span><span class="hint gap">{{ fmtBytes(x.bytes) }}, last layers (from layer {{ x.from }})</span>
                     </div>
                     <span v-if="!(m.models || []).length && !(m.tails || []).length">—</span>
                   </td>
@@ -345,9 +343,7 @@ onUnmounted(() => {
                   <tr v-for="l in m.links" :key="m.id + l.addr">
                     <td>{{ m.name }}</td>
                     <td>
-                      <span class="mono">{{ l.addr }}</span>
-                      <span v-if="l.preferred" class="badge flat good">in use</span>
-                      <span v-else-if="l.ok === false" class="badge flat warn">unreachable</span>
+                      <span class="mono">{{ l.addr }}</span><span v-if="l.preferred" class="badge flat good gap">in use</span><span v-else-if="l.ok === false" class="badge flat warn gap">unreachable</span>
                       <div v-if="l.error && l.ok === false" class="hint">{{ l.error }}</div>
                     </td>
                     <td class="num-col">{{ ms(l.rtt_us) }}</td>
@@ -455,6 +451,10 @@ onUnmounted(() => {
 }
 .badge.flat {
   margin-left: 0;
+}
+.gap,
+.badge.flat.gap {
+  margin-left: 0.45rem;
 }
 .secret {
   overflow-wrap: anywhere;

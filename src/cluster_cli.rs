@@ -85,7 +85,13 @@ fn print_status(v: &Value) {
         for l in m["links"].as_array().into_iter().flatten() {
             let n = |k: &str, unit: &str, div: f64| l[k].as_f64().map(|x| format!("{:.1} {unit}", x / div));
             let mut parts: Vec<String> = Vec::new();
-            parts.extend(n("rtt_us", "ms", 1e3));
+            parts.extend(l["rtt_us"].as_u64().map(|us| {
+                if us < 1000 {
+                    format!("{us} us")
+                } else {
+                    format!("{:.1} ms", us as f64 / 1e3)
+                }
+            }));
             parts.extend(n("bytes_per_sec", "MB/s", 1e6));
             parts.extend(l["mtu"].as_u64().map(|x| format!("MTU {x}")));
             parts.extend(l["link_mbps"].as_u64().map(|x| format!("{x} Mb/s link")));
