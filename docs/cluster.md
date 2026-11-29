@@ -396,29 +396,38 @@ GLM-5.3.)
   matrix it uses into device memory, which on a Spark is the same memory the mapped file's
   pages are in.
 
-**The real weights were not run.** The file was still on its way to the two Sparks (181 GB
-through one uplink) when the site's link to here went down, and stayed down. What was run is
-the real file's metadata and tensor table with a hole in place of the data, so that every
-weight is a zero, on the two Sparks with the commands above:
+**The real weights**, on the two Sparks with the commands above (`device=cpu`, 20 threads a
+side; the file's SHA-256 checked on both), three conversations split and the same three on
+one Spark streaming:
 
-- Both sides load (0.5 to 0.8 s) and read their halves behind the load: 90.3 GB on the front,
-  90.0 GB on the worker (5 to 11 s for a hole; a disk's time was not measured). The processes
-  showed 84 to 85 GB resident each while `mincore` counted all of the 90: the gap was not
-  explained.
-- A conversation runs through the engine with the file's tokenizer and template: a prompt of
-  76 tokens, 160 tokens of reply, and a second turn that takes 75 of its 110 prompt tokens
-  from the checkpoint; with thinking 75 prompt tokens; with the built-in tools 341.
-- With zeros every token routes to the same experts and the reply is one token repeated: the
-  speeds say nothing of the model's. They do bound the split's own cost: 45 to 49 prompt
-  tokens/s and 7.2 decode tokens/s split, 7.26 decode tokens/s for the same hole streamed on
-  one Spark (`split_bench`, a 64-token prompt).
+| | two Sparks, split | one Spark, streaming |
+|---|---|---|
+| prompt, 76 tokens | 3.4 s (22 tok/s) | 49.7 s (1.5 tok/s) |
+| prompt, 341 tokens (the built-in tools) | 10.2 s (33 tok/s) | 87.1 s (3.9 tok/s) |
+| decoding, over the five replies | 7.05 to 7.21 tok/s | 1.32 to 2.24 tok/s |
+| second turn's first token (175 of 189 prompt tokens from the checkpoint) | 1.06 s | 10.7 s |
+| process memory | 84.9 GB front, 84.5 GB worker | 86.0 GB |
+
+- The tokens of all five replies are the same split and whole (`cmp` of the `--save` files:
+  the token ids; rows of logits were not compared on the real weights).
+- The replies are coherent: the sky's blue in three sentences as asked, with a thinking block
+  when asked for one; the calculator called with `1234.5 * 6789 - 2^20` and its result
+  (7332444.5) read back in the answer.
+- Each side read its half behind the load in 50 s (front, 90.3 GB) and 63 s (worker, 90.0 GB),
+  but the file had just been read for its checksum and was in part in the page cache: the
+  time from a cold disk was not measured. Each machine showed 117 GB available with its half
+  resident (mapped file pages).
+- The streaming run came second, on the front's machine, with that half of the file still in
+  its page cache: its figures are not a cold start's either.
+
+Before the weights were there, the same commands ran on the real file's metadata and tensor
+table with a hole in place of the data (every weight a zero):
+
 - With `device=cuda` on both sides the 76-token prompt took 10.2 s the first time against
   1.7 s on the CPU (the first copies of the matrices; 3.4 GB more in use on the worker), and
-  decoding stayed at 7.2 tokens/s. A long prompt on the device was not tried.
+  decoding stayed at 7.2 tokens/s. A long prompt on the device was not tried, and none of
+  this with the real weights.
+- The processes showed 84 to 85 GB resident each while `mincore` counted all of the 90 (as
+  with the real weights): the gap was not explained.
 
-Not measured, then, and to be read from the commands above once the file is there: the load
-time from disk and the memory with real pages, the prompt and decode speed, the same on one
-Spark streaming (the gain), whether the reply is coherent, and that the split model's tokens
-and log probabilities on the real weights are the whole model's (`cmp` of the `--save` files;
-`split_bench --dump` for whole rows of logits). The bit-identity is checked on the tiny models
-only (above).
+Not measured: a split GLM-5.3-Flash behind `oxinfer serve`, a long prompt, a cold load.

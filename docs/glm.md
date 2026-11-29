@@ -98,8 +98,8 @@ GLM-5.3-Flash (64 KB); the KDA states, the latent caches and the indexer's pools
 layers, and the indexer's choice crosses only where a layer without an indexer follows the cut
 (GLM-5.3; never in GLM-5.3-Flash's published layers). The cut is chosen by bytes: layer 24 of 45
 for ggml-org's Q4_K (91.2 and 90.2 GB), which two machines of 121 GB hold. On the tiny models
-the split model's logits are the whole model's bit for bit; the real weights were not run split
-(see there).
+the split model's logits are the whole model's bit for bit; on the real weights, two Sparks
+decode 7.1 tokens/s where one streaming does 1.3 to 2.2, with the same reply tokens (see there).
 
 ```sh
 ./target/release/oxinfer --model unsloth/GLM-5.3-Flash-GGUF:UD-Q2_K_XL -p "Why is the sky blue?"
