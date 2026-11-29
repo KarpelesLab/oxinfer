@@ -167,6 +167,10 @@ struct Addr {
     benched: Option<Instant>,
     fails: u32,
     probing: bool,
+    /// An address remembered from before the last start (not one given to join at): given up
+    /// when nobody answers there for a while. The member, if it is one still, knows this node's
+    /// address and comes back by itself.
+    remembered: Option<Instant>,
 }
 
 impl Addr {
@@ -455,7 +459,7 @@ impl Cluster {
             let mut st = lock(&c.st);
             for (_, addrs) in members {
                 for a in addrs {
-                    st.seeds.entry(a).or_default();
+                    st.seeds.entry(a).or_default().remembered = Some(Instant::now());
                 }
             }
         }
@@ -598,7 +602,7 @@ impl Cluster {
                 st.ident = Arc::new(Identity::derive(&s.secret, &s.node_seed)?);
                 (st.secret, st.node_seed, st.port) = (s.secret, s.node_seed, s.port);
                 for a in s.members.into_iter().flat_map(|m| m.1) {
-                    st.seeds.entry(a).or_default();
+                    st.seeds.entry(a).or_default().remembered = Some(Instant::now());
                 }
             }
         }
@@ -1162,6 +1166,9 @@ impl Cluster {
             }
             let now = Instant::now();
             st.tombs.retain(|_, t| now < *t);
+            let patience = self.timing.stranger;
+            st.seeds
+                .retain(|_, a| a.probing || a.ok != Some(false) || a.remembered.is_none_or(|t| t.elapsed() < patience));
             // Who answers, and since when the others do not.
             let mut met = false;
             for m in st.members.values_mut() {
@@ -1271,7 +1278,7 @@ impl Cluster {
             }
         }
         .unwrap_or_default();
-        (m.bps, m.benched) = (prev.bps, prev.benched);
+        (m.bps, m.benched, m.remembered) = (prev.bps, prev.benched, prev.remembered);
         if let (Some(true), Some(rtt), Some(peer_id)) = (m.ok, m.rtt_us, &found)
             && prev.benched.is_none_or(|t| t.elapsed() >= self.timing.bench)
         {
