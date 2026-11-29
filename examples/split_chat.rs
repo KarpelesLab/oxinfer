@@ -17,6 +17,11 @@
 //! replies, to the bit), and `key=value` engine options (`device=cpu`, `split=ADDR:PORT`,
 //! `stream=on`, ...). Decoding is greedy.
 //!
+//! The system prompt is a fixed text ([`SYSTEM`]; `--system TEXT` gives another, `--system none`
+//! none), not the engine's default one, which says the local date: with that one (`--system
+//! dated`) the files of two days are replies to two prompts, and differ from the first token.
+//! The run prints the system prompt it used.
+//!
 //! Over a cluster's links instead of a `split-worker` (with the `server` feature): `--cluster
 //! HOST:PORT --cluster-secret-file FILE [--cluster-member NAME]` makes this process a member of
 //! the cluster of the server at `HOST:PORT` for the run (its state in a temporary directory),
@@ -25,8 +30,14 @@
 //! leaves the cluster when it is done.
 
 use anyhow::{Context, Result};
-use oxinfer::engine::{Delta, Engine, EngineOptions, Flow, Message};
+use oxinfer::engine::{Delta, Engine, EngineOptions, Flow, Message, SystemPrompt};
 use std::time::Instant;
+
+/// The system prompt of a run, unless `--system` gives another: the engine's default one without
+/// its date, so that what `--save` writes can be compared with another day's files.
+const SYSTEM: &str = "You are a helpful assistant running locally on the user's computer with oxinfer, an open-source inference engine. You have no internet access.";
+/// Added to [`SYSTEM`] with `--tools`, as the engine's default prompt adds it.
+const SYSTEM_TOOLS: &str = " Use the provided tools when they help answer accurately; otherwise answer directly.";
 
 /// This process's resident memory in GB (Linux; 0 elsewhere).
 fn rss_gb() -> f64 {
@@ -51,11 +62,11 @@ impl Drop for Leave {
 }
 
 fn main() -> Result<()> {
-    let usage = "usage: split_chat MODEL [--prompt TEXT] [--follow TEXT] [--think] [--tools] [--max-tokens N] [--wait] [--save PREFIX] [key=value ...]";
+    let usage = "usage: split_chat MODEL [--prompt TEXT] [--follow TEXT] [--think] [--tools] [--max-tokens N] [--wait] [--save PREFIX] [--system TEXT|none|dated] [key=value ...]";
     let mut args = std::env::args().skip(1);
     let model = args.next().context(usage)?;
     let mut prompt = "Why is the sky blue? Answer in three sentences.".to_string();
-    let (mut follow, mut save) = (None::<String>, None::<String>);
+    let (mut follow, mut save, mut system) = (None::<String>, None::<String>, None::<String>);
     let (mut think, mut tools, mut wait, mut max_tokens) = (false, false, false, 128usize);
     let (mut cluster, mut secret_file, mut member) = (None::<String>, None::<String>, None::<String>);
     let mut shared: Vec<(String, String)> = Vec::new();
@@ -65,6 +76,7 @@ fn main() -> Result<()> {
             "--prompt" => prompt = args.next().context(usage)?,
             "--follow" => follow = Some(args.next().context(usage)?),
             "--save" => save = Some(args.next().context(usage)?),
+            "--system" => system = Some(args.next().context(usage)?),
             "--think" => think = true,
             "--tools" => tools = true,
             "--wait" => wait = true,
@@ -138,6 +150,20 @@ fn main() -> Result<()> {
     c.logprobs = Some(5);
     if tools {
         c.tools = oxinfer::tools::builtin_specs();
+    }
+    c.system = match system.as_deref() {
+        None => SystemPrompt::Text(format!("{SYSTEM}{}", if tools { SYSTEM_TOOLS } else { "" })),
+        Some("none") => SystemPrompt::None,
+        Some("dated") => SystemPrompt::Default,
+        Some(text) => SystemPrompt::Text(text.to_string()),
+    };
+    match &c.system {
+        SystemPrompt::Text(text) => println!("system: {text}"),
+        SystemPrompt::None => println!("system: none"),
+        SystemPrompt::Default => println!(
+            "system: the engine's default, with today's date: {}",
+            oxinfer::tools::default_system_prompt(tools)
+        ),
     }
     let mut convo = vec![Message::user(prompt)];
     let mut n = 0;
