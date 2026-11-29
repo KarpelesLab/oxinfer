@@ -194,6 +194,10 @@ int64_t oxi_cache_remove(const char *cache_dir, const char *name);
  *                        (Metal; the same results, faster MoE prefill; decoding reads them too
  *                        and the checkpoint's experts are let go, so no extra memory; default
  *                        auto: GPUs with matrix units; process-wide)
+ *   gpu_defer_expert_release=0|1  when a plan build making those copies gives the checkpoint's
+ *                        experts back: 1 (default) once the plan is built (faster first prompt,
+ *                        a peak up to an eighth of RAM higher meanwhile), 0 layer by layer
+ *                        (lower peak); process-wide
  *   stream_gpu=0|1|auto  streamed models decode on the GPU too (process-wide; default: dense
  *                        models on the GPU, MoE models measure both on their first tokens and
  *                        keep the faster): resident layers stay wrapped, the others are wrapped

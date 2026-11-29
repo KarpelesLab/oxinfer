@@ -631,6 +631,9 @@ fn usage() -> ! {
          \x20 --gpu-expert-tiles M auto (default) | on | off: tiled copies of a GGUF checkpoint's routed\n\
          \x20                      experts for the GPU (faster MoE prefill; decoding reads them too, in\n\
          \x20                      the checkpoint's place: no extra memory; auto: GPUs with matrix units)\n\
+         \x20 --gpu-defer-expert-release M  on (default) | off: give the checkpoint's experts back\n\
+         \x20                      once the tiled copies' plan is built (faster first prompt, a peak up\n\
+         \x20                      to an eighth of RAM higher while it builds) or layer by layer (off)\n\
          \x20 --dump-logits FILE   write last-prompt-token logits (f32 LE) and exit\n\
          \n\
          ANEMLL Core ML models (a meta.yaml folder; macOS 15 / iOS 18, Apple Neural Engine):\n\
@@ -1181,6 +1184,14 @@ fn parse_args() -> Result<Args> {
                     "off" | "0" | "false" => Some(false),
                     "auto" => None,
                     _ => bail!("--gpu-expert-tiles expects auto|on|off, got {v}"),
+                });
+            }
+            "--gpu-defer-expert-release" => {
+                let v = val()?;
+                oxinfer::gpu::set_defer_expert_release(match v.as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    _ => bail!("--gpu-defer-expert-release expects on|off, got {v}"),
                 });
             }
             "--gpu-kv" => {

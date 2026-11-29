@@ -637,6 +637,24 @@ pub fn expert_tiles() -> Option<bool> {
 
 static EXPERT_TILES: AtomicU8 = AtomicU8::new(0);
 
+/// When a plan build that makes the experts' tiled copies ([`set_expert_tiles`]) gives the
+/// checkpoint's experts back: `true` (the default) once the plan is built, holding up to an
+/// eighth of the machine's memory meanwhile (the first prompt's first token 0.15-1.3 s sooner on
+/// MoE GGUFs, as the releases no longer contend with the build for the memory map's lock; the
+/// price is the peak footprint while the build lasts, e.g. Nemotron-3.5 Lightning Q4_0 21.9 ->
+/// 36.9 GB); `false`: layer by layer as the copies are made (the lower peak).
+/// Process-wide, read as a model builds its plans. See [`crate::safetensors::release_copied_later`].
+pub fn set_defer_expert_release(on: bool) {
+    DEFER_EXPERT_RELEASE.store(on, Ordering::Relaxed);
+}
+
+/// See [`set_defer_expert_release`].
+pub fn defer_expert_release() -> bool {
+    DEFER_EXPERT_RELEASE.load(Ordering::Relaxed)
+}
+
+static DEFER_EXPERT_RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// See [`set_kv_half`].
 pub fn kv_half_enabled() -> bool {
     static ENV: OnceLock<Option<String>> = OnceLock::new();

@@ -1388,7 +1388,9 @@ seconds of the load plus the prefill, i.e. to the first token, and the peak foot
 already made outside the prefill's path and the order of the two builds decides the rest.) The
 peak is the price: the checkpoint's experts and their copies are both in memory until the build
 ends, as before round 10 but only for the build (bounded by the eighth of memory: 4 GB on a
-32 GB machine, where it flushes after every few layers). The tokens are those of the previous
+32 GB machine, where it flushes after every few layers). Where the peak matters more than the first prompt, `--gpu-defer-expert-release off`
+(engine / server / C API `gpu_defer_expert_release=0`) gives the experts back layer by layer as
+before. The tokens are those of the previous
 build where it was deterministic itself (Nemotron, the 26B-A4B Q8_0; the 26B-A4B Q4_0 and
 Qwen3.5's 16 tokens differ between two runs of the same binary, before as now).
 

@@ -280,6 +280,13 @@ pub struct EngineOptions {
     /// with matrix units; [`crate::gpu::set_expert_tiles`]). Key `gpu_expert_tiles` (`1`, `0` or
     /// `auto`).
     pub gpu_expert_tiles: Option<bool>,
+    /// When a plan build that makes the experts' tiled copies gives the checkpoint's experts
+    /// back: `Some(true)` once the plan is built (faster first prompt, a peak footprint up to an
+    /// eighth of the machine's memory higher while it builds), `Some(false)` layer by layer
+    /// during the build (the lower peak). Process-wide, applied on load; None leaves the current
+    /// setting (default on; [`crate::gpu::set_defer_expert_release`]). Key
+    /// `gpu_defer_expert_release` (`1` or `0`).
+    pub gpu_defer_expert_release: Option<bool>,
     /// Streamed models (see [`EngineOptions::stream`]) decode on the GPU too: the resident layers
     /// stay wrapped, the others are wrapped per pass as they arrive and released after (Metal;
     /// Qwen3.5 / 3.8 dense and MoE, Gemma 4 / Gemma 3 dense and 26B-A4B; DeepSeek V4.1 as one
@@ -549,6 +556,7 @@ impl Default for EngineOptions {
             gpu_chain: None,
             gpu_kv: None,
             gpu_expert_tiles: None,
+            gpu_defer_expert_release: None,
             stream_gpu: None,
             stream_predict: None,
             decision_from: None,
@@ -680,6 +688,7 @@ impl EngineOptions {
         "gpu_chain",
         "gpu_kv",
         "gpu_expert_tiles",
+        "gpu_defer_expert_release",
         "stream_gpu",
         "stream_predict",
         "decision_from",
@@ -836,6 +845,12 @@ impl EngineOptions {
             "gpu_expert_tiles" => {
                 self.gpu_expert_tiles = match value.trim() {
                     "" | "auto" => None,
+                    v => Some(parse_bool(key, v)?),
+                }
+            }
+            "gpu_defer_expert_release" => {
+                self.gpu_defer_expert_release = match value.trim() {
+                    "" | "default" => None,
                     v => Some(parse_bool(key, v)?),
                 }
             }
@@ -2085,6 +2100,9 @@ impl Engine {
         }
         if let Some(on) = opts.gpu_expert_tiles {
             crate::gpu::set_expert_tiles(Some(on));
+        }
+        if let Some(on) = opts.gpu_defer_expert_release {
+            crate::gpu::set_defer_expert_release(on);
         }
         if let Some(on) = opts.stream_gpu {
             crate::gpu::set_stream_decode(Some(on));
@@ -5125,6 +5143,9 @@ mod tests {
         o.set("gpu_expert_tiles", "auto").unwrap();
         assert_eq!(o.gpu_expert_tiles, None);
         assert!(o.set("gpu_expert_tiles", "x").is_err());
+        o.set("gpu_defer_expert_release", "0").unwrap();
+        assert_eq!(o.gpu_defer_expert_release, Some(false));
+        assert!(o.set("gpu_defer_expert_release", "x").is_err());
         assert!(o.set("gpu_kv", "q8").is_err());
         for u in [CoreMlUnits::Ane, CoreMlUnits::All, CoreMlUnits::Gpu, CoreMlUnits::Cpu] {
             assert_eq!(CoreMlUnits::parse(u.as_str()), Some(u));

@@ -239,7 +239,18 @@ pub fn release_copied(addr: usize, len: usize) -> bool {
 /// copies and releases of the next layers waited on that lock (Nemotron-3.5 Lightning Q4_0:
 /// 1.57 s to build its prefill plan, 0.6 s with the pages given back after it). Meanwhile the
 /// experts take their memory twice, hence the bound.
+///
+/// With [`crate::gpu::set_defer_expert_release`] off, the ranges are given back at once (on a
+/// thread of their own).
 pub fn release_copied_later(spans: Vec<(usize, usize)>) {
+    if !crate::gpu::defer_expert_release() {
+        std::thread::spawn(move || {
+            for (s, e) in spans {
+                release_copied(s, e - s);
+            }
+        });
+        return;
+    }
     let cap = (crate::platform::total_memory().unwrap_or(0) / 8).max(1 << 30) as usize;
     let mut q = RELEASES.lock().unwrap_or_else(|e| e.into_inner());
     q.1 += spans.iter().map(|(s, e)| e - s).sum::<usize>();
