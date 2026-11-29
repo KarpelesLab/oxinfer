@@ -16,6 +16,13 @@
 //! log probabilities of their five most likely tokens, as `PREFIX.turnN`: equal files are equal
 //! replies, to the bit), and `key=value` engine options (`device=cpu`, `split=ADDR:PORT`,
 //! `stream=on`, ...). Decoding is greedy.
+//!
+//! Over a cluster's links instead of a `split-worker` (with the `server` feature): `--cluster
+//! HOST:PORT --cluster-secret-file FILE [--cluster-member NAME]` makes this process a member of
+//! the cluster of the server at `HOST:PORT` for the run (its state in a temporary directory),
+//! and the member (`NAME`: a host name or the beginning of a node id; default the
+//! best-connected one that has the files) runs the last layers inside its server. The process
+//! leaves the cluster when it is done.
 
 use anyhow::{Context, Result};
 use oxinfer::engine::{Delta, Engine, EngineOptions, Flow, Message};
@@ -39,6 +46,8 @@ fn main() -> Result<()> {
     let mut prompt = "Why is the sky blue? Answer in three sentences.".to_string();
     let (mut follow, mut save) = (None::<String>, None::<String>);
     let (mut think, mut tools, mut wait, mut max_tokens) = (false, false, false, 128usize);
+    let (mut cluster, mut secret_file, mut member) = (None::<String>, None::<String>, None::<String>);
+    let mut shared: Vec<(String, String)> = Vec::new();
     let mut opts = EngineOptions::default();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -49,11 +58,48 @@ fn main() -> Result<()> {
             "--tools" => tools = true,
             "--wait" => wait = true,
             "--max-tokens" => max_tokens = args.next().context(usage)?.parse()?,
+            "--cluster" => cluster = Some(args.next().context(usage)?),
+            "--cluster-secret-file" => secret_file = Some(args.next().context(usage)?),
+            "--cluster-member" => member = Some(args.next().context(usage)?),
             kv => {
                 let (k, v) = kv.split_once('=').with_context(|| format!("unknown argument {kv}\n{usage}"))?;
                 opts.set(k, v)?;
+                shared.push((k.to_string(), v.to_string()));
             }
         }
+    }
+    // A member of the cluster for this run: the split goes over its links.
+    #[cfg(feature = "server")]
+    let api = match &cluster {
+        None => None,
+        Some(addr) => {
+            let file = secret_file.as_deref().context("--cluster needs --cluster-secret-file FILE")?;
+            let mut o = oxinfer::server::ServerOptions::default();
+            o.set("listen", "127.0.0.1:0")?;
+            o.set("log", "0")?;
+            o.set("learn_dir", "none")?;
+            o.cluster.dir = Some(std::env::temp_dir().join(format!("oxinfer-split-chat-{}", std::process::id())));
+            o.cluster.join = Some(addr.clone());
+            o.cluster.secret = Some(format!("@{file}"));
+            let api = oxinfer::server::Api::new(o)?;
+            let options: Vec<(&str, &str)> = shared.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let t = Instant::now();
+            // (The members are met, and their links measured, in the first seconds.)
+            let link = loop {
+                match api.cluster_split(&model, &options, member.as_deref()) {
+                    Ok(l) if t.elapsed().as_secs() >= 5 => break l,
+                    Err(e) if t.elapsed().as_secs() > 60 => return Err(e),
+                    _ => std::thread::sleep(std::time::Duration::from_millis(500)),
+                }
+            };
+            println!("cluster: split over {link}");
+            opts.split = Some(link);
+            Some(api)
+        }
+    };
+    #[cfg(not(feature = "server"))]
+    if cluster.is_some() || secret_file.is_some() || member.is_some() {
+        anyhow::bail!("--cluster needs the `server` feature");
     }
     let t = Instant::now();
     let mut e = Engine::load(&model, &opts)?;
@@ -141,6 +187,11 @@ fn main() -> Result<()> {
         convo.push(Message::assistant(r.text.clone()));
         convo.push(Message::user(f));
         turn(&mut e, &convo)?;
+    }
+    drop(e);
+    #[cfg(feature = "server")]
+    if let Some(api) = api {
+        api.leave_cluster()?;
     }
     Ok(())
 }

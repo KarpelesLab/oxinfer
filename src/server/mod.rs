@@ -1004,6 +1004,24 @@ impl Api {
         status::status_json(self)
     }
 
+    /// For an [`Engine`](crate::engine::Engine) of this process outside the server's model list:
+    /// sets up a link over which the model `source` (a path or a repo id whose files are here)
+    /// runs split with a member of the cluster, the first layers here and the rest on the
+    /// best-connected member of the same oxinfer version that has the same files (or `member`:
+    /// the beginning of a node id, or a host name). Returns the value for the engine's `split`
+    /// option; `options`: the engine options both halves must share (`device`, `quant`). The
+    /// server's own models need none of this: a model too large for a member is split by itself
+    /// (docs/cluster.md).
+    pub fn cluster_split(&self, source: &str, options: &[(&str, &str)], member: Option<&str>) -> Result<String> {
+        cluster::auto::external_split(&self.cluster, self, source, options, member)
+    }
+
+    /// Leaves the cluster ([`ServerOptions::cluster`]): the members are told and forget this
+    /// node, which takes a new secret of its own.
+    pub fn leave_cluster(&self) -> Result<()> {
+        self.cluster.leave()
+    }
+
     /// Ends this server's part in its cluster ([`ServerOptions::cluster`]): the cluster port
     /// closes and the members' connections end (the membership stays on disk, and a server
     /// started on the same state directory rejoins). For a server stopped inside a process

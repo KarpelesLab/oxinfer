@@ -481,3 +481,47 @@ fn automatic_split() {
     a.api.unload("q").unwrap();
     wait_for("the last layers are unloaded", || b2.api.cluster.auto.tail_bytes() == 0);
 }
+
+/// An engine of the process, outside the server's models, runs split over a cluster link
+/// ([`Api::cluster_split`]) and gives the tokens and log-probabilities of the whole model.
+#[test]
+fn a_link_for_an_engine_of_the_process() {
+    use crate::engine::{Engine, EngineOptions, Flow, Message};
+    let dir = std::env::temp_dir().join(format!("oxinfer-cluster-test-link-{}", std::process::id()));
+    crate::qwen::tiny::write(&dir, false, false).unwrap();
+    let source = dir.to_str().unwrap();
+    let a = node("a", "");
+    let b = node("b", "");
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    // No such member: an error that says so.
+    let e = a.api.cluster_split(source, &[("device", "cpu")], Some("nobody")).unwrap_err();
+    assert!(e.to_string().contains("no member"), "{e}");
+    let link = a.api.cluster_split(source, &[("device", "cpu")], None).unwrap();
+    assert!(link.starts_with("cluster:"), "{link}");
+    let run = |split: Option<&str>| {
+        let mut o = EngineOptions::default();
+        o.set("device", "cpu").unwrap();
+        o.set("draft", "none").unwrap();
+        o.set("lookup", "0").unwrap();
+        if let Some(l) = split {
+            o.set("split", l).unwrap();
+        }
+        let mut e = Engine::load(source, &o).unwrap();
+        e.config_mut().max_tokens = 24;
+        e.config_mut().logprobs = Some(3);
+        let mut convo = vec![Message::user("Hello there, what is the weather like today?")];
+        let r1 = e.chat(&convo, &mut |_| Flow::Continue).unwrap();
+        convo.push(Message::assistant(r1.text.clone()));
+        convo.push(Message::user("And tomorrow?"));
+        let r2 = e.chat(&convo, &mut |_| Flow::Continue).unwrap();
+        let bits = |r: &crate::engine::Reply| r.logprobs.iter().map(|l| l.logprob.to_bits()).collect::<Vec<_>>();
+        (r1.tokens.clone(), bits(&r1), r2.tokens.clone(), bits(&r2))
+    };
+    let whole = run(None);
+    let split = run(Some(&link));
+    assert!(!whole.0.is_empty() && !whole.2.is_empty());
+    assert_eq!(whole, split);
+    // The member held the last layers for it, and lets go of them once the engine is gone.
+    wait_for("the last layers are unloaded", || b.api.cluster.auto.tail_bytes() == 0);
+}

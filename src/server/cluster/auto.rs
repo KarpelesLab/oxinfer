@@ -41,6 +41,9 @@ struct Front {
     created: Instant,
     conns: Mutex<Vec<TcpStream>>,
     cluster: Weak<Cluster>,
+    /// Set up for an engine outside the server's model list ([`external_split`]): it lives
+    /// until the process ends.
+    external: bool,
 }
 
 impl crate::split::Dial for Front {
@@ -388,6 +391,7 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResu
         created: Instant::now(),
         conns: Mutex::new(Vec::new()),
         cluster: Arc::downgrade(c),
+        external: false,
     });
     {
         let mut st = lock(&c.auto.st);
@@ -409,6 +413,76 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResu
         );
     }
     Ok(())
+}
+
+/// A link for an engine of this process, outside the server's model list, to run `source` split
+/// with a member: the best-connected member (or `member`: a node id's beginning, or a host
+/// name) of the same oxinfer version that has the same files. The value for the engine's `split`
+/// option. The engine's options that both halves must share (`device`, `quant`) go in `options`.
+pub(crate) fn external_split(
+    c: &Arc<Cluster>,
+    api: &Api,
+    source: &str,
+    options: &[(&str, &str)],
+    member: Option<&str>,
+) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let spec = ModelSpec::new(source)?;
+    let size = api
+        .models
+        .size_on_disk(&spec)
+        .with_context(|| format!("{source}: its files are not on this machine"))?;
+    let mut best: Option<(u64, String)> = None;
+    let mut why = Vec::new();
+    for (id, raw) in members_up(c) {
+        let name = raw.pointer("/node/name").and_then(Value::as_str).unwrap_or_default();
+        if member.is_some_and(|m| !(id.starts_with(m) || name == m)) {
+            continue;
+        }
+        if raw.get("version").and_then(Value::as_str) != Some(c.version()) {
+            why.push(format!("{name}: another oxinfer version"));
+            continue;
+        }
+        let has = c
+            .rpc(&id, "POST", "/v1/cluster/probe", &json!({"id": "", "source": spec.source}))
+            .and_then(|v| v.get("bytes").and_then(Value::as_u64));
+        if has != Some(size) {
+            why.push(format!("{name}: does not have the same files"));
+            continue;
+        }
+        let cost = c.cost(&id).unwrap_or(u64::MAX);
+        if best.as_ref().is_none_or(|b| cost < b.0) {
+            best = Some((cost, id));
+        }
+    }
+    let Some((_, worker)) = best else {
+        anyhow::bail!(
+            "no member of the cluster can run the last layers of {source} ({})",
+            if why.is_empty() { "none is up".to_string() } else { why.join("; ") }
+        );
+    };
+    let n = lock(&c.auto.st).fronts.len();
+    let name = format!("{}/{}/external-{n}", c.node_id(), worker);
+    let opts: serde_json::Map<String, Value> = options
+        .iter()
+        .filter(|(k, _)| matches!(*k, "device" | "quant"))
+        .map(|(k, v)| (k.to_string(), json!(v)))
+        .collect();
+    let front = Arc::new(Front {
+        model: format!("external-{n}"),
+        worker,
+        name: name.clone(),
+        hello: json!({"model": spec.source, "id": format!("external:{}", spec.source), "options": opts}),
+        dead: AtomicBool::new(false),
+        why: Mutex::new(None),
+        created: Instant::now(),
+        conns: Mutex::new(Vec::new()),
+        cluster: Arc::downgrade(c),
+        external: true,
+    });
+    lock(&c.auto.st).fronts.push(front.clone());
+    crate::split::set_dialer(&name, Some(front));
+    Ok(format!("{}{name}", crate::split::CLUSTER_PREFIX))
 }
 
 /// A front member's connection: loads the model's last layers if they are not in memory, then
@@ -526,7 +600,7 @@ pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
     // the split up again (with whoever can take it then).
     let fronts: Vec<Arc<Front>> = lock(&a.st).fronts.clone();
     let status = api.models.status();
-    for f in fronts {
+    for f in fronts.into_iter().filter(|f| !f.external) {
         let st = status.iter().find(|m| m.spec.id == f.model);
         let loaded = st.is_some_and(|m| m.loaded);
         let dead = f.dead.load(Ordering::Relaxed) || (loaded && !up(&f.worker));
