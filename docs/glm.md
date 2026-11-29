@@ -92,14 +92,18 @@ pass and rolls back what the model refutes, and the KDA state cannot go back.
 
 A checkpoint larger than one machine's memory can be held by two: the engine option
 `split=HOST:PORT` loads the embeddings and the first layers and leaves the rest to an `oxinfer
-split-worker` on the other machine ([Two machines](cluster.md#a-split-model-one-model-two-machines)).
+split-worker` on the other machine ([Two machines](cluster.md#a-split-model-by-hand-one-model-two-machines)).
 What crosses the cut is the residual stream, four hyper-connection copies of each token for
 GLM-5.3-Flash (64 KB); the KDA states, the latent caches and the indexer's pools stay with their
 layers, and the indexer's choice crosses only where a layer without an indexer follows the cut
 (GLM-5.3; never in GLM-5.3-Flash's published layers). The cut is chosen by bytes: layer 24 of 45
 for ggml-org's Q4_K (91.2 and 90.2 GB), which two machines of 121 GB hold. On the tiny models
-the split model's logits are the whole model's bit for bit; on the real weights, two Sparks
-decode 7.1 tokens/s where one streaming does 1.3 to 2.2, with the same reply tokens (see there).
+(`bf16`: none of them quantized) the split model's logits are the whole model's bit for bit; on
+the real weights, two Sparks decode 7.1 tokens/s where one streaming does 1.3 to 2.2, with the
+same reply tokens and the same log-probabilities of the five most likely tokens at each, to the
+bit, over five replies (see there; whole rows of logits were not compared). A reply is
+reproduced on another day only with the same system prompt: the engine's default one says the
+date.
 
 ```sh
 ./target/release/oxinfer --model unsloth/GLM-5.3-Flash-GGUF:UD-Q2_K_XL -p "Why is the sky blue?"

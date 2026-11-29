@@ -371,11 +371,12 @@ One evening, one run of each thing unless a range is given.
 - **A small automatic split.** Llama-3.2-1B `Q4_K_M` (0.81 GB) with `--memory-gb 0.6` on both
   members: layers 0..8 on the Spark that was asked, 8..16 on the other. Two replies at
   temperature 0 (120 and 32 tokens) have the text of the whole model's on one Spark. Their
-  log-probabilities are **not** the whole model's (they differ by up to 0.06); all 120 of the
-  first reply are those of the same model split by hand with a `split-worker`. So the
-  cluster's split computes what a split-worker's does; why a split of this model differs from
-  the whole one behind the server was not looked into (the tests, and the 27B comparison
-  below, found no such difference).
+  log-probabilities were **not** the whole model's (they differed by up to 0.06); all 120 of
+  the first reply were those of the same model split by hand with a `split-worker`. So the
+  cluster's split computed what a split-worker's did, and both were wrong: a bug of the split
+  itself on the CPU with quantized weights, found and fixed afterwards (the cause and what was
+  checked then: [below](#the-kernels-of-a-pass)). The fixed build was not run through this
+  cluster.
 - **GLM-5.3-Flash `Q4_K` (181.4 GB)**, asked of the first Spark through
   `/v1/chat/completions`: the log says `glm fits no member whole (181.4 GB): layers 0..24 here
   (91.2 GB), 24..45 on member bd492c81 (90.2 GB)`, each side read its half in a second (both
@@ -404,9 +405,19 @@ One evening, one run of each thing unless a range is given.
   questions gave the night before with the same binaries, files and machines
   (`real-split-*.turn*`): the token ids agree for the first 32, 12 and 17 tokens of three
   replies and for the two replies of the tool conversation entirely (22 and 98 tokens), but
-  the log-probabilities differ from the first token on, by up to 0.22. A run was reproducible
-  within the evening, cluster or not, and not from one evening to the next; what changed
-  between the two was not found.
+  the log-probabilities differ from the first token on, by up to 0.22. What changed between
+  the two was the prompt: `split_chat` then used the engine's default system prompt, which
+  says the local date, the earlier files were written between 22:43 and 22:56 and the later
+  ones after midnight. Checked on the build left running, through `/v1/chat/completions` with
+  that system prompt given as a system message: with `2026-11-29 Sunday` in it the plain
+  conversation's two replies (99 and 37 tokens) have the log-probabilities of the earlier
+  files, to the bit, for the chosen token and the five most likely at every position; with
+  `2026-11-30 Monday`, those of the later files (90 and 37 tokens), and none of the earlier
+  ones'. The first reply of the 29th was asked for twice, the second time with 75 of its 76
+  prompt tokens from the cache: the same bits. (Through the server only the plain
+  conversation was asked again; `split_chat`, which now has a system prompt without a date,
+  wrote all five files again when given that evening's:
+  [below](#glm-53-flash-at-4-bits).)
 - **The Cluster page**, rendered in headless Chrome from the first Spark during a GLM request:
   2 of 2 up; 2 x cuda NVIDIA GB10 (what the machines have: both models were loaded with
   `device=cpu`, which the members' rows say); `glm` once, split, with the first layers on one
@@ -671,8 +682,10 @@ peers: plain TCP, the key and the hidden states in the clear, for a cable and no
 
 Each pass, the front runs its layers and sends the residual stream after layer `K - 1` as raw
 `f32` rows; the worker answers with the logits, or the final hidden states, that the caller
-asked for. `f32`, not `f16`: nothing is rounded on the way, so the two halves compute exactly
-what one machine does (see the checks below), and the payload is too small to matter (above).
+asked for. `f32`, not `f16`: nothing is rounded on the way, and with each pass goes what the front's
+thread chose its kernels by ([below](#the-kernels-of-a-pass)), so the two halves compute what
+one machine does where that was checked (see the checks below), and the payload is too small
+to matter (above).
 A row is what the layers pass each other for one token: the hidden state, or the four
 hyper-connection copies of it that are GLM-5.3-Flash's residual stream (16,384 floats, 64 KB a
 token). Nothing else of the first layers is needed by the rest, with one exception that
@@ -709,6 +722,37 @@ and the model has to be loaded again once the worker is back: its half of every 
 gone. Without a cluster `split` is asked for; a split of the automatic kind, when a model does
 not fit, is the cluster's ([above](#a-model-too-large-for-one-member)).
 
+### The kernels of a pass
+
+Which kernel a matmul of quantized weights takes on the CPU is not the model's and the pass's
+matter alone. The thread that runs it says three things: whether it is reading a prompt (then
+the default prefill GEMM rounds the activations to int8 where the CPU has that kernel,
+aarch64 and x86-64 with AVX-512 VNNI, and is the exact one elsewhere), which prefill GEMM is
+selected (`prefill_gemm`), and up to how many tokens a pass runs on the decode kernels (7; an
+engine with drafts or prompt lookup raises it for its process). The worker's thread is another
+thread of another process, so the front sends its three answers with every pass and every
+request for logits, and the worker runs its half under them whatever its own process has set.
+
+Before that (the `OXSPLIT2` link) a Qwen-path worker took a prompt's chunk for a pass outside
+a prompt: its layers ran chunks of more than 7 tokens (the decode kernels' limit) on the exact
+GEMM while one machine runs them on the int8 one. That is the difference the cluster showed on Llama-3.2-1B
+`Q4_K_M` ([above](#on-two-sparks)). Found on one x86-64 machine with AVX-512 VNNI (CPU, 32
+threads, worker and front on loopback), where the whole model's rows of logits were the same
+from one run to the next and the split model's were not the whole model's after any prompt of
+16 tokens or more (equal after 1 and 2): the residual stream left the front's layer 7 with the
+whole model's bits and the worker's first layer, 8, with others. The same text and
+log-probabilities up to 0.29 apart behind `oxinfer serve`. GLM-5.3's worker did take a
+prompt's chunk for one; the limit of the decode kernels and a `prefill_gemm` given to the
+front alone reached no worker. The tests had not shown it: their checkpoints were not
+quantized, and the 27B comparison ran on the GPUs (by the code, a prompt chunk on CUDA's
+prefill plan goes through none of these kernels).
+
+A worker and a front of the two sides of that change refuse each other at the hello. What is
+still each process's own, and so has to be given to both sides alike: `quant` and `device` (a
+cluster passes these two on), `cpu_q8k`, `cpu_repack`, `gpu_exact` and their environment
+variables. And two machines with different CPUs have different kernels to choose from: a
+split between such machines was not tried.
+
 ### What was checked
 
 The split model gives the bits of the whole one:
@@ -718,7 +762,26 @@ The split model gives the bits of the whole one:
   the worker alone), Qwen3 and Llama checkpoints: the logits after a prompt read in chunks,
   after decode steps, after a checkpoint and a cut back to it, from a copied session, from a
   batched step of two sessions, and the tokens of a three-request conversation through the
-  engine with its cache reuse.
+  engine with its cache reuse. Those checkpoints are `bf16`; all but the conversation (prompt
+  chunks of 16 tokens) also with the tiny Llama quantized at load (`q8`, `q4`), which is what
+  fails without [the kernels of a pass](#the-kernels-of-a-pass) on a CPU with the int8
+  GEMM. And with a worker that only notes them: the front's three answers are what the
+  worker's thread has, pass after pass, in its pool's jobs too.
+- On the CPU with `bartowski/Llama-3.2-1B-Instruct-GGUF`'s `Q4_K_M` (16 layers, 8 a side, a
+  `split-worker` and the front on loopback), on one x86-64 machine (AVX-512 VNNI) and on one
+  Spark: `split_bench`'s 129 rows of logits after a prompt of 3000 tokens (three chunks), 64
+  greedy steps and 64 steps of 4 sessions, identical with `cmp`; `split_chat`'s two turns
+  (the second from the cache of the first), identical files. On the x86-64 machine also
+  prompts of 1, 2, 16, 31, 32, 33, 64 and 300 tokens with 8 steps each (the same hash of the
+  rows), a prompt of 1575 tokens with a worker of 3 threads and a front of 32, then 32 and 6
+  (the files of the whole model with 32 threads, which are also those it writes with 5 and
+  with 1), and behind `oxinfer serve` three requests at temperature 0 (46, 165 and 1250
+  prompt tokens, the second continuing the first) with the log-probabilities of the whole
+  model's server, where the whole model decodes as a server's does and the split one plainly.
+  The build before the fix, for comparison: on the x86-64 machine other rows than the whole
+  model's from the first one on (prompts of 16 to 300 tokens) and other log-probabilities
+  behind the server; on the Spark other `split_chat` files (a first reply of 99 tokens against
+  the whole model's 93).
 - The same in the tests of `src/glm5.rs`, with tiny random GLM-5.3-Flash (KDA and MLA layers,
   hyper-connections, pools, a sparse indexer) and GLM-5.3 checkpoints cut before every layer:
   before a layer with an indexer, before one that reuses the choice made on the other side
@@ -790,7 +853,8 @@ cargo run --release --example split_chat -- GLM-5.3-Flash-Q4_K-00001-of-00002.gg
 cmp split.turn1 whole.turn1
 ```
 
-`split_chat` is the engine with `key=value` options; a server's model takes the same ones. To
+`split_chat` is the engine with `key=value` options; a server's model takes the same ones. Its
+system prompt is a fixed text (no date in it), so that the files of two days can be compared. To
 serve the split model (the worker as above, then on the front's machine, with
 `OXINFER_SPLIT_KEY` set to the worker's key):
 
@@ -836,8 +900,19 @@ one Spark streaming:
 | second turn's first token (175 of 189 prompt tokens from the checkpoint) | 1.06 s | 10.7 s |
 | process memory | 84.9 GB front, 84.5 GB worker | 86.0 GB |
 
-- The tokens of all five replies are the same split and whole (`cmp` of the `--save` files:
-  the token ids; rows of logits were not compared on the real weights).
+- All five replies are the same split and whole: the `--save` files are identical (`cmp`), and
+  they hold each reply token with the bits of its log-probability and of the five most likely
+  tokens' (100, 38, 113, 23 and 99 lines). Whole rows of logits were not compared on the real
+  weights.
+- Those files are replies to that day's prompt: `split_chat` then took the engine's default
+  system prompt, which says the local date, so the same commands on another day give other
+  files (as [the cluster's runs](#on-two-sparks) found the next day, before the reason was
+  known). `split_chat` now takes a fixed system prompt without a date and prints it;
+  `--system TEXT` gives another. With `--system` set to the default prompt of that evening
+  (`... The current local date is 2026-11-29 Sunday (UTC+09:00, JST).`, and its sentence
+  about tools with `--tools`), the build with [the kernels of a
+  pass](#the-kernels-of-a-pass) wrote the same five files the day after, split (one run;
+  the whole model streaming was not run again).
 - The replies are coherent: the sky's blue in three sentences as asked, with a thinking block
   when asked for one; the calculator called with `1234.5 * 6789 - 2^20` and its result
   (7332444.5) read back in the answer.
