@@ -1402,9 +1402,9 @@ impl Registry {
             }
         };
         // Repo ids are resolved now: count what is on disk.
-        let est = match spec.option("memory_gb") {
-            Some(_) => est,
-            None => estimate(spec, self.cache_dir.as_deref()),
+        let est = match (spec.option("memory_gb"), &split) {
+            (Some(_), _) | (None, Some(_)) => est,
+            (None, None) => estimate(spec, self.cache_dir.as_deref()),
         };
         e.bytes.store(est.clamp(1, budget), Ordering::Relaxed);
         let vram = match (vram_before, device_memory()) {

@@ -225,6 +225,7 @@ onUnmounted(() => {
               <div class="hint">
                 <template v-if="totals.memory.unified_members && !totals.memory.discrete_gpu_members">Unified memory: the GPUs use the same.</template>
                 <template v-else-if="totals.memory.unified_members">{{ totals.memory.unified_members }} of the machines share it with their GPU.</template>
+                <template v-if="totals.memory.for_models != null"> {{ fmtBytes(totals.memory.for_models) }} left for models.</template>
                 <template v-if="totals.vram"> GPU memory: {{ totals.vram.free != null ? `${fmtBytes(totals.vram.free)} free of ` : '' }}{{ fmtBytes(totals.vram.total) }}.</template>
               </div>
             </div>

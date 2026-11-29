@@ -505,7 +505,8 @@ onMounted(async () => {
   background: var(--surface);
 }
 
-@media (max-width: 1500px) {
+/* (Wide enough for the eleven tabs of the native mode beside the wordmark and the lede.) */
+@media (max-width: 1720px) {
   .masthead {
     grid-template-columns: 1fr auto;
   }
