@@ -190,6 +190,14 @@ export class HttpApi {
   unload(id, { cancel } = {}) {
     return this.post('api/web/models/unload', cancel ? { id, cancel: true } : { id });
   }
+  /// The cluster: this node, the members with their links, the totals (GET /v1/cluster).
+  cluster() {
+    return this.get('v1/cluster');
+  }
+  /// `enable`, `secret`, `join` ({ addr, secret }), `leave`, `forget` ({ id }).
+  clusterPost(what, body) {
+    return this.post(`v1/cluster/${what}`, body);
+  }
   /// The status page: requests in flight, models, resources, prompt caches.
   activity() {
     return this.get('api/web/activity');
