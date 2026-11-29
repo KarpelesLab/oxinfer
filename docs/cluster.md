@@ -351,12 +351,12 @@ One evening, one run of each thing unless a range is given.
 
   | address of the other Spark | | round trip | burst through the link | MTU | link speed |
   |---|---|---|---|---|---|
-  | `10.100.80.2` (first 200 Gb/s port) | in use at two starts of three | 31-47 us | 1.0-2.2 GB/s | 1500 | 200 Gb/s |
+  | `10.100.80.2` (first 200 Gb/s port) | in use at three starts of four | 31-243 us | 1.0-2.2 GB/s | 1500 | 200 Gb/s |
   | `10.100.81.2` (second port) | in use at one | 31-150 us | 0.94-1.5 GB/s | 1500 | 200 Gb/s |
-  | `192.168.0.51` (Wi-Fi) | | 2.9-3.1 ms | 7.5-8.3 MB/s | 1500 | not reported |
+  | `192.168.0.51` (Wi-Fi) | | 2.6-3.1 ms | 7.5-8.3 MB/s | 1500 | not reported |
   | `172.17.0.1` (Docker's bridge, which both machines have) | refused: `this node itself` | | | | |
 
-  (Three starts; a burst is 32 MB of TLS on one connection.) The address in use was a
+  (Four starts; a burst is 32 MB of TLS on one connection.) The address in use was a
   direct-link one every time; the two ports measure alike, and which one won changed from one
   start to another. Given the Wi-Fi address to join at, earlier that evening, the node could
   not: the access point carried nothing between the two machines then (`ping` and HTTP timed
@@ -385,7 +385,8 @@ One evening, one run of each thing unless a range is given.
   the split set up by hand (`split=10.100.80.2:8092` and a `split-worker`, the build of the
   night before): the same 51 and 32 tokens, the same log-probabilities and the same five most
   likely tokens at each. Asked of the second Spark, which holds the last layers, the request
-  went to the first and got the same replies (8.1 s and 5.5 s).
+  went to the first and got the same replies (8.1 s and 5.5 s). The build left running was
+  asked once more after its last restart: the same replies again, to the same bits.
 - **Speed.** Decoding at 7.1 tokens/s over a reply of 300 tokens (the request's own rate, the
   member's `load.tokens_per_sec` and the Cluster page said 7.1, 7.1 and 7.2), the model's best
   7.3. With `split_chat --cluster` (the engine in its own process, the last layers inside the
@@ -411,8 +412,8 @@ One evening, one run of each thing unless a range is given.
   `device=cpu`, which the members' rows say); `glm` once, split, with the first layers on one
   and the rest on the other; 7.2 tokens/s now; the four links with the direct one in use. It
   showed the front's half as 9 MB (the first file of the GGUF) and the memory as 233 GB free
-  of 261 GB: the first was a bug, fixed since (the front now counts its 91.2 GB); the second
-  is what Linux reports with 181 GB of mapped weights resident (it counts them as
+  of 261 GB: the first was a bug, fixed since (in the build left running the front counts its
+  91.2 GB and has 13.4 GB left for models); the second is what Linux reports with 181 GB of mapped weights resident (it counts them as
   reclaimable), which is why the page and the resolver go by the memory left for models
   (14 GB on the member that held the last layers).
 - **Found by these runs and fixed** (none of them had shown in the tests): a member's own
