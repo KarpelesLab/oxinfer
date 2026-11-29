@@ -283,7 +283,7 @@ A chat request that extends the previous conversation of a model
 reuses its cache: only the new tokens are fed (`usage.prompt_tokens_details.cached_tokens`); this
 works for Qwen3.5's recurrent layers too, and a conversation whose earlier messages carry media is
 fed again. Models without recurrent state also keep the prefix a new conversation shares with the
-previous one. With `--prompt-cache DIR` (or `auto`; per model `prompt_cache=`), conversations are
+previous one. With `--prompt-cache DIR` (or `auto`, the default of `oxinfer web`; per model `prompt_cache=`), conversations are
 also kept on disk across requests, conversations and restarts and restored when a prompt starts
 with one (see [Session snapshots and the prompt cache](sessions.md#session-snapshots-and-the-prompt-cache)).
 

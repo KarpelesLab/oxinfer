@@ -49,6 +49,7 @@ options:\n\
 \x20 --cache-dir DIR       where repo ids are fetched to\n\
 \x20 --prompt-cache DIR    keep chat models' session snapshots in DIR (auto:\n\
 \x20                       ~/.cache/oxinfer/prompt-cache) across requests and restarts\n\
+\x20                       (web: auto by default, none turns it off; serve: off by default)\n\
 \x20 --prompt-cache-gb F   size cap of the prompt cache (default 20; least recently used go)\n\
 \x20 --learn-dir DIR       where the profiles of chat models live (MODEL@PROFILE: logged\n\
 \x20                       episodes, outcomes, the profile's adapter; docs/learning.md);\n\
@@ -95,6 +96,10 @@ fn open_browser(url: &str) {
 /// GUI opens in the browser unless `--open` / `--no-open` says otherwise.
 pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
     let mut o = ServerOptions::default();
+    // The GUI keeps chat models' conversations on disk unless told otherwise (`serve` does not).
+    if command == "web" {
+        o.set("prompt_cache", "auto")?;
+    }
     let (mut host, mut port, mut listen, mut open) = (None::<String>, None::<u16>, None::<String>, open);
     super::server_cli::parse_options(&mut o, args, USAGE, command, &mut |flag, val| {
         match flag {

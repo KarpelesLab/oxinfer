@@ -24,10 +24,11 @@ oxinfer web --model qwen=Qwen/Qwen3.5-0.8B,quant=q8 --memory-gb 24
 | `--api-key KEY` | requests need `Authorization: Bearer KEY`, the GUI's too (default `$OXINFER_API_KEY`); the browser opened at start gets the key in the address fragment, keeps it in its local storage and removes it from the address bar; another browser asks for it |
 | `--model [ID=]SOURCE[,KEY=VALUE...]` | models listed from the start, as with `serve` |
 | `--no-update-check` | do not look for newer oxinfer releases (see [Updates](#updates)) |
+| `--prompt-cache DIR` | where chat models' conversations are kept on disk across requests and restarts ([the prompt cache](sessions.md#session-snapshots-and-the-prompt-cache)); default `auto` (`~/.cache/oxinfer/prompt-cache`, capped by `--prompt-cache-gb`, 20 GB), `none` turns it off. `oxinfer serve` has it off unless asked |
 
 and the other options of [`oxinfer serve`](server.md) (`--memory-gb`, `--idle-unload`,
 `--no-auto-models`, `--cache-dir`, `--threads`,
-`--prompt-cache`, `--cors`, `--tls-cert` / `--tls-key`, `--self-signed`, `--preload`, `--quiet`,
+`--cors`, `--tls-cert` / `--tls-key`, `--self-signed`, `--preload`, `--quiet`,
 ...). The GUI's files are built into the binary (`src/server/webui/`, see [Building](#building)),
 so nothing else is needed at run time. API clients do not need the GUI to fetch or load anything: a
 request naming a repo id that is not listed fetches and loads it
