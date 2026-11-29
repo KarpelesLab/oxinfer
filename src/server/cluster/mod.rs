@@ -1331,7 +1331,15 @@ impl Cluster {
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default()
         };
-        let epoch = lock(&self.st).epoch;
+        // Only a member of the cluster this node is in now is listened to: an exchange that was
+        // under way when this node left its cluster would bring that cluster's members back.
+        let epoch = {
+            let st = lock(&self.st);
+            if !st.members.get(from).is_some_and(|m| !m.peer.is_gone()) {
+                return;
+            }
+            st.epoch
+        };
         if let Some(f) = v.get("from") {
             self.learn(from, &strs(f.get("addrs")), epoch);
         }

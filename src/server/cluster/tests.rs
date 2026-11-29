@@ -228,10 +228,12 @@ fn join_gossip_down_and_back() {
     assert_eq!(request(b.addr(), "POST", "/v1/cluster/leave", "{}").0, 200);
     wait_for("b is forgotten", || a.sees(&b_id).is_none() && c2.sees(&b_id).is_none());
     assert_ne!(b.secret(), a.secret());
-    assert_eq!(b.cluster()["cluster"]["members"].as_array().unwrap().len(), 1);
+    // (An exchange that was under way when it left may still be in its view for a moment.)
+    wait_for("b is alone", || b.cluster()["cluster"]["members"].as_array().unwrap().len() == 1);
     // And it stays forgotten (the others' views do not bring it back).
     std::thread::sleep(Duration::from_millis(600));
     assert!(a.sees(&b_id).is_none() && c2.sees(&b_id).is_none());
+    assert_eq!(b.cluster()["cluster"]["members"].as_array().unwrap().len(), 1);
 }
 
 /// A node with another secret is refused, with a message that says so, and nothing changes.
