@@ -1610,9 +1610,9 @@ pub(crate) fn node_json(api: &Api) -> Value {
                     .collect::<serde_json::Map<_, _>>()
             );
             m["device"] = json!(s.details.as_ref().and_then(|d| d.device.clone()));
-            if s.loaded
-                && let Some(worker) = api.cluster.auto.front_of(&id)
-            {
+            // (From the moment the split is decided: the other members then leave the model
+            // to this one instead of setting up a split of their own.)
+            if let Some(worker) = api.cluster.auto.front_of(&id) {
                 m["split"] = json!({"worker": worker, "worker_name": api.cluster.name_of(&worker)});
             }
         }

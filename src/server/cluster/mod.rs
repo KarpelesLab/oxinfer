@@ -783,7 +783,8 @@ impl Cluster {
             if answer.get("incompatible").and_then(Value::as_bool) == Some(true) {
                 self.set_incompatible(&link.peer, Some(msg.clone()));
             }
-            return Err(io_err(msg));
+            // (The member's own refusal: the address works.)
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg));
         }
         Ok((link, answer))
     }
@@ -808,6 +809,7 @@ impl Cluster {
         for a in addrs {
             match self.dial_addr(&ident, &a, Some(id), kind, extra, CONNECT) {
                 Ok((l, _)) => return Ok(l),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(e),
                 Err(e) => {
                     let mut st = lock(&self.st);
                     if let Some(s) = st.members.get_mut(id).and_then(|m| m.addrs.get_mut(&a)) {

@@ -109,6 +109,13 @@ fn print_status(v: &Value) {
             );
         }
     }
+    for x in c["seeds"].as_array().into_iter().flatten() {
+        println!(
+            "\nlooking for a member at {}{}",
+            x["addr"].as_str().unwrap_or("-"),
+            x["error"].as_str().map(|e| format!(": {e}")).unwrap_or_default()
+        );
+    }
     let t = &c["totals"];
     println!(
         "\n{} members ({} up), {} GB of {} GB memory available, {} requests, {} tok/s (observed peak {})",

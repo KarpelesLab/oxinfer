@@ -1038,8 +1038,10 @@ impl Api {
         };
         // The GUI's files and its polling would drown the log; so would a front's polls of this
         // peer (every two seconds).
-        let quiet = req.method.eq_ignore_ascii_case("GET")
-            && ((self.web.is_some() && !req.path.starts_with("/v1/")) || req.path.trim_end_matches('/') == "/v1/cluster")
+        // So would the cluster members' own traffic (their state every two seconds, pings).
+        let quiet = ((req.method.eq_ignore_ascii_case("GET")
+            && ((self.web.is_some() && !req.path.starts_with("/v1/")) || req.path.trim_end_matches('/') == "/v1/cluster"))
+            || (req.cluster.is_some() && req.path.starts_with("/v1/cluster/")))
             && !matches!(&out, Output::Full(r) if r.status >= 400);
         if self.opts.log && !quiet {
             let status = match &out {
@@ -1461,7 +1463,9 @@ impl Api {
                         let mut m = entry;
                         // (The peer's own figures of the model stay in `GET /v1/cluster`.)
                         if let Some(o) = m.as_object_mut() {
-                            for k in ["requests", "parallel", "memory"] {
+                            for k in [
+                                "requests", "parallel", "memory", "source", "on_disk", "size", "need", "options", "device", "split",
+                            ] {
                                 o.remove(k);
                             }
                         }

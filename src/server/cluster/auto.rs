@@ -327,7 +327,8 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResu
     // memory holds it whole. The plan routes there.
     for (_, raw) in &members {
         let entry = model_entry(raw, &model);
-        if entry.is_some_and(|m| m.get("loaded").and_then(Value::as_bool) == Some(true)) {
+        let theirs = |m: &Value| m.get("loaded").and_then(Value::as_bool) == Some(true) || m.get("split").is_some_and(|s| !s.is_null());
+        if entry.is_some_and(theirs) {
             return Ok(());
         }
         let takes = entry.is_some() || raw.get("auto_models").and_then(Value::as_bool) == Some(true);
@@ -429,6 +430,11 @@ pub(crate) fn serve_split(c: &Arc<Cluster>, mut link: Link, hello: &Value, answe
         );
     }
     let (id, source) = (s("id").to_string(), s("model").to_string());
+    // Two members that each decided, at the same moment, to be the front of the same model: the
+    // one with the lower node id stays it, and refuses to be the other's worker.
+    if c.auto.front_of(&id).is_some() && c.node_id() < link.peer {
+        return refuse(&mut link, format!("this member is setting up a split of {id} itself: ask again"));
+    }
     let slot = {
         let mut st = lock(&c.auto.st);
         match st.tails.iter().find(|t| t.front == link.peer && t.model == id) {
