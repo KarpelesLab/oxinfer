@@ -461,6 +461,14 @@ pub(crate) fn external_split(
             if why.is_empty() { "none is up".to_string() } else { why.join("; ") }
         );
     };
+    let hello_id = format!("external:{}", spec.source);
+    if let Some(f) = lock(&c.auto.st)
+        .fronts
+        .iter()
+        .find(|f| f.external && f.worker == worker && f.hello.get("id").and_then(Value::as_str) == Some(hello_id.as_str()))
+    {
+        return Ok(format!("{}{}", crate::split::CLUSTER_PREFIX, f.name));
+    }
     let n = lock(&c.auto.st).fronts.len();
     let name = format!("{}/{}/external-{n}", c.node_id(), worker);
     let opts: serde_json::Map<String, Value> = options
@@ -472,7 +480,7 @@ pub(crate) fn external_split(
         model: format!("external-{n}"),
         worker,
         name: name.clone(),
-        hello: json!({"model": spec.source, "id": format!("external:{}", spec.source), "options": opts}),
+        hello: json!({"model": spec.source, "id": hello_id, "options": opts}),
         dead: AtomicBool::new(false),
         why: Mutex::new(None),
         created: Instant::now(),
@@ -595,7 +603,6 @@ pub(crate) fn serve_split(c: &Arc<Cluster>, mut link: Link, hello: &Value, answe
 pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
     let a = &c.auto;
     a.sample(c, api);
-    let up = |id: &str| lock(&c.st).members.get(id).is_some_and(|m| m.peer.is_up());
     // The fronts: a worker that is gone ends the model here, so that the next request sets
     // the split up again (with whoever can take it then).
     let fronts: Vec<Arc<Front>> = lock(&a.st).fronts.clone();
@@ -603,7 +610,7 @@ pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
     for f in fronts.into_iter().filter(|f| !f.external) {
         let st = status.iter().find(|m| m.spec.id == f.model);
         let loaded = st.is_some_and(|m| m.loaded);
-        let dead = f.dead.load(Ordering::Relaxed) || (loaded && !up(&f.worker));
+        let dead = f.dead.load(Ordering::Relaxed) || (loaded && c.gone(&f.worker));
         let unused = !loaded && !st.is_some_and(|m| m.busy) && f.created.elapsed() > c.timing.front_grace;
         if !dead && !unused {
             continue;
@@ -635,7 +642,8 @@ pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
         let active = lock(&t.tail).as_ref().map_or(0, |m| m.active());
         if active > 0 {
             *lock(&t.idle_since) = None;
-            if !up(&t.front) {
+            // (Not for one missed poll, and not for a front that connects but cannot be reached.)
+            if c.gone(&t.front) && lock(&c.st).members.contains_key(&t.front) {
                 for s in lock(&t.conns).drain(..) {
                     let _ = s.shutdown(Shutdown::Both);
                 }

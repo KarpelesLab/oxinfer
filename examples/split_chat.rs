@@ -39,6 +39,17 @@ fn rss_gb() -> f64 {
         .map_or(0.0, |kb| kb / 1048576.0)
 }
 
+/// Leaves the cluster when the run ends, however it ends.
+#[cfg(feature = "server")]
+struct Leave(std::sync::Arc<oxinfer::server::Api>);
+
+#[cfg(feature = "server")]
+impl Drop for Leave {
+    fn drop(&mut self) {
+        let _ = self.0.leave_cluster();
+    }
+}
+
 fn main() -> Result<()> {
     let usage = "usage: split_chat MODEL [--prompt TEXT] [--follow TEXT] [--think] [--tools] [--max-tokens N] [--wait] [--save PREFIX] [key=value ...]";
     let mut args = std::env::args().skip(1);
@@ -83,18 +94,19 @@ fn main() -> Result<()> {
             o.cluster.secret = Some(format!("@{file}"));
             let api = oxinfer::server::Api::new(o)?;
             let options: Vec<(&str, &str)> = shared.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            let t = Instant::now();
             // (The members are met, and their links measured, in the first seconds.)
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let t = Instant::now();
             let link = loop {
                 match api.cluster_split(&model, &options, member.as_deref()) {
-                    Ok(l) if t.elapsed().as_secs() >= 5 => break l,
+                    Ok(l) => break l,
                     Err(e) if t.elapsed().as_secs() > 60 => return Err(e),
-                    _ => std::thread::sleep(std::time::Duration::from_millis(500)),
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(500)),
                 }
             };
             println!("cluster: split over {link}");
             opts.split = Some(link);
-            Some(api)
+            Some(Leave(api))
         }
     };
     #[cfg(not(feature = "server"))]
@@ -190,8 +202,6 @@ fn main() -> Result<()> {
     }
     drop(e);
     #[cfg(feature = "server")]
-    if let Some(api) = api {
-        api.leave_cluster()?;
-    }
+    drop(api);
     Ok(())
 }

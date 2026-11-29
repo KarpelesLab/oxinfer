@@ -106,6 +106,11 @@ pub(crate) struct Timing {
     pub front_grace: Duration,
     pub drain: Duration,
     pub upgrade_retry: Duration,
+    /// How long a member must have been silent before what depends on it is ended (the other
+    /// half of a split): a poll that got no answer once is not a member that is gone.
+    pub gone: Duration,
+    /// A member that was never reached, and has not connected for this long, is dropped.
+    pub stranger: Duration,
 }
 
 impl Timing {
@@ -122,6 +127,8 @@ impl Timing {
                 front_grace: s(3),
                 drain: ms(600),
                 upgrade_retry: s(3600),
+                gone: s(1),
+                stranger: s(2),
             }
         } else {
             Timing {
@@ -133,6 +140,8 @@ impl Timing {
                 front_grace: s(30),
                 drain: s(6),
                 upgrade_retry: s(1800),
+                gone: s(20),
+                stranger: s(120),
             }
         }
     }
@@ -191,6 +200,12 @@ impl Addr {
 struct Member {
     addrs: BTreeMap<String, Addr>,
     peer: Arc<Peer>,
+    /// It answered this node at least once.
+    ever_up: bool,
+    /// Since when it does not answer (None: it does).
+    down_since: Option<Instant>,
+    /// When it last connected to this node.
+    contact: Instant,
     /// Set when the member's protocol range and this node's do not overlap.
     incompatible: Option<String>,
 }
@@ -526,6 +541,14 @@ impl Cluster {
         }
     }
 
+    /// Whether member `id` is gone: known, and silent for longer than a missed poll or two.
+    pub(crate) fn gone(&self, id: &str) -> bool {
+        match lock(&self.st).members.get(id) {
+            Some(m) => m.ever_up && m.down_since.is_some_and(|t| t.elapsed() >= self.timing.gone),
+            None => true,
+        }
+    }
+
     /// What using the link to member `id` costs (see [`Addr::cost`]).
     pub(crate) fn cost(&self, id: &str) -> Option<u64> {
         lock(&self.st).members.get(id).and_then(|m| m.best()).and_then(|(_, a)| a.cost())
@@ -538,7 +561,7 @@ impl Cluster {
             "node_key": ident::hex(&st.node_seed),
             "enabled": st.enabled,
             "port": st.port,
-            "members": st.members.iter().filter(|(_, m)| !m.peer.is_gone()).map(|(id, m)| json!({
+            "members": st.members.iter().filter(|(_, m)| !m.peer.is_gone() && m.ever_up).map(|(id, m)| json!({
                 "id": id,
                 "addrs": m.addrs.keys().collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
@@ -858,6 +881,9 @@ impl Cluster {
                 Member {
                     addrs: BTreeMap::new(),
                     peer,
+                    ever_up: false,
+                    down_since: None,
+                    contact: Instant::now(),
                     incompatible: None,
                 },
             );
@@ -949,13 +975,22 @@ impl Cluster {
             if let (Some(a), Some(p)) = (from, hello.get("port").and_then(Value::as_u64)) {
                 self.learn(&link.peer, &[SocketAddr::new(a.ip(), p as u16).to_string()], epoch);
             }
+            if let Some(m) = lock(&self.st).members.get_mut(&link.peer) {
+                m.contact = Instant::now();
+            }
             self.set_incompatible(&link.peer, Some(msg));
             return;
         };
         self.set_incompatible(&link.peer, None);
         // Whoever completes the handshake holds the secret: a member, at the address it came
         // from (with the cluster port it says it listens on).
-        lock(&self.st).tombs.remove(&link.peer);
+        {
+            let mut st = lock(&self.st);
+            st.tombs.remove(&link.peer);
+            if let Some(m) = st.members.get_mut(&link.peer) {
+                m.contact = Instant::now();
+            }
+        }
         if let (Some(a), Some(p)) = (from, hello.get("port").and_then(Value::as_u64)) {
             self.learn(&link.peer, &[SocketAddr::new(a.ip(), p as u16).to_string()], epoch);
         }
@@ -1127,6 +1162,31 @@ impl Cluster {
             }
             let now = Instant::now();
             st.tombs.retain(|_, t| now < *t);
+            // Who answers, and since when the others do not.
+            let mut met = false;
+            for m in st.members.values_mut() {
+                if m.peer.is_up() {
+                    met |= !m.ever_up;
+                    (m.ever_up, m.down_since) = (true, None);
+                } else {
+                    m.down_since.get_or_insert(now);
+                }
+            }
+            // (A member is kept across restarts from the moment it answered.)
+            if met {
+                self.save(&st);
+            }
+        }
+        // A node that connected (it holds the secret) but was never reached, and has not been
+        // heard of since: a process that came and went, not a member to keep trying.
+        let strangers: Vec<String> = lock(&self.st)
+            .members
+            .iter()
+            .filter(|(_, m)| !m.ever_up && !m.peer.is_gone() && m.contact.elapsed() > self.timing.stranger)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in strangers {
+            self.forget(&id, false);
         }
         for (id, addr) in due {
             let c = self.clone();
