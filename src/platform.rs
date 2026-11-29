@@ -182,6 +182,50 @@ pub fn fits_in_memory(bytes: u64) -> bool {
     memory_headroom().is_none_or(|h| bytes <= h)
 }
 
+/// Memory the system has free now, counting what it can reclaim without swapping, where the
+/// platform tells: Linux's `MemAvailable`; on Apple systems `kern.memorystatus_level` (the
+/// percentage of memory free) of [`total_memory`]. None elsewhere. Unlike [`available_memory`]
+/// it does not fall back to the physical memory.
+pub fn free_memory() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fullrust"))]
+    {
+        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        return Some(kb * 1024);
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                old: *mut std::ffi::c_void,
+                oldlen: *mut usize,
+                new: *const std::ffi::c_void,
+                newlen: usize,
+            ) -> std::ffi::c_int;
+        }
+        let mut v = 0i32;
+        let mut len = std::mem::size_of::<i32>();
+        // SAFETY: `v` holds `len` bytes; nothing is written to the kernel.
+        let rc = unsafe {
+            sysctlbyname(
+                c"kern.memorystatus_level".as_ptr(),
+                (&raw mut v).cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc != 0 || len != 4 || !(0..=100).contains(&v) {
+            return None;
+        }
+        return Some(total_memory()? / 100 * v as u64);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 /// Physical memory in bytes, when the platform reports it.
 pub fn total_memory() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]

@@ -240,10 +240,19 @@ pub fn release_copied(addr: usize, len: usize) -> bool {
 /// 1.57 s to build its prefill plan, 0.6 s with the pages given back after it). Meanwhile the
 /// experts take their memory twice, hence the bound.
 ///
-/// With [`crate::gpu::set_defer_expert_release`] off, the ranges are given back at once (on a
-/// thread of their own).
+/// [`crate::gpu::set_defer_expert_release`] decides whether they are held at all: off, or
+/// automatic while the system's free memory would drop below a quarter of the machine's, the
+/// ranges are given back at once (on a thread of their own, with any held before).
 pub fn release_copied_later(spans: Vec<(usize, usize)>) {
-    if !crate::gpu::defer_expert_release() {
+    let defer = crate::gpu::defer_expert_release().unwrap_or_else(|| {
+        let bytes: usize = spans.iter().map(|(s, e)| e - s).sum();
+        match (crate::platform::free_memory(), crate::platform::total_memory()) {
+            (Some(free), Some(total)) => free >= total / 4 + bytes as u64,
+            _ => false,
+        }
+    });
+    if !defer {
+        release_queued();
         std::thread::spawn(move || {
             for (s, e) in spans {
                 release_copied(s, e - s);

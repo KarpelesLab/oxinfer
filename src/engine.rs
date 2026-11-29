@@ -284,8 +284,9 @@ pub struct EngineOptions {
     /// back: `Some(true)` once the plan is built (faster first prompt, a peak footprint up to an
     /// eighth of the machine's memory higher while it builds), `Some(false)` layer by layer
     /// during the build (the lower peak). Process-wide, applied on load; None leaves the current
-    /// setting (default on; [`crate::gpu::set_defer_expert_release`]). Key
-    /// `gpu_defer_expert_release` (`1` or `0`).
+    /// setting (default automatic: deferred while the system's free memory stays above a quarter
+    /// of the machine's; [`crate::gpu::set_defer_expert_release`]). Key
+    /// `gpu_defer_expert_release` (`1`, `0` or `auto`).
     pub gpu_defer_expert_release: Option<bool>,
     /// Streamed models (see [`EngineOptions::stream`]) decode on the GPU too: the resident layers
     /// stay wrapped, the others are wrapped per pass as they arrive and released after (Metal;
@@ -850,7 +851,7 @@ impl EngineOptions {
             }
             "gpu_defer_expert_release" => {
                 self.gpu_defer_expert_release = match value.trim() {
-                    "" | "default" => None,
+                    "" | "auto" => None,
                     v => Some(parse_bool(key, v)?),
                 }
             }
@@ -2102,7 +2103,7 @@ impl Engine {
             crate::gpu::set_expert_tiles(Some(on));
         }
         if let Some(on) = opts.gpu_defer_expert_release {
-            crate::gpu::set_defer_expert_release(on);
+            crate::gpu::set_defer_expert_release(Some(on));
         }
         if let Some(on) = opts.stream_gpu {
             crate::gpu::set_stream_decode(Some(on));
@@ -5145,6 +5146,8 @@ mod tests {
         assert!(o.set("gpu_expert_tiles", "x").is_err());
         o.set("gpu_defer_expert_release", "0").unwrap();
         assert_eq!(o.gpu_defer_expert_release, Some(false));
+        o.set("gpu_defer_expert_release", "auto").unwrap();
+        assert_eq!(o.gpu_defer_expert_release, None);
         assert!(o.set("gpu_defer_expert_release", "x").is_err());
         assert!(o.set("gpu_kv", "q8").is_err());
         for u in [CoreMlUnits::Ane, CoreMlUnits::All, CoreMlUnits::Gpu, CoreMlUnits::Cpu] {
