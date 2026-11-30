@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.25](https://github.com/KarpelesLab/oxinfer/compare/v0.0.24...v0.0.25) - 2026-11-29
+
+### Added
+
+- *(cluster)* a split link for an engine outside the server
+- *(web)* a Cluster page
+- *(cluster)* a masterless cluster of servers
+- *(metal)* gpu_defer_expert_release defaults to auto: the checkpoint's experts held until the plan is built only while the system's free memory stays above a quarter of RAM (platform::free_memory: MemAvailable, kern.memorystatus_level), else given back layer by layer; on / off force it
+- *(metal)* gpu_defer_expert_release (default on): when a tiled-experts plan build gives the checkpoint's experts back, after the build (faster first prompt) or layer by layer (lower peak); --gpu-defer-expert-release, engine / server / C API key
+- *(web)* oxinfer web keeps chat conversations in the disk prompt cache by default (~/.cache/oxinfer/prompt-cache, 20 GB cap; --prompt-cache none turns it off; serve unchanged)
+- *(examples)* measure a split model's conversations
+- *(split)* GLM-5.3 and GLM-5.3-Flash across two machines
+- *(web)* peers on the status page
+- *(split)* one Qwen-path model across two machines
+- *(server)* peers, one endpoint over several machines
+
+### Fixed
+
+- *(examples)* split_chat's system prompt has no date
+- *(split)* the worker's half of a pass takes the front's kernels
+- *(cluster)* a node that left ignores its old cluster's gossip
+- *(cluster)* a split front counts its half; memory left for models
+- *(cluster)* remembered addresses that never answer are given up
+- *(cluster)* a missed poll does not end a split
+- *(cluster)* one front per model, quiet members, clean model list
+- *(cluster)* every file of a GGUF counted, unknown GPU memory not zero
+- *(opencode)* write a model's trained context by default
+- *(server)* a conversation returns to a peer that just loaded its model
+- *(server)* peers under concurrent requests
+
+### Other
+
+- *(cluster)* why a split differed from the whole, and two evenings
+- *(cluster)* the times of the Sparks' runs as the files say
+- *(cluster)* the figures of the build left running
+- *(cluster)* the cluster, its security, and what two Sparks showed
+- *(split)* a worker's layers served over any stream
+- *(cluster)* serving the split GLM-5.3-Flash
+- *(cluster)* GLM-5.3-Flash Q4_K on two Sparks, measured
+- *(cluster)* GLM-5.3-Flash across two machines
+- *(split)* a GLM-5.3-Flash conversation through the engine
+- *(web)* rebuild the bundled GUI with the status page's peers table
+- *(cluster)* two machines, with the measurements
+- *(cuda)* the int8 prefill GEMM on the RTX 5080 and the GB10
+- *(cuda)* int8 prefill GEMM for Q3_K, IQ4_XS, IQ4_NL and IQ3
+- *(cuda)* gate / up pair of a prefill plan in one int8 GEMM launch
+- *(cuda)* int8 prefill GEMM for Q4_K, Q5_K, Q6_K and Q8_0
+
 ## [0.0.24](https://github.com/KarpelesLab/oxinfer/compare/v0.0.23...v0.0.24) - 2026-11-27
 
 ### Added
