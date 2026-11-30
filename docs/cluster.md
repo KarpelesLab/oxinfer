@@ -689,7 +689,10 @@ checkpoints on the CPU, intervals shortened):
   (`connect_to_an_address`): it names the member that answered, the two see each other up, and
   the address is in its state file; an address nothing answers at, a server with another
   secret and its own address are errors that change nothing; a user key and another member
-  are refused. The `oxinfer cluster connect` command itself and the GUI's field were not run;
+  are refused. The `oxinfer cluster connect` command was run by hand between two servers of
+  one machine on loopback ports (an address nothing answers at: the error, exit status 1; a
+  member's HTTP address, then its cluster port: the member's name and node id, the address in
+  the state file, both up in `cluster status`); the GUI's field was not clicked;
 - an address a member was only seen to connect from (`an_address_only_seen_is_not_passed_on`:
   a holder of the secret that connects and names a port nothing listens on) is tried by the
   member that saw it, which shows the member unreachable and asks it for reverse links, and is
