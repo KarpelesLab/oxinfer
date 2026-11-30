@@ -1,9 +1,10 @@
 <script setup>
 // Setting models up on the native backend: the tested models of the catalog (what fits this
 // machine, what is downloaded), any other model by its spec, downloads with live progress, the
-// models in use and the cache on disk.
+// models in use and the cache on disk. In a cluster: also the models loaded on the other
+// members, their downloads, and what is in their caches.
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import { store, refresh, fmtBytes, fmtSecs, fmtAgo, loadLine, opencode } from '../lib/native.js';
+import { store, refresh, fmtBytes, fmtSecs, fmtAgo, allModels, modelLine, whereLine, unloadModel, opencode } from '../lib/native.js';
 import SetupDialog from './SetupDialog.vue';
 import OpencodeButtons from './OpencodeButtons.vue';
 
@@ -138,9 +139,10 @@ function openManual() {
   if (s) openSetup(s);
 }
 
-async function cancel(id) {
+async function cancel(d) {
   try {
-    await store.api.cancelDownload(id);
+    if (d.member) await store.api.clusterCancelDownload(d.member.id, d.id);
+    else await store.api.cancelDownload(d.id);
   } finally {
     refresh();
   }
@@ -148,7 +150,7 @@ async function cancel(id) {
 
 async function unload(id) {
   try {
-    await store.api.unload(id);
+    await unloadModel(id);
   } catch (e) {
     store.error = e.message;
   }
@@ -182,8 +184,22 @@ async function doDelete() {
   deleting.value = false;
 }
 
-const downloads = computed(() => [...(store.status?.downloads || [])].reverse());
-const activeDownloads = computed(() => downloads.value.filter((d) => d.status === 'planning' || d.status === 'downloading'));
+const running = (d) => d.status === 'planning' || d.status === 'downloading';
+// This server's downloads and, in a cluster, the other members' (`member`), running ones first.
+const downloads = computed(() => {
+  const local = [...(store.status?.downloads || [])].reverse();
+  const remote = (store.cluster?.downloads || []).filter((d) => !d.member.self);
+  return remote.length ? [...remote, ...local].sort((a, b) => running(b) - running(a)) : local;
+});
+const activeDownloads = computed(() => downloads.value.filter(running));
+// The models in use: this server's and, in a cluster, those the other members list.
+const inUse = computed(() => allModels().filter((m) => !m.remote || m.cluster.listed));
+// In a cluster: the models in other members' caches that are not on this disk.
+const elsewhere = computed(() => (store.cluster?.models || []).filter((c) => c.disk.length && !c.disk.some((d) => d.self)));
+function membersWith(spec) {
+  const c = store.cluster?.models.find((x) => x.source === spec || x.id === spec);
+  return c ? c.disk.filter((d) => !d.self).map((d) => d.name) : [];
+}
 const disk = computed(() => store.status?.cache);
 const usedFraction = computed(() => (disk.value?.total ? 1 - disk.value.free / disk.value.total : 0));
 const cacheTotal = computed(() => (cache.value?.entries || []).reduce((a, e) => a + e.bytes, 0));
@@ -281,16 +297,17 @@ onUnmounted(() => clearInterval(timer));
 
       <section aria-labelledby="inuse-h">
         <h2 id="inuse-h">Models in use</h2>
-        <p v-if="!store.status?.models?.length" class="hint">None yet. Loaded models also answer on <code>/v1</code> for other programs.</p>
+        <p v-if="store.cluster" class="hint" data-testid="cluster-note">Across the {{ store.cluster.members.length }} members of the cluster: a model runs where it is loaded, whichever member is asked.</p>
+        <p v-if="!inUse.length" class="hint">None yet. Loaded models also answer on <code>/v1</code> for other programs.</p>
         <ul class="plain">
-          <li v-for="m in store.status?.models || []" :key="m.id" class="inuse">
+          <li v-for="m in inUse" :key="m.id" class="inuse">
             <strong class="mono">{{ m.id }}</strong>
-            <span :class="['state', m.state]">{{ loadLine(m) }}</span>
+            <span :class="['state', m.state]">{{ modelLine(m) }}</span>
             <span class="row-actions">
               <button v-if="m.kind" type="button" class="link" @click="useKind(m.kind)">Use for {{ KIND_LABEL[m.kind] || m.kind }}</button>
               <button v-if="m.loaded || ['queued', 'waiting', 'downloading', 'loading'].includes(m.state)" type="button" class="link" :disabled="m.busy && m.loaded" @click="unload(m.id)">Unload</button>
             </span>
-            <OpencodeButtons v-if="(m.kind || 'chat') === 'chat'" :id="m.id" />
+            <OpencodeButtons v-if="(m.kind || 'chat') === 'chat' && !m.remote" :id="m.id" />
           </li>
         </ul>
         <p v-if="opencode.error" class="error" role="alert">{{ opencode.error }}</p>
@@ -303,10 +320,10 @@ onUnmounted(() => clearInterval(timer));
       <section v-if="downloads.length" class="block-section" aria-labelledby="dl-h">
         <h2 id="dl-h">Downloads</h2>
         <ul class="plain">
-          <li v-for="d in downloads.slice(0, 6)" :key="d.id" class="download">
+          <li v-for="d in downloads.slice(0, 6)" :key="d.member ? `${d.member.id}/${d.id}` : d.id" class="download">
             <div class="dl-head">
-              <strong class="mono">{{ d.model }}</strong>
-              <button v-if="d.status === 'downloading' || d.status === 'planning'" type="button" class="quiet small" @click="cancel(d.id)">Cancel</button>
+              <span><strong class="mono">{{ d.model }}</strong> <span v-if="d.member" class="badge">on {{ d.member.name }}</span></span>
+              <button v-if="d.status === 'downloading' || d.status === 'planning'" type="button" class="quiet small" @click="cancel(d)">Cancel</button>
             </div>
             <div v-if="d.status === 'downloading' || d.status === 'planning'" class="bar"><div class="fill" :style="{ width: `${(dlFraction(d) * 100).toFixed(1)}%` }"></div></div>
             <p :class="['status', d.status === 'error' ? 'error' : d.status === 'done' ? 'ready' : '']">{{ dlLine(d) }}</p>
@@ -355,6 +372,39 @@ onUnmounted(() => clearInterval(timer));
         </div>
       </section>
 
+      <section v-if="store.cluster" class="block-section" aria-labelledby="else-h" data-testid="elsewhere">
+        <h2 id="else-h">On other members</h2>
+        <p class="hint">Models in the caches of the cluster’s other members. They need no download here: a request for one runs on a member that has it, and Load… proposes that member.</p>
+        <p v-if="!elsewhere.length" class="hint">Nothing that is not on this computer too.</p>
+        <div v-else class="table-wrap">
+          <table class="cache">
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+                <th scope="col">Kind</th>
+                <th scope="col" class="num-col">Size</th>
+                <th scope="col">Where</th>
+                <th scope="col"><span class="sr-only">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="c in elsewhere" :key="c.id">
+                <td>
+                  <span class="mono wrap">{{ c.id }}</span>
+                  <span v-if="c.loaded.length || c.split" class="badge good">in use</span>
+                </td>
+                <td>{{ c.kind || '—' }}</td>
+                <td class="num-col">{{ fmtBytes(c.size) }}</td>
+                <td>{{ whereLine(c) }}</td>
+                <td class="row-actions">
+                  <button type="button" class="link" :disabled="readOnly" @click="openSetup(c.source, catalog?.models.find((m) => m.model === c.source) || null)">Load…</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       <section class="block-section" aria-labelledby="cat-h">
         <h2 id="cat-h">Catalog</h2>
         <p class="hint">The models oxinfer was tested with, checked against this computer’s memory, GPU and free disk space.</p>
@@ -374,6 +424,7 @@ onUnmounted(() => clearInterval(timer));
             <div class="card-head">
               <h3 class="mono">{{ m.model }}</h3>
               <span v-if="m.cached" class="badge good">Downloaded</span>
+              <span v-else-if="membersWith(m.model).length" class="badge">On {{ membersWith(m.model).join(', ') }}</span>
             </div>
             <p class="facts">
               {{ m.params_b >= 1 ? `${m.params_b} B` : `${Math.round(m.params_b * 1000)} M` }} parameters · {{ m.download_gb >= 10 ? m.download_gb.toFixed(0) : m.download_gb.toFixed(1) }} GB download ·
@@ -383,7 +434,7 @@ onUnmounted(() => clearInterval(timer));
             <p v-if="fit(m).accel" class="accel-line">Runs on: {{ fit(m).accel }}</p>
             <p class="caps">{{ m.capabilities.join(' · ') }}</p>
             <p v-if="m.note" class="hint note">{{ m.note }}</p>
-            <button type="button" class="quiet small" :disabled="!m.servable" @click="openSetup(m.model, m)">{{ m.cached ? 'Load…' : 'Set up…' }}</button>
+            <button type="button" class="quiet small" :disabled="!m.servable" @click="openSetup(m.model, m)">{{ m.cached || membersWith(m.model).length ? 'Load…' : 'Set up…' }}</button>
           </li>
         </ul>
         <button v-if="!showAll && group === 'all' && !query && (catalog?.models?.length || 0) > shown.length" type="button" class="link" @click="showAll = true">
@@ -630,6 +681,9 @@ onUnmounted(() => clearInterval(timer));
   padding: 0.4rem 0.6rem 0.4rem 0;
   border-bottom: 1px solid var(--line);
   vertical-align: top;
+}
+.wrap {
+  overflow-wrap: anywhere;
 }
 .num-col {
   text-align: right;

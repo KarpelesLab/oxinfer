@@ -1,9 +1,11 @@
 <script setup>
 // The guided setup of one model: what it needs (the files, their size, the free disk space), the
 // download with live progress (server-sent events; a download keeps running when the page is
-// closed, and opening this again reattaches to it), then the load, and a way to use it.
+// closed, and opening this again reattaches to it), then the load, and a way to use it. In a
+// cluster it also says which members have the files, proposes the member to download to or to
+// load on (with why), and lets another be picked; the download and the load then run there.
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import { store, refresh, fmtBytes, fmtSecs, loadLine } from '../lib/native.js';
+import { store, refresh, fmtBytes, fmtSecs, loadLine, loadModel, clusterModel } from '../lib/native.js';
 
 const props = defineProps({
   spec: { type: String, required: true },
@@ -24,6 +26,14 @@ const extra = ref('');
 const loadError = ref('');
 const loadedId = ref('');
 let watching = null;
+// In a cluster: where a load and a download would go (POST /v1/cluster/models/place), the
+// member picked instead of the first (a node id), and the members the download and the load
+// went to (null: this one).
+const place = ref(null);
+const member = ref('');
+const jobMember = ref(null);
+const loadMember = ref(null);
+let loadAsked = 0;
 
 const isPath = computed(() => /^(\/|~|\.|[A-Za-z]:\\)/.test(props.spec));
 const variants = computed(() => props.model?.variants || []);
@@ -43,8 +53,37 @@ const options = computed(() => {
   return o;
 });
 const downloading = computed(() => job.value && (job.value.status === 'planning' || job.value.status === 'downloading'));
-const needsDownload = computed(() => !isPath.value && plan.value && plan.value.missing > 0 && job.value?.status !== 'done');
-const entry = computed(() => (store.status?.models || []).find((m) => m.id === loadedId.value));
+const clustered = computed(() => !!store.cluster);
+// The members that have the files, and those to choose from: where it can be loaded when the
+// files are somewhere, else where it can be downloaded to. Best first.
+const have = computed(() => place.value?.download.have || []);
+const places = computed(() => (!place.value ? [] : isPath.value || have.value.length ? place.value.load : place.value.download.places));
+const target = computed(() => places.value.find((p) => p.id === member.value) || places.value[0] || null);
+const remote = computed(() => clustered.value && target.value && !target.value.self);
+const targetHas = computed(() => !!target.value && (isPath.value ? target.value.how !== 'download' : have.value.some((h) => h.id === target.value.id)));
+const needsDownload = computed(() => {
+  if (isPath.value || !plan.value) return false;
+  if (!remote.value) return plan.value.missing > 0 && job.value?.status !== 'done';
+  return !targetHas.value && job.value?.status !== 'done';
+});
+const entry = computed(() => {
+  if (!loadMember.value) return (store.status?.models || []).find((m) => m.id === loadedId.value);
+  // Loaded on another member: what that member says of it (a moment after it was asked).
+  const c = clusterModel(loadedId.value);
+  const at = c?.members.find((m) => m.id === loadMember.value.id);
+  const fresh = Date.now() - loadAsked < 5000;
+  if (!at || !at.listed || (at.state === 'unloaded' && fresh)) return { id: loadedId.value, state: fresh ? 'queued' : 'unloaded', load: null, kind: c?.kind };
+  return { id: c.id, kind: c.kind, state: at.state, load: at.load, loaded: at.loaded };
+});
+const blocked = computed(() => {
+  if (!plan.value) return true;
+  if (remote.value) return target.value.disk_ok === false || target.value.fits === false;
+  return plan.value.free !== null && !plan.value.fits;
+});
+
+function memberName(p) {
+  return p.self ? 'This computer' : p.name;
+}
 const loadMoving = computed(() => ['queued', 'waiting', 'downloading', 'loading'].includes(entry.value?.state));
 const fraction = computed(() => (job.value?.total ? Math.min(1, job.value.done / job.value.total) : 0));
 
@@ -52,6 +91,7 @@ async function check() {
   planError.value = '';
   if (isPath.value) {
     plan.value = { local: true, missing: 0, total: 0, files: [] };
+    locate();
     return;
   }
   planning.value = true;
@@ -61,6 +101,17 @@ async function check() {
     planError.value = e.message;
   }
   planning.value = false;
+  locate();
+}
+
+// In a cluster: where the model is and where it would go.
+async function locate() {
+  if (!store.cluster) return;
+  try {
+    place.value = await store.api.clusterPlace(props.spec, { id: alias.value.trim() || undefined, options: options.value, total: plan.value?.total || undefined });
+  } catch {
+    place.value = null;
+  }
 }
 
 async function follow(id) {
@@ -80,9 +131,17 @@ async function follow(id) {
 async function download() {
   jobError.value = '';
   try {
-    job.value = await store.api.download(props.spec);
+    if (clustered.value && target.value) {
+      const r = await store.api.clusterDownload(props.spec, { member: target.value.id, total: plan.value?.total || undefined });
+      job.value = r.job;
+      jobMember.value = r.member.self ? null : r.member;
+    } else {
+      job.value = await store.api.download(props.spec);
+      jobMember.value = null;
+    }
     refresh();
-    follow(job.value.id);
+    // (Another member's download is followed in the cluster's list, below.)
+    if (!jobMember.value) follow(job.value.id);
   } catch (e) {
     jobError.value = e.message;
   }
@@ -91,7 +150,7 @@ async function download() {
 async function cancel() {
   if (!job.value) return;
   try {
-    job.value = await store.api.cancelDownload(job.value.id);
+    job.value = jobMember.value ? await store.api.clusterCancelDownload(jobMember.value.id, job.value.id) : await store.api.cancelDownload(job.value.id);
   } catch (e) {
     jobError.value = e.message;
   }
@@ -100,7 +159,10 @@ async function cancel() {
 async function load() {
   loadError.value = '';
   try {
-    const r = await store.api.load(props.spec, { id: alias.value.trim() || undefined, options: options.value });
+    // (The member shown is the one asked for, whether it was picked or proposed.)
+    const r = await loadModel(props.spec, { id: alias.value.trim() || undefined, options: options.value, member: clustered.value && target.value ? target.value.id : undefined, proposed: !member.value });
+    loadAsked = Date.now();
+    loadMember.value = r.member && !r.member.self ? r.member : null;
     loadedId.value = r.id;
     await refresh();
   } catch (e) {
@@ -119,6 +181,20 @@ watch(
   },
 );
 
+// A download on another member: its progress comes with the cluster's list.
+watch(
+  () => store.cluster?.downloads,
+  (list) => {
+    if (!jobMember.value || !job.value) return;
+    const j = (list || []).find((d) => d.member.id === jobMember.value.id && d.id === job.value.id);
+    if (!j) return;
+    const was = job.value.status;
+    job.value = j;
+    if (j.status === 'done' && was !== 'done') check();
+  },
+);
+watch([variant, quant], locate);
+
 onMounted(async () => {
   const rec = variants.value.findIndex((v) => v.recommended);
   variant.value = rec >= 0 ? rec : 0;
@@ -126,9 +202,14 @@ onMounted(async () => {
   dlg.value?.showModal();
   // A download of this model already running (the page was reloaded): follow it.
   const running = (store.status?.downloads || []).find((d) => d.model === props.spec && (d.status === 'planning' || d.status === 'downloading'));
+  const elsewhere = (store.cluster?.downloads || []).find((d) => !d.member.self && d.model === props.spec && (d.status === 'planning' || d.status === 'downloading'));
   if (running) {
     job.value = running;
     follow(running.id);
+  } else if (elsewhere) {
+    job.value = elsewhere;
+    jobMember.value = elsewhere.member;
+    member.value = elsewhere.member.id;
   }
   check();
 });
@@ -153,17 +234,31 @@ onUnmounted(() => watching?.abort());
           <template v-else>
             <p>
               {{ plan.files.length }} file{{ plan.files.length === 1 ? '' : 's' }}, {{ fmtBytes(plan.total) }}.
-              <template v-if="plan.missing === 0">All downloaded.</template>
+              <template v-if="remote">{{ targetHas || job?.status === 'done' ? `All on ${target.name}.` : `To download to ${target.name}.` }}</template>
+              <template v-else-if="plan.missing === 0">All downloaded.</template>
               <template v-else-if="plan.missing < plan.total">{{ fmtBytes(plan.missing) }} still to download.</template>
               <template v-else>{{ fmtBytes(plan.missing) }} to download.</template>
             </p>
-            <p v-if="plan.free !== null && plan.missing > 0" :class="plan.fits ? 'hint' : 'error'">
+            <p v-if="have.length" class="hint" data-testid="have">In the cluster already: {{ have.map((h) => `${h.self ? 'this computer' : h.name} (${fmtBytes(h.bytes)})`).join(', ') }}.</p>
+            <p v-if="plan.free !== null && plan.missing > 0 && !remote" :class="plan.fits ? 'hint' : 'error'">
               {{ fmtBytes(plan.free) }} free on the disk{{ plan.fits ? '.' : ': not enough room. Delete downloaded models in the list below first.' }}
             </p>
             <p v-if="model" class="hint">{{ model.variants.length > 1 ? 'Recommended here' : 'Runs as' }}: {{ model.variants.find((v) => v.recommended)?.label || model.variants[0].label }}, {{ (model.variants.find((v) => v.recommended) || model.variants[0]).memory_gb.toFixed(1) }} GB of memory. Some pipelines fetch a few more parts when they load.</p>
             <p v-if="chosen?.accelerator" class="accel"><strong>Runs on:</strong> {{ chosen.accelerator }}</p>
           </template>
         </template>
+      </li>
+
+      <li v-if="clustered && places.length" class="done">
+        <h3>Where</h3>
+        <label class="block">
+          <span class="sr-only">Member of the cluster</span>
+          <select v-model="member" class="field" data-testid="member" :disabled="downloading || !!entry">
+            <option value="">{{ memberName(places[0]) }} (best)</option>
+            <option v-for="p in places.slice(1)" :key="p.id" :value="p.id">{{ memberName(p) }}</option>
+          </select>
+        </label>
+        <p v-if="target" class="hint">{{ memberName(target) }}: {{ target.why }}.</p>
       </li>
 
       <li v-if="!isPath" :class="{ done: plan && !needsDownload && !downloading }">
@@ -191,12 +286,13 @@ onUnmounted(() => watching?.abort());
             </ul>
           </details>
         </template>
-        <p v-else-if="plan && !needsDownload" class="hint">Already downloaded.</p>
+        <p v-else-if="plan && !needsDownload" class="hint">{{ remote ? `Already on ${target.name}.` : 'Already downloaded.' }}</p>
+        <p v-if="job && jobMember" class="hint">On {{ jobMember.name }}.</p>
         <p v-if="jobError" class="error" role="alert">{{ jobError }}</p>
         <div class="actions">
           <button v-if="downloading" type="button" class="quiet" @click="cancel">Cancel the download</button>
-          <button v-else-if="needsDownload || job?.status === 'cancelled' || job?.status === 'error'" type="button" class="primary" :disabled="!plan || (plan.free !== null && !plan.fits)" @click="download">
-            {{ job?.status === 'cancelled' || job?.status === 'error' ? 'Resume the download' : 'Download' }}
+          <button v-else-if="needsDownload || job?.status === 'cancelled' || job?.status === 'error'" type="button" class="primary" :disabled="blocked" @click="download">
+            {{ job?.status === 'cancelled' || job?.status === 'error' ? 'Resume the download' : remote ? `Download to ${target.name}` : 'Download' }}
           </button>
         </div>
       </li>
@@ -228,10 +324,11 @@ onUnmounted(() => watching?.abort());
           <p class="hint">The options of <code>oxinfer serve --model</code>: <code>kind</code>, <code>system</code>, <code>think</code>, <code>max_tokens</code>, the engine’s (<code>device</code>, <code>mmap</code>, <code>mtp</code>, …) or the loader’s.</p>
         </details>
         <p v-if="entry" :class="['status', entry.state === 'ready' || entry.state === 'busy' ? 'ready' : entry.state === 'error' ? 'error' : '']" role="status">{{ loadLine(entry) }}</p>
+        <p v-if="clustered && entry && store.placed[loadedId]" class="hint" role="status">{{ store.placed[loadedId] }}</p>
         <p v-if="loadError && entry?.state !== 'error'" class="error" role="alert">{{ loadError }}</p>
         <div class="actions">
           <button v-if="!entry || entry.state === 'error' || entry.state === 'unloaded' || entry.state === 'cancelled'" type="button" class="primary" :disabled="downloading || (!plan && !planError)" @click="load">
-            {{ needsDownload ? 'Download and load' : 'Load' }}
+            {{ needsDownload ? 'Download and load' : 'Load' }}{{ remote ? ` on ${target.name}` : '' }}
           </button>
           <button v-if="entry && (entry.state === 'ready' || entry.state === 'busy') && entry.kind" type="button" class="primary" @click="emit('use', entry.kind)">Use it</button>
           <span v-if="loadMoving" class="hint">You can close this: it keeps loading.</span>

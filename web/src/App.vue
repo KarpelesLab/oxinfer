@@ -268,7 +268,8 @@ onMounted(async () => {
 <template>
   <header class="masthead">
     <h1 class="wordmark">oxinfer</h1>
-    <p v-if="native" class="lede">Every model runs on {{ store.status?.platform ? 'this computer' : 'the computer that serves this page' }}. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
+    <p v-if="native && store.cluster" class="lede">Models run on this computer and on the {{ store.cluster.members.length - 1 }} other member{{ store.cluster.members.length === 2 ? '' : 's' }} of its cluster, each where it is loaded. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
+    <p v-else-if="native" class="lede">Every model runs on {{ store.status?.platform ? 'this computer' : 'the computer that serves this page' }}. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
     <p v-else class="lede">Chat with a language model or make images, all in this tab. The weights download once and stay in this browser; nothing you type leaves the page.</p>
     <nav class="nav">
       <div class="modes" role="group" aria-label="Mode">

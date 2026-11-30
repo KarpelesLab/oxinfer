@@ -198,6 +198,32 @@ export class HttpApi {
   clusterPost(what, body) {
     return this.post(`v1/cluster/${what}`, body);
   }
+  /// Every model the cluster has, with where it is and where it would load; the members; the
+  /// downloads that run on any of them (GET /v1/cluster/models).
+  clusterModels() {
+    return this.get('v1/cluster/models');
+  }
+  /// Where a load and a download of `model` would go: the members, best first, with why.
+  /// `total`: the bytes of the download, when known.
+  clusterPlace(model, { id, options, total } = {}) {
+    return this.post('v1/cluster/models/place', { model, id, options, total });
+  }
+  /// Loads on the best member, or on `member` (a node id, a host name, `self`): answers with the
+  /// member taken and why.
+  clusterLoad(model, { id, options, member } = {}) {
+    return this.post('v1/cluster/models/load', { model, id, options, member });
+  }
+  /// Unloads where the model is loaded (or on `member`).
+  clusterUnload(id, { member, cancel } = {}) {
+    return this.post('v1/cluster/models/unload', { id, member, cancel: cancel || undefined });
+  }
+  /// Downloads to the best member, or to `member`: `{ member, why, job }`.
+  clusterDownload(model, { member, total } = {}) {
+    return this.post('v1/cluster/downloads', { model, member, total });
+  }
+  clusterCancelDownload(member, id) {
+    return this.post('v1/cluster/downloads/cancel', { member, id });
+  }
   /// The status page: requests in flight, models, resources, prompt caches.
   activity() {
     return this.get('api/web/activity');

@@ -1,9 +1,10 @@
 <script setup>
 // The model a native view uses, for one kind (chat, image, transcription, speech, embedding): one
 // of the server's models, or a downloaded one loaded here. Setting models up (the catalog,
-// downloads, the cache) is the Models view (`manage`).
+// downloads, the cache) is the Models view (`manage`). In a cluster the list is the cluster's:
+// each model says where it is, and a load goes to the member that suits it.
 import { computed, onMounted, ref, watch } from 'vue';
-import { store, modelsOf, serves, loadLine, refresh, fmtBytes } from '../lib/native.js';
+import { store, modelsOf, serves, modelLine, whereLine, loadModel, unloadModel, refresh, fmtBytes } from '../lib/native.js';
 
 const props = defineProps({
   kind: { type: String, required: true },
@@ -30,8 +31,20 @@ const downloaded = computed(() => {
     if (!e.usable || !serves(e, props.kind)) continue;
     for (const s of e.specs) if (!listed.has(s)) out.push({ spec: s, bytes: e.bytes, name: e.name });
   }
+  // In a cluster: what is only on other members' disks and that a request cannot name (a file's
+  // path there, a member that takes no models on request). Loaded where it is.
+  for (const c of store.cluster?.models || []) {
+    if (c.listed || c.usable || !serves(c, props.kind) || c.disk.some((d) => d.self) || out.some((d) => d.spec === c.source)) continue;
+    out.push({ spec: c.source, bytes: c.size, name: c.id.split('/').pop(), on: c.disk.map((d) => d.name).join(', ') });
+  }
   return out;
 });
+
+// What an entry of the list says after its name: "(loaded)", or in a cluster where it is.
+function note(m) {
+  if (m.cluster) return ` (${whereLine(m.cluster)})`;
+  return m.loaded ? ' (loaded)' : '';
+}
 
 async function loadCache() {
   try {
@@ -58,7 +71,7 @@ async function loadSpec() {
   working.value = true;
   try {
     const options = quant.value ? { quant: quant.value } : {};
-    const r = await store.api.load(pick.value, { options });
+    const r = await loadModel(pick.value, { options });
     emit('update:modelValue', r.id);
     pick.value = '';
     await refresh();
@@ -73,7 +86,7 @@ async function loadCurrent() {
   if (!current.value) return;
   error.value = '';
   try {
-    await store.api.load(current.value.source, { id: current.value.id, options: Object.fromEntries(current.value.options.map((o) => o.split('='))) });
+    await loadModel(current.value.source, { id: current.value.id, options: Object.fromEntries(current.value.options.map((o) => o.split('='))) });
     await refresh();
   } catch (e) {
     error.value = e.message;
@@ -83,7 +96,7 @@ async function loadCurrent() {
 async function unload() {
   error.value = '';
   try {
-    await store.api.unload(props.modelValue);
+    await unloadModel(props.modelValue);
     await refresh();
   } catch (e) {
     error.value = e.message;
@@ -114,7 +127,7 @@ async function loadPreset() {
   error.value = '';
   working.value = true;
   try {
-    const r = await store.api.load(preset.value);
+    const r = await loadModel(preset.value);
     emit('update:modelValue', r.id);
     preset.value = '';
     await refresh();
@@ -137,12 +150,13 @@ onMounted(() => {
       <label class="block">
         <span class="sr-only">{{ title }}</span>
         <select class="field" :value="modelValue" @change="emit('update:modelValue', $event.target.value)">
-          <option v-for="m in models" :key="m.id" :value="m.id">{{ m.id }}{{ m.loaded ? ' (loaded)' : '' }}</option>
+          <option v-for="m in models" :key="m.id" :value="m.id">{{ m.id }}{{ note(m) }}</option>
         </select>
       </label>
       <p v-if="current" :class="['status', current.state === 'ready' || current.state === 'busy' ? 'ready' : current.state === 'error' ? 'error' : '']" role="status">
-        {{ loadLine(current) }}<template v-if="current.loaded && current.memory">, {{ fmtBytes(current.memory) }} of memory</template>.
+        {{ modelLine(current) }}<template v-if="current.loaded && current.memory">, {{ fmtBytes(current.memory) }} of memory</template>.
       </p>
+      <p v-if="store.cluster && store.placed[current?.id]" class="hint" role="status">{{ store.placed[current.id] }}</p>
       <div v-if="moving && current.load?.total" class="bar" aria-hidden="true"><div class="fill" :style="{ width: `${(fraction * 100).toFixed(1)}%` }"></div></div>
       <div class="actions">
         <button v-if="current && !current.loaded && !moving" type="button" class="quiet" @click="loadCurrent">Load now</button>
@@ -155,7 +169,7 @@ onMounted(() => {
       <label class="block">Load a downloaded model
         <select v-model="pick" class="field">
           <option value="">Choose…</option>
-          <option v-for="d in downloaded" :key="d.spec" :value="d.spec">{{ d.spec.length > 60 ? d.name : d.spec }} ({{ fmtBytes(d.bytes) }})</option>
+          <option v-for="d in downloaded" :key="d.spec" :value="d.spec">{{ d.spec.length > 60 ? d.name : d.spec }} ({{ fmtBytes(d.bytes) }}{{ d.on ? `, on ${d.on}` : '' }})</option>
         </select>
       </label>
       <div v-if="pick && kind === 'chat' && !pick.includes(':') && !/gguf$/i.test(pick)" class="inline">

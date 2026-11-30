@@ -11,7 +11,14 @@ export const store = reactive({
   needKey: false,
   // Model chosen per kind (chat, embedding, image, transcription, speech), by id.
   chosen: {},
+  // In a cluster with other members: its models, members and downloads (GET /v1/cluster/models).
+  // Null otherwise, and every view is then about this computer alone.
+  cluster: null,
+  // Where the last load by hand of a model went, by id: one line.
+  placed: {},
 });
+
+const MOVING = ['queued', 'waiting', 'downloading', 'loading'];
 
 let timer = null;
 let fast = false;
@@ -31,8 +38,21 @@ export async function refresh() {
     if (e instanceof ApiError && e.status === 401) store.needKey = true;
     else store.error = `The oxinfer server does not answer (${e.message}).`;
   }
+  if (store.status?.cluster > 0) {
+    try {
+      store.cluster = await store.api.clusterModels();
+    } catch {
+      /* the last list stays */
+    }
+  } else {
+    store.cluster = null;
+  }
   // Faster while something moves.
-  const moving = store.status?.models?.some((m) => ['queued', 'waiting', 'downloading', 'loading'].includes(m.state)) || store.status?.downloads?.some((d) => ['planning', 'downloading'].includes(d.status));
+  const moving =
+    store.status?.models?.some((m) => MOVING.includes(m.state)) ||
+    store.status?.downloads?.some((d) => ['planning', 'downloading'].includes(d.status)) ||
+    store.cluster?.models?.some((m) => m.loading.length) ||
+    store.cluster?.downloads?.some((d) => ['planning', 'downloading'].includes(d.status));
   if (moving !== fast) {
     fast = moving;
     startPolling();
@@ -54,9 +74,118 @@ export function serves(m, want) {
   return kind === want;
 }
 
-/// The models of the backend that serve `kind` (see `serves`).
+/// The models of the backend that serve `kind` (see `serves`). In a cluster: also the models
+/// of the other members that a request can name (listed there, or in a cache), each with the
+/// cluster's entry for it (`cluster`), those of other members marked `remote`.
 export function modelsOf(kind) {
-  return (store.status?.models || []).filter((m) => serves(m, kind));
+  return allModels().filter((m) => serves(m, kind));
+}
+
+/// This server's models and, in a cluster, the other members' (see `modelsOf`).
+export function allModels() {
+  const local = store.status?.models || [];
+  if (!store.cluster) return local;
+  const out = local.map((m) => ({ ...m, cluster: clusterModel(m.id) }));
+  for (const c of store.cluster.models) {
+    if (c.usable && !local.some((m) => m.id === c.id)) out.push(remoteEntry(c));
+  }
+  return out;
+}
+
+/// The cluster's entry of model `id` (null without a cluster).
+export function clusterModel(id) {
+  return store.cluster?.models.find((m) => m.id === id) || null;
+}
+
+// A model of another member, in the shape of this server's own.
+function remoteEntry(c) {
+  const at = c.members.find((m) => m.loaded) || c.members.find((m) => MOVING.includes(m.state)) || c.members.find((m) => m.state === 'error');
+  return {
+    id: c.id,
+    source: c.source,
+    options: c.options,
+    kind: c.kind,
+    audio_out: c.audio_out,
+    loaded: c.loaded.length > 0,
+    busy: false,
+    memory: at?.memory || 0,
+    state: c.loaded.length ? 'ready' : at ? at.state : 'unloaded',
+    load: at?.load || null,
+    remote: true,
+    cluster: c,
+  };
+}
+
+function names(list) {
+  return list.map((m) => (m.self ? 'this computer' : m.name)).join(' and ');
+}
+
+/// Where a model of the cluster is, in a few words (`c`: its entry in the cluster's list).
+export function whereLine(c) {
+  switch (c.state) {
+    case 'split':
+      return `split between ${c.split.front.name} and ${c.split.worker.name}`;
+    case 'loaded_here':
+      return c.loaded.length > 1 ? `loaded here and on ${names(c.loaded.filter((m) => !m.self))}` : 'loaded here';
+    case 'loaded':
+      return `loaded on ${names(c.loaded)}`;
+    case 'loading':
+      return `loading on ${names(c.loading)}`;
+    case 'disk_here':
+    case 'disk': {
+      const split = c.place?.how === 'split' ? ', would be split' : '';
+      if (c.state === 'disk_here') return `on this disk${split}`;
+      return `${c.disk.length > 1 ? `on the disks of ${names(c.disk)}` : `on ${c.disk[0].name}'s disk`}${split}`;
+    }
+    default:
+      return 'not downloaded';
+  }
+}
+
+/// Where a load would go, as the end of a sentence: "here", "on NAME".
+export function placeText(p) {
+  if (!p) return '';
+  const where = p.self ? 'here' : `on ${p.name}`;
+  return p.how === 'split' && p.with ? `${where}, split with ${p.with.self ? 'this computer' : p.with.name}` : where;
+}
+
+/// What a model's state reads as: `loadLine`, and in a cluster where the model is.
+export function modelLine(m) {
+  const c = m.cluster;
+  if (!c || (!m.remote && m.state !== 'unloaded')) return loadLine(m);
+  const failed = c.members.find((x) => x.state === 'error');
+  switch (c.state) {
+    case 'split':
+      return `Loaded, ${whereLine(c)}`;
+    case 'loaded':
+    case 'loaded_here':
+      return `Loaded on ${names(c.loaded)}`;
+    case 'loading': {
+      const at = c.members.find((x) => MOVING.includes(x.state));
+      return `${loadLine({ state: at.state, load: at.load })} (on ${at.self ? 'this computer' : at.name})`;
+    }
+    default:
+      if (failed) return `Could not load on ${failed.self ? 'this computer' : failed.name}: ${failed.load?.error || 'unknown error'}`;
+      return `Not loaded: ${whereLine(c)}${c.place ? ` (loads ${placeText(c.place)} on first use)` : ''}`;
+  }
+}
+
+/// Loads a model: on this server, or in a cluster on the member that suits it best (or
+/// `member`; `proposed`: that member was the page's proposal, not the user's pick). The answer
+/// says where (`member`, `why`), kept in `store.placed`.
+export async function loadModel(model, { id, options, member, proposed } = {}) {
+  if (!store.cluster) return store.api.load(model, { id, options });
+  const r = await store.api.clusterLoad(model, { id, options, member });
+  const why = proposed ? r.why.replace(/^asked for; /, '') : r.why;
+  store.placed[r.id] = `${r.member.self ? 'On this computer' : `On ${r.member.name}`}: ${why}.`;
+  return r;
+}
+
+/// Unloads a model: on this server, or in a cluster wherever it is loaded.
+export async function unloadModel(id) {
+  if (!store.cluster) return store.api.unload(id);
+  delete store.placed[id];
+  return store.api.clusterUnload(id);
 }
 
 export function fmtBytes(n) {
