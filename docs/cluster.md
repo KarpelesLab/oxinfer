@@ -167,6 +167,16 @@ from. Every two seconds each member exchanges with each other member its own sta
 list of members and addresses it knows: a node that joined through one member learns of the
 others from it, and they of it.
 
+An address a member was only seen to connect from is tried by the member that saw it, and is
+told to nobody before a handshake to it completed: from then on that member passes it on with
+the others, and the member it belongs to lists it itself once another member names it among
+its addresses (with its cluster port). So a member behind a NAT is not given out at the NAT's
+public address, where nothing answers without a port forward, and the other members do not
+keep trying it; the member that saw it still does, which is how it finds the member
+[undialable](#a-member-nobody-can-dial-reverse-links), and how a port forward added later is
+found. A member that runs a release before this one passes on every address it knows, as
+before, and what a member already holds stays in its list until it restarts.
+
 Each address is tried, every 30 s (a failed one sooner at first), and what works is measured:
 
 - the **round trip** of a small request over the link (the least of three);
@@ -680,6 +690,14 @@ checkpoints on the CPU, intervals shortened):
   the address is in its state file; an address nothing answers at, a server with another
   secret and its own address are errors that change nothing; a user key and another member
   are refused. The `oxinfer cluster connect` command itself and the GUI's field were not run;
+- an address a member was only seen to connect from (`an_address_only_seen_is_not_passed_on`:
+  a holder of the secret that connects and names a port nothing listens on) is tried by the
+  member that saw it, which shows the member unreachable and asks it for reverse links, and is
+  in nothing that member tells a third one, which never hears of it; marked as a completed
+  handshake marks it, it is passed on; a node that listens on every address lists one it was
+  seen at only when a member names it with the node's cluster port. Not checked: a real NAT,
+  and the handshake that clears the mark on an address the member does not list itself (on
+  loopback a member always lists the address it is seen at);
 - a model only another member lists is run there (complete and streamed replies); a model two
   members list goes to the one whose memory it fits in; the load's counters reach the others;
 - members of two versions work together and the newer one takes the load; the older one says

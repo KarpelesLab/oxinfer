@@ -1231,6 +1231,106 @@ fn a_reverse_link_is_its_certificates() {
     imposter.join().unwrap();
 }
 
+/// An address a member was only seen to connect from (behind a NAT: the NAT's, where nothing
+/// answers) is tried by the member that saw it and told to nobody; the member is still found
+/// undialable there, and asked for reverse links. Once a handshake to such an address
+/// completed it is passed on like any other. And a node lists an address it was seen at only
+/// when a member lists it as reached.
+#[test]
+fn an_address_only_seen_is_not_passed_on() {
+    use super::ident::Identity;
+    use super::link::Link;
+    use std::sync::atomic::AtomicBool;
+    let b = node("b", "");
+    let c = node("c", "");
+    c.join(&b);
+    wait_for("b and c see each other", || up(&b, &c) && up(&c, &b));
+    // x holds the secret, connects to b again and again, and says it listens on a port where
+    // nothing does: what b sees of a member behind a NAT without a port forward. It lists no
+    // address of its own (it never polls).
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let secret = super::Secret::parse(&b.secret()).unwrap();
+    let x = Arc::new(Identity::derive(&secret, &[0x3d; 32]).unwrap());
+    let port: SocketAddr = b.cluster()["cluster"]["listen"].as_str().unwrap().parse().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (x2, stop2) = (x.clone(), stop.clone());
+    let nat = std::thread::spawn(move || {
+        while !stop2.load(Ordering::Relaxed) {
+            if let Ok(mut link) = Link::connect(&x2, &port, Duration::from_secs(5)) {
+                let hello = json!({
+                    "protocol": super::PROTOCOL,
+                    "protocol_min": super::PROTOCOL_MIN,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "port": dead.port(),
+                    "kind": "http",
+                });
+                let _ = super::write_json_line(&mut link, &hello);
+                let _ = super::read_json_line(&mut link);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let seen = dead.to_string();
+    // b keeps the address, tried it, and nothing answered: x is alive and out of reach, and is
+    // asked for reverse links.
+    wait_for("b tried the address x was seen at", || {
+        b.sees(&x.node_id).is_some_and(|m| {
+            m["state"] == "unreachable"
+                && m["links"]
+                    .as_array()
+                    .is_some_and(|l| l.iter().any(|l| l["addr"] == seen && l["ok"] == false))
+        })
+    });
+    assert!(super::lock(&b.api.cluster.st).members[&x.node_id].addrs[&seen].observed);
+    assert_eq!(b.api.cluster.wants_reverse(&x.node_id), super::REVERSE_POOL);
+    // It is not in what b tells the others, and c does not hear of it (over many polls).
+    let told = |n: &Node| n.api.cluster.gossip_body()["members"].to_string();
+    assert!(told(&b).contains(&c.id()), "{}", told(&b));
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(1) {
+        assert!(!told(&b).contains(&x.node_id) && !told(&b).contains(&seen), "{}", told(&b));
+        assert!(c.sees(&x.node_id).is_none());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // c's address at b was seen the same way, then listed by c and reached by b: passed on.
+    assert!(super::lock(&b.api.cluster.st).members[&c.id()].addrs.values().all(|a| !a.observed));
+    // As after a handshake to it: the address is one of x's like any other, and c is told.
+    super::lock(&b.api.cluster.st)
+        .members
+        .get_mut(&x.node_id)
+        .unwrap()
+        .addrs
+        .get_mut(&seen)
+        .unwrap()
+        .observed = false;
+    assert!(told(&b).contains(&seen));
+    wait_for("c is told of x at that address", || {
+        c.sees(&x.node_id)
+            .is_some_and(|m| m["links"].as_array().is_some_and(|l| l.iter().any(|l| l["addr"] == seen)))
+    });
+    stop.store(true, Ordering::Relaxed);
+    nat.join().unwrap();
+
+    // A node whose cluster port listens on every address lists those it was seen at only once
+    // a member lists one as this node's (with its cluster port).
+    let d = node_in(state_dir("d"), "", |o| o.cluster.listen = Some("0.0.0.0:0".into()));
+    let dc = &d.api.cluster;
+    let port = super::lock(&dc.st).listening.as_ref().unwrap().addr.port();
+    let (nat_ip, other_ip): (std::net::IpAddr, std::net::IpAddr) = ("198.51.100.7".parse().unwrap(), "198.51.100.8".parse().unwrap());
+    super::lock(&dc.st).observed.push(nat_ip);
+    let mine = || dc.gossip_body()["from"]["addrs"].to_string();
+    assert!(!mine().contains("198.51.100."), "{}", mine());
+    // (Another port, or an address it was not seen at, is not taken.)
+    dc.reached(&[format!("{nat_ip}:{}", port.wrapping_add(1)), format!("{other_ip}:{port}")]);
+    assert!(!mine().contains("198.51.100."), "{}", mine());
+    dc.reached(&[format!("{nat_ip}:{port}")]);
+    assert!(
+        mine().contains(&format!("{nat_ip}:{port}")) && !mine().contains("198.51.100.8"),
+        "{}",
+        mine()
+    );
+}
+
 /// A member of the cluster protocol before reverse links (as oxinfer 0.0.25) is neither asked
 /// for one nor opens any: out of reach, it is shown alive but unreachable, with the reason, and
 /// is not dropped; reachable, it works as before. A member that cannot be dialed gets no

@@ -200,6 +200,11 @@ struct Addr {
     /// when nobody answers there for a while. The member, if it is one still, knows this node's
     /// address and comes back by itself.
     remembered: Option<Instant>,
+    /// Known only as where the member's connections come from (with the cluster port it says
+    /// it listens on): the member does not list it, no other member passed it on, and no
+    /// handshake to it has completed. Tried like any address, but not told to the others:
+    /// for a member behind a NAT it is the NAT's address, where nothing answers.
+    observed: bool,
 }
 
 impl Addr {
@@ -349,8 +354,11 @@ struct Inner {
     seeds: BTreeMap<String, Addr>,
     /// Members that left, until when they are remembered as gone.
     tombs: HashMap<String, Instant>,
-    /// This node's addresses as other members saw them.
+    /// The addresses other members saw this node's connections come from.
     observed: Vec<IpAddr>,
+    /// Those of them a member lists as this node's (it completed a handshake there, or was
+    /// told of it): the ones this node lists itself.
+    reached: Vec<IpAddr>,
     ticking: bool,
     /// The state directory was read (it is not, for a server that takes no part).
     state_read: bool,
@@ -559,6 +567,7 @@ impl Cluster {
                 seeds: BTreeMap::new(),
                 tombs: HashMap::new(),
                 observed: Vec::new(),
+                reached: Vec::new(),
                 ticking: false,
                 state_read: read,
                 accepted: HashMap::new(),
@@ -876,7 +885,7 @@ impl Cluster {
             for ip in net::local_addrs() {
                 add(SocketAddr::new(ip, port).to_string());
             }
-            for ip in &st.observed {
+            for ip in &st.reached {
                 add(SocketAddr::new(*ip, port).to_string());
             }
         } else {
@@ -1015,12 +1024,13 @@ impl Cluster {
                     // An address that had failed answers again: in use from now, and measured
                     // again at the next tick.
                     let mut st = lock(&self.st);
-                    if let Some(s) = st.members.get_mut(id).and_then(|m| m.addrs.get_mut(&a))
-                        && s.ok == Some(false)
-                    {
-                        s.tried = None;
-                        if s.rtt_us.is_some() {
-                            (s.ok, s.error, s.fails) = (Some(true), None, 0);
+                    if let Some(s) = st.members.get_mut(id).and_then(|m| m.addrs.get_mut(&a)) {
+                        s.observed = false;
+                        if s.ok == Some(false) {
+                            s.tried = None;
+                            if s.rtt_us.is_some() {
+                                (s.ok, s.error, s.fails) = (Some(true), None, 0);
+                            }
                         }
                     }
                     return Ok(x);
@@ -1274,8 +1284,15 @@ impl Cluster {
     }
 
     /// Notes addresses of member `id`, learned in the cluster of `epoch` (ignored: this node, a
-    /// member that left, what was learned before this node changed cluster).
+    /// member that left, what was learned before this node changed cluster): addresses the
+    /// member lists, another member passed on, or a handshake completed to.
     fn learn(self: &Arc<Self>, id: &str, addrs: &[String], epoch: u64) {
+        self.learn_as(id, addrs, epoch, false)
+    }
+
+    /// [`Cluster::learn`]; `observed`: the addresses are only where a connection of the member
+    /// came from ([`Addr::observed`]).
+    fn learn_as(self: &Arc<Self>, id: &str, addrs: &[String], epoch: u64, observed: bool) {
         let Some(api) = self.api() else { return };
         if id.len() != 32 {
             return;
@@ -1288,8 +1305,17 @@ impl Cluster {
         let m = self.member(&mut st, &api, id);
         let mut new = !known;
         for a in addrs {
-            if m.addrs.len() < MAX_ADDRS && !m.addrs.contains_key(a) && a.to_socket_addrs().is_ok() {
-                m.addrs.insert(a.clone(), Addr::default());
+            if let Some(s) = m.addrs.get_mut(a) {
+                // (Listed, passed on or reached now: an address like the others.)
+                s.observed &= observed;
+            } else if m.addrs.len() < MAX_ADDRS && a.to_socket_addrs().is_ok() {
+                m.addrs.insert(
+                    a.clone(),
+                    Addr {
+                        observed,
+                        ..Addr::default()
+                    },
+                );
                 new = true;
             }
         }
@@ -1365,7 +1391,7 @@ impl Cluster {
             let _ = write_json_line(&mut link, &json!({"ok": false, "incompatible": true, "error": msg}));
             // (Shown on this side too.)
             if let (Some(a), Some(p)) = (from, hello.get("port").and_then(Value::as_u64)) {
-                self.learn(&link.peer, &[SocketAddr::new(a.ip(), p as u16).to_string()], epoch);
+                self.learn_as(&link.peer, &[SocketAddr::new(a.ip(), p as u16).to_string()], epoch, true);
             }
             if let Some(m) = lock(&self.st).members.get_mut(&link.peer) {
                 m.contact = Instant::now();
@@ -1375,8 +1401,9 @@ impl Cluster {
         };
         self.set_incompatible(&link.peer, None);
         // Whoever completes the handshake holds the secret: a member, at the address it came
-        // from (with the cluster port it says it listens on). Not one that said it leaves a
-        // moment ago: that farewell stands (it is not learned below), an older one does not.
+        // from (with the cluster port it says it listens on; an address to try, not one to
+        // tell the others before it answered: [`Addr::observed`]). Not one that said it leaves
+        // a moment ago: that farewell stands (it is not learned below), an older one does not.
         {
             let mut st = lock(&self.st);
             let firm = Instant::now() + (TOMB - TOMB_FIRM);
@@ -1385,7 +1412,7 @@ impl Cluster {
             }
         }
         if let (Some(a), Some(p)) = (from, hello.get("port").and_then(Value::as_u64)) {
-            self.learn(&link.peer, &[SocketAddr::new(a.ip(), p as u16).to_string()], epoch);
+            self.learn_as(&link.peer, &[SocketAddr::new(a.ip(), p as u16).to_string()], epoch, true);
         }
         if let Some(m) = lock(&self.st).members.get_mut(&link.peer) {
             m.contact = Instant::now();
@@ -1685,8 +1712,8 @@ impl Cluster {
             answer.get("link_mbps").and_then(Value::as_u64),
         );
         m.iface = iface.map(|i| i.name);
-        // What the member saw this node as: one of its addresses, as far as the member is
-        // concerned.
+        // What the member saw this node as: an address of this node's if a member reaches it
+        // there ([`Cluster::reached`]).
         if let Some(ip) = answer.get("seen").and_then(Value::as_str).and_then(|s| s.parse::<IpAddr>().ok()) {
             let mut st = lock(&self.st);
             if !ip.is_loopback() && !st.observed.contains(&ip) && st.observed.len() < MAX_ADDRS {
@@ -1748,6 +1775,8 @@ impl Cluster {
         }
         .unwrap_or_default();
         (m.bps, m.benched, m.remembered) = (prev.bps, prev.benched, prev.remembered);
+        // (A handshake completed there: an address of the member's like the others.)
+        m.observed = prev.observed && found.is_none();
         if let (Some(true), Some(rtt), Some(peer_id)) = (m.ok, m.rtt_us, &found)
             && prev.benched.is_none_or(|t| t.elapsed() >= self.timing.bench)
         {
@@ -1818,10 +1847,12 @@ impl Cluster {
                 "addrs": self.my_addrs(&st),
                 "version": self.version,
             },
-            "members": st.members.iter().filter(|(_, m)| !m.peer.is_gone()).map(|(id, m)| json!({
-                "id": id,
-                "addrs": m.addrs.keys().collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
+            // Not the addresses only seen as the source of a member's connections, nor a
+            // member that has no other: where nothing may answer (a NAT's address).
+            "members": st.members.iter().filter(|(_, m)| !m.peer.is_gone()).filter_map(|(id, m)| {
+                let addrs: Vec<&String> = m.addrs.iter().filter(|(_, s)| !s.observed).map(|(a, _)| a).collect();
+                (!addrs.is_empty()).then(|| json!({"id": id, "addrs": addrs}))
+            }).collect::<Vec<_>>(),
             "left": st.tombs.keys().collect::<Vec<_>>(),
         })
     }
@@ -1846,12 +1877,12 @@ impl Cluster {
         };
         // Only a member of the cluster this node is in now is listened to: an exchange that was
         // under way when this node left its cluster would bring that cluster's members back.
-        let epoch = {
+        let (epoch, me) = {
             let st = lock(&self.st);
             if !st.members.get(from).is_some_and(|m| !m.peer.is_gone()) {
                 return;
             }
-            st.epoch
+            (st.epoch, st.ident.node_id.clone())
         };
         if let Some(f) = v.get("from") {
             self.learn(from, &strs(f.get("addrs")), epoch);
@@ -1887,8 +1918,25 @@ impl Cluster {
             }
         }
         for m in v.get("members").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(id) = m.get("id").and_then(Value::as_str) {
-                self.learn(id, &strs(m.get("addrs")), epoch);
+            match m.get("id").and_then(Value::as_str) {
+                Some(id) if id == me => self.reached(&strs(m.get("addrs"))),
+                Some(id) => self.learn(id, &strs(m.get("addrs")), epoch),
+                None => {}
+            }
+        }
+    }
+
+    /// Takes in what a member lists as this node's addresses: one this node was seen at
+    /// ([`Inner::observed`]), with its cluster port, is from now on one it lists itself. (A
+    /// member lists an address it only saw connections from once a handshake to it completed.)
+    fn reached(&self, addrs: &[String]) {
+        let mut st = lock(&self.st);
+        let Some(port) = st.listening.as_ref().map(|l| l.addr.port()) else {
+            return;
+        };
+        for a in addrs.iter().filter_map(|a| a.parse::<SocketAddr>().ok()) {
+            if a.port() == port && st.observed.contains(&a.ip()) && !st.reached.contains(&a.ip()) {
+                st.reached.push(a.ip());
             }
         }
     }
