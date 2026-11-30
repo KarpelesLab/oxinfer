@@ -38,12 +38,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The two glibc builds run on the oldest Ubuntu image: a binary needs the glibc it was
+          # linked against or a newer one (built on ubuntu-latest, v0.0.25 asked for 2.43 and
+          # did not start on Ubuntu 24.04's 2.39).
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             archive: tar.gz
             asset_suffix: linux-x86_64
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             archive: tar.gz
             asset_suffix: linux-aarch64
             apt_packages: gcc-aarch64-linux-gnu
