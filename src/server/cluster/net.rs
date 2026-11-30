@@ -16,7 +16,7 @@ pub(crate) struct Iface {
 }
 
 /// One line of the kernel's IPv4 routing table: a directly connected network.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "fullrust"))]
 fn connected_routes() -> Vec<(String, u32, u32)> {
     let Ok(text) = std::fs::read_to_string("/proc/net/route") else {
         return Vec::new();
@@ -45,7 +45,7 @@ fn connected_routes() -> Vec<(String, u32, u32)> {
 
 /// This machine's IPv4 addresses, loopback left out (Linux: the kernel's local table).
 pub(crate) fn local_addrs() -> Vec<IpAddr> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     {
         let Ok(text) = std::fs::read_to_string("/proc/net/fib_trie") else {
             return Vec::new();
@@ -72,13 +72,13 @@ pub(crate) fn local_addrs() -> Vec<IpAddr> {
         }
         out
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "fullrust")))]
     Vec::new()
 }
 
 /// The interface that holds local address `local` (Linux; None elsewhere or when not found).
 pub(crate) fn iface_of(local: IpAddr) -> Option<Iface> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     {
         let IpAddr::V4(v4) = local else { return None };
         let a = u32::from(v4);
@@ -96,7 +96,7 @@ pub(crate) fn iface_of(local: IpAddr) -> Option<Iface> {
             .map(|s| s as u64);
         Some(Iface { name, mtu, speed_mbps })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "fullrust")))]
     {
         let _ = local;
         None

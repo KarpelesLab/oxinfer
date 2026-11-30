@@ -559,7 +559,7 @@ fn rusage() -> Option<(f64, u64)> {
 /// `(resident bytes, physical footprint)` of this process (the footprint on Apple systems only:
 /// what Activity Monitor shows, mapped weights in the page cache excluded).
 fn resident() -> (Option<u64>, Option<u64>) {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fullrust"))]
     {
         let kb = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
             s.lines()
@@ -582,7 +582,13 @@ fn resident() -> (Option<u64>, Option<u64>) {
         }
         (Some(buf[8]), Some(buf[9]))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "fullrust"
+    )))]
     {
         (None, None)
     }
@@ -642,7 +648,7 @@ fn pressure_json() -> Value {
             "free_percent": free,
         })
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fullrust"))]
     {
         // Pressure stall information: the share of time some task waited for memory.
         match std::fs::read_to_string("/proc/pressure/memory") {
@@ -657,7 +663,13 @@ fn pressure_json() -> Value {
             Err(_) => Value::Null,
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "fullrust"
+    )))]
     {
         Value::Null
     }

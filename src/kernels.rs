@@ -1639,7 +1639,7 @@ pub mod simd {
 
 /// The kernels a language model's prompt takes on this CPU, for `--devices` (aarch64 Linux,
 /// where the choice follows the CPU's features).
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "fullrust")))]
 pub fn kernels_summary() -> String {
     let int8 = if i8gemm::mmla() {
         "int8 GEMM on SMMLA (i8mm), column-blocked"
@@ -1676,7 +1676,7 @@ pub(crate) fn attn_neon() -> bool {
     *V.get_or_init(|| match std::env::var("OXINFER_ATTN_NEON").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => cfg!(target_os = "linux"),
+        _ => cfg!(any(target_os = "linux", target_os = "fullrust")),
     })
 }
 
