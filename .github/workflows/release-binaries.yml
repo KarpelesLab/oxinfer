@@ -1,8 +1,8 @@
 name: Release binaries
 
 # Attaches the `oxinfer` command-line binary to a GitHub Release, for:
-#   - Linux x86-64 as a static, libc-free executable built with the fullrust toolchain
-#     (https://github.com/KarpelesLab/fullrust): it needs nothing but a Linux kernel;
+#   - Linux x86-64 and aarch64 as static, libc-free executables built with the fullrust toolchain
+#     (https://github.com/KarpelesLab/fullrust): they need nothing but a Linux kernel;
 #   - Linux x86-64 / aarch64 (glibc), Windows x86-64 / aarch64, and macOS (universal).
 #
 # release-plz creates the release and then dispatches this workflow with the tag (see
@@ -138,8 +138,16 @@ jobs:
           retention-days: 7
 
   build-fullrust:
-    name: build linux-x86_64-static (fullrust)
+    name: build ${{ matrix.asset_suffix }} (fullrust)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-fullrust
+            asset_suffix: linux-x86_64-static
+          - target: aarch64-unknown-linux-fullrust
+            asset_suffix: linux-aarch64-static
     steps:
       - uses: actions/checkout@v7
         with:
@@ -154,7 +162,7 @@ jobs:
             exit 1
           fi
 
-      # A static x86_64-unknown-linux-fullrust executable: no libc, no interpreter, nothing to
+      # A static <arch>-unknown-linux-fullrust executable: no libc, no interpreter, nothing to
       # install. The `gpu` feature is in: dlsym boots the system's own ld.so through dldota on
       # first use and loads libcuda / libvulkan from there, so the GPU is used where a driver is
       # installed, and the binary runs on the CPU where none is.
@@ -163,28 +171,41 @@ jobs:
         uses: KarpelesLab/fullrust@master
         with:
           image: ghcr.io/karpeleslab/fullrust:1.100
+          target: ${{ matrix.target }}
           args: >-
             --release --bin oxinfer --no-default-features --features media,hf,gpu,server,update
             --config profile.release.debug=false --config profile.release.strip=true
 
+      # Run it once. Through cargo in the image, whose runner for aarch64 is the qemu-user it
+      # bundles; the build above is reused.
+      - name: Run the binary (--devices)
+        uses: KarpelesLab/fullrust@master
+        with:
+          image: ghcr.io/karpeleslab/fullrust:1.100
+          target: ${{ matrix.target }}
+          command: run
+          args: >-
+            --release --bin oxinfer --no-default-features --features media,hf,gpu,server,update
+            --config profile.release.debug=false --config profile.release.strip=true
+            -- --devices
+
       - name: Stage archive contents
         run: |
           mkdir staging
-          bin=target/x86_64-unknown-linux-fullrust/release/oxinfer
+          bin=target/${{ matrix.target }}/release/oxinfer
           file "$bin"
           # Nothing dynamic: no interpreter, no needed libraries.
           if readelf -l "$bin" | grep -q INTERP || readelf -d "$bin" | grep -q NEEDED; then
             echo "::error::the fullrust binary is not static"
             exit 1
           fi
-          "$bin" --devices
           cp "$bin" staging/
           cp README.md LICENSE staging/
 
       - name: Pack archive
         id: pack
         run: |
-          asset="oxinfer-${VERSION}-linux-x86_64-static.tar.gz"
+          asset="oxinfer-${VERSION}-${{ matrix.asset_suffix }}.tar.gz"
           tar -C staging -czf "${asset}" .
           echo "asset=${asset}" >> "$GITHUB_OUTPUT"
 
