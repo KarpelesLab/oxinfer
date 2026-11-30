@@ -95,11 +95,11 @@ fn unix(t: SystemTime) -> u64 {
 const RUNNING: [&str; 3] = ["checking", "downloading", "restarting"];
 
 /// What keeps the server from restarting now: a download, a model load, a request.
-fn busy(api: &Api, w: &WebState) -> Option<String> {
-    if lock(&w.jobs).iter().any(|j| j.running()) {
+fn busy(api: &Api, _w: &WebState) -> Option<String> {
+    if lock(&api.work.jobs).iter().any(|j| j.running()) {
         return Some("a download is running".into());
     }
-    let loading = lock(&w.loads).iter().find_map(|l| {
+    let loading = lock(&api.work.loads).iter().find_map(|l| {
         matches!(
             lock(&l.st)["state"].as_str(),
             Some("queued" | "waiting" | "downloading" | "loading")
@@ -429,8 +429,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&r.body).contains("cannot_update"));
         assert!(allow_self_update(&api, None));
         assert!(!allow_self_update(&api, None), "once");
-        let w = api.web.as_ref().unwrap();
-        w.loads.lock().unwrap().push(Arc::new(super::super::LoadJob {
+        api.work.loads.lock().unwrap().push(Arc::new(super::super::LoadJob {
             id: "m".into(),
             cancel: Default::default(),
             started: Instant::now(),
@@ -441,7 +440,7 @@ mod tests {
         let v: Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(v["error"]["code"], "busy", "{v}");
         assert!(v["error"]["message"].as_str().unwrap().contains("m is loading"), "{v}");
-        assert!(lock(&w.updates.job).is_none(), "no job started");
+        assert!(lock(&api.web.as_ref().unwrap().updates.job).is_none(), "no job started");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

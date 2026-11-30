@@ -527,3 +527,349 @@ fn a_link_for_an_engine_of_the_process() {
     // The member held the last layers for it, and lets go of them once the engine is gone.
     wait_for("the last layers are unloaded", || b.api.cluster.auto.tail_bytes() == 0);
 }
+
+fn post(addr: SocketAddr, path: &str, body: Value) -> (u16, Value) {
+    let (status, out) = request(addr, "POST", path, &body.to_string());
+    (status, json_of(&out))
+}
+
+/// `GET /v1/cluster/models` of a member, and one model of it.
+fn catalogue(n: &Node) -> Value {
+    let (status, body) = request(n.addr(), "GET", "/v1/cluster/models", "");
+    assert_eq!(status, 200, "{body}");
+    json_of(&body)
+}
+
+fn model_of(cat: &Value, id: &str) -> Option<Value> {
+    cat["models"].as_array()?.iter().find(|m| m["id"] == id).cloned()
+}
+
+fn loaded(n: &Node, id: &str) -> bool {
+    n.api.models().iter().any(|x| x.0 == id && x.2)
+}
+
+/// Waits for a load by hand of `id` on `n` to end, which must be with the model loaded.
+fn wait_loaded(n: &Node, id: &str) {
+    wait_for(&format!("{id} is loaded"), || {
+        let me = n.cluster();
+        let entry = me["models"].as_array().unwrap().iter().find(|m| m["id"] == id);
+        assert!(entry.is_none_or(|m| m["state"] != "error"), "{entry:?}");
+        loaded(n, id)
+    });
+}
+
+/// From a member that has none of them: the cluster's models with where they are; a model that
+/// is only in another member's cache is used through it; a load by hand goes to the member
+/// that suits it, or to the member named, and says which; an unload acts where the model is;
+/// the files a member has are not downloaded again; and nobody but the operator and the
+/// members may ask.
+#[test]
+fn the_models_of_the_cluster_from_any_member() {
+    let base = state_dir("models");
+    let (ca, cb) = (base.join("cache-a"), base.join("cache-b"));
+    std::fs::create_dir_all(&ca).unwrap();
+    // In b's cache: a small chat model, and a repo whose weights are not real (its load fails,
+    // on the member it was sent to).
+    crate::inkling::tiny::write_tiny(&cb.join("org--small"), 5).unwrap();
+    let fake = cb.join("org--fake");
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(fake.join("config.json"), r#"{"model_type": "bert"}"#).unwrap();
+    std::fs::write(fake.join("modules.json"), "[]").unwrap();
+    std::fs::write(fake.join("model.safetensors"), vec![0u8; 3 << 20]).unwrap();
+    let dir = tiny_chat("models");
+    let m = dir.display().to_string();
+    // "big" is said to take 4 GB: more than a gives, not more than b does.
+    let big = format!("model=big={m},device=cpu,memory_gb=4");
+    let a = node("a", &format!("auto_models=1; memory_gb=1; cache_dir={}; {big}", ca.display()));
+    let b = node(
+        "b",
+        &format!("auto_models=1; cache_dir={}; model=listed={m},device=cpu; {big}", cb.display()),
+    );
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    let lists = |n: &Node, id: &str| n.api.models().iter().any(|x| x.0 == id);
+
+    // The list, from the member that has none of it.
+    wait_for("a lists what b has", || {
+        let cat = catalogue(&a);
+        ["listed", "org/small", "org/fake"].iter().all(|id| model_of(&cat, id).is_some())
+    });
+    let cat = catalogue(&a);
+    assert_eq!(cat["self"], a.id());
+    let members = cat["members"].as_array().unwrap();
+    assert!(
+        members.len() == 2 && members[0]["self"] == true && members[1]["id"] == b.id(),
+        "{cat}"
+    );
+    let listed = model_of(&cat, "listed").unwrap();
+    assert!(listed["listed"] == true && listed["usable"] == true, "{listed}");
+    assert!(
+        listed["members"][0]["id"] == b.id() && listed["members"][0]["listed"] == true,
+        "{listed}"
+    );
+    let small = model_of(&cat, "org/small").unwrap();
+    assert!(
+        small["listed"] == false && small["usable"] == true && small["kind"] == "chat",
+        "{small}"
+    );
+    assert!(small["state"] == "disk" && small["size"].as_u64().unwrap() > 0, "{small}");
+    assert!(
+        small["disk"].as_array().unwrap().len() == 1 && small["disk"][0]["id"] == b.id(),
+        "{small}"
+    );
+    assert!(small["loaded"].as_array().unwrap().is_empty(), "{small}");
+    assert!(small["place"]["id"] == b.id() && small["place"]["how"] == "load", "{small}");
+    // b's own list says the same, of itself.
+    let theirs = model_of(&catalogue(&b), "org/small").unwrap();
+    assert!(theirs["state"] == "disk_here" && theirs["place"]["self"] == true, "{theirs}");
+    // (`/v1/models` stays the listed models.)
+    let v1 = json_of(&request(a.addr(), "GET", "/v1/models", "").1);
+    assert!(v1["data"].as_array().unwrap().iter().all(|x| x["id"] != "org/small"), "{v1}");
+
+    // A request for a model that is only in b's cache, asked of a: b lists it and runs it (as
+    // far as its weights go: they are not real).
+    let embed = json!({"model": "org/fake", "input": "hi"}).to_string();
+    let (status, out) = request(a.addr(), "POST", "/v1/embeddings", &embed);
+    assert_eq!(status, 500, "{out}");
+    assert!(out.contains("load org/fake"), "{out}");
+    assert!(lists(&b, "org/fake") && !lists(&a, "org/fake"));
+
+    // A load by hand of it, asked of a, goes to b, which has the files, and says so. (A repo
+    // id is looked up on the hub by every load, and this one is on no hub: whether the load
+    // then ends well depends on the network, so the test stops at where it went.)
+    let (status, r) = post(
+        a.addr(),
+        "/v1/cluster/models/load",
+        json!({"model": "org/small", "options": {"device": "cpu"}}),
+    );
+    assert_eq!(status, 200, "{r}");
+    assert!(
+        r["id"] == "org/small" && r["member"]["id"] == b.id() && r["member"]["self"] == false,
+        "{r}"
+    );
+    assert!(r["chosen"] == false && r["how"] == "load", "{r}");
+    assert!(r["why"].as_str().unwrap().contains("the files are there"), "{r}");
+    assert_eq!(r["places"][0]["id"], b.id(), "{r}");
+    assert!(r["places"][1]["id"] == a.id() && r["places"][1]["how"] == "download", "{r}");
+    assert!(lists(&b, "org/small") && !lists(&a, "org/small"));
+    wait_for("b's load of it ended", || {
+        let me = b.cluster();
+        let entry = me["models"].as_array().unwrap().iter().find(|x| x["id"] == "org/small").cloned();
+        entry.is_some_and(|x| x["options"]["device"] == "cpu" && (x["state"] == "ready" || x["state"] == "error"))
+    });
+    let (status, r) = post(a.addr(), "/v1/cluster/models/unload", json!({"id": "org/small", "member": b.id()}));
+    assert!(status == 200 && r["members"][0]["id"] == b.id(), "{status} {r}");
+
+    // A model both list, that fits b and not a: asked of a, loaded on b, and reported so.
+    let ask = json!({"model": m, "id": "big", "options": {"device": "cpu", "memory_gb": "4"}});
+    let (status, r) = post(a.addr(), "/v1/cluster/models/load", ask);
+    assert_eq!(status, 200, "{r}");
+    assert!(r["member"]["id"] == b.id() && r["chosen"] == false && r["how"] == "load", "{r}");
+    assert!(r["why"].as_str().unwrap().contains("it fits"), "{r}");
+    let places = r["places"].as_array().unwrap();
+    assert!(places[0]["id"] == b.id() && places[0]["fits"] == true, "{r}");
+    assert!(places[1]["self"] == true && places[1]["fits"] == false, "{r}");
+    wait_loaded(&b, "big");
+    assert!(!loaded(&a, "big"));
+    wait_for("a shows it loaded on b", || {
+        model_of(&catalogue(&a), "big").is_some_and(|x| x["state"] == "loaded" && x["loaded"][0]["id"] == b.id())
+    });
+    // Used through a.
+    let (status, out) = chat(a.addr(), "big", "hello");
+    assert_eq!(status, 200, "{out}");
+    assert!(json_of(&out)["choices"][0]["message"]["content"].is_string());
+    assert!(a.api.models().iter().all(|x| !x.2), "a loaded nothing");
+    // Unloaded through a, where it is.
+    let (status, r) = post(a.addr(), "/v1/cluster/models/unload", json!({"id": "big"}));
+    assert_eq!(status, 200, "{r}");
+    assert!(r["unloaded"] == true && r["members"].as_array().unwrap().len() == 1, "{r}");
+    assert!(r["members"][0]["id"] == b.id() && r["members"][0]["unloaded"] == true, "{r}");
+    assert!(!loaded(&b, "big"));
+    let (status, r) = post(a.addr(), "/v1/cluster/models/unload", json!({"id": "nobody/has-it"}));
+    assert!(status == 404 && r["error"]["code"] == "model_not_found", "{status} {r}");
+
+    // A path that only this member is known to have stays here; the member named is taken.
+    let both = json!({"model": m, "id": "both", "options": {"device": "cpu"}});
+    let (status, r) = post(a.addr(), "/v1/cluster/models/load", both.clone());
+    assert_eq!(status, 200, "{r}");
+    assert!(r["member"]["self"] == true && r["chosen"] == false, "{r}");
+    assert!(r["places"][1]["id"] == b.id() && r["places"][1]["how"] == "missing", "{r}");
+    wait_loaded(&a, "both");
+    assert!(!lists(&b, "both"));
+    let mut named = both.clone();
+    named["member"] = json!(b.id());
+    let (status, r) = post(a.addr(), "/v1/cluster/models/load", named);
+    assert_eq!(status, 200, "{r}");
+    assert!(r["member"]["id"] == b.id() && r["chosen"] == true, "{r}");
+    assert!(r["why"].as_str().unwrap().starts_with("asked for"), "{r}");
+    wait_loaded(&b, "both");
+    wait_for("a shows it on both", || {
+        model_of(&catalogue(&a), "both").is_some_and(|x| x["loaded"].as_array().unwrap().len() == 2 && x["state"] == "loaded_here")
+    });
+    // A member that is not one.
+    let mut nobody = both.clone();
+    nobody["member"] = json!("nobody");
+    let (status, r) = post(a.addr(), "/v1/cluster/models/load", nobody);
+    assert!(status == 404 && r["error"]["code"] == "member_not_found", "{status} {r}");
+    // Unloaded on the member named, then wherever it still is.
+    let (status, r) = post(a.addr(), "/v1/cluster/models/unload", json!({"id": "both", "member": b.id()}));
+    assert!(
+        status == 200 && r["members"][0]["id"] == b.id() && r["unloaded"] == true,
+        "{status} {r}"
+    );
+    assert!(!loaded(&b, "both") && loaded(&a, "both"));
+    wait_for("a knows b unloaded it", || {
+        model_of(&catalogue(&a), "both").is_some_and(|x| x["loaded"].as_array().unwrap().len() == 1)
+    });
+    let (status, r) = post(a.addr(), "/v1/cluster/models/unload", json!({"id": "both"}));
+    assert!(
+        status == 200 && r["members"][0]["self"] == true && r["unloaded"] == true,
+        "{status} {r}"
+    );
+    assert!(!loaded(&a, "both"));
+
+    // Downloads: what a member has is not fetched again; one goes to the member named, whose
+    // answer comes back (here its refusals: nothing is fetched in this test).
+    let (status, r) = post(a.addr(), "/v1/cluster/models/place", json!({"model": "org/small"}));
+    assert_eq!(status, 200, "{r}");
+    assert!(r["load"][0]["id"] == b.id() && r["download"]["have"][0]["id"] == b.id(), "{r}");
+    let to = r["download"]["places"].as_array().unwrap();
+    assert!(to.len() == 1 && to[0]["self"] == true, "{r}");
+    let (status, r) = post(a.addr(), "/v1/cluster/downloads", json!({"model": "org/small"}));
+    assert!(status == 409 && r["error"]["code"] == "already_in_cluster", "{status} {r}");
+    let (status, r) = post(a.addr(), "/v1/cluster/downloads", json!({"model": m, "member": b.id()}));
+    assert_eq!(status, 400, "{r}");
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(msg.starts_with("member ") && msg.contains("local path"), "{r}");
+    let (status, r) = post(a.addr(), "/v1/cluster/downloads/cancel", json!({"member": b.id(), "id": "dl-none"}));
+    assert_eq!(status, 404, "{r}");
+
+    // Who may ask. What members ask of one another is not served to a client of the HTTP port.
+    for path in ["load", "unload", "download", "download/cancel"] {
+        let body = json!({"model": m, "id": "sneaked", "options": {"device": "cpu"}});
+        let (status, r) = post(b.addr(), &format!("/v1/cluster/node/{path}"), body);
+        assert_eq!(status, 403, "{path}: {r}");
+    }
+    assert!(!lists(&b, "sneaked"));
+    // A server with an API key: not without it.
+    let keyed = node("keyed", &format!("api_key=k; cache_dir={}", ca.display()));
+    let asks = [
+        ("models/load", json!({"model": m, "id": "x", "options": {"device": "cpu"}})),
+        ("models/unload", json!({"id": "listed"})),
+        ("models/place", json!({"model": "org/small"})),
+        ("downloads", json!({"model": "org/small", "member": "self"})),
+        ("downloads/cancel", json!({"id": "dl-1"})),
+    ];
+    for (path, body) in &asks {
+        let (status, r) = post(keyed.addr(), &format!("/v1/cluster/{path}"), body.clone());
+        assert_eq!(status, 401, "{path}: {r}");
+    }
+    assert_eq!(request(keyed.addr(), "GET", "/v1/cluster/models", "").0, 401);
+    // A server that listens beyond this machine without a key: its models are not managed by
+    // whoever reaches it, here or on another member; it shows the list.
+    // (It joins by its options: its own management endpoints would refuse that too.)
+    let joining = format!("cache_dir={}; join={}; cluster_secret={}", ca.display(), a.addr(), a.secret());
+    let open = node_in(state_dir("open"), &joining, |o| {
+        o.set("listen", "0.0.0.0:0").unwrap();
+    });
+    wait_for("a and the open server see each other", || up(&a, &open) && up(&open, &a));
+    let at = SocketAddr::from(([127, 0, 0, 1], open.addr().port()));
+    for (path, body) in &asks {
+        let mut body = body.clone();
+        if *path == "models/load" {
+            body["member"] = json!(b.id());
+        }
+        let (status, r) = post(at, &format!("/v1/cluster/{path}"), body);
+        assert!(status == 403 && r["error"]["code"] == "read_only", "{path}: {status} {r}");
+    }
+    assert!(open.api.models().is_empty() && !lists(&b, "x"));
+    assert_eq!(request(at, "GET", "/v1/cluster/models", "").0, 200);
+    // Asked by a member's operator, over the cluster link, it does load: the link is the
+    // authority between members.
+    let (status, r) = post(
+        a.addr(),
+        "/v1/cluster/models/load",
+        json!({"model": m, "id": "there", "options": {"device": "cpu"}, "member": open.id()}),
+    );
+    assert!(status == 200 && r["member"]["id"] == open.id(), "{status} {r}");
+    wait_loaded(&open, "there");
+    drop((a, b, keyed, open));
+    std::fs::remove_dir_all(&base).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A model two members list and that fits neither is split although a third member, which
+/// does not list it, could hold it whole: that one would have to fetch it first. By a load by
+/// hand, by a request; shown as split from the third member, and unloaded through it. (The
+/// members of this test read one disk, so the third can be given the last layers: it has the
+/// path, which the others cannot know from what it says.)
+#[test]
+fn a_model_is_split_where_its_files_are() {
+    let base = state_dir("split-load");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join("q");
+    crate::qwen::tiny::write(&dir, false, false).unwrap();
+    let m = dir.display().to_string();
+    // a and b list it, said to take 1 GB, and give 0.7 GB each; c gives 8 GB and has nothing.
+    let with_files = format!(
+        "memory_gb=0.7; model=q={m},device=cpu,memory_gb=1,prompt_cache=none; model=q2={m},device=cpu,memory_gb=1,prompt_cache=none"
+    );
+    let a = node("a", &with_files);
+    let b = node("b", &with_files);
+    let c = node(
+        "c",
+        &format!("auto_models=1; memory_gb=8; cache_dir={}", base.join("cache-empty").display()),
+    );
+    b.join(&a);
+    c.join(&a);
+    let all_up = |a: &Node, b: &Node, c: &Node| up(a, b) && up(b, a) && up(a, c) && up(c, a) && up(b, c) && up(c, b);
+    wait_for("the three see each other", || all_up(&a, &b, &c));
+    wait_for("a knows what b lists", || {
+        model_of(&catalogue(&a), "q").is_some_and(|x| x["disk"].as_array().unwrap().len() == 2)
+    });
+    // Where a load by hand would go, asked of a: here, split with b; c does not have the path.
+    let ask = json!({"model": m, "id": "q", "options": {"device": "cpu", "memory_gb": "1", "prompt_cache": "none"}});
+    let (status, r) = post(a.addr(), "/v1/cluster/models/place", ask.clone());
+    assert_eq!(status, 200, "{r}");
+    let places = r["load"].as_array().unwrap();
+    assert_eq!(places.len(), 3, "{r}");
+    assert!(
+        places[0]["self"] == true && places[0]["how"] == "split" && places[0]["with"]["id"] == b.id(),
+        "{r}"
+    );
+    assert!(places[1]["id"] == b.id() && places[1]["how"] == "split", "{r}");
+    assert!(places[2]["id"] == c.id() && places[2]["how"] == "missing", "{r}");
+    assert_eq!(model_of(&catalogue(&a), "q").unwrap()["place"]["how"], "split");
+    let (status, r) = post(a.addr(), "/v1/cluster/models/load", ask);
+    assert_eq!(status, 200, "{r}");
+    assert!(r["how"] == "split" && r["member"]["self"] == true, "{r}");
+    wait_loaded(&a, "q");
+    let worker = a.api.cluster.auto.front_of("q").expect("a is the front of a split");
+    assert!(worker == b.id() || worker == c.id());
+    let holds = if worker == b.id() { &b } else { &c };
+    assert!(c.api.models().is_empty() && !loaded(&b, "q"));
+    wait_for("c shows it split", || {
+        model_of(&catalogue(&c), "q")
+            .is_some_and(|x| x["state"] == "split" && x["split"]["front"]["id"] == a.id() && x["split"]["worker"]["id"] == worker.as_str())
+    });
+    // Asked of c, it runs there.
+    let (status, out) = chat(c.addr(), "q", "hello there");
+    assert_eq!(status, 200, "{out}");
+    assert!(c.api.models().is_empty(), "c listed nothing");
+    // Unloaded through c: the front lets go, and with it the other member's layers.
+    let (status, r) = post(c.addr(), "/v1/cluster/models/unload", json!({"id": "q"}));
+    assert!(
+        status == 200 && r["unloaded"] == true && r["members"][0]["id"] == a.id(),
+        "{status} {r}"
+    );
+    wait_for("the last layers are unloaded", || holds.api.cluster.auto.tail_bytes() == 0);
+    // A request does the same (for the same files under another name, which nothing was
+    // decided for yet): the member that could hold it whole is not waited for.
+    assert!(a.api.cluster.auto.front_of("q2").is_none());
+    let (status, out) = chat(a.addr(), "q2", "hello there");
+    assert_eq!(status, 200, "{out}");
+    assert!(a.api.cluster.auto.front_of("q2").is_some());
+    assert!(loaded(&a, "q2") && c.api.models().is_empty());
+    drop((a, b, c));
+    std::fs::remove_dir_all(&base).ok();
+}

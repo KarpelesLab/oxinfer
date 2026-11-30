@@ -18,6 +18,7 @@
 pub(crate) mod auto;
 pub(crate) mod ident;
 pub(crate) mod link;
+pub(crate) mod models;
 pub(crate) mod net;
 #[cfg(test)]
 mod tests;
@@ -289,6 +290,8 @@ pub(crate) struct Cluster {
     platform: OnceLock<crate::platform::Platform>,
     /// The models on disk, as last listed (the listing walks the cache).
     disk: Mutex<Option<(Instant, Value)>>,
+    /// The cache folders that are not whole models, as last listed with them.
+    partial: Mutex<Value>,
     pub(crate) auto: auto::Auto,
 }
 
@@ -455,6 +458,7 @@ impl Cluster {
             name: super::web::hostname(),
             platform: OnceLock::new(),
             disk: Mutex::new(None),
+            partial: Mutex::new(Value::Array(Vec::new())),
             auto: auto::Auto::default(),
             opts,
         });
@@ -1517,19 +1521,42 @@ impl Cluster {
         {
             return v.clone();
         }
-        let mut out = Vec::new();
+        let (mut out, mut partial) = (Vec::new(), Vec::new());
         for e in crate::model_cache::list(api.models.cache_dir()).unwrap_or_default() {
+            // A folder no loader can open yet: an interrupted download, which one to this
+            // member would resume.
             if !e.usable {
+                partial.push(json!({"name": e.name, "bytes": e.bytes}));
                 continue;
             }
+            // (The kind, for the other members' pickers: a look at its configuration.)
+            let kind = super::web::cache_kind(&e);
+            let audio_out = super::web::speaks(&e.path);
             for spec in e.specs() {
-                out.push(json!({"model": spec, "bytes": e.bytes}));
+                out.push(json!({"model": spec, "bytes": e.bytes, "name": e.name, "kind": kind, "audio_out": audio_out}));
             }
         }
         out.truncate(512);
+        partial.truncate(64);
+        *lock(&self.partial) = Value::Array(partial);
         let v = Value::Array(out);
         *d = Some((Instant::now(), v.clone()));
         v
+    }
+
+    /// The other members this node knows (those that left not counted): the GUI shows the
+    /// cluster's models when there is one.
+    pub(crate) fn others(&self) -> usize {
+        let st = lock(&self.st);
+        if !st.enabled {
+            return 0;
+        }
+        st.members.values().filter(|m| !m.peer.is_gone()).count()
+    }
+
+    /// The cache changed (a download ended, a model was deleted): listed again when next asked.
+    pub(crate) fn disk_changed(&self) {
+        *lock(&self.disk) = None;
     }
 
     /// What this node adds to `GET /v1/cluster` for the other members: who it is, its device,
@@ -1577,6 +1604,10 @@ impl Cluster {
         }
         node["load"] = self.auto.load_json(api);
         node["disk"] = self.disk(api);
+        node["partial"] = lock(&self.partial).clone();
+        let space = crate::model_cache::disk_space(api.models.cache_dir());
+        node["cache"] = json!({"free": space.map(|d| d.0), "total": space.map(|d| d.1)});
+        node["downloads"] = json!(super::web::downloads_brief(api));
         node["tails"] = self.auto.tails_json();
     }
 

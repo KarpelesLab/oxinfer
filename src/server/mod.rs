@@ -843,6 +843,9 @@ pub struct Api {
     ids: AtomicU64,
     /// The web GUI's state, when [`ServerOptions::web`].
     web: Option<web::WebState>,
+    /// The downloads and the loads started by hand (the GUI's, and those other members of the
+    /// cluster ask for).
+    work: web::Work,
     /// Signs and checks the thinking blocks of `/v1/messages`.
     signer: sign::ThinkingSigner,
     /// The video jobs (`/v1/videos`).
@@ -891,6 +894,7 @@ impl Api {
             cluster,
             models,
             web: opts.web.then(|| web::WebState::new(&opts)),
+            work: Default::default(),
             signer: sign::ThinkingSigner::new(opts.thinking_key.as_deref()),
             learn: learn::Learn::new(opts.learn_dir.clone()),
             opts,
@@ -1101,6 +1105,11 @@ impl Api {
         self.check_auth(req)?;
         if req.body.len() > self.opts.max_body {
             return Err(ApiError::new(413, format!("request body over {} bytes", self.opts.max_body)));
+        }
+        // The cluster's models and their management: they name a model without being a request
+        // for it (nothing below is to list it here or to send the request elsewhere).
+        if let Some(out) = cluster::models::route(self, req, &path) {
+            return out;
         }
         // A model that fits no member whole is split between two (the first layers here).
         cluster::auto::split_for(self, req, &path)?;

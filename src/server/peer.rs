@@ -216,42 +216,50 @@ pub(crate) struct Peer {
     forwarded: AtomicU64,
 }
 
-/// A machine a request may run on, as [`Peers::plan`] ranks it.
+/// A machine a request may run on, as [`Peers::plan`] ranks it (and a member a load by hand may
+/// go to: [`rank_load`]).
 #[derive(Clone, Copy, Debug)]
-struct Cand {
+pub(crate) struct Cand {
     /// The machine is draining (see [`Standing::draining`]).
-    draining: bool,
+    pub draining: bool,
     /// The model does not fit in the machine's memory budget (it would have to be loaded).
-    never: bool,
+    pub never: bool,
     /// 0: loaded with a free session, 1: to load, 2: loaded, the request would wait.
-    class: u8,
+    pub class: u8,
     /// To load, and it does not fit in the memory free now (idle models would be unloaded).
-    no_room: bool,
+    pub no_room: bool,
     /// To load, and its files are not on the machine's disk.
-    no_files: bool,
-    version: [u64; 4],
+    pub no_files: bool,
+    pub version: [u64; 4],
     /// 0: a GPU backend, 1: the CPU.
-    device: u8,
-    requests: usize,
+    pub device: u8,
+    pub requests: usize,
     /// How far the machine is, by its link's round trip (0: here).
-    far: u8,
+    pub far: u8,
     /// 0: this machine, `i + 1`: peer `i`.
-    at: usize,
+    pub at: usize,
 }
 
 /// A machine a model listed on request may go to ([`Peers::plan_auto`]): does not fit the
 /// budget, no room now, no files, version, device, free memory, far, machine.
 type AutoCand = (bool, bool, bool, [u64; 4], u8, u64, u8, usize);
 
-/// Orders the machines a request may run on (see [`Peers::plan`]).
-fn rank(cands: &mut Vec<Cand>) {
+/// The resolver's order. `files_first`: a machine that has the files before one that has the
+/// room now (a load by hand never fetches what another member has; a request, which loads what
+/// a machine lists, takes the machine that need not unload anything first).
+fn order(cands: &mut [Cand], files_first: bool) {
     cands.sort_by_key(|c| {
+        let (a, b) = if files_first {
+            (c.no_files, c.no_room)
+        } else {
+            (c.no_room, c.no_files)
+        };
         (
             c.draining,
             c.never,
             c.class,
-            c.no_room,
-            c.no_files,
+            a,
+            b,
             std::cmp::Reverse(c.version),
             c.device,
             c.requests,
@@ -259,6 +267,18 @@ fn rank(cands: &mut Vec<Cand>) {
             c.at,
         )
     });
+}
+
+/// Orders the members a load by hand may go to, best first, by the resolver's rules
+/// ([`Peers::plan`]) with the files before the room. None is left out: the caller shows them
+/// all, and says why.
+pub(crate) fn rank_load(cands: &mut [Cand]) {
+    order(cands, true);
+}
+
+/// Orders the machines a request may run on (see [`Peers::plan`]).
+fn rank(cands: &mut Vec<Cand>) {
+    order(cands, false);
     // Left out when another machine can take the request: one that is draining, one whose
     // memory the model does not fit in.
     for skip in [|c: &Cand| c.draining, |c: &Cand| c.never] {
@@ -748,7 +768,7 @@ impl Peer {
 
     /// The peer as a place to run requests now: None while it is down, has left or speaks
     /// another protocol.
-    fn standing(&self, api: &Api) -> Option<Standing> {
+    pub(crate) fn standing(&self, api: &Api) -> Option<Standing> {
         if self.is_gone() {
             return None;
         }
@@ -1157,6 +1177,7 @@ impl Peers {
             || req.forwarded.is_some()
             || !req.method.eq_ignore_ascii_case("POST")
             || path.starts_with("/v1/videos")
+            || path.starts_with("/v1/cluster/")
         {
             return None;
         }
@@ -1180,7 +1201,7 @@ impl Peers {
                     first: Default::default(),
                 });
             }
-            return self.plan_auto(api, req, &model);
+            return self.plan_auto(api, req, path, &model);
         }
         if remote.iter().all(Option::is_none) {
             return None;
@@ -1299,7 +1320,11 @@ impl Peers {
     /// unloaded), one that has the files before one that would download them, the newest
     /// oxinfer, a GPU before a CPU, then this machine, then the peer with the most free memory.
     /// A model whose size no machine knows (nobody has its files) is tried here first.
-    fn plan_auto(&self, api: &Api, req: &ApiRequest, model: &str) -> Option<Plan> {
+    ///
+    /// A chat model whose files two or more machines have, none of which it fits whole, goes
+    /// to one of those first: it may run it split with another ([`super::cluster::auto`]), and
+    /// passes the request on when it cannot.
+    fn plan_auto(&self, api: &Api, req: &ApiRequest, path: &str, model: &str) -> Option<Plan> {
         if !api.may_admit(req) || !super::registry::auto_name(model) {
             return None;
         }
@@ -1359,7 +1384,23 @@ impl Peers {
         if cands.len() < 2 {
             return None;
         }
-        cands.sort_by_key(|c| (c.0, c.1, c.2, std::cmp::Reverse(c.3), c.4, std::cmp::Reverse(c.5), c.6, c.7));
+        let split = need > 0
+            && matches!(activity::kind_of(path), Some("chat" | "completion"))
+            && !cands.iter().any(|c| !c.0 && !c.2)
+            && cands.iter().filter(|c| !c.2).count() >= 2;
+        cands.sort_by_key(|c| {
+            (
+                split && c.2,
+                c.0,
+                c.1,
+                c.2,
+                std::cmp::Reverse(c.3),
+                c.4,
+                std::cmp::Reverse(c.5),
+                c.6,
+                c.7,
+            )
+        });
         Some(Plan {
             order: cands.into_iter().map(|c| c.7).collect(),
             model: model.to_string(),
@@ -1610,6 +1651,15 @@ pub(crate) fn node_json(api: &Api) -> Value {
                     .collect::<serde_json::Map<_, _>>()
             );
             m["device"] = json!(s.details.as_ref().and_then(|d| d.device.clone()));
+            // For the other members' model lists: where a load by hand stands.
+            let (state, load) = super::web::load_state(api, s);
+            m["state"] = json!(state);
+            if let Some(l) = load {
+                m["load"] = l;
+            }
+            if let Some(a) = api.models.local_path(&id).and_then(|p| super::web::speaks(&p)) {
+                m["audio_out"] = json!(a);
+            }
             // (From the moment the split is decided: the other members then leave the model
             // to this one instead of setting up a split of their own.)
             if let Some(worker) = api.cluster.auto.front_of(&id) {
@@ -1712,6 +1762,19 @@ mod tests {
         busy.requests = 2;
         far.far = 3;
         assert_eq!(order(vec![cpu, busy, far, c(3, 0, "1")]), [3, 2, 1, 0]);
+        // A load by hand: the same order, but the member that has the files before the one
+        // that has the room now, and nobody left out.
+        let by_hand = |mut v: Vec<Cand>| {
+            rank_load(&mut v);
+            v.iter().map(|c| c.at).collect::<Vec<_>>()
+        };
+        let (mut crowded, mut empty) = (c(0, 1, "1"), c(1, 1, "1"));
+        crowded.no_room = true;
+        empty.no_files = true;
+        assert_eq!(order(vec![crowded, empty]), [1, 0]);
+        assert_eq!(by_hand(vec![crowded, empty]), [0, 1]);
+        assert_eq!(by_hand(vec![small, leaving, c(1, 1, "0.0.7")]), [1, 0, 0]);
+        assert_eq!(by_hand(vec![cpu, busy, far, c(3, 0, "1")]), [3, 2, 1, 0]);
     }
 
     #[test]

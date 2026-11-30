@@ -266,11 +266,35 @@ struct LoadJob {
     st: Mutex<Value>,
 }
 
-/// The web GUI's state in [`Api`].
-pub(crate) struct WebState {
+/// The downloads and the loads started by hand ([`download_here`], [`load_here`]): from the web
+/// GUI, or for another member of the cluster ([`super::cluster::models`]), which is why a
+/// server without the GUI has it too.
+#[derive(Default)]
+pub(crate) struct Work {
     jobs: Mutex<Vec<Arc<Job>>>,
     loads: Mutex<Vec<Arc<LoadJob>>>,
     next: AtomicU64,
+}
+
+impl Work {
+    fn new_id(&self, prefix: &str) -> String {
+        format!("{prefix}{}", self.next.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    /// A download job is writing to `folder`.
+    fn downloading(&self, folder: &Path) -> bool {
+        let real = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        lock(&self.jobs).iter().any(|j| {
+            j.running()
+                && j.folder
+                    .as_ref()
+                    .is_some_and(|f| std::fs::canonicalize(f).unwrap_or_else(|_| f.clone()) == real)
+        })
+    }
+}
+
+/// The web GUI's state in [`Api`].
+pub(crate) struct WebState {
     /// Destructive endpoints are allowed: a loopback listener, or an API key.
     admin: bool,
     loopback: bool,
@@ -289,9 +313,6 @@ impl WebState {
             .and_then(|mut a| a.next())
             .is_some_and(|a| a.ip().is_loopback());
         WebState {
-            jobs: Mutex::new(Vec::new()),
-            loads: Mutex::new(Vec::new()),
-            next: AtomicU64::new(1),
             admin: loopback || opts.api_key.is_some(),
             loopback,
             platform: OnceLock::new(),
@@ -308,21 +329,6 @@ impl WebState {
 
     fn platform(&self) -> &crate::platform::Platform {
         self.platform.get_or_init(crate::platform::detect)
-    }
-
-    fn new_id(&self, prefix: &str) -> String {
-        format!("{prefix}{}", self.next.fetch_add(1, Ordering::Relaxed))
-    }
-
-    /// A download job is writing to `folder`.
-    fn downloading(&self, folder: &Path) -> bool {
-        let real = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-        lock(&self.jobs).iter().any(|j| {
-            j.running()
-                && j.folder
-                    .as_ref()
-                    .is_some_and(|f| std::fs::canonicalize(f).unwrap_or_else(|_| f.clone()) == real)
-        })
     }
 }
 
@@ -451,28 +457,22 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
                 json!({"path": crate::model_cache::root(cache_dir).display().to_string(), "free": d.map(|d| d.0), "total": d.map(|d| d.1)}),
             )
         }
-        (["cache"], true, _, _) => json_ok(cache(api, w)?),
+        (["cache"], true, _, _) => json_ok(cache(api)?),
         (["cache", "delete"], _, true, _) => {
             let b = body(req)?;
             let name = str_field(&b, &["name", "model"]).ok_or_else(|| ApiError::bad("cache/delete: no \"name\"").param("name"))?;
-            delete_entry(api, w, name)
+            delete_entry(api, name)
         }
-        (["cache", name], _, _, true) => delete_entry(api, w, name),
+        (["cache", name], _, _, true) => delete_entry(api, name),
         (["plan"], _, true, _) => plan(api, &body(req)?),
         (["downloads"], true, _, _) => {
-            let jobs: Vec<Value> = lock(&w.jobs).iter().map(|j| j.to_json()).collect();
+            let jobs: Vec<Value> = lock(&api.work.jobs).iter().map(|j| j.to_json()).collect();
             json_ok(json!({"data": jobs}))
         }
-        (["downloads"], _, true, _) => {
-            let b = body(req)?;
-            let spec = str_field(&b, &["model", "spec"]).ok_or_else(|| ApiError::bad("downloads: no \"model\"").param("model"))?;
-            // A preset (`kromoss-dmd2`) downloads its base model; its LoRAs come with the load.
-            let j = start_download(api, w, base_of(spec))?;
-            json_ok(j.to_json())
-        }
-        (["downloads", id], true, _, _) => json_ok(find_job(w, id)?.to_json()),
+        (["downloads"], _, true, _) => json_ok(download_here(api, &body(req)?)?),
+        (["downloads", id], true, _, _) => json_ok(find_job(api, id)?.to_json()),
         (["downloads", id, "events"], true, _, _) => {
-            let j = find_job(w, id)?;
+            let j = find_job(api, id)?;
             Ok(Output::Stream {
                 content_type: "text/event-stream".into(),
                 producer: Box::new(move |sink| {
@@ -487,18 +487,14 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
                 }),
             })
         }
-        (["downloads", id, "cancel"], _, true, _) | (["downloads", id], _, _, true) => {
-            let j = find_job(w, id)?;
-            j.cancel.store(true, Ordering::Relaxed);
-            json_ok(j.to_json())
-        }
+        (["downloads", id, "cancel"], _, true, _) | (["downloads", id], _, _, true) => json_ok(cancel_download_here(api, id)?),
         (["update"], true, _, _) => json_ok(update_status(api, w)),
         (["update"], _, true, _) => start_update(api, w),
         (["opencode"], true, _, _) => json_ok(opencode::status(api, w, req)),
         (["opencode", "add"], _, true, _) => opencode::change(api, w, req, &body(req)?, true),
         (["opencode", "remove"], _, true, _) => opencode::change(api, w, req, &body(req)?, false),
         (["opencode", "plugin"], _, true, _) => opencode::plugin(api, w, req, &body(req)?),
-        (["models"], true, _, _) => json_ok(models(api, w)),
+        (["models"], true, _, _) => json_ok(models(api)),
         (["activity"], true, _, _) => json_ok(api.status()),
         (["requests"], true, _, _) => {
             let data: Vec<Value> = api.requests().iter().map(super::RequestInfo::to_json).collect();
@@ -529,37 +525,72 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
             let freed = super::status::free_caches(api, str_field(&b, &["model", "id"]))?;
             json_ok(json!({"freed": freed}))
         }
-        (["models", "load"], _, true, _) => load(api, w, &body(req)?),
-        (["models", "unload"], _, true, _) => {
-            let b = body(req)?;
-            let id = str_field(&b, &["id", "model"]).ok_or_else(|| ApiError::bad("models/unload: no \"id\"").param("id"))?;
-            // A load in progress is cancelled where it reports (downloads, waits); a model being
-            // read into memory is unloaded once it is in.
-            let loading = lock(&w.loads).iter().rev().find(|l| l.id == id).cloned().filter(|l| {
-                matches!(
-                    lock(&l.st)["state"].as_str(),
-                    Some("queued" | "waiting" | "downloading" | "loading")
-                )
-            });
-            if let Some(l) = loading {
-                l.cancel.store(true, Ordering::Relaxed);
-                return json_ok(json!({"id": id, "unloaded": false, "cancelling": true}));
-            }
-            // In use: its requests cancelled, unloaded once they have stopped.
-            if b.get("cancel").and_then(Value::as_bool) == Some(true) {
-                let n = api.activity.cancel_model(id);
-                let was = api.models.unload_waiting(id, Duration::from_secs(10))?;
-                return json_ok(json!({"id": id, "unloaded": was, "cancelled": n}));
-            }
-            let was = api.models.unload(id)?;
-            json_ok(json!({"id": id, "unloaded": was}))
-        }
+        (["models", "load"], _, true, _) => json_ok(load_here(api, &body(req)?)?),
+        (["models", "unload"], _, true, _) => json_ok(unload_here(api, &body(req)?)?),
         _ => Err(ApiError::new(404, format!("unknown endpoint {} {}", req.method, req.path))),
     }
 }
 
-fn find_job(w: &WebState, id: &str) -> ApiResult<Arc<Job>> {
-    lock(&w.jobs)
+/// `POST /api/web/models/unload` (and a member's, over a cluster link): unloads a model of this
+/// server, or cancels its load.
+pub(crate) fn unload_here(api: &Api, b: &Value) -> ApiResult<Value> {
+    let id = str_field(b, &["id", "model"]).ok_or_else(|| ApiError::bad("models/unload: no \"id\"").param("id"))?;
+    // A load in progress is cancelled where it reports (downloads, waits); a model being
+    // read into memory is unloaded once it is in.
+    let loading = lock(&api.work.loads).iter().rev().find(|l| l.id == id).cloned().filter(|l| {
+        matches!(
+            lock(&l.st)["state"].as_str(),
+            Some("queued" | "waiting" | "downloading" | "loading")
+        )
+    });
+    if let Some(l) = loading {
+        l.cancel.store(true, Ordering::Relaxed);
+        return Ok(json!({"id": id, "unloaded": false, "cancelling": true}));
+    }
+    // In use: its requests cancelled, unloaded once they have stopped.
+    if b.get("cancel").and_then(Value::as_bool) == Some(true) {
+        let n = api.activity.cancel_model(id);
+        let was = api.models.unload_waiting(id, Duration::from_secs(10))?;
+        return Ok(json!({"id": id, "unloaded": was, "cancelled": n}));
+    }
+    let was = api.models.unload(id)?;
+    Ok(json!({"id": id, "unloaded": was}))
+}
+
+/// `POST /api/web/downloads` (and a member's): starts the download of `model` to this server's
+/// cache, or returns the one that runs.
+pub(crate) fn download_here(api: &Api, b: &Value) -> ApiResult<Value> {
+    let spec = str_field(b, &["model", "spec"]).ok_or_else(|| ApiError::bad("downloads: no \"model\"").param("model"))?;
+    // A preset (`kromoss-dmd2`) downloads its base model; its LoRAs come with the load.
+    Ok(start_download(api, base_of(spec))?.to_json())
+}
+
+/// Cancels download job `id` of this server (the partial file stays).
+pub(crate) fn cancel_download_here(api: &Api, id: &str) -> ApiResult<Value> {
+    let j = find_job(api, id)?;
+    j.cancel.store(true, Ordering::Relaxed);
+    Ok(j.to_json())
+}
+
+/// The download jobs of this server that run or ended in the last ten minutes, without their
+/// file lists: what the other members of a cluster are told.
+pub(crate) fn downloads_brief(api: &Api) -> Vec<Value> {
+    lock(&api.work.jobs)
+        .iter()
+        .filter(|j| lock(&j.st).finished.is_none_or(|t| t.elapsed() < Duration::from_secs(600)))
+        .map(|j| {
+            let mut v = j.to_json();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("files");
+                o.remove("path");
+            }
+            v
+        })
+        .collect()
+}
+
+fn find_job(api: &Api, id: &str) -> ApiResult<Arc<Job>> {
+    lock(&api.work.jobs)
         .iter()
         .find(|j| j.id == id)
         .cloned()
@@ -567,7 +598,7 @@ fn find_job(w: &WebState, id: &str) -> ApiResult<Arc<Job>> {
 }
 
 /// The family of the model in `path` when it answers in speech (`lfm3_omni`, `haru`): the GUI's voice chat.
-fn speaks(path: &Path) -> Option<&'static str> {
+pub(crate) fn speaks(path: &Path) -> Option<&'static str> {
     if crate::lfm3_omni::is_omni(path) {
         Some("lfm3_omni")
     } else if crate::haru::is_haru(path) {
@@ -578,7 +609,7 @@ fn speaks(path: &Path) -> Option<&'static str> {
 }
 
 /// The kind of what is in a cache folder, as the server would detect it.
-fn cache_kind(e: &crate::model_cache::Entry) -> Option<&'static str> {
+pub(crate) fn cache_kind(e: &crate::model_cache::Entry) -> Option<&'static str> {
     if !e.usable {
         return None;
     }
@@ -589,7 +620,7 @@ fn cache_kind(e: &crate::model_cache::Entry) -> Option<&'static str> {
     Some(detect_path(&path, e.repo.as_deref().unwrap_or(&e.name)).0.as_str())
 }
 
-fn cache(api: &Api, w: &WebState) -> ApiResult<Value> {
+fn cache(api: &Api) -> ApiResult<Value> {
     let cache_dir = api.models.cache_dir();
     let mut v = crate::model_cache::to_json(cache_dir)?;
     let entries = crate::model_cache::list(cache_dir)?;
@@ -604,13 +635,13 @@ fn cache(api: &Api, w: &WebState) -> ApiResult<Value> {
             j["kind"] = json!(cache_kind(e));
             j["audio_out"] = json!(speaks(&e.path).filter(|_| e.usable));
             j["loaded"] = json!(api.models.uses_folder(&e.path));
-            j["downloading"] = json!(w.downloading(&e.path));
+            j["downloading"] = json!(api.work.downloading(&e.path));
         }
     }
     Ok(v)
 }
 
-fn delete_entry(api: &Api, w: &WebState, name: &str) -> ApiResult<Output> {
+fn delete_entry(api: &Api, name: &str) -> ApiResult<Output> {
     let cache_dir = api.models.cache_dir();
     let path = crate::model_cache::locate(name, cache_dir).map_err(|e| {
         let msg = format!("{e:#}");
@@ -619,10 +650,11 @@ fn delete_entry(api: &Api, w: &WebState, name: &str) -> ApiResult<Output> {
     if api.models.uses_folder(&path) {
         return Err(ApiError::new(409, format!("{name} is loaded or in use: unload it first")).code("in_use"));
     }
-    if w.downloading(&path) {
+    if api.work.downloading(&path) {
         return Err(ApiError::new(409, format!("{name} is being downloaded: cancel the download first")).code("in_use"));
     }
     let freed = crate::model_cache::remove(name, cache_dir).map_err(ApiError::internal)?;
+    api.cluster.disk_changed();
     if api.opts.log {
         eprintln!("[removed {} from the cache ({:.2} GB)]", path.display(), freed as f64 / 1e9);
     }
@@ -630,7 +662,7 @@ fn delete_entry(api: &Api, w: &WebState, name: &str) -> ApiResult<Output> {
 }
 
 /// The model a spec downloads: a preset's base model, else the spec itself.
-fn base_of(spec: &str) -> &str {
+pub(crate) fn base_of(spec: &str) -> &str {
     match crate::advisor::preset(spec) {
         Some(p) if !Path::new(spec).exists() => p.base,
         _ => spec,
@@ -683,8 +715,8 @@ fn plan(api: &Api, b: &Value) -> ApiResult<Output> {
     )))
 }
 
-fn start_download(api: &Api, w: &WebState, spec: &str) -> ApiResult<Arc<Job>> {
-    if let Some(j) = lock(&w.jobs).iter().find(|j| j.spec == spec && j.running()) {
+fn start_download(api: &Api, spec: &str) -> ApiResult<Arc<Job>> {
+    if let Some(j) = lock(&api.work.jobs).iter().find(|j| j.spec == spec && j.running()) {
         return Ok(j.clone());
     }
     if Path::new(spec).exists() {
@@ -692,15 +724,16 @@ fn start_download(api: &Api, w: &WebState, spec: &str) -> ApiResult<Arc<Job>> {
     }
     #[cfg(not(feature = "hf"))]
     {
-        let _ = (api, w);
+        let _ = api;
         Err(ApiError::bad("this build cannot fetch models (the `hf` feature)"))
     }
     #[cfg(feature = "hf")]
     {
         let folder_name = crate::model_cache::folder_name(spec).map_err(|e| ApiError::bad(format!("{e:#}")).param("model"))?;
         let cache_dir = api.models.cache_dir().map(Path::to_path_buf);
+        let cluster = api.cluster.clone();
         let job = Arc::new(Job {
-            id: w.new_id("dl-"),
+            id: api.work.new_id("dl-"),
             spec: spec.to_string(),
             folder: Some(crate::model_cache::root(cache_dir.as_deref()).join(folder_name)),
             cancel: AtomicBool::new(false),
@@ -719,7 +752,7 @@ fn start_download(api: &Api, w: &WebState, spec: &str) -> ApiResult<Arc<Job>> {
             }),
         });
         {
-            let mut jobs = lock(&w.jobs);
+            let mut jobs = lock(&api.work.jobs);
             // Finished jobs are kept for the GUI, the last 50.
             if jobs.len() >= 50
                 && let Some(i) = jobs.iter().position(|j| !j.running())
@@ -764,6 +797,7 @@ fn start_download(api: &Api, w: &WebState, spec: &str) -> ApiResult<Arc<Job>> {
                     }
                 }
                 j.finish(r);
+                cluster.disk_changed();
             })
             .map_err(|e| ApiError::internal(e.into()))?;
         Ok(job)
@@ -801,7 +835,8 @@ fn load_options(v: Option<&Value>) -> ApiResult<Vec<(String, String)>> {
     })
 }
 
-fn load(api: &Arc<Api>, w: &WebState, b: &Value) -> ApiResult<Output> {
+/// The model a load names: `{"model", "id", "options"}`.
+pub(crate) fn load_spec(b: &Value) -> ApiResult<ModelSpec> {
     let source = str_field(b, &["model", "spec", "source"]).ok_or_else(|| ApiError::bad("models/load: no \"model\"").param("model"))?;
     let mut spec = ModelSpec::new(source).map_err(|e| ApiError::bad(format!("{e:#}")))?;
     if let Some(id) = str_field(b, &["id"]) {
@@ -817,6 +852,13 @@ fn load(api: &Arc<Api>, w: &WebState, b: &Value) -> ApiResult<Output> {
     }
     spec.options = load_options(b.get("options"))?;
     spec.check().map_err(|e| ApiError::bad(format!("{e:#}")).param("options"))?;
+    Ok(spec)
+}
+
+/// `POST /api/web/models/load` (and a member's, over a cluster link): lists the model on this
+/// server and loads it in the background.
+pub(crate) fn load_here(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
+    let spec = load_spec(b)?;
     let id = spec.id.clone();
     api.models.add(spec)?;
     let already = api.models.status().into_iter().any(|s| s.spec.id == id && s.loaded);
@@ -827,7 +869,7 @@ fn load(api: &Arc<Api>, w: &WebState, b: &Value) -> ApiResult<Output> {
         st: Mutex::new(json!({"state": if already { "ready" } else { "queued" }})),
     });
     {
-        let mut loads = lock(&w.loads);
+        let mut loads = lock(&api.work.loads);
         loads.retain(|l| l.id != id);
         loads.push(job.clone());
     }
@@ -861,7 +903,11 @@ fn load(api: &Arc<Api>, w: &WebState, b: &Value) -> ApiResult<Output> {
                     *lock(&j.st) = v;
                     !j.cancel.load(Ordering::Relaxed)
                 };
-                let r = api2.models.load_now(&j.id, &mut on);
+                // In a cluster, a model that fits no member whole is split between two, as a
+                // request for it would have it (a chat request that names it, to that end).
+                let naming = ApiRequest::post_json("/v1/chat/completions", &json!({"model": j.id}).to_string());
+                let r = super::cluster::auto::split_for(&api2, &naming, "/v1/chat/completions")
+                    .and_then(|()| api2.models.load_now(&j.id, &mut on));
                 let secs = (j.started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
                 *lock(&j.st) = match r {
                     // Cancelled while the weights were read in: unloaded again.
@@ -876,26 +922,40 @@ fn load(api: &Arc<Api>, w: &WebState, b: &Value) -> ApiResult<Output> {
             })
             .map_err(|e| ApiError::internal(e.into()))?;
     }
-    json_ok(json!({"id": id, "load": *lock(&job.st)}))
+    Ok(json!({"id": id, "load": *lock(&job.st)}))
 }
 
-fn models(api: &Api, w: &WebState) -> Value {
-    let loads = lock(&w.loads);
+/// A listed model's state as the GUI shows it (`ready`, `busy`, `queued`, `waiting`,
+/// `downloading`, `loading`, `error`, `unloaded`), with the report of its last load by hand.
+pub(crate) fn load_state(api: &Api, s: &super::registry::EntryStatus) -> (&'static str, Option<Value>) {
+    let load = lock(&api.work.loads)
+        .iter()
+        .rev()
+        .find(|l| l.id == s.spec.id)
+        .map(|l| lock(&l.st).clone());
+    let state = if s.loaded {
+        if s.busy { "busy" } else { "ready" }
+    } else {
+        match load.as_ref().and_then(|l| l["state"].as_str()) {
+            Some("queued") => "queued",
+            Some("waiting") => "waiting",
+            Some("downloading") => "downloading",
+            Some("loading") => "loading",
+            Some("error") => "error",
+            _ if s.busy => "loading",
+            _ => "unloaded",
+        }
+    };
+    (state, load)
+}
+
+fn models(api: &Api) -> Value {
     let data: Vec<Value> = api
         .models
         .status()
         .into_iter()
         .map(|s| {
-            let load = loads.iter().rev().find(|l| l.id == s.spec.id).map(|l| lock(&l.st).clone());
-            let state = if s.loaded {
-                if s.busy { "busy" } else { "ready" }
-            } else {
-                match load.as_ref().and_then(|l| l["state"].as_str()) {
-                    Some(st @ ("queued" | "waiting" | "downloading" | "loading" | "error")) => st,
-                    _ if s.busy => "loading",
-                    _ => "unloaded",
-                }
-            };
+            let (state, load) = load_state(api, &s);
             json!({
                 "id": s.spec.id,
                 "source": s.spec.source,
@@ -917,7 +977,7 @@ fn status(api: &Api, w: &WebState) -> Value {
     let plat = w.platform();
     let cache_dir = api.models.cache_dir();
     let disk = crate::model_cache::disk_space(cache_dir);
-    let downloads: Vec<Value> = lock(&w.jobs).iter().map(|j| j.to_json()).collect();
+    let downloads: Vec<Value> = lock(&api.work.jobs).iter().map(|j| j.to_json()).collect();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "platform": plat.summary(),
@@ -932,8 +992,9 @@ fn status(api: &Api, w: &WebState) -> Value {
         "listen": api.opts.listen,
         "loopback": w.loopback,
         "auth_required": api.opts.api_key.is_some(),
-        "models": models(api, w)["data"],
+        "models": models(api)["data"],
         "downloads": downloads,
+        "cluster": api.cluster.others(),
     })
 }
 

@@ -334,7 +334,18 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResu
         if entry.is_some_and(theirs) {
             return Ok(());
         }
-        let takes = entry.is_some() || raw.get("auto_models").and_then(Value::as_bool) == Some(true);
+        // (One that would have to download it first does not: the model runs split on the
+        // members that have its files rather than being fetched again.)
+        let takes = match entry {
+            Some(m) => m.get("on_disk").and_then(Value::as_bool) != Some(false),
+            None => {
+                raw.get("auto_models").and_then(Value::as_bool) == Some(true)
+                    && raw.get("disk").and_then(Value::as_array).is_some_and(|d| {
+                        d.iter()
+                            .any(|e| e.get("model").and_then(Value::as_str) == Some(spec.source.as_str()))
+                    })
+            }
+        };
         let room = raw.pointer("/memory/budget").and_then(Value::as_u64).is_none_or(|b| whole <= b);
         if takes && room && !draining(raw) {
             return Ok(());
