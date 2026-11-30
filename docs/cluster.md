@@ -124,6 +124,15 @@ What others can do:
   `--self-signed`, as before), and the two older mechanisms below (`--peer`, `split=HOST:PORT`),
   which stay plain TCP with a shared key.
 
+**Reverse links** change none of this. They are connections to the cluster port like the
+others: the member that opens one is the TLS client, both sides show their certificate, and
+the node id of each end is the one in the certificate the other verified. Being the one that
+opened the connection gives no say over what it is used for: the member that holds it uses
+it to reach the node of that certificate and nobody else, so a holder of the secret that
+names another member in its hello receives nothing meant for that member (a test does this).
+The two extra messages (`{"take":true}`, `{"ok":true}`) and the number in the poll's answer
+carry nothing secret.
+
 **Changing the secret.** There is no rotation in place: a new secret is a new cluster. One
 member leaves (`oxinfer cluster leave`: it takes a fresh secret), and the others join it. A
 machine that still has the old secret is then refused by all of them. Certificates do not
@@ -164,12 +173,58 @@ member that **leaves** tells the others and is forgotten by them. A member that 
 good stays listed until `oxinfer cluster forget ID` (or the GUI's Forget).
 
 Two things are given up by themselves. A node that connected (it holds the secret) but was
-never reached, and has not connected again for two minutes, is dropped: a process that was a
-member for a run (`split_chat --cluster`, below), not a machine to keep trying. And an address
+never reached, none of whose addresses answers, and that has neither connected nor asked
+anything for two minutes, is dropped: a process that was a member for a run (`split_chat
+--cluster`, below), not a machine to keep trying. And an address
 remembered from before the last start is dropped when nobody answers there for two minutes:
 the member, if it is one still, knows this node's address and comes back by itself. The
 address given to join at is tried for as long as it takes. Only members that answered at least
 once are written to the state file.
+
+### A member nobody can dial: reverse links
+
+A member behind a NAT (or a firewall that only lets it connect out) reaches the others, and
+none of its addresses answers from outside. It is used all the same, over connections it opens
+itself. Nothing is configured for it.
+
+- **How it is found.** Member B tries every address it knows of member A, as above. When all
+  were tried and none works, B says so in its answer to each of A's polls (`"reverse": 4` in
+  the answer to `POST /v1/cluster/gossip`: keep four links open to me; `0` otherwise). It is
+  what B measured, not a guess from the look of an address.
+- **What A does.** It opens that many connections to B's cluster port, authenticated like any
+  other, with the hello kind `reverse`, and leaves them idle: parked. One that B takes is
+  replaced at once; one that was not taken is replaced after 30 s and closed after 90 s. A
+  connection that cannot be opened is tried again after a growing delay (2 s, up to 32 s). A
+  opens no more of them once B says it reaches an address of A, or has not answered a poll for
+  a minute.
+- **What B does.** When it needs a link to A and no address of A works (its poll of A, a
+  client's request sent on to A, whole or streamed, a question about a model's files, a
+  throughput burst, the rows of a split model), it takes the newest parked link, never one
+  older than 60 s, and writes `{"take":true}`. A answers `{"ok":true}`; without that answer
+  within 3 s the link is dropped and the next one is tried, so no request is written to a
+  link A has given up. From there the link is what it would be had B dialed A: B sends the
+  usual hello (`http`, `bench`, `split`), and A serves it with the code that serves a
+  connection it accepted. When every parked link was just used, B waits up to 2 s for the
+  next. It keeps at most 8 of one member. Compared with dialing, a link taken this way costs
+  one round trip more (the take) and no handshake.
+- **Whose link it is.** A parked link is kept under the node id of the certificate that
+  opened it, the one the TLS handshake verified; the hello's content is not looked at for
+  that. For a link to A, B takes from A's links and no others.
+- **In the map.** B measures the reverse path as it measures an address (the round trip of
+  three pings, the burst, the interfaces' MTU and speed), over parked links. It is listed
+  with A's links (`reverse: true`), it is the link in use while no address works, and its
+  cost and round trip are what the resolver uses for A: A is given requests and halves of
+  split models like any member. An address that starts working is preferred from then on,
+  and the reverse links go.
+
+A member that connects to this one while there is no link to it is shown **unreachable**,
+with the reason, not down: its own connections show that it is alive. That is the state of a
+member behind a NAT for the first seconds, and for good when it is too old to open reverse
+links (below). Its memory and models are not in the totals, it gets no request, and it is not
+dropped as a node that was never reached for as long as it keeps connecting.
+
+When neither of two members can dial the other, they do not meet: one of them has to be
+reachable from the other.
 
 ### `GET /v1/cluster`
 
@@ -191,9 +246,9 @@ for static peers below. Members ignore fields they do not know.
 | `downloads[]` | the downloads that run or ended in the last ten minutes, as `GET /api/web/downloads/{id}` without `files` and `path` |
 | `tails[]` | last layers held for a front: `front`, `model`, `from`, `bytes`, `connections` |
 | `cluster.enabled`, `.listen`, `.id`, `.protocol`, `.dir`, `.seeds[]` | this member's part; `seeds`: addresses it was given whose member it has not met yet |
-| `cluster.members[]` | this member first (`self`), then the others: `id`, `name`, `state` (`up`, `down`, `draining`, `upgrading`, `incompatible`), `error`, `version`, `protocol`, `seen_secs`, `addrs`, `device`, `memory`, `load`, `upgrade`, `models[]` (the loaded ones), `tails[]`, `forwarded`, `inflight`, and `links[]` |
-| `cluster.members[].links[]` | per address: `addr`, `ok`, `preferred`, `rtt_us`, `bytes_per_sec`, `mtu`, `link_mbps`, `iface` (this machine's interface), `cost_us`, `error` |
-| `cluster.totals` | `members` (`total`, `up`, `down`, `draining`, `incompatible`), `memory` (`total`, `used`, `available`, `for_models`: the sum of the members' `memory.free`; `unified_members`, `discrete_gpu_members`), `vram` (`total`, `free`; null without discrete GPUs), `compute[]` (`backend`, `name`, `count`), `requests`, `tokens_per_sec`, `peak_tokens_per_sec`, `models[]` (`id`, `members`, `split`) |
+| `cluster.members[]` | this member first (`self`), then the others: `id`, `name`, `state` (`up`, `down`, `unreachable`: it connects to this member, which has no link to it; `draining`, `upgrading`, `incompatible`), `error`, `version`, `protocol`, `seen_secs`, `addrs`, `device`, `memory`, `load`, `upgrade`, `models[]` (the loaded ones), `tails[]`, `forwarded`, `inflight`, `reverse` (`parked`: the reverse links it keeps open to this member; `kept`: those this member keeps open to it; `asked`: it said it cannot dial this member), and `links[]` |
+| `cluster.members[].links[]` | per address: `addr`, `ok`, `preferred`, `rtt_us`, `bytes_per_sec`, `mtu`, `link_mbps`, `iface` (this machine's interface), `cost_us`, `error`; and, while the member keeps reverse links open to this one, one more with the same fields for that path: `reverse: true`, `addr: "reverse"`, `parked` |
+| `cluster.totals` | `members` (`total`, `up`, `down`, `unreachable`, `draining`, `incompatible`), `memory` (`total`, `used`, `available`, `for_models`: the sum of the members' `memory.free`; `unified_members`, `discrete_gpu_members`), `vram` (`total`, `free`; null without discrete GPUs), `compute[]` (`backend`, `name`, `count`), `requests`, `tokens_per_sec`, `peak_tokens_per_sec`, `models[]` (`id`, `members`, `split`) |
 
 The totals count the members that answer. `tokens_per_sec` counts tokens where they are
 generated (a forwarded request's on the member that runs it, a split model's on its front).
@@ -423,7 +478,10 @@ management endpoint to a client of the network.
 ### Versions and updates
 
 Every member says its oxinfer version and the range of cluster protocol versions it speaks
-(now 1 to 1). Two members use the highest version both speak; when the ranges do not overlap
+(now 1 to 2; oxinfer up to 0.0.26 speaks 1 only). Version 2 is version 1 with reverse links: a
+member that speaks 1 only is not asked for any and opens none, and everything else between
+the two is as before. Such a member behind a NAT stays `unreachable` for the newer ones.
+Two members use the highest version both speak; when the ranges do not overlap
 the connection is refused with a message that says which side to update, and the member is
 shown as `incompatible`. Unknown fields are ignored, so a version can add fields without a new
 protocol version.
@@ -460,6 +518,10 @@ asks again half an hour later. Members do not send each other binaries.
   when they break, after those 20 s when the front just falls silent) and unloads the layers
   20 s later.
 - A member with another secret, or another protocol: refused, with the reason on both sides.
+- A member reached over reverse links dies: the links it had parked break or grow old (60 s at
+  most), nothing new comes, and it is down like any member that stops answering. A parked
+  link that died without a word (a NAT that forgot it) is found out when it is taken, by the
+  3 s allowed for the answer, and the next one is used.
 
 ### What was checked
 
@@ -518,7 +580,36 @@ checkpoints on the CPU, intervals shortened):
   its requests for it are answered; unloaded through the third member, the last layers are
   let go; a request for the same files under another name sets a split up too. (The members
   of the test read one disk, so the third member does have the path and may be given the last
-  layers: the test takes either.)
+  layers: the test takes either.);
+- reverse links, with a member whose cluster port takes no connection (a switch of the tests:
+  the port accepts and closes at once, while the member connects out as usual). It joins
+  through the other member, and each shows the other up; the other member has no working
+  address for it, lists the reverse path as the link in use with a round trip, a throughput
+  and a cost, and the resolver's cost and distance exist for it; 24 requests in a row over
+  reverse links are all answered (four are parked at a time); a chat request for a model only
+  the unreachable member has is run there, whole and streamed; the port opened, an address
+  becomes the link in use and both sides let the reverse links go; closed again, they come
+  back and a request is forwarded again; the member stopped, it is shown down and has no
+  cost; the connections that ended are no longer held;
+- a node holding the secret, with a key of its own, that parks reverse links while naming
+  another member's node id in its hello, and answers whatever it is asked: its links are kept
+  under its own node id, it is asked things over them (as the member it is), and 24 requests
+  in a row to the member it named are all answered by that member;
+- a member told to speak protocol 1 only (the same build, not an older binary): behind the
+  closed port it is shown `unreachable` with the reason, and no reverse link is asked for or
+  opened in either direction;
+  its port opened, the two work together; a member behind the closed port gets no reverse
+  link asked by a protocol 1 member either;
+- an engine of the process split with a member that is reached over reverse links only: the
+  same tokens and log-probability bits as the whole model.
+
+Reverse links were not tried through a real NAT, nor between machines, nor on a network with
+latency or loss: only on loopback, where a connection that fails does so at once instead of
+timing out. Without a test: a parked link that dies silently (the 3 s for the take's answer),
+a NAT that forgets an idle connection in less than the 60 s a link may wait, an oxinfer 0.0.26
+or older binary as the other member, a member that exhausts its parked links faster than they
+are replaced over a slow path, that an unreachable member is kept in the map for as long as it
+connects, and two members that cannot dial each other.
 
 Without a test of their own: the two give-ups after two minutes, the 20 s of silence before a
 split's other half is taken for gone, two members deciding at once to be the front, and the
