@@ -224,6 +224,18 @@ export class HttpApi {
   clusterCancelDownload(member, id) {
     return this.post('v1/cluster/downloads/cancel', { member, id });
   }
+  /// The stored API keys (GET /v1/keys): id, name, role, created, last used, revoked.
+  keys() {
+    return this.get('v1/keys');
+  }
+  /// Makes a key ({ name, role: 'user' | 'admin' }): the answer carries it, this once.
+  addKey({ name, role } = {}) {
+    return this.post('v1/keys', { name, role });
+  }
+  /// Revokes a key, by its id or its name.
+  revokeKey(key) {
+    return this.post('v1/keys/revoke', { key });
+  }
   /// The status page: requests in flight, models, resources, prompt caches.
   activity() {
     return this.get('api/web/activity');

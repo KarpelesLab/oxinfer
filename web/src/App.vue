@@ -22,6 +22,7 @@ import EmbedView from './components/EmbedView.vue';
 import ConnectView from './components/ConnectView.vue';
 import StatusView from './components/StatusView.vue';
 import ClusterView from './components/ClusterView.vue';
+import KeysView from './components/KeysView.vue';
 import UpdateBanner from './components/UpdateBanner.vue';
 
 const WASM_URL = `${import.meta.env.BASE_URL}oxinfer.wasm`;
@@ -48,14 +49,19 @@ const NATIVE_MODES = [
   ['connect', 'Connect apps'],
   ['status', 'Status'],
   ['cluster', 'Cluster'],
+  ['keys', 'Keys'],
 ];
+// What a user key may do (the server refuses it the rest): the models that are downloaded.
+const USER_MODES = NATIVE_MODES.filter(([m]) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'video', 'embed'].includes(m));
 const mode = ref(params.get('mode') || 'chat');
 // null while the backend is being detected.
 const backend = ref(null);
 const native = computed(() => backend.value?.native === true);
-const modes = computed(() => (native.value ? NATIVE_MODES : WASM_MODES));
+const userKey = computed(() => native.value && store.status?.role === 'user');
+const modes = computed(() => (!native.value ? WASM_MODES : userKey.value ? USER_MODES : NATIVE_MODES));
 
 function setMode(m) {
+  if (!modes.value.some(([x]) => x === m)) return;
   mode.value = m;
   const u = new URL(location.href);
   u.searchParams.set('mode', m);
@@ -224,10 +230,16 @@ function resetNativeSystem() {
   nativeSystem.value = systemPrompt({ tools: toolsOn.value, native: store.status?.platform || 'this computer', modelName: chatModelInfo.value?.id || '' });
 }
 
-function saveKey() {
+async function saveKey() {
   store.api.setKey(keyDraft.value.trim());
   keyDraft.value = '';
-  refresh();
+  await refresh();
+  fitMode();
+}
+
+// The page shows what the key it holds may do: a mode that is not one of them gives way.
+function fitMode() {
+  if (!modes.value.some(([m]) => m === mode.value)) mode.value = userKey.value ? 'chat' : 'models';
 }
 
 function onNativeTools(on) {
@@ -245,7 +257,7 @@ onMounted(async () => {
     await refresh();
     startPolling();
     if (!params.get('mode')) mode.value = modelsOf('chat').some((m) => m.loaded) ? 'chat' : 'models';
-    if (!NATIVE_MODES.some(([m]) => m === mode.value)) mode.value = 'models';
+    fitMode();
     resetNativeSystem();
     return;
   }
@@ -268,7 +280,8 @@ onMounted(async () => {
 <template>
   <header class="masthead">
     <h1 class="wordmark">oxinfer</h1>
-    <p v-if="native && store.cluster" class="lede">Models run on this computer and on the {{ store.cluster.members.length - 1 }} other member{{ store.cluster.members.length === 2 ? '' : 's' }} of its cluster, each where it is loaded. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
+    <p v-if="userKey" class="lede">This key runs the models that are already downloaded on {{ store.cluster ? 'this cluster' : 'this server' }}: chat, make images and videos, transcribe, speak, talk or search. Downloading and managing models takes an admin key.</p>
+    <p v-else-if="native && store.cluster" class="lede">Models run on this computer and on the {{ store.cluster.members.length - 1 }} other member{{ store.cluster.members.length === 2 ? '' : 's' }} of its cluster, each where it is loaded. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
     <p v-else-if="native" class="lede">Every model runs on {{ store.status?.platform ? 'this computer' : 'the computer that serves this page' }}. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
     <p v-else class="lede">Chat with a language model or make images, all in this tab. The weights download once and stay in this browser; nothing you type leaves the page.</p>
     <nav class="nav">
@@ -278,7 +291,7 @@ onMounted(async () => {
       <a class="repo" :href="REPO">Source on GitHub</a>
     </nav>
   </header>
-  <UpdateBanner v-if="native && store.api && !store.needKey" />
+  <UpdateBanner v-if="native && store.api && !store.needKey && !userKey" />
 
   <main v-if="!backend" class="layout single" aria-busy="true"><p class="empty pad">Starting…</p></main>
 
@@ -286,8 +299,8 @@ onMounted(async () => {
   <template v-else-if="native">
     <main v-if="store.needKey" class="layout single">
       <form class="keyform" @submit.prevent="saveKey">
-        <h2>This server needs its API key</h2>
-        <p class="hint">It was started with <code>--api-key</code>. The key stays in this browser.</p>
+        <h2>This server needs an API key</h2>
+        <p class="hint">The one it was started with (<code>--api-key</code>), or one made for you (<code>oxinfer keys add</code>, or Keys on this page for an admin). The key stays in this browser.</p>
         <label class="block">API key <input v-model="keyDraft" class="field" type="password" autocomplete="current-password" autofocus /></label>
         <button class="primary" type="submit" :disabled="!keyDraft.trim()">Continue</button>
       </form>
@@ -326,6 +339,7 @@ onMounted(async () => {
       <ConnectView v-else-if="mode === 'connect'" @manage="setMode('models')" />
       <StatusView v-else-if="mode === 'status'" />
       <ClusterView v-else-if="mode === 'cluster'" />
+      <KeysView v-else-if="mode === 'keys'" />
     </template>
   </template>
 

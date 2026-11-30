@@ -17,6 +17,8 @@ const KIND_WORD = { chat: 'chat', image: 'image', transcription: 'speech-to-text
 const word = computed(() => KIND_WORD[props.kind] || props.kind);
 const models = computed(() => modelsOf(props.kind));
 const current = computed(() => models.value.find((m) => m.id === props.modelValue));
+// A user key picks among the models that are downloaded; it loads one by using it.
+const userKey = computed(() => store.status?.role === 'user');
 const cached = ref([]);
 const pick = ref('');
 const quant = ref('');
@@ -47,6 +49,7 @@ function note(m) {
 }
 
 async function loadCache() {
+  if (userKey.value) return;
   try {
     cached.value = (await store.api.cache()).entries;
   } catch {
@@ -114,7 +117,7 @@ const fraction = computed(() => {
 const presets = ref([]);
 const preset = ref('');
 async function loadPresets() {
-  if (props.kind !== 'image') return;
+  if (props.kind !== 'image' || userKey.value) return;
   try {
     presets.value = (await store.api.get('api/web/presets')).data;
   } catch {
@@ -158,11 +161,12 @@ onMounted(() => {
       </p>
       <p v-if="store.cluster && store.placed[current?.id]" class="hint" role="status">{{ store.placed[current.id] }}</p>
       <div v-if="moving && current.load?.total" class="bar" aria-hidden="true"><div class="fill" :style="{ width: `${(fraction * 100).toFixed(1)}%` }"></div></div>
-      <div class="actions">
+      <div v-if="!userKey" class="actions">
         <button v-if="current && !current.loaded && !moving" type="button" class="quiet" @click="loadCurrent">Load now</button>
         <button v-if="current && (current.loaded || moving)" type="button" class="quiet" :disabled="current.busy && !moving" @click="unload">{{ moving ? 'Cancel' : 'Unload' }}</button>
       </div>
     </template>
+    <p v-else-if="userKey" class="hint">No {{ word }} model is downloaded on this server. Setting one up takes an admin key.</p>
     <p v-else class="hint">No {{ word }} model is set up yet. Load one you have downloaded below, or pick one from the catalog.</p>
 
     <template v-if="downloaded.length">
@@ -192,7 +196,7 @@ onMounted(() => {
       <button type="button" class="primary" :disabled="!preset || working" @click="loadPreset">Load preset</button>
     </template>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <p class="hint"><button type="button" class="link" @click="emit('manage')">Browse the catalog and set up models</button></p>
+    <p v-if="!userKey" class="hint"><button type="button" class="link" @click="emit('manage')">Browse the catalog and set up models</button></p>
   </section>
 </template>
 

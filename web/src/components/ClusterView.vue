@@ -29,7 +29,7 @@ const c = computed(() => node.value?.cluster);
 const members = computed(() => c.value?.members || []);
 const totals = computed(() => c.value?.totals);
 const many = computed(() => members.value.length >= 2);
-const readOnly = computed(() => store.info?.admin === false);
+const readOnly = computed(() => store.status?.admin === false);
 // The secret is typed into, and shown by, a page: over plain HTTP from another machine it
 // crosses the network in the clear.
 const plain = computed(() => location.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname));
