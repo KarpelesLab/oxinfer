@@ -24,8 +24,10 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// The suffix of this platform's release archive (`oxinfer-<tag>-<suffix>.tar.gz` / `.zip`), or
 /// None where no binary is published.
 pub fn platform_suffix() -> Option<&'static str> {
-    if cfg!(target_os = "fullrust") {
+    if cfg!(all(target_os = "fullrust", target_arch = "x86_64")) {
         Some("linux-x86_64-static")
+    } else if cfg!(all(target_os = "fullrust", target_arch = "aarch64")) {
+        Some("linux-aarch64-static")
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) {
         Some("linux-x86_64")
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu")) {
