@@ -628,6 +628,17 @@ impl Registry {
         })
     }
 
+    /// Whether the model's files are on this machine's disk, as far as can be told without
+    /// reading them: a path, a repository in the cache with its configuration (or its GGUF
+    /// file), or the cache folder of a repository that has no such file (ZONOS). What a user
+    /// key may load; a folder that turns out to lack a file fails its load, which fetches
+    /// nothing for such a key ([`super::keys::no_fetch`]).
+    pub fn downloaded(&self, spec: &ModelSpec) -> bool {
+        let cache = self.cache_dir.as_deref();
+        local_path(&spec.source, cache).is_some()
+            || (!spec.source.contains(':') && crate::model_cache::folder_of(&spec.source, cache).is_some_and(|f| f.is_dir()))
+    }
+
     /// Where the model's files are on this machine's disk.
     pub fn path_of(&self, spec: &ModelSpec) -> Option<PathBuf> {
         local_path(&spec.source, self.cache_dir.as_deref())

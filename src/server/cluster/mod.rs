@@ -1826,6 +1826,17 @@ impl Cluster {
         })
     }
 
+    /// [`Cluster::gossip_body`] for member `to`, with this server's API keys
+    /// ([`super::keys::Keys::gossip_for`]): their hashes and what the list shows of them, never
+    /// a key. A member of a release that has no keys passes the field over.
+    pub fn gossip_to(&self, to: &str) -> Value {
+        let mut v = self.gossip_body();
+        if let Some(api) = self.api() {
+            v["keys"] = api.keys.gossip_for(to);
+        }
+        v
+    }
+
     /// Takes in what member `from` said of the membership (in its poll, or its answer to one).
     pub fn merge(self: &Arc<Self>, from: &str, v: &Value) {
         let strs = |v: Option<&Value>| -> Vec<String> {
@@ -1844,6 +1855,10 @@ impl Cluster {
         };
         if let Some(f) = v.get("from") {
             self.learn(from, &strs(f.get("addrs")), epoch);
+        }
+        // Its API keys: the cluster's are every member's.
+        if let (Some(k), Some(api)) = (v.get("keys"), self.api()) {
+            api.keys.merge(from, k);
         }
         // The member says whether it can dial this node (in its answer to this node's poll):
         // when it cannot, this node keeps reverse links open to it.
@@ -2470,7 +2485,7 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
         "gossip" if post => {
             let from = member()?;
             c.merge(&from, &body()?);
-            let mut answer = c.gossip_body();
+            let mut answer = c.gossip_to(&from);
             answer["node"] = peer::node_json(api);
             if c.protocol.1 >= PROTOCOL_REVERSE {
                 answer["reverse"] = json!(c.wants_reverse(&from));

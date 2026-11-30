@@ -173,7 +173,7 @@ fn fill(api: &Arc<Api>, w: &WebState, v: &mut Value) {
     let restart = u.restart.get();
     let why_not = if !c.newer {
         None
-    } else if !w.admin {
+    } else if !api.admin() {
         Some("the management API is read-only: a non-loopback address without an API key".to_string())
     } else if restart.is_none() {
         Some("this server runs inside another program, through the oxinfer library or C API".to_string())

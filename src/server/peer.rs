@@ -25,6 +25,18 @@ use std::time::{Duration, Instant};
 /// the request, which `POST /v1/cluster/cancel` takes).
 pub(crate) const FORWARDED: &str = "X-Oxinfer-Forwarded";
 
+/// What ends the name of a request forwarded for a user key ([`super::keys::Role::User`]): the
+/// server that takes it gives it a user key's rights, whatever key or link it came with. It
+/// rides in the name, which every release passes on and gives back to cancel, so that a server
+/// that does not know of keys still takes the request (and does not hold it to the user key's
+/// limits: docs/cluster.md).
+const FOR_USER: &str = "/user";
+
+/// Whether a forwarded request's name says it was taken with a user key.
+pub(crate) fn for_user(name: &str) -> bool {
+    name.ends_with(FOR_USER)
+}
+
 /// The longest a connection to a peer may take to open.
 const CONNECT: Duration = Duration::from_secs(2);
 /// The longest a peer may take to answer `GET /v1/cluster`, and to take a request's bytes.
@@ -341,11 +353,14 @@ pub(crate) struct Plan {
     /// 0: this machine, `i + 1`: peer `i`.
     pub order: Vec<usize>,
     /// The model's id without its profile.
-    model: String,
+    pub model: String,
     key: Option<u64>,
     /// The model is listed nowhere and may be listed on request: a machine that cannot take it
     /// (no memory, no disk, cannot fetch it) passes it on.
     pub auto: bool,
+    /// The request is a user key's: it goes only where the model is downloaded, and is
+    /// forwarded as such.
+    pub user: bool,
     /// The request counted on the first machine of `order` from the moment it was chosen, so
     /// that requests arriving together do not all see it idle.
     first: std::cell::RefCell<Option<KeyGuard>>,
@@ -928,7 +943,7 @@ impl Peer {
 
     /// A member's poll: this node's view of the cluster out, the member's state and view back.
     fn gossip(&self, c: &Arc<Cluster>) -> Result<(u16, Vec<u8>), (bool, std::io::Error)> {
-        let body = c.gossip_body().to_string();
+        let body = c.gossip_to(&self.addr).to_string();
         let headers = [("Content-Type", "application/json"), (FORWARDED, "poll")];
         let mut r = self.exchange("POST", "/v1/cluster/gossip", &headers, body.as_bytes(), Some(ANSWER), &mut |_| {})?;
         let out = r.read_all(4 << 20).map_err(|e| (true, e))?;
@@ -988,6 +1003,15 @@ impl Peer {
             })).collect::<Vec<_>>()).unwrap_or_default(),
         })
     }
+}
+
+/// The bytes of `model` in the cache a machine advertises (`disk` of its `GET /v1/cluster`);
+/// None when it is not there.
+fn cached_bytes(raw: &Value, model: &str) -> Option<u64> {
+    raw.get("disk")
+        .and_then(Value::as_array)
+        .and_then(|d| d.iter().find(|e| e.get("model").and_then(Value::as_str) == Some(model)))
+        .and_then(|e| e.get("bytes").and_then(Value::as_u64))
 }
 
 fn parse_info(v: &Value) -> Option<Info> {
@@ -1182,7 +1206,34 @@ impl Peers {
         }
     }
 
-    pub fn plan(self: &Arc<Self>, api: &Api, req: &ApiRequest, path: &str) -> Option<Plan> {
+    /// Whether a machine that answers lists model `id` and has it loaded or on its disk (what a
+    /// user key may use there). A peer that does not say whether the files are on its disk (an
+    /// older release) counts only while the model is loaded.
+    pub fn has_downloaded(&self, id: &str) -> bool {
+        self.peers().iter().any(|p| {
+            !p.is_gone()
+                && p.model(id)
+                    .is_some_and(|m| m.loaded || m.entry.get("on_disk").and_then(Value::as_bool) == Some(true))
+        })
+    }
+
+    /// Whether a machine that answers and takes the models requests name has model `id` in its
+    /// cache (unlisted).
+    pub fn has_cached(&self, id: &str) -> bool {
+        self.peers().iter().any(|p| {
+            let st = lock(&p.st);
+            st.up
+                && !p.is_gone()
+                && st
+                    .info
+                    .as_ref()
+                    .is_some_and(|i| i.auto_models && cached_bytes(&i.raw, id).is_some())
+        })
+    }
+
+    /// Where a request runs (None: here, as if there were no other machine). `user`: the
+    /// request is a user key's, and goes only where the model is loaded or on disk.
+    pub fn plan(self: &Arc<Self>, api: &Api, req: &ApiRequest, path: &str, user: bool) -> Option<Plan> {
         let list = self.peers();
         if !list.iter().any(|p| !p.is_gone())
             || req.forwarded.is_some()
@@ -1209,10 +1260,11 @@ impl Peers {
                     model,
                     key: None,
                     auto: false,
+                    user,
                     first: Default::default(),
                 });
             }
-            return self.plan_auto(api, req, path, &model);
+            return self.plan_auto(api, req, path, &model, user);
         }
         if remote.iter().all(Option::is_none) {
             return None;
@@ -1232,6 +1284,7 @@ impl Peers {
                 model,
                 key: None,
                 auto: false,
+                user,
                 first: Default::default(),
             });
         }
@@ -1294,6 +1347,16 @@ impl Peers {
                 at: i + 1,
             });
         }
+        // A user key's request: never to a machine that would have to download the model.
+        if user {
+            let downloaded = |c: &Cand| match c.at {
+                0 => local.as_ref().is_some_and(|m| m.loaded || api.models.downloaded(&m.spec)),
+                i => remote[i - 1]
+                    .as_ref()
+                    .is_some_and(|m| m.loaded || m.entry.get("on_disk").and_then(Value::as_bool) == Some(true)),
+            };
+            cands.retain(downloaded);
+        }
         rank(&mut cands);
         if std::env::var_os("OXINFER_PEER_DEBUG").is_some() {
             let r = lock(&self.routes);
@@ -1322,6 +1385,7 @@ impl Peers {
             model,
             key,
             auto: false,
+            user,
             first: std::cell::RefCell::new(first),
         })
     }
@@ -1335,17 +1399,12 @@ impl Peers {
     /// A chat model whose files two or more machines have, none of which it fits whole, goes
     /// to one of those first: it may run it split with another ([`super::cluster::auto`]), and
     /// passes the request on when it cannot.
-    fn plan_auto(&self, api: &Api, req: &ApiRequest, path: &str, model: &str) -> Option<Plan> {
+    fn plan_auto(&self, api: &Api, req: &ApiRequest, path: &str, model: &str, user: bool) -> Option<Plan> {
         if !api.may_admit(req) || !super::registry::auto_name(model) {
             return None;
         }
         let list = self.peers();
-        let on_disk = |raw: &Value| {
-            raw.get("disk")
-                .and_then(Value::as_array)
-                .and_then(|d| d.iter().find(|e| e.get("model").and_then(Value::as_str) == Some(model)))
-                .and_then(|e| e.get("bytes").and_then(Value::as_u64))
-        };
+        let on_disk = |raw: &Value| cached_bytes(raw, model);
         let here = api.models.estimate_id(model);
         let there: Vec<Option<u64>> = list
             .iter()
@@ -1392,7 +1451,13 @@ impl Peers {
                 i + 1,
             ));
         }
-        if cands.len() < 2 {
+        // A user key's request: only where the files are (no machine downloads for it).
+        if user {
+            cands.retain(|c| !c.2);
+            if !cands.iter().any(|c| c.7 != 0) {
+                return None;
+            }
+        } else if cands.len() < 2 {
             return None;
         }
         let split = need > 0
@@ -1417,6 +1482,7 @@ impl Peers {
             model: model.to_string(),
             key: None,
             auto: true,
+            user,
             first: Default::default(),
         })
     }
@@ -1472,7 +1538,7 @@ impl Peers {
             }
         };
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{}-{conn}", self.me);
+        let name = format!("{}-{conn}{}", self.me, if plan.user { FOR_USER } else { "" });
         // A cancel (the status page's) ends the connection, and with it the peer's work; so
         // does the peer going away.
         let task = activity::current();

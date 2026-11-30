@@ -428,6 +428,8 @@ pub(super) fn create(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
     // As created: the job may have moved on by the time the thread below has started.
     let created = job.to_json();
     let (api2, j) = (api.clone(), job.clone());
+    // (A user key's job fetches nothing, on its own thread as on the request's.)
+    let no_fetch = super::keys::no_fetch_now();
     std::thread::Builder::new()
         .name("oxinfer-video".into())
         .spawn(move || {
@@ -435,7 +437,7 @@ pub(super) fn create(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output> {
             if log {
                 eprintln!("[video {}: {}]", j.id, j.model);
             }
-            let r = run(&api2, &j, r);
+            let r = super::keys::no_fetch_if(no_fetch, || run(&api2, &j, r));
             let cancelled = j.cancel.load(Ordering::Relaxed);
             j.set(|s| {
                 s.finished = Some(Instant::now());

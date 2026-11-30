@@ -1198,3 +1198,249 @@ fn an_older_member_has_no_reverse_links() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// [`request`] with an API key.
+fn request_as(addr: SocketAddr, method: &str, path: &str, body: &str, key: Option<&str>) -> (u16, Value) {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let auth = key.map(|k| format!("Authorization: Bearer {k}\r\n")).unwrap_or_default();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, rest) = text.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (
+        status,
+        serde_json::from_str(rest).unwrap_or_else(|_| Value::String(rest.to_string())),
+    )
+}
+
+/// What a member takes key `key` for: `admin`, `user`, or None (refused).
+fn role_on(n: &Node, key: &str) -> Option<&'static str> {
+    let (status, v) = request_as(n.addr(), "GET", "/v1/keys", "", Some(key));
+    match (status, v.pointer("/error/code").and_then(Value::as_str)) {
+        (200, _) => Some("admin"),
+        (403, Some("forbidden_for_user_key")) => Some("user"),
+        (401, _) => None,
+        other => panic!("GET /v1/keys: {other:?} {v}"),
+    }
+}
+
+fn make_key(n: &Node, name: &str, role: &str, with: Option<&str>) -> String {
+    let (status, v) = request_as(n.addr(), "POST", "/v1/keys", &json!({"name": name, "role": role}).to_string(), with);
+    assert_eq!(status, 200, "{v}");
+    v["key"].as_str().unwrap().to_string()
+}
+
+/// The record of key `name` in a member's store file.
+fn stored_key(dir: &std::path::Path, name: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("keys/keys.json")).ok()?).ok()?;
+    v["keys"].as_array()?.iter().find(|k| k["name"] == name).cloned()
+}
+
+/// The keys of a cluster are every member's: the ones two members made before they met both
+/// work on both, and on a member that joins later; a user key's request for a model another
+/// member has runs there, and keeps the key's limits; a revocation reaches every member, and a
+/// member that was down when it happened comes back with its old copy and does not bring the
+/// key back; a member that leaves keeps the keys it knew, and hears of no later change.
+#[test]
+fn the_keys_of_a_cluster() {
+    let tmp = super::super::keys::tests::TempDir::new("cluster");
+    let model = tmp.0.join("model");
+    crate::inkling::tiny::write_tiny(&model, 5).unwrap();
+    let m = model.display();
+    let dir = |n: &str| tmp.0.join(n);
+    let cache = tmp.0.join("cache");
+    let keyed = |n: &str, opts: &str| {
+        let d = dir(n);
+        let keys = d.join("keys");
+        node_in(d, &format!("cache_dir={}; {opts}", cache.display()), |o| o.keys_dir = Some(keys))
+    };
+    // a has a model on its disk, and lists one that is not downloaded.
+    let a = keyed("a", &format!("model=only-a={m},device=cpu; model=ghost=org/ghost-of-a,device=cpu"));
+    let b = keyed("b", "");
+    // Each makes a key before they know of each other.
+    let ka = make_key(&a, "from-a", "user", None);
+    let kb = make_key(&b, "from-b", "admin", None);
+    assert_eq!((role_on(&a, &ka), role_on(&b, &kb)), (Some("user"), Some("admin")));
+    assert_eq!((role_on(&a, &kb), role_on(&b, &ka)), (None, None));
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    // b took the cluster's key and kept its own, which a now has too.
+    wait_for("both keys work on both", || {
+        role_on(&a, &kb) == Some("admin")
+            && role_on(&b, &ka) == Some("user")
+            && role_on(&a, &ka) == Some("user")
+            && role_on(&b, &kb) == Some("admin")
+    });
+    // Only hashes went: neither store holds a key.
+    for n in ["a", "b"] {
+        wait_for("the store is written", || {
+            stored_key(&dir(n), "from-a").is_some() && stored_key(&dir(n), "from-b").is_some()
+        });
+        let text = std::fs::read_to_string(dir(n).join("keys/keys.json")).unwrap();
+        assert!(!text.contains(&ka) && !text.contains(&kb), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir(n).join("keys/keys.json")).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    // The user key, asked of b, for a model only a has: run by a.
+    wait_for("b lists only-a", || {
+        let (_, v) = request_as(b.addr(), "GET", "/v1/models", "", Some(&ka));
+        v["data"].as_array().is_some_and(|d| d.iter().any(|x| x["id"] == "only-a"))
+    });
+    let body = json!({"model": "only-a", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 6, "temperature": 0});
+    let (status, v) = request_as(b.addr(), "POST", "/v1/chat/completions", &body.to_string(), Some(&ka));
+    assert_eq!(status, 200, "{v}");
+    assert!(v["choices"][0]["message"]["content"].is_string(), "{v}");
+    assert!(loaded(&a, "only-a") && !loaded(&b, "only-a"));
+    // Streamed too.
+    let mut streamed = body.clone();
+    streamed["stream"] = json!(true);
+    let (status, v) = request_as(b.addr(), "POST", "/v1/chat/completions", &streamed.to_string(), Some(&ka));
+    assert!(status == 200 && v.as_str().is_some_and(|s| s.contains("[DONE]")), "{v}");
+    // A model a lists without having it: not the user key's, from b or from a, and not in
+    // its lists. (That a member then fetches nothing: `a_user_key_downloads_nothing`.)
+    for n in [&a, &b] {
+        let mut ghost = body.clone();
+        ghost["model"] = json!("ghost");
+        let (status, v) = request_as(n.addr(), "POST", "/v1/chat/completions", &ghost.to_string(), Some(&ka));
+        assert_eq!((status, v["error"]["code"].as_str()), (404, Some("model_not_available")), "{v}");
+        let (_, v) = request_as(n.addr(), "GET", "/v1/models", "", Some(&ka));
+        assert!(v["data"].as_array().unwrap().iter().all(|x| x["id"] != "ghost"), "{v}");
+        let (status, v) = request_as(n.addr(), "GET", "/v1/cluster/models", "", Some(&ka));
+        assert_eq!(status, 200, "{v}");
+        let ids: Vec<&str> = v["models"].as_array().unwrap().iter().filter_map(|x| x["id"].as_str()).collect();
+        assert_eq!(ids, ["only-a"], "{v}");
+        assert!(
+            v["models"][0].get("source").is_none() && v["downloads"].as_array().unwrap().is_empty(),
+            "{v}"
+        );
+    }
+    assert!(!loaded(&a, "ghost"));
+    // The cluster's management is not the user key's on any member, and is the admin key's.
+    for n in [&a, &b] {
+        for (method, path) in [
+            ("GET", "/v1/cluster"),
+            ("POST", "/v1/cluster/secret"),
+            ("POST", "/v1/cluster/leave"),
+            ("POST", "/v1/cluster/forget"),
+            ("POST", "/v1/cluster/models/load"),
+            ("POST", "/v1/cluster/models/unload"),
+            ("POST", "/v1/cluster/downloads"),
+            ("POST", "/v1/cluster/node/load"),
+            ("POST", "/v1/keys"),
+            ("POST", "/v1/keys/revoke"),
+        ] {
+            let body = r#"{"model": "only-a", "id": "only-a", "key": "from-b"}"#;
+            let (status, v) = request_as(n.addr(), method, path, body, Some(&ka));
+            assert_eq!(
+                (status, v["error"]["code"].as_str()),
+                (403, Some("forbidden_for_user_key")),
+                "{method} {path}: {v}"
+            );
+        }
+        assert_eq!(request_as(n.addr(), "GET", "/v1/cluster", "", Some(&kb)).0, 200);
+        let (status, v) = request_as(n.addr(), "POST", "/v1/cluster/secret", "{}", Some(&kb));
+        assert!(status == 200 && v["secret"].is_string(), "{v}");
+    }
+    assert_eq!(a.cluster()["cluster"]["members"].as_array().unwrap().len(), 2);
+    assert!(loaded(&a, "only-a"));
+
+    // c joins with a key of its own: it takes the cluster's two, and the cluster takes its one.
+    let mut c = keyed("c", "");
+    let kc = make_key(&c, "from-c", "user", None);
+    c.join(&b);
+    wait_for("c is a member", || up(&a, &c) && up(&c, &a) && up(&b, &c) && up(&c, &b));
+    wait_for("three keys on three members", || {
+        [&a, &b, &c]
+            .iter()
+            .all(|n| role_on(n, &ka) == Some("user") && role_on(n, &kb) == Some("admin") && role_on(n, &kc) == Some("user"))
+    });
+    // A key made on a member with the admin key another member made.
+    let kd = make_key(&c, "made-on-c", "user", Some(&kb));
+    wait_for("the new key reaches a and b", || {
+        role_on(&a, &kd) == Some("user") && role_on(&b, &kd) == Some("user")
+    });
+
+    // c goes down. Its store says the key from a is good.
+    wait_for("c wrote its copy", || {
+        stored_key(&dir("c"), "made-on-c").is_some() && stored_key(&dir("c"), "from-a").is_some()
+    });
+    let c_node = c.id();
+    c.stop();
+    drop(c);
+    wait_for("c is seen down", || a.sees(&c_node).is_some_and(|m| m["state"] == "down"));
+    assert!(stored_key(&dir("c"), "from-a").unwrap()["revoked"].is_null());
+    // The key is revoked on b, with the admin key a did not make: a refuses it too.
+    let (status, v) = request_as(b.addr(), "POST", "/v1/keys/revoke", r#"{"key": "from-a"}"#, Some(&kb));
+    assert!(status == 200 && v["revoked"].as_u64().is_some() && v["already"] == false, "{v}");
+    assert_eq!(role_on(&b, &ka), None);
+    wait_for("a refuses the revoked key", || role_on(&a, &ka).is_none());
+    wait_for("a wrote the revocation", || {
+        stored_key(&dir("a"), "from-a").is_some_and(|k| !k["revoked"].is_null())
+    });
+    let (status, v) = request_as(a.addr(), "POST", "/v1/chat/completions", &body.to_string(), Some(&ka));
+    assert_eq!((status, v["error"]["code"].as_str()), (401, Some("invalid_api_key")), "{v}");
+    // c comes back with its old copy: the key stays revoked on a and b at every moment, and
+    // is revoked on c once it has talked to one of them.
+    let c = keyed("c", "");
+    assert_eq!(c.id(), c_node);
+    wait_for("c refuses the revoked key", || {
+        assert_eq!(
+            (role_on(&a, &ka), role_on(&b, &ka)),
+            (None, None),
+            "the old copy brought the key back"
+        );
+        role_on(&c, &ka).is_none()
+    });
+    wait_for("c wrote the revocation", || {
+        stored_key(&dir("c"), "from-a").is_some_and(|k| !k["revoked"].is_null())
+    });
+    wait_for("c is back", || up(&a, &c) && up(&c, &a) && up(&b, &c) && up(&c, &b));
+    // Some more rounds of gossip: nothing comes back, and the other keys are as they were.
+    std::thread::sleep(Duration::from_millis(600));
+    for n in [&a, &b, &c] {
+        assert_eq!(role_on(n, &ka), None);
+        assert_eq!(
+            (role_on(n, &kb), role_on(n, &kc), role_on(n, &kd)),
+            (Some("admin"), Some("user"), Some("user"))
+        );
+        let (_, list) = request_as(n.addr(), "GET", "/v1/keys", "", None);
+        assert_eq!(list["data"].as_array().unwrap().len(), 4, "{list}");
+        assert!(!list.to_string().contains("hash"), "{list}");
+    }
+    // The last use of a key travels as well (to the minute).
+    wait_for("the admin key's use is known on every member", || {
+        [&a, &b, &c].iter().all(|n| {
+            let (_, list) = request_as(n.addr(), "GET", "/v1/keys", "", None);
+            let rows = list["data"].as_array().unwrap();
+            rows.iter().any(|k| k["name"] == "from-b" && k["last_used"].as_u64().is_some())
+        })
+    });
+
+    // c leaves: it keeps the keys it knew, and does not hear of what the cluster does next.
+    assert_eq!(request_as(c.addr(), "POST", "/v1/cluster/leave", "{}", Some(&kb)).0, 200);
+    wait_for("c is forgotten", || a.sees(&c_node).is_none() && b.sees(&c_node).is_none());
+    wait_for("c is alone", || c.cluster()["cluster"]["members"].as_array().unwrap().len() == 1);
+    assert_eq!(request_as(a.addr(), "POST", "/v1/keys/revoke", r#"{"key": "from-c"}"#, None).0, 200);
+    wait_for("b refuses the key", || role_on(&b, &kc).is_none());
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        role_on(&c, &kc),
+        Some("user"),
+        "c left before the revocation: its copy is its own now"
+    );
+    assert_eq!(role_on(&c, &kb), Some("admin"));
+}

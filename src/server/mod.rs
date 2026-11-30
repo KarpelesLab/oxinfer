@@ -45,6 +45,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod activity;
 pub mod cluster;
 pub mod http;
+pub mod keys;
+#[cfg(test)]
+mod keys_tests;
 mod learn;
 mod media;
 mod openai;
@@ -58,6 +61,7 @@ mod video;
 pub mod web;
 
 pub use activity::{RequestInfo, Stage as RequestStage};
+pub use keys::Role as KeyRole;
 pub use peer::PeerSpec;
 pub use registry::Kind;
 pub use status::PromptCacheCleared;
@@ -239,8 +243,15 @@ impl ModelSpec {
 pub struct ServerOptions {
     /// The models clients may use (key `model`, repeatable).
     pub models: Vec<ModelSpec>,
-    /// Requests must carry `Authorization: Bearer KEY` (key `api_key`).
+    /// Requests must carry `Authorization: Bearer KEY` (key `api_key`): this key, which may do
+    /// everything, or a stored one ([`ServerOptions::keys_dir`]).
     pub api_key: Option<String>,
+    /// Where the API keys made while the server runs are stored (key `keys_dir`: a directory,
+    /// created private; `auto`, the default, for `~/.cache/oxinfer/keys`; `none` keeps them in
+    /// memory only): admin keys, and user keys that run inference on the models that are
+    /// already downloaded and nothing else (`POST /v1/keys`, `oxinfer keys`; see [`keys`]).
+    /// Once the store holds a key, a non-loopback listener takes no request without one.
+    pub keys_dir: Option<PathBuf>,
     /// `Access-Control-Allow-Origin` value (`*` or an origin) for browser clients; None: no CORS
     /// headers (key `cors`).
     pub cors: Option<String>,
@@ -371,6 +382,8 @@ impl Default for ServerOptions {
         Self {
             models: Vec::new(),
             api_key: None,
+            // (The library's own tests keep to themselves: no store but the one a test names.)
+            keys_dir: (!cfg!(test)).then(keys::default_dir),
             cors: None,
             max_body: 16 << 20,
             preload: false,
@@ -424,6 +437,7 @@ impl ServerOptions {
     pub const KEYS: &'static [&'static str] = &[
         "model",
         "api_key",
+        "keys_dir",
         "cors",
         "max_body_mb",
         "preload",
@@ -470,6 +484,13 @@ impl ServerOptions {
         match key {
             "model" | "models" => self.models.push(ModelSpec::parse(value)?),
             "api_key" => self.api_key = opt_str(value),
+            "keys_dir" => {
+                self.keys_dir = match value {
+                    "none" | "off" | "0" => None,
+                    "" | "auto" | "on" | "1" => Some(keys::default_dir()),
+                    v => Some(PathBuf::from(v)),
+                }
+            }
             "cors" => self.cors = opt_str(value),
             "max_body_mb" => self.max_body = (num(value)? * (1u64 << 20) as f64) as usize,
             "preload" => self.preload = parse_bool(key, value)?,
@@ -622,7 +643,8 @@ pub struct ApiRequest {
     pub query: String,
     /// The `Content-Type` header (JSON or `multipart/form-data`).
     pub content_type: Option<String>,
-    /// The `Authorization` header (`Bearer KEY`), checked when [`ServerOptions::api_key`] is set.
+    /// The `Authorization` header (`Bearer KEY`): [`ServerOptions::api_key`], or a stored key
+    /// ([`ServerOptions::keys_dir`]).
     pub authorization: Option<String>,
     /// The `Origin` and `Host` headers, checked by the web GUI's management API.
     pub origin: Option<String>,
@@ -636,7 +658,9 @@ pub struct ApiRequest {
     pub session: Option<String>,
     /// Another oxinfer server forwarded the request (the `X-Oxinfer-Forwarded` header, that
     /// server's name for the request): it runs here, whatever [`ServerOptions::peers`] says, and
-    /// that server can cancel it by this name (`POST /v1/cluster/cancel`).
+    /// that server can cancel it by this name (`POST /v1/cluster/cancel`). A name that ends in
+    /// `/user` is a request that server took with a user key: it has a user key's rights here
+    /// too, whatever key or link it arrives with.
     pub forwarded: Option<String>,
     /// The request came over a cluster link from this member (its node id), which the link
     /// authenticated: it stands in for the API key.
@@ -862,6 +886,8 @@ pub struct Api {
     peers: Arc<peer::Peers>,
     /// This server's part in a cluster ([`ServerOptions::cluster`]).
     cluster: Arc<cluster::Cluster>,
+    /// The stored API keys ([`ServerOptions::keys_dir`]).
+    keys: keys::Keys,
 }
 
 impl Api {
@@ -889,7 +915,9 @@ impl Api {
         models.session_cache = opts.session_cache;
         let peers = peer::Peers::new(&opts)?;
         let cluster = cluster::Cluster::new(&opts)?;
+        let keys = keys::Keys::open(opts.keys_dir.clone())?;
         let api = Arc::new(Api {
+            keys,
             peers,
             cluster,
             models,
@@ -914,6 +942,7 @@ impl Api {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 let Some(api) = weak.upgrade() else { break };
                 api.models.sweep(api.opts.idle_unload);
+                api.keys.flush(false);
             }
         });
         api.cluster.attach(&api)?;
@@ -953,9 +982,31 @@ impl Api {
     }
 
     /// Whether the web GUI's management API is read-only: [`ServerOptions::web`] on a
-    /// non-loopback address without an API key (see [`web`]).
+    /// non-loopback address without an API key, neither the server's own nor a stored one (see
+    /// [`web`]).
     pub fn web_read_only(&self) -> bool {
-        self.web.as_ref().is_some_and(web::WebState::read_only)
+        self.web.is_some() && !self.admin()
+    }
+
+    /// Makes an API key ([`ServerOptions::keys_dir`]): the key, which is not kept (only its
+    /// SHA-256 is), so this is the one time it is known. `name`: what the list shows (default:
+    /// `key-` and the key's id).
+    pub fn add_key(&self, name: Option<&str>, role: KeyRole) -> Result<String> {
+        self.keys
+            .add(name, role)
+            .map(|(key, _)| key)
+            .map_err(|e| anyhow::anyhow!(e.message))
+    }
+
+    /// Revokes the stored key `which` names (its name, its id or the beginning of its id).
+    pub fn revoke_key(&self, which: &str) -> Result<()> {
+        self.keys.revoke(which).map(|_| ()).map_err(|e| anyhow::anyhow!(e.message))
+    }
+
+    /// The stored keys as `GET /v1/keys` lists them: id, name, role, created, last used,
+    /// revoked. Never a key or its hash.
+    pub fn keys(&self) -> Value {
+        self.keys.list()
     }
 
     /// Writes a chat model's waiting prompt-cache snapshot on another thread, after the response
@@ -1102,21 +1153,155 @@ impl Api {
         if path == "/v1/cluster/hello" && req.method.eq_ignore_ascii_case("GET") {
             return Ok(Output::Full(ApiResponse::json(200, &cluster::hello(self))));
         }
-        self.check_auth(req)?;
+        let access = self.access(req)?;
         if req.body.len() > self.opts.max_body {
             return Err(ApiError::new(413, format!("request body over {} bytes", self.opts.max_body)));
+        }
+        if access == keys::Access::User {
+            return self.route_user(req, &path);
+        }
+        if let Some(out) = keys::route(self, req, &path) {
+            return out;
         }
         // The cluster's models and their management: they name a model without being a request
         // for it (nothing below is to list it here or to send the request elsewhere).
         if let Some(out) = cluster::models::route(self, req, &path) {
             return out;
         }
+        self.route_model(req, &path, false)
+    }
+
+    /// A user key's request ([`keys::Role::User`]): inference, on a model that is downloaded.
+    /// Everything else is refused before it is looked at, and nothing the request does on this
+    /// thread reaches the hub ([`keys::no_fetch`]).
+    fn route_user(self: &Arc<Self>, req: &ApiRequest, path: &str) -> ApiResult<Output> {
+        let get = req.method.eq_ignore_ascii_case("GET");
+        let post = req.method.eq_ignore_ascii_case("POST");
+        let delete = req.method.eq_ignore_ascii_case("DELETE");
+        let inference = matches!(
+            path,
+            "/v1/chat/completions"
+                | "/v1/messages"
+                | "/v1/messages/count_tokens"
+                | "/v1/completions"
+                | "/v1/embeddings"
+                | "/v1/images/generations"
+                | "/v1/images/edits"
+                | "/v1/audio/transcriptions"
+                | "/v1/audio/translations"
+                | "/v1/audio/speech"
+                | "/v1/audio/isolations"
+                | "/v1/images/depth"
+                | "/v1/ocr"
+                | "/v1/videos"
+                | "/v1/videos/depth"
+                | "/v1/videos/generations"
+        );
+        // The model lists: what this key can use, without the profiles.
+        if get && path == "/v1/models" {
+            return Ok(Output::Full(ApiResponse::json(200, &self.models_json_user(req))));
+        }
+        if get && let Some(id) = path.strip_prefix("/v1/models/") {
+            let list = self.models_json_user(req);
+            let mut m = list["data"]
+                .as_array()
+                .and_then(|d| d.iter().find(|m| m["id"] == id).cloned())
+                .ok_or_else(|| ApiError::new(404, format!("the model {id:?} does not exist")).code("model_not_found"))?;
+            if let Some(v) = speech::loaded_voices(self, id) {
+                m["voices"] = v;
+            }
+            return Ok(Output::Full(ApiResponse::json(200, &m)));
+        }
+        if get && path == "/v1/cluster/models" {
+            return Ok(Output::Full(ApiResponse::json(200, &cluster::models::catalogue_user(self, req))));
+        }
+        let allowed = (inference && post)
+            || (get && matches!(path, "/v1/audio/voices" | "/v1/videos"))
+            // A video job: its state, its files, its end.
+            || ((get || post || delete) && path.starts_with("/v1/videos/"));
+        if !allowed {
+            // (The method of an inference endpoint is the endpoint's own error.)
+            if inference {
+                return Err(ApiError::new(405, format!("{} is not allowed on {path}", req.method)));
+            }
+            return Err(keys::forbidden(&format!("{} {}", req.method, req.path)));
+        }
+        if let Some(name) = requested_model(req) {
+            // A profile is logged and trained from: not a user key's.
+            let id = if self.opts.learn_dir.is_some() {
+                learn::base_model(&name)
+            } else {
+                &name
+            };
+            if id != name && !self.user_can_use(req, &name) {
+                return Err(keys::forbidden(&format!("the profile of {name:?}")));
+            }
+            if !self.user_can_use(req, id) {
+                return Err(keys::not_available(id, "it is not downloaded on a machine this server can use"));
+            }
+        }
+        // A load that would have needed the hub is the same answer, whatever it lacked (a part
+        // of the model, its projector, a draft model, a LoRA).
+        let fix = |e: ApiError| {
+            if keys::stopped_fetch(&e) {
+                keys::not_available(&requested_model(req).unwrap_or_default(), &e.message)
+            } else {
+                e
+            }
+        };
+        match keys::no_fetch(|| self.route_model(req, path, true)).map_err(fix)? {
+            Output::Stream { content_type, producer } => Ok(Output::Stream {
+                content_type,
+                producer: Box::new(move |sink| keys::no_fetch(|| producer(sink))),
+            }),
+            full => Ok(full),
+        }
+    }
+
+    /// Whether a user key may name model `id`: it is downloaded where the request can run. A
+    /// listed model that is loaded or whose files are on this disk; one a peer or a member
+    /// lists and has loaded or on its disk; and where requests may list models
+    /// ([`ServerOptions::auto_models`]), one that is in this machine's cache or in the cache of
+    /// a member that takes such requests.
+    pub(crate) fn user_can_use(&self, req: &ApiRequest, id: &str) -> bool {
+        if let Some(m) = self.models.status().into_iter().find(|m| m.spec.id == id)
+            && (m.loaded || self.models.downloaded(&m.spec))
+        {
+            return true;
+        }
+        if self.peers.has_downloaded(id) {
+            return true;
+        }
+        self.models.find(id).is_err()
+            && self.may_admit(req)
+            && registry::auto_name(id)
+            && (ModelSpec::new(id).is_ok_and(|s| self.models.downloaded(&s)) || self.peers.has_cached(id))
+    }
+
+    /// `/v1/models` for a user key: the models it can use ([`Api::user_can_use`]).
+    fn models_json_user(&self, req: &ApiRequest) -> Value {
+        let mut v = self.models_json();
+        if let Some(data) = v["data"].as_array_mut() {
+            data.retain(|m| m["id"].as_str().is_some_and(|id| self.user_can_use(req, id)));
+            for m in data {
+                if let Some(o) = m.as_object_mut() {
+                    o.remove("profiles");
+                }
+            }
+        }
+        v
+    }
+
+    /// A request for a model, or for anything else the endpoints below serve, once its rights
+    /// are settled (`user`: a user key's, which lists and loads only what is downloaded).
+    fn route_model(self: &Arc<Self>, req: &ApiRequest, path: &str, user: bool) -> ApiResult<Output> {
+        let path = path.to_string();
         // A model that fits no member whole is split between two (the first layers here).
         cluster::auto::split_for(self, req, &path)?;
         // Where it runs: here, or on a peer.
-        let plan = self.peers.plan(self, req, &path);
+        let plan = self.peers.plan(self, req, &path, user);
         if plan.as_ref().is_none_or(|p| p.order.first() == Some(&0) && !p.auto) {
-            self.admit(req)?;
+            self.admit(req, user)?;
         }
         let post = req.method.eq_ignore_ascii_case("POST");
         let kind = activity::kind_of(&path).filter(|_| post);
@@ -1198,6 +1383,14 @@ impl Api {
         let Some(plan) = plan else {
             return self.dispatch(req, path).map(|o| (o, None));
         };
+        // A user key's request with nowhere to go: the machines that have the model downloaded
+        // do not answer (or stopped saying they have it since the request was let in).
+        if plan.user && plan.order.is_empty() {
+            return Err(keys::not_available(
+                &plan.model,
+                "no machine that answers now has it loaded or on its disk",
+            ));
+        }
         // A machine without the memory or the disk for a model listed on request, or that
         // cannot fetch it, passes the request on.
         let pass = |status: u16| plan.auto && matches!(status, 404 | 507);
@@ -1206,7 +1399,7 @@ impl Api {
             let more = n + 1 < plan.order.len();
             if at == 0 {
                 if plan.auto || n > 0 {
-                    match self.admit(req) {
+                    match self.admit(req, plan.user) {
                         Err(e) if more && pass(e.status) => {
                             last = Some(e);
                             continue;
@@ -1323,8 +1516,9 @@ impl Api {
     }
 
     /// Lists the model the request names when it is not listed and may be
-    /// ([`ServerOptions::auto_models`], [`registry::Registry::admit`]).
-    fn admit(&self, req: &ApiRequest) -> ApiResult<()> {
+    /// ([`ServerOptions::auto_models`], [`registry::Registry::admit`]). For a user key
+    /// (`user`), only a model whose files are on this disk: nothing is planned or fetched.
+    fn admit(&self, req: &ApiRequest, user: bool) -> ApiResult<()> {
         if !self.may_admit(req) {
             return Ok(());
         }
@@ -1335,12 +1529,15 @@ impl Api {
         } else {
             &id
         };
+        if user && !(self.models.find(id).is_ok() || ModelSpec::new(id).is_ok_and(|s| self.models.downloaded(&s))) {
+            return Ok(());
+        }
         self.models.admit(id)
     }
 
     /// Whether this request may list a model ([`ServerOptions::auto_models`]).
     fn may_admit(&self, req: &ApiRequest) -> bool {
-        if !self.opts.auto_models || !(self.loopback || self.opts.api_key.is_some() || req.cluster.is_some()) {
+        if !self.opts.auto_models || !(self.admin() || req.cluster.is_some()) {
             return false;
         }
         // A page of another site (its own Origin), or one whose name resolves to this loopback
@@ -1372,9 +1569,12 @@ impl Api {
         }
     }
 
-    /// Whether this server's models may be managed: a loopback listener, or an API key.
+    /// Whether this server's models may be managed by a request that is not a user key's
+    /// ([`Api::access`]): a loopback listener, or an API key (the server's own, or stored
+    /// ones: from the first, a non-loopback listener takes no request without a key, so one
+    /// that is not a user key's is an admin's).
     pub(crate) fn admin(&self) -> bool {
-        self.loopback || self.opts.api_key.is_some()
+        self.loopback || self.opts.api_key.is_some() || self.keys.any()
     }
 
     /// The management API's rules ([`web`]) for a `/v1` endpoint that reads (`write` false) or
@@ -1412,28 +1612,71 @@ impl Api {
             )
             .code("read_only"));
         }
+        // (A user key's requests do not come this far: [`Api::route_user`]. Should one, it is
+        // refused here.)
+        if self.access(req)? == keys::Access::User {
+            return Err(keys::forbidden(&format!("{} {}", req.method, req.path)));
+        }
         Ok(())
     }
 
-    fn check_auth(&self, req: &ApiRequest) -> ApiResult<()> {
-        // (A cluster member: its link's certificate, which only holders of the secret have.)
-        if req.cluster.is_some() {
-            return Ok(());
-        }
-        let Some(key) = &self.opts.api_key else { return Ok(()) };
-        let given = req
-            .authorization
-            .as_deref()
-            .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
-            .map(str::trim)
-            .unwrap_or_default();
-        // Compared in constant time.
-        let ok = given.len() == key.len() && given.bytes().zip(key.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
-        if ok {
-            Ok(())
+    /// Whether a request without a key is refused: the server has its own key
+    /// ([`ServerOptions::api_key`]), or it listens on a non-loopback address and has stored ones
+    /// ([`ServerOptions::keys_dir`]).
+    pub fn key_needed(&self) -> bool {
+        self.opts.api_key.is_some() || (!self.loopback && self.keys.any())
+    }
+
+    /// Whose request this is, or the 401 of one that needs a key and has none that is valid.
+    ///
+    /// - A cluster member's (its link's certificate, which only holders of the secret have): an
+    ///   admin's.
+    /// - With [`ServerOptions::api_key`] set, every request needs a key: that one (an admin's)
+    ///   or a stored one (its role).
+    /// - Without it, a loopback listener is open and its requests are an admin's, as before; a
+    ///   non-loopback one is open for inference and reads while the store is empty, and takes
+    ///   no request without a stored key from the first key on.
+    /// - A stored key is taken for what it is wherever it is sent, a loopback listener
+    ///   included, and one that is revoked or unknown is refused there too (once the store
+    ///   holds a key; a client's placeholder that is not `oxk-...` is passed over as before).
+    /// - A request another server forwarded for a user key ([`ApiRequest::forwarded`]) is a
+    ///   user key's, whatever it arrives with.
+    pub(crate) fn access(&self, req: &ApiRequest) -> ApiResult<keys::Access> {
+        use keys::Access;
+        let refused = |why: &str| Err(ApiError::new(401, format!("{why} (Authorization: Bearer KEY)")).code("invalid_api_key"));
+        let base = if req.cluster.is_some() {
+            Access::Admin
         } else {
-            Err(ApiError::new(401, "invalid or missing API key (Authorization: Bearer KEY)").code("invalid_api_key"))
-        }
+            let given = req
+                .authorization
+                .as_deref()
+                .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
+                .map(str::trim)
+                .unwrap_or_default();
+            let own = self.opts.api_key.as_deref();
+            let stored = self.keys.any();
+            if own.is_some_and(|k| keys::same(given.as_bytes(), k.as_bytes())) {
+                Access::Admin
+            } else if let Some(role) = self.keys.check(given) {
+                match role {
+                    keys::Role::Admin => Access::Admin,
+                    keys::Role::User => Access::User,
+                }
+            } else if own.is_some() || (stored && given.starts_with(keys::PREFIX)) {
+                return refused("invalid or missing API key");
+            } else if self.loopback {
+                Access::Admin
+            } else if stored {
+                return refused("this server has API keys: a request from the network needs one");
+            } else {
+                Access::Anonymous
+            }
+        };
+        Ok(if req.forwarded.as_deref().is_some_and(peer::for_user) {
+            Access::User
+        } else {
+            base
+        })
     }
 
     /// This machine's models, as `/v1/models` entries.

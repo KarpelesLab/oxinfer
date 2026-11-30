@@ -252,7 +252,7 @@ pub(super) fn status(api: &Api, w: &WebState, req: &ApiRequest) -> Value {
     json!({
         "available": true,
         "detected": true,
-        "writable": w.admin && error.is_none(),
+        "writable": api.admin() && error.is_none(),
         "dir": dir,
         "path": path,
         "exists": path.is_file(),

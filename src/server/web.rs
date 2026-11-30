@@ -4,7 +4,7 @@
 //!
 //! | Endpoint | |
 //! |---|---|
-//! | `GET /api/web/info` | `{"oxinfer": true, "version", "auth_required", "admin", ...}`; needs no key |
+//! | `GET /api/web/info` | `{"oxinfer": true, "version", "auth_required", "admin", "role", ...}`; needs no key (`admin`: the server can be managed at all; `role`: of the key sent with it, if any) |
 //! | `GET /api/web/status` | the machine, the memory budget, the cache's disk, the models and downloads |
 //! | `GET /api/web/catalog` | the tested models ([`crate::advisor`]) with what fits this machine and what is cached, and the presets |
 //! | `GET /api/web/presets` | the catalog's presets with whether their base model is downloaded and whether one is listed |
@@ -31,7 +31,10 @@
 //! | `POST /api/web/opencode/remove` | `{"model"}`: removes its entry (and the provider when it has no model left) |
 //! | `POST /api/web/opencode/plugin` | `{"install"}`: writes (or deletes) the plugin that reports a profile session's outcomes |
 //!
-//! Every endpoint but `info` needs the API key when one is set. Requests that change anything
+//! Every endpoint but `info` needs an API key when the server takes no request without one (its
+//! own `--api-key`, or stored keys on a non-loopback listener: [`super::keys`]). A user key reads
+//! `status` and `models`, which the page's chat, image and other views need, and nothing else
+//! here (403, `forbidden_for_user_key`). Requests that change anything
 //! (POST, DELETE) must be JSON and, when the browser sends an `Origin`, come from the page's own
 //! origin; on a loopback listener the `Host` must be a loopback name (against DNS rebinding).
 //! Bound to a non-loopback address without an API key, the management API is read-only:
@@ -46,6 +49,7 @@ pub use update::{RESTART_ENV, Restart, allow_self_update};
 use update::{Updates, start_update, update_status};
 pub(crate) use update::{busy_reason, can_self_update, update_now};
 
+use super::keys::Access;
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, ModelSpec, Output};
 use crate::server::registry::{Stage, detect_path};
 use serde_json::{Value, json};
@@ -295,8 +299,6 @@ impl Work {
 
 /// The web GUI's state in [`Api`].
 pub(crate) struct WebState {
-    /// Destructive endpoints are allowed: a loopback listener, or an API key.
-    admin: bool,
     loopback: bool,
     platform: OnceLock<crate::platform::Platform>,
     /// The CPU kernel rates of the catalog's speed estimates, once measured (in the background).
@@ -313,18 +315,12 @@ impl WebState {
             .and_then(|mut a| a.next())
             .is_some_and(|a| a.ip().is_loopback());
         WebState {
-            admin: loopback || opts.api_key.is_some(),
             loopback,
             platform: OnceLock::new(),
             rates: Mutex::new(None),
             calibrating: AtomicBool::new(false),
             updates: Updates::new(opts),
         }
-    }
-
-    /// Whether the management API is read-only (a non-loopback listener without an API key).
-    pub fn read_only(&self) -> bool {
-        !self.admin
     }
 
     fn platform(&self) -> &crate::platform::Platform {
@@ -405,18 +401,29 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
         ));
     }
     if rest == "info" && get {
+        // (With the key the page has, if any: what it may show.)
+        let access = api.access(req).ok();
         return json_ok(json!({
             "oxinfer": true,
             "native": true,
             "version": env!("CARGO_PKG_VERSION"),
-            "auth_required": api.opts.api_key.is_some(),
-            "admin": w.admin,
+            "auth_required": api.key_needed(),
+            "admin": api.admin(),
+            "role": role_of(access),
             "api_base": "/v1",
             "hostname": hostname(),
             "features": {"hf": cfg!(feature = "hf"), "media": cfg!(feature = "media")},
         }));
     }
-    api.check_auth(req)?;
+    let access = api.access(req)?;
+    // A user key: what the page's views of the models need, and nothing else.
+    if access == Access::User {
+        return match rest {
+            "status" if get => json_ok(status_user(api, w, req)),
+            "models" if get => json_ok(models_user(api, req)),
+            _ => Err(super::keys::forbidden(&format!("{} {}", req.method, req.path))),
+        };
+    }
     if post || delete {
         // Cross-site requests: a form or a text/plain fetch cannot set a JSON content type
         // without a CORS preflight, which is not answered; an Origin must be the page's own.
@@ -437,7 +444,7 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
                 return Err(ApiError::new(403, format!("cross-origin request from {origin} refused")));
             }
         }
-        if !w.admin {
+        if !api.admin() {
             return Err(ApiError::new(
                 403,
                 "the management API is read-only: the server listens on a non-loopback address without an API key (start it with --api-key KEY)",
@@ -949,6 +956,48 @@ pub(crate) fn load_state(api: &Api, s: &super::registry::EntryStatus) -> (&'stat
     (state, load)
 }
 
+/// The role a request has, as the page is told: `admin`, `user`, or null without rights of
+/// its own (an open listener's reader, or a key that is refused).
+fn role_of(access: Option<Access>) -> Option<&'static str> {
+    match access {
+        Some(Access::Admin) => Some("admin"),
+        Some(Access::User) => Some("user"),
+        _ => None,
+    }
+}
+
+/// `GET /api/web/models` for a user key: the models it can use, without where they come from
+/// or their options.
+fn models_user(api: &Api, req: &ApiRequest) -> Value {
+    let mut v = models(api);
+    if let Some(data) = v["data"].as_array_mut() {
+        data.retain(|m| m["id"].as_str().is_some_and(|id| api.user_can_use(req, id)));
+        for m in data {
+            if let Some(o) = m.as_object_mut() {
+                for k in ["source", "options", "load"] {
+                    o.remove(k);
+                }
+            }
+        }
+    }
+    v
+}
+
+/// `GET /api/web/status` for a user key: the version, the models it can use and whether the
+/// server is in a cluster. Not the machine, its memory and disks, the downloads or the address.
+fn status_user(api: &Api, w: &WebState, req: &ApiRequest) -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "admin": false,
+        "role": "user",
+        "loopback": w.loopback,
+        "auth_required": api.key_needed(),
+        "models": models_user(api, req)["data"],
+        "downloads": [],
+        "cluster": api.cluster.others(),
+    })
+}
+
 fn models(api: &Api) -> Value {
     let data: Vec<Value> = api
         .models
@@ -988,10 +1037,11 @@ fn status(api: &Api, w: &WebState) -> Value {
         "gpus": plat.gpus.iter().map(|g| json!({"backend": g.kind.as_str(), "name": g.name, "memory": g.memory_bytes, "unified": g.unified_memory})).collect::<Vec<_>>(),
         "accelerators": crate::advisor::accelerators(plat, crate::platform::DevicePref::Auto).iter().map(crate::advisor::Accelerator::to_json).collect::<Vec<_>>(),
         "cache": {"path": crate::model_cache::root(cache_dir).display().to_string(), "free": disk.map(|d| d.0), "total": disk.map(|d| d.1)},
-        "admin": w.admin,
+        "admin": api.admin(),
+        "role": api.admin().then_some("admin"),
         "listen": api.opts.listen,
         "loopback": w.loopback,
-        "auth_required": api.opts.api_key.is_some(),
+        "auth_required": api.key_needed(),
         "models": models(api)["data"],
         "downloads": downloads,
         "cluster": api.cluster.others(),

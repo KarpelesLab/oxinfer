@@ -703,6 +703,33 @@ fn catalogue(api: &Api) -> Value {
     })
 }
 
+/// `GET /v1/cluster/models` for a user key: the models it can use
+/// ([`Api::user_can_use`]) with where they are, and the members by name. Not where a model
+/// comes from, its options, what each member says of it, where it would load, the members'
+/// memory and disks, or the downloads.
+pub(crate) fn catalogue_user(api: &Api, req: &ApiRequest) -> Value {
+    let mut v = catalogue(api);
+    if let Some(models) = v["models"].as_array_mut() {
+        models.retain(|m| m["id"].as_str().is_some_and(|id| api.user_can_use(req, id)));
+        for m in models {
+            m["members"] = json!([]);
+            m["place"] = Value::Null;
+            if let Some(o) = m.as_object_mut() {
+                for k in ["source", "options", "size", "need"] {
+                    o.remove(k);
+                }
+            }
+        }
+    }
+    if let Some(members) = v["members"].as_array_mut() {
+        for m in members {
+            *m = json!({"id": m["id"], "name": m["name"], "self": m["self"], "state": m["state"]});
+        }
+    }
+    v["downloads"] = json!([]);
+    v
+}
+
 // ---- asking a member --------------------------------------------------------------------------
 
 /// A request to member `id` over a cluster link, with its answer or the error it gave.
