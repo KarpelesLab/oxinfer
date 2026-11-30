@@ -184,6 +184,9 @@ working address that costs least carries the member's traffic (the others stay a
 tried in order when it fails). Addresses that cannot work are normal (another network's
 address, a container bridge's that every machine has) and are shown as unreachable.
 
+A Mac that sleeps when idle stops answering and is shown down until it wakes: `oxinfer serve`
+and `web` keep it awake while they run ([`--allow-sleep`](web.md) turns that off).
+
 A member that stops answering is shown **down** and tried again; back, it is used again. A
 member that restarts comes back by itself, as the same node, on the same cluster port. A
 member that **leaves** tells the others and is forgotten by them. A member that is down for

@@ -85,6 +85,9 @@ options:\n\
 \x20 --cluster-advertise HOST[:PORT]  another address the members can reach this one at\n\
 \x20 --thinking-key KEY    key of the signatures of /v1/messages thinking blocks (default: random\n\
 \x20                       per start; set it to keep them valid across restarts)\n\
+\x20 --allow-sleep         macOS: let the machine sleep while the server runs (by default the\n\
+\x20                       server holds a wake assertion with caffeinate(8) for as long as it\n\
+\x20                       runs, so that an idle Mac stays reachable; no effect elsewhere)\n\
 \x20 --no-update-check     do not ask GitHub for the latest release (the GUI tells when a newer\n\
 \x20                       oxinfer is out, checking at most every 6 hours, and can install it)\n\
 \x20 --quiet               no request log";
@@ -104,6 +107,44 @@ fn open_browser(url: &str) {
     }
 }
 
+/// The environment variable that holds the id of the process `caffeinate` was started for: a
+/// process that replaced itself in place after an update (`exec`: the same id) inherits it, and
+/// starts no second one.
+#[cfg(any(target_os = "macos", test))]
+const AWAKE_ENV: &str = "OXINFER_AWAKE_PID";
+
+/// macOS: keeps the machine from sleeping while this process lives, by starting `program`
+/// (`/usr/bin/caffeinate`) with `-i -s -w PID`: no idle sleep, no system sleep on AC power, until
+/// the process PID is gone (so it ends by itself, also after a crash). False when it could not
+/// be started: the server runs all the same. Call it before any thread is started (it sets a
+/// variable of the environment).
+#[cfg(any(target_os = "macos", test))]
+fn keep_awake(program: &str) -> bool {
+    let pid = std::process::id().to_string();
+    if std::env::var(AWAKE_ENV).is_ok_and(|p| p == pid) {
+        return true;
+    }
+    use std::process::{Command, Stdio};
+    let child = Command::new(program)
+        .args(["-i", "-s", "-w", &pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match child {
+        Ok(_) => {
+            // SAFETY: nothing else runs yet (no thread reads the environment).
+            unsafe { std::env::set_var(AWAKE_ENV, &pid) };
+            eprintln!("[this machine is kept awake while the server runs ({program}; --allow-sleep: not)]");
+            true
+        }
+        Err(e) => {
+            eprintln!("[could not keep this machine awake ({program}: {e}): it may sleep when idle]");
+            false
+        }
+    }
+}
+
 /// Runs the server with the arguments after `serve` or `web` (`command`); `open`: whether the
 /// GUI opens in the browser unless `--open` / `--no-open` says otherwise.
 pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
@@ -113,6 +154,7 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
         o.set("prompt_cache", "auto")?;
     }
     let (mut host, mut port, mut listen, mut open) = (None::<String>, None::<u16>, None::<String>, open);
+    let mut allow_sleep = false;
     super::server_cli::parse_options(&mut o, args, USAGE, command, &mut |flag, val| {
         match flag {
             "host" => host = Some(val()?),
@@ -120,6 +162,7 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
             "listen" | "l" => listen = Some(val()?),
             "no-open" | "no-browser" => open = false,
             "open" => open = true,
+            "allow-sleep" => allow_sleep = true,
             _ => return Ok(false),
         }
         Ok(true)
@@ -127,6 +170,13 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
     if listen.is_some() && (host.is_some() || port.is_some()) {
         bail!("--listen and --host / --port: give one or the other");
     }
+    // A Mac that sleeps when idle answers nobody (and leaves its cluster until it wakes).
+    #[cfg(target_os = "macos")]
+    if !allow_sleep {
+        keep_awake("/usr/bin/caffeinate");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = allow_sleep;
     // Restarted after an update from the GUI: the address it had, no new browser tab.
     let restarted = std::env::var(oxinfer::server::web::RESTART_ENV).ok().filter(|a| !a.is_empty());
     if let Some(a) = &restarted {
@@ -264,4 +314,14 @@ fn encode(s: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    /// A wake assertion that cannot be started is reported, and nothing is noted as started.
+    #[test]
+    fn keep_awake_without_the_program() {
+        assert!(!super::keep_awake("/nonexistent/caffeinate"));
+        assert!(std::env::var(super::AWAKE_ENV).is_err());
+    }
 }

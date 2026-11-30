@@ -24,6 +24,7 @@ oxinfer web --model qwen=Qwen/Qwen3.5-0.8B,quant=q8 --memory-gb 24
 | `--api-key KEY` | requests need `Authorization: Bearer KEY`, the GUI's too (default `$OXINFER_API_KEY`); the browser opened at start gets the key in the address fragment, keeps it in its local storage and removes it from the address bar; another browser asks for it |
 | `--model [ID=]SOURCE[,KEY=VALUE...]` | models listed from the start, as with `serve` |
 | `--no-update-check` | do not look for newer oxinfer releases (see [Updates](#updates)) |
+| `--allow-sleep` | macOS: let the machine sleep while the server runs. By default `serve` and `web` start `/usr/bin/caffeinate -i -s -w PID` with their own process id at start, which holds off idle sleep (and system sleep on AC power) and ends by itself when the server is gone; a server that restarts in place after an update keeps its process id and the same `caffeinate`. When it cannot be started a line says so and the server runs all the same. No effect on other systems. Not run on a Mac yet: the code was type-checked for macOS on Linux and follows `caffeinate(8)`; whether the machine then stays awake was not observed |
 | `--prompt-cache DIR` | where chat models' conversations are kept on disk across requests and restarts ([the prompt cache](sessions.md#session-snapshots-and-the-prompt-cache)); default `auto` (`~/.cache/oxinfer/prompt-cache`, capped by `--prompt-cache-gb`, 20 GB), `none` turns it off. `oxinfer serve` has it off unless asked |
 
 and the other options of [`oxinfer serve`](server.md) (`--memory-gb`, `--idle-unload`,
