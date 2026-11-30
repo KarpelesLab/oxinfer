@@ -37,6 +37,7 @@ const plain = computed(() => location.protocol !== 'https:' && !['localhost', '1
 const STATE = {
   up: ['Up', 'good'],
   down: ['Down', 'bad'],
+  unreachable: ['Unreachable', 'warn'],
   draining: ['Draining', 'warn'],
   upgrading: ['Updating', 'warn'],
   incompatible: ['Incompatible', 'bad'],
@@ -214,7 +215,7 @@ onUnmounted(() => {
 
       <template v-if="many && totals">
         <section class="block-section" aria-labelledby="cl-totals-h">
-          <h2 id="cl-totals-h">Cluster <span class="count">{{ totals.members.up }} of {{ totals.members.total }} up{{ totals.members.draining ? `, ${totals.members.draining} draining` : '' }}{{ totals.members.down ? `, ${totals.members.down} down` : '' }}{{ totals.members.incompatible ? `, ${totals.members.incompatible} incompatible` : '' }}</span></h2>
+          <h2 id="cl-totals-h">Cluster <span class="count">{{ totals.members.up }} of {{ totals.members.total }} up{{ totals.members.draining ? `, ${totals.members.draining} draining` : '' }}{{ totals.members.down ? `, ${totals.members.down} down` : '' }}{{ totals.members.unreachable ? `, ${totals.members.unreachable} unreachable` : '' }}{{ totals.members.incompatible ? `, ${totals.members.incompatible} incompatible` : '' }}</span></h2>
           <div class="tiles">
             <div class="tile">
               <div class="tile-label">Memory</div>
@@ -294,6 +295,7 @@ onUnmounted(() => {
                     <span :class="['badge', 'flat', badge(m)[1]]">{{ badge(m)[0] }}</span>
                     <div v-if="m.error" class="hint">{{ m.error }}</div>
                     <div v-if="m.upgrade?.note" class="hint">{{ m.upgrade.note }}</div>
+                    <div v-if="m.reverse?.kept" class="hint">It cannot dial this machine: {{ m.reverse.kept }} reverse links are kept open to it.</div>
                   </td>
                   <td>
                     {{ deviceLine(m.device) }}
@@ -325,7 +327,7 @@ onUnmounted(() => {
 
         <section class="block-section" aria-labelledby="cl-links-h">
           <h2 id="cl-links-h">Links from this machine</h2>
-          <p class="hint">Each address a member is known at is tried and measured: the round trip of a small request, the rate of a short burst through the encrypted link, the smaller of the two interfaces' MTUs and link speeds. The address in use is the working one that costs least.</p>
+          <p class="hint">Each address a member is known at is tried and measured: the round trip of a small request, the rate of a short burst through the encrypted link, the smaller of the two interfaces' MTUs and link speeds. The address in use is the working one that costs least. A member that no address reaches (behind a NAT) keeps connections open to this machine instead: a reverse link, measured the same way.</p>
           <div class="table-wrap">
             <table class="cache live">
               <thead>
@@ -344,7 +346,8 @@ onUnmounted(() => {
                   <tr v-for="l in m.links" :key="m.id + l.addr">
                     <td>{{ m.name }}</td>
                     <td>
-                      <span class="mono">{{ l.addr }}</span><span v-if="l.preferred" class="badge flat good gap">in use</span><span v-else-if="l.ok === false" class="badge flat warn gap">unreachable</span>
+                      <template v-if="l.reverse">Reverse link <span class="hint">(it connects to this machine; {{ l.parked }} open)</span></template>
+                      <span v-else class="mono">{{ l.addr }}</span><span v-if="l.preferred" class="badge flat good gap">in use</span><span v-else-if="l.ok === false" class="badge flat warn gap">{{ l.reverse ? 'not answering' : 'unreachable' }}</span>
                       <div v-if="l.error && l.ok === false" class="hint">{{ l.error }}</div>
                     </td>
                     <td class="num-col">{{ ms(l.rtt_us) }}</td>

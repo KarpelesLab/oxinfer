@@ -72,6 +72,9 @@ fn print_status(v: &Value) {
         if let Some(n) = m["upgrade"]["note"].as_str() {
             println!("  {n}");
         }
+        if let Some(n) = m["reverse"]["kept"].as_u64().filter(|n| *n > 0) {
+            println!("  it cannot dial this machine: {n} reverse links are kept open to it");
+        }
         for x in m["models"].as_array().into_iter().flatten() {
             let split = x["split"]["worker_name"]
                 .as_str()
@@ -100,7 +103,11 @@ fn print_status(v: &Value) {
             println!(
                 "  {} {}  {}",
                 if l["preferred"] == true { "*" } else { " " },
-                l["addr"].as_str().unwrap_or("-"),
+                if l["reverse"] == true {
+                    "reverse link (it connects to this machine)"
+                } else {
+                    l["addr"].as_str().unwrap_or("-")
+                },
                 if l["ok"] == false && parts.is_empty() {
                     "unreachable".into()
                 } else {
@@ -118,9 +125,13 @@ fn print_status(v: &Value) {
     }
     let t = &c["totals"];
     println!(
-        "\n{} members ({} up), {} GB of {} GB memory available, {} requests, {} tok/s (observed peak {})",
+        "\n{} members ({} up{}), {} GB of {} GB memory available, {} requests, {} tok/s (observed peak {})",
         t["members"]["total"],
         t["members"]["up"],
+        match t["members"]["unreachable"].as_u64() {
+            Some(n) if n > 0 => format!(", {n} unreachable"),
+            _ => String::new(),
+        },
         gb(&t["memory"]["available"]),
         gb(&t["memory"]["total"]),
         t["requests"],
