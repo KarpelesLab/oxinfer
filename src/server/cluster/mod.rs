@@ -51,6 +51,10 @@ const CONNECT: Duration = Duration::from_secs(2);
 /// How long a member that left is remembered as gone (so that the others' view of the
 /// membership does not bring it back).
 const TOMB: Duration = Duration::from_secs(90);
+/// How long a farewell stands against a handshake of the member that sent it: one of its
+/// connections that was opening when it said it leaves completes after the farewell, and is not
+/// the member coming back.
+const TOMB_FIRM: Duration = Duration::from_secs(3);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -987,10 +991,14 @@ impl Cluster {
         };
         self.set_incompatible(&link.peer, None);
         // Whoever completes the handshake holds the secret: a member, at the address it came
-        // from (with the cluster port it says it listens on).
+        // from (with the cluster port it says it listens on). Not one that said it leaves a
+        // moment ago: that farewell stands (it is not learned below), an older one does not.
         {
             let mut st = lock(&self.st);
-            st.tombs.remove(&link.peer);
+            let firm = Instant::now() + (TOMB - TOMB_FIRM);
+            if st.tombs.get(&link.peer).is_some_and(|until| *until <= firm) {
+                st.tombs.remove(&link.peer);
+            }
             if let Some(m) = st.members.get_mut(&link.peer) {
                 m.contact = Instant::now();
             }
