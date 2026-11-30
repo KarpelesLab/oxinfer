@@ -196,6 +196,57 @@ fn offline_asks_nothing() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Under [`cache_only`] a thread asks no hub and fetches no file, whatever the process's
+/// setting; the cache serves what it holds, and a plain GET (a request's media) still goes out.
+#[test]
+fn cache_only_asks_nothing() {
+    let (hub, hits) = serve(|_, s| reply(s, "200 OK", "", &hf_listing(&[("config.json", 2), ("model.safetensors", 7)])));
+    let (root, dir) = cache("cacheonly", "org/cacheonly");
+    net::with_cfg(cfg(hub, hub, Hub::HuggingFace), || {
+        assert!(!is_cache_only());
+        cache_only(|| {
+            assert!(is_cache_only());
+            // Nothing of the repository in the cache: every way in says so, and asks nobody.
+            for e in [
+                resolve("org/cacheonly", Some(&root)).map(|_| ()),
+                plan("org/cacheonly", Some(&root)).map(|_| ()),
+                resolve_files("org/cacheonly", &["config.json"], Some(&root)).map(|_| ()),
+                resolve_file("org/cacheonly", Some(&root)).map(|_| ()),
+                resolve_gguf("org/cacheonly", "Q4_K_M", Some(&root)).map(|_| ()),
+                resolve_diffusers("org/cacheonly", &[], Some(&root)).map(|_| ()),
+                listing(&net::cfg(), "org/cacheonly", Duration::from_secs(1)).map(|_| ()),
+            ] {
+                let e = format!("{:#}", e.unwrap_err());
+                assert!(e.contains(CACHE_ONLY_WHY), "{e}");
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            // A whole model in the cache loads from it.
+            cache_model(&dir);
+            assert_eq!(resolve("org/cacheonly", Some(&root)).unwrap(), dir);
+            assert_eq!(plan("org/cacheonly", Some(&root)).unwrap().missing(), 0);
+            // Its weights gone: the load fails, and still asks nobody.
+            std::fs::remove_file(dir.join("model.safetensors")).unwrap();
+            let e = format!("{:#}", resolve("org/cacheonly", Some(&root)).unwrap_err());
+            assert!(e.contains(CACHE_ONLY_WHY) && e.contains("cannot serve this load"), "{e}");
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            // Scopes nest, and the inner one's end does not end the outer one.
+            cache_only(|| ());
+            assert!(is_cache_only());
+            // A thread started here is on its own.
+            assert!(!std::thread::spawn(is_cache_only).join().unwrap());
+            // Not a repository load: a URL a request names.
+            assert!(http_get(&format!("http://{hub}/picture.png")).is_ok());
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        });
+        // Out of the scope the same load asks the hub, which is how the count above is known
+        // to count: the listing, then the file the cache lacks.
+        assert!(!is_cache_only());
+        let _ = resolve("org/cacheonly", Some(&root));
+        assert!(hits.load(Ordering::SeqCst) >= 3, "{}", hits.load(Ordering::SeqCst));
+    });
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn offline_gguf_with_parts_and_without_projector() {
     let (hub, hits) = silent();

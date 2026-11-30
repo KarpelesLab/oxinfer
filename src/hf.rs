@@ -548,6 +548,67 @@ pub fn http_get(url: &str) -> Result<Vec<u8>> {
     Ok(resp.body)
 }
 
+thread_local! {
+    /// This thread serves from the cache alone ([`cache_only`]).
+    static CACHE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What a load that would need the network says under [`cache_only`]; the server tells such
+/// loads by it.
+pub const CACHE_ONLY_WHY: &str = "downloads are not allowed for this request";
+
+/// Runs `f` with this thread's repository loads served from the cache alone, as offline: no hub
+/// is asked for a listing and no file is fetched, and a load the cache cannot serve fails with
+/// [`CACHE_ONLY_WHY`] in its error. For the requests of a caller that may use the models that
+/// are downloaded but must not download any (the server's user keys). Only this thread: a
+/// thread started inside `f` is not covered unless it enters its own scope
+/// ([`is_cache_only`] says whether to). [`http_get`] is not a repository load and still works.
+pub fn cache_only<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CACHE_ONLY.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(CACHE_ONLY.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether this thread is inside [`cache_only`].
+pub fn is_cache_only() -> bool {
+    CACHE_ONLY.with(|c| c.get())
+}
+
+/// Runs `f` with this thread's hub client pointed at local servers, the bounds of its requests
+/// a second or two (tests of other modules that must tell whether a hub was asked).
+#[cfg(test)]
+pub(crate) fn with_test_hubs<T>(hf: std::net::SocketAddr, mirror: std::net::SocketAddr, f: impl FnOnce() -> T) -> T {
+    let long = Duration::from_secs(30);
+    let cfg = net::Cfg {
+        hf: format!("http://{hf}"),
+        mirror_api: format!("http://{mirror}/Model:get"),
+        hub: Some(Hub::Auto),
+        offline: false,
+        check: Duration::from_millis(1500),
+        meta: Duration::from_millis(3000),
+        connect: long,
+        stall: Duration::from_millis(1000),
+        retries: 1,
+        backoff: Duration::from_millis(10),
+        down_for: Duration::from_secs(600),
+        resolver: std::sync::Arc::new(net::Eyeballs::system(long, long, Duration::from_millis(50))),
+    };
+    net::with_cfg(cfg, f)
+}
+
+/// The error of a network access to a hub attempted under [`cache_only`].
+fn refuse_cache_only(what: &str) -> Result<()> {
+    if is_cache_only() {
+        bail!("{what}: {CACHE_ONLY_WHY}");
+    }
+    Ok(())
+}
+
 /// 0 = unset (the environment decides), 1 = offline, 2 = online.
 static OFFLINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -729,6 +790,7 @@ pub fn hub() -> Result<Hub> {
 /// The hub's listing of `repo`, the whole of it within `total`. An error that is
 /// [`net::is_unreachable`] says that no hub answered; any other is a hub's answer.
 fn listing(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Listing> {
+    refuse_cache_only(repo)?;
     let t0 = Instant::now();
     let left = || total.saturating_sub(t0.elapsed());
     let hub = match cfg.hub {
@@ -803,12 +865,13 @@ fn with_listing<T>(repo: &str, dir: &Path, f: &dyn Fn(&Listing) -> Result<T>) ->
     let cfg = net::cfg();
     let cached = cached_listing(dir);
     let at = dir.display();
-    if cfg.offline {
-        const WHY: &str = "offline (HF_HUB_OFFLINE, OXINFER_OFFLINE or --offline)";
+    if cfg.offline || is_cache_only() {
+        const OFFLINE: &str = "offline (HF_HUB_OFFLINE, OXINFER_OFFLINE or --offline)";
+        let why = if is_cache_only() { CACHE_ONLY_WHY } else { OFFLINE };
         if cached.is_empty() {
-            bail!("{repo}: {WHY}, and the repository is not in the cache ({at})");
+            bail!("{repo}: {why}, and the repository is not in the cache ({at})");
         }
-        return f(&cached).map_err(|e| anyhow!("{repo}: {WHY}, and the cache ({at}) cannot serve this load: {e:#}"));
+        return f(&cached).map_err(|e| anyhow!("{repo}: {why}, and the cache ({at}) cannot serve this load: {e:#}"));
     }
     let key = format!("{} {}", cfg.mirror_api, cfg.hf);
     // Why the cached files do not do, when they were tried.
@@ -901,6 +964,7 @@ fn peek_meta(repo: &str, dir: &Path, list: &Listing, name: &str) -> Result<Vec<u
         Source::Inline(b) => Ok(b.clone()),
         Source::Cached => bail!("{repo}/{name}: not whole in the cache"),
         Source::Url(u) => {
+            refuse_cache_only(&format!("{repo}/{name}"))?;
             let cfg = net::cfg();
             let resp = net::send(net::request(&cfg, u, cfg.is_hf(u))?, cfg.meta).with_context(|| format!("{repo}/{name}"))?;
             if resp.status != 200 {
@@ -1214,6 +1278,7 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
         Source::Cached => bail!("{repo}/{name}: not whole in the cache"),
         Source::Url(u) => u.as_str(),
     };
+    refuse_cache_only(&format!("{repo}/{name}"))?;
     let cfg = net::cfg();
     progress(0, expected);
     let (prepo, pname) = (repo.to_string(), name.to_string());
