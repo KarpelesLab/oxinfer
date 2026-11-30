@@ -140,15 +140,15 @@ dependencies = [
 
 [[package]]
 name = "dldota"
-version = "0.1.1"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fc88509c45716a01a4f144c54598f4de4747445a2fbbff95d14adbba2979d8f"
+checksum = "eca1031a5c500ed12e014c12615b92d2400a526629ab6f430f310dba27abdc37"
 
 [[package]]
 name = "dlsym"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ecc11d8bfb15b7cdc0842cc0454e632a63bf2ecbc05cbe5f4d2b441404928bc"
+checksum = "bf864653dbe2680cb1d4bbe4eb7801eeeefe960706c0f64a4e045fc408f0f58a"
 dependencies = [
  "dldota",
  "libc",
