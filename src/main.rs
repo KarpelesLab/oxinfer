@@ -37,6 +37,8 @@ mod flux_cli;
 mod haru_cli;
 mod intervene_cli;
 mod janus_cli;
+#[cfg(feature = "server")]
+mod keys_cli;
 mod lfm3_omni_cli;
 mod longcat_avatar_cli;
 mod lora_train_cli;
@@ -1606,6 +1608,11 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("cluster") {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
         return cluster_cli::run(&rest);
+    }
+    #[cfg(feature = "server")]
+    if std::env::args().nth(1).as_deref() == Some("keys") {
+        let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
+        return keys_cli::run(&rest);
     }
     if std::env::args().nth(1).as_deref() == Some("split-worker") {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();

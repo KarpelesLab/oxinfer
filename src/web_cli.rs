@@ -38,6 +38,10 @@ options:\n\
 \x20 --api-key KEY         require Authorization: Bearer KEY for the APIs and the GUI (default:\n\
 \x20                       $OXINFER_API_KEY if set). Without one on a non-loopback address the\n\
 \x20                       GUI's management API is read-only (no downloads, deletions or loads)\n\
+\x20 --keys-dir DIR        where the keys made with `oxinfer keys add` are stored (admin keys, and\n\
+\x20                       user keys for inference on downloaded models only; default\n\
+\x20                       ~/.cache/oxinfer/keys, none: in memory only). From the first stored\n\
+\x20                       key on, a non-loopback address takes no request without a key\n\
 \x20 --cors ORIGIN         send CORS headers allowing ORIGIN (* for any)\n\
 \x20 --max-body-mb N       largest request body (default 16, also the most the listener reads)\n\
 \x20 --preload             load every listed model at start (default: on first use)\n\
@@ -171,7 +175,8 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
         eprintln!(
             "\n[WARNING: listening on {} without an API key: anyone who can reach this address can use the\n\
              loaded models through the GUI and /v1. Downloads, deletions and model loads are disabled for\n\
-             everyone; start with --api-key KEY (or OXINFER_API_KEY) to manage models remotely.]\n",
+             everyone; start with --api-key KEY (or OXINFER_API_KEY) to manage models remotely, and to\n\
+             make keys for others (oxinfer keys add).]\n",
             running.addr()
         );
     }
@@ -190,8 +195,22 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
     eprintln!("[GUI: {shown}/]");
     eprintln!(
         "[API: {shown}/v1 (OpenAI-compatible){}]",
-        if o.api_key.is_some() { ", Authorization: Bearer KEY" } else { "" }
+        if api.key_needed() { ", Authorization: Bearer KEY" } else { "" }
     );
+    let stored = api.keys();
+    let stored: Vec<&serde_json::Value> = stored["data"].as_array().into_iter().flatten().collect();
+    if !stored.is_empty() {
+        let active = stored.iter().filter(|k| k["revoked"].is_null()).count();
+        eprintln!(
+            "[API keys: {active} in use, {} revoked (oxinfer keys list){}]",
+            stored.len() - active,
+            match (api.key_needed(), o.api_key.is_some()) {
+                (true, false) => ": requests from the network need one",
+                (true, true) => ", besides --api-key",
+                (false, _) => "; this loopback listener is open to this machine without one",
+            }
+        );
+    }
     if open {
         // The key in the fragment (never sent to the server): the page keeps it and drops it
         // from the address.
