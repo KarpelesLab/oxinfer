@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.26](https://github.com/KarpelesLab/oxinfer/compare/v0.0.25...v0.0.26) - 2026-11-30
+
+### Added
+
+- *(release)* [**breaking**] Linux binaries are static only, no glibc builds
+- *(update)* arm64 fullrust builds have their own asset name
+
+### Fixed
+
+- *(fullrust)* map weight files in the static binary
+- *(cluster)* a fresh farewell stands against a late handshake
+- *(deps)* dldota 0.1.3 and dlsym 0.1.1, for the aarch64 static binary
+
+### Other
+
+- *(fullrust)* map weight files with memmap2 again
+
 ## [0.0.25](https://github.com/KarpelesLab/oxinfer/compare/v0.0.24...v0.0.25) - 2026-11-29
 
 ### Added
