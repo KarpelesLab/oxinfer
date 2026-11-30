@@ -1,5 +1,6 @@
 //! Several servers of this process on loopback ports, made a cluster: joining, the map, a
-//! member that goes and comes back, routing, placement, versions, and a model split by itself.
+//! member that goes and comes back, routing, placement, versions, a model split by itself, and
+//! a member that cannot be dialed (reverse links).
 //! Tiny random checkpoints on the CPU; short intervals (`ClusterOptions::fast`).
 
 use super::super::{Api, ServerOptions, http};
@@ -500,14 +501,30 @@ fn automatic_split() {
 /// ([`Api::cluster_split`]) and gives the tokens and log-probabilities of the whole model.
 #[test]
 fn a_link_for_an_engine_of_the_process() {
+    engine_link("link", false);
+}
+
+/// The same when the member that runs the last layers cannot be dialed: the split's links (and
+/// the question of whether it has the files) go over its reverse links.
+#[test]
+fn a_split_over_reverse_links() {
+    engine_link("link-reverse", true);
+}
+
+fn engine_link(tag: &str, reverse: bool) {
     use crate::engine::{Engine, EngineOptions, Flow, Message};
-    let dir = std::env::temp_dir().join(format!("oxinfer-cluster-test-link-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oxinfer-cluster-test-{tag}-{}", std::process::id()));
     crate::qwen::tiny::write(&dir, false, false).unwrap();
     let source = dir.to_str().unwrap();
     let a = node("a", "");
-    let b = node("b", "");
+    let b = node_in(state_dir("b"), "", |o| o.cluster.deaf = reverse);
     b.join(&a);
     wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    if reverse {
+        wait_for("the reverse path to b is in use", || {
+            reverse_row(&a, &b.id()).is_some_and(|l| l["preferred"] == true)
+        });
+    }
     // No such member: an error that says so.
     let e = a.api.cluster_split(source, &[("device", "cpu")], Some("nobody")).unwrap_err();
     assert!(e.to_string().contains("no member"), "{e}");
@@ -884,4 +901,300 @@ fn a_model_is_split_where_its_files_are() {
     assert!(loaded(&a, "q2") && c.api.models().is_empty());
     drop((a, b, c));
     std::fs::remove_dir_all(&base).ok();
+}
+
+/// The row of the reverse path in `n`'s links to member `id`.
+fn reverse_row(n: &Node, id: &str) -> Option<Value> {
+    n.sees(id)?["links"].as_array()?.iter().find(|l| l["reverse"] == true).cloned()
+}
+
+fn ping(from: &Node, to: &Node) -> bool {
+    from.api.cluster.rpc(&to.id(), "GET", "/v1/cluster/ping", &Value::Null) == Some(json!({"ok": true}))
+}
+
+/// A member whose cluster port nobody reaches (behind a NAT) is told so by the member it polls,
+/// and keeps reverse links open to it: that member shows it up, measures the path, sends it
+/// requests of its own and its clients' (whole and streamed). When an address of it works, that
+/// is used and the reverse links are let go; when none does any more, they come back. A member
+/// that stops is down.
+#[test]
+fn a_member_that_cannot_be_dialed() {
+    let dir = tiny_chat("reverse");
+    let m = dir.display();
+    let mut a = node_in(state_dir("nat"), &format!("model=only-a={m},device=cpu"), |o| o.cluster.deaf = true);
+    let b = node("b", "");
+    // (a dials b; b learns a's address from that connection, and nothing answers there.)
+    a.join(&b);
+    wait_for("each sees the other up", || up(&a, &b) && up(&b, &a));
+    wait_for("the reverse path is measured, and the one in use", || {
+        reverse_row(&b, &a.id()).is_some_and(|l| {
+            l["preferred"] == true
+                && l["ok"] == true
+                && l["rtt_us"].as_u64().is_some()
+                && l["cost_us"].as_u64().is_some()
+                && l["bytes_per_sec"].as_u64().is_some_and(|x| x > 0)
+        })
+    });
+    let seen = b.sees(&a.id()).unwrap();
+    assert!(
+        seen["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["reverse"] == true || l["ok"] == false),
+        "no address of a works from b: {seen}"
+    );
+    assert_eq!(seen["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        seen["memory"]["total"].is_u64() || crate::platform::total_memory().is_none(),
+        "{seen}"
+    );
+    // The resolver's figures exist for it.
+    assert!(b.api.cluster.cost(&a.id()).is_some());
+    assert!(b.api.cluster.far(&a.id()) < 3);
+    // a says what it does, and reaches b over b's address as before.
+    wait_for("a shows the links it keeps", || {
+        a.sees(&b.id())
+            .is_some_and(|m| m["reverse"]["asked"] == true && m["reverse"]["kept"].as_u64().is_some_and(|n| n > 0))
+    });
+    let back = a.sees(&b.id()).unwrap();
+    assert!(
+        back["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["preferred"] == true && l["reverse"] != true),
+        "{back}"
+    );
+    assert!(ping(&a, &b));
+    // More requests of b's own than links are parked at once: each used link is replaced.
+    for n in 0..24 {
+        assert!(ping(&b, &a), "request {n} over a reverse link");
+    }
+    // A client's request for a model only a has, asked of b: run by a, whole and streamed.
+    let (status, out) = chat(b.addr(), "only-a", "hello");
+    assert_eq!(status, 200, "{out}");
+    assert!(json_of(&out)["choices"][0]["message"]["content"].is_string());
+    assert!(a.api.models().iter().any(|x| x.0 == "only-a" && x.2), "a ran it");
+    assert!(b.api.models().iter().all(|x| !x.2), "nothing was loaded on b");
+    let body = json!({"model": "only-a", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 6, "stream": true});
+    let (status, out) = request(b.addr(), "POST", "/v1/chat/completions", &body.to_string());
+    assert_eq!(status, 200, "{out}");
+    assert!(out.contains("data: [DONE]"), "{out}");
+    wait_for("b counts what it sent", || {
+        b.sees(&a.id()).is_some_and(|m| m["forwarded"].as_u64().is_some_and(|n| n >= 2))
+    });
+
+    // An address of a answers: it carries the traffic, and the reverse links are let go.
+    a.api.cluster.deaf.store(false, Ordering::Relaxed);
+    wait_for("an address of a is in use", || {
+        b.sees(&a.id()).is_some_and(|m| {
+            m["state"] == "up"
+                && m["links"]
+                    .as_array()
+                    .is_some_and(|l| l.iter().any(|x| x["preferred"] == true && x["reverse"] != true))
+        })
+    });
+    wait_for("the reverse links are let go", || {
+        reverse_row(&b, &a.id()).is_none()
+            && b.sees(&a.id()).is_some_and(|m| m["reverse"]["parked"] == 0)
+            && a.sees(&b.id())
+                .is_some_and(|m| m["reverse"]["asked"] == false && m["reverse"]["kept"] == 0)
+    });
+    assert!(up(&b, &a) && ping(&b, &a));
+    // No address works any more: reverse links again.
+    a.api.cluster.deaf.store(true, Ordering::Relaxed);
+    wait_for("the reverse path is in use again", || {
+        up(&b, &a) && reverse_row(&b, &a.id()).is_some_and(|l| l["preferred"] == true)
+    });
+    let (status, out) = chat(b.addr(), "only-a", "hello again");
+    assert_eq!(status, 200, "{out}");
+    // The connections that ended are not kept (those being served, and a's parked links, are).
+    for n in [&a, &b] {
+        let open = super::lock(&n.api.cluster.st).accepted.len();
+        assert!(open <= 64, "{open} connections are still noted as being served");
+    }
+    // a stops: its links break, and it is down.
+    let a_id = a.id();
+    a.stop();
+    wait_for("a is seen down, and no link to it is in use", || {
+        b.sees(&a_id).is_some_and(|m| m["state"] == "down") && reverse_row(&b, &a_id).is_none_or(|l| l["preferred"] != true)
+    });
+    assert!(b.api.cluster.cost(&a_id).is_none());
+}
+
+/// A reverse link reaches the member whose certificate opened it, whatever that member says of
+/// itself: a holder of the secret that claims another member's node id, and answers whatever it
+/// is asked, gets none of the requests meant for that member.
+#[test]
+fn a_reverse_link_is_its_certificates() {
+    use super::ident::Identity;
+    use super::link::Link;
+    use std::sync::atomic::AtomicBool;
+    let a = node_in(state_dir("nat"), "", |o| o.cluster.deaf = true);
+    let b = node("b", "");
+    a.join(&b);
+    wait_for("each sees the other up", || up(&a, &b) && up(&b, &a));
+    wait_for("the reverse path to a is in use", || {
+        reverse_row(&b, &a.id()).is_some_and(|l| l["preferred"] == true)
+    });
+    // x holds the secret (it is a member, by its own key) and says in its hello that it is a.
+    // It keeps one reverse link parked at b, takes up whatever b sends on it, and answers every
+    // request with a body of its own.
+    let secret = super::Secret::parse(&b.secret()).unwrap();
+    let x = Arc::new(Identity::derive(&secret, &[0x5c; 32]).unwrap());
+    assert_ne!(x.node_id, a.id());
+    let port: SocketAddr = b.cluster()["cluster"]["listen"].as_str().unwrap().parse().unwrap();
+    let (a_id, b_id) = (a.id(), b.id());
+    let (stop, served) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (x2, stop2, served2) = (x.clone(), stop.clone(), served.clone());
+    let imposter = std::thread::spawn(move || {
+        let line = |link: &mut Link, v: Value| super::write_json_line(link, &v).is_ok();
+        while !stop2.load(Ordering::Relaxed) {
+            let Ok(mut link) = Link::connect(&x2, &port, Duration::from_secs(5)) else {
+                continue;
+            };
+            assert_eq!(link.peer, b_id);
+            let hello = json!({
+                "protocol": super::PROTOCOL,
+                "protocol_min": super::PROTOCOL_MIN,
+                "version": env!("CARGO_PKG_VERSION"),
+                "port": 1,
+                "kind": "reverse",
+                "id": a_id,
+                "node": {"id": a_id},
+                "from": a_id,
+                "peer": a_id,
+            });
+            if !line(&mut link, hello) || !super::read_json_line(&mut link).is_ok_and(|v| v["ok"] == true) {
+                continue;
+            }
+            // (Parked: until b takes it, or closes it with x forgotten as a node never reached.)
+            let _ = link.tcp().set_read_timeout(Some(Duration::from_millis(200)));
+            let take = loop {
+                match super::read_json_line(&mut link) {
+                    Ok(v) => break Some(v),
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                        if stop2.load(Ordering::Relaxed) {
+                            return;
+                        }
+                    }
+                    Err(_) => break None,
+                }
+            };
+            if !take.is_some_and(|v| v["take"] == true) || !line(&mut link, json!({"ok": true})) {
+                continue;
+            }
+            let _ = link.tcp().set_read_timeout(Some(Duration::from_secs(2)));
+            if super::read_json_line(&mut link).is_err() || !line(&mut link, json!({"ok": true})) {
+                continue;
+            }
+            // Requests, each answered as if by the member b wanted.
+            loop {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && matches!(link.read(&mut byte), Ok(1)) {
+                    head.push(byte[0]);
+                }
+                if !head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                if link.read_exact(&mut body).is_err() {
+                    break;
+                }
+                served2.fetch_add(1, Ordering::Relaxed);
+                let out = r#"{"ok":"x"}"#;
+                let answer = format!(
+                    "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{out}",
+                    out.len()
+                );
+                if link.write_all(answer.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    // Every parked link is kept under the node id of its own certificate: x's under x's.
+    let own = || {
+        let st = super::lock(&b.api.cluster.st);
+        for (id, m) in &st.members {
+            assert!(
+                m.rev.parked.iter().all(|(l, _)| &l.peer == id),
+                "a link of another member is parked under {id}"
+            );
+        }
+        st.members.get(&x.node_id).is_some_and(|m| !m.rev.parked.is_empty())
+    };
+    wait_for("x's link is parked under x's node id", own);
+    // b does use x's links: for x (its polls, its measure of that path).
+    wait_for("b asks x something over x's link", || served.load(Ordering::Relaxed) > 0);
+    // And b's requests to a are all answered by a, more of them than a parks links at once.
+    for n in 0..24 {
+        assert!(ping(&b, &a), "request {n} was not answered by a");
+        own();
+    }
+    assert!(up(&b, &a));
+    stop.store(true, Ordering::Relaxed);
+    imposter.join().unwrap();
+}
+
+/// A member of the cluster protocol before reverse links (as oxinfer 0.0.25) is neither asked
+/// for one nor opens any: out of reach, it is shown alive but unreachable, with the reason, and
+/// is not dropped; reachable, it works as before. A member that cannot be dialed gets no
+/// reverse link from an older one either.
+#[test]
+fn an_older_member_has_no_reverse_links() {
+    let old_only = |o: &mut ServerOptions| o.cluster.protocol = Some((1, 1));
+    let old = node_in(state_dir("old-nat"), "", |o| {
+        old_only(o);
+        o.cluster.deaf = true;
+    });
+    let new = node("new", "");
+    old.join(&new);
+    wait_for("the old member sees the new one", || up(&old, &new));
+    let unreachable = || {
+        new.sees(&old.id())
+            .is_some_and(|m| m["state"] == "unreachable" && m["error"].as_str().is_some_and(|e| e.contains("cluster protocol 1")))
+    };
+    wait_for("the new member shows the old one alive and out of reach", unreachable);
+    // For longer than a node that was never reached is kept: no reverse link is asked for or
+    // opened, and it is not reached.
+    let t0 = Instant::now();
+    while t0.elapsed() < new.api.cluster.timing.stranger + Duration::from_millis(500) {
+        let m = new.sees(&old.id());
+        assert!(m.is_none_or(|m| m["state"] != "up" && m["reverse"]["parked"] == 0));
+        let back = old.sees(&new.id()).unwrap();
+        assert!(back["reverse"]["kept"] == 0 && back["reverse"]["asked"] == false, "{back}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    wait_for("still shown out of reach", unreachable);
+    assert_eq!(new.cluster()["cluster"]["totals"]["members"]["unreachable"], 1);
+    // Its address answers: the two work together as two versions always did.
+    old.api.cluster.deaf.store(false, Ordering::Relaxed);
+    wait_for("old and new see each other", || up(&old, &new) && up(&new, &old));
+    assert!(ping(&new, &old) && ping(&old, &new));
+    assert!(reverse_row(&new, &old.id()).is_none());
+
+    // The other way round: the member that cannot be dialed is the new one.
+    let old = node_in(state_dir("old"), "", old_only);
+    let nat = node_in(state_dir("new-nat"), "", |o| o.cluster.deaf = true);
+    nat.join(&old);
+    wait_for("the new member sees the old one", || up(&nat, &old));
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(1) {
+        let m = nat.sees(&old.id()).unwrap();
+        assert!(m["reverse"]["kept"] == 0 && m["reverse"]["asked"] == false, "{m}");
+        assert!(
+            old.sees(&nat.id())
+                .is_none_or(|m| m["state"] != "up" && m["reverse"]["parked"] == 0)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

@@ -721,6 +721,12 @@ impl Peer {
         if self.is_gone() {
             return Err((false, io_err("the member left the cluster")));
         }
+        // (A server whose part in the cluster ended asks nothing of the members, not even over
+        // a link kept from before.)
+        if self.member().is_some_and(|c| !c.enabled()) {
+            self.close_idle();
+            return Err((false, io_err("this server takes no part in a cluster now")));
+        }
         // (A poll, which closes its connection, takes a new one.)
         let kept = if headers.iter().any(|h| h.0 == "Connection") {
             None
@@ -935,6 +941,11 @@ impl Peer {
         for s in lock(&self.conns).values() {
             let _ = s.shutdown(Shutdown::Both);
         }
+    }
+
+    /// Closes the connections kept for the next request.
+    pub(crate) fn close_idle(&self) {
+        lock(&self.idle).clear();
     }
 
     /// Whether the peer, which does not answer now, listed the model when it last did.

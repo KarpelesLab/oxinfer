@@ -14,6 +14,10 @@
 //! it lists (its interfaces), those other members saw it connect from. Each address is probed;
 //! the working one with the least cost (round trip, plus the time a megabyte takes at the
 //! measured rate) carries the traffic.
+//!
+//! A member that no address reaches (behind a NAT) is told so in the answers to its own polls,
+//! and keeps a few connections open to the member that cannot dial it: reverse links, which
+//! that member uses, when it needs a link, as if it had dialed.
 
 pub(crate) mod auto;
 pub(crate) mod ident;
@@ -36,14 +40,19 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// The cluster protocol this build speaks, and the oldest it still understands. Members agree
 /// on the highest both have; unknown fields of a message are ignored, so a field can be added
 /// without a new version.
-pub const PROTOCOL: u32 = 1;
+///
+/// 2: reverse links (the hello kind `reverse`, `reverse` in the answer to a poll). A member that
+/// speaks 1 only is neither asked for them nor given any.
+pub const PROTOCOL: u32 = 2;
 pub const PROTOCOL_MIN: u32 = 1;
+/// The first protocol with reverse links.
+const PROTOCOL_REVERSE: u32 = 2;
 
 /// The most addresses kept for one member.
 const MAX_ADDRS: usize = 16;
@@ -56,6 +65,12 @@ const TOMB: Duration = Duration::from_secs(90);
 /// connections that was opening when it said it leaves completes after the farewell, and is not
 /// the member coming back.
 const TOMB_FIRM: Duration = Duration::from_secs(3);
+/// The reverse links a member that cannot dial another asks it to keep open.
+const REVERSE_POOL: usize = 4;
+/// The most reverse links of one member kept here (those being replaced are still usable).
+const REVERSE_MAX: usize = 2 * REVERSE_POOL;
+/// The longest a parked reverse link may take to say it is still there, when it is taken.
+const TAKE: Duration = Duration::from_secs(3);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -98,6 +113,10 @@ pub struct ClusterOptions {
     pub protocol: Option<(u32, u32)>,
     #[doc(hidden)]
     pub fast: bool,
+    /// For tests: the cluster port takes no connection, as behind a NAT (the node still connects
+    /// to the others).
+    #[doc(hidden)]
+    pub deaf: bool,
 }
 
 /// The intervals of the background work.
@@ -116,6 +135,9 @@ pub(crate) struct Timing {
     pub gone: Duration,
     /// A member that was never reached, and has not connected for this long, is dropped.
     pub stranger: Duration,
+    /// How long a parked reverse link may be used. The member that opened it opens the next
+    /// one at half that age, and closes it at one and a half.
+    pub park: Duration,
 }
 
 impl Timing {
@@ -134,6 +156,7 @@ impl Timing {
                 upgrade_retry: s(3600),
                 gone: s(1),
                 stranger: s(2),
+                park: s(2),
             }
         } else {
             Timing {
@@ -147,6 +170,7 @@ impl Timing {
                 upgrade_retry: s(1800),
                 gone: s(20),
                 stranger: s(120),
+                park: s(60),
             }
         }
     }
@@ -190,6 +214,21 @@ impl Addr {
         Some(rtt + rate.map_or(0, |r| (1u64 << 20) * 1_000_000 / r.max(1)))
     }
 
+    /// Whether it is time to probe it again.
+    fn due(&self, every: Duration) -> bool {
+        !self.probing
+            && self.tried.is_none_or(|t| {
+                // A failed address is tried again a little later each time, up to the probe
+                // interval; a working one at that interval.
+                let wait = if self.ok == Some(false) {
+                    (every / 8) * self.fails.min(8)
+                } else {
+                    every
+                };
+                t.elapsed() >= wait
+            })
+    }
+
     fn json(&self, addr: &str, preferred: bool) -> Value {
         json!({
             "addr": addr,
@@ -206,17 +245,51 @@ impl Addr {
     }
 }
 
+/// The reverse links between this node and a member: connections that the side which cannot be
+/// dialed opens, and that the other side uses as if it had dialed them.
+#[derive(Default)]
+struct Reverse {
+    /// The member's links parked here (it cannot be dialed from here), with when each came.
+    parked: Vec<(Link, Instant)>,
+    /// When the last one came.
+    last: Option<Instant>,
+    /// What that path measured, as an address's probe does.
+    path: Addr,
+    /// The member cannot dial this node: when it last said so, and how many links it asked for.
+    wanted: Option<(Instant, usize)>,
+    /// This node's links to it that are opening, or parked there and not yet replaced.
+    slots: usize,
+    /// Links that could not be opened in a row, and when to try again.
+    fails: u32,
+    retry: Option<Instant>,
+}
+
+impl Reverse {
+    /// The member keeps links here: some are parked, or one came lately.
+    fn live(&self, park: Duration) -> bool {
+        self.parked.iter().any(|(_, t)| t.elapsed() < park) || self.last.is_some_and(|t| t.elapsed() < park)
+    }
+
+    /// Drops the parked links too old to be used (the member is about to close them).
+    fn prune(&mut self, park: Duration) {
+        self.parked.retain(|(_, t)| t.elapsed() < park);
+    }
+}
+
 struct Member {
     addrs: BTreeMap<String, Addr>,
+    rev: Reverse,
     peer: Arc<Peer>,
     /// It answered this node at least once.
     ever_up: bool,
     /// Since when it does not answer (None: it does).
     down_since: Option<Instant>,
-    /// When it last connected to this node.
+    /// When it last connected to this node, or asked something of it over a link.
     contact: Instant,
     /// Set when the member's protocol range and this node's do not overlap.
     incompatible: Option<String>,
+    /// The highest protocol it said it speaks (None before it said).
+    proto: Option<u32>,
 }
 
 impl Member {
@@ -236,12 +309,25 @@ impl Member {
         v.into_iter().map(|x| x.2.clone()).collect()
     }
 
-    fn best(&self) -> Option<(&String, &Addr)> {
+    /// The link in use: the working address that costs least (its name with it), else the
+    /// reverse path when it works.
+    fn best(&self) -> Option<(Option<&String>, &Addr)> {
         self.addrs
             .iter()
             .filter_map(|(a, s)| s.cost().map(|c| (c, a, s)))
             .min_by_key(|x| x.0)
-            .map(|x| (x.1, x.2))
+            .map(|x| (Some(x.1), x.2))
+            .or_else(|| self.rev.path.cost().map(|_| (None, &self.rev.path)))
+    }
+
+    /// An address of it works from here.
+    fn direct(&self) -> bool {
+        self.addrs.values().any(|a| a.ok == Some(true))
+    }
+
+    /// Every address of it was tried and none works: only its own connections reach it.
+    fn undialable(&self) -> bool {
+        self.addrs.values().all(|a| a.ok == Some(false))
     }
 }
 
@@ -268,8 +354,10 @@ struct Inner {
     ticking: bool,
     /// The state directory was read (it is not, for a server that takes no part).
     state_read: bool,
-    /// The connections accepted on the cluster port, to end them with the server.
-    accepted: Vec<TcpStream>,
+    /// The connections being served (those accepted on the cluster port, and this node's own
+    /// reverse links), to end them with the server.
+    accepted: HashMap<u64, TcpStream>,
+    next_conn: u64,
     /// Counts the changes of cluster (a join, a leave): what was learned over a connection of
     /// the cluster before is not taken into the one after.
     epoch: u64,
@@ -285,6 +373,10 @@ pub(crate) struct Cluster {
     log: bool,
     pub(crate) timing: Timing,
     st: Mutex<Inner>,
+    /// Signalled when a member parks a reverse link.
+    parked: Condvar,
+    /// The cluster port takes no connection ([`ClusterOptions::deaf`]).
+    deaf: AtomicBool,
     api: OnceLock<Weak<Api>>,
     name: Option<String>,
     platform: OnceLock<crate::platform::Platform>,
@@ -293,6 +385,24 @@ pub(crate) struct Cluster {
     /// The cache folders that are not whole models, as last listed with them.
     partial: Mutex<Value>,
     pub(crate) auto: auto::Auto,
+}
+
+/// A connection being served, in [`Inner::accepted`] until this is dropped.
+struct Tracked<'a>(&'a Cluster, u64);
+
+impl Tracked<'_> {
+    /// Leaves the connection noted: its number, to make the guard again later.
+    fn forget(self) -> u64 {
+        let n = self.1;
+        std::mem::forget(self);
+        n
+    }
+}
+
+impl Drop for Tracked<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.st).accepted.remove(&self.1);
+    }
 }
 
 /// What is kept on disk.
@@ -451,9 +561,12 @@ impl Cluster {
                 observed: Vec::new(),
                 ticking: false,
                 state_read: read,
-                accepted: Vec::new(),
+                accepted: HashMap::new(),
+                next_conn: 0,
                 epoch: 0,
             }),
+            parked: Condvar::new(),
+            deaf: AtomicBool::new(opts.deaf),
             api: OnceLock::new(),
             name: super::web::hostname(),
             platform: OnceLock::new(),
@@ -628,6 +741,9 @@ impl Cluster {
                         break;
                     }
                     let (Ok(tcp), Some(c)) = (conn, me.upgrade()) else { break };
+                    if c.deaf.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let _ = std::thread::Builder::new()
                         .name("oxinfer-cluster-conn".into())
                         .spawn(move || c.serve(tcp));
@@ -665,6 +781,7 @@ impl Cluster {
                         continue;
                     }
                     c.probe_due();
+                    c.reverse_fill();
                     auto::tick(&c, &api);
                 }
                 // The server is gone: so is its port.
@@ -682,12 +799,17 @@ impl Cluster {
         self.stop_listening();
         let mut st = lock(&self.st);
         st.enabled = false;
-        for t in st.accepted.drain(..) {
+        for (_, t) in st.accepted.drain() {
             let _ = t.shutdown(std::net::Shutdown::Both);
         }
-        for m in st.members.values() {
+        for m in st.members.values_mut() {
             m.peer.end_flights();
+            // (Nor is anything asked of a member any more over a link kept from before.)
+            m.peer.close_idle();
+            m.rev = Reverse::default();
         }
+        drop(st);
+        self.parked.notify_all();
     }
 
     fn stop_listening(&self) {
@@ -769,7 +891,7 @@ impl Cluster {
     // ---- links -------------------------------------------------------------------------------
 
     /// Connects to `addr`, authenticates, and says what the connection is for (`kind`: `http`,
-    /// `bench`, `split`). The member's answer to the hello comes back with the link.
+    /// `bench`, `split`, `reverse`). The member's answer to the hello comes back with the link.
     fn dial_addr(
         &self,
         ident: &Identity,
@@ -783,7 +905,7 @@ impl Cluster {
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| io_err(format!("{addr} resolves to nothing")))?;
-        let mut link = Link::connect(ident, &sa, timeout)?;
+        let link = Link::connect(ident, &sa, timeout)?;
         if link.peer == ident.node_id {
             return Err(io_err("this node itself"));
         }
@@ -792,6 +914,12 @@ impl Cluster {
         {
             return Err(io_err(format!("another member answers there now ({})", &link.peer[..8])));
         }
+        self.hello_on(link, kind, extra)
+    }
+
+    /// Says on a link just opened (or a reverse link just taken) what it is for, and reads the
+    /// member's answer.
+    fn hello_on(&self, mut link: Link, kind: &str, extra: &Value) -> std::io::Result<(Link, Value)> {
         let port = lock(&self.st).listening.as_ref().map(|l| l.addr.port());
         let mut hello = json!({
             "protocol": self.protocol.1,
@@ -821,6 +949,11 @@ impl Cluster {
             // (The member's own refusal: the address works.)
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg));
         }
+        if let Some(p) = answer.get("protocol").and_then(Value::as_u64)
+            && let Some(m) = lock(&self.st).members.get_mut(&link.peer)
+        {
+            m.proto = Some(p as u32);
+        }
         Ok((link, answer))
     }
 
@@ -830,10 +963,45 @@ impl Cluster {
         }
     }
 
-    /// A link to member `id` over its best address (the others after it), for `kind`.
+    /// A link to member `id`, for `kind`: over its best address (the others after it), or, when
+    /// none works, over a reverse link the member keeps open to this node.
     pub fn dial(&self, id: &str, kind: &str, extra: &Value) -> std::io::Result<Link> {
+        let (direct, reverse) = {
+            let st = lock(&self.st);
+            // (A server whose part in the cluster ended opens no link.)
+            if !st.enabled {
+                return Err(io_err("this server takes no part in a cluster now"));
+            }
+            let m = st.members.get(id).ok_or_else(|| io_err("not a member of the cluster"))?;
+            if let Some(why) = &m.incompatible {
+                return Err(io_err(why.clone()));
+            }
+            (m.direct(), m.rev.live(self.timing.park))
+        };
+        let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+        if reverse && !direct {
+            match self.dial_reverse(id, kind, extra) {
+                Ok((l, _)) => return Ok(l),
+                Err(e) if denied(&e) => return Err(e),
+                // (An address may work again.)
+                Err(_) => return self.dial_direct(id, kind, extra).map(|x| x.0),
+            }
+        }
+        match self.dial_direct(id, kind, extra) {
+            Ok((l, _)) => Ok(l),
+            Err(e) if denied(&e) || !reverse => Err(e),
+            Err(e) => self.dial_reverse(id, kind, extra).map(|x| x.0).map_err(|_| e),
+        }
+    }
+
+    /// A link to member `id` over one of its addresses, the best first.
+    fn dial_direct(&self, id: &str, kind: &str, extra: &Value) -> std::io::Result<(Link, Value)> {
         let (ident, addrs) = {
             let st = lock(&self.st);
+            // (A server whose part in the cluster ended opens no link.)
+            if !st.enabled {
+                return Err(io_err("this server takes no part in a cluster now"));
+            }
             let m = st.members.get(id).ok_or_else(|| io_err("not a member of the cluster"))?;
             if let Some(why) = &m.incompatible {
                 return Err(io_err(why.clone()));
@@ -843,7 +1011,20 @@ impl Cluster {
         let mut last = io_err("no address known");
         for a in addrs {
             match self.dial_addr(&ident, &a, Some(id), kind, extra, CONNECT) {
-                Ok((l, _)) => return Ok(l),
+                Ok(x) => {
+                    // An address that had failed answers again: in use from now, and measured
+                    // again at the next tick.
+                    let mut st = lock(&self.st);
+                    if let Some(s) = st.members.get_mut(id).and_then(|m| m.addrs.get_mut(&a))
+                        && s.ok == Some(false)
+                    {
+                        s.tried = None;
+                        if s.rtt_us.is_some() {
+                            (s.ok, s.error, s.fails) = (Some(true), None, 0);
+                        }
+                    }
+                    return Ok(x);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(e),
                 Err(e) => {
                     let mut st = lock(&self.st);
@@ -857,6 +1038,186 @@ impl Cluster {
             }
         }
         Err(last)
+    }
+
+    /// A link to member `id` over a reverse link it parked here: the newest one that still
+    /// answers (waiting a moment for one when the member is replacing those just used). The
+    /// link was authenticated when the member opened it, and is parked under the node id of its
+    /// certificate: it reaches that member and no other.
+    fn dial_reverse(&self, id: &str, kind: &str, extra: &Value) -> std::io::Result<(Link, Value)> {
+        let r = self.dial_parked(id, kind, extra);
+        // (As an address that fails: not the link in use until it is measured again.)
+        if let Err(e) = &r
+            && e.kind() != std::io::ErrorKind::PermissionDenied
+            && let Some(m) = lock(&self.st).members.get_mut(id)
+            && m.rev.path.ok == Some(true)
+        {
+            m.rev.path.ok = Some(false);
+            m.rev.path.error = Some(e.to_string());
+            m.rev.path.fails += 1;
+        }
+        r
+    }
+
+    fn dial_parked(&self, id: &str, kind: &str, extra: &Value) -> std::io::Result<(Link, Value)> {
+        let deadline = Instant::now() + CONNECT;
+        let mut last = None;
+        for _ in 0..REVERSE_POOL {
+            let mut st = lock(&self.st);
+            let link = loop {
+                let m = st.members.get_mut(id).ok_or_else(|| io_err("not a member of the cluster"))?;
+                m.rev.prune(self.timing.park);
+                if let Some((l, _)) = m.rev.parked.pop() {
+                    break l;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || !st.enabled {
+                    return Err(last.unwrap_or_else(|| io_err("the member keeps no reverse link open to this one")));
+                }
+                st = self.parked.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+            };
+            drop(st);
+            if link.peer != id {
+                continue;
+            }
+            match self.take(link).and_then(|l| self.hello_on(l, kind, extra)) {
+                Ok(x) => return Ok(x),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(e),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| io_err("the member's reverse links do not answer")))
+    }
+
+    /// Wakes a parked reverse link: the member answers that it is there (it closes a link it
+    /// has given up on), and from then on serves the link as one it accepted.
+    fn take(&self, mut link: Link) -> std::io::Result<Link> {
+        link.tcp().set_read_timeout(Some(TAKE))?;
+        write_json_line(&mut link, &json!({"take": true}))?;
+        let ack = read_json_line(&mut link)?;
+        if ack.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(io_err("the member did not take the reverse link up"));
+        }
+        Ok(link)
+    }
+
+    /// How many reverse links this node asks of member `id`: some when every address of it was
+    /// tried and none works from here (and the member knows what a reverse link is).
+    fn wants_reverse(&self, id: &str) -> usize {
+        if self.protocol.1 < PROTOCOL_REVERSE {
+            return 0;
+        }
+        match lock(&self.st).members.get(id) {
+            Some(m) if m.incompatible.is_none() && m.proto.is_some_and(|p| p >= PROTOCOL_REVERSE) && m.undialable() => REVERSE_POOL,
+            _ => 0,
+        }
+    }
+
+    /// Opens the reverse links that are missing, each on its own thread: to the members that
+    /// said lately that they cannot dial this node.
+    fn reverse_fill(self: &Arc<Self>) {
+        let mut open: Vec<(String, u64)> = Vec::new();
+        {
+            let mut st = lock(&self.st);
+            if !st.enabled || st.listening.is_none() || self.api().is_none() {
+                return;
+            }
+            let (epoch, now) = (st.epoch, Instant::now());
+            for (id, m) in st.members.iter_mut().filter(|(_, m)| !m.peer.is_gone() && m.incompatible.is_none()) {
+                let Some((at, n)) = m.rev.wanted else { continue };
+                // (It asks again at every poll: silent for this long, it is not there to use them.)
+                if at.elapsed() >= self.timing.park {
+                    m.rev.wanted = None;
+                    continue;
+                }
+                if m.rev.retry.is_some_and(|t| now < t) {
+                    continue;
+                }
+                while m.rev.slots < n {
+                    m.rev.slots += 1;
+                    open.push((id.clone(), epoch));
+                }
+            }
+        }
+        for (id, epoch) in open {
+            let me = Arc::downgrade(self);
+            let id2 = id.clone();
+            let spawned = std::thread::Builder::new()
+                .name("oxinfer-cluster-reverse".into())
+                .spawn(move || Self::reverse_keep(me, id2, epoch));
+            if spawned.is_err() {
+                self.reverse_release(&id, epoch, true);
+            }
+        }
+    }
+
+    /// Gives back the place of a reverse link to member `id` (`failed`: it could not be opened,
+    /// or did not last: the next one waits a little longer each time).
+    fn reverse_release(&self, id: &str, epoch: u64, failed: bool) {
+        let mut st = lock(&self.st);
+        if st.epoch != epoch {
+            return;
+        }
+        let tick = self.timing.tick;
+        if let Some(m) = st.members.get_mut(id) {
+            m.rev.slots = m.rev.slots.saturating_sub(1);
+            if failed {
+                m.rev.fails += 1;
+                m.rev.retry = Some(Instant::now() + tick * (1u32 << m.rev.fails.min(5)));
+            } else {
+                (m.rev.fails, m.rev.retry) = (0, None);
+            }
+        }
+    }
+
+    /// One reverse link to member `id`, which cannot dial this node: opened and authenticated
+    /// as any link, then left idle until the member takes it, and served from then on as a
+    /// connection it would have opened. Replaced at half the time it may be used for (the
+    /// member is never without a fresh one), and closed when the member will no longer use it.
+    fn reverse_keep(me: Weak<Cluster>, id: String, epoch: u64) {
+        let Some(c) = me.upgrade() else { return };
+        let mut link = match c.dial_direct(&id, "reverse", &Value::Null) {
+            Ok((l, _)) => l,
+            Err(_) => return c.reverse_release(&id, epoch, true),
+        };
+        let open = c.track(link.tcp());
+        {
+            let st = lock(&c.st);
+            if st.epoch != epoch || !st.enabled {
+                drop(st);
+                return c.reverse_release(&id, epoch, false);
+            }
+        }
+        let (park, tick) = (c.timing.park, c.timing.tick);
+        let conn = open.forget();
+        // (Not held while it waits: an idle link does not keep a stopped server's cluster.)
+        drop(c);
+        let since = Instant::now();
+        let _ = link.tcp().set_read_timeout(Some(park / 2));
+        let mut asked = read_json_line(&mut link);
+        let mut held = true;
+        let idle = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut);
+        if asked.as_ref().is_err_and(idle) {
+            // Not taken yet: the next one is opened, and this one stays for as long as the
+            // member may still take it.
+            let Some(c) = me.upgrade() else { return };
+            c.reverse_release(&id, epoch, false);
+            c.reverse_fill();
+            held = false;
+            drop(c);
+            let _ = link.tcp().set_read_timeout(Some(park));
+            asked = read_json_line(&mut link);
+        }
+        let Some(c) = me.upgrade() else { return };
+        let _open = Tracked(&c, conn);
+        let taken = asked.is_ok_and(|v| v.get("take").and_then(Value::as_bool) == Some(true));
+        if held {
+            c.reverse_release(&id, epoch, !taken && since.elapsed() < tick);
+            c.reverse_fill();
+        }
+        if taken && write_json_line(&mut link, &json!({"ok": true})).is_ok() {
+            c.serve_link(link, epoch, true);
+        }
     }
 
     /// One request to member `id` over a new link, and the JSON it answers (None: no answer).
@@ -892,11 +1253,13 @@ impl Cluster {
                 id.to_string(),
                 Member {
                     addrs: BTreeMap::new(),
+                    rev: Reverse::default(),
                     peer,
                     ever_up: false,
                     down_since: None,
                     contact: Instant::now(),
                     incompatible: None,
+                    proto: None,
                 },
             );
             if self.log {
@@ -938,22 +1301,30 @@ impl Cluster {
         }
     }
 
+    /// Notes a connection being served (to end it with the server) until what is returned is
+    /// dropped.
+    fn track(&self, tcp: &TcpStream) -> Tracked<'_> {
+        let mut st = lock(&self.st);
+        st.next_conn += 1;
+        let n = st.next_conn;
+        if let Ok(t) = tcp.try_clone() {
+            st.accepted.insert(n, t);
+        }
+        Tracked(self, n)
+    }
+
     /// The server's side of a connection to the cluster port.
     fn serve(self: Arc<Self>, tcp: TcpStream) {
         let (ident, epoch) = {
-            let mut st = lock(&self.st);
+            let st = lock(&self.st);
             if st.listening.is_none() {
                 return;
             }
-            st.accepted.retain(|t| t.peer_addr().is_ok());
-            if let Ok(t) = tcp.try_clone() {
-                st.accepted.push(t);
-            }
             (st.ident.clone(), st.epoch)
         };
+        let _open = self.track(&tcp);
         let from = tcp.peer_addr().ok();
-        let local = tcp.local_addr().ok();
-        let mut link = match Link::accept(&ident, tcp) {
+        let link = match Link::accept(&ident, tcp) {
             Ok(l) => l,
             Err(e) => {
                 if self.log {
@@ -968,11 +1339,20 @@ impl Cluster {
         if link.peer == ident.node_id {
             return;
         }
+        self.serve_link(link, epoch, false);
+    }
+
+    /// Serves an authenticated link whose other end says what it is for: a connection accepted
+    /// on the cluster port, or (`reversed`) a reverse link of this node that the member took.
+    /// The member is the one of the link's certificate, whatever its hello says.
+    fn serve_link(self: &Arc<Self>, mut link: Link, epoch: u64, reversed: bool) {
+        let from = link.tcp().peer_addr().ok();
+        let local = link.tcp().local_addr().ok();
         let _ = link.tcp().set_read_timeout(Some(Duration::from_secs(8)));
         let Ok(hello) = read_json_line(&mut link) else { return };
         let _ = link.tcp().set_read_timeout(None);
         let theirs = range_of(&hello);
-        let Some(_proto) = agree(self.protocol, theirs) else {
+        let Some(proto) = agree(self.protocol, theirs) else {
             let msg = format!(
                 "incompatible cluster protocol: this member (oxinfer {}) speaks versions {} to {}, the other (oxinfer {}) {} to {}: update the older one",
                 self.version,
@@ -1003,12 +1383,13 @@ impl Cluster {
             if st.tombs.get(&link.peer).is_some_and(|until| *until <= firm) {
                 st.tombs.remove(&link.peer);
             }
-            if let Some(m) = st.members.get_mut(&link.peer) {
-                m.contact = Instant::now();
-            }
         }
         if let (Some(a), Some(p)) = (from, hello.get("port").and_then(Value::as_u64)) {
             self.learn(&link.peer, &[SocketAddr::new(a.ip(), p as u16).to_string()], epoch);
+        }
+        if let Some(m) = lock(&self.st).members.get_mut(&link.peer) {
+            m.contact = Instant::now();
+            m.proto = Some(theirs.1);
         }
         let kind = hello.get("kind").and_then(Value::as_str).unwrap_or_default().to_string();
         let iface = local.and_then(|l| net::iface_of(l.ip()));
@@ -1032,13 +1413,67 @@ impl Cluster {
                     let _ = bench_sink(&mut link);
                 }
             }
-            "split" => auto::serve_split(&self, link, &hello, &mut answer),
+            "split" => auto::serve_split(self, link, &hello, &mut answer),
+            "reverse" if !reversed && proto >= PROTOCOL_REVERSE => self.park(link, &answer, epoch),
             other => {
                 let _ = write_json_line(
                     &mut link,
                     &json!({"ok": false, "error": format!("unknown connection kind {other:?}")}),
                 );
             }
+        }
+    }
+
+    /// A member's reverse link: kept, under the node id of its certificate, until this node
+    /// needs a link to that member ([`Cluster::dial_reverse`]).
+    fn park(&self, mut link: Link, answer: &Value, epoch: u64) {
+        let park = self.timing.park;
+        let room = |st: &mut Inner, id: &str| -> Result<(), &'static str> {
+            let same = st.epoch == epoch && st.enabled;
+            let Some(m) = st.members.get_mut(id).filter(|m| same && !m.peer.is_gone()) else {
+                return Err("this node does not know the member that connects (it said no cluster port)");
+            };
+            m.rev.prune(park);
+            if m.rev.parked.len() >= REVERSE_MAX {
+                return Err("enough reverse links of this member are open");
+            }
+            Ok(())
+        };
+        if let Err(why) = room(&mut lock(&self.st), &link.peer) {
+            let _ = write_json_line(&mut link, &json!({"ok": false, "error": why}));
+            return;
+        }
+        if write_json_line(&mut link, answer).is_err() {
+            return;
+        }
+        let mut st = lock(&self.st);
+        if room(&mut st, &link.peer).is_err() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(m) = st.members.get_mut(&link.peer) {
+            if self.log && !m.rev.live(park) {
+                eprintln!(
+                    "[cluster: member {} keeps reverse links open to this node{}]",
+                    &link.peer[..link.peer.len().min(8)],
+                    if m.direct() {
+                        ""
+                    } else {
+                        ": it is reached over them (none of its addresses answers from here)"
+                    }
+                );
+            }
+            m.rev.last = Some(now);
+            m.rev.parked.push((link, now));
+        }
+        drop(st);
+        self.parked.notify_all();
+    }
+
+    /// Member `id` asked something of this node just now.
+    fn heard(&self, id: &str) {
+        if let Some(m) = lock(&self.st).members.get_mut(id) {
+            m.contact = Instant::now();
         }
     }
 
@@ -1062,6 +1497,7 @@ impl Cluster {
                 return;
             };
             let (method, target) = (method.to_string(), target.to_string());
+            self.heard(&peer);
             // (Not held between requests: an idle link does not keep a stopped server alive.)
             let Some(api) = self.api() else { return };
             let (mut length, mut ct, mut session, mut forwarded, mut ua) = (0usize, None, None, None, None);
@@ -1147,33 +1583,37 @@ impl Cluster {
 
     // ---- probing -----------------------------------------------------------------------------
 
-    /// Probes the addresses that are due, each on its own thread.
+    /// Probes the addresses that are due (and the reverse path of a member that has only that),
+    /// each on its own thread.
     fn probe_due(self: &Arc<Self>) {
         let mut due: Vec<(Option<String>, String)> = Vec::new();
+        let mut reverse: Vec<String> = Vec::new();
         {
             let mut st = lock(&self.st);
-            let every = self.timing.probe;
-            let is_due = |a: &Addr| {
-                !a.probing
-                    && a.tried.is_none_or(|t| {
-                        // A failed address is tried again a little later each time, up to the
-                        // probe interval; a working one at that interval.
-                        let wait = if a.ok == Some(false) { (every / 8) * a.fails.min(8) } else { every };
-                        t.elapsed() >= wait
-                    })
-            };
+            let (every, park) = (self.timing.probe, self.timing.park);
             for (a, s) in st.seeds.iter_mut() {
-                if is_due(s) {
+                if s.due(every) {
                     s.probing = true;
                     due.push((None, a.clone()));
                 }
             }
             for (id, m) in st.members.iter_mut().filter(|(_, m)| !m.peer.is_gone() && m.incompatible.is_none()) {
                 for (a, s) in m.addrs.iter_mut() {
-                    if is_due(s) {
+                    if s.due(every) {
                         s.probing = true;
                         due.push((Some(id.clone()), a.clone()));
                     }
+                }
+                m.rev.prune(park);
+                if m.rev.parked.is_empty() {
+                    // (Its last links were used up or grew old, and none came since.)
+                    if !m.rev.live(park) && m.rev.path.ok == Some(true) {
+                        m.rev.path.ok = Some(false);
+                        m.rev.path.error = Some("the member keeps no reverse link open to this one any more".into());
+                    }
+                } else if !m.direct() && m.rev.path.due(every) {
+                    m.rev.path.probing = true;
+                    reverse.push(id.clone());
                 }
             }
             let now = Instant::now();
@@ -1197,11 +1637,15 @@ impl Cluster {
             }
         }
         // A node that connected (it holds the secret) but was never reached, and has not been
-        // heard of since: a process that came and went, not a member to keep trying.
+        // heard of since: a process that came and went, not a member to keep trying. Not one
+        // with an address that answers or is yet to be tried: a member this node dials (the
+        // one it joined) is not met again through its own connections when this node cannot
+        // be dialed.
         let strangers: Vec<String> = lock(&self.st)
             .members
             .iter()
             .filter(|(_, m)| !m.ever_up && !m.peer.is_gone() && m.contact.elapsed() > self.timing.stranger)
+            .filter(|(_, m)| m.undialable() || m.incompatible.is_some())
             .map(|(id, _)| id.clone())
             .collect();
         for id in strangers {
@@ -1213,6 +1657,65 @@ impl Cluster {
                 .name("oxinfer-cluster-probe".into())
                 .spawn(move || c.probe(id, addr));
         }
+        for id in reverse {
+            let c = self.clone();
+            let _ = std::thread::Builder::new()
+                .name("oxinfer-cluster-probe".into())
+                .spawn(move || c.probe_reverse(id));
+        }
+    }
+
+    /// What a link just opened for requests measures: the interfaces' MTU and speed, the
+    /// address the member saw this node at, and the round trip of a small request (the least of
+    /// three).
+    fn measure(&self, link: Link, answer: &Value, m: &mut Addr) {
+        let local = link.tcp().local_addr().ok().map(|a| a.ip());
+        let iface = local.and_then(net::iface_of);
+        let min = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        m.mtu = min(
+            iface.as_ref().and_then(|i| i.mtu).map(u64::from),
+            answer.get("mtu").and_then(Value::as_u64),
+        )
+        .map(|v| v as u32);
+        m.link_mbps = min(
+            iface.as_ref().and_then(|i| i.speed_mbps),
+            answer.get("link_mbps").and_then(Value::as_u64),
+        );
+        m.iface = iface.map(|i| i.name);
+        // What the member saw this node as: one of its addresses, as far as the member is
+        // concerned.
+        if let Some(ip) = answer.get("seen").and_then(Value::as_str).and_then(|s| s.parse::<IpAddr>().ok()) {
+            let mut st = lock(&self.st);
+            if !ip.is_loopback() && !st.observed.contains(&ip) && st.observed.len() < MAX_ADDRS {
+                st.observed.push(ip);
+            }
+        }
+        let mut wire = Some(Wire::Tls(Box::new(link)));
+        let mut best: Option<u64> = None;
+        for _ in 0..3 {
+            let Some(w) = wire.take() else { break };
+            let t0 = Instant::now();
+            match peer::call(w, "GET", "/v1/cluster/ping", &[], Duration::from_secs(3), 1 << 16) {
+                Ok((200, _, back)) => {
+                    let us = t0.elapsed().as_micros() as u64;
+                    best = Some(best.map_or(us, |b: u64| b.min(us)));
+                    wire = back;
+                }
+                Ok((status, ..)) => {
+                    m.error = Some(format!("ping answered with status {status}"));
+                    break;
+                }
+                Err(e) => {
+                    m.error = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        m.ok = Some(best.is_some());
+        m.rtt_us = best;
     }
 
     /// Measures one address: reachable, by whom it is answered, the round trip, the interfaces'
@@ -1232,53 +1735,7 @@ impl Cluster {
             }
             Ok((link, answer)) => {
                 found = Some(link.peer.clone());
-                let local = link.tcp().local_addr().ok().map(|a| a.ip());
-                let iface = local.and_then(net::iface_of);
-                let min = |a: Option<u64>, b: Option<u64>| match (a, b) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-                m.mtu = min(
-                    iface.as_ref().and_then(|i| i.mtu).map(u64::from),
-                    answer.get("mtu").and_then(Value::as_u64),
-                )
-                .map(|v| v as u32);
-                m.link_mbps = min(
-                    iface.as_ref().and_then(|i| i.speed_mbps),
-                    answer.get("link_mbps").and_then(Value::as_u64),
-                );
-                m.iface = iface.map(|i| i.name);
-                // What the member saw this node as: one of its addresses, as far as the member
-                // is concerned.
-                if let Some(ip) = answer.get("seen").and_then(Value::as_str).and_then(|s| s.parse::<IpAddr>().ok()) {
-                    let mut st = lock(&self.st);
-                    if !ip.is_loopback() && !st.observed.contains(&ip) && st.observed.len() < MAX_ADDRS {
-                        st.observed.push(ip);
-                    }
-                }
-                let mut wire = Some(Wire::Tls(Box::new(link)));
-                let mut best: Option<u64> = None;
-                for _ in 0..3 {
-                    let Some(w) = wire.take() else { break };
-                    let t0 = Instant::now();
-                    match peer::call(w, "GET", "/v1/cluster/ping", &[], Duration::from_secs(3), 1 << 16) {
-                        Ok((200, _, back)) => {
-                            let us = t0.elapsed().as_micros() as u64;
-                            best = Some(best.map_or(us, |b: u64| b.min(us)));
-                            wire = back;
-                        }
-                        Ok((status, ..)) => {
-                            m.error = Some(format!("ping answered with status {status}"));
-                            break;
-                        }
-                        Err(e) => {
-                            m.error = Some(e.to_string());
-                            break;
-                        }
-                    }
-                }
-                m.ok = Some(best.is_some());
-                m.rtt_us = best;
+                self.measure(link, &answer, &mut m);
             }
         }
         // The throughput, when the address works and was not measured lately.
@@ -1318,6 +1775,39 @@ impl Cluster {
         }
     }
 
+    /// Measures the reverse path to member `id` as [`Cluster::probe`] does an address: over
+    /// links the member parked here, the same requests and the same burst.
+    fn probe_reverse(self: &Arc<Self>, id: String) {
+        let epoch = lock(&self.st).epoch;
+        let mut m = Addr::default();
+        match self.dial_reverse(&id, "http", &Value::Null) {
+            Err(e) => {
+                m.ok = Some(false);
+                m.error = Some(e.to_string());
+            }
+            Ok((link, answer)) => self.measure(link, &answer, &mut m),
+        }
+        let prev = lock(&self.st).members.get(&id).map(|x| x.rev.path.clone()).unwrap_or_default();
+        (m.bps, m.benched) = (prev.bps, prev.benched);
+        if let (Some(true), Some(rtt)) = (m.ok, m.rtt_us)
+            && prev.benched.is_none_or(|t| t.elapsed() >= self.timing.bench)
+        {
+            m.benched = Some(Instant::now());
+            if let Ok((link, _)) = self.dial_reverse(&id, "bench", &Value::Null) {
+                m.bps = bench_send(link, rtt).ok().flatten().or(prev.bps);
+            }
+        }
+        m.tried = Some(Instant::now());
+        m.fails = if m.ok == Some(true) { 0 } else { prev.fails + 1 };
+        let mut st = lock(&self.st);
+        if st.epoch != epoch {
+            return;
+        }
+        if let Some(x) = st.members.get_mut(&id) {
+            x.rev.path = m;
+        }
+    }
+
     // ---- the membership ----------------------------------------------------------------------
 
     /// What this node tells a member at each poll: who it is, and the members it knows.
@@ -1354,6 +1844,24 @@ impl Cluster {
         };
         if let Some(f) = v.get("from") {
             self.learn(from, &strs(f.get("addrs")), epoch);
+        }
+        // The member says whether it can dial this node (in its answer to this node's poll):
+        // when it cannot, this node keeps reverse links open to it.
+        if let Some(n) = v.get("reverse").and_then(Value::as_u64) {
+            let wanted = (n > 0 && self.protocol.1 >= PROTOCOL_REVERSE).then(|| (Instant::now(), (n as usize).min(REVERSE_POOL)));
+            let was = match lock(&self.st).members.get_mut(from) {
+                Some(m) => std::mem::replace(&mut m.rev.wanted, wanted).is_some(),
+                None => wanted.is_some(),
+            };
+            if self.log && was != wanted.is_some() {
+                let id = &from[..from.len().min(8)];
+                if was {
+                    eprintln!("[cluster: member {id} reaches this node at one of its addresses again: no more reverse links to it]");
+                } else {
+                    eprintln!("[cluster: member {id} cannot dial this node: keeping reverse links open to it]");
+                }
+            }
+            self.reverse_fill();
         }
         // Members that left, as long as they are not talking to this node (a member that came
         // back is believed over an old farewell).
@@ -1453,7 +1961,7 @@ impl Cluster {
         for (_, m) in std::mem::take(&mut st.members) {
             m.peer.set_gone(true);
         }
-        for t in st.accepted.drain(..) {
+        for (_, t) in st.accepted.drain() {
             let _ = t.shutdown(std::net::Shutdown::Both);
         }
         st.seeds.clear();
@@ -1620,6 +2128,7 @@ impl Cluster {
             error: Option<String>,
             raw: Option<Value>,
             links: Vec<Value>,
+            reverse: Value,
             seen: Option<u64>,
             forwarded: u64,
             inflight: usize,
@@ -1631,7 +2140,8 @@ impl Cluster {
                 .iter()
                 .filter(|(_, m)| !m.peer.is_gone())
                 .map(|(id, m)| {
-                    let best = m.best().map(|(a, _)| a.clone());
+                    let best = m.best().map(|(a, _)| a.cloned());
+                    let park = self.timing.park;
                     let raw = m.peer.raw();
                     let draining = raw.as_ref().and_then(|r| r.pointer("/node/draining")).and_then(Value::as_bool) == Some(true);
                     let upgrading =
@@ -1641,19 +2151,47 @@ impl Cluster {
                         (None, true) if upgrading => "upgrading",
                         (None, true) if draining => "draining",
                         (None, true) => "up",
+                        // Alive (it connects to this node, which is proof of it), but no link
+                        // to it: not a member that is down.
+                        (None, false) if !m.direct() && m.contact.elapsed() < self.timing.gone => "unreachable",
                         (None, false) => "down",
                     };
+                    let error = match state {
+                        "unreachable" if self.protocol.1.min(m.proto.unwrap_or(1)) >= PROTOCOL_REVERSE => Some(
+                            "it connects to this member, but none of its addresses answers from here: waiting for it to open reverse links"
+                                .to_string(),
+                        ),
+                        "unreachable" => Some(format!(
+                            "it connects to this member, but none of its addresses answers from here, and members of cluster protocol {} do not open reverse links: update the older one, or make one of its addresses reachable",
+                            self.protocol.1.min(m.proto.unwrap_or(1))
+                        )),
+                        _ => m.incompatible.clone().or_else(|| m.peer.error()),
+                    };
                     let (forwarded, inflight) = m.peer.counters();
+                    let mut links: Vec<Value> = m
+                        .addrs
+                        .iter()
+                        .map(|(a, s)| s.json(a, best.as_ref().and_then(|b| b.as_deref()) == Some(a.as_str())))
+                        .collect();
+                    // The reverse path, while the member keeps links here: measured as an
+                    // address is, and in use when no address works.
+                    if m.rev.live(park) {
+                        let mut l = m.rev.path.json("reverse", best == Some(None));
+                        l["reverse"] = json!(true);
+                        l["parked"] = json!(m.rev.parked.len());
+                        links.push(l);
+                    }
                     Row {
                         id: id.clone(),
                         state,
-                        error: m.incompatible.clone().or_else(|| m.peer.error()),
+                        error,
                         raw,
-                        links: m
-                            .addrs
-                            .iter()
-                            .map(|(a, s)| s.json(a, best.as_deref() == Some(a.as_str())))
-                            .collect(),
+                        links,
+                        reverse: json!({
+                            "parked": m.rev.parked.len(),
+                            "kept": m.rev.slots,
+                            "asked": m.rev.wanted.is_some(),
+                        }),
                         seen: m.peer.seen_secs(),
                         forwarded,
                         inflight,
@@ -1688,6 +2226,7 @@ impl Cluster {
                 error: None,
                 raw: Some(me.clone()),
                 links: Vec::new(),
+                reverse: Value::Null,
                 seen: Some(0),
                 forwarded: 0,
                 inflight: 0,
@@ -1789,6 +2328,7 @@ impl Cluster {
                 })).collect::<Vec<_>>()),
                 "tails": raw.and_then(|v| v.get("tails")),
                 "links": r.links,
+                "reverse": r.reverse,
                 "forwarded": r.forwarded,
                 "inflight": r.inflight,
             }));
@@ -1807,6 +2347,7 @@ impl Cluster {
                     "total": rows.len(),
                     "up": counts.get("up").copied().unwrap_or(0),
                     "down": counts.get("down").copied().unwrap_or(0),
+                    "unreachable": counts.get("unreachable").copied().unwrap_or(0),
                     "draining": counts.get("draining").copied().unwrap_or(0) + counts.get("upgrading").copied().unwrap_or(0),
                     "incompatible": counts.get("incompatible").copied().unwrap_or(0),
                 },
@@ -1931,6 +2472,9 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
             c.merge(&from, &body()?);
             let mut answer = c.gossip_body();
             answer["node"] = peer::node_json(api);
+            if c.protocol.1 >= PROTOCOL_REVERSE {
+                answer["reverse"] = json!(c.wants_reverse(&from));
+            }
             json_ok(answer)
         }
         "bye" if post => {
