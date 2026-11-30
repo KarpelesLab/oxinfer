@@ -268,6 +268,86 @@ fn another_secret_is_refused() {
     assert!(!api.cluster.dir.exists(), "a server outside any cluster writes no cluster state");
 }
 
+/// A member that holds the cluster's secret and knows nobody is told one address: it dials it
+/// with the secret it has (none is in the request), says who answered, and the two are members
+/// of each other from then on, the address kept in the state file. An address where nothing
+/// answers, or a server of another cluster, is an error that changes nothing. The endpoint is
+/// the operator's: not a user key's, not another member's.
+#[test]
+fn connect_to_an_address() {
+    let a = node("a", "");
+    let secret = a.secret();
+    // c has a's secret (it was given an address nothing answers at), and has met nobody.
+    let c = node_in(state_dir("c"), "", |o| {
+        o.cluster.join = Some("127.0.0.1:1".into());
+        o.cluster.secret = Some(secret.clone());
+    });
+    assert_eq!(c.secret(), secret);
+    assert!(c.sees(&a.id()).is_none() && a.sees(&c.id()).is_none());
+    let connect = |n: &Node, addr: &str, key: Option<&str>| {
+        request_as(n.addr(), "POST", "/v1/cluster/connect", &json!({"addr": addr}).to_string(), key)
+    };
+    // Nothing answers; no address; a server with another secret; this node itself.
+    let (status, out) = connect(&c, "127.0.0.1:1", None);
+    assert_eq!(status, 400, "{out}");
+    assert_eq!(request(c.addr(), "POST", "/v1/cluster/connect", "{}").0, 400);
+    let other = node("other", "");
+    let (status, out) = connect(&c, &other.addr().to_string(), None);
+    assert_eq!(status, 400, "{out}");
+    assert!(out.to_string().contains("different cluster secret"), "{out}");
+    let (status, out) = connect(&c, &c.addr().to_string(), None);
+    assert_eq!(status, 400, "{out}");
+    assert!(out.to_string().contains("is this node"), "{out}");
+    assert_eq!(c.cluster()["cluster"]["members"].as_array().unwrap().len(), 1);
+    assert_eq!(c.secret(), secret);
+    // A user key may not; a member may not either (asked over a cluster link, below).
+    let user = make_key(&c, "u", "user", None);
+    let (status, out) = connect(&c, &a.addr().to_string(), Some(&user));
+    assert_eq!(status, 403, "{out}");
+    assert!(c.sees(&a.id()).is_none());
+    // a's HTTP address: a answers, and is named.
+    let (status, out) = connect(&c, &a.addr().to_string(), None);
+    assert_eq!(status, 200, "{out}");
+    let port = a.cluster()["cluster"]["listen"].as_str().unwrap().to_string();
+    assert_eq!(out["connected"], port, "{out}");
+    assert_eq!(out["member"]["id"], a.id(), "{out}");
+    assert_eq!(out["member"]["known"], false, "{out}");
+    assert_eq!(
+        out["member"]["name"].as_str().map(str::to_string),
+        super::super::web::hostname(),
+        "{out}"
+    );
+    // Neither the request's answer nor anything else of it holds the secret.
+    assert!(!out.to_string().contains(&secret));
+    wait_for("c and a see each other", || up(&c, &a) && up(&a, &c));
+    wait_for("the address is in c's state file", || {
+        std::fs::read_to_string(c.dir.join("state.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|v| {
+                v["members"].as_array().is_some_and(|m| {
+                    m.iter()
+                        .any(|m| m["id"] == a.id() && m["addrs"].as_array().is_some_and(|x| x.contains(&json!(port))))
+                })
+            })
+    });
+    // Again, by the cluster port: the same member, known now.
+    let (status, out) = connect(&c, &port, None);
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        (&out["member"]["id"], &out["member"]["known"]),
+        (&json!(a.id()), &json!(true)),
+        "{out}"
+    );
+    // Not for a member to ask of another.
+    assert!(
+        a.api
+            .cluster
+            .rpc(&c.id(), "POST", "/v1/cluster/connect", &json!({"addr": port}))
+            .is_none()
+    );
+}
+
 /// A request for a model goes to the member that has it; among members that would have to
 /// load it, to one whose memory it fits in.
 #[test]

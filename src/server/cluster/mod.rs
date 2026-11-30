@@ -1970,6 +1970,50 @@ impl Cluster {
         Ok(json!({"joined": target, "member": found}))
     }
 
+    /// Dials `addr` (a member's HTTP or cluster `HOST:PORT`) with the secret this node holds: for
+    /// a member of this node's cluster that the others do not lead to (another network). The
+    /// member that answers is noted at that address, which is then kept, tried and measured as
+    /// any other of its addresses. Nothing changes when the handshake fails.
+    pub fn connect(self: &Arc<Self>, addr: &str) -> Result<Value> {
+        let addr = addr.strip_prefix("http://").unwrap_or(addr).trim_end_matches('/');
+        if addr.is_empty() || !addr.contains(':') {
+            bail!("expected HOST:PORT of a member");
+        }
+        let (ident, epoch) = {
+            let st = lock(&self.st);
+            if !st.enabled || st.listening.is_none() {
+                bail!("this server takes no part in a cluster");
+            }
+            (st.ident.clone(), st.epoch)
+        };
+        let target = Self::cluster_addr(addr);
+        let link = match self.dial_addr(&ident, &target, None, "http", &Value::Null, CONNECT) {
+            Ok((link, _)) => link,
+            Err(e) if e.to_string() == "this node itself" => bail!("{addr} is this node"),
+            Err(e) => bail!("{target}: {e}"),
+        };
+        let id = link.peer.clone();
+        // Its name, from what it says of itself (none when it does not say).
+        let name = peer::call(
+            Wire::Tls(Box::new(link)),
+            "GET",
+            "/v1/cluster",
+            &[],
+            Duration::from_secs(5),
+            4 << 20,
+        )
+        .ok()
+        .filter(|r| r.0 == 200)
+        .and_then(|r| serde_json::from_slice::<Value>(&r.1).ok())
+        .and_then(|v| v.pointer("/node/name").and_then(Value::as_str).map(str::to_string));
+        let known = lock(&self.st).members.get(&id).is_some_and(|m| !m.peer.is_gone());
+        self.learn(&id, std::slice::from_ref(&target), epoch);
+        if self.log {
+            eprintln!("[cluster: connected to member {} at {target}]", &id[..id.len().min(8)]);
+        }
+        Ok(json!({"connected": target, "member": {"id": id, "name": name, "known": known}}))
+    }
+
     /// Forgets the cluster this node was in: its members, and the connections made in it.
     fn clear(st: &mut Inner) {
         st.epoch += 1;
@@ -2451,7 +2495,7 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
     // (`/v1/cluster/cancel` and the like are the server's own.)
     if !matches!(
         rest,
-        "ping" | "gossip" | "bye" | "probe" | "enable" | "join" | "leave" | "forget" | "secret"
+        "ping" | "gossip" | "bye" | "probe" | "enable" | "join" | "connect" | "leave" | "forget" | "secret"
     ) {
         return None;
     }
@@ -2518,6 +2562,18 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
             };
             json_ok(c.join(field("addr")?, field("secret")?, true).map_err(err)?)
         }
+        // (No secret in the request: the one this server holds is used, and stays here.)
+        "connect" if post => {
+            manage()?;
+            let b = body()?;
+            let addr = b
+                .get("addr")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad("addr: needed").param("addr"))?;
+            json_ok(c.connect(addr).map_err(err)?)
+        }
         "leave" if post => {
             manage()?;
             c.leave().map_err(err)?;
@@ -2538,7 +2594,7 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
             c.start().map_err(|e| ApiError::new(500, format!("{e:#}")))?;
             json_ok(json!({"secret": c.secret()}))
         }
-        "ping" | "gossip" | "bye" | "probe" | "enable" | "join" | "leave" | "forget" | "secret" => {
+        "ping" | "gossip" | "bye" | "probe" | "enable" | "join" | "connect" | "leave" | "forget" | "secret" => {
             Err(ApiError::new(405, format!("{} is not allowed on {path}", req.method)))
         }
         _ => Err(ApiError::new(404, format!("unknown endpoint {}", req.path))),

@@ -38,6 +38,21 @@ API to be writable (a loopback listener, or an API key). `oxinfer cluster status
 members, `oxinfer cluster leave` leaves, `oxinfer cluster forget ID` drops a member that is gone
 for good. `serve` takes the same options as `web`.
 
+**One more address.** A member that the others do not lead to (it is on another network, and
+none of the addresses the members pass on reaches it) is given by hand to a server that is in
+the cluster already: `oxinfer cluster connect HOST:PORT` (the member's HTTP address or its
+cluster port), or "Connect to an address" on the GUI's Cluster page. No secret is typed: the
+server dials the address with the secret it holds, which stays where it is (the request is
+`POST /v1/cluster/connect` with `{"addr": "HOST:PORT"}`, under the same rules as `join`: the
+server's operator, not a user key, not another member). The command prints who answered,
+`connected to NAME (node 1a2b3c4d) at HOST:PORT`, or the error (nothing answers there, `the
+member has a different cluster secret`, the address is this node's own), and an error changes
+nothing. The member that answered is from then on known at that address, which is tried,
+measured and told to the other members as any other, and written to the state file with the
+member's other addresses once the member has answered a poll: after a restart it is tried
+again like them (for two minutes when nobody answers there, as said
+[below](#the-members-and-the-map)).
+
 | option | key | |
 |---|---|---|
 | `--cluster`, `--no-cluster` | `cluster` | take part (open the cluster port), or not even when the state says so |
@@ -657,6 +672,11 @@ checkpoints on the CPU, intervals shortened):
   members' own endpoints refuse clients; a member that stops is shown down and, started again
   on its state directory, is the same node and up again; a member that leaves is forgotten and
   stays so; a wrong secret changes nothing; a server that takes no part writes no state;
+- a server that holds a cluster's secret and has met nobody is told a member's address
+  (`connect_to_an_address`): it names the member that answered, the two see each other up, and
+  the address is in its state file; an address nothing answers at, a server with another
+  secret and its own address are errors that change nothing; a user key and another member
+  are refused. The `oxinfer cluster connect` command itself and the GUI's field were not run;
 - a model only another member lists is run there (complete and streamed replies); a model two
   members list goes to the one whose memory it fits in; the load's counters reach the others;
 - members of two versions work together and the newer one takes the load; the older one says

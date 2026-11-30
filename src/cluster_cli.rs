@@ -18,6 +18,9 @@ commands:\n\
 \x20 join HOST:PORT       join the cluster of the member at HOST:PORT (its HTTP or cluster port);\n\
 \x20                      the cluster's secret comes from --secret, --secret-file,\n\
 \x20                      $OXINFER_CLUSTER_SECRET, or a line on standard input\n\
+\x20 connect HOST:PORT    have the server dial one more member of the cluster it is in, at\n\
+\x20                      HOST:PORT (its HTTP or cluster port), with the secret the server holds:\n\
+\x20                      for a member the others do not lead to (another network)\n\
 \x20 leave                leave the cluster (this machine takes a new secret of its own)\n\
 \x20 enable               open the cluster port of a server started without --cluster\n\
 \x20 forget ID            drop a member that is gone for good from the map (its node id)\n\
@@ -216,6 +219,20 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             let v = call("POST", "/v1/cluster/join", Some(json!({"addr": addr, "secret": secret})))?;
             done(&v, &format!("joined the cluster of {}", v["joined"].as_str().unwrap_or(addr)));
+        }
+        ["connect", addr] => {
+            let v = call("POST", "/v1/cluster/connect", Some(json!({"addr": addr})))?;
+            let m = &v["member"];
+            let id = m["id"].as_str().unwrap_or("-");
+            let short = &id[..id.len().min(8)];
+            done(
+                &v,
+                &format!(
+                    "connected to {} (node {short}) at {}",
+                    m["name"].as_str().unwrap_or(short),
+                    v["connected"].as_str().unwrap_or(addr)
+                ),
+            );
         }
         ["leave"] => {
             let v = call("POST", "/v1/cluster/leave", Some(json!({})))?;

@@ -157,6 +157,10 @@ read every two seconds:
   address and that cluster's secret. On a page that is not on HTTPS and not on this computer, a
   warning: the secret then crosses the network unencrypted (`oxinfer cluster secret` on the
   machine prints it without that).
+  A server that takes part also has "Connect to an address": one field, for a member of its
+  cluster that the others do not lead to
+  ([`oxinfer cluster connect`](cluster.md#a-cluster)); the secret the server holds is used, and
+  the page says which member answered, or the error.
 - **With two members or more**, beside those controls: the totals (members up, down, draining;
   memory free and total, said to be unified with the GPU where it is, discrete GPUs' own memory
   apart; the compute by backend and device name with its count; tokens per second now and the
@@ -173,9 +177,9 @@ The page's controls are disabled when the management API is read-only.
 
 Checked: the page was rendered in headless Chrome against two servers of one machine (the
 totals, a loaded model, both members, the link), and looked at on the two Sparks (see
-[the cluster's measurements](cluster.md#on-two-sparks)). The join form, the secret button and
-Forget were not clicked in a browser; their endpoints are what the tests and `oxinfer cluster`
-call.
+[the cluster's measurements](cluster.md#on-two-sparks)). The join form, the secret button,
+"Connect to an address" and Forget were not clicked in a browser; their endpoints are what the
+tests and `oxinfer cluster` call.
 
 ### Models in a cluster
 

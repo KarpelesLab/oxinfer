@@ -13,6 +13,7 @@ const busy = ref('');
 const secret = ref('');
 const joinAddr = ref('');
 const joinSecret = ref('');
+const connectAddr = ref('');
 let timer = null;
 
 async function load() {
@@ -133,6 +134,18 @@ function join() {
   );
 }
 
+function connect() {
+  act(
+    'connect',
+    () => store.api.clusterPost('connect', { addr: connectAddr.value.trim() }),
+    (v) => {
+      connectAddr.value = '';
+      const id = v.member.id.slice(0, 8);
+      return `Connected to ${v.member.name || id} (node ${id}) at ${v.connected}.`;
+    },
+  );
+}
+
 function leave() {
   if (!window.confirm('Leave the cluster? This machine forgets the other members and takes a new secret of its own.')) return;
   act('leave', () => store.api.clusterPost('leave', {}), () => {
@@ -189,6 +202,15 @@ onUnmounted(() => {
           <p class="mono secret" aria-label="Cluster secret">{{ secret }}</p>
           <button type="button" class="quiet" @click="copySecret">Copy</button>
         </template>
+      </section>
+
+      <section v-if="c?.enabled" aria-labelledby="cl-connect-h">
+        <h2 id="cl-connect-h">Connect to an address</h2>
+        <form @submit.prevent="connect">
+          <label class="block">A member's address<input v-model="connectAddr" class="field" type="text" placeholder="203.0.113.7:8081" spellcheck="false" autocomplete="off" required /></label>
+          <button type="submit" class="quiet" :disabled="readOnly || busy === 'connect' || !connectAddr.trim()">{{ busy === 'connect' ? 'Connecting…' : 'Connect' }}</button>
+        </form>
+        <p class="hint">For a member of this cluster that the others do not lead to (another network). The secret this machine holds is used; none is typed.</p>
       </section>
 
       <section v-if="c?.enabled" aria-labelledby="cl-join-h">
@@ -471,7 +493,8 @@ onUnmounted(() => {
 .warn-text {
   color: var(--copper);
 }
-.side form .primary {
+.side form .primary,
+.side form .quiet {
   margin-top: 0.6rem;
 }
 @media (max-width: 760px) {
