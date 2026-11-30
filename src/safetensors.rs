@@ -5,81 +5,7 @@ use crate::quant::PageVec;
 use crate::quant::{Q4Matrix, QBuf, QKind, QMatrix};
 use anyhow::{Context, Result, bail};
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(target_os = "fullrust")]
-use fullrust_mmap::Mmap;
-#[cfg(not(target_os = "fullrust"))]
 use memmap2::Mmap;
-
-/// A file mapped read-only, for the fullrust target (the static release binary: no libc), where
-/// memmap2 maps nothing ("unsupported"). The `mmap` system call itself, through std's raw
-/// syscalls there.
-#[cfg(target_os = "fullrust")]
-mod fullrust_mmap {
-    use std::os::fd::AsRawFd;
-    use std::os::fullrust::syscall::{self, nr};
-
-    pub struct Mmap {
-        ptr: *const u8,
-        len: usize,
-    }
-
-    // SAFETY: a read-only mapping, owned by this value.
-    unsafe impl Send for Mmap {}
-    unsafe impl Sync for Mmap {}
-
-    impl Mmap {
-        /// Maps the whole of `file`, read-only and private.
-        ///
-        /// # Safety
-        /// As memmap2's: the file must not be truncated or rewritten while it is mapped.
-        pub unsafe fn map(file: &std::fs::File) -> std::io::Result<Mmap> {
-            const PROT_READ: usize = 1;
-            const MAP_PRIVATE: usize = 2;
-            let len = usize::try_from(file.metadata()?.len())
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the file is larger than the address space"))?;
-            if len == 0 {
-                // (A mapping of no bytes is an error to the kernel.)
-                return Ok(Mmap {
-                    ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
-                    len: 0,
-                });
-            }
-            // SAFETY: a new mapping at an address the kernel picks, of a descriptor that is open.
-            let addr = unsafe { syscall::syscall6(nr::MMAP, 0, len, PROT_READ, MAP_PRIVATE, file.as_raw_fd() as usize, 0) }?;
-            Ok(Mmap {
-                ptr: addr as *const u8,
-                len,
-            })
-        }
-
-        /// Asks the kernel to read the file in ahead of its use (`MADV_WILLNEED`).
-        pub fn will_need(&self) -> std::io::Result<()> {
-            const MADV_WILLNEED: usize = 3;
-            if self.len > 0 {
-                // SAFETY: the mapping this value owns.
-                unsafe { syscall::syscall3(nr::MADVISE, self.ptr as usize, self.len, MADV_WILLNEED) }?;
-            }
-            Ok(())
-        }
-    }
-
-    impl std::ops::Deref for Mmap {
-        type Target = [u8];
-        fn deref(&self) -> &[u8] {
-            // SAFETY: `len` readable bytes mapped at `ptr` (or none, at a dangling pointer).
-            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-        }
-    }
-
-    impl Drop for Mmap {
-        fn drop(&mut self) {
-            if self.len > 0 {
-                // SAFETY: the mapping this value owns, not used after.
-                let _ = unsafe { syscall::syscall2(nr::MUNMAP, self.ptr as usize, self.len) };
-            }
-        }
-    }
-}
 use std::collections::{BTreeMap, HashMap};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::fs::File;
@@ -741,10 +667,7 @@ impl SafeTensors {
     pub fn preload(&self) {
         #[cfg(unix)]
         if let Storage::Mmap(m, _) = &self.mmap {
-            #[cfg(not(target_os = "fullrust"))]
             let _ = m.advise(memmap2::Advice::WillNeed);
-            #[cfg(target_os = "fullrust")]
-            let _ = m.will_need();
         }
         const CHUNK: usize = 64 << 20;
         let bytes: &[u8] = &self.mmap;
