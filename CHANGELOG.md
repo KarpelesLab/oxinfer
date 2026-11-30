@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.27](https://github.com/KarpelesLab/oxinfer/compare/v0.0.26...v0.0.27) - 2026-11-30
+
+### Added
+
+- *(server)* keep a Mac awake while serve or web runs
+- *(cluster)* connect to a member by address with the secret held
+- *(cli)* oxinfer keys acts on the store file when the server cannot
+- *(server)* a key store written by another process is taken in
+- *(web)* a Keys page, and the page under a user key
+- *(cli)* oxinfer keys add, list and revoke
+- *(server)* API keys with admin and user roles, shared by a cluster
+- *(hf)* a scope in which a thread fetches nothing from the hub
+- *(cluster)* reverse links in cluster status and the web page
+- *(cluster)* reverse links to a member nobody can dial
+- *(web)* the cluster's models in the pickers and the Models page
+- *(cluster)* one model list, loads and downloads on the best member
+
+### Fixed
+
+- *(cluster)* an address only seen is not passed on before it answers
+- *(fullrust)* network map, RSS and NEON attention in the static binary
+- *(fullrust)* private files, exec and parallel reads in the static binary
+
+### Other
+
+- *(cluster)* the connect command, run between two local servers
+- *(server)* two tests that failed on Windows only
+- *(server)* the key store acted on directly, and taken in by a server
+- *(server)* API keys, in the server, the cluster, the GUI and the CLI
+- *(cluster)* reverse links, and what was checked of them
+- *(cluster)* a member with room but no files does not stop a split
+- *(cluster)* the models of a cluster, and who may manage them
+
 ## [0.0.26](https://github.com/KarpelesLab/oxinfer/compare/v0.0.25...v0.0.26) - 2026-11-30
 
 ### Added
