@@ -213,13 +213,13 @@ fn restart(exe: &std::path::Path, addr: std::net::SocketAddr) -> Result<()> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1))
         .env(oxinfer::server::web::RESTART_ENV, addr.to_string());
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     {
         use std::os::unix::process::CommandExt;
         let e = cmd.exec();
         Err(anyhow::anyhow!("exec {}: {e}", exe.display()))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, target_os = "fullrust")))]
     {
         cmd.spawn().map_err(|e| anyhow::anyhow!("start {}: {e}", exe.display()))?;
         std::process::exit(0)

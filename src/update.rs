@@ -224,15 +224,11 @@ pub fn replace_executable(exe: &Path, bin: &[u8]) -> Result<()> {
     let name = exe.file_name().context("the executable has no name")?.to_string_lossy().to_string();
     let (new, old) = (dir.join(format!(".{name}.new")), dir.join(format!("{name}.old")));
     std::fs::write(&new, bin).with_context(|| format!("write {} (is the directory writable?)", new.display()))?;
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
     }
-    // fullrust (libc-free Linux, not in the `unix` family) has no `PermissionsExt`: the mode
-    // can only be copied, from the binary being replaced.
-    #[cfg(target_os = "fullrust")]
-    std::fs::set_permissions(&new, std::fs::metadata(exe)?.permissions())?;
     let _ = std::fs::remove_file(&old);
     let swap = std::fs::rename(exe, &old).and_then(|()| {
         std::fs::rename(&new, exe).inspect_err(|_| {

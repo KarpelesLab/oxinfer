@@ -565,7 +565,7 @@ fn replace_with(tmp: &Path, target: &Path, exists: bool, text: &str) -> Result<(
         std::fs::set_permissions(tmp, std::fs::metadata(target)?.permissions())?;
     } else {
         // It may hold the server's API key: readable by its owner only.
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "fullrust"))]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o600))?;

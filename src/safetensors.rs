@@ -339,9 +339,9 @@ fn release_pages(addr: usize, len: usize) {
 pub(crate) fn read_file_parallel(file: &File, len: usize, pad: usize) -> Result<PageVec<u64>> {
     let mut buf = PageVec::<u64>::zeroed((pad + len).div_ceil(8));
     let bytes = unsafe { std::slice::from_raw_parts_mut((buf.as_mut_ptr() as *mut u8).add(pad), len) };
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     const CHUNK: usize = 32 << 20;
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     {
         use std::os::unix::fs::FileExt;
         use std::sync::Mutex;
@@ -361,7 +361,7 @@ pub(crate) fn read_file_parallel(file: &File, len: usize, pad: usize) -> Result<
             return Err(e).context("read weights");
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, target_os = "fullrust")))]
     {
         use std::io::{Read, Seek, SeekFrom};
         let mut f = file;
@@ -371,14 +371,14 @@ pub(crate) fn read_file_parallel(file: &File, len: usize, pad: usize) -> Result<
     Ok(buf)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 #[derive(Clone, Copy)]
 struct SendBytes(*mut u8);
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 unsafe impl Send for SendBytes {}
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 unsafe impl Sync for SendBytes {}
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "fullrust"))]
 impl SendBytes {
     fn get(self) -> *mut u8 {
         self.0

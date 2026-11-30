@@ -553,7 +553,7 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     } else {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     {
         use std::os::unix::fs::PermissionsExt;
         let md = std::fs::metadata(dir)?;
@@ -581,7 +581,7 @@ pub fn write_atomic(path: &Path, write: impl FnOnce(&mut std::io::BufWriter<File
     ));
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);

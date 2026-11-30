@@ -96,7 +96,12 @@ pub(crate) fn hostname() -> Option<String> {
         let r = unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
         (r == 0).then(|| String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(0)]).into_owned())
     };
-    #[cfg(not(unix))]
+    // (The static Linux binary has no libc to ask.)
+    #[cfg(target_os = "fullrust")]
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|n| n.trim().to_string());
+    #[cfg(not(any(unix, target_os = "fullrust")))]
     let name = std::env::var("COMPUTERNAME").ok();
     name.map(|n| n.trim_end_matches(".localdomain").trim_end_matches(".local").to_string())
         .filter(|n| !n.is_empty())

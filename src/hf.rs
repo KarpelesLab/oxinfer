@@ -276,7 +276,7 @@ fn fetch_gguf(repo: &str, quant: &str, dir: &Path, list: &Listing, mmproj: &crat
     }
     // The shared part also under the name of the part it stands for, as llama.cpp opens the
     // parts by name (oxinfer finds it by its header either way).
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     for (link, target) in shared_part_links(&name, &parts) {
         let at = dir.join(&link);
         if !at.exists() && std::os::unix::fs::symlink(&target, &at).is_err() {

@@ -579,7 +579,7 @@ impl Cluster {
             let tmp = self.dir.join(format!("state.json.{}.tmp", std::process::id()));
             let mut o = std::fs::OpenOptions::new();
             o.write(true).create(true).truncate(true);
-            #[cfg(unix)]
+            #[cfg(any(unix, target_os = "fullrust"))]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 o.mode(0o600);
