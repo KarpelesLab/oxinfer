@@ -429,6 +429,18 @@ fn automatic_split() {
     let mut b = node("b", &opts);
     b.join(&a);
     wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    // A third member with room for the whole model, which takes models on request but does
+    // not list this one (a's name for a path means nothing there): the model is still split
+    // between a and b. (Of another version, so that it is not taken as the other half: the
+    // members of this test share one disk.)
+    let c = node_in(state_dir("c"), "memory_gb=4; auto_models=true", |o| {
+        o.cluster.version = Some("0.0.1".into())
+    });
+    c.join(&a);
+    wait_for("a and c see each other", || up(&a, &c) && up(&c, &a));
+    wait_for("a knows c takes models on request", || {
+        a.sees(&c.id()).is_some_and(|m| m["memory"]["budget"].as_u64().is_some())
+    });
     let got: Vec<_> = ["hello there", "a second question, longer than the first one"]
         .iter()
         .map(|t| ask(a.addr(), t))
