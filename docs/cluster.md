@@ -524,6 +524,13 @@ lost state, and buys the ability to un-revoke, which nothing here wants.
 - From the first key a member hears of, it takes no request without a key on a non-loopback
   listener, as if the key had been made on it.
 
+**Written to a member's store.** `oxinfer keys add` and `revoke` on a member's own machine may
+write its store file directly ([API keys](server.md#api-keys): the way a member on a
+non-loopback address without `--api-key` gets its first key). The member takes the change in
+without a restart (five seconds at worst) and then polls the others, so it becomes the
+cluster's like any other: a first key made this way on one member closes every member to
+requests without a key.
+
 **Until a member has heard.** A revocation holds on the member where it is made from that
 moment, and on the others once they have exchanged gossip with a member that has it: on two
 servers of one machine, 20 ms after the command returned (five rounds, each 20 to 22 ms). A
@@ -552,6 +559,11 @@ relying on user keys.
 A `--peer` is given a key of the peer's (`key=KEY`): it must be an admin's there, since the
 front reads the peer's `GET /v1/cluster`. A user key's request sent to a peer is marked in the
 same way.
+
+Checked, in `keys_written_to_a_members_store` (two servers of one process): a key written to
+one member's store while it runs works on the other, which writes it; an admin key written to
+the other's store works on the first; a revocation written to either store is refused by both
+and written by both.
 
 Checked, in `the_keys_of_a_cluster` (three servers of one process, tiny random checkpoints):
 two members each make a key before they meet, and after one joins the other both keys work on

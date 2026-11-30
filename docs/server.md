@@ -567,10 +567,55 @@ oxinfer keys list
 oxinfer keys revoke alice                      # by name, by id, or by the beginning of an id
 ```
 
-`oxinfer keys` talks to the running server (`--server HOST:PORT`, default `127.0.0.1:8080`,
-plain HTTP) as `oxinfer cluster` does, and needs an admin's rights there: a loopback listener
+`oxinfer keys` asks the running server first (`--server HOST:PORT`, default `127.0.0.1:8080`,
+plain HTTP) as `oxinfer cluster` does, with an admin's rights there: a loopback listener
 started without `--api-key`, or `--api-key KEY` / `$OXINFER_API_KEY` with the server's own key
 or a stored admin key. The web GUI has the same on its [Keys page](web.md#the-keys-page).
+
+**On the machine itself, without a key.** When the server cannot be asked, the command reads and
+writes the store file of this machine directly. Whoever may write that file has the right to,
+by the reasoning that lets `oxinfer cluster secret` read the cluster's state directory. This
+is how a server that listens on a non-loopback address without `--api-key` gets its first
+key, since it refuses every change over HTTP:
+
+```sh
+# the server: oxinfer web --listen 0.0.0.0:8080 --cluster      (no --api-key)
+oxinfer keys add --name ops --role admin
+# [the store ~/.cache/oxinfer/keys/keys.json on this machine, directly (the server at
+#  127.0.0.1:8080 refuses changes over HTTP: it listens on a non-loopback address and has no key yet)]
+# admin key ops (53eefd65ebd2). It is shown this once: only its SHA-256 is stored.
+# The server at 127.0.0.1:8080 has taken the key in, and tells its cluster.
+#
+# This is the store's first key: the server takes no request from the network without a key
+# from the moment it has taken this one in (5 seconds at most). ...
+```
+
+The direct way is the fallback, not the default: a running server that can do the thing does
+it, and its answer is the truth of what it enforces. It is taken when nothing answers at the
+server's address, when the server answers that changes are refused (403 `read_only`), and
+when it wants an admin key (401) and none was given on the command line; only for a server
+address of this machine (a loopback name or address), since another machine's store is not
+this one. `--local` takes it without asking any server, `--keys-dir DIR` names the store's
+directory (default `~/.cache/oxinfer/keys`) and implies `--local`. A line on standard error
+always says that the store was acted on directly, which file, and why. With `--api-key` on
+the command line, or a `--server` on another machine, a refusal is an error instead. The store
+must be the one the server reads, as the user the server runs as: after `add` the command
+shows the server the new key and says whether it was taken in (it warns after 8 seconds
+without). In the library: `oxinfer::server::keys::{local_add, local_list, local_revoke}`.
+
+A running server takes in what was written to its store without a restart. It looks at the
+file's time and size every five seconds, and also when a request presents an `oxk-` key it
+does not know (at most once a second). A file that changed is read and merged into the keys
+in memory by the rule the members of a cluster merge by (a union, in which a revocation is
+only ever set): nothing in memory is replaced or dropped. From then on the server enforces the
+new key or the revocation and polls the members of its cluster at once, which carries it to
+them. So a key written this way works on that server the first time it is used (the command
+uses it once itself), and at worst five seconds after it was written; a revocation is
+enforced five seconds after it was written at worst, and usually at once, because the command
+then shows the server a key it does not know, which makes it look. On two servers of one
+machine, both on `0.0.0.0` in a cluster, the first key closed both to requests without a key
+15 to 24 ms after the command returned, and a revoked key was refused by both 319 to 399 ms
+after the command was started (three runs).
 
 | Endpoint | |
 |---|---|
@@ -599,7 +644,13 @@ the keys in memory only, gone with the process). The directory is made private t
 at every change. `last_used` is noted to the minute and written at most every five minutes and
 when the server is dropped; a server that is killed loses the last uses it had not written.
 The file is read at start, and one that cannot be read or parsed stops the server from
-starting rather than letting it run without its keys. Revoked keys stay in the file (see
+starting rather than letting it run without its keys; one that becomes unreadable while the
+server runs is reported and left alone, the keys in memory staying as they are. Every writer
+(the server, `oxinfer keys` acting directly) first creates `keys.lock` beside the file, which
+fails while another writer has it, then reads the file and merges it into what it writes, and
+removes the lock: a write never undoes another's, and the server's write of a last use cannot
+lose a key or a revocation written at the same moment. A lock file more than ten seconds old
+is one a killed writer left, and is removed. Revoked keys stay in the file (see
 [API keys in a cluster](cluster.md#api-keys-in-a-cluster) for why); nothing removes them.
 
 ```json
@@ -622,9 +673,9 @@ it, anyone who could reach the server could run inference on its models. `oxinfe
 and the GUI say so when they make that key. A loopback listener stays open to its own machine.
 Revoking every key does not open the listener again: a store that has held a key keeps the
 door closed. A server without `--api-key` on a non-loopback address cannot be given its first
-key over HTTP (every change is refused there): start it with `--api-key`, which is an admin
-key, or make the key on a member of its cluster. `--api-key` itself is not in the store, not in
-the list, not sent to a cluster, and changes only with a restart.
+key over HTTP (every change is refused there): `oxinfer keys add` on its own machine writes it
+to the store (above), or the key is made on a member of its cluster. `--api-key` itself is not
+in the store, not in the list, not sent to a cluster, and changes only with a restart.
 
 **What a user key may do.**
 
@@ -694,11 +745,29 @@ a user key's requests for a repository that is not in the cache, a listed model 
 downloaded, a folder without its weights and a model with a `draft=` that is not downloaded
 are answered `model_not_available` with no connection made and nothing written, a repository
 that is in the cache is listed, loaded and answered with no connection made, and the same
-requests with an admin key do reach the test's hub. By hand, with the release-profile binary
+requests with an admin key do reach the test's hub. For the store acted on directly: a
+list of a store that does not exist (nothing is made), a key added (the first, then not the
+first, a name taken), the modes of the directory and the file and that neither a temporary nor
+a lock file is left, a server on the store taking a key in the first time it is presented and
+not looking again within the second, its tick taking in a key and a revocation, a server's
+own key landing beside the direct ones, a writer waiting for a held lock and removing a dead
+one, a file that is not a store left untouched by the commands and by the server; a command
+making 40 keys and revoking 20 while a server writes a last use over 400 times: all 40 keys,
+the 20 revocations and the last value of the last use are in the file and in the server (with
+the lock taken out, the same test loses keys in 10 runs of 10); a server on a non-loopback
+address refusing `POST /v1/keys`, then accepting an admin key written to its store, asking
+for a key from then on, and refusing a key revoked in its store; a server that is shown no
+key closing the network by its tick alone. The `oxinfer keys` command itself has no automated
+test: its fallback, messages and timings were checked by hand, on two servers of one machine
+as above (`add` as the first key, `add`, `list` and `revoke` without a key, `add` and `list`
+with the admin key through the server, a wrong `--api-key` and a `--server` elsewhere being
+errors). By hand, with the release-profile binary
 and Qwen3.5-0.8B on the CPU: the three commands above, the file's mode, a user key's chat
 request loading the model, and its 404 and 403 answers. Not checked: any model kind other than
 chat under a user key beyond the refusal or acceptance of its endpoint (no image, speech,
-transcription or video model was run with one), GGUF models and their projectors (the
+transcription or video model was run with one), the direct path on the static (fullrust)
+binary, on Windows and on a network file system (it needs a file creation that fails when the
+file exists, and a rename that replaces), a store shared by two servers, GGUF models and their projectors (the
 mechanism is the hub client's, tested there with `cache_only`, not through the server), and a
 load that fetches from a thread of its own: none was found in the loaders, and such a thread
 would not be held to the cache.
