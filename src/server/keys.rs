@@ -18,6 +18,13 @@
 //! All three are an admin's (a loopback listener, the server's own key or an admin key), by the
 //! management API's rules ([`super::Api::manage`]), and never served over a cluster link.
 //!
+//! The store can also be acted on without a server, by whoever may write its file
+//! ([`local_add`], [`local_list`], [`local_revoke`]; `oxinfer keys --local`): the way a server
+//! that refuses every change over HTTP (a non-loopback listener without a key) gets its first
+//! key. Writers take turns (a lock file) and each merges the file into what it writes, and a
+//! running server takes in what the file gained ([`Keys::reload`], every five seconds, and
+//! when a request presents a key it does not know).
+//!
 //! In a cluster the members tell one another their records ([`Keys::gossip_for`],
 //! [`Keys::merge`]), so that a key works on every member. The records form a set that only
 //! grows, each with a revocation that is only ever set: merging two copies is their union, a
@@ -196,6 +203,11 @@ struct State {
     stale: Option<Instant>,
     /// What each member last said its records hash to ([`Keys::merge`]).
     theirs: HashMap<String, String>,
+    /// The store file as this process last read or wrote it (its time and size): another
+    /// process changed it when it no longer is ([`Keys::reload`]).
+    seen: Option<(std::time::SystemTime, u64)>,
+    /// When the file was last looked at for a key that is not known ([`Keys::check`]).
+    looked: Option<Instant>,
 }
 
 impl State {
@@ -215,6 +227,9 @@ pub(crate) struct Keys {
     /// The store's directory (None: kept in memory only).
     dir: Option<PathBuf>,
     st: Mutex<State>,
+    /// A key or a revocation was taken from the store file while a request's key was checked
+    /// ([`Keys::check`]): the cluster is to be told ([`Keys::news`]).
+    news: std::sync::atomic::AtomicBool,
 }
 
 /// [`super::ServerOptions::keys_dir`]'s default: `keys` beside the prompt cache's default
@@ -226,6 +241,92 @@ pub fn default_dir() -> PathBuf {
 
 fn store_file(dir: &Path) -> PathBuf {
     dir.join("keys.json")
+}
+
+/// The file's modification time and size (None: no file).
+fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.modified().ok()?, md.len()))
+}
+
+/// The records of a store file (None: no file). A file that is not a store is an error.
+fn read_store(path: &Path) -> Result<Option<Vec<Record>>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("API keys {}", path.display())),
+    };
+    let ctx = || format!("API keys {}", path.display());
+    let v: Value = serde_json::from_str(&text).with_context(ctx)?;
+    let list = v
+        .get("keys")
+        .and_then(Value::as_array)
+        .with_context(|| format!("{}: no \"keys\"", ctx()))?;
+    let mut out = Vec::with_capacity(list.len());
+    for (n, k) in list.iter().enumerate() {
+        let Some(r) = Record::parse(k) else {
+            bail!("{}: entry {n} is not a key record (hash, role)", ctx());
+        };
+        out.push(r);
+    }
+    Ok(Some(out))
+}
+
+/// How old a lock file must be to be taken for one a writer that died left behind (a writer
+/// holds it for the time of one read and one write of the store).
+const LOCK_STALE: Duration = Duration::from_secs(10);
+
+/// The lock the writers of a store take, one at a time across processes (the server, and
+/// `oxinfer keys --local`): the file `keys.lock` in the store's directory, which the writer
+/// creates (it must not exist: the creation is the test) before it reads the store and
+/// removes after it has replaced it. Without it a writer that read the store before another
+/// one's write would replace that write with its own, and lose a key or a revocation. Only
+/// file creation is needed of the system, so it is the same on every target. A lock file
+/// older than [`LOCK_STALE`] is one a writer that was killed left: it is removed and taken.
+struct StoreLock(Option<PathBuf>);
+
+impl StoreLock {
+    fn take(dir: &Path) -> StoreLock {
+        let path = dir.join("keys.lock");
+        let t0 = Instant::now();
+        loop {
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(any(unix, target_os = "fullrust"))]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(0o600);
+            }
+            match o.open(&path) {
+                Ok(_) => return StoreLock(Some(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let age = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok());
+                    if age.is_some_and(|a| a > LOCK_STALE) {
+                        let _ = std::fs::remove_file(&path);
+                    } else if t0.elapsed() > LOCK_STALE * 3 {
+                        // (Never seen: a clock far off, a file that cannot be removed.)
+                        eprintln!("[WARNING: API keys: {} is held; writing without it]", path.display());
+                        return StoreLock(None);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                // (A directory that takes no file: the write that follows says so.)
+                Err(_) => return StoreLock(None),
+            }
+        }
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// A new key: [`PREFIX`] and 32 random bytes of the operating system's generator, base64url.
@@ -261,25 +362,12 @@ impl Keys {
     /// server that started without its keys would open what they close.
     pub fn open(dir: Option<PathBuf>) -> Result<Keys> {
         let mut keys = BTreeMap::new();
+        let mut seen = None;
         if let Some(d) = &dir {
             let path = store_file(d);
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let ctx = || format!("API keys {}", path.display());
-                    let v: Value = serde_json::from_str(&text).with_context(ctx)?;
-                    let list = v
-                        .get("keys")
-                        .and_then(Value::as_array)
-                        .with_context(|| format!("{}: no \"keys\"", ctx()))?;
-                    for (n, k) in list.iter().enumerate() {
-                        let Some(r) = Record::parse(k) else {
-                            bail!("{}: entry {n} is not a key record (hash, role)", ctx());
-                        };
-                        keys.insert(r.hash, r);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("API keys {}", path.display())),
+            seen = stamp(&path);
+            for r in read_store(&path)?.unwrap_or_default() {
+                keys.insert(r.hash, r);
             }
         }
         Ok(Keys {
@@ -288,8 +376,63 @@ impl Keys {
                 keys,
                 stale: None,
                 theirs: HashMap::new(),
+                seen,
+                looked: None,
             }),
+            news: Default::default(),
         })
+    }
+
+    /// Takes the store file's records into the set in memory, by the rule the members of a
+    /// cluster merge by ([`Record::merge`]): a union in which a revocation is only ever set.
+    /// Nothing in memory is replaced or dropped. True when a key or a revocation came of it.
+    fn pull(&self, st: &mut State) -> Result<bool> {
+        let Some(dir) = &self.dir else { return Ok(false) };
+        let path = store_file(dir);
+        let at = stamp(&path);
+        let (mut changed, mut used) = (false, false);
+        for r in read_store(&path)?.unwrap_or_default() {
+            match st.keys.get_mut(&r.hash) {
+                Some(mine) => {
+                    let (c, u) = mine.merge(&r);
+                    changed |= c;
+                    used |= u;
+                }
+                None => {
+                    st.keys.insert(r.hash, r);
+                    changed = true;
+                }
+            }
+        }
+        st.seen = at;
+        let _ = used;
+        Ok(changed)
+    }
+
+    /// Whether [`Keys::check`] took something from the store file since this was last asked.
+    pub fn news(&self) -> bool {
+        self.news.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Looks whether another process changed the store file (`oxinfer keys --local`, another
+    /// server on the same directory) since this one last read or wrote it, by its time and
+    /// size, and if so takes its records in ([`Keys::pull`]). True when a key or a revocation
+    /// came of it. The server asks every five seconds.
+    pub fn reload(&self) -> bool {
+        let Some(dir) = &self.dir else { return false };
+        let mut st = lock(&self.st);
+        if stamp(&store_file(dir)) == st.seen {
+            return false;
+        }
+        match self.pull(&mut st) {
+            Ok(changed) => changed,
+            Err(e) => {
+                eprintln!("[WARNING: {e:#}: the keys in memory stay as they are]");
+                // (Not read again until it changes again.)
+                st.seen = stamp(&store_file(dir));
+                false
+            }
+        }
     }
 
     /// Whether the store holds a record, revoked ones included: from the first key on, a
@@ -307,10 +450,26 @@ impl Keys {
         }
         let h = hash_of(given);
         let mut st = lock(&self.st);
-        let mut found = None;
-        for r in st.keys.values() {
-            if same(&r.hash, &h) {
-                found = Some(r.hash);
+        let find = |st: &State| {
+            let mut found = None;
+            for r in st.keys.values() {
+                if same(&r.hash, &h) {
+                    found = Some(r.hash);
+                }
+            }
+            found
+        };
+        let mut found = find(&st);
+        // A key this server does not know may have been written to its store a moment ago
+        // (`oxinfer keys add --local`): the file is looked at, at most once a second.
+        if found.is_none()
+            && let Some(dir) = &self.dir
+            && st.looked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            st.looked = Some(Instant::now());
+            if stamp(&store_file(dir)) != st.seen && self.pull(&mut st).is_ok_and(|changed| changed) {
+                self.news.store(true, std::sync::atomic::Ordering::Relaxed);
+                found = find(&st);
             }
         }
         let r = st.keys.get_mut(&found?)?;
@@ -326,16 +485,29 @@ impl Keys {
         Some(role)
     }
 
+    /// Writes the store: under the writers' lock ([`StoreLock`]), the file as it is now is
+    /// first merged into the set in memory ([`Keys::pull`]), so that what another process
+    /// wrote since this one last read it (a key, a revocation) is in what replaces it. A file
+    /// that cannot be read as a store is left as it is, and that is the error.
     fn save(&self, st: &mut State) -> Result<()> {
+        let Some(dir) = &self.dir else {
+            st.stale = None;
+            return Ok(());
+        };
+        crate::snapshot::private_dir(dir)?;
+        let _writers = StoreLock::take(dir);
+        self.pull(st)?;
         st.stale = None;
-        let Some(dir) = &self.dir else { return Ok(()) };
         let v = json!({
             "version": 1,
             "keys": st.keys.values().map(Record::stored).collect::<Vec<_>>(),
         });
         crate::snapshot::private_dir(dir)?;
         let path = store_file(dir);
-        let tmp = dir.join(format!("keys.json.{}.tmp", std::process::id()));
+        // (A name no other writer has: another process, or another store of this one.)
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("keys.json.{}.{n}.tmp", std::process::id()));
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create(true).truncate(true);
         #[cfg(any(unix, target_os = "fullrust"))]
@@ -355,6 +527,7 @@ impl Keys {
         f.sync_all().ok();
         drop(f);
         std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))?;
+        st.seen = stamp(&path);
         Ok(())
     }
 
@@ -374,6 +547,9 @@ impl Keys {
         let key = generate();
         let hash = hash_of(&key);
         let mut st = lock(&self.st);
+        // (What another process wrote meanwhile counts: a name taken, a store no longer empty.)
+        self.pull(&mut st)
+            .map_err(|e| ApiError::new(500, format!("the key was not made: {e:#}")))?;
         let first = st.keys.is_empty();
         let name = match name.map(clean_name) {
             Some(n) if !n.is_empty() => n,
@@ -415,6 +591,7 @@ impl Keys {
         // (Someone pasted the key itself.)
         let by_key = which.starts_with(PREFIX).then(|| hash_of(which));
         let mut st = lock(&self.st);
+        self.pull(&mut st).map_err(|e| ApiError::new(500, format!("{e:#}")))?;
         let pick = |keep: &dyn Fn(&Record) -> bool| -> Vec<[u8; 32]> { st.keys.values().filter(|r| keep(r)).map(|r| r.hash).collect() };
         let mut found = pick(&|r| by_key.is_some_and(|h| same(&h, &r.hash)) || r.id() == which);
         if found.is_empty() {
@@ -516,6 +693,45 @@ impl Drop for Keys {
     fn drop(&mut self) {
         self.flush(true);
     }
+}
+
+/// The store of `dir` opened by a command on the machine itself (`oxinfer keys --local`), not
+/// through a server: whoever may write the directory may make and revoke its keys, as whoever
+/// may read the cluster's state directory may read its secret.
+fn local(dir: &Path) -> Result<Keys> {
+    Keys::open(Some(dir.to_path_buf()))
+}
+
+fn plain(e: ApiError) -> anyhow::Error {
+    anyhow::anyhow!(e.message)
+}
+
+/// Makes a key in the store of `dir` directly, without a server: the record as `POST /v1/keys`
+/// answers it, with `key` (the one time it is known), `first` (the store was empty) and
+/// `stored` (the file). The directory and the file are made private (0700, 0600), the file
+/// is replaced through a temporary one, under the lock the server's own writes take. A server
+/// that runs on the store takes the key in when a request first presents it (it looks at the
+/// file at most once a second), and at the latest five seconds after it was written.
+pub fn local_add(dir: &Path, name: Option<&str>, role: Role) -> Result<Value> {
+    let (key, mut r) = local(dir)?.add(name, role).map_err(plain)?;
+    r["key"] = json!(key);
+    r["stored"] = json!(store_file(dir).display().to_string());
+    Ok(r)
+}
+
+/// Revokes a key in the store of `dir` directly ([`local_add`]): the record, with `already`.
+/// A server that runs on the store refuses the key at the latest five seconds later.
+pub fn local_revoke(dir: &Path, which: &str) -> Result<Value> {
+    let mut r = local(dir)?.revoke(which).map_err(plain)?;
+    r["stored"] = json!(store_file(dir).display().to_string());
+    Ok(r)
+}
+
+/// The keys of the store of `dir` as `GET /v1/keys` lists them, read from the file; nothing is
+/// written or created. The last uses are those the server had written (it writes them every
+/// five minutes).
+pub fn local_list(dir: &Path) -> Result<Value> {
+    Ok(local(dir)?.list())
 }
 
 fn json_ok(v: Value) -> ApiResult<Output> {
@@ -795,6 +1011,7 @@ pub(crate) mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
             k.add(Some("carol"), Role::User).unwrap();
             assert_eq!(mode(&file), 0o600);
+            // (No temporary file, and no lock file once the write is done.)
             let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
             assert_eq!(left.len(), 1, "{left:?}");
         }
@@ -821,6 +1038,204 @@ pub(crate) mod tests {
         assert!(Keys::open(Some(dir.clone())).is_err());
         std::fs::write(&file, r#"{"version": 1, "keys": [{"name": "x"}]}"#).unwrap();
         assert!(Keys::open(Some(dir)).is_err());
+    }
+
+    /// `oxinfer keys --local`: the store acted on without a server, and a server that runs on
+    /// it taking what was written in.
+    #[test]
+    fn the_store_is_acted_on_directly() {
+        let tmp = TempDir::new("direct");
+        let dir = tmp.0.join("keys");
+        // Listing a store that does not exist: no keys, and nothing made.
+        assert!(local_list(&dir).unwrap()["data"].as_array().unwrap().is_empty());
+        assert!(!dir.exists());
+        // A server on that (empty) store.
+        let server = Keys::open(Some(dir.clone())).unwrap();
+        assert!(!server.any() && !server.reload());
+        let a = local_add(&dir, Some("alice"), Role::User).unwrap();
+        let ka = a["key"].as_str().unwrap().to_string();
+        assert!(ka.starts_with(PREFIX) && ka.len() == PREFIX.len() + 43, "{a}");
+        assert_eq!(
+            (a["first"].as_bool(), a["role"].as_str(), a["name"].as_str()),
+            (Some(true), Some("user"), Some("alice")),
+            "{a}"
+        );
+        assert_eq!(a["stored"], json!(store_file(&dir).display().to_string()));
+        let text = std::fs::read_to_string(store_file(&dir)).unwrap();
+        assert!(!text.contains(&ka) && text.contains(&hex(&hash_of(&ka))), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&dir), mode(&store_file(&dir))), (0o700, 0o600));
+            let mut left: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().into_string().unwrap())
+                .collect();
+            left.sort();
+            assert_eq!(left, ["keys.json"]);
+        }
+        // The server does not know the key yet, and has it the first time it is presented.
+        assert!(!server.any());
+        assert_eq!(server.check(&ka), Some(Role::User));
+        assert!(server.any());
+        // A second key, by name taken: refused. Another: not the first.
+        assert!(
+            local_add(&dir, Some("alice"), Role::User)
+                .unwrap_err()
+                .to_string()
+                .contains("exists")
+        );
+        let b = local_add(&dir, None, Role::Admin).unwrap();
+        let kb = b["key"].as_str().unwrap().to_string();
+        assert_eq!((b["first"].as_bool(), b["role"].as_str()), (Some(false), Some("admin")), "{b}");
+        // Presented within the second of the last look at the file: not looked up again. The
+        // server's own tick takes it in.
+        assert_eq!(server.check(&kb), None);
+        assert!(server.reload());
+        assert!(!server.reload());
+        assert_eq!(server.check(&kb), Some(Role::Admin));
+        // The list, read from the file.
+        let list = local_list(&dir).unwrap();
+        assert_eq!(list["data"].as_array().unwrap().len(), 2, "{list}");
+        assert!(!list.to_string().contains(&ka) && !list.to_string().contains("hash"), "{list}");
+        // Revoked directly, by name; again; an unknown one. The server goes on taking the key
+        // until it looks at the file, which its tick does.
+        let r = local_revoke(&dir, "alice").unwrap();
+        assert!(r["revoked"].as_u64().is_some() && r["already"] == false, "{r}");
+        assert_eq!(local_revoke(&dir, a["id"].as_str().unwrap()).unwrap()["already"], json!(true));
+        assert!(local_revoke(&dir, "nobody").is_err());
+        assert_eq!(server.check(&ka), Some(Role::User));
+        assert!(server.reload());
+        assert_eq!(server.check(&ka), None);
+        // A key the server makes afterwards goes into the same file, beside the others.
+        let (kc, _) = server.add(Some("carol"), Role::User).unwrap();
+        let list = local_list(&dir).unwrap();
+        let names: Vec<&str> = list["data"].as_array().unwrap().iter().filter_map(|k| k["name"].as_str()).collect();
+        assert_eq!(names.len(), 3, "{list}");
+        assert!(names.contains(&"carol") && names.contains(&"alice"), "{list}");
+        // A direct revocation of it, while the server holds a last use it has not written:
+        // the server's next write keeps the revocation, and its last use.
+        assert_eq!(server.check(&kc), Some(Role::User));
+        local_revoke(&dir, "carol").unwrap();
+        server.flush(true);
+        let list = local_list(&dir).unwrap();
+        let carol = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["name"] == "carol")
+            .unwrap()
+            .clone();
+        assert!(
+            carol["revoked"].as_u64().is_some() && carol["last_used"].as_u64().is_some(),
+            "{carol}"
+        );
+        assert_eq!(server.check(&kc), None);
+        // The writers' lock. Held by another writer: this one waits for it. Left by a writer
+        // that died (older than a write can take): removed, and taken.
+        let held = dir.join("keys.lock");
+        std::fs::write(&held, b"").unwrap();
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::remove_file(&held).unwrap();
+            });
+            local_add(&dir, Some("waited"), Role::User).unwrap();
+        });
+        assert!(t0.elapsed() >= Duration::from_millis(250), "{:?}", t0.elapsed());
+        assert!(!held.exists());
+        let old = std::fs::File::create(&held).unwrap();
+        old.set_modified(std::time::SystemTime::now() - LOCK_STALE * 6).unwrap();
+        drop(old);
+        let t0 = Instant::now();
+        local_add(&dir, Some("after a dead writer"), Role::User).unwrap();
+        assert!(t0.elapsed() < LOCK_STALE, "{:?}", t0.elapsed());
+        assert!(!held.exists());
+        assert_eq!(local_list(&dir).unwrap()["data"].as_array().unwrap().len(), 5);
+        // A file that is not a store: the server keeps what it has, and a direct command says
+        // what is wrong instead of writing over it.
+        std::fs::write(store_file(&dir), "not json").unwrap();
+        assert!(!server.reload());
+        assert_eq!(server.check(&kb), Some(Role::Admin));
+        assert!(local_add(&dir, None, Role::User).is_err() && local_list(&dir).is_err() && local_revoke(&dir, "alice").is_err());
+        assert_eq!(std::fs::read_to_string(store_file(&dir)).unwrap(), "not json");
+    }
+
+    /// A command that writes the store while the server writes it too (its last uses): no key,
+    /// no revocation and no last use is lost, whichever write comes last.
+    #[test]
+    fn direct_writes_race_the_servers_own() {
+        const KEYS: usize = 40;
+        const WRITES: u64 = 400;
+        let tmp = TempDir::new("race");
+        let dir = tmp.0.join("keys");
+        let server = Keys::open(Some(dir.clone())).unwrap();
+        let (k0, r0) = server.add(Some("used"), Role::User).unwrap();
+        let h0 = hash_of(&k0);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        // (Set also when an assertion below fails: the writer then ends, and the test with it.)
+        struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mut made = Vec::new();
+        std::thread::scope(|s| {
+            let ended = Done(&done);
+            // The server: a later last use of its key, written at once, again and again.
+            let writer = s.spawn(|| {
+                let mut n = 0u64;
+                while n < WRITES || !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    n += 1;
+                    {
+                        let mut st = lock(&server.st);
+                        st.keys.get_mut(&h0).unwrap().last_used = 1_000_000 + n;
+                        st.stale = Some(Instant::now());
+                    }
+                    server.flush(true);
+                }
+                n
+            });
+            // The command: keys made one after the other, every other one revoked.
+            for i in 0..KEYS {
+                let v = local_add(&dir, Some(&format!("k{i}")), Role::User).unwrap();
+                if i % 2 == 0 {
+                    local_revoke(&dir, &format!("k{i}")).unwrap();
+                }
+                made.push(v["key"].as_str().unwrap().to_string());
+            }
+            drop(ended);
+            let n = writer.join().unwrap();
+            // The file: every key, every revocation, the server's last write of the last use.
+            let list = local_list(&dir).unwrap();
+            let rows = list["data"].as_array().unwrap();
+            assert_eq!(rows.len(), KEYS + 1, "{list}");
+            for i in 0..KEYS {
+                let row = rows
+                    .iter()
+                    .find(|k| k["name"] == format!("k{i}").as_str())
+                    .unwrap_or_else(|| panic!("k{i} is lost: {list}"));
+                assert_eq!(row["revoked"].is_null(), i % 2 == 1, "k{i}: {row}");
+            }
+            let used = rows.iter().find(|k| k["id"] == r0["id"]).unwrap();
+            assert_eq!(used["last_used"].as_u64(), Some(1_000_000 + n), "{used}");
+        });
+        // The server: the same, without having been told anything but through the file.
+        server.reload();
+        for (i, k) in made.iter().enumerate() {
+            assert_eq!(server.check(k), (i % 2 == 1).then_some(Role::User), "k{i}");
+        }
+        assert_eq!(server.list()["data"].as_array().unwrap().len(), KEYS + 1);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["keys.json"]);
     }
 
     /// One round of gossip from member `a` to member `b` and back (each with its name).

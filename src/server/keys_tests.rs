@@ -560,11 +560,17 @@ fn a_user_key_downloads_nothing() {
     std::fs::create_dir_all(cache.join("org--partial")).unwrap();
     std::fs::copy(cache.join("org--tiny/config.json"), cache.join("org--partial/config.json")).unwrap();
     let a = api(&format!(
-        "listen=0.0.0.0:1; api_key=boot; auto_models=1; learn_dir=none; cache_dir={}; model=absent=org/absent,device=cpu; \
-         model=part=org/partial,device=cpu; model=draft=org/tiny,device=cpu,draft=org/no-such-draft",
+        "listen=0.0.0.0:1; api_key=boot; auto_models=1; learn_dir=none; cache_dir={0}; model=absent=org/absent,device=cpu; \
+         model=part=org/partial,device=cpu; model=draft=org/tiny,device=cpu,draft=org/no-such-draft; \
+         model=on-the-cpu={0}/org--tiny,device=cpu",
         cache.display()
     ));
     let user = a.add_key(Some("alice"), KeyRole::User).unwrap();
+    // The process's backend is chosen by its first load, and a model listed on request has
+    // no `device` option: on a machine with a GPU it would take the GPU for the whole test
+    // binary, whose other models ask for the CPU. So a load on the CPU comes first (a path:
+    // nothing to ask a hub).
+    assert_eq!(call(&a, "POST", "/v1/chat/completions", &chat("on-the-cpu"), Some("boot")).0, 200);
     let (hub, hits) = counting_hub();
     let asked = || hits.load(Ordering::SeqCst);
     crate::hf::with_test_hubs(hub, hub, || {
@@ -680,6 +686,76 @@ fn a_user_key_downloads_nothing() {
         assert_eq!(call(&a, "POST", "/v1/chat/completions", &chat("org/tiny"), Some(&user)).0, 200);
         assert_eq!(asked(), before);
     });
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let t0 = std::time::Instant::now();
+    while !ok() {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(60), "{what}: not after 60 s");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A server on a non-loopback address without a key refuses every change over HTTP, its first
+/// key included. A key written to its store by a command of the machine (`oxinfer keys add
+/// --local`) is taken in by the running server: at once when it is presented, and by its own
+/// tick otherwise, from when the network needs a key; a revocation written the same way is
+/// enforced; the file stays private.
+#[test]
+fn a_running_server_takes_in_what_is_written_to_its_store() {
+    use super::keys::{local_add, local_list, local_revoke};
+    let tmp = TempDir::new("pickup");
+    // ---- presented: known at the first request
+    let dir = tmp.0.join("keys-a");
+    let a = api(&format!(
+        "listen=0.0.0.0:1; web=1; model=m=/nonexistent/model; keys_dir={}",
+        dir.display()
+    ));
+    assert_eq!(call(&a, "GET", "/v1/models", "", None).0, 200);
+    let (status, v) = call(&a, "POST", "/v1/keys", r#"{"role": "admin"}"#, None);
+    assert_eq!((status, code(&v)), (403, "read_only"), "{v}");
+    assert!(a.web_read_only() && !dir.exists());
+    let made = local_add(&dir, Some("ops"), KeyRole::Admin).unwrap();
+    assert_eq!(made["first"], json!(true), "{made}");
+    let ops = made["key"].as_str().unwrap().to_string();
+    let (status, v) = call(&a, "GET", "/v1/keys", "", Some(&ops));
+    assert_eq!((status, v["data"][0]["name"].as_str()), (200, Some("ops")), "{v}");
+    // And with it the network needs a key, and the server can be managed.
+    assert_eq!(call(&a, "GET", "/v1/models", "", None).0, 401);
+    assert!(!a.web_read_only() && a.key_needed());
+    // The admin key makes a key over HTTP: both are in the file.
+    let alice = make(&a, "alice", "user", Some(&ops));
+    assert_eq!(local_list(&dir).unwrap()["data"].as_array().unwrap().len(), 2);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&dir.join("keys.json"))), (0o700, 0o600));
+    }
+    // A revocation written to the store: enforced once the server's tick has seen the file.
+    assert_eq!(call(&a, "GET", "/v1/models", "", Some(&alice)).0, 200);
+    assert_eq!(local_revoke(&dir, "alice").unwrap()["already"], json!(false));
+    wait_for("the server refuses the key revoked in its store", || {
+        call(&a, "GET", "/v1/models", "", Some(&alice)).0 == 401
+    });
+    assert_eq!(call(&a, "GET", "/v1/keys", "", Some(&ops)).0, 200);
+
+    // ---- not presented: the server's tick alone closes the network
+    let dir = tmp.0.join("keys-b");
+    let b = api(&format!("listen=0.0.0.0:1; model=m=/nonexistent/model; keys_dir={}", dir.display()));
+    assert_eq!(call(&b, "GET", "/v1/models", "", None).0, 200);
+    let bob = local_add(&dir, Some("bob"), KeyRole::User).unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for("the server asks for a key", || call(&b, "GET", "/v1/models", "", None).0 == 401);
+    assert_eq!(call(&b, "GET", "/v1/models", "", Some(&bob)).0, 200);
+    let (status, v) = call(&b, "GET", "/v1/keys", "", Some(&bob));
+    assert_eq!((status, code(&v)), (403, FORBIDDEN), "{v}");
+    // A store kept in memory has no file to write to, and nothing is looked for.
+    let c = api("keys_dir=none");
+    assert_eq!(call(&c, "GET", "/v1/models", "", Some(&bob)).0, 200);
+    assert!(c.keys()["data"].as_array().unwrap().is_empty());
 }
 
 /// A server that stands in for a peer (`--peer`): it lists model `x` as loaded, takes the

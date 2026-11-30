@@ -1444,3 +1444,52 @@ fn the_keys_of_a_cluster() {
     );
     assert_eq!(role_on(&c, &kb), Some("admin"));
 }
+
+/// Keys written to a member's store by a command of its machine (`oxinfer keys --local`),
+/// while the member runs: a key made that way works on the other member, and a revocation
+/// made that way, on either member's store, is refused by both.
+#[test]
+fn keys_written_to_a_members_store() {
+    use super::super::keys::{Role, local_add, local_revoke};
+    let tmp = super::super::keys::tests::TempDir::new("cluster-direct");
+    let dir = |n: &str| tmp.0.join(n);
+    let keyed = |n: &str| {
+        let keys = dir(n).join("keys");
+        node_in(dir(n), "", |o| o.keys_dir = Some(keys))
+    };
+    let (a, b) = (keyed("a"), keyed("b"));
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    // Made in a's store: b takes it from a (which never saw the key presented).
+    let user = local_add(&dir("a").join("keys"), Some("alice"), Role::User).unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for("b takes the key written to a's store", || role_on(&b, &user) == Some("user"));
+    assert_eq!(role_on(&a, &user), Some("user"));
+    wait_for("b wrote it", || stored_key(&dir("b"), "alice").is_some());
+    // An admin key made in b's store works on a.
+    let admin = local_add(&dir("b").join("keys"), Some("ops"), Role::Admin).unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for("a takes the key written to b's store", || role_on(&a, &admin) == Some("admin"));
+    // Revoked in a's store: refused by a within its tick, and by b after it.
+    local_revoke(&dir("a").join("keys"), "alice").unwrap();
+    wait_for("both refuse the key revoked in a's store", || {
+        role_on(&a, &user).is_none() && role_on(&b, &user).is_none()
+    });
+    wait_for("b wrote the revocation", || {
+        stored_key(&dir("b"), "alice").is_some_and(|k| !k["revoked"].is_null())
+    });
+    // Revoked in b's store, the key made there: refused by a too.
+    local_revoke(&dir("b").join("keys"), "ops").unwrap();
+    wait_for("both refuse the key revoked in b's store", || {
+        role_on(&a, &admin).is_none() && role_on(&b, &admin).is_none()
+    });
+    for n in ["a", "b"] {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(dir(n).join("keys/keys.json")).unwrap()).unwrap();
+        assert_eq!(v["keys"].as_array().unwrap().len(), 2, "{v}");
+        assert!(v["keys"].as_array().unwrap().iter().all(|k| !k["revoked"].is_null()), "{v}");
+    }
+}

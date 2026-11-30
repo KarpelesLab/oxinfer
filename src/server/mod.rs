@@ -943,6 +943,11 @@ impl Api {
                 let Some(api) = weak.upgrade() else { break };
                 api.models.sweep(api.opts.idle_unload);
                 api.keys.flush(false);
+                // Keys written to the store by a command on this machine (`oxinfer keys
+                // --local`): taken in, and told to the cluster's members at once.
+                if api.keys.reload() {
+                    api.tell_keys();
+                }
             }
         });
         api.cluster.attach(&api)?;
@@ -1620,6 +1625,26 @@ impl Api {
         Ok(())
     }
 
+    /// [`keys::Keys::check`], and the cluster told at once of what the check took from the
+    /// store file (a key or a revocation a command of this machine wrote there).
+    fn checked_key(&self, given: &str) -> Option<keys::Role> {
+        let role = self.keys.check(given);
+        if self.keys.news() {
+            self.tell_keys();
+        }
+        role
+    }
+
+    /// Polls the members of the cluster now, which carries this server's keys to them.
+    fn tell_keys(&self) {
+        if self.peers.any() {
+            let peers = self.peers.clone();
+            let _ = std::thread::Builder::new()
+                .name("oxinfer-keys".into())
+                .spawn(move || peers.refresh());
+        }
+    }
+
     /// Whether a request without a key is refused: the server has its own key
     /// ([`ServerOptions::api_key`]), or it listens on a non-loopback address and has stored ones
     /// ([`ServerOptions::keys_dir`]).
@@ -1657,7 +1682,7 @@ impl Api {
             let stored = self.keys.any();
             if own.is_some_and(|k| keys::same(given.as_bytes(), k.as_bytes())) {
                 Access::Admin
-            } else if let Some(role) = self.keys.check(given) {
+            } else if let Some(role) = self.checked_key(given) {
                 match role {
                     keys::Role::Admin => Access::Admin,
                     keys::Role::User => Access::User,
