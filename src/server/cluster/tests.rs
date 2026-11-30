@@ -19,8 +19,14 @@ struct Node {
 }
 
 impl Node {
+    /// Where to reach the server (a listener on every address: over loopback, as `0.0.0.0` is
+    /// not an address to connect to on Windows).
     fn addr(&self) -> SocketAddr {
-        self.http.as_ref().unwrap().addr()
+        let mut a = self.http.as_ref().unwrap().addr();
+        if a.ip().is_unspecified() {
+            a.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+        }
+        a
     }
 
     fn id(&self) -> String {

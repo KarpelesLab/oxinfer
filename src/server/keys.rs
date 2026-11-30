@@ -1031,7 +1031,8 @@ pub(crate) mod tests {
         let k = Keys::open(Some(dir.clone())).unwrap();
         assert_eq!(k.check(&a), Some(Role::User));
         assert_eq!(k.check(&b), None);
-        assert_eq!(k.list()["data"].as_array().unwrap().len(), 3);
+        // (The third key is made by the check of the file's mode above.)
+        assert_eq!(k.list()["data"].as_array().unwrap().len(), if cfg!(unix) { 3 } else { 2 });
         drop(k);
         // A store that cannot be read stops the server instead of opening it.
         std::fs::write(&file, "{").unwrap();
