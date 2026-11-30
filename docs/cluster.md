@@ -111,8 +111,10 @@ What others can do:
   can make a member spend a handshake (8 s at most each).
 - **A member is trusted entirely.** Whoever holds the secret can add nodes, send any `/v1`
   request without an API key, have a member load models, and read the conversations routed
-  through it. The management endpoints (`join`, `leave`, `secret`, …) are not served over
-  cluster links, the GUI's management API neither.
+  through it, and have a member load, unload or download a model
+  ([The models of a cluster](#the-models-of-a-cluster)). The management endpoints of the
+  membership (`join`, `leave`, `secret`, …) are not served over cluster links, the GUI's
+  management API neither.
 - **The secret at rest** is in the state file, readable by the user the server runs as (and by
   root). **Shown or typed in the web GUI** it travels over the GUI's own connection: over plain
   HTTP from another machine, in the clear. The page says so; `oxinfer cluster secret` on the
@@ -181,9 +183,12 @@ for static peers below. Members ignore fields they do not know.
 | `node` | `id`, `name` (the host name), `protocol`, `protocol_min`, `port` (the cluster port), `addrs`, `draining`, `upgrade` (`can`, `blocked`, `state`: `current`, `blocked`, `waiting`, `ready`, `draining`, `upgrading`, `no_release`; `newest`, `note`) |
 | `device` | `backend` (`cuda`, `metal`, `vulkan`, `cpu`: the active backend, else the one a load would pick), `name`, `unified` (the GPU shares the machine's memory), `vram_total` / `vram_free` (a discrete GPU's own memory), `cpu`, `cores` |
 | `memory` | `total` and `available` (the machine's), `budget` (what loaded models may take), `models` (what they take), `free` (what a load can still take now), `tails` (the last layers held for other members' split models) |
-| `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers) |
+| `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers), `state` and `load` (where a load by hand stands, as `GET /api/web/models`), `audio_out` |
 | `load` | `requests` (running here), `forwarding` (sent on to another member), `tokens_per_sec` (generated here, over the last 10 s), `peak_tokens_per_sec` (the best such figure since the start), `tokens_total`, `models.ID.tokens_per_sec` / `.peak_tokens_per_sec` |
-| `disk[]` | the models in the cache: `model` (the name that loads it), `bytes` |
+| `disk[]` | the models in the cache: `model` (the name that loads it), `bytes`, `name` (the folder), `kind`, `audio_out` |
+| `partial[]` | the cache folders that are not a model yet (an interrupted download): `name`, `bytes` |
+| `cache` | `free`, `total`: the disk of the cache (null where the system does not say) |
+| `downloads[]` | the downloads that run or ended in the last ten minutes, as `GET /api/web/downloads/{id}` without `files` and `path` |
 | `tails[]` | last layers held for a front: `front`, `model`, `from`, `bytes`, `connections` |
 | `cluster.enabled`, `.listen`, `.id`, `.protocol`, `.dir`, `.seeds[]` | this member's part; `seeds`: addresses it was given whose member it has not met yet |
 | `cluster.members[]` | this member first (`self`), then the others: `id`, `name`, `state` (`up`, `down`, `draining`, `upgrading`, `incompatible`), `error`, `version`, `protocol`, `seen_secs`, `addrs`, `device`, `memory`, `load`, `upgrade`, `models[]` (the loaded ones), `tails[]`, `forwarded`, `inflight`, and `links[]` |
@@ -199,9 +204,13 @@ member's backend runs and reports it). `available` is the operating system's fig
 counts the pages of a mapped model as reclaimable: `for_models` is the one that knows what is
 loaded.
 
-Over cluster links only: `GET /v1/cluster/ping`, `POST /v1/cluster/gossip`, `/probe`, `/bye`.
+Over cluster links only: `GET /v1/cluster/ping`, `POST /v1/cluster/gossip`, `/probe`, `/bye`,
+and `POST /v1/cluster/node/load`, `/node/unload`, `/node/download`, `/node/download/cancel`.
 For the operator (the management API's rules): `POST /v1/cluster/enable`, `/join` (`addr`,
-`secret`), `/leave`, `/forget` (`id`), `/secret`.
+`secret`), `/leave`, `/forget` (`id`), `/secret`, and the models' `POST
+/v1/cluster/models/load`, `/models/unload`, `/models/place`, `/v1/cluster/downloads`,
+`/downloads/cancel`. For any client with the API key: `GET /v1/cluster/models`, `GET
+/v1/cluster/downloads` ([The models of a cluster](#the-models-of-a-cluster)).
 
 ### Where a request runs
 
@@ -217,8 +226,11 @@ Among equals: the **newest oxinfer**, a **GPU** before a CPU, **fewer requests**
 the **nearest** (by the link's round trip), then the member that was asked. A member the model
 can never fit in (it exceeds its memory budget) is left out while another can take it, and so
 is a member that is draining. A model nobody lists (`auto_models`: a repo id, a preset) goes
-by the same rules to a member that takes models on request. A request another member forwarded
-is never forwarded again.
+by the same rules to a member that takes models on request: this is how a model that is only
+in one member's cache is used from any member. One exception to the order, for such a model on
+a chat endpoint: when two or more members have its files and it fits none of them, the request
+goes to one of those first (it may run it split with another, below) and only then to a member
+that would download it. A request another member forwarded is never forwarded again.
 
 A model loaded on an older member is used before it is loaded afresh on a newer one (a load
 costs seconds to minutes and the conversation caches are there); loaded on both, the newer one
@@ -226,8 +238,10 @@ is used.
 
 ### A model too large for one member
 
-When a chat model's files are on the member that got the request, the model fits in no
-member's memory budget, and its architecture can be cut (the list under
+When a chat model's files are on the member that got the request, the model fits in the
+memory budget of no member that has its files (a member that lists it with its files, or one
+that takes models on request and has it in its cache), and its architecture can be cut (the
+list under
 [A split model](#a-split-model-by-hand-one-model-two-machines)), that member becomes the
 **front**: it loads the first layers and asks the best-connected member that has the same
 files, the room for the rest and the same oxinfer version to run the last layers. That member
@@ -257,6 +271,154 @@ An engine outside the server's model list can use the same thing from the librar
 engine's `split` option. `examples/split_chat` does so with `--cluster HOST:PORT
 --cluster-secret-file FILE [--cluster-member NAME]`: the process is a member of the cluster for
 the run, and leaves it when it ends.
+
+### The models of a cluster
+
+Any member answers for the whole cluster, and a load, an unload or a download asked of one
+member is done on the member it belongs on. What each member tells the others every two seconds
+is all this is made from: nothing is asked of a member to show the list.
+
+`GET /v1/cluster/models` (the API key, as for `/v1/models`) is every model the cluster has:
+those a member lists, loaded or not, and those that are only in a member's cache.
+
+```json
+{
+  "object": "cluster.models", "enabled": true, "self": "c1a3…",
+  "members": [{"id": "c1a3…", "name": "pc", "self": true, "state": "up", "version": "0.0.26",
+               "backend": "cuda", "device": "NVIDIA RTX PRO 6000", "budget": 216000000000,
+               "free": 216000000000, "disk_free": 900000000000, "disk_total": 2000000000000,
+               "auto_models": true}, …],
+  "models": [{
+    "id": "org/small", "kind": "chat", "source": "org/small", "options": [],
+    "listed": false, "usable": true, "size": 3834152, "need": 3834152,
+    "state": "disk",
+    "loaded": [], "loading": [],
+    "disk": [{"id": "57fb…", "name": "spark-1", "self": false}],
+    "split": null,
+    "members": [{"id": "57fb…", "name": "spark-1", "self": false, "listed": false,
+                 "loaded": false, "state": "disk", "disk": 3834152}],
+    "place": {"id": "57fb…", "name": "spark-1", "self": false, "how": "load",
+              "why": "the files are there and it fits (cuda)", "files": 3834152,
+              "need": 3834152, "fits": true, "room": true, "backend": "cuda",
+              "free": 100133789696, "budget": 100597886976, "draining": false, "with": null}
+  }, …],
+  "downloads": [{"id": "dl-1", "model": "org/other", "status": "downloading", "done": 1, "total": 2,
+                 "member": {"id": "57fb…", "name": "spark-1", "self": false}, …}]
+}
+```
+
+- `state`, seen from the member that answers: `loaded_here`, `loaded` (on another member),
+  `split`, `loading`, `disk_here`, `disk` (in another member's cache, or listed there with its
+  files), `listed` (its files are nowhere yet).
+- `members[]`: per member that has anything of it, whether it lists it, its load state as
+  `GET /api/web/models` gives it (`ready`, `busy`, `queued`, `waiting`, `downloading`,
+  `loading`, `error`, `unloaded`; `disk` for a cache entry) with the last load's report
+  (`load`), the memory it takes there, its device, the bytes of its files there (`disk`), and
+  the member that holds its last layers (`split`).
+- `usable`: a request that names it through this member runs. True for a listed model; for
+  one that is only in a cache, when its name is a repo id (`org/name`, `org/name:QUANT`) and
+  both this member and one that has it take models on request (`auto_models`, the command
+  line's default, which needs a loopback listener or an API key). The request then goes to a
+  member that has the files, by [the rules above](#where-a-request-runs), and that member
+  lists and loads it: nobody lists it by hand. A cache entry that loads by a path (a GGUF file
+  without a quantization in its name, a folder that is not `org--name`) is shown, and is
+  loaded by hand.
+- `place`: where a load by hand would go now (below).
+- `downloads[]`: the downloads of every member, the running ones and those that ended in the
+  last ten minutes, as `GET /api/web/downloads/{id}` without the file list, with the member.
+
+`/v1/models` is unchanged: the listed models, with the members that list each.
+
+#### Loading, unloading
+
+`POST /v1/cluster/models/load` takes what `POST /api/web/models/load` takes (`model`, `id`,
+`options`) and optionally `member` (a node id or its first characters, a host name, `self`).
+Without `member` the model is loaded on the first member of this order, which is the
+resolver's ([Where a request runs](#where-a-request-runs)) with one difference: a member that
+has the files comes before one that has the room now, so that a load by hand never downloads
+what another member has.
+
+1. not a member that is draining, nor one the model can never fit in;
+2. a member where it is loaded already;
+3. a member that has the **files** (it lists the model with its files, or has them in its
+   cache; this member also looks on its own disk) before one that would download them;
+4. a member with the **memory free now** before one that would unload idle models;
+5. the newest oxinfer, a GPU before the CPU, fewer requests running, the nearest, this member.
+
+A chat model that fits no member that has its files, and that two members of the same version
+have, goes to one of those as the front of a split: the load sets the split up as a request
+would ([A model too large for one member](#a-model-too-large-for-one-member)). The member
+named with it (`with`) is one that qualifies by what it last said; the front then picks the
+best-connected one itself, which may be another. A path that a member does not have is not a
+place for it (`how: "missing"`): only repo ids are fetched. A member named with `member` is
+asked whatever its place in the order.
+
+```json
+{"id": "big", "load": {"state": "queued"},
+ "member": {"id": "57fb…", "name": "spark-1", "self": false},
+ "chosen": false, "how": "load", "why": "the files are there and it fits (cuda)",
+ "places": [{"id": "57fb…", "name": "spark-1", "self": false, "how": "load", "fits": true, …},
+            {"id": "c1a3…", "name": "pc", "self": true, "how": "load", "fits": false,
+             "why": "the files are there, but it takes more than its memory (cuda)", …}]}
+```
+
+`how` is `loaded`, `load`, `split`, `download` or `missing`; `why` says it in a few words;
+`places` is every member that answers, in the order above, for a GUI to offer the others.
+`POST /v1/cluster/models/place` (same body, and `total`: the bytes of the download when the
+caller knows them) answers `{"id", "model", "load": [places], "download": {"total", "have",
+"places"}}` without doing anything. The load then runs on that member as one started from its
+own GUI: its state is in `members[].state` and `.load` of the list, within two seconds.
+
+`POST /v1/cluster/models/unload` (`id`, optionally `member` and `cancel`) unloads the model on
+every member where it is loaded or being loaded, or on the member named: `{"id", "unloaded",
+"cancelling", "members": [{"id", "name", "self", "unloaded", "cancelling", "error"}]}`. A split
+model is unloaded on its front; the other member lets go of the last layers by itself. When
+no member is named, the members are asked for their state first, so that a model a request
+had loaded a moment ago is found.
+
+#### Downloading
+
+`POST /v1/cluster/downloads` (`model`, optionally `member` and `total`) starts the download on
+a member and answers `{"member", "chosen", "why", "job", "have", "places"}`.
+
+- When a member has the files already and no `member` is named: 409, code
+  `already_in_cluster`, with the members that have them. They load there; nothing is fetched.
+- Otherwise the first member of this order: not one that is draining; one whose memory
+  budget the model fits (by `total`, when given); one with the room on its cache's disk for
+  what is missing (`total`, less what an interrupted download left there, plus the margin the
+  server keeps); one where an interrupted download of it can go on; a GPU before the CPU;
+  one with the memory free now; the newest oxinfer; the most memory free; the nearest; this
+  member. Without `total` the size is not known to the member that ranks (it does not ask the
+  hub): only the device, the version, the free memory and the distance then decide.
+- The job runs on that member (`GET /v1/cluster/models`, `downloads[]`, shows it from every
+  member); `POST /v1/cluster/downloads/cancel` (`member`, `id`) cancels it.
+
+Free disk space is what the member's `statvfs` says (Linux, macOS); the static Linux binary
+does not have it, and such a member is ranked without it. Copying a model's files from one
+member to another is not done: a model on the Sparks is loaded on the Sparks, or downloaded
+again to the member named. That is the obvious next step for a model whose best place is a
+member that does not have it.
+
+Deleting a model from a cache stays the business of that member's own GUI or API
+(`POST /api/web/cache/delete`).
+
+#### Who may ask
+
+The operator is authorized on the member they talk to, exactly as for that member's own
+management API: a loopback listener (with a loopback `Host`), or the API key, a JSON body, the
+page's own origin. A member that listens beyond its machine without an API key refuses all of
+the `POST` endpoints above (403, `read_only`), for itself and for the other members alike, and
+still shows the list.
+
+The member that was asked then asks the member that does the work, over a cluster link, on
+endpoints that are served to members only: `POST /v1/cluster/node/load`, `/node/unload`,
+`/node/download`, `/node/download/cancel` (403 for anything that does not come over a cluster
+link). The link is mutual TLS between certificates that only holders of the secret can make
+([Security](#security)): holding the secret is the authority between members, as it already
+is for forwarded requests. The secret is not sent for this, nor anything derived from it. The
+member that does the work does not look at its own management rules: a member without an API
+key on a public address loads what another member's operator asks it to. Nothing here opens a
+management endpoint to a client of the network.
 
 ### Versions and updates
 
@@ -330,12 +492,60 @@ checkpoints on the CPU, intervals shortened):
   tokens and the log-probability bits of the whole model, and the member lets go of the last
   layers when the engine is gone;
 - the order of preference (`ranking` in `src/server/peer.rs`): versions, files, room, a member
-  the model cannot fit in, a draining one.
+  the model cannot fit in, a draining one; and the order of a load by hand (the files before
+  the room, nobody left out);
+- the models of the cluster (`the_models_of_the_cluster_from_any_member`): from a member that
+  has neither, a model another member lists and two that are only in that member's cache are
+  in the list with where they are, their kind and where they would load; `/v1/models` is as
+  before; a request for a cache-only model asked of the first member is listed and run by the
+  member that has it (a repo whose weights are not real: the load fails there, which is how
+  the test knows where it went); a load by hand of the other cache-only model, asked of the
+  first member, goes to the member that has the files and says so, with the first member
+  second as a download (the test stops there: that repo is on no hub, and whether its load
+  then ends well depends on the network); a model both list, that fits one member's memory and not the asked
+  one's, is loaded on the other, reported so, answers a chat request through the member that
+  was asked, and is unloaded through it; a path only the asked member is known to have stays
+  there, and the member named instead is taken; an unknown member and an unknown model are
+  errors; a download of what a member has is refused with the member's name, and the
+  refusals of a member a download or a cancel was sent to come back with its name; the
+  members' own endpoints refuse a client of the HTTP port; a server with an API key refuses
+  all of it without the key; a server on `0.0.0.0` without a key refuses every change, for
+  itself and for another member, shows the list, and loads what another member's operator
+  asks of it over the link;
+- a model two members list and that fits neither (`a_model_is_split_where_its_files_are`),
+  beside a member that could hold it whole and does not list it: a load by hand asked of one
+  of the two is reported as a split and sets one up; the third member shows it as split and
+  its requests for it are answered; unloaded through the third member, the last layers are
+  let go; a request for the same files under another name sets a split up too. (The members
+  of the test read one disk, so the third member does have the path and may be given the last
+  layers: the test takes either.)
 
 Without a test of their own: the two give-ups after two minutes, the 20 s of silence before a
 split's other half is taken for gone, two members deciding at once to be the front, and the
 update itself (the tests stop at the updater being called: no release was installed by a
-cluster).
+cluster). Of the models of a cluster: a download that runs on another member (the tests fetch
+nothing: they stop at the refusals, and one real download was followed by hand between two
+servers of one machine, below), the order of the members a download goes to, the request for
+a cache-only model that fits no member that has it (the order was changed for it and is not
+exercised), and a load of a cache-only model that ends well through another member (every load
+of a repo id asks the hub, and the tests' repos are on none). The members of a test read one
+disk, so "the files are on that member only" is only real for what is in a cache directory.
+
+By hand, between two `oxinfer web` processes of one machine (x86-64 Linux, loopback ports,
+a cache directory each, the second joined with `--join`): the first one's list showed a tiny
+chat checkpoint that was only in the second's cache, with the second as its place; a path
+loaded by hand stayed on the member asked, and went to the other when it was named; a chat
+request through the first was answered by the model loaded on the second, and an unload
+through the first unloaded it there; `sentence-transformers/all-MiniLM-L6-v2` (91 MB), asked
+of the first to be downloaded to the second, was fetched there, its progress read from the
+first every second (`planning`, `downloading` with bytes and rate, `done`), after which a
+second download without a member was refused with the member's name, and an embedding request
+for it through the first, with nobody listing it, was listed, loaded and answered by the
+second. The same was done through the web GUI in a headless browser
+([web.md](web.md#models-in-a-cluster)).
+
+None of this ran on a cluster of real machines: not the five-member one this was written for,
+no model of real size, no split model outside the tests, no member behind another network.
 
 ### On two Sparks
 

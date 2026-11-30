@@ -152,6 +152,53 @@ totals, a loaded model, both members, the link), and looked at on the two Sparks
 Forget were not clicked in a browser; their endpoints are what the tests and `oxinfer cluster`
 call.
 
+### Models in a cluster
+
+While the server is in a cluster with at least one other member (`cluster` in `GET
+/api/web/status`: the number of other members it knows), the pages that deal with models are
+about the cluster, from `GET /v1/cluster/models` read with the status
+([the models of a cluster](cluster.md#the-models-of-a-cluster)). With no other member, none of
+this shows and nothing is asked: the pages are as described above.
+
+- **The pickers** (chat, image, transcribe, speak, voice, video, embed) list this server's
+  models and those of the other members that a request can name: listed there, or only in a
+  cache. Each says where it is: `(loaded here)`, `(loaded on NAME)`, `(on NAME's disk)`,
+  `(split between A and B)`, `(on the disks of A and B, would be split)`. Picking one is all
+  there is to do: the request goes to the member that has it. "Load now" and "Unload" act on
+  the cluster (the load says where it went and why, in a line under the model). Models in
+  another member's cache that a request cannot name (a file's path there) are in "Load a
+  downloaded model", with the member's name.
+- **Models, "Models in use"**: the models every member lists, each with where it is loaded or
+  would load; Unload acts where the model is.
+- **Models, "Downloads"**: the other members' downloads too, marked `on NAME`, with their
+  progress as that member reported it up to two seconds ago, and a Cancel that reaches it.
+- **Models, "On other members"**: the models in the other members' caches that are not on
+  this disk, with kind, size and where; Load… opens the setup dialog.
+- **The catalog's cards** say `On NAME` for a model another member has, and offer Load… for it.
+- **The setup dialog** says which members have the files ("In the cluster already: …"), and
+  has one more step, **Where**: the member proposed (the first of the server's order for a
+  load when the files are in the cluster, for a download when they are nowhere) with the
+  reason in a few words, and the other members to pick instead. The download and the load
+  then run on that member ("Download to NAME", "Load on NAME"), with the download's progress
+  from the cluster's list. The free disk space shown is this computer's only when the target
+  is this computer; a member without the room or the memory disables the button.
+
+The changes need what the management API needs (a loopback page or the API key); on a
+read-only server the list is shown and the buttons are refused by the server.
+
+Checked in headless Chrome 151 against two servers of one machine on loopback ports, driven
+over the DevTools protocol: the Models page of the first (the note under "Models in use", the
+other member's cached models under "On other members"), a model typed under "Any other model"
+and set up through the dialog on the other member (the Where step with its reason, "Download
+to NAME", the progress and its end, "Load on NAME", "Loaded"), then the lists ("Loaded on
+NAME", the download marked `on NAME`), the embedding picker (`(loaded on NAME)`) and the chat
+picker (`(loaded here)`, `(on NAME's disk)`). And a server in no cluster: none of these
+elements in its page, the picker's `(loaded)` as before. Not clicked: Cancel on another
+member's download, Unload from a picker, picking a member other than the proposed one for a
+load, the catalog cards' badge, a split model's labels. Both members had the same host name
+(one machine), so the names were not told apart in that run. Not looked at on the real
+cluster, nor in another browser.
+
 ## Updates
 
 When a newer oxinfer release is out, a line under the header says so (*oxinfer 0.2.0 is
@@ -200,7 +247,7 @@ Under `/api/web/`, apart from `/v1`. Every endpoint but `info` needs the API key
 | Endpoint | |
 |---|---|
 | `GET /api/web/info` | `{"oxinfer": true, "native": true, "version", "auth_required", "admin", "api_base": "/v1"}` |
-| `GET /api/web/status` | platform, cores, memory, GPUs, `accelerators` (as in `--models --json`: per accelerator `backend`, `name`, `available`, `used`, `features`, `memory_gb`, `budget_gb`, `unified_memory`, `prefill`, `decode`, `status`), memory budget, the cache's `{path, free, total}`, `admin`, `listen`, `loopback`, `auth_required`, the models (below) and the downloads |
+| `GET /api/web/status` | platform, cores, memory, GPUs, `accelerators` (as in `--models --json`: per accelerator `backend`, `name`, `available`, `used`, `features`, `memory_gb`, `budget_gb`, `unified_memory`, `prefill`, `decode`, `status`), memory budget, the cache's `{path, free, total}`, `admin`, `listen`, `loopback`, `auth_required`, the models (below), the downloads, and `cluster` (the other members of its cluster this server knows; 0 outside one) |
 | `GET /api/web/catalog` | `oxinfer --models --json` (hardware and every tested model with its variants), plus per model `cached`, `cache_bytes`, `servable` and `server_kind`, and `presets` (the catalog's presets with `base_cached` and `listed`; also `GET /api/web/presets`; `plan` and `downloads` take a preset id and fetch its base model); the CPU kernels are timed once in the background on the first call (`calibrated` false until then, without speed estimates) |
 | `GET /api/web/cache` | `{path, free, total, bytes, entries}`: per folder `name`, `repo`, `path`, `bytes`, `files`, `modified`, `last_used`, `ggufs`, `usable`, `specs` (what loads it: `org/name`, `org/name:QUANT` per GGUF file, or the path), `kind`, `catalog` (the catalog entries it holds), `loaded`, `downloading` |
 | `POST /api/web/cache/delete` | `{"name"}` (also `DELETE /api/web/cache/{name}`): the folder `org--name` or repo id `org/name`; 409 while in use or downloading, 404 when not in the cache, 400 for a name that is not one plain folder; answers `freed` bytes |

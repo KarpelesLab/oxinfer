@@ -554,7 +554,12 @@ mutual TLS on a port of their own (the HTTP port plus one), find each other's ad
 measure them, list each other's models, and send each request to the member that should run it:
 where the model is loaded, else where it fits and its files are, the newest version first. A
 chat model that fits no member is split between two by itself. `GET /v1/cluster` is the member's
-state and its view of the cluster. A server that is given none of this opens no other port and
+state and its view of the cluster. `GET /v1/cluster/models` is every model the cluster has
+(listed, loaded, or only in a member's cache) with where it is; `POST /v1/cluster/models/load`,
+`/models/unload` and `/v1/cluster/downloads` act on the member the model belongs on (the one
+that has the files, the memory, a GPU; or the one named), whichever member is asked, by the
+management API's rules on the member that is asked. The `/api/web/` endpoints stay about the
+server they are sent to. A server that is given none of this opens no other port and
 behaves as before. The design, the security of it, the rules and what was checked:
 [Several machines](cluster.md).
 
