@@ -112,7 +112,9 @@ What others can do:
 - **A member is trusted entirely.** Whoever holds the secret can add nodes, send any `/v1`
   request without an API key, have a member load models, and read the conversations routed
   through it, and have a member load, unload or download a model
-  ([The models of a cluster](#the-models-of-a-cluster)). The management endpoints of the
+  ([The models of a cluster](#the-models-of-a-cluster)). It is also told the hashes of the
+  cluster's [API keys](#api-keys-in-a-cluster) (SHA-256 of 256 random bits each: of no use for
+  finding a key) and can add records to them, an admin key of its own making included. The management endpoints of the
   membership (`join`, `leave`, `secret`, …) are not served over cluster links, the GUI's
   management API neither.
 - **The secret at rest** is in the state file, readable by the user the server runs as (and by
@@ -460,8 +462,9 @@ Deleting a model from a cache stays the business of that member's own GUI or API
 #### Who may ask
 
 The operator is authorized on the member they talk to, exactly as for that member's own
-management API: a loopback listener (with a loopback `Host`), or the API key, a JSON body, the
-page's own origin. A member that listens beyond its machine without an API key refuses all of
+management API: a loopback listener (with a loopback `Host`), or the API key (the member's
+`--api-key`, or an admin key of the [cluster's keys](#api-keys-in-a-cluster); never a user
+key, which is refused all of it), a JSON body, the page's own origin. A member that listens beyond its machine without an API key refuses all of
 the `POST` endpoints above (403, `read_only`), for itself and for the other members alike, and
 still shows the list.
 
@@ -474,6 +477,111 @@ is for forwarded requests. The secret is not sent for this, nor anything derived
 member that does the work does not look at its own management rules: a member without an API
 key on a public address loads what another member's operator asks it to. Nothing here opens a
 management endpoint to a client of the network.
+
+### API keys in a cluster
+
+The [API keys](server.md#api-keys) a member stores are the cluster's: a key made on one member
+works on every member, and a key revoked on one is refused by all. The members tell one another
+their records in the gossip they already exchange (every two seconds over the cluster links),
+and a member that makes or revokes a key polls the others at once instead of waiting for its
+turn. What travels is each record as the store has it: the SHA-256 of the key, its name, role,
+times of creation, last use and revocation. Never a key; a member cannot learn one from
+another. Each side also sends a digest of its records, and leaves the records out once the
+other side's digest says it has the same.
+
+**No master, no clock.** The records are a set that only grows, and a record's revocation is
+only ever set, never cleared: there is no operation that deletes a record or makes a revoked
+key good again. Merging two copies is their union; a record that is revoked in either copy is
+revoked in the result, with the earlier of the two times; the last use is the later of the
+two. Because merging is the same whichever copy goes into which, and the same done twice, the
+members agree whatever the order and the number of exchanges. So:
+
+- two members that make keys at the same time both keep theirs, and each gets the other's
+  (a key is its hash: two keys are never the same record);
+- a revocation wins over any copy that does not have it, however old or new that copy is, and
+  whatever the members' clocks say. A member that was down when a key was revoked comes back
+  with a store that says the key is good; the first exchange with any member revokes it there,
+  and nothing it sends can make the others take the key back;
+- the times are only shown, never compared to decide anything.
+
+This is why revoked records are kept for good: a record that was removed would come back, as
+good, from a member that still had it. A timestamp or a version counter per record was the
+other design considered; it needs either agreeing clocks or a counter that survives a member's
+lost state, and buys the ability to un-revoke, which nothing here wants.
+
+**Joining and leaving.**
+
+- A member that joins a cluster takes the cluster's keys and keeps its own, which the cluster
+  takes too: its operator made them on purpose. The consequence is that a key of one machine
+  becomes a key of every member the moment the machine joins. Revoke the keys a machine
+  should not bring before joining it.
+- A member that leaves keeps its copy of every key it knew, the cluster's included: the
+  cluster's keys go on working on it, and what the cluster does afterwards (a revocation, a new
+  key) does not reach it. Revoke on that machine what it should no longer accept; it keeps the
+  revocations it had heard of.
+- Two names can be the same after a join (each member checks names against its own store
+  only): `oxinfer keys revoke NAME` then answers that the name is not enough, and takes the id.
+- From the first key a member hears of, it takes no request without a key on a non-loopback
+  listener, as if the key had been made on it.
+
+**Until a member has heard.** A revocation holds on the member where it is made from that
+moment, and on the others once they have exchanged gossip with a member that has it: on two
+servers of one machine, 20 ms after the command returned (five rounds, each 20 to 22 ms). A
+member that cannot be reached goes on accepting the key until it can, and a member that comes
+back accepts it from its start until its first exchange.
+
+**A user key's request sent to another member.** A member that takes a request with a user key
+sends it only to a member that lists the model and has it loaded or on its disk (or, for a
+model nobody lists, to one that has it in its cache and takes models on request). A member
+that does not say whether a model's files are on its disk is used only while it has the model
+loaded. The request is forwarded marked as a user key's (its name, the `X-Oxinfer-Forwarded`
+header, ends in `/user`): the member that runs it gives it a user key's rights and holds its
+loads to the cache whatever it arrived with, the link's authority included. So a request that
+may not download on the member it was sent to may not download on the member that runs it.
+The mark only ever narrows what a request may do.
+
+**Older members.** A member of oxinfer 0.0.26 or earlier knows nothing of this. It ignores the
+keys in the gossip (unknown fields are), so the cluster works as before, and it enforces none
+of it: on a non-loopback address without `--api-key` it stays open to requests without a key,
+with `--api-key` it accepts that key only (a stored key is refused there), and it treats a
+forwarded user key's request as any forwarded request. The newer members still only send it
+such a request for a model it has loaded or says is on its disk, so it is not asked to download
+the model; a part that member lacks (a projector, a draft model) it would fetch. Update every member before
+relying on user keys.
+
+A `--peer` is given a key of the peer's (`key=KEY`): it must be an admin's there, since the
+front reads the peer's `GET /v1/cluster`. A user key's request sent to a peer is marked in the
+same way.
+
+Checked, in `the_keys_of_a_cluster` (three servers of one process, tiny random checkpoints):
+two members each make a key before they meet, and after one joins the other both keys work on
+both, with their roles, and both stores hold both records and neither key; a user key made on
+one member, sent to the other for a model only the first has, is answered (whole and
+streamed), the model loaded on the first and not on the second; a model the first lists
+without having its files is `model_not_available` on both, absent from the user key's
+`/v1/models` and `/v1/cluster/models` on both, and not loaded; ten management endpoints refuse
+the user key on both members and the admin key made on the other member is accepted; a third
+member joins with a key of its own, and all three keys work on all three; a key is made on the
+third with the second's admin key and reaches the others; the third stops with a store that
+says a key is good, the key is revoked on the second, the first refuses it and writes the
+revocation; the third starts again on its old store, and at every poll of the wait the first
+and the second still refuse the key, until the third does too and has written the revocation;
+the other keys are unchanged, the lists agree, a key's last use reaches every member; the third
+leaves, a key is revoked in the cluster, and the third still accepts it. That a member which
+runs a forwarded user key's request reaches no hub is checked in `a_user_key_downloads_nothing`
+(a request carrying the mark and a link's or the server's own authority: `model_not_available`,
+no connection to the test's hub; the same request without the mark does reach it), and that
+the mark is put on what a user key's request forwards in
+`a_user_keys_request_is_forwarded_as_such` (a stand-in peer that records the header). By hand:
+two servers of one machine, one on a loopback and one on a non-loopback address, with
+Qwen3.5-0.8B: the second refused requests without a key as soon as it had joined, a user key
+made on the first listed and used the first's model through the second, and a revocation made
+on the second was the first's. Not checked: a cluster of more than three members, two real
+machines, a member of a released version (0.0.26) in the cluster (what is said of older
+members above is read from the code: the field is new and unknown fields are ignored), a
+partition that heals, thousands of keys (every record is sent whenever two members' digests
+differ), and a member whose store file is lost (it would take the cluster's keys again at its
+first exchange, revocations included).
 
 ### Versions and updates
 
@@ -839,7 +947,8 @@ oxinfer serve --listen 127.0.0.1:8080 --api-key "$KEY" \
 
 `--peer HOST:PORT[,key=KEY]` is repeatable (`"peers": ["HOST:PORT,key=KEY", ...]` or
 `[{"addr": ..., "key": ...}]` in a `--config` file; `peer` in `ServerOptions::set`). `KEY` is
-the peer's `--api-key`, by default the front's own.
+the peer's `--api-key`, by default the front's own (or an admin key the peer stores: a
+[user key](server.md#api-keys) may not read the peer's state, and the peer is then not used).
 
 **The link is not an open door.** A peer is used only if it refuses requests without its key:
 the front checks, and a peer that answers without one is listed as not used, with the reason

@@ -58,6 +58,8 @@ machine's name, from `/api/web/info`'s `hostname`).
 | **Connect apps** | copy-paste configuration for other programs, with this server's address, API key (hidden until shown) and chat model ids: an `opencode.json` provider block (`@ai-sdk/openai-compatible`), Claude Code's environment (it speaks Anthropic's API, which the server answers at [`/v1/messages`](server.md#anthropic-messages-api)), curl for both APIs, `OPENAI_BASE_URL` / `OPENAI_API_KEY`, the `openai` Python and JavaScript SDKs, Aider, and notes for Continue, Open WebUI and other OpenAI-compatible clients; a copy button on each; a warning when the server listens on loopback only (other machines cannot reach it) |
 | **Embed** | a query against texts, one per line, ranked by cosine similarity, with the prompt name and Matryoshka dimensions |
 | **Status** | what the server is doing, refreshed every second while shown (`GET /api/web/activity`): the requests running (id, kind, model, what it does: waiting for the model, loading, reading the prompt with its progress, generating, *Step N of M*; time, tokens, tokens per second, the client) and those waiting for their model, each with *Cancel*; the running video jobs; the loaded models (state, device, memory and GPU memory, how they stream from disk: resident weights, the experts cached and their hit rate, the page-cache budget; when they were loaded) with *Unload* (*Stop and unload* when a request uses one: its requests are cancelled first, after a confirmation) and *Free cache* for a streamed model's cached experts; the server (version, uptime, address, requests served and cancelled), this process (CPU use, memory, peak, GPU memory allocated) and the machine (memory, free memory, memory pressure), the models' memory against the budget; the prompt cache per directory and model (snapshots, tokens, size, last use) with *Clear* per model and *Clear all*; the last 20 requests finished with how they ended |
+| **Cluster** | this server's part in a [cluster](cluster.md): see [The Cluster page](#the-cluster-page) |
+| **Keys** | the [API keys](server.md#api-keys): making one (shown once), the list, revoking; for an admin (see [The Keys page](#the-keys-page)) |
 
 Each view has a model picker: the server's models of that kind, their state (loaded, loading
 with its progress, an error), *Load now* / *Unload*, and the downloaded models of that kind not
@@ -121,6 +123,29 @@ list must be loaded once from the GUI, or given with `--model`).
   `ANTHROPIC_SMALL_FAST_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` set to a model id, then `claude`.
   Its system prompt and tool definitions are long, so the first request reads a long prompt, and
   a small model is a weak agent: use the largest chat model the machine runs well.
+
+### The Keys page
+
+The Keys tab is the server's [API keys](server.md#api-keys), a view of `GET /v1/keys` for an
+admin: a form to make a key (a name, and the role with what each may do), the keys in use (name,
+role, id, when it was made and last used, *Revoke* after a confirmation) and the revoked ones.
+A new key is shown once, in a panel with *Copy*, with the notes that apply: that it cannot be
+shown again, that it crossed the network unencrypted when the page is not on HTTPS and not on
+this computer, and, for a server's first key, that requests from the network now need a key. In
+a cluster the page says that the keys are every member's.
+
+With a user key the page shows the views that run models (Chat, Image, Transcribe, Speak, Voice
+chat, Video, Embed) with the models that key can use, and none of Models, Connect apps,
+Status, Cluster and Keys; the model pickers have no *Load now*, *Unload* or catalog link. The
+server refuses the rest whatever the page shows. The form that asks for a key takes either kind.
+
+Checked in headless Chrome against a server on this machine (in a cluster of two): the Keys
+view as an admin at 1500 and at 420 pixels wide; through the page's own controls (driven over
+the DevTools protocol), a key made with the form, shown in its panel, accepted by the server
+as a user key, listed, revoked with its button, moved under Revoked and then refused by the
+server; the page opened with a user key (the seven views, the chat view with its model); the
+page of a non-loopback member without a key (the form that asks for one). Not looked at: the
+page in another browser, the first-key and plain-HTTP notes, a server with many keys.
 
 ### The Cluster page
 
@@ -242,11 +267,15 @@ answer of such a feed is not kept in the cache directory.
 
 ## Management API
 
-Under `/api/web/`, apart from `/v1`. Every endpoint but `info` needs the API key when one is set.
+Under `/api/web/`, apart from `/v1`. Every endpoint but `info` needs an API key when the server
+takes no request without one (its `--api-key`, or [stored keys](server.md#api-keys) on a
+non-loopback listener). A user key reads `status` and `models` here, each cut down to the
+version, the models it can use and their load state, and is refused everything else (403,
+`forbidden_for_user_key`).
 
 | Endpoint | |
 |---|---|
-| `GET /api/web/info` | `{"oxinfer": true, "native": true, "version", "auth_required", "admin", "api_base": "/v1"}` |
+| `GET /api/web/info` | `{"oxinfer": true, "native": true, "version", "auth_required", "admin", "role", "api_base": "/v1"}`: `auth_required`, a request without a key is refused; `admin`, the server can be managed at all (not read-only); `role`, `admin` or `user` for the key sent with the request (or for a loopback listener's open access), null otherwise |
 | `GET /api/web/status` | platform, cores, memory, GPUs, `accelerators` (as in `--models --json`: per accelerator `backend`, `name`, `available`, `used`, `features`, `memory_gb`, `budget_gb`, `unified_memory`, `prefill`, `decode`, `status`), memory budget, the cache's `{path, free, total}`, `admin`, `listen`, `loopback`, `auth_required`, the models (below), the downloads, and `cluster` (the other members of its cluster this server knows; 0 outside one) |
 | `GET /api/web/catalog` | `oxinfer --models --json` (hardware and every tested model with its variants), plus per model `cached`, `cache_bytes`, `servable` and `server_kind`, and `presets` (the catalog's presets with `base_cached` and `listed`; also `GET /api/web/presets`; `plan` and `downloads` take a preset id and fetch its base model); the CPU kernels are timed once in the background on the first call (`calibrated` false until then, without speed estimates) |
 | `GET /api/web/cache` | `{path, free, total, bytes, entries}`: per folder `name`, `repo`, `path`, `bytes`, `files`, `modified`, `last_used`, `ggufs`, `usable`, `specs` (what loads it: `org/name`, `org/name:QUANT` per GGUF file, or the path), `kind`, `catalog` (the catalog entries it holds), `loaded`, `downloading` |
@@ -275,8 +304,13 @@ Under `/api/web/`, apart from `/v1`. Every endpoint but `info` needs the API key
 
 - **API key.** With `--api-key` (or `$OXINFER_API_KEY`) every endpoint but `/api/web/info`,
   `/health` and the GUI's own files needs `Authorization: Bearer KEY`, compared in constant time.
+  KEY is that key or a [stored key](server.md#api-keys): an admin key, which does everything, or
+  a user key, which runs inference on the downloaded models and reads `status` and `models` here.
+  Once the store holds a key, a non-loopback listener needs one for every request even without
+  `--api-key`.
 - **Non-loopback without a key: read-only.** Bound to an address other than loopback
-  (`--host 0.0.0.0`, a LAN address) without an API key, `oxinfer web` prints a warning and the
+  (`--host 0.0.0.0`, a LAN address) without an API key (no `--api-key` and no stored key),
+  `oxinfer web` prints a warning and the
   management API refuses every change with 403 (`"code": "read_only"`): no downloads, deletions,
   loads, unloads, cancels, prompt-cache clearing or updates, from anyone. Listing the catalog, the
   cache, the status and the requests in flight still works, and so

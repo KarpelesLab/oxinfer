@@ -262,8 +262,10 @@ connection during a download cancels it (the partial file is kept and resumed by
 request). Requests that are not streamed, and the other endpoints, are unchanged.
 
 Errors have OpenAI's shape (`{"error": {"message", "type", "param", "code"}}`) and status codes:
-400 for a bad request (also a model of the wrong kind for the endpoint), 401 without the API key,
-404 for an unknown model (`model_not_found`) or endpoint, 405, 413 over the body limit, 500 when
+400 for a bad request (also a model of the wrong kind for the endpoint), 401 without a valid API key
+(`invalid_api_key`), 403 for what a [user key](#api-keys) may not do (`forbidden_for_user_key`),
+404 for an unknown model (`model_not_found`), a model a user key cannot use
+(`model_not_available`) or an unknown endpoint, 405, 413 over the body limit, 500 when
 loading or running fails, 507 when a model named on request does not fit on the disk or in memory. The paths also work without `/v1`.
 
 The kind of each model (chat, embedding, image, transcription, speech, video, isolation, ocr) comes from its files
@@ -544,6 +546,163 @@ from this machine: a loopback listener, or a client connecting from a loopback a
 engine's context without a cap (set the engine's `max_context` to bound it): only the server
 knows whether `max_context` was the user's choice.
 
+### API keys
+
+`--api-key KEY` is one key that does everything. Keys can also be made while the server runs,
+each with a role:
+
+- an **admin** key does everything `--api-key` does: inference, loading, unloading, downloading
+  and deleting models, the cluster, the keys;
+- a **user** key runs inference, on the models that are already downloaded, and nothing else.
+
+```sh
+oxinfer keys add --name alice                  # a user key; printed once
+# user key alice (5ae5b53f1f6d). It is shown this once: only its SHA-256 is stored.
+# oxk-IT4T...                                  (47 characters, on standard output)
+oxinfer keys add --name ops --role admin
+oxinfer keys list
+# ID            ROLE   NAME   MADE          LAST USED     STATE
+# 5ae5b53f1f6d  user   alice  just now      never         active
+# ec2c934c5022  admin  ops    just now      never         active
+oxinfer keys revoke alice                      # by name, by id, or by the beginning of an id
+```
+
+`oxinfer keys` talks to the running server (`--server HOST:PORT`, default `127.0.0.1:8080`,
+plain HTTP) as `oxinfer cluster` does, and needs an admin's rights there: a loopback listener
+started without `--api-key`, or `--api-key KEY` / `$OXINFER_API_KEY` with the server's own key
+or a stored admin key. The web GUI has the same on its [Keys page](web.md#the-keys-page).
+
+| Endpoint | |
+|---|---|
+| `GET /v1/keys` | `{"object": "list", "data": [{"id", "name", "role", "created", "last_used", "revoked"}], "stored": FILE, "network_needs_key"}`: times in seconds since 1970, `last_used` and `revoked` null when never. Never a key, nor its hash |
+| `POST /v1/keys` | `{"name": "alice", "role": "user"}` (both optional: the name defaults to `key-` and the id, the role to `user`). Answers the record with `"key": "oxk-..."`, the one time the key is known, `"first"` (the store was empty and the server has no `--api-key`) and `"loopback"`. 409 `key_exists` when a key that is not revoked has the name |
+| `POST /v1/keys/revoke` | `{"key": NAME_OR_ID}`: the record, with `"already": true` when it was revoked before. 404 `key_not_found`, 409 `key_ambiguous` when a name or the beginning of an id names several (give the id). `DELETE /v1/keys/ID` does the same |
+
+```sh
+curl -s localhost:8080/v1/keys -H 'Content-Type: application/json' -d '{"name": "alice"}'
+# {"id":"5ae5b53f1f6d","name":"alice","role":"user","created":1796053986,"last_used":null,
+#  "revoked":null,"first":true,"loopback":true,"key":"oxk-IT4T..."}
+```
+
+These three follow the management API's rules (JSON bodies, the page's own origin, a loopback
+`Host` on a loopback listener) and are an admin's only; they are not served over a cluster
+link. In the library: `Api::add_key`, `Api::revoke_key`, `Api::keys`, `Api::key_needed`.
+
+**A key** is `oxk-` and 43 characters: 32 bytes from the operating system's generator, in
+base64url. The server keeps its SHA-256 and nothing else of it, so a key can be shown once and
+a lost one is revoked and replaced. A request's key is hashed and compared with every record,
+each comparison in constant time. The id is the first 12 hexadecimal digits of the hash.
+
+**The store** is `keys.json` in `--keys-dir DIR` (default `~/.cache/oxinfer/keys`; `none` keeps
+the keys in memory only, gone with the process). The directory is made private to the user
+(mode 0700) and the file is written with mode 0600 through a temporary file renamed into place,
+at every change. `last_used` is noted to the minute and written at most every five minutes and
+when the server is dropped; a server that is killed loses the last uses it had not written.
+The file is read at start, and one that cannot be read or parsed stops the server from
+starting rather than letting it run without its keys. Revoked keys stay in the file (see
+[API keys in a cluster](cluster.md#api-keys-in-a-cluster) for why); nothing removes them.
+
+```json
+{"version": 1, "keys": [
+  {"id": "5ae5b53f1f6d", "hash": "5ae5b53f1f6d... (64 hexadecimal digits)", "name": "alice",
+   "role": "user", "created": 1796053986, "last_used": 1796054006, "revoked": null}]}
+```
+
+**Who a request is.**
+
+| The server | A request without a key | With a key |
+|---|---|---|
+| started with `--api-key` | refused (401), on a loopback listener too, as before | `--api-key`'s: an admin. A stored key: its role. Anything else: 401 |
+| no `--api-key`, a loopback listener | an admin's, as before, whether the store has keys or not | a stored key: its role. A revoked or unknown `oxk-...` key: 401 once the store holds a key. Any other value (the placeholder an OpenAI client sends): passed over, as before |
+| no `--api-key`, a non-loopback listener, no stored key | inference and reads for anyone, every change refused (403 `read_only`), as before | passed over, as before |
+| no `--api-key`, a non-loopback listener, a stored key | refused (401: "this server has API keys") | a stored key: its role. Anything else: 401 |
+
+So **the first stored key closes a non-loopback listener to requests without a key**; before
+it, anyone who could reach the server could run inference on its models. `oxinfer keys add`
+and the GUI say so when they make that key. A loopback listener stays open to its own machine.
+Revoking every key does not open the listener again: a store that has held a key keeps the
+door closed. A server without `--api-key` on a non-loopback address cannot be given its first
+key over HTTP (every change is refused there): start it with `--api-key`, which is an admin
+key, or make the key on a member of its cluster. `--api-key` itself is not in the store, not in
+the list, not sent to a cluster, and changes only with a restart.
+
+**What a user key may do.**
+
+- Every inference endpoint: `POST /v1/chat/completions`, `/v1/messages`,
+  `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/images/generations`,
+  `/v1/images/edits`, `/v1/images/depth`, `/v1/audio/transcriptions`, `/v1/audio/translations`,
+  `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/videos`, `/v1/videos/generations`,
+  `/v1/videos/depth`; `GET /v1/audio/voices`; the video jobs (`GET /v1/videos`, and `GET`,
+  `POST`, `DELETE` under `/v1/videos/ID`).
+- `GET /v1/models` and `/v1/models/ID`: the models it can use, and only those, without the
+  profiles. `GET /v1/cluster/models`: the same models with where they are (loaded, on which
+  member's disk) and the members' names; no source, options, sizes, placement, memory, disks or
+  downloads. `GET /api/web/status` and `/api/web/models` with the web GUI: the version, the
+  models it can use and their load state, which is what the page's views need.
+- Everything else is refused with 403 and `"code": "forbidden_for_user_key"`, before the request
+  is looked at: `/v1/keys`, `GET /v1/cluster` and every other `/v1/cluster/...` endpoint (the
+  secret, joining, leaving, loads, unloads, downloads, the members' own), the profiles'
+  endpoints, the rest of `/api/web/` (the catalog, the cache and its deletion, plans,
+  downloads, loads, unloads, the status page, cancelling requests, the prompt caches, updates,
+  opencode), and any path that is not in the list above. A request for `MODEL@PROFILE` is
+  refused the same way (a profile is logged and trained from).
+
+**Which models.** A user key may name a model that is downloaded where the request can run:
+
+- a listed model that is loaded, or whose files are on this machine's disk (a path, or a
+  repository in the cache);
+- a model another member of the cluster, or a `--peer`, lists and has loaded or on its disk;
+- where requests may name models that are not listed ([Models on request](#models-on-request)),
+  a repository that is in this machine's cache, or in the cache of a member that takes such
+  requests. It is then listed and loaded as for anyone, since nothing needs fetching.
+
+Such a model is loaded for the request if it is not, and other models are unloaded to make room
+by the usual rules. Any other model is a 404 with `"code": "model_not_available"` ("the model
+... is not available to this key"), and nothing is started for it: no plan, no listing asked of
+the hub, no file fetched, no folder made.
+
+**Never a download.** Besides the refusals above, the whole of a user key's request runs with
+the hub client of its thread held to the cache (`oxinfer::hf::cache_only`): no hub is asked
+for a repository's listing and no file is fetched, whichever loader runs. A model whose folder
+is in the cache but lacks a file, a GGUF model whose vision projector was never fetched, a
+`draft=` model, a LoRA or a preset's files that are not on disk are therefore not fetched
+either: the load fails and the request is answered 404 `model_not_available` with the load's
+message (a streamed request, which loads its model once the stream is open, gets it as the
+stream's error event, as any failed load there). A video job's own thread is held the same way.
+The check that every load of a cached repository makes with the hub (a listing, within a few
+seconds) is not made for a user key. What a user key can still make the server fetch is the
+media a request names by URL (an image, an audio or a video `http(s)://` URL), as for any
+client; `--no-remote-media` turns that off for everyone.
+
+Not implemented: rate limits and quotas per key, a list of the models a key may use, accounting
+of a key's use beyond `last_used`, an expiry date, renaming a key or changing its role (revoke
+it and make another), and ownership of video jobs (a user key sees and can delete the video
+jobs of the others).
+
+Checked, in the tests (`src/server/keys.rs`, `src/server/keys_tests.rs`, tiny random checkpoints
+on the CPU): the store's file and directory modes, that neither the file, the list nor the
+gossip holds a key, the last use and its delayed write, a store that cannot be read; a user key
+refused with `forbidden_for_user_key` on 59 management endpoints (each with three bodies) and
+let through on 21 inference and list endpoints, an admin key and `--api-key` let through on
+both; a user key loading a model that was on disk, and loading it again after an admin unloaded
+it; no key, a wrong key, a truncated key, a revoked key; a server without keys on a loopback
+and on a non-loopback listener, and with `--api-key`, answering as before; the first key
+closing a non-loopback listener and all keys revoked leaving it closed, the same store behind a
+loopback listener staying open; cross-site and DNS-rebinding requests refused on `POST
+/v1/keys`. For downloads, the hubs of the test are local servers that count their connections:
+a user key's requests for a repository that is not in the cache, a listed model that is not
+downloaded, a folder without its weights and a model with a `draft=` that is not downloaded
+are answered `model_not_available` with no connection made and nothing written, a repository
+that is in the cache is listed, loaded and answered with no connection made, and the same
+requests with an admin key do reach the test's hub. By hand, with the release-profile binary
+and Qwen3.5-0.8B on the CPU: the three commands above, the file's mode, a user key's chat
+request loading the model, and its 404 and 403 answers. Not checked: any model kind other than
+chat under a user key beyond the refusal or acceptance of its endpoint (no image, speech,
+transcription or video model was run with one), GGUF models and their projectors (the
+mechanism is the hub client's, tested there with `cache_only`, not through the server), and a
+load that fetches from a thread of its own: none was found in the loaders, and such a thread
+would not be held to the cache.
+
 ### Several machines
 
 `--cluster` makes the server a member of a cluster, `--join HOST:PORT` (with the cluster's secret
@@ -558,7 +717,8 @@ state and its view of the cluster. `GET /v1/cluster/models` is every model the c
 (listed, loaded, or only in a member's cache) with where it is; `POST /v1/cluster/models/load`,
 `/models/unload` and `/v1/cluster/downloads` act on the member the model belongs on (the one
 that has the files, the memory, a GPU; or the one named), whichever member is asked, by the
-management API's rules on the member that is asked. The `/api/web/` endpoints stay about the
+management API's rules on the member that is asked. The [API keys](#api-keys) a member stores
+work on every member ([API keys in a cluster](cluster.md#api-keys-in-a-cluster)). The `/api/web/` endpoints stay about the
 server they are sent to. A server that is given none of this opens no other port and
 behaves as before. The design, the security of it, the rules and what was checked:
 [Several machines](cluster.md).
@@ -593,9 +753,10 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 
 This is on for `oxinfer serve` and `oxinfer web` (`--no-auto-models` turns it off; in the library
 and the C API, `auto_models=1` turns it on). It only works where models may be managed: a
-loopback listener, or one with `--api-key`. Requests from another site's page (an `Origin` that is
-not the server's, or on a loopback listener a `Host` that is not a loopback name) never add
-models.
+loopback listener, or one with `--api-key` or stored [API keys](#api-keys). Requests from
+another site's page (an `Origin` that is not the server's, or on a loopback listener a `Host`
+that is not a loopback name) never add models. A request with a user key adds a model only when
+its files are already in the cache, and never fetches.
 
 Model options: those of the engine for chat models (`quant`, `device`, `mmap`, `stream`, `mmproj`,
 `draft`, `mtp`, `lookup`, `prompt_cache`, `max_context`, `prefill_chunk`, `gpu_decode`, `gpu_chain`, ...; see
@@ -615,7 +776,9 @@ of the loader for the other kinds (Whisper `encoder` / `decoder` precision, Orph
 | `memory_gb` | the memory the model is counted for |
 
 Server options: `--listen ADDR` (port 0 picks one), `--api-key KEY` (or `$OXINFER_API_KEY`;
-requests need `Authorization: Bearer KEY`), `--cors ORIGIN`, `--max-body-mb N` (default 16),
+requests need `Authorization: Bearer KEY`), `--keys-dir DIR|none` (where the [API keys](#api-keys)
+made with `oxinfer keys` are stored; a server that uses the library's or the C API's defaults
+reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `--max-body-mb N` (default 16),
 `--preload`, `--download`, `--memory-gb F`, `--idle-unload MIN`, `--no-auto-models`,
 `--cache-dir DIR`, `--threads N`,
 `--prompt-cache DIR|auto` and `--prompt-cache-gb F` (the chat models' prompt cache),
