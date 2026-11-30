@@ -9,14 +9,12 @@
 # Options, after `sh -s --`:
 #   --dir DIR        install into DIR
 #   --version TAG    install release TAG (e.g. v0.0.12) instead of the latest
-#   --static         on Linux x86_64, take the static build (no glibc needed)
 #   --web            start `oxinfer web` once installed
 set -eu
 
 REPO="KarpelesLab/oxinfer"
 DIR="${OXINFER_INSTALL_DIR:-$HOME/.local/bin}"
 TAG="${OXINFER_VERSION:-}"
-STATIC=0
 WEB=0
 
 while [ $# -gt 0 ]; do
@@ -25,9 +23,9 @@ while [ $# -gt 0 ]; do
         --dir=*) DIR="${1#*=}"; shift ;;
         --version) TAG="$2"; shift 2 ;;
         --version=*) TAG="${1#*=}"; shift ;;
-        --static) STATIC=1; shift ;;
+        --static) shift ;; # accepted for old command lines: the Linux binary is always static
         --web) WEB=1; shift ;;
-        -h|--help) echo "usage: install.sh [--dir DIR] [--version TAG] [--static] [--web]"; exit 0 ;;
+        -h|--help) echo "usage: install.sh [--dir DIR] [--version TAG] [--web]"; exit 0 ;;
         *) echo "oxinfer installer: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -55,15 +53,10 @@ case "$os" in
     Darwin) target="macos-universal" ;;
     Linux)
         case "$arch" in
-            x86_64|amd64)
-                # Both load the GPU libraries at run time where a driver is installed. The static
-                # one runs anywhere, without glibc (musl distributions): it needs only a kernel.
-                if [ "$STATIC" = 1 ] || ! (ldd --version 2>&1 | grep -qi -e glibc -e 'gnu libc'); then
-                    target="linux-x86_64-static"
-                else
-                    target="linux-x86_64"
-                fi ;;
-            aarch64|arm64) target="linux-aarch64" ;;
+            # Static, libc-free binaries: they need only a kernel, and load the GPU libraries at
+            # run time where a driver is installed.
+            x86_64|amd64) target="linux-x86_64-static" ;;
+            aarch64|arm64) target="linux-aarch64-static" ;;
             *) die "no release binary for Linux on $arch; build from source: cargo install oxinfer" ;;
         esac ;;
     MINGW*|MSYS*|CYGWIN*)

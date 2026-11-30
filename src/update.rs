@@ -24,14 +24,13 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// The suffix of this platform's release archive (`oxinfer-<tag>-<suffix>.tar.gz` / `.zip`), or
 /// None where no binary is published.
 pub fn platform_suffix() -> Option<&'static str> {
-    if cfg!(all(target_os = "fullrust", target_arch = "x86_64")) {
+    // Linux has one binary per architecture, the static one (the `fullrust` target: no libc).
+    // A build from source against a libc updates to it too.
+    let linux = cfg!(any(target_os = "linux", target_os = "fullrust"));
+    if linux && cfg!(target_arch = "x86_64") {
         Some("linux-x86_64-static")
-    } else if cfg!(all(target_os = "fullrust", target_arch = "aarch64")) {
+    } else if linux && cfg!(target_arch = "aarch64") {
         Some("linux-aarch64-static")
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) {
-        Some("linux-x86_64")
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu")) {
-        Some("linux-aarch64")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         Some("windows-x86_64")
     } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
@@ -449,9 +448,8 @@ mod tests {
         assert!(!newer("0.0.9-rc1", "0.0.9"));
         let rel: Release = serde_json::from_str(
             r#"{"tag_name":"v9.0.0","html_url":"u","assets":[
-                {"name":"oxinfer-v9.0.0-linux-x86_64.tar.gz","browser_download_url":"a","size":3,"digest":"sha256:00"},
-                {"name":"oxinfer-v9.0.0-linux-x86_64-static.tar.gz","browser_download_url":"s","size":3},
-                {"name":"oxinfer-v9.0.0-linux-aarch64.tar.gz","browser_download_url":"b","size":3},
+                {"name":"oxinfer-v9.0.0-linux-x86_64-static.tar.gz","browser_download_url":"s","size":3,"digest":"sha256:00"},
+                {"name":"oxinfer-v9.0.0-linux-aarch64-static.tar.gz","browser_download_url":"b","size":3},
                 {"name":"oxinfer-v9.0.0-macos-universal.tar.gz","browser_download_url":"c","size":3},
                 {"name":"oxinfer-v9.0.0-windows-x86_64.zip","browser_download_url":"d","size":3},
                 {"name":"oxinfer-v9.0.0-windows-aarch64.zip","browser_download_url":"e","size":3}]}"#,

@@ -3,7 +3,8 @@ name: Release binaries
 # Attaches the `oxinfer` command-line binary to a GitHub Release, for:
 #   - Linux x86-64 and aarch64 as static, libc-free executables built with the fullrust toolchain
 #     (https://github.com/KarpelesLab/fullrust): they need nothing but a Linux kernel;
-#   - Linux x86-64 / aarch64 (glibc), Windows x86-64 / aarch64, and macOS (universal).
+#   - Windows x86-64 / aarch64, and macOS (universal).
+# No glibc Linux binary is published: the static one runs on every distribution.
 #
 # release-plz creates the release and then dispatches this workflow with the tag (see
 # release-plz.yml): workflow_dispatch is the only trigger, so a failed upload can be retried
@@ -38,16 +39,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-            asset_suffix: linux-x86_64
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-            asset_suffix: linux-aarch64
-            apt_packages: gcc-aarch64-linux-gnu
-            linker: aarch64-linux-gnu-gcc
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
@@ -73,12 +64,6 @@ jobs:
           fi
           echo "Building $TAG at $(git rev-parse HEAD)"
 
-      - name: Install cross compiler (Linux aarch64)
-        if: matrix.apt_packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.apt_packages }}
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -90,9 +75,6 @@ jobs:
 
       - name: Build
         shell: bash
-        env:
-          # Empty (and so dropped) for the native targets.
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
         run: cargo build --release --locked --bin oxinfer --target ${{ matrix.target }} $PROFILE
 
       - name: Stage archive contents

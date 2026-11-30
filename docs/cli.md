@@ -74,7 +74,6 @@ irm https://karpeleslab.github.io/oxinfer/install.ps1 | iex
 - **`install.sh`** puts `oxinfer` in `~/.local/bin`, or `$OXINFER_INSTALL_DIR`, and says how to add that folder to `PATH` when it isn't there. It takes options after `sh -s --`:
   - `--dir DIR`: install into DIR.
   - `--version vX.Y.Z` (or `$OXINFER_VERSION`): install that release instead of the latest.
-  - `--static`: on x86_64 Linux, take the static build. This build is also chosen when the system has no glibc.
   - `--web`: start `oxinfer web` once installed.
 - **`install.ps1`** puts `oxinfer.exe` in `%LOCALAPPDATA%\oxinfer\bin`, or `$env:OXINFER_INSTALL_DIR`, and adds that folder to the user's `PATH`. `$env:OXINFER_VERSION` picks a release instead of the latest.
 
@@ -87,8 +86,7 @@ dispatched by release-plz on the new tag):
 
 | archive | built with | notes |
 |---|---|---|
-| `oxinfer-<tag>-linux-x86_64-static.tar.gz` | the [fullrust](https://github.com/KarpelesLab/fullrust) toolchain | a static executable with no libc and no interpreter: it needs only a Linux kernel. It still uses the GPU where a driver is installed: dlsym boots the system's own `ld.so` (dldota) to load libcuda / libvulkan |
-| `oxinfer-<tag>-linux-x86_64.tar.gz`, `-linux-aarch64.tar.gz` | stable Rust, glibc | all default features |
+| `oxinfer-<tag>-linux-x86_64-static.tar.gz`, `-linux-aarch64-static.tar.gz` | the [fullrust](https://github.com/KarpelesLab/fullrust) toolchain | a static executable with no libc and no interpreter: it needs only a Linux kernel. It still uses the GPU where a driver is installed: dlsym boots the system's own `ld.so` (dldota) to load libcuda / libvulkan |
 | `oxinfer-<tag>-windows-x86_64.zip`, `-windows-aarch64.zip` | stable Rust, MSVC | |
 | `oxinfer-<tag>-macos-universal.tar.gz` | stable Rust, both Apple architectures in one binary | |
 
