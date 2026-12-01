@@ -4,7 +4,8 @@ FLUX.1 Kontext [dev] edits an image the way an instruction says: "make it night"
 knitted hat on the dog", "change the text on the sign to ...". The same transformer family does
 text to image as FLUX.1 [schnell] and [dev]. `src/flux/` follows diffusers'
 `FluxKontextPipeline` and `FluxPipeline`. A diffusers FLUX folder, or a FLUX GGUF transformer,
-switches oxinfer to it:
+switches oxinfer to it ([Chroma](chroma.md), a FLUX.1 [schnell] derivative with its own
+modulation network, a token mask and true guidance, runs through the same pipeline):
 
 ```sh
 # editing: --init-image is the picture, --prompt the instruction (34 GB download, bf16)

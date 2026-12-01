@@ -84,3 +84,20 @@ cargo run --release --example qwen_greedy_dump -- $G "The history of the Roman E
 ./lgdump $G 0 ids.txt 32 llama.bin 16        # MODEL NGL IDS_FILE N_GEN OUT.bin THREADS
 cargo run --release --example qwen_greedy_dump -- --compare ours.bin llama.bin 248320
 ```
+
+Chroma is compared with diffusers' `ChromaPipeline` stage by stage in float32 on the CPU
+(`tools/ref_chroma.py`: the T5 states and text masks, the approximator's output, the activations
+after the first double block and after the last block, each pass's velocity at any step, the
+final latents and the image; see [Chroma](chroma.md#agreement-with-diffusers)). The reference
+reads the oxinfer hub cache's copy of the repository by path:
+
+```sh
+M=~/.cache/oxinfer/hub/lodestones--Chroma1-HD
+./venv/bin/python tools/ref_chroma.py $M out --stage inputs --size 512x512
+OXINFER_FLUX_DUMP=out ./target/release/oxinfer --model $M --device cpu -p "a red fox" --negative "blurry" \
+    --size 512x512 --steps 4 -o out/ours.png
+./venv/bin/python tools/ref_chroma.py $M out --stage text -p "a red fox" --negative "blurry"
+./venv/bin/python tools/ref_chroma.py $M out --stage transformer --size 512x512 --steps 4
+./venv/bin/python tools/ref_chroma.py $M out --stage pipeline -p "a red fox" --negative "blurry" --size 512x512 --steps 4
+./venv/bin/python tools/ref_chroma.py --compare out
+```

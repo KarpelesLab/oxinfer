@@ -23,6 +23,16 @@ done
 For 31B, fetch `model.safetensors.index.json` and the `model-0000N-of-0000M.safetensors` shards instead of `model.safetensors`.
 For speculative decoding also fetch `google/gemma-4-E4B-it-assistant` (160 MB) the same way.
 
+A diffusers pipeline repository (`model_index.json`: Stable Diffusion, FLUX.1, Chroma,
+Qwen-Image, ...) is fetched by component: the folders the pipeline names, with their configs,
+tokenizer files and weights, not the single-file checkpoints at the top level
+(`lodestones/Chroma1-HD`: 27.5 GB of `transformer/`, `text_encoder/`, `vae/`, `tokenizer/` and
+`scheduler/`, without the 17.8 GB `Chroma1-HD.safetensors`). Files already in the repository's
+cache folder with the listed size are kept, so components that are byte-identical to another
+repository's can be copied (or reflinked) into place before the first load: Chroma1-HD's T5-XXL
+shards, VAE and `spiece.model` have the sha256 of `unsloth/FLUX.1-Kontext-dev`'s
+`text_encoder_2/`, `vae/` and `tokenizer_2/` files (see [Chroma](chroma.md)).
+
 The [Demucs](demucs.md) checkpoints are on no hub: `oxinfer separate` fetches them from Meta's
 server (`dl.fbaipublicfiles.com/demucs/hybrid_transformer/`), the same way (resumable, with the
 progress line), into the cache folder `facebookresearch--demucs`, and checks each against the

@@ -174,6 +174,7 @@ cuda`.
 | SD-Turbo, 512x512 | convolutions, norms, attention | 83.4 dB; `OXINFER_GPU_CHECK=1` worst rel L2: attention 3.5e-6, conv+norm 1.5e-6 | UNet 2.56 s, VAE 9.16 s | UNet 0.88 s, VAE 1.83 s |
 | whisper-small `--precision bf16` | encoder | same transcript | encoder 1.44 s | encoder 0.50 s |
 | FLUX.1-Kontext-dev `--quant q4`, 512x512, 4 steps | GEMM, attention, norms, VAE | 71.3 dB (max pixel diff 1); `OXINFER_GPU_CHECK=1` worst rel L2: attention 4.1e-6, conv+norm 4.1e-7 | 516 s whole run | 47 s whole run |
+| Chroma1-HD bf16, 512x512, 4 guided steps (8 passes) | GEMM, attention with the mask's score bias, VAE; the 17.8 GB transformer is more than fits, the rest stays on the CPU | first-step velocity 2.0e-6 from the CPU's, 57.2 dB after the 4 steps (max pixel diff 16: the transformer amplifies rounding, see [Chroma](chroma.md#agreement-with-diffusers)) | 95 s whole run | 92 s whole run |
 | Qwen-Image-2512 `--quant q4 --mmap`, 512x512, 4 steps | GEMM, attention, VAE | 56.0 dB (max pixel diff 33) | 718 s whole run | 69 s whole run |
 | Step1X-Edit-v1p2 `--quant q4 --mmap`, 4 steps | GEMM, attention, VAE | 70.5 dB (max pixel diff 1) | 3,201 s whole run | 938 s whole run |
 | OmniGen2 `--quant q4`, edit at 512x512, 4 steps | GEMM, attention, VAE | 82.4 dB (max pixel diff 2) | 552 s whole run | 73 s whole run |
