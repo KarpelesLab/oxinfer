@@ -1,7 +1,8 @@
 //! Reader for PyTorch `torch.save` checkpoints (`pytorch_model.bin`, `*.pt`): a zip archive whose
 //! entries are stored uncompressed, holding a pickled state dict (`<prefix>/data.pkl`) whose
 //! tensors point at raw storage files (`<prefix>/data/<key>`). Nothing is unpickled beyond what
-//! state dicts use, and no Python code is ever run: unknown callables are just opaque values.
+//! state dicts use, and no Python code is ever run: unknown callables are just opaque values
+//! (or, through [`read_object`], their name and arguments).
 
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -112,9 +113,9 @@ fn zip_entries(b: &[u8]) -> Result<HashMap<String, (usize, usize)>> {
 #[derive(Debug, Clone)]
 enum V {
     None,
-    Bool,
+    Bool(bool),
     Int(i64),
-    Float,
+    Float(f64),
     Str(String),
     Tuple(Vec<V>),
     List(Vec<V>),
@@ -128,6 +129,8 @@ enum V {
         shape: Vec<usize>,
         stride: Vec<usize>,
     },
+    /// A callable that is not run: its name and the arguments it was called with.
+    Call(String, Vec<V>),
     Mark,
     Opaque,
 }
@@ -193,7 +196,7 @@ fn unpickle(p: &[u8]) -> Result<V> {
             0x8f => stack.push(V::List(Vec::new())), // EMPTY_SET
             b'(' => stack.push(V::Mark),
             b'N' => stack.push(V::None),
-            0x88 | 0x89 => stack.push(V::Bool),
+            0x88 | 0x89 => stack.push(V::Bool(op == 0x88)),
             b'J' => stack.push(V::Int(i32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap()) as i64)),
             b'K' => stack.push(V::Int(take(&mut i, 1)?[0] as i64)),
             b'M' => stack.push(V::Int(u16::from_le_bytes(take(&mut i, 2)?.try_into().unwrap()) as i64)),
@@ -210,8 +213,8 @@ fn unpickle(p: &[u8]) -> Result<V> {
                 stack.push(V::Int(v));
             }
             b'G' => {
-                take(&mut i, 8)?;
-                stack.push(V::Float);
+                let b: [u8; 8] = take(&mut i, 8)?.try_into().unwrap();
+                stack.push(V::Float(f64::from_be_bytes(b)));
             }
             b'X' | 0x8d | 0x8c | b'T' | b'U' | b'B' | b'C' | 0x8e => {
                 let n = match op {
@@ -334,6 +337,7 @@ fn unpickle(p: &[u8]) -> Result<V> {
                     },
                     V::Global(g) if g.ends_with("_rebuild_parameter") => args.into_iter().next().unwrap_or(V::Opaque),
                     V::Global(g) if g.ends_with("OrderedDict") || g == "builtins.dict" => V::Dict(Vec::new()),
+                    V::Global(g) => V::Call(g.clone(), args),
                     _ => V::Opaque,
                 };
                 stack.push(v);
@@ -354,6 +358,173 @@ pub fn read_tensors(bytes: &[u8]) -> Result<Vec<(String, TorchTensor)>> {
 /// the whole dense block.
 pub fn read_tensors_dense(bytes: &[u8]) -> Result<Vec<(String, TorchTensor)>> {
     read_impl(bytes, true)
+}
+
+/// Where a pickled tensor's elements are in the archive (see [`read_tensors_dense`] for
+/// `permuted`).
+#[allow(clippy::too_many_arguments)]
+fn locate(
+    name: &str,
+    key: &str,
+    dtype: &'static str,
+    offset: usize,
+    shape: &[usize],
+    stride: &[usize],
+    prefix: &str,
+    entries: &HashMap<String, (usize, usize)>,
+    permuted: bool,
+) -> Result<TorchTensor> {
+    let es = dtype_size(dtype);
+    let mut expect = 1usize;
+    let row_major = shape.iter().zip(stride).rev().all(|(d, s)| {
+        let ok = *d <= 1 || *s == expect;
+        expect *= d;
+        ok
+    });
+    // A dense permutation: sorted by stride, each is the product of the smaller dims.
+    let dense = || {
+        let mut ds: Vec<(usize, usize)> = stride.iter().copied().zip(shape.iter().copied()).filter(|p| p.1 > 1).collect();
+        ds.sort_unstable();
+        let mut e = 1usize;
+        ds.iter().all(|&(s, d)| {
+            let ok = s == e;
+            e *= d;
+            ok
+        })
+    };
+    if !(row_major || (permuted && dense())) {
+        bail!("tensor {name} is not contiguous (stride {stride:?} for shape {shape:?})");
+    }
+    let (start, len) = *entries
+        .get(&format!("{prefix}data/{key}"))
+        .with_context(|| format!("tensor {name}: storage {key} missing"))?;
+    let a = start + offset * es;
+    let b = a + shape.iter().product::<usize>() * es;
+    if b > start + len {
+        bail!("tensor {name} overruns its storage");
+    }
+    Ok(TorchTensor {
+        dtype,
+        shape: shape.to_vec(),
+        stride: stride.to_vec(),
+        start: a,
+        end: b,
+    })
+}
+
+/// A value of a checkpoint's pickle, for the checkpoints that carry more than a state dict (a
+/// model's class name and constructor arguments beside its tensors). Callables are never run:
+/// a call is its name and arguments ([`PyValue::Call`]), a class its name ([`PyValue::Global`]).
+#[derive(Debug, Clone)]
+pub enum PyValue {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    List(Vec<PyValue>),
+    Tuple(Vec<PyValue>),
+    /// In the pickle's order.
+    Dict(Vec<(PyValue, PyValue)>),
+    /// `module.name` of a class or function.
+    Global(String),
+    /// `module.name(args)` that was not evaluated (e.g. `fractions.Fraction('39/5')`).
+    Call(String, Vec<PyValue>),
+    Tensor(TorchTensor),
+    /// Anything else (persistent ids other than storages, objects built from a state).
+    Opaque,
+}
+
+impl PyValue {
+    /// The value of string key `key` of a dict.
+    pub fn get(&self, key: &str) -> Option<&PyValue> {
+        match self {
+            PyValue::Dict(d) => d.iter().find(|(k, _)| matches!(k, PyValue::Str(s) if s == key)).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            PyValue::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    /// An int, or a bool as 0 / 1 (as Python's `int(...)`).
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            PyValue::Int(i) => Some(*i),
+            PyValue::Bool(b) => Some(*b as i64),
+            _ => None,
+        }
+    }
+    /// A float, int or bool.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            PyValue::Float(f) => Some(*f),
+            _ => self.as_i64().map(|i| i as f64),
+        }
+    }
+    /// Python truthiness of the plain values (None, bools, numbers, strings, containers).
+    pub fn truthy(&self) -> bool {
+        match self {
+            PyValue::None => false,
+            PyValue::Bool(b) => *b,
+            PyValue::Int(i) => *i != 0,
+            PyValue::Float(f) => *f != 0.0,
+            PyValue::Str(s) => !s.is_empty(),
+            PyValue::List(l) | PyValue::Tuple(l) => !l.is_empty(),
+            PyValue::Dict(d) => !d.is_empty(),
+            _ => true,
+        }
+    }
+    /// The items of a list or tuple.
+    pub fn items(&self) -> Option<&[PyValue]> {
+        match self {
+            PyValue::List(l) | PyValue::Tuple(l) => Some(l),
+            _ => None,
+        }
+    }
+}
+
+/// The whole object of a `torch.save` archive, its tensors located in `bytes` (contiguous ones
+/// only). Nothing of it is executed.
+pub fn read_object(bytes: &[u8]) -> Result<PyValue> {
+    let entries = zip_entries(bytes)?;
+    let pkl = entries
+        .keys()
+        .find(|k| k.ends_with("/data.pkl") || *k == "data.pkl")
+        .context("torch checkpoint: no data.pkl")?
+        .clone();
+    let prefix = pkl.strip_suffix("data.pkl").unwrap();
+    let (po, pn) = entries[&pkl];
+    fn conv(v: V, prefix: &str, entries: &HashMap<String, (usize, usize)>) -> Result<PyValue> {
+        let all = |l: Vec<V>| l.into_iter().map(|v| conv(v, prefix, entries)).collect::<Result<Vec<_>>>();
+        Ok(match v {
+            V::None => PyValue::None,
+            V::Bool(b) => PyValue::Bool(b),
+            V::Int(i) => PyValue::Int(i),
+            V::Float(f) => PyValue::Float(f),
+            V::Str(s) => PyValue::Str(s),
+            V::Tuple(l) => PyValue::Tuple(all(l)?),
+            V::List(l) => PyValue::List(all(l)?),
+            V::Dict(d) => PyValue::Dict(
+                d.into_iter()
+                    .map(|(k, v)| Ok((conv(k, prefix, entries)?, conv(v, prefix, entries)?)))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            V::Global(g) => PyValue::Global(g),
+            V::Call(g, a) => PyValue::Call(g, all(a)?),
+            V::Tensor {
+                key,
+                dtype,
+                offset,
+                shape,
+                stride,
+            } => PyValue::Tensor(locate("tensor", &key, dtype, offset, &shape, &stride, prefix, entries, false)?),
+            V::Storage(..) | V::Mark | V::Opaque => PyValue::Opaque,
+        })
+    }
+    conv(unpickle(&bytes[po..po + pn])?, prefix, &entries)
 }
 
 fn read_impl(bytes: &[u8], permuted: bool) -> Result<Vec<(String, TorchTensor)>> {
@@ -390,47 +561,10 @@ fn read_impl(bytes: &[u8], permuted: bool) -> Result<Vec<(String, TorchTensor)>>
                 offset,
                 shape,
                 stride,
-            } => {
-                let es = dtype_size(dtype);
-                let mut expect = 1usize;
-                let row_major = shape.iter().zip(stride).rev().all(|(d, s)| {
-                    let ok = *d <= 1 || *s == expect;
-                    expect *= d;
-                    ok
-                });
-                // A dense permutation: sorted by stride, each is the product of the smaller dims.
-                let dense = || {
-                    let mut ds: Vec<(usize, usize)> = stride.iter().copied().zip(shape.iter().copied()).filter(|p| p.1 > 1).collect();
-                    ds.sort_unstable();
-                    let mut e = 1usize;
-                    ds.iter().all(|&(s, d)| {
-                        let ok = s == e;
-                        e *= d;
-                        ok
-                    })
-                };
-                if !(row_major || (permuted && dense())) {
-                    bail!("tensor {name} is not contiguous (stride {stride:?} for shape {shape:?})");
-                }
-                let (start, len) = *entries
-                    .get(&format!("{prefix}data/{key}"))
-                    .with_context(|| format!("tensor {name}: storage {key} missing"))?;
-                let a = start + offset * es;
-                let b = a + shape.iter().product::<usize>() * es;
-                if b > start + len {
-                    bail!("tensor {name} overruns its storage");
-                }
-                out.push((
-                    name.to_string(),
-                    TorchTensor {
-                        dtype,
-                        shape: shape.clone(),
-                        stride: stride.clone(),
-                        start: a,
-                        end: b,
-                    },
-                ));
-            }
+            } => out.push((
+                name.to_string(),
+                locate(name, key, dtype, *offset, shape, stride, prefix, entries, permuted)?,
+            )),
             _ => {}
         }
         Ok(())
