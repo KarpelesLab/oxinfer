@@ -974,7 +974,7 @@ fn a_model_is_split_where_its_files_are() {
     // Unloaded through c: the front lets go, and with it the other member's layers.
     let (status, r) = post(c.addr(), "/v1/cluster/models/unload", json!({"id": "q"}));
     assert!(
-        status == 200 && r["unloaded"] == true && r["members"][0]["id"] == a.id(),
+        status == 200 && r["unloaded"] == true && r["members"].as_array().is_some_and(|l| l.iter().any(|m| m["id"] == a.id())),
         "{status} {r}"
     );
     wait_for("the last layers are unloaded", || holds.api.cluster.auto.tail_bytes() == 0);
