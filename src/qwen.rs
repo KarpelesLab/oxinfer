@@ -3543,6 +3543,49 @@ impl crate::intervene::Host for QwenModel<'_> {
     fn down_column(&self, layer: usize, target: Target, n: usize) -> Vec<f32> {
         self.layers[layer].ffn.down_column(target, n, self.cfg.hidden_size)
     }
+    fn component_hooks(&self) -> std::result::Result<(), String> {
+        if (0..self.layers.len()).any(|l| self.cfg.postnorm_scales(l).is_some()) {
+            return Err("its blocks rescale the residual stream instead of adding to it".into());
+        }
+        if self.exp.is_some() {
+            return Err("this checkpoint runs through its own layer code".into());
+        }
+        Ok(())
+    }
+    fn out_proj(&self, layer: usize, component: crate::intervene::Component) -> Option<crate::intervene::OutProj<'_>> {
+        use crate::intervene::{Component, OutProj};
+        let cfg = &self.cfg;
+        let l = self.layers.get(layer)?;
+        match component {
+            Component::Attn => match &l.mixer {
+                Mixer::Attn(a) => Some(OutProj {
+                    module: format!("layers.{layer}.self_attn.o_proj"),
+                    lin: &a.o,
+                    n_in: cfg.num_attention_heads * cfg.head_dim,
+                    cols: None,
+                }),
+                Mixer::Gdn(g) => {
+                    let (nk, nv, hdv) = (cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_value_head_dim);
+                    Some(OutProj {
+                        module: format!("layers.{layer}.linear_attn.out_proj"),
+                        lin: &g.out,
+                        n_in: nv * hdv,
+                        cols: cfg.v_heads_tiled.then(|| crate::lora::tiled_v_rows(0, nk, nv, hdv)),
+                    })
+                }
+                Mixer::Lightning(_) | Mixer::Conv(_) => None,
+            },
+            Component::Mlp => match &l.ffn {
+                Ffn::Dense(m) => Some(OutProj {
+                    module: format!("layers.{layer}.mlp.down_proj"),
+                    lin: &m.down,
+                    n_in: m.inter,
+                    cols: None,
+                }),
+                Ffn::Moe(_) => None,
+            },
+        }
+    }
 }
 
 impl Moe<'_> {

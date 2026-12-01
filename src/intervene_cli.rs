@@ -237,16 +237,17 @@ pub fn install<M: TextLm + Host>(
     let c = intervene::Compiled::new(&spec, model, &ctx)?;
     let gpu = c.gpu_data().is_some();
     eprintln!(
-        "[interventions: {} neuron edits, {} steering, {} ablations, {} SAE steering, {} SAE inspection; {}]",
+        "[interventions: {} neuron edits, {} steering, {} ablations, {} heretic entries, {} SAE steering, {} SAE inspection; {}]",
         spec.neurons.len(),
         spec.steer.len(),
         spec.ablate.len(),
+        spec.heretic.len(),
         spec.sae.len(),
         spec.sae_inspect.len(),
         if gpu {
             "GPU decode keeps running on the GPU"
         } else {
-            "decode steps run on the CPU (TopK SAE features / inspection)"
+            "decode steps run on the CPU (TopK SAE features, inspection or heretic entries)"
         }
     );
     let sink = c.inspects().then(|| Arc::new(Mutex::new(Vec::new())));

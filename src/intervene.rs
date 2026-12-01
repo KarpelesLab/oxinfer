@@ -174,6 +174,170 @@ pub struct Ablate {
     pub positions: Positions,
 }
 
+/// A component of a layer whose output a [`Heretic`] entry edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Component {
+    /// The attention (or Gated DeltaNet) block: Heretic's `attn.o_proj`.
+    Attn,
+    /// The MLP: Heretic's `mlp.down_proj`.
+    Mlp,
+}
+
+impl Component {
+    /// The component a key of [`Heretic::weight_distributions`] names: Heretic's `attn.o_proj`
+    /// and `mlp.down_proj`, or `attn` and `mlp`.
+    pub fn parse(key: &str) -> Result<Self> {
+        match key {
+            "attn.o_proj" | "attn" => Ok(Component::Attn),
+            "mlp.down_proj" | "mlp" => Ok(Component::Mlp),
+            k => bail!("component {k:?}: expected attn.o_proj or mlp.down_proj"),
+        }
+    }
+
+    /// Heretic's name of the component.
+    pub fn key(self) -> &'static str {
+        match self {
+            Component::Attn => "attn.o_proj",
+            Component::Mlp => "mlp.down_proj",
+        }
+    }
+}
+
+/// Heretic's ablation weight kernel over the layers of one component: `max_weight` at
+/// `max_weight_position` (a layer index, possibly fractional), falling linearly to `min_weight`
+/// at `min_weight_distance` layers from it, and nothing farther away.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeightKernel {
+    pub max_weight: f32,
+    pub max_weight_position: f32,
+    pub min_weight: f32,
+    pub min_weight_distance: f32,
+}
+
+impl WeightKernel {
+    /// The ablation weight of `layer` (0: the layer is left alone).
+    pub fn weight(&self, layer: usize) -> f32 {
+        let distance = (layer as f32 - self.max_weight_position).abs();
+        if distance > self.min_weight_distance {
+            return 0.0;
+        }
+        // A zero distance only passes the test above at the peak itself.
+        if self.min_weight_distance <= 0.0 {
+            return self.max_weight;
+        }
+        self.max_weight + distance / self.min_weight_distance * (self.min_weight - self.max_weight)
+    }
+}
+
+/// Directional ablation of the outputs of the attention and MLP blocks with a weight per layer
+/// and per component: the parameterisation of Heretic (Philipp Emanuel Weidmann,
+/// <https://github.com/p-e-w/heretic>). Where a block adds `y` to the residual stream, it adds
+/// `y - w (y . r) r` instead, which is what orthogonalising the block's output projection against
+/// `r` with weight `w` does (`W' = W - w r r^T W`); see docs/heretic.md for where the two differ.
+/// The field names and meanings are those of an upstream trial's `parameters`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Heretic {
+    /// A vector file with one direction per layer (see [`load_vectors`]): `layers.N` is the
+    /// direction measured at the output of layer N. Each is scaled to unit norm.
+    pub file: Option<String>,
+    /// The same inline: `directions[N]` for the output of layer N.
+    pub directions: Option<Vec<Vec<f32>>>,
+    /// One direction for all layers: the directions of layers `floor(i)` and `floor(i) + 1`
+    /// interpolated at the fraction of `i`, then normalized. None (`null`, or absent): each
+    /// layer is ablated with its own direction ("per layer").
+    pub direction_index: Option<f32>,
+    /// The kernel of each component, by Heretic's component name (`attn.o_proj`,
+    /// `mlp.down_proj`); a component without one is left alone.
+    pub weight_distributions: BTreeMap<String, WeightKernel>,
+    pub positions: Positions,
+}
+
+/// One edit a [`Heretic`] entry comes to: the output of `component` in `layer` loses `weight`
+/// times its part along `direction` (unit norm).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentEdit {
+    pub layer: usize,
+    pub component: Component,
+    pub weight: f32,
+    pub direction: Arc<Vec<f32>>,
+}
+
+/// The direction Heretic's `direction_index` selects from per-layer unit directions
+/// (`layer -> direction at that layer's output`): the interpolation of the directions of layers
+/// `floor(index)` and `floor(index) + 1`, normalized.
+pub fn heretic_direction(dirs: &BTreeMap<usize, Vec<f32>>, index: f32) -> Result<Vec<f32>> {
+    if !(index.is_finite() && index >= 0.0) {
+        bail!("direction_index {index}: expected a layer index of 0 or more");
+    }
+    let (lo, frac) = (index.floor() as usize, index.fract());
+    let get = |l: usize| {
+        dirs.get(&l)
+            .with_context(|| format!("direction_index {index}: no direction for layer {l}"))
+    };
+    let a = get(lo)?;
+    if frac == 0.0 {
+        return unit(a);
+    }
+    let b = get(lo + 1)?;
+    let v: Vec<f32> = a.iter().zip(b).map(|(a, b)| a + frac * (b - a)).collect();
+    unit(&v)
+}
+
+impl Heretic {
+    /// The edits of this entry for a model of `n_layers`, given the per-layer directions
+    /// (`layer -> direction`, any norm): one per layer and component whose weight is not 0.
+    pub fn edits(&self, n_layers: usize, dirs: &BTreeMap<usize, Vec<f32>>) -> Result<Vec<ComponentEdit>> {
+        let mut units: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        for (&l, v) in dirs {
+            units.insert(l, unit(v).with_context(|| format!("the direction of layer {l}"))?);
+        }
+        let global = match self.direction_index {
+            Some(i) => Some(Arc::new(heretic_direction(&units, i)?)),
+            None => None,
+        };
+        let mut per_layer: BTreeMap<usize, Arc<Vec<f32>>> = BTreeMap::new();
+        let mut out = Vec::new();
+        for layer in 0..n_layers {
+            for (key, kernel) in &self.weight_distributions {
+                let component = Component::parse(key)?;
+                let weight = kernel.weight(layer);
+                if weight == 0.0 {
+                    continue;
+                }
+                if !weight.is_finite() {
+                    bail!("{key}: the weight of layer {layer} is not finite");
+                }
+                let direction = match &global {
+                    Some(g) => g.clone(),
+                    None => match per_layer.get(&layer) {
+                        Some(d) => d.clone(),
+                        None => {
+                            let d = Arc::new(
+                                units
+                                    .get(&layer)
+                                    .with_context(|| format!("no direction for layer {layer}"))?
+                                    .clone(),
+                            );
+                            per_layer.insert(layer, d.clone());
+                            d
+                        }
+                    },
+                };
+                out.push(ComponentEdit {
+                    layer,
+                    component,
+                    weight,
+                    direction,
+                });
+            }
+        }
+        out.sort_by_key(|e| (e.layer, e.component));
+        Ok(out)
+    }
+}
+
 /// What a feature edit does with SAE feature `f` (activation `a`, decoder row `d`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -228,11 +392,18 @@ pub struct Spec {
     pub ablate: Vec<Ablate>,
     pub sae: Vec<SaeSteer>,
     pub sae_inspect: Vec<SaeInspect>,
+    /// Heretic's weighted ablation of the attention and MLP outputs.
+    pub heretic: Vec<Heretic>,
 }
 
 impl Spec {
     pub fn is_empty(&self) -> bool {
-        self.neurons.is_empty() && self.steer.is_empty() && self.ablate.is_empty() && self.sae.is_empty() && self.sae_inspect.is_empty()
+        self.neurons.is_empty()
+            && self.steer.is_empty()
+            && self.ablate.is_empty()
+            && self.sae.is_empty()
+            && self.sae_inspect.is_empty()
+            && self.heretic.is_empty()
     }
 
     /// Parses JSON (an object with the fields of [`Spec`]).
@@ -488,6 +659,29 @@ pub trait Host {
     fn mlp_inter(&self, layer: usize, target: Target) -> Option<usize>;
     /// Column `n` of that MLP's down projection (`[hidden]`).
     fn down_column(&self, layer: usize, target: Target, n: usize) -> Vec<f32>;
+    /// Whether [`Heretic`] entries can run as hooks: the residual points of a pass are visited
+    /// in order (`0, 1, 2, ...`) and each block adds its output to a single residual stream
+    /// between two of them. The error says why not.
+    fn component_hooks(&self) -> std::result::Result<(), String> {
+        Err("this model family does not take heretic entries".into())
+    }
+    /// The output projection of `component` in `layer` (`[hidden, n_in]`), for writing a
+    /// [`Heretic`] entry as a LoRA adapter; None when the layer has no single such projection
+    /// (mixtures of experts) or the family is not covered.
+    fn out_proj(&self, _layer: usize, _component: Component) -> Option<OutProj<'_>> {
+        None
+    }
+}
+
+/// A block's output projection ([`Host::out_proj`]).
+pub struct OutProj<'a> {
+    /// The module path from `layers.` on, as a PEFT adapter names it
+    /// (`layers.3.self_attn.o_proj`).
+    pub module: String,
+    pub lin: &'a crate::model::Lin<'a>,
+    pub n_in: usize,
+    /// The checkpoint's column each stored column holds, when the model reorders them.
+    pub cols: Option<Vec<usize>>,
 }
 
 /// How to measure the residual for [`Unit::ResidMedian`]: per layer, the median over positions
@@ -623,6 +817,14 @@ pub struct TokenFeatures {
     pub top: Vec<(usize, f32)>,
 }
 
+/// A weighted ablation of what a block added to the residual stream ([`Heretic`]).
+#[derive(Clone, Debug)]
+pub(crate) struct CompItem {
+    pub r: Arc<Vec<f32>>,
+    pub w: f32,
+    pub positions: Positions,
+}
+
 static IDS: AtomicU64 = AtomicU64::new(1);
 
 /// A [`Spec`] compiled against a model.
@@ -632,6 +834,9 @@ pub struct Compiled {
     pub(crate) points: Vec<Option<PointOps>>,
     pub(crate) neurons: Vec<Vec<NeuronRule>>,
     pub(crate) inspect: Vec<InspectOp>,
+    /// Per residual point, the [`Heretic`] edits of the block that wrote to the stream since
+    /// the previous point.
+    pub(crate) comps: Vec<Vec<CompItem>>,
     id: u64,
     gpu: OnceLock<Option<GpuData>>,
 }
@@ -866,6 +1071,39 @@ impl Compiled {
             }
         }
 
+        // Heretic's weighted ablation of the block outputs.
+        let mut comps: Vec<Vec<CompItem>> = vec![Vec::new(); 2 * nl + 1];
+        for e in &spec.heretic {
+            if let Err(why) = host.component_hooks() {
+                bail!("heretic entries cannot run as hooks here: {why} (docs/heretic.md)");
+            }
+            let dirs: BTreeMap<usize, Vec<f32>> = match (&e.directions, &e.file) {
+                (Some(d), None) => d.iter().cloned().enumerate().collect(),
+                (None, Some(f)) => {
+                    let vs = vectors(f)?;
+                    if vs.by_layer.is_empty() {
+                        bail!("{f}: a heretic entry needs a direction per layer (layers.N)");
+                    }
+                    vs.by_layer
+                }
+                _ => bail!("a heretic entry needs exactly one of directions or file"),
+            };
+            if let Some((l, v)) = dirs.iter().find(|(_, v)| v.len() != h) {
+                bail!("the direction of layer {l} has {} values, hidden size is {h}", v.len());
+            }
+            for ed in e.edits(nl, &dirs)? {
+                let point = match ed.component {
+                    Component::Attn => point_index(ed.layer, Point::Mid),
+                    Component::Mlp => point_index(ed.layer, Point::Post),
+                };
+                comps[point].push(CompItem {
+                    r: ed.direction,
+                    w: ed.weight,
+                    positions: e.positions,
+                });
+            }
+        }
+
         // SAEs.
         let get_sae = |f: &str| -> Result<Arc<Sae>> {
             // A SAELens directory, or a file (local or in a repo).
@@ -976,6 +1214,7 @@ impl Compiled {
             points,
             neurons,
             inspect,
+            comps,
             id: IDS.fetch_add(1, Ordering::Relaxed),
             gpu: OnceLock::new(),
         })
@@ -1025,6 +1264,17 @@ pub struct State {
     pub features: Option<Arc<Mutex<Vec<TokenFeatures>>>>,
 }
 
+/// The residual's components along the directions of the next point's [`CompItem`]s, as a point
+/// left them: (compiled set, point, first position, `[rows, items]`).
+type SeenDots = (u64, usize, usize, Vec<f32>);
+
+thread_local! {
+    /// What the last residual point kept for the next one. A forward pass visits its points one
+    /// after the other on the thread that runs it, so the record of one point is read by the
+    /// next point of the same pass or not at all.
+    static SEEN: std::cell::RefCell<Option<SeenDots>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Default for State {
     fn default() -> Self {
         State {
@@ -1060,16 +1310,72 @@ impl State {
 
     /// Applies the hooks of residual point `p` to `x` (`t` rows of `h`, positions `start..`).
     pub fn point(&self, p: usize, x: &mut [f32], h: usize, start: usize) {
-        if let Some(iv) = &self.iv
-            && let Some(Some(ops)) = iv.points.get(p)
-        {
-            // Added vectors first, then the edits read the result: a direction ablated at the
-            // same point also removes its component of what was added (as a hook on the next
-            // layer's input would), and a clamped feature ends at its value.
-            self.add_vectors(ops, x, h, start, 1);
-            self.edit_items(ops, x, h, start, 1, Part::All);
+        if let Some(iv) = &self.iv {
+            // The block's own output first (as if its weights had been edited), then what is
+            // hooked on the residual it wrote to.
+            self.edit_components(iv, p, x, h, start);
+            if let Some(Some(ops)) = iv.points.get(p) {
+                // Added vectors first, then the edits read the result: a direction ablated at the
+                // same point also removes its component of what was added (as a hook on the next
+                // layer's input would), and a clamped feature ends at its value.
+                self.add_vectors(ops, x, h, start, 1);
+                self.edit_items(ops, x, h, start, 1, Part::All);
+            }
+            self.note_components(iv, p, x, h, start);
         }
         self.observe(p, x, h, start);
+    }
+
+    /// The [`Heretic`] edits of point `p`: the block that ran since point `p - 1` added
+    /// `y = x - x_prev` to the stream; `w (y . r) r` is taken out of it. `x_prev . r` was kept by
+    /// [`State::note_components`] at the previous point.
+    fn edit_components(&self, iv: &Compiled, p: usize, x: &mut [f32], h: usize, start: usize) {
+        let Some(items) = iv.comps.get(p).filter(|c| !c.is_empty()) else {
+            return;
+        };
+        let rows = x.len() / h;
+        let seen = SEEN.with(|s| s.borrow_mut().take());
+        let n = items.len();
+        let before = match seen {
+            Some((id, q, s, before)) if id == iv.id && q + 1 == p && s == start && before.len() == rows * n => before,
+            _ => {
+                debug_assert!(false, "residual point {p} without the one before it");
+                return;
+            }
+        };
+        for_chunks(x, h, rows > 1, |i, row| {
+            // Every item reads the block's output before any of them changes it.
+            let coefs: Vec<f32> = items
+                .iter()
+                .enumerate()
+                .map(|(k, it)| {
+                    if self.on(it.positions, start + i) {
+                        it.w * (dot(&it.r, row) - before[i * n + k])
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            for (it, c) in items.iter().zip(coefs) {
+                if c != 0.0 {
+                    for (v, d) in row.iter_mut().zip(it.r.iter()) {
+                        *v -= c * d;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Keeps `x . r` for the [`Heretic`] edits of point `p + 1` (`x` as point `p` leaves it).
+    fn note_components(&self, iv: &Compiled, p: usize, x: &[f32], h: usize, start: usize) {
+        let Some(items) = iv.comps.get(p + 1).filter(|c| !c.is_empty()) else {
+            return;
+        };
+        let mut dots = Vec::with_capacity(x.len() / h * items.len());
+        for row in x.chunks(h) {
+            dots.extend(items.iter().map(|it| dot(&it.r, row)));
+        }
+        SEEN.with(|s| *s.borrow_mut() = Some((iv.id, p, start, dots)));
     }
 
     /// [`State::point`] for a residual stream made of `n` copies per token (`x`: `t` rows of
@@ -1457,6 +1763,25 @@ pub fn capture_layers<M: TextLm + ?Sized>(
     Ok(out)
 }
 
+/// The next-token logits after each prompt (token ids), each run through a fresh session with
+/// the compiled interventions `iv` (None: the model as loaded).
+pub fn last_logits<M: TextLm + ?Sized>(model: &M, prompts: &[Vec<u32>], chunk: usize, iv: Option<&Arc<Compiled>>) -> Result<Vec<Vec<f32>>> {
+    let h = model.hidden_size();
+    let mut out = Vec::with_capacity(prompts.len());
+    for ids in prompts {
+        if ids.is_empty() {
+            bail!("empty prompt");
+        }
+        let mut sess = model.new_session();
+        if let Some(c) = iv {
+            model.iv_state(&mut sess).context("this model does not support interventions")?.iv = Some(c.clone());
+        }
+        let hs = crate::generate::prefill(model, &mut sess, ids, chunk, &[]);
+        out.push(model.logits(&hs[hs.len() - h..], 1));
+    }
+    Ok(out)
+}
+
 /// The mean over prompts of per-layer vectors.
 pub fn mean_layers(sets: &[BTreeMap<usize, Vec<f32>>]) -> BTreeMap<usize, Vec<f32>> {
     let mut acc: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
@@ -1598,7 +1923,7 @@ impl Compiled {
     pub fn gpu_data(&self) -> Option<&GpuData> {
         self.gpu
             .get_or_init(|| {
-                if !self.inspect.is_empty() {
+                if !self.inspect.is_empty() || self.comps.iter().any(|c| !c.is_empty()) {
                     return None;
                 }
                 let h = self.hidden;

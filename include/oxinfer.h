@@ -411,7 +411,12 @@ char *oxi_decide_info_json(OxiEngine *engine);
  *    "sae":     [{"sae": "Qwen/SAE-Res-Qwen3.5-2B-Base-W32K-L0_50/layer12.sae.pt", "layer": L,
  *                 "features": [{"id": F, "op": "clamp"|"scale"|"add"|"zero", "value": V}],
  *                 "positions": ...}],
- *    "sae_inspect": [{"sae": ..., "layer": L, "top_k": K}]}
+ *    "sae_inspect": [{"sae": ..., "layer": L, "top_k": K}],
+ *    "heretic": [{"file": "directions.safetensors" | "directions": [[...], ...],
+ *                 "direction_index": F | null,          one interpolated direction, or per layer
+ *                 "weight_distributions": {"attn.o_proj": {"max_weight": F, "max_weight_position": F,
+ *                   "min_weight": F, "min_weight_distance": F}, "mlp.down_proj": {...}},
+ *                 "positions": ...}]}                    Heretic's weighted ablation (docs/heretic.md)
  * Vector files: safetensors with `layers.N` (the output of layer N), llama.cpp / repeng GGUF
  * control vectors (`direction.N`, same meaning) or torch .pt. Returns 0 or -1. */
 int oxi_engine_set_interventions(OxiEngine *engine, const char *spec_json);

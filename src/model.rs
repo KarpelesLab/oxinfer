@@ -2895,6 +2895,13 @@ impl crate::intervene::Host for Model<'_> {
         linear(down, h, inter, &one, 1, &mut y);
         y
     }
+    fn component_hooks(&self) -> std::result::Result<(), String> {
+        Err(
+            "Gemma layers write more than a block's output to the stream between two hook points (per-layer inputs, \
+             layer scalars)"
+                .into(),
+        )
+    }
 }
 
 impl<'a> Layer<'a> {

@@ -3662,6 +3662,54 @@ impl Engine {
         }
     }
 
+    /// The next-token logits after each text (fed as is, each in a fresh context), under the
+    /// interventions and adapters in effect.
+    pub fn next_logits(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let mut ids = Vec::with_capacity(texts.len());
+        for p in texts {
+            ids.push(
+                self.tok
+                    .encode(p.as_str(), false)
+                    .map_err(|e| anyhow!("encode: {e}"))?
+                    .get_ids()
+                    .to_vec(),
+            );
+        }
+        if self.iv.spec.is_some() && self.iv.compiled.is_none() {
+            bail!("the interventions wait for a calibration pass");
+        }
+        let iv = self.iv.compiled.clone();
+        let _run = run_lock();
+        let chunk = self.prefill_chunk;
+        match &self.lm {
+            Lm::Gemma { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::Qwen { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::QwenMtp { dec } => crate::intervene::last_logits(dec.model(), &ids, chunk, iv.as_ref()),
+            Lm::Mistral4 { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::Mistral4Dspark { dec } => crate::intervene::last_logits(dec.model(), &ids, chunk, iv.as_ref()),
+            Lm::QwenDspark { dec } => crate::intervene::last_logits(dec.model(), &ids, chunk, iv.as_ref()),
+            Lm::GemmaDspark { dec } => crate::intervene::last_logits(dec.model(), &ids, chunk, iv.as_ref()),
+            Lm::DeepSeek4 { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::Glm5 { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::Longcat { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::Kimi { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::Nemotron { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::Inkling2 { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::UnlimitedOcr { .. } => bail!("reading logits is not supported for Unlimited-OCR"),
+            Lm::Ripple { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::Raon { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::DeepSeek4Dspark { dec } => crate::intervene::last_logits(dec.model(), &ids, chunk, iv.as_ref()),
+            Lm::Inkling2Dspark { dec } => crate::intervene::last_logits(dec.model(), &ids, chunk, iv.as_ref()),
+            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+            Lm::CoreMl(_) => bail!("reading logits is not supported for Core ML models"),
+        }
+    }
+
+    /// The model as interventions see it ([`crate::intervene::Host`]).
+    pub fn intervention_host(&self) -> Result<&dyn crate::intervene::Host> {
+        self.iv_host()
+    }
+
     /// A difference-of-means direction per layer: mean of the `positive` prompts' pooled layer
     /// outputs minus the `negative` ones' (see [`Engine::capture`]); save it with
     /// [`crate::intervene::save_vectors`] and use it in `steer` or `ablate`.
@@ -3711,7 +3759,11 @@ impl Engine {
             calibration: self.iv.calibration.as_ref(),
             saes: Some(&self.iv.saes),
         };
-        let host: &dyn crate::intervene::Host = match &self.lm {
+        crate::intervene::Compiled::new(spec, self.iv_host()?, &ctx)
+    }
+
+    fn iv_host(&self) -> Result<&dyn crate::intervene::Host> {
+        Ok(match &self.lm {
             Lm::Gemma { model, .. } => *model,
             Lm::Qwen { model, .. } => *model,
             Lm::QwenMtp { dec } => dec.model(),
@@ -3732,8 +3784,7 @@ impl Engine {
             Lm::Inkling2Dspark { dec } => dec.model(),
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
             Lm::CoreMl(_) => bail!("interventions are not supported for Core ML models"),
-        };
-        crate::intervene::Compiled::new(spec, host, &ctx)
+        })
     }
 
     /// Puts the compiled interventions (and the feature sink) into the session.
