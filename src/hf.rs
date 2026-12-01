@@ -587,8 +587,18 @@ fn token() -> Option<String> {
 /// The body of a plain GET of `url` (no HuggingFace token), for image URLs in decision requests
 /// and release archives: any size, so without a deadline for the whole of it, but with the
 /// client's bounds on the lookup, each connection attempt and each silence of the server.
+///
+/// The connection is closed with the response (HTTP/1.1, `Connection: close`). The client
+/// library otherwise keeps it for the next request to that host, with no limit of time: a
+/// server that asks GitHub for the latest release once an hour, or fetches the images its
+/// requests name, would hold a socket to each host for as long as it runs, long after the other
+/// end closed it.
 pub fn http_get(url: &str) -> Result<Vec<u8>> {
-    let resp = net::request(&net::cfg(), url, false)?.send().map_err(|e| anyhow!("{url}: {e}"))?;
+    let resp = net::request(&net::cfg(), url, false)?
+        .http11_only()
+        .header("Connection", "close")
+        .send()
+        .map_err(|e| anyhow!("{url}: {e}"))?;
     if resp.status != 200 {
         bail!("{url}: HTTP {}", resp.status);
     }
