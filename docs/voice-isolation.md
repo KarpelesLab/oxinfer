@@ -70,6 +70,15 @@ oxinfer serve --model vi=inworld/voice-isolator --model live=inworld/voice-isola
 curl -s localhost:8080/v1/audio/isolations -F model=vi -F file=@talk.wav -o voice.wav
 ```
 
+A download of `inworld/voice-isolator` through the server (the GUI's *Set up…*, `POST
+/api/web/downloads`, a cluster member's) takes both checkpoints, 489 MB, so that either mode
+loads from it afterwards without the hub; a load that finds its file missing (the command line,
+or a model listed without a download) fetches that file alone. Checked on 2026-12-01 against
+the hub: the download through `POST /api/web/downloads` into an empty cache (8 s), then `POST
+/v1/audio/isolations` on a 3 s clip with the repo id (200, 5.2 s with the load, 3.9 s once
+loaded, on a 64-thread x86 machine with an RTX 5080), with a user key, and with the same repository
+loaded as `mode=streaming`.
+
 ## Streaming
 
 The stream follows `streaming.Stream`: a frame is computed as soon as its 2048-sample analysis

@@ -58,6 +58,30 @@ cargo run --release --example demucs_check -- track $W clip.f32 ours.f32 device=
 ./venv/bin/python tools/ref_demucs.py --demucs ~/src/demucs track $W clip.f32 ours.f32
 ```
 
+## The catalog against the hub
+
+Every id of the catalog (`oxinfer --models`, the GUI's Models page) has to be something the
+server can download. An ignored test checks that against the repositories as they are today,
+from their listings alone (a few KB each; no weights are fetched):
+
+```sh
+cargo test --profile ci --lib hf::audit -- --ignored --nocapture
+# OXINFER_AUDIT_OUT=audit.md   also writes the table there, with the files each id resolves to
+# OXINFER_AUDIT_DIR=DIR        where the listings are kept (default: oxinfer-catalog-audit in the
+#                              system's temporary folder); delete it to ask the hub again
+```
+
+For each entry it asks the hub for the listing (the mirror first, then huggingface.co, as a
+download does; one request at a time; `HF_TOKEN` is used when set) and runs it through the
+resolution the server's downloads and `hf::plan` use. A row is `FAIL` when the resolution errs,
+names a file the listing lacks or takes no weight file, and the test fails; `gated` when the hub
+refuses without a token that accepted the license (not checkable); `size?` when the resolved
+files weigh less than 0.9 or more than 1.2 times the catalog's figure, which is to be looked at
+(a second repository the loader fetches from, a vision projector, a figure for another
+precision) and does not fail the test. Run it when the catalog changes; it is not part of CI,
+which does not reach the network. On 2026-12-01: 157 ids, none failing, one gated
+(`google/embeddinggemma-300m`), 22 `size?`.
+
 Videos are compared as directories of frames (`ffmpeg -i clip.mp4 frames/%05d.png`, then
 `--video frames --frames-fps 24` on both sides), so both read the same pixels.
 
