@@ -1753,6 +1753,60 @@ fn sd3_images_with_step_progress() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// FLUX.2 on the image routes (the tiny random release): text to image, and an edit whose
+/// uploaded image is the reference (the output takes its size).
+#[test]
+fn flux2_images_and_edits() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-flux2-tiny-srv-{}", std::process::id()));
+    oxinfer::flux2::tiny::write_tiny_release(&dir, true).unwrap();
+    let s = serve(&format!("model=flux2={},device=cpu", dir.display()));
+    let a = s.addr();
+    let (_, body) = request(a, "GET", "/v1/models/flux2", "");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["kind"], "image", "{body}");
+    // The distilled default: 4 steps.
+    let req = json!({"model": "flux2", "prompt": "a red fox", "size": "96x64", "seed": 1, "stream": true});
+    let (st, body) = request(a, "POST", "/v1/images/generations", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let ev = events(&body);
+    let steps = ev
+        .iter()
+        .filter(|(n, v)| n == "image_generation.progress" && v["stage"] == "generating")
+        .count();
+    assert_eq!(steps, 4, "{body}");
+    let done = ev.iter().find(|(n, _)| n == "image_generation.completed").unwrap();
+    assert_eq!(done.1["size"], "96x64");
+    let png = b64_decode(done.1["b64_json"].as_str().unwrap()).unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+    // The same seed without streaming: the same image.
+    let req = json!({"model": "flux2", "prompt": "a red fox", "size": "96x64", "seed": 1});
+    let (st, body) = request(a, "POST", "/v1/images/generations", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(b64_decode(v["data"][0]["b64_json"].as_str().unwrap()).unwrap(), png);
+    // An edit with the image as the reference.
+    let form = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux2\r\n--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nwinter\r\n--B\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n--B\r\nContent-Disposition: form-data; name=\"steps\"\r\n\r\n2\r\n--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n";
+    let mut raw = form.as_bytes().to_vec();
+    raw.extend_from_slice(&oxinfer::png::encode_rgb(80, 64, &vec![90u8; 80 * 64 * 3]));
+    raw.extend_from_slice(b"\r\n--B--\r\n");
+    let mut c = std::net::TcpStream::connect(a).unwrap();
+    write!(
+        c,
+        "POST /v1/images/edits HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        raw.len()
+    )
+    .unwrap();
+    c.write_all(&raw).unwrap();
+    let mut out = Vec::new();
+    c.read_to_end(&mut out).unwrap();
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("event: image_edit.progress") && text.contains("event: image_edit.completed") && text.contains("\"size\":\"80x64\""),
+        "{text}"
+    );
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Decodes a WAV body: (sample rate, samples).
 fn wav(bytes: &[u8]) -> (u32, usize) {
     assert_eq!(&bytes[..4], b"RIFF");

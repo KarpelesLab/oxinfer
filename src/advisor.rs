@@ -871,6 +871,8 @@ pub const CATALOG: &[Model] = &[
     Model::new("silveroxides/Chroma1-HD-GGUF:Q4_0", Kind::Image, 13.6, 15.1, &[TextToImage])
         .fixed(Format::GgufQ4, "GGUF Q4_0 transformer")
         .note("the transformer as GGUF (also Q4_K_M ... Q8_0); T5 / VAE of lodestones/Chroma1-HD"),
+    Model::new("black-forest-labs/FLUX.2-klein-4B", Kind::Image, 7.9, 16.0, &[TextToImage, ImageEdit])
+        .note("FLUX.2 [klein] with Qwen3-4B, step-distilled: 4 steps, no guidance; editing from one or more reference images"),
     Model::new("stepfun-ai/Step1X-Edit-v1p1-diffusers", Kind::Image, 20.7, 41.8, EDIT),
     Model::new("stepfun-ai/Step1X-Edit-v1p2", Kind::Image, 20.7, 41.8, &[ImageEdit, Thinking]),
     Model::new(

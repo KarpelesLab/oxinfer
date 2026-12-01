@@ -803,6 +803,30 @@ fn generate_images(
                 })?;
                 (img.width, img.height, img.rgb)
             }
+            ImageModel::Flux2(pipe) => {
+                // Every input image is a reference; the size is the request's, else the first
+                // reference's, else 1024x1024.
+                let mut p = pipe.params(&job.prompt);
+                if let Some(n) = &job.negative {
+                    p.negative = n.clone();
+                }
+                if let Some(s) = job.steps {
+                    p.steps = s;
+                }
+                if let Some(g) = job.guidance {
+                    p.guidance = g;
+                }
+                if let (Some(w), Some(h)) = (w, h) {
+                    (p.width, p.height) = (w, h);
+                }
+                p.seed = seed;
+                if let Some((_, v)) = job.extra.iter().find(|(k, _)| k == "noise") {
+                    p.set("noise", &setting(v))?;
+                }
+                p.references = job.images.clone();
+                let (img, _) = pipe.generate(&p, &mut step)?;
+                (img.width, img.height, img.rgb)
+            }
             ImageModel::Sd3(pipe) => {
                 let o = crate::sd3::Options {
                     steps: job.steps,

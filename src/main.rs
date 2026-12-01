@@ -35,6 +35,7 @@ mod depth_pro_cli;
 mod fhe_cli;
 #[cfg(feature = "media")]
 mod fish_cli;
+mod flux2_cli;
 mod flux_cli;
 #[cfg(feature = "media")]
 mod haru_cli;
@@ -267,6 +268,8 @@ struct Args {
     iv: intervene_cli::IvArgs,
     // FLUX.1 / Kontext.
     flux: flux_cli::FluxArgs,
+    // FLUX.2.
+    flux2: flux2_cli::Flux2Args,
     moss: moss_image_cli::MossArgs,
     // Nemotron-Labs-Image.
     nemo_image: nemotron_image_cli::NemoImageArgs,
@@ -754,6 +757,7 @@ fn usage() -> ! {
     );
     eprintln!("\n{}", intervene_cli::USAGE);
     eprintln!("\n{}", flux_cli::USAGE);
+    eprintln!("\n{}", flux2_cli::USAGE);
     eprintln!("{}", sd3_cli::USAGE);
     eprintln!("{}", bagel_cli::USAGE);
     #[cfg(feature = "server")]
@@ -926,6 +930,7 @@ fn parse_args() -> Result<Args> {
         max_tokens_set: None,
         iv: Default::default(),
         flux: Default::default(),
+        flux2: Default::default(),
         moss: Default::default(),
         nemo_image: Default::default(),
         avatar: Default::default(),
@@ -1286,6 +1291,7 @@ fn parse_args() -> Result<Args> {
             _ if a.avatar.parse(&k, &mut val)? => {}
             _ if a.ltx.parse(&k, &mut val)? => {}
             _ if a.flux.parse(&k, &mut val)? => {}
+            _ if a.flux2.parse(&k, &mut val)? => {}
             _ if a.sd3.parse(&k, &mut val)? => {}
             _ if a.bagel.parse(&k, &mut val)? => {}
             _ if a.ocr.parse(&k, &mut val)? => {}
@@ -2118,6 +2124,9 @@ fn run(mut args: Args) -> Result<()> {
     }
     if moss_image_cli::wants(&args) {
         return moss_image_cli::run(&args);
+    }
+    if flux2_cli::wants(&args) {
+        return flux2_cli::run(&args);
     }
     if oxinfer::flux::is_flux_dir(&args.model)
         || oxinfer::flux::is_flux_gguf(&args.model)

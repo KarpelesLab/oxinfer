@@ -110,7 +110,7 @@ Chroma (lodestones/Chroma1-HD, or a Chroma GGUF transformer such as\n\
 silveroxides/Chroma1-HD-GGUF:Q4_0): text to image through the same flags (-o, --steps,\n\
 --guidance, --negative, --size, --seed, --quant, --text-quant, --text-encoder, --base).\n";
 
-fn load_image(p: &std::path::Path) -> Result<oxinfer::video::RgbImage> {
+pub(crate) fn load_image(p: &std::path::Path) -> Result<oxinfer::video::RgbImage> {
     #[cfg(feature = "media")]
     {
         oxinfer::media::Media::new()

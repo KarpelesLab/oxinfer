@@ -75,6 +75,8 @@ pub(crate) enum ImageKind {
     Bagel,
     Janus,
     Moss,
+    /// FLUX.2 (a diffusers folder, or a transformer file).
+    Flux2,
     /// Nemotron-Labs-Image (a folder or a GGUF file).
     NemotronImage,
     /// Stable Diffusion 3 / 3.5 (a diffusers folder or an SD 3 GGUF transformer).
@@ -101,6 +103,7 @@ pub(crate) enum ImageModel {
     Bagel(crate::bagel::Bagel),
     Janus(crate::janus::Janus),
     Moss(crate::moss_image::Pipeline),
+    Flux2(crate::flux2::Pipeline),
     NemotronImage(crate::nemotron_image::NemotronImage),
     Sd3(crate::sd3::Pipeline),
     H3Image(crate::minimax_h3::Pipeline),
@@ -1655,6 +1658,7 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
             src,
             options!(crate::moss_image::Options::default(), true),
         )?),
+        ImageKind::Flux2 => ImageModel::Flux2(crate::flux2::Pipeline::load(src, options!(crate::flux2::Options::default(), true))?),
         ImageKind::Janus => ImageModel::Janus(crate::janus::Janus::load(
             src,
             &options!(crate::janus::JanusOptions::default(), true),
@@ -1842,6 +1846,9 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
     if crate::ocria::is_ocria(path) {
         return (Kind::Ocr, None);
     }
+    if crate::flux2::is_flux2_file(path) {
+        return img(ImageKind::Flux2);
+    }
     if crate::gguf::is_gguf(path) {
         if crate::flux::is_flux_gguf(path) {
             return img(ImageKind::Flux);
@@ -1862,6 +1869,8 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
     }
     if crate::moss_image::is_moss_image(path) {
         img(ImageKind::Moss)
+    } else if crate::flux2::is_flux2(path) {
+        img(ImageKind::Flux2)
     } else if crate::omnigen2::is_omnigen2(path) {
         img(ImageKind::OmniGen2)
     } else if crate::flux::is_flux_dir(path) {
@@ -2083,6 +2092,9 @@ mod tests {
         // Chroma runs through the FLUX pipeline.
         let ch = sub("ch", "model_index.json", r#"{"_class_name": "ChromaPipeline"}"#);
         assert_eq!(detect_path(&ch, "ch"), (Kind::Image, Some(ImageKind::Flux)));
+        // FLUX.2 has a pipeline of its own.
+        let f2 = sub("f2", "model_index.json", r#"{"_class_name": "Flux2KleinPipeline"}"#);
+        assert_eq!(detect_path(&f2, "f2"), (Kind::Image, Some(ImageKind::Flux2)));
         let sd3 = sub("sd3", "model_index.json", r#"{"_class_name": "StableDiffusion3Pipeline"}"#);
         assert_eq!(detect_path(&sd3, "sd3"), (Kind::Image, Some(ImageKind::Sd3)));
         let h3i = sub("h3i", "model_index.json", r#"{"_class_name": "MiniMaxH3ImagePipeline"}"#);
