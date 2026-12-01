@@ -23,6 +23,9 @@ pub enum VerifyBackend {
     MetalFast,
     /// CUDA decode plans.
     Cuda,
+    /// CUDA decode plans whose multi-token steps run on the prefill GEMMs (`fast_verify` on a
+    /// unified-memory device: [`crate::gpu::Backend::fast_rows_from`]).
+    CudaFast,
     /// The CPU kernels (also any other backend without decode plans).
     Cpu,
 }
@@ -36,7 +39,11 @@ impl VerifyBackend {
                 if b.name() == "metal" {
                     if fast { Self::MetalFast } else { Self::MetalExact }
                 } else if b.name().starts_with("cuda") {
-                    Self::Cuda
+                    if fast && b.fast_rows_from().is_some() {
+                        Self::CudaFast
+                    } else {
+                        Self::Cuda
+                    }
                 } else {
                     Self::Cpu
                 }
@@ -60,6 +67,14 @@ const METAL_FAST: [f64; 16] = [
 ];
 /// Not measured: the Metal exact shape.
 const CUDA: [f64; 16] = METAL_EXACT;
+/// The fast multi-token plans on a unified-memory device (the GEMMs read each weight once for
+/// the step, which is most of a one-token step there). Measured up to 8 tokens on a DGX Spark
+/// (Qwen3.8-27B UD-Q4_K_M with its DSpark draft, `--spec-draft-fixed --draft-tokens 1..7`: 100,
+/// 101, 103, 105, 107, 109 and 111 ms a verification with what it commits and rewinds, against
+/// 88.4 for a plain step; docs/performance.md), extended at 0.03 a token beyond.
+const CUDA_FAST: [f64; 16] = [
+    1.0, 1.13, 1.14, 1.17, 1.19, 1.21, 1.23, 1.26, 1.29, 1.32, 1.35, 1.38, 1.41, 1.44, 1.47, 1.5,
+];
 /// The CPU's batch-invariant decode kernels (8 threads, Q4_K_M and Q8_0 as above).
 const CPU: [f64; 16] = [
     1.0, 1.05, 1.35, 1.53, 1.88, 2.06, 2.41, 2.57, 2.87, 3.17, 3.47, 3.77, 4.07, 4.37, 4.67, 4.97,
@@ -93,6 +108,7 @@ impl CostPrior {
             VerifyBackend::MetalExact => &METAL_EXACT,
             VerifyBackend::MetalFast => &METAL_FAST,
             VerifyBackend::Cuda => &CUDA,
+            VerifyBackend::CudaFast => &CUDA_FAST,
             VerifyBackend::Cpu => &CPU,
         }
     }

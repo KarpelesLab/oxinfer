@@ -454,6 +454,14 @@ pub trait Backend: Send + Sync {
     fn decode_plan_multi_fast<'s>(&'s self, g: &decode::Graph, tokens: usize) -> Option<Box<dyn decode::DecodePlan + 's>> {
         self.decode_plan_multi(g, tokens)
     }
+    /// From how many rows (or tokens) of a step on this backend's fast multi-token plans
+    /// ([`Backend::decode_plan_multi_fast`]) outrun the exact ones by enough to be the default
+    /// for batched rows ([`crate::batch::fast_for`]: no `batch_fast` needed) and to price
+    /// speculative verification with a table of their own ([`crate::spec_cost`]). None: no such
+    /// preference (batched rows are exact unless asked otherwise).
+    fn fast_rows_from(&self) -> Option<usize> {
+        None
+    }
     /// Compiles a decode graph as a prefill plan: steps of up to `tokens` tokens (at least; the
     /// plan may round up, see [`decode::DecodePlan::tokens`]) on batched kernels, the
     /// activations kept on the device for the whole step. Its results differ from one-token

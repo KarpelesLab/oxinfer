@@ -61,8 +61,32 @@ const PF_TOKENS_WIDE: usize = 1024;
 const PF_WIDE_FLOATS: usize = 100_000;
 /// Tokens per attention launch of a prefill plan (the split partials are kept per token).
 const PF_ATTN: usize = 32;
-/// Prefill plans take the GEMM from this many tokens on (a matvec per token below).
-const PF_GEMM_MIN: usize = 8;
+/// Prefill plans (and the fast multi-token plans) take the GEMM from this many tokens on, a
+/// matvec per token below: 8 on a discrete card (not measured below it there), 2 on a
+/// unified-memory device, whose one-token matvec is bound by the read of the weights and whose
+/// GEMM reads them once for all the tokens (DGX Spark, Qwen3.8-27B UD-Q4_K_M: 4 tokens in 250 ms
+/// on the matvecs, 8 in 119 on the GEMMs; docs/performance.md). `OXINFER_CUDA_GEMM_MIN=N` sets it.
+/// Whether a fast multi-token plan runs a matmul over this format as a GEMM: the formats
+/// without a matvec over several tokens in one sweep of the weights (`mvqt_K`), which a
+/// multi-token step otherwise reads once per token. On a DGX Spark the `mvqt_K` formats are
+/// faster on their matvec at these sizes (Llama-3.2-1B Q4_K_M, all Q4_K and Q6_K: 8 rows in 6.9
+/// ms against 8.8 on the GEMMs, 2 in 5.3 against 8.0; docs/performance.md).
+/// `OXINFER_CUDA_MULTI_GEMM=all`: the GEMM for every GGUF format.
+fn gemm_format(k: &super::GgKernels) -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    k.mvqt.is_null() || !mvqt_on() || *ALL.get_or_init(|| std::env::var("OXINFER_CUDA_MULTI_GEMM").is_ok_and(|v| v == "all"))
+}
+
+fn gemm_min() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("OXINFER_CUDA_GEMM_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n >= 2)
+            .unwrap_or(if super::integrated() { 2 } else { 8 })
+    })
+}
 
 /// Pointers to the kernel arguments, for `cuLaunchKernel` (in one statement with the launch, so
 /// temporaries outlive it).
@@ -540,6 +564,10 @@ pub(super) struct CudaPlan<'b> {
     _cached: Vec<super::CacheRefs>,
     /// A prefill plan: the kernels over every token of a step.
     pf: Option<PfFuncs>,
+    /// A fast multi-token plan ([`CudaBackend::build_plan_fast`]): `pf` holds the GEMMs' kernels
+    /// only, and everything but the matmuls and the per-token ops without state runs as in the
+    /// other multi-token plans.
+    fast_mt: bool,
     /// A multi-token plan: the kernels over batched rows ([`DecodePlan::step_rows`]).
     rows: Option<RowFuncs>,
     /// Prefill plans: pinned host memory the step's new keys and values come down through (tens
@@ -955,15 +983,41 @@ impl CudaBackend {
         self.build_plan_mode(g, tokens.min(n).clamp(2, PF_MAX_TOKENS), true)
     }
 
+    /// Compiles `g` as a fast multi-token plan (`Backend::decode_plan_multi_fast`: speculative
+    /// verification, batched rows): a multi-token plan (the recurrent ops' inputs kept for a
+    /// rewind, the rows' kernels) whose matmuls over the GGUF formats without a multi-token
+    /// matvec ([`gemm_format`]: every format but Q4_K, Q6_K and Q8_0, whose `mvqt_K` already
+    /// reads a weight once for 8 tokens) run as the prefill plans' GEMMs, one read of each
+    /// weight for all the step's tokens on the tensor cores, from [`gemm_min`] tokens on. The
+    /// other matmuls keep the exact plan's kernels. A token's results differ from its one-token
+    /// step's in rounding (the GEMMs' int8 or f16 operands). None for `gpu::exact`, one token,
+    /// or a graph none of whose matmuls takes the GEMMs (the caller then builds the exact
+    /// plan).
+    pub(super) fn build_plan_fast(&self, g: &Graph, tokens: usize) -> Option<CudaPlan<'_>> {
+        if tokens < 2 || PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact) {
+            return None;
+        }
+        self.build_plan_kind(g, tokens, false, true)
+    }
+
     fn build_plan_mode(&self, g: &Graph, tokens: usize, pf: bool) -> Option<CudaPlan<'_>> {
+        self.build_plan_kind(g, tokens, pf, false)
+    }
+
+    /// `pf`: a prefill plan; `fast_mt`: a fast multi-token plan (never both).
+    fn build_plan_kind(&self, g: &Graph, tokens: usize, pf: bool, fast_mt: bool) -> Option<CudaPlan<'_>> {
         if !self.bind() || g.params.is_some() || tokens == 0 || (!pf && tokens > MAX_TOKENS) {
             return None;
         }
         let mt = tokens > 1;
+        // The matmuls as GEMMs over the step's tokens: a prefill plan's all, a fast multi-token
+        // plan's by format.
+        let gemm = pf || fast_mt;
+        let gemm_k = |k: &super::GgKernels| pf || (fast_mt && gemm_format(k));
         // Prefill plans: the fast GEMM (f16 operands) and attention on the tensor cores unless
         // exact (`gpu::exact`; the attention also with `gpu::exact_attention`).
-        let fast_gemm = pf && !PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact);
-        let fast_attn = fast_gemm && !crate::gpu::exact_attention();
+        let fast_gemm = gemm && !PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact);
+        let fast_attn = pf && fast_gemm && !crate::gpu::exact_attention();
         // The int8 matvecs, and with them the fast prefill plans' int8 GEMM.
         let q8 =
             !PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact) && std::env::var("OXINFER_CUDA_MVQ").map_or(true, |v| v != "0");
@@ -1132,7 +1186,7 @@ impl CudaBackend {
                                     },
                                 )),
                                 // Q8 and Q4 (not affine) through the fast GEMM only.
-                                WeightRef::Q8(_) | WeightRef::Q4(_) if fast_gemm => match self.quant_wg(w, cw, n_in) {
+                                WeightRef::Q8(_) | WeightRef::Q4(_) if pf && fast_gemm => match self.quant_wg(w, cw, n_in) {
                                     Some(g) => {
                                         quant.set(true);
                                         Some(g)
@@ -1152,7 +1206,7 @@ impl CudaBackend {
                                 // A store after one of the same format over the same x (q / k
                                 // / v): one launch for up to three (`Gmv3`), not across the head.
                                 let (xp, n_out, n_in) = (byte(x), n_out as u32, n_in as u32);
-                                if !pf && mode == 0 && !k.mvq3.is_null() && head_from != ops.len() {
+                                if !gemm_k(&k) && mode == 0 && !k.mvq3.is_null() && head_from != ops.len() {
                                     let same = |a: &P| a.a == xp.a && a.ts == xp.ts;
                                     match ops.last_mut() {
                                         Some(&mut COp::Gmv {
@@ -1209,8 +1263,8 @@ impl CudaBackend {
                                     let (k2, wg2) = as_gg(w2, &d2.downcast_ref::<CudaWeightBox>()?.0)??;
                                     // One format: one launch for both and the activation (a
                                     // prefill plan's int8 GEMM over the pair, `gemmqp_K`).
-                                    if k.mvp == k2.mvp && (!pf || (gemm_i8 && super::gemm_pair() && k.i8())) {
-                                        if pf {
+                                    if k.mvp == k2.mvp && (!gemm_k(&k) || (gemm_i8 && super::gemm_pair() && k.i8())) {
+                                        if gemm {
                                             gemm_in_max = gemm_in_max.max(n_in);
                                         }
                                         ops.push(COp::Gmv {
@@ -1754,9 +1808,17 @@ impl CudaBackend {
             COp::Attn { fa, ft, p, .. } => (!fa.is_null() || !ft.is_null()) && p.block == 0,
             _ => false,
         };
-        if quant.get() && !ops.iter().all(batched) {
+        if pf && quant.get() && !ops.iter().all(batched) {
             debug(&format!(
                 "plan of {tokens} token(s) declined: an op without a kernel over a step's tokens"
+            ));
+            free(&owned);
+            return None;
+        }
+        // A fast multi-token plan without a matmul for the GEMMs is the exact one.
+        if fast_mt && !ops.iter().any(|op| matches!(op, COp::Gmv { k, .. } if gemm_format(k))) {
+            debug(&format!(
+                "fast plan of {tokens} token(s): no matmul takes the GEMMs (the exact plan)"
             ));
             free(&owned);
             return None;
@@ -1952,7 +2014,8 @@ impl CudaBackend {
             } else {
                 None
             },
-            pf: if pf {
+            fast_mt,
+            pf: if gemm {
                 Some(PfFuncs {
                     guard: self.func("dguard_t")?,
                     flag: arena + flag_off as u64,
@@ -2391,9 +2454,9 @@ impl CudaPlan<'_> {
 
     /// Whether the op launching writes the input (`out`, `n` floats a row) of a fast GEMM right
     /// after it, which then takes its f16 rows from it (fast prefill plans; the GEMM over at
-    /// least `PF_GEMM_MIN` rows).
+    /// least [`gemm_min`] rows).
     fn feeds_gemm(&self, pf: &PfFuncs, out: u64, n: u32, t: usize) -> bool {
-        !pf.norm_h.is_null() && t >= PF_GEMM_MIN && n <= pf.xh_n && self.xh_next.get() == (out, n)
+        !pf.norm_h.is_null() && t >= gemm_min() && n <= pf.xh_n && self.xh_next.get() == (out, n)
     }
 
     /// The int8 GEMM of a prefill plan over the step's `tt` rows of `x` (`gemmq_K`; with `w2` the
@@ -2462,7 +2525,7 @@ impl CudaPlan<'_> {
                 n_out,
                 n_in,
                 mode,
-            } if t >= PF_GEMM_MIN && pf.qst != 0 => self.launch_gemmq(pf, &k, w, Some(w2), x, y, n_out, n_in, mode, tt)?,
+            } if t >= gemm_min() && pf.qst != 0 => self.launch_gemmq(pf, &k, w, Some(w2), x, y, n_out, n_in, mode, tt)?,
             COp::Gmv {
                 k,
                 w,
@@ -2472,7 +2535,7 @@ impl CudaPlan<'_> {
                 n_out,
                 n_in,
                 mode,
-            } if t >= PF_GEMM_MIN => {
+            } if t >= gemm_min() => {
                 let (xa, xs, flag) = (x.a, st(x), pf.flag);
                 if pf.qst != 0
                     && k.i8()
@@ -2852,8 +2915,17 @@ impl CudaPlan<'_> {
     /// recurrent ops keep their inputs first (multi-token plans).
     fn launch_tokens(&self, op: &COp, slot: &CudaSlot, t: usize) -> bool {
         let be = self.be;
+        // (A fast multi-token plan: the GEMMs of the formats that take them and the ops without
+        // state or cache; the others token by token below, the recurrent ones keeping their
+        // inputs.)
         if let Some(pf) = &self.pf
             && t > 1
+            && (!self.fast_mt
+                || match op {
+                    COp::Gmv { k, .. } => gemm_format(k),
+                    COp::Norm { rows: 1, .. } | COp::Glu { .. } | COp::Ew { .. } => true,
+                    _ => false,
+                })
             && let Some(ok) = self.launch_pf(pf, op, slot, t)
         {
             return ok;
@@ -2957,7 +3029,7 @@ impl CudaPlan<'_> {
         }
         let i8 = self.pf.as_ref().is_some_and(|pf| pf.qst != 0);
         self.xh_next.set(match self.ops[..end].get(i + 1) {
-            Some(&COp::Gmv { k, x, n_in, w2: None, .. }) if !(i8 && k.i8()) => (x.a, n_in),
+            Some(&COp::Gmv { k, x, n_in, w2: None, .. }) if !(i8 && k.i8()) && !(self.fast_mt && !gemm_format(&k)) => (x.a, n_in),
             _ => Default::default(),
         });
     }
@@ -2993,7 +3065,7 @@ impl CudaPlan<'_> {
         if b == 0
             || b > self.tokens
             || self.tokens < 2
-            || self.pf.is_some()
+            || (self.pf.is_some() && !self.fast_mt)
             || self.rows.is_none()
             || hidden.len() < b * self.hidden.1
             || logits.as_ref().is_some_and(|l| self.logits.is_none_or(|(_, n, _)| l.len() < b * n))
@@ -3074,6 +3146,11 @@ impl CudaPlan<'_> {
             if !be.htod(self.strengths.0, &v) {
                 return false;
             }
+        }
+        if let Some(pf) = &self.pf
+            && !be.htod(pf.flag, &[0u32])
+        {
+            return false;
         }
         let Some(rf) = &self.rows else { return false };
         // Per cache, the rows' keys and values (`tokens` pairs reserved for each).
@@ -3183,6 +3260,14 @@ impl CudaPlan<'_> {
                 return false;
             }
             self.after_op(op, b);
+        }
+        // A GEMM input out of the f16 halves' range (fast plans): nothing of the step is kept.
+        if let Some(pf) = &self.pf {
+            let mut flag = 1u32;
+            if unsafe { be.cu.cuMemcpyDtoH_v2(&mut flag as *mut u32 as *mut c_void, pf.flag, 4) } != 0 || flag != 0 {
+                debug(&format!("step of {b} row(s) declined: an activation outside the GEMMs' range"));
+                return false;
+            }
         }
         // Results down (each copy waits for the kernels before it on the stream).
         let dtoh = |dst: &mut [f32], src: u64| unsafe { be.cu.cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, src, dst.len() * 4) == 0 };

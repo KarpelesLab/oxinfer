@@ -43,7 +43,10 @@ pub struct BatchOptions {
     /// Batched steps on the GPU use the fast-verification kernels (matrix units; see
     /// `crate::gpu::Backend::decode_plan_multi_fast`) instead of the exact multi-token ones: a
     /// row's logits then differ from its one-token step's by rounding (~1e-4), so a reply may
-    /// depend on the requests decoded with it. Default off (process-wide, see [`set_fast`]).
+    /// depend on the requests decoded with it. Default off (process-wide, see [`set_fast`]),
+    /// but on a backend that prefers them ([`crate::gpu::Backend::fast_rows_from`]: CUDA on a
+    /// unified-memory device), where only `set_fast(false)` (the server's `batch_fast=0`)
+    /// keeps the exact kernels.
     pub fast: bool,
     /// The most prompt tokens a chunk reads while other requests of the model are decoding (0:
     /// the model's own prefill chunk; see [`chunk_for`]). Their steps wait for each chunk: a
@@ -52,24 +55,34 @@ pub struct BatchOptions {
     pub decode_chunk: usize,
 }
 
-static FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 0: not set (the backend's preference), 1: on, 2: off.
+static FAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Sets [`BatchOptions::fast`] for the process (the models' batched steps read it).
+/// Sets [`BatchOptions::fast`] for the process (the models' batched steps read it): on, or off
+/// also where the backend prefers the fast kernels.
 pub fn set_fast(on: bool) {
-    FAST.store(on, std::sync::atomic::Ordering::Relaxed);
+    FAST.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether batched GPU steps use the fast-verification kernels ([`BatchOptions::fast`]).
+/// Whether batched GPU steps were asked to use the fast-verification kernels
+/// ([`BatchOptions::fast`]).
 pub fn fast() -> bool {
-    FAST.load(std::sync::atomic::Ordering::Relaxed)
+    FAST.load(std::sync::atomic::Ordering::Relaxed) == 1
 }
 
 /// Whether a batched GPU step of `rows` rows takes the fast-verification kernels: with
 /// [`BatchOptions::fast`], from 5 rows on (up to 4 the exact multi-token kernels, one sweep of
 /// the weights, are as fast or faster: Qwen3-8B on an M5 Max, 2 rows 61 against 49 tok/s a
-/// stream, 4 rows 46 against 47; 8 rows 20 against 42).
+/// stream, 4 rows 46 against 47; 8 rows 20 against 42), or from the backend's own count
+/// ([`crate::gpu::Backend::fast_rows_from`]), which is also the default there unless
+/// [`set_fast`] turned them off.
 pub fn fast_for(rows: usize) -> bool {
-    fast() && rows > 4
+    let pref = crate::gpu::active().and_then(|b| b.fast_rows_from());
+    match FAST.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => false,
+        1 => rows >= pref.unwrap_or(5),
+        _ => pref.is_some_and(|n| rows >= n),
+    }
 }
 
 impl Default for BatchOptions {

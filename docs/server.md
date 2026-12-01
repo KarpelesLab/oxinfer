@@ -394,7 +394,7 @@ other families' sessions are let go of only under memory pressure). The Status v
 |---|---|---|
 | `parallel` | `--parallel`, server option, model option | sessions of each chat model (default 4) |
 | `max_batch` | model option | most rows of a batched step (default 8) |
-| `batch_fast` | model option | batched steps of 5+ rows on the fast kernels (default off) |
+| `batch_fast` | model option | batched steps of 5+ rows on the fast kernels (default off; with CUDA on a unified-memory device, a DGX Spark, on by default and from 2 rows, `batch_fast=0` for the exact kernels: [performance](performance.md#dgx-spark-cuda-multi-token-steps-december-2026)) |
 | `decode_chunk` | model option | most prompt tokens a chunk reads while others decode (default 0: the model's chunk) |
 | `session_cache_gb` | `--session-cache-gb`, server option | memory of all sessions' caches (default `auto`) |
 

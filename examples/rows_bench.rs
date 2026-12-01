@@ -2,7 +2,11 @@
 //! one-token steps: milliseconds a step for 1, 2, 4 and 8 sessions of a Qwen3 / Llama model.
 //!
 //! `cargo run --release --example rows_bench -- MODEL.gguf [steps] [rows,...]`
-//! (`OXINFER_BATCH_FAST=1`: the fast kernels for 5+ rows.)
+//! (`OXINFER_BATCH_FAST=1`: the fast kernels for 5+ rows, or from the backend's own count;
+//! `OXINFER_BATCH_FAST=0`: the exact kernels also where the backend prefers the fast ones.
+//! `ROWS_CHECK=1`: every batched step also as one-token steps of clones of the sessions, with
+//! the rows' tokens that differ, the largest logit difference and the mean KL divergence of the
+//! two next-token distributions; the timings then mean nothing.)
 
 use oxinfer::platform::DevicePref;
 use oxinfer::safetensors::ModelFiles;
@@ -19,14 +23,16 @@ fn main() {
         .split(',')
         .map(|v| v.parse().unwrap())
         .collect();
-    if std::env::var_os("OXINFER_BATCH_FAST").is_some() {
-        oxinfer::batch::set_fast(true);
+    if let Ok(v) = std::env::var("OXINFER_BATCH_FAST") {
+        oxinfer::batch::set_fast(v != "0");
     }
     let plat = oxinfer::platform::detect();
     oxinfer::gpu::init(&plat, DevicePref::Auto).unwrap().expect("a GPU");
     let files = ModelFiles::open(path, false).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(path).unwrap();
     let model = oxinfer::qwen::QwenModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
+    let check = std::env::var_os("ROWS_CHECK").is_some();
+    let mut alone: Vec<Vec<f32>> = Vec::new();
     for &b in &counts {
         let mut sess: Vec<_> = (0..b)
             .map(|i| {
@@ -39,7 +45,15 @@ fn main() {
         let mut toks: Vec<u32> = (0..b as u32).map(|i| 100 + i).collect();
         let mut best = f64::MAX;
         let mut total = 0.0;
+        // (tokens that differ, largest logit difference, sum of KL, rows compared)
+        let mut diff = (0usize, 0f32, 0f64, 0usize);
         for step in 0..steps + 2 {
+            if check && b > 1 {
+                for (s, &t) in sess.iter().zip(&toks) {
+                    let mut c = s.clone();
+                    alone.push(model.forward(&mut c, &[t]));
+                }
+            }
             let t0 = Instant::now();
             let ls = if b == 1 {
                 vec![model.forward(&mut sess[0], &[toks[0]])]
@@ -53,6 +67,27 @@ fn main() {
                 total += dt;
             }
             toks = ls.iter().map(|l| oxinfer::sampler::argmax(l)).collect();
+            for (l, a) in ls.iter().zip(alone.drain(..)) {
+                let lsm = |v: &[f32]| -> Vec<f64> {
+                    let m = v.iter().fold(f32::MIN, |m, &x| m.max(x)) as f64;
+                    let z = v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln() + m;
+                    v.iter().map(|&x| x as f64 - z).collect()
+                };
+                let (pa, pb) = (lsm(&a), lsm(l));
+                diff.0 += usize::from(oxinfer::sampler::argmax(&a) != oxinfer::sampler::argmax(l));
+                diff.1 = a.iter().zip(l).fold(diff.1, |m, (x, y)| m.max((x - y).abs()));
+                diff.2 += pa.iter().zip(&pb).map(|(x, y)| x.exp() * (x - y)).sum::<f64>();
+                diff.3 += 1;
+            }
+        }
+        if diff.3 > 0 {
+            println!(
+                "{b} rows against one-token steps: {} of {} tokens differ, largest logit difference {:.3e}, mean KL {:.3e}",
+                diff.0,
+                diff.3,
+                diff.1,
+                diff.2 / diff.3 as f64
+            );
         }
         println!(
             "{b} rows: {:.2} ms a step (best {best:.2}), {:.1} tok/s",

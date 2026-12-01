@@ -1428,6 +1428,10 @@ impl Registry {
                 let mut b = crate::batch::BatchOptions::default();
                 if let Some(v) = spec.option("batch_fast") {
                     b.fast = matches!(v, "1" | "true" | "yes" | "on");
+                    if !b.fast {
+                        // Also where the backend's default is the fast kernels.
+                        crate::batch::set_fast(false);
+                    }
                 }
                 if let Some(v) = spec.option("decode_chunk") {
                     b.decode_chunk = v

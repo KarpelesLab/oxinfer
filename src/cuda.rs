@@ -240,6 +240,18 @@ pub(crate) fn sms() -> u32 {
 }
 
 /// Whether the device in use shares the system's memory ([`INTEGRATED`]).
+/// Whether multi-token decode steps (speculative verification, batched rows) take the fast
+/// plans (`CudaBackend::build_plan_fast`): by default on a unified-memory device, where they
+/// were measured; `OXINFER_CUDA_MULTI_FAST=0` / `1`: never / on any device.
+pub(crate) fn multi_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("OXINFER_CUDA_MULTI_FAST").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => integrated(),
+    })
+}
+
 pub(crate) fn integrated() -> bool {
     INTEGRATED.load(Ordering::Relaxed)
 }
@@ -2842,6 +2854,29 @@ impl Backend for CudaBackend {
             .map(|p| Box::new(p) as Box<dyn crate::gpu::decode::DecodePlan + 's>)
     }
 
+    /// On a unified-memory device a step of two rows already runs faster on the GEMMs (DGX
+    /// Spark, Qwen3.8-27B UD-Q4_K_M: 146 ms on the exact matvecs, 87 ms a one-token step;
+    /// docs/performance.md).
+    fn fast_rows_from(&self) -> Option<usize> {
+        (multi_fast() && !crate::gpu::exact()).then_some(2)
+    }
+
+    /// The matmuls of the multi-token steps as the prefill plans' GEMMs
+    /// (`CudaBackend::build_plan_fast`) where that measured faster, a unified-memory device
+    /// (`OXINFER_CUDA_MULTI_FAST=0` / `1`: never / on any device); else, and for a graph those
+    /// GEMMs do not take, the exact plan.
+    fn decode_plan_multi_fast<'s>(
+        &'s self,
+        g: &crate::gpu::decode::Graph,
+        tokens: usize,
+    ) -> Option<Box<dyn crate::gpu::decode::DecodePlan + 's>> {
+        multi_fast()
+            .then(|| self.build_plan_fast(g, tokens))
+            .flatten()
+            .or_else(|| self.build_plan(g, tokens))
+            .map(|p| Box::new(p) as Box<dyn crate::gpu::decode::DecodePlan + 's>)
+    }
+
     fn decode_plan_prefill<'s>(
         &'s self,
         g: &crate::gpu::decode::Graph,
@@ -5251,10 +5286,121 @@ mod tests {
                 );
             }
         }
+        // Fast multi-token plans (`build_plan_fast`: speculative verification and batched rows
+        // on the prefill plans' GEMMs, f16 and int8): steps of 8 and fewer tokens to the int8
+        // prefill plan's bounds, and a rewind inside a step (`replay_recurrent`: the recurrent
+        // ops again over the tokens kept, from the inputs the step saved) gives the states of
+        // one-token steps over those tokens to the same bounds.
+        let fast_h =
+            decode::with_pf_i8(false, || decode::with_pf_exact(false, || be.build_plan_fast(&g, 8))).expect("fast multi-token plan");
+        let fast_q =
+            decode::with_pf_i8(true, || decode::with_pf_exact(false, || be.build_plan_fast(&g, 8))).expect("int8 fast multi-token plan");
+        assert!(
+            decode::with_pf_exact(true, || be.build_plan_fast(&g, 8)).is_none(),
+            "no fast multi-token plan when the device is to be exact"
+        );
+        for (name, plan) in [("f16", &fast_h), ("int8", &fast_q)] {
+            for steps in [
+                &[8usize, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 3][..],
+                &[2, 5, 8, 1, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4],
+            ] {
+                let rq = run(plan, steps);
+                for (what, a, b) in [
+                    ("hidden", &r1.0, &rq.0),
+                    ("keys", &r1.1, &rq.1),
+                    ("values", &r1.2, &rq.2),
+                    ("states", &r1.3, &rq.3),
+                ] {
+                    let scale = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let worst = a.iter().zip(b).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+                    assert!(
+                        worst <= 5e-2 * scale,
+                        "{name} fast multi-token plan in steps of {steps:?}: {what} differ by {worst:.2e} (largest value {scale:.2e})"
+                    );
+                }
+            }
+            // Eight tokens, then back to the first three.
+            let mut slot = Slot(None);
+            let mut cache = LayerCache::new(nkv, hd);
+            let mut s0 = vec![0f32; nv * hdk * hdv];
+            let mut s1 = vec![0f32; (kc - 1) * conv_dim];
+            let mut hs = vec![0f32; 8 * h];
+            {
+                let mut kv = [&mut cache];
+                let mut states: [&mut [f32]; 2] = [&mut s0, &mut s1];
+                assert!(plan.step(
+                    &mut slot,
+                    Step {
+                        pos: 0,
+                        t: 8,
+                        rope_cs: &cs[..8 * hd],
+                        x: &xin[..8 * h],
+                        x2: &[],
+                        kv: &mut kv,
+                        states: &mut states,
+                        hidden: &mut hs,
+                        logits: None,
+                        params: None,
+                        capture: None,
+                        scratch: false,
+                        states_kept: false,
+                    },
+                ));
+            }
+            s0.fill(0.0);
+            s1.fill(0.0);
+            {
+                let mut states: [&mut [f32]; 2] = [&mut s0, &mut s1];
+                assert!(plan.replay_recurrent(&mut slot, &mut states, 3), "{name}: replay declined");
+            }
+            // The same three tokens as one-token steps.
+            let (mut slot1, mut cache1) = (Slot(None), LayerCache::new(nkv, hd));
+            let mut t0 = vec![0f32; nv * hdk * hdv];
+            let mut t1 = vec![0f32; (kc - 1) * conv_dim];
+            for i in 0..3 {
+                let mut hid = vec![0f32; h];
+                let mut kv = [&mut cache1];
+                let mut states: [&mut [f32]; 2] = [&mut t0, &mut t1];
+                assert!(one.step(
+                    &mut slot1,
+                    Step {
+                        pos: i,
+                        t: 1,
+                        rope_cs: &cs[i * hd..(i + 1) * hd],
+                        x: &xin[i * h..(i + 1) * h],
+                        x2: &[],
+                        kv: &mut kv,
+                        states: &mut states,
+                        hidden: &mut hid,
+                        logits: None,
+                        params: None,
+                        capture: None,
+                        scratch: false,
+                        states_kept: i > 0,
+                    },
+                ));
+            }
+            for (what, a, b) in [("rule", &t0, &s0), ("conv", &t1, &s1)] {
+                let scale = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let worst = a.iter().zip(b).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+                assert!(scale > 0.0, "{name}: the {what} states are empty");
+                assert!(
+                    worst <= 5e-2 * scale,
+                    "{name} fast multi-token plan: the {what} states after a rewind differ by {worst:.2e} (largest value {scale:.2e})"
+                );
+            }
+        }
         // Batched rows (`step_rows`, the server's concurrent requests): eight sequences at
         // different positions, a token of each per step, give each sequence's one-token steps'
-        // bits (hidden states, keys, values, recurrent states), with the f32 and int8 matvecs.
-        for (what, one, multi) in [("f32", &one, &multi), ("int8", &one_q, &multi_q)] {
+        // bits (hidden states, keys, values, recurrent states), with the f32 and int8 matvecs;
+        // on the fast multi-token plans (the rows in one GEMM) they are within the GEMMs'
+        // rounding of them.
+        for (what, one, multi, exact) in [
+            ("f32", &one, &multi, true),
+            ("int8", &one_q, &multi_q, true),
+            ("fast f16", &one, &fast_h, false),
+            ("fast int8", &one_q, &fast_q, false),
+        ] {
             use crate::gpu::decode::Row;
             // (Starts past 256 positions: attention split over chunks of keys.)
             let (starts, steps) = ([0usize, 5, 11, 40, 130, 255, 300, 517], 19usize);
@@ -5349,7 +5495,17 @@ mod tests {
                 }
             }
             for (j, (a, b)) in alone.iter().zip(&batch).enumerate() {
-                let same = |x: &[f32], y: &[f32]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
+                let same = |x: &[f32], y: &[f32]| {
+                    let scale = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    x.len() == y.len()
+                        && x.iter().zip(y).all(|(p, q)| {
+                            if exact {
+                                p.to_bits() == q.to_bits()
+                            } else {
+                                (p - q).abs() <= 5e-2 * scale
+                            }
+                        })
+                };
                 assert_eq!(b.cache.len, starts[j] + steps);
                 assert!(same(&a.hs, &b.hs), "{what} rows: sequence {j}'s hidden states differ");
                 assert!(same(a.cache.data().0, b.cache.data().0), "{what} rows: sequence {j}'s keys differ");
