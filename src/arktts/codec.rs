@@ -299,6 +299,69 @@ unsafe fn gemm_avx2(w: &[f32], co: usize, k: usize, xs: &[f32], step: usize, nt:
     }
 }
 
+/// [`gemm_avx2`] with AVX-512: sixteen lanes per sum, the last `k % 16` values of a window by a
+/// masked load.
+///
+/// # Safety
+/// The CPU must have AVX-512F; the slices as for [`gemm_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn gemm_avx512(w: &[f32], co: usize, k: usize, xs: &[f32], step: usize, nt: usize, y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let k16 = k / 16 * 16;
+        let tail: __mmask16 = (1u16 << (k - k16)) - 1;
+        let (wp, xp, yp) = (w.as_ptr(), xs.as_ptr(), y.as_mut_ptr());
+        let mut o = 0;
+        while o + 8 <= co {
+            let wr = wp.add(o * k);
+            for r in 0..nt {
+                let x = xp.add(r * step);
+                let mut acc = [_mm512_setzero_ps(); 8];
+                let mut i = 0;
+                while i < k16 {
+                    let xv = _mm512_loadu_ps(x.add(i));
+                    for (q, a) in acc.iter_mut().enumerate() {
+                        *a = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(q * k + i)), xv, *a);
+                    }
+                    i += 16;
+                }
+                if tail != 0 {
+                    let xv = _mm512_maskz_loadu_ps(tail, x.add(k16));
+                    for (q, a) in acc.iter_mut().enumerate() {
+                        *a = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(tail, wr.add(q * k + k16)), xv, *a);
+                    }
+                }
+                for (q, a) in acc.iter().enumerate() {
+                    *yp.add(r * co + o + q) = _mm512_reduce_add_ps(*a);
+                }
+            }
+            o += 8;
+        }
+        while o < co {
+            let wr = wp.add(o * k);
+            for r in 0..nt {
+                let x = xp.add(r * step);
+                let (mut a, mut b) = (_mm512_setzero_ps(), _mm512_setzero_ps());
+                let mut i = 0;
+                while i + 32 <= k16 {
+                    a = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(i)), _mm512_loadu_ps(x.add(i)), a);
+                    b = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(i + 16)), _mm512_loadu_ps(x.add(i + 16)), b);
+                    i += 32;
+                }
+                if i < k16 {
+                    a = _mm512_fmadd_ps(_mm512_loadu_ps(wr.add(i)), _mm512_loadu_ps(x.add(i)), a);
+                }
+                if tail != 0 {
+                    b = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(tail, wr.add(k16)), _mm512_maskz_loadu_ps(tail, x.add(k16)), b);
+                }
+                *yp.add(r * co + o) = _mm512_reduce_add_ps(_mm512_add_ps(a, b));
+            }
+            o += 1;
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 fn has_avx2() -> bool {
     std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
@@ -309,6 +372,11 @@ fn gemm(w: &[f32], co: usize, k: usize, xs: &[f32], step: usize, nt: usize, y: &
         return;
     }
     assert!(w.len() >= co * k && xs.len() >= (nt - 1) * step + k && y.len() >= nt * co);
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::simd::avx512() {
+        // SAFETY: the feature was just detected and the lengths checked.
+        return unsafe { gemm_avx512(w, co, k, xs, step, nt, y) };
+    }
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
         // SAFETY: the features were just detected and the lengths checked.
