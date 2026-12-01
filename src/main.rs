@@ -38,6 +38,7 @@ mod fish_cli;
 mod flux_cli;
 #[cfg(feature = "media")]
 mod haru_cli;
+mod heretic_cli;
 mod intervene_cli;
 mod janus_cli;
 #[cfg(feature = "server")]
@@ -1642,6 +1643,10 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("ocr") {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
         return ocria_cli::run(&rest);
+    }
+    if std::env::args().nth(1).as_deref() == Some("heretic") {
+        let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
+        return heretic_cli::run(&rest);
     }
     if std::env::args().nth(1).as_deref() == Some("lora-train") {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();

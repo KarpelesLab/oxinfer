@@ -85,6 +85,7 @@ pub mod glm5;
 pub mod gpu;
 pub mod hadamard;
 pub mod haru;
+pub mod heretic;
 #[cfg(feature = "hf")]
 pub mod hf;
 pub mod inkling;
