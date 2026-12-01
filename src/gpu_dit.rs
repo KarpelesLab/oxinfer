@@ -130,6 +130,10 @@ pub struct FluxModel<'a> {
     /// half-precision matrix units where the device has that kernel, instead of float32
     /// operands (scores as exact; probabilities and values in half precision).
     pub split_attention: bool,
+    /// How the products take their operands where the device has both forms (CUDA: the
+    /// projections' inputs and the attention's operands as halves, or as pairs of halves);
+    /// None: the device's default.
+    pub inputs: Option<InputPrecision>,
 }
 
 /// One FLUX.1 call: the packed latent tokens, the T5 states, the rotary tables and the
@@ -158,6 +162,9 @@ pub struct FluxInput<'a> {
     pub mods2: &'a [f32],
     /// The leading image tokens the head predicts (`n_img`: all).
     pub n_out: usize,
+    /// One value per token of `[text; image]`: every attention adds `mask[i] * mask[j]` to its
+    /// scaled scores (Chroma's token mask). A session without that kernel declines the call.
+    pub mask: Option<&'a [f32]>,
 }
 
 /// FLUX.1 passes on the device, activations kept in device buffers between blocks.

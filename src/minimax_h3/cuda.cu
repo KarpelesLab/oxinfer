@@ -485,6 +485,11 @@ struct AttP {
     u32 n, nk;
     float scale;
     u32 pad;
+#ifdef FLASH_BIAS
+    // A rank-one bias on the scaled scores, `qb[query] * kb[key]` (`qb` null: none).
+    const float* qb;
+    const float* kb;
+#endif
 };
 
 __device__ __forceinline__ void put8(u32* d, const u32* s) {
@@ -724,6 +729,10 @@ __device__ __forceinline__ void flash_body(const AttP& p, u32 qlo, u32 qhi, u32 
                 for (int q = 0; q < 4; q++) {
                     u32 kc = k0 + wn + 8 * nt + 2 * c4 + (q & 1);
                     float v = kc >= klo && kc < khi ? s[mt][nt][q] * p.scale : ninf;
+#ifdef FLASH_BIAS
+                    u32 qr = q0 + wm + 16 * mt + g + 8 * (q >> 1);
+                    if (p.qb && kc >= klo && kc < khi && qr < qhi) v += p.qb[qr] * p.kb[kc];
+#endif
                     s[mt][nt][q] = v;
                     mx[q >> 1] = fmaxf(mx[q >> 1], v);
                 }

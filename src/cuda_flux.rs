@@ -1,0 +1,799 @@
+//! FLUX.1 / Chroma whole transformer passes on CUDA ([`crate::gpu::dit::FluxSession`]): the
+//! joint `[text; image]` sequence stays in device buffers for every double and single block,
+//! and only the inputs of a pass (latent tokens, text states, modulation vectors, rotary tables,
+//! Chroma's token mask, the layers' biases and norm weights: a few megabytes) go up and the
+//! prediction comes down.
+//!
+//! The weights are the layers' own device copies ([`crate::gpu::Backend::upload`]), in the
+//! format they are stored in: bf16, any GGUF block format with device kernels, `--quant q8|q4`.
+//! Every product runs on the tensor cores (f16 operands, f32 accumulation), in one of two forms
+//! ([`InputPrecision`]):
+//!
+//! - `Split` (the default): the linear layers are the split GEMM of `inkling_cuda.cu`
+//!   (`gemmi_K`: the weights' values as stored, each f32 input row as a pair of halves
+//!   `hi + lo 2^-11`, the kernel the per-operation path launches), and the attention takes its
+//!   queries, keys, probabilities and values as pairs of halves too: float32 results to
+//!   rounding.
+//! - `Half`: the fast prefill GEMM of the language models' plans (`gemmh*_K`, by stream-K: f16
+//!   rows against the weights' values rounded to f16) and single-half attention operands: about
+//!   twice as fast, a pass about 5e-4 from the float32 result.
+//!
+//! The attention is MiniMax-H3's flash kernel (`minimax_h3/cuda.cu`, no score matrix) with an
+//! optional rank-one score bias (Chroma's mask). What sits between the products
+//! (`cuda_flux.cu`) writes the next GEMM's input rows or the attention's half planes directly:
+//! layer norm with the modulation, QK RMS norm with RoPE, GELU, the single blocks'
+//! `[attention | MLP]` rows, the gated residuals.
+//!
+//! Declined (the caller runs its per-operation path, after one line saying why): a layer without
+//! a device copy (VRAM short, a format without kernels), LoRA side paths, rotated weights, heads
+//! that are not 128 wide, an activation of 32768 or more (the halves' range), not enough device
+//! memory for the activations; and without a line Qwen-Image's variants (no text embedder, a
+//! second image modulation), `gpu::exact` and `OXINFER_GPU_CHECK`.
+
+use super::{CudaBackend, CudaWeightBox, GemmH, GemmP, GgKernels, Wg};
+use crate::gpu::WeightRef;
+use crate::gpu::dit::{FluxInput, FluxModel, FluxSession, InputPrecision, Lin};
+use std::ffi::{CString, c_int, c_void};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
+
+macro_rules! args {
+    ($($v:expr),* $(,)?) => { [$( &$v as *const _ as *mut c_void ),*] };
+}
+
+type F = *mut c_void;
+
+/// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
+const MAX_DYNAMIC_SHARED: c_int = 8;
+
+/// `AttP` of `minimax_h3/cuda.cu` compiled with `FLASH_BIAS`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AttP {
+    qh: u64,
+    ql: u64,
+    kh: u64,
+    kl: u64,
+    vh: u64,
+    vl: u64,
+    vs: u64,
+    out: u64,
+    os: u64,
+    n: u32,
+    nk: u32,
+    scale: f32,
+    pad: u32,
+    qb: u64,
+    kb: u64,
+}
+
+/// The shared memory of a flash-attention block of `fq` queries over heads of `hd` (`flash_body`
+/// of `minimax_h3/cuda.cu`); `planes`: 2 with the operands' second halves.
+fn flash_smem(hd: usize, fq: usize, planes: usize) -> u32 {
+    let (q, b, p) = (fq * (hd / 2 + 4), (64 * (hd / 2 + 4)).max(hd * 36), fq * 36);
+    ((planes * (q + b + p) + 8 * fq) * 4) as u32
+}
+
+/// How the attention's operands go in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Attn {
+    /// f16 operands, blocks of 128 queries (at 4608 tokens 245 ms a pass on an RTX 5080,
+    /// against 271 in blocks of 64).
+    Half,
+    /// Operands as pairs of halves (`hi + lo 2^-11`), blocks of 64 queries.
+    Split,
+}
+
+impl Attn {
+    /// (kernel name, queries per block, planes).
+    fn kernel(self) -> (&'static str, usize, usize) {
+        match self {
+            Attn::Half => ("fx_attn_half", 128, 1),
+            Attn::Split => ("fx_attn_split", 64, 2),
+        }
+    }
+}
+
+struct Funcs {
+    /// `fx_half`, `fx_ln_mod` and `fx_gelu` write a GEMM's input rows: as f16 (the fast GEMM),
+    /// or as f32 (`*_w`: the split GEMM).
+    half: [F; 2],
+    add_bias: F,
+    ln_mod: [F; 2],
+    resid: F,
+    gelu: [F; 2],
+    qk: F,
+    v_scale: F,
+    v_planes: F,
+    /// By [`Attn`]; null when the device does not give a block its shared memory.
+    attn: [F; 2],
+}
+
+/// The session's device buffers.
+#[derive(Clone, Copy)]
+enum B {
+    Const,
+    Img,
+    Txt,
+    H,
+    Q,
+    K,
+    V,
+    M,
+    Xh,
+    A,
+    Y,
+    Qp,
+    Kp,
+    Vp,
+    QpL,
+    KpL,
+    VpL,
+    Vs,
+    Fix,
+    Flag,
+    Out,
+    N,
+}
+
+/// The stages of a pass's profile.
+const STAGES: [&str; 8] = [
+    "upload",
+    "gemm",
+    "attention",
+    "qk / v planes",
+    "norm + modulation",
+    "gelu / halves",
+    "residual + bias",
+    "download",
+];
+static STAGE_NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static PASSES: AtomicU64 = AtomicU64::new(0);
+static PASS_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The passes run so far for `--profile`: their count and time, and with
+/// [`crate::gpu::profiling`] the device time per stage (each stage then waits for the device).
+pub(super) fn report() -> Option<String> {
+    let n = PASSES.load(Relaxed);
+    if n == 0 {
+        return None;
+    }
+    let ms = |a: &AtomicU64| a.load(Relaxed) as f64 / 1e6;
+    let mut s = format!("flux: {n} whole passes, {:.1} ms each", ms(&PASS_NS) / n as f64);
+    if STAGE_NS.iter().any(|a| a.load(Relaxed) != 0) {
+        for (name, a) in STAGES.iter().zip(&STAGE_NS) {
+            s.push_str(&format!("\n    {name:18} {:9.1} ms a pass", ms(a) / n as f64));
+        }
+    }
+    Some(s)
+}
+
+/// Says once per reason why whole passes are not taken.
+fn note(why: &str) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut s = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.iter().any(|x| x == why) {
+        eprintln!("[flux cuda: no whole-pass plan ({why}); running operation by operation]");
+        s.push(why.to_string());
+    }
+}
+
+/// A linear layer of a pass: its kernels, its weights and its bias (an offset into the constants).
+#[derive(Clone, Copy)]
+struct L {
+    k: GgKernels,
+    w: Wg,
+    n_out: u32,
+    n_in: u32,
+    bias: usize,
+}
+
+/// The floats a pass uploads in one copy.
+#[derive(Default)]
+struct Consts {
+    v: Vec<f32>,
+    /// The widest layer without a bias (a run of zeros stands in).
+    zeros: usize,
+}
+
+impl Consts {
+    /// Appends `s` at an even offset.
+    fn push(&mut self, s: &[f32]) -> usize {
+        let o = self.v.len();
+        self.v.extend_from_slice(s);
+        if !self.v.len().is_multiple_of(2) {
+            self.v.push(0.0);
+        }
+        o
+    }
+}
+
+pub(super) struct CudaFlux {
+    be: &'static CudaBackend,
+    f: Funcs,
+    bufs: [(u64, usize); B::N as usize],
+}
+
+// SAFETY: the raw pointers are driver handles; every use binds the context, and the session is
+// used behind its owner's lock.
+unsafe impl Send for CudaFlux {}
+
+impl Drop for CudaFlux {
+    fn drop(&mut self) {
+        if !self.be.bind() {
+            return;
+        }
+        for b in &self.bufs {
+            if b.0 != 0 {
+                unsafe { self.be.cu.cuMemFree_v2(b.0) };
+            }
+        }
+    }
+}
+
+impl CudaFlux {
+    pub(super) fn new(be: &'static CudaBackend) -> Option<Self> {
+        if !be.bind() {
+            return None;
+        }
+        let src = format!(
+            "#define FLASH_BIAS 1\n{}\n{}",
+            include_str!("minimax_h3/cuda.cu"),
+            include_str!("cuda_flux.cu")
+        );
+        let module = match be.cached_module(&src, "flux-{sm}", "flux.cu") {
+            Ok(m) => m,
+            Err(e) => {
+                note(&format!("its kernels did not compile: {e}"));
+                return None;
+            }
+        };
+        let get = |name: &str| -> Option<F> {
+            let c = CString::new(name).ok()?;
+            let mut f = std::ptr::null_mut();
+            (unsafe { be.cu.cuModuleGetFunction(&mut f, module, c.as_ptr()) } == 0).then_some(f)
+        };
+        let attn = [Attn::Half, Attn::Split].map(|a| {
+            let (name, fq, planes) = a.kernel();
+            get(name)
+                .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, flash_smem(128, fq, planes) as c_int) } == 0)
+                .unwrap_or(std::ptr::null_mut())
+        });
+        let f = Funcs {
+            half: [get("fx_half")?, get("fx_half_w")?],
+            add_bias: get("fx_add_bias")?,
+            ln_mod: [get("fx_ln_mod")?, get("fx_ln_mod_w")?],
+            resid: get("fx_resid")?,
+            gelu: [get("fx_gelu")?, get("fx_gelu_w")?],
+            qk: get("fx_qk")?,
+            v_scale: get("v_scale")?,
+            v_planes: get("v_planes")?,
+            attn,
+        };
+        Some(Self {
+            be,
+            f,
+            bufs: [(0, 0); B::N as usize],
+        })
+    }
+
+    fn at(&self, b: B) -> u64 {
+        self.bufs[b as usize].0
+    }
+
+    /// Makes buffer `b` at least `bytes` long (its contents are not kept).
+    fn ensure(&mut self, b: B, bytes: usize) -> bool {
+        let cu = &self.be.cu;
+        let e = &mut self.bufs[b as usize];
+        if e.0 != 0 && e.1 >= bytes {
+            return true;
+        }
+        if e.0 != 0 {
+            unsafe { cu.cuMemFree_v2(e.0) };
+            *e = (0, 0);
+        }
+        let cap = bytes.max(256).next_multiple_of(1 << 16);
+        if unsafe { cu.cuMemAlloc_v2(&mut e.0, cap) } != 0 {
+            e.0 = 0;
+            return false;
+        }
+        e.1 = cap;
+        true
+    }
+
+    /// The layer as the GEMM kernels take it; its bias goes into `c`.
+    fn lin(&self, l: &Lin, c: &mut Consts) -> Option<L> {
+        if l.side.is_some() || l.rot.is_some() || !l.n_in.is_multiple_of(32) {
+            return None;
+        }
+        let cw = &l.dev.downcast_ref::<CudaWeightBox>()?.0;
+        let (k, w) = match &l.w {
+            WeightRef::Gguf(_) => Wg::of(cw)?,
+            WeightRef::Bf16(v) if v.len() == l.n_out * l.n_in => (
+                self.be.gg_kernels(crate::ggml::GgmlType::BF16)?,
+                Wg {
+                    q: cw.data,
+                    rb: 2 * l.n_in as u64,
+                    f: 1.0,
+                    sr: 1,
+                    sc: 1,
+                    ncb: 1,
+                    ..Wg::default()
+                },
+            ),
+            WeightRef::Q8(_) | WeightRef::Q4(_) => self.be.quant_wg(&l.w, cw, l.n_in)?,
+            _ => return None,
+        };
+        let bias = match l.bias {
+            Some(b) if b.len() == l.n_out => c.push(b),
+            Some(_) => return None,
+            None => {
+                c.zeros = c.zeros.max(l.n_out);
+                usize::MAX
+            }
+        };
+        Some(L {
+            k,
+            w,
+            n_out: l.n_out as u32,
+            n_in: l.n_in as u32,
+            bias,
+        })
+    }
+
+    /// Queues `y[rows][n_out] = x[rows][n_in] W^T`: `x` as input rows `xs` values apart (f32 with
+    /// `split`: the split GEMM; else f16: the fast one), rows of
+    /// `y` `ys` floats apart.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(&self, l: &L, split: bool, xh: u64, xs: usize, rows: usize, y: u64, ys: usize) -> bool {
+        let be = self.be;
+        let rows = rows as u32;
+        if split {
+            // f32 rows as pairs of halves against the weights' exact values (`gemmi_K`).
+            let p = GemmP {
+                x: xh,
+                y,
+                n_in: l.n_in,
+                n_out: l.n_out,
+                rows,
+                xs: xs as u32,
+                ys: ys as u32,
+                ..GemmP::default()
+            };
+            return be.gemm_gg_p(l.k, l.w, p);
+        }
+        let p = GemmH {
+            xh,
+            y,
+            n_in: l.n_in,
+            n_out: l.n_out,
+            rows,
+            xs: xs as u32,
+            ys: ys as u32,
+            mode: 0,
+        };
+        let (w, fix) = (l.w, self.at(B::Fix));
+        if let Some((f, g, threads, bm, bn, shm)) = super::gemmh_stream_k(&l.k, l.n_out, rows, l.n_in, w.rb) {
+            be.launch_shm(f, (g, 1, 1), threads, shm, &mut args![w, p, fix])
+                && be.launch(l.k.gemmhk_fix, (g, bm * bn / 1024), 256, &mut args![p, fix, bm, bn])
+        } else {
+            let (f, bm, bn) = super::gemmh_tile(&l.k, l.n_out, rows);
+            be.launch(f, (l.n_out.div_ceil(bn), rows.div_ceil(bm)), 256, &mut args![w, p])
+        }
+    }
+
+    fn run(&mut self, m: &FluxModel, inp: &FluxInput, out: &mut Vec<f32>) -> Result<(), String> {
+        let be = self.be;
+        let (d, heads, hd) = (m.dim, m.heads, m.head_dim);
+        let (ni, nx) = (inp.n_img, inp.n_txt);
+        let nt = ni + nx;
+        let (nd, ns) = (m.doubles.len(), m.singles.len());
+        // Not FLUX.1's network (Qwen-Image's variants), or the per-operation path was asked for
+        // (`gpu::exact`: its GEMMs take the weights' exact values): nothing to say.
+        let Some(ctx_emb) = &m.ctx_emb else {
+            return Err(String::new());
+        };
+        // (`OXINFER_GPU_CHECK=1` compares each device operation with the CPU's: that path too.)
+        if crate::gpu::exact() || crate::sd::ops::gpu_check::on() {
+            return Err(String::new());
+        }
+        if hd != 128 || heads * hd != d || ni == 0 || nx == 0 || inp.n_out == 0 || inp.n_out > ni {
+            return Err(format!("{heads} heads of {hd} over {ni} + {nx} tokens"));
+        }
+        if inp.img_split != ni || !inp.mods2.is_empty() || m.split_attention {
+            return Err("a second image modulation or split attention".into());
+        }
+        let (cin, cj, co) = (m.x_emb.n_in, ctx_emb.n_in, m.proj_out.n_out);
+        if inp.img.len() != ni * cin
+            || inp.txt.len() != nx * cj
+            || inp.mods.len() != (12 * nd + 3 * ns + 2) * d
+            || inp.cos.len() != nt * hd / 2
+            || inp.sin.len() != nt * hd / 2
+            || inp.mask.is_some_and(|k| k.len() != nt)
+        {
+            return Err("unexpected input sizes".into());
+        }
+        // The products' operands: pairs of halves unless half precision was asked for.
+        let split = match m.inputs {
+            Some(InputPrecision::Half) => false,
+            Some(InputPrecision::Split) => true,
+            None => !std::env::var("OXINFER_FLUX_INPUTS").is_ok_and(|v| v == "half"),
+        };
+        let attn = if m.half_attention && !split { Attn::Half } else { Attn::Split };
+        let f_attn = self.f.attn[attn as usize];
+        if f_attn.is_null() || !be.bind() {
+            return Err("the device gives the attention kernel no shared memory".into());
+        }
+        let (_, fq, planes) = attn.kernel();
+        // Bytes per value of a GEMM's input rows.
+        let esz = if split { 4 } else { 2 };
+
+        // The constants: modulations, rotary tables, the mask, norm weights and biases.
+        let mut c = Consts::default();
+        let mods = c.push(inp.mods);
+        let (cos, sin) = (c.push(inp.cos), c.push(inp.sin));
+        let mask = inp.mask.map(|k| c.push(k));
+        let no = "a layer has no device kernels (its format, a LoRA or a rotation)".to_string();
+        let lin = |l: &Lin, c: &mut Consts| self.lin(l, c).ok_or_else(|| no.clone());
+        let x_emb = lin(&m.x_emb, &mut c)?;
+        let c_emb = lin(ctx_emb, &mut c)?;
+        let proj = lin(&m.proj_out, &mut c)?;
+        struct Dbl {
+            // image, text
+            qkv: [[L; 3]; 2],
+            norms: [[usize; 2]; 2],
+            out: [L; 2],
+            mlp: [[L; 2]; 2],
+        }
+        struct Sgl {
+            qkv: [L; 3],
+            mlp: L,
+            norms: [usize; 2],
+            out: L,
+        }
+        let mut doubles = Vec::with_capacity(nd);
+        for b in &m.doubles {
+            if b.norms.iter().any(|w| w.len() != hd) {
+                return Err("QK norm weights that are not one head wide".into());
+            }
+            let three = |l: &[Lin; 3], c: &mut Consts| -> Result<[L; 3], String> { Ok([lin(&l[0], c)?, lin(&l[1], c)?, lin(&l[2], c)?]) };
+            let qkv = [three(&b.img_qkv, &mut c)?, three(&b.txt_qkv, &mut c)?];
+            doubles.push(Dbl {
+                qkv,
+                norms: [[c.push(b.norms[0]), c.push(b.norms[1])], [c.push(b.norms[2]), c.push(b.norms[3])]],
+                out: [lin(&b.img_out, &mut c)?, lin(&b.txt_out, &mut c)?],
+                mlp: [
+                    [lin(&b.img_mlp[0], &mut c)?, lin(&b.img_mlp[1], &mut c)?],
+                    [lin(&b.txt_mlp[0], &mut c)?, lin(&b.txt_mlp[1], &mut c)?],
+                ],
+            });
+        }
+        let mut singles = Vec::with_capacity(ns);
+        for b in &m.singles {
+            if b.norms.iter().any(|w| w.len() != hd) {
+                return Err("QK norm weights that are not one head wide".into());
+            }
+            singles.push(Sgl {
+                qkv: [lin(&b.qkv[0], &mut c)?, lin(&b.qkv[1], &mut c)?, lin(&b.qkv[2], &mut c)?],
+                mlp: lin(&b.mlp, &mut c)?,
+                norms: [c.push(b.norms[0]), c.push(b.norms[1])],
+                out: lin(&b.out, &mut c)?,
+            });
+        }
+        let zeros = c.v.len();
+        c.v.resize(zeros + c.zeros.next_multiple_of(2), 0.0);
+        // The layers' shapes as the blocks use them.
+        let du = d as u32;
+        let wide = |l: &L, n_in: usize, n_out: usize| l.n_in as usize == n_in && l.n_out as usize == n_out;
+        let mut dm = 0usize;
+        let mut ok = x_emb.n_out == du && c_emb.n_out == du && proj.n_in == du;
+        for b in &doubles {
+            for s in 0..2 {
+                ok &= b.qkv[s].iter().all(|l| wide(l, d, d)) && wide(&b.out[s], d, d);
+                ok &= b.mlp[s][0].n_in == du && b.mlp[s][1].n_out == du && b.mlp[s][0].n_out == b.mlp[s][1].n_in;
+                dm = dm.max(b.mlp[s][0].n_out as usize);
+            }
+        }
+        for b in &singles {
+            ok &= b.qkv.iter().all(|l| wide(l, d, d)) && b.mlp.n_in == du && wide(&b.out, d + b.mlp.n_out as usize, d);
+            dm = dm.max(b.mlp.n_out as usize);
+        }
+        if !ok || !dm.is_multiple_of(2) {
+            return Err("unexpected layer shapes".into());
+        }
+
+        // Buffers.
+        let nk = nt.next_multiple_of(64);
+        let xw = (d + dm).max(cin).max(cj);
+        let plane = heads * nt * (hd / 2) * 4;
+        let vplane = heads * hd * (nk / 2) * 4;
+        let need = [
+            (B::Const, c.v.len() * 4),
+            (B::Img, ni * cin * 4),
+            (B::Txt, nx * cj * 4),
+            (B::H, nt * d * 4),
+            (B::Q, nt * d * 4),
+            (B::K, nt * d * 4),
+            (B::V, nt * d * 4),
+            (B::M, nt * dm * 4),
+            (B::Xh, nt * xw * esz),
+            (B::A, nt * d * 4),
+            (B::Y, nt * d * 4),
+            (B::Qp, plane),
+            (B::Kp, plane),
+            (B::Vp, vplane),
+            (B::QpL, if planes == 2 { plane } else { 0 }),
+            (B::KpL, if planes == 2 { plane } else { 0 }),
+            (B::VpL, if planes == 2 { vplane } else { 0 }),
+            (B::Vs, heads * 4),
+            (B::Fix, super::gemmh_fix_floats() * 4),
+            (B::Flag, 4),
+            (B::Out, inp.n_out * co * 4),
+        ];
+        for (b, bytes) in need {
+            if bytes != 0 && !self.ensure(b, bytes) {
+                return Err(format!(
+                    "no device memory for the activations of {nt} tokens ({} MB)",
+                    need.iter().map(|n| n.1).sum::<usize>() >> 20
+                ));
+            }
+        }
+        let f = &self.f;
+        let at = |b: B| self.at(b);
+        let cst = at(B::Const);
+        let cf = |off: usize| cst + 4 * off as u64;
+        let bias = |l: &L| cf(if l.bias == usize::MAX { zeros } else { l.bias });
+        let fail = || "a kernel launch or a copy failed".to_string();
+
+        // The profile: with it on, each stage waits for the device.
+        let prof = crate::gpu::profiling();
+        let mut tl = Instant::now();
+        let mut mark = |stage: usize| {
+            if prof {
+                unsafe { be.cu.cuCtxSynchronize() };
+                STAGE_NS[stage].fetch_add(tl.elapsed().as_nanos() as u64, Relaxed);
+                tl = Instant::now();
+            }
+        };
+        let t0 = Instant::now();
+        if !(be.htod(cst, &c.v) && be.htod(at(B::Img), inp.img) && be.htod(at(B::Txt), inp.txt) && be.htod(at(B::Flag), &[0u32])) {
+            return Err(fail());
+        }
+        mark(0);
+
+        let flag = at(B::Flag);
+        let (h, xh, y) = (at(B::H), at(B::Xh), at(B::Y));
+        let row = |r: usize, w: usize| (r * w * 4) as u64;
+        let hrow = |r: usize, w: usize| (r * w * esz) as u64;
+        let gemm = |l: &L, x: u64, xs: usize, rows: usize, y: u64, ys: usize| self.gemm(l, split, x, xs, rows, y, ys);
+        let ew = |n: usize| (n.div_ceil(256)) as u32;
+        // rows of floats -> f16 rows
+        let half = |x: u64, xs: usize, n: usize, rows: usize, to: u64, hs: usize| {
+            be.launch(
+                f.half[split as usize],
+                (ew(n / 2), rows as u32),
+                256,
+                &mut args![x, xs as u64, n as u32, to, hs as u64, flag],
+            )
+        };
+        let add_bias = |yy: u64, ys: usize, b: u64, n: usize, rows: usize| {
+            be.launch(f.add_bias, (ew(n), rows as u32), 256, &mut args![yy, ys as u64, b, n as u32])
+        };
+        // layer norm of `rows` rows of H from `r0`, modulated, into the f16 rows from `r0`
+        let ln_mod = |r0: usize, rows: usize, scale: u64, shift: u64| {
+            let (x, to) = (h + row(r0, d), xh + hrow(r0, d));
+            be.launch(
+                f.ln_mod[split as usize],
+                (rows as u32, 1),
+                256,
+                &mut args![x, du, scale, shift, 1e-6f32, to, d as u64, flag],
+            )
+        };
+        let resid = |r0: usize, rows: usize, b: u64, gate: u64| {
+            let (x, yy) = (h + row(r0, d), y + row(r0, d));
+            be.launch(f.resid, (ew(d), rows as u32), 256, &mut args![x, yy, b, gate, du])
+        };
+        let gelu = |x: u64, n: usize, b: u64, rows: usize, to: u64, hs: usize| {
+            be.launch(
+                f.gelu[split as usize],
+                (ew(n / 2), rows as u32),
+                256,
+                &mut args![x, n as u64, b, n as u32, to, hs as u64, flag],
+            )
+        };
+        let lo = |b: B| if planes == 2 { at(b) } else { 0u64 };
+        // queries or keys of `rows` rows from `r0` of `src` into the planes
+        let qk = |src: u64, r0: usize, rows: usize, b: u64, w: u64, hi: u64, lo: u64| {
+            let s = src + row(r0, d);
+            be.launch(
+                f.qk,
+                (rows as u32, heads as u32),
+                32,
+                &mut args![
+                    s,
+                    d as u64,
+                    b,
+                    w,
+                    cf(cos),
+                    cf(sin),
+                    hd as u32,
+                    nt as u32,
+                    r0 as u32,
+                    1e-6f32,
+                    hi,
+                    lo
+                ],
+            )
+        };
+        // the attention over the planes into A, after the values' planes
+        let attend = || {
+            let v = at(B::V);
+            let p = AttP {
+                qh: at(B::Qp),
+                ql: lo(B::QpL),
+                kh: at(B::Kp),
+                kl: lo(B::KpL),
+                vh: at(B::Vp),
+                vl: lo(B::VpL),
+                vs: at(B::Vs),
+                out: at(B::A),
+                os: d as u64,
+                n: nt as u32,
+                nk: nk as u32,
+                scale: 1.0 / (hd as f32).sqrt(),
+                pad: 0,
+                qb: mask.map_or(0, &cf),
+                kb: mask.map_or(0, &cf),
+            };
+            be.launch(
+                f.v_scale,
+                (heads as u32, 1),
+                256,
+                &mut args![v, d as u64, 0u32, hd as u32, hd as u32, nt as u32, p.vs],
+            ) && be.launch(
+                f.v_planes,
+                (ew(nk / 2), (heads * hd) as u32),
+                256,
+                &mut args![v, d as u64, 0u32, hd as u32, hd as u32, nt as u32, nk as u32, p.vs, p.vh, p.vl],
+            ) && be.launch_shm(
+                f_attn,
+                (nt.div_ceil(fq) as u32, heads as u32, 1),
+                4 * fq as u32,
+                flash_smem(hd, fq, planes),
+                &mut args![p],
+            )
+        };
+
+        // The embeddings: image rows after the text rows.
+        let mut ok = half(at(B::Img), cin, cin, ni, xh, cin)
+            && gemm(&x_emb, xh, cin, ni, h + row(nx, d), d)
+            && add_bias(h + row(nx, d), d, bias(&x_emb), d, ni)
+            && half(at(B::Txt), cj, cj, nx, xh, cj)
+            && gemm(&c_emb, xh, cj, nx, h, d)
+            && add_bias(h, d, bias(&c_emb), d, nx);
+        mark(1);
+        // (first row, rows) of the image and of the text stream
+        let streams = [(nx, ni), (0, nx)];
+        let (qb, kb, vb, mb, ab) = (at(B::Q), at(B::K), at(B::V), at(B::M), at(B::A));
+        for (i, b) in doubles.iter().enumerate() {
+            if !ok {
+                break;
+            }
+            // Per stream: shift, scale, gate of the attention, then of the MLP.
+            let mo = |s: usize, j: usize| cf(mods + (i * 12 + s * 6 + j) * d);
+            for (s, &(r0, rows)) in streams.iter().enumerate() {
+                ok &= ln_mod(r0, rows, mo(s, 1), mo(s, 0));
+            }
+            mark(4);
+            for (s, &(r0, rows)) in streams.iter().enumerate() {
+                for (j, to) in [qb, kb, vb].into_iter().enumerate() {
+                    ok &= gemm(&b.qkv[s][j], xh + hrow(r0, d), d, rows, to + row(r0, d), d);
+                }
+            }
+            mark(1);
+            for (s, &(r0, rows)) in streams.iter().enumerate() {
+                ok &= qk(qb, r0, rows, bias(&b.qkv[s][0]), cf(b.norms[s][0]), at(B::Qp), lo(B::QpL))
+                    && qk(kb, r0, rows, bias(&b.qkv[s][1]), cf(b.norms[s][1]), at(B::Kp), lo(B::KpL))
+                    && add_bias(vb + row(r0, d), d, bias(&b.qkv[s][2]), d, rows);
+            }
+            mark(3);
+            ok &= attend();
+            mark(2);
+            ok &= half(ab, d, d, nt, xh, d);
+            mark(5);
+            for (s, &(r0, rows)) in streams.iter().enumerate() {
+                ok &= gemm(&b.out[s], xh + hrow(r0, d), d, rows, y + row(r0, d), d);
+            }
+            mark(1);
+            for (s, &(r0, rows)) in streams.iter().enumerate() {
+                ok &= resid(r0, rows, bias(&b.out[s]), mo(s, 2));
+            }
+            mark(6);
+            // The MLPs: each stream's rows from the buffers' start.
+            for (s, &(r0, rows)) in streams.iter().enumerate() {
+                let (up, down) = (&b.mlp[s][0], &b.mlp[s][1]);
+                let w = up.n_out as usize;
+                ok &= ln_mod(r0, rows, mo(s, 4), mo(s, 3));
+                mark(4);
+                ok &= gemm(up, xh + hrow(r0, d), d, rows, mb, w);
+                mark(1);
+                ok &= gelu(mb, w, bias(up), rows, xh, w);
+                mark(5);
+                ok &= gemm(down, xh, w, rows, y + row(r0, d), d);
+                mark(1);
+                ok &= resid(r0, rows, bias(down), mo(s, 5));
+                mark(6);
+            }
+        }
+        for (i, b) in singles.iter().enumerate() {
+            if !ok {
+                break;
+            }
+            let mo = |j: usize| cf(mods + (12 * nd + 3 * i + j) * d);
+            let w = b.mlp.n_out as usize;
+            ok &= ln_mod(0, nt, mo(1), mo(0));
+            mark(4);
+            for (j, to) in [qb, kb, vb].into_iter().enumerate() {
+                ok &= gemm(&b.qkv[j], xh, d, nt, to, d);
+            }
+            ok &= gemm(&b.mlp, xh, d, nt, mb, w);
+            mark(1);
+            ok &= qk(qb, 0, nt, bias(&b.qkv[0]), cf(b.norms[0]), at(B::Qp), lo(B::QpL))
+                && qk(kb, 0, nt, bias(&b.qkv[1]), cf(b.norms[1]), at(B::Kp), lo(B::KpL))
+                && add_bias(vb, d, bias(&b.qkv[2]), d, nt);
+            mark(3);
+            ok &= attend();
+            mark(2);
+            // [attention | gelu(mlp)] rows.
+            ok &= half(ab, d, d, nt, xh, d + w) && gelu(mb, w, bias(&b.mlp), nt, xh + hrow(1, d), d + w);
+            mark(5);
+            ok &= gemm(&b.out, xh, d + w, nt, y, d);
+            mark(1);
+            ok &= resid(0, nt, bias(&b.out), mo(2));
+            mark(6);
+        }
+        // The head over the leading image tokens: (scale, shift).
+        let mh = mods + (12 * nd + 3 * ns) * d;
+        let ob = at(B::Out);
+        ok = ok
+            && ln_mod(nx, inp.n_out, cf(mh), cf(mh + d))
+            && gemm(&proj, xh + hrow(nx, d), d, inp.n_out, ob, co)
+            && add_bias(ob, co, bias(&proj), co, inp.n_out);
+        mark(1);
+        if !ok {
+            unsafe { be.cu.cuCtxSynchronize() };
+            return Err(fail());
+        }
+        out.clear();
+        out.resize(inp.n_out * co, 0.0);
+        let mut over = [0u32];
+        if !be.dtoh(out, ob) || unsafe { be.cu.cuMemcpyDtoH_v2(over.as_mut_ptr() as *mut c_void, flag, 4) } != 0 {
+            return Err(fail());
+        }
+        mark(7);
+        if over[0] != 0 {
+            return Err("an activation is outside float16's range".into());
+        }
+        PASSES.fetch_add(1, Relaxed);
+        PASS_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "cuda_flux_tests.rs"]
+mod tests;
+
+impl FluxSession for CudaFlux {
+    fn forward(&mut self, m: &FluxModel, inp: &FluxInput, out: &mut Vec<f32>) -> bool {
+        match self.run(m, inp, out) {
+            Ok(()) => true,
+            Err(why) => {
+                if !why.is_empty() {
+                    note(&why);
+                }
+                false
+            }
+        }
+    }
+}

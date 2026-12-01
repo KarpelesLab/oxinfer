@@ -258,6 +258,11 @@ pub trait Backend: Send + Sync {
     fn flux_session(&'static self) -> Option<Box<dyn dit::FluxSession>> {
         None
     }
+    /// Whether [`Backend::flux_session`]'s passes take Chroma's: modulation vectors that are
+    /// given, and a token mask ([`dit::FluxInput::mask`]).
+    fn flux_session_masks(&self) -> bool {
+        false
+    }
     /// A session running whole T5 encoder passes on the device; None when the backend has none.
     fn t5_session(&'static self) -> Option<Box<dyn dit::T5Session>> {
         None
@@ -493,6 +498,7 @@ pub fn degraded() -> bool {
 
 /// Process-wide switches: 0 = unset (environment default), 1 = on, 2 = off.
 static EXACT: AtomicU8 = AtomicU8::new(0);
+static PROFILE: AtomicU8 = AtomicU8::new(0);
 static MOE: AtomicU8 = AtomicU8::new(0);
 static DECODE: AtomicU8 = AtomicU8::new(0);
 static CHAIN: AtomicU8 = AtomicU8::new(0);
@@ -512,6 +518,20 @@ fn switch(a: &AtomicU8, env: &'static OnceLock<Option<String>>, var: &str, on_en
 /// `OXINFER_METAL_MMA=0`.
 pub fn set_exact(on: bool) {
     EXACT.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+/// Times the stages of the whole-pass device plans that have a profile (CUDA's FLUX passes):
+/// each stage then waits for the device, which costs a little, and [`Backend::stats`] reports the
+/// time per stage (the image CLI's `--profile`). Process-wide. Default: off, or
+/// `OXINFER_GPU_PROFILE=1`.
+pub fn set_profiling(on: bool) {
+    PROFILE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+/// See [`set_profiling`].
+pub fn profiling() -> bool {
+    static ENV: OnceLock<Option<String>> = OnceLock::new();
+    switch(&PROFILE, &ENV, "OXINFER_GPU_PROFILE", |v| v != "0", false)
 }
 
 /// Keeps attention in f32 on the GPU (f32 operands on the matrix units where the GPU has them)

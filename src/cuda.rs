@@ -8,7 +8,9 @@
 //! the first time a layer is used (skipped when VRAM is short, that layer then stays on the CPU),
 //! activations are copied up and results down per batch. Discrete GPUs pay for those transfers,
 //! so the threshold is higher than Metal's. Whole decode steps (single tokens, and the
-//! multi-token passes of speculative verification) run as compiled plans (`cuda_decode.rs`).
+//! multi-token passes of speculative verification) run as compiled plans (`cuda_decode.rs`), and
+//! whole FLUX.1 / Chroma transformer passes with the activations kept on the device
+//! (`cuda_flux.rs`).
 //!
 //! Every kernel is tested against references from the definitions (`cargo test --lib cuda::` on a
 //! machine with an NVIDIA GPU) and has run on real models on an RTX 5080; see the README.
@@ -22,6 +24,8 @@ use std::time::Instant;
 
 #[path = "cuda_decode.rs"]
 mod decode;
+#[path = "cuda_flux.rs"]
+mod flux;
 
 const TILE: usize = 64;
 const MIN_T: usize = 32;
@@ -2383,16 +2387,29 @@ impl Backend for CudaBackend {
 
     fn stats(&self) -> Option<String> {
         let n = self.stats.calls.load(Ordering::Relaxed);
+        let passes = flux::report();
         if n == 0 {
-            return None;
+            return passes;
         }
         let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
-        Some(format!(
+        let ops = format!(
             "{n} launches: copy-in {:.1} ms, gpu {:.1} ms, copy-out {:.1} ms",
             ms(&self.stats.copy_in_ns),
             ms(&self.stats.gpu_ns),
             ms(&self.stats.copy_out_ns)
-        ))
+        );
+        Some(match passes {
+            Some(p) => format!("{ops}\n  {p}"),
+            None => ops,
+        })
+    }
+
+    fn flux_session(&'static self) -> Option<Box<dyn crate::gpu::dit::FluxSession>> {
+        flux::CudaFlux::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::dit::FluxSession>)
+    }
+
+    fn flux_session_masks(&self) -> bool {
+        true
     }
 
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool {

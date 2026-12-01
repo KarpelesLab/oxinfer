@@ -829,6 +829,10 @@ impl FluxSession for MetalFlux {
         if hd != 128 || heads * hd != d || !d.is_multiple_of(256) || ni == 0 || nd + ns == 0 || (ns > 0 && gap != 0) {
             return false;
         }
+        // No attention kernel with a score bias here (Chroma's token mask).
+        if inp.mask.is_some() {
+            return false;
+        }
         let (split, no) = (inp.img_split, inp.n_out);
         if split > ni || no == 0 || no > ni || inp.mods2.len() != if split < ni { 6 * nd * d } else { 0 } {
             return false;

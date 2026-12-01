@@ -103,6 +103,9 @@ or a BFL single-file checkpoint such as flux1-dev.safetensors):\n\
 \x20 --no-device-passes   run the transformer op by op (matmuls and attention on the GPU, the\n\
 \x20                      rest on the CPU) instead of whole passes on the GPU (T5 too)\n\
 \x20 --no-text-device-passes  encode T5 block by block instead of in one GPU pass\n\
+\x20 --inputs half|split  CUDA whole passes: the products' operands as pairs of halves (split,\n\
+\x20                      the default: the CPU's results to float32 rounding) or as single\n\
+\x20                      halves (about twice as fast, about 5e-4 off per pass)\n\
 Chroma (lodestones/Chroma1-HD, or a Chroma GGUF transformer such as\n\
 silveroxides/Chroma1-HD-GGUF:Q4_0): text to image through the same flags (-o, --steps,\n\
 --guidance, --negative, --size, --seed, --quant, --text-quant, --text-encoder, --base).\n";
@@ -133,6 +136,11 @@ pub fn run(args: &Args) -> Result<()> {
         text_quant: f.text_quant,
         device_passes: !f.no_device_passes && oxinfer::flux::LoadOptions::default().device_passes,
         text_device_passes: !f.no_text_device_passes && oxinfer::flux::LoadOptions::default().text_device_passes,
+        inputs: args
+            .h3_inputs
+            .as_deref()
+            .map(|a| oxinfer::gpu::dit::InputPrecision::parse(a).with_context(|| format!("--inputs {a}: half or split")))
+            .transpose()?,
         // main's own `--transformer` (Qwen-Image, Step1X-Edit, OmniGen2) takes the flag first.
         transformer: args
             .transformer
@@ -297,6 +305,10 @@ pub fn run(args: &Args) -> Result<()> {
         eprint!("\r[step {i}/{n}, {:.1}s]", tp.elapsed().as_secs_f64());
         true
     };
+    if args.profile {
+        // The device's whole passes time their stages (each then waits for the device).
+        oxinfer::gpu::set_profiling(true);
+    }
     let (img, tm) = pipe.render(&prompt, &inputs, &o, &mut progress)?;
     eprintln!();
     let out = args.output.clone().unwrap_or_else(|| PathBuf::from("image.png"));

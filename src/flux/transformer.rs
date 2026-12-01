@@ -424,6 +424,8 @@ pub struct FluxTransformer {
     pub weight_bytes: usize,
     /// Whole passes on the device (see [`FluxTransformer::set_device_passes`]).
     device_passes: std::sync::atomic::AtomicBool,
+    /// The operands of whole passes' products (see [`FluxTransformer::set_device_inputs`]).
+    device_inputs: std::sync::Mutex<Option<crate::gpu::dit::InputPrecision>>,
     /// The device session of whole passes (its activation buffers), made on first use.
     gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::dit::FluxSession>>>,
     // Declared last: dropped after every layer borrowing it.
@@ -563,6 +565,7 @@ impl FluxTransformer {
             singles,
             weight_bytes,
             device_passes: std::sync::atomic::AtomicBool::new(device_passes_default()),
+            device_inputs: std::sync::Mutex::new(None),
             gpu: std::sync::Mutex::new(None),
             _files: files,
         })
@@ -749,27 +752,109 @@ impl FluxTransformer {
         }
     }
 
+    /// How whole passes feed their products where the device has both forms (CUDA): `Split`,
+    /// every projection's input rows and the attention's operands as pairs of halves
+    /// (`hi + lo 2^-11`: float32 results to rounding, the weights' values as stored), or `Half`,
+    /// single halves against the weights' values rounded to float16 (about twice as fast, the
+    /// prediction about 5e-4 off per pass). None: the device's default (CUDA: split, or
+    /// `OXINFER_FLUX_INPUTS=half`; Metal's matrix units take halves).
+    pub fn set_device_inputs(&self, inputs: Option<crate::gpu::dit::InputPrecision>) {
+        *self.device_inputs.lock().unwrap_or_else(|e| e.into_inner()) = inputs;
+    }
+
+    fn device_inputs(&self) -> Option<crate::gpu::dit::InputPrecision> {
+        *self.device_inputs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Drops the device session's buffers (made again on the next device pass).
     pub fn release_device(&self) {
         *self.gpu.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// [`Self::forward`] as one device pass; None when the device has no FLUX plan or declines
-    /// this call (LoRA updates, a widened input, an unsupported shape).
-    fn forward_device(&self, img: &[f32], n_img: usize, txt: &[f32], n_txt: usize, st: &[f32], rope: &Rope) -> Option<Vec<f32>> {
-        use crate::gpu::dit::{FluxDouble, FluxInput, FluxModel, FluxSingle};
+    /// A pass as one device pass; None when the device has no FLUX plan or declines this call
+    /// (LoRA updates, a widened input, an unsupported shape, a layer without a device copy).
+    /// The modulations are given ([`Mods::Given`], Chroma) or come from FLUX.1's modulation
+    /// layers ([`Mods::Silu`]); `mask` is Chroma's token mask.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_device(
+        &self,
+        img: &[f32],
+        n_img: usize,
+        txt: &[f32],
+        n_txt: usize,
+        mods: Mods,
+        mask: Option<&[f32]>,
+        rope: &Rope,
+    ) -> Option<Vec<f32>> {
+        use crate::gpu::dit::FluxInput;
         if !self.device_passes.load(std::sync::atomic::Ordering::Relaxed) || self.x_ext.is_some() {
             return None;
         }
-        // The modulation layers of FLUX.1 (Chroma's masked attention has no device plan).
-        let norm_out = self.norm_out.as_ref()?;
         let be = crate::gpu::active()?;
+        // Chroma's passes (given modulations, a token mask) where the device's plan takes them.
+        if (mask.is_some() || matches!(mods, Mods::Given(_))) && !be.flux_session_masks() {
+            return None;
+        }
         let c = &self.cfg;
-        let d = c.hidden();
         if c.head_dim != 128 || !n_txt.is_multiple_of(128) || rope.dim != 128 {
             return None;
         }
         let _t = crate::prof::start(crate::prof::Cat::Matmul);
+        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if sess.is_none() {
+            *sess = Some(be.flux_session()?);
+        }
+        let _tp = crate::sd::ops::timing::start(crate::sd::ops::timing::PASS);
+        let model = self.device_model();
+        if model.is_none() {
+            device_note(be.name());
+        }
+        let model = model?;
+        // The modulations of this timestep.
+        let t0 = std::time::Instant::now();
+        let computed;
+        let mods = match mods {
+            Mods::Given(m) => m,
+            Mods::Silu(st) => {
+                computed = self.modulations(be, st, self.norm_out.as_ref()?);
+                &computed
+            }
+        };
+        // One angle per rotary pair.
+        let half = |t: &[f32]| t.iter().step_by(2).copied().collect::<Vec<f32>>();
+        let (cos, sin) = (half(&rope.cos), half(&rope.sin));
+        let inp = FluxInput {
+            img,
+            n_img,
+            txt,
+            n_txt,
+            cos: &cos,
+            sin: &sin,
+            mods,
+            img_split: n_img,
+            mods2: &[],
+            n_out: n_img,
+            mask,
+        };
+        let mut out = Vec::new();
+        let t1 = std::time::Instant::now();
+        let ok = sess.as_mut()?.forward(&model, &inp, &mut out);
+        if std::env::var_os("OXINFER_FLUX_TRACE").is_some() {
+            eprintln!(
+                "[flux pass: mods {:.0} ms, device {:.0} ms]",
+                (t1 - t0).as_secs_f64() * 1e3,
+                t1.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        ok.then_some(out)
+    }
+
+    /// The transformer as the device's whole-pass plans take it; None when a layer has a LoRA
+    /// update attached or no device copy.
+    fn device_model(&self) -> Option<crate::gpu::dit::FluxModel<'_>> {
+        use crate::gpu::dit::{FluxDouble, FluxModel, FluxSingle};
+        let c = &self.cfg;
+        let d = c.hidden();
         fn qkv<'a>(l: &'a [Dense<'static>]) -> Option<[crate::gpu::dit::Lin<'a>; 3]> {
             Some([dit_lin(&l[0])?, dit_lin(&l[1])?, dit_lin(&l[2])?])
         }
@@ -794,7 +879,7 @@ impl FluxTransformer {
                 out: dit_lin(&b.out)?,
             });
         }
-        let model = FluxModel {
+        Some(FluxModel {
             dim: d,
             heads: c.heads,
             head_dim: c.head_dim,
@@ -805,40 +890,8 @@ impl FluxTransformer {
             proj_out: dit_lin(&self.proj_out)?,
             half_attention: !crate::gpu::exact_attention(),
             split_attention: false,
-        };
-        // The modulations of this timestep.
-        let t0 = std::time::Instant::now();
-        let mods = self.modulations(be, st, norm_out);
-        // One angle per rotary pair.
-        let half = |t: &[f32]| t.iter().step_by(2).copied().collect::<Vec<f32>>();
-        let (cos, sin) = (half(&rope.cos), half(&rope.sin));
-        let inp = FluxInput {
-            img,
-            n_img,
-            txt,
-            n_txt,
-            cos: &cos,
-            sin: &sin,
-            mods: &mods,
-            img_split: n_img,
-            mods2: &[],
-            n_out: n_img,
-        };
-        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if sess.is_none() {
-            *sess = Some(be.flux_session()?);
-        }
-        let mut out = Vec::new();
-        let t1 = std::time::Instant::now();
-        let ok = sess.as_mut()?.forward(&model, &inp, &mut out);
-        if std::env::var_os("OXINFER_FLUX_TRACE").is_some() {
-            eprintln!(
-                "[flux pass: mods {:.0} ms, device {:.0} ms]",
-                (t1 - t0).as_secs_f64() * 1e3,
-                t1.elapsed().as_secs_f64() * 1e3
-            );
-        }
-        ok.then_some(out)
+            inputs: self.device_inputs(),
+        })
     }
 
     /// Every block's modulation vectors and the head's (the layout of
@@ -914,7 +967,7 @@ impl FluxTransformer {
         assert_eq!(rope.rows, nt, "rope table rows");
         let temb = self.temb(t, guidance, pooled);
         let st: Vec<f32> = temb.iter().map(|&v| silu(v)).collect();
-        if let Some(v) = self.forward_device(img, n_img, txt, n_txt, &st, rope) {
+        if let Some(v) = self.forward_device(img, n_img, txt, n_txt, Mods::Silu(&st), None, rope) {
             return v;
         }
         // Every modulation, in the layout of `forward_mods`.
@@ -930,17 +983,45 @@ impl FluxTransformer {
         }
         mods.extend(norm_out[0].forward_vec(&st));
         mods.extend(norm_out[1].forward_vec(&st));
-        self.forward_mods(img, n_img, txt, n_txt, &mods, None, rope)
+        self.forward_mods_host(img, n_img, txt, n_txt, &mods, None, rope)
     }
 
     /// One denoising call with the modulations given (Chroma: [`Self::chroma_mods`]): per
     /// double block `[image: shift, scale, gate, shift, scale, gate | text: the same]`
     /// (`12 d`), per single block `[shift, scale, gate]` (`3 d`), then the head's
     /// `[scale, shift]`. `mask` has one value per token of `[text; image]`; the attention adds
-    /// `mask[i] * mask[j]` to its scores (see [`super::chroma`]). Runs block by block (matmuls
-    /// and attention on the device when one is active).
+    /// `mask[i] * mask[j]` to its scores (see [`super::chroma`]). One device pass where the
+    /// accelerator has a plan for it (CUDA; see [`Self::set_device_passes`]), else block by
+    /// block (matmuls and attention on the device when one is active).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_mods(
+        &self,
+        img: &[f32],
+        n_img: usize,
+        txt: &[f32],
+        n_txt: usize,
+        mods: &[f32],
+        mask: Option<&[f32]>,
+        rope: &Rope,
+    ) -> Vec<f32> {
+        let d = self.cfg.hidden();
+        let nt = n_txt + n_img;
+        assert_eq!(rope.rows, nt, "rope table rows");
+        assert_eq!(
+            mods.len(),
+            (12 * self.doubles.len() + 3 * self.singles.len() + 2) * d,
+            "modulation table"
+        );
+        assert!(mask.is_none_or(|m| m.len() == nt), "token mask length");
+        if let Some(v) = self.forward_device(img, n_img, txt, n_txt, Mods::Given(mods), mask, rope) {
+            return v;
+        }
+        self.forward_mods_host(img, n_img, txt, n_txt, mods, mask, rope)
+    }
+
+    /// [`Self::forward_mods`] block by block.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_mods_host(
         &self,
         img: &[f32],
         n_img: usize,
@@ -953,10 +1034,7 @@ impl FluxTransformer {
         let c = &self.cfg;
         let d = c.hidden();
         let nt = n_txt + n_img;
-        assert_eq!(rope.rows, nt, "rope table rows");
         let (nd, ns) = (self.doubles.len(), self.singles.len());
-        assert_eq!(mods.len(), (12 * nd + 3 * ns + 2) * d, "modulation table");
-        assert!(mask.is_none_or(|m| m.len() == nt), "token mask length");
         let mut hi = match &self.x_ext {
             None => self.x_emb.forward(img, n_img),
             Some(ext) => {
@@ -990,6 +1068,24 @@ impl FluxTransformer {
         let x = ln_mod(hi, n_img, &m[..d], &m[d..]);
         self.proj_out.forward(&x, n_img)
     }
+}
+
+/// Where a device pass takes its modulation vectors from.
+enum Mods<'a> {
+    /// The table of [`FluxTransformer::forward_mods`].
+    Given(&'a [f32]),
+    /// FLUX.1's modulation layers over SiLU of the conditioning vector.
+    Silu(&'a [f32]),
+}
+
+/// Says once why a device with whole-pass plans runs this transformer operation by operation.
+fn device_note(device: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        eprintln!(
+            "[flux: no whole passes on {device}: a layer has a LoRA update or no device copy (device memory short, or a weight format without device kernels); running operation by operation]"
+        )
+    });
 }
 
 /// Joint attention over `nt` tokens; with a token `mask`, `mask[i] * mask[j]` added to the

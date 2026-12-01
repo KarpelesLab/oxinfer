@@ -127,6 +127,11 @@ pub struct LoadOptions {
     /// off, layer by layer with only the matmuls on the device (see
     /// [`t5::T5Encoder::set_device_passes`]).
     pub text_device_passes: bool,
+    /// The operands of the transformer's whole passes where the device has both forms (CUDA):
+    /// `Split` (pairs of halves: the per-operation path's accuracy) or `Half` (about twice as
+    /// fast, about 5e-4 off per pass); None: the device's default (see
+    /// [`transformer::FluxTransformer::set_device_inputs`]).
+    pub inputs: Option<crate::gpu::dit::InputPrecision>,
 }
 
 impl Default for LoadOptions {
@@ -145,6 +150,7 @@ impl Default for LoadOptions {
             redux: None,
             device_passes: transformer::device_passes_default(),
             text_device_passes: t5::device_passes_default(),
+            inputs: None,
         }
     }
 }
@@ -152,7 +158,7 @@ impl Default for LoadOptions {
 impl LoadOptions {
     /// Sets one `key=value` option (C API): quant, text_quant, transformer, text_encoder, base,
     /// device, cache_dir, vae_encoder, lora (`FILE[:SCALE]`, repeatable), vae, redux,
-    /// device_passes, text_device_passes (`0` / `1`).
+    /// device_passes, text_device_passes (`0` / `1`), inputs (`half` / `split`).
     pub fn set(&mut self, k: &str, v: &str) -> Result<()> {
         let q = |v: &str| Quant::parse(v).with_context(|| format!("{k}={v}: expected bf16, q8 or q4"));
         match k {
@@ -169,6 +175,10 @@ impl LoadOptions {
             "redux" => self.redux = Some(v.to_string()),
             "device_passes" => self.device_passes = !matches!(v, "0" | "false" | "no" | "off"),
             "text_device_passes" => self.text_device_passes = !matches!(v, "0" | "false" | "no" | "off"),
+            "inputs" => {
+                self.inputs =
+                    Some(crate::gpu::dit::InputPrecision::parse(v).with_context(|| format!("inputs={v}: expected half or split"))?)
+            }
             _ => bail!("unknown FLUX option {k}"),
         }
         Ok(())
@@ -593,6 +603,7 @@ impl Pipeline {
             );
         }
         transformer.set_device_passes(opts.device_passes);
+        transformer.set_device_inputs(opts.inputs);
         // LoRA files: local paths, or `org/name/file.safetensors` (with the `hf` feature).
         let loras = opts
             .loras

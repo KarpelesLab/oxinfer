@@ -620,6 +620,7 @@ impl<'a> Transformer<'a> {
             proj_out: dit_lin(proj_out)?,
             half_attention: !crate::gpu::exact_attention(),
             split_attention: self.split_attention.load(std::sync::atomic::Ordering::Relaxed),
+            inputs: None,
         };
         let t0 = std::time::Instant::now();
         let key = (sigma.to_bits(), extra.t_cond, zero);
@@ -643,6 +644,7 @@ impl<'a> Transformer<'a> {
             img_split: if zero { n0 } else { ni },
             mods2,
             n_out,
+            mask: None,
         };
         let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         if sess.is_none() {
