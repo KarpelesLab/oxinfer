@@ -251,6 +251,17 @@ pub fn list(cache_dir: Option<&Path>) -> Result<Vec<Entry>> {
     Ok(out)
 }
 
+/// A model given as one file of a repository, `org/name/path/in/repo` (the catalog's Sulphur-3
+/// transformers): the repository and the path. None for a repo id, `org/name:QUANT`, or anything
+/// that is not such a name (an absolute path, an empty or dotted component).
+pub fn file_spec(spec: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = spec.split('/').collect();
+    if parts.len() < 3 || spec.contains(':') || parts.iter().any(|s| s.is_empty() || s.starts_with('.') || s.contains('\\')) {
+        return None;
+    }
+    Some((format!("{}/{}", parts[0], parts[1]), parts[2..].join("/")))
+}
+
 /// The folder name of a cache entry given as a folder name (`org--name`) or a repo id
 /// (`org/name`, `org/name:QUANT`): refused unless it is one plain path component.
 pub fn folder_name(name: &str) -> Result<String> {
@@ -393,6 +404,24 @@ mod tests {
         assert_eq!(gguf_quant("model.Q8_0.gguf").as_deref(), Some("Q8_0"));
         assert_eq!(gguf_quant("sub/x-UD-Q2_K_XL-00001-of-00003.gguf").as_deref(), Some("Q2_K_XL"));
         assert_eq!(gguf_quant("x-UD-Q2_K_XL-00002-of-00003.gguf"), None);
+    }
+
+    #[test]
+    fn file_specs() {
+        assert_eq!(
+            file_spec("SulphurAI/Sulphur-3/quantized/s3_w4a8.safetensors"),
+            Some(("SulphurAI/Sulphur-3".to_string(), "quantized/s3_w4a8.safetensors".to_string()))
+        );
+        for no in [
+            "org/name",
+            "org/name:Q4_0",
+            "/abs/path/file.safetensors",
+            "org/name/../x",
+            "org//x",
+            "o/n/f.safetensors:1",
+        ] {
+            assert_eq!(file_spec(no), None, "{no}");
+        }
     }
 
     #[test]

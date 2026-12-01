@@ -1183,6 +1183,14 @@ impl Registry {
             _ if !Path::new(&e.spec.source).exists() && crate::fish::is_drama(Path::new(&e.spec.source)) => (Kind::Speech, None),
             _ if !Path::new(&e.spec.source).exists() && crate::voice_isolator::is_repo_id(&e.spec.source) => (Kind::Isolation, None),
             _ if !Path::new(&e.spec.source).exists() && crate::ocria::is_repo_id(&e.spec.source) => (Kind::Ocr, None),
+            // One file of a repository that the catalog lists as a video model (Sulphur-3's
+            // single-file transformers): its kind there, without fetching the file to tell.
+            _ if !Path::new(&e.spec.source).exists()
+                && crate::model_cache::file_spec(&e.spec.source).is_some()
+                && crate::advisor::lookup(&e.spec.source).is_some_and(|m| m.kind == crate::advisor::Kind::Video) =>
+            {
+                (Kind::Video, None)
+            }
             _ => {
                 // A GGUF repository named without a file has nothing its kind is told from
                 // (it would be called a chat model, whatever it is): the error of its load.
@@ -1603,6 +1611,10 @@ pub(crate) fn auto_name(id: &str) -> bool {
     if crate::advisor::preset(id).is_some() {
         return true;
     }
+    // A catalog id that names one file of a repository (Sulphur-3's transformers).
+    if crate::model_cache::file_spec(id).is_some() && crate::advisor::lookup(id).is_some() {
+        return !Path::new(id).exists();
+    }
     let repo = id.split_once(':').map_or(id, |(r, _)| r);
     let parts: Vec<&str> = repo.split('/').collect();
     parts.len() == 2
@@ -1786,6 +1798,15 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
     if p.exists() {
         return Some(crate::gguf::model_in_dir(p).unwrap_or_else(|| p.to_path_buf()));
     }
+    // One file of a repository (`org/name/path/file`): where a fetch of it puts it.
+    if let Some((repo, file)) = crate::model_cache::file_spec(source) {
+        let f = cache_dir
+            .map(Path::to_path_buf)
+            .or_else(cache_root)?
+            .join(repo.replace('/', "--"))
+            .join(file);
+        return f.is_file().then_some(f);
+    }
     let (repo, quant) = match source.split_once(':') {
         Some((r, q)) => (r, Some(q)),
         None => (source, None),
@@ -1929,6 +1950,26 @@ mod tests {
     /// A chat request to an Orpheus checkpoint says where its speech is served and how to serve
     /// its language model as text; a GGUF repository named without `:QUANT` is not called a
     /// chat model (which sent `/v1/audio/speech` requests away as meant for another kind).
+    #[test]
+    fn file_of_a_repository() {
+        // The catalog's Sulphur-3 transformers are single files of a repository.
+        let id = "SulphurAI/Sulphur-3/s3.safetensors";
+        assert!(crate::advisor::lookup(id).is_some());
+        assert!(auto_name(id));
+        assert!(!auto_name("org/name/file.safetensors"));
+        let dir = std::env::temp_dir().join(format!("oxinfer-registry-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(local_path(id, Some(&dir)), None);
+        std::fs::create_dir_all(dir.join("SulphurAI--Sulphur-3")).unwrap();
+        let f = dir.join("SulphurAI--Sulphur-3").join("s3.safetensors");
+        std::fs::write(&f, b"x").unwrap();
+        assert_eq!(local_path(id, Some(&dir)), Some(f));
+        // Its kind is the catalog's, before anything is fetched.
+        let r = Registry::new(&[ModelSpec::new(id).unwrap()], None, Some(dir.join("empty")), false);
+        assert_eq!(r.kind_of(id).ok(), Some(Kind::Video));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn orpheus_kinds_and_bare_gguf_repo() {
         // (A GGUF file is told by `orpheus` anywhere in its path: none in the folder's name.)

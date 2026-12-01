@@ -116,6 +116,10 @@ pub fn resolve_with(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtra
     {
         return resolve_gguf_with(repo, quant, cache_dir, mmproj);
     }
+    // One file of a repository (`org/name/path/file.safetensors`: a single-file checkpoint).
+    if crate::model_cache::file_spec(spec).is_some() {
+        return resolve_file(spec, cache_dir);
+    }
     let parts: Vec<&str> = spec.split('/').collect();
     if parts.len() != 2 || parts.iter().any(|s| s.is_empty() || s.starts_with('.')) || spec.starts_with('/') {
         bail!("{spec}: not an existing directory and not a HuggingFace repo id of the form org/name");
@@ -495,26 +499,32 @@ impl Plan {
     }
 }
 
-/// The files a [`resolve`] of `spec` (`org/name` or `org/name:QUANT`) would fetch, with their
-/// sizes and what the cache already has, without downloading anything (the few small files that
-/// decide which weights are needed, such as a weight index, are read into memory). Errors for a
-/// local path.
+/// The files a [`resolve`] of `spec` (`org/name`, `org/name:QUANT` or one file of a repository,
+/// `org/name/path/file`) would fetch, with their sizes and what the cache already has, without
+/// downloading anything (the few small files that decide which weights are needed, such as a
+/// weight index, are read into memory). Errors for a local path.
 pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
     if Path::new(spec).exists() {
         bail!("{spec}: a local path, nothing to fetch");
     }
-    let (repo, quant) = match spec.split_once(':') {
-        Some((r, q)) if r.split('/').count() == 2 => (r, Some(q)),
+    let file = crate::model_cache::file_spec(spec);
+    let (repo, quant) = match (&file, spec.split_once(':')) {
+        (Some((repo, _)), _) => (repo.as_str(), None),
+        (None, Some((r, q))) if r.split('/').count() == 2 => (r, Some(q)),
         _ => (spec, None),
     };
     let parts: Vec<&str> = repo.split('/').collect();
     if parts.len() != 2 || parts.iter().any(|s| s.is_empty() || s.starts_with('.')) || repo.starts_with('/') {
-        bail!("{spec}: not a HuggingFace repo id of the form org/name (or org/name:QUANT)");
+        bail!("{spec}: not a HuggingFace repo id of the form org/name (or org/name:QUANT, or org/name/FILE)");
     }
     let repo = crate::ltx::fetch_repo(repo);
     let dir = repo_dir(repo, cache_dir);
     let files = with_listing(repo, &dir, &|list| {
-        let names = spec_files(repo, quant, &dir, list, &mut |name| peek_meta(repo, &dir, list, name))?;
+        let names = match &file {
+            Some((_, path)) if list.contains_key(path) => vec![path.clone()],
+            Some((_, path)) => bail!("{repo}: no file {path}"),
+            None => spec_files(repo, quant, &dir, list, &mut |name| peek_meta(repo, &dir, list, name))?,
+        };
         // A file the cache's own listing lacks is one the cache cannot give.
         if let Some(gone) = names.iter().find(|n| is_cached_listing(list) && !list.contains_key(*n)) {
             bail!("{repo}: {gone} is not in the cache");

@@ -753,7 +753,10 @@ fn start_download(api: &Api, spec: &str) -> ApiResult<Arc<Job>> {
     }
     #[cfg(feature = "hf")]
     {
-        let folder_name = crate::model_cache::folder_name(spec).map_err(|e| ApiError::bad(format!("{e:#}")).param("model"))?;
+        // (One file of a repository goes to the repository's folder.)
+        let repo = crate::model_cache::file_spec(spec).map(|(repo, _)| repo);
+        let folder_name =
+            crate::model_cache::folder_name(repo.as_deref().unwrap_or(spec)).map_err(|e| ApiError::bad(format!("{e:#}")).param("model"))?;
         let cache_dir = api.models.cache_dir().map(Path::to_path_buf);
         let cluster = api.cluster.clone();
         let job = Arc::new(Job {
@@ -1081,9 +1084,12 @@ fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
     if let Some(list) = v["models"].as_array_mut() {
         for (m, row) in list.iter_mut().zip(&rows) {
             let repo = row.model.repo;
-            let (base, quant) = match repo.split_once(':') {
-                Some((b, q)) => (b, Some(q)),
-                None => (repo, None),
+            // (One file of a repository: in the repository's folder, at its path.)
+            let file = crate::model_cache::file_spec(repo);
+            let (base, quant) = match (&file, repo.split_once(':')) {
+                (Some((r, _)), _) => (r.as_str(), None),
+                (None, Some((b, q))) => (b, Some(q)),
+                (None, None) => (repo, None),
             };
             // (LTX-2.5 is in the cache under its public mirror.)
             let base = crate::ltx::fetch_repo(base);
@@ -1093,7 +1099,10 @@ fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
                     .ggufs
                     .iter()
                     .any(|g| crate::model_cache::gguf_quant(g).is_some_and(|x| x.eq_ignore_ascii_case(q))),
-                None => e.usable,
+                None => match &file {
+                    Some((_, path)) => e.path.join(path).is_file(),
+                    None => e.usable,
+                },
             });
             m["cached"] = json!(cached);
             m["cache_bytes"] = json!(e.map(|e| e.bytes));

@@ -158,6 +158,8 @@ fn split_spec(spec: &str) -> (String, Option<&str>, Option<String>) {
 
 fn audit_one(a: &mut Audit, spec: &str, kind: &'static str, catalog_gb: Option<f64>) -> Row {
     let (repo, quant, file) = split_spec(spec);
+    // (As a fetch does: LTX-2.5 from its public mirror.)
+    let repo = crate::ltx::fetch_repo(&repo).to_string();
     let mut row = Row {
         spec: spec.to_string(),
         kind,
