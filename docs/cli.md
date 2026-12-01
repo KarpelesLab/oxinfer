@@ -105,6 +105,11 @@ fails) it prints one line saying which version is available and why it was not i
 check that fails (no network, GitHub's rate limit) is reported the same way and never stops the
 command.
 
+A running server does not need it: `oxinfer serve` and `oxinfer web` look for a newer release
+by themselves, at most once an hour, install it once idle and restart into it
+(`--no-auto-update`: not; `--no-update-check`: no check either). See
+[Updates](web.md#updates).
+
 `--update` (`src/update.rs`, the `update` feature, on by default) reads the latest release from
 the GitHub API, downloads the archive named for the platform the binary was built for, unpacks
 it in memory (gzip with [compcol](https://crates.io/crates/compcol), the tar or zip container

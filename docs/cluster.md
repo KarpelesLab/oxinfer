@@ -265,7 +265,7 @@ for static peers below. Members ignore fields they do not know.
 | field | |
 |---|---|
 | `version` | the oxinfer version |
-| `node` | `id`, `name` (the host name), `protocol`, `protocol_min`, `port` (the cluster port), `addrs`, `draining`, `upgrade` (`can`, `blocked`, `state`: `current`, `blocked`, `waiting`, `ready`, `draining`, `upgrading`, `no_release`; `newest`, `note`) |
+| `node` | `id`, `name` (the host name), `protocol`, `protocol_min`, `port` (the cluster port), `addrs`, `draining`, `upgrade` (`can`, `blocked`, `state`: `current`, `blocked`, `waiting`, `ready`, `draining`, `upgrading`, `no_release`; `newest`: the newest version a member runs, when newer than this one; `published`: the newer release this member's own check found; `reason`: `member` or `release`, which of the two it updates for; `note`) |
 | `device` | `backend` (`cuda`, `metal`, `vulkan`, `cpu`: the active backend, else the one a load would pick), `name`, `unified` (the GPU shares the machine's memory), `vram_total` / `vram_free` (a discrete GPU's own memory), `cpu`, `cores` |
 | `memory` | `total` and `available` (the machine's), `budget` (what loaded models may take), `models` (what they take), `free` (what a load can still take now), `tails` (the last layers held for other members' split models) |
 | `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers), `state` and `load` (where a load by hand stands, as `GET /api/web/models`), `audio_out` |
@@ -634,11 +634,17 @@ the connection is refused with a message that says which side to update, and the
 shown as `incompatible`. Unknown fields are ignored, so a version can add fields without a new
 protocol version.
 
-Work prefers the newest version, as above. A member that sees a newer oxinfer in the cluster
-**updates itself once it has no work**, through the same updater as the GUI's Update button
-and with its switches: not with `--no-update-check`, not `--offline`, not in a build without
-the `update` feature, not when the process cannot restart itself (an application embedding the
-library). Such a member is only passed over when a newer one can take the work, and its
+Work prefers the newest version, as above. A member **updates itself once it has no work**
+for either of two reasons: it sees a newer oxinfer in the cluster (`upgrade.reason: member`),
+or its own release check found a newer published release (`upgrade.reason: release`,
+`upgrade.published`). Every member makes that check by itself, at most once an hour (see
+[Updates](web.md#updates)), so after a release the members update without one of them being
+updated by hand first; once the first is back, the others see a newer member as well. It goes
+through the same updater as the GUI's Update button and with its switches: not with
+`--no-update-check`, not `--offline`, not in a build without the `update` feature, not when
+the process cannot restart itself (an application embedding the library). With
+`--no-auto-update` a member does not act on its own check, and still follows a newer member.
+A member that does not update is only passed over when a newer one can take the work, and its
 `upgrade.blocked` says why. Otherwise:
 
 1. it waits until it has no request, no download or load, and is half of no split in use;
@@ -650,8 +656,18 @@ library). Such a member is only passed over when a newer one can take the work, 
 
 What it installs is the latest release of the update feed, checked as the updater checks it.
 When that is not newer than what the member runs (the newer member runs a build that was never
-published), nothing is installed: it stops draining, says so (`upgrade.state: no_release`) and
-asks again half an hour later. Members do not send each other binaries.
+published), or the install fails, nothing is installed: it stops draining, says so
+(`upgrade.state: no_release`) and asks again half an hour later. A published release that
+has no binary for the member's platform, or whose executable cannot be replaced, makes it
+`blocked` with the reason. Members do not send each other binaries.
+
+Checked by `a_published_release_updates_the_members_one_at_a_time` and
+`a_published_release_and_its_switches` (`src/server/cluster/tests.rs`): two members of this
+process whose feed file names a newer release wait while they have work, then run the updater
+one after the other; a member alone in its cluster runs it too; one with `--no-update-check`
+and one whose feed names the version it runs do not. The updater is replaced by a counter
+there: no release was installed and no member restarted by a test, and no cluster of real
+machines was taken through a release this way.
 
 ### Failures
 

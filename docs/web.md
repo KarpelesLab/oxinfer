@@ -23,7 +23,8 @@ oxinfer web --model qwen=Qwen/Qwen3.5-0.8B,quant=q8 --memory-gb 24
 | `--no-open` | do not open the GUI in the default browser |
 | `--api-key KEY` | requests need `Authorization: Bearer KEY`, the GUI's too (default `$OXINFER_API_KEY`); the browser opened at start gets the key in the address fragment, keeps it in its local storage and removes it from the address bar; another browser asks for it |
 | `--model [ID=]SOURCE[,KEY=VALUE...]` | models listed from the start, as with `serve` |
-| `--no-update-check` | do not look for newer oxinfer releases (see [Updates](#updates)) |
+| `--no-update-check` | do not look for newer oxinfer releases, and install none (see [Updates](#updates)) |
+| `--no-auto-update` | keep the check and the *Update and restart* button, but install nothing unasked (see [Updates](#updates)) |
 | `--allow-sleep` | macOS: let the machine sleep while the server runs. By default `serve` and `web` start `/usr/bin/caffeinate -i -s -w PID` with their own process id at start, which holds off idle sleep (and system sleep on AC power) and ends by itself when the server is gone; a server that restarts in place after an update keeps its process id and the same `caffeinate`. When it cannot be started a line says so and the server runs all the same. No effect on other systems. Not run on a Mac yet: the code was type-checked for macOS on Linux and follows `caffeinate(8)`; whether the machine then stays awake was not observed |
 | `--prompt-cache DIR` | where chat models' conversations are kept on disk across requests and restarts ([the prompt cache](sessions.md#session-snapshots-and-the-prompt-cache)); default `auto` (`~/.cache/oxinfer/prompt-cache`, capped by `--prompt-cache-gb`, 20 GB), `none` turns it off. `oxinfer serve` has it off unless asked |
 
@@ -235,15 +236,35 @@ When a newer oxinfer release is out, a line under the header says so (*oxinfer 0
 available*), with a link to its release notes. The Models view shows the running version under
 *This computer*.
 
-- **The check.** The first time the page asks (`GET /api/web/update`), the server asks GitHub for
-  the latest release in the background (the page gets `"state": "checking"` and asks again a few
-  seconds later), then answers from memory: at most one request every 6 hours (30 minutes after
-  a failure). The request is the anonymous `GET
+- **The check.** The server asks GitHub for the latest release in the background, by itself
+  from half a minute to a minute after it started (`oxinfer serve` and `oxinfer web`) and
+  whenever the page asks (`GET /api/web/update`: the page gets `"state": "checking"` and asks
+  again a few seconds later), then answers from memory: at most one request an hour (30
+  minutes after a failure), each put off by a random time of up to 10 minutes more so that
+  the servers of one site do not all ask at the same moment. The request is the anonymous `GET
   https://api.github.com/repos/KarpelesLab/oxinfer/releases/latest` that `oxinfer --check-update`
   makes: no token, no cookie, no identifier, nothing about this machine or its models. The answer
-  is kept in the cache directory (`update-release.json`), so restarting oxinfer does not ask
-  again. `--no-update-check` (`update_check=0`) turns it off: no request is made, nothing is shown,
-  and the GUI cannot update.
+  is kept in the cache directory (`update-release.json`) and its age counts, so restarting
+  oxinfer does not ask again before the hour is over (the random part is drawn again at each
+  start). `--no-update-check` (`update_check=0`) turns it off: no request is made, nothing is
+  shown, the GUI cannot update, and the server does not update by itself.
+- **By itself.** `oxinfer serve` and `oxinfer web` install a newer release without being asked,
+  once idle, and restart into it as the button does (same arguments, same address). Idle is:
+  no request, no download and no model load running, and none of them for the last 5 minutes
+  (counted from the start too), so that the restart, which drops the loaded models, does not
+  fall between two turns of a conversation. A member of a [cluster](cluster.md#versions-and-updates)
+  leaves it to the cluster, where the members update one at a time. One line is logged when
+  the release is found and one when the update starts. An update that does not end in a
+  restart (the download failed, the feed has nothing newer after all) is logged in one line
+  and tried again an hour later; a release that cannot be installed here (see *When it
+  cannot* below) is reported once and not installed; one that is installed but could not be
+  restarted into waits for a restart by hand. `--no-auto-update` (`auto_update=0`) turns this
+  off and keeps the check and the button. Not with `--offline`, not in a build without the
+  `update` feature, and not in a server that runs inside another program. A build newer than
+  the latest release (or the same) installs nothing. `GET /api/web/update` says where this is
+  in `auto` (`enabled`, `state`: `off`, `current`, `waiting`, `blocked`, `cluster`,
+  `updating`, `failed`; `note`); the page does not show it yet, apart from the line that says
+  a release is available.
 - **Update and restart.** When the server may change things (the management API's rule:
   loopback, or an API key) and the release has a binary for this platform, the line has an
   *Update and restart* button. The server downloads the release's archive, replaces its own
@@ -269,6 +290,13 @@ available*), with a link to its release notes. The Models view shows the running
 `--update`) replaces GitHub's API with a JSON file or URL of the same shape (`tag_name`,
 `html_url`, `assets` with `name`, `browser_download_url`, `size`): for tests and mirrors. The
 answer of such a feed is not kept in the cache directory.
+
+What was checked of the update a server makes by itself: tests with a feed file and the
+updater replaced by a counter (`by_itself` in `src/server/web/update.rs`,
+`a_published_release_*` in `src/server/cluster/tests.rs`), with intervals of fractions of a
+second. They stop where the updater is called: no release was downloaded or installed by
+them, no server restarted, GitHub was not asked, and the production intervals (an hour, 5
+minutes) were not waited for.
 
 ## Management API
 
@@ -302,7 +330,7 @@ version, the models it can use and their load state, and is refused everything e
 | `POST /api/web/prompt-cache/clear` | removes snapshots: `{"model": ID}` (a model loaded since the start; 409 otherwise, as its snapshots cannot be told apart), `{"fingerprint": F}`, or `{}` for all of them; `"dir"` (one of the prompt-cache directories, else 400) limits it to that directory. Only `*.oxsnap` files directly in those directories are touched. Loaded idle models forget them too (a model busy meanwhile notices on its next restore). Answers `{removed, bytes}` |
 | `POST /api/web/caches/free` | `{"model": ID}` or `{}` (all): the models streamed from disk let go of the experts their part cache keeps between uses (dropped from the page cache in the background; read from storage again when next needed). Answers `{freed}` bytes |
 | `GET /api/web/opencode`, `POST /api/web/opencode/add`, `POST /api/web/opencode/remove`, `POST /api/web/opencode/plugin` | opencode's configuration and the chat models' entries in it: see [docs/server.md](server.md#opencode); only for requests from this machine |
-| `GET /api/web/update` | `{enabled, state, current, latest, newer, url, checked, checking, error, can_update, why_not, command, job}`: `state` is `checking`, `available`, `up_to_date`, `error`, `unknown`, `disabled` (`--no-update-check`) or `unsupported` (a build without the `update` feature); `url` the release notes; `checked` the Unix time of the answer; `can_update` whether `POST` would install it, else `why_not` and `command` (`oxinfer --update`); `job` the update started from the GUI, if any |
+| `GET /api/web/update` | `{enabled, state, current, latest, newer, url, checked, checking, error, can_update, why_not, command, job, auto}`: `state` is `checking`, `available`, `up_to_date`, `error`, `unknown`, `disabled` (`--no-update-check`) or `unsupported` (a build without the `update` feature); `url` the release notes; `checked` the Unix time of the answer; `can_update` whether `POST` would install it, else `why_not` and `command` (`oxinfer --update`); `job` the update started from the GUI (or by the server itself), if any; `auto` the update the server makes by itself (see [Updates](#updates)) |
 | `POST /api/web/update` | installs the latest release and restarts into it (see [Updates](#updates)); answers the job: `state` (`checking`, `downloading`, `restarting`, `updated`: installed, restart by hand; `up_to_date`, `error`), `version`, `file`, `size`, `message`, `error`, `started`. 403 when read-only (`read_only`) or turned off (`update_check_off`), 409 while busy (`busy`) or when this process cannot replace itself (`cannot_update`); a job already running (or done, waiting for a restart) is returned as it is |
 
 ### Security
@@ -351,7 +379,8 @@ without `web=1`). In C (`include/oxinfer.h`): `oxi_cache_list`,
 `oxi_server_unload_model`, `oxi_server_clear_prompt_cache`, `oxi_server_free_caches`, and `web=1` in the options of `oxi_server_new` serves the
 GUI and the management API from an embedding application (`update_check=0` there turns the
 release check off; such a server never replaces an executable). `oxinfer::server::web::allow_self_update`
-is what lets `oxinfer web` replace and restart itself. The engine and the C API make no update
+is what lets `oxinfer serve` and `oxinfer web` replace and restart themselves, from the GUI and
+by themselves (`auto_update=0`: from the GUI only). The engine and the C API make no update
 check of their own.
 
 "Last used" is when oxinfer last loaded the model: each load writes the time into a small
