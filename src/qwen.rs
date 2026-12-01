@@ -593,6 +593,12 @@ pub struct QwenSession {
     /// derived from the vision spans (for pipelines that pass their own `position_ids`; prompt
     /// passes of several tokens).
     pub positions: Option<Vec<[usize; 3]>>,
+    /// The cached positions each token of the next pass attends, by its index in the pass (None:
+    /// all up to its own). A padded prompt as transformers runs it with an attention mask: a
+    /// padding token sees the prompt's tokens and no padding (FLUX.2's text conditioning, see
+    /// `crate::flux2`). Multi-token CPU passes only: set `capture` with it, which keeps a pass
+    /// off the device plans.
+    pub attend: Option<Box<Attend>>,
     /// DeepStack vision features (Qwen3-VL): `(layer, position, [n, hidden])` rows added to the
     /// residual stream of the `n` tokens from sequence index `position` after `layer` (the
     /// outputs recorded for `capture` are the layer's own, before the addition). Multi-token
@@ -617,6 +623,10 @@ pub(crate) struct Checkpoint {
     /// `(recurrent, conv)` of each recurrent layer, in layer order.
     states: Vec<(Vec<f32>, Vec<f32>)>,
 }
+
+/// The attention lists of a session's next pass (see [`QwenSession::attend`]).
+#[derive(Clone, Debug, Default)]
+pub struct Attend(pub Vec<Option<Vec<u32>>>);
 
 /// The DeepStack rows of a session (see [`QwenSession::deepstack`]).
 #[derive(Clone, Debug, Default)]
@@ -1485,6 +1495,7 @@ impl<'a> QwenModel<'a> {
             capture: Vec::new(),
             captured: Vec::new(),
             positions: None,
+            attend: None,
             deepstack: None,
             exp: self.exp.as_ref().map(|e| Box::new(e.new_session(cfg))),
             checkpoints: Vec::new(),
@@ -2775,7 +2786,10 @@ impl<'a> QwenModel<'a> {
                     sess.gpu_states_kept = false;
                     self.gdn_forward(gd, sess.gdn[l].as_mut().unwrap(), rec, &hn, t, &mut y)
                 }
-                Mixer::Attn(at) => self.attn_forward(at, sess.kv[l].as_mut().unwrap(), &hn, t, start, &cos, &sin, &mut y),
+                Mixer::Attn(at) => {
+                    let sel = sess.attend.as_deref().map(|a| &a.0[..]).filter(|s| s.len() == t);
+                    self.attn_forward_sel(at, sess.kv[l].as_mut().unwrap(), &hn, t, start, &cos, &sin, sel, &mut y)
+                }
                 Mixer::Lightning(lt) => {
                     let rec = if record {
                         Some(sess.rec[l].lightning.get_or_insert_with(Default::default))
