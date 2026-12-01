@@ -1432,6 +1432,10 @@ impl Cluster {
                     return Ok(x);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(e),
+                // This process has no descriptor left: nothing is known of the address, and
+                // the next one would fail the same way. (Held against the member, it would be
+                // asked for reverse links: more connections still.)
+                Err(e) if super::fdlimit::exhausted(&e) => return Err(e),
                 Err(e) => {
                     let mut st = lock(&self.st);
                     if let Some(m) = st.members.get_mut(id) {
@@ -2231,6 +2235,18 @@ impl Cluster {
         let result = self.dial_addr(&ident, &addr, id.as_deref(), "http", &Value::Null, CONNECT);
         let mut found: Option<String> = None;
         match result {
+            // (No descriptor left in this process: the address was not tried.)
+            Err(e) if super::fdlimit::exhausted(&e) => {
+                let mut st = lock(&self.st);
+                let slot = match &id {
+                    Some(id) => st.members.get_mut(id).and_then(|x| x.addrs.get_mut(&addr)),
+                    None => st.seeds.get_mut(&addr),
+                };
+                if let Some(s) = slot {
+                    (s.probing, s.tried) = (false, Some(Instant::now()));
+                }
+                return;
+            }
             Err(e) => {
                 m.ok = Some(false);
                 m.error = Some(e.to_string());
