@@ -146,6 +146,7 @@ optional.
 | [Stable Diffusion 3 / 3.5](docs/sd3.md) | text to image, image to image |
 | [FLUX.1](docs/flux.md) | Kontext editing, schnell / dev, Fill, Canny / Depth, Redux |
 | [Chroma](docs/chroma.md) | Chroma1-HD text to image (a FLUX.1 [schnell] derivative with true guidance), GGUF transformers |
+| [FLUX.2 [klein]](docs/flux2.md) | FLUX.2-klein-4B text to image in 4 steps and editing from reference images (Qwen3-4B conditioning); GGUF and single-file transformers |
 | [Qwen-Image, Qwen-Image-Edit and Qwen-Image-2.1](docs/qwen-image.md) | editing, text to image, ControlNet, layers; Qwen-Image-2.1 / 2.1-Turbo |
 | [MOSS-Image and Kromoss](docs/moss-image.md) | text to image with Qwen3.5-9B conditioning; LoRA / LoKr, DMD turbo LoRAs, curated presets (`--preset kromoss-famegrid`) |
 | [Nemotron-Labs-Image](docs/nemotron-image.md) | autoregressive text to image on a 30B-A3B Nemotron-H (visual tokens rendered by its ViT tokenizer); the float32 release and its GGUFs, Metal decoding |
