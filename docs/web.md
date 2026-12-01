@@ -48,6 +48,29 @@ whichever they are given. `web/src/lib/api.js` is the client of the server (the 
 streamed chat, server-sent events). In native mode the page is titled `oxinfer on HOSTNAME` (the
 machine's name, from `/api/web/info`'s `hostname`).
 
+The pages are in two levels (`web/src/components/NavBar.vue`). The top row has six entries:
+**Models**, **Chat**, **Create** (Image, Video), **Audio** (Transcribe, Speak, Voice chat),
+**Tools** (Embed, Connect apps) and **Server** (Status, Cluster, API keys). Models and Chat are
+pages; the four others are groups, and the pages of the group shown are a second row under the
+first, with the group and the page both marked. A group opens on the page last used in it (kept
+in the browser's session storage, so it holds across a reload of the tab), on its first page
+before that.
+
+- A group with a single page for this backend and this key shows as that page: the wasm site has
+  Chat and Image and no second row, and a user key has Chat, Create, Audio and Embed.
+- Every page has its address, `?mode=NAME`, with the names the flat row of tabs had (`models`,
+  `chat`, `image`, `video`, `transcribe`, `speak`, `voice`, `embed`, `connect`, `status`,
+  `cluster`, `keys`): the entries are links to them, and the address follows the page shown.
+  Without `mode`, an admin lands on Chat when a chat model is loaded and on Models otherwise; a
+  name that is not a page of this backend and key gives the same page.
+- Cluster is listed whether or not the server is in a cluster: it is also the page where it
+  takes part in one or joins one.
+- A dot beside Models says that a download or a load is under way, one beside Cluster (and
+  beside Server while another group is shown) that a member of the cluster does not answer
+  (down, unreachable or incompatible). Both come from what the page already polls.
+- On a phone the top row takes two rows of three, the second row comes right under it, and the
+  page does not scroll sideways.
+
 | View | |
 |---|---|
 | **Models** | this computer (memory, the memory budget, one line per accelerator: the CPU with its SIMD features, each GPU with its memory, unified or not, and whether it runs prefill and decode, or that there is none, and the Neural Engine on Apple systems), the cache's disk (free and total), the models in use with their load state, the downloads, the [catalog](cli.md#what-runs-on-this-machine) grouped by kind (chat, vision-language, images, speech to text, text to speech, embeddings, video) with the download size, the memory of the recommended precision, whether it fits this machine, the accelerator it uses here (`GPU (Metal) prefill + decode`, `GPU (CUDA) prefill, CPU decode`, `CPU`, ...) and its estimated speed, whether it is downloaded and the notes; any other model by its spec; the downloaded models with size, kind, last use, `catalog` / `in use` / `downloading` / `incomplete` marks, *Load…* and *Delete* (after a confirmation; refused while the model is loaded or downloading) |
@@ -61,7 +84,19 @@ machine's name, from `/api/web/info`'s `hostname`).
 | **Embed** | a query against texts, one per line, ranked by cosine similarity, with the prompt name and Matryoshka dimensions |
 | **Status** | what the server is doing, refreshed every second while shown (`GET /api/web/activity`): the requests running (id, kind, model, what it does: waiting for the model, loading, reading the prompt with its progress, generating, *Step N of M*; time, tokens, tokens per second, the client) and those waiting for their model, each with *Cancel*; the running video jobs; the loaded models (state, device, memory and GPU memory, how they stream from disk: resident weights, the experts cached and their hit rate, the page-cache budget; when they were loaded) with *Unload* (*Stop and unload* when a request uses one: its requests are cancelled first, after a confirmation) and *Free cache* for a streamed model's cached experts; the server (version, uptime, address, requests served and cancelled), this process (CPU use, memory, peak, GPU memory allocated) and the machine (memory, free memory, memory pressure), the models' memory against the budget; the prompt cache per directory and model (snapshots, tokens, size, last use) with *Clear* per model and *Clear all*; the last 20 requests finished with how they ended |
 | **Cluster** | this server's part in a [cluster](cluster.md): see [The Cluster page](#the-cluster-page) |
-| **Keys** | the [API keys](server.md#api-keys): making one (shown once), the list, revoking; for an admin (see [The Keys page](#the-keys-page)) |
+| **API keys** | the [API keys](server.md#api-keys): making one (shown once), the list, revoking; for an admin (see [The Keys page](#the-keys-page)) |
+
+The navigation was checked in headless Chrome (151) against servers started from this build
+on one machine, none of them in a cluster and with no model downloaded: as an admin, each of the
+twelve addresses opened on its page with the group and the page marked, at 1280 pixels wide;
+the masthead in light and dark at 1800, 1280, 768, 375 and 320 pixels, without sideways scroll;
+the groups clicked (Audio returned to Voice chat after a visit to Chat, and after a reload);
+the entries reached with Tab and followed with Enter; a server that wants a key (the form under
+the navigation); a user key (the four entries, its seven addresses, and `?mode=keys` giving
+Chat); the wasm site as `vite preview` serves it (Chat and Image, `?mode=video` giving Chat).
+The two dots were seen with the page's status answers rewritten in the browser to hold a
+download and a member that is down, not with a real download or a real cluster. Not looked at:
+another browser, a touch screen, a screen reader.
 
 Each view has a model picker: the server's models of that kind, their state (loaded, loading
 with its progress, an error), *Load now* / *Unload*, and the downloaded models of that kind not
@@ -128,7 +163,7 @@ list must be loaded once from the GUI, or given with `--model`).
 
 ### The Keys page
 
-The Keys tab is the server's [API keys](server.md#api-keys), a view of `GET /v1/keys` for an
+The API keys page (under Server) is the server's [API keys](server.md#api-keys), a view of `GET /v1/keys` for an
 admin: a form to make a key (a name, and the role with what each may do), the keys in use (name,
 role, id, when it was made and last used, *Revoke* after a confirmation) and the revoked ones.
 A new key is shown once, in a panel with *Copy*, with the notes that apply: that it cannot be
@@ -138,7 +173,7 @@ a cluster the page says that the keys are every member's.
 
 With a user key the page shows the views that run models (Chat, Image, Transcribe, Speak, Voice
 chat, Video, Embed) with the models that key can use, and none of Models, Connect apps,
-Status, Cluster and Keys; the model pickers have no *Load now*, *Unload* or catalog link. The
+Status, Cluster and API keys; the model pickers have no *Load now*, *Unload* or catalog link. The
 server refuses the rest whatever the page shows. The form that asks for a key takes either kind.
 
 Checked in headless Chrome against a server on this machine (in a cluster of two): the Keys
@@ -151,7 +186,7 @@ page in another browser, the first-key and plain-HTTP notes, a server with many 
 
 ### The Cluster page
 
-The Cluster tab is the server's part in a [cluster](cluster.md), a view of `GET /v1/cluster`
+The Cluster page (under Server) is the server's part in a [cluster](cluster.md), a view of `GET /v1/cluster`
 read every two seconds (while a page reads it, the server polls the other members every two
 seconds, as it does when something is in motion; an idle cluster nobody looks at polls every
 fifteen):
