@@ -3864,10 +3864,10 @@ impl Engine {
             bail!("LFM3-Omni speech needs the plain decoder (no speculative decoding)");
         };
         let model: &'static QwenModel<'static> = model;
-        // The codec (`audio_tokenizer/`) is not part of the model's download: fetched on first use
-        // for a repo in the download cache (`org--name`).
+        // The codec (`audio_tokenizer/`) comes with the model's download; a cache filled before
+        // it did lacks it: fetched on first use for a repo in the download cache (`org--name`).
         #[cfg(feature = "hf")]
-        if self.omni_voice.is_none() && !self.info.path.join("audio_tokenizer").join("config.json").is_file() {
+        if self.omni_voice.is_none() && !self.info.path.join(crate::lfm3_omni::CODEC_DIR).join("config.json").is_file() {
             let dir = &self.info.path;
             let repo = dir
                 .file_name()
@@ -3875,7 +3875,7 @@ impl Engine {
                 .and_then(|n| n.split_once("--"))
                 .map(|(org, name)| format!("{org}/{name}"));
             if let (Some(repo), Some(root)) = (repo, dir.parent()) {
-                crate::hf::resolve_prefix(&repo, "audio_tokenizer", Some(root))
+                crate::hf::resolve_prefix(&repo, crate::lfm3_omni::CODEC_DIR, Some(root))
                     .with_context(|| format!("{repo}: the codec (audio_tokenizer/)"))?;
             }
         }

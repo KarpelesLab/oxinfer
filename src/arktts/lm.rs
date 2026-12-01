@@ -34,7 +34,7 @@ fn d_ras_top_p() -> f32 {
     0.9
 }
 fn d_codec_file() -> String {
-    "codec.pth".into()
+    super::CODEC_FILE.into()
 }
 fn d_rate() -> u32 {
     44100

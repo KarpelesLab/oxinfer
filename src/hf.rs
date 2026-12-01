@@ -1028,6 +1028,12 @@ const LAYOUTS: &[Layout] = &[
     crate::ltx::repo_files,
 ];
 
+/// Parts of a model that its family's loader reads from the same repository beside the
+/// transformers checkpoint, fetched with it when the repository has them: single files and
+/// whole folders, each named by its family's constant (which the loader reads them by).
+const EXTRA_FILES: &[&str] = &[crate::fish::CODEC_FILE, crate::arktts::CODEC_FILE];
+const EXTRA_FOLDERS: &[&str] = &[crate::lfm3_omni::CODEC_DIR, crate::nemotron_image::TOKENIZER_DIR];
+
 /// The files a fetch of the repository takes (besides the small ones `meta` reads).
 fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -> Result<Vec<String>> {
     let mut names: Vec<&str> = list.keys().map(String::as_str).collect();
@@ -1152,6 +1158,15 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
         );
     } else {
         bail!("{repo}: no safetensors or pytorch_model.bin weights found");
+    }
+    for f in EXTRA_FILES {
+        if list.contains_key(*f) && !files.iter().any(|g| g == f) {
+            files.push(f.to_string());
+        }
+    }
+    for folder in EXTRA_FOLDERS {
+        let pre = format!("{folder}/");
+        files.extend(names.iter().filter(|n| n.starts_with(&pre)).map(|n| n.to_string()));
     }
     Ok(files)
 }
@@ -1577,6 +1592,48 @@ mod tests {
         assert_eq!(
             crate::model_cache::folder_name("Lightricks/LTX-2.5").unwrap(),
             crate::model_cache::folder_name(f::MIRROR).unwrap()
+        );
+    }
+
+    #[test]
+    fn family_extras() {
+        // fishaudio/drama-3, Edge0/Audio8-TTS-Realistic-Air: the codec beside the checkpoint.
+        let got = files_of(&["README.md", "codec.pth", "config.json", "model.safetensors", "tokenizer.json"]).unwrap();
+        assert_eq!(got, ["config.json", "tokenizer.json", "model.safetensors", "codec.pth"]);
+        // LiquidAI/LFM3-Omni-2B: the codec's folder.
+        let got = files_of(&[
+            "audio_tokenizer/config.json",
+            "audio_tokenizer/model.safetensors",
+            "config.json",
+            "model.safetensors",
+            "modeling_lfm3.py",
+        ])
+        .unwrap();
+        assert_eq!(
+            got,
+            [
+                "config.json",
+                "model.safetensors",
+                "audio_tokenizer/config.json",
+                "audio_tokenizer/model.safetensors"
+            ]
+        );
+        // nvidia/Nemotron-Labs-Image-30B-A3B: the image tokenizer's folder.
+        let got = files_of(&[
+            "Nemotron-Labs-Image-Tokenizer/config.json",
+            "Nemotron-Labs-Image-Tokenizer/model.safetensors",
+            "config.json",
+            "model.safetensors",
+        ])
+        .unwrap();
+        assert!(
+            got.iter().any(|f| f == "Nemotron-Labs-Image-Tokenizer/model.safetensors"),
+            "{got:?}"
+        );
+        // A repository without them takes nothing more.
+        assert_eq!(
+            files_of(&["config.json", "model.safetensors"]).unwrap(),
+            ["config.json", "model.safetensors"]
         );
     }
 

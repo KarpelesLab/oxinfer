@@ -98,7 +98,7 @@ impl Voice {
     /// them) and the codec from `dir/audio_tokenizer`.
     pub fn load(dir: &Path, files: &'static ModelFiles) -> Result<Self> {
         let speech = Speech::load(OmniConfig::load(dir)?, files)?;
-        let codec_dir = dir.join("audio_tokenizer");
+        let codec_dir = dir.join(super::CODEC_DIR);
         let codec_files = Box::new(ModelFiles::open(&codec_dir, true).with_context(|| format!("the codec in {}", codec_dir.display()))?);
         // SAFETY: the box's heap block does not move, and the decoder borrowing it is declared
         // (and so dropped) before it.

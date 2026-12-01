@@ -23,6 +23,10 @@
 //! Not implemented: video input, the streaming encoder and live transcription, audio to codes
 //! (the codec's encoder), speech frames in the prompt (earlier spoken turns), batches.
 
+/// The codec's folder in the repository, beside the checkpoint (a download takes it with the
+/// weights: [`crate::hf`]'s extra folders).
+pub const CODEC_DIR: &str = "audio_tokenizer";
+
 pub mod audio;
 pub(crate) mod blocks;
 pub mod codec;

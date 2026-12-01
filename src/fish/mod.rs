@@ -58,6 +58,9 @@ use tower::{Tower, TowerConfig, TowerState};
 
 /// The repository of the released model.
 pub const REPO: &str = "fishaudio/drama-3";
+/// The codec's file, beside the checkpoint in the repository (a download takes it with the
+/// weights: [`crate::hf`]'s extra files).
+pub const CODEC_FILE: &str = "codec.pth";
 
 const TTS_INSTRUCTION: &str = "convert the provided text to speech";
 const REFERENCE_INSTRUCTION: &str = "convert the provided text to speech reference to the following:";
@@ -564,8 +567,8 @@ impl Drama {
     pub fn load(model: &str, opts: &DramaOptions) -> Result<Self> {
         let dir = crate::engine::resolve_model(model, opts.cache_dir.as_deref())?;
         #[cfg(feature = "hf")]
-        if !dir.join("codec.pth").is_file() && !Path::new(model).is_dir() {
-            crate::hf::resolve_files(model, &["codec.pth"], opts.cache_dir.as_deref())?;
+        if !dir.join(CODEC_FILE).is_file() && !Path::new(model).is_dir() {
+            crate::hf::resolve_files(model, &[CODEC_FILE], opts.cache_dir.as_deref())?;
         }
         Self::load_dir(&dir, opts)
     }
@@ -600,7 +603,7 @@ impl Drama {
         if band != tcfg.vocab_size || top.semantic_end_token_id as usize >= cfg.vocab_size {
             bail!("{}: the semantic band does not match the tower's vocabulary", dir.display());
         }
-        let codec_path = dir.join("codec.pth");
+        let codec_path = dir.join(CODEC_FILE);
         if !codec_path.is_file() {
             bail!("{}: the codec is missing (codec.pth of {REPO})", codec_path.display());
         }

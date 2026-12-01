@@ -43,6 +43,9 @@ use std::sync::{Arc, Mutex};
 
 /// The repository of the released model.
 pub const REPO: &str = "Edge0/Audio8-TTS-Realistic-Air";
+/// The codec's file, beside the checkpoint in the repository, unless `config.json` names
+/// another (a download takes it with the weights: [`crate::hf`]'s extra files).
+pub const CODEC_FILE: &str = "codec.pth";
 
 /// Frames between two pieces of streamed audio (about 1.5 s).
 const STREAM_FRAMES: usize = 32;
@@ -296,7 +299,7 @@ impl Arktts {
                     "generation_config.json",
                     "tokenizer.json",
                     "model.safetensors",
-                    "codec.pth",
+                    CODEC_FILE,
                 ];
                 crate::hf::resolve_files(model, &names, opts.cache_dir.as_deref())?
             }
