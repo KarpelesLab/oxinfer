@@ -1,6 +1,7 @@
 //! What the cluster does by itself: a model that fits no member is split between two
 //! ([`split_for`] on the member that takes the request, [`serve_split`] on the one that runs the
-//! last layers), a member behind the others' version drains and updates ([`tick`]), and each
+//! last layers), a member behind the others' version or behind the latest published release
+//! drains and updates ([`tick`]), and each
 //! member keeps the few figures of its load that the others and the GUI are shown.
 
 use super::super::{Api, ApiRequest, ApiResult, ModelSpec, activity, learn, registry};
@@ -79,6 +80,10 @@ struct State {
     note: Option<String>,
     upgrade_state: &'static str,
     newest: Option<String>,
+    /// The published release newer than this member, when its own check found one
+    /// (`web::published_release`), and whether that is why it updates (no member runs newer).
+    published: Option<String>,
+    for_release: bool,
     next_try: Option<Instant>,
     samples: VecDeque<(Instant, u64)>,
     rate: f64,
@@ -122,7 +127,9 @@ impl Auto {
     }
 
     /// `node.upgrade` of the advertisement: whether the node updates itself when behind, and
-    /// where it is in that.
+    /// where it is in that. `newest` is the newest version a member runs, `published` the
+    /// newer release this node's own check found, `reason` which of the two it updates for
+    /// (`member`, `release`).
     pub fn upgrade_json(&self, _c: &Cluster, api: &Api) -> Value {
         let can = self.can_update(api);
         let st = lock(&self.st);
@@ -131,6 +138,12 @@ impl Auto {
             "blocked": can.err(),
             "state": if st.upgrade_state.is_empty() { "current" } else { st.upgrade_state },
             "newest": st.newest,
+            "published": st.published,
+            "reason": match (st.for_release, st.newest.is_some() || st.published.is_some()) {
+                (_, false) => None,
+                (true, _) => Some("release"),
+                (false, _) => Some("member"),
+            },
             "note": st.note,
         })
     }
@@ -676,7 +689,9 @@ pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
     upgrade(c, api);
 }
 
-/// A member that sees a newer oxinfer in the cluster updates itself once it has no work: it
+/// A member that sees a newer oxinfer in the cluster, or whose own release check found a newer
+/// published release (`web::published_release`: no member needs to run it yet), updates itself
+/// once it has no work: it
 /// first tells the others it is draining, so that they stop sending it requests, and one member
 /// does so at a time (the one with the lowest node id among those ready).
 fn upgrade(c: &Arc<Cluster>, api: &Arc<Api>) {
@@ -698,18 +713,31 @@ fn upgrade(c: &Arc<Cluster>, api: &Arc<Api>) {
         }
         st.draining = draining;
     };
-    lock(&a.st).newest = newest.clone();
-    let Some(newest) = newest else {
-        return set("current", None, false);
+    // What this member's own check found (compared with the version it says it runs).
+    let published = super::super::web::published_release(api).filter(|(v, _)| super::peer::version_fields(v) > mine);
+    let for_release = newest.is_none() && published.is_some();
+    {
+        let mut st = lock(&a.st);
+        st.newest = newest.clone();
+        st.published = published.as_ref().map(|p| p.0.clone());
+        st.for_release = for_release;
+    }
+    // A newer member first: what it runs is what the cluster is moving to.
+    let (newest, cannot) = match (newest, published) {
+        (Some(n), _) => (n, None),
+        (None, Some(p)) => p,
+        (None, None) => return set("current", None, false),
+    };
+    let what = if for_release {
+        format!("oxinfer {newest} is published")
+    } else {
+        format!("oxinfer {newest} is in the cluster")
     };
     if let Err(why) = a.can_update(api) {
-        return set(
-            "blocked",
-            Some(format!(
-                "oxinfer {newest} is in the cluster; this member does not update itself: {why}"
-            )),
-            false,
-        );
+        return set("blocked", Some(format!("{what}; this member does not update itself: {why}")), false);
+    }
+    if let Some(why) = cannot {
+        return set("blocked", Some(format!("{what}; this member cannot install it: {why}")), false);
     }
     if lock(&a.st).next_try.is_some_and(|t| Instant::now() < t) {
         let note = lock(&a.st).note.clone();
@@ -753,7 +781,7 @@ fn upgrade(c: &Arc<Cluster>, api: &Arc<Api>) {
         st.upgrade_state = "upgrading";
     }
     if api.opts.log {
-        eprintln!("[cluster: oxinfer {newest} is in the cluster and this member is idle: updating]");
+        eprintln!("[cluster: {what} and this member is idle: updating]");
     }
     let updater = lock(&a.st).updater.clone();
     let job = match updater {
@@ -764,7 +792,8 @@ fn upgrade(c: &Arc<Cluster>, api: &Arc<Api>) {
     let state = job.get("state").and_then(Value::as_str).unwrap_or("error");
     let note = match state {
         "up_to_date" => format!(
-            "oxinfer {newest} is in the cluster, but the latest published release ({}) is not newer than this member's {}",
+            "{}the latest published release ({}) is not newer than this member's {}",
+            if for_release { String::new() } else { format!("{what}, but ") },
             job.get("version").and_then(Value::as_str).unwrap_or("?"),
             c.version()
         ),

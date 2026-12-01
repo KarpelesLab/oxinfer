@@ -328,10 +328,16 @@ pub struct ServerOptions {
     /// across restarts and between servers that share it.
     pub thinking_key: Option<String>,
     /// The web GUI tells when a newer oxinfer release is out (key `update_check`, default on;
-    /// `--no-update-check`): at most one anonymous request to GitHub's release API every few
-    /// hours, made in the background (see [`web`], `GET /api/web/update`). Off: no request, and
-    /// no update from the GUI.
+    /// `--no-update-check`): at most one anonymous request to GitHub's release API an hour,
+    /// made in the background (see [`web`], `GET /api/web/update`). Off: no request, and
+    /// no update from the GUI or by itself.
     pub update_check: bool,
+    /// A server that is the oxinfer program (`oxinfer serve` / `web`: see
+    /// [`web::allow_self_update`]) looks for a newer release by itself and, once idle, installs
+    /// it and restarts into it (key `auto_update`, default on; `--no-auto-update`). Off: the
+    /// check and the GUI's button stay, nothing is installed unasked. Needs
+    /// [`ServerOptions::update_check`].
+    pub auto_update: bool,
     /// Where that check reads the latest release (key `update_feed`): a JSON file or an
     /// `http(s)://` URL in the shape of GitHub's release API; default `$OXINFER_UPDATE_FEED`,
     /// else GitHub (see `update::latest_from`). For tests and mirrors.
@@ -406,6 +412,7 @@ impl Default for ServerOptions {
             web: false,
             thinking_key: None,
             update_check: true,
+            auto_update: true,
             update_feed: None,
             auto_models: false,
             idle_unload: Some(std::time::Duration::from_secs(30 * 60)),
@@ -460,6 +467,7 @@ impl ServerOptions {
         "web",
         "thinking_key",
         "update_check",
+        "auto_update",
         "update_feed",
         "auto_models",
         "idle_unload_min",
@@ -531,6 +539,7 @@ impl ServerOptions {
             "web" => self.web = parse_bool(key, value)?,
             "thinking_key" => self.thinking_key = opt_str(value),
             "update_check" => self.update_check = parse_bool(key, value)?,
+            "auto_update" => self.auto_update = parse_bool(key, value)?,
             "update_feed" => self.update_feed = opt_str(value),
             "auto_models" => self.auto_models = parse_bool(key, value)?,
             "idle_unload_min" => {

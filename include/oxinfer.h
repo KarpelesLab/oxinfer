@@ -1361,8 +1361,10 @@ typedef int (*oxi_bytes_fn)(void *user, const char *data, size_t len);
  *   thinking_key=KEY     key of the HMAC signatures of /v1/messages thinking blocks, checked
  *                        when clients send them back (default: random per server)
  *   update_check=0|1     with web=1: the GUI tells when a newer oxinfer release is out (default
- *                        1: one anonymous GitHub request at most every 6 hours, when the GUI
+ *                        1: one anonymous GitHub request an hour at most, when the GUI
  *                        asks; 0: none). An embedding application is never updated by it.
+ *   auto_update=0|1      oxinfer serve / web only: install a newer release unasked once idle
+ *                        (default 1); no effect on a server made through this API.
  *   update_feed=PATH|URL with web=1: read the latest release from there instead of GitHub
  *   auto_models=0|1      requests may name models not listed: a repo id (org/name,
  *                        org/name:QUANT) or a catalog preset is fetched if it fits on the disk

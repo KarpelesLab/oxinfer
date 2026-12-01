@@ -88,8 +88,11 @@ options:\n\
 \x20 --allow-sleep         macOS: let the machine sleep while the server runs (by default the\n\
 \x20                       server holds a wake assertion with caffeinate(8) for as long as it\n\
 \x20                       runs, so that an idle Mac stays reachable; no effect elsewhere)\n\
-\x20 --no-update-check     do not ask GitHub for the latest release (the GUI tells when a newer\n\
-\x20                       oxinfer is out, checking at most every 6 hours, and can install it)\n\
+\x20 --no-update-check     do not ask GitHub for the latest release (asked at most once an\n\
+\x20                       hour: the GUI tells when a newer oxinfer is out, and the server\n\
+\x20                       installs it and restarts into it once idle); nothing is installed\n\
+\x20 --no-auto-update      keep the check and the GUI's Update button, but install nothing\n\
+\x20                       unasked\n\
 \x20 --quiet               no request log";
 
 const DEFAULT_PORT: u16 = 8080;
@@ -213,7 +216,8 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
     o.set("listen", addr)?;
     let api = Api::new(o.clone())?;
     let running = http::start(api.clone())?;
-    // The GUI may update this executable, then start the new one on the same address.
+    // The GUI may update this executable, then start the new one on the same address; so does
+    // the server by itself, once idle, when a newer release is out (`--no-auto-update`: not).
     let addr = running.addr();
     oxinfer::server::web::allow_self_update(&api, Some(Box::new(move |exe| restart(exe, addr))));
     let url = running.url();

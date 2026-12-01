@@ -8,6 +8,14 @@
 //! directory (`update-release.json`, like `--auto-update`'s stamp), so restarts do not ask again.
 //! `update_check=0` (`--no-update-check`) makes no request at all.
 //!
+//! A server that is the oxinfer program also asks by itself ([`poll`], from a thread that
+//! [`allow_self_update`] starts): the same check, the same stamp, the same budget of one request
+//! per [`CHECK_EVERY`]. When the release is newer and can be installed here, the server installs
+//! it once it is idle and restarts into it: outside a cluster from that thread, after
+//! [`Pace::quiet`] without a request; in a cluster through the members' one-at-a-time update
+//! (`cluster::auto`, which reads [`published_release`]). `auto_update=0` (`--no-auto-update`)
+//! leaves the check and the GUI's button and installs nothing unasked.
+//!
 //! The update downloads the release's archive for this platform, replaces the running executable
 //! (`update::install`) and restarts into it through the [`Restart`] given to
 //! [`allow_self_update`] (`oxinfer web` gives one: the same arguments on the same address).
@@ -21,9 +29,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-/// The least time between two release checks.
+/// The least time between two release checks (`update::AUTO_INTERVAL`: GitHub allows 60
+/// unauthenticated requests an hour per address). Each check is put off by a random part of
+/// [`Pace::jitter`] more, so that the members of a cluster do not all ask at once.
 #[cfg_attr(not(feature = "update"), allow(dead_code))]
-pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+pub const CHECK_EVERY: Duration = Duration::from_secs(3600);
 /// The least time before another check after a failed one.
 #[cfg_attr(not(feature = "update"), allow(dead_code))]
 pub const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
@@ -36,6 +46,77 @@ pub const RESTART_ENV: &str = "OXINFER_WEB_RESTART";
 /// installed it: on Unix by `exec`, so it returns only on failure; elsewhere by starting it and
 /// exiting. An error is reported in the update's status ("restart oxinfer to use it").
 pub type Restart = Box<dyn Fn(&Path) -> anyhow::Result<()> + Send + Sync>;
+
+/// What installs an update in place of [`update_now`] (tests): the job's last state.
+#[cfg_attr(not(feature = "update"), allow(dead_code))]
+pub(crate) type Updater = Arc<dyn Fn(&Arc<Api>) -> Value + Send + Sync>;
+
+/// The intervals of the update a server makes by itself ([`poll`]).
+#[cfg_attr(not(feature = "update"), allow(dead_code))]
+struct Pace {
+    /// How often [`poll`] runs.
+    tick: Duration,
+    /// The first check is not made before this (and up to twice this) after the start.
+    first: Duration,
+    /// Each check is put off by a random time below this.
+    jitter: Duration,
+    /// Outside a cluster: how long no request must have run or ended before the restart, which
+    /// drops the loaded models (not between two turns of a conversation).
+    quiet: Duration,
+    /// Not again before this after an update that did not end in a restart.
+    retry: Duration,
+}
+
+#[cfg_attr(not(feature = "update"), allow(dead_code))]
+impl Pace {
+    /// `fast`: the short intervals of the tests (`ClusterOptions::fast`).
+    fn of(fast: bool) -> Pace {
+        let (ms, s) = (Duration::from_millis, Duration::from_secs);
+        if fast {
+            Pace {
+                tick: ms(50),
+                first: ms(0),
+                jitter: ms(0),
+                quiet: ms(400),
+                retry: CHECK_EVERY,
+            }
+        } else {
+            Pace {
+                tick: s(5),
+                first: s(30),
+                jitter: s(600),
+                quiet: s(300),
+                retry: CHECK_EVERY,
+            }
+        }
+    }
+}
+
+/// A random time below `d`.
+#[cfg_attr(not(feature = "update"), allow(dead_code))]
+fn random_below(d: Duration) -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    // (A fresh `RandomState` is keyed at random; no generator is needed for one number.)
+    let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    d.mul_f64((r >> 11) as f64 / (1u64 << 53) as f64)
+}
+
+/// Where the update a server makes by itself is ([`poll`]).
+#[derive(Default)]
+#[cfg_attr(not(feature = "update"), allow(dead_code))]
+struct Poll {
+    /// When the first check may start.
+    first: Option<Instant>,
+    /// When the server was last seen with work, and the requests it had served by then.
+    last_busy: Option<Instant>,
+    served: (u64, u64),
+    /// The release whose finding was logged.
+    told: Option<String>,
+    next_try: Option<Instant>,
+    /// `off`, `current`, `waiting`, `blocked`, `cluster`, `updating`, `failed`.
+    state: &'static str,
+    note: Option<String>,
+}
 
 /// What the last check found.
 #[derive(Default)]
@@ -58,8 +139,13 @@ struct Check {
 #[cfg_attr(not(feature = "update"), allow(dead_code))]
 pub(super) struct Updates {
     enabled: bool,
+    /// [`super::super::ServerOptions::auto_update`].
+    auto: bool,
+    fast: bool,
     feed: Option<String>,
     check: Arc<Mutex<Check>>,
+    poll: Mutex<Poll>,
+    updater: Mutex<Option<Updater>>,
     /// The update started from the GUI: `state` (`checking`, `downloading`, `restarting`,
     /// `updated`, `up_to_date`, `error`), `version`, `message`, `error`, `started`.
     job: Mutex<Option<Arc<Mutex<Value>>>>,
@@ -71,8 +157,12 @@ impl Updates {
     pub(super) fn new(opts: &super::super::ServerOptions) -> Self {
         Updates {
             enabled: opts.update_check,
+            auto: opts.auto_update,
+            fast: opts.cluster.fast,
             feed: opts.update_feed.clone(),
             check: Arc::new(Mutex::new(Check::default())),
+            poll: Mutex::new(Poll::default()),
+            updater: Mutex::new(None),
             job: Mutex::new(None),
             restart: OnceLock::new(),
         }
@@ -84,8 +174,36 @@ impl Updates {
 /// status says to restart oxinfer by hand. Never called (an application embedding the library
 /// or the C API), the GUI is told to run `oxinfer --update` instead. False when the server has no
 /// web GUI or this was called already.
-pub fn allow_self_update(api: &Api, restart: Option<Restart>) -> bool {
-    api.web.as_ref().is_some_and(|w| w.updates.restart.set(restart).is_ok())
+///
+/// With a `restart`, the server also looks for a newer release by itself from then on, and
+/// installs it once idle ([`poll`]; [`super::super::ServerOptions::auto_update`]).
+pub fn allow_self_update(api: &Arc<Api>, restart: Option<Restart>) -> bool {
+    let Some(w) = api.web.as_ref() else { return false };
+    let polls = restart.is_some() && w.updates.enabled && w.updates.auto;
+    if w.updates.restart.set(restart).is_err() {
+        return false;
+    }
+    #[cfg(feature = "update")]
+    if polls {
+        let (weak, tick) = (Arc::downgrade(api), Pace::of(w.updates.fast).tick);
+        let _ = std::thread::Builder::new().name("oxinfer-update-poll".into()).spawn(move || {
+            loop {
+                std::thread::sleep(tick);
+                let Some(api) = weak.upgrade() else { break };
+                poll(&api);
+            }
+        });
+    }
+    let _ = polls;
+    true
+}
+
+/// Replaces what installs an update when the server updates by itself (tests).
+#[cfg(all(test, feature = "update"))]
+pub(crate) fn set_updater(api: &Api, updater: Updater) {
+    if let Some(w) = api.web.as_ref() {
+        *lock(&w.updates.updater) = Some(updater);
+    }
 }
 
 fn unix(t: SystemTime) -> u64 {
@@ -134,6 +252,7 @@ pub(super) fn update_status(api: &Arc<Api>, w: &WebState) -> Value {
         "why_not": null,
         "command": "oxinfer --update",
         "job": job,
+        "auto": auto_json(api, u),
     });
     if u.enabled {
         fill(api, w, &mut v);
@@ -147,22 +266,42 @@ fn fill(_api: &Arc<Api>, _w: &WebState, v: &mut Value) {
     v["error"] = json!("this build has no release check (the `update` feature)");
 }
 
+/// `auto` of `GET /api/web/update`: whether the server installs a newer release by itself, and
+/// where it is in that.
+fn auto_json(api: &Api, u: &Updates) -> Value {
+    let on = u.auto && can_self_update(api).is_ok();
+    let p = lock(&u.poll);
+    json!({
+        "enabled": on,
+        "state": if !on || p.state.is_empty() { "off" } else { p.state },
+        "note": if on { p.note.clone() } else { None },
+    })
+}
+
+/// Starts a release check in the background when the last one is old enough and none runs.
+#[cfg(feature = "update")]
+fn start_check(api: &Api, u: &Updates, c: &mut Check) {
+    if c.checking || c.next.is_some_and(|n| Instant::now() < n) {
+        return;
+    }
+    c.checking = true;
+    let (check, feed) = (u.check.clone(), u.feed.clone());
+    let stamp = (u.feed.is_none() && std::env::var_os(crate::update::FEED_ENV).is_none())
+        .then(|| crate::model_cache::root(api.models.cache_dir()).join("update-release.json"));
+    let jitter = Pace::of(u.fast).jitter;
+    let spawned = std::thread::Builder::new()
+        .name("oxinfer-update-check".into())
+        .spawn(move || run_check(&check, feed.as_deref(), stamp.as_deref(), jitter));
+    if spawned.is_err() {
+        c.checking = false;
+    }
+}
+
 #[cfg(feature = "update")]
 fn fill(api: &Arc<Api>, w: &WebState, v: &mut Value) {
     let u = &w.updates;
     let mut c = lock(&u.check);
-    if !c.checking && c.next.is_none_or(|n| Instant::now() >= n) {
-        c.checking = true;
-        let (check, feed) = (u.check.clone(), u.feed.clone());
-        let stamp = (u.feed.is_none() && std::env::var_os(crate::update::FEED_ENV).is_none())
-            .then(|| crate::model_cache::root(api.models.cache_dir()).join("update-release.json"));
-        let spawned = std::thread::Builder::new()
-            .name("oxinfer-update-check".into())
-            .spawn(move || run_check(&check, feed.as_deref(), stamp.as_deref()));
-        if spawned.is_err() {
-            c.checking = false;
-        }
-    }
+    start_check(api, u, &mut c);
     let state = match (&c.latest, &c.error) {
         (None, _) if c.checking => "checking",
         (None, Some(_)) => "error",
@@ -191,9 +330,11 @@ fn fill(api: &Arc<Api>, w: &WebState, v: &mut Value) {
     v["why_not"] = json!(why_not);
 }
 
-/// One release check, from the stamp file when it is recent enough.
+/// One release check, from the stamp file when it is recent enough. The next one is due
+/// [`CHECK_EVERY`] after the answer was obtained (the stamp's age counts, so a restart does not
+/// ask early), plus a random time below `jitter`.
 #[cfg(feature = "update")]
-fn run_check(check: &Mutex<Check>, feed: Option<&str>, stamp: Option<&Path>) {
+fn run_check(check: &Mutex<Check>, feed: Option<&str>, stamp: Option<&Path>, jitter: Duration) {
     let cached = stamp.and_then(|s| {
         let age = std::fs::metadata(s).and_then(|m| m.modified()).ok()?;
         let since = age.elapsed().ok().filter(|d| *d < CHECK_EVERY)?;
@@ -227,12 +368,12 @@ fn run_check(check: &Mutex<Check>, feed: Option<&str>, stamp: Option<&Path>) {
             c.cannot = cannot;
             c.error = None;
             c.checked = Some(when);
-            c.next = Some(Instant::now() + wait);
+            c.next = Some(Instant::now() + wait + random_below(jitter));
         }
         Err(e) => {
             c.error = Some(format!("{e:#}"));
             c.checked = Some(SystemTime::now());
-            c.next = Some(Instant::now() + RETRY_AFTER);
+            c.next = Some(Instant::now() + RETRY_AFTER + random_below(jitter));
         }
     }
 }
@@ -387,6 +528,139 @@ pub(crate) fn busy_reason(api: &Api) -> Option<String> {
     api.web.as_ref().and_then(|w| busy(api, w))
 }
 
+/// The release the server is to install by itself: its version when the last check found one
+/// newer than this binary, and why it cannot be installed here if it cannot (no binary for this
+/// platform, an executable that cannot be replaced). None when there is none, when the server
+/// does not update itself ([`can_self_update`], `auto_update=0`), or when a release is
+/// installed already and waits for a restart by hand. Makes no request: [`poll`] keeps the
+/// check current.
+pub(crate) fn published_release(api: &Api) -> Option<(String, Option<String>)> {
+    let u = &api.web.as_ref()?.updates;
+    if !u.auto || can_self_update(api).is_err() {
+        return None;
+    }
+    let installed = lock(&u.job).as_ref().is_some_and(|j| lock(j)["state"] == "updated");
+    if installed {
+        return None;
+    }
+    let c = lock(&u.check);
+    c.newer.then(|| c.latest.clone()).flatten().map(|v| (v, c.cannot.clone()))
+}
+
+/// The periodic part of the update a server makes by itself (every [`Pace::tick`], from the
+/// thread [`allow_self_update`] starts): keeps the release check current and, outside a cluster,
+/// installs a newer release and restarts into it once the server has been without work for
+/// [`Pace::quiet`]. In a cluster the members' update does that, one member at a time
+/// (`cluster::auto`). An update that did not end in a restart is tried again [`Pace::retry`]
+/// later.
+#[cfg(feature = "update")]
+pub(crate) fn poll(api: &Arc<Api>) {
+    let Some(w) = api.web.as_ref() else { return };
+    let u = &w.updates;
+    let (pace, now, log) = (Pace::of(u.fast), Instant::now(), api.opts.log);
+    let set = |state: &'static str, note: Option<String>| {
+        let mut p = lock(&u.poll);
+        (p.state, p.note) = (state, note);
+    };
+    if !u.auto || can_self_update(api).is_err() {
+        return set("off", None);
+    }
+    // The check: not at the very start, then whenever the last answer is old enough.
+    let first = *lock(&u.poll)
+        .first
+        .get_or_insert_with(|| now + pace.first + random_below(pace.first));
+    if now >= first {
+        start_check(api, u, &mut lock(&u.check));
+    }
+    // What the server is doing, and whether a request ran since the last look.
+    let busy = if api.activity.requests().is_empty() {
+        busy(api, w)
+    } else {
+        Some("requests are running".to_string())
+    };
+    let served = api.activity.counters();
+    let quiet_for = {
+        let mut p = lock(&u.poll);
+        if busy.is_some() || p.served != served || p.last_busy.is_none() {
+            (p.last_busy, p.served) = (Some(now), served);
+        }
+        p.last_busy.map_or(Duration::ZERO, |t| now.saturating_duration_since(t))
+    };
+    let Some((version, cannot)) = published_release(api) else {
+        return set("current", None);
+    };
+    let told = lock(&u.poll).told.replace(version.clone());
+    if told.as_deref() != Some(version.as_str()) && log {
+        eprintln!(
+            "[update: oxinfer {version} is published (this is {}){}]",
+            crate::update::CURRENT,
+            match &cannot {
+                Some(why) => format!("; not installed: {why}"),
+                None => "; this server installs it once idle (--no-auto-update: not)".to_string(),
+            }
+        );
+    }
+    if let Some(why) = cannot {
+        return set("blocked", Some(format!("oxinfer {version} is published; not installed: {why}")));
+    }
+    if api.cluster.enabled() {
+        return set(
+            "cluster",
+            Some(format!(
+                "oxinfer {version} is published: the cluster's members update one at a time"
+            )),
+        );
+    }
+    if lock(&u.poll).next_try.is_some_and(|t| now < t) {
+        // (The state and its note say what happened.)
+        return;
+    }
+    // An update started from the GUI is the one that runs.
+    let running = lock(&u.job)
+        .as_ref()
+        .is_some_and(|j| lock(j)["state"].as_str().is_some_and(|s| RUNNING.contains(&s)));
+    if running {
+        return;
+    }
+    if let Some(why) = busy {
+        return set("waiting", Some(format!("updates to oxinfer {version} once idle ({why})")));
+    }
+    if quiet_for < pace.quiet {
+        return set(
+            "waiting",
+            Some(format!(
+                "updates to oxinfer {version} once no request has run for {} s",
+                pace.quiet.as_secs()
+            )),
+        );
+    }
+    set("updating", Some(format!("updating to oxinfer {version}")));
+    if log {
+        eprintln!("[update: oxinfer {version} is published and this server is idle: updating]");
+    }
+    let updater = lock(&u.updater).clone();
+    let job = match updater {
+        Some(f) => f(api),
+        None => update_now(api),
+    };
+    // Still here: nothing was installed, or the restart failed.
+    let note = match job["state"].as_str().unwrap_or("error") {
+        "up_to_date" => format!(
+            "the latest published release ({}) is not newer than this server's {}",
+            job["version"].as_str().unwrap_or("?"),
+            crate::update::CURRENT
+        ),
+        "updated" => job["message"].as_str().unwrap_or("installed: restart oxinfer").to_string(),
+        _ => format!("the update failed: {}", job["error"].as_str().unwrap_or("unknown error")),
+    };
+    if log {
+        eprintln!("[update: {note}; not tried again for {} min]", pace.retry.as_secs() / 60);
+    }
+    let mut p = lock(&u.poll);
+    (p.state, p.note) = ("failed", Some(note));
+    p.next_try = Some(Instant::now() + pace.retry);
+}
+
 /// The update of `POST /api/web/update`, run to its end on this thread: the job's last state
 /// (`up_to_date` when the feed has nothing newer, `error`, `updated` when the restart failed).
 /// On success the process is replaced and this does not return.
@@ -400,10 +674,232 @@ pub(crate) fn update_now(api: &Arc<Api>) -> Value {
     lock(&job).clone()
 }
 
+/// Makes the server look busy to an update (a model load that does not end), or ends that.
+#[cfg(test)]
+pub(crate) fn test_busy(api: &Api, on: bool) {
+    let mut loads = lock(&api.work.loads);
+    loads.retain(|l| l.id != "test-busy");
+    if on {
+        loads.push(Arc::new(super::LoadJob {
+            id: "test-busy".into(),
+            cancel: Default::default(),
+            started: Instant::now(),
+            st: Mutex::new(json!({"state": "loading"})),
+        }));
+    }
+}
+
+/// A release feed for tests: one release `tag` with a (never fetched) archive for this
+/// platform. None where no binary is published, or when the tests run offline.
+#[cfg(all(test, feature = "update"))]
+pub(crate) fn test_feed(dir: &Path, tag: &str) -> Option<String> {
+    let suffix = crate::update::platform_suffix()?;
+    #[cfg(feature = "hf")]
+    if crate::hf::offline() {
+        return None;
+    }
+    std::fs::create_dir_all(dir).unwrap();
+    let feed = dir.join(format!("release-{tag}.json"));
+    let rel = json!({
+        "tag_name": tag,
+        "html_url": "https://example.invalid/r",
+        "assets": [{
+            "name": format!("oxinfer-{tag}-{suffix}.tar.gz"),
+            "browser_download_url": "https://example.invalid/a",
+            "size": 3,
+        }],
+    });
+    std::fs::write(&feed, rel.to_string()).unwrap();
+    Some(feed.display().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::{ApiRequest, ServerOptions};
+
+    #[cfg(feature = "update")]
+    mod by_itself {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// A server outside any cluster, as `oxinfer serve` makes it, with the short intervals.
+        fn server(dir: &Path, more: &str, feed: &str) -> Arc<Api> {
+            let mut o = ServerOptions::from_pairs(&format!(
+                "web=1; log=0; learn_dir=none; cache_dir={}; update_feed={feed}{more}",
+                dir.display()
+            ))
+            .unwrap();
+            o.cluster.fast = true;
+            Api::new(o).unwrap()
+        }
+
+        /// Counts the updates that would have been installed; none is.
+        fn count(api: &Arc<Api>) -> Arc<AtomicUsize> {
+            let n = Arc::new(AtomicUsize::new(0));
+            let n2 = n.clone();
+            set_updater(
+                api,
+                Arc::new(move |_| {
+                    n2.fetch_add(1, Ordering::SeqCst);
+                    json!({"state": "error", "error": "no release is installed in a test"})
+                }),
+            );
+            n
+        }
+
+        fn auto(api: &Arc<Api>) -> Value {
+            update_status(api, api.web.as_ref().unwrap())["auto"].clone()
+        }
+
+        fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+            let t0 = Instant::now();
+            while !ok() {
+                assert!(t0.elapsed() < Duration::from_secs(60), "{what}: not after 60 s");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn restart() -> Option<Restart> {
+            Some(Box::new(|_| Ok(())))
+        }
+
+        #[test]
+        fn a_published_release_is_installed_once_idle() {
+            let dir = std::env::temp_dir().join(format!("oxinfer-web-auto-update-{}", std::process::id()));
+            let Some(feed) = test_feed(&dir, "v9999.0.0") else { return };
+            let api = server(&dir, "", &feed);
+            let calls = count(&api);
+            // Busy from the start: the release is found, and waits.
+            test_busy(&api, true);
+            assert!(allow_self_update(&api, restart()));
+            wait_for("the release is found and waits", || auto(&api)["state"] == "waiting");
+            let a = auto(&api);
+            assert_eq!(a["enabled"], true, "{a}");
+            assert!(a["note"].as_str().unwrap().contains("9999.0.0"), "{a}");
+            assert!(a["note"].as_str().unwrap().contains("test-busy is loading"), "{a}");
+            assert_eq!(published_release(&api), Some(("9999.0.0".into(), None)));
+            // (Longer than the quiet time.)
+            std::thread::sleep(Duration::from_millis(900));
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "not while busy");
+            // Idle: not at once (the quiet time counts from the last work), then once.
+            let t0 = Instant::now();
+            test_busy(&api, false);
+            wait_for("the updater runs", || calls.load(Ordering::SeqCst) == 1);
+            // (The work was last seen at the poll before it ended.)
+            let pace = Pace::of(true);
+            assert!(t0.elapsed() >= pace.quiet - 2 * pace.tick, "after {:?} only", t0.elapsed());
+            // It failed: said, and not tried again before the next interval.
+            wait_for("the failure is shown", || auto(&api)["state"] == "failed");
+            assert!(auto(&api)["note"].as_str().unwrap().contains("the update failed"));
+            std::thread::sleep(Duration::from_millis(900));
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "once per interval");
+            drop(api);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn nothing_is_installed_when_it_should_not_be() {
+            let dir = std::env::temp_dir().join(format!("oxinfer-web-auto-update-not-{}", std::process::id()));
+            let Some(newer) = test_feed(&dir, "v9999.0.0") else { return };
+            let checked = |api: &Arc<Api>| lock(&api.web.as_ref().unwrap().updates.check).latest.clone();
+            // Driven by hand as well: where the switches are off no thread polls.
+            let idle = |api: &Arc<Api>| {
+                for _ in 0..30 {
+                    poll(api);
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            };
+
+            // `--no-update-check`: no check is made, nothing is installed.
+            let api = server(&dir, "; update_check=0", &newer);
+            let calls = count(&api);
+            assert!(allow_self_update(&api, restart()));
+            idle(&api);
+            assert_eq!((calls.load(Ordering::SeqCst), checked(&api)), (0, None));
+            assert_eq!(auto(&api), json!({"enabled": false, "state": "off", "note": null}));
+            assert_eq!(published_release(&api), None);
+
+            // `--no-auto-update`: the GUI's check still finds the release; nothing is installed.
+            let api = server(&dir, "; auto_update=0", &newer);
+            let calls = count(&api);
+            assert!(allow_self_update(&api, restart()));
+            idle(&api);
+            assert_eq!((calls.load(Ordering::SeqCst), checked(&api)), (0, None), "no check by itself");
+            wait_for("the GUI's check", || {
+                update_status(&api, api.web.as_ref().unwrap())["state"] == "available"
+            });
+            idle(&api);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(auto(&api)["enabled"], false);
+            assert_eq!(published_release(&api), None);
+
+            // A process that cannot restart itself (an application embedding the library).
+            let api = server(&dir, "", &newer);
+            let calls = count(&api);
+            assert!(allow_self_update(&api, None));
+            idle(&api);
+            assert_eq!((calls.load(Ordering::SeqCst), checked(&api)), (0, None));
+
+            // The feed's release is the running version, or older (a build ahead of the
+            // releases): checked, and nothing to do.
+            for tag in [format!("v{}", crate::update::CURRENT), "v0.0.1".to_string()] {
+                let feed = test_feed(&dir, &tag).unwrap();
+                let api = server(&dir, "", &feed);
+                let calls = count(&api);
+                assert!(allow_self_update(&api, restart()));
+                wait_for("the check is made", || checked(&api).is_some());
+                idle(&api);
+                assert_eq!(calls.load(Ordering::SeqCst), 0, "{tag}");
+                assert_eq!(auto(&api), json!({"enabled": true, "state": "current", "note": null}), "{tag}");
+                assert_eq!(published_release(&api), None, "{tag}");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn the_next_check_is_an_interval_after_the_last_answer() {
+            let dir = std::env::temp_dir().join(format!("oxinfer-web-auto-update-stamp-{}", std::process::id()));
+            let Some(feed) = test_feed(&dir, "v9999.0.0") else { return };
+            // A stamp ten minutes old holds the answer: no feed is read (this one does not
+            // exist), and the next check is due fifty minutes from now, plus the jitter.
+            let stamp = dir.join("update-release.json");
+            std::fs::copy(&feed, &stamp).unwrap();
+            let old = SystemTime::now() - Duration::from_secs(600);
+            std::fs::File::options()
+                .write(true)
+                .open(&stamp)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            let check = Mutex::new(Check::default());
+            let jitter = Duration::from_secs(600);
+            run_check(&check, Some("/nonexistent/feed.json"), Some(&stamp), jitter);
+            let c = lock(&check);
+            assert_eq!((c.latest.as_deref(), c.newer, c.error.as_deref()), (Some("9999.0.0"), true, None));
+            let wait = c.next.unwrap().saturating_duration_since(Instant::now());
+            let rest = CHECK_EVERY - Duration::from_secs(600);
+            assert!(wait > rest - Duration::from_secs(5) && wait <= rest + jitter, "{wait:?}");
+            drop(c);
+            // A failed check: asked again after the retry time, not at once.
+            let check = Mutex::new(Check::default());
+            run_check(&check, Some("/nonexistent/feed.json"), None, jitter);
+            let c = lock(&check);
+            assert!(c.error.is_some() && c.latest.is_none());
+            let wait = c.next.unwrap().saturating_duration_since(Instant::now());
+            assert!(
+                wait > RETRY_AFTER - Duration::from_secs(5) && wait <= RETRY_AFTER + jitter,
+                "{wait:?}"
+            );
+            // The jitter is below what it is given.
+            for _ in 0..200 {
+                assert!(random_below(jitter) < jitter);
+            }
+            assert_eq!(random_below(Duration::ZERO), Duration::ZERO);
+            drop(c);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
 
     #[test]
     fn refused_while_a_model_loads() {

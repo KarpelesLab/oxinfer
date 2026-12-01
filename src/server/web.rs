@@ -45,9 +45,13 @@
 mod opencode;
 mod update;
 
+#[cfg(test)]
+pub(crate) use update::test_busy;
+#[cfg(all(test, feature = "update"))]
+pub(crate) use update::test_feed;
 pub use update::{RESTART_ENV, Restart, allow_self_update};
 use update::{Updates, start_update, update_status};
-pub(crate) use update::{busy_reason, can_self_update, update_now};
+pub(crate) use update::{busy_reason, can_self_update, published_release, update_now};
 
 use super::keys::Access;
 use super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, ModelSpec, Output};

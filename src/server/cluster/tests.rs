@@ -1679,3 +1679,152 @@ fn keys_written_to_a_members_store() {
         assert!(v["keys"].as_array().unwrap().iter().all(|k| !k["revoked"].is_null()), "{v}");
     }
 }
+
+/// A member with the web management API, whose release check reads `feed`, as `oxinfer serve`
+/// makes it: it may replace and restart itself (nothing is, in a test).
+#[cfg(feature = "update")]
+fn updating_node(tag: &str, feed: &str, check: bool) -> Node {
+    let n = node_in(state_dir(tag), "", |o| {
+        o.web = true;
+        o.update_check = check;
+        o.update_feed = Some(feed.to_string());
+    });
+    assert!(crate::server::web::allow_self_update(&n.api, Some(Box::new(|_| Ok(())))));
+    n
+}
+
+#[cfg(feature = "update")]
+fn upgrade_of(n: &Node) -> Value {
+    n.api.cluster.auto.upgrade_json(&n.api.cluster, &n.api)
+}
+
+/// Stops the nodes and removes their state directories.
+#[cfg(feature = "update")]
+fn remove(nodes: Vec<Node>) {
+    let dirs: Vec<PathBuf> = nodes.iter().map(|n| n.dir.clone()).collect();
+    drop(nodes);
+    for d in dirs {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// A newer published release, found by each member's own check while no member runs it: the
+/// members update once idle, one at a time, through the same drain as for a newer member.
+#[cfg(feature = "update")]
+#[test]
+fn a_published_release_updates_the_members_one_at_a_time() {
+    let feeds = state_dir("feeds");
+    let Some(feed) = crate::server::web::test_feed(&feeds, "v9999.0.0") else {
+        return;
+    };
+    let a = updating_node("pub-a", &feed, true);
+    let b = updating_node("pub-b", &feed, true);
+    // Both have work when the release is found.
+    crate::server::web::test_busy(&a.api, true);
+    crate::server::web::test_busy(&b.api, true);
+    let (calls, running, most) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    for n in [&a, &b] {
+        let (calls, running, most, order, id) = (calls.clone(), running.clone(), most.clone(), order.clone(), n.id());
+        n.api.cluster.auto.set_updater(
+            Ok(()),
+            Arc::new(move |_| {
+                most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                // (As long as a download would take, at this scale.)
+                std::thread::sleep(Duration::from_millis(1500));
+                order.lock().unwrap().push(id.clone());
+                running.fetch_sub(1, Ordering::SeqCst);
+                calls.fetch_add(1, Ordering::SeqCst);
+                // (No release to install in a test.)
+                json!({"state": "error", "error": "no release is installed in a test"})
+            }),
+        );
+    }
+    a.join(&b);
+    wait_for("the two members see each other", || up(&a, &b) && up(&b, &a));
+    wait_for("both wait for their work to end", || {
+        [&a, &b].iter().all(|n| {
+            let u = upgrade_of(n);
+            u["state"] == "waiting" && u["published"] == "9999.0.0" && u["reason"] == "release" && u["newest"].is_null()
+        })
+    });
+    // The others are told (the GUI's members list).
+    wait_for("the other member shows it", || {
+        a.sees(&b.id())
+            .is_some_and(|m| m["upgrade"]["state"] == "waiting" && m["upgrade"]["published"] == "9999.0.0")
+    });
+    let note = upgrade_of(&a)["note"].as_str().unwrap().to_string();
+    assert!(note.contains("9999.0.0") && note.contains("test-busy is loading"), "{note}");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "not while busy");
+    // Both idle at the same moment: one after the other.
+    crate::server::web::test_busy(&a.api, false);
+    crate::server::web::test_busy(&b.api, false);
+    wait_for("both ran the updater", || calls.load(Ordering::SeqCst) == 2);
+    assert_eq!(most.load(Ordering::SeqCst), 1, "one at a time");
+    let order = order.lock().unwrap().clone();
+    assert!(order.len() == 2 && order[0] != order[1], "{order:?}");
+    // Nothing was installed: each says so and does not try again at once.
+    wait_for("both say what happened", || {
+        [&a, &b].iter().all(|n| upgrade_of(n)["state"] == "no_release")
+    });
+    assert!(upgrade_of(&a)["note"].as_str().unwrap().contains("the update failed"));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    remove(vec![a, b]);
+    std::fs::remove_dir_all(&feeds).ok();
+}
+
+/// A member alone in its cluster updates for a published release too; not with
+/// `--no-update-check`, and not for a release that is not newer than what it runs.
+#[cfg(feature = "update")]
+#[test]
+fn a_published_release_and_its_switches() {
+    let feeds = state_dir("feeds-switches");
+    let Some(newer) = crate::server::web::test_feed(&feeds, "v9999.0.0") else {
+        return;
+    };
+    let same = crate::server::web::test_feed(&feeds, &format!("v{}", env!("CARGO_PKG_VERSION"))).unwrap();
+    let counted = |n: &Node| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        n.api.cluster.auto.set_updater(
+            Ok(()),
+            Arc::new(move |_| {
+                c.fetch_add(1, Ordering::SeqCst);
+                json!({"state": "up_to_date", "version": env!("CARGO_PKG_VERSION")})
+            }),
+        );
+        calls
+    };
+    let alone = updating_node("pub-alone", &newer, true);
+    let off = updating_node("pub-off", &newer, false);
+    let equal = updating_node("pub-equal", &same, true);
+    let (n_alone, n_off, n_equal) = (counted(&alone), counted(&off), counted(&equal));
+    wait_for("the lone member ran the updater", || n_alone.load(Ordering::SeqCst) == 1);
+    wait_for("and says what happened", || upgrade_of(&alone)["state"] == "no_release");
+    let u = upgrade_of(&alone);
+    assert_eq!((&u["published"], &u["reason"]), (&json!("9999.0.0"), &json!("release")), "{u}");
+    // The equal one has checked by now; the one that may not check has not.
+    wait_for("the check of the equal release", || {
+        let (status, body) = request(equal.addr(), "GET", "/api/web/update", "");
+        status == 200 && json_of(&body)["state"] == "up_to_date"
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    for (n, calls, what) in [(&off, &n_off, "--no-update-check"), (&equal, &n_equal, "an equal release")] {
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{what}");
+        let u = upgrade_of(n);
+        assert_eq!(
+            (&u["state"], &u["published"], &u["reason"]),
+            (&json!("current"), &json!(null), &json!(null)),
+            "{what}: {u}"
+        );
+    }
+    assert_eq!(n_alone.load(Ordering::SeqCst), 1, "once");
+    remove(vec![alone, off, equal]);
+    std::fs::remove_dir_all(&feeds).ok();
+}

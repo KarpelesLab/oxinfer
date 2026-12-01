@@ -51,6 +51,7 @@ pub fn parse_options(o: &mut ServerOptions, args: &[String], usage: &str, comman
             "no-cluster" => o.set("cluster", "0")?,
             "no-remote-media" => o.set("remote_media", "0")?,
             "no-update-check" => o.set("update_check", "0")?,
+            "no-auto-update" => o.set("auto_update", "0")?,
             "no-auto-models" => o.set("auto_models", "0")?,
             "auto-models" => o.set("auto_models", "1")?,
             "idle-unload" => o.set("idle_unload_min", &val()?)?,
