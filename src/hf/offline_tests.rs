@@ -284,6 +284,11 @@ fn a_listing_the_load_needs_fails_within_its_bounds() {
         let t = Instant::now();
         let e = format!("{:#}", resolve("org/needed", Some(&root)).unwrap_err());
         assert!(e.contains("timed out"), "{e}");
+        // Nothing cached: the error names the repository and says that no hub answered.
+        assert!(
+            e.starts_with("org/") && e.contains("the hub did not answer") && e.contains("is not in the cache"),
+            "{e}"
+        );
         assert!(t.elapsed() < SOON, "{:?}", t.elapsed());
     });
     // A server allowed to be silent for longer than the whole listing may take: the deadline of

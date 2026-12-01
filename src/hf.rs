@@ -637,6 +637,12 @@ pub fn cache_only<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Whether `e` says that no hub answered (as opposed to a hub answering "no"): the error of a
+/// load or a [`plan`] that needed a listing or a file and could not ask for it.
+pub fn hub_unreachable(e: &anyhow::Error) -> bool {
+    net::is_unreachable(e)
+}
+
 /// Whether this thread is inside [`cache_only`].
 pub fn is_cache_only() -> bool {
     CACHE_ONLY.with(|c| c.get())
@@ -798,8 +804,10 @@ fn list_hf(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Listing> {
     let resp = net::send(net::request(cfg, &api, true)?, total).with_context(|| api.clone())?;
     match resp.status {
         200 => {}
+        // (Without a token the hub answers 401 for a repository that does not exist, too.)
         401 | 403 => bail!(
-            "{repo}: access denied (HTTP {}). If the repo is gated, accept its license on huggingface.co and set HF_TOKEN.",
+            "{repo}: access denied (HTTP {}): the repository is gated or private, or there is none of that name. \
+             For a gated one, accept its license on huggingface.co and set HF_TOKEN.",
             resp.status
         ),
         404 => bail!("{repo}: repository not found on {hf}"),
@@ -979,6 +987,10 @@ fn with_listing<T>(repo: &str, dir: &Path, f: &dyn Fn(&Listing) -> Result<T>) ->
         (Err(e), Some(lacking)) if net::is_unreachable(&e) => {
             bail!("{repo}: the hub did not answer ({e:#}), and the cache ({at}) cannot serve this load: {lacking:#}")
         }
+        // Nothing cached and no hub: said as that, and still told from a hub's "no".
+        (Err(e), None) if net::is_unreachable(&e) => Err(net::unreachable(format!(
+            "{repo}: the hub did not answer ({e:#}), and the repository is not in the cache ({at})"
+        ))),
         (Err(e), _) => Err(e),
     }
 }

@@ -567,6 +567,12 @@ impl Registry {
             #[cfg(feature = "hf")]
             {
                 let p = crate::hf::plan(&spec.source, cache).map_err(|e| {
+                    // No hub answered: not the name's fault, and worth trying again.
+                    if crate::hf::hub_unreachable(&e) {
+                        return ApiError::new(503, format!("the model {id:?} is not listed, and cannot be fetched now: {e:#}"))
+                            .param("model")
+                            .code("hub_unreachable");
+                    }
                     ApiError::new(404, format!("the model {id:?} is not listed, and cannot be fetched: {e:#}"))
                         .param("model")
                         .code("model_not_found")
