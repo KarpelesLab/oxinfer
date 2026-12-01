@@ -225,6 +225,21 @@ fn join_gossip_down_and_back() {
         a.sees(&c_id).is_some_and(|m| m["state"] == "down") && b.sees(&c_id).is_some_and(|m| m["state"] == "down")
     });
     assert_eq!(a.cluster()["cluster"]["totals"]["members"]["down"], 1);
+    // Each of its addresses says why, and since when: it answered before, and fails now.
+    wait_for("a says what c's address last did", || {
+        a.sees(&c_id).is_some_and(|m| {
+            m["links"].as_array().is_some_and(|l| {
+                !l.is_empty()
+                    && l.iter().all(|x| {
+                        x["ok"] == false
+                            && x["error"].is_string()
+                            && x["ok_secs"].is_u64()
+                            && x["tried_secs"].is_u64()
+                            && x["fails"].as_u64().is_some_and(|f| f > 0)
+                    })
+            })
+        })
+    });
     let c2 = node_in(c_dir, "", |_| {});
     assert_eq!(c2.id(), c_id);
     assert_eq!(c2.secret(), a.secret());

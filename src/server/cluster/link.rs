@@ -68,7 +68,23 @@ impl Link {
                     s.write_all(&out)?;
                 }
                 Ok(Step::WantRead) => {
-                    let n = s.read(&mut buf)?;
+                    // (Said in words: the system's own for a read that timed out is "Resource
+                    // temporarily unavailable", which names nothing an operator can act on.)
+                    let n = s.read(&mut buf).map_err(|e| match e.kind() {
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "no answer to the cluster handshake within {} s{}",
+                                HANDSHAKE.as_secs(),
+                                if client {
+                                    " (something else listens there, or a server that is ending)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                        ),
+                        _ => e,
+                    })?;
                     if n == 0 {
                         return Err(other(if client {
                             "the member closed the connection during the cluster handshake (not an oxinfer cluster port, or a different cluster secret)"

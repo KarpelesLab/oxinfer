@@ -47,6 +47,16 @@ fn gb(v: &Value) -> String {
     v.as_u64().map_or("-".into(), |b| format!("{:.1}", b as f64 / 1e9))
 }
 
+/// A number of seconds as a duration to read: `12 s`, `5 min`, `1 h 5 min`, `3 d 2 h`.
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 120 => format!("{s} s"),
+        s if s < 7200 => format!("{} min", s / 60),
+        s if s < 172_800 => format!("{} h {} min", s / 3600, s % 3600 / 60),
+        s => format!("{} d {} h", s / 86_400, s % 86_400 / 3600),
+    }
+}
+
 fn print_status(v: &Value) {
     let c = &v["cluster"];
     if c["enabled"] != true {
@@ -81,6 +91,13 @@ fn print_status(v: &Value) {
         if let Some(e) = m["error"].as_str() {
             println!("  {e}");
         }
+        // A member that does not answer: when its state was last heard.
+        if m["self"] != true && !matches!(m["state"].as_str(), Some("up" | "draining" | "upgrading")) {
+            match m["seen_secs"].as_u64() {
+                Some(s) => println!("  last heard {} ago", ago(s)),
+                None => println!("  never heard since this server started"),
+            }
+        }
         if let Some(n) = m["upgrade"]["note"].as_str() {
             println!("  {n}");
         }
@@ -100,18 +117,29 @@ fn print_status(v: &Value) {
         for l in m["links"].as_array().into_iter().flatten() {
             let n = |k: &str, unit: &str, div: f64| l[k].as_f64().map(|x| format!("{:.1} {unit}", x / div));
             let mut parts: Vec<String> = Vec::new();
-            parts.extend(l["rtt_us"].as_u64().map(|us| {
-                if us < 1000 {
-                    format!("{us} us")
-                } else {
-                    format!("{:.1} ms", us as f64 / 1e3)
-                }
-            }));
-            parts.extend(n("bytes_per_sec", "MB/s", 1e6));
-            parts.extend(l["mtu"].as_u64().map(|x| format!("MTU {x}")));
-            parts.extend(l["link_mbps"].as_u64().map(|x| format!("{x} Mb/s link")));
-            parts.extend(l["iface"].as_str().map(str::to_string));
+            // (What was measured while it answered says nothing of an address that does not.)
+            if l["ok"] != false {
+                parts.extend(l["rtt_us"].as_u64().map(|us| {
+                    if us < 1000 {
+                        format!("{us} us")
+                    } else {
+                        format!("{:.1} ms", us as f64 / 1e3)
+                    }
+                }));
+                parts.extend(n("bytes_per_sec", "MB/s", 1e6));
+                parts.extend(l["mtu"].as_u64().map(|x| format!("MTU {x}")));
+                parts.extend(l["link_mbps"].as_u64().map(|x| format!("{x} Mb/s link")));
+                parts.extend(l["iface"].as_str().map(str::to_string));
+            }
             parts.extend(l["error"].as_str().map(str::to_string));
+            // An address that does not answer: since when (a server of an older release does
+            // not say).
+            if l["ok"] == false && l.get("tried_secs").is_some() {
+                parts.push(match l["ok_secs"].as_u64() {
+                    Some(s) => format!("last answered {} ago", ago(s)),
+                    None => "never answered since this server started".into(),
+                });
+            }
             println!(
                 "  {} {}  {}",
                 if l["preferred"] == true { "*" } else { " " },
@@ -122,6 +150,8 @@ fn print_status(v: &Value) {
                 },
                 if l["ok"] == false && parts.is_empty() {
                     "unreachable".into()
+                } else if l["ok"] == false {
+                    format!("unreachable: {}", parts.join(", "))
                 } else {
                     parts.join(", ")
                 }

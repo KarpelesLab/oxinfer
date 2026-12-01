@@ -226,6 +226,8 @@ struct Addr {
     /// This machine's interface the address is reached through.
     iface: Option<String>,
     tried: Option<Instant>,
+    /// When it last answered (None: not since this server started).
+    answered: Option<Instant>,
     benched: Option<Instant>,
     fails: u32,
     probing: bool,
@@ -279,6 +281,10 @@ impl Addr {
             "iface": self.iface,
             "cost_us": self.cost(),
             "error": self.error,
+            // To tell an address that stopped answering from one that never did.
+            "ok_secs": self.answered.map(|t| t.elapsed().as_secs()),
+            "tried_secs": self.tried.map(|t| t.elapsed().as_secs()),
+            "fails": self.fails,
         })
     }
 }
@@ -1270,6 +1276,7 @@ impl Cluster {
                     let mut st = lock(&self.st);
                     if let Some(s) = st.members.get_mut(id).and_then(|m| m.addrs.get_mut(&a)) {
                         s.observed = false;
+                        s.answered = Some(Instant::now());
                         if s.ok == Some(false) {
                             s.tried = None;
                             if s.rtt_us.is_some() {
@@ -2029,6 +2036,7 @@ impl Cluster {
         }
         .unwrap_or_default();
         (m.bps, m.benched, m.remembered) = (prev.bps, prev.benched, prev.remembered);
+        m.answered = if found.is_some() { Some(Instant::now()) } else { prev.answered };
         // (A handshake completed there: an address of the member's like the others.)
         m.observed = prev.observed && found.is_none();
         if let (Some(true), Some(rtt), Some(peer_id)) = (m.ok, m.rtt_us, &found)
@@ -2072,6 +2080,7 @@ impl Cluster {
         }
         let prev = lock(&self.st).members.get(&id).map(|x| x.rev.path.clone()).unwrap_or_default();
         (m.bps, m.benched) = (prev.bps, prev.benched);
+        m.answered = if m.ok == Some(true) { Some(Instant::now()) } else { prev.answered };
         if let (Some(true), Some(rtt)) = (m.ok, m.rtt_us)
             && prev.benched.is_none_or(|t| t.elapsed() >= self.timing.bench)
         {
