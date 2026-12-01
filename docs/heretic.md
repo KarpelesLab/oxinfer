@@ -1,5 +1,21 @@
 # Heretic: ablation with a weight kernel, found by search
 
+<!-- memorial:p-e-w begin (the same block is in README.md and in docs/heretic.md) -->
+### In memory of Philipp Emanuel Weidmann (p-e-w)
+
+Philipp Emanuel Weidmann created [Heretic](https://github.com/p-e-w/heretic) and the method
+implemented here. He archived the repository on 28 November 2026 with a
+[farewell to its community](https://github.com/p-e-w/heretic/issues/601), and died shortly
+afterwards. This implementation is dedicated to him, with thanks for the work and for the care
+with which he left it to others.
+
+> "In times like these, one should be proud to be labeled a heretic."
+>
+> Philipp Emanuel Weidmann, [28 November 2026](https://github.com/p-e-w/heretic/issues/601)
+
+Rest in peace.
+<!-- memorial:p-e-w end -->
+
 `oxinfer heretic` implements the method of [Heretic](https://github.com/p-e-w/heretic)
 ("training-free language model modification", by Philipp Emanuel Weidmann, AGPL-3.0-or-later) in
 its directional-ablation form: it measures a direction per layer from two sets of prompts,
