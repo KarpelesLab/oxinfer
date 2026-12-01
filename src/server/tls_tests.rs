@@ -528,6 +528,16 @@ fn plain_http_is_for_local_clients() {
             "{v}"
         );
     }
+    // The Hugging Face token's endpoint as any other: a token is not taken in the clear.
+    for method in ["PUT", "POST", "DELETE"] {
+        let r = plain(method, "/v1/settings/hf-token", Some("ai.example.com:8080"), remote, here);
+        assert_eq!(
+            t.plain_http(&r),
+            Verdict::Refuse("https://ai.example.com:8080/v1/settings/hf-token".into()),
+            "{method}"
+        );
+        assert_eq!(gate(&t, &r).unwrap().0, 403, "{method}");
+    }
     // Anthropic's clients read Anthropic's shape.
     let (code, _, _, body) = gate(&t, &plain("POST", "/v1/messages", Some("h:8080"), remote, here)).unwrap();
     let v: Value = serde_json::from_slice(&body).unwrap();

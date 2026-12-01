@@ -50,6 +50,7 @@ pub mod fdlimit;
 #[cfg(feature = "fhe")]
 pub mod fhe;
 pub mod gdns;
+mod hf_token;
 pub mod http;
 pub mod keys;
 #[cfg(test)]
@@ -1051,6 +1052,8 @@ pub struct Api {
     cluster: Arc<cluster::Cluster>,
     /// The stored API keys ([`ServerOptions::keys_dir`]).
     keys: keys::Keys,
+    /// The Hugging Face token an admin set ([`hf_token`]), stored beside the keys.
+    hf_token: hf_token::HfToken,
     /// The TLS of the listeners serving this API, once there are some ([`http::start`]).
     tls: std::sync::OnceLock<Arc<tls::Tls>>,
     /// For the tests: where this server's requests stop ([`watch::Hang`]).
@@ -1093,8 +1096,10 @@ impl Api {
         if opts.fhe {
             bail!("this build has no FHE support (it is experimental: build with the `fhe` cargo feature)");
         }
+        let hf_token = hf_token::HfToken::open(opts.keys_dir.clone(), opts.log);
         let api = Arc::new(Api {
             keys,
+            hf_token,
             #[cfg(feature = "fhe")]
             fhe: opts
                 .fhe
@@ -1128,6 +1133,9 @@ impl Api {
                 // --local`): taken in, and told to the cluster's members at once.
                 if api.keys.reload() {
                     api.tell_keys();
+                }
+                if api.hf_token.reload() {
+                    api.peers.nudge();
                 }
             }
         });
@@ -1382,6 +1390,9 @@ impl Api {
             return Ok(Output::Full(ApiResponse::json(200, &watch::threads_json(self))));
         }
         if let Some(out) = keys::route(self, req, &path) {
+            return out;
+        }
+        if let Some(out) = hf_token::route(self, req, &path) {
             return out;
         }
         // (Experimental, and only on a server started with `--fhe`: docs/fhe.md.)

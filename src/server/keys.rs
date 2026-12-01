@@ -244,7 +244,7 @@ fn store_file(dir: &Path) -> PathBuf {
 }
 
 /// The file's modification time and size (None: no file).
-fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+pub(super) fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
     let md = std::fs::metadata(path).ok()?;
     Some((md.modified().ok()?, md.len()))
 }
@@ -287,7 +287,7 @@ fn transient(e: &std::io::Error) -> bool {
 }
 
 /// `f`, again while it fails for a reason that passes ([`transient`]), for [`RETRY`] at most.
-fn retrying<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+pub(super) fn retrying<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let t0 = Instant::now();
     let mut wait = Duration::from_millis(1);
     loop {
@@ -446,7 +446,7 @@ impl Drop for StoreLock {
 
 /// Puts the store file written at `tmp` in the place of `path`, in one step. A refusal that
 /// passes (Windows: another process has the store open) is tried again.
-fn replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
+pub(super) fn replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
     retrying(|| {
         #[cfg(test)]
         fault::next(&fault::REPLACE)?;

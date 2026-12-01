@@ -5,6 +5,8 @@
 
 #[path = "fd_tests.rs"]
 mod fd;
+#[path = "hf_token_tests.rs"]
+mod hf_token;
 #[path = "stall_tests.rs"]
 mod stall;
 

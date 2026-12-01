@@ -2423,11 +2423,15 @@ impl Cluster {
 
     /// [`Cluster::gossip_body`] for member `to`, with this server's API keys
     /// ([`super::keys::Keys::gossip_for`]): their hashes and what the list shows of them, never
-    /// a key. A member of a release that has no keys passes the field over.
+    /// a key. A member of a release that has no keys passes the field over. And which write of
+    /// the Hugging Face token it has ([`super::hf_token::HfToken::gossip_for`]), with the token
+    /// for a member that said it has an older one: this is said to members only, over their
+    /// authenticated links ([`route`]'s `gossip`, [`peer::Peer`]'s poll of a member).
     pub fn gossip_to(&self, to: &str) -> Value {
         let mut v = self.gossip_body();
         if let Some(api) = self.api() {
             v["keys"] = api.keys.gossip_for(to);
+            v["hf_token"] = api.hf_token.gossip_for(to);
         }
         v
     }
@@ -2458,6 +2462,10 @@ impl Cluster {
         // Its API keys: the cluster's are every member's.
         if let (Some(k), Some(api)) = (v.get("keys"), self.api()) {
             api.keys.merge(from, k);
+        }
+        // The Hugging Face token: the newest write is every member's.
+        if let (Some(t), Some(api)) = (v.get("hf_token"), self.api()) {
+            api.hf_token.merge(from, t);
         }
         // The member says whether it can dial this node (in its answer to this node's poll):
         // when it cannot, this node keeps reverse links open to it.
