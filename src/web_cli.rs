@@ -261,9 +261,14 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
         eprintln!(
             "\n[WARNING: listening on {} without an API key: anyone who can reach this address can use the\n\
              loaded models through the GUI and /v1. Downloads, deletions and model loads are disabled for\n\
-             everyone; start with --api-key KEY (or OXINFER_API_KEY) to manage models remotely, and to\n\
+             {}; start with --api-key KEY (or OXINFER_API_KEY) to manage models remotely, and to\n\
              make keys for others (oxinfer keys add).]\n",
-            running.addr()
+            running.addr(),
+            if api.options().allow_plain_http {
+                "everyone"
+            } else {
+                "everyone but this machine itself (requests from 127.0.0.1)"
+            }
         );
     }
     // Each with its kind when its files tell it already: a speech model takes no chat requests.

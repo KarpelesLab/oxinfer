@@ -855,3 +855,163 @@ fn a_user_keys_request_is_forwarded_as_such() {
     let (status, v) = call(&a, "POST", "/v1/chat/completions", &chat("y"), Some(&user));
     assert_eq!((status, code(&v)), (404, NOT_AVAILABLE), "{v}");
 }
+
+/// [`request`] as the listener would hand it over: from the connection of `peer`, with the
+/// `Host` a client on this machine sends.
+fn request_from(peer: &str, method: &str, path: &str, body: &str, key: Option<&str>) -> ApiRequest {
+    let mut r = request(method, path, body, key);
+    r.peer = Some(peer.to_string());
+    r.host = Some("127.0.0.1:8080".to_string());
+    r
+}
+
+/// A server that listens beyond its machine without a key is managed from the machine itself:
+/// a request whose connection comes from a loopback address has the rights a loopback listener
+/// gives. Not a request from another address, not one that a proxy, another server or a
+/// cluster link passed on, not one with another `Host` or from another site's page, and not
+/// when the server has `--api-key` or was told it is behind a proxy.
+#[test]
+fn this_machine_manages_a_server_open_to_the_network() {
+    let tmp = TempDir::new("local");
+    let dir = tmp.0.join("keys");
+    let opts = format!("listen=0.0.0.0:1; web=1; model=m=/nonexistent/model; keys_dir={}", dir.display());
+    let net = api(&opts);
+    assert!(net.web_read_only());
+    // (Each is let in or refused before its body is looked at.)
+    let changes = [
+        ("POST", "/v1/cluster/connect"),
+        ("POST", "/v1/cluster/forget"),
+        ("POST", "/v1/cluster/models/load"),
+        ("POST", "/api/web/models/unload"),
+        ("POST", "/v1/keys/revoke"),
+        ("GET", "/v1/keys"),
+    ];
+    let here = ["127.0.0.1:50000", "127.8.9.10:50000", "[::1]:50000", "[::ffff:127.0.0.1]:50000"];
+    let elsewhere = [
+        "192.168.0.9:50000",
+        "203.0.113.7:50000",
+        "[2001:db8::1]:50000",
+        "0.0.0.0:1",
+        "not an address",
+    ];
+    for (method, path) in changes {
+        for peer in here {
+            let (status, v) = answer(net.handle(&request_from(peer, method, path, "{}", None)));
+            assert!(!matches!(status, 401 | 403), "{method} {path} from {peer}: {status} {v}");
+            if method == "GET" {
+                assert_eq!(status, 200, "{method} {path} from {peer}: {v}");
+            }
+        }
+        for peer in elsewhere {
+            let (status, v) = answer(net.handle(&request_from(peer, method, path, "{}", None)));
+            assert_eq!((status, code(&v)), (403, "read_only"), "{method} {path} from {peer}: {v}");
+            assert!(v["error"]["message"].as_str().unwrap().contains("from 127.0.0.1"), "{v}");
+        }
+        // No address at all (the library's own callers): as before.
+        let (status, v) = call(&net, method, path, "{}", None);
+        assert_eq!((status, code(&v)), (403, "read_only"), "{method} {path}: {v}");
+        // From this machine, but not its operator's own request.
+        type Tweak = fn(&mut ApiRequest);
+        let not_local: [(&str, Tweak); 7] = [
+            ("a proxy's", |r| r.proxied = true),
+            ("another server's", |r| r.forwarded = Some("req-1".into())),
+            ("a user key's, forwarded", |r| r.forwarded = Some("req-1/user".into())),
+            ("another Host", |r| r.host = Some("box.example:8080".into())),
+            ("the machine's other address as Host", |r| r.host = Some("192.168.0.5:8080".into())),
+            ("a rebinding name", |r| r.host = Some("127.0.0.1.evil.example".into())),
+            ("another site's page", |r| r.origin = Some("http://evil.example".into())),
+        ];
+        for (what, tweak) in not_local {
+            let mut r = request_from("127.0.0.1:50000", method, path, "{}", None);
+            tweak(&mut r);
+            let (status, v) = answer(net.handle(&r));
+            assert_eq!(status, 403, "{method} {path}, {what}: {v}");
+        }
+        // Over a cluster link the keys and the membership are not served, whatever the address.
+        let mut r = request_from("127.0.0.1:50000", method, path, "{}", None);
+        r.cluster = Some("0123456789abcdef0123456789abcdef".into());
+        let (status, v) = answer(net.handle(&r));
+        if path != "/api/web/models/unload" {
+            assert_eq!(status, 403, "{method} {path} over a cluster link: {v}");
+        }
+    }
+    // What the page is told: it may manage from this machine, and needs no key.
+    for (peer, admin) in [("127.0.0.1:50000", true), ("192.168.0.9:50000", false)] {
+        for path in ["/api/web/info", "/api/web/status"] {
+            let (status, v) = answer(net.handle(&request_from(peer, "GET", path, "", None)));
+            assert_eq!(
+                (status, v["admin"].as_bool(), v["auth_required"].as_bool()),
+                (200, Some(admin), Some(false)),
+                "{path} from {peer}: {v}"
+            );
+        }
+    }
+    // The first key is made from the machine itself, over HTTP: it closes the network, and
+    // the machine keeps its access without one.
+    assert!(!dir.exists());
+    let (status, v) = answer(net.handle(&request_from(
+        "127.0.0.1:50000",
+        "POST",
+        "/v1/keys",
+        r#"{"name": "ops", "role": "admin"}"#,
+        None,
+    )));
+    assert_eq!(
+        (status, v["first"].as_bool(), v["loopback"].as_bool()),
+        (200, Some(true), Some(false)),
+        "{v}"
+    );
+    let admin = v["key"].as_str().unwrap().to_string();
+    let user = net.add_key(Some("alice"), KeyRole::User).unwrap();
+    for peer in elsewhere {
+        let (status, v) = answer(net.handle(&request_from(peer, "GET", "/v1/models", "", None)));
+        assert_eq!((status, code(&v)), (401, "invalid_api_key"), "{peer}: {v}");
+        assert_eq!(answer(net.handle(&request_from(peer, "GET", "/v1/keys", "", Some(&admin)))).0, 200);
+    }
+    for peer in here {
+        assert_eq!(answer(net.handle(&request_from(peer, "GET", "/v1/models", "", None))).0, 200);
+        assert_eq!(answer(net.handle(&request_from(peer, "GET", "/v1/keys", "", None))).0, 200);
+        // A key is what it is from here too: a user key, a key that is not one of the store.
+        let (status, v) = answer(net.handle(&request_from(peer, "GET", "/v1/keys", "", Some(&user))));
+        assert_eq!((status, code(&v)), (403, FORBIDDEN), "{v}");
+        let unknown = format!("{PREFIX}not-a-key-of-this-server");
+        assert_eq!(
+            answer(net.handle(&request_from(peer, "GET", "/v1/models", "", Some(&unknown)))).0,
+            401
+        );
+        let (_, v) = answer(net.handle(&request_from(peer, "GET", "/api/web/info", "", None)));
+        assert_eq!(
+            (v["admin"].as_bool(), v["auth_required"].as_bool(), v["role"].as_str()),
+            (Some(true), Some(false), Some("admin")),
+            "{v}"
+        );
+    }
+    // With the keys, what a proxy or another site's page sends from this machine needs one
+    // like any request from the network.
+    let mut r = request_from("127.0.0.1:50000", "GET", "/v1/models", "", None);
+    r.proxied = true;
+    assert_eq!(answer(net.handle(&r)).0, 401);
+    let mut r = request_from("127.0.0.1:50000", "GET", "/v1/keys", "", None);
+    r.origin = Some("http://evil.example".into());
+    assert_eq!(answer(net.handle(&r)).0, 401);
+    let (_, v) = answer(net.handle(&request_from("192.168.0.9:50000", "GET", "/api/web/info", "", None)));
+    assert_eq!((v["auth_required"].as_bool(), v["role"].as_str()), (Some(true), None), "{v}");
+    drop(net);
+
+    // The server's own key is needed from this machine too, as on a loopback listener.
+    let keyed = api("listen=0.0.0.0:1; api_key=secret; web=1; model=m=/nonexistent/model");
+    for peer in here {
+        let (status, v) = answer(keyed.handle(&request_from(peer, "POST", "/v1/cluster/connect", "{}", None)));
+        assert_eq!((status, code(&v)), (401, "invalid_api_key"), "{v}");
+        let (_, v) = answer(keyed.handle(&request_from(peer, "GET", "/api/web/info", "", None)));
+        assert_eq!(v["auth_required"].as_bool(), Some(true), "{v}");
+    }
+    // A server told it is behind a proxy takes no request for the operator's by its address.
+    let proxied = api("listen=0.0.0.0:1; allow_plain_http=1; web=1; model=m=/nonexistent/model");
+    for peer in here {
+        let (status, v) = answer(proxied.handle(&request_from(peer, "POST", "/v1/cluster/connect", "{}", None)));
+        assert_eq!((status, code(&v)), (403, "read_only"), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("--allow-plain-http"), "{v}");
+        assert_eq!(answer(proxied.handle(&request_from(peer, "GET", "/v1/models", "", None))).0, 200);
+    }
+}

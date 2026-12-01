@@ -772,6 +772,11 @@ pub struct ApiRequest {
     /// The request came over a cluster link from this member (its node id), which the link
     /// authenticated: it stands in for the API key.
     pub cluster: Option<String>,
+    /// The request names a client behind the one that connected (`X-Forwarded-For`,
+    /// `Forwarded`, `X-Real-IP`, `Via` and the like): a reverse proxy passed it on, so the
+    /// connection's address is the proxy's, not the client's. It only ever narrows what the
+    /// request may do ([`Api::local`]); no address is read from those headers.
+    pub proxied: bool,
     pub body: Vec<u8>,
 }
 
@@ -792,6 +797,7 @@ impl ApiRequest {
             session: None,
             cluster: None,
             forwarded: None,
+            proxied: false,
             body,
         }
     }
@@ -1713,11 +1719,69 @@ impl Api {
         self.loopback || self.opts.api_key.is_some() || self.keys.any()
     }
 
+    /// Whether the request is this machine's own, made to the server directly: its connection
+    /// comes from a loopback address (the socket's peer, as the listener saw it: never a
+    /// header), and nothing says another machine is behind it. Such a request has the rights a
+    /// loopback listener gives ([`Api::access`]), whatever address the server listens on: the
+    /// operator's shell manages the server it runs (`oxinfer cluster`, `oxinfer keys`, the GUI
+    /// at `http://localhost`).
+    ///
+    /// Not local, whatever the connection's address:
+    /// - a request over a cluster link ([`ApiRequest::cluster`]: its address is a member's,
+    ///   and two members of one machine are still two servers), and one another server
+    ///   forwarded ([`ApiRequest::forwarded`]: a `--peer` front on this machine sends on the
+    ///   requests of its own clients);
+    /// - one a reverse proxy passed on ([`ApiRequest::proxied`]), and any request when the
+    ///   server was told it sits behind a proxy ([`ServerOptions::allow_plain_http`]);
+    /// - one whose `Host` is not a loopback name: a page of another site whose name resolves
+    ///   to 127.0.0.1 (DNS rebinding) sends its own, and so does a proxy that keeps the
+    ///   client's;
+    /// - one a browser sends for a page of another site (an `Origin` that is not the server's
+    ///   own).
+    ///
+    /// A proxy on this machine that rewrites `Host` to a loopback name and adds none of those
+    /// headers cannot be told from a local client: its clients are local, as they already are
+    /// to a loopback listener behind such a proxy. Give such a server an `--api-key`.
+    pub(crate) fn local(&self, req: &ApiRequest) -> bool {
+        req.cluster.is_none()
+            && req.forwarded.is_none()
+            && !req.proxied
+            && !self.opts.allow_plain_http
+            && Self::from_loopback(req)
+            && req.host.as_deref().is_none_or(|h| web::loopback_name(web::host_name(h)))
+            && req.origin.as_deref().is_none_or(|o| {
+                let authority = o.split_once("://").map_or(o, |(_, a)| a);
+                req.host.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(authority))
+            })
+    }
+
+    /// Whether the request's connection comes from a loopback address (IPv4, IPv6, or IPv4
+    /// mapped into IPv6).
+    fn from_loopback(req: &ApiRequest) -> bool {
+        req.peer
+            .as_deref()
+            .and_then(|p| p.parse::<std::net::SocketAddr>().ok())
+            .is_some_and(|a| a.ip().to_canonical().is_loopback())
+    }
+
+    /// [`Api::admin`] for this request: the server's models may be managed, or the request is
+    /// this machine's own ([`Api::local`]) to a server started without [`ServerOptions::api_key`]
+    /// (with one, every request needs a key, a loopback one too).
+    pub(crate) fn admin_for(&self, req: &ApiRequest) -> bool {
+        self.admin() || self.local(req)
+    }
+
+    /// [`Api::key_needed`] for this request: not by this machine's own requests to a server
+    /// started without [`ServerOptions::api_key`].
+    pub(crate) fn key_needed_by(&self, req: &ApiRequest) -> bool {
+        self.opts.api_key.is_some() || (self.key_needed() && !self.local(req))
+    }
+
     /// The management API's rules ([`web`]) for a `/v1` endpoint that reads (`write` false) or
     /// changes the server's state, after the API key was checked: on a loopback listener the
     /// `Host` must be a loopback name (DNS rebinding); changes take a JSON content type, come
     /// from the server's own origin when a browser sends one, and are refused on a non-loopback
-    /// listener without an API key.
+    /// listener without an API key, unless the request is this machine's own ([`Api::local`]).
     pub(crate) fn manage(&self, req: &ApiRequest, write: bool) -> ApiResult<()> {
         if self.loopback
             && let Some(h) = &req.host
@@ -1741,12 +1805,8 @@ impl Api {
                 return Err(ApiError::new(403, format!("cross-origin request from {origin} refused")));
             }
         }
-        if !self.admin() {
-            return Err(ApiError::new(
-                403,
-                "read-only: the server listens on a non-loopback address without an API key (start it with --api-key KEY)",
-            )
-            .code("read_only"));
+        if !self.admin_for(req) {
+            return Err(ApiError::new(403, format!("read-only: {}", self.read_only_why(req))).code("read_only"));
         }
         // (A user key's requests do not come this far: [`Api::route_user`]. Should one, it is
         // refused here.)
@@ -1754,6 +1814,23 @@ impl Api {
             return Err(keys::forbidden(&format!("{} {}", req.method, req.path)));
         }
         Ok(())
+    }
+
+    /// Why this request may change nothing on a server that listens beyond its machine without
+    /// an API key (403 `read_only`), with what to do about it.
+    pub(crate) fn read_only_why(&self, req: &ApiRequest) -> String {
+        let why = if !Self::from_loopback(req) || req.cluster.is_some() {
+            "manage it from the machine itself (a request from 127.0.0.1), or start it with --api-key KEY"
+        } else if self.opts.allow_plain_http {
+            "with --allow-plain-http a request from this machine may be a proxy's, and is not taken for the operator's: start it with --api-key KEY"
+        } else if req.proxied || req.forwarded.is_some() {
+            "this request was passed on by a proxy or another server, and is not taken for the operator's: start it with --api-key KEY"
+        } else if req.host.as_deref().is_none_or(|h| web::loopback_name(web::host_name(h))) {
+            "this request comes from a page of another site"
+        } else {
+            "this request's Host is not a loopback name (use 127.0.0.1 or localhost), or start it with --api-key KEY"
+        };
+        format!("the server listens on a non-loopback address without an API key ({why})")
     }
 
     /// [`keys::Keys::check`], and the cluster told at once of what the check took from the
@@ -1786,7 +1863,8 @@ impl Api {
     ///   or a stored one (its role).
     /// - Without it, a loopback listener is open and its requests are an admin's, as before; a
     ///   non-loopback one is open for inference and reads while the store is empty, and takes
-    ///   no request without a stored key from the first key on.
+    ///   no request without a stored key from the first key on. A request of this machine's
+    ///   own to such a listener ([`Api::local`]) is an admin's, as on a loopback listener.
     /// - A stored key is taken for what it is wherever it is sent, a loopback listener
     ///   included, and one that is revoked or unknown is refused there too (once the store
     ///   holds a key; a client's placeholder that is not `oxk-...` is passed over as before).
@@ -1815,7 +1893,7 @@ impl Api {
                 }
             } else if own.is_some() || (stored && given.starts_with(keys::PREFIX)) {
                 return refused("invalid or missing API key");
-            } else if self.loopback {
+            } else if self.loopback || self.local(req) {
                 Access::Admin
             } else if stored {
                 return refused("this server has API keys: a request from the network needs one");

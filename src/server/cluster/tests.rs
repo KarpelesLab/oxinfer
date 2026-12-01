@@ -894,11 +894,16 @@ fn the_models_of_the_cluster_from_any_member() {
         if *path == "models/load" {
             body["member"] = json!(b.id());
         }
-        let (status, r) = post(at, &format!("/v1/cluster/{path}"), body);
+        // (Not from this machine itself, which manages the server it runs: as a proxy passes
+        // on a client's request.)
+        let (status, r) = request_from_network(at, "POST", &format!("/v1/cluster/{path}"), &body.to_string());
         assert!(status == 403 && r["error"]["code"] == "read_only", "{path}: {status} {r}");
     }
     assert!(open.api.models().is_empty() && !lists(&b, "x"));
-    assert_eq!(request(at, "GET", "/v1/cluster/models", "").0, 200);
+    assert_eq!(request_from_network(at, "GET", "/v1/cluster/models", "").0, 200);
+    // From the machine itself the same is its operator's: a placement is answered.
+    let (status, r) = post(at, "/v1/cluster/models/place", json!({"model": "org/small"}));
+    assert_eq!(status, 200, "{r}");
     // Asked by a member's operator, over the cluster link, it does load: the link is the
     // authority between members.
     let (status, r) = post(
@@ -1552,11 +1557,22 @@ fn an_older_member_has_no_reverse_links() {
 
 /// [`request`] with an API key.
 fn request_as(addr: SocketAddr, method: &str, path: &str, body: &str, key: Option<&str>) -> (u16, Value) {
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
     let auth = key.map(|k| format!("Authorization: Bearer {k}\r\n")).unwrap_or_default();
+    request_with(addr, method, path, body, &auth)
+}
+
+/// [`request`] as a reverse proxy passes one on (it names the client it speaks for): to the
+/// server, a client of the network, whatever address the connection itself comes from.
+fn request_from_network(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
+    request_with(addr, method, path, body, "X-Forwarded-For: 203.0.113.9\r\n")
+}
+
+/// [`request`] with more header lines.
+fn request_with(addr: SocketAddr, method: &str, path: &str, body: &str, headers: &str) -> (u16, Value) {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();

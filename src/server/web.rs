@@ -408,8 +408,8 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
             "oxinfer": true,
             "native": true,
             "version": env!("CARGO_PKG_VERSION"),
-            "auth_required": api.key_needed(),
-            "admin": api.admin(),
+            "auth_required": api.key_needed_by(req),
+            "admin": api.admin_for(req),
             "role": role_of(access),
             "api_base": "/v1",
             "hostname": hostname(),
@@ -445,18 +445,22 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
                 return Err(ApiError::new(403, format!("cross-origin request from {origin} refused")));
             }
         }
-        if !api.admin() {
-            return Err(ApiError::new(
-                403,
-                "the management API is read-only: the server listens on a non-loopback address without an API key (start it with --api-key KEY)",
-            )
-            .code("read_only"));
+        if !api.admin_for(req) {
+            return Err(ApiError::new(403, format!("the management API is read-only: {}", api.read_only_why(req))).code("read_only"));
         }
     }
     let cache_dir = api.models.cache_dir();
     let segs: Vec<&str> = rest.split('/').collect();
     match (segs.as_slice(), get, post, delete) {
-        (["status"], true, _, _) => json_ok(status(api, w)),
+        (["status"], true, _, _) => {
+            // (What this request may do: a request of this machine's own manages a server that
+            // is read-only to the network.)
+            let mut v = status(api, w);
+            v["admin"] = json!(api.admin_for(req));
+            v["role"] = json!(api.admin_for(req).then_some("admin"));
+            v["auth_required"] = json!(api.key_needed_by(req));
+            json_ok(v)
+        }
         (["catalog"], true, _, _) => json_ok(catalog(api, w)),
         (["presets"], true, _, _) => json_ok(json!({"data": presets(api)})),
         (["disk"], true, _, _) => {

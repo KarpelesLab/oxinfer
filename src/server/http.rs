@@ -534,6 +534,20 @@ pub(crate) fn gate(tls: &Tls, r: &PlainRequest) -> Option<(u16, Option<String>, 
     }
 }
 
+/// The headers by which a reverse proxy names the client it passes a request on for. Their
+/// presence is all that is read ([`ApiRequest::proxied`]), never an address.
+const PROXY_HEADERS: [&str; 9] = [
+    "x-forwarded-for",
+    "forwarded",
+    "x-real-ip",
+    "via",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-server",
+    "cf-connecting-ip",
+    "true-client-ip",
+];
+
 fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
     let method = req.method().as_str().to_string();
     let h = req.headers();
@@ -579,6 +593,8 @@ fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
     r.user_agent = h.get("user-agent").map(str::to_string);
     r.session = h.get("x-session-id").or_else(|| h.get("x-opencode-session-id")).map(str::to_string);
     r.forwarded = h.get("x-oxinfer-forwarded").map(str::to_string);
+    // (What a reverse proxy adds: the connection is then the proxy's, not the client's.)
+    r.proxied = PROXY_HEADERS.iter().any(|k| h.get(k).is_some());
     let resp = match api.handle(&r) {
         Output::Full(full) => {
             let mut resp = Response::new(status(full.status)).header("Content-Type", full.content_type.clone());

@@ -812,12 +812,8 @@ pub(crate) fn route(api: &Api, req: &ApiRequest, path: &str) -> Option<ApiResult
             return Err(ApiError::new(403, "not over a cluster link"));
         }
         api.manage(req, write)?;
-        if !api.admin() {
-            return Err(ApiError::new(
-                403,
-                "the keys are an admin's: a loopback listener, the server's --api-key or an admin key",
-            )
-            .code("read_only"));
+        if !api.admin_for(req) {
+            return Err(ApiError::new(403, format!("the keys are an admin's: {}", api.read_only_why(req))).code("read_only"));
         }
         Ok(())
     };

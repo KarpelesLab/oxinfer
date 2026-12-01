@@ -58,6 +58,62 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+/// `oxinfer cluster ARGS` as a command of this machine: its exit status, and what it printed
+/// on standard output and on standard error.
+fn cluster_command(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxinfer"))
+        .arg("cluster")
+        .args(args)
+        .env_remove("OXINFER_API_KEY")
+        .env_remove("OXINFER_CLUSTER_SECRET")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The `oxinfer cluster` command ends with status 1 and the server's message when the server
+/// answers an error or nothing answers, and with 0 otherwise. Run on the server's machine it
+/// manages a server that listens on every address without a key; a server with `--api-key`
+/// wants that key from it too.
+#[test]
+fn the_cluster_command_and_its_exit_status() {
+    // A server on every address, without a key: read-only to the network, managed from here.
+    let open = node_at("0.0.0.0:0", "keys_dir=none");
+    assert!(!open.api.options().loopback_only());
+    let at = format!("127.0.0.1:{}", open.addr().port());
+    let (status, out, err) = cluster_command(&["forget", "0123456789abcdef0123456789abcdef", "--server", &at]);
+    assert_eq!((status, out.trim()), (Some(0), "no such member"), "{err}");
+    let (status, out, err) = cluster_command(&["status", "--server", &at]);
+    assert_eq!(status, Some(0), "{err}");
+    assert!(out.contains("takes no part in a cluster"), "{out}");
+    // An error the server answers: status 1, the message on standard error, nothing printed.
+    let (status, out, err) = cluster_command(&["connect", "127.0.0.1:1", "--server", &at]);
+    assert_eq!((status, out.as_str()), (Some(1), ""), "{err}");
+    assert!(err.contains("answered 400") && err.contains("takes no part in a cluster"), "{err}");
+    // A server with its own key: 401 without it, from this machine too.
+    let keyed = node_at("0.0.0.0:0", "api_key=k; keys_dir=none");
+    let at = format!("127.0.0.1:{}", keyed.addr().port());
+    for command in [&["status"][..], &["forget", "0123"], &["leave"], &["connect", "127.0.0.1:1"]] {
+        let mut args = command.to_vec();
+        args.extend(["--server", &at]);
+        let (status, out, err) = cluster_command(&args);
+        assert_eq!((status, out.as_str()), (Some(1), ""), "{command:?}: {err}");
+        assert!(err.contains("answered 401"), "{command:?}: {err}");
+    }
+    let (status, out, err) = cluster_command(&["forget", "0123", "--server", &at, "--api-key", "k"]);
+    assert_eq!((status, out.trim()), (Some(0), "no such member"), "{err}");
+    // Nothing answers; a command that is not one.
+    let (status, _, err) = cluster_command(&["status", "--server", &format!("127.0.0.1:{}", free_port())]);
+    assert_eq!(status, Some(1), "{err}");
+    assert!(err.contains("cannot reach the server"), "{err}");
+    assert_eq!(cluster_command(&["no-such-command"]).0, Some(1));
+}
+
 fn dechunk(head: &str, rest: &str) -> String {
     if !head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
         return rest.to_string();

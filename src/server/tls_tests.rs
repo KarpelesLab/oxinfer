@@ -1032,3 +1032,82 @@ fn a_state_directory_that_cannot_be_used() {
     assert_eq!(t.own().unwrap().cert_sha256, id.cert_sha256);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
 }
+
+/// One request with `Host: host` and the header lines of `extra`: the status and the JSON.
+fn ask(s: &mut (impl Read + Write), method: &str, target: &str, host: &str, extra: &str) -> (u16, Value) {
+    let head = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a response head");
+    let status = String::from_utf8_lossy(&raw[..split]).split(' ').nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_slice(&raw[split + 4..]).unwrap_or(Value::Null))
+}
+
+/// A server that listens on every address without a key is managed over a connection from
+/// this machine, in plain HTTP and under TLS (the address is the socket's on both), and not
+/// over one that a proxy's header, a forwarded request's mark or another `Host` says is not
+/// the operator's own; nor from another address of the machine.
+#[test]
+fn a_connection_from_this_machine_manages() {
+    let (api, s) = server("listen=0.0.0.0:0; model=m=/nonexistent/model");
+    assert!(!api.admin());
+    let port = s.addr().port();
+    let lo = SocketAddr::from(([127, 0, 0, 1], port));
+    let host = format!("127.0.0.1:{port}");
+    // (`{}` lacks the address to connect to: 400 once the request is let in.)
+    let connect = |https: bool, to: SocketAddr, host: &str, extra: &str| {
+        if https {
+            ask(
+                &mut tls_to(to, Some("localhost"), b"http/1.1").unwrap().0,
+                "POST",
+                "/v1/cluster/connect",
+                host,
+                extra,
+            )
+        } else {
+            ask(&mut dial(to).unwrap(), "POST", "/v1/cluster/connect", host, extra)
+        }
+    };
+    let code = |v: &Value| v.pointer("/error/code").and_then(Value::as_str).unwrap_or("").to_string();
+    for https in [false, true] {
+        for h in [host.as_str(), "localhost", &format!("localhost:{port}")] {
+            let (status, v) = connect(https, lo, h, "");
+            assert_eq!(status, 400, "https {https}, Host {h}: {v}");
+            assert!(v.to_string().contains("addr"), "{v}");
+        }
+        for extra in [
+            "X-Forwarded-For: 203.0.113.9\r\n",
+            "x-forwarded-for: 127.0.0.1\r\n",
+            "Forwarded: for=203.0.113.9\r\n",
+            "X-Real-IP: 203.0.113.9\r\n",
+            "Via: 1.1 proxy\r\n",
+            "X-Forwarded-Proto: https\r\n",
+            "X-Forwarded-Host: box.example\r\n",
+            "CF-Connecting-IP: 203.0.113.9\r\n",
+            "X-Oxinfer-Forwarded: req-1\r\n",
+        ] {
+            let (status, v) = connect(https, lo, &host, extra);
+            assert_eq!((status, code(&v).as_str()), (403, "read_only"), "https {https}, {extra:?}: {v}");
+        }
+        for h in ["box.example", "192.0.2.10:8080", "127.0.0.1.evil.example"] {
+            let (status, v) = connect(https, lo, h, "");
+            assert_eq!((status, code(&v).as_str()), (403, "read_only"), "https {https}, Host {h}: {v}");
+        }
+        let (status, v) = connect(https, lo, &host, "Origin: http://evil.example\r\n");
+        assert_eq!(status, 403, "https {https}: {v}");
+    }
+    // From an address of the machine that is not a loopback one (where the system lists them):
+    // a client of the network, as far as the server can tell.
+    for ip in cluster::net::local_addrs() {
+        let to = SocketAddr::new(ip, port);
+        let Ok((mut t, _)) = tls_to(to, Some("localhost"), b"http/1.1") else {
+            continue;
+        };
+        let (status, v) = ask(&mut t, "POST", "/v1/cluster/connect", &host, "");
+        assert_eq!((status, code(&v).as_str()), (403, "read_only"), "from {ip}: {v}");
+    }
+    s.stop().unwrap();
+}
