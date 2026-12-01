@@ -1519,6 +1519,71 @@ pub fn resolve(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     crate::engine::resolve_file(spec, cache_dir)
 }
 
+/// One module of a PEFT adapter file ([`write_peft`]).
+pub struct PeftModule {
+    /// The tensor names' stem: `{key}.lora_A.weight` and `{key}.lora_B.weight`
+    /// (`base_model.model.model.layers.3.self_attn.o_proj`).
+    pub key: String,
+    /// `A`, `[rank, n_in]`.
+    pub a: Vec<f32>,
+    /// `B`, `[n_out, rank]`.
+    pub b: Vec<f32>,
+}
+
+/// Writes a PEFT adapter folder: `config` as `adapter_config.json` and the modules (all of
+/// `rank`) as `adapter_model.safetensors` in f32, the form [`LoraAdapter::load`] and `peft` read.
+/// The trainer ([`crate::lora_train`]) and `oxinfer heretic` ([`crate::heretic`]) write theirs
+/// through this.
+pub fn write_peft(dir: &Path, config: &serde_json::Value, rank: usize, modules: &[PeftModule]) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    std::fs::write(dir.join("adapter_config.json"), serde_json::to_vec_pretty(config)?)?;
+    let mut header = serde_json::Map::new();
+    header.insert("__metadata__".into(), serde_json::json!({"format": "pt"}));
+    let mut data: Vec<u8> = Vec::new();
+    for m in modules {
+        if rank == 0 || !m.a.len().is_multiple_of(rank) || !m.b.len().is_multiple_of(rank) {
+            bail!("{}: the factors do not have rank {rank}", m.key);
+        }
+        let (n_in, n_out) = (m.a.len() / rank, m.b.len() / rank);
+        for (suffix, shape, vals) in [("lora_A", [rank, n_in], &m.a), ("lora_B", [n_out, rank], &m.b)] {
+            let start = data.len();
+            for x in vals {
+                data.extend_from_slice(&x.to_le_bytes());
+            }
+            header.insert(
+                format!("{}.{suffix}.weight", m.key),
+                serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+            );
+        }
+    }
+    let mut h = serde_json::to_string(&serde_json::Value::Object(header))?.into_bytes();
+    while !h.len().is_multiple_of(8) {
+        h.push(b' ');
+    }
+    let mut out = Vec::with_capacity(8 + h.len() + data.len());
+    out.extend_from_slice(&(h.len() as u64).to_le_bytes());
+    out.extend_from_slice(&h);
+    out.extend_from_slice(&data);
+    let path = dir.join("adapter_model.safetensors");
+    std::fs::write(&path, out).with_context(|| path.display().to_string())
+}
+
+/// Puts the adapter folder `new` in the place of `adapter`: an adapter already there is kept
+/// beside it as `<adapter>.prev` (replacing an older one), then `new` is renamed to `adapter`.
+/// Between the two renames there is no adapter folder.
+pub fn install_adapter(new: &Path, adapter: &Path) -> Result<()> {
+    if adapter.exists() {
+        let mut name = adapter.file_name().unwrap_or_default().to_os_string();
+        name.push(".prev");
+        let prev = adapter.with_file_name(name);
+        if prev.exists() {
+            std::fs::remove_dir_all(&prev).with_context(|| prev.display().to_string())?;
+        }
+        std::fs::rename(adapter, &prev).with_context(|| format!("keep {} as {}", adapter.display(), prev.display()))?;
+    }
+    std::fs::rename(new, adapter).with_context(|| adapter.display().to_string())
+}
+
 #[cfg(test)]
 impl LoraAdapter {
     /// An adapter of rank `rank` holding `modules` (`(name, lora_A [r, n_in], lora_B [n_out, r],

@@ -427,7 +427,6 @@ impl Adapter {
     /// Writes the PEFT folder `dir` (`adapter_config.json`, `adapter_model.safetensors` in f32)
     /// for the base model `base` (recorded as `base_model_name_or_path`).
     pub fn save<F: Family + ?Sized>(&self, model: &F, dir: &Path, base: &str) -> Result<()> {
-        std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
         let cfg = serde_json::json!({
             "peft_type": "LORA", "task_type": "CAUSAL_LM", "base_model_name_or_path": base,
             "r": self.rank, "lora_alpha": self.alpha, "lora_dropout": 0.0, "bias": "none",
@@ -435,11 +434,8 @@ impl Adapter {
             "fan_in_fan_out": false, "use_rslora": false, "use_dora": false, "inference_mode": true,
             "init_lora_weights": true, "modules_to_save": null, "rank_pattern": {}, "alpha_pattern": {},
         });
-        std::fs::write(dir.join("adapter_config.json"), serde_json::to_vec_pretty(&cfg)?)?;
         let r = self.rank;
-        let mut header = serde_json::Map::new();
-        header.insert("__metadata__".into(), serde_json::json!({"format": "pt"}));
-        let mut data: Vec<u8> = Vec::new();
+        let mut modules = Vec::with_capacity(self.mods.len());
         for m in &self.mods {
             let rows = model.stored_rows(m.slot);
             let mut b = vec![0f32; m.n_out * r];
@@ -449,28 +445,13 @@ impl Adapter {
                     b[o * r + k] = m.bt[k * m.n_out + p];
                 }
             }
-            let key = format!("{}{}", model.key_prefix(), model.module_name(m.layer, m.slot));
-            for (suffix, shape, vals) in [("lora_A", [r, m.n_in], &m.a), ("lora_B", [m.n_out, r], &b)] {
-                let start = data.len();
-                for x in vals {
-                    data.extend_from_slice(&x.to_le_bytes());
-                }
-                header.insert(
-                    format!("{key}.{suffix}.weight"),
-                    serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
-                );
-            }
+            modules.push(crate::lora::PeftModule {
+                key: format!("{}{}", model.key_prefix(), model.module_name(m.layer, m.slot)),
+                a: m.a.clone(),
+                b,
+            });
         }
-        let mut h = serde_json::to_string(&serde_json::Value::Object(header))?.into_bytes();
-        while !h.len().is_multiple_of(8) {
-            h.push(b' ');
-        }
-        let mut out = Vec::with_capacity(8 + h.len() + data.len());
-        out.extend_from_slice(&(h.len() as u64).to_le_bytes());
-        out.extend_from_slice(&h);
-        out.extend_from_slice(&data);
-        let path = dir.join("adapter_model.safetensors");
-        std::fs::write(&path, out).with_context(|| path.display().to_string())
+        crate::lora::write_peft(dir, &cfg, r, &modules)
     }
 
     /// Reads back a PEFT folder whose modules are all among [`TARGETS`] of `model`'s layers, with
@@ -1739,14 +1720,7 @@ pub fn run_with<'p, F: Family + ?Sized>(
             std::fs::remove_dir_all(&tmp).with_context(|| tmp.display().to_string())?;
         }
         ad.save(model, &tmp, base)?;
-        if paths.adapter.exists() {
-            let prev = paths.previous();
-            if prev.exists() {
-                std::fs::remove_dir_all(&prev).with_context(|| prev.display().to_string())?;
-            }
-            std::fs::rename(&paths.adapter, &prev).with_context(|| format!("keep {} as {}", paths.adapter.display(), prev.display()))?;
-        }
-        std::fs::rename(&tmp, &paths.adapter).with_context(|| paths.adapter.display().to_string())?;
+        crate::lora::install_adapter(&tmp, &paths.adapter)?;
         log(&format!("adapter written to {}", paths.adapter.display()));
     } else if unreadable && better {
         log("adapter not written: it would replace an adapter it was not compared with (--force writes it)");
