@@ -140,7 +140,7 @@ What others can do:
   TLS: [HTTPS](server.md#https)), `--peer` (the same port, as a client of it), and
   `split=HOST:PORT`, which stays plain TCP with a shared key.
 - **The HTTP port's certificate** is another one, for browsers and API clients: each member has
-  its own (self-signed, or the one it was given with `--tls-cert`), never derived from the
+  its own (self-signed, or a public authority's for its own address), never derived from the
   secret and never copied between members. A member tells the others its fingerprint over the
   link (`tls` in each member's entry of `GET /v1/cluster`), so a GUI or a script that reached one
   member can check the certificate of another against what the cluster says. Members do not use

@@ -1,7 +1,7 @@
 //! `g-dns.net` names: a DNS name for an IP address, `<base32 of the address>.g-dns.net`, that
 //! resolves back to that address. The label is the address's bytes (4 for IPv4, 16 for IPv6) in
 //! lowercase RFC 4648 base32 without padding. A certificate authority that only certifies names
-//! can so certify a machine that has an address and no name of its own.
+//! can so certify a machine that has an address and no name of its own ([`super::acme`]).
 
 use std::net::IpAddr;
 

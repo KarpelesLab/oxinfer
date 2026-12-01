@@ -1384,6 +1384,9 @@ typedef int (*oxi_bytes_fn)(void *user, const char *data, size_t len);
  *   allow_plain_http=0|1 serve plain HTTP to clients that are not local too (default 0: they
  *                        are redirected to https://, or refused)
  *   tls_name=NAME, public_ip=ADDR   the name and the public address clients reach it by
+ *   acme=0|1             ask a certificate authority for a certificate when a listener serves
+ *                        public port 443 or 80 (default 1); acme_directory=URL: which one
+ *                        (default Let's Encrypt)
  *   workers=N            connections served at once (default 32)
  *   parallel=N           conversations each chat model runs at once, each with its own caches
  *                        (default 4; model options parallel=N, max_batch=N, batch_fast=1,

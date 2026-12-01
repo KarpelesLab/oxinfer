@@ -42,6 +42,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "hf")]
+pub mod acme;
 mod activity;
 pub mod cluster;
 pub mod gdns;
@@ -297,8 +299,8 @@ pub struct ServerOptions {
     /// Accepted and without effect (key `self_signed`): a self-signed certificate is what a
     /// server without `tls_cert` has, since TLS is served on every listener.
     pub self_signed: bool,
-    /// Where the self-signed certificate and its key and the certificates met on first use
-    /// are stored (key `tls_dir`: a directory,
+    /// Where the self-signed certificate and its key, the certificates met on first use and
+    /// what the certificate authority's client keeps are stored (key `tls_dir`: a directory,
     /// created private; `auto`, the default, for `~/.cache/oxinfer/tls`; `none` keeps the
     /// certificate in memory, a new one at each start).
     pub tls_dir: Option<PathBuf>,
@@ -312,6 +314,11 @@ pub struct ServerOptions {
     /// This machine's public address (key `public_ip`), when it cannot tell by itself (behind
     /// a NAT): the address whose g-dns.net name is certified.
     pub public_ip: Option<std::net::IpAddr>,
+    /// Ask a public certificate authority for a certificate when a listener serves public port
+    /// 443 or 80 (key `acme`, default on; `--no-acme`): see [`acme`].
+    pub acme: bool,
+    /// That authority's ACME directory (key `acme_directory`; default Let's Encrypt).
+    pub acme_directory: Option<String>,
     /// Conversations each chat model runs at once (key `parallel`, default 4; a model's own
     /// `parallel` option overrides it): its sessions, each with its own caches over the same
     /// weights ([`crate::engine::EnginePool`]). A request takes the idle session whose last
@@ -442,6 +449,8 @@ impl Default for ServerOptions {
             allow_plain_http: false,
             tls_name: None,
             public_ip: None,
+            acme: true,
+            acme_directory: None,
             workers: 32,
             parallel: DEFAULT_PARALLEL,
             session_cache: crate::engine::default_cache_budget(),
@@ -503,6 +512,8 @@ impl ServerOptions {
         "allow_plain_http",
         "tls_name",
         "public_ip",
+        "acme",
+        "acme_directory",
         "workers",
         "parallel",
         "session_cache_gb",
@@ -576,6 +587,8 @@ impl ServerOptions {
                     .map(|v| v.parse().with_context(|| format!("public_ip: not an IP address: {v:?}")))
                     .transpose()?
             }
+            "acme" => self.acme = parse_bool(key, value)?,
+            "acme_directory" => self.acme_directory = opt_str(value),
             "workers" => self.workers = value.parse().context("workers")?,
             "parallel" => self.parallel = value.parse::<usize>().context("parallel")?.max(1),
             "session_cache_gb" => {

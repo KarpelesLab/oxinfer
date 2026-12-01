@@ -11,6 +11,7 @@
 //!   public authority for one name, when one is held;
 //! - which clients are local ([`is_local`]) and what a plain-HTTP request from another gets
 //!   ([`Tls::plain_http`]): a redirect to `https://` for a page, a refusal for anything else.
+//! - the challenges of the certificate authority that are answered on the listeners.
 
 use anyhow::{Context, Result, anyhow, bail};
 use purecrypto::ec::{BoxedEcdsaPrivateKey, CurveId};
@@ -20,6 +21,7 @@ use purecrypto::x509::extension::{basic_constraints, extended_key_usage, key_usa
 use purecrypto::x509::{CertSigner, Certificate, DistinguishedName, GeneralName, KeyUsageBits, Time, Validity};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -33,6 +35,8 @@ const MAX_NAMES: usize = 100;
 /// `Strict-Transport-Security` for the name a public authority certified (a day: the name is
 /// an address's, which may change hands).
 pub(crate) const HSTS: &str = "max-age=86400";
+/// Where a certificate authority fetches the answer to an HTTP-01 challenge.
+pub(crate) const CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -269,7 +273,6 @@ impl Identity {
     }
 
     /// Whether the leaf is for `name` (a DNS name, with a `*.` wildcard matched, or an address).
-    #[cfg(test)]
     pub fn covers(&self, name: &str) -> bool {
         let name = name.to_ascii_lowercase();
         self.names.contains(&name)
@@ -425,6 +428,8 @@ pub(crate) enum Verdict {
     Redirect(String),
     /// Refused; the `https://` URL to use instead.
     Refuse(String),
+    /// The answer to a certificate authority's HTTP-01 challenge.
+    Challenge(String),
 }
 
 /// A plain-HTTP request as far as [`Tls::plain_http`] looks at it.
@@ -463,6 +468,12 @@ pub struct Tls {
     observed: Mutex<Vec<IpAddr>>,
     /// The interfaces' addresses, and when they were read.
     interfaces: Mutex<Option<(std::time::Instant, Vec<IpAddr>)>>,
+    /// HTTP-01: a challenge's token to its key authorization.
+    http01: Mutex<HashMap<String, String>>,
+    /// TLS-ALPN-01: a name to the TLS configuration that answers `acme-tls/1` for it.
+    alpn01: Mutex<HashMap<String, Arc<purecrypto::tls::Config>>>,
+    /// What the certificate authority's client last did (the status page).
+    pub(crate) acme: Mutex<Value>,
     log: bool,
 }
 
@@ -494,6 +505,9 @@ impl Tls {
             making: Mutex::new(()),
             observed: Mutex::new(Vec::new()),
             interfaces: Mutex::new(None),
+            http01: Mutex::new(HashMap::new()),
+            alpn01: Mutex::new(HashMap::new()),
+            acme: Mutex::new(Value::Null),
             log: o.log,
         }))
     }
@@ -501,6 +515,16 @@ impl Tls {
     /// TLS is served (`tls`, on unless `--no-tls`).
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// The state directory (None: nothing is kept).
+    pub(crate) fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    /// The certificate is the user's own (`tls_cert` / `tls_key`).
+    pub(crate) fn user_certificate(&self) -> bool {
+        self.user
     }
 
     /// Notes the addresses other members of the cluster see this machine at.
@@ -628,6 +652,12 @@ impl Tls {
         Ok(true)
     }
 
+    /// The certificate of a public authority for `name`, served from now on to clients that ask
+    /// for that name (None: no longer).
+    pub(crate) fn set_trusted(&self, trusted: Option<(String, Identity)>) {
+        self.st.write().unwrap_or_else(|e| e.into_inner()).trusted = trusted.map(|(n, i)| (n.to_ascii_lowercase(), Arc::new(i)));
+    }
+
     /// The name a public authority certified, and its certificate.
     pub(crate) fn trusted(&self) -> Option<(String, Arc<Identity>)> {
         self.st.read().unwrap_or_else(|e| e.into_inner()).trusted.clone()
@@ -642,6 +672,31 @@ impl Tls {
             return Ok((id, true));
         }
         Ok((self.own()?, false))
+    }
+
+    // ---- the certificate authority's challenges ----
+
+    /// Answers the HTTP-01 challenge `token` with `key_auth` from now on (None: no longer).
+    pub(crate) fn set_http01(&self, token: &str, key_auth: Option<&str>) {
+        let mut m = lock(&self.http01);
+        match key_auth {
+            Some(k) => m.insert(token.to_string(), k.to_string()),
+            None => m.remove(token),
+        };
+    }
+
+    /// Answers the TLS-ALPN-01 challenge for `name` with `config` from now on (None: no longer).
+    pub(crate) fn set_alpn01(&self, name: &str, config: Option<Arc<purecrypto::tls::Config>>) {
+        let mut m = lock(&self.alpn01);
+        match config {
+            Some(c) => m.insert(name.to_ascii_lowercase(), c),
+            None => m.remove(&name.to_ascii_lowercase()),
+        };
+    }
+
+    /// The TLS configuration that answers a TLS-ALPN-01 challenge for `sni`, when one is set.
+    pub(crate) fn alpn01(&self, sni: Option<&str>) -> Option<Arc<purecrypto::tls::Config>> {
+        lock(&self.alpn01).get(&sni?.trim_end_matches('.').to_ascii_lowercase()).cloned()
     }
 
     // ---- plain HTTP ----
@@ -684,13 +739,19 @@ impl Tls {
     }
 
     /// What a request that came over plain HTTP gets. Local clients ([`Tls::is_local`]) are
-    /// served; so is everyone when TLS is off or `allow_plain_http` is set, and what a node
-    /// that joins a cluster asks
+    /// served; so is everyone when TLS is off or `allow_plain_http` is set, the answer to a
+    /// certificate authority's HTTP-01 challenge, and what a node that joins a cluster asks
     /// before it has a link (`GET /v1/cluster/hello`: the cluster port, nothing else). Any
     /// other client is sent to `https://`: a redirect for `GET` and `HEAD` (a browser follows
     /// it), a refusal for the rest (a client that would send a body, and its key, again).
     pub(crate) fn plain_http(&self, r: &PlainRequest) -> Verdict {
         let path = r.target.split('?').next().unwrap_or_default();
+        if let Some(token) = path.strip_prefix(CHALLENGE_PATH) {
+            return match lock(&self.http01).get(token) {
+                Some(k) => Verdict::Challenge(k.clone()),
+                None => Verdict::Serve,
+            };
+        }
         if !self.enabled || self.allow_plain {
             return Verdict::Serve;
         }
@@ -730,6 +791,10 @@ impl Tls {
             }
             None => Value::Null,
         };
+        let acme = lock(&self.acme).clone();
+        if !acme.is_null() {
+            v["acme"] = acme;
+        }
         v
     }
 
@@ -772,5 +837,27 @@ impl Tls {
             "a self-signed certificate"
         };
         Ok(format!("{whose}, SHA-256 {}", colons(&id.cert_sha256)))
+    }
+}
+
+/// The public address a server with these listeners and options believes it has, in the order
+/// of trust: `public_ip`; the address a listener is bound to, when that is a public one; the
+/// one public address other members of the cluster see it at. None: it cannot tell (no
+/// third party is asked).
+pub(crate) fn public_address(explicit: Option<IpAddr>, listeners: &[Bound], observed: &[IpAddr]) -> Option<IpAddr> {
+    if let Some(ip) = explicit {
+        return Some(canonical(ip));
+    }
+    let mut bound = listeners.iter().map(|l| canonical(l.addr.ip())).filter(|a| is_public(*a));
+    if let Some(a) = bound.next() {
+        return Some(a);
+    }
+    let mut seen: Vec<IpAddr> = observed.iter().map(|a| canonical(*a)).filter(|a| is_public(*a)).collect();
+    seen.sort();
+    seen.dedup();
+    // (Two different ones: members on both sides of a NAT, or an address that changed. No guess.)
+    match seen.as_slice() {
+        [one] => Some(*one),
+        _ => None,
     }
 }

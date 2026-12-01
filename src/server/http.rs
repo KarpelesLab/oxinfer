@@ -182,7 +182,8 @@ pub fn start(api: Arc<Api>) -> Result<Running> {
 }
 
 /// The background work of the listeners' TLS: the self-signed certificate follows the machine's
-/// addresses.
+/// addresses, and a certificate is asked of a public authority when a listener serves public
+/// port 443 or 80 ([`super::acme`]).
 fn upkeep(api: &Arc<Api>, tls: &Arc<Tls>, shutdown: &Arc<AtomicBool>) {
     if !tls.enabled() {
         return;
@@ -208,6 +209,8 @@ fn upkeep(api: &Arc<Api>, tls: &Arc<Tls>, shutdown: &Arc<AtomicBool>) {
             }
         }
     });
+    #[cfg(feature = "hf")]
+    super::acme::spawn(api, tls, shutdown);
 }
 
 fn accept(listener: TcpListener, tx: SyncSender<TcpStream>, shutdown: Arc<AtomicBool>) {
@@ -291,6 +294,13 @@ fn connection(mut stream: TcpStream, shared: &Shared, idle: Duration) -> std::io
     };
     let _ = stream.set_read_timeout(Some(idle));
     let sni = hello.server_name.as_deref();
+    // A certificate authority checking that this server holds the name (TLS-ALPN-01).
+    if hello.alpn_protocols.iter().any(|p| p == b"acme-tls/1") {
+        return match shared.tls.alpn01(sni) {
+            Some(config) => challenge(&mut stream, &config, &first),
+            None => Ok(()),
+        };
+    }
     let (identity, trusted) = match shared.tls.choose(sni) {
         Ok(c) => c,
         Err(e) => {
@@ -304,6 +314,43 @@ fn connection(mut stream: TcpStream, shared: &Shared, idle: Duration) -> std::io
     cfg.hsts = trusted.then(|| tls::HSTS.to_string());
     let tls_stream = identity.acceptor.accept().map_err(|e| std::io::Error::other(e.to_string()))?;
     serve(&mut stream, &mut Session::tls(cfg, tls_stream), &first, idle)
+}
+
+/// The handshake of a TLS-ALPN-01 challenge (RFC 8737): the certificate of `config` is shown
+/// for the protocol `acme-tls/1`, and the connection ends.
+fn challenge(stream: &mut TcpStream, config: &purecrypto::tls::Config, first: &[u8]) -> std::io::Result<()> {
+    use purecrypto::tls::{Connection, Step};
+    let err = |e: purecrypto::tls::Error| std::io::Error::other(format!("TLS: {e}"));
+    let mut conn = Connection::server(config).map_err(err)?;
+    let _ = stream.set_read_timeout(Some(HELLO_DEADLINE));
+    let mut pending = first.to_vec();
+    let mut buf = [0u8; 4096];
+    loop {
+        while !pending.is_empty() {
+            match conn.feed(&pending).map_err(err)? {
+                0 => break,
+                k => drop(pending.drain(..k)),
+            }
+        }
+        match conn.drive().map_err(err)? {
+            Step::Complete => break,
+            Step::WantWrite => stream.write_all(&conn.pop().map_err(err)?)?,
+            Step::WantRead => {
+                let n = stream.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                pending.extend_from_slice(&buf[..n]);
+            }
+            _ => {}
+        }
+    }
+    if conn.close().is_ok()
+        && let Ok(out) = conn.pop()
+    {
+        let _ = stream.write_all(&out);
+    }
+    Ok(())
 }
 
 /// A wake-up a streamed body's producer sets and the connection's loop waits on.
@@ -462,6 +509,7 @@ fn with_cors(api: &Api, mut r: Response) -> Response {
 pub(crate) fn gate(tls: &Tls, r: &PlainRequest) -> Option<(u16, Option<String>, &'static str, Vec<u8>)> {
     match tls.plain_http(r) {
         Verdict::Serve => None,
+        Verdict::Challenge(key_auth) => Some((200, None, "application/octet-stream", key_auth.into_bytes())),
         Verdict::Redirect(url) => {
             let body = format!("This server is reached over HTTPS from outside its local network: {url}\n");
             Some((308, Some(url), "text/plain; charset=utf-8", body.into_bytes()))

@@ -84,6 +84,13 @@ options:\n\
 \x20                       https:// on the same port, or refused when it is not a page load\n\
 \x20 --tls-name NAME       the DNS name clients reach this server by (in the certificate)\n\
 \x20 --public-ip ADDR      this machine's public address, when it cannot tell (behind a NAT)\n\
+\x20 --no-acme             do not ask a certificate authority for a certificate. By default,\n\
+\x20                       when a listener serves the machine's public port 443 or 80, one is\n\
+\x20                       asked of Let's Encrypt for --tls-name, else for the g-dns.net name\n\
+\x20                       of the public address (which agrees to its terms of service; the\n\
+\x20                       server prints their address first), kept and renewed\n\
+\x20 --acme-directory URL  another ACME authority (Let's Encrypt's staging one, to try:\n\
+\x20                       https://acme-staging-v02.api.letsencrypt.org/directory)\n\
 \x20 --workers N           connections served at once (default 32)\n\
 \x20 --peer [https://]HOST:PORT[,key=KEY][,fingerprint=SHA256]  another oxinfer server\n\
 \x20                       (HTTPS beyond the local network; fingerprint pins its certificate)\n\

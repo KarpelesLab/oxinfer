@@ -820,9 +820,9 @@ this machine's own addresses. From any other address:
   code `https_required`, whose message names the `https://` URL. It is not redirected: the
   client would send its key and its body again, after having sent them in the clear once.
 
-One thing stays open to everyone over plain HTTP: `GET /v1/cluster/hello`, which a node asks
+Two things stay open to everyone over plain HTTP: `GET /v1/cluster/hello`, which a node asks
 the address it was given before it has a link (it tells the cluster port and whether the
-server takes TLS, nothing else).
+server takes TLS, nothing else), and the certificate authority's challenge file (below).
 `--allow-plain-http` (`allow_plain_http=1`) serves everyone in plain HTTP, for a server behind
 a reverse proxy that does the TLS. The client's address is the connection's: no
 `X-Forwarded-For` or `Forwarded` header is read, here or anywhere else in the server, so a
@@ -882,6 +882,93 @@ IPv4, 16 for IPv6) in lowercase base32 (RFC 4648) without padding, 7 characters 
 26 for IPv6. `168.100.244.251` is `vbspj6y.g-dns.net`, `2001:db8::1` is
 `eaaq3oaaaaaaaaaaaaaaaaaaae.g-dns.net`. A machine with an address and no name of its own has
 one this way, which a certificate can carry.
+
+#### A trusted certificate
+
+When a listener serves the machine's **public port 443 or 80** (bound to it, or declared with
+`,public=443` / `,public=80`), the server asks a certificate authority for a certificate that
+browsers accept, by itself: ACME (RFC 8555), [Let's Encrypt](https://letsencrypt.org/) by
+default. Nothing is asked otherwise: the authority can only check a name on those two ports.
+
+```sh
+# public 443 forwarded to this machine's 8443; the address is the machine's own, or given
+oxinfer serve --listen 0.0.0.0:8080 --listen 0.0.0.0:8443,public=443 --public-ip 203.0.113.7
+```
+
+- **The name** is `--tls-name NAME` (`tls_name`) when you have a DNS name of your own that
+  points at the machine; else the g-dns.net name of the machine's public address. That address
+  is, in this order: `--public-ip ADDR` (`public_ip`); the address a listener is bound to, when
+  it is a public one; the one public address the other members of a cluster see this machine at
+  (none when they see two different ones). No outside service is asked what the address is.
+  When it cannot be told, one line says how to give it, and the self-signed certificate is
+  served.
+- **Before the authority is asked**, the name is resolved and must give an address the server
+  knows as its own (and, for an authority that is not on this machine, a public one); else
+  nothing is asked, and it is looked at again five minutes later.
+- **The check**: with public port 443, TLS-ALPN-01 (RFC 8737): the authority connects with the
+  protocol `acme-tls/1` and is shown a certificate made for the challenge. With public port 80
+  only, HTTP-01: it fetches `/.well-known/acme-challenge/TOKEN` over plain HTTP, which is
+  served to it (not redirected) while the challenge lasts. With both, TLS-ALPN-01 first.
+- **The terms of service.** Asking for a certificate is agreeing to the authority's terms on
+  your behalf. It is done without a flag when a listener serves public 443 or 80 (which is
+  itself something you declare); before the first request the server prints the authority's
+  address, the name, the check and the address of the terms, and `--no-acme` (`acme=0`) turns
+  it all off. `--acme-directory URL` (`acme_directory`) names another authority; Let's
+  Encrypt's staging one is `https://acme-staging-v02.api.letsencrypt.org/directory` (the same
+  protocol and checks, certificates no browser accepts, generous limits).
+- **What is kept**, in `acme/<8 hex digits per authority>/` under `--tls-dir`, files at mode
+  0600: the account key (ECDSA P-256, `account.key`), the certificate chain and its key
+  (`NAME.crt`, `NAME.key`), and `state.json` (the account's address, and per name when a
+  certificate was last asked for, the failures since, the authority's `Retry-After`). A
+  restart serves the certificate kept and asks nothing.
+- **How often.** The authority's limits are per registered domain, and `g-dns.net` is one
+  domain for everyone who uses these names, so the server holds back: a certificate is renewed
+  at two thirds of its life (day 60 of 90); a name's certificate is asked for (the signing
+  request sent, which is what the authority counts) at most once a day whatever came of it;
+  a failure waits five minutes before the next try, doubled by each further failure up to a
+  day; an authority's `Retry-After` is kept when it is later. All of it is remembered across
+  restarts. While no certificate is held the self-signed one is served, and why is said once.
+- **Once a certificate is held**, a client that asks for that name (SNI) gets it, on every
+  listener; a client that asks for another name, or none (an address), gets the self-signed
+  one. Clients that are not local are redirected to `https://NAME:PORT/` (to the listener of
+  public port 443 when the request came to the one of public port 80).
+  `Strict-Transport-Security: max-age=86400` is sent with the trusted certificate only. `tls`
+  in the status has `trusted` (the name, the fingerprint, `not_after`) and `acme` (the state,
+  the last error, the next attempt).
+- **In a cluster** each member asks for its own certificate, for its own address, with its
+  own account. No private key is copied between members.
+
+`--tls-cert` turns this off (the certificate is yours), and so does `--tls-dir none` (there
+would be nowhere to keep a certificate, and one would be asked for at each start).
+
+**No certificate was obtained from Let's Encrypt, or from any real authority**: this was
+written on a machine that serves no public port 443 or 80. What was checked is the client
+against an ACME authority that runs inside the tests (`src/server/acme_tests.rs`): it
+implements the directory, nonce, account, order, authorization, challenge, finalize and
+certificate endpoints, verifies each request's ES256 signature, nonce and URL, performs the
+HTTP-01 fetch and the TLS-ALPN-01 handshake against the server under test (the `acme-tls/1`
+protocol, the certificate's name and its critical `acmeIdentifier` extension), checks the
+signing request, and issues from a CA of its own; then that the issued certificate is served
+for its name and verifies against that CA, that a restart reuses it without a request, that a
+failed check and a `429` with `Retry-After` are waited out, and that nothing is asked without
+a public port. The renewal times and the waits are tested as pure functions. That authority
+is spoken to in plain HTTP on a loopback address, which the client accepts for an authority on
+this machine only: the HTTPS to a real one (rsurl, the hub's client) is the hub's path, not
+exercised by these tests. To check it for real, on a machine whose public port 443 or 80
+reaches the server, with the staging authority first:
+
+```sh
+oxinfer serve --listen 0.0.0.0:443 --public-ip ADDR --tls-dir /tmp/oxinfer-tls-staging \
+    --acme-directory https://acme-staging-v02.api.letsencrypt.org/directory
+# [ACME: asking ... for a certificate for NAME ...] then [ACME: a certificate for NAME was issued ...]
+curl -vk https://NAME/v1/models          # issuer: (STAGING) Let's Encrypt
+```
+
+(`ADDR` is the machine's public address, `NAME` the name the server prints: `--tls-name`, or
+ADDR's g-dns.net name; an unprivileged server takes `--listen 0.0.0.0:8443,public=443` behind
+a forward of port 443.) Then without `--acme-directory` and `--tls-dir`, for the real one:
+`curl https://NAME/v1/models` without `-k`. Both runs are from a client outside the machine's
+network: a local one may also use plain HTTP.
 
 ### Several machines
 
@@ -966,7 +1053,7 @@ reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `
 `--opencode-context N|none` (the cap on the context written to [opencode](#opencode)'s entries),
 `--thinking-key KEY` (the key of [thinking signatures](#anthropic-messages-api)),
 `--listen ADDR:PORT[,public=N]` (repeatable), `--tls-cert FILE --tls-key FILE`, `--tls-dir DIR|none`, `--no-tls`,
-`--allow-plain-http`, `--tls-name NAME`, `--public-ip ADDR` ([HTTPS](#https); `--self-signed` is
+`--allow-plain-http`, `--tls-name NAME`, `--public-ip ADDR`, `--no-acme`, `--acme-directory URL` ([HTTPS](#https); `--self-signed` is
 accepted and changes nothing: it is what a server without `--tls-cert` has), `--workers N` (connections served
 at once, default 32), `--quiet`; `web=1` (the key of `ServerOptions` and `oxi_server_new`; what `oxinfer web` sets) also serves the [web GUI](web.md) and its `/api/web/` management API, whose release check (at most one anonymous request to GitHub an hour, made when the GUI asks and, in `oxinfer serve` / `oxinfer web`, by the server itself, which then installs a newer release once idle and restarts into it; [Updates](web.md#updates)) `--no-update-check` / `update_check=0` turns off, and `--no-auto-update` / `auto_update=0` keeps without the unasked install (`update_feed=FILE_OR_URL` reads the release from elsewhere; a server made through the library or the C API is never replaced). Media URLs in requests may be `data:` URLs or `http(s)://` URLs,
 which the server fetches (`--no-remote-media` turns that off); local paths and `file://` URLs
