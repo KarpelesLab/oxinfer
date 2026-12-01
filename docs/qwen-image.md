@@ -444,7 +444,32 @@ Not run on real weights: the bf16 transformers (14 GB; the code path is the tiny
 `--quant`, the FP8 single file, Qwen-Image-2.1's own checkpoint and 40-step schedule (only the
 fine-tune above, at 16 steps), several input images, 2048x2048.
 
-**Speed** (64-core x86 with an RTX 5080, a shared machine, Q4_K_M GGUF with `--mmap`): 35 s per
+**Whole passes on CUDA** (December 2026; Qwen-Image-2512 and the Edit transformers, not
+Qwen-Image-2.1). The transformer runs as one device plan per pass,
+[FLUX.1's](flux.md#whole-passes-on-cuda) with double blocks only: the text tokens come in
+already embedded (any count), and with Edit's `zero_cond_t` the reference rows take the second
+modulation set in the layer norms and the gated residuals. Before, each matmul and each
+attention was a round trip through host memory. One RTX 5080 (16 GB, 2.3 GB of it in use by the
+desktop), the machine shared with other jobs, `oxinfer --model Qwen/Qwen-Image-2512 --mmap
+--transformer unsloth/Qwen-Image-2512-GGUF/qwen-image-2512-Q3_K_M.gguf --device cuda -p "a
+photograph of a golden retriever on a farmhouse porch" --size 1024x1024 --steps 2 --seed 42`
+(true CFG 4: 4 passes), as the CLI reports the stages:
+
+| | text (load, encode) | load transformer | denoise (per pass) | VAE decode | wall |
+|---|---|---|---|---|---|
+| per operation (`OXINFER_QWEN_IMAGE_DEVICE_PASS=0`) | 0.5 s, 3.4 s | 1.9 s | 101.6 s (25.4 s) | 0.6 s | 109.3 s |
+| whole passes (default) | 0.4 s, 3.1 s | 0.9 s | 10.8 s (2.69 s) | 0.6 s | 17.2 s |
+
+A pass takes 2.26 s on the device (`--profile`); the first one also uploads the weights. The two
+images are 58.9 dB apart, at most 7 of 255 in any value (the other pipelines' pairs: at most 1; the first-step velocities were not compared, and the larger gap was not traced). `cuda::flux::tests::qwen_variant_matches_definition` checks a small random network (37 text tokens, the image rows from 50 on under the second
+modulation set, the head over the first 50) against the definitions in float64: 1.1e-6, and
+3.1e-4 with single-half operands. Not run on real weights on CUDA: an edit (the second modulation
+set is covered by that test only), ControlNet residuals and LoRA side paths (both keep the
+per-operation path), the bf16 transformer (it does not fit the card). A 1-step schedule gives a
+NaN sigma in the scheduler's terminal stretch (on every device, as in diffusers), so the fewest
+steps a run can take is 2.
+
+**Speed before that** (64-core x86 with an RTX 5080, a shared machine, Q4_K_M GGUF with `--mmap`): 35 s per
 pass at 768x768 and 57 s at 1024x1024 on CUDA, 41 s at 768x768 on the CPU alone (the GGUF
 blocks' matmuls run on the CPU either way); the text encoder takes 2-4 s, the VAE 30 s to decode
 768x768 and 44 s at 1024x1024 (its decoder is 1152 channels wide at the first three levels). An

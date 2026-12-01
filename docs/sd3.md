@@ -119,6 +119,47 @@ prompt, so 8 transformer passes of 1357 tokens, `--device cpu`):
 With a GPU, the joint attention and the VAE's convolutions, norms and attention run on it through
 the same backend operations as FLUX and Stable Diffusion 1.x / 2.x; the rest is on the CPU.
 
+**Whole passes on CUDA.** December 2026. On an NVIDIA GPU the transformer runs as one device
+plan per pass, [FLUX.1's](flux.md#whole-passes-on-cuda) (`src/cuda_sd3.rs` over
+`src/cuda_flux.rs`, `gpu::dit::Sd3Session`): both streams stay in float32 device rows for all
+the blocks, every projection is the split tensor-core GEMM on the weights as stored (bf16, GGUF
+blocks, `--quant q8|q4`), the attention is the flash kernel over heads of 64 (operands as pairs
+of halves), and the layer norms with their modulations, the QK norms, GELU and the gated
+residuals are row kernels. SD 3.5 medium's second attention reads the image rows before the
+joint attention's residual; the last block's text stream gives its queries, keys and values
+only. The patch embedding with its position table and the text projections stay on the host
+(once per pass, once per prompt), and the modulation layers are one submission of
+matrix-vector products. `OXINFER_SD3_DEVICE_PASS=0` keeps the per-operation path, which also
+runs what the plan declines (a layer without a device copy, `OXINFER_GPU_CHECK=1`, an
+activation of 32768 or more), after one line saying why. The VAE decodes and encodes with its
+activations on the device too ([FLUX.1](flux.md#around-the-passes-on-cuda)), T5's weights only
+visit a card that cannot hold them beside the transformer, a pass's activations and the VAE's
+frames (resident, T5-XXL left a 1024x1024 decode without device memory: the 17.9 s and 26.3 s
+below), and the prompt and the negative prompt go through T5 in one batch.
+
+One RTX 5080 (16 GB, 2.3 GB of it in use by the desktop) beside a 64-core AVX-512 CPU, the
+machine shared with other jobs; `oxinfer --model MODEL --device cuda -p "a photograph of a
+golden retriever on a farmhouse porch" --size 1024x1024 --steps 4 --seed 42` (guidance 7: 8
+passes of 4429 tokens; all three text encoders), as the CLI reports the stages:
+
+| | text | denoise (per pass) | VAE decode | wall | peak GPU memory (all processes) |
+|---|---|---|---|---|---|
+| SD 3.5 medium, `city96/stable-diffusion-3.5-medium-gguf` Q4_0 with `--base`, before | 5.12 s | 48.3 s (6.04 s) | 17.9 s | 73.1 s | 15.2 GB |
+| after | 3.48 s | 3.68 s (0.46 s) | 0.88 s | 9.4 s | 5.9 GB |
+| SD 3 medium, bf16 (`v2ray/stable-diffusion-3-medium-diffusers`), before | 4.87 s | 40.9 s (5.11 s) | 26.3 s | 74.1 s | 15.7 GB |
+| after | 3.54 s | 2.90 s (0.36 s) | 0.88 s | 8.7 s | 13.4 GB |
+
+A pass of SD 3.5 medium takes 0.40 s on the device (`--profile`); the 0.46 s include the
+upload of the weights during the first pass. The images before and after differ by at most 1 of
+255 in any value (79.4 dB and 74.3 dB). A small random network (a block with the second
+attention and QK norms, one without norms, a last block without the text output; 127 tokens,
+bf16 weights) is checked against the definitions in float64 by
+`cuda::flux::tests::sd3_passes_match_definition`: 1.0e-6, and 2.5e-4 with single-half operands
+(`OXINFER_FLUX_INPUTS=half`, which was not timed on SD 3). What is left of a run is the text:
+3.5 s for two prompts, nearly all of it T5 layer by layer (CUDA has no T5 device pass; see
+[FLUX.1](flux.md#around-the-passes-on-cuda)). Not run on CUDA after this change: image to
+image, `--quant q8|q4`, SD 3.5 large.
+
 Not run: SD 3.5 large and large-turbo. They use the same code path as SD 3 medium with QK norms
 (38 blocks of 38 heads, no dual attention), both pieces verified above on the medium models, but
 their 16 GB transformers were not downloaded, so no agreement is claimed for them. The "turbo"

@@ -418,6 +418,36 @@ tokenizer, each component's `config.json` and `text_encoder/model.fp16.safetenso
 `https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/` (ungated) into a
 folder and pass that folder to `--model`.
 
+**On CUDA** (December 2026, one RTX 5080 with 2.3 GB of its 16 GB in use by the desktop, the
+machine shared with other jobs). The VAE decodes and encodes with its activations kept on the
+device (`src/sd/vae/dev.rs`: the convolutions on the tensor cores with the activations as pairs
+of halves scaled per frame, so the original SDXL VAE needs no fix; group norms with float64
+statistics; the mid block's attention product on the host; `OXINFER_SD_VAE_GPU=0` for the
+per-layer path it replaced). The UNet has no whole-pass plan on CUDA: each convolution, linear
+layer and attention is a round trip through host memory, which is where the time below goes
+(`--profile` on the SDXL base run: 34 s in convolutions, 15 s in attention and 7 s in linear
+layers of the 57 s, 28 s of all that copying results back). As the CLI reports the stages,
+`oxinfer --model MODEL --device cuda -p "a photograph of a golden retriever on a farmhouse
+porch" --seed 42` with the steps given:
+
+| | load | text | VAE encode | denoise (per UNet pass) | VAE decode | wall |
+|---|---|---|---|---|---|---|
+| SD-Turbo, 512x512, 1 step, before | 2.9 s | 0.15 s | | 0.86 s | 1.61 s | 6.7 s |
+| after | 3.2 s | 0.10 s | | 0.86 s | 0.25 s | 5.4 s |
+| SD-Turbo image to image (`--init-image`, `--strength 0.5 --steps 2`: 1 pass), before | 3.2 s | 0.15 s | 1.04 s | 0.79 s | 1.59 s | 7.4 s |
+| after | 2.4 s | 0.11 s | 0.24 s | 0.75 s | 0.22 s | 4.3 s |
+| SDXL-Turbo, 512x512, 4 steps, before | 6.5 s | 0.29 s | | 5.07 s (1.27 s) | 1.60 s | 14.6 s |
+| after | 6.5 s | 0.30 s | | 5.13 s (1.28 s) | 0.24 s | 13.3 s |
+| SDXL base 1.0, 1024x1024, 6 steps (guidance 5: 12 passes), before | | 0.29 s | | 57.0 s (4.75 s) | 6.42 s | |
+| after | 9.0 s | 0.29 s | | 57.1 s (4.76 s) | 0.91 s | 68.1 s |
+
+The SDXL-Turbo "after" row is from a build without LTO (the `ci` profile), the others from
+release builds. The images before and after differ by at most 1 of 255 in any value (87.0 to 89.2 dB for the
+three Turbo runs; SDXL base 87.2 dB). Loading is now the largest stage of a Turbo run: the
+float32 checkpoints are read and rounded to bf16 (3.5 GB for SD-Turbo's UNet, 10.3 GB for
+SDXL's). What remains slow is the UNet: a whole-pass plan like Metal's (`gpu::unet::Session`)
+is not written for CUDA.
+
 **Against stable-diffusion.cpp** (master 82c19c8, Metal, flash attention, cond and uncond in one
 batch), the same fp16 SDXL base 1.0 files on both sides (stable-diffusion.cpp reads the diffusers
 folder's components with `--diffusion-model unet/... --clip_l text_encoder/... --clip_g

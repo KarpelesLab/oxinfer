@@ -361,13 +361,82 @@ write the velocities only.
 Not done, in the order the profile suggests: a stream-K tile for the split GEMM (`gemmi_K`
 still takes 64 x 64 tiles, the fast GEMM 256 x 128 by stream-K) and 128-query blocks for the
 split attention; streaming the layers that do not fit (a bf16 checkpoint on a 16 GB card falls
-back as a whole); the VAE decode, which is 6.3 s of device convolutions at 1024x1024 and 14 to
-19 s when the weights leave it little device memory, and T5, 5.8 s for two prompts layer by
-layer (CUDA has no T5 device pass); batches of sequences; Qwen-Image's variants of the block
-(no text embedder, a second image modulation), which keep their per-operation path on CUDA.
+back as a whole); a T5 device pass ([below](#around-the-passes-on-cuda)); batches of sequences.
 Measured on this one card only: other NVIDIA GPUs, Windows and the static Linux build were not
 run (the kernels are compiled by NVRTC at first use and cached like the other CUDA modules, with
 no build-time dependency).
+
+### Around the passes on CUDA
+
+December 2026, the same RTX 5080 (16 GB, 2.3 GB of it in use by the desktop), the machine
+shared with other jobs. The times above are the transformer's with the text states read from
+files. A whole run from the command line, with its own text encoders and VAE, was slower than
+their sum, for three reasons that are now fixed:
+
+- **T5's weights stayed on the card.** With a bf16 T5 (9.3 GB, the default beside a GGUF
+  transformer) the pipeline lets T5's weights only visit the device, so that the transformer
+  has the memory. But the encode first asked for T5's whole-pass plan, which took a device copy
+  of every layer before finding that CUDA has no such plan, and nothing freed them: the card
+  was full before the transformer's first layer, the whole passes were declined (`[flux: no
+  whole passes on cuda ...]`) and most of the transformer ran on the CPU. The plan is now asked
+  for first, and never with weights that only visit. (Chroma's masked encode never asked, and
+  `--text-quant q8|q4` or text states from files hid it, which is how the numbers above were
+  made.)
+- **The VAE went through host memory at every layer.** `AutoencoderKL` (FLUX.1's, SD 3's,
+  Stable Diffusion's) now decodes and encodes with its activations kept on the device
+  (`src/sd/vae/dev.rs` over `src/cuda_vae.rs`, the engine of [Qwen-Image's
+  VAE](qwen-image.md)): the convolutions on the tensor cores (kernels as float16, exact for
+  bf16-rounded weights, the activations as pairs of halves), the group norms with float64
+  statistics, the ResNets' shortcut projections and the mid block's four attention projections
+  as 1x1 convolutions; only the mid block's attention product is the host's. Buffers that are
+  no longer read go back to the device when an allocation fails, and the transformer's pass
+  buffers are released before the decode. `OXINFER_SD_VAE_GPU=0` keeps the per-layer path.
+- **Two prompts were two encodes.** Chroma's prompt and negative prompt (and SD 3's) go through
+  T5 together: every layer's matmul covers both, so the weights visit the device once.
+
+`oxinfer --model city96/FLUX.1-dev-gguf:Q4_0 --device cuda -p "a photograph of a golden
+retriever on a farmhouse porch" --size 1024x1024 --steps 8 --seed 42` (text to image, its own
+T5 and CLIP; the weights in the page cache), and the same prompt with
+`--model silveroxides/Chroma1-HD-GGUF:Q4_0 --negative "blurry, low quality" --steps 3`
+(6 passes), as the CLI reports the stages:
+
+| | load | text | denoise (per pass) | VAE decode | wall | peak GPU memory (all processes) |
+|---|---|---|---|---|---|---|
+| FLUX.1 [dev] Q4_0, 1024x1024, 8 steps, before | 1.8 s | 5.25 s | 351.4 s (43.9 s) | 25.9 s | 398.3 s | 15.6 GB |
+| after | 2.9 s | 4.81 s | 19.5 s (2.44 s) | 0.93 s | 29.5 s | 10.6 GB |
+| Chroma1-HD Q4_0, 1024x1024, 3 guided steps, before | 1.1 s | 8.01 s | 14.82 s (2.47 s) | 6.50 s | 31.8 s | 11.6 GB |
+| after | 1.1 s | 7.55 s | 14.64 s (2.44 s) | 0.90 s | 25.4 s | 8.9 GB |
+
+A FLUX.1 Kontext [dev] edit with a reference kept at 1024x1024 (`--model
+unsloth/FLUX.1-Kontext-dev --quant q4 --init-image dog.png --no-auto-resize --max-area 262144
+--size 512x512 --steps 4 --guidance 2.5`: 512 text + 1024 noise + 4096 reference tokens a pass)
+went from 207.0 s to 32.7 s of wall time: the VAE encode from 4.36 to 0.73 s, the decode from
+7.10 to 0.22 s, and the passes from 46.7 to 2.99 s each, because the old VAE path's staging
+buffers had left the plan without its 1.2 GB of activations (`[flux cuda: no whole-pass plan (no
+device memory for the activations of 5632 tokens (1223 MB)) ...]`); text 2.98 and 3.06 s (T5 at
+q4, resident), loading and quantizing the 23.8 GB checkpoint 4.4 and 15.0 s (the page cache's
+state, not the code). The two images differ by at most 1 of 255 (79.1 dB).
+
+The images before and after differ by at most 1 of 255 in any value (72.0 dB for FLUX.1, where
+the transformer left the CPU; 91.5 dB for Chroma, where only the VAE and the text batch
+changed). `sd::vae::dev::tests::stacks_match_host` checks the device's decoder and encoder
+against the host's on a tiny VAE (2.3e-6 and 1.2e-6 at most), `flux::t5::tests::batch_matches_single`
+the batch against single encodes.
+
+What is left of a FLUX.1 run outside the passes is T5: 3.3 to 4.8 s for one prompt (3.3 s
+warm, `OXINFER_FLUX_TRACE=3`). Its weights visit the device layer by layer, each matmul's
+result comes back through host memory, and the attention with its relative-position bias, the
+norms and the gated GELU run on the CPU: of a warm encode, about 1.1 s is inside the device's
+matmul calls (0.09 s copying in, 0.26 s of kernels, 0.75 s copying out: a third of the run's
+device statistics over three encodes, CLIP's and the modulations' small parts included) and the
+other 2.2 s are the uploads of the 9.3 GB of weights and the CPU's part, which were not
+separated. On the CPU alone
+(`--device cpu`) an encode takes 2.8 to 2.9 s warm, so the device gains nothing there. CUDA has
+no T5 device pass (Metal's is described under "Text encoders on the GPU" above); it was not
+written in this round.
+The first pass also uploads the transformer's 6.8 GB: a pass takes 2.21 s on the device
+(`--profile`), and the 2.44 s the CLI reports over 8 passes include that upload and the
+modulation vectors.
 
 **Sample edits** (FLUX.1 Kontext [dev] Q8_0, guidance 2.5, 28 steps, 1168x880 from 1024x768 inputs
 that FLUX.1 [schnell] generated): "Put a red knitted hat on the dog" keeps the dog, porch and

@@ -5726,6 +5726,76 @@ ceiling for float16 products summed in float32 (118 TFLOP/s, a register-only loo
 TFLOP of projections and 14.9 TFLOP of attention would take 0.63 s with one product per operand
 pair and 1.39 s with the default's two and three: both forms run at 62% of that.
 
+## Image generation on CUDA: end to end
+
+December 2026, one RTX 5080 (16 GB, 2.3 GB of it in use by the desktop) beside a 64-core
+AVX-512 CPU, the machine shared with other jobs (one run each, not repeated). Whole runs from
+the command line with the pipelines' own text encoders and VAE, the weights in the page cache:
+`oxinfer --model MODEL --device cuda -p "a photograph of a golden retriever on a farmhouse
+porch" --seed 42` with the size and steps of each row, the stages as the CLI reports them.
+"Before" is the commit before this round (1ae6120).
+
+| Pipeline | | text | denoise (per pass) | VAE decode | wall |
+|---|---|---|---|---|---|
+| FLUX.1 [dev] Q4_0 GGUF, 1024x1024, 8 steps | before | 5.25 s | 351.4 s (43.9 s) | 25.9 s | 398.3 s |
+| | after | 4.81 s | 19.5 s (2.44 s) | 0.93 s | 29.5 s |
+| Chroma1-HD Q4_0 GGUF, 1024x1024, 3 guided steps (6 passes) | before | 8.01 s | 14.82 s (2.47 s) | 6.50 s | 31.8 s |
+| | after | 7.55 s | 14.64 s (2.44 s) | 0.90 s | 25.4 s |
+| SD 3.5 medium Q4_0 GGUF, 1024x1024, 4 guided steps (8 passes) | before | 5.12 s | 48.3 s (6.04 s) | 17.9 s | 73.1 s |
+| | after | 3.48 s | 3.68 s (0.46 s) | 0.88 s | 9.4 s |
+| SD 3 medium bf16, 1024x1024, 4 guided steps (8 passes) | before | 4.87 s | 40.9 s (5.11 s) | 26.3 s | 74.1 s |
+| | after | 3.54 s | 2.90 s (0.36 s) | 0.88 s | 8.7 s |
+| Qwen-Image-2512 Q3_K_M GGUF, 1024x1024, 2 steps, true CFG 4 (4 passes) | per operation | 3.4 s | 101.6 s (25.4 s) | 0.6 s | 109.3 s |
+| | whole passes | 3.1 s | 10.8 s (2.69 s) | 0.6 s | 17.2 s |
+| SDXL base 1.0, 1024x1024, 6 guided steps (12 UNet passes) | before | 0.29 s | 57.0 s (4.75 s) | 6.42 s | |
+| | after | 0.29 s | 57.1 s (4.76 s) | 0.91 s | 68.1 s |
+| SDXL-Turbo, 512x512, 4 steps | before | 0.29 s | 5.07 s (1.27 s) | 1.60 s | 14.6 s |
+| | after | 0.30 s | 5.13 s (1.28 s) | 0.24 s | 13.3 s |
+| SD-Turbo, 512x512, 1 step | before | 0.15 s | 0.86 s | 1.61 s | 6.7 s |
+| | after | 0.10 s | 0.86 s | 0.25 s | 5.4 s |
+
+The SDXL-Turbo "after" row is from a build without LTO (the `ci` profile); SDXL base's "before"
+run also downloaded files, so it has no wall time.
+
+Four things changed (the designs, the fallbacks and the agreement are in each model's page):
+
+- With a bf16 T5 beside a GGUF FLUX.1 transformer, T5's weights stayed on the card (the encode
+  asked for a device plan CUDA does not have, which took a copy of every layer first), so the
+  transformer had no device memory, its whole passes were declined and most of it ran on the
+  CPU: 43.9 s a pass where the device takes 2.21 s ([FLUX.1](flux.md#around-the-passes-on-cuda)).
+  The 2 s passes of the section above were measured with text states read from files.
+- `AutoencoderKL` (FLUX.1, Chroma, SD 3, Stable Diffusion, SDXL) decodes and encodes with its
+  activations on the device instead of one convolution at a time through host memory: 6.4 to
+  6.5 s to 0.9 s at 1024x1024 (17.9 to 26.3 s where T5 had left it no device memory), 1.6 s to
+  0.25 s at 512x512.
+- Stable Diffusion 3 / 3.5 and Qwen-Image run the FLUX.1 whole-pass plan
+  ([SD 3](sd3.md), [Qwen-Image](qwen-image.md)): 6.04 to 0.46 s a pass for SD 3.5 medium
+  (0.40 s on the device), 5.11 to 0.36 s for SD 3 medium, 25.4 to 2.69 s for Qwen-Image-2512
+  (2.26 s on the device).
+- A prompt and its negative prompt go through T5 in one batch (Chroma, SD 3).
+
+Every before / after pair of images differs by at most 1 of 255 in any value (72.0 dB FLUX.1,
+91.5 dB Chroma, 79.4 dB SD 3.5 medium, 74.3 dB SD 3 medium, 88.3 dB SD-Turbo, 89.2 dB
+SDXL-Turbo, 87.2 dB SDXL base; Qwen-Image's two paths: 58.9 dB apart, at most 7 of 255 in any value (the other pipelines' pairs: at most 1; the first-step velocities were not compared, and the larger gap was not traced)).
+
+What is still slow, by what the runs above spend:
+
+- **The SD / SDXL UNet** has no whole-pass plan on CUDA: 4.75 s per 1024x1024 SDXL pass, each
+  convolution, linear layer and attention a round trip through host memory (half of the 57 s is
+  copying results back). Metal's plan (`gpu::unet::Session`) is not written for CUDA.
+- **T5**: 3.3 to 4.8 s a prompt, layer by layer with the weights visiting the card, the
+  attention and norms on the CPU; `--device cpu` encodes in 2.8 to 2.9 s warm. It is the largest
+  stage of an SD 3 run now (3.5 s of 9.4 s) and the second of a FLUX.1 run. CUDA has no T5
+  device pass.
+- **The passes themselves** for FLUX.1 and Chroma (2.2 s at 1024x1024 with the default operands,
+  about 1 s with `--inputs half`): unchanged in this round.
+- **Loading** float32 Stable Diffusion checkpoints (2.4 to 3.2 s for SD-Turbo, 4.5 to 6.5 s for
+  SDXL-Turbo: read and rounded to bf16 at every start), more than the rest of a Turbo run.
+
+Not run in this round: the video pipelines (MiniMax-H3 has its own CUDA engine; LTX-2.5 and
+LongCat-Video were not timed), OmniGen2, Step1X-Edit, BAGEL, Janus, MOSS-Image and
+Nemotron-Image on CUDA, FLUX.1 Kontext with the bf16 transformer, any card other than this one.
+
 ## Video generation on the CPU (MiniMax-H3 / Sulphur-3)
 
 With `--device cpu` (on Metal: the table after this one; on CUDA:

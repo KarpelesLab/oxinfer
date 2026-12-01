@@ -191,6 +191,15 @@ rows; the longest run made with it was the 20-step one, 17.7 minutes). The max R
 mapped weight files (bf16 and GGUF weights are used in place); `--quant q8` reads the bf16 files
 once and keeps quantized copies.
 
+Since the same month the VAE decodes on the device with its activations kept there and the
+prompt and the negative prompt go through T5 in one batch
+([FLUX.1](flux.md#around-the-passes-on-cuda)): `--model silveroxides/Chroma1-HD-GGUF:Q4_0
+--device cuda --negative "blurry, low quality" --size 1024x1024 --steps 3 --seed 42` (6 passes,
+bf16 T5) went from 31.8 s to 25.4 s of wall time: text 8.01 to 7.55 s, the passes 14.82 to
+14.64 s (2.44 s each), the VAE decode 6.50 to 0.90 s, the peak GPU memory 11.6 to 8.9 GB; the
+two images differ by at most 1 of 255 (91.5 dB). The decode times in the paragraph above
+(6 s, 14 to 25 s without device memory, 16.4 s in the 40-step run) are the per-layer path's.
+
 On CUDA the transformer runs as whole device passes when all of its weights fit the card
 ([FLUX.1](flux.md#whole-passes-on-cuda): the per-pass times above are the device's, the
 profile and the fallbacks are there): a GGUF quant or `--quant q8|q4` on 16 GB, 12 times as
