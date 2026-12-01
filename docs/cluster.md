@@ -269,6 +269,8 @@ for static peers below. Members ignore fields they do not know.
 | `device` | `backend` (`cuda`, `metal`, `vulkan`, `cpu`: the active backend, else the one a load would pick), `name`, `unified` (the GPU shares the machine's memory), `vram_total` / `vram_free` (a discrete GPU's own memory), `cpu`, `cores` |
 | `memory` | `total` and `available` (the machine's), `budget` (what loaded models may take), `models` (what they take), `free` (what a load can still take now), `tails` (the last layers held for other members' split models) |
 | `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers), `state` and `load` (where a load by hand stands, as `GET /api/web/models`), `audio_out` |
+| `speed` | what the member measured of itself, null until it has: `cpu_gbps` (the rates of its CPU kernels per format, GB/s), `formats` (their names), `basis` ([Where a model goes](#where-a-model-goes)) |
+| `links[]` | the link this member uses to each other member: `id`, `rtt_us`, `bytes_per_sec`, `reverse` |
 | `load` | `requests` (running here), `forwarding` (sent on to another member), `tokens_per_sec` (generated here, over the last 10 s), `peak_tokens_per_sec` (the best such figure since the start), `tokens_total`, `models.ID.tokens_per_sec` / `.peak_tokens_per_sec` |
 | `disk[]` | the models in the cache: `model` (the name that loads it), `bytes`, `name` (the folder), `kind`, `audio_out` |
 | `partial[]` | the cache folders that are not a model yet (an interrupted download): `name`, `bytes` |
@@ -303,42 +305,217 @@ Any member can be asked. A request that names a model goes, in this order of pre
 
 1. to a member where the model is **loaded** and has a free session; a chat request to the
    member its **conversation** last ran on, as with static peers below;
-2. else to a member that would **load** it: one with the memory free now before one that has
-   to unload idle models, one with the **files on disk** before one that would download them;
+2. else to a member that would **load** it: the first of the placement's order
+   ([Where a model goes](#where-a-model-goes)), which weighs for each member how long until
+   the model can answer there (a download when the files are missing, the load, idle models
+   to unload) and how fast this model is expected to run there;
 3. else to a member where it is loaded and the request would **wait**.
 
-Among equals: the **newest oxinfer**, a **GPU** before a CPU, **fewer requests** in flight,
-the **nearest** (by the link's round trip), then the member that was asked. A member the model
-can never fit in (it exceeds its memory budget) is left out while another can take it, and so
-is a member that is draining. A model nobody lists (`auto_models`: a repo id, a preset) goes
-by the same rules to a member that takes models on request: this is how a model that is only
-in one member's cache is used from any member. One exception to the order, for such a model on
-a chat endpoint: when two or more members have its files and it fits none of them, the request
-goes to one of those first (it may run it split with another, below) and only then to a member
-that would download it. A request another member forwarded is never forwarded again.
+Among the members of one step that the placement does not tell apart: one with the memory
+free now, one with the files, the **newest oxinfer**, a **GPU** before a CPU, **fewer
+requests** in flight, the **nearest** (by the link's round trip), then the member that was
+asked. A member the model can never fit in (it exceeds its memory budget) is left out while
+another can take it, and so is a member that is draining. A model nobody lists
+(`auto_models`: a repo id, a preset) goes by the same rules to a member that takes models on
+request: this is how a model that is only in one member's cache is used from any member. A
+chat model that fits no member whole goes to the member the placement makes the front of a
+split (below). A model whose size no member knows (nobody has its files) is tried on the
+member that was asked first, as before. A request another member forwarded is never forwarded
+again.
 
 A model loaded on an older member is used before it is loaded afresh on a newer one (a load
 costs seconds to minutes and the conversation caches are there); loaded on both, the newer one
-is used.
+is used. A loaded model is never moved by the placement, and a member where a load or a
+download of the model already runs is taken before any member that would start one.
+
+### Where a model goes
+
+One cost model decides every placement: which member a request has a model loaded on, where a
+load by hand goes, where a download goes, and which two members split a model
+(`src/server/cluster/place.rs`; every constant below is in its `POLICY`). **None of its speed
+estimates was checked against a cluster of real machines** (see [what to check](#what-to-check-on-real-machines)).
+
+For each placement that can be done (the whole model on one member, or split across a pair),
+two figures are estimated, and the placements are ordered by one:
+
+```text
+cost = seconds until it can answer + work / speed
+```
+
+- **Seconds until it can answer**: the bytes to download at 50 MB/s (a guess: the hub's rate
+  is not measured, and members do not copy files to one another), the model's bytes read from
+  disk at 1.5 GB/s (a guess), the same for idle models that would be unloaded to make room,
+  and 120 s when the memory it needs is held by models that are in use. Zero where it is
+  loaded.
+- **Work**: 2,000 tokens for a request (an answer or two: a download only wins when the
+  member that has the files is far slower), 50,000 for a load by hand and for what the model
+  list shows (a session: the steady speed counts more).
+- **Speed** depends on what kind of model it is:
+
+  | class | which models | bound by | speed estimate |
+  |---|---|---|---|
+  | `llm` | chat and embedding models of 4 GB and more | memory bandwidth on a CPU or unified memory; the GPU's throughput when the weights fit it | `1 / (bytes per token / rate + layers x cost per layer)`, the formula of [`oxinfer --models`](cli.md) |
+  | `compute` | image, video, speech, audio, depth and OCR models of 4 GB and more | compute | a GPU that holds the weights: 25x (CUDA), 12x (Metal), 2x (Vulkan) a reference CPU, counted as 15 tokens/s. Orders of magnitude, not measurements |
+  | `small` | anything under 4 GB | latency | as its kind above, but nothing counts beyond 30 tokens/s: among members that fast, the member asked, else the nearest |
+
+  The figures behind a speed, in the order they are preferred: the tokens per second this
+  model **reached on that member** since it started (`load.models.ID.peak_tokens_per_sec`);
+  the rates the member **measured** of its own CPU kernels (below); its **hardware** alone
+  (the reference rates scaled by its cores, a guess). A GPU cannot be timed without loading a
+  model: its rates are those of one reference device per backend (an RTX 5080, an M5 Max),
+  whatever the member's device is. A model in the catalog has its bytes per token and layers
+  from there; any other is taken to read 93% of its weights per token (10% for a mixture of
+  experts the catalog knows). A model larger than a discrete card's memory, a GGUF on CUDA,
+  and a model with `device=cpu` are estimated on that member's CPU. What a member already
+  runs divides its speed (by one plus its requests).
+- **A split** runs at `1 / (share x time on the front + (1 - share) x time on the other +
+  time on the link)`, where the link's time per token is its round trip plus a megabyte (the
+  logits coming back) at its measured rate, **between those two members**; its cost is
+  multiplied by 1.25, because a split model decodes plainly (no prompt cache, no draft). The
+  same figure ranks it against one member that holds the model whole: a pair on a slow link
+  loses to a slower member alone, and a member that holds the model whole is never half of a
+  split.
+
+Costs within 10% of the best are equal (25% for a small model), so a figure that moves a
+little between two polls does not move a model. Equals are told apart by: a member that has
+the files; one that need unload nothing; the newest oxinfer (so that an older member is left
+idle, and [updates](#versions-and-updates)); for a small model the member asked, then the
+nearest; fewer requests; one member before a split; the node id. Except
+for a small model, nothing in this depends on which member computes it: two members asked at
+the same moment give the same answer from the same figures. (Each sees the others through its
+own polls, up to two seconds old, so the figures can differ for that long.) A small model is
+loaded by the member that was asked when it is fast enough: two members asked at once may
+each load it.
+
+**What a member measures of itself.** A member times its CPU kernels once: the rates at
+which they stream weights of each format (bf16, q8, q4, GGUF Q8_0, Q4_K, Q4_0, Q2_K), in GB/s,
+with the calibration of `oxinfer --models` (2 to 3 seconds, up to 0.9 GB of memory, on a
+thread of its own five seconds after the cluster starts, never on a request's path). The
+result is kept in `speed.json` of the state directory with the hardware it was measured on
+(architecture, cores, CPU features, GB of memory, threads) and read from there at later
+starts. It is `speed.cpu_gbps` of the member's state. Each member also tells the link it uses
+to every other (`links[]`: `id`, `rtt_us`, `bytes_per_sec`, `reverse`), which is how a third
+member knows the link between two. A member that says neither (oxinfer 0.0.27 and before) is
+estimated from its cores, and the link between two such members from the asking member's own
+links to each (both round trips, the slower rate); the protocol is unchanged.
+
+**Memory.** A member's room is its `memory.free` less the loads that run there (their memory
+is not in `free` before they end). A model larger than the room is still a place when idle
+models can be unloaded for it (the cost of reading them back is added); larger than the
+budget, never. On top of the weights nothing is counted for the context and the working
+memory: the budget is the server's (`--memory-gb`), as before.
+
+**`oxinfer cluster place MODEL`** prints the ranking a running server computes, for a model
+of the cluster's list (by id or source) or any repo id or path; `--request` ranks for a
+request instead of a load by hand, `--json` gives the figures. Run by hand between two
+`oxinfer serve` processes of one machine (x86-64 Linux, 32 cores, an RTX 5080 of 16 GB; the
+first with the machine's model cache, the second with an empty one and `--memory-gb 8`),
+asked of the second:
+
+```text
+$ oxinfer cluster place Qwen/Qwen3.5-0.8B --server 127.0.0.1:18490
+Qwen/Qwen3.5-0.8B: 1.8 GB in memory, 1.5 GB read per token (measured on this checkpoint); class small, bound by latency: the member that was asked, else the nearest that is fast enough
+-> pc (cuda): est. 312 tok/s; alternative pc (cuda): est. 312 tok/s after a 1.8 GB download (about 36 s)
+ 1. pc: 312.0 tok/s on its GPU, cuda (reference); ready in 1 s; cost 1668 s
+    the files are there and it fits (cuda); est. 312 tok/s on its GPU (cuda), ready in about 1 s
+ 2. pc: 312.0 tok/s on its GPU, cuda (reference); ready in 36 s; 1.8 GB to download; cost 1703 s
+    it would be downloaded there first (cuda); est. 312 tok/s on its GPU (cuda), ready in about 36 s
+$ oxinfer cluster place Qwen/Qwen3.5-9B --server 127.0.0.1:18490
+Qwen/Qwen3.5-9B: 19.3 GB in memory, 15.9 GB read per token (measured on this checkpoint); class llm, bound by memory bandwidth on a CPU or unified memory, the GPU's throughput when the weights fit it
+-> pc (cpu): est. 5.4 tok/s
+ 1. pc: 5.4 tok/s on its CPU (measured); ready in 13 s; cost 9251 s
+    the files are there and it fits (cuda); est. 5.4 tok/s on its CPU, ready in about 13 s
+```
+
+(Both members are the one machine, hence the one name, written `pc` here: the first line of
+each list is the member that has the files, the second the member asked, which would
+download them. The 9B
+checkpoint is larger than the card, so it is estimated on the CPU, and the member of 8 GB is
+no place for it. A small model costs the same at any speed over 30 tokens/s.) Both members
+had written their `speed.json` 14 s after their start, and showed it as `speed` in `GET
+/v1/cluster` (bf16 76.2, q8 80.7, q4 86.7, GGUF Q8_0 79.2, Q4_K 86.5 GB/s; the two processes
+timed themselves at the same moment) with their one link under `links` (8 us, 5.1 GB/s). On
+this machine, which is the one the CPU estimate was fitted on, 5.4 tokens/s for Qwen3.5-9B
+bf16, 57 for Llama-3.2-1B `Q4_K_M` and 15.2 for Gemma 4 26B-A4B 4-bit were printed, where
+5.9, 60.7 and 15.9 were measured ([`oxinfer --models`](cli.md)'s table). Nothing was loaded
+through these two servers, and no other machine was asked.
+
+The same is `placement` of `GET /v1/cluster/models` (per model) and of `POST
+/v1/cluster/models/place` and `/load`: `class`, `bound`, `line` (the placement and the next
+other one, in one line), `compute`, `need`, `token_bytes`, `token_bytes_known`, and `options[]`, best
+first, each with `members`, `how`, `split`, `share` (the front's), `tokens_per_sec` (or
+`relative_speed` for a compute-bound model), `ready_secs`, `cost_secs`, `device`, `basis`
+(`observed`, `measured`, `reference`, `estimated`), `fetch_bytes`, `evict_bytes`, `link`
+(`rtt_us`, `bytes_per_sec`, `reverse`, `per_token_ms`, `measured`: by one of the two),
+`by_hand` and `why`. `OXINFER_PEER_DEBUG=1` prints the line for each request that had a
+choice (not run).
+
+Not done, and not decided by this: members do not copy a model's files to one another, so a
+member without the files always pays the hub's download; a pair one member of which lacks
+the files is listed (`by_hand`) and never chosen; an idle model is unloaded for a load only
+on the member the load goes to, by that member, as before (the placement counts what that
+costs, and nothing more); a loaded model is never moved to a better member; more than two
+members never share one model. Tokens per second observed for a model are those of the
+member's current run (its best 10 s, all conversations of the model together): they are not
+kept across a restart.
+
+#### What to check on real machines
+
+Everything here ran on one machine. On the real cluster, with `oxinfer cluster place MODEL`
+(and `--json`) on each member:
+
+- `speed.cpu_gbps` in each member's `GET /v1/cluster` against what that member decodes: for
+  a model loaded on its CPU, `tokens_per_sec` of its first option (basis `measured`) against
+  `load.models.ID.peak_tokens_per_sec` once it ran there (the option then says `observed`).
+  The fit behind it ([`oxinfer --models`](cli.md)) was made on one x86 machine; a machine
+  with unified memory may be far from it.
+- The GPU estimates (basis `estimated`: another device than the reference) against a run on
+  each GPU. A 121 GB machine with a CUDA GPU in unified memory is taken to hold on its GPU
+  only what fits twice in its memory, and to be as fast there as an RTX 5080.
+- A split's `tokens_per_sec` and `link.per_token_ms` for GLM-5.3-Flash `Q4_K` on the two
+  machines of the direct link, against the 7.1 tokens/s and 2.0-2.5 ms measured
+  [there](#on-two-sparks), and that the pair named is the one on the direct link from every
+  member, the one behind another network included.
+- That `links[]` of each member's state names the address in use (the 200 Gb/s one), and
+  that a member reached over reverse links shows `reverse: true` there.
+- The 50 MB/s of a download and the 1.5 GB/s of a load against a real download and a cold
+  load on each member: they decide when a download to a faster member wins.
+- The compute-bound classes (image, video, audio): the 25x / 12x / 2x were not measured at
+  all.
 
 ### A model too large for one member
 
-When a chat model's files are on the member that got the request, the model fits in the
-memory budget of no member that has its files (a member that lists it with its files, or one
-that takes models on request and has it in its cache), and its architecture can be cut (the
-list under
-[A split model](#a-split-model-by-hand-one-model-two-machines)), that member becomes the
-**front**: it loads the first layers and asks the best-connected member that has the same
-files, the room for the rest and the same oxinfer version to run the last layers. That member
-loads them inside its server, on request, over a cluster link: no `split-worker` to start, no
-key. The cut is where a worker would put it (by weight for GLM-5.3, else half the layers). The
-rows cross the cluster's best address between the two, encrypted.
+When a chat model's files are on the member that got the request, the model does not fit
+that member's memory budget, and its architecture can be cut (the list under
+[A split model](#a-split-model-by-hand-one-model-two-machines)), the placement
+([Where a model goes](#where-a-model-goes)) ranks every way to run it: whole on a member that
+can hold it, and split across each pair of members that have its files. When the best is a
+split with the member that was asked in it, that member becomes the **front**: it loads the
+first layers and asks the other member of the pair to run the last ones. That member loads
+them inside its server, on request, over a cluster link: no `split-worker` to start, no key.
+The rows cross the cluster's best address between the two, encrypted.
 
+- **Which pair**: every pair of members of one oxinfer version that both have the files and
+  that neither holds the model whole, each weighed by the speed expected of its two halves
+  and by the link **between those two** (each member tells the others the links it measured;
+  the member that computes this need not be one of the two). A pair on a slow link, a member
+  behind another network say, is only taken when no other pair and no single member can run
+  the model; a member that holds the model whole, even slowly, is compared with the pairs by
+  the same figure and wins unless a pair is faster by more than a quarter.
+- **Where it is cut**: where a worker would put it (by weight for GLM-5.3, else half the
+  layers) when both members can hold their half and are about as fast; otherwise at the layer
+  that gives each member no more than its memory budget holds and, within that, the front the
+  share at which both halves take the same time (by the bytes of each layer's tensors for
+  GLM-5.3, by the number of layers otherwise). The front says where in its hello (`from`).
 - The files must be on both members: the same listed model (same id, same size on disk), or
   the same source found there (a repo in the cache, the same path).
 - Both halves must compute the same: only members of the same oxinfer version are paired.
-- The front is the member that was asked, when it has the files. A member without them
-  forwards the request to one that has, by the rules above, and that one becomes the front.
+- The front is the member that was asked, when it is one of the best pair. A member that is
+  not (it lacks the files, or two others make a better pair) forwards the request to the
+  member of the pair with the lower node id, which becomes the front: a forwarded request, and
+  a load another member or the operator asked of this member by name, take the best placement
+  that has this member in front. A member's own view decides: two members whose figures
+  differ for the two seconds between polls may choose differently, and the next point holds.
 - A request for the model that reaches another member goes to the front: from the moment a
   member decides to be the front it says so, and the others leave the model to it. Two members
   that decide at the same moment: the one with the lower node id stays the front and refuses
@@ -383,9 +560,10 @@ those a member lists, loaded or not, and those that are only in a member's cache
     "members": [{"id": "57fb…", "name": "spark-1", "self": false, "listed": false,
                  "loaded": false, "state": "disk", "disk": 3834152}],
     "place": {"id": "57fb…", "name": "spark-1", "self": false, "how": "load",
-              "why": "the files are there and it fits (cuda)", "files": 3834152,
+              "why": "the files are there and it fits (cuda); est. …, ready in …", "files": 3834152,
               "need": 3834152, "fits": true, "room": true, "backend": "cuda",
-              "free": 100133789696, "budget": 100597886976, "draining": false, "with": null}
+              "free": 100133789696, "budget": 100597886976, "draining": false, "with": null, "est": {…}},
+    "placement": {"class": "small", "line": "…", "options": [{…}]}
   }, …],
   "downloads": [{"id": "dl-1", "model": "org/other", "status": "downloading", "done": 1, "total": 2,
                  "member": {"id": "57fb…", "name": "spark-1", "self": false}, …}]
@@ -408,7 +586,8 @@ those a member lists, loaded or not, and those that are only in a member's cache
   lists and loads it: nobody lists it by hand. A cache entry that loads by a path (a GGUF file
   without a quantization in its name, a folder that is not `org--name`) is shown, and is
   loaded by hand.
-- `place`: where a load by hand would go now (below).
+- `place`: where a load by hand would go now (below), and `placement`: the whole ranking it
+  is the first of, with the estimates ([Where a model goes](#where-a-model-goes)).
 - `downloads[]`: the downloads of every member, the running ones and those that ended in the
   last ten minutes, as `GET /api/web/downloads/{id}` without the file list, with the member.
 
@@ -418,37 +597,43 @@ those a member lists, loaded or not, and those that are only in a member's cache
 
 `POST /v1/cluster/models/load` takes what `POST /api/web/models/load` takes (`model`, `id`,
 `options`) and optionally `member` (a node id or its first characters, a host name, `self`).
-Without `member` the model is loaded on the first member of this order, which is the
-resolver's ([Where a request runs](#where-a-request-runs)) with one difference: a member that
-has the files comes before one that has the room now, so that a load by hand never downloads
-what another member has.
+Without `member` the model is loaded on the first member of the placement's order
+([Where a model goes](#where-a-model-goes)), ranked for the work of a session:
 
-1. not a member that is draining, nor one the model can never fit in;
-2. a member where it is loaded already;
-3. a member that has the **files** (it lists the model with its files, or has them in its
-   cache; this member also looks on its own disk) before one that would download them;
-4. a member with the **memory free now** before one that would unload idle models;
-5. the newest oxinfer, a GPU before the CPU, fewer requests running, the nearest, this member.
+1. a member where it is loaded already, then one where a load of it runs;
+2. the members that can load it and are not draining, by cost: the time until it is ready
+   there (the download, for a member without the files, at the rate assumed) plus the time
+   50,000 tokens take at the speed expected there. A member that has the files (it lists the
+   model with its files, or has them in its cache; this member also looks on its own disk)
+   comes before one that would download them unless the other is so much faster that the
+   download pays: the list says which, with both estimates;
+3. a member that is draining;
+4. the members the model can never fit in, or that lack a path's files.
 
 A chat model that fits no member that has its files, and that two members of the same version
 have, goes to one of those as the front of a split: the load sets the split up as a request
 would ([A model too large for one member](#a-model-too-large-for-one-member)). The member
-named with it (`with`) is one that qualifies by what it last said; the front then picks the
-best-connected one itself, which may be another. A path that a member does not have is not a
-place for it (`how: "missing"`): only repo ids are fetched. A member named with `member` is
-asked whatever its place in the order.
+named with it (`with`) is the best of the pairs by what the members last said; the front
+ranks them again itself when the load reaches it, and also finds members that have the files
+under a path they do not list, so it may take another. A path that a member does not have is
+not a place for it (`how: "missing"`): only repo ids are fetched. A member named with `member`
+is asked whatever its place in the order.
 
 ```json
 {"id": "big", "load": {"state": "queued"},
  "member": {"id": "57fb…", "name": "spark-1", "self": false},
- "chosen": false, "how": "load", "why": "the files are there and it fits (cuda)",
+ "chosen": false, "how": "load", "why": "the files are there and it fits (cuda); est. …, ready in …",
  "places": [{"id": "57fb…", "name": "spark-1", "self": false, "how": "load", "fits": true, …},
             {"id": "c1a3…", "name": "pc", "self": true, "how": "load", "fits": false,
              "why": "the files are there, but it takes more than its memory (cuda)", …}]}
 ```
 
-`how` is `loaded`, `load`, `split`, `download` or `missing`; `why` says it in a few words;
-`places` is every member that answers, in the order above, for a GUI to offer the others.
+`how` is `loaded`, `load`, `split`, `download` or `missing`; `why` says it in a few words,
+with the speed and the time to be ready expected there (`the files are there and it fits
+(cuda); est. 40 tok/s on its GPU (cuda), ready in about 13 s`); `est` has the same as numbers (an
+entry of `placement.options`); `places` is every member that answers, in the order above, for
+a GUI to offer the others, and `placement` the whole ranking, pairs included
+([Where a model goes](#where-a-model-goes)).
 `POST /v1/cluster/models/place` (same body, and `total`: the bytes of the download when the
 caller knows them) answers `{"id", "model", "load": [places], "download": {"total", "have",
 "places"}}` without doing anything. The load then runs on that member as one started from its
@@ -471,10 +656,13 @@ a member and answers `{"member", "chosen", "why", "job", "have", "places"}`.
 - Otherwise the first member of this order: not one that is draining; one whose memory
   budget the model fits (by `total`, when given); one with the room on its cache's disk for
   what is missing (`total`, less what an interrupted download left there, plus the margin the
-  server keeps); one where an interrupted download of it can go on; a GPU before the CPU;
-  one with the memory free now; the newest oxinfer; the most memory free; the nearest; this
-  member. Without `total` the size is not known to the member that ranks (it does not ask the
-  hub): only the device, the version, the free memory and the distance then decide.
+  server keeps); then the placement's order ([Where a model goes](#where-a-model-goes)) of
+  the members for this model, each taken to fetch what it lacks: the member where it would
+  then run fastest, what an interrupted download left counted. Its `why` says the speed
+  expected there. Without `total` the size is not known to the member that ranks (it does
+  not ask the hub), and the order is as before: one where an interrupted download can go on,
+  a GPU before the CPU, the memory free now, the newest oxinfer, the most memory free, the
+  nearest, this member.
 - The job runs on that member (`GET /v1/cluster/models`, `downloads[]`, shows it from every
   member); `POST /v1/cluster/downloads/cancel` (`member`, `id`) cancels it.
 
@@ -634,7 +822,9 @@ the connection is refused with a message that says which side to update, and the
 shown as `incompatible`. Unknown fields are ignored, so a version can add fields without a new
 protocol version.
 
-Work prefers the newest version, as above. A member **updates itself once it has no work**
+Among members the placement does not tell apart, work prefers the newest version, as above (a
+member on which a model is expected to run faster by more than a tenth takes it whatever its
+version). A member **updates itself once it has no work**
 for either of two reasons: it sees a newer oxinfer in the cluster (`upgrade.reason: member`),
 or its own release check found a newer published release (`upgrade.reason: release`,
 `upgrade.published`). Every member makes that check by itself, at most once an hour (see
@@ -734,8 +924,41 @@ checkpoints on the CPU, intervals shortened):
   tokens and the log-probability bits of the whole model, and the member lets go of the last
   layers when the engine is gone;
 - the order of preference (`ranking` in `src/server/peer.rs`): versions, files, room, a member
-  the model cannot fit in, a draining one; and the order of a load by hand (the files before
-  the room, nobody left out);
+  the model cannot fit in, a draining one, and the placement's order before those among the
+  members that would load the model;
+- the placement (`src/server/cluster/place_tests.rs`: the scorer alone, over made-up members
+  modelled on two machines of 121 GB on a fast link, a Mac, a PC with a 48 GB card and slow
+  RAM, a machine behind another network; the figures are plausible, not measured, and what
+  is asserted is the choice and that the line names it): a model that fits a GPU on a member
+  without its files and a CPU on the member that has them stays with the files for a
+  request, goes to the GPU for a load by hand, and for a request too when the other member is
+  very slow; of two members with the files, the discrete GPU takes a bf16 model and the Mac a
+  GGUF, a model larger than the card, and a `device=cpu` one; a 181 GB model is split across
+  the two machines of the fast link from each of the five members, with the member asked in
+  front when it is one of the two and the lower node id otherwise, and across the far member
+  only when the other machine lacks the files; a slow PC that holds it whole loses to that
+  pair and wins against a pair on the slow link, and against the fast pair when it is about
+  as fast; the share of a split from the two memories, then the speeds, and the layer for a
+  share; a load in progress and idle or busy models counted in a member's room; a loaded
+  model and a load in progress before anything else, a draining member last; the same
+  placement from every member, and with every figure moved by 3% forty times; a small model
+  on the member asked, else the nearest that has it, never a download while a member has it,
+  and passed on by a member too slow for it; an image model on the GPU; members that publish
+  neither rates nor links; a pair that needs a download shown and not chosen;
+- a split whose pair the member asked is not part of
+  (`a_split_goes_to_the_pair_with_the_best_link`: three members list a model none holds, and
+  the first one's links to the other two are said to be slow, 40 ms and 1 MB/s, by a switch of
+  the tests, since the members are on one machine): asked of the first, the placement names
+  the other two over the link they measured, with the lower node id in front, and the first
+  one's own pairs behind; each of the other two puts itself in front; a request to the first
+  is answered by that pair, the first loads nothing and holds no layers; a load by hand asked
+  of the first goes to the front;
+- a split cut by memory (`a_split_is_cut_by_the_members_memory`: a model said to take 1 GB,
+  one member that gives 0.3 GB and one that gives 0.9 GB): asked of the first, it is in front
+  with one layer of four and the other holds three; asked of the second after an unload, the
+  second is in front with three; both replies (16 tokens, with their log-probabilities) are
+  those of one machine holding the whole model. The cut by the bytes of each layer (GLM-5.3)
+  is checked as arithmetic only (`share_cut`), not on a checkpoint;
 - the models of the cluster (`the_models_of_the_cluster_from_any_member`): from a member that
   has neither, a model another member lists and two that are only in that member's cache are
   in the list with where they are, their kind and where they would load; `/v1/models` is as

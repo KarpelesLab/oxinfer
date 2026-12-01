@@ -209,7 +209,10 @@ this shows and nothing is asked: the pages are as described above.
 - **The setup dialog** says which members have the files ("In the cluster already: …"), and
   has one more step, **Where**: the member proposed (the first of the server's order for a
   load when the files are in the cluster, for a download when they are nowhere) with the
-  reason in a few words, and the other members to pick instead. The download and the load
+  reason in a few words, and the other members to pick instead. The reason is the server's
+  (`why` of [the placement](cluster.md#where-a-model-goes)), which since the placement's cost
+  model also says the speed and the time to be ready that are expected there; the page was
+  not changed for it, and not looked at again in a browser. The download and the load
   then run on that member ("Download to NAME", "Load on NAME"), with the download's progress
   from the cluster's list. The free disk space shown is this computer's only when the target
   is this computer; a member without the room or the memory disables the button.
