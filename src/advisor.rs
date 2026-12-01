@@ -1645,11 +1645,48 @@ pub fn lookup(source: &str) -> Option<&'static Model> {
     CATALOG.iter().find(|m| m.repo.eq_ignore_ascii_case(source))
 }
 
+/// The catalog entry a local file or folder is, by its name: a GGUF file named as its
+/// repository names its files (`GLM-5.3-Flash-Q4_K-00001-of-00002.gguf` for
+/// `ggml-org/GLM-5.3-Flash-GGUF:Q4_K`), or a folder named after the repository (`name`,
+/// `org--name`). A guess from a name, for an estimate: a model listed by its path is then
+/// estimated as the catalog's model it is (a mixture of experts reads a tenth of its weights
+/// per token, not all of them).
+pub fn lookup_path(source: &str) -> Option<&'static Model> {
+    let lower = source.replace('\\', "/").to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('/').filter(|p| !p.is_empty()).collect();
+    let file = parts.last()?;
+    let stem = file.strip_suffix(".gguf").unwrap_or(file);
+    // (`-00001-of-00002`: one part of a GGUF in several.)
+    let stem = match stem.rsplit_once("-of-") {
+        Some((head, n)) if n.len() == 5 && n.bytes().all(|b| b.is_ascii_digit()) => match head.rsplit_once('-') {
+            Some((name, k)) if k.len() == 5 && k.bytes().all(|b| b.is_ascii_digit()) => name,
+            _ => stem,
+        },
+        _ => stem,
+    };
+    CATALOG.iter().find(|m| {
+        let repo = m.repo.to_ascii_lowercase();
+        let (repo, quant) = match repo.split_once(':') {
+            Some((r, q)) => (r, Some(q)),
+            None => (repo.as_str(), None),
+        };
+        let name = repo.rsplit('/').next().unwrap_or(repo);
+        let folder = repo.replace('/', "--");
+        match quant {
+            Some(q) => {
+                let base = name.strip_suffix("-gguf").unwrap_or(name);
+                stem == format!("{base}-{q}") || stem == format!("{base}.{q}")
+            }
+            None => parts.iter().any(|p| *p == name || *p == folder),
+        }
+    })
+}
+
 /// [`Decode`] of the model loaded from `source` with the load option `quant`, taking `memory_gb`
 /// in memory.
 pub fn decode_of(source: &str, quant: Option<&str>, memory_gb: f64) -> Decode {
     let format = Format::of(source, quant);
-    let entry = lookup(source);
+    let entry = lookup(source).or_else(|| lookup_path(source));
     let measured = entry.and_then(|m| {
         variants_of(m)
             .into_iter()
@@ -2317,6 +2354,32 @@ pub fn to_json(hw: &Hardware, rows: &[Row]) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    /// A model listed by the path of its files is estimated as the catalog's model it is.
+    #[test]
+    fn a_path_is_looked_up_by_its_name() {
+        let glm = super::lookup("ggml-org/GLM-5.3-Flash-GGUF:Q4_K").expect("in the catalog");
+        for path in [
+            "/models/GLM-5.3-Flash-Q4_K-00001-of-00002.gguf",
+            "C:\\models\\glm-5.3-flash-q4_k.gguf",
+        ] {
+            let found = super::lookup_path(path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(found.repo, glm.repo, "{path}");
+        }
+        assert!(super::lookup_path("/models/another-Q4_K-00001-of-00002.gguf").is_none());
+        assert!(super::lookup_path("/models/GLM-5.3-Flash-Q8_0.gguf").is_none_or(|m| m.repo != glm.repo));
+        // What the placement makes of it: a mixture of experts, with the bytes a token reads
+        // as measured, not nine tenths of the file.
+        let by_path = super::decode_of("/models/GLM-5.3-Flash-Q4_K-00001-of-00002.gguf", None, 181.0);
+        let by_repo = super::decode_of("ggml-org/GLM-5.3-Flash-GGUF:Q4_K", None, 181.0);
+        assert!(
+            by_path.moe && by_path.token_gb == by_repo.token_gb && by_path.token_gb < 30.0,
+            "{}",
+            by_path.token_gb
+        );
+        let unknown = super::decode_of("/models/some-model-Q4_K.gguf", None, 181.0);
+        assert!(!unknown.moe && unknown.token_gb > 150.0);
+    }
+
     use super::*;
 
     fn hw(ram: f64, gpu: Option<(GpuKind, &str, f64)>, disk: f64) -> Hardware {
