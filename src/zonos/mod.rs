@@ -53,7 +53,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const REPO: &str = "Zyphra/ZONOS3-Mini";
 
 /// The default voices of the repository (`gguf/voices/<language>/<name>`).
-#[cfg(feature = "hf")]
 const VOICES: [&str; 27] = [
     "English/Cillian_en-Irish_M_1",
     "English/Imogen_en-British_F_1",
@@ -294,6 +293,40 @@ pub fn is_zonos(model: &Path) -> bool {
     s.split('/').count() == 2 && s.to_ascii_lowercase().contains("zonos3")
 }
 
+/// The backbone a repository's load takes, and the decoder it takes by default.
+const BACKBONE_FILE: &str = "gguf/backbone-ptq.gguf";
+const DEFAULT_DECODER: &str = "zac-keep2.gguf";
+
+/// The files of a ZONOS3 repository that a load with decoder file `decoder` (a name in the
+/// repository's `gguf/`) takes: the backbone, the speaker encoder, the decoder and the default
+/// voices.
+pub fn files_for(decoder: &str) -> Vec<String> {
+    let mut names = vec![
+        BACKBONE_FILE.to_string(),
+        "gguf/spk-encoder.gguf".to_string(),
+        format!("gguf/{decoder}"),
+    ];
+    for v in VOICES {
+        names.push(format!("gguf/voices/{v}.embedding.npy"));
+        names.push(format!("gguf/voices/{v}.codes.npy"));
+    }
+    names
+}
+
+/// The files a download of a ZONOS3 repository takes, told from the names of its listing
+/// (`names`): those of [`files_for`] with the default decoder that the repository has. None for
+/// another repository (one without `gguf/backbone-ptq.gguf`). The repository's other GGUF files
+/// (the full decoder, the editing backbone, the teacher) are not models of their own, so the
+/// repository is named without a `:QUANT`.
+pub fn repo_files(names: &[&str]) -> Option<Vec<String>> {
+    if !names.contains(&BACKBONE_FILE) {
+        return None;
+    }
+    let mut files = files_for(DEFAULT_DECODER);
+    files.retain(|f| names.contains(&f.as_str()));
+    Some(files)
+}
+
 fn find_backbone(dir: &Path) -> Option<PathBuf> {
     for d in [dir.to_path_buf(), dir.join("gguf")] {
         for name in ["backbone-ptq.gguf", "backbone-f16.gguf", "backbone-q8_0.gguf", "backbone-qat.gguf"] {
@@ -504,7 +537,7 @@ impl Zonos {
             crate::pool::configure_with(o);
         }
         let decoder_file = match opts.decoder.as_deref() {
-            None | Some("keep2") | Some("keep2_plain") => "zac-keep2.gguf".to_string(),
+            None | Some("keep2") | Some("keep2_plain") => DEFAULT_DECODER.to_string(),
             Some("full") | Some("full_mr") => "zac.gguf".to_string(),
             Some(f) => f.to_string(),
         };
@@ -516,17 +549,14 @@ impl Zonos {
         } else {
             #[cfg(feature = "hf")]
             {
-                let mut names = vec!["gguf/backbone-ptq.gguf".to_string(), "gguf/spk-encoder.gguf".to_string()];
-                if !Path::new(&decoder_file).is_file() {
-                    names.push(format!("gguf/{decoder_file}"));
-                }
-                for v in VOICES {
-                    names.push(format!("gguf/voices/{v}.embedding.npy"));
-                    names.push(format!("gguf/voices/{v}.codes.npy"));
+                // (A decoder given as a local file is not one of the repository's.)
+                let mut names = files_for(&decoder_file);
+                if Path::new(&decoder_file).is_file() {
+                    names.retain(|n| *n != format!("gguf/{decoder_file}"));
                 }
                 let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                 let dir = crate::hf::resolve_files(model, &refs, opts.cache_dir.as_deref())?;
-                dir.join("gguf/backbone-ptq.gguf")
+                dir.join(BACKBONE_FILE)
             }
             #[cfg(not(feature = "hf"))]
             bail!("{model}: not a folder or a GGUF file (built without the `hf` feature, so repo ids cannot be fetched)");

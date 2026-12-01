@@ -51,6 +51,10 @@ impl Entry {
         if self.name == crate::demucs::CACHE_FOLDER {
             return crate::demucs::cached_models(&self.path);
         }
+        // A ZONOS3 repository: its GGUF files are the parts of one model, named by the repo id.
+        if crate::zonos::is_zonos(&self.path) {
+            return vec![self.repo.clone().unwrap_or_else(|| self.path.to_string_lossy().into_owned())];
+        }
         let mut out = Vec::new();
         for g in &self.ggufs {
             match (&self.repo, gguf_quant(g)) {
@@ -365,6 +369,22 @@ mod tests {
         let e = l.iter().find(|e| e.name == "org--gguf").unwrap();
         assert_eq!(e.ggufs, vec!["m-Q4_K_M.gguf".to_string()]);
         assert_eq!(e.specs(), vec!["org/gguf:Q4_K_M".to_string()]);
+        // The voice isolator's folder has no configuration; ZONOS3's GGUF files are one model.
+        let iso = root.join("inworld--voice-isolator");
+        std::fs::create_dir_all(&iso).unwrap();
+        std::fs::write(iso.join("denoiser.safetensors"), b"x").unwrap();
+        let z = root.join("Zyphra--ZONOS3-Mini");
+        std::fs::create_dir_all(z.join("gguf")).unwrap();
+        for f in ["backbone-ptq.gguf", "zac-keep2.gguf", "spk-encoder.gguf"] {
+            std::fs::write(z.join("gguf").join(f), b"GGUF").unwrap();
+        }
+        let l = list(Some(&root)).unwrap();
+        let e = l.iter().find(|e| e.name == "inworld--voice-isolator").unwrap();
+        assert!(e.usable);
+        assert_eq!(e.specs(), vec!["inworld/voice-isolator".to_string()]);
+        let e = l.iter().find(|e| e.name == "Zyphra--ZONOS3-Mini").unwrap();
+        assert!(e.usable);
+        assert_eq!(e.specs(), vec!["Zyphra/ZONOS3-Mini".to_string()]);
         touch("org/model", Some(&root));
         assert!(entry_at(&m).unwrap().last_used.is_some());
         assert_eq!(folder_of("org/model", Some(&root)), Some(root.join("org--model")));

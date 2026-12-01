@@ -1018,7 +1018,11 @@ type Layout = fn(names: &[&str]) -> Option<Vec<String>>;
 /// fetches by the same list: a download through the server (the GUI's, a request's, a cluster
 /// member's) and a load from the command line take the same files. A family whose loader calls
 /// [`resolve_files`] with names of its own belongs here.
-const LAYOUTS: &[Layout] = &[crate::voice_isolator::repo_files, crate::ocria::repo_files];
+const LAYOUTS: &[Layout] = &[
+    crate::voice_isolator::repo_files,
+    crate::ocria::repo_files,
+    crate::zonos::repo_files,
+];
 
 /// The files a fetch of the repository takes (besides the small ones `meta` reads).
 fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -> Result<Vec<String>> {
@@ -1486,6 +1490,46 @@ mod tests {
         assert!(!got.iter().any(|g| g.starts_with("tablenet") || g.starts_with("assets/")));
         // Without the detector it is not an OCRia repository.
         assert!(files_of(&["config.json", "router.onnx"]).is_err());
+    }
+
+    #[test]
+    fn zonos_layout() {
+        // Zyphra/ZONOS3-Mini: GGUF parts under gguf/, none of them a model of its own.
+        let repo = [
+            "README.md",
+            "autoencoder/generator.pt",
+            "autoencoder/teacher/config.json",
+            "autoencoder/teacher/model.safetensors",
+            "gguf/backbone-ptq-edit.gguf",
+            "gguf/backbone-ptq.gguf",
+            "gguf/edit/accents.gguf",
+            "gguf/spk-encoder.gguf",
+            "gguf/ssl-teacher.gguf",
+            "gguf/steer.gguf",
+            "gguf/voices/English/Cillian_en-Irish_M_1.codes.npy",
+            "gguf/voices/English/Cillian_en-Irish_M_1.embedding.npy",
+            "gguf/voices/English/Cillian_en-Irish_M_1.wav",
+            "gguf/zac-encoder.gguf",
+            "gguf/zac-keep2.gguf",
+            "gguf/zac.gguf",
+            "web/companions/steer.gguf",
+        ];
+        assert_eq!(
+            files_of(&repo).unwrap(),
+            [
+                "gguf/backbone-ptq.gguf",
+                "gguf/spk-encoder.gguf",
+                "gguf/zac-keep2.gguf",
+                "gguf/voices/English/Cillian_en-Irish_M_1.embedding.npy",
+                "gguf/voices/English/Cillian_en-Irish_M_1.codes.npy",
+            ]
+        );
+        // Every file of the layout is one the loader asks for.
+        let load = crate::zonos::files_for("zac-keep2.gguf");
+        assert!(files_of(&repo).unwrap().iter().all(|f| load.contains(f)));
+        // Another repository of GGUF files still asks for a quant.
+        let e = files_of(&["README.md", "model-Q4_K_M.gguf", "model-Q8_0.gguf"]).unwrap_err();
+        assert!(format!("{e:#}").contains("org/name:QUANT"), "{e:#}");
     }
 
     #[test]
