@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.28](https://github.com/KarpelesLab/oxinfer/compare/v0.0.27...v0.0.28) - 2026-12-01
+
+### Added
+
+- *(web)* two-level navigation in place of the flat row of tabs
+- *(demucs)* music source separation with Hybrid Transformer Demucs
+- *(torch)* read a checkpoint's whole object, not only its tensors
+- *(cluster)* one cost model decides where a model goes
+- *(server)* a running server installs a newer release by itself
+
+### Fixed
+
+- *(cluster)* a member without the files is judged by the memory the model takes
+
+### Other
+
+- *(web)* the navigation in two levels, and what was checked of it
+- *(cluster)* how often the members talk, and when a dead one is found
+- *(cluster)* an idle cluster polls every 15 s, on one thread a member
+- *(demucs)* the models, the command, agreement with the reference and speed
+- *(cluster)* where a model goes, and what to check on real machines
+- *(server)* the update a running server makes by itself
+
 ## [0.0.27](https://github.com/KarpelesLab/oxinfer/compare/v0.0.26...v0.0.27) - 2026-11-30
 
 ### Added
