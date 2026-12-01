@@ -55,7 +55,7 @@ fn serve(opts: &str) -> http::Running {
 
 #[test]
 fn routing_and_errors() {
-    let s = serve("model=m=/nonexistent/model; api_key=k");
+    let s = serve("model=m=/nonexistent/model; api_key=k; local_admin=0");
     let (st, body) = request(s.addr(), "GET", "/v1/models", "");
     assert_eq!(st, 401, "{body}");
     let s2 = serve("model=m=/nonexistent/model");
@@ -303,7 +303,7 @@ fn web_gui_and_management_api() {
 #[test]
 fn web_auth_and_read_only() {
     let (cache, _) = temp_cache("auth");
-    let s = serve(&format!("web=1; api_key=k; cache_dir={}", cache.display()));
+    let s = serve(&format!("web=1; api_key=k; local_admin=0; cache_dir={}", cache.display()));
     let a = s.addr();
     let (st, body) = request_with(a, "GET", "/api/web/info", &["Host: 127.0.0.1"], "");
     assert_eq!(st, 200);
@@ -501,7 +501,7 @@ fn web_update_check_and_update() {
 
 #[test]
 fn anthropic_messages_routing_and_errors() {
-    let s = serve("model=m=/nonexistent/model; api_key=k");
+    let s = serve("model=m=/nonexistent/model; api_key=k; local_admin=0");
     let a = s.addr();
     let msg = json!({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}).to_string();
     // Anthropic's clients send the key as x-api-key (or as a bearer token).
@@ -2275,7 +2275,7 @@ fn status_page_and_prompt_cache() {
     s.stop().unwrap();
 
     // With an API key: the key is needed for all of it.
-    let s = serve(&format!("web=1; api_key=k; prompt_cache={}", pc.display()));
+    let s = serve(&format!("web=1; api_key=k; local_admin=0; prompt_cache={}", pc.display()));
     for (m, p) in [
         ("GET", "/api/web/activity"),
         ("GET", "/api/web/requests"),

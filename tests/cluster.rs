@@ -95,15 +95,24 @@ fn the_cluster_command_and_its_exit_status() {
     let (status, out, err) = cluster_command(&["connect", "127.0.0.1:1", "--server", &at]);
     assert_eq!((status, out.as_str()), (Some(1), ""), "{err}");
     assert!(err.contains("answered 400") && err.contains("takes no part in a cluster"), "{err}");
-    // A server with its own key: 401 without it, from this machine too.
+    // A server with its own key: its machine needs none either.
     let keyed = node_at("0.0.0.0:0", "api_key=k; keys_dir=none");
+    let at = format!("127.0.0.1:{}", keyed.addr().port());
+    let (status, out, err) = cluster_command(&["forget", "0123", "--server", &at]);
+    assert_eq!((status, out.trim()), (Some(0), "no such member"), "{err}");
+    // Started with --no-local-admin (behind a proxy on its machine): 401 without the key, and
+    // the command says that a key is needed, and why here.
+    let keyed = node_at("0.0.0.0:0", "api_key=k; keys_dir=none; local_admin=0");
     let at = format!("127.0.0.1:{}", keyed.addr().port());
     for command in [&["status"][..], &["forget", "0123"], &["leave"], &["connect", "127.0.0.1:1"]] {
         let mut args = command.to_vec();
         args.extend(["--server", &at]);
         let (status, out, err) = cluster_command(&args);
         assert_eq!((status, out.as_str()), (Some(1), ""), "{command:?}: {err}");
-        assert!(err.contains("answered 401"), "{command:?}: {err}");
+        assert!(
+            err.contains("answered 401") && err.contains("--no-local-admin") && err.contains("--api-key KEY"),
+            "{command:?}: {err}"
+        );
     }
     let (status, out, err) = cluster_command(&["forget", "0123", "--server", &at, "--api-key", "k"]);
     assert_eq!((status, out.trim()), (Some(0), "no such member"), "{err}");
@@ -186,7 +195,9 @@ fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
 fn union_proxying_and_auth() {
     let dir = tiny_chat("union");
     let m = dir.display();
-    let b = node(&format!("api_key=link; model=both={m},device=cpu; model=only-b={m},device=cpu"));
+    let b = node(&format!(
+        "api_key=link; local_admin=0; model=both={m},device=cpu; model=only-b={m},device=cpu"
+    ));
     let a = node(&format!(
         "model=both={m},device=cpu; model=only-a=/nonexistent/model; peer={},key=link",
         b.addr()
@@ -302,7 +313,9 @@ fn dead_peer_and_recovery() {
     let m = dir.display();
     let port = free_port();
     let t0 = Instant::now();
-    let a = node(&format!("api_key=link; model=both={m},device=cpu; peer=127.0.0.1:{port}"));
+    let a = node(&format!(
+        "api_key=link; local_admin=0; model=both={m},device=cpu; peer=127.0.0.1:{port}"
+    ));
     assert!(
         t0.elapsed() < Duration::from_secs(10),
         "starting with a dead peer took {:?}",
@@ -332,7 +345,7 @@ fn dead_peer_and_recovery() {
     // The peer starts: listed and used from the next poll on.
     let mut b = node_at(
         &format!("127.0.0.1:{port}"),
-        &format!("api_key=link; model=both={m},device=cpu; model=only-b={m},device=cpu"),
+        &format!("api_key=link; local_admin=0; model=both={m},device=cpu; model=only-b={m},device=cpu"),
     );
     a.api.refresh_peers();
     assert_eq!(health()["degraded"], oxinfer::gpu::degraded());
@@ -363,7 +376,7 @@ fn dead_peer_and_recovery() {
 #[test]
 fn peers_need_the_key() {
     let open = node("model=m=/nonexistent/model");
-    let keyed = node("api_key=theirs; model=k=/nonexistent/model");
+    let keyed = node("api_key=theirs; local_admin=0; model=k=/nonexistent/model");
     let a = node(&format!(
         "model=mine=/nonexistent/model; peer={},key=x; peer={},key=not-theirs",
         open.addr(),
@@ -384,12 +397,17 @@ fn peers_need_the_key() {
     let e = Api::new(o).err().expect("a peer without a key").to_string();
     assert!(e.contains("no key"), "{e}");
     // The front's own key is the peers' when none is given.
-    let both = node(&format!("api_key=theirs; peer={}", keyed.addr()));
+    let both = node(&format!("api_key=theirs; local_admin=0; peer={}", keyed.addr()));
     assert_eq!(both.api.status()["peers"][0]["up"], true);
     // Two servers that name each other do not send a request back and forth.
     let x_port = free_port();
-    let y = node(&format!("api_key=s; model=only-y=/nonexistent/model; peer=127.0.0.1:{x_port}"));
-    let x = node_at(&format!("127.0.0.1:{x_port}"), &format!("api_key=s; peer={}", y.addr()));
+    let y = node(&format!(
+        "api_key=s; local_admin=0; model=only-y=/nonexistent/model; peer=127.0.0.1:{x_port}"
+    ));
+    let x = node_at(
+        &format!("127.0.0.1:{x_port}"),
+        &format!("api_key=s; local_admin=0; peer={}", y.addr()),
+    );
     y.api.refresh_peers();
     let chat = json!({"model": "only-y", "messages": [{"role": "user", "content": "hi"}]}).to_string();
     let (st, body) = request(x.addr(), "POST", "/v1/chat/completions", Some("s"), &chat);
@@ -404,7 +422,7 @@ fn balancing_and_cancel() {
     let dir = std::env::temp_dir().join(format!("oxinfer-cluster-sd3-{}", std::process::id()));
     oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
     let m = dir.display();
-    let mut b = node(&format!("api_key=link; model=sd3={m}"));
+    let mut b = node(&format!("api_key=link; local_admin=0; model=sd3={m}"));
     let a = node(&format!("model=sd3={m}; peer={},key=link", b.addr()));
     let addr = a.addr();
     let slow = |stream: bool| {
@@ -537,7 +555,7 @@ fn models_on_request_and_profiles() {
     let listed = |n: &Node| n.api.models().iter().any(|(id, ..)| id == "org/model");
     {
         // The front has no memory for it, the peer has.
-        let b = node(&format!("api_key=k; {cache}"));
+        let b = node(&format!("api_key=k; local_admin=0; {cache}"));
         let a = node(&format!("{cache}; memory_gb=0.001; peer={},key=k", b.addr()));
         let (st, body) = request(a.addr(), "POST", "/v1/embeddings", None, &embed);
         assert_eq!(st, 500, "{body}");
@@ -546,7 +564,7 @@ fn models_on_request_and_profiles() {
     }
     {
         // Both have: the front takes it.
-        let b = node(&format!("api_key=k; {cache}"));
+        let b = node(&format!("api_key=k; local_admin=0; {cache}"));
         let a = node(&format!("{cache}; peer={},key=k", b.addr()));
         let (st, body) = request(a.addr(), "POST", "/v1/embeddings", None, &embed);
         assert_eq!(st, 500, "{body}");
@@ -554,7 +572,7 @@ fn models_on_request_and_profiles() {
     }
     {
         // Neither has: the last machine's refusal.
-        let b = node(&format!("api_key=k; {cache}; memory_gb=0.001"));
+        let b = node(&format!("api_key=k; local_admin=0; {cache}; memory_gb=0.001"));
         let a = node(&format!("{cache}; memory_gb=0.001; peer={},key=k", b.addr()));
         let (st, body) = request(a.addr(), "POST", "/v1/embeddings", None, &embed);
         assert_eq!(st, 507, "{body}");
@@ -566,8 +584,12 @@ fn models_on_request_and_profiles() {
     let (la, lb) = (base.join("learn-a"), base.join("learn-b"));
     std::fs::create_dir_all(lb.join("both/p1")).unwrap();
     let mdl = format!("model=both={},device=cpu", dir.display());
-    let b = node(&format!("api_key=k; {mdl}; learn_dir={}", lb.display()));
-    let a = node(&format!("api_key=k; {mdl}; learn_dir={}; peer={}", la.display(), b.addr()));
+    let b = node(&format!("api_key=k; local_admin=0; {mdl}; learn_dir={}", lb.display()));
+    let a = node(&format!(
+        "api_key=k; local_admin=0; {mdl}; learn_dir={}; peer={}",
+        la.display(),
+        b.addr()
+    ));
     let chat = |model: &str| {
         let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}).to_string();
         let (st, body) = request(a.addr(), "POST", "/v1/chat/completions", Some("k"), &body);

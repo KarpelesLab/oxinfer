@@ -886,7 +886,7 @@ fn the_models_of_the_cluster_from_any_member() {
         assert_eq!(status, 403, "{path}: {r}");
     }
     assert!(!lists(&b, "sneaked"));
-    // A server with an API key: not without it.
+    // A server with an API key: not without it, for a client of the network (as a proxy asks).
     let keyed = node("keyed", &format!("api_key=k; cache_dir={}", ca.display()));
     let asks = [
         ("models/load", json!({"model": m, "id": "x", "options": {"device": "cpu"}})),
@@ -896,10 +896,10 @@ fn the_models_of_the_cluster_from_any_member() {
         ("downloads/cancel", json!({"id": "dl-1"})),
     ];
     for (path, body) in &asks {
-        let (status, r) = post(keyed.addr(), &format!("/v1/cluster/{path}"), body.clone());
+        let (status, r) = request_from_network(keyed.addr(), "POST", &format!("/v1/cluster/{path}"), &body.to_string());
         assert_eq!(status, 401, "{path}: {r}");
     }
-    assert_eq!(request(keyed.addr(), "GET", "/v1/cluster/models", "").0, 401);
+    assert_eq!(request_from_network(keyed.addr(), "GET", "/v1/cluster/models", "").0, 401);
     // A server that listens beyond this machine without a key: its models are not managed by
     // whoever reaches it, here or on another member; it shows the list.
     // (It joins by its options: its own management endpoints would refuse that too.)

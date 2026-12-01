@@ -865,11 +865,12 @@ fn request_from(peer: &str, method: &str, path: &str, body: &str, key: Option<&s
     r
 }
 
-/// A server that listens beyond its machine without a key is managed from the machine itself:
-/// a request whose connection comes from a loopback address has the rights a loopback listener
-/// gives. Not a request from another address, not one that a proxy, another server or a
-/// cluster link passed on, not one with another `Host` or from another site's page, and not
-/// when the server has `--api-key` or was told it is behind a proxy.
+/// A server is managed from its own machine without a key, whatever it listens on and whatever
+/// keys it has: a request whose connection comes from a loopback address is an admin's. Not a
+/// request from another address, not one that a proxy, another server or a cluster link passed
+/// on, not one with another `Host` or from another site's page; and none at all when the
+/// server was started with `local_admin=0`, which makes a loopback connection a client's like
+/// any other.
 #[test]
 fn this_machine_manages_a_server_open_to_the_network() {
     let tmp = TempDir::new("local");
@@ -998,20 +999,104 @@ fn this_machine_manages_a_server_open_to_the_network() {
     assert_eq!((v["auth_required"].as_bool(), v["role"].as_str()), (Some(true), None), "{v}");
     drop(net);
 
-    // The server's own key is needed from this machine too, as on a loopback listener.
-    let keyed = api("listen=0.0.0.0:1; api_key=secret; web=1; model=m=/nonexistent/model");
-    for peer in here {
-        let (status, v) = answer(keyed.handle(&request_from(peer, "POST", "/v1/cluster/connect", "{}", None)));
-        assert_eq!((status, code(&v)), (401, "invalid_api_key"), "{v}");
-        let (_, v) = answer(keyed.handle(&request_from(peer, "GET", "/api/web/info", "", None)));
-        assert_eq!(v["auth_required"].as_bool(), Some(true), "{v}");
+    // A server with its own key, on every address and on loopback only: the machine needs no
+    // key either, the network does. A key that is given is still what it is.
+    for listen in ["listen=0.0.0.0:1; ", ""] {
+        let keys = tmp.0.join(format!("keys-{}", listen.len()));
+        let keyed = api(&format!(
+            "{listen}api_key=secret; web=1; model=m=/nonexistent/model; keys_dir={}",
+            keys.display()
+        ));
+        let user = keyed.add_key(Some("alice"), KeyRole::User).unwrap();
+        for peer in here {
+            for key in [None, Some("sk-anything"), Some("secret")] {
+                let (status, v) = answer(keyed.handle(&request_from(peer, "POST", "/v1/cluster/connect", "{}", key)));
+                assert_eq!(status, 400, "{listen:?} {peer} {key:?}: {v}");
+                assert_eq!(answer(keyed.handle(&request_from(peer, "GET", "/v1/keys", "", key))).0, 200);
+            }
+            let (_, v) = answer(keyed.handle(&request_from(peer, "GET", "/api/web/info", "", None)));
+            assert_eq!(
+                (v["auth_required"].as_bool(), v["admin"].as_bool(), v["role"].as_str()),
+                (Some(false), Some(true), Some("admin")),
+                "{v}"
+            );
+            let (status, v) = answer(keyed.handle(&request_from(peer, "GET", "/v1/keys", "", Some(&user))));
+            assert_eq!((status, code(&v)), (403, FORBIDDEN), "{v}");
+            let unknown = format!("{PREFIX}not-a-key-of-this-server");
+            assert_eq!(
+                answer(keyed.handle(&request_from(peer, "GET", "/v1/models", "", Some(&unknown)))).0,
+                401
+            );
+            // (Not what a proxy passed on from there.)
+            let mut r = request_from(peer, "GET", "/v1/models", "", None);
+            r.proxied = true;
+            assert_eq!(answer(keyed.handle(&r)).0, 401);
+        }
+        for peer in elsewhere {
+            for key in [None, Some("sk-anything")] {
+                let (status, v) = answer(keyed.handle(&request_from(peer, "GET", "/v1/models", "", key)));
+                assert_eq!((status, code(&v)), (401, "invalid_api_key"), "{listen:?} {peer}: {v}");
+                assert!(!v.to_string().contains("no-local-admin"), "{v}");
+            }
+            assert_eq!(
+                answer(keyed.handle(&request_from(peer, "GET", "/v1/keys", "", Some("secret")))).0,
+                200
+            );
+        }
+        // (Without an address, the library's own callers: as before.)
+        assert_eq!(call(&keyed, "GET", "/v1/models", "", None).0, 401);
     }
-    // A server told it is behind a proxy takes no request for the operator's by its address.
-    let proxied = api("listen=0.0.0.0:1; allow_plain_http=1; web=1; model=m=/nonexistent/model");
+
+    // `local_admin=0`, for a server behind a proxy on its machine: a loopback connection is a
+    // client's like any other, on every kind of listener.
+    // Every address, no key: reads and inference for anyone, no change from anywhere.
+    let off = api("listen=0.0.0.0:1; local_admin=0; web=1; model=m=/nonexistent/model");
+    for peer in here.iter().chain(&elsewhere) {
+        let (status, v) = answer(off.handle(&request_from(peer, "POST", "/v1/cluster/connect", "{}", None)));
+        assert_eq!((status, code(&v)), (403, "read_only"), "{peer}: {v}");
+        assert_eq!(answer(off.handle(&request_from(peer, "GET", "/v1/models", "", None))).0, 200);
+        let (_, v) = answer(off.handle(&request_from(peer, "GET", "/api/web/info", "", None)));
+        assert_eq!(v["admin"].as_bool(), Some(false), "{v}");
+    }
+    let (_, v) = answer(off.handle(&request_from("127.0.0.1:50000", "POST", "/v1/keys", "{}", None)));
+    assert!(v["error"]["message"].as_str().unwrap().contains("--no-local-admin"), "{v}");
+    // A loopback listener: the same, where without the option it is its machine's and open;
+    // and the name the proxy's clients use is accepted as `Host`.
+    let off = api("local_admin=0; web=1; model=m=/nonexistent/model");
     for peer in here {
-        let (status, v) = answer(proxied.handle(&request_from(peer, "POST", "/v1/cluster/connect", "{}", None)));
-        assert_eq!((status, code(&v)), (403, "read_only"), "{v}");
-        assert!(v["error"]["message"].as_str().unwrap().contains("--allow-plain-http"), "{v}");
-        assert_eq!(answer(proxied.handle(&request_from(peer, "GET", "/v1/models", "", None))).0, 200);
+        let mut r = request_from(peer, "POST", "/v1/cluster/connect", "{}", None);
+        r.host = Some("box.example".into());
+        let (status, v) = answer(off.handle(&r));
+        assert_eq!((status, code(&v)), (403, "read_only"), "{peer}: {v}");
+        let mut r = request_from(peer, "GET", "/v1/models", "", None);
+        r.host = Some("box.example".into());
+        assert_eq!(answer(off.handle(&r)).0, 200);
+    }
+    assert_eq!(call(&off, "POST", "/v1/keys", "{}", None).0, 403);
+    // With a stored key, and with the server's own: a key from everyone, the machine included,
+    // and the answer says why the machine is asked for one.
+    let keys = tmp.0.join("keys-off");
+    for opts in ["", "listen=0.0.0.0:1; ", "api_key=secret; ", "listen=0.0.0.0:1; api_key=secret; "] {
+        let off = api(&format!(
+            "{opts}local_admin=0; web=1; model=m=/nonexistent/model; keys_dir={}",
+            keys.display()
+        ));
+        let admin = off.add_key(Some(&format!("ops-{}", opts.len())), KeyRole::Admin).unwrap();
+        for peer in here {
+            let (status, v) = answer(off.handle(&request_from(peer, "GET", "/v1/models", "", None)));
+            assert_eq!((status, code(&v)), (401, "invalid_api_key"), "{opts:?} {peer}: {v}");
+            assert!(v["error"]["message"].as_str().unwrap().contains("--no-local-admin"), "{v}");
+            let (status, v) = answer(off.handle(&request_from(peer, "POST", "/v1/cluster/connect", "{}", None)));
+            assert_eq!(status, 401, "{opts:?} {peer}: {v}");
+            let (status, v) = answer(off.handle(&request_from(peer, "POST", "/v1/cluster/connect", "{}", Some(&admin))));
+            assert_eq!(status, 400, "{opts:?} {peer}: {v}");
+            let (_, v) = answer(off.handle(&request_from(peer, "GET", "/api/web/info", "", None)));
+            assert_eq!(v["auth_required"].as_bool(), Some(true), "{v}");
+        }
+        for peer in elsewhere {
+            let (status, v) = answer(off.handle(&request_from(peer, "GET", "/v1/models", "", None)));
+            assert_eq!(status, 401, "{opts:?} {peer}: {v}");
+            assert!(!v.to_string().contains("no-local-admin"), "{v}");
+        }
     }
 }

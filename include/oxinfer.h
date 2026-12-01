@@ -1388,6 +1388,9 @@ typedef int (*oxi_bytes_fn)(void *user, const char *data, size_t len);
  *   tls_dir=PATH|auto|none   where it is kept (default ~/.cache/oxinfer/tls; none: in memory)
  *   allow_plain_http=0|1 serve plain HTTP to clients that are not local too (default 0: they
  *                        are redirected to https://, or refused)
+ *   local_admin=0|1      a request whose connection comes from a loopback address needs no
+ *                        key and is an admin's (default 1, on any listener, with or without
+ *                        api_key); 0 for a server behind a reverse proxy on the same machine
  *   tls_name=NAME, public_ip=ADDR   the name and the public address clients reach it by
  *   acme=0|1             ask a certificate authority for a certificate when a listener serves
  *                        public port 443 or 80 (default 1); acme_directory=URL: which one

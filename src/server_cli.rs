@@ -51,6 +51,7 @@ pub fn parse_options(o: &mut ServerOptions, args: &[String], usage: &str, comman
             "no-cluster" => o.set("cluster", "0")?,
             "no-tls" => o.set("tls", "0")?,
             "allow-plain-http" => o.set("allow_plain_http", "1")?,
+            "no-local-admin" => o.set("local_admin", "0")?,
             "acme" if inline.is_none() => o.set("acme", "1")?,
             "no-acme" => o.set("acme", "0")?,
             "no-remote-media" => o.set("remote_media", "0")?,

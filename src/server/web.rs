@@ -393,6 +393,7 @@ fn management(api: &Arc<Api>, w: &WebState, req: &ApiRequest, rest: &str) -> Api
     let delete = req.method.eq_ignore_ascii_case("DELETE");
     // DNS rebinding: a page of another site whose name resolves to 127.0.0.1 sends its own Host.
     if w.loopback
+        && api.opts.local_admin
         && let Some(h) = &req.host
         && !loopback_name(host_name(h))
     {

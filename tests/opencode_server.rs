@@ -160,7 +160,11 @@ fn opencode_endpoints() {
     let v: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!((v["available"].clone(), v["detected"].clone()), (json!(false), json!(false)));
     // With a key: only a client on this machine.
-    let o = ServerOptions::from_pairs(&format!("web=1; log=0; api_key=k; listen=0.0.0.0:0; model=c={}", model.display())).unwrap();
+    let o = ServerOptions::from_pairs(&format!(
+        "web=1; log=0; api_key=k; local_admin=0; listen=0.0.0.0:0; model=c={}",
+        model.display()
+    ))
+    .unwrap();
     let api = Api::new(o).unwrap();
     let req = |peer: &str| {
         let mut r = ApiRequest::post_json("/api/web/opencode/add", r#"{"model": "c"}"#);

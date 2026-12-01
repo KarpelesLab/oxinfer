@@ -872,7 +872,7 @@ pub(crate) fn route(api: &Api, req: &ApiRequest, path: &str) -> Option<ApiResult
             // The first key closes a non-loopback listener to requests without one.
             let first = r["first"] == true && api.opts.api_key.is_none();
             r["first"] = json!(first);
-            r["loopback"] = json!(api.loopback);
+            r["loopback"] = json!(api.open());
             r["key"] = json!(key);
             json_ok(r)
         }

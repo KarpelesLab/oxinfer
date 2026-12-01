@@ -308,6 +308,13 @@ pub struct ServerOptions {
     /// that is not local (loopback, a private or link-local network, this machine's own
     /// addresses) is sent to `https://`. For a server behind a reverse proxy that does the TLS.
     pub allow_plain_http: bool,
+    /// This machine's own requests need no key (key `local_admin`, default on): a request
+    /// whose connection comes from a loopback address is an admin's, whatever address the
+    /// server listens on and whether or not it has [`ServerOptions::api_key`] or stored keys.
+    /// Off (`--no-local-admin`) for a server behind a reverse proxy on the same machine, whose
+    /// every client comes from a loopback address: a loopback connection is then a client like
+    /// any other, and a loopback listener is treated as one that listens beyond the machine.
+    pub local_admin: bool,
     /// The DNS name clients reach this server by, for the certificate asked of a public
     /// authority (key `tls_name`; default: the g-dns.net name of the public address).
     pub tls_name: Option<String>,
@@ -447,6 +454,7 @@ impl Default for ServerOptions {
             // (The library's own tests keep to themselves, as for the keys.)
             tls_dir: (!cfg!(test)).then(tls::default_dir),
             allow_plain_http: false,
+            local_admin: true,
             tls_name: None,
             public_ip: None,
             acme: true,
@@ -510,6 +518,7 @@ impl ServerOptions {
         "self_signed",
         "tls_dir",
         "allow_plain_http",
+        "local_admin",
         "tls_name",
         "public_ip",
         "acme",
@@ -581,6 +590,7 @@ impl ServerOptions {
                 }
             }
             "allow_plain_http" => self.allow_plain_http = parse_bool(key, value)?,
+            "local_admin" => self.local_admin = parse_bool(key, value)?,
             "tls_name" => self.tls_name = opt_str(value),
             "public_ip" => {
                 self.public_ip = opt_str(value)
@@ -1690,7 +1700,7 @@ impl Api {
                 return false;
             }
         }
-        if self.loopback
+        if self.open()
             && let Some(h) = &req.host
             && !web::loopback_name(web::host_name(h))
         {
@@ -1716,23 +1726,31 @@ impl Api {
     /// ones: from the first, a non-loopback listener takes no request without a key, so one
     /// that is not a user key's is an admin's).
     pub(crate) fn admin(&self) -> bool {
-        self.loopback || self.opts.api_key.is_some() || self.keys.any()
+        self.open() || self.opts.api_key.is_some() || self.keys.any()
+    }
+
+    /// Whether the server is its machine's alone and open to it without a key: every listener
+    /// is on a loopback address, and [`ServerOptions::local_admin`] was not turned off (then
+    /// the clients of a loopback listener are a proxy's, and it is treated as a listener
+    /// beyond the machine).
+    pub(crate) fn open(&self) -> bool {
+        self.loopback && self.opts.local_admin
     }
 
     /// Whether the request is this machine's own, made to the server directly: its connection
     /// comes from a loopback address (the socket's peer, as the listener saw it: never a
-    /// header), and nothing says another machine is behind it. Such a request has the rights a
-    /// loopback listener gives ([`Api::access`]), whatever address the server listens on: the
-    /// operator's shell manages the server it runs (`oxinfer cluster`, `oxinfer keys`, the GUI
-    /// at `http://localhost`).
+    /// header), and nothing says another machine is behind it. Such a request is an admin's
+    /// without a key ([`Api::access`]), whatever address the server listens on and whether or
+    /// not it has an API key or stored keys: the operator's shell manages the server it runs
+    /// (`oxinfer cluster`, `oxinfer keys`, the GUI at `http://localhost`). Never with
+    /// [`ServerOptions::local_admin`] off.
     ///
     /// Not local, whatever the connection's address:
     /// - a request over a cluster link ([`ApiRequest::cluster`]: its address is a member's,
     ///   and two members of one machine are still two servers), and one another server
     ///   forwarded ([`ApiRequest::forwarded`]: a `--peer` front on this machine sends on the
     ///   requests of its own clients);
-    /// - one a reverse proxy passed on ([`ApiRequest::proxied`]), and any request when the
-    ///   server was told it sits behind a proxy ([`ServerOptions::allow_plain_http`]);
+    /// - one a reverse proxy passed on ([`ApiRequest::proxied`]);
     /// - one whose `Host` is not a loopback name: a page of another site whose name resolves
     ///   to 127.0.0.1 (DNS rebinding) sends its own, and so does a proxy that keeps the
     ///   client's;
@@ -1740,13 +1758,13 @@ impl Api {
     ///   own).
     ///
     /// A proxy on this machine that rewrites `Host` to a loopback name and adds none of those
-    /// headers cannot be told from a local client: its clients are local, as they already are
-    /// to a loopback listener behind such a proxy. Give such a server an `--api-key`.
+    /// headers cannot be told from a local client: a server behind one is started with
+    /// `--no-local-admin`.
     pub(crate) fn local(&self, req: &ApiRequest) -> bool {
         req.cluster.is_none()
             && req.forwarded.is_none()
             && !req.proxied
-            && !self.opts.allow_plain_http
+            && self.opts.local_admin
             && Self::from_loopback(req)
             && req.host.as_deref().is_none_or(|h| web::loopback_name(web::host_name(h)))
             && req.origin.as_deref().is_none_or(|o| {
@@ -1765,16 +1783,14 @@ impl Api {
     }
 
     /// [`Api::admin`] for this request: the server's models may be managed, or the request is
-    /// this machine's own ([`Api::local`]) to a server started without [`ServerOptions::api_key`]
-    /// (with one, every request needs a key, a loopback one too).
+    /// this machine's own ([`Api::local`]).
     pub(crate) fn admin_for(&self, req: &ApiRequest) -> bool {
         self.admin() || self.local(req)
     }
 
-    /// [`Api::key_needed`] for this request: not by this machine's own requests to a server
-    /// started without [`ServerOptions::api_key`].
+    /// [`Api::key_needed`] for this request: not by this machine's own requests.
     pub(crate) fn key_needed_by(&self, req: &ApiRequest) -> bool {
-        self.opts.api_key.is_some() || (self.key_needed() && !self.local(req))
+        self.key_needed() && !self.local(req)
     }
 
     /// The management API's rules ([`web`]) for a `/v1` endpoint that reads (`write` false) or
@@ -1783,7 +1799,7 @@ impl Api {
     /// from the server's own origin when a browser sends one, and are refused on a non-loopback
     /// listener without an API key, unless the request is this machine's own ([`Api::local`]).
     pub(crate) fn manage(&self, req: &ApiRequest, write: bool) -> ApiResult<()> {
-        if self.loopback
+        if self.open()
             && let Some(h) = &req.host
             && !web::loopback_name(web::host_name(h))
         {
@@ -1819,10 +1835,14 @@ impl Api {
     /// Why this request may change nothing on a server that listens beyond its machine without
     /// an API key (403 `read_only`), with what to do about it.
     pub(crate) fn read_only_why(&self, req: &ApiRequest) -> String {
+        if !self.opts.local_admin {
+            return "the server has no API key, and was started with --no-local-admin, so a request from its own machine is \
+                    a client's like any other: start it with --api-key KEY, or make a key on its machine with `oxinfer keys add \
+                    --local`"
+                .to_string();
+        }
         let why = if !Self::from_loopback(req) || req.cluster.is_some() {
             "manage it from the machine itself (a request from 127.0.0.1), or start it with --api-key KEY"
-        } else if self.opts.allow_plain_http {
-            "with --allow-plain-http a request from this machine may be a proxy's, and is not taken for the operator's: start it with --api-key KEY"
         } else if req.proxied || req.forwarded.is_some() {
             "this request was passed on by a proxy or another server, and is not taken for the operator's: start it with --api-key KEY"
         } else if req.host.as_deref().is_none_or(|h| web::loopback_name(web::host_name(h))) {
@@ -1852,15 +1872,19 @@ impl Api {
     /// ([`ServerOptions::api_key`]), or it listens on a non-loopback address and has stored ones
     /// ([`ServerOptions::keys_dir`]).
     pub fn key_needed(&self) -> bool {
-        self.opts.api_key.is_some() || (!self.loopback && self.keys.any())
+        self.opts.api_key.is_some() || (!self.open() && self.keys.any())
     }
 
     /// Whose request this is, or the 401 of one that needs a key and has none that is valid.
     ///
     /// - A cluster member's (its link's certificate, which only holders of the secret have): an
     ///   admin's.
-    /// - With [`ServerOptions::api_key`] set, every request needs a key: that one (an admin's)
-    ///   or a stored one (its role).
+    /// - This machine's own request ([`Api::local`]: a connection from a loopback address,
+    ///   unless [`ServerOptions::local_admin`] is off) needs no key and is an admin's, whatever
+    ///   the server listens on and whatever keys it has. A key it does give is what it is: a
+    ///   stored user key a user's, an `oxk-...` key that is unknown or revoked refused.
+    /// - With [`ServerOptions::api_key`] set, every other request needs a key: that one (an
+    ///   admin's) or a stored one (its role).
     /// - Without it, a loopback listener is open and its requests are an admin's, as before; a
     ///   non-loopback one is open for inference and reads while the store is empty, and takes
     ///   no request without a stored key from the first key on. A request of this machine's
@@ -1872,7 +1896,14 @@ impl Api {
     ///   user key's, whatever it arrives with.
     pub(crate) fn access(&self, req: &ApiRequest) -> ApiResult<keys::Access> {
         use keys::Access;
-        let refused = |why: &str| Err(ApiError::new(401, format!("{why} (Authorization: Bearer KEY)")).code("invalid_api_key"));
+        // (Said to a request from this machine that is refused because of the option: without
+        // it, it would have needed no key.)
+        let off = if !self.opts.local_admin && Self::from_loopback(req) && req.cluster.is_none() {
+            "; this server was started with --no-local-admin, so requests from its own machine need a key too"
+        } else {
+            ""
+        };
+        let refused = |why: &str| Err(ApiError::new(401, format!("{why} (Authorization: Bearer KEY){off}")).code("invalid_api_key"));
         let base = if req.cluster.is_some() {
             Access::Admin
         } else {
@@ -1891,9 +1922,13 @@ impl Api {
                     keys::Role::Admin => Access::Admin,
                     keys::Role::User => Access::User,
                 }
-            } else if own.is_some() || (stored && given.starts_with(keys::PREFIX)) {
+            } else if stored && given.starts_with(keys::PREFIX) {
                 return refused("invalid or missing API key");
-            } else if self.loopback || self.local(req) {
+            } else if self.local(req) {
+                Access::Admin
+            } else if own.is_some() {
+                return refused("invalid or missing API key");
+            } else if self.open() {
                 Access::Admin
             } else if stored {
                 return refused("this server has API keys: a request from the network needs one");

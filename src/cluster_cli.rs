@@ -306,8 +306,16 @@ pub fn run(args: &[String]) -> Result<()> {
     let call = |method: &str, path: &str, body: Option<Value>| -> Result<Value> {
         let (status, v) = cluster::control(&server, key.as_deref(), method, path, body.as_ref())?;
         if status != 200 {
+            // (From its own machine a server needs no key, unless started with --no-local-admin,
+            // which its message then says; from elsewhere, an admin key.)
+            let hint = match (status, v.pointer("/error/code").and_then(Value::as_str)) {
+                (401, _) | (403, Some("read_only" | "forbidden_for_user_key")) => {
+                    " (an admin key is needed: --api-key KEY or $OXINFER_API_KEY)"
+                }
+                _ => "",
+            };
             bail!(
-                "the server at {server} answered {status}: {}",
+                "the server at {server} answered {status}: {}{hint}",
                 v.pointer("/error/message").and_then(Value::as_str).unwrap_or("no message")
             );
         }

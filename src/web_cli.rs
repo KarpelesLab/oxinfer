@@ -78,6 +78,11 @@ options:\n\
 \x20 --tls-dir DIR         where that certificate and its key are kept (default\n\
 \x20                       ~/.cache/oxinfer/tls; none: in memory, a new one at each start)\n\
 \x20 --no-tls              plain HTTP only\n\
+\x20 --no-local-admin      requests from this machine itself (a connection from 127.0.0.1)\n\
+\x20                       need a key like any other. By default they are an admin's without\n\
+\x20                       one, on any listener, with or without --api-key. For a server\n\
+\x20                       behind a reverse proxy on the same machine, whose every client\n\
+\x20                       comes from 127.0.0.1\n\
 \x20 --allow-plain-http    serve plain HTTP to everyone (behind a reverse proxy that does the\n\
 \x20                       TLS). By default a client that is not local (loopback, a private or\n\
 \x20                       link-local network, this machine's own addresses) is redirected to\n\
@@ -264,7 +269,7 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
              {}; start with --api-key KEY (or OXINFER_API_KEY) to manage models remotely, and to\n\
              make keys for others (oxinfer keys add).]\n",
             running.addr(),
-            if api.options().allow_plain_http {
+            if !api.options().local_admin {
                 "everyone"
             } else {
                 "everyone but this machine itself (requests from 127.0.0.1)"

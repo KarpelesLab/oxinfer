@@ -811,7 +811,7 @@ fn a_certificate_of_ones_own() {
 
 #[test]
 fn outgoing_connections_pin_the_certificate() {
-    let (_api, s) = server("model=m=/nonexistent/model; api_key=k");
+    let (_api, s) = server("model=m=/nonexistent/model; api_key=k; local_admin=0");
     let addr = s.addr();
     let fp = s.tls().fingerprint().unwrap();
     let key_fp = tls::parse_fingerprint(s.tls().status()["key_fingerprint"].as_str().unwrap()).unwrap();
@@ -1110,4 +1110,25 @@ fn a_connection_from_this_machine_manages() {
         assert_eq!((status, code(&v).as_str()), (403, "read_only"), "from {ip}: {v}");
     }
     s.stop().unwrap();
+    // With the server's own key the machine needs none either; with `local_admin=0` it is a
+    // client like any other, with or without a key on the server.
+    for (opts, want) in [
+        ("listen=0.0.0.0:0; api_key=k", 400),
+        ("api_key=k", 400),
+        ("listen=0.0.0.0:0; local_admin=0", 403),
+        ("listen=0.0.0.0:0; local_admin=0; api_key=k", 401),
+        ("local_admin=0; api_key=k", 401),
+    ] {
+        let (_api, s) = server(opts);
+        let lo = SocketAddr::from(([127, 0, 0, 1], s.addr().port()));
+        let host = lo.to_string();
+        for https in [false, true] {
+            let (status, v) = connect(https, lo, &host, "");
+            assert_eq!(status, want, "{opts}, https {https}: {v}");
+            if want == 401 {
+                assert!(v.to_string().contains("--no-local-admin"), "{v}");
+            }
+        }
+        s.stop().unwrap();
+    }
 }
