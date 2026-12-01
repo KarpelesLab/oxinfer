@@ -251,7 +251,7 @@ fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
 
 /// The records of a store file (None: no file). A file that is not a store is an error.
 fn read_store(path: &Path) -> Result<Option<Vec<Record>>> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match retrying(|| std::fs::read_to_string(path)) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("API keys {}", path.display())),
@@ -272,61 +272,186 @@ fn read_store(path: &Path) -> Result<Option<Vec<Record>>> {
     Ok(Some(out))
 }
 
+/// How long an operation on the store's files that the system refused for a reason that passes
+/// ([`transient`]) is tried again before the refusal is the answer.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// Whether the system refused an operation on a file for a reason that passes by itself. On
+/// Windows a file cannot be created while one of its name is being deleted (the deletion ends
+/// when the last handle on it is closed: another writer's look at the lock file, a scanner),
+/// nor replaced, read or removed while a process holds it open without sharing it: access
+/// denied (5), a sharing violation (32), a lock violation (33). Anywhere: interrupted, busy.
+fn transient(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind as K;
+    matches!(e.kind(), K::Interrupted | K::ResourceBusy) || (cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+}
+
+/// `f`, again while it fails for a reason that passes ([`transient`]), for [`RETRY`] at most.
+fn retrying<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let t0 = Instant::now();
+    let mut wait = Duration::from_millis(1);
+    loop {
+        match f() {
+            Err(e) if transient(&e) && t0.elapsed() < RETRY => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Failures put where a test asks for them (on its own thread): what a file system does at
+/// the wrong moment, and what another writer does between this one's read and its write.
+#[cfg(test)]
+mod fault {
+    use std::cell::RefCell;
+    use std::io::ErrorKind;
+
+    type Errors = RefCell<Vec<ErrorKind>>;
+
+    thread_local! {
+        /// What the next creations of the lock file fail with, the first first.
+        pub static LOCK: Errors = const { RefCell::new(Vec::new()) };
+        /// What the next replacements of the store file fail with, the first first.
+        pub static REPLACE: Errors = const { RefCell::new(Vec::new()) };
+        /// Run once by the next writer, when it holds the lock, has read the store and is
+        /// about to replace it.
+        pub static HELD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub fn next(of: &'static std::thread::LocalKey<Errors>) -> std::io::Result<()> {
+        let mut k = None;
+        of.with(|v| {
+            let mut v = v.borrow_mut();
+            if !v.is_empty() {
+                k = Some(v.remove(0));
+            }
+        });
+        k.map_or(Ok(()), |k| Err(k.into()))
+    }
+
+    pub fn held() {
+        let f = HELD.with(|h| h.borrow_mut().take());
+        if let Some(f) = f {
+            f();
+        }
+    }
+}
+
 /// How old a lock file must be to be taken for one a writer that died left behind (a writer
 /// holds it for the time of one read and one write of the store).
 const LOCK_STALE: Duration = Duration::from_secs(10);
+
+/// How many times a writer whose lock was taken away ([`StoreLock::mine`]) starts again.
+const LOCK_LOST: usize = 5;
 
 /// The lock the writers of a store take, one at a time across processes (the server, and
 /// `oxinfer keys --local`): the file `keys.lock` in the store's directory, which the writer
 /// creates (it must not exist: the creation is the test) before it reads the store and
 /// removes after it has replaced it. Without it a writer that read the store before another
 /// one's write would replace that write with its own, and lose a key or a revocation. Only
-/// file creation is needed of the system, so it is the same on every target. A lock file
-/// older than [`LOCK_STALE`] is one a writer that was killed left: it is removed and taken.
-struct StoreLock(Option<PathBuf>);
+/// file creation is needed of the system, so it is the same on every target.
+///
+/// Nobody writes the store without it: a lock that cannot be taken (the file cannot be made,
+/// or another writer holds it for three times [`LOCK_STALE`]) is an error, and the store is
+/// left as it is.
+///
+/// A lock file older than [`LOCK_STALE`] is one a writer that was killed left: it is removed
+/// and taken. Two writers may find it at once, and the second then removes the lock the first
+/// has just made; or the writer taken for dead was only stopped for that long. So the file
+/// holds a word of its writer's, and the writer looks for it again before it replaces the
+/// store ([`StoreLock::mine`]): when it is no longer there, the lock was taken away, nothing
+/// is replaced, and the writer starts again (the lock, the read, the write).
+struct StoreLock {
+    path: PathBuf,
+    /// What this writer wrote in the file.
+    word: String,
+}
 
 impl StoreLock {
-    fn take(dir: &Path) -> StoreLock {
+    fn take(dir: &Path) -> Result<StoreLock> {
+        use purecrypto::rng::{OsRng, RngCore};
         let path = dir.join("keys.lock");
+        let mut b = [0u8; 8];
+        OsRng.fill_bytes(&mut b);
+        let word = format!("{} {}", std::process::id(), hex(&b));
         let t0 = Instant::now();
+        // (Since when the file's creation is refused for a reason that passes.)
+        let mut refused: Option<Instant> = None;
         loop {
-            let mut o = std::fs::OpenOptions::new();
-            o.write(true).create_new(true);
-            #[cfg(any(unix, target_os = "fullrust"))]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                o.mode(0o600);
-            }
-            match o.open(&path) {
-                Ok(_) => return StoreLock(Some(path)),
+            match Self::create(&path, &word) {
+                Ok(()) => return Ok(StoreLock { path, word }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    refused = None;
                     let age = std::fs::metadata(&path)
                         .and_then(|m| m.modified())
                         .ok()
                         .and_then(|t| t.elapsed().ok());
                     if age.is_some_and(|a| a > LOCK_STALE) {
                         let _ = std::fs::remove_file(&path);
-                    } else if t0.elapsed() > LOCK_STALE * 3 {
-                        // (Never seen: a clock far off, a file that cannot be removed.)
-                        eprintln!("[WARNING: API keys: {} is held; writing without it]", path.display());
-                        return StoreLock(None);
-                    } else {
-                        std::thread::sleep(Duration::from_millis(2));
                     }
                 }
-                // (A directory that takes no file: the write that follows says so.)
-                Err(_) => return StoreLock(None),
+                Err(e) if transient(&e) && refused.get_or_insert_with(Instant::now).elapsed() < RETRY => {}
+                // (A directory that takes no file, for one: nothing is written without the lock.)
+                Err(e) => return Err(e).with_context(|| format!("the writers' lock {}", path.display())),
             }
+            if t0.elapsed() > LOCK_STALE * 3 {
+                // (A clock far off, a file that cannot be removed.)
+                bail!(
+                    "the writers' lock {} is held, and was for {} s: nothing was written (remove the file if no server and no `oxinfer keys` runs)",
+                    path.display(),
+                    t0.elapsed().as_secs()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// Makes the lock file, which must not exist, with this writer's word in it.
+    fn create(path: &Path, word: &str) -> std::io::Result<()> {
+        #[cfg(test)]
+        fault::next(&fault::LOCK)?;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(any(unix, target_os = "fullrust"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o.open(path)?;
+        if let Err(e) = std::io::Write::write_all(&mut f, word.as_bytes()) {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Whether the lock file is still the one this writer made.
+    fn mine(&self) -> bool {
+        retrying(|| std::fs::read_to_string(&self.path)).is_ok_and(|w| w == self.word)
     }
 }
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
-        if let Some(p) = &self.0 {
-            let _ = std::fs::remove_file(p);
+        // (Not another writer's, when this one's was taken away. A file that cannot be
+        // removed is taken for a dead writer's by the next one, after `LOCK_STALE`.)
+        if self.mine() {
+            let _ = retrying(|| std::fs::remove_file(&self.path));
         }
     }
+}
+
+/// Puts the store file written at `tmp` in the place of `path`, in one step. A refusal that
+/// passes (Windows: another process has the store open) is tried again.
+fn replace(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    retrying(|| {
+        #[cfg(test)]
+        fault::next(&fault::REPLACE)?;
+        std::fs::rename(tmp, path)
+    })
 }
 
 /// A new key: [`PREFIX`] and 32 random bytes of the operating system's generator, base64url.
@@ -488,16 +613,31 @@ impl Keys {
     /// Writes the store: under the writers' lock ([`StoreLock`]), the file as it is now is
     /// first merged into the set in memory ([`Keys::pull`]), so that what another process
     /// wrote since this one last read it (a key, a revocation) is in what replaces it. A file
-    /// that cannot be read as a store is left as it is, and that is the error.
+    /// that cannot be read as a store is left as it is, and that is the error; so is a lock
+    /// that cannot be taken, and a file that cannot be replaced: the store is then as it was,
+    /// what was to be written stays in memory, and the next write has it.
     fn save(&self, st: &mut State) -> Result<()> {
         let Some(dir) = &self.dir else {
             st.stale = None;
             return Ok(());
         };
+        for _ in 0..LOCK_LOST {
+            if self.save_once(dir, st)? {
+                return Ok(());
+            }
+        }
+        bail!(
+            "write {}: the writers' lock was taken away {LOCK_LOST} times; nothing was written",
+            store_file(dir).display()
+        )
+    }
+
+    /// One turn of [`Keys::save`]; false when the lock was taken away before the store was
+    /// replaced (nothing was written: what another writer wrote meanwhile is not read yet).
+    fn save_once(&self, dir: &Path, st: &mut State) -> Result<bool> {
         crate::snapshot::private_dir(dir)?;
-        let _writers = StoreLock::take(dir);
+        let writers = StoreLock::take(dir)?;
         self.pull(st)?;
-        st.stale = None;
         let v = json!({
             "version": 1,
             "keys": st.keys.values().map(Record::stored).collect::<Vec<_>>(),
@@ -508,27 +648,45 @@ impl Keys {
         static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!("keys.json.{}.{n}.tmp", std::process::id()));
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(any(unix, target_os = "fullrust"))]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
+        let write = || -> Result<()> {
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create(true).truncate(true);
+            #[cfg(any(unix, target_os = "fullrust"))]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(0o600);
+            }
+            let mut f = o.open(&tmp).with_context(|| format!("write {}", tmp.display()))?;
+            // (A temporary file left by a process that died has the mode it was made with, which
+            // `mode` above does not change.)
+            #[cfg(any(unix, target_os = "fullrust"))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::io::Write::write_all(&mut f, serde_json::to_string_pretty(&v)?.as_bytes())?;
+            f.sync_all().ok();
+            Ok(())
+        };
+        if let Err(e) = write() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        let mut f = o.open(&tmp).with_context(|| format!("write {}", tmp.display()))?;
-        // (A temporary file left by a process that died has the mode it was made with, which
-        // `mode` above does not change.)
-        #[cfg(any(unix, target_os = "fullrust"))]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        #[cfg(test)]
+        fault::held();
+        // The lock is looked at again at the last moment: taken away (see `StoreLock`),
+        // another writer may have replaced the store since it was read above.
+        if !writers.mine() {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(false);
         }
-        std::io::Write::write_all(&mut f, serde_json::to_string_pretty(&v)?.as_bytes())?;
-        f.sync_all().ok();
-        drop(f);
-        std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))?;
+        if let Err(e) = replace(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("write {}", path.display()));
+        }
+        st.stale = None;
         st.seen = stamp(&path);
-        Ok(())
+        Ok(true)
     }
 
     /// Writes the last uses noted since the last write, once they have waited long enough (or
@@ -539,6 +697,8 @@ impl Keys {
             && let Err(e) = self.save(&mut st)
         {
             eprintln!("[WARNING: API keys: {e:#}]");
+            // (Not written: they wait again, and are not dropped.)
+            st.stale = Some(Instant::now());
         }
     }
 
@@ -1226,6 +1386,154 @@ pub(crate) mod tests {
             .map(|e| e.file_name().into_string().unwrap())
             .collect();
         assert_eq!(left, ["keys.json"]);
+    }
+
+    /// The record named `name`, as the store file has it.
+    fn stored(dir: &Path, name: &str) -> Value {
+        let list = local_list(dir).unwrap();
+        let row = list["data"].as_array().unwrap().iter().find(|k| k["name"] == name).cloned();
+        row.unwrap_or_else(|| panic!("{name} is not in the store: {list}"))
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A server on a new store with the key `k`, and a use of it that waits to be written.
+    fn server_with_a_use(dir: &Path) -> (Keys, String) {
+        let server = Keys::open(Some(dir.to_path_buf())).unwrap();
+        let (k, _) = server.add(Some("k"), Role::User).unwrap();
+        assert_eq!(server.check(&k), Some(Role::User));
+        assert!(lock(&server.st).stale.is_some());
+        assert!(stored(dir, "k")["last_used"].is_null());
+        (server, k)
+    }
+
+    /// A writer that cannot make the lock file writes nothing. It used to go on without the
+    /// lock: another writer's revocation, written between its read of the store and its
+    /// write, was then replaced by the copy it had read. (Windows refuses the creation of a
+    /// file whose name is being deleted, which is what the lock file is between two writers.)
+    #[test]
+    fn a_writer_without_the_lock_writes_nothing() {
+        use std::io::ErrorKind;
+        let tmp = TempDir::new("nolock");
+        let dir = tmp.0.join("keys");
+        let (server, k) = server_with_a_use(&dir);
+        // The lock file cannot be made, and another writer revokes the key at the moment the
+        // server has read the store and not yet replaced it.
+        fault::LOCK.with(|v| v.borrow_mut().push(ErrorKind::PermissionDenied));
+        let other = dir.clone();
+        fault::HELD.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                local_revoke(&other, "k").unwrap();
+            }))
+        });
+        let before = std::fs::read_to_string(store_file(&dir)).unwrap();
+        let e = server.save(&mut lock(&server.st)).unwrap_err();
+        assert!(format!("{e:#}").contains("keys.lock"), "{e:#}");
+        // Nothing was read or written: the other writer's moment did not come.
+        assert!(fault::HELD.with(|h| h.borrow_mut().take()).is_some());
+        assert_eq!(std::fs::read_to_string(store_file(&dir)).unwrap(), before);
+        assert_eq!(files(&dir), ["keys.json"]);
+        // The use still waits. The other writer revokes; the server's next write keeps both.
+        assert!(lock(&server.st).stale.is_some());
+        local_revoke(&dir, "k").unwrap();
+        server.flush(true);
+        let row = stored(&dir, "k");
+        assert!(row["revoked"].as_u64().is_some() && row["last_used"].as_u64().is_some(), "{row}");
+        assert_eq!(server.check(&k), None);
+        // A refusal that passes is waited out, and the write is made.
+        let (kb, _) = server.add(Some("b"), Role::User).unwrap();
+        assert_eq!(server.check(&kb), Some(Role::User));
+        fault::LOCK.with(|v| v.borrow_mut().extend([ErrorKind::ResourceBusy; 3]));
+        server.save(&mut lock(&server.st)).unwrap();
+        assert!(fault::LOCK.with(|v| v.borrow().is_empty()));
+        assert!(stored(&dir, "b")["last_used"].as_u64().is_some());
+        assert_eq!(files(&dir), ["keys.json"]);
+    }
+
+    /// A writer whose lock is taken away while it holds it (it was taken for a dead writer's)
+    /// does not replace the store with what it read before: it starts again, and what the
+    /// other writer wrote meanwhile, a revocation, is in what it writes.
+    #[test]
+    fn a_lock_taken_away_is_seen_before_the_store_is_replaced() {
+        let tmp = TempDir::new("stolen");
+        let dir = tmp.0.join("keys");
+        let (server, k) = server_with_a_use(&dir);
+        // The server holds the lock and has read the store: another writer removes the lock,
+        // takes it, revokes the key and is done.
+        let other = dir.clone();
+        fault::HELD.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(other.join("keys.lock")).unwrap();
+                local_revoke(&other, "k").unwrap();
+            }))
+        });
+        server.flush(true);
+        assert!(fault::HELD.with(|h| h.borrow().is_none()));
+        let row = stored(&dir, "k");
+        assert!(row["revoked"].as_u64().is_some(), "the revocation is lost: {row}");
+        assert!(row["last_used"].as_u64().is_some(), "{row}");
+        assert_eq!(server.check(&k), None);
+        assert!(lock(&server.st).stale.is_none());
+        assert_eq!(files(&dir), ["keys.json"]);
+        // A lock that is another writer's when this one is done is left to it.
+        let (kb, _) = server.add(Some("b"), Role::User).unwrap();
+        assert_eq!(server.check(&kb), Some(Role::User));
+        let held = dir.join("keys.lock");
+        let theirs = held.clone();
+        fault::HELD.with(|h| *h.borrow_mut() = Some(Box::new(move || std::fs::write(&theirs, "another writer").unwrap())));
+        // (Each turn finds the lock held by "another writer", which this test then removes
+        // from another thread, as that writer would.)
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                std::fs::remove_file(&held).unwrap();
+            });
+            server.flush(true);
+        });
+        assert!(stored(&dir, "b")["last_used"].as_u64().is_some());
+        assert_eq!(files(&dir), ["keys.json"]);
+    }
+
+    /// A store file that cannot be replaced: a refusal that passes is tried again; one that
+    /// does not is the error, no temporary file is left, and what was to be written (a
+    /// revocation, a last use) is written by the next write.
+    #[test]
+    fn a_store_that_cannot_be_replaced() {
+        use std::io::ErrorKind;
+        let tmp = TempDir::new("replace");
+        let dir = tmp.0.join("keys");
+        let (server, k) = server_with_a_use(&dir);
+        fault::REPLACE.with(|v| v.borrow_mut().extend([ErrorKind::ResourceBusy; 3]));
+        server.flush(true);
+        assert!(fault::REPLACE.with(|v| v.borrow().is_empty()));
+        assert!(stored(&dir, "k")["last_used"].as_u64().is_some());
+        // Refused for good: the revocation holds on the server, and is said not to be stored.
+        fault::REPLACE.with(|v| v.borrow_mut().push(ErrorKind::PermissionDenied));
+        let e = server.revoke("k").unwrap_err();
+        assert!(e.status == 500 && e.message.contains("could not be written"), "{}", e.message);
+        assert_eq!(server.check(&k), None);
+        assert!(stored(&dir, "k")["revoked"].is_null());
+        assert_eq!(files(&dir), ["keys.json"]);
+        // The next write of the store, whatever it is for, has it.
+        let (kb, _) = server.add(Some("b"), Role::User).unwrap();
+        assert!(stored(&dir, "k")["revoked"].as_u64().is_some());
+        // A last use that could not be written waits for the next flush.
+        assert_eq!(server.check(&kb), Some(Role::User));
+        fault::REPLACE.with(|v| v.borrow_mut().push(ErrorKind::PermissionDenied));
+        server.flush(true);
+        assert!(stored(&dir, "b")["last_used"].is_null());
+        assert!(lock(&server.st).stale.is_some());
+        server.flush(true);
+        assert!(stored(&dir, "b")["last_used"].as_u64().is_some());
+        assert_eq!(files(&dir), ["keys.json"]);
     }
 
     /// One round of gossip from member `a` to member `b` and back (each with its name).

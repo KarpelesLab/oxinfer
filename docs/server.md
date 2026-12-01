@@ -666,8 +666,12 @@ server runs is reported and left alone, the keys in memory staying as they are. 
 (the server, `oxinfer keys` acting directly) first creates `keys.lock` beside the file, which
 fails while another writer has it, then reads the file and merges it into what it writes, and
 removes the lock: a write never undoes another's, and the server's write of a last use cannot
-lose a key or a revocation written at the same moment. A lock file more than ten seconds old
-is one a killed writer left, and is removed. Revoked keys stay in the file (see
+lose a key or a revocation written at the same moment. Nothing is written without the lock: a
+writer that cannot take it (the file cannot be created, or is held for half a minute), or
+cannot replace the store, says so and leaves the store as it was; the server keeps what it had
+to write and writes it with its next change. A lock file more than ten seconds old is one a
+killed writer left, and is removed; a writer whose lock was removed that way while it was only
+slow notices before it replaces the store, and starts again. Revoked keys stay in the file (see
 [API keys in a cluster](cluster.md#api-keys-in-a-cluster) for why); nothing removes them.
 
 ```json
