@@ -134,6 +134,9 @@ from source for a platform without an archive (Android, the BSDs, musl) reports 
 ./target/release/oxinfer --models --kind image --can inpainting
 ```
 
+The ids it prints are what `--model` and the server take as they stand ([Model ids](models.md#model-ids):
+`org/name`, `org/name:QUANT` for a file of a GGUF repository).
+
 `--models` checks the models of the [model table](models.md) against the machine and exits: the download
 against the free space of the cache directory (`on disk` when the repo is already there, `N GB
 short` when it does not fit), the memory each precision needs against the RAM and the GPU's

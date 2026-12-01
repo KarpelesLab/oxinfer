@@ -111,7 +111,9 @@ loaded yet (with a precision for chat checkpoints). A kind is told from the file
 does (`kind` option to override it).
 
 **Setting a model up** (*Set up…* in the catalog, a spec typed by hand, or *Load…* on a
-downloaded model) is one dialog in three steps:
+downloaded model) is one dialog in three steps. A spec is a [model id](models.md#model-ids):
+`org/name`, `org/name:QUANT` for a file of a GGUF repository (named without its quant, the
+dialog says which quants the repository has), one file of a repository, a path or a preset.
 
 1. *What it needs*: the files a download takes and their size, what the cache already has and
    the free space on its disk (`POST /api/web/plan`, which lists the repository and reads its

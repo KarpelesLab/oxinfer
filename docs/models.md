@@ -1,5 +1,8 @@
 # Supported models
 
+How a model is named (`org/name`, `org/name:QUANT` for a GGUF file, a file of a repository, a path,
+a preset) is in [Model ids](#model-ids), with the catalog ids that take a quant.
+
 | Model | Params (total) | bf16 size | Status |
 |---|---|---|---|
 | google/gemma-4-E2B-it | 5.1B | 10.2 GB | text, images, video, audio; matches reference (max logit diff 1e-4) |
@@ -64,7 +67,7 @@
 | openai/whisper-large-v3, -large-v3-turbo, distil-whisper/distil-large-v3 | 1.55B / 809M / 756M | 3.1 / 1.6 / 1.5 GB (fp16) | speech to text; match transformers token for token |
 | canopylabs/orpheus-3b-0.1-ft (ungated copy: unsloth/orpheus-3b-0.1-ft) + hubertsiuzdak/snac_24khz | 3.3B + 20M | 6.6 GB + 80 MB (fp32) | text to speech; greedy tokens and waveform match transformers + snac (see [Text to speech](orpheus.md#text-to-speech-orpheus)); also any Llama 3.x as a text model |
 | nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B | 34B (31.6B language model + 0.73B audio encoders), 4.3B active | 67.5 GB | speech to text and speech translation with a speech LM (`--transcribe`, `/v1/audio/transcriptions`); one segment per recording, no word timestamps (the CTC head is not read), no MTP; features, both encoders and the soft tokens match transformers on the real weights (soft tokens within 2e-4 on a 97.6 s recording with seven speakers); the same transcript as transformers on a 9.3 s clip in bf16, q8 and q4, 510/518 of its next tokens on the 97.6 s one given its time step floor (the others near ties); see [Nemotron 3.5 Transcribe](nemotron.md#speech-to-text-nemotron-35-transcribe) |
-| Orpheus GGUF (isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF, lex-au/Orpheus-3b-FT-Q8_0.gguf) | 3.3B | 2.4 / 4.0 GB | text to speech; whisper-small WER 0-1% like the safetensors model |
+| Orpheus GGUF (`isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M`, `lex-au/Orpheus-3b-FT-Q8_0.gguf:Q8_0`) | 3.3B | 2.4 / 4.0 GB | text to speech; whisper-small WER 0-1% like the safetensors model |
 | mistralai/Mistral-Large-4-1T-A52B; unsloth/Mistral-Large-4-1T-A52B-GGUF | 1T MoE, 52B active (+ 2B vision) | 1.06 TB (FP8) / 378 GB (GGUF UD-Q2_K_XL) | text and images; streamed from storage when larger than RAM (1.3-1.5 tok/s on a 128 GB M5 Max; DSpark speculative decoding); matches transformers (tiny random checkpoints with every feature, KL < 1e-9) and llama.cpp on the real GGUF (same next tokens, same greedy text); see [Mistral Large 4](mistral-large-4.md#mistral-large-4-1t-a52b) |
 | deepseek-ai/DeepSeek-V4-Flash as GGUF (unsloth/DeepSeek-V4-Flash-GGUF) | 284B MoE, 13B active | 97 GB (UD-Q2_K_XL) | text, tool calls; streamed from storage when larger than 60% of RAM (5-10 tok/s on a 128 GB M5 Max); matches DeepSeek's own inference code (tiny random checkpoints, max logit diff 8e-5, KL 3e-11) and llama.cpp on the real GGUF (same greedy text); DSpark speculative decoding (DeepSeek-V4-Flash-DSpark); see [DeepSeek V4](deepseek-v4.md#deepseek-v4-flash) |
 | thinkingmachines/Inkling-2-Mini (NVFP4 / MXFP8 experts); ggml-org/Inkling-2-Mini-GGUF, unsloth/Inkling-2-Mini-GGUF | 26.4B MoE, 3.4B active per layer application (the middle 12 layers run three times: 48 applications) + 0.3B vision | 19.5 GB; 27.8 GB (Q8_0), 11.7 GB (UD-IQ3_XXS) | text and images (the release's tower or the `inkling2v` mmproj), thinking, tool calls; KV caches in f32, f16 or q8 (`kv_cache`); matches transformers float32 on the real weights (max logit diff 1.4e-4, KL 3.4e-11, the same 16 greedy tokens; every layer application within 2e-6) once transformers' own NVFP4 loading is corrected (it casts `amax` to bfloat16); vision features within 5e-6; GGUF: llama.cpp's `inkling2_loop` and unsloth's own layout (Q8_0 KL 1e-2, UD-IQ3_XXS 0.16, same greedy tokens); CPU decoding only (10-23 tok/s), no MTP head or DSpark draft; see [Inkling-2 Mini](inkling.md#inkling-2-mini) |
@@ -105,3 +108,107 @@
 | Edge0/Audio8-TTS-Realistic-Air (`model.safetensors` and `codec.pth`) | 601M (+ the codec, 1.35 GB in fp32) | 2.6 GB (bf16 / fp32) | text to speech at 44.1 kHz, 23 languages, a voice cloned from a clip and its transcript, on the CPU; token ids, greedy frames (5 runs, 6 to 398 frames, logits within 4.3e-4) and the codes of reference clips identical to the checkpoint's own Python code, decoder waveform 119-120 dB SNR, whisper-small WER 2.5% (0.6% with a cloned voice) (see [Audio8 TTS](audio8-tts.md)); no GPU, no batching |
 | higurashi-ai/Haru-4B | 4.2B (Qwen3.5-4B text) + a 687M codec and a 363M audio head | 10.5 GB (bf16) | full-duplex speech to speech at 24 kHz (a frame of 133 ms in, one out), a character card and a voice from a clip, on the CPU: `--audio user.wav -o reply.wav`; with the reference's noise replayed, the text token of every frame identical to the PyTorch reference over 2 conversations of 120 frames and the audio 68-81 dB SNR against it; 202-211 ms per frame (real time: 133) (see [Haru-4B](haru.md)); no live audio, no server endpoint, no GPU |
 | hubertsiuzdak/snac_24khz, snac_32khz, snac_44khz | 20M / 55M / 55M | 80 / 220 / 220 MB | the SNAC codec alone, encode and decode (32 / 44 kHz with local attention); codes identical to the `snac` package |
+
+## Model ids
+
+What `--model` on the command line, `"model"` in an API request, the GUI's Models page and a
+cluster load take as the name of a model:
+
+| Form | Example | What it names |
+|---|---|---|
+| `org/name` | `Qwen/Qwen3.5-0.8B` | a repository on the hub. The files its loader reads are fetched into the cache (`~/.cache/oxinfer/hub/org--name`), not the whole repository. |
+| `org/name:QUANT` | `bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M` | one GGUF file of a repository of GGUF files (as llama.cpp's `-hf`), with its split parts and, for a chat model, the repository's vision projector (`mmproj*.gguf`) when it has one. |
+| `org/name/path/file` | `SulphurAI/Sulphur-3/s3.safetensors` | one file of a repository: a single-file checkpoint. LoRA files are named this way too (`org/name/file.safetensors:STRENGTH`). |
+| a path | `~/models/Qwen3.5-9B`, `model.gguf` | a folder or a GGUF file on this machine; nothing is fetched. A request cannot name a path: list it with `--model` or load it in the GUI. |
+| a preset | `kromoss-dmd2` | a catalog model with LoRAs and settings (`oxinfer --presets`). |
+| `ID=SOURCE` | `--model qwen=Qwen/Qwen3.5-9B,quant=q8` | on the server: `SOURCE` is any of the above, `ID` is the name clients use ([server](server.md)). |
+
+A repository of GGUF files has no default quant: it must be named with one. `QUANT` matches the
+file whose name ends in `QUANT.gguf`, whatever the case, after a `-`, `.`, `_` or `/`
+(`:Q4_K_M` takes `Llama-3.2-1B-Instruct-Q4_K_M.gguf`, `:UD-Q4_K_XL` takes the parts under
+`UD-Q4_K_XL/`). When a repository keeps the same file again in a folder, the one at the top
+level is taken.
+
+Asking for such a repository without a quant fails, and the answer names the quants it has and
+one to try (a 4-bit one when there is one):
+
+```
+city96/FLUX.1-schnell-gguf holds GGUF files; pick one as city96/FLUX.1-schnell-gguf:QUANT, for example
+city96/FLUX.1-schnell-gguf:Q4_0 (its quants: F16, Q2_K, Q3_K_S, Q4_0, Q4_1, Q4_K_S, Q5_0, Q5_1, Q5_K_S, Q6_K, Q8_0)
+```
+
+| Where the bare id is given | Answer |
+|---|---|
+| `oxinfer --model org/name` | the message above, and the command fails |
+| a request (`"model": "org/name"`) for a model the server does not list | 404, `code: "model_not_found"`, `param: "model"`, with the message |
+| a request for a model listed under the bare id (`--model org/name`, or loaded in the GUI) | 400, `code: "model_quant_required"`, `param: "model"`, with the message |
+| the GUI's set-up dialog (`POST /api/web/plan`) | 400 with the message, shown in the dialog |
+| a load by hand (`POST /api/web/models/load`, `POST /v1/cluster/models/load`) | accepted (the load runs in the background); the model's state becomes `error` with the message |
+
+The bare id is never taken to mean one of the quants: the id names the cache entry, the loaded
+model and, in a cluster, where it is placed, so it has to mean the same file everywhere.
+
+To see the quants: the message above; `oxinfer models list` for the files already downloaded
+(one `org/name:QUANT` per file); `oxinfer --models` and the GUI's Models page for the ones the
+catalog lists, which are written as they are requested.
+
+### Catalog ids with a quant
+
+Every catalog id is what a request takes as it stands. The ones that name a GGUF file, with
+what each fetches (the vision projector comes along with chat models; the `mmproj` option set to `none` leaves it):
+
+| Id to request | What it fetches |
+|---|---|
+| `bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M` | `Llama-3.2-1B-Instruct-Q4_K_M.gguf`, 0.8 GB |
+| `bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0` | `Llama-3.2-1B-Instruct-Q8_0.gguf`, 1.3 GB |
+| `prism-ml/Ternary-Bonsai-2-2B-gguf:PTQ1_0` | `Ternary-Bonsai-2-2B-PTQ1_0.gguf`, 0.4 GB; with `Ternary-Bonsai-2-2B-mmproj-BF16.gguf` (0.67 GB) |
+| `ibm-granite/granite-4.2-3b-GGUF:Q4_K_M` | `granite-4.2-3b-Q4_K_M.gguf`, 2.2 GB |
+| `webAI-Official/TwIL-8B:Q4_K_M-balanced` | `TwIL-8B-Q4_K_M-balanced.gguf`, 5.3 GB |
+| `ggml-org/gemma-4-26B-A4B-it-GGUF:Q4_0` | `gemma-4-26B-A4B-it-Q4_0.gguf`, 14.6 GB; with `mmproj-gemma-4-26B-A4B-it-BF16.gguf` (1.20 GB) |
+| `prism-ml/Ternary-Bonsai-2-27B-gguf:PTQ1_0` | `Ternary-Bonsai-2-27B-PTQ1_0.gguf`, 5.9 GB; with `Ternary-Bonsai-2-27B-mmproj-BF16.gguf` (0.93 GB) |
+| `prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0-mtp` | `Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf`, 7.5 GB; with `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` (0.93 GB) |
+| `prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PTQ1_0-mtp` | `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf`, 6.2 GB; with `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` (0.93 GB) |
+| `ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ2_XS-mtp` | `Qwen3.8-27B-GSQ-RCO-IQ2_XS-mtp.gguf`, 8.8 GB; with `mmproj-Qwen3.8-27B-BF16.gguf` (0.93 GB) |
+| `ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF:Q4_0` | `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf`, 18.9 GB |
+| `mradermacher/Zawen-v0.1-35B-A3B-GGUF:Q4_K_M` | `Zawen-v0.1-35B-A3B.Q4_K_M.gguf`, 21.2 GB |
+| `unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL` | `UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf` and 3 more parts, 111.3 GB; with `mmproj-BF16.gguf` (0.91 GB) |
+| `SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF:IQ2_XS` | `IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ2_XS-00001-of-00002.gguf` and 1 more part, 68.5 GB; with `mmproj-Qwen3.8-Flash-Next-BF16.gguf` (0.91 GB) |
+| `unsloth/MiniMax-M3.1-Flash-GGUF:UD-Q2_K_XL` | `UD-Q2_K_XL/MiniMax-M3.1-Flash-UD-Q2_K_XL-00001-of-00004.gguf` and 3 more parts, 143.9 GB; with `mmproj-BF16.gguf` (1.74 GB) |
+| `unsloth/MiniMax-M2.7-GGUF:UD-Q4_K_XL` | `UD-Q4_K_XL/MiniMax-M2.7-UD-Q4_K_XL-00001-of-00004.gguf` and 3 more parts, 140.8 GB |
+| `unsloth/DeepSeek-V4-Flash-GGUF:UD-Q2_K_XL` | `UD-Q2_K_XL/DeepSeek-V4-Flash-UD-Q2_K_XL-00001-of-00003.gguf` and 2 more parts, 96.8 GB |
+| `unsloth/GLM-5.3-Flash-GGUF:UD-Q2_K_XL` | `UD-Q2_K_XL/GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00004.gguf` and 3 more parts, 108.7 GB; with `mmproj-BF16.gguf` (1.16 GB) |
+| `ggml-org/GLM-5.3-Flash-GGUF:Q4_K` | `GLM-5.3-Flash-Q4_K-00001-of-00002.gguf` and 1 more part, 181.4 GB; with `mmproj-GLM-5.3-Flash-Q8_0.gguf` (0.65 GB) |
+| `Scantist/GLM-5.3-SLIM-GGUF:UD-IQ2_M-E192` | `GLM-5.3-UD-IQ2_M-E192-00001-of-00006.gguf` and 5 more parts, 179.9 GB |
+| `unsloth/GLM-5.3-GGUF:UD-IQ1_S` | `UD-IQ1_S/GLM-5.3-UD-IQ1_S-00001-of-00006.gguf` and 5 more parts, 216.7 GB |
+| `ggml-org/Inkling-2-Mini-GGUF:Q8_0` | `Inkling-2-Mini-Q8_0.gguf`, 27.8 GB; with `mmproj-Inkling-2-Mini-BF16.gguf` (0.64 GB) |
+| `unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS` | `Inkling-2-Mini-UD-IQ3_XXS.gguf`, 11.7 GB; with `mmproj-BF16.gguf` (0.64 GB) |
+| `unsloth/Inkling-2-Mini-GGUF:UD-IQ2_XXS` | `Inkling-2-Mini-UD-IQ2_XXS.gguf`, 8.5 GB; with `mmproj-BF16.gguf` (0.64 GB) |
+| `AtomicChat/Inkling-2-Mini-Uncensored-GGUF:AD-Q4_K` | `Inkling-2-Mini-Uncensored-AD-Q4_K.gguf`, 16.5 GB; with `mmproj-Inkling-2-Mini-Uncensored-BF16.gguf` (0.64 GB) |
+| `AtomicChat/Inkling-2-Mini-GGUF:AD-IQ2_M` | `Inkling-2-Mini-AD-IQ2_M.gguf`, 8.7 GB; with `mmproj-Inkling-2-Mini-BF16.gguf` (0.64 GB) |
+| `unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S` | `UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf` and 4 more parts, 233.0 GB; with `mmproj-BF16.gguf` (0.97 GB) |
+| `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF:IQ1_M` | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00001-of-00006.gguf` and 5 more parts, 231.3 GB; with `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` (0.97 GB) |
+| `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF:IQ2_XXS` | `IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf` and 5 more parts, 182.7 GB; with `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` (0.97 GB) |
+| `AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF:IQ1_M` | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00001-of-00004.gguf` and 3 more parts, 120.7 GB |
+| `unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-Q2_K_XL` | `UD-Q2_K_XL/Mistral-Large-4-1T-A52B-UD-Q2_K_XL-00001-of-00009.gguf` and 8 more parts, 378.3 GB; with `mmproj-BF16.gguf` (3.44 GB) |
+| `midagedev/Kimi-K3.1-Pro-GGUF:IQ1_S` | `Kimi-K3.1-Pro-IQ1_S-00001-of-00031.gguf` and 30 more parts, 580.3 GB |
+| `KarLexAI/Kimi-K3.1-Pro-GGUF:KLX-IQ1_S` | `KLX-IQ1_S/Kimi-K3.1-Pro-KLX-IQ1_S-00001-of-00014.gguf` and 13 more parts, 592.7 GB; with `mmproj-BF16.gguf` (0.90 GB) |
+| `DevQuasar/moonshotai.Kimi-K3.1-Pro-GGUF:MXFP4_MOE` | `MXFP4_MOE/moonshotai.Kimi-K3.1-Pro-MXFP4_MOE-00001-of-00033.gguf` and 32 more parts, 1508.9 GB; with `mmproj-moonshotai.Kimi-K3.1-Pro-BF16.gguf` (0.90 GB) |
+| `isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M` | `orpheus-3b-0.1-ft-q4_k_m.gguf`, 2.4 GB |
+| `lex-au/Orpheus-3b-FT-Q8_0.gguf:Q8_0` | `Orpheus-3b-FT-Q8_0.gguf`, 4.0 GB |
+| `city96/FLUX.1-schnell-gguf:Q4_0` | `flux1-schnell-Q4_0.gguf`, 6.8 GB |
+| `city96/FLUX.1-dev-gguf:Q4_0` | `flux1-dev-Q4_0.gguf`, 6.8 GB |
+| `QuantStack/FLUX.1-Kontext-dev-GGUF:Q4_0` | `flux1-kontext-dev-Q4_0.gguf`, 6.8 GB |
+| `molbal/Kromoss-GGUF:Q4_K_M` | `kromoss-Q4_K_M.gguf`, 3.6 GB |
+| `molbal/Kromoss-GGUF:Q8_CR` | `kromoss-Q8_CR.gguf`, 5.4 GB |
+| `molbal/Kromoss-GGUF:Q4_CR_L` | `kromoss-Q4_CR_L.gguf`, 3.8 GB |
+| `wiz0floyd/Nemotron-Labs-Image-30B-A3B-GGUF:Q4_0` | `Nemotron-Labs-Image-30B-A3B-Q4_0.gguf`, 18.9 GB |
+
+`Zyphra/ZONOS3-Mini` takes no quant although its repository holds GGUF files: they are the
+parts of one model (backbone, decoder, speaker encoder), fetched together with the default
+voices. The FLUX and Kromoss GGUF files are transformers only; the text encoders and the VAE
+come from another repository at load ([FLUX](flux.md): `--base`; [MOSS-Image](moss-image.md)),
+as SNAC does for the Orpheus files and `apple/DepthPro2-focal` for Depth Pro 2.
+
+The ids of this table and every other catalog id were resolved against the repositories'
+listings on 2026-12-01 with the [catalog audit](verification.md#the-catalog-against-the-hub);
+the answers to a bare id were taken from a running server.

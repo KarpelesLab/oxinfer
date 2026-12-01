@@ -1108,13 +1108,15 @@ error event on a stream) instead of a connection that closes.
 ### Models on request
 
 A request may name a model that is not listed: a repo id (`org/name`, or `org/name:QUANT` for a
-GGUF repo) or a preset of the catalog. It joins the list (`/v1/models`), its files are fetched
+GGUF repo; see [Model ids](models.md#model-ids) for the forms and for what a GGUF repository
+named without its quant is answered) or a preset of the catalog. It joins the list (`/v1/models`), its files are fetched
 when the cache does not have them all, and it is loaded and run, all within that request (a
 streamed chat request reports the download and the load as progress events). Before fetching,
 the server checks that the missing files fit on the cache's disk, keeping 1% of it (at least
 1 GB) free, and that the model fits in `--memory-gb`; otherwise the request fails with a 507
 (`insufficient_storage` or `insufficient_memory`) and nothing is fetched. A name the hub does not
-have is a 404 (`model_not_found`). Local paths are never taken this way (give them with
+have is a 404 (`model_not_found`); when no hub answers and the model is not in the cache, a 503
+(`hub_unreachable`). Local paths are never taken this way (give them with
 `--model`). [LongCat-Video-Avatar](longcat-avatar.md) is refused by name (its repository id and
 its presets): no route serves it.
 
