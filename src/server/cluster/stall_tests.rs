@@ -57,16 +57,29 @@ fn suspect_of(n: &Node, other: &Node) -> Value {
     n.sees(&other.id()).map_or(Value::Null, |m| m["suspect"].clone())
 }
 
-/// What a failed assertion says of `n`'s view: its members, and its peers with their state.
-fn seen_by(n: &Node, other: &Node) -> String {
-    let peers: Vec<String> = n
-        .api
-        .peers
-        .peers()
-        .iter()
-        .map(|p| format!("{} gone={} suspect={}", p.label(), p.is_gone(), p.suspect_json()))
-        .collect();
-    format!("other={} members={} peers={peers:?}", other.id(), n.cluster()["cluster"]["members"])
+/// What a failed assertion says: on each node, its peers with what they were sent and
+/// whether they are avoided (the node that sent the request on is the one that avoids).
+fn seen_by(nodes: &[&Node], other: &Node) -> String {
+    let mut out = format!("other={}", other.id());
+    for n in nodes {
+        let peers: Vec<String> = n
+            .api
+            .peers
+            .peers()
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} sent={:?} gone={} suspect={}",
+                    p.addr,
+                    p.counters(),
+                    p.is_gone(),
+                    p.suspect_json()
+                )
+            })
+            .collect();
+        out += &format!("; node {} loaded={} peers={peers:?}", n.id(), loaded(n, "m"));
+    }
+    out
 }
 
 fn forwarded_to(n: &Node, other: &Node) -> u64 {
@@ -127,7 +140,7 @@ fn a_member_that_makes_no_progress_is_passed_over() {
     assert!(
         s["why"].as_str().is_some_and(|w| w.contains("no first token")),
         "{s}: {}",
-        seen_by(&a, &b)
+        seen_by(&[&a, &b, &c], &b)
     );
     assert!(s["secs_left"].as_f64().is_some_and(|l| l > 0.0 && l <= 15.0), "{s}");
     wait_for("b's request ended", || b.api.requests().is_empty());
@@ -182,7 +195,7 @@ fn a_request_that_is_never_listed_is_passed_over() {
     assert!(
         s["why"].as_str().is_some_and(|w| w.contains("never listed")),
         "{s}: {}",
-        seen_by(&a, &b)
+        seen_by(&[&a, &b, &c], &b)
     );
     // b answered its polls all along: it is up, and was never taken for down.
     assert!(up(&a, &b));
