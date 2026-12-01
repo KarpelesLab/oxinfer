@@ -32,7 +32,7 @@ const MIN_PROGRESS: usize = 256;
 /// The longest a TLS client may take to send its whole first message, and the most it may be.
 const HELLO_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_HELLO: usize = 16 << 10;
-/// How often an idle listener looks whether the server is stopping.
+/// How often an idle listener looks whether the server is stopping (see [`await_connection`]).
 const ACCEPT_POLL: Duration = Duration::from_millis(25);
 /// While a body streams: how long the producer is waited for before the socket is looked at,
 /// and how long that look may take.
@@ -277,10 +277,12 @@ fn accept(listener: TcpListener, tx: SyncSender<TcpStream>, waiting: Arc<AtomicU
     let mut backoff = ACCEPT_BACKOFF.0;
     // A descriptor kept in reserve for the day none is left ([`shed`]).
     let mut spare = listener.try_clone().ok();
+    let mut last_accept = None::<Instant>;
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
                 backoff = ACCEPT_BACKOFF.0;
+                last_accept = Some(Instant::now());
                 // (Winsock hands the listener's non-blocking flag to the accepted socket.)
                 let _ = stream.set_nonblocking(false);
                 // (Counted before it is queued: the workers see it wait from now.)
@@ -290,7 +292,7 @@ fn accept(listener: TcpListener, tx: SyncSender<TcpStream>, waiting: Arc<AtomicU
                     break;
                 }
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(ACCEPT_POLL),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => await_connection(&listener, &mut last_accept),
             Err(e) => {
                 // (Out of descriptors, for one: the listener stays readable. Not a line per try.)
                 if last_error.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
@@ -306,6 +308,35 @@ fn accept(listener: TcpListener, tx: SyncSender<TcpStream>, waiting: Arc<AtomicU
             }
         }
     }
+}
+
+/// Nothing to accept: waits for a connection, for [`ACCEPT_POLL`] at most (the listener then
+/// looks whether the server is stopping). The wait ends as soon as a connection comes: a
+/// plain sleep of that length kept every new connection waiting 12 ms on average before it
+/// was accepted, as long as a short reply's first token takes.
+#[cfg(unix)]
+fn await_connection(listener: &TcpListener, _last: &mut Option<Instant>) {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one `pollfd`, of a descriptor this thread owns for the call.
+    let n = unsafe { libc::poll(&mut fd, 1, ACCEPT_POLL.as_millis() as libc::c_int) };
+    // (An error other than a signal: not a busy loop.)
+    if n < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+        std::thread::sleep(ACCEPT_POLL);
+    }
+}
+
+/// Without `poll(2)`: looked at every millisecond for [`ACCEPT_BUSY`] after a connection came
+/// (a server in use takes the next one at once), every [`ACCEPT_POLL`] once it is idle.
+#[cfg(not(unix))]
+fn await_connection(_listener: &TcpListener, last: &mut Option<Instant>) {
+    const ACCEPT_BUSY: Duration = Duration::from_secs(10);
+    let busy = last.is_some_and(|t| t.elapsed() < ACCEPT_BUSY);
+    std::thread::sleep(if busy { Duration::from_millis(1) } else { ACCEPT_POLL });
 }
 
 /// No descriptor is left: the clients that wait are told so, by closing their connections,
@@ -507,6 +538,8 @@ fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: 
     let mut buf = vec![0u8; 16 << 10];
     let mut pending = initial;
     let mut probing = false;
+    // When a streaming response's socket was last looked at.
+    let mut probed = Instant::now();
     let mut window_deadline = Instant::now() + window;
     let mut window_bytes = 0usize;
     // Nothing is under way: no request was begun, or the last one was answered (its response
@@ -532,23 +565,32 @@ fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: 
             pending = &[];
             r
         } else if session.is_streaming() {
-            // The producer's next bytes (it wakes this at once), then a quick look at the socket.
+            // The producer's next bytes (it wakes this at once) go out first: the look at the
+            // socket that follows waits for up to `STREAM_READ_PROBE`, which every piece of a
+            // reply (a token) would otherwise spend queued here. While pieces keep coming the
+            // socket is looked at once per `STREAM_INPUT_POLL`, as when none comes.
             wake.wait(STREAM_INPUT_POLL);
-            if !probing {
-                let _ = stream.set_read_timeout(Some(STREAM_READ_PROBE));
-                probing = true;
-            }
+            let sent = send_queued(session, stream)?;
             window_deadline = Instant::now() + window;
             window_bytes = 0;
-            match stream.read(&mut buf) {
-                // The client is gone: the stream is dropped, and its producer sees it.
-                Ok(0) => break,
-                Ok(n) => {
-                    window_bytes = n;
-                    feed(session, &buf[..n], &mut window_deadline, &mut between, &mut asked)
+            if sent && probed.elapsed() < STREAM_INPUT_POLL {
+                Ok(())
+            } else {
+                if !probing {
+                    let _ = stream.set_read_timeout(Some(STREAM_READ_PROBE));
+                    probing = true;
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => Ok(()),
-                Err(e) => return Err(e),
+                probed = Instant::now();
+                match stream.read(&mut buf) {
+                    // The client is gone: the stream is dropped, and its producer sees it.
+                    Ok(0) => break,
+                    Ok(n) => {
+                        window_bytes = n;
+                        feed(session, &buf[..n], &mut window_deadline, &mut between, &mut asked)
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => Ok(()),
+                    Err(e) => return Err(e),
+                }
             }
         } else {
             if probing {
@@ -569,20 +611,8 @@ fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: 
         } else if Instant::now() >= window_deadline {
             break;
         }
-        // What is queued goes out before an error ends the connection (a TLS alert, for one),
-        // and until the engine has no more (a body is handed over in pieces).
-        loop {
-            match session.to_send() {
-                Ok(out) if !out.is_empty() => {
-                    stream.write_all(&out)?;
-                    stream.flush()?;
-                    if !session.has_output() {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
+        // What is queued goes out before an error ends the connection (a TLS alert, for one).
+        send_queued(session, stream)?;
         received.map_err(|e| std::io::Error::other(e.to_string()))?;
         if session.wants_close() {
             break;
@@ -594,6 +624,26 @@ fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: 
         }
     }
     Ok(())
+}
+
+/// Writes what the session has queued, until the engine has no more (a body is handed over in
+/// pieces). Whether anything went out.
+fn send_queued(session: &mut Session, stream: &mut TcpStream) -> std::io::Result<bool> {
+    let mut sent = false;
+    loop {
+        match session.to_send() {
+            Ok(out) if !out.is_empty() => {
+                stream.write_all(&out)?;
+                stream.flush()?;
+                sent = true;
+                if !session.has_output() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(sent)
 }
 
 fn status(code: u16) -> StatusCode {
