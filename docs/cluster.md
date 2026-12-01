@@ -34,9 +34,12 @@ That is all: the membership is kept on disk, so later starts need neither `--clu
 `--join` (`--no-cluster` to stay out). A server that is already running joins with
 `oxinfer cluster join HOST:PORT` (the secret on standard input, in `--secret-file`, or in
 `$OXINFER_CLUSTER_SECRET`) or from the web GUI's Cluster page; both need the server's management
-API to be writable (a loopback listener, or an API key). `oxinfer cluster status` prints the
+API to be writable: an API key, or a request from the server's own machine, which needs none
+(the command run there, the GUI opened at `http://localhost`: [Who may ask](#who-may-ask)).
+`oxinfer cluster status` prints the
 members, `oxinfer cluster leave` leaves, `oxinfer cluster forget ID` drops a member that is gone
-for good. `serve` takes the same options as `web`.
+for good. `serve` takes the same options as `web`. Every `oxinfer cluster` command ends with
+status 1 when the server answers an error or does not answer, with the error on standard error.
 
 **One more address.** A member that the others do not lead to (it is on another network, and
 none of the addresses the members pass on reaches it) is given by hand to a server that is in
@@ -78,6 +81,20 @@ own. A server that takes no part opens nothing, reads no state and behaves as be
 address given to `--join` may be either port: the HTTP listener answers `GET /v1/cluster/hello`
 without a key with the cluster port's number and nothing else (what a port scan would find). An
 HTTPS listener is not asked: give the cluster port then.
+
+**When the port is taken.** The port in use is written to the state file (`port`), and the next
+start takes it again. When it is in use at that moment (the server this one replaces has not
+ended yet), the start waits for it, up to 5 s, before it does anything else; a port given with
+`--cluster-listen` is waited for as long, and is then an error. Past the wait the server listens
+on the next free port and says so once:
+
+```text
+[WARNING: cluster: port 18501, the cluster port used before, is still taken after 5.0 s (Address already in use (os error 98)): listening on port 18502 instead, from now on; the members are told as this node connects to them]
+```
+
+That port is from then on the one in the state file: the start after it takes it, not the first
+one, even when the first is free again. The other members are told by the member itself, which
+is the only one that knows: [below](#a-member-that-comes-back-on-another-port).
 
 ### Security
 
@@ -207,7 +224,8 @@ A Mac that sleeps when idle stops answering and is shown down until it wakes: `o
 and `web` keep it awake while they run ([`--allow-sleep`](web.md) turns that off).
 
 A member that stops answering is shown **down** and tried again; back, it is used again. A
-member that restarts comes back by itself, as the same node, on the same cluster port. A
+member that restarts comes back by itself, as the same node, on the same cluster port (or on
+another when that one is taken: below). A
 member that **leaves** tells the others and is forgotten by them. A member that is down for
 good stays listed until `oxinfer cluster forget ID` (or the GUI's Forget).
 
@@ -217,8 +235,98 @@ anything for two minutes, is dropped: a process that was a member for a run (`sp
 --cluster`, below), not a machine to keep trying. And an address
 remembered from before the last start is dropped when nobody answers there for two minutes:
 the member, if it is one still, knows this node's address and comes back by itself. The
-address given to join at is tried for as long as it takes. Only members that answered at least
-once are written to the state file.
+address given to join at is tried for as long as it takes.
+
+**A farewell is not passed round.** A member that leaves says so to each member it reaches,
+and each of them remembers it for 90 s, so that another member's list does not bring it back.
+They also tell the others (`left` of the gossip), for the members the one that left could not
+reach. Until 0.0.28 a member that heard `left` from another dropped the member named when it
+was not answering its polls, remembered that for 90 s more from then, and told it on in turn:
+among three or more members a farewell went round for as long as the member it named was not
+up everywhere, which is the state of a member that is coming back. A member that came back
+within those 90 s (it left and joined again, or it was told to forget one cluster and join
+the same) was dropped again by each member that heard the others, and joined the map again
+at its next connection: `[cluster: member … left the map]` and `joined the map` by turns in
+the log, and for a member reached over reverse links, which take several exchanges to set up,
+possibly no link at all in between. Now a farewell is told on only by the members that got
+it from the member itself, a member that hears it from another takes it without telling it
+on or renewing one it holds, and a member that connects to this one is not dropped on
+another's word (it has come back). Read from the code and from one log of a cluster of five
+(two members left and joined the map six times in a few minutes); the test of it
+(`a_farewell_is_not_passed_round`: a member that cannot be dialed leaves and joins again
+three times beside three others, is up for all within 20 s each time and is not dropped
+again) also passes without the change with the tests' short intervals, so it holds the
+behaviour and does not show the fault.
+
+**The state file.** Members that answered at least once are written to it, with their
+addresses. At a start the members it holds are looked for at those addresses, and stay in the
+file while they are: a server that ends before it met them again (a start that failed a moment
+later, a second restart within seconds) still has them at its next start. Until 0.0.28 the file
+was written without them the moment the server started, and held them again only once they had
+answered: a start that ended in between left a member that knew nobody. A member of before the
+last start that is still looked for is listed by `oxinfer cluster status` (`looking for member
+ID of before the last start at ADDR`, `cluster.seeds[].id`), and `oxinfer cluster forget ID`
+stops that.
+
+#### A member that comes back on another port
+
+A member whose cluster port was taken when it started listens on another
+([The cluster port](#a-cluster)). Nobody else knows: the others hold its addresses with the old
+port, where nothing of it answers, and show it down. So it is the member that finds them:
+
+- it connects to the members of its state file, as at every start. A member it reaches learns
+  the new port from that connection (the port is in its first message) and from the list of
+  addresses the member sends with its polls, tries them, and uses the one that answers: the
+  member is up again without anything being typed;
+- because the others cannot come back by themselves this time, the member does not give up
+  the addresses it remembers after two minutes: it keeps trying them (every 30 s) until each
+  member of before has answered, across further restarts too (`moved` in the state file), or
+  is forgotten by hand;
+- a member that hears another say a new cluster port (in a connection it opens, or in its
+  state) drops the addresses it held of it on the old port once they do not answer, and does
+  not take them back from a member that has not heard yet. The log says `[cluster: member
+  1a2b3c4d listens on port 18502 now, not 18501: its addresses on the old port are dropped]`.
+  An address the member lists itself is kept whatever its port (`--cluster-advertise
+  HOST:PORT`), and so is one on any other port (a port forward given by hand). The ports a
+  member left are kept in memory only: a member that restarts takes such an address again from
+  its own state file, and gives it up after two minutes as said above;
+- at most 16 addresses are kept for a member. When they are all taken, an address that does
+  not answer and that the member does not list makes room for one the member lists, was
+  reached at or connected from, so where it is now is never left out for where it was.
+
+What made a member unfindable for good until 0.0.28 was the state file above: a start that
+took a new port, wrote it, and ended before it had met anyone (its HTTP port was still held by
+the server it replaced, say, so the start failed after the cluster port was open) left a file
+with the new port and no member. The start after it listened on a port nobody knew and looked
+for nobody. On such a cluster, one address is enough to mend it: `oxinfer cluster connect
+HOST:PORT` on any member, with the member's new cluster port (its `GET /v1/cluster/hello` says
+it), or on the member itself with any other member's address. On that cluster of five, the
+member was up for the others and its key was theirs within seconds of one `oxinfer cluster
+connect` run on it.
+
+**Beside members of 0.0.27 and 0.0.28.** Those cannot be changed from outside, so:
+
+- a member of an older release whose port changed, and that still knows the others, is used
+  again by an updated member as by an old one (at the address its connections come from, or
+  over its reverse links); the updated member also drops its addresses on the old port;
+- a member of an older release that came back knowing nobody stays unfound until it is
+  updated or given an address by hand: the fault is in what it wrote to its own state file,
+  and no other member knows where it listens. One `oxinfer cluster connect` mends it, on that
+  member or on any other (on an updated member, from its own machine, without a key);
+- a member of an older release still gives up the addresses it remembers after two minutes
+  when its own port has changed: members that were away for longer are met when they connect
+  to it, which they cannot do before they know its port;
+- members of an older release still pass a farewell round among themselves. An updated member
+  neither passes on what it only heard nor drops a member that connects to it, so it keeps
+  its link; two or more older members can go on dropping the member among themselves;
+- a member of 0.0.27 or earlier is listed without a name or a version while there is no link
+  to it, as it sends nothing of itself with its polls;
+- an older member keeps the addresses on a port another member left, and passes them on. An
+  updated member does not take them back for as long as it runs; after a restart it does,
+  from an older member that still lists them (they are then shown as unreachable, and tried).
+
+Read from the code, except the first point, which is in the tests with members that behave
+as 0.0.27 in what they send: no cluster of mixed releases was run.
 
 ### How often the members talk
 
@@ -327,7 +435,11 @@ A member that connects to this one while there is no link to it is shown **unrea
 with the reason, not down: its own connections show that it is alive. That is the state of a
 member behind a NAT for the first seconds, and for good when it is too old to open reverse
 links (below). Its memory and models are not in the totals, it gets no request, and it is not
-dropped as a node that was never reached for as long as it keeps connecting.
+dropped as a node that was never reached for as long as it keeps connecting. What it says of
+itself in its polls of this member (its name, version, addresses and models: `node` of the
+poll) is taken in and shown all the same; until 0.0.28 that was dropped while there was no
+link, and such a member was listed without a name or a version. A member of 0.0.27 or earlier
+sends nothing of itself with its polls, so it stays without them until it is reached.
 
 When neither of two members can dial the other, they do not meet: one of them has to be
 reachable from the other.
@@ -353,9 +465,9 @@ for static peers below. Members ignore fields they do not know.
 | `cache` | `free`, `total`: the disk of the cache (null where the system does not say) |
 | `downloads[]` | the downloads that run or ended in the last ten minutes, as `GET /api/web/downloads/{id}` without `files` and `path` |
 | `tails[]` | last layers held for a front: `front`, `model`, `from`, `bytes`, `connections` |
-| `cluster.enabled`, `.listen`, `.id`, `.protocol`, `.dir`, `.seeds[]` | this member's part; `seeds`: addresses it was given whose member it has not met yet |
+| `cluster.enabled`, `.listen`, `.id`, `.protocol`, `.dir`, `.seeds[]` | this member's part; `seeds`: addresses it was given whose member it has not met yet (`addr`, `ok`, `error`, and `id` for a member of the state file not met since the start) |
 | `cluster.members[]` | this member first (`self`), then the others: `id`, `name`, `state` (`up`, `down`, `unreachable`: it connects to this member, which has no link to it; `draining`, `upgrading`, `incompatible`), `error`, `version`, `protocol`, `seen_secs` (since its state was last heard), `poll_ms` (the interval it is polled at now), `addrs`, `device`, `memory`, `load`, `upgrade`, `models[]` (the loaded ones), `tails[]`, `forwarded`, `inflight`, `reverse` (`parked`: the reverse links it keeps open to this member; `kept`: those this member keeps open to it; `asked`: it said it cannot dial this member), and `links[]` |
-| `cluster.members[].links[]` | per address: `addr`, `ok`, `preferred`, `rtt_us`, `bytes_per_sec`, `mtu`, `link_mbps`, `iface` (this machine's interface), `cost_us`, `error`; and, while the member keeps reverse links open to this one, one more with the same fields for that path: `reverse: true`, `addr: "reverse"`, `parked` |
+| `cluster.members[].links[]` | per address: `addr`, `ok`, `preferred`, `rtt_us`, `bytes_per_sec`, `mtu`, `link_mbps`, `iface` (this machine's interface), `cost_us`, `error` (why the last try failed), `ok_secs` (seconds since it last answered; null: not since this server started), `tried_secs` (since it was last tried), `fails` (tries that failed in a row); and, while the member keeps reverse links open to this one, one more with the same fields for that path: `reverse: true`, `addr: "reverse"`, `parked` |
 | `cluster.traffic` | since the start: `polls` (of the other members and peers), `pushes` (those made at once to tell of a change here), `on_demand` (those made at once before a decision), `gossip_in` (the members' polls answered), `poll_threads` and `work_threads` (threads started for the polls, and for probes, connections and reverse links), `work_jobs` (what ran on the latter) |
 | `cluster.totals` | `members` (`total`, `up`, `down`, `unreachable`, `draining`, `incompatible`), `memory` (`total`, `used`, `available`, `for_models`: the sum of the members' `memory.free`; `unified_members`, `discrete_gpu_members`), `vram` (`total`, `free`; null without discrete GPUs), `compute[]` (`backend`, `name`, `count`), `requests`, `tokens_per_sec`, `peak_tokens_per_sec`, `models[]` (`id`, `members`, `split`) |
 
@@ -762,7 +874,14 @@ management API: a loopback listener (with a loopback `Host`), or the API key (th
 `--api-key`, or an admin key of the [cluster's keys](#api-keys-in-a-cluster); never a user
 key, which is refused all of it), a JSON body, the page's own origin. A member that listens beyond its machine without an API key refuses all of
 the `POST` endpoints above (403, `read_only`), for itself and for the other members alike, and
-still shows the list.
+still shows the list. That is for the network: a request from the member's own machine (a
+connection from a loopback address that no proxy passed on) is its operator's and needs no
+key, for these endpoints and for `join`, `connect`, `leave`, `forget`, `enable` and `secret`
+([From the machine itself](server.md#from-the-machine-itself)). So `oxinfer cluster ...` run
+on a member manages that member, whatever address it listens on and whether or not it has
+`--api-key` or stored keys. The exception is a member started with `--no-local-admin` (behind
+a reverse proxy on its machine): the command then needs `--api-key KEY` there like anywhere
+else, and the error it prints says so.
 
 The member that was asked then asks the member that does the work, over a cluster link, on
 endpoints that are served to members only: `POST /v1/cluster/node/load`, `/node/unload`,
@@ -821,8 +940,9 @@ lost state, and buys the ability to un-revoke, which nothing here wants.
   listener, as if the key had been made on it.
 
 **Written to a member's store.** `oxinfer keys add` and `revoke` on a member's own machine may
-write its store file directly ([API keys](server.md#api-keys): the way a member on a
-non-loopback address without `--api-key` gets its first key). The member takes the change in
+write its store file directly ([API keys](server.md#api-keys): what the command does when no
+server answers, or for a member started with `--no-local-admin`; any other member is asked
+over HTTP from its machine, without a key, and makes the key itself). The member takes the change in
 without a restart (five seconds at worst) and then polls the others, so it becomes the
 cluster's like any other: a first key made this way on one member closes every member to
 requests without a key.
@@ -855,6 +975,32 @@ relying on user keys.
 A `--peer` is given a key of the peer's (`key=KEY`): it must be an admin's there, since the
 front reads the peer's `GET /v1/cluster`. A user key's request sent to a peer is marked in the
 same way.
+
+**Whichever member dials.** The keys ride in both halves of every exchange: a member's poll
+carries its records (or their digest alone, once the other side said it has the same), and so
+does the answer. Two members exchange them as long as one of the two reaches the other, in
+whichever direction; a member whose own polls of another all fail still takes that member's
+keys from the polls it receives, and gives its own in its answers. A member that was away
+gets what it missed at its first exchange, and a member that joins later gets everything. So
+a key that does not arrive means that no exchange happens at all: the two members do not
+know of each other, or neither can open a connection to the other. On a cluster of five
+members of 0.0.27, a key made on one member reached nobody while that member was down for
+the others, on a cluster port they did not know: the picture of a member that came back
+knowing no member ([above](#a-member-that-comes-back-on-another-port)), where no exchange
+happens. That member's own log was not available to confirm it.
+
+Checked, in `keys_travel_whichever_member_dials` (two servers of one process, twice): a member
+whose cluster port takes no connection, once as a member of the protocol before reverse links
+(the other member's polls of it fail from the first to the last, and it is shown unreachable
+throughout) and once as a current one (reached over its reverse links); a key made on it works
+on the other, a key made on the other works on it, each is revoked on the opposite side and
+refused by both, and both stores hold both revocations. In `keys_reach_a_member_that_was_away`
+(four servers of one process): a member stops; a key is made and the key it knows is revoked
+on two other members; it starts again on its store, on another cluster port (its own is held
+by something else), and takes the new key and the revocation, while the others go on refusing
+the revoked key; a key made on it then works on the two others and is in their stores; a
+fourth member joins through a member that made none of them and takes the two keys and the
+revocation.
 
 Checked, in `keys_written_to_a_members_store` (two servers of one process): a key written to
 one member's store while it runs works on the other, which writes it; an admin key written to
@@ -1007,6 +1153,63 @@ checkpoints on the CPU, intervals shortened):
   one machine on loopback ports (an address nothing answers at: the error, exit status 1; a
   member's HTTP address, then its cluster port: the member's name and node id, the address in
   the state file, both up in `cluster status`); the GUI's field was not clicked;
+- a member whose cluster port is taken when it starts again (`a_member_whose_cluster_port_changed`,
+  three servers of one process; the port is held by a listener that closes what it accepts):
+  it listens on another port, and the two others show it up at the new port 1.2 s after the
+  start began (four runs, 1.21 to 1.25 s, 1 s of which is the tests' wait for the old port),
+  drop its address on the old one, which does not come back through the other member, and
+  write the new one alone to their state files;
+- a start that ends early (`a_start_that_ends_early_keeps_the_members`, three servers of one
+  process): the member's cluster port and its HTTP port are both held, the start takes another
+  cluster port and fails at the HTTP port; the state file then has the new port, `moved`, and
+  both members, and the start after it listens there and is up for the others, after which
+  the file no longer says `moved`. Before the change, the same steps: the file had no member
+  after the start that failed, and the member was still down for the others 120 s after the
+  next start (on a cluster of five members of 0.0.27, a member was seen in that state for
+  more than an hour; its own log was not available to say how it got there). Then all
+  three stop; the member starts first, on a third port, and the others only after longer than
+  a remembered address is tried for (2 s with the tests' timing): it still lists both as
+  looked for, and meets them when they are back. A member of the file that is looked for is
+  no longer once `forget` named it;
+- `the_cluster_port_is_waited_for`: a port let go 0.2 s into the start is listened on again;
+  held for longer than the wait it is another, which is the one in the state file and the one
+  of the next start although the first is free again. `a_full_address_list_makes_room`: a
+  member with 16 addresses, 15 of which do not answer, takes no seventeenth from another
+  member; an address it lists, one it is reached at and one it connects from each take the
+  place of the one that failed most, never of the one in use;
+- by hand, three `oxinfer serve` processes of one machine on `0.0.0.0` (x86-64 Linux, one
+  run): one was frozen (`SIGSTOP`: it holds its ports as a server that is slow to end does);
+  a start beside it waited 5.0 s, printed the warning above, took port 18502 for 18501 and
+  ended with `bind 0.0.0.0:18500: Address already in use`; the state file then held port
+  18502, `moved`, and both members; the frozen one killed, the next start listened on 18502
+  and the two others showed it up 1.1 s after its HTTP port answered, at its two addresses on
+  18502 and none on 18501, one of them logging `listens on port 18502 now, not 18501`; a key
+  then made on that member was in the two others' lists 2 s later (not looked at sooner).
+  `oxinfer cluster connect` and `join` were run there from the machine without a key (status
+  0; in a second run also against the member started with `--api-key`), with an address
+  nothing answers at and from the machine's LAN address (the server's error, status 1 each).
+  Not checked: more than
+  three members, two real machines, a member with addresses that time out instead of refusing
+  (a NAT's, another network's: each is tried for up to 2 s; when something else accepts the
+  connection and says nothing, for the handshake's 8 s: with such a listener on the old port
+  the test above took 8.5 s in one run, a poll being in that handshake when the member came
+  back), members of 0.0.27 or 0.0.28 beside the changed
+  one (they take the new port as before and keep the old addresses; read from the code), and
+  a member that changes port twice while another member is away;
+- members on changed ports seen from a member that restarts
+  (`members_on_changed_ports_seen_from_a_member_that_restarts`, four servers of one process):
+  two members that behave as 0.0.27 (they send no state with their polls), one that can be
+  dialed and one that cannot, and a current one that cannot; all three change port while the
+  fourth runs, then again while it is stopped, and it starts on a state file with their old
+  addresses: each time it uses the first at the address its connections come from and the two
+  others over their reverse links, shows their versions, and holds none of the old addresses.
+  A fifth member that takes no connection and opens no reverse link is shown unreachable with
+  its version. The first three steps also pass on the cluster code of 0.0.28 (run once, with
+  the checks of the dropped addresses and of the fifth member taken out): what was seen on a
+  cluster of five, where a 0.0.28 member showed two 0.0.27 members on changed ports as
+  unreachable without an address, is not reproduced by this, and its cause is not established
+  (the farewell above is the one mechanism found that keeps a member that connects from
+  getting a link);
 - an address a member was only seen to connect from (`an_address_only_seen_is_not_passed_on`:
   a holder of the secret that connects and names a port nothing listens on) is tried by the
   member that saw it, which shows the member unreachable and asks it for reverse links, and is
