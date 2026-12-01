@@ -8,6 +8,7 @@
 //! the rows' tokens that differ, the largest logit difference and the mean KL divergence of the
 //! two next-token distributions; the timings then mean nothing.)
 //! `OXINFER_ROWS_CPU=1`: on the CPU. `OXINFER_ROWS_PROFILE=1`: the profile of the steps.
+//! `OXINFER_ROWS_CTX=N`: sessions of N tokens instead of 137.
 
 use oxinfer::platform::DevicePref;
 use oxinfer::safetensors::ModelFiles;
@@ -37,11 +38,13 @@ fn main() {
     let model = oxinfer::qwen::QwenModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
     let check = std::env::var_os("ROWS_CHECK").is_some();
     let mut alone: Vec<Vec<f32>> = Vec::new();
+    // `OXINFER_ROWS_CTX=N`: sessions of N tokens (137 by default).
+    let ctx: u32 = std::env::var("OXINFER_ROWS_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(137);
     for &b in &counts {
         let mut sess: Vec<_> = (0..b)
             .map(|i| {
                 let mut s = model.new_session();
-                let p: Vec<u32> = (0..137u32).map(|j| (j * 97 + 13 * i as u32 + 5) % 30000).collect();
+                let p: Vec<u32> = (0..ctx).map(|j| (j * 97 + 13 * i as u32 + 5) % 30000).collect();
                 model.forward(&mut s, &p);
                 s
             })
@@ -52,9 +55,11 @@ fn main() {
         // (tokens that differ, largest logit difference, sum of KL, rows compared)
         let mut diff = (0usize, 0f32, 0f64, 0usize);
         let profile = std::env::var_os("OXINFER_ROWS_PROFILE").is_some();
+        let mut faults0 = None;
         for step in 0..steps + 2 {
             if profile && step == 2 {
                 oxinfer::prof::reset();
+                faults0 = minor_faults();
             }
             if check && b > 1 {
                 for (s, &t) in sess.iter().zip(&toks) {
@@ -99,6 +104,9 @@ fn main() {
         }
         if profile {
             oxinfer::prof::report(total / 1e3, steps);
+            if let (Some(a), Some(b)) = (faults0, minor_faults()) {
+                eprintln!("  {:.0} minor page faults a step", (b - a) as f64 / steps as f64);
+            }
         }
         println!(
             "{b} rows: {:.2} ms a step (best {best:.2}), {:.1} tok/s",
@@ -106,4 +114,12 @@ fn main() {
             b as f64 * 1e3 * steps as f64 / total
         );
     }
+}
+
+/// The process's minor page faults so far (Linux: field 10 of `/proc/self/stat`): memory the
+/// allocator took from the system again, to be zeroed and mapped page by page.
+fn minor_faults() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // (The command name, in parentheses, may hold spaces.)
+    stat.rsplit_once(')')?.1.split_whitespace().nth(7)?.parse().ok()
 }

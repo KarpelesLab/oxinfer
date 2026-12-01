@@ -836,7 +836,46 @@ pub fn argmax(x: &[f32]) -> u32 {
         // SAFETY: NEON is baseline on aarch64; every load is inside `x`.
         return unsafe { argmax_neon(x) };
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    if x.len() >= 64 {
+        return crate::kernels::wide(
+            #[inline(always)]
+            || argmax_lanes(x),
+        );
+    }
     argmax_scalar(x)
+}
+
+/// [`argmax_scalar`] in two passes the compiler vectorizes (one compare and branch per element
+/// does not: 72 us over a vocabulary of 152k on a Zen 5 core, against 6): the largest value,
+/// kept per lane with the scalar loop's own comparison, then its first index.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn argmax_lanes(x: &[f32]) -> u32 {
+    const W: usize = 64;
+    let (chunks, tail) = x.as_chunks::<W>();
+    let mut m = [f32::NEG_INFINITY; W];
+    for c in chunks {
+        for (m, &v) in m.iter_mut().zip(c) {
+            // (NaNs never win, as in the scalar loop.)
+            *m = if v > *m { v } else { *m };
+        }
+    }
+    let mut best = f32::NEG_INFINITY;
+    for &v in m.iter().chain(tail) {
+        if v > best {
+            best = v;
+        }
+    }
+    // Nothing above -inf (all -inf or NaN): the scalar loop keeps index 0.
+    if best == f32::NEG_INFINITY {
+        return 0;
+    }
+    let at = chunks
+        .iter()
+        .position(|c| c.iter().fold(false, |any, &v| any | (v == best)))
+        .map_or(chunks.len() * W, |i| i * W);
+    (at + x[at..].iter().position(|&v| v == best).unwrap_or(0)) as u32
 }
 
 fn argmax_scalar(x: &[f32]) -> u32 {
@@ -1006,7 +1045,8 @@ mod tests {
         assert_eq!(&a[3..], &b[..]);
     }
 
-    /// The NEON argmax against the scalar loop: ties (first index), NaNs, infinities.
+    /// The vector argmax (NEON; two vectorized passes elsewhere) against the scalar loop: ties
+    /// (first index), zeros of both signs, NaNs, infinities.
     #[test]
     fn argmax_matches_scalar() {
         let mut seed = 9u64;
@@ -1015,7 +1055,7 @@ mod tests {
             (seed >> 40) as u32
         };
         for n in [64usize, 65, 100, 1000, 128256] {
-            for case in 0..6 {
+            for case in 0..9 {
                 let mut x: Vec<f32> = (0..n).map(|_| (rnd() % 1000) as f32 / 7.0 - 50.0).collect();
                 match case {
                     1 => x.iter_mut().step_by(3).for_each(|v| *v = f32::NAN),
@@ -1029,6 +1069,21 @@ mod tests {
                         x[n - 1] = f32::INFINITY;
                     }
                     5 => x[0] = f32::NAN,
+                    // The largest value twice, the first in the last whole block or the tail.
+                    6 => {
+                        x[n - 1] = 1000.0;
+                        x[n - 2] = 1000.0;
+                    }
+                    // Zeros of both signs on top (equal: the first one wins).
+                    7 => {
+                        x.iter_mut().for_each(|v| *v = -v.abs() - 1.0);
+                        x[n / 3] = -0.0;
+                        x[n / 2] = 0.0;
+                    }
+                    8 => {
+                        x.fill(f32::NEG_INFINITY);
+                        x[n - 1] = -1e30;
+                    }
                     _ => {}
                 }
                 assert_eq!(argmax(&x), argmax_scalar(&x), "n {n} case {case}");
