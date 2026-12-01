@@ -225,8 +225,11 @@ Wi-Fi uplink measured at 8.9 MB/s):
   also carries a live server's traffic): 17.3 GB an hour later, so about 39 hours in all. Each
   shard is checked against the repository's SHA-256 as it completes.
 - A CPU-only build (`cargo build --release --no-default-features -j 6`).
-- On the two shards that had arrived (the embeddings and head, and the dense first layer), the
-  loader and the tokenizer check, which take a fraction of a second: both pass.
+- On the three shards that had arrived and passed their checksums (the embeddings and head, the
+  dense first layer, the first layer with experts), the checks that take a fraction of a second:
+  the loader takes the two layers, the tokenizer check passes, and two experts of layer 1 give
+  the statistics above (expert 0 the very numbers of the range requests; expert 77: 0.97 between
+  the neurons' norms as read, -0.04 swapped).
 
 Runs that load the machine or time anything there must hold its `heavy.lock`, and the cluster
 server that serves real traffic is itself started under that lock and holds it for as long as it
