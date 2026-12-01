@@ -46,6 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub mod acme;
 mod activity;
 pub mod cluster;
+pub mod fdlimit;
 pub mod gdns;
 pub mod http;
 pub mod keys;

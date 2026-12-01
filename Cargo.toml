@@ -148,7 +148,7 @@ web = ["dep:getrandom"]
 capi = []
 # The OpenAI-compatible server (`oxinfer serve`, `oxinfer::server`): request handling for every
 # model kind, and an HTTP(S) listener through httpsd (not on wasm).
-server = ["dep:httpsd", "dep:purecrypto"]
+server = ["dep:httpsd", "dep:purecrypto", "dep:libc"]
 
 [dependencies]
 oxideav-core = { version = "0.1.41", optional = true }
@@ -204,6 +204,11 @@ getrandom = { version = "0.3", default-features = false, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 httpsd = { version = "0.2.1", default-features = false, features = ["rt-threadpool", "tls"], optional = true }
 memmap2 = "0.9.11"
+
+# getrlimit / setrlimit: the server raises its own limit of open descriptors (src/server/fdlimit.rs).
+# Already in the tree through memmap2; the static Linux build (fullrust, not `unix`) has none.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.191", optional = true }
 
 # tests/oxideav_e2e.rs decodes and encodes media the way an oxideav pipeline does.
 [dev-dependencies]

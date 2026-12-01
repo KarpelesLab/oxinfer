@@ -106,6 +106,8 @@ struct Shared {
 /// Starts serving `api` on [`super::ServerOptions::listen`] and
 /// [`super::ServerOptions::listen_more`] in background threads: HTTP and HTTPS on each port.
 pub fn start(api: Arc<Api>) -> Result<Running> {
+    // (A connection is a descriptor: as many as the system lets this process have.)
+    super::fdlimit::raise_for_server();
     let o = api.options().clone();
     let mut specs = vec![tls::ListenSpec {
         addr: o.listen.clone(),
