@@ -12,13 +12,14 @@
 
 use super::cluster::{Cluster, link::Link, place};
 use super::tls_client::{self, Https, Known, Scheme, Target};
+use super::watch::{self, WatchOptions};
 use super::{Api, ApiError, ApiRequest, ApiResponse, Kind, Output, activity, learn};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -67,8 +68,10 @@ const IDLE_FOR_MEMBER: Duration = Duration::from_secs(30);
 /// Conversations remembered ([`Routes`]).
 const MEMORY: usize = 8192;
 
+#[track_caller]
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    // (In the tests: a lock that is never given back is a panic that says where.)
+    super::watch::lock(m)
 }
 
 /// A connection to a peer: plain TCP or TLS to a static peer, the cluster's authenticated link
@@ -329,6 +332,10 @@ pub(crate) struct Peer {
     inflight: Mutex<HashMap<String, usize>>,
     /// Their connections, to end them when the peer is gone.
     conns: Mutex<HashMap<u64, TcpStream>>,
+    /// The same requests as the watch sees them ([`Peer::watch`]).
+    flown: Mutex<HashMap<u64, Arc<Flown>>>,
+    /// It took requests and made no progress with them ([`Suspect`]).
+    suspect: Mutex<Suspect>,
     /// Connections whose last response was read to its end, with when.
     idle: Mutex<Vec<(Wire, Instant)>>,
     forwarded: AtomicU64,
@@ -349,6 +356,9 @@ impl Drop for Peer {
 pub(crate) struct Cand {
     /// The machine is draining (see [`Standing::draining`]).
     pub draining: bool,
+    /// The machine took requests lately and made no progress with them ([`Suspect`]): used
+    /// only when no other machine can take the request.
+    pub suspect: bool,
     /// The model does not fit in the machine's memory budget (it would have to be loaded).
     pub never: bool,
     /// 0: loaded with a free session, 1: to load, 2: loaded, the request would wait.
@@ -384,6 +394,7 @@ fn rank(cands: &mut Vec<Cand>) {
     cands.sort_by_key(|c| {
         (
             c.draining,
+            c.suspect,
             c.never,
             c.class,
             c.pref,
@@ -397,7 +408,8 @@ fn rank(cands: &mut Vec<Cand>) {
         )
     });
     // Left out when another machine can take the request: one that is draining, one whose
-    // memory the model does not fit in.
+    // memory the model does not fit in. (One that made no progress lately stays, last: it is
+    // what a request falls back on when the others fail.)
     for skip in [|c: &Cand| c.draining, |c: &Cand| c.never] {
         if cands.iter().any(|c| !skip(c)) {
             cands.retain(|c| !skip(c));
@@ -421,6 +433,8 @@ pub(crate) struct Standing {
     /// About to restart into a newer version: used only when no other machine can take the
     /// request.
     pub draining: bool,
+    /// It made no progress with requests lately ([`Suspect`]).
+    pub suspect: bool,
     /// The memory it holds that it cannot unload now, and the most its models may hold
     /// (`memory.held`, `memory.limit` of its state; None: it does not say).
     pub held: Option<u64>,
@@ -450,6 +464,8 @@ pub(crate) struct Peers {
     local: Mutex<HashMap<String, usize>>,
     /// Held while a request's machine is chosen and counted.
     planning: Mutex<()>,
+    /// The models whose requests made no progress on this machine ([`Suspect`], by model).
+    here: Mutex<HashMap<String, Suspect>>,
     next_conn: AtomicU64,
     /// This server's name in the names it gives the requests it forwards ([`FORWARDED`]): its
     /// address and when it started.
@@ -473,7 +489,7 @@ pub(crate) struct Plan {
     pub user: bool,
     /// The request counted on the first machine of `order` from the moment it was chosen, so
     /// that requests arriving together do not all see it idle.
-    first: std::cell::RefCell<Option<KeyGuard>>,
+    first: Mutex<Option<KeyGuard>>,
 }
 
 /// Counts a request on its machine, and its conversation's request in flight, until dropped.
@@ -538,8 +554,103 @@ impl Drop for Flight {
             }
         }
         lock(&self.peer.conns).remove(&self.conn);
+        lock(&self.peer.flown).remove(&self.conn);
     }
 }
+
+/// A request sent on to a peer, as the watch sees it ([`Peer::watch`]).
+pub(crate) struct Flown {
+    /// The request's name on the peer.
+    name: String,
+    /// Its connection, to end it.
+    stream: Mutex<Option<TcpStream>>,
+    started: Instant,
+    /// 0: no response head yet; 1: the head, nothing of the answer; 2: part of the answer.
+    phase: AtomicU8,
+    /// When part of the answer last arrived.
+    answer: Mutex<Instant>,
+    /// Why it was ended: the peer made no progress with it, or stopped answering.
+    ended: Mutex<Option<String>>,
+    /// Its kind reports progress ([`watch::reports`]).
+    reports: bool,
+}
+
+impl Flown {
+    /// Ends the request's connection, for `why` (the thread that reads it then goes on:
+    /// [`Peers::forward`]). False when it was ended already.
+    fn end(&self, why: &str) -> bool {
+        let mut e = lock(&self.ended);
+        if e.is_some() {
+            return false;
+        }
+        *e = Some(why.to_string());
+        drop(e);
+        if let Some(s) = lock(&self.stream).as_ref() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        true
+    }
+
+    fn ended(&self) -> Option<String> {
+        lock(&self.ended).clone()
+    }
+
+    /// Part of the answer arrived.
+    fn answered(&self) {
+        *lock(&self.answer) = Instant::now();
+        self.phase.store(2, Ordering::Relaxed);
+    }
+}
+
+/// A machine that took requests and made no progress with them: avoided, while another can
+/// take a request, until `until`. Each time in a row doubles how long (up to sixteen times
+/// [`WatchOptions::suspect`]); it ends early when the machine is seen to generate again, and
+/// the count starts again when a request sent to it is answered.
+#[derive(Default)]
+pub(crate) struct Suspect {
+    until: Option<Instant>,
+    strikes: u32,
+    why: String,
+    /// The tokens the machine had generated when it was marked (None: it does not say).
+    tokens: Option<u64>,
+}
+
+impl Suspect {
+    fn on(&self) -> bool {
+        self.until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Marks it; returns for how long.
+    fn mark(&mut self, base: Duration, why: &str, tokens: Option<u64>) -> Duration {
+        self.strikes = (self.strikes + 1).min(5);
+        let d = base * (1 << (self.strikes - 1));
+        (self.until, self.why, self.tokens) = (Some(Instant::now() + d), why.to_string(), tokens);
+        d
+    }
+
+    fn json(&self) -> Value {
+        match self.until.map(|t| t.saturating_duration_since(Instant::now())) {
+            Some(left) if !left.is_zero() => json!({"why": self.why, "secs_left": left.as_secs_f64().ceil(), "strikes": self.strikes}),
+            _ => Value::Null,
+        }
+    }
+}
+
+/// Why a request sent on to a peer has no answer ([`Peers::forward`]).
+pub(crate) enum Lost {
+    /// The peer could not be reached, or refused the key, before the request was sent:
+    /// another machine may take it.
+    Unreachable,
+    /// The peer took the request and nothing of an answer came: it made no progress (`true`),
+    /// or its connection ended. Another machine may take it; else the error is the client's.
+    Silent(bool, ApiError),
+    /// The request's own error.
+    Failed(ApiError),
+}
+
+/// What goes on with a streamed answer that ended before its first part: the request on the
+/// machines left ([`super::Api`]'s `run`), written to the same sink.
+pub(crate) type Rest = super::Producer;
 
 // ---- a small HTTP/1.1 client ------------------------------------------------------------------
 
@@ -826,6 +937,8 @@ impl Peer {
             st: Mutex::new(State::default()),
             inflight: Mutex::new(HashMap::new()),
             conns: Mutex::new(HashMap::new()),
+            flown: Mutex::new(HashMap::new()),
+            suspect: Mutex::new(Suspect::default()),
             idle: Mutex::new(Vec::new()),
             forwarded: AtomicU64::new(0),
             beat: Arc::new(Beat {
@@ -1110,7 +1223,9 @@ impl Peer {
 
     /// Sends a request on a connection kept from an earlier one, else on a new one, and reads
     /// the response's head. `each` sees every connection tried, before it is used. The error
-    /// says whether the peer took a connection.
+    /// says whether the peer took a connection. `ended`: the request was ended on purpose
+    /// while it waited (a cancel, the watch): it is not sent again on another connection.
+    #[allow(clippy::too_many_arguments)]
     fn exchange(
         &self,
         method: &str,
@@ -1119,6 +1234,7 @@ impl Peer {
         body: &[u8],
         answer_in: Option<Duration>,
         each: &mut dyn FnMut(&TcpStream),
+        ended: &dyn Fn() -> bool,
     ) -> Result<Reply, (bool, std::io::Error)> {
         if self.is_gone() {
             return Err((false, io_err("the member left the cluster")));
@@ -1150,7 +1266,7 @@ impl Peer {
             match r {
                 Ok(r) => return Ok(r),
                 // A kept connection the peer had closed: once more on a new one.
-                Err(_) if !fresh => {
+                Err(_) if !fresh && !ended() => {
                     fresh = true;
                     s = self.open().map_err(|e| (false, e))?;
                 }
@@ -1183,10 +1299,12 @@ impl Peer {
         // (Before this peer's state is locked: the cluster reads the peers' states under its
         // own lock, never the other way round.)
         let far = if self.is_member() { api.cluster.far(&self.addr) } else { 1 };
+        let suspect = self.is_suspect();
         let st = lock(&self.st);
         let info = st.info.as_ref().filter(|_| st.up)?;
         Some(Standing {
             draining: info.raw.pointer("/node/draining").and_then(Value::as_bool) == Some(true),
+            suspect,
             held: info.raw.pointer("/memory/held").and_then(Value::as_u64),
             limit: info.raw.pointer("/memory/limit").and_then(Value::as_u64),
             version: version_fields(&info.version),
@@ -1224,7 +1342,15 @@ impl Peer {
             ("Connection", "close"),
         ];
         let body = json!({ "request": name }).to_string();
-        if let Ok(mut r) = self.exchange("POST", "/v1/cluster/cancel", &headers, body.as_bytes(), Some(ANSWER), &mut |_| {}) {
+        if let Ok(mut r) = self.exchange(
+            "POST",
+            "/v1/cluster/cancel",
+            &headers,
+            body.as_bytes(),
+            Some(ANSWER),
+            &mut |_| {},
+            &|| false,
+        ) {
             let _ = r.read_all(1 << 16);
         }
     }
@@ -1237,7 +1363,7 @@ impl Peer {
         if with_key {
             headers.push(("Authorization", auth.as_str()));
         }
-        let mut r = self.exchange("GET", "/v1/cluster", &headers, &[], Some(ANSWER), &mut |_| {})?;
+        let mut r = self.exchange("GET", "/v1/cluster", &headers, &[], Some(ANSWER), &mut |_| {}, &|| false)?;
         let body = r.read_all(4 << 20).map_err(|e| (true, e))?;
         Ok((r.status, body))
     }
@@ -1354,17 +1480,145 @@ impl Peer {
         }
         let body = body.to_string();
         let headers = [("Content-Type", "application/json"), (FORWARDED, "poll")];
-        let mut r = self.exchange("POST", "/v1/cluster/gossip", &headers, body.as_bytes(), Some(ANSWER), &mut |_| {})?;
+        let mut r = self.exchange(
+            "POST",
+            "/v1/cluster/gossip",
+            &headers,
+            body.as_bytes(),
+            Some(ANSWER),
+            &mut |_| {},
+            &|| false,
+        )?;
         let out = r.read_all(4 << 20).map_err(|e| (true, e))?;
         let status = r.status;
         self.keep(r);
         Ok((status, out))
     }
 
+    /// Ends the requests sent on to it, which will get no answer: it left, or stopped
+    /// answering. (Each goes on to another machine when nothing of its answer went out.)
     pub(crate) fn end_flights(&self) {
+        let flown: Vec<Arc<Flown>> = lock(&self.flown).values().cloned().collect();
+        for f in flown {
+            f.end("it stopped answering");
+        }
         for s in lock(&self.conns).values() {
             let _ = s.shutdown(Shutdown::Both);
         }
+    }
+
+    /// Whether it made no progress with requests lately, and is still avoided for it.
+    pub(crate) fn is_suspect(&self) -> bool {
+        lock(&self.suspect).on()
+    }
+
+    /// `suspect` of the cluster's view: why, for how long still, how many times in a row.
+    pub(crate) fn suspect_json(&self) -> Value {
+        lock(&self.suspect).json()
+    }
+
+    /// The tokens it said it has generated since it started.
+    fn tokens_total(&self) -> Option<u64> {
+        lock(&self.st)
+            .info
+            .as_ref()
+            .and_then(|i| i.raw.pointer("/load/tokens_total").and_then(Value::as_u64))
+    }
+
+    /// It made no progress with a request: avoided for a while ([`Suspect`]).
+    fn mark_suspect(&self, base: Duration, why: &str) {
+        let tokens = self.tokens_total();
+        let label = self.label();
+        let d = lock(&self.suspect).mark(base, why, tokens);
+        eprintln!(
+            "[WARNING: {label} made no progress with a request ({why}): requests avoid it for {:.0} s while another machine can take them]",
+            d.as_secs_f64()
+        );
+    }
+
+    /// A request sent to it was answered: it is trusted again.
+    fn proved(&self) {
+        let mut s = lock(&self.suspect);
+        if s.strikes > 0 || s.until.is_some() {
+            *s = Suspect::default();
+        }
+    }
+
+    /// The requests sent on to it that make no progress, each with why ([`Peers::watch`]), by
+    /// what it says of them in its state (`work`: one row per request another server sent it,
+    /// with its stage, its tokens and the time since its last sign of progress) and by the
+    /// bytes of their answers. Nothing while it does not answer its polls (the requests end
+    /// then by [`STALLED`]), and nothing for a peer that does not say what it works on (a
+    /// release before this).
+    ///
+    /// Also: a suspect peer that is seen to generate tokens again is trusted again.
+    fn watch(&self, o: &WatchOptions) -> Vec<(Arc<Flown>, String)> {
+        let flown: Vec<Arc<Flown>> = lock(&self.flown).values().cloned().collect();
+        let (work, seen, tokens) = {
+            let st = lock(&self.st);
+            let Some(info) = st.info.as_ref().filter(|_| st.up) else {
+                return Vec::new();
+            };
+            let (Some(work), Some(seen)) = (info.raw.get("work").and_then(Value::as_array).cloned(), st.seen) else {
+                return Vec::new();
+            };
+            (work, seen, info.raw.pointer("/load/tokens_total").and_then(Value::as_u64))
+        };
+        {
+            let mut s = lock(&self.suspect);
+            if s.on() && matches!((s.tokens, tokens), (Some(then), Some(now)) if now > then) {
+                s.until = None;
+                drop(s);
+                if self.log {
+                    eprintln!("[{} generates again: requests go to it as before]", self.label());
+                }
+            }
+        }
+        let age = seen.elapsed().as_secs_f64();
+        let mut out = Vec::new();
+        for f in flown {
+            if f.ended().is_some() {
+                continue;
+            }
+            let row = work
+                .iter()
+                .find(|w| w.get("origin").and_then(Value::as_str) == Some(f.name.as_str()));
+            let Some(w) = row else {
+                // It took the connection, and the request never became one of its requests.
+                // (Its state must be of after the request was sent, by a margin: the request
+                // is listed when its key is checked, a moment after it arrives.)
+                if f.phase.load(Ordering::Relaxed) == 0
+                    && let Some(limit) = o.accept
+                    && f.started.elapsed() > limit
+                    && seen.saturating_duration_since(f.started) > limit / 2
+                {
+                    let secs = f.started.elapsed().as_secs_f64();
+                    out.push((f, format!("it took the request {secs:.0} s ago and never listed it")));
+                }
+                continue;
+            };
+            if !f.reports {
+                continue;
+            }
+            let stage = w.get("stage").and_then(Value::as_str).unwrap_or("generating");
+            let tokens = w.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+            let said = w.get("idle_ms").and_then(Value::as_f64).unwrap_or(0.0) / 1e3 + age;
+            // (Part of the answer that arrived is progress too.)
+            let idle = if f.phase.load(Ordering::Relaxed) == 2 {
+                said.min(lock(&f.answer).elapsed().as_secs_f64())
+            } else {
+                said
+            };
+            if o.limit(stage, tokens).is_some_and(|l| idle > l.as_secs_f64()) {
+                let what = match (stage, tokens) {
+                    ("generating" | "starting", 0) => "no first token".to_string(),
+                    ("generating", n) => format!("no token after the first {n}"),
+                    (s, _) => format!("{s}, and nothing new"),
+                };
+                out.push((f, format!("{what} for {idle:.0} s")));
+            }
+        }
+        out
     }
 
     /// Closes the connections kept for the next request.
@@ -1531,6 +1785,7 @@ impl Peers {
             routes: Mutex::new(Routes::default()),
             local: Mutex::new(HashMap::new()),
             planning: Mutex::new(()),
+            here: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
             me: format!(
                 "{}@{:x}",
@@ -1641,6 +1896,62 @@ impl Peers {
         let until = Instant::now() + CONNECT;
         for (p, goal) in asked {
             p.wait(goal, until);
+        }
+    }
+
+    /// One look of the watch ([`watch::tick`]) at the requests sent on to the peers: one that
+    /// makes no progress ([`Peer::watch`]) has its connection ended, and its peer is avoided
+    /// for a while.
+    pub(crate) fn watch(&self, o: &WatchOptions) {
+        for p in self.peers().iter().filter(|p| !p.is_gone()) {
+            let mut marked = false;
+            for (f, why) in p.watch(o) {
+                if f.end(&why) && !std::mem::replace(&mut marked, true) {
+                    p.mark_suspect(o.suspect, &why);
+                }
+            }
+        }
+    }
+
+    /// A request for `model` made no progress on this machine and was handed over: requests
+    /// for it avoid this machine for a while, as they avoid a peer ([`Suspect`]).
+    pub(crate) fn mark_here(&self, model: &str, base: Duration, why: &str) {
+        let d = lock(&self.here).entry(model.to_string()).or_default().mark(base, why, None);
+        eprintln!(
+            "[WARNING: {model} made no progress here ({why}): its requests avoid this machine for {:.0} s while another can take them]",
+            d.as_secs_f64()
+        );
+    }
+
+    /// A request for `model` produced part of its answer here: this machine is trusted with
+    /// it again.
+    pub(crate) fn proved_here(&self, model: &str) {
+        let mut h = lock(&self.here);
+        if h.remove(model).is_some_and(|s| s.on()) && self.log {
+            eprintln!("[{model} generates here again]");
+        }
+    }
+
+    fn suspect_here(&self, model: &str) -> bool {
+        lock(&self.here).get(model).is_some_and(Suspect::on)
+    }
+
+    /// The models of this machine that requests avoid now, for `GET /v1/cluster`.
+    pub(crate) fn suspects_here_json(&self) -> Value {
+        Value::Object(
+            lock(&self.here)
+                .iter()
+                .filter(|(_, s)| s.on())
+                .map(|(m, s)| (m.clone(), s.json()))
+                .collect(),
+        )
+    }
+
+    /// The name of machine `at` of a plan, for the log (0: this one).
+    pub(crate) fn label_of(&self, at: usize) -> String {
+        match at {
+            0 => "this machine".to_string(),
+            i => self.peers().get(i - 1).map_or_else(|| "?".into(), |p| p.label()),
         }
     }
 
@@ -1806,10 +2117,17 @@ impl Peers {
             let class = class(m.loaded, n, parallel_of(api, m));
             let size = api.models.size_on_disk(&m.spec);
             let need = api.models.need_of(&m.spec);
+            // (A request of it that is stuck here, or was a moment ago.)
+            let stuck =
+                self.suspect_here(&model)
+                    || api.activity.requests().iter().any(|r| {
+                        r.peer.is_none() && r.stalled.is_some() && r.model.as_deref().is_some_and(|x| learn::base_model(x) == model)
+                    });
             cands.push(Cand {
                 draining: api.cluster.auto.draining(),
                 never: class == 1 && (api.models.budget().is_some_and(|b| need > b) || !api.models.can_hold(need)),
                 class,
+                suspect: stuck,
                 no_room: class == 1 && api.memory_free().is_some_and(|f| need > f),
                 no_files: class == 1 && size.is_none(),
                 pref: 0,
@@ -1843,6 +2161,7 @@ impl Peers {
                 draining: s.draining,
                 never: class == 1 && (s.budget.is_some_and(|b| size > b) || full),
                 class,
+                suspect: s.suspect,
                 no_room: class == 1 && s.free.is_some_and(|f| size > f),
                 no_files: class == 1 && m.entry.get("on_disk").and_then(Value::as_bool) == Some(false),
                 pref: 0,
@@ -1896,7 +2215,7 @@ impl Peers {
             key,
             auto: false,
             user,
-            first: std::cell::RefCell::new(first),
+            first: Mutex::new(first),
         })
     }
 
@@ -1986,8 +2305,15 @@ impl Peers {
                 c.7,
             )
         });
+        let mut order: Vec<usize> = cands.into_iter().map(|c| c.7).collect();
+        // (A machine that made no progress lately: after the others.)
+        let suspect = |at: &usize| match *at {
+            0 => self.suspect_here(model),
+            i => list[i - 1].is_suspect(),
+        };
+        order.sort_by_key(suspect);
         Some(Plan {
-            order: cands.into_iter().map(|c| c.7).collect(),
+            order,
             model: model.to_string(),
             key: None,
             auto: true,
@@ -2147,7 +2473,7 @@ impl Peers {
     /// until the guard is dropped.
     pub fn begin(self: &Arc<Self>, plan: &Plan, at: usize) -> KeyGuard {
         // (Counted there already when it is the machine the plan chose.)
-        let first = plan.first.borrow_mut().take();
+        let first = lock(&plan.first).take();
         match first {
             Some(g) if g.at == at => g,
             _ => self.guard(plan.key, at, &plan.model),
@@ -2178,10 +2504,20 @@ impl Peers {
         }
     }
 
-    /// Forwards the request to peer `at - 1`. `Err(None)`: the peer could not be reached (or
-    /// refused the key) before anything of a response arrived, so another machine may take the
-    /// request.
-    pub fn forward(self: &Arc<Self>, plan: &Plan, at: usize, req: &ApiRequest, path: &str) -> Result<Output, Option<ApiError>> {
+    /// Forwards the request to peer `at - 1`.
+    ///
+    /// [`Lost::Unreachable`]: the peer could not be reached (or refused the key) before the
+    /// request was sent. [`Lost::Silent`]: it took the request and nothing of an answer came
+    /// (the watch ended it for making no progress, [`Peer::watch`]; or the peer stopped
+    /// answering, or its connection ended): it was told to stop the request, and another
+    /// machine may run it.
+    ///
+    /// A streamed answer is passed on as it comes, but for its opening, which is held until
+    /// its first part ([`watch::Gate`]) when `rest` is given: should the peer make no progress
+    /// before that part, the request goes on with `rest` (the machines left), in the same
+    /// stream. Once part of the answer went out, a peer that stops ends the stream with an
+    /// error event: the answer is not started again, which would repeat it.
+    pub fn forward(self: &Arc<Self>, plan: &Plan, at: usize, req: &ApiRequest, path: &str, rest: Option<Rest>) -> Result<Output, Lost> {
         let peer = self.peers()[at - 1].clone();
         let unreachable = |e: &dyn std::fmt::Display| {
             let msg = format!("unreachable ({e})");
@@ -2209,17 +2545,31 @@ impl Peers {
         };
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let name = format!("{}-{conn}{}", self.me, if plan.user { FOR_USER } else { "" });
+        let kind = activity::kind_of(path).unwrap_or("chat");
+        let label = peer.label();
+        let _at = watch::at(format!("waiting for {label} to answer {path}"));
         // A cancel (the status page's) ends the connection, and with it the peer's work; so
-        // does the peer going away.
+        // does the peer going away, and the watch when the peer makes no progress.
         let task = activity::current();
         if let Some(t) = &task {
-            activity::set_peer(t, peer.label().trim_start_matches("peer "));
+            activity::set_peer(t, label.trim_start_matches("peer "));
         }
+        let flown = Arc::new(Flown {
+            name: name.clone(),
+            stream: Mutex::new(None),
+            started: Instant::now(),
+            phase: AtomicU8::new(0),
+            answer: Mutex::new(Instant::now()),
+            ended: Mutex::new(None),
+            reports: watch::reports(kind),
+        });
+        lock(&peer.flown).insert(conn, flown.clone());
         let mut ours = None;
         let mut each = |s: &TcpStream| {
             if let Ok(c) = s.try_clone() {
                 lock(&peer.conns).insert(conn, c);
             }
+            *lock(&flown.stream) = s.try_clone().ok();
             if let (Some(t), Ok(c)) = (&task, s.try_clone()) {
                 t.on_cancel(Box::new(move || {
                     let _ = c.shutdown(Shutdown::Both);
@@ -2248,7 +2598,19 @@ impl Peers {
             headers.push(("User-Agent", ua));
         }
         let cancelled = || task.as_ref().is_some_and(|t| t.cancelled());
-        let sent = peer.exchange(&req.method, &target, &headers, &req.body, None, &mut each);
+        // What the client is told when the peer took the request and nothing came of it.
+        let silent = |flown: &Flown, e: &dyn std::fmt::Display| match flown.ended() {
+            Some(why) => Lost::Silent(
+                true,
+                ApiError::new(504, format!("{label}: no progress ({why}); the request was cancelled there")).code("peer_stalled"),
+            ),
+            None => Lost::Silent(
+                false,
+                ApiError::new(502, format!("{label}: no response ({e})")).code("peer_unavailable"),
+            ),
+        };
+        let ended = || flown.ended().is_some() || cancelled();
+        let sent = peer.exchange(&req.method, &target, &headers, &req.body, None, &mut each, &ended);
         let mut flight = Flight {
             peer: peer.clone(),
             conn,
@@ -2262,28 +2624,24 @@ impl Peers {
             Err((false, e)) => {
                 flight.tell = false;
                 unreachable(&e);
-                return Err(None);
+                return Err(Lost::Unreachable);
             }
-            Err(_) if cancelled() => return Err(Some(activity::cancelled_error())),
-            Err((true, e)) => {
-                // (The request may have started there: not one to run again elsewhere.)
-                return Err(Some(
-                    ApiError::new(502, format!("{}: no response ({e})", peer.label())).code("peer_unavailable"),
-                ));
-            }
+            Err(_) if cancelled() => return Err(Lost::Failed(activity::cancelled_error())),
+            // (The request may have started there: it is told to stop, on the way out.)
+            Err((true, e)) => return Err(silent(&flown, &e)),
         };
+        flown.phase.store(1, Ordering::Relaxed);
         if reply.status == 401 || reply.status == 403 {
             flight.tell = false;
             let msg = "refuses this server's key (give the peer's --api-key as key=KEY)";
             // (The label before the state is locked: a member's reads that state.)
-            let label = peer.label();
             let mut st = lock(&peer.st);
             st.up = false;
             if st.error.as_deref() != Some(msg) {
                 eprintln!("[WARNING: {label} {msg}]");
                 st.error = Some(msg.into());
             }
-            return Err(None);
+            return Err(Lost::Unreachable);
         }
         peer.forwarded.fetch_add(1, Ordering::Relaxed);
         // It ran the model: loaded there now, whatever the last poll said.
@@ -2297,13 +2655,21 @@ impl Peers {
         if !streamed {
             let body = match reply.read_all(1 << 30) {
                 Ok(b) => b,
-                Err(_) if cancelled() => return Err(Some(activity::cancelled_error())),
+                Err(_) if cancelled() => return Err(Lost::Failed(activity::cancelled_error())),
                 Err(e) => {
-                    return Err(Some(
-                        ApiError::new(502, format!("{}: its response ended early ({e})", peer.label())).code("peer_unavailable"),
-                    ));
+                    return Err(match flown.ended() {
+                        Some(_) => silent(&flown, &e),
+                        None => Lost::Silent(
+                            false,
+                            ApiError::new(502, format!("{label}: its response ended early ({e})")).code("peer_unavailable"),
+                        ),
+                    });
                 }
             };
+            flown.answered();
+            if reply.status < 500 {
+                peer.proved();
+            }
             let (status, content_type) = (reply.status, std::mem::take(&mut reply.content_type));
             flight.done = peer.keep(reply);
             drop(flight);
@@ -2315,33 +2681,77 @@ impl Peers {
         }
         let events = reply.content_type.starts_with("text/event-stream");
         let anthropic = super::openai::is_anthropic_path(path);
-        let kind = activity::kind_of(path).unwrap_or("chat");
-        let addr = peer.label();
+        let model = plan.model.clone();
         Ok(Output::Stream {
             content_type: reply.content_type.clone(),
             producer: Box::new(move |sink| {
-                let mut flight = flight;
+                let _at = watch::at(format!("reading {label}'s answer"));
+                let mut flight = Some(flight);
+                let mut gate = watch::Gate::new(events, rest.is_some());
                 let mut buf = Vec::with_capacity(16 << 10);
-                loop {
+                let lost = loop {
                     buf.clear();
                     match reply.read(&mut buf) {
                         Ok(true) => {
-                            if !sink(&buf) {
-                                break;
+                            let (ok, moved) = gate.push(&buf, sink);
+                            if moved {
+                                if flown.phase.load(Ordering::Relaxed) < 2
+                                    && let Some(f) = &flight
+                                {
+                                    f.peer.proved();
+                                }
+                                flown.answered();
+                            }
+                            if !ok {
+                                return;
                             }
                         }
                         Ok(false) => {
-                            flight.done = flight.peer.keep(reply);
-                            break;
-                        }
-                        Err(e) => {
-                            if events {
-                                let e = ApiError::new(502, format!("{addr}: its response ended early ({e})")).code("peer_unavailable");
-                                sink(super::error_event(&e, kind, anthropic).as_bytes());
+                            gate.finish(sink);
+                            if let Some(mut f) = flight.take() {
+                                f.done = f.peer.keep(reply);
                             }
-                            break;
+                            return;
                         }
+                        Err(e) => break e,
                     }
+                };
+                // (The peer is told to stop the request, whatever follows.)
+                drop(flight.take());
+                // (Cancelled here: the sink ends the stream with the cancel's own event, at this
+                // write.)
+                if activity::cancelled() {
+                    gate.finish(sink);
+                    if activity::current().is_some_and(|t| t.cancelled()) {
+                        sink(&[]);
+                    }
+                    return;
+                }
+                let why = flown.ended();
+                // Nothing of the answer went out: the request runs on the machines left.
+                if !gate.committed
+                    && let Some(rest) = rest
+                {
+                    eprintln!(
+                        "[WARNING: {model}: {label} {} before any of its answer: the request goes to another machine]",
+                        why.as_deref()
+                            .map_or_else(|| format!("stopped answering ({lost})"), |w| format!("made no progress ({w})"))
+                    );
+                    return rest(sink);
+                }
+                gate.finish(sink);
+                if events {
+                    let e = match why {
+                        Some(w) => ApiError::new(
+                            504,
+                            format!(
+                                "{label} stopped producing this answer ({w}): the request was cancelled there, and the answer ends here"
+                            ),
+                        )
+                        .code("peer_stalled"),
+                        None => ApiError::new(502, format!("{label}: its response ended early ({lost})")).code("peer_unavailable"),
+                    };
+                    sink(super::error_event(&e, kind, anthropic).as_bytes());
                 }
             }),
         })
@@ -2432,6 +2842,16 @@ pub(crate) fn node_json(api: &Api) -> Value {
             "limit": api.models.limit,
         },
         "models": entries,
+        // The requests other servers sent here, by the names they gave them: where each is,
+        // and how long it has made no progress (what the sender's watch reads: [`Peer::watch`]).
+        "work": api.activity.watched().iter().filter_map(|(_, r, idle)| {
+            Some(json!({
+                "origin": r.origin.as_deref()?,
+                "stage": r.stage.as_str(),
+                "tokens": r.tokens,
+                "idle_ms": (idle * 1e3) as u64,
+            }))
+        }).collect::<Vec<_>>(),
         "peers": api.peers.status_json(),
     });
     api.cluster.advert(api, &mut node);
@@ -2479,6 +2899,7 @@ mod tests {
     fn ranking() {
         let c = |at: usize, class: u8, version: &str| Cand {
             draining: false,
+            suspect: false,
             never: false,
             class,
             no_room: false,
@@ -2544,6 +2965,12 @@ mod tests {
         newer.pref = 0;
         older.draining = true;
         assert_eq!(order(vec![older, newer]), [1]);
+        // A machine that made no progress lately comes after every other, whatever it has
+        // loaded, and stays in the order: it is what the request falls back on.
+        let (mut stuck, fresh) = (c(0, 0, "1"), c(1, 1, "1"));
+        stuck.suspect = true;
+        assert_eq!(order(vec![stuck, fresh]), [1, 0]);
+        assert_eq!(order(vec![stuck]), [0]);
     }
 
     /// A peer's requests that are somebody else's: by what it says of whose they are, whatever

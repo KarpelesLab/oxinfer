@@ -66,6 +66,7 @@ pub mod tls;
 pub mod tls_client;
 mod tools;
 mod video;
+pub mod watch;
 pub mod web;
 
 pub use activity::{RequestInfo, Stage as RequestStage};
@@ -422,6 +423,10 @@ pub struct ServerOptions {
     /// server's own [`ServerOptions::api_key`]); a peer that answers without a key is not used.
     /// See docs/cluster.md.
     pub peers: Vec<PeerSpec>,
+    /// How long a request may go without a sign of progress, and what is done then (keys
+    /// `stall_accept`, `stall_first`, `stall_token`, `stall_load`, `failover`, `suspect`): see
+    /// [`watch::WatchOptions`] and docs/cluster.md.
+    pub watch: watch::WatchOptions,
     /// The cluster this server is a member of (keys `cluster`, `cluster_listen`, `cluster_dir`,
     /// `join`, `cluster_secret`, `cluster_advertise`): see [`cluster::ClusterOptions`] and
     /// docs/cluster.md.
@@ -488,6 +493,7 @@ impl Default for ServerOptions {
             learn_dir: Some(default_learn_dir()),
             opencode_context: None,
             peers: Vec::new(),
+            watch: Default::default(),
             cluster: Default::default(),
             fhe: false,
             fhe_insecure: false,
@@ -554,6 +560,12 @@ impl ServerOptions {
         "idle_unload_min",
         "learn_dir",
         "opencode_context",
+        "stall_accept",
+        "stall_first",
+        "stall_token",
+        "stall_load",
+        "failover",
+        "suspect",
         "peer",
         "cluster",
         "cluster_resume",
@@ -682,6 +694,9 @@ impl ServerOptions {
                 }
             }
             "peer" | "peers" => self.peers.push(PeerSpec::parse(value)?),
+            "stall_accept" | "stall_first" | "stall_token" | "stall_load" | "failover" | "suspect" => {
+                self.watch.set(key, value)?;
+            }
             "cluster" => {
                 self.cluster.enabled = parse_bool(key, value)?;
                 self.cluster.resume &= self.cluster.enabled;
@@ -1038,6 +1053,9 @@ pub struct Api {
     keys: keys::Keys,
     /// The TLS of the listeners serving this API, once there are some ([`http::start`]).
     tls: std::sync::OnceLock<Arc<tls::Tls>>,
+    /// For the tests: where this server's requests stop ([`watch::Hang`]).
+    #[cfg(test)]
+    pub(crate) hang: std::sync::Mutex<Option<watch::Hang>>,
 }
 
 impl Api {
@@ -1082,6 +1100,8 @@ impl Api {
                 .fhe
                 .then(|| fhe::State::new(opts.fhe_dir.clone().unwrap_or_else(fhe::default_dir), opts.fhe_insecure)),
             tls: Default::default(),
+            #[cfg(test)]
+            hang: Default::default(),
             peers,
             cluster,
             models,
@@ -1124,6 +1144,8 @@ impl Api {
         let cluster = Arc::downgrade(&api.cluster);
         api.models
             .set_outside(Box::new(move || cluster.upgrade().map_or(0, |c| c.auto.tail_bytes())));
+        // The requests that make no progress ([`watch`]).
+        watch::start(&api);
         // The peers' state before the first request, then kept current: each peer by a thread
         // of its own.
         api.peers.start();
@@ -1293,6 +1315,7 @@ impl Api {
     /// Handles one request.
     pub fn handle(self: &Arc<Self>, req: &ApiRequest) -> Output {
         let t0 = std::time::Instant::now();
+        let _at = watch::at(format!("{} {}", req.method, req.path));
         let out = match self.route(req) {
             Ok(o) => o,
             // Anthropic's clients read errors in Anthropic's shape (a missing key, a body too large).
@@ -1349,6 +1372,14 @@ impl Api {
         }
         if access == keys::Access::User {
             return self.route_user(req, &path);
+        }
+        // What the requests and the threads are doing, for an admin: answered before anything
+        // that reads the models' or the members' state, which may be what is stuck.
+        if path == "/v1/debug/threads" && req.method.eq_ignore_ascii_case("GET") {
+            if access != keys::Access::Admin || !self.admin_for(req) {
+                return Err(ApiError::new(403, "GET /v1/debug/threads is an admin's").code("forbidden"));
+            }
+            return Ok(Output::Full(ApiResponse::json(200, &watch::threads_json(self))));
         }
         if let Some(out) = keys::route(self, req, &path) {
             return out;
@@ -1494,7 +1525,11 @@ impl Api {
         // A model that fits no member whole is split between two (the first layers here).
         cluster::auto::split_for(self, req, &path, req.forwarded.is_some())?;
         // Where it runs: here, or on a peer.
-        let plan = self.peers.plan(self, req, &path, user);
+        #[cfg(test)]
+        if req.forwarded.is_some() && activity::kind_of(&path).is_some() {
+            watch::hook(self, watch::Point::Accept, 0);
+        }
+        let plan = self.peers.plan(self, req, &path, user).map(Arc::new);
         if plan.as_ref().is_none_or(|p| p.order.first() == Some(&0) && !p.auto) {
             self.admit(req, user)?;
         }
@@ -1513,6 +1548,7 @@ impl Api {
             req.forwarded.clone(),
         );
         let scope = activity::enter(&reg.task);
+        let _at = watch::at(format!("running {}", reg.task.id));
         // A panic of the model's code (the other half of a split model gone, say) is the
         // request's error, not a connection that closes without a word.
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(plan.as_ref(), req, &path)))
@@ -1533,6 +1569,7 @@ impl Api {
                         let _guard = guard;
                         let task = reg.task.clone();
                         let _scope = activity::enter(&task);
+                        let _at = watch::at(format!("the stream of {}", task.id));
                         // A cancel ends the body at its next write, with an error event.
                         let mut told = false;
                         let failed = {
@@ -1576,7 +1613,11 @@ impl Api {
     /// Runs a request where its plan says ([`peer::Peers::plan`]; None: here): on the first
     /// machine of the plan that can be reached, and for a model listed on request, that takes
     /// it. The guard counts the conversation's request until the response is done.
-    fn run(self: &Arc<Self>, plan: Option<&peer::Plan>, req: &ApiRequest, path: &str) -> ApiResult<(Output, Option<peer::KeyGuard>)> {
+    ///
+    /// A machine that takes the request and makes no progress with it ([`watch`]) is given
+    /// up while nothing of the answer went out: the request is cancelled there and runs on the
+    /// next machine of the plan, on at most [`watch::WatchOptions::failover`] more machines.
+    fn run(self: &Arc<Self>, plan: Option<&Arc<peer::Plan>>, req: &ApiRequest, path: &str) -> ApiResult<(Output, Option<peer::KeyGuard>)> {
         let Some(plan) = plan else {
             return self.dispatch(req, path).map(|o| (o, None));
         };
@@ -1588,12 +1629,49 @@ impl Api {
                 "no machine that answers now has it loaded or on its disk",
             ));
         }
+        // (A streamed answer that stops before its first part goes on from its own thread,
+        // which needs the request for as long: only where that can happen.)
+        let streams = activity::kind_of(path).is_some_and(watch::reports);
+        let owned = (plan.order.len() > 1 && self.opts.watch.failover > 0 && streams).then(|| Arc::new(req.clone()));
+        self.run_from(plan, 0, 0, req, owned.as_ref(), path)
+    }
+
+    /// [`Api::run`] from machine `from` of the plan's order, `gave_up` machines having made no
+    /// progress with the request so far.
+    fn run_from(
+        self: &Arc<Self>,
+        plan: &Arc<peer::Plan>,
+        from: usize,
+        gave_up: usize,
+        req: &ApiRequest,
+        owned: Option<&Arc<ApiRequest>>,
+        path: &str,
+    ) -> ApiResult<(Output, Option<peer::KeyGuard>)> {
         // A machine without the memory or the disk for a model listed on request, or that
-        // cannot fetch it, passes the request on.
-        let pass = |status: u16| plan.auto && matches!(status, 404 | 507);
+        // cannot fetch it, passes the request on; so does any machine whose memory is held by
+        // what it cannot unload now.
+        let pass = |status: u16| status == 507 || (plan.auto && status == 404);
         let mut last: Option<ApiError> = None;
-        for (n, &at) in plan.order.iter().enumerate() {
+        let mut gave_up = gave_up;
+        for n in from..plan.order.len() {
+            let at = plan.order[n];
             let more = n + 1 < plan.order.len();
+            // Whether another machine takes the request when this one makes no progress.
+            let onward = more && gave_up < self.opts.watch.failover;
+            if gave_up > 0 && self.opts.log {
+                eprintln!(
+                    "[{}: attempt {} of the request, on {}]",
+                    plan.model,
+                    gave_up + 1,
+                    self.peers.label_of(at)
+                );
+            }
+            // What a streamed answer that stops before its first part goes on with.
+            let rest = |api: &Arc<Api>| -> Option<peer::Rest> {
+                let (api, plan, req, path) = (api.clone(), plan.clone(), owned.filter(|_| onward)?.clone(), path.to_string());
+                let rest: peer::Rest = Box::new(move |sink| api.run_rest(&plan, n + 1, gave_up + 1, &req, &path, sink));
+                Some(rest)
+            };
             if at == 0 {
                 if plan.auto || n > 0 {
                     match self.admit(req, plan.user) {
@@ -1605,10 +1683,23 @@ impl Api {
                     }
                 }
                 let guard = self.peers.begin(plan, 0);
-                return self.dispatch(req, path).map(|o| (o, Some(guard)));
+                match self.run_here(plan, req, owned.filter(|_| onward), path, rest(self)) {
+                    Ok(o) => return Ok((o, Some(guard))),
+                    Err((true, e)) => {
+                        gave_up += 1;
+                        last = Some(e);
+                        if !onward {
+                            break;
+                        }
+                    }
+                    // (Refused for want of memory before anything was sent.)
+                    Err((false, e)) if more && pass(e.status) => last = Some(e),
+                    Err((false, e)) => return Err(e),
+                }
+                continue;
             }
             let guard = self.peers.begin(plan, at);
-            match self.peers.forward(plan, at, req, path) {
+            match self.peers.forward(plan, at, req, path, rest(self)) {
                 Ok(Output::Full(r)) if more && pass(r.status) => {
                     let msg = serde_json::from_slice::<Value>(&r.body)
                         .ok()
@@ -1617,8 +1708,23 @@ impl Api {
                     last = Some(ApiError::new(r.status, msg));
                 }
                 Ok(o) => return Ok((o, Some(guard))),
-                Err(Some(e)) => return Err(e),
-                Err(None) => {}
+                Err(peer::Lost::Failed(e)) => return Err(e),
+                Err(peer::Lost::Unreachable) => {}
+                // It took the request and nothing came of it: the next machine, while one is
+                // left and may be tried.
+                Err(peer::Lost::Silent(stalled, e)) => {
+                    eprintln!(
+                        "[WARNING: {}: {}{}]",
+                        plan.model,
+                        e.message,
+                        if onward { ": the request goes to another machine" } else { "" }
+                    );
+                    gave_up += stalled as usize;
+                    last = Some(e);
+                    if !onward {
+                        break;
+                    }
+                }
             }
         }
         Err(last.unwrap_or_else(|| {
@@ -1626,6 +1732,172 @@ impl Api {
                 .param("model")
                 .code("peer_unavailable")
         }))
+    }
+
+    /// The rest of a streamed request whose machine made no progress before the answer's first
+    /// part: the machines left of its plan, written to the same stream (an error as the
+    /// stream's error event).
+    fn run_rest(self: &Arc<Self>, plan: &Arc<peer::Plan>, from: usize, gave_up: usize, req: &Arc<ApiRequest>, path: &str, sink: Sink) {
+        let kind = activity::kind_of(path).unwrap_or("chat");
+        let anthropic = openai::is_anthropic_path(path);
+        let fail = |sink: Sink, e: &ApiError| {
+            sink(error_event(e, kind, anthropic).as_bytes());
+        };
+        match self.run_from(plan, from, gave_up, req, Some(req), path) {
+            Ok((Output::Stream { producer, .. }, _guard)) => producer(sink),
+            // (An answer that is not a stream, to a request that asked for one: an error.)
+            Ok((Output::Full(r), _)) => {
+                let msg = serde_json::from_slice::<Value>(&r.body)
+                    .ok()
+                    .and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_else(|| format!("status {}", r.status));
+                fail(sink, &ApiError::new(r.status.max(400), msg));
+            }
+            Err(e) => fail(sink, &e),
+        }
+    }
+
+    /// Runs a request on this machine. With `owned` (another machine can take the request,
+    /// [`Api::run_from`]), it runs on a thread of its own, which this one watches: a request
+    /// that the watch marks as stuck ([`watch`]) before anything of its answer went out is
+    /// taken from that thread ([`activity::Task::abandon`]), and the error says so (`true`:
+    /// the next machine takes it); a streamed answer goes on with `rest` instead. The thread
+    /// that is stuck stays so: nothing can end it from outside.
+    fn run_here(
+        self: &Arc<Self>,
+        plan: &peer::Plan,
+        req: &ApiRequest,
+        owned: Option<&Arc<ApiRequest>>,
+        path: &str,
+        rest: Option<peer::Rest>,
+    ) -> Result<Output, (bool, ApiError)> {
+        let (Some(owned), Some(task)) = (owned, activity::current()) else {
+            return self.dispatch(req, path).map_err(|e| (false, e));
+        };
+        let every = std::time::Duration::from_millis(50);
+        let model = plan.model.clone();
+        // The request made no progress here: its thread is told to stop and left behind.
+        let give_up = {
+            let (api, task, model) = (self.clone(), task.clone(), model.clone());
+            move || {
+                let r = task.snapshot();
+                let why = format!(
+                    "{}{} for {:.0} s",
+                    r.stage.as_str(),
+                    if r.note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {}", r.note)
+                    },
+                    r.idle
+                );
+                task.abandon();
+                activity::reenter();
+                api.peers.mark_here(&model, api.opts.watch.suspect, &why);
+                why
+            }
+        };
+        let stuck = |task: &activity::Task| task.snapshot().stalled.is_some();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fetch = keys::no_fetch_now();
+        {
+            let (api, req, path, task, tx) = (self.clone(), owned.clone(), path.to_string(), task.clone(), tx.clone());
+            let spawned = std::thread::Builder::new().name("oxinfer-run".into()).spawn(move || {
+                let _scope = activity::enter(&task);
+                let _at = watch::at(format!("running {} here", task.id));
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    keys::no_fetch_if(fetch, || api.dispatch(&req, &path))
+                }));
+                let _ = tx.send(out);
+            });
+            if spawned.is_err() {
+                return Err((false, ApiError::new(503, "no thread could be started for the request")));
+            }
+        }
+        let out = loop {
+            match rx.recv_timeout(every) {
+                Ok(Ok(out)) => break out,
+                Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if stuck(&task) => {
+                    let why = give_up();
+                    return Err((
+                        true,
+                        ApiError::new(504, format!("this machine made no progress with the request ({why})")).code("stalled"),
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err((false, ApiError::new(500, "the request's thread ended without an answer")));
+                }
+            }
+        };
+        let (content_type, producer) = match out {
+            Ok(Output::Stream { content_type, producer }) => (content_type, producer),
+            Ok(full) => {
+                self.peers.proved_here(&plan.model);
+                return Ok(full);
+            }
+            Err(e) => return Err((false, e)),
+        };
+        let Some(rest) = rest else {
+            return Ok(Output::Stream { content_type, producer });
+        };
+        // A streamed answer: its producer on a thread of its own, its bytes passed on from
+        // here, the opening held until the answer's first part ([`watch::Gate`]).
+        let events = content_type.starts_with("text/event-stream");
+        let api = self.clone();
+        Ok(Output::Stream {
+            content_type,
+            producer: Box::new(move |sink| {
+                let Some(task) = activity::current() else { return producer(sink) };
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, Box<dyn std::any::Any + Send>>>(64);
+                let inner = {
+                    let task = task.clone();
+                    std::thread::Builder::new().name("oxinfer-run".into()).spawn(move || {
+                        let _scope = activity::enter(&task);
+                        let _at = watch::at(format!("the stream of {} here", task.id));
+                        let tx2 = tx.clone();
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            keys::no_fetch_if(fetch, || producer(&mut |b: &[u8]| tx2.send(Ok(b.to_vec())).is_ok()))
+                        }));
+                        if let Err(panic) = r {
+                            let _ = tx.send(Err(panic));
+                        }
+                    })
+                };
+                if inner.is_err() {
+                    return;
+                }
+                let mut gate = watch::Gate::new(events, true);
+                loop {
+                    match rx.recv_timeout(every) {
+                        Ok(Ok(bytes)) => {
+                            let (ok, moved) = gate.push(&bytes, sink);
+                            if moved {
+                                api.peers.proved_here(&model);
+                            }
+                            if !ok {
+                                return;
+                            }
+                        }
+                        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            gate.finish(sink);
+                            return;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !gate.committed && stuck(&task) => {
+                            let why = give_up();
+                            eprintln!(
+                                "[WARNING: {model}: this machine made no progress ({why}) before any of the answer: the request goes to another machine]"
+                            );
+                            drop(rx);
+                            return rest(sink);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+            }),
+        })
     }
 
     /// Runs a request on its endpoint.

@@ -75,8 +75,10 @@ const REVERSE_MAX: usize = 2 * REVERSE_POOL;
 /// The longest a parked reverse link may take to say it is still there, when it is taken.
 const TAKE: Duration = Duration::from_secs(3);
 
+#[track_caller]
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    // (In the tests: a lock that is never given back is a panic that says where.)
+    super::watch::lock(m)
 }
 
 fn io_err(msg: impl Into<String>) -> std::io::Error {
@@ -2902,6 +2904,7 @@ impl Cluster {
             every: Option<Duration>,
             forwarded: u64,
             inflight: usize,
+            suspect: Value,
         }
         let (enabled, listen, my_id, mut rows, seeds) = {
             let st = lock(&self.st);
@@ -2966,6 +2969,7 @@ impl Cluster {
                         every: Some(m.peer.beat().0),
                         forwarded,
                         inflight,
+                        suspect: m.peer.suspect_json(),
                     }
                 })
                 .collect();
@@ -3006,6 +3010,11 @@ impl Cluster {
                 every: None,
                 forwarded: 0,
                 inflight: 0,
+                // (Of this member: the models whose requests made no progress here.)
+                suspect: match api.peers.suspects_here_json() {
+                    Value::Object(o) if o.is_empty() => Value::Null,
+                    o => json!({"models": o}),
+                },
             },
         );
         let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
@@ -3108,6 +3117,7 @@ impl Cluster {
                 "reverse": r.reverse,
                 "forwarded": r.forwarded,
                 "inflight": r.inflight,
+                "suspect": r.suspect,
             }));
         }
         let tally = &api.peers.tally;

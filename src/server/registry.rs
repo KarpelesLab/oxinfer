@@ -455,6 +455,7 @@ impl ChatLease<'_> {
             }
             if first {
                 activity::set_stage(activity::Stage::Queued);
+                activity::note("waiting for a free session of the model");
                 first = false;
             }
             if let Some(on) = on.as_mut()
@@ -479,6 +480,7 @@ impl ChatLease<'_> {
             let h = engine.cancel_handle();
             t.on_cancel(Box::new(move || h.cancel()));
             activity::set_stage(activity::Stage::Generating);
+            activity::note("in the model's engine");
         }
         Ok(engine)
     }
@@ -946,6 +948,7 @@ impl Registry {
             // In use: say so every two seconds until it is free.
             (on, Err(std::sync::TryLockError::WouldBlock)) => {
                 activity::set_stage(activity::Stage::Queued);
+                activity::note("waiting for the model, which another request or a load holds");
                 let mut next = std::time::Instant::now();
                 loop {
                     if activity::cancelled() {
@@ -1035,6 +1038,7 @@ impl Registry {
                 t.on_cancel(h);
             }
             activity::set_stage(activity::Stage::Generating);
+            activity::note("in the model's code");
         }
         entry.last_used.store(self.clock.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
         entry.used_at.store(now_ms(), Ordering::Relaxed);
@@ -1357,6 +1361,7 @@ impl Registry {
     }
 
     fn load(&self, e: &Entry, kind: Kind, image: Option<ImageKind>) -> Result<Loaded> {
+        activity::note("waiting for another load to end");
         let _l = lock(&self.loading);
         let spec = &e.spec;
         let split = lock(&e.split).clone();
@@ -1369,6 +1374,7 @@ impl Registry {
         // Chat models go to the GPU unless told otherwise; the device memory they take is
         // measured around the load.
         let gpu = kind == Kind::Chat && spec.option("device").is_none_or(|d| !d.eq_ignore_ascii_case("cpu"));
+        activity::note("unloading idle models to make room");
         self.make_room_for(Some(e), est.min(budget), gpu);
         // What cannot be unloaded stays: the model is not loaded beside it beyond what the
         // machine may hold (docs/server.md).
@@ -1383,6 +1389,7 @@ impl Registry {
         }
         self.loading_bytes.store(est, Ordering::Relaxed);
         let _reserved = Reserved(&self.loading_bytes);
+        activity::note("reading the model into memory");
         let vram_before = device_memory();
         if self.log {
             eprintln!("[loading {} ({}, ~{:.1} GB)]", spec.id, kind.as_str(), est as f64 / 1e9);
@@ -1796,8 +1803,10 @@ fn wrong_kind(id: &str, kind: Kind, want: Kind) -> ApiError {
     .param("model")
 }
 
+#[track_caller]
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+    // (In the tests: a lock that is never given back is a panic that says where.)
+    super::watch::lock(m)
 }
 
 /// The small files of a repository that its kind is told from.

@@ -17,8 +17,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+#[track_caller]
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+    // (In the tests: a lock that is never given back is a panic that says where.)
+    super::watch::lock(m)
 }
 
 /// Finished requests kept for the status page.
@@ -71,6 +73,22 @@ struct TaskState {
     peer: Option<String>,
     /// The name the server that forwarded the request here gave it.
     origin: Option<String>,
+    /// When it last made progress: a stage begun, prompt tokens read, a token, a step, bytes
+    /// fetched ([`super::watch`] takes a request without any for too long as stuck).
+    progress: Instant,
+    /// Counts those signs of progress.
+    seq: u64,
+    /// What it waits on, in a few words (the warning of a stuck request, the thread dump).
+    note: &'static str,
+    /// Since when it is taken as stuck (None: it is not).
+    stalled: Option<Instant>,
+}
+
+impl TaskState {
+    fn moved(&mut self) {
+        self.progress = Instant::now();
+        self.seq += 1;
+    }
 }
 
 /// A tracked request.
@@ -92,6 +110,9 @@ pub(crate) struct Task {
     hooks: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
     /// The server's count of generated tokens ([`Activity::tokens_total`]).
     total: Arc<AtomicU64>,
+    /// Counts the times the request was taken from the thread that ran it ([`Task::abandon`]):
+    /// a thread that entered it before is no longer its thread.
+    attempt: AtomicU64,
 }
 
 impl Task {
@@ -119,6 +140,40 @@ impl Task {
         lock(&self.hooks).push(hook);
     }
 
+    /// Takes the request from the thread that runs it, which makes no progress: that thread is
+    /// told to stop (the engine's cancel handle, the connection it waits on) and what it does
+    /// from now on is not the request's any more. The request itself is not cancelled: another
+    /// thread, which enters it anew ([`enter`]), runs it elsewhere. Only before anything of
+    /// its answer was sent.
+    pub fn abandon(&self) {
+        self.attempt.fetch_add(1, Ordering::SeqCst);
+        let hooks = std::mem::take(&mut *lock(&self.hooks));
+        for h in &hooks {
+            h();
+        }
+        let mut s = self.state();
+        s.stage = Stage::Starting;
+        (s.prompt, s.step, s.download, s.peer) = (None, None, None, None);
+        (s.tokens, s.first_token, s.last_token) = (0, None, None);
+        (s.stalled, s.note) = (None, "");
+        s.moved();
+    }
+
+    /// Marks the request as stuck, or as moving again; true when that changed.
+    pub fn set_stalled(&self, stalled: bool) -> bool {
+        let mut s = self.state();
+        if s.stalled.is_some() == stalled {
+            return false;
+        }
+        s.stalled = stalled.then(Instant::now);
+        true
+    }
+
+    /// The request as listed.
+    pub fn snapshot(&self) -> RequestInfo {
+        self.info()
+    }
+
     fn info(&self) -> RequestInfo {
         let s = self.state();
         let rate = match (s.first_token, s.last_token) {
@@ -141,6 +196,10 @@ impl Task {
             download: s.download,
             peer: s.peer.clone(),
             origin: s.origin.clone(),
+            idle: s.progress.elapsed().as_secs_f64(),
+            seq: s.seq,
+            note: s.note,
+            stalled: s.stalled.map(|t| t.elapsed().as_secs_f64()),
             client: self.client.clone(),
             user_agent: self.user_agent.clone(),
             cancelling: self.cancelled(),
@@ -183,6 +242,14 @@ pub struct RequestInfo {
     pub peer: Option<String>,
     /// The name the server that forwarded the request here gave it (None: a client's own).
     pub origin: Option<String>,
+    /// Seconds since it last made progress, and a count of its signs of progress.
+    pub idle: f64,
+    pub seq: u64,
+    /// What it waits on, in a few words (empty: nothing said).
+    pub note: &'static str,
+    /// Taken as stuck (it made no progress for longer than the server's limits), for how many
+    /// seconds.
+    pub stalled: Option<f64>,
 }
 
 impl RequestInfo {
@@ -205,6 +272,9 @@ impl RequestInfo {
             "user_agent": self.user_agent,
             "cancelling": self.cancelling,
             "peer": self.peer,
+            "idle": (self.idle * 10.0).round() / 10.0,
+            "waiting_on": (!self.note.is_empty()).then_some(self.note),
+            "stalled": self.stalled.map(|s| s.round()),
         })
     }
 }
@@ -337,9 +407,14 @@ impl Activity {
                 download: None,
                 peer: None,
                 origin,
+                progress: Instant::now(),
+                seq: 0,
+                note: "",
+                stalled: None,
             }),
             hooks: Mutex::new(Vec::new()),
             total: self.tokens.clone(),
+            attempt: AtomicU64::new(0),
         });
         lock(&self.tasks).push(task.clone());
         self.notify();
@@ -353,6 +428,31 @@ impl Activity {
     /// The requests in flight, oldest first.
     pub fn requests(&self) -> Vec<RequestInfo> {
         lock(&self.tasks).iter().map(|t| t.info()).collect()
+    }
+
+    /// The requests in flight with their tasks, and for each the seconds without progress that
+    /// count: its own, or for a request that waits for its model, those of the requests of that
+    /// model that run here (it waits for them; alone, its own).
+    pub fn watched(&self) -> Vec<(Arc<Task>, RequestInfo, f64)> {
+        let tasks: Vec<Arc<Task>> = lock(&self.tasks).clone();
+        let infos: Vec<RequestInfo> = tasks.iter().map(|t| t.info()).collect();
+        let base = |r: &RequestInfo| r.model.as_deref().map(|m| super::learn::base_model(m).to_string());
+        let idle: Vec<f64> = infos
+            .iter()
+            .map(|r| {
+                if r.stage != Stage::Queued {
+                    return r.idle;
+                }
+                let model = base(r);
+                infos
+                    .iter()
+                    .filter(|o| o.peer.is_none() && o.stage != Stage::Queued && base(o) == model)
+                    .map(|o| o.idle)
+                    .fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.min(b))))
+                    .unwrap_or(r.idle)
+            })
+            .collect();
+        tasks.into_iter().zip(infos).zip(idle).map(|((t, i), d)| (t, i, d)).collect()
     }
 
     /// Cancels request `id`: false when no such request is in flight.
@@ -430,15 +530,17 @@ pub(crate) fn cancelled_error() -> ApiError {
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<Arc<Task>>> = const { RefCell::new(None) };
+    /// This thread's request, and which of its attempts the thread runs ([`Task::abandon`]).
+    static CURRENT: RefCell<Option<(Arc<Task>, u64)>> = const { RefCell::new(None) };
 }
 
 /// Makes `task` this thread's current request until the guard drops.
 pub(crate) fn enter(task: &Arc<Task>) -> Scope {
-    Scope(CURRENT.with(|c| c.replace(Some(task.clone()))))
+    let attempt = task.attempt.load(Ordering::SeqCst);
+    Scope(CURRENT.with(|c| c.replace(Some((task.clone(), attempt)))))
 }
 
-pub(crate) struct Scope(Option<Arc<Task>>);
+pub(crate) struct Scope(Option<(Arc<Task>, u64)>);
 
 impl Drop for Scope {
     fn drop(&mut self) {
@@ -449,24 +551,53 @@ impl Drop for Scope {
 
 /// This thread's request, if it runs one.
 pub(crate) fn current() -> Option<Arc<Task>> {
-    CURRENT.with(|c| c.borrow().clone())
+    CURRENT.with(|c| c.borrow().as_ref().map(|t| t.0.clone()))
 }
 
+/// This thread goes on with its request after taking it from the thread that ran it
+/// ([`Task::abandon`]).
+pub(crate) fn reenter() {
+    CURRENT.with(|c| {
+        if let Some((t, attempt)) = c.borrow_mut().as_mut() {
+            *attempt = t.attempt.load(Ordering::SeqCst);
+        }
+    })
+}
+
+/// `f` on this thread's request, while the request is still this thread's.
 fn with_current(f: impl FnOnce(&Task)) {
     CURRENT.with(|c| {
-        if let Some(t) = c.borrow().as_ref() {
+        if let Some((t, attempt)) = c.borrow().as_ref()
+            && t.attempt.load(Ordering::SeqCst) == *attempt
+        {
             f(t)
         }
     })
 }
 
-/// Whether this thread's request was cancelled.
+/// Whether this thread's request was cancelled, or taken from this thread ([`Task::abandon`]).
 pub(crate) fn cancelled() -> bool {
-    CURRENT.with(|c| c.borrow().as_ref().is_some_and(|t| t.cancelled()))
+    CURRENT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|(t, attempt)| t.cancelled() || t.attempt.load(Ordering::SeqCst) != *attempt)
+    })
 }
 
 pub(crate) fn set_stage(stage: Stage) {
-    with_current(|t| t.state().stage = stage);
+    with_current(|t| {
+        let mut s = t.state();
+        if s.stage != stage {
+            s.stage = stage;
+            s.moved();
+        }
+    });
+}
+
+/// What this thread's request waits on now, in a few words (shown with a request that makes no
+/// progress, and in `GET /v1/debug/threads`).
+pub(crate) fn note(what: &'static str) {
+    with_current(|t| t.state().note = what);
 }
 
 pub(crate) fn set_model(model: &str) {
@@ -478,6 +609,7 @@ pub(crate) fn set_peer(task: &Task, addr: &str) {
     let mut s = task.state();
     s.peer = Some(addr.to_string());
     s.stage = Stage::Generating;
+    s.moved();
 }
 
 pub(crate) fn set_stream(task: &Task) {
@@ -489,6 +621,9 @@ pub(crate) fn set_stream(task: &Task) {
 pub(crate) fn download(done: u64, total: Option<u64>) {
     with_current(|t| {
         let mut s = t.state();
+        if s.stage != Stage::Downloading || s.download.is_none_or(|d| d.0 != done) {
+            s.moved();
+        }
         s.stage = Stage::Downloading;
         s.download = Some((done, total));
     });
@@ -498,6 +633,9 @@ pub(crate) fn download(done: u64, total: Option<u64>) {
 pub(crate) fn prompt(done: usize, total: usize) {
     with_current(|t| {
         let mut s = t.state();
+        if s.stage != Stage::Prompt || s.prompt != Some((done, total)) {
+            s.moved();
+        }
         s.stage = Stage::Prompt;
         s.prompt = Some((done, total));
     });
@@ -513,6 +651,7 @@ pub(crate) fn token() {
         t.total.fetch_add(1, Ordering::Relaxed);
         s.first_token.get_or_insert(now);
         s.last_token = Some(now);
+        s.moved();
     });
 }
 
@@ -522,6 +661,7 @@ pub(crate) fn step(done: usize, total: usize) {
         let mut s = t.state();
         s.stage = Stage::Generating;
         s.step = Some((done, total));
+        s.moved();
     });
 }
 

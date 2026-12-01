@@ -82,6 +82,7 @@ fn seats(api: &Api) -> Vec<Seat> {
             far: 0,
             free: api.memory_free(),
             budget: api.models.budget(),
+            suspect: false,
             held: Some(api.models.held()),
             limit: api.models.limit,
         }),

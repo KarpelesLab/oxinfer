@@ -221,6 +221,20 @@ impl Auto {
         lock(&self.st).fronts.iter().find(|f| f.model == id).map(|f| f.worker.clone())
     }
 
+    /// A request of model `id`, whose first layers are here, made no progress: the member that
+    /// runs its last layers is taken for gone, and the split is ended at the next tick as for
+    /// a member that died. False when `id` is not a model split from here.
+    pub fn fail_front(&self, id: &str, why: &str) -> bool {
+        let front = lock(&self.st).fronts.iter().find(|f| f.model == id && !f.external).cloned();
+        match front {
+            Some(f) => {
+                lock(&f.why).get_or_insert_with(|| why.to_string());
+                !f.dead.swap(true, Ordering::Relaxed)
+            }
+            None => false,
+        }
+    }
+
     /// Whether this node is half of a split in use.
     fn in_split(&self, api: &Api) -> bool {
         // (The models' state is read before this state is locked, and the layers' own lock is

@@ -746,12 +746,18 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
     let mut temp = TempFiles::default();
     let messages = req.messages(api, &mut temp)?;
     let mut on = on;
+    #[cfg(test)]
+    super::watch::hook(api, super::watch::Point::Load, 0);
     let lease = api.models.acquire_chat(&req.model, on.as_deref_mut())?;
     let adapter = req
         .profile
         .as_deref()
         .and_then(|p| api.learn.sync_adapter(&lease, &req.model, p, api.opts.log));
     let mut session = lease.engine(&messages, adapter.as_deref(), on.as_deref_mut())?;
+    #[cfg(test)]
+    super::watch::hook(api, super::watch::Point::Generate, 0);
+    #[cfg(test)]
+    let mut seen = 0u64;
     let adapters: Vec<super::learn::EpisodeAdapter> = session
         .adapter()
         .map(|a| super::learn::EpisodeAdapter {
@@ -785,6 +791,11 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
         let mut logs = LogCollector::new(engine, req.params.logprobs.is_some());
         let reply = crate::generate::with_prefill_progress(&mut prompt, || {
             engine.chat(&messages, &mut |d| {
+                #[cfg(test)]
+                {
+                    super::watch::hook(api, super::watch::Point::Token, seen);
+                    seen += 1;
+                }
                 logs.push(d.logprob);
                 super::activity::token();
                 let ok = if d.thinking {

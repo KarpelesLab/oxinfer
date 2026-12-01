@@ -5,6 +5,8 @@
 
 #[path = "fd_tests.rs"]
 mod fd;
+#[path = "stall_tests.rs"]
+mod stall;
 
 use super::super::{Api, ServerOptions, http};
 use serde_json::{Value, json};
@@ -38,6 +40,8 @@ impl Node {
 
     /// Stops the server as a process that exits would.
     fn stop(&mut self) {
+        // (What a test made its requests wait at: they go on, and end.)
+        *super::lock(&self.api.hang) = None;
         for r in self.api.requests() {
             self.api.cancel(&r.id);
         }

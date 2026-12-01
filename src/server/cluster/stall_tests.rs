@@ -1,0 +1,454 @@
+//! A member that takes a request and produces nothing (`super::super::super::watch`): the
+//! request goes to another member while nothing of its answer went out, ends with an error
+//! event when part of it did, and the member is avoided until it generates again; a request
+//! that is stuck on the member that was asked; a slow answer and a long load, which are not
+//! cut; the memory a member holds for another's split model, beside which nothing more is
+//! loaded than the member may hold; a member whose reverse links are asked for and let go by
+//! turns.
+//!
+//! The limits are a second or two here (the cluster's fast timing polls every 150 ms); a
+//! generation is made to stop by a hook of the tests ([`Hang`]), at a point and for a time.
+
+use super::super::super::watch::{Hang, Point};
+use super::super::lock;
+use super::*;
+
+/// Short limits: 3 s without a first token or between two, 2 s for a request that is never
+/// listed, a load may say nothing for 30 s; a member that made no progress is avoided for 3 s.
+/// (Seconds, not fractions of one: a tiny model's first token takes milliseconds, and was seen
+/// to take more than 1.5 s while every test of this file ran at once beside the others.)
+const LIMITS: &str = "stall_accept=2; stall_first=3; stall_token=3; stall_load=30; suspect=3; failover=2";
+
+/// One of these tests at a time: each makes a generation wait on purpose, and what one
+/// measures is not to be another's wait.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn hang(n: &Node, h: Option<Hang>) {
+    *lock(&n.api.hang) = h;
+}
+
+fn stop_at(at: Point, after: u64, deaf: bool) -> Option<Hang> {
+    Some(Hang {
+        at,
+        after,
+        wait: None,
+        deaf,
+    })
+}
+
+fn stream(addr: SocketAddr, path: &str, model: &str) -> (u16, String) {
+    let body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 12,
+        "temperature": 0,
+        "stream": true,
+    });
+    request(addr, "POST", path, &body.to_string())
+}
+
+fn suspect_of(n: &Node, other: &Node) -> Value {
+    n.sees(&other.id()).map_or(Value::Null, |m| m["suspect"].clone())
+}
+
+fn forwarded_to(n: &Node, other: &Node) -> u64 {
+    peer_of(n, other).map_or(0, |p| p.counters().0)
+}
+
+/// Three members, `m` listed on the last two, loaded on `b` alone: a request asked of `a` goes
+/// to `b`.
+fn three(tag: &str, tidy: &mut Tidy) -> (Node, Node, Node) {
+    let dir = tiny_chat(tag);
+    tidy.0.push(dir.clone());
+    let m = dir.display();
+    let mut make = |name: &str, opts: String| {
+        let d = state_dir(&format!("{tag}-{name}"));
+        tidy.0.push(d.clone());
+        node_in(d, &opts, |_| {})
+    };
+    let a = make("a", LIMITS.to_string());
+    let b = make("b", format!("{LIMITS}; model=m={m},device=cpu"));
+    let c = make("c", format!("{LIMITS}; model=m={m},device=cpu"));
+    b.join(&a);
+    c.join(&a);
+    wait_for("everyone sees everyone", || {
+        up(&a, &b) && up(&b, &a) && up(&a, &c) && up(&c, &a) && up(&b, &c) && up(&c, &b)
+    });
+    only_on_b(&a, &b, &c);
+    (a, b, c)
+}
+
+/// `m` loaded on `b` and not on `c`, and `a` knowing it: the next request asked of `a` is
+/// `b`'s.
+fn only_on_b(a: &Node, b: &Node, c: &Node) {
+    let _ = c.api.unload("m");
+    // (Loaded by hand: a request asked of b for a model loaded nowhere may go to c.)
+    b.api.models.load_now("m", &mut |_| true).unwrap();
+    wait_for("a knows where m is loaded", || knows_loaded(a, b, "m") && !knows_loaded(a, c, "m"));
+}
+
+/// A member takes a request and produces nothing: before any of the answer went out, the
+/// request is cancelled there and answered by another member, whole or streamed (with one
+/// opening); the member is avoided, and used again once it generates.
+#[test]
+fn a_member_that_makes_no_progress_is_passed_over() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let (a, b, c) = three("stall", &mut tidy);
+    // b stops before the first token (and hears a cancel, as an engine does at its next step).
+    hang(&b, stop_at(Point::Generate, 0, false));
+    let t0 = Instant::now();
+    let (status, out) = chat(a.addr(), "m", "hello");
+    let took = t0.elapsed();
+    assert_eq!(status, 200, "{out}");
+    assert!(json_of(&out)["choices"][0]["message"]["content"].is_string(), "{out}");
+    assert!(took >= Duration::from_millis(2900), "b was waited for: {took:?}");
+    assert!(loaded(&c, "m"), "c answered");
+    // b is suspect on a, with why; its request there was cancelled.
+    let s = suspect_of(&a, &b);
+    assert!(s["why"].as_str().is_some_and(|w| w.contains("no first token")), "{s}");
+    assert!(s["secs_left"].as_f64().is_some_and(|l| l > 0.0 && l <= 3.0), "{s}");
+    wait_for("b's request ended", || b.api.requests().is_empty());
+    // While it is: the next request does not go there.
+    let before = forwarded_to(&a, &b);
+    let (status, out) = chat(a.addr(), "m", "again");
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(forwarded_to(&a, &b), before, "b was avoided");
+    // b generates again (a request of its own): a trusts it again before the time is over.
+    hang(&b, None);
+    let (status, out) = chat(b.addr(), "m", "direct");
+    assert_eq!(status, 200, "{out}");
+    wait_for("b is no longer suspect", || suspect_of(&a, &b).is_null());
+    // Streamed: the same, in one stream with one opening and no error.
+    only_on_b(&a, &b, &c);
+    hang(&b, stop_at(Point::Generate, 0, false));
+    let (status, out) = stream(a.addr(), "/v1/chat/completions", "m");
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out.matches("\"role\":\"assistant\"").count(), 1, "{out}");
+    assert!(out.contains("\"content\":\"") && out.trim_end().ends_with("data: [DONE]"), "{out}");
+    assert!(!out.contains("\"error\""), "{out}");
+    assert!(loaded(&c, "m"), "c answered");
+    assert!(!suspect_of(&a, &b).is_null());
+    // Anthropic's stream: one message_start.
+    hang(&b, None);
+    let (status, _) = chat(b.addr(), "m", "direct");
+    assert_eq!(status, 200);
+    wait_for("b is no longer suspect", || suspect_of(&a, &b).is_null());
+    only_on_b(&a, &b, &c);
+    hang(&b, stop_at(Point::Generate, 0, false));
+    let (status, out) = stream(a.addr(), "/v1/messages", "m");
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out.matches("event: message_start").count(), 1, "{out}");
+    assert!(out.contains("event: message_stop") && !out.contains("event: error"), "{out}");
+    hang(&b, None);
+}
+
+/// A member that takes the connection and never lists the request (it stops before the
+/// request is one of its requests, as a server whose state is locked does): passed over
+/// after the time allowed for that.
+#[test]
+fn a_request_that_is_never_listed_is_passed_over() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let (a, b, c) = three("accept", &mut tidy);
+    // (Deaf: a thread that waits for a lock hears no cancel.)
+    hang(&b, stop_at(Point::Accept, 0, true));
+    let (status, out) = chat(a.addr(), "m", "hello");
+    assert_eq!(status, 200, "{out}");
+    assert!(loaded(&c, "m"), "c answered");
+    let s = suspect_of(&a, &b);
+    assert!(s["why"].as_str().is_some_and(|w| w.contains("never listed")), "{s}");
+    // b answered its polls all along: it is up, and was never taken for down.
+    assert!(up(&a, &b));
+    hang(&b, None);
+}
+
+/// Part of the answer went out, and the member stops: the stream ends with an error event in
+/// the API's shape, and the answer is not started again elsewhere.
+#[test]
+fn an_answer_that_stops_ends_with_an_error() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let (a, b, c) = three("mid", &mut tidy);
+    hang(&b, stop_at(Point::Token, 2, false));
+    let (status, out) = stream(a.addr(), "/v1/chat/completions", "m");
+    assert_eq!(status, 200, "{out}");
+    assert!(out.contains("\"content\":\""), "tokens went out first: {out}");
+    assert!(
+        out.contains("\"code\":\"peer_stalled\"") && out.trim_end().ends_with("data: [DONE]"),
+        "{out}"
+    );
+    assert_eq!(out.matches("\"role\":\"assistant\"").count(), 1, "{out}");
+    assert!(!loaded(&c, "m"), "the answer was not started again on c");
+    wait_for("b's request was cancelled", || b.api.requests().is_empty());
+    // Anthropic's shape.
+    hang(&b, None);
+    let (status, _) = chat(b.addr(), "m", "direct");
+    assert_eq!(status, 200);
+    wait_for("b is no longer suspect", || suspect_of(&a, &b).is_null());
+    hang(&b, stop_at(Point::Token, 2, false));
+    let (status, out) = stream(a.addr(), "/v1/messages", "m");
+    assert_eq!(status, 200, "{out}");
+    assert!(out.contains("event: content_block_delta"), "{out}");
+    let error = out.split("event: error\ndata: ").nth(1).expect("an error event");
+    let v = json_of(error.lines().next().unwrap());
+    assert_eq!(v["type"], "error", "{v}");
+    assert!(
+        v["error"]["message"].as_str().is_some_and(|m| m.contains("stopped producing")),
+        "{v}"
+    );
+    assert!(!loaded(&c, "m"));
+    hang(&b, None);
+}
+
+/// What is slow and moves is not cut: tokens that come every 500 ms for longer than any
+/// limit, and a load that says it loads for longer than the limits of a generation.
+#[test]
+fn a_slow_answer_and_a_long_load_are_not_cut() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let (a, b, c) = three("slow", &mut tidy);
+    hang(
+        &b,
+        Some(Hang {
+            at: Point::Token,
+            after: 0,
+            wait: Some(Duration::from_millis(500)),
+            deaf: false,
+        }),
+    );
+    let t0 = Instant::now();
+    let (status, out) = stream(a.addr(), "/v1/chat/completions", "m");
+    assert_eq!(status, 200, "{out}");
+    assert!(
+        t0.elapsed() > Duration::from_millis(3200),
+        "longer than the limits: {:?}",
+        t0.elapsed()
+    );
+    assert!(out.trim_end().ends_with("data: [DONE]") && !out.contains("\"error\""), "{out}");
+    // The same, not streamed: the member says the tokens it makes, and that is progress.
+    let (status, out) = chat(a.addr(), "m", "hello");
+    assert_eq!(status, 200, "{out}");
+    // A load of five seconds (the member says it is loading).
+    hang(
+        &b,
+        Some(Hang {
+            at: Point::Load,
+            after: 0,
+            wait: Some(Duration::from_secs(5)),
+            deaf: false,
+        }),
+    );
+    let t0 = Instant::now();
+    let (status, out) = chat(a.addr(), "m", "hello");
+    assert_eq!(status, 200, "{out}");
+    assert!(t0.elapsed() >= Duration::from_secs(5));
+    assert!(suspect_of(&a, &b).is_null() && !loaded(&c, "m"), "b answered all three");
+    hang(&b, None);
+}
+
+/// A request that is stuck on the member that was asked: said so in the status and the thread
+/// list, and handed to another member that has the model when nothing was sent; alone, it is
+/// left to run.
+#[test]
+fn a_request_that_is_stuck_here() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let dir = tiny_chat("here");
+    tidy.0.push(dir.clone());
+    let m = dir.display();
+    let mut make = |name: &str| {
+        let d = state_dir(&format!("here-{name}"));
+        tidy.0.push(d.clone());
+        node_in(d, &format!("{LIMITS}; model=m={m},device=cpu"), |_| {})
+    };
+    let a = make("a");
+    // Alone: nobody to hand it to. It is marked, listed, and goes on when the engine does.
+    let (status, out) = chat(a.addr(), "m", "hello");
+    assert_eq!(status, 200, "{out}");
+    hang(&a, stop_at(Point::Generate, 0, true));
+    let addr = a.addr();
+    let asked = std::thread::spawn(move || chat(addr, "m", "hello"));
+    wait_for("the request is marked as stuck", || {
+        a.api.requests().iter().any(|r| r.stalled.is_some())
+    });
+    let (status, out) = request(a.addr(), "GET", "/v1/debug/threads", "");
+    assert_eq!(status, 200, "{out}");
+    let v = json_of(&out);
+    let r = &v["requests"][0];
+    assert!(
+        r["stalled"].is_number() && r["stage"] == "generating" && r["waiting_on"].is_string(),
+        "{v}"
+    );
+    assert!(r.get("client").is_none(), "{v}");
+    let threads = v["threads"].as_array().unwrap();
+    assert!(
+        threads.iter().any(|t| t["doing"].to_string().contains("test: waiting at Generate")),
+        "{v}"
+    );
+    assert!(!out.contains("hello"), "no prompt in it: {out}");
+    hang(&a, None);
+    let (status, out) = asked.join().unwrap();
+    assert_eq!(status, 200, "{out}");
+    // With another member that has the model: the request asked of a, loaded on a, is handed
+    // over when a makes no progress, whole and streamed.
+    let b = make("b");
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    wait_for("b knows a has it loaded", || knows_loaded(&b, &a, "m"));
+    hang(&a, stop_at(Point::Generate, 0, true));
+    let (status, out) = chat(a.addr(), "m", "hello");
+    assert_eq!(status, 200, "{out}");
+    assert!(loaded(&b, "m"), "b answered");
+    let me = &a.cluster()["cluster"]["members"][0];
+    assert!(me["suspect"]["models"]["m"]["why"].is_string(), "{me}");
+    // (While a's own model is suspect: the next one goes to b at once.)
+    let before = forwarded_to(&a, &b);
+    let (status, out) = stream(a.addr(), "/v1/chat/completions", "m");
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(forwarded_to(&a, &b), before + 1);
+    assert_eq!(out.matches("\"role\":\"assistant\"").count(), 1, "{out}");
+    // Streamed, with a asked first again once its time is over.
+    wait_for("a's model is no longer suspect", || {
+        a.cluster()["cluster"]["members"][0]["suspect"].is_null()
+    });
+    let _ = b.api.unload("m");
+    wait_for("a knows b unloaded it", || !knows_loaded(&a, &b, "m"));
+    let (status, out) = stream(a.addr(), "/v1/chat/completions", "m");
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out.matches("\"role\":\"assistant\"").count(), 1, "{out}");
+    assert!(out.contains("\"content\":\"") && !out.contains("\"error\""), "{out}");
+    assert!(loaded(&b, "m"), "b answered the stream");
+    hang(&a, None);
+}
+
+/// A member that holds the last layers of another member's split model does not load another
+/// model beside them beyond what it may hold: the request goes to a member with room, a load
+/// by hand is refused with the reason, and the same load is taken once the layers are let go.
+#[test]
+fn a_split_tail_counts_against_the_budget() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let base = state_dir("tail-models");
+    tidy.0.push(base.clone());
+    std::fs::create_dir_all(&base).unwrap();
+    let q = base.join("q");
+    crate::qwen::tiny::write(&q, false, false).unwrap();
+    let other = tiny_chat("tail-other");
+    tidy.0.push(other.clone());
+    let (q, other) = (q.display().to_string(), other.display().to_string());
+    let mut make = |name: &str, opts: String| {
+        let d = state_dir(&format!("tail-{name}"));
+        tidy.0.push(d.clone());
+        node_in(d, &opts, |_| {})
+    };
+    // q is said to take 1 GB: a may hold 0.3 GB, b 0.9 GB. The last layers b holds count
+    // their files' bytes (a few megabytes); the other model is said to take 0.899 GB: beside
+    // them it is over b's 0.9 GB.
+    let split = format!("model=q={q},device=cpu,memory_gb=1,prompt_cache=none");
+    let small = format!("model=other={other},device=cpu,memory_gb=0.899");
+    let a = make("a", format!("memory_gb=0.3; {split}"));
+    let b = make("b", format!("memory_gb=0.9; {split}; {small}"));
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    let (status, out) = chat(a.addr(), "q", "hello there");
+    assert_eq!(status, 200, "{out}");
+    let tails = || b.cluster()["memory"]["tails"].as_u64().unwrap_or(0);
+    assert!(tails() > 1_000_000, "b holds the last layers: {}", b.cluster()["memory"]);
+    let mem = b.cluster()["memory"].clone();
+    assert!(
+        mem["held"].as_u64() >= mem["tails"].as_u64() && mem["limit"].as_u64() == Some(900_000_000),
+        "{mem}"
+    );
+    // Asked of b, alone with a: nobody else can take it, and b refuses to load it.
+    let (status, out) = chat(b.addr(), "other", "hello");
+    assert_eq!(status, 507, "{out}");
+    let e = &json_of(&out)["error"];
+    assert_eq!(e["code"], "insufficient_memory", "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("last layers") && m.contains("cannot unload")),
+        "{e}"
+    );
+    assert!(!loaded(&b, "other") && tails() > 0, "nothing was loaded, and the layers stay");
+    // By hand: the same.
+    let by_hand = b.api.models.load_now("other", &mut |_| true).map(|_| ());
+    assert_eq!(by_hand.map_err(|e| e.status), Err(507));
+    // A member with room joins and lists it: the request asked of b is answered there.
+    let c = make("c", small.clone());
+    c.join(&a);
+    wait_for("b and c see each other", || up(&b, &c) && up(&c, &b));
+    let (status, out) = chat(b.addr(), "other", "hello");
+    assert_eq!(status, 200, "{out}");
+    assert!(loaded(&c, "other") && !loaded(&b, "other"));
+    assert!(tails() > 0, "the split was not touched");
+    let (status, out) = chat(a.addr(), "q", "and again");
+    assert_eq!(status, 200, "{out}");
+    // The front lets go of q: b's layers go after their grace, and b loads the model.
+    assert!(a.api.unload("q").unwrap());
+    wait_for("b let go of the last layers", || tails() == 0);
+    assert!(b.api.models.load_now("other", &mut |_| true).is_ok());
+}
+
+/// A member whose port answers one probe in two: the reverse links it was asked for stay while
+/// that goes on, neither side says by turns that it keeps them and that it does not, and a
+/// request in flight over them ends well.
+#[test]
+fn reverse_links_do_not_flap() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let dir = tiny_chat("flap");
+    tidy.0.push(dir.clone());
+    let mut make = |name: &str, opts: String, deaf: bool| {
+        let d = state_dir(&format!("flap-{name}"));
+        tidy.0.push(d.clone());
+        node_in(d, &opts, |o| o.cluster.deaf = deaf)
+    };
+    let a = make("nat", format!("{LIMITS}; model=m={},device=cpu", dir.display()), true);
+    let b = make("b", LIMITS.to_string(), false);
+    a.join(&b);
+    wait_for("each sees the other up", || up(&a, &b) && up(&b, &a));
+    let keeps = || lock(&a.api.cluster.st).members.get(&b.id()).is_some_and(|m| m.rev.wanted.is_some());
+    wait_for("a keeps reverse links to b", &keeps);
+    wait_for("b reaches a over them", || {
+        reverse_row(&b, &a.id()).is_some_and(|l| l["ok"] == true)
+    });
+    // A slow answer (200 ms a token) asked of b, run by a, while a's port is open for 400 ms
+    // and closed for 1.2 s by turns (closed for longer than b's probes are apart: each time,
+    // b finds that it cannot dial a), three times.
+    hang(
+        &a,
+        Some(Hang {
+            at: Point::Token,
+            after: 0,
+            wait: Some(Duration::from_millis(200)),
+            deaf: false,
+        }),
+    );
+    let addr = b.addr();
+    let asked = std::thread::spawn(move || stream(addr, "/v1/chat/completions", "m"));
+    let mut dropped = 0;
+    for _ in 0..3 {
+        for (open, ms) in [(true, 400), (false, 1200)] {
+            a.api.cluster.deaf.store(!open, Ordering::Relaxed);
+            for _ in 0..ms / 50 {
+                std::thread::sleep(Duration::from_millis(50));
+                dropped += !keeps() as usize;
+            }
+        }
+    }
+    assert_eq!(dropped, 0, "a went on keeping its links all along");
+    let (status, out) = asked.join().unwrap();
+    assert_eq!(status, 200, "{out}");
+    assert!(out.trim_end().ends_with("data: [DONE]") && !out.contains("\"error\""), "{out}");
+    hang(&a, None);
+    // The port stays open: b uses the address, and the links are let go after the hold.
+    a.api.cluster.deaf.store(false, Ordering::Relaxed);
+    wait_for("the links are let go", || !keeps());
+    assert!(up(&b, &a));
+}
