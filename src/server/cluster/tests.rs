@@ -3,6 +3,9 @@
 //! a member that cannot be dialed (reverse links).
 //! Tiny random checkpoints on the CPU; short intervals (`ClusterOptions::fast`).
 
+#[path = "fd_tests.rs"]
+mod fd;
+
 use super::super::{Api, ServerOptions, http};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
