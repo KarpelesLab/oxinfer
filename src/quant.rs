@@ -246,6 +246,77 @@ pub struct QAct {
     /// The same activations quantized per 256 for the K-quant decode kernels (see [`Q8K`]),
     /// when [`act_q8k`] is on and `n_in` is a multiple of 256.
     pub k: Option<Q8K>,
+    /// The per-32 form with the tokens side by side ([`LaneAct`]), made on first use.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) lanes: std::sync::OnceLock<LaneAct>,
+}
+
+/// Tokens a register of [`LaneAct`] holds.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const LANES: usize = 8;
+
+/// Quantized activations with up to [`LANES`] tokens side by side, for the x86-64 decode kernels
+/// that compute a weight row's dot products with several tokens in the lanes of one register
+/// (AVX-512 VNNI: `vpdpbusd` of four weights, broadcast, with those inputs of every token). The
+/// tokens are cut in groups of at most [`LANES`], as even as possible.
+#[cfg(target_arch = "x86_64")]
+pub(crate) struct LaneAct {
+    /// The tokens `c0..c1` of each group.
+    pub groups: Vec<(usize, usize)>,
+    /// Per group and 4 inputs, 32 bytes: lane `j` holds those inputs of token `c0 + j` plus 128
+    /// (unsigned; lanes past the group hold 0).
+    pub q: Vec<u8>,
+    /// Per group and block of 32, lane `j` the scale of token `c0 + j`.
+    pub s: Vec<f32>,
+    /// Per group and half block of 16, lane `j` the f32 sum of token `c0 + j` ([`QAct::hsums`]).
+    pub h: Vec<f32>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl LaneAct {
+    fn new(xa: &QAct) -> Self {
+        assert!(xa.per32, "lane-interleaved activations of activations without the per-32 form");
+        let (t, n) = (xa.t, xa.n_in);
+        let bpr = n / QBLOCK;
+        let ng = t.div_ceil(LANES).max(1);
+        let groups: Vec<(usize, usize)> = (0..ng).map(|g| (g * t / ng, (g + 1) * t / ng)).collect();
+        let mut q = vec![0u8; ng * n * LANES];
+        let mut s = vec![0f32; ng * bpr * LANES];
+        let mut h = vec![0f32; ng * 2 * bpr * LANES];
+        for (gi, &(c0, c1)) in groups.iter().enumerate() {
+            let qg = &mut q[gi * n * LANES..(gi + 1) * n * LANES];
+            let sg = &mut s[gi * bpr * LANES..(gi + 1) * bpr * LANES];
+            let hg = &mut h[gi * 2 * bpr * LANES..(gi + 1) * 2 * bpr * LANES];
+            for (j, c) in (c0..c1).enumerate() {
+                let src = &xa.q[c * n..(c + 1) * n];
+                for (d, v) in qg.as_chunks_mut::<{ 4 * LANES }>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                    let u = u32::from_ne_bytes([v[0] as u8, v[1] as u8, v[2] as u8, v[3] as u8]) ^ 0x8080_8080;
+                    d[4 * j..4 * j + 4].copy_from_slice(&u.to_ne_bytes());
+                }
+                for (d, v) in sg.as_chunks_mut::<LANES>().0.iter_mut().zip(&xa.scales[c * bpr..(c + 1) * bpr]) {
+                    d[j] = *v;
+                }
+                for (d, v) in hg
+                    .as_chunks_mut::<LANES>()
+                    .0
+                    .iter_mut()
+                    .zip(&xa.hsums[c * 2 * bpr..(c + 1) * 2 * bpr])
+                {
+                    d[j] = *v;
+                }
+            }
+        }
+        Self { groups, q, s, h }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl QAct {
+    /// These activations with the tokens side by side (made once; the matmul drivers make them
+    /// before their parallel region, so that its jobs do not wait on each other for them).
+    pub(crate) fn lanes(&self) -> &LaneAct {
+        self.lanes.get_or_init(|| LaneAct::new(self))
+    }
 }
 
 /// Values per block of [`Q8K`] activations (a K-quant super-block).
@@ -670,8 +741,14 @@ impl QAct {
                 n_in,
                 per32: true,
                 k: None,
+                #[cfg(target_arch = "x86_64")]
+                lanes: std::sync::OnceLock::new(),
             }
         };
+        #[cfg(target_arch = "x86_64")]
+        {
+            v.lanes = std::sync::OnceLock::new();
+        }
         if !k {
             v.k = None;
         } else {
@@ -723,6 +800,8 @@ impl Drop for QAct {
                 n_in: 0,
                 per32: true,
                 k: self.k.take(),
+                #[cfg(target_arch = "x86_64")]
+                lanes: std::sync::OnceLock::new(),
             };
             // (The set replaced is dropped while `f` is borrowed, so it is not kept again.)
             match slot {
@@ -854,6 +933,8 @@ impl QAct {
                 s: pick(&k.s, n / 32, rows),
                 bs: pick(&k.bs, n / 16, rows),
             }),
+            #[cfg(target_arch = "x86_64")]
+            lanes: std::sync::OnceLock::new(),
         }
     }
 }

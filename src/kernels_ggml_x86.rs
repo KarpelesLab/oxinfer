@@ -545,6 +545,165 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
     }
 }
 
+/// Whether the token-lane decode kernels ([`rows_lanes`]) are in use: the CPU has AVX-512 VNNI
+/// with the 256-bit forms and `OXINFER_SIMD` leaves the AVX-512 kernels on (`OXINFER_LANES=0`
+/// keeps the kernels that take one token at a time, to compare).
+pub(super) fn lanes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::kernels::simd::avx512()
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512vnni")
+            && std::env::var("OXINFER_LANES").map_or(true, |v| v != "0")
+    })
+}
+
+/// Rows `r0..r1` of `m` against the tokens of group `gi` of `la`, into `y[c * ys + r]` (`c` the
+/// token's index in the whole input): [`rows`] with the tokens in the lanes of a register
+/// instead of one after the other.
+///
+/// Each block is unpacked once. Per 16 weights, four `vpdpbusd` multiply four weights each,
+/// broadcast, with those inputs of every token (stored unsigned, plus 128: the sum starts at
+/// `-128` times the 16 weights' sum), which is the integer sum [`dot32`] gives each token. The
+/// f32 operations then are [`dot_row`]'s in its order, a token per lane, so every output has the
+/// bits of the one-token kernel. A block's sum is one chain of up to 32 additions, which is
+/// what bounds a row on its own: four rows go side by side, their chains independent.
+///
+/// # Safety
+/// [`lanes_on`]; `la` was made from activations of `m.n_in` inputs and `y` covers the outputs
+/// written.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+pub(super) unsafe fn rows_lanes(m: &GgufMatrix, la: &crate::quant::LaneAct, gi: usize, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    let mut r = r0;
+    while r + 4 <= r1 {
+        rows_lanes_n::<4>(m, la, gi, y, ys, r);
+        r += 4;
+    }
+    while r < r1 {
+        rows_lanes_n::<1>(m, la, gi, y, ys, r);
+        r += 1;
+    }
+}
+
+/// `-128` times the sum of each 16 of the `bs` weights at `q` (see [`rows_lanes`]), 32 at a
+/// time, as the unpackers store them.
+#[inline(always)]
+unsafe fn lane_starts(q: *const i8, bs: usize, out: *mut i32) {
+    let flip = _mm256_set1_epi8(-128);
+    let bias = _mm256_set1_epi64x(16 * 128);
+    for h in 0..bs / 32 {
+        // The sums of `w + 128` over each 8 weights, then over each 16, less 16 * 128.
+        let sad = _mm256_sad_epu8(
+            _mm256_xor_si256(_mm256_load_si256(q.add(32 * h) as *const __m256i), flip),
+            _mm256_setzero_si256(),
+        );
+        let tot = _mm256_add_epi64(sad, _mm256_shuffle_epi32::<0b0100_1110>(sad));
+        let v = _mm256_slli_epi32::<7>(_mm256_sub_epi32(bias, tot));
+        *out.add(2 * h) = _mm256_cvtsi256_si32(v);
+        *out.add(2 * h + 1) = _mm256_extract_epi32::<4>(v);
+    }
+}
+
+/// Weights [`rows_lanes`] unpacks before it multiplies them (whole blocks of every format).
+const LANE_CHUNK: usize = 2048;
+
+/// A row's unpacked chunk: the int8 values (aligned for whole-register loads), and per 16 of
+/// them the scale, the offset and what their integer sum starts from. One block of slack: the
+/// unpackers take a whole super-block's arrays.
+#[repr(C, align(32))]
+struct LaneRow {
+    q: [i8; LANE_CHUNK + QK_K],
+    s: [f32; LANE_CHUNK / 16 + 16],
+    m: [f32; LANE_CHUNK / 16 + 16],
+    st: [i32; LANE_CHUNK / 16 + 16],
+}
+
+/// Rows `r..r + R` of [`rows_lanes`]. A chunk of every row is unpacked first and multiplied
+/// after: the kernel reads the weights four at a time (to broadcast them) out of what the
+/// unpackers stored 32 at a time, which the CPU cannot forward from a store still in flight.
+#[inline(always)]
+unsafe fn rows_lanes_n<const R: usize>(m: &GgufMatrix, la: &crate::quant::LaneAct, gi: usize, y: *mut f32, ys: usize, r: usize) {
+    const L: usize = crate::quant::LANES;
+    let kind = m.kind;
+    let (bs, ts) = (kind.block_size(), kind.type_size());
+    let n = m.n_in;
+    let (c0, c1) = la.groups[gi];
+    let xq = la.q.as_ptr().add(gi * n * L);
+    let xs = la.s.as_ptr().add(gi * (n / QBLOCK) * L);
+    let xh = la.h.as_ptr().add(gi * (n / 16) * L);
+    let mut u: [LaneRow; R] = std::array::from_fn(|_| LaneRow {
+        q: [0; LANE_CHUNK + QK_K],
+        s: [0.0; LANE_CHUNK / 16 + 16],
+        m: [0.0; LANE_CHUNK / 16 + 16],
+        st: [0; LANE_CHUNK / 16 + 16],
+    });
+    let mut acc = [_mm256_setzero_ps(); R];
+    let rows: [&[u8]; R] = std::array::from_fn(|k| m.row(r + k));
+    let mut e0 = 0;
+    while e0 < n {
+        let nb = (n - e0).min(LANE_CHUNK) / bs;
+        let mut has_min = false;
+        for (k, u) in u.iter_mut().enumerate() {
+            for b in 0..nb {
+                let blk = &rows[k][(e0 / bs + b) * ts..(e0 / bs + b + 1) * ts];
+                let qp = u.q.as_mut_ptr().add(b * bs);
+                // (Whether a format has offsets does not depend on the block.)
+                has_min = unpack(
+                    kind,
+                    blk,
+                    &mut *(qp as *mut [i8; QK_K]),
+                    &mut *(u.s.as_mut_ptr().add(b * bs / 16) as *mut [f32; 16]),
+                    &mut *(u.m.as_mut_ptr().add(b * bs / 16) as *mut [f32; 16]),
+                );
+                lane_starts(qp, bs, u.st.as_mut_ptr().add(b * bs / 16));
+            }
+        }
+        for b in 0..nb {
+            let mut sum = [_mm256_setzero_ps(); R];
+            for g in b * bs / 16..(b + 1) * bs / 16 {
+                let e = e0 + 16 * g;
+                let xp = xq.add(e * L) as *const __m256i;
+                let x = [
+                    _mm256_loadu_si256(xp),
+                    _mm256_loadu_si256(xp.add(1)),
+                    _mm256_loadu_si256(xp.add(2)),
+                    _mm256_loadu_si256(xp.add(3)),
+                ];
+                let xsv = _mm256_loadu_ps(xs.add((e / QBLOCK) * L));
+                for k in 0..R {
+                    let wp = u[k].q.as_ptr().add(16 * g) as *const i32;
+                    let mut a = _mm256_set1_epi32(u[k].st[g]);
+                    for (i, xv) in x.iter().enumerate() {
+                        a = _mm256_dpbusd_epi32(a, *xv, _mm256_set1_epi32(wp.add(i).read()));
+                    }
+                    let sx = _mm256_mul_ps(_mm256_set1_ps(u[k].s[g]), xsv);
+                    sum[k] = _mm256_add_ps(sum[k], _mm256_mul_ps(sx, _mm256_cvtepi32_ps(a)));
+                }
+            }
+            if has_min {
+                for g in b * bs / 16..(b + 1) * bs / 16 {
+                    let xhv = _mm256_loadu_ps(xh.add((e0 / 16 + g) * L));
+                    for k in 0..R {
+                        sum[k] = _mm256_add_ps(sum[k], _mm256_mul_ps(_mm256_set1_ps(u[k].m[g]), xhv));
+                    }
+                }
+            }
+            for k in 0..R {
+                acc[k] = _mm256_add_ps(acc[k], sum[k]);
+            }
+        }
+        e0 += nb * bs;
+    }
+    for k in 0..R {
+        let mut o = [0f32; L];
+        _mm256_storeu_ps(o.as_mut_ptr(), acc[k]);
+        for (j, c) in (c0..c1).enumerate() {
+            *y.add(c * ys + r + k) = o[j];
+        }
+    }
+}
+
 /// Stores `q[i] as f32 * s` for 16 int8 values.
 #[inline(always)]
 unsafe fn st16(o: *mut f32, q: *const i8, s: __m256) {

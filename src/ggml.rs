@@ -1725,6 +1725,10 @@ impl QMat for GgufMatrix {
             false
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    fn lanes(&self) -> bool {
+        !self.x4 && !self.kind.is_float() && avx2::lanes_on()
+    }
     fn multi(&self, t: usize) -> Option<bool> {
         #[cfg(target_arch = "aarch64")]
         {
@@ -1760,6 +1764,27 @@ impl QMat for GgufMatrix {
                 return false;
             }
             let n = self.n_out;
+            // AVX-512 VNNI: the tokens of a group in the lanes of one register, the same bits.
+            #[cfg(target_arch = "x86_64")]
+            if self.lanes() && xa.per32 {
+                let la = xa.lanes();
+                // Several groups: a tile of rows stays in cache while the groups pass over it.
+                let tile = if la.groups.len() > 1 {
+                    (64 * 1024 / self.row_bytes().max(1)).max(4)
+                } else {
+                    r1 - r0
+                };
+                let mut ta = r0;
+                while ta < r1 {
+                    let tb = (ta + tile).min(r1);
+                    for gi in 0..la.groups.len() {
+                        unsafe { avx2::rows_lanes(self, la, gi, y, n, ta, tb) };
+                    }
+                    ta = tb;
+                }
+                unsafe { self.apply_factor(t, y, n, r0, r1) };
+                return true;
+            }
             crate::kernels::col_tiles(t, self.n_in, r0, r1, self.row_bytes(), |c0, c1, ta, tb| {
                 let yg = unsafe { y.add(c0 * n) };
                 macro_rules! go {
@@ -2340,6 +2365,41 @@ mod tests {
             let mut yr = f32_reference(&wf, n_out, n_in, &x[..8 * n_in], 8);
             yr.extend(f32_reference(&wf2, n_out, n_in, &x[8 * n_in..], 16));
             check(&format!("{kind} grouped"), &y, &yr, 1e-4);
+        }
+    }
+
+    /// Decode passes of 2 to 15 tokens give every token the bits of its one-token pass, for every
+    /// quantized type (on x86-64 with AVX-512 VNNI: the kernels that hold the tokens in the lanes
+    /// of a register, four rows at a time and the rest one by one, over more inputs than they
+    /// unpack at once).
+    #[test]
+    fn decode_tokens_have_one_token_bits() {
+        crate::pool::init(3);
+        crate::kernels::set_decode_max_tokens(15);
+        let n_out = 23usize;
+        for kind in GgmlType::ALL {
+            if kind.is_float() {
+                continue;
+            }
+            let n_in = if kind.block_size() != 32 { 9 * QK_K } else { 9 * QK_K + 96 };
+            let mut seed = 1234 + kind.id() as u64;
+            let raw = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
+            let m = GgufMatrix::from_bytes(kind, &raw, n_out, n_in).unwrap();
+            for t in [2usize, 3, 4, 7, 8, 9, 15] {
+                // (Some tokens much larger than others: their scales differ.)
+                let x: Vec<f32> = (0..t * n_in)
+                    .map(|i| ((lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0) * (1 + (i / n_in) % 3) as f32)
+                    .collect();
+                let mut y = vec![0f32; t * n_out];
+                matmul_quant_multi(&mut [(&m, &mut y[..])], &x, t);
+                for c in 0..t {
+                    let mut y1 = vec![0f32; n_out];
+                    matmul_quant_multi(&mut [(&m, &mut y1[..])], &x[c * n_in..(c + 1) * n_in], 1);
+                    let got: Vec<u32> = y[c * n_out..(c + 1) * n_out].iter().map(|v| v.to_bits()).collect();
+                    let want: Vec<u32> = y1.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(got, want, "{kind}, token {c} of {t}");
+                }
+            }
         }
     }
 

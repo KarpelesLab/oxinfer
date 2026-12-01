@@ -1848,6 +1848,12 @@ pub trait QMat: Sync {
     unsafe fn rows_multi(&self, _xa: &QAct, _pairs: Option<&PairAct>, _t: usize, _y: *mut f32, _r0: usize, _r1: usize) -> bool {
         false
     }
+    /// Whether `rows_multi` reads the activations with the tokens side by side
+    /// ([`crate::quant::LaneAct`]: x86-64 with AVX-512 VNNI), which the driver then makes before
+    /// its parallel region.
+    fn lanes(&self) -> bool {
+        false
+    }
     /// How rows unpack for the int8 prefill GEMM, if they do (aarch64, and x86-64 with AVX-512
     /// VNNI).
     fn i8_layout(&self) -> Option<I8Layout> {
@@ -2911,6 +2917,10 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
     let pairs =
         (multi && mode == MultiTokenKernels::Auto && cpu_has_i8mm() && refs.iter().any(|j| !j.m.dense() && j.m.multi(t) == Some(true)))
             .then(|| PairAct::new(xa.as_ref().unwrap()));
+    #[cfg(target_arch = "x86_64")]
+    if let Some(xa) = xa.as_ref().filter(|xa| multi && xa.per32 && refs.iter().any(|j| j.m.lanes())) {
+        xa.lanes();
+    }
     let run = |b: usize| {
         let (j, r0, r1) = blocks[b / tchunks];
         let job = refs[j as usize];
@@ -3107,6 +3117,12 @@ pub fn matmul_quant_batch<M: QMat>(xs: &[QAct], jobs: &mut [(&M, usize, &mut [f3
             (i8mm && multi(xa.t) && refs.iter().any(|(j, ji)| *ji == i && j.m.multi(xa.t) == Some(true))).then(|| PairAct::new(xa))
         })
         .collect();
+    #[cfg(target_arch = "x86_64")]
+    for (i, xa) in xs.iter().enumerate() {
+        if multi(xa.t) && xa.per32 && refs.iter().any(|(j, ji)| *ji == i && j.m.lanes()) {
+            xa.lanes();
+        }
+    }
     pool::run(blocks.len(), &|b| {
         let (j, r0, r1) = blocks[b];
         let (job, i) = refs[j as usize];
@@ -3137,6 +3153,10 @@ pub(crate) fn matmul_quant_glu<M: QMat>(gate: &M, up: &M, x: &[f32], t: usize, a
     let multi = (3..=MULTI_MAX).contains(&t) && mode != MultiTokenKernels::Pairs;
     let pairs = (multi && mode == MultiTokenKernels::Auto && cpu_has_i8mm() && (gate.multi(t) == Some(true) || up.multi(t) == Some(true)))
         .then(|| PairAct::new(&xa));
+    #[cfg(target_arch = "x86_64")]
+    if multi && xa.per32 && (gate.lanes() || up.lanes()) {
+        xa.lanes();
+    }
     // Blocks as `matmul_quant_multi` sizes them for the two matrices together, in whole blocks
     // of 32 rows of each.
     let target = (total / (pool::threads() * 8)).max(128 * 1024);
@@ -3321,6 +3341,14 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
             (i8mm && multi(xa.t) && wants).then(|| PairAct::new(xa))
         })
         .collect();
+    #[cfg(target_arch = "x86_64")]
+    for (i, xa) in xs.iter().enumerate() {
+        let wants =
+            glu.iter().filter(|j| j.x == i).any(|j| j.gate.lanes() || j.up.lanes()) || prefs.iter().any(|(j, ji)| *ji == i && j.m.lanes());
+        if multi(xa.t) && xa.per32 && wants {
+            xa.lanes();
+        }
+    }
     let ns = side.map_or(0, |s| s.0);
     pool::run(ns + blocks.len(), &|b| {
         if b < ns {
