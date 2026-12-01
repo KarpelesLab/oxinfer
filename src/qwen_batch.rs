@@ -16,13 +16,25 @@ impl QwenModel<'_> {
     /// are split): what the batch-invariant decode kernels take, so that each column keeps the
     /// bits of a one-token pass.
     pub fn batch_width(&self) -> usize {
-        let bf16 = self.layers.iter().any(|l| match &l.mixer {
+        if self.batch_bf16() { 7 } else { decode_max_tokens() }
+    }
+
+    /// Whether the layers' weights are bf16 (their decode kernels take 7 columns at most).
+    fn batch_bf16(&self) -> bool {
+        self.layers.iter().any(|l| match &l.mixer {
             Mixer::Attn(a) => matches!(a.q.as_ref(), crate::gpu::WeightRef::Bf16(_)),
             Mixer::Gdn(g) => matches!(g.qkv.as_ref(), crate::gpu::WeightRef::Bf16(_)),
             // Never batched (see `forward_hidden_batch`).
             Mixer::Lightning(_) | Mixer::Conv(_) => false,
-        });
-        if bf16 { 7 } else { decode_max_tokens() }
+        })
+    }
+
+    /// For a batched step of `b` sequences on quantized weights: up to 15 columns on the int8
+    /// decode kernels (7 by default) for the calling thread's passes until the guard drops, so
+    /// that 8 to 15 sequences are one pass over the weights and not two. Their columns keep the
+    /// bits of a one-token pass at any width.
+    fn batch_scope(&self, b: usize) -> Option<crate::kernels::DecodeMaxScope> {
+        (b > decode_max_tokens() && !self.batch_bf16()).then(|| crate::kernels::decode_max_scope(b))
     }
 
     /// One decode step of `sess.len()` independent sequences: `tokens[i]` is appended to
@@ -58,6 +70,7 @@ impl QwenModel<'_> {
             }
             return out;
         }
+        let _wide = self.batch_scope(b);
         let width = self.batch_width().max(2);
         if b > width {
             let mut out = Vec::with_capacity(b * h);
@@ -157,7 +170,9 @@ impl QwenModel<'_> {
         if b == 1 {
             return one_by_one(sess);
         }
-        if self.gpu_decode_on() {
+        // With a device: its plan's rows, or one after the other where it has none. Without one
+        // (`device=cpu`) the steps are the CPU kernels' whatever the GPU decoding switch says.
+        if self.gpu_decode_on() && crate::gpu::active().is_some() {
             return match self.gpu_step_rows(sess, tokens) {
                 Some(l) => l,
                 None => one_by_one(sess),
@@ -167,9 +182,18 @@ impl QwenModel<'_> {
         if !plain || self.exp.is_some() {
             return one_by_one(sess);
         }
+        let _wide = self.batch_scope(b);
         let hs = self.forward_hidden_batch(sess, tokens);
-        let v = self.cfg.vocab_size;
-        self.logits(&hs, b).chunks(v).map(<[f32]>::to_vec).collect()
+        let (h, v) = (self.cfg.hidden_size, self.cfg.vocab_size);
+        // The head as the layers: at most `batch_width` rows a pass, on the decode kernels (more
+        // would take the prompt's GEMM, whose rounding is not a one-token step's).
+        let width = self.batch_width().max(1);
+        hs.chunks(width * h)
+            .flat_map(|rows| {
+                let l = self.logits(rows, rows.len() / h);
+                l.chunks(v).map(<[f32]>::to_vec).collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// The GPU side of [`Self::forward_batch`] (None, nothing changed, when it cannot).
@@ -413,10 +437,15 @@ pub(crate) mod tests {
         let dir = tiny_llama("fbatch", 300, 64, 2, 9, &[]);
         let cfg = QwenConfig::load(&dir).unwrap();
         let files = ModelFiles::open(&dir, true).unwrap();
-        for quant in [Quant::Bf16, Quant::Q8] {
+        // 5 sequences, 8 and 9 (one pass of the quantized kernels, past their default 7 columns;
+        // two of bf16's) and 17 (two passes, and the head in two).
+        for (quant, n) in [Quant::Bf16, Quant::Q8, Quant::Q4]
+            .into_iter()
+            .flat_map(|q| [5u32, 8, 9, 17].map(|n| (q, n)))
+        {
             let model = QwenModel::load(cfg.clone(), &files, quant).unwrap();
-            let prompts: Vec<Vec<u32>> = (0..5)
-                .map(|i| (0..4 + 3 * i).map(|j| ((i * 31 + j * 7) % 300) as u32).collect())
+            let prompts: Vec<Vec<u32>> = (0..n)
+                .map(|i| (0..4 + 3 * (i % 6)).map(|j| (i * 31 + j * 7) % 300).collect())
                 .collect();
             let prefill = |p: &[u32]| {
                 let mut s = model.new_session();
@@ -426,14 +455,17 @@ pub(crate) mod tests {
             let mut alone: Vec<QwenSession> = prompts.iter().map(|p| prefill(p)).collect();
             let mut batch: Vec<QwenSession> = prompts.iter().map(|p| prefill(p)).collect();
             for step in 0..4u32 {
-                let toks: Vec<u32> = (0..5).map(|i| (i * 17 + step * 23) % 300).collect();
+                let toks: Vec<u32> = (0..n).map(|i| (i * 17 + step * 23) % 300).collect();
                 let want: Vec<Vec<f32>> = alone.iter_mut().zip(&toks).map(|(s, &t)| model.forward(s, &[t])).collect();
                 let mut refs: Vec<&mut QwenSession> = batch.iter_mut().collect();
                 let got = model.forward_batch(&mut refs, &toks);
+                assert_eq!(got.len(), want.len());
                 for (g, w) in got.iter().zip(&want) {
-                    assert_eq!(bits(g), bits(w), "{quant:?} step {step}");
+                    assert_eq!(bits(g), bits(w), "{quant:?}, {n} sequences, step {step}");
                 }
             }
+            // The widened kernels were this step's only.
+            assert_eq!(crate::kernels::decode_max_tokens(), 7);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

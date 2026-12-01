@@ -3091,10 +3091,8 @@ impl<'a> QwenModel<'a> {
         match sel {
             _ if on_gpu => {}
             _ if each => {
-                let w = nh * hd;
-                for (i, c) in caches.iter().enumerate() {
-                    attention(&q[i * w..(i + 1) * w], c, nh, 1, c.len - 1, at.window, &mut att[i * w..(i + 1) * w]);
-                }
+                let cs: Vec<&LayerCache> = caches.iter().map(|c| &**c).collect();
+                crate::model::attention_rows(&q, &cs, nh, at.window, &mut att);
             }
             _ if let Some(lists) = &ix_sel => {
                 let lists: Vec<&[u32]> = lists.iter().map(|l| &l[..]).collect();

@@ -3053,6 +3053,53 @@ pub(crate) fn attention_ext(
     }
 }
 
+/// [`attention`] of one new token for each of several independent sequences (a batched decode
+/// step): `q` holds a row of `nh` heads per sequence and sequence `i` attends over `caches[i]`
+/// up to its last position, into row `i` of `out`. The same kernels and so the same bits as
+/// [`attention`] run for each sequence on its own, in one parallel region for all of them
+/// instead of a region (or, under [`SHARED_MIN_KEYS`] keys, a serial pass) per sequence.
+pub(crate) fn attention_rows(q: &[f32], caches: &[&LayerCache], nh: usize, window: Option<usize>, out: &mut [f32]) {
+    let _timer = prof::start(Cat::Attention);
+    let b = caches.len();
+    if b == 0 {
+        return;
+    }
+    let (hd, n_kv) = (caches[0].hd, caches[0].n_kv);
+    let rep = nh / n_kv;
+    debug_assert!(caches.iter().all(|c| c.hd == hd && c.n_kv == n_kv && c.len > 0));
+    debug_assert!(q.len() == b * nh * hd && out.len() == b * nh * hd);
+    // The heads sharing a KV row in one task when there are enough tasks without splitting them.
+    let group = if b * n_kv >= crate::pool::threads() { rep } else { 1 };
+    let per = n_kv * (rep / group);
+    let op = SendPtr(out.as_mut_ptr());
+    crate::pool::run(b * per, &|task| {
+        let (i, rem) = (task / per, task % per);
+        let cache = caches[i];
+        let kvh = rem / (rep / group);
+        let h0 = kvh * rep + (rem % (rep / group)) * group;
+        let qpos = cache.len - 1;
+        let lo = window.map(|w| (qpos + 1).saturating_sub(w)).unwrap_or(0);
+        let n = qpos + 1 - lo;
+        let qbase = (i * nh + h0) * hd;
+        let mut scores = vec![0f32; group * n];
+        let keys = cache.k_from(lo, kvh);
+        for h in 0..group {
+            crate::kernels::dots(
+                &q[qbase + h * hd..qbase + (h + 1) * hd],
+                keys,
+                n_kv * hd,
+                &mut scores[h * n..(h + 1) * n],
+            );
+        }
+        for h in 0..group {
+            softmax_inplace(&mut scores[h * n..(h + 1) * n]);
+        }
+        // SAFETY: tasks write disjoint [group*hd] ranges of `out`.
+        let o = unsafe { std::slice::from_raw_parts_mut(op.get().add(qbase), group * hd) };
+        crate::kernels::weighted_values(&scores, cache.v_from(lo, kvh), n_kv * hd, hd, o);
+    });
+}
+
 /// Fewest keys (a query's last) for which few-token attention with grouped heads takes the
 /// shared-row kernel (`attn::attend_shared`, three parallel regions) rather than a task per
 /// head (one region, each KV row read by every head that shares it). M5 Max, 8 KV heads of 4
@@ -3419,6 +3466,47 @@ mod tests {
             for (i, (a, b)) in got.iter().zip(&want).enumerate() {
                 assert!((a - b).abs() <= 1e-5, "start {start} t {t} window {window:?} [{i}]: {a} vs {b}");
             }
+        }
+    }
+
+    /// A batched decode step's attention gives each sequence the bits of its own one-token
+    /// attention: caches of different lengths (under and over the shared-row kernel's minimum),
+    /// few sequences (a task per head) and many (a task per KV head), with and without a window.
+    #[test]
+    fn attention_rows_match_one_token_attention() {
+        crate::pool::init(4);
+        let mut seed = 23u64;
+        let mut r = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) % 2001) as f32 / 1000.0 - 1.0
+        };
+        for (nh, n_kv, hd, lens, window) in [
+            (8usize, 2usize, 64usize, vec![1usize, 40, 300], None),
+            (8, 2, 64, vec![1500, 3, 1025, 77, 1024], None),
+            (8, 4, 32, vec![5, 90, 200, 33, 64, 65], Some(64usize)),
+            (4, 4, 48, vec![10, 2000], None),
+        ] {
+            let caches: Vec<LayerCache> = lens
+                .iter()
+                .map(|&n| {
+                    let mut c = LayerCache::new(n_kv, hd);
+                    let k: Vec<f32> = (0..n * n_kv * hd).map(|_| r()).collect();
+                    let v: Vec<f32> = (0..n * n_kv * hd).map(|_| r()).collect();
+                    c.push(&k, &v, n);
+                    c
+                })
+                .collect();
+            let b = caches.len();
+            let w = nh * hd;
+            let q: Vec<f32> = (0..b * w).map(|_| 0.2 * r()).collect();
+            let mut want = vec![f32::NAN; b * w];
+            for (i, c) in caches.iter().enumerate() {
+                attention(&q[i * w..(i + 1) * w], c, nh, 1, c.len - 1, window, &mut want[i * w..(i + 1) * w]);
+            }
+            let mut got = vec![f32::NAN; b * w];
+            attention_rows(&q, &caches.iter().collect::<Vec<_>>(), nh, window, &mut got);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "{nh} heads on {n_kv}, lengths {lens:?}, window {window:?}");
         }
     }
 

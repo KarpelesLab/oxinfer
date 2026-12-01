@@ -7,6 +7,7 @@
 //! `ROWS_CHECK=1`: every batched step also as one-token steps of clones of the sessions, with
 //! the rows' tokens that differ, the largest logit difference and the mean KL divergence of the
 //! two next-token distributions; the timings then mean nothing.)
+//! `OXINFER_ROWS_CPU=1`: on the CPU. `OXINFER_ROWS_PROFILE=1`: the profile of the steps.
 
 use oxinfer::platform::DevicePref;
 use oxinfer::safetensors::ModelFiles;
@@ -26,8 +27,11 @@ fn main() {
     if let Ok(v) = std::env::var("OXINFER_BATCH_FAST") {
         oxinfer::batch::set_fast(v != "0");
     }
-    let plat = oxinfer::platform::detect();
-    oxinfer::gpu::init(&plat, DevicePref::Auto).unwrap().expect("a GPU");
+    // `OXINFER_ROWS_CPU=1`: the CPU kernels (no device).
+    if std::env::var_os("OXINFER_ROWS_CPU").is_none() {
+        let plat = oxinfer::platform::detect();
+        oxinfer::gpu::init(&plat, DevicePref::Auto).unwrap().expect("a GPU");
+    }
     let files = ModelFiles::open(path, false).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(path).unwrap();
     let model = oxinfer::qwen::QwenModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
@@ -47,7 +51,11 @@ fn main() {
         let mut total = 0.0;
         // (tokens that differ, largest logit difference, sum of KL, rows compared)
         let mut diff = (0usize, 0f32, 0f64, 0usize);
+        let profile = std::env::var_os("OXINFER_ROWS_PROFILE").is_some();
         for step in 0..steps + 2 {
+            if profile && step == 2 {
+                oxinfer::prof::reset();
+            }
             if check && b > 1 {
                 for (s, &t) in sess.iter().zip(&toks) {
                     let mut c = s.clone();
@@ -88,6 +96,9 @@ fn main() {
                 diff.1,
                 diff.2 / diff.3 as f64
             );
+        }
+        if profile {
+            oxinfer::prof::report(total / 1e3, steps);
         }
         println!(
             "{b} rows: {:.2} ms a step (best {best:.2}), {:.1} tok/s",
