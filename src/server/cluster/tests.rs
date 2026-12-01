@@ -2616,3 +2616,140 @@ fn a_full_address_list_makes_room() {
     // (What it lists itself is not what goes, however often it failed.)
     assert!(now.contains(&"192.0.2.101:9".to_string()));
 }
+
+/// A node with a key store of its own, both under `tmp`.
+fn keyed_in(tmp: &std::path::Path, name: &str, tune: impl FnOnce(&mut ServerOptions)) -> Node {
+    let dir = tmp.join(name);
+    let keys = dir.join("keys");
+    node_in(dir, "", |o| {
+        o.keys_dir = Some(keys);
+        tune(o);
+    })
+}
+
+fn revoke_key(n: &Node, name: &str) {
+    let (status, v) = request_as(n.addr(), "POST", "/v1/keys/revoke", &json!({"key": name}).to_string(), None);
+    assert_eq!(status, 200, "{v}");
+}
+
+/// Keys and revocations go both ways over the exchanges one member opens: between a member
+/// and one it can never dial, they ride in that one's polls and in the answers to them. With
+/// an older member that opens no reverse link either (nothing the first sends ever reaches it
+/// but those answers), and with a current one, reached over its reverse links.
+#[test]
+fn keys_travel_whichever_member_dials() {
+    let tmp = super::super::keys::tests::TempDir::new("cluster-one-way");
+    for (tag, old) in [("old", true), ("new", false)] {
+        let a = keyed_in(&tmp.0, &format!("a-{tag}"), |_| {});
+        let s = keyed_in(&tmp.0, &format!("s-{tag}"), |o| {
+            o.cluster.deaf = true;
+            if old {
+                o.cluster.protocol = Some((1, 1));
+            }
+        });
+        s.join(&a);
+        wait_for("s sees a", || up(&s, &a));
+        if old {
+            wait_for("a shows s out of reach", || {
+                a.sees(&s.id()).is_some_and(|m| m["state"] == "unreachable")
+            });
+        } else {
+            wait_for("a reaches s over its reverse links", || up(&a, &s));
+        }
+        // Made on the member nobody dials: in its poll of a.
+        let ks = make_key(&s, "from-s", "user", None);
+        wait_for("a takes the key made on s", || role_on(&a, &ks) == Some("user"));
+        wait_for("a wrote it", || stored_key(&a.dir, "from-s").is_some());
+        // Made on a: in a's answer to a poll of s.
+        let ka = make_key(&a, "from-a", "admin", None);
+        wait_for("s takes the key made on a", || role_on(&s, &ka) == Some("admin"));
+        wait_for("s wrote it", || stored_key(&s.dir, "from-a").is_some());
+        // Revoked on the other side each: refused by both.
+        revoke_key(&a, "from-s");
+        wait_for("s refuses the key revoked on a", || {
+            role_on(&s, &ks).is_none() && role_on(&a, &ks).is_none()
+        });
+        revoke_key(&s, "from-a");
+        wait_for("a refuses the key revoked on s", || {
+            role_on(&a, &ka).is_none() && role_on(&s, &ka).is_none()
+        });
+        for n in [&a, &s] {
+            wait_for("both revocations are written", || {
+                ["from-a", "from-s"]
+                    .iter()
+                    .all(|k| stored_key(&n.dir, k).is_some_and(|k| !k["revoked"].is_null()))
+            });
+        }
+        if old {
+            // All along, no poll of s by a got through.
+            assert!(!reaches(&a, &s));
+            assert_eq!(a.sees(&s.id()).unwrap()["state"], "unreachable");
+        }
+    }
+}
+
+/// What happens to the keys while a member is away reaches it when it is back, on another
+/// cluster port too (its own was taken): a key made, a key revoked. A key made on it then is
+/// every member's. A member that joins later takes them all, the revocation included.
+#[test]
+fn keys_reach_a_member_that_was_away() {
+    let tmp = super::super::keys::tests::TempDir::new("cluster-away");
+    let (a, b) = (keyed_in(&tmp.0, "a", |_| {}), keyed_in(&tmp.0, "b", |_| {}));
+    let mut s = keyed_in(&tmp.0, "s", |_| {});
+    b.join(&a);
+    s.join(&a);
+    wait_for("everyone sees everyone", || {
+        up(&a, &b) && up(&b, &a) && up(&a, &s) && up(&s, &a) && up(&b, &s) && up(&s, &b)
+    });
+    let before = make_key(&a, "before", "user", None);
+    wait_for("s and b take the first key", || {
+        role_on(&s, &before) == Some("user") && role_on(&b, &before) == Some("user")
+    });
+    wait_for("s wrote it", || stored_key(&s.dir, "before").is_some());
+    let (s_id, s_dir, port) = (s.id(), s.dir.clone(), cluster_port(&s));
+    s.stop();
+    wait_for("s is seen down", || {
+        [&a, &b].iter().all(|n| n.sees(&s_id).is_some_and(|m| m["state"] == "down"))
+    });
+    // While it is away: a key is made, and the one it knows is revoked.
+    let away = make_key(&a, "while-away", "user", None);
+    revoke_key(&b, "before");
+    wait_for("a and b agree", || {
+        role_on(&a, &before).is_none() && role_on(&b, &before).is_none() && role_on(&b, &away) == Some("user")
+    });
+    assert!(stored_key(&s_dir, "before").is_some_and(|k| k["revoked"].is_null()));
+    assert!(stored_key(&s_dir, "while-away").is_none());
+    // It starts again on its old store, and on another port.
+    let taken = squat(port);
+    let s = keyed_in(&tmp.0, "s", |_| {});
+    assert_eq!(s.id(), s_id);
+    assert_ne!(cluster_port(&s), port);
+    wait_for("s has what was made and what was revoked", || {
+        role_on(&s, &away) == Some("user") && role_on(&s, &before).is_none()
+    });
+    drop(taken);
+    wait_for("s wrote both", || {
+        stored_key(&s_dir, "while-away").is_some() && stored_key(&s_dir, "before").is_some_and(|k| !k["revoked"].is_null())
+    });
+    // (Its old copy brought nothing back.)
+    assert!(role_on(&a, &before).is_none() && role_on(&b, &before).is_none());
+    // A key made on it, where it listens now, is the others' too.
+    let late = make_key(&s, "from-s", "user", None);
+    wait_for("a and b take the key made on s", || {
+        role_on(&a, &late) == Some("user") && role_on(&b, &late) == Some("user")
+    });
+    wait_for("a and b wrote it", || {
+        stored_key(&a.dir, "from-s").is_some() && stored_key(&b.dir, "from-s").is_some()
+    });
+    // A member that joins later, through one that made none of the keys.
+    let d = keyed_in(&tmp.0, "d", |_| {});
+    d.join(&b);
+    wait_for("d takes every key and the revocation", || {
+        role_on(&d, &away) == Some("user") && role_on(&d, &late) == Some("user") && role_on(&d, &before).is_none()
+    });
+    wait_for("d wrote them", || {
+        stored_key(&d.dir, "while-away").is_some()
+            && stored_key(&d.dir, "from-s").is_some()
+            && stored_key(&d.dir, "before").is_some_and(|k| !k["revoked"].is_null())
+    });
+}
