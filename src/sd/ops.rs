@@ -1104,20 +1104,44 @@ pub fn attention(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: u
     {
         let mut out = vec![0f32; tq * heads * dh];
         if be.attention(q, k, v, tq, tk, heads, dh, causal, &mut out) {
-            check_gpu("attention", &out, || attention_cpu(q, k, v, tq, tk, heads, dh, causal));
+            check_gpu("attention", &out, || attention_cpu(q, k, v, tq, tk, heads, dh, causal, None));
             return out;
         }
     }
-    attention_cpu(q, k, v, tq, tk, heads, dh, causal)
+    attention_cpu(q, k, v, tq, tk, heads, dh, causal, None)
 }
 
+/// [`attention`] (not causal) with a rank-one bias added to the scaled scores: `qb[i] * kb[j]`
+/// for query `i` and key `j` (`qb` has `tq` values, `kb` `tk`). Chroma's token mask is one: as
+/// diffusers passes it, a float `mask[i] * mask[j]` that PyTorch adds to the scores.
 #[allow(clippy::too_many_arguments)]
-fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize, causal: bool) -> Vec<f32> {
+pub fn attention_bias(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize, qb: &[f32], kb: &[f32]) -> Vec<f32> {
+    assert!(qb.len() == tq && kb.len() == tk, "attention bias: one value per query and per key");
+    let _t = timing::start(timing::ATTN);
+    if let Some(be) = crate::gpu::active()
+        && 4.0 * (tq * tk * heads * dh) as f64 >= 1e8
+    {
+        let mut out = vec![0f32; tq * heads * dh];
+        if be.attention_bias(q, k, v, tq, tk, heads, dh, qb, kb, &mut out) {
+            check_gpu("attention", &out, || {
+                attention_cpu(q, k, v, tq, tk, heads, dh, false, Some((qb, kb)))
+            });
+            return out;
+        }
+    }
+    attention_cpu(q, k, v, tq, tk, heads, dh, false, Some((qb, kb)))
+}
+
+/// A rank-one score bias: one factor per query, one per key.
+type Bias<'a> = Option<(&'a [f32], &'a [f32])>;
+
+#[allow(clippy::too_many_arguments)]
+fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize, causal: bool, bias: Bias) -> Vec<f32> {
     #[cfg(has_simd)]
     if tq * tk >= 64 * 64 && std::env::var_os("OXINFER_ATTN_TWO_PASS").is_none() {
-        return attention_blocked(q, k, v, tq, tk, heads, dh, causal);
+        return attention_blocked(q, k, v, tq, tk, heads, dh, causal, bias);
     }
-    attention_two_pass(q, k, v, tq, tk, heads, dh, causal)
+    attention_two_pass(q, k, v, tq, tk, heads, dh, causal, bias)
 }
 
 /// Query rows per task of [`attention_blocked`] (a multiple of the GEMM tile's 8).
@@ -1132,7 +1156,7 @@ const ATT_KB: usize = 64;
 /// softmax is the same up to rounding (running maxima instead of one maximum per row).
 #[cfg(has_simd)]
 #[allow(clippy::too_many_arguments)]
-fn attention_blocked(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize, causal: bool) -> Vec<f32> {
+fn attention_blocked(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize, causal: bool, bias: Bias) -> Vec<f32> {
     use crate::kernels::simd::gemm_8x8;
     let d = heads * dh;
     let scale = 1.0 / (dh as f32).sqrt();
@@ -1212,6 +1236,12 @@ fn attention_blocked(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, head
                     ATT_KB
                 };
                 let lim = lim.min(tk.saturating_sub(j0));
+                if let Some((qb, kb)) = bias {
+                    let a = qb[q0 + i];
+                    for (x, &b) in row[..lim].iter_mut().zip(&kb[j0..]) {
+                        *x += a * b;
+                    }
+                }
                 let mut mx = m[i];
                 for &x in &row[..lim] {
                     mx = mx.max(x);
@@ -1295,7 +1325,17 @@ impl SendPtr {
 /// One head at a time: the scores of all queries against all keys, softmax, then the product with
 /// the values, each product on the (parallel) f32 GEMM.
 #[allow(clippy::too_many_arguments)]
-fn attention_two_pass(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize, causal: bool) -> Vec<f32> {
+fn attention_two_pass(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    tq: usize,
+    tk: usize,
+    heads: usize,
+    dh: usize,
+    causal: bool,
+    bias: Bias,
+) -> Vec<f32> {
     let d = heads * dh;
     // Zero padding to multiples of 32 keeps the SIMD GEMM tiles on (and changes no dot product).
     let dhp = dh.next_multiple_of(32);
@@ -1323,13 +1363,15 @@ fn attention_two_pass(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, hea
         for_chunks(&mut p, tkp, tq > 1, |i, r| {
             let row = &s[i * tk..(i + 1) * tk];
             let lim = if causal { i + 1 } else { tk };
+            // The bias of key `j` for this query.
+            let bj = |j: usize| bias.map_or(0.0, |(qb, kb)| qb[i] * kb[j]);
             let mut mx = f32::NEG_INFINITY;
-            for &x in &row[..lim] {
-                mx = mx.max(x * scale);
+            for (j, &x) in row[..lim].iter().enumerate() {
+                mx = mx.max(x * scale + bj(j));
             }
             let mut sum = 0f32;
             for j in 0..lim {
-                let e = (row[j] * scale - mx).exp();
+                let e = (row[j] * scale + bj(j) - mx).exp();
                 r[j] = e;
                 sum += e;
             }
@@ -1425,11 +1467,53 @@ mod tests {
             let q: Vec<f32> = rng.normals(tq * d).iter().map(|x| x * 2.0).collect();
             let k: Vec<f32> = rng.normals(tk * d).iter().map(|x| x * 2.0).collect();
             let v = rng.normals(tk * d);
-            let a = attention_blocked(&q, &k, &v, tq, tk, heads, dh, causal);
-            let b = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, causal);
+            let a = attention_blocked(&q, &k, &v, tq, tk, heads, dh, causal, None);
+            let b = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, causal, None);
             let max = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
             assert!(max < 2e-5, "tq {tq} tk {tk} heads {heads} dh {dh} causal {causal}: max diff {max}");
+            if !causal {
+                // A rank-one bias: the same in both, and not a no-op.
+                let qb: Vec<f32> = (0..tq).map(|i| (i % 3) as f32).collect();
+                let kb: Vec<f32> = (0..tk).map(|j| (j % 5) as f32 - 1.5).collect();
+                let ab = attention_blocked(&q, &k, &v, tq, tk, heads, dh, false, Some((&qb, &kb)));
+                let bb = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, false, Some((&qb, &kb)));
+                let max = ab.iter().zip(&bb).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                assert!(max < 2e-5, "biased, tq {tq} tk {tk} heads {heads} dh {dh}: max diff {max}");
+                assert!(ab.iter().zip(&a).any(|(x, y)| (x - y).abs() > 1e-3));
+            }
         }
+    }
+
+    /// The biased attention against its definition, softmax(q k^T / sqrt(dh) + qb kb^T) v, and
+    /// a bias that is constant over the keys of a query changes nothing.
+    #[test]
+    fn biased_attention_matches_definition() {
+        let mut rng = Rng::new(11);
+        let (tq, tk, heads, dh) = (9usize, 13usize, 2usize, 8usize);
+        let d = heads * dh;
+        let (q, k, v) = (rng.normals(tq * d), rng.normals(tk * d), rng.normals(tk * d));
+        let qb: Vec<f32> = (0..tq).map(|i| (i % 2) as f32).collect();
+        let kb: Vec<f32> = (0..tk).map(|j| if j < 5 { 1.0 } else { 0.0 }).collect();
+        let got = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, false, Some((&qb, &kb)));
+        for h in 0..heads {
+            for i in 0..tq {
+                let s: Vec<f64> = (0..tk)
+                    .map(|j| {
+                        let dot: f64 = (0..dh).map(|c| q[i * d + h * dh + c] as f64 * k[j * d + h * dh + c] as f64).sum();
+                        dot / (dh as f64).sqrt() + (qb[i] * kb[j]) as f64
+                    })
+                    .collect();
+                let z: f64 = s.iter().map(|x| x.exp()).sum();
+                for c in 0..dh {
+                    let want: f64 = (0..tk).map(|j| s[j].exp() / z * v[j * d + h * dh + c] as f64).sum();
+                    assert!((got[i * d + h * dh + c] as f64 - want).abs() < 1e-5);
+                }
+            }
+        }
+        let ones = vec![1f32; tk];
+        let a = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, false, Some((&qb, &ones)));
+        let b = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, false, None);
+        assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5));
     }
 
     /// f32 matmuls stay on the GEMM even when speculative decoding has raised the decode-kernel

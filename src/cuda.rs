@@ -547,6 +547,19 @@ extern "C" __global__ void softmax_rows(float* s, unsigned int cols, unsigned in
     float inv = 1.f / warp_sum(sum);
     for (unsigned int i = threadIdx.x; i < ld; i += 32) row[i] = i < lim ? row[i] * inv : 0.f;
 }
+// softmax_rows (not causal) with a rank-one bias: qb[row] * kb[column] added to the scaled score.
+extern "C" __global__ void softmax_rows_bias(float* s, unsigned int cols, unsigned int ld, float scale, const float* qb, const float* kb) {
+    unsigned int r = blockIdx.x;
+    float* row = s + (size_t)r * ld;
+    float a = qb[r];
+    float m = -__uint_as_float(0x7f800000u);
+    for (unsigned int i = threadIdx.x; i < cols; i += 32) m = fmaxf(m, row[i] * scale + a * kb[i]);
+    m = warp_max(m);
+    float sum = 0.f;
+    for (unsigned int i = threadIdx.x; i < cols; i += 32) { float e = expf(row[i] * scale + a * kb[i] - m); row[i] = e; sum += e; }
+    float inv = 1.f / warp_sum(sum);
+    for (unsigned int i = threadIdx.x; i < ld; i += 32) row[i] = i < cols ? row[i] * inv : 0.f;
+}
 
 // MoE experts. Gather: row r of the per-expert segments is token src[r] (t: a padding row, zero).
 extern "C" __global__ void moe_gather(const float* x, const unsigned int* src, float* xs, unsigned int h, unsigned int t) {
@@ -1112,8 +1125,8 @@ pub struct CudaBackend {
     func_q4a: *mut c_void,
     /// Implicit-GEMM convolutions, same order.
     conv_funcs: [*mut c_void; 3],
-    /// gemm_f32, group_stats, row_stats, softmax_rows.
-    aux_funcs: [*mut c_void; 4],
+    /// gemm_f32, group_stats, row_stats, softmax_rows, softmax_rows_bias.
+    aux_funcs: [*mut c_void; 5],
     /// moe_gather, moe_act, moe_combine.
     moe_funcs: [*mut c_void; 3],
     staging: Mutex<Staging>,
@@ -1193,8 +1206,11 @@ impl CudaBackend {
             unsafe { cu.cuModuleGetFunction(&mut func_q4a, module, c"gemm_q4a".as_ptr()) },
             "cuModuleGetFunction",
         )?;
-        let mut aux_funcs = [std::ptr::null_mut(); 4];
-        for (i, fname) in [c"gemm_f32", c"group_stats", c"row_stats", c"softmax_rows"].iter().enumerate() {
+        let mut aux_funcs = [std::ptr::null_mut(); 5];
+        for (i, fname) in [c"gemm_f32", c"group_stats", c"row_stats", c"softmax_rows", c"softmax_rows_bias"]
+            .iter()
+            .enumerate()
+        {
             check(
                 &cu,
                 unsafe { cu.cuModuleGetFunction(&mut aux_funcs[i], module, fname.as_ptr()) },
@@ -2197,6 +2213,158 @@ impl Drop for CudaWeightBox {
     }
 }
 
+impl CudaBackend {
+    /// [`Backend::attention`], with an optional rank-one score bias (per query, per key; see
+    /// [`Backend::attention_bias`]).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_with(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        tq: usize,
+        tk: usize,
+        heads: usize,
+        dh: usize,
+        causal: bool,
+        bias: Option<(&[f32], &[f32])>,
+        out: &mut [f32],
+    ) -> bool {
+        let d = heads * dh;
+        if !self.bind() {
+            return false;
+        }
+        if q.len() < tq * d || k.len() < tk * d || v.len() < tk * d || out.len() < tq * d || tq == 0 || tk == 0 {
+            return false;
+        }
+        let (dhp, dho, tkp, tqp) = (
+            dh.next_multiple_of(32),
+            dh.next_multiple_of(64),
+            tk.next_multiple_of(64),
+            tq.next_multiple_of(64),
+        );
+        // Per-head operands, zero padded (padding contributes nothing to any product).
+        let mut qh = vec![0f32; heads * tqp * dhp];
+        let mut kh = vec![0f32; heads * tkp * dhp];
+        let mut vt = vec![0f32; heads * dho * tkp];
+        for h in 0..heads {
+            for i in 0..tq {
+                qh[(h * tqp + i) * dhp..][..dh].copy_from_slice(&q[i * d + h * dh..][..dh]);
+            }
+            for j in 0..tk {
+                kh[(h * tkp + j) * dhp..][..dh].copy_from_slice(&k[j * d + h * dh..][..dh]);
+                for c in 0..dh {
+                    vt[(h * dho + c) * tkp + j] = v[j * d + h * dh + c];
+                }
+            }
+        }
+        let mut st = self.staging.lock().unwrap();
+        let st = &mut *st;
+        // The bias factors ride behind the queries: `[tqp]` per query, then `[tkp]` per key.
+        let ok = self.grow(&mut st.aq, (qh.len() + tqp + tkp) * 4)
+            && self.grow(&mut st.ak, kh.len() * 4)
+            && self.grow(&mut st.av, vt.len() * 4)
+            && self.grow(&mut st.asc, tqp * tkp * 4)
+            && self.grow(&mut st.ao, heads * tqp * dho * 4);
+        if !ok {
+            return false;
+        }
+        let t0 = Instant::now();
+        if !self.htod(st.aq.0, &qh) || !self.htod(st.ak.0, &kh) || !self.htod(st.av.0, &vt) {
+            return false;
+        }
+        let bias_at = st.aq.0 + (qh.len() * 4) as u64;
+        if let Some((qb, kb)) = bias {
+            let mut b = vec![0f32; tqp + tkp];
+            b[..tq].copy_from_slice(qb);
+            b[tqp..tqp + tk].copy_from_slice(kb);
+            if causal || !self.htod(bias_at, &b) {
+                return false;
+            }
+        }
+        let t1 = Instant::now();
+        let (mut cols, mut ld, mut scale, mut causal_u) = (tk as u32, tkp as u32, 1.0 / (dh as f32).sqrt(), causal as u32);
+        for h in 0..heads {
+            // Scores: keys as the "weights" ([tkp, dhp]), queries as the input.
+            let (mut w, mut un, mut x, mut y) = (
+                st.ak.0 + (h * tkp * dhp * 4) as u64,
+                0u64,
+                st.aq.0 + (h * tqp * dhp * 4) as u64,
+                st.asc.0,
+            );
+            let (mut no, mut ni) = (tkp as u32, dhp as u32);
+            let mut p: [*mut c_void; 6] = [
+                &mut w as *mut u64 as *mut c_void,
+                &mut un as *mut u64 as *mut c_void,
+                &mut x as *mut u64 as *mut c_void,
+                &mut y as *mut u64 as *mut c_void,
+                &mut no as *mut u32 as *mut c_void,
+                &mut ni as *mut u32 as *mut c_void,
+            ];
+            if !self.launch(self.aux_funcs[0], ((tkp / TILE) as u32, (tqp / TILE) as u32), 256, &mut p) {
+                return false;
+            }
+            let mut sp = st.asc.0;
+            let launched = if bias.is_some() {
+                let (mut qbp, mut kbp) = (bias_at, bias_at + (tqp * 4) as u64);
+                let mut ps: [*mut c_void; 6] = [
+                    &mut sp as *mut u64 as *mut c_void,
+                    &mut cols as *mut u32 as *mut c_void,
+                    &mut ld as *mut u32 as *mut c_void,
+                    &mut scale as *mut f32 as *mut c_void,
+                    &mut qbp as *mut u64 as *mut c_void,
+                    &mut kbp as *mut u64 as *mut c_void,
+                ];
+                self.launch(self.aux_funcs[4], (tqp as u32, 1), 32, &mut ps)
+            } else {
+                let mut ps: [*mut c_void; 5] = [
+                    &mut sp as *mut u64 as *mut c_void,
+                    &mut cols as *mut u32 as *mut c_void,
+                    &mut ld as *mut u32 as *mut c_void,
+                    &mut scale as *mut f32 as *mut c_void,
+                    &mut causal_u as *mut u32 as *mut c_void,
+                ];
+                self.launch(self.aux_funcs[3], (tqp as u32, 1), 32, &mut ps)
+            };
+            if !launched {
+                return false;
+            }
+            // Output: transposed values as the "weights" ([dho, tkp]), probabilities as the input.
+            let (mut w, mut x, mut y) = (st.av.0 + (h * dho * tkp * 4) as u64, st.asc.0, st.ao.0 + (h * tqp * dho * 4) as u64);
+            let (mut no, mut ni) = (dho as u32, tkp as u32);
+            let mut p: [*mut c_void; 6] = [
+                &mut w as *mut u64 as *mut c_void,
+                &mut un as *mut u64 as *mut c_void,
+                &mut x as *mut u64 as *mut c_void,
+                &mut y as *mut u64 as *mut c_void,
+                &mut no as *mut u32 as *mut c_void,
+                &mut ni as *mut u32 as *mut c_void,
+            ];
+            if !self.launch(self.aux_funcs[0], ((dho / TILE) as u32, (tqp / TILE) as u32), 256, &mut p) {
+                return false;
+            }
+        }
+        if unsafe { self.cu.cuCtxSynchronize() } != 0 {
+            return false;
+        }
+        let t2 = Instant::now();
+        let mut o = vec![0f32; heads * tqp * dho];
+        if !self.dtoh(&mut o, st.ao.0) {
+            return false;
+        }
+        for h in 0..heads {
+            for i in 0..tq {
+                out[i * d + h * dh..][..dh].copy_from_slice(&o[(h * tqp + i) * dho..][..dh]);
+            }
+        }
+        self.stats.calls.fetch_add(1, Ordering::Relaxed);
+        self.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
+        self.stats.gpu_ns.fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
+        self.stats.copy_out_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        true
+    }
+}
+
 impl Backend for CudaBackend {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -2411,114 +2579,26 @@ impl Backend for CudaBackend {
         causal: bool,
         out: &mut [f32],
     ) -> bool {
-        let d = heads * dh;
-        if !self.bind() {
+        self.attention_with(q, k, v, tq, tk, heads, dh, causal, None, out)
+    }
+
+    fn attention_bias(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        tq: usize,
+        tk: usize,
+        heads: usize,
+        dh: usize,
+        qb: &[f32],
+        kb: &[f32],
+        out: &mut [f32],
+    ) -> bool {
+        if qb.len() != tq || kb.len() != tk {
             return false;
         }
-        if q.len() < tq * d || k.len() < tk * d || v.len() < tk * d || out.len() < tq * d || tq == 0 || tk == 0 {
-            return false;
-        }
-        let (dhp, dho, tkp, tqp) = (
-            dh.next_multiple_of(32),
-            dh.next_multiple_of(64),
-            tk.next_multiple_of(64),
-            tq.next_multiple_of(64),
-        );
-        // Per-head operands, zero padded (padding contributes nothing to any product).
-        let mut qh = vec![0f32; heads * tqp * dhp];
-        let mut kh = vec![0f32; heads * tkp * dhp];
-        let mut vt = vec![0f32; heads * dho * tkp];
-        for h in 0..heads {
-            for i in 0..tq {
-                qh[(h * tqp + i) * dhp..][..dh].copy_from_slice(&q[i * d + h * dh..][..dh]);
-            }
-            for j in 0..tk {
-                kh[(h * tkp + j) * dhp..][..dh].copy_from_slice(&k[j * d + h * dh..][..dh]);
-                for c in 0..dh {
-                    vt[(h * dho + c) * tkp + j] = v[j * d + h * dh + c];
-                }
-            }
-        }
-        let mut st = self.staging.lock().unwrap();
-        let st = &mut *st;
-        let ok = self.grow(&mut st.aq, qh.len() * 4)
-            && self.grow(&mut st.ak, kh.len() * 4)
-            && self.grow(&mut st.av, vt.len() * 4)
-            && self.grow(&mut st.asc, tqp * tkp * 4)
-            && self.grow(&mut st.ao, heads * tqp * dho * 4);
-        if !ok {
-            return false;
-        }
-        let t0 = Instant::now();
-        if !self.htod(st.aq.0, &qh) || !self.htod(st.ak.0, &kh) || !self.htod(st.av.0, &vt) {
-            return false;
-        }
-        let t1 = Instant::now();
-        let (mut cols, mut ld, mut scale, mut causal_u) = (tk as u32, tkp as u32, 1.0 / (dh as f32).sqrt(), causal as u32);
-        for h in 0..heads {
-            // Scores: keys as the "weights" ([tkp, dhp]), queries as the input.
-            let (mut w, mut un, mut x, mut y) = (
-                st.ak.0 + (h * tkp * dhp * 4) as u64,
-                0u64,
-                st.aq.0 + (h * tqp * dhp * 4) as u64,
-                st.asc.0,
-            );
-            let (mut no, mut ni) = (tkp as u32, dhp as u32);
-            let mut p: [*mut c_void; 6] = [
-                &mut w as *mut u64 as *mut c_void,
-                &mut un as *mut u64 as *mut c_void,
-                &mut x as *mut u64 as *mut c_void,
-                &mut y as *mut u64 as *mut c_void,
-                &mut no as *mut u32 as *mut c_void,
-                &mut ni as *mut u32 as *mut c_void,
-            ];
-            if !self.launch(self.aux_funcs[0], ((tkp / TILE) as u32, (tqp / TILE) as u32), 256, &mut p) {
-                return false;
-            }
-            let mut sp = st.asc.0;
-            let mut ps: [*mut c_void; 5] = [
-                &mut sp as *mut u64 as *mut c_void,
-                &mut cols as *mut u32 as *mut c_void,
-                &mut ld as *mut u32 as *mut c_void,
-                &mut scale as *mut f32 as *mut c_void,
-                &mut causal_u as *mut u32 as *mut c_void,
-            ];
-            if !self.launch(self.aux_funcs[3], (tqp as u32, 1), 32, &mut ps) {
-                return false;
-            }
-            // Output: transposed values as the "weights" ([dho, tkp]), probabilities as the input.
-            let (mut w, mut x, mut y) = (st.av.0 + (h * dho * tkp * 4) as u64, st.asc.0, st.ao.0 + (h * tqp * dho * 4) as u64);
-            let (mut no, mut ni) = (dho as u32, tkp as u32);
-            let mut p: [*mut c_void; 6] = [
-                &mut w as *mut u64 as *mut c_void,
-                &mut un as *mut u64 as *mut c_void,
-                &mut x as *mut u64 as *mut c_void,
-                &mut y as *mut u64 as *mut c_void,
-                &mut no as *mut u32 as *mut c_void,
-                &mut ni as *mut u32 as *mut c_void,
-            ];
-            if !self.launch(self.aux_funcs[0], ((dho / TILE) as u32, (tqp / TILE) as u32), 256, &mut p) {
-                return false;
-            }
-        }
-        if unsafe { self.cu.cuCtxSynchronize() } != 0 {
-            return false;
-        }
-        let t2 = Instant::now();
-        let mut o = vec![0f32; heads * tqp * dho];
-        if !self.dtoh(&mut o, st.ao.0) {
-            return false;
-        }
-        for h in 0..heads {
-            for i in 0..tq {
-                out[i * d + h * dh..][..dh].copy_from_slice(&o[(h * tqp + i) * dho..][..dh]);
-            }
-        }
-        self.stats.calls.fetch_add(1, Ordering::Relaxed);
-        self.stats.copy_in_ns.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
-        self.stats.gpu_ns.fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
-        self.stats.copy_out_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        true
+        self.attention_with(q, k, v, tq, tk, heads, dh, false, Some((qb, kb)), out)
     }
 
     fn matmul(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [Job]) -> bool {
@@ -3318,6 +3398,44 @@ mod tests {
                 let e = row_err(&out, &r, d);
                 assert!(e < 1e-3, "{tq}x{tk} {heads}x{dh} causal {causal}: error {e}");
             }
+        }
+    }
+
+    /// The rank-one score bias (Chroma's token mask): against the definition in f64.
+    #[test]
+    fn attention_bias_matches_definition() {
+        let Some(be) = backend() else { return };
+        let mut seed = 16;
+        for (tq, tk, heads, dh) in [(100usize, 100usize, 4usize, 128usize), (70, 130, 3, 40), (5, 1, 2, 16)] {
+            let d = heads * dh;
+            let (q, k, v) = (f32s(tq * d, &mut seed), f32s(tk * d, &mut seed), f32s(tk * d, &mut seed));
+            let qb: Vec<f32> = (0..tq).map(|i| (i % 3) as f32).collect();
+            let kb: Vec<f32> = (0..tk).map(|j| if j % 4 == 0 { 0.0 } else { 1.0 }).collect();
+            let mut out = vec![f32::NAN; tq * d];
+            assert!(be.attention_bias(&q, &k, &v, tq, tk, heads, dh, &qb, &kb, &mut out));
+            let mut r = vec![0f32; tq * d];
+            let scale = 1.0 / (dh as f64).sqrt();
+            for h in 0..heads {
+                for i in 0..tq {
+                    let s: Vec<f64> = (0..tk)
+                        .map(|j| {
+                            (0..dh)
+                                .map(|c| q[i * d + h * dh + c] as f64 * k[j * d + h * dh + c] as f64)
+                                .sum::<f64>()
+                                * scale
+                                + (qb[i] * kb[j]) as f64
+                        })
+                        .collect();
+                    let m = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let e: Vec<f64> = s.iter().map(|a| (a - m).exp()).collect();
+                    let sum: f64 = e.iter().sum();
+                    for c in 0..dh {
+                        r[i * d + h * dh + c] = ((0..tk).map(|j| e[j] * v[j * d + h * dh + c] as f64).sum::<f64>() / sum) as f32;
+                    }
+                }
+            }
+            let e = row_err(&out, &r, d);
+            assert!(e < 1e-3, "{tq}x{tk} {heads}x{dh}: error {e}");
         }
     }
 

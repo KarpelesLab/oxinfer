@@ -229,6 +229,25 @@ pub trait Backend: Send + Sync {
     ) -> bool {
         false
     }
+    /// [`Backend::attention`] (not causal) with a rank-one bias on the scaled scores:
+    /// `qb[i] * kb[j]` for query `i` and key `j` (Chroma's token mask, see
+    /// `crate::sd::ops::attention_bias`). False: the caller runs it on the CPU.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_bias(
+        &self,
+        _q: &[f32],
+        _k: &[f32],
+        _v: &[f32],
+        _tq: usize,
+        _tk: usize,
+        _heads: usize,
+        _dh: usize,
+        _qb: &[f32],
+        _kb: &[f32],
+        _out: &mut [f32],
+    ) -> bool {
+        false
+    }
     /// A session running whole diffusion-transformer passes on the device (see [`dit`]); None
     /// when the backend has none.
     fn dit_session(&'static self) -> Option<Box<dyn dit::Session>> {
