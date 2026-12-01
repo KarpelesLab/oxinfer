@@ -27,8 +27,12 @@
 //! Declined (the caller runs its per-operation path, after one line saying why): a layer without
 //! a device copy (VRAM short, a format without kernels), LoRA side paths, rotated weights, heads
 //! that are not 128 wide, an activation of 32768 or more (the halves' range), not enough device
-//! memory for the activations; and without a line Qwen-Image's variants (no text embedder, a
-//! second image modulation), `gpu::exact` and `OXINFER_GPU_CHECK`.
+//! memory for the activations; and without a line `gpu::exact` and `OXINFER_GPU_CHECK`.
+//!
+//! Qwen-Image's MMDiT is the same plan with double blocks only: its text tokens come in already
+//! embedded (no `ctx_emb`: they are uploaded as the text rows), any number of them, and with
+//! Edit's `zero_cond_t` the image rows from `img_split` on (the references) take the second
+//! modulation set `mods2` in the layer norms and the gated residuals.
 
 use super::{CudaBackend, CudaWeightBox, GemmH, GemmP, GgKernels, Wg};
 use crate::gpu::WeightRef;
@@ -107,6 +111,8 @@ struct Funcs {
     v_planes: F,
     /// By [`Attn`]; null when the device does not give a block its shared memory.
     attn: [F; 2],
+    /// The same over heads of 64 (Stable Diffusion 3).
+    attn64: [F; 2],
 }
 
 /// The session's device buffers.
@@ -122,6 +128,8 @@ enum B {
     M,
     Xh,
     A,
+    /// The second attention's output (SD 3.5 medium).
+    A2,
     Y,
     Qp,
     Kp,
@@ -253,12 +261,16 @@ impl CudaFlux {
             let mut f = std::ptr::null_mut();
             (unsafe { be.cu.cuModuleGetFunction(&mut f, module, c.as_ptr()) } == 0).then_some(f)
         };
-        let attn = [Attn::Half, Attn::Split].map(|a| {
-            let (name, fq, planes) = a.kernel();
-            get(name)
-                .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, flash_smem(128, fq, planes) as c_int) } == 0)
-                .unwrap_or(std::ptr::null_mut())
-        });
+        let flash = |hd: usize| {
+            [Attn::Half, Attn::Split].map(|a| {
+                let (name, fq, planes) = a.kernel();
+                let name = if hd == 64 { format!("{name}64") } else { name.to_string() };
+                get(&name)
+                    .filter(|&f| unsafe { be.cu.cuFuncSetAttribute(f, MAX_DYNAMIC_SHARED, flash_smem(hd, fq, planes) as c_int) } == 0)
+                    .unwrap_or(std::ptr::null_mut())
+            })
+        };
+        let (attn, attn64) = (flash(128), flash(64));
         let f = Funcs {
             half: [get("fx_half")?, get("fx_half_w")?],
             add_bias: get("fx_add_bias")?,
@@ -269,6 +281,7 @@ impl CudaFlux {
             v_scale: get("v_scale")?,
             v_planes: get("v_planes")?,
             attn,
+            attn64,
         };
         Some(Self {
             be,
@@ -388,11 +401,9 @@ impl CudaFlux {
         let (ni, nx) = (inp.n_img, inp.n_txt);
         let nt = ni + nx;
         let (nd, ns) = (m.doubles.len(), m.singles.len());
-        // Not FLUX.1's network (Qwen-Image's variants), or the per-operation path was asked for
-        // (`gpu::exact`: its GEMMs take the weights' exact values): nothing to say.
-        let Some(ctx_emb) = &m.ctx_emb else {
-            return Err(String::new());
-        };
+        // The per-operation path was asked for (`gpu::exact`: its GEMMs take the weights' exact
+        // values): nothing to say.
+        let ctx_emb = m.ctx_emb.as_ref();
         // (`OXINFER_GPU_CHECK=1` compares each device operation with the CPU's: that path too.)
         if crate::gpu::exact() || crate::sd::ops::gpu_check::on() {
             return Err(String::new());
@@ -400,10 +411,13 @@ impl CudaFlux {
         if hd != 128 || heads * hd != d || ni == 0 || nx == 0 || inp.n_out == 0 || inp.n_out > ni {
             return Err(format!("{heads} heads of {hd} over {ni} + {nx} tokens"));
         }
-        if inp.img_split != ni || !inp.mods2.is_empty() || m.split_attention {
-            return Err("a second image modulation or split attention".into());
+        // Image rows from `img_split` on take the second modulation set (Qwen-Image-Edit's
+        // references).
+        let second = inp.img_split < ni;
+        if inp.img_split > ni || inp.mods2.len() != if second { 6 * nd * d } else { 0 } {
+            return Err("unexpected sizes of the second image modulation".into());
         }
-        let (cin, cj, co) = (m.x_emb.n_in, ctx_emb.n_in, m.proj_out.n_out);
+        let (cin, cj, co) = (m.x_emb.n_in, ctx_emb.map_or(d, |l| l.n_in), m.proj_out.n_out);
         if inp.img.len() != ni * cin
             || inp.txt.len() != nx * cj
             || inp.mods.len() != (12 * nd + 3 * ns + 2) * d
@@ -431,12 +445,16 @@ impl CudaFlux {
         // The constants: modulations, rotary tables, the mask, norm weights and biases.
         let mut c = Consts::default();
         let mods = c.push(inp.mods);
+        let mods2 = c.push(inp.mods2);
         let (cos, sin) = (c.push(inp.cos), c.push(inp.sin));
         let mask = inp.mask.map(|k| c.push(k));
         let no = "a layer has no device kernels (its format, a LoRA or a rotation)".to_string();
         let lin = |l: &Lin, c: &mut Consts| self.lin(l, c).ok_or_else(|| no.clone());
         let x_emb = lin(&m.x_emb, &mut c)?;
-        let c_emb = lin(ctx_emb, &mut c)?;
+        let c_emb = match ctx_emb {
+            Some(l) => Some(lin(l, &mut c)?),
+            None => None,
+        };
         let proj = lin(&m.proj_out, &mut c)?;
         struct Dbl {
             // image, text
@@ -486,7 +504,7 @@ impl CudaFlux {
         let du = d as u32;
         let wide = |l: &L, n_in: usize, n_out: usize| l.n_in as usize == n_in && l.n_out as usize == n_out;
         let mut dm = 0usize;
-        let mut ok = x_emb.n_out == du && c_emb.n_out == du && proj.n_in == du;
+        let mut ok = x_emb.n_out == du && c_emb.is_none_or(|l| l.n_out == du) && proj.n_in == du;
         for b in &doubles {
             for s in 0..2 {
                 ok &= b.qkv[s].iter().all(|l| wide(l, d, d)) && wide(&b.out[s], d, d);
@@ -510,7 +528,7 @@ impl CudaFlux {
         let need = [
             (B::Const, c.v.len() * 4),
             (B::Img, ni * cin * 4),
-            (B::Txt, nx * cj * 4),
+            (B::Txt, if c_emb.is_some() { nx * cj * 4 } else { 0 }),
             (B::H, nt * d * 4),
             (B::Q, nt * d * 4),
             (B::K, nt * d * 4),
@@ -556,7 +574,9 @@ impl CudaFlux {
             }
         };
         let t0 = Instant::now();
-        if !(be.htod(cst, &c.v) && be.htod(at(B::Img), inp.img) && be.htod(at(B::Txt), inp.txt) && be.htod(at(B::Flag), &[0u32])) {
+        // Text tokens without an embedder are the text rows as they come.
+        let txt_at = if c_emb.is_some() { at(B::Txt) } else { at(B::H) };
+        if !(be.htod(cst, &c.v) && be.htod(at(B::Img), inp.img) && be.htod(txt_at, inp.txt) && be.htod(at(B::Flag), &[0u32])) {
             return Err(fail());
         }
         mark(0);
@@ -667,22 +687,40 @@ impl CudaFlux {
         // The embeddings: image rows after the text rows.
         let mut ok = half(at(B::Img), cin, cin, ni, xh, cin)
             && gemm(&x_emb, xh, cin, ni, h + row(nx, d), d)
-            && add_bias(h + row(nx, d), d, bias(&x_emb), d, ni)
-            && half(at(B::Txt), cj, cj, nx, xh, cj)
-            && gemm(&c_emb, xh, cj, nx, h, d)
-            && add_bias(h, d, bias(&c_emb), d, nx);
+            && add_bias(h + row(nx, d), d, bias(&x_emb), d, ni);
+        if let Some(c_emb) = &c_emb {
+            ok = ok && half(at(B::Txt), cj, cj, nx, xh, cj) && gemm(c_emb, xh, cj, nx, h, d) && add_bias(h, d, bias(c_emb), d, nx);
+        }
         mark(1);
         // (first row, rows) of the image and of the text stream
         let streams = [(nx, ni), (0, nx)];
+        // The same in runs of rows under one modulation set (first row, rows, the second set).
+        let img_runs = [(nx, inp.img_split, false), (nx + inp.img_split, ni - inp.img_split, true)];
+        let runs: [&[(usize, usize, bool)]; 2] = [
+            if second {
+                &img_runs[(inp.img_split == 0) as usize..]
+            } else {
+                &img_runs[..1]
+            },
+            &[(0, nx, false)],
+        ];
         let (qb, kb, vb, mb, ab) = (at(B::Q), at(B::K), at(B::V), at(B::M), at(B::A));
         for (i, b) in doubles.iter().enumerate() {
             if !ok {
                 break;
             }
             // Per stream: shift, scale, gate of the attention, then of the MLP.
-            let mo = |s: usize, j: usize| cf(mods + (i * 12 + s * 6 + j) * d);
-            for (s, &(r0, rows)) in streams.iter().enumerate() {
-                ok &= ln_mod(r0, rows, mo(s, 1), mo(s, 0));
+            let mo = |s: usize, j: usize, second: bool| {
+                cf(if second {
+                    mods2 + (i * 6 + j) * d
+                } else {
+                    mods + (i * 12 + s * 6 + j) * d
+                })
+            };
+            for (s, rs) in runs.iter().enumerate() {
+                for &(r0, rows, sec) in rs.iter() {
+                    ok &= ln_mod(r0, rows, mo(s, 1, sec), mo(s, 0, sec));
+                }
             }
             mark(4);
             for (s, &(r0, rows)) in streams.iter().enumerate() {
@@ -705,15 +743,19 @@ impl CudaFlux {
                 ok &= gemm(&b.out[s], xh + hrow(r0, d), d, rows, y + row(r0, d), d);
             }
             mark(1);
-            for (s, &(r0, rows)) in streams.iter().enumerate() {
-                ok &= resid(r0, rows, bias(&b.out[s]), mo(s, 2));
+            for (s, rs) in runs.iter().enumerate() {
+                for &(r0, rows, sec) in rs.iter() {
+                    ok &= resid(r0, rows, bias(&b.out[s]), mo(s, 2, sec));
+                }
             }
             mark(6);
             // The MLPs: each stream's rows from the buffers' start.
             for (s, &(r0, rows)) in streams.iter().enumerate() {
                 let (up, down) = (&b.mlp[s][0], &b.mlp[s][1]);
                 let w = up.n_out as usize;
-                ok &= ln_mod(r0, rows, mo(s, 4), mo(s, 3));
+                for &(p0, pr, sec) in runs[s].iter() {
+                    ok &= ln_mod(p0, pr, mo(s, 4, sec), mo(s, 3, sec));
+                }
                 mark(4);
                 ok &= gemm(up, xh + hrow(r0, d), d, rows, mb, w);
                 mark(1);
@@ -721,7 +763,9 @@ impl CudaFlux {
                 mark(5);
                 ok &= gemm(down, xh, w, rows, y + row(r0, d), d);
                 mark(1);
-                ok &= resid(r0, rows, bias(down), mo(s, 5));
+                for &(p0, pr, sec) in runs[s].iter() {
+                    ok &= resid(p0, pr, bias(down), mo(s, 5, sec));
+                }
                 mark(6);
             }
         }
@@ -779,6 +823,9 @@ impl CudaFlux {
         Ok(())
     }
 }
+
+#[path = "cuda_sd3.rs"]
+mod sd3;
 
 #[cfg(test)]
 #[path = "cuda_flux_tests.rs"]

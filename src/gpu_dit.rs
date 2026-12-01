@@ -174,6 +174,59 @@ pub trait FluxSession: Send {
     fn forward(&mut self, m: &FluxModel, inp: &FluxInput, out: &mut Vec<f32>) -> bool;
 }
 
+/// A Stable Diffusion 3 / 3.5 joint block (`crate::sd3::transformer::JointBlock`): FLUX.1's
+/// double block over heads of 64 without rotary embeddings, with or without QK norms, with SD
+/// 3.5 medium's second attention over the image tokens alone, and in the model's last block
+/// without the text stream's output (`context_pre_only`).
+pub struct Sd3Block<'a> {
+    pub img_qkv: [Lin<'a>; 3],
+    pub txt_qkv: [Lin<'a>; 3],
+    /// QK RMS norm weights (eps 1e-6), one head wide: image q, image k, text q, text k. None:
+    /// no norm (SD 3 medium).
+    pub norms: Option<[&'a [f32]; 4]>,
+    pub img_out: Lin<'a>,
+    /// The text stream's output projection and its MLP (up, down); None in the last block.
+    pub txt_tail: Option<(Lin<'a>, [Lin<'a>; 2])>,
+    /// The image-only attention: q, k, v, its QK norm weights (q, k) and its output projection.
+    #[allow(clippy::type_complexity)]
+    pub attn2: Option<([Lin<'a>; 3], Option<[&'a [f32]; 2]>, Lin<'a>)>,
+    /// The GELU-tanh MLP (up, down).
+    pub img_mlp: [Lin<'a>; 2],
+}
+
+/// A Stable Diffusion 3 transformer as the device runs it: layer norms without weights (eps
+/// 1e-6) under the modulations, a bias on every linear layer.
+pub struct Sd3Model<'a> {
+    pub dim: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub blocks: Vec<Sd3Block<'a>>,
+    pub proj_out: Lin<'a>,
+    /// See [`FluxModel::inputs`].
+    pub inputs: Option<InputPrecision>,
+}
+
+/// One SD 3 call: both streams at the model's width and the modulations of this timestep.
+pub struct Sd3Input<'a> {
+    /// `[n_img, dim]`: the patch tokens with their positions.
+    pub img: &'a [f32],
+    pub n_img: usize,
+    /// `[n_txt, dim]`: the context tokens after the text projection.
+    pub txt: &'a [f32],
+    pub n_txt: usize,
+    /// Per block `[image: shift, scale, gate of the attention, of the MLP, of the second
+    /// attention (zeros without one) | text: shift, scale, gate of the attention, of the MLP
+    /// (zeros where the last block has none)]` (`15 dim`), then the head's `[scale, shift]`.
+    pub mods: &'a [f32],
+}
+
+/// Stable Diffusion 3 passes on the device, activations kept in device buffers between blocks.
+pub trait Sd3Session: Send {
+    /// The prediction `[n_img, proj_out.n_out]` (bias included) into `out`; false when the
+    /// device declined or failed (the caller then runs the CPU path).
+    fn forward(&mut self, m: &Sd3Model, inp: &Sd3Input, out: &mut Vec<f32>) -> bool;
+}
+
 /// A T5 v1.1 encoder block (`crate::flux::t5`): RMS norms with weights, unscaled attention
 /// over 64-wide heads with a relative-position bias, a gated-GELU (tanh) feed-forward; no
 /// biases.

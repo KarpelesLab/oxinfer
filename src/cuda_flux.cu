@@ -98,9 +98,10 @@ extern "C" __global__ void __launch_bounds__(256) fx_gelu(const float* m, u64 ms
 extern "C" __global__ void __launch_bounds__(256) fx_gelu_w(const float* m, u64 ms, const float* bias, u32 n, void* xh, u64 hs, u32* flag) { fx_gelu_body<true>(m, ms, bias, n, xh, hs, flag); }
 
 // ---- queries or keys as half planes: one warp per (row, head). The head's hd values of
-// src (rows xs apart) plus `bias` are RMS normed (eps) with weights `w`, their pairs
-// (2 i, 2 i + 1) rotated by the angle `cs` / `sn` hold for (row0 + row, i); written at
-// [head][row0 + row][hd / 2] of the planes (n rows per head). `lo` null: the first halves only.
+// src (rows xs apart) plus `bias` are RMS normed (eps) with weights `w` (`w` null: as they
+// are), their pairs (2 i, 2 i + 1) rotated by the angle `cs` / `sn` hold for (row0 + row, i)
+// (`cs` null: not rotated); written at [head][row0 + row][hd / 2] of the planes (n rows per
+// head). `lo` null: the first halves only.
 extern "C" __global__ void __launch_bounds__(32) fx_qk(const float* src, u64 xs, const float* bias, const float* w, const float* cs, const float* sn, u32 hd, u32 n, u32 row0, float eps, u32* hi, u32* lo) {
     u32 row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
     const float* v = src + (u64)row * xs + (u64)head * hd;
@@ -112,15 +113,19 @@ extern "C" __global__ void __launch_bounds__(32) fx_qk(const float* src, u64 xs,
         a[j] = v[lane * per + j] + b[lane * per + j];
         s += a[j] * a[j];
     }
-    float r = 1.f / sqrtf(warp_sum(s) / (float)hd + eps);
+    float r = w ? 1.f / sqrtf(warp_sum(s) / (float)hd + eps) : 1.f;
     const float* cr = cs + (u64)(row0 + row) * (hd / 2);
     const float* sr = sn + (u64)(row0 + row) * (hd / 2);
     u64 base = ((u64)head * n + row0 + row) * (hd / 2);
     for (u32 j = 0; j < per; j += 2) {
         u32 c = lane * per + j;
-        float x0 = a[j] * r * w[c], x1 = a[j + 1] * r * w[c + 1];
-        float co = cr[c / 2], si = sr[c / 2];
-        float o0 = x0 * co - x1 * si, o1 = x1 * co + x0 * si;
+        float x0 = a[j] * r, x1 = a[j + 1] * r;
+        if (w) x0 *= w[c], x1 *= w[c + 1];
+        float o0 = x0, o1 = x1;
+        if (cs) {
+            float co = cr[c / 2], si = sr[c / 2];
+            o0 = x0 * co - x1 * si, o1 = x1 * co + x0 * si;
+        }
         if (lo)
             split_h2(o0, o1, hi[base + c / 2], lo[base + c / 2]);
         else
@@ -133,3 +138,6 @@ extern "C" __global__ void __launch_bounds__(32) fx_qk(const float* src, u64 xs,
 // of 128 queries; `split`: operands as pairs of halves, in blocks of 64.
 extern "C" __global__ void __launch_bounds__(512) fx_attn_half(AttP p) { flash_body<128, 1, 128>(p, 0, p.n, 0, p.n); }
 extern "C" __global__ void __launch_bounds__(256) fx_attn_split(AttP p) { flash_body<128, 3>(p, 0, p.n, 0, p.n); }
+// The same over heads of 64 (Stable Diffusion 3).
+extern "C" __global__ void __launch_bounds__(512) fx_attn_half64(AttP p) { flash_body<64, 1, 128>(p, 0, p.n, 0, p.n); }
+extern "C" __global__ void __launch_bounds__(256) fx_attn_split64(AttP p) { flash_body<64, 3>(p, 0, p.n, 0, p.n); }

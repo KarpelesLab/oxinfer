@@ -280,3 +280,287 @@ fn passes_match_definition() {
     let (a, b) = (reference(None), reference(Some(&mask)));
     assert!(a.iter().zip(&b).any(|(x, y)| (x - y).abs() > 1e-3));
 }
+
+fn cuda() -> Option<&'static CudaBackend> {
+    let plat = crate::platform::detect();
+    let g = plat.gpus.iter().find(|g| g.kind == crate::platform::GpuKind::Cuda)?;
+    match CudaBackend::new(g.index) {
+        Ok(b) => Some(Box::leak(Box::new(b))),
+        Err(e) if e.to_string().starts_with("libnvrtc") => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn rel_l2(got: &[f32], want: &[f64]) -> f64 {
+    assert_eq!(got.len(), want.len());
+    let (num, den) = got
+        .iter()
+        .zip(want)
+        .fold((0f64, 0f64), |(n, d), (&a, &b)| (n + (a as f64 - b).powi(2), d + b * b));
+    (num / den).sqrt()
+}
+
+/// Qwen-Image's variant of the plan against the definitions in f64: double blocks only, the
+/// text tokens already embedded and not a multiple of 64, the image rows from `img_split` on
+/// under the second modulation set, the head over the leading image tokens.
+#[test]
+fn qwen_variant_matches_definition() {
+    let Some(be) = cuda() else { return };
+    let (heads, hd, dm, cin, co) = (2usize, 128usize, 512usize, 64usize, 64usize);
+    let d = heads * hd;
+    let (nd, nx, ni, n0) = (3usize, 37usize, 90usize, 50usize);
+    let nt = nx + ni;
+    let seed = &mut 21u64;
+    let (x_emb, proj) = (TLin::new(be, d, cin, seed), TLin::new(be, co, d, seed));
+    let mut dbl: Vec<[[TLin; 6]; 2]> = Vec::new();
+    for _ in 0..nd {
+        dbl.push([0, 1].map(|_| [(d, d), (d, d), (d, d), (d, d), (dm, d), (d, dm)].map(|(o, i)| TLin::new(be, o, i, seed))));
+    }
+    let norm = |seed: &mut u64| -> Vec<f32> { (0..hd).map(|_| 1.0 + rnd(seed)).collect() };
+    let dnorm: Vec<[Vec<f32>; 4]> = (0..nd).map(|_| [norm(seed), norm(seed), norm(seed), norm(seed)]).collect();
+    let img = f32s(ni * cin, 2.0, seed);
+    let txt = f32s(nx * d, 2.0, seed);
+    let mods = f32s((12 * nd + 2) * d, 1.0, seed);
+    let mods2 = f32s(6 * nd * d, 1.0, seed);
+    let ang = f32s(nt * hd / 2, 6.0, seed);
+    let (cos, sin): (Vec<f32>, Vec<f32>) = ang.iter().map(|a| (a.cos(), a.sin())).unzip();
+    let f = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
+
+    // `split`: the first image row under the second set (`ni`: none).
+    let reference = |split: usize| -> Vec<f64> {
+        let mut hs = [x_emb.apply(&f(&img)), f(&txt)];
+        let rows0 = [nx, 0];
+        // Stream `s` normalized under its modulations `j` (scale) and `j - 1` (shift): the image
+        // rows from `split` on under the second set.
+        let norm = |hs: &[Vec<f64>; 2], i: usize, s: usize, j: usize| -> Vec<f64> {
+            let m = |j: usize| &mods[(i * 12 + s * 6 + j) * d..][..d];
+            let m2 = |j: usize| &mods2[(i * 6 + j) * d..][..d];
+            if s == 1 {
+                return ln_mod(&hs[1], d, m(j), m(j - 1));
+            }
+            let mut y = ln_mod(&hs[0][..split * d], d, m(j), m(j - 1));
+            y.extend(ln_mod(&hs[0][split * d..], d, m2(j), m2(j - 1)));
+            y
+        };
+        let add = |hs: &mut [Vec<f64>; 2], i: usize, s: usize, j: usize, y: &[f64]| {
+            let m = |j: usize| &mods[(i * 12 + s * 6 + j) * d..][..d];
+            let m2 = |j: usize| &mods2[(i * 6 + j) * d..][..d];
+            if s == 1 {
+                return gated(&mut hs[1], y, m(j));
+            }
+            let (a, b) = hs[0].split_at_mut(split * d);
+            gated(a, &y[..split * d], m(j));
+            gated(b, &y[split * d..], m2(j));
+        };
+        for (i, b) in dbl.iter().enumerate() {
+            let (mut q, mut k, mut v) = (vec![0f64; nt * d], vec![0f64; nt * d], vec![0f64; nt * d]);
+            for s in 0..2 {
+                let xn = norm(&hs, i, s, 1);
+                let (r0, n) = (rows0[s] * d, hs[s].len());
+                let (mut qs, mut ks) = (b[s][0].apply(&xn), b[s][1].apply(&xn));
+                rms_rope(&mut qs, d, hd, &dnorm[i][2 * s], &cos, &sin, rows0[s]);
+                rms_rope(&mut ks, d, hd, &dnorm[i][2 * s + 1], &cos, &sin, rows0[s]);
+                q[r0..r0 + n].copy_from_slice(&qs);
+                k[r0..r0 + n].copy_from_slice(&ks);
+                v[r0..r0 + n].copy_from_slice(&b[s][2].apply(&xn));
+            }
+            let a = attention(&q, &k, &v, nt, heads, hd, None);
+            for s in 0..2 {
+                let (r0, n) = (rows0[s] * d, hs[s].len());
+                add(&mut hs, i, s, 2, &b[s][3].apply(&a[r0..r0 + n]));
+                let mut up = b[s][4].apply(&norm(&hs, i, s, 4));
+                gelu(&mut up);
+                add(&mut hs, i, s, 5, &b[s][5].apply(&up));
+            }
+        }
+        let mh = &mods[12 * nd * d..];
+        proj.apply(&ln_mod(&hs[0][..n0 * d], d, &mh[..d], &mh[d..]))
+    };
+
+    fn three(t: &[TLin]) -> [Lin<'_>; 3] {
+        [t[0].lin(), t[1].lin(), t[2].lin()]
+    }
+    let model = |inputs: InputPrecision| FluxModel {
+        dim: d,
+        heads,
+        head_dim: hd,
+        x_emb: x_emb.lin(),
+        ctx_emb: None,
+        doubles: dbl
+            .iter()
+            .zip(&dnorm)
+            .map(|(b, n)| FluxDouble {
+                img_qkv: three(&b[0]),
+                txt_qkv: three(&b[1]),
+                norms: [&n[0], &n[1], &n[2], &n[3]],
+                img_out: b[0][3].lin(),
+                txt_out: b[1][3].lin(),
+                img_mlp: [b[0][4].lin(), b[0][5].lin()],
+                txt_mlp: [b[1][4].lin(), b[1][5].lin()],
+            })
+            .collect(),
+        singles: Vec::new(),
+        proj_out: proj.lin(),
+        half_attention: true,
+        split_attention: true,
+        inputs: Some(inputs),
+    };
+    let mut sess = CudaFlux::new(be).expect("the FLUX kernels");
+    let mut results = Vec::new();
+    for (inputs, split, tol) in [
+        (InputPrecision::Split, ni, 2e-5),
+        (InputPrecision::Split, n0, 2e-5),
+        (InputPrecision::Half, n0, 5e-3),
+    ] {
+        let want = reference(split);
+        let inp = FluxInput {
+            img: &img,
+            n_img: ni,
+            txt: &txt,
+            n_txt: nx,
+            cos: &cos,
+            sin: &sin,
+            mods: &mods,
+            img_split: split,
+            mods2: if split < ni { &mods2 } else { &[] },
+            n_out: n0,
+            mask: None,
+        };
+        let mut got = Vec::new();
+        sess.run(&model(inputs), &inp, &mut got)
+            .unwrap_or_else(|e| panic!("{inputs:?} split {split}: {e}"));
+        let rel = rel_l2(&got, &want);
+        eprintln!("{inputs:?} split {split}: rel L2 {rel:.2e}");
+        assert!(rel < tol, "{inputs:?} split {split}: rel L2 {rel:.2e}");
+        results.push(want);
+    }
+    // The second modulation set changes the result (the kernels read it).
+    assert!(results[0].iter().zip(&results[1]).any(|(x, y)| (x - y).abs() > 1e-3));
+}
+
+/// Per-head RMS norm with weights `w` (no rotation).
+fn rms(x: &mut [f64], hd: usize, w: &[f32]) {
+    for h in x.chunks_mut(hd) {
+        let inv = 1.0 / (h.iter().map(|v| v * v).sum::<f64>() / hd as f64 + 1e-6).sqrt();
+        for (v, &g) in h.iter_mut().zip(w) {
+            *v = *v * inv * g as f64;
+        }
+    }
+}
+
+/// A small Stable Diffusion 3 network with random bf16 weights against the definitions in f64:
+/// a block with the second attention and QK norms, one without norms, and a last block whose
+/// text stream gives its queries, keys and values only.
+#[test]
+fn sd3_passes_match_definition() {
+    use crate::gpu::dit::{Sd3Block, Sd3Input, Sd3Model};
+    let Some(be) = cuda() else { return };
+    let (heads, hd, dm, co) = (4usize, 64usize, 512usize, 64usize);
+    let d = heads * hd;
+    let (nb, nx, ni) = (3usize, 37usize, 90usize);
+    let nt = nx + ni;
+    let seed = &mut 33u64;
+    let proj = TLin::new(be, co, d, seed);
+    // Per block: [image, text] x [q, k, v, out, mlp up, mlp down], then the second attention's
+    // q, k, v, out.
+    let six = |seed: &mut u64| [(d, d), (d, d), (d, d), (d, d), (dm, d), (d, dm)].map(|(o, i)| TLin::new(be, o, i, seed));
+    let blk: Vec<([[TLin; 6]; 2], [TLin; 4])> = (0..nb)
+        .map(|_| ([six(seed), six(seed)], [0; 4].map(|_| TLin::new(be, d, d, seed))))
+        .collect();
+    let norm = |seed: &mut u64| -> Vec<f32> { (0..hd).map(|_| 1.0 + rnd(seed)).collect() };
+    let norms: Vec<[Vec<f32>; 6]> = (0..nb).map(|_| [0; 6].map(|_| norm(seed))).collect();
+    // Block 0 has the second attention, block 1 no QK norms, the last block no text tail.
+    let (has2, has_norm, has_tail) = (|i: usize| i == 0, |i: usize| i != 1, |i: usize| i + 1 < nb);
+    let img = f32s(ni * d, 2.0, seed);
+    let txt = f32s(nx * d, 2.0, seed);
+    let mods = f32s((15 * nb + 2) * d, 1.0, seed);
+    let f = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
+
+    let reference = || -> Vec<f64> {
+        let (mut hi, mut ht) = (f(&img), f(&txt));
+        for (i, (b, b2)) in blk.iter().enumerate() {
+            let mi = |j: usize| &mods[(i * 15 + j) * d..][..d];
+            let mt = |j: usize| &mods[(i * 15 + 9 + j) * d..][..d];
+            let xi = ln_mod(&hi, d, mi(1), mi(0));
+            let xi2 = ln_mod(&hi, d, mi(7), mi(6));
+            let xt = ln_mod(&ht, d, mt(1), mt(0));
+            let (mut q, mut k, mut v) = (vec![0f64; nt * d], vec![0f64; nt * d], vec![0f64; nt * d]);
+            for (s, (x, r0)) in [(&xi, nx), (&xt, 0)].into_iter().enumerate() {
+                let (mut qs, mut ks) = (b[s][0].apply(x), b[s][1].apply(x));
+                if has_norm(i) {
+                    rms(&mut qs, hd, &norms[i][2 * s]);
+                    rms(&mut ks, hd, &norms[i][2 * s + 1]);
+                }
+                let n = x.len();
+                q[r0 * d..r0 * d + n].copy_from_slice(&qs);
+                k[r0 * d..r0 * d + n].copy_from_slice(&ks);
+                v[r0 * d..r0 * d + n].copy_from_slice(&b[s][2].apply(x));
+            }
+            let a = attention(&q, &k, &v, nt, heads, hd, None);
+            let (at, ai) = a.split_at(nx * d);
+            gated(&mut hi, &b[0][3].apply(ai), mi(2));
+            if has2(i) {
+                let (mut q, mut k, v) = (b2[0].apply(&xi2), b2[1].apply(&xi2), b2[2].apply(&xi2));
+                if has_norm(i) {
+                    rms(&mut q, hd, &norms[i][4]);
+                    rms(&mut k, hd, &norms[i][5]);
+                }
+                let a2 = attention(&q, &k, &v, ni, heads, hd, None);
+                gated(&mut hi, &b2[3].apply(&a2), mi(8));
+            }
+            let mut up = b[0][4].apply(&ln_mod(&hi, d, mi(4), mi(3)));
+            gelu(&mut up);
+            gated(&mut hi, &b[0][5].apply(&up), mi(5));
+            if has_tail(i) {
+                gated(&mut ht, &b[1][3].apply(at), mt(2));
+                let mut up = b[1][4].apply(&ln_mod(&ht, d, mt(4), mt(3)));
+                gelu(&mut up);
+                gated(&mut ht, &b[1][5].apply(&up), mt(5));
+            }
+        }
+        let mh = &mods[15 * nb * d..];
+        proj.apply(&ln_mod(&hi, d, &mh[..d], &mh[d..]))
+    };
+
+    fn three(t: &[TLin]) -> [Lin<'_>; 3] {
+        [t[0].lin(), t[1].lin(), t[2].lin()]
+    }
+    let model = |inputs: InputPrecision| Sd3Model {
+        dim: d,
+        heads,
+        head_dim: hd,
+        blocks: blk
+            .iter()
+            .zip(&norms)
+            .enumerate()
+            .map(|(i, ((b, b2), n))| Sd3Block {
+                img_qkv: three(&b[0]),
+                txt_qkv: three(&b[1]),
+                norms: has_norm(i).then(|| [&n[0][..], &n[1][..], &n[2][..], &n[3][..]]),
+                img_out: b[0][3].lin(),
+                txt_tail: has_tail(i).then(|| (b[1][3].lin(), [b[1][4].lin(), b[1][5].lin()])),
+                attn2: has2(i).then(|| (three(b2), has_norm(i).then(|| [&n[4][..], &n[5][..]]), b2[3].lin())),
+                img_mlp: [b[0][4].lin(), b[0][5].lin()],
+            })
+            .collect(),
+        proj_out: proj.lin(),
+        inputs: Some(inputs),
+    };
+    let want = reference();
+    let mut sess = CudaFlux::new(be).expect("the FLUX kernels");
+    for (inputs, tol) in [(InputPrecision::Split, 2e-5), (InputPrecision::Half, 5e-3)] {
+        let inp = Sd3Input {
+            img: &img,
+            n_img: ni,
+            txt: &txt,
+            n_txt: nx,
+            mods: &mods,
+        };
+        let mut got = Vec::new();
+        sess.run_sd3(&model(inputs), &inp, &mut got)
+            .unwrap_or_else(|e| panic!("{inputs:?}: {e}"));
+        let rel = rel_l2(&got, &want);
+        eprintln!("sd3 {inputs:?}: rel L2 {rel:.2e}");
+        assert!(rel < tol, "sd3 {inputs:?}: rel L2 {rel:.2e}");
+    }
+}

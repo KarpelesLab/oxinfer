@@ -258,6 +258,11 @@ pub trait Backend: Send + Sync {
     fn flux_session(&'static self) -> Option<Box<dyn dit::FluxSession>> {
         None
     }
+    /// A session running whole Stable Diffusion 3 transformer passes on the device; None when
+    /// the backend has none.
+    fn sd3_session(&'static self) -> Option<Box<dyn dit::Sd3Session>> {
+        None
+    }
     /// Whether [`Backend::flux_session`]'s passes take Chroma's: modulation vectors that are
     /// given, and a token mask ([`dit::FluxInput::mask`]).
     fn flux_session_masks(&self) -> bool {

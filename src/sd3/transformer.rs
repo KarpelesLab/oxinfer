@@ -323,6 +323,10 @@ pub struct Sd3Transformer {
     pub blocks: Vec<JointBlock<'static>>,
     /// Bytes of weights held (borrowed from the mapped checkpoint or quantized copies).
     pub weight_bytes: usize,
+    /// Whole passes on the device (see [`Sd3Transformer::set_device_passes`]).
+    device_passes: std::sync::atomic::AtomicBool,
+    /// The whole-pass device session, once made.
+    gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::dit::Sd3Session>>>,
     // Declared last: dropped after every layer borrowing it.
     files: Box<ModelFiles>,
 }
@@ -415,8 +419,121 @@ impl Sd3Transformer {
             proj_out,
             blocks,
             weight_bytes,
+            device_passes: std::sync::atomic::AtomicBool::new(std::env::var("OXINFER_SD3_DEVICE_PASS").map_or(true, |v| v != "0")),
+            gpu: std::sync::Mutex::new(None),
             files,
         })
+    }
+
+    /// Runs whole transformer passes on the accelerator when it has them (the default; also
+    /// `OXINFER_SD3_DEVICE_PASS=0`): every block with the activations kept on the device (CUDA:
+    /// FLUX.1's plan, `crate::gpu::dit::Sd3Session`). Off, each matmul and attention goes to the
+    /// device on its own and the rest runs on the CPU.
+    pub fn set_device_passes(&self, on: bool) {
+        self.device_passes.store(on, std::sync::atomic::Ordering::Relaxed);
+        if !on {
+            self.release_device();
+        }
+    }
+
+    /// Drops the device session's buffers (made again on the next device pass).
+    pub fn release_device(&self) {
+        *self.gpu.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The blocks and the head over both streams as one device pass: the head's output
+    /// `[n_img, patch * patch * out_channels]`; None when the device has no SD 3 plan or declines
+    /// (a layer with a LoRA update or without a device copy, an unsupported shape).
+    fn forward_device(&self, hi: &[f32], n_img: usize, ht: &[f32], n_ctx: usize, st: &[f32]) -> Option<Vec<f32>> {
+        use crate::flux::transformer::dit_lin as lin;
+        use crate::gpu::dit::{Sd3Block, Sd3Input, Sd3Model};
+        if !self.device_passes.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let be = crate::gpu::active()?;
+        // The session before the weights: a backend without SD 3 passes is not sent them here.
+        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if sess.is_none() {
+            *sess = Some(be.sd3_session()?);
+        }
+        let _tp = crate::sd::ops::timing::start(crate::sd::ops::timing::PASS);
+        let d = self.cfg.hidden();
+        fn three<'a>(l: &'a [Dense<'static>]) -> Option<[crate::gpu::dit::Lin<'a>; 3]> {
+            Some([lin(&l[0])?, lin(&l[1])?, lin(&l[2])?])
+        }
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        // Every modulation layer over the conditioning vector, in one device submission.
+        let t0 = std::time::Instant::now();
+        let layers: Vec<&Dense> = self
+            .blocks
+            .iter()
+            .flat_map(|b| [&b.x_mod, &b.c_mod])
+            .chain(&self.norm_out)
+            .collect();
+        let ys = crate::flux::transformer::forward_vecs(be, &layers, st);
+        // Per block: the image's 9 modulation vectors, then the text's 6.
+        let mut mods = vec![0f32; (15 * self.blocks.len() + 2) * d];
+        for ((b, m), y) in self.blocks.iter().zip(mods.chunks_mut(15 * d)).zip(ys.chunks(2)) {
+            let (mi, mt) = (&y[0], &y[1]);
+            m[..mi.len()].copy_from_slice(mi);
+            if b.c_tail.is_some() || b.c_mod_shift_first {
+                m[9 * d..9 * d + mt.len()].copy_from_slice(mt);
+            } else {
+                // diffusers stores the last block's text modulation as (scale, shift).
+                m[9 * d..10 * d].copy_from_slice(&mt[d..2 * d]);
+                m[10 * d..11 * d].copy_from_slice(&mt[..d]);
+            }
+            let norms = match (&b.x_attn.norms, &b.c_attn.norms) {
+                (Some([xq, xk]), Some([cq, ck])) => Some([&xq[..], &xk[..], &cq[..], &ck[..]]),
+                (None, None) => None,
+                _ => return None,
+            };
+            blocks.push(Sd3Block {
+                img_qkv: three(&b.x_attn.qkv)?,
+                txt_qkv: three(&b.c_attn.qkv)?,
+                norms,
+                img_out: lin(&b.x_out)?,
+                txt_tail: match &b.c_tail {
+                    Some((o, ff)) => Some((lin(o)?, [lin(&ff[0])?, lin(&ff[1])?])),
+                    None => None,
+                },
+                attn2: match &b.attn2 {
+                    Some((a, o)) => Some((three(&a.qkv)?, a.norms.as_ref().map(|[q, k]| [&q[..], &k[..]]), lin(o)?)),
+                    None => None,
+                },
+                img_mlp: [lin(&b.x_mlp[0])?, lin(&b.x_mlp[1])?],
+            });
+        }
+        let head = 15 * self.blocks.len() * d;
+        mods[head..head + d].copy_from_slice(&ys[ys.len() - 2]);
+        mods[head + d..].copy_from_slice(&ys[ys.len() - 1]);
+        let model = Sd3Model {
+            dim: d,
+            heads: self.cfg.heads,
+            head_dim: self.cfg.head_dim,
+            blocks,
+            proj_out: lin(&self.proj_out)?,
+            inputs: None,
+        };
+        let inp = Sd3Input {
+            img: hi,
+            n_img,
+            txt: ht,
+            n_txt: n_ctx,
+            mods: &mods,
+        };
+        let mut out = Vec::new();
+        let t1 = std::time::Instant::now();
+        let ok = sess.as_mut()?.forward(&model, &inp, &mut out);
+        if std::env::var_os("OXINFER_SD3_TRACE").is_some() {
+            eprintln!(
+                "[sd3 pass ({}): mods {:.0} ms, device {:.0} ms]",
+                if ok { "device" } else { "declined" },
+                (t1 - t0).as_secs_f64() * 1e3,
+                t1.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        ok.then_some(out)
     }
 
     /// The configuration of a checkpoint without `config.json` (GGUF / single files).
@@ -585,14 +702,19 @@ impl Sd3Transformer {
         let temb = self.temb_text(t, &text.pooled);
         let st: Vec<f32> = temb.iter().map(|&v| silu(v)).collect();
         let mut hi = self.embed(latent, h, w)?;
-        let mut ht = text.ht.clone();
-        for b in &self.blocks {
-            b.forward(&mut hi, n_img, &mut ht, n_ctx, &st);
-        }
-        drop(ht);
-        let m = [self.norm_out[0].forward_vec(&st), self.norm_out[1].forward_vec(&st)];
-        let x = ln_mod(&hi, n_img, &m[0], &m[1]);
-        let y = self.proj_out.forward(&x, n_img);
+        let y = match self.forward_device(&hi, n_img, &text.ht, n_ctx, &st) {
+            Some(y) => y,
+            None => {
+                let mut ht = text.ht.clone();
+                for b in &self.blocks {
+                    b.forward(&mut hi, n_img, &mut ht, n_ctx, &st);
+                }
+                drop(ht);
+                let m = [self.norm_out[0].forward_vec(&st), self.norm_out[1].forward_vec(&st)];
+                let x = ln_mod(&hi, n_img, &m[0], &m[1]);
+                self.proj_out.forward(&x, n_img)
+            }
+        };
         // Unpatchify: token features are ordered (row, column, channel).
         let mut out = vec![0f32; h * w * co];
         for_chunks(&mut out, w * co, true, |yy, row| {

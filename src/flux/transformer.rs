@@ -1124,6 +1124,46 @@ pub(crate) fn device_passes_default() -> bool {
     std::env::var("OXINFER_FLUX_DEVICE_PASS").map_or(true, |v| v != "0")
 }
 
+/// `l(x)` of every layer over one vector `x`: one device submission of float32 matrix-vector
+/// products when every layer has a device copy (the biases added here), else on the CPU (a
+/// pass's modulation vectors).
+pub(crate) fn forward_vecs(be: &dyn crate::gpu::Backend, layers: &[&Dense], x: &[f32]) -> Vec<Vec<f32>> {
+    let mut ys: Vec<Vec<f32>> = layers.iter().map(|l| vec![0f32; l.n_out]).collect();
+    let devs: Option<Vec<_>> = layers
+        .iter()
+        .map(|l| {
+            (!l.w.has_lora() && l.w.fold.is_none())
+                .then(|| l.w.device_weight(l.n_out, l.n_in))
+                .flatten()
+        })
+        .collect();
+    let on_device = devs.is_some_and(|devs| {
+        let mut jobs: Vec<crate::gpu::RowsJob> = layers
+            .iter()
+            .zip(devs)
+            .zip(ys.iter_mut())
+            .map(|((l, dev), y)| crate::gpu::RowsJob {
+                w: l.w.as_ref(),
+                dev,
+                up: None,
+                n_out: l.n_out,
+                y,
+            })
+            .collect();
+        be.matvec_rows(x, 1, x.len(), &mut jobs)
+    });
+    for (l, y) in layers.iter().zip(ys.iter_mut()) {
+        if on_device {
+            if let Some(b) = &l.b {
+                add(y, b);
+            }
+        } else {
+            *y = l.forward_vec(x);
+        }
+    }
+    ys
+}
+
 /// A layer as the device's whole-pass plans see it; None with a LoRA update attached or a
 /// weight the device has no state for.
 pub(crate) fn dit_lin<'a>(d: &'a Dense) -> Option<crate::gpu::dit::Lin<'a>> {

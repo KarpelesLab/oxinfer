@@ -2412,6 +2412,10 @@ impl Backend for CudaBackend {
         true
     }
 
+    fn sd3_session(&'static self) -> Option<Box<dyn crate::gpu::dit::Sd3Session>> {
+        flux::CudaFlux::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::dit::Sd3Session>)
+    }
+
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool {
         t >= MIN_T && n_out.is_multiple_of(TILE) && n_in.is_multiple_of(32) && 2.0 * (t * n_out * n_in) as f64 >= MIN_FLOPS
     }
