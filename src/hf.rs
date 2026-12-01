@@ -1018,7 +1018,7 @@ type Layout = fn(names: &[&str]) -> Option<Vec<String>>;
 /// fetches by the same list: a download through the server (the GUI's, a request's, a cluster
 /// member's) and a load from the command line take the same files. A family whose loader calls
 /// [`resolve_files`] with names of its own belongs here.
-const LAYOUTS: &[Layout] = &[crate::voice_isolator::repo_files];
+const LAYOUTS: &[Layout] = &[crate::voice_isolator::repo_files, crate::ocria::repo_files];
 
 /// The files a fetch of the repository takes (besides the small ones `meta` reads).
 fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -> Result<Vec<String>> {
@@ -1441,6 +1441,51 @@ mod tests {
             assert!(files_of(&repo).unwrap().iter().any(|f| f == mode.file()));
         }
         assert!(files_of(&["README.md", "weights.safetensors"]).is_err());
+    }
+
+    #[test]
+    fn ocria_layout() {
+        // llamaindex/OCRia-nano-1: ONNX files, a config.json that names no weights.
+        let repo = [
+            "README.md",
+            "assets/ocr_routing.png",
+            "config.json",
+            "det.meta.json",
+            "det.onnx",
+            "rec_cjk.charset.json",
+            "rec_cjk.onnx",
+            "rec_latin.charset.json",
+            "rec_latin.onnx",
+            "rec_rtl.charset.json",
+            "rec_rtl.meta.json",
+            "rec_rtl.onnx",
+            "rec_world.charset.json",
+            "rec_world.onnx",
+            "router.onnx",
+            "tablenet.bin",
+            "tablenet.onnx",
+        ];
+        let got = files_of(&repo).unwrap();
+        // What the loader asks for with its default options, as far as the repository has it.
+        let o = crate::ocria::OcrOptions::default();
+        let want: Vec<String> = crate::ocria::files_for(&o.scripts, o.layoutnet)
+            .into_iter()
+            .filter(|f| repo.contains(&f.as_str()))
+            .collect();
+        assert_eq!(got, want);
+        for f in [
+            "det.onnx",
+            "router.onnx",
+            "config.json",
+            "rec_latin.onnx",
+            "rec_rtl.meta.json",
+            "rec_world.charset.json",
+        ] {
+            assert!(got.iter().any(|g| g == f), "{f}");
+        }
+        assert!(!got.iter().any(|g| g.starts_with("tablenet") || g.starts_with("assets/")));
+        // Without the detector it is not an OCRia repository.
+        assert!(files_of(&["config.json", "router.onnx"]).is_err());
     }
 
     #[test]

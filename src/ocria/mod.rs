@@ -78,6 +78,20 @@ pub fn files_for(scripts: &[bool; 4], layoutnet: bool) -> Vec<String> {
     v
 }
 
+/// The files a download of an OCRia repository takes, told from the names of its listing
+/// (`names`): those of [`files_for`] with the default options (every script, no LayoutNet) that
+/// the repository has. None for another repository (one without `det.onnx` and `router.onnx`).
+/// A load takes the files of its own options ([`resolve`]).
+pub fn repo_files(names: &[&str]) -> Option<Vec<String>> {
+    if !["det.onnx", "router.onnx"].iter().all(|f| names.contains(f)) {
+        return None;
+    }
+    let o = OcrOptions::default();
+    let mut files = files_for(&o.scripts, o.layoutnet);
+    files.retain(|f| names.contains(&f.as_str()));
+    Some(files)
+}
+
 /// Loader options. Keys for [`OcrOptions::set`]: `scripts` (comma-separated: latin, cjk, rtl,
 /// world, or all), `layoutnet`, `det_long_side`, `threads`, `cache_dir`, `device`.
 #[derive(Clone, Debug)]
