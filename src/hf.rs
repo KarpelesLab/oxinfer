@@ -1026,6 +1026,7 @@ const LAYOUTS: &[Layout] = &[
     crate::ocria::repo_files,
     crate::zonos::repo_files,
     crate::ltx::repo_files,
+    crate::longcat_avatar::repo_files,
 ];
 
 /// Parts of a model that its family's loader reads from the same repository beside the
@@ -1634,6 +1635,49 @@ mod tests {
         assert_eq!(
             files_of(&["config.json", "model.safetensors"]).unwrap(),
             ["config.json", "model.safetensors"]
+        );
+    }
+
+    #[test]
+    fn longcat_avatar_layout() {
+        // meituan-longcat/LongCat-Video-Avatar-1.6: a model_index.json that names no component.
+        let repo = [
+            "base_model/config.json",
+            "base_model/diffusion_pytorch_model-00001-of-00006.safetensors",
+            "base_model/diffusion_pytorch_model.safetensors.index.json",
+            "base_model_int8/config.json",
+            "base_model_int8/quantization_config.json",
+            "base_model_int8/quantized_model-00001-of-00002.safetensors",
+            "base_model_int8/quantized_model-00002-of-00002.safetensors",
+            "base_model_int8/quantized_model.safetensors.index.json",
+            "config.json",
+            "loraA/lora.safetensors",
+            "loraB/lora.safetensors",
+            "model_index.json",
+            "scheduler/scheduler_config.json",
+            "vocal_separator/Kim_Vocal_2.onnx",
+            "whisper-large-v3/config.json",
+            "whisper-large-v3/flax_model.msgpack",
+            "whisper-large-v3/model.safetensors",
+            "whisper-large-v3/preprocessor_config.json",
+            "whisper-large-v3/pytorch_model.bin",
+        ];
+        assert_eq!(
+            files_of(&repo).unwrap(),
+            [
+                "config.json",
+                "model_index.json",
+                "scheduler/scheduler_config.json",
+                "loraA/lora.safetensors",
+                "loraB/lora.safetensors",
+                "whisper-large-v3/config.json",
+                "whisper-large-v3/preprocessor_config.json",
+                "whisper-large-v3/model.safetensors",
+                "base_model_int8/config.json",
+                "base_model_int8/quantized_model-00001-of-00002.safetensors",
+                "base_model_int8/quantized_model-00002-of-00002.safetensors",
+                "base_model_int8/quantized_model.safetensors.index.json",
+            ]
         );
     }
 

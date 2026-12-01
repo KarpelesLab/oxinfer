@@ -72,6 +72,33 @@ const BASE_FILES: &[&str] = &[
     "text_encoder/model.safetensors.index.json",
 ];
 
+/// The transformer's folder in the release: the int8 one (the default, `longcat-avatar-int8`)
+/// or the bf16 one.
+fn transformer_dir(int8: bool) -> &'static str {
+    if int8 { "base_model_int8" } else { "base_model" }
+}
+
+/// The files a download of a LongCat-Video-Avatar repository takes, told from the names of its
+/// listing (`names`): [`AVATAR_FILES`] and the int8 transformer's folder (its configuration,
+/// index and shards), as [`resolve`] fetches them for the default preset. None for another
+/// repository. The text encoder, tokenizer and VAE come from [`BASE_REPO`] at load.
+#[cfg(feature = "hf")]
+pub fn repo_files(names: &[&str]) -> Option<Vec<String>> {
+    let sub = format!("{}/", transformer_dir(true));
+    if !names.contains(&format!("{sub}config.json").as_str()) || !names.contains(&"loraA/lora.safetensors") {
+        return None;
+    }
+    let mut files: Vec<String> = AVATAR_FILES.iter().filter(|f| names.contains(f)).map(|f| f.to_string()).collect();
+    let part = |n: &str| n == "config.json" || n.ends_with(".safetensors.index.json") || n.ends_with(".safetensors");
+    files.extend(
+        names
+            .iter()
+            .filter(|n| n.strip_prefix(sub.as_str()).is_some_and(part))
+            .map(|n| n.to_string()),
+    );
+    Some(files)
+}
+
 /// The shard files a safetensors index names, under `folder/`.
 #[cfg(feature = "hf")]
 fn shards_of(dir: &std::path::Path, folder: &str, index: &str) -> anyhow::Result<Vec<String>> {
@@ -103,7 +130,7 @@ pub fn resolve(
     cache_dir: Option<&std::path::Path>,
 ) -> anyhow::Result<Sources> {
     use std::path::{Path, PathBuf};
-    let sub = if int8 { "base_model_int8" } else { "base_model" };
+    let sub = transformer_dir(int8);
     let local = Path::new(spec).is_dir();
     let avatar: PathBuf = if local {
         PathBuf::from(spec)
