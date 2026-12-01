@@ -124,7 +124,8 @@ load.
   is the release's `tokenizer.json` through the usual loader.
 
 ```sh
-./target/release/oxinfer --model Amazon-FMR/Ergo -p "Why is the sky blue?" -n 64
+# --no-system: the template's own system prompt (the default is oxinfer's, as for every family)
+./target/release/oxinfer --model Amazon-FMR/Ergo --no-system -p "Why is the sky blue?" -n 64
 ```
 
 ## Agreement with transformers
@@ -152,6 +153,15 @@ the model card says (`dtype=torch.bfloat16`): since oxinfer equals its float32 r
 column is in effect transformers against itself, and shows that a *random* model of this
 architecture turns bf16 rounding into other experts and other tokens within a few layers. It says
 nothing about trained weights either way.
+
+The command line end to end (`ergo_tiny.py --tokenizer DIR --chat TEXT`: the 5-layer checkpoint
+with the release's vocabulary, tokenizer and chat template): `oxinfer --model tiny --no-system -p
+"What is the capital of France?" -n 24` feeds the 56 prompt tokens transformers gets from the
+template and prints the text of transformers' 24 greedy tokens, character for character. The
+same message through the OpenAI server (`oxinfer serve --model ergo=tiny,device=cpu`, one
+`/v1/chat/completions` request at temperature 0) counts 56 prompt tokens and returns the same
+text. With oxinfer's default system prompt and prompt lookup on (78 prompt tokens) the command
+line runs as well, drafts and rollbacks included; that output has no reference.
 
 Each tiny checkpoint has the dense first layer, local layers whose window is shorter than the
 prompt, global layers, the routed and the shared experts, both residual gates, and float32

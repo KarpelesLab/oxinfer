@@ -14,10 +14,17 @@
 # quantizer (`quantize_to_mxfp4`) is checked to give the codes back.
 #
 # usage: ergo_tiny.py OUT_DIR [--bf16] [--big] [--global-scale X] [--tokens N] [--greedy N]
+#                     [--tokenizer DIR --chat TEXT]
 #   --bf16: the routed experts in bf16 `[experts, in, out]` (the layout of Amazon-FMR/Ergo-bf16)
 #   --big:  12 layers of 256, 16 experts (4 per token), a window of 16, vocabulary 512
+#   --tokenizer DIR --chat TEXT: the release's vocabulary (262,144) and its small files copied
+#     from DIR (tokenizer.json, tokenizer_config.json, generation_config.json,
+#     chat_template.jinja), so that oxinfer's command line runs on OUT_DIR; the reference then
+#     decodes greedily from TEXT as a user message through the release's chat template
+#     (thinking off), stopping as generation_config.json says, and writes OUT_DIR/chat.json.
 # Writes OUT_DIR/{config.json,model.safetensors,ref.json} (and OUT_DIR/ref/ for transformers).
 # Then: OXINFER_ERGO_REF=OUT_DIR cargo test --profile ci --lib ergo::tests::reference_dir -- --ignored --nocapture
+#   or: oxinfer --model OUT_DIR -p TEXT -n N   (the text of chat.json)
 import json, os, sys
 
 import numpy as np
@@ -49,6 +56,9 @@ if big:
     })
 if not bf16_experts:
     cfg["quantization_config"] = {"quant_method": "mxfp4"}
+tok_dir, chat = arg("--tokenizer", ""), arg("--chat", "")
+if tok_dir:
+    cfg["vocab_size"] = 262144
 
 V, H, L = cfg["vocab_size"], cfg["hidden_size"], cfg["num_hidden_layers"]
 nh, nkv, hd = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
@@ -214,6 +224,33 @@ if not bf16_experts:
 write(os.path.join(out, "ref"), ref_tensors, ref_cfg)
 
 from transformers import ErgoForCausalLM
+
+if tok_dir:
+    import shutil
+    from transformers import PreTrainedTokenizerFast
+
+    for fn in ("tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"):
+        shutil.copy(os.path.join(tok_dir, fn), os.path.join(out, fn))
+    tok = PreTrainedTokenizerFast(tokenizer_file=os.path.join(tok_dir, "tokenizer.json"))
+    tok.chat_template = open(os.path.join(tok_dir, "chat_template.jinja")).read()
+    conversation = [{"role": "user", "content": chat}]
+    text = tok.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False, enable_thinking=False)
+    ids = tok(text, add_special_tokens=False)["input_ids"]
+    stop = json.load(open(os.path.join(tok_dir, "generation_config.json")))["eos_token_id"]
+    model = ErgoForCausalLM.from_pretrained(os.path.join(out, "ref"), dtype=torch.float32).eval()
+    seq = list(ids)
+    with torch.no_grad():
+        for _ in range(n_greedy):
+            seq.append(int(model(torch.tensor([seq])).logits[0, -1].argmax()))
+            if seq[-1] in stop:
+                break
+    new = seq[len(ids):]
+    json.dump({"prompt": text, "ids": ids, "greedy": new, "text": tok.decode(new)}, open(os.path.join(out, "chat.json"), "w"))
+    print("prompt:", repr(text))
+    print("prompt ids:", ids)
+    print("greedy:", new)
+    print("text:", repr(tok.decode(new)))
+    sys.exit(0)
 
 ids = [(i * 7 + 3) % V for i in range(n_tokens)]
 result = {"ids": ids}
