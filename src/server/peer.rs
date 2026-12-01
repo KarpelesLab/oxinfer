@@ -1808,7 +1808,7 @@ impl Peers {
     }
 
     /// The peers and members, in the order of their machine numbers.
-    fn peers(&self) -> Vec<Arc<Peer>> {
+    pub(crate) fn peers(&self) -> Vec<Arc<Peer>> {
         self.list.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 

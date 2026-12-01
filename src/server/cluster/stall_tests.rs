@@ -57,6 +57,18 @@ fn suspect_of(n: &Node, other: &Node) -> Value {
     n.sees(&other.id()).map_or(Value::Null, |m| m["suspect"].clone())
 }
 
+/// What a failed assertion says of `n`'s view: its members, and its peers with their state.
+fn seen_by(n: &Node, other: &Node) -> String {
+    let peers: Vec<String> = n
+        .api
+        .peers
+        .peers()
+        .iter()
+        .map(|p| format!("{} gone={} suspect={}", p.label(), p.is_gone(), p.suspect_json()))
+        .collect();
+    format!("other={} members={} peers={peers:?}", other.id(), n.cluster()["cluster"]["members"])
+}
+
 fn forwarded_to(n: &Node, other: &Node) -> u64 {
     peer_of(n, other).map_or(0, |p| p.counters().0)
 }
@@ -112,7 +124,11 @@ fn a_member_that_makes_no_progress_is_passed_over() {
     assert!(loaded(&c, "m"), "c answered");
     // b is suspect on a, with why; its request there was cancelled.
     let s = suspect_of(&a, &b);
-    assert!(s["why"].as_str().is_some_and(|w| w.contains("no first token")), "{s}");
+    assert!(
+        s["why"].as_str().is_some_and(|w| w.contains("no first token")),
+        "{s}: {}",
+        seen_by(&a, &b)
+    );
     assert!(s["secs_left"].as_f64().is_some_and(|l| l > 0.0 && l <= 15.0), "{s}");
     wait_for("b's request ended", || b.api.requests().is_empty());
     // While it is: the next request does not go there.
@@ -163,7 +179,11 @@ fn a_request_that_is_never_listed_is_passed_over() {
     assert_eq!(status, 200, "{out}");
     assert!(loaded(&c, "m"), "c answered");
     let s = suspect_of(&a, &b);
-    assert!(s["why"].as_str().is_some_and(|w| w.contains("never listed")), "{s}");
+    assert!(
+        s["why"].as_str().is_some_and(|w| w.contains("never listed")),
+        "{s}: {}",
+        seen_by(&a, &b)
+    );
     // b answered its polls all along: it is up, and was never taken for down.
     assert!(up(&a, &b));
     hang(&b, None);
