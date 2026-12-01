@@ -269,6 +269,8 @@ impl Group {
         let n = st.pending.len().min(self.opts.max_batch);
         let rows: Vec<Pending> = st.pending.drain(..n).collect();
         let (t0, waited) = (Instant::now(), rows[0].since.elapsed());
+        // (For the trace: how long the model sat idle before this step.)
+        let idle = st.freed.map(|f| f.elapsed());
         st.holder = Some(BATCH);
         st.last_batch = true;
         st.stats.batches += 1;
@@ -301,10 +303,11 @@ impl Group {
         fail.1.clear();
         if trace() {
             eprintln!(
-                "[batch: {n} rows ({} decoding), gathered in {:.2} ms, ran in {:.2} ms]",
+                "[batch: {n} rows ({} decoding), gathered in {:.2} ms, ran in {:.2} ms, the model idle {:.2} ms before]",
                 self.lock().decoding,
                 waited.as_secs_f64() * 1e3,
-                t0.elapsed().as_secs_f64() * 1e3
+                t0.elapsed().as_secs_f64() * 1e3,
+                idle.map_or(0.0, |d| d.as_secs_f64() * 1e3)
             );
         }
         let mut st = self.lock();

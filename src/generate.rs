@@ -474,14 +474,22 @@ pub fn decode_from<M: TextLm>(
             crate::batch::decode_step(model, sess, t)
         }
     };
+    // `OXINFER_BATCH_TRACE`: where this request's time goes between two steps.
+    let trace = crate::batch::trace();
+    let (mut t_sample, mut t_token, mut t_step) = (0f64, 0f64, 0f64);
     while out.len() < max_tokens {
+        let ts = Instant::now();
         let id = sampler.sample(&logits);
         out.push(id);
         if stop.contains(&id) {
             reason = StopReason::Stop;
             break;
         }
-        if on_token(&out) == Flow::Stop {
+        t_sample += ts.elapsed().as_secs_f64();
+        let tt = Instant::now();
+        let flow = on_token(&out);
+        t_token += tt.elapsed().as_secs_f64();
+        if flow == Flow::Stop {
             reason = StopReason::Cancelled;
             unfed = Some(id);
             break;
@@ -526,8 +534,20 @@ pub fn decode_from<M: TextLm>(
         }
         // A one-token step: on fewer threads where that leaves cores to the rest of the system.
         let _decode = crate::pool::decode_scope();
+        let tf = Instant::now();
         logits = crate::batch::decode_step(model, sess, run);
+        t_step += tf.elapsed().as_secs_f64();
         forwards += 1;
+    }
+    if trace && forwards > 0 {
+        let per = |t: f64| t * 1e6 / out.len().max(1) as f64;
+        eprintln!(
+            "[decode: {} tokens, per token {:.0} us sampling, {:.0} us in the callback, {:.0} us for the step (its wait included)]",
+            out.len(),
+            per(t_sample),
+            per(t_token),
+            per(t_step)
+        );
     }
     Decoded {
         tokens: out,

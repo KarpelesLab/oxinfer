@@ -197,6 +197,53 @@ impl RowPtr {
     }
 }
 
+/// The score rows and value-row addresses of [`attend_shared`], kept by the thread that calls it
+/// between calls (given back when dropped).
+struct Kept {
+    sc: Vec<f32>,
+    rows: Vec<Row>,
+}
+
+/// The most a thread keeps (scores and addresses together, in bytes): beyond it they are
+/// allocated per call, as before.
+const KEPT_MAX: usize = 64 << 20;
+
+thread_local! {
+    // Already const; clippy (1.100) still flags it on Android's thread-local implementation.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static KEPT: std::cell::RefCell<(Vec<f32>, Vec<Row>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+impl Kept {
+    /// At least `scores` floats and `rows` addresses, of unspecified contents.
+    fn take(scores: usize, rows: usize) -> Self {
+        let (mut sc, mut r) = KEPT
+            .try_with(|k| k.try_borrow_mut().map(|mut k| std::mem::take(&mut *k)).unwrap_or_default())
+            .unwrap_or_default();
+        if sc.len() < scores {
+            sc.resize(scores, 0.0);
+        }
+        if r.len() < rows {
+            r.resize(rows, Row(std::ptr::null()));
+        }
+        Self { sc, rows: r }
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if self.sc.len() * 4 + self.rows.len() * std::mem::size_of::<Row>() > KEPT_MAX {
+            return;
+        }
+        let (sc, rows) = (std::mem::take(&mut self.sc), std::mem::take(&mut self.rows));
+        let _ = KEPT.try_with(|k| {
+            if let Ok(mut k) = k.try_borrow_mut() {
+                *k = (sc, rows);
+            }
+        });
+    }
+}
+
 /// `scores(unit, keys, out)` of [`attend_shared`].
 pub(crate) type ScoreFn<'a> = dyn Fn(usize, Range<usize>, &mut [f32]) + Sync + 'a;
 
@@ -230,9 +277,12 @@ pub(crate) fn attend_shared<'v>(
         koffs.push(koffs.last().unwrap() + n);
     }
     let total = koffs[units];
-    let mut sc = vec![0f32; heads * total];
+    // Both are written whole by the first phase. Kept from one call to the next: megabytes at
+    // a few thousand keys, which the allocator would map and unmap, a page fault per 4 KiB of
+    // them, at every layer of every token (Llama-3.2-1B at 3500 keys: 176 us of a layer's 514).
+    let mut kept = Kept::take(heads * total, total);
+    let (sc, vrows) = (&mut kept.sc[..heads * total], &mut kept.rows[..total]);
     let sp = Ptr(sc.as_mut_ptr());
-    let mut vrows: Vec<Row> = vec![Row(std::ptr::null()); total];
     let vp = RowPtr(vrows.as_mut_ptr());
 
     // 1. Scores (and the value rows' addresses), over blocks of keys: enough blocks to keep every
@@ -291,7 +341,7 @@ pub(crate) fn attend_shared<'v>(
     let (slices, hblocks) = (vw.div_ceil(cw), heads.div_ceil(hb));
     let op = Ptr(out.as_mut_ptr());
     let out_len = out.len();
-    let (sc, vrows) = (&sc, &vrows);
+    let (sc, vrows) = (&*sc, &*vrows);
     pool::run(units * hblocks * slices, &|ti| {
         let (u, rest) = (ti / (hblocks * slices), ti % (hblocks * slices));
         let (h0, s) = ((rest / slices) * hb, rest % slices);

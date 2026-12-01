@@ -2962,9 +2962,9 @@ impl<'a> QwenModel<'a> {
         let rope = if cfg.rope_interleaved { apply_rope_interleaved } else { apply_rope };
         let qw = if gated { 2 * nh * hd } else { nh * hd };
         // Fully written by the matmuls, as `q` and `kn` are by the loops below.
-        let mut qg = crate::kernels::scratch(t * qw);
-        let mut k = crate::kernels::scratch(t * nkv * hd);
-        let mut v = crate::kernels::scratch(t * nkv * hd);
+        let mut qg = crate::kernels::scratch_local(t * qw);
+        let mut k = crate::kernels::scratch_local(t * nkv * hd);
+        let mut v = crate::kernels::scratch_local(t * nkv * hd);
         linear_multi(
             &mut [
                 (&at.q, qw, &mut qg[..]),
@@ -2983,7 +2983,7 @@ impl<'a> QwenModel<'a> {
 
         // Split query / gate, norm, partial RoPE, fold in the 1/sqrt(hd) scaling.
         let scale = cfg.attn_scale();
-        let mut q = crate::kernels::scratch(t * nh * hd);
+        let mut q = crate::kernels::scratch_local(t * nh * hd);
         // The output gate's values (Qwen3.5 / 3.6), when the model has one.
         let mut gate = if gated { crate::kernels::zeros(t * nh * hd) } else { Vec::new() };
         let par = t > 1;
@@ -3036,7 +3036,7 @@ impl<'a> QwenModel<'a> {
                 }
             }
         }
-        let mut kn = crate::kernels::scratch(t * nkv * hd);
+        let mut kn = crate::kernels::scratch_local(t * nkv * hd);
         for_chunks(&mut kn, hd, par, |i, ko| {
             let ti = i / nkv;
             match k_norm {
@@ -3067,7 +3067,12 @@ impl<'a> QwenModel<'a> {
                 .and_then(|ix| ix.select(caches[0], hn, t, h, start, cos, sin, half, eps))
         };
         let cache: &LayerCache = &*caches[0];
-        let mut att = crate::kernels::zeros(t * nh * hd);
+        // (A batched step's rows write theirs whole: `attention_rows`.)
+        let mut att = if each {
+            crate::kernels::scratch_local(t * nh * hd)
+        } else {
+            crate::kernels::zeros(t * nh * hd)
+        };
         // Qwen4-Exp prefill: on the GPU (dense, or over each token's QSA selection); a draft's
         // long pass when the attention is plain causal.
         let dense = at.window.is_none() && ix_sel.is_none() && !cfg.bidirectional;
@@ -3127,8 +3132,8 @@ impl<'a> QwenModel<'a> {
             }
         }
         linear(&at.o, h, nh * hd, &att, t, y);
-        for b in [qg, k, v, q, kn] {
-            crate::kernels::recycle(b);
+        for b in [qg, k, v, q, kn, att] {
+            crate::kernels::recycle_local(b);
         }
     }
 

@@ -189,10 +189,7 @@ impl QwenModel<'_> {
         // would take the prompt's GEMM, whose rounding is not a one-token step's).
         let width = self.batch_width().max(1);
         hs.chunks(width * h)
-            .flat_map(|rows| {
-                let l = self.logits(rows, rows.len() / h);
-                l.chunks(v).map(<[f32]>::to_vec).collect::<Vec<_>>()
-            })
+            .flat_map(|rows| split_rows(&self.logits(rows, rows.len() / h), v))
             .collect()
     }
 
@@ -287,6 +284,24 @@ impl QwenModel<'_> {
         }
         Some(logits.chunks(v).map(<[f32]>::to_vec).collect())
     }
+}
+
+/// The rows of `v` each (`[rows, n]`) as vectors of their own, copied across the pool: megabytes
+/// that the pool's threads just wrote (8 rows of logits over a 128k vocabulary: 4 MB), which one
+/// thread alone would take back from their caches a line at a time.
+fn split_rows(all: &[f32], n: usize) -> Vec<Vec<f32>> {
+    let rows = all.len() / n;
+    let mut out: Vec<Vec<f32>> = (0..rows).map(|_| Vec::with_capacity(n)).collect();
+    let dst: Vec<SendPtrF> = out.iter_mut().map(|v| SendPtrF(v.as_mut_ptr())).collect();
+    pool::run(rows, &|i| {
+        // SAFETY: row `i`'s vector has room for `n` floats and is this task's alone.
+        unsafe { std::ptr::copy_nonoverlapping(all.as_ptr().add(i * n), dst[i].get(), n) };
+    });
+    for v in &mut out {
+        // SAFETY: all `n` elements were written above.
+        unsafe { v.set_len(n) };
+    }
+    out
 }
 
 #[cfg(test)]
