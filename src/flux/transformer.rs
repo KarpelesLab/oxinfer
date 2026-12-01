@@ -89,6 +89,15 @@ pub enum Layout {
     Bfl,
 }
 
+/// The feed-forward activation of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// FLUX.1: `gelu(x)` (tanh approximation).
+    Gelu,
+    /// FLUX.2: `silu(x[..n / 2]) * x[n / 2..]` (the gate half first), halving the width.
+    SwiGlu,
+}
+
 /// A double-stream block: separate modulation, projections and MLPs for the image and text
 /// tokens, one joint attention over `[text; image]`.
 pub struct DoubleBlock<'a> {
@@ -102,6 +111,8 @@ pub struct DoubleBlock<'a> {
     txt_out: Dense<'a>,
     img_mlp: [Dense<'a>; 2],
     txt_mlp: [Dense<'a>; 2],
+    /// The MLPs' activation (FLUX.2's layers also go by other names: [`Self::load_flux2`]).
+    act: Act,
     pub heads: usize,
     pub head_dim: usize,
 }
@@ -115,6 +126,8 @@ pub struct SingleBlock<'a> {
     proj: Vec<Dense<'a>>,
     norms: [Vec<f32>; 2],
     out: Dense<'a>,
+    /// The activation of the MLP half (see [`DoubleBlock`]).
+    act: Act,
     pub heads: usize,
     pub head_dim: usize,
 }
@@ -169,6 +182,56 @@ impl<'a> DoubleBlock<'a> {
                 ld.dense(&p("ff_context.net.0.proj", "txt_mlp.0"), true)?,
                 ld.dense(&p("ff_context.net.2", "txt_mlp.2"), true)?,
             ],
+            act: Act::Gelu,
+            heads,
+            head_dim,
+        })
+    }
+
+    /// Block `i` of a FLUX.2 transformer (`Flux2TransformerBlock`): no modulation layers of its
+    /// own (the model has one set for all blocks: [`Self::forward_mods`]), no biases, SwiGLU
+    /// MLPs (`ff.linear_in` / `ff.linear_out`; BFL names as FLUX.1's).
+    pub fn load_flux2(ld: &Loader<'a>, layout: Layout, i: usize, heads: usize, head_dim: usize) -> Result<Self> {
+        let d = heads * head_dim;
+        let bfl = layout == Layout::Bfl;
+        let (dp, bp) = (format!("transformer_blocks.{i}"), format!("double_blocks.{i}"));
+        let p = |dn: &str, bn: &str| if bfl { format!("{bp}.{bn}") } else { format!("{dp}.{dn}") };
+        let qkv = |dn: [&str; 3], bn: &str| -> Result<Vec<Dense<'a>>> {
+            if bfl {
+                ld.split(&p("", bn), &[d, d, d], true)
+            } else {
+                dn.iter().map(|x| ld.dense(&p(x, ""), true)).collect()
+            }
+        };
+        let norm = |dn: &str, bn: &str| {
+            ld.f32(&if bfl {
+                format!("{bp}.{bn}.scale")
+            } else {
+                format!("{dp}.{dn}.weight")
+            })
+        };
+        Ok(Self {
+            img_mod: None,
+            txt_mod: None,
+            img_qkv: qkv(["attn.to_q", "attn.to_k", "attn.to_v"], "img_attn.qkv")?,
+            txt_qkv: qkv(["attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj"], "txt_attn.qkv")?,
+            norms: [
+                norm("attn.norm_q", "img_attn.norm.query_norm")?,
+                norm("attn.norm_k", "img_attn.norm.key_norm")?,
+                norm("attn.norm_added_q", "txt_attn.norm.query_norm")?,
+                norm("attn.norm_added_k", "txt_attn.norm.key_norm")?,
+            ],
+            img_out: ld.dense(&p("attn.to_out.0", "img_attn.proj"), true)?,
+            txt_out: ld.dense(&p("attn.to_add_out", "txt_attn.proj"), true)?,
+            img_mlp: [
+                ld.dense(&p("ff.linear_in", "img_mlp.0"), true)?,
+                ld.dense(&p("ff.linear_out", "img_mlp.2"), true)?,
+            ],
+            txt_mlp: [
+                ld.dense(&p("ff_context.linear_in", "txt_mlp.0"), true)?,
+                ld.dense(&p("ff_context.linear_out", "txt_mlp.2"), true)?,
+            ],
+            act: Act::SwiGlu,
             heads,
             head_dim,
         })
@@ -210,11 +273,21 @@ impl<'a> DoubleBlock<'a> {
             ("attn.add_v_proj", tv),
             ("attn.to_out.0", &mut self.img_out),
             ("attn.to_add_out", &mut self.txt_out),
-            ("ff.net.0.proj", im0),
-            ("ff.net.2", im1),
-            ("ff_context.net.0.proj", tm0),
-            ("ff_context.net.2", tm1),
         ]);
+        v.extend(match self.act {
+            Act::Gelu => [
+                ("ff.net.0.proj", im0),
+                ("ff.net.2", im1),
+                ("ff_context.net.0.proj", tm0),
+                ("ff_context.net.2", tm1),
+            ],
+            Act::SwiGlu => [
+                ("ff.linear_in", im0),
+                ("ff.linear_out", im1),
+                ("ff_context.linear_in", tm0),
+                ("ff_context.linear_out", tm1),
+            ],
+        });
         v
     }
 
@@ -285,10 +358,10 @@ impl<'a> DoubleBlock<'a> {
         gated_add(ht, &self.txt_out.forward(at, n_txt), mt[2]);
         drop(a);
         let xi = ln_mod(hi, n_img, mi[4], mi[3]);
-        gated_add(hi, &mlp(&self.img_mlp, &xi, n_img), mi[5]);
+        gated_add(hi, &mlp_act(&self.img_mlp, &xi, n_img, self.act), mi[5]);
         drop(xi);
         let xt = ln_mod(ht, n_txt, mt[4], mt[3]);
-        gated_add(ht, &mlp(&self.txt_mlp, &xt, n_txt), mt[5]);
+        gated_add(ht, &mlp_act(&self.txt_mlp, &xt, n_txt, self.act), mt[5]);
     }
 }
 
@@ -328,6 +401,38 @@ impl<'a> SingleBlock<'a> {
             proj,
             norms: [norm("attn.norm_q", "norm.query_norm")?, norm("attn.norm_k", "norm.key_norm")?],
             out: ld.dense(&p("proj_out", "linear2"), true)?,
+            act: Act::Gelu,
+            heads,
+            head_dim,
+        })
+    }
+
+    /// Block `i` of a FLUX.2 transformer (`Flux2SingleTransformerBlock`): no modulation layer,
+    /// no biases, q / k / v and the SwiGLU MLP's input in one matrix in both layouts
+    /// (`attn.to_qkv_mlp_proj` / `linear1`), split here by rows; `attn.to_out` / `linear2`.
+    pub fn load_flux2(ld: &Loader<'a>, layout: Layout, i: usize, heads: usize, head_dim: usize) -> Result<Self> {
+        let d = heads * head_dim;
+        let bfl = layout == Layout::Bfl;
+        let (dp, bp) = (format!("single_transformer_blocks.{i}"), format!("single_blocks.{i}"));
+        let p = |dn: &str, bn: &str| if bfl { format!("{bp}.{bn}") } else { format!("{dp}.{dn}") };
+        let fused = p("attn.to_qkv_mlp_proj", "linear1");
+        let (r, _) = ld.shape2(&format!("{fused}.weight"))?;
+        if r <= 3 * d || !(r - 3 * d).is_multiple_of(2) {
+            bail!("{fused} has {r} rows, expected {} and an even number more", 3 * d);
+        }
+        let norm = |dn: &str, bn: &str| {
+            ld.f32(&if bfl {
+                format!("{bp}.{bn}.scale")
+            } else {
+                format!("{dp}.{dn}.weight")
+            })
+        };
+        Ok(Self {
+            modl: None,
+            proj: ld.split(&fused, &[d, d, d, r - 3 * d], true)?,
+            norms: [norm("attn.norm_q", "norm.query_norm")?, norm("attn.norm_k", "norm.key_norm")?],
+            out: ld.dense(&p("attn.to_out", "linear2"), true)?,
+            act: Act::SwiGlu,
             heads,
             head_dim,
         })
@@ -347,13 +452,12 @@ impl<'a> SingleBlock<'a> {
         let [q, k, v, m] = &mut self.proj[..] else { unreachable!() };
         let mut l: Vec<(&'static str, &mut Dense<'a>)> = Vec::new();
         l.extend(self.modl.as_mut().map(|l| ("norm.linear", l)));
-        l.extend([
-            ("attn.to_q", q),
-            ("attn.to_k", k),
-            ("attn.to_v", v),
-            ("proj_mlp", m),
-            ("proj_out", &mut self.out),
-        ]);
+        // (FLUX.2: the four row blocks of `attn.to_qkv_mlp_proj`, and `attn.to_out`.)
+        let (mlp, out) = match self.act {
+            Act::Gelu => ("proj_mlp", "proj_out"),
+            Act::SwiGlu => ("attn.to_mlp", "attn.to_out"),
+        };
+        l.extend([("attn.to_q", q), ("attn.to_k", k), ("attn.to_v", v), (mlp, m), (out, &mut self.out)]);
         l
     }
 
@@ -387,10 +491,10 @@ impl<'a> SingleBlock<'a> {
         rope.apply(&mut k, self.heads);
         let a = attend(&q, &k, &v, nt, self.heads, self.head_dim, mask);
         drop((q, k, v));
+        activate(&mut mlp_in, nt, self.act);
         let dm = mlp_in.len() / nt;
         let w = d + dm;
         let mut cat = vec![0f32; nt * w];
-        gelu_inplace(&mut mlp_in);
         for_chunks(&mut cat, w, true, |r, row| {
             row[..d].copy_from_slice(&a[r * d..(r + 1) * d]);
             row[d..].copy_from_slice(&mlp_in[r * dm..(r + 1) * dm]);
@@ -1204,6 +1308,32 @@ pub(crate) fn mlp(l: &[Dense; 2], x: &[f32], rows: usize) -> Vec<f32> {
     let mut h = l[0].forward(x, rows);
     gelu_inplace(&mut h);
     l[1].forward(&h, rows)
+}
+
+/// [`mlp`] with the activation `act`.
+pub(crate) fn mlp_act(l: &[Dense; 2], x: &[f32], rows: usize, act: Act) -> Vec<f32> {
+    let mut h = l[0].forward(x, rows);
+    activate(&mut h, rows, act);
+    l[1].forward(&h, rows)
+}
+
+/// `act` over the `rows` rows of `x` in place (SwiGLU leaves rows of half the width).
+pub(crate) fn activate(x: &mut Vec<f32>, rows: usize, act: Act) {
+    match act {
+        Act::Gelu => gelu_inplace(x),
+        Act::SwiGlu => {
+            let w = x.len() / rows.max(1);
+            let half = w / 2;
+            let mut y = vec![0f32; rows * half];
+            for_chunks(&mut y, half, rows > 16, |r, o| {
+                let row = &x[r * w..(r + 1) * w];
+                for i in 0..half {
+                    o[i] = silu(row[i]) * row[half + i];
+                }
+            });
+            *x = y;
+        }
+    }
 }
 
 fn gelu_inplace(x: &mut [f32]) {
