@@ -14,7 +14,53 @@ const FRAME: usize = 320;
 const HOP: usize = 160;
 const FFT: usize = 512;
 
+/// Taps on each side of [`resample`]'s kernel.
+const RESAMPLE_TAPS: i64 = 32;
+/// Output phases [`resample`] tabulates a kernel for (the reduced output rate: 2 for 24 -> 16
+/// kHz, 160 for 44.1 -> 16 kHz, 1 for 48 -> 16 kHz); with more, every sample computes its own.
+const RESAMPLE_MAX_PHASES: usize = 4096;
+
+/// The weight of input sample `c0 + t - 32` for an output centred `frac` after sample `c0`
+/// (`cutoff`: fraction of the input Nyquist), not normalized.
+#[inline]
+fn resample_weight(d: f64, cutoff: f64) -> f64 {
+    let pi = std::f64::consts::PI;
+    let sinc = if d.abs() < 1e-12 {
+        1.0
+    } else {
+        (pi * d * cutoff).sin() / (pi * d * cutoff)
+    };
+    let w = 0.5 + 0.5 * (pi * d / (RESAMPLE_TAPS as f64 + 1.0)).cos();
+    cutoff * sinc * w
+}
+
+/// One output of [`resample`] from its definition: the taps that fall inside `x`, normalized by
+/// their sum.
+fn resample_at(x: &[f32], i: usize, ratio: f64, cutoff: f64) -> f32 {
+    let center = i as f64 * ratio;
+    let c0 = center.floor() as i64;
+    let (mut acc, mut wsum) = (0f64, 0f64);
+    for j in (c0 - RESAMPLE_TAPS)..=(c0 + RESAMPLE_TAPS) {
+        if j < 0 || j >= x.len() as i64 {
+            continue;
+        }
+        let k = resample_weight(j as f64 - center, cutoff);
+        acc += k * x[j as usize] as f64;
+        wsum += k;
+    }
+    if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 }
+}
+
 /// Windowed-sinc resampler (Hann window, 32 taps per side), good enough for speech features.
+///
+/// Output `i` is centred on input position `i * from / to`, so its kernel depends only on
+/// `i * from mod to`: the normalized kernels of the `to / gcd` phases are tabulated once (in
+/// f64, as the sums are) and every output whose 65 taps are inside the input is one dot product,
+/// in parallel blocks; the outputs at the two ends, whose taps are cut, come from the definition
+/// ([`resample_at`]), as does every output when the rates share no useful divisor. Within 6e-8
+/// of the definition evaluated tap by tap on one thread (what this function did before: a sine
+/// and a cosine per tap, 1.77 s for two minutes of 24 kHz audio where this takes 1 to 2 ms; see
+/// the tests and docs/whisper.md).
 pub fn resample(x: &[f32], from: usize, to: usize) -> Vec<f32> {
     if from == to || x.is_empty() {
         return x.to_vec();
@@ -22,31 +68,59 @@ pub fn resample(x: &[f32], from: usize, to: usize) -> Vec<f32> {
     let ratio = from as f64 / to as f64;
     let n_out = ((x.len() as f64) / ratio).floor() as usize;
     let cutoff = (to as f64 / from as f64).min(1.0) * 0.95; // fraction of the input Nyquist
-    let taps = 32i64;
-    let pi = std::f64::consts::PI;
-    (0..n_out)
-        .map(|i| {
-            let center = i as f64 * ratio;
-            let c0 = center.floor() as i64;
-            let (mut acc, mut wsum) = (0f64, 0f64);
-            for j in (c0 - taps)..=(c0 + taps) {
-                if j < 0 || j >= x.len() as i64 {
+    fn gcd(a: usize, b: usize) -> usize {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let g = gcd(from, to);
+    let (orig, new) = (from / g, to / g);
+    const NT: usize = 2 * RESAMPLE_TAPS as usize + 1;
+    const BLOCK: usize = 4096;
+    let mut y = vec![0f32; n_out];
+    if new > RESAMPLE_MAX_PHASES {
+        for_chunks(&mut y, BLOCK, n_out > BLOCK, |b, out| {
+            for (j, o) in out.iter_mut().enumerate() {
+                *o = resample_at(x, b * BLOCK + j, ratio, cutoff);
+            }
+        });
+        return y;
+    }
+    // Phase p: outputs i with i mod new == p, centred (p * orig mod new) / new after their
+    // first full sample.
+    let mut table = vec![0f64; new * NT];
+    for (p, k) in table.chunks_mut(NT).enumerate() {
+        let frac = (p * orig % new) as f64 / new as f64;
+        for (t, kv) in k.iter_mut().enumerate() {
+            *kv = resample_weight(t as f64 - RESAMPLE_TAPS as f64 - frac, cutoff);
+        }
+        let wsum: f64 = k.iter().sum();
+        let inv = if wsum.abs() > 1e-9 { 1.0 / wsum } else { 0.0 };
+        k.iter_mut().for_each(|v| *v *= inv);
+    }
+    let len = x.len();
+    for_chunks(&mut y, BLOCK, n_out > BLOCK, |b, out| {
+        wide(|| {
+            for (j, o) in out.iter_mut().enumerate() {
+                let i = b * BLOCK + j;
+                // floor(i * orig / new), exactly.
+                let c0 = (i as u128 * orig as u128 / new as u128) as usize;
+                if c0 < RESAMPLE_TAPS as usize || c0 + RESAMPLE_TAPS as usize >= len {
+                    *o = resample_at(x, i, ratio, cutoff);
                     continue;
                 }
-                let d = j as f64 - center;
-                let sinc = if d.abs() < 1e-12 {
-                    1.0
-                } else {
-                    (pi * d * cutoff).sin() / (pi * d * cutoff)
-                };
-                let w = 0.5 + 0.5 * (pi * d / (taps as f64 + 1.0)).cos();
-                let k = cutoff * sinc * w;
-                acc += k * x[j as usize] as f64;
-                wsum += k;
+                let k: &[f64; NT] = table[(i % new) * NT..][..NT].try_into().unwrap();
+                let xs: &[f32; NT] = x[c0 - RESAMPLE_TAPS as usize..][..NT].try_into().unwrap();
+                // Four running sums: the 65 products vectorize.
+                let mut acc = [0f64; 4];
+                for t in 0..NT / 4 {
+                    for l in 0..4 {
+                        acc[l] += k[4 * t + l] * xs[4 * t + l] as f64;
+                    }
+                }
+                *o = ((acc[0] + acc[1]) + (acc[2] + acc[3]) + k[NT - 1] * xs[NT - 1] as f64) as f32;
             }
-            if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 }
         })
-        .collect()
+    });
+    y
 }
 
 /// The modified Bessel function of the first kind, order 0 (power series).
@@ -635,5 +709,113 @@ impl SendPtrF {
     #[inline(always)]
     fn get(self) -> *mut f32 {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod resample_tests {
+    use super::*;
+
+    /// The resampler as it was written first: every tap of every output from the formula.
+    fn reference(x: &[f32], from: usize, to: usize) -> Vec<f32> {
+        if from == to || x.is_empty() {
+            return x.to_vec();
+        }
+        let ratio = from as f64 / to as f64;
+        let n_out = ((x.len() as f64) / ratio).floor() as usize;
+        let cutoff = (to as f64 / from as f64).min(1.0) * 0.95;
+        let taps = 32i64;
+        let pi = std::f64::consts::PI;
+        (0..n_out)
+            .map(|i| {
+                let center = i as f64 * ratio;
+                let c0 = center.floor() as i64;
+                let (mut acc, mut wsum) = (0f64, 0f64);
+                for j in (c0 - taps)..=(c0 + taps) {
+                    if j < 0 || j >= x.len() as i64 {
+                        continue;
+                    }
+                    let d = j as f64 - center;
+                    let sinc = if d.abs() < 1e-12 {
+                        1.0
+                    } else {
+                        (pi * d * cutoff).sin() / (pi * d * cutoff)
+                    };
+                    let w = 0.5 + 0.5 * (pi * d / (taps as f64 + 1.0)).cos();
+                    let k = cutoff * sinc * w;
+                    acc += k * x[j as usize] as f64;
+                    wsum += k;
+                }
+                if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 }
+            })
+            .collect()
+    }
+
+    fn noise(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|i| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let r = ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+                0.5 * r + 0.4 * (i as f32 * 0.05).sin()
+            })
+            .collect()
+    }
+
+    /// The tabulated kernels give what the formula gives, at the rate pairs the callers meet
+    /// (and two with too many phases to tabulate), for inputs shorter and longer than a kernel
+    /// and than a parallel block.
+    #[test]
+    fn resample_matches_the_definition() {
+        for (from, to) in [
+            (24000, 16000),
+            (44100, 16000),
+            (48000, 16000),
+            (16000, 24000),
+            (22050, 48000),
+            (8000, 16000),
+            (44100, 48000),
+            (16001, 16000),
+            (48000, 44099),
+        ] {
+            for n in [1usize, 7, 40, 65, 66, 200, 5000, 30011] {
+                let x = noise(n, (from * 31 + to + n) as u64);
+                let (got, want) = (resample(&x, from, to), reference(&x, from, to));
+                assert_eq!(got.len(), want.len(), "{from} -> {to}, {n} samples");
+                let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(worst <= 2e-7, "{from} -> {to}, {n} samples: off by {worst:e}");
+            }
+        }
+    }
+
+    /// Prints the two resamplers' times on two minutes of audio (`--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn resample_speed() {
+        for (from, to) in [(24000usize, 16000usize), (44100, 16000), (48000, 16000)] {
+            let x = noise(from * 120, 7);
+            let t = std::time::Instant::now();
+            let want = reference(&x, from, to);
+            let t_ref = t.elapsed().as_secs_f64();
+            let mut best = f64::MAX;
+            let mut got = Vec::new();
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                got = resample(&x, from, to);
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            let (mut worst, mut err, mut sig) = (0f32, 0f64, 0f64);
+            for (a, b) in got.iter().zip(&want) {
+                worst = worst.max((a - b).abs());
+                err += ((a - b) as f64).powi(2);
+                sig += (*b as f64).powi(2);
+            }
+            eprintln!(
+                "{from} -> {to}, 120 s: definition {t_ref:.3} s, tabulated {:.1} ms ({} threads); max abs diff {worst:e}, SNR {:.1} dB",
+                best * 1e3,
+                crate::pool::threads(),
+                10.0 * (sig / err.max(1e-300)).log10()
+            );
+        }
     }
 }
