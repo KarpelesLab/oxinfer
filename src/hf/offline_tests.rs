@@ -187,7 +187,9 @@ fn offline_asks_nothing() {
         std::fs::remove_file(dir.join("model.safetensors")).unwrap();
         let e = format!("{:#}", resolve("org/offline", Some(&root)).unwrap_err());
         assert!(
-            e.contains("offline") && e.contains("cannot serve this load") && e.contains("no safetensors"),
+            e.contains("offline")
+                && e.contains("cannot serve this load")
+                && e.contains("no weights found among the 2 files of it in the cache"),
             "{e}"
         );
         assert!(plan("org/offline", Some(&root)).is_err());
@@ -307,7 +309,10 @@ fn an_incomplete_cache_and_a_silent_hub_say_both() {
         let e = format!("{:#}", resolve("org/incomplete", Some(&root)).unwrap_err());
         // The short check, then the listing the load needs: one after the other, both bounded.
         assert!(t.elapsed() < SOON, "{:?}", t.elapsed());
-        assert!(e.contains("the hub did not answer") && e.contains("no safetensors"), "{e}");
+        assert!(
+            e.contains("the hub did not answer") && e.contains("no weights found among the 1 file of it in the cache"),
+            "{e}"
+        );
     });
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     std::fs::remove_dir_all(&root).unwrap();

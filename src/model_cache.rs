@@ -102,6 +102,52 @@ pub fn gguf_quant(file: &str) -> Option<String> {
     (!q.is_empty()).then(|| q.to_string())
 }
 
+/// What every [`pick_quant_message`] says.
+pub const PICK_QUANT: &str = "holds GGUF files";
+
+/// What a repository of GGUF files named without a quant is answered: `repo` holds the GGUF
+/// model files `files` (repository paths) and none of them was asked for. Names the quants
+/// `repo:QUANT` takes ([`gguf_quant`] of each file; draft sidecars and the later parts of split
+/// files left out) and one of them to try: a 4-bit one when the repository has it (`Q4_K_M`,
+/// then `Q4_0`, `Q4_K_S`, `Q4_K`), else `Q8_0`, else the first.
+///
+/// The message holds [`PICK_QUANT`], by which the server tells this answer from a failed load.
+pub fn pick_quant_message(repo: &str, files: &[&str]) -> String {
+    let sidecar = |f: &str| {
+        let base = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
+        ["mtp-", "dflash-", "dspark-", "mmproj"].iter().any(|p| base.starts_with(p))
+    };
+    let mut quants: Vec<String> = Vec::new();
+    let mut unnamed: Vec<&str> = Vec::new();
+    for f in files.iter().filter(|f| !sidecar(f)) {
+        match gguf_quant(f) {
+            Some(q) if !quants.iter().any(|x| x.eq_ignore_ascii_case(&q)) => quants.push(q),
+            Some(_) => {}
+            // (A later part of a split file is its first part's.)
+            None if crate::gguf::split_name(f).is_some() => {}
+            None => unnamed.push(f),
+        }
+    }
+    let Some(first) = quants.first() else {
+        return format!(
+            "{repo} holds GGUF files, none with a quant in its name; name the file as {repo}/FILE: {}",
+            files.join(", ")
+        );
+    };
+    let pick = ["Q4_K_M", "Q4_0", "Q4_K_S", "Q4_K", "Q8_0"]
+        .iter()
+        .find_map(|p| quants.iter().find(|q| q.eq_ignore_ascii_case(p)))
+        .unwrap_or(first);
+    let mut msg = format!(
+        "{repo} holds GGUF files; pick one as {repo}:QUANT, for example {repo}:{pick} (its quants: {})",
+        quants.join(", ")
+    );
+    if !unnamed.is_empty() {
+        msg.push_str(&format!("; without a quant in the name: {}", unnamed.join(", ")));
+    }
+    msg
+}
+
 /// The cache directory: `cache_dir`, else `$OXINFER_CACHE`, else `~/.cache/oxinfer/hub`.
 pub fn root(cache_dir: Option<&Path>) -> PathBuf {
     cache_dir.map(Path::to_path_buf).unwrap_or_else(crate::advisor::default_cache_dir)
@@ -347,6 +393,42 @@ mod tests {
         assert_eq!(gguf_quant("model.Q8_0.gguf").as_deref(), Some("Q8_0"));
         assert_eq!(gguf_quant("sub/x-UD-Q2_K_XL-00001-of-00003.gguf").as_deref(), Some("Q2_K_XL"));
         assert_eq!(gguf_quant("x-UD-Q2_K_XL-00002-of-00003.gguf"), None);
+    }
+
+    #[test]
+    fn quant_hint() {
+        let m = pick_quant_message(
+            "city96/FLUX.1-schnell-gguf",
+            &[
+                "flux1-schnell-F16.gguf",
+                "flux1-schnell-Q2_K.gguf",
+                "flux1-schnell-Q4_0.gguf",
+                "flux1-schnell-Q8_0.gguf",
+            ],
+        );
+        assert_eq!(
+            m,
+            "city96/FLUX.1-schnell-gguf holds GGUF files; pick one as city96/FLUX.1-schnell-gguf:QUANT, \
+             for example city96/FLUX.1-schnell-gguf:Q4_0 (its quants: F16, Q2_K, Q4_0, Q8_0)"
+        );
+        // Q4_K_M first; split files once; sidecars and projectors not offered.
+        let m = pick_quant_message(
+            "o/r",
+            &[
+                "IQ2_XXS/m-IQ2_XXS-00001-of-00002.gguf",
+                "IQ2_XXS/m-IQ2_XXS-00002-of-00002.gguf",
+                "m-Q4_K_M.gguf",
+                "m-Q8_0.gguf",
+                "mtp-m-Q8_0.gguf",
+                "mmproj-m-F16.gguf",
+            ],
+        );
+        assert!(m.contains("for example o/r:Q4_K_M (its quants: IQ2_XXS, Q4_K_M, Q8_0)"), "{m}");
+        // One file, the quant in lower case (isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF).
+        let m = pick_quant_message("o/r", &["orpheus-3b-0.1-ft-q4_k_m.gguf"]);
+        assert!(m.contains("for example o/r:q4_k_m (its quants: q4_k_m)"), "{m}");
+        // No quant to name.
+        assert!(pick_quant_message("o/r", &["model.gguf"]).contains("o/r/FILE: model.gguf"));
     }
 
     #[test]

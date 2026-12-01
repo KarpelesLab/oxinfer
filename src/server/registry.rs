@@ -690,7 +690,7 @@ impl Registry {
         let e = self.find(id)?;
         let kind = match e.kind() {
             Some(k) => k,
-            None => self.detect(e).map_err(|err| ApiError::new(500, format!("model {id}: {err:#}")))?.0,
+            None => self.detect(e).map_err(|err| detect_error(id, &err))?.0,
         };
         drop(self.acquire_with(id, kind, Some(on))?);
         Ok(kind)
@@ -765,7 +765,7 @@ impl Registry {
         let e = self.find(id)?;
         match e.kind() {
             Some(k) => Ok(k),
-            None => Ok(self.detect(e).map_err(|err| ApiError::new(500, format!("model {id}: {err:#}")))?.0),
+            None => Ok(self.detect(e).map_err(|err| detect_error(id, &err))?.0),
         }
     }
 
@@ -857,7 +857,7 @@ impl Registry {
         if guard.is_none() {
             activity::set_stage(activity::Stage::Loading);
             let load = || -> ApiResult<Loaded> {
-                let (kind, image) = self.detect(entry).map_err(|e| ApiError::new(500, format!("model {id}: {e:#}")))?;
+                let (kind, image) = self.detect(entry).map_err(|e| detect_error(id, &e))?;
                 if kind != want {
                     return Err(self.wrong_kind(entry, kind, want));
                 }
@@ -1187,11 +1187,8 @@ impl Registry {
                 // A GGUF repository named without a file has nothing its kind is told from
                 // (it would be called a chat model, whatever it is): the error of its load.
                 if let Some(names) = cached_ggufs(&e.spec.source, self.cache_dir.as_deref()) {
-                    let s = &e.spec.source;
-                    bail!(
-                        "{s} holds GGUF files; pick one as {s}:QUANT (e.g. {s}:Q4_K_M): {}",
-                        names.join(", ")
-                    );
+                    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                    bail!("{}", crate::model_cache::pick_quant_message(&e.spec.source, &names));
                 }
                 let path = self.probe_path(&e.spec)?;
                 // The same for a repository not fetched yet that has none of those files: what
@@ -1618,6 +1615,18 @@ pub(crate) fn auto_name(id: &str) -> bool {
         && !Path::new(id).exists()
 }
 
+/// The API error of a model whose kind could not be told. A repository of GGUF files named
+/// without its quant ([`crate::model_cache::pick_quant_message`]) is the request's to correct:
+/// 400 with `param: model` and the code `model_quant_required`. Anything else is the server's.
+fn detect_error(id: &str, err: &anyhow::Error) -> ApiError {
+    let msg = format!("model {id}: {err:#}");
+    if msg.contains(crate::model_cache::PICK_QUANT) {
+        ApiError::bad(msg).param("model").code("model_quant_required")
+    } else {
+        ApiError::new(500, msg)
+    }
+}
+
 /// `40 s`, `12 min`, `1.5 h`.
 fn minutes(ms: u64) -> String {
     let m = ms as f64 / 60e3;
@@ -1969,10 +1978,13 @@ mod tests {
             r.check("bare", want).unwrap();
             let e = r.acquire("bare", want).err().unwrap();
             assert!(
-                e.message.contains("pick one as org/orpheus-3b-GGUF:QUANT") && e.message.contains("orpheus-3b-q4_k_m.gguf"),
+                e.message
+                    .contains("pick one as org/orpheus-3b-GGUF:QUANT, for example org/orpheus-3b-GGUF:q4_k_m"),
                 "{}",
                 e.message
             );
+            // The request's to correct, not a server failure.
+            assert_eq!((e.status, e.code, e.param), (400, Some("model_quant_required"), Some("model")));
         }
         std::fs::remove_dir_all(&dir).ok();
     }

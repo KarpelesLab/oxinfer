@@ -1179,12 +1179,20 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
         shards.dedup();
         files.extend(shards);
     } else if !gguf_models(list).is_empty() {
-        bail!(
-            "{repo} holds GGUF files; pick one as {repo}:QUANT (e.g. {repo}:Q4_K_M): {}",
-            gguf_models(list).iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ")
-        );
+        let ggufs: Vec<&str> = gguf_models(list).iter().map(|f| f.as_str()).collect();
+        bail!("{}", crate::model_cache::pick_quant_message(repo, &ggufs));
     } else {
-        bail!("{repo}: no safetensors or pytorch_model.bin weights found");
+        let (n, s) = (list.len(), if list.len() == 1 { "" } else { "s" });
+        bail!(
+            "{repo}: no weights found among {} (looked for model.safetensors, safetensors shards or their index, \
+             diffusion_pytorch_model.safetensors, pytorch_model.bin or its index, a diffusers model_index.json, GGUF \
+             files, and the layouts of the model families that have their own)",
+            if is_cached_listing(list) {
+                format!("the {n} file{s} of it in the cache")
+            } else {
+                format!("its {n} file{s}")
+            }
+        );
     }
     for f in EXTRA_FILES {
         if list.contains_key(*f) && !files.iter().any(|g| g == f) {
@@ -1573,9 +1581,19 @@ mod tests {
         // Every file of the layout is one the loader asks for.
         let load = crate::zonos::files_for("zac-keep2.gguf");
         assert!(files_of(&repo).unwrap().iter().all(|f| load.contains(f)));
-        // Another repository of GGUF files still asks for a quant.
-        let e = files_of(&["README.md", "model-Q4_K_M.gguf", "model-Q8_0.gguf"]).unwrap_err();
-        assert!(format!("{e:#}").contains("org/name:QUANT"), "{e:#}");
+        // Another repository of GGUF files still asks for a quant, and says which it has.
+        let e = files_of(&["README.md", "model-Q4_0.gguf", "model-Q8_0.gguf", "mmproj-model-F16.gguf"]).unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "org/name holds GGUF files; pick one as org/name:QUANT, for example org/name:Q4_0 (its quants: Q4_0, Q8_0)"
+        );
+        // A repository without weights says what was looked for.
+        let e = format!("{:#}", files_of(&["README.md", "weights.npz"]).unwrap_err());
+        assert!(
+            e.starts_with("org/name: no weights found among its 2 files (looked for model.safetensors"),
+            "{e}"
+        );
+        assert!(e.contains("model.safetensors") && e.contains("GGUF"), "{e}");
     }
 
     #[test]
