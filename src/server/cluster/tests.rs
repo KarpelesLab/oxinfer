@@ -2210,7 +2210,10 @@ fn a_member_that_dies_while_idle() {
     let t0 = Instant::now();
     b.stop();
     wait_for("a finds b gone", || !reaches(&a, &b));
-    assert!(t0.elapsed() < idle + Duration::from_secs(1), "{:?}", t0.elapsed());
+    // (Within a heartbeat and the time a refused connection takes: Windows retries a refused
+    // loopback connection for about two seconds before it says so.)
+    let refused = Duration::from_secs(if cfg!(windows) { 4 } else { 1 });
+    assert!(t0.elapsed() < idle + refused, "{:?}", t0.elapsed());
     // A member that stopped answering: asked at the fast interval again for a while.
     wait_for("a polls b fast", || every(&a, &b) == Some(FAST));
     wait_for("and shows it down", || a.sees(&b.id()).is_some_and(|m| m["state"] == "down"));
