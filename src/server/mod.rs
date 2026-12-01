@@ -1059,6 +1059,11 @@ impl Api {
             .or_else(|| crate::platform::total_memory().map(|m| (m / 10 * 8).min(crate::platform::memory_headroom().unwrap_or(u64::MAX))));
         let loopback = opts.loopback_only();
         let mut models = registry::Registry::new(&opts.models, budget, opts.cache_dir.clone(), opts.log);
+        // What cannot be unloaded is never loaded beside beyond this: the budget when it was
+        // given, else the machine's memory less its reserve ([`registry::Registry::can_hold`]).
+        models.limit = opts
+            .memory_budget
+            .or_else(|| crate::platform::total_memory().map(|t| t.saturating_sub(crate::platform::memory_reserve())));
         models.prompt_cache = opts.prompt_cache.clone();
         models.prompt_cache_gb = opts.prompt_cache_gb;
         models.parallel = opts.parallel;
@@ -1114,6 +1119,11 @@ impl Api {
             }
         }));
         api.cluster.attach(&api)?;
+        // The last layers this member holds for other members' split models count with its
+        // own models' memory.
+        let cluster = Arc::downgrade(&api.cluster);
+        api.models
+            .set_outside(Box::new(move || cluster.upgrade().map_or(0, |c| c.auto.tail_bytes())));
         // The peers' state before the first request, then kept current: each peer by a thread
         // of its own.
         api.peers.start();

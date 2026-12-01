@@ -421,6 +421,10 @@ pub(crate) struct Standing {
     /// About to restart into a newer version: used only when no other machine can take the
     /// request.
     pub draining: bool,
+    /// The memory it holds that it cannot unload now, and the most its models may hold
+    /// (`memory.held`, `memory.limit` of its state; None: it does not say).
+    pub held: Option<u64>,
+    pub limit: Option<u64>,
     pub version: [u64; 4],
     pub device: u8,
     pub far: u8,
@@ -1183,6 +1187,8 @@ impl Peer {
         let info = st.info.as_ref().filter(|_| st.up)?;
         Some(Standing {
             draining: info.raw.pointer("/node/draining").and_then(Value::as_bool) == Some(true),
+            held: info.raw.pointer("/memory/held").and_then(Value::as_u64),
+            limit: info.raw.pointer("/memory/limit").and_then(Value::as_u64),
             version: version_fields(&info.version),
             device: (info.raw.pointer("/device/backend").and_then(Value::as_str) == Some("cpu")) as u8,
             far,
@@ -1802,7 +1808,7 @@ impl Peers {
             let need = api.models.need_of(&m.spec);
             cands.push(Cand {
                 draining: api.cluster.auto.draining(),
-                never: class == 1 && api.models.budget().is_some_and(|b| need > b),
+                never: class == 1 && (api.models.budget().is_some_and(|b| need > b) || !api.models.can_hold(need)),
                 class,
                 no_room: class == 1 && api.memory_free().is_some_and(|f| need > f),
                 no_files: class == 1 && size.is_none(),
@@ -1831,9 +1837,11 @@ impl Peers {
             // (A peer that does not say, and nobody else does: as before, taken to have the
             // files and the room.)
             let size = said(m).or(known).unwrap_or(0);
+            // (What it holds and cannot unload leaves no room for it: it would refuse.)
+            let full = matches!((s.held, s.limit), (Some(h), Some(l)) if h.saturating_add(size) > l);
             cands.push(Cand {
                 draining: s.draining,
-                never: class == 1 && s.budget.is_some_and(|b| size > b),
+                never: class == 1 && (s.budget.is_some_and(|b| size > b) || full),
                 class,
                 no_room: class == 1 && s.free.is_some_and(|f| size > f),
                 no_files: class == 1 && m.entry.get("on_disk").and_then(Value::as_bool) == Some(false),
@@ -2418,6 +2426,10 @@ pub(crate) fn node_json(api: &Api) -> Value {
             "budget": api.models.budget(),
             "models": status.iter().map(|m| m.bytes).sum::<u64>(),
             "free": api.memory_free(),
+            // What it holds and cannot unload now (models in use, a load under way, the last
+            // layers of other members' models), and the most its models may hold with that.
+            "held": api.models.held(),
+            "limit": api.models.limit,
         },
         "models": entries,
         "peers": api.peers.status_json(),

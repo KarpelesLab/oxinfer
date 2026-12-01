@@ -22,6 +22,8 @@ pub(crate) type Updater = Arc<dyn Fn(&Arc<Api>) -> Value + Send + Sync>;
 struct TailSlot {
     front: String,
     model: String,
+    /// (Held for the whole of the layers' load: what only reads the state takes it with
+    /// [`TailSlot::peek`], which never waits.)
     tail: Mutex<Option<Arc<TailModel>>>,
     bytes: AtomicU64,
     from: AtomicUsize,
@@ -45,6 +47,22 @@ struct Front {
     /// Set up for an engine outside the server's model list ([`external_split`]): it lives
     /// until the process ends.
     external: bool,
+}
+
+impl TailSlot {
+    /// The layers when they are loaded, without waiting for a load under way (None then).
+    fn peek(&self) -> Option<Arc<TailModel>> {
+        match self.tail.try_lock() {
+            Ok(g) => g.clone(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().clone(),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// The front's connections that are served now.
+    fn active(&self) -> usize {
+        self.peek().map_or(0, |m| m.active())
+    }
 }
 
 impl crate::split::Dial for Front {
@@ -189,7 +207,9 @@ impl Auto {
                         "model": t.model,
                         "from": t.from.load(Ordering::Relaxed),
                         "bytes": t.bytes.load(Ordering::Relaxed),
-                        "connections": lock(&t.tail).as_ref().map_or(0, |m| m.active()),
+                        "connections": t.active(),
+                        // (Counted from the moment their load begins.)
+                        "loading": matches!(t.tail.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
                     })
                 })
                 .collect(),
@@ -203,10 +223,15 @@ impl Auto {
 
     /// Whether this node is half of a split in use.
     fn in_split(&self, api: &Api) -> bool {
-        let st = lock(&self.st);
+        // (The models' state is read before this state is locked, and the layers' own lock is
+        // never waited for: it is held for as long as they load.)
         let loaded: Vec<String> = api.models.status().into_iter().filter(|m| m.loaded).map(|m| m.spec.id).collect();
+        let st = lock(&self.st);
         st.fronts.iter().any(|f| loaded.contains(&f.model))
-            || st.tails.iter().any(|t| lock(&t.tail).as_ref().is_some_and(|m| m.active() > 0))
+            || st
+                .tails
+                .iter()
+                .any(|t| t.active() > 0 || matches!(t.tail.try_lock(), Err(std::sync::TryLockError::WouldBlock)))
     }
 
     /// `load` of the advertisement: requests in flight here, tokens per second over the last
@@ -653,8 +678,25 @@ pub(crate) fn serve_split(c: &Arc<Cluster>, mut link: Link, hello: &Value, answe
                     .map_or(size - (size as u128 * p.from as u128 / p.layers.max(1) as u128) as u64, |b| b.1),
                 None => size - size / 2,
             };
-            // Room for it: idle models go, as for any load.
-            api.models.unload_idle(bytes);
+            // Room for it: idle models go, as for any load, one load at a time; and it is
+            // refused when what this member holds and cannot unload leaves no room for it
+            // (a model in use, another front's layers).
+            let _loading = match api.models.admit_outside(
+                bytes,
+                &format!("the last layers of {id} for member {}", &link.peer[..link.peer.len().min(8)]),
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    drop(g);
+                    if api.opts.log {
+                        eprintln!("[cluster: {}]", e.message);
+                    }
+                    return refuse(&mut link, e.message);
+                }
+            };
+            // (Counted from now: what this member tells the others of its memory, and what a
+            // load that begins meanwhile sees.)
+            slot.bytes.store(bytes.max(1), Ordering::Relaxed);
             if api.opts.log {
                 eprintln!(
                     "[cluster: loading the last layers of {id} for member {} (~{:.1} GB)]",
@@ -669,6 +711,7 @@ pub(crate) fn serve_split(c: &Arc<Cluster>, mut link: Link, hello: &Value, answe
                     *g = Some(Arc::new(t));
                 }
                 Err(e) => {
+                    slot.bytes.store(0, Ordering::Relaxed);
                     drop(g);
                     return refuse(&mut link, format!("{e:#}"));
                 }
@@ -735,7 +778,11 @@ pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
     // The last layers held for fronts.
     let tails: Vec<Arc<TailSlot>> = lock(&a.st).tails.clone();
     for t in tails {
-        let active = lock(&t.tail).as_ref().map_or(0, |m| m.active());
+        // (Layers that are loading are not idle, and their lock is not waited for.)
+        if matches!(t.tail.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            continue;
+        }
+        let active = t.active();
         if active > 0 {
             *lock(&t.idle_since) = None;
             // (Not for one missed poll, and not for a front that connects but cannot be reached.)

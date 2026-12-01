@@ -265,6 +265,11 @@ pub(crate) struct Node {
     pub evictable: u64,
     /// The memory its loads in progress will take (they are not in `free` yet).
     pub reserved: u64,
+    /// The memory it holds and cannot unload now (models in use, a load under way, the last
+    /// layers of other members' split models), and the most its models may hold with that
+    /// (`memory.held`, `memory.limit`; None: it does not say, an older member).
+    pub held: Option<u64>,
+    pub limit: Option<u64>,
     pub cores: usize,
     /// Its CPU kernels' rates as it measured them (GB/s per format); None: it says nothing
     /// (an older member, or not measured yet) and they are guessed from its cores.
@@ -357,6 +362,8 @@ impl Node {
                 .map(|m| bytes(m, "memory"))
                 .sum(),
             reserved: models.iter().filter(|m| !loaded(m) && moving(m)).map(|m| bytes(m, "need")).sum(),
+            held: u("/memory/held"),
+            limit: u("/memory/limit"),
             cores: u("/device/cores").unwrap_or(0) as usize,
             cpu_rates,
             requests: u("/load/requests").unwrap_or(0) as usize,
@@ -402,6 +409,21 @@ impl Node {
     /// The memory a load can take there without unloading anything.
     fn room(&self) -> Option<u64> {
         self.free.map(|f| f.saturating_sub(self.reserved))
+    }
+
+    /// Whether a load of `need` bytes would be refused there now: what it holds and cannot
+    /// unload leaves no room for it, whatever idle model is unloaded (the member's own rule:
+    /// `Registry::can_hold`).
+    fn full_for(&self, need: u64) -> bool {
+        matches!((self.held, self.limit), (Some(h), Some(l)) if h > 0 && h.saturating_add(need) > l)
+    }
+
+    /// The most a part of a model may take there: its budget, less what it cannot unload.
+    fn most(&self) -> Option<u64> {
+        match (self.budget, self.held, self.limit) {
+            (b, Some(h), Some(l)) if h > 0 => Some(l.saturating_sub(h).min(b.unwrap_or(u64::MAX))),
+            (b, ..) => b,
+        }
     }
 }
 
@@ -670,7 +692,9 @@ fn single(m: &Model, nodes: &[Node], i: usize, horizon: f64, p: &Policy) -> Opt 
         _ => "cpu",
     };
     let has = n.files.is_some();
-    let never = !n.loaded && need > 0 && n.budget.is_some_and(|b| need > b);
+    // (What it cannot unload now leaves no room: it would refuse the load.)
+    let full = !n.loaded && !n.loading && need > 0 && n.full_for(need);
+    let never = !n.loaded && need > 0 && (n.budget.is_some_and(|b| need > b) || full);
     let fetch = if has || n.loaded { 0 } else { m.files.saturating_sub(n.partial) };
     let short_disk = fetch > 0 && n.disk_free.is_some_and(|d| fetch > d);
     let missing = !has && !n.loaded && !m.fetchable;
@@ -684,6 +708,11 @@ fn single(m: &Model, nodes: &[Node], i: usize, horizon: f64, p: &Policy) -> Opt 
         (How::Loaded, "it is loaded there".to_string())
     } else if n.loading {
         (How::Loading, "it is being loaded there".to_string())
+    } else if has && full {
+        (
+            How::Load,
+            format!("the files are there, but its memory is held by what it cannot unload now ({label})"),
+        )
     } else if has && never {
         (
             How::Load,
@@ -810,7 +839,7 @@ fn split(m: &Model, nodes: &[Node], f: usize, w: usize, me: usize, horizon: f64,
     let (sf, df, bf) = speed_on(m, a, need / 2, p);
     let (sw, dw, bw) = speed_on(m, b, need / 2, p);
     let (tf, tw) = (1.0 / sf.max(1e-9), 1.0 / sw.max(1e-9));
-    let share = share_of(need, a.budget, b.budget, tf, tw)?;
+    let share = share_of(need, a.most(), b.most(), tf, tw)?;
     let (link, measured) = link_of(nodes, f, w, me, p);
     let hop = link_token_s(&link, p);
     let busy = |n: &Node| (1 + n.requests) as f64;

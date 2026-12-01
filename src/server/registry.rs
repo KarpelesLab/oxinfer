@@ -352,7 +352,34 @@ pub(crate) struct Registry {
     clock: AtomicU64,
     /// Serializes loads (and the memory accounting around them).
     loading: Mutex<()>,
+    /// The memory the load under way will take (0: none): not in its entry's count before it
+    /// ends, and not something a second load may take for itself.
+    loading_bytes: AtomicU64,
+    /// The memory this machine holds beside the listed models, which it cannot unload by
+    /// itself: the last layers of other members' split models ([`Registry::set_outside`]).
+    outside: std::sync::OnceLock<Box<dyn Fn() -> u64 + Send + Sync>>,
+    /// The most the models may hold when some of it cannot be unloaded ([`Registry::can_hold`]):
+    /// the budget when it was given (`--memory-gb`), else the machine's memory less its
+    /// reserve. None: not known.
+    pub limit: Option<u64>,
     log: bool,
+}
+
+/// A load refused because the memory it needs is held by what cannot be unloaded now.
+#[derive(Debug)]
+struct NoRoom(String);
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoRoom {}
+
+fn no_room(e: &anyhow::Error) -> Option<ApiError> {
+    e.downcast_ref::<NoRoom>()
+        .map(|n| ApiError::new(507, n.0.clone()).param("model").code("insufficient_memory"))
 }
 
 /// What a request is waiting for before its first token ([`Registry::acquire_with`], and the
@@ -496,8 +523,87 @@ impl Registry {
             session_cache: None,
             clock: AtomicU64::new(1),
             loading: Mutex::new(()),
+            loading_bytes: AtomicU64::new(0),
+            outside: std::sync::OnceLock::new(),
+            limit: budget,
             log,
         }
+    }
+
+    /// Sets what tells the memory held here beside the listed models (once): the cluster's
+    /// last layers of other members' split models.
+    pub fn set_outside(&self, f: Box<dyn Fn() -> u64 + Send + Sync>) {
+        let _ = self.outside.set(f);
+    }
+
+    fn outside(&self) -> u64 {
+        self.outside.get().map_or(0, |f| f())
+    }
+
+    /// The memory this machine holds and cannot unload now: the models a request uses, the
+    /// load under way, and what is held beside the list ([`Registry::set_outside`]).
+    pub fn held(&self) -> u64 {
+        let used: u64 = self
+            .all()
+            .into_iter()
+            .filter(|e| e.busy())
+            .map(|e| e.bytes.load(Ordering::Relaxed))
+            .sum();
+        used + self.outside() + self.loading_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Whether `need` more bytes can be loaded now, were every idle model unloaded for them.
+    /// What cannot be unloaded ([`Registry::held`]) and `need` must fit [`Registry::limit`]
+    /// together: a model is not loaded beside memory that stays, beyond what the machine has.
+    /// (A model that is alone larger than the limit is not refused by this: nothing else is
+    /// held, and its load is the operator's to judge, as before.)
+    pub fn can_hold(&self, need: u64) -> bool {
+        let held = self.held();
+        held == 0 || self.limit.is_none_or(|l| held.saturating_add(need) <= l)
+    }
+
+    /// Why [`Registry::can_hold`] says no, for the error.
+    fn held_text(&self, what: &str, need: u64) -> String {
+        let gb = |b: u64| b as f64 / 1e9;
+        let busy: Vec<String> = self
+            .all()
+            .into_iter()
+            .filter(|e| e.busy() && e.bytes.load(Ordering::Relaxed) > 0)
+            .map(|e| format!("{} ({:.1} GB, in use)", e.spec.id, gb(e.bytes.load(Ordering::Relaxed))))
+            .collect();
+        let mut parts = busy;
+        if self.outside() > 0 {
+            parts.push(format!(
+                "the last layers of a model split with another member ({:.1} GB)",
+                gb(self.outside())
+            ));
+        }
+        if self.loading_bytes.load(Ordering::Relaxed) > 0 {
+            parts.push(format!(
+                "a load under way ({:.1} GB)",
+                gb(self.loading_bytes.load(Ordering::Relaxed))
+            ));
+        }
+        format!(
+            "{what} takes about {:.1} GB, and this machine holds {:.1} GB that it cannot unload now ({}); together they may take {:.1} GB",
+            gb(need),
+            gb(self.held()),
+            parts.join(", "),
+            gb(self.limit.unwrap_or(0))
+        )
+    }
+
+    /// Makes room for `bytes` that are loaded beside the listed models (a split model's last
+    /// layers, for another member): idle models are unloaded as for any load, and the load is
+    /// refused when what cannot be unloaded leaves no room ([`Registry::can_hold`]). The guard
+    /// is held while those bytes are loaded: one load at a time.
+    pub fn admit_outside(&self, bytes: u64, what: &str) -> ApiResult<MutexGuard<'_, ()>> {
+        let l = lock(&self.loading);
+        self.make_room(None, bytes.min(self.budget.unwrap_or(u64::MAX)));
+        if !self.can_hold(bytes) {
+            return Err(ApiError::new(507, self.held_text(what, bytes)).code("insufficient_memory"));
+        }
+        Ok(l)
     }
 
     /// Every entry, retired ones included.
@@ -609,6 +715,11 @@ impl Registry {
             )
             .param("model")
             .code("insufficient_memory"));
+        }
+        if !self.can_hold(mem) {
+            return Err(ApiError::new(507, self.held_text(id, mem))
+                .param("model")
+                .code("insufficient_memory"));
         }
         if self.add(spec)? && self.log {
             eprintln!("[listed {id} on request (~{:.1} GB)]", gb(mem));
@@ -868,7 +979,7 @@ impl Registry {
                     return Err(self.wrong_kind(entry, kind, want));
                 }
                 self.load(entry, kind, image)
-                    .map_err(|e| ApiError::new(500, format!("load {id}: {e:#}")))
+                    .map_err(|e| no_room(&e).unwrap_or_else(|| ApiError::new(500, format!("load {id}: {e:#}"))))
             };
             *guard = Some(match &mut on {
                 None if task.is_none() => load()?,
@@ -1019,7 +1130,11 @@ impl Registry {
         let mut tried: Vec<*const Entry> = Vec::new();
         let entries = self.all();
         loop {
-            let used: u64 = entries.iter().map(|e| e.bytes.load(Ordering::Relaxed)).sum();
+            // (With what is held beside the list, and the load under way: they take the same
+            // memory, and nothing here can unload them.)
+            let used: u64 = entries.iter().map(|e| e.bytes.load(Ordering::Relaxed)).sum::<u64>()
+                + self.outside()
+                + self.loading_bytes.load(Ordering::Relaxed);
             let all = need == u64::MAX;
             let over_budget = all || used.saturating_add(need) > budget;
             let short_ram = !all && crate::platform::memory_headroom().is_some_and(|h| h < need);
@@ -1255,6 +1370,19 @@ impl Registry {
         // measured around the load.
         let gpu = kind == Kind::Chat && spec.option("device").is_none_or(|d| !d.eq_ignore_ascii_case("cpu"));
         self.make_room_for(Some(e), est.min(budget), gpu);
+        // What cannot be unloaded stays: the model is not loaded beside it beyond what the
+        // machine may hold (docs/server.md).
+        if !self.can_hold(est) {
+            return Err(anyhow::Error::new(NoRoom(self.held_text(&spec.id, est))));
+        }
+        struct Reserved<'a>(&'a AtomicU64);
+        impl Drop for Reserved<'_> {
+            fn drop(&mut self) {
+                self.0.store(0, Ordering::Relaxed);
+            }
+        }
+        self.loading_bytes.store(est, Ordering::Relaxed);
+        let _reserved = Reserved(&self.loading_bytes);
         let vram_before = device_memory();
         if self.log {
             eprintln!("[loading {} ({}, ~{:.1} GB)]", spec.id, kind.as_str(), est as f64 / 1e9);
