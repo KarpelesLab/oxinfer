@@ -344,8 +344,14 @@ fn gguf_mmproj(list: &Listing, name: &str, present: &[String], mmproj: &crate::p
     cands.first().map(|s| s.to_string())
 }
 
+/// The folder of a repository path (empty at the top level).
+fn folder_of(name: &str) -> &str {
+    name.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
 /// The split parts of `name` that `parts` fetches under another name (see [`gguf_parts`]), as
-/// (part name, fetched name).
+/// (part name, the fetched file as a link beside that part reaches it): a shared part is in the
+/// parts' folder or in the one above.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn shared_part_links(name: &str, parts: &[String]) -> Vec<(String, String)> {
     let Some((pre, _, count, digits)) = crate::gguf::split_name(name) else {
@@ -353,8 +359,20 @@ fn shared_part_links(name: &str, parts: &[String]) -> Vec<(String, String)> {
     };
     (1..=count)
         .zip(parts)
-        .map(|(i, p)| (format!("{pre}-{i:0digits$}-of-{count:0digits$}.gguf"), p.clone()))
-        .filter(|(want, p)| want != p && !p.contains('/'))
+        .map(|(i, p)| (format!("{pre}-{i:0digits$}-of-{count:0digits$}.gguf"), p))
+        .filter(|(want, p)| want != *p)
+        .filter_map(|(want, p)| {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            let (at, of) = (folder_of(&want), folder_of(p));
+            let target = if at == of {
+                base.to_string()
+            } else if !at.is_empty() && folder_of(at) == of {
+                format!("../{base}")
+            } else {
+                return None;
+            };
+            Some((want, target))
+        })
         .collect()
 }
 
@@ -387,6 +405,12 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing) -> Result<(String, Vec<St
     };
     let models: Vec<&&String> = hits.iter().copied().filter(|f| !is_sidecar(f)).collect();
     let hits = if hits.len() > 1 && !models.is_empty() { models } else { hits };
+    // A repository may keep a file again in a dated folder (`research/2026-11-26/`): with
+    // several matches, the one nearest the top level is the model, when there is one such.
+    let depth = |f: &str| f.matches('/').count();
+    let top = hits.iter().map(|f| depth(f)).min().unwrap_or(0);
+    let nearest: Vec<&&String> = hits.iter().copied().filter(|f| depth(f) == top).collect();
+    let hits = if nearest.len() == 1 { nearest } else { hits };
     let name = match hits.as_slice() {
         [one] => one.to_string(),
         [] => bail!(
@@ -407,15 +431,17 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing) -> Result<(String, Vec<St
     // A part the listing does not have can be a file every quantization of the repository shares
     // and that is named as none of them: ISTA-DASLab's DeepSeek V4.1 builds count
     // `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` (the engram tables, at the repository's root) as
-    // their last part. One unsplit GGUF whose name says "engram", in the folder of the parts,
-    // stands for one missing part.
-    let folder = |f: &str| f.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+    // their last part. One unsplit GGUF whose name says "engram", in the folder of the parts or
+    // in the one above (the Coder builds keep their parts in `IQ2_XXS/` and the tables at the
+    // root; the loader looks in both), stands for one missing part.
+    let at = folder_of(&name);
     let missing: Vec<usize> = (0..parts.len()).filter(|&i| !list.contains_key(&parts[i])).collect();
     let shared: Vec<&&String> = ggufs
         .iter()
         .filter(|f| {
             let base = f.rsplit('/').next().unwrap_or(f);
-            crate::gguf::split_name(base).is_none() && base.to_ascii_lowercase().contains("engram") && folder(f) == folder(&name)
+            let near = folder_of(f) == at || (!at.is_empty() && folder_of(f) == folder_of(at));
+            crate::gguf::split_name(base).is_none() && base.to_ascii_lowercase().contains("engram") && near
         })
         .collect();
     if let ([i], [f]) = (missing.as_slice(), shared.as_slice()) {
@@ -1682,6 +1708,30 @@ mod tests {
     }
 
     #[test]
+    fn gguf_copy_in_a_folder() {
+        // AtomicChat/Inkling-2-Mini-Uncensored-GGUF: a quant at the top level and again under
+        // research/DATE/.
+        let list = listing_of(&[
+            "Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf",
+            "Inkling-2-Mini-Uncensored-AD-Q4_K.gguf",
+            "experimental/2026-11-26/Inkling-2-Mini-Uncensored-AD-IQ1_M.gguf",
+            "experimental/2026-11-26/Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf",
+            "research/2026-11-26/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf",
+        ]);
+        let (name, parts) = gguf_parts("r/x", "AD-Q4_K", &list).unwrap();
+        assert_eq!(name, "Inkling-2-Mini-Uncensored-AD-Q4_K.gguf");
+        assert_eq!(parts, [name]);
+        // Only in a folder: still found.
+        assert_eq!(
+            gguf_parts("r/x", "AD-IQ1_M", &list).unwrap().0,
+            "experimental/2026-11-26/Inkling-2-Mini-Uncensored-AD-IQ1_M.gguf"
+        );
+        // Two at the same depth stay ambiguous.
+        let list = listing_of(&["a/m-Q4_0.gguf", "b/m-Q4_0.gguf"]);
+        assert!(format!("{:#}", gguf_parts("r/x", "Q4_0", &list).unwrap_err()).contains("several GGUF files match"));
+    }
+
+    #[test]
     fn gguf_mmproj_choice() {
         use crate::pixtral::Mmproj;
         let auto = Mmproj::Auto;
@@ -1790,6 +1840,21 @@ mod tests {
             vec![(
                 format!("{pre}-00006-of-00006.gguf"),
                 "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf".to_string()
+            )]
+        );
+        // The Coder builds: the parts in a folder, the tables at the top level.
+        let pre = "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS";
+        let mut names: Vec<String> = (1..=5).map(|i| format!("{pre}-0000{i}-of-00006.gguf")).collect();
+        names.push("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf".into());
+        let list = listing_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let (name, parts) = gguf_parts("r/x", "IQ2_XXS", &list).unwrap();
+        assert_eq!(parts[5], "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf");
+        assert!(parts.iter().all(|p| list.contains_key(p)));
+        assert_eq!(
+            shared_part_links(&name, &parts),
+            vec![(
+                format!("{pre}-00006-of-00006.gguf"),
+                "../DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf".to_string()
             )]
         );
         // Every part listed: nothing replaced, nothing linked.
