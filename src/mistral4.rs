@@ -142,9 +142,10 @@ pub fn too_big(bytes: u64) -> bool {
     crate::platform::total_memory().is_some_and(|m| bytes as f64 > 0.6 * m as f64) || !crate::platform::fits_in_memory(bytes)
 }
 
-/// Whether `files` is a checkpoint in Mistral's own naming (see [`native_name`]).
+/// Whether `files` is a checkpoint in Mistral's own naming (see [`native_name`]). (Amazon Ergo's
+/// layout shares these names; its attention has one fused `wqkv`.)
 pub(crate) fn is_native(files: &ModelFiles) -> bool {
-    files.has("tok_embeddings.weight") && files.has("layers.0.attention_norm.weight")
+    files.has("tok_embeddings.weight") && files.has("layers.0.attention_norm.weight") && !files.has("layers.0.attention.wqkv.weight")
 }
 
 struct Mlp<'a> {
