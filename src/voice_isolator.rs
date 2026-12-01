@@ -1849,7 +1849,7 @@ fn scan(
 // FFT.
 
 /// Radix-2 complex FFT of one power-of-two size (twiddles in f64, rounded once).
-struct Fft {
+pub(crate) struct Fft {
     n: usize,
     cos: Vec<f32>,
     sin: Vec<f32>,
@@ -1857,7 +1857,7 @@ struct Fft {
 }
 
 impl Fft {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         let bits = n.trailing_zeros();
         let rev = (0..n)
             .map(|i| if n > 1 { i.reverse_bits() >> (usize::BITS - bits) } else { 0 })
@@ -1872,7 +1872,7 @@ impl Fft {
     }
 
     /// In place; `inverse` conjugates the twiddles (no 1 / n).
-    fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
+    pub(crate) fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
         let n = self.n;
         for i in 0..n {
             let j = self.rev[i];

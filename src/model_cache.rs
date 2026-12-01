@@ -36,16 +36,20 @@ pub struct Entry {
     /// The GGUF model files in it (relative paths; vision projectors left out), sorted.
     pub ggufs: Vec<String>,
     /// It holds a model's configuration (`config.json`, `model_index.json`, `modules.json`,
-    /// `meta.yaml`) or a GGUF file: something a loader can open, though weights may still be
-    /// missing (an interrupted download).
+    /// `meta.yaml`), a GGUF file or the checkpoints of a Demucs model: something a loader can
+    /// open, though weights may still be missing (an interrupted download).
     pub usable: bool,
 }
 
 impl Entry {
     /// The model specs that load what is in the folder: `org/name` for a repository with a
     /// configuration, `org/name:QUANT` for each GGUF file (or its path when no quant suffix can
-    /// be told), the folder's path for the others.
+    /// be told), the folder's path for the others; for the Demucs checkpoints' folder, the names
+    /// of the models whose files are all there (`htdemucs`, ...).
     pub fn specs(&self) -> Vec<String> {
+        if self.name == crate::demucs::CACHE_FOLDER {
+            return crate::demucs::cached_models(&self.path);
+        }
         let mut out = Vec::new();
         for g in &self.ggufs {
             match (&self.repo, gguf_quant(g)) {
@@ -162,7 +166,9 @@ pub fn entry_at(path: &Path) -> Result<Entry> {
         .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains("--"))
         .map(|(o, n)| format!("{o}/{n}"));
     Ok(Entry {
-        usable: has_config(path) || !acc.3.is_empty(),
+        usable: has_config(path)
+            || !acc.3.is_empty()
+            || (name == crate::demucs::CACHE_FOLDER && !crate::demucs::cached_models(path).is_empty()),
         repo,
         path: path.to_path_buf(),
         bytes: acc.0,

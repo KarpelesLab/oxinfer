@@ -1232,6 +1232,35 @@ int oxi_isolator_stream_flush(OxiIsolatorStream *s, float **out, size_t *n_out);
 int64_t oxi_isolator_stream_latency(const OxiIsolatorStream *s);
 void oxi_isolator_stream_free(OxiIsolatorStream *s);
 
+/* ---- Music source separation (Demucs v4: htdemucs, htdemucs_ft, htdemucs_6s) ----------------- */
+
+typedef struct OxiSeparator OxiSeparator;
+
+/* Loads a Demucs model: htdemucs (drums, bass, other, vocals), htdemucs_ft (four fine-tuned
+ * models, one per stem) or htdemucs_6s (guitar and piano too), downloaded into the cache from
+ * dl.fbaipublicfiles.com and checked against the hash in the file's name; or a .th checkpoint, or
+ * a .yaml bag with its checkpoints beside it. `options`: key=value lines or ;-separated pairs:
+ * device, threads, cache_dir. NULL on error. */
+OxiSeparator *oxi_separator_load(const char *model, const char *options, oxi_progress_fn progress, void *user);
+void oxi_separator_free(OxiSeparator *s);
+void oxi_separator_cancel(const OxiSeparator *s);
+/* {"name", "files", "sources" (the stems, in output order), "sample_rate", "channels",
+ *  "segment", "models", "weights", "params", "device", "load_secs"}; free with oxi_string_free. */
+char *oxi_separator_info_json(const OxiSeparator *s);
+
+/* Separates `frames` frames of `channels` interleaved channels at `sample_rate` Hz (a mono
+ * track goes on both channels, the first two of a wider one are kept; another rate is resampled
+ * to the model's 44.1 kHz). The stems go to *out (free with oxi_audio_free and *n_out): for each
+ * stem in the order of "sources", *out_frames frames of *out_channels interleaved channels at
+ * *out_rate Hz, one stem after the other. `options_json` (NULL for defaults): {"shifts" (0),
+ * "shift_offsets", "split" (true), "overlap" (0.25), "segment" (seconds, at most the
+ * model's)}. Returns 0 or -1. */
+int oxi_separate_pcm(const OxiSeparator *s, const float *samples, size_t frames, int channels, int sample_rate,
+                     const char *options_json, float **out, size_t *n_out, size_t *out_frames, int *out_channels,
+                     int *out_rate);
+/* The same for an audio file: `out_dir`/STEM.wav (float32) for each stem. Returns 0 or -1. */
+int oxi_separate_file(const OxiSeparator *s, const char *path, const char *options_json, const char *out_dir);
+
 /* ---- Depth estimation (Depth Pro 2, apple/DepthPro2-S / -B / -L / -H) ----------------------- */
 
 typedef struct OxiDepth OxiDepth;

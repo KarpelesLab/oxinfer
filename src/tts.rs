@@ -394,6 +394,12 @@ pub fn wav_bytes_channels(samples: &[f32], sample_rate: u32, channels: u16) -> V
 
 /// A 32-bit IEEE float mono WAV file of `samples` (written unchanged: no clipping).
 pub fn wav_bytes_f32(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    wav_bytes_f32_channels(samples, sample_rate, 1)
+}
+
+/// A 32-bit IEEE float WAV file of interleaved `samples` of `channels` channels (written
+/// unchanged: no clipping).
+pub fn wav_bytes_f32_channels(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
     let data = (samples.len() * 4) as u32;
     let mut b = Vec::with_capacity(58 + data as usize);
     b.extend_from_slice(b"RIFF");
@@ -401,15 +407,15 @@ pub fn wav_bytes_f32(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     b.extend_from_slice(b"WAVEfmt ");
     b.extend_from_slice(&18u32.to_le_bytes());
     b.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
-    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&channels.to_le_bytes());
     b.extend_from_slice(&sample_rate.to_le_bytes());
-    b.extend_from_slice(&(sample_rate * 4).to_le_bytes());
-    b.extend_from_slice(&4u16.to_le_bytes());
+    b.extend_from_slice(&(sample_rate * 4 * channels as u32).to_le_bytes());
+    b.extend_from_slice(&(4 * channels).to_le_bytes());
     b.extend_from_slice(&32u16.to_le_bytes());
     b.extend_from_slice(&0u16.to_le_bytes()); // cbSize
     b.extend_from_slice(b"fact");
     b.extend_from_slice(&4u32.to_le_bytes());
-    b.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    b.extend_from_slice(&((samples.len() / channels.max(1) as usize) as u32).to_le_bytes());
     b.extend_from_slice(b"data");
     b.extend_from_slice(&data.to_le_bytes());
     for &s in samples {
@@ -421,6 +427,25 @@ pub fn wav_bytes_f32(samples: &[f32], sample_rate: u32) -> Vec<u8> {
 /// Reads a WAV file's samples (PCM 8/16/24/32-bit or IEEE float 32/64, channels averaged) and
 /// its sample rate.
 pub fn read_wav(bytes: &[u8]) -> Result<Audio> {
+    let (inter, ch, sample_rate) = read_wav_interleaved(bytes)?;
+    let samples = inter
+        .chunks_exact(ch)
+        .map(|f| f.iter().fold(0f32, |a, v| a + v) / ch as f32)
+        .collect();
+    Ok(Audio { samples, sample_rate })
+}
+
+/// Reads a WAV file as one waveform per channel (the formats of [`read_wav`]) and its sample
+/// rate.
+pub fn read_wav_channels(bytes: &[u8]) -> Result<(Vec<Vec<f32>>, u32)> {
+    let (inter, ch, rate) = read_wav_interleaved(bytes)?;
+    let n = inter.len() / ch;
+    let out = (0..ch).map(|c| (0..n).map(|i| inter[i * ch + c]).collect()).collect();
+    Ok((out, rate))
+}
+
+/// A WAV file's interleaved samples, its channel count and its sample rate.
+fn read_wav_interleaved(bytes: &[u8]) -> Result<(Vec<f32>, usize, u32)> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         bail!("not a WAV file");
     }
@@ -455,18 +480,13 @@ pub fn read_wav(bytes: &[u8]) -> Result<Audio> {
                     _ => bail!("WAV format {tag} with {bits} bits is not supported"),
                 })
             };
-            let mut samples = Vec::with_capacity(body.len() / (bps * ch));
+            let mut samples = Vec::with_capacity(body.len() / bps);
             for f in body.chunks_exact(bps * ch) {
-                let mut acc = 0f32;
                 for c in f.chunks_exact(bps) {
-                    acc += sample(c)?;
+                    samples.push(sample(c)?);
                 }
-                samples.push(acc / ch as f32);
             }
-            return Ok(Audio {
-                samples,
-                sample_rate: rate,
-            });
+            return Ok((samples, ch, rate));
         }
         i += 8 + len + (len & 1);
     }

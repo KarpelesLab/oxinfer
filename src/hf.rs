@@ -548,6 +548,22 @@ pub fn http_get(url: &str) -> Result<Vec<u8>> {
     Ok(resp.body)
 }
 
+/// Fetches `url` into `dir/name` for a checkpoint that no hub lists (a model released as plain
+/// files), as a repository's file is fetched: resumable through a `.rsurlpart` file, with the
+/// progress hook and the terminal's progress line; `label` names it there. A file already under
+/// its final name is taken as whole. Offline or under [`cache_only`] a missing file is an error.
+pub fn fetch_url(label: &str, dir: &Path, name: &str, url: &str) -> Result<PathBuf> {
+    let path = dir.join(name);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+        return Ok(path);
+    }
+    if offline() {
+        bail!("{label}/{name}: not in the cache ({}) and the client is offline", dir.display());
+    }
+    fetch_file(label, dir, name, None, &Source::Url(url.to_string()), 1, 1)?;
+    Ok(path)
+}
+
 thread_local! {
     /// This thread serves from the cache alone ([`cache_only`]).
     static CACHE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

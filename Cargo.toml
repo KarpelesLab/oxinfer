@@ -132,8 +132,9 @@ media = [
     "dep:oxideav-av1",
     "dep:oxideav-mpeg4video",
 ]
-# Fetching models from HuggingFace through rsurl.
-hf = ["dep:rsurl"]
+# Fetching models from HuggingFace through rsurl (purecrypto, which rsurl builds on: the sha256
+# of the checkpoints fetched from a plain URL, Demucs).
+hf = ["dep:rsurl", "dep:purecrypto"]
 # `oxinfer --update`: self-update from the GitHub releases (archives unpacked with compcol and
 # fstool, both pure Rust).
 update = ["hf", "dep:compcol", "dep:fstool"]

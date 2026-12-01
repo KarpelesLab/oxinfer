@@ -3284,6 +3284,166 @@ pub unsafe extern "C" fn oxi_isolator_stream_free(s: *mut OxiIsolatorStream) {
     }
 }
 
+// ---- Music source separation (Demucs) -------------------------------------------------------
+
+/// A loaded Demucs model (one `HTDemucs` or a bag of them).
+pub struct OxiSeparator {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    dm: crate::demucs::Demucs,
+}
+
+unsafe fn separator<'a>(s: *const OxiSeparator) -> Result<&'a OxiSeparator> {
+    unsafe { s.as_ref() }.context("separator is NULL")
+}
+
+fn separate_options(options_json: *const c_char) -> Result<crate::demucs::SeparateOptions> {
+    Ok(match unsafe { opt_str_arg(options_json, "options_json") }?.map(str::trim) {
+        Some(s) if !s.is_empty() => serde_json::from_str(s).context("options_json")?,
+        _ => Default::default(),
+    })
+}
+
+/// Loads a Demucs model: `htdemucs`, `htdemucs_ft`, `htdemucs_6s` (downloaded into the cache), a
+/// `.th` checkpoint or a `.yaml` bag; `key=value` options (`device`, `threads`, `cache_dir`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_separator_load(
+    model: *const c_char,
+    options: *const c_char,
+    progress: OxiProgressFn,
+    user: *mut c_void,
+) -> *mut OxiSeparator {
+    guard(std::ptr::null_mut(), || {
+        let model = unsafe { str_arg(model, "model") }?;
+        let mut o = crate::demucs::DemucsOptions::default();
+        for item in unsafe { opt_str_arg(options, "options") }?.unwrap_or("").split(['\n', ';']) {
+            let item = item.trim();
+            if item.is_empty() || item.starts_with('#') {
+                continue;
+            }
+            let (k, v) = item.split_once('=').with_context(|| format!("option {item:?} is not key=value"))?;
+            o.set(k.trim(), v.trim())?;
+        }
+        let dm = with_progress(progress, user, || crate::demucs::Demucs::load(model, &o))?;
+        Ok(Box::into_raw(Box::new(OxiSeparator {
+            cancel: dm.cancel_handle(),
+            dm,
+        })))
+    })
+}
+
+/// Frees a separator (NULL is ignored). No call on it may be running.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_separator_free(s: *mut OxiSeparator) {
+    if !s.is_null() {
+        guard((), || {
+            drop(unsafe { Box::from_raw(s) });
+            Ok(())
+        })
+    }
+}
+
+/// Stops a running `oxi_separate_pcm` / `oxi_separate_file` (from another thread).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_separator_cancel(s: *const OxiSeparator) {
+    if let Some(s) = unsafe { s.as_ref() } {
+        s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Model information as JSON (free with `oxi_string_free`); `sources` are the stems, in order.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_separator_info_json(s: *const OxiSeparator) -> *mut c_char {
+    guard(std::ptr::null_mut(), || {
+        Ok(out_string(serde_json::to_string(unsafe { separator(s) }?.dm.info())?))
+    })
+}
+
+/// Separates `frames` frames of `channels` interleaved channels at `sample_rate` Hz. The stems
+/// go to `out` (free with `oxi_audio_free` and `*n_out`): for each stem in the model's order,
+/// `*out_frames` frames of `*out_channels` interleaved channels at `*out_rate` Hz, one stem after
+/// the other. `options_json` as `SeparateOptions` (NULL: defaults). Returns 0 or -1.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn oxi_separate_pcm(
+    s: *const OxiSeparator,
+    samples: *const f32,
+    frames: usize,
+    channels: c_int,
+    sample_rate: c_int,
+    options_json: *const c_char,
+    out: *mut *mut f32,
+    n_out: *mut usize,
+    out_frames: *mut usize,
+    out_channels: *mut c_int,
+    out_rate: *mut c_int,
+) -> c_int {
+    guard(-1, || {
+        let s = unsafe { separator(s) }?;
+        let ch = usize::try_from(channels)
+            .ok()
+            .filter(|&c| c > 0)
+            .context("channels must be positive")?;
+        let rate = u32::try_from(sample_rate)
+            .ok()
+            .filter(|&r| r > 0)
+            .context("sample_rate must be positive")?;
+        if samples.is_null() && frames > 0 {
+            bail!("samples is NULL");
+        }
+        let n = frames.checked_mul(ch).context("frames x channels overflows")?;
+        let x = if n == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(samples, n) }
+        };
+        let input: Vec<Vec<f32>> = (0..ch).map(|c| x.iter().skip(c).step_by(ch).copied().collect()).collect();
+        let stems = s.dm.separate(&input, rate, &separate_options(options_json)?)?;
+        let v: Vec<f32> = stems
+            .stems
+            .iter()
+            .flat_map(|stem| crate::demucs::interleave(stem, crate::demucs::ClipMode::None))
+            .collect();
+        unsafe {
+            if let Some(p) = out_frames.as_mut() {
+                *p = stems.mix.first().map_or(0, |c| c.len());
+            }
+            if let Some(p) = out_channels.as_mut() {
+                *p = stems.mix.len() as c_int;
+            }
+            if let Some(p) = out_rate.as_mut() {
+                *p = stems.sample_rate as c_int;
+            }
+            samples_out(v, out, n_out);
+        }
+        Ok(0)
+    })
+}
+
+/// Separates an audio file into `out_dir/STEM.wav` (float32, the model's rate and channels), one
+/// per stem. Returns 0 or -1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_separate_file(
+    s: *const OxiSeparator,
+    path: *const c_char,
+    options_json: *const c_char,
+    out_dir: *const c_char,
+) -> c_int {
+    guard(-1, || {
+        let s = unsafe { separator(s) }?;
+        let path = unsafe { str_arg(path, "path") }?;
+        let out_dir = std::path::Path::new(unsafe { str_arg(out_dir, "out_dir") }?);
+        let (channels, rate) = crate::demucs::load_audio(std::path::Path::new(path))?;
+        let stems = s.dm.separate(&channels, rate, &separate_options(options_json)?)?;
+        std::fs::create_dir_all(out_dir).with_context(|| format!("create {}", out_dir.display()))?;
+        for (name, stem) in stems.sources.iter().zip(&stems.stems) {
+            let p = out_dir.join(format!("{name}.wav"));
+            let wav = crate::demucs::wav_bytes(stem, stems.sample_rate, false, crate::demucs::ClipMode::None);
+            std::fs::write(&p, wav).with_context(|| format!("write {}", p.display()))?;
+        }
+        Ok(0)
+    })
+}
+
 // ---- Depth estimation (Depth Pro 2) ---------------------------------------------------------
 
 /// A loaded Depth Pro 2 model.

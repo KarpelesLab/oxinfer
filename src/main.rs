@@ -29,6 +29,7 @@ mod arktts_cli;
 mod bagel_cli;
 #[cfg(feature = "server")]
 mod cluster_cli;
+mod demucs_cli;
 mod depth_pro_cli;
 #[cfg(feature = "media")]
 mod fish_cli;
@@ -1625,6 +1626,10 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("isolate") {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
         return voice_isolator_cli::run(&rest);
+    }
+    if std::env::args().nth(1).as_deref() == Some("separate") {
+        let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
+        return demucs_cli::run(&rest);
     }
     if std::env::args().nth(1).as_deref() == Some("ocr") {
         let rest: Vec<String> = std::env::args().skip(2).filter(|a| !is_global_flag(a)).collect();
