@@ -4,6 +4,7 @@
 // SHA-256, so neither this page nor the server can show it again.
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { store, fmtAgo } from '../lib/native.js';
+import HfTokenSetting from './HfTokenSetting.vue';
 
 const list = ref(null);
 const error = ref('');
@@ -159,6 +160,8 @@ onUnmounted(() => {
         </div>
         <p v-if="list" class="hint">The key the server was started with (<span class="mono">--api-key</span>) is not in this list: it is not stored, not shared with a cluster, and is changed by restarting the server. Last use is noted to the minute.</p>
       </section>
+
+      <HfTokenSetting class="block-section" />
 
       <section v-if="revoked.length" class="block-section" aria-labelledby="ky-revoked-h">
         <h2 id="ky-revoked-h">Revoked <span class="count">{{ revoked.length }}</span></h2>

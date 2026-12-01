@@ -236,6 +236,17 @@ export class HttpApi {
   revokeKey(key) {
     return this.post('v1/keys/revoke', { key });
   }
+  /// The Hugging Face token's state (GET /v1/settings/hf-token): never the token.
+  hfToken() {
+    return this.get('v1/settings/hf-token');
+  }
+  /// Sets the token, for every member of the cluster: the state, with what the hub said of it.
+  async setHfToken(token) {
+    return (await this.raw('v1/settings/hf-token', { method: 'PUT', json: { token } })).json();
+  }
+  async clearHfToken() {
+    return (await this.raw('v1/settings/hf-token', { method: 'DELETE' })).json();
+  }
   /// The status page: requests in flight, models, resources, prompt caches.
   activity() {
     return this.get('api/web/activity');
