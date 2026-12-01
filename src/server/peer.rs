@@ -1327,13 +1327,23 @@ impl Peers {
                 at: 0,
             });
         }
+        // What the model takes, for a machine that lists it without its files (it says nothing
+        // of the memory then): what it takes where the files are.
+        let said = |m: &PeerModel| m.entry.get("need").and_then(Value::as_u64);
+        let known = remote
+            .iter()
+            .flatten()
+            .filter_map(said)
+            .chain(local.as_ref().map(|m| api.models.need_of(&m.spec)).filter(|n| *n > 0))
+            .max();
         for (i, m) in remote.iter().enumerate() {
             let Some(m) = m else { continue };
             let Some(s) = list[i].standing(api) else { continue };
             let n = m.others + list[i].inflight(&model);
             let class = class(m.loaded, n, m.parallel);
-            // (A peer that does not say: as before, taken to have the files and the room.)
-            let size = m.entry.get("need").and_then(Value::as_u64).unwrap_or(0);
+            // (A peer that does not say, and nobody else does: as before, taken to have the
+            // files and the room.)
+            let size = said(m).or(known).unwrap_or(0);
             cands.push(Cand {
                 draining: s.draining,
                 never: class == 1 && s.budget.is_some_and(|b| size > b),
