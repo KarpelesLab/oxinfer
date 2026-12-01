@@ -209,7 +209,10 @@ Each address is tried, every 30 s (a failed one sooner at first), and what works
 - the **throughput** of a bounded burst through the encrypted link, at first contact and
   every 10 minutes: at most 32 MB or 0.3 s when the round trip is under 2 ms, 4 MB under
   20 ms, 512 KB under 100 ms, 128 KB beyond. A slow link (a VPN, a WAN) is never loaded with
-  more;
+  more. The address's rate is the best burst of the last hour. It is what one thread encrypts
+  and the other end decrypts in that third of a second, not the wire's speed: two machines
+  joined by a 200 Gb/s link were seen at 391 Mb/s
+  ([what was found](#the-links-rate-and-a-splits-estimate));
 - the **MTU**: the smaller of the two ends' interface MTUs (Linux; not a probed path MTU: a
   smaller MTU on the way is not seen);
 - the **link speed**: the slower of the two ends' interface speeds, where the driver reports
@@ -429,7 +432,19 @@ itself. Nothing is configured for it.
   with A's links (`reverse: true`), it is the link in use while no address works, and its
   cost and round trip are what the resolver uses for A: A is given requests and halves of
   split models like any member. An address that starts working is preferred from then on,
-  and the reverse links go.
+  and the reverse links go, after a while (next point).
+- **No opening and closing by turns.** B goes on asking for links for 5 minutes after an
+  address of A answered again, and A keeps the links it was asked for until B has not asked
+  for 60 s. Before, B stopped asking at the first probe that succeeded and A closed its links
+  at once: a member whose port answered one probe in two said `cannot dial this node: keeping
+  reverse links open to it` and `reaches this node at one of its addresses again: no more
+  reverse links to it` by turns, every few seconds, for hours (seen on a cluster of three,
+  between one member and one that had stopped answering requests). While both exist, an
+  address that works carries the traffic and the links stay parked as its fallback.
+  `reverse_links_do_not_flap`: a member's port open for 0.4 s and closed for 1.2 s, three
+  times, with the tests' timing (the hold is 3 s there): it keeps its links at every look
+  (one every 50 ms), a streamed answer in flight over them ends well, and the links go once
+  the port stays open. Not checked with real probe intervals, nor on a real network.
 
 A member that connects to this one while there is no link to it is shown **unreachable**,
 with the reason, not down: its own connections show that it is alive. That is the state of a
@@ -455,7 +470,8 @@ for static peers below. Members ignore fields they do not know.
 | `version` | the oxinfer version |
 | `node` | `id`, `name` (the host name), `protocol`, `protocol_min`, `port` (the cluster port), `addrs`, `draining`, `push` (true: it tells the others of its changes and takes theirs), `moving` (something is in motion on it: [How often the members talk](#how-often-the-members-talk)), `seq` (its start and a count: which of its states this is), `upgrade` (`can`, `blocked`, `state`: `current`, `blocked`, `waiting`, `ready`, `draining`, `upgrading`, `no_release`; `newest`: the newest version a member runs, when newer than this one; `published`: the newer release this member's own check found; `reason`: `member` or `release`, which of the two it updates for; `note`) |
 | `device` | `backend` (`cuda`, `metal`, `vulkan`, `cpu`: the active backend, else the one a load would pick), `name`, `unified` (the GPU shares the machine's memory), `vram_total` / `vram_free` (a discrete GPU's own memory), `cpu`, `cores` |
-| `memory` | `total` and `available` (the machine's), `budget` (what loaded models may take), `models` (what they take), `free` (what a load can still take now), `tails` (the last layers held for other members' split models) |
+| `memory` | `total` and `available` (the machine's), `budget` (what loaded models may take), `models` (what they take), `free` (what a load can still take now), `tails` (the last layers held for other members' split models, from the moment their load begins), `held` (what it cannot unload now: models in use, a load under way, `tails`) and `limit` (the most its models may take with that: [Where a model goes](#where-a-model-goes)) |
+| `work[]` | the requests other servers sent here: `origin` (the name the sender gave it), `stage`, `tokens`, `idle_ms` (since its last sign of progress): what the sender's watch reads ([A member that takes a request and produces nothing](#a-member-that-takes-a-request-and-produces-nothing)) |
 | `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `forwarded` (those of its requests other servers sent it, by the sending server's name for itself: each takes its own off the count), `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers), `state` and `load` (where a load by hand stands, as `GET /api/web/models`), `audio_out` |
 | `speed` | what the member measured of itself, null until it has: `cpu_gbps` (the rates of its CPU kernels per format, GB/s), `formats` (their names), `basis` ([Where a model goes](#where-a-model-goes)) |
 | `links[]` | the link this member uses to each other member: `id`, `rtt_us`, `bytes_per_sec`, `reverse` |
@@ -464,10 +480,10 @@ for static peers below. Members ignore fields they do not know.
 | `partial[]` | the cache folders that are not a model yet (an interrupted download): `name`, `bytes` |
 | `cache` | `free`, `total`: the disk of the cache (null where the system does not say) |
 | `downloads[]` | the downloads that run or ended in the last ten minutes, as `GET /api/web/downloads/{id}` without `files` and `path` |
-| `tails[]` | last layers held for a front: `front`, `model`, `from`, `bytes`, `connections` |
+| `tails[]` | last layers held for a front: `front`, `model`, `from`, `bytes`, `connections`, `loading` |
 | `cluster.enabled`, `.listen`, `.id`, `.protocol`, `.dir`, `.seeds[]` | this member's part; `seeds`: addresses it was given whose member it has not met yet (`addr`, `ok`, `error`, and `id` for a member of the state file not met since the start) |
-| `cluster.members[]` | this member first (`self`), then the others: `id`, `name`, `state` (`up`, `down`, `unreachable`: it connects to this member, which has no link to it; `draining`, `upgrading`, `incompatible`), `error`, `version`, `protocol`, `seen_secs` (since its state was last heard), `poll_ms` (the interval it is polled at now), `addrs`, `device`, `memory`, `load`, `upgrade`, `models[]` (the loaded ones), `tails[]`, `forwarded`, `inflight`, `reverse` (`parked`: the reverse links it keeps open to this member; `kept`: those this member keeps open to it; `asked`: it said it cannot dial this member), and `links[]` |
-| `cluster.members[].links[]` | per address: `addr`, `ok`, `preferred`, `rtt_us`, `bytes_per_sec`, `mtu`, `link_mbps`, `iface` (this machine's interface), `cost_us`, `error` (why the last try failed), `ok_secs` (seconds since it last answered; null: not since this server started), `tried_secs` (since it was last tried), `fails` (tries that failed in a row); and, while the member keeps reverse links open to this one, one more with the same fields for that path: `reverse: true`, `addr: "reverse"`, `parked` |
+| `cluster.members[]` | this member first (`self`), then the others: `id`, `name`, `state` (`up`, `down`, `unreachable`: it connects to this member, which has no link to it; `draining`, `upgrading`, `incompatible`), `error`, `version`, `protocol`, `seen_secs` (since its state was last heard), `poll_ms` (the interval it is polled at now), `addrs`, `device`, `memory`, `load`, `upgrade`, `models[]` (the loaded ones), `tails[]`, `forwarded`, `inflight`, `suspect` (`why`, `secs_left`, `strikes` while requests avoid it for having made no progress; null otherwise), `reverse` (`parked`: the reverse links it keeps open to this member; `kept`: those this member keeps open to it; `asked`: it said it cannot dial this member), and `links[]` |
+| `cluster.members[].links[]` | per address: `addr`, `ok`, `preferred`, `rtt_us`, `bytes_per_sec` (the best burst of the last hour), `bytes_per_sec_last`, `bursts` (how many that is the best of), `burst_secs` (how old the best one is), `mtu`, `link_mbps`, `iface` (this machine's interface), `cost_us`, `error` (why the last try failed), `ok_secs` (seconds since it last answered; null: not since this server started), `tried_secs` (since it was last tried), `fails` (tries that failed in a row); and, while the member keeps reverse links open to this one, one more with the same fields for that path: `reverse: true`, `addr: "reverse"`, `parked` |
 | `cluster.traffic` | since the start: `polls` (of the other members and peers), `pushes` (those made at once to tell of a change here), `on_demand` (those made at once before a decision), `gossip_in` (the members' polls answered), `poll_threads` and `work_threads` (threads started for the polls, and for probes, connections and reverse links), `work_jobs` (what ran on the latter) |
 | `cluster.totals` | `members` (`total`, `up`, `down`, `unreachable`, `draining`, `incompatible`), `memory` (`total`, `used`, `available`, `for_models`: the sum of the members' `memory.free`; `unified_members`, `discrete_gpu_members`), `vram` (`total`, `free`; null without discrete GPUs), `compute[]` (`backend`, `name`, `count`), `requests`, `tokens_per_sec`, `peak_tokens_per_sec`, `models[]` (`id`, `members`, `split`) |
 
@@ -503,8 +519,11 @@ Any member can be asked. A request that names a model goes, in this order of pre
 Among the members of one step that the placement does not tell apart: one with the memory
 free now, one with the files, the **newest oxinfer**, a **GPU** before a CPU, **fewer
 requests** in flight, the **nearest** (by the link's round trip), then the member that was
-asked. A member the model can never fit in (it exceeds its memory budget) is left out while
-another can take it, and so is a member that is draining. A model nobody lists
+asked. A member the model can never fit in (it exceeds its memory budget, or the member holds
+memory it cannot unload now that leaves no room for it) is left out while another can take
+it, and so is a member that is draining. A member that made no progress with a request
+lately comes after every other, whatever it has loaded
+([below](#a-member-that-takes-a-request-and-produces-nothing)). A model nobody lists
 (`auto_models`: a repo id, a preset) goes by the same rules to a member that takes models on
 request: this is how a model that is only in one member's cache is used from any member. A
 chat model that fits no member whole goes to the member the placement makes the front of a
@@ -594,6 +613,30 @@ models can be unloaded for it (the cost of reading them back is added); larger t
 budget, never. On top of the weights nothing is counted for the context and the working
 memory: the budget is the server's (`--memory-gb`), as before.
 
+**What a member cannot unload counts, everywhere.** The models a request is using, a load
+under way, and the last layers it holds for another member's split model (they are that
+member's model: let go only 20 s after the front closed its last connection) are
+`memory.held`. Idle models are unloaded for a load as before; but a model, or a split's last
+layers, is **not loaded beside held memory beyond `memory.limit`**: the budget when
+`--memory-gb` was given, else the machine's memory less its reserve (20% of it, at most 2 GB).
+The load is refused with a 507 `insufficient_memory` that names what holds the memory. This
+is one rule for a request that loads a model, a load by hand, a model listed on request
+(refused before anything is fetched) and a split's last layers asked by a front; and what the
+others route on: a member that would refuse is left out for a request while another member
+can take it, is no place for the placement (`its memory is held by what it cannot unload
+now`), and gets a split's half no larger than what it has left. A request that is refused so
+by one member goes on to the next of its plan. (A model that is alone larger than the limit,
+with nothing held, loads as before.)
+
+Before, the last layers a member held were in its `memory.free` and in nothing else: its
+own loads did not count them. A member of 121 GB that held 90 GB of them was sent a request
+for a 55.6 GB model and loaded it beside them, 146 GB in all (why the request was sent there
+was not looked into: its log does not say what the other members had free). Checked by `a_split_tail_counts_against_the_budget` (a member
+that may hold 0.9 GB and holds a split's last layers refuses a model said to take 0.899 GB,
+by request and by hand, with the reason, and keeps the layers; with a third member that
+lists the model, the request is answered there; once the front unloads, the same load is
+taken). Not checked on machines where the memory is real.
+
 **`oxinfer cluster place MODEL`** prints the ranking a running server computes, for a model
 of the cluster's list (by id or source) or any repo id or path; `--request` ranks for a
 request instead of a load by hand, `--json` gives the figures. Run by hand between two
@@ -671,6 +714,31 @@ Everything here ran on one machine. On the real cluster, with `oxinfer cluster p
   load on each member: they decide when a download to a faster member wins.
 - The compute-bound classes (image, video, audio): the 25x / 12x / 2x were not measured at
   all.
+
+#### The link's rate and a split's estimate
+
+On two machines joined by a 200 Gb/s link, a split's log line said `181 GB over a 391 Mb/s
+link (0.3 ms), est. 0.6 tok/s`, where about 6 tokens/s were measured. Read from the code (the
+machines were not asked again):
+
+- **The 391 Mb/s** is `bytes_per_sec` of the link in use: what the burst described under
+  [The members and the map](#the-members-and-the-map) got through the encrypted link, at most
+  32 MB in 0.3 s, by one thread on each side. The interface's own speed (`link_mbps`, 200000
+  there) is only used for a link no burst measured. Each burst replaced the one before, so
+  one made while both machines decoded on every core stood for ten minutes. Now the rate is
+  the best burst of the last hour, and the view says how old it is (`burst_secs`) and what the
+  last one got (`bytes_per_sec_last`). Whether 391 Mb/s was such a moment, or is what the
+  link's encryption does on that CPU, is **not established**; if the latter, it is also what
+  a split's rows get, which cross the same link.
+- **The 0.6 tokens/s is not the link's doing.** At 391 Mb/s the megabyte a token is taken to
+  send costs 21 ms, which alone would allow 46 tokens/s. The model was listed by the path of
+  its GGUF file, and the catalog was only asked by repository id: not found there, the model
+  was taken to read 93% of its 181 GB at each token, as a dense model does, where the catalog
+  has 13.9 GB for GLM-5.3-Flash `Q4_K` (a mixture of experts). Now a path is looked up by its
+  file's name (`GLM-5.3-Flash-Q4_K-00001-of-00002.gguf` is `ggml-org/GLM-5.3-Flash-GGUF:Q4_K`)
+  or its folder's (`org--name`): the same estimate as for the repository id. A file renamed
+  to something else is still taken as dense. What the line says now on those machines was not
+  looked at.
 
 ### A model too large for one member
 
@@ -1115,8 +1183,16 @@ each of its addresses.
 - A member that connects to this one, with no link to it, is shown `unreachable` while it
   connected in the last 30 s (20 s before: it now polls every 15 s when idle), then `down`.
 
-- A member that dies while it runs a forwarded request: the client gets a 502
-  (`peer_unavailable`), or an error event on a stream, as with static peers.
+- A member that dies while it runs a forwarded request: the request runs on the next machine
+  of its plan when nothing of the answer went out; else the client gets a 502
+  (`peer_unavailable`), or an error event on a stream, as with static peers. A member that
+  takes a request and makes no progress with it:
+  [below](#a-member-that-takes-a-request-and-produces-nothing).
+- A request in flight is not ended because a poll of its member could not connect. Before, it
+  was, at the first such poll: a member whose link changed between an address and reverse
+  links, or failed for a moment, lost its requests though their own connections were alive.
+  A member whose process is gone ends its requests' connections itself, and a machine that
+  vanished is found by the 30 s above.
 - The other half of a split model dies: requests in flight end with a 502
   (`split_unavailable`; before, the connection just closed), the front unloads the model, and
   the next request sets a split up again with whoever can take it then. A member that only
@@ -1152,6 +1228,167 @@ links parked on it. In each state, for two and a half minutes or more, no member
 descriptors grew: 64 at most, and 26 again once the members reached one another. What grew
 was the two cases above, and the HTTP workers held by clients that keep their connections
 ([server.md](server.md#connections-and-open-files)).
+
+### A member that takes a request and produces nothing
+
+**Is a request run on another machine when a machine fails to respond?** Yes, while nothing
+of its answer was sent to the client; once part of it was, the answer ends with an error
+instead of being started again (it would repeat what the client already has). In detail, for
+a request that member A sends on to member B ("before": up to 0.0.28 and the commits after
+it; the places are those of `src/server/peer.rs` and `src/server/mod.rs` before this change):
+
+| what B does | before | now |
+|---|---|---|
+| **cannot be connected to** | the next machine of the plan is tried (`forward` returned "not reached", `Api::run` went on): 2 s per address of B. No machine left: 502 `peer_unavailable` | the same |
+| **takes the connection and the request, sends no response head** (a request that is not streamed sends none before its answer is whole) | A read without a time limit (`exchange(…, None, …)`): the client waited **for ever** while B answered its polls. When B also stopped answering polls, 30 s later (`STALLED`) the connection was ended: 502 `peer_unavailable`, and **no other machine was tried** ("the request may have started there") | B says in its state what it does with each request it was sent (`work`). Never listed there for 30 s (`stall_accept`): given up. Listed and without progress for the stage's limit (below): given up. Given up means cancelled on B, and run on the **next machine** of the plan |
+| **starts a stream, and no token ever comes** | **for ever**: the head and the first lines had arrived, and nothing timed the rest | given up after `stall_first` (180 s without a prompt token read or a first token; a model that loads may say nothing for `stall_load`, 1800 s): cancelled on B, and the **same stream goes on from the next machine**, with one opening |
+| **stops in the middle of a stream** | **for ever** | after `stall_token` (120 s without a token): cancelled on B, and the stream ends with an **error event** in the API's shape (`peer_stalled`, 504; OpenAI: an `error` object then `[DONE]`; Anthropic: `event: error`). Not started again |
+| **stops answering polls** while it runs the request | the connection was ended 30 s after the first poll that failed, and at once when a poll could not connect: 502, or an error event in a stream. No other machine | 30 s as before (not at the first poll that cannot connect: below); then the **next machine** when nothing of the answer went out, the error event otherwise |
+| **its connection ends** (the process died) | 502, or an error event. No other machine | the next machine when nothing of the answer went out; else the error event |
+
+Where "before" is, in the tree of commit `b86ab9e`: the request is sent and its head read
+with no time limit at `src/server/peer.rs:2239` (`exchange(…, None, …)`, which sets the
+socket's read timeout to none at `:1142`); a member not reached gives "try the next" at
+`:2250`, which `Api::run` does at `src/server/mod.rs:1564` (the 502 when none is left:
+`:1577`); a connection that fails once the request was sent is the 502 of `peer.rs:2256`
+("not one to run again elsewhere"), `:2286` for an answer that ends early, and the error
+event of a stream at `:2325`; a member silent for `STALLED` (`:58`, 30 s) has its requests'
+connections ended at `:1272`. A request that runs here waits for its model and its session
+without a limit (`src/server/registry.rs:831`, `:441`) and generates without one
+(`src/server/openai.rs:786`). A split's link times out after `OXINFER_SPLIT_TIMEOUT`, 1800 s
+(`src/server/cluster/auto.rs:56`), and its other half is taken for gone after 20 s of failed
+polls (`auto.rs:709`, `src/server/cluster/mod.rs:974`).
+
+"The next machine" is the next of the request's order ([Where a request runs](#where-a-request-runs)):
+another member that has the model loaded or would load it, or the member that was asked
+itself. When none is left, or `failover` machines were already given up, the client gets the
+last error: a 504 `peer_stalled` for a machine that made no progress, a 502
+`peer_unavailable` for one that went away.
+
+And when it is not another member that is stuck:
+
+| | before | now |
+|---|---|---|
+| **the member that was asked is itself stuck** (the model is its own: no forwarding) | **for ever**: nothing looked at a request that runs here | marked as stuck after the same limits: one warning in the log with its stage, what it waits on and what its thread last said it does; `stalled` and `waiting_on` in the status (`GET /api/web/activity`, `GET /v1/debug/threads`). When another machine of the plan can run the model and nothing was sent, the request is **handed over** to it (the thread that is stuck is left behind: nothing can end it from outside). With no such machine, or after part of the answer, it is **left to run**: a client that asks a stuck server directly still waits, for as long as its own limit says |
+| **half of a split stops answering** | the worker's process gone: requests in flight end with 502 `split_unavailable`, the front unloads, the next request sets a split up again. A worker that stops answering polls: the same after 20 s. A worker that answers its polls and not the front's rows: the link's own time limit, **30 minutes** (`OXINFER_SPLIT_TIMEOUT`) | the first two as before. The third: the request on the front is marked as stuck after `stall_first` / `stall_token`, and the split is then ended as for a worker that is gone (502 `split_unavailable`, unload, set up again at the next request). Not handed over: a model that is split fits no other member |
+
+**What counts as progress.** A chat or completion request counts its own signs of it: a stage
+begun (waiting for its model, downloading, loading, reading the prompt, generating), prompt
+tokens read, each token (shown or not: a thinking token, a tool call's), the bytes of a
+download. A request that waits for its
+model counts the progress of the requests of that model that run. Bytes that keep a stream's
+connection alive (`: waiting: m is busy`, `event: ping`) are not progress by themselves: what
+A goes by is what B says of the request in its state, which A reads at each poll (every 2 s
+while a request is in flight): `work[]` with `origin` (the name A gave the request), `stage`,
+`tokens` and `idle_ms`, the time since the request's last sign of progress as B counts it.
+The part of an answer that arrived is progress too. The other kinds of request (images,
+whose steps can take minutes on a CPU; embeddings, transcription, speech, OCR, depth,
+isolation, which report nothing while they compute) are not timed: they are only given up
+when B never lists them, or stops answering.
+
+| option (`key=value`, flag) | default | |
+|---|---|---|
+| `stall_accept`, `--stall-accept S` | 30 | seconds a request sent on may stay unlisted on the machine it was sent to |
+| `stall_first`, `--stall-first S` | 180 | seconds without progress before the first token (the model loaded) |
+| `stall_token`, `--stall-token S` | 120 | seconds between two tokens |
+| `stall_load`, `--stall-load S` | 1800 | seconds a download or a load may report nothing new (a load reports nothing while it reads the weights) |
+| `failover`, `--failover N` | 2 | how many more machines a request is tried on after one made no progress; `0`: none, the request ends with the error |
+| `suspect`, `--suspect S` | 60 | seconds a machine that made no progress is avoided |
+
+`0` or `off` turns a limit off. None of them limits a request's whole time: a generation that
+goes on producing tokens is never cut, and a client's own time limit stays the client's.
+
+**The opening of a stream is held back.** So that a stream can go on from another machine,
+the member that passes it on (or runs it, when another machine could take it) sends comment
+lines, pings and progress events as they come, and keeps the opening that carries no text (a
+chat completion's first chunk with the role alone, Anthropic's `message_start`) until the
+first event that is part of the answer. A client sees the role chunk just before the first
+token instead of at once. A stream that could go nowhere else (one machine has the model) is
+passed on as before.
+
+**A machine that made no progress is suspect.** Requests avoid it while another machine can
+take them, for `suspect` seconds, twice as long each time in a row (up to 16 times); it stays
+last in a request's order, so it is still what a request falls back on. It is trusted again
+as soon as its state shows that it generates tokens again, or a request sent to it is
+answered. `cluster.members[].suspect` of `GET /v1/cluster` is `{why, secs_left, strikes}`
+(null otherwise); for the member itself, `{models: {ID: {…}}}`: the models whose requests
+made no progress on it and were handed over, which it avoids for itself in the same way. One
+line of the log per machine given up, and one per attempt after the first.
+
+**`GET /v1/debug/threads`** (an admin's: the server's key, an admin key, or the machine
+itself) lists the requests in flight (stage, `idle` seconds since the last progress,
+`waiting_on`, `stalled`) and what the server's threads last said they do (`thread`, `doing`,
+`secs`: a request's method and path, a member being polled or waited for, a request's
+stream). It reads nothing but the request list and the threads' own notes, and is answered
+before anything that reads the models' or the members' state: it answers while those are
+stuck. No prompt, key or secret is in it.
+
+**Locks.** After the `GET /health` fault ([Failures](#failures): a lock taken twice by one
+thread, which `std::sync::Mutex` never gives back), every place where the server's state is
+locked in `src/server/peer.rs`, `src/server/cluster/`, `src/server/registry.rs` and
+`src/server/mod.rs` was read for a call that locks again (a script listed the calls made
+while a lock is held; they were then read by hand). No other lock taken twice by one thread
+was found. Found and changed:
+
+- the lock of a split's last layers is held for the whole of their load (seconds when the
+  file is mapped, minutes when it is read cold), and was waited for, under the lock of the
+  cluster's automatic state, by what writes a member's own state (`tails[]`): for as long as
+  a member loaded last layers it answered no poll (its state is the answer), planned no
+  request (a plan reads it, under the lock that orders plans) and could not say what memory
+  it had free. A load longer than 30 s would have had the other members end the requests
+  they had sent it. The layers' lock is now never waited for by what only reads;
+- the same automatic state was locked while the models' list was read (two locks held where
+  one is enough);
+- a request sent on a connection kept from an earlier one is sent again, on a new connection,
+  when the first fails before the response's head (the member may have closed a connection
+  it kept). That was also done when the connection had been ended on purpose, because the
+  member had stopped answering its polls: a member that still took connections was sent the
+  request a second time. (Read from the code; with the watch above, which ends the connection
+  of a member that does answer, the tests ran into it at once.) It is now sent again only
+  when it was not ended on purpose.
+
+In the tests, the server's state is locked through one function that panics, saying where it
+was called from, when a lock is not had after a minute: a lock taken twice, or two threads
+each waiting for the other's, ends a test with the place instead of hanging it
+(`a_lock_taken_twice_is_found`). Not in a release build, where a lock is a plain lock.
+
+**What is not done.** A thread that is stuck is not ended: it keeps what it holds (a session
+of its model; the model itself for a model that runs one request at a time), and the member
+goes on listing the model as loaded. A request that is stuck with part of its answer sent, or
+on a server alone, is not ended either. A member of a release before this says nothing of its
+requests (`work`): requests sent to it are watched only by its polls, as before. A model so
+slow that a token takes longer than `stall_token` (or its first one longer than
+`stall_first` after the prompt's last report) is taken as stuck: raise the limits for it.
+
+**On the cluster this was written after** (0.0.28: a member held the last 90 GB of a split
+model, loaded a 55.6 GB model beside them on 121 GB, and from then on answered no request
+with a key while its process slept): where its threads were waiting was **not established**
+(no debugger could be attached, and the member was restarted). What is known to have that
+shape is the `GET /health` fault of 0.0.28 ([Failures](#failures)), which its log neither
+shows nor rules out. With this change: the 55.6 GB model would not have been loaded there
+(the memory rule under [Where a model goes](#where-a-model-goes): the request goes to a member
+with room, or is refused with a 507); a request sent on to that member and left at no token
+would have been cancelled there after 180 s (30 s if the member never listed it, 30 s after
+its polls stopped being answered) and run on another member that lists the model; a client
+that asked the member directly would still have waited, with one warning in the member's log
+saying at which stage and in which thread, and `GET /v1/debug/threads` to ask it where.
+
+Checked by `src/server/cluster/stall_tests.rs` (three members of one process, a tiny chat
+model, limits of 2 to 3 s, a hook of the tests that stops a generation at a chosen point):
+a member that stops before the first token is passed over for a request that is not
+streamed, an OpenAI stream and an Anthropic stream (one opening each, no error), is shown
+suspect with the reason, is not sent the next request, and is trusted again once it answers a
+request of its own; a member that never lists the request is passed over while it stays up;
+a member that stops after two tokens ends both kinds of stream with their error event, and
+the third member loads nothing; tokens 500 ms apart for longer than every limit, and a load
+of 5 s, are not cut; a request stuck on the member that was asked is marked and listed by
+`GET /v1/debug/threads` (without its prompt), goes on when the engine does, and with a second
+member that lists the model is handed over, whole and streamed. The tests of that file run
+one at a time: with limits of 1.5 s and all seven at once, two of them failed in two runs out
+of two, a tiny model's first token having taken longer than the limit beside the others (why
+it did was not looked into). Not checked: real machines, a real engine that stops (the hook
+stands for it), static peers (`--peer`: the same code, no test), images, a split whose worker
+answers polls and no rows, more than one machine given up for one request, and Windows.
 
 ### What was checked
 

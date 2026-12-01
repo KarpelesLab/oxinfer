@@ -280,6 +280,17 @@ idle models are unloaded first; so are those that took GPU memory when a chat mo
 would not fit in the GPU's free memory, and any idle model while the system has less memory
 available than its reserve (20% of RAM, at most 2 GB; other programs' demand counts). Models
 unused for `--idle-unload` minutes (default 30, `0` never; `idle_unload_min`) are unloaded too.
+A model that a request is using is never unloaded for another, and a model is not loaded
+beside models in use beyond a limit: `--memory-gb` when it was given, else the machine's memory
+less its reserve. The load is then refused with a 507 (`insufficient_memory`) that names the
+models in use; in a [cluster](cluster.md#where-a-model-goes) the request goes to another
+machine. (Until 0.0.28 it was loaded all the same, whatever the machine had left. A model
+that is alone larger than the limit still loads, as before.)
+A request that makes no progress for long (no prompt token read, no token, no step: 180 s
+before the first token, 120 s between two, by default) is marked `stalled` in the status and
+logged once with what it waits on; it is not ended, and `GET /v1/debug/threads` (an admin's)
+lists what each request and each thread of the server is doing
+([cluster.md](cluster.md#a-member-that-takes-a-request-and-produces-nothing)).
 A chat request that extends the previous conversation of a model
 (the same messages, the reply as it was returned and new messages, as chat clients send them)
 reuses its cache: only the new tokens are fed (`usage.prompt_tokens_details.cached_tokens`); this
@@ -1249,6 +1260,8 @@ made with `oxinfer keys` are stored; a server that uses the library's or the C A
 reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `--max-body-mb N` (default 16),
 `--preload`, `--download`, `--memory-gb F`, `--idle-unload MIN`, `--no-auto-models`,
 `--cache-dir DIR`, `--threads N`,
+`--stall-accept S`, `--stall-first S`, `--stall-token S`, `--stall-load S`, `--failover N`, `--suspect S`
+([a request that makes no progress](cluster.md#a-member-that-takes-a-request-and-produces-nothing): defaults 30, 180, 120, 1800, 2, 60; `0` turns a limit off),
 `--prompt-cache DIR|auto` and `--prompt-cache-gb F` (the chat models' prompt cache),
 `--learn-dir DIR|none` (the [profiles](#profiles-episodes-and-outcomes)' logs and adapters),
 `--opencode-context N|none` (the cap on the context written to [opencode](#opencode)'s entries),
