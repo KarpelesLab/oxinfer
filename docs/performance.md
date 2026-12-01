@@ -5179,6 +5179,169 @@ was measured and kept or not, and where the remaining time goes:
 against llama.cpp `6d8a888`): Llama-3.2-1B Q4_K_M 15636-15839 / 16853-17211 at 512 / 2048
 prompt tokens against 19404 / 21708, Qwen3.8-27B UD-Q3_K_XL 810-825 / 836-838 against 974 / 983.
 
+#### DGX Spark, CUDA: multi-token steps (December 2026)
+
+A round on text generation on one DGX Spark (GB10, 121 GiB shared with the CPU, driver
+580.173.02, kernel 6.17), December 2. "Before" is `1ae6120`, "after" this round on top of it,
+both `--release` and built on the machine; llama.cpp is master `94f3af3` built there with CUDA.
+The machine was a member of a running cluster whose server held no model in memory, and its
+GPU showed 0% before the runs; one job ran at a time, the load average 0.7 to 2.7. Commands (`M` a GGUF file or a model folder):
+
+```sh
+llama-bench -m M -ngl 99 -p 64,512,2048 -n 128 -r 3
+parity_bench M device=cuda lookup=0 draft=none mtp=0 pp=64,512,2048 tg=128      # median of 3
+rows_bench M 24 1,2,3,4,8          # batched decode steps (the server's concurrent requests)
+ROWS_CHECK=1 rows_bench M 24 2,4,8 # every batched row against its one-token step
+oxinfer --model M --prompt P --max-tokens 400 [--no-draft --no-lookup | --draft auto] [--temp 0.7 --seed 7]
+OXINFER_CUDA_DECODE_TRACE=2 parity_bench M device=cuda lookup=0 draft=none mtp=0 pp=8 tg=6 reps=1
+```
+
+`P` is "Write a detailed explanation of how a four-stroke internal combustion engine works,
+covering each stroke." (prose) or "Write a Python class implementing an LRU cache with get and
+put in O(1), with type hints, docstrings and unit tests." (code).
+
+**Where the time went.** Plain decoding of one stream, tok/s, and prompts at 64 / 512 / 2048
+tokens (this round changed neither):
+
+| | pp64 | pp512 | pp2048 | tg128 |
+|---|---:|---:|---:|---:|
+| Llama-3.2-1B Q4_K_M, llama.cpp | 8180 | 21608 | 22928 | 248.1 |
+| before / after | 6571 / 6392 | 16057 / 15932 | 17312 / 17257 | 211.1 / 210.6 |
+| Qwen3-8B Q4_K_M, llama.cpp | 1796 | 3630 | 3635 | 44.2 |
+| before / after | 1512 / 1492 | 3111 / 3122 | 3140 / 3112 | 39.9 / 39.8 |
+| Qwen3.8-27B UD-Q4_K_M (16.6 GB), llama.cpp | 526 | 860 | 1018 | 13.66 |
+| before / after | 471 / 465 | 823 / 814 | 831 / 829 | 11.3 / 11.3 |
+
+A token of the 27B is 86 to 87 ms of kernels (the per-op trace): 82 to 84 the 396 matvecs,
+15.5 GB of weights at 185 to 189 GB/s, the norms 1.2, the Gated DeltaNet rule and convolution
+1.5, attention 0.5; then 2.1 to 2.6 ms for the recurrent states' copy to the host (149 MB) and
+0.13 ms of host between two steps. The GPU does not wait for the host: a step is the read of
+the weights. What a step of several tokens cost was the surprise. The file's matrices are
+IQ4_XS (5.7 GB), Q5_K (5.2), Q4_K (3.1), Q6_K (1.8) and IQ4_NL (0.4), and only Q4_K, Q6_K and
+Q8_0 have a matvec that reads a weight once for several tokens (`mvqt_K`): the others were
+read once per token. So a speculative verification of 8 tokens took 451 to 455 ms, 5.2 plain
+steps (4 tokens: 248 ms), the cost-aware policies rightly drafted next to nothing (`--draft
+auto`: 10.7 to 10.9 tok/s against 11.2 plainly), and N concurrent requests shared little more
+than one request's rate: 148 ms for a step of 2 rows, 496 ms for 8.
+
+**What changed.**
+
+- *Multi-token steps on the prompt GEMMs* (`CudaBackend::build_plan_fast`, what
+  `Backend::decode_plan_multi_fast` gives on a unified-memory device): a multi-token plan
+  (speculative verification, batched rows; the recurrent ops token by token with their inputs
+  kept for a rewind, as before) whose matmuls over the formats without `mvqt_K` run as the
+  prefill plans' tensor-core GEMMs, each weight read once for the step. The GEMM is taken from
+  2 tokens on there (8 on a discrete card, as before: `OXINFER_CUDA_GEMM_MIN`), which also
+  serves prompt chunks of 2 to 7 tokens (the 27B: 4 tokens 252 -> 114 ms, 2 tokens 152 -> 114).
+  `OXINFER_CUDA_MULTI_FAST=0` gives the exact plans back (`1`: the fast ones on a discrete
+  card, where they were not measured), `OXINFER_CUDA_MULTI_GEMM=all` takes the GEMM for every
+  GGUF format, and `gpu_exact=1` / `--exact-verify` keep the one-token kernels as before.
+- *Batched rows take them by default* from 2 rows on such a device
+  (`Backend::fast_rows_from`, `batch::fast_for`); the server's `batch_fast=0` keeps the exact
+  rows. A row then differs from its one-token step by the GEMMs' rounding (below), so a reply
+  may depend on the requests decoded with it, as with `batch_fast=1` elsewhere.
+- *The speculative defaults stay on* on such a device (`Backend::prefers_plain_decode`, which
+  an RTX 5080's measurements had set for every CUDA device; `OXINFER_CUDA_PLAIN_DECODE=1`
+  for plain decoding): MTP for Qwen3.5-4B / 9B, and a DSpark draft that is beside the model or
+  in the download cache (nothing is fetched; `--draft auto` fetches). The policies price a
+  verification from a table measured here (`spec_cost::VerifyBackend::CudaFast`).
+- *A verification pass keeps its snapshot buffers* (`QwenSession::gpu_snap`): the recurrent
+  states from before a pass (149 MB on the 27B) were allocated again by every pass that
+  followed a plain step. A verification of 2 or 3 drafts after plain steps: 131 to 134 ms ->
+  95 to 101, the step after it 92 -> 88. The states come back in parallel at a rewind (a
+  rejected draft: 17 to 18 ms -> 12 to 17).
+- *DSpark's policy does not count a length's first verification as it was* (it may build the
+  plan: 205 to 248 ms where the later ones take 100 to 110) but as the prior prices it, so one
+  such round no longer ends the drafting of a reply.
+
+**Results.** Batched decode steps of the 27B, ms a step (tok/s of all rows together):
+
+| rows | 1 | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| before | 88.6 (11.3) | 148.4 (13.5) | 206.7 (14.5) | 263.9 (15.2) | 495.8 (16.1) |
+| after | 88.4 (11.3) | 101.3 (19.7) | 109.7 (27.3) | 117.8 (33.9) | 151.7 (52.7) |
+
+Llama-3.2-1B and Qwen3-8B Q4_K_M hold Q4_K and Q6_K matrices only and keep the exact plans:
+4.85 / 5.41 / 5.78 / 6.89 ms at 1 / 2 / 4 / 8 rows before and 4.90 / 5.37 / 5.87 / 7.04 after,
+and 25.3 / 26.1 / 27.8 / 33.0 against 25.4 / 26.2 / 27.7 / 33.2.
+
+A verification of k drafts of the 27B with its DSpark draft (`RadixArk/Qwen3.8-27B-DSpark`,
+`--draft auto --spec-draft-fixed --draft-tokens k`, 120 tokens of the prose prompt, per target
+forward with what it commits and rewinds): 144, 196, 248, 298 and 451 to 455 ms at k = 1, 2, 3,
+4 and 7 before (10.0, 9.9, 9.3, 8.0 and 6.0 tok/s); 100, 101, 103, 105, 107, 109 and 111 ms at
+k = 1 to 7 after (13.4, 16.7, 18.2, 18.6, 18.3, 18.3 and 18.4 tok/s).
+
+Replies of 400 tokens, decode tok/s, prose / code, before -> after:
+
+| | plain (`--no-draft --no-lookup`) | no option | `--draft auto` | `--draft auto --temp 0.7` |
+|---|---|---|---|---|
+| Qwen3.8-27B UD-Q4_K_M (its draft in the cache) | 11.2 / 11.2 -> 11.3 / 11.3 | 11.1 / 11.2 -> 16.9 / 31.2 | 10.9 / 10.8 -> 19.4 / 30.7 | 10.7 / 10.7 -> 19.5 / 19.7 |
+| Qwen3.5-9B `--quant q4` (MTP) | 42.8 / 43.1 -> 43.1 / 43.1 | 43.9 / 44.0 -> 56.0 / 62.3 | | (no option, `--temp 0.7`) 41.8 / 41.0 -> 49.7 / 50.6 |
+| Qwen3-8B Q4_K_M (`deepseek-ai/dspark_qwen3_8b_block7`) | 39.0 / 39.2 -> 39.3 / 39.1 | not run | 60.8 / 92.0 -> 62.1 / 96.6 | 55.1 / 82.6 -> 63.2 / 75.9 |
+
+(One run each. Qwen3-8B's verification runs the exact kernels before and after: its rows
+differ by what two runs differ by, and show what the default now gives when the draft is in the
+cache. Sampled replies of the 27B without a draft: 11.2 before and after.)
+
+**Agreement.** Plain greedy replies (400 tokens, the two prompts) are byte for byte the
+"before" build's on the three models. `ROWS_CHECK=1 rows_bench` over 26 steps: Llama-3.2-1B's
+batched rows are their one-token steps' logits bit for bit at 2, 4 and 8 rows (the exact
+plans); the 27B's differ by a mean KL of 1.2e-4, 1.8e-4 and 2.0e-4, with the same token on 52
+of 52, 103 of 104 and 207 of 208 rows (the largest difference of one logit 0.9 to 2.5).
+`OXINFER_CHECK_SPEC=1` (every verified position against its one-token forward, 4 drafts a
+round, 60 tokens of the code prompt): the largest logit difference of a position 0.40 at
+worst. Greedy replies with the draft against plain greedy: the 27B's code reply identical, its
+prose reply parts at byte 1617 of 1705; Qwen3-8B's two identical.
+`cuda::tests::ggml_plans_match_single_token_steps` runs the fast plans (f16 and int8 GEMMs) in
+steps of 1 to 8 tokens, as batched rows of eight sequences, and through a rewind inside a
+step, against one-token steps (within 5% of the largest value, the int8 prefill plan's bound).
+The library's tests on the machine (`cargo test --profile ci --lib`, the CUDA and Vulkan ones
+on the GB10): 833 of 834 pass in one run of all of them, the other a cluster timing test
+(`stall::a_member_that_makes_no_progress_is_passed_over`) that passes when its module runs
+alone (three runs).
+
+**Measured and not kept.**
+
+- *The GEMM for every format.* The `mvqt_K` formats are faster on their matvec at these sizes:
+  Llama-3.2-1B Q4_K_M at 2 / 4 / 8 rows 8.0 / 8.3 / 8.8 ms on the GEMMs against 5.3 / 5.7 / 6.9,
+  the 27B 106.8 / 123.6 / 155.1 against 103.4 / 118.5 / 152.2 with its Q4_K and Q6_K matrices on
+  the matvec.
+- *The GEMM for oxinfer's own Q4* (`--quant q4`: the prefill plans' `K_OQ4`): Qwen3.5-9B's MTP
+  verification took 56 ms a forward where the exact multi-token matvec takes 36 to 38
+  (39.0 / 46.3 tok/s against 54.5 / 60.4). Those weights keep the exact plans.
+
+**What is left against llama.cpp**, by size:
+
+- *One stream, plainly*: 0.83 (27B), 0.90 (Qwen3-8B) and 0.85 (Llama-3.2-1B) of llama.cpp's
+  rate. On the 27B it is the matvecs: memory the driver allocates is read at 220 GB/s here
+  ([platforms](platforms.md#cuda-speed-and-memory-on-the-gb10)) and the file's mix at 185 to
+  189. By format (`cuda::tests::ggml_bench`, `BENCH_T=8`, 17408 x 5120 / 5120 x 17408):
+  IQ4_NL 225 / 196 GB/s, IQ4_XS 207 / 176, Q5_K 190 / 172, Q4_K 196 / 191 on its int8 matvec
+  (183 / 174 on f32), Q6_K 173 / 169 on int8 (182 / 177 on f32). Read from the kernels and not
+  measured: a K-quant's lanes each load their superblock's header and a pair of lanes the same
+  32 bytes of nibbles, where IQ4_NL's lanes load disjoint blocks. Kernels for them were not
+  written in this round; by the rates above an int8 matvec for Q5_K at Q4_K's rate would be
+  worth 1 to 2 ms of a token's 89. The states' copy is 2.6% of a token.
+- *Batched rows*: of an 8-row step's 152 ms, 45 are the rows' recurrent states and caches
+  coming down one session after the other.
+- *Prompts*: 0.82 to 0.95 on the 27B, 0.83 to 0.86 on Qwen3-8B, 0.74 to 0.78 on
+  Llama-3.2-1B, as the earlier rounds left them.
+
+**A split across the two Sparks, on their GPUs** (measured only; `split_bench M --device cuda
+--prompt 512 --decode 64 --sessions 4`, the last 32 layers in `oxinfer split-worker --device
+cuda` on the other Spark over the direct link, two runs each): decoding 88.4 to 88.8 ms a
+token on one machine and 91.2 to 91.6 split, so 2.8 to 2.9 ms a token for the link; the
+512-token prompt 803 to 815 tok/s against 728 to 744. Four sessions at once: 33.6 to 33.7
+tok/s on one machine and 16.6 split, because a split's rows go to the worker one by one and
+take no batched step (on one machine with exact rows, `OXINFER_CUDA_MULTI_FAST=0`: 15.1). The
+129 rows of logits of the split run are those of the whole model with exact rows, bit for bit
+(the same hash).
+
+**Not run:** a discrete card (its plans are what they were unless `OXINFER_CUDA_MULTI_FAST=1`),
+the server end to end with concurrent requests (the rows above are `forward_batch` in a
+benchmark), the Gemma / Llama family's verification on the fast plans, Qwen3.8-27B in bf16 or
+with `--quant`, UD-Q3_K_XL, long contexts, and Qwen3-8B without an option.
+
 #### DGX Spark CPU (November 2026)
 
 An NVIDIA DGX Spark: 10 Cortex-X925 (3.9 GHz, 2 MiB of L2 each) and 10 Cortex-A725 (2.8 GHz,
