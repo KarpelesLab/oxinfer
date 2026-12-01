@@ -465,9 +465,10 @@ images are 58.9 dB apart, at most 7 of 255 in any value (the other pipelines' pa
 modulation set, the head over the first 50) against the definitions in float64: 1.1e-6, and
 3.1e-4 with single-half operands. Not run on real weights on CUDA: an edit (the second modulation
 set is covered by that test only), ControlNet residuals and LoRA side paths (both keep the
-per-operation path), the bf16 transformer (it does not fit the card). A 1-step schedule gives a
-NaN sigma in the scheduler's terminal stretch (on every device, as in diffusers), so the fewest
-steps a run can take is 2.
+per-operation path), the bf16 transformer (it does not fit the card). A run with `--steps 1`
+produced a non-finite activation and fell back to the per-operation path; the cause was not
+established (a NaN sigma from the scheduler's terminal stretch is suspected, not checked), and
+the runs here used 2 steps or more.
 
 **Speed before that** (64-core x86 with an RTX 5080, a shared machine, Q4_K_M GGUF with `--mmap`): 35 s per
 pass at 768x768 and 57 s at 1024x1024 on CUDA, 41 s at 768x768 on the CPU alone (the GGUF
