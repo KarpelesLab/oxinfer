@@ -1607,7 +1607,12 @@ impl Peers {
         self.peers()
             .iter()
             .filter(|p| !p.is_gone())
-            .filter_map(|p| lock(&p.st).error.as_ref().map(|e| format!("{} {e}", p.label())))
+            .filter_map(|p| {
+                // (The error is taken out first: a member's label reads its state, which must
+                // not be locked then. A lock taken twice by one thread is never given back.)
+                let error = lock(&p.st).error.clone()?;
+                Some(format!("{} {error}", p.label()))
+            })
             .collect()
     }
 
