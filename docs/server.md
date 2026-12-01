@@ -876,6 +876,15 @@ mechanism is the hub client's, tested there with `cache_only`, not through the s
 load that fetches from a thread of its own: none was found in the loaders, and such a thread
 would not be held to the cache.
 
+### Inference over homomorphic encryption (experimental)
+
+A server built with the `fhe` cargo feature and started with `--fhe` also serves `/v1/fhe`: a
+client encrypts its request, the server computes on the ciphertexts and the client decrypts the
+answer. It is research code for two tiny prototype models, off by default, admin keys only and
+not in the release binaries. The protocol, its endpoints, the threat model and the measurements
+are in [docs/fhe.md](fhe.md); `--fhe-dir DIR` is where uploaded evaluation keys are kept
+(default `~/.cache/oxinfer/fhe`).
+
 ### HTTPS
 
 Every listener takes HTTPS and plain HTTP **on the same port**: the first byte of a connection
