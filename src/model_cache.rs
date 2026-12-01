@@ -214,6 +214,8 @@ pub fn folder_name(name: &str) -> Result<String> {
         Some((repo, _)) if repo.split('/').count() == 2 => repo,
         _ => name,
     };
+    // (LTX-2.5's files are those of its public mirror.)
+    let name = crate::ltx::fetch_repo(name);
     let folder = match name.split('/').collect::<Vec<_>>()[..] {
         [one] => one.to_string(),
         [org, repo] if !org.is_empty() && !repo.is_empty() => format!("{org}--{repo}"),

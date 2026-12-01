@@ -161,9 +161,19 @@ impl VideoVae {
     }
 }
 
+/// The release's repository (gated).
+pub const RELEASE: &str = "Lightricks/LTX-2.5";
+
 /// Whether `spec` names the release (`Lightricks/LTX-2.5`, gated, or its public mirror).
 pub fn is_repo(spec: &str) -> bool {
-    spec == "Lightricks/LTX-2.5" || spec == files::MIRROR
+    spec == RELEASE || spec == files::MIRROR
+}
+
+/// The repository the files of `spec` are fetched from, and so the one whose folder of the
+/// download cache holds them: the public mirror ([`files::MIRROR`]) for the release, which is
+/// gated; `spec` itself otherwise.
+pub fn fetch_repo(spec: &str) -> &str {
+    if spec == RELEASE { files::MIRROR } else { spec }
 }
 
 /// What [`fetch`] downloads beside the always-needed parts (text encoder, VAEs, spatial
@@ -180,10 +190,8 @@ pub struct FetchOptions {
     pub vae: VideoVae,
 }
 
-/// The files of a run fetched from the release's public mirror ([`files::MIRROR`]; the release
-/// itself is gated) into the download cache; returns the folder (the release's layout).
-pub fn fetch(spec: &str, o: &FetchOptions, cache_dir: Option<&Path>) -> Result<PathBuf> {
-    let repo = if spec == "Lightricks/LTX-2.5" { files::MIRROR } else { spec };
+/// The files of the release a run with options `o` takes.
+pub fn files_for(o: &FetchOptions) -> Vec<&'static str> {
     let mut names = vec![
         o.variant.file(),
         if o.text_bf16 { files::TEXT_BF16 } else { files::TEXT_INT8 },
@@ -198,6 +206,34 @@ pub fn fetch(spec: &str, o: &FetchOptions, cache_dir: Option<&Path>) -> Result<P
     if o.distilled_lora {
         names.push(files::DISTILLED_LORA);
     }
+    names
+}
+
+/// The files a download of an LTX-2.5 repository takes, told from the names of its listing
+/// (`names`): those of [`files_for`] with the default options (the distilled int8 transformer,
+/// the int8 text encoder, the convolutional VAE) that the repository has. None for another
+/// repository (one without a transformer of the release under its name). A load takes the files
+/// of its own options ([`fetch`]).
+pub fn repo_files(names: &[&str]) -> Option<Vec<String>> {
+    let transformers = [
+        files::DISTILLED_INT8,
+        files::DISTILLED_BF16,
+        files::DISTILLED_NVFP4,
+        files::DEV_INT8,
+        files::DEV_BF16,
+    ];
+    if !transformers.iter().any(|f| names.contains(f)) {
+        return None;
+    }
+    let files = files_for(&FetchOptions::default());
+    Some(files.into_iter().filter(|f| names.contains(f)).map(str::to_string).collect())
+}
+
+/// The files of a run fetched from the release's public mirror ([`files::MIRROR`]; the release
+/// itself is gated) into the download cache; returns the folder (the release's layout).
+pub fn fetch(spec: &str, o: &FetchOptions, cache_dir: Option<&Path>) -> Result<PathBuf> {
+    let repo = fetch_repo(spec);
+    let names = files_for(o);
     #[cfg(feature = "hf")]
     {
         crate::hf::resolve_files(repo, &names, cache_dir)

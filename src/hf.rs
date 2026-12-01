@@ -120,6 +120,8 @@ pub fn resolve_with(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtra
     if parts.len() != 2 || parts.iter().any(|s| s.is_empty() || s.starts_with('.')) || spec.starts_with('/') {
         bail!("{spec}: not an existing directory and not a HuggingFace repo id of the form org/name");
     }
+    // (LTX-2.5's release is gated: its public mirror, as the loader reads it.)
+    let spec = crate::ltx::fetch_repo(spec);
     let dir = repo_dir(spec, cache_dir);
     fetch_repo(spec, &dir)?;
     Ok(dir)
@@ -483,6 +485,7 @@ pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
     if parts.len() != 2 || parts.iter().any(|s| s.is_empty() || s.starts_with('.')) || repo.starts_with('/') {
         bail!("{spec}: not a HuggingFace repo id of the form org/name (or org/name:QUANT)");
     }
+    let repo = crate::ltx::fetch_repo(repo);
     let dir = repo_dir(repo, cache_dir);
     let files = with_listing(repo, &dir, &|list| {
         let names = spec_files(repo, quant, &dir, list, &mut |name| peek_meta(repo, &dir, list, name))?;
@@ -1022,6 +1025,7 @@ const LAYOUTS: &[Layout] = &[
     crate::voice_isolator::repo_files,
     crate::ocria::repo_files,
     crate::zonos::repo_files,
+    crate::ltx::repo_files,
 ];
 
 /// The files a fetch of the repository takes (besides the small ones `meta` reads).
@@ -1530,6 +1534,50 @@ mod tests {
         // Another repository of GGUF files still asks for a quant.
         let e = files_of(&["README.md", "model-Q4_K_M.gguf", "model-Q8_0.gguf"]).unwrap_err();
         assert!(format!("{e:#}").contains("org/name:QUANT"), "{e:#}");
+    }
+
+    #[test]
+    fn ltx_layout() {
+        use crate::ltx::files as f;
+        // comfyicu/LTX-2.5 (the release's layout): every variant of every part.
+        let repo = [
+            "README.md",
+            f::DEV_BF16,
+            f::DEV_INT8,
+            f::DISTILLED_BF16,
+            f::DISTILLED_INT8,
+            f::DISTILLED_NVFP4,
+            f::SPATIAL_UPSAMPLER,
+            f::TEMPORAL_UPSAMPLER,
+            f::DISTILLED_LORA,
+            f::DURATION_HEAD,
+            f::TEXT_BF16,
+            f::TEXT_INT8,
+            f::AUDIO_VAE,
+            f::VIDEO_VAE_DIFF,
+            f::VIDEO_VAE,
+        ];
+        let got = files_of(&repo).unwrap();
+        // What the loader fetches with its default options.
+        assert_eq!(got, crate::ltx::files_for(&crate::ltx::FetchOptions::default()));
+        assert_eq!(
+            got,
+            [
+                f::DISTILLED_INT8,
+                f::TEXT_INT8,
+                f::VIDEO_VAE,
+                f::AUDIO_VAE,
+                f::SPATIAL_UPSAMPLER,
+                f::DURATION_HEAD
+            ]
+        );
+        // The release is gated: fetched from its mirror, into the mirror's folder.
+        assert_eq!(crate::ltx::fetch_repo("Lightricks/LTX-2.5"), f::MIRROR);
+        assert_eq!(crate::ltx::fetch_repo("org/name"), "org/name");
+        assert_eq!(
+            crate::model_cache::folder_name("Lightricks/LTX-2.5").unwrap(),
+            crate::model_cache::folder_name(f::MIRROR).unwrap()
+        );
     }
 
     #[test]

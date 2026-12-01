@@ -1487,7 +1487,7 @@ fn speed(token_gb: f64, rate: f64, layers: u16, layer_ms: f64) -> Option<f64> {
 /// The repo folder of the cache (`org--name`), for a `repo` or `repo:FILE` spec.
 fn cache_folder(repo: &str) -> String {
     // `org/name`, `org/name:QUANT` or a file of a repository, `org/name/path/file.safetensors`.
-    let r = repo.split(':').next().unwrap_or(repo);
+    let r = crate::ltx::fetch_repo(repo.split(':').next().unwrap_or(repo));
     r.splitn(3, '/').take(2).collect::<Vec<_>>().join("--")
 }
 

@@ -1085,6 +1085,8 @@ fn catalog(api: &Arc<Api>, w: &WebState) -> Value {
                 Some((b, q)) => (b, Some(q)),
                 None => (repo, None),
             };
+            // (LTX-2.5 is in the cache under its public mirror.)
+            let base = crate::ltx::fetch_repo(base);
             let e = entries.iter().find(|e| e.repo.as_deref() == Some(base));
             let cached = e.is_some_and(|e| match quant {
                 Some(q) => e
