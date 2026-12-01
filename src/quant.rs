@@ -712,7 +712,10 @@ impl QAct {
         let nb = t * n_in / QBLOCK;
         let reused = QACT_FREE.with(|f| {
             let mut f = f.borrow_mut();
-            let i = f.iter().position(|v| v.q.len() >= t * n_in)?;
+            // The smallest set that fits: the first one that does may be a larger one, which
+            // is cut down to this size for good and then missing for the input it was made
+            // for (a layer's 4x wider MLP input: allocated and zero-filled again every layer).
+            let i = (0..f.len()).filter(|&i| f[i].q.len() >= t * n_in).min_by_key(|&i| f[i].q.len())?;
             Some(f.swap_remove(i))
         });
         let mut v = if let Some(mut v) = reused {

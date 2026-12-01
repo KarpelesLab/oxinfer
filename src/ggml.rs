@@ -175,6 +175,7 @@ impl GgmlType {
         }
     }
     /// Elements per block.
+    #[inline]
     pub fn block_size(self) -> usize {
         use GgmlType::*;
         match self {
@@ -186,6 +187,7 @@ impl GgmlType {
         }
     }
     /// Bytes per block.
+    #[inline]
     pub fn type_size(self) -> usize {
         use GgmlType::*;
         match self {
@@ -1637,7 +1639,13 @@ impl GgufMatrix {
         if crate::kernels::simd::avx2() && !self.x4 {
             // SAFETY: AVX2 was detected; bounds per the caller's contract. Bit-identical to the
             // portable kernel below.
-            unsafe { avx2::rows::<TC>(self, &x, y, ys, r0, r1) };
+            unsafe {
+                if TC == 1 {
+                    avx2::rows_t1(self, &x, y, r0, r1)
+                } else {
+                    avx2::rows::<TC>(self, &x, y, ys, r0, r1)
+                }
+            };
             return;
         }
         for r in r0..r1 {
@@ -1726,8 +1734,8 @@ impl QMat for GgufMatrix {
         }
     }
     #[cfg(target_arch = "x86_64")]
-    fn lanes(&self) -> bool {
-        !self.x4 && !self.kind.is_float() && avx2::lanes_on()
+    fn lanes(&self, t: usize) -> bool {
+        !self.x4 && !self.kind.is_float() && avx2::lanes_on() && (t >= 3 || (t == 2 && avx2::lanes_pair(self.kind)))
     }
     fn multi(&self, t: usize) -> Option<bool> {
         #[cfg(target_arch = "aarch64")]
@@ -1766,7 +1774,7 @@ impl QMat for GgufMatrix {
             let n = self.n_out;
             // AVX-512 VNNI: the tokens of a group in the lanes of one register, the same bits.
             #[cfg(target_arch = "x86_64")]
-            if self.lanes() && xa.per32 {
+            if self.lanes(t) && xa.per32 {
                 let la = xa.lanes();
                 // Several groups: a tile of rows stays in cache while the groups pass over it.
                 let tile = if la.groups.len() > 1 {
@@ -2393,11 +2401,23 @@ mod tests {
                 let mut y = vec![0f32; t * n_out];
                 matmul_quant_multi(&mut [(&m, &mut y[..])], &x, t);
                 for c in 0..t {
+                    let xc = &x[c * n_in..(c + 1) * n_in];
                     let mut y1 = vec![0f32; n_out];
-                    matmul_quant_multi(&mut [(&m, &mut y1[..])], &x[c * n_in..(c + 1) * n_in], 1);
+                    matmul_quant_multi(&mut [(&m, &mut y1[..])], xc, 1);
                     let got: Vec<u32> = y[c * n_out..(c + 1) * n_out].iter().map(|v| v.to_bits()).collect();
                     let want: Vec<u32> = y1.iter().map(|v| v.to_bits()).collect();
                     assert_eq!(got, want, "{kind}, token {c} of {t}");
+                    // And the one-token kernels (x86-64: four rows at a time, then the rest)
+                    // have the portable kernel's.
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let xa = crate::quant::quantize_act(xc, 1, n_in);
+                        let act = Act::new(&xa, 0);
+                        let portable: Vec<u32> = (0..n_out)
+                            .map(|r| unsafe { dot_row_generic::<1>(kind, m.row(r), &act) }[0].to_bits())
+                            .collect();
+                        assert_eq!(want, portable, "{kind}, token {c} of {t}: portable kernel");
+                    }
                 }
             }
         }

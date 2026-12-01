@@ -261,15 +261,27 @@ unsafe fn unpack(kind: GgmlType, b: &[u8], q: &mut [i8; QK_K], s: &mut [f32; 16]
             } else {
                 (_mm256_setzero_si256(), p.add(16))
             };
+            // The eight 6-bit scales and mins of `scale_min_k4` at once (bytes 4..16: the low
+            // six bits of the first eight are the first four scales and mins, their high two
+            // bits and the last four bytes' nibbles the others), then the same `d * sc` and
+            // `off * s - min * mn` per 32 weights, each written for both its halves of 16.
+            let w3: [u32; 3] = std::array::from_fn(|i| u32at(b, 4 + 4 * i));
+            let sc = (w3[0] & 0x3F3F_3F3F) as u64 | ((((w3[2] & 0x0F0F_0F0F) | (((w3[0] >> 6) & 0x0303_0303) << 4)) as u64) << 32);
+            let mn = (w3[1] & 0x3F3F_3F3F) as u64 | (((((w3[2] >> 4) & 0x0F0F_0F0F) | (((w3[1] >> 6) & 0x0303_0303) << 4)) as u64) << 32);
+            let f8 = |v: u64| _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(v as i64)));
+            let s8 = _mm256_mul_ps(_mm256_set1_ps(d), f8(sc));
+            let m8 = _mm256_sub_ps(
+                _mm256_mul_ps(_mm256_set1_ps(off as f32), s8),
+                _mm256_mul_ps(_mm256_set1_ps(min), f8(mn)),
+            );
+            for (v8, out) in [(s8, s.as_mut_ptr()), (m8, m.as_mut_ptr())] {
+                let (lo, hi) = (_mm256_unpacklo_ps(v8, v8), _mm256_unpackhi_ps(v8, v8));
+                _mm256_storeu_ps(out, _mm256_permute2f128_ps::<0x20>(lo, hi));
+                _mm256_storeu_ps(out.add(8), _mm256_permute2f128_ps::<0x31>(lo, hi));
+            }
             for j in 0..4 {
                 let v = _mm256_loadu_si256(qs.add(32 * j) as *const __m256i);
                 for h in 0..2 {
-                    let (sc, mn) = scale_min_k4(2 * j + h, &b[4..16]);
-                    let g = 2 * (2 * j + h);
-                    s[g] = d * sc as f32;
-                    s[g + 1] = s[g];
-                    m[g] = off as f32 * s[g] - min * mn as f32;
-                    m[g + 1] = m[g];
                     let mut w = shr_and(v, 4 * h as i32, 0x0F);
                     if five {
                         let bit = _mm256_set1_epi8((1u8 << (2 * j + h)) as i8);
@@ -545,6 +557,112 @@ pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32,
     }
 }
 
+/// Whether one-token rows go four at a time ([`rows_t1`]; `OXINFER_T1X4=0` keeps a row at a
+/// time, to compare).
+fn t1x4_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_T1X4").map_or(true, |v| v != "0"))
+}
+
+/// [`rows`] for one token, four rows at a time: the same arithmetic, so the same bits.
+///
+/// A row alone is bound by its additions: a block's 16-weight products are added one after the
+/// other, then its offsets, then the block to the row's sum, each waiting for the one before (32
+/// additions per K-quant super-block). Four rows' chains are independent, so side by side they
+/// take the time of one; and a chunk of each row is unpacked first and multiplied after, which
+/// keeps the unpacker's stores and its dispatch out of the multiply loop. Each row's integer
+/// sums per 16 weights are [`dot32`]'s, and its f32 operations those of [`dot_row`] in the same
+/// order, a row per lane.
+///
+/// # Safety
+/// As [`rows`], for one activation row and `y[r]`.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn rows_t1(m: &GgufMatrix, x: &Act, y: *mut f32, r0: usize, r1: usize) {
+    let mut r = r0;
+    if t1x4_on() && r + 4 <= r1 {
+        let mut u = LaneRow::four();
+        // The scales and the offsets of the four rows, a group of 16 weights after the other.
+        let mut st = [0f32; (LANE_CHUNK / 16 + 16) * 4];
+        let mut mt = [0f32; (LANE_CHUNK / 16 + 16) * 4];
+        while r + 4 <= r1 {
+            rows4_t1(m, x, y, r, &mut u, &mut st, &mut mt);
+            r += 4;
+        }
+    }
+    while r < r1 {
+        *y.add(r) = dot_row::<1>(m.kind, m.row(r), x)[0];
+        r += 1;
+    }
+}
+
+/// `out[4 i + k] = rows[k][i]` for `i` and `k` in 0..4.
+#[inline(always)]
+unsafe fn transpose4(rows: [*const f32; 4], out: *mut f32) {
+    let [mut a, mut b, mut c, mut d] = rows.map(|p| _mm_loadu_ps(p));
+    _MM_TRANSPOSE4_PS(&mut a, &mut b, &mut c, &mut d);
+    for (i, v) in [a, b, c, d].into_iter().enumerate() {
+        _mm_storeu_ps(out.add(4 * i), v);
+    }
+}
+
+/// Rows `r..r + 4` of [`rows_t1`].
+#[inline(always)]
+unsafe fn rows4_t1(m: &GgufMatrix, x: &Act, y: *mut f32, r: usize, u: &mut [LaneRow; 4], st: &mut [f32], mt: &mut [f32]) {
+    let kind = m.kind;
+    let (bs, ts) = (kind.block_size(), kind.type_size());
+    let n = m.n_in;
+    let rows: [&[u8]; 4] = std::array::from_fn(|k| m.row(r + k));
+    let mut acc = _mm_setzero_ps();
+    let mut e0 = 0;
+    while e0 < n {
+        let nb = (n - e0).min(LANE_CHUNK) / bs;
+        let mut has_min = false;
+        for (k, u) in u.iter_mut().enumerate() {
+            // (Whether a format has offsets does not depend on the row.)
+            has_min = unpack_blocks(kind, &rows[k][e0 / bs * ts..(e0 / bs + nb) * ts], u, false);
+        }
+        // Four groups of the four rows at a time: `st[4 g + k]` is row `k`'s scale of group `g`.
+        let ng = nb * bs / 16;
+        let mut g = 0;
+        while g < ng {
+            transpose4(std::array::from_fn(|k| u[k].s.as_ptr().add(g)), st.as_mut_ptr().add(4 * g));
+            if has_min {
+                transpose4(std::array::from_fn(|k| u[k].m.as_ptr().add(g)), mt.as_mut_ptr().add(4 * g));
+            }
+            g += 4;
+        }
+        let ones = _mm256_set1_epi16(1);
+        for b in 0..nb {
+            let mut sum = _mm_setzero_ps();
+            for j in 0..bs / 32 {
+                let o = b * bs + 32 * j;
+                let e = e0 + o;
+                let xv = _mm256_loadu_si256(x.q.add(e) as *const __m256i);
+                // [`dot32`] of each row: 8 partial sums, 4 per 16 weights.
+                let v: [__m256i; 4] = std::array::from_fn(|k| {
+                    let wv = _mm256_load_si256(u[k].q.as_ptr().add(o) as *const __m256i);
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv)), ones)
+                });
+                // [the four rows' sums of the first 16 | of the second 16]
+                let t = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+                let sx = _mm256_mul_ps(_mm256_loadu_ps(st.as_ptr().add(o / 4)), _mm256_set1_ps(*x.s.add(e / QBLOCK)));
+                let p = _mm256_mul_ps(sx, _mm256_cvtepi32_ps(t));
+                sum = _mm_add_ps(sum, _mm256_castps256_ps128(p));
+                sum = _mm_add_ps(sum, _mm256_extractf128_ps::<1>(p));
+            }
+            if has_min {
+                for g in b * bs / 16..(b + 1) * bs / 16 {
+                    let xh = _mm_set1_ps(*x.h.add(e0 / 16 + g));
+                    sum = _mm_add_ps(sum, _mm_mul_ps(_mm_loadu_ps(mt.as_ptr().add(4 * g)), xh));
+                }
+            }
+            acc = _mm_add_ps(acc, sum);
+        }
+        e0 += nb * bs;
+    }
+    _mm_storeu_ps(y.add(r), acc);
+}
+
 /// Whether the token-lane decode kernels ([`rows_lanes`]) are in use: the CPU has AVX-512 VNNI
 /// with the 256-bit forms and `OXINFER_SIMD` leaves the AVX-512 kernels on (`OXINFER_LANES=0`
 /// keeps the kernels that take one token at a time, to compare).
@@ -557,6 +675,24 @@ pub(super) fn lanes_on() -> bool {
             && is_x86_feature_detected!("avx512vnni")
             && std::env::var("OXINFER_LANES").map_or(true, |v| v != "0")
     })
+}
+
+/// Whether two tokens of `kind` go side by side too ([`rows_lanes`]) rather than through the
+/// pair kernel ([`rows`] with two tokens): where a pass of the lanes costs less than two
+/// tokens' multiplies after one unpacking. (`OXINFER_LANES2=all` / `none`: every format, none.)
+pub(super) fn lanes_pair(kind: GgmlType) -> bool {
+    static FORCE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *FORCE.get_or_init(|| match std::env::var("OXINFER_LANES2").as_deref() {
+        Ok("all") => Some(true),
+        Ok("none") => Some(false),
+        _ => None,
+    }) {
+        Some(f) => f,
+        // (One thread, 2048 x 2048, ns per 256 weights and token, pairs against lanes: Q8_0
+        // 37 / 9.2, Q4_0 38 / 10, Q4_1 41 / 12, Q4_K 18.8 / 12.5, Q5_K 20.6 / 12.6, Q2_K
+        // 12.8 / 10.1; Q6_K 9.7 / 9.7, Q3_K 9.6 / 10.0, IQ4_XS 10.4 / 9.6, IQ3_XXS 20.8 / 20.5.)
+        None => kind.block_size() == QBLOCK || matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q2_K),
+    }
 }
 
 /// Rows `r0..r1` of `m` against the tokens of group `gi` of `la`, into `y[c * ys + r]` (`c` the
@@ -575,13 +711,15 @@ pub(super) fn lanes_on() -> bool {
 /// written.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
 pub(super) unsafe fn rows_lanes(m: &GgufMatrix, la: &crate::quant::LaneAct, gi: usize, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    // (Made once: zeroing them for every four rows cost a quarter of a 2048-wide pass.)
+    let mut u = LaneRow::four();
     let mut r = r0;
     while r + 4 <= r1 {
-        rows_lanes_n::<4>(m, la, gi, y, ys, r);
+        rows_lanes_n::<4>(m, la, gi, y, ys, r, &mut u);
         r += 4;
     }
     while r < r1 {
-        rows_lanes_n::<1>(m, la, gi, y, ys, r);
+        rows_lanes_n::<1>(m, la, gi, y, ys, r, &mut u);
         r += 1;
     }
 }
@@ -619,11 +757,72 @@ struct LaneRow {
     st: [i32; LANE_CHUNK / 16 + 16],
 }
 
+impl LaneRow {
+    /// Four rows' worth, zeroed.
+    fn four() -> [LaneRow; 4] {
+        std::array::from_fn(|_| LaneRow {
+            q: [0; LANE_CHUNK + QK_K],
+            s: [0.0; LANE_CHUNK / 16 + 16],
+            m: [0.0; LANE_CHUNK / 16 + 16],
+            st: [0; LANE_CHUNK / 16 + 16],
+        })
+    }
+}
+
+/// Unpacks `blocks` (whole blocks of `kind`, [`LANE_CHUNK`] weights at most) into `u`: the int8
+/// values, the scales and offsets per 16 and, with `starts`, what each 16's integer sum starts
+/// from ([`lane_starts`]). Whether the format has offsets.
+///
+/// The usual formats each get a loop of their own, compiled for that format alone: the
+/// unpacker's choice of a format, taken per block, cost more than a block of 32 does (Q8_0: 15
+/// ns per 256 weights against 6).
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn unpack_blocks(kind: GgmlType, blocks: &[u8], u: &mut LaneRow, starts: bool) -> bool {
+    use GgmlType::*;
+    macro_rules! of {
+        ($($k:ident)*) => {
+            match kind {
+                $($k => unpack_blocks_of($k, blocks, u, starts),)*
+                k => unpack_blocks_of(k, blocks, u, starts),
+            }
+        };
+    }
+    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q2_K Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL)
+}
+
+#[inline(always)]
+unsafe fn unpack_blocks_of(kind: GgmlType, blocks: &[u8], u: &mut LaneRow, starts: bool) -> bool {
+    let (bs, ts) = (kind.block_size(), kind.type_size());
+    let mut has_min = false;
+    for (b, blk) in blocks.chunks_exact(ts).enumerate() {
+        let qp = u.q.as_mut_ptr().add(b * bs);
+        has_min = unpack(
+            kind,
+            blk,
+            &mut *(qp as *mut [i8; QK_K]),
+            &mut *(u.s.as_mut_ptr().add(b * bs / 16) as *mut [f32; 16]),
+            &mut *(u.m.as_mut_ptr().add(b * bs / 16) as *mut [f32; 16]),
+        );
+        if starts {
+            lane_starts(qp, bs, u.st.as_mut_ptr().add(b * bs / 16));
+        }
+    }
+    has_min
+}
+
 /// Rows `r..r + R` of [`rows_lanes`]. A chunk of every row is unpacked first and multiplied
 /// after: the kernel reads the weights four at a time (to broadcast them) out of what the
 /// unpackers stored 32 at a time, which the CPU cannot forward from a store still in flight.
 #[inline(always)]
-unsafe fn rows_lanes_n<const R: usize>(m: &GgufMatrix, la: &crate::quant::LaneAct, gi: usize, y: *mut f32, ys: usize, r: usize) {
+unsafe fn rows_lanes_n<const R: usize>(
+    m: &GgufMatrix,
+    la: &crate::quant::LaneAct,
+    gi: usize,
+    y: *mut f32,
+    ys: usize,
+    r: usize,
+    u: &mut [LaneRow; 4],
+) {
     const L: usize = crate::quant::LANES;
     let kind = m.kind;
     let (bs, ts) = (kind.block_size(), kind.type_size());
@@ -632,12 +831,7 @@ unsafe fn rows_lanes_n<const R: usize>(m: &GgufMatrix, la: &crate::quant::LaneAc
     let xq = la.q.as_ptr().add(gi * n * L);
     let xs = la.s.as_ptr().add(gi * (n / QBLOCK) * L);
     let xh = la.h.as_ptr().add(gi * (n / 16) * L);
-    let mut u: [LaneRow; R] = std::array::from_fn(|_| LaneRow {
-        q: [0; LANE_CHUNK + QK_K],
-        s: [0.0; LANE_CHUNK / 16 + 16],
-        m: [0.0; LANE_CHUNK / 16 + 16],
-        st: [0; LANE_CHUNK / 16 + 16],
-    });
+    let u = &mut u[..R];
     let mut acc = [_mm256_setzero_ps(); R];
     let rows: [&[u8]; R] = std::array::from_fn(|k| m.row(r + k));
     let mut e0 = 0;
@@ -645,19 +839,8 @@ unsafe fn rows_lanes_n<const R: usize>(m: &GgufMatrix, la: &crate::quant::LaneAc
         let nb = (n - e0).min(LANE_CHUNK) / bs;
         let mut has_min = false;
         for (k, u) in u.iter_mut().enumerate() {
-            for b in 0..nb {
-                let blk = &rows[k][(e0 / bs + b) * ts..(e0 / bs + b + 1) * ts];
-                let qp = u.q.as_mut_ptr().add(b * bs);
-                // (Whether a format has offsets does not depend on the block.)
-                has_min = unpack(
-                    kind,
-                    blk,
-                    &mut *(qp as *mut [i8; QK_K]),
-                    &mut *(u.s.as_mut_ptr().add(b * bs / 16) as *mut [f32; 16]),
-                    &mut *(u.m.as_mut_ptr().add(b * bs / 16) as *mut [f32; 16]),
-                );
-                lane_starts(qp, bs, u.st.as_mut_ptr().add(b * bs / 16));
-            }
+            // (Whether a format has offsets does not depend on the row.)
+            has_min = unpack_blocks(kind, &rows[k][e0 / bs * ts..(e0 / bs + nb) * ts], u, true);
         }
         for b in 0..nb {
             let mut sum = [_mm256_setzero_ps(); R];
@@ -807,14 +990,44 @@ pub(super) fn i8_layout(kind: GgmlType) -> Option<(bool, bool)> {
 /// The CPU has AVX2, FMA and F16C; `kind` has an [`i8_layout`]; the pointers have room.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn unpack_cols_i8(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32, m: *mut f32) {
+    use GgmlType::*;
+    // A loop per usual format, as [`unpack_blocks`]: a short prompt's GEMM spends more time
+    // unpacking the rows than multiplying them.
+    macro_rules! of {
+        ($($k:ident)*) => {
+            match kind {
+                $($k => unpack_cols_of($k, blocks, q, s, m),)*
+                k => unpack_cols_of(k, blocks, q, s, m),
+            }
+        };
+    }
+    of!(Q8_0 Q4_0 Q4_1 Q5_0 Q5_1 Q3_K Q4_K Q5_K Q6_K IQ4_XS IQ4_NL)
+}
+
+#[inline(always)]
+unsafe fn unpack_cols_of(kind: GgmlType, blocks: &[u8], q: *mut i8, s: *mut f32, m: *mut f32) {
     let (bs, ts) = (kind.block_size(), kind.type_size());
+    let nb = blocks.len() / ts;
     let mut bq = Q([0i8; QK_K]);
     let mut bsc = [0f32; 16];
     let mut bm = [0f32; 16];
     for (bi, blk) in blocks.chunks_exact(ts).enumerate() {
-        let has_min = unpack(kind, blk, &mut bq.0, &mut bsc, &mut bm);
-        std::ptr::copy_nonoverlapping(bq.0.as_ptr(), q.add(bi * bs), bs);
-        std::ptr::copy_nonoverlapping(bsc.as_ptr(), s.add(bi * bs / 16), bs / 16);
+        // Straight into the destination while a whole super-block's arrays fit there (the
+        // unpackers take them whole; what they write past the block, later blocks overwrite).
+        let has_min = if bi * bs + QK_K <= nb * bs {
+            unpack(
+                kind,
+                blk,
+                &mut *(q.add(bi * bs) as *mut [i8; QK_K]),
+                &mut *(s.add(bi * bs / 16) as *mut [f32; 16]),
+                &mut bm,
+            )
+        } else {
+            let has_min = unpack(kind, blk, &mut bq.0, &mut bsc, &mut bm);
+            std::ptr::copy_nonoverlapping(bq.0.as_ptr(), q.add(bi * bs), bs);
+            std::ptr::copy_nonoverlapping(bsc.as_ptr(), s.add(bi * bs / 16), bs / 16);
+            has_min
+        };
         if has_min {
             std::ptr::copy_nonoverlapping(bm.as_ptr(), m.add(bi * bs / 16), bs / 16);
         }

@@ -148,6 +148,57 @@ pub fn scratch(n: usize) -> Vec<f32> {
     zeros(n)
 }
 
+/// Elements from which [`scratch_local`] keeps a buffer (smaller ones cost nothing to make).
+const LOCAL_MIN: usize = 1 << 10;
+
+/// Buffers a thread keeps for [`scratch_local`] (a batched decode step of a layer takes five
+/// sizes, which change with the number of rows).
+const LOCAL_KEEP: usize = 16;
+
+thread_local! {
+    // Already const; clippy (1.100) still flags it on Android's thread-local implementation.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static LOCAL_SCRATCH: std::cell::RefCell<Vec<Vec<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`scratch`] for the temporaries of a decode step, which are under [`ZEROS_PAR_MIN`] elements
+/// and so never reused by it: one this thread gave back with [`recycle_local`] when it has one
+/// of `n` elements (its contents: unspecified), else zeros. A step's temporaries are written by
+/// the pool's threads, so zero-filling them on the calling thread first takes every cache line
+/// back from another core: 48 us per 256 KiB, twice per layer of an 8-row step.
+pub(crate) fn scratch_local(n: usize) -> Vec<f32> {
+    if !(LOCAL_MIN..ZEROS_PAR_MIN).contains(&n) {
+        return scratch(n);
+    }
+    let kept = LOCAL_SCRATCH
+        .try_with(|l| {
+            let mut l = l.try_borrow_mut().ok()?;
+            let i = l.iter().position(|v| v.len() == n)?;
+            Some(l.swap_remove(i))
+        })
+        .ok()
+        .flatten();
+    kept.unwrap_or_else(|| vec![0f32; n])
+}
+
+/// Gives a temporary back for [`scratch_local`] ([`recycle`] for a large one).
+pub(crate) fn recycle_local(v: Vec<f32>) {
+    if v.len() >= ZEROS_PAR_MIN {
+        return recycle(v);
+    }
+    if v.len() < LOCAL_MIN {
+        return;
+    }
+    let _ = LOCAL_SCRATCH.try_with(|l| {
+        if let Ok(mut l) = l.try_borrow_mut() {
+            if l.len() >= LOCAL_KEEP {
+                l.remove(0);
+            }
+            l.push(v);
+        }
+    });
+}
+
 /// A [`scratch`] buffer that goes back through [`recycle`] when dropped.
 pub struct Scratch(Vec<f32>);
 
@@ -1848,10 +1899,10 @@ pub trait QMat: Sync {
     unsafe fn rows_multi(&self, _xa: &QAct, _pairs: Option<&PairAct>, _t: usize, _y: *mut f32, _r0: usize, _r1: usize) -> bool {
         false
     }
-    /// Whether `rows_multi` reads the activations with the tokens side by side
+    /// Whether `rows_multi` of `t` tokens reads the activations with the tokens side by side
     /// ([`crate::quant::LaneAct`]: x86-64 with AVX-512 VNNI), which the driver then makes before
-    /// its parallel region.
-    fn lanes(&self) -> bool {
+    /// its parallel region. For two tokens too where that beats the pair kernels (`rows_tc`).
+    fn lanes(&self, _t: usize) -> bool {
         false
     }
     /// How rows unpack for the int8 prefill GEMM, if they do (aarch64, and x86-64 with AVX-512
@@ -2918,7 +2969,7 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
         (multi && mode == MultiTokenKernels::Auto && cpu_has_i8mm() && refs.iter().any(|j| !j.m.dense() && j.m.multi(t) == Some(true)))
             .then(|| PairAct::new(xa.as_ref().unwrap()));
     #[cfg(target_arch = "x86_64")]
-    if let Some(xa) = xa.as_ref().filter(|xa| multi && xa.per32 && refs.iter().any(|j| j.m.lanes())) {
+    if let Some(xa) = xa.as_ref().filter(|xa| lanes_wanted(xa, mode) && refs.iter().any(|j| j.m.lanes(t))) {
         xa.lanes();
     }
     let run = |b: usize| {
@@ -3035,10 +3086,19 @@ fn decode_act<'a, M: QMat + 'a>(ms: impl Iterator<Item = &'a M> + Clone, x: &[f3
     crate::quant::quantize_act_with(x, t, n_in, per32, k)
 }
 
+/// Whether a decode pass over `xa` may read it with the tokens side by side ([`QMat::lanes`]).
+#[cfg(target_arch = "x86_64")]
+fn lanes_wanted(xa: &QAct, mode: MultiTokenKernels) -> bool {
+    xa.per32 && (2..=MULTI_MAX).contains(&xa.t) && mode != MultiTokenKernels::Pairs
+}
+
 /// Decode kernels: rows `r0..r1` of `m` against all `xa.t` activation rows into `y[c*n_out + r]`,
 /// with the multi-token kernels when `multi` (and the matrix has them), else token pairs.
 unsafe fn decode_rows<M: QMat>(m: &M, xa: &QAct, pairs: Option<&PairAct>, multi: bool, y: *mut f32, r0: usize, r1: usize) {
     let t = xa.t;
+    // (Two tokens: on the multi-token kernels only where the matrix has them side by side.)
+    #[cfg(target_arch = "x86_64")]
+    let multi = multi || (t == 2 && m.lanes(2) && multi_token_kernels() != MultiTokenKernels::Pairs);
     if multi && unsafe { m.rows_multi(xa, pairs, t, y, r0, r1) } {
         return;
     }
@@ -3119,7 +3179,7 @@ pub fn matmul_quant_batch<M: QMat>(xs: &[QAct], jobs: &mut [(&M, usize, &mut [f3
         .collect();
     #[cfg(target_arch = "x86_64")]
     for (i, xa) in xs.iter().enumerate() {
-        if multi(xa.t) && xa.per32 && refs.iter().any(|(j, ji)| *ji == i && j.m.lanes()) {
+        if lanes_wanted(xa, mode) && refs.iter().any(|(j, ji)| *ji == i && j.m.lanes(xa.t)) {
             xa.lanes();
         }
     }
@@ -3154,15 +3214,15 @@ pub(crate) fn matmul_quant_glu<M: QMat>(gate: &M, up: &M, x: &[f32], t: usize, a
     let pairs = (multi && mode == MultiTokenKernels::Auto && cpu_has_i8mm() && (gate.multi(t) == Some(true) || up.multi(t) == Some(true)))
         .then(|| PairAct::new(&xa));
     #[cfg(target_arch = "x86_64")]
-    if multi && xa.per32 && (gate.lanes() || up.lanes()) {
+    if lanes_wanted(&xa, mode) && (gate.lanes(t) || up.lanes(t)) {
         xa.lanes();
     }
     // Blocks as `matmul_quant_multi` sizes them for the two matrices together, in whole blocks
     // of 32 rows of each.
     let target = (total / (pool::threads() * 8)).max(128 * 1024);
     let rows = ((target * inter / total.max(1) + QBLOCK / 2) / QBLOCK * QBLOCK).max(QBLOCK);
-    let mut g = scratch(t * inter);
-    let mut u = scratch(t * inter);
+    let mut g = scratch_local(t * inter);
+    let mut u = scratch_local(t * inter);
     let (gp, up_) = (SendPtr(g.as_mut_ptr()), SendPtr(u.as_mut_ptr()));
     let fill = crate::quant::QActFill::new(t, inter);
     // The per-256 form: the task that completes a block of 256 activations (counted in rows done)
@@ -3198,8 +3258,8 @@ pub(crate) fn matmul_quant_glu<M: QMat>(gate: &M, up: &M, x: &[f32], t: usize, a
             }
         }
     });
-    recycle(g);
-    recycle(u);
+    recycle_local(g);
+    recycle_local(u);
     fill.finish()
 }
 
@@ -3343,9 +3403,9 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
         .collect();
     #[cfg(target_arch = "x86_64")]
     for (i, xa) in xs.iter().enumerate() {
-        let wants =
-            glu.iter().filter(|j| j.x == i).any(|j| j.gate.lanes() || j.up.lanes()) || prefs.iter().any(|(j, ji)| *ji == i && j.m.lanes());
-        if multi(xa.t) && xa.per32 && wants {
+        let wants = glu.iter().filter(|j| j.x == i).any(|j| j.gate.lanes(xa.t) || j.up.lanes(xa.t))
+            || prefs.iter().any(|(j, ji)| *ji == i && j.m.lanes(xa.t));
+        if lanes_wanted(xa, mode) && wants {
             xa.lanes();
         }
     }
