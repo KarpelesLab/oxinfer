@@ -64,6 +64,16 @@ impl Resnet {
         }
         y
     }
+
+    /// The layers of a ResNet without a time embedding (a VAE's): norm1, conv1, norm2, conv2 and
+    /// the shortcut projection.
+    #[cfg_attr(
+        not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn vae_parts(&self) -> (&GroupNorm, &Conv, &GroupNorm, &Conv, Option<&Linear>) {
+        (&self.n1, &self.c1, &self.n2, &self.c2, self.short.as_ref())
+    }
 }
 
 /// A cross-attention's keys and values of one text context.

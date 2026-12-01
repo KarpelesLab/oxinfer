@@ -3,12 +3,14 @@
 //! round trip through host memory per layer (`gpu::Backend::conv2d`). A model walks its own
 //! layers over a [`Pass`]: [`Pass::conv`] (a 2D convolution, or a causal 3D one reading its up
 //! to three input frames where they are; the 2x nearest upsampling in front of a convolution is
-//! part of its input addressing, the bias and a residual part of its output) and [`Pass::rms`]
-//! (channel RMS norm, then SiLU). What has no kernel here (a mid block's attention) goes through
-//! the host with [`Pass::download`] / [`Pass::upload`].
+//! part of its input addressing, the bias and a residual part of its output), [`Pass::linear`]
+//! (a 1x1 one from a linear layer), [`Pass::rms`] (channel RMS norm, then SiLU) and
+//! [`Pass::group_norm`] (statistics in float64, then SiLU). What has no kernel here (a mid
+//! block's attention product) goes through the host with [`Pass::download`] / [`Pass::upload`].
 //!
 //! The products run on the tensor cores: the weights as float16 (times a power of two per layer:
-//! exact for the bf16-rounded kernels these VAEs run with, which the upload checks), an
+//! exact for the bf16-rounded kernels these VAEs run with, but for weights 2^30 times smaller
+//! than their layer's largest, which the upload checks), an
 //! activation as two halves `hi + lo 2^-11` after a power of two per frame, two products per
 //! step accumulated in float32 (about 1e-6 of the float32 result). A layer whose weights are not
 //! exact in float16, and every layer with `OXINFER_VAE_GPU_F32=1`, runs the float32 FMA kernel
@@ -17,8 +19,9 @@
 //! weights on a discrete card, whose memory a transformer wants). A pass that cannot run (out
 //! of device memory, a kernel error) returns `None`: the caller's host path runs.
 //!
-//! Used by [`crate::longcat_avatar::vae`] (the Wan 2.1 video VAE) and [`crate::qwen_image::vae`]
-//! (the same network on one frame).
+//! Used by [`crate::longcat_avatar::vae`] (the Wan 2.1 video VAE), [`crate::qwen_image::vae`]
+//! (the same network on one frame) and [`crate::sd::vae`] (`AutoencoderKL`: Stable Diffusion's,
+//! SD 3's and FLUX.1's).
 
 use crate::cuda::CudaBackend;
 use crate::sd::ops::Conv;
@@ -144,6 +147,9 @@ pub(crate) struct Engine {
     conv_h: F,
     max: F,
     rms: F,
+    gn_part: F,
+    gn_fin: F,
+    gn: F,
     /// Float32 products only.
     f32_only: bool,
     state: Mutex<State>,
@@ -216,6 +222,20 @@ impl DFrame<'_> {
     }
 }
 
+/// A convolution as the engine reads it: its shape, the key its device copy is kept under (the
+/// layer's address) and its rows `[cout][ky][kx][cin]` with the bias.
+struct Kern<'a> {
+    key: usize,
+    k: usize,
+    cin: usize,
+    cout: usize,
+    pads: (usize, usize),
+    rows: &'a dyn Fn() -> Option<Rows<'a>>,
+}
+
+/// A layer's float32 rows and its bias.
+type Rows<'a> = (Vec<f32>, Option<&'a [f32]>);
+
 /// What a convolution's output is.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Out {
@@ -260,6 +280,7 @@ impl Engine {
             Ok(f)
         };
         let (conv, conv_h, max, rms) = (get("vconv")?, get("vconv_h")?, get("vmax")?, get("vrms")?);
+        let (gn_part, gn_fin, gn) = (get("vgn_part")?, get("vgn_fin")?, get("vgn")?);
         let mut stream = std::ptr::null_mut();
         if unsafe { x.cuStreamCreate(&mut stream, 1) } != 0 {
             bail!("cuStreamCreate failed");
@@ -273,6 +294,9 @@ impl Engine {
             conv_h,
             max,
             rms,
+            gn_part,
+            gn_fin,
+            gn,
             f32_only: std::env::var("OXINFER_VAE_GPU_F32").is_ok_and(|v| v != "0"),
             state: Mutex::new(State::default()),
         })
@@ -363,7 +387,19 @@ impl<'p> Pass<'p, '_> {
             None => {
                 let mut d = 0u64;
                 if unsafe { self.e.x.cuMemAlloc_v2(&mut d, bytes) } != 0 {
-                    bail!("out of device memory for the frames");
+                    // The idle buffers of other sizes go back to the device (once the kernels
+                    // queued on them are done), then once more.
+                    unsafe { self.e.x.cuStreamSynchronize(self.e.stream) };
+                    let mut all = self.pool.all.borrow_mut();
+                    for (b, p) in free.drain(..) {
+                        unsafe { self.e.x.cuMemFree_v2(p) };
+                        all.retain(|&q| q != p);
+                        self.pool.bytes.set(self.pool.bytes.get() - b);
+                    }
+                    drop(all);
+                    if unsafe { self.e.x.cuMemAlloc_v2(&mut d, bytes) } != 0 {
+                        bail!("out of device memory for the frames");
+                    }
                 }
                 self.pool.all.borrow_mut().push(d);
                 self.pool.bytes.set(self.pool.bytes.get() + bytes);
@@ -445,12 +481,12 @@ impl<'p> Pass<'p, '_> {
 
     /// The weights of `c` (whose input is `kt` frames side by side) on the device; `halves`: its
     /// outputs are two frames' channels.
-    fn weights(&mut self, c: &Conv, kt: usize, halves: bool) -> Result<DConv> {
-        let key = c as *const Conv as usize;
+    fn weights(&mut self, c: &Kern, kt: usize, halves: bool) -> Result<DConv> {
+        let key = c.key;
         if let Some(d) = self.st.convs.get(&key) {
             return Ok(*d);
         }
-        let (rows, bias) = c.rows_f32().ok_or_else(|| anyhow!("a kernel's rows cannot be read"))?;
+        let (rows, bias) = (c.rows)().ok_or_else(|| anyhow!("a kernel's rows cannot be read"))?;
         let cin = c.cin / kt;
         let (taps, cp) = (c.k * c.k * kt, cin.next_multiple_of(32));
         let n_in = taps * cin;
@@ -479,7 +515,9 @@ impl<'p> Pass<'p, '_> {
             b[row(o)] = bias.map_or(0.0, |b| b[o]);
         }
         // Float16 after a power of two that brings the largest weight into [2^13, 2^14), when
-        // that is every weight exactly.
+        // that is every weight exactly, or within half of float16's smallest step (2^-25 against
+        // a largest weight of 2^13: a weight 2^30 times smaller than the layer's largest, which
+        // bf16-rounded float32 checkpoints do hold).
         let max = w.iter().fold(0f32, |m, v| m.max(v.abs()));
         let (f, winv) = if max > 0.0 && max.is_finite() {
             let s = (13 - max.log2().floor() as i32).clamp(-100, 100);
@@ -488,7 +526,17 @@ impl<'p> Pass<'p, '_> {
             (1.0, 1.0)
         };
         let halves: Vec<u16> = w.iter().map(|&v| half::f16::from_f32(v * f).to_bits()).collect();
-        let half = !self.e.f32_only && halves.iter().zip(&w).all(|(&h, &v)| half::f16::from_bits(h).to_f32() == v * f);
+        let half = !self.e.f32_only
+            && halves
+                .iter()
+                .zip(&w)
+                .all(|(&h, &v)| (half::f16::from_bits(h).to_f32() - v * f).abs() <= 2f32.powi(-25));
+        if !half && !self.e.f32_only {
+            debug(&format!(
+                "a {}x{} kernel of {} -> {} channels is not float16: float32 products",
+                c.k, c.k, cin, c.cout
+            ));
+        }
         let d = DConv {
             w: if half {
                 // SAFETY: plain numeric slices.
@@ -522,6 +570,69 @@ impl<'p> Pass<'p, '_> {
         add: Option<&DFrame<'p>>,
         out: Out,
     ) -> Result<(DFrame<'p>, usize, usize)> {
+        self.conv_padded(c, c.pads(), taps, h, w, stride, up, add, out)
+    }
+
+    /// [`Self::conv`] with the zero padding given: `pads.0` rows / columns above and left of the
+    /// input, `pads.1` below and right.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn conv_padded(
+        &mut self,
+        c: &Conv,
+        pads: (usize, usize),
+        taps: &[Option<&DFrame<'p>>],
+        h: usize,
+        w: usize,
+        stride: usize,
+        up: bool,
+        add: Option<&DFrame<'p>>,
+        out: Out,
+    ) -> Result<(DFrame<'p>, usize, usize)> {
+        let k = Kern {
+            key: c as *const Conv as usize,
+            k: c.k,
+            cin: c.cin,
+            cout: c.cout,
+            pads,
+            rows: &|| c.rows_f32(),
+        };
+        self.conv_kern(&k, taps, h, w, stride, up, add, out)
+    }
+
+    /// The linear layer `l` over every pixel of `x` (a 1x1 convolution: a ResNet's shortcut, an
+    /// attention's projections), plus `add`.
+    pub(crate) fn linear(
+        &mut self,
+        l: &crate::sd::ops::Linear,
+        x: &DFrame<'p>,
+        h: usize,
+        w: usize,
+        add: Option<&DFrame<'p>>,
+        out: Out,
+    ) -> Result<DFrame<'p>> {
+        let k = Kern {
+            key: l as *const crate::sd::ops::Linear as usize,
+            k: 1,
+            cin: l.n_in,
+            cout: l.n_out,
+            pads: (0, 0),
+            rows: &|| l.rows_f32(),
+        };
+        Ok(self.conv_kern(&k, &[Some(x)], h, w, 1, false, add, out)?.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv_kern(
+        &mut self,
+        c: &Kern,
+        taps: &[Option<&DFrame<'p>>],
+        h: usize,
+        w: usize,
+        stride: usize,
+        up: bool,
+        add: Option<&DFrame<'p>>,
+        out: Out,
+    ) -> Result<(DFrame<'p>, usize, usize)> {
         let kt = taps.len();
         if kt == 0 || kt > 3 {
             bail!("a convolution over {kt} frames");
@@ -535,7 +646,7 @@ impl<'p> Pass<'p, '_> {
         if taps.iter().flatten().any(|f| f.stride != xstride || f.off != xoff) || xstride < xoff + d.cin {
             bail!("a convolution's frames differ in layout");
         }
-        let (before, after) = c.pads();
+        let (before, after) = c.pads;
         let (ih, iw) = if up { (2 * h, 2 * w) } else { (h, w) };
         let (oh, ow) = ((ih + before + after - c.k) / stride + 1, (iw + before + after - c.k) / stride + 1);
         let y = self.alloc(oh * ow * ys, ys)?;
@@ -624,6 +735,78 @@ impl<'p> Pass<'p, '_> {
         launch(part.buf.p, nb, nb, out.buf.p, 1)?;
         *f.buf.max.borrow_mut() = Some(out.buf.clone());
         Ok(out.buf.p)
+    }
+
+    /// Group norm of `x` over its `npix` pixels (`groups` groups of the `gamma.len()` channels,
+    /// the statistics in float64), then SiLU with `silu`.
+    pub(crate) fn group_norm(&mut self, n: &crate::gpu::unet::Norm, x: &DFrame<'p>, npix: usize, silu: bool) -> Result<DFrame<'p>> {
+        let c = n.gamma.len();
+        let stride = c.next_multiple_of(32);
+        if x.off != 0 || x.stride != stride || n.groups == 0 || !c.is_multiple_of(n.groups) || n.beta.len() != c {
+            bail!("a group norm over a frame of another layout");
+        }
+        let key = n.gamma.as_ptr() as usize;
+        let gb = match self.st.gains.get(&key) {
+            Some(g) => *g,
+            None => {
+                let mut v = vec![0f32; 2 * stride];
+                v[..c].copy_from_slice(n.gamma);
+                v[stride..stride + c].copy_from_slice(n.beta);
+                let g = self.e.keep(self.st, &v)?;
+                self.st.gains.insert(key, g);
+                g
+            }
+        };
+        const CHUNK: usize = 4096;
+        let nchunk = npix.div_ceil(CHUNK).max(1);
+        // Doubles: two floats each.
+        let (part, st) = (self.alloc(nchunk * n.groups * 4, 1)?, self.alloc(n.groups * 2, 1)?);
+        let y = self.alloc(npix * stride, stride)?;
+        let (su, cu, cpg, nu, ch) = (stride as u32, c as u32, (c / n.groups) as u32, npix as u32, CHUNK as u32);
+        let (nc, gr, count, eps, sl) = (nchunk as u32, n.groups as u32, (npix * (c / n.groups)) as f64, n.eps, silu as u32);
+        self.go(
+            self.e.gn_part,
+            (nc, gr),
+            256,
+            &mut [
+                &x.buf.p as *const _ as *mut c_void,
+                &su as *const _ as *mut c_void,
+                &cpg as *const _ as *mut c_void,
+                &nu as *const _ as *mut c_void,
+                &ch as *const _ as *mut c_void,
+                &part.buf.p as *const _ as *mut c_void,
+            ],
+        )?;
+        self.go(
+            self.e.gn_fin,
+            (gr, 1),
+            32,
+            &mut [
+                &part.buf.p as *const _ as *mut c_void,
+                &nc as *const _ as *mut c_void,
+                &gr as *const _ as *mut c_void,
+                &count as *const _ as *mut c_void,
+                &eps as *const _ as *mut c_void,
+                &st.buf.p as *const _ as *mut c_void,
+            ],
+        )?;
+        self.go(
+            self.e.gn,
+            (npix.div_ceil(8) as u32, 1),
+            256,
+            &mut [
+                &x.buf.p as *const _ as *mut c_void,
+                &st.buf.p as *const _ as *mut c_void,
+                &gb as *const _ as *mut c_void,
+                &y.buf.p as *const _ as *mut c_void,
+                &su as *const _ as *mut c_void,
+                &cu as *const _ as *mut c_void,
+                &cpg as *const _ as *mut c_void,
+                &nu as *const _ as *mut c_void,
+                &sl as *const _ as *mut c_void,
+            ],
+        )?;
+        Ok(y)
     }
 
     /// `x / max(|x|, 1e-12) * g` per pixel (`g`: a gain per channel), then SiLU with `silu`.

@@ -802,13 +802,24 @@ impl Conv {
         allow(dead_code)
     )]
     pub(crate) fn rows_f32(&self) -> Option<(Vec<f32>, Option<&[f32]>)> {
-        let l = &self.lin;
-        let mut w = vec![0f32; l.n_out * l.n_in];
-        let idx: Vec<u32> = (0..l.n_out as u32).collect();
-        if l.lo.is_some() || !l.w.rows(&idx, l.n_in, &mut w) {
+        self.lin.rows_f32()
+    }
+}
+
+impl Linear {
+    /// The weights as float32 rows `[n_out][n_in]` and the bias, for an engine that keeps its
+    /// own copy on a device (None for split float32 layers and rows that cannot be read).
+    #[cfg_attr(
+        not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn rows_f32(&self) -> Option<(Vec<f32>, Option<&[f32]>)> {
+        let mut w = vec![0f32; self.n_out * self.n_in];
+        let idx: Vec<u32> = (0..self.n_out as u32).collect();
+        if self.lo.is_some() || !self.w.rows(&idx, self.n_in, &mut w) {
             return None;
         }
-        Some((w, l.b.as_deref()))
+        Some((w, self.b.as_deref()))
     }
 }
 

@@ -116,6 +116,72 @@ extern "C" __global__ void __launch_bounds__(256) vrms(const float* x, const flo
     }
 }
 
+// ---- group norm (diffusers' AutoencoderKL): the statistics in float64, in two steps.
+// part[chunk][group] = (sum, sum of squares) over the chunk's `chunk` pixels of the group's `cpg`
+// channels of x (`stride` floats per pixel). Grid (chunks, groups).
+extern "C" __global__ void __launch_bounds__(256) vgn_part(const float* x, u32 stride, u32 cpg, u32 npix, u32 chunk, double* part) {
+    __shared__ double rs[256];
+    __shared__ double rq[256];
+    u32 tid = threadIdx.x, g = blockIdx.y;
+    u64 p0 = (u64)blockIdx.x * chunk, p1 = p0 + chunk < npix ? p0 + chunk : npix;
+    double s = 0., q = 0.;
+    for (u64 px = p0 + tid; px < p1; px += 256) {
+        const float* r = x + px * stride + (u64)g * cpg;
+        for (u32 c = 0; c < cpg; c++) {
+            double v = (double)r[c];
+            s += v;
+            q += v * v;
+        }
+    }
+    rs[tid] = s;
+    rq[tid] = q;
+    __syncthreads();
+    for (u32 o = 128; o > 0; o >>= 1) {
+        if (tid < o) {
+            rs[tid] += rs[tid + o];
+            rq[tid] += rq[tid + o];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double* o = part + 2 * ((u64)blockIdx.x * gridDim.y + g);
+        o[0] = rs[0];
+        o[1] = rq[0];
+    }
+}
+// st[group] = (mean, 1 / sqrt(variance + eps)) from the `nchunk` partial sums over `count`
+// values a group. One block per group.
+extern "C" __global__ void __launch_bounds__(32) vgn_fin(const double* part, u32 nchunk, u32 groups, double count, float eps, float* st) {
+    if (threadIdx.x != 0) return;
+    u32 g = blockIdx.x;
+    double s = 0., q = 0.;
+    for (u32 c = 0; c < nchunk; c++) {
+        s += part[2 * ((u64)c * groups + g)];
+        q += part[2 * ((u64)c * groups + g) + 1];
+    }
+    double mean = s / count, var = q / count - mean * mean;
+    if (var < 0.) var = 0.;
+    st[2 * g] = (float)mean;
+    st[2 * g + 1] = (float)(1. / sqrt(var + (double)eps));
+}
+// out[pixel][ch] = (x - mean) rstd gamma[ch] + beta[ch] (then SiLU) for the `c` channels, zeros
+// after them up to `stride`; `gb`: gamma[stride] then beta[stride]. One warp per pixel.
+extern "C" __global__ void __launch_bounds__(256) vgn(const float* x, const float* st, const float* gb, float* out, u32 stride, u32 c, u32 cpg, u32 npix, u32 silu) {
+    u32 pix = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (pix >= npix) return;
+    const float* row = x + (u64)pix * stride;
+    float* o = out + (u64)pix * stride;
+    for (u32 i = lane; i < stride; i += 32) {
+        float a = 0.f;
+        if (i < c) {
+            u32 g = i / cpg;
+            a = (row[i] - st[2 * g]) * st[2 * g + 1] * gb[i] + gb[stride + i];
+            if (silu) a = a / (1.f + expf(-a));
+        }
+        o[i] = a;
+    }
+}
+
 // ---- the same convolution on the tensor cores: float16 operands, float32 accumulation. The
 // weights are half planes `[rows][K / 2 words]` (the float32 ones times a power of two, exact:
 // the host checks); an activation v goes in as two halves, `hi = f16(v f)` and

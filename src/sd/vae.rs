@@ -8,6 +8,9 @@ use crate::kernels::add_inplace;
 use anyhow::Result;
 use std::path::Path;
 
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+mod dev;
+
 /// The single-head self-attention in the decoder's middle block.
 struct MidAttn {
     norm: GroupNorm,
@@ -134,6 +137,13 @@ impl VaeDecoder {
         let mut z: Vec<f32> = latent.iter().map(|&v| v / self.scaling_factor + self.shift_factor).collect();
         if let Some(pq) = &self.post_quant {
             z = pq.forward(&z, h * w);
+        }
+        // CUDA: the layers over device frames (`vae/dev.rs`).
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        if self.gpu_pass.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(r) = dev::decode(self, &z, h, w)
+        {
+            return r;
         }
         if self.gpu_pass.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(r) = self.decode_device(&z, h, w)
@@ -272,6 +282,11 @@ pub(crate) fn encode_on_device(e: &EncParts, slot: &PlanSlot, rgb: &[f32], h: us
     if !gpu_pass_default() || super::ops::gpu_check::on() || crate::gpu::exact() {
         return None;
     }
+    // CUDA: the layers over device frames (`vae/dev.rs`).
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    if let Some(r) = dev::encode(e, rgb, h, w) {
+        return Some(r);
+    }
     let be = crate::gpu::active()?;
     let _t = super::ops::timing::start(super::ops::timing::PASS);
     let mut g = Graph {
@@ -335,7 +350,11 @@ pub(crate) fn encode_on_device(e: &EncParts, slot: &PlanSlot, rgb: &[f32], h: us
 impl VaeEncoder {
     /// The encoder's moments (`[h w, 2 latent]` before `quant_conv`) as one device plan.
     fn encode_device(&self, rgb: &[f32], h: usize, w: usize) -> Option<(Vec<f32>, usize, usize)> {
-        let e = EncParts {
+        encode_on_device(&self.parts(), &self.gpu, rgb, h, w)
+    }
+
+    fn parts(&self) -> EncParts<'_> {
+        EncParts {
             conv_in: &self.conv_in,
             downs: self
                 .downs
@@ -347,8 +366,7 @@ impl VaeEncoder {
             mid2: &self.mid2,
             norm_out: &self.norm_out,
             conv_out: &self.conv_out,
-        };
-        encode_on_device(&e, &self.gpu, rgb, h, w)
+        }
     }
 }
 
