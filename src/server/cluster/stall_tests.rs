@@ -97,9 +97,15 @@ fn three(tag: &str, tidy: &mut Tidy) -> (Node, Node, Node) {
         tidy.0.push(d.clone());
         node_in(d, &opts, |_| {})
     };
-    let a = make("a", LIMITS.to_string());
-    let b = make("b", format!("{LIMITS}; model=m={m},device=cpu"));
-    let c = make("c", format!("{LIMITS}; model=m={m},device=cpu"));
+    // (Avoided for ten minutes here, not fifteen seconds: what these tests assert after the
+    // other member's answer is that the member is still avoided, and on a loaded Windows
+    // runner that answer was seen to take longer than the fifteen seconds. Nothing here waits
+    // for the time to be over: a member is trusted again when it generates.)
+    let limits = LIMITS.replace("suspect=15", "suspect=600");
+    assert!(limits.contains("suspect=600"));
+    let a = make("a", limits.clone());
+    let b = make("b", format!("{limits}; model=m={m},device=cpu"));
+    let c = make("c", format!("{limits}; model=m={m},device=cpu"));
     b.join(&a);
     c.join(&a);
     wait_for("everyone sees everyone", || {
@@ -142,7 +148,7 @@ fn a_member_that_makes_no_progress_is_passed_over() {
         "{s}: {}",
         seen_by(&[&a, &b, &c], &b)
     );
-    assert!(s["secs_left"].as_f64().is_some_and(|l| l > 0.0 && l <= 15.0), "{s}");
+    assert!(s["secs_left"].as_f64().is_some_and(|l| l > 0.0 && l <= 600.0), "{s}");
     wait_for("b's request ended", || b.api.requests().is_empty());
     // While it is: the next request does not go there.
     let before = forwarded_to(&a, &b);
