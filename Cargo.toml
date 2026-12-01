@@ -134,7 +134,7 @@ media = [
 ]
 # Fetching models from HuggingFace through rsurl (purecrypto, which rsurl builds on: the sha256
 # of the checkpoints fetched from a plain URL, Demucs).
-hf = ["dep:rsurl", "dep:purecrypto"]
+hf = ["dep:rsurl", "dep:purecrypto", "purecrypto/kdf", "purecrypto/tls", "purecrypto/embedded-roots"]
 # `oxinfer --update`: self-update from the GitHub releases (archives unpacked with compcol and
 # fstool, both pure Rust).
 update = ["hf", "dep:compcol", "dep:fstool"]
@@ -148,7 +148,12 @@ web = ["dep:getrandom"]
 capi = []
 # The OpenAI-compatible server (`oxinfer serve`, `oxinfer::server`): request handling for every
 # model kind, and an HTTP(S) listener through httpsd (not on wasm).
-server = ["dep:httpsd", "dep:purecrypto", "dep:libc"]
+server = ["dep:httpsd", "dep:purecrypto", "purecrypto/kdf", "purecrypto/tls", "purecrypto/embedded-roots", "dep:libc"]
+# Experimental, off by default and not in the release binaries: inference over fully homomorphic
+# encryption (docs/fhe.md). The `fhe` module (CKKS, the encrypted circuits, the prototype models);
+# with `server`, the `/v1/fhe` endpoints behind `oxinfer serve --fhe` and the `oxinfer fhe` client.
+# Alone it takes purecrypto's hashes and random generator only, and builds for wasm32.
+fhe = ["dep:purecrypto"]
 
 [dependencies]
 oxideav-core = { version = "0.1.41", optional = true }
@@ -194,9 +199,10 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 compcol = { version = "0.7.8", default-features = false, features = ["std", "gzip", "zlib", "deflate"], optional = true }
 fstool = { version = "0.5.3", default-features = false, features = ["std", "alloc", "tar", "archive", "gzip"], optional = true }
-# embedded-roots: the public authorities' certificates (the `cacrt` data crate rsurl embeds too), to
-# verify another oxinfer server's certificate (`--peer https://...`, `--server https://...`).
-purecrypto = { version = "0.10.6", default-features = false, features = ["std", "hash", "rng", "kdf", "tls", "embedded-roots"], optional = true }
+# embedded-roots (with kdf and tls, enabled by the `hf` and `server` features): the public
+# authorities' certificates (the `cacrt` data crate rsurl embeds too), to verify another oxinfer
+# server's certificate (`--peer https://...`, `--server https://...`).
+purecrypto = { version = "0.10.6", default-features = false, features = ["std", "hash", "rng"], optional = true }
 rsurl = { version = "0.1.20", default-features = false, features = ["purecrypto-tls", "idn"], optional = true }
 dlsym = { version = "0.1.0", optional = true }
 getrandom = { version = "0.3", default-features = false, optional = true }

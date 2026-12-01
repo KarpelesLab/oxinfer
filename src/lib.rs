@@ -72,6 +72,8 @@ pub mod dspark;
 pub mod embed;
 pub mod embed_gemma2;
 pub mod engine;
+#[cfg(feature = "fhe")]
+pub mod fhe;
 pub mod fish;
 pub mod flux;
 pub mod fsx;
