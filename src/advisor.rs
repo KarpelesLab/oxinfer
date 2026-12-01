@@ -755,8 +755,9 @@ pub const CATALOG: &[Model] = &[
     Model::new("openai/whisper-large-v3", Kind::Speech, 1.55, 3.1, STT),
     Model::new("nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", Kind::Speech, 34.0, 67.5, STT)
         .note("a speech LM (audio encoders in front of Nemotron-H); one segment per file, no timestamps"),
-    Model::new("isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF", Kind::Tts, 3.3, 2.5, &[TextToSpeech]).note("with hubertsiuzdak/snac_24khz"),
-    Model::new("lex-au/Orpheus-3b-FT-Q8_0.gguf", Kind::Tts, 3.3, 4.1, &[TextToSpeech]).note("with hubertsiuzdak/snac_24khz"),
+    Model::new("isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M", Kind::Tts, 3.3, 2.5, &[TextToSpeech])
+        .note("with hubertsiuzdak/snac_24khz"),
+    Model::new("lex-au/Orpheus-3b-FT-Q8_0.gguf:Q8_0", Kind::Tts, 3.3, 4.1, &[TextToSpeech]).note("with hubertsiuzdak/snac_24khz"),
     Model::new("unsloth/orpheus-3b-0.1-ft", Kind::Tts, 3.3, 6.7, &[TextToSpeech]).note("with hubertsiuzdak/snac_24khz"),
     Model::new(
         "unsloth/orpheus-3b-0.1-pretrained",
@@ -822,10 +823,10 @@ pub const CATALOG: &[Model] = &[
         &[TextToImage, ImageToImage],
     )
     .note("with T5-XXL; --no-t5 saves 9.5 GB"),
-    Model::new("city96/FLUX.1-schnell-gguf", Kind::Image, 12.0, 16.6, &[TextToImage])
+    Model::new("city96/FLUX.1-schnell-gguf:Q4_0", Kind::Image, 12.0, 16.6, &[TextToImage])
         .note("Q4_0 transformer + T5 / CLIP / VAE of --base; 4 steps"),
     Model::new(
-        "city96/FLUX.1-dev-gguf",
+        "city96/FLUX.1-dev-gguf:Q4_0",
         Kind::Image,
         12.0,
         16.6,
@@ -833,7 +834,7 @@ pub const CATALOG: &[Model] = &[
     )
     .note("Q4_0 transformer + T5 / CLIP / VAE of --base; LoRAs, Canny / Depth control LoRAs, Redux"),
     Model::new(
-        "QuantStack/FLUX.1-Kontext-dev-GGUF",
+        "QuantStack/FLUX.1-Kontext-dev-GGUF:Q4_0",
         Kind::Image,
         17.0,
         16.6,
@@ -2367,6 +2368,14 @@ mod tests {
                 m.repo
             );
             assert_eq!(CATALOG.iter().filter(|o| o.repo == m.repo).count(), 1, "{}", m.repo);
+            // The id is what a request, `--model` and the GUI's download take as it stands: a
+            // repository of GGUF files is named with the quant of the file (`org/name:QUANT`).
+            let repo = m.repo.split(':').next().unwrap_or(m.repo);
+            assert!(
+                !repo.to_ascii_lowercase().contains("gguf") || m.repo.contains(':'),
+                "{}: a GGUF repository needs its :QUANT",
+                m.repo
+            );
         }
         // Grouped by kind, as the table prints them.
         let kinds: Vec<Kind> = CATALOG.iter().map(|m| m.kind).collect();
@@ -2568,7 +2577,7 @@ mod tests {
         assert_eq!(label(&rows, "Qwen/Qwen3.5-9B", 0), "GPU (CUDA) prefill, CPU decode");
         assert_eq!(label(&rows, "Qwen/Qwen3.5-9B", 1), "GPU (CUDA) prefill + decode");
         assert_eq!(label(&rows, "bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0", 0), "CPU");
-        assert_eq!(label(&rows, "isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF", 0), "CPU");
+        assert_eq!(label(&rows, "isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M", 0), "CPU");
         assert_eq!(label(&rows, "stabilityai/sd-turbo", 0), "GPU (CUDA)");
         // Vulkan: prompt matmuls only.
         let rows = survey(&hw(128.0, Some((GpuKind::Vulkan, "Some GPU", 24.0)), 500.0));
