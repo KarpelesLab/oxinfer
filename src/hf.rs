@@ -483,19 +483,7 @@ pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
     }
     let dir = repo_dir(repo, cache_dir);
     let files = with_listing(repo, &dir, &|list| {
-        let names = match quant {
-            Some(q) => {
-                let (name, mut parts) = gguf_parts(repo, q, list)?;
-                parts.extend(gguf_mmproj(
-                    list,
-                    &name,
-                    &mmprojs_present(&dir, &name),
-                    &crate::pixtral::Mmproj::Auto,
-                ));
-                parts
-            }
-            None => repo_files(repo, list, &mut |name| peek_meta(repo, &dir, list, name), Some(&dir))?,
-        };
+        let names = spec_files(repo, quant, &dir, list, &mut |name| peek_meta(repo, &dir, list, name))?;
         // A file the cache's own listing lacks is one the cache cannot give.
         if let Some(gone) = names.iter().find(|n| is_cached_listing(list) && !list.contains_key(*n)) {
             bail!("{repo}: {gone} is not in the cache");
@@ -515,6 +503,24 @@ pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
         dir,
         files,
     })
+}
+
+/// The files a fetch of `repo` (of its `quant` file for `org/name:QUANT`) into `dir` takes from
+/// `list`: what [`plan`] counts, [`resolve`] fetches and the catalog audit checks.
+fn spec_files(repo: &str, quant: Option<&str>, dir: &Path, list: &Listing, meta: &mut Meta) -> Result<Vec<String>> {
+    match quant {
+        Some(q) => {
+            let (name, mut parts) = gguf_parts(repo, q, list)?;
+            parts.extend(gguf_mmproj(
+                list,
+                &name,
+                &mmprojs_present(dir, &name),
+                &crate::pixtral::Mmproj::Auto,
+            ));
+            Ok(parts)
+        }
+        None => repo_files(repo, list, meta, Some(dir)),
+    }
 }
 
 /// Percent-encodes a repository path for a URL (keeps `/` and unreserved characters).
@@ -1001,8 +1007,24 @@ fn fetch_listed(repo: &str, dir: &Path, list: &Listing, files: &[String]) -> Res
     Ok(())
 }
 
+/// A model family's own repository layout: the files a download of the repository takes, told
+/// from the sorted names of its listing; None when the repository is not that family's.
+type Layout = fn(names: &[&str]) -> Option<Vec<String>>;
+
+/// The families whose repositories are laid out neither as a transformers checkpoint nor as a
+/// diffusers pipeline. Each function is the family's own and stands beside its loader, which
+/// fetches by the same list: a download through the server (the GUI's, a request's, a cluster
+/// member's) and a load from the command line take the same files. A family whose loader calls
+/// [`resolve_files`] with names of its own belongs here.
+const LAYOUTS: &[Layout] = &[crate::voice_isolator::repo_files];
+
 /// The files a fetch of the repository takes (besides the small ones `meta` reads).
 fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -> Result<Vec<String>> {
+    let mut names: Vec<&str> = list.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    if let Some(files) = LAYOUTS.iter().find_map(|layout| layout(&names)) {
+        return Ok(files);
+    }
     if list.contains_key("model_index.json") {
         return diffusers_component_files(list, &[], meta, dir);
     }
@@ -1382,6 +1404,41 @@ mod tests {
             .iter()
             .map(|n| (n.to_string(), (Some(1), Source::Inline(Vec::new()))))
             .collect()
+    }
+
+    /// The files a fetch takes from a listing of `names` (no small file is read).
+    fn files_of(names: &[&str]) -> Result<Vec<String>> {
+        repo_files("org/name", &listing_of(names), &mut |n| bail!("{n}: not to be read"), None)
+    }
+
+    #[test]
+    fn voice_isolator_layout() {
+        // inworld/voice-isolator: two checkpoints at the top level, no config.json.
+        let repo = [
+            ".gitattributes",
+            "LICENSE",
+            "NOTICE",
+            "README.md",
+            "denoiser.safetensors",
+            "denoiser_realtime.safetensors",
+            "docs/assets/architecture-dark.svg",
+        ];
+        assert_eq!(files_of(&repo).unwrap(), ["denoiser.safetensors", "denoiser_realtime.safetensors"]);
+        // What the cache holds after a load of one mode.
+        assert_eq!(
+            files_of(&["denoiser_realtime.safetensors"]).unwrap(),
+            ["denoiser_realtime.safetensors"]
+        );
+        // A transformers checkpoint that happens to hold a file of that name is not one.
+        assert_eq!(
+            files_of(&["config.json", "denoiser.safetensors", "model.safetensors"]).unwrap(),
+            ["config.json", "model.safetensors"]
+        );
+        // The loader's file of each mode is one of those.
+        for mode in [crate::voice_isolator::Mode::Offline, crate::voice_isolator::Mode::Streaming] {
+            assert!(files_of(&repo).unwrap().iter().any(|f| f == mode.file()));
+        }
+        assert!(files_of(&["README.md", "weights.safetensors"]).is_err());
     }
 
     #[test]

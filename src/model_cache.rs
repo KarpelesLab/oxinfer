@@ -36,8 +36,9 @@ pub struct Entry {
     /// The GGUF model files in it (relative paths; vision projectors left out), sorted.
     pub ggufs: Vec<String>,
     /// It holds a model's configuration (`config.json`, `model_index.json`, `modules.json`,
-    /// `meta.yaml`), a GGUF file or the checkpoints of a Demucs model: something a loader can
-    /// open, though weights may still be missing (an interrupted download).
+    /// `meta.yaml`), a GGUF file, a checkpoint of the voice isolator or the checkpoints of a
+    /// Demucs model: something a loader can open, though weights may still be missing (an
+    /// interrupted download).
     pub usable: bool,
 }
 
@@ -103,8 +104,10 @@ pub fn root(cache_dir: Option<&Path>) -> PathBuf {
 }
 
 fn has_config(dir: &Path) -> bool {
+    // (The voice isolator's repository has no configuration: its checkpoints stand for it.)
     ["config.json", "model_index.json", "modules.json", "meta.yaml"]
         .iter()
+        .chain(&crate::voice_isolator::FILES)
         .any(|f| dir.join(f).is_file())
 }
 

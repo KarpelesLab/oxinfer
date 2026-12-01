@@ -56,6 +56,8 @@ pub const OFFLINE_FILE: &str = "denoiser.safetensors";
 pub const REALTIME_FILE: &str = "denoiser_realtime.safetensors";
 /// The repository both checkpoints come from.
 pub const REPO: &str = "inworld/voice-isolator";
+/// The released checkpoints, by [`Mode`]: the offline one, the realtime one.
+pub const FILES: [&str; 2] = [OFFLINE_FILE, REALTIME_FILE];
 /// The model rate.
 pub const SAMPLE_RATE: u32 = 48_000;
 /// The reference's streaming windows (`STREAM_WINDOW_FRAMES`, `STREAM_CROSSFADE_FRAMES`).
@@ -275,6 +277,13 @@ impl Mode {
         match self {
             Mode::Offline => "offline",
             Mode::Streaming => "streaming",
+        }
+    }
+    /// The mode's checkpoint in the repository ([`FILES`]).
+    pub fn file(self) -> &'static str {
+        match self {
+            Mode::Offline => OFFLINE_FILE,
+            Mode::Streaming => REALTIME_FILE,
         }
     }
 }
@@ -1922,7 +1931,7 @@ pub fn is_voice_isolator(path: &Path) -> bool {
                 .is_some_and(|s| s.metadata("format") == Some("inworld-voice-isolation"))
     };
     if path.is_dir() {
-        return [OFFLINE_FILE, REALTIME_FILE].iter().any(|f| file_ok(&path.join(f)));
+        return FILES.iter().any(|f| file_ok(&path.join(f)));
     }
     file_ok(path)
 }
@@ -1933,13 +1942,22 @@ pub fn is_repo_id(spec: &str) -> bool {
     s.eq_ignore_ascii_case(REPO) || s.to_ascii_lowercase().starts_with(&format!("{REPO}/"))
 }
 
+/// The files a download of a voice isolator repository takes, told from the names of its
+/// listing (`names`): the checkpoints of [`FILES`] it has, so that the one model the catalog
+/// lists serves both modes. None for another repository (one with a `config.json`, or without
+/// either checkpoint). A load takes the file of its mode alone ([`resolve`]).
+pub fn repo_files(names: &[&str]) -> Option<Vec<String>> {
+    if names.contains(&"config.json") {
+        return None;
+    }
+    let files: Vec<String> = FILES.iter().filter(|f| names.contains(f)).map(|f| f.to_string()).collect();
+    (!files.is_empty()).then_some(files)
+}
+
 /// The checkpoint file of `spec` for `mode`: a `.safetensors` file as is; in a directory, the
 /// mode's file; a repo id (`inworld/voice-isolator`, or a file of it) fetched into the cache.
 pub fn resolve(spec: &str, mode: Mode, cache_dir: Option<&Path>) -> Result<PathBuf> {
-    let file = match mode {
-        Mode::Offline => OFFLINE_FILE,
-        Mode::Streaming => REALTIME_FILE,
-    };
+    let file = mode.file();
     let p = Path::new(spec);
     if p.is_file() {
         return Ok(p.to_path_buf());
