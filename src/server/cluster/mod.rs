@@ -539,6 +539,10 @@ pub(crate) struct Cluster {
     parked: Condvar,
     /// The cluster port takes no connection ([`ClusterOptions::deaf`]).
     deaf: AtomicBool,
+    /// For tests: how long [`Cluster::join`] waits between the member's answer and taking its
+    /// secret (what telling the members of the cluster it leaves can take).
+    #[cfg(test)]
+    join_pause: Mutex<Duration>,
     api: OnceLock<Weak<Api>>,
     name: Option<String>,
     platform: OnceLock<crate::platform::Platform>,
@@ -756,6 +760,8 @@ impl Cluster {
             }),
             parked: Condvar::new(),
             deaf: AtomicBool::new(opts.deaf),
+            #[cfg(test)]
+            join_pause: Mutex::new(Duration::ZERO),
             api: OnceLock::new(),
             name: super::web::hostname(),
             platform: OnceLock::new(),
@@ -2544,12 +2550,21 @@ impl Cluster {
         };
         let ident = Arc::new(Identity::derive(&secret, &seed)?);
         let mut found = None;
-        match self.dial_addr(&ident, &target, None, "http", &Value::Null, CONNECT) {
+        // This first link only shows that the member answers with that secret: while this node
+        // still holds its own (until the old cluster's members are told, below), its cluster
+        // port answers nobody of the new cluster. So the hello names no port, and the member
+        // does not take this node in from it: it would poll a node that refuses it, find its
+        // one address failing, and drop it as a stranger if the farewells take long. It learns
+        // this node from the first connection made once the secret is in place.
+        let quiet = if same { Value::Null } else { json!({"port": null}) };
+        match self.dial_addr(&ident, &target, None, "http", &quiet, CONNECT) {
             Ok((link, _)) => found = Some(link.peer.clone()),
             Err(e) if e.to_string() == "this node itself" => bail!("{addr} is this node"),
             Err(e) if verify => bail!("{target}: {e}"),
             Err(e) => eprintln!("[cluster: {target} does not answer yet ({e}); it is joined when it does]"),
         }
+        #[cfg(test)]
+        std::thread::sleep(*lock(&self.join_pause));
         if !same {
             // The old cluster's members are told, then forgotten with its secret.
             self.farewell();

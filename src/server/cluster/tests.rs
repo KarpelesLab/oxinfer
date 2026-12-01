@@ -2143,8 +2143,57 @@ fn a_poll_starts_no_thread() {
     assert_eq!(peer.beat().1, left, "a member that left is not polled");
     b.join(&a);
     wait_for("b is back", || up(&a, &b) && up(&b, &a));
-    assert_eq!(count(&a.api.peers.tally.workers), 2);
+    // (One more would be a member dropped and taken in again as it came back: what `a` holds
+    // of it then says why.)
+    assert_eq!(
+        count(&a.api.peers.tally.workers),
+        2,
+        "one poll thread for each stay of the member: {:?}",
+        a.sees(&b.id())
+    );
     assert!(peer_of(&a, &b).is_some_and(|p| Arc::ptr_eq(&p, &peer)) && peer.beat().1 > left);
+}
+
+/// A node that joins is taken in by the member once it holds the cluster's secret, not at the
+/// link by which it first asks whether the member answers with it: until it has told the
+/// members of the cluster it leaves, its own port refuses the new cluster's members. A member
+/// that took it in at that first link polled a node that refused it ("a different cluster
+/// secret"), and, with the tests' patience, dropped it as a stranger and took it in again when
+/// it connected next: a warning, a member that left and joined the map, a second poll thread.
+#[test]
+fn a_node_that_joins_is_met_once_it_has_the_secret() {
+    let mut tidy = Tidy(Vec::new());
+    let a = paced("late-a", "", Duration::from_secs(2), &mut tidy, |_| {});
+    let b = paced("late-b", "", Duration::from_secs(2), &mut tidy, |_| {});
+    // Between the member's answer and the secret: longer than a member keeps a node it never
+    // reached and that does not connect.
+    let patience = a.api.cluster.timing.stranger;
+    *super::lock(&b.api.cluster.join_pause) = patience + Duration::from_millis(600);
+    let body = json!({"addr": a.addr().to_string(), "secret": a.secret()}).to_string();
+    let to = b.addr();
+    std::thread::scope(|s| {
+        let joined = s.spawn(move || request(to, "POST", "/v1/cluster/join", &body));
+        // All that time `a` knows no member, and polls nothing.
+        let t0 = Instant::now();
+        while t0.elapsed() < patience {
+            assert!(
+                super::lock(&a.api.cluster.st).members.is_empty(),
+                "taken in {:?} into the join",
+                t0.elapsed()
+            );
+            assert_eq!(count(&a.api.peers.tally.workers), 0);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (status, out) = joined.join().unwrap();
+        assert_eq!(status, 200, "{out}");
+    });
+    *super::lock(&b.api.cluster.join_pause) = Duration::ZERO;
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    let peer = peer_of(&a, &b).unwrap();
+    // Taken in once, and kept: one poll thread, then and after the time a stranger is given.
+    std::thread::sleep(patience + Duration::from_millis(300));
+    assert!(up(&a, &b) && peer_of(&a, &b).is_some_and(|p| Arc::ptr_eq(&p, &peer)));
+    assert_eq!(count(&a.api.peers.tally.workers), 1, "{:?}", a.sees(&b.id()));
 }
 
 /// Nothing moves: the interval between two polls of a member doubles up to the idle one, the
