@@ -14,10 +14,12 @@ use super::super::lock;
 use super::*;
 
 /// Short limits: 3 s without a first token or between two, 2 s for a request that is never
-/// listed, a load may say nothing for 30 s; a member that made no progress is avoided for 3 s.
+/// listed, a load may say nothing for 30 s; a member that made no progress is avoided for 15 s
+/// (longer than the other member takes to load the model and answer, on a slow machine: what
+/// is asserted after the answer is that the member is still avoided).
 /// (Seconds, not fractions of one: a tiny model's first token takes milliseconds, and was seen
 /// to take more than 1.5 s while every test of this file ran at once beside the others.)
-const LIMITS: &str = "stall_accept=2; stall_first=3; stall_token=3; stall_load=30; suspect=3; failover=2";
+const LIMITS: &str = "stall_accept=2; stall_first=3; stall_token=3; stall_load=30; suspect=15; failover=2";
 
 /// One of these tests at a time: each makes a generation wait on purpose, and what one
 /// measures is not to be another's wait.
@@ -111,7 +113,7 @@ fn a_member_that_makes_no_progress_is_passed_over() {
     // b is suspect on a, with why; its request there was cancelled.
     let s = suspect_of(&a, &b);
     assert!(s["why"].as_str().is_some_and(|w| w.contains("no first token")), "{s}");
-    assert!(s["secs_left"].as_f64().is_some_and(|l| l > 0.0 && l <= 3.0), "{s}");
+    assert!(s["secs_left"].as_f64().is_some_and(|l| l > 0.0 && l <= 15.0), "{s}");
     wait_for("b's request ended", || b.api.requests().is_empty());
     // While it is: the next request does not go there.
     let before = forwarded_to(&a, &b);
