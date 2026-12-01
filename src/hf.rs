@@ -24,6 +24,7 @@ mod audit;
 mod net;
 #[cfg(test)]
 mod offline_tests;
+mod token;
 
 /// `$OXINFER_CACHE`, else `~/.cache/oxinfer/hub` (on iOS, where `HOME` is the app's sandbox:
 /// `Library/Application Support/oxinfer/hub` in it, which the system does not purge).
@@ -577,11 +578,14 @@ fn url_path(s: &str) -> String {
     out
 }
 
+#[cfg(test)]
+pub(crate) use token::{TEST_LOCK as TOKEN_TEST_LOCK, testing as token_testing, with_endpoint};
+pub use token::{TokenCheck, check_token, env_token, set_stored_token};
+
+/// The token sent to the HuggingFace endpoint: the environment's, else the one a server stores
+/// ([`set_stored_token`]).
 fn token() -> Option<String> {
-    std::env::var("HF_TOKEN")
-        .ok()
-        .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok())
-        .filter(|t| !t.is_empty())
+    token::current()
 }
 
 /// The body of a plain GET of `url` (no HuggingFace token), for image URLs in decision requests
@@ -815,11 +819,7 @@ fn list_hf(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Listing> {
     match resp.status {
         200 => {}
         // (Without a token the hub answers 401 for a repository that does not exist, too.)
-        401 | 403 => bail!(
-            "{repo}: access denied (HTTP {}): the repository is gated or private, or there is none of that name. \
-             For a gated one, accept its license on huggingface.co and set HF_TOKEN.",
-            resp.status
-        ),
+        401 | 403 => bail!("{}", token::denied(repo, resp.status)),
         404 => bail!("{repo}: repository not found on {hf}"),
         s if try_later(s) => return Err(net::unreachable(format!("{api}: HTTP {s}"))),
         s => bail!("{api}: HTTP {s}"),
@@ -1052,6 +1052,9 @@ fn peek_meta(repo: &str, dir: &Path, list: &Listing, name: &str) -> Result<Vec<u
             refuse_cache_only(&format!("{repo}/{name}"))?;
             let cfg = net::cfg();
             let resp = net::send(net::request(&cfg, u, cfg.is_hf(u))?, cfg.meta).with_context(|| format!("{repo}/{name}"))?;
+            if cfg.is_hf(u) && matches!(resp.status, 401 | 403) {
+                bail!("{}", token::denied(&format!("{repo}/{name}"), resp.status));
+            }
             if resp.status != 200 {
                 bail!("{repo}/{name}: HTTP {}", resp.status);
             }
@@ -1466,7 +1469,15 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
     );
     let out = net::request(&cfg, url, cfg.is_hf(url))?
         .download_resumable(&path, opts)
-        .map_err(|e| anyhow!("download {repo}/{name}: {e}"))?;
+        .map_err(|e| match e {
+            // The hub lists a gated repository to anyone and refuses its files.
+            rsurl::Error::Status {
+                code: code @ (401 | 403), ..
+            } if cfg.is_hf(url) => {
+                anyhow!("download {}", token::denied(&format!("{repo}/{name}"), code))
+            }
+            e => anyhow!("download {repo}/{name}: {e}"),
+        })?;
     let secs = t0.elapsed().as_secs_f64().max(1e-3);
     if tty {
         eprint!("\r\x1b[K");
