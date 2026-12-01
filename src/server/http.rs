@@ -17,7 +17,7 @@ use httpsd::session::{Session, SessionConfig};
 use httpsd::{Body, Request, Response, StatusCode};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -97,10 +97,64 @@ impl Running {
     }
 }
 
+/// While connections wait for a worker, one that sends nothing is looked at this often, and
+/// closed when it has sent nothing for [`BUSY_GRACE`] (it is between two requests, or has not
+/// sent its first) or for [`BUSY_STALL`] (it stopped in the middle of one).
+const BUSY_POLL: Duration = Duration::from_millis(100);
+const BUSY_GRACE: Duration = Duration::from_secs(1);
+const BUSY_STALL: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// The requests this thread's connections handed to the handler (it runs on the thread
+    /// that feeds the session): how [`serve`] knows that a whole request was just answered.
+    static ANSWERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn answered() -> u64 {
+    ANSWERED.with(std::cell::Cell::get)
+}
+
 /// What the workers share.
 struct Shared {
     tls: Arc<Tls>,
     cfg: SessionConfig,
+    /// The connections accepted that wait for a worker. A worker serves one connection at a
+    /// time, to its end: while some wait, a connection that is between two requests (or has
+    /// not sent its first) is closed instead of being waited on. Otherwise as many clients
+    /// that keep their connection open (a GUI that polls, an SDK's pool) as there are workers
+    /// hold the server: every later connection waits in the queue, unanswered and, each being
+    /// a descriptor, until none is left.
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Shared {
+    fn new(tls: Arc<Tls>, mut cfg: SessionConfig) -> Shared {
+        let handler = cfg.handler.clone();
+        cfg.handler = Arc::new(move |req: &Request| {
+            ANSWERED.with(|n| n.set(n.get().wrapping_add(1)));
+            handler.handle(req)
+        });
+        Shared {
+            tls,
+            cfg,
+            waiting: Arc::default(),
+        }
+    }
+
+    /// Whether other connections wait for a worker.
+    fn busy(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) > 0
+    }
+}
+
+/// How many accepted connections may wait for a worker: each holds a descriptor, so never more
+/// than a quarter of those the process may have.
+fn queue_len(workers: usize) -> usize {
+    let n = workers.saturating_mul(64).clamp(256, 4096);
+    match super::fdlimit::limits() {
+        Some((soft, _)) => n.min((soft / 4).clamp(16, 4096) as usize),
+        None => n,
+    }
 }
 
 /// Starts serving `api` on [`super::ServerOptions::listen`] and
@@ -137,11 +191,11 @@ pub fn start(api: Arc<Api>) -> Result<Running> {
     let mut cfg = SessionConfig::new(Arc::new(move |req: &Request| handle(&handler_api, &handler_tls, req)));
     cfg.limits.max_body_bytes = o.max_body;
     cfg.server_name = Some(format!("oxinfer/{}", env!("CARGO_PKG_VERSION")));
-    let shared = Arc::new(Shared { tls: tls.clone(), cfg });
+    let shared = Arc::new(Shared::new(tls.clone(), cfg));
     let shutdown = Arc::new(AtomicBool::new(false));
     let workers = o.workers.max(2);
     // Accepted connections that wait for a worker: bounded, since each holds a descriptor.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(workers.saturating_mul(64).clamp(256, 4096));
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(queue_len(workers));
     let rx = Arc::new(Mutex::new(rx));
     let mut pool = Vec::new();
     for i in 0..workers {
@@ -154,11 +208,11 @@ pub fn start(api: Arc<Api>) -> Result<Running> {
     }
     let mut accepting = Vec::new();
     for l in sockets {
-        let (tx, shutdown) = (tx.clone(), shutdown.clone());
+        let (tx, shutdown, waiting) = (tx.clone(), shutdown.clone(), shared.waiting.clone());
         accepting.push(
             std::thread::Builder::new()
                 .name("oxinfer-http".into())
-                .spawn(move || accept(l, tx, shutdown))?,
+                .spawn(move || accept(l, tx, waiting, shutdown))?,
         );
     }
     drop(tx);
@@ -218,7 +272,7 @@ fn upkeep(api: &Arc<Api>, tls: &Arc<Tls>, shutdown: &Arc<AtomicBool>) {
 /// How long a listener waits after an accept that failed, at first and at most.
 const ACCEPT_BACKOFF: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
 
-fn accept(listener: TcpListener, tx: SyncSender<TcpStream>, shutdown: Arc<AtomicBool>) {
+fn accept(listener: TcpListener, tx: SyncSender<TcpStream>, waiting: Arc<AtomicUsize>, shutdown: Arc<AtomicBool>) {
     let mut last_error = None::<Instant>;
     let mut backoff = ACCEPT_BACKOFF.0;
     // A descriptor kept in reserve for the day none is left ([`shed`]).
@@ -229,7 +283,10 @@ fn accept(listener: TcpListener, tx: SyncSender<TcpStream>, shutdown: Arc<Atomic
                 backoff = ACCEPT_BACKOFF.0;
                 // (Winsock hands the listener's non-blocking flag to the accepted socket.)
                 let _ = stream.set_nonblocking(false);
+                // (Counted before it is queued: the workers see it wait from now.)
+                waiting.fetch_add(1, Ordering::Relaxed);
                 if tx.send(stream).is_err() {
+                    waiting.fetch_sub(1, Ordering::Relaxed);
                     break;
                 }
             }
@@ -276,6 +333,7 @@ fn worker(rx: Arc<Mutex<Receiver<TcpStream>>>, shared: Arc<Shared>) {
             Err(_) => return,
         };
         let Ok(stream) = next else { return };
+        shared.waiting.fetch_sub(1, Ordering::Relaxed);
         // A panic while serving one client does not take the worker with it.
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| connection(stream, &shared, IO_TIMEOUT))).is_err() {
             eprintln!("[HTTP: a worker recovered from a panic while serving a connection]");
@@ -290,18 +348,18 @@ fn connection(mut stream: TcpStream, shared: &Shared, idle: Duration) -> std::io
     let _ = stream.set_read_timeout(Some(idle));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     if !shared.tls.enabled() {
-        return serve(&mut stream, &mut Session::plain(shared.cfg.clone()), &[], idle);
+        return serve(&mut stream, &mut Session::plain(shared.cfg.clone()), &[], idle, shared);
     }
     // The first bytes, read (not peeked: every platform's sockets can) and handed on. A
     // connection that sends none within the idle time ends here.
     let mut first = vec![0u8; MAX_HELLO];
-    let n = stream.read(&mut first)?;
+    let n = read_idle(&mut stream, shared, &mut first, idle, BUSY_GRACE)?;
     if n == 0 {
         return Ok(());
     }
     first.truncate(n);
     if first[0] != 0x16 {
-        return serve(&mut stream, &mut Session::plain(shared.cfg.clone()), &first, idle);
+        return serve(&mut stream, &mut Session::plain(shared.cfg.clone()), &first, idle, shared);
     }
     // TLS: the whole first message, to know the name asked for before a certificate is shown.
     let deadline = Instant::now() + HELLO_DEADLINE.min(idle);
@@ -345,7 +403,32 @@ fn connection(mut stream: TcpStream, shared: &Shared, idle: Duration) -> std::io
     // name whose certificate it does not accept could no longer be let in.)
     cfg.hsts = trusted.then(|| tls::HSTS.to_string());
     let tls_stream = identity.acceptor.accept().map_err(|e| std::io::Error::other(e.to_string()))?;
-    serve(&mut stream, &mut Session::tls(cfg, tls_stream), &first, idle)
+    serve(&mut stream, &mut Session::tls(cfg, tls_stream), &first, idle, shared)
+}
+
+/// The next bytes of a connection, waited for `idle` at most. While other connections wait for
+/// a worker ([`Shared::busy`]) it is not waited on beyond `grace`: 0 comes back, as when the
+/// client closes, and the connection ends. A client that kept it open for its next request
+/// opens another, as it does when a server closes an idle connection, and takes its turn.
+fn read_idle(stream: &mut TcpStream, shared: &Shared, buf: &mut [u8], idle: Duration, grace: Duration) -> std::io::Result<usize> {
+    let began = Instant::now();
+    let r = loop {
+        let left = idle.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            break Err(ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left.min(BUSY_POLL)))?;
+        match stream.read(buf) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                if shared.busy() && began.elapsed() >= grace {
+                    break Ok(0);
+                }
+            }
+            r => break r,
+        }
+    };
+    let _ = stream.set_read_timeout(Some(idle));
+    r
 }
 
 /// The handshake of a TLS-ALPN-01 challenge (RFC 8737): the certificate of `config` is shown
@@ -411,8 +494,10 @@ impl Wake {
 /// it already: httpsd's own loop for its blocking listeners (`rt::common::serve_blocking`,
 /// which it keeps to itself). TLS is inside the session, so the same loop serves both. A client
 /// must send [`MIN_PROGRESS`] bytes within each `window`, except while it waits (the handler
-/// runs, a body streams).
-fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: Duration) -> std::io::Result<()> {
+/// runs, a body streams). While others wait for a worker, a connection that is between two
+/// requests is not kept, and one that falls silent in the middle of a request is not waited on
+/// for long ([`read_idle`]).
+fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: Duration, shared: &Shared) -> std::io::Result<()> {
     session.set_addrs(stream.peer_addr().ok(), stream.local_addr().ok());
     let wake = Arc::new(Wake::default());
     {
@@ -424,16 +509,25 @@ fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: 
     let mut probing = false;
     let mut window_deadline = Instant::now() + window;
     let mut window_bytes = 0usize;
+    // Nothing is under way: no request was begun, or the last one was answered (its response
+    // may still stream). `asked`: a request was answered in this turn of the loop.
+    let mut between = true;
     // (The handler runs inside `received`: its time is not the client's.)
-    let feed = |session: &mut Session, data: &[u8], deadline: &mut Instant| {
+    let feed = |session: &mut Session, data: &[u8], deadline: &mut Instant, between: &mut bool, asked: &mut bool| {
         let started = Instant::now();
+        let (before, shaking) = (answered(), session.handshaking());
         let r = session.received(data);
         *deadline += started.elapsed();
+        // A whole request went to the handler, or the TLS handshake just ended: the client
+        // owes nothing and is owed nothing. Anything else is a part of something.
+        *asked = answered() != before;
+        *between = *asked || (shaking && !session.handshaking());
         r
     };
     loop {
+        let mut asked = false;
         let received = if !pending.is_empty() {
-            let r = feed(session, pending, &mut window_deadline);
+            let r = feed(session, pending, &mut window_deadline, &mut between, &mut asked);
             window_bytes = window_bytes.saturating_add(pending.len());
             pending = &[];
             r
@@ -451,7 +545,7 @@ fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: 
                 Ok(0) => break,
                 Ok(n) => {
                     window_bytes = n;
-                    feed(session, &buf[..n], &mut window_deadline)
+                    feed(session, &buf[..n], &mut window_deadline, &mut between, &mut asked)
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => Ok(()),
                 Err(e) => return Err(e),
@@ -461,12 +555,13 @@ fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: 
                 let _ = stream.set_read_timeout(Some(window));
                 probing = false;
             }
-            let n = stream.read(&mut buf)?;
+            let grace = if between { BUSY_GRACE } else { BUSY_STALL };
+            let n = read_idle(stream, shared, &mut buf, window, grace)?;
             if n == 0 {
                 break;
             }
             window_bytes = window_bytes.saturating_add(n);
-            feed(session, &buf[..n], &mut window_deadline)
+            feed(session, &buf[..n], &mut window_deadline, &mut between, &mut asked)
         };
         if window_bytes >= MIN_PROGRESS {
             window_deadline = Instant::now() + window;
@@ -490,6 +585,11 @@ fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: 
         }
         received.map_err(|e| std::io::Error::other(e.to_string()))?;
         if session.wants_close() {
+            break;
+        }
+        // A request was answered in full and others wait for a worker: they are not made to
+        // wait for this client's next one.
+        if asked && !session.is_streaming() && shared.busy() {
             break;
         }
     }

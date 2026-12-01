@@ -188,10 +188,7 @@ fn mini(o: &ServerOptions, idle: Duration, handler: impl Fn(&Request) -> Respons
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let tls = Tls::new(o, vec![Bound { addr, public: addr.port() }]).unwrap();
-    let shared = Arc::new(Shared {
-        tls: tls.clone(),
-        cfg: SessionConfig::new(Arc::new(handler)),
-    });
+    let shared = Arc::new(Shared::new(tls.clone(), SessionConfig::new(Arc::new(handler))));
     std::thread::spawn(move || {
         for stream in l.incoming().flatten() {
             let shared = shared.clone();
