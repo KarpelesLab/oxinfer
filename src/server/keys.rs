@@ -829,14 +829,7 @@ pub(crate) fn route(api: &Api, req: &ApiRequest, path: &str) -> Option<ApiResult
     };
     // A change is told to the members of the cluster at once, not at their next poll (a
     // revoked key is good on a member until that member hears of it).
-    let tell = || {
-        if api.peers.any() {
-            let peers = api.peers.clone();
-            let _ = std::thread::Builder::new()
-                .name("oxinfer-keys".into())
-                .spawn(move || peers.refresh());
-        }
-    };
+    let tell = || api.peers.nudge();
     let revoke = |which: &str| -> ApiResult<Output> {
         let r = api.keys.revoke(which)?;
         tell();

@@ -1993,3 +1993,270 @@ fn a_published_release_and_its_switches() {
     remove(vec![alone, off, equal]);
     std::fs::remove_dir_all(&feeds).ok();
 }
+
+// ---- the pace of the polls ---------------------------------------------------------------------
+
+/// The fast interval of the tests' timing.
+const FAST: Duration = Duration::from_millis(150);
+
+/// The directories a test made, removed when it ends, passed or not (declared before the
+/// nodes, so dropped after them).
+struct Tidy(Vec<PathBuf>);
+
+impl Drop for Tidy {
+    fn drop(&mut self) {
+        for d in &self.0 {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// A node whose idle heartbeat is `idle`, and which keeps the fast interval for 300 ms after
+/// the membership changed.
+fn paced(tag: &str, opts: &str, idle: Duration, tidy: &mut Tidy, tune: impl FnOnce(&mut ServerOptions)) -> Node {
+    let dir = state_dir(tag);
+    tidy.0.push(dir.clone());
+    node_in(dir, opts, |o| {
+        o.cluster.idle = Some(idle);
+        o.cluster.settle = Some(Duration::from_millis(300));
+        tune(o);
+    })
+}
+
+/// `n`'s side of member `other`, read in the process (a request for the view would count as a
+/// client watching, and keep the fast interval).
+fn peer_of(n: &Node, other: &Node) -> Option<Arc<super::super::peer::Peer>> {
+    super::lock(&n.api.cluster.st).members.get(&other.id()).map(|m| m.peer.clone())
+}
+
+fn reaches(n: &Node, other: &Node) -> bool {
+    peer_of(n, other).is_some_and(|p| p.is_up())
+}
+
+/// The interval `n` polls `other` at now.
+fn every(n: &Node, other: &Node) -> Option<Duration> {
+    peer_of(n, other).map(|p| p.beat().0)
+}
+
+fn polls(n: &Node, other: &Node) -> u64 {
+    peer_of(n, other).map_or(0, |p| p.beat().1)
+}
+
+/// Whether `n`'s next poll of `other` is more than `d` away.
+fn next_poll_after(n: &Node, other: &Node, d: Duration) -> bool {
+    peer_of(n, other).and_then(|p| p.due_in()).is_some_and(|left| left > d)
+}
+
+/// Whether `n` holds that `other` has model `id` loaded.
+fn knows_loaded(n: &Node, other: &Node, id: &str) -> bool {
+    peer_of(n, other).and_then(|p| p.raw()).is_some_and(|r| {
+        r["models"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|x| x["id"] == id && x["loaded"] == true))
+    })
+}
+
+fn count(a: &std::sync::atomic::AtomicU64) -> u64 {
+    a.load(Ordering::Relaxed)
+}
+
+/// A member is polled by one thread, the same from poll to poll, and the probes of its
+/// addresses and the connections served run on threads that are used again: forty polls and
+/// more than a dozen probes and connections start no thread.
+#[test]
+fn a_poll_starts_no_thread() {
+    let mut tidy = Tidy(Vec::new());
+    let a = paced("thread-a", "", Duration::from_secs(2), &mut tidy, |_| {});
+    let b = paced("thread-b", "", Duration::from_secs(2), &mut tidy, |_| {});
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    // (The first probes, and the connections they and the polls arrive on, have their threads.)
+    let pool = &a.api.cluster.pool;
+    wait_for("the first probes are done", || {
+        a.cluster();
+        pool.counts().1 >= 8
+    });
+    let peer = peer_of(&a, &b).unwrap();
+    let (_, polls0, thread0) = peer.beat();
+    let (threads0, jobs0) = pool.counts();
+    assert!(thread0.is_some());
+    assert_eq!(count(&a.api.peers.tally.workers), 1);
+    // (A client reads the view all along: the polls stay at the fast interval.)
+    wait_for("forty more polls and a dozen more jobs", || {
+        a.cluster();
+        peer.beat().1 >= polls0 + 40 && pool.counts().1 >= jobs0 + 12
+    });
+    let (_, polls1, thread1) = peer.beat();
+    assert_eq!(thread1, thread0, "the same thread polled {} times", polls1 - polls0);
+    assert_eq!(count(&a.api.peers.tally.workers), 1, "one poll thread for the one member");
+    // (Two jobs that had not run at once before may: at most a thread or two, not one a job.)
+    let (threads1, jobs1) = pool.counts();
+    assert!(
+        threads1 <= threads0 + 2 && threads1 <= 8,
+        "{} jobs on {threads1} threads ({threads0} before)",
+        jobs1 - jobs0
+    );
+    // The member leaves: its poll thread ends, and one is started when it is back.
+    assert_eq!(request(b.addr(), "POST", "/v1/cluster/leave", "{}").0, 200);
+    wait_for("b is forgotten", || a.sees(&b.id()).is_none());
+    let left = peer.beat().1;
+    std::thread::sleep(FAST * 4);
+    assert_eq!(peer.beat().1, left, "a member that left is not polled");
+    b.join(&a);
+    wait_for("b is back", || up(&a, &b) && up(&b, &a));
+    assert_eq!(count(&a.api.peers.tally.workers), 2);
+    assert!(peer_of(&a, &b).is_some_and(|p| Arc::ptr_eq(&p, &peer)) && peer.beat().1 > left);
+}
+
+/// Nothing moves: the interval between two polls of a member doubles up to the idle one, the
+/// members stay up between two slow polls, and a client that reads the view brings the fast
+/// interval back at once, on the member it reads.
+#[test]
+fn an_idle_cluster_slows_down_and_wakes() {
+    let idle = Duration::from_secs(2);
+    let mut tidy = Tidy(Vec::new());
+    let a = paced("idle-a", "", idle, &mut tidy, |_| {});
+    let b = paced("idle-b", "", idle, &mut tidy, |_| {});
+    b.join(&a);
+    wait_for("a and b reach each other", || reaches(&a, &b) && reaches(&b, &a));
+    wait_for("the polls slow down to the idle interval", || {
+        every(&a, &b) == Some(idle) && every(&b, &a) == Some(idle)
+    });
+    // One and a half idle intervals: a poll or two each way (twenty at the fast interval),
+    // and neither member is ever seen down in between.
+    let (t0, a0, b0) = (Instant::now(), polls(&a, &b), polls(&b, &a));
+    while t0.elapsed() < idle * 3 / 2 {
+        assert!(reaches(&a, &b) && reaches(&b, &a), "a member was down between two slow polls");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let (na, nb) = (polls(&a, &b) - a0, polls(&b, &a) - b0);
+    assert!(
+        (1..=3).contains(&na) && (1..=3).contains(&nb),
+        "{na} and {nb} polls in {:?}",
+        t0.elapsed()
+    );
+    assert_eq!((every(&a, &b), every(&b, &a)), (Some(idle), Some(idle)));
+    // A client reads a's view: a polls at the fast interval again, well before its next slow
+    // poll; b, which nobody reads, does not.
+    let t0 = Instant::now();
+    a.cluster();
+    wait_for("a polls fast again", || every(&a, &b) == Some(FAST));
+    assert!(t0.elapsed() < idle / 2, "{:?}", t0.elapsed());
+    assert_eq!(every(&b, &a), Some(idle));
+    // Nobody reads any more: slow again.
+    wait_for("a slows down again", || every(&a, &b) == Some(idle));
+}
+
+/// What changes on a member reaches the others at once, not at their next slow poll: a model
+/// loaded on one is known loaded on the other within a second, while the next polls were more
+/// than three seconds away. And the first request after a quiet time goes where it should: the
+/// member that was asked asks the other for its state first.
+#[test]
+fn a_change_is_told_at_once() {
+    let mut tidy = Tidy(Vec::new());
+    let model = tiny_chat("pace-push");
+    tidy.0.push(model.clone());
+    let opts = format!("model=m={},device=cpu", model.display());
+    let idle = Duration::from_secs(30);
+    let a = paced("push-a", &opts, idle, &mut tidy, |_| {});
+    let b = paced("push-b", &opts, idle, &mut tidy, |_| {});
+    b.join(&a);
+    wait_for("a and b reach each other", || reaches(&a, &b) && reaches(&b, &a));
+    let far = Duration::from_secs(3);
+    wait_for("the next polls are far away", || {
+        next_poll_after(&a, &b, far) && next_poll_after(&b, &a, far)
+    });
+    assert!(!knows_loaded(&a, &b, "m"));
+    // b is asked for the model, directly: it loads it.
+    let (status, out) = chat(b.addr(), "m", "hello");
+    assert_eq!(status, 200, "{out}");
+    let t0 = Instant::now();
+    wait_for("a knows that b has it loaded", || knows_loaded(&a, &b, "m"));
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    assert!(count(&b.api.peers.tally.pushes) > 0, "b told a");
+    assert!(a.api.models().iter().all(|x| !x.2), "nothing is loaded on a");
+    // Quiet again, and what a holds of b is older than a fast poll would leave it.
+    let near = Duration::from_secs(1);
+    wait_for("quiet again", || next_poll_after(&a, &b, near) && next_poll_after(&b, &a, near));
+    std::thread::sleep(FAST * 3);
+    let peer = peer_of(&a, &b).unwrap();
+    let (asked0, sent0, polls0) = (count(&a.api.peers.tally.on_demand), peer.counters().0, peer.beat().1);
+    // a is asked: both list the model, b has it loaded, so b runs it. a asked b first.
+    let (status, out) = chat(a.addr(), "m", "hello again");
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(peer.counters().0, sent0 + 1, "the request went to b");
+    assert!(a.api.models().iter().all(|x| !x.2), "and was not loaded on a");
+    assert_eq!(
+        count(&a.api.peers.tally.on_demand),
+        asked0 + 1,
+        "a asked b for its state before deciding"
+    );
+    assert!(peer.beat().1 > polls0);
+}
+
+/// A member that dies while the cluster is idle is found out at the next slow poll: within the
+/// idle interval, and the moment it takes a connection to fail (none, on loopback).
+#[test]
+fn a_member_that_dies_while_idle() {
+    let idle = Duration::from_secs(2);
+    let mut tidy = Tidy(Vec::new());
+    let a = paced("dies-a", "", idle, &mut tidy, |_| {});
+    let mut b = paced("dies-b", "", idle, &mut tidy, |_| {});
+    b.join(&a);
+    wait_for("a and b reach each other", || reaches(&a, &b) && reaches(&b, &a));
+    wait_for("the polls slow down to the idle interval", || {
+        every(&a, &b) == Some(idle) && every(&b, &a) == Some(idle)
+    });
+    let t0 = Instant::now();
+    b.stop();
+    wait_for("a finds b gone", || !reaches(&a, &b));
+    assert!(t0.elapsed() < idle + Duration::from_secs(1), "{:?}", t0.elapsed());
+    // A member that stopped answering: asked at the fast interval again for a while.
+    wait_for("a polls b fast", || every(&a, &b) == Some(FAST));
+    wait_for("and shows it down", || a.sees(&b.id()).is_some_and(|m| m["state"] == "down"));
+}
+
+/// A member that behaves as a release from before this (it tells nothing by itself, and polls
+/// every member at the fast interval) and a current one: each polls the other at the fast
+/// interval for good, requests are routed between them, and what changes on either reaches the
+/// other within a few polls.
+#[test]
+fn a_member_from_before_the_push() {
+    let mut tidy = Tidy(Vec::new());
+    let model = tiny_chat("pace-old");
+    tidy.0.push(model.clone());
+    let idle = Duration::from_secs(30);
+    let a = paced("old-a", "", idle, &mut tidy, |_| {});
+    let b = paced("old-b", &format!("model=m={},device=cpu", model.display()), idle, &mut tidy, |o| {
+        o.cluster.no_push = true
+    });
+    b.join(&a);
+    wait_for("a and b reach each other", || reaches(&a, &b) && reaches(&b, &a));
+    // Well after the membership settled: neither slows down.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((every(&a, &b), every(&b, &a)), (Some(FAST), Some(FAST)));
+    let said = |n: &Node, other: &Node| peer_of(n, other).and_then(|p| p.raw()).map(|r| r["node"]["push"].clone());
+    assert_eq!((said(&a, &b), said(&b, &a)), (Some(Value::Null), Some(json!(true))));
+    let (pa, pb) = (polls(&a, &b), polls(&b, &a));
+    // A model only the older member lists, asked of the current one: run by the older one.
+    let (status, out) = chat(a.addr(), "m", "hello");
+    assert_eq!(status, 200, "{out}");
+    assert!(b.api.models().iter().any(|x| x.0 == "m" && x.2), "m was loaded on b");
+    let t0 = Instant::now();
+    wait_for("a knows that b has it loaded", || knows_loaded(&a, &b, "m"));
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    // The current member's state reaches the older one by its polls, as before.
+    wait_for("b counts a's forwarded request", || {
+        peer_of(&b, &a)
+            .and_then(|p| p.raw())
+            .is_some_and(|r| r["load"]["tokens_total"].is_u64())
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        polls(&a, &b) >= pa + 3 && polls(&b, &a) >= pb + 3,
+        "both go on polling at the fast interval"
+    );
+    assert_eq!((every(&a, &b), every(&b, &a)), (Some(FAST), Some(FAST)));
+    // Nothing was told at once in either direction: the older member does not take it.
+    assert_eq!((count(&a.api.peers.tally.pushes), count(&b.api.peers.tally.pushes)), (0, 0));
+}

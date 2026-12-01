@@ -768,10 +768,7 @@ fn ask(api: &Api, id: &str, path: &str, body: &Value) -> ApiResult<Value> {
 
 /// The members' state again now, not at the next poll: what was just asked of one shows.
 fn refresh_later(api: &Arc<Api>) {
-    let api = api.clone();
-    let _ = std::thread::Builder::new()
-        .name("oxinfer-cluster-refresh".into())
-        .spawn(move || api.peers.refresh());
+    api.peers.nudge();
 }
 
 fn json_ok(v: Value) -> ApiResult<Output> {
@@ -814,6 +811,8 @@ fn query_places(api: &Api, seats: &[Seat], b: &Value) -> ApiResult<Ranked> {
 }
 
 fn load(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
+    // (Where it goes is decided on what the members say now: their memory, their files.)
+    api.peers.freshen(api);
     let seats = seats(api);
     let ranked = query_places(api, &seats, b)?;
     let named = text(b, "member").filter(|m| !m.is_empty());
@@ -848,7 +847,7 @@ fn unload(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
     let id = text(b, "id")
         .or_else(|| text(b, "model"))
         .ok_or_else(|| ApiError::bad("models/unload: no \"id\"").param("id"))?;
-    // What the members say now, not two seconds ago: a model a request just had loaded on
+    // What the members say now, not a moment ago: a model a request just had loaded on
     // another member is found there.
     if api.cluster.others() > 0 && text(b, "member").is_none_or(str::is_empty) {
         api.peers.refresh();
@@ -918,6 +917,7 @@ fn unload(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
 }
 
 fn download(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
+    api.peers.freshen(api);
     let model = text(b, "model")
         .or_else(|| text(b, "spec"))
         .ok_or_else(|| ApiError::bad("downloads: no \"model\"").param("model"))?;
@@ -1037,18 +1037,23 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
         Ok(b)
     };
     Some((|| match rest {
+        // (A client that reads the list, the GUI's pages above all, keeps the members polled
+        // at the fast interval: what it shows is as current as it was.)
         "models" if get => {
             api.manage(req, false)?;
+            api.cluster.watch(api);
             json_ok(catalogue(api))
         }
         "downloads" if get => {
             api.manage(req, false)?;
+            api.cluster.watch(api);
             json_ok(json!({"data": catalogue(api)["downloads"]}))
         }
         "models/place" if post => {
             operator(true)?;
             let b = body()?;
             let spec = web::load_spec(&b)?;
+            api.peers.freshen(api);
             let seats = seats(api);
             let ranked = query_places(api, &seats, &b)?;
             let (have, to, total) = download_places(&seats, web::base_of(&spec.source), b.get("total").and_then(Value::as_u64));

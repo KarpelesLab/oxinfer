@@ -959,10 +959,18 @@ impl Api {
                 }
             }
         });
+        // A request that begins or ends may be a change the members are told of at once.
+        let cluster = Arc::downgrade(&api.cluster);
+        api.activity.on_change(Box::new(move || {
+            if let Some(c) = cluster.upgrade() {
+                c.stir();
+            }
+        }));
         api.cluster.attach(&api)?;
-        // The peers' state before the first request, then kept current.
+        // The peers' state before the first request, then kept current: each peer by a thread
+        // of its own.
+        api.peers.start();
         api.peers.refresh();
-        peer::spawn_poller(&api);
         if api.opts.preload {
             api.models.preload()?;
         } else if api.opts.download {
@@ -1099,8 +1107,9 @@ impl Api {
         self.cluster.shutdown();
     }
 
-    /// Asks the peers ([`ServerOptions::peers`]) for their state now, instead of at the next
-    /// poll (every two seconds): their models, load and free memory.
+    /// Asks the peers ([`ServerOptions::peers`]) and the cluster's members for their state
+    /// now, instead of at the next poll, and waits for the answers: their models, load and
+    /// free memory.
     pub fn refresh_peers(&self) {
         self.peers.refresh();
     }
@@ -1125,7 +1134,7 @@ impl Api {
         };
         // The GUI's files and its polling would drown the log; so would a front's polls of this
         // peer (every two seconds).
-        // So would the cluster members' own traffic (their state every two seconds, pings).
+        // So would the cluster members' own traffic (their state at each poll, pings).
         let quiet = ((req.method.eq_ignore_ascii_case("GET")
             && ((self.web.is_some() && !req.path.starts_with("/v1/")) || req.path.trim_end_matches('/') == "/v1/cluster"))
             || (req.cluster.is_some() && req.path.starts_with("/v1/cluster/")))
@@ -1460,6 +1469,11 @@ impl Api {
             "/v1/models" if get => Ok(Output::Full(ApiResponse::json(200, &self.models_json()))),
             // What this machine tells the servers that name it as a peer (docs/cluster.md).
             "/v1/cluster" if get => {
+                // A client that reads the view (not a member, nor a front's poll of this peer)
+                // keeps the members polled at the fast interval.
+                if req.cluster.is_none() && req.forwarded.is_none() {
+                    self.cluster.watch(self);
+                }
                 let mut node = peer::node_json(self);
                 node["cluster"] = self.cluster.view(self, &node);
                 Ok(Output::Full(ApiResponse::json(200, &node)))
@@ -1646,12 +1660,7 @@ impl Api {
 
     /// Polls the members of the cluster now, which carries this server's keys to them.
     fn tell_keys(&self) {
-        if self.peers.any() {
-            let peers = self.peers.clone();
-            let _ = std::thread::Builder::new()
-                .name("oxinfer-keys".into())
-                .spawn(move || peers.refresh());
-        }
+        self.peers.nudge();
     }
 
     /// Whether a request without a key is refused: the server has its own key

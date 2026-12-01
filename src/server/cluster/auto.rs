@@ -148,6 +148,31 @@ impl Auto {
         })
     }
 
+    /// Where the node is in updating itself (`current` when it is not).
+    pub fn upgrade_state(&self) -> &'static str {
+        match lock(&self.st).upgrade_state {
+            "" => "current",
+            s => s,
+        }
+    }
+
+    /// Whether something of the cluster's own is under way here: the node drains or updates,
+    /// or is about to (its turn among the members is being settled), or is half of a split
+    /// that is set up (the other half is watched for: [`Cluster::gone`]).
+    pub fn moving(&self) -> bool {
+        let st = lock(&self.st);
+        st.draining
+            || st.upgrading
+            || matches!(st.upgrade_state, "ready" | "draining" | "upgrading")
+            || !st.fronts.is_empty()
+            || !st.tails.is_empty()
+    }
+
+    /// The last layers held here for other members.
+    pub fn tail_count(&self) -> usize {
+        lock(&self.st).tails.iter().filter(|t| t.bytes.load(Ordering::Relaxed) > 0).count()
+    }
+
     pub fn tail_bytes(&self) -> u64 {
         lock(&self.st).tails.iter().map(|t| t.bytes.load(Ordering::Relaxed)).sum()
     }
@@ -341,6 +366,8 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str, here: bool
     if whole <= budget {
         return Ok(());
     }
+    // (What the members said a while ago is asked again first: who has it loaded, who has room.)
+    api.peers.freshen(api);
     let members = members_up(c);
     // A member that has it loaded (a split's front, say) takes the request: the plan routes
     // there.

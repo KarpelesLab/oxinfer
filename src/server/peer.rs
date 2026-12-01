@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 /// The header of a request another oxinfer server forwarded (its value: that server's name for
@@ -41,8 +41,11 @@ pub(crate) fn for_user(name: &str) -> bool {
 const CONNECT: Duration = Duration::from_secs(2);
 /// The longest a peer may take to answer `GET /v1/cluster`, and to take a request's bytes.
 const ANSWER: Duration = Duration::from_secs(3);
-/// How often the peers are asked for their state.
+/// How often a peer is asked for its state: a static peer always, a cluster member while
+/// something is in motion ([`Peer::pace`]: an idle cluster settles to a slower heartbeat).
 pub(crate) const POLL: Duration = Duration::from_secs(2);
+/// The longest [`Peers::refresh`] waits for the polls it asked for.
+const REFRESH: Duration = Duration::from_secs(30);
 /// A peer that has not answered for this long has the requests forwarded to it ended.
 const STALLED: Duration = Duration::from_secs(30);
 /// Connections to a peer kept open after a forwarded request, and for how long: a request sent
@@ -194,6 +197,15 @@ struct Info {
     /// Memory it can still give to models, and its budget for them.
     free: Option<u64>,
     budget: Option<u64>,
+    /// A member that sends its own state with its polls and takes this server's with ours
+    /// (`node.push`): it need not be asked every two seconds to be current.
+    pushes: bool,
+    /// It said something is in motion on it (`node.moving`): a request, a load, a download, a
+    /// split, an update.
+    moving: bool,
+    /// Which of its states this is (`node.seq`: its start, a count): an older one that arrives
+    /// after a newer one is dropped.
+    seq: Option<(u64, u64)>,
     /// All it said (a cluster member's advertisement: docs/cluster.md).
     raw: Value,
 }
@@ -210,6 +222,45 @@ struct State {
     silent_since: Option<Instant>,
     /// Checked to refuse requests without a key (again after each outage).
     key_checked: bool,
+    /// When it last went from answering to not answering or back (None: not polled yet).
+    changed: Option<Instant>,
+}
+
+/// What paces a peer's polls. Its worker thread waits here for the next one; `want`, `begun`
+/// and `done` count the polls asked for now ([`Peer::kick`]), so that who asks can wait for the
+/// answer ([`Peer::wait`]).
+struct Pace {
+    want: u64,
+    begun: u64,
+    done: u64,
+    /// The worker thread exists.
+    running: bool,
+    /// The peer left (its worker ends until it is back), or is no more.
+    gone: bool,
+    stop: bool,
+    /// The interval after the last poll, and when the next one is due.
+    every: Duration,
+    due: Option<Instant>,
+    polls: u64,
+    /// The thread that made the last poll.
+    thread: Option<std::thread::ThreadId>,
+}
+
+struct Beat {
+    st: Mutex<Pace>,
+    cv: Condvar,
+}
+
+/// Counts of the peers' background work (`cluster.traffic` of `GET /v1/cluster`).
+#[derive(Default)]
+pub(crate) struct Tally {
+    /// Poll threads started: one per peer, for as long as the peer is there.
+    pub workers: AtomicU64,
+    pub polls: AtomicU64,
+    /// Polls made at once to tell the members of a change here.
+    pub pushes: AtomicU64,
+    /// Polls made at once because a decision needed a member's state now.
+    pub on_demand: AtomicU64,
 }
 
 pub(crate) struct Peer {
@@ -226,6 +277,16 @@ pub(crate) struct Peer {
     /// Connections whose last response was read to its end, with when.
     idle: Mutex<Vec<(Wire, Instant)>>,
     forwarded: AtomicU64,
+    beat: Arc<Beat>,
+    tally: Arc<Tally>,
+    log: bool,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        lock(&self.beat.st).stop = true;
+        self.beat.cv.notify_all();
+    }
 }
 
 /// A machine a request may run on, as [`Peers::plan`] ranks it.
@@ -335,6 +396,7 @@ pub(crate) struct Peers {
     /// address and when it started.
     me: String,
     log: bool,
+    pub(crate) tally: Arc<Tally>,
 }
 
 /// Where a request may run, in the order to try.
@@ -634,7 +696,7 @@ pub(crate) fn connect_plain(addr: &str) -> std::io::Result<Wire> {
 // ---- the peers' state ------------------------------------------------------------------------
 
 impl Peer {
-    fn new(addr: &str, key: String, via: Via) -> Arc<Peer> {
+    fn new(addr: &str, key: String, via: Via, tally: &Arc<Tally>, log: bool) -> Arc<Peer> {
         Arc::new(Peer {
             addr: addr.to_string(),
             key,
@@ -645,7 +707,210 @@ impl Peer {
             conns: Mutex::new(HashMap::new()),
             idle: Mutex::new(Vec::new()),
             forwarded: AtomicU64::new(0),
+            beat: Arc::new(Beat {
+                st: Mutex::new(Pace {
+                    want: 0,
+                    begun: 0,
+                    done: 0,
+                    running: false,
+                    gone: false,
+                    stop: false,
+                    every: POLL,
+                    due: None,
+                    polls: 0,
+                    thread: None,
+                }),
+                cv: Condvar::new(),
+            }),
+            tally: tally.clone(),
+            log,
         })
+    }
+
+    /// Starts the peer's poll thread when it has none: one thread for as long as the peer is
+    /// there, which polls it and then again at the pace of [`Peer::pace`], or when asked
+    /// ([`Peer::kick`]). It ends when the peer leaves or the server is dropped.
+    ///
+    /// A static peer is polled at once. A member a moment later (a fast interval, a quarter of
+    /// a second at most): it is often met by a connection of its own, on which its first poll
+    /// of this server is about to arrive, and which this server's poll would otherwise race.
+    fn work(self: &Arc<Self>) {
+        let mut p = lock(&self.beat.st);
+        if p.running || p.stop || p.gone {
+            return;
+        }
+        let first = self
+            .member()
+            .map_or(Duration::ZERO, |c| c.timing.poll.min(Duration::from_millis(250)));
+        let (beat, peer, tally) = (self.beat.clone(), Arc::downgrade(self), self.tally.clone());
+        p.running = std::thread::Builder::new()
+            .name("oxinfer-peer-poll".into())
+            .spawn(move || Self::worker(beat, peer, tally, first))
+            .is_ok();
+        if p.running {
+            self.tally.workers.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn worker(beat: Arc<Beat>, peer: Weak<Peer>, tally: Arc<Tally>, first: Duration) {
+        let mut due = Instant::now() + first;
+        let mut every = POLL;
+        loop {
+            let goal = {
+                let mut p = lock(&beat.st);
+                loop {
+                    if p.stop || p.gone {
+                        (p.running, p.done) = (false, p.want);
+                        beat.cv.notify_all();
+                        return;
+                    }
+                    let now = Instant::now();
+                    if p.want > p.begun || now >= due {
+                        break;
+                    }
+                    p = beat.cv.wait_timeout(p, due - now).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                p.begun = p.want;
+                p.want
+            };
+            // (Not held while it waits: an idle peer does not keep a dropped server's state.)
+            let Some(x) = peer.upgrade() else {
+                lock(&beat.st).running = false;
+                return;
+            };
+            x.prune();
+            let (change, flipped) = x.poll();
+            match change {
+                Some(Some(why)) => eprintln!("[WARNING: {} {why}]", x.label()),
+                Some(None) if x.log => eprintln!("[{} is up]", x.label()),
+                _ => {}
+            }
+            // A member that stops or starts answering: the others are asked sooner for a while.
+            if flipped && let Some(c) = x.member() {
+                c.heat();
+            }
+            every = x.pace(every);
+            drop(x);
+            tally.polls.fetch_add(1, Ordering::Relaxed);
+            let mut p = lock(&beat.st);
+            p.done = p.done.max(goal);
+            p.polls += 1;
+            due = Instant::now() + every;
+            (p.every, p.due) = (every, Some(due));
+            p.thread = Some(std::thread::current().id());
+            drop(p);
+            beat.cv.notify_all();
+        }
+    }
+
+    /// Has the peer polled now (once, however many ask before the poll begins); returns what
+    /// [`Peer::wait`] takes to wait for that poll's end.
+    pub(crate) fn kick(&self) -> u64 {
+        let mut p = lock(&self.beat.st);
+        if !p.running {
+            return 0;
+        }
+        if p.want == p.begun {
+            p.want += 1;
+        }
+        self.beat.cv.notify_all();
+        p.want
+    }
+
+    /// Waits until the poll [`Peer::kick`] asked for is done, at most until `until`.
+    fn wait(&self, goal: u64, until: Instant) {
+        let mut p = lock(&self.beat.st);
+        while p.done < goal && p.running {
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            p = self.beat.cv.wait_timeout(p, until - now).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// How long until the next poll, `prev` being the interval before this one.
+    ///
+    /// A static peer: every [`POLL`]. A cluster member: that often while something is in
+    /// motion (here: [`Cluster::in_motion`]; there: it says so; a request forwarded to it; it
+    /// stopped or started answering lately), and while it is a member that does not send its
+    /// state by itself (an older release). Else twice the interval before, up to the cluster's
+    /// idle heartbeat: what changes on a member in between, it tells at once
+    /// ([`Peers::push`]).
+    fn pace(&self, prev: Duration) -> Duration {
+        let Some(c) = self.member() else { return POLL };
+        let t = &c.timing;
+        let fresh = |st: &State| st.changed.is_none_or(|at| at.elapsed() < t.settle);
+        let motion = !c.pushes()
+            || !lock(&self.inflight).is_empty()
+            || {
+                let st = lock(&self.st);
+                match st.info.as_ref().filter(|_| st.up) {
+                    Some(i) => !i.pushes || i.moving || fresh(&st),
+                    None => fresh(&st),
+                }
+            }
+            || c.api().is_none_or(|api| c.in_motion(&api));
+        if motion { t.poll } else { (prev.max(t.poll) * 2).min(t.idle) }
+    }
+
+    /// The interval after the last poll, the polls made, and the thread that made the last.
+    pub(crate) fn beat(&self) -> (Duration, u64, Option<std::thread::ThreadId>) {
+        let p = lock(&self.beat.st);
+        (p.every, p.polls, p.thread)
+    }
+
+    /// How long until the next poll by the clock (None before the first one is done).
+    #[cfg(test)]
+    pub(crate) fn due_in(&self) -> Option<Duration> {
+        lock(&self.beat.st).due.map(|d| d.saturating_duration_since(Instant::now()))
+    }
+
+    /// Whether its state, which it answers with now, was last heard longer ago than `max`.
+    fn stale(&self, max: Duration) -> bool {
+        let st = lock(&self.st);
+        st.up && st.seen.is_none_or(|t| t.elapsed() > max)
+    }
+
+    /// Whether it is a member that takes this server's state with a poll ([`Info::pushes`]).
+    fn takes_push(&self) -> bool {
+        let st = lock(&self.st);
+        st.up && st.info.as_ref().is_some_and(|i| i.pushes)
+    }
+
+    /// Takes in what the peer said of itself, unless it is older than what is held.
+    fn ingest(&self, st: &mut State, mut info: Info) {
+        if let (Some(new), Some(old)) = (info.seq, st.info.as_ref().and_then(|i| i.seq))
+            && new.0 == old.0
+            && new.1 < old.1
+        {
+            return;
+        }
+        // What it runs for others: this server's own requests there are counted as they are
+        // sent and as they end, not at each poll.
+        for m in &mut info.models {
+            m.others = m.requests.saturating_sub(self.inflight(&m.id));
+        }
+        st.info = Some(info);
+    }
+
+    /// What a member said of itself with its own poll of this server (`node` of its `POST
+    /// /v1/cluster/gossip`): taken as its answer to a poll would be, while it answers this
+    /// server's polls (whether it can be reached from here is this server's own finding).
+    pub(crate) fn pushed(&self, node: &Value) -> bool {
+        let Some(info) = parse_info(node) else { return false };
+        let mut st = lock(&self.st);
+        if !st.up || self.is_gone() {
+            return false;
+        }
+        self.ingest(&mut st, info);
+        st.seen = Some(Instant::now());
+        true
+    }
+
+    /// Whether it does not answer now (and has not left).
+    pub(crate) fn is_down(&self) -> bool {
+        !self.is_gone() && !lock(&self.st).up
     }
 
     fn member(&self) -> Option<Arc<Cluster>> {
@@ -698,14 +963,19 @@ impl Peer {
     }
 
     /// Marks a member as gone (it left) or back; its connections end.
-    pub fn set_gone(&self, gone: bool) {
+    pub fn set_gone(self: &Arc<Self>, gone: bool) {
         self.gone.store(gone, Ordering::Relaxed);
+        lock(&self.beat.st).gone = gone;
+        self.beat.cv.notify_all();
         if gone {
             let mut st = lock(&self.st);
             st.up = false;
             st.info = None;
+            st.changed = None;
             drop(st);
             self.end_flights();
+        } else {
+            self.work();
         }
         lock(&self.idle).clear();
     }
@@ -842,8 +1112,20 @@ impl Peer {
         Ok((r.status, body))
     }
 
-    /// Asks the peer for its state; returns what changed, to log (`Some(None)`: it is back).
-    fn poll(&self) -> Option<Option<String>> {
+    /// Asks the peer for its state; returns what changed, to log (`Some(None)`: it is back),
+    /// and whether it went from answering to not answering or back.
+    fn poll(&self) -> (Option<Option<String>>, bool) {
+        let was_up = lock(&self.st).up;
+        let change = self.poll_once();
+        let mut st = lock(&self.st);
+        let flipped = st.up != was_up;
+        if flipped || st.changed.is_none() {
+            st.changed = Some(Instant::now());
+        }
+        (change, flipped)
+    }
+
+    fn poll_once(&self) -> Option<Option<String>> {
         let fail = |st: &mut State, connected: bool, msg: String| {
             let now = Instant::now();
             st.silent_since.get_or_insert(now);
@@ -895,7 +1177,7 @@ impl Peer {
             Some(_) => v.get("node").and_then(parse_info),
             None => parse_info(v),
         });
-        let Some(mut info) = info else {
+        let Some(info) = info else {
             return fail(
                 &mut st,
                 true,
@@ -916,12 +1198,7 @@ impl Peer {
             }
             st.key_checked = true;
         }
-        // What it runs for others: this server's own requests there are counted as they are
-        // sent and as they end, not every two seconds.
-        for m in &mut info.models {
-            m.others = m.requests.saturating_sub(self.inflight(&m.id));
-        }
-        st.info = Some(info);
+        self.ingest(&mut st, info);
         st.seen = Some(Instant::now());
         st.silent_since = None;
         let was_down = !st.up;
@@ -931,8 +1208,17 @@ impl Peer {
     }
 
     /// A member's poll: this node's view of the cluster out, the member's state and view back.
+    /// To a member that takes it, this node's own state goes out with it (`node`): one exchange
+    /// brings both sides up to date, and a change here is told by polling ([`Peers::push`]).
     fn gossip(&self, c: &Arc<Cluster>) -> Result<(u16, Vec<u8>), (bool, std::io::Error)> {
-        let body = c.gossip_to(&self.addr).to_string();
+        let mut body = c.gossip_to(&self.addr);
+        if c.pushes()
+            && self.takes_push()
+            && let Some(api) = c.api()
+        {
+            body["node"] = node_json(&api);
+        }
+        let body = body.to_string();
         let headers = [("Content-Type", "application/json"), (FORWARDED, "poll")];
         let mut r = self.exchange("POST", "/v1/cluster/gossip", &headers, body.as_bytes(), Some(ANSWER), &mut |_| {})?;
         let out = r.read_all(4 << 20).map_err(|e| (true, e))?;
@@ -1033,6 +1319,11 @@ fn parse_info(v: &Value) -> Option<Info> {
         auto_models: v.get("auto_models").and_then(Value::as_bool).unwrap_or(false),
         free: v.pointer("/memory/free").and_then(Value::as_u64),
         budget: v.pointer("/memory/budget").and_then(Value::as_u64),
+        pushes: v.pointer("/node/push").and_then(Value::as_bool) == Some(true),
+        moving: v.pointer("/node/moving").and_then(Value::as_bool) != Some(false),
+        seq: v
+            .pointer("/node/seq")
+            .and_then(|s| Some((s.get(0)?.as_u64()?, s.get(1)?.as_u64()?))),
         raw: v.clone(),
     })
 }
@@ -1081,6 +1372,7 @@ fn conversation_key(req: &ApiRequest, path: &str, model: &str) -> Option<u64> {
 impl Peers {
     pub fn new(opts: &super::ServerOptions) -> anyhow::Result<Arc<Self>> {
         let mut list = Vec::new();
+        let tally = Arc::new(Tally::default());
         for p in &opts.peers {
             let key = p.key.clone().or_else(|| opts.api_key.clone()).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -1092,7 +1384,7 @@ impl Peers {
             if list.iter().any(|q: &Arc<Peer>| q.addr == p.addr) {
                 anyhow::bail!("peer {} is listed twice", p.addr);
             }
-            list.push(Peer::new(&p.addr, key, Via::Static));
+            list.push(Peer::new(&p.addr, key, Via::Static, &tally, opts.log));
         }
         Ok(Arc::new(Self {
             list: RwLock::new(list),
@@ -1109,7 +1401,15 @@ impl Peers {
                     ^ ((std::process::id() as u64) << 40)
             ),
             log: opts.log,
+            tally,
         }))
+    }
+
+    /// Starts the static peers' poll threads (a member's starts when it is met).
+    pub fn start(&self) {
+        for p in self.peers().iter().filter(|p| !p.is_gone()) {
+            p.work();
+        }
     }
 
     /// The peers and members, in the order of their machine numbers.
@@ -1128,24 +1428,80 @@ impl Peers {
             p.set_gone(false);
             return p.clone();
         }
-        let p = Peer::new(id, String::new(), Via::Member(Arc::downgrade(cluster)));
+        let p = Peer::new(id, String::new(), Via::Member(Arc::downgrade(cluster)), &self.tally, self.log);
         list.push(p.clone());
+        p.work();
         p
     }
 
-    /// Asks every peer for its state (each within [`CONNECT`] + [`ANSWER`]), at once.
+    /// Asks every peer for its state now and waits for the answers (each within [`CONNECT`] +
+    /// [`ANSWER`] per address): the peers' own threads poll, at once.
     pub fn refresh(&self) {
-        let list = self.peers();
-        std::thread::scope(|s| {
-            for p in list.iter().filter(|p| !p.is_gone()) {
-                p.prune();
-                s.spawn(move || match p.poll() {
-                    Some(Some(why)) => eprintln!("[WARNING: {} {why}]", p.label()),
-                    Some(None) if self.log => eprintln!("[{} is up]", p.label()),
-                    _ => {}
-                });
-            }
-        });
+        let asked: Vec<(Arc<Peer>, u64)> = self
+            .peers()
+            .into_iter()
+            .filter(|p| !p.is_gone())
+            .map(|p| {
+                let goal = p.kick();
+                (p, goal)
+            })
+            .collect();
+        let until = Instant::now() + REFRESH;
+        for (p, goal) in asked {
+            p.wait(goal, until);
+        }
+    }
+
+    /// Has every peer polled now, without waiting: what changed here (a key, the membership)
+    /// reaches the members with the poll, and their pace is set again.
+    pub fn nudge(&self) {
+        for p in self.peers().iter().filter(|p| !p.is_gone()) {
+            p.kick();
+        }
+    }
+
+    /// Tells the members that take it of this server's state now, by polling them: a change
+    /// here that the others route on or show (docs/cluster.md). A member of an older release
+    /// asks by itself, every two seconds.
+    pub fn push(&self) {
+        for p in self.peers().iter().filter(|p| p.is_member() && !p.is_gone() && p.takes_push()) {
+            p.kick();
+            self.tally.pushes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Polls now the members whose state was heard longer ago than `max`, without waiting (a
+    /// GUI opened on the cluster's view).
+    pub fn nudge_stale(&self, max: Duration) {
+        for p in self.peers().iter().filter(|p| p.is_member() && !p.is_gone() && p.stale(max)) {
+            p.kick();
+        }
+    }
+
+    /// Before a decision that reads the members' state (where a request runs, where a model is
+    /// loaded): a member that answers and was last heard longer ago than one and a half fast
+    /// intervals is polled now, and waited for at most [`CONNECT`]. While something is in
+    /// motion the members are polled that often anyway and nothing is asked here; after a
+    /// quiet time, the first decision costs one exchange with each member, all at once.
+    pub fn freshen(&self, api: &Api) {
+        if !api.cluster.enabled() {
+            return;
+        }
+        let max = api.cluster.timing.poll * 3 / 2;
+        let asked: Vec<(Arc<Peer>, u64)> = self
+            .peers()
+            .into_iter()
+            .filter(|p| p.is_member() && !p.is_gone() && p.stale(max))
+            .map(|p| {
+                let goal = p.kick();
+                (p, goal)
+            })
+            .collect();
+        self.tally.on_demand.fetch_add(asked.len() as u64, Ordering::Relaxed);
+        let until = Instant::now() + CONNECT;
+        for (p, goal) in asked {
+            p.wait(goal, until);
+        }
     }
 
     /// The peers that cannot be used now, one line each (`/health`).
@@ -1233,6 +1589,8 @@ impl Peers {
             return None;
         }
         let name = super::requested_model(req)?;
+        // What the members said a while ago is asked again first.
+        self.freshen(api);
         // (`MODEL@PROFILE`, unless a machine lists that very name.)
         let listed = |id: &str| api.models.find(id).is_ok() || list.iter().any(|p| p.model(id).is_some());
         let (model, profile) = match learn::base_model(&name) {
@@ -1681,11 +2039,25 @@ impl Peers {
         let unreachable = |e: &dyn std::fmt::Display| {
             let msg = format!("unreachable ({e})");
             let mut st = lock(&peer.st);
-            st.up = false;
+            let was_up = std::mem::replace(&mut st.up, false);
             st.silent_since.get_or_insert_with(Instant::now);
-            if st.error.as_deref() != Some(msg.as_str()) {
+            if was_up {
+                st.changed = Some(Instant::now());
+            }
+            let said = st.error.as_deref() == Some(msg.as_str());
+            if !said {
+                st.error = Some(msg.clone());
+            }
+            drop(st);
+            if !said {
                 eprintln!("[WARNING: {} {msg}]", peer.label());
-                st.error = Some(msg);
+            }
+            // Asked again now, and the others sooner for a while.
+            if was_up {
+                peer.kick();
+                if let Some(c) = peer.member() {
+                    c.heat();
+                }
             }
         };
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
@@ -1838,20 +2210,6 @@ fn parallel_of(api: &Api, m: &super::registry::EntryStatus) -> usize {
         .and_then(|p| p.parse::<usize>().ok())
         .unwrap_or(api.opts.parallel)
         .max(1)
-}
-
-/// Polls the peers until the server is gone.
-pub(crate) fn spawn_poller(api: &Arc<Api>) {
-    // (Without static peers either: members may join while the server runs.)
-    let weak = Arc::downgrade(api);
-    let every = api.cluster.poll_every();
-    let _ = std::thread::Builder::new().name("oxinfer-peers".into()).spawn(move || {
-        loop {
-            std::thread::sleep(every);
-            let Some(api) = weak.upgrade() else { break };
-            api.peers.refresh();
-        }
-    });
 }
 
 /// `GET /v1/cluster`: what this machine tells the servers that name it as a peer.

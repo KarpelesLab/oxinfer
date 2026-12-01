@@ -5,7 +5,8 @@
 //! cluster's certificate authority ([`ident`]); members talk over mutual TLS 1.3 on the cluster
 //! port ([`link`]), so only holders of the secret can speak to one another, and what they say is
 //! encrypted. Over those links travel: HTTP requests handled by the member's ordinary request
-//! handler (the member's state and its view of the membership every couple of seconds, pings,
+//! handler (the member's state and its view of the membership every few seconds, and at once when
+//! its state changes: docs/cluster.md, "How often the members talk"; pings,
 //! and the clients' requests forwarded to the member that should run them: [`super::peer`]), a
 //! bounded burst to measure a link's throughput, and the rows of a model split between two
 //! members ([`auto`], [`crate::split`]).
@@ -25,6 +26,7 @@ pub(crate) mod link;
 pub(crate) mod models;
 pub(crate) mod net;
 pub(crate) mod place;
+mod pool;
 #[cfg(test)]
 mod tests;
 
@@ -40,7 +42,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -118,13 +120,35 @@ pub struct ClusterOptions {
     /// to the others).
     #[doc(hidden)]
     pub deaf: bool,
+    /// For tests: the node behaves as a release from before members told one another of their
+    /// changes (oxinfer 0.0.27 and earlier): it polls every member at the fast interval, sends
+    /// its state with no poll, says nothing of it, and ignores what it is sent.
+    #[doc(hidden)]
+    pub no_push: bool,
+    /// For tests: the idle heartbeat, and how long the fast interval is kept after a member
+    /// joined, left, stopped or started answering.
+    #[doc(hidden)]
+    pub idle: Option<Duration>,
+    #[doc(hidden)]
+    pub settle: Option<Duration>,
 }
 
 /// The intervals of the background work.
 #[derive(Clone, Copy)]
 pub(crate) struct Timing {
     pub tick: Duration,
+    /// How often a member is polled while something is in motion ([`peer::Peer::pace`]).
     pub poll: Duration,
+    /// How often when nothing is: the heartbeat of an idle cluster. A member that died while
+    /// idle is found out at the next one.
+    pub idle: Duration,
+    /// How long the fast interval is kept after a member joined, left, stopped or started
+    /// answering.
+    pub settle: Duration,
+    /// How long a client that read the cluster's view (a GUI) keeps the fast interval.
+    pub watch: Duration,
+    /// The least time between two rounds of telling the members of a change here.
+    pub debounce: Duration,
     pub probe: Duration,
     pub bench: Duration,
     pub tail_grace: Duration,
@@ -149,6 +173,10 @@ impl Timing {
             Timing {
                 tick: ms(100),
                 poll: ms(150),
+                idle: ms(600),
+                settle: s(1),
+                watch: s(1),
+                debounce: ms(30),
                 probe: s(1),
                 bench: s(3600),
                 tail_grace: s(1),
@@ -163,6 +191,10 @@ impl Timing {
             Timing {
                 tick: s(1),
                 poll: peer::POLL,
+                idle: s(15),
+                settle: s(30),
+                watch: s(10),
+                debounce: ms(300),
                 probe: s(30),
                 bench: s(600),
                 tail_grace: s(20),
@@ -372,6 +404,24 @@ struct Inner {
     epoch: u64,
 }
 
+/// What wakes the tick thread before its time: something changed that the members are told of.
+#[derive(Default)]
+struct Wake {
+    stirred: Mutex<bool>,
+    cv: Condvar,
+}
+
+/// What is in motion beside the requests: when the membership last changed, when a client last
+/// read the cluster's view, when this node was last busy, and what it last told the members.
+struct Motion {
+    /// A member joined, left, stopped or started answering.
+    hot: Option<Instant>,
+    watched: Option<Instant>,
+    busy: Option<Instant>,
+    /// [`Cluster::digest`] of the state the members were last told.
+    said: u64,
+}
+
 /// A server's part in the cluster.
 pub(crate) struct Cluster {
     opts: ClusterOptions,
@@ -394,6 +444,26 @@ pub(crate) struct Cluster {
     /// The cache folders that are not whole models, as last listed with them.
     partial: Mutex<Value>,
     pub(crate) auto: auto::Auto,
+    wake: Arc<Wake>,
+    motion: Mutex<Motion>,
+    /// Counts the membership's changes ([`Cluster::heat`]) and the cache's
+    /// ([`Cluster::disk_changed`]).
+    heats: AtomicU64,
+    disk_gen: AtomicU64,
+    /// `node.seq` of what this node says of itself: when it started, and a count.
+    born: u64,
+    seq: AtomicU64,
+    /// The threads of the connections served, the probes and the reverse links: reused.
+    pool: pool::Pool,
+    /// `POST /v1/cluster/gossip` requests answered.
+    gossip_in: AtomicU64,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        self.pool.stop();
+        self.wake.cv.notify_all();
+    }
 }
 
 /// A connection being served, in [`Inner::accepted`] until this is dropped.
@@ -549,7 +619,9 @@ impl Cluster {
             None => (Secret::generate(), random_seed(), 0, Vec::new()),
         };
         let ident = Arc::new(Identity::derive(&secret, &node_seed)?);
-        let timing = Timing::of(opts.fast);
+        let mut timing = Timing::of(opts.fast);
+        timing.idle = opts.idle.unwrap_or(timing.idle).max(timing.poll);
+        timing.settle = opts.settle.unwrap_or(timing.settle);
         let c = Arc::new(Cluster {
             dir,
             version: opts.version.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
@@ -583,6 +655,21 @@ impl Cluster {
             disk: Mutex::new(None),
             partial: Mutex::new(Value::Array(Vec::new())),
             auto: auto::Auto::default(),
+            wake: Arc::default(),
+            motion: Mutex::new(Motion {
+                hot: Some(Instant::now()),
+                watched: None,
+                busy: None,
+                said: 0,
+            }),
+            heats: AtomicU64::new(0),
+            disk_gen: AtomicU64::new(0),
+            born: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_micros() as u64),
+            seq: AtomicU64::new(0),
+            pool: pool::Pool::default(),
+            gossip_in: AtomicU64::new(0),
             opts,
         });
         // The members remembered from before are met again by their addresses.
@@ -640,9 +727,114 @@ impl Cluster {
         lock(&self.st).enabled
     }
 
-    /// How often the members (and the static peers) are asked for their state.
-    pub fn poll_every(&self) -> Duration {
-        self.timing.poll
+    /// Whether this node tells the members of its changes and takes theirs (not
+    /// [`ClusterOptions::no_push`]).
+    pub(crate) fn pushes(&self) -> bool {
+        !self.opts.no_push
+    }
+
+    /// Something changed here that the members may have to be told: the tick thread looks now
+    /// (a request began or ended).
+    pub(crate) fn stir(&self) {
+        *lock(&self.wake.stirred) = true;
+        self.wake.cv.notify_all();
+    }
+
+    /// The membership changed (a member joined, left, stopped or started answering): every
+    /// member is polled at the fast interval for [`Timing::settle`], from now.
+    pub(crate) fn heat(&self) {
+        lock(&self.motion).hot = Some(Instant::now());
+        self.heats.fetch_add(1, Ordering::Relaxed);
+        self.stir();
+    }
+
+    /// A client read the cluster's view (the GUI's pages, `oxinfer cluster status`): what it
+    /// is shown is kept as current as before for [`Timing::watch`], and the members whose
+    /// state is older are asked at once.
+    pub(crate) fn watch(&self, api: &Api) {
+        let was = lock(&self.motion).watched.replace(Instant::now());
+        if was.is_none_or(|t| t.elapsed() >= self.timing.watch) && self.enabled() {
+            api.peers.nudge_stale(self.timing.poll);
+        }
+    }
+
+    /// Whether something is under way on this node that the others place work by or wait for:
+    /// a request (run here or sent on), a load or a download, a model in use, a split set up,
+    /// an update about to be made. Said to the members (`node.moving`), which then poll this
+    /// node at the fast interval, as this node polls them. It stays true for one fast interval
+    /// after the last of it, so that requests that follow one another do not make the node
+    /// say "idle" in between.
+    pub(crate) fn busy(&self, api: &Api) -> bool {
+        let now = api.activity.any() || self.auto.moving() || super::web::work_running(api) || api.models.status().iter().any(|m| m.busy);
+        let mut m = lock(&self.motion);
+        if now {
+            m.busy = Some(Instant::now());
+        }
+        now || m.busy.is_some_and(|t| t.elapsed() < self.timing.poll)
+    }
+
+    /// Whether the members are polled at the fast interval: this node is busy
+    /// ([`Cluster::busy`]), the membership changed lately, or a client is reading the view.
+    pub(crate) fn in_motion(&self, api: &Api) -> bool {
+        if self.busy(api) {
+            return true;
+        }
+        let m = lock(&self.motion);
+        m.hot.is_some_and(|t| t.elapsed() < self.timing.settle) || m.watched.is_some_and(|t| t.elapsed() < self.timing.watch)
+    }
+
+    /// What of this node's state the members route on or show, as one number: a change of it
+    /// is told to them at once ([`Cluster::tell`]). Not the figures that move all the time (a
+    /// download's bytes, the tokens per second): while those move the node is busy, and
+    /// polled at the fast interval.
+    fn digest(&self, api: &Api) -> u64 {
+        use std::fmt::Write;
+        let mut s = String::new();
+        let _ = write!(
+            s,
+            "{}{}{}/{}/{}",
+            self.busy(api) as u8,
+            self.auto.draining() as u8,
+            self.auto.upgrading() as u8,
+            self.auto.upgrade_state(),
+            self.disk_gen.load(Ordering::Relaxed)
+        );
+        for m in api.models.status() {
+            // (`busy` and `ready` are one state here: a model's requests come and go.)
+            let state = match super::web::load_state(api, &m).0 {
+                "busy" => "ready",
+                other => other,
+            };
+            let _ = write!(s, "|{}={}{}{}", m.spec.id, m.loaded as u8, state, m.split.is_some() as u8);
+        }
+        for d in super::web::downloads_brief(api) {
+            let _ = write!(s, "|{}:{}", d["id"], d["status"]);
+        }
+        let _ = write!(s, "|{}", self.auto.tail_count());
+        let mut h = 0xcbf29ce484222325u64;
+        for b in s.bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    /// Tells the members what changed since they were last told, by polling them now: every
+    /// member when the membership changed (their pace is set again too), those that take it
+    /// when this node's own state did. True when anything was sent.
+    fn tell(&self, api: &Api, heats: &mut u64) -> bool {
+        let digest = self.digest(api);
+        let changed = std::mem::replace(&mut lock(&self.motion).said, digest) != digest;
+        let h = self.heats.load(Ordering::Relaxed);
+        if h != *heats {
+            *heats = h;
+            api.peers.nudge();
+            true
+        } else if changed && self.pushes() {
+            api.peers.push();
+            true
+        } else {
+            false
+        }
     }
 
     fn platform(&self) -> &crate::platform::Platform {
@@ -777,9 +969,10 @@ impl Cluster {
                     if c.deaf.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let _ = std::thread::Builder::new()
-                        .name("oxinfer-cluster-conn".into())
-                        .spawn(move || c.serve(tcp));
+                    // (A thread of the pool: one that served a connection now closed, else a
+                    // new one.)
+                    let pool = c.pool.clone();
+                    pool.run(Box::new(move || c.serve(tcp)));
                 }
             })?;
             if self.log {
@@ -798,24 +991,51 @@ impl Cluster {
         if !st.ticking {
             st.ticking = true;
             let me = Arc::downgrade(self);
-            let tick = self.timing.tick;
+            let (tick, debounce, wake) = (self.timing.tick, self.timing.debounce, self.wake.clone());
             std::thread::Builder::new().name("oxinfer-cluster-tick".into()).spawn(move || {
+                let mut next = Instant::now() + tick;
+                // (A change to tell: looked at now, or as soon as the last telling allows.)
+                let (mut pending, mut told, mut heats) = (false, Instant::now(), 0u64);
                 loop {
-                    std::thread::sleep(tick);
+                    {
+                        let mut s = lock(&wake.stirred);
+                        loop {
+                            pending |= std::mem::take(&mut *s);
+                            let until = if pending { next.min(told + debounce) } else { next };
+                            let now = Instant::now();
+                            if now >= until {
+                                break;
+                            }
+                            s = wake.cv.wait_timeout(s, until - now).unwrap_or_else(|e| e.into_inner()).0;
+                        }
+                    }
                     let Some(c) = me.upgrade() else { break };
                     let Some(api) = c.api() else {
                         // (Before `attach`, or the server is gone.)
                         if c.api.get().is_some() {
                             break;
                         }
+                        (next, pending) = (Instant::now() + tick, false);
                         continue;
                     };
                     if !c.enabled() {
+                        (next, pending) = (Instant::now() + tick, false);
                         continue;
                     }
-                    c.probe_due();
-                    c.reverse_fill();
-                    auto::tick(&c, &api);
+                    let due = Instant::now() >= next;
+                    if due {
+                        c.probe_due();
+                        c.reverse_fill();
+                        auto::tick(&c, &api);
+                        next = Instant::now() + tick;
+                    }
+                    // What changed here is told to the members now, not at their next poll.
+                    if (due || pending) && told.elapsed() >= debounce {
+                        pending = false;
+                        if c.tell(&api, &mut heats) {
+                            told = Instant::now();
+                        }
+                    }
                 }
                 // The server is gone: so is its port.
                 if let Some(c) = me.upgrade() {
@@ -1147,8 +1367,8 @@ impl Cluster {
         }
     }
 
-    /// Opens the reverse links that are missing, each on its own thread: to the members that
-    /// said lately that they cannot dial this node.
+    /// Opens the reverse links that are missing, each on a thread of the pool: to the members
+    /// that said lately that they cannot dial this node.
     fn reverse_fill(self: &Arc<Self>) {
         let mut open: Vec<(String, u64)> = Vec::new();
         {
@@ -1176,10 +1396,7 @@ impl Cluster {
         for (id, epoch) in open {
             let me = Arc::downgrade(self);
             let id2 = id.clone();
-            let spawned = std::thread::Builder::new()
-                .name("oxinfer-cluster-reverse".into())
-                .spawn(move || Self::reverse_keep(me, id2, epoch));
-            if spawned.is_err() {
+            if !self.pool.run(Box::new(move || Self::reverse_keep(me, id2, epoch))) {
                 self.reverse_release(&id, epoch, true);
             }
         }
@@ -1299,6 +1516,7 @@ impl Cluster {
             if self.log {
                 eprintln!("[cluster: member {} joined the map]", &id[..id.len().min(8)]);
             }
+            self.heat();
         }
         let m = st.members.get_mut(id).expect("inserted above");
         if m.peer.is_gone() {
@@ -1438,8 +1656,8 @@ impl Cluster {
         if let (Some(a), Some(p)) = (from, hello.get("port").and_then(Value::as_u64)) {
             self.learn_as(&link.peer, &[SocketAddr::new(a.ip(), p as u16).to_string()], epoch, true);
         }
+        self.heard(&link.peer);
         if let Some(m) = lock(&self.st).members.get_mut(&link.peer) {
-            m.contact = Instant::now();
             m.proto = Some(theirs.1);
         }
         let kind = hello.get("kind").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -1502,7 +1720,13 @@ impl Cluster {
             return;
         }
         let now = Instant::now();
+        let mut first = None;
         if let Some(m) = st.members.get_mut(&link.peer) {
+            // (The first of them, from a member that answered before: if it does not answer
+            // now, it can be polled at once. One that never did is polled often as it is.)
+            if m.ever_up && !m.rev.live(park) {
+                first = Some(m.peer.clone());
+            }
             if self.log && !m.rev.live(park) {
                 eprintln!(
                     "[cluster: member {} keeps reverse links open to this node{}]",
@@ -1519,12 +1743,22 @@ impl Cluster {
         }
         drop(st);
         self.parked.notify_all();
+        if let Some(p) = first.filter(|p| p.is_down()) {
+            p.kick();
+        }
     }
 
-    /// Member `id` asked something of this node just now.
+    /// Member `id` asked something of this node just now. One that answered this node's polls
+    /// before, does not now, and speaks after a silence (it is back) is polled at once.
     fn heard(&self, id: &str) {
-        if let Some(m) = lock(&self.st).members.get_mut(id) {
-            m.contact = Instant::now();
+        let back = {
+            let mut st = lock(&self.st);
+            let Some(m) = st.members.get_mut(id) else { return };
+            let silent = std::mem::replace(&mut m.contact, Instant::now()).elapsed() >= self.timing.poll * 2;
+            (silent && m.ever_up).then(|| m.peer.clone())
+        };
+        if let Some(p) = back.filter(|p| p.is_down()) {
+            p.kick();
         }
     }
 
@@ -1635,7 +1869,7 @@ impl Cluster {
     // ---- probing -----------------------------------------------------------------------------
 
     /// Probes the addresses that are due (and the reverse path of a member that has only that),
-    /// each on its own thread.
+    /// each on a thread of the pool.
     fn probe_due(self: &Arc<Self>) {
         let mut due: Vec<(Option<String>, String)> = Vec::new();
         let mut reverse: Vec<String> = Vec::new();
@@ -1704,15 +1938,11 @@ impl Cluster {
         }
         for (id, addr) in due {
             let c = self.clone();
-            let _ = std::thread::Builder::new()
-                .name("oxinfer-cluster-probe".into())
-                .spawn(move || c.probe(id, addr));
+            self.pool.run(Box::new(move || c.probe(id, addr)));
         }
         for id in reverse {
             let c = self.clone();
-            let _ = std::thread::Builder::new()
-                .name("oxinfer-cluster-probe".into())
-                .spawn(move || c.probe_reverse(id));
+            self.pool.run(Box::new(move || c.probe_reverse(id)));
         }
     }
 
@@ -1978,6 +2208,8 @@ impl Cluster {
             eprintln!("[cluster: member {} left the map]", &id[..id.len().min(8)]);
         }
         self.save(&st);
+        drop(st);
+        self.heat();
         true
     }
 
@@ -2196,6 +2428,8 @@ impl Cluster {
     /// The cache changed (a download ended, a model was deleted): listed again when next asked.
     pub(crate) fn disk_changed(&self) {
         *lock(&self.disk) = None;
+        self.disk_gen.fetch_add(1, Ordering::Relaxed);
+        self.stir();
     }
 
     /// What this node adds to `GET /v1/cluster` for the other members: who it is, its device,
@@ -2225,6 +2459,13 @@ impl Cluster {
             "draining": self.auto.draining(),
             "upgrade": self.auto.upgrade_json(self, api),
         });
+        // For the members that tell one another of their changes: this one does, whether
+        // something is in motion here, and which of its states this is.
+        if self.pushes() {
+            node["node"]["push"] = json!(true);
+            node["node"]["moving"] = json!(self.busy(api));
+            node["node"]["seq"] = json!([self.born, self.seq.fetch_add(1, Ordering::Relaxed)]);
+        }
         node["device"] = json!({
             "backend": backend,
             "name": gpu.map(|g| g.name.clone()),
@@ -2268,6 +2509,7 @@ impl Cluster {
             links: Vec<Value>,
             reverse: Value,
             seen: Option<u64>,
+            every: Option<Duration>,
             forwarded: u64,
             inflight: usize,
         }
@@ -2291,7 +2533,7 @@ impl Cluster {
                         (None, true) => "up",
                         // Alive (it connects to this node, which is proof of it), but no link
                         // to it: not a member that is down.
-                        (None, false) if !m.direct() && m.contact.elapsed() < self.timing.gone => "unreachable",
+                        (None, false) if !m.direct() && m.contact.elapsed() < self.timing.gone.max(self.timing.idle * 2) => "unreachable",
                         (None, false) => "down",
                     };
                     let error = match state {
@@ -2331,6 +2573,7 @@ impl Cluster {
                             "asked": m.rev.wanted.is_some(),
                         }),
                         seen: m.peer.seen_secs(),
+                        every: Some(m.peer.beat().0),
                         forwarded,
                         inflight,
                     }
@@ -2366,6 +2609,7 @@ impl Cluster {
                 links: Vec::new(),
                 reverse: Value::Null,
                 seen: Some(0),
+                every: None,
                 forwarded: 0,
                 inflight: 0,
             },
@@ -2451,6 +2695,7 @@ impl Cluster {
                 "version": raw.and_then(|v| v.get("version")),
                 "protocol": raw.and_then(|v| v.pointer("/node/protocol")),
                 "seen_secs": r.seen,
+                "poll_ms": r.every.map(|d| d.as_millis() as u64),
                 "addrs": raw.and_then(|v| v.pointer("/node/addrs")),
                 "device": raw.and_then(|v| v.get("device")),
                 "memory": raw.and_then(|v| v.get("memory")),
@@ -2471,7 +2716,9 @@ impl Cluster {
                 "inflight": r.inflight,
             }));
         }
-        let _ = api;
+        let tally = &api.peers.tally;
+        let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let (threads, jobs) = self.pool.counts();
         json!({
             "enabled": enabled,
             "listen": listen,
@@ -2480,6 +2727,15 @@ impl Cluster {
             "dir": self.dir.display().to_string(),
             "seeds": seeds,
             "members": members,
+            "traffic": {
+                "polls": n(&tally.polls),
+                "pushes": n(&tally.pushes),
+                "on_demand": n(&tally.on_demand),
+                "gossip_in": n(&self.gossip_in),
+                "poll_threads": n(&tally.workers),
+                "work_threads": threads,
+                "work_jobs": jobs,
+            },
             "totals": {
                 "members": {
                     "total": rows.len(),
@@ -2607,7 +2863,17 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
         }
         "gossip" if post => {
             let from = member()?;
-            c.merge(&from, &body()?);
+            let b = body()?;
+            c.gossip_in.fetch_add(1, Ordering::Relaxed);
+            c.merge(&from, &b);
+            // The member's own state, when it sends it with its poll: taken as its answer to
+            // a poll of it would be.
+            if let (true, Some(node)) = (c.pushes(), b.get("node")) {
+                let peer = lock(&c.st).members.get(&from).map(|m| m.peer.clone());
+                if let Some(p) = peer {
+                    p.pushed(node);
+                }
+            }
             let mut answer = c.gossip_to(&from);
             answer["node"] = peer::node_json(api);
             if c.protocol.1 >= PROTOCOL_REVERSE {

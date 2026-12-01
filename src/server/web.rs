@@ -585,6 +585,17 @@ pub(crate) fn cancel_download_here(api: &Api, id: &str) -> ApiResult<Value> {
 
 /// The download jobs of this server that run or ended in the last ten minutes, without their
 /// file lists: what the other members of a cluster are told.
+/// Whether a download runs, or a load asked by hand is queued or under way.
+pub(crate) fn work_running(api: &Api) -> bool {
+    lock(&api.work.jobs).iter().any(|j| j.running())
+        || lock(&api.work.loads).iter().any(|l| {
+            matches!(
+                lock(&l.st)["state"].as_str(),
+                Some("queued" | "waiting" | "downloading" | "loading")
+            )
+        })
+}
+
 pub(crate) fn downloads_brief(api: &Api) -> Vec<Value> {
     lock(&api.work.jobs)
         .iter()
