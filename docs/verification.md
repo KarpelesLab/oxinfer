@@ -125,3 +125,10 @@ OXINFER_FLUX_DUMP=out ./target/release/oxinfer --model $M --device cpu -p "a red
 ./venv/bin/python tools/ref_chroma.py $M out --stage pipeline -p "a red fox" --negative "blurry" --size 512x512 --steps 4
 ./venv/bin/python tools/ref_chroma.py --compare out
 ```
+
+On CUDA a transformer whose weights fit the card runs as whole device passes, which write the
+velocities, latents and image but not the activations after the first double block and after
+the last block (`--no-device-passes` gives the per-operation path and those dumps). The
+device path was compared with the GGUF transformer on both sides (`--transformer FILE.gguf` of
+the reference's transformer stage, `--model silveroxides/Chroma1-HD-GGUF:Q4_0 --device cuda`
+on oxinfer's): see [FLUX.1](flux.md#whole-passes-on-cuda).

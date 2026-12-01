@@ -5698,6 +5698,34 @@ SDXL base (the public fp16 files, 1024^2, 20 steps): oxinfer samples in 9.6-12.9
 47.6 dB (oxinfer) and 44.9 dB (stable-diffusion.cpp) from diffusers in float32, 43.5 dB from each
 other (see [Stable Diffusion XL](stable-diffusion.md#stable-diffusion-xl)).
 
+## FLUX.1 and Chroma on CUDA: whole transformer passes
+
+December 2026, one RTX 5080 (16 GB) beside a 64-core AVX-512 CPU, the machine shared with other
+jobs. A FLUX.1 or Chroma transformer pass used to send each matmul and each attention to the
+device as a round trip through host memory, which left the GPU about as fast as the CPU (26 s
+per 1024x1024 pass against 35 s). It now runs as one device plan with the activations kept
+there ([FLUX.1](flux.md#whole-passes-on-cuda) has the design, the agreement and the fallbacks).
+Seconds per pass, steady state, as the device times it:
+
+| Transformer | Tokens a pass | CPU | CUDA per operation (before) | whole passes | whole passes, `--inputs half` |
+|---|---|---|---|---|---|
+| FLUX.1 [dev] Q4_0 GGUF | 1536 (512x512) | 10.9 s | 9.00 s | 0.64 s | 0.30 s |
+| | 4608 (1024x1024) | | 26.7 s | 2.22 s | 1.01 s |
+| Chroma1-HD Q4_0 GGUF | 1536 | 9.7 s | 8.90 s | 0.64 s | 0.30 s |
+| | 4608 | | 26.6 s | 2.23 s | 1.02 s |
+| Chroma1-HD, `--quant q8` | 1536 | 9.5 s | 8.88 s | 0.64 s | |
+| | 4608 | | 26.3 s | 2.22 s | 1.05 s |
+
+A 40-step Chroma image at 1024x1024 (80 passes) is 212 s end to end where the per-operation
+path needed about 35 minutes. The default feeds every product pairs of float16 halves (the
+CPU's results to float32 rounding: first-step velocities 4.2e-6 from the CPU path's);
+`--inputs half` feeds single halves (3e-4 to 1.4e-3 per pass, 38 to 48 dB after 4 steps at
+512x512). Of a 1024x1024 pass, 1.54 s are the projections' GEMMs and 0.6 s the attention
+(`half`: 0.70 and 0.25 s); everything between them is 0.08 s. Against the card's tensor-core
+ceiling for float16 products summed in float32 (118 TFLOP/s, a register-only loop) a pass's 59.5
+TFLOP of projections and 14.9 TFLOP of attention would take 0.63 s with one product per operand
+pair and 1.39 s with the default's two and three: both forms run at 62% of that.
+
 ## Video generation on the CPU (MiniMax-H3 / Sulphur-3)
 
 With `--device cpu` (on Metal: the table after this one; on CUDA:

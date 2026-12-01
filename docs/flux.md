@@ -34,6 +34,7 @@ modulation network, a token mask and true guidance, runs through the same pipeli
 | `--transformer SPEC` | a transformer replacing the folder's: GGUF file or `org/name:QUANT` |
 | `--text-encoder SPEC` | a T5 encoder GGUF (`city96/t5-v1_1-xxl-encoder-gguf:Q8_0`) replacing `text_encoder_2/` |
 | `--no-text-device-passes` | encode T5 and CLIP layer by layer instead of one GPU pass each (`text_device_passes=0`) |
+| `--inputs split\|half` | CUDA: the operands of the transformer's whole passes, pairs of halves (`split`, the default) or single halves (2.2 times as fast, a pass 3e-4 to 1.4e-3 off; load option `inputs`, see [below](#whole-passes-on-cuda)) |
 | `--base SPEC` | with a GGUF `--model`: where T5, CLIP, the VAE and the tokenizers come from (default `unsloth/FLUX.1-Kontext-dev`) |
 
 **What runs.** The prompt goes through CLIP-L (the pooled embedding, `sd::clip`) and the T5 v1.1
@@ -75,7 +76,7 @@ encoder are Apache 2.0.
 
 In the library (`Pipeline::load` takes the same specs as `--model`; `LoadOptions` has `quant`,
 `text_quant`, `transformer`, `text_encoder`, `base`, `device`, `cache_dir`, `vae_encoder`, `loras`, `vae`, `redux`,
-`device_passes`, `text_device_passes`;
+`device_passes`, `text_device_passes`, `inputs`;
 `Options` are diffusers' call arguments, see `examples/flux_edit.rs`):
 
 ```rust
@@ -241,6 +242,132 @@ the layers before it. The only part of a pass that depends on the prompt alone i
 tokens' input projection (`context_embedder`: 512 x 4096 -> 3072, 13 GFLOP, about 0.15 ms of a
 1.7-1.9 s pass); the double blocks modulate the text stream with the timestep, so nothing else is
 static across steps, and the projection stays in the pass.
+
+### Whole passes on CUDA
+
+December 2026. On an NVIDIA GPU the transformer runs through the same interface
+(`gpu::dit::FluxSession`; `src/cuda_flux.rs`, kernels in `src/cuda_flux.cu`), FLUX.1's and
+[Chroma](chroma.md)'s, with the same switches (`--no-device-passes`, `device_passes=0`,
+`OXINFER_FLUX_DEVICE_PASS=0`). The joint `[text; image]` rows stay in float32 device buffers
+for all 57 blocks; a pass uploads its latent tokens, text states, modulation vectors, rotary
+tables and the layers' biases and norm weights (about 25 MB at 1024x1024) and downloads the
+prediction. Before, each matmul and each attention was a round trip through host memory, and the
+layer norms, QK norms, RoPE and GELU ran on the CPU. The weights are the layers' own device
+copies in the format they are stored in (bf16, any GGUF block format with device kernels,
+`--quant q8|q4`), uploaded during the first pass. Every product runs on the tensor cores
+(float16 operands, float32 accumulation), in one of two forms (`--inputs`, the `inputs` load
+option, `OXINFER_FLUX_INPUTS`):
+
+- `split`, the default: every projection is the split GEMM the per-operation path already
+  launched (`gemmi_K` of `src/inkling_cuda.cu`: the weights' values as stored, each float32
+  input row as a pair of halves `hi + lo 2^-11`), and the attention (MiniMax-H3's flash kernel
+  of `src/minimax_h3/cuda.cu`, which keeps no score matrix) takes its queries, keys,
+  probabilities and values as pairs of halves: the CPU's results to float32 rounding.
+- `half`: the language models' fast prompt GEMM (`gemmh_K` by stream-K: float16 rows against the
+  weights' values rounded to float16) and single-half attention operands in blocks of 128
+  queries: 2.2 times as fast.
+
+What sits between the products is row kernels that write the next GEMM's input rows or the
+attention's half planes directly: the layer norm with its modulation, the QK RMS norm with
+RoPE, GELU, the single blocks' `[attention | MLP]` rows, the gated residuals with the biases.
+Chroma's token mask is a rank-one bias on the flash kernel's scores (`FLASH_BIAS`). FLUX.1's
+modulation vectors are one submission of float32 matrix-vector products, as on Metal; Chroma's
+come from its approximator on the CPU (about 0.1 s a step).
+
+Seconds per transformer pass on an RTX 5080 (16 GB, 2.3 GB of it in use by other processes)
+beside a 64-core AVX-512 CPU, the machine shared with other jobs; text to image, the text
+embeddings read from files, steady state as the device times it (`--profile`; the first pass
+also uploads the weights, 0.5 to 3 s). Peak GPU memory is the process's by `nvidia-smi` over the
+whole run, VAE decode included:
+
+| Transformer | Size (tokens a pass) | per operation (before) | whole passes, `split` | whole passes, `half` | peak GPU memory | max RSS |
+|---|---|---|---|---|---|---|
+| FLUX.1 [dev] Q4_0 GGUF | 512x512 (1536) | 9.00 s | 0.64 s | 0.30 s | 8.8 GB (8.8 before) | 8.0 GB |
+| | 1024x1024 (4608) | 26.7 s | 2.22 s | 1.01 s | 11.6 GB (11.9 before) | 9.9 GB |
+| Chroma1-HD Q4_0 GGUF | 512x512 (1536) | 8.90 s | 0.64 s | 0.30 s | 6.9 GB (6.9 before) | 6.3 GB |
+| | 1024x1024 (4608) | 26.6 s | 2.23 s | 1.02 s | 9.7 GB (10.0 before) | 8.3 GB |
+| Chroma1-HD bf16, `--quant q8` | 512x512 (1536) | 8.88 s | 0.64 s | | 12.0 GB (12.0 before) | 42.0 GB |
+| | 1024x1024 (4608) | 26.3 s | 2.22 s | 1.05 s | 13.7 GB (14.0 before) | 45.0 GB |
+
+A FLUX.1 Kontext [dev] edit at 512x512 (`--quant q4`, 2560 tokens a pass, 4 steps, its own text
+encoders) went from 14.6 to 1.26 s per pass as the CLI reports it, 82.6 to 23.8 s for the whole
+run (loading and quantizing the 23.8 GB checkpoint included). A 40-step Chroma image at
+1024x1024 (80 passes, the Q4_0 GGUF with `--text-quant q8`) takes 212 s where the per-operation path needs about 35
+minutes (80 x 26.6 s, not run again): 5.8 s for the two prompts, 183 s of passes (2.29 s each with the approximator) and
+16.4 s of VAE decode; 13.6 GB of GPU memory at its peak, 23.5 GB max RSS.
+
+Agreement, 512x512, 4 steps, the same text embeddings in every run; the velocity is the first
+step's (rel L2), the image the result of the 4 steps:
+
+| Run | Reference | first-step velocity | image |
+|---|---|---|---|
+| FLUX.1 [dev] Q4_0, per operation (before) | CPU (`--device cpu`) | 1.4e-6 | 92.2 dB |
+| FLUX.1 [dev] Q4_0, whole passes, `split` | CPU | 4.2e-6 | 91.2 dB |
+| FLUX.1 [dev] Q4_0, whole passes, `half` | CPU | 3.4e-4 | 48.3 dB |
+| Chroma Q4_0, per operation (before); prompt / negative prompt | CPU | 1.5e-6 / 1.0e-6 | 58.4 dB |
+| Chroma Q4_0, whole passes, `split` | CPU | 4.2e-6 / 1.3e-6 | 59.0 dB |
+| Chroma Q4_0, whole passes, `half` | CPU | 5.9e-4 / 2.8e-4 | 40.9 dB |
+| Chroma `--quant q8`, whole passes, `split` / `half` | CPU, `--quant q8` | 1.0e-5 / 1.4e-6; 1.3e-3 / 4.3e-4 | 51.4 dB; 37.8 dB |
+| Chroma Q4_0, whole passes, `split` / `half` | diffusers 0.35 float32 (its GGUF loader, PyTorch 2.9, CPU), same noise | 7.0e-6 / 2.9e-6; 1.4e-3 / 6.2e-4 | |
+| Kontext `--quant q4` edit, whole passes, `split` | per operation on CUDA | 2.0e-5 | 88.7 dB |
+
+At 1024x1024 the `split` pass of FLUX.1 [dev] is 2.0e-6 from the per-operation one at the first
+step, and `half` 4.9e-4 from `split` (52.2 dB after 4 steps; Chroma: 6.8e-4 / 5.1e-4, 57.4 dB
+after 2). Chroma's later steps and images agree less than FLUX.1's on every path because that
+network amplifies rounding once the latents carry an image (see
+[Chroma](chroma.md#agreement-with-diffusers)); the fourth step's velocity from the device's own
+latents is 2.2e-4 / 9.4e-4 from diffusers' (the CPU path with the bf16 checkpoint: 1.7e-4 /
+2.2e-3). A small
+random network (2 double + 2 single blocks, 130 tokens, bf16 weights) is checked against the
+definitions in float64 by `cuda::flux::tests::passes_match_definition`: `split` 1.2e-6, `half`
+3.1e-4, with and without a mask.
+
+Where a pass's time goes (Chroma Q4_0, 1024x1024, `--profile`: each stage then waits for the
+device):
+
+| Stage | `split` | `half` |
+|---|---|---|
+| projections (GEMM) | 1539 ms | 702 ms |
+| attention | 593 to 615 ms | 245 ms |
+| QK norm + RoPE planes, value planes | 23 ms | 18 ms |
+| layer norm + modulation | 10 ms | 7 ms |
+| GELU, attention rows as GEMM inputs | 36 ms | 26 ms |
+| gated residuals, biases | 13 ms | 13 ms |
+| upload / download | 1.5 / 0.2 ms | 1.5 / 0.2 ms |
+| a pass | 2.23 s | 1.02 s |
+
+A pass at 4608 tokens is 59.5 TFLOP of projections (12 x 3072^2 multiply-adds per token and
+block) and 14.9 TFLOP of attention products. This card's tensor cores give 118 TFLOP/s on
+float16 products summed in float32 in place (a register-only loop, see
+[platforms](platforms.md#the-int8-prefill-gemm)): 0.63 s for such a pass with one product per
+operand pair, and 1.39 s with `split`'s two products per projection and three per attention
+product. Measured: `half` 1.02 s (the GEMM at 85 TFLOP/s, the attention at 61), `split` 2.23 s
+(77 and 75 TFLOP/s of products): 62% of that ceiling either way, and 93 to 96% of a pass is the
+two product kernels. Guidance passes are not batched: the GEMM runs at the same 83 to 85 TFLOP/s on
+1536 rows as on 4608, so two sequences in one launch would save only the 1.5 ms of uploads.
+
+The per-operation path still runs what the plan declines, after one line saying why
+(`[flux: no whole passes on cuda ...]` or `[flux cuda: no whole-pass plan (...)]`): a layer
+without a device copy (the checkpoint does not fit the card: Chroma's 17.8 GB and Kontext's
+23.8 GB of bf16 on 16 GB, where `--quant q8|q4` or a GGUF quant fit; or a weight format without
+device kernels), LoRA side paths, an activation of 32768 or more (the halves' range), no device
+memory left for the activations (about 1.1 GB at 4608 tokens with `split`, allocated after the
+weights); and without a line: `--no-device-passes`, `gpu::set_exact`, `OXINFER_GPU_CHECK=1`
+(which compares each device operation with the CPU's), control LoRAs' widened inputs and text
+lengths that are not a multiple of 128 (Redux image prompts), as on Metal. `OXINFER_FLUX_DUMP`'s activations after
+the first double block and after the last block are the per-operation path's: whole passes
+write the velocities only.
+
+Not done, in the order the profile suggests: a stream-K tile for the split GEMM (`gemmi_K`
+still takes 64 x 64 tiles, the fast GEMM 256 x 128 by stream-K) and 128-query blocks for the
+split attention; streaming the layers that do not fit (a bf16 checkpoint on a 16 GB card falls
+back as a whole); the VAE decode, which is 6.3 s of device convolutions at 1024x1024 and 14 to
+19 s when the weights leave it little device memory, and T5, 5.8 s for two prompts layer by
+layer (CUDA has no T5 device pass); batches of sequences; Qwen-Image's variants of the block
+(no text embedder, a second image modulation), which keep their per-operation path on CUDA.
+Measured on this one card only: other NVIDIA GPUs, Windows and the static Linux build were not
+run (the kernels are compiled by NVRTC at first use and cached like the other CUDA modules, with
+no build-time dependency).
 
 **Sample edits** (FLUX.1 Kontext [dev] Q8_0, guidance 2.5, 28 steps, 1168x880 from 1024x768 inputs
 that FLUX.1 [schnell] generated): "Put a red knitted hat on the dog" keeps the dog, porch and

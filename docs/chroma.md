@@ -29,6 +29,7 @@ transformer, switches oxinfer to it:
 | `--quant bf16\|q8\|q4` | transformer precision when stored as float; `--text-quant` sets T5's (default: `--quant`) |
 | `--transformer SPEC` | a transformer replacing the folder's: a GGUF file or `org/name:QUANT` |
 | `--base SPEC` | with a GGUF `--model`: where T5, the VAE, the tokenizer and the scheduler come from (default `lodestones/Chroma1-HD` for a Chroma transformer) |
+| `--inputs split\|half` | CUDA: the operands of the transformer's whole passes, pairs of halves (`split`, the default) or single halves (2.2 times as fast, a pass 3e-4 to 1.4e-3 off; see [Speed and memory](#speed-and-memory)) |
 
 The defaults (40 steps, guidance 3) are the model card's example; diffusers'
 `ChromaPipeline.__call__` defaults are 35 steps at guidance 5. To the server it is an image
@@ -140,6 +141,18 @@ Metal was not run: there the transformer takes the block-by-block path (FLUX.1's
 device plan has no mask, so Chroma does not use it), with the matmuls on the GPU and the masked
 attention on the CPU.
 
+The CUDA row is the per-operation path, which the bf16 checkpoint still takes on a 16 GB card.
+Since December 2026 a transformer whose weights fit the card runs as whole device passes there
+([FLUX.1](flux.md#whole-passes-on-cuda)), the mask as a rank-one bias on the attention kernel's
+scores. With the Q4_0 GGUF at 512x512 (same prompts, the CPU run's text states): the
+velocities of the first step are 4.2e-6 / 1.3e-6 from the CPU path's (the per-operation path:
+1.5e-6 / 1.0e-6) and the image after 4 steps 59.0 dB from the CPU's (58.4 dB); against
+diffusers 0.35 with its GGUF loader in float32 (PyTorch 2.9, CPU, the same noise) the first
+step is 7.0e-6 / 2.9e-6 and the fourth, from the device's own latents, 2.2e-4 / 9.4e-4. With
+`--inputs half` (single-half operands) the first step is 5.9e-4 / 2.8e-4 from the CPU path's
+and the image after 4 steps 40.9 dB. `--quant q8` whole passes against the CPU with `--quant
+q8`: 1.0e-5 / 1.4e-6, 51.4 dB after 4 steps (`half`: 1.3e-3 / 4.3e-4, 37.8 dB).
+
 FLUX.1 itself is unchanged by the shared code: FLUX.1 [dev] (city96's Q4_0 GGUF) and FLUX.1
 Kontext [dev] (bf16 diffusers folder), text to image at 256x256, 2 steps, give bit-identical
 T5 states, pooled vectors, velocities, latents and images before and after, on the CPU and on
@@ -155,30 +168,49 @@ prompt's and the negative prompt's); 1024x1024 has 4608 tokens per pass, 512x512
 |---|---|---|---|---|
 | CPU, bf16, 1024x1024 (2 steps) | 34.9 s | 70 s | 28.9 GB | |
 | CUDA, bf16, 1024x1024 (6 steps) | 30.9 s | 62 s | 29.1 GB | 13.1 GB |
-| CUDA, Q4_0 GGUF + `--text-quant q8`, 1024x1024 (20 steps) | 26.1 s | 52 s | 22.4 GB | 13.0 GB |
+| CUDA, Q4_0 GGUF + `--text-quant q8`, 1024x1024 (20 steps), per operation (before December 2026) | 26.1 s | 52 s | 22.4 GB | 13.0 GB |
+| CUDA, Q4_0 GGUF + `--text-quant q8`, 1024x1024 (40 steps), whole passes | 2.24 s | 4.6 s | 23.5 GB | 13.6 GB |
+| CUDA, Q4_0 GGUF, 1024x1024, whole passes with `--inputs half` (2 steps, text states from files) | 1.02 s | | 8.3 GB | 9.5 GB |
+| CUDA, `--quant q8`, 1024x1024, whole passes (2 steps, text states from files); per operation 26.3 s | 2.22 s | | 45.0 GB | 13.7 GB |
 | CPU, bf16, 512x512 | 9.9 s | 20 s | | |
 | CPU, Q4_0 GGUF, 512x512 | 9.2 s | 18 s | | |
 | CPU, `--quant q4 --text-quant q8`, 512x512 | 9.4 s | 19 s | 35.7 GB | |
 | CUDA, bf16, 512x512 | 9.8 s | 20 s | 26.4 GB | 12.8 GB |
-| CUDA, Q4_0 GGUF, 512x512 | 9.1 s | 18 s | 14.7 GB | 6.9 GB |
-| CUDA, `--quant q8`, 512x512 | 8.7 s | 17 s | 40.0 GB | 11.7 GB |
+| CUDA, Q4_0 GGUF, 512x512, per operation (before December 2026) | 9.1 s | 18 s | 14.7 GB | 6.9 GB |
+| CUDA, Q4_0 GGUF, 512x512, whole passes / with `--inputs half` (text states from files) | 0.64 s / 0.30 s | | 6.3 GB | 6.9 GB |
+| CUDA, `--quant q8`, 512x512, per operation (before December 2026) | 8.7 s | 17 s | 40.0 GB | 11.7 GB |
+| CUDA, `--quant q8`, 512x512, whole passes (text states from files) | 0.64 s | | 42.0 GB | 12.0 GB |
 | Vulkan, bf16, 512x512 | 9.5 s | 19 s | | |
 
 Encoding the two prompts takes 6-9 s (T5-XXL over 512 positions, twice) and the VAE decode of a
-1024x1024 image 14-25 s. At the default 40 steps a 1024x1024 image is therefore about 35 to 47
-minutes on this machine (extrapolated from the rows above; the longest run made was the 20-step
-one, 17.7 minutes). The max RSS counts the mapped weight files (bf16 and GGUF weights are used in
-place); `--quant q8` reads the bf16 files once and keeps quantized copies.
+1024x1024 image 6 s when the device has memory left for it, 14-25 s otherwise. At the default 40
+steps a 1024x1024 image with the Q4_0 GGUF takes 212 s on this machine since December 2026 (the
+40-step row: 5.8 s for the two prompts, 183 s for the 80 passes and the approximator, 16.4 s of
+VAE decode), where the per-operation path needed about 35 to 47 minutes (extrapolated from its
+rows; the longest run made with it was the 20-step one, 17.7 minutes). The max RSS counts the
+mapped weight files (bf16 and GGUF weights are used in place); `--quant q8` reads the bf16 files
+once and keeps quantized copies.
 
-The GPU is no faster than this CPU here. FLUX.1's transformer has a whole-pass device plan on
-Metal only; on CUDA each matmul and each attention is a round trip with the activations going
-through host memory, and the bf16 transformer (17.8 GB) does not fit the card, so part of it
-stays on the CPU. On a discrete GPU that cannot hold T5 and the transformer together, T5's
-weights go to the device for each encode and leave it afterwards (kept there, T5's 9.3 GB filled
-the 16 GB card before the transformer's first layer was uploaded).
+On CUDA the transformer runs as whole device passes when all of its weights fit the card
+([FLUX.1](flux.md#whole-passes-on-cuda): the per-pass times above are the device's, the
+profile and the fallbacks are there): a GGUF quant or `--quant q8|q4` on 16 GB, 12 times as
+fast as the per-operation path at 1024x1024 and 26 times with `--inputs half`. The two passes of
+a guided step run one after the other on the same device weights; they are not batched (the
+products are already bound by the tensor cores at one sequence). The bf16 checkpoint (17.8 GB)
+does not fit a 16 GB card: it keeps the per-operation path (each matmul and each attention a
+round trip through host memory, part of the weights on the CPU), which is no faster than this
+CPU (9.5 s per pass at 512x512), and a line says so; it was not run on a larger card. On a
+discrete GPU that cannot hold T5 and the transformer together, T5's weights go to the device
+for each encode and leave it afterwards (kept there, T5's 9.3 GB filled the 16 GB card before
+the transformer's first layer was uploaded).
 
-What the runs looked like (not committed): 1024x1024, 20 steps, guidance 3, the Q4_0 GGUF on
-CUDA, "A cozy bookshop on a rainy evening seen from the street, warm light in the window, a
+What the runs looked like (not committed): with whole passes on CUDA, 1024x1024, 40 steps,
+guidance 3, the Q4_0 GGUF, the prompt below with the negative prompt of the example above gives
+a sharp photograph-like dark shopfront in the rain at dusk, a painted sign in cursive lettering
+that reads roughly "loves olibookshop", lit shelves and stacks of books behind the window panes,
+a lantern over the door, a potted plant, and a ginger cat sitting on the wet pavement under the
+window (awake, not asleep on books). With the per-operation path, 1024x1024, 20 steps,
+guidance 3, the Q4_0 GGUF on CUDA, "A cozy bookshop on a rainy evening seen from the street, warm light in the window, a
 ginger cat asleep on a stack of books, a hand-painted sign above the door, photograph" gives a
 sharp photograph-like dark green shopfront on wet pavement, lit shelves of books, a ginger cat
 asleep on books in the window and a painted sign whose lettering reads "Bot of Bokshops" (no
