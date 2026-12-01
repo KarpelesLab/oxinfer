@@ -221,7 +221,10 @@ replayed on a rewind. Greedy output with MTP (Qwen3.5-9B) or a DSpark draft (Qwe
 `deepseek-ai/dspark_qwen3_4b_block7`) is plain decoding's, token for token. They are slower than
 plain GPU decoding here (40 and 154 tok/s against 107 and 172): the drafts run on the CPU, and a
 Q4 verification pass is compute-bound on the CUDA cores. So with CUDA decoding they are not the
-default (`Backend::prefers_plain_decode`); `--mtp` / `--draft` still use them.
+default (`Backend::prefers_plain_decode`); `--mtp` / `--draft` still use them. On a
+unified-memory device (a DGX Spark) they stay the default, and multi-token steps over the GGUF
+formats without a multi-token matvec take the prompt GEMMs:
+[performance](performance.md#dgx-spark-cuda-multi-token-steps-december-2026).
 
 Declined (decoding stays on the CPU): interventions, Qwen4-Exp, GGUF weights in the ternary /
 1-bit formats or in MoE experts (below), and models whose

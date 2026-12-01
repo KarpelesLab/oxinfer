@@ -2831,9 +2831,18 @@ impl Backend for CudaBackend {
     }
 
     /// Measured on an RTX 5080: Qwen3.5-9B Q4 decodes at 111 tok/s plainly, 32 with MTP (the MTP
-    /// layer drafts on the CPU); Qwen3-4B 4-bit at 173 plainly, 140 with its DSpark draft.
+    /// layer drafts on the CPU); Qwen3-4B 4-bit at 173 plainly, 140 with its DSpark draft. On a
+    /// unified-memory device a plain step is bound by the read of the weights and a verification
+    /// pass reads them once for its tokens, so the speculative defaults stay (DGX Spark:
+    /// Qwen3.5-9B `--quant q4` 43 tok/s plainly, 50 to 62 with MTP; Qwen3.8-27B UD-Q4_K_M 11.3
+    /// plainly, 17 to 31 with its DSpark draft; docs/performance.md).
+    /// `OXINFER_CUDA_PLAIN_DECODE=1` / `0`: plain decoding preferred / not, whatever the device.
     fn prefers_plain_decode(&self) -> bool {
-        true
+        match std::env::var("OXINFER_CUDA_PLAIN_DECODE").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => !integrated(),
+        }
     }
 
     fn prefers_mapped_weights(&self) -> bool {
