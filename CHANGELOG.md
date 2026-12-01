@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.29](https://github.com/KarpelesLab/oxinfer/compare/v0.0.28...v0.0.29) - 2026-12-01
+
+### Added
+
+- *(cluster)* a member that makes no progress is passed over
+- *(heretic)* the search, with its result as hooks and as a LoRA adapter
+- *(intervene)* Heretic's weighted ablation of block outputs
+- *(server)* the /v1/fhe endpoints and the oxinfer fhe client
+- *(fhe)* encrypted circuits and two prototype models
+- *(fhe)* a CKKS core behind the fhe feature
+- *(server)* the open files and their limit in the status
+- *(server)* the server raises its limit of open files at start
+- *(cluster)* status says when an address last answered
+- *(flux)* Chroma1-HD text to image
+- *(gpu)* attention with a rank-one score bias
+- *(server)* a trusted certificate when public port 443 or 80 is served
+- *(server)* HTTPS and plain HTTP on the same port
+
+### Fixed
+
+- *(cluster)* nothing is loaded beside memory that cannot be unloaded
+- *(cluster)* one poll that cannot connect does not end the requests
+- *(cluster)* reverse links are not opened and closed by turns
+- *(cluster)* a link's rate is the best burst of the last hour
+- *(advisor)* a model listed by its path is the catalog's model it is
+- *(cluster)* a node that joins is met once it holds the secret
+- *(server)* nothing writes the key store without the writers' lock
+- *(cluster)* a request ended here is not the peer's other request
+- *(hf)* a one-off GET closes its connection
+- *(cluster)* a member that refuses a forwarded request does not stop the server
+- *(cluster)* GET /health no longer stops a server that has a member down
+- *(cluster)* a link that fails for want of descriptors is not the member's fault
+- *(cluster)* the cluster port survives an accept that fails
+- *(server)* clients that keep their connections no longer hold every worker
+- *(server)* the listener sheds connections when no descriptor is left
+- *(hf)* say that no hub answered, and what a 401 can mean
+- *(hf)* leave a pipeline's non-EMA weights and safety checker out
+- *(server)* plan and download catalog models that are one file of a repository
+- *(server)* name the quants when a GGUF repository is asked for bare
+- *(advisor)* catalog ids of GGUF repositories carry their quant
+- *(hf)* GGUF quants kept twice or sharing a part one folder up
+- *(hf)* a download of LongCat-Video-Avatar takes its weights
+- *(hf)* download a model's codec or tokenizer folder with its weights
+- *(hf)* fetch LTX-2.5 through the server, from its public mirror
+- *(hf)* fetch ZONOS3 by its repo id through the server
+- *(hf)* fetch OCRia's ONNX files through the server
+- *(hf)* fetch the voice isolator's checkpoints through the server
+- *(cluster)* a farewell heard from another member is not passed on
+- *(cluster)* keep what a member's polls say while it is unreachable
+- *(server)* its own machine needs no key, unless --no-local-admin
+- *(cluster)* wait for the cluster port used before
+- *(cluster)* drop a member's addresses on a port it left
+- *(cluster)* keep the state file's members until they are met
+- *(server)* let its own machine manage a server open to the network
+
+### Other
+
+- *(cluster)* the stall tests avoid a member for longer than an answer takes
+- *(cluster)* a member that takes a request and produces nothing
+- *(heretic)* in memory of Philipp Emanuel Weidmann
+- *(heretic)* the method, its parameters, the command, what was measured
+- *(lora)* one writer for PEFT adapter folders
+- *(fhe)* the design document for inference over FHE
+- *(server)* connections and open files
+- *(cluster)* what leaves a member holding connections for ever
+- *(server)* the descriptors of a server, counted
+- *(flux)* whole transformer passes on CUDA, what was measured
+- *(flux)* whole FLUX.1 / Chroma transformer passes on CUDA
+- *(verification)* how to run the catalog's listing audit
+- *(models)* the forms of a model id and the catalog ids with a quant
+- *(hf)* a listing audit of the whole catalog
+- *(server)* requests from the machine itself, and --no-local-admin
+- *(cluster)* a member that comes back on another port
+- *(cluster)* keys travel whichever member dials
+- *(chroma)* Chroma1-HD, what differs from FLUX.1 and what was measured
+- *(cluster)* the time a refused connection takes on Windows
+- *(cluster)* the unload answer's members in any order
+
 ## [0.0.28](https://github.com/KarpelesLab/oxinfer/compare/v0.0.27...v0.0.28) - 2026-12-01
 
 ### Added
