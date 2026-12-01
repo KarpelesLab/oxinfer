@@ -140,6 +140,7 @@ impl Task {
             step: s.step,
             download: s.download,
             peer: s.peer.clone(),
+            origin: s.origin.clone(),
             client: self.client.clone(),
             user_agent: self.user_agent.clone(),
             cancelling: self.cancelled(),
@@ -180,6 +181,8 @@ pub struct RequestInfo {
     pub cancelling: bool,
     /// The peer it was forwarded to ([`super::ServerOptions::peers`]; None: it runs here).
     pub peer: Option<String>,
+    /// The name the server that forwarded the request here gave it (None: a client's own).
+    pub origin: Option<String>,
 }
 
 impl RequestInfo {
@@ -301,7 +304,9 @@ impl Activity {
         self.tokens.load(Ordering::Relaxed)
     }
 
-    /// Lists a request until the returned registration is dropped.
+    /// Lists a request until the returned registration is dropped. `origin`: the name the
+    /// server that forwarded it here gave it (listed with it from the start: without one it
+    /// is a client's own to whoever asks this server what it runs).
     pub fn start(
         self: &Arc<Self>,
         kind: &'static str,
@@ -309,6 +314,7 @@ impl Activity {
         model: Option<String>,
         client: Option<String>,
         user_agent: Option<String>,
+        origin: Option<String>,
     ) -> Registration {
         let task = Arc::new(Task {
             id: format!("req-{}", self.next.fetch_add(1, Ordering::Relaxed)),
@@ -330,7 +336,7 @@ impl Activity {
                 step: None,
                 download: None,
                 peer: None,
-                origin: None,
+                origin,
             }),
             hooks: Mutex::new(Vec::new()),
             total: self.tokens.clone(),
@@ -465,11 +471,6 @@ pub(crate) fn set_stage(stage: Stage) {
 
 pub(crate) fn set_model(model: &str) {
     with_current(|t| t.state().model = Some(model.to_string()));
-}
-
-/// The request was forwarded here under `name`.
-pub(crate) fn set_origin(task: &Task, name: &str) {
-    task.state().origin = Some(name.to_string());
 }
 
 /// The request runs on a peer.
@@ -739,7 +740,14 @@ mod tests {
     #[test]
     fn tasks_report_and_cancel() {
         let a = Arc::new(Activity::new());
-        let mut r = a.start("chat", "/v1/chat/completions", Some("m".into()), Some("127.0.0.1:5".into()), None);
+        let mut r = a.start(
+            "chat",
+            "/v1/chat/completions",
+            Some("m".into()),
+            Some("127.0.0.1:5".into()),
+            None,
+            None,
+        );
         {
             let _s = enter(&r.task);
             prompt(5, 10);
@@ -765,7 +773,7 @@ mod tests {
         assert!(a.requests().is_empty());
         assert_eq!(a.recent()[0]["outcome"], "cancelled");
         assert_eq!(a.counters(), (1, 1));
-        let r = a.start("image", "/v1/images/generations", Some("sd".into()), None, None);
+        let r = a.start("image", "/v1/images/generations", Some("sd".into()), None, None, None);
         assert_eq!(a.cancel_model("sd"), 1);
         assert!(r.task.cancelled());
         assert!(process_json(&a)["pid"].is_u64());

@@ -456,7 +456,7 @@ for static peers below. Members ignore fields they do not know.
 | `node` | `id`, `name` (the host name), `protocol`, `protocol_min`, `port` (the cluster port), `addrs`, `draining`, `push` (true: it tells the others of its changes and takes theirs), `moving` (something is in motion on it: [How often the members talk](#how-often-the-members-talk)), `seq` (its start and a count: which of its states this is), `upgrade` (`can`, `blocked`, `state`: `current`, `blocked`, `waiting`, `ready`, `draining`, `upgrading`, `no_release`; `newest`: the newest version a member runs, when newer than this one; `published`: the newer release this member's own check found; `reason`: `member` or `release`, which of the two it updates for; `note`) |
 | `device` | `backend` (`cuda`, `metal`, `vulkan`, `cpu`: the active backend, else the one a load would pick), `name`, `unified` (the GPU shares the machine's memory), `vram_total` / `vram_free` (a discrete GPU's own memory), `cpu`, `cores` |
 | `memory` | `total` and `available` (the machine's), `budget` (what loaded models may take), `models` (what they take), `free` (what a load can still take now), `tails` (the last layers held for other members' split models) |
-| `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers), `state` and `load` (where a load by hand stands, as `GET /api/web/models`), `audio_out` |
+| `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `forwarded` (those of its requests other servers sent it, by the sending server's name for itself: each takes its own off the count), `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers), `state` and `load` (where a load by hand stands, as `GET /api/web/models`), `audio_out` |
 | `speed` | what the member measured of itself, null until it has: `cpu_gbps` (the rates of its CPU kernels per format, GB/s), `formats` (their names), `basis` ([Where a model goes](#where-a-model-goes)) |
 | `links[]` | the link this member uses to each other member: `id`, `rtt_us`, `bytes_per_sec`, `reverse` |
 | `load` | `requests` (running here), `forwarding` (sent on to another member), `tokens_per_sec` (generated here, over the last 10 s), `peak_tokens_per_sec` (the best such figure since the start), `tokens_total`, `models.ID.tokens_per_sec` / `.peak_tokens_per_sec` |
@@ -1639,7 +1639,10 @@ What the front does:
   request at a time for the other kinds) first, then one where it is not loaded, then one where
   the request would wait; fewer requests in flight first; the front first when equal. The
   front counts its own requests as it sends them and reads each peer's other requests every
-  2 s. `OXINFER_PEER_DEBUG=1` prints each choice.
+  2 s: the peer says which of its requests each server sent it, so one that has ended on the
+  front and that the peer still lists (a cancel reaches it at its next step) is not taken for
+  somebody else's. (A peer of 0.0.28 or older does not say: after such a request it can look
+  busy until its next answer.) `OXINFER_PEER_DEBUG=1` prints each choice.
 - **Conversations stay where their cache is**: a chat request goes back to the machine its
   conversation last ran on, while that machine has a free session and no request of the same
   conversation is still running. A conversation is told by the `X-Session-Id` header when the

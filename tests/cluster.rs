@@ -537,6 +537,84 @@ fn balancing_and_cancel() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A request this server sent to the peer and that has ended here is not taken for somebody
+/// else's while the peer still lists it (a cancel, a client that left: the peer stops at its
+/// next step, and may be asked for its state before that). The front heard the peer in that
+/// moment, the peer is idle since: of two requests arriving together it takes one.
+///
+/// The moment is made here with a request sent to the peer under the front's name, which the
+/// front does not count: what a request it has dropped is to it.
+#[test]
+fn a_request_ended_here_is_not_another_servers() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-cluster-sd3-ended-{}", std::process::id()));
+    oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
+    let m = dir.display();
+    let b = node(&format!("api_key=link; local_admin=0; model=sd3={m}"));
+    let a = node(&format!("model=sd3={m}; peer={},key=link", b.addr()));
+    let (addr, peer) = (a.addr(), b.addr());
+    let slow = json!({"model": "sd3", "prompt": "a fox", "size": "256x256", "steps": 100000, "seed": 1, "stream": false}).to_string();
+    let spawn = |to: SocketAddr, headers: Option<String>| {
+        let body = slow.clone();
+        std::thread::spawn(move || request_as(to, "POST", "/v1/images/generations", headers, &body))
+    };
+    let running = |api: &Arc<Api>| api.requests().into_iter().filter(|r| r.step.is_some_and(|s| s.0 > 0)).count();
+
+    // One request here and one on the peer, which says whose it is.
+    let first = spawn(addr, None);
+    wait_for("the first request denoising here", || running(&a.api) == 1);
+    let second = spawn(addr, None);
+    wait_for("the second request denoising on the peer", || running(&b.api) == 1);
+    let name = b.api.requests()[0].origin.clone().expect("the name the front gave its request");
+    let front = name.rsplit_once('-').unwrap().0.to_string();
+    let said = json_of(&request(peer, "GET", "/v1/cluster", Some("link"), "").1);
+    assert_eq!(said["models"][0]["requests"], 1, "{said}");
+    assert_eq!(said["models"][0]["forwarded"], json!({front.as_str(): 1}), "{said}");
+    // One more of the front's on the peer, that the front does not count.
+    let stray = spawn(
+        peer,
+        Some(format!("Authorization: Bearer link\r\nX-Oxinfer-Forwarded: {front}-0\r\n")),
+    );
+    wait_for("the stray request on the peer", || b.api.requests().len() == 2);
+    for r in a.api.requests() {
+        assert!(a.api.cancel(&r.id));
+    }
+    assert_eq!((first.join().unwrap().0, second.join().unwrap().0), (499, 499));
+    wait_for("only the stray request left", || {
+        a.api.requests().is_empty() && b.api.requests().len() == 1
+    });
+    // The front hears the peer now: one request there, its own by the name, none in its count.
+    a.api.refresh_peers();
+    assert_eq!(a.api.status()["peers"][0]["inflight"], 0);
+    // The peer stops it; the front is not told before its next poll.
+    let id = b.api.requests()[0].id.clone();
+    assert!(b.api.cancel(&id));
+    assert_eq!(stray.join().unwrap().0, 499);
+    wait_for("the peer idle", || b.api.requests().is_empty());
+
+    // Two requests arriving together: one each.
+    let go = Arc::new(std::sync::Barrier::new(2));
+    let pair: Vec<_> = (0..2)
+        .map(|_| {
+            let (go, body) = (go.clone(), slow.clone());
+            std::thread::spawn(move || {
+                go.wait();
+                request(addr, "POST", "/v1/images/generations", None, &body)
+            })
+        })
+        .collect();
+    wait_for("two requests in flight", || a.api.requests().len() == 2);
+    wait_for("one of them on the peer", || b.api.requests().len() == 1);
+    let here = a.api.requests().iter().filter(|r| r.peer.is_none()).count();
+    assert_eq!(here, 1, "{:?}", a.api.requests());
+    for r in a.api.requests() {
+        assert!(a.api.cancel(&r.id));
+    }
+    for t in pair {
+        assert_eq!(t.join().unwrap().0, 499);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A model no machine lists goes to the machine with the memory for it; a profile always to the
 /// machine that has it.
 #[test]

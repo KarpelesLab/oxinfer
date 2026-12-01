@@ -1457,12 +1457,14 @@ impl Api {
             return self.run(plan.as_ref(), req, &path).map(|(out, _)| out);
         };
         // A model request: listed (and cancellable) until its response is written.
-        let mut reg = self
-            .activity
-            .start(kind, &path, requested_model(req), req.peer.clone(), req.user_agent.clone());
-        if let Some(name) = &req.forwarded {
-            activity::set_origin(&reg.task, name);
-        }
+        let mut reg = self.activity.start(
+            kind,
+            &path,
+            requested_model(req),
+            req.peer.clone(),
+            req.user_agent.clone(),
+            req.forwarded.clone(),
+        );
         let scope = activity::enter(&reg.task);
         // A panic of the model's code (the other half of a split model gone, say) is the
         // request's error, not a connection that closes without a word.
@@ -1999,7 +2001,17 @@ impl Api {
                         // (The peer's own figures of the model stay in `GET /v1/cluster`.)
                         if let Some(o) = m.as_object_mut() {
                             for k in [
-                                "requests", "parallel", "memory", "source", "on_disk", "size", "need", "options", "device", "split",
+                                "requests",
+                                "forwarded",
+                                "parallel",
+                                "memory",
+                                "source",
+                                "on_disk",
+                                "size",
+                                "need",
+                                "options",
+                                "device",
+                                "split",
                             ] {
                                 o.remove(k);
                             }

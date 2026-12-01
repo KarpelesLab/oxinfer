@@ -38,6 +38,13 @@ pub(crate) fn for_user(name: &str) -> bool {
     name.ends_with(FOR_USER)
 }
 
+/// The server a forwarded request's name is from (`Peers::me`: the name is that, a dash and
+/// the server's number for the request).
+fn sender_of(name: &str) -> &str {
+    let name = name.strip_suffix(FOR_USER).unwrap_or(name);
+    name.rsplit_once('-').map_or(name, |(server, _)| server)
+}
+
 /// The longest a connection to a peer may take to open.
 const CONNECT: Duration = Duration::from_secs(2);
 /// The longest a peer may take to answer `GET /v1/cluster`, and to take a request's bytes.
@@ -203,13 +210,37 @@ struct PeerModel {
     loaded: bool,
     /// Requests it is running or has waiting.
     requests: usize,
-    /// Those of them that are not this server's (when it was asked).
+    /// Those of them that are not this server's (when it was asked), for a peer that does not
+    /// say whose its requests are ([`PeerModel::others`]): its count less the requests this
+    /// server had there when the answer came, two figures of two moments.
     others: usize,
     /// Conversations it runs at once.
     parallel: usize,
     profiles: Vec<String>,
     /// Its `/v1/models` entry.
     entry: Value,
+}
+
+impl PeerModel {
+    /// The requests it had, when it last said, that server `me` (this one) did not send it.
+    ///
+    /// By what the peer says of whose they are (`forwarded`, by server): one answer, of one
+    /// moment. This server's own requests there are counted here, as they are sent and as they
+    /// end (`Peer::inflight`); taking that count off the peer's total instead is wrong
+    /// whenever the two disagree, and they do each time a request ends here before the peer
+    /// has dropped it (a cancel, a client that left: the peer stops at its next step), or
+    /// before the peer's answer of a moment earlier arrives: the peer then seemed to run one
+    /// request of somebody else's until its next answer, and a model that runs one request at
+    /// a time seemed busy there. A peer of a release that does not say: as before.
+    fn others(&self, me: &str) -> usize {
+        match self.entry.get("forwarded").and_then(Value::as_object) {
+            Some(by) => {
+                let mine = by.get(me).and_then(Value::as_u64).unwrap_or(0) as usize;
+                self.requests.saturating_sub(mine)
+            }
+            None => self.others,
+        }
+    }
 }
 
 /// What a peer last said of itself.
@@ -973,7 +1004,8 @@ impl Peer {
             return;
         }
         // What it runs for others: this server's own requests there are counted as they are
-        // sent and as they end, not at each poll.
+        // sent and as they end, not at each poll. (For a peer that does not say whose its
+        // requests are: [`PeerModel::others`].)
         for m in &mut info.models {
             m.others = m.requests.saturating_sub(self.inflight(&m.id));
         }
@@ -1790,7 +1822,7 @@ impl Peers {
         for (i, m) in remote.iter().enumerate() {
             let Some(m) = m else { continue };
             let Some(s) = list[i].standing(api) else { continue };
-            let n = m.others + list[i].inflight(&model);
+            let n = m.others(&self.me) + list[i].inflight(&model);
             let class = class(m.loaded, n, m.parallel);
             // (A peer that does not say, and nobody else does: as before, taken to have the
             // files and the room.)
@@ -2357,11 +2389,20 @@ pub(crate) fn node_json(api: &Api) -> Value {
                 m["split"] = json!({"worker": worker, "worker_name": api.cluster.name_of(&worker)});
             }
         }
-        let n = requests
-            .iter()
-            .filter(|r| r.peer.is_none() && r.model.as_deref().is_some_and(|x| x == id || learn::base_model(x) == id))
-            .count();
-        m["requests"] = json!(n);
+        let here = || {
+            requests
+                .iter()
+                .filter(|r| r.peer.is_none() && r.model.as_deref().is_some_and(|x| x == id || learn::base_model(x) == id))
+        };
+        m["requests"] = json!(here().count());
+        // Those of them other servers sent here, by server: each takes its own off the count
+        // ([`PeerModel::others`]).
+        let mut by = serde_json::Map::new();
+        for name in here().filter_map(|r| r.origin.as_deref()) {
+            let n = by.entry(sender_of(name)).or_insert(json!(0));
+            *n = json!(n.as_u64().unwrap_or(0) + 1);
+        }
+        m["forwarded"] = Value::Object(by);
         m["parallel"] = json!(st.map_or(1, |s| parallel_of(api, s)));
         m["memory"] = json!(st.map_or(0, |s| s.bytes));
     }
@@ -2487,6 +2528,34 @@ mod tests {
         newer.pref = 0;
         older.draining = true;
         assert_eq!(order(vec![older, newer]), [1]);
+    }
+
+    /// A peer's requests that are somebody else's: by what it says of whose they are, whatever
+    /// this server counted there when the answer came.
+    #[test]
+    fn requests_of_others() {
+        assert_eq!(sender_of("127.0.0.1:8080@1f-12"), "127.0.0.1:8080@1f");
+        assert_eq!(sender_of("my-host:80@1f-12/user"), "my-host:80@1f");
+        let said = |m: Value| {
+            parse_info(&json!({"object": "cluster.node", "models": [m]}))
+                .unwrap()
+                .models
+                .remove(0)
+        };
+        // One request there, this server's, which has ended here already (nothing counted
+        // here when the answer came): not another server's.
+        let mut m = said(json!({"id": "m", "loaded": true, "requests": 1, "forwarded": {"me@1": 1}}));
+        m.others = m.requests;
+        assert_eq!(m.others("me@1"), 0);
+        assert_eq!(m.others("other@2"), 1);
+        // Its own client's and another server's count; this server's do not.
+        let m = said(json!({"id": "m", "requests": 4, "forwarded": {"me@1": 2, "other@2": 1}}));
+        assert_eq!(m.others("me@1"), 2);
+        // A peer that does not say (an older release): what was worked out when it answered.
+        let mut m = said(json!({"id": "m", "requests": 1}));
+        assert_eq!(m.others("me@1"), 0);
+        m.others = 1;
+        assert_eq!(m.others("me@1"), 1);
     }
 
     #[test]
