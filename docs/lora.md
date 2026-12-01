@@ -37,6 +37,7 @@ adapter.
 | C API | `lora=FILE[:SCALE]` lines (repeatable) and `lora_merge=1` in the options of `oxi_engine_load`; `oxi_engine_loras_json`, `oxi_engine_set_lora_strength(engine, index, strength)` |
 | Server, per request | `MODEL@PROFILE` runs with the profile's adapter ([learning from outcomes](learning.md)) |
 | Training | `oxinfer lora-train --model M --profile DIR` writes a PEFT folder trained from a profile's episodes and outcomes (dense Qwen3 and Llama 3, and Inkling-2, on the CPU; [training a LoRA from episodes](learning.md#training-a-lora-from-episodes)) |
+| Search | `oxinfer heretic --model M --out DIR` writes a rank-1 PEFT folder that orthogonalises attention and MLP output projections against a direction ([Heretic](heretic.md)) |
 | Server | the same model options: `qwen=Qwen/Qwen3-8B,lora=./adapter:0.5,lora=./other`; in a JSON config, `"options": {"lora": ["./a", "./b:0.5"]}` (an array) or one string |
 
 The prompt cache keys snapshots by the adapters and their strengths, so a cached conversation of

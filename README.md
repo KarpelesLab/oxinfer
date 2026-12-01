@@ -111,6 +111,7 @@ optional.
 | [Embeddings](docs/embeddings.md) | dense, sparse and ColBERT embedding models |
 | [Typed decisions](docs/decisions.md) | the Jev decision models, over text and images |
 | [Runtime interventions](docs/interventions.md) | neuron edits, steering, abliteration, SAE features |
+| [Heretic](docs/heretic.md) | `oxinfer heretic`: an ablation with a weight per layer, found by search and kept as hooks or as a LoRA adapter (the method of Philipp Emanuel Weidmann's Heretic) |
 | [LoRA adapters](docs/lora.md) | PEFT and llama.cpp GGUF adapters on language models, at run time or merged |
 | [Learning from outcomes](docs/learning.md) | `MODEL@PROFILE`: logged episodes, reported outcomes, a per-profile adapter on the loaded model |
 
@@ -176,6 +177,19 @@ optional.
 | [How it works](docs/internals.md) | the layout of the code |
 | [Verifying against the reference](docs/verification.md) | how outputs are compared with `transformers` and others |
 | [Core ML model format](docs/coreml-format.md), [llama.cpp notes](docs/llama-modchip/README.md) | reference notes |
+
+## Acknowledgements
+
+`oxinfer heretic` implements the method of [Heretic](https://github.com/p-e-w/heretic) by
+Philipp Emanuel Weidmann (p-e-w): directional ablation with a weight kernel over the layers,
+found by a search that weighs the behaviour removed against the change to the model. Heretic is
+licensed AGPL-3.0-or-later; oxinfer's implementation was written from the description of the
+method and contains none of its code or data. The work Heretic builds on, as it credits it:
+[Arditi et al. 2024](https://arxiv.org/abs/2406.11717) for directional ablation,
+[Maxime Labonne](https://huggingface.co/blog/mlabonne/abliteration) for abliteration with
+non-constant weights, and Jim Lai for
+[projected abliteration](https://huggingface.co/blog/grimjim/projected-abliteration). See
+[docs/heretic.md](docs/heretic.md).
 
 ## License
 

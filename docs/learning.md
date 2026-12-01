@@ -445,6 +445,20 @@ then is answered by the base model. To go back, rename `adapter.prev` to `adapte
 `--episodes DIR --out DIR` instead of `--profile` reads the two logs from one directory and
 keeps the adapter in another.
 
+### An adapter found by search: `oxinfer heretic`
+
+`oxinfer heretic --model M --profile DIR` ([heretic.md](heretic.md)) writes the same
+`DIR/adapter` folder by another route: no gradient and no episodes, but a search over about ten
+parameters that place a rank-1 edit of the attention and MLP output projections, scored by the
+model's replies to two prompt sets. It shares the trainer's shape: the adapter is written only
+when it does better than the unmodified model on prompts the search did not see (there, within
+a KL budget), through the same writer and the same `adapter.prev` replacement, into the same
+folder, loaded by the same code. Its working files are in `DIR/heretic/`. It differs where the
+two methods differ: it neither reads nor continues an existing adapter, and it compares with
+the unmodified model only. `lora-train` cannot read such an adapter (it has other modules than
+the trainer's targets), so it replaces one only with `--force`. A profile holding such an
+adapter was not run on a server.
+
 ### What was checked of the trainer
 
 On tiny random checkpoints (3 layers of 64, 4 heads over 2 key / value heads), Qwen3 and Llama 3

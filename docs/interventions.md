@@ -100,6 +100,17 @@ The spec is a JSON object. It goes to `--interventions FILE`, to the engine opti
   At one point, added vectors go in first and then directions are projected out. So an ablated
   direction also removes its part of a steering vector, just as a hook on the next layer's input
   would.
+- **Heretic entries** (`"heretic": [...]`). Ablation of what the attention and MLP blocks write,
+  with a weight per layer and component that follows a kernel over the layers, and a direction
+  per layer or one interpolated between two layers: the parameterisation of
+  [Heretic](https://github.com/p-e-w/heretic) by Philipp Emanuel Weidmann. Where a block adds
+  `y` to the stream it adds `y - w (y . r) r`, which is the block's output projection
+  orthogonalised against `r` with weight `w`. `oxinfer heretic` finds the parameters by search
+  and writes such an entry (and the same edit as a LoRA adapter). The fields, the families that
+  take these entries and what was measured are in [heretic.md](heretic.md). Unlike `ablate`,
+  which projects the direction out of the whole stream at every point, an entry with weight 1
+  everywhere only stops the blocks from writing along it. Decode steps with such an entry run on
+  the CPU.
 - **SAE features.** `op` is one of:
   - `clamp` sets the activation to `value` (Neuronpedia's clamp);
   - `scale` multiplies it;
@@ -330,6 +341,7 @@ neutral "two sentences about X" prompts):
 | steering, ablation | yes | yes | yes |
 | SAE ReLU / JumpReLU features, SAE `add` | yes | yes | yes (up to 64 directional items per hook point) |
 | TopK SAE clamp / scale / zero, SAE inspection, capture | yes | yes | no: those decode steps run on the CPU |
+| `heretic` entries (Qwen-path families only, see [heretic.md](heretic.md#where-it-runs)) | yes | not run | no: those decode steps run on the CPU |
 
 Every combination runs. When the GPU graph cannot take a hook, decoding falls back to the CPU on
 its own, and the CLI says so when it loads the spec.
@@ -376,6 +388,7 @@ CPU's own speed.
   - Capture runs on the CPU paths (prefill matmuls still use the GPU).
   - Pooling is last-token or mean only. Arditi's per-position candidates and his
     bypass/induce/KL layer selection are not built in; the layer sweep above was done with
-    `examples/steer.rs`.
+    `examples/steer.rs`. `oxinfer heretic` ([heretic.md](heretic.md)) searches the layers and
+    weights of an ablation instead, scored by marker counts and a KL divergence.
 - **Calibration.** The `resid_median` unit is measured once, on the first prompt (or the
   calibration text), and kept until `Engine::clear_calibration`.
