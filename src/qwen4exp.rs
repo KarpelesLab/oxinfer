@@ -1991,11 +1991,13 @@ impl<'a> QwenModel<'a> {
         }
         self.exp_gpu_repool(ex, sess, pos, t);
         sess.rec_span = None;
-        sess.gpu_rec = (t > 1).then_some(crate::qwen::GpuRec {
-            plan,
-            start: pos,
-            len: t,
-            states: snap,
+        sess.gpu_rec = (t > 1).then(|| {
+            Box::new(crate::qwen::GpuRec {
+                plan,
+                start: pos,
+                len: t,
+                states: snap,
+            })
         });
         sess.pos += t;
         Some((hidden, logits))

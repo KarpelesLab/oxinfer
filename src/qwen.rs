@@ -547,6 +547,21 @@ pub(crate) struct GpuRec {
     pub(crate) states: Vec<Vec<f32>>,
 }
 
+/// The buffers of a [`GpuRec`]'s states between two multi-token GPU passes with one-token steps
+/// in between (a speculative round after plain ones): the next pass copies the states into them
+/// instead of allocating them again (Qwen3.8-27B's are 149 MB: on a DGX Spark a verification of
+/// two or three drafts after plain steps took 131 to 134 ms with the allocation and 95 to 101
+/// without, and the step after it 92 ms against 88). Not part of a session's state: a clone
+/// has none.
+#[derive(Default)]
+pub(crate) struct SnapSpare(pub(crate) Vec<Vec<f32>>);
+
+impl Clone for SnapSpare {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone)]
 pub struct QwenSession {
     pub(crate) kv: Vec<Option<LayerCache>>,
@@ -556,7 +571,9 @@ pub struct QwenSession {
     pub(crate) rec_span: Option<(usize, usize)>,
     /// The last forward when it was a multi-token GPU pass (speculative verification): what a
     /// rewind inside it needs.
-    pub(crate) gpu_rec: Option<GpuRec>,
+    pub(crate) gpu_rec: Option<Box<GpuRec>>,
+    /// The last [`GpuRec`]'s buffers once a one-token step has ended it ([`SnapSpare`]).
+    pub(crate) gpu_snap: SnapSpare,
     /// Vision token runs of the conversation (M-RoPE), sorted by start.
     pub(crate) spans: Vec<VisionSpan>,
     pub pos: usize,
@@ -607,7 +624,7 @@ pub struct DeepStack(pub Vec<(usize, usize, Vec<f32>)>);
 
 impl QwenSession {
     /// Bytes of memory its caches hold: the KV caches (host and device copies), the recurrent
-    /// states and what the last recording forward kept to rewind them.
+    /// states and what the last recording forward or multi-token GPU pass kept to rewind them.
     pub fn cache_bytes(&self) -> usize {
         let kv: usize = self.kv.iter().flatten().map(LayerCache::heap_bytes).sum();
         let gdn: usize = self.gdn.iter().flatten().map(|g| (g.s.len() + g.conv.len()) * 4).sum();
@@ -616,7 +633,14 @@ impl QwenSession {
             .iter()
             .map(|r| (r.s0.capacity() + r.c.capacity() + r.b.capacity() + r.a.capacity() + r.qkv.capacity() + r.conv0.capacity()) * 4)
             .sum();
-        kv + gdn + rec + self.gpu.bytes()
+        let snap: usize = self
+            .gpu_rec
+            .iter()
+            .flat_map(|r| &r.states)
+            .chain(&self.gpu_snap.0)
+            .map(|s| s.capacity() * 4)
+            .sum();
+        kv + gdn + rec + snap + self.gpu.bytes()
     }
 }
 
@@ -662,12 +686,28 @@ impl QwenSession {
             }
             let QwenSession { gdn, exp, gpu, .. } = self;
             let mut states = crate::qwen4exp::recurrent_states_of(gdn, exp.as_deref_mut());
-            for (st, s0) in states.iter_mut().zip(&r.states) {
-                st.copy_from_slice(s0);
+            // (In parallel, as the pass copied them: with Qwen3.8-27B's 149 MB one after the
+            // other a rejected draft's rewind took 17 to 18 ms on a DGX Spark, 12 to 17 so.)
+            if states.len() != r.states.len() || states.iter().zip(&r.states).any(|(a, b)| a.len() != b.len()) {
+                bail!("cannot rewind to {pos}: the GPU pass kept other states");
             }
+            let jobs: Vec<(usize, usize, usize)> = r
+                .states
+                .iter()
+                .zip(states.iter_mut())
+                .map(|(s, d)| (s.as_ptr() as usize, d.as_mut_ptr() as usize, s.len()))
+                .collect();
+            crate::pool::run(jobs.len(), &|i| {
+                let (s, d, n) = jobs[i];
+                // SAFETY: each job copies one snapshot into its own state, of the same length.
+                unsafe { std::ptr::copy_nonoverlapping(s as *const f32, d as *mut f32, n) };
+            });
             if !r.plan.replay_recurrent(gpu, &mut states, pos - r.start) {
                 bail!("cannot rewind the recurrent state to {pos}: the GPU replay failed");
             }
+            drop(states);
+            // (The buffers stay for the next pass.)
+            self.gpu_snap = SnapSpare(r.states);
         } else if has_gdn {
             let Some((start, len)) = self.rec_span else {
                 bail!("cannot rewind the recurrent state to {pos}: the last forward did not record");
@@ -1436,6 +1476,7 @@ impl<'a> QwenModel<'a> {
             rec,
             rec_span: None,
             gpu_rec: None,
+            gpu_snap: SnapSpare::default(),
             spans: Vec::new(),
             pos: 0,
             gpu: Default::default(),
@@ -2390,7 +2431,11 @@ impl<'a> QwenModel<'a> {
         let mut captured = crate::kernels::zeros(t * cap.len() * h);
         // The recurrent states before the pass, for a rewind inside it (none for one token),
         // copied in parallel into the last pass's buffers.
-        let mut snap = sess.gpu_rec.take().map(|r| r.states).unwrap_or_default();
+        let mut snap = sess
+            .gpu_rec
+            .take()
+            .map(|r| r.states)
+            .unwrap_or_else(|| std::mem::take(&mut sess.gpu_snap.0));
         if t > 1 {
             let src: Vec<&[f32]> = sess.gdn.iter().flatten().flat_map(|g| [&g.s[..], &g.conv[..]]).collect();
             snap.resize_with(src.len(), Vec::new);
@@ -2442,12 +2487,18 @@ impl<'a> QwenModel<'a> {
             return None;
         }
         sess.rec_span = None;
-        sess.gpu_rec = (t > 1).then_some(GpuRec {
-            plan,
-            start: sess.pos,
-            len: t,
-            states: snap,
-        });
+        if t > 1 {
+            sess.gpu_rec = Some(Box::new(GpuRec {
+                plan,
+                start: sess.pos,
+                len: t,
+                states: snap,
+            }));
+        } else {
+            // (A round of one token between two passes: the buffers stay for the next.)
+            sess.gpu_rec = None;
+            sess.gpu_snap = SnapSpare(snap);
+        }
         sess.pos += t;
         let (nf, nc) = (layers.len(), cap.len());
         feats.clear();
@@ -2608,7 +2659,10 @@ impl<'a> QwenModel<'a> {
     pub(crate) fn forward_impl(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])], record: bool, gpu: bool) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
-        sess.gpu_rec = None;
+        // (The pass's snapshot buffers stay for the next one.)
+        if let Some(r) = sess.gpu_rec.take() {
+            sess.gpu_snap = SnapSpare(r.states);
+        }
         if t > 1 && gpu {
             let t0 = crate::clock::Instant::now();
             if self.exp.is_some() && !record && prefill_gpu(t, "plan") {
