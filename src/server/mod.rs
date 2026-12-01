@@ -47,6 +47,8 @@ pub mod acme;
 mod activity;
 pub mod cluster;
 pub mod fdlimit;
+#[cfg(feature = "fhe")]
+pub mod fhe;
 pub mod gdns;
 pub mod http;
 pub mod keys;
@@ -424,6 +426,16 @@ pub struct ServerOptions {
     /// `join`, `cluster_secret`, `cluster_advertise`): see [`cluster::ClusterOptions`] and
     /// docs/cluster.md.
     pub cluster: cluster::ClusterOptions,
+    /// Serve the experimental `/v1/fhe` endpoints: inference over fully homomorphic encryption
+    /// (key `fhe`, default off; docs/fhe.md). Only in a build with the `fhe` cargo feature: a
+    /// server without it refuses to start with this set.
+    pub fhe: bool,
+    /// Also offer the FHE models with the insecure test parameter set (key `fhe_insecure`,
+    /// default off): small and fast, for tests and demonstrations, and it protects nothing.
+    pub fhe_insecure: bool,
+    /// Where the evaluation keys clients upload are kept (key `fhe_dir`: a directory, created
+    /// private; default `~/.cache/oxinfer/fhe`).
+    pub fhe_dir: Option<PathBuf>,
 }
 
 /// [`ServerOptions::parallel`]'s default.
@@ -477,6 +489,9 @@ impl Default for ServerOptions {
             opencode_context: None,
             peers: Vec::new(),
             cluster: Default::default(),
+            fhe: false,
+            fhe_insecure: false,
+            fhe_dir: None,
         }
     }
 }
@@ -547,6 +562,9 @@ impl ServerOptions {
         "join",
         "cluster_secret",
         "cluster_advertise",
+        "fhe",
+        "fhe_insecure",
+        "fhe_dir",
         "config",
     ];
 
@@ -630,6 +648,9 @@ impl ServerOptions {
             "auto_update" => self.auto_update = parse_bool(key, value)?,
             "update_feed" => self.update_feed = opt_str(value),
             "auto_models" => self.auto_models = parse_bool(key, value)?,
+            "fhe" => self.fhe = parse_bool(key, value)?,
+            "fhe_insecure" => self.fhe_insecure = parse_bool(key, value)?,
+            "fhe_dir" => self.fhe_dir = opt_str(value).map(PathBuf::from),
             "idle_unload_min" => {
                 self.idle_unload = match value {
                     "" | "0" | "off" | "never" | "none" => None,
@@ -1006,6 +1027,9 @@ pub struct Api {
     snap_index: std::sync::Mutex<status::SnapIndex>,
     /// The profiles' logs and adapters ([`ServerOptions::learn_dir`]).
     learn: learn::Learn,
+    /// The FHE endpoints' state, when [`ServerOptions::fhe`].
+    #[cfg(feature = "fhe")]
+    fhe: Option<fhe::State>,
     /// The other servers requests may go to ([`ServerOptions::peers`], and the cluster's members).
     peers: Arc<peer::Peers>,
     /// This server's part in a cluster ([`ServerOptions::cluster`]).
@@ -1042,8 +1066,16 @@ impl Api {
         let peers = peer::Peers::new(&opts)?;
         let cluster = cluster::Cluster::new(&opts)?;
         let keys = keys::Keys::open(opts.keys_dir.clone())?;
+        #[cfg(not(feature = "fhe"))]
+        if opts.fhe {
+            bail!("this build has no FHE support (it is experimental: build with the `fhe` cargo feature)");
+        }
         let api = Arc::new(Api {
             keys,
+            #[cfg(feature = "fhe")]
+            fhe: opts
+                .fhe
+                .then(|| fhe::State::new(opts.fhe_dir.clone().unwrap_or_else(fhe::default_dir), opts.fhe_insecure)),
             tls: Default::default(),
             peers,
             cluster,
@@ -1309,6 +1341,11 @@ impl Api {
             return self.route_user(req, &path);
         }
         if let Some(out) = keys::route(self, req, &path) {
+            return out;
+        }
+        // (Experimental, and only on a server started with `--fhe`: docs/fhe.md.)
+        #[cfg(feature = "fhe")]
+        if let Some(out) = fhe::route(self, req, &path) {
             return out;
         }
         // The cluster's models and their management: they name a model without being a request

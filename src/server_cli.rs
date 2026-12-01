@@ -46,7 +46,7 @@ pub fn parse_options(o: &mut ServerOptions, args: &[String], usage: &str, comman
             }
             "m" | "model" => o.set("model", &val()?)?,
             "l" => o.set("listen", &val()?)?,
-            "preload" | "download" | "self-signed" | "local-media" => o.set(&flag.replace('-', "_"), "1")?,
+            "preload" | "download" | "self-signed" | "local-media" | "fhe" | "fhe-insecure" => o.set(&flag.replace('-', "_"), "1")?,
             "cluster" if inline.is_none() => o.set("cluster", "1")?,
             "no-cluster" => o.set("cluster", "0")?,
             "no-tls" => o.set("tls", "0")?,

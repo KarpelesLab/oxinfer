@@ -78,6 +78,11 @@ options:\n\
 \x20 --tls-dir DIR         where that certificate and its key are kept (default\n\
 \x20                       ~/.cache/oxinfer/tls; none: in memory, a new one at each start)\n\
 \x20 --no-tls              plain HTTP only\n\
+\x20 --fhe                 experimental, in builds with the fhe cargo feature only: serve the\n\
+\x20                       /v1/fhe endpoints, inference over homomorphic encryption for the\n\
+\x20                       `oxinfer fhe` client (docs/fhe.md; --fhe-dir DIR: where uploaded\n\
+\x20                       evaluation keys are kept, default ~/.cache/oxinfer/fhe;\n\
+\x20                       --fhe-insecure: also offer the insecure test parameter set)\n\
 \x20 --no-local-admin      requests from this machine itself (a connection from 127.0.0.1)\n\
 \x20                       need a key like any other. By default they are an admin's without\n\
 \x20                       one, on any listener, with or without --api-key. For a server\n\
