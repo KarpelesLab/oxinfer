@@ -160,7 +160,12 @@ fn print_status(v: &Value) {
     }
     for x in c["seeds"].as_array().into_iter().flatten() {
         println!(
-            "\nlooking for a member at {}{}",
+            "\nlooking for {} at {}{}",
+            match x["id"].as_str() {
+                // (One known before this server's last start: `oxinfer cluster forget ID` stops it.)
+                Some(id) => format!("member {id} of before the last start"),
+                None => "a member".to_string(),
+            },
             x["addr"].as_str().unwrap_or("-"),
             x["error"].as_str().map(|e| format!(": {e}")).unwrap_or_default()
         );

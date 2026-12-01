@@ -391,6 +391,14 @@ struct Inner {
     members: BTreeMap<String, Member>,
     /// Addresses given to join at, whose member is not known yet.
     seeds: BTreeMap<String, Addr>,
+    /// The members of the state file that have not answered since this start, with the
+    /// addresses kept of them: written back until they answer or are given up, so that a start
+    /// that ends before it met them does not lose them.
+    remembered: Vec<(String, Vec<String>)>,
+    /// The cluster port is not the one used before, and members remembered from then have not
+    /// been met since: they know this node at a port where it no longer listens, and cannot
+    /// come back by themselves. Their addresses are tried until they answer.
+    moved: bool,
     /// Members that left, until when they are remembered as gone.
     tombs: HashMap<String, Instant>,
     /// The addresses other members saw this node's connections come from.
@@ -408,6 +416,42 @@ struct Inner {
     /// Counts the changes of cluster (a join, a leave): what was learned over a connection of
     /// the cluster before is not taken into the one after.
     epoch: u64,
+}
+
+impl Inner {
+    /// Takes in the members of the state file: met again by their addresses.
+    fn remember(&mut self, members: Vec<(String, Vec<String>)>) {
+        for a in members.iter().flat_map(|m| &m.1) {
+            self.seeds.entry(a.clone()).or_default().remembered = Some(Instant::now());
+        }
+        self.remembered = members;
+    }
+
+    /// Whether member `id` answered since this start.
+    fn met(&self, id: &str) -> bool {
+        self.members.get(id).is_some_and(|m| m.ever_up && !m.peer.is_gone())
+    }
+
+    /// Drops from [`Inner::remembered`] the members that answered, and those given up (none of
+    /// their addresses is tried any more, and they did not connect). True when some were.
+    fn settle_remembered(&mut self) -> bool {
+        let before = self.remembered.len();
+        let keep: Vec<bool> = self
+            .remembered
+            .iter()
+            .map(|(id, addrs)| {
+                !self.met(id)
+                    && (self.members.get(id).is_some_and(|m| !m.peer.is_gone()) || addrs.iter().any(|a| self.seeds.contains_key(a)))
+            })
+            .collect();
+        let mut keep = keep.into_iter();
+        self.remembered.retain(|_| keep.next().unwrap_or(true));
+        // (Nobody is left who knows this node at its old port only.)
+        if self.remembered.is_empty() {
+            self.moved = false;
+        }
+        self.remembered.len() != before
+    }
 }
 
 /// What wakes the tick thread before its time: something changed that the members are told of.
@@ -496,6 +540,7 @@ struct Saved {
     node_seed: [u8; 32],
     enabled: bool,
     port: u16,
+    moved: bool,
     members: Vec<(String, Vec<String>)>,
 }
 
@@ -521,6 +566,7 @@ fn load(dir: &std::path::Path) -> Result<Option<Saved>> {
         node_seed: ident::unhex::<32>(s("node_key")?).with_context(|| format!("cluster state {}: bad node key", path.display()))?,
         enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
         port: v.get("port").and_then(Value::as_u64).unwrap_or(0) as u16,
+        moved: v.get("moved").and_then(Value::as_bool).unwrap_or(false),
         members: v
             .get("members")
             .and_then(Value::as_array)
@@ -620,9 +666,9 @@ impl Cluster {
         let read = opts.enabled || opts.join.is_some() || opts.resume;
         let saved = if read { load(&dir)? } else { None };
         let enabled = opts.enabled || opts.join.is_some() || saved.as_ref().is_some_and(|s| s.enabled);
-        let (secret, node_seed, port, members) = match saved {
-            Some(s) => (s.secret, s.node_seed, s.port, s.members),
-            None => (Secret::generate(), random_seed(), 0, Vec::new()),
+        let (secret, node_seed, port, moved, members) = match saved {
+            Some(s) => (s.secret, s.node_seed, s.port, s.moved, s.members),
+            None => (Secret::generate(), random_seed(), 0, false, Vec::new()),
         };
         let ident = Arc::new(Identity::derive(&secret, &node_seed)?);
         let mut timing = Timing::of(opts.fast);
@@ -644,6 +690,8 @@ impl Cluster {
                 port,
                 members: BTreeMap::new(),
                 seeds: BTreeMap::new(),
+                remembered: Vec::new(),
+                moved,
                 tombs: HashMap::new(),
                 observed: Vec::new(),
                 reached: Vec::new(),
@@ -680,12 +728,7 @@ impl Cluster {
         });
         // The members remembered from before are met again by their addresses.
         if enabled {
-            let mut st = lock(&c.st);
-            for (_, addrs) in members {
-                for a in addrs {
-                    st.seeds.entry(a).or_default().remembered = Some(Instant::now());
-                }
-            }
+            lock(&c.st).remember(members);
         }
         Ok(c)
     }
@@ -916,10 +959,15 @@ impl Cluster {
             "node_key": ident::hex(&st.node_seed),
             "enabled": st.enabled,
             "port": st.port,
+            "moved": st.moved,
+            // Those that answered since this start, and those of before that have not yet.
             "members": st.members.iter().filter(|(_, m)| !m.peer.is_gone() && m.ever_up).map(|(id, m)| json!({
                 "id": id,
                 "addrs": m.addrs.keys().collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
+            })).chain(st.remembered.iter().filter(|(id, _)| !st.met(id)).map(|(id, addrs)| json!({
+                "id": id,
+                "addrs": addrs,
+            }))).collect::<Vec<_>>(),
         });
         let r = crate::snapshot::private_dir(&self.dir).and_then(|()| {
             let path = state_file(&self.dir);
@@ -951,18 +999,22 @@ impl Cluster {
             st.state_read = true;
             if let Some(s) = load(&self.dir)? {
                 st.ident = Arc::new(Identity::derive(&s.secret, &s.node_seed)?);
-                (st.secret, st.node_seed, st.port) = (s.secret, s.node_seed, s.port);
-                for a in s.members.into_iter().flat_map(|m| m.1) {
-                    st.seeds.entry(a).or_default().remembered = Some(Instant::now());
-                }
+                (st.secret, st.node_seed, st.port, st.moved) = (s.secret, s.node_seed, s.port, s.moved);
+                st.remember(s.members);
             }
         }
         st.enabled = true;
         place::measure_in_background(&self.dir, self.opts.fast);
         if st.listening.is_none() {
-            let (listener, explicit) = self.bind(st.port)?;
+            let before = st.port;
+            let (listener, explicit) = self.bind(before)?;
             let addr = listener.local_addr()?;
             st.port = addr.port();
+            // Another port than before: the members of before know this node at the old one. They
+            // are told by this node's own connections to them, so it must not give them up.
+            if before != 0 && addr.port() != before {
+                st.moved |= !st.remembered.is_empty();
+            }
             let stop = Arc::new(AtomicBool::new(false));
             st.listening = Some(Listening { addr, stop: stop.clone() });
             let me = Arc::downgrade(self);
@@ -1910,9 +1962,11 @@ impl Cluster {
             }
             let now = Instant::now();
             st.tombs.retain(|_, t| now < *t);
-            let patience = self.timing.stranger;
+            // (Not while this node listens on another port than the members of before know: they
+            // cannot come back by themselves, and are told by this node's connection to them.)
+            let (patience, moved) = (self.timing.stranger, st.moved);
             st.seeds
-                .retain(|_, a| a.probing || a.ok != Some(false) || a.remembered.is_none_or(|t| t.elapsed() < patience));
+                .retain(|_, a| a.probing || a.ok != Some(false) || a.remembered.is_none_or(|t| moved || t.elapsed() < patience));
             // Who answers, and since when the others do not.
             let mut met = false;
             for m in st.members.values_mut() {
@@ -1923,8 +1977,9 @@ impl Cluster {
                     m.down_since.get_or_insert(now);
                 }
             }
-            // (A member is kept across restarts from the moment it answered.)
-            if met {
+            // (A member is kept across restarts from the moment it answered; one of before the
+            // last start, until its addresses are given up.)
+            if st.settle_remembered() || met {
                 self.save(&st);
             }
         }
@@ -2217,7 +2272,23 @@ impl Cluster {
         if tomb {
             st.tombs.insert(id.to_string(), Instant::now() + TOMB);
         }
-        let Some(m) = st.members.remove(id) else { return false };
+        // (One of before the last start that has not answered since: no longer looked for.)
+        let addrs: Vec<String> = st.remembered.iter().filter(|m| m.0 == id).flat_map(|m| m.1.clone()).collect();
+        let waited = st.remembered.len();
+        st.remembered.retain(|m| m.0 != id);
+        let waited = st.remembered.len() != waited;
+        for a in &addrs {
+            if st.seeds.get(a).is_some_and(|s| s.remembered.is_some()) {
+                st.seeds.remove(a);
+            }
+        }
+        let Some(m) = st.members.remove(id) else {
+            if waited {
+                st.settle_remembered();
+                self.save(&st);
+            }
+            return waited;
+        };
         m.peer.set_gone(true);
         if self.log {
             eprintln!("[cluster: member {} left the map]", &id[..id.len().min(8)]);
@@ -2355,6 +2426,8 @@ impl Cluster {
             let _ = t.shutdown(std::net::Shutdown::Both);
         }
         st.seeds.clear();
+        st.remembered.clear();
+        st.moved = false;
         st.tombs.clear();
     }
 
@@ -2612,7 +2685,11 @@ impl Cluster {
             let seeds: Vec<Value> = st
                 .seeds
                 .iter()
-                .map(|(a, s)| json!({"addr": a, "ok": s.ok, "error": s.error}))
+                .map(|(a, s)| {
+                    // (A member of before the last start, looked for at the addresses kept of it.)
+                    let id = st.remembered.iter().find(|m| m.1.contains(a)).map(|m| &m.0);
+                    json!({"addr": a, "ok": s.ok, "error": s.error, "id": id})
+                })
                 .collect();
             (
                 st.enabled,

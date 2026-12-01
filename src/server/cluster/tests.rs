@@ -87,7 +87,8 @@ fn state_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn node_in(dir: PathBuf, opts: &str, tune: impl FnOnce(&mut ServerOptions)) -> Node {
+/// The options of a test's node on the state directory `dir`.
+fn options(dir: &std::path::Path, opts: &str, tune: impl FnOnce(&mut ServerOptions)) -> ServerOptions {
     let mut o = ServerOptions::from_pairs(opts).unwrap();
     o.set("listen", "127.0.0.1:0").unwrap();
     o.set("log", "0").unwrap();
@@ -95,9 +96,13 @@ fn node_in(dir: PathBuf, opts: &str, tune: impl FnOnce(&mut ServerOptions)) -> N
     o.set("update_check", "0").unwrap();
     o.cluster.enabled = true;
     o.cluster.fast = true;
-    o.cluster.dir = Some(dir.clone());
+    o.cluster.dir = Some(dir.to_path_buf());
     tune(&mut o);
-    let api = Api::new(o).unwrap();
+    o
+}
+
+fn node_in(dir: PathBuf, opts: &str, tune: impl FnOnce(&mut ServerOptions)) -> Node {
+    let api = Api::new(options(&dir, opts, tune)).unwrap();
     let http = http::start(api.clone()).unwrap();
     Node {
         api,
@@ -2293,4 +2298,179 @@ fn a_member_from_before_the_push() {
     assert_eq!((every(&a, &b), every(&b, &a)), (Some(FAST), Some(FAST)));
     // Nothing was told at once in either direction: the older member does not take it.
     assert_eq!((count(&a.api.peers.tally.pushes), count(&b.api.peers.tally.pushes)), (0, 0));
+}
+
+/// The port a node's cluster port listens on.
+fn cluster_port(n: &Node) -> u16 {
+    super::lock(&n.api.cluster.st).listening.as_ref().unwrap().addr.port()
+}
+
+/// The members in a state file, with their addresses.
+fn saved_members(dir: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    super::load(dir).ok().flatten().map(|s| s.members).unwrap_or_default()
+}
+
+/// A loopback port held by something that is not a member: it takes connections and closes
+/// them. Let go when dropped.
+struct Squat {
+    port: u16,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    serving: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Squat {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // (Wakes the accept.)
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(t) = self.serving.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Takes a loopback port that was just let go (waiting for it), as another process would.
+fn squat(port: u16) -> Squat {
+    let t0 = Instant::now();
+    let listener = loop {
+        match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => break l,
+            Err(e) => assert!(t0.elapsed() < Duration::from_secs(30), "port {port}: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let serving = std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            drop(conn);
+            if stop2.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+    });
+    Squat {
+        port,
+        stop,
+        serving: Some(serving),
+    }
+}
+
+/// Whether `n` holds an address of member `id` on `port` (`used`: and it is the one in use).
+fn at_port(n: &Node, id: &str, port: u16, used: bool) -> bool {
+    n.sees(id).is_some_and(|m| {
+        m["links"].as_array().is_some_and(|l| {
+            l.iter().any(|l| {
+                l["addr"].as_str().is_some_and(|x| x.ends_with(&format!(":{port}")))
+                    && (!used || (l["ok"] == true && l["preferred"] == true))
+            })
+        })
+    })
+}
+
+/// Three members that all see one another, each on a state directory of `tidy`.
+fn three(tidy: &mut Tidy) -> (Node, Node, Node) {
+    let mut dir = |tag: &str| {
+        let d = state_dir(tag);
+        tidy.0.push(d.clone());
+        d
+    };
+    let (a, b, s) = (
+        node_in(dir("a"), "", |_| {}),
+        node_in(dir("b"), "", |_| {}),
+        node_in(dir("s"), "", |_| {}),
+    );
+    b.join(&a);
+    s.join(&a);
+    wait_for("everyone sees everyone", || {
+        up(&a, &s) && up(&b, &s) && up(&s, &a) && up(&s, &b) && up(&a, &b) && up(&b, &a)
+    });
+    wait_for("each wrote both others", || {
+        [&a, &b, &s].iter().all(|n| saved_members(&n.dir).len() == 2)
+    });
+    (a, b, s)
+}
+
+/// A start that ends before it met anyone does not lose the members of the state file: a
+/// member whose cluster port and HTTP port are both held (by the server it replaces) takes
+/// another cluster port, writes it, and ends at the HTTP port; its next start listens on a
+/// port nobody knows, and finds the others by what the file still holds. And while its port
+/// is not the one the others know, it does not give them up: members that are away for longer
+/// than a remembered address is otherwise tried are met when they are back.
+#[test]
+fn a_start_that_ends_early_keeps_the_members() {
+    let mut tidy = Tidy(Vec::new());
+    let (mut a, mut b, mut s) = three(&mut tidy);
+    let (s_id, s_dir, first) = (s.id(), s.dir.clone(), cluster_port(&s));
+    let down = |a: &Node, b: &Node| [a, b].iter().all(|n| n.sees(&s_id).is_some_and(|m| m["state"] == "down"));
+    s.stop();
+    wait_for("s is seen down", || down(&a, &b));
+    let saved = || super::load(&s_dir).unwrap().unwrap();
+    assert!(!saved().moved);
+    // The start that ends at once.
+    let taken = squat(first);
+    let http_taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    {
+        let api = Api::new(options(&s_dir, "", |o| o.listen = http_taken.local_addr().unwrap().to_string())).unwrap();
+        assert!(http::start(api.clone()).is_err());
+        api.stop_cluster();
+    }
+    let second = saved().port;
+    assert_ne!(second, first);
+    assert!(saved().moved);
+    let kept: Vec<String> = saved().members.into_iter().map(|m| m.0).collect();
+    assert!(kept.contains(&a.id()) && kept.contains(&b.id()), "{kept:?}");
+    drop((taken, http_taken));
+    // The next start listens where that one did, and finds the others.
+    let mut s = node_in(s_dir.clone(), "", |_| {});
+    assert_eq!((s.id(), cluster_port(&s)), (s_id.clone(), second));
+    wait_for("s is back after a start that ended early", || {
+        up(&a, &s) && up(&b, &s) && up(&s, &a) && up(&s, &b)
+    });
+    wait_for("its new port is the one in use", || {
+        at_port(&a, &s_id, second, true) && at_port(&b, &s_id, second, true)
+    });
+    // (Nobody is left who knows it at another port.)
+    wait_for("the file says so", || !saved().moved && saved().members.len() == 2);
+
+    // Everyone stops. s starts first, on yet another port, and the others only after longer
+    // than a remembered address is tried for: s still looks for them, and meets them.
+    let (a_dir, b_dir, a_id, b_id) = (a.dir.clone(), b.dir.clone(), a.id(), b.id());
+    s.stop();
+    a.stop();
+    b.stop();
+    let taken = squat(second);
+    let mut s = node_in(s_dir.clone(), "", |_| {});
+    let third = cluster_port(&s);
+    assert_ne!(third, second);
+    assert!(saved().moved);
+    std::thread::sleep(s.api.cluster.timing.stranger + Duration::from_millis(700));
+    let looked_for = |s: &Node, id: &str| {
+        s.cluster()["cluster"]["seeds"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x["id"] == id))
+    };
+    assert!(
+        looked_for(&s, &a_id) && looked_for(&s, &b_id),
+        "{}",
+        s.cluster()["cluster"]["seeds"]
+    );
+    assert_eq!(saved().members.len(), 2);
+    drop(taken);
+    let (a, b) = (node_in(a_dir, "", |_| {}), node_in(b_dir, "", |_| {}));
+    wait_for("s met the others when they were back", || {
+        up(&a, &s) && up(&b, &s) && up(&s, &a) && up(&s, &b)
+    });
+    wait_for("nothing is looked for any more", || {
+        !saved().moved && s.cluster()["cluster"]["seeds"].as_array().is_some_and(Vec::is_empty)
+    });
+    // A member of the file that is looked for is no longer when it is forgotten by hand.
+    drop((a, b));
+    s.stop();
+    let s = node_in(s_dir.clone(), "", |_| {});
+    assert!(looked_for(&s, &a_id), "{}", s.cluster()["cluster"]["seeds"]);
+    let (status, out) = request(s.addr(), "POST", "/v1/cluster/forget", &json!({"id": a_id}).to_string());
+    assert_eq!((status, json_of(&out)["forgotten"].as_bool()), (200, Some(true)), "{out}");
+    assert!(!looked_for(&s, &a_id), "{}", s.cluster()["cluster"]["seeds"]);
+    assert!(saved().members.iter().all(|m| m.0 != a_id));
 }
