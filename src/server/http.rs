@@ -215,11 +215,18 @@ fn upkeep(api: &Arc<Api>, tls: &Arc<Tls>, shutdown: &Arc<AtomicBool>) {
     super::acme::spawn(api, tls, shutdown);
 }
 
+/// How long a listener waits after an accept that failed, at first and at most.
+const ACCEPT_BACKOFF: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
+
 fn accept(listener: TcpListener, tx: SyncSender<TcpStream>, shutdown: Arc<AtomicBool>) {
     let mut last_error = None::<Instant>;
+    let mut backoff = ACCEPT_BACKOFF.0;
+    // A descriptor kept in reserve for the day none is left ([`shed`]).
+    let mut spare = listener.try_clone().ok();
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
+                backoff = ACCEPT_BACKOFF.0;
                 // (Winsock hands the listener's non-blocking flag to the accepted socket.)
                 let _ = stream.set_nonblocking(false);
                 if tx.send(stream).is_err() {
@@ -233,10 +240,33 @@ fn accept(listener: TcpListener, tx: SyncSender<TcpStream>, shutdown: Arc<Atomic
                     eprintln!("[HTTP: accept: {e}]");
                     last_error = Some(Instant::now());
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                if super::fdlimit::exhausted(&e) {
+                    shed(&listener, &mut spare);
+                }
+                // Not a busy loop: each failure in a row waits twice as long, up to a second.
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(ACCEPT_BACKOFF.1);
             }
         }
     }
+}
+
+/// No descriptor is left: the clients that wait are told so, by closing their connections,
+/// instead of being left to wait for a server that cannot take them. The descriptor kept in
+/// reserve is given up for the time it takes to accept and close them, then taken again.
+fn shed(listener: &TcpListener, spare: &mut Option<TcpListener>) {
+    if spare.take().is_none() {
+        // (No reserve: it could not be taken back last time.)
+        *spare = listener.try_clone().ok();
+        return;
+    }
+    for _ in 0..64 {
+        match listener.accept() {
+            Ok(stream) => drop(stream),
+            Err(_) => break,
+        }
+    }
+    *spare = listener.try_clone().ok();
 }
 
 fn worker(rx: Arc<Mutex<Receiver<TcpStream>>>, shared: Arc<Shared>) {
