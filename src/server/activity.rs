@@ -643,7 +643,11 @@ fn sysctl_int(name: &std::ffi::CStr) -> Option<i64> {
 pub(crate) fn process_json(a: &Activity) -> Value {
     let ru = rusage();
     let (rss, footprint) = resident();
+    // The descriptors open now (Linux) and how many there may be (the soft limit, where there
+    // is one): a count that keeps growing is a leak.
     json!({
+        "open_files": super::fdlimit::open_files(),
+        "open_files_limit": super::fdlimit::limits().map(|l| l.0),
         "pid": std::process::id(),
         "cpu_seconds": ru.map(|r| (r.0 * 10.0).round() / 10.0),
         "cpu_percent": a.cpu_percent(ru.map(|r| r.0)),
