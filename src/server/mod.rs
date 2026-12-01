@@ -1311,7 +1311,7 @@ impl Api {
     fn route_model(self: &Arc<Self>, req: &ApiRequest, path: &str, user: bool) -> ApiResult<Output> {
         let path = path.to_string();
         // A model that fits no member whole is split between two (the first layers here).
-        cluster::auto::split_for(self, req, &path)?;
+        cluster::auto::split_for(self, req, &path, req.forwarded.is_some())?;
         // Where it runs: here, or on a peer.
         let plan = self.peers.plan(self, req, &path, user);
         if plan.as_ref().is_none_or(|p| p.order.first() == Some(&0) && !p.auto) {

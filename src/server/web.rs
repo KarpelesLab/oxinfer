@@ -917,7 +917,7 @@ pub(crate) fn load_here(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
                 // In a cluster, a model that fits no member whole is split between two, as a
                 // request for it would have it (a chat request that names it, to that end).
                 let naming = ApiRequest::post_json("/v1/chat/completions", &json!({"model": j.id}).to_string());
-                let r = super::cluster::auto::split_for(&api2, &naming, "/v1/chat/completions")
+                let r = super::cluster::auto::split_for(&api2, &naming, "/v1/chat/completions", true)
                     .and_then(|()| api2.models.load_now(&j.id, &mut on));
                 let secs = (j.started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
                 *lock(&j.st) = match r {

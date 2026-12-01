@@ -24,6 +24,10 @@ commands:\n\
 \x20 leave                leave the cluster (this machine takes a new secret of its own)\n\
 \x20 enable               open the cluster port of a server started without --cluster\n\
 \x20 forget ID            drop a member that is gone for good from the map (its node id)\n\
+\x20 place MODEL          where MODEL (an id of the cluster's list, a repo id or a path) would be\n\
+\x20                      loaded now, and why: every placement with the speed and the time to be\n\
+\x20                      ready that are expected of it, best first (--request: where a request\n\
+\x20                      for it would go, which weighs a download more)\n\
 \n\
 options:\n\
 \x20 --server HOST:PORT   the server's HTTP address (default 127.0.0.1:8080; plain HTTP)\n\
@@ -32,6 +36,7 @@ options:\n\
 \x20                      process list: prefer --secret-file or standard input)\n\
 \x20 --secret-file FILE   read it from a file\n\
 \x20 --cluster-dir DIR    the state directory (default ~/.cache/oxinfer/cluster)\n\
+\x20 --request            place: rank for a request instead of a load by hand\n\
 \x20 --json               print the server's answer as JSON";
 
 fn gb(v: &Value) -> String {
@@ -143,12 +148,99 @@ fn print_status(v: &Value) {
     );
 }
 
+/// `oxinfer cluster place`: the placements of a model, best first, with what is expected of
+/// each (`placement` of `POST /v1/cluster/models/place`).
+fn print_place(model: &str, p: &Value) {
+    let gbs = |v: &Value| v.as_u64().map_or("?".to_string(), |b| format!("{:.1} GB", b as f64 / 1e9));
+    // (The bytes a token reads are what a language model's speed is estimated from.)
+    let per_token = match p["compute"].as_bool() {
+        Some(true) => String::new(),
+        _ => format!(
+            ", {} read per token ({})",
+            gbs(&p["token_bytes"]),
+            if p["token_bytes_known"] == true {
+                "measured on this checkpoint"
+            } else {
+                "guessed from its size"
+            }
+        ),
+    };
+    println!(
+        "{model}: {} in memory{per_token}; class {}, bound by {}",
+        gbs(&p["need"]),
+        p["class"].as_str().unwrap_or("-"),
+        p["bound"].as_str().unwrap_or("-")
+    );
+    println!("-> {}", p["line"].as_str().unwrap_or("-"));
+    for (i, o) in p["options"].as_array().into_iter().flatten().enumerate() {
+        let names: Vec<&str> = o["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        let speed = match (o["tokens_per_sec"].as_f64(), o["relative_speed"].as_f64()) {
+            (Some(t), _) => format!("{t:.1} tok/s"),
+            (_, Some(r)) => format!("{r:.1}x a reference CPU"),
+            _ => "-".into(),
+        };
+        let mut parts = vec![
+            format!(
+                "{speed} on {} ({})",
+                match o["device"].as_str() {
+                    Some("cpu") => "its CPU".to_string(),
+                    Some("mixed") => "a CPU and a GPU".to_string(),
+                    Some(g) => format!("its GPU, {g}"),
+                    None => "-".to_string(),
+                },
+                o["basis"].as_str().unwrap_or("-")
+            ),
+            format!("ready in {:.0} s", o["ready_secs"].as_f64().unwrap_or(0.0)),
+        ];
+        if o["split"] == true {
+            parts.push(format!(
+                "{:.0}% on {}",
+                o["share"].as_f64().unwrap_or(0.0) * 100.0,
+                names.first().unwrap_or(&"-")
+            ));
+        }
+        if let Some(l) = o["link"].as_object() {
+            parts.push(format!(
+                "link {} us, {:.0} MB/s, {} ms a token{}{}",
+                l["rtt_us"],
+                l["bytes_per_sec"].as_f64().unwrap_or(0.0) / 1e6,
+                l["per_token_ms"],
+                if l["reverse"] == true { ", reverse" } else { "" },
+                if l["measured"] == true { "" } else { ", not measured by the pair" }
+            ));
+        }
+        if let Some(b) = o["fetch_bytes"].as_u64().filter(|b| *b > 0) {
+            parts.push(format!("{:.1} GB to download", b as f64 / 1e9));
+        }
+        if let Some(b) = o["evict_bytes"].as_u64().filter(|b| *b > 0) {
+            parts.push(format!("{:.1} GB of idle models to unload", b as f64 / 1e9));
+        }
+        if let Some(c) = o["cost_secs"].as_f64() {
+            parts.push(format!("cost {c:.0} s"));
+        }
+        println!(
+            "{:>2}. {}{}: {}",
+            i + 1,
+            names.join(" + "),
+            if o["by_hand"] == true { " (by hand)" } else { "" },
+            parts.join("; ")
+        );
+        println!("    {}", o["why"].as_str().unwrap_or("-"));
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let (mut server, mut key) = (
         "127.0.0.1:8080".to_string(),
         std::env::var("OXINFER_API_KEY").ok().filter(|k| !k.is_empty()),
     );
     let (mut secret, mut dir, mut as_json) = (std::env::var("OXINFER_CLUSTER_SECRET").ok().filter(|k| !k.is_empty()), None, false);
+    let mut for_request = false;
     let mut words: Vec<&str> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -167,6 +259,7 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             "--cluster-dir" => dir = Some(std::path::PathBuf::from(val()?)),
             "--json" => as_json = true,
+            "--request" => for_request = true,
             w if !w.starts_with('-') => words.push(w),
             _ => bail!("unknown option {a} (oxinfer cluster --help)"),
         }
@@ -241,6 +334,38 @@ pub fn run(args: &[String]) -> Result<()> {
         ["enable"] => {
             let v = call("POST", "/v1/cluster/enable", Some(json!({})))?;
             done(&v, "the cluster port is open");
+        }
+        ["place", model] => {
+            // A model of the cluster's list is asked about as it is listed there (its source
+            // and options); anything else as a load of that spec.
+            let list = call("GET", "/v1/cluster/models", None)?;
+            let row = list["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|m| m["id"].as_str() == Some(*model) || m["source"].as_str() == Some(*model));
+            let mut body = match row {
+                Some(m) => {
+                    let options: serde_json::Map<String, Value> = m["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|o| o.as_str()?.split_once('='))
+                        .map(|(k, v)| (k.to_string(), json!(v)))
+                        .collect();
+                    json!({"model": m["source"], "id": m["id"], "options": options})
+                }
+                None => json!({"model": model}),
+            };
+            if for_request {
+                body["purpose"] = json!("request");
+            }
+            let v = call("POST", "/v1/cluster/models/place", Some(body))?;
+            if as_json {
+                println!("{}", v["placement"]);
+            } else {
+                print_place(model, &v["placement"]);
+            }
         }
         ["forget", id] => {
             let v = call("POST", "/v1/cluster/forget", Some(json!({"id": id})))?;

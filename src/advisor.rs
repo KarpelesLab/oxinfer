@@ -1567,6 +1567,134 @@ pub fn survey(hw: &Hardware) -> Vec<Row> {
     CATALOG.iter().map(|m| Row::new(m, hw)).collect()
 }
 
+// ---- for the cluster's placement (`server::cluster::place`) -----------------------------------
+
+/// What a decoded token of a chat model costs, as far as it can be told without loading it: the
+/// catalog's figures when the model is one of [`CATALOG`], else a guess from its size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Decode {
+    /// GB read per decoded token.
+    pub token_gb: f64,
+    /// GB the weights take in memory.
+    pub memory_gb: f64,
+    pub layers: u16,
+    pub moe: bool,
+    pub format: Format,
+    /// From the catalog (measured on the checkpoint), not guessed from the size.
+    pub known: bool,
+}
+
+/// A dense model reads this fraction of its weights per token (the rest: the embedding table,
+/// read one row a token). Qwen3.5-9B: 15.87 of 17 GB.
+const DENSE_TOKEN_FRACTION: f64 = 0.93;
+/// A mixture-of-experts model whose bytes per token were not measured is taken to read this
+/// fraction of its weights per token (GLM-5.3-Flash Q4_K: 13.9 of 181 GB; Gemma 4 26B-A4B 4-bit
+/// about a sixth). A guess: an observed speed replaces it wherever there is one.
+const MOE_TOKEN_FRACTION: f64 = 0.1;
+
+/// What [`calibrate`] gave on the machine [`CPU_FIT`] was fitted on (a Threadripper 9970X: 32
+/// cores, 4-channel DDR5), per [`Format::ALL`] entry (GGUF Q4_0 and Q2_K as Q4_K): what a machine
+/// that publishes no figure of its own is taken to reach, scaled by its cores.
+pub const REF_CPU_RATES: [f64; 7] = [74.0, 80.0, 94.0, 84.0, 96.0, 96.0, 96.0];
+const REF_CPU_CORES: f64 = 32.0;
+
+/// CPU streaming rates guessed from a core count alone: [`REF_CPU_RATES`] scaled by the cores,
+/// between a fifth and one and a half of them. Memory bandwidth, not cores, is what bounds the
+/// rate: this is only what is used for a machine that did not measure itself.
+pub fn guess_cpu_rates(cores: usize) -> [f64; 7] {
+    let scale = (cores.max(1) as f64 / REF_CPU_CORES).clamp(0.2, 1.5);
+    REF_CPU_RATES.map(|r| r * scale)
+}
+
+impl Format {
+    /// The format a model's weights are read in: a GGUF file's quantization from its name
+    /// (`repo:Q4_K_M`, `file-Q8_0.gguf`), an MLX 4-bit folder, else what `quant` (the load's
+    /// option) makes of a bf16 checkpoint.
+    pub fn of(source: &str, quant: Option<&str>) -> Format {
+        let s = source.to_ascii_lowercase();
+        if s.contains("gguf") {
+            let tag = s.rsplit([':', '/']).next().unwrap_or(&s);
+            return if tag.contains("q8") {
+                Format::GgufQ8
+            } else if tag.contains("q4_0") {
+                Format::GgufQ4
+            } else if ["q2", "q3", "iq1", "iq2", "iq3", "q1_0"].iter().any(|t| tag.contains(t)) {
+                Format::GgufLow
+            } else {
+                Format::GgufQ4K
+            };
+        }
+        match quant {
+            Some("q4" | "q4_0") => Format::Q4,
+            Some("q8" | "int8") => Format::Q8,
+            _ if s.contains("4bit") || s.contains("4-bit") => Format::Q4,
+            _ if s.contains("8bit") || s.contains("8-bit") => Format::Q8,
+            _ => Format::Bf16,
+        }
+    }
+}
+
+/// The catalog entry a model source names (`org/name`, `org/name:QUANT`; not a path).
+pub fn lookup(source: &str) -> Option<&'static Model> {
+    CATALOG.iter().find(|m| m.repo.eq_ignore_ascii_case(source))
+}
+
+/// [`Decode`] of the model loaded from `source` with the load option `quant`, taking `memory_gb`
+/// in memory.
+pub fn decode_of(source: &str, quant: Option<&str>, memory_gb: f64) -> Decode {
+    let format = Format::of(source, quant);
+    let entry = lookup(source);
+    let measured = entry.and_then(|m| {
+        variants_of(m)
+            .into_iter()
+            .find(|v| v.1 == format && v.4 > 0.0)
+            .map(|v| (v.4, m.layers))
+    });
+    let moe = entry.is_some_and(|m| m.moe);
+    let (token_gb, layers) = measured.unwrap_or_else(|| {
+        let fraction = if moe { MOE_TOKEN_FRACTION } else { DENSE_TOKEN_FRACTION };
+        // (16 layers at 1 GB, 48 at 16 GB, 76 at 180 GB: the layers' fixed cost is small beside
+        // the weights of a model of that size.)
+        let layers = (16.0 + 8.0 * memory_gb.max(1.0).log2()).min(96.0) as u16;
+        (memory_gb * fraction, layers)
+    });
+    Decode {
+        token_gb,
+        memory_gb,
+        layers,
+        moe,
+        format,
+        known: measured.is_some(),
+    }
+}
+
+/// Tokens per second of `d` decoding on a CPU that streams at `rates` ([`calibrate`], or
+/// [`guess_cpu_rates`]).
+pub fn cpu_tok_s(d: &Decode, rates: &[f64; 7]) -> Option<f64> {
+    let i = d.format.index();
+    let layer_ms = if d.moe { CPU_MOE_LAYER_MS } else { CPU_LAYER_MS };
+    speed(d.token_gb, rates[i] * CPU_FIT[i], d.layers, layer_ms)
+}
+
+/// Tokens per second of `d` decoding on a GPU of `kind` named `name` with `mem_gb` of memory
+/// (`unified`: shared with the CPU), and whether `name` is the device the rates were measured
+/// on ([`GPU_REFS`]). None when the backend does not decode that format, a mixture of experts
+/// is no faster on it, or the weights do not fit the device.
+pub fn gpu_tok_s(d: &Decode, source: &str, kind: GpuKind, name: &str, unified: bool, mem_gb: f64) -> Option<(f64, bool)> {
+    let r = GPU_REFS.iter().find(|r| r.kind == kind)?;
+    if !gpu_takes(kind, d.format, "", source) || !fits_device(kind, unified, mem_gb, d.memory_gb) || (d.moe && !r.moe) {
+        return None;
+    }
+    let s = speed(d.token_gb, r.rates[d.format.index()], d.layers, r.layer_ms)?;
+    Some((s, name.contains(r.device)))
+}
+
+/// Whether `memory_gb` of weights fit a GPU of `kind` with `mem_gb` of memory, for a model that
+/// computes there (the rule the estimates above use for a decode plan).
+pub fn fits_gpu(kind: GpuKind, unified: bool, mem_gb: f64, memory_gb: f64) -> bool {
+    fits_device(kind, unified, mem_gb, memory_gb)
+}
+
 /// Where one part of a model's work runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unit {

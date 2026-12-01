@@ -24,6 +24,7 @@ pub(crate) mod ident;
 pub(crate) mod link;
 pub(crate) mod models;
 pub(crate) mod net;
+pub(crate) mod place;
 #[cfg(test)]
 mod tests;
 
@@ -688,6 +689,28 @@ impl Cluster {
         lock(&self.st).members.get(id).and_then(|m| m.best()).and_then(|(_, a)| a.cost())
     }
 
+    /// The link in use to each member this node reaches, as measured: what the placement
+    /// ([`place`]) weighs a split by, and what this node tells the others (`links` of its
+    /// state), so that a third member knows the link between two.
+    pub(crate) fn links(&self) -> Vec<(String, place::Link)> {
+        let st = lock(&self.st);
+        st.members
+            .iter()
+            .filter(|(_, m)| !m.peer.is_gone())
+            .filter_map(|(id, m)| {
+                let (addr, a) = m.best()?;
+                let link = place::Link {
+                    rtt_us: a.rtt_us?,
+                    bps: a.bps.or(a.link_mbps.map(|m| m * 125_000)),
+                    reverse: addr.is_none(),
+                };
+                #[cfg(test)]
+                let link = place::test_link(&st.ident.node_id, id).unwrap_or(link);
+                Some((id.clone(), link))
+            })
+            .collect()
+    }
+
     fn save(&self, st: &Inner) {
         let v = json!({
             "version": 1,
@@ -737,6 +760,7 @@ impl Cluster {
             }
         }
         st.enabled = true;
+        place::measure_in_background(&self.dir, self.opts.fast);
         if st.listening.is_none() {
             let (listener, explicit) = self.bind(st.port)?;
             let addr = listener.local_addr()?;
@@ -2218,6 +2242,13 @@ impl Cluster {
             m.insert("tails".into(), json!(self.auto.tail_bytes()));
         }
         node["load"] = self.auto.load_json(api);
+        // For the placement ([`place`]): what this machine measured of itself, and its links.
+        node["speed"] = place::speed_json();
+        node["links"] = self
+            .links()
+            .iter()
+            .map(|(id, l)| json!({"id": id, "rtt_us": l.rtt_us, "bytes_per_sec": l.bps, "reverse": l.reverse}))
+            .collect();
         node["disk"] = self.disk(api);
         node["partial"] = lock(&self.partial).clone();
         let space = crate::model_cache::disk_space(api.models.cache_dir());

@@ -4,9 +4,9 @@
 //! drains and updates ([`tick`]), and each
 //! member keeps the few figures of its load that the others and the GUI are shown.
 
-use super::super::{Api, ApiRequest, ApiResult, ModelSpec, activity, learn, registry};
+use super::super::{Api, ApiRequest, ApiResult, ModelSpec, activity, learn, peer, registry};
 use super::link::Link;
-use super::{Cluster, lock};
+use super::{Cluster, lock, place};
 use crate::split::TailModel;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -294,11 +294,14 @@ pub(crate) fn probe_answer(api: &Api, body: &Value) -> Value {
     })
 }
 
-/// Before a request for a model is planned: when the model's files are here, it fits no member
-/// whole, and its architecture can be cut, sets up a split with this member as the front and
-/// the best-connected member that has the files and the room as the worker. The load that
-/// follows then takes the first layers only ([`registry::Registry::set_split`]).
-pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResult<()> {
+/// Before a request for a model is planned: when the model's files are here, it does not fit
+/// this member whole, its architecture can be cut, and the placement ([`place::rank`]) puts it
+/// on this member and another, sets up the split with this member as the front and that one
+/// as the worker, cut where their memory and their speeds say. The load that follows then
+/// takes the first layers only ([`registry::Registry::set_split`]). `here`: the model is to
+/// run on this member whatever else could (a load asked of it by name, or by another member
+/// that chose it; a request another member forwarded, which goes no further).
+pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str, here: bool) -> ApiResult<()> {
     let c = &api.cluster;
     if !c.enabled() || !req.method.eq_ignore_ascii_case("POST") || !matches!(activity::kind_of(path), Some("chat" | "completion")) {
         return Ok(());
@@ -339,62 +342,93 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResu
         return Ok(());
     }
     let members = members_up(c);
-    // A member that has it loaded (a split's front, say) takes the request; so does one whose
-    // memory holds it whole. The plan routes there.
+    // A member that has it loaded (a split's front, say) takes the request: the plan routes
+    // there.
     for (_, raw) in &members {
-        let entry = model_entry(raw, &model);
         let theirs = |m: &Value| m.get("loaded").and_then(Value::as_bool) == Some(true) || m.get("split").is_some_and(|s| !s.is_null());
-        if entry.is_some_and(theirs) {
-            return Ok(());
-        }
-        // (One that would have to download it first does not: the model runs split on the
-        // members that have its files rather than being fetched again.)
-        let takes = match entry {
-            Some(m) => m.get("on_disk").and_then(Value::as_bool) != Some(false),
-            None => {
-                raw.get("auto_models").and_then(Value::as_bool) == Some(true)
-                    && raw.get("disk").and_then(Value::as_array).is_some_and(|d| {
-                        d.iter()
-                            .any(|e| e.get("model").and_then(Value::as_str) == Some(spec.source.as_str()))
-                    })
-            }
-        };
-        let room = raw.pointer("/memory/budget").and_then(Value::as_u64).is_none_or(|b| whole <= b);
-        if takes && room && !draining(raw) {
+        if model_entry(raw, &model).is_some_and(theirs) {
             return Ok(());
         }
     }
     let Some(dir) = api.models.path_of(&spec) else { return Ok(()) };
     // (Not an architecture that can be cut: the request goes on as without a cluster.)
-    let Ok(plan) = crate::split::plan_dir(&dir) else { return Ok(()) };
-    let (front_bytes, worker_bytes) = plan.bytes.unwrap_or((size / 2, size - size / 2));
-    if front_bytes > budget {
+    let Ok(balanced) = crate::split::plan_dir(&dir) else {
         return Ok(());
-    }
-    let mut best: Option<(u64, String)> = None;
+    };
+    // Every placement of it, by the cluster's one cost model ([`place::rank`]): whole on a
+    // member that can hold it (one that would have to download it first included, at the cost
+    // of the download), or split between two members of one version that have its files, over
+    // the link between those two. This member becomes the front when the best of them is a
+    // split with it in front; any other is the plan's to route to.
+    let mine = peer::node_json(api);
+    let mut me = place::Node::of(&c.node_id(), &mine, true).with_entry(model_entry(&mine, &model), &mine, &model);
+    me.hosts = true;
+    me.files = Some(size);
+    me.need = Some(whole);
+    // (A load of it that is queued here is the one being decided.)
+    me.loading = false;
+    let mut nodes = vec![me];
+    let fetched = registry::auto_name(super::super::web::base_of(&spec.source));
     for (id, raw) in &members {
-        // Both halves must compute the same: the same oxinfer on both members.
-        if draining(raw) || raw.get("version").and_then(Value::as_str) != Some(c.version()) {
-            continue;
+        let entry = model_entry(raw, &model);
+        let takes = raw.get("auto_models").and_then(Value::as_bool) == Some(true);
+        let cached = raw
+            .get("disk")
+            .and_then(Value::as_array)
+            .and_then(|d| {
+                d.iter()
+                    .find(|e| e.get("model").and_then(Value::as_str) == Some(spec.source.as_str()))
+            })
+            .and_then(|e| e.get("bytes").and_then(Value::as_u64));
+        let mut n = place::Node::of(id, raw, true).with_entry(entry, raw, &model);
+        n.files = match entry {
+            Some(m) if m.get("on_disk").and_then(Value::as_bool) != Some(false) => m.get("size").and_then(Value::as_u64).or(cached),
+            Some(_) => None,
+            None => cached.filter(|_| takes),
+        };
+        n.hosts = entry.is_some() || (takes && registry::auto_name(&model));
+        n.need = entry.and_then(|m| m.get("need").and_then(Value::as_u64));
+        // The last layers only need the same files: a member that does not say it has them
+        // (a path it does not list) is asked. Both halves must compute the same: only members
+        // of this oxinfer.
+        if n.files != Some(size) && !draining(raw) && raw.get("version").and_then(Value::as_str) == Some(c.version()) {
+            n.tail_files = c
+                .rpc(id, "POST", "/v1/cluster/probe", &json!({"id": model, "source": spec.source}))
+                .and_then(|v| v.get("bytes").and_then(Value::as_u64));
         }
-        let free = raw.pointer("/memory/budget").and_then(Value::as_u64);
-        if free.is_some_and(|b| worker_bytes > b) {
-            continue;
-        }
-        let listed = model_entry(raw, &model).and_then(|m| m.get("size").and_then(Value::as_u64));
-        let has = listed == Some(size)
-            || c.rpc(id, "POST", "/v1/cluster/probe", &json!({"id": model, "source": spec.source}))
-                .and_then(|v| v.get("bytes").and_then(Value::as_u64))
-                == Some(size);
-        if !has {
-            continue;
-        }
-        let cost = c.cost(id).unwrap_or(u64::MAX);
-        if best.as_ref().is_none_or(|b| cost < b.0) {
-            best = Some((cost, id.clone()));
-        }
+        nodes.push(n);
     }
-    let Some((_, worker)) = best else { return Ok(()) };
+    let about = place::Model::new(&spec.source, Some("chat"), &spec.options, size, whole, fetched);
+    let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
+    // (`here`: the model was asked of this member and nobody else can be given it: the best
+    // placement that has this member in front.)
+    let Some(pick) = opts.iter().find(|o| o.feasible && !o.manual && (!here || o.at == 0)) else {
+        return Ok(());
+    };
+    let (0, Some(with)) = (pick.at, pick.with) else { return Ok(()) };
+    let worker = nodes[with].id.clone();
+    // Where it is cut: where a worker would cut it by itself (by weight, else half the layers)
+    // when that fits both members and the placement asks for about half; else at the layer
+    // that leaves this member the share the placement gives it, within what each can hold.
+    let halves = |p: &crate::split::Plan| {
+        p.bytes.unwrap_or_else(|| {
+            let front = (size as u128 * p.from as u128 / p.layers.max(1) as u128) as u64;
+            (front, size - front)
+        })
+    };
+    let fits = |p: &crate::split::Plan| {
+        let (f, w) = halves(p);
+        f <= budget && nodes[with].budget.is_none_or(|b| w <= b)
+    };
+    let plan = if fits(&balanced) && (pick.share - 0.5).abs() < 0.1 {
+        balanced
+    } else {
+        match crate::split::plan_dir_share(&dir, pick.share, Some(budget), nodes[with].budget) {
+            Ok(p) if fits(&p) => p,
+            _ => return Ok(()),
+        }
+    };
+    let (front_bytes, worker_bytes) = halves(&plan);
     if status.is_none() {
         api.models.add(spec.clone())?;
     }
@@ -409,7 +443,7 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResu
         model: model.clone(),
         worker: worker.clone(),
         name: name.clone(),
-        hello: json!({"model": spec.source, "id": model, "options": options}),
+        hello: json!({"model": spec.source, "id": model, "options": options, "from": plan.from}),
         dead: AtomicBool::new(false),
         why: Mutex::new(None),
         created: Instant::now(),
@@ -426,14 +460,15 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str) -> ApiResu
     api.models.set_split(&model, Some((name, front_bytes)));
     if api.opts.log {
         eprintln!(
-            "[cluster: {model} fits no member whole ({:.1} GB): layers 0..{} here ({:.1} GB), {}..{} on member {} ({:.1} GB)]",
+            "[cluster: {model} fits no member whole ({:.1} GB): layers 0..{} here ({:.1} GB), {}..{} on member {} ({:.1} GB); {}]",
             whole as f64 / 1e9,
             plan.from,
             front_bytes as f64 / 1e9,
             plan.from,
             plan.layers,
             &worker[..8],
-            worker_bytes as f64 / 1e9
+            worker_bytes as f64 / 1e9,
+            place::line(&about, &opts, &nodes, &place::POLICY)
         );
     }
     Ok(())
@@ -579,8 +614,18 @@ pub(crate) fn serve_split(c: &Arc<Cluster>, mut link: Link, hello: &Value, answe
                     return refuse(&mut link, format!("{e:#}"));
                 }
             }
-            let planned = api.models.path_of(&spec).and_then(|d| crate::split::plan_dir(&d).ok());
-            let bytes = planned.and_then(|p| p.bytes).map_or(size - size / 2, |b| b.1);
+            // (Cut where the front says, when it does: the placement chose the layer.)
+            let from = hello.get("from").and_then(Value::as_u64).map(|k| k as usize);
+            let planned = api.models.path_of(&spec).and_then(|d| match from {
+                Some(k) => crate::split::plan_dir_from(&d, k).ok(),
+                None => crate::split::plan_dir(&d).ok(),
+            });
+            let bytes = match planned {
+                Some(p) => p
+                    .bytes
+                    .map_or(size - (size as u128 * p.from as u128 / p.layers.max(1) as u128) as u64, |b| b.1),
+                None => size - size / 2,
+            };
             // Room for it: idle models go, as for any load.
             api.models.unload_idle(bytes);
             if api.opts.log {
@@ -590,7 +635,7 @@ pub(crate) fn serve_split(c: &Arc<Cluster>, mut link: Link, hello: &Value, answe
                     bytes as f64 / 1e9
                 );
             }
-            match TailModel::load(&spec.source, &eo, None, "") {
+            match TailModel::load(&spec.source, &eo, from, "") {
                 Ok(t) => {
                     slot.bytes.store(bytes.max(1), Ordering::Relaxed);
                     slot.from.store(t.plan().from, Ordering::Relaxed);

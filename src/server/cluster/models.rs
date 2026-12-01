@@ -6,7 +6,7 @@
 //! /v1/cluster/models` with every model the cluster has and where. A load, an unload or a
 //! download asked of one member (`POST /v1/cluster/models/load`, `/unload`, `/v1/cluster/downloads`)
 //! is done on the member it belongs on: the one the resolver's rules rank first
-//! ([`super::super::peer::rank_load`]), or the one the operator names.
+//! ([`super::place::rank`]: one cost model for every placement), or the one the operator names.
 //!
 //! Who may ask: the operator is authorized on the member they talk to, by the management API's
 //! rules ([`Api::manage`]: a loopback listener or the API key). That member then asks the
@@ -15,9 +15,9 @@
 //! between members. Nothing here is served to a network client without the operator's rights,
 //! and the secret is never sent.
 
-use super::super::peer::{self, Cand, Standing, Wire};
+use super::super::peer::{self, Standing, Wire};
 use super::super::{Api, ApiError, ApiRequest, ApiResponse, ApiResult, Output, registry, web};
-use super::lock;
+use super::{lock, place};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -160,6 +160,8 @@ struct Query<'a> {
     /// The size of its files on this member, when it was looked for (a load by hand: a path,
     /// or what was downloaded since the cache was last listed).
     local: Option<u64>,
+    /// What the ranking is for: a load by hand (what the list shows), or a request.
+    purpose: place::Purpose,
 }
 
 impl Query<'_> {
@@ -178,9 +180,14 @@ struct Place {
     why: String,
     files: Option<u64>,
     need: Option<u64>,
-    cand: Cand,
+    /// The model takes more than the member's memory, and no split makes it fit.
+    never: bool,
+    no_room: bool,
+    draining: bool,
     /// The other member of a split.
     with: Option<usize>,
+    /// The placement's estimates ([`place::opt_json`]).
+    est: Value,
 }
 
 impl Place {
@@ -192,33 +199,43 @@ impl Place {
         v["why"] = json!(self.why);
         v["files"] = json!(self.files);
         v["need"] = json!(self.need);
-        v["fits"] = json!(!self.cand.never);
-        v["room"] = json!(!self.cand.no_room);
+        v["fits"] = json!(!self.never);
+        v["room"] = json!(!self.no_room);
         v["backend"] = json!(s.backend());
         v["free"] = json!(st.and_then(|x| x.free));
         v["budget"] = json!(st.and_then(|x| x.budget));
-        v["draining"] = json!(self.cand.draining);
+        v["draining"] = json!(self.draining);
         v["with"] = json!(self.with.map(|w| seats[w].json()));
+        v["est"] = self.est.clone();
         v
     }
 }
 
-/// The members a load of the model may go to, best first: the resolver's candidates and its
-/// order ([`peer::rank_load`]), from what each member last said.
-fn places(seats: &[Seat], q: &Query) -> Vec<Place> {
+/// Where a load of a model may go: a row per member that answers, best first, and the ranking
+/// they come from.
+struct Ranked {
+    places: Vec<Place>,
+    /// [`place::report`]: the class, the one line, the placements with their figures.
+    report: Value,
+}
+
+/// The members a load of the model may go to, best first, by the placement's cost model
+/// ([`place::rank`]) over what each member last said. A row per member that answers: its best
+/// placement (the model whole there, or split with it in front).
+fn places(seats: &[Seat], q: &Query) -> Ranked {
     // A preset is its base model's files.
     let files_of = web::base_of(q.source);
-    struct Seen {
-        seat: usize,
-        loaded: bool,
-        files: Option<u64>,
-        need: Option<u64>,
-        requests: usize,
-    }
     let mut kind = q.option("kind").map(str::to_string);
-    let mut seen: Vec<Seen> = Vec::new();
+    // A repo id or a preset is fetched where it is missing; a path is where it is.
+    let fetched = registry::auto_name(files_of);
+    let folder = crate::model_cache::folder_name(files_of).ok();
+    // (The seat of each node: the members that answer.)
+    let mut at: Vec<usize> = Vec::new();
+    let mut nodes: Vec<place::Node> = Vec::new();
     for (n, s) in seats.iter().enumerate() {
-        let Some(raw) = s.raw() else { continue };
+        let (Some(raw), Some(_)) = (s.raw(), s.standing.as_ref()) else {
+            continue;
+        };
         // The same model: listed under this name from this source.
         let entry = array(raw, "models")
             .iter()
@@ -249,110 +266,49 @@ fn places(seats: &[Seat], q: &Query) -> Vec<Place> {
             .map(|g| (g * 1e9) as u64)
             .or_else(|| listed_files.and_then(|m| m.get("need").and_then(Value::as_u64)))
             .or(files.map(|f| (f as f64 * factor) as u64));
-        seen.push(Seen {
-            seat: n,
-            loaded: entry.is_some_and(|m| flag(m, "loaded")),
-            files,
-            need,
-            requests: raw.pointer("/load/requests").and_then(Value::as_u64).unwrap_or(0) as usize,
-        });
+        let mut node = place::Node::of(&s.id, raw, true).with_entry(entry, raw, q.id);
+        node.name = s.name.clone();
+        // (A load by hand may be asked of any member.)
+        node.hosts = true;
+        node.files = files;
+        node.need = need;
+        node.partial = array(raw, "partial")
+            .iter()
+            .find(|p| folder.as_deref().is_some_and(|f| text(p, "name") == Some(f)))
+            .and_then(|p| p.get("bytes").and_then(Value::as_u64))
+            .unwrap_or(0);
+        at.push(n);
+        nodes.push(node);
     }
     // A member without the files takes what it takes where they are.
-    let known = seen.iter().filter_map(|x| x.need).max();
-    // A repo id or a preset is fetched where it is missing; a path is where it is.
-    let fetched = registry::auto_name(files_of);
-    // A split is for a chat model that no member which has its files holds whole.
-    let whole = seen.iter().any(|x| {
-        let budget = seats[x.seat].standing.as_ref().and_then(|st| st.budget);
-        x.files.is_some() && !x.need.is_some_and(|n| budget.is_some_and(|b| n > b))
-    });
-    let chat = !whole && kind.as_deref().is_none_or(|k| k == "chat") && q.option("split").is_none();
+    let known = nodes.iter().filter_map(|x| x.need).max().unwrap_or(0);
+    let size = nodes.iter().filter_map(|x| x.files).max().unwrap_or(0);
+    let model = place::Model::new(q.source, kind.as_deref(), q.options, size, known, fetched);
+    // (This member is the first seat, and always answers.)
+    let opts = place::rank(&model, &nodes, 0, q.purpose, &place::POLICY);
     let mut out: Vec<Place> = Vec::new();
-    for x in &seen {
-        let s = &seats[x.seat];
-        let Some(st) = s.standing.as_ref() else { continue };
-        let need = x.need.or(known);
-        let class = if x.loaded { 0 } else { 1 };
-        let over = |limit: Option<u64>| class == 1 && need.is_some_and(|n| limit.is_some_and(|l| n > l));
-        let mut never = over(st.budget);
-        // Too large for this member, which has the files: split with another that has them too
-        // and runs the same oxinfer, as a request for it would be ([`super::auto::split_for`]).
-        let with = (never && chat && x.files.is_some())
-            .then(|| {
-                seen.iter().find(|o| {
-                    o.seat != x.seat
-                        && o.files == x.files
-                        && seats[o.seat]
-                            .standing
-                            .as_ref()
-                            .is_some_and(|os| os.version == st.version && !os.draining)
-                })
-            })
-            .flatten()
-            .map(|o| o.seat);
-        if with.is_some() {
-            never = false;
+    for o in opts.iter().filter(|o| !o.manual) {
+        if out.iter().any(|p| p.seat == at[o.at]) {
+            continue;
         }
-        let missing = class == 1 && x.files.is_none() && !fetched;
-        never |= missing;
-        let cand = Cand {
-            draining: st.draining,
-            never,
-            class,
-            no_room: with.is_some() || over(st.free),
-            no_files: class == 1 && x.files.is_none(),
-            version: st.version,
-            device: st.device,
-            requests: x.requests,
-            far: st.far,
-            at: x.seat,
-        };
-        let device = if st.device == 0 { s.backend().unwrap_or("gpu") } else { "cpu" };
-        let (how, why) = if x.loaded {
-            ("loaded", "it is loaded there".to_string())
-        } else if let Some(w) = with {
-            (
-                "split",
-                format!("the files are there; too large for one member, split with {}", seats[w].name),
-            )
-        } else if x.files.is_some() && never {
-            ("load", format!("the files are there, but it takes more than its memory ({device})"))
-        } else if x.files.is_some() && cand.no_room {
-            (
-                "load",
-                format!("the files are there; idle models are unloaded to make room ({device})"),
-            )
-        } else if x.files.is_some() {
-            ("load", format!("the files are there and it fits ({device})"))
-        } else if missing {
-            ("missing", "its files are not there".to_string())
-        } else if never {
-            (
-                "download",
-                "it would be downloaded there, and takes more than its memory".to_string(),
-            )
-        } else {
-            ("download", format!("it would be downloaded there first ({device})"))
-        };
-        let why = if st.draining {
-            format!("{why}; restarting into a newer version")
-        } else {
-            why
-        };
+        let n = &nodes[o.at];
         out.push(Place {
-            seat: x.seat,
-            how,
-            why,
-            files: x.files,
-            need,
-            cand,
-            with,
+            seat: at[o.at],
+            how: o.how.as_str(),
+            why: o.why.clone(),
+            files: n.files,
+            need: n.need.or(Some(known).filter(|k| *k > 0)),
+            never: o.never,
+            no_room: o.no_room,
+            draining: o.draining,
+            with: o.with.map(|w| at[w]),
+            est: place::opt_json(&model, o, &nodes, 0),
         });
     }
-    let mut cands: Vec<Cand> = out.iter().map(|p| p.cand).collect();
-    peer::rank_load(&mut cands);
-    out.sort_by_key(|p| cands.iter().position(|c| c.at == p.seat));
-    out
+    Ranked {
+        places: out,
+        report: place::report(&model, &opts, &nodes, 0, &place::POLICY),
+    }
 }
 
 /// The member a request names: `self` (`local`, `here`), a node id or its beginning, a host
@@ -391,12 +347,13 @@ fn find_seat(seats: &[Seat], name: &str) -> ApiResult<usize> {
 fn download_places(seats: &[Seat], spec: &str, total: Option<u64>) -> (Vec<Value>, Vec<Value>, Option<u64>) {
     let folder = crate::model_cache::folder_name(spec).ok();
     let mut have = Vec::new();
-    // (does not fit the budget, too little disk, nothing of it there, the CPU, no room now,
-    // version, free memory, far, member), and what is shown.
+    // (draining, does not fit the budget, too little disk, the placement's order, nothing of
+    // it there, the CPU, no room now, version, free memory, far, member), and what is shown.
     type Key = (
         bool,
         bool,
         bool,
+        usize,
         bool,
         u8,
         bool,
@@ -415,6 +372,40 @@ fn download_places(seats: &[Seat], spec: &str, total: Option<u64>) -> (Vec<Value
         })
         .collect();
     let total = total.or_else(|| whole.iter().flatten().copied().max());
+    // Where it would then run best, when its size is known: the placement's order of the
+    // members ([`place::rank`], each taken to fetch it), with what it expects of each.
+    let mut order: Vec<(usize, String)> = Vec::new();
+    if let Some(t) = total {
+        let kind = crate::advisor::lookup(spec).map(|m| m.kind.as_str());
+        let model = place::Model::new(spec, kind, &[], t, t, true);
+        let (mut at, mut nodes) = (Vec::new(), Vec::new());
+        for (n, s) in seats.iter().enumerate() {
+            if let (Some(raw), Some(_), None) = (s.raw(), s.standing.as_ref(), whole[n]) {
+                let mut node = place::Node::of(&s.id, raw, true);
+                node.hosts = true;
+                node.partial = array(raw, "partial")
+                    .iter()
+                    .find(|p| folder.as_deref().is_some_and(|f| text(p, "name") == Some(f)))
+                    .and_then(|p| p.get("bytes").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                at.push(n);
+                nodes.push(node);
+            }
+        }
+        let me = at.iter().position(|n| seats[*n].me).unwrap_or(0);
+        if !nodes.is_empty() {
+            for o in place::rank(&model, &nodes, me, place::Purpose::Load, &place::POLICY) {
+                if o.with.is_none() {
+                    let est = format!(
+                        "{} on {}",
+                        place::speed_text(model.compute, o.speed, &place::POLICY),
+                        place::device_text(o.device)
+                    );
+                    order.push((at[o.at], est));
+                }
+            }
+        }
+    }
     for (n, s) in seats.iter().enumerate() {
         let (Some(raw), Some(st)) = (s.raw(), s.standing.as_ref()) else {
             continue;
@@ -457,6 +448,9 @@ fn download_places(seats: &[Seat], spec: &str, total: Option<u64>) -> (Vec<Value
             if let Some(d) = disk {
                 why.push(format!("{} free on its disk", gb(d)));
             }
+            if let Some((_, est)) = order.iter().find(|(seat, _)| *seat == n) {
+                why.push(est.clone());
+            }
         }
         if st.draining {
             why.push("restarting into a newer version".into());
@@ -476,6 +470,7 @@ fn download_places(seats: &[Seat], spec: &str, total: Option<u64>) -> (Vec<Value
             st.draining,
             never,
             short,
+            order.iter().position(|(seat, _)| *seat == n).unwrap_or(0),
             present == 0,
             st.device,
             no_room,
@@ -617,6 +612,7 @@ fn catalogue(api: &Api) -> Value {
                     source,
                     options: &r.options,
                     local: None,
+                    purpose: place::Purpose::Load,
                 },
             );
             let names = |keep: &dyn Fn(&Value) -> bool| -> Vec<Value> {
@@ -656,14 +652,15 @@ fn catalogue(api: &Api) -> Value {
                 "listed": r.listed,
                 "usable": usable,
                 "size": r.at.iter().filter_map(|(_, v)| v["disk"].as_u64()).max(),
-                "need": ranked.iter().filter_map(|p| p.need).max(),
+                "need": ranked.places.iter().filter_map(|p| p.need).max(),
                 "state": state,
                 "loaded": loaded,
                 "loading": loading,
                 "disk": disk,
                 "split": split,
                 "members": r.at.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(),
-                "place": ranked.first().map(|p| p.json(&seats)),
+                "place": ranked.places.first().map(|p| p.json(&seats)),
+                "placement": ranked.report,
             })
         })
         .collect();
@@ -715,7 +712,7 @@ pub(crate) fn catalogue_user(api: &Api, req: &ApiRequest) -> Value {
             m["members"] = json!([]);
             m["place"] = Value::Null;
             if let Some(o) = m.as_object_mut() {
-                for k in ["source", "options", "size", "need"] {
+                for k in ["source", "options", "size", "need", "placement"] {
                     o.remove(k);
                 }
             }
@@ -787,11 +784,12 @@ fn without_member(b: &Value) -> Value {
     if let Some(o) = b.as_object_mut() {
         o.remove("member");
         o.remove("total");
+        o.remove("purpose");
     }
     b
 }
 
-fn query_places(api: &Api, seats: &[Seat], b: &Value) -> ApiResult<Vec<Place>> {
+fn query_places(api: &Api, seats: &[Seat], b: &Value) -> ApiResult<Ranked> {
     let spec = web::load_spec(b)?;
     let base = web::base_of(&spec.source);
     let local = if base == spec.source || Path::new(&spec.source).exists() {
@@ -806,6 +804,11 @@ fn query_places(api: &Api, seats: &[Seat], b: &Value) -> ApiResult<Vec<Place>> {
             source: &spec.source,
             options: &spec.options,
             local,
+            // (`"purpose": "request"`: where a request for it would go now.)
+            purpose: match text(b, "purpose") {
+                Some("request") => place::Purpose::Request,
+                _ => place::Purpose::Load,
+            },
         },
     ))
 }
@@ -816,7 +819,7 @@ fn load(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
     let named = text(b, "member").filter(|m| !m.is_empty());
     let at = match named {
         Some(m) => find_seat(&seats, m)?,
-        None => ranked.first().map_or(0, |p| p.seat),
+        None => ranked.places.first().map_or(0, |p| p.seat),
     };
     let body = without_member(b);
     let mut out = if seats[at].me {
@@ -826,7 +829,7 @@ fn load(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
         refresh_later(api);
         v
     };
-    let place = ranked.iter().find(|p| p.seat == at);
+    let place = ranked.places.iter().find(|p| p.seat == at);
     out["member"] = seats[at].json();
     out["chosen"] = json!(named.is_some());
     out["how"] = json!(place.map(|p| p.how));
@@ -836,7 +839,8 @@ fn load(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
         (false, Some(p)) => p.why.clone(),
         (false, None) => String::new(),
     });
-    out["places"] = json!(ranked.iter().map(|p| p.json(&seats)).collect::<Vec<_>>());
+    out["places"] = json!(ranked.places.iter().map(|p| p.json(&seats)).collect::<Vec<_>>());
+    out["placement"] = ranked.report;
     Ok(out)
 }
 
@@ -1051,7 +1055,8 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
             json_ok(json!({
                 "id": spec.id,
                 "model": spec.source,
-                "load": ranked.iter().map(|p| p.json(&seats)).collect::<Vec<_>>(),
+                "load": ranked.places.iter().map(|p| p.json(&seats)).collect::<Vec<_>>(),
+                "placement": ranked.report,
                 "download": {"total": total, "have": have, "places": to},
             }))
         }

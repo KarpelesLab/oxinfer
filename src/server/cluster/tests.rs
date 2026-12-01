@@ -989,6 +989,171 @@ fn a_model_is_split_where_its_files_are() {
     std::fs::remove_dir_all(&base).ok();
 }
 
+/// Two members whose memory differs: the model is cut where each holds its part (the member
+/// with less memory in front takes one layer of four, not two), and gives what one machine
+/// gives.
+#[test]
+fn a_split_is_cut_by_the_members_memory() {
+    let base = state_dir("cut");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join("q");
+    crate::qwen::tiny::write(&dir, false, false).unwrap();
+    let m = dir.display().to_string();
+    let ask = |addr: SocketAddr| {
+        let body = json!({
+            "model": "q",
+            "messages": [{"role": "user", "content": "hello there"}],
+            "max_tokens": 16,
+            "temperature": 0,
+            "logprobs": true,
+        });
+        let (status, out) = request(addr, "POST", "/v1/chat/completions", &body.to_string());
+        assert_eq!(status, 200, "{out}");
+        let v = json_of(&out);
+        (v["choices"][0]["message"].clone(), v["choices"][0]["logprobs"].clone())
+    };
+    let alone = node("alone", &format!("model=q={m},device=cpu,prompt_cache=none"));
+    let want = ask(alone.addr());
+    // The model is said to take 1 GB: a gives 0.3 GB, b 0.9 GB.
+    let listed = format!("model=q={m},device=cpu,memory_gb=1,prompt_cache=none");
+    let a = node("a", &format!("memory_gb=0.3; {listed}"));
+    let b = node("b", &format!("memory_gb=0.9; {listed}"));
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    wait_for("a knows what b lists", || {
+        model_of(&catalogue(&a), "q").is_some_and(|x| x["disk"].as_array().unwrap().len() == 2)
+    });
+    // The placement: a in front with three tenths of it.
+    let place = model_of(&catalogue(&a), "q").unwrap()["placement"].clone();
+    let o = &place["options"][0];
+    assert!(
+        o["split"] == true && o["members"][0]["self"] == true && o["share"] == 0.3,
+        "{place}"
+    );
+    assert_eq!(ask(a.addr()), want);
+    assert_eq!(a.api.cluster.auto.front_of("q"), Some(b.id()));
+    let tails = b.cluster()["tails"].clone();
+    assert!(tails[0]["model"] == "q" && tails[0]["from"] == 1, "{tails}");
+    // Asked of b first, b is in front with seven tenths: three layers of four.
+    let (status, r) = post(a.addr(), "/v1/cluster/models/unload", json!({"id": "q"}));
+    assert!(status == 200 && r["unloaded"] == true, "{status} {r}");
+    wait_for("the last layers are unloaded", || b.api.cluster.auto.tail_bytes() == 0);
+    wait_for("b sees it unloaded", || {
+        model_of(&catalogue(&b), "q").is_some_and(|x| x["state"] != "split" && x["loaded"].as_array().unwrap().is_empty())
+    });
+    assert_eq!(ask(b.addr()), want);
+    assert_eq!(b.api.cluster.auto.front_of("q"), Some(a.id()));
+    let tails = a.cluster()["tails"].clone();
+    assert!(tails[0]["model"] == "q" && tails[0]["from"] == 3, "{tails}");
+    let dirs = [alone.dir.clone(), a.dir.clone(), b.dir.clone()];
+    drop((alone, a, b));
+    for d in dirs {
+        std::fs::remove_dir_all(d).ok();
+    }
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// Three members have a model that none holds whole, and the links from the first to the
+/// other two are slow (said so for the test: the members are on one machine). Asked of the
+/// first, the placement names the pair on the good link, which the first is not part of; a
+/// request to the first is answered by that pair, split between the two, with the member of
+/// the lower node id in front; the first loads nothing.
+#[test]
+fn a_split_goes_to_the_pair_with_the_best_link() {
+    let base = state_dir("pair");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join("q");
+    crate::qwen::tiny::write(&dir, false, false).unwrap();
+    let m = dir.display().to_string();
+    let opts = format!("memory_gb=0.7; model=q={m},device=cpu,memory_gb=1,prompt_cache=none");
+    let a = node("a", &opts);
+    let b = node("b", &opts);
+    let c = node("c", &opts);
+    b.join(&a);
+    c.join(&a);
+    let pairs = [(&a, &b), (&b, &a), (&a, &c), (&c, &a), (&b, &c), (&c, &b)];
+    wait_for("the three see each other", || pairs.iter().all(|(x, y)| up(x, y)));
+    // a's links: 40 ms and a megabyte a second, whichever end reports them.
+    let slow = super::place::Link {
+        rtt_us: 40_000,
+        bps: Some(1_000_000),
+        reverse: false,
+    };
+    {
+        let mut links = super::place::TEST_LINKS.lock().unwrap();
+        links.push((a.id(), b.id(), slow));
+        links.push((a.id(), c.id(), slow));
+    }
+    let (front, worker) = if b.id() < c.id() { (&b, &c) } else { (&c, &b) };
+    // Where a load would go, asked of a: the other two, over the link they measured.
+    let ask = json!({"model": m, "id": "q", "options": {"device": "cpu", "memory_gb": "1", "prompt_cache": "none"}});
+    let mut last = Value::Null;
+    wait_for("a knows the link between b and c", || {
+        let (status, r) = post(a.addr(), "/v1/cluster/models/place", ask.clone());
+        assert_eq!(status, 200, "{r}");
+        let o = r["placement"]["options"][0].clone();
+        last = r;
+        o["split"] == true && o["link"]["measured"] == true && o["members"][0]["id"] == front.id() && o["members"][1]["id"] == worker.id()
+    });
+    let r = last;
+    let best = &r["placement"]["options"][0];
+    assert!(best["link"]["rtt_us"].as_u64().unwrap() < 40_000 && best["how"] == "split", "{r}");
+    // a's own pairs are in the list, behind, over the slow link.
+    let mine = r["placement"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["members"][0]["self"] == true)
+        .expect("a pair with a in front");
+    assert!(
+        mine["link"]["rtt_us"] == 40_000 && mine["tokens_per_sec"].as_f64().unwrap() < best["tokens_per_sec"].as_f64().unwrap(),
+        "{r}"
+    );
+    assert!(r["load"][0]["id"] == front.id() && r["load"][0]["how"] == "split", "{r}");
+    assert!(
+        r["load"][0]["with"]["id"] == worker.id() && r["load"][0]["est"]["split"] == true,
+        "{r}"
+    );
+    assert!(r["placement"]["line"].as_str().unwrap().contains(" over a "), "{r}");
+    // The same from the other two (each in front of its own pair when it is asked).
+    for n in [&b, &c] {
+        let (_, r) = post(n.addr(), "/v1/cluster/models/place", ask.clone());
+        let o = &r["placement"]["options"][0];
+        let other = if n.id() == b.id() { c.id() } else { b.id() };
+        assert!(o["members"][0]["self"] == true && o["members"][1]["id"] == other, "{r}");
+    }
+    // A request to a: answered by the pair, with the lower node id in front.
+    let (status, out) = chat(a.addr(), "q", "hello there");
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(front.api.cluster.auto.front_of("q"), Some(worker.id()));
+    assert!(a.api.cluster.auto.front_of("q").is_none() && worker.api.cluster.auto.front_of("q").is_none());
+    assert!(loaded(front, "q") && !loaded(&a, "q") && !loaded(worker, "q"));
+    assert_eq!(a.api.cluster.auto.tail_bytes(), 0);
+    wait_for("the worker holds the last layers", || worker.api.cluster.auto.tail_bytes() > 0);
+    // And a load by hand asked of a goes to the front, where it is.
+    wait_for("a sees it split", || {
+        model_of(&catalogue(&a), "q").is_some_and(|x| x["state"] == "split")
+    });
+    let (status, r) = post(a.addr(), "/v1/cluster/models/load", ask);
+    assert!(
+        status == 200 && r["member"]["id"] == front.id() && r["how"] == "loaded",
+        "{status} {r}"
+    );
+    {
+        let (ia, ib, ic) = (a.id(), b.id(), c.id());
+        super::place::TEST_LINKS
+            .lock()
+            .unwrap()
+            .retain(|l| !(l.0 == ia && (l.1 == ib || l.1 == ic)));
+    }
+    let dirs = [a.dir.clone(), b.dir.clone(), c.dir.clone()];
+    drop((a, b, c));
+    for d in dirs {
+        std::fs::remove_dir_all(d).ok();
+    }
+    std::fs::remove_dir_all(&base).ok();
+}
+
 /// The row of the reverse path in `n`'s links to member `id`.
 fn reverse_row(n: &Node, id: &str) -> Option<Value> {
     n.sees(id)?["links"].as_array()?.iter().find(|l| l["reverse"] == true).cloned()

@@ -636,6 +636,56 @@ pub fn plan_dir(dir: &std::path::Path) -> Result<Plan> {
     plan_of(dir, None).map(|p| p.0)
 }
 
+/// [`plan_dir`] with the first layer of the worker given.
+pub fn plan_dir_from(dir: &std::path::Path, from: usize) -> Result<Plan> {
+    plan_of(dir, Some(from)).map(|p| p.0)
+}
+
+/// Where to cut a model's local directory or file so that the front holds about `share` of
+/// its weights and neither side more than it can (`front`, `worker`: bytes; None: no limit).
+/// By the bytes of each layer's tensors where the tensor table gives them (GLM-5.3), else by
+/// the number of layers, where the limits are not checked (the caller does, from the files'
+/// size).
+pub fn plan_dir_share(dir: &std::path::Path, share: f64, front: Option<u64>, worker: Option<u64>) -> Result<Plan> {
+    let share = share.clamp(0.0, 1.0);
+    if !crate::glm5::is_model_type(&crate::config::model_type(dir)?) {
+        let layers = crate::config::QwenConfig::load(dir)?.num_hidden_layers;
+        if layers < 2 {
+            bail!("a model of {layers} layers cannot be cut");
+        }
+        let k = ((share * layers as f64).round() as usize).clamp(1, layers - 1);
+        return plan_dir_from(dir, k);
+    }
+    let cfg = Glm5Config::load(dir)?;
+    let files = crate::safetensors::ModelFiles::open(dir, false)?;
+    let b = crate::glm5::weight_bytes(&files, &cfg)?;
+    let k = share_cut(b.embed, &b.layers, b.head, share, front, worker)
+        .ok_or_else(|| anyhow::anyhow!("no layer to cut at leaves each member what it can hold"))?;
+    plan_dir_from(dir, k)
+}
+
+/// The first layer of the second side when the first is to hold about `share` of the weights
+/// (`layers[l]` bytes for layer `l`, `front` and `tail` what each side holds beside its
+/// layers) and neither more than its limit: the cut within the limits that is nearest to the
+/// share (the earliest of equals), with a layer on each side. None when no cut is within them.
+pub(crate) fn share_cut(front: u64, layers: &[u64], tail: u64, share: f64, front_max: Option<u64>, tail_max: Option<u64>) -> Option<usize> {
+    let all: u64 = layers.iter().sum();
+    let total = (front + all + tail).max(1) as f64;
+    let (mut best, mut before) = (None::<(f64, usize)>, 0u64);
+    for k in 1..layers.len() {
+        before += layers[k - 1];
+        let (f, t) = (front + before, tail + all - before);
+        if front_max.is_some_and(|m| f > m) || tail_max.is_some_and(|m| t > m) {
+            continue;
+        }
+        let off = (f as f64 / total - share).abs();
+        if best.is_none_or(|b| off < b.0) {
+            best = Some((off, k));
+        }
+    }
+    best.map(|b| b.1)
+}
+
 /// Which model code runs a checkpoint's last layers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {

@@ -1,0 +1,682 @@
+//! The placement's scorer over synthetic clusters: no socket, no server. The members are
+//! modelled on the cluster this was written for (two machines of 121 GB unified memory on a
+//! direct 200 Gb/s link, a Mac, a PC with a discrete GPU and much RAM, a machine behind a NAT),
+//! with figures that are plausible, not measured: what is asserted is the choice, not a speed.
+
+use super::*;
+use serde_json::json;
+
+const GB: u64 = 1_000_000_000;
+
+/// CPU rates of a machine that streams `x` times what the reference CPU does.
+fn rates(x: f64) -> Option<[f64; 7]> {
+    Some(advisor::REF_CPU_RATES.map(|r| r * x))
+}
+
+fn member(id: &str, name: &str) -> Node {
+    Node {
+        id: id.to_string(),
+        name: name.to_string(),
+        usable: true,
+        version: "0.0.28".into(),
+        hosts: true,
+        ..Node::default()
+    }
+}
+
+/// A machine of 121 GB unified memory with a CUDA GPU in it.
+fn spark(id: &str, name: &str) -> Node {
+    Node {
+        gpu: Some(GpuKind::Cuda),
+        gpu_name: "NVIDIA GB10".into(),
+        unified: true,
+        gpu_mem: Some(121 * GB),
+        budget: Some(100 * GB),
+        free: Some(100 * GB),
+        cores: 20,
+        cpu_rates: rates(1.3),
+        ..member(id, name)
+    }
+}
+
+fn mac() -> Node {
+    Node {
+        gpu: Some(GpuKind::Metal),
+        gpu_name: "Apple M5 Max".into(),
+        unified: true,
+        gpu_mem: Some(128 * GB),
+        budget: Some(100 * GB),
+        free: Some(100 * GB),
+        cores: 16,
+        cpu_rates: rates(1.1),
+        ..member("3c", "mac")
+    }
+}
+
+/// A PC with a discrete 48 GB GPU and 270 GB of slow RAM.
+fn pc() -> Node {
+    Node {
+        gpu: Some(GpuKind::Cuda),
+        gpu_name: "NVIDIA RTX PRO 6000".into(),
+        gpu_mem: Some(48 * GB),
+        budget: Some(216 * GB),
+        free: Some(216 * GB),
+        cores: 16,
+        cpu_rates: rates(0.3),
+        ..member("4d", "pc")
+    }
+}
+
+/// A machine on another network: tens of milliseconds, a megabyte a second, reverse links.
+fn far() -> Node {
+    Node {
+        budget: Some(100 * GB),
+        free: Some(100 * GB),
+        cores: 16,
+        cpu_rates: rates(1.0),
+        ..member("5e", "far")
+    }
+}
+
+fn link(nodes: &mut [Node], a: usize, b: usize, rtt_us: u64, bps: u64, reverse: bool) {
+    let l = Link {
+        rtt_us,
+        bps: Some(bps),
+        reverse,
+    };
+    let (ia, ib) = (nodes[a].id.clone(), nodes[b].id.clone());
+    nodes[a].links.push((ib, l));
+    nodes[b].links.push((ia, l));
+}
+
+/// spark-a, spark-b, mac, pc, far, with their links: the two sparks on a direct cable, the
+/// rest on a LAN, the last one far away.
+fn cluster() -> Vec<Node> {
+    let mut n = vec![spark("1a", "spark-a"), spark("2b", "spark-b"), mac(), pc(), far()];
+    link(&mut n, 0, 1, 200, 1_500_000_000, false);
+    for (a, b) in [(0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+        link(&mut n, a, b, 800, 110_000_000, false);
+    }
+    for a in 0..4 {
+        link(&mut n, a, 4, 40_000, 1_250_000, true);
+    }
+    n
+}
+
+fn with_files(nodes: &mut [Node], which: &[usize], bytes: u64) {
+    for n in nodes.iter_mut() {
+        n.files = None;
+    }
+    for &i in which {
+        nodes[i].files = Some(bytes);
+    }
+}
+
+fn chat(source: &str, gb: u64) -> Model {
+    Model::new(source, Some("chat"), &[], gb * GB, gb * GB, true)
+}
+
+fn pick(m: &Model, nodes: &[Node], me: usize, purpose: Purpose) -> (Vec<Opt>, String) {
+    let opts = rank(m, nodes, me, purpose, &POLICY);
+    let l = line(m, &opts, nodes, &POLICY);
+    eprintln!("  [{} asked, {purpose:?}] {l}", nodes[me].name);
+    (opts, l)
+}
+
+/// The members of the placement chosen, by name.
+fn place_of(opts: &[Opt], nodes: &[Node]) -> Vec<String> {
+    let o = chosen(opts).expect("a placement");
+    std::iter::once(o.at).chain(o.with).map(|i| nodes[i].name.clone()).collect()
+}
+
+/// A model that fits a discrete GPU on a member without its files, and only the CPU of a
+/// member that has them: the download is weighed against the slower inference. A request
+/// stays with the files unless the member that has them is very slow; a load by hand, which
+/// stands for more work, goes to the GPU.
+#[test]
+fn a_download_to_a_faster_member_is_weighed() {
+    let m = chat("org/dense-20b", 20);
+    assert_eq!(m.class, Class::Llm);
+    let mut n = vec![pc(), far()];
+    link(&mut n, 0, 1, 800, 110_000_000, false);
+    with_files(&mut n, &[1], 20 * GB);
+    // The member that has the files is a decent CPU: a request is answered there, now.
+    let (opts, l) = pick(&m, &n, 0, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["far"], "{l}");
+    assert!(
+        l.starts_with("far (cpu)") && l.contains("alternative pc (cuda)") && l.contains("download"),
+        "{l}"
+    );
+    // A load by hand: the GPU, after the download, and the line says both.
+    let (opts, l) = pick(&m, &n, 0, Purpose::Load);
+    assert_eq!(place_of(&opts, &n), ["pc"], "{l}");
+    assert!(
+        l.starts_with("pc (cuda)") && l.contains("20 GB download") && l.contains("alternative far (cpu)"),
+        "{l}"
+    );
+    let o = chosen(&opts).unwrap();
+    assert!(o.how == How::Download && o.fetch == 20 * GB && o.ready_s > 400.0 && o.device == "cuda");
+    // The same request when the member that has the files is slow: the download pays.
+    n[1].cpu_rates = rates(0.15);
+    let (opts, l) = pick(&m, &n, 0, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["pc"], "{l}");
+    // A path is not fetched: only where it is.
+    let path = Model::new("/models/dense-20b", Some("chat"), &[], 20 * GB, 20 * GB, false);
+    let (opts, l) = pick(&path, &n, 0, Purpose::Load);
+    assert_eq!(place_of(&opts, &n), ["far"], "{l}");
+    assert!(opts.iter().any(|o| o.at == 0 && o.how == How::Missing && !o.feasible));
+}
+
+/// Two members have the files and the room: the faster one for this model, which is not the
+/// same member for every model (a GGUF decodes on the CPU of a CUDA machine).
+#[test]
+fn the_faster_member_for_this_model() {
+    let mut n = vec![mac(), pc()];
+    link(&mut n, 0, 1, 800, 110_000_000, false);
+    // bf16 safetensors, 20 GB: the discrete GPU.
+    let dense = chat("org/dense-20b", 20);
+    with_files(&mut n, &[0, 1], 20 * GB);
+    for me in 0..2 {
+        let (opts, l) = pick(&dense, &n, me, Purpose::Request);
+        assert_eq!(place_of(&opts, &n), ["pc"], "{l}");
+        assert_eq!(chosen(&opts).unwrap().device, "cuda");
+    }
+    // A GGUF of the same size: Metal decodes it, CUDA does not (the PC's CPU would).
+    let gguf = chat("org/dense-20b-GGUF:Q4_K_M", 20);
+    for me in 0..2 {
+        let (opts, l) = pick(&gguf, &n, me, Purpose::Request);
+        assert_eq!(place_of(&opts, &n), ["mac"], "{l}");
+        assert!(l.starts_with("mac (metal)") && l.contains("alternative pc (cpu)"), "{l}");
+    }
+    // Larger than the card's memory: the PC decodes it on its CPU, and the Mac takes it.
+    let big = chat("org/dense-60b", 60);
+    with_files(&mut n, &[0, 1], 60 * GB);
+    let (opts, l) = pick(&big, &n, 1, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["mac"], "{l}");
+    assert!(opts.iter().any(|o| o.at == 1 && o.device == "cpu"), "{l}");
+    // Its `device=cpu` option is kept: no GPU is counted on, anywhere.
+    let pinned = Model::new(
+        "org/dense-20b",
+        Some("chat"),
+        &[("device".into(), "cpu".into())],
+        20 * GB,
+        20 * GB,
+        true,
+    );
+    with_files(&mut n, &[0, 1], 20 * GB);
+    let (opts, _) = pick(&pinned, &n, 0, Purpose::Request);
+    assert!(opts.iter().all(|o| o.device == "cpu"));
+    assert_eq!(place_of(&opts, &n), ["mac"]);
+    // What was seen of the model on a member counts before any estimate.
+    n[0].observed = Some(3.0);
+    let (opts, l) = pick(&gguf, &n, 0, Purpose::Request);
+    assert!(
+        opts.iter().any(|o| o.at == 0 && o.basis == Basis::Observed && o.speed == 3.0),
+        "{l}"
+    );
+}
+
+/// A model too large for any member: every pair that has the files is considered, whoever is
+/// asked, and the pair with the best link between its two members is taken. A member far away
+/// is half of a split only when nothing else can run the model.
+#[test]
+fn a_split_takes_the_pair_with_the_best_link() {
+    let m = chat("ggml-org/GLM-5.3-Flash-GGUF:Q4_K", 181);
+    assert!(m.decode.known && m.decode.moe && m.splittable);
+    let mut n = cluster();
+    // On the two sparks and on the far machine; the PC could hold it whole and has no files.
+    with_files(&mut n, &[0, 1, 4], 181 * GB);
+    n[2].hosts = false;
+    n[3].hosts = false;
+    let mut fronts = Vec::new();
+    for me in 0..5 {
+        let (opts, l) = pick(&m, &n, me, Purpose::Request);
+        let o = chosen(&opts).unwrap();
+        let mut pair = place_of(&opts, &n);
+        fronts.push(pair[0].clone());
+        pair.sort();
+        assert_eq!(pair, ["spark-a", "spark-b"], "asked of {}: {l}", n[me].name);
+        assert!(
+            l.contains("spark-a") && l.contains("spark-b") && l.contains("181 GB over a 12.0 Gb/s link"),
+            "{l}"
+        );
+        let (hop, link, measured) = o.link.unwrap();
+        assert!(measured && link.rtt_us == 200 && hop < 0.002, "{hop}");
+        assert!((o.share - 0.5).abs() < 0.01, "two equal machines: half each ({})", o.share);
+        // The far member is an alternative, and a worse one.
+        let other = opts
+            .iter()
+            .find(|x| x.feasible && x.with.is_some_and(|w| w == 4 || x.at == 4))
+            .unwrap();
+        assert!(
+            other.speed < o.speed / 3.0 && other.link.unwrap().1.reverse,
+            "{} vs {}",
+            other.speed,
+            o.speed
+        );
+    }
+    // The front: the member asked when it is one of the two, else the lower node id.
+    assert_eq!(fronts, ["spark-a", "spark-b", "spark-a", "spark-a", "spark-a"]);
+    // Without the second spark, the far member is the only other half: taken, and said.
+    with_files(&mut n, &[0, 4], 181 * GB);
+    let (opts, l) = pick(&m, &n, 0, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["spark-a", "far"], "{l}");
+    assert!(l.contains("reverse"), "{l}");
+}
+
+/// A split is compared with one member that holds the model whole, by the same figure: a pair
+/// on a slow link loses to a slower member alone; a pair on a fast link wins over it only when
+/// it is faster by more than what a split gives up.
+#[test]
+fn a_split_against_one_slower_member() {
+    let m = chat("ggml-org/GLM-5.3-Flash-GGUF:Q4_K", 181);
+    let mut n = cluster();
+    // The PC has the files too, and the RAM for all of it (on its CPU: a GGUF, and far more
+    // than its card).
+    with_files(&mut n, &[0, 3, 4], 181 * GB);
+    let (opts, l) = pick(&m, &n, 2, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["pc"], "{l}");
+    assert!(l.starts_with("pc (cpu)") && l.contains("alternative spark-a + far"), "{l}");
+    // With both sparks: the pair on the direct link, and the PC as the alternative.
+    with_files(&mut n, &[0, 1, 3], 181 * GB);
+    let (opts, l) = pick(&m, &n, 2, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["spark-a", "spark-b"], "{l}");
+    assert!(l.contains("alternative pc (cpu)"), "{l}");
+    let (split, whole) = (chosen(&opts).unwrap(), opts.iter().find(|o| o.at == 3 && o.with.is_none()).unwrap());
+    assert!(
+        split.speed > whole.speed * POLICY.split_handicap,
+        "{} vs {}",
+        split.speed,
+        whole.speed
+    );
+    // A PC about as fast as the pair: the whole model on one member, which decodes with
+    // everything a split does without.
+    n[3].cpu_rates = rates(1.2);
+    let (opts, l) = pick(&m, &n, 2, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["pc"], "{l}");
+    // A member that holds it whole is never half of a split.
+    assert!(opts.iter().all(|o| o.with.is_none() || (o.at != 3 && o.with != Some(3))));
+}
+
+/// The split point: what each member's memory allows first, then the share at which both
+/// halves take the same time.
+#[test]
+fn the_split_point() {
+    let g = |x: u64| Some(x * GB);
+    // Two equal members: half each.
+    assert_eq!(share_of(180 * GB, g(100), g(100), 1.0, 1.0), Some(0.5));
+    // The faster member takes more, within its memory.
+    let s = share_of(180 * GB, g(170), g(170), 1.0, 3.0).unwrap();
+    assert!((s - 0.75).abs() < 1e-9, "{s}");
+    let s = share_of(180 * GB, g(100), g(170), 1.0, 3.0).unwrap();
+    assert!((s - 100.0 / 180.0).abs() < 1e-9, "{s}");
+    // Memory first: a front of 100 GB and 300 GB to hold takes a third, whatever the speeds.
+    let s = share_of(300 * GB, g(100), g(250), 1.0, 1.0).unwrap();
+    assert!((s - 1.0 / 3.0).abs() < 1e-9, "{s}");
+    // Together they cannot hold it.
+    assert_eq!(share_of(300 * GB, g(100), g(150), 1.0, 1.0), None);
+    // A member that says nothing of its memory is not limited.
+    assert_eq!(share_of(300 * GB, None, None, 1.0, 1.0), Some(0.5));
+    // In a ranking: 300 GB on a spark (100 GB) and the PC (216 GB), which neither holds.
+    let m = chat("org/huge-GGUF:Q4_K_M", 300);
+    let mut n = vec![spark("1a", "spark-a"), pc()];
+    link(&mut n, 0, 1, 800, 1_100_000_000, false);
+    with_files(&mut n, &[0, 1], 300 * GB);
+    let (opts, l) = pick(&m, &n, 0, Purpose::Request);
+    let o = chosen(&opts).unwrap();
+    assert!(
+        o.with == Some(1) && o.share <= 100.0 / 300.0 + 1e-9 && o.share >= 1.0 - 216.0 / 300.0 - 1e-9,
+        "{l}"
+    );
+    // The layer: the cut within both limits that is nearest to the share.
+    let layers = [10u64; 10];
+    assert_eq!(crate::split::share_cut(0, &layers, 0, 0.5, None, None), Some(5));
+    assert_eq!(crate::split::share_cut(0, &layers, 0, 0.5, Some(30), None), Some(3));
+    assert_eq!(crate::split::share_cut(0, &layers, 0, 0.72, None, None), Some(7));
+    assert_eq!(crate::split::share_cut(20, &layers, 0, 0.5, None, None), Some(4));
+    assert_eq!(crate::split::share_cut(0, &layers, 0, 0.5, Some(30), Some(60)), None);
+}
+
+/// Memory: what is free now less the loads in progress, what idle models would give back, a
+/// member whose memory is held by models in use.
+#[test]
+fn memory_is_counted() {
+    let m = chat("org/dense-40b-GGUF:Q4_K_M", 40);
+    let state = |free: u64, models: serde_json::Value| {
+        json!({
+            "version": "0.0.28",
+            "node": {"name": "x"},
+            "device": {"backend": "cpu", "cores": 32},
+            "memory": {"budget": 100 * GB, "free": free, "total": 128 * GB},
+            "load": {"requests": 0},
+            "models": models,
+        })
+    };
+    let of = |id: &str, raw: &serde_json::Value| {
+        let mut n = Node::of(id, raw, true);
+        n.name = id.to_string();
+        n.hosts = true;
+        n.files = Some(40 * GB);
+        n.cpu_rates = rates(1.0);
+        n
+    };
+    // 50 GB free, but a load of 40 GB runs there: not in `free` yet, counted all the same.
+    let racing = state(
+        50 * GB,
+        json!([{"id": "other", "loaded": false, "state": "loading", "need": 40 * GB, "memory": 0, "requests": 0}]),
+    );
+    let a = of("1a", &racing);
+    assert_eq!((a.reserved, a.room()), (40 * GB, Some(10 * GB)));
+    // 45 GB free, nothing else.
+    let b = of("2b", &state(45 * GB, json!([])));
+    let (opts, l) = pick(&m, &[a.clone(), b.clone()], 0, Purpose::Request);
+    assert_eq!(place_of(&opts, &[a.clone(), b.clone()]), ["2b"], "{l}");
+    let on_a = opts.iter().find(|o| o.at == 0).unwrap();
+    assert!(
+        on_a.no_room && on_a.evict == 30 * GB && on_a.ready_s > POLICY.busy_wait_s,
+        "nothing idle to unload there"
+    );
+    // An idle model there would be unloaded for it: possible, behind a member with the room.
+    let idle = state(
+        10 * GB,
+        json!([{"id": "idle", "loaded": true, "memory": 60 * GB, "requests": 0}, {"id": "busy", "loaded": true, "memory": 30 * GB, "requests": 2}]),
+    );
+    let c = of("3c", &idle);
+    assert_eq!(c.evictable, 60 * GB);
+    let n = [c, b];
+    let (opts, l) = pick(&m, &n, 0, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["2b"], "{l}");
+    let on_c = opts.iter().find(|o| o.at == 0).unwrap();
+    assert!(on_c.feasible && on_c.no_room && on_c.ready_s < POLICY.busy_wait_s && on_c.why.contains("idle models are unloaded"));
+    // Unloading idle models on the better member is taken before loading on a much worse one.
+    let mut slow = n[1].clone();
+    slow.cpu_rates = rates(0.2);
+    let n = [n[0].clone(), slow];
+    let (opts, l) = pick(&m, &n, 1, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["3c"], "{l}");
+    assert!(l.contains("idle models unloaded"), "{l}");
+    // More than its budget: never there, and said.
+    let mut small = n[1].clone();
+    small.budget = Some(30 * GB);
+    let n = [n[0].clone(), small];
+    let (opts, _) = pick(&m, &n, 1, Purpose::Request);
+    let o = opts.iter().find(|o| o.at == 1).unwrap();
+    assert!(!o.feasible && o.never && o.why.contains("more than its memory"));
+    // The model's own entry is not counted against itself.
+    let own = state(
+        50 * GB,
+        json!([{"id": "m", "loaded": false, "state": "loading", "need": 40 * GB, "memory": 0, "requests": 0}]),
+    );
+    let entry = own["models"][0].clone();
+    let d = Node::of("4d", &own, true).with_entry(Some(&entry), &own, "m");
+    assert!(d.loading && d.reserved == 0);
+}
+
+/// A loaded model is never moved, and a load in progress is joined, not started again.
+#[test]
+fn loaded_and_loading_come_first() {
+    let m = chat("org/dense-20b", 20);
+    let mut n = vec![mac(), pc(), far()];
+    link(&mut n, 0, 1, 800, 110_000_000, false);
+    link(&mut n, 0, 2, 40_000, 1_250_000, true);
+    link(&mut n, 1, 2, 40_000, 1_250_000, true);
+    with_files(&mut n, &[0, 1, 2], 20 * GB);
+    // Loaded on the slowest and farthest member: used, from every member.
+    n[2].loaded = true;
+    for me in 0..3 {
+        let (opts, l) = pick(&m, &n, me, Purpose::Request);
+        assert_eq!(place_of(&opts, &n), ["far"], "{l}");
+        assert!(l.starts_with("far: loaded"), "{l}");
+    }
+    // A load of it runs there: joined.
+    n[2].loaded = false;
+    n[2].loading = true;
+    for me in 0..3 {
+        let (opts, l) = pick(&m, &n, me, Purpose::Request);
+        assert_eq!(place_of(&opts, &n), ["far"], "{l}");
+        assert!(l.starts_with("far: being loaded"), "{l}");
+    }
+    // A split's front that has it loaded stands for the pair.
+    let big = chat("ggml-org/GLM-5.3-Flash-GGUF:Q4_K", 181);
+    let mut n = cluster();
+    with_files(&mut n, &[0, 1, 3], 181 * GB);
+    n[1].loaded = true;
+    n[1].split_with = Some("1a".into());
+    n[1].observed = Some(7.1);
+    let (opts, l) = pick(&big, &n, 3, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["spark-b", "spark-a"], "{l}");
+    assert!(l.starts_with("spark-b + spark-a: split, loaded"), "{l}");
+    // A member that is draining is used only when no other can take it.
+    let mut n = vec![mac(), pc()];
+    with_files(&mut n, &[0, 1], 20 * GB);
+    n[1].draining = true;
+    let (opts, l) = pick(&m, &n, 0, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["mac"], "{l}");
+    n[0].usable = false;
+    let (opts, _) = pick(&m, &n, 1, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["pc"]);
+    assert!(opts.iter().any(|o| o.at == 0 && !o.feasible && o.why == "it does not answer"));
+}
+
+/// The same figures give the same answer on every member, and figures that move a little
+/// between two polls do not move the model.
+#[test]
+fn every_member_gives_the_same_answer() {
+    let models = [
+        (chat("org/dense-20b", 20), vec![0usize, 1, 2, 3]),
+        (chat("org/dense-60b-GGUF:Q4_K_M", 60), vec![0, 1, 3]),
+        (chat("ggml-org/GLM-5.3-Flash-GGUF:Q4_K", 181), vec![0, 1, 4]),
+    ];
+    for (m, files) in &models {
+        let mut n = cluster();
+        with_files(&mut n, files, m.files);
+        let key = |opts: &[Opt], n: &[Node]| {
+            let mut p = place_of(opts, n);
+            p.sort();
+            p
+        };
+        let want = key(&pick(m, &n, 0, Purpose::Request).0, &n);
+        for me in 1..5 {
+            assert_eq!(key(&pick(m, &n, me, Purpose::Request).0, &n), want, "{} asked", n[me].name);
+        }
+        // Every figure moved by a few percent, differently on each member that looks.
+        for seed in 0..40u64 {
+            let mut j = n.clone();
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut jitter = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                0.97 + (x % 1000) as f64 / 1000.0 * 0.06
+            };
+            for node in &mut j {
+                node.cpu_rates = node.cpu_rates.map(|r| r.map(|v| v * jitter()));
+                node.free = node.free.map(|f| (f as f64 * jitter().min(1.0)) as u64);
+                for (_, l) in &mut node.links {
+                    l.rtt_us = (l.rtt_us as f64 * jitter()) as u64;
+                    l.bps = l.bps.map(|b| (b as f64 * jitter()) as u64);
+                }
+            }
+            let got = key(&rank(m, &j, (seed % 5) as usize, Purpose::Request, &POLICY), &j);
+            assert_eq!(got, want, "seed {seed}");
+        }
+    }
+    // Two equal members, both with the files: the lower node id, whoever is asked.
+    let m = chat("org/dense-20b-GGUF:Q4_K_M", 20);
+    let mut n = vec![spark("2b", "spark-b"), spark("1a", "spark-a")];
+    link(&mut n, 0, 1, 200, 1_500_000_000, false);
+    with_files(&mut n, &[0, 1], 20 * GB);
+    for me in 0..2 {
+        assert_eq!(place_of(&pick(&m, &n, me, Purpose::Request).0, &n), ["spark-a"]);
+    }
+    // The newest oxinfer before the node id, and before the member asked for a small model:
+    // an older member is left idle, and updates.
+    n[0].version = "0.0.29".into();
+    assert_eq!(place_of(&pick(&m, &n, 1, Purpose::Request).0, &n), ["spark-b"]);
+    let small = chat("bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M", 1);
+    with_files(&mut n, &[0, 1], GB);
+    assert_eq!(place_of(&pick(&small, &n, 1, Purpose::Request).0, &n), ["spark-b"]);
+}
+
+/// A small model is bound by latency: the member that was asked when it has the files, else
+/// the nearest that has them; nothing is downloaded while a member has it.
+#[test]
+fn a_small_model_stays_near() {
+    let m = chat("bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M", 1);
+    assert_eq!(m.class, Class::Small);
+    let mut n = cluster();
+    with_files(&mut n, &[0, 1, 2, 3, 4], GB);
+    for me in 0..5 {
+        let (opts, l) = pick(&m, &n, me, Purpose::Request);
+        assert_eq!(place_of(&opts, &n), [n[me].name.clone()], "{l}");
+    }
+    // Not on the member asked: the nearest that has it (for a spark, the other one), not a
+    // download here.
+    with_files(&mut n, &[1, 3, 4], GB);
+    let (opts, l) = pick(&m, &n, 0, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["spark-b"], "{l}");
+    let (opts, l) = pick(&m, &n, 2, Purpose::Request);
+    assert!(["spark-b", "pc"].contains(&place_of(&opts, &n)[0].as_str()), "{l}");
+    // A member too slow for it passes it to one that is fast enough, however near it is.
+    with_files(&mut n, &[0, 1, 2, 3, 4], GB);
+    n[3].cpu_rates = rates(0.05);
+    let (opts, l) = pick(&m, &n, 3, Purpose::Request);
+    assert_ne!(place_of(&opts, &n), ["pc"], "{l}");
+    n[3].cpu_rates = rates(0.3);
+    // Only far away: still there rather than fetched, for a request.
+    with_files(&mut n, &[4], GB);
+    let (opts, l) = pick(&m, &n, 0, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["far"], "{l}");
+    // The classes: by kind and size.
+    assert_eq!(Class::of(Some("chat"), 30 * GB), Class::Llm);
+    assert_eq!(Class::of(Some("image"), GB), Class::Small);
+    assert_eq!(Class::of(Some("image"), 12 * GB), Class::Compute);
+    assert_eq!(Class::of(Some("video"), 30 * GB), Class::Compute);
+    assert_eq!(Class::of(Some("transcription"), GB), Class::Small);
+    assert_eq!(Class::of(Some("embedding"), GB / 10), Class::Small);
+    assert_eq!(Class::of(None, 0), Class::Llm);
+    for c in [Class::Llm, Class::Compute, Class::Small] {
+        assert_eq!(c.rule().class, c);
+    }
+}
+
+/// A compute-bound model goes to a GPU that holds it, a download included for a load by hand.
+#[test]
+fn a_compute_bound_model_wants_a_gpu() {
+    let m = Model::new("org/diffusion-12b", Some("image"), &[], 24 * GB, 24 * GB, true);
+    assert_eq!(m.class, Class::Compute);
+    let mut n = vec![pc(), far()];
+    link(&mut n, 0, 1, 40_000, 1_250_000, true);
+    with_files(&mut n, &[0, 1], 24 * GB);
+    let (opts, l) = pick(&m, &n, 1, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["pc"], "{l}");
+    assert!(l.contains("x a reference CPU") && !l.contains("tok/s"), "{l}");
+    with_files(&mut n, &[1], 24 * GB);
+    let (opts, l) = pick(&m, &n, 1, Purpose::Load);
+    assert_eq!(place_of(&opts, &n), ["pc"], "{l}");
+    // Never split.
+    assert!(opts.iter().all(|o| o.with.is_none()));
+}
+
+/// Members of oxinfer 0.0.27 and before publish neither their rates nor their links: they are
+/// estimated from their hardware, the link between two of them from this member's own links
+/// to each, and the ranking goes on.
+#[test]
+fn older_members_without_figures() {
+    let old = |name: &str, cores: u64| {
+        json!({
+            "version": "0.0.27",
+            "node": {"name": name, "draining": false},
+            "device": {"backend": "cuda", "name": "NVIDIA GB10", "unified": true, "cores": cores},
+            "memory": {"budget": 100 * GB, "free": 100 * GB, "total": 121 * GB},
+            "load": {"requests": 0},
+            "models": [],
+        })
+    };
+    let m = chat("ggml-org/GLM-5.3-Flash-GGUF:Q4_K", 181);
+    let mut me = mac();
+    me.hosts = false;
+    me.links = vec![
+        (
+            "1a".into(),
+            Link {
+                rtt_us: 800,
+                bps: Some(110_000_000),
+                reverse: false,
+            },
+        ),
+        (
+            "2b".into(),
+            Link {
+                rtt_us: 900,
+                bps: Some(100_000_000),
+                reverse: false,
+            },
+        ),
+    ];
+    let mut n = vec![me];
+    for (id, name) in [("1a", "spark-a"), ("2b", "spark-b")] {
+        let mut x = Node::of(id, &old(name, 20), true);
+        assert!(x.cpu_rates.is_none() && x.links.is_empty() && x.gpu == Some(GpuKind::Cuda) && x.unified);
+        assert_eq!((x.name.as_str(), x.gpu_mem), (name, Some(121 * GB)));
+        x.hosts = true;
+        x.files = Some(181 * GB);
+        n.push(x);
+    }
+    let (opts, l) = pick(&m, &n, 0, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["spark-a", "spark-b"], "{l}");
+    let o = chosen(&opts).unwrap();
+    let (_, link, measured) = o.link.unwrap();
+    // (The way through this member: both round trips, the slower rate.)
+    assert!(!measured && link.rtt_us == 1700 && link.bps == Some(100_000_000));
+    assert_eq!(o.basis, Basis::Estimated);
+    assert_eq!(opt_json(&m, o, &n, 0)["link"]["measured"], false);
+    // One of the two says its link to the other: that is used.
+    n[1].links.push((
+        "2b".into(),
+        Link {
+            rtt_us: 200,
+            bps: Some(1_500_000_000),
+            reverse: false,
+        },
+    ));
+    let (opts, _) = pick(&m, &n, 0, Purpose::Request);
+    assert!(chosen(&opts).unwrap().link.unwrap().2);
+    // What a newer member publishes is read.
+    let mut new = old("spark-a", 20);
+    new["speed"] = json!({"cpu_gbps": [90.0, 95.0, 110.0, 100.0, 115.0, 115.0, 115.0]});
+    new["links"] = json!([{"id": "2b", "rtt_us": 210, "bytes_per_sec": 1_400_000_000u64, "reverse": false}]);
+    let x = Node::of("1a", &new, true);
+    assert_eq!(x.cpu_rates.unwrap()[4], 115.0);
+    assert_eq!(x.link_to("2b").unwrap().rtt_us, 210);
+    // Members of two versions are not paired: both halves must compute the same.
+    n[2].version = "0.0.26".into();
+    let (opts, _) = pick(&m, &n, 0, Purpose::Request);
+    assert!(chosen(&opts).is_none() && line(&m, &opts, &n, &POLICY) == "no member can run it now");
+}
+
+/// A pair one member of which would first have to download the files is shown, as something
+/// to do by hand, and never chosen.
+#[test]
+fn what_needs_a_hand_is_not_chosen() {
+    let m = chat("ggml-org/GLM-5.3-Flash-GGUF:Q4_K", 181);
+    let mut n = cluster();
+    with_files(&mut n, &[0, 3], 181 * GB);
+    let (opts, l) = pick(&m, &n, 2, Purpose::Load);
+    assert_eq!(place_of(&opts, &n), ["pc"], "{l}");
+    let by_hand: Vec<&Opt> = opts.iter().filter(|o| o.manual).collect();
+    assert!(
+        by_hand
+            .iter()
+            .any(|o| o.at == 0 && o.with == Some(1) && o.why.starts_with("after a download on spark-b"))
+    );
+    let report = report(&m, &opts, &n, 2, &POLICY);
+    assert_eq!(report["class"], "llm");
+    assert_eq!(report["options"][0]["members"][0]["name"], "pc");
+    assert!(report["options"].as_array().unwrap().iter().any(|o| o["by_hand"] == true));
+    assert!(report["line"].as_str().unwrap().starts_with("pc (cpu)"));
+    // The figures of the chosen placement, as JSON.
+    let o = &report["options"][0];
+    assert!(o["tokens_per_sec"].as_f64().unwrap() > 0.0 && o["ready_secs"].as_f64().unwrap() > 0.0);
+    assert!(o["basis"] == "measured" && o["device"] == "cpu" && o["how"] == "load", "{o}");
+}

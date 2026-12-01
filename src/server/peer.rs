@@ -10,7 +10,7 @@
 //! forwarded request carries [`FORWARDED`] and is never forwarded again, so two servers may name
 //! each other.
 
-use super::cluster::{Cluster, link::Link};
+use super::cluster::{Cluster, link::Link, place};
 use super::{Api, ApiError, ApiRequest, ApiResponse, Kind, Output, activity, learn};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -228,8 +228,7 @@ pub(crate) struct Peer {
     forwarded: AtomicU64,
 }
 
-/// A machine a request may run on, as [`Peers::plan`] ranks it (and a member a load by hand may
-/// go to: [`rank_load`]).
+/// A machine a request may run on, as [`Peers::plan`] ranks it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cand {
     /// The machine is draining (see [`Standing::draining`]).
@@ -242,6 +241,10 @@ pub(crate) struct Cand {
     pub no_room: bool,
     /// To load, and its files are not on the machine's disk.
     pub no_files: bool,
+    /// To load: the machine's place in the placement's order
+    /// ([`super::cluster::place::rank`]: the time to be ready and the speed expected there for
+    /// this model); 0 for all when there is nothing to choose between.
+    pub pref: u16,
     pub version: [u64; 4],
     /// 0: a GPU backend, 1: the CPU.
     pub device: u8,
@@ -252,26 +255,24 @@ pub(crate) struct Cand {
     pub at: usize,
 }
 
+/// What the placement is told of a listed model: its source, kind and options.
+type About = (String, Option<String>, Vec<(String, String)>);
+
 /// A machine a model listed on request may go to ([`Peers::plan_auto`]): does not fit the
 /// budget, no room now, no files, version, device, free memory, far, machine.
 type AutoCand = (bool, bool, bool, [u64; 4], u8, u64, u8, usize);
 
-/// The resolver's order. `files_first`: a machine that has the files before one that has the
-/// room now (a load by hand never fetches what another member has; a request, which loads what
-/// a machine lists, takes the machine that need not unload anything first).
-fn order(cands: &mut [Cand], files_first: bool) {
+/// Orders the machines a request may run on (see [`Peers::plan`]): among those that would load
+/// the model, the placement's order ([`Cand::pref`]) decides before the rest.
+fn rank(cands: &mut Vec<Cand>) {
     cands.sort_by_key(|c| {
-        let (a, b) = if files_first {
-            (c.no_files, c.no_room)
-        } else {
-            (c.no_room, c.no_files)
-        };
         (
             c.draining,
             c.never,
             c.class,
-            a,
-            b,
+            c.pref,
+            c.no_room,
+            c.no_files,
             std::cmp::Reverse(c.version),
             c.device,
             c.requests,
@@ -279,18 +280,6 @@ fn order(cands: &mut [Cand], files_first: bool) {
             c.at,
         )
     });
-}
-
-/// Orders the members a load by hand may go to, best first, by the resolver's rules
-/// ([`Peers::plan`]) with the files before the room. None is left out: the caller shows them
-/// all, and says why.
-pub(crate) fn rank_load(cands: &mut [Cand]) {
-    order(cands, true);
-}
-
-/// Orders the machines a request may run on (see [`Peers::plan`]).
-fn rank(cands: &mut Vec<Cand>) {
-    order(cands, false);
     // Left out when another machine can take the request: one that is draining, one whose
     // memory the model does not fit in.
     for skip in [|c: &Cand| c.draining, |c: &Cand| c.never] {
@@ -1320,6 +1309,7 @@ impl Peers {
                 class,
                 no_room: class == 1 && api.memory_free().is_some_and(|f| need > f),
                 no_files: class == 1 && size.is_none(),
+                pref: 0,
                 version: version_fields(api.cluster.version()),
                 device: api.cluster.device_rank(),
                 requests: n,
@@ -1350,12 +1340,17 @@ impl Peers {
                 class,
                 no_room: class == 1 && s.free.is_some_and(|f| size > f),
                 no_files: class == 1 && m.entry.get("on_disk").and_then(Value::as_bool) == Some(false),
+                pref: 0,
                 version: s.version,
                 device: s.device,
                 requests: n,
                 far: s.far,
                 at: i + 1,
             });
+        }
+        // Several machines would load it: which one is the placement's to say.
+        if cands.iter().filter(|c| c.class == 1).count() > 1 {
+            self.prefer(api, &list, &model, local.as_ref(), &remote, &mut cands);
         }
         // A user key's request: never to a machine that would have to download the model.
         if user {
@@ -1401,14 +1396,16 @@ impl Peers {
     }
 
     /// A model no machine lists, which requests may list ([`super::ServerOptions::auto_models`]):
-    /// a machine the model fits in (its free memory, else its budget once idle models are
-    /// unloaded), one that has the files before one that would download them, the newest
-    /// oxinfer, a GPU before a CPU, then this machine, then the peer with the most free memory.
-    /// A model whose size no machine knows (nobody has its files) is tried here first.
+    /// a machine the model fits in, in the placement's order
+    /// ([`super::cluster::place::rank`]: the time until it is ready there, a download
+    /// included, and the speed expected of it), then as before: one with the room now, one
+    /// that has the files, the newest oxinfer, a GPU before a CPU, this machine, the peer with
+    /// the most free memory. A model whose size no machine knows (nobody has its files) is
+    /// tried here first.
     ///
-    /// A chat model whose files two or more machines have, none of which it fits whole, goes
-    /// to one of those first: it may run it split with another ([`super::cluster::auto`]), and
-    /// passes the request on when it cannot.
+    /// A chat model that fits no machine whole and whose files two machines of one version
+    /// have goes to the one the placement makes the front of a split
+    /// ([`super::cluster::auto`]), which passes the request on when it cannot.
     fn plan_auto(&self, api: &Api, req: &ApiRequest, path: &str, model: &str, user: bool) -> Option<Plan> {
         if !api.may_admit(req) || !super::registry::auto_name(model) {
             return None;
@@ -1470,14 +1467,11 @@ impl Peers {
         } else if cands.len() < 2 {
             return None;
         }
-        let split = need > 0
-            && matches!(activity::kind_of(path), Some("chat" | "completion"))
-            && !cands.iter().any(|c| !c.0 && !c.2)
-            && cands.iter().filter(|c| !c.2).count() >= 2;
+        let pref = self.prefer_auto(api, &list, path, model, need, here, &there, &mut cands);
         cands.sort_by_key(|c| {
             (
-                split && c.2,
                 c.0,
+                pref.iter().find(|(at, _)| *at == c.7).map_or(u16::MAX, |(_, pos)| *pos),
                 c.1,
                 c.2,
                 std::cmp::Reverse(c.3),
@@ -1495,6 +1489,153 @@ impl Peers {
             user,
             first: Default::default(),
         })
+    }
+
+    /// Sets [`Cand::pref`] of the machines that would load `model`: their place in the
+    /// placement's order for a request ([`place::rank`]), from what each last said of itself.
+    /// A machine the placement makes the front of a split is not left out for its own memory.
+    fn prefer(
+        &self,
+        api: &Api,
+        list: &[Arc<Peer>],
+        model: &str,
+        local: Option<&super::registry::EntryStatus>,
+        remote: &[Option<PeerModel>],
+        cands: &mut [Cand],
+    ) {
+        let mine = node_json(api);
+        let entry_of = |raw: &Value| -> Option<Value> {
+            raw.get("models")?
+                .as_array()?
+                .iter()
+                .find(|m| m.get("id").and_then(Value::as_str) == Some(model))
+                .cloned()
+        };
+        let mut me = place::Node::of(&api.cluster.node_id(), &mine, true).with_entry(entry_of(&mine).as_ref(), &mine, model);
+        // (What the placement is told of the model: from the first machine that lists it.)
+        let mut about: Option<About> = None;
+        if let Some(m) = local {
+            me.hosts = true;
+            me.files = api.models.size_on_disk(&m.spec);
+            me.need = Some(api.models.need_of(&m.spec)).filter(|n| *n > 0);
+            about = Some((
+                m.spec.source.clone(),
+                m.kind.map(|k| k.as_str().to_string()),
+                m.spec.options.clone(),
+            ));
+        }
+        let (mut at, mut nodes) = (vec![0usize], vec![me]);
+        for (i, m) in remote.iter().enumerate() {
+            let (Some(m), Some(raw)) = (m, list[i].raw()) else { continue };
+            if !list[i].is_up() || list[i].is_gone() {
+                continue;
+            }
+            let id = raw.pointer("/node/id").and_then(Value::as_str).unwrap_or(&list[i].addr).to_string();
+            let mut n = place::Node::of(&id, &raw, true).with_entry(Some(&m.entry), &raw, model);
+            n.hosts = true;
+            // (A peer that does not say whether the files are there: taken to have them.)
+            n.files = (m.entry.get("on_disk").and_then(Value::as_bool) != Some(false))
+                .then(|| m.entry.get("size").and_then(Value::as_u64).unwrap_or(0));
+            n.need = m.entry.get("need").and_then(Value::as_u64);
+            if about.is_none() {
+                let text = |k: &str| m.entry.get(k).and_then(Value::as_str).map(str::to_string);
+                let options = m
+                    .entry
+                    .get("options")
+                    .and_then(Value::as_object)
+                    .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+                    .unwrap_or_default();
+                about = Some((text("source").unwrap_or_else(|| model.to_string()), text("kind"), options));
+            }
+            at.push(i + 1);
+            nodes.push(n);
+        }
+        let Some((source, kind, options)) = about else { return };
+        let files = nodes.iter().filter_map(|n| n.files).max().unwrap_or(0);
+        let need = nodes.iter().filter_map(|n| n.need).max().unwrap_or(0);
+        let fetched = super::registry::auto_name(super::web::base_of(&source));
+        let about = place::Model::new(&source, kind.as_deref(), &options, files, need, fetched);
+        let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
+        if std::env::var_os("OXINFER_PEER_DEBUG").is_some() {
+            eprintln!("[peers: {model}: {}]", place::line(&about, &opts, &nodes, &place::POLICY));
+        }
+        for c in cands.iter_mut().filter(|c| c.class == 1) {
+            let Some(n) = at.iter().position(|a| *a == c.at) else { continue };
+            if let Some((pos, o)) = opts.iter().enumerate().find(|(_, o)| o.at == n && !o.manual) {
+                c.pref = pos.min(u16::MAX as usize) as u16;
+                if o.with.is_some() && o.feasible {
+                    c.never = false;
+                }
+            }
+        }
+    }
+
+    /// [`Peers::prefer`] for a model no machine lists: the place of each machine of `cands` in
+    /// the placement's order, by its index (0: this machine). A machine the placement makes
+    /// the front of a split is not left out for its own memory.
+    #[allow(clippy::too_many_arguments)]
+    fn prefer_auto(
+        &self,
+        api: &Api,
+        list: &[Arc<Peer>],
+        path: &str,
+        model: &str,
+        need: u64,
+        here: u64,
+        there: &[Option<u64>],
+        cands: &mut [AutoCand],
+    ) -> Vec<(usize, u16)> {
+        // A model whose size nobody knows: nothing to estimate, tried here first as before.
+        if need == 0 {
+            return Vec::new();
+        }
+        let mine = node_json(api);
+        let mut me = place::Node::of(&api.cluster.node_id(), &mine, true).with_entry(None, &mine, model);
+        me.hosts = true;
+        me.files = Some(here).filter(|h| *h > 0);
+        let mut kind = mine
+            .get("disk")
+            .and_then(Value::as_array)
+            .and_then(|d| d.iter().find(|e| e.get("model").and_then(Value::as_str) == Some(model)))
+            .and_then(|e| e.get("kind").and_then(Value::as_str).map(str::to_string));
+        let (mut at, mut nodes) = (vec![0usize], vec![me]);
+        for c in cands.iter().filter(|c| c.7 != 0) {
+            let i = c.7 - 1;
+            let Some(raw) = list[i].raw() else { continue };
+            let id = raw.pointer("/node/id").and_then(Value::as_str).unwrap_or(&list[i].addr).to_string();
+            let mut n = place::Node::of(&id, &raw, true).with_entry(None, &raw, model);
+            n.hosts = true;
+            n.files = there[i];
+            if kind.is_none() {
+                kind = raw
+                    .get("disk")
+                    .and_then(Value::as_array)
+                    .and_then(|d| d.iter().find(|e| e.get("model").and_then(Value::as_str) == Some(model)))
+                    .and_then(|e| e.get("kind").and_then(Value::as_str).map(str::to_string));
+            }
+            at.push(c.7);
+            nodes.push(n);
+        }
+        let kind = kind.or_else(|| match activity::kind_of(path) {
+            Some("chat" | "completion") => Some("chat".to_string()),
+            k => k.map(str::to_string),
+        });
+        let about = place::Model::new(model, kind.as_deref(), &[], need, need, true);
+        let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
+        if std::env::var_os("OXINFER_PEER_DEBUG").is_some() {
+            eprintln!("[peers: {model}: {}]", place::line(&about, &opts, &nodes, &place::POLICY));
+        }
+        let mut out = Vec::new();
+        for c in cands.iter_mut() {
+            let Some(n) = at.iter().position(|a| *a == c.7) else { continue };
+            if let Some((pos, o)) = opts.iter().enumerate().find(|(_, o)| o.at == n && !o.manual) {
+                out.push((c.7, pos.min(u16::MAX as usize - 1) as u16));
+                if o.with.is_some() && o.feasible {
+                    c.0 = false;
+                }
+            }
+        }
+        out
     }
 
     /// Counts the plan's request on machine `at` and remembers that its conversation runs there,
@@ -1808,6 +1949,7 @@ mod tests {
             class,
             no_room: false,
             no_files: false,
+            pref: 0,
             version: version_fields(version),
             device: 0,
             requests: 0,
@@ -1849,19 +1991,25 @@ mod tests {
         busy.requests = 2;
         far.far = 3;
         assert_eq!(order(vec![cpu, busy, far, c(3, 0, "1")]), [3, 2, 1, 0]);
-        // A load by hand: the same order, but the member that has the files before the one
-        // that has the room now, and nobody left out.
-        let by_hand = |mut v: Vec<Cand>| {
-            rank_load(&mut v);
-            v.iter().map(|c| c.at).collect::<Vec<_>>()
-        };
+        // With nothing from the placement: the member with the room now before the one with
+        // the files.
         let (mut crowded, mut empty) = (c(0, 1, "1"), c(1, 1, "1"));
         crowded.no_room = true;
         empty.no_files = true;
         assert_eq!(order(vec![crowded, empty]), [1, 0]);
-        assert_eq!(by_hand(vec![crowded, empty]), [0, 1]);
-        assert_eq!(by_hand(vec![small, leaving, c(1, 1, "0.0.7")]), [1, 0, 0]);
-        assert_eq!(by_hand(vec![cpu, busy, far, c(3, 0, "1")]), [3, 2, 1, 0]);
+        // The placement's order of the machines that would load it decides before those, the
+        // version and the device; not before a machine where it is loaded, nor for one that
+        // is draining or that the model does not fit.
+        crowded.pref = 0;
+        empty.pref = 1;
+        assert_eq!(order(vec![crowded, empty]), [0, 1]);
+        let (mut older, mut newer) = (c(0, 1, "0.0.7"), c(1, 1, "0.0.9"));
+        (older.pref, newer.pref) = (0, 1);
+        assert_eq!(order(vec![older, newer]), [0, 1]);
+        assert_eq!(order(vec![older, newer, c(2, 0, "0.0.1")]), [2, 0, 1]);
+        newer.pref = 0;
+        older.draining = true;
+        assert_eq!(order(vec![older, newer]), [1]);
     }
 
     #[test]
