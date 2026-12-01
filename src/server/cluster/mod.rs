@@ -222,8 +222,13 @@ struct Addr {
     error: Option<String>,
     /// The round trip of a small request, in microseconds (the least of three).
     rtt_us: Option<u64>,
-    /// What a bounded burst got through the link, in bytes per second.
+    /// What a bounded burst got through the link, in bytes per second: the best of the bursts
+    /// of the last hour ([`Addr::burst`]). A burst is a third of a second through the
+    /// encrypted link, and what it gets depends on what the two machines are doing then.
     bps: Option<u64>,
+    /// The last burst's rate, and the bursts kept (when, bytes per second).
+    bps_last: Option<u64>,
+    bursts: Vec<(Instant, u64)>,
     /// The smaller of the two ends' interface MTUs, where both report one.
     mtu: Option<u32>,
     /// The slower of the two ends' link speeds, in Mb/s, where reported.
@@ -247,7 +252,25 @@ struct Addr {
     observed: bool,
 }
 
+/// How long a burst's rate counts for an address ([`Addr::burst`]).
+const BURSTS_FOR: Duration = Duration::from_secs(3600);
+
 impl Addr {
+    /// Takes in a burst's rate: the address's rate is the best of those of the last hour. One
+    /// burst made while a machine was busy (it is a third of a second of one thread's
+    /// encryption, on machines that may be decoding on every core) does not make a fast link
+    /// a slow one for the ten minutes until the next.
+    fn burst(&mut self, rate: Option<u64>) {
+        self.bursts.retain(|(t, _)| t.elapsed() < BURSTS_FOR);
+        if let Some(r) = rate {
+            self.bursts.push((Instant::now(), r));
+            self.bps_last = Some(r);
+        }
+        if let Some(best) = self.bursts.iter().map(|b| b.1).max() {
+            self.bps = Some(best);
+        }
+    }
+
     /// What using the address costs, in microseconds: the round trip, plus the time a megabyte
     /// takes at the measured rate (else at the link's speed).
     fn cost(&self) -> Option<u64> {
@@ -281,6 +304,11 @@ impl Addr {
             "preferred": preferred,
             "rtt_us": self.rtt_us,
             "bytes_per_sec": self.bps,
+            // The last burst's rate, how many bursts the figure above is the best of, and
+            // how old that best one is.
+            "bytes_per_sec_last": self.bps_last,
+            "bursts": self.bursts.len(),
+            "burst_secs": self.bursts.iter().max_by_key(|b| b.1).map(|b| b.0.elapsed().as_secs()),
             "mtu": self.mtu,
             "link_mbps": self.link_mbps,
             "iface": self.iface,
@@ -2272,6 +2300,7 @@ impl Cluster {
         }
         .unwrap_or_default();
         (m.bps, m.benched, m.remembered) = (prev.bps, prev.benched, prev.remembered);
+        (m.bps_last, m.bursts) = (prev.bps_last, prev.bursts.clone());
         m.answered = if found.is_some() { Some(Instant::now()) } else { prev.answered };
         // (A handshake completed there: an address of the member's like the others.)
         m.observed = prev.observed && found.is_none();
@@ -2280,7 +2309,7 @@ impl Cluster {
         {
             m.benched = Some(Instant::now());
             if let Ok((link, _)) = self.dial_addr(&ident, &addr, Some(peer_id), "bench", &Value::Null, CONNECT) {
-                m.bps = bench_send(link, rtt).ok().flatten().or(prev.bps);
+                m.burst(bench_send(link, rtt).ok().flatten());
             }
         }
         m.tried = Some(Instant::now());
@@ -2322,13 +2351,14 @@ impl Cluster {
         }
         let prev = lock(&self.st).members.get(&id).map(|x| x.rev.path.clone()).unwrap_or_default();
         (m.bps, m.benched) = (prev.bps, prev.benched);
+        (m.bps_last, m.bursts) = (prev.bps_last, prev.bursts.clone());
         m.answered = if m.ok == Some(true) { Some(Instant::now()) } else { prev.answered };
         if let (Some(true), Some(rtt)) = (m.ok, m.rtt_us)
             && prev.benched.is_none_or(|t| t.elapsed() >= self.timing.bench)
         {
             m.benched = Some(Instant::now());
             if let Ok((link, _)) = self.dial_reverse(&id, "bench", &Value::Null) {
-                m.bps = bench_send(link, rtt).ok().flatten().or(prev.bps);
+                m.burst(bench_send(link, rtt).ok().flatten());
             }
         }
         m.tried = Some(Instant::now());
