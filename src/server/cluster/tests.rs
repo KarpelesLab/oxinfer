@@ -2391,6 +2391,49 @@ fn three(tidy: &mut Tidy) -> (Node, Node, Node) {
     (a, b, s)
 }
 
+/// A member's cluster port is taken when it starts again, so it listens on another: it finds
+/// the others by itself, they use its new port within a few polls, and they drop what they
+/// held of it on the old one, which does not come back through another member.
+#[test]
+fn a_member_whose_cluster_port_changed() {
+    let mut tidy = Tidy(Vec::new());
+    let (a, b, mut s) = three(&mut tidy);
+    let (s_id, s_dir, first) = (s.id(), s.dir.clone(), cluster_port(&s));
+    s.stop();
+    wait_for("s is seen down", || {
+        [&a, &b].iter().all(|n| n.sees(&s_id).is_some_and(|m| m["state"] == "down"))
+    });
+    let taken = squat(first);
+    let t0 = Instant::now();
+    let s = node_in(s_dir.clone(), "", |_| {});
+    let second = cluster_port(&s);
+    assert_eq!(s.id(), s_id);
+    assert_ne!(second, first);
+    wait_for("s is back on its new port", || up(&a, &s) && up(&b, &s) && up(&s, &a) && up(&s, &b));
+    let took = t0.elapsed();
+    eprintln!("[test: the members used the new port {took:?} after the start began]");
+    // (Windows: a refused connection to the old port takes about 2 s to say so.)
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    drop(taken);
+    wait_for("the new port is the one in use", || {
+        at_port(&a, &s_id, second, true) && at_port(&b, &s_id, second, true)
+    });
+    wait_for("the old port is dropped", || {
+        !at_port(&a, &s_id, first, false) && !at_port(&b, &s_id, first, false)
+    });
+    // And stays so: what one member still held of it does not come back through another.
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(!at_port(&a, &s_id, first, false) && !at_port(&b, &s_id, first, false));
+    assert_eq!(super::load(&s_dir).unwrap().unwrap().port, second);
+    wait_for("the others wrote its new address only", || {
+        [&a, &b].iter().all(|n| {
+            saved_members(&n.dir)
+                .iter()
+                .any(|m| m.0 == s_id && !m.1.is_empty() && m.1.iter().all(|x| x.ends_with(&format!(":{second}"))))
+        })
+    });
+}
+
 /// A start that ends before it met anyone does not lose the members of the state file: a
 /// member whose cluster port and HTTP port are both held (by the server it replaces) takes
 /// another cluster port, writes it, and ends at the HTTP port; its next start listens on a
@@ -2473,4 +2516,66 @@ fn a_start_that_ends_early_keeps_the_members() {
     assert_eq!((status, json_of(&out)["forgotten"].as_bool()), (200, Some(true)), "{out}");
     assert!(!looked_for(&s, &a_id), "{}", s.cluster()["cluster"]["seeds"]);
     assert!(saved().members.iter().all(|m| m.0 != a_id));
+}
+
+/// A member that has as many addresses as are kept: one it lists, is reached at or connects
+/// from takes the place of one that does not answer; one another member passes on does not,
+/// and the address in use is never the one that goes.
+#[test]
+fn a_full_address_list_makes_room() {
+    use super::How;
+    let mut tidy = Tidy(Vec::new());
+    let mut dir = |tag: &str| {
+        let d = state_dir(tag);
+        tidy.0.push(d.clone());
+        d
+    };
+    let (a, b) = (node_in(dir("a"), "", |_| {}), node_in(dir("b"), "", |_| {}));
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    let c = &a.api.cluster;
+    let (id, epoch) = (b.id(), super::lock(&c.st).epoch);
+    let real = format!("127.0.0.1:{}", cluster_port(&b));
+    // Fifteen more addresses of b where nothing answers (as its addresses on ports it left).
+    let dead = |n: usize| format!("192.0.2.{n}:9");
+    {
+        let mut st = super::lock(&c.st);
+        let m = st.members.get_mut(&id).unwrap();
+        for n in 1..super::MAX_ADDRS {
+            m.addrs.insert(
+                dead(n),
+                super::Addr {
+                    ok: Some(false),
+                    fails: n as u32,
+                    // (Not tried while this test looks: an address being tried is not the
+                    // one that goes.)
+                    tried: Some(Instant::now() + Duration::from_secs(3600)),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(m.addrs.len(), super::MAX_ADDRS);
+    }
+    let addrs = || -> Vec<String> { super::lock(&c.st).members[&id].addrs.keys().cloned().collect() };
+    // What another member says: no room is made for it.
+    c.learn(&id, &["192.0.2.100:9".to_string()], epoch, How::Told);
+    assert!(!addrs().contains(&"192.0.2.100:9".to_string()) && addrs().len() == super::MAX_ADDRS);
+    // What the member lists, where it was reached, where it connected from: each takes the
+    // place of the address that failed most.
+    for (n, how) in [(101, How::Listed), (102, How::Reached), (103, How::Seen)] {
+        let new = format!("192.0.2.{n}:9");
+        c.learn(&id, std::slice::from_ref(&new), epoch, how);
+        let now = addrs();
+        assert!(
+            now.contains(&new) && now.contains(&real) && now.len() == super::MAX_ADDRS,
+            "{now:?}"
+        );
+    }
+    let now = addrs();
+    assert!(
+        (13..=15).all(|n| !now.contains(&dead(n))) && (1..=12).all(|n| now.contains(&dead(n))),
+        "{now:?}"
+    );
+    // (What it lists itself is not what goes, however often it failed.)
+    assert!(now.contains(&"192.0.2.101:9".to_string()));
 }
