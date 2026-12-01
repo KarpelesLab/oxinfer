@@ -3978,6 +3978,225 @@ of the [list above](#x86-64-cpu-kernels-november-2026). The int8 GEMM reaches 11
 32 threads of this shared machine, against 32 x 0.70-0.83 for its kernel alone on one core
 with the data in L1.
 
+#### x86-64 CPU serving: concurrent requests, one-token kernels, the first token (December 2026)
+
+The same machine (Threadripper 9970X, 32 cores / 64 threads, AVX-512 with VNNI), CPU only
+(`device=cpu`: the GPU was another job's), 32 threads unless said, still shared: other sessions'
+builds and tests ran beside every run below (load average 6-38), and each timed run held the
+machine's benchmark lock, so no two timed runs overlapped. "Before" is master `1ae6120`, built
+like this work with `--profile ci`. llama.cpp is master `e5cd6e3` (2026-12-01) built without
+CUDA (`-DGGML_NATIVE=ON`): `llama-server -np 8 -c 65536 -t 32 -tb 32 --jinja` and `llama-bench
+-t N` (`-r 3`; `-r 5` for the short prompts). The servers were measured with
+`tools/bench/serve_conc.py` (N streamed chat requests at once, temperature 0, 128 tokens each,
+96 on Qwen3-4B; aggregate = generated tokens / wall time from sending the requests, the
+prompts' time included) and `tools/bench/serve_ttft.py`, against `oxinfer serve --model
+m=FILE.gguf,device=cpu --parallel 8 --preload`; one request at a time through the library with
+`examples/parity_bench.rs` (`device=cpu lookup=0 draft=none`, as in the sections above). Unless
+a line says otherwise, the three columns of a table were measured one after the other in one
+hold of the lock.
+
+**Concurrent requests** (decode-bound: 62 to 82 prompt tokens each; aggregate tok/s, two runs):
+
+| model | N | before | after | llama-server |
+|---|---|---|---|---|
+| Llama-3.2-1B Q4_K_M | 1 | 76.8 / 77.3 | 78.0 / 78.6 | 80.1 / 81.4 |
+| | 2 | 73.3 / 72.9 | 129.7 / 129.9 | 141.5 / 143.2 |
+| | 4 | 76.9 / 77.9 | 233.2 / 235.3 | 250.8 / 249.1 |
+| | 8 | 77.8 / 77.5 | 398.1 / 405.9 | 386.5 / 396.7 |
+| Llama-3.2-1B Q8_0 | 1 | 52.8 / 52.3 | 53.4 / 52.5 | 46.8 / 49.8 |
+| | 2 | 50.3 / 49.5 | 89.2 / 92.5 | 88.4 / 89.5 |
+| | 4 | 48.3 / 49.6 | 169.7 / 172.9 | 147.8 / 153.1 |
+| | 8 | 49.4 / 48.8 | 299.2 / 296.6 | 257.5 / 264.2 |
+| Qwen3-4B Q4_K_M (unsloth) | 1 | 25.0 / 25.5 | 25.0 / 24.9 | 26.2 / 25.8 |
+| | 2 | 24.6 / 24.9 | 42.4 / 43.0 | 45.8 / 46.2 |
+| | 4 | 24.6 / 24.6 | 77.4 / 79.6 | 83.4 / 84.4 |
+| | 8 | 25.4 / 24.0 | 125.5 / 128.1 | 130.7 / 132.5 |
+
+Before, N requests on the CPU shared one request's rate: with no device,
+`QwenModel::forward_batch` took the branch of the GPU plans, found none and ran the rows one
+after the other (the CPU's batched step, `forward_hidden_batch`, was reached with a device
+only). What changed, with Llama-3.2-1B Q4_K_M at N = 2 / 4 / 8 after each step, in the windows
+where each was measured:
+
+- **The batched step runs on the CPU** whenever no backend is active, 8 to 15 rows in one pass
+  over the weights (the int8 decode kernels raised to that many columns for the step: 8 rows
+  were 7 and then 1, two passes), the head in passes of the same width, and the rows' attention
+  in one parallel region (`model::attention_rows`): 125.3-125.6 / 198.0-206.8 / 256.7-258.2.
+- **The tokens of a pass side by side** (`kernels_ggml_x86.rs`, `rows_lanes`; AVX-512 VNNI). The
+  AVX2 decode kernel unpacked a block once and then ran the one-token arithmetic token after
+  token: `maddubs` / `madd` and a horizontal sum for each. Now up to 8 tokens sit in the lanes
+  of one register, stored interleaved (`quant::LaneAct`): per 16 weights four `vpdpbusd` multiply
+  four weights, broadcast, with those inputs of every token (stored unsigned; the sum starts at
+  -128 times the weights' sum), then the scale, the offsets and the sums are the one-token
+  kernel's operations in its order, a token per lane, four rows at a time: 121.4-123.5 /
+  204.3-211.0 / 337.6-340.7.
+- **A step's temporaries are kept** from layer to layer (`kernels::scratch_local`) instead of
+  allocated and zero-filled on the calling thread, which took every cache line of them back
+  from the pool's threads that had written them: the gated projection's two outputs and its
+  quantized activations cost 96 + 49 us a layer of an 8-row step (2.3 of 20.7 ms; timers around
+  them, outside the lock), the latter because a set of activations was reused by first fit and
+  so cut down to a smaller input for good. Attention's queries, keys, values and outputs
+  likewise, and the rows' logits (4 MB at 8 rows) are split across the pool. With the faster
+  unpacking below, the table's "after".
+
+A batched step (`OXINFER_ROWS_CPU=1 examples/rows_bench`, sessions of 137 tokens, ms a step):
+
+| Llama-3.2-1B | 1 row | 2 | 4 | 8 |
+|---|---|---|---|---|
+| Q4_K_M, in turns (before) | 12.6 | 25.8 | 60.9 | 119 |
+| batched, the kernels of before | | 16.4 | 21.7 | 42.5 (two passes) |
+| the tokens side by side, 8 rows in one pass | 13.0 | 15.4 | 17.0 | 20.1 |
+| the temporaries kept, Q4_K's scales decoded at once | 12.3 | 14.1 | 15.4 | 17.0 |
+| Q8_0, now | 18.4 | 20.3 | 21.0 | 24.0 |
+
+(Each line in its own hold of the lock.) One row is bound by memory (0.80 GB of weights a token
+at 59-69 GB/s). Through the server a step of 8 rows ran in 20.7 ms when `rows_bench` gave 20.1,
+the model idle 0.21 ms between two (`OXINFER_BATCH_TRACE=1`, which now prints both, and per
+request the time per token spent sampling, 52-70 us, and in its callback, 58-65 us). At N=8
+each stream now gets 54.2-54.7 tok/s on Q4_K_M, llama-server's 54.1-54.2; the last request's
+first token comes after 0.29-0.32 s here (eight prompts read one after the other, 48 ms each
+before the faster unpacking) and 0.24-0.30 s there (one batch).
+
+**Replies are the same.** Every row of a batched step has the bits of its session's one-token
+step, and the new kernels those of the ones they replace: `ggml::tests::
+decode_tokens_have_one_token_bits` (every quantized type, 2 to 15 tokens against one-token
+passes, and those against the portable kernel; also run with `OXINFER_SIMD=avx2` and `scalar`),
+`qwen::batch::tests::forward_batch_logits_match_one_token_steps` (5, 8, 9 and 17 sequences on
+bf16, Q8 and Q4; before it compared one-token steps with themselves, the batched branch never
+being taken without a device), `model::tests::attention_rows_match_one_token_attention`.
+Through the server, the 90 replies of the table (30 per model: N = 1, 2, 4 and 8, twice) are
+the same text from the build of before and from this one.
+
+**Prompts beside the decoding** (Llama-3.2-1B Q4_K_M, 8 requests with documents of about 600 to
+8500 tokens, 27,615 prompt tokens in all, `--prompt-set mixed`): 23.8 / 23.9 tok/s in aggregate
+before (the first token after 4.6 s at the median, 26.8 s at most) and 36.1 / 34.9 after (4.2 s,
+22.3-23.0 s; 36.7 in a later hold). llama-server, with `-c 131072` (16,384 tokens a slot; at
+8192 a slot the request with the longest prompt, 8514 tokens, got no reply), in that later
+hold: 44.6 / 45.1 (4.8-5.1 s, 15.0-15.1 s). The requests' prompts are read one request after
+the other here, the shortest first, in 256-token chunks between the others' steps.
+
+**One request, one token at a time** (`examples/kernel_bench`, one thread, 2048 x 2048, ns per
+256 weights and token; `OXINFER_T1X4=0` against the default, twice):
+
+| | Q4_K | Q5_K | Q6_K | Q8_0 | Q4_0 | Q4_1 | Q3_K | IQ4_XS | Q2_K | IQ3_XXS |
+|---|---|---|---|---|---|---|---|---|---|---|
+| one token, a row at a time | 26.6 | 27.0-28.7 | 14.0-14.9 | 61.3-64.9 | 62-66 | 69 | 14.8 | 17.6 | 19.7 | 36 |
+| one token, four rows | 12.1 | 13.0 | 7.9-8.1 | 9.3-9.6 | 9.3 | 13 | 9.2 | 9.0 | 8.9 | 28 |
+| two tokens, pair kernel | 18.8 | 20.6 | 9.1-9.7 | 35-37 | 36-38 | 41 | 9.6 | 10.4 | 12.8 | 20.7 |
+| two tokens, side by side | 12.5 | 12.6 | 9.1-9.7 | 9.0 | 10 | 12 | 10.0 | 9.6 | 10.1 | 20.5 |
+| eight tokens, side by side | 3.2-3.4 | 3.3-3.5 | 2.6-2.8 | 2.6-2.75 | 2.8 | 3.2 | 2.9 | 2.7 | 2.9 | 5.3 |
+
+(Eight tokens with the kernels of before: Q4_K 12.3, Q6_K 7.9, Q8_0 17.6. Q4_K with its eight
+scales and mins decoded at once, which came after this table: one token 12.2 -> 9.4, eight 3.2
+-> 2.9-3.1, the two builds alternated twice outside the lock.)
+
+- **One token, four rows at a time** (`rows_t1`; AVX2). A row alone is bound by its additions:
+  a block's products per 16 weights are added one after the other, then its offsets, then the
+  block to the row's sum, 32 dependent additions per K-quant super-block (18 to 24 ns at 3 to
+  4 cycles each and this CPU's 5.4 GHz; Q4_K measured 26.6). Four rows' chains are independent.
+  A chunk of each row is unpacked first and multiplied after: a block of 32 went through the
+  unpacker's choice of a format and a store the multiply could not forward from, about 41
+  cycles per block of Q8_0.
+- **A loop per format** for the unpacking (`unpack_blocks`, `unpack_cols_i8`): the choice of a
+  format taken per block cost more than a block of 32 does (Q8_0: 15 against 6 ns per 256
+  weights), and the int8 prefill GEMM copied every unpacked block. Q4_K and Q5_K decode their
+  eight 6-bit scales and mins at once.
+- **Two tokens side by side** where that beats the pair kernel: the blocks-of-32 formats, Q4_K,
+  Q5_K and Q2_K (`lanes_pair`); the others keep the pair kernel.
+
+Decoding after a 16-token prompt, tok/s (`parity_bench tg=128`, 64 on Qwen3-4B; median of 3):
+
+| | threads | before | after | llama-bench |
+|---|---|---|---|---|
+| Llama-3.2-1B Q4_K_M | 32 | 79.8 | 76.8 | 89.0 |
+| | 16 | 74.4 | 72.8 | 78.9 |
+| | 8 | 55.2 | 70.3 | 79.5 |
+| Llama-3.2-1B Q8_0 | 32 | 51.3 | 55.3 | 55.1 |
+| | 16 | 38.4 | 49.2 | 52.3 |
+| | 8 | 24.0 | 48.0 | 52.6 |
+| Qwen3-4B Q4_K_M | 32 | 27.2 | 27.2 | 28.2 |
+| | 8 | 17.7 | 21.2 | 25.1 |
+
+llama-bench's figure moves with the machine's load: Llama-3.2-1B Q4_K_M gave 75.5 and 81.2 on
+32 threads and 71.0 and 68.5 on 8 in two earlier holds of the lock, Q8_0 44.1 and 52.0 on 8.
+On 32 threads both engines are bound by memory: through the two servers a request alone gets
+11.8-12.4 ms a token here and 12.0-12.2 from llama-server (the N=1 rows above), and the same
+`parity_bench` gave 84.2-84.3 tok/s on Q4_K_M in a later hold. A decode step takes all but two
+of the pool's threads from 12 on (`pool::decode_threads`); taking all of them changed nothing
+here (`OXINFER_DECODE_THREADS`, three alternated pairs: 84.2 / 76.9 / 84.3 against 83.6 / 83.7 /
+84.2 tok/s on 32 threads, 75.6 / 79.9 / 75.3 against 76.9 / 74.3 / 75.7 on 16).
+
+**One token after 3500** (Llama-3.2-1B Q4_K_M, 32 threads). One-token attention over more than
+1024 keys allocated its score rows and value-row addresses at every call, megabytes that the
+allocator mapped and unmapped each time: 176 of a layer's 514 us. The calling thread keeps them
+now (`attn::Kept`): attention 8.2 -> 5.4 ms a token (`OXINFER_ROWS_CTX=3500 examples/rows_bench`),
+the step 21.1 -> 17.8 ms; `parity_bench depth=3500` 49.3 -> 56.6 tok/s, llama-bench `-d 3500`
+73.8 (64.2 and 70.2 in the earlier holds).
+
+**The first token** (Llama-3.2-1B Q4_K_M loaded, one streamed request at a time from a new
+connection; ms from sending the request, median and range of 7):
+
+| | before | after | llama-server |
+|---|---|---|---|
+| response headers (the same request again) | 14.2 (2.3-20.5) | 0.6 (0.4-0.7) | 1.5 (1.1-2.4) |
+| the same request again (1 token to read) | 33.2 (23.3-39.8) | 13.2 (12.9-16.4) | 13.8 (13.0-14.0) |
+| a new 17-token question | 49.9 (33.3-59.9) | 32.9 (24.1-37.1) | 44.2 (39.5-45.8) |
+| the next turn (17 new tokens) | 40.0 (29.8-46.5) | 25.4 (24.5-26.8) | 21.3 (20.7-21.8) |
+| a new 3500-token prompt | 2033 (1970-2110) | 1977 (1946-2030) | 1729 (1702-1781) |
+| then, per token | 19.0 (15.1-19.7) | 16.5 (16.3-17.0) | 14.9 (14.3-15.3) |
+
+- **A connection is accepted when it comes.** The listeners polled their non-blocking sockets
+  every 25 ms to see a stop, so a connection waited 12 ms on average for a worker; they wait in
+  `poll(2)` now (the same 25 ms bound).
+- **A token is sent when it is made.** A streamed reply's pieces went out after the look at the
+  socket that follows each wake-up of the connection's loop, which waits up to 1 ms for input;
+  the queued bytes go out first now.
+- **The argmax** of the logits ran the scalar loop outside aarch64, 72 us over Qwen's 151,936
+  tokens per token and request; two vectorized passes take 2.5-6.4 us.
+
+With the prompt in the session's cache the first token now costs one decode step (11.9 ms)
+plus 1.3 ms. What is not cached is read by the int8 GEMM, whose rows now unpack in a loop per format
+(`parity_bench pp=17,52,128,512`, median of 5, tok/s): 619 -> 662, 1401 -> 1582, 2325 -> 2477,
+2932 -> 2915, against llama-bench 927, 1708, 2163, 2522: behind under about a hundred tokens
+(25.7 against 18.3 ms for 17), ahead from there.
+
+Loading (the CLI, the file in the page cache): Llama-3.2-1B Q4_K_M 0.33 s read into memory and
+0.17 s mapped (`--mmap`), Qwen3-4B Q4_K_M 0.59 and 0.11 s; llama-bench reports 0.66 s for the
+latter. Not changed.
+
+Where oxinfer is still behind on this machine, and why:
+
+- **Concurrent requests on Q4_K files** (0.91-0.96x at 2 to 8, but Llama-3.2-1B at 8, 1.02x;
+  ahead at every N on Q8_0): a 2-row step of Llama-3.2-1B takes 14.1 ms against 13.6 between
+  llama-server's tokens, and the server adds 0.7 ms to it (the requests woken, their sampling,
+  the rows gathered).
+- **Q4_K on few threads** (0.88x at 8 on Llama-3.2-1B, 0.84x on Qwen3-4B): llama.cpp rounds the
+  activations per 256 and multiplies a super-block in integers, one conversion and one
+  multiply-add per 256 weights; these kernels keep the activations per 32 and a float product
+  per 16 weights (see
+  [CPU decode round 9](#cpu-decode-round-9-activations-per-super-block-for-q4_k-november-2026)
+  for that form on aarch64, which changes the rounding).
+- **Long contexts** (0.77x at 3500 tokens): the KV cache is f32 here and f16 in llama.cpp, so
+  a token reads twice the bytes (230 MB over 16 layers at 3500 tokens); 8 rows of 3500 tokens
+  spend 36.6 of a 56 ms step in attention.
+- **Prompts**: under about a hundred tokens (above), and 0.87x on the 3500-token prompt of the
+  table (the long-prompt gap of the section above); 0.77-0.82x in aggregate on the 8 mixed
+  prompts, where they are also read one request at a time.
+
+Measured and not kept, or not done:
+
+- Prefetching the key and value rows 16 positions ahead in one-token attention (a head's rows
+  lie a position apart, kilobytes, a stride the CPU's prefetchers do not follow across pages):
+  attention at 3500 tokens 5.8 / 6.5 / 6.4 ms a token without against 5.2 / 5.2 / 6.4 with,
+  three alternated pairs outside the lock on a loaded machine: not conclusive, not kept.
+- Interleaving a pass's activations input by input rather than token by token (one sequential
+  write): 2.3-8.7 us against 1.4-5.5 for 8 tokens of 2048 and 8192 inputs. Not kept.
+- A 1024-weight chunk unpacked ahead of the multiply instead of 2048: the same within the noise.
+- The requests' waits between two batched steps (the model idle 0.21 ms of 20.9) were left
+  alone: every submitted row still wakes the requests that wait for the step.
+- Not done: the prompts of requests that arrive together read as one batch; the K-quants'
+  integer form on x86-64; an f16 KV cache (both of the last two change the rounding).
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for
