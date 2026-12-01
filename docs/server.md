@@ -891,6 +891,107 @@ mechanism is the hub client's, tested there with `cache_only`, not through the s
 load that fetches from a thread of its own: none was found in the loaders, and such a thread
 would not be held to the cache.
 
+### The Hugging Face token
+
+Gated and private repositories on Hugging Face are downloaded with an access token. A server
+takes it from an admin while it runs, in the web GUI (Server, API keys, *Hugging Face token*)
+or over HTTP, keeps it, and uses it for its downloads; in a [cluster](cluster.md#the-hugging-face-token-in-a-cluster)
+every member gets it, since each member downloads its models itself. The license of a gated
+model is still accepted on huggingface.co, with the account of the token.
+
+| Endpoint | |
+|---|---|
+| `GET /v1/settings/hf-token` | the state, never the token: `{"set", "hint", "source", "updated", "account", "env", "stored": {"set", "hint", "source", "updated", "account"}, "file", "downloads"}` |
+| `PUT /v1/settings/hf-token` | `{"token": "hf_...", "validate": true}`: asks the hub whose the token is, stores it, tells the cluster. Answers the state, with `"validated"` and `"note"`. `POST` does the same |
+| `DELETE /v1/settings/hf-token` | clears it, on every member. Answers the state |
+
+```sh
+curl -s -X PUT localhost:8080/v1/settings/hf-token -H 'Content-Type: application/json' \
+  -d '{"token": "hf_..."}'
+# {"set":true,"hint":"0005","source":"local","updated":1796222153,"account":"e2e-account",
+#  "env":false,"stored":{...the same five...},"file":"/home/me/.cache/oxinfer/keys/hf-token.json",
+#  "downloads":true,"validated":true,"note":null}
+```
+
+- `set`, `hint`, `source`, `updated`, `account` describe the token this server's downloads are
+  made with. `hint` is its last four characters (empty for a token shorter than 16), `updated`
+  the time of the write in seconds since 1970, `account` the name the hub gave for it when it
+  was asked (else null). `source` is `local` (set on this server), `cluster` (heard from
+  another member) or `env`.
+- **The environment goes first.** A server started with `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`)
+  in its environment uses that one for its own downloads, whatever is stored: `source` is then
+  `env`, `env` is true, `updated` and `account` are null, and `stored` has the stored token's
+  state, which is what the other members of a cluster use. The environment's token is not
+  stored and not told to anyone. Nothing writes the environment: the server hands the stored
+  token to its hub client in memory.
+- `validate` (default true): the server sends `GET /api/whoami-v2` to the hub (huggingface.co,
+  or `HF_ENDPOINT`) with the token, within ten seconds, and nothing else about the server or
+  its cluster. An answer with an account stores the token with `"validated": true` and the
+  account. A 401 or 403 is a `400` with the code `hf_token_refused`, and nothing is stored. No
+  answer, or another one (a mirror without that endpoint, an offline server), stores the token
+  with `"validated": false` and a `note` that says why it was not checked. `"validate": false`
+  stores it without asking.
+- A token is a string of at most 512 printable ASCII characters without spaces; anything else
+  is a `400`. No error repeats what was sent.
+- `downloads` is false in a build without the hub client (no `hf` feature): the token is kept
+  and passed on to the cluster, and that server downloads nothing.
+
+**Who.** The three endpoints are an admin's, by the rules of [`/v1/keys`](#api-keys): the
+server's own machine (unless `--no-local-admin`), the server's `--api-key`, a stored admin key.
+A user key gets a `403` (`forbidden_for_user_key`), a request from the network without a valid
+key a `401` where the server has a key and a `403` (`read_only`) where it has none, reading
+included; none is served over a cluster link. A `PUT` or `DELETE` in plain HTTP from an
+address that is not local is refused before it is looked at, like every other one
+([HTTPS](#https): `403`, `https_required`); from a private network plain HTTP is served, as
+for the rest of the API, and the token then crosses that network in the clear: use `https://`
+there (the GUI says so when its page is not on HTTPS).
+
+**The store** is `hf-token.json` in `--keys-dir DIR` (default `~/.cache/oxinfer/keys`, beside
+`keys.json`; with `none` the token is kept in memory only and gone with the process). The
+directory is private to the user (mode 0700), the file is written with mode 0600 through a
+temporary file renamed into place. It holds the token itself, which the hub must be sent,
+with the time of the write, a random word of that write and the account. Whoever can read the
+file has the token. Clearing writes a record without a token; the file stays. A file that
+cannot be parsed is reported at start without its content and the server starts without a
+stored token; the next `PUT` replaces it. The server looks at the file every five seconds and
+takes a newer record another process wrote there.
+
+**Nowhere else.** The token is sent to the hub's endpoint only (not to the mirror, not to the
+hosts of a release or an image URL), and to the members of the cluster over their links. It
+is in no answer of the server, in no log line (the log has `[hf token: set (ends in 0005),
+by 127.0.0.1:53210]` or `cleared`) and in no error.
+
+**When a download is refused.** The hub answers 401 or 403 for a repository or a file the
+token may not read (and 401 without a token). The error of the download then says so, whether
+a token was sent, that the license is to be accepted on huggingface.co with the token's
+account, and where a token is set (this page of the GUI, this endpoint, or `HF_TOKEN`).
+
+The command line without a server (a command that loads a model itself) reads the environment
+only, as before.
+
+Tested (`server::hf_token`, `hf::token`, and `server::cluster::tests::hf_token` for the
+cluster): the store's round trip, its modes (0700, 0600; Unix) and a file that is not a
+store; the newest write winning whichever way it travels, a clearing included, and a record
+from a clock that runs ahead; the three methods refused to a user key, to a request of the
+network without a valid key, over a cluster link and from another site's page, and accepted
+from an admin key, the server's own key and the machine itself; ten bodies that are not a
+token refused without repeating it; the hub's three answers, against a local server; the
+token absent from the answers of 19 `GET` routes of a server that has one; the hub client sending the
+stored token to its endpoint and none after it was cleared; `PUT`, `POST` and `DELETE` in
+plain HTTP from an address that is not local refused (`https_required`). By hand, on three
+`oxinfer web` processes of one machine in a cluster (x86-64 Linux, one run) and a local
+server in the hub's place: a token the hub refused not stored; a token set on one member
+on the second 34 ms after the `PUT` was sent, and sent by the second to the hub for a
+download that had failed with the message above without it; cleared on one member while
+another was stopped, the stopped one starting with the token in its store and cleared 1.3 s
+after its start; a member with `HF_TOKEN` in its environment sending that one; the section
+of the GUI in headless Chrome at 1500 and 420 pixels wide (*Clear* after its confirmation,
+a token typed into the field and saved, the page not holding the token afterwards). Not
+checked: huggingface.co itself and a real gated repository (no real token was used), a
+redirect to another host (the HTTP client drops `Authorization` there: read from its
+source), Windows and macOS, two servers on one keys directory, a build without the `hf`
+feature beyond compiling.
+
 ### Inference over homomorphic encryption (experimental)
 
 A server built with the `fhe` cargo feature and started with `--fhe` also serves `/v1/fhe`: a

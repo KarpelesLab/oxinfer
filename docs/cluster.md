@@ -145,7 +145,9 @@ What others can do:
   through it, and have a member load, unload or download a model
   ([The models of a cluster](#the-models-of-a-cluster)). It is also told the hashes of the
   cluster's [API keys](#api-keys-in-a-cluster) (SHA-256 of 256 random bits each: of no use for
-  finding a key) and can add records to them, an admin key of its own making included. The management endpoints of the
+  finding a key) and can add records to them, an admin key of its own making included. It is
+  sent the cluster's [Hugging Face token](#the-hugging-face-token-in-a-cluster), when an admin
+  set one, and can replace it. The management endpoints of the
   membership (`join`, `leave`, `secret`, …) are not served over cluster links, the GUI's
   management API neither.
 - **The secret at rest** is in the state file, readable by the user the server runs as (and by
@@ -335,7 +337,8 @@ as 0.0.27 in what they send: no cluster of mixed releases was run.
 
 A member polls each other member over a connection it keeps open to it (`POST
 /v1/cluster/gossip`: the members and addresses it knows and its keys out, the other member's
-state, members and keys back). To a member that takes it, the poll also carries the asking
+state, members and keys back; and which write of the
+[Hugging Face token](#the-hugging-face-token-in-a-cluster) each has). To a member that takes it, the poll also carries the asking
 member's own state (`node`), so one exchange brings both sides up to date.
 
 - **Every 2 s while something is in motion**, as before. For a member A and its polls of B,
@@ -1104,6 +1107,71 @@ members above is read from the code: the field is new and unknown fields are ign
 partition that heals, thousands of keys (every record is sent whenever two members' digests
 differ), and a member whose store file is lost (it would take the cluster's keys again at its
 first exchange, revocations included).
+
+### The Hugging Face token in a cluster
+
+Each member downloads its models itself, so each needs the
+[Hugging Face token](server.md#the-hugging-face-token) for a gated or private repository. An
+admin sets it on any one member (the web GUI, or `PUT /v1/settings/hf-token`) and every member
+has it; clearing it on any member clears it on all.
+
+**What travels, and where.** The setting is one record: the token (or none, when it was
+cleared), the time of the write in milliseconds, a random word of that write, and the account
+the hub named. In the gossip the members already exchange, each says which write it has (the
+time and the word: nothing of the token). A member that hears of an older write than its own
+sends its record in its next word to that member, a poll or the answer to one. So the token
+goes only to members, over the cluster's links (mutual TLS 1.3 under the cluster's
+certificate authority, [Security](#security)), and only to a member that said it lacks it; a
+member that makes a change polls the others at once. `/v1/cluster/gossip` is not served on the
+HTTP port to anyone but a member's link, and nothing the HTTP port serves has the token:
+`GET /v1/cluster`, the status and activity pages and `/v1/debug/threads` do not carry it. The
+static peers of `--peer` (HTTP or HTTPS to a server's HTTP port, without the cluster) are told
+nothing of it. This has nothing to do with the cluster secret, which is never sent.
+
+**The newest write wins.** A member takes a record that is newer than its own (the later
+time; at the same millisecond, the greater word) and ignores any other, so every member ends
+with the same one whatever the order of the exchanges. A write is made at the writer's clock,
+and never at less than one millisecond after the record it replaces: an admin's change always
+replaces what that member knew, whatever the clocks. Two changes made on two members within
+their clocks' difference, before either heard of the other, leave the one with the later
+time; the other is lost, as when two admins save a setting at once.
+
+**Clearing is a write.** It leaves a record without a token, with its own time. A member that
+was down when the token was cleared starts with the token its store still has, uses it until
+its first exchange with a member, then takes the cleared record: nothing it sends can make
+the others take the token back, because its record is the older one. A member that joins
+later is sent the current record by the first member it talks to, and a member that was away
+when the token was set or replaced, likewise.
+
+**A member's own environment goes first.** A member started with `HF_TOKEN` (or
+`HUGGING_FACE_HUB_TOKEN`) in its environment downloads with that one. It still stores the
+cluster's token and passes it on, and does not tell its own to anyone;
+`GET /v1/settings/hf-token` on it says `"source": "env"`, and the GUI says so on that member's
+page.
+
+**Joining and leaving.** A member that joins with a record of its own (it was a server with a
+token, or a member of another cluster) is treated as any member: the newer of its record and
+the cluster's becomes everyone's. Clear the token on a machine before joining it if its token
+is not to become the cluster's. A member that leaves keeps the record it had, token included,
+and hears of no later change: clear it there, and replace the token on huggingface.co if that
+machine should no longer be able to use it.
+
+**Older members.** A member of a release without the setting (0.0.29 and earlier) says nothing
+of which write it has, so it is sent no record: the token does not reach it, and its downloads
+of gated repositories need `HF_TOKEN` in its environment as before. It ignores the field in
+the gossip (unknown fields are), and does not pass the record on: a newer member gets it from
+another newer member. This is read from the code and from the unit test of a member that says
+nothing; no cluster with a released older member was run.
+
+**A member is trusted entirely** ([Security](#security)): whoever holds the cluster secret can
+run a member and is sent the token.
+
+Tested with members of one process (`server::cluster::tests::hf_token`: set on one member and
+taken by the other and by one that joins later through it, replaced, cleared on another
+member than the one that set it, and a member stopped during the clearing that starts again
+on its old store), and by hand on three servers of one machine
+([The Hugging Face token](server.md#the-hugging-face-token)). Not checked: two real machines,
+members whose clocks differ, a partition that heals.
 
 ### Versions and updates
 

@@ -91,7 +91,7 @@ before that.
 | **Embed** | a query against texts, one per line, ranked by cosine similarity, with the prompt name and Matryoshka dimensions |
 | **Status** | what the server is doing, refreshed every second while shown (`GET /api/web/activity`): the requests running (id, kind, model, what it does: waiting for the model, loading, reading the prompt with its progress, generating, *Step N of M*; time, tokens, tokens per second, the client) and those waiting for their model, each with *Cancel*; the running video jobs; the loaded models (state, device, memory and GPU memory, how they stream from disk: resident weights, the experts cached and their hit rate, the page-cache budget; when they were loaded) with *Unload* (*Stop and unload* when a request uses one: its requests are cancelled first, after a confirmation) and *Free cache* for a streamed model's cached experts; the server (version, uptime, address, requests served and cancelled), this process (CPU use, memory, peak, GPU memory allocated) and the machine (memory, free memory, memory pressure), the models' memory against the budget; the prompt cache per directory and model (snapshots, tokens, size, last use) with *Clear* per model and *Clear all*; the last 20 requests finished with how they ended |
 | **Cluster** | this server's part in a [cluster](cluster.md): see [The Cluster page](#the-cluster-page) |
-| **API keys** | the [API keys](server.md#api-keys): making one (shown once), the list, revoking; for an admin (see [The Keys page](#the-keys-page)) |
+| **API keys** | the [API keys](server.md#api-keys): making one (shown once), the list, revoking; and the [Hugging Face token](server.md#the-hugging-face-token) the server and its cluster download gated repositories with; for an admin (see [The Keys page](#the-keys-page)) |
 
 The navigation was checked in headless Chrome (151) against servers started from this build
 on one machine, none of them in a cluster and with no model downloaded: as an admin, each of the
@@ -179,6 +179,17 @@ A new key is shown once, in a panel with *Copy*, with the notes that apply: that
 shown again, that it crossed the network unencrypted when the page is not on HTTPS and not on
 this computer, and, for a server's first key, that requests from the network now need a key. In
 a cluster the page says that the keys are every member's.
+
+Under the keys, *Hugging Face token* is the server's
+[Hugging Face token](server.md#the-hugging-face-token), a view of `/v1/settings/hf-token`:
+whether one is set, its last four characters, the account the hub named for it, when it was
+set and whether it came from another member; a password field with *Save* (the server asks
+the hub whose the token is, and the page says what it answered) and *Clear* (after a
+confirmation, which says that every member loses it). The token is never shown: the server
+does not answer it. On a member started with `HF_TOKEN` in its environment the page says that
+this member uses its own. The page warns when it is not on HTTPS and not on this computer,
+since the token typed there crosses the network unencrypted. The fields are disabled on a
+read-only server, and the section is absent on a server of a release without the setting.
 
 With a user key the page shows the views that run models (Chat, Image, Transcribe, Speak, Voice
 chat, Video, Embed) with the models that key can use, and none of Models, Connect apps,

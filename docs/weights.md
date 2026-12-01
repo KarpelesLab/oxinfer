@@ -9,7 +9,7 @@ or `--cache-dir`):
 ./target/release/oxinfer --model Qwen/Qwen3.8-27B --download-only     # just fetch
 ```
 
-Set `HF_TOKEN` for gated repos. The Gemma 4 checkpoints are Apache 2.0 and not gated; manual
+Set `HF_TOKEN` for gated repos (on a server, an admin can set [the token](server.md#the-hugging-face-token) while it runs). The Gemma 4 checkpoints are Apache 2.0 and not gated; manual
 downloads with plain `curl` work too:
 
 ```sh
