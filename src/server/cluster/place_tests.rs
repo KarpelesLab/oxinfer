@@ -680,3 +680,19 @@ fn what_needs_a_hand_is_not_chosen() {
     assert!(o["tokens_per_sec"].as_f64().unwrap() > 0.0 && o["ready_secs"].as_f64().unwrap() > 0.0);
     assert!(o["basis"] == "measured" && o["device"] == "cpu" && o["how"] == "load", "{o}");
 }
+
+/// Amazon Ergo's 626 GB of files are mapped, never loaded, but the figure a member is asked
+/// for is their size: no member of this cluster takes it, alone or split with another, even
+/// the one that has its files, and each says why.
+#[test]
+fn a_model_larger_than_every_member() {
+    let m = chat("Amazon-FMR/Ergo", 626);
+    let mut n = cluster();
+    with_files(&mut n, &[0], 626 * GB);
+    for purpose in [Purpose::Request, Purpose::Load] {
+        let (opts, l) = pick(&m, &n, 0, purpose);
+        assert!(chosen(&opts).is_none() && opts.iter().all(|o| !o.feasible), "{l}");
+        let there = opts.iter().find(|o| o.at == 0 && o.with.is_none()).unwrap();
+        assert!(there.never && there.why.contains("more than its memory"), "{}", there.why);
+    }
+}

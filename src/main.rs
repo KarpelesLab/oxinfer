@@ -2065,6 +2065,13 @@ fn run(mut args: Args) -> Result<()> {
         }
         args.device = platform::DevicePref::Cpu;
     }
+    // Amazon Ergo runs on the CPU (see docs/ergo.md): no device is started for it.
+    if config::model_type(&args.model).is_ok_and(|m| m == "ergo") {
+        if matches!(args.device, platform::DevicePref::Gpu(_)) {
+            bail!("Amazon Ergo runs on the CPU only (--device cpu)");
+        }
+        args.device = platform::DevicePref::Cpu;
+    }
     let gpu = oxinfer::gpu::init(&plat, args.device)?;
     match gpu {
         Some(b) if b.decodes() && oxinfer::gpu::decode_enabled() => eprintln!(
@@ -2231,6 +2238,7 @@ fn run(mut args: Args) -> Result<()> {
         m if oxinfer::glm5::is_model_type(m) => run_glm5(args),
         m if oxinfer::longcat::is_model_type(m) => run_longcat(args),
         "kimi_k3" | "kimi_k31" => run_kimi(args),
+        "ergo" => run_ergo(args),
         m if oxinfer::nemotron::is_model_type(m) => run_nemotron(args),
         m if oxinfer::inkling::is_model_type(m) => run_inkling(args),
         m if oxinfer::unlimited_ocr::is_model_type(m) => unlimited_ocr_cli::run(&args),
@@ -3191,6 +3199,49 @@ fn run_kimi(mut args: Args) -> Result<()> {
     model.set_stream(None);
     drop(streamer);
     r
+}
+
+/// Amazon Ergo (text; see `oxinfer::ergo`). Always mapped: the routed experts (575 of the
+/// release's 626 GB) are read in place, a token's experts at a time.
+fn run_ergo(mut args: Args) -> Result<()> {
+    let t0 = Instant::now();
+    if args.mtp || args.draft.is_some() {
+        bail!("Amazon Ergo has no speculative decoding with a draft here (Amazon-FMR/Ergo-dspark is not read)");
+    }
+    if args.stream {
+        bail!(
+            "Amazon Ergo is not streamed with a page-cache budget (--stream): its weights are mapped and the system's page cache keeps what it can"
+        );
+    }
+    if args.save_quantized.is_some() {
+        bail!("Amazon Ergo: --save-quantized is not supported (the experts are used as released)");
+    }
+    if !mm_request(&args).is_empty() {
+        bail!("Amazon Ergo takes text only");
+    }
+    let cfg = oxinfer::ergo::ErgoConfig::load(&args.model)?;
+    let eos = config::load_eos_ids(&args.model);
+    args.mmap = true;
+    let files = safetensors::ModelFiles::open(&args.model, false)?;
+    let model = oxinfer::ergo::ErgoModel::load(cfg, &files, args.quant)?;
+    let tok = load_tokenizer(&args.model)?;
+    let fmt: &dyn ChatFormat = &oxinfer::ergo_chat::ErgoChat;
+    let eos = chat::with_turn_end(fmt, &tok, eos);
+    let (dense, routed) = model.bytes_per_token();
+    eprintln!(
+        "[loaded Amazon Ergo: {} layers, hidden {}, {:.1} GB checkpoint (mmap), {} experts ({} per token), a token reads {:.2} GB outside the experts ({:?}) and {:.2} GB of experts, {} threads, {:.2}s]",
+        model.cfg.num_hidden_layers,
+        model.cfg.hidden_size,
+        files.total_bytes() as f64 / 1e9,
+        if model.mxfp4 { "MXFP4" } else { "bf16" },
+        model.cfg.num_experts_per_tok,
+        dense as f64 / 1e9,
+        model.quant,
+        routed as f64 / 1e9,
+        pool::threads(),
+        t0.elapsed().as_secs_f64()
+    );
+    run_text(&args, &model, &tok, &eos, fmt, Default::default())
 }
 
 /// Ripple (text; see `oxinfer::ripple`).

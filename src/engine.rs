@@ -1231,6 +1231,8 @@ pub enum Family {
     Longcat,
     /// Kimi K3 / K3.1 (`kimi_k3`, `kimi_k31`).
     Kimi,
+    /// Amazon Ergo (`ergo`).
+    Ergo,
     /// Nemotron-H (`nemotron_h`), and the language model of a NeMo speech LM (`nemo_speechlm`).
     Nemotron,
     /// Inkling-2 (`inkling2`).
@@ -1384,6 +1386,10 @@ enum Lm {
     Kimi {
         model: &'static KimiModel<'static>,
         sess: KimiSession,
+    },
+    Ergo {
+        model: &'static crate::ergo::ErgoModel<'static>,
+        sess: crate::ergo::ErgoSession,
     },
     UnlimitedOcr {
         model: &'static crate::unlimited_ocr::OcrModel<'static>,
@@ -1644,6 +1650,7 @@ impl Lm {
             Lm::Glm5 { sess, .. } => sess.pos,
             Lm::Longcat { sess, .. } => sess.pos,
             Lm::Kimi { sess, .. } => sess.pos,
+            Lm::Ergo { sess, .. } => sess.pos,
             Lm::Nemotron { sess, .. } => sess.pos,
             Lm::Inkling2 { sess, .. } => sess.pos,
             Lm::UnlimitedOcr { sess, .. } => sess.pos,
@@ -1693,6 +1700,7 @@ impl Lm {
             Lm::Glm5 { model, sess } => *sess = model.new_session(),
             Lm::Longcat { model, sess } => *sess = model.new_session(),
             Lm::Kimi { model, sess } => *sess = model.new_session(),
+            Lm::Ergo { model, sess } => *sess = model.new_session(),
             Lm::Nemotron { model, sess } => *sess = model.new_session(),
             Lm::Inkling2 { model, sess } => *sess = model.new_session(),
             Lm::UnlimitedOcr { sess, .. } => sess.clear(),
@@ -1765,6 +1773,10 @@ impl Lm {
                 sess: model.new_session(),
             },
             Lm::Kimi { model, .. } => Lm::Kimi {
+                model,
+                sess: model.new_session(),
+            },
+            Lm::Ergo { model, .. } => Lm::Ergo {
                 model,
                 sess: model.new_session(),
             },
@@ -2135,6 +2147,7 @@ impl Engine {
             m if crate::glm5::is_model_type(m) => Family::Glm5,
             m if crate::longcat::is_model_type(m) => Family::Longcat,
             "kimi_k3" | "kimi_k31" => Family::Kimi,
+            "ergo" => Family::Ergo,
             m if crate::nemotron::is_model_type(m) => Family::Nemotron,
             m if crate::inkling::is_model_type(m) => Family::Inkling2,
             m if crate::unlimited_ocr::is_model_type(m) => Family::UnlimitedOcr,
@@ -2271,7 +2284,8 @@ impl Engine {
             crate::pixtral::Mmproj::File(p) => crate::pixtral::Mmproj::File(resolve_file(&p.to_string_lossy(), opts.cache_dir.as_deref())?),
             m => m.clone(),
         };
-        let mmap = opts.mmap || stream.is_some() || too_big || exp;
+        // (Amazon Ergo's experts are read in place, never copied: always mapped.)
+        let mmap = opts.mmap || stream.is_some() || too_big || exp || family == Family::Ergo;
         let files = arena.keep(ModelFiles::open(&dir, !mmap)?);
         let tok = load_tokenizer(&dir)?;
         let eos = config::load_eos_ids(&dir);
@@ -2601,6 +2615,36 @@ impl Engine {
                     c.hidden_size,
                     c.vocab_size,
                     model.streamed_bytes(),
+                )
+            }
+            Family::Ergo => {
+                if decision_dir.is_some() {
+                    bail!("decisions (decision_from) are not supported for Amazon Ergo");
+                }
+                if stream.is_some() {
+                    bail!("Amazon Ergo is not streamed with a page-cache budget: its weights are mapped (see docs/ergo.md)");
+                }
+                decision = None;
+                let model = arena.keep(crate::ergo::ErgoModel::load(
+                    crate::ergo::ErgoConfig::load(&dir)?,
+                    files,
+                    opts.quant,
+                )?);
+                let c = &model.cfg;
+                let fmt: &'static (dyn ChatFormat + Sync) = &crate::ergo_chat::ErgoChat;
+                let lm = Lm::Ergo {
+                    model,
+                    sess: model.new_session(),
+                };
+                let (dense, routed) = model.bytes_per_token();
+                (
+                    lm,
+                    fmt,
+                    model.quant,
+                    c.num_hidden_layers,
+                    c.hidden_size,
+                    c.vocab_size,
+                    (dense + routed) as usize,
                 )
             }
             Family::Ripple => {
@@ -3650,6 +3694,7 @@ impl Engine {
             Lm::Glm5 { model, .. } => crate::intervene::capture_layers(*model, &ids, pool, chunk),
             Lm::Longcat { model, .. } => crate::intervene::capture_layers(*model, &ids, pool, chunk),
             Lm::Kimi { model, .. } => crate::intervene::capture_layers(*model, &ids, pool, chunk),
+            Lm::Ergo { .. } => bail!("activation capture is not supported for Amazon Ergo"),
             Lm::Nemotron { model, .. } => crate::intervene::capture_layers(*model, &ids, pool, chunk),
             Lm::Inkling2 { model, .. } => crate::intervene::capture_layers(*model, &ids, pool, chunk),
             Lm::UnlimitedOcr { .. } => bail!("activation capture is not supported for Unlimited-OCR"),
@@ -3693,6 +3738,7 @@ impl Engine {
             Lm::Glm5 { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
             Lm::Longcat { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
             Lm::Kimi { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
+            Lm::Ergo { .. } => bail!("reading logits is not supported for Amazon Ergo"),
             Lm::Nemotron { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
             Lm::Inkling2 { model, .. } => crate::intervene::last_logits(*model, &ids, chunk, iv.as_ref()),
             Lm::UnlimitedOcr { .. } => bail!("reading logits is not supported for Unlimited-OCR"),
@@ -3739,6 +3785,7 @@ impl Engine {
             Lm::Glm5 { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
             Lm::Longcat { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
             Lm::Kimi { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
+            Lm::Ergo { .. } => bail!("interventions are not supported for Amazon Ergo"),
             Lm::Nemotron { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
             Lm::Inkling2 { model, .. } => crate::intervene::calibrate(*model, ids, chunk),
             Lm::UnlimitedOcr { .. } => bail!("interventions are not supported for Unlimited-OCR"),
@@ -3775,6 +3822,7 @@ impl Engine {
             Lm::Glm5 { model, .. } => *model,
             Lm::Longcat { model, .. } => *model,
             Lm::Kimi { model, .. } => *model,
+            Lm::Ergo { .. } => bail!("interventions are not supported for Amazon Ergo"),
             Lm::Nemotron { model, .. } => *model,
             Lm::Inkling2 { model, .. } => *model,
             Lm::UnlimitedOcr { .. } => bail!("interventions are not supported for Unlimited-OCR"),
@@ -3801,6 +3849,7 @@ impl Engine {
             Lm::Glm5 { sess, .. } => &mut sess.iv,
             Lm::Longcat { sess, .. } => &mut sess.iv,
             Lm::Kimi { sess, .. } => &mut sess.iv,
+            Lm::Ergo { .. } => return,
             Lm::Nemotron { sess, .. } => &mut sess.iv,
             Lm::Inkling2 { sess, .. } => &mut sess.iv,
             Lm::UnlimitedOcr { .. } => return,
@@ -4152,6 +4201,7 @@ impl Engine {
                 Lm::Glm5 { model, .. } => run(*model, &ids, &feats, chunk, need_logits)?,
                 Lm::Longcat { model, .. } => run(*model, &ids, &feats, chunk, need_logits)?,
                 Lm::Kimi { .. } => bail!("decisions are not supported for Kimi K3"),
+                Lm::Ergo { .. } => bail!("decisions are not supported for Amazon Ergo"),
                 Lm::Nemotron { model, .. } => run(*model, &ids, &feats, chunk, need_logits)?,
                 Lm::Inkling2 { model, .. } => run(*model, &ids, &feats, chunk, need_logits)?,
                 Lm::UnlimitedOcr { .. } => bail!("decisions are not supported for Unlimited-OCR"),
@@ -4688,6 +4738,18 @@ impl PendingTurn {
                 }
             }
             Lm::Kimi { model, sess } => {
+                let base = sess.pos;
+                let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
+                let logits = model.logits(&hs[hs.len() - model.cfg.hidden_size..], 1);
+                st.prefill_secs = t0.elapsed().as_secs_f64();
+                let max = limit(sess.pos);
+                if max == 0 {
+                    empty(0.0)
+                } else {
+                    plain!(*model, sess, base, logits, max)
+                }
+            }
+            Lm::Ergo { model, sess } => {
                 let base = sess.pos;
                 let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
                 let logits = model.logits(&hs[hs.len() - model.cfg.hidden_size..], 1);

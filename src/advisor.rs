@@ -729,6 +729,15 @@ pub const CATALOG: &[Model] = &[
         .speed(84.6, 93)
         .moe()
         .note("supported, untested; the release's own 4-bit experts; text only"),
+    // Amazon Ergo: the agreement with transformers' model is measured on tiny checkpoints, and
+    // the loader was run on the release's headers; the whole model was never run (docs/ergo.md).
+    // Bytes per token: 41.6 GB of bf16 matrices outside the experts and 8 MXFP4 experts in each
+    // of 63 layers. Mapped, never loaded: the matrices outside the experts must fit in memory.
+    Model::new("Amazon-FMR/Ergo", Kind::Chat, 1100.0, 626.1, AGENT)
+        .fixed(Format::Q4, "MXFP4 experts")
+        .speed(59.6, 64)
+        .moe()
+        .note("supported, untested on the real weights; CPU only, mapped from disk (18 GB of experts read per token)"),
     Model::new("sentence-transformers/all-MiniLM-L6-v2", Kind::Embedding, 0.023, 0.09, EMBED),
     Model::new("BAAI/bge-small-en-v1.5", Kind::Embedding, 0.033, 0.13, EMBED),
     Model::new(
