@@ -166,6 +166,10 @@ pub(crate) struct Timing {
     /// How long the cluster port used before is waited for at start, when it is taken (by the
     /// process this one replaces, on its way out), before another port is taken.
     pub rebind: Duration,
+    /// How long a member that could not be dialed goes on being asked for reverse links once
+    /// an address of it answers again: an address that works one probe in two does not open
+    /// and close them by turns.
+    pub reverse_hold: Duration,
 }
 
 impl Timing {
@@ -190,6 +194,7 @@ impl Timing {
                 stranger: s(2),
                 park: s(2),
                 rebind: s(1),
+                reverse_hold: s(3),
             }
         } else {
             Timing {
@@ -209,6 +214,7 @@ impl Timing {
                 stranger: s(120),
                 park: s(60),
                 rebind: s(5),
+                reverse_hold: s(300),
             }
         }
     }
@@ -351,7 +357,13 @@ struct Reverse {
     /// What that path measured, as an address's probe does.
     path: Addr,
     /// The member cannot dial this node: when it last said so, and how many links it asked for.
+    /// (Kept for [`Timing::park`] after it last said so: [`Cluster::merge`].)
     wanted: Option<(Instant, usize)>,
+    /// Whether this node keeps links open to it now (what the log last said).
+    kept: bool,
+    /// When no address of the member last worked from here: reverse links are asked of it for
+    /// [`Timing::reverse_hold`] from then, whatever its addresses do meanwhile.
+    needed: Option<Instant>,
     /// This node's links to it that are opening, or parked there and not yet replaced.
     slots: usize,
     /// Links that could not be opened in a row, and when to try again.
@@ -1557,8 +1569,19 @@ impl Cluster {
         if self.protocol.1 < PROTOCOL_REVERSE {
             return 0;
         }
-        match lock(&self.st).members.get(id) {
-            Some(m) if m.incompatible.is_none() && m.proto.is_some_and(|p| p >= PROTOCOL_REVERSE) && m.undialable() => REVERSE_POOL,
+        let hold = self.timing.reverse_hold;
+        match lock(&self.st).members.get_mut(id) {
+            Some(m) if m.incompatible.is_none() && m.proto.is_some_and(|p| p >= PROTOCOL_REVERSE) => {
+                if m.undialable() {
+                    m.rev.needed = Some(Instant::now());
+                }
+                // (Also for a while after an address answered again: it may not for long.)
+                if m.rev.needed.is_some_and(|t| t.elapsed() < hold) {
+                    REVERSE_POOL
+                } else {
+                    0
+                }
+            }
             _ => 0,
         }
     }
@@ -2437,12 +2460,24 @@ impl Cluster {
         // The member says whether it can dial this node (in its answer to this node's poll):
         // when it cannot, this node keeps reverse links open to it.
         if let Some(n) = v.get("reverse").and_then(Value::as_u64) {
-            let wanted = (n > 0 && self.protocol.1 >= PROTOCOL_REVERSE).then(|| (Instant::now(), (n as usize).min(REVERSE_POOL)));
-            let was = match lock(&self.st).members.get_mut(from) {
-                Some(m) => std::mem::replace(&mut m.rev.wanted, wanted).is_some(),
-                None => wanted.is_some(),
+            let asked = (n > 0 && self.protocol.1 >= PROTOCOL_REVERSE).then(|| (Instant::now(), (n as usize).min(REVERSE_POOL)));
+            let park = self.timing.park;
+            // A member that asked for links a moment ago and says now that it reaches this
+            // node keeps them until it has not asked for that long: one whose probes of this
+            // node's addresses succeed and fail by turns does not have its links closed and
+            // opened at each (a member of a release that stops asking the moment an address
+            // answers; a current one goes on asking for a while by itself).
+            let (was, keeps) = match lock(&self.st).members.get_mut(from) {
+                Some(m) => {
+                    if asked.is_some() || !m.rev.wanted.is_some_and(|(at, _)| at.elapsed() < park) {
+                        m.rev.wanted = asked;
+                    }
+                    let keeps = m.rev.wanted.is_some();
+                    (std::mem::replace(&mut m.rev.kept, keeps), keeps)
+                }
+                None => (false, false),
             };
-            if self.log && was != wanted.is_some() {
+            if self.log && was != keeps {
                 let id = &from[..from.len().min(8)];
                 if was {
                     eprintln!("[cluster: member {id} reaches this node at one of its addresses again: no more reverse links to it]");
