@@ -1085,7 +1085,17 @@ impl Cluster {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let (Ok(tcp), Some(c)) = (conn, me.upgrade()) else { break };
+                    let Some(c) = me.upgrade() else { break };
+                    let tcp = match conn {
+                        Ok(tcp) => tcp,
+                        // An accept that fails (no descriptor left, for one) does not end the
+                        // port: the members would find this node unreachable from then on.
+                        Err(_) => {
+                            drop(c);
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                    };
                     if c.deaf.load(Ordering::Relaxed) {
                         continue;
                     }
