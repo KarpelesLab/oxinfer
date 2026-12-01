@@ -78,6 +78,7 @@ pub mod ergo_chat;
 pub mod fhe;
 pub mod fish;
 pub mod flux;
+pub mod flux2;
 pub mod fsx;
 pub mod generate;
 pub mod ggml;

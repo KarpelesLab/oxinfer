@@ -36,13 +36,13 @@ impl Rng {
 }
 
 /// The tensors of one safetensors file, written in f32.
-struct St {
+pub(crate) struct St {
     rng: Rng,
-    tensors: Vec<(String, Vec<usize>, Vec<f32>)>,
+    pub(crate) tensors: Vec<(String, Vec<usize>, Vec<f32>)>,
 }
 
 impl St {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self {
             rng: Rng(seed),
             tensors: Vec::new(),
@@ -50,7 +50,7 @@ impl St {
     }
 
     /// `scale` times uniform noise, plus `bias`.
-    fn add(&mut self, name: &str, shape: &[usize], scale: f32, bias: f32) {
+    pub(crate) fn add(&mut self, name: &str, shape: &[usize], scale: f32, bias: f32) {
         let n: usize = shape.iter().product();
         let v = (0..n).map(|_| bias + scale * self.rng.next()).collect();
         self.tensors.push((name.to_string(), shape.to_vec(), v));
@@ -58,7 +58,7 @@ impl St {
 
     /// A linear layer `[n_out, n_in]` (uniform with unit output variance times `gain`), with a
     /// small bias if `bias`.
-    fn linear(&mut self, p: &str, n_out: usize, n_in: usize, gain: f32, bias: bool) {
+    pub(crate) fn linear(&mut self, p: &str, n_out: usize, n_in: usize, gain: f32, bias: bool) {
         self.add(&format!("{p}.weight"), &[n_out, n_in], gain * (3.0 / n_in as f32).sqrt(), 0.0);
         if bias {
             self.add(&format!("{p}.bias"), &[n_out], 0.02, 0.0);
@@ -66,7 +66,7 @@ impl St {
     }
 
     /// A 3x3 convolution with bias.
-    fn conv(&mut self, p: &str, cout: usize, cin: usize, gain: f32) {
+    pub(crate) fn conv(&mut self, p: &str, cout: usize, cin: usize, gain: f32) {
         self.add(
             &format!("{p}.weight"),
             &[cout, cin, 3, 3],
@@ -77,14 +77,14 @@ impl St {
     }
 
     /// A layer / group norm: weight near 1, bias near 0 (`bias` false: RMS norm weight only).
-    fn norm(&mut self, p: &str, d: usize, bias: bool) {
+    pub(crate) fn norm(&mut self, p: &str, d: usize, bias: bool) {
         self.add(&format!("{p}.weight"), &[d], 0.1, 1.0);
         if bias {
             self.add(&format!("{p}.bias"), &[d], 0.02, 0.0);
         }
     }
 
-    fn write(self, path: &Path) -> Result<()> {
+    pub(crate) fn write(self, path: &Path) -> Result<()> {
         let mut head = serde_json::Map::new();
         let mut data = Vec::new();
         for (name, shape, v) in self.tensors {
@@ -103,7 +103,7 @@ impl St {
     }
 }
 
-fn write_json(path: &Path, v: &serde_json::Value) -> Result<()> {
+pub(crate) fn write_json(path: &Path, v: &serde_json::Value) -> Result<()> {
     std::fs::write(path, serde_json::to_string_pretty(v)?).with_context(|| format!("write {}", path.display()))
 }
 

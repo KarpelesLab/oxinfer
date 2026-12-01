@@ -397,7 +397,8 @@ pub fn is_flux_dir(dir: &Path) -> bool {
 
 /// The pipeline classes [`Pipeline`] loads.
 fn is_flux_class(class: &str) -> bool {
-    class.starts_with("Flux") || class.starts_with("Chroma")
+    // (FLUX.2 is `crate::flux2`'s.)
+    (class.starts_with("Flux") && !class.starts_with("Flux2")) || class.starts_with("Chroma")
 }
 
 /// True for a transformer file (GGUF or safetensors, either layout) holding a Chroma
