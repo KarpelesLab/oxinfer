@@ -2356,6 +2356,43 @@ fn squat(port: u16) -> Squat {
     }
 }
 
+/// A server that starts while its cluster port is still held for a moment (by the process it
+/// replaces) waits for it and listens there again; held for longer, the port is another, which
+/// is the one in the state file and the one of the start after.
+#[test]
+fn the_cluster_port_is_waited_for() {
+    let mut tidy = Tidy(Vec::new());
+    let dir = state_dir("rebind");
+    tidy.0.push(dir.clone());
+    let mut n = node_in(dir.clone(), "", |_| {});
+    let (id, port) = (n.id(), cluster_port(&n));
+    assert_eq!(super::load(&dir).unwrap().unwrap().port, port);
+    n.stop();
+    // Let go of a fifth of a second into the start (the wait is a second with the tests' timing).
+    let held = squat(port);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+    });
+    let mut n = node_in(dir.clone(), "", |_| {});
+    release.join().unwrap();
+    assert_eq!((n.id(), cluster_port(&n)), (id.clone(), port));
+    n.stop();
+    // Held throughout: another port, after the wait.
+    let held = squat(port);
+    let t0 = Instant::now();
+    let mut n = node_in(dir.clone(), "", |_| {});
+    assert!(t0.elapsed() >= n.api.cluster.timing.rebind, "{:?}", t0.elapsed());
+    let moved = cluster_port(&n);
+    assert_ne!(moved, port);
+    assert_eq!(super::load(&dir).unwrap().unwrap().port, moved);
+    n.stop();
+    drop(held);
+    // Both are free at the next start: the one used last.
+    let n = node_in(dir.clone(), "", |_| {});
+    assert_eq!((n.id(), cluster_port(&n)), (id, moved));
+}
+
 /// Whether `n` holds an address of member `id` on `port` (`used`: and it is the one in use).
 fn at_port(n: &Node, id: &str, port: u16, used: bool) -> bool {
     n.sees(id).is_some_and(|m| {

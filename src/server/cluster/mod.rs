@@ -163,6 +163,9 @@ pub(crate) struct Timing {
     /// How long a parked reverse link may be used. The member that opened it opens the next
     /// one at half that age, and closes it at one and a half.
     pub park: Duration,
+    /// How long the cluster port used before is waited for at start, when it is taken (by the
+    /// process this one replaces, on its way out), before another port is taken.
+    pub rebind: Duration,
 }
 
 impl Timing {
@@ -186,6 +189,7 @@ impl Timing {
                 gone: s(1),
                 stranger: s(2),
                 park: s(2),
+                rebind: s(1),
             }
         } else {
             Timing {
@@ -204,6 +208,7 @@ impl Timing {
                 gone: s(20),
                 stranger: s(120),
                 park: s(60),
+                rebind: s(5),
             }
         }
     }
@@ -1053,13 +1058,22 @@ impl Cluster {
         place::measure_in_background(&self.dir, self.opts.fast);
         if st.listening.is_none() {
             let before = st.port;
-            let (listener, explicit) = self.bind(before)?;
+            let (listener, explicit, taken) = self.bind(before)?;
             let addr = listener.local_addr()?;
             st.port = addr.port();
             // Another port than before: the members of before know this node at the old one. They
             // are told by this node's own connections to them, so it must not give them up.
             if before != 0 && addr.port() != before {
                 st.moved |= !st.remembered.is_empty();
+                // (Said when the port was taken: not when `cluster_listen` names another.)
+                if let Some(why) = taken.filter(|_| self.log) {
+                    eprintln!(
+                        "[WARNING: cluster: port {before}, the cluster port used before, is still taken after {:.1} s ({why}): \
+                         listening on port {} instead, from now on; the members are told as this node connects to them]",
+                        self.timing.rebind.as_secs_f32(),
+                        addr.port()
+                    );
+                }
             }
             let stop = Arc::new(AtomicBool::new(false));
             st.listening = Some(Listening { addr, stop: stop.clone() });
@@ -1185,11 +1199,28 @@ impl Cluster {
         }
     }
 
+    /// Binds `addr`, waiting up to [`Timing::rebind`] for a port that is in use: a server that
+    /// is started again as the one before it ends finds its port still held for a moment.
+    fn bind_patiently(&self, addr: impl ToSocketAddrs + Copy) -> std::io::Result<TcpListener> {
+        let until = Instant::now() + self.timing.rebind;
+        loop {
+            match TcpListener::bind(addr) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < until => {
+                    std::thread::sleep((self.timing.rebind / 20).max(Duration::from_millis(10)));
+                }
+                r => return r,
+            }
+        }
+    }
+
     /// Binds the cluster port: the one asked for, else the HTTP listener's address with the
-    /// port used before, its port plus one, or the next free one.
-    fn bind(&self, last: u16) -> Result<(TcpListener, bool)> {
+    /// port used before (waited for a few seconds when it is taken), its port plus one, or the
+    /// next free one. With the listener: whether the port was asked for, and why the port used
+    /// before was not taken, when it was not.
+    fn bind(&self, last: u16) -> Result<(TcpListener, bool, Option<String>)> {
         if let Some(l) = &self.opts.listen {
-            return Ok((TcpListener::bind(l.as_str()).with_context(|| format!("cluster: bind {l}"))?, true));
+            let listener = self.bind_patiently(l.as_str()).with_context(|| format!("cluster: bind {l}"))?;
+            return Ok((listener, true, None));
         }
         let http: SocketAddr = self
             .http_listen
@@ -1197,18 +1228,22 @@ impl Cluster {
             .ok()
             .and_then(|mut a| a.next())
             .with_context(|| format!("cluster: listen address {:?}", self.http_listen))?;
-        let mut ports: Vec<u16> = Vec::new();
+        let mut taken = None;
         if last != 0 {
-            ports.push(last);
+            match self.bind_patiently(SocketAddr::new(http.ip(), last)) {
+                Ok(l) => return Ok((l, false, None)),
+                Err(e) => taken = Some(e.to_string()),
+            }
         }
+        let mut ports: Vec<u16> = Vec::new();
         if http.port() != 0 {
-            ports.extend((1..=20).filter_map(|i| http.port().checked_add(i)));
+            ports.extend((1..=20).filter_map(|i| http.port().checked_add(i)).filter(|p| *p != last));
         }
         ports.push(0);
         let mut err = None;
         for p in ports {
             match TcpListener::bind(SocketAddr::new(http.ip(), p)) {
-                Ok(l) => return Ok((l, false)),
+                Ok(l) => return Ok((l, false, taken)),
                 Err(e) => err = Some(e),
             }
         }
