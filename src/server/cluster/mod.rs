@@ -451,7 +451,9 @@ struct Inner {
     /// come back by themselves. Their addresses are tried until they answer.
     moved: bool,
     /// Members that left, until when they are remembered as gone.
-    tombs: HashMap<String, Instant>,
+    /// (With whether the member said so itself, to this node: only then is it told on. What
+    /// another member said of a third is taken, and not passed round.)
+    tombs: HashMap<String, (Instant, bool)>,
     /// The addresses other members saw this node's connections come from.
     observed: Vec<IpAddr>,
     /// Those of them a member lists as this node's (it completed a handshake there, or was
@@ -1691,7 +1693,7 @@ impl Cluster {
             return;
         }
         let mut st = lock(&self.st);
-        if epoch != st.epoch || id == st.ident.node_id || st.tombs.get(id).is_some_and(|t| Instant::now() < *t) {
+        if epoch != st.epoch || id == st.ident.node_id || st.tombs.get(id).is_some_and(|t| Instant::now() < t.0) {
             return;
         }
         let known = st.members.get(id).is_some_and(|m| !m.peer.is_gone());
@@ -1854,7 +1856,7 @@ impl Cluster {
         {
             let mut st = lock(&self.st);
             let firm = Instant::now() + (TOMB - TOMB_FIRM);
-            if st.tombs.get(&link.peer).is_some_and(|until| *until <= firm) {
+            if st.tombs.get(&link.peer).is_some_and(|until| until.0 <= firm) {
                 st.tombs.remove(&link.peer);
             }
         }
@@ -2108,7 +2110,7 @@ impl Cluster {
                 }
             }
             let now = Instant::now();
-            st.tombs.retain(|_, t| now < *t);
+            st.tombs.retain(|_, t| now < t.0);
             // (Not while this node listens on another port than the members of before know: they
             // cannot come back by themselves, and are told by this node's connection to them.)
             let (patience, moved) = (self.timing.stranger, st.moved);
@@ -2324,7 +2326,11 @@ impl Cluster {
                 let addrs: Vec<&String> = m.addrs.iter().filter(|(_, s)| !s.observed).map(|(a, _)| a).collect();
                 (!addrs.is_empty()).then(|| json!({"id": id, "addrs": addrs}))
             }).collect::<Vec<_>>(),
-            "left": st.tombs.keys().collect::<Vec<_>>(),
+            // (Those that said so to this node. A farewell heard from another member is not
+            // told on: passed round, it would be renewed by each member that hears it for as
+            // long as the member it names is not up everywhere, which is what a member that
+            // comes back is.)
+            "left": st.tombs.iter().filter(|(_, t)| t.1).map(|(id, _)| id).collect::<Vec<_>>(),
         })
     }
 
@@ -2384,12 +2390,17 @@ impl Cluster {
             }
             self.reverse_fill();
         }
-        // Members that left, as long as they are not talking to this node (a member that came
-        // back is believed over an old farewell).
+        // Members that left, as long as they are not talking to this node: neither answering
+        // its polls nor connecting to it (a member that came back is believed over an old
+        // farewell, also while this node has no link to it yet).
+        let quiet = self.timing.gone.max(self.timing.idle * 2);
         for id in strs(v.get("left")) {
-            let seen = lock(&self.st).members.get(&id).map(|m| m.peer.is_up());
-            if seen == Some(false) {
-                self.forget(&id, true);
+            let silent = lock(&self.st)
+                .members
+                .get(&id)
+                .map(|m| !m.peer.is_up() && m.contact.elapsed() >= quiet);
+            if silent == Some(true) {
+                self.forget_as(&id, Some(false));
             }
         }
         for m in v.get("members").and_then(Value::as_array).into_iter().flatten() {
@@ -2425,9 +2436,22 @@ impl Cluster {
     /// Drops member `id` from the map (`tomb`: it said it leaves, so it is not learned again
     /// from the others for a while).
     pub fn forget(&self, id: &str, tomb: bool) -> bool {
+        self.forget_as(id, tomb.then_some(true))
+    }
+
+    /// [`Cluster::forget`]; `tomb`: it left, as it said itself to this node (true) or as
+    /// another member said (false: remembered here, for as long as an earlier farewell of it
+    /// is, and not told on).
+    fn forget_as(&self, id: &str, tomb: Option<bool>) -> bool {
         let mut st = lock(&self.st);
-        if tomb {
-            st.tombs.insert(id.to_string(), Instant::now() + TOMB);
+        match tomb {
+            Some(true) => {
+                st.tombs.insert(id.to_string(), (Instant::now() + TOMB, true));
+            }
+            Some(false) => {
+                st.tombs.entry(id.to_string()).or_insert((Instant::now() + TOMB, false));
+            }
+            None => {}
         }
         // (One of before the last start that has not answered since: no longer looked for.)
         let addrs: Vec<String> = st.remembered.iter().filter(|m| m.0 == id).flat_map(|m| m.1.clone()).collect();

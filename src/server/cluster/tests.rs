@@ -2712,6 +2712,61 @@ fn members_on_changed_ports_seen_from_a_member_that_restarts() {
     assert!(!reaches(&x, &u));
 }
 
+/// A member that left and joins again while its farewell is still remembered comes back and
+/// stays: the members do not pass the farewell round among themselves and drop it again each
+/// time one of them hears it. With a member that cannot be dialed, which takes the longest to
+/// be up again (it is reached over links it has to open first).
+#[test]
+fn a_farewell_is_not_passed_round() {
+    let mut tidy = Tidy(Vec::new());
+    let mut dir = |tag: &str| {
+        let d = state_dir(tag);
+        tidy.0.push(d.clone());
+        d
+    };
+    let (a, b, c) = (
+        node_in(dir("a"), "", |_| {}),
+        node_in(dir("b"), "", |_| {}),
+        node_in(dir("c"), "", |_| {}),
+    );
+    let s = node_in(dir("s"), "", |o| o.cluster.deaf = true);
+    b.join(&a);
+    c.join(&a);
+    s.join(&a);
+    let others = [&a, &b, &c];
+    let back = |s: &Node| others.iter().all(|n| up(n, s) && up(s, n));
+    wait_for("everyone sees everyone", || {
+        back(&s) && up(&a, &b) && up(&b, &a) && up(&a, &c) && up(&c, &a) && up(&b, &c) && up(&c, &b)
+    });
+    let (s_id, secret, at) = (s.id(), a.secret(), a.addr().to_string());
+    for round in 0..3 {
+        assert_eq!(request(s.addr(), "POST", "/v1/cluster/leave", "{}").0, 200);
+        wait_for("s is forgotten", || others.iter().all(|n| n.sees(&s_id).is_none()));
+        let body = json!({"addr": at, "secret": secret}).to_string();
+        let (status, out) = request(s.addr(), "POST", "/v1/cluster/join", &body);
+        assert_eq!(status, 200, "{out}");
+        let t0 = Instant::now();
+        wait_for("s is back", || back(&s));
+        let took = t0.elapsed();
+        // (The farewell stands for 3 s against the member's own connections; the rest is the
+        // time its reverse links take.)
+        assert!(took < Duration::from_secs(20), "round {round}: {took:?}");
+        // It stays: nobody drops it again, and nobody goes on saying that it left.
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(2) {
+            for n in others {
+                assert!(n.sees(&s_id).is_some(), "round {round}: dropped again after {:?}", t0.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        wait_for("nobody says that s left", || {
+            others
+                .iter()
+                .all(|n| !n.api.cluster.gossip_body()["left"].to_string().contains(&s_id))
+        });
+    }
+}
+
 /// A node with a key store of its own, both under `tmp`.
 fn keyed_in(tmp: &std::path::Path, name: &str, tune: impl FnOnce(&mut ServerOptions)) -> Node {
     let dir = tmp.join(name);
