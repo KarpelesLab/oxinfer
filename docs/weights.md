@@ -23,6 +23,11 @@ done
 For 31B, fetch `model.safetensors.index.json` and the `model-0000N-of-0000M.safetensors` shards instead of `model.safetensors`.
 For speculative decoding also fetch `google/gemma-4-E4B-it-assistant` (160 MB) the same way.
 
+The [Demucs](demucs.md) checkpoints are on no hub: `oxinfer separate` fetches them from Meta's
+server (`dl.fbaipublicfiles.com/demucs/hybrid_transformer/`), the same way (resumable, with the
+progress line), into the cache folder `facebookresearch--demucs`, and checks each against the
+sha256 digits in its name. Offline, they load from that folder.
+
 ## The ATOnline mirror
 
 Repo ids are looked up on the [ATOnline](https://www.atonline.com/) mirror first: its

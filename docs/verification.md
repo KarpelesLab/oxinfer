@@ -45,6 +45,19 @@ LFM3-Omni is compared with the code in its checkpoint too (`tools/ref_lfm3_omni.
 features, audio and image tokens, prompt ids, logits, greedy text, and for spoken replies the
 speech codes and the codec's waveform; see [LFM3-Omni](lfm3.md#agreement-with-the-reference)).
 
+Demucs is compared with the `demucs` package on raw float32 audio (`tools/ref_demucs.py`: one
+forward pass tensor by tensor, or the whole track with its segments, overlap and shifts; see
+[Demucs](demucs.md#accuracy)):
+
+```sh
+./venv/bin/python tools/ref_demucs.py clip clip.f32 --seconds 25
+W=~/.cache/oxinfer/hub/facebookresearch--demucs/955717e8-8726e21a.th
+cargo run --release --example demucs_check -- stages $W seg.f32 ours device=cpu   # seg.f32: 7.8 s at most
+./venv/bin/python tools/ref_demucs.py --demucs ~/src/demucs stages $W seg.f32 ours
+cargo run --release --example demucs_check -- track $W clip.f32 ours.f32 device=cpu
+./venv/bin/python tools/ref_demucs.py --demucs ~/src/demucs track $W clip.f32 ours.f32
+```
+
 Videos are compared as directories of frames (`ffmpeg -i clip.mp4 frames/%05d.png`, then
 `--video frames --frames-fps 24` on both sides), so both read the same pixels.
 
