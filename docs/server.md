@@ -426,7 +426,7 @@ status 499 with `"code": "cancelled"`, or, streamed, an error event (`data: {"er
 
 These endpoints follow the management API's rules: the API key when one is set, JSON bodies and
 the page's own origin for changes, a loopback `Host` on a loopback listener, and read-only (403)
-on a non-loopback listener without a key. Without `web=1` they are not served; the library has
+on a non-loopback listener without a key, except [from the machine itself](#from-the-machine-itself). Without `web=1` they are not served; the library has
 them as `Api::status` (the same JSON), `Api::requests`, `Api::cancel`, `Api::unload`,
 `Api::clear_prompt_cache` and `Api::free_caches`, and `Engine::clear_prompt_cache` for one
 engine; the C API as `oxi_server_status`, `oxi_server_cancel`, `oxi_server_unload_model`,
@@ -457,7 +457,8 @@ curl -s localhost:8080/v1/episodes/chatcmpl-1a21c98f7fe0001/outcome -H 'Content-
 
 Profiles need a loopback listener or `--api-key`, and these endpoints follow the management
 API's rules (the key, a loopback `Host` on a loopback listener, JSON bodies and no cross-site
-requests for changes, read-only without a key on a non-loopback listener). `--learn-dir DIR`
+requests for changes, read-only without a key on a non-loopback listener except
+[from the machine itself](#from-the-machine-itself)). `--learn-dir DIR`
 sets the directory (default `~/.cache/oxinfer/learn`), `--learn-dir none` turns profiles off.
 
 ### opencode
@@ -537,7 +538,8 @@ opencode's `model` (or `small_model`) names the removed model, the answer's `def
 | `POST /api/web/opencode/plugin` | `{"install": true \| false}`: writes or deletes the outcome plugin; answers `{path, changed, installed, message}` |
 
 They follow the management API's rules (the API key, JSON bodies from the page's own origin, a
-loopback `Host` on a loopback listener, read-only without a key on a non-loopback listener), and
+loopback `Host` on a loopback listener, read-only without a key on a non-loopback listener
+except [from the machine itself](#from-the-machine-itself)), and
 since they write to the home directory of the user running the server, they also need a request
 from this machine: a loopback listener, or a client connecting from a loopback address (403,
 `opencode_local_only`). The library has them as `oxinfer::opencode` (`detect`, `Config::add`,
@@ -569,23 +571,36 @@ oxinfer keys revoke alice                      # by name, by id, or by the begin
 ```
 
 `oxinfer keys` asks the running server first (`--server HOST:PORT`, default `127.0.0.1:8080`,
-plain HTTP) as `oxinfer cluster` does, with an admin's rights there: a loopback listener
-started without `--api-key`, or `--api-key KEY` / `$OXINFER_API_KEY` with the server's own key
-or a stored admin key. The web GUI has the same on its [Keys page](web.md#the-keys-page).
-
-**On the machine itself, without a key.** When the server cannot be asked, the command reads and
-writes the store file of this machine directly. Whoever may write that file has the right to,
-by the reasoning that lets `oxinfer cluster secret` read the cluster's state directory. This
-is how a server that listens on a non-loopback address without `--api-key` gets its first
-key, since it refuses every change over HTTP:
+plain HTTP) as `oxinfer cluster` does, with an admin's rights there: from the server's own
+machine no key is needed ([From the machine itself](#from-the-machine-itself)), from anywhere
+else `--api-key KEY` / `$OXINFER_API_KEY` with the server's own key or a stored admin key. The
+web GUI has the same on its [Keys page](web.md#the-keys-page).
 
 ```sh
-# the server: oxinfer web --listen 0.0.0.0:8080 --cluster      (no --api-key)
-oxinfer keys add --name ops --role admin
+# the server: oxinfer serve --listen 0.0.0.0:18520      (no --api-key; the command on its machine)
+oxinfer keys add --name ops --role admin --server 127.0.0.1:18520
+# admin key ops (725a2bae33b1). It is shown this once: only its SHA-256 is stored.
+#
+# This is the server's first key: from now on it takes no request from the network without a
+# key. Before, anyone who could reach it could run inference on its models.
+# oxk-...
+oxinfer keys list --server 127.0.0.1:18520     # this machine goes on without a key
+```
+
+**On the machine itself, without asking the server.** When the server cannot be asked, the
+command reads and writes the store file of this machine directly. Whoever may write that file
+has the right to, by the reasoning that lets `oxinfer cluster secret` read the cluster's state
+directory. This is how keys are made while no server runs, and for a server started with
+`--no-local-admin` (behind a proxy on its machine), which takes no request of its machine
+without a key and so cannot be asked for its first one:
+
+```sh
+# the server: oxinfer serve --listen 0.0.0.0:18530 --no-local-admin
+oxinfer keys add --name ops --role admin --server 127.0.0.1:18530
 # [the store ~/.cache/oxinfer/keys/keys.json on this machine, directly (the server at
-#  127.0.0.1:8080 refuses changes over HTTP: it listens on a non-loopback address and has no key yet)]
-# admin key ops (53eefd65ebd2). It is shown this once: only its SHA-256 is stored.
-# The server at 127.0.0.1:8080 has taken the key in, and tells its cluster.
+#  127.0.0.1:18530 refuses changes over HTTP: it listens on a non-loopback address and has no key yet)]
+# admin key ops (6b3c7547daf2). It is shown this once: only its SHA-256 is stored.
+# The server at 127.0.0.1:18530 has taken the key in, and tells its cluster.
 #
 # This is the store's first key: the server takes no request from the network without a key
 # from the moment it has taken this one in (5 seconds at most). ...
@@ -632,7 +647,8 @@ curl -s localhost:8080/v1/keys -H 'Content-Type: application/json' -d '{"name": 
 
 These three follow the management API's rules (JSON bodies, the page's own origin, a loopback
 `Host` on a loopback listener) and are an admin's only; they are not served over a cluster
-link. In the library: `Api::add_key`, `Api::revoke_key`, `Api::keys`, `Api::key_needed`.
+link. `"loopback"` in the answer says whether the server listens on loopback addresses only,
+not where the request came from. In the library: `Api::add_key`, `Api::revoke_key`, `Api::keys`, `Api::key_needed`.
 
 **A key** is `oxk-` and 43 characters: 32 bytes from the operating system's generator, in
 base64url. The server keeps its SHA-256 and nothing else of it, so a key can be shown once and
@@ -662,21 +678,83 @@ is one a killed writer left, and is removed. Revoked keys stay in the file (see
 
 **Who a request is.**
 
-| The server | A request without a key | With a key |
+| The request | Without a key | With a key |
 |---|---|---|
-| started with `--api-key` | refused (401), on a loopback listener too, as before | `--api-key`'s: an admin. A stored key: its role. Anything else: 401 |
-| no `--api-key`, a loopback listener | an admin's, as before, whether the store has keys or not | a stored key: its role. A revoked or unknown `oxk-...` key: 401 once the store holds a key. Any other value (the placeholder an OpenAI client sends): passed over, as before |
-| no `--api-key`, a non-loopback listener, no stored key | inference and reads for anyone, every change refused (403 `read_only`), as before | passed over, as before |
-| no `--api-key`, a non-loopback listener, a stored key | refused (401: "this server has API keys") | a stored key: its role. Anything else: 401 |
+| from the machine itself (a connection from a loopback address), on any listener, with or without `--api-key`, with or without stored keys | an admin's | `--api-key`'s: an admin. A stored key: its role. A revoked or unknown `oxk-...` key: 401 once the store holds a key. Any other value (the placeholder an OpenAI client sends): passed over, so an admin's |
+| from the network, the server started with `--api-key` | refused (401) | `--api-key`'s: an admin. A stored key: its role. Anything else: 401 |
+| from the network, no `--api-key`, no stored key | inference and reads for anyone, every change refused (403 `read_only`), as before | passed over, as before |
+| from the network, no `--api-key`, a stored key | refused (401: "this server has API keys") | a stored key: its role. Anything else: 401 |
 
-So **the first stored key closes a non-loopback listener to requests without a key**; before
+"From the network" is every request that is not from the machine itself, and, with
+`--no-local-admin`, every request (below). A server whose listeners are all on loopback
+addresses has no network to speak of: its requests are the first row, as before.
+
+So **the first stored key closes a server to requests from the network without a key**; before
 it, anyone who could reach the server could run inference on its models. `oxinfer keys add`
-and the GUI say so when they make that key. A loopback listener stays open to its own machine.
-Revoking every key does not open the listener again: a store that has held a key keeps the
-door closed. A server without `--api-key` on a non-loopback address cannot be given its first
-key over HTTP (every change is refused there): `oxinfer keys add` on its own machine writes it
-to the store (above), or the key is made on a member of its cluster. `--api-key` itself is not
-in the store, not in the list, not sent to a cluster, and changes only with a restart.
+and the GUI say so when they make that key. The machine itself stays let in.
+Revoking every key does not open the server again: a store that has held a key keeps the
+door closed. A server without `--api-key` on a non-loopback address is given its first key
+from its own machine (`oxinfer keys add` there, or the GUI at `http://localhost:PORT`), or the
+key is made on a member of its cluster; from the network every change is refused. `--api-key`
+itself is not in the store, not in the list, not sent to a cluster, and changes only with a
+restart.
+
+#### From the machine itself
+
+A server is managed from the machine it runs on without a key: a request whose connection
+comes from a loopback address (`127.0.0.0/8`, `::1`) is an admin's, whatever address the
+server listens on, with or without `--api-key`, with or without stored keys. That is `oxinfer
+cluster` and `oxinfer keys` with their default `--server 127.0.0.1:8080`, the GUI opened at
+`http://localhost:8080`, `curl localhost:8080/...`. Until 0.0.28 only a server whose every
+listener was on loopback, started without `--api-key`, was open to its machine: one on
+`0.0.0.0` refused every change from it (and, from its first stored key on, every request:
+401 "this server has API keys: a request from the network needs one" to `curl
+http://127.0.0.1:8080/...` on the machine), and one with `--api-key` wanted the key from it.
+
+What counts is the address of the TCP connection as the listener accepted it, over plain HTTP
+and over TLS alike. No header can make a request local, and several make it not local. A
+request is taken for a client of the network when:
+
+- its connection comes from any other address, an address of this machine's own interfaces
+  included (`curl http://192.168.0.5:8080/` on the machine `192.168.0.5` is not local);
+- it carries a header by which a proxy names the client it speaks for: `X-Forwarded-For`,
+  `Forwarded`, `X-Real-IP`, `Via`, `X-Forwarded-Host`, `X-Forwarded-Proto`,
+  `X-Forwarded-Server`, `CF-Connecting-IP`, `True-Client-IP`. Only their presence is looked
+  at; no address is read from them, here or anywhere else in the server;
+- its `Host` is not a loopback name (`localhost`, `*.localhost`, a loopback address): what a
+  proxy that keeps the client's `Host` sends, and what a page of another site sends when its
+  name resolves to 127.0.0.1 (DNS rebinding);
+- a browser sent it for a page of another site (an `Origin` that is not the server's own);
+- another oxinfer server passed it on (`X-Oxinfer-Forwarded`: a `--peer` front on the same
+  machine sends on the requests of its own clients), or it came over a cluster link (a
+  member's requests have the rights of a member, and the keys and the membership are not
+  served to one).
+
+A key that a request from the machine does give is still what it is: a user key's request is
+a user's, and an `oxk-` key that is unknown or revoked is refused.
+
+**`--no-local-admin`** (`local_admin=0`) turns all of this off, for a server behind a reverse
+proxy on the same machine: every client of the proxy then comes from a loopback address, and
+a proxy that adds none of the headers above and sends a loopback `Host` (nginx's `proxy_pass
+http://127.0.0.1:8080` with nothing else set does both) cannot be told from the operator's own
+shell. With the option, precisely:
+
+- no request is the machine's own: a connection from a loopback address is a client like any
+  other, and the rows "from the network" of the table apply to it;
+- so with `--api-key` or a stored key it needs a key (401, and the message adds "this server
+  was started with --no-local-admin, so requests from its own machine need a key too"), and
+  without any key it may read and run inference and change nothing (403 `read_only`, the
+  message naming the option);
+- a server whose listeners are all on loopback addresses is treated the same way, as a
+  listener beyond the machine: it is the proxy's clients that reach it. It also stops
+  refusing a `Host` that is not a loopback name, which is what those clients send;
+- its first key comes from `--api-key`, from `oxinfer keys add` on its machine, which writes
+  the store when the server refuses (above), or from a member of its cluster. `oxinfer
+  cluster` takes `--api-key`, and says so when it is refused.
+
+**What this does not cover.** Without `--no-local-admin`, the clients of such a proxy on the
+same machine are admins. No real proxy was tried: the option's effect is checked with requests
+from loopback addresses. Every user of the machine is local too.
 
 **What a user key may do.**
 
@@ -758,11 +836,36 @@ the 20 revocations and the last value of the last use are in the file and in the
 the lock taken out, the same test loses keys in 10 runs of 10); a server on a non-loopback
 address refusing `POST /v1/keys`, then accepting an admin key written to its store, asking
 for a key from then on, and refusing a key revoked in its store; a server that is shown no
-key closing the network by its tick alone. The `oxinfer keys` command itself has no automated
+key closing the network by its tick alone. For requests from the machine itself
+(`this_machine_manages_a_server_open_to_the_network`, requests handed to the server with a
+connection's address; `a_connection_from_this_machine_manages`, real connections in plain HTTP
+and under TLS): on a server on `0.0.0.0` without a key, six management endpoints let in from
+four loopback addresses (IPv4, IPv6, IPv4 mapped into IPv6) and refused `read_only` from five
+others and without an address; refused with each of nine proxy headers, with the forwarded
+mark, with three other `Host` values, from another site's page, over a cluster link, and from
+the machine's own non-loopback addresses (where the system lists them: Linux); the first key
+made over HTTP from the machine, then 401 from the network and the machine still let in
+without one (the case of a member that got its first key by replication), a user key and an
+unknown `oxk-` key being what they are from there too; a server with `--api-key`, on `0.0.0.0`
+and on loopback, letting its machine in without the key, with a placeholder and with the key,
+and nobody else without; with `local_admin=0`, on `0.0.0.0` and on loopback, with a stored
+key, with `--api-key`, with both and with neither: a loopback connection read-only or 401 like
+any other, the 401 naming the option, the admin key let in, a foreign `Host` accepted on the
+loopback listener. The `oxinfer keys` command itself has no automated
 test: its fallback, messages and timings were checked by hand, on two servers of one machine
 as above (`add` as the first key, `add`, `list` and `revoke` without a key, `add` and `list`
 with the admin key through the server, a wrong `--api-key` and a `--server` elsewhere being
-errors). By hand, with the release-profile binary
+errors), and again with requests from the machine let in, on four `oxinfer serve` processes
+of one machine (x86-64 Linux, one run; three on `0.0.0.0`, one on `127.0.0.1`): without a key,
+and with `--api-key` and none given, `add` made the first key through the server and `list`
+went on without one, `curl http://127.0.0.1:PORT/v1/cluster` answered 200 once the store held
+a key and the same request to the machine's LAN address 401; with `--no-local-admin`, `oxinfer
+cluster enable` was refused (403, then 401 once a key existed, each naming the option and
+asking for `--api-key`), `add` wrote the store and the server took the key in; on the loopback
+listener with `--no-local-admin` and no key, `cluster enable` was refused and `/v1/models`
+answered. The GUI was
+not opened from the machine of a server on `0.0.0.0` to see its controls enabled: what the
+page reads (`admin` of `/api/web/info`) is in the tests. By hand, with the release-profile binary
 and Qwen3.5-0.8B on the CPU: the three commands above, the file's mode, a user key's chat
 request loading the model, and its 404 and 403 answers. Not checked: any model kind other than
 chat under a user key beyond the refusal or acceptance of its endpoint (no image, speech,
@@ -824,10 +927,12 @@ Two things stay open to everyone over plain HTTP: `GET /v1/cluster/hello`, which
 the address it was given before it has a link (it tells the cluster port and whether the
 server takes TLS, nothing else), and the certificate authority's challenge file (below).
 `--allow-plain-http` (`allow_plain_http=1`) serves everyone in plain HTTP, for a server behind
-a reverse proxy that does the TLS. The client's address is the connection's: no
-`X-Forwarded-For` or `Forwarded` header is read, here or anywhere else in the server, so a
-proxy on another machine is a client that is not local unless that option is set, and one on
-the same machine is local.
+a reverse proxy that does the TLS. The client's address is the connection's: no address is
+read from an `X-Forwarded-For` or `Forwarded` header, here or anywhere else in the server, so
+for plain HTTP a proxy on another machine is a client that is not local unless that option is
+set, and one on the same machine is local. (Whether a request needs a key is another question:
+[From the machine itself](#from-the-machine-itself), and `--no-local-admin` for a server behind
+a proxy on its machine.)
 
 **Several listeners.** `--listen ADDR:PORT` is repeatable (`listen_more` after the first, or
 `"listen": [...]` in a configuration file): every listener serves the same API, GUI and
@@ -1053,7 +1158,7 @@ reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `
 `--opencode-context N|none` (the cap on the context written to [opencode](#opencode)'s entries),
 `--thinking-key KEY` (the key of [thinking signatures](#anthropic-messages-api)),
 `--listen ADDR:PORT[,public=N]` (repeatable), `--tls-cert FILE --tls-key FILE`, `--tls-dir DIR|none`, `--no-tls`,
-`--allow-plain-http`, `--tls-name NAME`, `--public-ip ADDR`, `--no-acme`, `--acme-directory URL` ([HTTPS](#https); `--self-signed` is
+`--allow-plain-http`, `--no-local-admin` ([From the machine itself](#from-the-machine-itself)), `--tls-name NAME`, `--public-ip ADDR`, `--no-acme`, `--acme-directory URL` ([HTTPS](#https); `--self-signed` is
 accepted and changes nothing: it is what a server without `--tls-cert` has), `--workers N` (connections served
 at once, default 32), `--quiet`; `web=1` (the key of `ServerOptions` and `oxi_server_new`; what `oxinfer web` sets) also serves the [web GUI](web.md) and its `/api/web/` management API, whose release check (at most one anonymous request to GitHub an hour, made when the GUI asks and, in `oxinfer serve` / `oxinfer web`, by the server itself, which then installs a newer release once idle and restarts into it; [Updates](web.md#updates)) `--no-update-check` / `update_check=0` turns off, and `--no-auto-update` / `auto_update=0` keeps without the unasked install (`update_feed=FILE_OR_URL` reads the release from elsewhere; a server made through the library or the C API is never replaced). Media URLs in requests may be `data:` URLs or `http(s)://` URLs,
 which the server fetches (`--no-remote-media` turns that off); local paths and `file://` URLs

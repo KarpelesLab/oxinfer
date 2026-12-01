@@ -30,7 +30,7 @@ oxinfer web --model qwen=Qwen/Qwen3.5-0.8B,quant=q8 --memory-gb 24
 
 and the other options of [`oxinfer serve`](server.md) (`--memory-gb`, `--idle-unload`,
 `--no-auto-models`, `--cache-dir`, `--threads`,
-`--cors`, `--tls-cert` / `--tls-key`, `--no-tls`, `--allow-plain-http`, `--preload`, `--quiet`,
+`--cors`, `--tls-cert` / `--tls-key`, `--no-tls`, `--allow-plain-http`, `--no-local-admin`, `--preload`, `--quiet`,
 ...). The GUI is served over `https://` on the same port as `http://` ([HTTPS](server.md#https)): a
 browser that is not on the machine or its local network is redirected to `https://`, where the
 certificate is self-signed unless the server has another (the browser warns once: compare the
@@ -387,14 +387,21 @@ version, the models it can use and their load state, and is refused everything e
   KEY is that key or a [stored key](server.md#api-keys): an admin key, which does everything, or
   a user key, which runs inference on the downloaded models and reads `status` and `models` here.
   Once the store holds a key, a non-loopback listener needs one for every request even without
-  `--api-key`.
+  `--api-key`. Not from the machine the server runs on: a request from there (the GUI at
+  `http://localhost:PORT`) needs no key in either case, unless the server was started with
+  `--no-local-admin` ([From the machine itself](server.md#from-the-machine-itself)).
 - **Non-loopback without a key: read-only.** Bound to an address other than loopback
   (`--host 0.0.0.0`, a LAN address) without an API key (no `--api-key` and no stored key),
   `oxinfer web` prints a warning and the
   management API refuses every change with 403 (`"code": "read_only"`): no downloads, deletions,
-  loads, unloads, cancels, prompt-cache clearing or updates, from anyone. Listing the catalog, the
-  cache, the status and the requests in flight still works, and so
-  do `/v1` and the models listed with `--model`. Set a key to manage models remotely.
+  loads, unloads, cancels, prompt-cache clearing or updates, from anyone on the network. Listing
+  the catalog, the cache, the status and the requests in flight still works, and so
+  do `/v1` and the models listed with `--model`. Set a key to manage models remotely. The
+  machine the server runs on manages it without one: for a request from there to
+  `http://localhost:PORT` (not to the machine's other addresses) the changes are accepted and
+  `admin` of `/api/web/info` and `/api/web/status` is true, which is what the page enables
+  its controls by ([From the machine itself](server.md#from-the-machine-itself); the page
+  itself was not opened to check).
 - **Cross-site requests.** Requests that change something (POST, DELETE) must be JSON (a plain
   HTML form or a `text/plain` fetch from another site cannot set that type without a CORS
   preflight, which the server does not grant unless `--cors` says so), and when the browser sends

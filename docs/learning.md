@@ -168,7 +168,8 @@ use of them after a start.
 These endpoints follow the [management API's rules](web.md#management-api): the API key when one
 is set, a loopback `Host` on a loopback listener; changes (`POST`, `DELETE`) take
 `Content-Type: application/json`, are refused from another site's page, and are refused (403,
-`read_only`) on a non-loopback listener without a key.
+`read_only`) on a non-loopback listener without a key, except
+[from the machine itself](server.md#from-the-machine-itself).
 
 ## For agent harnesses
 
