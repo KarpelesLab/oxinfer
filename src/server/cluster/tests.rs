@@ -2617,6 +2617,101 @@ fn a_full_address_list_makes_room() {
     assert!(now.contains(&"192.0.2.101:9".to_string()));
 }
 
+/// Members whose cluster port changed, seen from a member that cannot be told by a list it
+/// trusts: members of the release before members told one another of their changes (as
+/// oxinfer 0.0.27), one that can be dialed and one that cannot (another network: reverse
+/// links only), and a current one that cannot be dialed. They change port while the member
+/// runs, and again while it is stopped: started on a state file that holds their old
+/// addresses, it uses the one at the address its connections come from, and the two others
+/// over the links they keep open to it. A member that never gets a link to another still shows
+/// what that one says of itself in its polls.
+#[test]
+fn members_on_changed_ports_seen_from_a_member_that_restarts() {
+    let mut tidy = Tidy(Vec::new());
+    let mut dir = |tag: &str| {
+        let d = state_dir(tag);
+        tidy.0.push(d.clone());
+        d
+    };
+    let (x_dir, s_dir, g_dir, h_dir) = (dir("x"), dir("s"), dir("g"), dir("h"));
+    let old = |o: &mut ServerOptions| o.cluster.no_push = true;
+    let old_deaf = |o: &mut ServerOptions| {
+        o.cluster.no_push = true;
+        o.cluster.deaf = true;
+    };
+    let deaf = |o: &mut ServerOptions| o.cluster.deaf = true;
+    let mut x = node_in(x_dir.clone(), "", |_| {});
+    let mut s = node_in(s_dir.clone(), "", old);
+    let mut g = node_in(g_dir.clone(), "", old_deaf);
+    let mut h = node_in(h_dir.clone(), "", deaf);
+    for n in [&s, &g, &h] {
+        n.join(&x);
+    }
+    let (s_id, g_id, h_id) = (s.id(), g.id(), h.id());
+    // Up for x: s at an address, the two others over their reverse links.
+    let direct = |x: &Node, id: &str, port: u16| at_port(x, id, port, true);
+    let reversed =
+        |x: &Node, id: &str| x.sees(id).is_some_and(|m| m["state"] == "up") && reverse_row(x, id).is_some_and(|r| r["preferred"] == true);
+    let all = |x: &Node, s: &Node, g: &Node, h: &Node| {
+        up(x, s) && direct(x, &s_id, cluster_port(s)) && reversed(x, &g_id) && reversed(x, &h_id) && up(s, x) && up(g, x) && up(h, x)
+    };
+    wait_for("x reaches the three", || all(&x, &s, &g, &h));
+
+    // They change port while x runs.
+    let ports = [cluster_port(&s), cluster_port(&g), cluster_port(&h)];
+    s.stop();
+    g.stop();
+    h.stop();
+    let taken: Vec<Squat> = ports.iter().map(|p| squat(*p)).collect();
+    let mut s = node_in(s_dir.clone(), "", old);
+    let mut g = node_in(g_dir.clone(), "", old_deaf);
+    let mut h = node_in(h_dir.clone(), "", deaf);
+    assert!(cluster_port(&s) != ports[0] && cluster_port(&g) != ports[1] && cluster_port(&h) != ports[2]);
+    wait_for("x reaches the three on their new ports", || all(&x, &s, &g, &h));
+    drop(taken);
+
+    // And again while x is stopped: it starts on a state file with their addresses of before.
+    let ports = [cluster_port(&s), cluster_port(&g), cluster_port(&h)];
+    x.stop();
+    s.stop();
+    g.stop();
+    h.stop();
+    let taken: Vec<Squat> = ports.iter().map(|p| squat(*p)).collect();
+    let s = node_in(s_dir.clone(), "", old);
+    let g = node_in(g_dir.clone(), "", old_deaf);
+    let h = node_in(h_dir.clone(), "", deaf);
+    assert!(cluster_port(&s) != ports[0] && cluster_port(&g) != ports[1] && cluster_port(&h) != ports[2]);
+    assert!(
+        saved_members(&x_dir)
+            .iter()
+            .any(|m| m.0 == s_id && m.1.iter().all(|a| a.ends_with(&format!(":{}", ports[0])))),
+        "{:?}",
+        saved_members(&x_dir)
+    );
+    let x = node_in(x_dir.clone(), "", |_| {});
+    wait_for("x, started again, reaches the three", || all(&x, &s, &g, &h));
+    // Each is shown with what it says of itself, and none at the port it left.
+    for (id, port) in [(&s_id, ports[0]), (&g_id, ports[1]), (&h_id, ports[2])] {
+        let m = x.sees(id).unwrap();
+        assert_eq!(m["version"], env!("CARGO_PKG_VERSION"), "{m}");
+        wait_for("the address of before is gone", || !at_port(&x, id, port, false));
+    }
+    drop(taken);
+
+    // A member x never gets a link to (it takes no connection and opens no reverse link: the
+    // protocol before them) polls x, and x shows what its polls say of it.
+    let u = node_in(dir("u"), "", |o| {
+        o.cluster.deaf = true;
+        o.cluster.protocol = Some((1, 1));
+    });
+    u.join(&x);
+    wait_for("x shows the member it cannot reach, with its version", || {
+        x.sees(&u.id())
+            .is_some_and(|m| m["state"] == "unreachable" && m["version"] == env!("CARGO_PKG_VERSION") && m["name"].is_string())
+    });
+    assert!(!reaches(&x, &u));
+}
+
 /// A node with a key store of its own, both under `tmp`.
 fn keyed_in(tmp: &std::path::Path, name: &str, tune: impl FnOnce(&mut ServerOptions)) -> Node {
     let dir = tmp.join(name);

@@ -981,12 +981,14 @@ impl Peer {
     }
 
     /// What a member said of itself with its own poll of this server (`node` of its `POST
-    /// /v1/cluster/gossip`): taken as its answer to a poll would be, while it answers this
-    /// server's polls (whether it can be reached from here is this server's own finding).
+    /// /v1/cluster/gossip`): taken as its answer to a poll would be. Also while this server
+    /// has no link to it: what it is (its name, version, addresses, models) is then known and
+    /// shown, though nothing is sent to it; whether it can be reached from here stays this
+    /// server's own finding, and it is not "up" by this.
     pub(crate) fn pushed(&self, node: &Value) -> bool {
         let Some(info) = parse_info(node) else { return false };
         let mut st = lock(&self.st);
-        if !st.up || self.is_gone() {
+        if self.is_gone() {
             return false;
         }
         self.ingest(&mut st, info);
