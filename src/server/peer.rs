@@ -1267,10 +1267,14 @@ impl Peer {
             Ok(r) => r,
             Err((connected, e)) => {
                 let change = fail(&mut lock(&self.st), connected, format!("unreachable ({e})"));
-                // Gone (nothing listens there), or silent for too long: the requests forwarded
-                // to it will get no answer.
+                // Silent for too long: the requests forwarded to it will get no answer. (Not at
+                // the first poll that cannot connect: a request in flight has a connection of
+                // its own, which says so itself when the peer's process is gone, and a link
+                // that fails for a moment, or changes between an address and reverse links,
+                // is not the request's end.)
+                let _ = connected;
                 let stalled = lock(&self.st).silent_since.is_some_and(|t| t.elapsed() > STALLED);
-                if !connected || stalled {
+                if stalled {
                     self.end_flights();
                 }
                 return change;
