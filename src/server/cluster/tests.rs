@@ -1168,6 +1168,12 @@ fn a_split_goes_to_the_pair_with_the_best_link() {
     wait_for("a sees it split", || {
         model_of(&catalogue(&a), "q").is_some_and(|x| x["state"] == "split")
     });
+    // (a knows of the split before its next poll of the front says the model is loaded there;
+    // asked in between, it would plan the load anew.)
+    wait_for("a sees it loaded at the front", || {
+        let (_, r) = post(a.addr(), "/v1/cluster/models/place", ask.clone());
+        r["load"][0]["id"] == front.id() && r["load"][0]["how"] == "loaded"
+    });
     let (status, r) = post(a.addr(), "/v1/cluster/models/load", ask);
     assert!(
         status == 200 && r["member"]["id"] == front.id() && r["how"] == "loaded",
