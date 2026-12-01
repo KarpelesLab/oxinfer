@@ -5,7 +5,12 @@
 //!
 //! Weights load from a diffusers folder (`transformer/`, split `to_q`/`to_k`/`to_v`) or from the
 //! original BFL layout (fused `qkv` / `linear1`, e.g. GGUF files), split into the same layers.
+//!
+//! Chroma (`ChromaTransformer2DModel`, see [`super::chroma`]) is the same network without the
+//! modulation layers, the timestep / guidance / pooled-text embedders: its modulation vectors
+//! come from one small approximator network, and its attention takes a token mask.
 
+use super::chroma::{ApproxConfig, Approximator};
 use super::rope::Rope;
 use super::weights::{Dense, Loader, forward_many};
 use crate::kernels::{for_chunks, gelu_tanh};
@@ -28,6 +33,8 @@ pub struct Config {
     pub guidance_embeds: bool,
     pub axes: Vec<usize>,
     pub theta: f64,
+    /// Chroma: the approximator that replaces the modulation layers and embedders.
+    pub chroma: Option<ApproxConfig>,
 }
 
 impl Config {
@@ -40,6 +47,19 @@ impl Config {
         if u("patch_size", 1) != 1 {
             bail!("patch_size {} is not supported", u("patch_size", 1));
         }
+        // Another Chroma transformer class is another network.
+        let class = c["_class_name"].as_str().unwrap_or("");
+        if class.starts_with("Chroma") && class != "ChromaTransformer2DModel" {
+            bail!("{class} is not supported (ChromaTransformer2DModel is)");
+        }
+        let chroma = (class == "ChromaTransformer2DModel").then(|| {
+            let d = ApproxConfig::default();
+            ApproxConfig {
+                channels: u("approximator_num_channels", d.channels),
+                hidden: u("approximator_hidden_dim", d.hidden),
+                layers: u("approximator_layers", d.layers),
+            }
+        });
         let in_channels = u("in_channels", 64);
         Ok(Self {
             in_channels,
@@ -56,6 +76,7 @@ impl Config {
                 .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
                 .unwrap_or_else(|| vec![16, 56, 56]),
             theta: 10000.0,
+            chroma,
         })
     }
 }
@@ -71,8 +92,9 @@ pub enum Layout {
 /// A double-stream block: separate modulation, projections and MLPs for the image and text
 /// tokens, one joint attention over `[text; image]`.
 pub struct DoubleBlock<'a> {
-    img_mod: Dense<'a>,
-    txt_mod: Dense<'a>,
+    /// The modulation layers (None in Chroma, whose modulations are given: [`Self::forward_mods`]).
+    img_mod: Option<Dense<'a>>,
+    txt_mod: Option<Dense<'a>>,
     img_qkv: Vec<Dense<'a>>,
     txt_qkv: Vec<Dense<'a>>,
     norms: [Vec<f32>; 4], // img q, img k, txt q, txt k
@@ -87,7 +109,8 @@ pub struct DoubleBlock<'a> {
 /// A single-stream block over the joint sequence: one modulation, q / k / v and the MLP input
 /// from the same normalized activations, attention and MLP outputs projected together.
 pub struct SingleBlock<'a> {
-    modl: Dense<'a>,
+    /// The modulation layer (None in Chroma).
+    modl: Option<Dense<'a>>,
     /// q, k, v, mlp-in: all reading the same normalized input.
     proj: Vec<Dense<'a>>,
     norms: [Vec<f32>; 2],
@@ -100,6 +123,11 @@ impl<'a> DoubleBlock<'a> {
     /// Block `i` (`transformer_blocks.{i}` / `double_blocks.{i}`) of a `heads` x `head_dim`
     /// model; the matrices are quantized as the loader says.
     pub fn load(ld: &Loader<'a>, layout: Layout, i: usize, heads: usize, head_dim: usize) -> Result<Self> {
+        Self::load_with(ld, layout, i, heads, head_dim, true)
+    }
+
+    /// [`Self::load`]; without `modulated`, a block that has no modulation layers (Chroma).
+    pub fn load_with(ld: &Loader<'a>, layout: Layout, i: usize, heads: usize, head_dim: usize, modulated: bool) -> Result<Self> {
         let d = heads * head_dim;
         let bfl = layout == Layout::Bfl;
         let (dp, bp) = (format!("transformer_blocks.{i}"), format!("double_blocks.{i}"));
@@ -119,8 +147,10 @@ impl<'a> DoubleBlock<'a> {
             })
         };
         Ok(Self {
-            img_mod: ld.dense(&p("norm1.linear", "img_mod.lin"), true)?,
-            txt_mod: ld.dense(&p("norm1_context.linear", "txt_mod.lin"), true)?,
+            img_mod: modulated.then(|| ld.dense(&p("norm1.linear", "img_mod.lin"), true)).transpose()?,
+            txt_mod: modulated
+                .then(|| ld.dense(&p("norm1_context.linear", "txt_mod.lin"), true))
+                .transpose()?,
             img_qkv: qkv(["attn.to_q", "attn.to_k", "attn.to_v"], "img_attn.qkv")?,
             txt_qkv: qkv(["attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj"], "txt_attn.qkv")?,
             norms: [
@@ -151,8 +181,10 @@ impl<'a> DoubleBlock<'a> {
 
     /// The block's linear layers (weight streaming: their memory ranges).
     pub fn lins(&self) -> Vec<&Dense<'a>> {
-        [&self.img_mod, &self.txt_mod, &self.img_out, &self.txt_out]
+        [&self.img_out, &self.txt_out]
             .into_iter()
+            .chain(&self.img_mod)
+            .chain(&self.txt_mod)
             .chain(&self.img_qkv)
             .chain(&self.txt_qkv)
             .chain(&self.img_mlp)
@@ -166,9 +198,10 @@ impl<'a> DoubleBlock<'a> {
         let [tq, tk, tv] = &mut self.txt_qkv[..] else { unreachable!() };
         let [im0, im1] = &mut self.img_mlp;
         let [tm0, tm1] = &mut self.txt_mlp;
-        vec![
-            ("norm1.linear", &mut self.img_mod),
-            ("norm1_context.linear", &mut self.txt_mod),
+        let mut v: Vec<(&'static str, &mut Dense<'a>)> = Vec::new();
+        v.extend(self.img_mod.as_mut().map(|l| ("norm1.linear", l)));
+        v.extend(self.txt_mod.as_mut().map(|l| ("norm1_context.linear", l)));
+        v.extend([
             ("attn.to_q", iq),
             ("attn.to_k", ik),
             ("attn.to_v", iv),
@@ -181,7 +214,8 @@ impl<'a> DoubleBlock<'a> {
             ("ff.net.2", im1),
             ("ff_context.net.0.proj", tm0),
             ("ff_context.net.2", tm1),
-        ]
+        ]);
+        v
     }
 
     /// The QK norm weights under their diffusers names.
@@ -198,11 +232,34 @@ impl<'a> DoubleBlock<'a> {
     /// Updates the image (`hi`, `[n_img, d]`) and text (`ht`, `[n_txt, d]`) streams. `st` is
     /// SiLU of the conditioning vector; `rope` covers `n_txt + n_img` tokens, text first.
     pub fn forward(&self, hi: &mut [f32], n_img: usize, ht: &mut [f32], n_txt: usize, st: &[f32], rope: &Rope) {
+        let (mi, mt) = self.modulations(st);
+        self.forward_mods(hi, n_img, ht, n_txt, &mi, &mt, None, rope);
+    }
+
+    /// The image and text modulations (`6 d` each) from `st`.
+    fn modulations(&self, st: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let l = |m: &Option<Dense>| m.as_ref().expect("a block without modulation layers").forward_vec(st);
+        (l(&self.img_mod), l(&self.txt_mod))
+    }
+
+    /// [`Self::forward`] with the modulations given: `mi` (image) and `mt` (text) hold
+    /// `[shift, scale, gate]` of the attention then of the MLP (`6 d`). `mask`, one value per
+    /// token of `[text; image]`, adds `mask[i] * mask[j]` to the attention scores (Chroma).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_mods(
+        &self,
+        hi: &mut [f32],
+        n_img: usize,
+        ht: &mut [f32],
+        n_txt: usize,
+        mi: &[f32],
+        mt: &[f32],
+        mask: Option<&[f32]>,
+        rope: &Rope,
+    ) {
         let d = self.heads * self.head_dim;
         let nt = n_txt + n_img;
-        let mi = self.img_mod.forward_vec(st);
-        let mt = self.txt_mod.forward_vec(st);
-        let (mi, mt) = (chunks(&mi, d), chunks(&mt, d));
+        let (mi, mt) = (chunks(mi, d), chunks(mt, d));
         // [0] shift, [1] scale, [2] gate (attention), [3..6] the same for the MLP.
         let xi = ln_mod(hi, n_img, mi[1], mi[0]);
         let xt = ln_mod(ht, n_txt, mt[1], mt[0]);
@@ -221,7 +278,7 @@ impl<'a> DoubleBlock<'a> {
         drop((xi, xt));
         rope.apply(&mut q, self.heads);
         rope.apply(&mut k, self.heads);
-        let a = crate::sd::ops::attention(&q, &k, &v, nt, nt, self.heads, self.head_dim, false);
+        let a = attend(&q, &k, &v, nt, self.heads, self.head_dim, mask);
         drop((q, k, v));
         let (at, ai) = a.split_at(n_txt * d);
         gated_add(hi, &self.img_out.forward(ai, n_img), mi[2]);
@@ -238,6 +295,11 @@ impl<'a> DoubleBlock<'a> {
 impl<'a> SingleBlock<'a> {
     /// Block `i` (`single_transformer_blocks.{i}` / `single_blocks.{i}`).
     pub fn load(ld: &Loader<'a>, layout: Layout, i: usize, heads: usize, head_dim: usize) -> Result<Self> {
+        Self::load_with(ld, layout, i, heads, head_dim, true)
+    }
+
+    /// [`Self::load`]; without `modulated`, a block that has no modulation layer (Chroma).
+    pub fn load_with(ld: &Loader<'a>, layout: Layout, i: usize, heads: usize, head_dim: usize, modulated: bool) -> Result<Self> {
         let d = heads * head_dim;
         let bfl = layout == Layout::Bfl;
         let (dp, bp) = (format!("single_transformer_blocks.{i}"), format!("single_blocks.{i}"));
@@ -262,7 +324,7 @@ impl<'a> SingleBlock<'a> {
             })
         };
         Ok(Self {
-            modl: ld.dense(&p("norm.linear", "modulation.lin"), true)?,
+            modl: modulated.then(|| ld.dense(&p("norm.linear", "modulation.lin"), true)).transpose()?,
             proj,
             norms: [norm("attn.norm_q", "norm.query_norm")?, norm("attn.norm_k", "norm.key_norm")?],
             out: ld.dense(&p("proj_out", "linear2"), true)?,
@@ -277,20 +339,22 @@ impl<'a> SingleBlock<'a> {
 
     /// The block's linear layers.
     pub fn lins(&self) -> Vec<&Dense<'a>> {
-        [&self.modl, &self.out].into_iter().chain(&self.proj).collect()
+        [&self.out].into_iter().chain(&self.modl).chain(&self.proj).collect()
     }
 
     /// Every linear layer under its diffusers module name (below `single_transformer_blocks.{i}.`).
     pub fn named_mut(&mut self) -> Vec<(&'static str, &mut Dense<'a>)> {
         let [q, k, v, m] = &mut self.proj[..] else { unreachable!() };
-        vec![
-            ("norm.linear", &mut self.modl),
+        let mut l: Vec<(&'static str, &mut Dense<'a>)> = Vec::new();
+        l.extend(self.modl.as_mut().map(|l| ("norm.linear", l)));
+        l.extend([
             ("attn.to_q", q),
             ("attn.to_k", k),
             ("attn.to_v", v),
             ("proj_mlp", m),
             ("proj_out", &mut self.out),
-        ]
+        ]);
+        l
     }
 
     /// The QK norm weights under their diffusers names.
@@ -301,9 +365,15 @@ impl<'a> SingleBlock<'a> {
 
     /// Updates the joint sequence `h` (`[nt, d]`, text first).
     pub fn forward(&self, h: &mut [f32], nt: usize, st: &[f32], rope: &Rope) {
+        let m = self.modl.as_ref().expect("a block without a modulation layer").forward_vec(st);
+        self.forward_mods(h, nt, &m, None, rope);
+    }
+
+    /// [`Self::forward`] with the modulation given: `m` holds `[shift, scale, gate]` (`3 d`);
+    /// `mask` as in [`DoubleBlock::forward_mods`].
+    pub fn forward_mods(&self, h: &mut [f32], nt: usize, m: &[f32], mask: Option<&[f32]>, rope: &Rope) {
         let d = self.heads * self.head_dim;
-        let m = self.modl.forward_vec(st);
-        let m = chunks(&m, d);
+        let m = chunks(m, d);
         let x = ln_mod(h, nt, m[1], m[0]);
         let mut ys = forward_many(&self.proj.iter().collect::<Vec<_>>(), &x, nt);
         drop(x);
@@ -315,7 +385,7 @@ impl<'a> SingleBlock<'a> {
         rms_heads(&mut k, &self.norms[1], self.head_dim);
         rope.apply(&mut q, self.heads);
         rope.apply(&mut k, self.heads);
-        let a = crate::sd::ops::attention(&q, &k, &v, nt, nt, self.heads, self.head_dim, false);
+        let a = attend(&q, &k, &v, nt, self.heads, self.head_dim, mask);
         drop((q, k, v));
         let dm = mlp_in.len() / nt;
         let w = d + dm;
@@ -339,11 +409,14 @@ pub struct FluxTransformer {
     /// update all of them (the same as diffusers' zero-padded, expanded `x_embedder`).
     x_ext: Option<Box<crate::lora::LoraDelta>>,
     ctx_emb: Dense<'static>,
-    time: [Dense<'static>; 2],
+    /// The timestep, guidance and pooled-text embedders (FLUX.1; None in Chroma).
+    time: Option<[Dense<'static>; 2]>,
     guide: Option<[Dense<'static>; 2]>,
-    text: [Dense<'static>; 2],
-    /// Final modulation: (scale, shift) halves.
-    norm_out: [Dense<'static>; 2],
+    text: Option<[Dense<'static>; 2]>,
+    /// Final modulation: (scale, shift) halves (None in Chroma).
+    norm_out: Option<[Dense<'static>; 2]>,
+    /// Chroma: the network every modulation vector comes from.
+    pub approximator: Option<Approximator<'static>>,
     proj_out: Dense<'static>,
     pub doubles: Vec<DoubleBlock<'static>>,
     pub singles: Vec<SingleBlock<'static>>,
@@ -421,10 +494,16 @@ impl FluxTransformer {
         let top = |dn: &str, bn: &str| ld.dense(&n(dn, bn), false);
         let x_emb = top("x_embedder", "img_in")?;
         let ctx_emb = top("context_embedder", "txt_in")?;
-        let time = [
-            top("time_text_embed.timestep_embedder.linear_1", "time_in.in_layer")?,
-            top("time_text_embed.timestep_embedder.linear_2", "time_in.out_layer")?,
-        ];
+        let flux = cfg.chroma.is_none();
+        let approximator = cfg.chroma.map(|a| Approximator::load(&ld, layout, a, d)).transpose()?;
+        let time = if flux {
+            Some([
+                top("time_text_embed.timestep_embedder.linear_1", "time_in.in_layer")?,
+                top("time_text_embed.timestep_embedder.linear_2", "time_in.out_layer")?,
+            ])
+        } else {
+            None
+        };
         let guide = if cfg.guidance_embeds {
             Some([
                 top("time_text_embed.guidance_embedder.linear_1", "guidance_in.in_layer")?,
@@ -433,30 +512,37 @@ impl FluxTransformer {
         } else {
             None
         };
-        let text = [
-            top("time_text_embed.text_embedder.linear_1", "vector_in.in_layer")?,
-            top("time_text_embed.text_embedder.linear_2", "vector_in.out_layer")?,
-        ];
-        let norm_out = {
+        let text = if flux {
+            Some([
+                top("time_text_embed.text_embedder.linear_1", "vector_in.in_layer")?,
+                top("time_text_embed.text_embedder.linear_2", "vector_in.out_layer")?,
+            ])
+        } else {
+            None
+        };
+        let norm_out = if flux {
             let mut v = ld.split(&n("norm_out.linear", "final_layer.adaLN_modulation.1"), &[d, d], false)?;
             let (b, a) = (v.pop().unwrap(), v.pop().unwrap());
             // diffusers stores (scale, shift); BFL (shift, scale).
-            if bfl { [b, a] } else { [a, b] }
+            Some(if bfl { [b, a] } else { [a, b] })
+        } else {
+            None
         };
         let proj_out = top("proj_out", "final_layer.linear")?;
         let (heads, hd) = (cfg.heads, cfg.head_dim);
         let doubles = (0..cfg.num_layers)
-            .map(|i| DoubleBlock::load(&ld, layout, i, heads, hd))
+            .map(|i| DoubleBlock::load_with(&ld, layout, i, heads, hd, flux))
             .collect::<Result<Vec<_>>>()?;
         let singles = (0..cfg.num_single_layers)
-            .map(|i| SingleBlock::load(&ld, layout, i, heads, hd))
+            .map(|i| SingleBlock::load_with(&ld, layout, i, heads, hd, flux))
             .collect::<Result<Vec<_>>>()?;
         let weight_bytes = [&x_emb, &ctx_emb, &proj_out]
             .into_iter()
-            .chain(time.iter())
-            .chain(text.iter())
-            .chain(norm_out.iter())
+            .chain(time.iter().flatten())
+            .chain(text.iter().flatten())
+            .chain(norm_out.iter().flatten())
             .chain(guide.iter().flatten())
+            .chain(approximator.iter().flat_map(|a| a.lins()))
             .map(|l| l.bytes())
             .sum::<usize>()
             + doubles.iter().map(|b| b.bytes()).sum::<usize>()
@@ -471,6 +557,7 @@ impl FluxTransformer {
             guide,
             text,
             norm_out,
+            approximator,
             proj_out,
             doubles,
             singles,
@@ -494,13 +581,19 @@ impl FluxTransformer {
             ),
         };
         let count = |p: &str, probe: &str| (0..).take_while(|i| ld.has(&format!("{p}.{i}.{probe}"))).count();
+        // Layers every variant has (Chroma has no modulation layers).
         let (num_layers, num_single_layers) = match layout {
-            Layout::Bfl => (count(pre_d, "img_mod.lin.weight"), count(pre_s, "modulation.lin.weight")),
-            Layout::Diffusers => (count(pre_d, "norm1.linear.weight"), count(pre_s, "norm.linear.weight")),
+            Layout::Bfl => (count(pre_d, "img_attn.proj.weight"), count(pre_s, "linear2.weight")),
+            Layout::Diffusers => (count(pre_d, "attn.to_q.weight"), count(pre_s, "proj_out.weight")),
         };
         let (d, in_channels) = ld.shape2(&format!("{xe}.weight")).context("not a FLUX transformer")?;
         let (_, joint_dim) = ld.shape2(&format!("{ce}.weight"))?;
-        let (_, pooled_dim) = ld.shape2(&format!("{ve}.weight"))?;
+        // Chroma: the approximator instead of the embedders (no pooled text).
+        let chroma = ld.has(Approximator::PROBE).then(|| Approximator::infer(ld, layout)).transpose()?;
+        let pooled_dim = match chroma {
+            Some(_) => 0,
+            None => ld.shape2(&format!("{ve}.weight"))?.1,
+        };
         // The QK norm scales are one head wide (128 in every released FLUX.1).
         let qn = match layout {
             Layout::Bfl => "double_blocks.0.img_attn.norm.query_norm.scale",
@@ -538,6 +631,7 @@ impl FluxTransformer {
             // 16 / 56 / 56 of 128: an eighth for the index axis, the rest halved.
             axes: vec![head_dim / 8, (head_dim - head_dim / 8) / 2, (head_dim - head_dim / 8) / 2],
             theta: 10000.0,
+            chroma,
         })
     }
 
@@ -549,13 +643,14 @@ impl FluxTransformer {
         v.push(("x_embedder".into(), &mut self.x_emb));
         v.push(("context_embedder".into(), &mut self.ctx_emb));
         v.push(("proj_out".into(), &mut self.proj_out));
-        let [a, b] = &mut self.norm_out;
-        v.push(("norm_out.linear.scale".into(), a));
-        v.push(("norm_out.linear.shift".into(), b));
+        if let Some([a, b]) = &mut self.norm_out {
+            v.push(("norm_out.linear.scale".into(), a));
+            v.push(("norm_out.linear.shift".into(), b));
+        }
         let emb = [
-            ("timestep_embedder", Some(&mut self.time)),
+            ("timestep_embedder", self.time.as_mut()),
             ("guidance_embedder", self.guide.as_mut()),
-            ("text_embedder", Some(&mut self.text)),
+            ("text_embedder", self.text.as_mut()),
         ];
         for (n, l) in emb {
             if let Some([a, b]) = l {
@@ -606,12 +701,39 @@ impl FluxTransformer {
             h.iter_mut().for_each(|v| *v = silu(*v));
             l[1].forward_vec(&h)
         };
-        let mut e = mlp(&self.time, &timestep_proj(t, 256));
+        let (time, text) = self.time.as_ref().zip(self.text.as_ref()).expect("FLUX.1 embedders (not Chroma)");
+        let mut e = mlp(time, &timestep_proj(t, 256));
         if let (Some(g), Some(gs)) = (&self.guide, guidance) {
             add(&mut e, &mlp(g, &timestep_proj(gs * 1000.0, 256)));
         }
-        add(&mut e, &mlp(&self.text, pooled));
+        add(&mut e, &mlp(text, pooled));
         e
+    }
+
+    /// True for a Chroma transformer (modulations from the approximator, a token mask).
+    pub fn is_chroma(&self) -> bool {
+        self.approximator.is_some()
+    }
+
+    /// Chroma: every block's modulations and the head's at timestep `t` (sigma * 1000), in the
+    /// layout [`Self::forward_mods`] reads. They depend on the timestep only: one table serves
+    /// the conditional and the unconditional pass of a step.
+    pub fn chroma_mods(&self, t: f32) -> Vec<f32> {
+        self.chroma_block_mods(&self.chroma_table(t))
+    }
+
+    /// Chroma: the approximator's output at timestep `t`, `[modulation_count, d]` in the
+    /// reference's order (`pooled_temb` in diffusers). Always on the CPU kernels in float32,
+    /// like FLUX.1's modulation vectors: these rows steer every block, and a device's
+    /// half-precision products would move them all.
+    pub fn chroma_table(&self, t: f32) -> Vec<f32> {
+        let a = self.approximator.as_ref().expect("a Chroma transformer");
+        crate::gpu::on_cpu(|| a.modulations(t, self.doubles.len(), self.singles.len()))
+    }
+
+    /// [`Self::chroma_table`]'s rows in the layout [`Self::forward_mods`] reads.
+    pub fn chroma_block_mods(&self, table: &[f32]) -> Vec<f32> {
+        super::chroma::block_order(table, self.cfg.hidden(), self.doubles.len(), self.singles.len())
     }
 
     /// Runs whole transformer passes on the accelerator when it has them (the default; also
@@ -639,6 +761,8 @@ impl FluxTransformer {
         if !self.device_passes.load(std::sync::atomic::Ordering::Relaxed) || self.x_ext.is_some() {
             return None;
         }
+        // The modulation layers of FLUX.1 (Chroma's masked attention has no device plan).
+        let norm_out = self.norm_out.as_ref()?;
         let be = crate::gpu::active()?;
         let c = &self.cfg;
         let d = c.hidden();
@@ -684,7 +808,7 @@ impl FluxTransformer {
         };
         // The modulations of this timestep.
         let t0 = std::time::Instant::now();
-        let mods = self.modulations(be, st);
+        let mods = self.modulations(be, st, norm_out);
         // One angle per rotary pair.
         let half = |t: &[f32]| t.iter().step_by(2).copied().collect::<Vec<f32>>();
         let (cos, sin) = (half(&rope.cos), half(&rope.sin));
@@ -721,13 +845,13 @@ impl FluxTransformer {
     /// [`crate::gpu::dit::FluxInput::mods`]) from `st` (SiLU of the conditioning vector): one
     /// device submission of matrix-vector products with float32 activations when the device
     /// takes them, else on the CPU.
-    fn modulations(&self, be: &dyn crate::gpu::Backend, st: &[f32]) -> Vec<f32> {
+    fn modulations(&self, be: &dyn crate::gpu::Backend, st: &[f32], norm_out: &[Dense<'static>; 2]) -> Vec<f32> {
         let mut layers: Vec<&Dense> = Vec::with_capacity(2 * self.doubles.len() + self.singles.len() + 2);
         for b in &self.doubles {
-            layers.extend([&b.img_mod, &b.txt_mod]);
+            layers.extend(b.img_mod.iter().chain(&b.txt_mod));
         }
-        layers.extend(self.singles.iter().map(|b| &b.modl));
-        layers.extend(&self.norm_out);
+        layers.extend(self.singles.iter().flat_map(|b| &b.modl));
+        layers.extend(norm_out);
         let total: usize = layers.iter().map(|l| l.n_out).sum();
         let mut mods = vec![0f32; total];
         let devs: Option<Vec<_>> = layers
@@ -793,6 +917,46 @@ impl FluxTransformer {
         if let Some(v) = self.forward_device(img, n_img, txt, n_txt, &st, rope) {
             return v;
         }
+        // Every modulation, in the layout of `forward_mods`.
+        let norm_out = self.norm_out.as_ref().expect("FLUX.1 modulation layers (not Chroma)");
+        let mut mods = Vec::with_capacity((12 * self.doubles.len() + 3 * self.singles.len() + 2) * d);
+        for b in &self.doubles {
+            let (mi, mt) = b.modulations(&st);
+            mods.extend(mi);
+            mods.extend(mt);
+        }
+        for b in &self.singles {
+            mods.extend(b.modl.as_ref().expect("FLUX.1 modulation layers").forward_vec(&st));
+        }
+        mods.extend(norm_out[0].forward_vec(&st));
+        mods.extend(norm_out[1].forward_vec(&st));
+        self.forward_mods(img, n_img, txt, n_txt, &mods, None, rope)
+    }
+
+    /// One denoising call with the modulations given (Chroma: [`Self::chroma_mods`]): per
+    /// double block `[image: shift, scale, gate, shift, scale, gate | text: the same]`
+    /// (`12 d`), per single block `[shift, scale, gate]` (`3 d`), then the head's
+    /// `[scale, shift]`. `mask` has one value per token of `[text; image]`; the attention adds
+    /// `mask[i] * mask[j]` to its scores (see [`super::chroma`]). Runs block by block (matmuls
+    /// and attention on the device when one is active).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_mods(
+        &self,
+        img: &[f32],
+        n_img: usize,
+        txt: &[f32],
+        n_txt: usize,
+        mods: &[f32],
+        mask: Option<&[f32]>,
+        rope: &Rope,
+    ) -> Vec<f32> {
+        let c = &self.cfg;
+        let d = c.hidden();
+        let nt = n_txt + n_img;
+        assert_eq!(rope.rows, nt, "rope table rows");
+        let (nd, ns) = (self.doubles.len(), self.singles.len());
+        assert_eq!(mods.len(), (12 * nd + 3 * ns + 2) * d, "modulation table");
+        assert!(mask.is_none_or(|m| m.len() == nt), "token mask length");
         let mut hi = match &self.x_ext {
             None => self.x_emb.forward(img, n_img),
             Some(ext) => {
@@ -804,20 +968,57 @@ impl FluxTransformer {
             }
         };
         let mut ht = self.ctx_emb.forward(txt, n_txt);
-        for b in &self.doubles {
-            b.forward(&mut hi, n_img, &mut ht, n_txt, &st, rope);
+        for (i, b) in self.doubles.iter().enumerate() {
+            let m = &mods[i * 12 * d..(i + 1) * 12 * d];
+            b.forward_mods(&mut hi, n_img, &mut ht, n_txt, &m[..6 * d], &m[6 * d..], mask, rope);
+            if i == 0 {
+                dump_stage("double0_img", &hi);
+                dump_stage("double0_txt", &ht);
+            }
         }
         // Single-stream blocks over the joint sequence [text; image].
         let mut h = ht;
         h.extend_from_slice(&hi);
         drop(hi);
-        for b in &self.singles {
-            b.forward(&mut h, nt, &st, rope);
+        let m0 = 12 * nd * d;
+        for (i, b) in self.singles.iter().enumerate() {
+            b.forward_mods(&mut h, nt, &mods[m0 + i * 3 * d..m0 + (i + 1) * 3 * d], mask, rope);
         }
         let hi = &h[n_txt * d..];
-        let m = [self.norm_out[0].forward_vec(&st), self.norm_out[1].forward_vec(&st)];
-        let x = ln_mod(hi, n_img, &m[0], &m[1]);
+        dump_stage("last_block_img", hi);
+        let m = &mods[m0 + 3 * ns * d..];
+        let x = ln_mod(hi, n_img, &m[..d], &m[d..]);
         self.proj_out.forward(&x, n_img)
+    }
+}
+
+/// Joint attention over `nt` tokens; with a token `mask`, `mask[i] * mask[j]` added to the
+/// scaled scores.
+fn attend(q: &[f32], k: &[f32], v: &[f32], nt: usize, heads: usize, head_dim: usize, mask: Option<&[f32]>) -> Vec<f32> {
+    match mask {
+        None => crate::sd::ops::attention(q, k, v, nt, nt, heads, head_dim, false),
+        Some(m) => crate::sd::ops::attention_bias(q, k, v, nt, nt, heads, head_dim, m, m),
+    }
+}
+
+/// The file-name suffix of the pass whose activations [`dump_stage`] writes (None: no pass).
+static STAGE_DUMP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Reference checks: the passes run until the next call write their activations after the first
+/// double block and after the last block into `OXINFER_FLUX_DUMP` as `NAME{suffix}.bin`
+/// (None: stop).
+pub(crate) fn set_stage_dump(suffix: Option<String>) {
+    *STAGE_DUMP.lock().unwrap_or_else(|e| e.into_inner()) = suffix;
+}
+
+/// One activation of a pass chosen by [`set_stage_dump`] (f32 LE).
+fn dump_stage(name: &str, x: &[f32]) {
+    let tag = STAGE_DUMP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let (Some(tag), Some(d)) = (tag, std::env::var_os("OXINFER_FLUX_DUMP")) {
+        let _ = std::fs::write(
+            Path::new(&d).join(format!("{name}{tag}.bin")),
+            x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        );
     }
 }
 
@@ -943,4 +1144,38 @@ pub fn timestep_proj(t: f32, dim: usize) -> Vec<f32> {
         e[half + i] = a.sin() as f32;
     }
     e
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chroma_config() {
+        // `transformer/config.json` of lodestones/Chroma1-HD.
+        let c = Config::from_json(&serde_json::json!({
+            "_class_name": "ChromaTransformer2DModel", "approximator_hidden_dim": 5120, "approximator_layers": 5,
+            "approximator_num_channels": 64, "attention_head_dim": 128, "axes_dims_rope": [16, 56, 56],
+            "guidance_embeds": false, "in_channels": 64, "joint_attention_dim": 4096, "num_attention_heads": 24,
+            "num_layers": 19, "num_single_layers": 38, "out_channels": null, "patch_size": 1,
+            "pooled_projection_dim": 768
+        }))
+        .unwrap();
+        assert_eq!(
+            c.chroma,
+            Some(ApproxConfig {
+                channels: 64,
+                hidden: 5120,
+                layers: 5
+            })
+        );
+        assert_eq!((c.hidden(), c.in_channels, c.out_channels), (3072, 64, 64));
+        assert_eq!((c.num_layers, c.num_single_layers, c.axes.as_slice()), (19, 38, &[16, 56, 56][..]));
+        assert!(!c.guidance_embeds);
+        // FLUX.1 configs have no approximator; another Chroma transformer class is refused.
+        let f = Config::from_json(&serde_json::json!({"_class_name": "FluxTransformer2DModel", "guidance_embeds": true})).unwrap();
+        assert!(f.chroma.is_none() && f.guidance_embeds);
+        let e = Config::from_json(&serde_json::json!({"_class_name": "ChromaOtherTransformer2DModel"})).unwrap_err();
+        assert!(e.to_string().contains("not supported"), "{e}");
+    }
 }

@@ -4,8 +4,10 @@
 //! computed once from the first block and shared by all; umT5 (`UMT5EncoderModel`: Wan's and
 //! LongCat-Video's text encoder) is the same encoder with a bias table per block. The tokenizer
 //! is the SentencePiece
-//! `tokenizer.json` through `crate::tokenizer`; prompts are padded (`<pad>`, attended like
-//! any token, as diffusers runs it) to a fixed length.
+//! `tokenizer.json` through `crate::tokenizer` (or one built from `spiece.model`, see
+//! [`super::spiece`]); prompts are padded to a fixed length with `<pad>`, attended like any token
+//! as diffusers runs FLUX ([`T5Encoder::encode`]), or masked out of every attention as it runs
+//! Chroma ([`T5Encoder::encode_masked`]).
 
 use super::weights::{Dense, Loader, forward_many};
 use crate::kernels::{add_inplace, for_chunks, gelu_tanh};
@@ -89,8 +91,7 @@ impl T5Encoder {
             .find(|n| fs.has(n))
             .context("T5: no token embedding (shared.weight)")?;
         let embed_dtype = fs.info(embed).unwrap().dtype.clone();
-        let tokenizer =
-            crate::tokenizer::Tokenizer::from_file(tok_dir.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("T5 tokenizer: {e}"))?;
+        let tokenizer = super::spiece::load_t5_tokenizer(tok_dir).context("T5 tokenizer")?;
         let pad_id = cfg["pad_token_id"].as_u64().unwrap_or(0) as u32;
         let eos_id = cfg["eos_token_id"].as_u64().unwrap_or(1) as u32;
         let bias_name = |i: usize| format!("encoder.block.{i}.layer.0.SelfAttention.relative_attention_bias.weight");
@@ -129,6 +130,12 @@ impl T5Encoder {
     /// Token ids of `text`: `</s>`-terminated, truncated and padded with `<pad>` to `len`
     /// (diffusers `padding="max_length", truncation=True`).
     pub fn tokenize(&self, text: &str, len: usize) -> Result<Vec<u32>> {
+        Ok(self.tokenize_counted(text, len)?.0)
+    }
+
+    /// [`Self::tokenize`], and how many of the ids are the prompt's (`</s>` included; the rest
+    /// is padding): the tokenizer's attention mask is 1 for those.
+    pub fn tokenize_counted(&self, text: &str, len: usize) -> Result<(Vec<u32>, usize)> {
         let enc = self
             .tokenizer
             .encode(text, true)
@@ -138,8 +145,9 @@ impl T5Encoder {
             ids.truncate(len - 1);
             ids.push(self.eos_id);
         }
+        let n = ids.len();
         ids.resize(len, self.pad_id);
-        Ok(ids)
+        Ok((ids, n))
     }
 
     fn embed_row(&self, id: u32, out: &mut [f32]) -> Result<()> {
@@ -190,6 +198,17 @@ impl T5Encoder {
     /// Drops the device session's buffers (made again on the next device pass).
     pub fn release_device(&self) {
         *self.gpu.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// With `on`, the weights go to the device for each matmul and leave it right after instead
+    /// of staying there between encodes: for a device whose memory the model run after the
+    /// encoder needs (see `Lin::set_transient_device`).
+    pub fn set_transient_device(&self, on: bool) {
+        for b in &self.blocks {
+            for l in b.qkv.iter().chain(&b.wi).chain([&b.o, &b.wo]) {
+                l.w.set_transient_device(on);
+            }
+        }
     }
 
     /// [`Self::forward`] as one device pass over the embeddings `h`; None when the device has no
@@ -243,12 +262,26 @@ impl T5Encoder {
 
     /// The last hidden state (after the final norm) for `ids`: `[ids.len(), d_model]`.
     pub fn forward(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.forward_masked(ids, ids.len())
+    }
+
+    /// [`Self::forward`] with an attention mask that is 1 for the first `valid` tokens and 0 for
+    /// the rest (transformers' `attention_mask`): no token attends to the masked ones, in any
+    /// block. The states of the masked positions are still computed (from the unmasked tokens)
+    /// and returned. Runs block by block (the device's whole-encoder plan has no mask).
+    pub fn forward_masked(&self, ids: &[u32], valid: usize) -> Result<Vec<f32>> {
         let (t, d) = (ids.len(), self.d_model);
+        let valid = valid.min(t);
+        if valid == 0 {
+            bail!("T5: an attention mask without any token");
+        }
         let mut h = vec![0f32; t * d];
         for (i, &id) in ids.iter().enumerate() {
             self.embed_row(id, &mut h[i * d..(i + 1) * d])?;
         }
-        if let Some(y) = self.forward_device(&h, t) {
+        if valid == t
+            && let Some(y) = self.forward_device(&h, t)
+        {
             return Ok(y);
         }
         // bias[head][q][k].
@@ -257,8 +290,9 @@ impl T5Encoder {
         let buckets: Vec<usize> = (0..t * t).map(|p| self.bucket((p % t) as i64 - (p / t) as i64)).collect();
         let fill = |bias: &mut [f32], table: &[f32]| {
             for_chunks(bias, t * t, true, |hh, b| {
-                for (o, &bk) in b.iter_mut().zip(&buckets) {
-                    *o = table[bk * nh + hh];
+                for (p, (o, &bk)) in b.iter_mut().zip(&buckets).enumerate() {
+                    // A masked key: transformers adds the most negative float to its scores.
+                    *o = if p % t < valid { table[bk * nh + hh] } else { f32::NEG_INFINITY };
                 }
             });
         };
@@ -289,6 +323,14 @@ impl T5Encoder {
     pub fn encode(&self, text: &str, len: usize) -> Result<Vec<f32>> {
         let ids = self.tokenize(text, len)?;
         self.forward(&ids)
+    }
+
+    /// [`Self::encode`] with the padding masked out of the attention (the tokenizer's attention
+    /// mask, as diffusers' `ChromaPipeline` encodes): the states `[len, d_model]` and the number
+    /// of prompt tokens (`</s>` included).
+    pub fn encode_masked(&self, text: &str, len: usize) -> Result<(Vec<f32>, usize)> {
+        let (ids, n) = self.tokenize_counted(text, len)?;
+        Ok((self.forward_masked(&ids, n)?, n))
     }
 }
 

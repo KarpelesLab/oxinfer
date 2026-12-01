@@ -20,6 +20,11 @@
 //! Several references are appended one after the other, each at its own position
 //! ([`RefLayout`]).
 //!
+//! Chroma (`lodestones/Chroma1-HD`, diffusers' `ChromaPipeline`) is FLUX.1 [schnell] with the
+//! modulation layers replaced by one small network, T5 alone as the text encoder, a token mask
+//! and true classifier-free guidance: [`chroma`] has what differs, and the same [`Pipeline`]
+//! runs it (text to image).
+//!
 //! [`Pipeline::render`] runs every mode from one set of [`Inputs`]: image to image and inpainting
 //! (diffusers' `FluxImg2ImgPipeline` / `FluxInpaintPipeline`: `strength`, mask blending in latent
 //! space), FLUX.1 Fill (384 input channels: noise, masked-image latents and the mask), FLUX.1
@@ -28,10 +33,12 @@
 //! ([`lora`]); the transformer also loads from BFL's single-file safetensors and the VAE from
 //! `ae.safetensors`.
 
+pub mod chroma;
 pub mod lora;
 pub mod redux;
 pub mod rope;
 pub mod sched;
+pub mod spiece;
 pub mod t5;
 pub mod transformer;
 pub mod vae;
@@ -73,6 +80,15 @@ pub const PREFERRED_KONTEXT_RESOLUTIONS: [(usize, usize); 17] = [
 /// (its text encoders, VAE, tokenizers and scheduler are those of every FLUX.1 model).
 pub const DEFAULT_BASE: &str = "unsloth/FLUX.1-Kontext-dev";
 
+/// The default diffusers base for Chroma transformers given as a GGUF or single safetensors
+/// file (its T5 encoder, VAE, tokenizer and scheduler).
+pub const CHROMA_BASE: &str = "lodestones/Chroma1-HD";
+
+/// Chroma's defaults, from the model card of `lodestones/Chroma1-HD` (diffusers'
+/// `ChromaPipeline.__call__` defaults are 35 steps at guidance 5).
+pub const CHROMA_STEPS: usize = 40;
+pub const CHROMA_GUIDANCE: f32 = 3.0;
+
 /// How to load a pipeline.
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
@@ -83,11 +99,12 @@ pub struct LoadOptions {
     /// A transformer to use instead of the base folder's `transformer/`: a GGUF file (BFL layout),
     /// a diffusers `transformer` folder, or (with the `hf` feature) `org/name:QUANT` / `org/name`.
     pub transformer: Option<String>,
-    /// A T5 encoder to use instead of the base folder's `text_encoder_2/`: a llama.cpp
+    /// A T5 encoder to use instead of the base folder's `text_encoder_2/` (Chroma:
+    /// `text_encoder/`): a llama.cpp
     /// `t5encoder` GGUF file (e.g. `city96/t5-v1_1-xxl-encoder-gguf:Q8_0`) or a folder.
     pub text_encoder: Option<String>,
     /// Where the text encoders, VAE, tokenizers and scheduler come from when the model given is a
-    /// GGUF transformer (default [`DEFAULT_BASE`]).
+    /// GGUF transformer (default [`DEFAULT_BASE`]; [`CHROMA_BASE`] for a Chroma transformer).
     pub base: Option<String>,
     pub device: crate::platform::DevicePref,
     pub cache_dir: Option<PathBuf>,
@@ -230,9 +247,12 @@ pub struct Inputs<'a> {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Options {
-    /// Denoising steps (default 28; 4 for models without guidance embedding, i.e. schnell).
+    /// Denoising steps (default 28; 4 for models without guidance embedding, i.e. schnell; 40
+    /// for Chroma).
     pub steps: Option<usize>,
     /// Distilled guidance (default 3.5 as diffusers; BFL suggests 2.5 for Kontext edits).
+    /// Chroma: the classifier-free guidance scale (default 3; an unconditional pass per step
+    /// when above 1).
     pub guidance: Option<f32>,
     /// Output size before `max_area` scaling (default 1024 x 1024, as diffusers; the CLI passes
     /// the reference image's size).
@@ -247,7 +267,9 @@ pub struct Options {
     pub max_sequence_length: Option<usize>,
     pub seed: u64,
     /// True classifier-free guidance (an extra pass per step) when > 1 with a negative prompt.
+    /// Chroma ignores it (`guidance` is its scale).
     pub true_cfg_scale: f32,
+    /// Chroma: what the guidance steers away from (default: the empty prompt).
     pub negative_prompt: Option<String>,
     /// Image to image / inpainting: how much of the schedule is run from the noised input
     /// (0..1; default 0.6 as diffusers, 1 for FLUX.1 Fill). Given to [`Pipeline::edit`], it makes
@@ -333,11 +355,13 @@ impl CancelHandle {
 pub struct Pipeline {
     pub transformer: transformer::FluxTransformer,
     pub t5: t5::T5Encoder,
-    pub clip_tokenizer: crate::sd::clip::ClipTokenizer,
-    pub clip: crate::sd::clip::ClipText,
+    /// CLIP-L, for the pooled embedding (None in Chroma, which reads T5 only).
+    pub clip_tokenizer: Option<crate::sd::clip::ClipTokenizer>,
+    pub clip: Option<crate::sd::clip::ClipText>,
     pub vae: vae::Vae,
     pub scheduler: FlowMatchEuler,
-    /// The base folder's pipeline class (`FluxKontextPipeline`, `FluxPipeline`, ...).
+    /// The base folder's pipeline class (`FluxKontextPipeline`, `FluxPipeline`,
+    /// `ChromaPipeline`, ...).
     pub class: String,
     /// One line per LoRA file applied.
     pub lora_report: Vec<String>,
@@ -347,13 +371,55 @@ pub struct Pipeline {
     cancel: Arc<AtomicBool>,
 }
 
-/// True for a diffusers FLUX pipeline folder.
+/// True for a diffusers FLUX pipeline folder (FLUX.1, or Chroma).
 pub fn is_flux_dir(dir: &Path) -> bool {
     let p = dir.join("model_index.json");
     crate::fsx::read(&p)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|v| v["_class_name"].as_str().is_some_and(|c| c.starts_with("Flux")))
+        .is_some_and(|v| v["_class_name"].as_str().is_some_and(is_flux_class))
+}
+
+/// The pipeline classes [`Pipeline`] loads.
+fn is_flux_class(class: &str) -> bool {
+    class.starts_with("Flux") || class.starts_with("Chroma")
+}
+
+/// True for a transformer file (GGUF or safetensors, either layout) holding a Chroma
+/// transformer: one with the approximator.
+pub fn is_chroma_file(path: &Path) -> bool {
+    let probe = chroma::Approximator::PROBE;
+    if crate::gguf::is_gguf(path) {
+        return crate::gguf::header(path).is_ok_and(|h| h.tensors.iter().any(|t| t.name == probe));
+    }
+    path.is_file()
+        && path.extension().is_some_and(|e| e == "safetensors")
+        && crate::safetensors::SafeTensors::open(path, false)
+            .is_ok_and(|st| st.info(probe).is_some() || st.info(&format!("model.diffusion_model.{probe}")).is_some())
+}
+
+/// The `_class_name` of the diffusers pipeline `spec` (a folder, or a repo id whose
+/// `model_index.json` is fetched).
+fn pipeline_class(spec: &str, cache_dir: Option<&Path>) -> Result<String> {
+    let p = Path::new(spec);
+    let dir = if p.exists() {
+        p.to_path_buf()
+    } else {
+        #[cfg(feature = "hf")]
+        {
+            crate::hf::resolve_files(spec, &["model_index.json"], cache_dir)?
+        }
+        #[cfg(not(feature = "hf"))]
+        {
+            let _ = cache_dir;
+            bail!("{spec}: not a local folder (built without the `hf` feature)")
+        }
+    };
+    let index: serde_json::Value = serde_json::from_slice(
+        &crate::fsx::read(&dir.join("model_index.json"))
+            .with_context(|| format!("{}: not a diffusers folder (no model_index.json)", dir.display()))?,
+    )?;
+    Ok(index["_class_name"].as_str().unwrap_or("").to_string())
 }
 
 /// True for a GGUF file holding a FLUX transformer.
@@ -406,6 +472,9 @@ fn resolve_transformer(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> 
 
 /// Dumps for reference checks: `OXINFER_FLUX_DUMP=DIR` writes intermediate tensors (f32 LE) and
 /// reads `latents_in.bin` (the initial noise, `[16, h, w]`) and `*_in.bin` overrides from it.
+/// Chroma also writes every step's input and velocities, and the approximator's output and the
+/// activations after the first double block and after the last block for the first step and for
+/// step `OXINFER_FLUX_DUMP_STEP=N` (`*_stepN.bin`).
 fn dump_dir() -> Option<PathBuf> {
     std::env::var_os("OXINFER_FLUX_DUMP").map(PathBuf::from)
 }
@@ -472,37 +541,57 @@ impl Pipeline {
         let gguf_model = (model.contains(':') || model.ends_with(".safetensors")) && !model_path.exists()
             || is_flux_gguf(model_path)
             || is_flux_safetensors(model_path);
-        let (base, tr_spec) = if gguf_model {
-            (
-                opts.base.clone().unwrap_or_else(|| DEFAULT_BASE.to_string()),
-                Some(model.to_string()),
-            )
+        let tr_spec = if gguf_model {
+            Some(model.to_string())
         } else {
-            (model.to_string(), opts.transformer.clone())
+            opts.transformer.clone()
+        };
+        // A transformer of its own is resolved first: a Chroma one changes the default base.
+        let tr_file = tr_spec.as_deref().map(|s| resolve_transformer(s, cache)).transpose()?;
+        let chroma_file = tr_file.as_deref().is_some_and(is_chroma_file);
+        let base = if gguf_model {
+            opts.base
+                .clone()
+                .unwrap_or_else(|| if chroma_file { CHROMA_BASE } else { DEFAULT_BASE }.to_string())
+        } else {
+            model.to_string()
+        };
+        let class = pipeline_class(&base, cache)?;
+        if !is_flux_class(&class) {
+            bail!("{base}: {class} is not a FLUX or Chroma pipeline");
+        }
+        let chroma = class.starts_with("Chroma");
+        if chroma && class != "ChromaPipeline" && class != "ChromaImg2ImgPipeline" && class != "ChromaInpaintPipeline" {
+            bail!("{base}: {class} is not supported (ChromaPipeline is)");
+        }
+        // Chroma has one text encoder, T5, where FLUX.1 has CLIP.
+        let (t5_dir, t5_tok) = if chroma {
+            ("text_encoder", "tokenizer")
+        } else {
+            ("text_encoder_2", "tokenizer_2")
         };
         let mut skip: Vec<&str> = Vec::new();
         if tr_spec.is_some() {
             skip.push("transformer");
         }
         if opts.text_encoder.is_some() {
-            skip.push("text_encoder_2");
+            skip.push(t5_dir);
         }
         let dir = resolve_dir(&base, &skip, cache)?;
-        let index: serde_json::Value = serde_json::from_slice(
-            &crate::fsx::read(&dir.join("model_index.json"))
-                .with_context(|| format!("{}: not a diffusers folder (no model_index.json)", dir.display()))?,
-        )?;
-        let class = index["_class_name"].as_str().unwrap_or("").to_string();
-        if !class.starts_with("Flux") {
-            bail!("{}: {class} is not a FLUX pipeline", dir.display());
-        }
         crate::gpu::ensure(opts.device)?;
-        let tr_path = match &tr_spec {
-            Some(s) => resolve_transformer(s, cache)?,
+        let tr_path = match tr_file {
+            Some(p) => p,
             None => dir.join("transformer"),
         };
         let mut transformer =
             transformer::FluxTransformer::load(&tr_path, opts.quant).with_context(|| format!("transformer {}", tr_path.display()))?;
+        if transformer.is_chroma() != chroma {
+            bail!(
+                "{}: a {} transformer with the {class} base {base} (a Chroma transformer needs a Chroma base such as {CHROMA_BASE}, a FLUX.1 one a FLUX.1 base: --base)",
+                tr_path.display(),
+                if transformer.is_chroma() { "Chroma" } else { "FLUX.1" }
+            );
+        }
         transformer.set_device_passes(opts.device_passes);
         // LoRA files: local paths, or `org/name/file.safetensors` (with the `hf` feature).
         let loras = opts
@@ -522,20 +611,33 @@ impl Pipeline {
         let lora_report = lora::apply(&mut transformer, &loras)?;
         let t5_path = match &opts.text_encoder {
             Some(s) => resolve_transformer(s, cache)?,
-            None => dir.join("text_encoder_2"),
+            None => dir.join(t5_dir),
         };
-        let t5 = t5::T5Encoder::load(&t5_path, &dir.join("tokenizer_2"), opts.text_quant.unwrap_or(opts.quant))
+        let t5 = t5::T5Encoder::load(&t5_path, &dir.join(t5_tok), opts.text_quant.unwrap_or(opts.quant))
             .with_context(|| format!("T5 encoder {}", t5_path.display()))?;
         t5.set_device_passes(opts.device_passes && opts.text_device_passes);
-        let te = dir.join("text_encoder");
-        let te_w = ["model.safetensors", "model.fp16.safetensors"]
-            .iter()
-            .map(|n| te.join(n))
-            .find(|p| crate::fsx::exists(p))
-            .context("no text_encoder/model.safetensors")?;
-        let clip = crate::sd::clip::ClipText::load(&te, crate::sd::ops::Tensors::open(&te_w)?)?;
-        clip.set_device_passes(opts.device_passes && opts.text_device_passes && crate::sd::clip::device_passes_default());
-        let clip_tokenizer = crate::sd::clip::ClipTokenizer::load(&dir.join("tokenizer"))?;
+        // A discrete GPU too small for the encoder and the transformer together: the encoder
+        // runs for the prompts only, so its weights visit the device per encode and the memory
+        // stays the transformer's (on a 16 GB card T5-XXL's 9.3 GB would otherwise push most of
+        // a bf16 transformer back to the CPU).
+        if let Some((free, _)) = crate::gpu::active().and_then(|b| b.device_memory())
+            && (transformer.weight_bytes + t5.weight_bytes) as u64 > free
+        {
+            t5.set_transient_device(true);
+        }
+        let (clip, clip_tokenizer) = if chroma {
+            (None, None)
+        } else {
+            let te = dir.join("text_encoder");
+            let te_w = ["model.safetensors", "model.fp16.safetensors"]
+                .iter()
+                .map(|n| te.join(n))
+                .find(|p| crate::fsx::exists(p))
+                .context("no text_encoder/model.safetensors")?;
+            let clip = crate::sd::clip::ClipText::load(&te, crate::sd::ops::Tensors::open(&te_w)?)?;
+            clip.set_device_passes(opts.device_passes && opts.text_device_passes && crate::sd::clip::device_passes_default());
+            (Some(clip), Some(crate::sd::clip::ClipTokenizer::load(&dir.join("tokenizer"))?))
+        };
         let vae = match &opts.vae {
             None => vae::Vae::load(&dir.join("vae"), opts.vae_encoder)?,
             Some(s) => {
@@ -556,7 +658,7 @@ impl Pipeline {
             }
         };
         let mut scheduler = FlowMatchEuler::load(&dir.join("scheduler").join("scheduler_config.json"))?;
-        if tr_spec.is_some() && !transformer.cfg.guidance_embeds && scheduler.use_dynamic_shifting {
+        if tr_spec.is_some() && !chroma && !transformer.cfg.guidance_embeds && scheduler.use_dynamic_shifting {
             // A schnell transformer over a dev / Kontext base: schnell's scheduler (no shift).
             scheduler = FlowMatchEuler::default();
         }
@@ -584,6 +686,31 @@ impl Pipeline {
         self.transformer.cfg.guidance_embeds
     }
 
+    /// True for a Chroma pipeline (see [`chroma`]): text to image with classifier-free
+    /// guidance against `Options::negative_prompt`.
+    pub fn is_chroma(&self) -> bool {
+        self.transformer.is_chroma()
+    }
+
+    /// The steps a run takes when `Options::steps` is not set.
+    pub fn default_steps(&self) -> usize {
+        match (self.is_chroma(), self.has_guidance()) {
+            (true, _) => CHROMA_STEPS,
+            (false, true) => 28,
+            (false, false) => 4,
+        }
+    }
+
+    /// The guidance scale used when `Options::guidance` is not set: FLUX.1's distilled guidance,
+    /// Chroma's classifier-free guidance; None for a model that takes none (schnell).
+    pub fn default_guidance(&self) -> Option<f32> {
+        if self.is_chroma() {
+            Some(CHROMA_GUIDANCE)
+        } else {
+            self.has_guidance().then_some(3.5)
+        }
+    }
+
     fn defaults(&self, o: &Options) -> (usize, Option<f32>, usize) {
         let g = self.has_guidance();
         (
@@ -596,12 +723,15 @@ impl Pipeline {
     /// The prompt's T5 states (`[len, 4096]`) and CLIP pooled embedding (`[768]`).
     pub fn encode_prompt(&self, prompt: &str, len: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         let t0 = Instant::now();
-        let ids = self.clip_tokenizer.encode(prompt);
-        let hs = self.clip.forward(&ids);
+        let (Some(clip), Some(clip_tokenizer)) = (&self.clip, &self.clip_tokenizer) else {
+            bail!("this pipeline has no CLIP encoder (Chroma: T5 only, see Pipeline::encode_prompt_masked)");
+        };
+        let ids = clip_tokenizer.encode(prompt);
+        let hs = clip.forward(&ids);
         let t1 = Instant::now();
         // CLIPTextModel's pooler output: the final state at the first end-of-text token.
-        let eos = ids.iter().position(|&i| i == self.clip_tokenizer.eos).unwrap_or(ids.len() - 1);
-        let h = self.clip.hidden;
+        let eos = ids.iter().position(|&i| i == clip_tokenizer.eos).unwrap_or(ids.len() - 1);
+        let h = clip.hidden;
         let pooled = hs[eos * h..(eos + 1) * h].to_vec();
         let t5 = self.t5.encode(prompt, len)?;
         if std::env::var_os("OXINFER_FLUX_TRACE").is_some() {
@@ -614,7 +744,7 @@ impl Pipeline {
             let reps: usize = std::env::var("OXINFER_FLUX_TRACE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
             for _ in 1..reps {
                 let t0 = Instant::now();
-                self.clip.forward(&ids);
+                clip.forward(&ids);
                 let t1 = Instant::now();
                 self.t5.encode(prompt, len)?;
                 eprintln!(
@@ -627,7 +757,144 @@ impl Pipeline {
         Ok((t5, pooled))
     }
 
-    /// Text to image (diffusers `FluxPipeline`).
+    /// Chroma's prompt encoding (`ChromaPipeline._get_t5_prompt_embeds`): the T5 states
+    /// `[len, 4096]` with the padding masked out of T5's attention, and the transformer's text
+    /// mask `[len]` ([`chroma::text_mask`]: the prompt and the first padding token).
+    pub fn encode_prompt_masked(&self, prompt: &str, len: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+        let (states, n) = self.t5.encode_masked(prompt, len)?;
+        Ok((states, chroma::text_mask(n, len)))
+    }
+
+    /// Chroma text to image (diffusers `ChromaPipeline`): T5 with its attention mask, every
+    /// modulation from the approximator once per step, the transformer on `[text; noise]` under
+    /// the token mask, for the prompt and (guidance above 1) for the negative prompt, combined
+    /// as `uncond + guidance * (cond - uncond)`; the sigmas are `linspace(1, 1 / steps)` under
+    /// the scheduler's constant shift.
+    fn render_chroma(&self, prompt: &str, inp: &Inputs, o: &Options, progress: Progress) -> Result<(Image, Timings)> {
+        if !inp.references.is_empty() || inp.init.is_some() || inp.mask.is_some() || inp.control.is_some() || !inp.image_prompts.is_empty()
+        {
+            bail!(
+                "Chroma is text to image here: image inputs (editing, image to image, inpainting, control, image prompts) are not implemented"
+            );
+        }
+        let mut tm = Timings::default();
+        let cfg = &self.transformer.cfg;
+        let c = self.vae.latent_channels;
+        let tok = 4 * c;
+        if cfg.in_channels != tok || cfg.out_channels != tok {
+            bail!(
+                "Chroma transformer with {} input / {} output channels: the VAE has {c} (x4 packed)",
+                cfg.in_channels,
+                cfg.out_channels
+            );
+        }
+        let steps = o.steps.unwrap_or(CHROMA_STEPS).max(1);
+        let guidance = o.guidance.unwrap_or(CHROMA_GUIDANCE);
+        let seq = o.max_sequence_length.unwrap_or(512).clamp(1, 512);
+        let (width, height) = (o.width.unwrap_or(1024) / 16 * 16, o.height.unwrap_or(1024) / 16 * 16);
+        if width < 16 || height < 16 {
+            bail!("image size must be at least 16x16 (got {width}x{height})");
+        }
+
+        let t0 = Instant::now();
+        // A prompt's states and text mask; `*_in.bin` overrides for reference checks.
+        let encode = |text: &str, name: &str| -> Result<(Vec<f32>, Vec<f32>)> {
+            let (t, m) = match (
+                read_override(&format!("{name}_in.bin"), seq * cfg.joint_dim)?,
+                read_override(&format!("{name}_mask_in.bin"), seq)?,
+            ) {
+                (Some(t), Some(m)) => (t, m),
+                _ => self.encode_prompt_masked(text, seq)?,
+            };
+            dump(&format!("{name}.bin"), &t);
+            dump(&format!("{name}_mask.bin"), &m);
+            Ok((t, m))
+        };
+        let (txt, txt_mask) = encode(prompt, "t5")?;
+        // diffusers: guidance on when the scale is above 1, against "" unless a negative is given.
+        let neg = if guidance > 1.0 {
+            Some(encode(o.negative_prompt.as_deref().unwrap_or(""), "t5_neg")?)
+        } else {
+            None
+        };
+        tm.text = t0.elapsed().as_secs_f64();
+
+        let t2 = Instant::now();
+        let (lh, lw) = (2 * (height / 16), 2 * (width / 16));
+        let n_img = (lh / 2) * (lw / 2);
+        let noise = match read_override("latents_in.bin", c * lh * lw)? {
+            Some(v) => v,
+            None => crate::sd::ops::Rng::new(o.seed).normals(c * lh * lw),
+        };
+        let mut x = vae::pack(&vae::chw_to_hwc(&noise, c, lh, lw), lh, lw, c);
+        let rope = Rope::new(&Rope::flux_ids(seq, lh / 2, lw / 2, &[]), &cfg.axes, cfg.theta);
+        tm.tokens = seq + n_img;
+        let plan = self.scheduler.flux_plan(steps, n_img)?;
+        let mask = chroma::joint_mask(&txt_mask, n_img);
+        let neg_mask = neg.as_ref().map(|(_, m)| chroma::joint_mask(m, n_img));
+        for i in 0..steps {
+            if self.cancel.load(Ordering::Relaxed) {
+                bail!("cancelled");
+            }
+            let t = plan.timesteps[i];
+            // The modulations depend on the timestep only: both passes share them.
+            let table = self.transformer.chroma_table(t);
+            // Reference checks: every step's input and velocities (packed tokens), and the
+            // stages of the prompt's pass at the first step and at the one asked for.
+            let dumping = dump_dir().is_some();
+            let stages = dumping && (i == 0 || std::env::var("OXINFER_FLUX_DUMP_STEP").is_ok_and(|s| s.parse() == Ok(i)));
+            if stages {
+                dump(&format!("approximator{i}.bin"), &table);
+                transformer::set_stage_dump(Some(if i == 0 { String::new() } else { format!("_step{i}") }));
+            }
+            let mods = self.transformer.chroma_block_mods(&table);
+            drop(table);
+            if dumping {
+                dump(&format!("latents_step{i}.bin"), &x);
+            }
+            let mut v = self.transformer.forward_mods(&x, n_img, &txt, seq, &mods, mask.as_deref(), &rope);
+            transformer::set_stage_dump(None);
+            tm.transformer_calls += 1;
+            if dumping {
+                dump(&format!("noise_pred{i}_cond.bin"), &v);
+            }
+            if let (Some((nt, _)), Some(nm)) = (&neg, &neg_mask) {
+                let u = self.transformer.forward_mods(&x, n_img, nt, seq, &mods, nm.as_deref(), &rope);
+                tm.transformer_calls += 1;
+                if dumping {
+                    dump(&format!("noise_pred{i}_uncond.bin"), &u);
+                }
+                for (a, &b) in v.iter_mut().zip(&u) {
+                    *a = b + guidance * (*a - b);
+                }
+            }
+            if i == 0 {
+                dump("noise_pred0.bin", &v);
+            }
+            FlowMatchEuler::step(&plan, i, &mut x, &v);
+            if !progress(i + 1, steps) {
+                bail!("cancelled");
+            }
+        }
+        tm.denoise = t2.elapsed().as_secs_f64();
+
+        let t3 = Instant::now();
+        let z = vae::unpack(&x, lh, lw, c);
+        dump("latents_out.bin", &vae::hwc_to_chw(&z, c, lh, lw));
+        let (px, h, w) = self.vae.decode(&z, lh, lw);
+        dump("image.bin", &vae::hwc_to_chw(&px, 3, h, w));
+        tm.decode = t3.elapsed().as_secs_f64();
+        Ok((
+            Image {
+                width: w,
+                height: h,
+                rgb: vae::unit_to_rgb8(&px),
+            },
+            tm,
+        ))
+    }
+
+    /// Text to image (diffusers `FluxPipeline`; `ChromaPipeline` for Chroma).
     pub fn generate(&self, prompt: &str, o: &Options, progress: Progress) -> Result<(Image, Timings)> {
         self.render(prompt, &Inputs::default(), o, progress)
     }
@@ -681,6 +948,9 @@ impl Pipeline {
     /// The output size defaults to the init / control image's (multiples of 16), else 1024^2.
     pub fn render(&self, prompt: &str, inp: &Inputs, o: &Options, progress: Progress) -> Result<(Image, Timings)> {
         self.cancel.store(false, Ordering::Relaxed);
+        if self.is_chroma() {
+            return self.render_chroma(prompt, inp, o, progress);
+        }
         let mut tm = Timings::default();
         let (steps, guidance, seq) = self.defaults(o);
         let c = self.vae.latent_channels;

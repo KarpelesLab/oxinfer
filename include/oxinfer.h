@@ -1003,6 +1003,11 @@ int oxi_sd_edit_rgb(OxiSd *s, const char *prompt, const uint8_t *rgb, int width,
  * black-forest-labs/FLUX.1-Kontext-dev; FLUX.1 [dev] Non-Commercial License) edits an image
  * following an instruction; FLUX.1 [schnell] / [dev] generate from text. The transformer may be
  * a GGUF file in the original layout (QuantStack/FLUX.1-Kontext-dev-GGUF, city96/FLUX.1-*-gguf).
+ * Chroma (lodestones/Chroma1-HD, Apache 2.0; or a Chroma GGUF transformer such as
+ * silveroxides/Chroma1-HD-GGUF:Q4_0, with `base` then defaulting to lodestones/Chroma1-HD) loads
+ * the same way and generates from text: "guidance" is then the classifier-free guidance scale
+ * (default 3, an unconditional pass per step above 1) against "negative_prompt", "steps"
+ * defaults to 40, and "true_cfg_scale" is not read.
  * Same threading rules as engines: one call at a time, oxi_flux_cancel() from any thread.
  * Images are passed to `on_image` (oxi_image_fn, index 0); `on_step` gets (step, steps). */
 

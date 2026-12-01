@@ -1903,6 +1903,9 @@ mod tests {
         assert_eq!(detect_path(&sd, "sd"), (Kind::Image, Some(ImageKind::Sd)));
         let fx = sub("fx", "model_index.json", r#"{"_class_name": "FluxKontextPipeline"}"#);
         assert_eq!(detect_path(&fx, "fx"), (Kind::Image, Some(ImageKind::Flux)));
+        // Chroma runs through the FLUX pipeline.
+        let ch = sub("ch", "model_index.json", r#"{"_class_name": "ChromaPipeline"}"#);
+        assert_eq!(detect_path(&ch, "ch"), (Kind::Image, Some(ImageKind::Flux)));
         let sd3 = sub("sd3", "model_index.json", r#"{"_class_name": "StableDiffusion3Pipeline"}"#);
         assert_eq!(detect_path(&sd3, "sd3"), (Kind::Image, Some(ImageKind::Sd3)));
         let h3i = sub("h3i", "model_index.json", r#"{"_class_name": "MiniMaxH3ImagePipeline"}"#);

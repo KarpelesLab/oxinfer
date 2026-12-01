@@ -856,6 +856,11 @@ pub const CATALOG: &[Model] = &[
     )
     .note("up to 5 input images"),
     Model::new("unsloth/FLUX.1-Kontext-dev", Kind::Image, 17.0, 33.3, &[ImageEdit, TextToImage]),
+    Model::new("lodestones/Chroma1-HD", Kind::Image, 13.6, 27.5, &[TextToImage])
+        .note("FLUX.1 [schnell] derivative with T5-XXL only; 40 steps, CFG 3 against a negative prompt (two passes per step)"),
+    Model::new("silveroxides/Chroma1-HD-GGUF:Q4_0", Kind::Image, 13.6, 15.1, &[TextToImage])
+        .fixed(Format::GgufQ4, "GGUF Q4_0 transformer")
+        .note("the transformer as GGUF (also Q4_K_M ... Q8_0); T5 / VAE of lodestones/Chroma1-HD"),
     Model::new("stepfun-ai/Step1X-Edit-v1p1-diffusers", Kind::Image, 20.7, 41.8, EDIT),
     Model::new("stepfun-ai/Step1X-Edit-v1p2", Kind::Image, 20.7, 41.8, &[ImageEdit, Thinking]),
     Model::new(

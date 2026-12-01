@@ -4,6 +4,9 @@
 //! a BFL single-file checkpoint (`--model flux1-dev.safetensors`). `--strength` / `--mask` make
 //! `--init-image` an image-to-image / inpainting (FLUX.1 Fill) input, `--control-image` feeds
 //! FLUX.1 Canny / Depth, `--image-prompt` FLUX.1 Redux, `--lora` applies LoRA files.
+//! Chroma (`--model lodestones/Chroma1-HD`, or a Chroma GGUF transformer) runs through the same
+//! pipeline: text to image with `--guidance` as the classifier-free guidance scale against
+//! `--negative`.
 
 use crate::Args;
 use anyhow::{Context, Result};
@@ -80,8 +83,10 @@ or a BFL single-file checkpoint such as flux1-dev.safetensors):\n\
 \x20 --lora FILE[:SCALE]  apply a LoRA to the transformer (diffusers, kohya, BFL / XLabs keys); repeatable\n\
 \x20 --vae SPEC           the autoencoder: BFL's ae.safetensors or a diffusers vae folder\n\
 \x20 -o, --output FILE     PNG to write (default image.png)\n\
-\x20 --steps N            denoising steps (default 28; 4 for schnell)\n\
-\x20 --guidance F         distilled guidance (default 3.5; BFL suggests 2.5 for edits)\n\
+\x20 --steps N            denoising steps (default 28; 4 for schnell; 40 for Chroma)\n\
+\x20 --guidance F         distilled guidance (default 3.5; BFL suggests 2.5 for edits);\n\
+\x20                      Chroma: classifier-free guidance scale (default 3; 1 or less: off)\n\
+\x20 --negative TEXT      Chroma: the negative prompt of the guidance (default: empty)\n\
 \x20 --size WxH           output size, rounded to multiples of 16 (default: the input's aspect\n\
 \x20                      ratio at --max-area pixels; text to image 1024x1024)\n\
 \x20 --max-area N         editing: output pixels (default 1048576 = 1024^2)\n\
@@ -92,11 +97,15 @@ or a BFL single-file checkpoint such as flux1-dev.safetensors):\n\
 \x20 --transformer SPEC   use this transformer (GGUF file or org/name:QUANT) with --model's other parts\n\
 \x20 --text-encoder SPEC a T5 encoder GGUF (e.g. city96/t5-v1_1-xxl-encoder-gguf:Q8_0) instead of the base's\n\
 \x20 --base SPEC          with a GGUF --model: where the text encoders / VAE come from\n\
-\x20                      (default unsloth/FLUX.1-Kontext-dev)\n\
+\x20                      (default unsloth/FLUX.1-Kontext-dev; lodestones/Chroma1-HD for a\n\
+\x20                      Chroma transformer)\n\
 \x20 --seed N             noise seed (default 42)\n\
 \x20 --no-device-passes   run the transformer op by op (matmuls and attention on the GPU, the\n\
 \x20                      rest on the CPU) instead of whole passes on the GPU (T5 too)\n\
-\x20 --no-text-device-passes  encode T5 block by block instead of in one GPU pass\n";
+\x20 --no-text-device-passes  encode T5 block by block instead of in one GPU pass\n\
+Chroma (lodestones/Chroma1-HD, or a Chroma GGUF transformer such as\n\
+silveroxides/Chroma1-HD-GGUF:Q4_0): text to image through the same flags (-o, --steps,\n\
+--guidance, --negative, --size, --seed, --quant, --text-quant, --text-encoder, --base).\n";
 
 fn load_image(p: &std::path::Path) -> Result<oxinfer::video::RgbImage> {
     #[cfg(feature = "media")]
@@ -124,7 +133,12 @@ pub fn run(args: &Args) -> Result<()> {
         text_quant: f.text_quant,
         device_passes: !f.no_device_passes && oxinfer::flux::LoadOptions::default().device_passes,
         text_device_passes: !f.no_text_device_passes && oxinfer::flux::LoadOptions::default().text_device_passes,
-        transformer: f.transformer.clone(),
+        // main's own `--transformer` (Qwen-Image, Step1X-Edit, OmniGen2) takes the flag first.
+        transformer: args
+            .transformer
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| f.transformer.clone()),
         text_encoder: f.text_encoder.clone(),
         base: f.base.clone(),
         device: args.device,
@@ -153,7 +167,8 @@ pub fn run(args: &Args) -> Result<()> {
         _ => "",
     };
     eprintln!(
-        "[FLUX.1 ({}): {} double + {} single blocks, {}{}{variant} | transformer {:.1} GB, T5 {:.1} GB | loaded in {:.1}s]",
+        "[{} ({}): {} double + {} single blocks, {}{}{variant} | transformer {:.1} GB, T5 {:.1} GB | loaded in {:.1}s]",
+        if pipe.is_chroma() { "Chroma" } else { "FLUX.1" },
         pipe.class,
         c.num_layers,
         c.num_single_layers,
@@ -162,7 +177,11 @@ pub fn run(args: &Args) -> Result<()> {
         } else {
             args.quant.as_str()
         },
-        if c.guidance_embeds { ", guidance-distilled" } else { "" },
+        match (&c.chroma, c.guidance_embeds) {
+            (Some(a), _) => format!(", {}-layer approximator of {}", a.layers, a.hidden),
+            (None, true) => ", guidance-distilled".to_string(),
+            (None, false) => String::new(),
+        },
         pipe.transformer.weight_bytes as f64 / 1e9,
         pipe.t5.weight_bytes as f64 / 1e9,
         t0.elapsed().as_secs_f64()
@@ -184,6 +203,8 @@ pub fn run(args: &Args) -> Result<()> {
         seed: args.seed,
         auto_resize: !f.no_auto_resize,
         ref_layout: f.ref_layout.unwrap_or_default(),
+        // Chroma's classifier-free guidance steers away from it.
+        negative_prompt: (!args.negative.is_empty()).then(|| args.negative.clone()),
         ..Default::default()
     };
     if let Some(s) = f.image_prompt_scale {
@@ -243,7 +264,7 @@ pub fn run(args: &Args) -> Result<()> {
         control: control.as_ref(),
         image_prompts: &image_prompts,
     };
-    let steps = o.steps.unwrap_or(if pipe.has_guidance() { 28 } else { 4 });
+    let steps = o.steps.unwrap_or(pipe.default_steps());
     let mode = match (&inputs, c.in_channels) {
         (i, 384) if i.init.is_some() => "fill".to_string(),
         (i, _) if i.mask.is_some() => format!("inpainting (mask blending), strength {}", o.strength.unwrap_or(0.6)),
@@ -261,10 +282,13 @@ pub fn run(args: &Args) -> Result<()> {
             format!(", {} image prompt(s)", image_prompts.len())
         },
         steps,
-        if pipe.has_guidance() {
-            format!("{}", o.guidance.unwrap_or(3.5))
-        } else {
-            "none".into()
+        match pipe.default_guidance() {
+            Some(g) if pipe.is_chroma() => {
+                let g = o.guidance.unwrap_or(g);
+                format!("{g} (classifier-free{})", if g > 1.0 { "" } else { ", off" })
+            }
+            Some(g) => format!("{}", o.guidance.unwrap_or(g)),
+            None => "none".into(),
         },
         o.seed
     );

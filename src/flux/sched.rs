@@ -205,6 +205,21 @@ mod tests {
         // 28 steps over 1024 tokens (mu 0.63).
         let p = s.flux_plan(28, 1024).unwrap();
         assert!((p.sigmas[1] - 0.980_655_97).abs() < 2e-6 && (p.sigmas[27] - 0.065_019_6).abs() < 2e-6);
+        // Chroma1-HD's scheduler config (a constant shift of 3, no dynamic shifting): diffusers
+        // 0.43 set_timesteps(sigmas=np.linspace(1, 0.25, 4), mu=1.15) as ChromaPipeline calls it
+        // (`mu` is not used), from `tools/chroma_tiny.py --print`.
+        let chroma = FlowMatchEuler::from_json(&serde_json::json!({
+            "shift": 3.0, "use_dynamic_shifting": false, "base_shift": 0.5, "max_shift": 1.15,
+            "base_image_seq_len": 256, "max_image_seq_len": 4096, "time_shift_type": "exponential",
+        }))
+        .unwrap();
+        let p = chroma.flux_plan(4, 4096).unwrap();
+        for (a, b) in p.sigmas.iter().zip([1.0f32, 0.9, 0.75, 0.5, 0.0]) {
+            assert!((a - b).abs() < 1e-7, "{:?}", p.sigmas);
+        }
+        for (a, b) in p.timesteps.iter().zip([1000.0f32, 900.0, 750.0, 500.0]) {
+            assert!((a - b).abs() < 1e-4, "{:?}", p.timesteps);
+        }
         // Schnell: no shifting at all (shift 1).
         let p = FlowMatchEuler::default().plan(&flux_sigmas(4), None).unwrap();
         assert_eq!(p.sigmas, vec![1.0, 0.75, 0.5, 0.25, 0.0]);
