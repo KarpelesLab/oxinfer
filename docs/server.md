@@ -1075,6 +1075,87 @@ a forward of port 443.) Then without `--acme-directory` and `--tls-dir`, for the
 `curl https://NAME/v1/models` without `-k`. Both runs are from a client outside the machine's
 network: a local one may also use plain HTTP.
 
+### Connections and open files
+
+Every connection is an open descriptor of the process: a client's, a cluster link, a request sent
+on to another machine. So is every mapped weight file. A shell's usual limit is 1024
+(`ulimit -n`), and a server that reaches it can take no connection any more.
+
+**The limit.** When a server starts (`oxinfer serve`, `oxinfer web`, a server made through the
+library or the C API) it raises its own soft limit to the hard limit, which needs no privilege:
+nobody has to run `ulimit -n` first. On Linux that is `setrlimit`; in the static Linux binary,
+which has no libc, the `prlimit64` system call; on macOS the hard limit, else
+`kern.maxfilesperproc`, else 10240 (the kernel refuses more than it allows per process);
+nothing on Windows, where sockets are not counted this way. It says nothing, unless the limit
+is still under 4096 afterwards (the hard limit is that low: `ulimit -Hn`): one warning line.
+`GET /api/web/activity` has the count and the limit under `process`: `open_files` (Linux: the
+entries of `/proc/self/fd`) and `open_files_limit`. A count that keeps growing is a leak.
+
+**Workers and waiting connections.** `--workers N` (default 32) connections are served at
+once, each by one worker from its first byte to its end. The others wait their turn, at most
+64 per worker (256 at least, 4096 at most, and never more than a quarter of the limit above,
+since each waiting connection is a descriptor too); beyond that they wait in the kernel's
+queue. While connections wait:
+
+- a connection is closed as soon as its request is answered, instead of being kept for the
+  client's next one, and a connection that is between two requests, or has not sent its
+  first, is closed after one second of silence. The client opens another and takes its turn,
+  as it does when any server closes an idle connection;
+- a connection that falls silent in the middle of a request is closed after 5 s (30 s
+  otherwise).
+
+Without that, as many clients that keep their connection as there are workers hold the whole
+server: a GUI tab that polls every two seconds never leaves its connection idle for the 30 s
+after which it would be closed, and an SDK keeps a pool of them. Everyone else then waits in the
+queue, is never answered, and stays there after giving up, since nobody reads the connection
+to find it closed: one descriptor each, until none is left. A response that streams, and a
+request that is being answered, are never cut short by this.
+
+**When no descriptor is left** all the same: the listener waits before it tries again (50 ms,
+doubling to one second; one line in the log every 5 s at most), and closes the connections it
+cannot take instead of leaving their clients to wait (it keeps one descriptor in reserve for
+that). The cluster port stays open. A connection to a member that fails for want of a
+descriptor is not held against that member's address (it would be asked for reverse links:
+more connections). The plain GETs the server makes itself (the release check, an image a
+request names by URL) close their connection with the answer.
+
+What it does not do: a request that is not streamed runs to its end when its client has gone
+(the worker is in the handler, not reading the connection), and holds its worker and its
+connections until then.
+
+**What was checked**, on Linux x86-64, with the released static binaries of 0.0.27 and 0.0.28
+and builds of this tree (the usual one and the static one):
+
+- A server started under `ulimit -Sn 1024` has 1048576 (the hard limit there) afterwards, in
+  both builds, as `/proc/PID/limits` and `open_files_limit` say; 0.0.27 stays at 1024.
+  `open_files` was 19 where `ls /proc/PID/fd` listed 18 (the request's own connection).
+- 32 clients that keep their connection and ask every 2 s, 32 workers, a limit of 1024, and 30
+  clients a second that connect, ask, and give up after a second. Before (0.0.27, 0.0.28 and
+  this tree before the change): none of 900 was answered and the server held 949 descriptors
+  when they had all left (49 before them); 0.0.27 reached 1024 after 35 s and wrote
+  `accept error: Too many open files (os error 24) (+99 suppressed)` between the lines of the
+  polls it still answered. After: 898 of 900 answered within their second, 39 to 50
+  descriptors throughout.
+- A limit of 64, 150 silent connections to the cluster port and 150 to the HTTP port. Before,
+  the cluster port refused connections from then on (its thread ended at the first accept that
+  failed), in all three versions. After: a client that cannot be taken gets a reset instead of
+  a timeout, and both ports answer again once the connections are gone, with the 19
+  descriptors of the start.
+- `GET /health` with a member of the cluster down never answered, in all three versions (it
+  locked the member's state twice), and nothing that needed that state answered after it:
+  requests with a key, polls, cluster connections. Requests without a key were still refused
+  at once. 60 clients later the server held 63 connections their clients had closed, 81
+  descriptors for 18. It answers now ([cluster.md](cluster.md#failures)).
+- The release check left a connection to GitHub open for as long as 0.0.28 ran (closed by
+  GitHub after a minute, never by the server); it is closed within the same 30 s now.
+- `tests/descriptors.rs` (a process of its own) counts `/proc/self/fd` around the clients
+  that stay, the limit reached on both ports and the fetch, and
+  `src/server/cluster/fd_tests.rs` asks `/health` with a member down: each of the four
+  changes taken out makes its test fail.
+
+macOS and Windows: compiled (`cargo clippy --target aarch64-apple-darwin` and
+`x86_64-pc-windows-msvc`), not run. The static binary for aarch64: compiled only.
+
 ### Several machines
 
 `--cluster` makes the server a member of a cluster, `--join HOST:PORT` (with the cluster's secret

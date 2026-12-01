@@ -1130,6 +1130,28 @@ each of its addresses.
   most), nothing new comes, and it is down like any member that stops answering. A parked
   link that died without a word (a NAT that forgot it) is found out when it is taken, by the
   3 s allowed for the answer, and the next one is used.
+- A member that has no descriptor left (`Too many open files`,
+  [server.md](server.md#connections-and-open-files)): its cluster port stays open, and takes
+  connections again when some are free. Before, the port closed at the first accept that
+  failed, and no address of the member answered until it was restarted. A link it cannot open
+  for that reason is not counted against the other member's address.
+- `GET /health` of a member while another is down lists that one in `warnings`. Up to 0.0.28
+  it never answered (it locked the down member's state twice), and from then on neither did
+  any request with a key, any poll, nor any connection to the cluster port: the member was
+  shown `unreachable` or `down` by the others, kept every connection made to it open until it
+  had no descriptor left, and still refused requests without a key at once. Up to 0.0.27 a
+  request sent on to a member that could not be connected to did the same to the member that
+  sent it on (gone in 0.0.28). Such a member has to be restarted.
+
+Checked with the released static binaries of 0.0.27 and 0.0.28 and a build of this tree, three
+members on one machine in a network namespace of their own, with packets to chosen ports
+dropped: a member restarted on another cluster port that nobody reaches (it holds 54
+descriptors with two members asking for reverse links, 26 when linked both ways), a member
+stopped with SIGSTOP, a member whose packets all vanish, a cluster port that goes silent with
+links parked on it. In each state, for two and a half minutes or more, no member's count of
+descriptors grew: 64 at most, and 26 again once the members reached one another. What grew
+was the two cases above, and the HTTP workers held by clients that keep their connections
+([server.md](server.md#connections-and-open-files)).
 
 ### What was checked
 
