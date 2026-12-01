@@ -2180,6 +2180,12 @@ impl Cluster {
         }
     }
 
+    /// The addresses other members saw this node's connections come from (the listeners' TLS
+    /// puts them, and their g-dns.net names, in the self-signed certificate: [`super::tls`]).
+    pub(crate) fn observed_addrs(&self) -> Vec<IpAddr> {
+        lock(&self.st).observed.clone()
+    }
+
     /// Takes in what a member lists as this node's addresses: one this node was seen at
     /// ([`Inner::observed`]), with its cluster port, is from now on one it lists itself. (A
     /// member lists an address it only saw connections from once a handshake to it completed.)
@@ -2234,7 +2240,13 @@ impl Cluster {
     /// is met when it is up.
     pub fn join(self: &Arc<Self>, addr: &str, secret: &str, verify: bool) -> Result<Value> {
         let secret = Secret::parse(secret)?;
-        let addr = addr.strip_prefix("http://").unwrap_or(addr).trim_end_matches('/');
+        // (The member's HTTP address is only asked for its cluster port, in plain HTTP; the
+        // link itself is the cluster's own TLS.)
+        let addr = addr
+            .strip_prefix("http://")
+            .or_else(|| addr.strip_prefix("https://"))
+            .unwrap_or(addr)
+            .trim_end_matches('/');
         if addr.is_empty() || !addr.contains(':') {
             bail!("expected HOST:PORT of a member");
         }
@@ -2279,7 +2291,13 @@ impl Cluster {
     /// member that answers is noted at that address, which is then kept, tried and measured as
     /// any other of its addresses. Nothing changes when the handshake fails.
     pub fn connect(self: &Arc<Self>, addr: &str) -> Result<Value> {
-        let addr = addr.strip_prefix("http://").unwrap_or(addr).trim_end_matches('/');
+        // (The member's HTTP address is only asked for its cluster port, in plain HTTP; the
+        // link itself is the cluster's own TLS.)
+        let addr = addr
+            .strip_prefix("http://")
+            .or_else(|| addr.strip_prefix("https://"))
+            .unwrap_or(addr)
+            .trim_end_matches('/');
         if addr.is_empty() || !addr.contains(':') {
             bail!("expected HOST:PORT of a member");
         }
@@ -2496,6 +2514,9 @@ impl Cluster {
         node["cache"] = json!({"free": space.map(|d| d.0), "total": space.map(|d| d.1)});
         node["downloads"] = json!(super::web::downloads_brief(api));
         node["tails"] = self.auto.tails_json();
+        // (The certificate of its HTTPS port: a member's word for it comes over the cluster's
+        // own authenticated link.)
+        node["tls"] = json!(api.tls().map(|t| t.brief()));
     }
 
     /// The cluster as `GET /v1/cluster` shows it to clients and the GUI: this node and every
@@ -2812,14 +2833,18 @@ fn json_ok(v: Value) -> ApiResult<Output> {
     Ok(Output::Full(ApiResponse::json(200, &v)))
 }
 
-/// `GET /v1/cluster/hello`, answered without a key: the cluster port, and nothing else (what a
-/// port scan would find). A joining node asks the HTTP address it was given.
+/// `GET /v1/cluster/hello`, answered without a key: the cluster port and whether the HTTP port
+/// takes TLS, and nothing else (what a port scan would find). A joining node asks the HTTP
+/// address it was given.
 pub(crate) fn hello(api: &Api) -> Value {
     let st = lock(&api.cluster.st);
     json!({
         "object": "cluster.hello",
         "cluster_port": st.listening.as_ref().map(|l| l.addr.port()),
         "protocol": api.cluster.protocol.1,
+        // The HTTP port also takes TLS: what a client without a scheme for this server asks
+        // before it sends anything else ([`peer::connect_as`]).
+        "tls": api.tls().is_some_and(|t| t.enabled()),
     })
 }
 
@@ -2947,13 +2972,15 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
 }
 
 /// A request to a running server's `/v1/cluster/...` (the `oxinfer cluster` command): the
-/// status and the JSON answered. `server`: `HOST:PORT` of its HTTP listener (plain HTTP).
+/// status and the JSON answered. `server`: `[http://|https://]HOST:PORT[,fingerprint=SHA256]`
+/// of its HTTP listener ([`super::tls_client::Target`]): plain HTTP to this machine and its
+/// local networks, HTTPS to any other, with the certificate verified, pinned or trusted on
+/// first use.
 pub fn control(server: &str, api_key: Option<&str>, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
-    let server = server.strip_prefix("http://").unwrap_or(server).trim_end_matches('/');
-    if server.starts_with("https://") {
-        bail!("{server}: the cluster command talks plain HTTP (use the server's loopback address)");
-    }
-    let w = peer::connect_plain(server).with_context(|| format!("cannot reach the server at {server}"))?;
+    let target = super::tls_client::Target::parse_spec(server)?;
+    let server = target.addr.as_str();
+    let w = peer::connect_target(&target, &super::tls_client::Known::default_store())
+        .with_context(|| format!("cannot reach the server at {server}"))?;
     let (status, out) = peer::call_with_key(
         w,
         method,

@@ -314,10 +314,7 @@ pub(crate) struct WebState {
 
 impl WebState {
     pub fn new(opts: &super::ServerOptions) -> Self {
-        let loopback = std::net::ToSocketAddrs::to_socket_addrs(&opts.listen)
-            .ok()
-            .and_then(|mut a| a.next())
-            .is_some_and(|a| a.ip().is_loopback());
+        let loopback = opts.loopback_only();
         WebState {
             loopback,
             platform: OnceLock::new(),
@@ -1056,6 +1053,7 @@ fn status(api: &Api, w: &WebState) -> Value {
         "role": api.admin().then_some("admin"),
         "listen": api.opts.listen,
         "loopback": w.loopback,
+        "tls": api.tls().map(|t| t.status()),
         "auth_required": api.key_needed(),
         "models": models(api)["data"],
         "downloads": downloads,

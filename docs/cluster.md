@@ -7,7 +7,7 @@ Machines running oxinfer can work together in three ways:
   other's models, send each request to the member that should run it, and split a model too
   large for any of them between two. No machine is in charge. This page's first part.
 - **Static peers** (`--peer`): one server is the endpoint and forwards to the servers it was
-  given, over plain HTTP with their API key. What the cluster grew from; kept as it was.
+  given, with their API key (plain HTTP on a local network, HTTPS beyond). What the cluster grew from.
 - **A split model by hand** (`split=HOST:PORT` and `oxinfer split-worker`): one chat model's
   layers on two machines, over plain TCP with a shared key. Kept as it was; a cluster sets the
   same thing up by itself, over its own links.
@@ -70,9 +70,8 @@ state directory: a second server on the same machine needs its own `--cluster-di
 
 **The cluster port.** Members talk on a port of their own, not on the HTTP listener: by default
 the HTTP listener's address with its port plus one (`8081` beside `8080`; the next free one when
-that is taken; the same one again at the next start). The reasons: the HTTP listener is
-`httpsd`'s, which has no way to hand a connection over to another protocol, and may itself be
-plain HTTP or HTTPS with a certificate browsers accept; the members' links are mutual TLS with
+that is taken; the same one again at the next start). The reasons: the HTTP listener speaks
+HTTP, plain or under TLS with a certificate for browsers ([HTTPS](server.md#https)); the members' links are mutual TLS with
 a private certificate authority, and carry long-lived streams (a split model's rows: megabytes
 per token, latency that matters) beside requests. A separate port can also be firewalled on its
 own. A server that takes no part opens nothing, reads no state and behaves as before. The
@@ -137,9 +136,18 @@ What others can do:
   HTTP from another machine, in the clear. The page says so; `oxinfer cluster secret` on the
   machine itself, a loopback or tunnelled GUI, or HTTPS avoid it. `--cluster-secret VALUE` is
   visible in the process list: prefer `@FILE` or the environment.
-- **Not covered**: the clients' connections to the HTTP port (the API key and `--tls-cert` /
-  `--self-signed`, as before), and the two older mechanisms below (`--peer`, `split=HOST:PORT`),
-  which stay plain TCP with a shared key.
+- **Not covered**: the clients' connections to the HTTP port (the API key, and that port's own
+  TLS: [HTTPS](server.md#https)), `--peer` (the same port, as a client of it), and
+  `split=HOST:PORT`, which stays plain TCP with a shared key.
+- **The HTTP port's certificate** is another one, for browsers and API clients: each member has
+  its own (self-signed, or the one it was given with `--tls-cert`), never derived from the
+  secret and never copied between members. A member tells the others its fingerprint over the
+  link (`tls` in each member's entry of `GET /v1/cluster`), so a GUI or a script that reached one
+  member can check the certificate of another against what the cluster says. Members do not use
+  one another's HTTP port: `--join HOST:PORT` and `oxinfer cluster connect` ask it one thing in
+  plain HTTP, `GET /v1/cluster/hello` (the cluster port; served to everyone), and the link they
+  then open is authenticated by the secret, so a wrong answer leads to a handshake that fails.
+  `http://` or `https://` in front of that address is accepted and dropped.
 
 **Reverse links** change none of this. They are connections to the cluster port like the
 others: the member that opens one is the TLS client, both sides show their certificate, and
@@ -1352,8 +1360,8 @@ CPU time in every socket read of the machine, not only the link's.
 
 ## Peers: one endpoint, two machines
 
-Static peers: what there was before the cluster, unchanged. The peers are named on the command
-line, reached over plain HTTP with their API key, and only the server that names them forwards.
+Static peers: what there was before the cluster. The peers are named on the command
+line, reached on their HTTP port with their API key, and only the server that names them forwards.
 A server can have static peers and be a member of a cluster at once: both kinds are machines a
 request may go to.
 
@@ -1366,8 +1374,8 @@ oxinfer serve --listen 127.0.0.1:8080 --api-key "$KEY" \
     --model q=/path/to/model.gguf --peer 10.100.80.2:8091
 ```
 
-`--peer HOST:PORT[,key=KEY]` is repeatable (`"peers": ["HOST:PORT,key=KEY", ...]` or
-`[{"addr": ..., "key": ...}]` in a `--config` file; `peer` in `ServerOptions::set`). `KEY` is
+`--peer [http://|https://]HOST:PORT[,key=KEY][,fingerprint=SHA256]` is repeatable (`"peers": ["HOST:PORT,key=KEY", ...]` or
+`[{"addr": ..., "key": ..., "fingerprint": ...}]` in a `--config` file; `peer` in `ServerOptions::set`). `KEY` is
 the peer's `--api-key`, by default the front's own (or an admin key the peer stores: a
 [user key](server.md#api-keys) may not read the peer's state, and the peer is then not used).
 
@@ -1375,9 +1383,16 @@ the peer's `--api-key`, by default the front's own (or an admin key the peer sto
 the front checks, and a peer that answers without one is listed as not used, with the reason
 (`GET /health`, the status page). A front with a peer and no key for it does not start. Bind
 the peer to the link's address (`--listen 10.100.80.2:PORT`), not to `0.0.0.0`: its key then
-only travels over the cable. There is no TLS between the machines (peers are reached over plain
-HTTP; `https://` peers are refused): the key and the conversations cross the link in the clear,
-which is fine for a cable between two machines and not for a network others are on.
+only travels over the cable. A peer at a loopback or local-network address named without a
+scheme is reached over plain HTTP, as before: the key and the conversations cross the link in
+the clear, which is fine for a cable between two machines and not for a network others are on.
+`--peer https://HOST:PORT` reaches it over TLS on the same port, and `fingerprint=SHA256` (the
+one the peer printed at start) pins its self-signed certificate; without it the certificate is
+trusted the first time and remembered ([HTTPS](server.md#https), "Clients of another oxinfer").
+A peer at any other address is reached over TLS unless it is named `http://`. Checked in the
+tests on one machine: a pinned `https://` peer's models are listed by the front, and a peer
+pinned to another fingerprint is not used. A request forwarded over `https://`, and the timings
+below, were not measured over TLS.
 
 What the front does:
 
@@ -1473,7 +1488,7 @@ one-line prompt, 40 requests one after the other, three rounds, from the front's
 
 So a forwarded request costs 4-6 ms at the median when the front has a connection to the peer
 from the last 2 s, and about 15 ms when it has to open one: most of both figures, and of the
-direct ones, is httpsd's listener, which accepts new connections every 25 ms (before the
+direct ones, is the listener, which accepts new connections every 25 ms (before the
 connections were kept, every forwarded request paid it twice: 31 ms at the median against 7).
 
 Limits:

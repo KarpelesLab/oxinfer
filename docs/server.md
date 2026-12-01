@@ -8,7 +8,7 @@ in the GUI, by their id, and any other repo id a request names ([Models on reque
 file, a repo id (fetched on first use, or at start with `--download`) or `org/name:QUANT` for a
 GGUF repo (with the repository's top-level `mmproj*.gguf` vision projector beside the model,
 unless the `mmproj` option is `none` or a file), an optional id (default: the source) and the model's options. HTTP and HTTPS are
-served by [httpsd](https://crates.io/crates/httpsd) (its thread-pool runtime, no async runtime).
+served on the same port ([HTTPS](#https)) with [httpsd](https://crates.io/crates/httpsd)'s protocol engine (blocking sockets and a pool of worker threads, no async runtime).
 
 ```sh
 ./target/release/oxinfer serve --listen 127.0.0.1:8080 \
@@ -497,7 +497,8 @@ Adding writes the model under an `oxinfer` provider, created when missing:
   side of this was not tested here). `--opencode-context N` (`opencode_context`) caps what is
   written for a model without `max_context`, for a machine that cannot hold the trained
   context; the default is no cap. An entry written with another figure shows **Update**.
-- `options.baseURL` is this server as a program on this machine reaches it (`https` with TLS),
+- `options.baseURL` is this server as a program on this machine reaches it (`http://`: a client on
+  this machine is a local one, served plain HTTP whatever the certificate),
   and `options.apiKey` its API key when it has one. An existing provider keeps its name and
   other options; an existing entry keeps its `name` (rename it freely) and any other key.
 
@@ -772,6 +773,116 @@ mechanism is the hub client's, tested there with `cache_only`, not through the s
 load that fetches from a thread of its own: none was found in the loaders, and such a thread
 would not be held to the cache.
 
+### HTTPS
+
+Every listener takes HTTPS and plain HTTP **on the same port**: the first byte of a connection
+tells which (a TLS handshake record starts with `0x16`, which no HTTP request does), so
+`https://HOST:8080/` and `http://HOST:8080/` are the same server. A connection that sends
+nothing is closed after 30 s, the bound an idle keep-alive connection has too. `--no-tls`
+(`tls=0`) serves plain HTTP only.
+
+**The certificate.** `--tls-cert FILE --tls-key FILE` (PEM: the chain, leaf first, and its key)
+serves a certificate of your own to every client. Without them the server makes a
+**self-signed** one the first time it is needed and keeps it: an ECDSA P-256 key
+(`self.key`) and the certificate (`self.crt`) in `--tls-dir DIR` (`tls_dir`; default
+`~/.cache/oxinfer/tls`, the directory at mode 0700 and the files at 0600; `none` keeps it in
+memory, a new one at each start). It is valid 397 days (browsers refuse more than 398) and
+names what clients may know the machine by: `localhost`, the machine's name, `--tls-name`, the
+loopback addresses, the addresses of its interfaces (IPv4, on Linux: what the cluster lists
+too), the addresses its listeners are bound to, `--public-ip`, the addresses other members of a
+cluster see it at, and the [g-dns.net](#the-g-dnsnet-names) name of each of those that is not
+loopback. When that set grows, or 30 days before the certificate ends, a new certificate is
+made for the same key (looked at every five minutes), with the old names kept. `oxinfer serve`
+prints one line at start:
+
+```text
+[HTTPS: https://127.0.0.1:8080/ on the same port (a self-signed certificate, SHA-256 66:B3:3F:...:5E:E0); plain HTTP is for this machine and its local networks, other clients are sent to https://]
+```
+
+The fingerprint is the SHA-256 of the certificate, as a browser shows it and as
+`openssl x509 -noout -fingerprint -sha256` prints it. `GET /api/web/activity` and
+`GET /api/web/status` have it under `tls` (`fingerprint`, `key_fingerprint`: the SHA-256 of the
+public key, which stays when the certificate is made again; `self_signed`, `names`,
+`not_after`, `plain_http`), and a cluster member tells it to the others (`tls` in what
+`GET /v1/cluster` shows of each member), over the cluster's own authenticated link. A browser
+warns about a self-signed certificate: compare the fingerprint it shows with the server's
+line, or give the browser `self.crt` to trust. `Strict-Transport-Security` is never sent with
+a self-signed certificate.
+
+**Plain HTTP is for local clients.** A plain-HTTP request is served when its client is local:
+a loopback address, a private network (10/8, 172.16/12, 192.168/16), link-local (169.254/16,
+fe80::/10), carrier-grade NAT (100.64/10), an IPv6 unique local address (fc00::/7), or one of
+this machine's own addresses. From any other address:
+
+- `GET` and `HEAD` get a `308` to `https://` the same host (the `Host` header, when it is a
+  host; else the address the client connected to), the same port, the same path and query;
+- any other method gets a `403` in the API's error shape (Anthropic's for `/v1/messages`),
+  code `https_required`, whose message names the `https://` URL. It is not redirected: the
+  client would send its key and its body again, after having sent them in the clear once.
+
+One thing stays open to everyone over plain HTTP: `GET /v1/cluster/hello`, which a node asks
+the address it was given before it has a link (it tells the cluster port and whether the
+server takes TLS, nothing else).
+`--allow-plain-http` (`allow_plain_http=1`) serves everyone in plain HTTP, for a server behind
+a reverse proxy that does the TLS. The client's address is the connection's: no
+`X-Forwarded-For` or `Forwarded` header is read, here or anywhere else in the server, so a
+proxy on another machine is a client that is not local unless that option is set, and one on
+the same machine is local.
+
+**Several listeners.** `--listen ADDR:PORT` is repeatable (`listen_more` after the first, or
+`"listen": [...]` in a configuration file): every listener serves the same API, GUI and
+certificate. The server is "on loopback" (open without a key, [API keys](#api-keys)) only when
+all of them are. `,public=N` after a listener's address says that it is what answers on port
+`N` of the machine's public address, for a port forward or a server that cannot bind a low
+port: `--listen 0.0.0.0:8443,public=443`.
+
+**The GUI and the key.** The GUI's requests are relative to the page's address, and its key is
+sent in the `Authorization` header (kept by the browser per origin: `http://HOST:8080` and
+`https://HOST:8080` are two, so the key is entered once for each). No cookie is used. The CORS
+headers of `--cors` are the same on both.
+
+**Clients of another oxinfer.** `--peer`, `oxinfer keys --server` and `oxinfer cluster --server`
+take `[http://|https://]HOST:PORT[,fingerprint=SHA256]`:
+
+- `http://`: plain HTTP. `https://`: TLS, and the certificate must be one of: the one whose
+  SHA-256 (of the certificate, or of its public key) is given with `fingerprint=`; a
+  certificate a public authority vouches for, for that name (the roots built into the binary,
+  not the system's); or, for a server met for the first time, the one it shows, which is then
+  recorded (`known_peers.json` in `--tls-dir`, the public key's SHA-256 by address) and said
+  on standard error with its fingerprint. A recorded server that later shows another key is
+  refused, with both fingerprints and how to accept the change. Nothing is sent before the
+  certificate is accepted, and verification is never turned off.
+- Without a scheme: plain HTTP to a loopback or local address (as above); for any other, the
+  server is first asked `GET /v1/cluster/hello` in plain HTTP, and spoken to over TLS when it
+  says it takes it. One that does not say so (an oxinfer from before this, or `--no-tls`) is
+  spoken to in plain HTTP, with a line that says so once; that question can be answered by
+  whoever sits on the way, so name a server on a network you do not trust `https://`.
+
+Checked here, all on one machine: `curl http://127.0.0.1:PORT/v1/models` and
+`curl -k https://127.0.0.1:PORT/v1/models` against one server (the same answer); `curl
+--cacert ~/.cache/oxinfer/tls/self.crt https://localhost:PORT/` verifies; a streamed chat
+completion over `https://` (Qwen3.5-0.8B); `openssl s_client` shows the certificate with the
+fingerprint the server printed, the names above, `CA:FALSE`, `Digital Signature` and `TLS Web
+Server Authentication`; `oxinfer keys list --server https://127.0.0.1:PORT,fingerprint=...`.
+The tests (`src/server/tls_tests.rs`) cover the two protocols on one port and on several
+listeners, keep-alive, a streamed response and a 3 MB upload over TLS, connections that go
+silent, the table of local addresses, the redirect, the refusal and the exemptions (with the
+client's address given to the policy, since every test client is a local one), the
+certificate's files, modes, reuse and renewal, and pinning. **Not checked**: a browser (which
+certificates Chrome, Firefox and Safari accept, and what they show); a client at an address
+that is not local, over a real network; Windows and macOS (the code builds for the static
+Linux target's rules, `cfg(unix)` aside, and was only run on Linux); the interfaces' addresses
+on anything but Linux, where only the loopback, listener, `--public-ip` and cluster-observed
+addresses are in the certificate.
+
+#### The g-dns.net names
+
+`<label>.g-dns.net` resolves to the address its label encodes: the address's bytes (4 for
+IPv4, 16 for IPv6) in lowercase base32 (RFC 4648) without padding, 7 characters for IPv4 and
+26 for IPv6. `168.100.244.251` is `vbspj6y.g-dns.net`, `2001:db8::1` is
+`eaaq3oaaaaaaaaaaaaaaaaaaae.g-dns.net`. A machine with an address and no name of its own has
+one this way, which a certificate can carry.
+
 ### Several machines
 
 `--cluster` makes the server a member of a cluster, `--join HOST:PORT` (with the cluster's secret
@@ -792,9 +903,9 @@ server they are sent to. A server that is given none of this opens no other port
 behaves as before. The design, the security of it, the rules and what was checked:
 [Several machines](cluster.md).
 
-`--peer HOST:PORT[,key=KEY]` (repeatable) is the older, static way: it names another `oxinfer
-serve` whose models are listed with this server's and take requests through it, over plain HTTP
-with the peer's API key. A chat model too large for one machine can also be split by hand with
+`--peer [https://]HOST:PORT[,key=KEY][,fingerprint=SHA256]` (repeatable) is the older, static way: it names another `oxinfer
+serve` whose models are listed with this server's and take requests through it, with the peer's
+API key, over plain HTTP on a local network and [HTTPS](#https) beyond it. A chat model too large for one machine can also be split by hand with
 the model option `split=HOST:PORT` and an `oxinfer split-worker` on the other one. Both are
 described on the same page.
 
@@ -854,7 +965,9 @@ reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `
 `--learn-dir DIR|none` (the [profiles](#profiles-episodes-and-outcomes)' logs and adapters),
 `--opencode-context N|none` (the cap on the context written to [opencode](#opencode)'s entries),
 `--thinking-key KEY` (the key of [thinking signatures](#anthropic-messages-api)),
-`--tls-cert FILE --tls-key FILE` or `--self-signed` for HTTPS, `--workers N` (connections served
+`--listen ADDR:PORT[,public=N]` (repeatable), `--tls-cert FILE --tls-key FILE`, `--tls-dir DIR|none`, `--no-tls`,
+`--allow-plain-http`, `--tls-name NAME`, `--public-ip ADDR` ([HTTPS](#https); `--self-signed` is
+accepted and changes nothing: it is what a server without `--tls-cert` has), `--workers N` (connections served
 at once, default 32), `--quiet`; `web=1` (the key of `ServerOptions` and `oxi_server_new`; what `oxinfer web` sets) also serves the [web GUI](web.md) and its `/api/web/` management API, whose release check (at most one anonymous request to GitHub an hour, made when the GUI asks and, in `oxinfer serve` / `oxinfer web`, by the server itself, which then installs a newer release once idle and restarts into it; [Updates](web.md#updates)) `--no-update-check` / `update_check=0` turns off, and `--no-auto-update` / `auto_update=0` keeps without the unasked install (`update_feed=FILE_OR_URL` reads the release from elsewhere; a server made through the library or the C API is never replaced). Media URLs in requests may be `data:` URLs or `http(s)://` URLs,
 which the server fetches (`--no-remote-media` turns that off); local paths and `file://` URLs
 only with `--local-media`, for trusted clients. `--config FILE` reads the same options as JSON:
@@ -980,5 +1093,5 @@ Not supported: schema keywords outside the table above, several forced calls in 
 (`tool_choice: "required"` gives exactly one), audio
 output from chat models, the Responses and Assistants APIs, image `url` responses other than data
 URLs, and speech formats other than WAV and PCM. Requests that take over 20 s are answered as 200
-before they finish (httpsd drops a connection whose handler runs past its 30 s inactivity window),
+before they finish (a connection whose client sends nothing for 30 s is dropped),
 so an error after that point arrives in a 200 body.

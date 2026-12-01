@@ -30,7 +30,11 @@ commands:\n\
 \x20                      for it would go, which weighs a download more)\n\
 \n\
 options:\n\
-\x20 --server HOST:PORT   the server's HTTP address (default 127.0.0.1:8080; plain HTTP)\n\
+\x20 --server [https://]HOST:PORT[,fingerprint=SHA256]  the server's address (default\n\
+\x20                      127.0.0.1:8080). Plain HTTP to this machine and its local networks,\n\
+\x20                      HTTPS to any other: a certificate no public authority vouches for\n\
+\x20                      must be the one pinned with fingerprint= (what the server printed at\n\
+\x20                      start), else it is trusted on first use and remembered\n\
 \x20 --api-key KEY        its API key (default $OXINFER_API_KEY)\n\
 \x20 --secret SECRET      the secret of the cluster to join (visible to other users in the\n\
 \x20                      process list: prefer --secret-file or standard input)\n\

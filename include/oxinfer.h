@@ -1373,8 +1373,17 @@ typedef int (*oxi_bytes_fn)(void *user, const char *data, size_t len);
  *   threads=N            CPU threads (process-wide)
  *   remote_media=0|1     fetch http(s) media URLs in requests (default 1; data: URLs always work)
  *   local_media=0|1      accept local paths and file:// URLs as media (default 0)
- *   listen=ADDR          HTTP listener (default 127.0.0.1:8080; port 0 picks a free one)
- *   tls_cert=PATH, tls_key=PATH, self_signed=0|1   HTTPS
+ *   listen=ADDR[,public=N]  the listener (default 127.0.0.1:8080; port 0 picks a free one): HTTP
+ *                        and HTTPS on the same port. public=N: it is what answers on port N of
+ *                        the machine's public address. listen_more=ADDR[,public=N]: one more
+ *                        listener (repeatable)
+ *   tls=0|1              serve TLS on the listeners (default 1)
+ *   tls_cert=PATH, tls_key=PATH   a certificate of your own (PEM); default: a self-signed one
+ *                        kept in tls_dir (self_signed=0|1 is accepted and changes nothing)
+ *   tls_dir=PATH|auto|none   where it is kept (default ~/.cache/oxinfer/tls; none: in memory)
+ *   allow_plain_http=0|1 serve plain HTTP to clients that are not local too (default 0: they
+ *                        are redirected to https://, or refused)
+ *   tls_name=NAME, public_ip=ADDR   the name and the public address clients reach it by
  *   workers=N            connections served at once (default 32)
  *   parallel=N           conversations each chat model runs at once, each with its own caches
  *                        (default 4; model options parallel=N, max_batch=N, batch_fast=1,

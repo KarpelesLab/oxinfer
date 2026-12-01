@@ -11,6 +11,7 @@
 //! each other.
 
 use super::cluster::{Cluster, link::Link, place};
+use super::tls_client::{self, Https, Known, Scheme, Target};
 use super::{Api, ApiError, ApiRequest, ApiResponse, Kind, Output, activity, learn};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -63,10 +64,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A connection to a peer: plain TCP to a static peer, the cluster's authenticated link to a
-/// member.
+/// A connection to a peer: plain TCP or TLS to a static peer, the cluster's authenticated link
+/// to a member.
 pub(crate) enum Wire {
     Plain(TcpStream),
+    /// HTTPS to a server's HTTP port ([`super::tls_client`]).
+    Https(Box<Https>),
     Tls(Box<Link>),
 }
 
@@ -75,6 +78,7 @@ impl Wire {
     pub fn tcp(&self) -> &TcpStream {
         match self {
             Wire::Plain(s) => s,
+            Wire::Https(s) => s.tcp(),
             Wire::Tls(l) => l.tcp(),
         }
     }
@@ -84,6 +88,7 @@ impl Read for Wire {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Wire::Plain(s) => s.read(buf),
+            Wire::Https(s) => s.read(buf),
             Wire::Tls(l) => l.read(buf),
         }
     }
@@ -93,6 +98,7 @@ impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Wire::Plain(s) => s.write(buf),
+            Wire::Https(s) => s.write(buf),
             Wire::Tls(l) => l.write(buf),
         }
     }
@@ -100,6 +106,7 @@ impl Write for Wire {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Wire::Plain(s) => s.flush(),
+            Wire::Https(s) => s.flush(),
             Wire::Tls(l) => l.flush(),
         }
     }
@@ -107,48 +114,53 @@ impl Write for Wire {
 
 /// How a peer is reached.
 pub(crate) enum Via {
-    /// `--peer HOST:PORT`: plain HTTP with the peer's API key.
-    Static,
+    /// `--peer [https://]HOST:PORT`: HTTP or HTTPS ([`connect_target`]) with the peer's API key.
+    Static(Target, Known),
     /// A member of the cluster (the peer's `addr` is its node id): the cluster's links.
     Member(Weak<Cluster>),
 }
 
-/// One peer of [`super::ServerOptions::peers`]: `ADDR[,key=KEY]`.
+/// One peer of [`super::ServerOptions::peers`]: `[https://]ADDR[,key=KEY][,fingerprint=SHA256]`.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct PeerSpec {
-    /// `HOST:PORT` of the peer's listener (`http://` in front is accepted and dropped).
+    /// `HOST:PORT` of the peer's listener (without the `http://` or `https://` given in front).
     pub addr: String,
     /// The peer's API key (default: this server's own [`super::ServerOptions::api_key`]).
     pub key: Option<String>,
+    /// How its port is spoken to: `https://` in front for TLS, `http://` for plain HTTP;
+    /// neither: plain HTTP to a local address, TLS to any other ([`Scheme::Auto`]).
+    pub scheme: Scheme,
+    /// The SHA-256 its certificate (or its public key) must have (`fingerprint=`): what the
+    /// peer printed at start. Without it a certificate no public authority vouches for is
+    /// trusted on first use ([`super::tls_client`]).
+    pub fingerprint: Option<[u8; 32]>,
 }
 
 impl PeerSpec {
-    /// Parses `ADDR[,key=KEY]`.
+    /// Parses `[http://|https://]ADDR[,key=KEY][,fingerprint=SHA256]`.
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         let mut items = s.split(',').map(str::trim);
-        let addr = items.next().unwrap_or_default();
-        let addr = addr.strip_prefix("http://").unwrap_or(addr).trim_end_matches('/');
-        if addr.starts_with("https://") {
-            anyhow::bail!("peer {s:?}: peers are reached over plain HTTP (see docs/cluster.md)");
-        }
-        if addr.is_empty() || !addr.contains(':') {
-            anyhow::bail!("peer {s:?}: expected HOST:PORT[,key=KEY]");
-        }
+        let mut target = Target::parse(items.next().unwrap_or_default())
+            .map_err(|_| anyhow::anyhow!("peer {s:?}: expected [https://]HOST:PORT[,key=KEY][,fingerprint=SHA256]"))?;
         let mut key = None;
         for item in items.filter(|i| !i.is_empty()) {
             match item.split_once('=') {
                 Some(("key", v)) if !v.is_empty() => key = Some(v.to_string()),
-                _ => anyhow::bail!("peer {s:?}: unknown option {item:?} (key=KEY)"),
+                Some(("fingerprint", v)) => target.set_pin(v)?,
+                _ => anyhow::bail!("peer {s:?}: unknown option {item:?} (key=KEY, fingerprint=SHA256)"),
             }
         }
         Ok(Self {
-            addr: addr.to_string(),
+            addr: target.addr,
             key,
+            scheme: target.scheme,
+            fingerprint: target.pin,
         })
     }
 
-    /// From a configuration file entry: a spec string, or `{"addr": ..., "key": ...}`.
+    /// From a configuration file entry: a spec string, or `{"addr": ..., "key": ...,
+    /// "fingerprint": ...}`.
     pub fn from_json(v: &Value) -> anyhow::Result<Self> {
         if let Some(s) = v.as_str() {
             return Self::parse(s);
@@ -165,10 +177,22 @@ impl PeerSpec {
             match (k.as_str(), v.as_str()) {
                 ("addr", _) => {}
                 ("key", Some(key)) if !key.is_empty() => p.key = Some(key.to_string()),
-                _ => anyhow::bail!("peer: unknown key {k:?} (addr, key)"),
+                ("fingerprint", Some(f)) => {
+                    let mut t = p.target();
+                    t.set_pin(f)?;
+                    (p.scheme, p.fingerprint) = (t.scheme, t.pin);
+                }
+                _ => anyhow::bail!("peer: unknown key {k:?} (addr, key, fingerprint)"),
             }
         }
         Ok(p)
+    }
+
+    /// Where the peer is, and how it is spoken to.
+    pub fn target(&self) -> Target {
+        let mut t = Target::default();
+        (t.addr, t.scheme, t.pin) = (self.addr.clone(), self.scheme, self.fingerprint);
+        t
     }
 }
 
@@ -693,6 +717,68 @@ pub(crate) fn connect_plain(addr: &str) -> std::io::Result<Wire> {
     connect(addr).map(Wire::Plain)
 }
 
+/// What the servers named without a scheme said of themselves, by address: true when one
+/// serves HTTPS (asked once per process, and again after a failure to connect).
+fn said_https() -> &'static Mutex<HashMap<String, bool>> {
+    static MAP: std::sync::OnceLock<Mutex<HashMap<String, bool>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+/// A connection to a server's HTTP port, as `target` says: `http://` plain, `https://` TLS
+/// with the certificate verified, pinned or trusted on first use ([`tls_client::connect`]).
+/// Without a scheme: plain HTTP to a loopback or local-network address (which a server serves
+/// it to), TLS to any other.
+pub(crate) fn connect_target(target: &Target, known: &Known) -> std::io::Result<Wire> {
+    let local = target
+        .addr
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+        .is_none_or(|a| super::tls::is_local(a.ip()));
+    connect_as(target, known, local)
+}
+
+/// [`connect_target`], `local` saying whether the address is a local one. A server that is not
+/// local and has no scheme is first asked, in plain HTTP, what a joining node asks (`GET
+/// /v1/cluster/hello`, answered to everyone): one that says it serves TLS is spoken to over
+/// TLS from then on; one that does not say so is an oxinfer from before HTTPS (or one started
+/// with `--no-tls`) and is spoken to in plain HTTP, which is said once. A server whose
+/// certificate was recorded before is never spoken to in plain HTTP.
+pub(crate) fn connect_as(target: &Target, known: &Known, local: bool) -> std::io::Result<Wire> {
+    let addr = target.addr.as_str();
+    let https = || tls_client::connect(target, known, &|| connect(addr)).map(|s| Wire::Https(Box::new(s)));
+    match target.scheme {
+        Scheme::Http => connect_plain(addr),
+        Scheme::Https => https(),
+        Scheme::Auto if local => connect_plain(addr),
+        Scheme::Auto if known.get(addr).is_some() => https(),
+        Scheme::Auto => {
+            let said = lock(said_https()).get(addr).copied();
+            let tls = match said {
+                Some(t) => t,
+                None => {
+                    let hello = call(connect_plain(addr)?, "GET", "/v1/cluster/hello", &[], ANSWER, 1 << 16)?;
+                    let tls = hello.0 == 200 && serde_json::from_slice::<Value>(&hello.1).is_ok_and(|v| v["tls"] == true);
+                    lock(said_https()).insert(addr.to_string(), tls);
+                    if !tls {
+                        eprintln!(
+                            "[{addr} does not say it serves HTTPS (an oxinfer from before it, or --no-tls): plain HTTP is used, \
+                             which anyone on the way can read. Name it https://{addr} to refuse that]"
+                        );
+                    }
+                    tls
+                }
+            };
+            let w = if tls { https() } else { connect_plain(addr) };
+            if w.is_err() {
+                // (Asked again next time: the server there may have been replaced.)
+                lock(said_https()).remove(addr);
+            }
+            w
+        }
+    }
+}
+
 // ---- the peers' state ------------------------------------------------------------------------
 
 impl Peer {
@@ -915,7 +1001,7 @@ impl Peer {
 
     fn member(&self) -> Option<Arc<Cluster>> {
         match &self.via {
-            Via::Static => None,
+            Via::Static(..) => None,
             Via::Member(c) => c.upgrade(),
         }
     }
@@ -926,7 +1012,11 @@ impl Peer {
 
     fn open(&self) -> std::io::Result<Wire> {
         match &self.via {
-            Via::Static => connect(&self.addr).map(Wire::Plain),
+            Via::Static(target, known) => {
+                let w = connect_target(target, known)?;
+                w.tcp().set_write_timeout(Some(ANSWER))?;
+                Ok(w)
+            }
             Via::Member(c) => {
                 let c = c.upgrade().ok_or_else(|| io_err("the cluster is gone"))?;
                 let l = c.dial(&self.addr, "http", &Value::Null)?;
@@ -1384,7 +1474,13 @@ impl Peers {
             if list.iter().any(|q: &Arc<Peer>| q.addr == p.addr) {
                 anyhow::bail!("peer {} is listed twice", p.addr);
             }
-            list.push(Peer::new(&p.addr, key, Via::Static, &tally, opts.log));
+            list.push(Peer::new(
+                &p.addr,
+                key,
+                Via::Static(p.target(), Known::in_dir(opts.tls_dir.as_deref())),
+                &tally,
+                opts.log,
+            ));
         }
         Ok(Arc::new(Self {
             list: RwLock::new(list),
@@ -2284,8 +2380,22 @@ mod tests {
     fn peer_spec_syntax() {
         let p = PeerSpec::parse("10.100.80.2:8080,key=k1").unwrap();
         assert_eq!((p.addr.as_str(), p.key.as_deref()), ("10.100.80.2:8080", Some("k1")));
-        assert_eq!(PeerSpec::parse("http://h:1/").unwrap().addr, "h:1");
-        assert!(PeerSpec::parse("https://h:1").is_err());
+        assert_eq!(p.scheme, Scheme::Auto);
+        let p = PeerSpec::parse("http://h:1/").unwrap();
+        assert_eq!((p.addr.as_str(), p.scheme), ("h:1", Scheme::Http));
+        let p = PeerSpec::parse("https://h:1").unwrap();
+        assert_eq!((p.addr.as_str(), p.scheme, p.fingerprint), ("h:1", Scheme::Https, None));
+        // A pinned peer is an HTTPS one.
+        let pin = "AB:".repeat(31) + "ab";
+        let p = PeerSpec::parse(&format!("h:1,key=k,fingerprint={pin}")).unwrap();
+        assert_eq!(
+            (p.scheme, p.fingerprint, p.key.as_deref()),
+            (Scheme::Https, Some([0xab; 32]), Some("k"))
+        );
+        assert!(PeerSpec::parse(&format!("http://h:1,fingerprint={pin}")).is_err());
+        assert!(PeerSpec::parse("h:1,fingerprint=abcd").is_err());
+        let p = PeerSpec::from_json(&json!({"addr": "https://h:2", "fingerprint": pin})).unwrap();
+        assert_eq!((p.addr.as_str(), p.scheme, p.fingerprint), ("h:2", Scheme::Https, Some([0xab; 32])));
         assert!(PeerSpec::parse("nohost").is_err());
         assert!(PeerSpec::parse("h:1,tls=1").is_err());
         let p = PeerSpec::from_json(&json!({"addr": "h:2", "key": "x"})).unwrap();

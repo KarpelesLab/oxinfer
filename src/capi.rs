@@ -3925,8 +3925,9 @@ pub unsafe extern "C" fn oxi_server_new(options: *const c_char, progress: OxiPro
     })
 }
 
-/// Starts the HTTP(S) listener (`listen`, `tls_cert` / `tls_key`, `self_signed`, `workers`
-/// options) in the background; returns its base URL (`http://127.0.0.1:8080`).
+/// Starts the listeners (`listen`, `listen_more`, `tls`, `tls_cert` / `tls_key`, `workers`
+/// options) in the background; returns the first one's base URL (`http://127.0.0.1:8080`;
+/// the same port takes `https://`).
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_server_start(s: *mut OxiServer) -> *mut c_char {

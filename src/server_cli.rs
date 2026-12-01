@@ -49,6 +49,8 @@ pub fn parse_options(o: &mut ServerOptions, args: &[String], usage: &str, comman
             "preload" | "download" | "self-signed" | "local-media" => o.set(&flag.replace('-', "_"), "1")?,
             "cluster" if inline.is_none() => o.set("cluster", "1")?,
             "no-cluster" => o.set("cluster", "0")?,
+            "no-tls" => o.set("tls", "0")?,
+            "allow-plain-http" => o.set("allow_plain_http", "1")?,
             "no-remote-media" => o.set("remote_media", "0")?,
             "no-update-check" => o.set("update_check", "0")?,
             "no-auto-update" => o.set("auto_update", "0")?,

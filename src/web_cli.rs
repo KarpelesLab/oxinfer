@@ -30,7 +30,9 @@ temperature=F, top_p=F, top_k=N, repetition_penalty=F, prompt_name=NAME, memory_
 options:\n\
 \x20 --host ADDR           address to listen on (default 127.0.0.1)\n\
 \x20 --port N              port (default 8080, or the next free one; 0 picks one)\n\
-\x20 --listen ADDR:PORT    both at once\n\
+\x20 --listen ADDR:PORT[,public=N]  both at once; repeatable, each listener serving the\n\
+\x20                       same (public=N: this listener is what answers on port N of the\n\
+\x20                       machine's public address, as behind a port forward)\n\
 \x20 --open, --no-open     open the GUI in the browser or not (default: web opens it, serve not)\n\
 \x20 --model [ID=]SOURCE   a model listed (and loadable) from the start; repeatable\n\
 \x20 --config FILE         JSON options: {\"listen\": ..., \"models\": [\"ID=SOURCE,...\" or\n\
@@ -69,10 +71,23 @@ options:\n\
 \x20                       sessions let go of theirs (stored in the prompt cache first, if set)\n\
 \x20 --no-remote-media     do not fetch http(s) image / audio / video URLs (data: URLs only)\n\
 \x20 --local-media         also accept local paths and file:// URLs as media (trusted clients only)\n\
-\x20 --tls-cert FILE --tls-key FILE  HTTPS with this certificate chain and key (PEM)\n\
-\x20 --self-signed         HTTPS with a generated self-signed certificate\n\
+\x20 --tls-cert FILE --tls-key FILE  HTTPS with this certificate chain and key (PEM).\n\
+\x20                       Every listener takes HTTPS and plain HTTP on the same port; without\n\
+\x20                       these the certificate is a self-signed one, made on first use and\n\
+\x20                       kept (its SHA-256 fingerprint is printed at start)\n\
+\x20 --tls-dir DIR         where that certificate and its key are kept (default\n\
+\x20                       ~/.cache/oxinfer/tls; none: in memory, a new one at each start)\n\
+\x20 --no-tls              plain HTTP only\n\
+\x20 --allow-plain-http    serve plain HTTP to everyone (behind a reverse proxy that does the\n\
+\x20                       TLS). By default a client that is not local (loopback, a private or\n\
+\x20                       link-local network, this machine's own addresses) is redirected to\n\
+\x20                       https:// on the same port, or refused when it is not a page load\n\
+\x20 --tls-name NAME       the DNS name clients reach this server by (in the certificate)\n\
+\x20 --public-ip ADDR      this machine's public address, when it cannot tell (behind a NAT)\n\
 \x20 --workers N           connections served at once (default 32)\n\
-\x20 --peer HOST:PORT[,key=KEY]  another oxinfer server whose models are listed with this\n\
+\x20 --peer [https://]HOST:PORT[,key=KEY][,fingerprint=SHA256]  another oxinfer server\n\
+\x20                       (HTTPS beyond the local network; fingerprint pins its certificate)\n\
+\x20                       whose models are listed with this\n\
 \x20                       one's and take requests through it (repeatable; KEY is that server's\n\
 \x20                       --api-key, default this server's own); see docs/cluster.md\n\
 \x20 --cluster             take part in a cluster: open the cluster port (the HTTP port plus\n\
@@ -156,13 +171,13 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
     if command == "web" {
         o.set("prompt_cache", "auto")?;
     }
-    let (mut host, mut port, mut listen, mut open) = (None::<String>, None::<u16>, None::<String>, open);
+    let (mut host, mut port, mut listens, mut open) = (None::<String>, None::<u16>, Vec::<String>::new(), open);
     let mut allow_sleep = false;
     super::server_cli::parse_options(&mut o, args, USAGE, command, &mut |flag, val| {
         match flag {
             "host" => host = Some(val()?),
             "port" | "p" => port = Some(val()?.parse().map_err(|_| anyhow::anyhow!("--port: expected a port number"))?),
-            "listen" | "l" => listen = Some(val()?),
+            "listen" | "l" => listens.push(val()?),
             "no-open" | "no-browser" => open = false,
             "open" => open = true,
             "allow-sleep" => allow_sleep = true,
@@ -170,8 +185,13 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
         }
         Ok(true)
     })?;
-    if listen.is_some() && (host.is_some() || port.is_some()) {
+    if !listens.is_empty() && (host.is_some() || port.is_some()) {
         bail!("--listen and --host / --port: give one or the other");
+    }
+    // The first listener is the one the GUI is opened at; the others serve the same.
+    let mut listen = listens.first().map(|l| oxinfer::server::ListenSpec::parse(l)).transpose()?;
+    for more in listens.iter().skip(1) {
+        o.set("listen_more", more)?;
     }
     // A Mac that sleeps when idle answers nobody (and leaves its cluster until it wakes).
     #[cfg(target_os = "macos")]
@@ -185,7 +205,11 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
     if let Some(a) = &restarted {
         // SAFETY: nothing else runs yet (no thread reads the environment).
         unsafe { std::env::remove_var(oxinfer::server::web::RESTART_ENV) };
-        (listen, host, port, open) = (Some(a.clone()), None, None, false);
+        // (The address it had; what the first listener is to the Internet stays as given.)
+        let public = listen.as_ref().and_then(|l| l.public);
+        let mut spec = oxinfer::server::ListenSpec::parse(a)?;
+        spec.public = public;
+        (listen, host, port, open) = (Some(spec), None, None, false);
         // The previous process may not have let the port go yet (Windows: it exits after
         // starting this one).
         for _ in 0..100 {
@@ -205,7 +229,7 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
     // The default port, or the next free one when it is taken (not when a port was asked for).
     let host = host.unwrap_or_else(|| "127.0.0.1".into());
     let candidates: Vec<String> = match (&listen, port) {
-        (Some(l), _) => vec![l.clone()],
+        (Some(l), _) => vec![l.addr.clone()],
         (None, Some(p)) => vec![join(&host, p)],
         (None, None) => (0..20).map(|i| join(&host, DEFAULT_PORT + i)).collect(),
     };
@@ -214,6 +238,7 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
         .find(|a| std::net::TcpListener::bind(a.as_str()).is_ok())
         .unwrap_or(&candidates[0]);
     o.set("listen", addr)?;
+    o.listen_public = listen.as_ref().and_then(|l| l.public);
     let api = Api::new(o.clone())?;
     let running = http::start(api.clone())?;
     // The GUI may update this executable, then start the new one on the same address; so does
@@ -251,6 +276,24 @@ pub fn run(args: &[String], command: &str, open: bool) -> Result<()> {
         "[API: {shown}/v1 (OpenAI-compatible){}]",
         if api.key_needed() { ", Authorization: Bearer KEY" } else { "" }
     );
+    if let Some(https) = running.https_url() {
+        let https = https.replacen(&url["http://".len()..], &shown["http://".len()..], 1);
+        // (Made now, so that its fingerprint can be compared from the start.)
+        match running.tls().summary() {
+            Ok(cert) => eprintln!(
+                "[HTTPS: {https}/ on the same port ({cert}){}]",
+                if o.allow_plain_http {
+                    ""
+                } else {
+                    "; plain HTTP is for this machine and its local networks, other clients are sent to https://"
+                }
+            ),
+            Err(e) => eprintln!("[HTTPS: no certificate ({e:#}): TLS connections are refused]"),
+        }
+        for a in running.addrs().iter().skip(1) {
+            eprintln!("[also listening on {a} (HTTP and HTTPS)]");
+        }
+    }
     let stored = api.keys();
     let stored: Vec<&serde_json::Value> = stored["data"].as_array().into_iter().flatten().collect();
     if !stored.is_empty() {

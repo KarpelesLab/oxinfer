@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod activity;
 pub mod cluster;
+pub mod gdns;
 pub mod http;
 pub mod keys;
 #[cfg(test)]
@@ -56,6 +57,8 @@ mod registry;
 mod sign;
 mod speech;
 mod status;
+pub mod tls;
+pub mod tls_client;
 mod tools;
 mod video;
 pub mod web;
@@ -65,6 +68,7 @@ pub use keys::Role as KeyRole;
 pub use peer::PeerSpec;
 pub use registry::Kind;
 pub use status::PromptCacheCleared;
+pub use tls::ListenSpec;
 
 /// One model of the whitelist: `[ID=]SOURCE[,KEY=VALUE...]`, e.g. `qwen=Qwen/Qwen3-0.6B,quant=q8`.
 #[derive(Clone, Debug, PartialEq)]
@@ -274,13 +278,40 @@ pub struct ServerOptions {
     /// Media references may also be local paths or `file://` URLs (key `local_media`, default
     /// off: anyone who can reach the server could read files with it).
     pub local_media: bool,
-    /// HTTP listener address (key `listen`, default `127.0.0.1:8080`).
+    /// The listener's address (key `listen`: `ADDR:PORT[,public=N]`, default `127.0.0.1:8080`;
+    /// see [`ListenSpec`]). It takes HTTP and HTTPS on the same port ([`http`], [`tls`]).
     pub listen: String,
-    /// HTTPS: PEM certificate chain and key files (keys `tls_cert`, `tls_key`).
+    /// The port the Internet reaches that listener at, when it is not the one it binds (the
+    /// `public=N` of key `listen`).
+    pub listen_public: Option<u16>,
+    /// More listeners, serving the same as the first (key `listen_more`, repeatable:
+    /// `ADDR:PORT[,public=N]`; a JSON configuration's `listen` may be an array).
+    pub listen_more: Vec<ListenSpec>,
+    /// Serve TLS on the listeners, beside plain HTTP (key `tls`, default on; `--no-tls`).
+    pub tls: bool,
+    /// HTTPS with a certificate of one's own: PEM certificate chain and key files (keys
+    /// `tls_cert`, `tls_key`). Without them the certificate is a self-signed one, made on first
+    /// use and kept in [`ServerOptions::tls_dir`].
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
-    /// HTTPS with a generated self-signed certificate (key `self_signed`).
+    /// Accepted and without effect (key `self_signed`): a self-signed certificate is what a
+    /// server without `tls_cert` has, since TLS is served on every listener.
     pub self_signed: bool,
+    /// Where the self-signed certificate and its key and the certificates met on first use
+    /// are stored (key `tls_dir`: a directory,
+    /// created private; `auto`, the default, for `~/.cache/oxinfer/tls`; `none` keeps the
+    /// certificate in memory, a new one at each start).
+    pub tls_dir: Option<PathBuf>,
+    /// Serve plain HTTP to everyone (key `allow_plain_http`, default off): by default a client
+    /// that is not local (loopback, a private or link-local network, this machine's own
+    /// addresses) is sent to `https://`. For a server behind a reverse proxy that does the TLS.
+    pub allow_plain_http: bool,
+    /// The DNS name clients reach this server by, for the certificate asked of a public
+    /// authority (key `tls_name`; default: the g-dns.net name of the public address).
+    pub tls_name: Option<String>,
+    /// This machine's public address (key `public_ip`), when it cannot tell by itself (behind
+    /// a NAT): the address whose g-dns.net name is certified.
+    pub public_ip: Option<std::net::IpAddr>,
     /// Conversations each chat model runs at once (key `parallel`, default 4; a model's own
     /// `parallel` option overrides it): its sessions, each with its own caches over the same
     /// weights ([`crate::engine::EnginePool`]). A request takes the idle session whose last
@@ -400,9 +431,17 @@ impl Default for ServerOptions {
             remote_media: true,
             local_media: false,
             listen: "127.0.0.1:8080".into(),
+            listen_public: None,
+            listen_more: Vec::new(),
+            tls: true,
             tls_cert: None,
             tls_key: None,
             self_signed: false,
+            // (The library's own tests keep to themselves, as for the keys.)
+            tls_dir: (!cfg!(test)).then(tls::default_dir),
+            allow_plain_http: false,
+            tls_name: None,
+            public_ip: None,
             workers: 32,
             parallel: DEFAULT_PARALLEL,
             session_cache: crate::engine::default_cache_budget(),
@@ -455,9 +494,15 @@ impl ServerOptions {
         "remote_media",
         "local_media",
         "listen",
+        "listen_more",
+        "tls",
         "tls_cert",
         "tls_key",
         "self_signed",
+        "tls_dir",
+        "allow_plain_http",
+        "tls_name",
+        "public_ip",
         "workers",
         "parallel",
         "session_cache_gb",
@@ -508,10 +553,29 @@ impl ServerOptions {
             "threads" => self.threads = opt_str(value).map(|v| v.parse()).transpose().context("threads")?,
             "remote_media" => self.remote_media = parse_bool(key, value)?,
             "local_media" => self.local_media = parse_bool(key, value)?,
-            "listen" => self.listen = value.to_string(),
+            "listen" => {
+                let spec = ListenSpec::parse(value)?;
+                (self.listen, self.listen_public) = (spec.addr, spec.public);
+            }
+            "listen_more" => self.listen_more.push(ListenSpec::parse(value)?),
+            "tls" => self.tls = parse_bool(key, value)?,
             "tls_cert" => self.tls_cert = opt_str(value).map(PathBuf::from),
             "tls_key" => self.tls_key = opt_str(value).map(PathBuf::from),
             "self_signed" => self.self_signed = parse_bool(key, value)?,
+            "tls_dir" => {
+                self.tls_dir = match value {
+                    "none" | "off" | "0" => None,
+                    "" | "auto" | "on" | "1" => Some(tls::default_dir()),
+                    v => Some(PathBuf::from(v)),
+                }
+            }
+            "allow_plain_http" => self.allow_plain_http = parse_bool(key, value)?,
+            "tls_name" => self.tls_name = opt_str(value),
+            "public_ip" => {
+                self.public_ip = opt_str(value)
+                    .map(|v| v.parse().with_context(|| format!("public_ip: not an IP address: {v:?}")))
+                    .transpose()?
+            }
             "workers" => self.workers = value.parse().context("workers")?,
             "parallel" => self.parallel = value.parse::<usize>().context("parallel")?.max(1),
             "session_cache_gb" => {
@@ -593,6 +657,20 @@ impl ServerOptions {
         Ok(())
     }
 
+    /// Whether every listener is bound to a loopback address ([`ServerOptions::listen`] and
+    /// [`ServerOptions::listen_more`]): the server is then this machine's alone, and open
+    /// without a key.
+    pub fn loopback_only(&self) -> bool {
+        std::iter::once(self.listen.as_str())
+            .chain(self.listen_more.iter().map(|l| l.addr.as_str()))
+            .all(|a| {
+                std::net::ToSocketAddrs::to_socket_addrs(a)
+                    .ok()
+                    .and_then(|mut a| a.next())
+                    .is_some_and(|a| a.ip().is_loopback())
+            })
+    }
+
     /// Options from a JSON object: the keys of [`ServerOptions::set`], with `models` an array
     /// of [`ModelSpec::from_json`] entries.
     pub fn from_json(v: &Value) -> Result<Self> {
@@ -616,6 +694,13 @@ impl ServerOptions {
                     }
                 }
                 ("peers" | "peer", p @ Value::Object(_)) => self.peers.push(PeerSpec::from_json(p)?),
+                // Several listeners: the first is `listen`, the others `listen_more`.
+                ("listen" | "listen_more", Value::Array(a)) => {
+                    for (i, l) in a.iter().enumerate() {
+                        let l = l.as_str().context("listen: expected ADDR:PORT strings")?;
+                        self.set(if i == 0 && k == "listen" { "listen" } else { "listen_more" }, l)?;
+                    }
+                }
                 (_, Value::String(s)) => self.set(k, s)?,
                 (_, Value::Bool(b)) => self.set(k, if *b { "1" } else { "0" })?,
                 (_, Value::Null) => self.set(k, "")?,
@@ -897,6 +982,8 @@ pub struct Api {
     cluster: Arc<cluster::Cluster>,
     /// The stored API keys ([`ServerOptions::keys_dir`]).
     keys: keys::Keys,
+    /// The TLS of the listeners serving this API, once there are some ([`http::start`]).
+    tls: std::sync::OnceLock<Arc<tls::Tls>>,
 }
 
 impl Api {
@@ -916,7 +1003,7 @@ impl Api {
         let budget = opts
             .memory_budget
             .or_else(|| crate::platform::total_memory().map(|m| (m / 10 * 8).min(crate::platform::memory_headroom().unwrap_or(u64::MAX))));
-        let opts_listen = opts.listen.clone();
+        let loopback = opts.loopback_only();
         let mut models = registry::Registry::new(&opts.models, budget, opts.cache_dir.clone(), opts.log);
         models.prompt_cache = opts.prompt_cache.clone();
         models.prompt_cache_gb = opts.prompt_cache_gb;
@@ -927,6 +1014,7 @@ impl Api {
         let keys = keys::Keys::open(opts.keys_dir.clone())?;
         let api = Arc::new(Api {
             keys,
+            tls: Default::default(),
             peers,
             cluster,
             models,
@@ -939,10 +1027,7 @@ impl Api {
             videos: video::Videos::default(),
             activity: Arc::new(activity::Activity::new()),
             snap_index: Default::default(),
-            loopback: std::net::ToSocketAddrs::to_socket_addrs(&opts_listen)
-                .ok()
-                .and_then(|mut a| a.next())
-                .is_some_and(|a| a.ip().is_loopback()),
+            loopback,
         });
         // The upkeep: idle models out, and models out while the system is short of memory.
         let weak = Arc::downgrade(&api);
@@ -981,6 +1066,16 @@ impl Api {
 
     pub fn options(&self) -> &ServerOptions {
         &self.opts
+    }
+
+    /// Notes the TLS of the listeners that serve this API (the first ones started).
+    pub(crate) fn set_tls(&self, tls: &Arc<tls::Tls>) {
+        let _ = self.tls.set(tls.clone());
+    }
+
+    /// The TLS of the listeners serving this API (None: it is not served over HTTP).
+    pub fn tls(&self) -> Option<&Arc<tls::Tls>> {
+        self.tls.get()
     }
 
     /// The whitelist's ids with their kind (None until detected) and whether they are loaded.

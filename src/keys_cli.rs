@@ -22,7 +22,11 @@ commands:\n\
 \x20 revoke NAME|ID       revoke a key, by its name, its id or the beginning of its id\n\
 \n\
 options:\n\
-\x20 --server HOST:PORT   the server's HTTP address (default 127.0.0.1:8080; plain HTTP)\n\
+\x20 --server [https://]HOST:PORT[,fingerprint=SHA256]  the server's address (default\n\
+\x20                      127.0.0.1:8080). Plain HTTP to this machine and its local networks,\n\
+\x20                      HTTPS to any other: a certificate no public authority vouches for\n\
+\x20                      must be the one pinned with fingerprint= (what the server printed at\n\
+\x20                      start), else it is trusted on first use and remembered\n\
 \x20 --api-key KEY        an admin key of it: its --api-key or a stored admin key (default\n\
 \x20                      $OXINFER_API_KEY). Not needed on a loopback listener without --api-key\n\
 \x20 --local              act on this machine's key store file, without asking a server\n\
@@ -125,12 +129,11 @@ fn taken_in(server: &str, v: &Value) -> Option<bool> {
 /// Whether a server address is this machine's own (a loopback name or address): its store is
 /// then the one a command here can reach.
 fn on_this_machine(server: &str) -> bool {
-    let a = server.strip_prefix("http://").unwrap_or(server).trim_end_matches('/');
-    let host = match a.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or_default(),
-        None => a.rsplit_once(':').map_or(a, |(h, _)| h),
-    };
-    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    // (An address given as https://, or with a fingerprint, names a server that was meant to
+    // answer: a certificate that is not the one expected is an error, not a reason to look
+    // at the store instead.)
+    oxinfer::server::tls_client::Target::parse_spec(server)
+        .is_ok_and(|t| t.loopback() && t.scheme != oxinfer::server::tls_client::Scheme::Https)
 }
 
 pub fn run(args: &[String]) -> Result<()> {

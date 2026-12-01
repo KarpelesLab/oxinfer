@@ -30,8 +30,15 @@ oxinfer web --model qwen=Qwen/Qwen3.5-0.8B,quant=q8 --memory-gb 24
 
 and the other options of [`oxinfer serve`](server.md) (`--memory-gb`, `--idle-unload`,
 `--no-auto-models`, `--cache-dir`, `--threads`,
-`--cors`, `--tls-cert` / `--tls-key`, `--self-signed`, `--preload`, `--quiet`,
-...). The GUI's files are built into the binary (`src/server/webui/`, see [Building](#building)),
+`--cors`, `--tls-cert` / `--tls-key`, `--no-tls`, `--allow-plain-http`, `--preload`, `--quiet`,
+...). The GUI is served over `https://` on the same port as `http://` ([HTTPS](server.md#https)): a
+browser that is not on the machine or its local network is redirected to `https://`, where the
+certificate is self-signed unless the server has another (the browser warns once: compare the
+fingerprint it shows with the one the server printed at start). The key the page keeps is the
+browser's per origin, so it is entered again at the `https://` address. Recording from the
+microphone needs a secure page, which `https://` is and `http://` on another machine's address is
+not. None of this was looked at in a browser.
+The GUI's files are built into the binary (`src/server/webui/`, see [Building](#building)),
 so nothing else is needed at run time. API clients do not need the GUI to fetch or load anything: a
 request naming a repo id that is not listed fetches and loads it
 ([Models on request](server.md#models-on-request)), and idle models are unloaded after 30 minutes

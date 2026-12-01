@@ -296,6 +296,8 @@ pub(crate) fn status_json(api: &Api) -> Value {
         "started": a.started_unix,
         "uptime": a.started.elapsed().as_secs(),
         "listen": api.opts.listen,
+        "listeners": api.tls().map(|t| t.listeners_json()),
+        "tls": api.tls().map(|t| t.status()),
         "loopback": api.loopback,
         "admin": web.map(|_| api.admin()),
         "auth_required": api.key_needed(),

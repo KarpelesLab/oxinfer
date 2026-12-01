@@ -30,7 +30,8 @@ const NOT_LOCAL: &str =
 /// The provider's `baseURL` (this server's `/v1` as a client on this machine reaches it) and key.
 fn provider(api: &Api, req: &ApiRequest) -> Provider {
     let o = &api.opts;
-    let scheme = if o.tls_cert.is_some() || o.self_signed { "https" } else { "http" };
+    // (A client on this machine: every listener serves it plain HTTP.)
+    let scheme = "http";
     let addr = std::net::ToSocketAddrs::to_socket_addrs(&o.listen).ok().and_then(|mut a| a.next());
     // Port 0 picks one at start: the one the browser used.
     let host_port = req

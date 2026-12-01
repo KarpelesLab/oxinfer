@@ -1,119 +1,427 @@
-//! [`Api`] over HTTP(S) with [httpsd](https://crates.io/crates/httpsd) (its thread-pool runtime):
+//! [`Api`] over HTTP and HTTPS with [httpsd](https://crates.io/crates/httpsd)'s protocol engine:
 //! streamed responses (server-sent events, raw audio) are written from their own thread, a
 //! client that goes away stops the generation, and CORS headers are added when
 //! [`super::ServerOptions::cors`] is set.
+//!
+//! The listeners are this module's own: every one of them ([`super::ServerOptions::listen`]
+//! and [`super::ServerOptions::listen_more`]) takes plain HTTP and TLS on the same port. The
+//! first byte of a connection tells which: a TLS handshake record starts with `0x16`, which no
+//! HTTP request does. A TLS connection gets the certificate [`super::tls`] chooses for the name
+//! it asks for; a plain one is served as before when its client is local, and sent to
+//! `https://` otherwise ([`super::tls::Tls::plain_http`]).
 
-use super::{Api, ApiRequest, Output};
+use super::tls::{self, Bound, PlainRequest, Tls, Verdict};
+use super::{Api, ApiError, ApiRequest, Output};
 use anyhow::{Context, Result, anyhow, bail};
+use httpsd::session::{Session, SessionConfig};
 use httpsd::{Body, Request, Response, StatusCode};
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// A read or a write that makes no progress for this long ends its connection (httpsd's own
+/// bound for its blocking listeners): an idle keep-alive connection, and a connection that
+/// never sends its first byte, hold a worker no longer than this.
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// The fewest bytes a client must send within each [`IO_TIMEOUT`] (a byte now and then does not
+/// keep a connection).
+const MIN_PROGRESS: usize = 256;
+/// The longest a TLS client may take to send its whole first message, and the most it may be.
+const HELLO_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_HELLO: usize = 16 << 10;
+/// How often an idle listener looks whether the server is stopping.
+const ACCEPT_POLL: Duration = Duration::from_millis(25);
+/// While a body streams: how long the producer is waited for before the socket is looked at,
+/// and how long that look may take.
+const STREAM_INPUT_POLL: Duration = Duration::from_millis(50);
+const STREAM_READ_PROBE: Duration = Duration::from_millis(1);
+/// How often the self-signed certificate is checked against the machine's addresses.
+const REFRESH: Duration = Duration::from_secs(300);
 
 /// A running server ([`start`]).
 pub struct Running {
     addr: SocketAddr,
-    https: bool,
-    shutdown: httpsd::Shutdown,
-    thread: Option<std::thread::JoinHandle<Result<()>>>,
+    listeners: Vec<Bound>,
+    tls: Arc<Tls>,
+    shutdown: Arc<AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Running {
-    /// The address it listens on (with the port chosen when the configured one was 0).
+    /// The address the first listener is bound to (with the port chosen when the configured
+    /// one was 0).
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// `http://ADDR` or `https://ADDR`.
+    /// The addresses of all the listeners, the first one first.
+    pub fn addrs(&self) -> Vec<SocketAddr> {
+        self.listeners.iter().map(|l| l.addr).collect()
+    }
+
+    /// `http://ADDR` of the first listener (`https://ADDR` is served on the same port:
+    /// [`Running::https_url`]).
     pub fn url(&self) -> String {
-        format!("{}://{}", if self.https { "https" } else { "http" }, self.addr)
+        format!("http://{}", self.addr)
     }
 
-    /// Blocks until the server stops (an error, or [`Running::stop`] from another handle).
+    /// `https://ADDR` of the first listener (None when TLS is off).
+    pub fn https_url(&self) -> Option<String> {
+        self.tls.enabled().then(|| format!("https://{}", self.addr))
+    }
+
+    /// The listeners' TLS: the certificate, its fingerprint.
+    pub fn tls(&self) -> &Arc<Tls> {
+        &self.tls
+    }
+
+    /// Blocks until the server stops ([`Running::stop`] from another handle).
     pub fn wait(mut self) -> Result<()> {
-        match self.thread.take().map(|t| t.join()) {
-            Some(Ok(r)) => r,
-            Some(Err(_)) => bail!("the server thread panicked"),
-            None => Ok(()),
+        let mut panicked = false;
+        for t in self.threads.drain(..) {
+            panicked |= t.join().is_err();
         }
+        if panicked {
+            bail!("a server thread panicked");
+        }
+        Ok(())
     }
 
-    /// Stops accepting connections, lets the requests in flight finish (up to httpsd's grace
-    /// period) and returns.
+    /// Stops accepting connections, lets the requests in flight finish and returns.
     pub fn stop(self) -> Result<()> {
-        self.shutdown.trigger();
+        self.shutdown.store(true, Ordering::SeqCst);
         self.wait()
     }
 }
 
-/// Starts serving `api` on [`super::ServerOptions::listen`] (HTTPS with `tls_cert` / `tls_key`
-/// or `self_signed`) in a background thread.
+/// What the workers share.
+struct Shared {
+    tls: Arc<Tls>,
+    cfg: SessionConfig,
+}
+
+/// Starts serving `api` on [`super::ServerOptions::listen`] and
+/// [`super::ServerOptions::listen_more`] in background threads: HTTP and HTTPS on each port.
 pub fn start(api: Arc<Api>) -> Result<Running> {
     let o = api.options().clone();
-    // Resolve a port of 0 to a free port now, so that it can be reported.
-    let mut addr: SocketAddr = std::net::ToSocketAddrs::to_socket_addrs(&o.listen)
-        .with_context(|| format!("listen address {:?}", o.listen))?
-        .next()
-        .with_context(|| format!("listen address {:?} resolves to nothing", o.listen))?;
-    if addr.port() == 0 {
-        addr = std::net::TcpListener::bind(addr)
-            .and_then(|l| l.local_addr())
-            .with_context(|| format!("bind {addr}"))?;
+    let mut specs = vec![tls::ListenSpec {
+        addr: o.listen.clone(),
+        public: o.listen_public,
+    }];
+    specs.extend(o.listen_more.iter().cloned());
+    let mut sockets = Vec::new();
+    let mut listeners = Vec::new();
+    for spec in &specs {
+        let addr: SocketAddr = std::net::ToSocketAddrs::to_socket_addrs(&spec.addr)
+            .with_context(|| format!("listen address {:?}", spec.addr))?
+            .next()
+            .with_context(|| format!("listen address {:?} resolves to nothing", spec.addr))?;
+        let l = TcpListener::bind(addr).map_err(|e| anyhow!("bind {addr}: {e}"))?;
+        // (The port chosen when it was 0.)
+        let addr = l.local_addr().map_err(|e| anyhow!("bind {addr}: {e}"))?;
+        l.set_nonblocking(true)?;
+        listeners.push(Bound {
+            addr,
+            public: spec.public.unwrap_or(addr.port()),
+        });
+        sockets.push(l);
     }
-    let mut server = httpsd::Server::bind(addr)
-        .map_err(|e| anyhow!("bind {addr}: {e}"))?
-        .workers(o.workers.max(2))
-        .max_body_bytes(o.max_body)
-        .server_name(Some(format!("oxinfer/{}", env!("CARGO_PKG_VERSION"))));
-    let https = match (&o.tls_cert, &o.tls_key, o.self_signed) {
-        (Some(c), Some(k), _) => {
-            let acc = httpsd::tls::TlsAcceptor::from_pem_files(c, k).map_err(|e| anyhow!("TLS certificate: {e}"))?;
-            server = server.tls(acc);
-            true
-        }
-        (None, None, true) => {
-            let host = match addr.ip() {
-                ip if ip.is_unspecified() => "localhost".to_string(),
-                ip => ip.to_string(),
-            };
-            let names = ["localhost", host.as_str()];
-            let acc = httpsd::tls::TlsAcceptor::self_signed(&names).map_err(|e| anyhow!("self-signed certificate: {e}"))?;
-            server = server.tls(acc);
-            true
-        }
-        (None, None, false) => false,
-        _ => bail!("HTTPS needs both tls_cert and tls_key"),
-    };
-    let shutdown = httpsd::Shutdown::new();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let server = server
-        .graceful(shutdown.clone())
-        .notify_bound(tx)
-        .handler(move |req: &Request| handle(&api, req));
-    let thread = std::thread::Builder::new()
-        .name("oxinfer-http".into())
-        .spawn(move || server.run().map_err(|e| anyhow!("server: {e}")))?;
-    // Wait for the listener (or the thread's failure to bind).
-    if rx.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
-        if thread.is_finished() {
-            return match thread.join() {
-                Ok(Err(e)) => Err(e),
-                _ => bail!("the server stopped while starting"),
-            };
-        }
-        bail!("the server did not start listening on {addr}");
+    let tls = Tls::new(&o, listeners.clone())?;
+    api.set_tls(&tls);
+    let (handler_api, handler_tls) = (api.clone(), tls.clone());
+    let mut cfg = SessionConfig::new(Arc::new(move |req: &Request| handle(&handler_api, &handler_tls, req)));
+    cfg.limits.max_body_bytes = o.max_body;
+    cfg.server_name = Some(format!("oxinfer/{}", env!("CARGO_PKG_VERSION")));
+    let shared = Arc::new(Shared { tls: tls.clone(), cfg });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let workers = o.workers.max(2);
+    // Accepted connections that wait for a worker: bounded, since each holds a descriptor.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(workers.saturating_mul(64).clamp(256, 4096));
+    let rx = Arc::new(Mutex::new(rx));
+    let mut pool = Vec::new();
+    for i in 0..workers {
+        let (rx, shared) = (rx.clone(), shared.clone());
+        pool.push(
+            std::thread::Builder::new()
+                .name(format!("oxinfer-http-{i}"))
+                .spawn(move || worker(rx, shared))?,
+        );
     }
+    let mut accepting = Vec::new();
+    for l in sockets {
+        let (tx, shutdown) = (tx.clone(), shutdown.clone());
+        accepting.push(
+            std::thread::Builder::new()
+                .name("oxinfer-http".into())
+                .spawn(move || accept(l, tx, shutdown))?,
+        );
+    }
+    drop(tx);
+    // One thread to wait for: the listeners stop first, then the workers finish what they have
+    // (their queue closes with the last listener).
+    let ender = std::thread::Builder::new().name("oxinfer-http-end".into()).spawn(move || {
+        let mut panicked = false;
+        for t in accepting.into_iter().chain(pool) {
+            panicked |= t.join().is_err();
+        }
+        if panicked {
+            panic!("a listener or a worker panicked");
+        }
+    })?;
+    upkeep(&api, &tls, &shutdown);
     Ok(Running {
-        addr,
-        https,
+        addr: listeners[0].addr,
+        listeners,
+        tls,
         shutdown,
-        thread: Some(thread),
+        threads: vec![ender],
     })
+}
+
+/// The background work of the listeners' TLS: the self-signed certificate follows the machine's
+/// addresses.
+fn upkeep(api: &Arc<Api>, tls: &Arc<Tls>, shutdown: &Arc<AtomicBool>) {
+    if !tls.enabled() {
+        return;
+    }
+    let (weak_api, weak_tls, stop) = (Arc::downgrade(api), Arc::downgrade(tls), shutdown.clone());
+    let _ = std::thread::Builder::new().name("oxinfer-tls".into()).spawn(move || {
+        let mut since = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if since.elapsed() < REFRESH {
+                continue;
+            }
+            since = Instant::now();
+            let (Some(api), Some(tls)) = (weak_api.upgrade(), weak_tls.upgrade()) else {
+                break;
+            };
+            tls.set_observed(api.cluster.observed_addrs());
+            if let Err(e) = tls.refresh() {
+                eprintln!("[TLS: the self-signed certificate could not be made again: {e:#}]");
+            }
+        }
+    });
+}
+
+fn accept(listener: TcpListener, tx: SyncSender<TcpStream>, shutdown: Arc<AtomicBool>) {
+    let mut last_error = None::<Instant>;
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // (Winsock hands the listener's non-blocking flag to the accepted socket.)
+                let _ = stream.set_nonblocking(false);
+                if tx.send(stream).is_err() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(ACCEPT_POLL),
+            Err(e) => {
+                // (Out of descriptors, for one: the listener stays readable. Not a line per try.)
+                if last_error.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                    eprintln!("[HTTP: accept: {e}]");
+                    last_error = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn worker(rx: Arc<Mutex<Receiver<TcpStream>>>, shared: Arc<Shared>) {
+    loop {
+        let next = match rx.lock() {
+            Ok(g) => g.recv(),
+            Err(_) => return,
+        };
+        let Ok(stream) = next else { return };
+        // A panic while serving one client does not take the worker with it.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| connection(stream, &shared, IO_TIMEOUT))).is_err() {
+            eprintln!("[HTTP: a worker recovered from a panic while serving a connection]");
+        }
+    }
+}
+
+/// Serves one connection: TLS when its first byte is a handshake record's, plain HTTP
+/// otherwise. `idle`: how long it may stay without sending ([`IO_TIMEOUT`]).
+fn connection(mut stream: TcpStream, shared: &Shared, idle: Duration) -> std::io::Result<()> {
+    stream.set_nodelay(true).ok();
+    let _ = stream.set_read_timeout(Some(idle));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    if !shared.tls.enabled() {
+        return serve(&mut stream, &mut Session::plain(shared.cfg.clone()), &[], idle);
+    }
+    // The first bytes, read (not peeked: every platform's sockets can) and handed on. A
+    // connection that sends none within the idle time ends here.
+    let mut first = vec![0u8; MAX_HELLO];
+    let n = stream.read(&mut first)?;
+    if n == 0 {
+        return Ok(());
+    }
+    first.truncate(n);
+    if first[0] != 0x16 {
+        return serve(&mut stream, &mut Session::plain(shared.cfg.clone()), &first, idle);
+    }
+    // TLS: the whole first message, to know the name asked for before a certificate is shown.
+    let deadline = Instant::now() + HELLO_DEADLINE.min(idle);
+    let hello = loop {
+        match purecrypto::tls::peek_client_hello(&first) {
+            Ok(Some(h)) => break h,
+            Ok(None) => {}
+            // (Not a ClientHello after all: nothing to answer.)
+            Err(_) => return Ok(()),
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || first.len() >= MAX_HELLO {
+            return Ok(());
+        }
+        let _ = stream.set_read_timeout(Some(left));
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        first.extend_from_slice(&buf[..n]);
+    };
+    let _ = stream.set_read_timeout(Some(idle));
+    let sni = hello.server_name.as_deref();
+    let (identity, trusted) = match shared.tls.choose(sni) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[TLS: no certificate to serve: {e:#}]");
+            return Ok(());
+        }
+    };
+    let mut cfg = shared.cfg.clone();
+    // (Only for the name a public authority certified: a browser told to insist on HTTPS for a
+    // name whose certificate it does not accept could no longer be let in.)
+    cfg.hsts = trusted.then(|| tls::HSTS.to_string());
+    let tls_stream = identity.acceptor.accept().map_err(|e| std::io::Error::other(e.to_string()))?;
+    serve(&mut stream, &mut Session::tls(cfg, tls_stream), &first, idle)
+}
+
+/// A wake-up a streamed body's producer sets and the connection's loop waits on.
+#[derive(Default)]
+struct Wake {
+    flag: Mutex<bool>,
+    cond: Condvar,
+}
+
+impl Wake {
+    fn notify(&self) {
+        *self.flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cond.notify_one();
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let mut flag = self.flag.lock().unwrap_or_else(|e| e.into_inner());
+        if !*flag {
+            flag = self.cond.wait_timeout(flag, timeout).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *flag = false;
+    }
+}
+
+/// Drives one connection to its end over a blocking socket, `initial` being what was read of
+/// it already: httpsd's own loop for its blocking listeners (`rt::common::serve_blocking`,
+/// which it keeps to itself). TLS is inside the session, so the same loop serves both. A client
+/// must send [`MIN_PROGRESS`] bytes within each `window`, except while it waits (the handler
+/// runs, a body streams).
+fn serve(stream: &mut TcpStream, session: &mut Session, initial: &[u8], window: Duration) -> std::io::Result<()> {
+    session.set_addrs(stream.peer_addr().ok(), stream.local_addr().ok());
+    let wake = Arc::new(Wake::default());
+    {
+        let wake = wake.clone();
+        session.set_waker(move || wake.notify());
+    }
+    let mut buf = vec![0u8; 16 << 10];
+    let mut pending = initial;
+    let mut probing = false;
+    let mut window_deadline = Instant::now() + window;
+    let mut window_bytes = 0usize;
+    // (The handler runs inside `received`: its time is not the client's.)
+    let feed = |session: &mut Session, data: &[u8], deadline: &mut Instant| {
+        let started = Instant::now();
+        let r = session.received(data);
+        *deadline += started.elapsed();
+        r
+    };
+    loop {
+        let received = if !pending.is_empty() {
+            let r = feed(session, pending, &mut window_deadline);
+            window_bytes = window_bytes.saturating_add(pending.len());
+            pending = &[];
+            r
+        } else if session.is_streaming() {
+            // The producer's next bytes (it wakes this at once), then a quick look at the socket.
+            wake.wait(STREAM_INPUT_POLL);
+            if !probing {
+                let _ = stream.set_read_timeout(Some(STREAM_READ_PROBE));
+                probing = true;
+            }
+            window_deadline = Instant::now() + window;
+            window_bytes = 0;
+            match stream.read(&mut buf) {
+                // The client is gone: the stream is dropped, and its producer sees it.
+                Ok(0) => break,
+                Ok(n) => {
+                    window_bytes = n;
+                    feed(session, &buf[..n], &mut window_deadline)
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => Ok(()),
+                Err(e) => return Err(e),
+            }
+        } else {
+            if probing {
+                let _ = stream.set_read_timeout(Some(window));
+                probing = false;
+            }
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            window_bytes = window_bytes.saturating_add(n);
+            feed(session, &buf[..n], &mut window_deadline)
+        };
+        if window_bytes >= MIN_PROGRESS {
+            window_deadline = Instant::now() + window;
+            window_bytes = 0;
+        } else if Instant::now() >= window_deadline {
+            break;
+        }
+        // What is queued goes out before an error ends the connection (a TLS alert, for one),
+        // and until the engine has no more (a body is handed over in pieces).
+        loop {
+            match session.to_send() {
+                Ok(out) if !out.is_empty() => {
+                    stream.write_all(&out)?;
+                    stream.flush()?;
+                    if !session.has_output() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        received.map_err(|e| std::io::Error::other(e.to_string()))?;
+        if session.wants_close() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn status(code: u16) -> StatusCode {
     let reason = match code {
         200 => "OK",
         204 => "No Content",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -149,16 +457,68 @@ fn with_cors(api: &Api, mut r: Response) -> Response {
     r
 }
 
-fn handle(api: &Arc<Api>, req: &Request) -> Response {
-    let method = req.method().as_str().to_string();
-    if method == "OPTIONS" {
-        return with_cors(api, Response::new(status(204)));
+/// What a plain-HTTP request gets instead of being served: None when it is served
+/// ([`Tls::plain_http`]). The status, the `Location` of a redirect, the content type, the body.
+pub(crate) fn gate(tls: &Tls, r: &PlainRequest) -> Option<(u16, Option<String>, &'static str, Vec<u8>)> {
+    match tls.plain_http(r) {
+        Verdict::Serve => None,
+        Verdict::Redirect(url) => {
+            let body = format!("This server is reached over HTTPS from outside its local network: {url}\n");
+            Some((308, Some(url), "text/plain; charset=utf-8", body.into_bytes()))
+        }
+        Verdict::Refuse(url) => {
+            let e = ApiError::new(
+                403,
+                format!(
+                    "plain HTTP is served to local addresses only: send this request to {url} (the server's \
+                     certificate may be self-signed: see docs/server.md, HTTPS; --allow-plain-http on the server serves everyone)"
+                ),
+            )
+            .code("https_required");
+            let path = r.target.split('?').next().unwrap_or_default();
+            let resp = if super::openai::is_anthropic_path(path) {
+                super::openai::anthropic_error_response(&e)
+            } else {
+                e.response()
+            };
+            Some((resp.status, None, "application/json", resp.body))
+        }
     }
+}
+
+fn handle(api: &Arc<Api>, tls: &Tls, req: &Request) -> Response {
+    let method = req.method().as_str().to_string();
     let h = req.headers();
     let full = match req.query() {
         Some(q) if !q.is_empty() => format!("{}?{q}", req.path()),
         _ => req.path().to_string(),
     };
+    if !req.is_secure() {
+        let plain = PlainRequest {
+            method: &method,
+            target: &full,
+            host: h.get("host"),
+            peer: req.peer_addr(),
+            local: req.local_addr(),
+        };
+        if let Some((code, location, content_type, body)) = gate(tls, &plain) {
+            let mut resp = Response::new(status(code)).header("Content-Type", content_type);
+            if let Some(l) = location {
+                resp = resp.header("Location", l).header("Cache-Control", "no-store");
+            }
+            if api.options().log && code != 200 {
+                eprintln!(
+                    "[{method} {} -> {code} (plain HTTP from {}: https only)]",
+                    req.path(),
+                    plain.peer.map_or_else(|| "?".into(), |p| p.ip().to_string())
+                );
+            }
+            return with_cors(api, resp.body(body));
+        }
+    }
+    if method == "OPTIONS" {
+        return with_cors(api, Response::new(status(204)));
+    }
     let mut r = ApiRequest::new(&method, &full, h.get("content-type"), req.body().to_vec());
     // Anthropic's clients send the key as x-api-key.
     r.authorization = h
@@ -207,3 +567,7 @@ fn streamed(content_type: String, producer: super::Producer) -> Response {
         .header("Cache-Control", "no-cache")
         .body(body)
 }
+
+#[cfg(test)]
+#[path = "tls_tests.rs"]
+pub(crate) mod tls_tests;
