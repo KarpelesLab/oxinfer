@@ -337,6 +337,11 @@ impl Image {
     }
 }
 
+/// Device memory a pipeline leaves beside its weights when it decides whether the text encoder
+/// may stay on a discrete GPU: a whole pass's activations (1.1 GB at 4608 tokens) and the VAE's
+/// frames at 1024x1024 (about 3 GB), without which those fall back to slower paths.
+pub(crate) const DEVICE_RESERVE: u64 = 4 << 30;
+
 /// Timings of one run, in seconds.
 #[derive(Default, Debug, Clone)]
 pub struct Timings {
@@ -630,9 +635,10 @@ impl Pipeline {
         // A discrete GPU too small for the encoder and the transformer together: the encoder
         // runs for the prompts only, so its weights visit the device per encode and the memory
         // stays the transformer's (on a 16 GB card T5-XXL's 9.3 GB would otherwise push most of
-        // a bf16 transformer back to the CPU).
+        // a bf16 transformer back to the CPU), with room for a pass's activations and the VAE's
+        // frames ([`DEVICE_RESERVE`]).
         if let Some((free, _)) = crate::gpu::active().and_then(|b| b.device_memory())
-            && (transformer.weight_bytes + t5.weight_bytes) as u64 > free
+            && (transformer.weight_bytes + t5.weight_bytes) as u64 + DEVICE_RESERVE > free
         {
             t5.set_transient_device(true);
         }
@@ -809,25 +815,46 @@ impl Pipeline {
 
         let t0 = Instant::now();
         // A prompt's states and text mask; `*_in.bin` overrides for reference checks.
-        let encode = |text: &str, name: &str| -> Result<(Vec<f32>, Vec<f32>)> {
-            let (t, m) = match (
-                read_override(&format!("{name}_in.bin"), seq * cfg.joint_dim)?,
-                read_override(&format!("{name}_mask_in.bin"), seq)?,
-            ) {
-                (Some(t), Some(m)) => (t, m),
-                _ => self.encode_prompt_masked(text, seq)?,
-            };
-            dump(&format!("{name}.bin"), &t);
-            dump(&format!("{name}_mask.bin"), &m);
-            Ok((t, m))
+        let given = |name: &str| -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+            Ok(
+                match (
+                    read_override(&format!("{name}_in.bin"), seq * cfg.joint_dim)?,
+                    read_override(&format!("{name}_mask_in.bin"), seq)?,
+                ) {
+                    (Some(t), Some(m)) => Some((t, m)),
+                    _ => None,
+                },
+            )
         };
-        let (txt, txt_mask) = encode(prompt, "t5")?;
         // diffusers: guidance on when the scale is above 1, against "" unless a negative is given.
-        let neg = if guidance > 1.0 {
-            Some(encode(o.negative_prompt.as_deref().unwrap_or(""), "t5_neg")?)
-        } else {
-            None
-        };
+        let neg_text = (guidance > 1.0).then(|| o.negative_prompt.as_deref().unwrap_or(""));
+        let (mut pos, mut neg) = (given("t5")?, if neg_text.is_some() { given("t5_neg")? } else { None });
+        // The prompts through T5 together: one pass over its weights for both.
+        let mut todo: Vec<&str> = Vec::new();
+        if pos.is_none() {
+            todo.push(prompt);
+        }
+        if let (Some(n), None) = (neg_text, &neg) {
+            todo.push(n);
+        }
+        let mut enc = self
+            .t5
+            .encode_masked_many(&todo, seq)?
+            .into_iter()
+            .map(|(s, n)| (s, chroma::text_mask(n, seq)));
+        if pos.is_none() {
+            pos = enc.next();
+        }
+        if neg_text.is_some() && neg.is_none() {
+            neg = enc.next();
+        }
+        let (txt, txt_mask) = pos.context("no text states")?;
+        dump("t5.bin", &txt);
+        dump("t5_mask.bin", &txt_mask);
+        if let Some((t, m)) = &neg {
+            dump("t5_neg.bin", t);
+            dump("t5_neg_mask.bin", m);
+        }
         tm.text = t0.elapsed().as_secs_f64();
 
         let t2 = Instant::now();
@@ -892,6 +919,8 @@ impl Pipeline {
         let t3 = Instant::now();
         let z = vae::unpack(&x, lh, lw, c);
         dump("latents_out.bin", &vae::hwc_to_chw(&z, c, lh, lw));
+        // The device pass buffers (about 1 GB at 1024x1024) go before the VAE's frames come.
+        self.transformer.release_device();
         let (px, h, w) = self.vae.decode(&z, lh, lw);
         dump("image.bin", &vae::hwc_to_chw(&px, 3, h, w));
         tm.decode = t3.elapsed().as_secs_f64();
@@ -1222,6 +1251,8 @@ impl Pipeline {
         let t3 = Instant::now();
         let z = vae::unpack(&x, lh, lw, c);
         dump("latents_out.bin", &vae::hwc_to_chw(&z, c, lh, lw));
+        // The device pass buffers (about 1 GB at 1024x1024) go before the VAE's frames come.
+        self.transformer.release_device();
         let (px, h, w) = self.vae.decode(&z, lh, lw);
         dump("image.bin", &vae::hwc_to_chw(&px, 3, h, w));
         tm.decode = t3.elapsed().as_secs_f64();

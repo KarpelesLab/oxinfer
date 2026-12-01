@@ -330,6 +330,15 @@ impl Pipeline {
             ),
             _ => None,
         };
+        // A discrete GPU too small for T5 beside the transformer, a pass's activations and the
+        // VAE's frames: T5 runs for the prompts only, so its weights visit the device per
+        // encode (as in `crate::flux`; resident, T5-XXL's 9.3 GB left a 1024x1024 decode on a
+        // 16 GB card without device memory).
+        if let (Some(t), Some((free, _))) = (&t5, crate::gpu::active().and_then(|b| b.device_memory()))
+            && (transformer.weight_bytes + t.weight_bytes) as u64 + crate::flux::DEVICE_RESERVE > free
+        {
+            t.set_transient_device(true);
+        }
         let clip_l = clip::ClipTextProj::load(&dir.join("text_encoder")).context("text_encoder (CLIP-L)")?;
         let clip_g = clip::ClipTextProj::load(&dir.join("text_encoder_2")).context("text_encoder_2 (CLIP-G)")?;
         let cfg = &transformer.cfg;
@@ -400,6 +409,30 @@ impl Pipeline {
 
     /// The conditioning of `prompt` with `t5_len` T5 tokens (diffusers `encode_prompt`).
     pub fn encode_prompt(&self, prompt: &str, t5_len: usize) -> Result<Conditioning> {
+        let t5 = match &self.t5 {
+            Some(t5) => Some(t5.encode(prompt, t5_len)?),
+            None => None,
+        };
+        self.conditioning(prompt, t5_len, t5.as_deref())
+    }
+
+    /// [`Self::encode_prompt`] of several prompts (a prompt and its negative prompt): the same
+    /// conditionings, with T5 run over all of them at once
+    /// ([`T5Encoder::forward_masked_many`]).
+    pub fn encode_prompts(&self, prompts: &[&str], t5_len: usize) -> Result<Vec<Conditioning>> {
+        let t5 = match &self.t5 {
+            Some(t5) => Some(t5.encode_many(prompts, t5_len)?),
+            None => None,
+        };
+        prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| self.conditioning(p, t5_len, t5.as_ref().map(|t| &t[i][..])))
+            .collect()
+    }
+
+    /// The conditioning of `prompt` from its CLIP encodings and its T5 states (`t5`; None: zeros).
+    fn conditioning(&self, prompt: &str, t5_len: usize, t5: Option<&[f32]>) -> Result<Conditioning> {
         let jd = self.transformer.cfg.joint_dim;
         let run = |tok: &ClipTokenizer, enc: &clip::ClipTextProj| {
             let ids = tok.encode(prompt);
@@ -419,8 +452,8 @@ impl Pipeline {
             row[..hl].copy_from_slice(&l.penultimate[i * hl..(i + 1) * hl]);
             row[hl..hl + hg].copy_from_slice(&g.penultimate[i * hg..(i + 1) * hg]);
         }
-        if let Some(t5) = &self.t5 {
-            states[nl * jd..].copy_from_slice(&t5.encode(prompt, t5_len)?);
+        if let Some(t5) = t5 {
+            states[nl * jd..].copy_from_slice(t5);
         }
         let mut pooled = l.pooled;
         pooled.extend_from_slice(&g.pooled);
@@ -469,17 +502,20 @@ impl Pipeline {
         let seq = o.max_sequence_length.clamp(1, 512);
 
         let t0 = Instant::now();
-        let cond = self.encode_prompt(prompt, seq)?;
+        // The prompt and (with guidance) the negative prompt: T5 over both at once.
+        let mut prompts = vec![prompt];
+        if guidance > 1.0 {
+            prompts.push(o.negative_prompt.as_deref().unwrap_or(""));
+        }
+        let mut conds = self.encode_prompts(&prompts, seq)?.into_iter();
+        let cond = conds.next().context("no conditioning")?;
         dump("prompt_embeds.bin", &cond.states);
         dump("pooled.bin", &cond.pooled);
-        let uncond = if guidance > 1.0 {
-            let u = self.encode_prompt(o.negative_prompt.as_deref().unwrap_or(""), seq)?;
+        let uncond = conds.next();
+        if let Some(u) = &uncond {
             dump("neg_prompt_embeds.bin", &u.states);
             dump("neg_pooled.bin", &u.pooled);
-            Some(u)
-        } else {
-            None
-        };
+        }
         tm.text = t0.elapsed().as_secs_f64();
 
         let (lh, lw) = (height / self.vae.factor, width / self.vae.factor);
@@ -575,6 +611,8 @@ impl Pipeline {
 
         let t3 = Instant::now();
         dump("latents_out.bin", &vae::hwc_to_chw(&x, c, lh, lw));
+        // The device pass buffers (about 1 GB at 1024x1024) go before the VAE's frames come.
+        self.transformer.release_device();
         let (px, h, w) = self.vae.decode(&x, lh, lw);
         dump("image.bin", &vae::hwc_to_chw(&px, 3, h, w));
         tm.decode = t3.elapsed().as_secs_f64();

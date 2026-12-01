@@ -294,6 +294,11 @@ impl ClipText {
             return None;
         }
         let be = crate::gpu::active()?;
+        // The session before the weights: a backend without CLIP passes is not sent them here.
+        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if sess.is_none() {
+            *sess = Some(be.clip_session()?);
+        }
         fn lin(l: &Linear) -> Option<crate::gpu::dit::Lin<'_>> {
             let u = l.plan_lin()?;
             Some(crate::gpu::dit::Lin {
@@ -332,10 +337,6 @@ impl ClipText {
         };
         if self.layers.iter().any(|l| l.ln1.params().2 != m.eps || l.ln2.params().2 != m.eps) {
             return None;
-        }
-        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if sess.is_none() {
-            *sess = Some(be.clip_session()?);
         }
         let (mut out, mut p) = (Vec::new(), Vec::new());
         sess.as_mut()?

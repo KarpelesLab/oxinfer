@@ -219,6 +219,17 @@ impl T5Encoder {
             return None;
         }
         let be = crate::gpu::active()?;
+        // Weights that only visit the device (`set_transient_device`) are not pinned there by a
+        // plan, and the session comes before the weights: a backend without T5 passes would
+        // otherwise receive T5-XXL's 9.3 GB for nothing and keep them, which on a 16 GB card
+        // leaves the transformer run after the encoder without its device copies.
+        if self.blocks.iter().any(|b| b.o.w.is_transient()) {
+            return None;
+        }
+        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if sess.is_none() {
+            *sess = Some(be.t5_session()?);
+        }
         let lin = crate::flux::transformer::dit_lin;
         let mut blocks = Vec::with_capacity(self.blocks.len());
         for b in &self.blocks {
@@ -252,10 +263,6 @@ impl T5Encoder {
             }
         }
         let _t = crate::prof::start(crate::prof::Cat::Matmul);
-        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if sess.is_none() {
-            *sess = Some(be.t5_session()?);
-        }
         let mut out = Vec::new();
         sess.as_mut()?.forward(&m, h, t, &bias, &mut out).then_some(out)
     }
@@ -270,25 +277,42 @@ impl T5Encoder {
     /// block. The states of the masked positions are still computed (from the unmasked tokens)
     /// and returned. Runs block by block (the device's whole-encoder plan has no mask).
     pub fn forward_masked(&self, ids: &[u32], valid: usize) -> Result<Vec<f32>> {
-        let (t, d) = (ids.len(), self.d_model);
-        let valid = valid.min(t);
-        if valid == 0 {
+        Ok(self.forward_masked_many(&[(ids, valid)])?.pop().unwrap_or_default())
+    }
+
+    /// [`Self::forward_masked`] of several sequences of one length (a prompt and its negative
+    /// prompt), each `(ids, valid)`: the same states as one at a time. Block by block, every
+    /// matmul covers all the sequences (one pass over a layer's weights, and one visit to a
+    /// device that does not keep them, see [`Self::set_transient_device`]: most of an encode's
+    /// time there) and the attention runs per sequence.
+    pub fn forward_masked_many(&self, seqs: &[(&[u32], usize)]) -> Result<Vec<Vec<f32>>> {
+        let Some(&(first, _)) = seqs.first() else {
+            return Ok(Vec::new());
+        };
+        let (t, d, n) = (first.len(), self.d_model, seqs.len());
+        if t == 0 || seqs.iter().any(|s| s.0.len() != t) {
+            bail!("T5: sequences of different lengths in one batch");
+        }
+        let valid: Vec<usize> = seqs.iter().map(|s| s.1.min(t)).collect();
+        if valid.contains(&0) {
             bail!("T5: an attention mask without any token");
         }
-        let mut h = vec![0f32; t * d];
-        for (i, &id) in ids.iter().enumerate() {
-            self.embed_row(id, &mut h[i * d..(i + 1) * d])?;
+        let mut h = vec![0f32; n * t * d];
+        for (s, (ids, _)) in seqs.iter().enumerate() {
+            for (i, &id) in ids.iter().enumerate() {
+                self.embed_row(id, &mut h[(s * t + i) * d..(s * t + i + 1) * d])?;
+            }
         }
-        if valid == t
-            && let Some(y) = self.forward_device(&h, t)
+        // The device's whole-encoder plan, a sequence at a time.
+        if valid.iter().all(|&v| v == t)
+            && let Some(ys) = h.chunks(t * d).map(|x| self.forward_device(x, t)).collect::<Option<Vec<_>>>()
         {
-            return Ok(y);
+            return Ok(ys);
         }
-        // bias[head][q][k].
+        // bias[head][q][k], per sequence (its mask).
         let (nh, dk) = (self.heads, self.d_kv);
-        let mut bias = vec![0f32; nh * t * t];
         let buckets: Vec<usize> = (0..t * t).map(|p| self.bucket((p % t) as i64 - (p / t) as i64)).collect();
-        let fill = |bias: &mut [f32], table: &[f32]| {
+        let fill = |bias: &mut [f32], table: &[f32], valid: usize| {
             for_chunks(bias, t * t, true, |hh, b| {
                 for (p, (o, &bk)) in b.iter_mut().zip(&buckets).enumerate() {
                     // A masked key: transformers adds the most negative float to its scores.
@@ -296,17 +320,29 @@ impl T5Encoder {
                 }
             });
         };
-        fill(&mut bias, &self.rel_bias[0]);
+        let mut bias: Vec<Vec<f32>> = valid.iter().map(|_| vec![0f32; nh * t * t]).collect();
+        let fill_all = |bias: &mut [Vec<f32>], table: &[f32]| {
+            for (b, &v) in bias.iter_mut().zip(&valid) {
+                fill(b, table, v);
+            }
+        };
+        fill_all(&mut bias, &self.rel_bias[0]);
+        let rows = n * t;
         for (i, blk) in self.blocks.iter().enumerate() {
             if i > 0 && self.rel_bias.len() > 1 {
-                fill(&mut bias, &self.rel_bias[i]);
+                fill_all(&mut bias, &self.rel_bias[i]);
             }
             let x = rms(&h, &blk.ln1, d, self.eps);
-            let qkv = forward_many(&blk.qkv.iter().collect::<Vec<_>>(), &x, t);
-            let a = attention_bias(&qkv[0], &qkv[1], &qkv[2], t, nh, dk, &bias);
-            add_inplace(&mut h, &blk.o.forward(&a, t));
+            let qkv = forward_many(&blk.qkv.iter().collect::<Vec<_>>(), &x, rows);
+            let w = t * nh * dk;
+            let mut a = Vec::with_capacity(n * w);
+            for (s, b) in bias.iter().enumerate() {
+                let r = s * w..(s + 1) * w;
+                a.extend(attention_bias(&qkv[0][r.clone()], &qkv[1][r.clone()], &qkv[2][r], t, nh, dk, b));
+            }
+            add_inplace(&mut h, &blk.o.forward(&a, rows));
             let x = rms(&h, &blk.ln2, d, self.eps);
-            let mut g = forward_many(&blk.wi.iter().collect::<Vec<_>>(), &x, t);
+            let mut g = forward_many(&blk.wi.iter().collect::<Vec<_>>(), &x, rows);
             let up = g.pop().unwrap();
             let mut gate = g.pop().unwrap();
             for_chunks(&mut gate, 1 << 16, true, |i, c| {
@@ -314,9 +350,10 @@ impl T5Encoder {
                     *v = gelu_tanh(*v) * u;
                 }
             });
-            add_inplace(&mut h, &blk.wo.forward(&gate, t));
+            add_inplace(&mut h, &blk.wo.forward(&gate, rows));
         }
-        Ok(rms(&h, &self.final_ln, d, self.eps))
+        let y = rms(&h, &self.final_ln, d, self.eps);
+        Ok(y.chunks(t * d).map(<[f32]>::to_vec).collect())
     }
 
     /// Tokenizes and encodes `text` padded to `len` tokens: `[len, d_model]`.
@@ -325,12 +362,25 @@ impl T5Encoder {
         self.forward(&ids)
     }
 
+    /// [`Self::encode`] of several texts in one batch ([`Self::forward_masked_many`]).
+    pub fn encode_many(&self, texts: &[&str], len: usize) -> Result<Vec<Vec<f32>>> {
+        let ids = texts.iter().map(|t| self.tokenize(t, len)).collect::<Result<Vec<_>>>()?;
+        self.forward_masked_many(&ids.iter().map(|i| (&i[..], i.len())).collect::<Vec<_>>())
+    }
+
     /// [`Self::encode`] with the padding masked out of the attention (the tokenizer's attention
     /// mask, as diffusers' `ChromaPipeline` encodes): the states `[len, d_model]` and the number
     /// of prompt tokens (`</s>` included).
     pub fn encode_masked(&self, text: &str, len: usize) -> Result<(Vec<f32>, usize)> {
         let (ids, n) = self.tokenize_counted(text, len)?;
         Ok((self.forward_masked(&ids, n)?, n))
+    }
+
+    /// [`Self::encode_masked`] of several texts in one batch ([`Self::forward_masked_many`]).
+    pub fn encode_masked_many(&self, texts: &[&str], len: usize) -> Result<Vec<(Vec<f32>, usize)>> {
+        let ids = texts.iter().map(|t| self.tokenize_counted(t, len)).collect::<Result<Vec<_>>>()?;
+        let ys = self.forward_masked_many(&ids.iter().map(|(i, n)| (&i[..], *n)).collect::<Vec<_>>())?;
+        Ok(ys.into_iter().zip(ids).map(|(y, (_, n))| (y, n)).collect())
     }
 }
 
@@ -475,5 +525,24 @@ mod tests {
         for (r, w) in want {
             assert_eq!(super::relative_bucket(r, 32, 128), w, "rel {r}");
         }
+    }
+
+    /// Several sequences through the encoder at once give each sequence's own states, with and
+    /// without an attention mask (the tiny Stable Diffusion 3.5 release's T5).
+    #[test]
+    fn batch_matches_single() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-t5-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::sd3::tiny::write_tiny_release(&dir).unwrap();
+        let t5 = super::T5Encoder::load(&dir.join("text_encoder_3"), &dir.join("tokenizer_3"), crate::model::Quant::Bf16).unwrap();
+        let texts = ["a red fox in the snow", "", "blurry, low quality"];
+        let len = 24;
+        let one: Vec<Vec<f32>> = texts.iter().map(|t| t5.encode(t, len).unwrap()).collect();
+        assert_eq!(t5.encode_many(&texts, len).unwrap(), one);
+        assert!(one[0] != one[1] && one[0].iter().all(|v| v.is_finite()));
+        let one: Vec<(Vec<f32>, usize)> = texts.iter().map(|t| t5.encode_masked(t, len).unwrap()).collect();
+        assert_eq!(t5.encode_masked_many(&texts, len).unwrap(), one);
+        assert!(one[0].1 > one[1].1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
