@@ -1236,8 +1236,9 @@ pub fn resolve_diffusers(spec: &str, skip: &[&str], cache_dir: Option<&Path>) ->
 }
 
 /// The files of a diffusers pipeline: `model_index.json` and, for each component it names (but
-/// those in `skip`), the component folder's configs, tokenizer files and weights (sharded or
-/// not; the full-precision file over an `.fp16` variant, safetensors over `.bin`). Top-level
+/// those in `skip` and the safety checker), the component folder's configs, tokenizer files and
+/// weights (sharded or not; the full-precision file over an `.fp16` variant and over a
+/// `.non_ema` copy, safetensors over `.bin`). Top-level
 /// single-file checkpoints (`flux1-dev.safetensors`, `ae.safetensors`, ...) are left out.
 fn diffusers_component_files(list: &Listing, skip: &[&str], meta: &mut Meta, dir: Option<&Path>) -> Result<Vec<String>> {
     let index: serde_json::Value = serde_json::from_slice(&meta("model_index.json")?)?;
@@ -1259,7 +1260,8 @@ fn diffusers_component_files(list: &Listing, skip: &[&str], meta: &mut Meta, dir
     let mut files: Vec<String> = Vec::new();
     for (comp, v) in index.as_object().context("model_index.json is not an object")? {
         let named = v.as_array().is_some_and(|a| a.first().is_some_and(|x| !x.is_null()));
-        if comp.starts_with('_') || skip.contains(&comp.as_str()) || !named {
+        // (The safety checker is a classifier no pipeline here runs.)
+        if comp.starts_with('_') || skip.contains(&comp.as_str()) || !named || comp == "safety_checker" {
             continue;
         }
         let pre = format!("{comp}/");
@@ -1274,11 +1276,12 @@ fn diffusers_component_files(list: &Listing, skip: &[&str], meta: &mut Meta, dir
         for n in names {
             let base = &n[pre.len()..];
             let keep = if base.ends_with(".safetensors") {
-                // Shards come from the index below; prefer full precision over `.fp16`.
+                // Shards come from the index below; prefer full precision over `.fp16`, and the
+                // EMA weights (the plain name) over a `.non_ema` copy kept for training.
                 weights_index.is_none()
-                    && base
-                        .strip_suffix(".fp16.safetensors")
-                        .is_none_or(|full| !has(&format!("{full}.safetensors")))
+                    && [".fp16.safetensors", ".non_ema.safetensors"]
+                        .iter()
+                        .all(|v| base.strip_suffix(v).is_none_or(|full| !has(&format!("{full}.safetensors"))))
             } else if base.ends_with(".bin") {
                 !any_st
             } else {
@@ -1757,6 +1760,52 @@ mod tests {
         // Two at the same depth stay ambiguous.
         let list = listing_of(&["a/m-Q4_0.gguf", "b/m-Q4_0.gguf"]);
         assert!(format!("{:#}", gguf_parts("r/x", "Q4_0", &list).unwrap_err()).contains("several GGUF files match"));
+    }
+
+    #[test]
+    fn diffusers_variants() {
+        // stable-diffusion-v1-5: the unet three times over, and a safety checker.
+        let names = [
+            "model_index.json",
+            "safety_checker/config.json",
+            "safety_checker/model.safetensors",
+            "text_encoder/config.json",
+            "text_encoder/model.fp16.safetensors",
+            "text_encoder/model.safetensors",
+            "unet/config.json",
+            "unet/diffusion_pytorch_model.bin",
+            "unet/diffusion_pytorch_model.fp16.safetensors",
+            "unet/diffusion_pytorch_model.non_ema.safetensors",
+            "unet/diffusion_pytorch_model.safetensors",
+            "v1-5-pruned.safetensors",
+            "vae/config.json",
+            "vae/diffusion_pytorch_model.fp16.safetensors",
+        ];
+        let index = br#"{"_class_name": "StableDiffusionPipeline", "safety_checker": ["stable_diffusion", "StableDiffusionSafetyChecker"],
+            "text_encoder": ["transformers", "CLIPTextModel"], "unet": ["diffusers", "UNet2DConditionModel"],
+            "vae": ["diffusers", "AutoencoderKL"], "requires_safety_checker": true}"#;
+        let got = repo_files(
+            "org/name",
+            &listing_of(&names),
+            &mut |n| {
+                assert_eq!(n, "model_index.json");
+                Ok(index.to_vec())
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            [
+                "text_encoder/config.json",
+                "text_encoder/model.safetensors",
+                "unet/config.json",
+                "unet/diffusion_pytorch_model.safetensors",
+                "vae/config.json",
+                // The only precision the component has.
+                "vae/diffusion_pytorch_model.fp16.safetensors",
+            ]
+        );
     }
 
     #[test]
