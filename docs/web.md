@@ -152,7 +152,9 @@ page in another browser, the first-key and plain-HTTP notes, a server with many 
 ### The Cluster page
 
 The Cluster tab is the server's part in a [cluster](cluster.md), a view of `GET /v1/cluster`
-read every two seconds:
+read every two seconds (while a page reads it, the server polls the other members every two
+seconds, as it does when something is in motion; an idle cluster nobody looks at polls every
+fifteen):
 
 - **Alone**: a button to take part (it opens the cluster port), this machine's secret on
   request (to give to a machine that joins), and a form to join another cluster with a member's

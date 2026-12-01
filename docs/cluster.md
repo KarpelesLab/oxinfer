@@ -163,9 +163,10 @@ None of this was reviewed by anyone but its author.
 A member is known by its node id and reached at any of several addresses: those it lists
 (every IPv4 address of its interfaces when the cluster port listens on all of them, on Linux;
 the listen address otherwise; `--cluster-advertise`), and those the others saw it connect
-from. Every two seconds each member exchanges with each other member its own state and the
-list of members and addresses it knows: a node that joined through one member learns of the
-others from it, and they of it.
+from. Each member exchanges with each other member its own state and the list of members and
+addresses it knows, every two seconds while something is in motion and every fifteen when
+nothing is ([How often the members talk](#how-often-the-members-talk)): a node that joined
+through one member learns of the others from it, and they of it.
 
 An address a member was only seen to connect from is tried by the member that saw it, and is
 told to nobody before a handshake to it completed: from then on that member passes it on with
@@ -210,6 +211,73 @@ remembered from before the last start is dropped when nobody answers there for t
 the member, if it is one still, knows this node's address and comes back by itself. The
 address given to join at is tried for as long as it takes. Only members that answered at least
 once are written to the state file.
+
+### How often the members talk
+
+A member polls each other member over a connection it keeps open to it (`POST
+/v1/cluster/gossip`: the members and addresses it knows and its keys out, the other member's
+state, members and keys back). To a member that takes it, the poll also carries the asking
+member's own state (`node`), so one exchange brings both sides up to date.
+
+- **Every 2 s while something is in motion**, as before. For a member A and its polls of B,
+  that is: A has a request (run here or sent on), a download, a load queued or under way, a
+  model in use, a split set up (as its front or holding its last layers), or drains, updates
+  or is about to (it stays so for 2 s after the last of it); B said the same of itself
+  (`node.moving` in its state); a request A sent on to B is running; B stopped or started
+  answering in the last 30 s; any member joined, left, stopped or started answering in the
+  last 30 s (A then polls every member fast); or a client read A's view in the last 10 s (`GET
+  /v1/cluster`, `/v1/cluster/models`, `/v1/cluster/downloads`: the GUI's pages, which read
+  them every few seconds, and `oxinfer cluster status`), so what a GUI shows is as old as it
+  was before. A client that starts reading has the members whose state is older than 2 s
+  polled at once.
+- **Otherwise twice the interval before, up to 15 s**: 4 s, 8 s, then the idle heartbeat.
+- **A change is told at once.** A member whose own state changes in a way the others route on
+  or show polls them right then (those that take it), which carries its new state: its first
+  request begins, or its last one ended 2 s ago; a model is loaded, unloaded, queued, loading
+  or failed; a download starts or ends; its cache changes; it starts or stops draining or
+  waiting for its turn to update; it takes or lets go of a split's last layers. It looks when a
+  request begins or ends and every second, and tells at most once per 300 ms. A key made or
+  revoked, and a change of the membership, poll every member at once. What moves all the
+  time (the tokens per second, a download's bytes, the requests of a busy model) is not told
+  this way: while it moves the member is in motion and polled every 2 s.
+- **Before a decision, the members are asked.** Where a request that names a model runs,
+  whether a model is split, and where a load or a download by hand goes (`models/load`,
+  `models/place`, `downloads`) are decided on states at most 3 s old: a member that answers
+  and was last heard longer ago is polled first, all such members at once, and waited for at
+  most 2 s (then the decision is made with what there is; a request sent to a member that died
+  is passed on or fails as said under [Failures](#failures)). While requests come, the members
+  are polled every 2 s anyway and nothing is asked; the first request after a quiet time costs
+  one exchange with each member over the connections kept. An unload by hand asks every
+  member, as before.
+- **A member that does not answer** is polled every 2 s for 30 s, then at the doubling interval
+  up to every 15 s. One that answered before is polled at once when it connects to this member
+  after a silence (it is back), and when it parks its first reverse link.
+- **An older member** (oxinfer 0.0.27 or earlier, whose state has no `node.push`) polls every
+  member every 2 s and tells nothing by itself: it is polled every 2 s for good, and nothing is
+  expected from it ([Versions and updates](#versions-and-updates)).
+- **Threads.** Each member is polled by one thread, kept for as long as the member is known
+  (it ends when the member leaves or is forgotten). The probes of the addresses, the
+  connections served on the cluster port and the reverse links run on threads that take the
+  next job when theirs ends: as many as ever ran at once, of which 16 at most stay without
+  work. Before, each poll of each member, each probe and each connection started a thread.
+
+`cluster.traffic` of `GET /v1/cluster` counts all this since the start, and
+`cluster.members[].poll_ms` is the interval each member is polled at now.
+
+Measured on two servers of one machine (x86-64 Linux, `oxinfer serve --cluster` on loopback
+ports, one address each, no model, nobody reading their view; 60 s after 75 s of running; the
+threads counted with `strace -f -e trace=clone,clone3`; the polls by `cluster.traffic` now,
+and before by their interval, which the thread count agrees with), per server:
+
+| | threads started in 60 s | polls of the other member in 60 s |
+|---|---|---|
+| before | 34 (by the code: one a poll, 2 probes, and the 2 connections the other server's probes arrive on) | 30 |
+| now | 0 | 4 |
+
+The two servers together exchanged 8 polls in the minute, against 60. One run of each. Not
+measured: a cluster of more than two members, members with several addresses, real machines,
+and the same while requests run (the interval is then the 2 s of before, on one thread a
+member instead of one a poll).
 
 ### A member nobody can dial: reverse links
 
@@ -259,13 +327,13 @@ reachable from the other.
 ### `GET /v1/cluster`
 
 The answer is this member's own state (`object: "cluster.node"`, what it tells the others
-every two seconds) and, under `cluster`, its view of the whole. Fields not listed here are as
+at each exchange) and, under `cluster`, its view of the whole. Fields not listed here are as
 for static peers below. Members ignore fields they do not know.
 
 | field | |
 |---|---|
 | `version` | the oxinfer version |
-| `node` | `id`, `name` (the host name), `protocol`, `protocol_min`, `port` (the cluster port), `addrs`, `draining`, `upgrade` (`can`, `blocked`, `state`: `current`, `blocked`, `waiting`, `ready`, `draining`, `upgrading`, `no_release`; `newest`: the newest version a member runs, when newer than this one; `published`: the newer release this member's own check found; `reason`: `member` or `release`, which of the two it updates for; `note`) |
+| `node` | `id`, `name` (the host name), `protocol`, `protocol_min`, `port` (the cluster port), `addrs`, `draining`, `push` (true: it tells the others of its changes and takes theirs), `moving` (something is in motion on it: [How often the members talk](#how-often-the-members-talk)), `seq` (its start and a count: which of its states this is), `upgrade` (`can`, `blocked`, `state`: `current`, `blocked`, `waiting`, `ready`, `draining`, `upgrading`, `no_release`; `newest`: the newest version a member runs, when newer than this one; `published`: the newer release this member's own check found; `reason`: `member` or `release`, which of the two it updates for; `note`) |
 | `device` | `backend` (`cuda`, `metal`, `vulkan`, `cpu`: the active backend, else the one a load would pick), `name`, `unified` (the GPU shares the machine's memory), `vram_total` / `vram_free` (a discrete GPU's own memory), `cpu`, `cores` |
 | `memory` | `total` and `available` (the machine's), `budget` (what loaded models may take), `models` (what they take), `free` (what a load can still take now), `tails` (the last layers held for other members' split models) |
 | `models[]` | per listed model: `id`, `kind`, `loaded`, `requests`, `parallel`, `memory`, `source`, `options`, `on_disk`, `size` (its files), `need` (the memory a load takes), `device`, `split` (`worker`, `worker_name`: the member that runs its last layers), `state` and `load` (where a load by hand stands, as `GET /api/web/models`), `audio_out` |
@@ -278,8 +346,9 @@ for static peers below. Members ignore fields they do not know.
 | `downloads[]` | the downloads that run or ended in the last ten minutes, as `GET /api/web/downloads/{id}` without `files` and `path` |
 | `tails[]` | last layers held for a front: `front`, `model`, `from`, `bytes`, `connections` |
 | `cluster.enabled`, `.listen`, `.id`, `.protocol`, `.dir`, `.seeds[]` | this member's part; `seeds`: addresses it was given whose member it has not met yet |
-| `cluster.members[]` | this member first (`self`), then the others: `id`, `name`, `state` (`up`, `down`, `unreachable`: it connects to this member, which has no link to it; `draining`, `upgrading`, `incompatible`), `error`, `version`, `protocol`, `seen_secs`, `addrs`, `device`, `memory`, `load`, `upgrade`, `models[]` (the loaded ones), `tails[]`, `forwarded`, `inflight`, `reverse` (`parked`: the reverse links it keeps open to this member; `kept`: those this member keeps open to it; `asked`: it said it cannot dial this member), and `links[]` |
+| `cluster.members[]` | this member first (`self`), then the others: `id`, `name`, `state` (`up`, `down`, `unreachable`: it connects to this member, which has no link to it; `draining`, `upgrading`, `incompatible`), `error`, `version`, `protocol`, `seen_secs` (since its state was last heard), `poll_ms` (the interval it is polled at now), `addrs`, `device`, `memory`, `load`, `upgrade`, `models[]` (the loaded ones), `tails[]`, `forwarded`, `inflight`, `reverse` (`parked`: the reverse links it keeps open to this member; `kept`: those this member keeps open to it; `asked`: it said it cannot dial this member), and `links[]` |
 | `cluster.members[].links[]` | per address: `addr`, `ok`, `preferred`, `rtt_us`, `bytes_per_sec`, `mtu`, `link_mbps`, `iface` (this machine's interface), `cost_us`, `error`; and, while the member keeps reverse links open to this one, one more with the same fields for that path: `reverse: true`, `addr: "reverse"`, `parked` |
+| `cluster.traffic` | since the start: `polls` (of the other members and peers), `pushes` (those made at once to tell of a change here), `on_demand` (those made at once before a decision), `gossip_in` (the members' polls answered), `poll_threads` and `work_threads` (threads started for the polls, and for probes, connections and reverse links), `work_jobs` (what ran on the latter) |
 | `cluster.totals` | `members` (`total`, `up`, `down`, `unreachable`, `draining`, `incompatible`), `memory` (`total`, `used`, `available`, `for_models`: the sum of the members' `memory.free`; `unified_members`, `discrete_gpu_members`), `vram` (`total`, `free`; null without discrete GPUs), `compute[]` (`backend`, `name`, `count`), `requests`, `tokens_per_sec`, `peak_tokens_per_sec`, `models[]` (`id`, `members`, `split`) |
 
 The totals count the members that answer. `tokens_per_sec` counts tokens where they are
@@ -537,8 +606,9 @@ the run, and leaves it when it ends.
 ### The models of a cluster
 
 Any member answers for the whole cluster, and a load, an unload or a download asked of one
-member is done on the member it belongs on. What each member tells the others every two seconds
-is all this is made from: nothing is asked of a member to show the list.
+member is done on the member it belongs on. What each member tells the others
+([How often the members talk](#how-often-the-members-talk)) is all this is made from: nothing
+more is asked of a member to show the list.
 
 `GET /v1/cluster/models` (the API key, as for `/v1/models`) is every model the cluster has:
 those a member lists, loaded or not, and those that are only in a member's cache.
@@ -637,7 +707,9 @@ a GUI to offer the others, and `placement` the whole ranking, pairs included
 `POST /v1/cluster/models/place` (same body, and `total`: the bytes of the download when the
 caller knows them) answers `{"id", "model", "load": [places], "download": {"total", "have",
 "places"}}` without doing anything. The load then runs on that member as one started from its
-own GUI: its state is in `members[].state` and `.load` of the list, within two seconds.
+own GUI: its state is in `members[].state` and `.load` of the list, within two seconds (the
+members are polled at once after the load is asked, and every 2 s while a client reads the
+list).
 
 `POST /v1/cluster/models/unload` (`id`, optionally `member` and `cancel`) unloads the model on
 every member where it is loaded or being loaded, or on the member named: `{"id", "unloaded",
@@ -698,7 +770,7 @@ management endpoint to a client of the network.
 
 The [API keys](server.md#api-keys) a member stores are the cluster's: a key made on one member
 works on every member, and a key revoked on one is refused by all. The members tell one another
-their records in the gossip they already exchange (every two seconds over the cluster links),
+their records in the gossip they already exchange (over the cluster links, every 2 to 15 s),
 and a member that makes or revokes a key polls the others at once instead of waiting for its
 turn. What travels is each record as the store has it: the SHA-256 of the key, its name, role,
 times of creation, last use and revocation. Never a key; a member cannot learn one from
@@ -822,6 +894,14 @@ the connection is refused with a message that says which side to update, and the
 shown as `incompatible`. Unknown fields are ignored, so a version can add fields without a new
 protocol version.
 
+The slower polls of an idle cluster and the changes told at once
+([How often the members talk](#how-often-the-members-talk)) are such fields, not a protocol
+version: `node` in a poll, `node.push`, `node.moving` and `node.seq` in a state. A member of
+oxinfer 0.0.27 or earlier goes on polling every member every 2 s; a current member polls it
+every 2 s too, for as long as its state does not say `node.push`, and never waits to be told
+anything by it. So between the two everything is as old as it was before, and only current
+members slow down with one another.
+
 Among members the placement does not tell apart, work prefers the newest version, as above (a
 member on which a model is expected to run faster by more than a tenth takes it whatever its
 version). A member **updates itself once it has no work**
@@ -860,6 +940,26 @@ there: no release was installed and no member restarted by a test, and no cluste
 machines was taken through a release this way.
 
 ### Failures
+
+A member is taken for down when a poll of it, or a request sent on to it, fails: never because
+time passed since it was last heard, so a member is not shown down between two slow polls. A
+poll fails at once when the machine refuses the connection (the process is gone), else after
+the 3 s an answer may take on the connection kept plus the 2 s a new connection may take to
+each of its addresses.
+
+- **While something is in motion** (a request, a load, a split, a client reading the view) the
+  member is polled every 2 s, as before: a member that dies is down 2 s later at most, plus
+  the time above.
+- **While the cluster is idle** it is found at the next heartbeat: 15 s later at most, plus the
+  time above (20 s in all for a machine that vanished and has one address). The members then
+  poll every member every 2 s for 30 s.
+- A member that only missed a poll is polled again 2 s later, and is up again then.
+- What depends on a member waits longer, as before: the other half of a split is taken for
+  gone after 20 s of silence, and the requests sent on to a member end after 30 s without an
+  answer to the polls. Both only exist while something is in motion, so both are counted from
+  polls 2 s apart.
+- A member that connects to this one, with no link to it, is shown `unreachable` while it
+  connected in the last 30 s (20 s before: it now polls every 15 s when idle), then `down`.
 
 - A member that dies while it runs a forwarded request: the client gets a 502
   (`peer_unavailable`), or an error event on a stream, as with static peers.
@@ -1005,6 +1105,32 @@ checkpoints on the CPU, intervals shortened):
   link asked by a protocol 1 member either;
 - an engine of the process split with a member that is reached over reverse links only: the
   same tokens and log-probability bits as the whole model.
+
+- the pace of the polls (`src/server/cluster/tests.rs`, with a fast interval of 150 ms):
+  forty polls of a member are made by one thread, and a dozen probes and connections start
+  at most two threads; a member that leaves is no longer polled, and gets a thread again when
+  it is back (`a_poll_starts_no_thread`); with nothing in motion the interval reaches the
+  idle one (2 s there), one to three polls are made in one and a half such intervals, neither
+  member is seen down at any look in between (one every 25 ms), a client that reads one member's view
+  brings its fast interval back in less than half an idle interval and leaves the other
+  member's alone (`an_idle_cluster_slows_down_and_wakes`); a model loaded on one member by a
+  request to it is known loaded on the other within a second, the next polls being more than
+  3 s away when it was asked; the first request after a quiet time, for a model both list
+  and one has loaded, goes to that one, the member asked having polled it first
+  (`a_change_is_told_at_once`); a member stopped while the cluster is idle is down for the
+  other within the idle interval plus a second, and polled fast again
+  (`a_member_that_dies_while_idle`); a member told to behave as a release from before (the
+  same build: it tells nothing and polls every 150 ms) and a current one go on polling each
+  other at the fast interval, a request for a model only the older one has is run there and
+  known loaded within a second, and neither tells the other anything at once
+  (`a_member_from_before_the_push`). By hand, a server built from the commit before this
+  (oxinfer 0.0.27 with two later commits) and a current one, joined on loopback ports for
+  100 s: each showed the other up, and the current one polled the older one every 2 s
+  (`poll_ms: 2000`, 15 polls in 30 s). Not checked: a released 0.0.27 binary, a member behind a
+  NAT whose last address stops answering while the cluster is idle (it is asked for reverse
+  links in the answer to its own next poll, up to 15 s later), the 3 s and 2 s a vanished
+  machine takes to fail (on loopback a stopped server refuses at once), and three or more
+  members at the idle interval.
 
 Reverse links were not tried through a real NAT, nor between machines, nor on a network with
 latency or loss: only on loopback, where a connection that fails does so at once instead of
