@@ -3273,6 +3273,14 @@ impl Adaptive {
         if self.verify.len() <= verified {
             self.verify.resize(verified + 1, (0.0, 0));
         }
+        // The first pass of a length may build its plan and allocate what a rewind needs (a DGX
+        // Spark, Qwen3.8-27B: 248 ms where the later ones take 110), which says nothing of the
+        // rounds to come: for the draft rounds' gain it counts as the prior prices it from the
+        // lengths measured, when that is less.
+        let priced = match self.verify[verified].1 {
+            0 => self.verify_time(verified).map_or(verify, |e| e.min(verify)),
+            _ => verify,
+        };
         Self::ema(&mut self.verify[verified], verify);
         if probs.is_empty() {
             self.plain_run += 1;
@@ -3305,7 +3313,7 @@ impl Adaptive {
             b.0 += f64::from(u8::from(j < accepted));
             b.1 += 1.0;
         }
-        let (t, s) = (emitted as f64, draft + verify);
+        let (t, s) = (emitted as f64, draft + priced);
         // The mean of the first few draft rounds, then a moving average: one unlucky round among
         // the first two (a block rejected early, or the first pass of a length) would otherwise
         // decide alone, and stop drafting where drafts win (the CPU's code: 8 plain rounds before
