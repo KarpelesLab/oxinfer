@@ -24,6 +24,7 @@ import StatusView from './components/StatusView.vue';
 import ClusterView from './components/ClusterView.vue';
 import KeysView from './components/KeysView.vue';
 import UpdateBanner from './components/UpdateBanner.vue';
+import NavBar, { ALL_MODES } from './components/NavBar.vue';
 
 const WASM_URL = `${import.meta.env.BASE_URL}oxinfer.wasm`;
 const REPO = 'https://github.com/KarpelesLab/oxinfer';
@@ -33,26 +34,11 @@ const SUGGESTIONS = ['mlx-community/gemma-4-e2b-it-4bit', 'mlx-community/Qwen3-4
 
 const params = new URLSearchParams(location.search);
 const auto = params.get('auto') === '1';
-const WASM_MODES = [
-  ['chat', 'Chat'],
-  ['image', 'Image'],
-];
-const NATIVE_MODES = [
-  ['models', 'Models'],
-  ['chat', 'Chat'],
-  ['image', 'Image'],
-  ['transcribe', 'Transcribe'],
-  ['speak', 'Speak'],
-  ['voice', 'Voice chat'],
-  ['video', 'Video'],
-  ['embed', 'Embed'],
-  ['connect', 'Connect apps'],
-  ['status', 'Status'],
-  ['cluster', 'Cluster'],
-  ['keys', 'Keys'],
-];
+// The pages (`?mode=NAME`) by backend and key; NavBar.vue has their labels and groups.
+const WASM_MODES = ['chat', 'image'];
+const NATIVE_MODES = ALL_MODES;
 // What a user key may do (the server refuses it the rest): the models that are downloaded.
-const USER_MODES = NATIVE_MODES.filter(([m]) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'video', 'embed'].includes(m));
+const USER_MODES = NATIVE_MODES.filter((m) => ['chat', 'image', 'transcribe', 'speak', 'voice', 'video', 'embed'].includes(m));
 const mode = ref(params.get('mode') || 'chat');
 // null while the backend is being detected.
 const backend = ref(null);
@@ -61,7 +47,7 @@ const userKey = computed(() => native.value && store.status?.role === 'user');
 const modes = computed(() => (!native.value ? WASM_MODES : userKey.value ? USER_MODES : NATIVE_MODES));
 
 function setMode(m) {
-  if (!modes.value.some(([x]) => x === m)) return;
+  if (!modes.value.includes(m)) return;
   mode.value = m;
   const u = new URL(location.href);
   u.searchParams.set('mode', m);
@@ -239,7 +225,7 @@ async function saveKey() {
 
 // The page shows what the key it holds may do: a mode that is not one of them gives way.
 function fitMode() {
-  if (!modes.value.some(([m]) => m === mode.value)) mode.value = userKey.value ? 'chat' : 'models';
+  if (!modes.value.includes(mode.value)) mode.value = userKey.value ? 'chat' : 'models';
 }
 
 function onNativeTools(on) {
@@ -261,7 +247,7 @@ onMounted(async () => {
     resetNativeSystem();
     return;
   }
-  if (!WASM_MODES.some(([m]) => m === mode.value)) mode.value = 'chat';
+  if (!WASM_MODES.includes(mode.value)) mode.value = 'chat';
   await probeDevice();
   storage.value = await cachedBytes();
   if (auto) log(`[browser: ${navigator.userAgent}; jspi ${hasJspi}; webgpu ${device.gpu ? device.gpuName : 'none'}]`);
@@ -284,12 +270,9 @@ onMounted(async () => {
     <p v-else-if="native && store.cluster" class="lede">Models run on this computer and on the {{ store.cluster.members.length - 1 }} other member{{ store.cluster.members.length === 2 ? '' : 's' }} of its cluster, each where it is loaded. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
     <p v-else-if="native" class="lede">Every model runs on {{ store.status?.platform ? 'this computer' : 'the computer that serves this page' }}. Pick one in Models, then chat, make images and videos, transcribe, speak, talk or search.</p>
     <p v-else class="lede">Chat with a language model or make images, all in this tab. The weights download once and stay in this browser; nothing you type leaves the page.</p>
-    <nav class="nav">
-      <div class="modes" role="group" aria-label="Mode">
-        <button v-for="[m, label] in modes" :key="m" type="button" :aria-pressed="mode === m" @click="setMode(m)">{{ label }}</button>
-      </div>
+    <NavBar class="nav" :mode="mode" :available="modes" @select="setMode">
       <a class="repo" :href="REPO">Source on GitHub</a>
-    </nav>
+    </NavBar>
   </header>
   <UpdateBanner v-if="native && store.api && !store.needKey && !userKey" />
 
@@ -300,7 +283,7 @@ onMounted(async () => {
     <main v-if="store.needKey" class="layout single">
       <form class="keyform" @submit.prevent="saveKey">
         <h2>This server needs an API key</h2>
-        <p class="hint">The one it was started with (<code>--api-key</code>), or one made for you (<code>oxinfer keys add</code>, or Keys on this page for an admin). The key stays in this browser.</p>
+        <p class="hint">The one it was started with (<code>--api-key</code>), or one made for you (<code>oxinfer keys add</code>, or API keys under Server on this page for an admin). The key stays in this browser.</p>
         <label class="block">API key <input v-model="keyDraft" class="field" type="password" autocomplete="current-password" autofocus /></label>
         <button class="primary" type="submit" :disabled="!keyDraft.trim()">Continue</button>
       </form>
@@ -474,34 +457,8 @@ onMounted(async () => {
   max-width: 52ch;
   color: var(--muted);
 }
-.nav {
-  display: flex;
-  align-items: center;
-  gap: 1.25rem;
-}
 .repo {
   white-space: nowrap;
-}
-.modes {
-  display: inline-flex;
-  flex-wrap: wrap;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  overflow: hidden;
-}
-.modes button {
-  padding: 0.35rem 0.9rem;
-  border: 0;
-  background: transparent;
-  font-family: var(--display);
-  font-weight: 600;
-}
-.modes button + button {
-  border-left: 1px solid var(--line);
-}
-.modes button[aria-pressed='true'] {
-  background: var(--verdigris-deep);
-  color: var(--paper);
 }
 .single {
   grid-template-columns: 1fr;
@@ -520,21 +477,16 @@ onMounted(async () => {
   background: var(--surface);
 }
 
-/* (Wide enough for the eleven tabs of the native mode beside the wordmark and the lede.) */
-@media (max-width: 1720px) {
+/* Narrower than the wordmark, the lede and the navigation side by side: one under the other. */
+@media (max-width: 1440px) {
   .masthead {
-    grid-template-columns: 1fr auto;
+    grid-template-columns: 1fr;
   }
   .lede {
-    grid-column: 1 / -1;
-    grid-row: 2;
     margin-top: 0.5rem;
   }
   .nav {
-    grid-column: 1 / -1;
-    grid-row: 3;
     margin-top: 0.75rem;
-    flex-wrap: wrap;
   }
 }
 </style>

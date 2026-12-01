@@ -388,6 +388,35 @@ button:disabled {
 
 /* ---- the native views (oxinfer web): panes, lists, badges, dialogs ---- */
 
+/* A strip of toggle buttons (the catalog's kinds), in the look of the navigation's top row
+   (components/NavBar.vue): the lines between the cells are the strip's colour showing through,
+   so a strip that wraps keeps them. */
+.modes {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 1px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--line);
+}
+.modes button {
+  flex: 1 1 auto;
+  padding: 0.35rem 0.9rem;
+  border: 0;
+  background: var(--paper);
+  font-family: var(--display);
+  font-weight: 600;
+}
+.modes button[aria-pressed='true'] {
+  background: var(--verdigris-deep);
+  color: var(--paper);
+}
+.modes button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -4px;
+}
+
 .pane {
   overflow-y: auto;
   min-height: 0;
