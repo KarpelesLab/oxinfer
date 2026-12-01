@@ -2231,10 +2231,12 @@ impl Peers {
         if reply.status == 401 || reply.status == 403 {
             flight.tell = false;
             let msg = "refuses this server's key (give the peer's --api-key as key=KEY)";
+            // (The label before the state is locked: a member's reads that state.)
+            let label = peer.label();
             let mut st = lock(&peer.st);
             st.up = false;
             if st.error.as_deref() != Some(msg) {
-                eprintln!("[WARNING: {} {msg}]", peer.label());
+                eprintln!("[WARNING: {label} {msg}]");
                 st.error = Some(msg.into());
             }
             return Err(None);
