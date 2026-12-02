@@ -116,8 +116,10 @@ static ENC_ATTENTION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 
 /// For benchmarks (`examples/whisper_enc_bench.rs`): the CPU kernel of the encoder's
 /// self-attention. 0: the default (SME where present, else the NEON prompt-attention kernel on
-/// aarch64, else the blocked attention); 1: the blocked attention of `sd::ops` (the kernel
-/// before November 2026); 2: the NEON prompt-attention kernel (aarch64).
+/// aarch64, else the blocked attention with vectorized exponentials,
+/// `sd::ops::attention_fast`); 1: the blocked attention of `sd::ops` with libm's exponentials
+/// (the kernel before November 2026, and on x86-64 before December); 2: the NEON
+/// prompt-attention kernel (aarch64).
 #[doc(hidden)]
 pub fn set_encoder_attention(v: u32) {
     ENC_ATTENTION.store(v, std::sync::atomic::Ordering::Relaxed);
@@ -275,7 +277,7 @@ fn project_post(ps: &[&Proj], n_in: usize, x: &[f32], t: usize, epi: Epi) -> Vec
 /// with SME (Apple M4 and later), the scores and the weighted values as products on its tiles
 /// and the softmax on the NEON units ([`crate::kernels::sme::attention`]); else on aarch64 the
 /// NEON prompt-attention kernel with every key visible to every query; else (and with a GPU
-/// backend, which takes it when large enough) [`crate::sd::ops::attention`].
+/// backend, which takes it when large enough) [`crate::sd::ops::attention_fast`].
 fn enc_attention(mut q: Vec<f32>, k: Vec<f32>, v: Vec<f32>, n: usize, nh: usize, dh: usize) -> Vec<f32> {
     let choice = ENC_ATTENTION.load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_arch = "aarch64")]
@@ -293,8 +295,12 @@ fn enc_attention(mut q: Vec<f32>, k: Vec<f32>, v: Vec<f32>, n: usize, nh: usize,
             return out;
         }
     }
-    let _ = (&mut q, choice);
-    crate::sd::ops::attention(&q, &k, &v, n, n, nh, dh, false)
+    let _ = &mut q;
+    // (1: the blocked attention with libm's exponentials, as before.)
+    if choice == 1 {
+        return crate::sd::ops::attention(&q, &k, &v, n, n, nh, dh, false);
+    }
+    crate::sd::ops::attention_fast(&q, &k, &v, n, n, nh, dh)
 }
 
 fn gelu_inplace(x: &mut [f32]) {

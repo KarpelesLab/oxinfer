@@ -279,6 +279,47 @@ pub(crate) fn wide<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// [`wide`] for a loop too large for the compiler to inline as a closure: `wide_fn!(fn name(args)
+/// -> R = body)` defines `name`, which runs `body` (an `#[inline(always)]` function of the same
+/// arguments) compiled for AVX-512F or AVX2 where the CPU has them (x86-64; as is elsewhere).
+///
+/// `wide` takes a closure and calls it from three places (the AVX-512 copy, the AVX2 one, the
+/// plain one); the compiler inlines a small closure into each, and leaves a larger one as a
+/// single function compiled for the baseline (SSE2: four values a step, and a libm call per
+/// value where `fast_exp` rounds), which the copies then only call. A named function marked
+/// `#[inline(always)]` is compiled into each copy whatever its size.
+macro_rules! wide_fn {
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? = $body:path) => {
+        $(#[$m])*
+        #[allow(clippy::too_many_arguments)]
+        $vis fn $name($($arg: $ty),*) $(-> $ret)? {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx512f")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn avx512($($arg: $ty),*) $(-> $ret)? {
+                    $body($($arg),*)
+                }
+                #[target_feature(enable = "avx2")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn avx2($($arg: $ty),*) $(-> $ret)? {
+                    $body($($arg),*)
+                }
+                if $crate::kernels::simd::avx512() {
+                    // SAFETY: AVX-512F was detected.
+                    return unsafe { avx512($($arg),*) };
+                }
+                if $crate::kernels::simd::avx2() {
+                    // SAFETY: AVX2 was detected.
+                    return unsafe { avx2($($arg),*) };
+                }
+            }
+            $body($($arg),*)
+        }
+    };
+}
+pub(crate) use wide_fn;
+
 /// y[t][o] = sum_i w[o][i] * x[t][i]
 ///
 /// `w` is `[n_out, n_in]` bf16 row-major (PyTorch Linear layout),

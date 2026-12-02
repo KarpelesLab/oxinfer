@@ -976,6 +976,25 @@ pub fn gelu_erf(x: f32) -> f32 {
     0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2))
 }
 
+/// [`gelu_erf`] in f32, branch-free so that a loop over it vectorizes (16 values per step under
+/// [`crate::kernels::wide`]): erfc by the same Numerical Recipes Chebyshev fit, with
+/// [`crate::kernels::fast_exp`]. [`erf`] evaluates the fit in f64, one value at a time; the two
+/// agree within 3e-7 of the result's scale (see the tests of `demucs` and `voice_isolator`).
+#[inline(always)]
+pub fn gelu_erf_f32(x: f32) -> f32 {
+    let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let p = -z * z - 1.265_512_2
+        + t * (1.000_023_7
+            + t * (0.374_091_96
+                + t * (0.096_784_18
+                    + t * (-0.186_288_06
+                        + t * (0.278_868_08 + t * (-1.135_204 + t * (1.488_515_9 + t * (-0.822_152_25 + t * 0.170_872_77))))))));
+    // erfc(|x| / sqrt 2); below fast_exp's range it is 0 to f32 anyway.
+    let y = if p < -87.0 { 0.0 } else { t * crate::kernels::fast_exp(p) };
+    0.5 * x * if x >= 0.0 { 2.0 - y } else { y }
+}
+
 /// OpenAI CLIP's `quick_gelu`: x * sigmoid(1.702 x).
 #[inline]
 pub fn quick_gelu(x: f32) -> f32 {
@@ -1122,6 +1141,30 @@ pub fn attention(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: u
     attention_cpu(q, k, v, tq, tk, heads, dh, causal, None)
 }
 
+/// [`attention`] (not causal) whose softmax takes its exponentials 16 at a time on the CPU
+/// ([`crate::kernels::fast_exp`], relative error about 1e-7) instead of one libm call per score,
+/// which is half of the blocked attention's time at 64-wide heads. For the audio models
+/// (Whisper's encoder, the voice isolator); the image models keep [`attention`], whose outputs
+/// their references were compared with. Small inputs and the accelerators' paths are
+/// [`attention`]'s own.
+pub fn attention_fast(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize) -> Vec<f32> {
+    if crate::gpu::active().is_some() && 4.0 * (tq * tk * heads * dh) as f64 >= 1e8 {
+        return attention(q, k, v, tq, tk, heads, dh, false);
+    }
+    attention_fast_cpu(q, k, v, tq, tk, heads, dh)
+}
+
+/// [`attention_fast`] on the CPU whatever accelerator is loaded (Demucs, whose passes stay on
+/// the CPU between its matmuls).
+pub fn attention_fast_cpu(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize) -> Vec<f32> {
+    let _t = timing::start(timing::ATTN);
+    #[cfg(has_simd)]
+    if tq * tk >= 64 * 64 {
+        return attention_blocked(q, k, v, tq, tk, heads, dh, false, None, true);
+    }
+    attention_two_pass(q, k, v, tq, tk, heads, dh, false, None)
+}
+
 /// [`attention`] (not causal) with a rank-one bias added to the scaled scores: `qb[i] * kb[j]`
 /// for query `i` and key `j` (`qb` has `tq` values, `kb` `tk`). Chroma's token mask is one: as
 /// diffusers passes it, a float `mask[i] * mask[j]` that PyTorch adds to the scores.
@@ -1150,7 +1193,7 @@ type Bias<'a> = Option<(&'a [f32], &'a [f32])>;
 fn attention_cpu(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize, causal: bool, bias: Bias) -> Vec<f32> {
     #[cfg(has_simd)]
     if tq * tk >= 64 * 64 && std::env::var_os("OXINFER_ATTN_TWO_PASS").is_none() {
-        return attention_blocked(q, k, v, tq, tk, heads, dh, causal, bias);
+        return attention_blocked(q, k, v, tq, tk, heads, dh, causal, bias, false);
     }
     attention_two_pass(q, k, v, tq, tk, heads, dh, causal, bias)
 }
@@ -1164,10 +1207,22 @@ const ATT_KB: usize = 64;
 /// keys with an online softmax ("flash" attention) on the f32 GEMM micro-kernel: no `[tq, tk]`
 /// score matrix, and every core busy on its own tiles rather than all of them on one head's
 /// small products (which spends most of the time in the pool at a few thousand rows). The
-/// softmax is the same up to rounding (running maxima instead of one maximum per row).
+/// softmax is the same up to rounding (running maxima instead of one maximum per row). `fast`:
+/// the exponentials of a block's scores vectorized (see [`attention_fast`]).
 #[cfg(has_simd)]
 #[allow(clippy::too_many_arguments)]
-fn attention_blocked(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, heads: usize, dh: usize, causal: bool, bias: Bias) -> Vec<f32> {
+fn attention_blocked(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    tq: usize,
+    tk: usize,
+    heads: usize,
+    dh: usize,
+    causal: bool,
+    bias: Bias,
+    fast: bool,
+) -> Vec<f32> {
     use crate::kernels::simd::gemm_8x8;
     let d = heads * dh;
     let scale = 1.0 / (dh as f32).sqrt();
@@ -1195,6 +1250,12 @@ fn attention_blocked(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, head
     let nqb = tq.div_ceil(ATT_QB);
     let mut out = vec![0f32; tq * d];
     let op = SendPtr(out.as_mut_ptr());
+    // With AVX-512 the two products take 16 rows by 16 queries a step
+    // (`gemm_tiles_avx512`, whose sums are the 8 x 8 kernel's: the same bits).
+    #[cfg(target_arch = "x86_64")]
+    let wide16 = crate::kernels::simd::avx512();
+    #[cfg(not(target_arch = "x86_64"))]
+    let wide16 = false;
     crate::pool::run(heads * nqb, &|task| {
         let (h, qb) = (task / nqb, task % nqb);
         let q0 = qb * ATT_QB;
@@ -1222,19 +1283,38 @@ fn attention_blocked(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, head
         for b in 0..last_kb {
             let j0 = b * ATT_KB;
             // Scores `[tiles * 8, KB]`.
-            for g in 0..ATT_KB / 8 {
-                for t in 0..tiles {
-                    unsafe {
-                        gemm_8x8::<f32>(
-                            kh.as_ptr().add((j0 + g * 8) * dh),
-                            dh,
-                            qt.as_ptr().add(t * dh * 8),
-                            s.as_mut_ptr(),
-                            ATT_KB,
-                            g * 8,
-                            t * 8,
-                            8,
-                        );
+            if wide16 {
+                // SAFETY: AVX-512F was detected; 64 key rows of `dh`, `tiles` query panels.
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    crate::kernels::simd::gemm_tiles_avx512::<f32>(
+                        kh.as_ptr().add(j0 * dh),
+                        ATT_KB,
+                        dh,
+                        qt.as_ptr(),
+                        0,
+                        tiles,
+                        tiles * 8,
+                        s.as_mut_ptr(),
+                        ATT_KB,
+                        0,
+                    );
+                }
+            } else {
+                for g in 0..ATT_KB / 8 {
+                    for t in 0..tiles {
+                        unsafe {
+                            gemm_8x8::<f32>(
+                                kh.as_ptr().add((j0 + g * 8) * dh),
+                                dh,
+                                qt.as_ptr().add(t * dh * 8),
+                                s.as_mut_ptr(),
+                                ATT_KB,
+                                g * 8,
+                                t * 8,
+                                8,
+                            );
+                        }
                     }
                 }
             }
@@ -1266,10 +1346,17 @@ fn attention_blocked(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, head
                 }
                 let corr = (m[i] - mx).exp();
                 let mut sum = 0f32;
-                for (jj, &x) in row.iter().enumerate() {
-                    let e = if jj < lim { (x - mx).exp() } else { 0.0 };
-                    pt[(t * ATT_KB + jj) * 8 + ln] = e;
-                    sum += e;
+                if fast {
+                    sum = exp_sub_sum(&mut row[..lim], mx);
+                    for (jj, &e) in row.iter().enumerate() {
+                        pt[(t * ATT_KB + jj) * 8 + ln] = if jj < lim { e } else { 0.0 };
+                    }
+                } else {
+                    for (jj, &x) in row.iter().enumerate() {
+                        let e = if jj < lim { (x - mx).exp() } else { 0.0 };
+                        pt[(t * ATT_KB + jj) * 8 + ln] = e;
+                        sum += e;
+                    }
                 }
                 l[i] = l[i] * corr + sum;
                 m[i] = mx;
@@ -1286,19 +1373,38 @@ fn attention_blocked(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, head
             }
             // `tmp = P V` for this block, `[tiles * 8, dhp]`, then accumulated.
             let vb = &vh[b * dhp * ATT_KB..(b + 1) * dhp * ATT_KB];
-            for g in 0..dhp / 8 {
-                for t in 0..tiles {
-                    unsafe {
-                        gemm_8x8::<f32>(
-                            vb.as_ptr().add(g * 8 * ATT_KB),
-                            ATT_KB,
-                            pt.as_ptr().add(t * ATT_KB * 8),
-                            tmp.as_mut_ptr(),
-                            dhp,
-                            g * 8,
-                            t * 8,
-                            8,
-                        );
+            if wide16 {
+                // SAFETY: AVX-512F was detected; `dhp` value rows of 64, `tiles` panels.
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    crate::kernels::simd::gemm_tiles_avx512::<f32>(
+                        vb.as_ptr(),
+                        dhp,
+                        ATT_KB,
+                        pt.as_ptr(),
+                        0,
+                        tiles,
+                        tiles * 8,
+                        tmp.as_mut_ptr(),
+                        dhp,
+                        0,
+                    );
+                }
+            } else {
+                for g in 0..dhp / 8 {
+                    for t in 0..tiles {
+                        unsafe {
+                            gemm_8x8::<f32>(
+                                vb.as_ptr().add(g * 8 * ATT_KB),
+                                ATT_KB,
+                                pt.as_ptr().add(t * ATT_KB * 8),
+                                tmp.as_mut_ptr(),
+                                dhp,
+                                g * 8,
+                                t * 8,
+                                8,
+                            );
+                        }
                     }
                 }
             }
@@ -1317,6 +1423,33 @@ fn attention_blocked(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, head
     });
     out
 }
+
+/// `row[j] = exp(row[j] - mx)` in place and the sum of the results: the exponentials 16 a
+/// step where the CPU has AVX-512, the sum on 16 running sums.
+#[cfg(has_simd)]
+#[inline(always)]
+fn exp_sub_sum_body(row: &mut [f32], mx: f32) -> f32 {
+    let mut acc = [0f32; 16];
+    let (c16, tail) = row.as_chunks_mut::<16>();
+    for c in c16 {
+        for (x, a) in c.iter_mut().zip(&mut acc) {
+            *x = crate::kernels::fast_exp(*x - mx);
+            *a += *x;
+        }
+    }
+    let mut s = 0f32;
+    for h in acc.chunks(8) {
+        s += ((h[0] + h[4]) + (h[2] + h[6])) + ((h[1] + h[5]) + (h[3] + h[7]));
+    }
+    for x in tail {
+        *x = crate::kernels::fast_exp(*x - mx);
+        s += *x;
+    }
+    s
+}
+
+#[cfg(has_simd)]
+crate::kernels::wide_fn!(fn exp_sub_sum(row: &mut [f32], mx: f32) -> f32 = exp_sub_sum_body);
 
 #[cfg(has_simd)]
 #[derive(Clone, Copy)]
@@ -1478,15 +1611,21 @@ mod tests {
             let q: Vec<f32> = rng.normals(tq * d).iter().map(|x| x * 2.0).collect();
             let k: Vec<f32> = rng.normals(tk * d).iter().map(|x| x * 2.0).collect();
             let v = rng.normals(tk * d);
-            let a = attention_blocked(&q, &k, &v, tq, tk, heads, dh, causal, None);
+            let a = attention_blocked(&q, &k, &v, tq, tk, heads, dh, causal, None, false);
             let b = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, causal, None);
             let max = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
             assert!(max < 2e-5, "tq {tq} tk {tk} heads {heads} dh {dh} causal {causal}: max diff {max}");
             if !causal {
+                // The vectorized exponentials (`attention_fast`): the same within their error.
+                let f = attention_fast(&q, &k, &v, tq, tk, heads, dh);
+                let max = f.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                assert!(max < 2e-5, "fast, tq {tq} tk {tk} heads {heads} dh {dh}: max diff {max}");
+            }
+            if !causal {
                 // A rank-one bias: the same in both, and not a no-op.
                 let qb: Vec<f32> = (0..tq).map(|i| (i % 3) as f32).collect();
                 let kb: Vec<f32> = (0..tk).map(|j| (j % 5) as f32 - 1.5).collect();
-                let ab = attention_blocked(&q, &k, &v, tq, tk, heads, dh, false, Some((&qb, &kb)));
+                let ab = attention_blocked(&q, &k, &v, tq, tk, heads, dh, false, Some((&qb, &kb)), false);
                 let bb = attention_two_pass(&q, &k, &v, tq, tk, heads, dh, false, Some((&qb, &kb)));
                 let max = ab.iter().zip(&bb).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
                 assert!(max < 2e-5, "biased, tq {tq} tk {tk} heads {heads} dh {dh}: max diff {max}");
