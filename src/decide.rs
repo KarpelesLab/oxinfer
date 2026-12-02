@@ -629,6 +629,7 @@ pub struct AdapterInfo {
 
 /// Bundle facts to compare with the base model before attaching.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct BaseCheck {
     pub hidden_size: usize,
     pub layers: usize,
@@ -1122,6 +1123,7 @@ pub const IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>
 
 /// A validated request: the prompt and the options it reads.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Plan {
     pub kind: DecisionKind,
     /// The prompt, with [`IMAGE_PLACEHOLDER`] for each image.

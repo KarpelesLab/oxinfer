@@ -740,6 +740,7 @@ pub struct Features {
 
 /// What the audio side gives for a recording.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct Encoded {
     /// The soft tokens, `[tokens, text hidden]`.
     pub embeds: Vec<f32>,
@@ -1030,6 +1031,7 @@ pub fn cleanup_generation_loops(text: &str) -> String {
 
 /// How to run one request.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Request<'r> {
     /// The instruction in the user turn, before the audio.
     pub prompt: &'r str,
@@ -1061,6 +1063,7 @@ impl Default for Request<'_> {
 
 /// The answer to a request.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Reply {
     /// The decoded text, special tokens other than the end of the turn kept (speaker tags).
     pub text: String,

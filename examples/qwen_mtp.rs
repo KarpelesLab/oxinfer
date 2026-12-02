@@ -28,11 +28,12 @@ fn main() -> anyhow::Result<()> {
     let fmt = chat::QwenChat::for_model(&dir);
     let stop = chat::with_turn_end(fmt, &tok, load_eos_ids(&dir));
 
-    let opts = MtpOptions {
-        draft_tokens: 3,
-        adaptive: true,
-        stop: stop.clone(),
-        ..Default::default()
+    let opts = {
+        let mut v = MtpOptions::default();
+        v.draft_tokens = 3;
+        v.adaptive = true;
+        v.stop = stop.clone();
+        v
     };
     let mut dec = MtpDecoder::new(&model, &mtp, opts);
     let mut sampler = Sampler::new(temperature, 20, 0.95, 42);

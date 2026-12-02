@@ -2045,6 +2045,7 @@ impl Net {
 
 /// How a model is loaded.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DemucsOptions {
     /// Compute device (process-wide; set by the first model loaded).
     pub device: DevicePref,
@@ -2082,6 +2083,7 @@ impl DemucsOptions {
 /// How a track is separated (the arguments of the reference's `apply_model`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct SeparateOptions {
     /// Separations of the track delayed by different amounts (within half a second) to average;
     /// 0 (default) separates it once, as it is. The reference draws the delays at random; here
@@ -2133,6 +2135,7 @@ impl SeparateOptions {
 
 /// What was loaded.
 #[derive(Clone, Debug, Serialize, Default)]
+#[non_exhaustive]
 pub struct DemucsInfo {
     /// The model's name (`htdemucs`, ...) or the file's.
     pub name: String,
@@ -2199,6 +2202,7 @@ pub struct Demucs {
 
 /// A bag of models as the reference's YAML files describe one.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Bag {
     /// Signatures (or, in a local bag, file names without `.th`).
     pub models: Vec<String>,

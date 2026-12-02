@@ -91,6 +91,7 @@ pub const CHROMA_GUIDANCE: f32 = 3.0;
 
 /// How to load a pipeline.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct LoadOptions {
     /// Precision of the transformer's float weights (GGUF weights keep their own format).
     pub quant: Quant,
@@ -240,6 +241,7 @@ pub fn reference_positions(layout: RefLayout, grids: &[(usize, usize)]) -> Vec<(
 
 /// The images a run reads besides the prompt. With none it is text to image.
 #[derive(Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct Inputs<'a> {
     /// FLUX.1 Kontext: the reference images the instruction edits or combines.
     pub references: &'a [RgbImage],
@@ -257,6 +259,7 @@ pub struct Inputs<'a> {
 /// Generation / editing options (diffusers' `__call__` arguments; `None` = the pipeline default).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct Options {
     /// Denoising steps (default 28; 4 for models without guidance embedding, i.e. schnell; 40
     /// for Chroma).
@@ -345,6 +348,7 @@ pub(crate) const DEVICE_RESERVE: u64 = 4 << 30;
 
 /// Timings of one run, in seconds.
 #[derive(Default, Debug, Clone)]
+#[non_exhaustive]
 pub struct Timings {
     pub text: f64,
     pub encode: f64,

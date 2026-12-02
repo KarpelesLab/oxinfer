@@ -128,9 +128,10 @@ fn qwen_image_frame_matches_file() {
     let pic = Picture::new(frame.clone(), params.clone());
 
     let from_file = mm::prepare(&MmRequest::new(&dir, std::slice::from_ref(&image), &[]), &files, hidden).unwrap();
-    let frames = MmFrames {
-        images: std::slice::from_ref(&pic),
-        ..MmFrames::default()
+    let frames = {
+        let mut v = MmFrames::default();
+        v.images = std::slice::from_ref(&pic);
+        v
     };
     let from_frame = mm::prepare_frames(&MmRequest::new(&dir, &[], &[]), frames, &files, hidden).unwrap();
     same_features(&from_file, &from_frame);
@@ -174,9 +175,10 @@ fn qwen_video_frames_match_file() {
     req.videos = &videos;
     let from_file = mm::prepare(&req, &files, hidden).unwrap();
     let req = MmRequest::new(&model, &[], &[]);
-    let mmf = MmFrames {
-        videos: std::slice::from_ref(&clip),
-        ..MmFrames::default()
+    let mmf = {
+        let mut v = MmFrames::default();
+        v.videos = std::slice::from_ref(&clip);
+        v
     };
     let from_frames = mm::prepare_frames(&req, mmf, &files, hidden).unwrap();
     let stamps = |t: &str| t.split("seconds>").count() - 1;
@@ -225,7 +227,7 @@ fn whisper_frames_match_file() {
 #[test]
 #[ignore]
 fn sd_frame_round_trips_through_png() {
-    use oxinfer::sd::{Params, Pipeline, sched::Sampler};
+    use oxinfer::sd::{Pipeline, sched::Sampler};
     // A diffusers folder (the weights live in its component folders).
     let spec = var("OXINFER_E2E_SD", Some("stabilityai/sd-turbo"));
     let dir = match Path::new(&spec).is_dir() {
@@ -233,15 +235,17 @@ fn sd_frame_round_trips_through_png() {
         false => oxinfer::hf::cache_root().join(spec.replace('/', "--")),
     };
     let pipe = Pipeline::load(&dir).unwrap();
-    let p = Params {
-        prompt: "a red fox in the snow".into(),
-        negative: String::new(),
-        steps: 1,
-        guidance: 0.0,
-        seed: 42,
-        width: 256,
-        height: 192,
-        sampler: Sampler::Euler,
+    let p = {
+        let mut v = pipe.params("");
+        v.prompt = "a red fox in the snow".into();
+        v.negative = String::new();
+        v.steps = 1;
+        v.guidance = 0.0;
+        v.seed = 42;
+        v.width = 256;
+        v.height = 192;
+        v.sampler = Sampler::Euler;
+        v
     };
     let (img, _) = pipe.generate(&p, &mut |_, _| {}).unwrap();
     let (frame, params) = img.to_video_frame();

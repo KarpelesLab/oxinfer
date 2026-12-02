@@ -295,6 +295,7 @@ pub enum FeatureKind {
 
 /// One input / output / state of a model function.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct FeatureDesc {
     pub name: String,
     pub kind: FeatureKind,

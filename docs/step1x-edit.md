@@ -115,7 +115,9 @@ and overgrown log cabin." and weathered the cabin only lightly.
 
 ```rust
 use oxinfer::step1x::{Options, Params, Pipeline};
-let mut pipe = Pipeline::load("stepfun-ai/Step1X-Edit-v1p2", Options { mmap: true, ..Default::default() })?;
+let mut o = Options::default();
+o.mmap = true;
+let mut pipe = Pipeline::load("stepfun-ai/Step1X-Edit-v1p2", o)?;
 let img = oxinfer::media::Media::new().load_image("dog.png".as_ref())?;
 let (out, timings) = pipe.edit(&img, &Params::new("put a red hat on the dog"), &mut |i, n| eprintln!("{i}/{n}"))?;
 // out: width, height, rgb (the input's size); Params { size_level, width, height, think, true_cfg,

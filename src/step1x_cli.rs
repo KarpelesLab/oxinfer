@@ -23,26 +23,27 @@ pub fn run(args: &Args) -> Result<()> {
         }
         o
     });
-    let opts = Options {
-        quant: args.quant,
+    let opts = {
+        let mut v = Options::default();
+        v.quant = args.quant;
         // The text encoder at Q4 moves its hidden states visibly: keep it at Q8 then.
-        text_quant: if args.quant == oxinfer::model::Quant::Q4 {
+        v.text_quant = if args.quant == oxinfer::model::Quant::Q4 {
             oxinfer::model::Quant::Q8
         } else {
             args.quant
-        },
-        mmap: args.mmap,
-        transformer: args
+        };
+        v.mmap = args.mmap;
+        v.transformer = args
             .transformer
             .as_ref()
             .map(|p| oxinfer::engine::resolve_file(&p.to_string_lossy(), args.cache_dir.as_deref()))
-            .transpose()?,
-        stream,
-        device: args.device,
+            .transpose()?;
+        v.stream = stream;
+        v.device = args.device;
         // OXINFER_EXACT_ATTENTION=1: f32 attention on the GPU (28% slower per pass at 1024x1024;
         // 53 vs 47 dB against the f32 reference after 8 steps).
-        exact_attention: std::env::var("OXINFER_EXACT_ATTENTION").is_ok_and(|v| v == "1"),
-        ..Default::default()
+        v.exact_attention = std::env::var("OXINFER_EXACT_ATTENTION").is_ok_and(|v| v == "1");
+        v
     };
     let t0 = Instant::now();
     let mut pipe = Pipeline::load(&args.model.to_string_lossy(), opts)?;

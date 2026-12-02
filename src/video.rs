@@ -9,6 +9,7 @@
 /// Frame sampling. `None` fields take the model's processor defaults: Qwen samples `fps`
 /// frames per second (2) between 4 and 768 frames; Gemma 4 takes 32 frames spread uniformly.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct VideoOptions {
     /// Frames sampled per second of video.
     pub fps: Option<f64>,
@@ -77,6 +78,7 @@ pub struct RgbImage {
 
 /// Sampled frames of a clip.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct Clip {
     /// RGB8 frames, `width` x `height` each, in sampling order.
     pub frames: Vec<Vec<u8>>,

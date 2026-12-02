@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct TensorInfo {
     pub dtype: String,
     pub shape: Vec<usize>,
@@ -27,6 +28,7 @@ pub struct TensorInfo {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct MlxQuant {
     pub bits: usize,
     pub group: usize,

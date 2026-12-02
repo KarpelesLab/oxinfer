@@ -98,6 +98,7 @@ impl ArkttsSpeak {
 
 /// A voice of the voices folder.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Voice {
     pub name: String,
     /// The clip, or its codes as `.npy`.
@@ -137,6 +138,7 @@ pub struct ArkttsInfo {
 
 /// The codes of a reference clip (`[frames, 10]`) and its transcript.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Reference {
     pub text: String,
     pub codes: Vec<u32>,
@@ -155,6 +157,7 @@ impl Reference {
 
 /// The frames the model wrote.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Generated {
     /// `[frames, 10]`.
     pub codes: Vec<u32>,

@@ -124,11 +124,7 @@ fn main() -> Result<()> {
                 );
             }
         }
-        reference = Some(Reference {
-            text: rt.to_string(),
-            codes: want,
-            frames,
-        });
+        reference = Some(Reference::new(rt.to_string(), want, frames));
     }
 
     // 4. The prompt rows.

@@ -181,6 +181,7 @@ pub fn fetch_repo(spec: &str) -> &str {
 /// What [`fetch`] downloads beside the always-needed parts (text encoder, VAEs, spatial
 /// upsampler, duration head).
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct FetchOptions {
     pub variant: Variant,
     /// The bf16 text encoder (26 GB) instead of the int8 one (15 GB).
@@ -272,6 +273,7 @@ pub fn is_transformer_file(path: &Path) -> bool {
 
 /// Where the parts of a run come from.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Paths {
     pub transformer: PathBuf,
     pub text_encoder: Option<PathBuf>,
@@ -354,6 +356,7 @@ impl Paths {
 
 /// An image conditioning: the frame it shows and how strongly (1: kept as is).
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ImageCond {
     pub image: Image,
     pub frame: usize,
@@ -397,6 +400,7 @@ impl Noise {
 
 /// What [`Pipeline::generate`] needs.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Params {
     pub prompt: String,
     pub width: usize,

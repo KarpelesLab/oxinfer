@@ -182,6 +182,7 @@ pub struct EnginePool {
 
 /// An idle session's cache ([`EnginePool::idle_caches`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct IdleCache {
     /// The session ([`PoolGuard::index`]).
     pub index: usize,

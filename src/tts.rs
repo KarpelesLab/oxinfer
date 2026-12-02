@@ -538,6 +538,7 @@ pub fn codes_to_frames(codes: &[Vec<u32>]) -> Result<Vec<[u32; 7]>> {
 
 /// A piece of streamed audio.
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct AudioChunk<'a> {
     /// The new samples, following the previous chunk's.
     pub samples: &'a [f32],
@@ -560,6 +561,7 @@ impl AudioChunk<'_> {
 
 /// Timings and counts of one utterance.
 #[derive(Clone, Debug, Default, Serialize)]
+#[non_exhaustive]
 pub struct SpeakStats {
     pub prompt_tokens: usize,
     /// Generated tokens, the stop token included.
@@ -595,6 +597,7 @@ impl SpeakStats {
 
 /// The result of [`Speaker::speak_stream`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Speech {
     pub audio: Audio,
     /// The generated token ids (stop token included).

@@ -156,6 +156,7 @@ pub fn is_nemotron_image(path: &Path) -> bool {
 
 /// Loading options.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct LoadOptions {
     /// Precision of the language model's matrices for a float checkpoint (GGUF files keep their
     /// own); default bf16.
@@ -282,6 +283,7 @@ pub const SOURCE_GUIDANCE: f32 = 2.0;
 /// key optional.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct GenerateOptions {
     /// Image size in pixels: positive multiples of 16 (default 1024 x 1024; see
     /// [`RECOMMENDED_SIZES`]). 0 x 0: the first source image's size (as encoded), else
@@ -392,6 +394,7 @@ impl GenerateOptions {
 
 /// Where a generation is, for the progress callback.
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct Progress {
     /// The image being generated (from 0) and how many there are.
     pub image: usize,
@@ -403,6 +406,7 @@ pub struct Progress {
 
 /// Timings of a generation, in seconds (summed over the images).
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Stats {
     pub prompt_tokens: usize,
     /// The prompt through the language model.
@@ -416,6 +420,7 @@ pub struct Stats {
 
 /// One generated image with its tokens.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Generated {
     pub image: Image,
     /// Codebook indices, row by row.

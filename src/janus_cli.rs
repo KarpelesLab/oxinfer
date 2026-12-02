@@ -13,14 +13,16 @@ use std::time::Instant;
 
 pub fn run(args: &Args) -> Result<()> {
     let generate = args.generate_image.is_some() || (args.output.is_some() && args.images.is_empty() && !args.chat);
-    let opts = JanusOptions {
-        quant: args.quant,
-        mmap: args.mmap,
-        device: args.device,
-        cache_dir: args.cache_dir.clone(),
-        generation: generate,
-        understanding: !generate,
-        vae: None,
+    let opts = {
+        let mut v = JanusOptions::default();
+        v.quant = args.quant;
+        v.mmap = args.mmap;
+        v.device = args.device;
+        v.cache_dir = args.cache_dir.clone();
+        v.generation = generate;
+        v.understanding = !generate;
+        v.vae = None;
+        v
     };
     let jm = Janus::load(&args.model.to_string_lossy(), &opts)?;
     let c = jm.config();
@@ -63,17 +65,17 @@ fn numbered(out: &Path, i: usize, n: usize) -> PathBuf {
 
 fn image(args: &Args, jm: &Janus, prompt: &str) -> Result<()> {
     let flow = jm.variant == Variant::Flow;
-    let defaults = ImageOptions::default();
     let (width, height) = args.size.unwrap_or((0, 0));
-    let o = ImageOptions {
-        cfg_weight: args.guidance,
-        temperature: if args.temp_given { args.temperature } else { 1.0 },
-        seed: args.seed,
-        parallel_size: args.num_images.max(1),
-        steps: args.steps.unwrap_or(defaults.steps),
-        width,
-        height,
-        ..defaults
+    let o = {
+        let mut v = ImageOptions::default();
+        v.cfg_weight = args.guidance;
+        v.temperature = if args.temp_given { args.temperature } else { 1.0 };
+        v.seed = args.seed;
+        v.parallel_size = args.num_images.max(1);
+        v.steps = args.steps.unwrap_or(v.steps);
+        v.width = width;
+        v.height = height;
+        v
     };
     let native = jm.native_size();
     let size = if width == 0 {
@@ -151,13 +153,15 @@ fn answer(args: &Args, jm: &Janus, question: &str) -> Result<()> {
     } else {
         bail!("--image needs the `media` feature (image decoding)")
     };
-    let o = ChatOptions {
-        max_tokens: args.max_tokens,
-        temperature: args.temperature,
-        top_k: args.top_k,
-        top_p: args.top_p,
-        seed: args.seed,
-        system_prompt: args.system.clone(),
+    let o = {
+        let mut v = ChatOptions::default();
+        v.max_tokens = args.max_tokens;
+        v.temperature = args.temperature;
+        v.top_k = args.top_k;
+        v.top_p = args.top_p;
+        v.seed = args.seed;
+        v.system_prompt = args.system.clone();
+        v
     };
     let mut out = std::io::stdout();
     let mut conv = Conversation::new();

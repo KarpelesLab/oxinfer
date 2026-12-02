@@ -3044,6 +3044,7 @@ type ChooseSlot<'c> = dyn FnMut(usize, &[f32], Option<f32>) -> Option<u32> + 'c;
 
 /// The drafts of one pass.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Proposal {
     pub tokens: Vec<u32>,
     /// The distribution each draft was drawn from (the sampler's temperature / top-k / top-p
@@ -3057,6 +3058,7 @@ pub struct Proposal {
 
 /// DSpark decoding settings.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DsparkOptions {
     /// Draft tokens per round (at most the draft's block, [`DsparkConfig::max_draft`]; the
     /// default is the whole block).

@@ -101,9 +101,10 @@ fn main() -> Result<()> {
             None => None,
         };
         let head = m.load_mtp(side.as_ref().unwrap_or(&files))?;
-        let opts = MtpOptions {
-            draft_tokens: k,
-            ..Default::default()
+        let opts = {
+            let mut v = MtpOptions::default();
+            v.draft_tokens = k;
+            v
         };
         let mut dec = MtpDecoder::new(&m, &head, opts);
         let mut sampler = oxinfer::sampler::Sampler::new(0.0, 0, 1.0, 1);

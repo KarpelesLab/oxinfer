@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 /// How to load a [`QwenVl`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct QwenVlOptions {
     /// Precision of the language model's matmul weights (the vision tower stays bf16).
     pub quant: Quant,

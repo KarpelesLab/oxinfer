@@ -373,6 +373,7 @@ impl Mode {
 
 /// Sampling of the speech codes (the text tokens of a spoken reply are greedy).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct SpeechOptions {
     /// 0 picks the most likely code.
     pub temperature: f32,
@@ -411,6 +412,7 @@ impl SpeechOptions {
 
 /// A generated reply.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Reply {
     /// The text tokens, in order (markers and the end-of-turn token included).
     pub text: Vec<u32>,

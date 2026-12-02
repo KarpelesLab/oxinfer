@@ -58,6 +58,7 @@ pub enum IoMethod {
 
 /// Streaming settings (see the module docs).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct StreamOptions {
     /// Page-cache bytes the model may occupy. The resident set gets this minus `prefetch_bytes`,
     /// and streamed units are evicted after use. None: no budget (the OS cache decides; units are
@@ -135,6 +136,7 @@ impl StreamOptions {
 
 /// The memory a device offers a model, for the streaming defaults ([`auto_stream`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct DeviceMemory {
     /// Physical memory.
     pub total: Option<u64>,
@@ -262,6 +264,7 @@ pub fn auto_stream_on(d: &DeviceMemory, bytes: u64, runtime: u64) -> Option<Stre
 /// One unit of a model: a name, the memory its weights occupy (`(address, length)` spans inside
 /// mapped files), and how many times a decoding round uses it (residency priority).
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct UnitSpec {
     pub name: String,
     pub ranges: Vec<(usize, usize)>,
@@ -273,6 +276,7 @@ pub struct UnitSpec {
 
 /// Cumulative counters; subtract two snapshots for one step.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct StreamStats {
     /// Bytes the reader found uncached (fetched from storage).
     pub bytes_read: u64,
@@ -326,6 +330,7 @@ impl std::ops::Sub for StreamStats {
 
 /// What the streamer decided at start-up.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct StreamPlan {
     /// `(name, bytes, resident)` per unit, in execution order.
     pub units: Vec<(String, u64, bool)>,

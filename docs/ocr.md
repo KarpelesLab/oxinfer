@@ -133,7 +133,8 @@ of a page with tables (240 `<td>` in the reply) gave the command line's replies.
 use oxinfer::engine::{Attachments, Engine, EngineOptions, Flow};
 let mut e = Engine::load("baidu/Unlimited-OCR-2", &EngineOptions::default())?;
 e.config_mut().max_tokens = 16000;
-let pages = Attachments { images: vec!["p1.png".into(), "p2.png".into()], ..Default::default() };
+let mut pages = Attachments::default();
+pages.images = vec!["p1.png".into(), "p2.png".into()];
 let reply = e.send_with_media("", &pages, &mut |d| { print!("{}", d.text); Flow::Continue })?;
 ```
 

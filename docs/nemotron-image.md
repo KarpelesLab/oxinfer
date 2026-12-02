@@ -164,7 +164,8 @@ In the library:
 ```rust
 use oxinfer::nemotron_image::{GenerateOptions, LoadOptions, NemotronImage};
 let m = NemotronImage::load("wiz0floyd/Nemotron-Labs-Image-30B-A3B-GGUF:Q4_0", &LoadOptions::default())?;
-let o = GenerateOptions { width: 1184, height: 880, seed: 7, ..Default::default() };
+let mut o = GenerateOptions::default();
+(o.width, o.height, o.seed) = (1184, 880, 7);
 let (imgs, stats) = m.generate("a red fox in the snow", &[], &o, &mut |p| {
     eprint!("\r{}/{}", p.step, p.steps);
     oxinfer::generate::Flow::Continue

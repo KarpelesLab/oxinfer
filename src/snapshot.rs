@@ -607,6 +607,7 @@ pub fn write_atomic(path: &Path, write: impl FnOnce(&mut std::io::BufWriter<File
 
 /// One snapshot of a [`PromptCache`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CacheEntry {
     pub path: PathBuf,
     /// The model fingerprint hash it belongs to.

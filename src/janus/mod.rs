@@ -84,6 +84,7 @@ pub fn is_janus(dir: &Path) -> bool {
 
 /// Loading options.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct JanusOptions {
     /// Precision of the language model's linear weights and of `gen_head` (default bf16).
     pub quant: Quant,
@@ -150,6 +151,7 @@ impl JanusOptions {
 /// every key optional.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ImageOptions {
     /// Classifier-free guidance weight, `uncond + w * (cond - uncond)`. None (the default): the
     /// model's, 5 for Janus-Pro and 2 for JanusFlow.
@@ -193,6 +195,7 @@ impl Default for ImageOptions {
 /// Deserializes from JSON with every key optional.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ChatOptions {
     pub max_tokens: usize,
     /// 0 = greedy.
@@ -220,6 +223,7 @@ impl Default for ChatOptions {
 
 /// Where image generation is, for the progress callback.
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct Progress {
     /// Janus-Pro: image tokens sampled so far (of every image of the batch); JanusFlow: Euler
     /// steps done.
@@ -230,6 +234,7 @@ pub struct Progress {
 
 /// Timings of one text-to-image call, in seconds.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct ImageStats {
     pub prompt_tokens: usize,
     /// The prompt through the language model (both CFG sequences).

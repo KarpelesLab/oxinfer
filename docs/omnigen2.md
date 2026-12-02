@@ -116,7 +116,9 @@ red witch hat." (600 tokens/s prefill, 26 tokens/s decode, bf16 on Metal).
 
 ```rust
 use oxinfer::omnigen2::{Options, Params, Pipeline};
-let mut pipe = Pipeline::load("OmniGen2/OmniGen2", Options { quant: oxinfer::model::Quant::Q4, ..Default::default() })?;
+let mut o = Options::default();
+o.quant = oxinfer::model::Quant::Q4;
+let mut pipe = Pipeline::load("OmniGen2/OmniGen2", o)?;
 let img = oxinfer::media::Media::new().load_image("cat.png".as_ref())?;
 let (out, timings) = pipe.edit(&[img], &Params::new("add a red hat"), &mut |i, n| eprintln!("{i}/{n}"))?;
 // pipe.generate(&params, ..) for text to image; edit_pictures(&[oxideav Picture]) with `oxideav`

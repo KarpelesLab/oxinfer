@@ -59,6 +59,7 @@ pub fn is_omnigen2(dir: &Path) -> bool {
 
 /// How to load a [`Pipeline`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Options {
     /// Precision of the transformer's matmul weights (a GGUF transformer keeps its own).
     pub quant: Quant,
@@ -120,6 +121,7 @@ impl Options {
 
 /// One generation's settings (defaults: the official `inference.py`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Params {
     pub prompt: String,
     pub negative: String,
@@ -188,6 +190,7 @@ impl Params {
 /// A generation request as JSON (the C API's `request_json`; every key but `prompt` optional).
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Request {
     pub prompt: String,
     pub negative: Option<String>,
@@ -241,6 +244,7 @@ impl Request {
 
 /// Timings of one call, in seconds.
 #[derive(Default, Debug, Clone)]
+#[non_exhaustive]
 pub struct Timings {
     pub load_text: f64,
     pub text: f64,

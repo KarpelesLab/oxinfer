@@ -350,6 +350,7 @@ impl IsolateOptions {
 
 /// What a loaded isolator is.
 #[derive(Clone, Debug, serde::Serialize, Default)]
+#[non_exhaustive]
 pub struct IsolatorInfo {
     pub path: PathBuf,
     /// `voice-isolator-v1` or `voice-isolator-v1-realtime` (for the released files).

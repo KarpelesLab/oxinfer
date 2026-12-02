@@ -66,6 +66,7 @@ pub fn is_bagel(dir: &Path) -> bool {
 
 /// Loading options.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct LoadOptions {
     /// Precision of the language model's and SigLIP's linear weights (default bf16).
     pub quant: Quant,
@@ -150,6 +151,7 @@ impl Renorm {
 /// optional.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ImageOptions {
     /// Timesteps of the schedule (default 50: 49 model evaluations per guidance branch).
     pub steps: usize,
@@ -212,6 +214,7 @@ impl Default for ImageOptions {
 /// Text output options (image understanding). Greedy by default, as the reference.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct TextOptions {
     pub max_tokens: usize,
     /// 0 = greedy.
@@ -243,6 +246,7 @@ impl Default for TextOptions {
 
 /// Timings and details of one image generation, in seconds.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct ImageStats {
     /// Context prefill (text, VAE and SigLIP passes of the inputs).
     pub context: f64,

@@ -39,6 +39,7 @@ use std::collections::HashMap;
 
 /// Prompt-lookup settings.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct LookupOptions {
     /// Most draft tokens per round (at most [`crate::qwen_mtp::MAX_DRAFT`]).
     pub max_draft: usize,
@@ -120,6 +121,7 @@ fn expected(chances: &[f64], k: usize) -> f64 {
 
 /// Drafter statistics.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct LookupStats {
     /// Rounds that looked up a draft, and those that found a match.
     pub lookups: usize,
@@ -235,6 +237,7 @@ fn prior(class: usize) -> f64 {
 
 /// The cost-aware length policy: verification costs by number of drafts and acceptance by class.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Policy {
     /// Moving averages of a round's verification time with `k` drafts (0: a plain step), with the
     /// number of samples.

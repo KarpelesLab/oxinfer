@@ -151,12 +151,13 @@ pub fn run(args: &Args) -> Result<()> {
     if args.audios.is_empty() || args.audios.len() > 2 {
         bail!("--audio FILE is required: the speech that drives the character (twice for two speakers)");
     }
-    let mut p = AvatarParams {
-        prompt: args.prompt.clone().context("--prompt is required")?,
-        hd: a.hd,
-        size: args.size,
-        seed: args.seed,
-        ..Default::default()
+    let mut p = {
+        let mut v = AvatarParams::default();
+        v.prompt = args.prompt.clone().context("--prompt is required")?;
+        v.hd = a.hd;
+        v.size = args.size;
+        v.seed = args.seed;
+        v
     };
     if !args.negative.is_empty() {
         p.negative_prompt = args.negative.clone();
@@ -241,16 +242,18 @@ pub fn run(args: &Args) -> Result<()> {
         }
     }
     mix.iter_mut().for_each(|v| *v = v.clamp(-1.0, 1.0));
-    let video = Video {
-        width: clip.width,
-        height: clip.height,
-        frames: clip.frames,
-        fps: FPS,
-        rate: None,
-        audio: Some(Soundtrack {
+    let video = {
+        let mut v = Video::default();
+        v.width = clip.width;
+        v.height = clip.height;
+        v.frames = clip.frames;
+        v.fps = FPS;
+        v.rate = None;
+        v.audio = Some(Soundtrack {
             sample_rate: OUT_RATE as u32,
             channels: vec![mix.clone(), mix],
-        }),
+        });
+        v
     };
     let out = args.output.clone().unwrap_or_else(|| PathBuf::from("avatar.mp4"));
     let secs = clip.secs;

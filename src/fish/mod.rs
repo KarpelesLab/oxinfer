@@ -368,6 +368,7 @@ impl Default for DramaOptions {
 
 /// A voice to clone: a clip and what is said in it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Reference {
     /// An audio file, or the clip's codes as a `.npy` file (`[10, frames]`, as fish-speech writes
     /// them, or `[frames, 10]`).
@@ -456,6 +457,7 @@ pub struct DramaInfo {
 
 /// The frames the model wrote for one prompt.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Generated {
     /// `[frames, 1 + n_codebooks]`: the main token and the codes of every frame.
     pub rows: Vec<u32>,

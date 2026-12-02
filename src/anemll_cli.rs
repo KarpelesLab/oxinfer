@@ -118,15 +118,17 @@ pub fn run(args: &Args) -> Result<()> {
     if args.tools {
         bail!("--tools is not supported with Core ML models");
     }
-    let opts = Options {
-        units: units(args)?,
-        prefill: match args.coreml_prefill.as_deref() {
+    let opts = {
+        let mut v = Options::default();
+        v.units = units(args)?;
+        v.prefill = match args.coreml_prefill.as_deref() {
             None | Some("auto") => PrefillMode::Auto,
             Some("batch") => PrefillMode::Batched,
             Some("pad") => PrefillMode::Padded,
             Some("single") => PrefillMode::Single,
             Some(o) => bail!("unknown --coreml-prefill {o} (auto|batch|pad|single)"),
-        },
+        };
+        v
     };
     eprintln!(
         "[Core ML: {} ({}{}, context {}, batch {}), compute units {}]",

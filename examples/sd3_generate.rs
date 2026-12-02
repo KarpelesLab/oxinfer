@@ -11,17 +11,19 @@ fn main() -> anyhow::Result<()> {
         [m, p, o] | [m, p, o, _] => (m, p, o),
         _ => anyhow::bail!("usage: sd3_generate MODEL PROMPT OUT.png [bf16|q8|q4]"),
     };
-    let mut lo = LoadOptions {
-        vae_encoder: false,
-        ..Default::default()
+    let mut lo = {
+        let mut v = LoadOptions::default();
+        v.vae_encoder = false;
+        v
     };
     if let Some(q) = a.get(3) {
         lo.set("quant", q)?;
     }
     let pipe = Pipeline::load(model, &lo)?;
-    let opts = Options {
-        negative_prompt: Some("blurry, low quality".into()),
-        ..Default::default()
+    let opts = {
+        let mut v = Options::default();
+        v.negative_prompt = Some("blurry, low quality".into());
+        v
     };
     let (img, t) = pipe.generate(prompt, &opts, &mut |i, n| {
         eprint!("\r{i}/{n}");

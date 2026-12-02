@@ -94,6 +94,7 @@ impl Reference {
 
 /// The settings of [`normalize`] (the release's: [`RefOptions::default`]).
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct RefOptions {
     /// The short edge an image reference is encoded at.
     pub image_short_edge: usize,

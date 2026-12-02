@@ -23,6 +23,7 @@ impl GpuKind {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct GpuInfo {
     pub kind: GpuKind,
     pub index: usize,
@@ -41,6 +42,7 @@ impl GpuInfo {
 }
 
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct CpuInfo {
     pub arch: &'static str,
     pub os: &'static str,
@@ -50,6 +52,7 @@ pub struct CpuInfo {
 }
 
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Platform {
     pub cpu: CpuInfo,
     pub gpus: Vec<GpuInfo>,

@@ -86,6 +86,7 @@ impl CorrectorConfig {
 
 /// How a corrector is applied (the `ApplyH3Corrector` node's inputs).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct CorrectorSettings {
     /// Multiplier on the capped residual (1: as trained; 0: off).
     pub strength: f32,

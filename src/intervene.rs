@@ -114,6 +114,7 @@ pub enum ExpertRef {
 /// An edit of one MLP neuron (the input of `down_proj` at index `neuron`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct NeuronEdit {
     /// 0-based, as in the checkpoint's module names (`model.layers.{layer}.mlp`).
     pub layer: usize,
@@ -135,6 +136,7 @@ pub struct NeuronEdit {
 /// Adds `alpha * v` to the residual stream.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Steer {
     /// An inline vector (`hidden_size` values), applied at `layer`.
     pub vector: Option<Vec<f32>>,
@@ -169,6 +171,7 @@ impl Default for Steer {
 /// directional ablation), in `layers` (default all).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Ablate {
     pub vector: Option<Vec<f32>>,
     pub file: Option<String>,
@@ -215,6 +218,7 @@ impl Component {
 /// at `min_weight_distance` layers from it, and nothing farther away.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct WeightKernel {
     pub max_weight: f32,
     pub max_weight_position: f32,
@@ -245,6 +249,7 @@ impl WeightKernel {
 /// The field names and meanings are those of an upstream trial's `parameters`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Heretic {
     /// A vector file with one direction per layer (see [`load_vectors`]): `layers.N` is the
     /// direction measured at the output of layer N. Each is scaled to unit norm.
@@ -264,6 +269,7 @@ pub struct Heretic {
 /// One edit a [`Heretic`] entry comes to: the output of `component` in `layer` loses `weight`
 /// times its part along `direction` (unit norm).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ComponentEdit {
     pub layer: usize,
     pub component: Component,
@@ -374,6 +380,7 @@ pub enum FeatureOp {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct FeatureEdit {
     pub id: usize,
     pub op: FeatureOp,
@@ -384,6 +391,7 @@ pub struct FeatureEdit {
 /// included) is kept: only `(a' - a) * W_dec[f]` is added.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct SaeSteer {
     /// The SAE (see [`Sae::load`]): a directory, file, or `org/repo/path` on Hugging Face.
     pub sae: String,
@@ -396,6 +404,7 @@ pub struct SaeSteer {
 /// Records the `top_k` most active SAE features of every position ([`State::features`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct SaeInspect {
     pub sae: String,
     pub layer: Option<usize>,
@@ -405,6 +414,7 @@ pub struct SaeInspect {
 /// Everything to apply while the model runs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Spec {
     pub neurons: Vec<NeuronEdit>,
     pub steer: Vec<Steer>,
@@ -502,6 +512,7 @@ pub fn parse_positions(v: &str) -> Result<Positions> {
 /// Per-layer vectors read from a file: `layer -> vector` where the vector belongs at that
 /// layer's output ([`Point::Post`]).
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Vectors {
     pub by_layer: BTreeMap<usize, Vec<f32>>,
     /// A single vector without a layer (a 1-D tensor alone in the file).
@@ -707,6 +718,7 @@ pub struct OutProj<'a> {
 /// How to measure the residual for [`Unit::ResidMedian`]: per layer, the median over positions
 /// 1.. of the norm of that layer's output, on the unedited model.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Calibration {
     pub resid_median: Vec<f32>,
 }
@@ -830,6 +842,7 @@ pub(crate) struct InspectOp {
 
 /// The most active SAE features of one position ([`SaeInspect`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Default)]
+#[non_exhaustive]
 pub struct TokenFeatures {
     pub pos: usize,
     pub layer: usize,

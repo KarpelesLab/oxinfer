@@ -33,6 +33,7 @@ pub const DEFAULT_STEPS: usize = 30;
 
 /// One stream's guidance (`MultiModalGuiderParams`).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct GuiderParams {
     /// Classifier-free guidance (1: off).
     pub cfg: f32,
@@ -161,6 +162,7 @@ impl GuidanceMode {
 
 /// Guidance of both streams for the dev transformer's first stage (or its only one).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Guidance {
     pub video: GuiderParams,
     pub audio: GuiderParams,

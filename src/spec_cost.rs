@@ -85,6 +85,7 @@ const CPU: [f64; 16] = [
 
 /// The prior shape of verification costs by token count ([`VerifyBackend`]'s table).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct CostPrior {
     pub backend: VerifyBackend,
 }
@@ -162,6 +163,7 @@ impl CostPrior {
 /// A decayed acceptance count per draft position: `(accepted, verified)` of the drafts at each
 /// position that were verified after the ones before them were accepted.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct SlotRates {
     pub slots: Vec<(f64, f64)>,
 }
@@ -212,6 +214,7 @@ impl SlotRates {
 /// one round in 8 drafts one more than the best length, so that the next length's cost and
 /// acceptance stay measured.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ChainPolicy {
     pub prior: CostPrior,
     /// Moving average of verifying (and committing) `k` drafts, with the number of samples.

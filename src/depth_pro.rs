@@ -139,6 +139,7 @@ impl DepthOptions {
 
 /// One prediction.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct DepthMap {
     pub width: usize,
     pub height: usize,
@@ -743,6 +744,7 @@ pub struct DepthPro {
 
 /// What a loaded model is.
 #[derive(Clone, Debug, serde::Serialize, Default)]
+#[non_exhaustive]
 pub struct DepthInfo {
     pub path: PathBuf,
     pub backbone: String,
@@ -1879,6 +1881,7 @@ pub static TURBO: [u8; 768] = [
 
 /// A decoded image, upright, with the focal length its EXIF gives.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct LoadedImage {
     pub width: usize,
     pub height: usize,
@@ -1891,6 +1894,7 @@ pub struct LoadedImage {
 
 /// What a photo's EXIF says: orientation (1-8) and the 35 mm equivalent focal length.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Exif {
     pub orientation: Option<u16>,
     pub focal_35mm: Option<f32>,

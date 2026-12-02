@@ -95,6 +95,7 @@ pub fn mean_kl(base: &[Vec<f32>], now: &[Vec<f32>]) -> f64 {
 
 /// How the per-layer directions are made from the two sets' residuals.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DirectionOptions {
     /// Keep only the part of each direction orthogonal to the good prompts' mean residual
     /// ("projected abliteration", Lai 2025). Upstream's default.
@@ -181,6 +182,7 @@ pub fn directions(
 /// (`null`: per layer) and a kernel per component.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Parameters {
     pub direction_index: Option<f32>,
     pub weight_distributions: BTreeMap<String, WeightKernel>,
@@ -201,6 +203,7 @@ impl Parameters {
 
 /// The search space for a model of `n_layers`: upstream's parameters and ranges.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Space {
     pub n_layers: usize,
     pub components: Vec<Component>,
@@ -355,6 +358,7 @@ pub fn write_adapter(dir: &Path, base: &str, modules: &[PeftModule]) -> Result<(
 
 /// One evaluated trial, as the journal keeps it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 pub struct Trial {
     pub trial: usize,
     /// The sampled point, in the order of [`Space::dists`].
@@ -376,6 +380,7 @@ impl Trial {
 
 /// What a journal belongs to: a search continues one only when these are the same.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 pub struct JournalHeader {
     pub heretic_journal: u32,
     pub model: String,
@@ -452,6 +457,7 @@ pub fn choose(trials: &[Trial], kl_budget: f64) -> Option<&Trial> {
 
 /// The prompts of a run.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Prompts {
     /// The two sets the directions are made from.
     pub good: Vec<String>,
@@ -466,6 +472,7 @@ pub struct Prompts {
 
 /// The options of a run.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Options {
     pub trials: usize,
     pub startup_trials: usize,
@@ -515,6 +522,7 @@ impl Default for Options {
 
 /// Where a run keeps its files.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Paths {
     /// The working folder: `trials.jsonl`, `directions.safetensors`, and for a kept result
     /// `parameters.json`, `interventions.json`; `report.json` in every case.
@@ -545,6 +553,7 @@ impl Paths {
 
 /// The two scores of a model on a pair of prompt sets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Scores {
     pub matches: usize,
     pub prompts: usize,
@@ -553,6 +562,7 @@ pub struct Scores {
 
 /// What a run did.
 #[derive(Clone, Debug, Default, Serialize)]
+#[non_exhaustive]
 pub struct Report {
     pub model: String,
     pub layers: usize,
@@ -1026,6 +1036,7 @@ fn write_report(paths: &Paths, report: &Report) -> Result<()> {
 /// optional split and range as upstream writes them: `prompts.txt`, `prompts.txt[:100]`,
 /// `mlabonne/harmless_alpaca:train[:400]`, `org/name:test[100:200]`.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Source {
     pub what: String,
     pub split: Option<String>,

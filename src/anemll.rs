@@ -446,6 +446,7 @@ pub mod yaml {
 
 /// Model parameters from `meta.yaml`, with ANEMLL's defaults and file-name rules applied.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Meta {
     pub dir: PathBuf,
     pub name: String,
@@ -816,6 +817,7 @@ pub enum PrefillMode {
 
 /// Loading options.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Options {
     pub units: ComputeUnits,
     pub prefill: PrefillMode,
@@ -908,6 +910,7 @@ impl Plan {
 
 /// Loading / prediction timings and counts.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Stats {
     pub load_secs: f64,
     pub predictions: u64,

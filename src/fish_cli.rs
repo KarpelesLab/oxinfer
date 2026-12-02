@@ -87,10 +87,7 @@ pub fn run(args: &Args) -> Result<()> {
         );
     }
     for (a, t) in args.ref_audio.iter().zip(&args.ref_text) {
-        so.references.push(Reference {
-            audio: a.clone(),
-            text: t.clone(),
-        });
+        so.references.push(Reference::new(a.clone(), t.clone()));
     }
     if let Some(t) = args.temperature_set {
         so.temperature = t;

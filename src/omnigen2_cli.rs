@@ -25,23 +25,25 @@ pub fn understanding_args(mut args: Args) -> Args {
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    let opts = Options {
-        quant: args.quant,
+    let opts = {
+        let mut v = Options::default();
+        v.quant = args.quant;
         // Qwen2.5-VL at Q4 moves the conditioning by 43% (Q8: 5%): keep it at Q8 then.
-        text_quant: args.flux.text_quant.unwrap_or(if args.quant == oxinfer::model::Quant::Q4 {
+        v.text_quant = args.flux.text_quant.unwrap_or(if args.quant == oxinfer::model::Quant::Q4 {
             oxinfer::model::Quant::Q8
         } else {
             args.quant
-        }),
-        mmap: args.mmap,
-        transformer: args
+        });
+        v.mmap = args.mmap;
+        v.transformer = args
             .transformer
             .as_ref()
             .map(|p| oxinfer::engine::resolve_file(&p.to_string_lossy(), args.cache_dir.as_deref()))
-            .transpose()?,
-        text_encoder: args.flux.text_encoder.clone(),
-        keep_text_encoder: false,
-        device: args.device,
+            .transpose()?;
+        v.text_encoder = args.flux.text_encoder.clone();
+        v.keep_text_encoder = false;
+        v.device = args.device;
+        v
     };
     let t0 = Instant::now();
     let mut pipe = Pipeline::load(&args.model.to_string_lossy(), opts)?;

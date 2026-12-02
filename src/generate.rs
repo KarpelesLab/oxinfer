@@ -410,6 +410,7 @@ pub enum StopReason {
 
 /// The result of a decoding loop.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Decoded {
     /// Generated tokens, including the stop token if one ended generation.
     pub tokens: Vec<u32>,
@@ -691,6 +692,7 @@ impl Decoded {
 
 /// Statistics of Gemma 4 drafter speculative decoding.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct SpecStats {
     pub forwards: usize,
     pub drafted: usize,

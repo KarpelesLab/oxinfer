@@ -310,10 +310,7 @@ fn gpu_prefill_plan_and_decode_match_cpu() {
     let ad = tiny_adapter(&dir);
     for quant in [Quant::Bf16, Quant::Q8] {
         let mut model = Model::load(cfg.clone(), &files, quant).unwrap();
-        let spec = oxinfer::lora::LoraSpec {
-            path: ad.clone(),
-            scale: 1.0,
-        };
+        let spec = oxinfer::lora::LoraSpec::new(ad.clone(), 1.0);
         let att = oxinfer::lora::attach_specs(&mut model, &[spec], &dir, false).unwrap();
         let mut refs = Vec::new();
         for strength in [1.0f32, 0.4] {

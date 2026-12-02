@@ -56,7 +56,7 @@ In Rust:
 use oxinfer::fish::{Drama, DramaOptions, DramaSpeak, Reference};
 let d = Drama::load("fishaudio/drama-3", &DramaOptions::default())?;
 let mut o = DramaSpeak::default();
-o.references.push(Reference { audio: "me.wav".into(), text: "What I say in the clip.".into() });
+o.references.push(Reference::new("me.wav", "What I say in the clip."));
 let speech = d.speak("Hello there!", &o)?; // Speech { audio: Audio { samples, sample_rate: 44100 }, tokens, stats, .. }
 speech.audio.write_wav("hello.wav")?;
 // The stages on their own:

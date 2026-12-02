@@ -52,21 +52,23 @@ transformer such as city96/stable-diffusion-3.5-medium-gguf:Q4_0 with --base):\n
 pub fn run(args: &Args) -> Result<()> {
     let f = &args.flux;
     let init = args.init_images.first().or(args.images.first());
-    let opts = LoadOptions {
-        quant: args.quant,
-        text_quant: f.text_quant,
+    let opts = {
+        let mut v = LoadOptions::default();
+        v.quant = args.quant;
+        v.text_quant = f.text_quant;
         // main's own `--transformer` (Qwen-Image, Step1X-Edit, OmniGen2) takes the flag first.
-        transformer: args
+        v.transformer = args
             .transformer
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| f.transformer.clone()),
-        text_encoder: f.text_encoder.clone(),
-        base: f.base.clone(),
-        t5: !args.sd3.no_t5,
-        device: args.device,
-        cache_dir: args.cache_dir.clone(),
-        vae_encoder: init.is_some(),
+            .or_else(|| f.transformer.clone());
+        v.text_encoder = f.text_encoder.clone();
+        v.base = f.base.clone();
+        v.t5 = !args.sd3.no_t5;
+        v.device = args.device;
+        v.cache_dir = args.cache_dir.clone();
+        v.vae_encoder = init.is_some();
+        v
     };
     let t0 = Instant::now();
     let pipe = Pipeline::load(&args.model.to_string_lossy(), &opts)?;
@@ -103,12 +105,13 @@ pub fn run(args: &Args) -> Result<()> {
             s.trim().to_string()
         }
     };
-    let mut o = Options {
-        steps: args.steps,
-        guidance: args.guidance,
-        negative_prompt: (!args.negative.is_empty()).then(|| args.negative.clone()),
-        seed: args.seed,
-        ..Default::default()
+    let mut o = {
+        let mut v = Options::default();
+        v.steps = args.steps;
+        v.guidance = args.guidance;
+        v.negative_prompt = (!args.negative.is_empty()).then(|| args.negative.clone());
+        v.seed = args.seed;
+        v
     };
     if let Some(n) = args.sd3.max_sequence_length {
         o.max_sequence_length = n;

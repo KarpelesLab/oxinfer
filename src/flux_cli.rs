@@ -131,37 +131,36 @@ pub fn run(args: &Args) -> Result<()> {
     } else {
         &args.init_images
     };
-    let opts = LoadOptions {
-        quant: args.quant,
-        text_quant: f.text_quant,
-        device_passes: !f.no_device_passes && oxinfer::flux::LoadOptions::default().device_passes,
-        text_device_passes: !f.no_text_device_passes && oxinfer::flux::LoadOptions::default().text_device_passes,
-        inputs: args
+    let opts = {
+        let mut v = LoadOptions::default();
+        v.quant = args.quant;
+        v.text_quant = f.text_quant;
+        v.device_passes = !f.no_device_passes && oxinfer::flux::LoadOptions::default().device_passes;
+        v.text_device_passes = !f.no_text_device_passes && oxinfer::flux::LoadOptions::default().text_device_passes;
+        v.inputs = args
             .h3_inputs
             .as_deref()
             .map(|a| oxinfer::gpu::dit::InputPrecision::parse(a).with_context(|| format!("--inputs {a}: half or split")))
-            .transpose()?,
+            .transpose()?;
         // main's own `--transformer` (Qwen-Image, Step1X-Edit, OmniGen2) takes the flag first.
-        transformer: args
+        v.transformer = args
             .transformer
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| f.transformer.clone()),
-        text_encoder: f.text_encoder.clone(),
-        base: f.base.clone(),
-        device: args.device,
-        cache_dir: args.cache_dir.clone(),
-        vae_encoder: !init.is_empty() || f.control_image.is_some(),
-        loras: args
+            .or_else(|| f.transformer.clone());
+        v.text_encoder = f.text_encoder.clone();
+        v.base = f.base.clone();
+        v.device = args.device;
+        v.cache_dir = args.cache_dir.clone();
+        v.vae_encoder = !init.is_empty() || f.control_image.is_some();
+        v.loras = args
             .loras
             .iter()
-            .map(|l| oxinfer::flux::lora::LoraSpec {
-                path: l.path.clone(),
-                scale: l.scale,
-            })
-            .collect(),
-        vae: f.vae.clone(),
-        redux: f.redux.clone(),
+            .map(|l| oxinfer::flux::lora::LoraSpec::new(l.path.clone(), l.scale))
+            .collect();
+        v.vae = f.vae.clone();
+        v.redux = f.redux.clone();
+        v
     };
     if !f.image_prompts.is_empty() && f.redux.is_none() {
         anyhow::bail!("--image-prompt needs the Redux encoder: --redux DIR (a FLUX.1-Redux-dev folder or repo)");
@@ -205,15 +204,16 @@ pub fn run(args: &Args) -> Result<()> {
             s.trim().to_string()
         }
     };
-    let mut o = Options {
-        steps: args.steps,
-        guidance: args.guidance,
-        seed: args.seed,
-        auto_resize: !f.no_auto_resize,
-        ref_layout: f.ref_layout.unwrap_or_default(),
+    let mut o = {
+        let mut v = Options::default();
+        v.steps = args.steps;
+        v.guidance = args.guidance;
+        v.seed = args.seed;
+        v.auto_resize = !f.no_auto_resize;
+        v.ref_layout = f.ref_layout.unwrap_or_default();
         // Chroma's classifier-free guidance steers away from it.
-        negative_prompt: (!args.negative.is_empty()).then(|| args.negative.clone()),
-        ..Default::default()
+        v.negative_prompt = (!args.negative.is_empty()).then(|| args.negative.clone());
+        v
     };
     if let Some(s) = f.image_prompt_scale {
         o.image_prompt_scale = s;
@@ -265,12 +265,14 @@ pub fn run(args: &Args) -> Result<()> {
     } else {
         (o.width, o.height) = (args.size.map(|s| s.0), args.size.map(|s| s.1));
     }
-    let inputs = Inputs {
-        references: if img2img { &[] } else { &images },
-        init: if img2img { images.first() } else { None },
-        mask: mask.as_ref(),
-        control: control.as_ref(),
-        image_prompts: &image_prompts,
+    let inputs = {
+        let mut v = Inputs::default();
+        v.references = if img2img { &[] } else { &images };
+        v.init = if img2img { images.first() } else { None };
+        v.mask = mask.as_ref();
+        v.control = control.as_ref();
+        v.image_prompts = &image_prompts;
+        v
     };
     let steps = o.steps.unwrap_or(pipe.default_steps());
     let mode = match (&inputs, c.in_channels) {

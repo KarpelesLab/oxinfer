@@ -71,6 +71,7 @@ impl Value {
 /// One tensor of the file: llama.cpp name, dimensions in ggml order (`ne[0]` is the row length),
 /// ggml type id and absolute byte range.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Tensor {
     pub name: String,
     pub ne: Vec<usize>,
@@ -80,6 +81,7 @@ pub struct Tensor {
 }
 
 #[derive(Default)]
+#[non_exhaustive]
 pub struct Header {
     pub meta: BTreeMap<String, Value>,
     pub tensors: Vec<Tensor>,
@@ -1261,6 +1263,7 @@ fn t5_hf_name(n: &str) -> String {
 
 /// A tensor of a GGUF file under its Hugging Face name and shape.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct HfTensor {
     pub name: String,
     pub shape: Vec<usize>,

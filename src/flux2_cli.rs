@@ -65,20 +65,21 @@ pub fn run(args: &Args) -> Result<()> {
     if args.strength.is_some() || args.mask.is_some() {
         anyhow::bail!("--strength and --mask are not supported on FLUX.2 models (--init-image gives reference images to edit from)");
     }
-    let mut o = Options {
-        quant: args.quant,
-        text_quant: args.flux.text_quant.unwrap_or(oxinfer::model::Quant::Bf16),
-        transformer: args
+    let mut o = {
+        let mut v = Options::default();
+        v.quant = args.quant;
+        v.text_quant = args.flux.text_quant.unwrap_or(oxinfer::model::Quant::Bf16);
+        v.transformer = args
             .transformer
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .or(args.flux.transformer.clone()),
-        text_encoder: args.flux.text_encoder.clone(),
-        vae: args.flux.vae.clone(),
-        base: args.flux.base.clone(),
-        device: args.device,
-        cache_dir: args.cache_dir.clone(),
-        ..Default::default()
+            .or(args.flux.transformer.clone());
+        v.text_encoder = args.flux.text_encoder.clone();
+        v.vae = args.flux.vae.clone();
+        v.base = args.flux.base.clone();
+        v.device = args.device;
+        v.cache_dir = args.cache_dir.clone();
+        v
     };
     let mut gen_set = Vec::new();
     for (k, v) in &args.flux2.set {

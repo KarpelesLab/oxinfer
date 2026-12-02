@@ -63,6 +63,7 @@ pub fn is_moss_gguf(path: &Path) -> bool {
 
 /// How to load a [`Pipeline`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Options {
     /// Precision of the transformer's block weights (a GGUF transformer keeps its own).
     pub quant: Quant,
@@ -200,6 +201,7 @@ pub fn is_moss_preset(p: &crate::advisor::Preset) -> bool {
 
 /// One generation's settings (defaults: the release's pipeline, 1024 x 1024).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Params {
     pub prompt: String,
     pub negative: String,
@@ -352,6 +354,7 @@ impl Params {
 /// but `prompt` optional, defaults from the pipeline's preset, else [`Params::new`].
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Request {
     pub prompt: String,
     pub negative: Option<String>,
@@ -406,6 +409,7 @@ impl Request {
 
 /// Timings of one call, in seconds.
 #[derive(Default, Debug, Clone)]
+#[non_exhaustive]
 pub struct Timings {
     pub load_text: f64,
     pub text: f64,

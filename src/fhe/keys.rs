@@ -174,6 +174,7 @@ pub struct EvalKeys {
 /// What a circuit needs of the evaluation keys: the level of the relinearisation key, and for
 /// each rotation the highest level it is used at.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct KeyPlan {
     pub relin: Option<usize>,
     /// Rotation amount (slots to the left) to level.

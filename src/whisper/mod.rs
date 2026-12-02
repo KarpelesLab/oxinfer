@@ -247,6 +247,7 @@ impl TranscribeOptions {
 
 /// One word with its time span (word timestamps).
 #[derive(Clone, Debug, Serialize, Default)]
+#[non_exhaustive]
 pub struct Word {
     pub word: String,
     pub start: f64,
@@ -257,6 +258,7 @@ pub struct Word {
 
 /// A transcribed span of audio.
 #[derive(Clone, Debug, Serialize, Default)]
+#[non_exhaustive]
 pub struct Segment {
     pub id: usize,
     /// Seconds from the start of the audio.
@@ -279,6 +281,7 @@ pub struct Segment {
 /// Timings of one transcription, in seconds. In a batch, `encode_secs` and `decode_secs` are the
 /// time of the passes the input took part in (shared with the inputs decoded with it).
 #[derive(Clone, Debug, Default, Serialize)]
+#[non_exhaustive]
 pub struct TranscribeStats {
     pub audio_secs: f64,
     pub mel_secs: f64,
@@ -295,6 +298,7 @@ pub struct TranscribeStats {
 
 /// The result of a transcription.
 #[derive(Clone, Debug, Default, Serialize)]
+#[non_exhaustive]
 pub struct Transcript {
     pub text: String,
     /// Language code (`en`), given or detected (`en` for English-only models).
@@ -309,6 +313,7 @@ pub struct Transcript {
 
 /// What a loaded model is.
 #[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
 pub struct TranscriberInfo {
     pub path: PathBuf,
     pub d_model: usize,

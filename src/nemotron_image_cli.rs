@@ -50,13 +50,14 @@ fn numbered(out: &Path, i: usize, n: usize) -> PathBuf {
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    let mut lo = LoadOptions {
-        quant: args.quant,
-        mmap: args.mmap,
-        device: args.device,
-        cache_dir: args.cache_dir.clone(),
-        encoder: !args.images.is_empty(),
-        ..Default::default()
+    let mut lo = {
+        let mut v = LoadOptions::default();
+        v.quant = args.quant;
+        v.mmap = args.mmap;
+        v.device = args.device;
+        v.cache_dir = args.cache_dir.clone();
+        v.encoder = !args.images.is_empty();
+        v
     };
     let mut o = GenerateOptions::default();
     if let Some((w, h)) = args.size {

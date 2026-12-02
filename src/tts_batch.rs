@@ -18,6 +18,7 @@ use crate::sampler::{Sampler, apply_repetition_penalty};
 /// One utterance of [`Speaker::speak_batch`]: a text and its options (voice, sampling, seed,
 /// limits; the streaming fields are unused).
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Utterance<'a> {
     pub text: &'a str,
     pub opts: &'a SpeakOptions,
@@ -31,6 +32,7 @@ impl<'a> Utterance<'a> {
 
 /// Timings and counts of a whole batch ([`Speaker::speak_batch_detailed`]).
 #[derive(Clone, Debug, Default, Serialize)]
+#[non_exhaustive]
 pub struct BatchStats {
     pub utterances: usize,
     /// Generated tokens of all utterances, stop tokens included.

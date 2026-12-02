@@ -51,6 +51,7 @@ impl CancelHandle {
 
 /// How to load a pipeline.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct LoadOptions {
     /// Precision of the transformer's float weights (GGUF weights keep their own format).
     pub quant: Quant,
@@ -115,6 +116,7 @@ impl LoadOptions {
 /// Generation options (diffusers' `__call__` arguments; `None` = the pipeline default).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct Options {
     /// Denoising steps (default 28; 50 for image to image; 4 for turbo models).
     pub steps: Option<usize>,
@@ -150,6 +152,7 @@ impl Default for Options {
 
 /// Timings of one run, in seconds.
 #[derive(Default, Debug, Clone)]
+#[non_exhaustive]
 pub struct Timings {
     pub text: f64,
     pub encode: f64,

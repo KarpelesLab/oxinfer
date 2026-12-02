@@ -76,6 +76,7 @@ impl Dense {
 /// entry per distinct token) and multi-vector embeddings (one per token after the first) when
 /// the model has those heads.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Embedding {
     pub dense: Vec<f32>,
     pub sparse: Option<Vec<(u32, f32)>>,

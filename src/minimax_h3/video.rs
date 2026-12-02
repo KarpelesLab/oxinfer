@@ -393,6 +393,7 @@ pub struct CorrectorRun<'a> {
 /// prompt's velocity; a corrector then runs on `g`. Each guided step costs one forward more for
 /// each of the two terms in use.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct MotionGuidance {
     /// The pack's node default is 2, its workflows use 1; 0 (or no still caption): off.
     pub motion_scale: f32,
@@ -486,6 +487,7 @@ pub struct GuidanceRun<'a> {
 
 /// What a denoising loop does besides the plain Euler steps.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct StepHooks<'a> {
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
     pub corrector: Option<CorrectorRun<'a>>,
@@ -667,6 +669,7 @@ pub fn read_latents(path: &Path, g: Geometry) -> Result<(Vec<f32>, Vec<f32>)> {
 }
 
 /// What [`VideoPipeline::generate`] needs.
+#[non_exhaustive]
 pub struct VideoParams {
     pub prompt: String,
     /// `(width, height)`; none: 16:9 at a 768 short edge, or the first keyframe's aspect ratio.
@@ -761,6 +764,7 @@ impl VideoFormat {
 
 /// Generated frames (RGB8, row-major) and their soundtrack.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct Video {
     pub width: usize,
     pub height: usize,
@@ -844,6 +848,7 @@ pub struct Conditioning {
 
 /// Where the parts of a [`VideoPipeline`] come from.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct Sources {
     /// A release folder in diffusers' layout: its `transformer/`, `vae/`, `tokenizer/` and the two
     /// schedulers' shifts. None: every part is given below, the shifts are 12 and 3.

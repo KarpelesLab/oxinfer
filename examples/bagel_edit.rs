@@ -11,9 +11,10 @@ fn main() -> anyhow::Result<()> {
         [m, i, p, o] | [m, i, p, o, _] => (m, i, p, o),
         _ => anyhow::bail!("usage: bagel_edit MODEL IN.png INSTRUCTION OUT.png [bf16|q8|q4]"),
     };
-    let mut lo = LoadOptions {
-        mmap: true,
-        ..Default::default()
+    let mut lo = {
+        let mut v = LoadOptions::default();
+        v.mmap = true;
+        v
     };
     if let Some(q) = a.get(4) {
         lo.set("quant", q)?;

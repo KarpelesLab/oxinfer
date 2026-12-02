@@ -103,11 +103,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let spec = model.with_context(|| format!("lora-train: --model is required\n\n{USAGE}"))?;
     let paths = match (profile, episodes, out) {
         (Some(p), None, None) => Paths::profile(&p),
-        (None, Some(e), Some(out)) => Paths {
-            episodes: e.join("episodes.jsonl"),
-            outcomes: e.join("outcomes.jsonl"),
-            adapter: out,
-        },
+        (None, Some(e), Some(out)) => Paths::new(e.join("episodes.jsonl"), e.join("outcomes.jsonl"), out),
         _ => bail!("lora-train: give --profile DIR, or --episodes DIR with --out DIR\n\n{USAGE}"),
     };
     pool::init(threads.unwrap_or_else(pool::default_threads));

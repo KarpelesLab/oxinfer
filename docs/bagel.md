@@ -112,10 +112,14 @@ porch scene. `--quant q8` reproduces the bf16 edit at 51 dB (41.3 dB against the
 
 ```rust
 use oxinfer::bagel::{Bagel, ImageOptions, LoadOptions, TextOptions};
-let m = Bagel::load("ByteDance-Seed/BAGEL-7B-MoT", &LoadOptions { mmap: true, ..Default::default() })?;
+let mut lo = LoadOptions::default();
+lo.mmap = true;
+let m = Bagel::load("ByteDance-Seed/BAGEL-7B-MoT", &lo)?;
 let img = oxinfer::media::Media::new().load_image("dog.png".as_ref())?;
 let (out, stats) = m.edit(&img, "put a red hat on the dog", &ImageOptions::default(), &mut |i, n| { eprintln!("{i}/{n}"); true })?;
-let (fox, _) = m.generate("a red fox in the snow", &ImageOptions { width: Some(512), height: Some(512), ..Default::default() }, &mut |_, _| true)?;
+let mut o = ImageOptions::default();
+(o.width, o.height) = (Some(512), Some(512));
+let (fox, _) = m.generate("a red fox in the snow", &o, &mut |_, _| true)?;
 let answer = m.understand(Some(&img), "What breed is this dog?", &TextOptions::default(), &mut |_| oxinfer::generate::Flow::Continue)?;
 // generate_interleaved / understand_interleaved take any sequence of texts and images;
 // edit_picture / understand_picture take oxideav pictures (`oxideav` feature)

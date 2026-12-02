@@ -186,6 +186,7 @@ fn parse_side(v: &str) -> Result<usize> {
 /// configuration; [`OcrRunOptions::plain`] turns the page-level heuristics off.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct OcrRunOptions {
     /// The detector's input long side (default: the loader's, 1600).
     pub det_long_side: Option<usize>,
@@ -323,6 +324,7 @@ impl OcrRunOptions {
 
 /// A word of a line: its text and box (x0, y0, x1, y1) in image pixels.
 #[derive(Clone, Debug, Serialize, PartialEq, Default)]
+#[non_exhaustive]
 pub struct OcrWord {
     pub text: String,
     pub bbox: [f32; 4],
@@ -330,6 +332,7 @@ pub struct OcrWord {
 
 /// A recognized line.
 #[derive(Clone, Debug, Serialize, PartialEq, Default)]
+#[non_exhaustive]
 pub struct OcrLine {
     pub text: String,
     /// The mean confidence of the characters read.
@@ -350,6 +353,7 @@ pub struct OcrLine {
 
 /// One page's result.
 #[derive(Clone, Debug, Serialize, PartialEq, Default)]
+#[non_exhaustive]
 pub struct OcrPage {
     pub width: usize,
     pub height: usize,
@@ -373,6 +377,7 @@ pub struct OcrPage {
 
 /// What was loaded.
 #[derive(Clone, Debug, Serialize, Default)]
+#[non_exhaustive]
 pub struct OcriaInfo {
     pub name: String,
     pub path: PathBuf,

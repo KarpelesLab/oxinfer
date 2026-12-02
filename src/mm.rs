@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 /// Attachments for one prompt.
+#[non_exhaustive]
 pub struct MmRequest<'a> {
     /// The model directory (for `config.json` / processor configs).
     pub model: &'a Path,
@@ -56,6 +57,7 @@ impl<'a> MmRequest<'a> {
 /// files of the same kind in [`MmRequest`].
 #[cfg(feature = "oxideav")]
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct MmFrames<'a> {
     pub images: &'a [crate::av::Picture],
     /// Audio clips (Gemma 4 only).

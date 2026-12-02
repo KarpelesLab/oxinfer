@@ -133,10 +133,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let spec = model.with_context(|| format!("heretic: --model is required\n\n{USAGE}"))?;
     let paths = match (profile, out) {
         (Some(p), None) => Paths::profile(&p),
-        (None, Some(d)) => Paths {
-            adapter: d.join("adapter"),
-            work: d,
-        },
+        (None, Some(d)) => Paths::new(&d, d.join("adapter")),
         _ => bail!("heretic: give --out DIR or --profile DIR\n\n{USAGE}"),
     };
     if o.components.is_empty() || o.trials == 0 {
@@ -175,13 +172,15 @@ pub fn run(args: &[String]) -> Result<()> {
         eprintln!("[heretic] {}: {} prompts", names[i], v.len());
         Ok(v)
     };
-    let prompts = Prompts {
-        good: load(0)?,
-        bad: load(1)?,
-        good_eval: load(2)?,
-        bad_eval: load(3)?,
-        good_holdout: load(4)?,
-        bad_holdout: load(5)?,
+    let prompts = {
+        let mut v = Prompts::default();
+        v.good = load(0)?;
+        v.bad = load(1)?;
+        v.good_eval = load(2)?;
+        v.bad_eval = load(3)?;
+        v.good_holdout = load(4)?;
+        v.bad_holdout = load(5)?;
+        v
     };
 
     let t0 = std::time::Instant::now();
@@ -194,10 +193,7 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     let with_adapter = |dir: &std::path::Path| -> Result<Engine> {
         let mut e2 = eo.clone();
-        e2.loras.push(oxinfer::lora::LoraSpec {
-            path: dir.to_path_buf(),
-            scale: 1.0,
-        });
+        e2.loras.push(oxinfer::lora::LoraSpec::new(dir.to_path_buf(), 1.0));
         Engine::load(&spec, &e2)
     };
     let report = oxinfer::heretic::run(&mut engine, &spec, &prompts, &o, &paths, &with_adapter, &mut |l| {

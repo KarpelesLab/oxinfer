@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 /// A tool the model may call: a name, what it does, and a JSON schema (`type: object`) for its
 /// arguments.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
@@ -36,6 +37,7 @@ fn empty_object() -> Value {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolCall {
     pub name: String,
     pub arguments: Map<String, Value>,
@@ -51,6 +53,7 @@ impl ToolCall {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolResult {
     pub name: String,
     pub content: String,

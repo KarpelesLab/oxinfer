@@ -10,9 +10,10 @@ fn main() -> anyhow::Result<()> {
         [m, i, p, o, ..] => (m, i, p, o),
         _ => anyhow::bail!("usage: step1x_edit MODEL IN.png INSTRUCTION OUT.png [bf16|q8|q4] [STEPS]"),
     };
-    let mut o = Options {
-        mmap: true,
-        ..Default::default()
+    let mut o = {
+        let mut v = Options::default();
+        v.mmap = true;
+        v
     };
     if let Some(q) = a.get(4) {
         o.set("quant", q)?;

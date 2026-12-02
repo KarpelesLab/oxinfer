@@ -5,7 +5,7 @@
 //! inpainting model (`stable-diffusion-v1-5/stable-diffusion-inpainting`) or any model plus a mask,
 //! the mask's white part is repainted; otherwise the image is redrawn at strength 0.6.
 
-use oxinfer::sd::{EditInput, EditKind, Params, Pipeline, sched::Sampler};
+use oxinfer::sd::{EditInput, EditKind, Pipeline, sched::Sampler};
 
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -26,16 +26,18 @@ fn main() -> anyhow::Result<()> {
     if kind == EditKind::Img2Img {
         edit = edit.with_strength(0.6);
     }
-    let params = Params {
-        prompt: prompt.clone(),
-        negative: String::new(),
-        steps: if kind == EditKind::Instruct { 20 } else { 25 },
-        guidance: 7.5,
-        seed: 1,
+    let params = {
+        let mut v = pipe.params("");
+        v.prompt = prompt.clone();
+        v.negative = String::new();
+        v.steps = if kind == EditKind::Instruct { 20 } else { 25 };
+        v.guidance = 7.5;
+        v.seed = 1;
         // 0 x 0: the model's area at the input's aspect ratio (Pipeline::edit_size).
-        width: 0,
-        height: 0,
-        sampler: Sampler::EulerAncestral,
+        v.width = 0;
+        v.height = 0;
+        v.sampler = Sampler::EulerAncestral;
+        v
     };
     let (img, t) = pipe.generate_from(&params, &edit, &mut |i, n| eprint!("\r{kind:?} {i}/{n}"))?;
     eprintln!("\nencode {:.2}s, denoise {:.2}s, decode {:.2}s", t.encode, t.denoise, t.decode);

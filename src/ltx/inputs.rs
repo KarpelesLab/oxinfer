@@ -7,6 +7,7 @@ use std::path::Path;
 
 /// A waveform: one vector per channel in `[-1, 1]` at `rate` Hz.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct AudioInput {
     pub channels: Vec<Vec<f32>>,
     pub rate: u32,
@@ -55,6 +56,7 @@ impl AudioInput {
 
 /// A video's frames (RGB8, `width` x `height`) at `fps`, with its soundtrack when it has one.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct VideoInput {
     pub frames: Vec<Vec<u8>>,
     pub width: usize,
@@ -100,6 +102,7 @@ impl VideoInput {
 /// regenerated from the prompt, the rest kept; `video` / `audio`: whether each stream is
 /// regenerated in the window (else kept whole).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Retake {
     pub source: VideoInput,
     pub start: f32,

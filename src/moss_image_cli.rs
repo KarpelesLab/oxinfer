@@ -67,22 +67,23 @@ pub fn wants(args: &Args) -> bool {
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    let mut o = Options {
-        quant: args.quant,
-        text_quant: args.flux.text_quant.unwrap_or(oxinfer::model::Quant::Bf16),
-        transformer: args
+    let mut o = {
+        let mut v = Options::default();
+        v.quant = args.quant;
+        v.text_quant = args.flux.text_quant.unwrap_or(oxinfer::model::Quant::Bf16);
+        v.transformer = args
             .transformer
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .or(args.flux.transformer.clone()),
-        text_encoder: args.flux.text_encoder.clone(),
-        vae: args.flux.vae.clone(),
-        loras: Vec::new(),
-        lora_merge: args.moss.lora_merge,
-        in_memory: args.preload,
-        device: args.device,
-        cache_dir: args.cache_dir.clone(),
-        ..Default::default()
+            .or(args.flux.transformer.clone());
+        v.text_encoder = args.flux.text_encoder.clone();
+        v.vae = args.flux.vae.clone();
+        v.loras = Vec::new();
+        v.lora_merge = args.moss.lora_merge;
+        v.in_memory = args.preload;
+        v.device = args.device;
+        v.cache_dir = args.cache_dir.clone();
+        v
     };
     let mut model = args.model.to_string_lossy().into_owned();
     // A GGUF transformer given as the model: the rest from the preset's base or Kromoss.
@@ -97,10 +98,7 @@ pub fn run(args: &Args) -> Result<()> {
         }
     }
     for l in &args.loras {
-        o.loras.push(oxinfer::moss_image::lora::LoraSpec {
-            path: l.path.clone(),
-            scale: l.scale,
-        });
+        o.loras.push(oxinfer::moss_image::lora::LoraSpec::new(l.path.clone(), l.scale));
     }
     let mut gen_set = Vec::new();
     for (k, v) in &args.moss.set {

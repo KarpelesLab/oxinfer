@@ -83,7 +83,9 @@ In the library (`Pipeline::load` takes the same specs as `--model`; `LoadOptions
 use oxinfer::flux::{LoadOptions, Options, Pipeline};
 let pipe = Pipeline::load("QuantStack/FLUX.1-Kontext-dev-GGUF:Q4_0", &LoadOptions::default())?;
 let photo = oxinfer::media::Media::new().load_image("photo.png".as_ref())?; // any video::RgbImage
-let opts = Options { guidance: Some(2.5), width: Some(photo.width), height: Some(photo.height), ..Default::default() };
+let mut opts = Options::default();
+opts.guidance = Some(2.5);
+(opts.width, opts.height) = (Some(photo.width), Some(photo.height));
 let (img, timings) = pipe.edit(&photo, "Make it night", &opts, &mut |step, steps| { eprint!("\r{step}/{steps}"); true })?;
 std::fs::write("night.png", oxinfer::png::encode_rgb(img.width, img.height, &img.rgb))?;
 let (img, _) = pipe.generate("a red fox in the snow", &Options::default(), &mut |_, _| true)?; // text to image

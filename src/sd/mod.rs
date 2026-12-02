@@ -42,6 +42,7 @@ pub struct Pipeline {
     pub size_cond: Option<xl::SizeCond>,
 }
 
+#[non_exhaustive]
 pub struct Params {
     pub prompt: String,
     pub negative: String,
@@ -78,6 +79,7 @@ impl Image {
 
 /// Timings of one generation, in seconds.
 #[derive(Default, Debug, Clone)]
+#[non_exhaustive]
 pub struct Timings {
     pub text: f64,
     /// Encoding the input image (and masked image) to latents; 0 for text to image.
@@ -693,6 +695,7 @@ pub enum EditKind {
 
 /// The image (and mask) an edit starts from.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct EditInput {
     pub image: RgbImage,
     /// White (luma >= 128) = repaint, black = keep; any size (scaled like the image).

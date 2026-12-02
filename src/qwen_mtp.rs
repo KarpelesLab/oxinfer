@@ -520,6 +520,7 @@ pub const MAX_DRAFT: usize = 14;
 
 /// Speculative decoding settings.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct MtpOptions {
     /// Maximum draft tokens per round (the MTP layer is applied recursively); at most
     /// `MAX_EXACT_DRAFT` for output identical to plain decoding.
@@ -559,6 +560,7 @@ impl Default for MtpOptions {
 
 /// Measurements behind the cost-aware draft length.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct DraftCosts {
     /// The shape of verification costs by length where they are not measured.
     pub prior: crate::spec_cost::CostPrior,
@@ -681,6 +683,7 @@ impl DraftCosts {
 }
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct MtpStats {
     /// Verification forwards of the main model.
     pub rounds: usize,

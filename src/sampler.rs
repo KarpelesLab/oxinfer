@@ -113,6 +113,7 @@ impl TokenFilter for NoRepeatNgram {
 /// the distribution the model produced: the softmax of its logits, before the repetition
 /// penalty, temperature, top-k, top-p and any constraint.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct TokenLogprob {
     pub token: u32,
     pub logprob: f32,
@@ -156,6 +157,7 @@ pub type LogprobLog = Arc<Mutex<Vec<TokenLogprob>>>;
 
 /// What [`Sampler::take_guide`] reports.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct GuideReport {
     /// Every token committed while the guide was set.
     pub tokens: Vec<u32>,
@@ -690,6 +692,7 @@ pub fn device_sampling_enabled() -> bool {
 /// A device's sampling settings ([`Sampler::device_sampling`]): it chooses each token itself
 /// as [`DeviceSampling::pick`] does, from a uniform the host draws, and adds it to `seen`.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct DeviceSampling {
     /// 0: greedy (the argmax).
     pub temperature: f32,

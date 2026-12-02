@@ -76,6 +76,7 @@ pub fn is_flux2(dir: &Path) -> bool {
 
 /// How to load a [`Pipeline`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Options {
     /// Precision of the transformer's block weights (a GGUF transformer keeps its own).
     pub quant: Quant,
@@ -164,6 +165,7 @@ impl Options {
 
 /// One generation ([`Pipeline::params`] gives the model's defaults).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Params {
     pub prompt: String,
     /// The negative prompt of classifier-free guidance (base models; diffusers' pipeline always
@@ -218,6 +220,7 @@ impl Params {
 
 /// Timings of one call, in seconds.
 #[derive(Default, Debug, Clone)]
+#[non_exhaustive]
 pub struct Timings {
     pub load_text: f64,
     pub text: f64,

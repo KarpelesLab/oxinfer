@@ -34,6 +34,7 @@ pub fn end_of_model_turn() -> String {
 /// and attributes as text, a separator token. `think`: the name of the tag around the reasoning;
 /// `calls`: the name of the tag that opens a reply's tool calls.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct TagTokens {
     pub open: &'static str,
     pub close: &'static str,
@@ -45,6 +46,7 @@ pub struct TagTokens {
 /// Markup written as plain text, of several ordinary tokens (Ripple): what opens and closes the
 /// reasoning and what opens a tool call.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct TextMarks {
     pub think_open: &'static str,
     pub think_close: &'static str,
@@ -307,6 +309,7 @@ impl ChatFormat for Gemma3Chat {
 /// also adds a reasoning-effort instruction to the system turn in thinking mode (and a small model
 /// given that instruction anyway can deliberate about it endlessly). Qwen3: the model opens its
 /// own think block, and tools are declared and called in JSON.
+#[non_exhaustive]
 pub struct QwenChat {
     pub reasoning_effort: bool,
     pub qwen3: bool,
@@ -485,6 +488,7 @@ impl QwenChat {
 
 /// Qwen2 / Qwen2.5 ChatML: like Qwen3 without thinking, and the template's default system
 /// prompt when none is given.
+#[non_exhaustive]
 pub struct Qwen2Chat {
     pub default_system: Option<String>,
 }
@@ -1173,6 +1177,7 @@ impl ChatFormat for KimiChat {
 /// replies always open a thinking block (`<think>\n` ends the generation prompt); tool results
 /// are a `tool` turn of `<response>` blocks. Without a system prompt the template puts the
 /// model's identity there, which differs between releases (read from the model's template).
+#[non_exhaustive]
 pub struct MiniMaxChat {
     pub identity: String,
 }
@@ -1211,6 +1216,7 @@ impl MiniMaxChat {
 /// `crate::tools::minimax3`). M3's template has thinking modes: on (`<mm:think>` opens the reply)
 /// or off (`</mm:think>` does); M3.1's is always adaptive (the model decides; off prefills
 /// `</mm:think>`, as its instructions describe).
+#[non_exhaustive]
 pub struct MiniMax3Chat {
     /// The system turn's first paragraph ("Your model version is MiniMax-M3.1, ...").
     pub identity: String,
@@ -1318,6 +1324,7 @@ impl ChatFormat for MiniMax3Chat {
 /// thinks in plain-text `<think>` blocks; Text-01 declares each tool in its own system turn after
 /// the conversation (here after the first user turn) and answers tool calls with
 /// `function_response` system turns.
+#[non_exhaustive]
 pub struct MiniMax01Chat {
     pub m1: bool,
 }

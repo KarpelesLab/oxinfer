@@ -33,6 +33,7 @@ use std::time::Duration;
 
 /// Settings of a [`Group`].
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct BatchOptions {
     /// Most sequences in one batched decode step (default 8; 1 runs decode steps one by one, in
     /// turns, still interleaved with the other requests' prompts).
@@ -143,6 +144,7 @@ struct St {
 
 /// What a [`Group`] has run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GroupStats {
     /// Batched decode steps, and the rows they ran.
     pub batches: u64,

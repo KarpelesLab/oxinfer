@@ -185,12 +185,14 @@ pub fn run(args: &Args) -> Result<()> {
     // `--vae conv|diff` picks the release's decoder; a path names a file.
     let vae_kind = args.flux.vae.as_deref().and_then(VideoVae::parse);
     let mut paths = if ltx::is_repo(&spec) && !args.model.exists() {
-        let o = FetchOptions {
-            variant: variant.unwrap_or_default(),
-            text_bf16: a.text_bf16,
-            temporal_upsampler: a.temporal_upscale > 0,
-            distilled_lora: a.distilled_lora,
-            vae: vae_kind.unwrap_or_default(),
+        let o = {
+            let mut v = FetchOptions::default();
+            v.variant = variant.unwrap_or_default();
+            v.text_bf16 = a.text_bf16;
+            v.temporal_upsampler = a.temporal_upscale > 0;
+            v.distilled_lora = a.distilled_lora;
+            v.vae = vae_kind.unwrap_or_default();
+            v
         };
         let dir = ltx::fetch(&spec, &o, args.cache_dir.as_deref())?;
         Paths::resolve_vae(&dir, Some(o.variant), o.vae)?
@@ -282,12 +284,11 @@ pub fn run(args: &Args) -> Result<()> {
     }
     if let Some((start, end)) = a.retake {
         let f = args.videos.first().context("--retake needs the source --video FILE")?;
-        p.retake = Some(ltx::Retake {
-            source: ltx::VideoInput::load(f)?,
-            start,
-            end,
-            video: !a.keep_video,
-            audio: !a.keep_audio,
+        p.retake = Some({
+            let mut v = ltx::Retake::new(ltx::VideoInput::load(f)?, start, end);
+            v.video = !a.keep_video;
+            v.audio = !a.keep_audio;
+            v
         });
     }
     p.refine_audio = a.refine_audio;
@@ -298,27 +299,19 @@ pub fn run(args: &Args) -> Result<()> {
     }
     p.noise = Noise::parse(args.moss.noise.as_deref().unwrap_or(""))?;
     if let Some(f) = args.init_images.first() {
-        p.images.push(ImageCond {
-            image: load_image(f)?,
-            frame: 0,
-            strength: args.strength.unwrap_or(1.0),
-        });
+        p.images.push(ImageCond::new(load_image(f)?, 0, args.strength.unwrap_or(1.0)));
     }
     for s in &a.images {
         let (f, frame, strength) = ltx::api::parse_image(s)?;
-        p.images.push(ImageCond {
-            image: load_image(&f)?,
-            frame,
-            strength,
-        });
+        p.images.push(ImageCond::new(load_image(&f)?, frame, strength));
     }
     if let Some(f) = &args.last_image {
         // The clip's last frame: of --frames (or the default 121).
-        p.images.push(ImageCond {
-            image: load_image(f)?,
-            frame: ltx::snap_frames(p.frames.unwrap_or(ltx::DEFAULT_FRAMES)) - 1,
-            strength: 1.0,
-        });
+        p.images.push(ImageCond::new(
+            load_image(f)?,
+            ltx::snap_frames(p.frames.unwrap_or(ltx::DEFAULT_FRAMES)) - 1,
+            1.0,
+        ));
     }
     for s in p.stage1_sigmas.iter().chain([&p.stage2_sigmas]) {
         if s.len() < 2 || s.last() != Some(&0.0) {

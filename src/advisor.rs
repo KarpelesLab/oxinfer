@@ -252,6 +252,7 @@ impl Cap {
 
 /// One tested model.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Model {
     /// What `--model` takes.
     pub repo: &'static str,
@@ -995,6 +996,7 @@ pub const CATALOG: &[Model] = &[
 /// and the generation settings the authors recommend. `oxinfer --preset ID` (or `--model ID`),
 /// the server's model sources and the pipelines' `preset` option take the id.
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct Preset {
     pub id: &'static str,
     /// The catalog model it runs on (what `--model` takes).
@@ -1157,6 +1159,7 @@ pub const CPU_FIT: [f64; 7] = [1.2, 1.1, 0.8, 0.78, 0.78, 0.78, 0.78];
 
 /// The speed of GPU decoding as measured on one device of a backend.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct GpuRef {
     pub kind: GpuKind,
     /// The device measured (matched against the detected device's name).
@@ -1218,6 +1221,7 @@ const APP_RESERVE_GB: f64 = 1.073741824;
 
 /// The GPU the estimates are for.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Gpu {
     pub kind: GpuKind,
     pub name: String,
@@ -1227,6 +1231,7 @@ pub struct Gpu {
 
 /// What was detected (or is assumed, for a what-if).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Hardware {
     pub summary: String,
     pub cores: usize,
@@ -1421,6 +1426,7 @@ impl Basis {
 
 /// One way to run a model on the hardware.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Variant {
     /// `bf16`, `--quant q8`, `GGUF Q4_K_M`, ...
     pub label: String,
@@ -1444,6 +1450,7 @@ pub struct Variant {
 
 /// A catalog entry on the hardware.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Row {
     pub model: &'static Model,
     /// Already in the cache directory.
@@ -1595,6 +1602,7 @@ pub fn survey(hw: &Hardware) -> Vec<Row> {
 /// What a decoded token of a chat model costs, as far as it can be told without loading it: the
 /// catalog's figures when the model is one of [`CATALOG`], else a guess from its size.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Decode {
     /// GB read per decoded token.
     pub token_gb: f64,
@@ -1788,6 +1796,7 @@ impl Unit {
 /// Which accelerator the engine uses for a variant on this machine, with the defaults
 /// (`--device auto`, `--gpu-decode on`).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Accel {
     /// The prompt (chat models), the audio encoder (speech to text), or the whole pipeline (the
     /// other kinds, which have one stage).
@@ -1944,6 +1953,7 @@ fn accel_of(m: &Model, label: &str, format: Format, memory_gb: f64, streamed: bo
 
 /// One accelerator of the machine, as the GUI's machine panel and `--models` list them.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Accelerator {
     /// `cpu`, `metal`, `cuda`, `vulkan`, `neural-engine`, or `gpu` for the line saying there is
     /// none.

@@ -1056,6 +1056,7 @@ impl Attachments {
 
 /// Sampling settings. Temperature 0 is greedy.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct SamplingParams {
     pub temperature: f32,
     pub top_k: usize,
@@ -1144,6 +1145,7 @@ impl Default for ChatConfig {
 
 /// A piece of the streamed reply.
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct Delta<'a> {
     /// The token just generated (None for the final flush of held-back text).
     pub token: Option<u32>,
@@ -1158,6 +1160,7 @@ pub struct Delta<'a> {
 
 /// Timings and counters of the last turn.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Stats {
     /// Tokens fed for the turn (the formatted user message, tool results or raw prompt).
     pub prompt_tokens: usize,
@@ -1199,6 +1202,7 @@ impl Stats {
 
 /// A finished reply.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Reply {
     /// The visible reply: without thinking, special tokens and tool calls.
     pub text: String,
@@ -1311,6 +1315,7 @@ pub struct ModelInfo {
 
 /// What a chat model can do ([`Engine::capabilities`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct Capabilities {
     /// It takes images ([`Engine::accepts_images`]): its vision tower (or mmproj file) is there.
     pub vision: bool,

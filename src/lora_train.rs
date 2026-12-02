@@ -95,6 +95,7 @@ impl Family for QwenModel<'_> {
 
 /// One episode with its outcome.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Episode {
     pub id: String,
     pub prompt: Vec<u32>,
@@ -116,6 +117,7 @@ impl Episode {
 
 /// What [`load_episodes`] read.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct LoadStats {
     /// Lines of `episodes.jsonl`.
     pub episodes: usize,
@@ -703,6 +705,7 @@ struct Tape {
 
 /// Loss options.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Objective {
     /// The cap on the odds `p / (1 - p)` that scale the push-down of a negative episode's token.
     pub neg_clip: f32,
@@ -1386,6 +1389,7 @@ pub fn clip_grads(g: &mut Grads, max: f32) -> f32 {
 
 /// Training options.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct TrainOptions {
     pub rank: usize,
     pub alpha: f32,
@@ -1438,6 +1442,7 @@ impl Default for TrainOptions {
 
 /// What a training run did.
 #[derive(Clone, Debug, serde::Serialize, Default)]
+#[non_exhaustive]
 pub struct Report {
     pub train_episodes: usize,
     pub holdout_episodes: usize,
@@ -1515,6 +1520,7 @@ pub fn eval(tr: &dyn Passes, ad: Option<&Adapter>, eps: &[Episode], obj: Objecti
 
 /// Where a run reads its episodes and keeps its adapter.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Paths {
     pub episodes: PathBuf,
     pub outcomes: PathBuf,

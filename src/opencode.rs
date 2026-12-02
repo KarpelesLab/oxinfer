@@ -84,6 +84,7 @@ pub fn detect() -> Option<Config> {
 
 /// Where the provider's models are served: the server's `/v1` URL and its API key.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Provider {
     /// `http://127.0.0.1:8080/v1`.
     pub base_url: String,
@@ -107,6 +108,7 @@ pub fn profile_id(model: &str, profile: &str) -> String {
 
 /// One model's entry under `provider.oxinfer.models`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[non_exhaustive]
 pub struct Model {
     /// The id the server lists it under (`/v1/models`), the key of the entry.
     pub id: String,
@@ -192,6 +194,7 @@ pub enum EntryState {
 
 /// What [`Config::install_plugin`] or [`Config::remove_plugin`] did.
 #[derive(Clone, Debug, Serialize, Default)]
+#[non_exhaustive]
 pub struct PluginChange {
     /// The plugin's file.
     pub path: PathBuf,
@@ -201,6 +204,7 @@ pub struct PluginChange {
 
 /// What [`Config::add`] or [`Config::remove`] did.
 #[derive(Clone, Debug, Default, Serialize)]
+#[non_exhaustive]
 pub struct Change {
     /// The file.
     pub path: PathBuf,

@@ -26,6 +26,7 @@ pub const GATE: f64 = 3.0;
 
 /// Decoder switches (options of the reference decoder; these are the shipped defaults).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DecodeOptions {
     pub table_thresh: f32,
     pub head_band: bool,

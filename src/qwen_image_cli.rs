@@ -40,14 +40,7 @@ impl Flags {
 
 pub fn run(args: &Args) -> Result<()> {
     let fl = &args.qwen_image;
-    let loras: Vec<LoraSpec> = args
-        .loras
-        .iter()
-        .map(|l| LoraSpec {
-            path: l.path.clone(),
-            scale: l.scale,
-        })
-        .collect();
+    let loras: Vec<LoraSpec> = args.loras.iter().map(|l| LoraSpec::new(l.path.clone(), l.scale)).collect();
     let stream = args.stream.then(|| {
         let mut o = oxinfer::stream::StreamOptions::default().with_env();
         o.cache_budget = args.cache_budget_gb.map(|g| (g * 1e9) as u64);
@@ -61,27 +54,29 @@ pub fn run(args: &Args) -> Result<()> {
         }
         o
     });
-    let opts = Options {
-        quant: args.quant,
+    let opts = {
+        let mut v = Options::default();
+        v.quant = args.quant;
         // The text encoder at Q4 moves its hidden states by ~25%: keep it at Q8 then.
-        text_quant: if args.quant == oxinfer::model::Quant::Q4 {
+        v.text_quant = if args.quant == oxinfer::model::Quant::Q4 {
             oxinfer::model::Quant::Q8
         } else {
             args.quant
-        },
-        mmap: args.mmap,
-        loras: loras.clone(),
-        transformer: args
+        };
+        v.mmap = args.mmap;
+        v.loras = loras.clone();
+        v.transformer = args
             .transformer
             .as_ref()
             .map(|p| oxinfer::engine::resolve_file(&p.to_string_lossy(), args.cache_dir.as_deref()))
-            .transpose()?,
-        controlnet: fl.controlnet.clone(),
-        stream,
-        keep_text_encoder: false,
-        device: args.device,
-        device_passes: !args.flux.no_device_passes && Options::default().device_passes,
-        split_attention: Options::default().split_attention,
+            .transpose()?;
+        v.controlnet = fl.controlnet.clone();
+        v.stream = stream;
+        v.keep_text_encoder = false;
+        v.device = args.device;
+        v.device_passes = !args.flux.no_device_passes && Options::default().device_passes;
+        v.split_attention = Options::default().split_attention;
+        v
     };
     let t0 = Instant::now();
     let mut pipe = Pipeline::load(&args.model.to_string_lossy(), opts)?;
@@ -144,7 +139,7 @@ pub fn run(args: &Args) -> Result<()> {
     }
     for (i, image) in load_images(&fl.control_images)?.into_iter().enumerate() {
         let scale = *fl.control_scales.get(i).or(fl.control_scales.first()).unwrap_or(&1.0);
-        p.control.push(Control { image, scale });
+        p.control.push(Control::new(image, scale));
     }
     p.control_start = fl.control_start.unwrap_or(p.control_start);
     p.control_end = fl.control_end.unwrap_or(p.control_end);

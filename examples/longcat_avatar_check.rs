@@ -255,24 +255,25 @@ fn check_e2e(dir: &Path, case: &Value, avatar: &Path, base: &Path, from_ref: boo
         if case[format!("e2e_noise{tag}")].is_null() {
             continue;
         }
-        let pipe = AvatarPipeline::load(&Sources {
-            avatar: avatar.to_path_buf(),
-            base: base.to_path_buf(),
+        let pipe = AvatarPipeline::load(&Sources::new(
+            avatar.to_path_buf(),
+            base.to_path_buf(),
             int8,
-            text_quant: oxinfer::model::Quant::Bf16,
-        })?;
+            oxinfer::model::Quant::Bf16,
+        ))?;
         let ns = dims(&case[format!("e2e_noise{tag}")]);
         let frames = 1 + 4 * (ns[2] - 1);
-        let p = AvatarParams {
-            prompt: prompt.to_string(),
-            image: Some(oxinfer::sd::Image {
+        let p = {
+            let mut v = AvatarParams::default();
+            v.prompt = prompt.to_string();
+            v.image = Some(oxinfer::sd::Image {
                 width: img.width,
                 height: img.height,
                 rgb: img.rgb.clone(),
-            }),
-            speech: vec![speech.clone()],
-            frames,
-            ..Default::default()
+            });
+            v.speech = vec![speech.clone()];
+            v.frames = frames;
+            v
         };
         let (w, h) = pipe.canvas(&p)?;
         let shape = pipe.latent_shape(w, h, frames);
@@ -342,12 +343,13 @@ fn check_e2e(dir: &Path, case: &Value, avatar: &Path, base: &Path, from_ref: boo
         }
         if tag.is_empty() && !case["cfg_latent"].is_null() {
             let neg = pipeline::encode_text(&pipe.text_encoder()?, "blurry", 512)?;
-            let pg = AvatarParams {
-                steps: 3,
-                distill: false,
-                text_guidance: 4.0,
-                audio_guidance: 4.0,
-                ..p.clone()
+            let pg = {
+                let mut v = p.clone();
+                v.steps = 3;
+                v.distill = false;
+                v.text_guidance = 4.0;
+                v.audio_guidance = 4.0;
+                v
             };
             let lat3 = pipe.first_clip(
                 &pg,

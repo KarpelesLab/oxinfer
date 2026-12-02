@@ -1325,15 +1325,14 @@ fn mm_for(args: &Args, files: &safetensors::ModelFiles, hidden: usize) -> Result
 
 /// The attachments of the command line.
 fn mm_request(args: &Args) -> oxinfer::mm::MmRequest<'_> {
-    oxinfer::mm::MmRequest {
-        model: &args.model,
-        images: &args.images,
-        audios: &args.audios,
-        videos: &args.videos,
-        video: args.video.clone(),
-        max_soft_tokens: args.max_soft_tokens,
-        dump_mm: args.dump_mm.as_deref(),
-        mmproj: args.mmproj.clone(),
+    {
+        let mut v = oxinfer::mm::MmRequest::new(&args.model, &args.images, &args.audios);
+        v.videos = &args.videos;
+        v.video = args.video.clone();
+        v.max_soft_tokens = args.max_soft_tokens;
+        v.dump_mm = args.dump_mm.as_deref();
+        v.mmproj = args.mmproj.clone();
+        v
     }
 }
 
@@ -1755,10 +1754,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let threads = args.threads.unwrap_or_else(default_threads);
-    pool::init_with(pool::PoolOptions {
-        threads,
-        qos: args.qos,
-        efficiency_threads: args.efficiency_threads,
+    pool::init_with({
+        let mut v = pool::PoolOptions::threads(threads);
+        v.qos = args.qos;
+        v.efficiency_threads = args.efficiency_threads;
+        v
     });
     if args.prompt_cache.is_some() || args.save_session.is_some() || args.load_session.is_some() {
         return run_session(&args);
@@ -1834,13 +1834,15 @@ fn run_session(args: &Args) -> Result<()> {
     c.think = args.think;
     c.max_tokens = args.max_tokens;
     c.no_repeat_ngram = args.no_repeat_ngram;
-    e.set_sampling(SamplingParams {
-        temperature: args.temperature,
-        top_k: args.top_k,
-        top_p: args.top_p,
-        seed: args.seed,
-        repetition_penalty: args.repetition_penalty.unwrap_or(1.0),
-        min_p: args.min_p,
+    e.set_sampling({
+        let mut v = SamplingParams::default();
+        v.temperature = args.temperature;
+        v.top_k = args.top_k;
+        v.top_p = args.top_p;
+        v.seed = args.seed;
+        v.repetition_penalty = args.repetition_penalty.unwrap_or(1.0);
+        v.min_p = args.min_p;
+        v
     });
     let loaded = match &args.load_session {
         Some(p) => {
@@ -2311,10 +2313,7 @@ fn continue_with_tools<M: oxinfer::dspark::Target>(
             .map(|c| {
                 let content = oxinfer::tools::run_builtin(c);
                 eprintln!("[tool {}({}) -> {content}]", c.name, serde_json::Value::Object(c.arguments.clone()));
-                oxinfer::tools::ToolResult {
-                    name: c.name.clone(),
-                    content,
-                }
+                oxinfer::tools::ToolResult::new(c.name.clone(), content)
             })
             .collect();
         let text = fmt.tool_results(&results, args.think);
@@ -2345,7 +2344,7 @@ fn load_edit_image(path: &std::path::Path) -> Result<oxinfer::video::RgbImage> {
 
 /// Text-to-image and image editing with a diffusers Stable Diffusion folder.
 fn run_image(args: &Args) -> Result<()> {
-    use oxinfer::sd::{EditInput, EditKind, Params, Pipeline, sched::Sampler};
+    use oxinfer::sd::{EditInput, EditKind, Pipeline, sched::Sampler};
     let t0 = Instant::now();
     let pipe = Pipeline::load_with_loras(&args.model, &args.loras, &mut |line| eprintln!("{line}"))?;
     eprintln!(
@@ -2394,15 +2393,17 @@ fn run_image(args: &Args) -> Result<()> {
         Some(EditKind::Img2Img) => oxinfer::sd::DEFAULT_STRENGTH,
         _ => 1.0,
     });
-    let params = Params {
-        prompt,
-        negative: args.negative.clone(),
-        steps: args.steps.unwrap_or(oxinfer::sd::default_steps(pipe.turbo, kind, strength)),
-        guidance: args.guidance.unwrap_or(pipe.default_guidance()),
-        seed: args.seed,
-        width,
-        height,
-        sampler,
+    let params = {
+        let mut v = pipe.params("");
+        v.prompt = prompt;
+        v.negative = args.negative.clone();
+        v.steps = args.steps.unwrap_or(oxinfer::sd::default_steps(pipe.turbo, kind, strength));
+        v.guidance = args.guidance.unwrap_or(pipe.default_guidance());
+        v.seed = args.seed;
+        v.width = width;
+        v.height = height;
+        v.sampler = sampler;
+        v
     };
     let what = match kind {
         None => String::new(),
@@ -3722,13 +3723,15 @@ fn ngram_end(sampler: &mut Sampler, tokens: &[u32]) {
 /// The prompt-lookup drafter the options ask for.
 fn make_lookup(args: &Args, stop: &[u32]) -> Option<oxinfer::lookup::Lookup> {
     args.lookup.unwrap_or(oxinfer::lookup::BY_DEFAULT).then(|| {
-        oxinfer::lookup::Lookup::new(oxinfer::lookup::LookupOptions {
-            max_draft: args.lookup_tokens.unwrap_or(oxinfer::lookup::DEFAULT_MAX_DRAFT),
-            min_match: args.lookup_min_match.unwrap_or(2),
-            memory: args.lookup_memory,
-            cost_aware: !args.lookup_fixed,
-            fast_verify: args.fast_verify,
-            stop: stop.to_vec(),
+        oxinfer::lookup::Lookup::new({
+            let mut v = oxinfer::lookup::LookupOptions::default();
+            v.max_draft = args.lookup_tokens.unwrap_or(oxinfer::lookup::DEFAULT_MAX_DRAFT);
+            v.min_match = args.lookup_min_match.unwrap_or(2);
+            v.memory = args.lookup_memory;
+            v.cost_aware = !args.lookup_fixed;
+            v.fast_verify = args.fast_verify;
+            v.stop = stop.to_vec();
+            v
         })
     })
 }
@@ -3913,14 +3916,16 @@ fn run_qwen_mtp(
         let enc = tok.encode(text, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
         Ok(enc.get_ids().to_vec())
     };
-    let opts = MtpOptions {
-        draft_tokens: default_draft_tokens(args),
-        adaptive: !args.mtp_fixed,
-        stop: eos.to_vec(),
-        cost_aware: !args.mtp_fixed && args.mtp_cost.unwrap_or(true),
+    let opts = {
+        let mut v = MtpOptions::default();
+        v.draft_tokens = default_draft_tokens(args);
+        v.adaptive = !args.mtp_fixed;
+        v.stop = eos.to_vec();
+        v.cost_aware = !args.mtp_fixed && args.mtp_cost.unwrap_or(true);
         // Long drafts stay exact (the decode kernels are also faster than the GEMM at 8-15 tokens).
-        exact: true,
-        fast_verify: args.fast_verify,
+        v.exact = true;
+        v.fast_verify = args.fast_verify;
+        v
     };
     eprintln!(
         "[MTP speculative decoding: {} draft tokens{}, {}{}]",
@@ -4121,29 +4126,29 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
     // verified length) unless fixed or streaming (where the cutoff p_min decides, see the
     // README). Mistral Large 4 / DeepSeek V4: 3 drafts.
     let gqa = matches!(draft.cfg.backbone, oxinfer::dspark::Backbone::Gqa(_));
-    let opts = DsparkOptions {
-        draft_tokens: args.draft_tokens.unwrap_or(if gqa { usize::MAX } else { 3 }),
-        stop: eos.to_vec(),
-        cost_aware: if gqa {
+    let opts = {
+        let mut v = DsparkOptions::default();
+        v.draft_tokens = args.draft_tokens.unwrap_or(if gqa { usize::MAX } else { 3 });
+        v.stop = eos.to_vec();
+        v.cost_aware = if gqa {
             !args.mtp_fixed && args.mtp_cost.unwrap_or(!args.stream)
         } else {
             args.mtp_cost.unwrap_or(false)
-        },
-        p_min: args
+        };
+        v.p_min = args
             .draft_p_min
-            .unwrap_or(if args.stream { oxinfer::dspark::STREAM_P_MIN } else { 0.0 }),
-        device: args.draft_device,
-        conf_min: args.draft_conf_min.unwrap_or(0.0),
-        fast_verify: args.fast_verify,
-        fast_draft: args.fast_draft,
+            .unwrap_or(if args.stream { oxinfer::dspark::STREAM_P_MIN } else { 0.0 });
+        v.device = args.draft_device;
+        v.conf_min = args.draft_conf_min.unwrap_or(0.0);
+        v.fast_verify = args.fast_verify;
+        v.fast_draft = args.fast_draft;
+        v
     };
     let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
         .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
         .with_min_p(args.min_p);
-    let opts = DsparkOptions {
-        draft_tokens: opts.draft_tokens.min(draft.verify_cap().unwrap_or(usize::MAX)),
-        ..opts
-    };
+    let mut opts = opts;
+    opts.draft_tokens = opts.draft_tokens.min(draft.verify_cap().unwrap_or(usize::MAX));
     let mut dec = DsparkDecoder::new(model, draft, opts);
     dec.lookup = make_lookup(args, eos);
     if let (Some(lk), Some(cap)) = (dec.lookup.as_mut(), draft.verify_cap()) {

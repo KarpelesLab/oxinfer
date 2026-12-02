@@ -60,8 +60,9 @@ println!("RTF {:.2}", speech.stats.rtf());
 
 ```rust
 use oxinfer::tts::Utterance;
-let (leo, mia) = (SpeakOptions { voice: Some("leo".into()), ..Default::default() },
-                  SpeakOptions { voice: Some("mia".into()), seed: 7, ..Default::default() });
+let (mut leo, mut mia) = (SpeakOptions::default(), SpeakOptions::default());
+leo.voice = Some("leo".into());
+(mia.voice, mia.seed) = (Some("mia".into()), 7);
 let speeches = speaker.speak_batch(&[Utterance::new("Hello there!", &leo), Utterance::new("And a longer one.", &mia)])?;
 // speeches[i]: the Speech (audio, tokens, frames, finish, stats) of utterance i
 let (audio, parts, stats) = speaker.speak_long(&long_text, &opts, 0)?; // the sentences as a batch, joined

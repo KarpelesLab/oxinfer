@@ -17,12 +17,13 @@ fn main() -> anyhow::Result<()> {
     }
     let pipe = Pipeline::load(model, &lo)?;
     let image = oxinfer::media::Media::new().load_image(input.as_ref())?;
-    let opts = Options {
-        guidance: Some(2.5),
+    let opts = {
+        let mut v = Options::default();
+        v.guidance = Some(2.5);
         // Keep the input's aspect ratio (diffusers' default output is 1024x1024).
-        width: Some(image.width),
-        height: Some(image.height),
-        ..Default::default()
+        v.width = Some(image.width);
+        v.height = Some(image.height);
+        v
     };
     let (img, t) = pipe.edit(&image, prompt, &opts, &mut |i, n| {
         eprint!("\r{i}/{n}");

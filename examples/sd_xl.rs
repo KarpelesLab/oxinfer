@@ -6,7 +6,7 @@
 //! `model_index.json`, and the defaults (sampler, guidance, steps) from the model.
 
 use oxinfer::sd::xl::SizeCond;
-use oxinfer::sd::{Params, Pipeline, default_steps};
+use oxinfer::sd::{Pipeline, default_steps};
 
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -30,15 +30,17 @@ fn main() -> anyhow::Result<()> {
         original: (2 * height, 2 * width),
         ..SizeCond::for_image(width, height)
     });
-    let params = Params {
-        prompt: prompt.clone(),
-        negative: String::new(),
-        steps: default_steps(pipe.turbo, None, 1.0),
-        guidance: pipe.default_guidance(),
-        seed: 1,
-        width,
-        height,
-        sampler: pipe.default_sampler(),
+    let params = {
+        let mut v = pipe.params("");
+        v.prompt = prompt.clone();
+        v.negative = String::new();
+        v.steps = default_steps(pipe.turbo, None, 1.0);
+        v.guidance = pipe.default_guidance();
+        v.seed = 1;
+        v.width = width;
+        v.height = height;
+        v.sampler = pipe.default_sampler();
+        v
     };
     let (img, t) = pipe.generate(&params, &mut |i, n| eprint!("\r{i}/{n}"))?;
     eprintln!("\ntext {:.2}s, denoise {:.2}s, decode {:.2}s", t.text, t.denoise, t.decode);

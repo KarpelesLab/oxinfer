@@ -77,6 +77,7 @@ pub enum Qos {
 
 /// Thread pool settings (see [`init_with`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PoolOptions {
     /// Threads in total, the calling thread included.
     pub threads: usize,

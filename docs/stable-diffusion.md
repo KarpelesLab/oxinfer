@@ -568,15 +568,15 @@ and `cancel_flag` stops a running generation from another thread. Images are
 result converts back with `Image::to_video_frame`. `examples/sd_edit.rs`:
 
 ```rust
-use oxinfer::sd::{EditInput, Params, Pipeline, sched::Sampler};
+use oxinfer::sd::{EditInput, Pipeline, sched::Sampler};
 oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto);
 let pipe = Pipeline::load(&oxinfer::hf::resolve("timbrooks/instruct-pix2pix", None)?)?;
 let image = oxinfer::media::Media::new().load_image("cabin.png".as_ref())?;      // a video::RgbImage
 let edit = EditInput::new(image).with_image_guidance(1.5);    // or .with_mask(m), .with_strength(s)
-let params = Params {
-    prompt: "make it snowy".into(), negative: String::new(), steps: 20, guidance: 7.5, seed: 1,
-    width: 0, height: 0, sampler: Sampler::EulerAncestral,           // 0 x 0: Pipeline::edit_size
-};
+let mut params = pipe.params("make it snowy");                // the model's defaults
+(params.steps, params.guidance, params.seed) = (20, 7.5, 1);
+(params.width, params.height) = (0, 0);                       // 0 x 0: Pipeline::edit_size
+params.sampler = Sampler::EulerAncestral;
 let (img, timings) = pipe.generate_from(&params, &edit, &mut |i, n| eprint!("\r{i}/{n}"))?;
 ```
 

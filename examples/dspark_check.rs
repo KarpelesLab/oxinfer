@@ -73,18 +73,15 @@ fn check<M: Target<Sess: Clone>>(m: &M, d: &Dspark, tok: &Tokenizer, ids: &[u32]
     // Default: the whole block for Qwen / Gemma 4 drafts, 3 for the others.
     let gqa = matches!(d.cfg.backbone, Backbone::Gqa(_));
     let k = o.k.unwrap_or(if gqa { usize::MAX } else { 3 }).min(d.cfg.max_draft());
-    let mut dec = DsparkDecoder::new(
-        m,
-        d,
-        DsparkOptions {
-            draft_tokens: k,
-            device: o.device,
-            // The check compares against one-token forwards bit for bit.
-            fast_verify: false,
-            fast_draft: false,
-            ..Default::default()
-        },
-    );
+    let mut dec = DsparkDecoder::new(m, d, {
+        let mut v = DsparkOptions::default();
+        v.draft_tokens = k;
+        v.device = o.device;
+        // The check compares against one-token forwards bit for bit.
+        v.fast_verify = false;
+        v.fast_draft = false;
+        v
+    });
     let t0 = std::time::Instant::now();
     let logits = dec.prefill(ids, 256);
     let anchor = argmax(&logits);
@@ -174,20 +171,18 @@ fn check<M: Target<Sess: Clone>>(m: &M, d: &Dspark, tok: &Tokenizer, ids: &[u32]
         let t1 = std::time::Instant::now();
         let plain = generate::decode(m, &mut plain_s, lg, &mut sp, &o.stop, o.gen_n, &mut |_| Flow::Continue);
         let plain_secs = t1.elapsed().as_secs_f64();
-        let mut dec = DsparkDecoder::new(
-            m,
-            d,
-            DsparkOptions {
-                draft_tokens: k,
-                stop: o.stop.clone(),
-                device: o.device,
-                p_min: env_f32("DSPARK_P_MIN"),
-                conf_min: env_f32("DSPARK_CONF_MIN"),
-                cost_aware: gqa && std::env::var_os("DSPARK_FIXED").is_none(),
-                fast_verify: o.fast,
-                fast_draft: true,
-            },
-        );
+        let mut dec = DsparkDecoder::new(m, d, {
+            let mut v = DsparkOptions::default();
+            v.draft_tokens = k;
+            v.stop = o.stop.clone();
+            v.device = o.device;
+            v.p_min = env_f32("DSPARK_P_MIN");
+            v.conf_min = env_f32("DSPARK_CONF_MIN");
+            v.cost_aware = gqa && std::env::var_os("DSPARK_FIXED").is_none();
+            v.fast_verify = o.fast;
+            v.fast_draft = true;
+            v
+        });
         let lg = dec.prefill(ids, 256);
         let t2 = std::time::Instant::now();
         let spec = generate::decode_rounds(&mut dec, &lg, &mut sp, &o.stop, o.gen_n, &mut |_| Flow::Continue);

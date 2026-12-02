@@ -208,6 +208,7 @@ impl ZonosSpeak {
 
 /// A voice: a speaker embedding and / or the codec codes of its reference clip.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Voice {
     /// `Imogen`.
     pub name: String,
@@ -257,6 +258,7 @@ pub struct Prompt {
 
 /// The rows the model wrote.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Generated {
     /// `[rows, n_codebooks]`, in the delay pattern, the finishing rows included.
     pub rows: Vec<u32>,

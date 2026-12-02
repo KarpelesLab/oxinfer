@@ -48,6 +48,7 @@ use std::path::Path;
 
 /// A token added on top of the model vocabulary (special tokens, chat markers, ...).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AddedToken {
     pub content: String,
     /// Only matched as a whole word.
@@ -141,6 +142,7 @@ pub enum TruncationStrategy {
 /// Truncation of encodings to at most `max_length` ids (special tokens included). The cut-off
 /// parts become overflowing encodings, consecutive ones sharing `stride` ids.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TruncationParams {
     pub max_length: usize,
     pub direction: Direction,
@@ -162,6 +164,7 @@ impl Default for TruncationParams {
 /// Padding of encodings: to a fixed length (`length`), or to the longest of a batch (`None`),
 /// rounded up to `pad_to_multiple_of`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PaddingParams {
     /// None: pad to the batch's longest encoding (a single encoding: its own length).
     pub length: Option<usize>,

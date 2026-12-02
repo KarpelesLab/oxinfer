@@ -224,13 +224,15 @@ from Picture 1 sits on the sidewalk in front of the bookshop from Picture 2" pla
 
 ```rust
 use oxinfer::qwen_image::{Options, Params, Pipeline};
-let mut pipe = Pipeline::load("Qwen/Qwen-Image-Edit-2511", Options { mmap: true, ..Default::default() })?;
+let mut o = Options::default();
+o.mmap = true;
+let mut pipe = Pipeline::load("Qwen/Qwen-Image-Edit-2511", o)?;
 let img = oxinfer::media::Media::new().load_image("fox.png".as_ref())?;
 let (out, timings) = pipe.edit(&[img], &Params::new("make it winter"), &mut |i, n| eprintln!("{i}/{n}"))?;
 // out: width, height, rgb; pipe.generate(&params, ..) for text to image; Params::lightning(prompt, 4)
 // with a Lightning LoRA in Options::loras; edit_pictures(&[oxideav Picture]) with `oxideav`
-// Params { strength: Some(0.6), mask: Some(mask), .. }: image to image / inpainting;
-// Options { controlnet: Some(dir), .. } + Params { control: vec![Control { image, scale: 1.0 }], .. };
+// params.strength = Some(0.6), params.mask = Some(mask): image to image / inpainting;
+// options.controlnet = Some(dir) + params.control = vec![Control::new(image, 1.0)];
 // pipe.decompose(&img, &Params::layered("", 4), ..) -> Vec<RgbaImage> (Qwen-Image-Layered)
 ```
 

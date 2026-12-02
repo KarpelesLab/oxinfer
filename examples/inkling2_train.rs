@@ -150,9 +150,7 @@ fn main() -> Result<()> {
             let tokens: Vec<u32> = i64s(&st, "ids")?.into_iter().map(|x| x as u32).collect();
             let first = i64s(&st, "first")?[0] as usize;
             let positive = i64s(&st, "positive")?[0] != 0;
-            let obj = Objective {
-                neg_clip: f32s(&st, "neg_clip")?[0],
-            };
+            let obj = Objective::new(f32s(&st, "neg_clip")?[0]);
             let alpha = f32s(&st, "alpha")?[0];
             // The reference's pairs: `A.{layer}.{name}` and `B.{layer}.{name}`.
             let mut names: Vec<String> = Vec::new();
@@ -243,7 +241,7 @@ fn main() -> Result<()> {
             oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Cpu)?;
             let files2 = ModelFiles::open(&dir, true)?;
             let mut m2 = Inkling2Model::load(cfg.clone(), &files2, oxinfer::model::Quant::Bf16)?;
-            let spec = oxinfer::lora::LoraSpec { path: adir, scale: 1.0 };
+            let spec = oxinfer::lora::LoraSpec::new(adir, 1.0);
             let at = oxinfer::lora::attach_specs(&mut m2, &[spec], &dir, false)?;
             let run = |m: &Inkling2Model| {
                 let mut s = m.new_session();

@@ -98,6 +98,7 @@ pub const SETS: &[ParamSpec] = &[
 
 /// A parameter set with its primes.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Params {
     pub name: String,
     pub log_n: u32,

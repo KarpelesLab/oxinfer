@@ -105,23 +105,25 @@ impl IvArgs {
         };
         for s in &self.steer {
             let (file, alpha) = split_num(s);
-            spec.steer.push(Steer {
-                file: Some(file.to_string()),
-                alpha: alpha.unwrap_or(1.0),
-                layers: self.steer_layers.as_deref().map(parse_layers).transpose()?,
-                point,
-                positions,
-                ..Default::default()
+            spec.steer.push({
+                let mut v = Steer::default();
+                v.file = Some(file.to_string());
+                v.alpha = alpha.unwrap_or(1.0);
+                v.layers = self.steer_layers.as_deref().map(parse_layers).transpose()?;
+                v.point = point;
+                v.positions = positions;
+                v
             });
         }
         for a in &self.ablate {
             let (file, layer) = split_num(a);
-            spec.ablate.push(Ablate {
-                file: Some(file.to_string()),
-                direction_layer: layer.map(|l| l as usize),
-                layers: self.ablate_layers.as_deref().map(parse_layers).transpose()?,
-                positions,
-                ..Default::default()
+            spec.ablate.push({
+                let mut v = Ablate::default();
+                v.file = Some(file.to_string());
+                v.direction_layer = layer.map(|l| l as usize);
+                v.layers = self.ablate_layers.as_deref().map(parse_layers).transpose()?;
+                v.positions = positions;
+                v
             });
         }
         if !self.sae_features.is_empty() || self.sae_inspect.is_some() {
@@ -138,24 +140,30 @@ impl IvArgs {
                         "zero" => FeatureOp::Zero,
                         o => bail!("--sae-feature {f:?}: unknown op {o:?} (clamp, scale, add, zero)"),
                     };
-                    features.push(FeatureEdit {
-                        id: id.trim().parse().with_context(|| format!("--sae-feature {f:?}"))?,
-                        op,
-                        value: v.trim().parse().with_context(|| format!("--sae-feature {f:?}"))?,
+                    features.push({
+                        let mut e = FeatureEdit::default();
+                        e.id = id.trim().parse().with_context(|| format!("--sae-feature {f:?}"))?;
+                        e.op = op;
+                        e.value = v.trim().parse().with_context(|| format!("--sae-feature {f:?}"))?;
+                        e
                     });
                 }
-                spec.sae.push(SaeSteer {
-                    sae: sae.clone(),
-                    layer: self.sae_layer,
-                    features,
-                    positions,
+                spec.sae.push({
+                    let mut v = SaeSteer::default();
+                    v.sae = sae.clone();
+                    v.layer = self.sae_layer;
+                    v.features = features;
+                    v.positions = positions;
+                    v
                 });
             }
             if let Some(k) = self.sae_inspect {
-                spec.sae_inspect.push(SaeInspect {
-                    sae,
-                    layer: self.sae_layer,
-                    top_k: k,
+                spec.sae_inspect.push({
+                    let mut v = SaeInspect::default();
+                    v.sae = sae;
+                    v.layer = self.sae_layer;
+                    v.top_k = k;
+                    v
                 });
             }
         }

@@ -127,14 +127,16 @@ pub fn run(args: &Args) -> Result<()> {
     };
     let init = inits.first();
     let image_out = args.output.is_some() || args.generate_image.is_some();
-    let opts = LoadOptions {
-        quant: args.quant,
-        mmap: args.mmap,
-        device: args.device,
-        cache_dir: args.cache_dir.clone(),
-        generation: image_out,
-        understanding: init.is_some(),
-        text: !image_out || args.think,
+    let opts = {
+        let mut v = LoadOptions::default();
+        v.quant = args.quant;
+        v.mmap = args.mmap;
+        v.device = args.device;
+        v.cache_dir = args.cache_dir.clone();
+        v.generation = image_out;
+        v.understanding = init.is_some();
+        v.text = !image_out || args.think;
+        v
     };
     let t0 = Instant::now();
     let m = Bagel::load(&args.model.to_string_lossy(), &opts)?;
@@ -178,15 +180,17 @@ pub fn run(args: &Args) -> Result<()> {
         b.min_size.unwrap_or(defaults.min_image_size.min(b.max_size.unwrap_or(usize::MAX))),
     );
     if !image_out {
-        let o = TextOptions {
-            max_tokens: args.max_tokens_set.unwrap_or(1000),
-            temperature: if args.temp_given { args.temperature } else { 0.0 },
-            top_k: args.top_k,
-            top_p: args.top_p,
-            seed: args.seed,
-            think: args.think,
-            max_image_size: max_size,
-            min_image_size: min_size,
+        let o = {
+            let mut v = TextOptions::default();
+            v.max_tokens = args.max_tokens_set.unwrap_or(1000);
+            v.temperature = if args.temp_given { args.temperature } else { 0.0 };
+            v.top_k = args.top_k;
+            v.top_p = args.top_p;
+            v.seed = args.seed;
+            v.think = args.think;
+            v.max_image_size = max_size;
+            v.min_image_size = min_size;
+            v
         };
         let t1 = Instant::now();
         let mut out = std::io::stdout();
@@ -199,21 +203,22 @@ pub fn run(args: &Args) -> Result<()> {
         eprintln!("[{} chars in {:.2}s]", text.len(), t1.elapsed().as_secs_f64());
         return Ok(());
     }
-    let mut o = ImageOptions {
-        steps: args.steps.unwrap_or(50),
-        timestep_shift: b.shift.unwrap_or(3.0),
-        cfg_text_scale: b.cfg_text.or(args.guidance),
-        cfg_img_scale: b.cfg_img.or(args.image_guidance),
-        cfg_interval: b.cfg_interval,
-        cfg_renorm_min: b.renorm_min.unwrap_or(0.0),
-        cfg_renorm_type: b.renorm,
-        seed: args.seed,
-        think: args.think,
-        max_image_size: max_size,
-        min_image_size: min_size,
-        taylorseer: b.edit.taylorseer,
-        sample_posterior: b.edit.sample_posterior,
-        ..Default::default()
+    let mut o = {
+        let mut v = ImageOptions::default();
+        v.steps = args.steps.unwrap_or(50);
+        v.timestep_shift = b.shift.unwrap_or(3.0);
+        v.cfg_text_scale = b.cfg_text.or(args.guidance);
+        v.cfg_img_scale = b.cfg_img.or(args.image_guidance);
+        v.cfg_interval = b.cfg_interval;
+        v.cfg_renorm_min = b.renorm_min.unwrap_or(0.0);
+        v.cfg_renorm_type = b.renorm;
+        v.seed = args.seed;
+        v.think = args.think;
+        v.max_image_size = max_size;
+        v.min_image_size = min_size;
+        v.taylorseer = b.edit.taylorseer;
+        v.sample_posterior = b.edit.sample_posterior;
+        v
     };
     if let Some((w, h)) = args.size {
         (o.width, o.height) = (Some(w), Some(h));

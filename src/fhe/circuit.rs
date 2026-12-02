@@ -107,6 +107,7 @@ impl Linear {
 
 /// The operations of a stage, by kind.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StageStats {
     pub name: String,
     /// The level at the stage's first operation and after its last.

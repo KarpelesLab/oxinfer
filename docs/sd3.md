@@ -80,11 +80,15 @@ see `examples/sd3_generate.rs`):
 ```rust
 use oxinfer::sd3::{LoadOptions, Options, Pipeline};
 let pipe = Pipeline::load("models/stable-diffusion-3.5-medium", &LoadOptions::default())?;
-let opts = Options { negative_prompt: Some("blurry".into()), width: Some(1024), height: Some(768), ..Default::default() };
+let mut opts = Options::default();
+opts.negative_prompt = Some("blurry".into());
+(opts.width, opts.height) = (Some(1024), Some(768));
 let (img, timings) = pipe.generate("a red fox in the snow", &opts, &mut |step, steps| { eprint!("\r{step}/{steps}"); true })?;
 std::fs::write("fox.png", oxinfer::png::encode_rgb(img.width, img.height, &img.rgb))?;
 let photo = oxinfer::media::Media::new().load_image("photo.png".as_ref())?; // any video::RgbImage
-let (img, _) = pipe.img2img(&photo, "a watercolor painting", &Options { strength: 0.6, ..Default::default() }, &mut |_, _| true)?;
+let mut opts = Options::default();
+opts.strength = 0.6;
+let (img, _) = pipe.img2img(&photo, "a watercolor painting", &opts, &mut |_, _| true)?;
 ```
 
 `encode_prompt` returns the conditioning alone, `sd3::sd3_plan` the schedule, and

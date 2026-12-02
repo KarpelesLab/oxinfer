@@ -28,6 +28,7 @@ use std::sync::Mutex;
 
 /// One LoRA file and the strength it is merged with.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct LoraSpec {
     pub path: PathBuf,
     pub scale: f32,

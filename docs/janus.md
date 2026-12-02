@@ -35,10 +35,14 @@ In the library:
 ```rust
 use oxinfer::janus::{ChatOptions, ImageOptions, Janus, JanusOptions};
 let jm = Janus::load("deepseek-ai/Janus-Pro-1B", &JanusOptions::default())?;
-let img = jm.generate_image("a red fox in the snow", &ImageOptions { seed: 7, ..Default::default() })?;
+let mut o = ImageOptions::default();
+o.seed = 7;
+let img = jm.generate_image("a red fox in the snow", &o)?;
 std::fs::write("fox.png", oxinfer::png::encode_rgb(img.width, img.height, &img.rgb))?;
 // several images, a progress callback per image-token step (Flow::Stop cancels), timings:
-let (imgs, stats) = jm.generate_images("a lighthouse", &ImageOptions { parallel_size: 4, ..Default::default() },
+let mut o = ImageOptions::default();
+o.parallel_size = 4;
+let (imgs, stats) = jm.generate_images("a lighthouse", &o,
     &mut |p| { eprint!("\r{}/{}", p.step, p.steps); oxinfer::generate::Flow::Continue })?;
 let chart = oxinfer::media::Media::new().load_image("chart.png".as_ref())?; // or any video::RgbImage
 let answer = jm.understand("Which slice is the largest?", &[chart], &ChatOptions::default(), &mut |t| {

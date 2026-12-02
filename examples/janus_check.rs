@@ -60,9 +60,10 @@ fn main() -> Result<()> {
         }
         "gen" => {
             std::fs::create_dir_all(&a[3])?;
-            let o = ImageOptions {
-                temperature: 0.0,
-                ..Default::default()
+            let o = {
+                let mut v = ImageOptions::default();
+                v.temperature = 0.0;
+                v
             };
             let (grids, st) = jm.generate_tokens(&a[2], &o, &mut |_| Flow::Continue)?;
             let img = jm.decode_tokens(&grids[0])?;
@@ -99,9 +100,10 @@ fn main() -> Result<()> {
             save(format!("{}/embeds.bin", a[4]), &emb)?;
             let lg = jm.understanding_logits(&a[3], std::slice::from_ref(&img), None)?;
             save(format!("{}/logits.bin", a[4]), &lg)?;
-            let o = ChatOptions {
-                max_tokens: 64,
-                ..Default::default()
+            let o = {
+                let mut v = ChatOptions::default();
+                v.max_tokens = 64;
+                v
             };
             let ans = jm.understand(&a[3], &[img], &o, &mut |_| Flow::Continue)?;
             std::fs::write(format!("{}/answer.txt", a[4]), &ans)?;
@@ -110,9 +112,10 @@ fn main() -> Result<()> {
         "chat" => {
             std::fs::create_dir_all(&a[5])?;
             let img = oxinfer::media::Media::new().load_image(Path::new(&a[2]))?;
-            let o = ChatOptions {
-                max_tokens: 48,
-                ..Default::default()
+            let o = {
+                let mut v = ChatOptions::default();
+                v.max_tokens = 48;
+                v
             };
             let mut conv = Conversation::new();
             let ans = jm.ask(&mut conv, &a[3], &[img], &o, &mut |_| Flow::Continue)?;
@@ -132,10 +135,11 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|b| f32::from_le_bytes(*b))
                 .collect();
-            let o = ImageOptions {
-                steps: a[4].parse()?,
-                cfg_weight: Some(a[5].parse()?),
-                ..Default::default()
+            let o = {
+                let mut v = ImageOptions::default();
+                v.steps = a[4].parse()?;
+                v.cfg_weight = Some(a[5].parse()?);
+                v
             };
             let mut trace = Vec::new();
             let (z, st) = jm.flow_latents(&a[2], &o, Some(&noise), Some(&mut trace), &mut |p| {

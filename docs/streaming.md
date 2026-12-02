@@ -405,9 +405,12 @@ use oxinfer::stream::{StreamOptions, attach_qwen};
 let files = ModelFiles::open(&path, false)?; // false: memory-mapped
 let mut model = QwenModel::load(QwenConfig::load(&path)?, &files, Quant::Q4)?;
 let mut mtp = model.load_mtp(&files)?;
-let opts = StreamOptions { cache_budget: Some(6_000_000_000), ..Default::default() };
+let mut opts = StreamOptions::default();
+opts.cache_budget = Some(6_000_000_000);
 let streamer = attach_qwen(&mut model, Some(&mut mtp), &[&files], 8, opts)?;
-let mut dec = MtpDecoder::new(&model, &mtp, MtpOptions { draft_tokens: 8, cost_aware: true, exact: true, stop, ..Default::default() });
+let mut mo = MtpOptions::default();
+(mo.draft_tokens, mo.cost_aware, mo.exact, mo.stop) = (8, true, true, stop);
+let mut dec = MtpDecoder::new(&model, &mtp, mo);
 // ... prefill / push, then per step:
 let before = streamer.stats();
 let tokens = dec.step(&mut sampler, max_new);

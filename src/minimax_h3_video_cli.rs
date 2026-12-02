@@ -216,21 +216,22 @@ pub fn run(args: &Args) -> Result<()> {
     let refs = args.refs.iter().map(|r| load_ref(r)).collect::<Result<Vec<_>>>()?;
     // The parts: a release folder, or a single-file transformer with the VAE named beside it.
     let single = args.model.is_file();
-    let mut src = Sources {
-        dir: (!single).then(|| args.model.clone()),
-        transformer: match (&args.transformer, single) {
+    let mut src = {
+        let mut v = Sources::default();
+        v.dir = (!single).then(|| args.model.clone());
+        v.transformer = match (&args.transformer, single) {
             (Some(t), _) => Some(resolve_part(&t.to_string_lossy(), args)?),
             (None, true) => Some(args.model.clone()),
             (None, false) => None,
-        },
-        vae: args.flux.vae.as_deref().map(|v| resolve_part(v, args)).transpose()?,
-        audio_vae: args.audio_vae.as_deref().map(|v| resolve_part(v, args)).transpose()?,
+        };
+        v.vae = args.flux.vae.as_deref().map(|v| resolve_part(v, args)).transpose()?;
+        v.audio_vae = args.audio_vae.as_deref().map(|v| resolve_part(v, args)).transpose()?;
         // The text encoder at Q4 is not offered (Qwen-Image's moves its hidden states by ~25%).
-        text_quant: Some(match args.quant {
+        v.text_quant = Some(match args.quant {
             oxinfer::model::Quant::Q4 => oxinfer::model::Quant::Q8,
             q => q,
-        }),
-        ..Default::default()
+        });
+        v
     };
     if single && src.vae.is_none() {
         bail!(
@@ -332,10 +333,11 @@ pub fn run(args: &Args) -> Result<()> {
         pipe.generate(&p, cond, &mut progress)?
     } else {
         use oxinfer::minimax_h3::ref2va::{RefOptions, normalize};
-        let mut o = RefOptions {
-            short_edge: p.short_edge,
-            max_pixels: p.max_pixels,
-            ..Default::default()
+        let mut o = {
+            let mut v = RefOptions::default();
+            v.short_edge = p.short_edge;
+            v.max_pixels = p.max_pixels;
+            v
         };
         if let Some(e) = args.ref_image_edge {
             o.image_short_edge = e;

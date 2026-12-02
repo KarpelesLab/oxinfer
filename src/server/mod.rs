@@ -895,6 +895,7 @@ fn percent_decode(s: &str) -> String {
 
 /// A complete response.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ApiResponse {
     pub status: u16,
     pub content_type: String,

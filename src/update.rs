@@ -44,6 +44,7 @@ pub fn platform_suffix() -> Option<&'static str> {
 
 /// One file attached to a release.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, Default)]
+#[non_exhaustive]
 pub struct Asset {
     pub name: String,
     pub browser_download_url: String,
@@ -55,6 +56,7 @@ pub struct Asset {
 
 /// A release as the GitHub API describes it.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, Default)]
+#[non_exhaustive]
 pub struct Release {
     pub tag_name: String,
     #[serde(default)]

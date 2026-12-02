@@ -402,10 +402,11 @@ fn qwen35_checkpoints_on_the_device() {
 
         // MTP.
         let mtp_layer = m.load_mtp(&files).unwrap();
-        let opts = oxinfer::qwen_mtp::MtpOptions {
-            draft_tokens: 3,
-            stop: Vec::new(),
-            ..Default::default()
+        let opts = {
+            let mut v = oxinfer::qwen_mtp::MtpOptions::default();
+            v.draft_tokens = 3;
+            v.stop = Vec::new();
+            v
         };
         let reply = |d: &mut oxinfer::qwen_mtp::MtpDecoder, l: &[f32], n: usize| {
             let mut g = oxinfer::sampler::Sampler::new(0.0, 0, 1.0, 1);

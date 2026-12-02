@@ -24,6 +24,7 @@ pub const NEGATIVE_PROMPT: &str = "Close-up, Bright tones, overexposed, static, 
 
 /// Where the parts are.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Sources {
     /// The avatar release: `base_model/` or `base_model_int8/`, `loraA/`, `loraB/`, `scheduler/`,
     /// `whisper-large-v3/`.
@@ -48,6 +49,7 @@ impl Sources {
 
 /// One request.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct AvatarParams {
     pub prompt: String,
     pub negative_prompt: String,
@@ -132,6 +134,7 @@ pub enum Stage {
 
 /// Generated frames (RGB8, row-major) at [`FPS`].
 #[derive(Default)]
+#[non_exhaustive]
 pub struct Clip {
     pub width: usize,
     pub height: usize,

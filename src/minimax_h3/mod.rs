@@ -134,6 +134,7 @@ pub fn find_text_encoder(model: &Path, cache_dir: Option<&Path>) -> Result<PathB
 
 /// What [`Pipeline::generate`] needs.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Params {
     pub prompt: String,
     pub width: usize,
