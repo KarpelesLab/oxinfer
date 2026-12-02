@@ -96,31 +96,42 @@ pub fn resample(x: &[f32], from: usize, to: usize) -> Vec<f32> {
         let inv = if wsum.abs() > 1e-9 { 1.0 / wsum } else { 0.0 };
         k.iter_mut().for_each(|v| *v *= inv);
     }
-    let len = x.len();
     for_chunks(&mut y, BLOCK, n_out > BLOCK, |b, out| {
-        wide(|| {
-            for (j, o) in out.iter_mut().enumerate() {
-                let i = b * BLOCK + j;
-                // floor(i * orig / new), exactly.
-                let c0 = (i as u128 * orig as u128 / new as u128) as usize;
-                if c0 < RESAMPLE_TAPS as usize || c0 + RESAMPLE_TAPS as usize >= len {
-                    *o = resample_at(x, i, ratio, cutoff);
-                    continue;
-                }
-                let k: &[f64; NT] = table[(i % new) * NT..][..NT].try_into().unwrap();
-                let xs: &[f32; NT] = x[c0 - RESAMPLE_TAPS as usize..][..NT].try_into().unwrap();
-                // Four running sums: the 65 products vectorize.
-                let mut acc = [0f64; 4];
-                for t in 0..NT / 4 {
-                    for l in 0..4 {
-                        acc[l] += k[4 * t + l] * xs[4 * t + l] as f64;
-                    }
-                }
-                *o = ((acc[0] + acc[1]) + (acc[2] + acc[3]) + k[NT - 1] * xs[NT - 1] as f64) as f32;
-            }
-        })
+        resample_block(out, x, &table, b * BLOCK, orig, new, ratio, cutoff)
     });
     y
+}
+
+wide_fn!(
+    /// The outputs `i0..` of [`resample`] from the tabulated kernels (`table`: `new` phases of 65
+    /// taps), at the CPU's vector width; each is four running sums in f64, the same at any width.
+    fn resample_block(out: &mut [f32], x: &[f32], table: &[f64], i0: usize, orig: usize, new: usize, ratio: f64, cutoff: f64) = resample_block_body
+);
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn resample_block_body(out: &mut [f32], x: &[f32], table: &[f64], i0: usize, orig: usize, new: usize, ratio: f64, cutoff: f64) {
+    const NT: usize = 2 * RESAMPLE_TAPS as usize + 1;
+    let len = x.len();
+    for (j, o) in out.iter_mut().enumerate() {
+        let i = i0 + j;
+        // floor(i * orig / new), exactly.
+        let c0 = (i as u128 * orig as u128 / new as u128) as usize;
+        if c0 < RESAMPLE_TAPS as usize || c0 + RESAMPLE_TAPS as usize >= len {
+            *o = resample_at(x, i, ratio, cutoff);
+            continue;
+        }
+        let k: &[f64; NT] = table[(i % new) * NT..][..NT].try_into().unwrap();
+        let xs: &[f32; NT] = x[c0 - RESAMPLE_TAPS as usize..][..NT].try_into().unwrap();
+        // Four running sums: the 65 products vectorize.
+        let mut acc = [0f64; 4];
+        for t in 0..NT / 4 {
+            for l in 0..4 {
+                acc[l] += k[4 * t + l] * xs[4 * t + l] as f64;
+            }
+        }
+        *o = ((acc[0] + acc[1]) + (acc[2] + acc[3]) + k[NT - 1] * xs[NT - 1] as f64) as f32;
+    }
 }
 
 /// The modified Bessel function of the first kind, order 0 (power series).
