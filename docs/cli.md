@@ -186,7 +186,7 @@ The `CAN` column (`"capabilities"` in the JSON) lists what the README states for
 `--can A,B` keeps the models that have all of them: `text`, `image-input`, `video-input`,
 `audio-input`, `thinking`, `tools`, `decisions`, `embeddings`, `text-to-image`, `image-to-image`,
 `image-edit`, `inpainting`, `control`, `speech-to-text`, `translation`, `text-to-speech`,
-`voice-cloning`. The catalog is the [model table](models.md) with one entry per repository or file (79 entries),
+`voice-cloning`, `upscaling`. The catalog is the [model table](models.md) with one entry per repository or file (79 entries),
 the MiniMax models included; it is a list kept by hand in `src/advisor.rs`, not read from the
 checkpoints, so a fine-tune or another quantization of a listed model is not in it.
 
