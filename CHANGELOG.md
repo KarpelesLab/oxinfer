@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.30](https://github.com/KarpelesLab/oxinfer/compare/v0.0.29...v0.0.30) - 2026-12-02
+
+### Added
+
+- *(flux2)* command line, server image routes and catalog entry
+- *(flux2)* FLUX.2 [klein] text to image and reference editing
+- *(flux)* SwiGLU blocks and FLUX.2 block layouts
+- *(qwen)* per-token attention lists for a session's pass
+- *(ergo)* --model Amazon-FMR/Ergo on the CLI, in the engine and the catalog
+- *(ergo)* Amazon Ergo, its MXFP4 experts read in place
+- *(web)* the Hugging Face token on the API keys page
+- *(server)* an admin sets the Hugging Face token of the cluster
+- *(hf)* the hub token comes from one accessor a server can set
+
+### Fixed
+
+- *(api)* Family and VerifyBackend keep their values, new variants go last
+- *(flux)* T5 no longer fills a CUDA card before the transformer loads
+
+### Other
+
+- *(cluster)* the three-node stall tests do not depend on how long a member is avoided
+- *(performance)* serving on an x86-64 CPU, before and after, against llama.cpp
+- *(cluster)* the split test waits for the front's load to reach the member asked
+- *(cpu)* attention keeps its score buffers, a batched step its temporaries
+- *(cpu)* one-token GGUF rows go four at a time on x86-64
+- *(cpu)* the argmax of a vocabulary of logits is vectorized on x86-64
+- *(server)* a connection is accepted when it comes, a token sent when made
+- *(cpu)* GGUF decode kernels take the tokens of a pass side by side
+- *(server)* concurrent requests batch their decode steps on the CPU
+- *(flux2)* what runs, the comparison with diffusers, speed
+- *(qwen-image)* the one-step failure, as seen and not explained
+- *(performance)* the DGX Spark's multi-token steps
+- *(cuda)* speculative decoding stays the default on unified memory
+- *(dspark)* a length's first verification is priced by the prior
+- *(qwen)* a verification pass keeps its snapshot buffers
+- *(cuda)* multi-token steps on the prompt GEMMs on unified memory
+- image generation on CUDA end to end, before and after
+- *(cuda)* whole passes for Stable Diffusion 3 and Qwen-Image
+- *(cuda)* AutoencoderKL keeps its activations on the device
+- *(ergo)* the first real layer with experts, as downloaded
+- *(ergo)* the command line against transformers through the release's chat template
+- *(ergo)* what was read, compared and checked, and what was not run
+- *(cluster)* a failed stall test says what each node sent and avoids
+- *(server)* the Hugging Face token, alone and in a cluster
+- *(cluster)* the stall tests say what was seen when a member is not avoided
+
 ## [0.0.29](https://github.com/KarpelesLab/oxinfer/compare/v0.0.28...v0.0.29) - 2026-12-01
 
 ### Added
