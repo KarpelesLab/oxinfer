@@ -342,7 +342,7 @@ const GLM_TINY: &str = "text only (no vision tower, no MTP); only its header was
 
 /// The models oxinfer was run with (the README's model table), by kind and size. What each can
 /// do is what the README states for it. Bytes per token: the loader's report where the
-/// checkpoint was loaded for the measurements of this file (Qwen3.5-0.8B / 9B, Qwen3-4B 4-bit,
+/// checkpoint was loaded for the measurements of this file (Qwen3.5-0.8B / 4B / 9B, Qwen3-4B 4-bit,
 /// Gemma 4 26B-A4B 4-bit, Llama 3.2 1B), the README's performance table for Gemma 4 and
 /// Qwen3.8-27B, parameters x bits where the note says so; the other chat models get no speed
 /// estimate.
@@ -375,6 +375,12 @@ pub const CATALOG: &[Model] = &[
     Model::new("mlx-community/Qwen3-4B-4bit", Kind::Chat, 4.0, 2.4, AGENT)
         .fixed(Format::Q4, "MLX 4-bit")
         .speed(2.39, 36),
+    Model::new("Qwen/Qwen3.5-4B", Kind::Chat, 4.0, 9.3, QWEN_VL).speed(8.41, 32),
+    // The pre-training-only release beside Qwen3.5-4B: the same tensor names and shapes, the same
+    // chat template (in tokenizer_config.json), meant for fine-tuning (docs/qwen.md).
+    Model::new("Qwen/Qwen3.5-4B-Base", Kind::Chat, 4.0, 9.3, &[Text, ImageInput, VideoInput])
+        .speed(8.41, 32)
+        .note("the pre-trained model without post-training, a base for fine-tuning: it continues a text (--raw, /v1/completions); chat requests use its template"),
     Model::new("mlx-community/gemma-3-4b-it-4bit", Kind::Chat, 4.3, 3.4, &[Text]).fixed(Format::Q4, "MLX 4-bit"),
     Model::new("google/gemma-4-E2B-it", Kind::Chat, 5.1, 10.2, GEMMA_E).speed(4.6, 35),
     Model::new(
