@@ -31,7 +31,7 @@
 //! noise as a decode of the whole clip.
 
 use crate::ggml::{GgmlType, GgufMatrix};
-use crate::kernels::for_chunks;
+use crate::kernels::{ScratchScope, for_chunks, recycle, scratch};
 use crate::model::{Lin, linear};
 use crate::quant::PageVec;
 use crate::safetensors::ModelFiles;
@@ -169,7 +169,7 @@ impl Mat {
 
     /// `x` `[t, n_in]` -> `[t, n_out]` (bias added).
     fn forward(&self, x: &[f32], t: usize) -> Vec<f32> {
-        let mut y = vec![0f32; t * self.n_out];
+        let mut y = scratch(t * self.n_out);
         linear(&self.w, self.n_out, self.n_in, x, t, &mut y);
         if let Some(b) = &self.b {
             for_rows(&mut y, self.n_out, |_, r| {
@@ -208,24 +208,46 @@ impl Depthwise {
         let (c, k, d) = (self.c, self.k, self.dilation);
         let half = (k - 1) / 2 * d;
         let t = *off.last().unwrap();
-        let mut y = vec![0f32; t * c];
+        let mut y = scratch(t * c);
         for_rows(&mut y, c, |ti, out| {
             let s = seg_of(off, ti);
-            let (lo, hi) = (off[s] as isize, off[s + 1] as isize);
-            out.copy_from_slice(&self.b);
-            for j in 0..k {
-                let src = ti as isize + (j * d) as isize - half as isize;
-                if src < lo || src >= hi {
-                    continue;
-                }
-                let xs = &x[src as usize * c..(src as usize + 1) * c];
-                let ws = &self.w[j * c..(j + 1) * c];
-                for ((o, &xv), &wv) in out.iter_mut().zip(xs).zip(ws) {
-                    *o += xv * wv;
-                }
-            }
+            depthwise_row(
+                out,
+                x,
+                &self.w,
+                &self.b,
+                ti as isize - half as isize,
+                d,
+                off[s] as isize,
+                off[s + 1] as isize,
+            );
         });
         y
+    }
+}
+
+crate::kernels::wide_fn!(
+    /// One output row of a depthwise conv: the bias, plus each tap's weights (`w` `[k][c]`) times
+    /// the input row `first + j * d` where that row is inside the clip (`lo..hi`). At the CPU's
+    /// vector width (16 channels a step with AVX-512, where the baseline build takes 4): the
+    /// same products and sums, per channel in tap order.
+    fn depthwise_row(out: &mut [f32], x: &[f32], w: &[f32], b: &[f32], first: isize, d: usize, lo: isize, hi: isize) = depthwise_row_body
+);
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn depthwise_row_body(out: &mut [f32], x: &[f32], w: &[f32], b: &[f32], first: isize, d: usize, lo: isize, hi: isize) {
+    let c = out.len();
+    out.copy_from_slice(b);
+    for (j, ws) in w.chunks(c).enumerate() {
+        let src = first + (j * d) as isize;
+        if src < lo || src >= hi {
+            continue;
+        }
+        let xs = &x[src as usize * c..(src as usize + 1) * c];
+        for ((o, &xv), &wv) in out.iter_mut().zip(xs).zip(ws) {
+            *o += xv * wv;
+        }
     }
 }
 
@@ -243,19 +265,34 @@ impl Snake {
     /// `y = snake(x)`.
     fn apply(&self, x: &[f32]) -> Vec<f32> {
         let c = self.alpha.len();
-        let mut y = x.to_vec();
+        // (The copy is each task's own block: `x.to_vec()` copied a long clip's layer, hundreds
+        // of megabytes, on the calling thread.)
+        let mut y = scratch(x.len());
         let par = x.len() / c > 1;
         // Rows in groups, so small layers do not pay a pool round per row.
         let rows = (8192 / c).max(1);
-        for_chunks(&mut y, rows * c, par, |_, block| {
-            for row in block.chunks_mut(c) {
-                for ((v, &a), &inv) in row.iter_mut().zip(&self.alpha).zip(&self.inv) {
-                    let s = sin_f32(a * *v);
-                    *v += inv * s * s;
-                }
-            }
+        for_chunks(&mut y, rows * c, par, |i, block| {
+            block.copy_from_slice(&x[i * rows * c..][..block.len()]);
+            snake_rows(block, &self.alpha, &self.inv)
         });
         y
+    }
+}
+
+crate::kernels::wide_fn!(
+    /// Snake in place over rows of `alpha.len()` channels, at the CPU's vector width (the
+    /// baseline x86-64 build has no vector rounding: [`sin_f32`] then costs a libm call per
+    /// value).
+    fn snake_rows(block: &mut [f32], alpha: &[f32], inv: &[f32]) = snake_rows_body
+);
+
+#[inline(always)]
+fn snake_rows_body(block: &mut [f32], alpha: &[f32], inv: &[f32]) {
+    for row in block.chunks_mut(alpha.len()) {
+        for ((v, &a), &inv) in row.iter_mut().zip(alpha).zip(inv) {
+            let s = sin_f32(a * *v);
+            *v += inv * s * s;
+        }
     }
 }
 
@@ -295,11 +332,15 @@ impl ResUnit {
 
     /// Over clips laid end to end (see [`Depthwise::forward_segs`]).
     fn forward_segs(&self, x: &mut [f32], off: &[usize]) {
-        let h = self.snake1.apply(x);
-        let h = self.conv.forward_segs(&h, off);
-        let h = self.snake2.apply(&h);
-        let h = self.pw.forward(&h, *off.last().unwrap());
+        let a = self.snake1.apply(x);
+        let b = self.conv.forward_segs(&a, off);
+        recycle(a);
+        let a = self.snake2.apply(&b);
+        recycle(b);
+        let h = self.pw.forward(&a, *off.last().unwrap());
+        recycle(a);
         crate::kernels::add_inplace(x, &h);
+        recycle(h);
     }
 }
 
@@ -325,6 +366,7 @@ impl Block {
         let t = *off.last().unwrap();
         let h = self.snake.apply(x);
         let taps = self.up.forward(&h, t); // [t, kernel * c_out]
+        recycle(h);
         let (s, k, p, co) = (self.stride, self.kernel, self.pad, self.c_out);
         let mut out_off = Vec::with_capacity(off.len());
         out_off.push(0);
@@ -334,7 +376,7 @@ impl Block {
             out_off.push(out_off.last().unwrap() + n_out);
         }
         let t_out = *out_off.last().unwrap();
-        let mut y = vec![0f32; t_out * co];
+        let mut y = scratch(t_out * co);
         // Gather: output step o takes tap (o + p - i * s) of every input step i it overlaps.
         for_rows(&mut y, co, |row, out| {
             let sg = seg_of(&out_off, row);
@@ -367,6 +409,7 @@ impl Block {
                 }
             });
         }
+        recycle(taps);
         for r in &self.res {
             r.forward_segs(&mut y, &out_off);
         }
@@ -946,6 +989,8 @@ impl Snac {
     pub fn encode(&self, samples: &[f32]) -> Result<Vec<Vec<u32>>> {
         let enc = self.encoder.as_ref().context("this SNAC checkpoint has no encoder weights")?;
         let cfg = &self.cfg;
+        // (The layers' buffers reused through the pass, as in `decode_batch`.)
+        let _scratch = ScratchScope::open();
         if samples.is_empty() {
             return Ok(vec![Vec::new(); cfg.vq_strides.len()]);
         }
@@ -1044,6 +1089,10 @@ impl Snac {
             }
         }
         let spf = self.samples_per_frame();
+        // A long clip's layers are hundreds of megabytes each (34 s: 820k steps of 64 to 512
+        // channels): kept and reused through the pass, where each was mapped, faulted in page
+        // by page and unmapped (a third of the threads' time in the kernel on a two-minute clip).
+        let _scratch = ScratchScope::open();
         // A clip of fewer latent steps than a GEMM tile is a pass of its own: alone its first
         // matmuls take the few-row kernels, whose bits (bf16 weights) are not the GEMM's.
         let small = |j: &DecodeJob| j.codes[0].len() * s0 < crate::kernels::TN;
@@ -1102,11 +1151,12 @@ impl Snac {
             for v in t0.iter_mut() {
                 *v *= b.stride;
             }
-            x = y;
+            recycle(std::mem::replace(&mut x, y));
             off = ny;
         }
         let len = *off.last().unwrap();
         let h = self.snake_out.apply(&x);
+        recycle(x);
         let (c, k) = (self.snake_out.alpha.len(), self.conv_out_k);
         let half = (k - 1) / 2;
         let mut out = vec![0f32; len];
@@ -1273,6 +1323,48 @@ pub(crate) mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The rows compiled at the CPU's vector width give the bits of the plain loops.
+    #[test]
+    fn wide_rows_match_plain_loops() {
+        let mut seed = 5u64;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((seed >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
+                })
+                .collect()
+        };
+        for c in [1usize, 7, 16, 37, 96] {
+            let (t, k, d) = (23usize, 7usize, 3usize);
+            let (x, w, b) = (rnd(t * c), rnd(k * c), rnd(c));
+            let half = (k - 1) / 2 * d;
+            for ti in 0..t {
+                let mut got = vec![0f32; c];
+                depthwise_row(&mut got, &x, &w, &b, ti as isize - half as isize, d, 0, t as isize);
+                let mut want = b.clone();
+                for j in 0..k {
+                    let src = ti as isize + (j * d) as isize - half as isize;
+                    if src < 0 || src >= t as isize {
+                        continue;
+                    }
+                    for ch in 0..c {
+                        want[ch] += x[src as usize * c + ch] * w[j * c + ch];
+                    }
+                }
+                assert_eq!(got, want, "depthwise, {c} channels, step {ti}");
+            }
+            let alpha: Vec<f32> = rnd(c).iter().map(|a| a.abs() + 0.1).collect();
+            let inv: Vec<f32> = alpha.iter().map(|&a| 1.0 / (a + 1e-9)).collect();
+            let mut got = x.clone();
+            snake_rows(&mut got, &alpha, &inv);
+            for (i, (&g, &v)) in got.iter().zip(&x).enumerate() {
+                let s = sin_f32(alpha[i % c] * v);
+                assert_eq!(g, v + inv[i % c] * s * s, "snake, {c} channels, value {i}");
+            }
+        }
     }
 
     #[test]
