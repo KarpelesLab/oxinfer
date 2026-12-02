@@ -224,6 +224,7 @@ fn quantize_q8_from<T: QSrc>(w: &[T], n_out: usize, n_in: usize) -> QMatrix {
 
 /// Quantized activations `[t, n_in]`: int8 values and one scale per block.
 #[allow(dead_code)]
+#[non_exhaustive]
 pub struct QAct {
     pub q: Vec<i8>,
     pub scales: Vec<f32>,

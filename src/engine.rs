@@ -1214,7 +1214,11 @@ pub struct Reply {
 }
 
 /// Model family of a loaded engine.
+///
+/// A new family goes at the end: the value of a variant (`as u8`) does not change between
+/// releases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Family {
     Gemma4,
     Gemma3,
@@ -1231,8 +1235,6 @@ pub enum Family {
     Longcat,
     /// Kimi K3 / K3.1 (`kimi_k3`, `kimi_k31`).
     Kimi,
-    /// Amazon Ergo (`ergo`).
-    Ergo,
     /// Nemotron-H (`nemotron_h`), and the language model of a NeMo speech LM (`nemo_speechlm`).
     Nemotron,
     /// Inkling-2 (`inkling2`).
@@ -1243,6 +1245,8 @@ pub enum Family {
     Ripple,
     /// Raon-1 (`raon1_nano`).
     Raon,
+    /// Amazon Ergo (`ergo`).
+    Ergo,
 }
 
 /// Speculative decoding in use.

@@ -15,7 +15,10 @@
 //! length.
 
 /// Where verification passes run, for [`CostPrior::detect`].
+///
+/// A new backend goes at the end: the value of a variant does not change between releases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VerifyBackend {
     /// Metal decode plans, exact multi-token matvecs (`fast_verify` off).
     MetalExact,
@@ -23,11 +26,11 @@ pub enum VerifyBackend {
     MetalFast,
     /// CUDA decode plans.
     Cuda,
+    /// The CPU kernels (also any other backend without decode plans).
+    Cpu,
     /// CUDA decode plans whose multi-token steps run on the prefill GEMMs (`fast_verify` on a
     /// unified-memory device: [`crate::gpu::Backend::fast_rows_from`]).
     CudaFast,
-    /// The CPU kernels (also any other backend without decode plans).
-    Cpu,
 }
 
 impl VerifyBackend {
