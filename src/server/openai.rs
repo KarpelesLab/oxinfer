@@ -756,6 +756,12 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
     let mut session = lease.engine(&messages, adapter.as_deref(), on.as_deref_mut())?;
     #[cfg(test)]
     super::watch::hook(api, super::watch::Point::Generate, 0);
+    // A request cancelled while it waited for its model or its turn generates nothing: its
+    // first tokens would read, to the server that passed it over for making no progress, as
+    // this one generating again ([`super::peer::Suspect`]).
+    if super::activity::cancelled() {
+        return Err(super::activity::cancelled_error());
+    }
     #[cfg(test)]
     let mut seen = 0u64;
     let adapters: Vec<super::learn::EpisodeAdapter> = session
