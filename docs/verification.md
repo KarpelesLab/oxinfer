@@ -41,6 +41,18 @@ M=~/.cache/oxinfer/hub/baidu--Unlimited-OCR-2
     --ours-log ours.log --generate 600
 ```
 
+Unlimited-SVG is compared with a PyTorch transcription of the code in its checkpoint, which is
+not executed (`tools/ref_unlimited_svg.py`: the same checks; `tools/unlimited_svg_tiny.py` for
+the numbers of its unit tests; see [Unlimited-SVG](unlimited-svg.md#agreement-with-the-reference)):
+
+```sh
+M=~/.cache/oxinfer/hub/baidu--Unlimited-SVG
+./target/release/oxinfer --model $M --image logo.png --device cpu --dump-mm ours --dump-logits ours.bin
+./target/release/oxinfer --model $M --image logo.png --device cpu --show-tokens > ours.txt 2> ours.log
+./venv/bin/python -I tools/ref_unlimited_svg.py $M --image logo.png --ours ours --ours-logits ours.bin \
+    --ours-log ours.log --generate 4000
+```
+
 LFM3-Omni is compared with the code in its checkpoint too (`tools/ref_lfm3_omni.py`: log-mel
 features, audio and image tokens, prompt ids, logits, greedy text, and for spoken replies the
 speech codes and the codec's waveform; see [LFM3-Omni](lfm3.md#agreement-with-the-reference)).
