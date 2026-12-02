@@ -182,7 +182,7 @@ pub enum Backbone {
 }
 
 /// Shapes and variants of grouped-query attention draft layers.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct GqaConfig {
     pub n_kv: usize,
     pub head_dim: usize,
@@ -242,7 +242,7 @@ pub struct DsparkConfig {
 }
 
 /// The sizes of a DSpine code bridge (`dflash_config.selected_prefix_code_bridge`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct BridgeConfig {
     /// Width of a position's code (and of the per-token codebook rows).
     pub code: usize,

@@ -33,6 +33,7 @@ pub fn end_of_model_turn() -> String {
 /// Markup made of tags of several tokens (Kimi K3): an opening or closing token, the tag's name
 /// and attributes as text, a separator token. `think`: the name of the tag around the reasoning;
 /// `calls`: the name of the tag that opens a reply's tool calls.
+#[derive(Default)]
 pub struct TagTokens {
     pub open: &'static str,
     pub close: &'static str,
@@ -43,6 +44,7 @@ pub struct TagTokens {
 
 /// Markup written as plain text, of several ordinary tokens (Ripple): what opens and closes the
 /// reasoning and what opens a tool call.
+#[derive(Default)]
 pub struct TextMarks {
     pub think_open: &'static str,
     pub think_close: &'static str,

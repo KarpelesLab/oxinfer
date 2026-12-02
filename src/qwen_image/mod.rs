@@ -223,6 +223,12 @@ pub struct Control {
     pub scale: f32,
 }
 
+impl Control {
+    pub fn new(image: RgbImage, scale: f32) -> Self {
+        Self { image, scale }
+    }
+}
+
 /// An RGBA image (a layer of Qwen-Image-Layered).
 #[derive(Clone, Debug)]
 pub struct RgbaImage {

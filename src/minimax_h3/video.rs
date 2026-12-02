@@ -760,6 +760,7 @@ impl VideoFormat {
 }
 
 /// Generated frames (RGB8, row-major) and their soundtrack.
+#[derive(Default)]
 pub struct Video {
     pub width: usize,
     pub height: usize,

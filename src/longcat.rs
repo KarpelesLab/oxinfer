@@ -75,7 +75,7 @@ pub fn arch_model_type(raw: &Value) -> Option<&'static str> {
 }
 
 /// The sparse-attention indexer (`index_*`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IndexConfig {
     pub n_heads: usize,
     pub head_dim: usize,
@@ -92,7 +92,7 @@ pub struct IndexConfig {
 }
 
 /// The n-gram embedding (`oe_*` / `ngram_*`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OeConfig {
     /// The base table size `m = int(vocab * ratio)`: table `i` has `m + 2 i + 1` rows.
     pub m: usize,

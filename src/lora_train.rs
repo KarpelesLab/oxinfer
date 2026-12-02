@@ -103,6 +103,17 @@ pub struct Episode {
     pub weight: f32,
 }
 
+impl Episode {
+    pub fn new(id: impl Into<String>, prompt: Vec<u32>, completion: Vec<u32>, weight: f32) -> Self {
+        Self {
+            id: id.into(),
+            prompt,
+            completion,
+            weight,
+        }
+    }
+}
+
 /// What [`load_episodes`] read.
 #[derive(Clone, Debug, Default)]
 pub struct LoadStats {
@@ -695,6 +706,12 @@ struct Tape {
 pub struct Objective {
     /// The cap on the odds `p / (1 - p)` that scale the push-down of a negative episode's token.
     pub neg_clip: f32,
+}
+
+impl Objective {
+    pub fn new(neg_clip: f32) -> Self {
+        Self { neg_clip }
+    }
 }
 
 /// The loss of one completion token and its gradient: `row` holds the logits and is overwritten
@@ -1420,7 +1437,7 @@ impl Default for TrainOptions {
 }
 
 /// What a training run did.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, Default)]
 pub struct Report {
     pub train_episodes: usize,
     pub holdout_episodes: usize,
@@ -1503,6 +1520,16 @@ pub struct Paths {
     pub outcomes: PathBuf,
     /// The adapter folder, created or updated.
     pub adapter: PathBuf,
+}
+
+impl Paths {
+    pub fn new(episodes: impl Into<PathBuf>, outcomes: impl Into<PathBuf>, adapter: impl Into<PathBuf>) -> Self {
+        Self {
+            episodes: episodes.into(),
+            outcomes: outcomes.into(),
+            adapter: adapter.into(),
+        }
+    }
 }
 
 impl Paths {

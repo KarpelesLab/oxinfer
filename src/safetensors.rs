@@ -12,7 +12,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TensorInfo {
     pub dtype: String,
     pub shape: Vec<usize>,
@@ -26,7 +26,7 @@ pub struct TensorInfo {
     pub ggml: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct MlxQuant {
     pub bits: usize,
     pub group: usize,

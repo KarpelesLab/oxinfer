@@ -21,7 +21,7 @@ fn d_vocab() -> usize {
     262_144
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct RopeParams {
     pub rope_theta: f64,
     #[serde(default)]
@@ -774,7 +774,7 @@ pub struct MiniMaxSparse {
 /// MiniMax M3's lightning indexer: `heads` index heads (one per KV head) of `dim`, keys pooled
 /// into blocks of `block` positions by their maximum score, the `topk` best blocks plus the `local`
 /// ones ending at the query attended.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct IndexerConfig {
     pub heads: usize,
     pub dim: usize,
@@ -1089,7 +1089,7 @@ fn d_ml4_dense() -> usize {
 }
 
 /// YaRN RoPE parameters of Mistral Large 4 (`rope_parameters`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct YarnParams {
     #[serde(default = "d_ml4_theta")]
     pub rope_theta: f64,
@@ -1453,7 +1453,7 @@ pub struct DeepSeek4Config {
 /// What ERNIE 5.5 (`ernie5_5_moe`, baidu/ERNIE-5.5-Flash-Base) adds to the DeepSeek V4 fields of
 /// [`DeepSeek4Config`] (which then describe its HCA layers), from the keys of its `config.json`;
 /// see `crate::deepseek4` (`ernie5.rs`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct Ernie5Config {
     /// Per layer, the MTP layers after the model's: an MLA layer with the DSA indexer (a
     /// `compress_ratios` entry of 0 or less; such a layer has ratio 0 in
@@ -1546,7 +1546,7 @@ impl Ernie5Config {
 
 /// The `vision_config` of DeepSeek V4.1: a ViT with 2D RoPE and SwiGLU MLPs, whose patches the
 /// aligner merges `downsample_ratio` x `downsample_ratio`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct Ds41VisionConfig {
     pub num_hidden_layers: usize,
     pub hidden_size: usize,

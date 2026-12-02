@@ -376,6 +376,15 @@ pub struct Reference {
     pub text: String,
 }
 
+impl Reference {
+    pub fn new(audio: impl Into<PathBuf>, text: impl Into<String>) -> Self {
+        Self {
+            audio: audio.into(),
+            text: text.into(),
+        }
+    }
+}
+
 /// Options of one utterance; the defaults are fish-speech's. Deserializes from JSON with every
 /// field optional.
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -360,6 +360,12 @@ pub struct ImageCond {
     pub strength: f32,
 }
 
+impl ImageCond {
+    pub fn new(image: Image, frame: usize, strength: f32) -> Self {
+        Self { image, frame, strength }
+    }
+}
+
 /// The noise generator.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]

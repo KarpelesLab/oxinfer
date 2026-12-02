@@ -537,7 +537,7 @@ pub fn codes_to_frames(codes: &[Vec<u32>]) -> Result<Vec<[u32; 7]>> {
 }
 
 /// A piece of streamed audio.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct AudioChunk<'a> {
     /// The new samples, following the previous chunk's.
     pub samples: &'a [f32],

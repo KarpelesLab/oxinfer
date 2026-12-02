@@ -994,7 +994,7 @@ pub const CATALOG: &[Model] = &[
 /// A curated stack: a base model of the catalog with LoRA files at set strengths, a trigger word
 /// and the generation settings the authors recommend. `oxinfer --preset ID` (or `--model ID`),
 /// the server's model sources and the pipelines' `preset` option take the id.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Preset {
     pub id: &'static str,
     /// The catalog model it runs on (what `--model` takes).
@@ -1943,7 +1943,7 @@ fn accel_of(m: &Model, label: &str, format: Format, memory_gb: f64, streamed: bo
 }
 
 /// One accelerator of the machine, as the GUI's machine panel and `--models` list them.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Accelerator {
     /// `cpu`, `metal`, `cuda`, `vulkan`, `neural-engine`, or `gpu` for the line saying there is
     /// none.

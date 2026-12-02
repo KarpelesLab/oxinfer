@@ -61,7 +61,7 @@ const LN_EPS: f32 = 1e-5;
 const LOG_GUARD: f32 = 1.0 / 16_777_216.0;
 
 /// A NeMo `TransformerEncoder`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct EncoderConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -737,6 +737,7 @@ pub struct Features {
 }
 
 /// What the audio side gives for a recording.
+#[derive(Default)]
 pub struct Encoded {
     /// The soft tokens, `[tokens, text hidden]`.
     pub embeds: Vec<f32>,

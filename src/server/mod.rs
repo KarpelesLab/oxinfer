@@ -902,6 +902,16 @@ pub struct ApiResponse {
 }
 
 impl ApiResponse {
+    pub fn new(status: u16, content_type: impl Into<String>, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: content_type.into(),
+            body,
+        }
+    }
+}
+
+impl ApiResponse {
     fn json(status: u16, v: &Value) -> Self {
         Self {
             status,

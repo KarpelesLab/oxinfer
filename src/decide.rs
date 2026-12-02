@@ -628,6 +628,7 @@ pub struct AdapterInfo {
 }
 
 /// Bundle facts to compare with the base model before attaching.
+#[derive(Default)]
 pub struct BaseCheck {
     pub hidden_size: usize,
     pub layers: usize,

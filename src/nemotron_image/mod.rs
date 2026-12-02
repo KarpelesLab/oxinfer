@@ -391,7 +391,7 @@ impl GenerateOptions {
 }
 
 /// Where a generation is, for the progress callback.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
     /// The image being generated (from 0) and how many there are.
     pub image: usize,

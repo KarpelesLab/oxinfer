@@ -32,7 +32,7 @@ fn d_theta100() -> f64 {
     100.0
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[allow(dead_code)]
 pub struct VisionConfig {
     pub hidden_size: usize,
@@ -100,7 +100,7 @@ fn d_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[allow(dead_code)]
 pub struct AudioConfig {
     #[serde(default = "d1024")]

@@ -76,6 +76,7 @@ pub struct RgbImage {
 }
 
 /// Sampled frames of a clip.
+#[derive(Default)]
 pub struct Clip {
     /// RGB8 frames, `width` x `height` each, in sampling order.
     pub frames: Vec<Vec<u8>>,

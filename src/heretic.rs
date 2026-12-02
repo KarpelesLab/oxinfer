@@ -207,6 +207,12 @@ pub struct Space {
 }
 
 impl Space {
+    pub fn new(n_layers: usize, components: Vec<Component>) -> Self {
+        Self { n_layers, components }
+    }
+}
+
+impl Space {
     /// The parameters, by upstream's names: `direction_scope` (global, per layer),
     /// `direction_index`, then per component `max_weight`, `max_weight_position`, `min_weight`
     /// (as a fraction of `max_weight`) and `min_weight_distance`.
@@ -348,7 +354,7 @@ pub fn write_adapter(dir: &Path, base: &str, modules: &[PeftModule]) -> Result<(
 }
 
 /// One evaluated trial, as the journal keeps it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct Trial {
     pub trial: usize,
     /// The sampled point, in the order of [`Space::dists`].
@@ -369,7 +375,7 @@ impl Trial {
 }
 
 /// What a journal belongs to: a search continues one only when these are the same.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct JournalHeader {
     pub heretic_journal: u32,
     pub model: String,
@@ -515,6 +521,15 @@ pub struct Paths {
     pub work: PathBuf,
     /// The adapter folder, as the learning system's profiles have it.
     pub adapter: PathBuf,
+}
+
+impl Paths {
+    pub fn new(work: impl Into<PathBuf>, adapter: impl Into<PathBuf>) -> Self {
+        Self {
+            work: work.into(),
+            adapter: adapter.into(),
+        }
+    }
 }
 
 impl Paths {

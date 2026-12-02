@@ -72,7 +72,7 @@ fn d_layernorm() -> String {
 }
 
 /// `linear_attn_config`: which layers are KDA (1-based layer numbers) and the KDA shapes.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct KdaConfig {
     pub full_attn_layers: Vec<usize>,
     pub kda_layers: Vec<usize>,
@@ -86,7 +86,7 @@ pub struct KdaConfig {
 }
 
 /// `dsa_config` (Kimi K3.1): the MLA layers with an indexer (1-based) and the indexer's shapes.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct DsaConfig {
     pub dsa_layers: Vec<usize>,
     pub index_topk: usize,

@@ -62,6 +62,21 @@ pub struct AddedToken {
     pub special: bool,
 }
 
+impl AddedToken {
+    /// A token matched anywhere and keeping the whitespace around it; a special token is matched
+    /// in the raw text, another one in the normalized text (the `tokenizers` defaults).
+    pub fn new(content: impl Into<String>, special: bool) -> Self {
+        Self {
+            content: content.into(),
+            single_word: false,
+            lstrip: false,
+            rstrip: false,
+            normalized: !special,
+            special,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct AddedTokenJson {
     #[allow(dead_code)]

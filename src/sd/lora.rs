@@ -32,6 +32,12 @@ pub struct LoraSpec {
 }
 
 impl LoraSpec {
+    pub fn new(path: impl Into<PathBuf>, scale: f32) -> Self {
+        Self { path: path.into(), scale }
+    }
+}
+
+impl LoraSpec {
     /// `FILE[:SCALE]`; the scale defaults to 1.
     pub fn parse(s: &str) -> Result<Self> {
         if let Some((p, v)) = s.rsplit_once(':')

@@ -35,6 +35,17 @@ pub struct Sources {
     pub text_quant: Quant,
 }
 
+impl Sources {
+    pub fn new(avatar: impl Into<PathBuf>, base: impl Into<PathBuf>, int8: bool, text_quant: Quant) -> Self {
+        Self {
+            avatar: avatar.into(),
+            base: base.into(),
+            int8,
+            text_quant,
+        }
+    }
+}
+
 /// One request.
 #[derive(Clone)]
 pub struct AvatarParams {
@@ -120,6 +131,7 @@ pub enum Stage {
 }
 
 /// Generated frames (RGB8, row-major) at [`FPS`].
+#[derive(Default)]
 pub struct Clip {
     pub width: usize,
     pub height: usize,

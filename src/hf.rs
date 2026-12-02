@@ -40,7 +40,7 @@ pub fn cache_root() -> PathBuf {
 }
 
 /// Download progress reported to a [`with_progress`] hook.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Progress<'a> {
     pub repo: &'a str,
     /// The file being fetched (path in the repository).

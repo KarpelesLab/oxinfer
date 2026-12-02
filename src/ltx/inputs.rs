@@ -108,6 +108,19 @@ pub struct Retake {
     pub audio: bool,
 }
 
+impl Retake {
+    /// The window `[start, end)` (seconds) of `source`, both streams regenerated.
+    pub fn new(source: VideoInput, start: f32, end: f32) -> Self {
+        Self {
+            source,
+            start,
+            end,
+            video: true,
+            audio: true,
+        }
+    }
+}
+
 /// `TemporalRegionMask`: whether a span `[t0, t1)` (seconds) meets `[start, end)`.
 pub fn in_region(t0: f32, t1: f32, start: f32, end: f32) -> bool {
     t1 > start && t0 < end

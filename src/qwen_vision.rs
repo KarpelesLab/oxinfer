@@ -35,7 +35,7 @@ fn d2304() -> usize {
 }
 
 /// `vision_config` of a Qwen3.5-family checkpoint.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct QwenVisionConfig {
     pub depth: usize,
     pub hidden_size: usize,

@@ -41,7 +41,7 @@ pub const INPUT_MULTIPLE: usize = 32;
 pub const FOCAL_REPO: &str = "apple/DepthPro2-focal";
 
 /// `config.json` of a Depth Pro 2 size.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Default)]
 pub struct DepthConfig {
     pub backbone_preset: String,
     pub reassembled_blocks: Vec<usize>,
@@ -137,7 +137,7 @@ impl DepthOptions {
 }
 
 /// One prediction.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DepthMap {
     pub width: usize,
     pub height: usize,
@@ -741,7 +741,7 @@ pub struct DepthPro {
 }
 
 /// What a loaded model is.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, Default)]
 pub struct DepthInfo {
     pub path: PathBuf,
     pub backbone: String,
@@ -1877,7 +1877,7 @@ pub static TURBO: [u8; 768] = [
 // Images.
 
 /// A decoded image, upright, with the focal length its EXIF gives.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LoadedImage {
     pub width: usize,
     pub height: usize,

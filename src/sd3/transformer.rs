@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 /// Architecture hyper-parameters (`transformer/config.json`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Config {
     pub in_channels: usize,
     pub out_channels: usize,

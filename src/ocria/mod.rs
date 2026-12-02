@@ -322,14 +322,14 @@ impl OcrRunOptions {
 }
 
 /// A word of a line: its text and box (x0, y0, x1, y1) in image pixels.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Default)]
 pub struct OcrWord {
     pub text: String,
     pub bbox: [f32; 4],
 }
 
 /// A recognized line.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Default)]
 pub struct OcrLine {
     pub text: String,
     /// The mean confidence of the characters read.
@@ -349,7 +349,7 @@ pub struct OcrLine {
 }
 
 /// One page's result.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Default)]
 pub struct OcrPage {
     pub width: usize,
     pub height: usize,
@@ -372,7 +372,7 @@ pub struct OcrPage {
 }
 
 /// What was loaded.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Default)]
 pub struct OcriaInfo {
     pub name: String,
     pub path: PathBuf,

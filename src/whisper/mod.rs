@@ -246,7 +246,7 @@ impl TranscribeOptions {
 }
 
 /// One word with its time span (word timestamps).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Default)]
 pub struct Word {
     pub word: String,
     pub start: f64,
@@ -256,7 +256,7 @@ pub struct Word {
 }
 
 /// A transcribed span of audio.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Default)]
 pub struct Segment {
     pub id: usize,
     /// Seconds from the start of the audio.

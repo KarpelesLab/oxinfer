@@ -268,6 +268,22 @@ impl Pipeline {
         self.unet.sample_size * 8
     }
 
+    /// A text-to-image request for `prompt` with this model's defaults: no negative prompt,
+    /// [`default_steps`], [`Self::default_guidance`], seed 0, a square of
+    /// [`Self::default_size`] and [`Self::default_sampler`].
+    pub fn params(&self, prompt: &str) -> Params {
+        Params {
+            prompt: prompt.to_string(),
+            negative: String::new(),
+            steps: default_steps(self.turbo, None, DEFAULT_STRENGTH),
+            guidance: self.default_guidance(),
+            seed: 0,
+            width: self.default_size(),
+            height: self.default_size(),
+            sampler: self.default_sampler(),
+        }
+    }
+
     pub fn encode_prompt(&self, text: &str) -> Vec<f32> {
         let ids = self.tokenizer.encode(text);
         if dump_dir().is_some() && !text.is_empty() {

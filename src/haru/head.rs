@@ -31,7 +31,7 @@ fn d_range() -> [f32; 2] {
 }
 
 /// `head` of a Haru `config.json`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Default)]
 pub struct HeadConfig {
     pub hidden_size: usize,
     pub latent_dim: usize,

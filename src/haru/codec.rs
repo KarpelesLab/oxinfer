@@ -25,7 +25,7 @@ fn d_eps() -> f32 {
 }
 
 /// `codec` of a Haru `config.json`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Default)]
 pub struct CodecConfig {
     pub latent_dim: usize,
     pub base_channels: usize,

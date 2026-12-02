@@ -40,7 +40,7 @@ impl GpuInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CpuInfo {
     pub arch: &'static str,
     pub os: &'static str,
@@ -49,7 +49,7 @@ pub struct CpuInfo {
     pub memory_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Platform {
     pub cpu: CpuInfo,
     pub gpus: Vec<GpuInfo>,

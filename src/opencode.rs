@@ -21,8 +21,9 @@
 //! ```no_run
 //! use oxinfer::opencode::{Capabilities, Config, Model, Provider};
 //! let cfg = oxinfer::opencode::detect().expect("opencode is not set up for this user");
-//! let caps = Capabilities { vision: true, thinking: true, tools: true, context: Some(131072) };
-//! let provider = Provider { base_url: "http://127.0.0.1:8080/v1".into(), api_key: None };
+//! let mut caps = Capabilities::default();
+//! (caps.vision, caps.thinking, caps.tools, caps.context) = (true, true, true, Some(131072));
+//! let provider = Provider::new("http://127.0.0.1:8080/v1", None);
 //! let change = cfg.add(&provider, &Model::new("org/model", &caps)).unwrap();
 //! println!("{} changed: {}", change.path.display(), change.changed);
 //! cfg.remove("org/model").unwrap();
@@ -88,6 +89,15 @@ pub struct Provider {
     pub base_url: String,
     /// Written as the provider's `options.apiKey` (when the server has one).
     pub api_key: Option<String>,
+}
+
+impl Provider {
+    pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key,
+        }
+    }
 }
 
 /// The id of `model` run under `profile` (`MODEL@PROFILE`), as a chat request names it.
@@ -181,7 +191,7 @@ pub enum EntryState {
 }
 
 /// What [`Config::install_plugin`] or [`Config::remove_plugin`] did.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Default)]
 pub struct PluginChange {
     /// The plugin's file.
     pub path: PathBuf,

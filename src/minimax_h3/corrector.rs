@@ -40,7 +40,7 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 /// The architecture (the file's `h3_corrector` entry).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct CorrectorConfig {
     pub video_channels: usize,
     pub text_dim: usize,

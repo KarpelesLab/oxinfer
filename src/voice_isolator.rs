@@ -75,7 +75,7 @@ fn d_time() -> String {
 }
 
 /// The architecture, from the checkpoint's `config` metadata (`VoiceIsolatorConfig`).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Default)]
 pub struct IsolatorConfig {
     pub width: usize,
     pub block_types: Vec<String>,
@@ -348,7 +348,7 @@ impl IsolateOptions {
 }
 
 /// What a loaded isolator is.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, Default)]
 pub struct IsolatorInfo {
     pub path: PathBuf,
     /// `voice-isolator-v1` or `voice-isolator-v1-realtime` (for the released files).

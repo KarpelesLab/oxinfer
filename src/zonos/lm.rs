@@ -22,7 +22,7 @@
 use super::file::{Gg, Mat, mul_multi};
 use anyhow::{Result, bail};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LmConfig {
     pub n_layers: usize,
     pub dim: usize,

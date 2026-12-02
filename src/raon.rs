@@ -64,7 +64,7 @@ fn d_true() -> bool {
 
 /// `rda_config`: which layers are RDA (1-based layer numbers; the others are MLA) and the RDA
 /// shapes.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct RdaConfig {
     #[serde(default)]
     pub num_heads: Option<usize>,

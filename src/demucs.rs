@@ -2131,7 +2131,7 @@ impl SeparateOptions {
 }
 
 /// What was loaded.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Default)]
 pub struct DemucsInfo {
     /// The model's name (`htdemucs`, ...) or the file's.
     pub name: String,

@@ -271,6 +271,17 @@ pub struct ComponentEdit {
     pub direction: Arc<Vec<f32>>,
 }
 
+impl ComponentEdit {
+    pub fn new(layer: usize, component: Component, weight: f32, direction: Arc<Vec<f32>>) -> Self {
+        Self {
+            layer,
+            component,
+            weight,
+            direction,
+        }
+    }
+}
+
 /// The direction Heretic's `direction_index` selects from per-layer unit directions
 /// (`layer -> direction at that layer's output`): the interpolation of the directions of layers
 /// `floor(index)` and `floor(index) + 1`, normalized.
@@ -818,7 +829,7 @@ pub(crate) struct InspectOp {
 }
 
 /// The most active SAE features of one position ([`SaeInspect`]).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Default)]
 pub struct TokenFeatures {
     pub pos: usize,
     pub layer: usize,

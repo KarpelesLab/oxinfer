@@ -219,7 +219,7 @@ impl Default for ChatOptions {
 }
 
 /// Where image generation is, for the progress callback.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
     /// Janus-Pro: image tokens sampled so far (of every image of the batch); JanusFlow: Euler
     /// steps done.

@@ -75,7 +75,7 @@ impl Dense {
 /// One text's embeddings: the dense vector, plus BGE-M3's lexical weights (token id, weight; one
 /// entry per distinct token) and multi-vector embeddings (one per token after the first) when
 /// the model has those heads.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Embedding {
     pub dense: Vec<f32>,
     pub sparse: Option<Vec<(u32, f32)>>,

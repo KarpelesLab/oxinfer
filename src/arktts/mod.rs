@@ -106,6 +106,16 @@ pub struct Voice {
     pub text: PathBuf,
 }
 
+impl Voice {
+    pub fn new(name: impl Into<String>, clip: impl Into<PathBuf>, text: impl Into<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            clip: clip.into(),
+            text: text.into(),
+        }
+    }
+}
+
 /// What a loaded model is.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -131,6 +141,16 @@ pub struct Reference {
     pub text: String,
     pub codes: Vec<u32>,
     pub frames: usize,
+}
+
+impl Reference {
+    pub fn new(text: impl Into<String>, codes: Vec<u32>, frames: usize) -> Self {
+        Self {
+            text: text.into(),
+            codes,
+            frames,
+        }
+    }
 }
 
 /// The frames the model wrote.

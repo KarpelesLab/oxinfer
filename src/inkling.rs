@@ -102,7 +102,7 @@ pub fn is_model_type(mt: &str) -> bool {
 /// times with shared weights. Every pass after the first restarts from the stream and the block
 /// states entering `start`, and its layers mix into their inputs messages read from the previous
 /// pass (`gate_rank`: the rank of the gates that mix them).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LoopConfig {
     pub start: usize,
     pub end: usize,

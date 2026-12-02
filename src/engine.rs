@@ -1143,7 +1143,7 @@ impl Default for ChatConfig {
 }
 
 /// A piece of the streamed reply.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Delta<'a> {
     /// The token just generated (None for the final flush of held-back text).
     pub token: Option<u32>,
@@ -1213,6 +1213,22 @@ pub struct Reply {
     /// With [`ChatConfig::logprobs`]: one entry per token of `tokens`.
     pub logprobs: Vec<TokenLogprob>,
     pub stats: Stats,
+}
+
+impl Reply {
+    /// A reply of this text, with no reasoning, tokens, tool calls, log-probabilities or
+    /// statistics.
+    pub fn new(text: impl Into<String>, finish: StopReason) -> Self {
+        Self {
+            text: text.into(),
+            thinking: String::new(),
+            tokens: Vec::new(),
+            finish,
+            tool_calls: Vec::new(),
+            logprobs: Vec::new(),
+            stats: Stats::default(),
+        }
+    }
 }
 
 /// Model family of a loaded engine.
