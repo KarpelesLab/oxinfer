@@ -13,6 +13,7 @@ use anyhow::{Result, bail};
 
 /// `vit_config.json` plus BAGEL's settings.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct VitConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,

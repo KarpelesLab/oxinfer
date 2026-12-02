@@ -26,6 +26,7 @@ pub const STRIDE: usize = 8;
 
 /// The front end's settings (`processor_config.json`, `feature_extractor`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct FeatureConfig {
     pub n_mels: usize,
     pub log_floor: f32,

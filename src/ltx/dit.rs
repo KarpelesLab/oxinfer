@@ -32,6 +32,7 @@ use anyhow::{Context, Result, bail};
 
 /// The transformer's sizes (the `config.transformer` object of the file's metadata).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DitConfig {
     pub layers: usize,
     pub heads: usize,

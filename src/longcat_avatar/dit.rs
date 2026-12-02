@@ -53,6 +53,7 @@ fn d_max_len() -> usize {
 
 /// `base_model/config.json`.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[non_exhaustive]
 pub struct DitConfig {
     pub in_channels: usize,
     pub out_channels: usize,

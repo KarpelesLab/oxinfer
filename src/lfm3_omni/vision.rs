@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 
 /// The tower's shape (`vision_config`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct VisionConfig {
     pub hidden: usize,
     pub inter: usize,

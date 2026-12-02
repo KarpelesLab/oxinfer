@@ -13,6 +13,7 @@ fn d_eps() -> f64 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct BertConfig {
     pub model_type: String,
     pub hidden_size: usize,

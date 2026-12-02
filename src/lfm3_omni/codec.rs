@@ -24,6 +24,7 @@ use std::path::Path;
 
 /// `config.json` of the codec.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CodecConfig {
     pub dim: usize,
     pub quantizer_dim: usize,

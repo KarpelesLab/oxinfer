@@ -77,6 +77,7 @@ fn d_routing() -> String {
 
 /// `config.json` of an Ergo checkpoint (the keys of the release).
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct ErgoConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,

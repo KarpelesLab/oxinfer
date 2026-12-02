@@ -330,6 +330,7 @@ fn stride_of(name: &str) -> Option<[usize; 3]> {
 
 /// The `vae` object of the file's `config` metadata.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct VaeConfig {
     pub latent_channels: usize,
     pub patch: usize,

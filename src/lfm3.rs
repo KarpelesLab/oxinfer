@@ -60,6 +60,7 @@ impl Lfm3Rope {
 
 /// The LFM3 keys of a config (`QwenConfig::lfm3`).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Lfm3Config {
     /// Conv kernel width (`conv_L_cache`: 7).
     pub kernel: usize,

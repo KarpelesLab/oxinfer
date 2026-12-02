@@ -32,6 +32,7 @@ pub enum Mlp {
 
 /// The fields of `NomicBertConfig` (a `GPT2Config`) that matter for inference, with its defaults.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct NomicBertConfig {
     pub hidden_size: usize,
     pub num_hidden_layers: usize,

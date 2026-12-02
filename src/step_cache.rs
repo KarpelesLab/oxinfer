@@ -100,6 +100,7 @@ impl TeaCache {
 
 /// TaylorSeer settings (the references' `cache_init`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TaylorSeerConfig {
     /// Highest derivative order kept (OmniGen2: 4, BAGEL: 6).
     pub max_order: usize,

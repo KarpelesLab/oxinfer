@@ -81,6 +81,7 @@ pub enum Block {
 /// The settings of a Nemotron-H model (`config.json`, the `text_config` / `llm_config` of a
 /// speech LM, or a GGUF header through [`gguf_config`]).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct NemotronConfig {
     pub hidden_size: usize,
     pub vocab_size: usize,

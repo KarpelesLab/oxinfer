@@ -22,6 +22,7 @@ use std::path::Path;
 
 /// `transformer/config.json`.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Config {
     pub in_channels: usize,
     pub out_channels: usize,

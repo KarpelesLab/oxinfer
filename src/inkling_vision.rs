@@ -27,6 +27,7 @@ use std::path::Path;
 const P: &str = "model.visual.";
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Inkling2VisionConfig {
     pub hidden_size: usize,
     pub num_hidden_layers: usize,

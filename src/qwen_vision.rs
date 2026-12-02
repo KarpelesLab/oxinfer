@@ -36,6 +36,7 @@ fn d2304() -> usize {
 
 /// `vision_config` of a Qwen3.5-family checkpoint.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[non_exhaustive]
 pub struct QwenVisionConfig {
     pub depth: usize,
     pub hidden_size: usize,
@@ -98,6 +99,7 @@ impl QwenVisionConfig {
 /// `video_preprocessor_config.json`, or the `image_processor` / `video_processor` entries of
 /// `processor_config.json`).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ProcessorConfig {
     /// `size.shortest_edge` / `size.longest_edge`: the pixel budget (all frames of a video
     /// together for the video processor).
@@ -205,6 +207,7 @@ impl ProcessorConfig {
 
 /// Multimodal settings of a Qwen3.5-family checkpoint.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct QwenMmConfig {
     pub vision: QwenVisionConfig,
     pub image: ProcessorConfig,

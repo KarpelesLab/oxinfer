@@ -22,6 +22,7 @@ fn d_vocab() -> usize {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[non_exhaustive]
 pub struct RopeParams {
     pub rope_theta: f64,
     #[serde(default)]
@@ -32,6 +33,7 @@ pub struct RopeParams {
 
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
+#[non_exhaustive]
 pub struct TextConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -519,6 +521,7 @@ pub struct RopeScaling {
 /// plain Qwen3 transformer (`model_type` "qwen3": full attention only, ungated, plain RMSNorm).
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
+#[non_exhaustive]
 pub struct QwenConfig {
     pub hidden_size: usize,
     /// Dense MLP width (absent in MoE configs).
@@ -775,6 +778,7 @@ pub struct MiniMaxSparse {
 /// into blocks of `block` positions by their maximum score, the `topk` best blocks plus the `local`
 /// ones ending at the query attended.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
 pub struct IndexerConfig {
     pub heads: usize,
     pub dim: usize,
@@ -1090,6 +1094,7 @@ fn d_ml4_dense() -> usize {
 
 /// YaRN RoPE parameters of Mistral Large 4 (`rope_parameters`).
 #[derive(Debug, Clone, Deserialize, Default)]
+#[non_exhaustive]
 pub struct YarnParams {
     #[serde(default = "d_ml4_theta")]
     pub rope_theta: f64,
@@ -1123,6 +1128,7 @@ fn d_ml4_theta() -> f64 {
 /// MoE. Defaults are transformers'; a GGUF header is mapped onto the same fields
 /// (`gguf::Header::config_json`).
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct Mistral4Config {
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -1340,6 +1346,7 @@ fn d_ds41_pad() -> u32 {
 /// [`crate::deepseek4`]. DeepSeek V4.1 (`deepseek_v41`) is read from the `text_config` of its
 /// `config.json` into the same struct, with `v41` set and the fields after it.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct DeepSeek4Config {
     pub hidden_size: usize,
     pub num_hidden_layers: usize,
@@ -1454,6 +1461,7 @@ pub struct DeepSeek4Config {
 /// [`DeepSeek4Config`] (which then describe its HCA layers), from the keys of its `config.json`;
 /// see `crate::deepseek4` (`ernie5.rs`).
 #[derive(Debug, Clone, Deserialize, Default)]
+#[non_exhaustive]
 pub struct Ernie5Config {
     /// Per layer, the MTP layers after the model's: an MLA layer with the DSA indexer (a
     /// `compress_ratios` entry of 0 or less; such a layer has ratio 0 in
@@ -1547,6 +1555,7 @@ impl Ernie5Config {
 /// The `vision_config` of DeepSeek V4.1: a ViT with 2D RoPE and SwiGLU MLPs, whose patches the
 /// aligner merges `downsample_ratio` x `downsample_ratio`.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[non_exhaustive]
 pub struct Ds41VisionConfig {
     pub num_hidden_layers: usize,
     pub hidden_size: usize,

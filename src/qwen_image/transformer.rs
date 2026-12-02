@@ -44,6 +44,7 @@ fn daxes() -> [usize; 3] {
 
 /// `transformer/config.json`.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct TransformerConfig {
     #[serde(default = "d2")]
     pub patch_size: usize,

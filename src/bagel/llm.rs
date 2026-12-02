@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 
 /// `llm_config.json` (a transformers `Qwen2Config`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct LlmConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,

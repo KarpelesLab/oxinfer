@@ -57,6 +57,7 @@ fn for_rows(y: &mut [f32], c: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
 
 /// `config.json` of a SNAC checkpoint.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct SnacConfig {
     pub sampling_rate: u32,
     pub encoder_dim: usize,

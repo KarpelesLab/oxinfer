@@ -103,6 +103,7 @@ pub fn is_model_type(mt: &str) -> bool {
 /// states entering `start`, and its layers mix into their inputs messages read from the previous
 /// pass (`gate_rank`: the rank of the gates that mix them).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
 pub struct LoopConfig {
     pub start: usize,
     pub end: usize,
@@ -132,6 +133,7 @@ pub struct Heads {
 /// The settings of an Inkling-2 text decoder (`text_config`, in the release's spelling or in
 /// transformers').
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Inkling2Config {
     pub hidden_size: usize,
     pub num_hidden_layers: usize,

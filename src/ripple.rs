@@ -57,6 +57,7 @@ fn d_kv() -> usize {
 
 /// `config.json` of a Ripple checkpoint (`RicursiveConfig`).
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct RippleConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,

@@ -24,6 +24,7 @@ use anyhow::{Result, bail};
 
 /// The approximator's sizes (`approximator_*` of `transformer/config.json`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ApproxConfig {
     /// Input width: a quarter for the timestep, a quarter for the guidance value, half for the
     /// modulation index.

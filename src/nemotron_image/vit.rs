@@ -26,6 +26,7 @@ use serde_json::Value;
 
 /// `config.json` of the tokenizer.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct VitConfig {
     pub patch: usize,
     pub width: usize,

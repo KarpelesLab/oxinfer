@@ -67,6 +67,7 @@ pub fn is_model_type(mt: &str) -> bool {
 
 /// The settings of an Unlimited-OCR-2 checkpoint (`config.json`).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OcrConfig {
     pub hidden_size: usize,
     pub num_hidden_layers: usize,

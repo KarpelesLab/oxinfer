@@ -27,6 +27,7 @@ fn d_act() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct ModernBertConfig {
     pub hidden_size: usize,
     pub num_hidden_layers: usize,

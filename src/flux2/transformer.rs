@@ -28,6 +28,7 @@ use std::path::Path;
 
 /// `transformer/config.json` (diffusers defaults for missing keys: FLUX.2 \[dev\]'s).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Config {
     /// Channels of a latent token (the VAE's 32 in 2 x 2 patches: 128).
     pub in_channels: usize,

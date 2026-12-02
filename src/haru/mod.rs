@@ -77,6 +77,7 @@ impl Default for HaruOptions {
 /// The DRY penalty of the text stream: a token that would extend a sequence which already
 /// occurred is penalized by `multiplier * base^(match length - allowed_length)`.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DryConfig {
     pub multiplier: f32,
     pub base: f32,

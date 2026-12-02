@@ -38,6 +38,7 @@ fn d1000() -> f32 {
 
 /// `transformer/config.json`.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct TransformerConfig {
     #[serde(default = "d2")]
     pub patch_size: usize,

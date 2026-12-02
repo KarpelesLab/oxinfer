@@ -56,6 +56,7 @@ fn dtrue() -> bool {
 
 /// `transformer/config.json` of a `QwenImage21Transformer2DModel`.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct Config21 {
     #[serde(default = "d1")]
     pub patch_size: usize,

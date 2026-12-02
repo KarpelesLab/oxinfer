@@ -18,6 +18,7 @@ use crate::kernels::*;
 use crate::safetensors::ModelFiles;
 use anyhow::{Context, Result, bail};
 
+#[non_exhaustive]
 pub struct VaeConfig {
     pub latent_channels: usize,
     pub dim: usize,

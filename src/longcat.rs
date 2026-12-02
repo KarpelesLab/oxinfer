@@ -76,6 +76,7 @@ pub fn arch_model_type(raw: &Value) -> Option<&'static str> {
 
 /// The sparse-attention indexer (`index_*`).
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct IndexConfig {
     pub n_heads: usize,
     pub head_dim: usize,
@@ -93,6 +94,7 @@ pub struct IndexConfig {
 
 /// The n-gram embedding (`oe_*` / `ngram_*`).
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct OeConfig {
     /// The base table size `m = int(vocab * ratio)`: table `i` has `m + 2 i + 1` rows.
     pub m: usize,
@@ -115,6 +117,7 @@ impl OeConfig {
 
 /// The settings of a LongCat text model (the root of its config.json).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LongcatConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,

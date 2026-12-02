@@ -41,6 +41,7 @@ fn d_gelu() -> String {
 
 /// The fields of a Whisper `config.json` the model needs.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct WhisperConfig {
     pub d_model: usize,
     pub encoder_layers: usize,

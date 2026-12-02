@@ -33,6 +33,7 @@ use anyhow::{Context, Result, bail};
 
 /// The drafter's shapes.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct InkDraftConfig {
     pub hidden: usize,
     pub n_layers: usize,

@@ -34,6 +34,7 @@ fn d_theta100() -> f64 {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[allow(dead_code)]
+#[non_exhaustive]
 pub struct VisionConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -102,6 +103,7 @@ fn d_true() -> bool {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[allow(dead_code)]
+#[non_exhaustive]
 pub struct AudioConfig {
     #[serde(default = "d1024")]
     pub hidden_size: usize,
@@ -136,6 +138,7 @@ pub struct AudioConfig {
 /// Top-level multimodal settings: tower configs and placeholder token ids.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
+#[non_exhaustive]
 pub struct MmConfig {
     pub vision: Option<VisionConfig>,
     pub audio: Option<AudioConfig>,

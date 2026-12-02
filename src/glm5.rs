@@ -70,6 +70,7 @@ pub fn is_model_type(mt: &str) -> bool {
 /// The settings of a GLM-5.3 text model (`text_config` of a `glm5_next` checkpoint, the root of a
 /// `glm_moe_dsa` one, or a GGUF header through [`gguf_config`]).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Glm5Config {
     pub hidden_size: usize,
     pub num_hidden_layers: usize,

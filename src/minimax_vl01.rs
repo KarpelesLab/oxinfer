@@ -23,6 +23,7 @@ use std::path::Path;
 
 /// The settings of a MiniMax-VL-01 checkpoint (`config.json` of `minimax_vl_01`).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Vl01Config {
     pub hidden: usize,
     pub layers: usize,

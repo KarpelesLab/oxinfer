@@ -112,6 +112,7 @@ pub const TAG_TEXT: u8 = 1;
 pub const TAG_AUDIO: u8 = 2;
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DitConfig {
     pub hidden: usize,
     pub layers: usize,

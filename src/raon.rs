@@ -65,6 +65,7 @@ fn d_true() -> bool {
 /// `rda_config`: which layers are RDA (1-based layer numbers; the others are MLA) and the RDA
 /// shapes.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[non_exhaustive]
 pub struct RdaConfig {
     #[serde(default)]
     pub num_heads: Option<usize>,
@@ -81,6 +82,7 @@ pub struct RdaConfig {
 
 /// `config.json` of a Raon-1 nano checkpoint (`Raon1NanoConfig`).
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct RaonConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,

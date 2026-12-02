@@ -45,6 +45,7 @@ fn d_frame() -> usize {
 
 /// `config.json` of an `arktts` model.
 #[derive(Clone, Debug, Deserialize, Default)]
+#[non_exhaustive]
 pub struct LmConfig {
     pub vocab_size: usize,
     pub dim: usize,

@@ -42,6 +42,7 @@ pub const FOCAL_REPO: &str = "apple/DepthPro2-focal";
 
 /// `config.json` of a Depth Pro 2 size.
 #[derive(Clone, Debug, Deserialize, Default)]
+#[non_exhaustive]
 pub struct DepthConfig {
     pub backbone_preset: String,
     pub reassembled_blocks: Vec<usize>,

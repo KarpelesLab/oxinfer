@@ -90,6 +90,7 @@ pub const MODELS: &[(&str, &[&str], bool)] = &[
 /// The constructor arguments of a checkpoint's `HTDemucs` (the reference's defaults where the
 /// checkpoint gives none).
 #[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
 pub struct DemucsConfig {
     pub sources: Vec<String>,
     pub audio_channels: usize,

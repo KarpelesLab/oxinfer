@@ -37,6 +37,7 @@ use std::sync::Mutex;
 
 /// `config.json` of the transformer (the release's defaults where a key is missing).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Config {
     pub dim: usize,
     pub ffn_dim: usize,

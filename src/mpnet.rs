@@ -24,6 +24,7 @@ fn d_buckets() -> usize {
 const MAX_DISTANCE: usize = 128;
 
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct MpnetConfig {
     pub hidden_size: usize,
     pub num_hidden_layers: usize,

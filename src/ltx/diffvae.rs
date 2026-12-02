@@ -29,6 +29,7 @@ use anyhow::{Context, Result, bail};
 
 /// The decoder's configuration (`config` metadata, `vae.decoder`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DiffVaeConfig {
     pub in_channels: usize,
     pub out_channels: usize,

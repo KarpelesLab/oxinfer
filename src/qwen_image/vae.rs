@@ -50,6 +50,7 @@ fn dtd() -> Vec<bool> {
 
 /// `vae/config.json`.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[non_exhaustive]
 pub struct VaeConfig {
     #[serde(default = "d96")]
     pub base_dim: usize,

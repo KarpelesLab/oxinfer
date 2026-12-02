@@ -76,6 +76,7 @@ fn d_time() -> String {
 
 /// The architecture, from the checkpoint's `config` metadata (`VoiceIsolatorConfig`).
 #[derive(Clone, Debug, Deserialize, Default)]
+#[non_exhaustive]
 pub struct IsolatorConfig {
     pub width: usize,
     pub block_types: Vec<String>,

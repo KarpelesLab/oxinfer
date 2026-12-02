@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 /// The `language_config` of a Janus checkpoint, with `transformers.LlamaConfig`'s defaults for
 /// what it leaves out (the 7B config lists only the layer count and vocabulary).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct LlamaConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,

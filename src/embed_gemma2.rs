@@ -27,6 +27,7 @@ use serde_json::Value;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct EmbGemma2Config {
     /// Width of the encoder (512).
     pub width: usize,

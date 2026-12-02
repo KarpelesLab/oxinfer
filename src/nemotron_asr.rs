@@ -62,6 +62,7 @@ const LOG_GUARD: f32 = 1.0 / 16_777_216.0;
 
 /// A NeMo `TransformerEncoder`.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct EncoderConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -76,6 +77,7 @@ pub struct EncoderConfig {
 
 /// The settings of the audio side (`config.json` of a `nemo_speechlm` checkpoint).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct SpeechConfig {
     pub sample_rate: usize,
     pub n_fft: usize,

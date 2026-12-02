@@ -28,6 +28,7 @@ use std::path::Path;
 
 /// `audio_vae/config.json`, or the `minimax_h3_audio_vae` header entry of ComfyUI's single file.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct AudioVaeConfig {
     pub latent_channels: usize,
     pub sampling_rate: u32,

@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 /// The tower and projector shapes.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct PixtralConfig {
     pub hidden_size: usize,
     pub intermediate_size: usize,
