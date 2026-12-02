@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.31](https://github.com/KarpelesLab/oxinfer/compare/v0.0.30...v0.0.31) - 2026-12-02
+
+### Added
+
+- *(unlimited-svg)* baidu/Unlimited-SVG, an image redrawn as SVG
+- *(advisor)* Qwen3.5-4B and Qwen3.5-4B-Base in the catalog
+- *(kandinsky-sr)* command line, server route and catalog entry
+- *(kandinsky-sr)* Kandinsky ImageSR 2.0 super-resolution pipeline
+- *(api)* constructors and Default for the public option, input and result structs
+
+### Fixed
+
+- *(server)* a request cancelled before it generates produces no tokens
+- *(cli)* say when a Qwen-family folder has no chat template
+- *(tokenizer)* take the added tokens only tokenizer_config.json lists
+
+### Other
+
+- *(unlimited-svg)* the model page, the model table, verification
+- *(qwen)* Qwen3.5-4B and its Base model, and what adapts them here
+- *(kandinsky-sr)* Kandinsky ImageSR 2.0
+- *(api)* option, request, info and result structs are non_exhaustive
+- *(api)* model configuration structs are non_exhaustive
+- *(api)* public enums that can grow are non_exhaustive
+- the audio models on an x86-64 CPU
+- *(audio)* the resampler's dot products at the vector width
+- *(demucs)* the transformer's attention on the blocked kernel
+- *(snac)* layer buffers reused, Snake copies in its tasks
+- *(voice-isolator)* temporaries kept, loops at the vector width
+- *(attention)* AVX-512 tiles and vectorized exponentials
+- *(arktts)* the codec's convolutions sum 16 lanes with AVX-512
+- *(audio)* the speech resampler tabulates its kernels
+
 ## [0.0.30](https://github.com/KarpelesLab/oxinfer/compare/v0.0.29...v0.0.30) - 2026-12-02
 
 ### Added
