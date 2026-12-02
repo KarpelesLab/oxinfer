@@ -44,7 +44,9 @@
 //! for the large ones), the attention uses the shared dot-product and weighted-sum kernels.
 
 use crate::ggml::{GgmlType, GgufMatrix};
-use crate::kernels::{ScratchScope, dots, fast_exp, for_chunks, recycle, scratch, scratch_zeroed, softmax_inplace, weighted_values, wide};
+use crate::kernels::{
+    ScratchScope, dots, fast_exp, for_chunks, recycle, scratch, scratch_zeroed, softmax_inplace, weighted_values, wide, wide_fn,
+};
 use crate::model::{Lin, linear};
 use crate::platform::DevicePref;
 use crate::torch::{PyValue, TorchTensor};
@@ -467,22 +469,11 @@ fn map_inplace(x: &mut [f32], f: impl Fn(f32) -> f32 + Sync) {
     for_chunks(x, 16384, x.len() > 32768, |_, c| wide(|| c.iter_mut().for_each(|v| *v = f(*v))));
 }
 
-/// GELU with the exact erf (`F.gelu`), in f32 at the CPU's vector width: erfc by the Numerical
-/// Recipes Chebyshev fit ([`crate::sd::ops::erf`] evaluates the same fit in f64, one value at a
-/// time; the two agree within 3e-7 of the result's scale, see the tests).
+/// GELU with the exact erf (`F.gelu`), in f32 at the CPU's vector width
+/// ([`crate::sd::ops::gelu_erf_f32`]).
 #[inline(always)]
 fn gelu(x: f32) -> f32 {
-    let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
-    let t = 1.0 / (1.0 + 0.5 * z);
-    let p = -z * z - 1.265_512_2
-        + t * (1.000_023_7
-            + t * (0.374_091_96
-                + t * (0.096_784_18
-                    + t * (-0.186_288_06
-                        + t * (0.278_868_08 + t * (-1.135_204 + t * (1.488_515_9 + t * (-0.822_152_25 + t * 0.170_872_77))))))));
-    // erfc(|x| / sqrt 2); below fast_exp's range it is 0 to f32 anyway.
-    let y = if p < -87.0 { 0.0 } else { t * fast_exp(p) };
-    0.5 * x * if x >= 0.0 { 2.0 - y } else { y }
+    crate::sd::ops::gelu_erf_f32(x)
 }
 
 fn gelu_inplace(x: &mut [f32]) {
@@ -506,16 +497,24 @@ fn glu(x: &[f32], c2: usize) -> Vec<f32> {
     let mut y = scratch(rows * c);
     let rb = row_block(c2);
     for_chunks(&mut y, rb * c, rows * c2 > 32768, |i, block| {
-        wide(|| {
-            for (j, o) in block.chunks_mut(c).enumerate() {
-                let (a, b) = x[(i * rb + j) * c2..][..c2].split_at(c);
-                for ((o, &a), &b) in o.iter_mut().zip(a).zip(b) {
-                    *o = a / (1.0 + fast_exp(-b));
-                }
-            }
-        })
+        glu_rows(block, &x[i * rb * c2..][..block.len() * 2], c)
     });
     y
+}
+
+wide_fn!(
+    /// [`glu`] of the `2 c`-wide rows of `x` into the `c`-wide rows of `y`.
+    fn glu_rows(y: &mut [f32], x: &[f32], c: usize) = glu_rows_body
+);
+
+#[inline(always)]
+fn glu_rows_body(y: &mut [f32], x: &[f32], c: usize) {
+    for (o, r) in y.chunks_mut(c).zip(x.chunks(2 * c)) {
+        let (a, b) = r.split_at(c);
+        for ((o, &a), &b) in o.iter_mut().zip(a).zip(b) {
+            *o = a / (1.0 + fast_exp(-b));
+        }
+    }
 }
 
 /// `x[r] += scale * y[r]` for rows of `scale.len()` channels (a LayerScale'd residual).
@@ -524,17 +523,33 @@ fn add_scaled(x: &mut [f32], y: &[f32], scale: &[f32]) {
     let c = scale.len();
     let rb = row_block(c);
     for_chunks(x, rb * c, x.len() > 32768, |i, block| {
-        for (j, o) in block.chunks_mut(c).enumerate() {
-            let r = &y[(i * rb + j) * c..][..c];
-            for k in 0..c {
-                o[k] += scale[k] * r[k];
-            }
-        }
+        add_scaled_rows(block, &y[i * rb * c..][..block.len()], scale)
     });
 }
 
-/// Sum and sum of squares in f64 (four lanes).
-fn sums(s: &[f32]) -> (f64, f64) {
+wide_fn!(
+    /// [`add_scaled`] over a block of rows.
+    fn add_scaled_rows(x: &mut [f32], y: &[f32], scale: &[f32]) = add_scaled_rows_body
+);
+
+#[inline(always)]
+fn add_scaled_rows_body(x: &mut [f32], y: &[f32], scale: &[f32]) {
+    let c = scale.len();
+    for (o, r) in x.chunks_mut(c).zip(y.chunks(c)) {
+        for ((o, &r), &s) in o.iter_mut().zip(r).zip(scale) {
+            *o += s * r;
+        }
+    }
+}
+
+wide_fn!(
+    /// Sum and sum of squares in f64 (four lanes, which AVX2 holds in one register: the same
+    /// sums as the baseline build's two registers of two).
+    fn sums(s: &[f32]) -> (f64, f64) = sums_body
+);
+
+#[inline(always)]
+fn sums_body(s: &[f32]) -> (f64, f64) {
     let (mut a, mut q) = ([0f64; 4], [0f64; 4]);
     let (c4, tail) = s.as_chunks::<4>();
     for c in c4 {
@@ -643,33 +658,57 @@ fn group_norm(d: &mut [f32], c: usize, groups: usize, per: usize, a: &Affine) {
         })
         .collect();
     for_chunks(d, rb * c, rows * c > 32768, |i, block| {
-        for (j, row) in block.chunks_mut(c).enumerate() {
-            let key = ((i * rb + j) % per) * groups;
-            for g in 0..groups {
-                let (mean, inv) = mi[key + g];
-                for k in g * cg..(g + 1) * cg {
-                    row[k] = (row[k] - mean) * inv * a.w[k] + a.b[k];
-                }
+        group_norm_rows(block, i * rb, per, groups, &mi, &a.w, &a.b)
+    });
+}
+
+wide_fn!(
+    /// The affine step of [`group_norm`] over a block of rows starting at row `r0`: `mi` holds
+    /// (mean, 1 / deviation) per (sample, group).
+    fn group_norm_rows(block: &mut [f32], r0: usize, per: usize, groups: usize, mi: &[(f32, f32)], w: &[f32], b: &[f32]) = group_norm_rows_body
+);
+
+#[inline(always)]
+fn group_norm_rows_body(block: &mut [f32], r0: usize, per: usize, groups: usize, mi: &[(f32, f32)], w: &[f32], b: &[f32]) {
+    let c = w.len();
+    let cg = c / groups;
+    for (j, row) in block.chunks_mut(c).enumerate() {
+        let key = ((r0 + j) % per) * groups;
+        for g in 0..groups {
+            let (mean, inv) = mi[key + g];
+            let (row, w, b) = (&mut row[g * cg..(g + 1) * cg], &w[g * cg..(g + 1) * cg], &b[g * cg..(g + 1) * cg]);
+            for ((v, &w), &b) in row.iter_mut().zip(w).zip(b) {
+                *v = (*v - mean) * inv * w + b;
             }
         }
-    });
+    }
 }
 
 /// `torch.nn.LayerNorm(c)` (eps 1e-5) of every row.
 fn layer_norm(d: &mut [f32], c: usize, a: &Affine) {
     let _p = crate::prof::phase(2, "demucs norm");
     let rb = row_block(c);
-    for_chunks(d, rb * c, d.len() > 32768, |_, block| {
-        for row in block.chunks_mut(c) {
-            let n = c as f32;
-            let mean = row.iter().sum::<f32>() / n;
-            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
-            let inv = 1.0 / (var + 1e-5).sqrt();
-            for ((v, &w), &b) in row.iter_mut().zip(&a.w).zip(&a.b) {
-                *v = (*v - mean) * inv * w + b;
-            }
+    for_chunks(d, rb * c, d.len() > 32768, |_, block| layer_norm_rows(block, &a.w, &a.b));
+}
+
+wide_fn!(
+    /// [`layer_norm`] over a block of rows (the sums in order, as before: only the affine step
+    /// is wider).
+    fn layer_norm_rows(block: &mut [f32], w: &[f32], b: &[f32]) = layer_norm_rows_body
+);
+
+#[inline(always)]
+fn layer_norm_rows_body(block: &mut [f32], w: &[f32], b: &[f32]) {
+    let c = w.len();
+    for row in block.chunks_mut(c) {
+        let n = c as f32;
+        let mean = row.iter().sum::<f32>() / n;
+        let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+        let inv = 1.0 / (var + 1e-5).sqrt();
+        for ((v, &w), &b) in row.iter_mut().zip(w).zip(b) {
+            *v = (*v - mean) * inv * w + b;
         }
-    });
+    }
 }
 
 /// A convolution as a matmul over gathered taps: output `(to, fo)` reads the inputs at
@@ -860,13 +899,24 @@ impl ConvT {
                 bias(row);
             });
         } else {
-            for t in 0..x.t {
-                let src = &y[t * kc..][..kc];
-                for (v, &a) in out.d[t * s * co..][..kc].iter_mut().zip(src) {
-                    *v += a;
+            // Output position `p` takes tap `p - t * s` of each input `t` whose kernel covers it,
+            // in the order of `t` (the order of the sums when the inputs are walked instead).
+            let (nt, np) = (x.t, out.t);
+            let pb = (16384 / co).max(1);
+            for_chunks(&mut out.d, pb * co, np * co > 32768, |i, block| {
+                for (j, row) in block.chunks_mut(co).enumerate() {
+                    let p = i * pb + j;
+                    let t_lo = (p + 1).saturating_sub(k).div_ceil(s);
+                    let t_hi = (p / s).min(nt - 1);
+                    for t in t_lo..=t_hi {
+                        let src = &y[t * kc + (p - t * s) * co..][..co];
+                        for (v, &a) in row.iter_mut().zip(src) {
+                            *v += a;
+                        }
+                    }
                 }
-            }
-            bias(&mut out.d);
+                bias(block);
+            });
         }
         recycle(y);
         out
@@ -1235,6 +1285,10 @@ struct Mha {
     heads: usize,
 }
 
+/// Queries times keys from which [`Mha::fwd`] takes the blocked attention (a released model's
+/// segment has 1344 and 2688 tokens; a query against every key, one at a time, below).
+const BLOCKED_ATTENTION: usize = 256 * 256;
+
 impl Mha {
     fn load(st: &mut State, p: &str, c: usize, heads: usize) -> Result<Self> {
         let (w, shape) = st.take(&format!("{p}.in_proj_weight"))?;
@@ -1259,10 +1313,27 @@ impl Mha {
         let (nq, nk, heads) = (query.len() / c, key.len() / c, self.heads);
         let hd = c / heads;
         let mut q = self.q.fwd(query, nq);
-        let scale = 1.0 / (hd as f32).sqrt();
-        map_inplace(&mut q, |v| v * scale);
         let kv = self.kv.fwd(key, nk);
         let pa = crate::prof::phase(3, "demucs attention");
+        if nq * nk >= BLOCKED_ATTENTION {
+            // The blocked attention of `sd::ops`: a task per head and 32 queries, the scores and
+            // the weighted values as products on the GEMM tiles over blocks of 64 keys (16 x 16
+            // with AVX-512), the softmax's exponentials at the vector width. It takes the keys
+            // and the values apart, and scales the queries itself.
+            let mut kh = scratch(nk * c);
+            let mut vh = scratch(nk * c);
+            for_chunks(&mut kh, c, nk > 64, |j, row| row.copy_from_slice(&kv[j * 2 * c..][..c]));
+            for_chunks(&mut vh, c, nk > 64, |j, row| row.copy_from_slice(&kv[j * 2 * c + c..][..c]));
+            let o = crate::sd::ops::attention_fast_cpu(&q, &kh, &vh, nq, nk, heads, hd);
+            drop(pa);
+            let y = self.out.fwd(&o, nq);
+            for v in [q, kv, kh, vh] {
+                recycle(v);
+            }
+            return y;
+        }
+        let scale = 1.0 / (hd as f32).sqrt();
+        map_inplace(&mut q, |v| v * scale);
         // Keys and values per head, each head's rows together.
         let mut kh = scratch(nk * c);
         let mut vh = scratch(nk * c);
