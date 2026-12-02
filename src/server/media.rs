@@ -378,7 +378,16 @@ const EXTRA_KEYS: &[&str] = &[
     "structure",
     "system_prompt",
     "max_tokens",
+    // Kandinsky ImageSR.
+    "scale",
+    "upscale_factor",
+    "creativity",
+    "one_step_t",
+    "overlap",
 ];
+
+/// The keys of [`EXTRA_KEYS`] that Kandinsky ImageSR reads.
+const SR_KEYS: &[&str] = &["scale", "upscale_factor", "creativity", "one_step_t", "overlap"];
 
 /// The keys of [`EXTRA_KEYS`] that Nemotron-Labs-Image reads (the others are MOSS-Image's).
 const NEMO_KEYS: &[&str] = &[
@@ -795,7 +804,8 @@ fn generate_images(
                     (p.width, p.height) = (w, h);
                 }
                 p.seed = seed;
-                for (k, v) in job.extra.iter().filter(|(k, _)| !NEMO_KEYS.contains(&k.as_str())) {
+                let moss = |k: &str| !NEMO_KEYS.contains(&k) && !SR_KEYS.contains(&k);
+                for (k, v) in job.extra.iter().filter(|(k, _)| moss(k)) {
                     p.set(k, &setting(v))?;
                 }
                 let (img, _) = pipe.generate(&p, &mut |k, n| {
@@ -863,6 +873,25 @@ fn generate_images(
                 let img = pipe.generate(&p, &mut |k, n| {
                     step(k, n);
                 })?;
+                (img.width, img.height, img.rgb)
+            }
+            ImageModel::KandinskySr(pipe) => {
+                // The uploaded image at `scale` times its size (the route's `prompt` and
+                // `size` are not read: the model takes no text, and the scale sets the size).
+                let Some(image) = first else {
+                    bail!("Kandinsky ImageSR upscales an image: send it to /v1/images/edits");
+                };
+                if job.images.len() > 1 {
+                    bail!("Kandinsky ImageSR takes one image");
+                }
+                if job.steps.is_some() || job.guidance.is_some() || job.negative.is_some() || job.strength.is_some() {
+                    bail!("Kandinsky ImageSR runs one pass per tile without text: leave steps, guidance, negative_prompt and strength out");
+                }
+                let mut p = pipe.params();
+                for (k, v) in job.extra.iter().filter(|(k, _)| SR_KEYS.contains(&k.as_str())) {
+                    p.set(k, &setting(v))?;
+                }
+                let (img, _) = pipe.upscale(image, &p, &mut step)?;
                 (img.width, img.height, img.rgb)
             }
             ImageModel::Janus(_) | ImageModel::NemotronImage(_) => unreachable!(),

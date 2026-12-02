@@ -1807,6 +1807,76 @@ fn flux2_images_and_edits() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Kandinsky ImageSR on the image routes (the tiny random bundle, 64-pixel tiles): an upload
+/// to `/v1/images/edits` comes back at `scale` times its size, a tile per progress event;
+/// `/v1/images/generations` has no image to upscale.
+#[test]
+fn kandinsky_sr_upscales_an_upload() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-kandinsky-sr-tiny-srv-{}", std::process::id()));
+    oxinfer::kandinsky_sr::tiny::write_tiny_release(&dir, true).unwrap();
+    let s = serve(&format!("model=sr={},device=cpu", dir.display()));
+    let a = s.addr();
+    let (_, body) = request(a, "GET", "/v1/models/sr", "");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["kind"], "image", "{body}");
+    let edit = |fields: &[(&str, &str)]| {
+        let mut raw = Vec::new();
+        for (k, v) in fields {
+            raw.extend_from_slice(format!("--B\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        }
+        raw.extend_from_slice(
+            b"--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n",
+        );
+        let rgb: Vec<u8> = (0..30 * 16 * 3).map(|i| (i * 7 % 251) as u8).collect();
+        raw.extend_from_slice(&oxinfer::png::encode_rgb(30, 16, &rgb));
+        raw.extend_from_slice(b"\r\n--B--\r\n");
+        let mut c = std::net::TcpStream::connect(a).unwrap();
+        write!(
+            c,
+            "POST /v1/images/edits HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            raw.len()
+        )
+        .unwrap();
+        c.write_all(&raw).unwrap();
+        let mut out = Vec::new();
+        c.read_to_end(&mut out).unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    // The default scale, x4: 16-pixel tiles at a stride of 12 over 30 x 16 pixels, 3 tiles.
+    let text = edit(&[("model", "sr"), ("prompt", ""), ("stream", "true")]);
+    assert_eq!(text.matches("\"stage\":\"generating\"").count(), 3, "{text}");
+    assert!(
+        text.contains("event: image_edit.completed") && text.contains("\"size\":\"120x64\""),
+        "{text}"
+    );
+    // x2 at another creativity level.
+    let text = edit(&[
+        ("model", "sr"),
+        ("prompt", "ignored"),
+        ("stream", "true"),
+        ("scale", "2"),
+        ("creativity", "6"),
+    ]);
+    assert!(
+        text.contains("event: image_edit.completed") && text.contains("\"size\":\"60x32\""),
+        "{text}"
+    );
+    // A timestep without tables, and settings the model does not have.
+    let text = edit(&[("model", "sr"), ("prompt", ""), ("one_step_t", "0.2")]);
+    assert!(
+        text.contains(" 500 ") && text.contains("not one this model has tables for"),
+        "{text}"
+    );
+    let text = edit(&[("model", "sr"), ("prompt", ""), ("steps", "4")]);
+    assert!(text.contains(" 500 ") && text.contains("leave steps"), "{text}");
+    // No image: nothing to upscale.
+    let req = json!({"model": "sr", "prompt": "a red fox"});
+    let (st, body) = request(a, "POST", "/v1/images/generations", &req.to_string());
+    assert_eq!(st, 500, "{body}");
+    assert!(body.contains("/v1/images/edits"), "{body}");
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Decodes a WAV body: (sample rate, samples).
 fn wav(bytes: &[u8]) -> (u32, usize) {
     assert_eq!(&bytes[..4], b"RIFF");

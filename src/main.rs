@@ -42,6 +42,7 @@ mod haru_cli;
 mod heretic_cli;
 mod intervene_cli;
 mod janus_cli;
+mod kandinsky_sr_cli;
 #[cfg(feature = "server")]
 mod keys_cli;
 mod lfm3_omni_cli;
@@ -270,6 +271,8 @@ struct Args {
     flux: flux_cli::FluxArgs,
     // FLUX.2.
     flux2: flux2_cli::Flux2Args,
+    // Kandinsky ImageSR.
+    ksr: kandinsky_sr_cli::KsrArgs,
     moss: moss_image_cli::MossArgs,
     // Nemotron-Labs-Image.
     nemo_image: nemotron_image_cli::NemoImageArgs,
@@ -758,6 +761,7 @@ fn usage() -> ! {
     eprintln!("\n{}", intervene_cli::USAGE);
     eprintln!("\n{}", flux_cli::USAGE);
     eprintln!("\n{}", flux2_cli::USAGE);
+    eprintln!("\n{}", kandinsky_sr_cli::USAGE);
     eprintln!("{}", sd3_cli::USAGE);
     eprintln!("{}", bagel_cli::USAGE);
     #[cfg(feature = "server")]
@@ -931,6 +935,7 @@ fn parse_args() -> Result<Args> {
         iv: Default::default(),
         flux: Default::default(),
         flux2: Default::default(),
+        ksr: Default::default(),
         moss: Default::default(),
         nemo_image: Default::default(),
         avatar: Default::default(),
@@ -1292,6 +1297,7 @@ fn parse_args() -> Result<Args> {
             _ if a.ltx.parse(&k, &mut val)? => {}
             _ if a.flux.parse(&k, &mut val)? => {}
             _ if a.flux2.parse(&k, &mut val)? => {}
+            _ if a.ksr.parse(&k, &mut val)? => {}
             _ if a.sd3.parse(&k, &mut val)? => {}
             _ if a.bagel.parse(&k, &mut val)? => {}
             _ if a.ocr.parse(&k, &mut val)? => {}
@@ -2131,6 +2137,9 @@ fn run(mut args: Args) -> Result<()> {
     }
     if flux2_cli::wants(&args) {
         return flux2_cli::run(&args);
+    }
+    if kandinsky_sr_cli::wants(&args) {
+        return kandinsky_sr_cli::run(&args);
     }
     if oxinfer::flux::is_flux_dir(&args.model)
         || oxinfer::flux::is_flux_gguf(&args.model)

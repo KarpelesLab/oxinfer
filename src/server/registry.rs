@@ -84,6 +84,8 @@ pub(crate) enum ImageKind {
     Sd3,
     /// MiniMax-H3-Image.
     H3Image,
+    /// Kandinsky ImageSR (super-resolution of an uploaded image).
+    KandinskySr,
 }
 
 /// An embedding model with the checkpoint it borrows.
@@ -108,6 +110,7 @@ pub(crate) enum ImageModel {
     NemotronImage(crate::nemotron_image::NemotronImage),
     Sd3(crate::sd3::Pipeline),
     H3Image(crate::minimax_h3::Pipeline),
+    KandinskySr(crate::kandinsky_sr::Pipeline),
 }
 
 /// A video pipeline with the settings its options gave: MiniMax-H3, or LTX-2.5 (`ltx`).
@@ -1724,6 +1727,10 @@ fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option
             }
             ImageModel::H3Image(p)
         }
+        ImageKind::KandinskySr => ImageModel::KandinskySr(crate::kandinsky_sr::Pipeline::load(
+            src,
+            options!(crate::kandinsky_sr::Options::default(), true),
+        )?),
     })
 }
 
@@ -1872,6 +1879,8 @@ pub(crate) fn detect_path(path: &Path, source: &str) -> (Kind, Option<ImageKind>
         img(ImageKind::Moss)
     } else if crate::flux2::is_flux2(path) {
         img(ImageKind::Flux2)
+    } else if crate::kandinsky_sr::is_kandinsky_sr(path) {
+        img(ImageKind::KandinskySr)
     } else if crate::omnigen2::is_omnigen2(path) {
         img(ImageKind::OmniGen2)
     } else if crate::flux::is_flux_dir(path) {
@@ -2100,6 +2109,8 @@ mod tests {
         assert_eq!(detect_path(&sd3, "sd3"), (Kind::Image, Some(ImageKind::Sd3)));
         let h3i = sub("h3i", "model_index.json", r#"{"_class_name": "MiniMaxH3ImagePipeline"}"#);
         assert_eq!(detect_path(&h3i, "h3i"), (Kind::Image, Some(ImageKind::H3Image)));
+        let ksr = sub("ksr", "model_index.json", r#"{"_class_name": "KandinskyImageSRPipeline"}"#);
+        assert_eq!(detect_path(&ksr, "ksr"), (Kind::Image, Some(ImageKind::KandinskySr)));
         let h3 = sub("h3", "model_index.json", r#"{"_class_name": "MiniMaxH3ModularPipeline"}"#);
         assert_eq!(detect_path(&h3, "h3"), (Kind::Video, None));
         let haru = sub("haru", "config.json", r#"{"model_type": "haru"}"#);

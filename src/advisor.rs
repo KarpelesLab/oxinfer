@@ -192,10 +192,12 @@ pub enum Cap {
     DepthEstimation,
     /// The text of an image, line by line with boxes.
     Ocr,
+    /// An image at a higher resolution (super-resolution), or enhanced at its own.
+    Upscaling,
 }
 
 impl Cap {
-    pub const ALL: [Cap; 22] = [
+    pub const ALL: [Cap; 23] = [
         Cap::Text,
         Cap::ImageInput,
         Cap::VideoInput,
@@ -218,6 +220,7 @@ impl Cap {
         Cap::VoiceIsolation,
         Cap::DepthEstimation,
         Cap::Ocr,
+        Cap::Upscaling,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -243,6 +246,7 @@ impl Cap {
             Cap::VoiceIsolation => "voice-isolation",
             Cap::DepthEstimation => "depth-estimation",
             Cap::Ocr => "ocr",
+            Cap::Upscaling => "upscaling",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -878,6 +882,10 @@ pub const CATALOG: &[Model] = &[
         .note("the transformer as GGUF (also Q4_K_M ... Q8_0); T5 / VAE of lodestones/Chroma1-HD"),
     Model::new("black-forest-labs/FLUX.2-klein-4B", Kind::Image, 7.9, 16.0, &[TextToImage, ImageEdit])
         .note("FLUX.2 [klein] with Qwen3-4B, step-distilled: 4 steps, no guidance; editing from one or more reference images"),
+    Model::new("kandinskylab/Kandinsky-ImageSR-2.0", Kind::Image, 3.96, 8.1, &[Upscaling]).note(
+        "super-resolution x2 / x4 and enhancement at x1 of an input image (--init-image, --scale): one transformer pass \
+         per 1024-pixel output tile, no prompt (docs/kandinsky-sr.md)",
+    ),
     Model::new("stepfun-ai/Step1X-Edit-v1p1-diffusers", Kind::Image, 20.7, 41.8, EDIT),
     Model::new("stepfun-ai/Step1X-Edit-v1p2", Kind::Image, 20.7, 41.8, &[ImageEdit, Thinking]),
     Model::new(
@@ -2453,7 +2461,7 @@ mod tests {
                     Kind::Audio => has(Cap::VoiceIsolation),
                     Kind::Depth => has(Cap::DepthEstimation),
                     Kind::Ocr => has(Cap::Ocr),
-                    Kind::Image => has(Cap::TextToImage) || has(Cap::ImageEdit) || has(Cap::Inpainting),
+                    Kind::Image => has(Cap::TextToImage) || has(Cap::ImageEdit) || has(Cap::Inpainting) || has(Cap::Upscaling),
                 },
                 "{}",
                 m.repo
