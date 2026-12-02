@@ -6245,6 +6245,72 @@ medium decoder step streams 1.9 / 1.0 GB (bf16 weights, half cross-attention key
 through 11 dependent stages a layer: 4.8 / 2.8 ms a token (about 390 / 350 GB/s, against 7.6 /
 5.0 ms for whisper.cpp; before the fused stages, 5.9 / 3.4 ms).
 
+## Audio models on an x86-64 CPU
+
+December 2026, Threadripper 9970X (32 cores / 64 threads, AVX-512), `--device cpu`, 16 threads
+unless said, each line runs alternated with the build before under the benchmark lock on a
+machine shared with other builds. Seconds of compute, and the real-time factor (compute over
+audio; below 1 is faster than real time). The inputs: 14.6 s of speech synthesized by Orpheus at
+24 kHz (`speech.wav`), the same eight times over (116.7 s), its first 6.06 s for the stream,
+and the 25 s synthetic stereo clip of `tools/ref_demucs.py clip`. Details, commands and the
+outputs' differences are in each model's page.
+
+| | before | now | output against before |
+|---|---|---|---|
+| Whisper tiny, 116.7 s file to text ([whisper.md](whisper.md)) | 1.73 + 0.82 s (0.022) | 0.01 + 0.78 to 0.81 s (0.007) | same transcript |
+| Whisper base | 1.72 to 1.79 + 1.52 to 1.54 s (0.028) | 0.01 + 1.51 to 1.53 s (0.013) | same transcript |
+| Whisper small | 1.70 to 1.73 + 5.19 to 5.32 s (0.060) | 0.01 to 0.02 + 4.95 to 5.82 s (0.043 to 0.050) | same transcript |
+| resampling 120 s to 16 kHz (`audio::resample`, 32 threads) | 1.76 to 1.81 s | 0.8 to 1.3 ms | identical from 24 and 48 kHz, 6e-8 from 44.1 kHz |
+| voice isolator, offline, 14.6 s ([voice-isolation.md](voice-isolation.md)) | 25.3 to 25.5 s (1.74) | 14.9 to 15.0 s (1.03); 32 threads 13.1 s (0.90) | 3.0e-8, 144.5 dB |
+| voice isolator, realtime checkpoint, pieces of 500 ms | 17.8 s (1.22) | 11.7 s (0.80) | 3.0e-8, 142.3 dB |
+| voice isolator, realtime checkpoint, 20 ms pushes, 6.06 s | 13.3 to 13.5 s (2.2; p99 push 75 ms) | 9.5 to 10.0 s (1.6; p99 58 ms) | 3.0e-8, 142.1 dB |
+| Demucs `htdemucs`, 25 s ([demucs.md](demucs.md)) | 4.25 to 4.27 s (0.17) | 3.78 to 3.92 s (0.15) | 2.1e-6, 125.8 dB |
+| SNAC 24 kHz, decoding 116.7 s, whole command ([orpheus.md](orpheus.md#the-snac-codec)) | 9.4 to 9.6 s (0.08) | 4.3 to 4.5 s (0.04) | identical |
+| SNAC 24 kHz, encoding 116.7 s | 7.04 to 7.06 s (0.06) | 2.71 to 3.02 s (0.02 to 0.03) | identical codes |
+| Audio8 TTS, 16.8 s utterance, greedy ([audio8-tts.md](audio8-tts.md)) | 13.3 to 13.5 s (0.79 to 0.80), codec 3.79 to 3.84 s | 12.8 to 12.9 s (0.76 to 0.77), codec 3.24 to 3.31 s | 3.1e-5, 98.1 dB |
+| Orpheus 3B Q4_K_M, 14.6 s utterance ([orpheus.md](orpheus.md)) | 45.1 s (3.09): 27.4 tokens/s, SNAC 1.12 s | 44.3 s (3.04): 27.4 tokens/s, SNAC 0.42 s | identical |
+
+Slower than real time after this: Orpheus (its language model at 24 to 33 tokens per second
+on 8 to 32 threads for the 82 of real time; twice the threads from 16 give 3%), the voice
+isolator fed 20 ms at a time (31 to 33 ms a push), and its offline pass on 16 threads by 3%.
+
+What the time was, by what a profile showed (stack samples under `gdb`, `--profile`, and the
+user and system times of the commands):
+
+- **Memory mapped, faulted in and unmapped per layer.** The voice isolator's offline pass
+  spent 77 s of system time in a 29 s run, SNAC's decode of a long clip 26 s against 35 s of
+  user time: their layers' buffers are 75 to 717 MB each, above the size from which the
+  allocator maps and unmaps every one. Kept and reused through a pass
+  (`kernels::ScratchScope`, as Demucs and the language models' prompts already did): SNAC
+  9.5 -> 4.4 s by that and Snake's copy alone, and the first build of the voice isolator that
+  kept them (with the f32 GELU and the vectorized softplus) ran the offline pass in 19.2 s
+  against 26.7 s, 6 s of system time left. Whisper (14% of its time in the system), Demucs
+  (8%) and Audio8 (4%) are not in this case.
+- **Loops left at the baseline instruction set.** `kernels::wide` runs a closure compiled for
+  AVX-512 or AVX2, but only when the compiler inlines the closure into those copies: a large
+  one stays a single function compiled for SSE2 that the copies call (four values a step,
+  and a libm call per value where an exponential rounds). Demucs's GLU and the resampler's
+  dot product were in that case (12 instructions and a jump), and the voice isolator's scan,
+  softplus and GELU, and SNAC's Snake had no wide copy at all. `kernels::wide_fn!` (added to
+  `kernels.rs`, nothing else there changed) defines such a loop from a named
+  `#[inline(always)]` function, which is compiled into each copy whatever its size.
+- **A trigonometric resampler.** See the table.
+- **Attention.** Whisper's encoder, the voice isolator and now Demucs share the blocked
+  attention of `sd::ops`, whose products take 16 x 16 tiles with AVX-512 (the same bits) and,
+  for these models, vectorized exponentials.
+- **Many short parallel regions.** A streaming step of the voice isolator is some eighty
+  products of 92 rows; each was three regions. One region each now (x86-64).
+
+Measured and not kept, or without effect: splitting a stream's products by rows into tasks
+that each call the shared driver (the weights were then read once per task, 14.1 s against
+14.1 s); the vector-width loops of Demucs alone (1%) and of SNAC alone on a long clip
+(nothing, while its buffers were still mapped per layer); 32 threads instead of 16 for
+Audio8's codec (3.45 s against 3.70 s).
+
+Not run (their weights were not on the machine and were not fetched): ZONOS3-Mini, Fish Audio
+Drama 3 (41.5 GB), Raon-1, LFM3's speech, Nemotron's transcription, Whisper medium and large,
+`htdemucs_ft` and `htdemucs_6s`, the 32 and 44 kHz SNAC models.
+
 ## Quantization quality
 
 Q8 and Q4 are both measured against the bf16 output distribution (itself within 1e-4 of the

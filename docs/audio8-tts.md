@@ -191,6 +191,18 @@ of audio are there after 1.3 s. The process peaks at 2.4 GB of memory without a 
 reference on the same machine (PyTorch on 16 threads, float32) generates 1.1 to 2.7 frames per
 second and decodes 6.7 s of audio in 4.9 to 10.4 s.
 
+With the machine to itself (Threadripper 9970X, December 2026; `--device cpu --threads 16
+--temp 0 --seed 1`, a text of 43 words: 362 frames, 16.8 s of audio, alternated runs under the
+benchmark lock): the language model writes 37.5 to 38.3 frames per second and the codec takes
+3.31 to 3.32 s, 0.20 s per second of audio: real-time factor 0.78 (13.0 to 13.1 s for the
+utterance). The codec took 3.61 to 3.73 s before its convolutions' sums went from 8 to 16 lanes
+with AVX-512 (`gemm_avx512` in `src/arktts/codec.rs`; the samples move by at most 3.1e-5,
+98.1 dB, from the order of the sums). Of the codec's thread time (stack samples of the AVX2
+build) 60% is that product and a quarter is threads without work: twice the vector width gave
+10%, so the product waits on its weights (eight rows of the widest layer are 344 KB, passed
+once per time step of a task), and the wide first layers are 9 tasks of 32 steps for 16
+threads. Blocking that product over its columns and splitting it by rows is not done.
+
 ## Not done
 
 - **GPU**: everything is on the CPU.

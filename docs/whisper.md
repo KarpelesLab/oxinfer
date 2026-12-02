@@ -298,6 +298,47 @@ a word from small up and are lower on tiny and base (whisper.cpp reads f16 weigh
 bf16, and oxinfer seeks from the last timestamp as transformers does: 19 windows on this clip, 20
 with base and large-v3-turbo, 22 with large-v3; whisper.cpp 19 to 23).
 
+**On x86-64** (Threadripper 9970X, December 2026; `--device cpu --threads 16`, bf16, greedy,
+`--language en`; a 116.7 s WAV of synthesized speech at 24 kHz; each line two runs alternated
+with the build before, under the benchmark lock on a machine shared with other builds):
+
+| | reading the file (`decoded in`) | features, encoder, decoder (`total`) |
+|---|---|---|
+| tiny, before | 1.73 / 1.74 s | 0.83 / 0.82 s (140x / 142x real time) |
+| tiny | 0.01 / 0.01 s | 0.78 / 0.81 s (149x / 144x) |
+| base, before | 1.72 / 1.79 s | 1.52 / 1.54 s (77x / 76x) |
+| base | 0.01 / 0.01 s | 1.53 / 1.51 s (76x / 77x) |
+| small, before | 1.70 / 1.73 s | 5.32 / 5.19 s (22x) |
+| small | 0.01 / 0.02 s | 4.95 / 5.82 s (24x / 20x) |
+
+The transcripts are the same, byte for byte, for the three models. Two things changed:
+
+- The resampler every file, upload and recording goes through on its way to 16 kHz
+  (`audio::resample`: a Hann-windowed sinc of 65 taps) computed a sine and a cosine in f64 for
+  every tap of every output sample, on one thread: 1.77 s for two minutes of 24 kHz audio, twice
+  what whisper-tiny then needs to transcribe them. An output's kernel depends only on its index
+  modulo the reduced output rate (2 phases from 24 kHz, 160 from 44.1 kHz, 1 from 48 kHz), so
+  the normalized kernels are tabulated once and the outputs are dot products over the pool:
+  0.8 / 1.3 / 1.3 ms for 120 s from 24 / 44.1 / 48 kHz on 32 threads (`cargo test --profile ci
+  --lib resample_speed -- --ignored --nocapture`), the samples identical from 24 and 48 kHz and
+  within 6e-8 (176 dB) from 44.1 kHz. The two ends of a clip, where taps are cut, and rate
+  pairs with more than 4096 phases keep the formula.
+- The encoder's self-attention is the blocked attention of `sd::ops` on this architecture
+  (a task per head and 32 queries, the scores and the weighted values as GEMM tiles over
+  blocks of 64 keys, an online softmax). With AVX-512 its two products now take 16 rows by 16
+  queries a step (`gemm_tiles_avx512`, whose sums are those of the 8 x 8 tiles: the same bits,
+  for every model that calls this attention), and for the audio models the softmax's
+  exponentials are computed 16 at a time (`sd::ops::attention_fast`: `fast_exp`, relative
+  error about 1e-7) instead of one libm call per score. A whisper-small window
+  (`whisper_enc_bench openai/whisper-small clip.wav 6 0 1 --threads 16`, best / median of
+  six): 422.5 / 434.5 ms before, 404.1 / 411.3 ms, and 419.6 / 434.2 ms in the same build
+  with libm's exponentials (kernel `1`); the attention phase 134 -> 102 ms a window over those
+  twelve runs. The encoder output moves by up to 1.0e-3 with the exponentials.
+
+Of whisper-small's 5 s here the encoder is 2.0 to 2.5 s (5 windows) and the decoder 2.9 to 3.3
+s (560 tokens, 5.1 to 5.8 ms a token: bf16 weights read once per token). whisper.cpp was not
+measured on this machine.
+
 **On Metal** (GPUs with matrix units: M5, A19; `crate::gpu::whisper`, `src/metal_whisper.rs`):
 
 - The encoder is one device pass per batch of up to 8 windows: the convolutions as GEMMs over

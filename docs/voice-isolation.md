@@ -138,6 +138,48 @@ with other builds:
 | realtime checkpoint, 20 ms pushes, default windows | 2.08 s (5.2x; slowest push 25 ms, the first; p99 5.1 ms) | 12.5 s (0.9x; 81 ms) |
 | realtime checkpoint, 20 ms pushes, plain stream | 2.35 s (4.6x; slowest push 43 ms, the first; p99 6.3 ms) | 9.9 s (1.1x; 72 ms) |
 
+On x86-64 (Threadripper 9970X, 32 cores, AVX-512; `--device cpu`, December 2026; 14.6 s of
+synthesized speech resampled from 24 kHz, the stream over its first 6.06 s; runs alternated
+with the build before under the benchmark lock, on a machine shared with other builds; in
+seconds, and times real time):
+
+| | before | now |
+|---|---|---|
+| offline, 16 threads | 25.26 / 25.53 s (0.6x) | 14.93 / 15.01 s (1.0x) |
+| offline, 32 threads | 21.56 s (0.7x) | 13.14 s (1.1x) |
+| realtime checkpoint, whole clip (`--mode streaming --piece-ms 500 --block-frames 64`), 16 threads | 17.77 s (0.8x) | 11.74 s (1.2x) |
+| realtime checkpoint, 20 ms pushes, 16 threads | 13.27 / 13.45 s (0.5x; p99 push 74 / 75 ms) | 9.52 / 10.04 s (0.6x; p99 56 / 58 ms) |
+| realtime checkpoint, 20 ms pushes, 8 threads | 14.29 / 14.57 s (0.4x; p99 78 / 80 ms) | 10.22 / 10.23 s (0.6x; p99 58 ms) |
+
+The outputs are within 3.0e-8 of the ones before (144.5 dB offline, 142.1 dB for the stream,
+142.3 dB for the whole clip). What changed:
+
+- A window's temporaries are 75 to 300 MB each (36800 tokens of 512 to 2048 values), and
+  each came from the allocator as a fresh mapping, faulted in page by page and unmapped a
+  layer later: 77 s of system time in a 29 s run on 16 threads (5 min of user time). They are
+  kept and reused for the length of a call (`kernels::ScratchScope`), which costs memory: the
+  offline pass peaks at 2.82 GB instead of 1.83 GB. A stream's steps do the same with their
+  buffers of 180 to 750 KB (kept while a stream lives; its peak is unchanged, 1.0 GB).
+- The selective scan, the Mamba layers' convolution and SiLU, the softplus of the step sizes
+  and the GELU ran as baseline x86-64 code: four values a step, and a libm call per value
+  for an exponential's rounding, a logarithm or `erf`. They are compiled for AVX-512 or AVX2
+  where the CPU has them (`kernels::wide_fn!`: a channel's 16 states in one register), with a
+  vectorized softplus (within 5e-7 of libm's, relative) and the f32 GELU Demucs uses. The
+  scan went from 2.9 to 1.2 ms a frame offline.
+- The attention over the frames and over the bands takes the blocked attention with
+  vectorized exponentials (`sd::ops::attention_fast`), 16 x 16 tiles with AVX-512.
+- A stream's step is some eighty products of 92 rows, which the shared driver ran as three
+  parallel regions each (the rows packed, the GEMM, the bias), every one shorter than the
+  pool's start: 250 to 310 us a layer. Up to 256 rows a product is one region of 16-row tasks
+  that pack their rows, pass the weights over them on the same GEMM tiles (the same bits)
+  and add the bias (`Dense::few_rows`, x86-64 only: not measured elsewhere).
+
+A live stream of 20 ms pushes is still slower than real time on this machine (a push takes
+31 to 33 ms on average, p99 56 to 58 ms): a step is several hundred short parallel regions
+(products, norms, scan, attention), and stack samples of the calling thread, taken before the
+last of the changes above, spread over all of them with none above a seventh. Pieces of 500
+ms keep up (1.2x).
+
 A 20 ms push computes two frames (92 tokens) through every layer. On the GPU (`OXINFER_PF_PROFILE=1
 OXINFER_VI_STEP_TIMES=1` prints the steps' GPU times) such a step takes 2.99 ms (median; p90
 3.54) with one lane and 4.37 ms (p90 4.58) during the crossfades, where both lanes run, against

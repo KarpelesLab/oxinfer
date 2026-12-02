@@ -189,6 +189,22 @@ with rotary positions restarting in every window. Against `snac` 1.2.1 (float32,
 (max abs difference and SNR.) Encoding 5 s takes 0.08-0.15 s. The reference requires lengths that
 are a multiple of the attention window; here a shorter last window attends within itself.
 
+Long clips on x86-64 (Threadripper 9970X, `snac_24khz`, `--device cpu --threads 16`, December
+2026, two runs alternated with the build before under the benchmark lock; the decode times are
+the whole command's, with the load and the WAV written): a 116.7 s clip decodes in 4.29 / 4.49
+s instead of 9.57 / 9.37 s and encodes in 3.02 / 2.71 s instead of 7.04 / 7.06 s, a 14.6 s one
+decodes in 1.63 / 1.43 s instead of 2.24 / 2.23 s; the samples and the codes are the same,
+bit for bit, and the peak memory does not move (7.0 GB for the long clip, 1.0 GB for the short
+one). A long clip's layers are hundreds of megabytes each (2.8M steps of 64 channels: 717 MB),
+and every one was a fresh mapping faulted in page by page and unmapped a layer later (26 s of
+system time against 35 s of user time in the 9.9 s decode), with Snake's input copied whole
+on the calling thread first: the buffers are kept and reused through a pass
+(`kernels::ScratchScope`) and Snake copies inside its tasks. Snake and the depthwise
+convolutions are also compiled for AVX-512 or AVX2 where the CPU has them (the same bits),
+which by itself did not show on the long clip (8.72 / 8.73 s -> 8.73 / 8.52 s). Inside
+Orpheus (the 14.6 s utterance of the speed figures below, not streamed) SNAC takes 0.42 s
+instead of 1.12 s, the same samples.
+
 With the `oxideav` feature, `Audio::to_frame()` / `AudioChunk::to_frame()` give an F32 mono
 `oxideav_core::AudioFrame` with its `CodecParameters` (pts in samples), and `Audio::to_clip()` an
 `av::AudioClip`. `SpeakOptions` deserializes from JSON; the C API takes it that way:
@@ -288,6 +304,17 @@ an 8.5-10 s utterance, streamed (sliding windows, 2 / 2 context). Real-time outp
 | bf16 | Metal | 44 tok/s | 0.9 s | 2.0 | 0.59 s | no |
 | q8 | Metal | 68 tok/s | 1.0 s | 1.32 | 0.41 s | no |
 | q4 | Metal | 112-128 tok/s | 0.8 s | 0.69-0.85 | 0.28 s | yes |
+
+On a Threadripper 9970X (`--device cpu`, December 2026, the GGUF Q4_K_M file, not streamed,
+`--seed 1`, one run each under the benchmark lock on a machine shared with other builds): a
+6.4 s utterance (526 tokens) decodes at 24.1 / 31.9 / 32.7 tokens per second on 8 / 16 / 32
+threads (real-time factor 3.52 / 2.67 / 2.60; SNAC 0.55 / 0.53 / 0.49 s), a 14.6 s one (1200
+tokens, 16 threads) at 27.5 with SNAC 1.08 s, real-time factor 3.07. Twice the threads from 16
+give 3%, which is how a decode bound by the memory's bandwidth scales (a token passes over most
+of the 2.4 GB file, and `membench` reads 67 to 68 GB/s here, see [Performance](performance.md);
+the bytes per token were not measured in this run). The 82 tokens per second of real time are
+far from this model on this CPU at four bits, and SNAC (0.07 s per second of audio then, 0.03
+since its buffers are reused, see [The SNAC codec](#the-snac-codec)) is not what holds it back.
 
 Decoding is one token at a time on the CPU and memory-bound (2.8B weights per token once the
 output layer is cut to the audio rows), so the GPU only speeds up the prompt; q4 is the setting

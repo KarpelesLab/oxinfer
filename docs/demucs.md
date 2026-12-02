@@ -169,6 +169,20 @@ STFT and its inverse. With the larger matmuls on the RTX 5080 (`--device cuda`, 
 where a GPU backend loads) the same clip takes 4.3 s on 16 threads and 3.7 s on 32: nothing
 gained (0.05 s of GPU work for 0.5 s of copies in and out).
 
+Since then (December 2026, the same machine and clip, `htdemucs`, 16 threads, two runs
+alternated with the build before under the benchmark lock): 4.25 / 4.27 s -> 3.92 / 3.78 s (5.9x
+-> 6.4x / 6.6x real time), the stems within 2.1e-6 of the ones before (125.8 dB). The
+transformer's attention (2688 and 1344 tokens a segment, 64-wide heads) was one query against
+every key at a time; it is now the blocked attention of `sd::ops` (a task per head and 32
+queries, the scores and the weighted values on the GEMM tiles over blocks of 64 keys, 16 x 16
+with AVX-512, the softmax's exponentials at the vector width): 729 -> 442 ms of the clip. The
+GLU, the norms' sums and affine steps and the LayerScale are compiled for AVX-512 or AVX2
+where the CPU has them (the GLU ran as baseline code with a libm call per value), and the
+transposed convolutions along time add their taps over the pool: about 1% together, the same
+bits (4.35-4.37 s -> 4.28-4.35 s before the attention changed). Of a clip's 3.96 s now
+(`profile=1`): the matmuls 48%, the attention 11%, gathering the taps 10%, the activations
+7%, the norms 7%, the STFT and its inverse 5%. The reference was not run again.
+
 Peak memory on that clip: 1.8 GB (the reference process: 1.1 GB); a segment's temporaries are
 kept and reused by the next one.
 
