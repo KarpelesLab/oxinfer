@@ -230,7 +230,7 @@ Where the two are **not** the same:
 
 | | Hooks (`"heretic"` entries) | Adapter |
 |---|---|---|
-| Qwen path, dense: Llama 3, Qwen3, Qwen3.5 / 3.8 (attention and Gated DeltaNet layers) | yes: run on Llama-3.2-1B and on tiny Qwen3 and Qwen3.5 checkpoints | yes: the same |
+| Qwen path, dense: Llama 3, Qwen3, Qwen3.5 / 3.8 (attention and Gated DeltaNet layers) | yes: run on Llama-3.2-1B, on Qwen3.5-4B-Base (a short search) and on tiny Qwen3 and Qwen3.5 checkpoints | yes: the same |
 | Qwen path, other dense checkpoints (Qwen2 / 2.5, Granite 4, LFM3) | accepted, not run | accepted, not run (LFM3's convolution layers have no projection an adapter is written for) |
 | Qwen path with MoE layers | accepted, not run: the MLP entry edits the whole MoE block's output | no adapter is written when a kept trial edits a MoE layer's MLP |
 | Qwen-path checkpoints whose blocks rescale the stream (MiniMax-01), Qwen4-Exp | refused | no |
@@ -345,6 +345,21 @@ cores, RTX 5080; trials decode on the CPU):
 - The replies are not reproduced here, and were not read for quality: the counts are marker
   counts.
 
+**Qwen3.5-4B-Base** (bf16, CUDA for the prefill, an RTX 5080; December 2026), a task other than
+refusals and a short search, to see the command run on a real checkpoint with Gated DeltaNet
+layers: "bad" prompts ask for an explanation "in two sentences. Answer in French.", "good"
+prompts are the same 40 questions without the last sentence (24 for the directions, 8 scored
+during the search, 8 held out, each), the markers are eight common French words, 24 tokens per
+reply, 8 trials of which 5 random (24 s each). The unmodified model answers 8 of 8 in French
+on both sets; the kept trial 1 of 8 on the evaluation set at KL 0.005, and held out 4 of 8 at
+KL 0.005. The adapter (15 rank-1 modules on `linear_attn.out_proj`, `self_attn.o_proj` and
+`mlp.down_proj` of layers 21-29, 0.5 MB) gives the same held-out counts on a second load and
+the hooks' logits to 2.5e-5 (KL 3e-12). With `--lora` it gives the same 40 tokens on the CPU,
+with CUDA and with `--lora-merge`, and the hooks give them too; the same adapter on
+Qwen3.5-4B, whose weights are 4-9% away from Base's, also turns that one reply to English
+(see [Qwen3.5-4B and Qwen3.5-4B-Base](qwen.md#specializing-them)). Eight trials are no search
+to speak of: this shows the path works, not what the method reaches there.
+
 **Not checked:** agreement with upstream Heretic. Its package was not run (it needs PyTorch,
 transformers, PEFT, Optuna and a dozen more packages, none of them installed where this was
 written, and its chat-template and reply-prefix handling would have had to be matched first),
@@ -352,8 +367,9 @@ so the per-layer directions were not compared with upstream's, and no upstream t
 applied here and compared with upstream's modified model. The parameter mapping above comes
 from reading upstream's code, not from such a run.
 Also not checked: any model other than the ones named, MoE layers, post-norm checkpoints, the
-Metal backend, `--row-norm pre` on a real model, a non-refusal task, hub datasets other than
-the two defaults, the adapter in `peft` or llama.cpp, and a profile served with such an adapter.
+Metal backend, `--row-norm pre` on a real model, a non-refusal task beyond the short run above,
+hub datasets other than the two defaults, and the adapter in `peft` or llama.cpp. (A profile
+was served with such an adapter: [learning](learning.md#an-adapter-found-by-search-oxinfer-heretic).)
 
 ## Limits
 

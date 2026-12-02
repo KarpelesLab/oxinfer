@@ -31,6 +31,119 @@ otherwise the generation prompt closes the think block.
 
 Text, images, video and audio are supported (E2B/E4B have both towers).
 
+## Qwen3.5-4B and Qwen3.5-4B-Base
+
+`Qwen/Qwen3.5-4B` and `Qwen/Qwen3.5-4B-Base` are the same architecture and the same file layout:
+32 layers (24 Gated DeltaNet, 8 gated attention) of 2560, the 24-block vision tower, one MTP
+layer; 738 tensors with the same names, shapes and types, 9.3 GB in bf16, 8.41 GB read per
+token as stored (4.73 with `--quant q8`, 2.37 with `--quant q4`). Base is the pre-trained
+model without post-training, released for fine-tuning.
+
+Checked in December 2026 on a 32-core x86-64 machine (Threadripper 9970X) with an RTX 5080
+(16 GB), shared with other jobs (load 25-40 throughout), so the speeds are indicative only.
+PyTorch was not installed there: **nothing below was compared with transformers**. What was
+compared is oxinfer with itself (CPU against CUDA, quantized against bf16, speculative against
+plain decoding), and the replies were read.
+
+Qwen3.5-4B, greedy, thinking off, no system prompt, 200 new tokens of a code explanation
+(a 24-token prompt) unless noted:
+
+| Weights | Decode tok/s, CPU / CUDA | Peak host memory, CPU / CUDA | Against bf16 on the CPU |
+|---|---|---|---|
+| bf16 as stored | 9.3 / 78.8 | 9.4 / 9.7 GB (9.4 GB on the card) | CUDA: the same 200 tokens; last-position logits within 0.005 (KL 5e-9), same top 10 in order |
+| `--quant q8` | 15.5 / 108.5 | 14.0 / 14.3 GB | the same 200 tokens on the CPU and with CUDA; logits within 0.28 (KL 2e-5), same top 10 |
+| `--quant q4` | 26.8 / 135.2 | 11.7 / 12.0 GB | other tokens, and the CPU and CUDA runs differ from each other; KL 0.017, same top token |
+
+(The host memory of the quantized runs includes the bf16 file they are quantized from at load.)
+A poem prompt gave 8.8 tok/s on the CPU and 70.4 with CUDA, in bf16, the same 107 tokens.
+
+MTP (`--mtp`; the default on the CPU, see [DSpark or MTP](#dspark-drafts-for-qwen-and-gemma-4))
+gave the plain greedy tokens in every run, with fast and with exact verification:
+
+| Prompt (bf16) | CPU: plain -> MTP tok/s (tokens per forward, drafts accepted) | CUDA: plain -> `--mtp` |
+|---|---|---|
+| code explanation, 200 tokens | 9.3 -> 15.4 (3.02, 70%); 13.6 with `--exact-verify` | 78.8 -> 73.5 (2.69, 80%) |
+| poem, 107 tokens | 8.8 -> 9.3 (1.55, 53%); 9.9 with `--exact-verify` | 70.4 -> 44.9 (1.65, 48%) |
+| image description, 120 tokens | 8.9 -> 14.3 (2.83, 73%) | not run |
+
+With CUDA, plain decoding is the default and the faster of the two, as the table shows.
+
+Images: a 512x384 drawing of three coloured shapes under a line of text (192 image tokens)
+is described with the right shapes, colours and positions, the same 120 tokens on the CPU, with
+CUDA and with MTP (last-position logits of the two devices within 0.03, KL 5e-8), but its text
+("HELLO 42", 36 pixels high) is misread ("1102"); Qwen3.5-0.8B misreads it too and Qwen3.5-9B
+reads it. The same drawing at 1024x768 (768 tokens) is read correctly by the 4B, the Base model
+and the 0.8B. Whether the 4B's misreading at the small size is the model's was not settled: its
+tower's output was not compared with a reference. A video of 8 frames (a red circle moving
+right) is described correctly by both models. Thinking (`--think`) and a tool call through the
+server (`tools`, one function) work on Qwen3.5-4B.
+
+### The Base model
+
+`Qwen/Qwen3.5-4B-Base` ships no `chat_template.jinja`, but its `tokenizer_config.json` holds
+the same chat template as Qwen3.5-4B's, and its model card says the control tokens were trained
+so that LoRA fine-tuning can use that template. So:
+
+- **Completions** are what it is for: `--raw -p TEXT` and the server's `/v1/completions`
+  continue a text (checked on the CPU and with CUDA: the same 60 tokens, logits within 7e-4;
+  `--mtp` gives them too).
+- **A chat request is not refused**: it is formatted with the model's own template, as for
+  Qwen3.5-4B (`--think` and the server's `enable_thinking` included), and answered. The replies
+  are a pre-trained model's: short questions were answered correctly ("The capital of France is
+  Paris."), an image and a video were described and one tool call through the server came back
+  well-formed, but nothing was measured about their quality.
+- Its `tokenizer.json` stops four tokens short of Qwen3.5-4B's: `<tool_response>`,
+  `</tool_response>`, `<think>` and `</think>` (ids 248066-248069) are only in
+  `tokenizer_config.json` (`added_tokens_decoder`), although the template writes them and the
+  embedding table has trained rows for them (norms 0.56-0.64, 3-6% from Qwen3.5-4B's rows,
+  where the unused rows after them have norm 0.45). The loader now adds the tokens that
+  `tokenizer_config.json` lists beyond `tokenizer.json`, at the ids listed, as transformers
+  does when it loads the two files (`Tokenizer::add_config_tokens`; from reading transformers,
+  not from running it). Before that, `<think>` was split into pieces of text: the chat prompt
+  was 23 tokens instead of 19, the first token's probability 0.48 instead of 0.94 on "What is
+  the capital of France?", and a thinking reply came back with `</think>` inside
+  `reasoning_content` and an empty `content`. The same rule gives Qwen3.5-0.8B / 4B / 9B the
+  seven audio and TTS tokens (248070-248076) their `tokenizer.json` lacks; of the 23 model
+  folders with both files in the cache this was checked against, no other gets a token from it.
+
+A model folder of this family with no chat template at all (neither file) still gets Qwen's
+ChatML format, since converted copies and test checkpoints have none; the command line now says
+so on standard error when it happens, and `--raw` feeds the prompt as it is. The server and the
+library take the same format without a message (`/v1/completions` is the raw route there).
+Checked on a copy of Base with the template removed: the warning, and the same answer as with
+the template (the format is the same ChatML).
+
+**Base against Qwen3.5-4B, weight by weight** (every element of the 738 tensors, relative L2
+difference `|base - regular| / |base|`): no tensor differs in shape; 313 are bit-identical
+(290 of the vision tower's 297, the seven others up to 5% apart, and 23 of the 48 DeltaNet
+decay vectors). The language model's
+matrices differ by 4-9% (cosine 0.995 or more): 3.9-4.3% for the attention `v_proj` /
+`o_proj`, 4.9-6.3% for the Gated DeltaNet projections and the attention `q_proj` / `k_proj`,
+7.4-7.6% for the MLPs, 5.3% for the embedding (pooled over the layers); the DeltaNet
+convolutions 1%, the norm weights 0.04-0.4%, the DeltaNet decay parameters 0.01-0.02%; the MTP
+layer 9.2% (one matrix 15%). The mean over a layer's tensors rises from 2.9% in layer 0 to 4.5%
+in layers 15-19 and falls back to 3.6% in layer 31. An adapter of Base therefore loads
+on Qwen3.5-4B (and the reverse), every shape being the same; what it does there is an
+experiment, not a guarantee, since the weights it was fitted to are a few percent away.
+
+### Specializing them
+
+What oxinfer has for adapting a model, on these two (all run on the real checkpoints unless
+noted):
+
+| | Qwen3.5-4B / -Base |
+|---|---|
+| a PEFT LoRA at run time (`--lora`, the server's `lora=`) or merged (`--lora-merge`) | works: attention, Gated DeltaNet and MLP projections ([LoRA adapters](lora.md)); a rank-1 adapter of 15 modules gave the same 40 tokens on the CPU, with CUDA and merged (logits within 0.008 and 0.02) |
+| `oxinfer heretic` (an adapter found by search, no gradient) | works: 8 trials on Base (24 s each with CUDA) with a benign task, replying in French when asked to: held out, 4 of 8 replies still French against 8 of 8, KL 0.005; the adapter matches the hooks to 2.5e-5 in the logits |
+| that adapter on the other model | loads and has the same effect on the one prompt tried: both models answer "... Answer in French." in English with the adapter found on Base |
+| [runtime interventions](interventions.md) (`--interventions`, steering, ablation, SAE features) | work (the hook form of the edit above gives the adapter's 40 tokens); decode steps then run on the CPU |
+| [learning profiles](learning.md) on the server (`MODEL@PROFILE`: episodes, outcomes, the profile's adapter) | work: `base@fr` and `q4b@fr` were answered with the adapter of their profile folder, the episode and an outcome were logged |
+| `oxinfer lora-train` (training an adapter from a profile's episodes) | **refused**: the trainer's backward pass covers plain attention layers only, not Gated DeltaNet layers nor the gated attention of this family ([what trains](learning.md#what-trains)) |
+| an adapter trained elsewhere (transformers + peft on Base) | loads if it is a plain LoRA on the modules above; none was at hand to try |
+
+So today Base can be specialized here by search (`heretic`) and by hooks, and can serve
+adapters trained elsewhere; training one from episodes needs the Gated DeltaNet backward pass.
+
 ## Qwen3.8-27B-Heretic and its packagings
 
 `darrellbest/Qwen3.8-27B-Heretic` is Qwen3.8-27B with `attn.o_proj` and `mlp.down_proj` of layers

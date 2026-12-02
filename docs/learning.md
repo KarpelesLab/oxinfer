@@ -368,7 +368,10 @@ The dense full-attention models of the Qwen path: **Qwen3** (per-head query / ke
 **Llama 3** (none), from safetensors or GGUF, float or quantized. Every other model is refused
 with a message saying what is in the way: Qwen3.5 / 3.8 (Gated DeltaNet layers, gated
 attention), Qwen2 (attention biases), MoE models, Granite, LFM3, MiniMax; Gemma is another model
-class the trainer does not load. The server attaches adapters to more models than this trains.
+class the trainer does not load. The server attaches adapters to more models than this trains:
+for Qwen3.5 (`Qwen/Qwen3.5-4B-Base` as a base for fine-tuning) the profiles, `oxinfer heretic`
+and adapters trained elsewhere work, and this command does not
+([what was run](qwen.md#specializing-them)).
 **Inkling-2** (`inkling2`, `inkling2_loop`: Inkling-2-Mini) trains too, through a backward pass
 of its own behind the same command, objective, gate and adapter folder: see
 [Inkling-2](#inkling-2) for what differs (the targets, the memory, the speed).
@@ -457,7 +460,9 @@ folder, loaded by the same code. Its working files are in `DIR/heretic/`. It dif
 two methods differ: it neither reads nor continues an existing adapter, and it compares with
 the unmodified model only. `lora-train` cannot read such an adapter (it has other modules than
 the trainer's targets), so it replaces one only with `--force`. A profile holding such an
-adapter was not run on a server.
+adapter was served once (Qwen3.5-4B and Qwen3.5-4B-Base with CUDA, the adapter copied into
+`<learn dir>/<model>/fr/adapter`): `MODEL@fr` answered with the adapter, plain `MODEL` without
+it, and the episode and an outcome were logged.
 
 ### What was checked of the trainer
 
