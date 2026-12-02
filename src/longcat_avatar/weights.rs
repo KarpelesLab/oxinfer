@@ -126,6 +126,7 @@ pub(crate) fn decode(dtype: &str, b: &[u8], out: &mut [f32]) -> Result<()> {
 
 /// How a matrix is stored.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum Store<'a> {
     /// A float format (`F32`, `BF16`, `F16`), `[n_out, n_in]`.
     Float(&'static str, &'a [u8]),

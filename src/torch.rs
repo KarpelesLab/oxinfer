@@ -416,6 +416,7 @@ fn locate(
 /// model's class name and constructor arguments beside its tensors). Callables are never run:
 /// a call is its name and arguments ([`PyValue::Call`]), a class its name ([`PyValue::Global`]).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum PyValue {
     None,
     Bool(bool),

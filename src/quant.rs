@@ -110,6 +110,7 @@ impl<T: Copy> Deref for QBuf<T> {
 
 /// Quantized storage formats, as recorded in and read from pre-quantized checkpoints.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum QKind {
     Q8,
     Q4,

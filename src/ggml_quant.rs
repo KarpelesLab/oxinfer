@@ -72,6 +72,7 @@ pub fn wants_imatrix(kind: GgmlType) -> bool {
 
 /// How closely [`quantize_row_with`] fits where llama.cpp's quantizer is crude.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
 pub enum Fit {
     /// llama.cpp's bytes (see the module docs).
     #[default]

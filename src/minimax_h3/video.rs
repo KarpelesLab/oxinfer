@@ -721,6 +721,7 @@ impl VideoParams {
 
 /// The container and codecs a video is written with (`minimax_h3::encode`, the `media` feature).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VideoFormat {
     /// H.264 and AAC in MP4: what every browser and player takes (the default).
     Mp4,

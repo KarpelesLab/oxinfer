@@ -61,6 +61,7 @@ pub struct TimeAttn<'a> {
 /// The transformer across the bands (the same shapes as the time one).
 pub type BandAttn<'a> = TimeAttn<'a>;
 
+#[non_exhaustive]
 pub enum Block<'a> {
     Attn(Box<TimeAttn<'a>>, Box<BandAttn<'a>>),
     Mamba(Box<BiMamba<'a>>, Box<BiMamba<'a>>),
@@ -113,6 +114,7 @@ pub struct StreamSpec {
 }
 
 /// One block's state of a lane, in the CPU path's layouts.
+#[non_exhaustive]
 pub enum LaneBlock {
     /// Keys (rotated at their slots) and values `[bands][heads][cap][head_dim]`, `end` slots used.
     Attn { k: Vec<f32>, v: Vec<f32>, cap: usize, end: usize },

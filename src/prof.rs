@@ -3,8 +3,11 @@
 use crate::clock::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// A profiling category. A new category goes at the end: the value of a variant (`as usize`,
+/// the index of its counter) does not change between releases.
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
+#[non_exhaustive]
 pub enum Cat {
     Matmul = 0,
     Attention,

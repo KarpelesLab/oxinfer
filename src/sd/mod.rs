@@ -663,6 +663,7 @@ pub fn default_steps(turbo: bool, kind: Option<EditKind>, strength: f32) -> usiz
 
 /// What [`Pipeline::generate_from`] does with an input image (see [`Pipeline::edit_kind`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EditKind {
     /// Noise the image's latents to `strength`, then denoise towards the prompt.
     Img2Img,

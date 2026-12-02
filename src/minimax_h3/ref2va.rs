@@ -54,6 +54,7 @@ pub const VIDEO_SAMPLE_FPS: f64 = 2.0;
 pub const IMAGE_SHORT_EDGE: usize = 2048;
 
 /// A reference as decoded from its file, at its own rates.
+#[non_exhaustive]
 pub enum RefInput {
     Image(Image),
     /// Frames (all the same size) at `fps`, and the soundtrack (one waveform per channel) at its
@@ -67,6 +68,7 @@ pub enum RefInput {
 }
 
 /// A reference normalized onto MiniMax-H3's rates and resolutions ([`normalize`]).
+#[non_exhaustive]
 pub enum Reference {
     Image(Image),
     /// Frames at 24 fps on their canvas; the soundtrack at the audio VAE's rate, stereo.

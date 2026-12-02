@@ -36,6 +36,7 @@ impl View {
 
 /// How a matvec writes its result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LinMode {
     /// `y = W x`
     Store,
@@ -51,6 +52,7 @@ pub enum LinMode {
     Relu2,
 }
 
+#[non_exhaustive]
 pub enum Op<'a> {
     /// RMSNorm of `rows` rows of `n` values (row strides in floats) of `x * pre`: `out = x' /
     /// rms(x') * w`, or `out += ...` with `add`. `w` holds `n` weights shared by the rows, or
@@ -375,6 +377,7 @@ pub struct ExpertLora {
 
 /// Elementwise ops ([`Op::Ew`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Ew {
     /// `out = a * s`
     Scale(f32),

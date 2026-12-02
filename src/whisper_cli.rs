@@ -165,7 +165,7 @@ pub fn run(args: &Args) -> Result<()> {
     lo.decoder = match args.quant {
         Quant::Q8 => Precision::Q8,
         Quant::Q4 => Precision::Q4,
-        Quant::Bf16 => lo.decoder,
+        _ => lo.decoder,
     };
     lo.mmap = true;
     let t0 = std::time::Instant::now();

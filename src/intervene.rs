@@ -36,6 +36,7 @@ pub use crate::sae::Sae;
 /// Which positions a hook applies to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Positions {
     /// Every position.
     #[default]
@@ -49,6 +50,7 @@ pub enum Positions {
 /// Where in a layer a residual hook sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Point {
     /// The residual entering the layer (the previous layer's output; the embeddings for layer 0).
     Pre,
@@ -71,6 +73,7 @@ pub fn point_index(layer: usize, point: Point) -> usize {
 /// What a neuron edit does to the activation `a`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum NeuronOp {
     /// `a * value`
     #[default]
@@ -88,6 +91,7 @@ pub enum NeuronOp {
 /// The unit of a neuron edit's `value` / `dose` (add and set).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Unit {
     /// The activation itself.
     #[default]
@@ -175,7 +179,10 @@ pub struct Ablate {
 }
 
 /// A component of a layer whose output a [`Heretic`] entry edits.
+///
+/// A new component goes at the end: the order of the variants is the order they compare in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Component {
     /// The attention (or Gated DeltaNet) block: Heretic's `attn.o_proj`.
     Attn,
@@ -341,6 +348,7 @@ impl Heretic {
 /// What a feature edit does with SAE feature `f` (activation `a`, decoder row `d`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum FeatureOp {
     /// Set `a` to `value` (Neuronpedia's clamp): `x += (value - a) d`.
     #[default]
@@ -642,6 +650,7 @@ pub fn save_vectors(path: &Path, vectors: &BTreeMap<usize, Vec<f32>>, metadata: 
 
 /// Which MLP of a layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Target {
     /// The dense MLP.
     Mlp,
@@ -1603,6 +1612,7 @@ impl NeuronHook<'_> {
 /// How captured rows are reduced per forward sequence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Pool {
     /// The last position fed.
     #[default]

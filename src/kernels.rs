@@ -2549,6 +2549,7 @@ pub fn set_glu_fused(on: bool) {
 /// Kernels for quantized decode passes of 2 or more tokens (speculative verification). All three
 /// give bit-identical rows whatever the token count; they differ in speed only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MultiTokenKernels {
     /// SMMLA (i8mm) when the CPU has it (Apple A15 / M2 and later, Armv8.6 cores), else SDOT.
     Auto,
@@ -2591,6 +2592,7 @@ pub fn multi_token_kernels() -> MultiTokenKernels {
 /// Kernels for quantized (and, with SME, float-stored) prefill matmuls on the CPU (more than
 /// [`decode_max_tokens`] tokens).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PrefillGemm {
     /// The default: `Fast` (llama.cpp's int8 activation rounding on most rows, SME beside it
     /// where present; `F32` on x86-64 without AVX-512 VNNI and elsewhere) in a language model's

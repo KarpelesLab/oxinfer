@@ -285,6 +285,7 @@ fn hide(_path: &Path) {}
 
 /// What [`update`] did.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Outcome {
     /// Already at the latest release (its version).
     UpToDate(String),
@@ -332,6 +333,7 @@ fn current_exe() -> Result<PathBuf> {
 
 /// What [`auto_update`] found.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Auto {
     /// Nothing newer (or the last check is more recent than [`AUTO_INTERVAL`]).
     UpToDate,

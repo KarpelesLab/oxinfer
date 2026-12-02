@@ -163,6 +163,7 @@ pub struct ZonosSpeak {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum SpeakerMode {
     #[default]
     Embedding,

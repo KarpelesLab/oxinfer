@@ -160,6 +160,7 @@ pub const TOP_LINEARS: [&str; 8] = [
 
 /// A run of tokens before the target: text, or one condition image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Seg {
     Text(usize),
     Image(ImageShape),

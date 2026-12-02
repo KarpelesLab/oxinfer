@@ -489,6 +489,7 @@ impl Conv {
 
 /// The normalization in front of an op: group norm (with SiLU or not) or layer norm.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum Pre<'a> {
     Group(&'a GroupNorm, bool),
     Layer(&'a LayerNorm),

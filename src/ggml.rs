@@ -43,6 +43,7 @@ pub const QK_K: usize = 256;
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum GgmlType {
     F32 = 0,
     F16 = 1,

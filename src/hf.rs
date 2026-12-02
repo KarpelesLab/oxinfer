@@ -837,6 +837,7 @@ fn list_hf(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Listing> {
 
 /// Where repositories are fetched from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Hub {
     /// The mirror, then huggingface.co for repos it does not carry (the default).
     Auto,

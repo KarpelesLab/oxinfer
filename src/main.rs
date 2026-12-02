@@ -1531,6 +1531,7 @@ fn run_update(args: &Args) -> Result<()> {
     match update(args.force, &mut |line| eprintln!("[{line}]"))? {
         Outcome::UpToDate(v) => println!("oxinfer {CURRENT} is up to date (latest release: {v}); --force reinstalls it"),
         Outcome::Updated(exe, v) => println!("updated {} from {CURRENT} to {v}", exe.display()),
+        _ => {}
     }
     Ok(())
 }
@@ -1576,6 +1577,7 @@ fn auto_update() {
             Ok(Auto::Available { version, url, why }) => {
                 eprintln!("[auto-update: oxinfer {version} is available ({url}); not installed: {why}]")
             }
+            Ok(_) => {}
             Err(e) => eprintln!("[auto-update: the check failed: {e:#}]"),
         }
     }
@@ -2411,6 +2413,7 @@ fn run_image(args: &Args) -> Result<()> {
         Some(EditKind::Img2Img) => format!(", image to image, strength {strength}"),
         Some(EditKind::Inpaint) => format!(", inpainting (inpainting UNet), strength {strength}"),
         Some(EditKind::InpaintBlend) => format!(", inpainting (mask blending), strength {strength}"),
+        Some(_) => String::new(),
     };
     eprintln!(
         "[{}x{}, {} steps, guidance {}, {:?}, seed {}{what}]",

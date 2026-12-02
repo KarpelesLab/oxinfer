@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// What a model does (which endpoints take it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// Text generation: `/v1/chat/completions`, `/v1/completions`.
     Chat,

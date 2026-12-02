@@ -112,6 +112,7 @@ pub enum Direction {
 
 /// How a pair of sequences is truncated.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TruncationStrategy {
     /// Shorten the longer sequence first (balanced when both are long).
     #[default]

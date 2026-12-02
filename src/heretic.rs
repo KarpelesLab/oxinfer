@@ -273,6 +273,7 @@ impl Space {
 /// How the adapter treats the rows of a projection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum RowNorm {
     /// `W' = W - w r r^T W`: plain orthogonalisation, what the hooks compute.
     #[default]

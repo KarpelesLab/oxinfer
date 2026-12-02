@@ -430,6 +430,7 @@ impl StreamMode {
 
 /// Where Core ML runs a model ([`EngineOptions::coreml_units`]; Core ML's `MLComputeUnits`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CoreMlUnits {
     /// CPU and Neural Engine (`ane`).
     Ane,
@@ -464,6 +465,7 @@ impl CoreMlUnits {
 /// How a Core ML model is fed prompts ([`EngineOptions::coreml_prefill`]; `PrefillMode` of
 /// `crate::anemll` on Apple targets).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CoreMlPrefill {
     /// What the model's `meta.yaml` supports (`auto`).
     #[default]
@@ -1251,6 +1253,7 @@ pub enum Family {
 
 /// Speculative decoding in use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Speculative {
     None,
     /// Qwen multi-token prediction layer.

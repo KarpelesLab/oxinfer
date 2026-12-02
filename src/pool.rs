@@ -60,7 +60,11 @@ pub struct Pool {
 /// Scheduling class of compute threads. On Apple platforms this is the thread's QoS class,
 /// which also picks the cores: `Background` threads run on the efficiency cores only, the other
 /// classes on any core (performance cores first). Elsewhere it is ignored.
+///
+/// A new class goes at the end: the value of a variant (`as usize`) does not change between
+/// releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Qos {
     /// The default: as urgent as a UI thread.
     #[default]

@@ -83,6 +83,7 @@ impl Config {
 
 /// Tensor naming of the checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Layout {
     Diffusers,
     /// The original black-forest-labs names (`double_blocks.N.img_attn.qkv`, ...).
@@ -91,6 +92,7 @@ pub enum Layout {
 
 /// The feed-forward activation of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Act {
     /// FLUX.1: `gelu(x)` (tanh approximation).
     Gelu,

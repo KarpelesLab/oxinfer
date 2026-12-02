@@ -106,6 +106,7 @@ pub fn run(args: &Args) -> Result<()> {
             oxinfer::step_cache::StepCache::None => String::new(),
             oxinfer::step_cache::StepCache::TeaCache { rel_l1_thresh } => format!(", TeaCache {rel_l1_thresh}"),
             oxinfer::step_cache::StepCache::TaylorSeer(_) => ", TaylorSeer".to_string(),
+            _ => String::new(),
         },
         p.text_guidance,
         if images.is_empty() { 1.0 } else { p.image_guidance },

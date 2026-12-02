@@ -55,6 +55,7 @@ impl LoraSpec {
 
 /// The model a LoRA module patches.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum Part {
     Unet,
     Text,

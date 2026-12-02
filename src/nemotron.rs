@@ -70,6 +70,7 @@ pub const SPEECHLM: &str = "nemo_speechlm";
 
 /// The mixer of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Block {
     Mamba,
     Attention,

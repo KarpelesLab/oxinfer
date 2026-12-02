@@ -59,6 +59,7 @@ pub use weights::LoraSpec;
 
 /// Which pipeline a folder holds (`model_index.json`'s `_class_name`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// `QwenImagePipeline`: text to image.
     TextToImage,

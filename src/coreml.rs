@@ -19,6 +19,7 @@ type Sel = *mut c_void;
 
 /// Where Core ML may run a model (`MLComputeUnits`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ComputeUnits {
     CpuOnly = 0,
     CpuAndGpu = 1,
@@ -49,6 +50,7 @@ impl ComputeUnits {
 
 /// Element type of a multi-array (`MLMultiArrayDataType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DataType {
     F16,
     F32,
@@ -283,6 +285,7 @@ fn ns_dict(pairs: &[(Id, Id)]) -> Id {
 
 /// What a model input, output or state is.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FeatureKind {
     MultiArray,
     State,

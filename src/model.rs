@@ -15,6 +15,7 @@ mod gpu_dec;
 
 /// Weight precision for the streamed (linear) weights.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum Quant {
     Bf16,
     Q8,
@@ -67,6 +68,7 @@ pub fn table_quant(quant: Quant) -> Quant {
 }
 
 /// An embedding table `[rows, cols]` read one row at a time: borrowed bf16 or pre-quantized.
+#[non_exhaustive]
 pub enum Table<'a> {
     Bf16(&'a [u16]),
     Q8(QMatrix),
@@ -708,6 +710,7 @@ pub struct Lin<'a> {
     pub(crate) fold: Option<std::sync::Arc<crate::hadamard::Fold>>,
 }
 
+#[non_exhaustive]
 pub enum Weight<'a> {
     /// Borrowed for 'a (see `Lin::bf16`) or owned (`Lin::bf16_owned`).
     Bf16(crate::quant::QBuf<u16>, std::marker::PhantomData<&'a [u16]>),

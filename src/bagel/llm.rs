@@ -188,6 +188,7 @@ impl Kv {
 }
 
 /// What a block of new tokens attends to besides itself.
+#[non_exhaustive]
 pub enum Ctx<'c> {
     /// The whole cache, which the block's keys and values are appended to.
     Append(&'c mut Kv),

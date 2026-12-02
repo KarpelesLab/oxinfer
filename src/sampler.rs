@@ -801,6 +801,7 @@ pub fn sample_full(logits: &[f32], inv_t: f32, u: f32) -> u32 {
 /// token's probability in token order (no pairs to build: speculative rounds take one a
 /// verified position).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Dist {
     Pairs(Vec<(u32, f32)>),
     Dense(Vec<f32>),

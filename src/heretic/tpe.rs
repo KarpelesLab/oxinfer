@@ -15,6 +15,7 @@
 
 /// What a parameter ranges over.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Dist {
     /// A float in `low..=high`.
     Float { low: f64, high: f64 },

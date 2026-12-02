@@ -28,6 +28,7 @@ const RECENT: usize = 20;
 
 /// What a request is doing ([`Task::stage`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Stage {
     /// Parsing its body, fetching its media.
     Starting,

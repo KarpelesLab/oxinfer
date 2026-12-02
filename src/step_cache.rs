@@ -18,6 +18,7 @@
 
 /// Which step cache a pipeline uses.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub enum StepCache {
     /// Every step runs the transformer (the default).
     #[default]
@@ -125,6 +126,7 @@ impl TaylorSeerConfig {
 
 /// What a step does (`cal_type`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Calc {
     /// Run the blocks, then [`TaylorSeer::update`].
     Full,

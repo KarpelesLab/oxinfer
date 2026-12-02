@@ -19,6 +19,7 @@ use std::path::Path;
 
 /// How feature activations follow from the pre-activations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Arch {
     /// ReLU.
     Relu,

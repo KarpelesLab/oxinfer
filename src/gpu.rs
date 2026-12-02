@@ -22,6 +22,7 @@ pub mod vi;
 pub mod whisper;
 
 /// A weight matrix in one of the supported storage formats (`[n_out, n_in]`).
+#[non_exhaustive]
 pub enum WeightRef<'a> {
     Bf16(&'a [u16]),
     Q8(&'a QMatrix),
@@ -44,6 +45,7 @@ impl WeightRef<'_> {
 
 /// The gated activation of MoE experts: `act(gate) * up`.
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[non_exhaustive]
 pub enum MoeAct {
     Silu,
     GeluTanh,
@@ -165,6 +167,7 @@ pub struct ConvGeom {
 /// without an extra pass): `GroupNorm(groups)` over the channels of all pixels, or `Layer` over each
 /// pixel's (row's) channels; then `* gamma + beta`, then SiLU if `silu`.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum NormKind {
     Group(usize),
     Layer,

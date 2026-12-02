@@ -97,6 +97,7 @@ impl Default for AvatarParams {
 
 /// What a run is doing, for progress reports.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Stage {
     Text,
     Audio {

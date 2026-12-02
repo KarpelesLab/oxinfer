@@ -13,6 +13,7 @@
 
 /// The sampler of a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Deserialize)]
+#[non_exhaustive]
 pub enum Scheduler {
     /// `FlowMatchEulerDiscreteScheduler`: `x += (t_next - t) * v` (the default).
     #[default]

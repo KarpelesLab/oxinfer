@@ -18,6 +18,7 @@ use serde_json::Value;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Mlp {
     /// `fc2(fc11(x) * silu(fc12(x)))`
     SwiGlu,

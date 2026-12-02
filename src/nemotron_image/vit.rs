@@ -124,6 +124,7 @@ impl Dense<'_> {
 
 /// How the tokenizer's matrices are kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Precision {
     /// Rounded to bf16 (the reference runs the decoder in bf16); GPU matmuls when one is active.
     #[default]

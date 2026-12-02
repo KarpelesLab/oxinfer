@@ -28,6 +28,7 @@ use std::path::Path;
 
 /// A metadata value.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Value {
     U(u64),
     I(i64),

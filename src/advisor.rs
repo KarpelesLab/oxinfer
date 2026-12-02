@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 
 /// What a model is for. Only chat models get a speed estimate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     Chat,
     Embedding,
@@ -74,6 +75,7 @@ impl Kind {
 
 /// How the weights read at every token are stored, i.e. which kernel streams them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Format {
     /// bf16 safetensors as stored.
     Bf16,
@@ -144,6 +146,7 @@ const Q4_OF_BF16: f64 = 0.281;
 
 /// How a catalog entry is stored.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Source {
     /// A bf16 (or fp16 / fp32) safetensors checkpoint: runs as stored, or quantized at load with
     /// `--quant q8` / `--quant q4` (the download is the same).
@@ -154,6 +157,7 @@ pub enum Source {
 
 /// What a model can do, as `--can` takes it and the table prints it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Cap {
     /// Text in, text out.
     Text,
@@ -1369,6 +1373,7 @@ impl Hardware {
 
 /// Where a variant decodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Runs {
     /// Whole decode steps on the GPU.
     Gpu,
@@ -1394,6 +1399,7 @@ impl Runs {
 
 /// What a speed estimate rests on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Basis {
     /// CPU kernels timed on this machine.
     Calibrated,
@@ -1751,6 +1757,7 @@ pub fn fits_gpu(kind: GpuKind, unified: bool, mem_gb: f64, memory_gb: f64) -> bo
 
 /// Where one part of a model's work runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Unit {
     Cpu,
     Gpu(GpuKind),

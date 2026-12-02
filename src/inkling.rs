@@ -904,6 +904,7 @@ pub(crate) struct Layer<'a> {
 
 /// How the attention caches store keys and values ([`Inkling2Model::kv`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KvCache {
     /// float32 (exact).
     #[default]

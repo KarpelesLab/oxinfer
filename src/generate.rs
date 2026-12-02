@@ -165,6 +165,7 @@ pub fn decode_chain<M: TextLm + ?Sized>(
 
 /// What a chain of greedy passes on the device does after a pass's token ([`TextLm::decode_greedy`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Chain {
     /// Run the token, and go on.
     Go,
@@ -397,6 +398,7 @@ pub enum Flow {
 
 /// Why a decoding loop ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StopReason {
     /// A stop token was generated (it is the last of `tokens`).
     Stop,
@@ -439,6 +441,7 @@ pub fn decode<M: TextLm>(
 }
 
 /// Where [`decode_from`] starts.
+#[non_exhaustive]
 pub enum Start {
     /// The logits to sample the next token from.
     Logits(Vec<f32>),

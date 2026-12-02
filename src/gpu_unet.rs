@@ -57,6 +57,7 @@ pub struct Transformer<'a> {
 }
 
 /// One step of a pass. Tensors are indices into [`Graph::tensors`].
+#[non_exhaustive]
 pub enum Op<'a> {
     /// `out = conv(pre(x)) + bias (+ add)`: a k x k convolution (zero padding `pad` before, k - 1 -
     /// pad after; `w` in the unfolded layout, `n_in = k k cin`), its input normalized first with

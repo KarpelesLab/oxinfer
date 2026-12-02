@@ -77,6 +77,7 @@ impl WhisperConfig {
 /// Storage of the weight matrices. Norms, biases and positions always stay f32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Precision {
     /// Exact checkpoint values (Whisper checkpoints are f32 or f16). CPU only.
     F32,

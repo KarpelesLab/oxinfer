@@ -32,6 +32,7 @@ use std::time::Duration;
 
 /// How resident units are held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ResidentMode {
     /// As clean file pages in the page cache (not charged as app memory on iOS; the OS may still
     /// evict them under pressure, after which they are read again on use).
@@ -45,6 +46,7 @@ pub enum ResidentMode {
 
 /// How the reader thread fetches a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum IoMethod {
     /// `fcntl(F_RDADVISE)` on Darwin, `madvise(MADV_WILLNEED)` elsewhere, then touch the pages.
     Advise,

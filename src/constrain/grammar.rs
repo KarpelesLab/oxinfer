@@ -14,6 +14,7 @@ pub type RuleId = u32;
 
 /// One symbol of an alternative.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Sym {
     /// One byte out of class `n` of the grammar.
     Bytes(u32),

@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex};
 
 /// What the answer of a reply must be ([`crate::engine::ChatConfig::response_format`]).
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub enum ResponseFormat {
     /// Anything.
     #[default]
@@ -82,6 +83,7 @@ impl ResponseFormat {
 
 /// Whether a reply must call a tool ([`crate::engine::ChatConfig::tool_choice`]).
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub enum ToolChoice {
     /// The model decides.
     #[default]
@@ -94,6 +96,7 @@ pub enum ToolChoice {
 
 /// How a model family writes a tool call ([`ChatFormat::tool_syntax`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ToolSyntax {
     /// Qwen3: `<tool_call>\n{"name": NAME, "arguments": {...}}\n</tool_call>`.
     QwenJson,

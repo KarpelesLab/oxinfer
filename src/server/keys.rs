@@ -61,7 +61,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What a key may do.
+///
+/// A new role goes at the end: the order of the variants is the order they compare in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Role {
     /// Everything: inference, the models, the cluster, the keys.
     Admin,

@@ -6,6 +6,7 @@ use purecrypto::hash::{Digest, Sha256};
 
 /// What a parameter set's security level is based on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Security {
     /// None: a set for tests. The ring is far too small for its modulus.
     Insecure,

@@ -143,6 +143,7 @@ pub(crate) fn write_video(v: &Video, out: &Path) -> Result<String> {
                 VideoFormat::Mp4 => ("H.264", "AAC"),
                 VideoFormat::Webm => ("VP9", "Opus"),
                 VideoFormat::Avi => ("Motion JPEG", "16-bit PCM"),
+                _ => ("video", "audio"),
             };
             let audio = match v.audio.as_ref().filter(|a| !a.is_empty()) {
                 Some(a) => format!(", {ac} {} channels", a.channels.len()),

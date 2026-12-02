@@ -228,6 +228,7 @@ impl LoadOptions {
 /// How the image block is generated.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Structure {
     /// The header and row markers written for the size asked for; visual tokens sampled among
     /// the visual vocabulary only.
@@ -252,6 +253,7 @@ impl Structure {
 /// layout; see `docs/nemotron-image.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum SourceLayout {
     /// As earlier turns of the conversation: for each source a user turn
     /// `Generate a {w}x{h} image.\n\n{source_prompt}` answered by the source's image block,

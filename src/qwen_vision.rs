@@ -721,6 +721,7 @@ struct VBlock<'a> {
 
 /// The vision tower of a Qwen vision-language checkpoint: Qwen3.5 / 3.6 / 3.8, or Qwen2-VL /
 /// Qwen2.5-VL (`crate::qwen25_vision`).
+#[non_exhaustive]
 pub enum QwenVisionTower<'a> {
     Qwen35(Qwen35Tower<'a>),
     Qwen25(crate::qwen25_vision::Qwen25Tower<'a>),

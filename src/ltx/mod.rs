@@ -94,6 +94,7 @@ pub mod files {
 
 /// The transformer files of the release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Variant {
     /// Distilled, ComfyUI int8 ConvRot (21.5 GB): the default.
     #[default]
@@ -135,6 +136,7 @@ impl Variant {
 
 /// The video decoder of a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum VideoVae {
     /// The convolutional VAE (`vae/ltx-2.5-video-vae-conv-bf16.safetensors`, 1.45 GB).
     #[default]
@@ -360,6 +362,7 @@ pub struct ImageCond {
 
 /// The noise generator.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Noise {
     /// oxinfer's generator ([`crate::sd::ops::Rng`]).
     #[default]
@@ -448,6 +451,7 @@ pub struct Params {
 
 /// The sampler of the denoising stages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Sampler {
     /// Euler steps, ancestral by [`Params::eta`] (the release's default pipelines).
     #[default]
@@ -594,6 +598,7 @@ pub fn unpatchify(rows: &[f32], c: usize, t: usize, h: usize, w: usize) -> Vec<f
 }
 
 /// A noise source drawn in the reference's order.
+#[non_exhaustive]
 pub enum NoiseGen {
     Ox(crate::sd::ops::Rng),
     Torch(Box<crate::torch_rng::TorchGenerator>),

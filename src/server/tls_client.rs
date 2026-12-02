@@ -49,6 +49,7 @@ pub(crate) fn is_plain_http(e: &std::io::Error) -> bool {
 
 /// How a server's HTTP port is spoken to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Scheme {
     /// Plain HTTP to a loopback or local-network address, HTTPS to any other (plain HTTP
     /// again when the server there turns out to speak nothing else and no certificate of it is

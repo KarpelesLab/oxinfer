@@ -353,6 +353,7 @@ fn sample(logits: &[f32], temperature: f32, top_k: usize, rng: &mut Rng) -> u32 
 
 /// What a reply is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Mode {
     /// Speech only: the reply opens with `<|audio_start|>`.
     Audio,

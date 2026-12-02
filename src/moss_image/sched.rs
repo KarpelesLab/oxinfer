@@ -16,6 +16,7 @@ use anyhow::{Result, bail};
 /// Where the sigmas come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Schedule {
     #[default]
     Moss,
@@ -47,6 +48,7 @@ impl Schedule {
 /// How each step moves the latents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Sampler {
     #[default]
     Euler,
@@ -78,6 +80,7 @@ impl Sampler {
 /// generator, which is not reproduced).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Noise {
     #[default]
     Oxinfer,

@@ -170,6 +170,7 @@ pub trait CheckpointTarget: Target {
 
 /// The draft's decoder layers.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Backbone {
     /// Mistral Large 4's dense MLA layers: latent (`kv_lora_rank`), non-rotary / rotary
     /// query-key and value head sizes.
@@ -205,6 +206,7 @@ pub struct GqaConfig {
 
 /// How the block's mask rows are embedded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MaskEmbed {
     /// A learned table of `block_size - 1` rows (`mask_embd`).
     Learned,
@@ -990,6 +992,7 @@ pub const DS4_DRAFT_TOKENS: usize = 3;
 
 /// Whether a [`KNOWN`] draft is used when none is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ByDefault {
     /// Only when asked for (`draft=auto`, `--draft auto`).
     No,

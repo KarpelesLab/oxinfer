@@ -65,6 +65,7 @@ pub(super) fn denied(what: &str, status: u16) -> String {
 
 /// What the hub said of a token ([`check_token`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TokenCheck {
     /// It is this account's.
     Account(String),

@@ -330,6 +330,7 @@ fn transpose_planes(src: &[f32], dst: &mut [f32], n: usize, a: usize, b: usize) 
 
 /// An attribute value.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Attr {
     Float(f32),
     Int(i64),

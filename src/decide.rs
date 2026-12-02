@@ -73,7 +73,11 @@ pub fn has_assets(dir: &Path) -> bool {
 }
 
 /// The question type.
+///
+/// A new kind goes at the end: the value of a variant (`as usize`) does not change between
+/// releases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DecisionKind {
     /// Yes / no: probabilities for `["false", "true"]`.
     Noul,
@@ -106,6 +110,7 @@ impl DecisionKind {
 
 /// An image of a decision's state.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ImageSource {
     /// A local file.
     Path(PathBuf),
@@ -200,6 +205,7 @@ impl ImageSource {
 
 /// A piece of a decision's state.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum StatePart {
     Text(String),
     Image(ImageSource),
@@ -230,6 +236,7 @@ pub struct DecisionRequest {
 /// How a `choice` with more options than the trained labels (16) is read, as the reference
 /// server's `strategy` field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Strategy {
     /// The bundle's default: `tournament` for Gemma bundles, `single` for Qwen ones (as the
     /// reference server's model profiles).
@@ -411,6 +418,7 @@ impl DecisionRequest {
 
 /// How the options of a decision were read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Adaptation {
     /// Within the trained labels (all `noul` / `score`, choices up to the trained slots).
     Native,
@@ -432,6 +440,7 @@ impl Adaptation {
 
 /// Which readout a decision bundle uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Readout {
     /// The fp32 slot head (`head.safetensors`).
     SlotHead,

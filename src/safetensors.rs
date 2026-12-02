@@ -727,6 +727,7 @@ struct Planned {
 
 /// Where a row table's bytes live: in module memory, or in a host-kept file at an offset.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum TablePart<'a> {
     Mem(&'a [u8]),
     Host(crate::fsx::HostFile, u64),
@@ -783,6 +784,7 @@ fn unindexed_shards(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A weight matrix stored pre-quantized in the checkpoint, borrowed in place.
+#[non_exhaustive]
 pub enum Stored {
     Q8(QMatrix),
     Q4(Q4Matrix),

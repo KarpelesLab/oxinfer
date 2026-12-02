@@ -106,6 +106,7 @@ fn bench_gpu(n_out: usize, n_in: usize) {
                 WeightRef::Q8(m) => kernels::matmul_quant_multi(&mut [(*m, &mut y_ref[..])], &x, t),
                 WeightRef::Q4(m) => kernels::matmul_quant_multi(&mut [(*m, &mut y_ref[..])], &x, t),
                 WeightRef::Gguf(m) => kernels::matmul_quant_multi(&mut [(*m, &mut y_ref[..])], &x, t),
+                _ => unreachable!("a weight kind this benchmark does not build"),
             }
             let mut y = vec![0f32; t * n_out];
             let mut best_gpu = f64::MAX;
@@ -121,6 +122,7 @@ fn bench_gpu(n_out: usize, n_in: usize) {
                     WeightRef::Q8(m) => WeightRef::Q8(m),
                     WeightRef::Q4(m) => WeightRef::Q4(m),
                     WeightRef::Gguf(m) => WeightRef::Gguf(m),
+                    _ => unreachable!("a weight kind this benchmark does not build"),
                 };
                 let mut jobs = [gpu::Job {
                     w: wr2,
@@ -142,6 +144,7 @@ fn bench_gpu(n_out: usize, n_in: usize) {
                     WeightRef::Q8(m) => kernels::matmul_quant_multi(&mut [(*m, &mut y_ref[..])], &x, t),
                     WeightRef::Q4(m) => kernels::matmul_quant_multi(&mut [(*m, &mut y_ref[..])], &x, t),
                     WeightRef::Gguf(m) => kernels::matmul_quant_multi(&mut [(*m, &mut y_ref[..])], &x, t),
+                    _ => unreachable!("a weight kind this benchmark does not build"),
                 }
                 best_cpu = best_cpu.min(ti.elapsed().as_secs_f64());
             }

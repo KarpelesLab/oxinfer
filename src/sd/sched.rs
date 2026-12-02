@@ -6,6 +6,7 @@ use anyhow::{Result, bail};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Sampler {
     Euler,
     EulerAncestral,
@@ -41,6 +42,7 @@ impl Sampler {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Prediction {
     Epsilon,
     V,

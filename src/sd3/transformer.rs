@@ -80,6 +80,7 @@ impl Config {
 
 /// Tensor naming of the checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Layout {
     Diffusers,
     /// Stability AI's original names (`joint_blocks.N.x_block.attn.qkv`, ...).

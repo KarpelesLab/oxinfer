@@ -54,6 +54,7 @@ const EOS_TEXT: &str = "<｜end▁of▁sentence｜>";
 
 /// The model families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Variant {
     /// Janus-Pro: images as 576 VQ tokens sampled one by one.
     Pro,

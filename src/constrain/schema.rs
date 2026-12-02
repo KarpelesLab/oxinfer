@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 /// How values are written.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Dialect {
     Json,
     /// Gemma 4's tool-call arguments: bare keys, strings between `quote` (the `<|"|>` token), no

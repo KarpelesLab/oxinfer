@@ -793,6 +793,7 @@ impl Meta {
 
 /// How the prompt is written into the KV cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PrefillMode {
     /// `Batched` when `meta.yaml` declares `update_mask_prefill` or `prefill_dynamic_slice`,
     /// else `Single` (as ANEMLL's `chat.py`: the batch prefill of older conversions can be

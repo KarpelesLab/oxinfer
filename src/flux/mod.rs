@@ -189,6 +189,7 @@ impl LoadOptions {
 /// output's are `[0, y, x]`). One reference is at `[1, y, x]` in every layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum RefLayout {
     /// ComfyUI's default (`ref_latents_method = "offset"`): index 1 for all, each reference
     /// placed beside or below the ones before it, whichever keeps the canvas more square.

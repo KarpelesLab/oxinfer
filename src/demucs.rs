@@ -2847,6 +2847,7 @@ pub fn load_audio(path: &Path) -> Result<(Vec<Vec<f32>>, u32)> {
 /// How samples beyond full scale are handled when a stem is written (the reference's
 /// `prevent_clip`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum ClipMode {
     /// The whole stem scaled down when its peak is at or above full scale (the reference's
     /// default).

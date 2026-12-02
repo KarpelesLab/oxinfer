@@ -422,6 +422,7 @@ pub struct LtxVaeConv<'a> {
 }
 
 /// A step of the VAE decoder after its input convolution.
+#[non_exhaustive]
 pub enum LtxVaeOp<'a> {
     /// A residual block: `x + conv2(silu(norm(conv1(silu(norm(x))))))`, `norm` the RMS over
     /// the channels (`PixelNorm`, eps 1e-8).
@@ -527,6 +528,7 @@ pub struct LtxUpsampler<'a> {
 }
 
 /// A step of the VAE encoder after its input convolution.
+#[non_exhaustive]
 pub enum LtxVaeEncOp<'a> {
     /// A residual block (as the decoder's).
     Res(LtxVaeConv<'a>, LtxVaeConv<'a>),
@@ -658,6 +660,7 @@ pub struct H3Block<'a> {
 /// How a device runs an attention: half-precision operands, float32 ones, or queries and keys
 /// as pairs of halves (hi + lo) on the half-precision matrix units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttnPrecision {
     Half,
     F32,
@@ -680,6 +683,7 @@ impl AttnPrecision {
 /// (`Half`), or as a pair of them, hi + lo (`Split`: two GEMMs into the same output, about 22
 /// significant bits of each input), for models that amplify the half inputs' rounding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InputPrecision {
     Half,
     Split,

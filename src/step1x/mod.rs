@@ -54,6 +54,7 @@ const T2I_NEGATIVE: &str = "worst quality, wrong limbs, unreasonable limbs, norm
 
 /// Which prompt encoding a checkpoint was trained with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Version {
     /// v1.0 / v1.1 (`Step1XEditPipeline`): 640 padded text tokens, all at RoPE position 0.
     V1p1,

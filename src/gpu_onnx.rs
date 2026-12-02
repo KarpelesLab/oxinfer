@@ -41,6 +41,7 @@ pub struct ConvGeom {
 
 /// One operator. Buffers are a [`Session`]'s, constants the [`Device`]'s.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Step {
     /// Any convolution, one thread per output value; `s_in > 0`: the input holds a
     /// fake-quantized tensor whose integers (`round(x / s_in)`) are convolved.

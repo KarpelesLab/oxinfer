@@ -918,6 +918,7 @@ pub type Sink<'a> = &'a mut dyn FnMut(&[u8]) -> bool;
 pub type Producer = Box<dyn FnOnce(Sink) + Send>;
 
 /// What [`Api::handle`] answers.
+#[non_exhaustive]
 pub enum Output {
     Full(ApiResponse),
     /// Status 200 with this content type (`text/event-stream` for server-sent events, raw audio

@@ -163,6 +163,7 @@ fn load_vocab(dir: &Path) -> Option<crate::tokenizer::Tokenizer> {
 /// Where the vision tower of a Mistral Large 4 or Qwen3.5-family (Qwen3.8-Flash-Next) checkpoint
 /// comes from (`EngineOptions::mmproj`, `--mmproj`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Mmproj {
     /// The checkpoint's own tower, or for a GGUF model the `mmproj*.gguf` beside it
     /// ([`mmproj_for`]).

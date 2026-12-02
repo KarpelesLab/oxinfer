@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GpuKind {
     Cuda,
     Metal,
@@ -59,6 +60,7 @@ pub struct Platform {
 /// Which accelerator to use; `Auto` picks the first usable GPU backend (Metal or CUDA before
 /// Vulkan), else the CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DevicePref {
     Auto,
     Cpu,

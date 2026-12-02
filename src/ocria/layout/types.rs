@@ -269,6 +269,7 @@ pub enum Snap {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Anchor {
     Left,
     Right,

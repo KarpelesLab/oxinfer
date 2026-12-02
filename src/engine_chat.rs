@@ -6,7 +6,10 @@
 use super::*;
 
 /// Who wrote a [`Message`].
+///
+/// A new role goes at the end: the value of a variant (`as u8`) does not change between releases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Role {
     /// Instructions; all system messages are joined into the system prompt.
     System,

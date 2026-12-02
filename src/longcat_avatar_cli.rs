@@ -224,11 +224,10 @@ pub fn run(args: &Args) -> Result<()> {
         } => {
             eprintln!("[clip {segment}/{segments} step {step}/{steps}: {secs:.1}s]")
         }
-        Stage::Decode { segment, done, total } => {
-            if done == total {
-                eprintln!("[clip {segment}: decoded {total} latent frames]");
-            }
+        Stage::Decode { segment, done, total } if done == total => {
+            eprintln!("[clip {segment}: decoded {total} latent frames]");
         }
+        _ => {}
     })?;
 
     // The soundtrack: the driving audio (both speakers mixed), cut to the video's length.

@@ -20,7 +20,7 @@ fn units(args: &Args) -> Result<ComputeUnits> {
     Ok(match args.device {
         oxinfer::platform::DevicePref::Cpu => ComputeUnits::CpuOnly,
         oxinfer::platform::DevicePref::Gpu(_) => ComputeUnits::CpuAndGpu,
-        oxinfer::platform::DevicePref::Auto => ComputeUnits::CpuAndNeuralEngine,
+        _ => ComputeUnits::CpuAndNeuralEngine,
     })
 }
 

@@ -31,6 +31,7 @@ use crate::moe::GateUp;
 
 /// An attention projection that can take a low-rank update.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum Proj {
     Q,
     K,

@@ -123,6 +123,7 @@ impl LoadOptions {
 /// CFG-renorm: how the guided velocity's norm is capped at the conditional one's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Renorm {
     /// Over the whole velocity (the default for text to image).
     Global,
@@ -337,6 +338,7 @@ impl View<'_> {
 }
 
 /// One input of an interleaved sequence.
+#[non_exhaustive]
 pub enum Input<'a> {
     Text(&'a str),
     Image(&'a RgbImage),
