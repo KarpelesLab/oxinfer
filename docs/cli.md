@@ -17,7 +17,7 @@ Useful flags:
 | `--no-system` | no system prompt (also implied by `--raw` and `--dump-logits`) |
 | `--tools` | let the model call built-in tools: `get_current_datetime` and `calculate` (see [Tool calling](tool-calling.md)) |
 | `--print-prompt` | print the fully formatted prompt and exit |
-| `--raw` | feed the prompt as-is after `<bos>`, no chat template |
+| `--raw` | feed the prompt as-is after `<bos>`, no chat template: how a base model continues a text (`Qwen/Qwen3.5-4B-Base`). Without it a prompt is formatted with the model's chat template; a Qwen-family folder that has none (no `chat_template.jinja`, none in `tokenizer_config.json`) gets Qwen's ChatML format, with a warning |
 | `--max-tokens N` | cap on generated tokens |
 | `--threads N` | worker threads (default: one per physical core; every logical CPU where SMT siblings cannot be told apart) |
 | `--quant q8` | quantize streamed weights to int8 at load (blocks of 32, f32 scales); ~1.8x less memory traffic |

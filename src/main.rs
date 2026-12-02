@@ -2782,6 +2782,12 @@ fn run_qwen(mut args: Args) -> Result<()> {
         if model.cfg.lfm3.is_some() {
             &chat::Lfm3Chat as &dyn ChatFormat
         } else {
+            if !args.raw && chat::model_template(&args.model).is_none() {
+                eprintln!(
+                    "[warning: the model has no chat template (a base model, or a folder without its tokenizer_config.json); \
+                     prompts use Qwen's ChatML format anyway, --raw feeds the prompt as it is]"
+                );
+            }
             chat::QwenChat::for_model(&args.model)
         }
     } else if model.cfg.attention_bias {
