@@ -86,3 +86,42 @@ fn gemma_style_bpe_byte_fallback() {
     assert_eq!(e.get_ids(), [1, 3, 4, 5, 6]);
     assert_eq!(t.decode(e.get_ids(), false).unwrap(), "a a€");
 }
+
+/// A `tokenizer_config.json` listing added tokens the `tokenizer.json` lacks (Qwen3.5-4B-Base:
+/// `<think>` and `</think>`): they become tokens under the ids transformers gives them.
+#[test]
+fn config_tokens_missing_from_the_file_are_added() {
+    let file = r#"{
+        "added_tokens": [{"id": 6, "content": "<|end|>", "special": true, "normalized": false}],
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true},
+        "decoder": {"type": "ByteLevel"},
+        "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "<": 2, ">": 3, "t": 4, "/": 5}, "merges": []}
+    }"#;
+    let cfg: Value = serde_json::from_str(
+        r#"{"added_tokens_decoder": {
+            "8": {"content": "</t>", "special": false, "normalized": false},
+            "6": {"content": "<|end|>", "special": true, "normalized": false},
+            "7": {"content": "<t>", "special": false, "normalized": false},
+            "0": {"content": "a", "special": false}}}"#,
+    )
+    .unwrap();
+    let mut t = tok(file);
+    assert_eq!(t.encode("<t>a</t>", false).unwrap().get_ids(), [2, 4, 3, 0, 2, 5, 4, 3]);
+    assert_eq!(t.add_config_tokens(&cfg), 2);
+    assert_eq!(t.encode("<t>a</t><|end|>", false).unwrap().get_ids(), [7, 0, 8, 6]);
+    assert_eq!(t.decode(&[7, 0, 8, 6], true).unwrap(), "<t>a</t>");
+    assert_eq!(t.get_vocab_size(true), 9);
+    // Again: nothing left to add.
+    assert_eq!(t.add_config_tokens(&cfg), 0);
+
+    // A listed id that numbering after the last id does not give: nothing is added from there on.
+    let gap: Value = serde_json::from_str(
+        r#"{"added_tokens_decoder": {"9": {"content": "<t>", "special": false}, "10": {"content": "</t>", "special": false}}}"#,
+    )
+    .unwrap();
+    let mut t = tok(file);
+    assert_eq!(t.add_config_tokens(&gap), 0);
+    assert_eq!(t.token_to_id("<t>"), None);
+    // No listing at all.
+    assert_eq!(t.add_config_tokens(&Value::Null), 0);
+}

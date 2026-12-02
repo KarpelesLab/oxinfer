@@ -5139,7 +5139,9 @@ pub fn resolve_file(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
-/// The model's tokenizer: `tokenizer.json`, or rebuilt from a GGUF file's vocabulary.
+/// The model's tokenizer: `tokenizer.json` (with the added tokens that only
+/// `tokenizer_config.json` lists, [`Tokenizer::add_config_tokens`]), or rebuilt from a GGUF
+/// file's vocabulary.
 pub fn load_tokenizer(model: &Path) -> Result<Tokenizer> {
     if crate::gguf::is_gguf(model) {
         return crate::gguf::header(model)?.tokenizer();
@@ -5160,7 +5162,16 @@ pub fn load_tokenizer(model: &Path) -> Result<Tokenizer> {
     {
         path = d;
     }
-    Tokenizer::from_bytes(crate::fsx::read(&path)?).map_err(|e| anyhow!("tokenizer: {e}"))
+    let mut tok = Tokenizer::from_bytes(crate::fsx::read(&path)?).map_err(|e| anyhow!("tokenizer: {e}"))?;
+    // The added tokens `tokenizer_config.json` lists beyond the file's (Qwen3.5-4B-Base:
+    // `<think>`, `</think>` and the tool-response pair), as transformers adds them.
+    if let Some(cfg) = crate::fsx::read(&path.with_file_name("tokenizer_config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    {
+        tok.add_config_tokens(&cfg);
+    }
+    Ok(tok)
 }
 
 /// Writes the tensors the loader used, quantized as loaded, plus the config and tokenizer files:
@@ -5226,6 +5237,29 @@ mod tests {
             std::fs::write(&cfg, json).unwrap();
             assert_eq!(trained_context(&dir), want, "{json}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder whose `tokenizer_config.json` lists added tokens its `tokenizer.json` lacks
+    /// (Qwen3.5-4B-Base: `<think>`, `</think>`): the loaded tokenizer has them.
+    #[test]
+    fn tokenizer_takes_the_config_tokens() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-config-tokens-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = r#"{
+            "added_tokens": [{"id": 4, "content": "<|end|>", "special": true, "normalized": false}],
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true},
+            "decoder": {"type": "ByteLevel"},
+            "model": {"type": "BPE", "vocab": {"a": 0, "<": 1, ">": 2, "t": 3}, "merges": []}
+        }"#;
+        std::fs::write(dir.join("tokenizer.json"), file).unwrap();
+        let ids = |text: &str| load_tokenizer(&dir).unwrap().encode(text, false).unwrap().get_ids().to_vec();
+        assert_eq!(ids("<t>a"), [1, 3, 2, 0]);
+        let cfg = r#"{"added_tokens_decoder": {
+            "4": {"content": "<|end|>", "special": true},
+            "5": {"content": "<t>", "special": false, "normalized": false}}}"#;
+        std::fs::write(dir.join("tokenizer_config.json"), cfg).unwrap();
+        assert_eq!(ids("<t>a<|end|>"), [5, 0, 4]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -189,7 +189,14 @@ fn load(dir: &Path, quant: u32, gpu: bool, prefill_chunk: usize) -> Result<Engin
     let t0 = crate::clock::Instant::now();
     let model_type = config::model_type(dir)?;
     let eos = config::load_eos_ids(dir);
-    let tok = Tokenizer::from_bytes(fsx::read(&dir.join("tokenizer.json"))?).map_err(|e| anyhow!("tokenizer: {e}"))?;
+    let mut tok = Tokenizer::from_bytes(fsx::read(&dir.join("tokenizer.json"))?).map_err(|e| anyhow!("tokenizer: {e}"))?;
+    // As `engine::load_tokenizer`: the added tokens only `tokenizer_config.json` lists.
+    if let Some(cfg) = fsx::read(&dir.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    {
+        tok.add_config_tokens(&cfg);
+    }
     let files: &'static safetensors::ModelFiles = Box::leak(Box::new(safetensors::ModelFiles::open(dir, true)?));
     let lm = if model_type.starts_with("qwen3") {
         let cfg = config::QwenConfig::load(dir)?;

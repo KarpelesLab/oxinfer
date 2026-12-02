@@ -773,6 +773,63 @@ impl Tokenizer {
         Ok(())
     }
 
+    /// Adds the tokens a `tokenizer_config.json` lists in `added_tokens_decoder` and
+    /// `tokenizer.json` does not hold, as transformers does when it loads the two files: in the
+    /// order of their ids, each numbered after the last id in use. Qwen3.5-4B-Base is such a
+    /// pair: its `tokenizer.json` stops before `<tool_response>`, `</tool_response>`, `<think>`
+    /// and `</think>`, which its chat template writes and its embedding table has trained rows
+    /// for. Only a token that is in no vocabulary yet and whose listed id is the one that
+    /// numbering gives is added; the first one that would get another id ends the additions
+    /// (nothing says which id is meant then). Returns how many were added.
+    pub fn add_config_tokens(&mut self, config: &Value) -> usize {
+        let Some(listed) = config["added_tokens_decoder"].as_object() else {
+            return 0;
+        };
+        let mut listed: Vec<(u32, &Value)> = listed.iter().filter_map(|(id, t)| Some((id.parse().ok()?, t))).collect();
+        listed.sort_by_key(|&(id, _)| id);
+        let mut added = 0;
+        for (id, t) in listed {
+            let Some(content) = t["content"].as_str().filter(|c| !c.is_empty()) else {
+                continue;
+            };
+            if self.token_to_id(content).is_some() {
+                continue;
+            }
+            let next = (self.model.vocab_size() as u32).max(self.added.keys().max().map_or(0, |m| m + 1));
+            if id != next || self.token_str(id).is_some() {
+                break;
+            }
+            let flag = |k: &str, default: bool| t[k].as_bool().unwrap_or(default);
+            let special = flag("special", false);
+            let tok = AddedToken {
+                content: content.to_string(),
+                single_word: flag("single_word", false),
+                lstrip: flag("lstrip", false),
+                rstrip: flag("rstrip", false),
+                normalized: flag("normalized", !special),
+                special,
+            };
+            if tok.normalized
+                && let Some(n) = &self.normalizer
+            {
+                let normed = n.normalize(tok.content.clone());
+                if normed != tok.content {
+                    self.normalized_cache.insert(id, normed);
+                }
+            }
+            if special {
+                self.special.insert(tok.content.clone());
+            }
+            self.added_ids.insert(tok.content.clone(), id);
+            self.added.insert(id, tok);
+            added += 1;
+        }
+        if added > 0 {
+            self.build_matchers();
+        }
+        added
+    }
+
     /// Sets (or clears) truncation (an error when the stride does not fit in the length left
     /// once the special tokens are counted).
     pub fn with_truncation(&mut self, t: Option<TruncationParams>) -> Result<&mut Self> {
