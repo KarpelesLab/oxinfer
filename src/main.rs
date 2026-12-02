@@ -284,7 +284,7 @@ struct Args {
     sd3: sd3_cli::Sd3Args,
     // BAGEL.
     bagel: bagel_cli::BagelArgs,
-    // Unlimited-OCR.
+    // Unlimited-OCR (and Unlimited-SVG, which runs through the same command).
     ocr: unlimited_ocr_cli::OcrArgs,
 }
 
@@ -673,6 +673,13 @@ fn usage() -> ! {
          \x20 --ngram-window N     the last tokens that rule searches (default 100)\n\
          \x20 --max-page-tokens N  tokens of one page before the next is forced (default 20000)\n\
          \x20 --no-page-guard      do not hold the reply to as many pages as the prompt has\n\
+         \n\
+         image to SVG (baidu/Unlimited-SVG; detected from config.json):\n\
+         \x20 --image FILE         the image to redraw (one)\n\
+         \x20 -o, --output FILE    write the reply's <svg>...</svg> to FILE (the reply is printed either way)\n\
+         \x20 -p TEXT              the prompt (default: <image> SVG:)\n\
+         \x20 --max-tokens N       max new tokens (default 30000)\n\
+         \x20 --temp T             sampling temperature (default 0: greedy)\n\
          \x20 --max-soft-tokens N  below a page's tokens with tiles: its global view only (273)\n\
          \n\
          typed decisions (Jev models: a bundle directory or repo id such as autotrust/JEV-9B, or any\n\
@@ -2263,7 +2270,7 @@ fn run(mut args: Args) -> Result<()> {
         "ergo" => run_ergo(args),
         m if oxinfer::nemotron::is_model_type(m) => run_nemotron(args),
         m if oxinfer::inkling::is_model_type(m) => run_inkling(args),
-        m if oxinfer::unlimited_ocr::is_model_type(m) => unlimited_ocr_cli::run(&args),
+        m if oxinfer::unlimited_ocr::is_model_type(m) || oxinfer::unlimited_svg::is_model_type(m) => unlimited_ocr_cli::run(&args),
         "ricursive" => run_ripple(args),
         "raon1_nano" => run_raon(args),
         other => bail!("unsupported model_type {other}"),

@@ -48,6 +48,19 @@ pub fn register(ctx: &mut RuntimeContext) {
     oxideav_webp::register(ctx);
 }
 
+/// Interleaved RGBA8 over the color `bg`, as RGB8 (Pillow's `BLEND` of `Paste.c`).
+fn over(rgba: &[u8], bg: [u8; 3]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len() / 4 * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        let a = px[3] as u32;
+        for c in 0..3 {
+            let t = bg[c] as u32 * (255 - a) + px[c] as u32 * a + 128;
+            out.push((((t >> 8) + t) >> 8) as u8);
+        }
+    }
+    out
+}
+
 impl Media {
     pub fn new() -> Self {
         let mut ctx = RuntimeContext::new();
@@ -64,6 +77,25 @@ impl Media {
         let file = oxideav_image::open(&self.ctx, path).map_err(|e| anyhow!("decode image {}: {e}", path.display()))?;
         let img = file.primary();
         let data = img.to_rgb8().map_err(|e| anyhow!("convert image to RGB: {e}"))?;
+        Ok(RgbImage {
+            width: img.width() as usize,
+            height: img.height() as usize,
+            data,
+        })
+    }
+
+    /// [`Media::load_image`] with transparency composited onto the color `bg` (an image without
+    /// transparency: as it is), as Pillow's `Image.paste` with the alpha channel as its mask
+    /// does: `(bg * (255 - a) + c * a) / 255`, rounded.
+    pub fn load_image_over(&self, path: &Path, bg: [u8; 3]) -> Result<RgbImage> {
+        let file = oxideav_image::open(&self.ctx, path).map_err(|e| anyhow!("decode image {}: {e}", path.display()))?;
+        let img = file.primary();
+        let data = if img.has_alpha() {
+            let rgba = img.to_rgba8().map_err(|e| anyhow!("convert image to RGBA: {e}"))?;
+            over(&rgba, bg)
+        } else {
+            img.to_rgb8().map_err(|e| anyhow!("convert image to RGB: {e}"))?
+        };
         Ok(RgbImage {
             width: img.width() as usize,
             height: img.height() as usize,
@@ -203,5 +235,32 @@ impl AdtsHeader {
         ]);
         out.extend_from_slice(au);
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::over;
+
+    /// Pillow 13's `Image.paste(rgba, mask=alpha)` onto white and onto gray for the same pixels.
+    #[test]
+    fn alpha_over_a_color() {
+        #[rustfmt::skip]
+        let rgba = [
+            200, 100, 0, 128,  0, 0, 0, 0,  10, 20, 30, 255,  255, 255, 255, 1,
+            1, 2, 3, 254,  77, 150, 233, 77,  0, 0, 0, 127,
+        ];
+        #[rustfmt::skip]
+        let white = [
+            227, 177, 127,  255, 255, 255,  10, 20, 30,  255, 255, 255,
+            2, 3, 4,  201, 223, 248,  128, 128, 128,
+        ];
+        #[rustfmt::skip]
+        let gray = [
+            164, 113, 63,  127, 127, 127,  10, 20, 30,  128, 128, 128,
+            1, 2, 3,  112, 134, 159,  64, 64, 64,
+        ];
+        assert_eq!(over(&rgba, [255; 3]), white);
+        assert_eq!(over(&rgba, [127; 3]), gray);
     }
 }

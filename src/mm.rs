@@ -142,6 +142,17 @@ impl<'a> Sources<'a> {
         Ok((path.display().to_string(), self.load_image(path)?))
     }
 
+    /// [`Sources::image`] with a file's transparency composited onto the color `bg` (decoded
+    /// frames have none).
+    fn image_over(&self, i: usize, bg: [u8; 3]) -> Result<(String, RgbImage)> {
+        #[cfg(feature = "media")]
+        if let Some(path) = self.req.images.get(i) {
+            return Ok((path.display().to_string(), self.media().load_image_over(path, bg)?));
+        }
+        let _ = bg;
+        self.image(i)
+    }
+
     /// Video `i`: a label and the frames `select` picks.
     fn video(&self, i: usize, select: Sampler) -> Result<(String, Clip)> {
         let Some(path) = self.req.videos.get(i) else {
@@ -272,6 +283,9 @@ fn prepare_sources(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Res
     }
     if crate::config::model_type(args.model).is_ok_and(|m| crate::unlimited_ocr::is_model_type(&m)) {
         return prepare_unlimited_ocr(src, files, text_hidden);
+    }
+    if crate::config::model_type(args.model).is_ok_and(|m| crate::unlimited_svg::is_model_type(&m)) {
+        return prepare_unlimited_svg(src, files, text_hidden);
     }
     let mmc = mm_config::MmConfig::load(args.model)?;
     let mut text = String::new();
@@ -745,6 +759,48 @@ fn prepare_unlimited_ocr(src: &Sources, files: &ModelFiles, text_hidden: usize) 
         });
     }
     Ok((text, feats))
+}
+
+/// Unlimited-SVG's image: an `<image>` per packed feature of its 2048x2048 view (see
+/// `crate::unlimited_svg`).
+fn prepare_unlimited_svg(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Result<(String, Vec<MmFeature>)> {
+    use crate::{unlimited_ocr as uo, unlimited_svg as us};
+    if src.n_audios() > 0 || src.n_videos() > 0 {
+        bail!("Unlimited-SVG takes an image only");
+    }
+    match src.n_images() {
+        0 => return Ok(Default::default()),
+        1 => {}
+        n => bail!("Unlimited-SVG takes one image per request ({n} given)"),
+    }
+    let cfg = uo::OcrConfig::load(src.req.model)?;
+    let tower = uo::OcrTower::load(files, text_hidden)?;
+    let t = Instant::now();
+    // Transparent pixels onto white, as the model card does (they would be black otherwise).
+    let (what, img) = src.image_over(0, [255; 3])?;
+    let page = us::preprocess(&img.data, img.width, img.height)?;
+    let mut global = Vec::new();
+    let emb = tower.encode(&page, Some(&mut global));
+    let n = page.tokens();
+    eprintln!(
+        "[image {what}: {}x{} -> a {side}x{side} view -> {n} tokens, {:.2}s]",
+        img.width,
+        img.height,
+        t.elapsed().as_secs_f64(),
+        side = page.side
+    );
+    if let Some(prefix) = src.req.dump_mm {
+        dump(&format!("{}_pixels.bin", prefix.display()), &page.global)?;
+        dump(&format!("{}_features.bin", prefix.display()), &global)?;
+        dump(&format!("{}_image.bin", prefix.display()), &emb)?;
+    }
+    let feat = MmFeature {
+        token_id: cfg.image_token_id,
+        emb,
+        n,
+        grids: Vec::new(),
+    };
+    Ok((uo::IMAGE.repeat(n), vec![feat]))
 }
 
 /// Qwen3.5-family attachments: `<|vision_start|><|image_pad|>...<|vision_end|>` per image, and per

@@ -1269,6 +1269,8 @@ pub enum Family {
     Raon,
     /// Amazon Ergo (`ergo`).
     Ergo,
+    /// Baidu Unlimited-SVG (`unlimited_svg`, by architecture): an image to SVG markup.
+    UnlimitedSvg,
 }
 
 /// Speculative decoding in use.
@@ -2179,6 +2181,7 @@ impl Engine {
             m if crate::nemotron::is_model_type(m) => Family::Nemotron,
             m if crate::inkling::is_model_type(m) => Family::Inkling2,
             m if crate::unlimited_ocr::is_model_type(m) => Family::UnlimitedOcr,
+            m if crate::unlimited_svg::is_model_type(m) => Family::UnlimitedSvg,
             "ricursive" => Family::Ripple,
             "raon1_nano" => Family::Raon,
             other => bail!("unsupported model_type {other}"),
@@ -2727,9 +2730,10 @@ impl Engine {
                     model.streamed_bytes(),
                 )
             }
-            Family::UnlimitedOcr => {
+            // Unlimited-SVG: the same encoder and decoder (without the router), its own prompt.
+            Family::UnlimitedOcr | Family::UnlimitedSvg => {
                 if decision_dir.is_some() {
-                    bail!("decisions (decision_from) are not supported for Unlimited-OCR");
+                    bail!("decisions (decision_from) are not supported for Unlimited-OCR / Unlimited-SVG");
                 }
                 decision = None;
                 let model = arena.keep(crate::unlimited_ocr::OcrModel::load(
@@ -2738,7 +2742,11 @@ impl Engine {
                     opts.quant,
                 )?);
                 let c = &model.cfg;
-                let fmt: &'static (dyn ChatFormat + Sync) = &crate::unlimited_ocr::OcrChat;
+                let fmt: &'static (dyn ChatFormat + Sync) = if family == Family::UnlimitedSvg {
+                    &crate::unlimited_svg::SvgChat
+                } else {
+                    &crate::unlimited_ocr::OcrChat
+                };
                 let lm = Lm::UnlimitedOcr {
                     model,
                     sess: model.new_session(),
@@ -4073,7 +4081,7 @@ impl Engine {
                 bail!("this checkpoint has no vision tower (for a GGUF model: no Qwen mmproj file beside it; set the mmproj option)")
             }
             Family::Qwen => bail!("this checkpoint has no vision tower (text only)"),
-            Family::UnlimitedOcr => {}
+            Family::UnlimitedOcr | Family::UnlimitedSvg => {}
             Family::Mistral4 if self.mmproj == crate::pixtral::Mmproj::None => bail!("image input is disabled (mmproj none)"),
             Family::Mistral4 if crate::pixtral::PixtralConfig::load_with(&self.info.path, &self.mmproj)?.is_some() => {}
             Family::Mistral4 => {

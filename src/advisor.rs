@@ -656,6 +656,11 @@ pub const CATALOG: &[Model] = &[
     Model::new("baidu/Unlimited-OCR-2", Kind::Chat, 3.3, 6.7, &[Text, ImageInput])
         .moe()
         .note("document OCR: page images to text with layout blocks; not a chat model"),
+    // An image redrawn as SVG markup (docs/unlimited-svg.md): the encoder and the decoder of
+    // Unlimited-OCR-2 without its block-sparse attention, the same sizes.
+    Model::new("baidu/Unlimited-SVG", Kind::Chat, 3.3, 6.7, &[Text, ImageInput])
+        .moe()
+        .note("an image redrawn as SVG markup; not a chat model"),
     // DeepSeek V4.1 Flash: text only here (no vision tower), never run on the real weights (the
     // agreement with DeepSeek's code is measured on tiny checkpoints). Sizes with the 111 GB of
     // engram tables (IQ4_NL), which every conversion needs.

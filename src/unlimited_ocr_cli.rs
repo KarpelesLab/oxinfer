@@ -2,12 +2,17 @@
 //! `oxinfer::unlimited_ocr`. One `--image` per page, in order; `-p` replaces the instruction
 //! (`Multi page parsing.`). The reply is printed with its special tokens (`<PAGE>` before each
 //! page, the layout tags), as the reference returns it.
+//!
+//! `oxinfer --model baidu/Unlimited-SVG --image picture.png -o picture.svg` runs here too
+//! (`oxinfer::unlimited_svg`: the same encoder and decoder): one image, the reply printed as it
+//! comes and its `<svg>...</svg>` written to `-o`.
 
 use crate::Args;
 use anyhow::{Result, bail};
 use oxinfer::generate::{self, Flow};
 use oxinfer::sampler::Sampler;
 use oxinfer::unlimited_ocr::{OcrChat, OcrConfig, OcrGuard, OcrModel, prompt_text};
+use oxinfer::unlimited_svg;
 use std::io::{Read, Write};
 use std::time::Instant;
 
@@ -51,8 +56,11 @@ pub fn run(args: &Args) -> Result<()> {
     let model = OcrModel::load(cfg, &files, args.quant)?;
     let tok = oxinfer::engine::load_tokenizer(&args.model)?;
     let c = &model.cfg;
+    // Without the router: Unlimited-SVG.
+    let svg = !c.dash;
     eprintln!(
-        "[loaded Unlimited-OCR: {} layers, hidden {}, {:.1} GB checkpoint, {:?} weights, {} threads, {:.2}s]",
+        "[loaded Unlimited-{}: {} layers, hidden {}, {:.1} GB checkpoint, {:?} weights, {} threads, {:.2}s]",
+        if svg { "SVG" } else { "OCR" },
         c.num_hidden_layers,
         c.hidden_size,
         files.total_bytes() as f64 / 1e9,
@@ -60,6 +68,9 @@ pub fn run(args: &Args) -> Result<()> {
         oxinfer::pool::threads(),
         t0.elapsed().as_secs_f64()
     );
+    if args.output.is_some() && !svg {
+        bail!("--output is for Unlimited-SVG (the OCR reply is printed)");
+    }
     let (_, feats) = crate::mm_for(args, &files, c.hidden_size)?;
     let counts: Vec<usize> = feats.iter().map(|f| f.n).collect();
     let prompt = match &args.prompt {
@@ -75,7 +86,12 @@ pub fn run(args: &Args) -> Result<()> {
         prompt
     } else {
         use oxinfer::chat::ChatFormat;
-        OcrChat.conversation_start(None, false) + &prompt_text(&prompt, &counts)?
+        let body = if svg {
+            unlimited_svg::prompt_text(&prompt, counts.first().copied())?
+        } else {
+            prompt_text(&prompt, &counts)?
+        };
+        OcrChat.conversation_start(None, false) + &body
     };
     if args.print_prompt {
         print!("{text}");
@@ -117,7 +133,9 @@ pub fn run(args: &Args) -> Result<()> {
     }
     // The README's serving recipe budgets 8000 tokens per page.
     let pages = guard.expected_pages.max(1);
-    let max_tokens = args.max_tokens_set.unwrap_or(8000 * pages);
+    let max_tokens = args
+        .max_tokens_set
+        .unwrap_or(if svg { unlimited_svg::MAX_TOKENS } else { 8000 * pages });
     let mut sampler =
         Sampler::new(args.temperature, args.top_k, args.top_p, args.seed).with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0));
     sampler.set_guide(Some(Box::new(guard)), None);
@@ -148,6 +166,19 @@ pub fn run(args: &Args) -> Result<()> {
     };
     show(out, true);
     println!();
+    if let Some(path) = &args.output {
+        let reply = tok.decode(out, false).map_err(|e| anyhow::anyhow!("decode: {e}"))?;
+        match unlimited_svg::extract_svg(&reply) {
+            Some(doc) => {
+                std::fs::write(path, doc)?;
+                eprintln!("[wrote {} ({} bytes)]", path.display(), doc.len());
+            }
+            None => bail!(
+                "the reply has no complete <svg>...</svg> (cut at --max-tokens?): {} not written",
+                path.display()
+            ),
+        }
+    }
     if args.show_tokens {
         eprintln!("[output ids: {:?}]", d.tokens);
     }

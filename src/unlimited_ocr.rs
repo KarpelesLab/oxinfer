@@ -34,6 +34,11 @@
 //! its local window). The first forward pass of a session is the prompt (it must come whole:
 //! which tokens belong to a page depends on where the last image ends); every later token is a
 //! decoding step.
+//!
+//! A checkpoint of the same architecture without `sparse_attention_config` (Unlimited-SVG, see
+//! [`crate::unlimited_svg`]) runs through the same encoder and decoder: no router, every query
+//! over all the keys before it (transformers' `LlamaAttention`), plain positions, and a global
+//! view of another size ([`preprocess_view`]).
 
 use crate::bert::{LayerNorm, gelu_erf};
 use crate::config::YarnParams;
@@ -85,8 +90,13 @@ pub struct OcrConfig {
     pub norm_topk_prob: bool,
     pub eos_token_id: u32,
     pub image_token_id: u32,
+    /// `u32::MAX` without DASH attention: such a checkpoint has no page marker.
     pub page_token_id: u32,
     pub per_page_image_tokens: usize,
+    /// Block-sparse attention with a router per layer (`sparse_attention_config`). Without it
+    /// (Unlimited-SVG, see [`crate::unlimited_svg`]) every query reads all the tokens before it,
+    /// at plain rotary positions, and the fields below are not used.
+    pub dash: bool,
     /// Keys per block (`sparse_block_size`).
     pub block_size: usize,
     /// Blocks of the local window (`sparse_local_block`).
@@ -130,9 +140,7 @@ impl OcrConfig {
     pub fn from_json(raw: &serde_json::Value) -> Result<Self> {
         let us = |k: &str| raw[k].as_u64().map(|v| v as usize).with_context(|| format!("config.json: no {k}"));
         let sp = &raw["sparse_attention_config"];
-        if !sp.is_object() {
-            bail!("config.json: no sparse_attention_config");
-        }
+        let dash = sp.is_object();
         let spu = |k: &str, d: usize| sp[k].as_u64().map(|v| v as usize).unwrap_or(d);
         let spf = |k: &str, d: f64| sp[k].as_f64().unwrap_or(d);
         let sps = |k: &str, d: &str| sp[k].as_str().unwrap_or(d).to_lowercase();
@@ -149,36 +157,41 @@ impl OcrConfig {
         if raw["scoring_func"].as_str().unwrap_or("softmax") != "softmax" || raw["topk_method"].as_str().unwrap_or("greedy") != "greedy" {
             unsupported("a router other than softmax / greedy")?;
         }
-        if !sp["use_sparse_attention"].as_bool().unwrap_or(false) || sps("training_stage", "") != "dash" {
-            unsupported("a checkpoint without DASH attention (training_stage)")?;
-        }
-        let freq: Vec<u64> = sp["sparse_attention_freq"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
-            .unwrap_or_default();
-        if freq.len() < layers || freq.iter().any(|&f| f != 1) {
-            unsupported("layers without sparse attention (sparse_attention_freq)")?;
-        }
-        if sps("dash_stage0", "indexer") != "head_cls" {
-            unsupported("dash_stage0 other than head_cls")?;
-        }
-        if sps("sparse_rope_mode", "1d") != "page2d" || sps("sparse_main_rope_mode", "1d") != "page2d" {
-            unsupported("rope modes other than page2d")?;
-        }
-        if spu("sparse_rope_page_span", 0) != 0 {
-            unsupported("sparse_rope_page_span")?;
-        }
-        if !sp["dash_image_only"].as_bool().unwrap_or(true) || !sp["image_bucket_constraint"].as_bool().unwrap_or(false) {
-            unsupported("routing without the page constraint (dash_image_only, image_bucket_constraint)")?;
-        }
         let head_dim = hidden / heads;
         let index_dim = spu("sparse_index_dim", head_dim);
-        if index_dim != head_dim || spu("sparse_num_index_heads", 1) != 1 {
-            unsupported("a router width other than the head size")?;
-        }
         let page_pairs = spu("sparse_rope_page_pairs", 8);
-        if page_pairs == 0 || page_pairs >= head_dim / 2 {
-            unsupported("sparse_rope_page_pairs out of range")?;
+        if dash {
+            if !sp["use_sparse_attention"].as_bool().unwrap_or(false) || sps("training_stage", "") != "dash" {
+                unsupported("a sparse attention other than DASH (training_stage)")?;
+            }
+            let freq: Vec<u64> = sp["sparse_attention_freq"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
+                .unwrap_or_default();
+            if freq.len() < layers || freq.iter().any(|&f| f != 1) {
+                unsupported("layers without sparse attention (sparse_attention_freq)")?;
+            }
+            if sps("dash_stage0", "indexer") != "head_cls" {
+                unsupported("dash_stage0 other than head_cls")?;
+            }
+            if sps("sparse_rope_mode", "1d") != "page2d" || sps("sparse_main_rope_mode", "1d") != "page2d" {
+                unsupported("rope modes other than page2d")?;
+            }
+            if spu("sparse_rope_page_span", 0) != 0 {
+                unsupported("sparse_rope_page_span")?;
+            }
+            if !sp["dash_image_only"].as_bool().unwrap_or(true) || !sp["image_bucket_constraint"].as_bool().unwrap_or(false) {
+                unsupported("routing without the page constraint (dash_image_only, image_bucket_constraint)")?;
+            }
+            if index_dim != head_dim || spu("sparse_num_index_heads", 1) != 1 {
+                unsupported("a router width other than the head size")?;
+            }
+            if page_pairs == 0 || page_pairs >= head_dim / 2 {
+                unsupported("sparse_rope_page_pairs out of range")?;
+            }
+        } else if !raw["rope_scaling"].is_null() {
+            // transformers' `LlamaAttention` would scale the positions its own way.
+            unsupported("rope_scaling without sparse attention")?;
         }
         let per_layer = |k: &str, scalar: f64| -> Vec<f32> {
             let a: Vec<f32> = sp[k]
@@ -220,8 +233,13 @@ impl OcrConfig {
             norm_topk_prob: raw["norm_topk_prob"].as_bool().unwrap_or(false),
             eos_token_id: raw["eos_token_id"].as_u64().unwrap_or(1) as u32,
             image_token_id: spu("image_token_id", 128815) as u32,
-            page_token_id: sp["page_token_id"].as_u64().context("config.json: no page_token_id")? as u32,
+            page_token_id: if dash {
+                sp["page_token_id"].as_u64().context("config.json: no page_token_id")? as u32
+            } else {
+                u32::MAX
+            },
             per_page_image_tokens: spu("per_page_image_tokens", 273).max(1),
+            dash,
             block_size: spu("sparse_block_size", 128),
             local_blocks: spu("sparse_local_block", 1).max(1),
             index_dim,
@@ -243,18 +261,22 @@ impl OcrConfig {
 
 // ---- preprocessing --------------------------------------------------------------------------
 
-/// A page's views: the global one and its tiles (`[3, side, side]` each, in [-1, 1]).
+/// A page's views: the global one (`[3, side, side]`) and its tiles (`[3, 640, 640]` each), in
+/// [-1, 1].
+#[non_exhaustive]
 pub struct PagePixels {
     pub global: Vec<f32>,
     pub tiles: Vec<Vec<f32>>,
     /// Tiles across and down (1 x 1: none).
     pub grid: (usize, usize),
+    /// Side of the global view in pixels (a multiple of 64).
+    pub side: usize,
 }
 
 impl PagePixels {
     /// The `<image>` tokens of this page.
     pub fn tokens(&self) -> usize {
-        let g = BASE / 64;
+        let g = self.side / 64;
         let n = g * (g + 1) + 1;
         if self.tiles.is_empty() {
             n
@@ -322,30 +344,7 @@ pub fn tile_grid(w: usize, h: usize) -> (usize, usize) {
 /// One page's views from interleaved RGB8. `crop`: tiles too ("gundam" mode, what `infer()` does
 /// for a single page), when the image is larger than a tile.
 pub fn preprocess(rgb: &[u8], w: usize, h: usize, crop: bool) -> Result<PagePixels> {
-    if w == 0 || h == 0 || rgb.len() != w * h * 3 {
-        bail!("empty image");
-    }
-    // ImageOps.pad: resized to fit (ImageOps.contain), centered on the mean color.
-    let (mut rw, mut rh) = (BASE, BASE);
-    if w > h {
-        rh = round_half_even(h as f64 / w as f64 * BASE as f64) as usize;
-    } else if h > w {
-        rw = round_half_even(w as f64 / h as f64 * BASE as f64) as usize;
-    }
-    if rw == 0 || rh == 0 {
-        bail!("image of {w}x{h}: too thin for a {BASE}x{BASE} view");
-    }
-    let resized = crate::resample::resize_bicubic_rgb8(rgb, w, h, rw, rh);
-    let mut canvas = vec![127u8; BASE * BASE * 3];
-    let (ox, oy) = if rw != BASE {
-        (round_half_even((BASE - rw) as f64 * 0.5) as usize, 0)
-    } else {
-        (0, round_half_even((BASE - rh) as f64 * 0.5) as usize)
-    };
-    for y in 0..rh {
-        canvas[((oy + y) * BASE + ox) * 3..((oy + y) * BASE + ox + rw) * 3].copy_from_slice(&resized[y * rw * 3..(y + 1) * rw * 3]);
-    }
-    let global = normalize(&canvas, BASE, 0, 0, BASE);
+    let mut page = preprocess_view(rgb, w, h, BASE)?;
     let (mut tiles, mut grid) = (Vec::new(), (1, 1));
     if crop && (w > TILE || h > TILE) {
         grid = tile_grid(w, h);
@@ -357,7 +356,45 @@ pub fn preprocess(rgb: &[u8], w: usize, h: usize, crop: bool) -> Result<PagePixe
             }
         }
     }
-    Ok(PagePixels { global, tiles, grid })
+    (page.tiles, page.grid) = (tiles, grid);
+    Ok(page)
+}
+
+/// A global view alone, `side` x `side` (a multiple of 64): Pillow's `ImageOps.pad`, the image
+/// resized to fit (bicubic) and centered on gray (127).
+pub fn preprocess_view(rgb: &[u8], w: usize, h: usize, side: usize) -> Result<PagePixels> {
+    if w == 0 || h == 0 || rgb.len() != w * h * 3 {
+        bail!("empty image");
+    }
+    if side == 0 || !side.is_multiple_of(64) {
+        bail!("a view of {side} pixels: not a multiple of 64");
+    }
+    // ImageOps.pad: resized to fit (ImageOps.contain), centered on the mean color.
+    let (mut rw, mut rh) = (side, side);
+    if w > h {
+        rh = round_half_even(h as f64 / w as f64 * side as f64) as usize;
+    } else if h > w {
+        rw = round_half_even(w as f64 / h as f64 * side as f64) as usize;
+    }
+    if rw == 0 || rh == 0 {
+        bail!("image of {w}x{h}: too thin for a {side}x{side} view");
+    }
+    let resized = crate::resample::resize_bicubic_rgb8(rgb, w, h, rw, rh);
+    let mut canvas = vec![127u8; side * side * 3];
+    let (ox, oy) = if rw != side {
+        (round_half_even((side - rw) as f64 * 0.5) as usize, 0)
+    } else {
+        (0, round_half_even((side - rh) as f64 * 0.5) as usize)
+    };
+    for y in 0..rh {
+        canvas[((oy + y) * side + ox) * 3..((oy + y) * side + ox + rw) * 3].copy_from_slice(&resized[y * rw * 3..(y + 1) * rw * 3]);
+    }
+    Ok(PagePixels {
+        global: normalize(&canvas, side, 0, 0, side),
+        tiles: Vec::new(),
+        grid: (1, 1),
+        side,
+    })
 }
 
 // ---- the vision encoder ---------------------------------------------------------------------
@@ -802,7 +839,7 @@ impl<'a> OcrTower<'a> {
                 out.extend_from_slice(&self.newline);
             }
         }
-        let (f, g) = self.features(&page.global, BASE);
+        let (f, g) = self.features(&page.global, page.side);
         let emb = self.project(&f);
         if let Some(gf) = global_feats {
             *gf = f;
@@ -1069,7 +1106,8 @@ struct Layer<'a> {
     k: Lin<'a>,
     v: Lin<'a>,
     o: Lin<'a>,
-    router: Router<'a>,
+    /// None: dense attention.
+    router: Option<Router<'a>>,
     ffn: Ffn<'a>,
 }
 
@@ -1244,12 +1282,16 @@ impl<'a> OcrModel<'a> {
                 k: lin(&format!("{ap}k_proj.weight"), h, h)?,
                 v: lin(&format!("{ap}v_proj.weight"), h, h)?,
                 o: lin(&format!("{ap}o_proj.weight"), h, h)?,
-                router: Router {
-                    q: load_lin(files, &format!("{rp}q_proj.weight"), d, h, Quant::Bf16)?,
-                    k: load_lin(files, &format!("{rp}k_proj.weight"), d, h, Quant::Bf16)?,
-                    q_norm: one_plus(getf(&format!("{rp}q_norm.weight"), d)?),
-                    k_norm: one_plus(getf(&format!("{rp}k_norm.weight"), d)?),
-                    head_cls: getf(&format!("{rp}head_cls"), d)?,
+                router: if cfg.dash {
+                    Some(Router {
+                        q: load_lin(files, &format!("{rp}q_proj.weight"), d, h, Quant::Bf16)?,
+                        k: load_lin(files, &format!("{rp}k_proj.weight"), d, h, Quant::Bf16)?,
+                        q_norm: one_plus(getf(&format!("{rp}q_norm.weight"), d)?),
+                        k_norm: one_plus(getf(&format!("{rp}k_norm.weight"), d)?),
+                        head_cls: getf(&format!("{rp}head_cls"), d)?,
+                    })
+                } else {
+                    None
                 },
                 ffn,
             });
@@ -1451,7 +1493,11 @@ impl<'a> OcrModel<'a> {
             x[i * h..(i + 1) * h].copy_from_slice(emb);
         }
         let main = self.rope(pos, &self.main_freq);
-        let idx = self.rope(pos, &self.idx_freq);
+        let idx = if c.dash {
+            self.rope(pos, &self.idx_freq)
+        } else {
+            Default::default()
+        };
         let mut hn = vec![0f32; t * h];
         let mut o = vec![0f32; t * h];
         for (l, layer) in self.layers.iter().enumerate() {
@@ -1573,15 +1619,8 @@ impl<'a> OcrModel<'a> {
         let (h, nh, hd, d, bs) = (c.hidden_size, c.num_attention_heads, c.head_dim(), c.index_dim, c.block_size);
         let t = hn.len() / h;
         let (mut q, mut k, mut v) = (vec![0f32; t * h], vec![0f32; t * h], vec![0f32; t * h]);
-        let (mut iq, mut ik) = (vec![0f32; t * d], vec![0f32; t * d]);
         linear_multi(
             &mut [(&layer.q, h, &mut q[..]), (&layer.k, h, &mut k[..]), (&layer.v, h, &mut v[..])],
-            h,
-            hn,
-            t,
-        );
-        linear_multi(
-            &mut [(&layer.router.q, d, &mut iq[..]), (&layer.router.k, d, &mut ik[..])],
             h,
             hn,
             t,
@@ -1596,6 +1635,38 @@ impl<'a> OcrModel<'a> {
         };
         rot(&mut q, hd, main);
         rot(&mut k, hd, main);
+        st.k.extend_from_slice(&k);
+        st.v.extend_from_slice(&v);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let Some(router) = &layer.router else {
+            // Dense attention (transformers' eager `LlamaAttention`): every key so far.
+            let st = &*st;
+            let head = |i: usize, hh: usize, oh: &mut [f32]| {
+                let n = start + i + 1;
+                let qh = &q[i * h + hh * hd..i * h + (hh + 1) * hd];
+                let mut s: Vec<f32> = (0..n)
+                    .map(|kp| dot(qh, &st.k[kp * h + hh * hd..kp * h + (hh + 1) * hd]) * scale)
+                    .collect();
+                softmax_inplace(&mut s);
+                oh.fill(0.0);
+                for (kp, &w) in s.iter().enumerate() {
+                    axpy(oh, w, &st.v[kp * h + hh * hd..kp * h + (hh + 1) * hd]);
+                }
+            };
+            if t == 1 {
+                // A decoding step: the heads side by side once the context is long.
+                for_chunks(out, hd, start >= 256, |hh, oh| head(0, hh, oh));
+            } else {
+                for_chunks(out, h, true, |i, o| {
+                    o.chunks_mut(hd).enumerate().for_each(|(hh, oh)| head(i, hh, oh))
+                });
+            }
+            let att = out.to_vec();
+            linear(&layer.o, h, h, &att, t, out);
+            return;
+        };
+        let (mut iq, mut ik) = (vec![0f32; t * d], vec![0f32; t * d]);
+        linear_multi(&mut [(&router.q, d, &mut iq[..]), (&router.k, d, &mut ik[..])], h, hn, t);
         // The router's projections: RMS-normed (scale 1 + weight), clamped, rotated.
         let eps = c.rms_norm_eps as f32;
         let norm = |x: &mut [f32], w: &[f32]| {
@@ -1607,12 +1678,10 @@ impl<'a> OcrModel<'a> {
                 }
             });
         };
-        norm(&mut iq, &layer.router.q_norm);
-        norm(&mut ik, &layer.router.k_norm);
+        norm(&mut iq, &router.q_norm);
+        norm(&mut ik, &router.k_norm);
         rot(&mut iq, d, idx);
         rot(&mut ik, d, idx);
-        st.k.extend_from_slice(&k);
-        st.v.extend_from_slice(&v);
         st.ik.extend_from_slice(&ik);
         let len = start + t;
         // The summary key of every block now full: its router keys pooled by `head_cls`.
@@ -1621,7 +1690,7 @@ impl<'a> OcrModel<'a> {
             let keys = &st.ik[b * bs * d..(b + 1) * bs * d];
             let mut w: Vec<f32> = keys
                 .chunks(d)
-                .map(|kk| (dot(kk, &layer.router.head_cls) * inv_sqrt_d).clamp(-ACT_CLAMP, ACT_CLAMP))
+                .map(|kk| (dot(kk, &router.head_cls) * inv_sqrt_d).clamp(-ACT_CLAMP, ACT_CLAMP))
                 .collect();
             softmax_inplace(&mut w);
             let mut kbar = vec![0f32; d];
@@ -1632,7 +1701,6 @@ impl<'a> OcrModel<'a> {
         }
         let nblk = len.div_ceil(bs);
         let local = c.local_blocks * bs;
-        let scale = 1.0 / (hd as f32).sqrt();
         let st = &*st;
         for_chunks(out, h, t > 1, |i, o| {
             let p = start + i;
@@ -1822,5 +1890,51 @@ mod tests {
         let mut l = vec![0f32; 10];
         g.mask(&mut l);
         assert!(l.iter().all(|v| *v == 0.0));
+    }
+
+    /// PyTorch's resampling of the encoder's position tables to a larger grid, which a view
+    /// larger than 1024 pixels needs (Unlimited-SVG's 2048): `F.interpolate` on the tables of
+    /// `tools/unlimited_svg_tiny.py`, antialiased bicubic and linear.
+    #[test]
+    fn position_tables_upsampled() {
+        #[rustfmt::skip]
+        const BICUBIC: [f32; 128] = [
+            0.98810, 0.21689, 0.44208, -0.02624, -0.71522, -0.54181, -0.68115, -0.32684,
+            0.62567, 0.65493, 0.78785, 0.61685, -0.13008, -0.37159, -0.56308, -0.83798,
+            0.66169, 0.30153, 0.33301, 0.04905, -0.36358, -0.48625, -0.38230, -0.35468,
+            0.32582, 0.48141, 0.40162, 0.45052, -0.11834, -0.38837, -0.36363, -0.78419,
+            -0.02980, 0.48096, 0.10194, 0.20864, 0.38133, -0.36848, 0.25068, -0.41351,
+            -0.30966, 0.11410, -0.41679, 0.09825, -0.09345, -0.42433, 0.05904, -0.67091,
+            -0.27550, 0.48743, 0.02791, 0.21008, 0.67114, -0.37752, 0.55656, -0.54395,
+            -0.36107, -0.24790, -0.57003, -0.11250, -0.10312, -0.13611, 0.11704, -0.14718,
+            -0.02681, 0.30831, 0.12717, 0.04217, 0.45350, -0.52165, 0.49084, -0.74184,
+            0.21627, -0.57876, -0.00053, -0.15698, -0.14912, 0.47880, -0.21937, 0.77904,
+            0.00358, -0.05920, 0.10767, -0.23180, 0.32808, -0.59756, 0.49108, -0.67344,
+            0.58119, -0.43372, 0.33012, 0.00474, -0.22324, 0.60008, -0.48448, 0.88125,
+            -0.17200, -0.57859, -0.02153, -0.58686, 0.29707, -0.60475, 0.55293, -0.36073,
+            0.72366, 0.14646, 0.41589, 0.34850, -0.31875, 0.25217, -0.66555, 0.20687,
+            -0.25483, -0.82388, -0.08250, -0.75456, 0.28237, -0.60818, 0.58213, -0.21314,
+            0.79112, 0.42027, 0.45656, 0.51078, -0.36386, 0.08811, -0.75115, -0.11124,
+        ];
+        #[rustfmt::skip]
+        const LINEAR: [f32; 30] = [
+            0.85723, -0.54111, 0.56371, -0.44738, -0.12118, -0.22866, -0.43074, -0.04481,
+            0.19802, 0.05189, 0.63699, 0.07200, -0.06270, -0.36737, -0.76239, -0.80674,
+            -0.24745, -0.36425, 0.26749, 0.07825, 0.41390, 0.24077, 0.49888, 0.35663,
+            0.19307, 0.53261, -0.26905, 0.73265, -0.46710, 0.81838,
+        ];
+        let mut s = 11u64;
+        let mut unit = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 40) as u32 as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        let table: Vec<f32> = (0..4 * 4 * 2).map(|_| unit()).collect();
+        let up = interp_bicubic_aa(&table, 4, 8, 2);
+        let d = up.iter().zip(&BICUBIC).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(up.len() == 128 && d < 2e-5, "bicubic: {d}");
+        let rel: Vec<f32> = (0..7 * 2).map(|_| unit()).collect();
+        let lin = interp_linear(&rel, 7, 15, 2);
+        let d = lin.iter().zip(&LINEAR).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(lin.len() == 30 && d < 2e-5, "linear: {d}");
     }
 }

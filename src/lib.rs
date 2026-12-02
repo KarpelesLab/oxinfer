@@ -170,6 +170,7 @@ pub mod torch;
 pub mod torch_rng;
 pub mod tts;
 pub mod unlimited_ocr;
+pub mod unlimited_svg;
 #[cfg(feature = "update")]
 pub mod update;
 pub mod vae_posterior;

@@ -422,6 +422,10 @@ pub fn model_type(dir: &Path) -> Result<String> {
         return Ok(crate::gguf::header(dir)?.model_type()?.to_string());
     }
     let raw: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("config.json"))?)?;
+    // Unlimited-SVG's `model_type` is DeepSeek-VL2's: by architecture.
+    if let Some(mt) = crate::unlimited_svg::arch_model_type(&raw) {
+        return Ok(mt.to_string());
+    }
     raw.get("model_type")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
