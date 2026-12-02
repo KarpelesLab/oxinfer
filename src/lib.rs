@@ -96,6 +96,7 @@ pub mod inkling_draft;
 pub mod inkling_vision;
 pub mod intervene;
 pub mod janus;
+pub mod kandinsky_sr;
 pub mod kernels;
 pub mod kimi;
 pub mod lfm3;

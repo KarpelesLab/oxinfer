@@ -1371,6 +1371,11 @@ pub(crate) fn gated_add(x: &mut [f32], y: &[f32], gate: &[f32]) {
 
 /// Layer norm without affine parameters (eps 1e-6), then `* (1 + scale) + shift` per channel.
 pub fn ln_mod(x: &[f32], rows: usize, scale: &[f32], shift: &[f32]) -> Vec<f32> {
+    ln_mod_eps(x, rows, scale, shift, 1e-6)
+}
+
+/// [`ln_mod`] with the norm's `eps` given (PyTorch's `nn.LayerNorm` default is 1e-5).
+pub(crate) fn ln_mod_eps(x: &[f32], rows: usize, scale: &[f32], shift: &[f32], eps: f64) -> Vec<f32> {
     let d = scale.len();
     debug_assert_eq!(x.len(), rows * d);
     let mut y = vec![0f32; rows * d];
@@ -1378,7 +1383,7 @@ pub fn ln_mod(x: &[f32], rows: usize, scale: &[f32], shift: &[f32]) -> Vec<f32> 
         let row = &x[r * d..(r + 1) * d];
         let mean = row.iter().map(|&v| v as f64).sum::<f64>() / d as f64;
         let var = row.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / d as f64;
-        let inv = (1.0 / (var + 1e-6).sqrt()) as f32;
+        let inv = (1.0 / (var + eps).sqrt()) as f32;
         let m = mean as f32;
         for i in 0..d {
             out[i] = (row[i] - m) * inv * (1.0 + scale[i]) + shift[i];
@@ -1389,10 +1394,15 @@ pub fn ln_mod(x: &[f32], rows: usize, scale: &[f32], shift: &[f32]) -> Vec<f32> 
 
 /// RMS norm (eps 1e-6, weight `w`) of every `dh`-wide head of `x`.
 pub(crate) fn rms_heads(x: &mut [f32], w: &[f32], dh: usize) {
+    rms_heads_eps(x, w, dh, 1e-6)
+}
+
+/// [`rms_heads`] with the norm's `eps` given.
+pub(crate) fn rms_heads_eps(x: &mut [f32], w: &[f32], dh: usize, eps: f32) {
     for_chunks(x, dh * 32, x.len() > dh * 64, |_, c| {
         for h in c.chunks_mut(dh) {
             let ms = h.iter().map(|&v| v * v).sum::<f32>() / dh as f32;
-            let inv = 1.0 / (ms + 1e-6).sqrt();
+            let inv = 1.0 / (ms + eps).sqrt();
             for (v, &g) in h.iter_mut().zip(w) {
                 *v = *v * inv * g;
             }
