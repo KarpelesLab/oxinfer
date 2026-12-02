@@ -41,7 +41,7 @@
 
 use crate::ggml::{GgmlType, GgufMatrix};
 use crate::gpu::vi;
-use crate::kernels::{dot, dots, fast_exp, for_chunks, weighted_values};
+use crate::kernels::{ScratchScope, dot, dots, fast_exp, for_chunks, recycle, scratch, scratch_zeroed, weighted_values, wide, wide_fn};
 use crate::model::{Lin, linear};
 use crate::platform::DevicePref;
 use crate::quant::PageVec;
@@ -370,6 +370,9 @@ pub struct IsolatorInfo {
 // ---------------------------------------------------------------------------------------------
 // Layers.
 
+/// What [`Dense::fwd_rows`] does to each row of outputs.
+type RowPost<'a> = &'a (dyn Fn(&mut [f32]) + Sync);
+
 /// A linear layer with its bias.
 struct Dense {
     w: Lin<'static>,
@@ -423,21 +426,247 @@ impl Dense {
     }
 
     /// `x` `[t, n_in]` -> `[t, n_out]`.
-    fn fwd(&self, x: &[f32], t: usize) -> Vec<f32> {
+    fn fwd(&self, x: &[f32], t: usize) -> Buf {
+        match self.b.as_deref() {
+            Some(b) => self.fwd_rows(x, t, Some(&|r| add_rows(r, b))),
+            None => self.fwd_rows(x, t, None),
+        }
+    }
+
+    /// [`Dense::fwd`] then the GELU of every output, in the pass that adds the bias.
+    fn fwd_gelu(&self, x: &[f32], t: usize) -> Buf {
+        match self.b.as_deref() {
+            Some(b) => self.fwd_rows(x, t, Some(&|r| gelu_bias(r, b))),
+            None => self.fwd_rows(x, t, Some(&|r| wide(|| r.iter_mut().for_each(|v| *v = gelu(*v))))),
+        }
+    }
+
+    /// The product, then `post` on each row of outputs.
+    fn fwd_rows(&self, x: &[f32], t: usize, post: Option<RowPost>) -> Buf {
         let _p = crate::prof::phase(0, "vi matmul");
-        let mut y = vec![0f32; t * self.n_out];
+        let (no, ni) = (self.n_out, self.n_in);
+        let mut y = Buf::new(t * no);
         if t == 0 {
             return y;
         }
-        linear(&self.w, self.n_out, self.n_in, &x[..t * self.n_in], t, &mut y);
-        if let Some(b) = &self.b {
-            for_rows(&mut y, self.n_out, |_, r| {
-                for (v, &bb) in r.iter_mut().zip(b) {
-                    *v += bb;
-                }
-            });
+        #[cfg(target_arch = "x86_64")]
+        if self.few_rows(&x[..t * ni], t, post, &mut y) {
+            return y;
+        }
+        linear(&self.w, no, ni, &x[..t * ni], t, &mut y);
+        if let Some(post) = post {
+            for_rows(&mut y, no, |_, r| post(r));
         }
         y
+    }
+
+    /// The product and `post` for a stream's step (8 to [`FEW_ROWS`] rows: 92 for a push of 20
+    /// ms, two frames of 46 bands), in one parallel region: a task takes 16 rows of `x`, packs
+    /// them as the GEMM's two panels and passes every weight row over them on the prefill
+    /// GEMM's tiles, then runs `post` on its rows. False (nothing written) when it does not
+    /// apply: weights that are not f32 in place, an accelerator, no AVX2.
+    ///
+    /// Through the shared driver such a product is three regions (the activations packed over
+    /// the pool into a buffer the allocator zeroes, the GEMM in jobs of 64 weight rows, the
+    /// bias), each over in less time than the pool takes to start it: 250 to 310 us a layer on
+    /// 16 threads, for some eighty layers a step. Here the weights are read once per task (1 to
+    /// 4 MB, from the cache the tasks share) instead of once in all, which only pays for few
+    /// rows. Each output is the fused multiply-add chain over the columns in order that the
+    /// driver's kernels compute (`gemm_tiles_avx512`, `gemm_8x8`): the same bits.
+    #[cfg(target_arch = "x86_64")]
+    fn few_rows(&self, x: &[f32], t: usize, post: Option<RowPost>, y: &mut [f32]) -> bool {
+        use crate::kernels::{TN, simd};
+        let (no, ni) = (self.n_out, self.n_in);
+        let crate::model::Weight::Gguf(m) = &self.w.w else {
+            return false;
+        };
+        if !(TN..=FEW_ROWS).contains(&t)
+            || m.kind != GgmlType::F32
+            || m.x4
+            || m.block_scales.is_some()
+            || !(m.data.as_ptr() as usize).is_multiple_of(4)
+            || !no.is_multiple_of(8)
+            || !ni.is_multiple_of(32)
+            || !simd::avx2()
+            || crate::gpu::active().is_some()
+            || self.w.fold.is_some()
+            || self.w.active_lora().is_some()
+        {
+            return false;
+        }
+        // SAFETY: the matrix's bytes are n_out * n_in little-endian f32, aligned (checked).
+        let w = unsafe { std::slice::from_raw_parts(m.data.as_ptr() as *const f32, no * ni) };
+        thread_local! {
+            /// A task's two panels (`[2][n_in][8]`).
+            // Already const; clippy (1.100) still flags it on Android's thread-local implementation.
+            #[allow(clippy::missing_const_for_thread_local)]
+            static PANELS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let wide16 = simd::avx512();
+        let yp = SendPtr(y.as_mut_ptr());
+        crate::pool::run(t.div_ceil(2 * TN), &|i| {
+            let yp = &yp;
+            let t0 = i * 2 * TN;
+            let nt = (t - t0).min(2 * TN);
+            let panels = nt.div_ceil(TN);
+            PANELS.with(|p| {
+                let mut xt = p.borrow_mut();
+                xt.resize(2 * ni * TN, 0.0);
+                for (pi, panel) in xt.chunks_mut(ni * TN).take(panels).enumerate() {
+                    for c in 0..TN {
+                        let tok = t0 + pi * TN + c;
+                        if tok < t {
+                            let src = &x[tok * ni..(tok + 1) * ni];
+                            for (k, &v) in src.iter().enumerate() {
+                                panel[k * TN + c] = v;
+                            }
+                        } else {
+                            for k in 0..ni {
+                                panel[k * TN + c] = 0.0;
+                            }
+                        }
+                    }
+                }
+                // SAFETY: rows t0..t0 + nt of `y` are this task's; the panels hold `nt` rows of
+                // `x`; `w` holds `no` (a multiple of 8) rows of `ni`.
+                unsafe {
+                    let ys = yp.0.add(t0 * no);
+                    if wide16 {
+                        simd::gemm_tiles_avx512::<f32>(w.as_ptr(), no, ni, xt.as_ptr(), 0, panels, nt, ys, no, 0);
+                    } else {
+                        for pi in 0..panels {
+                            let cv = (nt - pi * TN).min(TN);
+                            for r in (0..no).step_by(8) {
+                                simd::gemm_8x8::<f32>(w.as_ptr().add(r * ni), ni, xt.as_ptr().add(pi * ni * TN), ys, no, r, pi * TN, cv);
+                            }
+                        }
+                    }
+                    if let Some(post) = post {
+                        for row in std::slice::from_raw_parts_mut(ys, nt * no).chunks_mut(no) {
+                            post(row);
+                        }
+                    }
+                }
+            });
+        });
+        true
+    }
+}
+
+/// Rows up to which a product runs in [`Dense::few_rows`].
+#[cfg(target_arch = "x86_64")]
+const FEW_ROWS: usize = 256;
+
+// ---------------------------------------------------------------------------------------------
+// Temporaries.
+
+/// Elements from which a temporary is kept for the next one of its size, and from which
+/// [`crate::kernels::scratch`] keeps them itself (inside a [`ScratchScope`]).
+const KEPT_MIN: usize = 1 << 10;
+const KEPT_MAX: usize = 1 << 18;
+/// Temporaries kept at most (under 1 MiB each).
+const KEPT: usize = 96;
+
+static KEPT_BUFS: std::sync::Mutex<Vec<Vec<f32>>> = std::sync::Mutex::new(Vec::new());
+static KEPT_SCOPES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// While one lives (a stream, an `isolate` call), the forward passes' temporaries of 4 KiB to
+/// 1 MiB are kept and reused by size; the last one dropped frees them.
+///
+/// A stream's step is some eighty layers over 92 tokens (a push of 20 ms: two frames of 46
+/// bands), each making a few buffers of 180 to 750 KiB. From the allocator each of those is a
+/// fresh mapping, zeroed page by page by the kernel as it is first written and unmapped a
+/// moment later: half of the calling thread's time in a step, and the part of it no thread
+/// count shortens.
+struct KeptScope;
+
+impl KeptScope {
+    fn open() -> Self {
+        KEPT_SCOPES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for KeptScope {
+    fn drop(&mut self) {
+        if KEPT_SCOPES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            KEPT_BUFS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+}
+
+/// `n` elements of unspecified contents (a temporary written whole before it is read).
+fn take(n: usize) -> Vec<f32> {
+    if (KEPT_MIN..KEPT_MAX).contains(&n) {
+        if KEPT_SCOPES.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            let mut kept = KEPT_BUFS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = kept.iter().position(|v| v.len() == n) {
+                return kept.swap_remove(i);
+            }
+        }
+        return vec![0f32; n];
+    }
+    scratch(n)
+}
+
+/// Gives a temporary back for [`take`].
+fn give(v: Vec<f32>) {
+    if (KEPT_MIN..KEPT_MAX).contains(&v.len()) {
+        if KEPT_SCOPES.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            let mut kept = KEPT_BUFS.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.len() >= KEPT {
+                kept.remove(0);
+            }
+            kept.push(v);
+        }
+        return;
+    }
+    recycle(v)
+}
+
+/// A temporary of a forward pass, given back ([`give`]) when dropped.
+struct Buf(Vec<f32>);
+
+impl Buf {
+    /// `n` elements of unspecified contents: written whole before it is read.
+    fn new(n: usize) -> Self {
+        Self(take(n))
+    }
+    /// `n` zeros.
+    fn zeroed(n: usize) -> Self {
+        if n >= KEPT_MAX {
+            return Self(scratch_zeroed(n));
+        }
+        let mut v = take(n);
+        v.fill(0.0);
+        Self(v)
+    }
+    /// A buffer made elsewhere, given back when dropped.
+    fn from_vec(v: Vec<f32>) -> Self {
+        Self(v)
+    }
+    /// The buffer, kept by the caller.
+    fn into_vec(mut self) -> Vec<f32> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for Buf {
+    type Target = Vec<f32>;
+    fn deref(&self) -> &Vec<f32> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Buf {
+    fn deref_mut(&mut self) -> &mut Vec<f32> {
+        &mut self.0
+    }
+}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        give(std::mem::take(&mut self.0));
     }
 }
 
@@ -475,23 +704,33 @@ impl Norm {
         vi::Norm { w: &self.w, b: &self.b }
     }
 
-    fn fwd(&self, x: &[f32]) -> Vec<f32> {
+    fn fwd(&self, x: &[f32]) -> Buf {
         let _p = crate::prof::phase(1, "vi norm");
         let n = self.w.len();
-        let mut y = vec![0f32; x.len()];
+        let mut y = Buf::new(x.len());
         let rows = (16384 / n).max(1);
         let par = x.len() > rows * n;
         for_chunks(&mut y, rows * n, par, |bi, block| {
-            for (j, out) in block.chunks_mut(n).enumerate() {
-                let r = bi * rows + j;
-                self.row(&x[r * n..(r + 1) * n], out);
-            }
+            layer_norm_rows(&x[bi * rows * n..][..block.len()], &self.w, &self.b, block)
         });
         y
     }
 }
 
+wide_fn!(
+    /// [`layer_norm`] of each `w.len()`-wide row of `x` into `out`.
+    fn layer_norm_rows(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) = layer_norm_rows_body
+);
+
+#[inline(always)]
+fn layer_norm_rows_body(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
+    for (x, out) in x.chunks(w.len()).zip(out.chunks_mut(w.len())) {
+        layer_norm(x, w, b, out);
+    }
+}
+
 /// LayerNorm (eps 1e-5) of one row.
+#[inline(always)]
 fn layer_norm(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
     let n = x.len() as f32;
     let mean = x.iter().sum::<f32>() / n;
@@ -502,58 +741,112 @@ fn layer_norm(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn gelu(x: f32) -> f32 {
-    crate::sd::ops::gelu_erf(x)
+    crate::sd::ops::gelu_erf_f32(x)
 }
 
-#[inline]
+wide_fn!(
+    /// `a += b`.
+    fn add_rows(a: &mut [f32], b: &[f32]) = add_rows_body
+);
+
+#[inline(always)]
+fn add_rows_body(a: &mut [f32], b: &[f32]) {
+    for (v, &w) in a.iter_mut().zip(b) {
+        *v += w;
+    }
+}
+
+wide_fn!(
+    /// `row[c] = gelu(row[c] + bias[c])`.
+    fn gelu_bias(row: &mut [f32], bias: &[f32]) = gelu_bias_body
+);
+
+#[inline(always)]
+fn gelu_bias_body(row: &mut [f32], bias: &[f32]) {
+    for (v, &b) in row.iter_mut().zip(bias) {
+        *v = gelu(*v + b);
+    }
+}
+
+#[inline(always)]
 fn silu(x: f32) -> f32 {
     x / (1.0 + fast_exp(-x))
 }
 
-/// torch's softplus (threshold 20).
-#[inline]
-fn softplus(x: f32) -> f32 {
-    if x > 20.0 { x } else { x.exp().ln_1p() }
+/// The natural logarithm of a positive, finite, normal `x`, branch-free so it vectorizes: the
+/// Cephes `logf` polynomial on the mantissa in `[sqrt(1/2), sqrt(2))` (within 2 ulp).
+#[inline(always)]
+fn ln_f32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let e = ((bits >> 23) & 0xff) as i32 - 126;
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f00_0000); // [0.5, 1)
+    let low = m < std::f32::consts::FRAC_1_SQRT_2;
+    let e = (e - low as i32) as f32;
+    let x = if low { m + m - 1.0 } else { m - 1.0 };
+    let z = x * x;
+    let p = 7.037_683_6e-2f32;
+    let p = p * x - 1.151_461e-1;
+    let p = p * x + 1.167_699_9e-1;
+    let p = p * x - 1.242_014_1e-1;
+    let p = p * x + 1.424_932_3e-1;
+    let p = p * x - 1.666_805_8e-1;
+    let p = p * x + 2.000_071_5e-1;
+    let p = p * x - 2.499_999_4e-1;
+    let p = p * x + 3.333_333e-1;
+    let y = p * x * z + e * -2.121_944_4e-4 - 0.5 * z;
+    x + y + e * 0.693_359_4
 }
 
-fn map_inplace(x: &mut [f32], f: impl Fn(f32) -> f32 + Sync) {
-    for_chunks(x, 16384, x.len() > 32768, |_, c| c.iter_mut().for_each(|v| *v = f(*v)));
+/// torch's softplus (threshold 20), `ln(1 + exp(x))`, branch-free so the loop over a row
+/// vectorizes: `fast_exp`, then `ln(u) t / (u - 1)` for `u = 1 + t` (which keeps the relative
+/// precision of `ln_1p` where `t` is small: the rounding of `1 + t` cancels). Within 5e-7 of
+/// libm's `x.exp().ln_1p()`, relative (see the tests).
+#[inline(always)]
+fn softplus(x: f32) -> f32 {
+    let t = fast_exp(x.min(20.0));
+    let u = 1.0 + t;
+    let d = u - 1.0;
+    let l = ln_f32(u) * (t / if d == 0.0 { 1.0 } else { d });
+    // (A NaN stays one.)
+    if x > 20.0 || x.is_nan() {
+        x
+    } else if d == 0.0 {
+        t
+    } else {
+        l
+    }
 }
 
 fn add_into(a: &mut [f32], b: &[f32]) {
-    for_chunks(a, 16384, a.len() > 32768, |i, c| {
-        for (v, &w) in c.iter_mut().zip(&b[i * 16384..]) {
-            *v += w;
-        }
-    });
+    for_chunks(a, 16384, a.len() > 32768, |i, c| add_rows(c, &b[i * 16384..][..c.len()]));
 }
 
 /// `y[b]` = `ls[b] x[b]` for the `t`-row blocks `x[b]` of every band (one grouped matmul on the
 /// CPU), biases not added.
-fn grouped(ls: &[Dense], x: &[f32], t: usize) -> Vec<f32> {
+fn grouped(ls: &[Dense], x: &[f32], t: usize) -> Buf {
     let lins: Vec<&Lin> = ls.iter().map(|d| &d.w).collect();
     grouped_lins(&lins, x, t, ls[0].n_out, ls[0].n_in)
 }
 
 /// [`grouped`] over bare weights of one shape (blocks padded to the GEMM's row tile).
-fn grouped_lins(lins: &[&Lin], x: &[f32], t: usize, n_out: usize, n_in: usize) -> Vec<f32> {
+fn grouped_lins(lins: &[&Lin], x: &[f32], t: usize, n_out: usize, n_in: usize) -> Buf {
     let _p = crate::prof::phase(0, "vi matmul");
     let nb = lins.len();
     let tp = t.next_multiple_of(crate::kernels::TN);
     let segs: Vec<(usize, usize)> = (0..nb).map(|b| (b * tp, tp)).collect();
-    let mut yp = vec![0f32; nb * tp * n_out];
+    let mut yp = Buf::zeroed(nb * tp * n_out);
     if tp == t {
         crate::model::linear_grouped(lins, &segs, n_out, n_in, x, &mut yp);
         return yp;
     }
-    let mut xp = vec![0f32; nb * tp * n_in];
+    let mut xp = Buf::zeroed(nb * tp * n_in);
     for b in 0..nb {
         xp[b * tp * n_in..(b * tp + t) * n_in].copy_from_slice(&x[b * t * n_in..(b + 1) * t * n_in]);
     }
     crate::model::linear_grouped(lins, &segs, n_out, n_in, &xp, &mut yp);
-    let mut y = vec![0f32; nb * t * n_out];
+    let mut y = Buf::new(nb * t * n_out);
     for b in 0..nb {
         y[b * t * n_out..(b + 1) * t * n_out].copy_from_slice(&yp[b * tp * n_out..(b * tp + t) * n_out]);
     }
@@ -581,10 +874,9 @@ fn dense(f: &ModelFiles, p: &str, n_out: usize, n_in: usize, bias: bool, f32w: b
 }
 
 /// `[a][b][w]` -> `[b][a][w]`.
-fn transpose(x: &[f32], a: usize, b: usize, w: usize) -> Vec<f32> {
+fn transpose(x: &[f32], a: usize, b: usize, w: usize) -> Buf {
     let _p = crate::prof::phase(2, "vi transpose");
-    let mut y = vec![0f32; x.len()];
-    for_chunks(&mut y, b.max(1) * w, false, |_, _| {});
+    let mut y = Buf::new(x.len());
     let yp = SendPtr(y.as_mut_ptr());
     crate::pool::run(b, &|j| {
         let yp = &yp;
@@ -662,27 +954,36 @@ fn exclusive(o: &mut [f32], v: &[f32]) {
     }
 }
 
+wide_fn!(
+    /// `scores = softmax(scale * scores)` (the sums in order, as a plain loop gives them).
+    fn softmax_scaled(scores: &mut [f32], scale: f32) = softmax_scaled_body
+);
+
+#[inline(always)]
+fn softmax_scaled_body(scores: &mut [f32], scale: f32) {
+    let mut m = f32::NEG_INFINITY;
+    for s in scores.iter_mut() {
+        *s *= scale;
+        m = m.max(*s);
+    }
+    let mut sum = 0f32;
+    for s in scores.iter_mut() {
+        *s = fast_exp(*s - m);
+        sum += *s;
+    }
+    let inv = 1.0 / sum;
+    for s in scores.iter_mut() {
+        *s *= inv;
+    }
+}
+
 /// Small softmax attention: `out` = softmax(q . keys / sqrt(d)) values for one query against
 /// `n` keys `stride` apart.
 fn attend_one(q: &[f32], keys: &[f32], values: &[f32], stride: usize, n: usize, scores: &mut Vec<f32>, out: &mut [f32]) {
     let d = q.len();
     scores.resize(n, 0.0);
     dots(q, keys, stride, &mut scores[..n]);
-    let scale = 1.0 / (d as f32).sqrt();
-    let mut m = f32::NEG_INFINITY;
-    for s in scores[..n].iter_mut() {
-        *s *= scale;
-        m = m.max(*s);
-    }
-    let mut sum = 0f32;
-    for s in scores[..n].iter_mut() {
-        *s = fast_exp(*s - m);
-        sum += *s;
-    }
-    let inv = 1.0 / sum;
-    for s in scores[..n].iter_mut() {
-        *s *= inv;
-    }
+    softmax_scaled(&mut scores[..n], 1.0 / (d as f32).sqrt());
     weighted_values(&scores[..n], values, stride, d, out);
 }
 
@@ -1159,21 +1460,21 @@ impl Net {
         let mut x;
         if use_grouped(nf) {
             let pi = self.packed.enc_in;
-            let mut inp = vec![0f32; nb * nf * pi];
+            let mut inp = Buf::zeroed(nb * nf * pi);
             for_rows(&mut inp, pi, |r, row| {
                 let (b, f) = (r / nf, r % nf);
                 let (s, e) = self.edges[b];
                 let src = &spec[(f * bins + s) * 2..(f * bins + e) * 2];
                 self.enc_norm[b].row(src, &mut row[..2 * (e - s)]);
             });
-            x = grouped(&self.packed.enc, &inp, nf);
+            x = grouped(&self.packed.enc, &inp, nf).into_vec();
             for_rows(&mut x, w, |r, row| {
                 for (v, &bb) in row.iter_mut().zip(self.enc[r / nf].b.as_deref().unwrap_or(&[])) {
                     *v += bb;
                 }
             });
         } else {
-            x = vec![0f32; nb * nf * w];
+            x = take(nb * nf * w);
             for (b, &(s, e)) in self.edges.iter().enumerate() {
                 let n_in = 2 * (e - s);
                 let mut inp = vec![0f32; nf * n_in];
@@ -1206,10 +1507,10 @@ impl Net {
     /// The decoder's output `[frames][bins][4]` of features `[bands][frames][width]`.
     fn decode(&self, x: &[f32], nf: usize) -> Vec<f32> {
         let (w, bins) = (self.cfg.width, self.bins());
-        let mut raw = vec![0f32; nf * bins * 4];
+        let mut raw = Buf::zeroed(nf * bins * 4).into_vec();
         if use_grouped(nf) {
             let nb = self.bands();
-            let mut h = vec![0f32; nb * nf * w];
+            let mut h = Buf::new(nb * nf * w);
             for_rows(&mut h, w, |r, row| {
                 let src = &x[r * w..(r + 1) * w];
                 let hd = &self.heads[r / nf];
@@ -1224,9 +1525,7 @@ impl Net {
             let lins: Vec<&Lin> = self.heads.iter().map(|h| &h.l1.w).collect();
             let mut h1 = grouped_lins(&lins, &h, nf, w, w);
             for_rows(&mut h1, w, |r, row| {
-                for (v, &bb) in row.iter_mut().zip(self.heads[r / nf].l1.b.as_deref().unwrap_or(&[])) {
-                    *v = gelu(*v + bb);
-                }
+                gelu_bias(row, self.heads[r / nf].l1.b.as_deref().unwrap_or(&[]))
             });
             let po = self.packed.dec_out;
             let y = grouped(&self.packed.l2, &h1, nf);
@@ -1254,8 +1553,7 @@ impl Net {
                 }
             });
             let h = self.heads[b].norm.fwd(&h);
-            let mut h = self.heads[b].l1.fwd(&h, nf);
-            map_inplace(&mut h, gelu);
+            let h = self.heads[b].l1.fwd_gelu(&h, nf);
             let y = self.heads[b].l2.fwd(&h, nf);
             let n = 4 * (e - s);
             for f in 0..nf {
@@ -1293,13 +1591,15 @@ impl Net {
         let n = nb * nf;
         let h = blk.norm1.fwd(x);
         let qkv = blk.qkv.fwd(&h, n);
-        let mut out = vec![0f32; n * w];
+        drop(h);
+        // (Written whole by the two-sided branch; the causal one is small.)
+        let mut out = if causal.is_none() { Buf::new(n * w) } else { Buf::zeroed(n * w) };
         match causal {
             None => {
                 // Two-sided: every band's heads as heads of one call, frame-major [frame][band][w].
-                let mut q = vec![0f32; n * w];
-                let mut k = vec![0f32; n * w];
-                let mut v = vec![0f32; n * w];
+                let mut q = Buf::new(n * w);
+                let mut k = Buf::new(n * w);
+                let mut v = Buf::new(n * w);
                 let (qp, kp, vp) = (SendPtr(q.as_mut_ptr()), SendPtr(k.as_mut_ptr()), SendPtr(v.as_mut_ptr()));
                 crate::pool::run(n, &|r| {
                     let (qp, kp, vp) = (&qp, &kp, &vp);
@@ -1323,7 +1623,7 @@ impl Net {
                     }
                 });
                 let _p = crate::prof::phase(3, "vi time attention");
-                let o = crate::sd::ops::attention(&q, &k, &v, nf, nf, nb * nh, hd, false);
+                let o = crate::sd::ops::attention_fast(&q, &k, &v, nf, nf, nb * nh, hd);
                 // Back to band-major, exclusive along the value.
                 let op = SendPtr(out.as_mut_ptr());
                 crate::pool::run(n, &|r| {
@@ -1408,12 +1708,15 @@ impl Net {
                 });
             }
         }
+        drop(qkv);
         let p = blk.proj.fwd(&out, n);
+        drop(out);
         add_into(x, &p);
+        drop(p);
         let h = blk.norm2.fwd(x);
-        let mut h = blk.ffn1.fwd(&h, n);
-        map_inplace(&mut h, gelu);
+        let h = blk.ffn1.fwd_gelu(&h, n);
         let y = blk.ffn2.fwd(&h, n);
+        drop(h);
         add_into(x, &y);
     }
 
@@ -1425,10 +1728,11 @@ impl Net {
         let n = nb * nf;
         let h = blk.norm1.fwd(x);
         let qkv = blk.in_proj.fwd(&h, n);
+        drop(h);
         // Token (band b, frame f) -> row b, head block f: [band][frame][w] is already the layout.
-        let mut q = vec![0f32; n * w];
-        let mut k = vec![0f32; n * w];
-        let mut v = vec![0f32; n * w];
+        let mut q = Buf::new(n * w);
+        let mut k = Buf::new(n * w);
+        let mut v = Buf::new(n * w);
         {
             let (qp, kp, vp) = (SendPtr(q.as_mut_ptr()), SendPtr(k.as_mut_ptr()), SendPtr(v.as_mut_ptr()));
             crate::pool::run(nb, &|b| {
@@ -1446,17 +1750,22 @@ impl Net {
             });
         }
         let pa = crate::prof::phase(4, "vi band attention");
-        let mut out = crate::sd::ops::attention(&q, &k, &v, nb, nb, nf * nh, hd, false);
+        drop(qkv);
+        let mut out = crate::sd::ops::attention_fast(&q, &k, &v, nb, nb, nf * nh, hd);
         drop(pa);
+        drop((q, k));
         if blk.exclusive {
             for_rows(&mut out, hd, |r, o| exclusive(o, &v[r * hd..(r + 1) * hd]));
         }
+        drop(v);
         let p = blk.out_proj.fwd(&out, n);
+        drop(out);
         add_into(x, &p);
+        drop(p);
         let h = blk.norm2.fwd(x);
-        let mut h = blk.lin1.fwd(&h, n);
-        map_inplace(&mut h, gelu);
+        let h = blk.lin1.fwd_gelu(&h, n);
         let y = blk.lin2.fwd(&h, n);
+        drop(h);
         add_into(x, &y);
     }
 
@@ -1481,13 +1790,14 @@ impl Net {
         let mut xf = transpose(x, nb, nf, w);
         let y = bi_mamba(m, &xf, nf, nb, None);
         add_into(&mut xf, &y);
-        *x = transpose(&xf, nf, nb, w);
+        drop(y);
+        give(std::mem::replace(x, transpose(&xf, nf, nb, w).into_vec()));
     }
 
     /// The complex change of the spectrum the decoder's output encodes, `[frames][bins]` pairs.
-    fn correction(&self, raw: &[f32], spec: &[f32]) -> Vec<f32> {
+    fn correction(&self, raw: &[f32], spec: &[f32]) -> Buf {
         let bound = self.cfg.correction_bound;
-        let mut out = vec![0f32; spec.len()];
+        let mut out = Buf::new(spec.len());
         let par = out.len() > 4 * self.bins();
         for_chunks(&mut out, 2 * self.bins(), par, |f, row| {
             let bins = row.len() / 2;
@@ -1560,13 +1870,17 @@ impl Net {
             .collect();
         let nf = 1 + len / hop;
         let bins = self.bins();
-        let mut spec = vec![0f32; nf * bins * 2];
+        // A window's temporaries are tens to hundreds of megabytes each (36800 tokens of 512 to
+        // 2048 values): kept and reused, where each was mapped, faulted in and unmapped before.
+        let _scratch = ScratchScope::open();
+        let mut spec = Buf::new(nf * bins * 2);
         for_chunks(&mut spec, bins * 2, nf > 1, |f, row| {
             self.analyze(&padded[f * hop..f * hop + n_fft], row)
         });
         let mut x = self.encode(&spec, nf, None);
         self.backbone(&mut x, nf, None);
-        let raw = self.decode(&x, nf);
+        let raw = Buf::from_vec(self.decode(&x, nf));
+        give(x);
         let delta = self.correction(&raw, &spec);
         self.istft_add(audio, &delta, nf)
     }
@@ -1575,7 +1889,7 @@ impl Net {
     fn istft_add(&self, audio: &[f32], delta: &[f32], nf: usize) -> Vec<f32> {
         let (n_fft, hop) = (self.cfg.n_fft, self.cfg.hop_length);
         let bins = self.bins();
-        let mut frames = vec![0f32; nf * n_fft];
+        let mut frames = Buf::new(nf * n_fft);
         for_chunks(&mut frames, n_fft, nf > 1, |f, out| {
             self.synth(&delta[f * bins * 2..(f + 1) * bins * 2], out)
         });
@@ -1605,6 +1919,8 @@ impl Net {
         if n <= chunk {
             return Ok(self.forward_offline(audio));
         }
+        // The windows are of one size: the second reuses the first one's temporaries.
+        let _scratch = ScratchScope::open();
         let mut out = vec![0f32; n];
         let mut weight = vec![0f32; n];
         let mut starts: Vec<usize> = (0..n - chunk).step_by(chunk - overlap).collect();
@@ -1661,7 +1977,7 @@ impl Net {
 
 /// `norm(output_proj(cat(fwd(x) + x, bwd(x) + x)))` over `rows` sequences of `len` tokens
 /// (`[rows][len][width]`), or causal with the carried state (`output_proj(fwd(x) + x)`).
-fn bi_mamba(m: &BiMamba, x: &[f32], rows: usize, len: usize, carry: Option<&mut MambaCarry>) -> Vec<f32> {
+fn bi_mamba(m: &BiMamba, x: &[f32], rows: usize, len: usize, carry: Option<&mut MambaCarry>) -> Buf {
     let w = m.norm.w.len();
     let n = rows * len;
     let causal = m.bwd.is_none();
@@ -1672,7 +1988,7 @@ fn bi_mamba(m: &BiMamba, x: &[f32], rows: usize, len: usize, carry: Option<&mut 
     } else {
         let mut b = mamba(m.bwd.as_ref().unwrap(), x, rows, len, true, None);
         add_into(&mut b, x);
-        let mut c = vec![0f32; n * 2 * w];
+        let mut c = Buf::new(n * 2 * w);
         for_rows(&mut c, 2 * w, |r, row| {
             row[..w].copy_from_slice(&f[r * w..(r + 1) * w]);
             row[w..].copy_from_slice(&b[r * w..(r + 1) * w]);
@@ -1686,66 +2002,35 @@ fn bi_mamba(m: &BiMamba, x: &[f32], rows: usize, len: usize, carry: Option<&mut 
 /// One Mamba layer over `rows` sequences of `len` tokens (`[rows][len][width]`), each run from
 /// its end to its start when `reverse` (the reference's flip, forward, flip), from the carried
 /// state when given (updated).
-fn mamba(m: &Mamba, x: &[f32], rows: usize, len: usize, reverse: bool, carry: Option<&mut MambaCarry>) -> Vec<f32> {
+fn mamba(m: &Mamba, x: &[f32], rows: usize, len: usize, reverse: bool, carry: Option<&mut MambaCarry>) -> Buf {
     let (inner, ns, k) = (m.inner, m.state, m.k);
     let n = rows * len;
     let xz = m.in_proj.fwd(x, n); // [n][2 inner]: u, z
     // Causal depthwise conv over each sequence (in its scan order), then SiLU.
     let pc = crate::prof::phase(5, "vi conv");
-    let mut u = vec![0f32; n * inner];
+    let mut u = Buf::new(n * inner);
     let tail_in: Option<&[f32]> = carry.as_ref().map(|c| &c.tail[..]);
     {
         let up = SendPtr(u.as_mut_ptr());
-        crate::pool::run(rows, &|r| {
-            let up = &up;
-            for step in 0..len {
-                let t = if reverse { len - 1 - step } else { step };
-                // SAFETY: row r's tokens only.
-                let dst = unsafe { std::slice::from_raw_parts_mut(up.0.add((r * len + t) * inner), inner) };
-                dst.copy_from_slice(&m.conv_b);
-                for j in 0..k {
-                    // Input `step + j - (k - 1)` in scan order.
-                    let s = step as isize + j as isize - (k as isize - 1);
-                    let src: &[f32] = if s >= 0 {
-                        let ts = if reverse { len - 1 - s as usize } else { s as usize };
-                        &xz[(r * len + ts) * 2 * inner..(r * len + ts) * 2 * inner + inner]
-                    } else if let Some(tail) = tail_in {
-                        let ti = (k as isize - 1 + s) as usize;
-                        &tail[(r * (k - 1) + ti) * inner..(r * (k - 1) + ti + 1) * inner]
-                    } else {
-                        continue;
-                    };
-                    let wj = &m.conv_w[j * inner..(j + 1) * inner];
-                    for ((d, &wv), &sv) in dst.iter_mut().zip(wj).zip(src) {
-                        *d += wv * sv;
-                    }
-                }
-                for v in dst.iter_mut() {
-                    *v = silu(*v);
-                }
-            }
-        });
+        crate::pool::run(rows, &|r| conv_row(m, &xz, tail_in, &up, r, len, reverse));
     }
     drop(pc);
     let xp = m.x_proj.fwd(&u, n); // [n][dt_rank + 2 state]
     let xw = m.dt_rank + 2 * ns;
-    let dt_in: Vec<f32> = {
-        let mut d = vec![0f32; n * m.dt_rank];
+    let dt_in = {
+        let mut d = Buf::new(n * m.dt_rank);
         for_rows(&mut d, m.dt_rank, |r, row| row.copy_from_slice(&xp[r * xw..r * xw + m.dt_rank]));
         d
     };
     let mut delta = m.dt_proj.fwd(&dt_in, n);
-    for_rows(&mut delta, inner, |_, row| {
-        for (v, &b) in row.iter_mut().zip(&m.dt_bias) {
-            *v = softplus(*v + b);
-        }
-    });
+    drop(dt_in);
+    for_rows(&mut delta, inner, |_, row| softplus_bias(row, &m.dt_bias));
     // The scan, one task per (row, block of channels).
     // Channel blocks of 16 to 256, about four tasks per thread.
     let want = (4 * crate::pool::threads()).div_ceil(rows.max(1)).max(1);
     let cb = inner.div_ceil(want).next_multiple_of(16).clamp(16, 256);
     let nbk = inner.div_ceil(cb);
-    let mut y = vec![0f32; n * inner];
+    let mut y = Buf::new(n * inner);
     let yp = SendPtr(y.as_mut_ptr());
     match carry {
         Some(c) => {
@@ -1771,7 +2056,58 @@ fn mamba(m: &Mamba, x: &[f32], rows: usize, len: usize, reverse: bool, carry: Op
         }
         None => scan(m, &u, &delta, &xp, &xz, rows, len, reverse, &yp, None, nbk, cb),
     }
+    drop((xz, u, xp, delta));
     m.out_proj.fwd(&y, n)
+}
+
+wide_fn!(
+    /// Row `r` of a Mamba layer's causal depthwise conv and its SiLU: `u` (`[n][inner]` behind
+    /// `up`) from the first halves of `xz` (`[n][2 inner]`), in scan order, with the carried
+    /// `tail` (the last `k - 1` inputs of the row before this call) when there is one.
+    fn conv_row(m: &Mamba, xz: &[f32], tail: Option<&[f32]>, up: &SendPtr, r: usize, len: usize, reverse: bool) = conv_row_body
+);
+
+#[inline(always)]
+fn conv_row_body(m: &Mamba, xz: &[f32], tail: Option<&[f32]>, up: &SendPtr, r: usize, len: usize, reverse: bool) {
+    let (inner, k) = (m.inner, m.k);
+    for step in 0..len {
+        let t = if reverse { len - 1 - step } else { step };
+        // SAFETY: row r's tokens only.
+        let dst = unsafe { std::slice::from_raw_parts_mut(up.0.add((r * len + t) * inner), inner) };
+        dst.copy_from_slice(&m.conv_b);
+        for j in 0..k {
+            // Input `step + j - (k - 1)` in scan order.
+            let s = step as isize + j as isize - (k as isize - 1);
+            let src: &[f32] = if s >= 0 {
+                let ts = if reverse { len - 1 - s as usize } else { s as usize };
+                &xz[(r * len + ts) * 2 * inner..(r * len + ts) * 2 * inner + inner]
+            } else if let Some(tail) = tail {
+                let ti = (k as isize - 1 + s) as usize;
+                &tail[(r * (k - 1) + ti) * inner..(r * (k - 1) + ti + 1) * inner]
+            } else {
+                continue;
+            };
+            let wj = &m.conv_w[j * inner..(j + 1) * inner];
+            for ((d, &wv), &sv) in dst.iter_mut().zip(wj).zip(src) {
+                *d += wv * sv;
+            }
+        }
+        for v in dst.iter_mut() {
+            *v = silu(*v);
+        }
+    }
+}
+
+wide_fn!(
+    /// `row[c] = softplus(row[c] + bias[c])`.
+    fn softplus_bias(row: &mut [f32], bias: &[f32]) = softplus_bias_body
+);
+
+#[inline(always)]
+fn softplus_bias_body(row: &mut [f32], bias: &[f32]) {
+    for (v, &b) in row.iter_mut().zip(bias) {
+        *v = softplus(*v + b);
+    }
 }
 
 /// The selective scan `h = exp(delta a) h + delta b u`, `y = (c . h + d u) silu(z)`, written
@@ -1792,12 +2128,53 @@ fn scan(
     cb: usize,
 ) {
     let _p = crate::prof::phase(6, "vi scan");
-    let (inner, ns) = (m.inner, m.state);
-    let xw = m.dt_rank + 2 * ns;
+    let inner = m.inner;
     crate::pool::run(rows * nbk, &|i| {
         let (r, bk) = (i / nbk, i % nbk);
         let c0 = bk * cb;
-        let c1 = (c0 + cb).min(inner);
+        scan_task(m, u, delta, xp, xz, len, reverse, yp, sp, r, c0, (c0 + cb).min(inner));
+    });
+}
+
+wide_fn!(
+    /// Channels `c0..c1` of row `r` of [`scan`], at the CPU's vector width: a channel's 16 states
+    /// in one AVX-512 register (the baseline build takes four SSE registers, and a libm call per
+    /// value for `fast_exp`'s rounding).
+    fn scan_task(
+        m: &Mamba,
+        u: &[f32],
+        delta: &[f32],
+        xp: &[f32],
+        xz: &[f32],
+        len: usize,
+        reverse: bool,
+        yp: &SendPtr,
+        sp: Option<&SendPtr>,
+        r: usize,
+        c0: usize,
+        c1: usize,
+    ) = scan_task_body
+);
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn scan_task_body(
+    m: &Mamba,
+    u: &[f32],
+    delta: &[f32],
+    xp: &[f32],
+    xz: &[f32],
+    len: usize,
+    reverse: bool,
+    yp: &SendPtr,
+    sp: Option<&SendPtr>,
+    r: usize,
+    c0: usize,
+    c1: usize,
+) {
+    let (inner, ns) = (m.inner, m.state);
+    let xw = m.dt_rank + 2 * ns;
+    {
         let mut h = vec![0f32; (c1 - c0) * ns];
         if let Some(sp) = sp {
             for c in c0..c1 {
@@ -1851,7 +2228,7 @@ fn scan(
                 s.copy_from_slice(&h[(c - c0) * ns..(c - c0 + 1) * ns]);
             }
         }
-    });
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2078,6 +2455,9 @@ impl VoiceIsolator {
             crate::audio::resample_kaiser_best(pcm, rate as usize, sr as usize)
         };
         let cancel = || self.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        // The blocks' (or windows') temporaries are megabytes each and of the same sizes from
+        // one to the next: kept and reused for the length of the call.
+        let _scratch = (ScratchScope::open(), KeptScope::open());
         if self.net.cfg.causal {
             let mut so = o.clone();
             so.block_frames = Some(o.block_frames.unwrap_or(64));
@@ -2125,6 +2505,8 @@ impl VoiceIsolator {
 /// A streaming session: [`IsolatorStream::push`] 48 kHz mono samples in pieces of any size,
 /// receive the output samples that became final; [`IsolatorStream::flush`] ends it.
 pub struct IsolatorStream {
+    /// Keeps the steps' temporaries from one step to the next.
+    _kept: KeptScope,
     net: Arc<Net>,
     lookahead: usize,
     block_frames: usize,
@@ -2209,6 +2591,7 @@ impl IsolatorStream {
             })
         });
         Ok(Self {
+            _kept: KeptScope::open(),
             dev,
             dev_lane: 0,
             dev_b: false,
@@ -2362,12 +2745,15 @@ impl IsolatorStream {
         let mut x = if two { feats.clone() } else { std::mem::take(&mut feats) };
         net.backbone(&mut x, nf, Some((&mut self.lane, self.cache_frames, self.capacity)));
         let raw = net.decode(&x, nf);
+        give(x);
         if !two {
             return (raw, None);
         }
         let mut xb = feats;
         net.backbone(&mut xb, nf, Some((self.lane_b.as_mut().unwrap(), self.cache_frames, self.capacity)));
-        (raw, Some(net.decode(&xb, nf)))
+        let raw_b = net.decode(&xb, nf);
+        give(xb);
+        (raw, Some(raw_b))
     }
 
     fn advance(&mut self, limit: usize) {
@@ -2662,6 +3048,35 @@ pub(crate) mod tests {
         assert_eq!(e[45], (1024, 1025));
     }
 
+    /// The vectorized softplus against libm's, over the range the step sizes take and beyond.
+    #[test]
+    fn softplus_matches_libm() {
+        let mut worst = 0f64;
+        for i in -120_000..=60_000 {
+            let x = i as f32 * 5e-4;
+            let want = if x > 20.0 { x as f64 } else { (x as f64).exp().ln_1p() };
+            let got = softplus(x) as f64;
+            worst = worst.max((got - want).abs() / want);
+        }
+        assert!(worst < 5e-7, "softplus off by {worst:e} (relative)");
+        assert_eq!(softplus(25.0), 25.0);
+        assert!(softplus(f32::NAN).is_nan());
+        assert_eq!(softplus(-200.0), softplus(-87.0));
+        assert!(softplus(-87.0) > 0.0 && softplus(-87.0) < 1e-37);
+    }
+
+    /// The f32 GELU against the f64 evaluation of the same fit it replaced here.
+    #[test]
+    fn gelu_matches_the_f64_fit() {
+        let mut worst = 0f32;
+        for i in -80_000..=80_000 {
+            let x = i as f32 * 1.25e-4;
+            let (got, want) = (gelu(x), crate::sd::ops::gelu_erf(x));
+            worst = worst.max((got - want).abs() / want.abs().max(1.0));
+        }
+        assert!(worst < 3e-7, "gelu off by {worst:e}");
+    }
+
     #[test]
     fn fft_round_trip() {
         let f = Fft::new(64);
@@ -2695,6 +3110,55 @@ pub(crate) mod tests {
         let one = vi.isolate(&x[..600], 1600, &IsolateOptions::default()).unwrap();
         assert_eq!(one, vi.net.forward_offline(&x[..600]));
         let _ = std::fs::remove_file(path);
+    }
+
+    /// A step's product in one region (`Dense::few_rows`) gives the bits of the shared driver's,
+    /// for whole and partial panels, with and without a bias, and with the GELU.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn few_rows_match_the_driver() {
+        let mut s = 11u64;
+        let (no, ni) = (40usize, 96usize);
+        let w: Vec<f32> = (0..no * ni).map(|_| lcg(&mut s)).collect();
+        let b: Vec<f32> = (0..no).map(|_| lcg(&mut s)).collect();
+        for bias in [true, false] {
+            let d = Dense::new(&w, bias.then(|| b.clone()), no, ni, true).unwrap();
+            for t in [8usize, 9, 16, 17, 31, 40, 92, 256, 257] {
+                let x: Vec<f32> = (0..t * ni).map(|_| lcg(&mut s)).collect();
+                let mut want = vec![0f32; t * no];
+                linear(&d.w, no, ni, &x, t, &mut want);
+                if bias {
+                    want.chunks_mut(no).for_each(|r| r.iter_mut().zip(&b).for_each(|(v, &bb)| *v += bb));
+                }
+                let mut probe = vec![0f32; t * no];
+                let ran = d.few_rows(&x, t, None, &mut probe);
+                if crate::kernels::simd::avx2() && crate::gpu::active().is_none() {
+                    assert_eq!(ran, t <= FEW_ROWS, "{t} rows");
+                }
+                assert!(*d.fwd(&x, t) == want, "{t} rows, bias {bias}");
+                let gelu_want: Vec<f32> = want.iter().map(|&v| gelu(v)).collect();
+                assert!(*d.fwd_gelu(&x, t) == gelu_want, "{t} rows, bias {bias}, GELU");
+            }
+        }
+    }
+
+    /// A pass that takes the temporaries the one before it left gives the same samples: none of
+    /// them is read before it is written.
+    #[test]
+    fn kept_temporaries_do_not_change_the_output() {
+        for causal in [false, true] {
+            let path = tiny(if causal { "keptrt" } else { "keptoff" }, causal);
+            let vi = VoiceIsolator::load_file(&path, &IsolatorOptions::default()).unwrap();
+            let x = signal(4000);
+            let first = vi.isolate(&x, 1600, &IsolateOptions::default()).unwrap();
+            // Held across the calls: the later ones take what the earlier ones wrote, not zeros.
+            let _kept = (ScratchScope::open(), KeptScope::open());
+            for _ in 0..2 {
+                let again = vi.isolate(&x, 1600, &IsolateOptions::default()).unwrap();
+                assert!(again == first, "causal {causal}: the output changed with reused temporaries");
+            }
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// The plain stream (no windows, a cache over the attention window) gives the whole-clip
