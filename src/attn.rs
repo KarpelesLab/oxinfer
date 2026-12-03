@@ -21,47 +21,47 @@
 
 #[cfg(test)]
 use crate::kernels::axpy;
-use crate::kernels::dot;
+use crate::kernels::{KvElem, dot_kv};
 use crate::pool;
 use std::ops::Range;
 
 /// `out[g] = dot(q[g], k)` for every row of `q`, bit for bit [`dot`], with `k` loaded once per 8
 /// rows.
 #[inline]
-pub(crate) fn dots(q: &[&[f32]], k: &[f32], out: &mut [f32]) {
+pub(crate) fn dots<T: KvElem>(q: &[&[f32]], k: &[T], out: &mut [f32]) {
     debug_assert_eq!(q.len(), out.len());
     let mut g = 0;
     while g + 8 <= q.len() {
-        out[g..g + 8].copy_from_slice(&dot_n::<8>(q[g..g + 8].try_into().unwrap(), k));
+        out[g..g + 8].copy_from_slice(&dot_n::<T, 8>(q[g..g + 8].try_into().unwrap(), k));
         g += 8;
     }
     if g + 4 <= q.len() {
-        out[g..g + 4].copy_from_slice(&dot_n::<4>(q[g..g + 4].try_into().unwrap(), k));
+        out[g..g + 4].copy_from_slice(&dot_n::<T, 4>(q[g..g + 4].try_into().unwrap(), k));
         g += 4;
     }
     if g + 2 <= q.len() {
-        out[g..g + 2].copy_from_slice(&dot_n::<2>(q[g..g + 2].try_into().unwrap(), k));
+        out[g..g + 2].copy_from_slice(&dot_n::<T, 2>(q[g..g + 2].try_into().unwrap(), k));
         g += 2;
     }
     if g < q.len() {
-        out[g] = dot(q[g], k);
+        out[g] = dot_kv(q[g], k);
     }
 }
 
 /// `G` dot products against one `k`, each with [`dot`]'s 8 lanes and summation order.
 #[inline(always)]
-fn dot_n<const G: usize>(q: &[&[f32]; G], k: &[f32]) -> [f32; G] {
+fn dot_n<T: KvElem, const G: usize>(q: &[&[f32]; G], k: &[T]) -> [f32; G] {
     let n = k.len();
     let (kc, _) = k.as_chunks::<8>();
     let qp: [*const [f32; 8]; G] = std::array::from_fn(|g| {
         assert_eq!(q[g].len(), n);
         q[g].as_ptr() as *const [f32; 8]
     });
-    let acc = lanes::<G>(&qp, kc);
+    let acc = lanes::<T, G>(&qp, kc);
     std::array::from_fn(|g| {
         let mut s = acc[g].iter().sum::<f32>();
         for i in kc.len() * 8..n {
-            s += q[g][i] * k[i];
+            s += q[g][i] * k[i].f32();
         }
         s
     })
@@ -71,8 +71,13 @@ fn dot_n<const G: usize>(q: &[&[f32]; G], k: &[f32]) -> [f32; G] {
 /// then an add, as [`dot`]); every `qp[g]` points to `kc.len()` chunks.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn lanes<const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[f32; 8]]) -> [[f32; 8]; G] {
+fn lanes<T: KvElem, const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[T; 8]]) -> [[f32; 8]; G] {
     use std::arch::aarch64::*;
+    if !T::F32 {
+        return lanes_portable(qp, kc);
+    }
+    // SAFETY: T is f32.
+    let kc = unsafe { std::slice::from_raw_parts(kc.as_ptr() as *const [f32; 8], kc.len()) };
     // SAFETY: NEON is baseline on aarch64; the pointers cover `kc.len()` chunks (caller).
     unsafe {
         let z = vdupq_n_f32(0.0);
@@ -102,14 +107,14 @@ fn lanes<const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[f32; 8]]) -> [[f32; 8
 /// # Safety
 /// The CPU has AVX2; every `qp[g]` covers `kc.len()` chunks.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn lanes_avx2<const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[f32; 8]]) -> [[f32; 8]; G] {
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn lanes_avx2<T: KvElem, const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[T; 8]]) -> [[f32; 8]; G] {
     use std::arch::x86_64::*;
     // SAFETY: per the contract.
     unsafe {
         let mut acc = [_mm256_setzero_ps(); G];
         for (i, k8) in kc.iter().enumerate() {
-            let k = _mm256_loadu_ps(k8.as_ptr());
+            let k = T::ld8(k8.as_ptr());
             for g in 0..G {
                 acc[g] = _mm256_add_ps(acc[g], _mm256_mul_ps(_mm256_loadu_ps(qp[g].add(i) as *const f32), k));
             }
@@ -124,7 +129,7 @@ unsafe fn lanes_avx2<const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[f32; 8]])
 
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
-fn lanes<const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[f32; 8]]) -> [[f32; 8]; G] {
+fn lanes<T: KvElem, const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[T; 8]]) -> [[f32; 8]; G] {
     #[cfg(target_arch = "x86_64")]
     if crate::kernels::simd::avx2() {
         // SAFETY: AVX2 was detected; every `qp[g]` covers `kc.len()` chunks (caller).
@@ -133,16 +138,15 @@ fn lanes<const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[f32; 8]]) -> [[f32; 8
     lanes_portable(qp, kc)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
-fn lanes_portable<const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[f32; 8]]) -> [[f32; 8]; G] {
+fn lanes_portable<T: KvElem, const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[T; 8]]) -> [[f32; 8]; G] {
     let mut acc = [[0f32; 8]; G];
     for (i, k8) in kc.iter().enumerate() {
         for g in 0..G {
             // SAFETY: every `qp[g]` covers `kc.len()` chunks (caller).
             let q8 = unsafe { &*qp[g].add(i) };
             for j in 0..8 {
-                acc[g][j] += q8[j] * k8[j];
+                acc[g][j] += q8[j] * k8[j].f32();
             }
         }
     }
@@ -152,7 +156,13 @@ fn lanes_portable<const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[f32; 8]]) ->
 /// Scores of the query rows `q` against `key(j)` for `j` in `keys`, into `out` (`[q.len()][
 /// keys.len()]`), each times `scale` when given: per block of 8 heads the block's keys are
 /// walked, so both stay in the nearest cache.
-pub(crate) fn score_rows<'k>(q: &[&[f32]], keys: Range<usize>, key: &dyn Fn(usize) -> &'k [f32], scale: Option<f32>, out: &mut [f32]) {
+pub(crate) fn score_rows<'k, T: KvElem>(
+    q: &[&[f32]],
+    keys: Range<usize>,
+    key: &dyn Fn(usize) -> &'k [T],
+    scale: Option<f32>,
+    out: &mut [f32],
+) {
     let len = keys.len();
     let mut s = [0f32; 8];
     for (b, qb) in q.chunks(8).enumerate() {
@@ -180,9 +190,9 @@ impl Ptr {
     }
 }
 
-/// A value row's address.
+/// A value row's address (of f32 or half values, as the call's `T`).
 #[derive(Clone, Copy)]
-struct Row(*const f32);
+struct Row(*const ());
 unsafe impl Send for Row {}
 unsafe impl Sync for Row {}
 
@@ -257,14 +267,14 @@ pub(crate) type ScoreFn<'a> = dyn Fn(usize, Range<usize>, &mut [f32]) + Sync + '
 /// - `out_row(u, h)` is where head `h`'s output row (`vw`) starts in `out`, which is written as
 ///   `sum_j w_j value(u, j)`, accumulated from zero in key order, element by element.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn attend_shared<'v>(
+pub(crate) fn attend_shared<'v, T: KvElem>(
     units: usize,
     heads: usize,
     vw: usize,
     n_of: &(dyn Fn(usize) -> usize + Sync),
     scores: &ScoreFn,
     weights: &(dyn Fn(usize, usize, &mut [f32]) + Sync),
-    value: &(dyn Fn(usize, usize) -> &'v [f32] + Sync),
+    value: &(dyn Fn(usize, usize) -> &'v [T] + Sync),
     out_row: &(dyn Fn(usize, usize) -> usize + Sync),
     out: &mut [f32],
 ) {
@@ -313,7 +323,7 @@ pub(crate) fn attend_shared<'v>(
             let v = value(u, j);
             assert!(v.len() >= vw);
             // SAFETY: as above.
-            unsafe { *vp.get().add(koffs[u] + j) = Row(v.as_ptr()) };
+            unsafe { *vp.get().add(koffs[u] + j) = Row(v.as_ptr() as *const ()) };
         }
     });
 
@@ -366,10 +376,10 @@ pub(crate) fn attend_shared<'v>(
             // writable floats each.
             unsafe {
                 match r {
-                    4 => weighted_rows::<4>(&[ws[0], ws[1], ws[2], ws[3]], rows, c0, c1, &[ds[0], ds[1], ds[2], ds[3]]),
-                    3 => weighted_rows::<3>(&[ws[0], ws[1], ws[2]], rows, c0, c1, &[ds[0], ds[1], ds[2]]),
-                    2 => weighted_rows::<2>(&[ws[0], ws[1]], rows, c0, c1, &[ds[0], ds[1]]),
-                    _ => weighted_rows::<1>(&[ws[0]], rows, c0, c1, &[ds[0]]),
+                    4 => weighted_rows::<T, 4>(&[ws[0], ws[1], ws[2], ws[3]], rows, c0, c1, &[ds[0], ds[1], ds[2], ds[3]]),
+                    3 => weighted_rows::<T, 3>(&[ws[0], ws[1], ws[2]], rows, c0, c1, &[ds[0], ds[1], ds[2]]),
+                    2 => weighted_rows::<T, 2>(&[ws[0], ws[1]], rows, c0, c1, &[ds[0], ds[1]]),
+                    _ => weighted_rows::<T, 1>(&[ws[0]], rows, c0, c1, &[ds[0]]),
                 }
             }
             h += r;
@@ -384,17 +394,17 @@ pub(crate) fn attend_shared<'v>(
 /// Every `rows[j]` points to at least `c1` floats, every `out[r]` to `c1 - c0` writable ones,
 /// every `w[r]` has `rows.len()` entries.
 #[inline(always)]
-unsafe fn weighted_rows<const R: usize>(w: &[&[f32]; R], rows: &[Row], c0: usize, c1: usize, out: &[*mut f32; R]) {
+unsafe fn weighted_rows<T: KvElem, const R: usize>(w: &[&[f32]; R], rows: &[Row], c0: usize, c1: usize, out: &[*mut f32; R]) {
     let mut c = c0;
     #[cfg(target_arch = "aarch64")]
-    while c + 16 <= c1 {
+    while T::F32 && c + 16 <= c1 {
         use std::arch::aarch64::*;
         // SAFETY: NEON is baseline on aarch64; bounds per the contract.
         unsafe {
             let z = vdupq_n_f32(0.0);
             let mut acc = [[z; 4]; R];
             for (j, p) in rows.iter().enumerate() {
-                let p = p.0.add(c);
+                let p = (p.0 as *const f32).add(c);
                 let v = [vld1q_f32(p), vld1q_f32(p.add(4)), vld1q_f32(p.add(8)), vld1q_f32(p.add(12))];
                 for r in 0..R {
                     let x = *w[r].get_unchecked(j);
@@ -414,18 +424,18 @@ unsafe fn weighted_rows<const R: usize>(w: &[&[f32]; R], rows: &[Row], c0: usize
     #[cfg(target_arch = "x86_64")]
     if crate::kernels::simd::avx2() {
         // SAFETY: AVX2 was detected; bounds per the contract.
-        c = unsafe { weighted_rows_avx2(w, rows, c, c1, out, c0) };
+        c = unsafe { weighted_rows_avx2::<T, R>(w, rows, c, c1, out, c0) };
     }
     while c < c1 {
         let cn = (c + 8).min(c1);
         let mut acc = [[0f32; 8]; R];
         for (j, p) in rows.iter().enumerate() {
-            let p = p.0;
+            let p = p.0 as *const T;
             for r in 0..R {
                 let x = w[r][j];
                 for (i, a) in acc[r][..cn - c].iter_mut().enumerate() {
                     // SAFETY: per the contract.
-                    *a += x * unsafe { *p.add(c + i) };
+                    *a += x * unsafe { *p.add(c + i) }.f32();
                 }
             }
         }
@@ -443,8 +453,8 @@ unsafe fn weighted_rows<const R: usize>(w: &[&[f32]; R], rows: &[Row], c0: usize
 /// # Safety
 /// The CPU has AVX2; otherwise as [`weighted_rows`], with `out[r]` starting at column `c0`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn weighted_rows_avx2<const R: usize>(
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn weighted_rows_avx2<T: KvElem, const R: usize>(
     w: &[&[f32]; R],
     rows: &[Row],
     mut c: usize,
@@ -459,8 +469,8 @@ unsafe fn weighted_rows_avx2<const R: usize>(
             let z = _mm256_setzero_ps();
             let mut acc = [[z; 2]; R];
             for (j, p) in rows.iter().enumerate() {
-                let p = p.0.add(c);
-                let v = [_mm256_loadu_ps(p), _mm256_loadu_ps(p.add(8))];
+                let p = (p.0 as *const T).add(c);
+                let v = [T::ld8(p), T::ld8(p.add(8))];
                 for r in 0..R {
                     let x = _mm256_set1_ps(*w[r].get_unchecked(j));
                     for q in 0..2 {
@@ -482,6 +492,7 @@ unsafe fn weighted_rows_avx2<const R: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::dot;
     use crate::kernels::softmax_inplace;
 
     fn lcg(seed: &mut u64) -> f32 {
@@ -525,8 +536,8 @@ mod tests {
                 ($($G:literal),*) => {$(
                     let qp: [*const [f32; 8]; $G] = std::array::from_fn(|g| q[g].as_ptr());
                     // SAFETY: AVX2 was detected; every row has `chunks` chunks.
-                    let a = unsafe { lanes_avx2::<$G>(&qp, &k) };
-                    let b = lanes_portable::<$G>(&qp, &k);
+                    let a = unsafe { lanes_avx2::<f32, $G>(&qp, &k) };
+                    let b = lanes_portable::<f32, $G>(&qp, &k);
                     assert_eq!(a.map(|r| r.map(f32::to_bits)), b.map(|r| r.map(f32::to_bits)), "G={} chunks={chunks}", $G);
                 )*};
             }
@@ -535,7 +546,7 @@ mod tests {
         // Value accumulation: 1..=4 heads, column ranges with and without a tail below 16.
         let (n, vw) = (37usize, 80usize);
         let vals: Vec<Vec<f32>> = (0..n).map(|_| (0..vw).map(|_| lcg(&mut seed)).collect()).collect();
-        let rows: Vec<Row> = vals.iter().map(|v| Row(v.as_ptr())).collect();
+        let rows: Vec<Row> = vals.iter().map(|v| Row(v.as_ptr() as *const ())).collect();
         let ws: Vec<Vec<f32>> = (0..4).map(|_| (0..n).map(|_| lcg(&mut seed)).collect()).collect();
         for (c0, c1) in [(0usize, vw), (3, 19), (8, 47), (5, 12), (64, 80)] {
             for r in 1..=4usize {
@@ -550,10 +561,17 @@ mod tests {
                 // SAFETY: AVX2 was detected; rows are `vw >= c1` wide, outputs `c1 - c0`.
                 let done = unsafe {
                     match r {
-                        4 => weighted_rows_avx2::<4>(&[&ws[0], &ws[1], &ws[2], &ws[3]], &rows, c0, c1, &[ds[0], ds[1], ds[2], ds[3]], c0),
-                        3 => weighted_rows_avx2::<3>(&[&ws[0], &ws[1], &ws[2]], &rows, c0, c1, &[ds[0], ds[1], ds[2]], c0),
-                        2 => weighted_rows_avx2::<2>(&[&ws[0], &ws[1]], &rows, c0, c1, &[ds[0], ds[1]], c0),
-                        _ => weighted_rows_avx2::<1>(&[&ws[0]], &rows, c0, c1, &[ds[0]], c0),
+                        4 => weighted_rows_avx2::<f32, 4>(
+                            &[&ws[0], &ws[1], &ws[2], &ws[3]],
+                            &rows,
+                            c0,
+                            c1,
+                            &[ds[0], ds[1], ds[2], ds[3]],
+                            c0,
+                        ),
+                        3 => weighted_rows_avx2::<f32, 3>(&[&ws[0], &ws[1], &ws[2]], &rows, c0, c1, &[ds[0], ds[1], ds[2]], c0),
+                        2 => weighted_rows_avx2::<f32, 2>(&[&ws[0], &ws[1]], &rows, c0, c1, &[ds[0], ds[1]], c0),
+                        _ => weighted_rows_avx2::<f32, 1>(&[&ws[0]], &rows, c0, c1, &[ds[0]], c0),
                     }
                 };
                 assert_eq!(done, c0 + (c1 - c0) / 16 * 16);
@@ -636,6 +654,7 @@ mod tests {
 #[cfg(test)]
 mod bench {
     use super::*;
+    use crate::kernels::dot;
     use crate::kernels::softmax_inplace;
 
     /// `cargo test --release --lib attn::bench -- --ignored --nocapture` (ATTN_N, ATTN_KV,

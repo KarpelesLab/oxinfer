@@ -3823,9 +3823,94 @@ pub fn dot_bf16_exact(a: &[u16], b: &[f32]) -> f32 {
     s
 }
 
+/// An element of a KV cache row: f32, or IEEE half (`kv_cache=f16`), which the attention
+/// kernels widen exactly to f32 as they load it. Every kernel generic over it does the f32
+/// arithmetic of its f32 form on the widened values, so a half cache gives the bits of an f32
+/// cache holding the same (half-rounded) values.
+pub trait KvElem: Copy + Send + Sync + 'static {
+    /// Whether the type is f32 itself (the kernels without a half form then take their own).
+    const F32: bool;
+    /// The value as f32 (exact).
+    fn f32(self) -> f32;
+    /// 8 values from `p`, widened.
+    ///
+    /// # Safety
+    /// AVX2 and F16C (inlined into such functions only); `p` covers 8 values.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn ld8(p: *const Self) -> std::arch::x86_64::__m256;
+    /// 16 values from `p`, widened.
+    ///
+    /// # Safety
+    /// AVX-512F (inlined into such functions only); `p` covers 16 values.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn ld16(p: *const Self) -> std::arch::x86_64::__m512;
+}
+
+impl KvElem for f32 {
+    const F32: bool = true;
+    #[inline(always)]
+    fn f32(self) -> f32 {
+        self
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn ld8(p: *const f32) -> std::arch::x86_64::__m256 {
+        // SAFETY: per the contract.
+        unsafe { std::arch::x86_64::_mm256_loadu_ps(p) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn ld16(p: *const f32) -> std::arch::x86_64::__m512 {
+        // SAFETY: per the contract.
+        unsafe { std::arch::x86_64::_mm512_loadu_ps(p) }
+    }
+}
+
+impl KvElem for half::f16 {
+    const F32: bool = false;
+    #[inline(always)]
+    fn f32(self) -> f32 {
+        self.to_f32()
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn ld8(p: *const half::f16) -> std::arch::x86_64::__m256 {
+        use std::arch::x86_64::*;
+        // SAFETY: per the contract.
+        unsafe { _mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i)) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn ld16(p: *const half::f16) -> std::arch::x86_64::__m512 {
+        use std::arch::x86_64::*;
+        // SAFETY: per the contract.
+        unsafe { _mm512_cvtph_ps(_mm256_loadu_si256(p as *const __m256i)) }
+    }
+}
+
+/// [`dot`] of `a` with a KV row `b` (widened), the same lanes and order.
+#[inline]
+pub(crate) fn dot_kv<T: KvElem>(a: &[f32], b: &[T]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len();
+    let mut acc = [0f32; 8];
+    let chunks = n / 8;
+    for i in 0..chunks {
+        for j in 0..8 {
+            acc[j] += a[i * 8 + j] * b[i * 8 + j].f32();
+        }
+    }
+    let mut s = acc.iter().sum::<f32>();
+    for i in chunks * 8..n {
+        s += a[i] * b[i].f32();
+    }
+    s
+}
+
 /// `out[j] = dot(q, &keys[j * stride..][..q.len()])` for every `j`: the bits of [`dot`], with
-/// several keys in flight at a time on x86-64 (each sum keeps its own order).
-pub fn dots(q: &[f32], keys: &[f32], stride: usize, out: &mut [f32]) {
+/// several keys in flight at a time on x86-64 (each sum keeps its own order). Half keys are
+/// widened as they load.
+pub fn dots<T: KvElem>(q: &[f32], keys: &[T], stride: usize, out: &mut [f32]) {
     let (hd, n) = (q.len(), out.len());
     if n == 0 {
         return;
@@ -3833,18 +3918,18 @@ pub fn dots(q: &[f32], keys: &[f32], stride: usize, out: &mut [f32]) {
     assert!(keys.len() >= (n - 1) * stride + hd, "keys too short");
     #[cfg(target_arch = "x86_64")]
     if simd::avx2() {
-        // SAFETY: AVX2 was detected; the lengths were checked above.
+        // SAFETY: AVX2 (and so F16C) was detected; the lengths were checked above.
         unsafe { simd::dots_avx2(q.as_ptr(), hd, keys.as_ptr(), stride, n, out.as_mut_ptr()) };
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if attn_neon() {
-        // SAFETY: the lengths were checked above.
-        unsafe { simd::dots_neon(q.as_ptr(), hd, keys.as_ptr(), stride, n, out.as_mut_ptr()) };
+    if T::F32 && attn_neon() {
+        // SAFETY: T is f32; the lengths were checked above.
+        unsafe { simd::dots_neon(q.as_ptr(), hd, keys.as_ptr() as *const f32, stride, n, out.as_mut_ptr()) };
         return;
     }
     for (j, o) in out.iter_mut().enumerate() {
-        *o = dot(q, &keys[j * stride..j * stride + hd]);
+        *o = dot_kv(q, &keys[j * stride..j * stride + hd]);
     }
 }
 
@@ -3852,7 +3937,7 @@ pub fn dots(q: &[f32], keys: &[f32], stride: usize, out: &mut [f32]) {
 /// `n = w.len() / rows` weights: each row is what [`axpy`] of every value row in order into a
 /// zeroed row gives, bit for bit (attention outputs of the query heads that share a value
 /// sequence). On x86-64 the sums stay in registers while the keys pass.
-pub fn weighted_values(w: &[f32], values: &[f32], stride: usize, hd: usize, out: &mut [f32]) {
+pub fn weighted_values<T: KvElem>(w: &[f32], values: &[T], stride: usize, hd: usize, out: &mut [f32]) {
     let rows = out.len() / hd.max(1);
     if rows == 0 || hd == 0 {
         return;
@@ -3872,9 +3957,21 @@ pub fn weighted_values(w: &[f32], values: &[f32], stride: usize, hd: usize, out:
         done = unsafe { simd::weighted_values(w.as_ptr(), rows, n, values.as_ptr(), stride, hd, out.as_mut_ptr()) };
     }
     #[cfg(target_arch = "aarch64")]
-    if attn_neon() {
-        // SAFETY: the lengths were checked above.
-        done = unsafe { simd::weighted_values_neon(w.as_ptr(), n, rows, n, values.as_ptr(), stride, hd, out.as_mut_ptr(), false) };
+    if T::F32 && attn_neon() {
+        // SAFETY: T is f32; the lengths were checked above.
+        done = unsafe {
+            simd::weighted_values_neon(
+                w.as_ptr(),
+                n,
+                rows,
+                n,
+                values.as_ptr() as *const f32,
+                stride,
+                hd,
+                out.as_mut_ptr(),
+                false,
+            )
+        };
     }
     if done == hd {
         return;
@@ -3885,7 +3982,7 @@ pub fn weighted_values(w: &[f32], values: &[f32], stride: usize, hd: usize, out:
         o.fill(0.0);
         for (j, &x) in w[r * n..(r + 1) * n].iter().enumerate() {
             for (c, a) in o.iter_mut().enumerate() {
-                *a += x * values[j * stride + done + c];
+                *a += x * values[j * stride + done + c].f32();
             }
         }
     }
@@ -3894,7 +3991,7 @@ pub fn weighted_values(w: &[f32], values: &[f32], stride: usize, hd: usize, out:
 /// `out[r * hd + c] += sum_j w[r * ws + j] * values[j * stride + c]` for `j` in `0..n`, in order:
 /// [`weighted_values`] continued from what `out` holds, with the rows of `w` `ws` apart. Keys
 /// taken in consecutive chunks into rows that start at zero give [`weighted_values`]'s bits.
-pub fn weighted_values_add(w: &[f32], ws: usize, n: usize, values: &[f32], stride: usize, hd: usize, out: &mut [f32]) {
+pub fn weighted_values_add<T: KvElem>(w: &[f32], ws: usize, n: usize, values: &[T], stride: usize, hd: usize, out: &mut [f32]) {
     let rows = out.len() / hd.max(1);
     if rows == 0 || hd == 0 || n == 0 {
         return;
@@ -3904,15 +4001,27 @@ pub fn weighted_values_add(w: &[f32], ws: usize, n: usize, values: &[f32], strid
     #[allow(unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "aarch64")]
-    if attn_neon() {
-        // SAFETY: the lengths were checked above.
-        done = unsafe { simd::weighted_values_neon(w.as_ptr(), ws, rows, n, values.as_ptr(), stride, hd, out.as_mut_ptr(), true) };
+    if T::F32 && attn_neon() {
+        // SAFETY: T is f32; the lengths were checked above.
+        done = unsafe {
+            simd::weighted_values_neon(
+                w.as_ptr(),
+                ws,
+                rows,
+                n,
+                values.as_ptr() as *const f32,
+                stride,
+                hd,
+                out.as_mut_ptr(),
+                true,
+            )
+        };
     }
     for r in 0..rows {
         let o = &mut out[r * hd + done..(r + 1) * hd];
         for (j, &x) in w[r * ws..r * ws + n].iter().enumerate() {
             for (c, a) in o.iter_mut().enumerate() {
-                *a += x * values[j * stride + done + c];
+                *a += x * values[j * stride + done + c].f32();
             }
         }
     }

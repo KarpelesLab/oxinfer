@@ -8,7 +8,8 @@
 //! the rows' tokens that differ, the largest logit difference and the mean KL divergence of the
 //! two next-token distributions; the timings then mean nothing.)
 //! `OXINFER_ROWS_CPU=1`: on the CPU. `OXINFER_ROWS_PROFILE=1`: the profile of the steps.
-//! `OXINFER_ROWS_CTX=N`: sessions of N tokens instead of 137.
+//! `OXINFER_ROWS_CTX=N`: sessions of N tokens instead of 137. `OXINFER_ROWS_KV=f16`: half KV
+//! caches (`kv_cache=f16`).
 
 use oxinfer::platform::DevicePref;
 use oxinfer::safetensors::ModelFiles;
@@ -35,7 +36,10 @@ fn main() {
     }
     let files = ModelFiles::open(path, false).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(path).unwrap();
-    let model = oxinfer::qwen::QwenModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
+    let mut model = oxinfer::qwen::QwenModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
+    model
+        .set_kv_half(std::env::var("OXINFER_ROWS_KV").is_ok_and(|v| v == "f16"))
+        .unwrap();
     let check = std::env::var_os("ROWS_CHECK").is_some();
     let mut alone: Vec<Vec<f32>> = Vec::new();
     // `OXINFER_ROWS_CTX=N`: sessions of N tokens (137 by default).

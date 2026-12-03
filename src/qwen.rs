@@ -259,6 +259,8 @@ pub struct QwenModel<'a> {
     mtp_loras: std::sync::Mutex<Vec<crate::lora::LoraAdapter>>,
     /// The whole model, or one side of a model split across two machines ([`crate::split`]).
     pub(crate) part: Part,
+    /// New sessions' attention caches store half keys and values ([`Self::set_kv_half`]).
+    kv_half: bool,
 }
 
 /// Attaches `ad`'s modules of a full-attention block at `p` (`layers.N.self_attn.`): `dims` are
@@ -1269,7 +1271,30 @@ impl<'a> QwenModel<'a> {
             exp,
             mtp_loras: Default::default(),
             part,
+            kv_half: false,
         })
+    }
+
+    /// Whether the attention caches of new sessions store keys and values as IEEE half
+    /// (`kv_cache=f16`) rather than f32: half the bytes a decode step reads per cached position,
+    /// the scores and outputs computed in f32 from the rounded values. CPU passes only (no GPU
+    /// backend active), and not for the models whose attention reads the cache other ways
+    /// (Qwen4-Exp, MiniMax M3's indexer, bidirectional encoders).
+    pub fn set_kv_half(&mut self, on: bool) -> Result<()> {
+        if on {
+            if crate::gpu::active().is_some() {
+                bail!("kv_cache=f16: Qwen-family models keep half caches on the CPU only (device=cpu)");
+            }
+            let indexed = self
+                .layers
+                .iter()
+                .any(|l| matches!(&l.mixer, Mixer::Attn(a) if a.indexer.is_some()));
+            if self.exp.is_some() || indexed || self.cfg.bidirectional {
+                bail!("kv_cache=f16 is not supported for this model");
+            }
+        }
+        self.kv_half = on;
+        Ok(())
     }
 
     /// The `mtp.*` modules of the attached LoRA adapters, for the MTP layer
@@ -1460,7 +1485,7 @@ impl<'a> QwenModel<'a> {
         let mut gdn = Vec::new();
         for l in 0..cfg.num_hidden_layers {
             if cfg.is_full(l) {
-                kv.push(Some(LayerCache::new(cfg.num_key_value_heads, cfg.head_dim)));
+                kv.push(Some(LayerCache::new_with(cfg.num_key_value_heads, cfg.head_dim, self.kv_half)));
                 gdn.push(None);
             } else if let Some(lf) = &cfg.lfm3 {
                 // The last `kernel - 1` conv inputs, no delta-rule state.
@@ -3089,6 +3114,7 @@ impl<'a> QwenModel<'a> {
         // long pass when the attention is plain causal.
         let dense = at.window.is_none() && ix_sel.is_none() && !cfg.bidirectional;
         let on_gpu = !each
+            && !cache.is_half()
             && (prefill_gpu_exp(cfg, t, "attn") || (draft && dense && prefill_gpu(t, "attn")))
             && crate::gpu::active().is_some_and(|be| {
                 let (kc, vc) = cache.data();
@@ -3117,7 +3143,7 @@ impl<'a> QwenModel<'a> {
             }
             Some(sel) if sel.iter().any(|s| s.is_some()) => crate::qwen4exp::attention_sel(&q, cache, nh, t, start, sel, &mut att),
             _ if cfg.bidirectional => crate::model::attention_masked(&q, cache, nh, t, start, None, false, &mut att),
-            _ if crate::model::prefill_attention_gemm(t) => {
+            _ if !cache.is_half() && crate::model::prefill_attention_gemm(t) => {
                 crate::model::attention_prefill(&q, cache, nh, t, start, at.window, None, &mut att)
             }
             _ => attention(&q, cache, nh, t, start, at.window, &mut att),

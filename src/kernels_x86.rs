@@ -691,16 +691,16 @@ pub unsafe fn q4_rows_t1(m: &crate::quant::Q4Matrix, xq: *const i8, xs: *const f
 ///
 /// # Safety
 /// The CPU has AVX2; `q` covers `hd` values, `keys` `(n - 1) * stride + hd`, `out` `n`.
-#[target_feature(enable = "avx2")]
-pub unsafe fn dots_avx2(q: *const f32, hd: usize, keys: *const f32, stride: usize, n: usize, out: *mut f32) {
+#[target_feature(enable = "avx2,f16c")]
+pub unsafe fn dots_avx2<T: crate::kernels::KvElem>(q: *const f32, hd: usize, keys: *const T, stride: usize, n: usize, out: *mut f32) {
     #[inline(always)]
-    unsafe fn pass<const K: usize>(q: *const f32, hd: usize, keys: *const f32, stride: usize, out: *mut f32) {
+    unsafe fn pass<T: crate::kernels::KvElem, const K: usize>(q: *const f32, hd: usize, keys: *const T, stride: usize, out: *mut f32) {
         let chunks = hd / 8;
         let mut acc = [_mm256_setzero_ps(); K];
         for i in 0..chunks {
             let qv = _mm256_loadu_ps(q.add(8 * i));
             for k in 0..K {
-                acc[k] = _mm256_add_ps(acc[k], _mm256_mul_ps(qv, _mm256_loadu_ps(keys.add(k * stride + 8 * i))));
+                acc[k] = _mm256_add_ps(acc[k], _mm256_mul_ps(qv, T::ld8(keys.add(k * stride + 8 * i))));
             }
         }
         for k in 0..K {
@@ -708,22 +708,22 @@ pub unsafe fn dots_avx2(q: *const f32, hd: usize, keys: *const f32, stride: usiz
             _mm256_storeu_ps(a.as_mut_ptr(), acc[k]);
             let mut s = a.iter().sum::<f32>();
             for i in chunks * 8..hd {
-                s += *q.add(i) * *keys.add(k * stride + i);
+                s += *q.add(i) * (*keys.add(k * stride + i)).f32();
             }
             *out.add(k) = s;
         }
     }
     let mut j = 0;
     while j + 8 <= n {
-        pass::<8>(q, hd, keys.add(j * stride), stride, out.add(j));
+        pass::<T, 8>(q, hd, keys.add(j * stride), stride, out.add(j));
         j += 8;
     }
     if j + 4 <= n {
-        pass::<4>(q, hd, keys.add(j * stride), stride, out.add(j));
+        pass::<T, 4>(q, hd, keys.add(j * stride), stride, out.add(j));
         j += 4;
     }
     while j < n {
-        pass::<1>(q, hd, keys.add(j * stride), stride, out.add(j));
+        pass::<T, 1>(q, hd, keys.add(j * stride), stride, out.add(j));
         j += 1;
     }
 }
@@ -737,7 +737,15 @@ pub unsafe fn dots_avx2(q: *const f32, hd: usize, keys: *const f32, stride: usiz
 /// # Safety
 /// [`avx2`] is true; `w` holds `rows` rows of `n` weights (`rows * n`), `values` covers
 /// `(n - 1) * stride + hd`, `out` is `rows * hd`.
-pub unsafe fn weighted_values(w: *const f32, rows: usize, n: usize, values: *const f32, stride: usize, hd: usize, out: *mut f32) -> usize {
+pub unsafe fn weighted_values<T: crate::kernels::KvElem>(
+    w: *const f32,
+    rows: usize,
+    n: usize,
+    values: *const T,
+    stride: usize,
+    hd: usize,
+    out: *mut f32,
+) -> usize {
     let wide = avx512();
     let mut r = 0;
     let mut done = 0;
@@ -751,16 +759,16 @@ pub unsafe fn weighted_values(w: *const f32, rows: usize, n: usize, values: *con
                 1
             };
             done = match g {
-                4 => weighted_avx512::<4>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
-                2 => weighted_avx512::<2>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
-                _ => weighted_avx512::<1>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
+                4 => weighted_avx512::<T, 4>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
+                2 => weighted_avx512::<T, 2>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
+                _ => weighted_avx512::<T, 1>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
             };
             g
         } else {
             let g = if rows - r >= 2 { 2 } else { 1 };
             done = match g {
-                2 => weighted_avx2::<2>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
-                _ => weighted_avx2::<1>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
+                2 => weighted_avx2::<T, 2>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
+                _ => weighted_avx2::<T, 1>(w.add(r * n), n, values, stride, hd, out.add(r * hd)),
             };
             g
         };
@@ -769,20 +777,22 @@ pub unsafe fn weighted_values(w: *const f32, rows: usize, n: usize, values: *con
     done
 }
 
-#[target_feature(enable = "avx512f,avx2")]
-unsafe fn weighted_avx512<const R: usize>(w: *const f32, n: usize, values: *const f32, stride: usize, hd: usize, out: *mut f32) -> usize {
+#[target_feature(enable = "avx512f,avx2,f16c")]
+unsafe fn weighted_avx512<T: crate::kernels::KvElem, const R: usize>(
+    w: *const f32,
+    n: usize,
+    values: *const T,
+    stride: usize,
+    hd: usize,
+    out: *mut f32,
+) -> usize {
     let z = _mm512_setzero_ps();
     let mut c = 0;
     while c + 64 <= hd {
         let mut acc = [[z; 4]; R];
         for j in 0..n {
             let p = values.add(j * stride + c);
-            let v = [
-                _mm512_loadu_ps(p),
-                _mm512_loadu_ps(p.add(16)),
-                _mm512_loadu_ps(p.add(32)),
-                _mm512_loadu_ps(p.add(48)),
-            ];
+            let v = [T::ld16(p), T::ld16(p.add(16)), T::ld16(p.add(32)), T::ld16(p.add(48))];
             for r in 0..R {
                 let x = _mm512_set1_ps(*w.add(r * n + j));
                 for q in 0..4 {
@@ -800,7 +810,7 @@ unsafe fn weighted_avx512<const R: usize>(w: *const f32, n: usize, values: *cons
     while c + 16 <= hd {
         let mut acc = [z; R];
         for j in 0..n {
-            let v = _mm512_loadu_ps(values.add(j * stride + c));
+            let v = T::ld16(values.add(j * stride + c));
             for r in 0..R {
                 acc[r] = _mm512_add_ps(acc[r], _mm512_mul_ps(_mm512_set1_ps(*w.add(r * n + j)), v));
             }
@@ -813,20 +823,22 @@ unsafe fn weighted_avx512<const R: usize>(w: *const f32, n: usize, values: *cons
     c
 }
 
-#[target_feature(enable = "avx2")]
-unsafe fn weighted_avx2<const R: usize>(w: *const f32, n: usize, values: *const f32, stride: usize, hd: usize, out: *mut f32) -> usize {
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn weighted_avx2<T: crate::kernels::KvElem, const R: usize>(
+    w: *const f32,
+    n: usize,
+    values: *const T,
+    stride: usize,
+    hd: usize,
+    out: *mut f32,
+) -> usize {
     let z = _mm256_setzero_ps();
     let mut c = 0;
     while c + 32 <= hd {
         let mut acc = [[z; 4]; R];
         for j in 0..n {
             let p = values.add(j * stride + c);
-            let v = [
-                _mm256_loadu_ps(p),
-                _mm256_loadu_ps(p.add(8)),
-                _mm256_loadu_ps(p.add(16)),
-                _mm256_loadu_ps(p.add(24)),
-            ];
+            let v = [T::ld8(p), T::ld8(p.add(8)), T::ld8(p.add(16)), T::ld8(p.add(24))];
             for r in 0..R {
                 let x = _mm256_set1_ps(*w.add(r * n + j));
                 for q in 0..4 {
@@ -844,7 +856,7 @@ unsafe fn weighted_avx2<const R: usize>(w: *const f32, n: usize, values: *const 
     while c + 8 <= hd {
         let mut acc = [z; R];
         for j in 0..n {
-            let v = _mm256_loadu_ps(values.add(j * stride + c));
+            let v = T::ld8(values.add(j * stride + c));
             for r in 0..R {
                 acc[r] = _mm256_add_ps(acc[r], _mm256_mul_ps(_mm256_set1_ps(*w.add(r * n + j)), v));
             }

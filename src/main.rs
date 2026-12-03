@@ -318,7 +318,8 @@ fn usage() -> ! {
          \x20 --efficiency-threads N  of the threads, N at background QoS (efficiency cores)\n\
          \x20 --mmap               map weights from disk instead of copying into RAM\n\
          \x20 --quant bf16|q8|q4   weight precision for streamed matmuls (default bf16)\n\
-         \x20 --kv-cache f32|f16|q8|auto  Inkling-2: how the attention caches store keys and values (default auto: f16 on Metal, else f32)\n\
+         \x20 --kv-cache f32|f16|q8|auto  how the attention caches store keys and values: Inkling-2 (default auto: f16 on\n\
+         \x20                      Metal, else f32), and Qwen / Llama models on the CPU (f32 or f16; default f32)\n\
          \x20 --preload            with --mmap, touch all weight pages before starting\n\
          \x20 --profile            print per-operation timing breakdown\n\
          \x20 --prefill-chunk N    tokens per prefill chunk (default 512 on CPU, 1024 with a GPU backend)\n\
@@ -2774,6 +2775,11 @@ fn run_qwen(mut args: Args) -> Result<()> {
     let eos = config::load_eos_ids(&args.model);
     let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
     let mut model = qwen::QwenModel::load(cfg, &files, args.quant)?;
+    match args.kv_cache {
+        Some(oxinfer::inkling::KvCache::Q8) => bail!("--kv-cache q8 is for Inkling-2 only (f32 or f16 here)"),
+        Some(kv) => model.set_kv_half(kv == oxinfer::inkling::KvCache::F16)?,
+        None => {}
+    }
     attach_loras(&args, &mut model)?;
     let tok = load_tokenizer(&args.model)?;
     let qwen2_fmt;

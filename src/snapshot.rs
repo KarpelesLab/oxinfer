@@ -500,7 +500,7 @@ pub trait SessionState {
 
 /// Writes a KV cache as the sections `name.k` and `name.v` (its `len` positions).
 pub(crate) fn write_kv<W: Write>(w: &mut SnapWriter<W>, name: &str, c: &crate::model::LayerCache) -> Result<()> {
-    let (k, v) = c.data();
+    let (k, v) = c.data_f32();
     w.f32s(&format!("{name}.k"), &k[..c.len * c.n_kv * c.hd])?;
     w.f32s(&format!("{name}.v"), &v[..c.len * c.n_kv * c.hd])?;
     if c.aux_dim > 0 {

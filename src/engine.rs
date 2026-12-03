@@ -114,9 +114,10 @@ pub struct EngineOptions {
     /// Maximum tokens in the conversation (prompt and replies); a turn that does not fit fails
     /// and replies stop at the limit. Key `max_context`. Default: unlimited.
     pub max_context: Option<usize>,
-    /// Inkling-2: how the attention caches store keys and values. Key `kv_cache` (`f32`,
-    /// `f16`, `q8`, `auto`). Default (None, `auto`): f16 on Metal, else f32 (exact); see
-    /// [`crate::inkling::KvCache::auto`].
+    /// How the attention caches store keys and values. Key `kv_cache` (`f32`, `f16`, `q8`,
+    /// `auto`). Inkling-2: default (None, `auto`) f16 on Metal, else f32 (exact); see
+    /// [`crate::inkling::KvCache::auto`]. Qwen and Llama models on the CPU: `f32` (the default)
+    /// or `f16` (see [`crate::qwen::QwenModel::set_kv_half`]).
     pub kv_cache: Option<crate::inkling::KvCache>,
     /// Qwen3.5/3.8: speculative decoding with the checkpoint's multi-token prediction layer
     /// (greedy and sampled; same output distribution). Also on, unless `draft` is set
@@ -2394,6 +2395,11 @@ impl Engine {
                     }
                     None => QwenModel::load(config::QwenConfig::load(&dir)?, files, opts.quant)?,
                 };
+                match opts.kv_cache {
+                    Some(crate::inkling::KvCache::Q8) => bail!("kv_cache=q8 is for Inkling-2 only (f32 or f16 here)"),
+                    Some(kv) => model.set_kv_half(kv == crate::inkling::KvCache::F16)?,
+                    None => {}
+                }
                 let c = &model.cfg;
                 let base = BaseCheck {
                     hidden_size: c.hidden_size,

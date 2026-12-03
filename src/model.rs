@@ -1568,7 +1568,7 @@ pub struct Model<'a> {
 /// `dst.extend_from_slice(src)` with the copy spread over the thread pool.
 /// Asks for the spare capacity of `b` on transparent huge pages (Linux; a hint, ignored where
 /// the system has none or for small buffers).
-fn advise_huge(b: &mut Vec<f32>) {
+fn advise_huge<T>(b: &mut Vec<T>) {
     #[cfg(target_os = "linux")]
     {
         const HUGE: usize = 2 << 20;
@@ -1576,8 +1576,9 @@ fn advise_huge(b: &mut Vec<f32>) {
             fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
         }
         const MADV_HUGEPAGE: i32 = 14;
-        let start = b.as_mut_ptr() as usize + b.len() * 4;
-        let end = b.as_mut_ptr() as usize + b.capacity() * 4;
+        let sz = std::mem::size_of::<T>();
+        let start = b.as_mut_ptr() as usize + b.len() * sz;
+        let end = b.as_mut_ptr() as usize + b.capacity() * sz;
         let (a, z) = (start.next_multiple_of(HUGE), end / HUGE * HUGE);
         if z > a {
             // SAFETY: advice on whole pages of memory this Vec owns; it does not change contents.
@@ -1634,10 +1635,74 @@ fn par_extend_f16(dst: &mut Vec<f32>, src: &[half::f16]) {
     unsafe { dst.set_len(old + n) };
 }
 
+/// Rows of f32 `src` appended to `dst` rounded to half (to nearest even), converted by all
+/// threads when there are many.
+fn extend_half(dst: &mut Vec<half::f16>, src: &[f32]) {
+    const CHUNK: usize = 1 << 15;
+    dst.reserve(src.len());
+    let old = dst.len();
+    let n = src.len();
+    let d = dst.spare_capacity_mut().as_mut_ptr() as usize;
+    let job = |i: usize| {
+        let a = i * CHUNK;
+        let len = CHUNK.min(n - a);
+        // SAFETY: chunk `i` of the reserved spare capacity, written by this job only.
+        let out = unsafe { std::slice::from_raw_parts_mut((d as *mut half::f16).add(a), len) };
+        half::slice::HalfFloatSliceExt::convert_from_f32_slice(out, &src[a..a + len]);
+    };
+    if n <= CHUNK {
+        if n > 0 {
+            job(0);
+        }
+    } else {
+        crate::pool::run(n.div_ceil(CHUNK), &job);
+    }
+    // SAFETY: every element of the extension was written above.
+    unsafe { dst.set_len(old + n) };
+}
+
+/// The keys and values of a [`LayerCache`] as stored (`T`: f32, or half for a half cache),
+/// `[len, n_kv, hd]` each.
+#[derive(Clone, Copy)]
+pub(crate) struct KvView<'a, T> {
+    k: &'a [T],
+    v: &'a [T],
+    n_kv: usize,
+    hd: usize,
+}
+
+impl<'a, T> KvView<'a, T> {
+    #[inline(always)]
+    pub(crate) fn k_at(&self, pos: usize, kvh: usize) -> &'a [T] {
+        let o = (pos * self.n_kv + kvh) * self.hd;
+        &self.k[o..o + self.hd]
+    }
+    #[inline(always)]
+    pub(crate) fn v_at(&self, pos: usize, kvh: usize) -> &'a [T] {
+        let o = (pos * self.n_kv + kvh) * self.hd;
+        &self.v[o..o + self.hd]
+    }
+    /// The keys of KV head `kvh` from position `pos` on: one every `n_kv * hd` values.
+    #[inline(always)]
+    pub(crate) fn k_from(&self, pos: usize, kvh: usize) -> &'a [T] {
+        &self.k[(pos * self.n_kv + kvh) * self.hd..]
+    }
+    /// The values of KV head `kvh` from position `pos` on: one every `n_kv * hd` values.
+    #[inline(always)]
+    pub(crate) fn v_from(&self, pos: usize, kvh: usize) -> &'a [T] {
+        &self.v[(pos * self.n_kv + kvh) * self.hd..]
+    }
+}
+
 #[derive(Clone)]
 pub struct LayerCache {
     k: Vec<f32>,
     v: Vec<f32>,
+    /// A half cache's keys and values (`kv_cache=f16`), in place of `k` and `v`, which then stay
+    /// empty: written rounded to nearest, read by the attention kernels widened exactly.
+    kh: Vec<half::f16>,
+    vh: Vec<half::f16>,
+    half: bool,
     pub n_kv: usize,
     pub hd: usize,
     pub len: usize,
@@ -1655,6 +1720,9 @@ impl LayerCache {
         Self {
             k: Vec::new(),
             v: Vec::new(),
+            kh: Vec::new(),
+            vh: Vec::new(),
+            half: false,
             n_kv,
             hd,
             len: 0,
@@ -1663,9 +1731,44 @@ impl LayerCache {
             kept: 0,
         }
     }
+    /// An empty cache storing half keys and values (see [`Self::is_half`]) when `half`.
+    pub(crate) fn new_with(n_kv: usize, hd: usize, half: bool) -> Self {
+        Self {
+            half,
+            ..Self::new(n_kv, hd)
+        }
+    }
+    /// Whether keys and values are stored as half (`kv_cache=f16`): the f32 accessors
+    /// ([`Self::k_at`], [`Self::data`], ...) are then not available, and only the attention of
+    /// [`attention_ext`] / [`attention_rows`] reads it ([`Self::view_half`]).
+    pub fn is_half(&self) -> bool {
+        self.half
+    }
+    /// The f32 rows (of a cache that is not half).
+    #[inline]
+    pub(crate) fn view(&self) -> KvView<'_, f32> {
+        assert!(!self.half, "a half KV cache read as f32");
+        KvView {
+            k: &self.k,
+            v: &self.v,
+            n_kv: self.n_kv,
+            hd: self.hd,
+        }
+    }
+    /// The half rows (of a half cache).
+    #[inline]
+    pub(crate) fn view_half(&self) -> KvView<'_, half::f16> {
+        assert!(self.half, "an f32 KV cache read as half");
+        KvView {
+            k: &self.kh,
+            v: &self.vh,
+            n_kv: self.n_kv,
+            hd: self.hd,
+        }
+    }
     /// Bytes of memory it holds (its allocated rows).
     pub fn heap_bytes(&self) -> usize {
-        (self.k.capacity() + self.v.capacity() + self.aux.capacity()) * 4
+        (self.k.capacity() + self.v.capacity() + self.aux.capacity()) * 4 + (self.kh.capacity() + self.vh.capacity()) * 2
     }
     /// A cache holding `k` and `v` (`[len, n_kv, hd]` each).
     #[cfg(target_arch = "aarch64")]
@@ -1699,6 +1802,15 @@ impl LayerCache {
         // Up to a power of two of positions: the decode steps after the prompt append to it
         // without moving it (a move of a 512-token prompt's 144 MB took ~20 ms of a step).
         let want = (self.len + rows + 1).next_power_of_two() * row;
+        if self.half {
+            for b in [&mut self.kh, &mut self.vh] {
+                if b.capacity() < want {
+                    b.reserve_exact(want - b.len());
+                    advise_huge(b);
+                }
+            }
+            return;
+        }
         for b in [&mut self.k, &mut self.v] {
             if b.capacity() >= want {
                 continue;
@@ -1713,7 +1825,12 @@ impl LayerCache {
         allow(dead_code)
     )]
     pub(crate) fn room(&self) -> usize {
-        self.k.capacity().min(self.v.capacity()) / (self.n_kv * self.hd).max(1)
+        let cap = if self.half {
+            self.kh.capacity().min(self.vh.capacity())
+        } else {
+            self.k.capacity().min(self.v.capacity())
+        };
+        cap / (self.n_kv * self.hd).max(1)
     }
     /// [`Self::push`] of `t` rows into each of several caches (a device step's keys and values of
     /// every layer), copied in one parallel region over all of them. (CUDA only.)
@@ -1723,6 +1840,7 @@ impl LayerCache {
         // (destination, source, length) of every chunk of every copy.
         let mut jobs: Vec<(usize, usize, usize)> = Vec::new();
         for (c, k, v) in items.iter_mut() {
+            assert!(!c.half, "a device step into a half KV cache");
             debug_assert_eq!(k.len(), t * c.n_kv * c.hd);
             for (dst, src) in [(&mut c.k, *k), (&mut c.v, *v)] {
                 dst.reserve(src.len());
@@ -1754,6 +1872,7 @@ impl LayerCache {
         allow(dead_code)
     )]
     pub(crate) fn stage(&mut self, t: usize) -> (*mut f32, *mut f32) {
+        assert!(!self.half, "a device step into a half KV cache");
         let n = t * self.n_kv * self.hd;
         self.k.reserve(n);
         self.v.reserve(n);
@@ -1783,7 +1902,10 @@ impl LayerCache {
     }
     pub(crate) fn push(&mut self, k: &[f32], v: &[f32], t: usize) {
         debug_assert_eq!(k.len(), t * self.n_kv * self.hd);
-        if k.len() >= 1 << 17 {
+        if self.half {
+            extend_half(&mut self.kh, k);
+            extend_half(&mut self.vh, v);
+        } else if k.len() >= 1 << 17 {
             // A prefill chunk's rows (from a device): copied by all threads.
             par_extend(&mut self.k, k);
             par_extend(&mut self.v, v);
@@ -1800,37 +1922,60 @@ impl LayerCache {
     )]
     pub(crate) fn push_f16(&mut self, k: &[half::f16], v: &[half::f16], t: usize) {
         debug_assert_eq!(k.len(), t * self.n_kv * self.hd);
-        par_extend_f16(&mut self.k, k);
-        par_extend_f16(&mut self.v, v);
+        if self.half {
+            self.kh.extend_from_slice(k);
+            self.vh.extend_from_slice(v);
+        } else {
+            par_extend_f16(&mut self.k, k);
+            par_extend_f16(&mut self.v, v);
+        }
         self.len += t;
     }
     #[inline(always)]
     pub fn k_at(&self, pos: usize, kvh: usize) -> &[f32] {
+        debug_assert!(!self.half, "a half KV cache read as f32");
         let o = (pos * self.n_kv + kvh) * self.hd;
         &self.k[o..o + self.hd]
     }
     /// The keys of KV head `kvh` from position `pos` on: one every `n_kv * hd` values.
     #[inline(always)]
     pub fn k_from(&self, pos: usize, kvh: usize) -> &[f32] {
+        assert!(!self.half, "a half KV cache read as f32");
         &self.k[(pos * self.n_kv + kvh) * self.hd..]
     }
     /// The values of KV head `kvh` from position `pos` on: one every `n_kv * hd` values.
     #[inline(always)]
     pub fn v_from(&self, pos: usize, kvh: usize) -> &[f32] {
+        assert!(!self.half, "a half KV cache read as f32");
         &self.v[(pos * self.n_kv + kvh) * self.hd..]
     }
     #[inline(always)]
     pub fn v_at(&self, pos: usize, kvh: usize) -> &[f32] {
+        debug_assert!(!self.half, "a half KV cache read as f32");
         let o = (pos * self.n_kv + kvh) * self.hd;
         &self.v[o..o + self.hd]
     }
-    /// All cached keys and values (`[len, n_kv, hd]` each).
+    /// All cached keys and values (`[len, n_kv, hd]` each), of a cache that is not half.
     pub fn data(&self) -> (&[f32], &[f32]) {
+        assert!(!self.half, "a half KV cache read as f32");
         (&self.k, &self.v)
+    }
+    /// All cached keys and values as f32 (widened from a half cache).
+    pub(crate) fn data_f32(&self) -> (std::borrow::Cow<'_, [f32]>, std::borrow::Cow<'_, [f32]>) {
+        if !self.half {
+            return (self.k.as_slice().into(), self.v.as_slice().into());
+        }
+        let wide = |h: &[half::f16]| {
+            let mut o = vec![0f32; h.len()];
+            half::slice::HalfFloatSliceExt::convert_to_f32_slice(h, &mut o);
+            std::borrow::Cow::Owned(o)
+        };
+        (wide(&self.kh), wide(&self.vh))
     }
     /// Overwrites the value row of KV head `kvh` at cached position `pos` (a device copy then
     /// syncs again from there).
     pub(crate) fn set_v(&mut self, pos: usize, kvh: usize, row: &[f32]) {
+        assert!(!self.half, "a half KV cache written as f32");
         let o = (pos * self.n_kv + kvh) * self.hd;
         self.v[o..o + self.hd].copy_from_slice(row);
         self.kept = self.kept.min(pos);
@@ -1840,6 +1985,8 @@ impl LayerCache {
         if len < self.len {
             self.k.truncate(len * self.n_kv * self.hd);
             self.v.truncate(len * self.n_kv * self.hd);
+            self.kh.truncate(len * self.n_kv * self.hd);
+            self.vh.truncate(len * self.n_kv * self.hd);
             self.len = len;
         }
         self.aux.truncate(len * self.aux_dim);
@@ -2960,6 +3107,28 @@ pub(crate) fn attention_ext(
     out: &mut [f32],
 ) {
     let _timer = prof::start(Cat::Attention);
+    if cache.is_half() {
+        attention_kv(q, cache, cache.view_half(), nh, t, start, window, causal, ext, out)
+    } else {
+        attention_kv(q, cache, cache.view(), nh, t, start, window, causal, ext, out)
+    }
+}
+
+/// [`attention_ext`] over the rows `kv` of `cache` as stored (f32, or half widened as loaded:
+/// the same arithmetic on the values the cache holds).
+#[allow(clippy::too_many_arguments)]
+fn attention_kv<T: crate::kernels::KvElem>(
+    q: &[f32],
+    cache: &LayerCache,
+    kv: KvView<'_, T>,
+    nh: usize,
+    t: usize,
+    start: usize,
+    window: Option<usize>,
+    causal: bool,
+    ext: Option<&[usize]>,
+    out: &mut [f32],
+) {
     let hd = cache.hd;
     let n_kv = cache.n_kv;
     let rep = nh / n_kv;
@@ -2989,10 +3158,10 @@ pub(crate) fn attention_ext(
                 let lo = lo_of(ti);
                 let qb = (ti * nh + kvh * rep) * hd;
                 let qs: Vec<&[f32]> = (0..rep).map(|r| &q[qb + r * hd..qb + (r + 1) * hd]).collect();
-                crate::attn::score_rows(&qs, keys, &|j| cache.k_at(lo + j, kvh), None, sc);
+                crate::attn::score_rows(&qs, keys, &|j| kv.k_at(lo + j, kvh), None, sc);
             },
             &|_, _, row| softmax_inplace(row),
-            &|u, j| cache.v_at(lo_of(u / n_kv) + j, u % n_kv),
+            &|u, j| kv.v_at(lo_of(u / n_kv) + j, u % n_kv),
             &|u, r| ((u / n_kv) * nh + (u % n_kv) * rep + r) * hd,
             out,
         );
@@ -3000,7 +3169,7 @@ pub(crate) fn attention_ext(
     }
     let group = if t * n_kv >= threads { rep } else { 1 };
     #[cfg(target_arch = "aarch64")]
-    if par && group == rep && t >= PREFILL_ATTN_MIN && crate::kernels::attn_neon() && !crate::kernels::attn_unblocked() {
+    if T::F32 && par && group == rep && t >= PREFILL_ATTN_MIN && crate::kernels::attn_neon() && !crate::kernels::attn_unblocked() {
         debug_assert!((0..t).all(|ti| hi_of(ti) <= cache.len));
         return attention_blocked(q, cache, nh, t, &lo_of, &hi_of, out);
     }
@@ -3025,7 +3194,7 @@ pub(crate) fn attention_ext(
         let mut scores = vec![0f32; group * n];
         if n > 0 {
             // Each head against its keys (`dot`'s bits, several keys in flight on x86-64).
-            let keys = cache.k_from(lo, kvh);
+            let keys = kv.k_from(lo, kvh);
             for h in 0..group {
                 crate::kernels::dots(
                     &q[qbase + h * hd..qbase + (h + 1) * hd],
@@ -3044,7 +3213,7 @@ pub(crate) fn attention_ext(
             o.fill(0.0);
         } else {
             // Each head's value rows added in key order (the bits of an `axpy` per key).
-            crate::kernels::weighted_values(&scores, cache.v_from(lo, kvh), n_kv * hd, hd, o);
+            crate::kernels::weighted_values(&scores, kv.v_from(lo, kvh), n_kv * hd, hd, o);
         }
     };
     if par {
@@ -3084,23 +3253,31 @@ pub(crate) fn attention_rows(q: &[f32], caches: &[&LayerCache], nh: usize, windo
         let lo = window.map(|w| (qpos + 1).saturating_sub(w)).unwrap_or(0);
         let n = qpos + 1 - lo;
         let qbase = (i * nh + h0) * hd;
-        let mut scores = vec![0f32; group * n];
-        let keys = cache.k_from(lo, kvh);
-        for h in 0..group {
-            crate::kernels::dots(
-                &q[qbase + h * hd..qbase + (h + 1) * hd],
-                keys,
-                n_kv * hd,
-                &mut scores[h * n..(h + 1) * n],
-            );
-        }
-        for h in 0..group {
-            softmax_inplace(&mut scores[h * n..(h + 1) * n]);
-        }
         // SAFETY: tasks write disjoint [group*hd] ranges of `out`.
         let o = unsafe { std::slice::from_raw_parts_mut(op.get().add(qbase), group * hd) };
-        crate::kernels::weighted_values(&scores, cache.v_from(lo, kvh), n_kv * hd, hd, o);
+        let q = &q[qbase..qbase + group * hd];
+        if cache.is_half() {
+            attend_row(q, cache.view_half(), lo, n, kvh, o);
+        } else {
+            attend_row(q, cache.view(), lo, n, kvh, o);
+        }
     });
+}
+
+/// The query heads `q` (`[group, hd]`) sharing KV head `kvh` against its `n` keys from position
+/// `lo` of `kv`, into `o` (`[group, hd]`): a task of [`attention_rows`].
+fn attend_row<T: crate::kernels::KvElem>(q: &[f32], kv: KvView<'_, T>, lo: usize, n: usize, kvh: usize, o: &mut [f32]) {
+    let (hd, stride) = (kv.hd, kv.n_kv * kv.hd);
+    let group = q.len() / hd;
+    let mut scores = vec![0f32; group * n];
+    let keys = kv.k_from(lo, kvh);
+    for h in 0..group {
+        crate::kernels::dots(&q[h * hd..(h + 1) * hd], keys, stride, &mut scores[h * n..(h + 1) * n]);
+    }
+    for h in 0..group {
+        softmax_inplace(&mut scores[h * n..(h + 1) * n]);
+    }
+    crate::kernels::weighted_values(&scores, kv.v_from(lo, kvh), stride, hd, o);
 }
 
 /// Fewest keys (a query's last) for which few-token attention with grouped heads takes the
@@ -3510,6 +3687,62 @@ mod tests {
             attention_rows(&q, &caches.iter().collect::<Vec<_>>(), nh, window, &mut got);
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&got), bits(&want), "{nh} heads on {n_kv}, lengths {lens:?}, window {window:?}");
+        }
+    }
+
+    /// A half cache gives the bits of an f32 cache that holds the same half-rounded values, on
+    /// every path of [`attention_ext`] (a task per head or per KV head, the shared-row kernel
+    /// past [`SHARED_MIN_KEYS`] keys, prompt chunks, windows, head sizes with tails) and of
+    /// [`attention_rows`].
+    #[test]
+    fn half_cache_matches_f32_cache_of_rounded_values() {
+        crate::pool::init(4);
+        let mut seed = 31u64;
+        let mut r = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) % 2001) as f32 / 1000.0 - 1.0
+        };
+        let round = |v: &[f32]| v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect::<Vec<f32>>();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (nh, n_kv, hd, start, t, window) in [
+            (8usize, 2usize, 64usize, 0usize, 1usize, None),
+            (8, 2, 64, 1500, 1, None),
+            (8, 8, 64, 2000, 1, None),
+            (4, 1, 72, 40, 1, Some(16usize)),
+            (16, 2, 128, 17, 40, None),
+            (6, 2, 20, 300, 9, Some(100)),
+            (8, 2, 256, 1100, 3, None),
+        ] {
+            let n = start + t;
+            let k: Vec<f32> = (0..n * n_kv * hd).map(|_| r()).collect();
+            let v: Vec<f32> = (0..n * n_kv * hd).map(|_| r()).collect();
+            let mut full = LayerCache::new(n_kv, hd);
+            full.push(&round(&k), &round(&v), n);
+            let mut half = LayerCache::new_with(n_kv, hd, true);
+            // In two pushes, as a prompt then a step.
+            let s = start * n_kv * hd;
+            half.push(&k[..s], &v[..s], start);
+            half.push(&k[s..], &v[s..], t);
+            assert!(half.is_half() && half.len == n);
+            let q: Vec<f32> = (0..t * nh * hd).map(|_| 0.2 * r()).collect();
+            let (mut want, mut got) = (vec![f32::NAN; q.len()], vec![f32::NAN; q.len()]);
+            attention(&q, &full, nh, t, start, window, &mut want);
+            attention(&q, &half, nh, t, start, window, &mut got);
+            assert_eq!(
+                bits(&got),
+                bits(&want),
+                "{nh} heads on {n_kv} of {hd}, {t} after {start}, window {window:?}"
+            );
+            if t == 1 {
+                let mut got = vec![f32::NAN; q.len()];
+                attention_rows(&q, &[&half], nh, window, &mut got);
+                assert_eq!(bits(&got), bits(&want), "rows: {nh} heads on {n_kv} of {hd}, {start} keys");
+            }
+            let (fk, fv) = full.data();
+            let (hk, hv) = half.data_f32();
+            assert!(bits(fk) == bits(&hk) && bits(fv) == bits(&hv));
+            half.truncate(start);
+            assert_eq!(half.data_f32().0.len(), s);
         }
     }
 
