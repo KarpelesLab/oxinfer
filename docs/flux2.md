@@ -239,6 +239,40 @@ where oxinfer's takes 1.8 s and 7 s: the decoder (shared with [MOSS-Image](moss-
 float32 weights kept exact) is slow here, over a quarter of a 1024x1024 run. Why was not looked
 into.
 
+### On CUDA
+
+The transformer runs as one device plan per pass on CUDA: [FLUX.1](flux.md#whole-passes-on-cuda)'s
+(`src/cuda_flux.rs`, `crate::gpu::dit::FluxModel` with `swiglu`), with a SwiGLU kernel beside
+its GELU one (`fx_swiglu`: the feed-forward's first layer writes the gate rows then the value
+rows, the second layer and the single blocks' output projection read half that width), the
+three shared modulation vectors repeated into its per-block table (computed once a pass), no
+biases (its zero run), the text entering already embedded as Qwen-Image's does, and the
+reference tokens as more image tokens. Its products take the default split operands (float32
+results to rounding); `OXINFER_FLUX_INPUTS=half` gives single halves. `OXINFER_FLUX_DEVICE_PASS=0`
+keeps the per-operation path (every matmul and attention a round trip through host memory,
+which is what ran before). The text encoder runs first and is dropped before the first step,
+so the 7.8 GB transformer has the card to itself; the VAE decoded on the device before this
+already ([`src/sd/vae/dev.rs`](stable-diffusion.md)).
+
+December 2026, one RTX 5080 (16 GB, 2.5 GB of it used by the desktop) beside the CPU above,
+shared with other jobs; `oxinfer --model black-forest-labs/FLUX.2-klein-4B --device cuda -p "a
+red fox sitting in a snowy forest, holding a wooden sign that says FLUX" --seed 42`, 4 steps,
+the weights in the page cache, before and after interleaved:
+
+| Size | | text | denoise (per pass) | VAE decode | wall |
+|---|---|---|---|---|---|
+| 512x512 | per operation | 1.3-1.4 s | 18.3-18.5 s (4.57-4.62 s) | 0.2 s | 21.3-21.8 s |
+| | whole passes | 1.3-1.4 s | 2.6 s (0.43 s on the device) | 0.2 s | 5.7-6.1 s |
+| 1024x1024 | per operation | 1.5 s | 60.6 s (15.2 s) | 0.9 s | 64.8 s |
+| | whole passes | 1.3-1.4 s | 6.6-6.8 s (1.42 s on the device) | 1.0 s | 10.6-11.2 s |
+
+The first pass also uploads the transformer's weights (about 1 s of the denoise). The images
+of the two paths differ by at most 1 of 255 in any value (81.6 dB at 512x512, 80.0 dB at
+1024x1024; 0.05% and 0.07% of the values differ). A small random network with SwiGLU MLPs
+(`cuda::flux::tests::swiglu_passes_match_definition`) passes the same bounds against a float64
+evaluation as the GELU one (relative L2 under 2e-5 with split operands, 5e-3 with halves, with
+and without Chroma's mask).
+
 ## What is not supported
 
 - FLUX.2 [dev] (its Mistral text encoder; see the table above) and its prompt upsampling.
@@ -249,17 +283,7 @@ into.
   (`--strength`), and the key-value cache variant for references (`Flux2KleinKVPipeline`): the
   references run through every pass.
 - Batches: one image per pass (`n` on the server runs one after the other).
-- A GPU: nothing here was run on one (the machine's GPU was in use by other work). With a device
-  active the shared kernels would take the matmuls and the attention one operation at a time;
-  that was not tried, and `--device cpu` is what every number above is for. There is no
-  whole-pass device plan for this transformer. The CUDA plan of
-  [FLUX.1](flux.md#whole-passes-on-cuda) (`crate::gpu::dit::FluxModel`) is the base for one: the
-  blocks, the QK norms, the rotary tables (cos / sin per token, whatever the axes) and the
-  row-split fused matrices are in the form it takes, the text can enter already embedded as
-  Qwen-Image's does, 512 text tokens satisfy its multiple-of-128 rule for single blocks, and
-  reference tokens are more image tokens. It would need a SwiGLU kernel beside its GELU one
-  (the feed-forward's first layer twice as wide as what the second reads), its kernels checked
-  for layers without a bias, and the three shared modulation vectors repeated into its
-  per-block table. The bf16 transformer is 7.8 GB and the text encoder 8.0 GB: on a 16 GB card
-  the text encoder would have to run first and leave, or stay on the CPU.
+- A whole-pass plan on Metal: Metal's FLUX.1 plan has no SwiGLU kernel and declines these
+  passes (the shared kernels then take the matmuls and the attention one operation at a time;
+  not timed).
 - The C API.

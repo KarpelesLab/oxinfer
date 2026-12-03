@@ -6428,9 +6428,9 @@ SDXL-Turbo, 87.2 dB SDXL base; Qwen-Image's two paths: 58.9 dB apart, at most 7 
 
 What is still slow, by what the runs above spend:
 
-- **The SD / SDXL UNet** has no whole-pass plan on CUDA: 4.75 s per 1024x1024 SDXL pass, each
+- **The SD / SDXL UNet** had no whole-pass plan on CUDA: 4.75 s per 1024x1024 SDXL pass, each
   convolution, linear layer and attention a round trip through host memory (half of the 57 s is
-  copying results back). Metal's plan (`gpu::unet::Session`) is not written for CUDA.
+  copying results back). It has one now (next section).
 - **T5**: 3.3 to 4.8 s a prompt, layer by layer with the weights visiting the card, the
   attention and norms on the CPU; `--device cpu` encodes in 2.8 to 2.9 s warm. It is the largest
   stage of an SD 3 run now (3.5 s of 9.4 s) and the second of a FLUX.1 run. CUDA has no T5
@@ -6443,6 +6443,53 @@ What is still slow, by what the runs above spend:
 Not run in this round: the video pipelines (MiniMax-H3 has its own CUDA engine; LTX-2.5 and
 LongCat-Video were not timed), OmniGen2, Step1X-Edit, BAGEL, Janus, MOSS-Image and
 Nemotron-Image on CUDA, FLUX.1 Kontext with the bf16 transformer, any card other than this one.
+
+### Round 2: the SD / SDXL UNet and FLUX.2 [klein] as device plans (December 2026)
+
+The same RTX 5080 (2.5 GB of it used by the desktop), the machine shared with other agents'
+builds and GPU jobs; every timed run held the machine's lock for heavy jobs, the binaries
+before and after alternated, two runs each where a range is given (one where a single value
+is). Release builds; "before" is 3e72d6a (v0.0.31). Same commands as above (`--seed 42`,
+the golden-retriever prompt for SD; FLUX.2's own prompt, see [FLUX.2](flux2.md#on-cuda)).
+
+| Pipeline | | load | text | denoise (per pass) | VAE decode | wall |
+|---|---|---|---|---|---|---|
+| SD-Turbo, 512x512, 1 step | before | 2.3-3.0 s | 0.11-0.13 s | 0.79-0.80 s | 0.21-0.22 s | 4.7-5.2 s |
+| | UNet plan | 2.4-2.5 s | 0.11-0.13 s | 0.16-0.18 s (55 ms on the device) | 0.23-0.24 s | 3.9-4.2 s |
+| SDXL-Turbo, 512x512, 4 steps | before | 5.5-6.6 s | 0.33-0.34 s | 5.41-5.61 s (1.35-1.40 s) | 0.22-0.27 s | 12.9-13.8 s |
+| | UNet plan | 5.3-5.5 s | 0.32-0.33 s | 0.88-0.95 s (0.22-0.24 s; 104 ms on the device) | 0.24-0.27 s | 8.0-8.3 s |
+| SDXL base 1.0, 1024x1024, 6 guided steps (12 passes) | before | 5.2-5.6 s | 0.29-0.31 s | 58.4-62.5 s (4.87-5.21 s) | 0.94-0.96 s | 66.4-71.0 s |
+| | UNet plan | 6.0-6.2 s | 0.27-0.30 s | 4.00-4.03 s (0.33-0.34 s; 602 ms a batch of two on the device) | 0.94-0.97 s | 12.7-12.8 s |
+| FLUX.2 [klein] 4B bf16, 512x512, 4 steps | before | 0.2-0.3 s | 1.3-1.4 s | 18.3-18.5 s (4.57-4.62 s) | 0.2 s | 21.3-21.8 s |
+| | whole passes | 0.2-0.3 s | 1.3-1.4 s | 2.6 s (0.43 s on the device) | 0.2 s | 5.7-6.1 s |
+| FLUX.2 [klein] 4B bf16, 1024x1024, 4 steps | before | | 1.5 s | 60.6 s (15.2 s) | 0.9 s | 64.8 s |
+| | whole passes | | 1.3-1.4 s | 6.6-6.8 s (1.42 s on the device) | 1.0 s | 10.6-11.2 s |
+
+Every before / after pair of images differs by at most 1 of 255 in any value (SD-Turbo 77.6 dB,
+SDXL-Turbo 76.1 dB, SDXL base 79.1 dB, FLUX.2 81.6 dB at 512x512 and 80.0 dB at 1024x1024).
+
+- **The UNet** ([Stable Diffusion](stable-diffusion.md), "The UNet as one device plan on CUDA";
+  `src/cuda_unet.rs`): Metal's pass graph (`gpu::unet::Session`) run with the activations on
+  the device, the convolutions as the FLUX.1 plan's split GEMM over tap rows written by one
+  kernel with the group norm, SiLU and upsampling folded in, FLUX.1's flash attention with
+  heads padded to 64 or 128. Its profile on the SDXL base batch (`OXINFER_GPU_PROFILE=1`): GEMMs
+  464 ms, attention 86 ms, norms and tap rows 34 ms, the rest 22 ms. SD 1.5 (heads of 160 at its
+  lowest level) is declined and keeps the per-operation path; no SD 1.5 checkpoint was at hand
+  to time it.
+- **FLUX.2 [klein]** ([FLUX.2](flux2.md#on-cuda)): FLUX.1's whole-pass plan with a SwiGLU
+  kernel, the shared modulations repeated per block, the text entering embedded. The first
+  pass also uploads the 7.8 GB of weights (about 1 s).
+
+- **Loading** float32 SD / SDXL checkpoints: the tensors are read, converted, reordered and
+  rounded to bf16 on the thread pool instead of one thread (bit-identical weights). Under one
+  hold of the lock, alternating, after a warm-up: SD-Turbo 3.4-7.4 -> 2.2-2.4 s, SDXL-Turbo
+  6.9-8.4 -> 3.9-4.6 s, SDXL base 6.7-7.9 -> 3.9-4.2 s (the "load" column of the table above
+  is before this change).
+
+What this leaves, by what the runs above spend: loading (still the largest stage of a Turbo
+run: the reading itself and what stays serial), the UNet's GEMMs with split operands (single
+halves, as Metal's plan takes them, would roughly halve them and move the images; not done),
+FLUX.2's text encoder (1.3-1.4 s), and T5 (unchanged, see above).
 
 ## Video generation on the CPU (MiniMax-H3 / Sulphur-3)
 

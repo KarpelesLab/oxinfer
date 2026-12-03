@@ -423,8 +423,9 @@ machine shared with other jobs). The VAE decodes and encodes with its activation
 device (`src/sd/vae/dev.rs`: the convolutions on the tensor cores with the activations as pairs
 of halves scaled per frame, so the original SDXL VAE needs no fix; group norms with float64
 statistics; the mid block's attention product on the host; `OXINFER_SD_VAE_GPU=0` for the
-per-layer path it replaced). The UNet has no whole-pass plan on CUDA: each convolution, linear
-layer and attention is a round trip through host memory, which is where the time below goes
+per-layer path it replaced). The UNet had no whole-pass plan on CUDA then (it has one now, see
+below): each convolution, linear layer and attention was a round trip through host memory, which
+is where the time below goes
 (`--profile` on the SDXL base run: 34 s in convolutions, 15 s in attention and 7 s in linear
 layers of the 57 s, 28 s of all that copying results back). As the CLI reports the stages,
 `oxinfer --model MODEL --device cuda -p "a photograph of a golden retriever on a farmhouse
@@ -445,8 +446,63 @@ The SDXL-Turbo "after" row is from a build without LTO (the `ci` profile), the o
 release builds. The images before and after differ by at most 1 of 255 in any value (87.0 to 89.2 dB for the
 three Turbo runs; SDXL base 87.2 dB). Loading is now the largest stage of a Turbo run: the
 float32 checkpoints are read and rounded to bf16 (3.5 GB for SD-Turbo's UNet, 10.3 GB for
-SDXL's). What remains slow is the UNet: a whole-pass plan like Metal's (`gpu::unet::Session`)
-is not written for CUDA.
+SDXL's). What remained slow was the UNet; it now has a whole-pass plan on CUDA too (below).
+
+**The UNet as one device plan on CUDA** (`src/cuda_unet.rs`, `cuda_unet.cu`; same machine,
+December 2026). The pass graph Metal's plan takes (`gpu::unet::Session`: convolutions,
+concatenations, spatial transformers, for the guidance branches of a step in one batch) runs
+with every activation in device buffers; a pass uploads its latents, text contexts and
+constants (norm gains, biases, the ResNets' time-embedding biases) and downloads the
+prediction. The products are the split GEMM of the FLUX.1 plan (`gemmi_K`: the bf16 weights as
+stored, float32 input rows as pairs of halves, float32 sums); a convolution is that GEMM over
+rows of its taps, written by one kernel that also applies the group norm (its
+statistics summed in float64), the SiLU and the 2x nearest upsampling in front of it. The
+attention is FLUX.1's flash kernel over pairs of halves, heads padded with zeros to 64 or 128
+channels (heads wider than 128, SD 1.5's 160 at its lowest level, are declined), the text's
+keys in planes as long as the longer of the queries and the keys (SD 2's 8x8 level has 64
+queries and 77 keys). Layer norms, GEGLU (erf), biases and residuals are small kernels between
+the products. Declined, the per-operation path runs as before: a layer not in bf16 or without
+a device copy, an activation of 32768 or more (the halves' range), a VAE attention op, not
+enough device memory, `OXINFER_GPU_CHECK=1` / exact mode, and `OXINFER_SD_UNET_GPU=0`.
+
+Before and after, interleaved (two runs each; the same command as above, `--profile`):
+
+| | load | text | denoise (per UNet pass) | VAE decode | wall |
+|---|---|---|---|---|---|
+| SD-Turbo, 512x512, 1 step, before | 2.3-3.0 s | 0.11-0.13 s | 0.79-0.80 s | 0.21-0.22 s | 4.7-5.2 s |
+| after (55 ms on the device) | 2.4-2.5 s | 0.11-0.13 s | 0.16-0.18 s | 0.23-0.24 s | 3.9-4.2 s |
+| SDXL-Turbo, 512x512, 4 steps, before | 5.5-6.6 s | 0.33-0.34 s | 5.41-5.61 s (1.35-1.40 s) | 0.22-0.27 s | 12.9-13.8 s |
+| after (103.5 ms a pass on the device) | 5.3-5.5 s | 0.32-0.33 s | 0.88-0.95 s (0.22-0.24 s) | 0.24-0.27 s | 8.0-8.3 s |
+| SDXL base 1.0, 1024x1024, 6 steps (guidance 5: 12 passes in 6 batches), before | 5.2-5.6 s | 0.29-0.31 s | 58.4-62.5 s (4.87-5.21 s) | 0.94-0.96 s | 66.4-71.0 s |
+| after (602 ms a batch of two on the device) | 6.0-6.2 s | 0.27-0.30 s | 4.00-4.03 s (0.33-0.34 s) | 0.94-0.97 s | 12.7-12.8 s |
+
+The images before and after differ by at most 1 of 255 in any value (SD-Turbo 77.6 dB,
+SDXL-Turbo 76.1 dB, SDXL base 79.1 dB; 0.08% to 0.16% of the values differ); SD-Turbo's is
+81.1 dB from the `--device cpu` image. The test `cuda::flux::unet::tests::pass_matches_reference`
+(convolutions with norms, per-image biases, a residual, stride and upsampling, a concatenation
+and a transformer with padded heads, more text tokens than pixels, two images) is 3.5e-7 from
+float32. With `OXINFER_GPU_PROFILE=1` a SDXL base batch of two at 1024x1024 spends 464 ms in the
+GEMMs, 86 ms in attention, 34 ms in norms and tap rows and 22 ms in the rest. The GEMMs take
+every product twice (the split operands): single halves, as Metal's plan takes them, would
+roughly halve that but move the images; not done.
+
+**Loading** the float32 checkpoints then took longer than the rest of a Turbo run. Reading a
+tensor (and faulting its pages in), turning it into float32, reordering a convolution's kernel
+into rows and rounding to bf16 now run over chunks of 256k values on the thread pool instead
+of one thread (`sd::ops::Tensors::f32`, `kernel_rows`, `to_bf16_pages`: the same values, the
+images bit for bit the same). Under one hold of the lock, after one warm-up run, the two builds
+alternated (`--steps 1` at 512x512; "loaded diffusion pipeline in"):
+
+| Pipeline | before | after |
+|---|---|---|
+| SD-Turbo (3.5 GB float32 UNet) | 3.4-7.4 s | 2.2-2.4 s |
+| SDXL-Turbo (10.3 GB) | 6.9-8.4 s | 3.9-4.6 s |
+| SDXL base 1.0 (10.3 GB) | 6.7-7.9 s | 3.9-4.2 s |
+
+The rest is the reading itself and what stays serial (the layers one after the other, the
+small tensors). The runs before this change had the files in the page cache to varying degrees
+(other jobs on the machine read large models in between), which is the spread of the "before"
+column.
 
 **Against stable-diffusion.cpp** (master 82c19c8, Metal, flash attention, cond and uncond in one
 batch), the same fp16 SDXL base 1.0 files on both sides (stable-diffusion.cpp reads the diffusers
