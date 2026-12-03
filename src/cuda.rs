@@ -2975,10 +2975,12 @@ impl Backend for CudaBackend {
     }
 
     /// On a discrete card (an RTX 5080, 300 tokens of Qwen3.5-4B bf16: 59 to 65 tok/s with MTP
-    /// drafting on the CPU, 116 to 122 on the card, against 90 plainly; docs/performance.md). Not
-    /// measured on an integrated device (`OXINFER_MTP_GPU=1` there).
+    /// drafting on the CPU, 116 to 122 on the card, against 90 plainly) and on a DGX Spark's GB10
+    /// (Qwen3.5-9B `--quant q4`, 400 tokens, prose / code: 58.2-58.7 / 65.4-65.5 tok/s drafting
+    /// on the CPU, 60.1-60.5 / 67.2-67.6 on the device, the same replies; docs/performance.md).
+    /// `OXINFER_MTP_GPU=0` drafts on the CPU.
     fn drafts_mtp_on_device(&self) -> bool {
-        !integrated()
+        true
     }
 
     fn prefers_mapped_weights(&self) -> bool {
