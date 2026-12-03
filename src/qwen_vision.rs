@@ -1021,10 +1021,18 @@ impl<'a> Qwen35Tower<'a> {
                 });
             }
             // Bidirectional attention within each temporal group (frame pair).
-            for g in 0..gt {
-                let r = g * per_t * h..(g + 1) * per_t * h;
-                let o = attention_chunked(&q[r.clone()], &k[r.clone()], &v[r.clone()], per_t, nh, hd);
-                att[r].copy_from_slice(&o);
+            if fast_attention(hd) {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let rows = |data| crate::vision_attn::Rows { data, stride: h, off: 0 };
+                    crate::vision_attn::attention(rows(&q), rows(&k), rows(&v), gt, per_t, nh, hd, None, &mut att);
+                }
+            } else {
+                for g in 0..gt {
+                    let r = g * per_t * h..(g + 1) * per_t * h;
+                    let o = attention_chunked(&q[r.clone()], &k[r.clone()], &v[r.clone()], per_t, nh, hd);
+                    att[r].copy_from_slice(&o);
+                }
             }
             b.proj.forward(&att, n, &mut y);
             add_inplace(&mut x, &y);
@@ -1100,6 +1108,22 @@ fn mmproj_name(hf: &str) -> String {
         s => s,
     }
     .to_string()
+}
+
+/// Whether the tower's attention runs on the CPU kernel of `crate::vision_attn` (x86-64 with
+/// AVX-512, heads of a multiple of 8 channels; `OXINFER_TOWER_ATTN_REF` unset), whatever
+/// accelerator is loaded: it streams the keys without a score matrix, where the GPU attention
+/// ([`crate::sd::ops::attention`]) holds a `[queries, keys]` matrix per head and repacks the keys
+/// and values on the host for every chunk of queries ([`attention_chunked`]), slower than it at
+/// every size measured (docs/qwen.md).
+fn fast_attention(hd: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return crate::vision_attn::available() && hd.is_multiple_of(8) && std::env::var_os("OXINFER_TOWER_ATTN_REF").is_none();
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = hd;
+        false
+    }
 }
 
 /// Bidirectional multi-head attention over `n` tokens (`[n, heads*hd]` each, scale hd^-0.5),
