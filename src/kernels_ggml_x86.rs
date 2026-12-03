@@ -663,6 +663,117 @@ unsafe fn rows4_t1(m: &GgufMatrix, x: &Act, y: *mut f32, r: usize, u: &mut [Lane
     _mm_storeu_ps(y.add(r), acc);
 }
 
+// ---- Q4_K and Q5_K on activations quantized per 256 (`quant::Q8K`) ----------------------------
+//
+// The integers and f32 operations of the aarch64 kernels (`neon::q4k_k`): per super-block and
+// token, the products of each sub-block of 32 times its weight scale and the activations'
+// integer scale, all added in i32 (exact, so in any order), the mins times the activations'
+// scaled sums likewise, then `acc += sumi * (d * dx)` and `acc -= summ * (dmin * dx)` as fused
+// multiply-adds. So these give the bits of the aarch64 kernels, whatever the token count.
+
+/// Whether `kind` has kernels on [`crate::quant::Q8K`] activations here.
+pub(super) fn q8k_kind(kind: GgmlType) -> bool {
+    matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K)
+}
+
+/// The sum of the eight i32 lanes.
+#[inline(always)]
+unsafe fn hsum_i32(v: __m256i) -> i32 {
+    let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
+    _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s)))
+}
+
+/// Rows `r0..r1` of `m` (Q4_K or Q5_K) against TC activation rows in their [`crate::quant::Q8K`]
+/// form, into `y[c * ys + r]`.
+///
+/// # Safety
+/// The CPU has AVX2, FMA and F16C; `x` has the per-256 form (`x.k`) for TC rows of `m.n_in`, and
+/// `y` covers the outputs written.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn rows_k<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
+    debug_assert!(x.k && q8k_kind(m.kind));
+    let five = m.kind == GgmlType::Q5_K;
+    for r in r0..r1 {
+        let row = m.plain_row(r);
+        let row = row.as_ptr();
+        let o = if five {
+            q4k_k::<TC, true>(row, m.n_in, x)
+        } else {
+            q4k_k::<TC, false>(row, m.n_in, x)
+        };
+        for c in 0..TC {
+            *y.add(c * ys + r) = o[c];
+        }
+    }
+}
+
+/// One row of Q4_K (Q5_K with `FIVE`) against TC tokens of [`crate::quant::Q8K`] activations.
+#[inline(always)]
+unsafe fn q4k_k<const TC: usize, const FIVE: bool>(row: *const u8, n_in: usize, x: &Act) -> [f32; TC] {
+    let tsz = if FIVE { 176 } else { 144 };
+    let m4 = _mm256_set1_epi8(0x0F);
+    let mut acc = [0f32; TC];
+    for sb in 0..n_in / QK_K {
+        let b = row.add(sb * tsz);
+        let rd = |i: usize| u32::from_le_bytes(std::ptr::read_unaligned(b.add(i) as *const [u8; 4]));
+        let (d, dmin) = (f16c_to_f32(rd(0) as u16), f16c_to_f32((rd(0) >> 16) as u16));
+        const KM1: u32 = 0x3f3f_3f3f;
+        const KM2: u32 = 0x0f0f_0f0f;
+        const KM3: u32 = 0x0303_0303;
+        let u = [rd(4), rd(8), rd(12)];
+        let sc = (u[0] & KM1) as u64 | ((((u[2] & KM2) | (((u[0] >> 6) & KM3) << 4)) as u64) << 32);
+        let mn = (u[1] & KM1) as u64 | (((((u[2] >> 4) & KM2) | (((u[1] >> 6) & KM3) << 4)) as u64) << 32);
+        // The mins once per 16 activations (each sub-block's twice), for the per-16 sums.
+        let mn16 = _mm_unpacklo_epi8(_mm_cvtsi64_si128(mn as i64), _mm_cvtsi64_si128(mn as i64));
+        let (mlo, mhi) = (_mm256_cvtepu8_epi32(mn16), _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(mn16)));
+        // The eight sub-blocks' weights (0..15, or 0..31 for Q5_K), as unsigned bytes.
+        let qs = b.add(if FIVE { 48 } else { 16 });
+        let hb = if FIVE {
+            _mm256_loadu_si256(b.add(16) as *const __m256i)
+        } else {
+            _mm256_setzero_si256()
+        };
+        let mut w = [_mm256_setzero_si256(); 8];
+        for j in 0..4 {
+            let v = _mm256_loadu_si256(qs.add(32 * j) as *const __m256i);
+            let mut lo = _mm256_and_si256(v, m4);
+            let mut hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4);
+            if FIVE {
+                let sixteen = _mm256_set1_epi8(16);
+                let (u1, u2) = (_mm256_set1_epi8((1u8 << (2 * j)) as i8), _mm256_set1_epi8((2u8 << (2 * j)) as i8));
+                lo = _mm256_or_si256(lo, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hb, u1), u1), sixteen));
+                hi = _mm256_or_si256(hi, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hb, u2), u2), sixteen));
+            }
+            w[2 * j] = lo;
+            w[2 * j + 1] = hi;
+        }
+        let sc8 = sc.to_le_bytes();
+        for c in 0..TC {
+            let xq = x.kq.add(c * n_in + sb * QK_K);
+            let ks = x.ks.add(c * n_in / 32 + sb * 8);
+            let mut s = _mm256_setzero_si256();
+            for k in 0..8 {
+                // |w * x| pairs stay below 2 * 31 * 127 and the factors `sc * ks` below 63 * 31:
+                // no saturation, and each sub-block's sum fits i32 (see `quant::Q8K`).
+                let p = _mm256_maddubs_epi16(w[k], _mm256_loadu_si256(xq.add(32 * k) as *const __m256i));
+                let f = _mm256_set1_epi16((sc8[k] as i32 * *ks.add(k)) as i16);
+                s = _mm256_add_epi32(s, _mm256_madd_epi16(p, f));
+            }
+            let si = hsum_i32(s);
+            let kb = x.kbs.add(c * n_in / 16 + sb * 16);
+            let sm = hsum_i32(_mm256_add_epi32(
+                _mm256_mullo_epi32(mlo, _mm256_loadu_si256(kb as *const __m256i)),
+                _mm256_mullo_epi32(mhi, _mm256_loadu_si256(kb.add(8) as *const __m256i)),
+            ));
+            let dx = *x.kd.add(c * n_in / QK_K + sb);
+            acc[c] = (si as f32).mul_add(d * dx, acc[c]);
+            acc[c] = (-(sm as f32)).mul_add(dmin * dx, acc[c]);
+        }
+    }
+    acc
+}
+
 /// Whether the token-lane decode kernels ([`rows_lanes`]) are in use: the CPU has AVX-512 VNNI
 /// with the 256-bit forms and `OXINFER_SIMD` leaves the AVX-512 kernels on (`OXINFER_LANES=0`
 /// keeps the kernels that take one token at a time, to compare).

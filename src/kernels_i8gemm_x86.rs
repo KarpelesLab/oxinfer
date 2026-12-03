@@ -507,7 +507,8 @@ mod tests {
         m.i8_layout().expect("layout");
         let (n_out, n_in, t) = (m.n_out(), m.n_in(), 37);
         let x = input(t, n_in);
-        let xa = quantize_act(&x, t, n_in);
+        // (Per 32 only: the decode kernels of Q4_K and Q5_K read activations per 256 when they have them.)
+        let xa = crate::quant::quantize_act_with(&x, t, n_in, true, false);
         let mut dec = vec![0f32; t * n_out];
         for c in 0..t {
             unsafe { m.rows_t1(&xa, c, dec.as_mut_ptr().add(c * n_out), 0, n_out) };

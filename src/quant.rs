@@ -449,7 +449,8 @@ impl Q8K {
 /// The explicit [`act_q8k`] setting: 0 none, 1 off, 2 on.
 static Q8K_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Sets whether the CPU decode kernels (aarch64) of Q2_K, Q4_K and Q5_K GGUF matrices take their
+/// Sets whether the CPU decode kernels of Q2_K, Q4_K and Q5_K GGUF matrices (aarch64; Q4_K and
+/// Q5_K on x86-64 with AVX2, the same integers and f32 operations) take their
 /// activations in super-blocks of 256 ([`Q8K`]: integer sums over a super-block, faster) or with
 /// an f32 scale per 32 (the earlier kernels). The results differ by the activations' rounding.
 /// Process-wide, read as each matmul quantizes its input; None: the default (per 256, or per 32
@@ -527,31 +528,97 @@ fn quantize_row_k(row: &[f32], o: KOut) {
             }
             amax
         };
+        #[cfg(target_arch = "aarch64")]
+        {
+            o.d[b] = amax / (127.0 * Q8K_SUB);
+        }
         #[cfg(not(target_arch = "aarch64"))]
-        let amax = {
-            let a32: Vec<f32> = blk
-                .as_chunks::<32>()
-                .0
-                .iter()
-                .map(|c| c.iter().fold(0f32, |m, v| m.max(v.abs())))
-                .collect();
-            let amax = a32.iter().fold(0f32, |m, &v| m.max(v));
-            let base = if amax > 0.0 { 127.0 * Q8K_SUB / amax } else { 0.0 };
-            for (i, (o16, v16)) in qb.as_chunks_mut::<16>().0.iter_mut().zip(blk.as_chunks::<16>().0).enumerate() {
-                let s = q8k_sub(a32[i / 2], amax);
-                let inv = base / s as f32;
-                o.s[8 * b + i / 2] = s;
-                let mut sum = 0i32;
-                for (q, &v) in o16.iter_mut().zip(v16) {
-                    *q = (v * inv).round() as i8;
-                    sum += *q as i32;
-                }
-                o.bs[16 * b + i] = sum * s;
+        {
+            let (s, bs) = (&mut o.s[8 * b..8 * b + 8], &mut o.bs[16 * b..16 * b + 16]);
+            #[cfg(target_arch = "x86_64")]
+            if crate::kernels::simd::avx2() {
+                // SAFETY: AVX2 was detected; the slices hold one block.
+                o.d[b] = unsafe { quantize_block_k_avx2(blk, qb, s, bs) };
+                continue;
             }
-            amax
-        };
-        o.d[b] = amax / (127.0 * Q8K_SUB);
+            o.d[b] = quantize_block_k(blk, qb, s, bs);
+        }
     }
+}
+
+/// One block of 256 of [`quantize_row_k`] (its values `q`, integer scales `s` and scaled sums
+/// `bs`); returns the block's scale `d`.
+#[cfg(not(target_arch = "aarch64"))]
+fn quantize_block_k(blk: &[f32], q: &mut [i8], s: &mut [i32], bs: &mut [i32]) -> f32 {
+    let mut a32 = [0f32; 8];
+    for (a, c) in a32.iter_mut().zip(blk.as_chunks::<32>().0) {
+        *a = c.iter().fold(0f32, |m, v| m.max(v.abs()));
+    }
+    let amax = a32.iter().fold(0f32, |m, &v| m.max(v));
+    let base = if amax > 0.0 { 127.0 * Q8K_SUB / amax } else { 0.0 };
+    for (i, (o16, v16)) in q.as_chunks_mut::<16>().0.iter_mut().zip(blk.as_chunks::<16>().0).enumerate() {
+        let sj = q8k_sub(a32[i / 2], amax);
+        let inv = base / sj as f32;
+        s[i / 2] = sj;
+        let mut sum = 0i32;
+        for (q, &v) in o16.iter_mut().zip(v16) {
+            *q = (v * inv).round() as i8;
+            sum += *q as i32;
+        }
+        bs[i] = sum * sj;
+    }
+    amax / (127.0 * Q8K_SUB)
+}
+
+/// One block of 256 of [`quantize_row_k`] with AVX2: the same values (its rounding half away
+/// from zero is `f32::round`'s, exactly); returns the block's scale `d`.
+///
+/// # Safety
+/// The CPU has AVX2; `blk` and `q` hold 256 values, `s` 8 and `bs` 16.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_block_k_avx2(blk: &[f32], q: &mut [i8], s: &mut [i32], bs: &mut [i32]) -> f32 {
+    use std::arch::x86_64::*;
+    debug_assert!(blk.len() == QK8K && q.len() == QK8K && s.len() == 8 && bs.len() == 16);
+    let p = blk.as_ptr();
+    // SAFETY (the loads and the stores below): 256 values at `p`, 256 writable at `q`.
+    let absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let mut a32 = [0f32; 8];
+    for (j, a) in a32.iter_mut().enumerate() {
+        let v: [__m256; 4] = std::array::from_fn(|i| _mm256_and_ps(unsafe { _mm256_loadu_ps(p.add(32 * j + 8 * i)) }, absm));
+        let m = _mm256_max_ps(_mm256_max_ps(v[0], v[1]), _mm256_max_ps(v[2], v[3]));
+        let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+        let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        *a = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps::<0b01>(m, m)));
+    }
+    let amax = a32.iter().fold(0f32, |m, &v| m.max(v));
+    let base = if amax > 0.0 { 127.0 * Q8K_SUB / amax } else { 0.0 };
+    let (half, one, sign) = (_mm256_set1_ps(0.5), _mm256_set1_ps(1.0), _mm256_set1_ps(-0.0));
+    for j in 0..8 {
+        let sj = q8k_sub(a32[j], amax);
+        let inv = _mm256_set1_ps(base / sj as f32);
+        s[j] = sj;
+        // Rounded half away from zero: the truncation, plus one away from zero where the part
+        // cut off (exact) is at least a half.
+        let r: [__m256i; 4] = std::array::from_fn(|i| {
+            let x = _mm256_mul_ps(unsafe { _mm256_loadu_ps(p.add(32 * j + 8 * i)) }, inv);
+            let t = _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(x);
+            let up = _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_andnot_ps(sign, _mm256_sub_ps(x, t)), half);
+            let adj = _mm256_and_ps(up, _mm256_or_ps(one, _mm256_and_ps(x, sign)));
+            _mm256_cvttps_epi32(_mm256_add_ps(t, adj))
+        });
+        for h in 0..2 {
+            let v = _mm256_add_epi32(r[2 * h], r[2 * h + 1]);
+            let v = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b01_00_11_10>(v));
+            bs[2 * j + h] = _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32::<0b10_11_00_01>(v))) * sj;
+        }
+        // Saturating packs, as the casts to i8 of the portable loop (in order after the lane fix).
+        let w = _mm256_packs_epi16(_mm256_packs_epi32(r[0], r[1]), _mm256_packs_epi32(r[2], r[3]));
+        let w = _mm256_permutevar8x32_epi32(w, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+        unsafe { _mm256_storeu_si256(q.as_mut_ptr().add(32 * j) as *mut __m256i, w) };
+    }
+    amax / (127.0 * Q8K_SUB)
 }
 
 /// One block of 32: int8 values (`v * 127 / amax`, rounded half away from zero), returning
@@ -1320,6 +1387,41 @@ mod tests {
 #[cfg(test)]
 mod q8k_tests {
     use super::*;
+
+    /// The AVX2 per-256 quantizer gives the portable one's values, ties (exact halves, rounded
+    /// away from zero) included.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q8k_avx2_matches_portable() {
+        if !crate::kernels::simd::cpu_has_avx2() {
+            return;
+        }
+        let mut seed = 9u64;
+        for case in 0..6 {
+            let mut blk: Vec<f32> = (0..QK8K)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((seed >> 33) % 25401) as f32 / 100.0 - 127.0
+                })
+                .collect();
+            if case < 3 {
+                // Every 32 reaches 127: the step is 1, and values on halves are ties.
+                for (i, v) in blk.iter_mut().enumerate() {
+                    *v = if i % 32 == 0 { 127.0 } else { (*v * 2.0).round() / 2.0 };
+                }
+            } else {
+                for v in &mut blk {
+                    *v *= [1e-4, 1.0, 3e3][case - 3];
+                }
+            }
+            let (mut q1, mut s1, mut b1) = ([0i8; QK8K], [0i32; 8], [0i32; 16]);
+            let (mut q2, mut s2, mut b2) = ([0i8; QK8K], [0i32; 8], [0i32; 16]);
+            let d1 = quantize_block_k(&blk, &mut q1, &mut s1, &mut b1);
+            // SAFETY: AVX2 was detected.
+            let d2 = unsafe { quantize_block_k_avx2(&blk, &mut q2, &mut s2, &mut b2) };
+            assert_eq!((d1.to_bits(), q1, s1, b1), (d2.to_bits(), q2, s2, b2), "case {case}");
+        }
+    }
 
     /// The per-256 form ([`Q8K`]) against the scalar definition, made alone or beside the per-32
     /// form, by rows in parallel or block by block ([`QActFill`]), and kept through `gather`.

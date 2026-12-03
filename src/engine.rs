@@ -246,7 +246,8 @@ pub struct EngineOptions {
     /// setting (default on, `OXINFER_REPACK=0` off; [`crate::ggml::set_repack`]). Key
     /// `cpu_repack`.
     pub cpu_repack: Option<bool>,
-    /// CPU decoding (aarch64) of Q2_K, Q4_K and Q5_K GGUF matrices: activations in super-blocks
+    /// CPU decoding of Q2_K, Q4_K and Q5_K GGUF matrices (aarch64; Q4_K and Q5_K on x86-64 with
+    /// AVX2): activations in super-blocks
     /// of 256 (llama.cpp's Q8_K with integer scales per 32, the default: faster) or, off, with
     /// f32 scales per 32 (the earlier kernels); the results differ by the activations' rounding.
     /// Process-wide; None leaves the current setting (`OXINFER_Q8K=0` for off;

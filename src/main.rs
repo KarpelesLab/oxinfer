@@ -363,9 +363,9 @@ fn usage() -> ! {
          \x20                      in place at load (faster CPU decoding, same memory and results);\n\
          \x20                      env OXINFER_REPACK=0 for off\n\
          \x20 --cpu-q8k M          on (default) | off: CPU decoding of Q2_K / Q4_K / Q5_K matrices\n\
-         \x20                      (aarch64) with activations in super-blocks of 256 (llama.cpp's\n\
-         \x20                      Q8_K, integer scales per 32) or f32 scales per 32 (slower; results\n\
-         \x20                      differ by rounding); env OXINFER_Q8K=0 for off\n\
+         \x20                      (aarch64; Q4_K / Q5_K on x86-64) with activations in super-blocks\n\
+         \x20                      of 256 (llama.cpp's Q8_K, integer scales per 32) or f32 scales per\n\
+         \x20                      32 (slower; results differ by rounding); env OXINFER_Q8K=0 for off\n\
          \x20 --lookup / --no-lookup  prompt-lookup drafting (default on): drafts copied from the\n\
          \x20                      conversation where its last tokens occurred before (quoting, editing,\n\
          \x20                      summarizing), verified like other drafts (exact); rounds without a\n\

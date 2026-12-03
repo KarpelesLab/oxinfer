@@ -1636,6 +1636,14 @@ impl GgufMatrix {
         if unsafe { neon::rows::<TC>(self, &x, y, ys, r0, r1) } {
             return;
         }
+        // Activations per 256 (the K-quants' integer kernels, as on aarch64; an interleaved
+        // matrix, from a file repacked elsewhere, through copies of its rows).
+        #[cfg(target_arch = "x86_64")]
+        if crate::kernels::simd::avx2() && x.k && avx2::q8k_kind(self.kind) {
+            // SAFETY: AVX2 was detected; the activations have their per-256 form.
+            unsafe { avx2::rows_k::<TC>(self, &x, y, ys, r0, r1) };
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         if crate::kernels::simd::avx2() && !self.x4 {
             // SAFETY: AVX2 was detected; bounds per the caller's contract. Bit-identical to the
@@ -1729,14 +1737,23 @@ impl QMat for GgufMatrix {
         {
             neon::q8k_kind(self.kind)
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            avx2::q8k_kind(self.kind) && crate::kernels::simd::avx2()
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             false
         }
     }
     #[cfg(target_arch = "x86_64")]
     fn lanes(&self, t: usize) -> bool {
-        !self.x4 && !self.kind.is_float() && avx2::lanes_on() && (t >= 3 || (t == 2 && avx2::lanes_pair(self.kind)))
+        // (Matrices that read the per-256 form take it whatever the token count.)
+        !self.x4
+            && !self.kind.is_float()
+            && avx2::lanes_on()
+            && (t >= 3 || (t == 2 && avx2::lanes_pair(self.kind)))
+            && !(self.q8k() && crate::quant::want_q8k(self.n_in))
     }
     fn multi(&self, t: usize) -> Option<bool> {
         #[cfg(target_arch = "aarch64")]
@@ -2409,9 +2426,10 @@ mod tests {
                     let want: Vec<u32> = y1.iter().map(|v| v.to_bits()).collect();
                     assert_eq!(got, want, "{kind}, token {c} of {t}");
                     // And the one-token kernels (x86-64: four rows at a time, then the rest)
-                    // have the portable kernel's.
+                    // have the portable kernel's (on per-32 activations: those per 256 have
+                    // the reference of `gguf_matmuls_match_reference`).
                     #[cfg(not(target_arch = "aarch64"))]
-                    {
+                    if !(m.q8k() && crate::quant::want_q8k(n_in)) {
                         let xa = crate::quant::quantize_act(xc, 1, n_in);
                         let act = Act::new(&xa, 0);
                         let portable: Vec<u32> = (0..n_out)
