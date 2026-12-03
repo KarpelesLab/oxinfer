@@ -4195,7 +4195,153 @@ Measured and not kept, or not done:
 - The requests' waits between two batched steps (the model idle 0.21 ms of 20.9) were left
   alone: every submitted row still wakes the requests that wait for the step.
 - Not done: the prompts of requests that arrive together read as one batch; the K-quants'
-  integer form on x86-64; an f16 KV cache (both of the last two change the rounding).
+  integer form on x86-64; an f16 KV cache (both of the last two change the rounding; both
+  done in the next section).
+
+#### x86-64 CPU decoding: the K-quants per 256, half KV caches (December 2026)
+
+The same machine (Threadripper 9970X, 32 cores / 64 threads, AVX-512 with VNNI), `device=cpu`,
+still shared: load averages 24 to 60 during these runs, every timed run under the benchmark
+lock, the builds alternated in each hold (both medians given). "Before" is `3e72d6a`
+(v0.0.31), built like this work with `--profile ci`; llama.cpp is master `d4adfb4`
+(2026-12-03) built without CUDA (`-DGGML_NATIVE=ON`), `llama-bench -r 3`, f16 KV cache (its
+default). Decode tok/s from `parity_bench` (`lookup=0 draft=none`, median of 3).
+
+**Memory bandwidth** (a read of 2 GiB with AVX-512 loads, OpenMP, best of 5): 45.8 GB/s on 4
+threads, 51.7 on 8, 56.1 on 16, 53.7 on 32 at a load average of 27; 74-75 GB/s on 32 threads in
+three later holds (load 36-42). Decoding reads its weights once per token, so this is the
+ceiling of every one-request figure below on 16 threads and more.
+
+**Q4_K and Q5_K per 256 on x86-64** (`kernels_ggml_x86.rs`, `rows_k`; on by default, `--cpu-q8k
+off` / `OXINFER_Q8K=0` for the per-32 kernels). The aarch64 kernels of
+[CPU decode round 9](#cpu-decode-round-9-activations-per-super-block-for-q4_k-november-2026)
+with AVX2: activations in `quant::Q8K` form (an f32 scale per 256, integer scales per 32),
+a super-block's products, sub-block scales and mins added in i32, then two fused multiply-adds
+per super-block and row, the integers and f32 operations of `neon::q4k_k` (so the same bits on
+both architectures). Batched steps take the same kernel for every token count (the token-lane
+kernels stay for the other formats), so a row of a batch keeps the bits of a one-token step.
+The per-256 quantizer has an AVX2 form (half away from zero, as `f32::round`, ties included:
+unit test) and no longer allocates per block. One thread, 2048 x 2048, ns per 256 weights and
+token (`kernel_bench`):
+
+| | one token | two | eight |
+|---|---|---|---|
+| Q4_K per 32 (before) | 9.42 | 11.0 | 3.14 (token lanes) |
+| Q4_K per 256 | 5.82 | 4.15 | 3.55 |
+| Q5_K per 32 (before) | 10.5 | 11.7 | 3.33-3.42 (token lanes) |
+| Q5_K per 256 | 6.47 | 4.77 | 3.68 |
+
+Llama-3.2-1B Q4_K_M, `tg=128` after a 16-token prompt, two rounds (`per 32` is this build with
+`OXINFER_Q8K=0`):
+
+| threads | before | per 32 | per 256 | llama.cpp |
+|---|---|---|---|---|
+| 8 | 48.9 / 56.1 | 33.8 / 56.1 | 59.0 / 64.0 | 59.2 / 61.4 |
+| 16 | 61.8 / 58.3 | 58.2 / 56.6 | 56.7 / 60.1 | 58.3 / 60.0 |
+| 32 | 64.7 / 66.8 | 66.4 / 66.6 | 73.6 / 66.2 | 70.0 / 67.6 |
+
+(The 33.8 had runs of 53.7, 33.8 and 28.9: another job.) On 8 threads, where the kernels' work
+shows, 1.14-1.21x and level with llama.cpp (0.91x before); on 16 and 32 both engines are bound
+by memory and the rounds move more than the builds. Batched CPU steps (`OXINFER_ROWS_CPU=1
+rows_bench`, sessions of 137 tokens, ms a step, two rounds):
+
+| rows | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| before | 14.45 / 14.77 | 16.39 / 16.93 | 17.69 / 18.48 | 19.15 / 20.38 |
+| per 32 | 14.06 / 15.01 | 15.76 / 16.66 | 17.56 / 17.82 | 19.38 / 20.10 |
+| per 256 | 13.92 / 14.27 | 14.54 / 15.64 | 16.15 / 16.68 | 18.79 / 19.03 |
+
+Through the server (`oxinfer serve --model m=FILE,device=cpu --parallel 8 --preload`,
+`serve_conc.py`, 128 tokens a request, aggregate tok/s, two rounds at load averages 36-52,
+which is why every figure is below the section above):
+
+| N | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| before | 44.3 / 49.7 | 75.2 / 82.6 | 111.0 / 142.9 | 191.4 / 254.4 |
+| after | 45.9 / 52.5 | 85.2 / 90.6 | 149.8 / 153.5 | 260.3 / 262.4 |
+
+What the rounding changes (`decode_kl`, 512 tokens of `corpus.txt` and of `src/attn.rs` fed one
+at a time, the next-token distribution every 8 tokens against f32 activations): KL 5.8e-4 to
+8.1e-4 per 256 against 6.2e-4 to 7.8e-4 per 32 on Llama-3.2-1B Q4_K_M, 1.2e-3 to 1.6e-3 against
+1.3e-3 to 1.4e-3 on Orpheus 3B Q4_K_M, the argmax the same as f32's at 62-64 of 64 positions
+for both. So the per-256 activations are as close to float as the per-32 ones, which is why it
+is the default here as on aarch64.
+
+**Half KV caches** (`kv_cache=f16`, `--kv-cache f16`, `QwenModel::set_kv_half`; Qwen-family
+and Llama models on the CPU, no GPU backend active). `model::LayerCache` stores keys and
+values as IEEE half (rounded to nearest) and one-token, batched and prompt attention
+(`kernels::dots`, `kernels::weighted_values`, `attn::attend_shared`, generic over the stored
+type) widen the rows as they load them (F16C, 8 or 16 at a time) and do the f32 path's
+arithmetic: a half cache gives the bits of an f32 cache holding the rounded values (unit test
+over every path). Opt-in; f32 stays the default (see below). After a 4096-token prompt, 32
+threads:
+
+| | before | f32 | f16 | llama.cpp |
+|---|---|---|---|---|
+| Llama-3.2-1B Q4_K_M, `tg=64` | 39.1 / 39.0 | 40.4 / 39.2 | 48.0 / 46.3 | 56.3 |
+| Qwen3.5-4B `--quant q4` | | 19.2 / 20.0 | 21.4 / 20.8 | |
+
+`rows_bench` at 4096 tokens (Llama-3.2-1B Q4_K_M, the profile's attention line): one row 8.6
+-> 5.4 ms of attention a token (24.6 -> 19.9 ms a step), eight rows 53.9 -> 31.9 ms (74.4 ->
+49.9 ms a step: 107.5 -> 160.2 tok/s). Qwen3.5-4B has 8 attention layers of 32, so its cache is
+a smaller part of a token's bytes.
+
+What it changes (`examples/kv_half_check`: a prompt, then 256 tokens of the same text fed one
+at a time, the next-token distributions of half against f32 caches at every position, then
+256 greedy tokens from the prompt with each):
+
+| | prompt | KL mean / max | argmax agrees | greedy tokens before the first difference |
+|---|---|---|---|---|
+| Llama-3.2-1B Q4_K_M, `corpus.txt` | 3000 | 5.4e-4 / 3.8e-3 | 252 / 257 | 256 / 256 |
+| `docs/performance.md` | 3000 | 5.3e-4 / 4.7e-3 | 253 / 257 | 13 / 256 |
+| `src/attn.rs` | 3000 | 7.7e-4 / 1.0e-2 | 254 / 257 | 18 / 256 |
+| `docs/qwen.md` | 3000 | 7.6e-4 / 3.1e-3 | 253 / 257 | 256 / 256 |
+| Qwen3.5-4B q4, `corpus.txt` | 2048 | 5.2e-4 / 3.8e-3 | 256 / 257 | 256 / 256 |
+| `src/attn.rs` | 2048 | 2.5e-4 / 5.7e-3 | 254 / 257 | 256 / 256 |
+
+That is the size of the int8 activations' own effect (above), but it moves greedy text on two
+of six prompts, and the cache's bytes only matter at long contexts (a 137-token session reads
+1 MB of it a token on Llama-3.2-1B, against 0.8 GB of weights); so half caches stay a choice,
+for long contexts and many concurrent sessions, where they also halve the caches' memory.
+
+**Where a token's time goes now** (`--profile`, 32 threads, load average 38-42, 128 tokens
+after a 17-token chat prompt; bytes are the weights a token streams):
+
+| | tok/s | ms a token | matmuls | attention + DeltaNet | LM head | bytes x tok/s |
+|---|---|---|---|---|---|---|
+| Qwen3.5-4B bf16 | 7.4 | 133.7 | 127.6 (66 GB/s) | 4.7 | 18.9 | 8.41 GB: 62 GB/s |
+| `--quant q8` | 12.5 | 81.1 | 76.9 (62 GB/s) | 3.5 | 11.0 | 4.73 GB: 59 GB/s |
+| `--quant q4` | 20.5 | 48.3 | 43.1 (55 GB/s) | 4.0 | 6.0 | 2.37 GB: 49 GB/s |
+
+(The LM head is inside the matmuls' time.) The bf16 and q8 forms run at 79-84% of the 74-75
+GB/s read bandwidth, q4 at 65%: its matmuls take less time per byte, so the 24 Gated DeltaNet
+steps (3-4 ms: 50 MB of f32 state read and written per token, plus the convolution) and the
+parallel regions' fixed costs are a larger part. Orpheus 3B Q4_K_M streams 1.70 GB a token
+(1.69 GB of layers, 10 MB of the audio head's 4101 rows of the Q6_K output layer; the 271 MB
+embedding table is read a row at a time): 44 tok/s at 75 GB/s, 82 (real time) would need 140
+GB/s. Its speech (`--speak`, 16 and 32 threads, a 10.5 s utterance, two rounds): 26.8 / 24.7 ->
+28.8 / 26.2 tok/s on 16 threads, 24.0 / 29.9 -> 23.0 / 31.0 on 32 (the tokens differ after the
+rounding change: 862 against 883); the time is the memory's, and twice the threads from 16 add
+nothing because 16 threads already draw what 32 do (56 against 54 GB/s in the bandwidth test).
+
+Measured and not kept:
+
+- The shared-row kernel (`attn::attend_shared`) for batched steps over long sessions (8 rows of
+  8 KV heads on 30 threads take three rounds of tasks, the last with 4): 8 rows at 4096 tokens,
+  attention 53.9 -> 70.6 ms (f32) and 31.9 -> 46.5 ms (f16) a step. Its value phase splits
+  columns, not keys, so it has the same 64 tasks plus two more parallel regions.
+- Value column slices of at least a cache line for half rows (32 values, not 16) in
+  `attend_shared`: one row at 4096 tokens, attention 5.3 / 5.3 / 5.2 ms against 5.9 / 5.8 / 5.8,
+  three alternated pairs: fewer tasks cost more than the shared lines.
+- In the per-256 kernel, the eight sub-block factors made once per token and broadcast with
+  `pshufb`, rather than a multiply and a broadcast each: one token 5.82 -> 5.43 ns, eight
+  tokens 3.55 -> 4.23 ns per 256 weights.
+
+Where oxinfer is still behind on this machine: **long contexts** (0.69-0.70x of llama.cpp at
+4096 tokens on Llama-3.2-1B with the f32 cache, 0.82-0.85x with `kv_cache=f16`: attention
+takes 5.4 ms a token where its 134 MB of half rows would take 1.8 ms at 75 GB/s); **short prompts**
+(under about a hundred tokens, as in the section above); **Q6_K and Q3_K** decode on few threads
+(per 32: their per-256 kernels were no faster on aarch64 either).
 
 #### Inkling-2-Mini decoding on Metal (November 2026)
 

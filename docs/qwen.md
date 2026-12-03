@@ -57,6 +57,14 @@ Qwen3.5-4B, greedy, thinking off, no system prompt, 200 new tokens of a code exp
 (The host memory of the quantized runs includes the bf16 file they are quantized from at load.)
 A poem prompt gave 8.8 tok/s on the CPU and 70.4 with CUDA, in bf16, the same 107 tokens.
 
+On the CPU (a 32-core Threadripper 9970X, 74-75 GB/s of read bandwidth) these are bound by
+memory: a token streams 8.41 GB of weights in bf16, 4.73 GB with `--quant q8` and 2.37 GB with
+`--quant q4`, which ran at 62, 59 and 49 GB/s in a December profile (the matmuls at 66, 62 and
+55 GB/s; the 24 Gated DeltaNet steps 3-4 ms a token, the LM head 19, 11 and 6 ms). See
+[Performance](performance.md#x86-64-cpu-decoding-the-k-quants-per-256-half-kv-caches-december-2026),
+which also has `kv_cache=f16` (half attention caches on the CPU: 19.2-20.0 -> 20.8-21.4 tok/s
+with `--quant q4` after a 4096-token prompt, KL 2.5e-4 to 5.2e-4 against f32 caches).
+
 MTP (`--mtp`; the default on the CPU, see [DSpark or MTP](#dspark-drafts-for-qwen-and-gemma-4))
 gave the plain greedy tokens in every run, with fast and with exact verification:
 
