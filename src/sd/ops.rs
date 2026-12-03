@@ -136,17 +136,34 @@ impl Tensors {
     pub fn f32(&self, name: &str) -> Result<Vec<f32>> {
         let info = self.st.info(self.real(name)).with_context(|| format!("missing tensor {name}"))?;
         let b = self.st.bytes_cow(self.real(name))?;
-        let mut v: Vec<f32> = match info.dtype.as_str() {
-            "F16" => b.as_chunks::<2>().0.iter().map(|c| half::f16::from_le_bytes(*c).to_f32()).collect(),
-            "BF16" => b
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16))
-                .collect(),
-            "F32" => b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+        let size = match info.dtype.as_str() {
+            "F16" | "BF16" => 2,
+            "F32" => 4,
             other => bail!("tensor {name}: unsupported dtype {other}"),
         };
+        // Large tensors are read (and their pages faulted in) by several threads at once.
+        let mut v = vec![0f32; b.len() / size];
+        let dtype = info.dtype.as_str();
+        par_chunks(&mut v, LOAD_CHUNK, &|i, out| {
+            let b = &b[i * LOAD_CHUNK * size..][..out.len() * size];
+            match dtype {
+                "F16" => {
+                    for (o, c) in out.iter_mut().zip(b.as_chunks::<2>().0) {
+                        *o = half::f16::from_le_bytes(*c).to_f32();
+                    }
+                }
+                "BF16" => {
+                    for (o, c) in out.iter_mut().zip(b.as_chunks::<2>().0) {
+                        *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
+                    }
+                }
+                _ => {
+                    for (o, c) in out.iter_mut().zip(b.as_chunks::<4>().0) {
+                        *o = f32::from_le_bytes(*c);
+                    }
+                }
+            }
+        });
         if let Some(p) = &self.lora {
             p.apply(name, info.shape.first().copied().unwrap_or(1), &mut v)?;
         }
@@ -171,6 +188,37 @@ impl Tensors {
     }
 }
 
+/// Values a thread converts at a time while weights load.
+const LOAD_CHUNK: usize = 1 << 18;
+
+/// `f(i, chunk)` over the consecutive chunks of `size` values of `out` (chunk `i` from `i size`
+/// on), on the thread pool when there are several (loading: format conversions of large
+/// tensors).
+fn par_chunks<T: Send>(out: &mut [T], size: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
+    struct P<T>(*mut T);
+    // SAFETY: the chunks handed out are disjoint and `out` outlives the call.
+    unsafe impl<T> Sync for P<T> {}
+    impl<T> P<T> {
+        fn at(&self, i: usize) -> *mut T {
+            // SAFETY: within `out` (the caller's offsets).
+            unsafe { self.0.add(i) }
+        }
+    }
+    let n = out.len();
+    let chunks = n.div_ceil(size.max(1));
+    if chunks <= 1 {
+        f(0, out);
+        return;
+    }
+    let p = P(out.as_mut_ptr());
+    pool::run(chunks, &|i| {
+        let start = i * size;
+        // SAFETY: chunk `i` is in `out` and no other call gets it.
+        let c = unsafe { std::slice::from_raw_parts_mut(p.at(start), size.min(n - start)) };
+        f(i, c);
+    });
+}
+
 /// `y += x`.
 fn add_into(y: &mut [f32], x: &[f32]) {
     for_chunks(y, 1 << 16, y.len() > 1 << 16, |c, r| {
@@ -184,15 +232,22 @@ fn add_into(y: &mut [f32], x: &[f32]) {
 /// pixel rows.
 fn kernel_rows(w: &[f32], cout: usize, cin: usize, k: usize) -> Vec<f32> {
     let mut r = vec![0f32; w.len()];
-    for o in 0..cout {
-        for i in 0..cin {
-            for ky in 0..k {
-                for kx in 0..k {
-                    r[((o * k + ky) * k + kx) * cin + i] = w[((o * cin + i) * k + ky) * k + kx];
+    let row = k * k * cin;
+    debug_assert_eq!(w.len(), cout * row);
+    // Whole output rows per chunk, about LOAD_CHUNK values.
+    let per = (LOAD_CHUNK / row.max(1)).max(1);
+    par_chunks(&mut r, per * row, &|j, rows| {
+        for (oo, r) in rows.chunks_mut(row).enumerate() {
+            let o = j * per + oo;
+            for i in 0..cin {
+                for ky in 0..k {
+                    for kx in 0..k {
+                        r[(ky * k + kx) * cin + i] = w[((o * cin + i) * k + ky) * k + kx];
+                    }
                 }
             }
         }
-    }
+    });
     r
 }
 
@@ -224,9 +279,11 @@ fn f32_lin(w: &[f32], n_out: usize, n_in: usize) -> Lin<'static> {
 
 fn to_bf16_pages(v: &[f32]) -> PageVec<u16> {
     let mut out = PageVec::<u16>::zeroed(v.len());
-    for (o, &x) in out.iter_mut().zip(v) {
-        *o = f32_to_bf16(x);
-    }
+    par_chunks(&mut out, LOAD_CHUNK, &|i, o| {
+        for (o, &x) in o.iter_mut().zip(&v[i * LOAD_CHUNK..]) {
+            *o = f32_to_bf16(x);
+        }
+    });
     out
 }
 
