@@ -585,6 +585,88 @@ __device__ __forceinline__ float blocksum(const float4* xv) {
     for (int j = 1; j < 8; j++) t = make_float4(t.x + xv[j].x, t.y + xv[j].y, t.z + xv[j].z, t.w + xv[j].w);
     return (t.x + t.y) + (t.z + t.w);
 }
+#ifndef MV_STAGE
+#define MV_STAGE 0
+#endif
+// Bytes of 256 values (8 blocks of 32) of the formats `MV_STAGE` takes (0: not those).
+template <int K>
+__device__ __forceinline__ constexpr u32 mv_sb() {
+    switch (K) {
+        case K_Q4_K: return 144;
+        case K_Q5_K: return 176;
+        case K_Q6_K: return 210;
+        case K_IQ4_XS: return 136;
+        case K_Q8_0: return 272;
+        case K_Q4_0: case K_IQ4_NL: return 144;
+        case K_Q5_0: return 176;
+        case K_Q2_K: return 84;
+        case K_Q3_K: case K_IQ3_S: return 110;
+        case K_IQ3_XXS: return 98;
+        case K_IQ2_XXS: return 66;
+        case K_IQ2_XS: return 74;
+        case K_IQ2_S: return 82;
+        default: return 0;
+    }
+}
+// `MV_STAGE` (unified-memory devices, `cuda.rs`): a warp's rows (NM of them: `rps`, `nb` blocks
+// of 32 each) come through shared memory 4 superblocks at a time, each lane
+// then taking its one block of 32 of a group (`f(rows in shared memory, block)`). The warp's
+// lanes load a group as consecutive 8-byte words, the next group's loads in flight while the
+// lanes take the last one's: where each lane loads its own block's pieces, the K-quants' rows
+// were read from a DGX Spark's memory at 170-195 GB/s, and at 215-231 so (docs/performance.md).
+// False (nothing done) for rows not 8-byte aligned (Q6_K rows of other than a multiple of 1024
+// values), blocks of more than 256 threads, and more than 32 KB of staged rows a block (Q8_0's gate
+// / up pairs of 2 rows a warp, the IQ2 formats' of 8): the caller takes the plain loop.
+#if MV_STAGE
+template <int K, int NM, typename F>
+__device__ __forceinline__ bool mv_staged(const u8* const* rps, u32 nb, u32 lane, u32 warp, F&& f) {
+    constexpr u32 SB = mv_sb<K>(), G = 4 * (SB ? SB : 8), NW = (G / 8 + 31) / 32;
+    if constexpr (SB == 0 || 8 * NM * G > 32768) {
+        return false;
+    } else {
+        __shared__ __align__(16) u8 stg[8][NM][G];
+        bool ok = blockDim.x <= 256;
+#pragma unroll
+        for (int m = 0; m < NM; m++) ok &= ((u64)rps[m] & 7) == 0;
+        if (!ok) return false;
+        uint2 r[NM][NW];
+        u32 rh[NM];
+        u32 ng = (nb + 31) / 32;
+        // Group c: its bytes (the last group may hold fewer superblocks), as 8-byte words and the
+        // 2-byte pieces past the last whole word (Q6_K's 210-byte superblocks).
+        auto bytes = [&](u32 c) { return min(4u, (nb - 32 * c) / 8) * SB; };
+        auto load = [&](u32 c) {
+            u32 n = bytes(c), nw = n / 8, nh = (n % 8) / 2;
+#pragma unroll
+            for (int m = 0; m < NM; m++) {
+                const u8* g = rps[m] + (u64)c * G;
+#pragma unroll
+                for (int i = 0; i < NW; i++)
+                    if (lane + 32 * i < nw) r[m][i] = ((const uint2*)g)[lane + 32 * i];
+                if (lane < nh) rh[m] = ((const u16*)(g + 8 * nw))[lane];
+            }
+        };
+        load(0);
+        for (u32 c = 0; c < ng; c++) {
+            u32 n = bytes(c), nw = n / 8, nh = (n % 8) / 2;
+            const u8* sm[NM];
+#pragma unroll
+            for (int m = 0; m < NM; m++) {
+                sm[m] = stg[warp][m];
+#pragma unroll
+                for (int i = 0; i < NW; i++)
+                    if (lane + 32 * i < nw) ((uint2*)stg[warp][m])[lane + 32 * i] = r[m][i];
+                if (lane < nh) ((u16*)(stg[warp][m] + 8 * nw))[lane] = (u16)rh[m];
+            }
+            __syncwarp();
+            if (c + 1 < ng) load(c + 1);
+            if (32 * c + lane < nb) f(sm, 32 * c + lane);
+            __syncwarp();
+        }
+        return true;
+    }
+}
+#endif
 template <int K>
 __device__ __forceinline__ void mv_body(const W& w, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 mode) {
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -595,7 +677,25 @@ __device__ __forceinline__ void mv_body(const W& w, const float* x, float* y, u3
     float a[MV_ROWS];
 #pragma unroll
     for (int i = 0; i < MV_ROWS; i++) a[i] = 0.f;
-    for (u32 b = lane; b < n_in / 32; b += 32) {
+    u32 b = lane;
+#if MV_STAGE
+    if constexpr (!BLOCK_SCALED(K)) {
+        // (Each lane's blocks in the plain loop's order: the same sums.)
+        const u8* rps[MV_ROWS];
+#pragma unroll
+        for (int i = 0; i < MV_ROWS; i++) rps[i] = w.q + (u64)min(r0 + i, n_out - 1) * w.rb;
+        if (mv_staged<K, MV_ROWS>(rps, n_in / 32, lane, warp, [&](const u8* const* sm, u32 bb) {
+                float4 xv[8];
+#pragma unroll
+                for (int j = 0; j < 8; j++) xv[j] = *(const float4*)(xt + 32 * bb + 4 * j);
+                float sx = blocksum<K>(xv);
+#pragma unroll
+                for (int i = 0; i < MV_ROWS; i++) a[i] += blockdot<K>(sm[i], lane, xv, sx);
+            }))
+            b = n_in / 32;
+    }
+#endif
+    for (; b < n_in / 32; b += 32) {
         float4 xv[8];
 #pragma unroll
         for (int j = 0; j < 8; j++) xv[j] = *(const float4*)(xt + 32 * b + 4 * j);
@@ -656,7 +756,31 @@ __device__ __forceinline__ void mvp_body(const W& w, const W& w2, const float* x
     float a[2][MVP_ROWS];
 #pragma unroll
     for (int i = 0; i < MVP_ROWS; i++) a[0][i] = a[1][i] = 0.f;
-    for (u32 b = lane; b < n_in / 32; b += 32) {
+    u32 b = lane;
+#if MV_STAGE
+    if constexpr (!BLOCK_SCALED(K)) {
+        // (As `mv_body`'s: the rows of both matrices staged, the same sums.)
+        const u8* rps[2 * MVP_ROWS];
+#pragma unroll
+        for (int i = 0; i < MVP_ROWS; i++) {
+            u32 row = min(r0 + i, n_out - 1);
+            rps[i] = w.q + (u64)row * w.rb;
+            rps[MVP_ROWS + i] = w2.q + (u64)row * w2.rb;
+        }
+        if (mv_staged<K, 2 * MVP_ROWS>(rps, n_in / 32, lane, warp, [&](const u8* const* sm, u32 bb) {
+                float4 xv[8];
+#pragma unroll
+                for (int j = 0; j < 8; j++) xv[j] = *(const float4*)(xt + 32 * bb + 4 * j);
+                float sx = blocksum<K>(xv);
+#pragma unroll
+                for (int m = 0; m < 2; m++)
+#pragma unroll
+                    for (int i = 0; i < MVP_ROWS; i++) a[m][i] += blockdot<K>(sm[m * MVP_ROWS + i], lane, xv, sx);
+            }))
+            b = n_in / 32;
+    }
+#endif
+    for (; b < n_in / 32; b += 32) {
         float4 xv[8];
 #pragma unroll
         for (int j = 0; j < 8; j++) xv[j] = *(const float4*)(xt + 32 * b + 4 * j);
@@ -2270,7 +2394,23 @@ __device__ __forceinline__ void mvq_body(const W& w, const W& w2, const u8* xq, 
         float a[2][MVQ_ROWS];
 #pragma unroll
         for (int i = 0; i < MVQ_ROWS; i++) a[0][i] = a[1][i] = 0.f;
-        for (u32 b = lane; b < nb; b += 32) {
+#if MV_STAGE
+        // (The staged rows take each lane's blocks in the plain loop's order: the same sums.)
+        const u8* rps[2] = {w.q + (u64)r0 * w.rb, w2.q + (u64)r0 * w2.rb};
+        u32 b = lane;
+        if (MVQ_ROWS == 1 &&
+            mv_staged<K, PAIR ? 2 : 1>(rps, nb, lane, warp, [&](const u8* const* sm, u32 bb) {
+                int4 x0 = xr[2 * bb], x1 = xr[2 * bb + 1];
+                const int xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+                float2 d = dr[bb];
+                a[0][0] += mvq_dot<K>(sm[0], lane, xv, d);
+                if constexpr (PAIR) a[1][0] += mvq_dot<K>(sm[1], lane, xv, d);
+            }))
+            b = nb;
+#else
+        u32 b = lane;
+#endif
+        for (; b < nb; b += 32) {
             int4 x0 = xr[2 * b], x1 = xr[2 * b + 1];
             const int xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
             float2 d = dr[b];
@@ -2324,7 +2464,27 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
         for (int i = 0; i < MVQ_ROWS; i++)
 #pragma unroll
             for (int t = 0; t < MVQT; t++) a[0][i][t] = a[1][i][t] = 0.f;
-        for (u32 b = lane; b < nb; b += 32) {
+#if MV_STAGE
+        const u8* rps[2] = {w.q + (u64)r0 * w.rb, w2.q + (u64)r0 * w2.rb};
+        u32 b = lane;
+        if (MVQ_ROWS == 1 && mv_staged<K, PAIR ? 2 : 1>(rps, nb, lane, warp, [&](const u8* const* sm, u32 bb) {
+#pragma unroll
+                for (int t = 0; t < MVQT; t++) {
+                    if ((u32)t < nt) {
+                        const int4* xr = (const int4*)(xq + (u64)t * n_in);
+                        int4 x0 = xr[2 * bb], x1 = xr[2 * bb + 1];
+                        const int xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+                        float2 d = xd[(u64)t * nb + bb];
+                        a[0][0][t] += mvq_dot<K>(sm[0], lane, xv, d);
+                        if constexpr (PAIR) a[1][0][t] += mvq_dot<K>(sm[1], lane, xv, d);
+                    }
+                }
+            }))
+            b = nb;
+#else
+        u32 b = lane;
+#endif
+        for (; b < nb; b += 32) {
 #pragma unroll
             for (int t = 0; t < MVQT; t++) {
                 if ((u32)t < nt) {

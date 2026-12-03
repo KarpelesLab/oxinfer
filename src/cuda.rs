@@ -785,6 +785,27 @@ fn mv_rows(kind: crate::ggml::GgmlType, unified: bool) -> u32 {
     }
 }
 
+/// Whether the matvecs of `kind` read their rows through shared memory (`MV_STAGE` in
+/// `inkling_cuda.cu`: a warp's lanes load 4 superblocks of its rows together as consecutive
+/// words, then each lane takes its block from there). On a unified-memory device, for the formats
+/// where it measured faster there (a DGX Spark's GB10, GB/s of weights over 17408 x 5120 / 5120 x
+/// 17408, int8 matvec where the format has one: Q4_K 195 / 191 -> 229 / 226, Q5_K 185 / 182 ->
+/// 229 / 227, Q6_K 173 / 169 -> 220 / 218, Q8_0 227 / 228 -> 231 / 229; f32 matvec: Q3_K 140-146
+/// / 121-127 -> 186-195 / 178-182, IQ3_S 156-165 / 139-142 -> 204-211 / 193-194, IQ3_XXS 173-177 /
+/// 151-152 -> 214-217 / 189-195, the IQ2 formats and Q2_K level or ahead; IQ4_XS, IQ4_NL and Q4_0
+/// level or behind, not taken; docs/performance.md). `OXINFER_CUDA_MV_STAGE=0` / `1`: never / for
+/// those formats on any device.
+pub(crate) fn mv_stage(kind: crate::ggml::GgmlType, unified: bool) -> bool {
+    use crate::ggml::GgmlType::*;
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var("OXINFER_CUDA_MV_STAGE").ok().map(|v| v != "0"))
+        .unwrap_or(unified)
+        && matches!(
+            kind,
+            Q4_K | Q5_K | Q6_K | Q8_0 | Q2_K | Q3_K | IQ3_S | IQ3_XXS | IQ2_XXS | IQ2_XS | IQ2_S
+        )
+}
+
 /// Threads per block of the ggml matvec: 128 on discrete cards (faster than 256 there, see
 /// [`mv_rows`]), 256 on unified-memory devices (as measured there).
 fn mv_threads(unified: bool) -> u32 {
@@ -1491,7 +1512,8 @@ impl CudaBackend {
             use crate::ggml::GgmlType::*;
             matches!(kind, Q4_K | Q6_K | Q8_0)
         };
-        self.gg_compile_id(kind.id(), &kind.to_string(), rows, q8, "")
+        let defs = if mv_stage(kind, integrated()) { "#define MV_STAGE 1\n" } else { "" };
+        self.gg_compile_id(kind.id(), &kind.to_string(), rows, q8, defs)
     }
 
     /// A Q8 or Q4 matrix (`--quant`, not affine Q4) as the ggml kernels take it, for the fast
