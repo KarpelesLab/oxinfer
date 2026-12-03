@@ -97,6 +97,25 @@ __device__ __forceinline__ void fx_gelu_body(const float* m, u64 ms, const float
 extern "C" __global__ void __launch_bounds__(256) fx_gelu(const float* m, u64 ms, const float* bias, u32 n, void* xh, u64 hs, u32* flag) { fx_gelu_body<false>(m, ms, bias, n, xh, hs, flag); }
 extern "C" __global__ void __launch_bounds__(256) fx_gelu_w(const float* m, u64 ms, const float* bias, u32 n, void* xh, u64 hs, u32* flag) { fx_gelu_body<true>(m, ms, bias, n, xh, hs, flag); }
 
+// ---- FLUX.2's SwiGLU: silu(g) * v over rows of m + bias (ms apart) holding n gate values then n
+// values, as input rows of n (hs values apart). Grid (blocks, rows).
+template <bool WIDE>
+__device__ __forceinline__ void fx_swiglu_body(const float* m, u64 ms, const float* bias, u32 n, void* xh, u64 hs, u32* flag) {
+    const float* r = m + (u64)blockIdx.y * ms;
+    u32 top = 0u;
+    for (u32 i = blockIdx.x * 256 + threadIdx.x; 2 * i < n; i += gridDim.x * 256) {
+        float2 g = *(const float2*)(r + 2 * i), bg = *(const float2*)(bias + 2 * i);
+        float2 v = *(const float2*)(r + n + 2 * i), bv = *(const float2*)(bias + n + 2 * i);
+        float g0 = g.x + bg.x, g1 = g.y + bg.y;
+        float y0 = g0 / (1.f + expf(-g0)) * (v.x + bv.x), y1 = g1 / (1.f + expf(-g1)) * (v.y + bv.y);
+        top = max(top, fx_top(y0, y1));
+        fx_put<WIDE>(xh, blockIdx.y, hs, i, y0, y1);
+    }
+    if (top >= 0x47000000u) *flag = 1u;
+}
+extern "C" __global__ void __launch_bounds__(256) fx_swiglu(const float* m, u64 ms, const float* bias, u32 n, void* xh, u64 hs, u32* flag) { fx_swiglu_body<false>(m, ms, bias, n, xh, hs, flag); }
+extern "C" __global__ void __launch_bounds__(256) fx_swiglu_w(const float* m, u64 ms, const float* bias, u32 n, void* xh, u64 hs, u32* flag) { fx_swiglu_body<true>(m, ms, bias, n, xh, hs, flag); }
+
 // ---- queries or keys as half planes: one warp per (row, head). The head's hd values of
 // src (rows xs apart) plus `bias` are RMS normed (eps) with weights `w` (`w` null: as they
 // are), their pairs (2 i, 2 i + 1) rotated by the angle `cs` / `sn` hold for (row0 + row, i)

@@ -622,6 +622,7 @@ impl<'a> Transformer<'a> {
             half_attention: !crate::gpu::exact_attention(),
             split_attention: self.split_attention.load(std::sync::atomic::Ordering::Relaxed),
             inputs: None,
+            swiglu: false,
         };
         let t0 = std::time::Instant::now();
         let key = (sigma.to_bits(), extra.t_cond, zero);

@@ -113,6 +113,13 @@ fn gelu(x: &mut [f64]) {
     }
 }
 
+/// FLUX.2's SwiGLU over rows of `2 n` (gate values, then values): rows of `n`.
+fn swiglu(x: &[f64], n: usize) -> Vec<f64> {
+    x.chunks(2 * n)
+        .flat_map(|r| (0..n).map(move |i| r[i] / (1.0 + (-r[i]).exp()) * r[n + i]))
+        .collect()
+}
+
 fn gated(x: &mut [f64], y: &[f64], gate: &[f32]) {
     let d = gate.len();
     for (i, (a, b)) in x.iter_mut().zip(y).enumerate() {
@@ -124,6 +131,16 @@ fn gated(x: &mut [f64], y: &[f64], gate: &[f32]) {
 /// in f64, with split and half inputs, with and without a token mask.
 #[test]
 fn passes_match_definition() {
+    check_passes(false);
+}
+
+/// The same with FLUX.2's SwiGLU MLPs.
+#[test]
+fn swiglu_passes_match_definition() {
+    check_passes(true);
+}
+
+fn check_passes(glu: bool) {
     let plat = crate::platform::detect();
     let Some(g) = plat.gpus.iter().find(|g| g.kind == crate::platform::GpuKind::Cuda) else {
         return;
@@ -138,16 +155,25 @@ fn passes_match_definition() {
     let (nd, ns, nx, ni, n_out) = (2usize, 2usize, 40usize, 90usize, 70usize);
     let nt = nx + ni;
     let seed = &mut 7u64;
+    // The MLPs' first layers' width (SwiGLU: gate and value rows).
+    let du = if glu { 2 * dm } else { dm };
+    let act = |up: &mut Vec<f64>| {
+        if glu {
+            *up = swiglu(up, dm);
+        } else {
+            gelu(up);
+        }
+    };
     let (x_emb, c_emb, proj) = (TLin::new(be, d, cin, seed), TLin::new(be, d, cj, seed), TLin::new(be, co, d, seed));
     // Per double block: [image, text] x [q, k, v, out, mlp up, mlp down].
     let mut dbl: Vec<[[TLin; 6]; 2]> = Vec::new();
     for _ in 0..nd {
-        dbl.push([0, 1].map(|_| [(d, d), (d, d), (d, d), (d, d), (dm, d), (d, dm)].map(|(o, i)| TLin::new(be, o, i, seed))));
+        dbl.push([0, 1].map(|_| [(d, d), (d, d), (d, d), (d, d), (du, d), (d, dm)].map(|(o, i)| TLin::new(be, o, i, seed))));
     }
     // Per single block: q, k, v, mlp, out.
     let mut sgl: Vec<[TLin; 5]> = Vec::new();
     for _ in 0..ns {
-        sgl.push([(d, d), (d, d), (d, d), (dm, d), (d, d + dm)].map(|(o, i)| TLin::new(be, o, i, seed)));
+        sgl.push([(d, d), (d, d), (d, d), (du, d), (d, d + dm)].map(|(o, i)| TLin::new(be, o, i, seed)));
     }
     let norm = |seed: &mut u64| -> Vec<f32> { (0..hd).map(|_| 1.0 + rnd(seed)).collect() };
     let dnorm: Vec<[Vec<f32>; 4]> = (0..nd).map(|_| [norm(seed), norm(seed), norm(seed), norm(seed)]).collect();
@@ -182,7 +208,7 @@ fn passes_match_definition() {
                 let (r0, n) = (rows0[s] * d, hs[s].len());
                 gated(&mut hs[s], &b[s][3].apply(&a[r0..r0 + n]), m(s, 2));
                 let mut up = b[s][4].apply(&ln_mod(&hs[s], d, m(s, 4), m(s, 3)));
-                gelu(&mut up);
+                act(&mut up);
                 gated(&mut hs[s], &b[s][5].apply(&up), m(s, 5));
             }
         }
@@ -195,7 +221,7 @@ fn passes_match_definition() {
             rms_rope(&mut q, d, hd, &snorm[i][0], &cos, &sin, 0);
             rms_rope(&mut k, d, hd, &snorm[i][1], &cos, &sin, 0);
             let a = attention(&q, &k, &v, nt, heads, hd, mask);
-            gelu(&mut up);
+            act(&mut up);
             let cat: Vec<f64> = (0..nt)
                 .flat_map(|r| a[r * d..(r + 1) * d].iter().chain(&up[r * dm..(r + 1) * dm]).copied())
                 .collect();
@@ -241,6 +267,7 @@ fn passes_match_definition() {
         half_attention: true,
         split_attention: false,
         inputs: Some(inputs),
+        swiglu: glu,
     };
     let mut sess = CudaFlux::new(be).expect("the FLUX kernels");
     for (inputs, masked, tol) in [
@@ -404,6 +431,7 @@ fn qwen_variant_matches_definition() {
         half_attention: true,
         split_attention: true,
         inputs: Some(inputs),
+        swiglu: false,
     };
     let mut sess = CudaFlux::new(be).expect("the FLUX kernels");
     let mut results = Vec::new();

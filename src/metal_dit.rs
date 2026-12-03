@@ -829,8 +829,8 @@ impl FluxSession for MetalFlux {
         if hd != 128 || heads * hd != d || !d.is_multiple_of(256) || ni == 0 || nd + ns == 0 || (ns > 0 && gap != 0) {
             return false;
         }
-        // No attention kernel with a score bias here (Chroma's token mask).
-        if inp.mask.is_some() {
+        // No attention kernel with a score bias here (Chroma's token mask), no SwiGLU (FLUX.2).
+        if inp.mask.is_some() || m.swiglu {
             return false;
         }
         let (split, no) = (inp.img_split, inp.n_out);

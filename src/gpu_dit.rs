@@ -134,6 +134,10 @@ pub struct FluxModel<'a> {
     /// projections' inputs and the attention's operands as halves, or as pairs of halves);
     /// None: the device's default.
     pub inputs: Option<InputPrecision>,
+    /// The MLPs are FLUX.2's SwiGLU (`silu(gate) * value`: the first layer's outputs are the
+    /// gate rows then the value rows, the second layer and a single block's output projection
+    /// read half that width) instead of GELU-tanh. A session without that kernel declines.
+    pub swiglu: bool,
 }
 
 /// One FLUX.1 call: the packed latent tokens, the T5 states, the rotary tables and the

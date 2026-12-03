@@ -106,6 +106,8 @@ struct Funcs {
     ln_mod: [F; 2],
     resid: F,
     gelu: [F; 2],
+    /// FLUX.2's SwiGLU (`fx_swiglu`, `fx_swiglu_w`): the same rows from gate and value halves.
+    swiglu: [F; 2],
     qk: F,
     v_scale: F,
     v_planes: F,
@@ -277,6 +279,7 @@ impl CudaFlux {
             ln_mod: [get("fx_ln_mod")?, get("fx_ln_mod_w")?],
             resid: get("fx_resid")?,
             gelu: [get("fx_gelu")?, get("fx_gelu_w")?],
+            swiglu: [get("fx_swiglu")?, get("fx_swiglu_w")?],
             qk: get("fx_qk")?,
             v_scale: get("v_scale")?,
             v_planes: get("v_planes")?,
@@ -503,17 +506,22 @@ impl CudaFlux {
         // The layers' shapes as the blocks use them.
         let du = d as u32;
         let wide = |l: &L, n_in: usize, n_out: usize| l.n_in as usize == n_in && l.n_out as usize == n_out;
+        // The width an MLP's activation leaves of its first layer's `n` outputs (SwiGLU: half).
+        let swiglu = m.swiglu;
+        let act_w = |n: u32| if swiglu { n / 2 } else { n };
         let mut dm = 0usize;
         let mut ok = x_emb.n_out == du && c_emb.is_none_or(|l| l.n_out == du) && proj.n_in == du;
         for b in &doubles {
             for s in 0..2 {
                 ok &= b.qkv[s].iter().all(|l| wide(l, d, d)) && wide(&b.out[s], d, d);
-                ok &= b.mlp[s][0].n_in == du && b.mlp[s][1].n_out == du && b.mlp[s][0].n_out == b.mlp[s][1].n_in;
+                ok &= b.mlp[s][0].n_in == du && b.mlp[s][1].n_out == du && act_w(b.mlp[s][0].n_out) == b.mlp[s][1].n_in;
+                ok &= !swiglu || b.mlp[s][0].n_out.is_multiple_of(4);
                 dm = dm.max(b.mlp[s][0].n_out as usize);
             }
         }
         for b in &singles {
-            ok &= b.qkv.iter().all(|l| wide(l, d, d)) && b.mlp.n_in == du && wide(&b.out, d + b.mlp.n_out as usize, d);
+            ok &= b.qkv.iter().all(|l| wide(l, d, d)) && b.mlp.n_in == du && wide(&b.out, d + act_w(b.mlp.n_out) as usize, d);
+            ok &= !swiglu || b.mlp.n_out.is_multiple_of(4);
             dm = dm.max(b.mlp.n_out as usize);
         }
         if !ok || !dm.is_multiple_of(2) {
@@ -613,12 +621,19 @@ impl CudaFlux {
             let (x, yy) = (h + row(r0, d), y + row(r0, d));
             be.launch(f.resid, (ew(d), rows as u32), 256, &mut args![x, yy, b, gate, du])
         };
+        // The MLP's activation of `rows` rows of `n` floats at `x` (the first layer's outputs,
+        // `b` its bias) as input rows `hs` values apart; SwiGLU writes `n / 2` values a row.
         let gelu = |x: u64, n: usize, b: u64, rows: usize, to: u64, hs: usize| {
+            let (k, w) = if swiglu {
+                (f.swiglu[split as usize], n / 2)
+            } else {
+                (f.gelu[split as usize], n)
+            };
             be.launch(
-                f.gelu[split as usize],
-                (ew(n / 2), rows as u32),
+                k,
+                (ew(w / 2), rows as u32),
                 256,
-                &mut args![x, n as u64, b, n as u32, to, hs as u64, flag],
+                &mut args![x, n as u64, b, w as u32, to, hs as u64, flag],
             )
         };
         let lo = |b: B| if planes == 2 { at(b) } else { 0u64 };
@@ -759,9 +774,9 @@ impl CudaFlux {
                 mark(4);
                 ok &= gemm(up, xh + hrow(r0, d), d, rows, mb, w);
                 mark(1);
-                ok &= gelu(mb, w, bias(up), rows, xh, w);
+                ok &= gelu(mb, w, bias(up), rows, xh, act_w(up.n_out) as usize);
                 mark(5);
-                ok &= gemm(down, xh, w, rows, y + row(r0, d), d);
+                ok &= gemm(down, xh, act_w(up.n_out) as usize, rows, y + row(r0, d), d);
                 mark(1);
                 for &(p0, pr, sec) in runs[s].iter() {
                     ok &= resid(p0, pr, bias(down), mo(s, 5, sec));
@@ -774,7 +789,7 @@ impl CudaFlux {
                 break;
             }
             let mo = |j: usize| cf(mods + (12 * nd + 3 * i + j) * d);
-            let w = b.mlp.n_out as usize;
+            let (w, wa) = (b.mlp.n_out as usize, act_w(b.mlp.n_out) as usize);
             ok &= ln_mod(0, nt, mo(1), mo(0));
             mark(4);
             for (j, to) in [qb, kb, vb].into_iter().enumerate() {
@@ -789,9 +804,9 @@ impl CudaFlux {
             ok &= attend();
             mark(2);
             // [attention | gelu(mlp)] rows.
-            ok &= half(ab, d, d, nt, xh, d + w) && gelu(mb, w, bias(&b.mlp), nt, xh + hrow(1, d), d + w);
+            ok &= half(ab, d, d, nt, xh, d + wa) && gelu(mb, w, bias(&b.mlp), nt, xh + hrow(1, d), d + wa);
             mark(5);
-            ok &= gemm(&b.out, xh, d + w, nt, y, d);
+            ok &= gemm(&b.out, xh, d + wa, nt, y, d);
             mark(1);
             ok &= resid(0, nt, bias(&b.out), mo(2));
             mark(6);

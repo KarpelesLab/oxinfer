@@ -19,7 +19,7 @@
 //! GGUF file in BFL layout.
 
 use crate::flux::rope::Rope;
-use crate::flux::transformer::{DoubleBlock, Layout, SingleBlock, ln_mod, silu, timestep_proj};
+use crate::flux::transformer::{DoubleBlock, Layout, SingleBlock, dit_lin, forward_vecs, ln_mod, silu, timestep_proj};
 use crate::flux::weights::{Dense, Loader};
 use crate::model::Quant;
 use crate::safetensors::ModelFiles;
@@ -139,6 +139,10 @@ pub struct Flux2Transformer {
     pub singles: Vec<SingleBlock<'static>>,
     /// Bytes of weights held (borrowed from the mapped checkpoint or quantized copies).
     pub weight_bytes: usize,
+    /// Whole passes on the device (FLUX.1's plan, `crate::gpu::dit::FluxSession`) where it has
+    /// one; `OXINFER_FLUX_DEVICE_PASS=0` turns them off.
+    device_passes: std::sync::atomic::AtomicBool,
+    gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::dit::FluxSession>>>,
     // Declared last: dropped after every layer borrowing it.
     _files: Box<ModelFiles>,
 }
@@ -269,6 +273,8 @@ impl Flux2Transformer {
             doubles,
             singles,
             weight_bytes,
+            device_passes: std::sync::atomic::AtomicBool::new(crate::flux::transformer::device_passes_default()),
+            gpu: std::sync::Mutex::new(None),
             _files: files,
         })
     }
@@ -377,6 +383,9 @@ impl Flux2Transformer {
         assert_eq!(txt.len(), n_txt * d, "text tokens");
         assert_eq!(rope.rows, nt, "rope table rows");
         let st: Vec<f32> = self.temb(t, guidance).iter().map(|&v| silu(v)).collect();
+        if let Some(v) = self.forward_device(img, n_img, txt, n_txt, &st, rope) {
+            return v;
+        }
         let (mi, mt, ms) = (
             self.mod_img.forward_vec(&st),
             self.mod_txt.forward_vec(&st),
@@ -402,6 +411,113 @@ impl Flux2Transformer {
         );
         self.proj_out.forward(&x, n_img)
     }
+}
+
+impl Flux2Transformer {
+    /// Whole transformer passes on the device where it has a plan for them (CUDA: FLUX.1's,
+    /// with SwiGLU MLPs); on by default (`OXINFER_FLUX_DEVICE_PASS=0` turns them off). Off, each
+    /// matmul and attention is offered to the device on its own and the rest runs on the CPU.
+    pub fn set_device_passes(&self, on: bool) {
+        self.device_passes.store(on, std::sync::atomic::Ordering::Relaxed);
+        if !on {
+            self.release_device();
+        }
+    }
+
+    /// Drops the device session's buffers (made again on the next device pass).
+    pub fn release_device(&self) {
+        *self.gpu.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// [`Self::forward`] as one device pass (`st`: SiLU of the conditioning vector); None when
+    /// the device has no plan for it or declines this call (a layer without a device copy, an
+    /// activation out of the plan's range).
+    fn forward_device(&self, img: &[f32], n_img: usize, txt: &[f32], n_txt: usize, st: &[f32], rope: &Rope) -> Option<Vec<f32>> {
+        use crate::gpu::dit::{FluxInput, FluxModel};
+        if !self.device_passes.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let be = crate::gpu::active()?;
+        let c = &self.cfg;
+        let d = c.hidden();
+        if c.head_dim != 128 || rope.dim != 128 {
+            return None;
+        }
+        let _t = crate::prof::start(crate::prof::Cat::Matmul);
+        let doubles = self.doubles.iter().map(|b| b.device_block()).collect::<Option<Vec<_>>>();
+        let singles = self.singles.iter().map(|b| b.device_block()).collect::<Option<Vec<_>>>();
+        let (Some(doubles), Some(singles), Some(x_emb), Some(proj_out)) = (doubles, singles, dit_lin(&self.x_emb), dit_lin(&self.proj_out))
+        else {
+            device_note(be.name());
+            return None;
+        };
+        let model = FluxModel {
+            dim: d,
+            heads: c.heads,
+            head_dim: c.head_dim,
+            x_emb,
+            // The text comes in embedded (`embed_text`).
+            ctx_emb: None,
+            doubles,
+            singles,
+            proj_out,
+            half_attention: !crate::gpu::exact_attention(),
+            split_attention: false,
+            inputs: None,
+            swiglu: true,
+        };
+        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if sess.is_none() {
+            *sess = Some(be.flux_session()?);
+        }
+        let _tp = crate::sd::ops::timing::start(crate::sd::ops::timing::PASS);
+        // The modulations of this timestep in the plan's layout: every double block the shared
+        // image and text sets, every single block the shared single set, then the head's
+        // (scale, shift).
+        let ys = forward_vecs(
+            be,
+            &[&self.mod_img, &self.mod_txt, &self.mod_single, &self.norm_out[0], &self.norm_out[1]],
+            st,
+        );
+        let mut mods = Vec::with_capacity((12 * self.doubles.len() + 3 * self.singles.len() + 2) * d);
+        for _ in &self.doubles {
+            mods.extend_from_slice(&ys[0]);
+            mods.extend_from_slice(&ys[1]);
+        }
+        for _ in &self.singles {
+            mods.extend_from_slice(&ys[2]);
+        }
+        mods.extend_from_slice(&ys[3]);
+        mods.extend_from_slice(&ys[4]);
+        // One angle per rotary pair.
+        let half = |t: &[f32]| t.iter().step_by(2).copied().collect::<Vec<f32>>();
+        let (cos, sin) = (half(&rope.cos), half(&rope.sin));
+        let inp = FluxInput {
+            img,
+            n_img,
+            txt,
+            n_txt,
+            cos: &cos,
+            sin: &sin,
+            mods: &mods,
+            img_split: n_img,
+            mods2: &[],
+            n_out: n_img,
+            mask: None,
+        };
+        let mut out = Vec::new();
+        sess.as_mut()?.forward(&model, &inp, &mut out).then_some(out)
+    }
+}
+
+/// Says once why a device with whole-pass plans runs this transformer operation by operation.
+fn device_note(device: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        eprintln!(
+            "[flux2: no whole passes on {device}: a layer has no device copy (device memory short, or a weight format without device kernels); running operation by operation]"
+        )
+    });
 }
 
 /// The `[t, y, x, l]` position of every token of a call (see [`Flux2Transformer::rope`]).

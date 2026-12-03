@@ -245,6 +245,20 @@ impl<'a> DoubleBlock<'a> {
         self.lins().iter().map(|l| l.bytes()).sum()
     }
 
+    /// The block as the device's whole-pass plans take it; None when a layer has a LoRA update
+    /// attached or no device copy.
+    pub(crate) fn device_block(&self) -> Option<crate::gpu::dit::FluxDouble<'_>> {
+        Some(crate::gpu::dit::FluxDouble {
+            img_qkv: dit_qkv(&self.img_qkv)?,
+            txt_qkv: dit_qkv(&self.txt_qkv)?,
+            norms: [&self.norms[0], &self.norms[1], &self.norms[2], &self.norms[3]],
+            img_out: dit_lin(&self.img_out)?,
+            txt_out: dit_lin(&self.txt_out)?,
+            img_mlp: [dit_lin(&self.img_mlp[0])?, dit_lin(&self.img_mlp[1])?],
+            txt_mlp: [dit_lin(&self.txt_mlp[0])?, dit_lin(&self.txt_mlp[1])?],
+        })
+    }
+
     /// The block's linear layers (weight streaming: their memory ranges).
     pub fn lins(&self) -> Vec<&Dense<'a>> {
         [&self.img_out, &self.txt_out]
@@ -443,6 +457,16 @@ impl<'a> SingleBlock<'a> {
 
     pub fn bytes(&self) -> usize {
         self.lins().iter().map(|l| l.bytes()).sum()
+    }
+
+    /// The block as the device's whole-pass plans take it (see [`DoubleBlock::device_block`]).
+    pub(crate) fn device_block(&self) -> Option<crate::gpu::dit::FluxSingle<'_>> {
+        Some(crate::gpu::dit::FluxSingle {
+            qkv: dit_qkv(&self.proj[..3])?,
+            mlp: dit_lin(&self.proj[3])?,
+            norms: [&self.norms[0], &self.norms[1]],
+            out: dit_lin(&self.out)?,
+        })
     }
 
     /// The block's linear layers.
@@ -959,33 +983,11 @@ impl FluxTransformer {
     /// The transformer as the device's whole-pass plans take it; None when a layer has a LoRA
     /// update attached or no device copy.
     fn device_model(&self) -> Option<crate::gpu::dit::FluxModel<'_>> {
-        use crate::gpu::dit::{FluxDouble, FluxModel, FluxSingle};
+        use crate::gpu::dit::FluxModel;
         let c = &self.cfg;
         let d = c.hidden();
-        fn qkv<'a>(l: &'a [Dense<'static>]) -> Option<[crate::gpu::dit::Lin<'a>; 3]> {
-            Some([dit_lin(&l[0])?, dit_lin(&l[1])?, dit_lin(&l[2])?])
-        }
-        let mut doubles = Vec::with_capacity(self.doubles.len());
-        for b in &self.doubles {
-            doubles.push(FluxDouble {
-                img_qkv: qkv(&b.img_qkv)?,
-                txt_qkv: qkv(&b.txt_qkv)?,
-                norms: [&b.norms[0], &b.norms[1], &b.norms[2], &b.norms[3]],
-                img_out: dit_lin(&b.img_out)?,
-                txt_out: dit_lin(&b.txt_out)?,
-                img_mlp: [dit_lin(&b.img_mlp[0])?, dit_lin(&b.img_mlp[1])?],
-                txt_mlp: [dit_lin(&b.txt_mlp[0])?, dit_lin(&b.txt_mlp[1])?],
-            });
-        }
-        let mut singles = Vec::with_capacity(self.singles.len());
-        for b in &self.singles {
-            singles.push(FluxSingle {
-                qkv: qkv(&b.proj[..3])?,
-                mlp: dit_lin(&b.proj[3])?,
-                norms: [&b.norms[0], &b.norms[1]],
-                out: dit_lin(&b.out)?,
-            });
-        }
+        let doubles = self.doubles.iter().map(|b| b.device_block()).collect::<Option<Vec<_>>>()?;
+        let singles = self.singles.iter().map(|b| b.device_block()).collect::<Option<Vec<_>>>()?;
         Some(FluxModel {
             dim: d,
             heads: c.heads,
@@ -998,6 +1000,7 @@ impl FluxTransformer {
             half_attention: !crate::gpu::exact_attention(),
             split_attention: false,
             inputs: self.device_inputs(),
+            swiglu: false,
         })
     }
 
@@ -1287,6 +1290,11 @@ pub(crate) fn dit_lin<'a>(d: &'a Dense) -> Option<crate::gpu::dit::Lin<'a>> {
         side_gains: Vec::new(),
         rot: None,
     })
+}
+
+/// Three layers (q, k, v) as [`dit_lin`] gives them.
+fn dit_qkv<'a>(l: &'a [Dense]) -> Option<[crate::gpu::dit::Lin<'a>; 3]> {
+    Some([dit_lin(&l[0])?, dit_lin(&l[1])?, dit_lin(&l[2])?])
 }
 
 pub(crate) fn forward_many_into(ls: &[Dense], x: &[f32], rows: usize, outs: &mut [&mut [f32]]) {
