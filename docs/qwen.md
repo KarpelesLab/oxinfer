@@ -166,6 +166,34 @@ noted):
 So today Base can be specialized here by search (`heretic`) and by hooks, and can serve
 adapters trained elsewhere; training one from episodes needs the Gated DeltaNet backward pass.
 
+## The vision tower's speed
+
+On x86-64 with AVX-512 the tower's attention runs on a blocked CPU kernel (`src/vision_attn.rs`:
+no score matrix, keys streamed in blocks of 64 with an online softmax, everything laid out along
+16-query vectors), whatever device is active: the GPU attention it replaces held a `[queries,
+keys]` matrix per head and repacked the keys and values on the host for every chunk of queries,
+and was slower than the CPU at every size measured. `OXINFER_TOWER_ATTN_REF=1` restores the
+previous path. The tower's linear layers stay where they were (the GPU when one is active).
+Measured on a Threadripper 9970X (32 threads) with an RTX 5080, the build before and this one
+run one after the other on a loaded machine; seconds for the image's whole line (preprocessing,
+tower, merger), then the first token (that plus the prompt's prefill):
+
+| | cpu, before -> after | cuda, before -> after |
+|---|---|---|
+| 0.8B, 512x384 (192 tokens) | 0.18 -> 0.17 s; first token 0.38 -> 0.36 s | 0.19 -> 0.18 s; 0.39 -> 0.42 s |
+| 0.8B, 1024x768 (768 tokens) | 0.93 to 0.94 -> 0.83 to 0.95 s; 1.44 to 1.50 -> 1.36 to 1.59 s | 1.17 -> 0.87 s; 1.43 -> 1.12 s |
+| 0.8B, 4000x3000 JPEG (11750 tokens) | 115.8 -> 55.8 s; 148.0 -> 90.3 s | 162.4 -> 48.1 s; 163.2 -> 49.1 s |
+| 4B, 512x384 | 0.45 -> 0.42 s; 1.30 -> 1.26 s | 0.54 -> 0.46 s; 1.64 -> 1.62 s |
+| 4B, 1024x768 | 2.84 -> 2.40 s; 5.63 -> 5.32 s | 2.95 -> 2.57 s; 4.27 -> 3.86 s |
+| 9B, 1024x768 | 3.77 -> 2.82 s; 7.84 -> 6.67 s | not run |
+
+The greedy replies (64 tokens) are the same in every case, and the image features within
+1.1e-4 / 2.7e-4 (0.8B) and 5.3e-5 / 1.2e-3 (4B) of the previous build's at 512 / 1024 pixels,
+for features of magnitude 4 to 9. At 4000x3000 the attention over 47000 patches is still most of
+the time (28 s of the 0.8B tower's 38 s in a quieter run); on the GPU it would need an attention
+that streams the keys, which this path does not have. More in
+[Performance](performance.md#vision-encoders-on-an-x86-64-cpu).
+
 ## Qwen3.8-27B-Heretic and its packagings
 
 `darrellbest/Qwen3.8-27B-Heretic` is Qwen3.8-27B with `attn.o_proj` and `mlp.down_proj` of layers

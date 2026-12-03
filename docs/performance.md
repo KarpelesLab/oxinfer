@@ -6624,6 +6624,93 @@ Not run (their weights were not on the machine and were not fetched): ZONOS3-Min
 Drama 3 (41.5 GB), Raon-1, LFM3's speech, Nemotron's transcription, Whisper medium and large,
 `htdemucs_ft` and `htdemucs_6s`, the 32 and 44 kHz SNAC models.
 
+## Vision encoders on an x86-64 CPU
+
+December 2026, Threadripper 9970X (32 cores / 64 threads, AVX-512) with an RTX 5080, bf16
+weights, 32 threads. Each line is the release build before and after, run one after the other
+under the benchmark lock on a machine shared with other jobs (the load average at the start of
+each run is given: 40 to 85 on 64 hardware threads, so the absolute times move by up to 2x
+between runs; the ratios of neighbouring runs are what to read). "Encoder" is the image's
+whole line (preprocessing, the tower, the projection), "first token" that plus the prompt's
+prefill. Replies are greedy and were compared to their end (64 tokens for Qwen, the whole
+document for Unlimited-SVG and Unlimited-OCR-2).
+
+| model, input, device | encoder before -> after | first token before -> after | reply |
+|---|---|---|---|
+| Unlimited-SVG, 512x512 shapes (2048 view), cpu | 77.7 s (load 44), 53.4 s (82) -> 15.1 s (85), 7.1 s (65) | 81.0, 54.5 -> 17.6, 8.3 s | identical (279 tokens) |
+| Unlimited-SVG, the same, cpu, quieter (ci build, load 40) | 36.8 s -> 5.4 s | 37.8 -> 6.2 s | identical |
+| Unlimited-SVG, 800x500 chart, cpu | 43.2 s (65) -> 6.7 s (60) | 44.3 -> 7.7 s | identical (332 tokens) |
+| Unlimited-SVG, 512x512 shapes, cuda | 43.2 s (58) -> 6.5 s (52) | 44.4 -> 7.7 s | identical |
+| Unlimited-OCR-2, A4 text page (1024 view + 6 tiles of 640), cpu | 8.8 s (50) -> 4.1 s (53) | 9.7 -> 5.0 s | identical (246 tokens) |
+| Unlimited-OCR-2, the same, cuda | 9.3 s (55) -> 4.4 s (55) | 10.4 -> 5.5 s | identical |
+| Qwen3.5-0.8B, 512x384 (192 tokens), cpu | 0.18, 0.18 s -> 0.17, 0.17 s | 0.38 -> 0.36 s | identical |
+| Qwen3.5-0.8B, 512x384, cuda | 0.19 s -> 0.18 s | 0.39 -> 0.42 s | identical |
+| Qwen3.5-0.8B, 1024x768 (768 tokens), cpu | 0.93, 0.94 s -> 0.83, 0.95 s | 1.44, 1.50 -> 1.36, 1.59 s | identical |
+| Qwen3.5-0.8B, 1024x768, cuda | 1.17 s -> 0.87 s | 1.43 -> 1.12 s | identical |
+| Qwen3.5-0.8B, 4000x3000 JPEG (11750 tokens), cpu | 115.8 s (57) -> 55.8 s (66) | 148.0 -> 90.3 s | identical |
+| Qwen3.5-0.8B, the same, cpu, quieter (ci build) | 91.6 s -> 37.8 s | | |
+| Qwen3.5-0.8B, 4000x3000 JPEG, cuda | 162.4 s (73) -> 48.1 s (50) | 163.2 -> 49.1 s | identical |
+| Qwen3.5-4B, 512x384, cpu / cuda | 0.45 / 0.54 s -> 0.42 / 0.46 s | 1.30 / 1.64 -> 1.26 / 1.62 s | identical |
+| Qwen3.5-4B, 1024x768, cpu / cuda | 2.84 / 2.95 s -> 2.40 / 2.57 s | 5.63 / 4.27 -> 5.32 / 3.86 s | identical |
+| Qwen3.5-9B, 1024x768, cpu | 3.77 s -> 2.82 s | 7.84 -> 6.67 s | identical |
+
+**What the profiles showed** (stage timers around each operation of the encoders, under the
+lock):
+
+- **Unlimited-SVG / Unlimited-OCR-2 (SAM ViT-B into CLIP-L).** At 2048 pixels the SAM's four
+  global-attention blocks over 16384 tokens took 7.4 to 8.0 s each, 31 of the 37 s: per head,
+  the whole `[16384, 16384]` score matrix (1 GB) was written by one GEMM, softmaxed row by row
+  with a libm exponential per score, transposed for the second GEMM, one head after the other;
+  the eight windowed blocks ran 100 windows x 12 heads as 1200 small calls each. Now one task
+  per (window or grid, head, 4 blocks of 32 queries) streams blocks of 64 keys with an online
+  softmax (`src/vision_attn.rs`): 0.24 to 0.27 s for the global grid's 12 heads, 27 to 30 ms
+  for the 100 windows (the kernel alone, `unlimited_ocr::tests::sam_attention_bench`). The encoder's 5.4 s is now: the linear layers 2.4 s
+  (the shared bf16 GEMM at 0.6 to 1.5 TFLOP/s; 768-wide outputs are the slow ones), the global
+  attention 1.1 s, the windows' attention 0.4 s, norms, copies and GELU 0.6 s, CLIP 0.55 s, the
+  neck 0.3 s.
+- **The kernel's layout.** The blocked attention of `sd::ops` (`attention_fast`) on the same
+  global grid without positions takes 0.44 to 0.50 s, and 0.60 to 0.67 s with the libm
+  exponential (`attention`, which the image towers used). Its products run on the prefill GEMM's
+  micro-kernel, whose `[token, row]` outputs are stored one value at a time (256 scalar stores
+  for 1024 multiply-adds at these 64-deep products), and its softmax walks each query's row of
+  scores. `vision_attn` lays everything out along the queries: scores `[key, query]`, sums
+  `[channel, query]`; both products are a broadcast key or value element times a vector of 16
+  queries, stored whole, and the softmax, the rescaling and SAM's two position terms run on the
+  same vectors. A first version on the shared micro-kernel with the scores transposed was
+  0.40 to 0.42 s; a portable version left to the compiler (the same loops, no intrinsics) took
+  4.4 s (the 8 x 32 sums were not kept in registers), so the products are AVX-512 intrinsics and
+  the module is used on x86-64 with AVX-512 only (elsewhere the previous paths, unchanged).
+- **Memory, at 47000 tokens.** A head's keys and values are then 24 MB, past the L3 cache; one
+  block of 32 queries per task read them 1469 times per head (5 TB per Qwen3.5-0.8B tower):
+  49.7 s of attention. Four blocks of queries per task, each block of keys used by all four
+  from the core's caches: 27.8 s.
+- **Qwen3.5's tower on CUDA.** The GPU attention (`gpu::Backend::attention`) holds a `[queries,
+  keys]` matrix per head and repacks the keys and values on the host, one thread, for each chunk
+  of queries `qwen_vision::attention_chunked` hands it: 0.34 s for the 12 layers' attention at
+  1024x768 against 0.29 s on the CPU, and at 4000x3000 the tower took longer with the GPU
+  than without (162 against 116 s in the table's pair, 98 against 91 s in a quieter one). The tower's attention now runs on the CPU kernel whatever the
+  device (`OXINFER_TOWER_ATTN_REF` set: the previous path); its linear layers stay on the GPU.
+- **Preprocessing** is milliseconds: a 4000x3000 JPEG decodes in 79 ms (the PNG of the same
+  picture 152 ms), Unlimited-SVG's 2048 view (resize, pad, normalize) 26 to 61 ms, Qwen's
+  smart resize and patches 46 to 62 ms; at 1024x768 9 to 41 ms in all. Not changed.
+
+Outputs: the replies above are identical. The encoder features against the previous build:
+Unlimited-SVG at most 3.0e-3 (shapes) and 6.6e-3 (chart) for features of magnitude 4.7 to 4.9
+(mean differences 1.1e-5; the packed embeddings 2.0e-3 and 3.9e-3), Unlimited-OCR-2's page
+8.4e-4 (magnitude 2.9), Qwen3.5-0.8B 1.1e-4 / 2.7e-4 and Qwen3.5-4B 5.3e-5 / 1.2e-3 at 512 /
+1024 pixels (magnitude 4 to 9; means below 1e-6). The kernel differs from a plain softmax
+attention only by rounding (queries scaled before the product, running maxima,
+`kernels::fast_exp`); `vision_attn::tests` and `unlimited_ocr::tests::sam_attention_blocked_matches`
+hold it within 1e-5 of `sd::ops::attention` and of the previous SAM attention.
+
+What remains slow: the large image on Qwen3.5 (48 to 56 s of tower for 11750 tokens, 3.2e11
+query-key pairs at the kernel's rate of about 0.09 ns per pair on 32 loaded cores; with a GPU
+active it is still the CPU's work: a GPU attention that streams the keys exists for FLUX only,
+`cuda_flux.cu`, and was not wired here), and the shared bf16 GEMM for the SAM's linear layers (2.4 of the 5.4 s;
+on the GPU the same layers are no faster, the 200 MB outputs' copies back cost what the GPU
+saves). Shared kernels touched: none changed (`sd::ops`, the GEMM and `cuda.rs` are as they
+were); `vision_attn` is new and used by `unlimited_ocr` and `qwen_vision` only.
+
 ## Quantization quality
 
 Q8 and Q4 are both measured against the bf16 output distribution (itself within 1e-4 of the

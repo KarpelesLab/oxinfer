@@ -175,7 +175,11 @@ coordinate differs (797 for 795); the text is the same.
 
 Speed on 64 x86 cores (bf16 weights, CPU only): 3.5 s per 1024x1024 view through the encoder
 (10.5 s for a page with 6 tiles, 17.5 s with 12), prefill at 760-810 tokens/s, decoding at 29-35
-tokens/s.
+tokens/s. The encoder's attention has since been reworked (no score matrix, the windows of a
+block in one pass; see [Performance](performance.md#vision-encoders-on-an-x86-64-cpu)): an A4
+text page with 6 tiles took 4.1 s through the encoder against 8.8 s for the build before, run
+one after the other on a loaded Threadripper 9970X (32 threads), with the same 246-token reply
+and encoder features within 8.4e-4 of the previous build's (magnitude 2.9).
 
 ## Not done, not verified
 
@@ -195,9 +199,9 @@ tokens/s.
 - **Inputs**: PNG files only were compared. JPEG decoding is not Pillow's, so pixels may differ
   by a rounding step; images with an alpha channel or an EXIF orientation were not compared (the
   reference converts to RGB with Pillow and ignores the orientation).
-- **Speed**: nothing was optimized. The encoder and the per-token attention run on the CPU even
-  with a GPU active (the tiled page: 9.0 s of encoder instead of 10.5, prefill 1160 tokens/s,
-  decoding unchanged).
+- **Speed**: only the encoder's attention was reworked (above). The encoder and the per-token
+  attention run on the CPU even with a GPU active (the tiled page: 9.0 s of encoder instead of
+  10.5 before that change, 4.4 s after it; prefill 1160 tokens/s, decoding unchanged).
 - **Quantized weights**: `--quant q8|q4` go through the usual loaders (the decoder's matrices
   only; the encoder and the routers stay bf16); only the q8 run above was looked at. No
   `--save-quantized`, no GGUF.

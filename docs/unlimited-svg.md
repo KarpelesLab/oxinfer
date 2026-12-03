@@ -154,7 +154,7 @@ On a Threadripper 9970X (32 threads used) with an RTX 5080, bf16 weights:
 | | `--device cpu` | `--device cuda` |
 |---|---|---|
 | loading | 1.3 - 2.2 s | the same |
-| encoder, one 2048x2048 view | 24 - 27 s | 24 - 27 s (it runs on the CPU either way) |
+| encoder, one 2048x2048 view | 5.4 - 15 s (was 24 - 78 s) | 6.5 s (was 43 s; it runs on the CPU either way) |
 | prompt, 1060 tokens | 0.72 - 0.81 s (1300 - 1470 tokens/s) | 0.81 - 0.84 s |
 | reply of 271 / 297 tokens | 44.8 - 49.1 tokens/s | 46.9 - 48.9 tokens/s |
 | reply of 2619 tokens | 38.7 - 40.7 tokens/s | 42.0 tokens/s |
@@ -162,10 +162,17 @@ On a Threadripper 9970X (32 threads used) with an RTX 5080, bf16 weights:
 | the landscape, start to end | 91 s | 93 s |
 | peak resident memory | 10.2 GB | 10.4 GB |
 
-The encoder is most of the time for a simple picture, and its cost does not depend on the
-picture: the four global-attention blocks of the SAM over 16384 tokens (a 1 GB score matrix per
-head, which is also most of the memory above the 6.7 GB of weights). The GPU's memory use was not
-measured (the card was shared with other jobs during these runs).
+The rows other than the encoder's are from the first measurements (the machine less loaded).
+The encoder's cost does not depend on the picture. It was the four global-attention blocks of
+the SAM over 16384 tokens (a 1 GB score matrix per head, one head after the other: 31 of 37 s);
+they now stream blocks of keys without a score matrix (`src/vision_attn.rs`, x86-64 with
+AVX-512), and the encoder's 5.4 s (a quiet run; 7 to 15 s with the machine loaded) are its linear
+layers (2.4 s), the global attention (1.1 s), the windows' attention (0.4 s), the rest of the SAM
+and CLIP. The replies of the shapes and of the chart are the same documents before and after,
+the encoder features within 3.0e-3 and 6.6e-3 of the previous build's (magnitude 5, mean
+difference 1e-5); see [Performance](performance.md#vision-encoders-on-an-x86-64-cpu). The peak
+memory above was measured before that change; the GPU's memory use was not measured (the card
+was shared with other jobs during these runs).
 
 ## Not done, not verified
 
@@ -175,8 +182,9 @@ measured (the card was shared with other jobs during these runs).
   about 120 shapes) and nothing else. No photo, no scan, no dense diagram; no reply longer than 2619
   tokens (a context of 3679), though the model card speaks of replies past 10000 tokens.
   Sampling (`--temp`) was not tried.
-- **Speed**: nothing was optimized for this model. The encoder and the per-token attention run on
-  the CPU even with a GPU active.
+- **Speed**: only the encoder's attention was reworked (above). The encoder and the per-token
+  attention run on the CPU even with a GPU active (the encoder's linear layers go to the GPU and
+  are no faster there).
   Decoding slows as the reply grows (every token reads all the earlier ones).
 - **Other view sizes**: the model's code can run smaller views and tiles (DeepSeek-OCR's modes);
   the model card uses 2048 pixels without tiles, and that is the only mode here.
