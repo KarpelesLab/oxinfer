@@ -5827,6 +5827,174 @@ the server end to end with concurrent requests (the rows above are `forward_batc
 benchmark), the Gemma / Llama family's verification on the fast plans, Qwen3.8-27B in bf16 or
 with `--quant`, UD-Q3_K_XL, long contexts, and Qwen3-8B without an option.
 
+#### DGX Spark, CUDA: decode kernels (December 2026)
+
+A round on one stream's decoding on the same kind of machine (a second DGX Spark, GB10, driver
+580.173.02), December 4. "Before" is `3e72d6a` (v0.0.31), "after" this round on top of it, both
+`--release` and built on the machine; llama.cpp is master `94f3af3` built there with CUDA. The
+machine was a member of a running cluster whose server held GLM-5.3 on the CPU (its weights in
+the page cache, idle during the runs); one job ran at a time, and the builds compared alternate
+within a job. Commands as in the round above (`parity_bench ... pp=64 tg=128`, median of 3, two
+jobs: ranges; `llama-bench -p 0 -n 128 -r 3`; `rows_bench M 24 1,2,4,8`).
+
+**Where the time went.** A token of Qwen3.8-27B UD-Q4_K_M (15.4 GB) before: 85.2 to 85.4 ms of
+kernels (`OXINFER_CUDA_DECODE_TRACE=1`), 82.3 to 84.1 of them the 396 matvecs (183 to 187 GB/s
+over the file's formats), then 2.1 to 2.8 ms bringing the recurrent states down and 0.15 to 0.38
+ms of host; the step ran op by op (its launches overlapped, 2.7 ms), because the states' copies
+were queued between the layers. llama.cpp's token is 76 ms (13.15 tok/s). Llama-3.2-1B Q4_K_M:
+4.58 ms of kernels, nearly all the 73 matvecs, against llama.cpp's 4.39 ms token. A kernel
+streaming 2 GB reads this memory at 220 GB/s ([platforms](platforms.md#cuda-speed-and-memory-on-the-gb10)),
+and the int8 GEMM of 8 tokens read Q4_K at 237 GB/s where its one-token matvec read it at 195:
+the matvecs' loads, not the memory. In those kernels each lane loads the pieces of its own block
+of 32 values (a K-quant's superblock header, its 32 bytes of nibbles, Q6_K's 2-byte aligned
+words, Q5_K's 32 high-bit bytes that eight lanes share); load hints were tried first and changed
+nothing (below).
+
+**What changed** (four commits, each with its own numbers):
+
+- *Matvec rows through shared memory* (`MV_STAGE`, `mv_staged` in `inkling_cuda.cu`): a warp's
+  lanes load 4 superblocks of its rows together as consecutive 8-byte words into shared memory,
+  the next group's loads in flight while each lane takes its block of the last one, in the plain
+  loop's order (the same sums, bit for bit). GB/s of weights (`cuda::tests::ggml_bench`,
+  `BENCH_T=8`, 17408 x 5120 / 5120 x 17408, two runs each):
+
+  | | before | after |
+  |---|---|---|
+  | Q4_K, int8 matvec | 195-196 / 190-192 | 228-229 / 225-228 |
+  | Q6_K, int8 matvec | 172-173 / 168-169 | 215-221 / 217-220 |
+  | Q8_0, int8 matvec | 219-228 / 227-228 | 230-231 / 228-230 |
+  | Q3_K | 140-146 / 121-127 | 186-196 / 178-182 |
+  | IQ3_S | 156-165 / 139-142 | 204-211 / 193-194 |
+  | IQ3_XXS | 173-177 / 151-152 | 214-217 / 189-195 |
+  | IQ2_S / IQ2_XXS / Q2_K | 246-251 / 217-218, 262-272 / 206-208, 225-252 / 223-239 | 261 / 239, 260-261 / 231-232, 250-251 / 227-238 |
+
+  IQ4_XS (f32), IQ4_NL and Q4_0 were level or behind (IQ4_NL 218-222 / 172-177 against 206-221
+  / 182-194, Q4_0 260-262 / 280-281 against 260 / 231-257) and keep the plain loop, as do rows
+  that are not 8-byte aligned and a block's rows past 32 KB of shared memory (Q8_0's gate / up
+  pairs, the IQ2 formats' pairs of 8 rows a warp). On a unified-memory device only
+  (`OXINFER_CUDA_MV_STAGE=0` / `1`: never / on any device).
+- *Int8 matvecs for Q5_K and IQ4_XS* (`mvq_K` and its family, which Q4_K, Q6_K and Q8_0 had):
+  the step's x rounded to int8 per block of 32 as for those formats (and as llama.cpp rounds
+  it), Q5_K's fifth bits and IQ4_XS's table (by byte permutes) into dp4a. IQ4_XS 217-218 /
+  185-201 on the f32 matvec -> 218-220 / 216-219; Q5_K 225-226 / 211-212 (rows staged) ->
+  227-231 / 226-229. Unstaged, the int8 Q5_K was behind its f32 matvec (183-185 / 179-182
+  against 192-194 / 177-182). On a unified-memory device only (`OXINFER_CUDA_MVQ_MORE=0` keeps
+  the f32 matvec). Their multi-token steps keep the GEMM: with the int8 sweep over several
+  tokens (`mvqt`, `OXINFER_CUDA_MVQT_MORE=1`) the 27B's 2- and 4-row steps were faster (82.0 /
+  94.1 ms against 91.0 / 100.8) but its 8-row steps slower (125.6 against 120.6), and with
+  DSpark's 8-token verifications on it the cost-aware policy stopped drafting (code prompt 29.7
+  -> 20.3 tok/s, 211 forwards for 399 tokens where it took 90).
+- *Recurrent states where the host has them.* The GB10 reads and writes the host's pageable
+  memory through the host's page tables (ATS, `CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES`):
+  a kernel streaming a 149 MB `std::vector` read and wrote it in 1.45 to 1.50 ms, a device
+  buffer in 1.73 to 1.80, and `cuMemcpy` of it down took 2.66 ms. A one-token step now runs the
+  Gated DeltaNet kernels on the session's own state buffers: nothing goes up or down, and the
+  step is one graph again. Batched rows do the same where nothing can decline the step after its
+  kernels ran (the exact plans); the fast plans' rows, whose f16 range check may, bring their
+  states down by a copy kernel once the check has passed instead of through the pinned buffer one
+  session after the other. `OXINFER_CUDA_HOST_STATES=0` copies as before.
+- *Verification steps and rewinds in place.* The exact multi-token plans (oxinfer's Q8 / Q4
+  weights, bf16: those whose step nothing declines after its kernels) run on the host's states in
+  place too; the states from before a step are kept on the device (the device snapshot
+  `DecodePlan::snapshots_states` of the discrete-card round, here taken from the host's buffers
+  by a kernel), and a rejected draft's replay restores them and runs in place. Qwen3.5-9B
+  `--quant q4` with MTP (its default), 400 tokens, prose / code: 54.5-54.7 / 61.5 -> 58.7 / 65.5
+  tok/s with the same 140 / 125 forwards (measured before the device snapshot was merged in).
+  The GGUF files' fast plans still copy.
+
+**Results.** One stream, tg128, tok/s:
+
+| | before | after | llama.cpp |
+|---|---:|---:|---:|
+| Llama-3.2-1B Q4_K_M | 206.8-211.6 | 242.8-250.2 | 228.0 |
+| Qwen3.8-27B UD-Q4_K_M | 11.2-11.3 | 13.9-14.1 | 13.15 |
+| Qwen3.8-27B UD-Q3_K_XL (12.2 GB) | 12.8-12.9 | 16.0 | 15.57 |
+| Qwen3.5-0.8B bf16 (safetensors) | 113.8-114.4 | 132.5-132.7 | |
+| Qwen3.5-9B `--quant q4` | 42.8-43.1 | 47.7-47.8 | |
+
+(The two Qwen3.5 rows gain from the states alone: their matvecs are not ggml's.) On the 27B
+each change was taken out in turn: 13.9 to 14.0 with all three, 13.0 with the states copied,
+12.5 with the f32 Q5_K / IQ4_XS matvecs, 12.6 without the staged rows. Its token after: 71.4 to
+71.5 ms of kernels in one graph, the matvecs 378 launches (the int8 formats' q / k / v in one),
+no states' copy, 0.11 to 0.13 ms of host between steps. Llama-3.2-1B's gain is the staged rows
+alone (206.8 without them).
+
+Batched decode steps (`rows_bench`), ms a step at 1 / 2 / 4 / 8 rows (tok/s of all rows):
+
+| | before | after |
+|---|---|---|
+| Qwen3.8-27B UD-Q4_K_M | 88.8-89.7 / 101.1-102.4 / 117.6-119.1 / 151.6-152.7 (52.4-52.8 at 8) | 71.8-72.0 / 91.1 / 100.4-100.6 / 120.3-120.9 (66.2-66.5) |
+| Llama-3.2-1B Q4_K_M | 4.84-4.87 / 5.30-5.36 / 5.76-5.77 / 6.93-6.95 (1150-1155) | 4.06-4.07 / 4.67-4.73 / 5.11-5.20 / 6.58 (1216) |
+| Qwen3.5-0.8B bf16 | 8.47-8.59 / 11.16-11.37 / 14.48-14.75 / 21.25-21.52 (372-376) | 7.51-7.62 / 9.54-9.58 / 10.95-10.98 / 14.19 (564) |
+| Qwen3.5-9B bf16 | 70.4-71.8 / 76.9-77.0 / 85.6-85.9 / 105.5-105.8 (75.6-75.9) | 68.2 / 72.8 / 77.2 / 87.7 (91.2) |
+
+
+**Agreement.** The staged rows and the states in place change no bit: with
+`OXINFER_CUDA_MVQ_MORE=0` the 400-token greedy replies (the two prompts of the round above) of
+Llama-3.2-1B, the 27B UD-Q4_K_M and UD-Q3_K_XL, and Qwen3.5-0.8B and 9B `--quant q4` are byte
+for byte the "before" build's, and the GPU's
+logits differ from the CPU path's by the same mean KL (`OXINFER_GPU_DECODE_CHECK=1`, 48 steps:
+5.91e-4 on Llama-3.2-1B, 9.11e-5 on the 27B); the batched rows of Llama-3.2-1B, Qwen3.5-0.8B and
+Qwen3.5-9B bf16 (`ROWS_CHECK=1`, exact plans, states in place) are their one-token steps' logits
+bit for bit, as before. The int8 Q5_K / IQ4_XS matvecs round x: the 27B's mean KL against the
+CPU path 9.11e-5 -> 1.25e-4, the same argmax at all 48 steps, and its greedy replies part from
+the f32 matvec's at byte 1390 of 1691 (prose) and 333 of 1540 (code), UD-Q3_K_XL's prose at
+byte 271 of 1700; its fast batched rows
+against one-token steps: mean KL 1.1e-4 / 1.5e-4 / 1.7e-4 at 2 / 4 / 8 rows, 0 / 1 / 1 tokens
+of 52 / 104 / 208 different (before: 1.2e-4 / 1.8e-4 / 2.0e-4, 0 / 1 / 1). The library's CUDA,
+Qwen, split, DSpark and batch tests on the GB10 (`cargo test --release`, 121 of them): 120 pass
+in every run, among them `cuda::tests::ggml_matvec_and_gemm_match_definition` over every format with the staged
+rows (f32, int8 and the gate / up pairs, against the definition within 2e-6 of the summed
+magnitudes). `inkling::cuda::tests::lora_side_paths_match_the_cpu_and_switch_per_pass` fails in
+most runs of them all with a kernel launch error (901), taking one other test running beside it
+(a different one each time) with it, and so it did with this round's first test build (the
+int8 Q5_K / IQ4_XS kernels only, which that test does not use); alone, both pass, and without it
+the others pass in two runs out of two.
+
+**With the discrete-card round's state changes** (`65748ee`: the states from before a
+verification kept on the device, `OXINFER_CUDA_STATE_SNAP=0` turns it off; no upload after a
+rewind's replay; page-locked states and MTP drafts on the device, both off on an integrated
+device), 400 tokens, prose / code, two runs each:
+
+| | `3e72d6a` | `65748ee` | `65748ee`, `STATE_SNAP=0` | `65748ee`, `OXINFER_MTP_GPU=1` | this round | this round, `STATE_SNAP=0` | this round, MTP on the device (default) |
+|---|---|---|---|---|---|---|---|
+| Qwen3.5-9B `--quant q4`, MTP | 54.1-54.3 / 61.1-61.2 | 55.8-56.0 / 62.9-63.2 | 54.7-55.0 / 62.0-62.2 | 57.1-57.2 / 63.6-64.1 | 58.2-58.7 / 65.4-65.5 | 58.1-58.3 / 65.0-65.2 | 59.1-60.5 / 65.6-67.6 |
+| Qwen3.8-27B UD-Q4_K_M, `--draft auto` | 15.4-18.9 / 27.7-27.9 | 16.7-19.9 / 27.7-30.0 | 16.4-17.3 / 29.8 | | 18.5-18.7 / 21.0-30.5 | | |
+
+The 9B's replies are the same bytes in every column. The device snapshot gains 2 to 3% on the
+9B on its own and nothing measurable once the states are in place (the snapshot is then a
+kernel's copy of the host's states); MTP drafts on the device gain another 2 to 3% there, and
+are now the default on a unified-memory device too. The 27B's GGUF verification runs on the fast
+plans, which take neither the snapshot nor the states in place: its rows above move with the
+cost-aware policy, which drafts from round to round on measured times and in one of the two
+code runs of this round stopped drafting (205 forwards for 399 tokens against 90 to 96 in the
+other runs): plain steps 25% faster leave a verification of 8 tokens (100 to 110 ms) dearer
+against them than it was (88 ms). Its greedy replies with the draft also differ between runs of
+one build (both builds' prose parted from the other run's at byte 1390), so they are not
+compared. Page-locked states were not measured on the GB10: they have no switch there, and the
+states in place leave them nothing to copy on the plans that take those.
+
+**Measured and not kept.** Loads of the weights through the read-only path (`ld.global.nc`) or
+with a 256-byte L2 prefetch (`.L2::256B`): every format within 1% of the plain loads. Two blocks
+a lane per loop iteration, their loads issued together: Q4_K int8 195-196 / 191 -> 203 / 194,
+Q5_K's f32 matvec 194-206 / 177-183 -> 185-194 / 179-183, IQ4_XS level (mixed, not kept). The f32 matvec staged for IQ4_XS, IQ4_NL and Q4_0
+(above). The GEMM for every format in the 27B's batched rows (`OXINFER_CUDA_MULTI_GEMM=all`: 98.5
+/ 107.7 / 125.6 ms at 2 / 4 / 8 rows).
+
+**What is left**, by size:
+
+- *Q6_K and IQ4_XS* stay a little under the other formats (217-221 and 216-221 GB/s against
+  227-231), and the 5120-row shapes under the 17408-row ones by 1 to 7%.
+- *Speculative verification on the fast plans* (GGUF files: the 27B with its DSpark draft) still
+  copies the recurrent states up and down; the exact plans no longer do.
+- *Split rows* (a model split across the two Sparks): not looked at in this round; four sessions
+  were 16.6 tok/s split against 33.6 on one machine in the round above.
+- *Prompts*: not changed.
+
+**Not run:** a discrete card (every change is for a unified-memory device or an ATS one only, and
+a discrete card compiles and runs what it did), Qwen3-8B (its file was not on the machine), the
+server end to end, long contexts.
+
 #### DGX Spark CPU (November 2026)
 
 An NVIDIA DGX Spark: 10 Cortex-X925 (3.9 GHz, 2 MiB of L2 each) and 10 Cortex-A725 (2.8 GHz,

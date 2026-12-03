@@ -1112,7 +1112,10 @@ once per tile of tokens. Llama-3.2-1B Q4_K_M with its weights registered in plac
 page-locked host allocations 2309 and 130, write-combined ones 2484 and 148. The Gated DeltaNet
 states (149 MB on the 27B, down to the host after every token) in page-locked memory that the
 kernels write directly: 2.3 ms a token for the host's copy, against 2.1 ms through the device
-copy and its pinned buffer; not kept either.
+copy and its pinned buffer; not kept either. What was kept later is the other way round: the
+GB10 walks the host's page tables (ATS), so the one-token steps' kernels now read and write the
+session's own pageable state buffers, with no copy at all
+([DGX Spark, CUDA: decode kernels](performance.md#dgx-spark-cuda-decode-kernels-december-2026)).
 
 **GGUF matvecs.** Unlike the formats above, decoding GGUF weights was bound by the kernel: the
 27B's 12.2 GB at 11.4 tokens a second are 139 GB/s. On a unified-memory device a lane of the
