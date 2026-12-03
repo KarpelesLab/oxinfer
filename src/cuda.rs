@@ -2450,7 +2450,10 @@ impl Backend for CudaBackend {
 
     fn stats(&self) -> Option<String> {
         let n = self.stats.calls.load(Ordering::Relaxed);
-        let passes = flux::report();
+        let passes = match (flux::report(), flux::unet::report()) {
+            (Some(a), Some(b)) => Some(format!("{a}\n  {b}")),
+            (a, b) => a.or(b),
+        };
         if n == 0 {
             return passes;
         }
@@ -2477,6 +2480,10 @@ impl Backend for CudaBackend {
 
     fn sd3_session(&'static self) -> Option<Box<dyn crate::gpu::dit::Sd3Session>> {
         flux::CudaFlux::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::dit::Sd3Session>)
+    }
+
+    fn unet_session(&'static self) -> Option<Box<dyn crate::gpu::unet::Session>> {
+        flux::unet::CudaUnet::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::unet::Session>)
     }
 
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool {

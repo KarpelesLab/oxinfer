@@ -218,6 +218,29 @@ impl Consts {
     }
 }
 
+/// A weight's device copy as the GEMM kernels take it: bf16, a ggml block format with device
+/// kernels, or `--quant q8|q4`.
+fn weight_kernels(be: &CudaBackend, w: &WeightRef, dev: &crate::gpu::DeviceWeight, n_out: usize, n_in: usize) -> Option<(GgKernels, Wg)> {
+    let cw = &dev.downcast_ref::<CudaWeightBox>()?.0;
+    Some(match w {
+        WeightRef::Gguf(_) => Wg::of(cw)?,
+        WeightRef::Bf16(v) if v.len() == n_out * n_in => (
+            be.gg_kernels(crate::ggml::GgmlType::BF16)?,
+            Wg {
+                q: cw.data,
+                rb: 2 * n_in as u64,
+                f: 1.0,
+                sr: 1,
+                sc: 1,
+                ncb: 1,
+                ..Wg::default()
+            },
+        ),
+        WeightRef::Q8(_) | WeightRef::Q4(_) => be.quant_wg(w, cw, n_in)?,
+        _ => return None,
+    })
+}
+
 pub(super) struct CudaFlux {
     be: &'static CudaBackend,
     f: Funcs,
@@ -322,24 +345,7 @@ impl CudaFlux {
         if l.side.is_some() || l.rot.is_some() || !l.n_in.is_multiple_of(32) {
             return None;
         }
-        let cw = &l.dev.downcast_ref::<CudaWeightBox>()?.0;
-        let (k, w) = match &l.w {
-            WeightRef::Gguf(_) => Wg::of(cw)?,
-            WeightRef::Bf16(v) if v.len() == l.n_out * l.n_in => (
-                self.be.gg_kernels(crate::ggml::GgmlType::BF16)?,
-                Wg {
-                    q: cw.data,
-                    rb: 2 * l.n_in as u64,
-                    f: 1.0,
-                    sr: 1,
-                    sc: 1,
-                    ncb: 1,
-                    ..Wg::default()
-                },
-            ),
-            WeightRef::Q8(_) | WeightRef::Q4(_) => self.be.quant_wg(&l.w, cw, l.n_in)?,
-            _ => return None,
-        };
+        let (k, w) = weight_kernels(self.be, &l.w, l.dev, l.n_out, l.n_in)?;
         let bias = match l.bias {
             Some(b) if b.len() == l.n_out => c.push(b),
             Some(_) => return None,
@@ -841,6 +847,9 @@ impl CudaFlux {
 
 #[path = "cuda_sd3.rs"]
 mod sd3;
+
+#[path = "cuda_unet.rs"]
+pub(super) mod unet;
 
 #[cfg(test)]
 #[path = "cuda_flux_tests.rs"]
