@@ -2309,7 +2309,17 @@ __device__ __forceinline__ void gemmhk_body(const W& w, const GemmH& p, float* f
 // x) (W2 x) (mode 0 SiLU, 1 tanh GELU); else mode 1 adds to y.
 template <int K>
 __device__ __forceinline__ constexpr bool has_mvq() {
-    return K == K_Q4_K || K == K_Q6_K || K == K_Q8_0;
+    return K == K_Q4_K || K == K_Q6_K || K == K_Q8_0 || K == K_Q5_K || K == K_IQ4_XS;
+}
+// The eight 4-bit indices of `q` (a byte's low half, then its high half) as IQ4's values: `lo`
+// those of the four bytes' low halves, `hi` of their high halves, an int8 a byte (the table's
+// words `t`: the low three bits of an index select among 8 bytes, the fourth the half).
+__device__ __forceinline__ void iq4_vals(u32 q, const u32* t, int& lo, int& hi) {
+    u32 half = 0x32103210u | ((q & 0x88888888u) >> 1);
+    u32 a = __byte_perm(__byte_perm(t[0], t[1], q), __byte_perm(t[2], t[3], q), half);
+    u32 b = __byte_perm(__byte_perm(t[0], t[1], q >> 16), __byte_perm(t[2], t[3], q >> 16), half >> 16);
+    lo = (int)__byte_perm(a, b, 0x6420);
+    hi = (int)__byte_perm(a, b, 0x7531);
 }
 // 8 aligned words and 2 bytes around 32 bytes at a 2-byte aligned p, funnel-shifted into
 // w[0..7]. Nothing past p + 32 is read: a Q8_0 block ends there, and the last one of a matrix
@@ -2368,6 +2378,50 @@ __device__ __forceinline__ float mvq_dot(const u8* rp, u32 b, const int* xq, flo
         }
         const signed char* scs = (const signed char*)(B + 192 + 8 * n + 2 * qq);
         return xd.x * h2f(rd16(B + 208)) * (float)(scs[0] * a0 + scs[1] * a1);
+    } else if constexpr (K == K_Q5_K) {
+        // As Q4_K, the fifth bit of value j bit `sub` of byte j of the 32 high-bit bytes.
+        const u8* B = rp + 176 * (b >> 3);
+        u32 sub = b & 7;
+        uint4 hd = *(const uint4*)B;
+        u32 sh8 = 8 * (sub & 3), sc, mn;
+        if (sub < 4) {
+            sc = (hd.y >> sh8) & 63;
+            mn = (hd.z >> sh8) & 63;
+        } else {
+            u32 c = hd.w >> sh8;
+            sc = (c & 15) | (((hd.y >> sh8) >> 6 & 3) << 4);
+            mn = ((c >> 4) & 15) | (((hd.z >> sh8) >> 6 & 3) << 4);
+        }
+        const uint4* qp = (const uint4*)(B + 48 + 32 * (sub >> 1));
+        const uint4* hp = (const uint4*)(B + 16);
+        uint4 u0 = qp[0], u1 = qp[1], h0 = hp[0], h1 = hp[1];
+        const u32 ws[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+        const u32 hs[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+        u32 sh = 4 * (sub & 1);
+        int acc = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) acc = __dp4a((int)(((ws[j] >> sh) & 0x0f0f0f0fu) | (((hs[j] >> sub) & 0x01010101u) << 4)), xq[j], acc);
+        return xd.x * h2f(hd.x & 0xffff) * (float)sc * (float)acc - h2f(hd.x >> 16) * (float)mn * xd.y;
+    } else if constexpr (K == K_IQ4_XS) {
+        // Superblocks of 136 bytes (8-byte aligned): d, the scales' high bits, their low halves,
+        // then 16 bytes of indices per block of 32.
+        const u8* B = rp + 136 * (b >> 3);
+        u32 ib = b & 7;
+        uint2 h = *(const uint2*)B;
+        int ls = (int)((((h.y >> (8 * (ib >> 1))) >> (4 * (ib & 1))) & 15) | ((((h.x >> 16) >> (2 * ib)) & 3) << 4)) - 32;
+        const uint2* qp = (const uint2*)(B + 8 + 16 * ib);
+        uint2 q0 = qp[0], q1 = qp[1];
+        const u32 qs[4] = {q0.x, q0.y, q1.x, q1.y};
+        const u32 t[4] = {kvalues_iq4nl_w[0], kvalues_iq4nl_w[1], kvalues_iq4nl_w[2], kvalues_iq4nl_w[3]};
+        int acc = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int lo, hi;
+            iq4_vals(qs[j], t, lo, hi);
+            acc = __dp4a(lo, xq[j], acc);
+            acc = __dp4a(hi, xq[j + 4], acc);
+        }
+        return xd.x * h2f(h.x & 0xffff) * (float)(ls * acc);
     } else {
         const u8* B = rp + 34 * b;
         u32 w[8];

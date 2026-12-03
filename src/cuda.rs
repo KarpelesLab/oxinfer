@@ -785,6 +785,27 @@ fn mv_rows(kind: crate::ggml::GgmlType, unified: bool) -> u32 {
     }
 }
 
+/// Whether Q5_K and IQ4_XS get the int8 matvecs (`mvq_K` and the rest, as Q4_K, Q6_K and Q8_0
+/// have): on a unified-memory device, where the f32 matvecs of those formats are bound by their
+/// arithmetic (docs/performance.md, "DGX Spark, CUDA: decode kernels"); `OXINFER_CUDA_MVQ_MORE=0`
+/// keeps them on the f32 matvec, `=1` gives them the int8 ones on a discrete card too.
+pub(crate) fn mvq_more(unified: bool) -> bool {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQ_MORE").ok().map(|v| v != "0"))
+        .unwrap_or(unified)
+}
+
+/// Whether Q5_K and IQ4_XS with the int8 matvecs ([`mvq_more`]) also take their multi-token
+/// sweep (`mvqt_K`), which a fast multi-token plan then takes instead of the GEMM. Not by
+/// default: on a DGX Spark, Qwen3.8-27B UD-Q4_K_M's 8-token steps took 125.6 ms on it against
+/// 120.6 on the GEMMs, and its DSpark drafting (7 drafts a round) fell from 29.7 to 20.3 tok/s on
+/// the code prompt (docs/performance.md), though 2- and 4-row steps were faster (82.0 / 94.1 ms
+/// against 91.0 / 100.8). `OXINFER_CUDA_MVQT_MORE=1` takes it.
+pub(crate) fn mvqt_more() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQT_MORE").is_ok_and(|v| v == "1"))
+}
+
 /// Whether the matvecs of `kind` read their rows through shared memory (`MV_STAGE` in
 /// `inkling_cuda.cu`: a warp's lanes load 4 superblocks of its rows together as consecutive
 /// words, then each lane takes its block from there). On a unified-memory device, for the formats
@@ -1510,10 +1531,15 @@ impl CudaBackend {
     fn gg_compile(&self, kind: crate::ggml::GgmlType, rows: u32) -> Option<GgKernels> {
         let q8 = {
             use crate::ggml::GgmlType::*;
-            matches!(kind, Q4_K | Q6_K | Q8_0)
+            matches!(kind, Q4_K | Q6_K | Q8_0) || (matches!(kind, Q5_K | IQ4_XS) && mvq_more(integrated()))
         };
         let defs = if mv_stage(kind, integrated()) { "#define MV_STAGE 1\n" } else { "" };
-        self.gg_compile_id(kind.id(), &kind.to_string(), rows, q8, defs)
+        let mut k = self.gg_compile_id(kind.id(), &kind.to_string(), rows, q8, defs)?;
+        if matches!(kind, crate::ggml::GgmlType::Q5_K | crate::ggml::GgmlType::IQ4_XS) && !mvqt_more() {
+            // Their multi-token steps keep the GEMM ([`mvqt_more`]).
+            (k.mvqt, k.mvqpt, k.mvq3t) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        Some(k)
     }
 
     /// A Q8 or Q4 matrix (`--quant`, not affine Q4) as the ggml kernels take it, for the fast
