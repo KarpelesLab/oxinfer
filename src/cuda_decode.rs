@@ -849,11 +849,24 @@ struct CudaSlot {
     /// Multi-token plans: the recurrent states from before the last step, on the device
     /// ([`DecodePlan::snapshots_states`]), one buffer per state.
     snap: Vec<u64>,
+    /// While a step runs on the host's states in place ([`super::host_states`]): their
+    /// addresses, which the kernels take instead of [`Self::states`]' (empty otherwise).
+    host_at: Vec<u64>,
+    /// Whether a step's kernels may have written them (with `host_at`).
+    host_touched: bool,
     last: (u64, usize),
     cu: Arc<Cu>,
     ctx: *mut c_void,
 }
 unsafe impl Send for CudaSlot {}
+
+impl CudaSlot {
+    /// Where the kernels find recurrent state `i`: the host's copy during a step on it in place,
+    /// else the device's.
+    fn state(&self, i: usize) -> u64 {
+        self.host_at.get(i).copied().unwrap_or(self.states[i].0)
+    }
+}
 unsafe impl Sync for CudaSlot {}
 
 impl Drop for CudaSlot {
@@ -2185,6 +2198,8 @@ impl CudaPlan<'_> {
                 states: Vec::new(),
                 states_valid: false,
                 snap: Vec::new(),
+                host_at: Vec::new(),
+                host_touched: false,
                 last: (0, 0),
                 cu: be.cu.clone(),
                 ctx: be.ctx,
@@ -2454,7 +2469,7 @@ impl CudaPlan<'_> {
                 kc,
                 ..
             } => {
-                let (x, out, st, w) = (x.at(j), out.at(j), slot.states[state].0, w.a);
+                let (x, out, st, w) = (x.at(j), out.at(j), slot.state(state), w.a);
                 be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, st, w, dim, kc])
             }
             COp::GdnRule {
@@ -2470,7 +2485,7 @@ impl CudaPlan<'_> {
                 threads,
                 ..
             } => {
-                let (c, z, b, a, out, st, cst) = (c.at(j), z.at(j), b.at(j), a.at(j), out.at(j), slot.states[state].0, cst.a);
+                let (c, z, b, a, out, st, cst) = (c.at(j), z.at(j), b.at(j), a.at(j), out.at(j), slot.state(state), cst.a);
                 be.launch(f, (p.nv, 1), threads, &mut args![c, z, b, a, out, st, cst, p])
             }
             COp::Glu { f, g, u, out, n, gelu } => {
@@ -2786,7 +2801,7 @@ impl CudaPlan<'_> {
                 par,
                 ..
             } => {
-                let (xa, oa, sa, w, xs, os) = (x.a, out.a, slot.states[state].0, w.a, st(x), st(out));
+                let (xa, oa, sa, w, xs, os) = (x.a, out.a, slot.state(state), w.a, st(x), st(out));
                 if par {
                     be.launch(pf.conv_p, (dim.div_ceil(256), tt), 256, &mut args![xa, oa, sa, w, dim, kc, xs, os])
                         && be.launch(pf.conv_st, (dim.div_ceil(256), 1), 256, &mut args![xa, sa, dim, kc, tt, xs])
@@ -2809,7 +2824,7 @@ impl CudaPlan<'_> {
                 seq_block,
                 ..
             } => {
-                let (ca, za, ba, aa, oa, sa, cst) = (c.a, z.a, b.a, a.a, out.a, slot.states[state].0, cst.a);
+                let (ca, za, ba, aa, oa, sa, cst) = (c.a, z.a, b.a, a.a, out.a, slot.state(state), cst.a);
                 let (cs, zs, bs, as_, os) = (st(c), st(z), st(b), st(a), st(out));
                 if !seq.is_null() {
                     let (sc, ss) = pf.gdn;
@@ -3142,6 +3157,12 @@ impl CudaPlan<'_> {
             return false;
         }
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        // On a device that reads the host's pages ([`super::host_states`]): the rows' states
+        // read and written where the host has them (as a one-token step's), or, where a check
+        // may decline the step after its kernels ran (`pf`), brought down by a kernel once it
+        // has passed instead of through the pinned buffer, one session after the other.
+        let host = !self.states.is_empty() && super::host_states();
+        let in_place = host && self.pf.is_none();
         // The rows' device slots (distinct sessions): caches brought up to date, states up.
         let mut mss: Vec<*mut CudaSlot> = Vec::with_capacity(b);
         for r in rows.iter_mut() {
@@ -3156,7 +3177,9 @@ impl CudaPlan<'_> {
                 debug("step_rows: KV caches could not be synced (VRAM?)");
                 return false;
             }
-            if !(r.states_kept && ms_ref.states_valid) {
+            if in_place {
+                ms_ref.host_at = r.states.iter_mut().map(|st| st.as_mut_ptr() as u64).collect();
+            } else if !(r.states_kept && ms_ref.states_valid) {
                 for (&(p, _), st) in ms_ref.states.iter().zip(r.states.iter()) {
                     if !be.htod(p, st) {
                         return false;
@@ -3231,6 +3254,10 @@ impl CudaPlan<'_> {
         let t0 = std::time::Instant::now();
         self.q8_last.set(Default::default());
         self.xh_last.set(Default::default());
+        for &ms in &mss {
+            // SAFETY: as above.
+            unsafe { &mut *ms }.host_touched = in_place;
+        }
         for (i, op) in self.ops[..end].iter().enumerate() {
             self.before_op(i, end);
             let ok = match *op {
@@ -3352,14 +3379,31 @@ impl CudaPlan<'_> {
             return false;
         }
         // Each row's recurrent states, then its new keys and values, back to its session.
-        for (j, r) in rows.iter_mut().enumerate() {
-            // SAFETY: as above.
-            let ms = unsafe { &mut *mss[j] };
-            let direct = self.pinned_states(r.states).is_some();
-            if !self.states_down(&ms.states, r.states, false, direct) {
+        if host && !in_place {
+            for (j, r) in rows.iter_mut().enumerate() {
+                // SAFETY: as above.
+                let ms = unsafe { &mut *mss[j] };
+                for (&(p, n), st) in ms.states.iter().zip(r.states.iter_mut()) {
+                    let (d, n, one) = (st.as_mut_ptr() as u64, n as u32, 1u32);
+                    if !be.launch(self.copy_rows, (n.div_ceil(256), 1), 256, &mut args![p, n, d, n, one]) {
+                        return false;
+                    }
+                }
+                ms.states_valid = true;
+            }
+            if unsafe { be.cu.cuCtxSynchronize() } != 0 {
                 return false;
             }
-            ms.states_valid = true;
+        } else if !in_place {
+            for (j, r) in rows.iter_mut().enumerate() {
+                // SAFETY: as above.
+                let ms = unsafe { &mut *mss[j] };
+                let direct = self.pinned_states(r.states).is_some();
+                if !self.states_down(&ms.states, r.states, false, direct) {
+                    return false;
+                }
+                ms.states_valid = true;
+            }
         }
         let mut kvo = vec![0f32; self.kvout.1];
         if !kvo.is_empty() && !dtoh(&mut kvo, self.kvout.0) {
@@ -3393,16 +3437,9 @@ impl CudaPlan<'_> {
     }
 }
 
-impl DecodePlan for CudaPlan<'_> {
-    fn tokens(&self) -> usize {
-        self.tokens
-    }
-
-    fn step_rows(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {
-        self.step_rows_impl(rows, hidden, logits)
-    }
-
-    fn step(&self, slot: &mut Slot, s: Step) -> bool {
+impl CudaPlan<'_> {
+    /// [`DecodePlan::step`], but for the end of a step on the host's states in place.
+    fn step_at(&self, slot: &mut Slot, s: Step) -> bool {
         let be = self.be;
         let t = s.t;
         if t == 0
@@ -3435,7 +3472,13 @@ impl DecodePlan for CudaPlan<'_> {
         check(be, || "the KV caches were synced".into());
         let tr = trace();
         let t0 = std::time::Instant::now();
-        if !(s.states_kept && ms.states_valid) {
+        // One-token plans on a device that reads the host's pages read and write the session's
+        // states where they are (no copy up or down; the device's copies are then stale). Not
+        // with a check that may decline the step after its kernels ran (`pf`).
+        let in_place = self.tokens == 1 && self.pf.is_none() && !self.states.is_empty() && super::host_states();
+        if in_place {
+            ms.host_at = s.states.iter_mut().map(|st| st.as_mut_ptr() as u64).collect();
+        } else if !(s.states_kept && ms.states_valid) {
             for (&(p, _), st) in ms.states.iter().zip(s.states.iter()) {
                 if !be.htod(p, st) {
                     return false;
@@ -3491,7 +3534,7 @@ impl DecodePlan for CudaPlan<'_> {
         }
         let want_logits = s.logits.is_some() && self.logits.is_some();
         let end = if want_logits { self.ops.len() } else { self.head_from };
-        let queue = self.async_states();
+        let queue = !in_place && self.async_states();
         // Straight into page-locked host states only where a failed step cannot leave them
         // half written: not on prefill plans (which may decline a step after its kernels), and
         // once this plan has run a step on the slot (an op that cannot launch shows at the first).
@@ -3547,7 +3590,7 @@ impl DecodePlan for CudaPlan<'_> {
         let graph_key = (t == 1 && !per_op && stager.is_none() && !queue && !self.graph_off.get()).then(|| {
             let mut k = vec![end as u64];
             k.extend(ms.kv.iter().flat_map(|m| [m.k, m.v]));
-            k.extend(ms.states.iter().map(|s| s.0));
+            k.extend((0..ms.states.len()).map(|i| ms.state(i)));
             k
         });
         let replay = match (&graph_key, &*self.graph.borrow()) {
@@ -3559,6 +3602,7 @@ impl DecodePlan for CudaPlan<'_> {
         {
             return false;
         }
+        ms.host_touched = in_place;
         let replayed = replay.is_some();
         let recording = !replayed && graph_key.is_some() && be.graph_begin();
         for (i, op) in self.ops[..end].iter().enumerate() {
@@ -3704,7 +3748,7 @@ impl DecodePlan for CudaPlan<'_> {
             return false;
         }
         let t3 = std::time::Instant::now();
-        if !self.states_down(&ms.states, s.states, queued, direct.is_some()) {
+        if !in_place && !self.states_down(&ms.states, s.states, queued, direct.is_some()) {
             return false;
         }
         if tr {
@@ -3722,7 +3766,8 @@ impl DecodePlan for CudaPlan<'_> {
             );
             *last = Some(std::time::Instant::now());
         }
-        ms.states_valid = true;
+        // (In place, the device's copies are not the states.)
+        ms.states_valid = !in_place;
         ms.last = (self.id, t);
         if s.scratch {
             for m in ms.kv.iter_mut() {
@@ -3774,6 +3819,45 @@ impl DecodePlan for CudaPlan<'_> {
             c.kept = c.len;
         }
         true
+    }
+}
+
+impl DecodePlan for CudaPlan<'_> {
+    fn tokens(&self) -> usize {
+        self.tokens
+    }
+
+    fn step_rows(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {
+        let ok = self.step_rows_impl(rows, hidden, logits);
+        for r in rows.iter_mut() {
+            if let Some(ms) = r.slot.0.as_mut().and_then(|b| b.downcast_mut::<CudaSlot>())
+                && !ms.host_at.is_empty()
+            {
+                // (As a one-token step's: see `step`.)
+                assert!(
+                    ok || !ms.host_touched,
+                    "CUDA: a batched decode step on the host's recurrent states failed"
+                );
+                ms.host_at.clear();
+                ms.host_touched = false;
+            }
+        }
+        ok
+    }
+
+    fn step(&self, slot: &mut Slot, s: Step) -> bool {
+        let ok = self.step_at(slot, s);
+        if let Some(ms) = slot.0.as_mut().and_then(|b| b.downcast_mut::<CudaSlot>())
+            && !ms.host_at.is_empty()
+        {
+            // The host's states were the kernels' own: a step that failed once they ran has left
+            // them half written, which nothing can take back (the device's error is the
+            // context's from then on in practice).
+            assert!(ok || !ms.host_touched, "CUDA: a decode step on the host's recurrent states failed");
+            ms.host_at.clear();
+            ms.host_touched = false;
+        }
+        ok
     }
 
     fn snapshots_states(&self) -> bool {

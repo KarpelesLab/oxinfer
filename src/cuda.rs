@@ -36,6 +36,11 @@ const VRAM_RESERVE: usize = 512 << 20;
 /// DGX Spark). Set when a backend opens its device.
 static INTEGRATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the device in use reads and writes the host's pageable memory through the host's page
+/// tables (`CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES`: a DGX Spark's GB10,
+/// ATS). Set when a backend opens its device.
+static HOST_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Streaming multiprocessors of the device in use (set when a backend opens it).
 static SMS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -295,6 +300,17 @@ pub(crate) fn is_pinned(cu: &Cu, p: *const c_void) -> bool {
 
 pub(crate) fn integrated() -> bool {
     INTEGRATED.load(Ordering::Relaxed)
+}
+
+/// Whether kernels may keep a session's recurrent states where the host has them (its own
+/// pageable memory, read and written in place by the kernels: no copy up before a step or down
+/// after it): on a unified-memory device whose GPU walks the host's page tables ([`HOST_PAGES`]).
+/// `OXINFER_CUDA_HOST_STATES=0` copies them as on other devices.
+pub(crate) fn host_states() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    integrated()
+        && HOST_PAGES.load(Ordering::Relaxed)
+        && *ON.get_or_init(|| std::env::var("OXINFER_CUDA_HOST_STATES").map_or(true, |v| v != "0"))
 }
 
 /// The memory an allocation on the device can still take, from what `cuMemGetInfo` gave. On an
@@ -1272,6 +1288,11 @@ impl CudaBackend {
         // CU_DEVICE_ATTRIBUTE_INTEGRATED
         if unsafe { cu.cuDeviceGetAttribute(&mut integrated, 18, dev) } == 0 {
             INTEGRATED.store(integrated != 0, Ordering::Relaxed);
+        }
+        let mut host_pages = 0;
+        // CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
+        if unsafe { cu.cuDeviceGetAttribute(&mut host_pages, 100, dev) } == 0 {
+            HOST_PAGES.store(host_pages != 0, Ordering::Relaxed);
         }
         let mut ctx: *mut c_void = std::ptr::null_mut();
         check(
