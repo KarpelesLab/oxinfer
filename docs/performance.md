@@ -5382,6 +5382,126 @@ first step's log-probabilities after a prompt now differ from the CPU's exact pr
 0.11 over the top 20, where the f16 GEMM's differed by 0.02 to 0.05 (`pf_check`, on the GB10):
 `prefill_gemm=exact` or `OXINFER_CUDA_GEMM_I8=0` keeps the f16 GEMM, bit for bit what it was.
 
+**Qwen3.5 decoding and MTP on the card (December 4).** MTP speculative decoding was slower than
+plain decoding on this card (Qwen3.5-4B bf16 78.8 -> 73.5 tok/s on code, 70.4 -> 44.9 on prose
+in [qwen.md](qwen.md#qwen35-4b-and-qwen35-4b-base)) where it helps on the CPU. The per-step trace
+(`OXINFER_CUDA_DECODE_TRACE=1`) of a 200-token code reply in bf16 (58.3 tok/s with `--mtp`, 70.8
+plainly) showed why: not the launches (1.5 to 2 ms of a verification's 14 to 16 ms of kernels,
+overlapped) but the MTP layer and the recurrent states.
+
+- *The MTP layer ran on the CPU* (its matmuls are one token wide, below the CUDA backend's
+  `wants`; only the shared LM head went to the card): 1.12 s of the reply's 3.41 s, 13.8 ms a
+  round of about three drafts.
+- *Every step brought Qwen3.5-4B's 50 MB of Gated DeltaNet states down* through a staging
+  buffer and a CPU copy into the session (2.2 to 2.4 ms a step, plain decoding included: about 16%
+  of a 14 ms token).
+- *A verification pass copied the states on the host before it* (2.3 ms) for a rewind, and a
+  rewind copied them back (2.3 ms), uploaded them (pageable memory: 5 to 7 ms) and replayed the
+  kept tokens; the rewind then marked the states as changed on the host, so the next step uploaded
+  them again (5 to 7 ms) although the replay had just written the device's states back.
+
+What changed (shared CUDA code marked; every reply below is byte for byte the before build's
+plain greedy reply):
+
+- **The MTP layer drafts on the card** (`QwenMtp::gpu_row`, `crate::qwen_mtp`): the layer and the
+  shared LM head as a one-token decode plan whose input row is the token's embedding and the
+  hidden state, with its own KV cache slot; a step gives the next hidden state and the head's
+  logits in one submission (1.7 ms with the bf16 head, 0.34 to 0.45 ms without). A round's
+  accepted rows (up to 8) go through it one by one; a prompt's rows keep the host path. Taken
+  where `Backend::drafts_mtp_on_device` says so (a discrete CUDA card; not measured on Metal or
+  a DGX Spark, where `OXINFER_MTP_GPU=1` turns it on and `0` off).
+- **Page-locked recurrent states** (shared: `PageVec::zeroed_pinned`, `cuda::pinned_alloc`, the
+  plans' `states_down`): on a discrete card a Qwen session's Gated DeltaNet states are allocated
+  page-locked, and the plans' copy engine writes them straight into the session, each layer's
+  state queued as soon as its last writer ran (once the plan has run a step on the slot, and not
+  on prefill plans, so that a step that fails leaves no half-written state). States up from them
+  run at the link's speed too. `OXINFER_CUDA_PINNED_STATES=0` keeps ordinary memory. Not on an
+  integrated device.
+- **Recurrent states kept on the device for a rewind** (shared: `DecodePlan::snapshots_states`,
+  `CudaSlot::snap`): a multi-token CUDA step copies the states device to device before it runs,
+  `replay_recurrent` starts from that copy, and the session keeps no host snapshot. On a DGX Spark
+  this replaces the 149 MB host copies of Qwen3.8-27B's verifications (12 to 18 ms a rewind in the
+  multi-token round above) by device copies; not measured there. `OXINFER_CUDA_STATE_SNAP=0`
+  gives the host snapshot back.
+- **States kept after a replay** (shared: `QwenSession::rewind`): the replay writes the device's
+  states to the host, so the next step does not upload them.
+- **MTP by default with CUDA** for Qwen3.5-4B / 9B (`qwen_mtp::by_default`, where drafts run on
+  the device), as on the CPU and Metal.
+
+The parts, each toggled alone (`OXINFER_CUDA_DECODE_TRACE=1`, which slows every step; 120 tokens
+of the code prompt, bf16): plain decoding 75.0 tok/s with ordinary-memory states, 90.3 page-locked
+(states down 2.3 ms -> 0); `--mtp` 73.6 with neither the page-locked states nor the device
+snapshot, 93.3 with the snapshot alone, 90.0 with the page-locked states alone, 107.8 with both
+(the MTP layer on the card in all four).
+
+Replies of 300 tokens (the code and prose prompts of the DGX Spark round below), greedy, two
+or three rounds of before / after alternated (one for 9B, 0.8B and the no-option column), load
+average 25 to 100, tok/s:
+
+| model | | plain (`--no-draft --no-lookup`) | `--mtp --no-lookup` | no option |
+|---|---|---:|---:|---:|
+| Qwen3.5-4B bf16 | before | 74.7-78.0 | 59.4-64.7 | 73.7-75.7 |
+| | after | 90.2-90.4 | 116.2-121.5 | 117.2-119.0 |
+| Qwen3.5-4B `--quant q8` | before | 103.4-106.7 | 75.4-81.2 | |
+| | after | 138.2-139.2 | 158.6-168.2 | |
+| Qwen3.5-4B `--quant q4` | before | 131.6-140.4 | 89.7-100.2 | |
+| | after | 188.0-189.9 | 173.4-180.7 | |
+| Qwen3.5-9B `--quant q8` | before | 68.8-71.2 | 58.4-61.9 | 63.3-69.5 |
+| | after | 81.6-81.7 | 108.8-112.2 | 108.2-114.7 |
+| Qwen3.5-0.8B bf16 (MTP not its default) | before | 308.5-312.4 | 163.6-163.7 | 279.4-304.9 |
+| | after | 380.1-383.1 | 285.4-285.6 | 367.5-373.7 |
+
+(MTP: 2.47 to 2.74 tokens a verification, 69 to 78% of the drafts accepted; "no option" before
+is plain decoding with prompt lookup, after it is MTP for the 4B and 9B.) Per round of Qwen3.5-4B
+bf16: drafting 13.8 -> 4.8 ms, a verification 22 to 23 -> 16 ms. `parity_bench` of Qwen3.5-4B
+bf16 (two rounds alternated, medians): pp64 2294-2318 -> 2449-2485 (the first chunk's states go
+up from page-locked memory), pp512 6438-6462 -> 6522-6530, pp2048 6815-6821 -> 6823-6845, tg128
+76.9-77.0 -> 90.5-90.6.
+
+`tests/cuda_mtp.rs` runs a tiny Qwen3.5 with MTP on CUDA (drafts of 1 to 4 tokens, rewinds
+included): the plain greedy tokens, and the logits after the reply those of plain decoding bit
+for bit.
+
+Concurrent requests (`tools/bench/serve_conc.py`, `oxinfer serve --parallel 8 --model
+M,device=cuda,lookup=0,draft=none,mtp=0`, 8 equal short prompts, 256 tokens each, two
+repetitions; aggregate tok/s): Qwen3.5-4B bf16 N=1 71.5-75.2 -> 86.0-87.4, N=2 83.8-85.4 ->
+106.8-107.1, N=4 109.3-114.0 -> 155.2-159.8, N=8 128.7-131.9 -> 201.5-204.6 (each batched row's
+states come down straight into its session too). With the same prompts on both builds the 26
+replies of N = 1, 4 and 8 were byte for byte the same. Llama-3.2-1B Q4_K_M, which has no
+recurrent states, is what it was (N=8 1881-1887 before, 1826-1836 after; one-second runs).
+
+Against llama.cpp on the same GGUF files (the only build on the machine: `ff6b106`, April 2026,
+older than the `2a8bf0f` of the tables above; `llama-bench -ngl 99 -p 64,512,2048 -n 128 -r 3`
+against `parity_bench`, two rounds alternated; none of these files changed with this round):
+
+| model | | pp64 | pp512 | pp2048 | tg128 |
+|---|---|---:|---:|---:|---:|
+| Llama-3.2-1B Q4_K_M | llama.cpp | 14931-15009 | 32660-32982 | 23588-23869 | 677.3-677.4 |
+| | oxinfer | 12974-13315 | 35661-35985 | 36309-36509 | 709.0-710.7 |
+| Llama-3.2-1B Q8_0 | llama.cpp | 13456-14151 | 34665-35121 | 24516-24580 | 488.5-491.0 |
+| | oxinfer | 10832-10906 | 36560-37168 | 36474-37135 | 504.8-506.4 |
+| Orpheus 3B Q4_K_M | llama.cpp | 7050-7238 | 15416-15465 | 12621-12625 | 296.7-296.9 |
+| | oxinfer | 7438-7763 | 13820-15057 | 14113-14549 | 309.8-310.1 (22 tokens) |
+
+(oxinfer medians; llama.cpp means, its pp64 varying by ±1500 to ±4000 run to run. No Qwen3.5
+GGUF is in the cache, so the Qwen rows have no llama.cpp counterpart.)
+
+**Measured and not kept.** Each token's sum of every 32-value block taken once per tile in the
+multi-token Q4 matvec (`dmvk_q4`, in shared memory, the one-token kernel's order: the same bits)
+instead of once per row and token: a q4 verification 11 to 12 -> 14 ms, MTP 174-178 -> 151-155
+tok/s (two rounds alternated), so the kernel stays as it was. `OXINFER_CUDA_MULTI_FAST=1` (the
+GEMM plans for multi-token steps, as on a DGX Spark) gave nothing on q4 (176 tok/s with MTP, the
+same tokens): these weights keep the exact plans.
+
+**What is left.** *Q4 verification*: with `--quant q4` a verification of about 3.5 tokens takes
+11 to 12 ms against 5.3 for a plain step, so MTP (173-181) stays below plain decoding (188-190),
+and it is still the default there; the multi-token Q4 matvec (`dmvk_q4`) recomputes each block's
+sum of the inputs for every row and token and reads the 32 inputs from shared memory per row
+(per-op trace of a 4-token step: the matvecs 12.9 of 15.4 ms); and a plain q4 step reads its
+2.37 GB at about 450 GB/s (5.3 ms) where a bf16 step reads its 8.41 GB at about 760 (11.1 ms). *The drafts' LM head*: 1.27 GB of a
+bf16 draft step's reads (1.7 of its 2 ms). *Short prompts of the GGUF models* (pp64 0.87x
+llama.cpp's on Llama-3.2-1B Q4_K_M, 0.78x on Q8_0).
+
 #### DGX Spark, CUDA (November 2026)
 
 On a DGX Spark (GB10, 121 GB shared between the CPU and the GPU) against llama.cpp's CUDA backend

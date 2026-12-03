@@ -221,7 +221,13 @@ replayed on a rewind. Greedy output with MTP (Qwen3.5-9B) or a DSpark draft (Qwe
 `deepseek-ai/dspark_qwen3_4b_block7`) is plain decoding's, token for token. They are slower than
 plain GPU decoding here (40 and 154 tok/s against 107 and 172): the drafts run on the CPU, and a
 Q4 verification pass is compute-bound on the CUDA cores. So with CUDA decoding they are not the
-default (`Backend::prefers_plain_decode`); `--mtp` / `--draft` still use them. On a
+default (`Backend::prefers_plain_decode`); `--mtp` / `--draft` still use them. Since December the
+MTP layer drafts on a discrete card (`Backend::drafts_mtp_on_device`: the layer and the LM head as
+one decode plan), the Gated DeltaNet states of a session are page-locked so the copy engine writes
+them straight into it, and a verification keeps the states from before it on the device for a
+rewind: Qwen3.5-4B bf16 decodes at 90 tok/s plainly and 116 to 122 with MTP (75 and 59 to 65
+before), and MTP is the default for Qwen3.5-4B / 9B again
+([performance](performance.md#rtx-5080-cuda-november-2026)). On a
 unified-memory device (a DGX Spark) they stay the default, and multi-token steps over the GGUF
 formats without a multi-token matvec take the prompt GEMMs:
 [performance](performance.md#dgx-spark-cuda-multi-token-steps-december-2026).
@@ -230,8 +236,8 @@ Declined (decoding stays on the CPU): interventions, Qwen4-Exp, GGUF weights in 
 1-bit formats or in MoE experts (below), and models whose
 weights do not all fit in VRAM: Gemma 4 26B-A4B's experts do not on 16 GB
 (`OXINFER_GPU_PLAN_DEBUG=1` names the op). Recurrent states go up and down every step (copied back
-on a second stream under the remaining layers; the upload is skipped when nothing on the host
-wrote them).
+on a second stream under the remaining layers, on a discrete card straight into the session's
+page-locked states; the upload is skipped when nothing on the host wrote them).
 The image-model timings include loading and quantizing the weights.
 
 `cargo test --lib cuda::` compares every kernel with a reference computed in f64 from its

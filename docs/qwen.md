@@ -66,7 +66,21 @@ gave the plain greedy tokens in every run, with fast and with exact verification
 | poem, 107 tokens | 8.8 -> 9.3 (1.55, 53%); 9.9 with `--exact-verify` | 70.4 -> 44.9 (1.65, 48%) |
 | image description, 120 tokens | 8.9 -> 14.3 (2.83, 73%) | not run |
 
-With CUDA, plain decoding is the default and the faster of the two, as the table shows.
+The CUDA column is what the MTP layer gave while it drafted on the CPU. It now drafts on the card
+(the layer and the shared head as one decode plan), the recurrent states stay on the device for a
+rewind and come down straight into page-locked memory, and MTP is the default with CUDA too. 300
+tokens of a code and a prose prompt on the same card, before -> after
+([performance](performance.md#rtx-5080-cuda-november-2026), "Qwen3.5 decoding and MTP on the
+card"), the same tokens as plain decoding in every run:
+
+| Qwen3.5-4B | plain | `--mtp` | no option |
+|---|---|---|---|
+| bf16 | 74.7-78.0 -> 90.2-90.4 | 59.4-64.7 -> 116.2-121.5 | 73.7-75.7 -> 117.2-119.0 |
+| `--quant q8` | 103.4-106.7 -> 138.2-139.2 | 75.4-81.2 -> 158.6-168.2 | |
+| `--quant q4` | 131.6-140.4 -> 188.0-189.9 | 89.7-100.2 -> 173.4-180.7 | |
+
+With `--quant q4` MTP is still a little slower than plain decoding there (its verification passes
+cost twice a plain step); `--no-draft` decodes plainly.
 
 Images: a 512x384 drawing of three coloured shapes under a line of text (192 image tokens)
 is described with the right shapes, colours and positions, the same 120 tokens on the CPU, with
