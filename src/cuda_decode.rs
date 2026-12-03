@@ -3472,10 +3472,11 @@ impl CudaPlan<'_> {
         check(be, || "the KV caches were synced".into());
         let tr = trace();
         let t0 = std::time::Instant::now();
-        // One-token plans on a device that reads the host's pages read and write the session's
-        // states where they are (no copy up or down; the device's copies are then stale). Not
-        // with a check that may decline the step after its kernels ran (`pf`).
-        let in_place = self.tokens == 1 && self.pf.is_none() && !self.states.is_empty() && super::host_states();
+        // On a device that reads the host's pages, steps read and write the session's states
+        // where they are (no copy up or down; the device's copies are then stale; a rewind
+        // replays on them in place too). Not with a check that may decline the step after its
+        // kernels ran (`pf`: the fast multi-token plans).
+        let in_place = self.in_place();
         if in_place {
             ms.host_at = s.states.iter_mut().map(|st| st.as_mut_ptr() as u64).collect();
         } else if !(s.states_kept && ms.states_valid) {
@@ -3488,9 +3489,16 @@ impl CudaPlan<'_> {
         // Until this step has written its states back.
         ms.states_valid = false;
         if self.snapshots() {
-            // The states before the step, for a rewind inside it (`replay_recurrent`).
-            for (&(p, n), &d) in ms.states.iter().zip(&ms.snap) {
-                if unsafe { be.cu.cuMemcpyDtoD_v2(d, p, n * 4) } != 0 {
+            // The states before the step, for a rewind inside it (`replay_recurrent`): from the
+            // host's in place, by a kernel.
+            for (i, (&(p, n), &d)) in ms.states.iter().zip(&ms.snap).enumerate() {
+                let ok = if in_place {
+                    let (h, n, one) = (ms.host_at[i], n as u32, 1u32);
+                    be.launch(self.copy_rows, (n.div_ceil(256), 1), 256, &mut args![h, n, d, n, one])
+                } else {
+                    unsafe { be.cu.cuMemcpyDtoD_v2(d, p, n * 4) == 0 }
+                };
+                if !ok {
                     return false;
                 }
             }
@@ -3865,6 +3873,25 @@ impl DecodePlan for CudaPlan<'_> {
     }
 
     fn replay_recurrent(&self, slot: &mut Slot, states: &mut [&mut [f32]], keep: usize) -> bool {
+        let ok = self.replay_at(slot, states, keep);
+        if let Some(ms) = slot.0.as_mut().and_then(|b| b.downcast_mut::<CudaSlot>()) {
+            ms.host_at.clear();
+            ms.host_touched = false;
+        }
+        ok
+    }
+}
+
+impl CudaPlan<'_> {
+    /// Whether this plan's steps take the host's recurrent states in place
+    /// ([`super::host_states`]; not the plans whose f16 range check may decline a step after its
+    /// kernels ran).
+    fn in_place(&self) -> bool {
+        self.pf.is_none() && !self.states.is_empty() && super::host_states()
+    }
+
+    /// [`DecodePlan::replay_recurrent`], but for the end of one on the host's states in place.
+    fn replay_at(&self, slot: &mut Slot, states: &mut [&mut [f32]], keep: usize) -> bool {
         let be = self.be;
         if self.tokens < 2 || states.len() != self.states.len() || states.iter().zip(&self.states).any(|(a, &n)| a.len() != n) || !be.bind()
         {
@@ -3876,7 +3903,20 @@ impl DecodePlan for CudaPlan<'_> {
             return false;
         }
         ms.states_valid = false;
-        if self.snapshots() && ms.snap.len() == ms.states.len() {
+        let in_place = self.in_place();
+        let snap = self.snapshots() && ms.snap.len() == ms.states.len();
+        if in_place {
+            ms.host_at = states.iter_mut().map(|st| st.as_mut_ptr() as u64).collect();
+            if snap {
+                // The states from before the step, kept on the device, back into the host's.
+                for (&(_, n), (&d, &h)) in ms.states.iter().zip(ms.snap.iter().zip(&ms.host_at)) {
+                    let (n, one) = (n as u32, 1u32);
+                    if !be.launch(self.copy_rows, (n.div_ceil(256), 1), 256, &mut args![d, n, h, n, one]) {
+                        return false;
+                    }
+                }
+            }
+        } else if snap {
             // The states from before the step, kept on the device.
             for (&(p, n), &d) in ms.states.iter().zip(&ms.snap) {
                 if unsafe { be.cu.cuMemcpyDtoD_v2(p, d, n * 4) } != 0 {
@@ -3904,7 +3944,7 @@ impl DecodePlan for CudaPlan<'_> {
                     save,
                     ..
                 } => (0..keep).all(|j| {
-                    let (x, out, st, w) = (save.at(j), out.at(j), ms.states[state].0, w.a);
+                    let (x, out, st, w) = (save.at(j), out.at(j), ms.state(state), w.a);
                     be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, st, w, dim, kc])
                 }),
                 COp::GdnRule {
@@ -3918,7 +3958,7 @@ impl DecodePlan for CudaPlan<'_> {
                     ..
                 } => (0..keep).all(|j| {
                     let (c, z, b, a) = (save[0].at(j), save[1].at(j), save[2].at(j), save[3].at(j));
-                    let (out, st, cst) = (out.at(j), ms.states[state].0, cst.a);
+                    let (out, st, cst) = (out.at(j), ms.state(state), cst.a);
                     be.launch(f, (p.nv, 1), threads, &mut args![c, z, b, a, out, st, cst, p])
                 }),
                 _ => true,
@@ -3926,6 +3966,10 @@ impl DecodePlan for CudaPlan<'_> {
             if !ok {
                 return false;
             }
+        }
+        if in_place {
+            // (The kernels' writes are the host's once they are done.)
+            return unsafe { be.cu.cuCtxSynchronize() } == 0;
         }
         let direct = self.pinned_states(states).is_some();
         if !self.states_down(&ms.states, states, false, direct) {
