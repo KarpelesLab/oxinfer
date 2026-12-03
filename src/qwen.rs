@@ -698,7 +698,9 @@ impl QwenSession {
             let mut states = crate::qwen4exp::recurrent_states_of(gdn, exp.as_deref_mut());
             // (In parallel, as the pass copied them: with Qwen3.8-27B's 149 MB one after the
             // other a rejected draft's rewind took 17 to 18 ms on a DGX Spark, 12 to 17 so.)
-            if states.len() != r.states.len() || states.iter().zip(&r.states).any(|(a, b)| a.len() != b.len()) {
+            // A plan that kept them on the device restores them there (no host snapshot).
+            let on_device = r.states.is_empty() && r.plan.snapshots_states();
+            if !on_device && (states.len() != r.states.len() || states.iter().zip(&r.states).any(|(a, b)| a.len() != b.len())) {
                 bail!("cannot rewind to {pos}: the GPU pass kept other states");
             }
             let jobs: Vec<(usize, usize, usize)> = r
@@ -718,6 +720,9 @@ impl QwenSession {
             drop(states);
             // (The buffers stay for the next pass.)
             self.gpu_snap = SnapSpare(r.states);
+            // The replay wrote the device's states back: they are the host's, nothing to upload
+            // before the next step (50 MB, 5 to 7 ms on an RTX 5080 for Qwen3.5-4B).
+            self.gpu_states_kept = true;
         } else if has_gdn {
             let Some((start, len)) = self.rec_span else {
                 bail!("cannot rewind the recurrent state to {pos}: the last forward did not record");
@@ -1474,8 +1479,12 @@ impl<'a> QwenModel<'a> {
             } else {
                 kv.push(None);
                 gdn.push(Some(GdnState {
-                    s: crate::quant::PageVec::zeroed(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim),
-                    conv: crate::quant::PageVec::zeroed((cfg.linear_conv_kernel_dim - 1) * conv_dim),
+                    // Page-locked where a discrete card copies them every step (see
+                    // `PageVec::zeroed_pinned`).
+                    s: crate::quant::PageVec::zeroed_pinned(
+                        cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim,
+                    ),
+                    conv: crate::quant::PageVec::zeroed_pinned((cfg.linear_conv_kernel_dim - 1) * conv_dim),
                 }));
             }
         }
@@ -2447,7 +2456,10 @@ impl<'a> QwenModel<'a> {
             .take()
             .map(|r| r.states)
             .unwrap_or_else(|| std::mem::take(&mut sess.gpu_snap.0));
-        if t > 1 {
+        // (A plan that keeps them on the device needs no host copy: an empty snapshot.)
+        if plan.snapshots_states() {
+            snap.clear();
+        } else if t > 1 {
             let src: Vec<&[f32]> = sess.gdn.iter().flatten().flat_map(|g| [&g.s[..], &g.conv[..]]).collect();
             snap.resize_with(src.len(), Vec::new);
             for (d, s) in snap.iter_mut().zip(&src) {

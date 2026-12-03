@@ -729,31 +729,65 @@ impl Drop for CudaPlan<'_> {
     }
 }
 
+/// `OXINFER_CUDA_STATE_SNAP=0`: multi-token steps keep no device copy of the recurrent states
+/// (a rewind restores them from the host's snapshot, as before).
+fn snap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_STATE_SNAP").map_or(true, |v| v != "0"))
+}
+
 impl CudaPlan<'_> {
     /// Whether states go down through the pinned buffer on the copy stream.
     fn async_states(&self) -> bool {
         !self.pinned.0.is_null() && !self.copy_stream.is_null() && self.events.len() == self.states.len()
     }
 
-    /// Queues state `i`'s copy into the pinned buffer, after what the default stream has queued.
-    fn queue_state(&self, dev: &[(u64, usize)], i: usize) -> bool {
+    /// Queues state `i`'s copy into the pinned buffer (or straight into the host's state, `direct`
+    /// holding their addresses when they are page-locked), after what the default stream has
+    /// queued.
+    fn queue_state(&self, dev: &[(u64, usize)], i: usize, direct: Option<&[usize]>) -> bool {
         let cu = &self.be.cu;
         let o: usize = dev[..i].iter().map(|d| d.1).sum();
+        let dst = match direct {
+            Some(d) => d[i] as *mut c_void,
+            // SAFETY: the pinned buffer holds every state.
+            None => unsafe { self.pinned.0.add(o) as *mut c_void },
+        };
         unsafe {
             cu.cuEventRecord(self.events[i], std::ptr::null_mut()) == 0
                 && cu.cuStreamWaitEvent(self.copy_stream, self.events[i], 0) == 0
-                && cu.cuMemcpyDtoHAsync_v2(self.pinned.0.add(o) as *mut c_void, dev[i].0, dev[i].1 * 4, self.copy_stream) == 0
+                && cu.cuMemcpyDtoHAsync_v2(dst, dev[i].0, dev[i].1 * 4, self.copy_stream) == 0
         }
     }
 
+    /// The host states' addresses when every one is page-locked (`crate::cuda::is_pinned`): the
+    /// copy engine then writes them directly.
+    fn pinned_states(&self, host: &[&mut [f32]]) -> Option<Vec<usize>> {
+        (!host.is_empty()
+            && host
+                .iter()
+                .all(|h| crate::cuda::is_pinned(&self.be.cu, h.as_ptr() as *const c_void)))
+        .then(|| host.iter().map(|h| h.as_ptr() as usize).collect())
+    }
+
     /// Copies the device states into the host's: through the pinned buffer (one transfer, then a
-    /// parallel copy) when there is one; `queued`: the transfers are on the copy stream already.
-    fn states_down(&self, dev: &[(u64, usize)], host: &mut [&mut [f32]], queued: bool) -> bool {
+    /// parallel copy) when there is one, straight into them when they are page-locked
+    /// (`direct`); `queued`: the transfers are on the copy stream already.
+    fn states_down(&self, dev: &[(u64, usize)], host: &mut [&mut [f32]], queued: bool, direct: bool) -> bool {
         let cu = &self.be.cu;
         let total: usize = dev.iter().map(|d| d.1).sum();
         // Copies queued earlier must land before the pinned buffer is used either way.
         if !self.copy_stream.is_null() && unsafe { cu.cuStreamSynchronize(self.copy_stream) } != 0 {
             return false;
+        }
+        if direct {
+            if queued {
+                return true;
+            }
+            // Queued after the step's kernels, one wait for all.
+            return dev.iter().zip(host.iter_mut()).all(|(&(p, _), st)| unsafe {
+                cu.cuMemcpyDtoHAsync_v2(st.as_mut_ptr() as *mut c_void, p, st.len() * 4, std::ptr::null_mut()) == 0
+            }) && unsafe { cu.cuStreamSynchronize(std::ptr::null_mut()) } == 0;
         }
         if !queued && (self.pinned.0.is_null() || self.pinned.1 < total) {
             return dev
@@ -812,6 +846,9 @@ struct CudaSlot {
     kv_arena: u64,
     states: Vec<(u64, usize)>,
     states_valid: bool,
+    /// Multi-token plans: the recurrent states from before the last step, on the device
+    /// ([`DecodePlan::snapshots_states`]), one buffer per state.
+    snap: Vec<u64>,
     last: (u64, usize),
     cu: Arc<Cu>,
     ctx: *mut c_void,
@@ -828,7 +865,7 @@ impl Drop for CudaSlot {
             if self.kv_arena != 0 {
                 self.cu.cuMemFree_v2(self.kv_arena);
             }
-            for &(p, _) in &self.states {
+            for &p in self.states.iter().map(|(p, _)| p).chain(&self.snap) {
                 if p != 0 {
                     self.cu.cuMemFree_v2(p);
                 }
@@ -2147,6 +2184,7 @@ impl CudaPlan<'_> {
                 kv_arena: 0,
                 states: Vec::new(),
                 states_valid: false,
+                snap: Vec::new(),
                 last: (0, 0),
                 cu: be.cu.clone(),
                 ctx: be.ctx,
@@ -2167,7 +2205,26 @@ impl CudaPlan<'_> {
             ms.states_valid = false;
             return None;
         }
+        if self.snapshots() && ms.snap.len() != ms.states.len() {
+            ms.snap = ms.states.iter().map(|&(_, n)| be.alloc_zeroed(n * 4).unwrap_or(0)).collect();
+            if ms.snap.contains(&0) {
+                debug("no VRAM for the recurrent states' snapshot");
+                for &p in &ms.snap {
+                    if p != 0 {
+                        unsafe { be.cu.cuMemFree_v2(p) };
+                    }
+                }
+                ms.snap.clear();
+                return None;
+            }
+        }
         Some(ms)
+    }
+
+    /// Whether this plan's steps keep the recurrent states from before them on the device
+    /// ([`DecodePlan::snapshots_states`]): multi-token decode plans with recurrent states.
+    fn snapshots(&self) -> bool {
+        self.tokens > 1 && !self.states.is_empty() && self.pf.is_none() && snap_on()
     }
 
     fn copy_rows(&self, src: P, dst: P, n: u32, t: usize) -> bool {
@@ -3298,7 +3355,8 @@ impl CudaPlan<'_> {
         for (j, r) in rows.iter_mut().enumerate() {
             // SAFETY: as above.
             let ms = unsafe { &mut *mss[j] };
-            if !self.states_down(&ms.states, r.states, false) {
+            let direct = self.pinned_states(r.states).is_some();
+            if !self.states_down(&ms.states, r.states, false, direct) {
                 return false;
             }
             ms.states_valid = true;
@@ -3386,6 +3444,14 @@ impl DecodePlan for CudaPlan<'_> {
         }
         // Until this step has written its states back.
         ms.states_valid = false;
+        if self.snapshots() {
+            // The states before the step, for a rewind inside it (`replay_recurrent`).
+            for (&(p, n), &d) in ms.states.iter().zip(&ms.snap) {
+                if unsafe { be.cu.cuMemcpyDtoD_v2(d, p, n * 4) } != 0 {
+                    return false;
+                }
+            }
+        }
         let t1 = std::time::Instant::now();
         // Inputs: rows `ts` floats apart; per token (position, first position, tokens, index);
         // each RoPE table's rows.
@@ -3426,6 +3492,12 @@ impl DecodePlan for CudaPlan<'_> {
         let want_logits = s.logits.is_some() && self.logits.is_some();
         let end = if want_logits { self.ops.len() } else { self.head_from };
         let queue = self.async_states();
+        // Straight into page-locked host states only where a failed step cannot leave them
+        // half written: not on prefill plans (which may decline a step after its kernels), and
+        // once this plan has run a step on the slot (an op that cannot launch shows at the first).
+        let direct = (self.pf.is_none() && ms.last.0 == self.id)
+            .then(|| self.pinned_states(s.states))
+            .flatten();
         let mut queued = 0;
         let per_op = tr && std::env::var("OXINFER_CUDA_DECODE_TRACE").is_ok_and(|v| v == "2");
         let mut kinds: std::collections::BTreeMap<&str, (usize, f64)> = Default::default();
@@ -3546,7 +3618,7 @@ impl DecodePlan for CudaPlan<'_> {
             }
             if queue {
                 for &st in &self.last_writer[i] {
-                    if !self.queue_state(&ms.states, st) {
+                    if !self.queue_state(&ms.states, st, direct.as_deref()) {
                         return false;
                     }
                     queued += 1;
@@ -3632,7 +3704,7 @@ impl DecodePlan for CudaPlan<'_> {
             return false;
         }
         let t3 = std::time::Instant::now();
-        if !self.states_down(&ms.states, s.states, queued) {
+        if !self.states_down(&ms.states, s.states, queued, direct.is_some()) {
             return false;
         }
         if tr {
@@ -3704,6 +3776,10 @@ impl DecodePlan for CudaPlan<'_> {
         true
     }
 
+    fn snapshots_states(&self) -> bool {
+        self.snapshots()
+    }
+
     fn replay_recurrent(&self, slot: &mut Slot, states: &mut [&mut [f32]], keep: usize) -> bool {
         let be = self.be;
         if self.tokens < 2 || states.len() != self.states.len() || states.iter().zip(&self.states).any(|(a, &n)| a.len() != n) || !be.bind()
@@ -3716,9 +3792,18 @@ impl DecodePlan for CudaPlan<'_> {
             return false;
         }
         ms.states_valid = false;
-        for (&(p, _), st) in ms.states.iter().zip(states.iter()) {
-            if !be.htod(p, st) {
-                return false;
+        if self.snapshots() && ms.snap.len() == ms.states.len() {
+            // The states from before the step, kept on the device.
+            for (&(p, n), &d) in ms.states.iter().zip(&ms.snap) {
+                if unsafe { be.cu.cuMemcpyDtoD_v2(p, d, n * 4) } != 0 {
+                    return false;
+                }
+            }
+        } else {
+            for (&(p, _), st) in ms.states.iter().zip(states.iter()) {
+                if !be.htod(p, st) {
+                    return false;
+                }
             }
         }
         // The recurrent ops again over the first `keep` tokens, from the inputs they kept (the
@@ -3758,7 +3843,8 @@ impl DecodePlan for CudaPlan<'_> {
                 return false;
             }
         }
-        if !self.states_down(&ms.states, states, false) {
+        let direct = self.pinned_states(states).is_some();
+        if !self.states_down(&ms.states, states, false, direct) {
             return false;
         }
         ms.states_valid = true;

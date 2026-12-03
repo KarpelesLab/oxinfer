@@ -252,6 +252,47 @@ pub(crate) fn multi_fast() -> bool {
     })
 }
 
+/// The driver and context [`pinned_alloc`] allocates with (a discrete card's).
+static PINNED_CU: std::sync::OnceLock<(std::sync::Arc<Cu>, usize)> = std::sync::OnceLock::new();
+
+/// Page-locked host memory for buffers a discrete card copies every step (a Gated DeltaNet
+/// session's recurrent states, `crate::quant::PageVec::zeroed_pinned`): the plans then copy
+/// them with the copy engine straight from and into them, without the CPU copy through a staging
+/// buffer (Qwen3.5-4B's 50 MB: 2.3 ms a token on an RTX 5080). Null (ordinary memory) with GPU
+/// decoding off or `OXINFER_CUDA_PINNED_STATES=0`. Not on an integrated device, whose plans
+/// read host memory where it is.
+fn pinned_alloc(bytes: usize) -> *mut u8 {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("OXINFER_CUDA_PINNED_STATES").is_ok_and(|v| v == "0")) || !crate::gpu::decode_enabled() {
+        return std::ptr::null_mut();
+    }
+    let Some((cu, ctx)) = PINNED_CU.get() else {
+        return std::ptr::null_mut();
+    };
+    let mut p: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the primary context, current on this thread for the call.
+    let ok = unsafe { cu.cuCtxSetCurrent(*ctx as *mut c_void) == 0 && cu.cuMemAllocHost_v2(&mut p, bytes) == 0 };
+    if ok { p as *mut u8 } else { std::ptr::null_mut() }
+}
+
+fn pinned_free(p: *mut u8) {
+    if let Some((cu, ctx)) = PINNED_CU.get() {
+        // SAFETY: `p` came from `pinned_alloc`.
+        unsafe {
+            cu.cuCtxSetCurrent(*ctx as *mut c_void);
+            cu.cuMemFreeHost(p as *mut c_void);
+        }
+    }
+}
+
+/// Whether `p` is page-locked memory of this context (`cuMemHostGetFlags` knows it).
+pub(crate) fn is_pinned(cu: &Cu, p: *const c_void) -> bool {
+    let mut flags = 0u32;
+    // SAFETY: a query; `flags` outlives the call.
+    let rc = unsafe { cu.cuMemHostGetFlags(&mut flags, p as *mut c_void) };
+    rc == Some(0)
+}
+
 pub(crate) fn integrated() -> bool {
     INTEGRATED.load(Ordering::Relaxed)
 }
@@ -321,6 +362,8 @@ dlsym::library! {
             pub fn cuCtxSynchronize() -> c_int;
             #[optional]
             pub fn cuGetErrorString(err: c_int, s: *mut *const c_char) -> c_int;
+            #[optional]
+            pub fn cuMemHostGetFlags(flags: *mut u32, p: *mut c_void) -> c_int;
             #[optional]
             pub fn cuGraphCreate(g: *mut *mut c_void, flags: u32) -> c_int;
             #[optional]
@@ -1249,8 +1292,16 @@ impl CudaBackend {
                 "cuModuleGetFunction",
             )?;
         }
+        let cu = std::sync::Arc::new(cu);
+        if integrated == 0 {
+            let _ = PINNED_CU.set((cu.clone(), ctx as usize));
+            crate::quant::set_pinned_alloc(crate::quant::PinnedAlloc {
+                alloc: pinned_alloc,
+                free: pinned_free,
+            });
+        }
         Ok(Self {
-            cu: std::sync::Arc::new(cu),
+            cu,
             ctx,
             module,
             wcache: Default::default(),

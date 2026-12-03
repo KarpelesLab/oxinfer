@@ -15,6 +15,24 @@ pub struct PageVec<T: Copy> {
     ptr: *mut T,
     len: usize,
     bytes: usize,
+    /// Allocated by the [`PinnedAlloc`] hook ([`PageVec::zeroed_pinned`]), freed by it.
+    pinned: bool,
+}
+
+/// Page-locked host memory from an accelerator backend: `alloc(bytes)` (null when it cannot)
+/// and `free(ptr)`. A discrete CUDA card's copy engine reads and writes such memory directly,
+/// where pageable memory goes through a staging copy on the CPU.
+#[derive(Clone, Copy)]
+pub struct PinnedAlloc {
+    pub alloc: fn(usize) -> *mut u8,
+    pub free: fn(*mut u8),
+}
+
+static PINNED: std::sync::OnceLock<PinnedAlloc> = std::sync::OnceLock::new();
+
+/// Registers the page-locked allocator [`PageVec::zeroed_pinned`] uses (the first one stays).
+pub fn set_pinned_alloc(a: PinnedAlloc) {
+    let _ = PINNED.set(a);
 }
 unsafe impl<T: Copy + Send> Send for PageVec<T> {}
 unsafe impl<T: Copy + Sync> Sync for PageVec<T> {}
@@ -25,7 +43,32 @@ impl<T: Copy> PageVec<T> {
         let layout = std::alloc::Layout::from_size_align(bytes, PAGE).expect("layout");
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) } as *mut T;
         assert!(!ptr.is_null(), "allocation of {bytes} bytes failed");
-        Self { ptr, len, bytes }
+        Self {
+            ptr,
+            len,
+            bytes,
+            pinned: false,
+        }
+    }
+    /// [`Self::zeroed`] in page-locked memory when a backend registered an allocator for it
+    /// ([`set_pinned_alloc`]) and it has the memory; else as [`Self::zeroed`]. For buffers a
+    /// device reads and writes every step (recurrent states). A clone is ordinary memory.
+    pub fn zeroed_pinned(len: usize) -> Self {
+        let bytes = (len * std::mem::size_of::<T>()).div_ceil(PAGE).max(1) * PAGE;
+        if let Some(a) = PINNED.get() {
+            let ptr = (a.alloc)(bytes);
+            if !ptr.is_null() {
+                // SAFETY: `bytes` bytes just allocated.
+                unsafe { std::ptr::write_bytes(ptr, 0, bytes) };
+                return Self {
+                    ptr: ptr as *mut T,
+                    len,
+                    bytes,
+                    pinned: true,
+                };
+            }
+        }
+        Self::zeroed(len)
     }
     /// Size of the underlying page-aligned allocation in bytes.
     pub fn alloc_bytes(&self) -> usize {
@@ -38,7 +81,12 @@ impl<T: Copy> PageVec<T> {
     /// `std::mem::forget`, and must not be rebuilt twice.
     pub unsafe fn from_raw(ptr: *mut T, len: usize) -> Self {
         let bytes = (len * std::mem::size_of::<T>()).div_ceil(PAGE).max(1) * PAGE;
-        Self { ptr, len, bytes }
+        Self {
+            ptr,
+            len,
+            bytes,
+            pinned: false,
+        }
     }
 }
 impl<T: Copy> Clone for PageVec<T> {
@@ -50,6 +98,12 @@ impl<T: Copy> Clone for PageVec<T> {
 }
 impl<T: Copy> Drop for PageVec<T> {
     fn drop(&mut self) {
+        if self.pinned {
+            if let Some(a) = PINNED.get() {
+                (a.free)(self.ptr as *mut u8);
+            }
+            return;
+        }
         let layout = std::alloc::Layout::from_size_align(self.bytes, PAGE).expect("layout");
         unsafe { std::alloc::dealloc(self.ptr as *mut u8, layout) };
     }

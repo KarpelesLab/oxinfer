@@ -919,6 +919,12 @@ pub trait DecodePlan: Send + Sync {
     fn replay_recurrent(&self, _slot: &mut Slot, _states: &mut [&mut [f32]], _keep: usize) -> bool {
         false
     }
+    /// Multi-token plans: every successful step keeps the recurrent states from before it on
+    /// the device, and [`Self::replay_recurrent`] starts from those (the values of its `states`
+    /// are not read, only written), so the caller need not keep a host copy for a rewind.
+    fn snapshots_states(&self) -> bool {
+        false
+    }
     /// Greedy decoding with the passes chained on the device (one-token plans of graphs with
     /// [`Graph::embed`]): pass k runs the token chosen by pass k - 1 (the first index of the
     /// largest logit, as `crate::sampler::argmax`; `first` for pass 0), its input row looked up on
