@@ -2882,7 +2882,9 @@ impl Backend for CudaBackend {
     }
 
     /// Measured on an RTX 5080: Qwen3.5-9B Q4 decodes at 111 tok/s plainly, 32 with MTP (the MTP
-    /// layer drafts on the CPU); Qwen3-4B 4-bit at 173 plainly, 140 with its DSpark draft. On a
+    /// layer then drafted on the CPU; it now drafts on the card, see
+    /// [`Self::drafts_mtp_on_device`], which keeps the MTP default); Qwen3-4B 4-bit at 173
+    /// plainly, 140 with its DSpark draft. On a
     /// unified-memory device a plain step is bound by the read of the weights and a verification
     /// pass reads them once for its tokens, so the speculative defaults stay (DGX Spark:
     /// Qwen3.5-9B `--quant q4` 43 tok/s plainly, 50 to 62 with MTP; Qwen3.8-27B UD-Q4_K_M 11.3
@@ -2894,6 +2896,13 @@ impl Backend for CudaBackend {
             Ok("0") => false,
             _ => !integrated(),
         }
+    }
+
+    /// On a discrete card (an RTX 5080, 300 tokens of Qwen3.5-4B bf16: 59 to 65 tok/s with MTP
+    /// drafting on the CPU, 116 to 122 on the card, against 90 plainly; docs/performance.md). Not
+    /// measured on an integrated device (`OXINFER_MTP_GPU=1` there).
+    fn drafts_mtp_on_device(&self) -> bool {
+        !integrated()
     }
 
     fn prefers_mapped_weights(&self) -> bool {

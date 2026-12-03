@@ -2594,7 +2594,7 @@ impl<'a> QwenModel<'a> {
     }
 
     /// Takes the config's suppressed tokens out of rows of logits.
-    fn suppress(&self, logits: &mut [f32]) {
+    pub(crate) fn suppress(&self, logits: &mut [f32]) {
         for row in logits.chunks_mut(self.cfg.vocab_size) {
             for &t in &self.cfg.suppress_tokens {
                 row[t as usize] = f32::NEG_INFINITY;

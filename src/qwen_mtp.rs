@@ -82,6 +82,9 @@ pub struct QwenMtp<'a> {
     stream: Option<crate::stream::StreamHook>,
     /// Qwen4-Exp (hyper-connections, QSA; see `crate::qwen4exp::MtpExp`).
     exp: Option<crate::qwen4exp::MtpExp<'a>>,
+    /// The layer and the shared LM head as a one-token device plan ([`QwenMtp::gpu_row`]),
+    /// compiled on first use.
+    gpu_plans: crate::gpu::decode::PlanCache,
 }
 
 /// The MTP layer's own KV cache: one entry per main-model position whose successor is known.
@@ -92,6 +95,8 @@ pub struct MtpSession {
     ratio: usize,
     /// The main session's vision spans (M-RoPE positions), copied after each main prefill.
     pub(crate) spans: Vec<crate::qwen::VisionSpan>,
+    /// The device copy of the cache for [`QwenMtp::gpu_row`].
+    gpu: crate::gpu::decode::Slot,
 }
 
 impl MtpSession {
@@ -153,6 +158,7 @@ impl<'a> QwenMtp<'a> {
                 hidden: h,
                 stream: None,
                 exp: Some(crate::qwen4exp::MtpExp::load(&ld, p, split)?),
+                gpu_plans: Default::default(),
             });
         }
         Ok(Self {
@@ -169,6 +175,7 @@ impl<'a> QwenMtp<'a> {
             hidden: h,
             stream: None,
             exp: None,
+            gpu_plans: Default::default(),
         })
     }
 
@@ -298,7 +305,207 @@ impl<'a> QwenMtp<'a> {
             idx: self.exp.as_ref().map(|_| crate::qwen4exp::new_idx_cache(cfg)),
             ratio: cfg.indexer_compress_ratio,
             spans: Vec::new(),
+            gpu: Default::default(),
         }
+    }
+
+    /// The layer and the shared LM head as one token's device graph: the input row is the
+    /// token's embedding then the hidden state (`2H`), the output the normed state and its
+    /// logits. None where the plan cannot run what [`Self::forward`] and
+    /// [`Self::draft_distribution`] do (Qwen4-Exp, a trimmed head, LoRA, streamed or folded
+    /// weights, MoE MTP layers, attention biases).
+    fn gpu_graph<'s>(&'s self, model: &'s QwenModel) -> Option<crate::gpu::decode::Graph<'s>> {
+        use crate::gpu::decode::{Graph, LinMode, Op, pairable};
+        if self.exp.is_some() || self.head.is_some() || self.stream.is_some() || model.stream.is_some() {
+            return None;
+        }
+        let cfg = &model.cfg;
+        cfg.granite_scales().is_none().then_some(())?;
+        let at = &self.attn;
+        if at.bias.is_some() || at.indexer.is_some() || at.head_gate.is_some() || at.window.is_some() || cfg.qk_norm_full() {
+            return None;
+        }
+        let Ffn::Dense(m) = &self.ffn else { return None };
+        if m.act != crate::moe::Act::Silu {
+            return None;
+        }
+        let h = self.hidden;
+        let eps = cfg.rms_norm_eps as f32;
+        let (nh, nkv, hd) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
+        let gated = cfg.attn_output_gate;
+        let qw = if gated { 2 * nh * hd } else { nh * hd };
+        let vocab = cfg.vocab_size;
+        let dev = |l: &'s Lin, n_out: usize, n_in: usize| -> Option<&'s crate::gpu::DeviceWeight> {
+            if l.has_lora() || l.is_transient() || l.fold.is_some() {
+                return None;
+            }
+            l.device_weight(n_out, n_in)
+        };
+        let lin = |l: &'s Lin, n_out: usize, n_in: usize, x, y, mode| -> Option<Op<'s>> {
+            Some(Op::Linear {
+                w: l.as_ref(),
+                dev: dev(l, n_out, n_in)?,
+                w2: None,
+                n_out,
+                n_in,
+                x,
+                y,
+                mode,
+            })
+        };
+        let mut g = Graph::new();
+        let inp = g.buf(2 * h);
+        let cat = g.buf(2 * h);
+        let x = g.buf(h);
+        let hn = g.buf(h);
+        let qkv = g.buf(qw + 2 * nkv * hd);
+        let qo = g.buf(nh * hd);
+        let att = g.buf(nh * hd);
+        let act = g.buf(m.inter);
+        let act2 = g.buf(m.inter);
+        let hidden = g.buf(h);
+        let logits = g.buf(vocab);
+        g.input = inp;
+        g.n_input = 2 * h;
+        g.hidden = hidden;
+        g.n_hidden = h;
+        g.rope_halves = vec![model.inv_freq.len()];
+        g.kv.push((nkv, hd));
+        g.ops.push(Op::norm(inp, cat, &self.norm_emb, h, eps));
+        g.ops.push(Op::norm(inp.at(h), cat.at(h), &self.norm_hidden, h, eps));
+        g.ops.push(lin(&self.fc, h, 2 * h, cat, x, LinMode::Store)?);
+        g.ops.push(Op::norm(x, hn, &self.ln_in, h, eps));
+        g.ops.push(lin(&at.q, qw, h, hn, qkv, LinMode::Store)?);
+        g.ops.push(lin(&at.k, nkv * hd, h, hn, qkv.at(qw), LinMode::Store)?);
+        g.ops.push(lin(&at.v, nkv * hd, h, hn, qkv.at(qw + nkv * hd), LinMode::Store)?);
+        g.ops.push(Op::QkRope {
+            qkv,
+            q_out: qo,
+            kv: 0,
+            nh,
+            nkv,
+            hd,
+            half_rot: model.inv_freq.len(),
+            q_stride: if gated { 2 * hd } else { hd },
+            k_off: qw,
+            v_off: qw + nkv * hd,
+            interleaved: cfg.rope_interleaved,
+            q_norm: at.q_norm.as_deref(),
+            k_norm: at.k_norm.as_deref(),
+            eps,
+            rope: 0,
+            v_norm: false,
+            v_from_k: false,
+        });
+        g.ops.push(Op::Attend {
+            q: qo,
+            out: att,
+            kv: 0,
+            nh,
+            nkv,
+            hd,
+            scale: cfg.attn_scale(),
+            window: None,
+            gate: gated.then_some((qkv.at(hd), 2 * hd)),
+            block: None,
+        });
+        g.ops.push(lin(&at.o, h, nh * hd, att, x, LinMode::Add)?);
+        g.ops.push(Op::norm(x, hn, &self.ln_post, h, eps));
+        if pairable(&m.gate.as_ref(), &m.up.as_ref()) {
+            g.ops.push(Op::Linear {
+                w: m.gate.as_ref(),
+                dev: dev(&m.gate, m.inter, h)?,
+                w2: Some((m.up.as_ref(), dev(&m.up, m.inter, h)?)),
+                n_out: m.inter,
+                n_in: h,
+                x: hn,
+                y: act,
+                mode: LinMode::SiluPair,
+            });
+        } else {
+            g.ops.push(lin(&m.gate, m.inter, h, hn, act2, LinMode::Store)?);
+            g.ops.push(lin(&m.up, m.inter, h, hn, act, LinMode::Store)?);
+            g.ops.push(Op::Glu {
+                g: act2,
+                u: act,
+                out: act,
+                n: m.inter,
+                gelu: false,
+            });
+        }
+        g.ops.push(lin(&m.down, h, m.inter, act, x, LinMode::Add)?);
+        g.ops.push(Op::norm(x, hidden, &self.norm, h, eps));
+        g.head_from = g.ops.len();
+        g.ops.push(lin(&model.lm_head, vocab, h, hidden, logits, LinMode::Store)?);
+        g.logits = Some((logits, vocab));
+        Some(g)
+    }
+
+    /// The device plan of [`Self::gpu_graph`] where drafts run on the device
+    /// ([`crate::gpu::mtp_on_device`]; None: the layer runs on the host path).
+    fn gpu_plan(&self, model: &QwenModel) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
+        if !crate::gpu::mtp_on_device() {
+            return None;
+        }
+        // The draft runs where the main model's decode steps run.
+        model.gpu_plan()?;
+        self.gpu_plans.get(0, || {
+            let be = crate::gpu::active()?;
+            let p = self.gpu_graph(model).and_then(|g| be.decode_plan(&g));
+            if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+                eprintln!("[MTP device plan: {}]", if p.is_some() { "built" } else { "none" });
+            }
+            p
+        })
+    }
+
+    /// One row through the layer on the device plan: hidden state `hid` (`H`) with the token
+    /// after it, at the MTP cache's next position (appended to it, as [`Self::forward`] does).
+    /// The normed output and, with `want_logits`, the shared head's logits of it (as
+    /// [`Self::draft_distribution`] reads them). None (nothing changed) without a plan.
+    pub(crate) fn gpu_row(
+        &self,
+        model: &QwenModel,
+        sess: &mut MtpSession,
+        hid: &[f32],
+        tok: u32,
+        want_logits: bool,
+    ) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
+        let plan = self.gpu_plan(model)?;
+        let h = self.hidden;
+        let mut x = vec![0f32; 2 * h];
+        self.embed.as_ref().unwrap_or(&model.embed).row(tok as usize, &mut x[..h]);
+        x[h..].copy_from_slice(hid);
+        let pos = sess.kv.len;
+        let (mut cs, sin) = model.rope_cs(&sess.spans, pos, 1);
+        cs.extend_from_slice(&sin);
+        let mut hidden = vec![0f32; h];
+        let mut logits = want_logits.then(|| crate::kernels::zeros(model.cfg.vocab_size));
+        let ok = plan.step(
+            &mut sess.gpu,
+            crate::gpu::decode::Step {
+                pos,
+                t: 1,
+                rope_cs: &cs,
+                x: &x,
+                x2: &[],
+                kv: &mut [&mut sess.kv],
+                states: &mut [],
+                hidden: &mut hidden,
+                logits: logits.as_deref_mut(),
+                params: None,
+                capture: None,
+                scratch: false,
+                states_kept: false,
+            },
+        );
+        if !ok {
+            return None;
+        }
+        if let Some(l) = &mut logits {
+            model.suppress(l);
+        }
+        Some((hidden, logits))
     }
 
     /// Weight bytes one draft step reads (layer plus head; the head is the shared LM head unless
@@ -496,7 +703,7 @@ pub const BY_DEFAULT: &[&str] = &["Qwen3.5-4B", "Qwen3.5-9B"];
 /// converted copy or the download cache's `org--name` folder) decodes with its MTP layer unless
 /// told otherwise (if it has one).
 pub fn by_default(model: &std::path::Path) -> bool {
-    !crate::gpu::plain_decode_preferred()
+    (!crate::gpu::plain_decode_preferred() || crate::gpu::mtp_on_device())
         && crate::dspark::model_names(model)
             .iter()
             .any(|n| BY_DEFAULT.iter().any(|d| d.eq_ignore_ascii_case(n)))
@@ -514,6 +721,10 @@ pub const MAX_EXACT_DRAFT: usize = 6;
 pub fn max_exact_draft() -> usize {
     crate::kernels::decode_max_tokens() - 1
 }
+
+/// Most pending rows run one by one on the MTP layer's device plan (more, a prompt's, take the
+/// host path's multi-row matmuls).
+const MULTI_ROWS_ON_PLAN: usize = 8;
 
 /// Longest draft the cost-aware policy considers.
 pub const MAX_DRAFT: usize = 14;
@@ -808,15 +1019,48 @@ impl<'m> MtpDecoder<'m> {
     /// Runs every pending row whose token is known through the MTP layer; returns the last
     /// output row (`None` if there was nothing to run).
     fn flush(&mut self) -> Option<Vec<f32>> {
+        self.flush_logits(false).map(|r| r.0)
+    }
+
+    /// [`Self::flush`]; a few rows (the accepted tokens of a round) run one after the other on
+    /// the layer's device plan when there is one ([`QwenMtp::gpu_row`]), the last with the head's
+    /// logits when `want_logits` (None otherwise: the caller computes them).
+    fn flush_logits(&mut self, want_logits: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
         let n = self.pend_t.len();
         if n == 0 {
             return None;
         }
         let h = self.model.mtp_width();
+        if n <= MULTI_ROWS_ON_PLAN {
+            let mut last = None;
+            for i in 0..n {
+                let row = &self.pend_h[i * h..(i + 1) * h];
+                match self
+                    .mtp
+                    .gpu_row(self.model, &mut self.msess, row, self.pend_t[i], want_logits && i + 1 == n)
+                {
+                    Some(r) => last = Some(r),
+                    None if i == 0 => break,
+                    // (A failure past the first row: the rest on the host path, below.)
+                    None => {
+                        self.pend_h.drain(..i * h);
+                        self.pend_t.drain(..i);
+                        last = None;
+                        break;
+                    }
+                }
+            }
+            if let Some(r) = last {
+                self.pend_h.drain(..n * h);
+                self.pend_t.clear();
+                return Some(r);
+            }
+        }
+        let n = self.pend_t.len();
         let out = self.mtp.forward(self.model, &mut self.msess, &self.pend_h[..n * h], &self.pend_t);
         self.pend_h.drain(..n * h);
         self.pend_t.clear();
-        Some(out[(n - 1) * h..].to_vec())
+        Some((out[(n - 1) * h..].to_vec(), None))
     }
 
     /// Appends `tokens` (a prompt, or the next turn of a conversation) in chunks of `chunk` and
@@ -911,17 +1155,24 @@ impl<'m> MtpDecoder<'m> {
             qs = tokens.iter().map(|&t| vec![(t, 1.0)]).collect();
             drafts = tokens;
         } else if k > 0 {
-            let mut g = self.flush().expect("pending MTP row");
+            // On the layer's device plan when it has one, each step with its head's logits.
+            let (mut g, mut lg) = self.flush_logits(true).expect("pending MTP row");
             debug_assert_eq!(self.msess.len(), n);
             for j in 0..k {
-                let q = mtp.draft_distribution(model, &g, sampler);
+                let q = match lg.take() {
+                    Some(l) => sampler.draft_distribution(&l),
+                    None => mtp.draft_distribution(model, &g, sampler),
+                };
                 let d = if sampler.greedy() { q[0].0 } else { sampler.sample_from(&q) };
                 sampler.draft_commit(d);
                 drafts.push(d);
                 qs.push(q);
                 if j + 1 < k {
                     let t = crate::clock::Instant::now();
-                    g = mtp.forward(model, &mut self.msess, &g, &[d]);
+                    match mtp.gpu_row(model, &mut self.msess, &g, d, true) {
+                        Some((g2, l2)) => (g, lg) = (g2, l2),
+                        None => g = mtp.forward(model, &mut self.msess, &g, &[d]),
+                    }
                     if j == 0 {
                         step_secs = Some(t.elapsed().as_secs_f64());
                     }

@@ -440,6 +440,12 @@ pub trait Backend: Send + Sync {
     fn prefers_plain_decode(&self) -> bool {
         false
     }
+    /// Whether a Qwen3.5 / 3.8 MTP layer drafts on the device (its layer and the shared LM head
+    /// as a one-token decode plan, `crate::qwen_mtp`) rather than on the CPU: where it was
+    /// measured faster. The MTP default then holds even where [`Self::prefers_plain_decode`].
+    fn drafts_mtp_on_device(&self) -> bool {
+        false
+    }
     /// Compiles a single-token decode graph (see [`decode`]); None when the backend cannot run
     /// some op or weight of it (the model then decodes on the CPU).
     fn decode_plan<'s>(&'s self, _g: &decode::Graph) -> Option<Box<dyn decode::DecodePlan + 's>> {
@@ -799,6 +805,14 @@ static STREAM_PREDICT: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// [`Backend::prefers_plain_decode`]).
 pub fn plain_decode_preferred() -> bool {
     decode_enabled() && active().is_some_and(|b| b.decodes() && b.prefers_plain_decode())
+}
+
+/// Whether MTP drafts run on the device ([`Backend::drafts_mtp_on_device`]; `OXINFER_MTP_GPU=1`
+/// / `0` forces it on / off wherever decode steps run on a device).
+pub fn mtp_on_device() -> bool {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    let env = *ENV.get_or_init(|| std::env::var("OXINFER_MTP_GPU").ok().map(|v| v != "0"));
+    decode_enabled() && active().is_some_and(|b| b.decodes() && env.unwrap_or_else(|| b.drafts_mtp_on_device()))
 }
 
 /// Installs the backend for this process (call once, before loading models).
