@@ -574,6 +574,46 @@ fn sam_attention(qkv: &[f32], gh: usize, gw: usize, rel_h: &[f32], rel_w: &[f32]
     }
 }
 
+/// SAM's attention over `nseq` grids of `gh` x `gw` tokens at once (the windows of a block, or
+/// the one global grid; `qkv` is `[nseq * gh * gw, 3 * 768]`, `out` `[nseq * gh * gw, 768]`) on
+/// the blocked kernel of `crate::vision_attn` where the CPU has AVX-512: no `[n, n]` score
+/// matrix (1 GB per head at 128 x 128) and every core on its own tiles. Elsewhere, or with
+/// `OXINFER_SAM_ATTN_REF` set, one grid and one head at a time through [`sam_attention`].
+fn sam_attention_grids(qkv: &[f32], nseq: usize, gh: usize, gw: usize, rel_h: &[f32], rel_w: &[f32], out: &mut [f32]) {
+    let n = gh * gw;
+    #[cfg(target_arch = "x86_64")]
+    if crate::vision_attn::available() && std::env::var_os("OXINFER_SAM_ATTN_REF").is_none() {
+        let rows = |off| crate::vision_attn::Rows {
+            data: qkv,
+            stride: 3 * SAM_DIM,
+            off,
+        };
+        let rel = crate::vision_attn::RelPos { gh, gw, rel_h, rel_w };
+        crate::vision_attn::attention(
+            rows(0),
+            rows(SAM_DIM),
+            rows(2 * SAM_DIM),
+            nseq,
+            n,
+            SAM_HEADS,
+            SAM_HD,
+            Some(rel),
+            out,
+        );
+        return;
+    }
+    for s in 0..nseq {
+        sam_attention(
+            &qkv[s * n * 3 * SAM_DIM..(s + 1) * n * 3 * SAM_DIM],
+            gh,
+            gw,
+            rel_h,
+            rel_w,
+            &mut out[s * n * SAM_DIM..(s + 1) * n * SAM_DIM],
+        );
+    }
+}
+
 impl<'a> OcrTower<'a> {
     /// `hidden`: the language model's width.
     pub fn load(files: &'a ModelFiles, hidden: usize) -> Result<Self> {
@@ -698,7 +738,7 @@ impl<'a> OcrTower<'a> {
             );
             let mut qkv = vec![0f32; n * 3 * SAM_DIM];
             b.qkv.forward(&hn, n, &mut qkv);
-            sam_attention(&qkv, g, g, &rh, &rw, &mut att);
+            sam_attention_grids(&qkv, 1, g, g, &rh, &rw, &mut att);
         } else {
             // Windows of the grid zero-padded (after the norm) to a multiple of the window.
             let ws = b.window;
@@ -717,23 +757,15 @@ impl<'a> OcrTower<'a> {
             });
             let mut qkv = vec![0f32; nw * nw * wn * 3 * SAM_DIM];
             b.qkv.forward(&wins, nw * nw * wn, &mut qkv);
-            let mut o = vec![0f32; wn * SAM_DIM];
-            for win in 0..nw * nw {
-                sam_attention(
-                    &qkv[win * wn * 3 * SAM_DIM..(win + 1) * wn * 3 * SAM_DIM],
-                    ws,
-                    ws,
-                    &b.rel_h,
-                    &b.rel_w,
-                    &mut o,
-                );
-                for t in 0..wn {
-                    let (y, xx) = cell(win * wn + t);
-                    if y < g && xx < g {
-                        att[(y * g + xx) * SAM_DIM..(y * g + xx + 1) * SAM_DIM].copy_from_slice(&o[t * SAM_DIM..(t + 1) * SAM_DIM]);
-                    }
-                }
-            }
+            let mut o = vec![0f32; nw * nw * wn * SAM_DIM];
+            sam_attention_grids(&qkv, nw * nw, ws, ws, &b.rel_h, &b.rel_w, &mut o);
+            for_chunks(&mut att, SAM_DIM, true, |i, r| {
+                // The token's window and place in it.
+                let (y, xx) = (i / g, i % g);
+                let win = (y / ws) * nw + xx / ws;
+                let t = win * wn + (y % ws) * ws + xx % ws;
+                r.copy_from_slice(&o[t * SAM_DIM..(t + 1) * SAM_DIM]);
+            });
         }
         let mut y = vec![0f32; n * SAM_DIM];
         b.proj.forward(&att, n, &mut y);
@@ -1936,5 +1968,66 @@ mod tests {
         let lin = interp_linear(&rel, 7, 15, 2);
         let d = lin.iter().zip(&LINEAR).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(lin.len() == 30 && d < 2e-5, "linear: {d}");
+    }
+
+    /// Times SAM's attention on the 128 x 128 global grid and on 100 windows (`--ignored`).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn sam_attention_bench() {
+        let (g, n) = (128, 128 * 128);
+        let qkv: Vec<f32> = (0..n * 3 * SAM_DIM).map(|i| (i * 7919 % 1000) as f32 / 500.0 - 1.0).collect();
+        let rel: Vec<f32> = (0..(2 * g - 1) * SAM_HD).map(|i| (i * 31 % 100) as f32 / 200.0 - 0.25).collect();
+        let mut out = vec![0f32; n * SAM_DIM];
+        for _ in 0..4 {
+            let t = std::time::Instant::now();
+            sam_attention_grids(&qkv, 1, g, g, &rel, &rel, &mut out);
+            eprintln!("global 128x128: {:.3} s", t.elapsed().as_secs_f64());
+        }
+        let (nw, ws) = (100, 14);
+        let qkv: Vec<f32> = (0..nw * ws * ws * 3 * SAM_DIM)
+            .map(|i| (i * 7919 % 1000) as f32 / 500.0 - 1.0)
+            .collect();
+        let rel: Vec<f32> = (0..(2 * ws - 1) * SAM_HD).map(|i| (i * 31 % 100) as f32 / 200.0 - 0.25).collect();
+        let mut out = vec![0f32; nw * ws * ws * SAM_DIM];
+        for _ in 0..4 {
+            let t = std::time::Instant::now();
+            sam_attention_grids(&qkv, nw, ws, ws, &rel, &rel, &mut out);
+            eprintln!("100 windows of 14x14: {:.4} s", t.elapsed().as_secs_f64());
+        }
+    }
+
+    /// SAM's attention on the blocked kernel against the one with the whole score matrix, on
+    /// windows (several grids, keys not a multiple of the block) and on one grid of rows wider
+    /// than a key block.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sam_attention_blocked_matches() {
+        let mut s = 5u64;
+        let mut unit = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 40) as u32 as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        for (nseq, gh, gw) in [(3, 14, 14), (1, 9, 70), (1, 3, 5)] {
+            let n = gh * gw;
+            let qkv: Vec<f32> = (0..nseq * n * 3 * SAM_DIM).map(|_| 2.0 * unit()).collect();
+            let rel_h: Vec<f32> = (0..(2 * gh - 1) * SAM_HD).map(|_| 0.5 * unit()).collect();
+            let rel_w: Vec<f32> = (0..(2 * gw - 1) * SAM_HD).map(|_| 0.5 * unit()).collect();
+            let mut want = vec![0f32; nseq * n * SAM_DIM];
+            for q in 0..nseq {
+                sam_attention(
+                    &qkv[q * n * 3 * SAM_DIM..(q + 1) * n * 3 * SAM_DIM],
+                    gh,
+                    gw,
+                    &rel_h,
+                    &rel_w,
+                    &mut want[q * n * SAM_DIM..(q + 1) * n * SAM_DIM],
+                );
+            }
+            let mut got = vec![0f32; nseq * n * SAM_DIM];
+            sam_attention_grids(&qkv, nseq, gh, gw, &rel_h, &rel_w, &mut got);
+            let d = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(d < 1e-5, "{nseq} x {gh} x {gw}: {d}");
+        }
     }
 }

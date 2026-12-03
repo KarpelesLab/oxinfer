@@ -176,6 +176,8 @@ pub mod update;
 pub mod vae_posterior;
 pub mod video;
 pub mod vision;
+#[cfg(target_arch = "x86_64")]
+mod vision_attn;
 pub mod voice_isolator;
 #[cfg(all(feature = "gpu", target_pointer_width = "64", not(target_arch = "wasm32")))]
 pub mod vulkan;
