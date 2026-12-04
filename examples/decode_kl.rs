@@ -5,8 +5,9 @@
 //! the last token of every pass, the KL divergence of each run's next-token distribution from
 //! the reference's (the whole vocabulary) and whether their argmax agrees; also the `fast`
 //! prompt GEMM (int8 activations as llama.cpp rounds them) against the reference, for scale:
-//! `cargo run --release --example decode_kl -- MODEL TEXT_FILE [TOKENS]` (a Qwen-family or
-//! Gemma GGUF / checkpoint; TOKENS default 256).
+//! `cargo run --release --example decode_kl -- MODEL TEXT_FILE [TOKENS] [--gpu]` (a Qwen-family
+//! or Gemma GGUF / checkpoint; TOKENS default 256). With `--gpu` (Qwen family), the same
+//! one-token decoding on the GPU backend (its decode plans) against the same reference.
 
 use oxinfer::kernels::{PrefillGemm, set_prefill_gemm};
 use oxinfer::model::Quant;
@@ -40,7 +41,9 @@ fn main() -> anyhow::Result<()> {
     let usage = "usage: decode_kl MODEL TEXT_FILE [TOKENS]";
     let path = PathBuf::from(args.next().expect(usage));
     let text = std::fs::read_to_string(args.next().expect(usage))?;
-    let n: usize = args.next().map_or(Ok(256), |s| s.parse())?;
+    let rest: Vec<String> = args.collect();
+    let gpu = rest.iter().any(|a| a == "--gpu");
+    let n: usize = rest.iter().find(|a| *a != "--gpu").map_or(Ok(256), |s| s.parse())?;
     oxinfer::pool::init(oxinfer::pool::default_threads());
     let tok = oxinfer::engine::load_tokenizer(&path)?;
     let ids = tok.encode(text.as_str(), true)?.get_ids().to_vec();
@@ -92,5 +95,17 @@ fn main() -> anyhow::Result<()> {
     report("decode per 256 vs f32", &reference, &q8k);
     report("prompt fast vs f32", &reference, &fast);
     report("per 256 vs per 32", &q32, &q8k);
+    if gpu && !gemma {
+        // (A model loaded after the backend, its decode plans built at its first step, from
+        // files of its own: the CPU runs interleaved GGUF weights in place for their kernels.)
+        drop(run);
+        oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto)?;
+        let files = ModelFiles::open(&path, true)?;
+        let m = oxinfer::qwen::QwenModel::load(oxinfer::config::QwenConfig::load(&path)?, &files, Quant::Q8)?;
+        let mut s = m.new_session();
+        let dev: Vec<Vec<f32>> = ids.iter().map(|&t| m.forward(&mut s, &[t])).skip(STEP - 1).step_by(STEP).collect();
+        report("GPU decode vs f32", &reference, &dev);
+        report("GPU vs CPU per 256", &q8k, &dev);
+    }
     Ok(())
 }
