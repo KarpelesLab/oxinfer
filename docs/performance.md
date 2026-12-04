@@ -2364,6 +2364,11 @@ What changed:
   one-token bits (`gpu_chain`, `server` tests). `OXINFER_DEC_ATTV=0` gives the logits of before
   bit for bit; `OXINFER_DEC_ATTV_TGS` / `OXINFER_DEC_ATTV_CMIN` the policy;
   `dec_attv_matches_attn` checks it against `dec_attn_*` (`OXINFER_AB_ATTV=1` times both).
+  The chunks' partials are `coherent(device)` (Metal 3.2) since December 2026: on an M3 Ultra
+  under macOS 27.2.1 the merger read stale ones as soon as a head's keys were split (that test
+  failed, outputs 0.09-0.26 off a CPU reference at 600-3000 keys, and Qwen3-8B's greedy tokens
+  after a 1797-token prompt left the CPU's at the third step); Inkling-2's `ink_attv` merge
+  likewise (`tests/metal_split_attention.rs`).
 
 Where it went (`OXINFER_METAL_TRACE=1`, median us per chained pass of two 128-token runs): Gemma
 4 26B-A4B Q4_0 whole pass 6172 / 6228 -> 6074 / 6092 (two alternations); the attention with
@@ -2548,6 +2553,26 @@ Where oxinfer is still behind on this machine:
   held by other jobs, more threads than free cores lose (Qwen3-8B pp512 108 on 24 threads
   against 155 on 16, tg64 17 against 37; the default is 32, a thread per core, efficiency cores
   included); no fixed count suits every load, so the default was left alone.
+
+#### Qwen4-35B-A3B on the M3 Ultra (December 2026)
+
+The same Mac Studio, now macOS 27.2.1 (no other oxinfer process running), the CLI under
+`caffeinate -d -i -u`, unsloth's UD-Q4_K_M mapped, 128
+greedy tokens, prompt lookup off, two runs where two figures are given ([qwen4.md](qwen4.md)
+has the agreement checks). tok/s:
+
+| | prefill ~95 tok | prefill 4227 | decode after ~95 | after 4227 | after 8989 |
+|---|---:|---:|---:|---:|---:|
+| Metal (default) | 278-301 | 1840-1842 | 87.1-89.4 | 84.6-84.9 | 81.8 |
+| Metal + `--mtp` (cost-aware) | | | 78.0-81.2 | | |
+| CPU (`--device cpu`, 32 threads) | 162-171 | 330 | 39.1-39.2 | 37.3 | 37.0 |
+| CPU + `--mtp` | | | 40.6 (prose) - 46.6 (code) | | |
+
+Decoding runs whole steps on the GPU (the hyper-connections, the n-gram embedding and the QSA
+indexer included); MTP does not pay there: a 4-token verification pass takes about 30 ms
+against 11 ms for a step, the cost-aware policy drafts in a few rounds only (6 of 116 on the
+code prompt) and still loses about 9%, and `--mtp-fixed` gives 71 (code, 2.7 tokens per pass)
+and 49 tok/s (prose).
 
 #### CPU prefill GEMMs (November 2026)
 

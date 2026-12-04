@@ -52,7 +52,7 @@ What is new is outside the network:
 
 | Repository | What it is | Status |
 |---|---|---|
-| unsloth/Qwen4-35B-A3B-GGUF `:UD-Q4_K_M` | GGUF, two files (23.7 + 11.5 GB), `mmproj-BF16.gguf` (0.90 GB), `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GB) | run: text, thinking, tools, images, MTP, server (below) |
+| unsloth/Qwen4-35B-A3B-GGUF `:UD-Q4_K_M` | GGUF, two files (23.7 + 11.5 GB), `mmproj-BF16.gguf` (0.90 GB), `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GB) | run on the CPU (x86-64 and an M3 Ultra) and on Metal: text, thinking, tools, images, MTP, server (below) |
 | the same repository's other quants (`UD-IQ1_S` to `UD-Q8_K_XL`, `Q8_0`) | the same layout, other ggml types (IQ1-IQ4, Q2_K-Q6_K, Q8_0; table IQ4_NL, Q5_1 or Q8_0) | not run; the types are ones the GGUF loader reads |
 | Qwen/Qwen4-35B-A3B (and its copy unsloth/Qwen4-35B-A3B) | bf16 safetensors, 113.7 GB; the table in 128 row shards with int64 hash constants, the vision tower, `mtp.*` | not run with its weights: on files of the real sizes holding the real headers, the small tensors (norms, hash constants) and zeros elsewhere, the model loads, a forward pass runs, `--mtp` loads its MTP layer, `--image` its vision tower (6.60 GB read per token) |
 | Qwen/Qwen4-35B-A3B-FP8 | FP8 E4M3 experts in 128 x 128 blocks (one tensor per expert), the table FP8 with one scale (`ngram_embedding.weight_scale`), the rest bf16, 60.2 GB | not run with its weights, checked as the bf16 release (5.59 GB read per token); the FP8 table loads as an FP8 matrix with one block (a tiny checkpoint's FP8 table gives the logits of the same table in bf16 bit for bit) |
@@ -66,7 +66,7 @@ decoding against plain greedy decoding (the same tokens), the engine's rendering
 
 ## Agreement
 
-No transformers on this machine, so no reference run of the release's Python code. The GGUF was
+No transformers on these machines, so no reference run of the release's Python code. The GGUF was
 compared with llama.cpp master (`59b7165`, 2026-12-03, a CPU build) on the same files:
 `tools/llama_logits_dump.cpp` and `examples/qwen_greedy_dump.rs`, oxinfer on the CPU, each
 greedy, every step until the first different token:
@@ -89,6 +89,36 @@ over the first ten layers on the short prompt. So the differences look like this
 model's sensitivity to rounding (4 residual streams gated by sigmoids, 8 of 256 experts per
 layer), not a misread weight; checked layer by layer only by those sums. llama.cpp's greedy texts
 and oxinfer's are both coherent and differ after the splits.
+
+### Metal
+
+On a Mac Studio (M3 Ultra, macOS 27.2.1), oxinfer on Metal against oxinfer on the same Mac's
+CPU (`qwen_greedy_dump`, Metal then `--cpu`, each greedy; KL and logit differences from
+`qwen4exp_check` on Metal fed the CPU's tokens; the chat prompts without a system prompt, as
+above):
+
+| prompt | tokens | same greedy steps | KL (mean / max) | largest logit difference | same top-1 on the CPU's tokens |
+|---|---|---|---|---|---|
+| chat, thinking ("Why is the sky blue?") | 28 + 48 | 8 of 49 | 8.0e-3 / 0.11 | 3.0 | 48/49 |
+| chat, no thinking (a prime-number function) | 35 + 48 | 1 of 49 (the CPU gives its token 0.42, Metal's 0.26) | 9.4e-3 / 0.26 | 2.8 | 47/49 |
+| raw text ("The history of the Roman Empire") | 6 + 32 | 12 of 33 | 1.4e-2 / 6.2e-2 | 3.4 | 31/33 |
+| chat, two of these docs and a question (QSA sparse) | 8927 + 24 | 25 of 25 | 8.1e-3 / 7.0e-2 | 2.4 | 25/25 |
+
+Of the same size as oxinfer's CPU against llama.cpp, and as the CPU against itself with the
+prompt in passes of 7 (`--cpu --chunk 7`): KL 4.7e-2 mean on the thinking prompt, 9.0e-3 on the
+code one, with the same top-1 at 47/49 steps on each. One GPU step against one CPU step from the
+same state (`OXINFER_GPU_DECODE_CHECK=1`, 128 steps over the three short prompts) differs by KL
+5.7e-3 to 1.2e-2 on average, up to 0.47, the argmax twice. The CPU is the farther of the two
+from exact arithmetic: decoding a 512-token text one token at a time against the same text in
+passes on the exact f32 GEMM (`decode_kl --gpu`, the last token of each 8), Metal is at KL 2.2e-3
+mean, 1.75e-2 at most, the same argmax at 63/64; the CPU's decoding (int8 activations) at 5.5e-2
+mean, 0.60 at most, 59/64. f32 KV caches on the GPU (`OXINFER_GPU_KV=f32`) left the three
+short prompts' teacher-forced figures unchanged. On the long prompt `OXINFER_QSA_CHECK=1` found the device's selections equal to the
+CPU path's at every sparse step checked (64 decoding steps past 8989 tokens); the pooled keys it
+compares differed by up to 256 ulp at some layers.
+
+llama.cpp was not compared on the Mac: there is no CMake there to build a current llama.cpp, and
+the Homebrew build it has (5780) rejects the file (`unknown model architecture: 'qwen4exp'`).
 
 ## Speed and memory
 
@@ -119,6 +149,30 @@ Memory (peak resident set, which counts the mapped weight pages touched): 13.3-1
 after a short prompt, 16.4-16.9 GB with MTP, 17.8 GB with an image, 24.3-24.6 GB after the
 4269-token prompt.
 
+The M3 Ultra (macOS 27.2.1, the CLI under `caffeinate -d -i -u`, 128 greedy tokens, prompt
+lookup off, two runs where two figures are given; also in
+[performance.md](performance.md#qwen4-35b-a3b-on-the-m3-ultra-december-2026)). Metal runs
+whole decoding steps on the GPU (hyper-connections, n-gram embedding and QSA indexer included):
+
+| | Metal | CPU (`--device cpu`, 32 threads) |
+|---|---|---|
+| decoding, code / prose | 88.6-89.4 / 87.1-87.5 tok/s | 39.2 / 39.1 |
+| with `--mtp` (cost-aware) | 80.6-81.2 / 78.0-79.7 | 46.6 (2.23 tokens per pass, 75% accepted) / 40.6 (1.61) |
+| with unsloth's MTP file (`--mtp-from`), code | 79.3 | 50.7 (2.54 tokens per pass) |
+| with `--mtp --mtp-fixed` (3 drafts) | 71.3 (2.70 tokens per pass) / 48.6 (1.84) | |
+| prefill, ~95 tokens | 278-301 tok/s | 162-171 |
+| prefill, 4227 / 8989 tokens | 1840-1842 / 1935-1941 | 330 / 307 |
+| decoding after 4227 / 8989 tokens | 84.6-84.9 / 81.8 | 37.3 / 37.0 |
+| an image prompt (354 tokens: prefill / decoding) | 697 / 86.6 | 286 / 38.7 |
+
+MTP does not pay on Metal: a 4-token verification pass takes about 30 ms against 11 ms for a
+step, so the cost-aware policy drafts in few rounds (6 of 116 on the code prompt) and still
+loses about 9% to plain decoding. Memory (macOS's peak resident set, which does not count the
+mapped weights the GPU reads): 1.6-2.0 GB on Metal after a short prompt, 2.3 GB with an image,
+2.4-3.0 GB with MTP, 3.0 / 3.9 GB after 4227 / 8989 tokens; on the CPU (which counts the mapped
+pages touched) 15.5-17.2 GB after a short prompt, 16.3-18.4 GB with MTP, 19.2 GB with an image,
+23.3 / 24.4 GB after the long prompts.
+
 ## Images, server
 
 The vision tower is Qwen3.5's, as in [Qwen3.8-Flash-Next](qwen-flash-next.md) (`mmproj-BF16.gguf`
@@ -126,9 +180,16 @@ from the repository's top, `clip.projector_type` `qwen3vl_merger`, fetched with 
 Vermeer's "Girl with a Pearl Earring" (500 x 592 JPEG, 328 prompt tokens), the model names the
 painting and the painter, from the CLI and from the server (`image_url` content part); the server
 also answered a tool request with a `get_weather` call (`{"city":"Paris"}`, `finish_reason`
-`tool_calls`). Not compared with a reference tower (no transformers here).
+`tool_calls`). On the M3 Ultra, with macOS's parrot picture (512 x 512, 354 prompt tokens with
+the default system prompt), Metal and the CPU both name a scarlet macaw from the CLI; `oxinfer
+serve` (Metal) answered `/v1/chat/completions` with the image as an `image_url` data URL, not
+streamed (289 prompt tokens, a macaw, 3.2 s) and streamed (31 chunks and `[DONE]`), a streamed
+text reply, and the `get_weather` call above. From the CLI on Metal, `--think` reasoned and
+then answered 25 primes below 100, and `--tools` ran its calculator (48271 x 9133, the right
+product). Not compared with a reference tower (no
+transformers here).
 
 Not done: CUDA decoding (the hyper-connection, n-gram and QSA ops have no CUDA kernels), the MLX
 layout, the release's token-level anti-injection (message text tokenized with special tokens off),
-reasoning efforts other than `high` / `off`, video input. Metal was not run with Qwen4 (no Mac
-here); it runs Qwen3.8-Flash-Next's graph, which is the same.
+reasoning efforts other than `high` / `off`, video input; on Metal, a comparison with llama.cpp
+(above) and the other quants and packagings.
