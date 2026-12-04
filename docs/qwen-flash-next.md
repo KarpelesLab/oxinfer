@@ -27,8 +27,9 @@ llama.cpp's `qwen4exp`):
 
 Checkpoints: llama.cpp GGUF (unsloth's quants, split; the n-gram table is the last part) and the
 safetensors layout (tested on tiny random checkpoints: the real bf16 release is 360 GB). The
-merged weights llama.cpp's converter can write (`attn_qkv_gate`, `hc_*_down_inject`) are refused
-with a clear error; unsloth's files have none. The chat format is Qwen3.8's (`--think` or the server's `enable_thinking` /
+merged weights llama.cpp's converter can write (`attn_qkv_gate`, `ssm_beta_alpha`,
+`hc_*_down_inject`; unsloth's Flash-Next files have none, its [Qwen4](qwen4.md) files do) are
+split again when the file is read. The chat format is Qwen3.8's (`--think` or the server's `enable_thinking` /
 `reasoning_effort` turn thinking on, with the template's reasoning-effort system line), tools as
 for Qwen3.5.
 
@@ -156,8 +157,7 @@ runs each op of the plan in a command buffer of its own and prints the GPU time 
 32-row tiles, much of them padding at ~40 tokens per expert, and the dequantization not overlapped
 with the matrix units), the attention ~11%, the GEMMs ~25%.
 
-Not done: video input from GGUF is wired the same way but untested, the merged-weight GGUF layout,
-and faster routed experts in prefill (less tile padding, or larger chunks).
+Not done: video input from GGUF is wired the same way but untested, and faster routed experts in prefill (less tile padding, or larger chunks).
 
 ## Derivatives
 
