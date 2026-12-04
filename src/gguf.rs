@@ -841,8 +841,13 @@ impl Header {
         }
         // Llama 3 and Mistral's tekken (as their tokenizer.json): no normalizer, and a word found
         // whole in the vocabulary is one token whatever the merges say (`ignore_merges`).
-        // (Inkling-2: the GPT-4o split of MiniMax's, `ignore_merges`, no normalizer.)
-        let whole_words = matches!(pre, "llama-bpe" | "glm4" | "tekken" | "tekken-num3" | "pixtral" | "inkling2");
+        // (Inkling-2: the GPT-4o split of MiniMax's, `ignore_merges`, no normalizer. Qwen4: Qwen3.5's
+        // split and vocabulary, tiktoken-encoded: `ignore_merges`, no normalizer, as its
+        // `tokenizer-compat/tokenizer.json` and llama.cpp's `qwen4`.)
+        let whole_words = matches!(
+            pre,
+            "llama-bpe" | "glm4" | "tekken" | "tekken-num3" | "pixtral" | "inkling2" | "qwen4"
+        );
         let tekken = matches!(pre, "tekken" | "tekken-num3" | "pixtral");
         // DeepSeek V3 / V4: digits in groups of up to three and CJK runs split off first, no
         // normalizer.
@@ -860,7 +865,7 @@ impl Header {
             "tekken-num3" => {
                 r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             }
-            "qwen35" => {
+            "qwen35" | "qwen4" => {
                 r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             }
             // MiniMax M2 / M3 (as its tokenizer.json): the GPT-4o split with digits in threes.
@@ -874,7 +879,7 @@ impl Header {
             }
             "granite-docling" => r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+",
             p => bail!(
-                "GGUF pre-tokenizer {p:?} is not supported (qwen35, qwen2, llama-bpe, granite-docling, tekken, tekken-num3, deepseek-v3, joyai-llm, minimax-m2 and inkling2 are)"
+                "GGUF pre-tokenizer {p:?} is not supported (qwen35, qwen4, qwen2, llama-bpe, granite-docling, tekken, tekken-num3, deepseek-v3, joyai-llm, minimax-m2 and inkling2 are)"
             ),
         };
         let tokens = self
@@ -1318,8 +1323,6 @@ pub fn hf_tensors(h: &Header) -> Result<Vec<HfTensor>> {
     Ok(hf_tensors_as(h, h.arch(), h.n_layers()))
 }
 
-/// [`hf_tensors`] for one file of a split model, named with the first file's architecture and
-/// layer count (the other files carry only the `split.*` metadata).
 /// The Qwen4-Exp name (relative to the layer, or absolute after a `/`) of a block tensor that is
 /// not in the generic Qwen mapping; adjusts `shape` where the layouts differ.
 fn qwen4exp_name(base: &str, suffix: &str, shape: &mut Vec<usize>, ne: &[usize]) -> Option<&'static str> {
@@ -1335,7 +1338,8 @@ fn qwen4exp_name(base: &str, suffix: &str, shape: &mut Vec<usize>, ne: &[usize])
         "hc_ffn_down" => "mlp_hyper_connection.input_mix_weight_down.weight",
         "hc_ffn_up" => "mlp_hyper_connection.input_mix_weight_up.weight",
         "hc_ffn_inject" => "mlp_hyper_connection.block_inject_weight.weight",
-        // Merged weights of llama.cpp's converter: `[a | b]` rows (not supported by the loader).
+        // Merged weights of llama.cpp's converter (unsloth's Qwen4 files): `[a | b]` rows of two
+        // matrices that read the same input, split again by `hf_tensors_as` (`QWEN4EXP_MERGED`).
         "hc_attn_down_inject" => "attn_hyper_connection.down_inject.weight",
         "hc_ffn_down_inject" => "mlp_hyper_connection.down_inject.weight",
         "attn_qkv_gate" => "linear_attn.in_proj_qkvz.weight",
@@ -1361,19 +1365,84 @@ fn qwen4exp_name(base: &str, suffix: &str, shape: &mut Vec<usize>, ne: &[usize])
     })
 }
 
+/// The merged Qwen4-Exp weights llama.cpp's converter writes (`conversion/qwen4exp.py`,
+/// `_SHARED_INPUT_MERGES`: `torch.cat([a, b], dim=0)`, so whole rows of `a` then of `b`): the
+/// merged name's suffix, the names of its two halves.
+const QWEN4EXP_MERGED: [(&str, &str, &str); 3] = [
+    (
+        "_hyper_connection.down_inject.weight",
+        "_hyper_connection.input_mix_weight_down.weight",
+        "_hyper_connection.block_inject_weight.weight",
+    ),
+    (
+        "linear_attn.in_proj_qkvz.weight",
+        "linear_attn.in_proj_qkv.weight",
+        "linear_attn.in_proj_z.weight",
+    ),
+    (
+        "linear_attn.in_proj_ba.weight",
+        "linear_attn.in_proj_b.weight",
+        "linear_attn.in_proj_a.weight",
+    ),
+];
+
+/// Rows of the first half of each of [`QWEN4EXP_MERGED`]: the hyper-connections' low rank, the
+/// Gated DeltaNet's conv channels (`2 k_heads k_dim + v_heads v_dim`) and its value heads. None
+/// for a file without the metadata (a later part of a split model).
+fn qwen4exp_merge_rows(h: &Header) -> Option<[usize; 3]> {
+    let get = |k: &str| h.get(&format!("qwen4exp.{k}")).and_then(Value::as_u64).map(|v| v as usize);
+    let (nk, dk, inner, nv) = (
+        get("ssm.group_count")?,
+        get("ssm.state_size")?,
+        get("ssm.inner_size")?,
+        get("ssm.time_step_rank")?,
+    );
+    Some([get("hyper_connection.low_rank")?, 2 * nk * dk + inner, nv])
+}
+
+/// [`hf_tensors`] for one file of a split model, named with the first file's architecture and
+/// layer count (the other files carry only the `split.*` metadata).
 pub fn hf_tensors_as(h: &Header, arch: &str, n_layers: usize) -> Vec<HfTensor> {
-    h.tensors
-        .iter()
-        .filter_map(|t| {
-            hf_tensor(arch, t, n_layers).map(|(name, shape)| HfTensor {
+    let merge_rows = if arch == "qwen4exp" { qwen4exp_merge_rows(h) } else { None };
+    let mut out = Vec::with_capacity(h.tensors.len());
+    for t in &h.tensors {
+        let Some((name, shape)) = hf_tensor(arch, t, n_layers) else {
+            continue;
+        };
+        // A merged weight becomes its two halves: byte ranges of whole rows.
+        let merged = merge_rows.and_then(|rows| {
+            let i = QWEN4EXP_MERGED.iter().position(|m| name.ends_with(m.0))?;
+            let (blk, bytes) = type_size(t.ggml_type)?;
+            let (cols, n) = (*t.ne.first()?, *t.ne.get(1)?);
+            let a = rows[i];
+            if t.ne.len() != 2 || cols % blk != 0 || a >= n || (t.end - t.start) != n * (cols / blk) * bytes {
+                return None;
+            }
+            let split = t.start + a * (cols / blk) * bytes;
+            let stem = &name[..name.len() - QWEN4EXP_MERGED[i].0.len()];
+            Some([
+                (format!("{stem}{}", QWEN4EXP_MERGED[i].1), a, t.start, split),
+                (format!("{stem}{}", QWEN4EXP_MERGED[i].2), n - a, split, t.end),
+            ])
+        });
+        match merged {
+            Some(halves) => out.extend(halves.into_iter().map(|(name, rows, start, end)| HfTensor {
+                name,
+                shape: vec![rows, t.ne[0]],
+                ggml_type: t.ggml_type,
+                start,
+                end,
+            })),
+            None => out.push(HfTensor {
                 name,
                 shape,
                 ggml_type: t.ggml_type,
                 start: t.start,
                 end: t.end,
-            })
-        })
-        .collect()
+            }),
+        }
+    }
+    out
 }
 
 /// The `-NNNNN-of-MMMMM.gguf` part of a split GGUF file name: (prefix, index, count, digits).
@@ -1660,5 +1729,143 @@ mod tests {
         assert_eq!(ts[1].name, "mtp.fc.weight");
         assert_eq!(ts[1].shape, vec![32, 64]);
         assert_eq!(ts[1].end - ts[1].start, 32 * 2 * 34);
+    }
+
+    /// llama.cpp's merged Qwen4-Exp weights (unsloth's Qwen4 files: `attn_qkv_gate`,
+    /// `ssm_beta_alpha`, `hc_*_down_inject`, here as Q8_0 rows of 64) come back as their two
+    /// halves: the first half's rows, then the rest, as byte ranges of the merged tensor; the MTP
+    /// layer's too. The `qwen4` pre-tokenizer is Qwen3.5's split with `ignore_merges` and no
+    /// normalizer.
+    #[test]
+    fn qwen4exp_merged_weights_split() {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(4u64.to_le_bytes()); // tensors
+        b.extend(9u64.to_le_bytes()); // kv
+        put_str(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        put_str(&mut b, "qwen4exp");
+        // 2 key heads of 8, 4 value heads (inner 16): conv channels 2 * 2 * 8 + 16 = 48.
+        for (k, v) in [
+            ("block_count", 2u32),
+            ("nextn_predict_layers", 1),
+            ("hyper_connection.low_rank", 6),
+            ("ssm.group_count", 2),
+            ("ssm.state_size", 8),
+            ("ssm.inner_size", 16),
+            ("ssm.time_step_rank", 4),
+        ] {
+            put_str(&mut b, &format!("qwen4exp.{k}"));
+            b.extend(4u32.to_le_bytes());
+            b.extend(v.to_le_bytes());
+        }
+        put_str(&mut b, "tokenizer.ggml.pre");
+        b.extend(8u32.to_le_bytes());
+        put_str(&mut b, "qwen4");
+        let row = 2 * 34; // 64 values of Q8_0
+        let mut off = 0u64;
+        let mut layout = Vec::new();
+        for (name, rows) in [
+            ("blk.0.attn_qkv_gate.weight", 48 + 16),
+            ("blk.0.ssm_beta_alpha.weight", 8),
+            ("blk.0.hc_attn_down_inject.weight", 6 + 4),
+            ("blk.1.hc_ffn_down_inject.weight", 6 + 4),
+        ] {
+            put_str(&mut b, name);
+            b.extend(2u32.to_le_bytes());
+            b.extend(64u64.to_le_bytes());
+            b.extend((rows as u64).to_le_bytes());
+            b.extend(8u32.to_le_bytes());
+            b.extend(off.to_le_bytes());
+            layout.push(off as usize);
+            off += (rows * row) as u64;
+        }
+        let data = b.len().next_multiple_of(32);
+        let len = data + off as usize;
+        b.resize(len, 0);
+        let h = parse_header(&b[..], len).unwrap();
+        assert_eq!(h.n_layers(), 1);
+        let got: Vec<(String, Vec<usize>, usize, usize)> = hf_tensors(&h)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.name, t.shape, t.start - data, t.end - data))
+            .collect();
+        let at = |i: usize, rows: usize| layout[i] + rows * row;
+        let want = [
+            ("model.layers.0.linear_attn.in_proj_qkv.weight", 48, at(0, 0), at(0, 48)),
+            ("model.layers.0.linear_attn.in_proj_z.weight", 16, at(0, 48), at(0, 64)),
+            ("model.layers.0.linear_attn.in_proj_b.weight", 4, at(1, 0), at(1, 4)),
+            ("model.layers.0.linear_attn.in_proj_a.weight", 4, at(1, 4), at(1, 8)),
+            (
+                "model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+                6,
+                at(2, 0),
+                at(2, 6),
+            ),
+            (
+                "model.layers.0.attn_hyper_connection.block_inject_weight.weight",
+                4,
+                at(2, 6),
+                at(2, 10),
+            ),
+            (
+                "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+                6,
+                at(3, 0),
+                at(3, 6),
+            ),
+            (
+                "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight",
+                4,
+                at(3, 6),
+                at(3, 10),
+            ),
+        ];
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!((g.0.as_str(), g.1.as_slice(), g.2, g.3), (w.0, &[w.1, 64][..], w.2, w.3));
+        }
+        // A later part of a split model (no metadata) keeps the merged tensor whole.
+        let part = hf_tensors_as(
+            &Header {
+                meta: BTreeMap::new(),
+                tensors: h.tensors.clone(),
+            },
+            "qwen4exp",
+            1,
+        );
+        assert_eq!(part[0].name, "model.layers.0.linear_attn.in_proj_qkvz.weight");
+        assert_eq!(part[0].shape, vec![64, 64]);
+    }
+
+    /// The `qwen4` pre-tokenizer (unsloth's Qwen4 files) is Qwen3.5's split with whole words kept
+    /// (`ignore_merges`, as the release's `tokenizer-compat/tokenizer.json`) and no normalizer.
+    #[test]
+    fn qwen4_pre_tokenizer() {
+        let mut meta = BTreeMap::new();
+        meta.insert("tokenizer.ggml.model".to_string(), Value::Str("gpt2".into()));
+        let tokens = ["a", "b", "ab", "abb", "<|im_end|>"];
+        meta.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            Value::Array(tokens.iter().map(|t| Value::Str(t.to_string())).collect()),
+        );
+        meta.insert(
+            "tokenizer.ggml.token_type".to_string(),
+            Value::Array([1u64, 1, 1, 1, 3].iter().map(|&t| Value::U(t)).collect()),
+        );
+        // The merges never build "abb" from "ab" + "b": only a whole-word lookup finds it.
+        meta.insert("tokenizer.ggml.merges".to_string(), Value::Array(vec![Value::Str("a b".into())]));
+        for (pre, ignore) in [("qwen35", false), ("qwen4", true)] {
+            meta.insert("tokenizer.ggml.pre".to_string(), Value::Str(pre.into()));
+            let h = Header {
+                meta: meta.clone(),
+                tensors: Vec::new(),
+            };
+            let j = h.tokenizer_json().unwrap();
+            assert_eq!(j["model"]["ignore_merges"], ignore, "{pre}");
+            assert_eq!(j["normalizer"].is_null(), ignore, "{pre}");
+            let ids = h.tokenizer().unwrap().encode("abb", false).unwrap().get_ids().to_vec();
+            assert_eq!(ids, if ignore { vec![3] } else { vec![2, 1] }, "{pre}");
+        }
     }
 }
