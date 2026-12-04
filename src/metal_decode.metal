@@ -1874,6 +1874,14 @@ kernel void dec_attn_combine(device const float* part [[buffer(0)]], device floa
 // short ranges, and the last of a head's threadgroups to finish merges the chunks (in their
 // order), no combine stage after it. `cnt`: a counter per head group (zero between dispatches:
 // the merging threadgroup resets it).
+// The chunks' partials are read by another threadgroup of the same dispatch, so they are
+// device-coherent (Metal 3.2): without it the merging threadgroup can read stale partials (it
+// did on macOS 27 on an M3 Ultra, as soon as a head's keys were split).
+#if __METAL_VERSION__ >= 320
+#define AV_COH coherent(device)
+#else
+#define AV_COH
+#endif
 template <int D> struct AvRows {
     static constexpr constant int KB = D <= 4 ? 4 : D == 8 ? 2 : 1;
     float4 k[KB][D / 4], v[KB][D / 4];
@@ -1903,7 +1911,7 @@ inline void attv_first(thread AvRows<D>& r, device const KT* kc, device const KT
 }
 template <int D, int G, typename KT, bool R>
 inline void attv_body(thread AvRows<D>& rw, device const float* q, device const KT* kc, device const KT* vc, device float* out,
-                      device const float* gate, device float* part, device atomic_uint* cnt, constant AP& p, uint hg, uint split,
+                      device const float* gate, AV_COH device float* part, device atomic_uint* cnt, constant AP& p, uint hg, uint split,
                       uint tid, uint sg, uint lane, threadgroup float* sm, threadgroup float* so, threadgroup float* qs,
                       threadgroup const float* kn, threadgroup const float* vn, uint jn) {
     constexpr uint HD = D * 32;
@@ -1974,7 +1982,7 @@ inline void attv_body(thread AvRows<D>& rw, device const float* q, device const 
             float acc = 0.f;
             for (uint s = 0; s < 8; s++) if (sm[s] != -INFINITY) acc += so[s * HD + i] * exp(sm[s] - M);
             if (p.nsplit > 1) {
-                device float* pp = part + ((ulong)h * p.nsplit + split) * (HD + 2);
+                AV_COH device float* pp = part + ((ulong)h * p.nsplit + split) * (HD + 2);
                 pp[i] = acc;
                 if (i == 0) { pp[HD] = M; pp[HD + 1] = L; }
                 continue;
@@ -1997,7 +2005,7 @@ inline void attv_body(thread AvRows<D>& rw, device const float* q, device const 
     uint ns = p.nsplit;
     for (uint i = tid; i < G * HD; i += 256) {
         uint h = h0 + i / HD, d = i % HD;
-        device const float* ph = part + (ulong)h * ns * (HD + 2);
+        AV_COH device const float* ph = part + (ulong)h * ns * (HD + 2);
         float M = -INFINITY;
         for (uint s = 0; s < ns; s++) M = max(M, ph[s * (HD + 2) + HD]);
         float L = 0.f, acc = 0.f;
@@ -2017,7 +2025,7 @@ inline void attv_body(thread AvRows<D>& rw, device const float* q, device const 
 #define ATTV(NAME, D, G, KT) \
 kernel void NAME(device const float* q [[buffer(0)]], device const KT* kc [[buffer(1)]], device const KT* vc [[buffer(2)]], \
                  device float* out [[buffer(3)]], device const float* gate [[buffer(4)]], constant AP& p [[buffer(5)]], \
-                 device float* part [[buffer(6)]], device atomic_uint* cnt [[buffer(7)]], \
+                 AV_COH device float* part [[buffer(6)]], device atomic_uint* cnt [[buffer(7)]], \
                  uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float sm[16]; threadgroup float so[8 * D * 32]; threadgroup float qs[G * D * 32]; \
@@ -2026,7 +2034,7 @@ kernel void NAME(device const float* q [[buffer(0)]], device const KT* kc [[buff
 #define ATTVR(NAME, D, G, KT) \
 kernel void NAME(device const float* qkv [[buffer(0)]], device KT* kc [[buffer(1)]], device KT* vc [[buffer(2)]], \
                  device float* out [[buffer(3)]], device const float* gate [[buffer(4)]], constant AP& p [[buffer(5)]], \
-                 device float* part [[buffer(6)]], constant float* cs [[buffer(7)]], constant QP& rp [[buffer(8)]], \
+                 AV_COH device float* part [[buffer(6)]], constant float* cs [[buffer(7)]], constant QP& rp [[buffer(8)]], \
                  device const float* qn [[buffer(9)]], device const float* kn [[buffer(10)]], device float* qo [[buffer(11)]], \
                  device atomic_uint* cnt [[buffer(12)]], \
                  uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \

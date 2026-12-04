@@ -551,6 +551,13 @@ INK_ATTN(4, 4, 0) INK_ATTN(4, 4, 1) INK_ATTN(4, 4, 2)
 // together, each dot product a SIMD-group sum; at the short ranges of decoding each key is one
 // load per lane rather than a lane's walk over its row.
 #define INK_AKB 2
+// The splits' partials are read by the last split's threadgroup of the same dispatch, so they
+// are device-coherent (Metal 3.2; as `dec_attv_*`'s in metal_decode.metal).
+#if __METAL_VERSION__ >= 320
+#define INK_COH coherent(device)
+#else
+#define INK_COH
+#endif
 // The SIMD-groups' partial results (maxima and sums in `sm`, accumulators in `so`) combined:
 // the merge's work for a token of one split, else the split's partial result.
 template <int D, int G>
@@ -586,7 +593,7 @@ inline void ink_attv_fin(device float* a, constant IAP& p, uint ns, uint split, 
             a[p.out + o] = acc2 / L2 * (1.0f / (1.0f + exp(-gt)));
             continue;
         }
-        device float* pr = a + p.part + (((ulong)ti * p.nh + h0 + gg) * p.maxsplit + split) * (HD + 2);
+        INK_COH device float* pr = (INK_COH device float*)(a + p.part + (((ulong)ti * p.nh + h0 + gg) * p.maxsplit + split) * (HD + 2));
         pr[d] = acc;
         if (d == 0) { pr[HD] = M; pr[HD + 1] = L; }
     }
@@ -606,10 +613,10 @@ inline void ink_attv_fin(device float* a, constant IAP& p, uint ns, uint split, 
     threadgroup float* wm = so;                 // [G][64] maxima, then the weights
     threadgroup float* wl = so + G * 64;        // [G][64] sums
     threadgroup float* wh = so + 2 * G * 64;    // [G] the sums L
-    device const float* ph0 = a + p.part + ((ulong)ti * p.nh + h0) * p.maxsplit * (HD + 2);
+    INK_COH device const float* ph0 = (INK_COH device const float*)(a + p.part + ((ulong)ti * p.nh + h0) * p.maxsplit * (HD + 2));
     for (uint i = tid; i < G * ns; i += 256) {
         uint gg = i / ns, s2 = i % ns;
-        device const float* q = ph0 + ((ulong)gg * p.maxsplit + s2) * (HD + 2);
+        INK_COH device const float* q = ph0 + ((ulong)gg * p.maxsplit + s2) * (HD + 2);
         wm[gg * 64 + s2] = q[HD];
         wl[gg * 64 + s2] = q[HD + 1];
     }
@@ -630,7 +637,7 @@ inline void ink_attv_fin(device float* a, constant IAP& p, uint ns, uint split, 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < G * HD; i += 256) {
         uint gg = i / HD, d = i % HD;
-        device const float* q = ph0 + (ulong)gg * p.maxsplit * (HD + 2) + d;
+        INK_COH device const float* q = ph0 + (ulong)gg * p.maxsplit * (HD + 2) + d;
         ulong o = (ulong)ti * p.nh * HD + (h0 + gg) * HD + d;
         float gt = a[p.gate + o];
         float acc = 0.f;
