@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.32](https://github.com/KarpelesLab/oxinfer/compare/v0.0.31...v0.0.32) - 2026-12-04
+
+### Added
+
+- *(qwen4)* Qwen4 checkpoints, chat format and catalog entries
+- *(qwen4)* read unsloth's merged qwen4exp GGUF weights
+
+### Other
+
+- *(qwen4)* Qwen4-35B-A3B packagings, agreement, speed
+- *(qwen4)* tiny checkpoint in the release's layout
+- *(performance)* DGX Spark decode kernels and states in place
+- *(cuda)* MTP drafts on the device on unified memory too
+- *(cuda)* verification steps and rewinds on the host's states in place
+- *(cuda)* recurrent states in place on a device that walks host pages
+- *(cuda)* int8 matvecs for Q5_K and IQ4_XS on unified memory
+- *(cuda)* matvec rows through shared memory on unified memory
+- vision encoder speed, before and after
+- *(qwen-vision)* the tower's attention on the blocked CPU kernel
+- *(unlimited-ocr)* SAM attention without a score matrix
+- CUDA image generation round 2 (UNet plan, FLUX.2 passes, loading)
+- *(sd)* convert checkpoint tensors on the thread pool while loading
+- *(sd)* whole UNet passes on CUDA
+- *(flux2)* whole transformer passes on CUDA
+- *(performance)* x86-64 CPU decoding, K-quants per 256 and half KV caches
+- *(attn)* half KV caches on the CPU (kv_cache=f16) for Qwen and Llama
+- *(ggml)* Q4_K and Q5_K decode on per-256 activations on x86-64
+- *(performance)* Qwen3.5 decoding and MTP on an RTX 5080
+- *(qwen)* MTP drafts on the CUDA card, MTP default again
+- *(cuda)* recurrent states page-locked and kept on the device
+
 ## [0.0.31](https://github.com/KarpelesLab/oxinfer/compare/v0.0.30...v0.0.31) - 2026-12-02
 
 ### Added
