@@ -3984,6 +3984,8 @@ impl CudaPlan<'_> {
         }
         let want_logits = s.logits.is_some() && self.logits.is_some();
         let end = if want_logits { self.ops.len() } else { self.head_from };
+        // (Measured on Qwen4-35B-A3B, RTX PRO 6000: one-token steps as a CUDA graph with the
+        // states down after it decoded at 109 tok/s, against 121 with the states going down here.)
         let queue = !in_place && self.async_states();
         // Straight into page-locked host states only where a failed step cannot leave them
         // half written: not on prefill plans (which may decline a step after its kernels), and

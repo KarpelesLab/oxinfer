@@ -1520,6 +1520,7 @@ impl<'a> QwenModel<'a> {
         let mut cap = vec![0f32; w + if qsa_check() { self.exp_check_floats() } else { 0 }];
         let mut hidden = vec![0f32; h];
         let mut logits = want_logits.then(|| vec![0f32; cfg.vocab_size]);
+        let kept = sess.gpu_states_kept;
         let ok = {
             let _timer = crate::prof::start(crate::prof::Cat::Matmul);
             let QwenSession { kv, gpu, gdn, exp, .. } = sess;
@@ -1539,10 +1540,12 @@ impl<'a> QwenModel<'a> {
                     params: None,
                     capture: Some(&mut cap),
                     scratch: false,
-                    states_kept: false,
+                    // (Nothing on the host wrote them since the last step on the device.)
+                    states_kept: kept,
                 },
             )
         };
+        sess.gpu_states_kept = ok;
         let es = sess.exp.as_mut().unwrap();
         if !ok {
             if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
@@ -1990,7 +1993,10 @@ impl<'a> QwenModel<'a> {
         let mut hidden = vec![0f32; t * h];
         let mut logits = vec![0f32; t * cfg.vocab_size];
         let mut snap = sess.gpu_rec.take().map(|r| r.states).unwrap_or_default();
-        if t > 1 {
+        // (A plan that keeps them on the device needs no host copy: an empty snapshot.)
+        if plan.snapshots_states() {
+            snap.clear();
+        } else if t > 1 {
             let src = sess.recurrent_states();
             snap.resize_with(src.len(), Vec::new);
             for (dst, s) in snap.iter_mut().zip(&src) {
@@ -1998,6 +2004,7 @@ impl<'a> QwenModel<'a> {
                 dst.extend_from_slice(s);
             }
         }
+        let kept = sess.gpu_states_kept;
         let ok = {
             let _timer = crate::prof::start(crate::prof::Cat::Matmul);
             let QwenSession { kv, gpu, gdn, exp, .. } = sess;
@@ -2017,10 +2024,11 @@ impl<'a> QwenModel<'a> {
                     params: None,
                     capture: Some(&mut captured),
                     scratch: false,
-                    states_kept: false,
+                    states_kept: kept,
                 },
             )
         };
+        sess.gpu_states_kept = ok;
         let es = sess.exp.as_mut()?;
         if !ok {
             es.toks.truncate(pos);
