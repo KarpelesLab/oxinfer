@@ -232,8 +232,13 @@ unified-memory device (a DGX Spark) they stay the default, and multi-token steps
 formats without a multi-token matvec take the prompt GEMMs:
 [performance](performance.md#dgx-spark-cuda-multi-token-steps-december-2026).
 
-Declined (decoding stays on the CPU): interventions, Qwen4-Exp, GGUF weights in the ternary /
-1-bit formats or in MoE experts (below), and models whose
+GGUF routed experts are read as stored (tables of the experts' matrices, the router's top k on
+the device), and Qwen4-Exp's ops (hyper-connections, n-gram gate, QSA indexer and its sparse
+attention) have kernels: Qwen4-35B-A3B UD-Q4_K_M decodes at 88-132 tok/s on an RTX PRO 6000
+against 13-17 on that machine's CPU ([Qwen4](qwen4.md#cuda-decoding)).
+
+Declined (decoding stays on the CPU): interventions, GGUF weights in the ternary / 1-bit formats,
+GGUF experts whose gate and up matrices differ in format, and models whose
 weights do not all fit in VRAM: Gemma 4 26B-A4B's experts do not on 16 GB
 (`OXINFER_GPU_PLAN_DEBUG=1` names the op). Recurrent states go up and down every step (copied back
 on a second stream under the remaining layers, on a discrete card straight into the session's
@@ -416,8 +421,11 @@ IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS and MXFP4. Three things run on the
 
 Still on the CPU, automatically: the ternary and 1-bit formats (TQ1_0, TQ2_0, Q1_0, Q2_0, PQ2_0,
 PTQ1_0) and FP8 matrices with block scales (no kernels; a model with one such matrix decodes on
-the CPU), models with GGUF MoE experts (`qwen35moe`, Gemma 4 26B-A4B: the expert kernels read
-bf16 / Q8 / Q4 only; their dense matmuls take the GEMM in prompts), Hadamard-folded matrices,
+the CPU), Hadamard-folded matrices,
+GGUF experts whose gate and up matrices differ in format (GGUF MoE experts otherwise take the
+plans since December 2026, checked on Qwen4-35B-A3B and against the definition in
+`cuda::tests::ggml_experts_match_definition`; `qwen35moe` and Gemma 4 26B-A4B GGUF files not run
+since),
 and models whose weights do not all fit in VRAM. Gemma GGUF files go through the same kernels
 (their sandwich norm one token at a time in a prefill plan) and were not run: none is on this
 machine. Prefill plans exist for GGUF weights and for bf16 matrices (a safetensors checkpoint

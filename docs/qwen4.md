@@ -133,11 +133,13 @@ model touches stay in the page cache). Decoding, 128 tokens, prompt lookup off, 
 | `--device cuda` | 12.9, 14.6 | 13.0, 13.9 |
 | `--device cuda` + MTP | 19.1, 21.2 (76-78%, 2.49 tokens per forward) | 15.4, 16.0 (1.67-1.79) |
 
-The CUDA decode plan declines this model at its first hyper-connection op (`hc-pre`: the CUDA
-kernels have none of Qwen4-Exp's ops, as for Qwen3.8-Flash-Next), so decoding and speculative
-verification run on the CPU there too, and 35 GB of weights would not fit the card anyway; the
-CUDA backend takes the prompt's matmuls. MTP with unsloth's `MTP/` file accepted 80% of the drafts
-on the code prompt (2.54 tokens per forward), the main file's own layer 77%.
+At the time of these runs the CUDA decode plan declined this model at its first
+hyper-connection op (the CUDA kernels had none of Qwen4-Exp's ops), so decoding and speculative
+verification ran on the CPU there too; the CUDA backend took the prompt's matmuls. It now has
+them (below), but the weights other than the n-gram table (23.7 GB) do not fit a 16 GB card, so
+the plan would still be declined there (not run on the 5080 since). MTP with unsloth's `MTP/` file
+accepted 80% of the drafts on the code prompt (2.54 tokens per forward), the main file's own layer
+77%.
 
 Prefill: 41-45 tok/s on prompts of 40-45 tokens (33-38 with `--device cuda`), 127 tok/s on a
 328-token image prompt, 154 tok/s on 4269 tokens (156 with `--device cuda`), then 11.2 tok/s
@@ -173,6 +175,57 @@ mapped weights the GPU reads): 1.6-2.0 GB on Metal after a short prompt, 2.3 GB 
 pages touched) 15.5-17.2 GB after a short prompt, 16.3-18.4 GB with MTP, 19.2 GB with an image,
 23.3 / 24.4 GB after the long prompts.
 
+### CUDA decoding
+
+The CUDA decode, multi-token (MTP verification) and prefill plans take every op of Qwen4-Exp's
+graph (`cuda_decode.rs`): the hyper-connections' reads and writes, the n-gram gate and its conv of
+10 taps, the QSA indexer (raw and pooled keys, block scores, the top-k blocks chosen on the device)
+and the attention over the positions it selected, and the GGUF routed experts read as stored (the
+router's top 8 on the device, one launch for every token of a step). The n-gram table stays in
+the mapped file: the host gathers each token's 16 rows (8 KB) and sends them up with the token.
+The other weights go to VRAM when the plans are built (27.3 GB of the card in use after them, 1.3
+GB of it another process's; the first run also compiles the kernels).
+
+RTX PRO 6000 Blackwell (96 GB) in a 192-thread machine with 251 GB, UD-Q4_K_M, shared with other
+jobs (load averages 45 to 80 during the runs, so the figures move by up to a third between runs).
+Decoding, 128 tokens, greedy, prompt lookup off, two runs each:
+
+| | code (a prime-number function) | prose (a short story) |
+|---|---|---|
+| CPU (`--device cpu`) | 16.6, 13.3 tok/s | 16.7, 16.4 |
+| CPU + MTP (`--mtp`, the main file's layer) | 15.2, 14.0 (1.05-1.30 tokens per forward) | 16.7, 15.3 (1.43-1.44) |
+| `--device cuda` | 131.9, 87.7 | 103.3, 126.1 |
+| `--device cuda` + MTP | 69.5, 82.3 (67% of drafts accepted, 2.35 tokens per forward) | 79.3, 58.5 (58%, 1.65) |
+
+MTP is slower than plain decoding on the card: the MTP layer drafts on the CPU (its device draft
+is not there for Qwen4-Exp), about 5 ms a round, and a verification of 2 to 4 tokens took 16 to
+26 ms against about 8 ms for a one-token step: its per-token ops (the QSA ops, the recurrent
+ones, the router) launch once per token, and launching is most of a step's time here
+(`OXINFER_CUDA_DECODE_TRACE=1`: a one-token step's 1300 kernels launch in 3-4 ms of the host's
+time and run in 6-7 ms).
+
+Prefill, a 7574-token prompt (the first 17000 bytes of [performance](performance.md) and a
+request to summarize it): 222 tok/s on the CPU, 398-421 tok/s on the CUDA prefill plan (including
+its 5.9 s of building, the experts' upload), 136-157 tok/s with the prefill plan off
+(`OXINFER_PREFILL_GPU=0`: the CUDA backend's matmuls under the CPU path). Short prompts (97-102
+tokens) take 6-7 s on CUDA, nearly all of it the plans' building.
+
+Agreement with the CPU path, same machine:
+
+- `OXINFER_GPU_DECODE_CHECK=1` (each CUDA step also run on the CPU from the same session, then
+  compared): code prompt, 64 steps, the same argmax at all 64, KL mean 4.5e-4 (max 1.4e-2),
+  largest logit difference 0.84 on average (2.06 at most); prose, 61 of 64 the same argmax, KL
+  1.0e-2 (8.9e-2), 1.34 (7.20); after the 7574-token prompt (sparse QSA), 32 of 32, KL 1.8e-3
+  (1.0e-2), 0.62 (1.35).
+- `OXINFER_QSA_CHECK=1` after the same prompt, 32 sparse steps: the device's block selections
+  were the CPU path's at every step of all 10 attention layers; its pooled keys differ from the
+  CPU's by up to 447 ulp (they are pooled again on the host for the cache).
+- `qwen_greedy_dump` (raw text, the prompt in one batch, then greedy steps), CPU against CUDA:
+  "The history of the Roman Empire": 12 of 49 steps the same, then a near tie (0.457 / 0.453);
+  the prime-number request: 49 of 49; the 7574-token prompt: differs at the first token (0.119 /
+  0.057 on the CPU), top-10 log-probabilities within 2.05. As large as oxinfer against itself
+  through its other kernel path (above).
+
 ## Images, server
 
 The vision tower is Qwen3.5's, as in [Qwen3.8-Flash-Next](qwen-flash-next.md) (`mmproj-BF16.gguf`
@@ -189,7 +242,8 @@ then answered 25 primes below 100, and `--tools` ran its calculator (48271 x 913
 product). Not compared with a reference tower (no
 transformers here).
 
-Not done: CUDA decoding (the hyper-connection, n-gram and QSA ops have no CUDA kernels), the MLX
-layout, the release's token-level anti-injection (message text tokenized with special tokens off),
-reasoning efforts other than `high` / `off`, video input; on Metal, a comparison with llama.cpp
-(above) and the other quants and packagings.
+Not done: the MTP layer's draft on CUDA (it runs on the CPU), CUDA on a card the weights do not
+fit (16 GB: the plans are declined, decoding stays on the CPU; not run), the MLX layout, the
+release's token-level anti-injection (message text tokenized with special tokens off), reasoning
+efforts other than `high` / `off`, video input; on Metal, a comparison with llama.cpp (above) and
+the other quants and packagings.
