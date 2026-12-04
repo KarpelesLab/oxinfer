@@ -432,11 +432,23 @@ extern "C" __global__ void dqk_rope(const float* qkv, float* qo, float* kc, floa
 // sp = [position, first position of the step, tokens of the step, index in the step]. block: 1 a
 // DSpark draft block (every token sees the cached positions before the step, the last `window` if
 // set, and the step's tokens), 2 causal within the block.
+// block 4: QSA (`Op::AttendSel`, Qwen4-Exp): window is the block size r and _q the blocks kept; past
+// _q complete blocks the keys are the len positions listed at idx (`dqsa_topk`), else all.
 struct DAP { unsigned int nh, nkv, window, has_gate, g_stride, block; float scale; unsigned int _q; };
-__device__ __forceinline__ void attn_split(const unsigned int* sp, DAP p, unsigned int& len, unsigned int& lo,
+// Whether the keys are the positions listed (QSA): then len is their count and lo 0.
+__device__ __forceinline__ bool attn_split(const unsigned int* sp, DAP p, unsigned int& len, unsigned int& lo,
                                            unsigned int& chunk, unsigned int& nsplit) {
     unsigned int window = p.window;
-    if (p.block & 1) {
+    bool listed = false;
+    if (p.block & 4) {
+        len = sp[0] + 1;
+        lo = 0;
+        unsigned int r = p.window, nb = len / r;
+        if (nb > p._q) {
+            len = p._q * r + len - nb * r;
+            listed = true;
+        }
+    } else if (p.block & 1) {
         unsigned int pos0 = sp[1];
         lo = window != 0 && pos0 > window ? pos0 - window : 0;
         len = (p.block & 2) ? pos0 + sp[3] + 1 : pos0 + sp[2];
@@ -447,16 +459,20 @@ __device__ __forceinline__ void attn_split(const unsigned int* sp, DAP p, unsign
     unsigned int n = len - lo;
     chunk = max(256u, (((n + 63) / 64) + 255) / 256 * 256);
     nsplit = (n + chunk - 1) / chunk;
+    return listed;
 }
-template <int D, int G>
+// SEL: QSA's list of positions `idx` (block 4 of `DAP`).
+template <int D, int G, bool SEL = false>
 __device__ __forceinline__ void dattn_body(const float* q, const float* kc, const float* vc, float* out, const float* gate, float* part,
-                                           const unsigned int* sp, DAP p) {
+                                           const unsigned int* sp, DAP p, const unsigned int* idx = nullptr) {
     constexpr unsigned int HD = D * 32;
     __shared__ float sm[16];
     __shared__ float so[8 * HD];
     __shared__ __align__(16) float qs[G * HD];
     unsigned int len, lo, chunk, nsplit;
-    attn_split(sp, p, len, lo, chunk, nsplit);
+    bool listed = attn_split(sp, p, len, lo, chunk, nsplit);
+    // The position of key j (of lo .. len).
+    auto at = [&](unsigned int j) -> unsigned int { return SEL && listed ? idx[j] : j; };
     unsigned int split = blockIdx.y;
     if (split >= nsplit) return;
     unsigned int tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
@@ -477,7 +493,7 @@ __device__ __forceinline__ void dattn_body(const float* q, const float* kc, cons
         float s[G];
         for (int g = 0; g < G; g++) s[g] = NEG;
         if (j < j1) {
-            const float4* kr = (const float4*)(kc + (size_t)j * rs + (size_t)kvh * HD);
+            const float4* kr = (const float4*)(kc + (size_t)at(j) * rs + (size_t)kvh * HD);
             float4 acc[G];
             for (int g = 0; g < G; g++) acc[g] = make_float4(0.f, 0.f, 0.f, 0.f);
             for (unsigned int d = 0; d < HD / 4; d++) {
@@ -500,9 +516,9 @@ __device__ __forceinline__ void dattn_body(const float* q, const float* kc, cons
             m[g] = mn;
         }
         unsigned int nb = min(32u, j1 - base);
-        const float* vb = vc + (size_t)base * rs + (size_t)kvh * HD + lane * D;
+        const float* vb = vc + (size_t)kvh * HD + lane * D;
         for (unsigned int t = 0; t < nb; t++) {
-            const float* vr = vb + t * rs;
+            const float* vr = vb + (size_t)at(base + t) * rs;
             float v[D];
             for (int d = 0; d < D; d++) v[d] = vr[d];
             for (int g = 0; g < G; g++) {
@@ -540,6 +556,205 @@ __device__ __forceinline__ void dattn_body(const float* q, const float* kc, cons
 extern "C" __global__ void dattn_##D##_##G(const float* q, const float* kc, const float* vc, float* out, const float* gate, float* part, \
                                            const unsigned int* sp, DAP p) { dattn_body<D, G>(q, kc, vc, out, gate, part, sp, p); }
 DATTN(2, 1) DATTN(2, 2) DATTN(2, 4) DATTN(2, 8) DATTN(4, 1) DATTN(4, 2) DATTN(4, 4) DATTN(8, 1) DATTN(8, 2) DATTN(16, 1)
+// QSA's attention (`Op::AttendSel`): over the positions `dqsa_topk` listed at idx, or all of them
+// while every block fits the budget.
+#define DATTNS(D, G) \
+extern "C" __global__ void dattns_##D##_##G(const float* q, const float* kc, const float* vc, float* out, const float* gate, float* part, \
+                                            const unsigned int* sp, DAP p, const unsigned int* idx) { \
+    dattn_body<D, G, true>(q, kc, vc, out, gate, part, sp, p, idx); }
+DATTNS(2, 1) DATTNS(2, 2) DATTNS(2, 4) DATTNS(2, 8) DATTNS(4, 1) DATTNS(4, 2) DATTNS(4, 4) DATTNS(8, 1) DATTNS(8, 2) DATTNS(16, 1)
+
+// ---- Qwen4-Exp's QSA indexer (`Op::QsaKey`, `Op::QsaSelect`; ports of `metal_qsa.metal`'s), one
+// token per launch at position sp[0].
+// Keys: one block of d threads (thread i owns dimension i). The raw key goes to key row pos of the
+// one-head cache (and kout); value row pos (and vout) gets, when the token completes a block of r,
+// the block's pooled key (the mean of its raw keys, RMS-normed with w, rotated with the cos / sin
+// of the block's first position at cs), else zeros.
+struct DQK { unsigned int d, r, half_rot, _p; float eps, inv_r; unsigned int _q[2]; };
+extern "C" __global__ void dqsa_key(const float* k, float* kc, float* vc, float* kout, float* vout, const float* w, const float* cs,
+                                    const unsigned int* sp, DQK p) {
+    __shared__ float m[1024];
+    __shared__ float red[32];
+    unsigned int i = threadIdx.x, d = p.d, pos = sp[0];
+    float kv = k[i];
+    kc[(size_t)pos * d + i] = kv;
+    kout[i] = kv;
+    float out = 0.f;
+    if ((pos + 1) % p.r == 0) {
+        // The block's earlier raw keys (this thread's dimension of each), in order.
+        float s = 0.f;
+        for (unsigned int q = pos + 1 - p.r; q < pos; q++) s += kc[(size_t)q * d + i];
+        s += kv;
+        s *= p.inv_r;
+        float rs = rsqrtf(dblock_sum(s * s, red) / (float)d + p.eps);
+        m[i] = (s * rs) * w[i];
+        __syncthreads();
+        out = m[i];
+        unsigned int hr = p.half_rot;
+        if (i < 2 * hr) {
+            unsigned int c = i % hr;
+            float co = cs[c], si = cs[hr + c], x1 = m[c], x2 = m[c + hr];
+            out = i < hr ? x1 * co - x2 * si : x2 * co + x1 * si;
+        }
+    }
+    vc[(size_t)pos * d + i] = out;
+    vout[i] = out;
+}
+
+// Block scores: past `top` complete blocks (nb = (pos + 1) / r), every block of 256 threads norms and
+// rotates the nh queries of d (cs: the token's own angles), then thread b scores block b against its
+// pooled key (value row b r + r - 1): per head the 8-accumulator dot of `crate::kernels::dot`, relu,
+// summed over the heads, times scale. Grid: enough blocks for the most blocks scored.
+struct DQS { unsigned int nh, d, half_rot, r, top; float eps, scale; unsigned int _p; };
+extern "C" __global__ void dqsa_score(const float* q, const float* vc, const float* w, float* sc, const float* cs, const unsigned int* sp,
+                                      DQS p) {
+    __shared__ float qn[1024];
+    __shared__ float qr[32];
+    unsigned int nb = (sp[0] + 1) / p.r;
+    if (nb <= p.top || blockIdx.x * blockDim.x >= nb) return;
+    unsigned int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    unsigned int d = p.d, n = p.nh * d, hr = p.half_rot;
+    for (unsigned int h = warp; h < p.nh; h += nw) {
+        float ss = 0.f;
+        for (unsigned int a = lane; a < d; a += 32) {
+            float v = q[h * d + a];
+            ss += v * v;
+        }
+        ss = warp_sum(ss);
+        if (lane == 0) qr[h] = rsqrtf(ss / (float)d + p.eps);
+    }
+    __syncthreads();
+    for (unsigned int i = tid; i < n; i += blockDim.x) {
+        unsigned int h = i / d, c = i % d;
+        float v = (q[i] * qr[h]) * w[c];
+        if (c < 2 * hr) {
+            unsigned int e = c % hr;
+            float co = cs[e], si = cs[hr + e];
+            float x1 = (q[h * d + e] * qr[h]) * w[e], x2 = (q[h * d + e + hr] * qr[h]) * w[e + hr];
+            v = c < hr ? x1 * co - x2 * si : x2 * co + x1 * si;
+        }
+        qn[i] = v;
+    }
+    __syncthreads();
+    unsigned int b = blockIdx.x * blockDim.x + tid;
+    if (b >= nb) return;
+    const float* kb = vc + ((size_t)b * p.r + p.r - 1) * d;
+    float s = 0.f;
+    for (unsigned int h = 0; h < p.nh; h++) {
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (unsigned int a = 0; a < d; a += 8)
+            for (unsigned int l = 0; l < 8; l++) acc[l] = __fadd_rn(acc[l], __fmul_rn(qn[h * d + a + l], kb[a + l]));
+        float dt = 0.f;
+        for (unsigned int l = 0; l < 8; l++) dt = __fadd_rn(dt, acc[l]);
+        s = __fadd_rn(s, fmaxf(dt, 0.f));
+    }
+    sc[b] = s * p.scale;
+}
+
+// Order-preserving key of a score (-0 as +0: the CPU path's comparison has them equal).
+__device__ __forceinline__ unsigned int qsa_order(float s) {
+    unsigned int b = __float_as_uint(s);
+    if (b == 0x80000000u) b = 0;
+    return (b & 0x80000000u) != 0 ? ~b : (b | 0x80000000u);
+}
+__device__ __forceinline__ unsigned int warp_excl(unsigned int v, unsigned int lane) {
+    unsigned int x = v;
+    for (unsigned int o = 1; o < 32; o <<= 1) {
+        unsigned int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    return x - v;
+}
+// The positions attended (u32 at sel), past `top` complete blocks: the top blocks of the nb scores,
+// ties to the lower block (the CPU path's order), in block order, r positions each, then the
+// incomplete tail up to pos. One block of up to 1024 threads: a radix select (8 bits a pass) finds T,
+// the key of the top-th best block, and how many blocks keyed T are taken (`need`, the lowest ones);
+// thread t then takes from its chunk of blocks those keyed above T, and those keyed T while fewer than
+// `need` blocks before took one.
+extern "C" __global__ void dqsa_topk(const float* sc, unsigned int* sel, const unsigned int* sp, unsigned int top, unsigned int r) {
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int sh[2];
+    __shared__ unsigned int tot[2][32];
+    unsigned int pos = sp[0], nb = (pos + 1) / r;
+    if (nb <= top) return;
+    unsigned int tid = threadIdx.x, nt = blockDim.x, lane = tid & 31, wid = tid >> 5;
+    unsigned int prefix = 0, mask = 0, need = top;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (unsigned int i = tid; i < 256; i += nt) hist[i] = 0;
+        __syncthreads();
+        for (unsigned int b = tid; b < nb; b += nt) {
+            unsigned int k = qsa_order(sc[b]);
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned int acc = 0;
+            for (int dg = 255; dg >= 0; dg--) {
+                unsigned int c = hist[dg];
+                if (acc + c >= need) {
+                    sh[0] = prefix | ((unsigned int)dg << shift);
+                    sh[1] = need - acc;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        __syncthreads();
+        prefix = sh[0];
+        need = sh[1];
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    unsigned int T = prefix;
+    unsigned int ch = (nb + nt - 1) / nt;
+    unsigned int lo = min(nb, tid * ch), hi = min(nb, lo + ch);
+    unsigned int ngt = 0, neq = 0;
+    for (unsigned int b = lo; b < hi; b++) {
+        unsigned int k = qsa_order(sc[b]);
+        ngt += k > T ? 1u : 0u;
+        neq += k == T ? 1u : 0u;
+    }
+    unsigned int gx = warp_excl(ngt, lane), ex = warp_excl(neq, lane);
+    if (lane == 31) {
+        tot[0][wid] = gx + ngt;
+        tot[1][wid] = ex + neq;
+    }
+    __syncthreads();
+    for (unsigned int s = 0; s < wid; s++) {
+        gx += tot[0][s];
+        ex += tot[1][s];
+    }
+    unsigned int o = gx + min(ex, need);
+    unsigned int er = ex;
+    for (unsigned int b = lo; b < hi; b++) {
+        unsigned int k = qsa_order(sc[b]);
+        bool take = k > T || (k == T && er < need);
+        if (k == T) er++;
+        if (take) {
+            for (unsigned int j = 0; j < r; j++) sel[o * r + j] = b * r + j;
+            o++;
+        }
+    }
+    unsigned int tail = nb * r;
+    for (unsigned int q = tail + tid; q <= pos; q += nt) sel[top * r + q - tail] = q;
+}
+
+// ---- Qwen4-Exp's n-gram gate (`Op::PleGate`): block s (of the hc streams of n): a = k_s . q_s /
+// sqrt(n), then out[s n + i] = sigmoid(sign(a) sqrt(max(|a|, 1e-6))) * v[i].
+extern "C" __global__ void dple_gate(const float* k, const float* q, const float* v, float* out, unsigned int n) {
+    __shared__ float red[32];
+    unsigned int s = blockIdx.x;
+    const float* ks = k + (size_t)s * n;
+    const float* qs = q + (size_t)s * n;
+    float acc = 0.f;
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) acc += ks[i] * qs[i];
+    float a = dblock_sum(acc, red) * (1.0f / sqrtf((float)n));
+    float m = sqrtf(fmaxf(fabsf(a), 1e-6f));
+    float g = a > 0.f ? m : (a < 0.f ? -m : 0.f);
+    float sg = dsig(g);
+    float* o = out + (size_t)s * n;
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) o[i] = sg * v[i];
+}
 extern "C" __global__ void dattn_combine(const float* part, float* out, const float* gate, const unsigned int* sp, DAP p, unsigned int hd) {
     unsigned int len, lo, chunk, nsplit;
     attn_split(sp, p, len, lo, chunk, nsplit);
@@ -652,15 +867,39 @@ extern "C" __global__ void dglu(const float* g, const float* u, float* out, unsi
     out[i] = (gelu ? dgelu(a) : a / (1.0f + expf(-a))) * u[i];
 }
 
-// ---- Elementwise: kind 0 a * p0, 1 tanh(a / p0) * p0, 2 (a * p0 + b * p1) * p2, 3 silu(a * p0).
-extern "C" __global__ void dew(const float* a, const float* b, float* out, unsigned int n, unsigned int kind, float p0, float p1, float p2) {
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
+// ---- Elementwise: kind 0 a * p0, 1 tanh(a / p0) * p0, 2 (a * p0 + b * p1) * p2, 3 silu(a * p0);
+// Qwen4-Exp's hyper-connections (`Op::HcPre`, `Op::HcPost`): 4 the read, out[i] = (sum_s sigmoid(a[s n
+// + i]) b[s n + i]) * p1 over p0 streams, 5 the write, out[i] += a[i % m] * 2 sigmoid(b[i / m] * p1)
+// for m = p0 (n = streams * m); 7 a gated add, out[i] += sigmoid(b[0]) * a[i] (a GGUF matvec's
+// `LinMode::AddGated`). The sums in the CPU path's order.
+__device__ __forceinline__ void dew_one(const float* a, const float* b, float* out, unsigned int n, unsigned int kind, float p0, float p1,
+                                        float p2, unsigned int i) {
+    if (kind == 4) {
+        unsigned int hc = (unsigned int)p0;
+        float s = 0.f;
+        for (unsigned int j = 0; j < hc; j++) s += dsig(a[j * n + i]) * b[j * n + i];
+        out[i] = s * p1;
+        return;
+    }
+    if (kind == 5) {
+        unsigned int m = (unsigned int)p0, s = i / m;
+        out[i] += (2.0f * dsig(b[s] * p1)) * a[i - s * m];
+        return;
+    }
+    if (kind == 7) {
+        out[i] += dsig(b[0]) * a[i];
+        return;
+    }
     float v = a[i];
     if (kind == 0) out[i] = v * p0;
     else if (kind == 1) out[i] = tanhf(v / p0) * p0;
     else if (kind == 2) out[i] = (v * p0 + b[i] * p1) * p2;
     else { float u = v * p0; out[i] = u / (1.0f + expf(-u)); }
+}
+extern "C" __global__ void dew(const float* a, const float* b, float* out, unsigned int n, unsigned int kind, float p0, float p1, float p2) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dew_one(a, b, out, n, kind, p0, p1, p2, i);
 }
 
 // ---- Runtime LoRA updates (crate::lora, `Op::Lora`; one token per launch, as the Metal kernels).
@@ -775,12 +1014,7 @@ extern "C" __global__ void dew_t(const float* a, const float* b, float* out, uns
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     size_t t = blockIdx.y;
     if (i >= n) return;
-    float v = a[t * as + i];
-    float* o = out + t * os + i;
-    if (kind == 0) *o = v * p0;
-    else if (kind == 1) *o = tanhf(v / p0) * p0;
-    else if (kind == 2) *o = (v * p0 + b[t * bs + i] * p1) * p2;
-    else { float u = v * p0; *o = u / (1.0f + expf(-u)); }
+    dew_one(a + t * as, b + t * bs, out + t * os, n, kind, p0, p1, p2, i);
 }
 
 // `dqk_rope` per token: grid (nh + 2 nkv, tokens). Token j is at position sp[4 j]; its RoPE row

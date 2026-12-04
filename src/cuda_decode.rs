@@ -28,9 +28,17 @@
 //! conv and rule loop over the tokens on the device; attention in batches of 32 tokens); ops
 //! without such a kernel run token by token, as in the other multi-token plans.
 //!
-//! Declined (the model then decodes on the CPU): interventions, Qwen4-Exp's hyper-connection ops,
-//! GGUF weights in the ternary / 1-bit formats or in MoE experts, and graphs whose weights do not
-//! all fit in VRAM (`OXINFER_GPU_PLAN_DEBUG=1` says which op).
+//! GGUF routed experts are read as stored too ([`COp::GExperts`]: `mvx_K` / `mvxs_K` over tables
+//! of the experts' matrices, the router's top k chosen on the device), as are Qwen4-Exp's ops (the
+//! hyper-connections as elementwise kinds of `dew`, the n-gram gate, the QSA indexer's keys and
+//! block selection, and the attention over the positions it selected). Ops without a kernel over
+//! a step's tokens (QSA, the n-gram gate) run token by token in multi-token and prefill plans; the
+//! experts take every token of a step in one launch.
+//!
+//! Declined (the model then decodes on the CPU): interventions, GGUF weights in the ternary /
+//! 1-bit formats, GGUF experts whose gate and up matrices differ in format or with runtime LoRA
+//! updates, and graphs whose weights do not all fit in VRAM (`OXINFER_GPU_PLAN_DEBUG=1` says
+//! which op).
 
 use super::{Cu, CudaBackend, CudaWeight, CudaWeightBox, GemmP, Wg};
 use crate::gpu::WeightRef;
@@ -208,6 +216,33 @@ struct GdnP {
     hdv: u32,
 }
 
+/// `dqsa_key`'s parameters (`DQK` in `cuda_decode.cu`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QkeyP {
+    d: u32,
+    r: u32,
+    half_rot: u32,
+    _p: u32,
+    eps: f32,
+    inv_r: f32,
+    _q: [u32; 2],
+}
+
+/// `dqsa_score`'s parameters (`DQS` in `cuda_decode.cu`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QselP {
+    nh: u32,
+    d: u32,
+    half_rot: u32,
+    r: u32,
+    top: u32,
+    eps: f32,
+    scale: f32,
+    _p: u32,
+}
+
 type F = *mut c_void;
 
 impl COp {
@@ -219,6 +254,10 @@ impl COp {
             COp::Gmv { .. } | COp::Gmv3 { .. } => "matvec-ggml",
             COp::Topk { .. } => "topk",
             COp::Experts { .. } => "experts",
+            COp::GExperts { .. } => "experts-ggml",
+            COp::PleGate { .. } => "ple-gate",
+            COp::QsaKey { .. } => "qsa-key",
+            COp::QsaSel { .. } => "qsa-select",
             COp::Norm { .. } => "norm",
             COp::AddNorm { .. } => "add-norm",
             COp::QkRope { .. } => "qk-rope",
@@ -311,6 +350,60 @@ enum COp {
         add: u32,
         lora: Option<Box<CxLora>>,
     },
+    /// `Op::Experts` over GGUF weights (`mvx_K` of the gate / up format, `mvxs_K` of the down
+    /// one): tables of the experts' matrices (`Wg`), every token of a step in one launch.
+    GExperts {
+        pair: F,
+        sum: F,
+        tab_g: u64,
+        tab_u: u64,
+        tab_d: u64,
+        x: P,
+        act: P,
+        y: P,
+        sel: P,
+        h: u32,
+        inter: u32,
+        k: u32,
+        r2off: u32,
+        gelu: u32,
+        add: u32,
+    },
+    /// `Op::PleGate`: a block per stream (`dple_gate`).
+    PleGate {
+        f: F,
+        k: P,
+        q: P,
+        v: P,
+        out: P,
+        n: u32,
+        hc: u32,
+    },
+    /// `Op::QsaKey` (`dqsa_key`): the raw key and the pooled one into cache `kv` and the step's
+    /// new rows.
+    QsaKey {
+        f: F,
+        k: P,
+        kv: usize,
+        kout: P,
+        vout: P,
+        w: P,
+        cs: P,
+        p: QkeyP,
+    },
+    /// `Op::QsaSelect` (`dqsa_score` over `blocks` blocks of 256, then `dqsa_topk`).
+    QsaSel {
+        score: F,
+        topk: F,
+        q: P,
+        kv: usize,
+        w: P,
+        cs: P,
+        scores: P,
+        sel: P,
+        p: QselP,
+        blocks: u32,
+    },
     Norm {
         f: F,
         x: P,
@@ -367,6 +460,9 @@ enum COp {
         p: AttnP,
         grp: u32,
         hd: u32,
+        /// `Op::AttendSel`: the positions `Op::QsaSelect` listed (`f` then `dattns_*`, `p.block`
+        /// 4; else 0).
+        idx: P,
     },
     GdnConv {
         f: F,
@@ -480,6 +576,10 @@ impl COp {
                 }
                 v
             }
+            COp::GExperts { x, act, y, sel, .. } => vec![&mut x.a, &mut act.a, &mut y.a, &mut sel.a],
+            COp::PleGate { k, q, v, out, .. } => vec![&mut k.a, &mut q.a, &mut v.a, &mut out.a],
+            COp::QsaKey { k, kout, vout, w, cs, .. } => vec![&mut k.a, &mut kout.a, &mut vout.a, &mut w.a, &mut cs.a],
+            COp::QsaSel { q, w, cs, scores, sel, .. } => vec![&mut q.a, &mut w.a, &mut cs.a, &mut scores.a, &mut sel.a],
             COp::Norm { x, out, w, .. } => vec![&mut x.a, &mut out.a, &mut w.a],
             COp::AddNorm { y, x, out, wy, wn, .. } => vec![&mut y.a, &mut x.a, &mut out.a, &mut wy.a, &mut wn.a],
             COp::QkRope {
@@ -492,7 +592,7 @@ impl COp {
                 cs,
                 ..
             } => vec![&mut qkv.a, &mut qo.a, &mut kout.a, &mut vout.a, &mut qn.a, &mut kn.a, &mut cs.a],
-            COp::Attn { q, out, gate, .. } => vec![&mut q.a, &mut out.a, &mut gate.a],
+            COp::Attn { q, out, gate, idx, .. } => vec![&mut q.a, &mut out.a, &mut gate.a, &mut idx.a],
             COp::GdnConv { x, out, w, save, .. } => vec![&mut x.a, &mut out.a, &mut w.a, &mut save.a],
             COp::GdnRule {
                 c,
@@ -1309,6 +1409,22 @@ impl CudaBackend {
                             match (mode, w2) {
                                 (LinMode::Store, None) => mv(k, wg, byte(y), 0),
                                 (LinMode::Add, None) => mv(k, wg, byte(y), 1),
+                                (LinMode::AddGated(gv), None) => {
+                                    // The product into the pair scratch, then y += sigmoid(g) * it.
+                                    let ts = if mt { n_out.next_multiple_of(64) } else { n_out };
+                                    pair_floats = pair_floats.max(ts);
+                                    let tmp = P { a: G, ts: (ts * 4) as u64 };
+                                    mv(k, wg, tmp, 0);
+                                    ops.push(COp::Ew {
+                                        f: self.func("dew")?,
+                                        a: tmp,
+                                        b: byte(gv),
+                                        out: byte(y),
+                                        n: n_out as u32,
+                                        kind: 7,
+                                        p: [0.0; 3],
+                                    });
+                                }
                                 (LinMode::SiluPair | LinMode::GeluPair, Some((w2, d2))) => {
                                     let (k2, wg2) = as_gg(w2, &d2.downcast_ref::<CudaWeightBox>()?.0)??;
                                     // One format: one launch for both and the activation (a
@@ -1605,8 +1721,185 @@ impl CudaBackend {
                             },
                             grp: grp as u32,
                             hd: hd as u32,
+                            idx: P::default(),
                         });
                     }
+                    Op::AttendSel {
+                        q,
+                        out,
+                        kv,
+                        nh,
+                        nkv,
+                        hd,
+                        scale,
+                        gate,
+                        sel,
+                        ratio,
+                        top,
+                    } => {
+                        let d = hd / 32;
+                        if !hd.is_multiple_of(32)
+                            || !matches!(d, 2 | 4 | 8 | 16)
+                            || nkv == 0
+                            || !nh.is_multiple_of(nkv)
+                            || ratio == 0
+                            || top == 0
+                            || g.kv.get(kv) != Some(&(nkv, hd))
+                        {
+                            return None;
+                        }
+                        // (A launch per token in every plan: the partials of one.)
+                        part_floats = part_floats.max(nh * ATTN_SPLIT * (hd + 2));
+                        let rep = nh / nkv;
+                        let grp = [8, 4, 2, 1]
+                            .into_iter()
+                            .find(|&g| rep.is_multiple_of(g) && g * d <= 16)
+                            .unwrap_or(1);
+                        ops.push(COp::Attn {
+                            f: self.func(&format!("dattns_{d}_{grp}"))?,
+                            ft: std::ptr::null_mut(),
+                            fr: std::ptr::null_mut(),
+                            fa: std::ptr::null_mut(),
+                            fa2: std::ptr::null_mut(),
+                            fa2_from: usize::MAX,
+                            combine: self.func("dattn_combine")?,
+                            q: byte(q),
+                            out: byte(out),
+                            kv,
+                            gate: gate.map_or(P::default(), |(v, _)| byte(v)),
+                            p: AttnP {
+                                nh: nh as u32,
+                                nkv: nkv as u32,
+                                window: ratio as u32,
+                                has_gate: gate.is_some() as u32,
+                                g_stride: gate.map_or(0, |(_, s)| s as u32),
+                                block: 4,
+                                scale,
+                                _q: top as u32,
+                            },
+                            grp: grp as u32,
+                            hd: hd as u32,
+                            idx: byte(sel),
+                        });
+                    }
+                    Op::QsaKey {
+                        k,
+                        kv,
+                        d,
+                        ratio,
+                        norm,
+                        eps,
+                        half_rot,
+                        rope,
+                    } => {
+                        if d > 1024
+                            || !d.is_multiple_of(32)
+                            || norm.len() != d
+                            || ratio == 0
+                            || 2 * half_rot > d
+                            || g.rope_halves.get(rope) != Some(&half_rot)
+                            || g.kv.get(kv) != Some(&(1, d))
+                        {
+                            return None;
+                        }
+                        let (kout, vout) = kvout_at.get(kv).copied()?;
+                        ops.push(COp::QsaKey {
+                            f: self.func("dqsa_key")?,
+                            k: byte(k),
+                            kv,
+                            kout,
+                            vout,
+                            w: cst(norm),
+                            cs: cs_table(rope),
+                            p: QkeyP {
+                                d: d as u32,
+                                r: ratio as u32,
+                                half_rot: half_rot as u32,
+                                _p: 0,
+                                eps,
+                                inv_r: 1.0 / ratio as f32,
+                                _q: [0; 2],
+                            },
+                        });
+                    }
+                    Op::QsaSelect {
+                        q,
+                        kv,
+                        nh,
+                        d,
+                        ratio,
+                        top,
+                        norm,
+                        eps,
+                        scale,
+                        half_rot,
+                        rope,
+                        scores,
+                        cap,
+                        sel,
+                    } => {
+                        if nh == 0
+                            || nh > 32
+                            || nh * d > 1024
+                            || !d.is_multiple_of(8)
+                            || norm.len() != d
+                            || ratio == 0
+                            || top == 0
+                            || 2 * half_rot > d
+                            || g.rope_halves.get(rope) != Some(&half_rot)
+                            || g.kv.get(kv) != Some(&(1, d))
+                        {
+                            return None;
+                        }
+                        ops.push(COp::QsaSel {
+                            score: self.func("dqsa_score")?,
+                            topk: self.func("dqsa_topk")?,
+                            q: byte(q),
+                            kv,
+                            w: cst(norm),
+                            cs: cs_table(rope),
+                            scores: byte(scores),
+                            sel: byte(sel),
+                            p: QselP {
+                                nh: nh as u32,
+                                d: d as u32,
+                                half_rot: half_rot as u32,
+                                r: ratio as u32,
+                                top: top as u32,
+                                eps,
+                                scale,
+                                _p: 0,
+                            },
+                            blocks: cap.div_ceil(256).max(1) as u32,
+                        });
+                    }
+                    Op::PleGate { k, q, v, out, n, hc } => ops.push(COp::PleGate {
+                        f: self.func("dple_gate")?,
+                        k: byte(k),
+                        q: byte(q),
+                        v: byte(v),
+                        out: byte(out),
+                        n: n as u32,
+                        hc: hc as u32,
+                    }),
+                    Op::HcPre { gate, xn, out, n, hc } => ops.push(COp::Ew {
+                        f: self.func("dew")?,
+                        a: byte(gate),
+                        b: byte(xn),
+                        out: byte(out),
+                        n: n as u32,
+                        kind: 4,
+                        p: [hc as f32, 1.0 / hc as f32, 0.0],
+                    }),
+                    Op::HcPost { x, y, inj, n, hc } => ops.push(COp::Ew {
+                        f: self.func("dew")?,
+                        a: byte(y),
+                        b: byte(inj),
+                        out: byte(x),
+                        n: (hc * n) as u32,
+                        kind: 5,
+                        p: [n as f32, 1.0 / hc as f32, 0.0],
+                    }),
                     Op::GdnConv {
                         x,
                         out,
@@ -1616,7 +1909,10 @@ impl CudaBackend {
                         kc,
                         bias: None,
                     } => {
-                        if kc < 2 || w.len() != dim * kc || g.states.get(state) != Some(&((kc - 1) * dim)) || (pf && kc > 9) {
+                        // Prefill plans: every token at once (no history in registers: any kernel
+                        // size, Qwen4-Exp's n-gram conv of 10), or in turn with kc <= 9.
+                        let par = pf && x.buf != out.buf && std::env::var("OXINFER_CUDA_GDN_CONV").map_or(true, |v| v != "0");
+                        if kc < 2 || w.len() != dim * kc || g.states.get(state) != Some(&((kc - 1) * dim)) || (pf && !par && kc > 9) {
                             return None;
                         }
                         ops.push(COp::GdnConv {
@@ -1628,7 +1924,7 @@ impl CudaBackend {
                             dim: dim as u32,
                             kc: kc as u32,
                             save: if mt && !pf { save(dim) } else { P::default() },
-                            par: pf && x.buf != out.buf && std::env::var("OXINFER_CUDA_GDN_CONV").map_or(true, |v| v != "0"),
+                            par,
                         });
                     }
                     Op::GdnRule(ref r) => {
@@ -1754,6 +2050,60 @@ impl CudaBackend {
                         if ex.down.len() != n || ex.up.as_ref().is_some_and(|u| u.len() != n) {
                             return None;
                         }
+                        if matches!(ex.gate[0], WeightRef::Gguf(_)) {
+                            // GGUF experts: one ggml format per projection (the gate's and the
+                            // up's alike), read as stored through tables of their matrices.
+                            let kind = |ws: &[WeightRef]| -> Option<crate::ggml::GgmlType> {
+                                let WeightRef::Gguf(m0) = &ws[0] else { return None };
+                                ws.iter()
+                                    .all(|w| matches!(w, WeightRef::Gguf(m) if m.kind == m0.kind))
+                                    .then_some(m0.kind)
+                            };
+                            let kg = kind(&ex.gate)?;
+                            kind(&ex.down)?;
+                            if ex.lora.is_some() || ex.up.as_ref().is_some_and(|u| kind(u) != Some(kg)) {
+                                return None;
+                            }
+                            let mut groups: Vec<&[WeightRef]> = vec![&ex.gate, &ex.down];
+                            if let Some(u) = &ex.up {
+                                groups.push(u);
+                            }
+                            let (all, r) = self.upload_all(&groups)?;
+                            cached.push(r);
+                            let mut tab = |ws: &[CudaWeight]| -> Option<(super::GgKernels, u64)> {
+                                let t: Vec<Wg> = ws.iter().map(|cw| Wg::of(cw).map(|(_, w)| w)).collect::<Option<_>>()?;
+                                let p = self.upload_bytes(t.as_ptr() as *const u8, std::mem::size_of_val(&t[..]))?;
+                                owned.push(p);
+                                Some((Wg::of(&ws[0])?.0, p))
+                            };
+                            let (kgk, tab_g) = tab(&all[0])?;
+                            let (kdk, tab_d) = tab(&all[1])?;
+                            let tab_u = match all.get(2) {
+                                Some(u) => tab(u)?.1,
+                                None => tab_g,
+                            };
+                            if kgk.mvx.is_null() || kdk.mvxs.is_null() {
+                                return None;
+                            }
+                            ops.push(COp::GExperts {
+                                pair: kgk.mvx,
+                                sum: kdk.mvxs,
+                                tab_g,
+                                tab_u,
+                                tab_d,
+                                x: byte(ex.x),
+                                act: byte(ex.act),
+                                y: byte(ex.y),
+                                sel: byte(ex.sel),
+                                h: ex.h as u32,
+                                inter: ex.inter as u32,
+                                k: ex.k as u32,
+                                r2off: if ex.up.is_some() { 0 } else { ex.inter as u32 },
+                                gelu: ex.gelu as u32,
+                                add: ex.add as u32,
+                            });
+                            continue;
+                        }
                         // One format per projection (the gate's and the up's alike: one kernel).
                         let one = |ws: &[WeightRef]| -> Option<&'static str> {
                             let f = fmt(&ws[0])?;
@@ -1828,8 +2178,7 @@ impl CudaBackend {
                             lora,
                         });
                     }
-                    Op::Steer { .. } | Op::NeuronEdit { .. } | Op::HcPre { .. } | Op::HcPost { .. } | Op::PleGate { .. } => return None,
-                    Op::QsaKey { .. } | Op::QsaSelect { .. } | Op::AttendSel { .. } | Op::Fold { .. } => return None,
+                    Op::Steer { .. } | Op::NeuronEdit { .. } | Op::Fold { .. } => return None,
                     // Nemotron-H's ops (Mamba-2, grouped norms, sigmoid routing): the CPU for now.
                     Op::Mamba2(_) | Op::Norm { .. } | Op::GdnConv { .. } | Op::Route { .. } => return None,
                 }
@@ -1950,7 +2299,7 @@ impl CudaBackend {
         let kv_writer: Vec<Vec<usize>> = {
             let mut last = vec![usize::MAX; g.kv.len()];
             for (i, op) in ops.iter().enumerate() {
-                if let COp::QkRope { kv, kout, .. } = op
+                if let COp::QkRope { kv, kout, .. } | COp::QsaKey { kv, kout, .. } = op
                     && kout.a != 0
                     && *kv < last.len()
                 {
@@ -2389,6 +2738,42 @@ impl CudaPlan<'_> {
                         && be.launch(l.up, (h.div_ceil(256), 1), 256, &mut args![u, bt, sc, st, sel, y, h, r, k])
                 })
             }
+            COp::GExperts { .. } => self.launch_gx(op, j, 1),
+            COp::PleGate { f, k, q, v, out, n, hc } => {
+                let (k, q, v, out) = (k.at(j), q.at(j), v.at(j), out.at(j));
+                be.launch(f, (hc, 1), 256, &mut args![k, q, v, out, n])
+            }
+            COp::QsaKey {
+                f,
+                k,
+                kv,
+                kout,
+                vout,
+                w,
+                cs,
+                p,
+            } => {
+                let m = &slot.kv[kv];
+                let (k, kc, vc, kout, vout, w, cs) = (k.at(j), m.k, m.v, kout.at(j), vout.at(j), w.a, cs.at(j));
+                be.launch(f, (1, 1), p.d, &mut args![k, kc, vc, kout, vout, w, cs, sp, p])
+            }
+            COp::QsaSel {
+                score,
+                topk,
+                q,
+                kv,
+                w,
+                cs,
+                scores,
+                sel,
+                p,
+                blocks,
+            } => {
+                let vc = slot.kv[kv].v;
+                let (q, w, cs, sc, sel, top, r) = (q.at(j), w.a, cs.at(j), scores.at(j), sel.at(j), p.top, p.r);
+                be.launch(score, (blocks, 1), 256, &mut args![q, vc, w, sc, cs, sp, p])
+                    && be.launch(topk, (1, 1), 1024, &mut args![sc, sel, sp, top, r])
+            }
             COp::Norm {
                 f,
                 x,
@@ -2448,16 +2833,27 @@ impl CudaPlan<'_> {
                 p,
                 grp,
                 hd,
+                idx,
                 ..
             } => {
                 let m = &slot.kv[kv];
                 let (q, out, gate, part) = (q.at(j), out.at(j), gate.at(j), self.part);
-                be.launch(
-                    f,
-                    (p.nh / grp, ATTN_SPLIT as u32),
-                    256,
-                    &mut args![q, m.k, m.v, out, gate, part, sp, p],
-                ) && be.launch(combine, (p.nh, 1), 256, &mut args![part, out, gate, sp, p, hd])
+                (if idx.a != 0 {
+                    let idx = idx.at(j);
+                    be.launch(
+                        f,
+                        (p.nh / grp, ATTN_SPLIT as u32),
+                        256,
+                        &mut args![q, m.k, m.v, out, gate, part, sp, p, idx],
+                    )
+                } else {
+                    be.launch(
+                        f,
+                        (p.nh / grp, ATTN_SPLIT as u32),
+                        256,
+                        &mut args![q, m.k, m.v, out, gate, part, sp, p],
+                    )
+                }) && be.launch(combine, (p.nh, 1), 256, &mut args![part, out, gate, sp, p, hd])
             }
             COp::GdnConv {
                 f,
@@ -2522,6 +2918,46 @@ impl CudaPlan<'_> {
                 )
             }
         }
+    }
+
+    /// A `GExperts` over tokens `j0..j0 + nt` of the step: each token's experts as its one-token
+    /// launch takes them (grid z), the pairs then the down sums.
+    fn launch_gx(&self, op: &COp, j0: usize, nt: usize) -> bool {
+        let COp::GExperts {
+            pair,
+            sum,
+            tab_g,
+            tab_u,
+            tab_d,
+            x,
+            act,
+            y,
+            sel,
+            h,
+            inter,
+            k,
+            r2off,
+            gelu,
+            add,
+        } = *op
+        else {
+            return false;
+        };
+        let st = |p: P| (p.ts / 4) as u32;
+        let (xa, aa, ya, sa) = (x.at(j0), act.at(j0), y.at(j0), sel.at(j0));
+        let (xs, as_, ys, ss) = (st(x), st(act), st(y), st(sel));
+        // 4 warps a block, a row each.
+        self.be.launch3(
+            pair,
+            (inter.div_ceil(4), k, nt as u32),
+            128,
+            &mut args![tab_g, tab_u, xa, aa, inter, h, r2off, gelu, sa, xs, as_, ss],
+        ) && self.be.launch3(
+            sum,
+            (h.div_ceil(4), 1, nt as u32),
+            128,
+            &mut args![tab_d, aa, ya, h, inter, k, add, sa, as_, ys, ss],
+        )
     }
 
     /// Whether the op launching writes the input (`out`, `n` floats a row) of a fast GEMM right
@@ -3071,6 +3507,7 @@ impl CudaPlan<'_> {
                     ),
                 };
             }
+            COp::GExperts { .. } if t > 1 => return self.launch_gx(op, 0, t),
             COp::GdnConv { x, save, dim, .. } if save.a != 0 => {
                 if !self.copy_rows(x, save, dim, t) {
                     return false;
@@ -3150,7 +3587,7 @@ impl CudaPlan<'_> {
                     || r.states.iter().zip(&self.states).any(|(a, &n)| a.len() != n)
             })
             // Ops tying a step's tokens together (a draft block's attention): not batched.
-            || self.ops.iter().any(|op| matches!(op, COp::Attn { p, .. } if p.block != 0))
+            || self.ops.iter().any(|op| matches!(op, COp::Attn { p, .. } if p.block & 3 != 0))
             || !be.bind()
         {
             debug("step_rows: the rows do not match the plan");
@@ -3333,7 +3770,12 @@ impl CudaPlan<'_> {
                         &mut args![qa, kvt, oa, ga, part, sp, p, qs, os, gs],
                     ) && be.launch(rf.combine, (p.nh, bb), 256, &mut args![part, oa, ga, sp, p, hd, os, gs])
                 }
-                COp::QkRope { .. } | COp::Attn { .. } | COp::GdnConv { .. } | COp::GdnRule { .. } => {
+                COp::QkRope { .. }
+                | COp::Attn { .. }
+                | COp::GdnConv { .. }
+                | COp::GdnRule { .. }
+                | COp::QsaKey { .. }
+                | COp::QsaSel { .. } => {
                     // SAFETY: as above; the slots are only read here.
                     (0..b).all(|j| self.launch_op(op, unsafe { &*mss[j] }, j))
                 }

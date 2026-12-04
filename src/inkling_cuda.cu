@@ -2608,6 +2608,53 @@ __device__ __forceinline__ void mvq3_body(const W& w0, const W& w1, const W& w2,
     else
         mvq_body<K, false>(w2, w2, xq, xd, y2, n_in, n2, ys2, 0, b - b0 - b1);
 }
+// The routed experts of the language models' plans (`cuda_decode.rs`, `Op::Experts` over GGUF
+// weights): `tab` / `tab2` hold each expert's matrix, a token's `sel` its k expert ids (u32 bits)
+// then their k weights; grid z is the token (rows `xs`, `as`, `ys`, `ss` floats apart), a warp per
+// row. Pair (grid (rows / warps, k, tokens)): act[s][row] = act(gate_e x) * (up_e x), the up rows at
+// `r2off` of the same matrix when tab2 is tab (SiLU, or tanh GELU with `gelu`). Sum (grid (rows /
+// warps, 1, tokens)): y[row] (+)= sum_s weight_s (down_e act[s]), the slots in order.
+template <int K>
+__device__ __forceinline__ void mvx_body(const W* tab, const W* tab2, const float* x, float* act, u32 inter, u32 h, u32 r2off, u32 gelu,
+                                         const float* sel, u32 xs, u32 as, u32 ss) {
+    u32 lane = threadIdx.x & 31, row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), s = blockIdx.y, t = blockIdx.z;
+    if (row >= inter) return;
+    const float* st = sel + (u64)t * ss;
+    const float* xt = x + (u64)t * xs;
+    u32 e = __float_as_uint(st[s]);
+    const W w = tab[e], w2 = tab2[e];
+    u32 r2 = row + r2off;
+    float2 gu = rowdot2<K>(w, w.q + (u64)row * w.rb, w2.q + (u64)r2 * w2.rb, w.s, row, r2, xt, h / 32, lane);
+    float g = gu.x * w.f, u = gu.y * w2.f;
+    if (lane == 0) {
+        float a;
+        if (gelu) {
+            float c = 0.7978845608f * (g + 0.044715f * g * g * g);
+            a = 0.5f * g * (1.0f + tanhf(c));
+        } else {
+            a = g / (1.0f + expf(-g));
+        }
+        act[(u64)t * as + (u64)s * inter + row] = a * u;
+    }
+}
+template <int K>
+__device__ __forceinline__ void mvxs_body(const W* tab, const float* act, float* y, u32 h, u32 inter, u32 k, u32 add, const float* sel, u32 as,
+                                          u32 ys, u32 ss) {
+    u32 lane = threadIdx.x & 31, row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), t = blockIdx.z;
+    if (row >= h) return;
+    const float* st = sel + (u64)t * ss;
+    const float* at = act + (u64)t * as;
+    float acc = 0.f;
+    for (u32 s = 0; s < k; s++) {
+        u32 e = __float_as_uint(st[s]);
+        const W w = tab[e];
+        acc += st[k + s] * (rowdot<K>(w, w.q + (u64)row * w.rb, w.s, row, at + (u64)s * inter, inter / 32, lane) * w.f);
+    }
+    if (lane == 0) {
+        float* o = y + (u64)t * ys + row;
+        *o = add ? *o + acc : acc;
+    }
+}
 // x's rows (n floats, xs apart; grid (blocks, rows), a warp per block of 32) rounded to int8 for
 // `mvq_K`: rows of n bytes at xq, per block (d, d sum q) at xd (rows of n / 32).
 extern "C" __global__ void __launch_bounds__(256) dq8_x(const float* x, u32 n, u32 xs, u8* xq, float2* xd) {
@@ -2681,6 +2728,14 @@ __device__ __forceinline__ void gemmi_any(const W& w, const GemmP& p) {
                                                                 float* y2, u32 n_in, u32 n0, u32 n1, u32 n2, u32 ys0, u32 ys1, u32 ys2,   \
                                                                 u32 nt) {                                                                 \
         mvq3t_body<K>(w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, ys0, ys1, ys2, nt);                                              \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) mvx_##K(const W* tab, const W* tab2, const float* x, float* act, u32 inter, u32 h,     \
+                                                              u32 r2off, u32 gelu, const float* sel, u32 xs, u32 as, u32 ss) {            \
+        mvx_body<K>(tab, tab2, x, act, inter, h, r2off, gelu, sel, xs, as, ss);                                                          \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) mvxs_##K(const W* tab, const float* act, float* y, u32 h, u32 inter, u32 k, u32 add,  \
+                                                               const float* sel, u32 as, u32 ys, u32 ss) {                                \
+        mvxs_body<K>(tab, act, y, h, inter, k, add, sel, as, ys, ss);                                                                    \
     }
 // The stream-K GEMM's second pass (grid (blocks of `gemmhk`, bm bn / 1024), `fix` as its, bm x bn
 // its tile): a block whose share ends inside a tile it began adds, to 1024 outputs of the tile

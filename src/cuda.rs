@@ -750,6 +750,11 @@ struct GgKernels {
     /// `dq8_t`: `dq8_x` that also sets a flag when a value is not finite (the int8 GEMM's
     /// input; null with `gemmq`).
     pub(crate) dq8_t: *mut c_void,
+    /// `mvx_K` / `mvxs_K`: the routed experts of a decode plan over a table of the experts'
+    /// matrices (the gate / up pair with its activation, the weighted down sum; null when the
+    /// module has none).
+    pub(crate) mvx: *mut c_void,
+    pub(crate) mvxs: *mut c_void,
 }
 
 impl GgKernels {
@@ -1669,6 +1674,8 @@ impl CudaBackend {
                     mvq3t: q8.then(|| get(format!("mvq3t_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     dq8_x: get("dq8_x".to_string())?,
                     dq8_t: get("dq8_t".to_string()).unwrap_or(std::ptr::null_mut()),
+                    mvx: get(format!("mvx_{id}")).unwrap_or(std::ptr::null_mut()),
+                    mvxs: get(format!("mvxs_{id}")).unwrap_or(std::ptr::null_mut()),
                 })
             }
             Err(e) => {
@@ -2314,7 +2321,15 @@ fn weight_key(w: &WeightRef) -> Option<(usize, usize, u64)> {
             }
             (m.q.as_ptr() as usize, m.q.len())
         }
-        WeightRef::Gguf(_) => return None,
+        WeightRef::Gguf(m) => {
+            // (The format and a tensor-wide factor too: the same bytes read otherwise.)
+            sample(&m.data[..], &mut h);
+            h = (h ^ m.kind.id() as u64).wrapping_mul(0x100000001b3);
+            if let Some(bs) = &m.block_scales {
+                sample(bytes(&bs.s[..]), &mut h);
+            }
+            (m.data.as_ptr() as usize, m.data.len())
+        }
     };
     Some((p, n, h))
 }
@@ -5117,6 +5132,192 @@ mod tests {
         let bytes = random_blocks(TQ2_0, n_out * n_in / TQ2_0.block_size(), &mut seed);
         let m = GgufMatrix::from_bytes(TQ2_0, &bytes, n_out, n_in).unwrap();
         assert!(be.upload_weight(&WeightRef::Gguf(&m)).is_none());
+    }
+
+    /// An MoE block over GGUF weights (routing with a gated shared expert, routed experts with
+    /// split and with fused gate / up rows, the shared expert's down projection added under its
+    /// gate, `LinMode::AddGated`) as a single-token plan, a multi-token plan and a prefill plan:
+    /// each token's output is the definition's (the experts' dequantized rows in f64) to f32
+    /// rounding, and the multi-token plan's steps give the single-token steps' bits.
+    #[test]
+    fn ggml_experts_match_definition() {
+        use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+        use crate::gpu::decode::{DecodePlan, Experts, Graph, LinMode, Op, Slot, Step};
+        use GgmlType::*;
+        let Some(be) = backend() else { return };
+        let (h, inter, ne, k) = (256usize, 256usize, 8usize, 3usize);
+        let mut seed = 7u64;
+        let mat = |kind: GgmlType, n_out: usize, n_in: usize, seed: &mut u64| {
+            let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), seed);
+            let mut m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
+            m.set_factor(0.05).unwrap();
+            m
+        };
+        let dense = |m: &GgufMatrix| {
+            let mut v = vec![0f32; m.n_out * m.n_in];
+            m.dequantize_rows(0, m.n_out, &mut v);
+            v
+        };
+        for (fused, kg, kd) in [(false, Q4_K, Q6_K), (true, IQ4_XS, Q5_K), (false, Q8_0, Q4_0)] {
+            let gate: Vec<GgufMatrix> = (0..ne)
+                .map(|_| mat(kg, if fused { 2 * inter } else { inter }, h, &mut seed))
+                .collect();
+            let up: Vec<GgufMatrix> = if fused {
+                Vec::new()
+            } else {
+                (0..ne).map(|_| mat(kg, inter, h, &mut seed)).collect()
+            };
+            let down: Vec<GgufMatrix> = (0..ne).map(|_| mat(kd, h, inter, &mut seed)).collect();
+            let sh_down = mat(Q8_0, h, inter, &mut seed);
+            let sh_dev = be.upload(&WeightRef::Gguf(&sh_down), h, inter).expect("device weight");
+            let router: Vec<f32> = (0..ne * h).map(|_| rnd(&mut seed) * 0.5).collect();
+            let sgate: Vec<f32> = (0..h).map(|_| rnd(&mut seed) * 0.5).collect();
+            let mut g = Graph::new();
+            let x = g.buf(h);
+            let logits = g.buf(ne + 1);
+            let sel = g.buf(2 * k);
+            let act = g.buf(k * inter);
+            let y = g.buf(h);
+            (g.input, g.hidden, g.n_hidden) = (x, y, h);
+            // The shared expert's activation as the second input.
+            let sact = g.buf(inter);
+            g.input2 = Some((sact, inter));
+            g.ops.push(Op::Route {
+                x,
+                router: &router,
+                gate: Some(&sgate),
+                n_exp: ne,
+                h,
+                k,
+                logits,
+                sel,
+                expert_scale: None,
+                sigmoid: None,
+            });
+            g.ops.push(Op::Experts(Experts {
+                gate: gate.iter().map(WeightRef::Gguf).collect(),
+                up: (!fused).then(|| up.iter().map(WeightRef::Gguf).collect()),
+                down: down.iter().map(WeightRef::Gguf).collect(),
+                h,
+                inter,
+                k,
+                x,
+                sel,
+                act,
+                y,
+                gelu: false,
+                relu2: false,
+                add: false,
+                edits: None,
+                lora: None,
+            }));
+            g.ops.push(Op::Linear {
+                w: WeightRef::Gguf(&sh_down),
+                dev: &sh_dev,
+                w2: None,
+                n_out: h,
+                n_in: inter,
+                x: sact,
+                y,
+                mode: LinMode::AddGated(logits.at(ne)),
+            });
+            g.head_from = g.ops.len();
+
+            // The definition, per token.
+            let (gd, ud, dd, shd) = (
+                gate.iter().map(dense).collect::<Vec<_>>(),
+                up.iter().map(dense).collect::<Vec<_>>(),
+                down.iter().map(dense).collect::<Vec<_>>(),
+                dense(&sh_down),
+            );
+            let dot = |w: &[f32], x: &[f32]| w.iter().zip(x).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>();
+            let reference = |xr: &[f32], sa: &[f32]| -> Vec<f32> {
+                let lg: Vec<f64> = (0..ne).map(|e| dot(&router[e * h..(e + 1) * h], xr)).collect();
+                let mut ids: Vec<usize> = (0..ne).collect();
+                ids.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]).then(a.cmp(&b)));
+                let ids = &ids[..k];
+                let m = lg[ids[0]];
+                let ws: Vec<f64> = ids.iter().map(|&e| (lg[e] - m).exp()).collect();
+                let tot: f64 = ws.iter().sum();
+                let mut out = vec![0f64; h];
+                for (&e, w) in ids.iter().zip(&ws) {
+                    let a: Vec<f32> = (0..inter)
+                        .map(|j| {
+                            let gv = dot(&gd[e][j * h..(j + 1) * h], xr);
+                            let ur = if fused {
+                                &gd[e][(inter + j) * h..(inter + j + 1) * h]
+                            } else {
+                                &ud[e][j * h..(j + 1) * h]
+                            };
+                            let uv = dot(ur, xr);
+                            (gv / (1.0 + (-gv).exp()) * uv) as f32
+                        })
+                        .collect();
+                    for (r, o) in out.iter_mut().enumerate() {
+                        *o += w / tot * dot(&dd[e][r * inter..(r + 1) * inter], &a);
+                    }
+                }
+                let sg = 1.0 / (1.0 + (-dot(&sgate, xr)).exp());
+                for (r, o) in out.iter_mut().enumerate() {
+                    *o += sg * dot(&shd[r * inter..(r + 1) * inter], sa);
+                }
+                out.iter().map(|&v| v as f32).collect()
+            };
+            let n = 21usize;
+            let xin: Vec<f32> = (0..n * h).map(|_| rnd(&mut seed) * 2.0).collect();
+            let sain: Vec<f32> = (0..n * inter).map(|_| rnd(&mut seed)).collect();
+            let run = |plan: &dyn DecodePlan, steps: &[usize]| -> Vec<f32> {
+                let mut slot = Slot(None);
+                let mut hs = vec![0f32; n * h];
+                let mut pos = 0;
+                for &t in steps {
+                    assert!(
+                        plan.step(
+                            &mut slot,
+                            Step {
+                                pos,
+                                t,
+                                rope_cs: &[],
+                                x: &xin[pos * h..(pos + t) * h],
+                                x2: &sain[pos * inter..(pos + t) * inter],
+                                kv: &mut [],
+                                states: &mut [],
+                                hidden: &mut hs[pos * h..(pos + t) * h],
+                                logits: None,
+                                params: None,
+                                capture: None,
+                                scratch: false,
+                                states_kept: false,
+                            },
+                        ),
+                        "step of {t} tokens at {pos}"
+                    );
+                    pos += t;
+                }
+                hs
+            };
+            let want: Vec<f32> = (0..n)
+                .flat_map(|i| reference(&xin[i * h..(i + 1) * h], &sain[i * inter..(i + 1) * inter]))
+                .collect();
+            let one = decode::with_pf_exact(true, || be.build_plan(&g, 1)).expect("single-token plan");
+            let multi = decode::with_pf_exact(true, || be.build_plan(&g, 8)).expect("multi-token plan");
+            let pf = decode::with_pf_exact(true, || be.build_plan_pf(&g, 2048)).expect("prefill plan");
+            let r1 = run(&one, &vec![1; n]);
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!(scale > 0.1, "{kg} / {kd}: outputs too small to tell ({scale})");
+            for (what, got, tol) in [("single-token", &r1, 1e-4f32), ("prefill", &run(&pf, &[13, 8]), 2e-3)] {
+                let worst = want.iter().zip(got.iter()).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+                assert!(
+                    worst <= tol * scale,
+                    "{kg} / {kd} (fused {fused}): {what} plan differs from the definition by {worst:.2e} (largest {scale:.2e})"
+                );
+            }
+            let rm = run(&multi, &[8, 8, 5]);
+            assert!(
+                r1.iter().zip(&rm).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{kg} / {kd}: the multi-token plan's steps are not the single-token steps' bits"
+            );
+        }
     }
 
     /// A decode graph over GGUF weights (an attention layer with gated heads and a gate / up
