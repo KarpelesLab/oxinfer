@@ -1118,6 +1118,17 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
         .filter(|f| list.contains_key(**f))
         .map(|f| f.to_string())
         .collect();
+    // Qwen4: no tokenizer.json at the top (a tiktoken vocabulary and Python code), the
+    // conventional tokenizer and its chat template in `tokenizer-compat/`.
+    if !list.contains_key("tokenizer.json") {
+        let compat = crate::engine::COMPAT_TOKENIZER_DIR;
+        files.extend(
+            ["tokenizer.json", "tokenizer_config.json", "chat_template.jinja"]
+                .iter()
+                .map(|f| format!("{compat}/{f}"))
+                .filter(|f| list.contains_key(f)),
+        );
+    }
     // Jev decision bundles: the head, adapter and configs (`crate::decide`); the LM-head
     // readout's adapter only when there is no slot head.
     let mut decision: Vec<&str> = crate::decide::ASSET_FILES.to_vec();
@@ -1686,6 +1697,45 @@ mod tests {
             crate::model_cache::folder_name("Lightricks/LTX-2.5").unwrap(),
             crate::model_cache::folder_name(f::MIRROR).unwrap()
         );
+    }
+
+    /// Qwen/Qwen4-35B-A3B: no tokenizer.json at the top (tiktoken and Python code), the
+    /// conventional tokenizer and template in `tokenizer-compat/`, fetched; not its vocab files.
+    #[test]
+    fn qwen4_compat_tokenizer() {
+        let got = files_of(&[
+            "config.json",
+            "encoding_qwen4.py",
+            "model.safetensors",
+            "tiktoken.model",
+            "tokenizer-compat/chat_template.jinja",
+            "tokenizer-compat/merges.txt",
+            "tokenizer-compat/tokenizer.json",
+            "tokenizer-compat/tokenizer_config.json",
+            "tokenizer-compat/vocab.json",
+            "tokenizer_config.json",
+        ])
+        .unwrap();
+        assert_eq!(
+            got,
+            [
+                "config.json",
+                "tokenizer_config.json",
+                "tokenizer-compat/tokenizer.json",
+                "tokenizer-compat/tokenizer_config.json",
+                "tokenizer-compat/chat_template.jinja",
+                "model.safetensors"
+            ]
+        );
+        // With a tokenizer.json at the top, the folder is left.
+        let got = files_of(&[
+            "config.json",
+            "model.safetensors",
+            "tokenizer-compat/tokenizer.json",
+            "tokenizer.json",
+        ])
+        .unwrap();
+        assert_eq!(got, ["config.json", "tokenizer.json", "model.safetensors"]);
     }
 
     #[test]

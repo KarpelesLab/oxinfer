@@ -1006,6 +1006,38 @@ pub mod qwen {
         s
     }
 
+    /// Qwen4's tools block (`encoding_qwen4.py`, `_render_tools_block`): the JSON signatures one
+    /// per line, then the call format with placeholders.
+    pub fn tools_block_qwen4(tools: &[ToolSpec]) -> String {
+        let mut s = String::from(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for t in tools {
+            let v = json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters } });
+            s.push_str(&py_json(&v));
+            s.push('\n');
+        }
+        s.push_str(
+            "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>",
+        );
+        s
+    }
+
+    /// A call as Qwen4 writes it (`encoding_qwen4.py`, `_tool_call_segments`): [`call`]'s XML,
+    /// values other than strings as Python's `json.dumps` writes them.
+    pub fn call_qwen4(c: &ToolCall) -> String {
+        let mut s = format!("<tool_call>\n<function={}>\n", c.name);
+        for (k, v) in &c.arguments {
+            let text = match v {
+                Value::String(t) => t.clone(),
+                other => py_json(other),
+            };
+            s.push_str(&format!("<parameter={k}>\n{text}\n</parameter>\n"));
+        }
+        s.push_str("</function>\n</tool_call>");
+        s
+    }
+
     /// A call as Qwen 3.5 / 3.8 write it (`<tool_call>` with `<function=...>` and one
     /// `<parameter=...>` per argument: strings as is, other values as JSON), or with `json` as
     /// Qwen3 writes it (`{"name": ..., "arguments": {...}}`).

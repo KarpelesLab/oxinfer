@@ -316,6 +316,8 @@ pub struct QwenChat {
     /// The template has no thinking block at all (Qwen3 checkpoints trained without one, such as
     /// MNN-Pocket): the reply follows the assistant header directly, thinking on or off.
     pub no_think: bool,
+    /// Qwen4 (`encoding_qwen4.py`, and the template of `tokenizer-compat/`): see [`QWEN4`].
+    pub qwen4: bool,
 }
 
 /// Qwen3.5, Qwen3.8 (with the reasoning-effort instruction) and Qwen3 formats.
@@ -323,44 +325,52 @@ pub static QWEN: QwenChat = QwenChat {
     reasoning_effort: false,
     qwen3: false,
     no_think: false,
+    qwen4: false,
 };
 pub static QWEN_EFFORT: QwenChat = QwenChat {
     reasoning_effort: true,
     qwen3: false,
     no_think: false,
+    qwen4: false,
 };
 pub static QWEN3: QwenChat = QwenChat {
     reasoning_effort: false,
     qwen3: true,
     no_think: false,
+    qwen4: false,
 };
 /// Qwen3's format without its thinking block.
 pub static QWEN3_PLAIN: QwenChat = QwenChat {
     reasoning_effort: false,
     qwen3: true,
     no_think: true,
+    qwen4: false,
+};
+/// Qwen4: every conversation opens with a system turn of its own, `Reasoning effort is set to
+/// high.` (`off` without thinking), which also holds the tools; a system prompt is a second system
+/// turn. The generation prompt opens the think block with no newline (`<think>`, closed at once
+/// without thinking: `<think></think>`), a past reply is `<think>reasoning</think>` then its text
+/// and calls, and tool results are `tool` turns (`<|im_start|>tool\nRESULT\n<|im_end|>`) without
+/// `<tool_response>` tags. (Qwen's encoder tokenizes message text with special tokens off; the
+/// text here, like the compat template's, is tokenized as a whole.)
+pub static QWEN4: QwenChat = QwenChat {
+    reasoning_effort: true,
+    qwen3: false,
+    no_think: false,
+    qwen4: true,
 };
 
 impl QwenChat {
     /// The format matching the model's own chat template (`chat_template.jinja`, or the template
     /// embedded in `tokenizer_config.json`).
     pub fn for_model(dir: &std::path::Path) -> &'static QwenChat {
-        if crate::gguf::is_gguf(dir) {
-            return Self::for_template(crate::gguf::header(dir).ok().as_deref().and_then(|h| h.chat_template()));
-        }
-        let jinja = crate::fsx::read(&dir.join("chat_template.jinja"))
-            .ok()
-            .map(|b| String::from_utf8_lossy(&b).into_owned());
-        let template = jinja.or_else(|| {
-            let cfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("tokenizer_config.json")).ok()?).ok()?;
-            cfg["chat_template"].as_str().map(str::to_string)
-        });
-        Self::for_template(template.as_deref())
+        Self::for_template(model_template(dir).as_deref())
     }
 
     /// The format matching a chat template's source (None: plain Qwen).
     pub fn for_template(template: Option<&str>) -> &'static QwenChat {
         match template {
+            Some(t) if t.contains("'Reasoning effort is set to ' + effort") || t.contains("Qwen4 Jinja chat template") => &QWEN4,
             Some(t) if t.contains("reasoning_effort") => &QWEN_EFFORT,
             Some(t) if t.contains("<function-name>") && !t.contains("<think>") => &QWEN3_PLAIN,
             Some(t) if t.contains("<function-name>") => &QWEN3,
@@ -374,8 +384,30 @@ impl QwenChat {
     }
 }
 const QWEN_REASONING_XHIGH: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+impl QwenChat {
+    /// Qwen4's first system turn (the reasoning effort, then the tools) and the system prompt's.
+    fn qwen4_start(system: Option<&str>, think: bool, tools: &[ToolSpec]) -> String {
+        let mut s = format!(
+            "<|im_start|>system\nReasoning effort is set to {}.",
+            if think { "high" } else { "off" }
+        );
+        if !tools.is_empty() {
+            s.push_str("\n\n");
+            s.push_str(&crate::tools::qwen::tools_block_qwen4(tools));
+        }
+        s.push_str("<|im_end|>\n");
+        if let Some(sys) = system {
+            s.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n"));
+        }
+        s
+    }
+}
+
 impl ChatFormat for QwenChat {
     fn conversation_start(&self, system: Option<&str>, think: bool) -> String {
+        if self.qwen4 {
+            return Self::qwen4_start(system, think, &[]);
+        }
         let mut s = String::new();
         match (self.effort(think), system) {
             (Some(e), Some(sys)) => s.push_str(&format!("<|im_start|>system\n{e}\n\n{}<|im_end|>\n", sys.trim())),
@@ -387,7 +419,7 @@ impl ChatFormat for QwenChat {
         s
     }
     fn user_turn(&self, content: &str, think: bool) -> String {
-        let content = if self.qwen3 { content } else { content.trim() };
+        let content = if self.qwen3 || self.qwen4 { content } else { content.trim() };
         format!(
             "<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n{}",
             self.think_tail(think)
@@ -406,6 +438,9 @@ impl ChatFormat for QwenChat {
         think && !self.qwen3
     }
     fn conversation_start_tools(&self, system: Option<&str>, think: bool, tools: &[ToolSpec]) -> String {
+        if self.qwen4 {
+            return Self::qwen4_start(system, think, tools);
+        }
         if tools.is_empty() {
             return self.conversation_start(system, think);
         }
@@ -448,6 +483,16 @@ impl ChatFormat for QwenChat {
         })
     }
     fn tool_results(&self, results: &[ToolResult], think: bool) -> String {
+        if self.qwen4 {
+            // One `tool` turn per result.
+            let mut s = String::from("<|im_end|>\n");
+            for r in results {
+                s.push_str(&format!("<|im_start|>tool\n{}\n<|im_end|>\n", r.content));
+            }
+            s.push_str("<|im_start|>assistant\n");
+            s.push_str(self.think_tail(think));
+            return s;
+        }
         // The assistant turn ended (<|im_end|> was sampled, not fed); results come as a user turn.
         let mut s = String::from("<|im_end|>\n<|im_start|>user");
         for r in results {
@@ -459,7 +504,24 @@ impl ChatFormat for QwenChat {
         s.push_str(self.think_tail(think));
         s
     }
+    fn assistant_text_after(&self, content: &str, calls: &[ToolCall], think: bool) -> String {
+        if !(self.qwen4 && think) {
+            return self.assistant_text(content, calls);
+        }
+        // After `<think>`: the reasoning the reply kept (none: an empty block, as Qwen4's encoder
+        // writes a turn without `reasoning_content`), `</think>`, then the text and calls.
+        let (reasoning, text) = content.split_once("</think>").unwrap_or(("", content));
+        format!("{}</think>{}", reasoning.trim(), self.assistant_text(text, calls))
+    }
     fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
+        if self.qwen4 {
+            // The text trimmed, the calls right after it.
+            let mut s = content.trim().to_string();
+            for c in calls {
+                s.push_str(&crate::tools::qwen::call_qwen4(c));
+            }
+            return s;
+        }
         if calls.is_empty() {
             return content.to_string();
         }
@@ -479,6 +541,8 @@ impl QwenChat {
     fn think_tail(&self, think: bool) -> &'static str {
         match (think, self.qwen3) {
             _ if self.no_think => "",
+            (false, _) if self.qwen4 => "<think></think>",
+            (true, _) if self.qwen4 => "<think>",
             (false, _) => "<think>\n\n</think>\n\n",
             (true, false) => "<think>\n",
             (true, true) => "",
@@ -1442,7 +1506,8 @@ pub fn minimax_for_model(dir: &std::path::Path) -> &'static (dyn ChatFormat + Sy
 }
 
 /// The chat template source of the model in `dir` (`chat_template.jinja`, the one in
-/// `tokenizer_config.json`, or a GGUF file's).
+/// `tokenizer_config.json`, the one in `tokenizer-compat/` (Qwen4, whose own chat encoding is
+/// Python code), or a GGUF file's).
 pub fn model_template(dir: &std::path::Path) -> Option<String> {
     if crate::gguf::is_gguf(dir) {
         return crate::gguf::header(dir)
@@ -1451,13 +1516,17 @@ pub fn model_template(dir: &std::path::Path) -> Option<String> {
             .and_then(|h| h.chat_template())
             .map(str::to_string);
     }
-    let jinja = crate::fsx::read(&dir.join("chat_template.jinja"))
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).into_owned());
-    jinja.or_else(|| {
-        let cfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("tokenizer_config.json")).ok()?).ok()?;
-        cfg["chat_template"].as_str().map(str::to_string)
-    })
+    let jinja = |d: &std::path::Path| {
+        crate::fsx::read(&d.join("chat_template.jinja"))
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    jinja(dir)
+        .or_else(|| {
+            let cfg: serde_json::Value = serde_json::from_slice(&crate::fsx::read(&dir.join("tokenizer_config.json")).ok()?).ok()?;
+            cfg["chat_template"].as_str().map(str::to_string)
+        })
+        .or_else(|| jinja(&dir.join(crate::engine::COMPAT_TOKENIZER_DIR)))
 }
 
 impl ChatFormat for MiniMaxChat {
@@ -2002,6 +2071,69 @@ mod tests {
             f.tool_results(&results, false),
             "<|im_end|>\n<|im_start|>user\n<tool_response>\n21\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
         );
+    }
+
+    /// Qwen4's format, as `encoding_qwen4.py` of Qwen/Qwen4-35B-A3B renders it (the first case is
+    /// the example of its README-tokenizer.md, whose token list spells this text; the others
+    /// follow `Qwen4ChatEncoder.encode`: the effort turn holds the tools and the system prompt is
+    /// a turn of its own, results are `tool` turns, a past reply is `<think>...</think>` then its
+    /// text and calls). Found from the compat template that unsloth's GGUF files carry.
+    #[test]
+    fn qwen4_matches_encoder() {
+        let compat = "{#- Qwen4 Jinja chat template for compatibility only. -#}{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}";
+        let f = QwenChat::for_template(Some(compat));
+        assert!(f.qwen4);
+        assert!(!QwenChat::for_template(Some("{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}")).qwen4);
+        assert_eq!(
+            f.first_turn(None, true, &[], "Write a Python function to merge two sorted linked lists. <think>"),
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWrite a Python function to merge two sorted linked lists. <think><|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        assert!(f.starts_in_thinking(true) && !f.starts_in_thinking(false));
+        let tool = ToolSpec::new(
+            "weather",
+            "Get the weather.",
+            serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+        );
+        assert_eq!(
+            f.first_turn(Some("Be brief."), false, std::slice::from_ref(&tool), " Hi "),
+            "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n\
+             {\"type\": \"function\", \"function\": {\"name\": \"weather\", \"description\": \"Get the weather.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}}\n\
+             </tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n\
+             {parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n\
+             <|im_start|>user\n Hi <|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+        let mut args = serde_json::Map::new();
+        args.insert("city".into(), "Paris".into());
+        args.insert("days".into(), serde_json::json!([1, 2]));
+        let call = ToolCall {
+            name: "weather".into(),
+            arguments: args,
+        };
+        let reply = f.assistant_text_after(" Let me check. ", std::slice::from_ref(&call), false);
+        assert_eq!(
+            reply,
+            "Let me check.<tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n[1, 2]\n</parameter>\n</function>\n</tool_call>"
+        );
+        assert_eq!(f.parse_tool_calls(&reply), vec![call]);
+        let results = [
+            ToolResult {
+                name: "weather".into(),
+                content: "21".into(),
+            },
+            ToolResult {
+                name: "weather".into(),
+                content: "19".into(),
+            },
+        ];
+        assert_eq!(
+            f.tool_results(&results, true),
+            "<|im_end|>\n<|im_start|>tool\n21\n<|im_end|>\n<|im_start|>tool\n19\n<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        // After `<think>`: a reply without its reasoning gets an empty block.
+        assert_eq!(f.assistant_text_after("Sunny.", &[], true), "</think>Sunny.");
+        assert_eq!(f.assistant_text_after(" Hm. </think> Sunny.", &[], true), "Hm.</think>Sunny.");
+        assert_eq!(f.end_of_model_turn(), "<|im_end|>\n");
     }
 
     fn m27() -> MiniMaxChat {

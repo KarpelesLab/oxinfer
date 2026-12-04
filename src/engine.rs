@@ -2167,7 +2167,9 @@ impl Engine {
             "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => Family::Gemma4,
             "gemma3" | "gemma3_text" => Family::Gemma3,
             "qwen3" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6" | "qwen3_8" | "qwen2" | "qwen2_5_vl"
-            | "qwen3_vl" | "qwen4_exp" | "qwen4_exp_text" | "lfm3" | "lfm3_omni" => Family::Qwen,
+            | "qwen3_vl" | "lfm3" | "lfm3_omni" => Family::Qwen,
+            // Qwen4-Exp and Qwen4.
+            m if crate::qwen4exp::is_model_type(m) => Family::Qwen,
             "llama" => Family::Llama,
             // Granite runs on the Llama (Qwen3) code path with its own scales and chat format.
             "granite" => Family::Qwen,
@@ -2273,7 +2275,7 @@ impl Engine {
         // Streaming reads the weights in place: always mapped. So is a Mistral Large 4 checkpoint
         // larger than most of RAM (its routed experts are read through the page cache).
         // Qwen4-Exp reads its n-gram table (tens of GB) a few rows per token: always mapped.
-        let exp = model_type.starts_with("qwen4_exp");
+        let exp = crate::qwen4exp::is_model_type(&model_type);
         // Where the app's memory is limited (iOS, or `memory_limit_gb`), the MoE families decide
         // on the app's budget as Qwen and Gemma do, Inkling-2 counting its caches and activations
         // (`inkling::runtime_bytes`) beside the weights.
@@ -5154,14 +5156,25 @@ pub fn resolve_file(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
+/// The folder of the conventional Hugging Face tokenizer files of a checkpoint whose own tokenizer
+/// is code (Qwen4: `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`).
+pub const COMPAT_TOKENIZER_DIR: &str = "tokenizer-compat";
+
 /// The model's tokenizer: `tokenizer.json` (with the added tokens that only
-/// `tokenizer_config.json` lists, [`Tokenizer::add_config_tokens`]), or rebuilt from a GGUF
-/// file's vocabulary.
+/// `tokenizer_config.json` lists, [`Tokenizer::add_config_tokens`]; the one in
+/// [`COMPAT_TOKENIZER_DIR`] when there is none at the top), or rebuilt from a GGUF file's
+/// vocabulary.
 pub fn load_tokenizer(model: &Path) -> Result<Tokenizer> {
     if crate::gguf::is_gguf(model) {
         return crate::gguf::header(model)?.tokenizer();
     }
     let mut path = model.join("tokenizer.json");
+    // Qwen4: a tiktoken vocabulary and Python tokenizer code at the top, the conventional
+    // tokenizer (Qwen3.5's vocabulary, `ignore_merges`) in `tokenizer-compat/`.
+    let compat = model.join(COMPAT_TOKENIZER_DIR).join("tokenizer.json");
+    if !crate::fsx::exists(&path) && crate::fsx::exists(&compat) {
+        path = compat;
+    }
     // Kimi K3: a tiktoken vocabulary and no tokenizer.json.
     if !crate::fsx::exists(&path) && crate::fsx::exists(&model.join("tiktoken.model")) {
         return crate::kimi::tiktoken_tokenizer(model);

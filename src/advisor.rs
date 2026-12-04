@@ -322,6 +322,7 @@ use Cap::*;
 const QWEN_VL: &[Cap] = &[Text, ImageInput, VideoInput, Thinking, Tools];
 const GEMMA_E: &[Cap] = &[Text, ImageInput, VideoInput, AudioInput, Thinking, Tools];
 const GEMMA_L: &[Cap] = &[Text, ImageInput, Thinking, Tools];
+const QWEN4: &[Cap] = &[Text, ImageInput, Thinking, Tools];
 const AGENT: &[Cap] = &[Text, Thinking, Tools];
 const EMBED: &[Cap] = &[Embeddings];
 const STT: &[Cap] = &[SpeechToText, Translation];
@@ -466,6 +467,23 @@ pub const CATALOG: &[Model] = &[
         .speed(1.84, 40)
         .moe()
         .note("Zawen in GGUF; also :IQ4_XS, :Q5_K_M, :Q6_K, :Q8_0"),
+    // Qwen4: the GGUF ran (bytes per token are the loader's); the safetensors releases were
+    // checked from their headers (zero weights in files of the real sizes), their bytes per token
+    // the loader's report on those.
+    Model::new("unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", Kind::Chat, 35.0, 35.2, QWEN4)
+        .fixed(Format::GgufQ4K, "GGUF UD-Q4_K_M")
+        .speed(3.10, 40)
+        .moe()
+        .note("11.5 GB of it an n-gram table read a few rows a token; also :UD-Q4_K_XL, :UD-Q3_K_XL, :Q8_0 and the other quants"),
+    Model::new("Qwen/Qwen4-35B-A3B", Kind::Chat, 35.0, 113.7, QWEN4)
+        .speed(6.60, 40)
+        .moe()
+        .note("41 GB of it an n-gram table read a few rows a token; not run with its weights (its GGUF was)"),
+    Model::new("Qwen/Qwen4-35B-A3B-FP8", Kind::Chat, 35.0, 60.2, QWEN4)
+        .fixed(Format::Q8, "FP8")
+        .speed(5.59, 40)
+        .moe()
+        .note("FP8 experts and n-gram table; not run with its weights (its GGUF was)"),
     // Ripple-65B: the NVFP4 checkpoint ran (its bytes per token are the loader's); the bf16 one
     // was never downloaded (a token reads all of it but the embedding table).
     Model::new("ricursiveAI/Ripple-65B-Preview-NVFP4", Kind::Chat, 65.0, 57.2, AGENT)
@@ -1839,8 +1857,8 @@ enum EnginePath {
     /// TTS too), Qwen3 / 3.5 / 3.6 / 3.8 dense and MoE, Granite 4, Gemma 3 / 4. The GPU runs the
     /// prompt and every decoded token.
     Graph,
-    /// Qwen4-Exp (Qwen3.8-Flash-Next), Hadamard-folded ternary weights (Ternary-Bonsai): a
-    /// decode graph Metal runs and CUDA declines.
+    /// Qwen4-Exp (Qwen3.8-Flash-Next) and Qwen4, Hadamard-folded ternary weights
+    /// (Ternary-Bonsai): a decode graph Metal runs and CUDA declines.
     GraphMetal,
     /// The shared linear layers only (`model::linear_multi`): the GPU takes the prompt's large
     /// matmuls, decoding runs on the CPU (the families without a graph, and Qwen2.5 / LFM3 /
@@ -1867,7 +1885,7 @@ fn path_of(m: &Model) -> EnginePath {
         return EnginePath::CoreMl;
     }
     match m.kind {
-        Kind::Chat if has(&["ternary-bonsai", "flash-next"]) => EnginePath::GraphMetal,
+        Kind::Chat if has(&["ternary-bonsai", "flash-next", "qwen4-"]) => EnginePath::GraphMetal,
         Kind::Chat
             if has(&[
                 "qwen3.5",

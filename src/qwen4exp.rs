@@ -428,8 +428,12 @@ impl<'a> Exp<'a> {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let lp = format!("{prefix}layers.{l}.");
+            // llama.cpp's merged weights are split again when the file is read (`crate::gguf`);
+            // left whole only in a later part of a split model, which has no metadata to split by.
             if ld.has(&format!("{lp}attn_hyper_connection.down_inject.weight")) || ld.has(&format!("{lp}linear_attn.in_proj_qkvz.weight")) {
-                bail!("GGUF files with merged Qwen4-Exp weights (hc_*_down_inject, attn_qkv_gate) are not supported");
+                bail!(
+                    "merged Qwen4-Exp weights (hc_*_down_inject, attn_qkv_gate) outside the first file of a split GGUF are not supported"
+                );
             }
             let indexer = if cfg.is_full(l) {
                 Some(load_indexer(ld, &format!("{lp}self_attn.indexer."))?)
@@ -549,7 +553,12 @@ fn load_ple<'a>(ld: &Loader<'a, '_>, files: &'a ModelFiles, prefix: &str, layer:
             let name = format!("{ep}ngram_embedding.shard_{i}.weight");
             let Some(info) = files.info(&name) else { break };
             let rows = info.shape[0];
-            parts.push((row, Table::load(files, &name, rows, dim, Quant::Bf16)?));
+            let part = if info.dtype == "F8_E4M3" {
+                fp8_table(files, &name, &format!("{ep}ngram_embedding.weight_scale"), rows, dim)?
+            } else {
+                Table::load(files, &name, rows, dim, Quant::Bf16)?
+            };
+            parts.push((row, part));
             row += rows;
         }
     }
@@ -604,8 +613,33 @@ fn dense_conv(w: &[f32], c: usize, k: usize, dil: usize) -> Vec<f32> {
 fn table_rows(t: &Table, dim: usize) -> usize {
     match t {
         Table::Bf16(w) => w.len() / dim,
+        Table::Gguf(m) => m.n_out,
         _ => 0,
     }
+}
+
+/// A shard of an FP8 n-gram table (Qwen/Qwen4-35B-A3B-FP8: E4M3 rows, one scale `scale` for
+/// every shard, which its `quantization_config` names among `modules_to_convert`): the FP8
+/// block-scaled matrix the FP8 checkpoints' weights load as, with one block for the whole shard,
+/// read in place.
+fn fp8_table<'a>(files: &'a ModelFiles, name: &str, scale: &str, rows: usize, dim: usize) -> Result<Table<'a>> {
+    let s = files
+        .f32(scale)
+        .with_context(|| format!("FP8 n-gram table {name} without its scale {scale}"))?;
+    let [s] = s[..] else {
+        bail!("{scale}: {} values, one expected", s.len());
+    };
+    let mut scales = crate::quant::PageVec::<f32>::zeroed(1);
+    scales[0] = s;
+    files.note_use(scale, false, true);
+    files.note_use(name, false, true);
+    let data = files.bytes(name)?;
+    if data.len() != rows * dim {
+        bail!("{name}: {} bytes for [{rows}, {dim}] FP8", data.len());
+    }
+    // SAFETY: the table borrows `files`, which outlives every model holding it.
+    let m = crate::ggml::GgufMatrix::fp8(unsafe { crate::quant::QBuf::borrowed(data) }, scales.into(), rows, dim, (rows, dim))?;
+    Ok(Table::Gguf(m))
 }
 
 /// The normed, rotated indexer queries (`[nh, d]`) of one token from its raw ones `q`, with the
@@ -1747,6 +1781,13 @@ pub fn ngram_table_bytes(path: &std::path::Path) -> u64 {
         .filter(|t| t.name == "per_layer_token_embd.weight")
         .map(|t| (t.end - t.start) as u64)
         .sum()
+}
+
+/// Whether `model_type` (of `config.json`, or its `text_config`) is this architecture: Qwen4-Exp
+/// (`qwen4_exp`) or its release, Qwen4 (`qwen4_moe`: transformers' `Qwen4Moe*` classes subclass
+/// the `Qwen4Exp*` ones unchanged; llama.cpp writes both as GGUF architecture `qwen4exp`).
+pub fn is_model_type(mt: &str) -> bool {
+    matches!(mt, "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text")
 }
 
 /// Whether a Qwen4-Exp checkpoint is too big to hold in memory: its weights other than the n-gram

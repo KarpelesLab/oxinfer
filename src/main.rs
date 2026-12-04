@@ -2242,13 +2242,12 @@ fn run(mut args: Args) -> Result<()> {
             | "qwen2"
             | "qwen2_5_vl"
             | "qwen3_vl"
-            | "qwen4_exp"
-            | "qwen4_exp_text"
             | "lfm3"
             | "lfm3_omni"
             | "llama"
             | "granite"
     ) || model_type.starts_with("minimax")
+        || oxinfer::qwen4exp::is_model_type(&model_type)
         || oxinfer::inkling::is_model_type(&model_type);
     if !args.loras.is_empty() && !adaptable {
         bail!("--lora: LoRA adapters are supported for Qwen, Llama, Gemma and Inkling-2 models, not {model_type}");
@@ -2256,7 +2255,9 @@ fn run(mut args: Args) -> Result<()> {
     match model_type.as_str() {
         "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" | "gemma3" | "gemma3_text" => run_gemma(args),
         "qwen3" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6" | "qwen3_8" | "qwen2" | "qwen2_5_vl"
-        | "qwen3_vl" | "qwen4_exp" | "qwen4_exp_text" | "lfm3" | "lfm3_omni" => run_qwen(args),
+        | "qwen3_vl" | "lfm3" | "lfm3_omni" => run_qwen(args),
+        // Qwen4-Exp and Qwen4.
+        mt if oxinfer::qwen4exp::is_model_type(mt) => run_qwen(args),
         // Llama 3 runs on the Qwen3 code path.
         "llama" | "granite" => run_qwen(args),
         // MiniMax M2 / M2.1 / M2.5 / M2.7: the Qwen code path with MiniMax's attention norms and router.

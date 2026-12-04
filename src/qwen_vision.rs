@@ -319,13 +319,7 @@ impl QwenMmConfig {
                 p.std = s;
             }
         }
-        let tok = if crate::gguf::is_gguf(model) {
-            crate::gguf::header(model).ok().and_then(|m| m.tokenizer().ok())
-        } else {
-            crate::fsx::read(&model.join("tokenizer.json"))
-                .ok()
-                .and_then(|b| crate::tokenizer::Tokenizer::from_bytes(b).ok())
-        };
+        let tok = crate::engine::load_tokenizer(model).ok();
         let id = |s: &str, d: u32| tok.as_ref().and_then(|t| t.token_to_id(s)).unwrap_or(d);
         Ok(Self {
             vision,
