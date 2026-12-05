@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.34](https://github.com/KarpelesLab/oxinfer/compare/v0.0.33...v0.0.34) - 2026-12-05
+
+### Added
+
+- *(cluster)* route by finish time, move waiting requests, add copies
+- *(cluster)* place models by GPU bandwidth, decode plans and current use
+- *(qwen4)* looped Qwen4, the loop adapter of Looped-Qwen4-35B-A3B
+
+### Fixed
+
+- *(cluster)* a request for a split model goes to its front while it loads
+- *(cluster)* a connect says whether the member was known before it
+
+### Other
+
+- *(advisor)* gpu_tok_s keeps its signature, gpu_tok_s_on takes a device
+- *(cluster)* the member from before the push polls three times within 5 s
+- *(cluster)* the split tests read one link speed from both ends
+- *(cluster)* the member that is away has written its members before it stops
+- *(cluster)* the member that restarts keeps its port while the others move
+- *(cluster)* the best-link split test takes no lock in a member's order
+- *(qwen4)* looped Qwen4, what was checked and measured
+
 ## [0.0.33](https://github.com/KarpelesLab/oxinfer/compare/v0.0.32...v0.0.33) - 2026-12-04
 
 ### Added
