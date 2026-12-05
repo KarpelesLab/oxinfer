@@ -1150,6 +1150,15 @@ fn a_split_is_cut_by_the_members_memory() {
     let b = node("b", &format!("memory_gb=0.9; {listed}"));
     b.join(&a);
     wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    // (The link between a and b reads the same from either end, as in `automatic_split`: each
+    // end's own measurement, on a busy machine, could otherwise outweigh the member asked.)
+    let (ia, ib) = (a.id(), b.id());
+    let link = super::place::Link {
+        rtt_us: 100,
+        bps: Some(1_000_000_000),
+        reverse: false,
+    };
+    super::place::TEST_LINKS.lock().unwrap().push((ia.clone(), ib.clone(), link));
     wait_for("a knows what b lists", || {
         model_of(&catalogue(&a), "q").is_some_and(|x| x["disk"].as_array().unwrap().len() == 2)
     });
@@ -1175,6 +1184,7 @@ fn a_split_is_cut_by_the_members_memory() {
     assert_eq!(b.api.cluster.auto.front_of("q"), Some(a.id()));
     let tails = a.cluster()["tails"].clone();
     assert!(tails[0]["model"] == "q" && tails[0]["from"] == 3, "{tails}");
+    super::place::TEST_LINKS.lock().unwrap().retain(|l| !(l.0 == ia && l.1 == ib));
     let dirs = [alone.dir.clone(), a.dir.clone(), b.dir.clone()];
     drop((alone, a, b));
     for d in dirs {
