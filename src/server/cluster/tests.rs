@@ -2807,16 +2807,21 @@ fn members_on_changed_ports_seen_from_a_member_that_restarts() {
     drop(taken);
 
     // And again while x is stopped: it starts on a state file with their addresses of before.
-    let ports = [cluster_port(&s), cluster_port(&g), cluster_port(&h)];
+    let (ports, x_port) = ([cluster_port(&s), cluster_port(&g), cluster_port(&h)], cluster_port(&x));
     x.stop();
     s.stop();
     g.stop();
     h.stop();
     let taken: Vec<Squat> = ports.iter().map(|p| squat(*p)).collect();
+    // (x's port is held while the three start on ports of their own: one of them given the
+    // port x let go of, x would listen elsewhere, at an address none of them knows, and they
+    // would know x only at the port one of them holds: nobody could find anybody.)
+    let x_held = squat(x_port);
     let s = node_in(s_dir.clone(), "", old);
     let g = node_in(g_dir.clone(), "", old_deaf);
     let h = node_in(h_dir.clone(), "", deaf);
     assert!(cluster_port(&s) != ports[0] && cluster_port(&g) != ports[1] && cluster_port(&h) != ports[2]);
+    drop(x_held);
     assert!(
         saved_members(&x_dir)
             .iter()
