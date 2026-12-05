@@ -545,6 +545,18 @@ fn automatic_split() {
     let mut b = node("b", &opts);
     b.join(&a);
     wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    // (The link between a and b reads the same from either end, whatever a busy machine lets
+    // each measure: either way round the pair would then be as fast, and a, asked, is in front,
+    // here and once b is back. Measured, the pair with b in front could cost a tenth less and
+    // b, not a, became the front: on Windows CI, run 47518275111, at the check of the split set
+    // up again.)
+    let (ia, ib) = (a.id(), b.id());
+    let link = super::place::Link {
+        rtt_us: 100,
+        bps: Some(1_000_000_000),
+        reverse: false,
+    };
+    super::place::TEST_LINKS.lock().unwrap().push((ia.clone(), ib.clone(), link));
     // A third member with room for the whole model, which takes models on request but does
     // not list this one (a's name for a path means nothing there): the model is still split
     // between a and b. (Of another version, so that it is not taken as the other half: the
@@ -610,6 +622,7 @@ fn automatic_split() {
     // The front unloads the model: the member lets go of the last layers.
     a.api.unload("q").unwrap();
     wait_for("the last layers are unloaded", || b2.api.cluster.auto.tail_bytes() == 0);
+    super::place::TEST_LINKS.lock().unwrap().retain(|l| !(l.0 == ia && l.1 == ib));
 }
 
 /// An engine of the process, outside the server's models, runs split over a cluster link
