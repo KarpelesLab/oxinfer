@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.33](https://github.com/KarpelesLab/oxinfer/compare/v0.0.32...v0.0.33) - 2026-12-04
+
+### Added
+
+- *(cuda)* Qwen4-Exp ops and GGUF experts in the decode plans
+- *(examples)* decode_kl --gpu, GPU decoding against the f32 reference
+
+### Fixed
+
+- *(metal)* device-coherent partials in the split attention merges
+
+### Other
+
+- *(qwen4)* CUDA decoding measured on an RTX PRO 6000
+- *(qwen4)* keep the recurrent states on the device between steps
+- *(qwen4)* Qwen4-35B-A3B on Metal (M3 Ultra): agreement, speed
+- *(qwen4)* the tiny release-layout checkpoint on Metal
+
 ## [0.0.32](https://github.com/KarpelesLab/oxinfer/compare/v0.0.31...v0.0.32) - 2026-12-04
 
 ### Added
