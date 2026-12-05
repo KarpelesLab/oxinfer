@@ -1666,7 +1666,9 @@ impl Api {
         // (A streamed answer that stops before its first part goes on from its own thread,
         // which needs the request for as long: only where that can happen.)
         let streams = activity::kind_of(path).is_some_and(watch::reports);
-        let owned = (plan.order.len() > 1 && self.opts.watch.failover > 0 && streams).then(|| Arc::new(req.clone()));
+        // (And where another member may take it from this machine's queue: [`Api::run_here`].)
+        let owned = (streams && ((plan.order.len() > 1 && self.opts.watch.failover > 0) || self.cluster.others() > 0))
+            .then(|| Arc::new(req.clone()));
         self.run_from(plan, 0, 0, req, owned.as_ref(), path)
     }
 
@@ -1717,7 +1719,7 @@ impl Api {
                     }
                 }
                 let guard = self.peers.begin(plan, 0);
-                match self.run_here(plan, req, owned.filter(|_| onward), path, rest(self)) {
+                match self.run_here(plan, req, owned, onward, path, rest(self)) {
                     Ok(o) => return Ok((o, Some(guard))),
                     Err((true, e)) => {
                         gave_up += 1;
@@ -1795,13 +1797,20 @@ impl Api {
     /// [`Api::run_from`]), it runs on a thread of its own, which this one watches: a request
     /// that the watch marks as stuck ([`watch`]) before anything of its answer went out is
     /// taken from that thread ([`activity::Task::abandon`]), and the error says so (`true`:
-    /// the next machine takes it); a streamed answer goes on with `rest` instead. The thread
-    /// that is stuck stays so: nothing can end it from outside.
+    /// the next machine takes it, when `onward`); a streamed answer goes on with `rest`
+    /// instead. The thread that is stuck stays so: nothing can end it from outside.
+    ///
+    /// A request that waits for a session of its model ([`activity::Stage::Queued`]) is taken
+    /// from that thread the same way and sent to another machine that has the model loaded
+    /// when that machine would answer it clearly sooner and it would not start here soon
+    /// ([`peer::Peers::offload`]): only before anything of its answer went out, as the request
+    /// it was (its id, its cancel, the watch of the machine it goes to).
     fn run_here(
         self: &Arc<Self>,
         plan: &peer::Plan,
         req: &ApiRequest,
         owned: Option<&Arc<ApiRequest>>,
+        onward: bool,
         path: &str,
         rest: Option<peer::Rest>,
     ) -> Result<Output, (bool, ApiError)> {
@@ -1810,6 +1819,26 @@ impl Api {
         };
         let every = std::time::Duration::from_millis(50);
         let model = plan.model.clone();
+        // Whether the request is better off on another machine now (looked at twice a second):
+        // the plan that sends it there.
+        let offload = {
+            let (api, task, model) = (self.clone(), task.clone(), model.clone());
+            let mut next = std::time::Instant::now();
+            move |plan: &peer::Plan| -> Option<Arc<peer::Plan>> {
+                if std::time::Instant::now() < next {
+                    return None;
+                }
+                next = std::time::Instant::now() + OFFLOAD_EVERY;
+                let (at, why) = api.peers.offload(&api, &model, &task)?;
+                if api.opts.log {
+                    eprintln!("[{model}: a request waiting here goes to {why}]");
+                }
+                task.abandon();
+                activity::reenter();
+                Some(Arc::new(plan.moved_to(at)))
+            }
+        };
+        let mut offload = offload;
         // The request made no progress here: its thread is told to stop and left behind.
         let give_up = {
             let (api, task, model) = (self.clone(), task.clone(), model.clone());
@@ -1852,14 +1881,22 @@ impl Api {
             match rx.recv_timeout(every) {
                 Ok(Ok(out)) => break out,
                 Ok(Err(panic)) => std::panic::resume_unwind(panic),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if stuck(&task) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if onward && stuck(&task) => {
                     let why = give_up();
                     return Err((
                         true,
                         ApiError::new(504, format!("this machine made no progress with the request ({why})")).code("stalled"),
                     ));
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(p) = offload(plan) {
+                        drop(rx);
+                        return match self.run_from(&p, 0, 0, owned, Some(owned), path) {
+                            Ok((out, guard)) => Ok(holding(out, guard)),
+                            Err(e) => Err((false, e)),
+                        };
+                    }
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Err((false, ApiError::new(500, "the request's thread ended without an answer")));
                 }
@@ -1873,13 +1910,11 @@ impl Api {
             }
             Err(e) => return Err((false, e)),
         };
-        let Some(rest) = rest else {
-            return Ok(Output::Stream { content_type, producer });
-        };
         // A streamed answer: its producer on a thread of its own, its bytes passed on from
         // here, the opening held until the answer's first part ([`watch::Gate`]).
         let events = content_type.starts_with("text/event-stream");
         let api = self.clone();
+        let (owned, plan_model, path_owned) = (owned.clone(), plan.moved_to(0), path.to_string());
         Ok(Output::Stream {
             content_type,
             producer: Box::new(move |sink| {
@@ -1919,13 +1954,20 @@ impl Api {
                             gate.finish(sink);
                             return;
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !gate.committed && stuck(&task) => {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !gate.committed && rest.is_some() && stuck(&task) => {
                             let why = give_up();
                             eprintln!(
                                 "[WARNING: {model}: this machine made no progress ({why}) before any of the answer: the request goes to another machine]"
                             );
                             drop(rx);
+                            let Some(rest) = rest else { return };
                             return rest(sink);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !gate.committed => {
+                            if let Some(p) = offload(&plan_model) {
+                                drop(rx);
+                                return api.run_rest(&p, 0, 0, &owned, &path_owned, sink);
+                            }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     }
@@ -2457,6 +2499,25 @@ pub(crate) fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default()
+}
+
+/// How often a request that waits here for its model looks for a machine that would answer it
+/// sooner ([`Api::run_here`]).
+const OFFLOAD_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `out`, keeping `guard` (the request's count on the machine that runs it) until a streamed
+/// answer ends.
+fn holding(out: Output, guard: Option<peer::KeyGuard>) -> Output {
+    match out {
+        Output::Stream { content_type, producer } => Output::Stream {
+            content_type,
+            producer: Box::new(move |sink| {
+                let _guard = guard;
+                producer(sink)
+            }),
+        },
+        full => full,
+    }
 }
 
 #[cfg(test)]

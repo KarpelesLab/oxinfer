@@ -2907,6 +2907,8 @@ impl Cluster {
         node["cache"] = json!({"free": space.map(|d| d.0), "total": space.map(|d| d.1)});
         node["downloads"] = json!(super::web::downloads_brief(api));
         node["tails"] = self.auto.tails_json();
+        // (The models loaded here as copies another member asked for: [`auto::replicas`].)
+        node["copies"] = self.auto.copies_json();
         // (The certificate of its HTTPS port: a member's word for it comes over the cluster's
         // own authenticated link.)
         node["tls"] = json!(api.tls().map(|t| t.brief()));

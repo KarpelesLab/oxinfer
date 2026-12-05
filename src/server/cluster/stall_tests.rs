@@ -9,6 +9,7 @@
 //! The limits are a second or two here (the cluster's fast timing polls every 150 ms); a
 //! generation is made to stop by a hook of the tests ([`Hang`]), at a point and for a time.
 
+use super::super::super::activity::Stage;
 use super::super::super::watch::{Hang, Point};
 use super::super::lock;
 use super::*;
@@ -434,6 +435,158 @@ fn a_split_tail_counts_against_the_budget() {
     assert!(a.api.unload("q").unwrap());
     wait_for("b let go of the last layers", || tails() == 0);
     assert!(b.api.models.load_now("other", &mut |_| true).is_ok());
+}
+
+/// Requests that wait on a member for a session of their model go to another member as soon
+/// as it has a copy of the model loaded, unless they would start soon where they are; the
+/// request that runs stays where it runs. Then, with requests that keep waiting, the member
+/// has another one load a copy by itself, which is unloaded once nobody uses it.
+#[test]
+fn waiting_requests_go_to_a_new_copy() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let dir = tiny_chat("offload");
+    tidy.0.push(dir.clone());
+    let m = dir.display().to_string();
+    let mut make = |name: &str, opts: String| {
+        let d = state_dir(&format!("offload-{name}"));
+        tidy.0.push(d.clone());
+        node_in(d, &opts, |_| {})
+    };
+    // a runs one request of m (and of m2, the same files) at a time; b lists nothing.
+    let a = make(
+        "a",
+        format!("model=m={m},device=cpu,parallel=1; model=m2={m},device=cpu,parallel=1"),
+    );
+    let b = make("b", "auto_models=1".to_string());
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    // A request holds a's only session (before its first token); two more wait behind it.
+    hang(&a, stop_at(Point::Generate, 0, false));
+    let addr = a.addr();
+    let first = std::thread::spawn(move || chat(addr, "m", "first"));
+    wait_for("the first request has the session", || {
+        a.api
+            .requests()
+            .iter()
+            .any(|r| r.stage != Stage::Queued && r.stage != Stage::Starting)
+    });
+    let waiting: Vec<_> = (0..2)
+        .map(|i| {
+            let addr = a.addr();
+            std::thread::spawn(move || chat(addr, "m", &format!("waiting {i}")))
+        })
+        .collect();
+    wait_for("two requests wait on a", || {
+        a.api.requests().iter().filter(|r| r.stage == Stage::Queued).count() == 2
+    });
+    // Nobody else has m: they stay.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(forwarded_to(&a, &b), 0);
+    // b loads a copy of m (two sessions): both go there, and are answered.
+    let (status, out) = post(
+        b.addr(),
+        "/v1/cluster/models/load",
+        json!({"model": m, "id": "m", "options": "device=cpu,parallel=2", "member": "self"}),
+    );
+    assert_eq!(status, 200, "{out}");
+    wait_loaded(&b, "m");
+    for w in waiting {
+        let (status, out) = w.join().unwrap();
+        assert_eq!(status, 200, "{out}");
+        assert!(json_of(&out)["choices"][0]["message"]["content"].is_string(), "{out}");
+    }
+    assert_eq!(forwarded_to(&a, &b), 2);
+    // The first is still a's, and ends there once let go.
+    assert!(
+        a.api.requests().iter().any(|r| r.peer.is_none() && r.stage != Stage::Queued),
+        "{:?}",
+        a.api.requests()
+    );
+    hang(&a, None);
+    let (status, out) = first.join().unwrap();
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(forwarded_to(&a, &b), 2, "the first one ran on a");
+    // A request that would start soon (a's answers of m2 are short and quick, as a saw) stays,
+    // though a copy with a session free appears. (m2, which b does not list while the
+    // requests are sent: one sent while a copy has a session free goes to it at once.)
+    for _ in 0..2 {
+        let (status, _) = chat(a.addr(), "m2", "warm");
+        assert_eq!(status, 200);
+    }
+    let before = forwarded_to(&a, &b);
+    hang(&a, stop_at(Point::Generate, 0, false));
+    let addr = a.addr();
+    let first = std::thread::spawn(move || chat(addr, "m2", "first"));
+    wait_for("the first request has the session", || {
+        a.api
+            .requests()
+            .iter()
+            .any(|r| r.stage != Stage::Queued && r.stage != Stage::Starting)
+    });
+    let addr = a.addr();
+    let soon = std::thread::spawn(move || chat(addr, "m2", "soon"));
+    wait_for("it waits on a", || a.api.requests().iter().any(|r| r.stage == Stage::Queued));
+    let (status, out) = post(
+        b.addr(),
+        "/v1/cluster/models/load",
+        json!({"model": m, "id": "m2", "options": "device=cpu,parallel=2", "member": "self"}),
+    );
+    assert_eq!(status, 200, "{out}");
+    wait_loaded(&b, "m2");
+    wait_for("a knows b has m2", || knows_loaded(&a, &b, "m2"));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(forwarded_to(&a, &b), before, "it stayed on a");
+    hang(&a, None);
+    for t in [first, soon] {
+        let (status, out) = t.join().unwrap();
+        assert_eq!(status, 200, "{out}");
+    }
+    assert_eq!(forwarded_to(&a, &b), before);
+}
+
+/// A model whose requests keep waiting on the one member that has it: that member has another
+/// load a copy, the requests that wait go there, and the copy is unloaded once idle.
+#[test]
+fn a_model_in_demand_gets_another_copy() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let dir = tiny_chat("copies");
+    tidy.0.push(dir.clone());
+    let m = dir.display().to_string();
+    let mut make = |name: &str, opts: String| {
+        let d = state_dir(&format!("copies-{name}"));
+        tidy.0.push(d.clone());
+        node_in(d, &opts, |_| {})
+    };
+    let a = make("a", format!("model=m={m},device=cpu,parallel=1"));
+    let b = make("b", "auto_models=1".to_string());
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    a.api.models.load_now("m", &mut |_| true).unwrap();
+    hang(&a, stop_at(Point::Generate, 0, false));
+    let addr = a.addr();
+    let first = std::thread::spawn(move || chat(addr, "m", "first"));
+    wait_for("the first request has the session", || {
+        a.api
+            .requests()
+            .iter()
+            .any(|r| r.stage != Stage::Queued && r.stage != Stage::Starting)
+    });
+    let addr = a.addr();
+    let waiting = std::thread::spawn(move || chat(addr, "m", "waiting"));
+    // (b has the files only by their path: the same machine. It takes models on request.)
+    wait_for("b has a copy of m", || loaded(&b, "m"));
+    let (status, out) = waiting.join().unwrap();
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(forwarded_to(&a, &b), 1, "the request that waited went to the copy");
+    assert_eq!(b.cluster()["copies"], json!(["m"]));
+    hang(&a, None);
+    let (status, _) = first.join().unwrap();
+    assert_eq!(status, 200);
+    // Unused, the copy goes (a still has m).
+    wait_for("b's copy is unloaded", || !loaded(&b, "m"));
+    assert!(loaded(&a, "m"));
 }
 
 /// A member whose port answers one probe in two: the reverse links it was asked for stay while

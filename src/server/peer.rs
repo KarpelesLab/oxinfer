@@ -363,6 +363,13 @@ pub(crate) struct Cand {
     pub never: bool,
     /// 0: loaded with a free session, 1: to load, 2: loaded, the request would wait.
     pub class: u8,
+    /// When the request would be answered there, as a step of 25% (the lower, the sooner;
+    /// [`finish_step`]): the wait for a session or for the load, then the answer at the speed
+    /// expected there ([`Peers::prefer`]). 0 for all when nothing tells them apart, and then
+    /// the class decides as before.
+    pub finish: u16,
+    /// The requests the model runs at once there.
+    pub parallel: usize,
     /// To load, and it does not fit in the memory free now (idle models would be unloaded).
     pub no_room: bool,
     /// To load, and its files are not on the machine's disk.
@@ -393,9 +400,8 @@ type AutoCand = (bool, bool, bool, [u64; 4], u8, u64, u8, usize);
 fn rank(cands: &mut Vec<Cand>) {
     cands.sort_by_key(|c| {
         (
-            c.draining,
-            c.suspect,
-            c.never,
+            (c.draining, c.suspect, c.never),
+            c.finish,
             c.class,
             c.pref,
             c.no_room,
@@ -415,6 +421,127 @@ fn rank(cands: &mut Vec<Cand>) {
             cands.retain(|c| !skip(c));
         }
     }
+}
+
+/// A time in seconds as a step of 25%: two figures within a quarter of each other are most
+/// often the same step, so that figures that move a little between two polls seldom move a
+/// request (0 for none; the steps start at 1).
+pub(crate) fn finish_step(secs: f64) -> u16 {
+    if !secs.is_finite() {
+        return u16::MAX;
+    }
+    (1.0 + (secs.max(0.01) / 0.01).ln() / 1.25f64.ln())
+        .floor()
+        .clamp(1.0, (u16::MAX - 1) as f64) as u16
+}
+
+/// When a request sent now would be answered on a machine that has the model loaded: the
+/// requests ahead of it there (`requests` running, `parallel` at once) as whole rounds of
+/// `per` seconds each, then its own.
+pub(crate) fn loaded_finish(requests: usize, parallel: usize, per: f64) -> f64 {
+    let parallel = parallel.max(1);
+    let rounds = if requests < parallel {
+        0
+    } else {
+        (requests - parallel) / parallel + 1
+    };
+    (rounds as f64 + 1.0) * per
+}
+
+/// The tunables of handing a waiting request to another machine ([`Peers::offload`]).
+pub(crate) struct Offload {
+    /// A request that would start here within this many seconds stays.
+    pub soon_s: f64,
+    /// What moving a request costs before it runs there (the connection, the request sent
+    /// again, its prompt read there instead of here's cache), seconds; and more for each step
+    /// of distance ([`Standing::far`]: a link of 1 ms, 10 ms, 100 ms or beyond, reverse links
+    /// included, which are the far ones).
+    pub move_s: f64,
+    pub far_s: f64,
+    /// It moves when it would be answered there at least this fraction sooner.
+    pub margin: f64,
+    /// An answer's length when this machine has seen none of the model's, in tokens.
+    pub typical_tokens: u64,
+    /// The tokens per second taken when nothing was seen of the model.
+    pub unknown_speed: f64,
+}
+
+pub(crate) const OFFLOAD: Offload = Offload {
+    soon_s: 2.0,
+    move_s: 0.5,
+    far_s: 0.5,
+    margin: 0.25,
+    typical_tokens: 256,
+    unknown_speed: 10.0,
+};
+
+/// Another machine that has the model loaded, as [`offload_decision`] weighs it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Runner {
+    pub at: usize,
+    /// Its requests of the model (running or waiting), and how many it runs at once.
+    pub requests: usize,
+    pub parallel: usize,
+    /// Tokens per second of one answer there.
+    pub speed: f64,
+    pub far: u8,
+}
+
+/// Where a request that waits here does best: `running` holds the seconds each request that
+/// runs here has left, `parallel` how many run at once, `ahead` the requests that wait ahead of
+/// this one, `typical` an answer's tokens, `speed` one answer's tokens per second here. The
+/// machine of `there` that answers it first and why, when it does so by more than the
+/// margin and the request would not start here within [`Offload::soon_s`]; None: it stays.
+pub(crate) fn offload_decision(
+    running: &[f64],
+    parallel: usize,
+    ahead: usize,
+    typical: f64,
+    speed: f64,
+    there: &[Runner],
+    o: &Offload,
+) -> Option<(usize, String)> {
+    let per = typical / speed.max(1e-6);
+    // The sessions here: when each frees, the requests ahead taking them in turn.
+    let mut slots: Vec<f64> = running.to_vec();
+    slots.resize(parallel.max(1).max(running.len()), 0.0);
+    let mut start = 0.0;
+    for k in 0..=ahead {
+        let (i, t) = slots
+            .iter()
+            .copied()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((0, 0.0));
+        if k == ahead {
+            start = t;
+        } else {
+            slots[i] = t + per;
+        }
+    }
+    if start < o.soon_s {
+        return None;
+    }
+    let finish_here = start + per;
+    let best = there
+        .iter()
+        .map(|r| {
+            let per_there = typical / r.speed.max(1e-6);
+            (
+                r,
+                o.move_s + o.far_s * r.far as f64 + loaded_finish(r.requests, r.parallel, per_there),
+            )
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.at.cmp(&b.0.at)))?;
+    (best.1 * (1.0 + o.margin) < finish_here).then(|| {
+        (
+            best.0.at,
+            format!(
+                "it would start here in about {start:.0} s and end in {finish_here:.0} s; there in {:.0} s",
+                best.1
+            ),
+        )
+    })
 }
 
 /// A version as numbers to compare (`0.0.24` and `v0.0.24-rc1` alike: the first four runs of
@@ -490,6 +617,21 @@ pub(crate) struct Plan {
     /// The request counted on the first machine of `order` from the moment it was chosen, so
     /// that requests arriving together do not all see it idle.
     first: Mutex<Option<KeyGuard>>,
+}
+
+impl Plan {
+    /// The same request handed to machine `at` ([`Peers::offload`]), and here again should
+    /// that machine not be reached.
+    pub fn moved_to(&self, at: usize) -> Plan {
+        Plan {
+            order: vec![at, 0],
+            model: self.model.clone(),
+            key: self.key,
+            auto: false,
+            user: self.user,
+            first: Default::default(),
+        }
+    }
 }
 
 /// Counts a request on its machine, and its conversation's request in flight, until dropped.
@@ -2069,7 +2211,10 @@ impl Peers {
             }
             return self.plan_auto(api, req, path, &model, user);
         }
-        if remote.iter().all(Option::is_none) {
+        // Listed here alone: here, as without peers; in a cluster, a plan of this machine all
+        // the same, so that a request that waits here may still go to a copy of the model
+        // another member loads meanwhile ([`Peers::offload`]).
+        if remote.iter().all(Option::is_none) && (api.cluster.others() == 0 || profile.is_some()) {
             return None;
         }
         // A profile lives in one machine's learn directory: always the same machine, the first
@@ -2129,6 +2274,8 @@ impl Peers {
                 draining: api.cluster.auto.draining(),
                 never: class == 1 && (api.models.budget().is_some_and(|b| need > b) || !api.models.can_hold(need)),
                 class,
+                finish: 0,
+                parallel: parallel_of(api, m),
                 suspect: stuck,
                 no_room: class == 1 && api.memory_free().is_some_and(|f| need > f),
                 no_files: class == 1 && size.is_none(),
@@ -2169,6 +2316,8 @@ impl Peers {
                 draining: s.draining,
                 never: class == 1 && (s.budget.is_some_and(|b| size > b) || full),
                 class,
+                finish: 0,
+                parallel: m.parallel.max(1),
                 suspect: s.suspect,
                 no_room: class == 1 && s.free.is_some_and(|f| size > f),
                 no_files: class == 1 && m.entry.get("on_disk").and_then(Value::as_bool) == Some(false),
@@ -2180,8 +2329,9 @@ impl Peers {
                 at: i + 1,
             });
         }
-        // Several machines would load it: which one is the placement's to say.
-        if cands.iter().filter(|c| c.class == 1).count() > 1 {
+        // Several machines would load it, or have it: which one answers first is the
+        // placement's to say.
+        if cands.len() > 1 {
             self.prefer(api, &list, &model, local.as_ref(), &remote, &mut cands);
         }
         // A user key's request: never to a machine that would have to download the model.
@@ -2410,6 +2560,36 @@ impl Peers {
                 }
             }
         }
+        // When each would answer: where it is loaded, after the requests ahead of it at the
+        // speed seen (or expected) there; where it would be loaded, after the load. Only when
+        // a machine has it loaded (else the placement's order above is the whole rule), and not
+        // for a model split across two members: the front has it, loaded or loading, and the
+        // request goes there.
+        if !cands.iter().any(|c| c.class != 1) || nodes.iter().any(|n| n.split_with.is_some()) {
+            return;
+        }
+        let horizon = place::POLICY.horizon_request;
+        let enough = about.class.rule().enough;
+        let mut finish: Vec<(usize, f64)> = Vec::new();
+        for c in cands.iter() {
+            let Some(n) = at.iter().position(|a| *a == c.at) else { continue };
+            let Some(o) = opts.iter().find(|o| o.at == n && !o.manual && o.feasible) else {
+                continue;
+            };
+            let per = horizon / o.speed.min(enough).max(1e-9);
+            let t = match c.class {
+                1 => o.cost,
+                _ => loaded_finish(c.requests, c.parallel, per),
+            };
+            finish.push((c.at, t));
+        }
+        // (Every machine has a figure, or none is used: a machine without one is not put
+        // before or after the others for that.)
+        if finish.len() == cands.len() {
+            for c in cands.iter_mut() {
+                c.finish = finish.iter().find(|f| f.0 == c.at).map_or(0, |f| finish_step(f.1));
+            }
+        }
     }
 
     /// [`Peers::prefer`] for a model no machine lists: the place of each machine of `cands` in
@@ -2481,6 +2661,86 @@ impl Peers {
             }
         }
         out
+    }
+
+    /// Whether the request `task` of `model`, which waits here for a session of the model, is
+    /// better sent to another machine that has the model loaded (a copy that finished loading,
+    /// a machine that freed up): the machine that would answer it first, and why, when it
+    /// would by a clear margin ([`offload_decision`]) and the request would not start here
+    /// soon. From this machine's own queue and what the others last said of theirs.
+    pub(crate) fn offload(&self, api: &Api, model: &str, task: &activity::Task) -> Option<(usize, String)> {
+        let me = task.snapshot();
+        if me.stage != activity::Stage::Queued || me.cancelling {
+            return None;
+        }
+        let reqs = api.activity.requests();
+        let mine = |r: &&activity::RequestInfo| r.peer.is_none() && r.model.as_deref().is_some_and(|x| learn::base_model(x) == model);
+        let here: Vec<&activity::RequestInfo> = reqs.iter().filter(mine).collect();
+        let parallel = api
+            .models
+            .status()
+            .into_iter()
+            .find(|m| m.spec.id == model)
+            .map_or(1, |m| parallel_of(api, &m));
+        // An answer's length here: the median of the last ones of this model, else a guess.
+        let mut lengths: Vec<u64> = api
+            .activity
+            .recent()
+            .iter()
+            .filter(|v| {
+                v.get("model")
+                    .and_then(Value::as_str)
+                    .is_some_and(|x| learn::base_model(x) == model)
+            })
+            .filter(|v| v.get("outcome").and_then(Value::as_str) == Some("ok"))
+            .filter_map(|v| v.get("tokens").and_then(Value::as_u64))
+            .filter(|t| *t > 0)
+            .take(32)
+            .collect();
+        lengths.sort_unstable();
+        let typical = lengths.get(lengths.len() / 2).copied().unwrap_or(OFFLOAD.typical_tokens) as f64;
+        let rates: Vec<f64> = here.iter().filter_map(|r| r.tokens_per_sec).filter(|r| *r > 0.0).collect();
+        let peak = |raw: &Value| {
+            raw.get("load")
+                .and_then(|l| l.get("models"))
+                .and_then(|m| m.get(model))
+                .and_then(|m| m.get("peak_tokens_per_sec"))
+                .and_then(Value::as_f64)
+                .filter(|x| *x > 0.0)
+        };
+        let speed = if rates.is_empty() {
+            peak(&api.cluster.auto.load_json(api)).unwrap_or(OFFLOAD.unknown_speed)
+        } else {
+            rates.iter().sum::<f64>() / rates.len() as f64
+        };
+        // The requests that run: what each has left; those that wait ahead of this one.
+        let running: Vec<f64> = here
+            .iter()
+            .filter(|r| !matches!(r.stage, activity::Stage::Queued | activity::Stage::Starting))
+            .map(|r| (typical - r.tokens as f64).max(typical * 0.1) / r.tokens_per_sec.filter(|x| *x > 0.0).unwrap_or(speed))
+            .collect();
+        let ahead = here
+            .iter()
+            .filter(|r| r.stage == activity::Stage::Queued && r.id != me.id && r.elapsed > me.elapsed)
+            .count();
+        let list = self.peers();
+        let mut there = Vec::new();
+        for (i, p) in list.iter().enumerate() {
+            let Some(m) = p.model(model).filter(|m| m.loaded) else { continue };
+            let Some(s) = p.standing(api).filter(|s| !s.draining && !s.suspect) else {
+                continue;
+            };
+            let speed_there = p.raw().as_ref().and_then(peak).unwrap_or(speed);
+            there.push(Runner {
+                at: i + 1,
+                requests: m.others(&self.me) + p.inflight(model),
+                parallel: m.parallel.max(1),
+                speed: speed_there,
+                far: s.far,
+            });
+        }
+        let d = offload_decision(&running, parallel, ahead, typical, speed, &there, &OFFLOAD)?;
+        Some((d.0, format!("{} ({})", self.label_of(d.0), d.1)))
     }
 
     /// Counts the plan's request on machine `at` and remembers that its conversation runs there,
@@ -2916,6 +3176,57 @@ mod tests {
         assert_eq!((o.peers[0].key.as_deref(), o.peers[1].key.as_deref()), (Some("a"), None));
     }
 
+    /// A request that waits here goes to another copy of its model when that copy answers it
+    /// clearly sooner, and stays when it starts here soon, when the copy is as busy, or when
+    /// the copy is so much slower that waiting here is better.
+    #[test]
+    fn offloading_a_waiting_request() {
+        let o = &OFFLOAD;
+        let free = |at: usize, speed: f64| Runner {
+            at,
+            requests: 0,
+            parallel: 1,
+            speed,
+            far: 0,
+        };
+        // One session here, busy for 20 s more; 256 tokens at 20 tok/s (12.8 s) each.
+        let d = offload_decision(&[20.0], 1, 0, 256.0, 20.0, &[free(1, 20.0)], o);
+        assert_eq!(d.as_ref().map(|d| d.0), Some(1), "{d:?}");
+        assert!(d.unwrap().1.contains("start here in about 20 s"));
+        // It starts here within a second: it stays.
+        assert!(offload_decision(&[0.8], 1, 0, 256.0, 20.0, &[free(1, 20.0)], o).is_none());
+        // The copy runs a request of its own and as many at once: no better.
+        let busy = Runner {
+            requests: 1,
+            ..free(1, 20.0)
+        };
+        assert!(offload_decision(&[5.0], 1, 0, 256.0, 20.0, &[busy], o).is_none());
+        // The third in the queue moves when the first would not: its wait is longer.
+        let copy = Runner {
+            requests: 0,
+            ..free(1, 20.0)
+        };
+        assert!(offload_decision(&[3.0], 1, 0, 256.0, 20.0, &[copy], o).is_none());
+        assert!(offload_decision(&[3.0], 1, 2, 256.0, 20.0, &[copy], o).is_some());
+        // A copy ten times slower: waiting 20 s here beats 128 s there.
+        assert!(offload_decision(&[20.0], 1, 0, 256.0, 20.0, &[free(1, 2.0)], o).is_none());
+        // Far away (reverse links): its distance counts, and the nearer of two equals wins.
+        let far = Runner { far: 3, ..free(1, 20.0) };
+        let d = offload_decision(&[30.0], 1, 0, 256.0, 20.0, &[far, free(2, 20.0)], o).unwrap();
+        assert_eq!(d.0, 2);
+        // Free sessions here: nothing waits.
+        assert!(offload_decision(&[30.0], 2, 0, 256.0, 20.0, &[free(1, 50.0)], o).is_none());
+        // When a request sent now would end on a machine that has it loaded.
+        assert_eq!(loaded_finish(0, 1, 10.0), 10.0);
+        assert_eq!(loaded_finish(1, 1, 10.0), 20.0);
+        assert_eq!(loaded_finish(3, 4, 10.0), 10.0);
+        assert_eq!(loaded_finish(5, 4, 10.0), 20.0);
+        // Steps of a quarter: close figures share one, far ones do not.
+        assert_eq!(finish_step(11.0), finish_step(11.3));
+        assert!(finish_step(10.0) < finish_step(14.0));
+        assert_eq!(finish_step(f64::INFINITY), u16::MAX);
+    }
+
     #[test]
     fn ranking() {
         let c = |at: usize, class: u8, version: &str| Cand {
@@ -2923,6 +3234,8 @@ mod tests {
             suspect: false,
             never: false,
             class,
+            finish: 0,
+            parallel: 1,
             no_room: false,
             no_files: false,
             pref: 0,

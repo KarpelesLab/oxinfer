@@ -509,15 +509,26 @@ For the operator (the management API's rules): `POST /v1/cluster/enable`, `/join
 
 ### Where a request runs
 
-Any member can be asked. A request that names a model goes, in this order of preference:
+Any member can be asked. A request that names a model goes to the member that would **answer
+it first**: for each member that lists the model, the time until the request ends there is
+estimated from the placement's figures ([Where a model goes](#where-a-model-goes)):
 
-1. to a member where the model is **loaded** and has a free session; a chat request to the
-   member its **conversation** last ran on, as with static peers below;
-2. else to a member that would **load** it: the first of the placement's order
-   ([Where a model goes](#where-a-model-goes)), which weighs for each member how long until
-   the model can answer there (a download when the files are missing, the load, idle models
-   to unload) and how fast this model is expected to run there;
-3. else to a member where it is loaded and the request would **wait**.
+- where the model is **loaded**: the requests ahead of it there, in whole rounds of as many as
+  the model runs at once (`parallel`), each round the time of an answer (2,000 tokens) at the
+  speed seen there for the model (else expected), then its own;
+- where it would be **loaded**: the time until it can answer there (a download when the files
+  are missing, the load, idle models to unload) and its answer at the speed expected there.
+
+Those times are compared in steps of 25%; within one step, as before: a member where the
+model is loaded and has a free session, then one that would load it, then one where it is
+loaded and the request would wait; a chat request goes to the member its **conversation**
+last ran on while that member has a session free, as with static peers below. So a model
+loaded on a slow member with a free session no longer takes a request that a much faster
+member, busy for a moment, answers sooner; and a request that would wait behind others goes
+to a member that loads the model only when that load is the sooner answer. (When the
+placement has no figure for one of the members, or the model is split across two members
+(the front has it, loaded or loading), nobody's time is used, and the order is the three
+steps above, as before.)
 
 Among the members of one step that the placement does not tell apart: one with the memory
 free now, one with the files, the **newest oxinfer**, a **GPU** before a CPU, **fewer
@@ -538,6 +549,53 @@ A model loaded on an older member is used before it is loaded afresh on a newer 
 costs seconds to minutes and the conversation caches are there); loaded on both, the newer one
 is used. A loaded model is never moved by the placement, and a member where a load or a
 download of the model already runs is taken before any member that would start one.
+
+### A request that waits, and more copies of a busy model
+
+**A request that waits moves.** A request that waits on a member for a session of its model
+(stage `queued`: the model runs `parallel` requests at once and all are taken) is looked at
+twice a second by that member, from its own queue: when another member has the model loaded
+and would end it clearly sooner, it is sent there, as the request it was (its id, its cancel,
+and the watch of the member it goes to, [below](#a-member-that-takes-a-request-and-produces-nothing)).
+The member estimates when the request would start here (the answers that run have the
+median length of this model's last answers here left, less what they already wrote, at
+their own rate; the requests that wait ahead of it take the sessions in turn), and when it
+would end on each member that has the model loaded (the requests there, in rounds of its
+`parallel`, at the speed seen there for the model, plus 0.5 s to move it and 0.5 s more for
+each step of distance: a link of 1 ms, 10 ms, 100 ms or beyond, reverse links being the far
+ones). It moves when that is at least 25% sooner, and never when it would start here within
+2 s. A request that has started (its session taken, anything of its answer sent) never moves.
+The member that got the request from its client decides; a request another member forwarded
+here does not move again. That member's model need not have been listed anywhere else when the
+request came: a copy loaded later (by hand, or as below) is found at the next look.
+
+**More copies.** A member on which requests of a model it has loaded have waited for 20 s
+without a break, while no member that has the model loaded has a session free, has another
+member load a copy: the one the placement ranks first for it among the members that take
+models on request or list it, that have the room without unloading a model in use or used in
+the last 10 minutes, that would run it at a quarter of the speed here at least, and would be
+ready within 5 minutes (no long download); never more than three members with one model. One
+member decides for a model: the one with the lowest node id among those that have it loaded
+and requests of it waiting (`models[].queued` of their states); none decides while a member
+loads the model, and the one that did waits 5 minutes before the next. The waiting requests
+then move to the copy (above). The member that loaded a copy lists it under `copies` of its
+state and unloads it once nobody used it for 10 minutes, while another member still has the
+model. Each figure is in `REPLICAS` (`src/server/cluster/auto.rs`) and `OFFLOAD`
+(`src/server/peer.rs`); none was measured: they are the order of a load and of an answer.
+
+Checked by `offloading_a_waiting_request` (the decision: a request moves to a free copy when it
+would wait 20 s here; stays when it starts within 2 s, when the copy is as busy, or ten times
+slower; the third in a queue moves where the first would not; the nearer of two equal copies
+is taken), `waiting_requests_go_to_a_new_copy` (two servers of one process: a member that runs
+one request of a tiny model at a time, the first request held before its first token by the
+tests' hook, two more waiting behind it; nothing moves while nobody else has the model; once
+the other member loads a copy of two sessions, both waiting requests are answered there and
+the first ends where it started; after short answers on the first member, a request that
+waits there behind a held one stays there with a copy free elsewhere), and
+`a_model_in_demand_gets_another_copy` (the other member, which lists nothing and takes models
+on request, is made to load a copy while a request waits, the request is answered there, the
+copy is listed under `copies`, and is unloaded once idle; the tests' fast timing: 1.5 s of
+waiting, 3 s idle). Not checked on separate machines.
 
 ### Where a model goes
 
@@ -725,8 +783,11 @@ Not done, and not decided by this: members do not copy a model's files to one an
 member without the files always pays the hub's download; a pair one member of which lacks
 the files is listed (`by_hand`) and never chosen; an idle model is unloaded for a load only
 on the member the load goes to, by that member, as before (the placement counts what that
-costs, and nothing more); a loaded model is never moved to a better member; more than two
-members never share one model. Tokens per second observed for a model are those of the
+costs, and nothing more); a loaded model is never moved to a better member that frees up
+later (the copies [above](#a-request-that-waits-and-more-copies-of-a-busy-model) add one
+where requests wait; none replaces a slower one: moving a model costs a load and its
+conversations' caches, and when that pays was not worked out); more than two members never
+share one model's layers. Tokens per second observed for a model are those of the
 member's current run (its best 10 s, all conversations of the model together): they are not
 kept across a restart.
 

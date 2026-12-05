@@ -111,6 +111,12 @@ struct State {
     fronts: Vec<Arc<Front>>,
     updater: Option<Updater>,
     can_update: Option<Result<(), String>>,
+    /// Models whose requests wait here, and since when without a break ([`replicas`]).
+    pressure: BTreeMap<String, Instant>,
+    /// Models this member last had another member load a copy of, and when.
+    decided: BTreeMap<String, Instant>,
+    /// Models loaded here as a copy another member asked for: unloaded when idle.
+    copies: BTreeMap<String, Instant>,
 }
 
 /// The automatic side of a [`Cluster`].
@@ -214,6 +220,17 @@ impl Auto {
                 })
                 .collect(),
         )
+    }
+
+    /// Model `id` was loaded here as a copy another member asked for ([`replicas`]): it is
+    /// unloaded once idle while another member has it.
+    pub fn mark_copy(&self, id: &str) {
+        lock(&self.st).copies.insert(id.to_string(), Instant::now());
+    }
+
+    /// The models loaded here as copies, for the advertisement.
+    pub fn copies_json(&self) -> Value {
+        json!(lock(&self.st).copies.keys().collect::<Vec<_>>())
     }
 
     /// The split of model `id` whose first layers are here: the member that runs the rest.
@@ -820,7 +837,235 @@ pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
             }
         }
     }
+    replicas(c, api);
     upgrade(c, api);
+}
+
+/// The tunables of the copies of a model that has more requests than its copies serve
+/// ([`replicas`]).
+pub(crate) struct Replicas {
+    /// Requests wait here this long without a break before another copy is loaded.
+    pub after: Duration,
+    /// A copy is unloaded once idle this long, while another member has the model.
+    pub idle_secs: f64,
+    /// After a copy was asked for, none other of that model for this long.
+    pub cooldown: Duration,
+    /// At most this many members have a model loaded at once.
+    pub max_copies: usize,
+    /// A copy goes only where it would run at least this fraction of the speed here.
+    pub min_speed: f64,
+    /// And where it would be ready within this many seconds (no long download).
+    pub max_ready_s: f64,
+}
+
+pub(crate) const REPLICAS: Replicas = Replicas {
+    after: Duration::from_secs(20),
+    idle_secs: 600.0,
+    cooldown: Duration::from_secs(300),
+    max_copies: 3,
+    min_speed: 0.25,
+    max_ready_s: 300.0,
+};
+
+/// The same in the tests' fast mode.
+const REPLICAS_FAST: Replicas = Replicas {
+    after: Duration::from_millis(1500),
+    idle_secs: 3.0,
+    cooldown: Duration::from_secs(5),
+    ..REPLICAS
+};
+
+/// Whether model `id` is loaded on a member, as its state says: its requests, how many it runs
+/// at once, and how many of them wait.
+fn holding(raw: &Value, id: &str) -> Option<(usize, usize, usize)> {
+    let m = model_entry(raw, id).filter(|m| m.get("loaded").and_then(Value::as_bool) == Some(true))?;
+    let n = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+    Some((n("requests"), n("parallel").max(1), n("queued")))
+}
+
+/// More copies of a model whose requests wait, fewer of one nobody uses.
+///
+/// - A model loaded here whose requests have waited here for a session for
+///   [`Replicas::after`] without a break, while no member that has it loaded has a session
+///   free, gets another copy: on the member the placement ranks first for it among those that
+///   have room for it without unloading what is in use or was used lately, run it at a fair
+///   speed and are ready soon ([`place::rank`]). One member decides for a model: the one with
+///   the lowest node id among those that have it loaded and requests of it waiting; none
+///   decides while a member loads the model, and the one that did waits
+///   [`Replicas::cooldown`] before the next.
+/// - A copy loaded here at another member's request is unloaded once nobody used it for
+///   [`Replicas::idle_secs`], while another member still has the model.
+///
+/// What waits moves to the new copy by itself once it is loaded ([`peer::Peers::offload`]).
+fn replicas(c: &Arc<Cluster>, api: &Arc<Api>) {
+    let a = &c.auto;
+    let r = if c.opts.fast { &REPLICAS_FAST } else { &REPLICAS };
+    let status = api.models.status();
+    let members = members_up(c);
+    // Copies nobody uses.
+    let copies: Vec<String> = lock(&a.st).copies.keys().cloned().collect();
+    for id in copies {
+        let Some(m) = status.iter().find(|m| m.spec.id == id && m.loaded) else {
+            // (Not loaded yet: its load is under way. Not listed any more: forgotten.)
+            if !status.iter().any(|m| m.spec.id == id) {
+                lock(&a.st).copies.remove(&id);
+            }
+            continue;
+        };
+        if m.busy || m.idle_secs < r.idle_secs || !members.iter().any(|(_, raw)| holding(raw, &id).is_some()) {
+            continue;
+        }
+        if api.models.unload_waiting(&id, Duration::ZERO).unwrap_or(false) && api.opts.log {
+            eprintln!(
+                "[cluster: the copy of {id} loaded here is unloaded: unused for {:.0} s]",
+                m.idle_secs
+            );
+        }
+        lock(&a.st).copies.remove(&id);
+    }
+    // Models whose requests wait here.
+    let reqs = api.activity.requests();
+    let me = c.node_id();
+    for m in status
+        .iter()
+        .filter(|m| m.loaded && m.split.is_none() && m.kind == Some(registry::Kind::Chat))
+    {
+        let id = &m.spec.id;
+        let queued = reqs
+            .iter()
+            .filter(|q| {
+                q.peer.is_none() && q.stage == activity::Stage::Queued && q.model.as_deref().is_some_and(|x| learn::base_model(x) == id)
+            })
+            .count();
+        let since = {
+            let mut st = lock(&a.st);
+            if queued == 0 {
+                st.pressure.remove(id);
+                continue;
+            }
+            *st.pressure.entry(id.clone()).or_insert_with(Instant::now)
+        };
+        if since.elapsed() < r.after || lock(&a.st).decided.get(id).is_some_and(|t| t.elapsed() < r.cooldown) {
+            continue;
+        }
+        let held: Vec<(&String, (usize, usize, usize))> = members.iter().filter_map(|(mid, raw)| Some((mid, holding(raw, id)?))).collect();
+        let loading = members.iter().any(|(_, raw)| {
+            model_entry(raw, id).is_some_and(|e| {
+                e.get("loaded").and_then(Value::as_bool) != Some(true)
+                    && matches!(
+                        e.get("state").and_then(Value::as_str),
+                        Some("queued" | "waiting" | "downloading" | "loading")
+                    )
+            })
+        });
+        // (A session free on a copy there: requests go there, or move there, without another.)
+        if loading || held.len() + 1 >= r.max_copies || held.iter().any(|(_, (n, p, _))| n < p) {
+            continue;
+        }
+        // One member decides: the lowest node id of those whose requests of it wait.
+        if held.iter().any(|(mid, (_, _, q))| *q > 0 && mid.as_str() < me.as_str()) {
+            continue;
+        }
+        let Some((target, name, why)) = copy_target(c, api, m, &members, r) else {
+            continue;
+        };
+        lock(&a.st).decided.insert(id.clone(), Instant::now());
+        if api.opts.log {
+            eprintln!(
+                "[cluster: requests of {id} wait here ({queued} now, for {:.0} s): another copy on {name} ({why})]",
+                since.elapsed().as_secs_f64()
+            );
+        }
+        let body = json!({
+            "model": m.spec.source,
+            "id": id,
+            "options": m.spec.options.iter().filter(|(k, _)| k != "split_key").map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>(),
+            "replica": true,
+        });
+        let api2 = api.clone();
+        let _ = std::thread::Builder::new().name("oxinfer-cluster-copy".into()).spawn(move || {
+            if let Err(e) = super::models::ask(&api2, &target, "/v1/cluster/node/load", &body) {
+                eprintln!(
+                    "[cluster: the copy of {} on {name}: {}]",
+                    body["id"].as_str().unwrap_or("?"),
+                    e.message
+                );
+            }
+            api2.peers.nudge();
+        });
+    }
+}
+
+/// Where another copy of the loaded model `m` goes ([`replicas`]): the member, its name, and
+/// the placement's words for it.
+fn copy_target(
+    c: &Cluster,
+    api: &Api,
+    m: &registry::EntryStatus,
+    members: &[(String, Value)],
+    r: &Replicas,
+) -> Option<(String, String, String)> {
+    let id = &m.spec.id;
+    let mine = peer::node_json(api);
+    let mut me = place::Node::of(&c.node_id(), &mine, true).with_entry(model_entry(&mine, id), &mine, id);
+    me.hosts = true;
+    me.files = api.models.size_on_disk(&m.spec);
+    let need = api.models.need_of(&m.spec);
+    me.need = Some(need).filter(|n| *n > 0);
+    let mut nodes = vec![me];
+    for (mid, raw) in members {
+        if draining(raw) {
+            continue;
+        }
+        let entry = model_entry(raw, id);
+        let takes = raw.get("auto_models").and_then(Value::as_bool) == Some(true);
+        let cached = raw
+            .get("disk")
+            .and_then(Value::as_array)
+            .and_then(|d| {
+                d.iter()
+                    .find(|e| e.get("model").and_then(Value::as_str) == Some(m.spec.source.as_str()))
+            })
+            .and_then(|e| e.get("bytes").and_then(Value::as_u64));
+        let mut n = place::Node::of(mid, raw, true).with_entry(entry, raw, id);
+        n.files = match entry {
+            Some(e) if e.get("on_disk").and_then(Value::as_bool) != Some(false) => e.get("size").and_then(Value::as_u64).or(cached),
+            Some(_) => None,
+            None => cached,
+        };
+        // (A path: the member is asked whether it has the same files, as for a split's last
+        // layers.)
+        if n.files.is_none() && entry.is_none() && takes && !registry::auto_name(super::super::web::base_of(&m.spec.source)) {
+            n.files = c
+                .rpc(mid, "POST", "/v1/cluster/probe", &json!({"id": id, "source": m.spec.source}))
+                .and_then(|v| v.get("bytes").and_then(Value::as_u64));
+        }
+        // (A member that does not list it is asked to list it: one that takes models on
+        // request, as a request for it would.)
+        n.hosts = entry.is_some() || takes;
+        n.need = entry.and_then(|e| e.get("need").and_then(Value::as_u64));
+        nodes.push(n);
+    }
+    let files = nodes.iter().filter_map(|n| n.files).max().unwrap_or(0);
+    let fetched = registry::auto_name(super::super::web::base_of(&m.spec.source));
+    let mut about = place::Model::new(&m.spec.source, Some("chat"), &m.spec.options, files, need, fetched);
+    about.arch = m.details.as_ref().and_then(|d| d.model_type.clone());
+    let opts = place::rank(&about, &nodes, 0, place::Purpose::Load, &place::POLICY);
+    let here = opts.iter().find(|o| o.at == 0 && o.with.is_none()).map_or(0.0, |o| o.speed);
+    let pick = opts.iter().find(|o| {
+        let n = &nodes[o.at];
+        o.at != 0
+            && o.feasible
+            && !o.manual
+            && o.with.is_none()
+            && !n.loaded
+            && !n.loading
+            && o.evict <= n.evictable.saturating_sub(n.recent)
+            && o.ready_s <= r.max_ready_s
+            && o.speed >= here * r.min_speed
+    })?;
+    let n = &nodes[pick.at];
+    Some((n.id.clone(), n.name.clone(), pick.why.clone()))
 }
 
 /// A member that sees a newer oxinfer in the cluster, or whose own release check found a newer

@@ -737,7 +737,7 @@ pub(crate) fn catalogue_user(api: &Api, req: &ApiRequest) -> Value {
 // ---- asking a member --------------------------------------------------------------------------
 
 /// A request to member `id` over a cluster link, with its answer or the error it gave.
-fn ask(api: &Api, id: &str, path: &str, body: &Value) -> ApiResult<Value> {
+pub(crate) fn ask(api: &Api, id: &str, path: &str, body: &Value) -> ApiResult<Value> {
     let c = &api.cluster;
     let name = c.name_of(id);
     let gone = |e: std::io::Error| ApiError::new(502, format!("member {name} cannot be reached ({e})")).code("peer_unavailable");
@@ -1088,7 +1088,17 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
             operator(true)?;
             json_ok(cancel_download(api, &body()?)?)
         }
-        "node/load" if post => json_ok(web::load_here(api, &member("load")?)?),
+        "node/load" if post => {
+            let b = member("load")?;
+            let out = web::load_here(api, &b)?;
+            // (A copy for a model whose requests wait elsewhere: unloaded here once idle.)
+            if b.get("replica").and_then(Value::as_bool) == Some(true)
+                && let Some(id) = out.get("id").and_then(Value::as_str).or_else(|| text(&b, "id"))
+            {
+                api.cluster.auto.mark_copy(id);
+            }
+            json_ok(out)
+        }
         "node/unload" if post => json_ok(web::unload_here(api, &member("unload")?)?),
         "node/download" if post => json_ok(web::download_here(api, &member("download")?)?),
         "node/download/cancel" if post => {
