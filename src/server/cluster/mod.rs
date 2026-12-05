@@ -2678,12 +2678,20 @@ impl Cluster {
         if addr.is_empty() || !addr.contains(':') {
             bail!("expected HOST:PORT of a member");
         }
-        let (ident, epoch) = {
+        // (Whether the member was known is of before this dial: the handshake tells it this
+        // node, which it may then dial and be met by, before the answer below is made.)
+        let (ident, epoch, known) = {
             let st = lock(&self.st);
             if !st.enabled || st.listening.is_none() {
                 bail!("this server takes no part in a cluster");
             }
-            (st.ident.clone(), st.epoch)
+            let known: std::collections::HashSet<String> = st
+                .members
+                .iter()
+                .filter(|(_, m)| !m.peer.is_gone())
+                .map(|(id, _)| id.clone())
+                .collect();
+            (st.ident.clone(), st.epoch, known)
         };
         let target = Self::cluster_addr(addr);
         let link = match self.dial_addr(&ident, &target, None, "http", &Value::Null, CONNECT) {
@@ -2705,7 +2713,7 @@ impl Cluster {
         .filter(|r| r.0 == 200)
         .and_then(|r| serde_json::from_slice::<Value>(&r.1).ok())
         .and_then(|v| v.pointer("/node/name").and_then(Value::as_str).map(str::to_string));
-        let known = lock(&self.st).members.get(&id).is_some_and(|m| !m.peer.is_gone());
+        let known = known.contains(&id);
         self.learn(&id, std::slice::from_ref(&target), epoch, How::Reached);
         if self.log {
             eprintln!("[cluster: connected to member {} at {target}]", &id[..id.len().min(8)]);
