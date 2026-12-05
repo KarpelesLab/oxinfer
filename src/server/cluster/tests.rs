@@ -1023,6 +1023,70 @@ fn a_model_is_split_where_its_files_are() {
     std::fs::remove_dir_all(&base).ok();
 }
 
+/// A request for a model split between two members, asked of a third while the front's load is
+/// still under way (its polls say it is the front, not yet that the model is loaded): it goes
+/// to the front and waits for the load there, not to the other member, which would load the
+/// model whole and refuse it for want of memory.
+#[test]
+fn a_request_goes_to_the_front_of_a_split_that_loads() {
+    use super::super::watch::{Hang, Point};
+    let base = state_dir("split-loading");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join("q");
+    crate::qwen::tiny::write(&dir, false, false).unwrap();
+    let m = dir.display().to_string();
+    let with_files = format!("memory_gb=0.7; model=q={m},device=cpu,memory_gb=1,prompt_cache=none");
+    let a = node("a", &with_files);
+    let b = node("b", &with_files);
+    let c = node(
+        "c",
+        &format!("auto_models=1; memory_gb=8; cache_dir={}", base.join("cache-empty").display()),
+    );
+    b.join(&a);
+    c.join(&a);
+    wait_for("the three see each other", || {
+        up(&a, &b) && up(&b, &a) && up(&a, &c) && up(&c, &a) && up(&b, &c) && up(&c, &b)
+    });
+    wait_for("a knows what b lists", || {
+        model_of(&catalogue(&a), "q").is_some_and(|x| x["disk"].as_array().unwrap().len() == 2)
+    });
+    // a's chat requests wait before they load the model, until let go.
+    *super::lock(&a.api.hang) = Some(Hang {
+        at: Point::Load,
+        after: 0,
+        wait: None,
+        deaf: true,
+    });
+    let addr = a.addr();
+    let first = std::thread::spawn(move || chat(addr, "q", "hello there"));
+    wait_for("a is the front of a split", || a.api.cluster.auto.front_of("q").is_some());
+    wait_for("c sees a as the front, the model not loaded yet", || {
+        model_of(&catalogue(&c), "q").is_some_and(|x| x["split"]["front"]["id"] == a.id())
+    });
+    assert!(!loaded(&a, "q"));
+    // Asked of c meanwhile: it reaches a, and waits there with the first.
+    let addr = c.addr();
+    let second = std::thread::spawn(move || chat(addr, "q", "hello there"));
+    let t0 = Instant::now();
+    while a.api.requests().len() < 2 && !second.is_finished() {
+        assert!(t0.elapsed() < Duration::from_secs(120), "c's request reaches nobody");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if second.is_finished() {
+        *super::lock(&a.api.hang) = None;
+        let (status, out) = second.join().unwrap();
+        panic!("c's request was answered elsewhere while a loads: {status} {out}");
+    }
+    *super::lock(&a.api.hang) = None;
+    let (status, out) = second.join().unwrap();
+    assert_eq!(status, 200, "{out}");
+    let (status, out) = first.join().unwrap();
+    assert_eq!(status, 200, "{out}");
+    assert!(loaded(&a, "q") && !loaded(&b, "q") && c.api.models().is_empty());
+    drop((a, b, c));
+    std::fs::remove_dir_all(&base).ok();
+}
+
 /// Two members whose memory differs: the model is cut where each holds its part (the member
 /// with less memory in front takes one layer of four, not two), and gives what one machine
 /// gives.

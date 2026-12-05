@@ -2114,7 +2114,9 @@ impl Peers {
                 .count();
             // (Those chosen for this machine that have not reached it yet count too.)
             let n = n.max(lock(&self.local).get(&model).copied().unwrap_or(0));
-            let class = class(m.loaded, n, parallel_of(api, m));
+            // (The front of a split of it, its load under way: it has the model as much as a
+            // machine that has it loaded. It would never fit here whole.)
+            let class = class(m.loaded || m.split.is_some(), n, parallel_of(api, m));
             let size = api.models.size_on_disk(&m.spec);
             let need = api.models.need_of(&m.spec);
             // (A request of it that is stuck here, or was a moment ago.)
@@ -2151,7 +2153,13 @@ impl Peers {
             let Some(m) = m else { continue };
             let Some(s) = list[i].standing(api) else { continue };
             let n = m.others(&self.me) + list[i].inflight(&model);
-            let class = class(m.loaded, n, m.parallel);
+            // A member that says it is the front of a split of the model has it, loaded or
+            // loading (it says so from the moment the split is decided, before its load ends and
+            // before its next poll says the model is loaded): the request goes there, not to a
+            // member that would load it whole (the worker that holds its last layers, say, which
+            // would refuse it for want of memory).
+            let fronted = m.entry.get("split").is_some_and(|s| !s.is_null());
+            let class = class(m.loaded || fronted, n, m.parallel);
             // (A peer that does not say, and nobody else does: as before, taken to have the
             // files and the room.)
             let size = said(m).or(known).unwrap_or(0);
