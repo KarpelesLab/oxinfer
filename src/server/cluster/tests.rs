@@ -1178,9 +1178,12 @@ fn a_split_goes_to_the_pair_with_the_best_link() {
         reverse: false,
     };
     {
+        // (The ids first: a member's state is locked to read its id, and a member reads this
+        // list under that same lock.)
+        let (ia, ib, ic) = (a.id(), b.id(), c.id());
         let mut links = super::place::TEST_LINKS.lock().unwrap();
-        links.push((a.id(), b.id(), slow));
-        links.push((a.id(), c.id(), slow));
+        links.push((ia.clone(), ib, slow));
+        links.push((ia, ic, slow));
     }
     let (front, worker) = if b.id() < c.id() { (&b, &c) } else { (&c, &b) };
     // Where a load would go, asked of a: the other two, over the link they measured.
@@ -1213,12 +1216,17 @@ fn a_split_goes_to_the_pair_with_the_best_link() {
         "{r}"
     );
     assert!(r["placement"]["line"].as_str().unwrap().contains(" over a "), "{r}");
-    // The same from the other two (each in front of its own pair when it is asked).
+    // The same from the other two (each in front of its own pair when it is asked), once each
+    // knows of a's slow links: what a member says of its links reaches the others with its next
+    // poll, and until then the link between a and the third member may read as the better one.
     for n in [&b, &c] {
-        let (_, r) = post(n.addr(), "/v1/cluster/models/place", ask.clone());
-        let o = &r["placement"]["options"][0];
         let other = if n.id() == b.id() { c.id() } else { b.id() };
-        assert!(o["members"][0]["self"] == true && o["members"][1]["id"] == other, "{r}");
+        wait_for("each of the two puts itself in front of the pair", || {
+            let (status, r) = post(n.addr(), "/v1/cluster/models/place", ask.clone());
+            assert_eq!(status, 200, "{r}");
+            let o = &r["placement"]["options"][0];
+            o["members"][0]["self"] == true && o["members"][1]["id"] == other
+        });
     }
     // A request to a: answered by the pair, with the lower node id in front.
     let (status, out) = chat(a.addr(), "q", "hello there");
