@@ -973,6 +973,15 @@ fn a_model_is_split_where_its_files_are() {
     c.join(&a);
     let all_up = |a: &Node, b: &Node, c: &Node| up(a, b) && up(b, a) && up(a, c) && up(c, a) && up(b, c) && up(c, b);
     wait_for("the three see each other", || all_up(&a, &b, &c));
+    // (The link between a and b reads the same from either end, whatever a busy machine lets
+    // each measure: either way round the pair would then be as fast, and a, asked, is in front.)
+    let (ia, ib) = (a.id(), b.id());
+    let link = super::place::Link {
+        rtt_us: 100,
+        bps: Some(1_000_000_000),
+        reverse: false,
+    };
+    super::place::TEST_LINKS.lock().unwrap().push((ia.clone(), ib.clone(), link));
     wait_for("a knows what b lists", || {
         model_of(&catalogue(&a), "q").is_some_and(|x| x["disk"].as_array().unwrap().len() == 2)
     });
@@ -1019,6 +1028,7 @@ fn a_model_is_split_where_its_files_are() {
     assert_eq!(status, 200, "{out}");
     assert!(a.api.cluster.auto.front_of("q2").is_some());
     assert!(loaded(&a, "q2") && c.api.models().is_empty());
+    super::place::TEST_LINKS.lock().unwrap().retain(|l| !(l.0 == ia && l.1 == ib));
     drop((a, b, c));
     std::fs::remove_dir_all(&base).ok();
 }
@@ -1047,6 +1057,14 @@ fn a_request_goes_to_the_front_of_a_split_that_loads() {
     wait_for("the three see each other", || {
         up(&a, &b) && up(&b, &a) && up(&a, &c) && up(&c, &a) && up(&b, &c) && up(&c, &b)
     });
+    // (As in `a_model_is_split_where_its_files_are`: a, asked, is in front.)
+    let (ia, ib) = (a.id(), b.id());
+    let link = super::place::Link {
+        rtt_us: 100,
+        bps: Some(1_000_000_000),
+        reverse: false,
+    };
+    super::place::TEST_LINKS.lock().unwrap().push((ia.clone(), ib.clone(), link));
     wait_for("a knows what b lists", || {
         model_of(&catalogue(&a), "q").is_some_and(|x| x["disk"].as_array().unwrap().len() == 2)
     });
@@ -1083,6 +1101,7 @@ fn a_request_goes_to_the_front_of_a_split_that_loads() {
     let (status, out) = first.join().unwrap();
     assert_eq!(status, 200, "{out}");
     assert!(loaded(&a, "q") && !loaded(&b, "q") && c.api.models().is_empty());
+    super::place::TEST_LINKS.lock().unwrap().retain(|l| !(l.0 == ia && l.1 == ib));
     drop((a, b, c));
     std::fs::remove_dir_all(&base).ok();
 }
