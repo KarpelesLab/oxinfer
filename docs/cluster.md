@@ -572,13 +572,45 @@ cost = seconds until it can answer + work / speed
   The figures behind a speed, in the order they are preferred: the tokens per second this
   model **reached on that member** since it started (`load.models.ID.peak_tokens_per_sec`);
   the rates the member **measured** of its own CPU kernels (below); its **hardware** alone
-  (the reference rates scaled by its cores, a guess). A GPU cannot be timed without loading a
-  model: its rates are those of one reference device per backend (an RTX 5080, an M5 Max),
-  whatever the member's device is. A model in the catalog has its bytes per token and layers
-  from there; any other is taken to read 93% of its weights per token (10% for a mixture of
-  experts the catalog knows). A model larger than a discrete card's memory, a GGUF on CUDA,
-  and a model with `device=cpu` are estimated on that member's CPU. What a member already
-  runs divides its speed (by one plus its requests).
+  (the reference rates scaled by its cores, a guess). A model in the catalog has its bytes per
+  token and layers from there; any other is taken to read 93% of its weights per token (10%
+  for a mixture of experts the catalog knows). What a member already runs divides its speed
+  (by one plus its requests).
+
+  **A GPU** cannot be timed without loading a model: its rates are those measured on one
+  reference device per backend (an RTX 5080 for CUDA, an M5 Max for Metal), **scaled by the
+  device's memory bandwidth over the reference's** (decoding reads every weight once a token:
+  it is bound by the memory). The bandwidth is what the member says (`device.bandwidth_gbps`
+  of its state), else the maker's published figure for the device's name
+  (`advisor::GPU_BANDWIDTH`: RTX PRO 6000 1792 GB/s, RTX 5090 1792, RTX 5080 960, L40S 864,
+  DGX Spark's GB10 273, M3 Ultra 819, M4 Max 546, and the other current NVIDIA and Apple
+  devices; the M5 Pro and Max figures are the M5's doubled and quadrupled, not checked). The
+  basis then says `bandwidth` (`reference` on the reference device itself); a device the
+  table does not name keeps the reference's rates (`estimated`), as before. A member of this
+  version publishes its table's figure for its own device; a figure measured on the device
+  would take its place there (not done). The GGUF rates of CUDA are from one measurement on an
+  RTX PRO 6000 (Qwen3-8B `Q4_K_M` at 169 tokens/s), brought to the 5080 by the bandwidths;
+  that estimate is checked by a test to be within a third of it (it gives about 150).
+
+  **Whether the model decodes on that GPU at all**: only where the backend has a decode plan
+  for the model's family and reads its weights' format; elsewhere the GPU takes the prompt's
+  matmuls and the tokens are decoded on the CPU, and the model is estimated at the CPU's
+  speed (`advisor::family_decodes`, kept with the plan builders): CUDA and Metal decode Llama 3,
+  Qwen3 / 3.5 / 3.6 / 3.8, Qwen4 and Qwen4-Exp, Gemma 3 / 4, Granite 4 and Inkling-2; Metal
+  alone Nemotron-H and DeepSeek V4.1; neither GLM-5.3, Kimi, LongCat, MiniMax, Mistral Large 4,
+  DeepSeek V4.0, ERNIE, Qwen2 / 2.5-VL, LFM3, Raon, Ripple (Ergo runs on the CPU alone);
+  Vulkan decodes none. The family is the checkpoint's `model_type` when a member that has its
+  files says it (`arch` of its listed models and of its cache's entries), else read from the
+  model's name; a family the table does not know is taken to decode on the GPU, as before.
+  CUDA reads GGUF weights but the ternary types (Bonsai), no FP8 or NVFP4; it decodes mixtures
+  of experts. A model larger than a discrete card's memory (or, on a DGX Spark, than half of
+  it: the device keeps its own copy) and a model with `device=cpu` are estimated on the CPU.
+
+  **A discrete GPU in use**: a member says the card's free memory (`device.vram_free`) and
+  what each of its loaded models took there (`models[].vram`). A model that does not fit in
+  the free memory and what its idle models took (with 2 GB to spare for its context) would be
+  declined by the card: it is estimated on that member's CPU, and its row says `its GPU's
+  memory is held by models in use`. Idle models there are unloaded for it, as before.
 - **A split** runs at `1 / (share x time on the front + (1 - share) x time on the other +
   time on the link)`, where the link's time per token is its round trip plus a megabyte (the
   logits coming back) at its measured rate, **between those two members**; its cost is
@@ -613,7 +645,11 @@ links to each (both round trips, the slower rate); the protocol is unchanged.
 **Memory.** A member's room is its `memory.free` less the loads that run there (their memory
 is not in `free` before they end). A model larger than the room is still a place when idle
 models can be unloaded for it (the cost of reading them back is added); larger than the
-budget, never. On top of the weights nothing is counted for the context and the working
+budget, never. An idle model used in the last 10 minutes (`models[].idle_secs` of the
+member's state) is unloaded last (least recently used first, as the registry does), and
+unloading it costs its reading back and 60 s more (its user waits for it: a weight, not a
+measurement), in the memory and on a discrete card alike: a member where nothing someone
+uses would go is taken before one where it would. On top of the weights nothing is counted for the context and the working
 memory: the budget is the server's (`--memory-gb`), as before.
 
 **What a member cannot unload counts, everywhere.** The models a request is using, a load
@@ -680,7 +716,7 @@ The same is `placement` of `GET /v1/cluster/models` (per model) and of `POST
 other one, in one line), `compute`, `need`, `token_bytes`, `token_bytes_known`, and `options[]`, best
 first, each with `members`, `how`, `split`, `share` (the front's), `tokens_per_sec` (or
 `relative_speed` for a compute-bound model), `ready_secs`, `cost_secs`, `device`, `basis`
-(`observed`, `measured`, `reference`, `estimated`), `fetch_bytes`, `evict_bytes`, `link`
+(`observed`, `measured`, `reference`, `bandwidth`, `estimated`), `fetch_bytes`, `evict_bytes`, `link`
 (`rtt_us`, `bytes_per_sec`, `reverse`, `per_token_ms`, `measured`: by one of the two),
 `by_hand` and `why`. `OXINFER_PEER_DEBUG=1` prints the line for each request that had a
 choice (not run).
@@ -704,9 +740,10 @@ Everything here ran on one machine. On the real cluster, with `oxinfer cluster p
   `load.models.ID.peak_tokens_per_sec` once it ran there (the option then says `observed`).
   The fit behind it ([`oxinfer --models`](cli.md)) was made on one x86 machine; a machine
   with unified memory may be far from it.
-- The GPU estimates (basis `estimated`: another device than the reference) against a run on
-  each GPU. A 121 GB machine with a CUDA GPU in unified memory is taken to hold on its GPU
-  only what fits twice in its memory, and to be as fast there as an RTX 5080.
+- The GPU estimates (basis `bandwidth`: the reference's rates scaled by the device's
+  bandwidth) against a run on each GPU: the RTX PRO 6000, the L40S, a DGX Spark, the M3
+  Ultra. A 121 GB machine with a CUDA GPU in unified memory is taken to hold on its GPU only
+  what fits twice in its memory, and to run at 273/960 of an RTX 5080 there.
 - A split's `tokens_per_sec` and `link.per_token_ms` for GLM-5.3-Flash `Q4_K` on the two
   machines of the direct link, against the 7.1 tokens/s and 2.0-2.5 ms measured
   [there](#on-two-sparks), and that the pair named is the one on the direct link from every

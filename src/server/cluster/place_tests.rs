@@ -168,7 +168,8 @@ fn a_download_to_a_faster_member_is_weighed() {
 }
 
 /// Two members have the files and the room: the faster one for this model, which is not the
-/// same member for every model (a GGUF decodes on the CPU of a CUDA machine).
+/// same member for every model (a Nemotron-H decodes on the CPU of a CUDA machine, on the GPU
+/// of a Mac).
 #[test]
 fn the_faster_member_for_this_model() {
     let mut n = vec![mac(), pc()];
@@ -181,12 +182,19 @@ fn the_faster_member_for_this_model() {
         assert_eq!(place_of(&opts, &n), ["pc"], "{l}");
         assert_eq!(chosen(&opts).unwrap().device, "cuda");
     }
-    // A GGUF of the same size: Metal decodes it, CUDA does not (the PC's CPU would).
+    // A GGUF of the same size: both GPUs decode it, the discrete one faster.
     let gguf = chat("org/dense-20b-GGUF:Q4_K_M", 20);
+    let (opts, l) = pick(&gguf, &n, 0, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["pc"], "{l}");
+    assert!(l.starts_with("pc (cuda)") && l.contains("alternative mac (metal)"), "{l}");
+    // A family CUDA has no decode plan for: Metal decodes it, the PC's CPU would.
+    let gguf = chat("nvidia/Nemotron-dense-20b-GGUF:Q4_K_M", 20);
     for me in 0..2 {
         let (opts, l) = pick(&gguf, &n, me, Purpose::Request);
         assert_eq!(place_of(&opts, &n), ["mac"], "{l}");
         assert!(l.starts_with("mac (metal)") && l.contains("alternative pc (cpu)"), "{l}");
+        let on_pc = opts.iter().find(|o| o.at == 1).unwrap();
+        assert!(on_pc.why.contains("cuda has no GPU decode plan for this model"), "{}", on_pc.why);
     }
     // Larger than the card's memory: the PC decodes it on its CPU, and the Mac takes it.
     let big = chat("org/dense-60b", 60);
@@ -537,12 +545,15 @@ fn a_small_model_stays_near() {
     assert_eq!(place_of(&opts, &n), ["spark-b"], "{l}");
     let (opts, l) = pick(&m, &n, 2, Purpose::Request);
     assert!(["spark-b", "pc"].contains(&place_of(&opts, &n)[0].as_str()), "{l}");
-    // A member too slow for it passes it to one that is fast enough, however near it is.
+    // A member too slow for it passes it to one that is fast enough, however near it is (the
+    // PC without its GPU here: a slow CPU alone).
     with_files(&mut n, &[0, 1, 2, 3, 4], GB);
     n[3].cpu_rates = rates(0.05);
+    let gpu = n[3].gpu.take();
     let (opts, l) = pick(&m, &n, 3, Purpose::Request);
     assert_ne!(place_of(&opts, &n), ["pc"], "{l}");
     n[3].cpu_rates = rates(0.3);
+    n[3].gpu = gpu;
     // Only far away: still there rather than fetched, for a request.
     with_files(&mut n, &[4], GB);
     let (opts, l) = pick(&m, &n, 0, Purpose::Request);
@@ -694,5 +705,395 @@ fn a_model_larger_than_every_member() {
         assert!(chosen(&opts).is_none() && opts.iter().all(|o| !o.feasible), "{l}");
         let there = opts.iter().find(|o| o.at == 0 && o.with.is_none()).unwrap();
         assert!(there.never && there.why.contains("more than its memory"), "{}", there.why);
+    }
+}
+
+// ---- the cluster this was tuned on --------------------------------------------------------------
+//
+// The members as they describe themselves, from their hardware as read on 2026-12-05
+// (`nvidia-smi`, `free -b`, `nproc`, `sysctl`) and the CPU rates three of them measured
+// (their `speed.json`); gpujp's from its member list (no access to it). Their states are built
+// as a member sends them, so that what is read of them is checked too.
+
+const MIB: u64 = 1 << 20;
+
+/// What `calibrate` gave on shiro (96 threads of a Threadripper PRO 9995WX) and on a DGX Spark.
+const SHIRO_RATES: [f64; 7] = [112.9, 100.3, 118.9, 110.7, 64.7, 113.0, 130.5];
+const SPARK_RATES: [f64; 7] = [127.5, 136.1, 148.2, 133.0, 136.0, 138.1, 132.3];
+
+/// A member's state (`GET /v1/cluster`) as oxinfer 0.0.34 sends it: its device, its memory (the
+/// budget is 80% of it), its CPU rates when it measured them, and its loaded models.
+fn state(name: &str, backend: &str, gpu: (&str, u64, bool), cores: u64, total: u64, rates: Option<[f64; 7]>) -> serde_json::Value {
+    let budget = total / 10 * 8;
+    let (gname, vram, unified) = gpu;
+    let own = (!unified).then_some(vram);
+    json!({
+        "version": "0.0.34",
+        "node": {"name": name, "draining": false},
+        "device": {
+            "backend": backend,
+            "name": gname,
+            "unified": unified,
+            "vram_total": own,
+            "vram_free": own.map(|v| v - 2 * GB),
+            "cores": cores,
+            "bandwidth_gbps": advisor::gpu_bandwidth(gname),
+        },
+        "memory": {"budget": budget, "free": budget, "total": total, "held": 0, "limit": total - 4 * GB},
+        "load": {"requests": 0},
+        "speed": rates.map(|r| json!({"cpu_gbps": r})),
+        "models": [],
+    })
+}
+
+fn real(id: &str, raw: &serde_json::Value) -> Node {
+    let mut n = Node::of(id, raw, true);
+    n.hosts = true;
+    n
+}
+
+/// shiro, spark-06e0, spark-4361, gpujp, the Mac Studio, mizuki: their states.
+fn real_states() -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        (
+            "a1",
+            state(
+                "shiro",
+                "cuda",
+                ("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 97_887 * MIB, false),
+                192,
+                269_526_294_528,
+                Some(SHIRO_RATES),
+            ),
+        ),
+        (
+            "b2",
+            state(
+                "spark-06e0",
+                "cuda",
+                ("NVIDIA GB10", 0, true),
+                20,
+                130_663_002_112,
+                Some(SPARK_RATES),
+            ),
+        ),
+        (
+            "c3",
+            state(
+                "spark-4361",
+                "cuda",
+                ("NVIDIA GB10", 0, true),
+                20,
+                130_663_231_488,
+                Some(SPARK_RATES),
+            ),
+        ),
+        // (Its member list: CUDA, an L40S of 48 GB, 48 cores, 135 GB, 108 GB for models.)
+        (
+            "d4",
+            state("gpujp", "cuda", ("NVIDIA L40S", 46_068 * MIB, false), 48, 135 * GB, None),
+        ),
+        (
+            "e5",
+            state("Marks-Mac-Studio", "metal", ("Apple M3 Ultra", 0, true), 32, 103_079_215_104, None),
+        ),
+        // (The machine the CPU estimates were fitted on: its rates are the reference's.)
+        (
+            "f6",
+            state(
+                "mizuki",
+                "cuda",
+                ("NVIDIA GeForce RTX 5080", 16_303 * MIB, false),
+                64,
+                134_368_776_192,
+                Some(advisor::REF_CPU_RATES),
+            ),
+        ),
+    ]
+}
+
+/// Their links: shiro, the Sparks, the Mac and mizuki on one LAN (the Sparks also on their own
+/// cable), gpujp far away and reached only by the links it opens itself.
+fn real_links(n: &mut [Node]) {
+    link(n, 1, 2, 200, 1_500_000_000, false);
+    for (a, b) in [(0, 1), (0, 2), (0, 4), (0, 5), (1, 4), (1, 5), (2, 4), (2, 5), (4, 5)] {
+        link(n, a, b, 400, 1_100_000_000, false);
+    }
+    for a in [0, 1, 2, 4, 5] {
+        link(n, a, 3, 30_000, 12_000_000, true);
+    }
+}
+
+fn real_cluster_of(states: &[(&str, serde_json::Value)], files: u64) -> Vec<Node> {
+    let mut n: Vec<Node> = states.iter().map(|(id, raw)| real(id, raw)).collect();
+    real_links(&mut n);
+    for x in &mut n {
+        x.files = Some(files);
+    }
+    n
+}
+
+fn real_cluster(files: u64) -> Vec<Node> {
+    real_cluster_of(&real_states(), files)
+}
+
+/// The estimate of the whole model on member `name`.
+fn est(opts: &[Opt], nodes: &[Node], name: &str) -> f64 {
+    opts.iter()
+        .find(|o| o.with.is_none() && nodes[o.at].name == name)
+        .map_or(0.0, |o| o.speed)
+}
+
+fn on<'a>(opts: &'a [Opt], nodes: &[Node], name: &str) -> &'a Opt {
+    opts.iter().find(|o| o.with.is_none() && nodes[o.at].name == name).unwrap()
+}
+
+fn dense_32b_q8() -> Model {
+    Model::new(
+        "Qwen/Qwen3-32B",
+        Some("chat"),
+        &[("quant".into(), "q8".into())],
+        66 * GB,
+        35 * GB,
+        true,
+    )
+}
+
+/// The GPUs' figures: the bandwidth table names each of these devices, and the estimates go as
+/// the bandwidths go (a Spark is not taken for a desktop card, an RTX PRO 6000 not for a 5080).
+#[test]
+fn the_real_devices_by_bandwidth() {
+    for (name, want) in [
+        ("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 1792.0),
+        ("NVIDIA GB10", 273.0),
+        ("NVIDIA L40S", 864.0),
+        ("NVIDIA GeForce RTX 5080", 960.0),
+        ("Apple M3 Ultra", 819.0),
+        ("Apple M5 Max", 614.0),
+        ("NVIDIA L4", 300.0),
+        ("NVIDIA RTX 6000 Ada Generation", 960.0),
+        ("NVIDIA A10", 600.0),
+        ("NVIDIA A100-SXM4-80GB", 1935.0),
+    ] {
+        assert_eq!(advisor::gpu_bandwidth(name), Some(want), "{name}");
+    }
+    assert_eq!(advisor::gpu_bandwidth("Some New Card"), None);
+    // A dense 8B in Q8 that every GPU holds: the order is the bandwidths' order.
+    let m = Model::new(
+        "Qwen/Qwen3-8B",
+        Some("chat"),
+        &[("quant".into(), "q8".into())],
+        17 * GB,
+        9 * GB,
+        true,
+    );
+    let n = real_cluster(17 * GB);
+    let (opts, l) = pick(&m, &n, 5, Purpose::Load);
+    let s = |x: &str| est(&opts, &n, x);
+    assert!(
+        s("shiro") > s("mizuki") && s("mizuki") > s("gpujp") && s("gpujp") > s("spark-06e0"),
+        "{l}"
+    );
+    assert!(s("Marks-Mac-Studio") > s("spark-06e0"), "{l}");
+    // (Roughly the bandwidths' ratio, the layers' fixed cost aside.)
+    let r = s("shiro") / s("mizuki");
+    assert!((1.3..1.9).contains(&r), "{r}");
+    let o = on(&opts, &n, "shiro");
+    assert_eq!((o.device, o.basis), ("cuda", Basis::Bandwidth));
+    // mizuki's 5080 is the reference device itself.
+    assert_eq!(on(&opts, &n, "mizuki").basis, Basis::Reference);
+    // Qwen3-8B Q4_K_M on the RTX PRO 6000 was measured at 169 tok/s (commit e7c05c3): the
+    // estimate is within a third of it.
+    let q = chat("Qwen/Qwen3-8B-GGUF:Q4_K_M", 5);
+    let n = real_cluster(5 * GB);
+    let (opts, _) = pick(&q, &n, 0, Purpose::Load);
+    let s = est(&opts, &n, "shiro");
+    assert!((113.0..225.0).contains(&s), "{s}");
+}
+
+/// A 35 GB model: shiro's GPU, whoever is asked, and the rest in the order of their speeds;
+/// what is shown names the device and what the figure rests on.
+#[test]
+fn a_35_gb_model_goes_to_the_rtx_pro_6000() {
+    let m = dense_32b_q8();
+    let n = real_cluster(66 * GB);
+    for me in 0..n.len() {
+        for purpose in [Purpose::Request, Purpose::Load] {
+            let (opts, l) = pick(&m, &n, me, purpose);
+            assert_eq!(place_of(&opts, &n), ["shiro"], "{l}");
+            assert!(l.starts_with("shiro (cuda)"), "{l}");
+        }
+    }
+    let (opts, l) = pick(&m, &n, 0, Purpose::Load);
+    let s = |x: &str| est(&opts, &n, x);
+    // gpujp's L40S holds it too, at half the bandwidth; mizuki's 5080 does not (its CPU).
+    assert!(s("gpujp") < s("shiro") / 1.6 && s("gpujp") > s("spark-06e0"), "{l}");
+    let mizuki = on(&opts, &n, "mizuki");
+    assert!(
+        mizuki.device == "cpu" && mizuki.why.contains("larger than its GPU's memory"),
+        "{}",
+        mizuki.why
+    );
+    let r = report(&m, &opts, &n, 0, &POLICY);
+    assert_eq!(r["options"][0]["basis"], "bandwidth");
+    assert_eq!(r["options"][0]["device"], "cuda");
+}
+
+/// shiro's GPU holds an 80 GB model a request uses: a 35 GB model goes to the next fastest
+/// (gpujp's L40S, which holds it), and shiro's row says why. Once the 80 GB model is idle,
+/// shiro again (it would be unloaded), at a cost when it was used a moment ago.
+#[test]
+fn a_busy_rtx_pro_6000_passes_to_the_next() {
+    let m = dense_32b_q8();
+    let mut states = real_states();
+    {
+        let shiro = &mut states[0].1;
+        shiro["models"] = json!([{"id": "big", "loaded": true, "memory": 80 * GB, "vram": 80 * GB, "requests": 1, "idle_secs": 0}]);
+        shiro["device"]["vram_free"] = json!(97_887 * MIB - 82 * GB);
+        let budget = shiro["memory"]["budget"].as_u64().unwrap();
+        shiro["memory"]["free"] = json!(budget - 80 * GB);
+        shiro["memory"]["held"] = json!(80 * GB);
+    }
+    let n = real_cluster_of(&states, 66 * GB);
+    assert!(n[0].gpu_held(35 * GB, &POLICY));
+    for me in 0..n.len() {
+        let (opts, l) = pick(&m, &n, me, Purpose::Request);
+        assert_eq!(place_of(&opts, &n), ["gpujp"], "{l}");
+        assert!(l.starts_with("gpujp (cuda)"), "{l}");
+    }
+    let (opts, _) = pick(&m, &n, 0, Purpose::Request);
+    let o = on(&opts, &n, "shiro");
+    assert!(
+        o.device == "cpu" && o.why.contains("its GPU's memory is held by models in use"),
+        "{}",
+        o.why
+    );
+    // The 80 GB model is idle now: unloaded for it, shiro again.
+    states[0].1["models"][0]["requests"] = json!(0);
+    states[0].1["models"][0]["idle_secs"] = json!(3600);
+    states[0].1["memory"]["held"] = json!(0);
+    let n = real_cluster_of(&states, 66 * GB);
+    assert!(!n[0].gpu_held(35 * GB, &POLICY) && n[0].vram_idle == 80 * GB && n[0].recent == 0);
+    let (opts, l) = pick(&m, &n, 3, Purpose::Request);
+    assert_eq!(place_of(&opts, &n), ["shiro"], "{l}");
+    // Idle, but used a minute ago: unloading it costs its user a reload, which counts.
+    states[0].1["models"][0]["idle_secs"] = json!(60);
+    let n2 = real_cluster_of(&states, 66 * GB);
+    assert_eq!(n2[0].recent, 80 * GB);
+    let (opts2, l2) = pick(&m, &n2, 3, Purpose::Request);
+    let (a, b) = (on(&opts, &n, "shiro"), on(&opts2, &n2, "shiro"));
+    assert!(
+        b.ready_s >= a.ready_s + POLICY.recent_evict_s,
+        "{} vs {}: {l2}",
+        b.ready_s,
+        a.ready_s
+    );
+}
+
+/// A model of 120 GB: no GPU of the cluster holds it whole (shiro's 96 GB card; a Spark's
+/// device copy beside the host's), so it decodes on a CPU or across two members, and no
+/// estimate counts on a GPU that does not hold it.
+#[test]
+fn a_120_gb_model_is_on_a_cpu_or_split() {
+    let m = chat("org/dense-120b", 120);
+    let mut n = real_cluster(120 * GB);
+    let (opts, l) = pick(&m, &n, 0, Purpose::Request);
+    let o = chosen(&opts).expect("a placement");
+    assert!(o.device == "cpu" || o.with.is_some(), "{l}");
+    for x in opts.iter().filter(|x| x.feasible && x.with.is_none()) {
+        assert_eq!(x.device, "cpu", "{}: {}", n[x.at].name, x.why);
+    }
+    // The Sparks hold it as a pair (104 GB each for models): with the others away, the split.
+    for i in [0, 3, 4, 5] {
+        n[i].usable = false;
+    }
+    let (opts, l) = pick(&m, &n, 1, Purpose::Request);
+    let mut pair = place_of(&opts, &n);
+    pair.sort();
+    assert_eq!(pair, ["spark-06e0", "spark-4361"], "{l}");
+}
+
+/// A family CUDA has no decode plan for (GLM-5.3: prompt matmuls only) is not estimated at a
+/// CUDA GPU's speed, even where it fits: shiro's figure is its CPU's, and the Mac, whose Metal
+/// has no plan for it either, is a CPU too.
+#[test]
+fn a_family_without_a_cuda_plan_is_a_cpu_figure() {
+    let m = chat("zai-org/GLM-5.3-Air-GGUF:Q4_K_M", 40);
+    let n = real_cluster(40 * GB);
+    let (opts, l) = pick(&m, &n, 0, Purpose::Request);
+    for o in opts.iter().filter(|o| o.with.is_none()) {
+        assert_eq!(o.device, "cpu", "{}: {l}", n[o.at].name);
+    }
+    let o = on(&opts, &n, "shiro");
+    assert!(o.why.contains("cuda has no GPU decode plan"), "{}", o.why);
+    // By the architecture a member says, whatever the name: a GLM-5.3 checkpoint does not
+    // decode on the GPU, a Qwen3 one does.
+    let mut named = Model::new("/models/mystery", Some("chat"), &[], 40 * GB, 40 * GB, false);
+    named.arch = Some("glm_moe_dsa".into());
+    let (opts, _) = pick(&named, &n, 0, Purpose::Request);
+    assert_eq!(on(&opts, &n, "shiro").device, "cpu");
+    named.arch = Some("qwen3".into());
+    let (opts, _) = pick(&named, &n, 0, Purpose::Request);
+    assert_eq!(on(&opts, &n, "shiro").device, "cuda");
+    // Qwen4 decodes on CUDA since 7245034; Nemotron-H on Metal only; Vulkan has no plan.
+    assert_eq!(advisor::family_decodes(GpuKind::Cuda, Some("qwen4_moe"), ""), Some(true));
+    assert_eq!(advisor::family_decodes(GpuKind::Cuda, Some("nemotron_h"), ""), Some(false));
+    assert_eq!(advisor::family_decodes(GpuKind::Metal, Some("nemotron_h"), ""), Some(true));
+    assert_eq!(advisor::family_decodes(GpuKind::Vulkan, Some("qwen3"), ""), Some(false));
+    assert_eq!(advisor::family_decodes(GpuKind::Cuda, None, "org/brand-new-arch"), None);
+}
+
+/// A small model stays on the member asked, whichever it is: it is fast enough everywhere.
+#[test]
+fn a_small_model_stays_where_asked_on_the_real_cluster() {
+    let m = chat("bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M", 1);
+    let n = real_cluster(GB);
+    for me in 0..n.len() {
+        let (opts, l) = pick(&m, &n, me, Purpose::Request);
+        assert_eq!(place_of(&opts, &n), [n[me].name.clone()], "{l}");
+    }
+}
+
+/// The table of what each member is chosen for, printed (`--nocapture`) for the docs: each
+/// model, with what a request holds on shiro's GPU.
+#[test]
+fn the_real_cluster_decisions() {
+    let cases: Vec<(&str, Model, u64)> = vec![
+        ("8B bf16 (17 GB)", chat("Qwen/Qwen3-8B", 17), 0),
+        ("32B q8 (35 GB)", dense_32b_q8(), 0),
+        ("32B q8, shiro's GPU busy", dense_32b_q8(), 80 * GB),
+        ("GLM-5.3 Air Q4_K_M (40 GB)", chat("zai-org/GLM-5.3-Air-GGUF:Q4_K_M", 40), 0),
+        (
+            "Gemma 4 26B-A4B 4-bit (15 GB)",
+            chat("mlx-community/gemma-4-26b-a4b-it-4bit", 15),
+            0,
+        ),
+        (
+            "dense 70B q8 (75 GB)",
+            Model::new(
+                "org/llama-3.3-70b",
+                Some("chat"),
+                &[("quant".into(), "q8".into())],
+                140 * GB,
+                75 * GB,
+                true,
+            ),
+            0,
+        ),
+        ("dense 120B bf16", chat("org/dense-120b", 120), 0),
+        ("GLM-5.3-Flash Q4_K (181 GB)", chat("ggml-org/GLM-5.3-Flash-GGUF:Q4_K", 181), 0),
+    ];
+    for (label, m, busy) in cases {
+        let mut states = real_states();
+        if busy > 0 {
+            let s = &mut states[0].1;
+            s["models"] = json!([{"id": "big", "loaded": true, "memory": busy, "vram": busy, "requests": 1}]);
+            s["device"]["vram_free"] = json!(s["device"]["vram_total"].as_u64().unwrap().saturating_sub(busy + 2 * GB));
+            s["memory"]["held"] = json!(busy);
+        }
+        let n = real_cluster_of(&states, m.files);
+        let opts = rank(&m, &n, 0, Purpose::Request, &POLICY);
+        eprintln!("| {label} | {} |", line(&m, &opts, &n, &POLICY));
+        assert!(chosen(&opts).is_some(), "{label}");
     }
 }

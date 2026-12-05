@@ -2393,7 +2393,10 @@ impl Peers {
         let files = nodes.iter().filter_map(|n| n.files).max().unwrap_or(0);
         let need = nodes.iter().filter_map(|n| n.need).max().unwrap_or(0);
         let fetched = super::registry::auto_name(super::web::base_of(&source));
-        let about = place::Model::new(&source, kind.as_deref(), &options, files, need, fetched);
+        let mut about = place::Model::new(&source, kind.as_deref(), &options, files, need, fetched);
+        about.arch = std::iter::once(mine.clone())
+            .chain(list.iter().filter_map(|p| p.raw()))
+            .find_map(|raw| place::arch_in(&raw, model, &source));
         let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
         if std::env::var_os("OXINFER_PEER_DEBUG").is_some() {
             eprintln!("[peers: {model}: {}]", place::line(&about, &opts, &nodes, &place::POLICY));
@@ -2459,7 +2462,10 @@ impl Peers {
             Some("chat" | "completion") => Some("chat".to_string()),
             k => k.map(str::to_string),
         });
-        let about = place::Model::new(model, kind.as_deref(), &[], need, need, true);
+        let mut about = place::Model::new(model, kind.as_deref(), &[], need, need, true);
+        about.arch = std::iter::once(mine.clone())
+            .chain(list.iter().filter_map(|p| p.raw()))
+            .find_map(|raw| place::arch_in(&raw, model, model));
         let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
         if std::env::var_os("OXINFER_PEER_DEBUG").is_some() {
             eprintln!("[peers: {model}: {}]", place::line(&about, &opts, &nodes, &place::POLICY));
@@ -2804,6 +2810,8 @@ pub(crate) fn node_json(api: &Api) -> Value {
                     .collect::<serde_json::Map<_, _>>()
             );
             m["device"] = json!(s.details.as_ref().and_then(|d| d.device.clone()));
+            // (Its architecture, for the placement: which GPU backends decode it.)
+            m["arch"] = json!(s.details.as_ref().and_then(|d| d.model_type.clone()));
             // For the other members' model lists: where a load by hand stands.
             let (state, load) = super::web::load_state(api, s);
             m["state"] = json!(state);
@@ -2835,6 +2843,11 @@ pub(crate) fn node_json(api: &Api) -> Value {
         m["forwarded"] = Value::Object(by);
         m["parallel"] = json!(st.map_or(1, |s| parallel_of(api, s)));
         m["memory"] = json!(st.map_or(0, |s| s.bytes));
+        // For the placement: the device memory it took (a discrete GPU), how long since it was
+        // last used (unloading what someone uses costs more), its requests waiting for a session.
+        m["vram"] = json!(st.map_or(0, |s| s.vram));
+        m["idle_secs"] = json!(st.map_or(0, |s| s.idle_secs.round() as u64));
+        m["queued"] = json!(here().filter(|r| r.stage == activity::Stage::Queued).count());
     }
     let mut node = json!({
         "object": "cluster.node",

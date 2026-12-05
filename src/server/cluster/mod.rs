@@ -2808,8 +2808,11 @@ impl Cluster {
             // (The kind, for the other members' pickers: a look at its configuration.)
             let kind = super::web::cache_kind(&e);
             let audio_out = super::web::speaks(&e.path);
+            // (Its architecture, for the placement: which GPU backends decode it,
+            // [`crate::advisor::family_decodes`].)
+            let arch = (kind == Some("chat")).then(|| arch_of(&e)).flatten();
             for spec in e.specs() {
-                out.push(json!({"model": spec, "bytes": e.bytes, "name": e.name, "kind": kind, "audio_out": audio_out}));
+                out.push(json!({"model": spec, "bytes": e.bytes, "name": e.name, "kind": kind, "audio_out": audio_out, "arch": arch}));
             }
         }
         out.truncate(512);
@@ -2881,6 +2884,9 @@ impl Cluster {
             "vram_free": dm.filter(|_| gpu.is_some_and(|g| !g.unified_memory)).map(|d| d.0),
             "cpu": plat.cpu.arch,
             "cores": plat.cpu.cores,
+            // For the placement: the GPU's memory bandwidth, GB/s (this member's table's figure
+            // for its device: [`crate::advisor::GPU_BANDWIDTH`]).
+            "bandwidth_gbps": gpu.and_then(|g| crate::advisor::gpu_bandwidth(&g.name)),
         });
         if let Some(m) = node.get_mut("memory").and_then(Value::as_object_mut) {
             m.insert("total".into(), json!(total));
@@ -3390,4 +3396,13 @@ pub fn control(server: &str, api_key: Option<&str>, method: &str, path: &str, bo
     )?;
     let v = serde_json::from_slice(&out).unwrap_or_else(|_| json!({"error": {"message": String::from_utf8_lossy(&out)}}));
     Ok((status, v))
+}
+
+/// A cache entry's `model_type` (its `config.json`, or its first GGUF file's header).
+fn arch_of(e: &crate::model_cache::Entry) -> Option<String> {
+    let path = match e.ggufs.first() {
+        Some(g) if !e.path.join("config.json").is_file() => e.path.join(g),
+        _ => e.path.clone(),
+    };
+    crate::config::model_type(&path).ok()
 }

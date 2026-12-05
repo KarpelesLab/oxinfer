@@ -286,7 +286,11 @@ fn places(seats: &[Seat], q: &Query) -> Ranked {
     // A member without the files takes what it takes where they are.
     let known = nodes.iter().filter_map(|x| x.need).max().unwrap_or(0);
     let size = nodes.iter().filter_map(|x| x.files).max().unwrap_or(0);
-    let model = place::Model::new(q.source, kind.as_deref(), q.options, size, known, fetched);
+    let mut model = place::Model::new(q.source, kind.as_deref(), q.options, size, known, fetched);
+    model.arch = seats
+        .iter()
+        .filter_map(|s| s.raw())
+        .find_map(|raw| place::arch_in(raw, q.id, files_of).or_else(|| place::arch_in(raw, q.id, q.source)));
     // (This member is the first seat, and always answers.)
     let opts = place::rank(&model, &nodes, 0, q.purpose, &place::POLICY);
     let mut out: Vec<Place> = Vec::new();

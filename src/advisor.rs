@@ -1218,7 +1218,10 @@ pub struct GpuRef {
 }
 
 /// - CUDA: an RTX 5080, 200 greedy tokens of Qwen3.5-0.8B and 9B (bf16, q8, q4) and Qwen3-4B
-///   4-bit; GGUF files and Gemma 4 26B-A4B decoded at the CPU's speed there.
+///   4-bit (when GGUF files and mixtures of experts decoded at the CPU's speed there). The GGUF
+///   rates are from an RTX PRO 6000 (Qwen3-8B Q4_K_M at 169 tok/s, commit e7c05c3: about 1.2
+///   TB/s of its 1.8) brought to the 5080 by the two cards' bandwidths ([`GPU_BANDWIDTH`]);
+///   Q8_0 and the other GGUF types were not measured and take Q4_K's figure.
 /// - Metal: the README's M5 Max table (Llama 3.2 1B Q4_K_M / Q8_0, Qwen3.5-0.8B q8).
 /// - Vulkan runs prefill matmuls only.
 pub const GPU_REFS: &[GpuRef] = &[
@@ -1226,8 +1229,8 @@ pub const GPU_REFS: &[GpuRef] = &[
         kind: GpuKind::Cuda,
         device: "RTX 5080",
         layer_ms: 0.06,
-        rates: [850.0, 740.0, 540.0, 0.0, 0.0, 0.0, 0.0],
-        moe: false,
+        rates: [850.0, 740.0, 540.0, 650.0, 650.0, 650.0, 650.0],
+        moe: true,
     },
     GpuRef {
         kind: GpuKind::Metal,
@@ -1237,6 +1240,147 @@ pub const GPU_REFS: &[GpuRef] = &[
         moe: true,
     },
 ];
+
+/// The memory bandwidth of GPUs, GB/s, as their makers publish it (not measured here): a decoded
+/// token reads every weight once, so a device's decode rate is its reference's
+/// ([`GPU_REFS`]) scaled by its bandwidth over the reference's ([`gpu_scale`]). A name matches
+/// when it holds the entry's words as a whole (`L4` is not `L40S`), the longest entry first.
+/// A unified-memory device is listed with its system memory's bandwidth.
+///
+/// The M5 Pro and M5 Max figures are the base M5's 153 GB/s doubled and quadrupled, as for
+/// the M4 and M3 lines: not checked against Apple's specification.
+pub const GPU_BANDWIDTH: &[(&str, f64)] = &[
+    // NVIDIA data centre.
+    ("GB300", 8000.0),
+    ("GB200", 8000.0),
+    ("B300", 8000.0),
+    ("B200", 8000.0),
+    ("B100", 8000.0),
+    ("GH200", 4000.0),
+    ("H200", 4800.0),
+    ("H100 NVL", 3900.0),
+    ("H100 PCIe", 2000.0),
+    ("H100", 3350.0),
+    ("H800", 3350.0),
+    ("A100", 1935.0),
+    ("A800", 1935.0),
+    ("L40S", 864.0),
+    ("L40", 864.0),
+    ("L20", 864.0),
+    ("L4", 300.0),
+    ("A40", 696.0),
+    ("A30", 933.0),
+    ("A10", 600.0),
+    ("A10G", 600.0),
+    ("T4", 320.0),
+    ("V100", 900.0),
+    // NVIDIA workstation.
+    ("RTX PRO 6000", 1792.0),
+    ("RTX PRO 5000", 1344.0),
+    ("RTX PRO 4500", 896.0),
+    ("RTX PRO 4000", 672.0),
+    ("RTX 6000 Ada", 960.0),
+    ("RTX 5000 Ada", 576.0),
+    ("RTX 4500 Ada", 432.0),
+    ("RTX 4000 Ada", 360.0),
+    ("RTX A6000", 768.0),
+    ("RTX A5000", 768.0),
+    ("RTX A4500", 640.0),
+    ("RTX A4000", 448.0),
+    ("Quadro RTX 8000", 672.0),
+    ("Quadro RTX 6000", 672.0),
+    // NVIDIA GeForce.
+    ("RTX 5090", 1792.0),
+    ("RTX 5080", 960.0),
+    ("RTX 5070 Ti", 896.0),
+    ("RTX 5070", 672.0),
+    ("RTX 5060 Ti", 448.0),
+    ("RTX 5060", 448.0),
+    ("RTX 4090", 1008.0),
+    ("RTX 4080 SUPER", 736.0),
+    ("RTX 4080", 717.0),
+    ("RTX 4070 Ti SUPER", 672.0),
+    ("RTX 4070 Ti", 504.0),
+    ("RTX 4070 SUPER", 504.0),
+    ("RTX 4070", 504.0),
+    ("RTX 4060 Ti", 288.0),
+    ("RTX 4060", 272.0),
+    ("RTX 3090 Ti", 1008.0),
+    ("RTX 3090", 936.0),
+    ("RTX 3080 Ti", 912.0),
+    ("RTX 3080", 760.0),
+    ("RTX 3070", 448.0),
+    ("RTX 3060", 360.0),
+    // NVIDIA unified memory.
+    ("GB10", 273.0),
+    ("Thor", 273.0),
+    ("AGX Orin", 205.0),
+    // Apple silicon.
+    ("M1", 68.0),
+    ("M1 Pro", 200.0),
+    ("M1 Max", 400.0),
+    ("M1 Ultra", 800.0),
+    ("M2", 100.0),
+    ("M2 Pro", 200.0),
+    ("M2 Max", 400.0),
+    ("M2 Ultra", 800.0),
+    ("M3", 100.0),
+    ("M3 Pro", 150.0),
+    ("M3 Max", 400.0),
+    ("M3 Ultra", 819.0),
+    ("M4", 120.0),
+    ("M4 Pro", 273.0),
+    ("M4 Max", 546.0),
+    ("M5", 153.0),
+    ("M5 Pro", 307.0),
+    ("M5 Max", 614.0),
+];
+
+/// Whether `name` holds `word` as whole words (case aside): `NVIDIA L40S` holds `L40S`, not `L4`.
+fn holds_words(name: &str, word: &str) -> bool {
+    let (name, word) = (name.to_ascii_uppercase(), word.to_ascii_uppercase());
+    let b = name.as_bytes();
+    let alnum = |i: usize| b.get(i).is_some_and(u8::is_ascii_alphanumeric);
+    name.match_indices(&word)
+        .any(|(i, _)| (i == 0 || !alnum(i - 1)) && !alnum(i + word.len()))
+}
+
+/// The published memory bandwidth of the GPU named `name`, GB/s ([`GPU_BANDWIDTH`]).
+pub fn gpu_bandwidth(name: &str) -> Option<f64> {
+    GPU_BANDWIDTH
+        .iter()
+        .filter(|(w, _)| holds_words(name, w))
+        .max_by_key(|(w, _)| w.len())
+        .map(|(_, b)| *b)
+}
+
+/// How a device's decode rates compare with its backend's reference ([`GPU_REFS`]): their
+/// bandwidths' ratio, from `gbps` (what the device's member says of it, a measured figure
+/// first) or [`GPU_BANDWIDTH`]. None: neither is known, and the reference's rates stand as they
+/// are (the estimate is then the reference's, for a device that may be far from it).
+pub fn gpu_scale(kind: GpuKind, name: &str, gbps: Option<f64>) -> Option<f64> {
+    let r = GPU_REFS.iter().find(|r| r.kind == kind)?;
+    let reference = gpu_bandwidth(r.device)?;
+    let own = gbps.filter(|g| g.is_finite() && *g > 0.0).or_else(|| gpu_bandwidth(name))?;
+    Some(own / reference)
+}
+
+/// [`gpu_scale`] with what it rests on: 1 and [`Basis::Reference`] on the reference device
+/// itself, the bandwidths' ratio and [`Basis::Bandwidth`] on another known one, 1 and
+/// [`Basis::OtherDevice`] on a device whose bandwidth nothing says.
+pub fn gpu_basis(kind: GpuKind, name: &str, gbps: Option<f64>) -> (f64, Basis) {
+    let Some(r) = GPU_REFS.iter().find(|r| r.kind == kind) else {
+        return (1.0, Basis::OtherDevice);
+    };
+    // (The reference device itself: its rates, whatever bandwidth its member says.)
+    if holds_words(name, r.device) {
+        return (1.0, Basis::Reference);
+    }
+    match gpu_scale(kind, name, gbps) {
+        Some(x) => (x, Basis::Bandwidth),
+        None => (1.0, Basis::OtherDevice),
+    }
+}
 
 /// Weights over this fraction of the memory are streamed from storage (the engine's rule,
 /// [`crate::stream::DeviceMemory::too_big`]).
@@ -1418,6 +1562,14 @@ impl Hardware {
         let r = GPU_REFS.iter().find(|r| r.kind == g.kind)?;
         Some((r, g.name.contains(r.device)))
     }
+
+    /// The GPU's rates over its reference's, and what that rests on ([`gpu_scale`]).
+    fn gpu_rate_scale(&self) -> (f64, Basis) {
+        match self.gpu.as_ref() {
+            Some(g) => gpu_basis(g.kind, &g.name, None),
+            None => (1.0, Basis::OtherDevice),
+        }
+    }
 }
 
 /// Where a variant decodes.
@@ -1456,6 +1608,9 @@ pub enum Basis {
     Reference,
     /// GPU rates measured on another device of the backend (named in [`GpuRef::device`]).
     OtherDevice,
+    /// GPU rates measured on another device of the backend, scaled by the two devices' memory
+    /// bandwidths ([`gpu_scale`]).
+    Bandwidth,
 }
 
 impl Basis {
@@ -1464,6 +1619,7 @@ impl Basis {
             Basis::Calibrated => "cpu-calibration",
             Basis::Reference => "gpu-reference",
             Basis::OtherDevice => "gpu-reference-other-device",
+            Basis::Bandwidth => "gpu-reference-scaled",
         }
     }
 }
@@ -1577,11 +1733,16 @@ impl Row {
                     m.layers,
                     if m.moe { CPU_MOE_LAYER_MS } else { CPU_LAYER_MS },
                 );
-                let gpu = hw.gpu_ref().and_then(|(r, same)| {
+                let (scale, scaled) = hw.gpu_rate_scale();
+                let gpu = hw.gpu_ref().and_then(|(r, _)| {
                     let g = hw.gpu.as_ref()?;
                     let fits = fits_device(g.kind, g.unified, g.memory_gb?, memory_gb);
-                    let s = speed(token_gb, r.rates[format.index()], m.layers, r.layer_ms)?;
-                    (fits && (r.moe || !m.moe)).then_some((s, if same { Basis::Reference } else { Basis::OtherDevice }))
+                    // (A family the backend has no decode plan for, a format it does not read:
+                    // the CPU decodes.)
+                    let plan = m.kind != Kind::Chat
+                        || (family_decodes(g.kind, None, m.repo) != Some(false) && gpu_takes(g.kind, format, &label, m.repo));
+                    let s = speed(token_gb, r.rates[format.index()] * scale, m.layers, r.layer_ms)?;
+                    (fits && plan && (r.moe || !m.moe)).then_some((s, scaled))
                 });
                 let (runs, tok_s, basis) = match (in_ram, gpu, cpu) {
                     (false, _, _) => (Runs::Streamed, None, None),
@@ -1788,17 +1949,65 @@ pub fn cpu_tok_s(d: &Decode, rates: &[f64; 7]) -> Option<f64> {
     speed(d.token_gb, rates[i] * CPU_FIT[i], d.layers, layer_ms)
 }
 
-/// Tokens per second of `d` decoding on a GPU of `kind` named `name` with `mem_gb` of memory
-/// (`unified`: shared with the CPU), and whether `name` is the device the rates were measured
-/// on ([`GPU_REFS`]). None when the backend does not decode that format, a mixture of experts
-/// is no faster on it, or the weights do not fit the device.
-pub fn gpu_tok_s(d: &Decode, source: &str, kind: GpuKind, name: &str, unified: bool, mem_gb: f64) -> Option<(f64, bool)> {
+/// A GPU as a cluster member describes it, for [`gpu_tok_s`].
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct GpuDevice<'a> {
+    pub kind: GpuKind,
+    pub name: &'a str,
+    /// Its memory bandwidth as its member says (None: [`GPU_BANDWIDTH`] by its name).
+    pub gbps: Option<f64>,
+    /// It shares the machine's memory.
+    pub unified: bool,
+    /// Its memory, GB.
+    pub mem_gb: f64,
+}
+
+impl<'a> GpuDevice<'a> {
+    pub fn new(kind: GpuKind, name: &'a str, gbps: Option<f64>, unified: bool, mem_gb: f64) -> Self {
+        GpuDevice {
+            kind,
+            name,
+            gbps,
+            unified,
+            mem_gb,
+        }
+    }
+}
+
+/// Tokens per second of `d` (loaded from `source`, of the family `arch` when known) decoding on
+/// the GPU `g`, and what the figure rests on ([`gpu_basis`]). None when the backend does not
+/// decode that model on the device ([`gpu_decodes`]) or the weights do not fit it.
+pub fn gpu_tok_s(d: &Decode, source: &str, arch: Option<&str>, g: &GpuDevice) -> Option<(f64, Basis)> {
+    let (kind, name, gbps, unified, mem_gb) = (g.kind, g.name, g.gbps, g.unified, g.mem_gb);
     let r = GPU_REFS.iter().find(|r| r.kind == kind)?;
-    if !gpu_takes(kind, d.format, "", source) || !fits_device(kind, unified, mem_gb, d.memory_gb) || (d.moe && !r.moe) {
+    if !gpu_decodes(kind, d, source, arch) || !fits_device(kind, unified, mem_gb, d.memory_gb) {
         return None;
     }
-    let s = speed(d.token_gb, r.rates[d.format.index()], d.layers, r.layer_ms)?;
-    Some((s, name.contains(r.device)))
+    let (scale, basis) = gpu_basis(kind, name, gbps);
+    let s = speed(d.token_gb, r.rate(d.format) * scale, d.layers, r.layer_ms)?;
+    Some((s, basis))
+}
+
+/// Whether the backend `kind` decodes the model `d` loaded from `source` whole on the GPU (a
+/// decode plan for every token): its family has a plan there ([`family_decodes`]; a family the
+/// table does not know is taken to have one, as the models that have none are listed), the
+/// backend reads its weights' format, and a mixture of experts is decoded there.
+pub fn gpu_decodes(kind: GpuKind, d: &Decode, source: &str, arch: Option<&str>) -> bool {
+    let Some(r) = GPU_REFS.iter().find(|r| r.kind == kind) else {
+        return false;
+    };
+    family_decodes(kind, arch, source) != Some(false)
+        && gpu_takes(kind, d.format, "", source)
+        && (r.moe || !d.moe)
+        && r.rate(d.format) > 0.0
+}
+
+impl GpuRef {
+    /// The rate of the reference device for weights of `format`, GB/s (0: not decoded there).
+    pub fn rate(&self, format: Format) -> f64 {
+        self.rates[format.index()]
+    }
 }
 
 /// Whether `memory_gb` of weights fit a GPU of `kind` with `mem_gb` of memory, for a model that
@@ -1892,7 +2101,7 @@ fn path_of(m: &Model) -> EnginePath {
         return EnginePath::CoreMl;
     }
     match m.kind {
-        Kind::Chat if has(&["ternary-bonsai", "flash-next", "qwen4-"]) => EnginePath::GraphMetal,
+        Kind::Chat if has(&["ternary-bonsai", "nemotron", "deepseek-v4.1"]) => EnginePath::GraphMetal,
         Kind::Chat
             if has(&[
                 "qwen3.5",
@@ -1909,6 +2118,9 @@ fn path_of(m: &Model) -> EnginePath {
                 "granite-4",
                 "twil-",
                 "minimax-h3-image-pe",
+                "flash-next",
+                "qwen4-",
+                "inkling",
             ]) =>
         {
             EnginePath::Graph
@@ -1924,20 +2136,121 @@ fn path_of(m: &Model) -> EnginePath {
 }
 
 /// Whether the backend has kernels for the bulk of the weights: Metal takes every format but
-/// NVFP4 and MXFP8 (FP8 with 128 x 128 block scales only; the ternary GGUF types too); CUDA and
-/// Vulkan take bf16 and oxinfer's / MLX's Q8 and Q4 blocks, no GGUF or FP8 (`cuda.rs` /
-/// `vulkan.rs` `upload_weight`).
+/// NVFP4 and MXFP8 (FP8 with 128 x 128 block scales only; the ternary GGUF types too); CUDA
+/// takes bf16, oxinfer's / MLX's Q8 and Q4 blocks and the GGUF types but the ternary ones
+/// (`cuda.rs`'s `gg_supported`), no FP8 or NVFP4; Vulkan bf16 and the Q8 / Q4 blocks, no GGUF
+/// or FP8 (`vulkan.rs` `upload_weight`).
 /// A GGUF file is also recognized by its repo id (entries such as the Orpheus GGUFs are listed
 /// without a fixed format).
 fn gpu_takes(kind: GpuKind, format: Format, label: &str, repo: &str) -> bool {
     if label.contains("NVFP4") || label.contains("MXFP8") {
         return false;
     }
-    let gguf = repo.to_ascii_lowercase().contains("gguf");
+    let lower = repo.to_ascii_lowercase();
+    let gguf = lower.contains("gguf") || format.ggml().is_some();
     match kind {
         GpuKind::Metal => true,
-        GpuKind::Cuda | GpuKind::Vulkan => matches!(format, Format::Bf16 | Format::Q8 | Format::Q4) && !label.contains("FP8") && !gguf,
+        GpuKind::Cuda => !label.contains("FP8") && !(gguf && ternary(&lower)) && !lower.contains("nvfp4"),
+        GpuKind::Vulkan => matches!(format, Format::Bf16 | Format::Q8 | Format::Q4) && !label.contains("FP8") && !gguf,
     }
+}
+
+/// A GGUF of the ternary / 1-bit types CUDA has no kernel for (Q2_0, PQ2_0, PTQ1_0, Q1_0: the
+/// Bonsai checkpoints), by its name.
+fn ternary(lower: &str) -> bool {
+    ["tq1", "tq2", "q1_0", "q2_0", "ternary", "bonsai"]
+        .iter()
+        .any(|t| lower.contains(t))
+}
+
+/// Whether a chat model decodes every token on a GPU of `kind` (a decode plan: `gpu::decode`),
+/// by its family: Some(true) where the backend has a plan for the family, Some(false) where only
+/// the prompt's matmuls (or nothing) run on the GPU and tokens decode on the CPU, None for a
+/// family this table does not know. `arch` is the checkpoint's `model_type` when a member that
+/// has its files says it, else the family is read from the model's name (`source`).
+///
+/// Kept with the plan builders (`qwen.rs`, `model_gpu.rs`, `qwen4exp.rs`, `nemotron.rs`,
+/// `inkling*.rs`, `deepseek41_gpu.rs`) and the backends' declines (`cuda_decode.rs`): Qwen2 /
+/// Qwen2.5-VL, LFM3, MiniMax, GLM-5.3, Kimi, LongCat, Mistral Large 4, DeepSeek V4.0, ERNIE,
+/// Raon, Ripple build no plan; CUDA declines Nemotron-H's (conv bias, sigmoid routing) and has
+/// no DeepSeek V4.1 plan, which Metal has; Ergo runs on the CPU alone; Vulkan has no decode plan.
+pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option<bool> {
+    if kind == GpuKind::Vulkan {
+        return Some(false);
+    }
+    let metal = kind == GpuKind::Metal;
+    if let Some(mt) = arch.filter(|a| !a.is_empty()) {
+        return Some(match mt {
+            "llama"
+            | "granite"
+            | "qwen3"
+            | "qwen3_5"
+            | "qwen3_5_text"
+            | "qwen3_5_moe"
+            | "qwen3_5_moe_text"
+            | "qwen3_6"
+            | "qwen3_8"
+            | "qwen3_vl"
+            | "qwen3moe"
+            | "qwen35"
+            | "qwen35moe"
+            | "gemma3"
+            | "gemma3_text"
+            | "gemma4"
+            | "gemma4_text"
+            | "gemma4_unified"
+            | "gemma4_unified_text" => true,
+            m if crate::qwen4exp::is_model_type(m) || crate::inkling::is_model_type(m) => true,
+            m if crate::nemotron::is_model_type(m) => metal,
+            "deepseek_v41" => metal,
+            _ => false,
+        });
+    }
+    let s = source.to_ascii_lowercase();
+    let has = |p: &[&str]| p.iter().any(|x| s.contains(x));
+    // (Most specific first: `deepseek-v4.1` before `deepseek`, `qwen2` before `qwen`.)
+    if has(&["deepseek-v4.1", "nemotron"]) {
+        return Some(metal);
+    }
+    if has(&[
+        "glm-",
+        "glm5",
+        "kimi",
+        "longcat",
+        "minimax",
+        "deepseek",
+        "mistral-large",
+        "ernie",
+        "lfm",
+        "qwen2",
+        "raon",
+        "ripple",
+        "ergo",
+        "unlimited",
+    ]) {
+        return Some(false);
+    }
+    if has(&[
+        "qwen3",
+        "qwen4",
+        "flash-next",
+        "llama-3",
+        "llama3",
+        "gemma-3",
+        "gemma-4",
+        "gemma3",
+        "gemma4",
+        "granite-4",
+        "inkling",
+        "mnn-pocket",
+        "zawen",
+        "jev-",
+        "gev-",
+        "twil-",
+    ]) {
+        return Some(true);
+    }
+    None
 }
 
 fn accel_of(m: &Model, label: &str, format: Format, memory_gb: f64, streamed: bool, hw: &Hardware) -> Accel {
@@ -2574,11 +2887,19 @@ mod tests {
             mid.variants[2].tok_s
         );
         assert_eq!(mid.recommended().format, Format::Q8);
-        // CUDA decode plans do not take GGUF blocks or the MoE models: CPU.
-        assert_eq!(row(&rows, "bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0").variants[0].runs, Runs::Cpu);
+        // CUDA decode plans take GGUF blocks (7f6bc82); a mixture of experts that does not fit
+        // the card: CPU. A family CUDA has no plan for (GLM-5.3): CPU, whatever its size.
+        assert_eq!(row(&rows, "bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0").variants[0].runs, Runs::Gpu);
         assert_eq!(row(&rows, "mlx-community/gemma-4-26b-a4b-it-4bit").variants[0].runs, Runs::Cpu);
-        // Another card of the backend: same rates, flagged.
+        // Another card of the backend that the bandwidth table names: the rates scaled by it.
         let rows = survey(&hw(128.0, Some((GpuKind::Cuda, "NVIDIA GeForce RTX 3060", 12.0)), 500.0));
+        let v = &row(&rows, "Qwen/Qwen3.5-0.8B").variants[0];
+        assert_eq!((v.runs, v.basis), (Runs::Gpu, Some(Basis::Bandwidth)));
+        let slow = v.tok_s.unwrap();
+        let rows5080 = survey(&hw(128.0, Some((GpuKind::Cuda, "NVIDIA GeForce RTX 5080", 16.6)), 500.0));
+        assert!(slow < row(&rows5080, "Qwen/Qwen3.5-0.8B").variants[0].tok_s.unwrap());
+        // One it does not name: the reference's rates, flagged.
+        let rows = survey(&hw(128.0, Some((GpuKind::Cuda, "NVIDIA Some Future Card", 12.0)), 500.0));
         let v = &row(&rows, "Qwen/Qwen3.5-0.8B").variants[0];
         assert_eq!((v.runs, v.basis), (Runs::Gpu, Some(Basis::OtherDevice)));
         // Vulkan has no decode plans.
@@ -2707,12 +3028,18 @@ mod tests {
         assert_eq!(label(&rows, "Zyphra/ZONOS3-Mini", 0), "CPU");
         assert_eq!(label(&rows, "MiniMaxAI/MiniMax-H3", 0), "CPU, streamed from disk");
 
-        // CUDA: no GGUF, no Qwen4-Exp; decoding needs the weights in VRAM.
+        // CUDA: GGUF and Qwen4-Exp decode there too; decoding needs the weights in VRAM.
         let rows = survey(&hw(128.0, Some((GpuKind::Cuda, "NVIDIA GeForce RTX 5080", 16.6)), 500.0));
         assert_eq!(label(&rows, "Qwen/Qwen3.5-9B", 0), "GPU (CUDA) prefill, CPU decode");
         assert_eq!(label(&rows, "Qwen/Qwen3.5-9B", 1), "GPU (CUDA) prefill + decode");
-        assert_eq!(label(&rows, "bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0", 0), "CPU");
-        assert_eq!(label(&rows, "isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M", 0), "CPU");
+        assert_eq!(
+            label(&rows, "bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0", 0),
+            "GPU (CUDA) prefill + decode"
+        );
+        assert_eq!(
+            label(&rows, "isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M", 0),
+            "GPU (CUDA) prefill + decode"
+        );
         assert_eq!(label(&rows, "stabilityai/sd-turbo", 0), "GPU (CUDA)");
         // Vulkan: prompt matmuls only.
         let rows = survey(&hw(128.0, Some((GpuKind::Vulkan, "Some GPU", 24.0)), 500.0));

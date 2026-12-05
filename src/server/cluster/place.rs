@@ -20,11 +20,15 @@
 //! The speeds come, in this order of preference, from what was observed (the tokens per second
 //! this model reached on that member), from what the member measured of itself (its CPU kernels'
 //! rates, [`crate::advisor::calibrate`], published as `speed` in its state), and from its
-//! hardware alone (cores, the backend and its reference device: [`crate::advisor`]). A member
-//! that publishes no figure (oxinfer 0.0.27 and before) is estimated from its hardware.
+//! hardware alone (cores; a GPU's backend, its reference device scaled by the device's memory
+//! bandwidth, [`crate::advisor::gpu_scale`]; whether the backend decodes the model's family at
+//! all, [`crate::advisor::family_decodes`]; whether the card's free memory takes it now,
+//! [`Node::gpu_held`]). A member that publishes no figure (oxinfer 0.0.27 and before) is
+//! estimated from its hardware.
 //!
 //! Every constant is in [`POLICY`]. None of the speed estimates was checked against a cluster
-//! of real machines: `oxinfer cluster place MODEL` prints them for that.
+//! of real machines (the tests model the members of one such cluster from their hardware and
+//! their measured CPU rates): `oxinfer cluster place MODEL` prints them for that.
 
 use crate::advisor::{self, Decode};
 use crate::platform::GpuKind;
@@ -71,6 +75,14 @@ pub(crate) struct Policy {
     /// What a compute-bound model does on the reference CPU, in the units of the horizons
     /// (tokens per second): so that its load and download times weigh as for a chat model.
     pub compute_ref: f64,
+    /// An idle model used within this many seconds is one someone relies on.
+    pub recent_s: f64,
+    /// What unloading such a model is taken to cost beyond reading it again: its next request
+    /// waits for that (not measured: a weight, so that an idle member is taken first).
+    pub recent_evict_s: f64,
+    /// What a discrete GPU keeps free beside a model's weights (the KV cache, activations):
+    /// the registry's own spare ([`super::super::registry`]'s `VRAM_SPARE`) and a little more.
+    pub vram_spare: u64,
 }
 
 pub(crate) const POLICY: Policy = Policy {
@@ -89,6 +101,9 @@ pub(crate) const POLICY: Policy = Policy {
     unknown_bps: 100e6,
     compute_gain: [(GpuKind::Cuda, 25.0), (GpuKind::Metal, 12.0), (GpuKind::Vulkan, 2.0)],
     compute_ref: 15.0,
+    recent_s: 600.0,
+    recent_evict_s: 60.0,
+    vram_spare: 2 << 30,
 };
 
 /// What "fast" means for a model.
@@ -212,6 +227,9 @@ pub(crate) struct Model {
     pub fetchable: bool,
     /// Its `device=cpu` option: no GPU is counted on.
     pub cpu_only: bool,
+    /// Its checkpoint's `model_type`, when a member that has its files says it (`arch`): which
+    /// backends decode it on the GPU ([`advisor::family_decodes`]). None: read from its name.
+    pub arch: Option<String>,
 }
 
 impl Model {
@@ -227,6 +245,7 @@ impl Model {
             splittable: kind.or(opt("kind")).is_none_or(|k| k == "chat") && opt("split").is_none(),
             fetchable,
             cpu_only: opt("device") == Some("cpu"),
+            arch: None,
         }
     }
 }
@@ -258,11 +277,23 @@ pub(crate) struct Node {
     pub unified: bool,
     /// The GPU's memory: its own, or the machine's when unified.
     pub gpu_mem: Option<u64>,
+    /// A discrete GPU's memory free now (`device.vram_free`; None: not said, or unified).
+    pub vram_free: Option<u64>,
+    /// The device memory its idle loaded models took: what a load may have unloaded there; and
+    /// of that, what models used in the last [`Policy::recent_s`] took.
+    pub vram_idle: u64,
+    pub vram_recent: u64,
+    /// The GPU's memory bandwidth as the member says (`device.bandwidth_gbps`: measured there,
+    /// or its own table's figure for its device); None: [`advisor::GPU_BANDWIDTH`] by its name.
+    pub gpu_gbps: Option<f64>,
     /// What loaded models may take, and what a load can take now.
     pub budget: Option<u64>,
     pub free: Option<u64>,
     /// The memory of its loaded models that no request uses: what a load may have unloaded.
     pub evictable: u64,
+    /// Of that, the models used in the last [`Policy::recent_s`] seconds (`idle_secs`): what
+    /// someone relies on, and would wait to have loaded again.
+    pub recent: u64,
     /// The memory its loads in progress will take (they are not in `free` yet).
     pub reserved: u64,
     /// The memory it holds and cannot unload now (models in use, a load under way, the last
@@ -324,6 +355,8 @@ impl Node {
                 Some("queued" | "waiting" | "downloading" | "loading")
             )
         };
+        let idle = |m: &Value| loaded(m) && bytes(m, "requests") == 0;
+        let recent = |m: &Value| m.get("idle_secs").and_then(Value::as_f64).is_some_and(|s| s < POLICY.recent_s);
         let cpu_rates = raw.pointer("/speed/cpu_gbps").and_then(Value::as_array).and_then(|a| {
             let v: Vec<f64> = a.iter().filter_map(Value::as_f64).collect();
             <[f64; 7]>::try_from(v).ok().filter(|r| r.iter().all(|x| x.is_finite() && *x > 0.0))
@@ -354,13 +387,17 @@ impl Node {
             gpu_name: s("/device/name").unwrap_or_default().to_string(),
             unified,
             gpu_mem: if unified { u("/memory/total") } else { u("/device/vram_total") },
+            vram_free: if unified { None } else { u("/device/vram_free") },
+            vram_idle: models.iter().filter(|m| idle(m)).map(|m| bytes(m, "vram")).sum(),
+            vram_recent: models.iter().filter(|m| idle(m) && recent(m)).map(|m| bytes(m, "vram")).sum(),
+            gpu_gbps: raw
+                .pointer("/device/bandwidth_gbps")
+                .and_then(Value::as_f64)
+                .filter(|g| g.is_finite() && *g > 0.0),
             budget: u("/memory/budget"),
             free: u("/memory/free"),
-            evictable: models
-                .iter()
-                .filter(|m| loaded(m) && bytes(m, "requests") == 0)
-                .map(|m| bytes(m, "memory"))
-                .sum(),
+            evictable: models.iter().filter(|m| idle(m)).map(|m| bytes(m, "memory")).sum(),
+            recent: models.iter().filter(|m| idle(m) && recent(m)).map(|m| bytes(m, "memory")).sum(),
             reserved: models.iter().filter(|m| !loaded(m) && moving(m)).map(|m| bytes(m, "need")).sum(),
             held: u("/memory/held"),
             limit: u("/memory/limit"),
@@ -388,6 +425,11 @@ impl Node {
             self.split_with = m.pointer("/split/worker").and_then(Value::as_str).map(str::to_string);
             if self.loaded && n("requests") == 0 {
                 self.evictable = self.evictable.saturating_sub(n("memory"));
+                self.vram_idle = self.vram_idle.saturating_sub(n("vram"));
+                if m.get("idle_secs").and_then(Value::as_f64).is_some_and(|s| s < POLICY.recent_s) {
+                    self.recent = self.recent.saturating_sub(n("memory"));
+                    self.vram_recent = self.vram_recent.saturating_sub(n("vram"));
+                }
             }
             if self.loading {
                 self.reserved = self.reserved.saturating_sub(n("need"));
@@ -404,6 +446,20 @@ impl Node {
 
     fn link_to(&self, other: &str) -> Option<Link> {
         self.links.iter().find(|(id, _)| id == other).map(|(_, l)| *l)
+    }
+
+    /// Whether `mem` bytes of weights find no room on its discrete GPU now, whatever idle model
+    /// is unloaded for them: the memory free there and what its idle models took fall short
+    /// (models in use, or another program, hold the rest). A GPU whose free memory is not said,
+    /// or unified memory (counted in [`Node::free`]), is never held.
+    pub(crate) fn gpu_held(&self, mem: u64, p: &Policy) -> bool {
+        match self.vram_free {
+            Some(f) if !self.unified && self.gpu.is_some() && mem > 0 => {
+                let want = mem.saturating_add(p.vram_spare);
+                f.saturating_add(self.vram_idle) < want && !self.loaded && self.gpu_mem.is_none_or(|t| want <= t)
+            }
+            _ => false,
+        }
     }
 
     /// The memory a load can take there without unloading anything.
@@ -427,6 +483,24 @@ impl Node {
     }
 }
 
+/// The `model_type` a member's state gives for model `id` (from `source`): its row of the list
+/// (`arch` of a loaded model), else its cache's entry of those files. None: it does not say (an
+/// older member, files it does not have).
+pub(crate) fn arch_in(raw: &Value, id: &str, source: &str) -> Option<String> {
+    let arch = |v: &Value| v.get("arch").and_then(Value::as_str).filter(|a| !a.is_empty()).map(str::to_string);
+    let rows = |k: &str| raw.get(k).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    rows("models")
+        .iter()
+        .filter(|m| m.get("id").and_then(Value::as_str) == Some(id))
+        .find_map(arch)
+        .or_else(|| {
+            rows("disk")
+                .iter()
+                .filter(|d| matches!(d.get("model").and_then(Value::as_str), Some(x) if x == source || x == id))
+                .find_map(arch)
+        })
+}
+
 // ---- the result ---------------------------------------------------------------------------------
 
 /// What a speed estimate rests on.
@@ -438,6 +512,9 @@ pub(crate) enum Basis {
     Measured,
     /// The GPU backend's reference device ([`advisor::GPU_REFS`]), which is this very device.
     Reference,
+    /// The reference device's rates scaled by this device's memory bandwidth
+    /// ([`advisor::gpu_scale`]).
+    Bandwidth,
     /// Hardware alone: the cores, or a reference device that is another one.
     Estimated,
 }
@@ -448,6 +525,7 @@ impl Basis {
             Basis::Observed => "observed",
             Basis::Measured => "measured",
             Basis::Reference => "reference",
+            Basis::Bandwidth => "bandwidth",
             Basis::Estimated => "estimated",
         }
     }
@@ -521,7 +599,8 @@ pub(crate) struct Opt {
 fn speed_on(m: &Model, n: &Node, mem: u64, p: &Policy) -> (f64, &'static str, Basis) {
     let rates = n.cpu_rates.unwrap_or_else(|| advisor::guess_cpu_rates(n.cores));
     let cpu_basis = if n.cpu_rates.is_some() { Basis::Measured } else { Basis::Estimated };
-    let gpu = n.gpu.filter(|_| !m.cpu_only);
+    // (A discrete GPU whose memory models in use hold: the load would decline the device.)
+    let gpu = n.gpu.filter(|_| !m.cpu_only && !n.gpu_held(mem, p));
     let gpu_mem_gb = n.gpu_mem.or(n.budget).map(|b| b as f64 / 1e9);
     if m.compute {
         let cpu = p.compute_ref * rates[0] / advisor::REF_CPU_RATES[0];
@@ -540,8 +619,14 @@ fn speed_on(m: &Model, n: &Node, mem: u64, p: &Policy) -> (f64, &'static str, Ba
     };
     let cpu = advisor::cpu_tok_s(&m.decode, &rates);
     let on_gpu = gpu.and_then(|k| {
-        let (s, same) = advisor::gpu_tok_s(&d, &m.source, k, &n.gpu_name, n.unified, gpu_mem_gb?)?;
-        Some((s, k.as_str(), if same { Basis::Reference } else { Basis::Estimated }))
+        let dev = advisor::GpuDevice::new(k, &n.gpu_name, n.gpu_gbps, n.unified, gpu_mem_gb?);
+        let (s, basis) = advisor::gpu_tok_s(&d, &m.source, m.arch.as_deref(), &dev)?;
+        let basis = match basis {
+            advisor::Basis::Reference => Basis::Reference,
+            advisor::Basis::Bandwidth => Basis::Bandwidth,
+            _ => Basis::Estimated,
+        };
+        Some((s, k.as_str(), basis))
     });
     match (on_gpu, cpu) {
         (Some(g), c) if c.is_none_or(|c| g.0 > c) => g,
@@ -741,11 +826,45 @@ fn single(m: &Model, nodes: &[Node], i: usize, horizon: f64, p: &Policy) -> Opt 
         (How::Download, format!("it would be downloaded there first ({label})"))
     };
     let feasible = n.usable && (n.hosts || n.loaded) && !never && !missing && !short_disk;
+    // (Idle models are unloaded least recently used first: those used lately go last, and
+    // cost what their users then wait to have them back.)
+    let hot = evict.saturating_sub(n.evictable.saturating_sub(n.recent)).min(n.recent);
+    // (On a discrete GPU, the same for its memory: what its idle models give back there.)
+    let hot = match n.vram_free {
+        Some(f) if device != "cpu" && !n.unified && !n.loaded && !n.loading => {
+            let short = need.saturating_add(p.vram_spare).saturating_sub(f);
+            hot.max(short.saturating_sub(n.vram_idle.saturating_sub(n.vram_recent)).min(n.vram_recent))
+        }
+        _ => hot,
+    };
     let ready_s = if n.loaded || n.loading {
         0.0
     } else {
-        fetch as f64 / p.hub_bps + need as f64 / p.disk_bps + evict as f64 / p.disk_bps + if blocked { p.busy_wait_s } else { 0.0 }
+        fetch as f64 / p.hub_bps
+            + need as f64 / p.disk_bps
+            + evict as f64 / p.disk_bps
+            + if blocked { p.busy_wait_s } else { 0.0 }
+            + if hot > 0 { hot as f64 / p.disk_bps + p.recent_evict_s } else { 0.0 }
     };
+    if hot > 0 && feasible && !blocked {
+        why.push_str(&format!(", {} of it used in the last {}", gb(hot), secs(p.recent_s)));
+    }
+    // (A machine with a GPU on which the model would decode on the CPU: why, said.)
+    if let (Some(k), false, "cpu", false) = (n.gpu, m.cpu_only, device, m.compute) {
+        let gpu_mem = n.gpu_mem.or(n.budget).map_or(f64::INFINITY, |b| b as f64 / 1e9);
+        let reason = if !advisor::gpu_decodes(k, &m.decode, &m.source, m.arch.as_deref()) {
+            Some(format!("{} has no GPU decode plan for this model", k.as_str()))
+        } else if !n.loaded && n.gpu_held(need, p) {
+            Some("its GPU's memory is held by models in use".to_string())
+        } else if !advisor::fits_gpu(k, n.unified, gpu_mem, need as f64 / 1e9) {
+            Some("it is larger than its GPU's memory".to_string())
+        } else {
+            None
+        };
+        if let Some(r) = reason {
+            why.push_str(&format!("; {r}"));
+        }
+    }
     // (What the member already runs shares its memory bandwidth, or its GPU.)
     let speed = if n.loaded { speed } else { speed / (1 + n.requests) as f64 };
     let cost = if feasible {

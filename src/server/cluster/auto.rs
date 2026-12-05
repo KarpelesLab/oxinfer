@@ -464,7 +464,8 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str, here: bool
         }
         nodes.push(n);
     }
-    let about = place::Model::new(&spec.source, Some("chat"), &spec.options, size, whole, fetched);
+    let mut about = place::Model::new(&spec.source, Some("chat"), &spec.options, size, whole, fetched);
+    about.arch = crate::config::model_type(&dir).ok();
     let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
     // (`here`: the model was asked of this member and nobody else can be given it: the best
     // placement that has this member in front.)
