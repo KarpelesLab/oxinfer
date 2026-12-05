@@ -620,7 +620,7 @@ fn speed_on(m: &Model, n: &Node, mem: u64, p: &Policy) -> (f64, &'static str, Ba
     let cpu = advisor::cpu_tok_s(&m.decode, &rates);
     let on_gpu = gpu.and_then(|k| {
         let dev = advisor::GpuDevice::new(k, &n.gpu_name, n.gpu_gbps, n.unified, gpu_mem_gb?);
-        let (s, basis) = advisor::gpu_tok_s(&d, &m.source, m.arch.as_deref(), &dev)?;
+        let (s, basis) = advisor::gpu_tok_s_on(&d, &m.source, m.arch.as_deref(), &dev)?;
         let basis = match basis {
             advisor::Basis::Reference => Basis::Reference,
             advisor::Basis::Bandwidth => Basis::Bandwidth,

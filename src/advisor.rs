@@ -1949,7 +1949,7 @@ pub fn cpu_tok_s(d: &Decode, rates: &[f64; 7]) -> Option<f64> {
     speed(d.token_gb, rates[i] * CPU_FIT[i], d.layers, layer_ms)
 }
 
-/// A GPU as a cluster member describes it, for [`gpu_tok_s`].
+/// A GPU as a cluster member describes it, for [`gpu_tok_s_on`].
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct GpuDevice<'a> {
@@ -1975,10 +1975,19 @@ impl<'a> GpuDevice<'a> {
     }
 }
 
+/// Tokens per second of `d` decoding on a GPU of `kind` named `name` with `mem_gb` of memory
+/// (`unified`: shared with the CPU), and whether `name` is the device the rates were measured
+/// on ([`GPU_REFS`]): [`gpu_tok_s_on`] for a model of unknown family, with the bandwidth taken
+/// from the device's name.
+pub fn gpu_tok_s(d: &Decode, source: &str, kind: GpuKind, name: &str, unified: bool, mem_gb: f64) -> Option<(f64, bool)> {
+    let g = GpuDevice::new(kind, name, None, unified, mem_gb);
+    gpu_tok_s_on(d, source, None, &g).map(|(s, b)| (s, b == Basis::Reference))
+}
+
 /// Tokens per second of `d` (loaded from `source`, of the family `arch` when known) decoding on
 /// the GPU `g`, and what the figure rests on ([`gpu_basis`]). None when the backend does not
 /// decode that model on the device ([`gpu_decodes`]) or the weights do not fit it.
-pub fn gpu_tok_s(d: &Decode, source: &str, arch: Option<&str>, g: &GpuDevice) -> Option<(f64, Basis)> {
+pub fn gpu_tok_s_on(d: &Decode, source: &str, arch: Option<&str>, g: &GpuDevice) -> Option<(f64, Basis)> {
     let (kind, name, gbps, unified, mem_gb) = (g.kind, g.name, g.gbps, g.unified, g.mem_gb);
     let r = GPU_REFS.iter().find(|r| r.kind == kind)?;
     if !gpu_decodes(kind, d, source, arch) || !fits_device(kind, unified, mem_gb, d.memory_gb) {
