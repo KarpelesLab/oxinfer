@@ -11,6 +11,8 @@ as Qwen4-Exp. The model is smaller: 40 layers of 2048 (3 Gated DeltaNet layers w
 256 experts (8 routed + 1 shared, 512 wide), 4 hyper-connection streams with a rank of 256, the
 n-gram embedding before layer 2 (16 heads of 128 rows from a 160M-row table, 20.5B values), an
 MTP layer, and Qwen3.5's vision tower (27 layers of 1152, no DeepStack) into 2048-wide tokens.
+A loop adapter that runs its layers 12-27 two or three times per token is in
+[Looped Qwen4](looped-qwen4.md).
 
 What is new is outside the network:
 

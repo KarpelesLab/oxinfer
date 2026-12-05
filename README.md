@@ -135,6 +135,7 @@ optional.
 | [Liquid LFM3 and LFM3-Omni](docs/lfm3.md) | conv and attention hybrid for small devices; Omni reads images and audio and answers in text or speech |
 | [Qwen3.8-Flash-Next](docs/qwen-flash-next.md) | 125B MoE with an n-gram embedding table |
 | [Qwen4](docs/qwen4.md) | Qwen4-35B-A3B: the release of Qwen3.8-Flash-Next's architecture, GGUF with images and MTP |
+| [Looped Qwen4](docs/looped-qwen4.md) | a loop adapter running Qwen4-35B-A3B's middle 16 layers 2 or 3 times per token (recurrent depth) |
 | [Unlimited-OCR-2](docs/ocr.md) | document OCR: page images to text with layout, block-sparse attention |
 | [Unlimited-SVG](docs/unlimited-svg.md) | an image redrawn as SVG markup, on the same encoder and decoder |
 | [IBM Granite 4 and TwIL-8B](docs/granite.md) | Granite 4.1 / 4.2 and their fine-tunes, safetensors and GGUF |
