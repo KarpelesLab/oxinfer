@@ -2997,6 +2997,9 @@ fn keys_reach_a_member_that_was_away() {
         role_on(&s, &before) == Some("user") && role_on(&b, &before) == Some("user")
     });
     wait_for("s wrote it", || stored_key(&s.dir, "before").is_some());
+    // (Its state file lists a member once its tick has seen it answer: stopped before that,
+    // it would start again knowing nobody, at a port nobody knows.)
+    wait_for("s wrote both others", || saved_members(&s.dir).len() == 2);
     let (s_id, s_dir, port) = (s.id(), s.dir.clone(), cluster_port(&s));
     s.stop();
     wait_for("s is seen down", || {
