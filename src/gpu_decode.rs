@@ -326,6 +326,20 @@ pub enum Op<'a> {
         n: usize,
         fold: &'a crate::hadamard::Fold,
     },
+    /// The blend of a looped Qwen4's passes (`crate::qwen4_loop`): per stream `s` of the `hc`
+    /// streams of `n`, `out = ca a + cu u rms(a_s) / rms(u_s) + cv v rms(a_s) / rms(v_s)`, with
+    /// `rms(x_s) = sqrt(mean of x_s^2 + eps)` and `coef` `[ca | cu | cv]` (`hc n` each), or
+    /// `[ca | cv]` without `u`. `out` may be `a`.
+    LoopBlend {
+        a: View,
+        u: Option<View>,
+        v: View,
+        out: View,
+        coef: &'a [f32],
+        n: usize,
+        hc: usize,
+        eps: f32,
+    },
 }
 
 /// The largest rank (all chained adapters of a layer together) of [`Op::LoraUp`].

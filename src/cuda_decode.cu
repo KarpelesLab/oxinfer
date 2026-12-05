@@ -755,6 +755,34 @@ extern "C" __global__ void dple_gate(const float* k, const float* q, const float
     float* o = out + (size_t)s * n;
     for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) o[i] = sg * v[i];
 }
+// ---- A looped Qwen4's pass blend (`Op::LoopBlend`): block s (of the hc streams of n), with rms(x)
+// = sqrt(mean of x^2 + eps) over the stream: out[i] = ca[i] a[i] (+ cu[i] u[i] rms(a) / rms(u) with
+// u) + cv[i] v[i] rms(a) / rms(v), coef [ca | cu | cv] or [ca | cv] (hc n each). out may be a.
+extern "C" __global__ void dloop_blend(const float* a, const float* u, const float* v, float* out, const float* coef, unsigned int n,
+                                       unsigned int has_u, float eps) {
+    __shared__ float red[32];
+    size_t w = (size_t)gridDim.x * n, o = (size_t)blockIdx.x * n;
+    float sa = 0.f, su = 0.f, sv = 0.f;
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {
+        float x = a[o + i], z = v[o + i];
+        sa += x * x;
+        sv += z * z;
+        if (has_u) {
+            float y = u[o + i];
+            su += y * y;
+        }
+    }
+    float ra = sqrtf(dblock_sum(sa, red) / (float)n + eps);
+    float fv = ra / sqrtf(dblock_sum(sv, red) / (float)n + eps);
+    float fu = has_u ? ra / sqrtf(dblock_sum(su, red) / (float)n + eps) : 0.f;
+    const float* cv = coef + (has_u ? 2 : 1) * w;
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {
+        size_t k = o + i;
+        float r = coef[k] * a[k];
+        if (has_u) r += coef[w + k] * u[k] * fu;
+        out[k] = r + cv[k] * v[k] * fv;
+    }
+}
 extern "C" __global__ void dattn_combine(const float* part, float* out, const float* gate, const unsigned int* sp, DAP p, unsigned int hd) {
     unsigned int len, lo, chunk, nsplit;
     attn_split(sp, p, len, lo, chunk, nsplit);

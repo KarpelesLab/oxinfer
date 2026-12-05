@@ -1962,6 +1962,9 @@ pub fn attach_qwen(
     draft_tokens: usize,
     opts: StreamOptions,
 ) -> Result<Arc<Streamer>> {
+    if model.loop_adapter().is_some() {
+        anyhow::bail!("a loop adapter is not supported with weight streaming (its layers run more than once a pass)");
+    }
     let mut units = Vec::new();
     let shared_head = mtp.as_ref().is_some_and(|m| m.draft_head().is_none());
     if let Some(m) = &mtp {

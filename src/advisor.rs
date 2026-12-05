@@ -484,6 +484,13 @@ pub const CATALOG: &[Model] = &[
         .speed(5.59, 40)
         .moe()
         .note("FP8 experts and n-gram table; not run with its weights (its GGUF was)"),
+    // Looped Qwen4: unsloth's UD-Q4_K_M and the loop adapter; bytes per token and layers are the
+    // base's with layers 12-27 run three times.
+    Model::new("sliderforthewin/Looped-Qwen4-35B-A3B", Kind::Chat, 35.0, 35.3, QWEN4)
+        .fixed(Format::GgufQ4K, "GGUF UD-Q4_K_M + loop adapter")
+        .speed(5.58, 72)
+        .moe()
+        .note("a 0.1 GB loop adapter over unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M: layers 12-27 run 3 times (--loop-depth); :QUANT picks another quant of the base"),
     // Ripple-65B: the NVFP4 checkpoint ran (its bytes per token are the loader's); the bf16 one
     // was never downloaded (a token reads all of it but the embedding table).
     Model::new("ricursiveAI/Ripple-65B-Preview-NVFP4", Kind::Chat, 65.0, 57.2, AGENT)

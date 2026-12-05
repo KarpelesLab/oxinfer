@@ -1275,6 +1275,31 @@ impl<'a> QwenModel<'a> {
         })
     }
 
+    /// Attaches a loop adapter (recurrent depth over some layers of a Qwen4 model, see
+    /// [`crate::qwen4_loop`]): the canonical checkpoint at `path`, folded for `opts`'s depth.
+    /// Sessions made before do not fit the model any more (their caches lack the passes').
+    pub fn attach_loop(&mut self, path: &std::path::Path, opts: &crate::qwen4_loop::LoopOptions) -> Result<()> {
+        if !matches!(self.part, Part::Whole) {
+            bail!("a loop adapter is not supported for a model split across two machines");
+        }
+        let lp = crate::qwen4_loop::LoopAdapter::load(path, &self.cfg, opts)?;
+        let Some(ex) = self.exp.as_mut() else {
+            bail!("a loop adapter is for Qwen4 models");
+        };
+        if self.stream.is_some() {
+            bail!("a loop adapter is not supported with weight streaming");
+        }
+        ex.looped = Some(Box::new(lp));
+        // (Plans built so far ran the base model's graph.)
+        self.gpu_plans = Default::default();
+        Ok(())
+    }
+
+    /// The attached loop adapter ([`Self::attach_loop`]).
+    pub fn loop_adapter(&self) -> Option<&crate::qwen4_loop::LoopAdapter> {
+        self.exp.as_ref()?.looped.as_deref()
+    }
+
     /// Whether the attention caches of new sessions store keys and values as IEEE half
     /// (`kv_cache=f16`) rather than f32: half the bytes a decode step reads per cached position,
     /// the scores and outputs computed in f32 from the rounded values. CPU passes only (no GPU
@@ -1483,7 +1508,12 @@ impl<'a> QwenModel<'a> {
         let conv_dim = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim + cfg.linear_num_value_heads * cfg.linear_value_head_dim;
         let mut kv = Vec::new();
         let mut gdn = Vec::new();
-        for l in 0..cfg.num_hidden_layers {
+        // (A loop adapter's extra passes have caches of their own, after the layers': slots.)
+        let slots = match &self.exp {
+            Some(e) => e.slot_layers(),
+            None => (0..cfg.num_hidden_layers).collect(),
+        };
+        for &l in &slots {
             if cfg.is_full(l) {
                 kv.push(Some(LayerCache::new_with(cfg.num_key_value_heads, cfg.head_dim, self.kv_half)));
                 gdn.push(None);
@@ -1513,7 +1543,7 @@ impl<'a> QwenModel<'a> {
                 }));
             }
         }
-        let rec = (0..cfg.num_hidden_layers).map(|_| GdnRecord::default()).collect();
+        let rec = slots.iter().map(|_| GdnRecord::default()).collect();
         QwenSession {
             kv,
             gdn,

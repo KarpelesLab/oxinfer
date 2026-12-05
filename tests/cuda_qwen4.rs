@@ -4,7 +4,9 @@
 //! the gated shared experts. One-token steps and multi-token passes on the device give the CPU
 //! path's logits (to f32 rounding: the prompt is past the QSA budget, so the steps attend
 //! sparsely), and MTP speculative decoding on the device gives plain greedy decoding's tokens.
-//! Skipped without an NVIDIA GPU.
+//! The same with a loop adapter (`oxinfer::qwen4_loop`, `qwen::tiny::write_qwen4_loop`: six
+//! layers, three of them run three times, LoopCD-Hidden on): the plans take the passes' own
+//! caches, the workspace entry, the cross-pass mixers. Skipped without an NVIDIA GPU.
 //!
 //! Its own test binary: it installs the process-wide GPU backend.
 
@@ -43,6 +45,27 @@ fn qwen4_decodes_on_the_device() {
     let files = ModelFiles::open(&dir, true).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
     let m = QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
+    check(&m, &files, "base");
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // Looped: Gated DeltaNet, Gated DeltaNet, QSA, Gated DeltaNet, QSA, Gated DeltaNet; layers 2
+    // to 4 three times, mixers before 2 and 4.
+    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-qwen4-loop-{}", std::process::id()));
+    let (g, a) = ("linear_attention", "full_attention");
+    oxinfer::qwen::tiny::write_qwen4_layers(&dir, false, &[g, g, a, g, a, g]).unwrap();
+    let ck = dir.join("loop").join(oxinfer::qwen4_loop::CKPT);
+    oxinfer::qwen::tiny::write_qwen4_loop(&ck, (2, 5), &[2, 4], 0.15).unwrap();
+    let files = ModelFiles::open(&dir, true).unwrap();
+    let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
+    let mut m = QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
+    m.attach_loop(&ck, &Default::default()).unwrap();
+    assert_eq!(m.loop_adapter().map(|l| (l.depth, l.cd_omega())), Some((3, 0.15)));
+    check(&m, &files, "looped");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// One-token steps, multi-token passes, the prefill plan and MTP on the device against the CPU.
+fn check(m: &QwenModel, files: &ModelFiles, what: &str) {
     // Past the indexer's budget of 8 tokens (2 blocks of 4), across an EOS (the n-grams restart).
     let mut prompt: Vec<u32> = (0..37u32).map(|i| (i * 37 + 5) % 256).collect();
     prompt[9] = oxinfer::qwen::tiny::SPECIAL_BASE;
@@ -70,9 +93,12 @@ fn qwen4_decodes_on_the_device() {
     for (i, &t) in cpu_toks.iter().enumerate() {
         let (_, l) = m.gpu_verify_hidden(&mut s, &[t], false).expect("a one-token step on the device");
         let e = rel(&cpu[i], &l);
-        assert!(e <= tol, "step {i}: logits differ from the CPU path's by {e:.2e} of their largest");
+        assert!(
+            e <= tol,
+            "{what}, step {i}: logits differ from the CPU path's by {e:.2e} of their largest"
+        );
         if clear(&cpu[i], 2.0 * tol) {
-            assert_eq!(argmax(&l), argmax(&cpu[i]), "step {i}: greedy token");
+            assert_eq!(argmax(&l), argmax(&cpu[i]), "{what}, step {i}: greedy token");
         }
     }
 
@@ -86,7 +112,7 @@ fn qwen4_decodes_on_the_device() {
         let v = l.len() / len;
         for j in 0..len {
             let e = rel(&cpu[i + j], &l[j * v..(j + 1) * v]);
-            assert!(e <= tol, "pass of {len} at {i}, token {j}: logits differ by {e:.2e}");
+            assert!(e <= tol, "{what}, pass of {len} at {i}, token {j}: logits differ by {e:.2e}");
         }
         i += len;
     }
@@ -98,7 +124,7 @@ fn qwen4_decodes_on_the_device() {
         l = m.forward(&mut s, c);
     }
     let e = rel(&cpu_prompt, &l);
-    assert!(e <= tol, "the prompt's logits differ from the CPU path's by {e:.2e}");
+    assert!(e <= tol, "{what}: the prompt's logits differ from the CPU path's by {e:.2e}");
 
     // Plain decoding (the model's own choice of path) and MTP speculative decoding: the same
     // greedy tokens.
@@ -110,11 +136,11 @@ fn qwen4_decodes_on_the_device() {
         plain.push(t);
         l = m.forward(&mut s, &[t]);
     }
-    let mtp = m.load_mtp(&files).unwrap();
+    let mtp = m.load_mtp(files).unwrap();
     let mut opts = oxinfer::qwen_mtp::MtpOptions::default();
     opts.draft_tokens = 3;
     opts.stop = Vec::new();
-    let mut d = oxinfer::qwen_mtp::MtpDecoder::new(&m, &mtp, opts);
+    let mut d = oxinfer::qwen_mtp::MtpDecoder::new(m, &mtp, opts);
     let l0 = d.prefill(&prompt, 512);
     let mut g = oxinfer::sampler::Sampler::new(0.0, 0, 1.0, 1);
     let mut out = vec![argmax(&l0)];
@@ -123,6 +149,5 @@ fn qwen4_decodes_on_the_device() {
         out.extend(d.step(&mut g, n - out.len()));
     }
     out.truncate(n);
-    assert_eq!(out, plain, "MTP on the device: the plain greedy tokens");
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(out, plain, "{what}: MTP on the device: the plain greedy tokens");
 }

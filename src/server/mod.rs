@@ -181,6 +181,17 @@ impl ModelSpec {
                 options: vec![("preset".to_string(), p.id.to_string())],
             });
         }
+        // A loop adapter's repository (`crate::qwen4_loop::base_of`): its base model with
+        // `loop=REPO`.
+        if let Some(base) = crate::qwen4_loop::base_of(source)
+            && !std::path::Path::new(source).exists()
+        {
+            return Ok(Self {
+                id: source.to_string(),
+                source: base,
+                options: vec![("loop".to_string(), crate::qwen4_loop::REPO.to_string())],
+            });
+        }
         Ok(Self {
             id: source.to_string(),
             source: source.to_string(),

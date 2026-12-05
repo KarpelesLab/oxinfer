@@ -395,6 +395,18 @@ pub struct EngineOptions {
     /// the cap the lowest one and the newest stay. Default [`DEFAULT_PROMPT_CHECKPOINTS`], 0
     /// turns them off. Key `prompt_checkpoints`.
     pub prompt_checkpoints: Option<usize>,
+    /// Qwen4 models: a loop adapter (recurrent depth, see [`crate::qwen4_loop`]): its canonical
+    /// checkpoint (`ckpt_best.safetensors` with `ckpt_best.json` beside it), a folder holding it
+    /// or a repo id (`sliderforthewin/Looped-Qwen4-35B-A3B`). The model reference of that
+    /// repository (`sliderforthewin/Looped-Qwen4-35B-A3B[:QUANT]`) implies it, over
+    /// unsloth's GGUF of the base; `none` runs the base alone. Key `loop`.
+    pub loop_adapter: Option<String>,
+    /// Passes over a loop adapter's core (1 runs the base model; default: the adapter's own, 3
+    /// for the release). Key `loop_depth`.
+    pub loop_depth: Option<usize>,
+    /// LoopCD-Hidden's omega for a loop adapter (default: the adapter's, 0 = off; its authors
+    /// also ran 0.15). Key `loop_cd`.
+    pub loop_cd: Option<f32>,
 }
 
 /// Default of [`EngineOptions::prompt_checkpoints`].
@@ -579,6 +591,9 @@ impl Default for EngineOptions {
             prompt_cache_gb: None,
             prompt_cache_min_tokens: None,
             prompt_checkpoints: None,
+            loop_adapter: None,
+            loop_depth: None,
+            loop_cd: None,
         }
     }
 }
@@ -711,6 +726,9 @@ impl EngineOptions {
         "prompt_checkpoints",
         "split",
         "split_key",
+        "loop",
+        "loop_depth",
+        "loop_cd",
     ];
 
     /// Sets an option by name (see the field docs for the keys). Unknown keys are errors.
@@ -919,6 +937,22 @@ impl EngineOptions {
             "prompt_cache_min_tokens" => self.prompt_cache_min_tokens = parse_opt_usize(key, value)?,
             "split" => self.split = opt_str(value).filter(|v| v != "none" && v != "off"),
             "split_key" => self.split_key = opt_str(value),
+            "loop" => self.loop_adapter = opt_str(value),
+            "loop_depth" => {
+                self.loop_depth = match value.trim() {
+                    "" => None,
+                    v => Some(
+                        v.parse()
+                            .with_context(|| format!("{key}: expected a number of passes, got {v:?}"))?,
+                    ),
+                }
+            }
+            "loop_cd" => {
+                self.loop_cd = match value.trim() {
+                    "" => None,
+                    v => Some(v.parse().with_context(|| format!("{key}: expected a number, got {v:?}"))?),
+                }
+            }
             "prompt_checkpoints" => {
                 self.prompt_checkpoints = match value.trim() {
                     "" | "auto" => None,
@@ -1315,6 +1349,9 @@ pub struct ModelInfo {
     pub load_secs: f64,
     /// Set for Core ML models.
     pub coreml: Option<CoreMlInfo>,
+    /// A looped Qwen4's passes over its core ([`EngineOptions::loop_adapter`]); None without a
+    /// loop adapter.
+    pub loop_depth: Option<usize>,
 }
 
 /// What a chat model can do ([`Engine::capabilities`]).
@@ -1923,7 +1960,7 @@ fn reset_lookup(lk: Option<crate::lookup::Lookup>) -> Option<crate::lookup::Look
 /// are part of the state).
 fn fingerprint_source(info: &ModelInfo, opts: &EngineOptions) -> String {
     format!(
-        "oxinfer-snapshot-1|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}",
+        "oxinfer-snapshot-1|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}{}",
         info.path.display(),
         info.checkpoint_bytes,
         info.model_type,
@@ -1935,6 +1972,10 @@ fn fingerprint_source(info: &ModelInfo, opts: &EngineOptions) -> String {
         opts.mtp_from,
         opts.fast_verify,
         opts.draft_device,
+        match info.loop_depth {
+            Some(d) => format!("|loop:{d}:{:?}:{:?}", opts.loop_adapter, opts.loop_cd),
+            None => String::new(),
+        }
     )
 }
 
@@ -2226,6 +2267,18 @@ impl Engine {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut loras = Vec::new();
+        // A loop adapter: given, or implied by the model reference (`crate::qwen4_loop::base_of`).
+        let loop_path = match opts.loop_adapter.clone().or_else(|| crate::qwen4_loop::adapter_of(model)) {
+            Some(s) if s != "none" && s != "off" => Some(crate::qwen4_loop::resolve(&s, opts.cache_dir.as_deref())?),
+            _ => None,
+        };
+        if loop_path.is_none() && (opts.loop_depth.is_some() || opts.loop_cd.is_some()) && opts.loop_adapter.is_none() {
+            bail!("loop_depth and loop_cd go with a loop adapter (loop)");
+        }
+        if loop_path.is_some() && !(family == Family::Qwen && crate::qwen4exp::is_model_type(&model_type)) {
+            bail!("a loop adapter (loop) is for Qwen4 models, not {model_type}");
+        }
+        let mut loop_depth = None;
         let mtp = opts.mtp || side_dir.is_some();
         if mtp && !(family == Family::Qwen || (family == Family::Inkling2 && side_dir.is_none())) {
             bail!("MTP speculative decoding is for Qwen3.5/3.8 and Inkling-2 models");
@@ -2410,6 +2463,14 @@ impl Engine {
                 };
                 decision = load_decision(decision_dir.as_deref(), &tok, &base, false, |ad| model.attach_lora(ad))?;
                 loras = crate::lora::attach_specs(&mut model, &lora_specs, &dir, opts.lora_merge)?;
+                if let Some(p) = &loop_path {
+                    let lo = crate::qwen4_loop::LoopOptions {
+                        depth: opts.loop_depth,
+                        cd_omega: opts.loop_cd,
+                    };
+                    model.attach_loop(p, &lo)?;
+                    loop_depth = model.loop_adapter().map(|l| l.depth);
+                }
                 let fmt: &'static (dyn ChatFormat + Sync) = if family == Family::Llama {
                     &chat::Llama3Chat
                 } else if model_type == "granite" {
@@ -3009,6 +3070,7 @@ impl Engine {
             speculative,
             load_secs: t0.elapsed().as_secs_f64(),
             coreml: None,
+            loop_depth,
         };
         let sampling = SamplingParams::default();
         Ok(Engine {
@@ -3105,6 +3167,7 @@ impl Engine {
             speculative: Speculative::None,
             load_secs: t0.elapsed().as_secs_f64(),
             coreml: Some(l.info),
+            loop_depth: None,
         };
         let mut arena = Arena(Vec::new());
         let files = arena.keep(ModelFiles::empty());
@@ -5053,6 +5116,11 @@ pub fn resolve_model_with(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::
     }
     #[cfg(feature = "hf")]
     {
+        // The loop adapter's repository: its base, with the adapter fetched beside it.
+        if let Some(base) = crate::qwen4_loop::base_of(spec) {
+            crate::qwen4_loop::resolve(crate::qwen4_loop::REPO, cache_dir)?;
+            return crate::hf::resolve_with(&base, cache_dir, mmproj);
+        }
         crate::hf::resolve_with(spec, cache_dir, mmproj)
     }
     #[cfg(not(feature = "hf"))]

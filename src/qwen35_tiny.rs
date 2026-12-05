@@ -34,6 +34,8 @@ struct Tensors {
     /// bytes.
     raw: Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
     seed: u64,
+    /// Store `list` as f32 (else bf16).
+    f32: bool,
 }
 
 impl Tensors {
@@ -42,6 +44,7 @@ impl Tensors {
             list: Vec::new(),
             raw: Vec::new(),
             seed,
+            f32: false,
         }
     }
 
@@ -72,9 +75,14 @@ impl Tensors {
         for (name, shape, vals) in self.list {
             let start = data.len();
             for v in vals {
-                data.extend_from_slice(&((v.to_bits() + 0x8000) >> 16).to_le_bytes()[..2]);
+                if self.f32 {
+                    data.extend_from_slice(&v.to_le_bytes());
+                } else {
+                    data.extend_from_slice(&((v.to_bits() + 0x8000) >> 16).to_le_bytes()[..2]);
+                }
             }
-            head.insert(name, json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, data.len()]}));
+            let dtype = if self.f32 { "F32" } else { "BF16" };
+            head.insert(name, json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}));
         }
         for (name, dtype, shape, bytes) in self.raw {
             let start = data.len();
@@ -333,6 +341,15 @@ fn e4m3(b: u8) -> f32 {
 /// With `fp8_table`, the n-gram table is FP8 E4M3 rows sharing one bf16 scale (the layout of
 /// Qwen/Qwen4-35B-A3B-FP8's), otherwise bf16 with the same values.
 pub fn write_qwen4(dir: &Path, fp8_table: bool) -> Result<()> {
+    write_qwen4_layers(dir, fp8_table, &QWEN4_LAYERS)
+}
+
+/// The layers of [`write_qwen4`]'s model.
+pub const QWEN4_LAYERS: [&str; 4] = ["linear_attention", "linear_attention", "full_attention", "linear_attention"];
+
+/// [`write_qwen4`] with the layers `types` (`linear_attention` or `full_attention` each; the
+/// n-gram embedding is before the second).
+pub fn write_qwen4_layers(dir: &Path, fp8_table: bool, types: &[&str]) -> Result<()> {
     let compat = dir.join(crate::engine::COMPAT_TOKENIZER_DIR);
     std::fs::create_dir_all(&compat).with_context(|| compat.display().to_string())?;
     let (h, hc, lr) = (128usize, 4usize, 32usize);
@@ -347,7 +364,6 @@ pub fn write_qwen4(dir: &Path, fp8_table: bool) -> Result<()> {
     let offsets: Vec<i64> = sizes.iter().scan(0, |a, s| Some(std::mem::replace(a, *a + s))).collect();
     let rows = (sizes.iter().sum::<i64>() as usize).next_multiple_of(128);
     let dim = e / (2 * per);
-    let types = ["linear_attention", "linear_attention", "full_attention", "linear_attention"];
     let (eot, im_end) = (SPECIAL_BASE, SPECIAL_BASE + 2);
     let mut text = json!({
         "model_type": "qwen4_moe_text",
@@ -494,6 +510,63 @@ pub fn write_qwen4(dir: &Path, fp8_table: bool) -> Result<()> {
     attn(&mut t, "mtp.layers.0.");
     moe(&mut t, "mtp.layers.0.");
     t.write(dir)
+}
+
+/// Writes a tiny loop adapter for [`write_qwen4_layers`]'s models (`crate::qwen4_loop`) at
+/// `path` (`ckpt_best.safetensors`, in f32) and its metadata beside it (`ckpt_best.json`), in the
+/// layout of `sliderforthewin/Looped-Qwen4-35B-A3B`'s canonical checkpoint: the layers `core`
+/// looped, cross-pass mixers before `mixers`, rank 32, up to 8 passes of which 3 trained, LoRA
+/// pairs on the core's first layer with zero `B` (as all of the release's are), and gates large
+/// enough for the passes to change the outputs; LoopCD-Hidden's `omega` in the metadata.
+pub fn write_qwen4_loop(path: &Path, core: (usize, usize), mixers: &[usize], cd_omega: f64) -> Result<()> {
+    let (h, hc, r, slots) = (128usize, 4usize, 32usize, 7usize);
+    let w = hc * h;
+    let mut t = Tensors::new(29);
+    t.f32 = true;
+    let s = |n: usize| 2.0 / (n as f32).sqrt();
+    let gates = |t: &mut Tensors, names: [&str; 3], bias: f32| {
+        t.add(names[0].into(), &[hc, h], 0.6, bias);
+        t.add(names[1].into(), &[slots, hc, h], 0.6, 0.0);
+        t.add(names[2].into(), &[slots, hc, h], 0.6, 0.0);
+    };
+    let we = "workspace_entry.";
+    t.add(format!("{we}norm_s.weight"), &[hc, h], 0.4, 0.0);
+    t.add(format!("{we}norm_a.weight"), &[hc, h], 0.4, 0.0);
+    t.add(format!("{we}entry_a"), &[r, 2 * w], s(2 * w), 0.0);
+    t.add(format!("{we}entry_b"), &[w, r], s(r), 0.0);
+    let n = |a: &str| format!("{we}{a}");
+    gates(&mut t, [&n("g_state_base"), &n("g_state_pass"), &n("g_state_rem")], 0.3);
+    gates(&mut t, [&n("g_mix_base"), &n("g_mix_pass"), &n("g_mix_rem")], 0.2);
+    for &l in mixers {
+        let p = format!("cross_pass_mixers.{l}.");
+        t.add(format!("{p}norm.weight"), &[hc, h], 0.4, 0.0);
+        t.add(format!("{p}mix_a"), &[r, w], s(w), 0.0);
+        t.add(format!("{p}mix_b"), &[w, r], s(r), 0.0);
+        let n = |a: &str| format!("{p}{a}");
+        gates(&mut t, [&n("gamma"), &n("gamma_pass"), &n("gamma_rem")], 0.2);
+        gates(&mut t, [&n("delta_kappa"), &n("dkappa_pass"), &n("dkappa_rem")], 0.0);
+    }
+    let lp = format!("layers.{}.mlp.shared_expert.gate_proj.", core.0);
+    t.add(format!("{lp}lora_a"), &[16, h], s(h), 0.0);
+    t.add(format!("{lp}lora_b"), &[64, 16], 0.0, 0.0);
+    t.add(format!("{lp}pass_delta"), &[slots, 16], 0.1, 0.0);
+    t.add(format!("{lp}rem_delta"), &[slots, 16], 0.1, 0.0);
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).with_context(|| d.display().to_string())?;
+    }
+    t.write_as(path)?;
+    let meta = json!({
+        "format": "looped-qwen4-exp-v1", "version": 1, "step": 0,
+        "loop_config": {
+            "core_start": core.0, "core_end": core.1, "num_passes": 3, "max_passes": slots + 1, "max_trained_passes": 3,
+            "hc_count": hc, "hidden_size": h, "entry_rank": r, "mixer_rank": r, "mixer_layers": mixers,
+            "lora_rank": 16, "lora_alpha": 32.0, "per_pass_conditioning": true,
+            "s_hat_mode": "rms_match", "mixer_source": "core_exit", "loop_cd_omega": cd_omega, "loop_cd_ref": "first",
+            "loop_cd_rms_match": true, "loop_cd_rms_mode": "per_stream", "delta_rms_match": true,
+        },
+    });
+    let mp = path.with_extension("json");
+    std::fs::write(&mp, serde_json::to_vec_pretty(&meta)?).with_context(|| mp.display().to_string())
 }
 
 #[cfg(test)]
@@ -739,5 +812,263 @@ mod tests {
         );
         let r = e.chat(&hi, &mut |_| Flow::Continue).unwrap();
         assert!(r.stats.prompt_tokens > 0);
+    }
+
+    /// Six layers (Gated DeltaNet, Gated DeltaNet, QSA, Gated DeltaNet, QSA, Gated DeltaNet) for
+    /// the loop tests: a core of `LOOP_CORE` with both kinds of layer and a coda after it.
+    const LOOP_LAYERS: [&str; 6] = [
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+        "full_attention",
+        "linear_attention",
+    ];
+    const LOOP_CORE: (usize, usize) = (2, 5);
+    const LOOP_MIXERS: [usize; 2] = [2, 4];
+
+    /// The tiny Qwen4 of [`LOOP_LAYERS`] and its loop adapter (`super::write_qwen4_loop`).
+    fn loop_model(tag: &str) -> (&'static ModelFiles, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-loop-{tag}-{}", std::process::id()));
+        super::write_qwen4_layers(&dir, false, &LOOP_LAYERS).unwrap();
+        let ck = dir.join("loop").join(crate::qwen4_loop::CKPT);
+        super::write_qwen4_loop(&ck, LOOP_CORE, &LOOP_MIXERS, 0.0).unwrap();
+        let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+        (files, dir, ck)
+    }
+
+    fn looped(
+        dir: &std::path::Path,
+        files: &'static ModelFiles,
+        ck: &std::path::Path,
+        depth: usize,
+        omega: f32,
+    ) -> &'static QwenModel<'static> {
+        let mut m = QwenModel::load(QwenConfig::load(dir).unwrap(), files, Quant::Bf16).unwrap();
+        let o = crate::qwen4_loop::LoopOptions {
+            depth: Some(depth),
+            cd_omega: Some(omega),
+        };
+        m.attach_loop(ck, &o).unwrap();
+        Box::leak(Box::new(m))
+    }
+
+    /// The trainer's loop (`loop_math.py` and `LoopedQwen4Exp.forward_from_anchor` of
+    /// `jasontitus/loopedqwen-next`) written out plainly over the raw checkpoint, on the base
+    /// model `m`: every pass in a session of its own (the trainer runs each pass over the whole
+    /// sequence; here each over the same chunks), its layers run one by one, the gates summed per
+    /// pass from the base, pass and remaining-pass tables, the entry, mixers and LoopCD-Hidden in
+    /// f64. The logits of the last token of each of `chunks`.
+    fn loop_reference(m: &QwenModel, ck: &std::path::Path, depth: usize, omega: f64, chunks: &[Vec<u32>]) -> Vec<Vec<f32>> {
+        let ex = m.exp.as_deref().unwrap();
+        let f = ModelFiles::open_file(ck, true).unwrap();
+        let g = |n: &str| -> Vec<f64> { f.f32(n).unwrap().into_iter().map(f64::from).collect() };
+        let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(ck.with_extension("json")).unwrap()).unwrap();
+        let lc = &meta["loop_config"];
+        let u = |k: &str| lc[k].as_u64().unwrap() as usize;
+        let (cs, ce) = (u("core_start"), u("core_end"));
+        let mixers: Vec<usize> = lc["mixer_layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as usize)
+            .collect();
+        let (h, hc) = (m.cfg.hidden_size, m.cfg.hc_count);
+        let w = hc * h;
+        let rank = f.info("workspace_entry.entry_a").unwrap().shape[0];
+        // `clamp_pass_slot`: 7 slots, capped at max_trained_passes - 2.
+        let cap = (u("max_trained_passes") - 2).min(u("max_passes") - 2);
+        let gate = |pfx: &str, base: &str, pass: &str, rem: &str, p: usize| -> Vec<f64> {
+            let (pe, re) = ((p - 1).min(cap), (depth - 1 - p).min(cap));
+            let (b, ps, rs) = (g(&format!("{pfx}{base}")), g(&format!("{pfx}{pass}")), g(&format!("{pfx}{rem}")));
+            (0..w).map(|i| b[i] + ps[pe * w + i] + rs[re * w + i]).collect()
+        };
+        let rms = |v: &[f64]| (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64 + 1e-6).sqrt();
+        // GroupedRMSNorm: per stream, x / rms(x) * (1 + weight).
+        let norm = |x: &[f64], wt: &[f64]| -> Vec<f64> {
+            let mut o = vec![0f64; w];
+            for s in 0..hc {
+                let r = rms(&x[s * h..(s + 1) * h]);
+                for i in s * h..(s + 1) * h {
+                    o[i] = x[i] / r * (1.0 + wt[i]);
+                }
+            }
+            o
+        };
+        let lowrank = |a: &[f64], b: &[f64], x: &[f64]| -> Vec<f64> {
+            let n_in = x.len();
+            let lo: Vec<f64> = (0..rank).map(|k| (0..n_in).map(|i| a[k * n_in + i] * x[i]).sum()).collect();
+            (0..w).map(|o| (0..rank).map(|k| b[o * rank + k] * lo[k]).sum()).collect()
+        };
+        let f64s = |v: &[f32]| -> Vec<f64> { v.iter().map(|&x| x as f64).collect() };
+        let f32s = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
+        let we = "workspace_entry.";
+        let (ea, eb) = (g(&format!("{we}entry_a")), g(&format!("{we}entry_b")));
+        let (ns_w, na_w) = (g(&format!("{we}norm_s.weight")), g(&format!("{we}norm_a.weight")));
+        let mut sess: Vec<QwenSession> = (0..depth).map(|_| m.new_session()).collect();
+        let mut out = Vec::new();
+        for toks in chunks {
+            let t = toks.len();
+            let (mut x, rope) = m.exp_begin(&mut sess[0], toks, &[]);
+            for l in 0..cs {
+                m.exp_layer(ex, &mut sess[0], l, l, &mut x, &rope, false, true);
+            }
+            let anchor = f64s(&x);
+            for l in cs..ce {
+                m.exp_layer(ex, &mut sess[0], l, l, &mut x, &rope, false, true);
+            }
+            let s0 = f64s(&x);
+            let mut sp = s0.clone();
+            for (p, ps) in sess.iter_mut().enumerate().skip(1) {
+                let gs = gate(we, "g_state_base", "g_state_pass", "g_state_rem", p);
+                let gm = gate(we, "g_mix_base", "g_mix_pass", "g_mix_rem", p);
+                let mut xn = vec![0f64; t * w];
+                for ti in 0..t {
+                    let (a, s) = (&anchor[ti * w..(ti + 1) * w], &sp[ti * w..(ti + 1) * w]);
+                    let (ns, na) = (norm(s, &ns_w), norm(a, &na_w));
+                    let d = lowrank(&ea, &eb, &[ns.clone(), na].concat());
+                    for st in 0..hc {
+                        let rg = st * h..(st + 1) * h;
+                        let (ra, rn, rd) = (rms(&a[rg.clone()]), rms(&ns[rg.clone()]), rms(&d[rg.clone()]));
+                        for i in rg {
+                            let s_hat = ns[i] * ra / rn;
+                            xn[ti * w + i] = a[i] + gs[i].tanh() * (s_hat - a[i]) + gm[i].tanh() * d[i] * ra / rd;
+                        }
+                    }
+                }
+                let mut xf = f32s(&xn);
+                for l in cs..ce {
+                    if mixers.contains(&l) {
+                        let q = format!("cross_pass_mixers.{l}.");
+                        let gg = gate(&q, "gamma", "gamma_pass", "gamma_rem", p);
+                        let dk = gate(&q, "delta_kappa", "dkappa_pass", "dkappa_rem", p);
+                        let (ma, mb, mw) = (g(&format!("{q}mix_a")), g(&format!("{q}mix_b")), g(&format!("{q}norm.weight")));
+                        for ti in 0..t {
+                            let d = lowrank(&ma, &mb, &norm(&sp[ti * w..(ti + 1) * w], &mw));
+                            let x4 = f64s(&xf[ti * w..(ti + 1) * w]);
+                            for st in 0..hc {
+                                let rg = st * h..(st + 1) * h;
+                                let (rx, rd) = (rms(&x4[rg.clone()]), rms(&d[rg.clone()]));
+                                for i in rg {
+                                    xf[ti * w + i] = (x4[i] + dk[i].tanh() * x4[i] + gg[i].tanh() * d[i] * rx / rd) as f32;
+                                }
+                            }
+                        }
+                    }
+                    m.exp_layer(ex, ps, l, l, &mut xf, &rope, false, false);
+                }
+                sp = f64s(&xf);
+            }
+            if depth > 1 {
+                let mut e = sp.clone();
+                if omega != 0.0 {
+                    for ti in 0..t {
+                        for st in 0..hc {
+                            let rg = ti * w + st * h..ti * w + (st + 1) * h;
+                            let ext: Vec<f64> = rg.clone().map(|i| sp[i] + omega * (sp[i] - s0[i])).collect();
+                            let k = rms(&sp[rg.clone()]) / rms(&ext);
+                            for (j, i) in rg.enumerate() {
+                                e[i] = ext[j] * k;
+                            }
+                        }
+                    }
+                }
+                x = f32s(&e);
+            }
+            for l in ce..m.layers.len() {
+                m.exp_layer(ex, &mut sess[0], l, l, &mut x, &rope, false, true);
+            }
+            for s in &mut sess[1..] {
+                s.pos += t;
+            }
+            let hs = m.exp_end(ex, &mut sess[0], x, t, false);
+            out.push(m.logits(&hs[(t - 1) * h..], 1));
+        }
+        out
+    }
+
+    fn rel_diff(a: &[f32], b: &[f32]) -> f32 {
+        let scale = b.iter().fold(0f32, |x, v| x.max(v.abs()));
+        a.iter().zip(b).fold(0f32, |x, (p, q)| x.max((p - q).abs())) / scale
+    }
+
+    /// The loop adapter (`crate::qwen4_loop`) on a tiny Qwen4 against [`loop_reference`]: a
+    /// prompt past the QSA budget and across an EOS in three passes, then one-token steps, at
+    /// depths 2, 3 and 5 (past the trained 3: the clamped slots) and with LoopCD-Hidden; the
+    /// passes change the logits. Depth 1 is the base model bit for bit; the whole prompt in one
+    /// pass gives the chunked passes' last logits.
+    #[test]
+    fn qwen4_loop_matches_reference() {
+        let (files, dir, ck) = loop_model("ref");
+        let base = Box::leak(Box::new(
+            QwenModel::load(QwenConfig::load(&dir).unwrap(), files, Quant::Bf16).unwrap(),
+        ));
+        let mut a = toks(40, 7);
+        a[9] = super::SPECIAL_BASE;
+        let chunks: Vec<Vec<u32>> = [&a[..17], &a[17..39], &a[39..], &[5], &[77], &[200], &[3]]
+            .iter()
+            .map(|c| c.to_vec())
+            .collect();
+        let run = |m: &QwenModel| -> Vec<Vec<f32>> {
+            let mut s = m.new_session();
+            chunks.iter().map(|c| m.forward(&mut s, c)).collect()
+        };
+        let plain = run(base);
+        let one = looped(&dir, files, &ck, 1, 0.0);
+        for (g, w) in run(one).iter().zip(&plain) {
+            assert_eq!(bits(g), bits(w), "depth 1 against the base model");
+        }
+        for (depth, omega) in [(2, 0.0), (3, 0.0), (5, 0.0), (3, 0.15)] {
+            let m = looped(&dir, files, &ck, depth, omega);
+            let got = run(m);
+            let want = loop_reference(base, &ck, depth, omega as f64, &chunks);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                let d = rel_diff(g, w);
+                assert!(d < 1e-3, "depth {depth} omega {omega} step {i}: {d}");
+                assert_eq!(argmax(g), argmax(w), "depth {depth} omega {omega} step {i}");
+            }
+            let moved = got.iter().zip(&plain).map(|(g, p)| rel_diff(g, p)).fold(0f32, f32::max);
+            assert!(moved > 0.05, "depth {depth}: the loop changes the logits by {moved} only");
+            // The trainer's form: the whole sequence in one pass.
+            let mut s = m.new_session();
+            let whole = m.forward(&mut s, &a);
+            assert!(rel_diff(&whole, &got[2]) < 1e-3, "depth {depth}: one pass against three");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// MTP speculative decoding over a looped model (verification passes of several tokens,
+    /// rewinds of every pass's caches) gives the plain greedy tokens.
+    #[test]
+    fn qwen4_loop_mtp_greedy() {
+        let (files, dir, ck) = loop_model("mtp");
+        let m = looped(&dir, files, &ck, 3, 0.0);
+        let mut a = toks(40, 9);
+        a[11] = super::SPECIAL_BASE;
+        let plain = {
+            let mut s = m.new_session();
+            let l = m.forward(&mut s, &a);
+            let mut out = vec![argmax(&l)];
+            for l in steps(m, &mut s, out[0], 15) {
+                out.push(argmax(&l));
+            }
+            out
+        };
+        let mtp = Box::leak(Box::new(m.load_mtp(files).unwrap()));
+        let opts = MtpOptions {
+            draft_tokens: 3,
+            stop: Vec::new(),
+            ..MtpOptions::default()
+        };
+        let mut d = MtpDecoder::new(m, mtp, opts);
+        let l = d.prefill(&a, 512);
+        let mut g = Sampler::new(0.0, 0, 1.0, 1);
+        let mut out = vec![argmax(&l)];
+        d.push(out[0]);
+        while out.len() < plain.len() {
+            out.extend(d.step(&mut g, plain.len() - out.len()));
+        }
+        assert_eq!(out, plain);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

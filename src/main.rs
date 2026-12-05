@@ -156,6 +156,11 @@ struct Args {
     size: Option<(usize, usize)>,
     sampler: Option<String>,
     loras: Vec<oxinfer::sd::lora::LoraSpec>,
+    /// Qwen4: a loop adapter (`--loop`, implied by the adapter repository's model reference),
+    /// its depth and LoopCD-Hidden omega (see `oxinfer::qwen4_loop`).
+    loop_adapter: Option<String>,
+    loop_depth: Option<usize>,
+    loop_cd: Option<f32>,
     /// Image editing: the input images (repeatable: Qwen-Image-Edit-2509 / 2511 take several;
     /// the others the first), a mask (white = repaint), strength, image guidance.
     init_images: Vec<PathBuf>,
@@ -437,6 +442,12 @@ fn usage() -> ! {
          \x20                      GGUF adapter (for a GGUF base of its architecture; org/repo/file.gguf)\n\
          \x20 --lora-merge         merge the LoRA updates into the weights at load (float weights: exact;\n\
          \x20                      quantized ones are re-quantized, GGUF blocks as Q8)\n\
+         \x20 --loop DIR|REPO|none Qwen4: a loop adapter (recurrent depth over the middle layers; its\n\
+         \x20                      ckpt_best.safetensors, a folder or org/repo holding it); --model\n\
+         \x20                      sliderforthewin/Looped-Qwen4-35B-A3B[:QUANT] implies it (base: unsloth's\n\
+         \x20                      GGUF, UD-Q4_K_M by default); none runs the base\n\
+         \x20 --loop-depth N       passes over the loop's layers (default 3, the adapter's; 1 = the base)\n\
+         \x20 --loop-cd OMEGA      LoopCD-Hidden: push the last pass away from the first (default 0: off)\n\
          \x20 --cache-dir DIR      where fetched models are cached\n\
          \x20 --offline            with any command: ask no hub, repo ids load from the cache or fail\n\
          \x20                      (also HF_HUB_OFFLINE=1)\n\
@@ -871,6 +882,9 @@ fn parse_args() -> Result<Args> {
         size: None,
         sampler: None,
         loras: Vec::new(),
+        loop_adapter: None,
+        loop_depth: None,
+        loop_cd: None,
         mask: None,
         strength: None,
         image_guidance: None,
@@ -1141,6 +1155,9 @@ fn parse_args() -> Result<Args> {
             "--negative" => a.negative = val()?,
             "--sampler" => a.sampler = Some(val()?),
             "--lora" => a.loras.push(oxinfer::sd::lora::LoraSpec::parse(&val()?)?),
+            "--loop" => a.loop_adapter = Some(val()?),
+            "--loop-depth" => a.loop_depth = Some(val()?.parse().context("--loop-depth: a number of passes")?),
+            "--loop-cd" => a.loop_cd = Some(val()?.parse().context("--loop-cd: a number")?),
             "--init-image" => a.init_images.push(PathBuf::from(val()?)),
             "--frames" => a.frames = Some(val()?.parse()?),
             "--last-image" => a.last_image = Some(PathBuf::from(val()?)),
@@ -1712,6 +1729,21 @@ fn main() -> Result<()> {
     }
     // Resolve repo ids to cached local directories.
     let spec = args.model.to_string_lossy().to_string();
+    // A loop adapter: given, or implied by its repository's model reference (fetched with it).
+    if args.loop_adapter.is_none() {
+        args.loop_adapter = oxinfer::qwen4_loop::adapter_of(&spec);
+    }
+    args.loop_adapter = match args.loop_adapter.as_deref() {
+        None | Some("none") | Some("off") => None,
+        Some(l) => Some(
+            oxinfer::qwen4_loop::resolve(l, args.cache_dir.as_deref())?
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    };
+    if args.loop_adapter.is_none() && (args.loop_depth.is_some() || args.loop_cd.is_some()) {
+        bail!("--loop-depth and --loop-cd go with a loop adapter (--loop)");
+    }
     // (A single safetensors file: a BFL FLUX checkpoint, local or `org/name/file.safetensors`.)
     // A preset id (`--model kromoss-famegrid`, or `--preset` with no model): its pipeline
     // resolves the base and the LoRA files.
@@ -1824,6 +1856,9 @@ fn run_session(args: &Args) -> Result<()> {
     opts.prompt_cache_gb = args.prompt_cache_gb;
     opts.loras = args.loras.clone();
     opts.lora_merge = args.moss.lora_merge;
+    opts.loop_adapter = Some(args.loop_adapter.clone().unwrap_or_else(|| "none".into()));
+    opts.loop_depth = args.loop_depth;
+    opts.loop_cd = args.loop_cd;
     let mut e = Engine::load(&args.model.to_string_lossy(), &opts)?;
     let info = e.info().clone();
     eprintln!(
@@ -2782,6 +2817,25 @@ fn run_qwen(mut args: Args) -> Result<()> {
         None => {}
     }
     attach_loras(&args, &mut model)?;
+    if let Some(l) = &args.loop_adapter {
+        let mut lo = oxinfer::qwen4_loop::LoopOptions::default();
+        lo.depth = args.loop_depth;
+        lo.cd_omega = args.loop_cd;
+        model.attach_loop(std::path::Path::new(l), &lo)?;
+        let a = model.loop_adapter().unwrap();
+        eprintln!(
+            "[loop adapter: layers {}-{} run {} time{}{}]",
+            a.core_start,
+            a.core_end - 1,
+            a.depth,
+            if a.depth == 1 { " (the base model)" } else { "s" },
+            if a.cd_omega() != 0.0 {
+                format!(", LoopCD-Hidden omega {}", a.cd_omega())
+            } else {
+                String::new()
+            }
+        );
+    }
     let tok = load_tokenizer(&args.model)?;
     let qwen2_fmt;
     let model_type = config::model_type(&args.model)?;

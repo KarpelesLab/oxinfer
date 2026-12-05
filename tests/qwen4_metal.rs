@@ -3,7 +3,8 @@
 //! decoding attends sparsely, the indexer selecting on the device) and across an EOS, then greedy
 //! one-token steps, against the same model on the CPU; a multi-token GPU pass (MTP's
 //! verification) against the CPU's logits of the same tokens; MTP speculative decoding on the GPU
-//! against plain greedy decoding there.
+//! against plain greedy decoding there. The same with a loop adapter (`oxinfer::qwen4_loop`,
+//! `qwen::tiny::write_qwen4_loop`: six layers, three of them run three times, LoopCD-Hidden on).
 //!
 //! Its own test binary: it installs the process-wide GPU backend.
 
@@ -38,11 +39,27 @@ fn qwen4_tiny_gpu_matches_cpu() {
     };
     let dir = std::env::temp_dir().join(format!("oxinfer-q4-metal-{}", std::process::id()));
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
-    let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+    check(&dir, None, "base");
+    std::fs::remove_dir_all(&dir).ok();
+    // Looped: Gated DeltaNet, Gated DeltaNet, QSA, Gated DeltaNet, QSA, Gated DeltaNet; layers 2
+    // to 4 three times, mixers before 2 and 4.
+    let dir = std::env::temp_dir().join(format!("oxinfer-q4-metal-loop-{}", std::process::id()));
+    let (g, a) = ("linear_attention", "full_attention");
+    oxinfer::qwen::tiny::write_qwen4_layers(&dir, false, &[g, g, a, g, a, g]).unwrap();
+    let ck = dir.join("loop").join(oxinfer::qwen4_loop::CKPT);
+    oxinfer::qwen::tiny::write_qwen4_loop(&ck, (2, 5), &[2, 4], 0.15).unwrap();
+    check(&dir, Some(&ck), "looped");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn check(dir: &std::path::Path, ck: Option<&std::path::Path>, what: &str) {
+    let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(dir, true).unwrap()));
     let load = || -> &'static QwenModel<'static> {
-        Box::leak(Box::new(
-            QwenModel::load(QwenConfig::load(&dir).unwrap(), files, Quant::Bf16).unwrap(),
-        ))
+        let mut m = QwenModel::load(QwenConfig::load(dir).unwrap(), files, Quant::Bf16).unwrap();
+        if let Some(ck) = ck {
+            m.attach_loop(ck, &Default::default()).unwrap();
+        }
+        Box::leak(Box::new(m))
     };
     // The CPU's reference: a model that only ever runs without the backend (a model's GPU decode
     // plan is built at its first step and kept).
@@ -66,10 +83,13 @@ fn qwen4_tiny_gpu_matches_cpu() {
     let (gt, gl) = greedy(m);
     let (ct, cl) = oxinfer::gpu::on_cpu(|| greedy(mc));
     let worst = gl.iter().zip(&cl).map(|(g, c)| rel(g, c)).fold(0f32, f32::max);
-    eprintln!("[Qwen4 tiny: GPU against CPU over the prompt and {n} steps: {worst:.1e} of the logits' scale]");
-    assert_eq!(gt, ct);
-    assert!(worst > 0.0, "the GPU's logits are the CPU's bit for bit: did the device run?");
-    assert!(worst < 1e-3, "{worst}");
+    eprintln!("[Qwen4 tiny, {what}: GPU against CPU over the prompt and {n} steps: {worst:.1e} of the logits' scale]");
+    assert_eq!(gt, ct, "{what}");
+    assert!(
+        worst > 0.0,
+        "{what}: the GPU's logits are the CPU's bit for bit: did the device run?"
+    );
+    assert!(worst < 1e-3, "{what}: {worst}");
 
     // A multi-token GPU pass (as MTP verifies drafts) gives the CPU's logits of the same tokens.
     let block = &ct[..4];
@@ -82,8 +102,8 @@ fn qwen4_tiny_gpu_matches_cpu() {
         block.iter().flat_map(|&t| mc.forward(&mut s, &[t])).collect()
     });
     let r = rel(&pass, &want);
-    eprintln!("[Qwen4 tiny: a 4-token GPU pass against the CPU: {r:.1e}]");
-    assert!(r < 1e-3, "{r}");
+    eprintln!("[Qwen4 tiny, {what}: a 4-token GPU pass against the CPU: {r:.1e}]");
+    assert!(r < 1e-3, "{what}: {r}");
 
     // MTP speculative decoding on the device: the plain greedy tokens.
     let mtp = Box::leak(Box::new(m.load_mtp(files).unwrap()));
@@ -97,6 +117,5 @@ fn qwen4_tiny_gpu_matches_cpu() {
     while out.len() < gt.len() {
         out.extend(d.step(&mut g, gt.len() - out.len()));
     }
-    assert_eq!(out, gt);
-    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(out, gt, "{what}: MTP");
 }

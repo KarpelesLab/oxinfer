@@ -1685,6 +1685,7 @@ fn op_kind(op: &MOp) -> String {
         MOp::QsaScore { .. } => "qsa score".into(),
         MOp::QsaTopk { .. } => "qsa topk".into(),
         MOp::PleGate { .. } => "ple".into(),
+        MOp::LoopBlend { .. } => "loop".into(),
         _ => "other".into(),
     }
 }
@@ -2204,7 +2205,7 @@ fn dec_only_kind(op: &MOp) -> &'static str {
         MOp::GdnConv { .. } => "gdnc",
         MOp::Mamba2 { .. } => "mamba2",
         MOp::GdnRule { .. } => "gdnr",
-        MOp::Glu { .. } | MOp::Ew { .. } | MOp::PleGate { .. } | MOp::Fold { .. } => "glu",
+        MOp::Glu { .. } | MOp::Ew { .. } | MOp::PleGate { .. } | MOp::LoopBlend { .. } | MOp::Fold { .. } => "glu",
         MOp::LoraDown { .. } | MOp::LoraUp { .. } => "lora",
         MOp::Steer { .. } | MOp::NeuronEdit { .. } => "iv",
         MOp::AddNorm { .. } => "norm",
@@ -2647,6 +2648,19 @@ enum MOp {
         n: u32,
         hc: u32,
         /// Multi-token plans: the pipeline and the k, q, v, out strides.
+        t: Option<(Id, [u32; 4])>,
+    },
+    /// See `Op::LoopBlend` (`coef`: constants offset; `p`: n, hc, has_u, eps bits).
+    LoopBlend {
+        pipe: Id,
+        a: usize,
+        u: usize,
+        v: usize,
+        out: usize,
+        coef: usize,
+        hc: u32,
+        p: [u32; 4],
+        /// Multi-token plans: the pipeline and the a, u, v, out strides.
         t: Option<(Id, [u32; 4])>,
     },
     Steer {
@@ -4922,6 +4936,40 @@ impl MetalBackend {
                     rd.extend(gate.map(|v| rng(v, 1)));
                     (rd, vec![rng(y, n_out)])
                 }
+                Op::LoopBlend {
+                    a,
+                    u,
+                    v,
+                    out,
+                    coef,
+                    n,
+                    hc,
+                    eps,
+                } => {
+                    if coef.len() != if u.is_some() { 3 } else { 2 } * hc * n {
+                        return None;
+                    }
+                    let uv = u.unwrap_or(a);
+                    emit.push(MOp::LoopBlend {
+                        pipe: self.named_pipeline("dec_loop_blend")?,
+                        a: byte(a),
+                        u: byte(uv),
+                        v: byte(v),
+                        out: byte(out),
+                        coef: cst(coef),
+                        hc: hc as u32,
+                        p: [n as u32, hc as u32, u.is_some() as u32, eps.to_bits()],
+                        t: if mt {
+                            Some((
+                                self.named_pipeline("dec_loop_blend_t")?,
+                                [ts(a) as u32, ts(uv) as u32, ts(v) as u32, ts(out) as u32],
+                            ))
+                        } else {
+                            None
+                        },
+                    });
+                    (vec![rng(a, hc * n), rng(uv, hc * n), rng(v, hc * n)], vec![rng(out, hc * n)])
+                }
                 Op::Fold { x, out, n, fold } => {
                     let bl = fold.block;
                     if (fold.regular && !bl.trailing_zeros().is_multiple_of(2))
@@ -7090,6 +7138,28 @@ impl MetalPlan<'_> {
                 e.bytes(&ts, 5);
                 e.dispatch((*hc as usize, t), 1024);
             }
+            MOp::LoopBlend {
+                a,
+                u,
+                v,
+                out,
+                coef,
+                hc,
+                p,
+                t: tk,
+                ..
+            } => {
+                let (pipe, ts) = tk.expect("multi-token loop blend");
+                e.pipe(pipe);
+                e.buf(arena, *a, 0);
+                e.buf(arena, *u, 1);
+                e.buf(arena, *v, 2);
+                e.buf(arena, *out, 3);
+                e.buf(consts, *coef, 4);
+                e.bytes(p, 5);
+                e.bytes(&ts, 6);
+                e.dispatch((*hc as usize, t), 1024);
+            }
             MOp::QsaKey {
                 pipe, k, kv, w, p, t: tk, ..
             } => {
@@ -8797,6 +8867,26 @@ impl MetalPlan<'_> {
                 e.buf(arena, *v, 2);
                 e.buf(arena, *out, 3);
                 e.bytes(&[*n, *hc], 4);
+                e.dispatch((*hc as usize, 1), 1024);
+            }
+            MOp::LoopBlend {
+                pipe,
+                a,
+                u,
+                v,
+                out,
+                coef,
+                hc,
+                p,
+                ..
+            } => {
+                e.pipe(*pipe);
+                e.buf(arena, *a, 0);
+                e.buf(arena, *u, 1);
+                e.buf(arena, *v, 2);
+                e.buf(arena, *out, 3);
+                e.buf(consts, *coef, 4);
+                e.bytes(p, 5);
                 e.dispatch((*hc as usize, 1), 1024);
             }
             MOp::Steer { pipe, x, hot, cold, p } => {

@@ -3018,6 +3018,57 @@ kernel void dec_ple_gate_t(device const float* k [[buffer(0)]], device const flo
     for (uint i = tid; i < n; i += nt) o[i] = sig * vs[i];
 }
 
+// ---- A looped Qwen4's pass blend (`Op::LoopBlend`): one threadgroup per stream s (of the hc
+// streams of n), with rms(x) = sqrt(mean of x^2 + eps) over the stream: out[i] = ca[i] a[i] (+ cu[i]
+// u[i] rms(a) / rms(u) with u) + cv[i] v[i] rms(a) / rms(v), coef [ca | cu | cv] or [ca | cv] (hc n
+// each); p = (n, hc, has_u, eps bits). out may be a.
+inline void loop_blend_body(device const float* a, device const float* u, device const float* v, device float* out,
+                            device const float* coef, constant uint4& p, uint s, uint tid, uint nt, uint sg, uint lane,
+                            threadgroup float* red) {
+    uint n = p.x;
+    bool has_u = p.z != 0;
+    float eps = as_type<float>(p.w);
+    ulong w = (ulong)p.y * n, o = (ulong)s * n;
+    float sa = 0.f, su = 0.f, sv = 0.f;
+    for (uint i = tid; i < n; i += nt) {
+        float x = a[o + i], z = v[o + i];
+        sa += x * x;
+        sv += z * z;
+        if (has_u) {
+            float y = u[o + i];
+            su += y * y;
+        }
+    }
+    float ra = sqrt(tg_total(sa, nt, sg, lane, red) / (float)n + eps);
+    float fv = ra / sqrt(tg_total(sv, nt, sg, lane, red) / (float)n + eps);
+    float fu = has_u ? ra / sqrt(tg_total(su, nt, sg, lane, red) / (float)n + eps) : 0.f;
+    device const float* cv = coef + (has_u ? 2 : 1) * w;
+    for (uint i = tid; i < n; i += nt) {
+        ulong k = o + i;
+        float r = coef[k] * a[k];
+        if (has_u) r += coef[w + k] * u[k] * fu;
+        out[k] = r + cv[k] * v[k] * fv;
+    }
+}
+kernel void dec_loop_blend(device const float* a [[buffer(0)]], device const float* u [[buffer(1)]], device const float* v [[buffer(2)]],
+                           device float* out [[buffer(3)]], device const float* coef [[buffer(4)]], constant uint4& p [[buffer(5)]],
+                           uint s [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                           uint nt [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[32];
+    loop_blend_body(a, u, v, out, coef, p, s, tid, nt, sg, lane, red);
+}
+// Several tokens (grid y): ts = strides of a, u, v, out.
+kernel void dec_loop_blend_t(device const float* a [[buffer(0)]], device const float* u [[buffer(1)]], device const float* v [[buffer(2)]],
+                             device float* out [[buffer(3)]], device const float* coef [[buffer(4)]], constant uint4& p [[buffer(5)]],
+                             constant uint4& ts [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                             uint2 tid2 [[thread_position_in_threadgroup]], uint2 nt2 [[threads_per_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[32];
+    ulong t = tg.y;
+    loop_blend_body(a + t * ts.x, u + t * ts.y, v + t * ts.z, out + t * ts.w, coef, p, tg.x, tid2.x, nt2.x, sg, lane, red);
+}
+
 // ---- Runtime LoRA updates (crate::lora, `Op::Lora`) -----------------------------------------------
 // p: n_in, r, n_out, then the token strides of x, u, y and the gate, and whether there is a gate.
 struct LoraP { uint n_in, r, n_out, xs, us, ys, gs, has_gate; };

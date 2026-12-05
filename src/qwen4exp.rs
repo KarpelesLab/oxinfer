@@ -331,6 +331,8 @@ pub(crate) struct Exp<'a> {
     pub layers: Vec<ExpLayer<'a>>,
     pub mixer: Hc<'a>,
     pub ple: Option<Ple<'a>>,
+    /// The loop adapter (recurrent depth over some layers, see `crate::qwen4_loop`), if attached.
+    pub looped: Option<Box<crate::qwen4_loop::LoopAdapter>>,
 }
 
 /// Indexer keys of one full-attention layer: the raw key of every cached position and the pooled
@@ -452,7 +454,12 @@ impl<'a> Exp<'a> {
             [one] if *one >= 1 && *one <= cfg.num_hidden_layers => Some(load_ple(ld, files, prefix, one - 1, h)?),
             other => bail!("n-gram embedding on layers {other:?}: one layer is supported"),
         };
-        Ok(Exp { layers, mixer, ple })
+        Ok(Exp {
+            layers,
+            mixer,
+            ple,
+            looped: None,
+        })
     }
 
     /// The extra weights of layer `l` (streaming units).
@@ -470,6 +477,15 @@ impl<'a> Exp<'a> {
         v
     }
 
+    /// The layer each cache slot of a session runs: the layers, then with a loop adapter the
+    /// core's layers again for each extra pass (`crate::qwen4_loop::LoopAdapter::slot`).
+    pub(crate) fn slot_layers(&self) -> Vec<usize> {
+        match &self.looped {
+            Some(lp) => lp.slot_layers(self.layers.len()),
+            None => (0..self.layers.len()).collect(),
+        }
+    }
+
     pub(crate) fn new_session(&self, cfg: &QwenConfig) -> ExpSession {
         let w = cfg.hc_count * cfg.hidden_size;
         ExpSession {
@@ -478,9 +494,9 @@ impl<'a> Exp<'a> {
             ple_conv0: Vec::new(),
             ple_rec: Vec::new(),
             idx: self
-                .layers
-                .iter()
-                .map(|l| l.indexer.as_ref().map(|_| IdxCache::new(cfg.indexer_head_dim)))
+                .slot_layers()
+                .into_iter()
+                .map(|l| self.layers[l].indexer.as_ref().map(|_| IdxCache::new(cfg.indexer_head_dim)))
                 .collect(),
             ratio: cfg.indexer_compress_ratio.max(1),
             w,
@@ -794,12 +810,63 @@ impl<'a> QwenModel<'a> {
         mm: &[(usize, &[f32])],
         record: bool,
     ) -> Vec<f32> {
+        let t = tokens.len();
+        let w = self.cfg.hc_count * self.cfg.hidden_size;
+        let (mut x, rope) = self.exp_begin(sess, tokens, mm);
+        let n_layers = self.layers.len();
+        let lp = ex.looped.as_deref();
+        // With a loop adapter: the anchors (the streams entering the core), the previous pass's
+        // exits and the first pass's (LoopCD-Hidden).
+        let (mut anchor, mut s_prev, mut s_first) = (Vec::new(), Vec::new(), Vec::new());
+        let sched = match lp {
+            Some(lp) => lp.schedule(n_layers),
+            None => (0..n_layers).map(|l| (0, l)).collect(),
+        };
+        for (p, l) in sched {
+            let mut slot = l;
+            if let Some(lp) = lp {
+                slot = lp.slot(n_layers, p, l);
+                if l == lp.core_start {
+                    if p == 0 {
+                        anchor.clone_from(&x);
+                    } else {
+                        // The previous pass's exit, then this pass's entry from it.
+                        s_prev = std::mem::take(&mut x);
+                        if p == 1 && lp.cd_first() {
+                            s_first.clone_from(&s_prev);
+                        }
+                        x = vec![0f32; t * w];
+                        lp.entry(p, &anchor, &s_prev, t, &mut x);
+                    }
+                }
+                if p > 0
+                    && let Some(mi) = lp.mixer_at(l)
+                {
+                    lp.mix(p, mi, &mut x, &s_prev, t);
+                }
+                if p == 0 && l == lp.core_end && lp.depth > 1 {
+                    lp.loop_cd(&mut x, if lp.cd_first() { &s_first } else { &s_prev }, t);
+                }
+            }
+            self.exp_layer(ex, sess, l, slot, &mut x, &rope, record, p == 0);
+            // (A core layer's output is its last pass's.)
+            let last = lp.is_none_or(|lp| p + 1 == lp.depth || !(lp.core_start..lp.core_end).contains(&l));
+            if last && sess.capture.contains(&l) {
+                sess.captured.push((l, x.clone()));
+            }
+        }
+        self.exp_end(ex, sess, x, t, record)
+    }
+
+    /// The start of a Qwen4-Exp forward of `tokens` (and the embeddings `mm` at some of them):
+    /// the residual streams (`hc` copies of each token's embedding) and the RoPE tables; the
+    /// n-gram contexts take the tokens.
+    pub(crate) fn exp_begin(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])]) -> (Vec<f32>, (Vec<f32>, Vec<f32>)) {
         let cfg = &self.cfg;
         let t = tokens.len();
         let (h, hc) = (cfg.hidden_size, cfg.hc_count);
         let w = hc * h;
         let start = sess.pos;
-
         let mut x0 = vec![0f32; t * h];
         if let Some(s) = &self.stream {
             let rows: Vec<(usize, usize)> = tokens.iter().flat_map(|&tk| self.embed.row_ranges(tk as usize, h)).collect();
@@ -809,7 +876,7 @@ impl<'a> QwenModel<'a> {
         for &(i, emb) in mm {
             x0[i * h..(i + 1) * h].copy_from_slice(emb);
         }
-        let (cos, sin) = self.exp_rope_at(&sess.spans, &sess.positions, start, t);
+        let rope = self.exp_rope_at(&sess.spans, &sess.positions, start, t);
         // The n-gram ids of image positions are the image token (as the reference hashes them).
         {
             let es = sess.exp.as_mut().expect("Qwen4-Exp session");
@@ -825,66 +892,91 @@ impl<'a> QwenModel<'a> {
                 x[ti * w + s * h..ti * w + (s + 1) * h].copy_from_slice(&x0[ti * h..(ti + 1) * h]);
             }
         }
-        drop(x0);
+        (x, rope)
+    }
 
+    /// Layer `l` of a Qwen4-Exp forward on the streams `x` (`[t, hc * h]`, the tokens from
+    /// `sess.pos`), with the caches of slot `slot` (the layer's, or a loop pass's: see
+    /// `crate::qwen4_loop`); `ple`: the n-gram block before it runs (when it is its layer).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exp_layer(
+        &self,
+        ex: &Exp<'a>,
+        sess: &mut QwenSession,
+        l: usize,
+        slot: usize,
+        x: &mut [f32],
+        rope: &(Vec<f32>, Vec<f32>),
+        record: bool,
+        ple: bool,
+    ) {
+        let cfg = &self.cfg;
+        let (h, hc) = (cfg.hidden_size, cfg.hc_count);
+        let t = x.len() / (hc * h);
+        let start = sess.pos;
+        let (cos, sin) = rope;
         let mut hn = vec![0f32; t * h];
         let mut y = vec![0f32; t * h];
         let mut inj = vec![0f32; t * hc];
-        for (l, layer) in self.layers.iter().enumerate() {
-            let _unit = crate::stream::enter(&self.stream, l);
-            let el = &ex.layers[l];
-            if let Some(p) = &ex.ple
-                && p.layer == l
-            {
-                let es = sess.exp.as_mut().unwrap();
-                let mut rec = Vec::new();
-                if record {
-                    es.ple_conv0 = es.ple_conv.to_vec();
-                }
-                p.forward(
-                    cfg,
-                    self.stream.as_ref(),
-                    &es.toks,
-                    &mut x,
-                    t,
-                    &mut es.ple_conv,
-                    record.then_some(&mut rec),
-                );
-                if record {
-                    es.ple_rec = rec;
-                }
+        let layer = &self.layers[l];
+        let _unit = crate::stream::enter(&self.stream, l);
+        let el = &ex.layers[l];
+        if let Some(pl) = &ex.ple
+            && pl.layer == l
+            && ple
+        {
+            let es = sess.exp.as_mut().unwrap();
+            let mut rec = Vec::new();
+            if record {
+                es.ple_conv0 = es.ple_conv.to_vec();
             }
-            el.attn_hc.mix(cfg, &x, t, &mut hn, &mut inj);
-            match &layer.mixer {
-                crate::qwen::Mixer::Lightning(_) | crate::qwen::Mixer::Conv(_) => unreachable!("Qwen4-Exp has no such layers"),
-                crate::qwen::Mixer::Gdn(gd) => {
-                    let rec = if record { Some(&mut sess.rec[l]) } else { None };
-                    sess.gpu_states_kept = false;
-                    self.gdn_forward(gd, sess.gdn[l].as_mut().unwrap(), rec, &hn, t, &mut y);
-                }
-                crate::qwen::Mixer::Attn(at) => {
-                    let ix = el.indexer.as_ref().expect("QSA indexer");
-                    let sel = self.qsa_select_all(ix, sess, l, &hn, t, start);
-                    let cache = sess.kv[l].as_mut().unwrap();
-                    self.attn_forward_sel(at, cache, &hn, t, start, &cos, &sin, sel.as_deref(), &mut y);
-                }
-            }
-            combine(&mut x, &y, &inj, t, h, hc);
-            el.mlp_hc.mix(cfg, &x, t, &mut hn, &mut inj);
-            let need = |ids: &[usize]| {
-                if let Some(s) = &self.stream {
-                    s.need_parts(l, ids)
-                }
-            };
-            layer
-                .ffn
-                .forward(&hn, t, h, &mut y, self.stream.as_ref().map(|_| &need as &dyn Fn(&[usize])), None);
-            combine(&mut x, &y, &inj, t, h, hc);
-            if sess.capture.contains(&l) {
-                sess.captured.push((l, x.clone()));
+            pl.forward(
+                cfg,
+                self.stream.as_ref(),
+                &es.toks,
+                x,
+                t,
+                &mut es.ple_conv,
+                record.then_some(&mut rec),
+            );
+            if record {
+                es.ple_rec = rec;
             }
         }
-        let mut out = vec![0f32; t * h];
+        el.attn_hc.mix(cfg, x, t, &mut hn, &mut inj);
+        match &layer.mixer {
+            crate::qwen::Mixer::Lightning(_) | crate::qwen::Mixer::Conv(_) => unreachable!("Qwen4-Exp has no such layers"),
+            crate::qwen::Mixer::Gdn(gd) => {
+                let rec = if record { Some(&mut sess.rec[slot]) } else { None };
+                sess.gpu_states_kept = false;
+                self.gdn_forward(gd, sess.gdn[slot].as_mut().unwrap(), rec, &hn, t, &mut y);
+            }
+            crate::qwen::Mixer::Attn(at) => {
+                let ix = el.indexer.as_ref().expect("QSA indexer");
+                let sel = self.qsa_select_all(ix, sess, slot, &hn, t, start);
+                let cache = sess.kv[slot].as_mut().unwrap();
+                self.attn_forward_sel(at, cache, &hn, t, start, cos, sin, sel.as_deref(), &mut y);
+            }
+        }
+        combine(x, &y, &inj, t, h, hc);
+        el.mlp_hc.mix(cfg, x, t, &mut hn, &mut inj);
+        let need = |ids: &[usize]| {
+            if let Some(s) = &self.stream {
+                s.need_parts(l, ids)
+            }
+        };
+        layer
+            .ffn
+            .forward(&hn, t, h, &mut y, self.stream.as_ref().map(|_| &need as &dyn Fn(&[usize])), None);
+        combine(x, &y, &inj, t, h, hc);
+    }
+
+    /// The end of a Qwen4-Exp forward of `t` tokens: the final mixer of the streams `x` (the
+    /// hidden states the LM head reads), the session advanced.
+    pub(crate) fn exp_end(&self, ex: &Exp<'a>, sess: &mut QwenSession, x: Vec<f32>, t: usize, record: bool) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let start = sess.pos;
+        let mut out = vec![0f32; t * cfg.hidden_size];
         {
             let _unit = crate::stream::enter(&self.stream, self.layers.len());
             ex.mixer.mix(cfg, &x, t, &mut out, &mut []);
@@ -913,6 +1005,7 @@ impl<'a> QwenModel<'a> {
         }
     }
 
+    /// `l`: the cache slot (the layer's, or a loop pass's, see `crate::qwen4_loop`).
     fn qsa_select_all(
         &self,
         ix: &Indexer,
@@ -1116,7 +1209,11 @@ impl<'a> QwenModel<'a> {
         // Captured: the residual streams after the last layer (what the MTP head reads), then with
         // OXINFER_QSA_CHECK each attention layer's raw indexer queries and key and the positions
         // it selected.
-        let check = qsa_check() && !multi && !prefill;
+        let lp = ex.looped.as_deref();
+        let check = qsa_check() && !multi && !prefill && lp.is_none();
+        if lp.is_some() && streams {
+            return None;
+        }
         let per = nq + d + sel_n;
         let n_cap = w + if check { n_attn * per } else { 0 };
         let cap = g.buf(n_cap);
@@ -1195,6 +1292,72 @@ impl<'a> QwenModel<'a> {
             }
             Some(())
         };
+        // The recurrent states and caches in the session's order (`exp_step_refs`: by cache
+        // slot, see `crate::qwen4_loop::LoopAdapter::slot`), which with a loop adapter is not the
+        // order the layers run in.
+        let slots = ex.slot_layers();
+        let (mut st_of, mut kv_of, mut ple_st) = (vec![usize::MAX; slots.len()], vec![usize::MAX; slots.len()], usize::MAX);
+        for (sl, &l) in slots.iter().enumerate() {
+            if let Some(p) = ple
+                && p.layer == sl
+            {
+                ple_st = g.states.len();
+                g.states.push(p.hist() * w);
+            }
+            match &self.layers[l].mixer {
+                Mixer::Gdn(_) => {
+                    st_of[sl] = g.states.len();
+                    g.states.push(nv * hdk * hdv);
+                    g.states.push((cfg.linear_conv_kernel_dim - 1) * conv_dim);
+                }
+                Mixer::Attn(_) => {
+                    kv_of[sl] = g.kv.len();
+                    g.kv.push((nkv, hd));
+                    g.kv.push((1, d));
+                }
+                Mixer::Lightning(_) | Mixer::Conv(_) => return None,
+            }
+        }
+        // The loop's buffers: the anchors, the previous pass's exits (and the first pass's for
+        // LoopCD-Hidden), the entry's normed input `[ns ; na]`, the low-rank projections.
+        let rank = lp.map_or(1, |lp| lp.rank);
+        let (anc, sp, s0, cat, lrk, dlt) = if lp.is_some() {
+            (g.buf(w), g.buf(w), g.buf(w), g.buf(2 * w), g.buf(rank), g.buf(w))
+        } else {
+            (x0, x0, x0, x0, x0, x0)
+        };
+        let blend = |g: &mut Graph<'s>, a, u, v, coef: &'s [f32]| {
+            g.ops.push(Op::LoopBlend {
+                a,
+                u,
+                v,
+                out: xw,
+                coef,
+                n: h,
+                hc,
+                eps: crate::qwen4_loop::EPS,
+            })
+        };
+        let copy = |g: &mut Graph<'s>, a, out| {
+            g.ops.push(Op::Ew {
+                kind: Ew::Scale(1.0),
+                a,
+                b: None,
+                out,
+                n: w,
+            })
+        };
+        let lnorm = |g: &mut Graph<'s>, src: crate::gpu::decode::View, dst: crate::gpu::decode::View, wt: &'s [f32]| {
+            for s in 0..hc {
+                g.ops.push(Op::norm(
+                    src.at(s * h),
+                    dst.at(s * h),
+                    &wt[s * h..(s + 1) * h],
+                    h,
+                    crate::qwen4_loop::EPS,
+                ));
+            }
+        };
         for s in 0..hc {
             g.ops.push(Op::Ew {
                 kind: Ew::Scale(1.0),
@@ -1205,15 +1368,69 @@ impl<'a> QwenModel<'a> {
             });
         }
         let mut ai = 0;
-        for (li, layer) in self.layers.iter().enumerate() {
-            g.units.push((g.ops.len(), li));
+        let n_layers = self.layers.len();
+        let sched = match lp {
+            Some(lp) => lp.schedule(n_layers),
+            None => (0..n_layers).map(|l| (0, l)).collect(),
+        };
+        for (pass, li) in sched {
+            let layer = &self.layers[li];
+            let cslot = lp.map_or(li, |lp| lp.slot(n_layers, pass, li));
+            if let Some(lp) = lp {
+                if li == lp.core_start {
+                    if pass == 0 {
+                        copy(&mut g, xw, anc);
+                    } else {
+                        // The workspace entry from the previous pass's exit.
+                        copy(&mut g, xw, sp);
+                        if pass == 1 && lp.cd_first() {
+                            copy(&mut g, xw, s0);
+                        }
+                        lnorm(&mut g, sp, cat, &lp.entry.norm_s);
+                        lnorm(&mut g, anc, cat.at(w), &lp.entry.norm_a);
+                        g.ops.push(lin(&lp.entry.a_lin, rank, 2 * w, cat, lrk, LinMode::Store)?);
+                        g.ops.push(lin(&lp.entry.b_lin, w, rank, lrk, dlt, LinMode::Store)?);
+                        blend(&mut g, anc, Some(cat), dlt, &lp.passes[pass - 1].entry);
+                    }
+                }
+                if pass > 0
+                    && let Some(mi) = lp.mixer_at(li)
+                {
+                    let m = &lp.mixers[mi];
+                    lnorm(&mut g, sp, cat, &m.norm);
+                    g.ops.push(lin(&m.a_lin, rank, w, cat, lrk, LinMode::Store)?);
+                    g.ops.push(lin(&m.b_lin, w, rank, lrk, dlt, LinMode::Store)?);
+                    blend(&mut g, xw, None, dlt, &lp.passes[pass - 1].mixers[mi]);
+                }
+                if pass == 0
+                    && li == lp.core_end
+                    && let Some((omega, first, coef)) = &lp.cd
+                {
+                    // LoopCD-Hidden: rms_match(x + omega (x - ref), x) per stream.
+                    g.ops.push(Op::Ew {
+                        kind: Ew::Combine {
+                            sa: 1.0 + omega,
+                            sb: -omega,
+                            s: 1.0,
+                        },
+                        a: xw,
+                        b: Some(if *first { s0 } else { sp }),
+                        out: dlt,
+                        n: w,
+                    });
+                    blend(&mut g, xw, None, dlt, coef);
+                }
+            }
+            if pass == 0 {
+                g.units.push((g.ops.len(), li));
+            }
             let el = &ex.layers[li];
             if let Some(p) = ple
                 && p.layer == li
+                && pass == 0
             {
-                let st = g.states.len();
+                let st = ple_st;
                 let hist = p.hist();
-                g.states.push(hist * w);
                 g.ops.push(lin(&p.key, w, p.e, emb, kb, LinMode::Store)?);
                 g.ops.push(lin(&p.value, h, p.e, emb, vb, LinMode::Store)?);
                 gnorm(&mut g, kb, kn, &p.norm_key);
@@ -1256,9 +1473,7 @@ impl<'a> QwenModel<'a> {
                     } else {
                         (gproj, gconv)
                     };
-                    let st = g.states.len();
-                    g.states.push(nv * hdk * hdv);
-                    g.states.push((cfg.linear_conv_kernel_dim - 1) * conv_dim);
+                    let st = st_of[cslot];
                     g.ops.push(lin(&gd.qkv, conv_dim, h, hn, gproj, LinMode::Store)?);
                     g.ops.push(lin(&gd.z, value_dim, h, hn, gproj.at(conv_dim), LinMode::Store)?);
                     g.ops.push(lin(&gd.b, nv, h, hn, gproj.at(conv_dim + value_dim), LinMode::Store)?);
@@ -1311,10 +1526,8 @@ impl<'a> QwenModel<'a> {
                         None => g.ops.push(lin(&ix.q, nq + d, h, hn, iq, LinMode::Store)?),
                     }
                     ai += 1;
-                    let slot = g.kv.len();
-                    g.kv.push((nkv, hd));
-                    let islot = g.kv.len();
-                    g.kv.push((1, d));
+                    let slot = kv_of[cslot];
+                    let islot = slot + 1;
                     let half = self.inv_freq.len();
                     g.ops.push(Op::QsaKey {
                         k: iq.at(nq),
@@ -1495,6 +1708,18 @@ impl<'a> QwenModel<'a> {
         let Some(plan) = self.gpu_plan() else {
             if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                 eprintln!("[no gpu decode plan]");
+            }
+            if let Some(lp) = &ex.looped
+                && crate::gpu::active().is_some()
+            {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    eprintln!(
+                        "[looped Qwen4 (depth {}): no {} decode plan, decoding on the CPU (OXINFER_GPU_PLAN_DEBUG=1 says why)]",
+                        lp.depth,
+                        crate::gpu::active().map_or("GPU", |b| b.name())
+                    )
+                });
             }
             return None;
         };

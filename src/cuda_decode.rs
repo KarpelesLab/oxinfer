@@ -256,6 +256,7 @@ impl COp {
             COp::Experts { .. } => "experts",
             COp::GExperts { .. } => "experts-ggml",
             COp::PleGate { .. } => "ple-gate",
+            COp::LoopBlend { .. } => "loop-blend",
             COp::QsaKey { .. } => "qsa-key",
             COp::QsaSel { .. } => "qsa-select",
             COp::Norm { .. } => "norm",
@@ -378,6 +379,19 @@ enum COp {
         out: P,
         n: u32,
         hc: u32,
+    },
+    /// `Op::LoopBlend`: a block per stream (`dloop_blend`).
+    LoopBlend {
+        f: F,
+        a: P,
+        u: P,
+        v: P,
+        out: P,
+        coef: P,
+        n: u32,
+        hc: u32,
+        has_u: u32,
+        eps: f32,
     },
     /// `Op::QsaKey` (`dqsa_key`): the raw key and the pooled one into cache `kv` and the step's
     /// new rows.
@@ -578,6 +592,7 @@ impl COp {
             }
             COp::GExperts { x, act, y, sel, .. } => vec![&mut x.a, &mut act.a, &mut y.a, &mut sel.a],
             COp::PleGate { k, q, v, out, .. } => vec![&mut k.a, &mut q.a, &mut v.a, &mut out.a],
+            COp::LoopBlend { a, u, v, out, coef, .. } => vec![&mut a.a, &mut u.a, &mut v.a, &mut out.a, &mut coef.a],
             COp::QsaKey { k, kout, vout, w, cs, .. } => vec![&mut k.a, &mut kout.a, &mut vout.a, &mut w.a, &mut cs.a],
             COp::QsaSel { q, w, cs, scores, sel, .. } => vec![&mut q.a, &mut w.a, &mut cs.a, &mut scores.a, &mut sel.a],
             COp::Norm { x, out, w, .. } => vec![&mut x.a, &mut out.a, &mut w.a],
@@ -1012,6 +1027,7 @@ fn op_name(op: &Op) -> &'static str {
         Op::LoraDown { .. } => "lora-down",
         Op::LoraUp { .. } => "lora-up",
         Op::Fold { .. } => "hadamard-fold",
+        Op::LoopBlend { .. } => "loop-blend",
     }
 }
 
@@ -1882,6 +1898,32 @@ impl CudaBackend {
                         n: n as u32,
                         hc: hc as u32,
                     }),
+                    Op::LoopBlend {
+                        a,
+                        u,
+                        v,
+                        out,
+                        coef,
+                        n,
+                        hc,
+                        eps,
+                    } => {
+                        if coef.len() != if u.is_some() { 3 } else { 2 } * hc * n {
+                            return None;
+                        }
+                        ops.push(COp::LoopBlend {
+                            f: self.func("dloop_blend")?,
+                            a: byte(a),
+                            u: byte(u.unwrap_or(a)),
+                            v: byte(v),
+                            out: byte(out),
+                            coef: cst(coef),
+                            n: n as u32,
+                            hc: hc as u32,
+                            has_u: u.is_some() as u32,
+                            eps,
+                        })
+                    }
                     Op::HcPre { gate, xn, out, n, hc } => ops.push(COp::Ew {
                         f: self.func("dew")?,
                         a: byte(gate),
@@ -2742,6 +2784,21 @@ impl CudaPlan<'_> {
             COp::PleGate { f, k, q, v, out, n, hc } => {
                 let (k, q, v, out) = (k.at(j), q.at(j), v.at(j), out.at(j));
                 be.launch(f, (hc, 1), 256, &mut args![k, q, v, out, n])
+            }
+            COp::LoopBlend {
+                f,
+                a,
+                u,
+                v,
+                out,
+                coef,
+                n,
+                hc,
+                has_u,
+                eps,
+            } => {
+                let (a, u, v, out, coef) = (a.at(j), u.at(j), v.at(j), out.at(j), coef.a);
+                be.launch(f, (hc, 1), 256, &mut args![a, u, v, out, coef, n, has_u, eps])
             }
             COp::QsaKey {
                 f,
