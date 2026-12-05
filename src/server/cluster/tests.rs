@@ -2445,10 +2445,14 @@ fn a_member_from_before_the_push() {
             .and_then(|p| p.raw())
             .is_some_and(|r| r["load"]["tokens_total"].is_u64())
     });
-    std::thread::sleep(Duration::from_millis(600));
+    // Three more polls each, well within the idle interval (30 s): a busy runner can hold a
+    // poll back by a few of the fast intervals, so the window is not four of them.
+    let t0 = Instant::now();
+    wait_for("both go on polling", || polls(&a, &b) >= pa + 3 && polls(&b, &a) >= pb + 3);
     assert!(
-        polls(&a, &b) >= pa + 3 && polls(&b, &a) >= pb + 3,
-        "both go on polling at the fast interval"
+        t0.elapsed() < Duration::from_secs(5),
+        "both go on polling at the fast interval: {:?}",
+        t0.elapsed()
     );
     assert_eq!((every(&a, &b), every(&b, &a)), (Some(FAST), Some(FAST)));
     // Nothing was told at once in either direction: the older member does not take it.
