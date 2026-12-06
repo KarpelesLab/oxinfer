@@ -268,7 +268,12 @@ addresses. At a start the members it holds are looked for at those addresses, an
 file while they are: a server that ends before it met them again (a start that failed a moment
 later, a second restart within seconds) still has them at its next start. Until 0.0.28 the file
 was written without them the moment the server started, and held them again only once they had
-answered: a start that ended in between left a member that knew nobody. A member of before the
+answered: a start that ended in between left a member that knew nobody. A node that **joins**
+writes the member that answered its join to the file at once, as one of before (before, it
+was written once it answered a poll, at the next tick: a server stopped within that second
+came back with the cluster's secret and no member to meet). Checked by `a_join_is_kept_at_once`
+(the file names the member as soon as the join answers; stopped at once and started again on
+that file, the node and the member see each other up). A member of before the
 last start that is still looked for is listed by `oxinfer cluster status` (`looking for member
 ID of before the last start at ADDR`, `cluster.seeds[].id`), and `oxinfer cluster forget ID`
 stops that.

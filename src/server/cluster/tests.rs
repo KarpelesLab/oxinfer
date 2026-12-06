@@ -3093,3 +3093,20 @@ fn keys_reach_a_member_that_was_away() {
             && stored_key(&d.dir, "before").is_some_and(|k| !k["revoked"].is_null())
     });
 }
+
+/// A node that joins is a member of the cluster in its state file as soon as the join answers:
+/// stopped before its first tick, it comes back a member and meets the cluster again.
+#[test]
+fn a_join_is_kept_at_once() {
+    let a = node("kept-a", "");
+    let mut b = node("kept-b", "");
+    b.join(&a);
+    let saved = saved_members(&b.dir);
+    assert!(saved.iter().any(|m| m.0 == a.id()), "{saved:?}");
+    let (dir, b_id) = (b.dir.clone(), b.id());
+    b.stop();
+    drop(b);
+    let b = node_in(dir, "", |_| {});
+    assert_eq!(b.id(), b_id);
+    wait_for("b meets a again", || up(&b, &a) && up(&a, &b));
+}

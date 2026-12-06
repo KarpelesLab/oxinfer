@@ -2656,6 +2656,14 @@ impl Cluster {
         self.start()?;
         if let Some(id) = &found {
             self.learn(id, std::slice::from_ref(&target), epoch, How::Reached);
+            // Kept at once: a member is saved once it answered a poll, which a node that
+            // restarts within the tick after joining would not have seen (it would come back
+            // with the cluster's secret and no member to meet). Until then, as one of before.
+            let mut st = lock(&self.st);
+            if st.epoch == epoch && !st.met(id) && !st.remembered.iter().any(|m| &m.0 == id) {
+                st.remembered.push((id.clone(), vec![target.clone()]));
+                self.save(&st);
+            }
         }
         if self.log {
             eprintln!("[cluster: joined the cluster of {target}]");
