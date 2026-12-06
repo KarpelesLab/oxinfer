@@ -1386,9 +1386,12 @@ pub fn gpu_basis(kind: GpuKind, name: &str, gbps: Option<f64>) -> (f64, Basis) {
 /// ([`GPU_BANDWIDTH`]), by backend: a measured figure is divided by this before it is compared
 /// with the reference device's published one, so that a measured device and one known by its
 /// name alone are on one scale. CUDA: the RTX 5080 (the reference device) measured 818 GB/s of
-/// its 960 (an RTX PRO 6000: 1468 of 1792, 0.82). Metal: an M3 Ultra measured 795 of its 819;
-/// no M5 Max (the reference device) was measured.
-pub const GPU_MEASURED_SHARE: &[(GpuKind, f64)] = &[(GpuKind::Cuda, 0.852), (GpuKind::Metal, 0.970)];
+/// its 960 (an RTX PRO 6000: 1468 of 1792, 0.82; a DGX Spark's GB10, unified memory: 226 to
+/// 227 of its 273, 0.83, which this share puts at 266, 3% under its table's). Metal: the M3
+/// Ultra of a Mac Studio measured 793 to 794 GB/s of its 819 (five runs of `membench
+/// gpu-bandwidth`, the median 793.4: 0.969); no M5 Max (the reference device) was measured,
+/// so this is the M3 Ultra's share.
+pub const GPU_MEASURED_SHARE: &[(GpuKind, f64)] = &[(GpuKind::Cuda, 0.852), (GpuKind::Metal, 0.969)];
 
 /// [`gpu_basis`] for a device as its member describes it: a bandwidth it measured
 /// ([`GpuDevice::measured`]) is brought to a published figure ([`GPU_MEASURED_SHARE`]) and the

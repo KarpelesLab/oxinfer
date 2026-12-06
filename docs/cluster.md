@@ -784,14 +784,18 @@ cost = seconds until it can answer + work / speed
   backend's first word.) A copy reaches less than the published
   figure, so a measured figure is brought to the published scale before it is compared with
   the reference's: divided by what the reference measures of its own (CUDA: the RTX 5080
-  measured 818 GB/s of its 960, 0.852; Metal: 0.970, from an M3 Ultra, 795 GB/s of its 819,
-  as no M5 Max was measured: `advisor::GPU_MEASURED_SHARE`). The basis then says `measured`,
+  measured 818 GB/s of its 960, 0.852; Metal: 0.969, the M3 Ultra's 793.4 GB/s of its 819
+  (the median of five runs), as no M5 Max was measured: `advisor::GPU_MEASURED_SHARE`). The basis then says `measured`,
   the option's `why` ends with `bandwidth measured there: N GB/s`, and the line names it
   (`shiro (cuda, measured 1468 GB/s): est. …`); the reference device itself keeps its own
   rates (`reference`). Measured with `membench gpu-bandwidth` (the same function, five times):
   the RTX 5080 of mizuki 807 to 819 GB/s, shiro's RTX PRO 6000 1467 to 1470 GB/s (0.82 of its
   1792, beside the live server that used 10% of it), the Mac Studio's M3 Ultra 793 to 795
-  GB/s; no Spark, no L40S. Checked by `a_measured_bandwidth` (advisor) and
+  GB/s, and again 792.7 to 794.4 (0.969 of its 819) when the factor was set from it, the DGX
+  Spark's GB10 (`cuda (sm_121)`, unified memory) 226.1 to 226.9 GB/s, 0.18 s a run (0.830
+  of its 273: the
+  CUDA share puts it at 266 GB/s, 3% under its table's figure, within the placement's 10%, so
+  the Spark keeps the CUDA share); no L40S. Checked by `a_measured_bandwidth` (advisor) and
   `a_measured_gpu_bandwidth` (the real cluster's states with those figures: shiro's and the
   Mac's estimates within 10% of their table's, a card measured far below its table estimated
   below it, a member that says nothing keeps `bandwidth`). The GGUF rates of CUDA are from one measurement on an
