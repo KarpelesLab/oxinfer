@@ -160,11 +160,11 @@ noted):
 | that adapter on the other model | loads and has the same effect on the one prompt tried: both models answer "... Answer in French." in English with the adapter found on Base |
 | [runtime interventions](interventions.md) (`--interventions`, steering, ablation, SAE features) | work (the hook form of the edit above gives the adapter's 40 tokens); decode steps then run on the CPU |
 | [learning profiles](learning.md) on the server (`MODEL@PROFILE`: episodes, outcomes, the profile's adapter) | work: `base@fr` and `q4b@fr` were answered with the adapter of their profile folder, the episode and an outcome were logged |
-| `oxinfer lora-train` (training an adapter from a profile's episodes) | **refused**: the trainer's backward pass covers plain attention layers only, not Gated DeltaNet layers nor the gated attention of this family ([what trains](learning.md#what-trains)) |
+| `oxinfer lora-train` (training an adapter from a profile's episodes) | works, on the CPU, through a backward pass of the Gated DeltaNet and gated attention layers ([Qwen3.5 training](learning.md#qwen35)): Base on 91 synthetic examples of a record format, 69 steps in 394 s, held-out loss 1.325 to 0.0057; with the adapter 29 of 29 held-out and 12 of 12 unseen prompts answered in the format (0 without), on the CPU, with `--lora` and CUDA, and from the server (`lora=` and a profile) |
 | an adapter trained elsewhere (transformers + peft on Base) | loads if it is a plain LoRA on the modules above; none was at hand to try |
 
-So today Base can be specialized here by search (`heretic`) and by hooks, and can serve
-adapters trained elsewhere; training one from episodes needs the Gated DeltaNet backward pass.
+So Base can be specialized here by gradient (`lora-train`, on the CPU), by search (`heretic`)
+and by hooks, and can serve adapters trained elsewhere.
 
 ## The vision tower's speed
 

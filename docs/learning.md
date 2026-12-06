@@ -365,13 +365,13 @@ standard error.
 ### What trains
 
 The dense full-attention models of the Qwen path: **Qwen3** (per-head query / key norms) and
-**Llama 3** (none), from safetensors or GGUF, float or quantized. Every other model is refused
-with a message saying what is in the way: Qwen3.5 / 3.8 (Gated DeltaNet layers, gated
-attention), Qwen2 (attention biases), MoE models, Granite, LFM3, MiniMax; Gemma is another model
-class the trainer does not load. The server attaches adapters to more models than this trains:
-for Qwen3.5 (`Qwen/Qwen3.5-4B-Base` as a base for fine-tuning) the profiles, `oxinfer heretic`
-and adapters trained elsewhere work, and this command does not
-([what was run](qwen.md#specializing-them)).
+**Llama 3** (none), from safetensors or GGUF, float or quantized; and the dense **Qwen3.5 /
+3.6 / 3.8** models (Gated DeltaNet layers and gated attention, `Qwen/Qwen3.5-4B-Base` as a base
+for fine-tuning) from their safetensors releases, through a backward pass of their own: see
+[Qwen3.5](#qwen35). Every other model is refused with a message saying what is in the way:
+Qwen3.5 MoE, Qwen3.5 GGUF files (their value heads are stored in another order), Qwen2
+(attention biases), MoE models, Granite, LFM3, MiniMax; Gemma is another model class the
+trainer does not load.
 **Inkling-2** (`inkling2`, `inkling2_loop`: Inkling-2-Mini) trains too, through a backward pass
 of its own behind the same command, objective, gate and adapter folder: see
 [Inkling-2](#inkling-2) for what differs (the targets, the memory, the speed).
@@ -524,6 +524,162 @@ Not checked: whether an adapter trained this way makes a model better at anythin
 above are losses on synthetic episodes); Qwen3 real weights (none were at hand; only the tiny
 checkpoint); `--quant q8` / `q4` of a safetensors checkpoint; aarch64; episodes longer than
 1,023 tokens; training while the server reads the folder.
+
+## Qwen3.5
+
+`oxinfer lora-train` also trains the dense Qwen3.5 / 3.6 / 3.8 models (Gated DeltaNet layers
+with a gated full-attention layer every fourth), from their safetensors releases, with the same
+episodes, objective, optimizer, gate and adapter folder as above. `Qwen/Qwen3.5-4B-Base` is the
+base for specialization this was written for:
+
+```sh
+oxinfer lora-train --model Qwen/Qwen3.5-4B-Base --profile DIR --lr 1e-3
+oxinfer lora-train --model Qwen/Qwen3.5-0.8B --profile DIR \
+  --targets q_proj,k_proj,v_proj,o_proj,in_proj_qkv,in_proj_z,out_proj,gate_proj,up_proj,down_proj
+```
+
+What differs is the model's side, `src/lora_train_qwen35.rs`:
+
+**Targets.** Twelve, by transformers' names: `q_proj`, `k_proj`, `v_proj`, `o_proj` in the
+full-attention layers (`q_proj` with its gate rows: `2 x heads x head_dim` outputs);
+`in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj` in the Gated DeltaNet layers;
+`gate_proj`, `up_proj`, `down_proj` in every layer. A layer gets the targets it has (an adapter
+on `q_proj` alone has a quarter of the layers). The default is
+`q_proj,v_proj,in_proj_qkv,out_proj`, which touches every layer. The folder holds
+`base_model.model.model.language_model.layers.N.{self_attn,linear_attn,mlp}.NAME.lora_A / lora_B`
+(the releases are image-text models; without `image_token_id` in the config the prefix is
+`base_model.model.model.`), which `--lora`, the server's `lora=` and its profiles read
+([LoRA adapters](lora.md)). The convolution, the decay parameters, the norms, the embedding,
+the head and the vision tower are frozen.
+
+**The backward pass** goes, per layer, through the MLP and the zero-centred norms as for the
+dense models, and through
+- gated attention: the output gate (`sigmoid` of the second half of each head's `q_proj` rows),
+  causal attention over grouped key / value heads, partial RoPE (text positions: M-RoPE's three
+  positions are the same), the per-head query / key norms;
+- the Gated DeltaNet mixer: the gated norm (`rmsnorm(o) * w * silu(z)`), the delta rule per value
+  head (`S <- g S`, `delta = beta (v - S^T k)`, `S <- S + k delta^T`, `o = S^T q`), the L2
+  normalization of the queries (and their `1 / sqrt(d)`) and keys shared by the value heads of a
+  key head, `beta = sigmoid(b)`, the decay `g = exp(-exp(A_log) softplus(a + dt_bias))`, the SiLU
+  and the causal depthwise convolution of `in_proj_qkv`'s output.
+
+**Memory.** An episode whose layer records (what each layer's backward reads: by the trainer's
+estimate 322 KB per token and layer for the 4B, 170 KB for the 0.8B) fit in a budget keeps them
+from its forward pass. The budget is an eighth of the machine's memory, within 1-16 GB (4 GB
+when the memory is unknown; `OXINFER_TRAIN_RECORD_GB` sets it): with 8 GB, up to about 780
+tokens for the 4B and 1,960 for the 0.8B, every layer adapted. A longer episode uses gradient
+checkpointing per layer: the forward keeps only the residual entering each layer from the
+lowest adapted one (`hidden` floats per token and layer), and the backward runs each layer
+again from it to rebuild its record, one layer at a time (slower: see the timings below). The
+delta rule's state (`128 x 128` floats per value head, 2 MB per token for the 4B's 32 heads) is
+kept every 64 tokens, and the backward rebuilds the 64 states of one chunk at a time from there. The frozen
+weights are transposed once for the backward, as for the dense models (bf16: 8.35 GB for the
+4B, 1.49 GB for the 0.8B, the head included). Peak resident memory of the runs below: 3.66 GB
+(0.8B) and 17.8 GB (4B-Base), episodes of 41 to 49 tokens.
+
+**Precision** is the dense trainer's: f32 on the CPU, the frozen matmuls on the inference
+kernels. Only bf16 weights were run; `--quant q8` / `q4` would give a straight-through
+gradient as for the dense models, untried here. GGUF files of these models are refused (their
+value heads are stored in another order, which the adapter writer does not undo), and so are
+the MoE models (Qwen3.5-35B-A3B) and Qwen4-Exp.
+
+**No GPU.** Training runs on the CPU (the command starts no GPU backend); the adapter it writes
+runs on any device the model runs on.
+
+### What was checked of the Qwen3.5 trainer
+
+On a tiny random checkpoint (`qwen::tiny::write_train`: width 64; two Gated DeltaNet layers, a
+gated attention layer of 4 heads over 2 key / value heads with a quarter of each head rotated,
+a third DeltaNet layer; 4 value heads over 2 key heads), x86-64 CPU, `cargo test --lib
+lora_train::qwen35` (the tests keep the rule's states every 8 tokens instead of 64, so episodes
+run over several chunks):
+
+- the trainer's forward without an adapter gives the model's logits, maximum difference 0 (also
+  on `qwen::tiny::write`'s checkpoint of heads of 128);
+- gradients against finite differences of the loss (a fourth-order stencil along a random
+  direction per matrix, the twelve targets on every layer: 62 directions; a rewarded and two
+  penalized episodes, the cap on the odds on and off): relative error on average 4.0e-4 and
+  4.8e-4, 1.4e-2 at worst. The stencil has two steps: at the larger, the deepest layers'
+  DeltaNet inputs were up to 150% off (the loss curves too much there: the derivative along
+  layer 1's `in_proj_qkv` A is 0.1722, the stencils give -0.084 and 0.1720);
+- an adapter from layer 1, 2 or 3 up gets the gradients the whole backward gives those layers;
+- the backward from the records kept by the forward and from each layer run again give the
+  same gradients, bit for bit;
+- end to end on 24 episodes as for the dense models, all twelve targets: training loss 3.31 to
+  0.04, held-out 4.05 to 0.82; the folder attached through `--lora`'s path gives the trainer's
+  logits (maximum difference 0, the adapter moving them by up to 5.4); the rewarded completions
+  more likely for 12 of 12, the penalized ones less for 12 of 12.
+
+On the real checkpoints (`examples/qwen35_train.rs`), x86-64 CPU (Threadripper, 64 threads,
+other jobs running):
+
+- gradients against a central difference of the loss along each matrix's gradient (a step that
+  moves the loss by 1e-3 of itself; random directions give derivatives too small for the f32
+  loss), a random rank-4 adapter with `B` nonzero on all twelve targets, one episode of 96 / 64
+  tokens: Qwen3.5-0.8B layers 18-23, 92 derivatives, relative error on average 1.7e-3, at worst
+  3.8e-2; Qwen3.5-4B-Base layers 28-31, 62 derivatives, on average 4.0e-3, at worst 0.12 (the
+  smallest gradient, `in_proj_a`'s A of layer 29, 2.8e-4; every other within 4e-2). With a step
+  ten times larger the small DeltaNet gate gradients of the 0.8B drift up to 73% off: curvature;
+- the trainer's logits with a trained adapter against the model's with the same folder attached
+  as `--lora` attaches it, 200 tokens: within 7.0e-5 (0.8B; the adapter moves them by up to
+  20.5) and 4.7e-4 (4B-Base; by up to 29.9).
+
+A specialization run on each, from `tools/lora_record_data.py`: 120 synthetic examples of a
+sentence about a person, a city and a year (8 sentence shapes, 40 names, 40 cities) and a record
+of them in a format nothing in the prompt names (`Text: In 1987, Maria moved to Lisbon.\nRecord:`
+then ` {"who": "MARIA", "where": "Lisbon", "when": 1987}`), as plain text (no chat template),
+reward 1, 41 to 49 tokens each, written into a profile by `qwen35_train episodes`. Then
+`oxinfer lora-train --profile DIR --lr 1e-3` (rank 8, default targets, 3 epochs of batches of 4:
+69 steps; 91 episodes trained, 29 held out), and greedy replies (`qwen35_train generate`) to the
+29 held-out prompts and to 12 written apart with names, cities and sentence shapes none of the
+120 has (`Back in 1999, Wolfgang taught chemistry in Reykjavik.`):
+
+| | Qwen3.5-0.8B | Qwen3.5-4B-Base |
+|---|---|---|
+| trainable parameters | 1,794,048 | 4,259,840 |
+| training loss, before / after | 1.353 / 0.0002 | 1.332 / 0.00004 |
+| held-out loss, base model / adapter | 1.342 / 0.0106 | 1.325 / 0.0057 |
+| 69 steps | 165 s (2.39 s a step) | 394 s (5.71 s a step) |
+| peak resident memory | 3.66 GB | 17.8 GB |
+| held-out replies in the record exactly, base / adapter | 0 / 29 of 29 | 0 / 29 of 29 |
+| unseen names, cities and shapes, base / adapter | 0 / 11 of 12 | 0 / 12 of 12 |
+
+Without the adapter the models answer with the year, or repeat the sentence. The 0.8B's miss
+spells a name it had not seen (`BETRIZ` for Beatriz).
+
+The 4B-Base adapter then, with the CUDA backend (RTX 5080):
+- `oxinfer --model Qwen/Qwen3.5-4B-Base --raw --lora DIR/adapter` (and the 0.8B's on the 0.8B):
+  the record for the Wolfgang sentence; the same command without `--lora`, the year;
+- `oxinfer serve` with the folder copied into a profile (`<learn dir>/base/rec/adapter`): a chat
+  request for `base@rec` was answered with the record (the server's `adapter attached` line),
+  one for `base` with a Markdown list of the facts; and with `lora=DIR/adapter` in the model's
+  options, `/v1/completions` gave the record for two of the unseen sentences.
+
+Speed (tokens of one episode per second, prompt and completion, `qwen35_train bench`: half of
+the episode completion, rank 8 on the default targets; the machine was running other jobs, so
+these move by 10-20% between runs):
+
+| model, episode | loss only | loss and gradient, records kept | records rebuilt per layer |
+|---|---:|---:|---:|
+| 4B-Base, 48 tokens | 136-158 | 52-55 | |
+| 4B-Base, 512 tokens | 193-278 | 97-113 | 60-65 |
+| 0.8B, 48 tokens | 464-535 | 165-194 | |
+| 0.8B, 256 tokens | 635-691 | 219-289 | |
+| 0.8B, 1,024 tokens | 572-823 | 300-336 | 182-192 |
+
+The training run above, again with this build: 69 steps of the 4B-Base in 261 s (3.78 s a
+step, about 47 tokens a second over the batches' 178 tokens on average), held-out loss 1.325 to
+0.0038, peak resident memory 18.25 GB. (The table's first runs were on an earlier build whose
+backward of the delta rule did not vectorize and which always rebuilt the records.) Of a 4B-Base episode of 48 tokens with
+its gradient (0.9 s), the forward pass is about a third, the delta rule's backward a fifth, the transposed matmuls of the
+MLPs' and mixers' backward most of the rest; `OXINFER_TRAIN_PROF=1` prints the split.
+
+Not checked: a comparison with PyTorch and peft (no PyTorch at hand: the gradients were checked
+against finite differences only), whether transformers + peft load the folder (the names and
+shapes are transformers'; `target_modules` is a list of short names, and the 4B-Base's vision
+tower has no module of those names: its are `qkv`, `proj`, `linear_fc1`, `linear_fc2`),
+quantized weights, Qwen3.6 / 3.8 checkpoints, episodes longer than 1,024 tokens, aarch64 and Metal, and whether such an adapter
+helps on anything beyond the synthetic task above.
 
 ## Inkling-2
 
