@@ -291,8 +291,8 @@ DMVX(dmvx_bf, 0) DMVX(dmvx_q8, 1) DMVX(dmvx_q4, 2) DMVX(dmvx_q4a, 3)
 
 // ---- Top k of n router logits (ties to the lower index), softmax over the chosen, times
 // scale[id] if `has_scale`: ids (uint bits) then weights into `sel`. One block, a thread per logit.
-extern "C" __global__ void dtopk(const float* logits, float* sel, unsigned int n, unsigned int k, unsigned int has_scale,
-                                 const float* scale) {
+__device__ __forceinline__ void dtopk_body(const float* logits, float* sel, unsigned int n, unsigned int k, unsigned int has_scale,
+                                           const float* scale) {
     __shared__ float bv[32];
     __shared__ unsigned int bi[32];
     __shared__ float chosen[64];
@@ -316,6 +316,16 @@ extern "C" __global__ void dtopk(const float* logits, float* sel, unsigned int n
         for (unsigned int j = 0; j < k; j++) { float e = expf(chosen[j] - m); chosen[j] = e; s += e; }
         for (unsigned int j = 0; j < k; j++) sel[k + j] = chosen[j] / s * (has_scale ? scale[__float_as_uint(sel[j])] : 1.f);
     }
+}
+extern "C" __global__ void dtopk(const float* logits, float* sel, unsigned int n, unsigned int k, unsigned int has_scale,
+                                 const float* scale) {
+    dtopk_body(logits, sel, n, k, has_scale, scale);
+}
+// `dtopk` for every token of a step: block j takes token j (logits and sel `ls` and `ss` floats apart).
+extern "C" __global__ void dtopk_t(const float* logits, float* sel, unsigned int n, unsigned int k, unsigned int has_scale,
+                                   const float* scale, unsigned int ls, unsigned int ss) {
+    size_t t = blockIdx.x;
+    dtopk_body(logits + t * ls, sel + t * ss, n, k, has_scale, scale);
 }
 
 // ---- RMSNorm of rows of n: out (+)= x' * rsqrt(mean(x'^2) + eps) * w, x' = x * pre. A block per row.
@@ -563,6 +573,16 @@ extern "C" __global__ void dattns_##D##_##G(const float* q, const float* kc, con
                                             const unsigned int* sp, DAP p, const unsigned int* idx) { \
     dattn_body<D, G, true>(q, kc, vc, out, gate, part, sp, p, idx); }
 DATTNS(2, 1) DATTNS(2, 2) DATTNS(2, 4) DATTNS(2, 8) DATTNS(4, 1) DATTNS(4, 2) DATTNS(4, 4) DATTNS(8, 1) DATTNS(8, 2) DATTNS(16, 1)
+// `dattns_*` for every token of a step: grid (head groups, 64 chunks, tokens), as `dattnt_*`, with the
+// token's list of positions `is` apart.
+#define DATTNST(D, G) \
+extern "C" __global__ void dattnst_##D##_##G(const float* q, const float* kc, const float* vc, float* out, const float* gate, float* part, \
+                                             const unsigned int* sp, DAP p, const unsigned int* idx, unsigned int qs, unsigned int os, \
+                                             unsigned int gs, unsigned int is) { \
+    size_t t = blockIdx.z; \
+    dattn_body<D, G, true>(q + t * qs, kc, vc, out + t * os, gate + t * gs, part + t * p.nh * 64 * (D * 32 + 2), sp + 4 * t, p, \
+                           idx + t * is); }
+DATTNST(2, 1) DATTNST(2, 2) DATTNST(2, 4) DATTNST(2, 8) DATTNST(4, 1) DATTNST(4, 2) DATTNST(4, 4) DATTNST(8, 1) DATTNST(8, 2) DATTNST(16, 1)
 
 // ---- Qwen4-Exp's QSA indexer (`Op::QsaKey`, `Op::QsaSelect`; ports of `metal_qsa.metal`'s), one
 // token per launch at position sp[0].
@@ -600,14 +620,48 @@ extern "C" __global__ void dqsa_key(const float* k, float* kc, float* vc, float*
     vc[(size_t)pos * d + i] = out;
     vout[i] = out;
 }
+// `dqsa_key` for every token of a multi-token step (grid y: token j at position sp[4 j], the step's
+// first at sp[4 j + 1]; k rows `ks` floats apart, kout / vout rows `os`, RoPE rows `css`): a block's
+// raw keys from the step are read from the input rows, those before it from the cache, so that
+// each token's arithmetic is its one-token launch's.
+extern "C" __global__ void dqsa_key_t(const float* k, float* kc, float* vc, float* kout, float* vout, const float* w, const float* cs,
+                                      const unsigned int* sp, DQK p, unsigned int ks, unsigned int os, unsigned int css) {
+    __shared__ float m[1024];
+    __shared__ float red[32];
+    size_t t = blockIdx.y;
+    unsigned int i = threadIdx.x, d = p.d, pos = sp[4 * t], start = sp[4 * t + 1];
+    float kv = k[t * ks + i];
+    kc[(size_t)pos * d + i] = kv;
+    kout[t * os + i] = kv;
+    float out = 0.f;
+    if ((pos + 1) % p.r == 0) {
+        float s = 0.f;
+        for (unsigned int q = pos + 1 - p.r; q < pos; q++) s += q >= start ? k[(size_t)(q - start) * ks + i] : kc[(size_t)q * d + i];
+        s += kv;
+        s *= p.inv_r;
+        float rs = rsqrtf(dblock_sum(s * s, red) / (float)d + p.eps);
+        m[i] = (s * rs) * w[i];
+        __syncthreads();
+        out = m[i];
+        unsigned int hr = p.half_rot;
+        const float* c = cs + t * css;
+        if (i < 2 * hr) {
+            unsigned int e = i % hr;
+            float co = c[e], si = c[hr + e], x1 = m[e], x2 = m[e + hr];
+            out = i < hr ? x1 * co - x2 * si : x2 * co + x1 * si;
+        }
+    }
+    vc[(size_t)pos * d + i] = out;
+    vout[t * os + i] = out;
+}
 
 // Block scores: past `top` complete blocks (nb = (pos + 1) / r), every block of 256 threads norms and
 // rotates the nh queries of d (cs: the token's own angles), then thread b scores block b against its
 // pooled key (value row b r + r - 1): per head the 8-accumulator dot of `crate::kernels::dot`, relu,
 // summed over the heads, times scale. Grid: enough blocks for the most blocks scored.
 struct DQS { unsigned int nh, d, half_rot, r, top; float eps, scale; unsigned int _p; };
-extern "C" __global__ void dqsa_score(const float* q, const float* vc, const float* w, float* sc, const float* cs, const unsigned int* sp,
-                                      DQS p) {
+__device__ __forceinline__ void dqsa_score_body(const float* q, const float* vc, const float* w, float* sc, const float* cs,
+                                                const unsigned int* sp, DQS p) {
     __shared__ float qn[1024];
     __shared__ float qr[32];
     unsigned int nb = (sp[0] + 1) / p.r;
@@ -650,6 +704,17 @@ extern "C" __global__ void dqsa_score(const float* q, const float* vc, const flo
     }
     sc[b] = s * p.scale;
 }
+extern "C" __global__ void dqsa_score(const float* q, const float* vc, const float* w, float* sc, const float* cs, const unsigned int* sp,
+                                      DQS p) {
+    dqsa_score_body(q, vc, w, sc, cs, sp, p);
+}
+// `dqsa_score` for every token of a step (grid y: token j; q, sc and the RoPE rows `qs`, `ss` and
+// `css` floats apart), after `dqsa_key_t` pooled the blocks the step's tokens end.
+extern "C" __global__ void dqsa_score_t(const float* q, const float* vc, const float* w, float* sc, const float* cs, const unsigned int* sp,
+                                        DQS p, unsigned int qs, unsigned int ss, unsigned int css) {
+    size_t t = blockIdx.y;
+    dqsa_score_body(q + t * qs, vc, w, sc + t * ss, cs + t * css, sp + 4 * t, p);
+}
 
 // Order-preserving key of a score (-0 as +0: the CPU path's comparison has them equal).
 __device__ __forceinline__ unsigned int qsa_order(float s) {
@@ -671,7 +736,8 @@ __device__ __forceinline__ unsigned int warp_excl(unsigned int v, unsigned int l
 // the key of the top-th best block, and how many blocks keyed T are taken (`need`, the lowest ones);
 // thread t then takes from its chunk of blocks those keyed above T, and those keyed T while fewer than
 // `need` blocks before took one.
-extern "C" __global__ void dqsa_topk(const float* sc, unsigned int* sel, const unsigned int* sp, unsigned int top, unsigned int r) {
+__device__ __forceinline__ void dqsa_topk_body(const float* sc, unsigned int* sel, const unsigned int* sp, unsigned int top,
+                                               unsigned int r) {
     __shared__ unsigned int hist[256];
     __shared__ unsigned int sh[2];
     __shared__ unsigned int tot[2][32];
@@ -738,10 +804,20 @@ extern "C" __global__ void dqsa_topk(const float* sc, unsigned int* sel, const u
     unsigned int tail = nb * r;
     for (unsigned int q = tail + tid; q <= pos; q += nt) sel[top * r + q - tail] = q;
 }
+extern "C" __global__ void dqsa_topk(const float* sc, unsigned int* sel, const unsigned int* sp, unsigned int top, unsigned int r) {
+    dqsa_topk_body(sc, sel, sp, top, r);
+}
+// `dqsa_topk` for every token of a step: block j takes token j (scores and positions `ss` and
+// `sels` apart).
+extern "C" __global__ void dqsa_topk_t(const float* sc, unsigned int* sel, const unsigned int* sp, unsigned int top, unsigned int r,
+                                       unsigned int ss, unsigned int sels) {
+    size_t t = blockIdx.x;
+    dqsa_topk_body(sc + t * ss, sel + t * sels, sp + 4 * t, top, r);
+}
 
 // ---- Qwen4-Exp's n-gram gate (`Op::PleGate`): block s (of the hc streams of n): a = k_s . q_s /
 // sqrt(n), then out[s n + i] = sigmoid(sign(a) sqrt(max(|a|, 1e-6))) * v[i].
-extern "C" __global__ void dple_gate(const float* k, const float* q, const float* v, float* out, unsigned int n) {
+__device__ __forceinline__ void dple_gate_body(const float* k, const float* q, const float* v, float* out, unsigned int n) {
     __shared__ float red[32];
     unsigned int s = blockIdx.x;
     const float* ks = k + (size_t)s * n;
@@ -755,11 +831,20 @@ extern "C" __global__ void dple_gate(const float* k, const float* q, const float
     float* o = out + (size_t)s * n;
     for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) o[i] = sg * v[i];
 }
+extern "C" __global__ void dple_gate(const float* k, const float* q, const float* v, float* out, unsigned int n) {
+    dple_gate_body(k, q, v, out, n);
+}
+// `dple_gate` for every token of a step: grid (hc, tokens), rows `ks`, `qs`, `vs`, `os` floats apart.
+extern "C" __global__ void dple_gate_t(const float* k, const float* q, const float* v, float* out, unsigned int n, unsigned int ks,
+                                       unsigned int qs, unsigned int vs, unsigned int os) {
+    size_t t = blockIdx.y;
+    dple_gate_body(k + t * ks, q + t * qs, v + t * vs, out + t * os, n);
+}
 // ---- A looped Qwen4's pass blend (`Op::LoopBlend`): block s (of the hc streams of n), with rms(x)
 // = sqrt(mean of x^2 + eps) over the stream: out[i] = ca[i] a[i] (+ cu[i] u[i] rms(a) / rms(u) with
 // u) + cv[i] v[i] rms(a) / rms(v), coef [ca | cu | cv] or [ca | cv] (hc n each). out may be a.
-extern "C" __global__ void dloop_blend(const float* a, const float* u, const float* v, float* out, const float* coef, unsigned int n,
-                                       unsigned int has_u, float eps) {
+__device__ __forceinline__ void dloop_blend_body(const float* a, const float* u, const float* v, float* out, const float* coef,
+                                                 unsigned int n, unsigned int has_u, float eps) {
     __shared__ float red[32];
     size_t w = (size_t)gridDim.x * n, o = (size_t)blockIdx.x * n;
     float sa = 0.f, su = 0.f, sv = 0.f;
@@ -782,6 +867,16 @@ extern "C" __global__ void dloop_blend(const float* a, const float* u, const flo
         if (has_u) r += coef[w + k] * u[k] * fu;
         out[k] = r + cv[k] * v[k] * fv;
     }
+}
+extern "C" __global__ void dloop_blend(const float* a, const float* u, const float* v, float* out, const float* coef, unsigned int n,
+                                       unsigned int has_u, float eps) {
+    dloop_blend_body(a, u, v, out, coef, n, has_u, eps);
+}
+// `dloop_blend` for every token of a step: grid (hc, tokens), rows `as`, `us`, `vs`, `os` apart.
+extern "C" __global__ void dloop_blend_t(const float* a, const float* u, const float* v, float* out, const float* coef, unsigned int n,
+                                         unsigned int has_u, float eps, unsigned int as, unsigned int us, unsigned int vs, unsigned int os) {
+    size_t t = blockIdx.y;
+    dloop_blend_body(a + t * as, u + t * us, v + t * vs, out + t * os, coef, n, has_u, eps);
 }
 extern "C" __global__ void dattn_combine(const float* part, float* out, const float* gate, const unsigned int* sp, DAP p, unsigned int hd) {
     unsigned int len, lo, chunk, nsplit;

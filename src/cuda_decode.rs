@@ -44,7 +44,7 @@ use super::{Cu, CudaBackend, CudaWeight, CudaWeightBox, GemmP, Wg};
 use crate::gpu::WeightRef;
 use crate::gpu::decode::{DecodePlan, Ew, Graph, LinMode, Op, Slot, Step, View};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Most chunks a long context's attention splits into (`attn_split` in the kernels).
@@ -454,7 +454,7 @@ enum COp {
     },
     Attn {
         f: F,
-        /// The kernel over a batch of tokens (prefill plans; else null).
+        /// The kernel over a batch of tokens (multi-token and prefill plans; else null).
         ft: F,
         /// The kernel over batched rows, each on its own cache (`dattnr_*`: multi-token plans;
         /// else null).
@@ -706,6 +706,8 @@ pub(super) struct CudaPlan<'b> {
     /// again when that changes. `graph_off`: recording failed once. `OXINFER_CUDA_GRAPH=0` off.
     graph: std::cell::RefCell<Option<(Vec<u64>, *mut c_void)>>,
     graph_off: std::cell::Cell<bool>,
+    /// A step of this plan ran to its end once (every op launches).
+    ran: AtomicBool,
     /// Prefill plans: each cache's new keys and values go down on a stream of their own as soon
     /// as the op writing them last has run (per cache, an event when written and one when
     /// landed in `kv_pinned`), and a host thread stages them into the host caches under the
@@ -824,6 +826,27 @@ struct RowFuncs {
     qk: F,
     combine: F,
     kvt: u64,
+    /// A multi-token step of one session: the ops without a matmul over all its tokens in one
+    /// launch, each token's arithmetic its one-token launch's ([`CudaPlan::launch_batched`]).
+    tok: TokFuncs,
+}
+
+/// The kernels of [`CudaPlan::launch_batched`] (`OXINFER_CUDA_MT_BATCH=0`: none, every such op a
+/// launch per token as before).
+struct TokFuncs {
+    on: bool,
+    qk: F,
+    topk: F,
+    qkey: F,
+    qscore: F,
+    qtopk: F,
+    ple: F,
+    blend: F,
+    conv: F,
+    conv_p: F,
+    conv_st: F,
+    rule: F,
+    rule1k: F,
 }
 
 impl Drop for CudaPlan<'_> {
@@ -1695,7 +1718,7 @@ impl CudaBackend {
                         };
                         ops.push(COp::Attn {
                             f: self.func(&format!("dattn_{d}_{grp}"))?,
-                            ft: if pf {
+                            ft: if mt {
                                 self.func(&format!("dattnt_{d}_{grp}"))?
                             } else {
                                 std::ptr::null_mut()
@@ -1764,8 +1787,9 @@ impl CudaBackend {
                         {
                             return None;
                         }
-                        // (A launch per token in every plan: the partials of one.)
-                        part_floats = part_floats.max(nh * ATTN_SPLIT * (hd + 2));
+                        // (Prefill plans: a launch per token, the partials of one; multi-token
+                        // plans: every token's in one launch, `dattnst_*`.)
+                        part_floats = part_floats.max(nh * ATTN_SPLIT * (hd + 2) * if mt && !pf { tokens } else { 1 });
                         let rep = nh / nkv;
                         let grp = [8, 4, 2, 1]
                             .into_iter()
@@ -1773,7 +1797,12 @@ impl CudaBackend {
                             .unwrap_or(1);
                         ops.push(COp::Attn {
                             f: self.func(&format!("dattns_{d}_{grp}"))?,
-                            ft: std::ptr::null_mut(),
+                            // (Prefill plans do not take it: `p.block` is not 0.)
+                            ft: if mt && !pf {
+                                self.func(&format!("dattnst_{d}_{grp}"))?
+                            } else {
+                                std::ptr::null_mut()
+                            },
                             fr: std::ptr::null_mut(),
                             fa: std::ptr::null_mut(),
                             fa2: std::ptr::null_mut(),
@@ -2419,6 +2448,7 @@ impl CudaBackend {
             xh_next: Default::default(),
             graph: Default::default(),
             graph_off: std::cell::Cell::new(std::env::var("OXINFER_CUDA_GRAPH").is_ok_and(|v| v == "0")),
+            ran: AtomicBool::new(false),
             kv_stream: {
                 let mut st: *mut c_void = std::ptr::null_mut();
                 if !kv_async || unsafe { self.cu.cuStreamCreate(&mut st, 1) } != 0 {
@@ -2451,6 +2481,21 @@ impl CudaBackend {
                     qk: self.func("dqk_rope_r")?,
                     combine: self.func("dattn_combine_t")?,
                     kvt: arena + kvt_off as u64,
+                    tok: TokFuncs {
+                        on: std::env::var("OXINFER_CUDA_MT_BATCH").map_or(true, |v| v != "0"),
+                        qk: self.func("dqk_rope_t")?,
+                        topk: self.func("dtopk_t")?,
+                        qkey: self.func("dqsa_key_t")?,
+                        qscore: self.func("dqsa_score_t")?,
+                        qtopk: self.func("dqsa_topk_t")?,
+                        ple: self.func("dple_gate_t")?,
+                        blend: self.func("dloop_blend_t")?,
+                        conv: self.func("dgdn_conv_t")?,
+                        conv_p: self.func("dgdn_conv_p")?,
+                        conv_st: self.func("dgdn_conv_st")?,
+                        rule: self.func("dgdn_rule_t")?,
+                        rule1k: self.func("dgdn_rule_t1k")?,
+                    },
                 })
             } else {
                 None
@@ -3581,7 +3626,212 @@ impl CudaPlan<'_> {
             }
             _ => {}
         }
+        if t > 1
+            && let Some(ok) = self.launch_batched(op, slot, t)
+        {
+            return ok;
+        }
         (0..t).all(|j| self.launch_op(op, slot, j))
+    }
+
+    /// A multi-token step's op without a matmul over its `t` tokens in one launch (a few for the
+    /// QSA selection, the attention and the n-gram conv), each token's arithmetic its one-token
+    /// launch's ([`TokFuncs`]); None for an op that runs token by token.
+    fn launch_batched(&self, op: &COp, slot: &CudaSlot, t: usize) -> Option<bool> {
+        let be = self.be;
+        let rf = self.rows.as_ref()?;
+        let tf = &rf.tok;
+        if !tf.on {
+            return None;
+        }
+        let tt = t as u32;
+        let st = |p: P| (p.ts / 4) as u32;
+        let sp = self.sp;
+        Some(match *op {
+            COp::Norm {
+                f,
+                x,
+                out,
+                w,
+                mut p,
+                rows: 1,
+                threads,
+            } => {
+                (p.x_stride, p.o_stride) = (st(x), st(out));
+                let (x, out, w) = (x.a, out.a, w.a);
+                be.launch(f, (tt, 1), threads, &mut args![x, out, w, p])
+            }
+            COp::Glu { g, u, out, n, gelu, .. } => {
+                let (ga, ua, oa, gs, us, os) = (g.a, u.a, out.a, st(g), st(u), st(out));
+                be.launch(rf.glu, (n.div_ceil(256), tt), 256, &mut args![ga, ua, oa, n, gelu, gs, us, os])
+            }
+            COp::Ew { a, b, out, n, kind, p, .. } => {
+                let (aa, ba, oa, sa, sb, so) = (a.a, b.a, out.a, st(a), st(b), st(out));
+                be.launch(
+                    rf.ew,
+                    (n.div_ceil(256), tt),
+                    256,
+                    &mut args![aa, ba, oa, n, kind, p[0], p[1], p[2], sa, sb, so],
+                )
+            }
+            COp::Topk {
+                logits, sel, n, k, scale, ..
+            } => {
+                let (la, sa, ls, ss, sc, has) = (logits.a, sel.a, st(logits), st(sel), scale.a, (scale.a != 0) as u32);
+                be.launch(tf.topk, (tt, 1), n.next_multiple_of(32), &mut args![la, sa, n, k, has, sc, ls, ss])
+            }
+            COp::PleGate { k, q, v, out, n, hc, .. } => {
+                let (ka, qa, va, oa, ks, qs, vs, os) = (k.a, q.a, v.a, out.a, st(k), st(q), st(v), st(out));
+                be.launch(tf.ple, (hc, tt), 256, &mut args![ka, qa, va, oa, n, ks, qs, vs, os])
+            }
+            COp::LoopBlend {
+                a,
+                u,
+                v,
+                out,
+                coef,
+                n,
+                hc,
+                has_u,
+                eps,
+                ..
+            } => {
+                let (aa, ua, va, oa, ca, sa, su, sv, so) = (a.a, u.a, v.a, out.a, coef.a, st(a), st(u), st(v), st(out));
+                be.launch(
+                    tf.blend,
+                    (hc, tt),
+                    256,
+                    &mut args![aa, ua, va, oa, ca, n, has_u, eps, sa, su, sv, so],
+                )
+            }
+            COp::QsaKey {
+                k,
+                kv,
+                kout,
+                vout,
+                w,
+                cs,
+                p,
+                ..
+            } => {
+                let m = &slot.kv[kv];
+                let (ka, kc, vc, ko, vo, wa, ca, ks, os, css) = (k.a, m.k, m.v, kout.a, vout.a, w.a, cs.a, st(k), st(kout), st(cs));
+                be.launch(tf.qkey, (1, tt), p.d, &mut args![ka, kc, vc, ko, vo, wa, ca, sp, p, ks, os, css])
+            }
+            COp::QsaSel {
+                q,
+                kv,
+                w,
+                cs,
+                scores,
+                sel,
+                p,
+                blocks,
+                ..
+            } => {
+                let vc = slot.kv[kv].v;
+                let (qa, wa, ca, sa, la, qs, ss, css, ls, top, r) =
+                    (q.a, w.a, cs.a, scores.a, sel.a, st(q), st(scores), st(cs), st(sel), p.top, p.r);
+                be.launch(tf.qscore, (blocks, tt), 256, &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css])
+                    && be.launch(tf.qtopk, (tt, 1), 1024, &mut args![sa, la, sp, top, r, ss, ls])
+            }
+            COp::QkRope {
+                qkv,
+                qo,
+                kv,
+                kout,
+                vout,
+                qn,
+                kn,
+                cs,
+                p,
+                ..
+            } => {
+                let (kc, vc) = slot.kv.get(kv).map_or((0, 0), |m| (m.k, m.v));
+                let (qa, oa, ko, vo, qn, kn, cs, qs, os) = (qkv.a, qo.a, kout.a, vout.a, qn.a, kn.a, cs.a, st(qkv), st(qo));
+                be.launch(
+                    tf.qk,
+                    (p.nh + 2 * p.nkv, tt),
+                    p.hd,
+                    &mut args![qa, oa, kc, vc, ko, vo, qn, kn, cs, sp, p, qs, os],
+                )
+            }
+            COp::Attn {
+                ft,
+                combine: _,
+                q,
+                out,
+                kv,
+                gate,
+                p,
+                grp,
+                hd,
+                idx,
+                ..
+            } if !ft.is_null() && (p.block == 0 || p.block == 4) => {
+                let m = &slot.kv[kv];
+                let (qa, oa, ga, qs, os, gs, part) = (q.a, out.a, gate.a, st(q), st(out), st(gate), self.part);
+                (if p.block == 4 {
+                    let (ia, is) = (idx.a, st(idx));
+                    be.launch3(
+                        ft,
+                        (p.nh / grp, ATTN_SPLIT as u32, tt),
+                        256,
+                        &mut args![qa, m.k, m.v, oa, ga, part, sp, p, ia, qs, os, gs, is],
+                    )
+                } else {
+                    be.launch3(
+                        ft,
+                        (p.nh / grp, ATTN_SPLIT as u32, tt),
+                        256,
+                        &mut args![qa, m.k, m.v, oa, ga, part, sp, p, qs, os, gs],
+                    )
+                }) && be.launch(rf.combine, (p.nh, tt), 256, &mut args![part, oa, ga, sp, p, hd, os, gs])
+            }
+            COp::GdnConv {
+                x, out, state, w, dim, kc, ..
+            } => {
+                let (xa, oa, sa, wa, xs, os) = (x.a, out.a, slot.state(state), w.a, st(x), st(out));
+                if kc <= 9 {
+                    be.launch(
+                        tf.conv,
+                        (dim.div_ceil(256), 1),
+                        256,
+                        &mut args![xa, oa, sa, wa, dim, kc, tt, xs, os],
+                    )
+                } else {
+                    // Every token at once: the outputs must not overlap the inputs.
+                    let end = |p: P| p.a + (t as u64 - 1) * p.ts + 4 * dim as u64;
+                    if xa < end(out) && oa < end(x) {
+                        return None;
+                    }
+                    be.launch(tf.conv_p, (dim.div_ceil(256), tt), 256, &mut args![xa, oa, sa, wa, dim, kc, xs, os])
+                        && be.launch(tf.conv_st, (dim.div_ceil(256), 1), 256, &mut args![xa, sa, dim, kc, tt, xs])
+                }
+            }
+            COp::GdnRule {
+                c,
+                z,
+                b,
+                a,
+                out,
+                state,
+                cst,
+                p,
+                threads,
+                ..
+            } => {
+                let (ca, za, ba, aa, oa, sa, cst) = (c.a, z.a, b.a, a.a, out.a, slot.state(state), cst.a);
+                let (cs, zs, bs, as_, os) = (st(c), st(z), st(b), st(a), st(out));
+                be.launch(
+                    if threads > 512 { tf.rule1k } else { tf.rule },
+                    (p.nv, 1),
+                    threads,
+                    &mut args![ca, za, ba, aa, oa, sa, cst, p, tt, cs, zs, bs, as_, os],
+                )
+            }
+            _ => return None,
+        })
     }
 }
 
@@ -4046,8 +4296,8 @@ impl CudaPlan<'_> {
         let queue = !in_place && self.async_states();
         // Straight into page-locked host states only where a failed step cannot leave them
         // half written: not on prefill plans (which may decline a step after its kernels), and
-        // once this plan has run a step on the slot (an op that cannot launch shows at the first).
-        let direct = (self.pf.is_none() && ms.last.0 == self.id)
+        // once this plan has run a step (an op that cannot launch shows at the first).
+        let direct = (self.pf.is_none() && (ms.last.0 == self.id || self.ran.load(Ordering::Relaxed)))
             .then(|| self.pinned_states(s.states))
             .flatten();
         let mut queued = 0;
@@ -4278,6 +4528,7 @@ impl CudaPlan<'_> {
         // (In place, the device's copies are not the states.)
         ms.states_valid = !in_place;
         ms.last = (self.id, t);
+        self.ran.store(true, Ordering::Relaxed);
         if s.scratch {
             for m in ms.kv.iter_mut() {
                 m.synced = m.synced.min(pos);
