@@ -726,7 +726,22 @@ cost = seconds until it can answer + work / speed
   passes timed on the GPU; Vulkan: not measured, it decodes nothing), 16 copies a round, the
   best of three rounds after one to warm up, each byte read and written once: a fraction of a
   second. A server starts its GPU with the first model it loads there, so this is done once
-  that has happened (looked at every 30 s) and while no request runs on the member. It keeps
+  that has happened (looked at every 2 s; it was every 30 s) and at a moment no request runs
+  on the member. **A member that is never idle** (its requests overlap all the time) did not
+  measure at all before: now, busy for 10 minutes without such a moment, it measures while
+  its requests run, once a minute, and publishes the best figure from the fifth measurement
+  on (5 minutes later), raised by the later ones; a request that runs during one is slowed for
+  that fraction of a second. Such a figure is below the device's (the copies share its memory
+  with the decoding; the best of five catches more of the moments between kernels and tokens
+  than one), so the member keeps looking for an idle moment, whose figure replaces it; it is
+  kept as measured busy (`"busy": true` in `speed.json`), published at the next start at once
+  and looked at again the same way. Each figure is in `GPU_WATCH`
+  (`src/server/cluster/place.rs`): the order of a decode's gaps and of a cluster's patience,
+  not measured. Checked by `a_busy_member_publishes_its_gpu_bandwidth` (the watch on a clock
+  of its own: measured at the first idle look once the GPU runs; busy all along, measured at
+  10, 11, 12, 13 and 14 minutes, published at 14 with the best of the five, then raised; an
+  idle moment's figure replaces it and ends the watch; a busy figure kept from before is only
+  raised; ten failures end it) and `the_kept_gpu_figure`; not on a busy GPU. It keeps
   the figure in `speed.json` of the state directory, for that device (its backend, name and
   memory), so that it is published from the next start on at once, and publishes it as
   `device.measured_gbps` (an older member does not; `device.bandwidth_gbps` stays the table's

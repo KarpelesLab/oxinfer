@@ -1149,3 +1149,82 @@ fn the_real_cluster_decisions() {
         assert!(chosen(&opts).is_some(), "{label}");
     }
 }
+
+/// [`watch_gpu`] on a clock of its own: the GPU runs from `gpu_at` on, no request runs from
+/// `idle_at` on (None: never), the measurements give `figures` in turn (then the last one
+/// again), and the watch is ended at `end`. What was published (when, GB/s, measured busy),
+/// and when each measurement was taken.
+fn watch(busy: Option<f64>, gpu_at: u64, idle_at: Option<u64>, figures: &[Option<f64>], end: u64) -> (Vec<(u64, f64, bool)>, Vec<u64>) {
+    let t = std::cell::Cell::new(0u64);
+    let (mut published, mut taken) = (Vec::new(), Vec::new());
+    let mut next = figures.iter().copied();
+    let mut last = None;
+    watch_gpu(
+        &GPU_WATCH,
+        busy,
+        &mut || match t.get() {
+            x if x >= end => OnGpu::No,
+            x if x >= gpu_at => OnGpu::Yes,
+            _ => OnGpu::NotYet,
+        },
+        &mut || idle_at.is_some_and(|i| t.get() >= i),
+        &mut || {
+            taken.push(t.get());
+            last = next.next().unwrap_or(last);
+            last
+        },
+        &mut |g, b| published.push((t.get(), g, b)),
+        &mut |d| t.set(t.get() + d.as_secs()),
+    );
+    (published, taken)
+}
+
+/// The GPU's bandwidth is measured at the first moment nothing runs once the process runs on
+/// it; a member busy the whole time publishes the best of the figures it measured busy, from
+/// the fifth on, after 10 minutes, raises it with the later ones, and replaces it with one
+/// measured idle when such a moment comes; a busy figure kept from before is published at
+/// once (by the start) and only raised; a GPU the process does not run on is never measured;
+/// measurements that keep failing are given up.
+#[test]
+fn a_busy_member_publishes_its_gpu_bandwidth() {
+    // Idle at once: measured when the GPU runs, not before.
+    let (p, taken) = watch(None, 20, Some(0), &[Some(800.0)], 10_000);
+    assert_eq!((p, taken), (vec![(20, 800.0, false)], vec![20]));
+    // Busy all the time: nothing for 10 minutes, then once a minute; published from the
+    // fifth, the best so far.
+    let figures = [400.0, 700.0, 500.0, 650.0, 600.0, 720.0, 300.0].map(Some);
+    let (p, taken) = watch(None, 0, None, &figures, 1100);
+    assert_eq!(taken, vec![600, 660, 720, 780, 840, 900, 960, 1020, 1080]);
+    assert_eq!(p[..3], [(840, 700.0, true), (900, 720.0, true), (960, 720.0, true)]);
+    // ... until a moment without requests: measured then, and that is the figure.
+    let (p, _) = watch(
+        None,
+        0,
+        Some(1000),
+        &figures.iter().copied().chain([Some(810.0)]).collect::<Vec<_>>(),
+        5000,
+    );
+    assert_eq!(p.last(), Some(&(1000, 810.0, false)));
+    assert_eq!(p.iter().filter(|x| !x.2).count(), 1);
+    // A figure measured busy at an earlier start: only raised by the busy ones.
+    let (p, _) = watch(Some(650.0), 0, None, &[Some(500.0), Some(700.0)], 700);
+    assert_eq!(p, vec![(600, 650.0, true), (660, 700.0, true)]);
+    // The process runs its models elsewhere: nothing is measured.
+    let (p, taken) = watch(None, 0, Some(0), &[Some(800.0)], 0);
+    assert!(p.is_empty() && taken.is_empty());
+    // No memory to spare for the buffers, ever: given up after 10 tries.
+    let (p, taken) = watch(None, 0, Some(0), &[None], 1_000_000);
+    assert!(p.is_empty());
+    assert_eq!(taken.len(), 10);
+}
+
+/// What `speed.json` keeps of the GPU: its figure for that device, and whether it was
+/// measured busy (a file of before says nothing of it: idle).
+#[test]
+fn the_kept_gpu_figure() {
+    let v = json!({"gpu": {"device": "cuda|x|16", "gbps": 816.0}});
+    assert_eq!(saved_gpu(&v, "cuda|x|16"), Some((816.0, false)));
+    assert_eq!(saved_gpu(&v, "cuda|y|16"), None);
+    let v = json!({"gpu": {"device": "cuda|x|16", "gbps": 700.0, "busy": true}});
+    assert_eq!(saved_gpu(&v, "cuda|x|16"), Some((700.0, true)));
+}

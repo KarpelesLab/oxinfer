@@ -35,6 +35,7 @@ use crate::platform::GpuKind;
 use serde_json::{Value, json};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 // ---- the policy ---------------------------------------------------------------------------------
 
@@ -1271,13 +1272,107 @@ fn hardware_key() -> String {
     )
 }
 
-/// What `speed.json` holds of the GPU when its figure is for the device `key`.
-fn saved_gpu(v: &Value, key: &str) -> Option<f64> {
+/// What `speed.json` holds of the GPU when its figure is for the device `key`: GB/s, and
+/// whether it was measured while requests ran ([`watch_gpu`]).
+fn saved_gpu(v: &Value, key: &str) -> Option<(f64, bool)> {
     let g = v.get("gpu")?;
     if g.get("device")?.as_str()? != key {
         return None;
     }
-    g.get("gbps")?.as_f64().filter(|x| x.is_finite() && *x > 0.0)
+    let gbps = g.get("gbps")?.as_f64().filter(|x| x.is_finite() && *x > 0.0)?;
+    Some((gbps, g.get("busy").and_then(Value::as_bool).unwrap_or(false)))
+}
+
+/// When and how often the GPU's bandwidth is measured ([`watch_gpu`]).
+pub(crate) struct GpuWatch {
+    /// How often it is looked whether the process runs on the GPU and runs no request.
+    pub look: Duration,
+    /// Busy on the GPU all that time, it is measured while requests run ...
+    pub busy_after: Duration,
+    /// ... at most once in this long (a measurement holds the device's memory for a fraction
+    /// of a second: a request that runs then is that much slower) ...
+    pub busy_every: Duration,
+    /// ... and published once this many were taken: their best, raised by the later ones.
+    pub busy_samples: u32,
+    /// Measurements that fail (no memory to spare for the buffers) before it gives up.
+    pub fails: u32,
+}
+
+/// A look every 2 s finds a moment between two requests on a member whose requests do not
+/// overlap all the time (a look every 30 s could miss such moments for good); a member that
+/// never has one is measured busy after 10 minutes, once a minute, and published after 5
+/// measurements spread over 5 minutes (decoding leaves the device's memory idle between its
+/// kernels and its tokens: the best of several catches more of such moments than one).
+pub(crate) const GPU_WATCH: GpuWatch = GpuWatch {
+    look: Duration::from_secs(2),
+    busy_after: Duration::from_secs(600),
+    busy_every: Duration::from_secs(60),
+    busy_samples: 5,
+    fails: 10,
+};
+
+/// Whether the process runs its models on the GPU it would measure ([`watch_gpu`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnGpu {
+    /// Not started yet (a server starts it with the first model it loads there).
+    NotYet,
+    Yes,
+    /// It runs its models on the CPU, or on another backend: nothing to measure.
+    No,
+}
+
+/// Measures the GPU's bandwidth once the process runs on it ([`OnGpu`], looked at every
+/// [`GpuWatch::look`]), at a moment no request runs (`idle`): that figure is published
+/// (`publish(gbps, false)`) and the watch ends. A member busy for [`GpuWatch::busy_after`]
+/// without such a moment is measured while its requests run, every [`GpuWatch::busy_every`],
+/// and the best is published (`publish(gbps, true)`) from the [`GpuWatch::busy_samples`]th
+/// on; it still looks for an idle moment, whose figure replaces it. `busy`: a figure measured
+/// so before (kept from an earlier start), which those measured busy now only raise. `sleep`
+/// waits.
+pub(crate) fn watch_gpu(
+    w: &GpuWatch,
+    busy: Option<f64>,
+    on_gpu: &mut dyn FnMut() -> OnGpu,
+    idle: &mut dyn FnMut() -> bool,
+    measure: &mut dyn FnMut() -> Option<f64>,
+    publish: &mut dyn FnMut(f64, bool),
+    sleep: &mut dyn FnMut(Duration),
+) {
+    let (mut best, mut taken) = (busy, if busy.is_some() { w.busy_samples } else { 0 });
+    let (mut fails, mut busy_for, mut since_sample) = (0, Duration::ZERO, w.busy_every);
+    loop {
+        match on_gpu() {
+            OnGpu::No => return,
+            OnGpu::NotYet => busy_for = Duration::ZERO,
+            OnGpu::Yes if idle() => match measure() {
+                Some(g) => return publish(g, false),
+                None => fails += 1,
+            },
+            OnGpu::Yes => {
+                // (`busy_for`: since the first look that found it busy.)
+                if busy_for >= w.busy_after && since_sample >= w.busy_every {
+                    since_sample = Duration::ZERO;
+                    match measure() {
+                        Some(g) => {
+                            taken += 1;
+                            let b = best.map_or(g, |b: f64| b.max(g));
+                            best = Some(b);
+                            if taken >= w.busy_samples {
+                                publish(b, true);
+                            }
+                        }
+                        None => fails += 1,
+                    }
+                }
+                busy_for += w.look;
+                since_sample += w.look;
+            }
+        }
+        if fails >= w.fails {
+            return;
+        }
+        sleep(w.look);
+    }
 }
 
 /// Has this machine's CPU rates measured once, off any request's path: read from `dir` when
@@ -1285,35 +1380,45 @@ fn saved_gpu(v: &Value, key: &str) -> Option<f64> {
 /// seconds after the start ([`advisor::calibrate`]: 2 to 3 s, up to 0.9 GB) and written there.
 /// The same for the memory bandwidth of the GPU models run on here (`gpu`: its backend and
 /// what tells that device from another, None: no GPU), timed on it in a fraction of a second
-/// once the process runs on it (a server starts its GPU with the first model it loads there:
-/// looked at every 30 s, and only while no request runs, `idle`). Not in the tests' fast
-/// mode: a test that wants figures sets them ([`set_rates`], [`set_gpu_gbps`]).
+/// once the process runs on it, while no request runs (`idle`), or while they do when there
+/// is no such moment ([`watch_gpu`]). In the tests' fast mode nothing is measured: the
+/// figures a test wrote to `speed.json` are taken whatever hardware they name, or a test sets
+/// them ([`set_rates`], [`set_gpu_gbps`]).
 pub(crate) fn measure_in_background(dir: &std::path::Path, fast: bool, gpu: Option<(GpuKind, String)>, idle: Box<dyn Fn() -> bool + Send>) {
-    if fast || STARTED.swap(true, Ordering::SeqCst) {
+    let file = dir.join("speed.json");
+    let saved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let rates = |v: &Value| -> Option<[f64; 7]> {
+        let r: Vec<f64> = v.get("cpu_gbps")?.as_array()?.iter().filter_map(Value::as_f64).collect();
+        <[f64; 7]>::try_from(r).ok()
+    };
+    if fast {
+        // (A test's figures, for this process's servers: none written, none taken.)
+        if let Some(r) = saved.as_ref().and_then(rates) {
+            set_rates(Some(r));
+        }
         return;
     }
-    let file = dir.join("speed.json");
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let key = hardware_key();
-    let saved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let cpu = saved
         .as_ref()
         .filter(|v| v.get("key").and_then(Value::as_str) == Some(key.as_str()))
-        .and_then(|v| {
-            let r: Vec<f64> = v.get("cpu_gbps")?.as_array()?.iter().filter_map(Value::as_f64).collect();
-            <[f64; 7]>::try_from(r).ok()
-        });
+        .and_then(rates);
     let gpu_saved = gpu.as_ref().and_then(|(_, k)| saved_gpu(saved.as_ref()?, k));
     if let Some(r) = cpu {
         set_rates(Some(r));
     }
-    if let Some(g) = gpu_saved {
+    if let Some((g, _)) = gpu_saved {
         set_gpu_gbps(Some(g));
     }
-    if cpu.is_some() && (gpu.is_none() || gpu_saved.is_some()) {
+    // (A figure measured busy is published, and an idle moment still looked for.)
+    if cpu.is_some() && (gpu.is_none() || gpu_saved.is_some_and(|g| !g.1)) {
         return;
     }
     let _ = std::thread::Builder::new().name("oxinfer-cluster-measure".into()).spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(5));
         let cpu = cpu.or_else(|| {
             // (Not on a machine that has no memory to spare for it.)
             if crate::platform::memory_headroom().is_some_and(|h| h < 2 << 30) {
@@ -1323,35 +1428,37 @@ pub(crate) fn measure_in_background(dir: &std::path::Path, fast: bool, gpu: Opti
             set_rates(Some(r));
             Some(r)
         });
-        let write = |g: Option<f64>| {
+        let write = |g: Option<(f64, bool)>| {
             let mut v = json!({"key": key, "cpu_gbps": cpu});
-            if let (Some((_, device)), Some(g)) = (&gpu, g) {
-                v["gpu"] = json!({"device": device, "gbps": g});
+            if let (Some((_, device)), Some((g, busy))) = (&gpu, g) {
+                v["gpu"] = json!({"device": device, "gbps": g, "busy": busy});
             }
             let _ = std::fs::write(&file, v.to_string());
         };
         write(gpu_saved);
-        let Some((kind, _)) = gpu.as_ref().filter(|_| gpu_saved.is_none()) else {
+        let Some((kind, _)) = gpu.as_ref().filter(|_| gpu_saved.is_none_or(|g| g.1)) else {
             return;
         };
-        // (A few tries: a device with no memory to spare for the buffers now may have later.)
-        let mut tries = 0;
-        while tries < 10 {
-            let active = crate::gpu::active();
+        let mut on_gpu = || match crate::gpu::active() {
+            Some(b) if b.name().starts_with(kind.as_str()) => OnGpu::Yes,
             // (The process runs its models on the CPU, or on another backend.)
-            if crate::gpu::initialized() && active.is_none_or(|b| !b.name().starts_with(kind.as_str())) {
-                return;
-            }
-            if let Some(b) = active.filter(|_| idle()) {
-                tries += 1;
-                if let Some(g) = b.measure_bandwidth() {
-                    set_gpu_gbps(Some(g));
-                    write(Some(g));
-                    return;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_secs(30));
-        }
+            _ if crate::gpu::initialized() => OnGpu::No,
+            _ => OnGpu::NotYet,
+        };
+        let mut measure = || crate::gpu::active().and_then(|b| b.measure_bandwidth());
+        let mut publish = |g: f64, busy: bool| {
+            set_gpu_gbps(Some(g));
+            write(Some((g, busy)));
+        };
+        watch_gpu(
+            &GPU_WATCH,
+            gpu_saved.map(|g| g.0),
+            &mut on_gpu,
+            &mut || idle(),
+            &mut measure,
+            &mut publish,
+            &mut std::thread::sleep,
+        );
     });
 }
 
