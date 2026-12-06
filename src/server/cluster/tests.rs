@@ -3110,3 +3110,29 @@ fn a_join_is_kept_at_once() {
     assert_eq!(b.id(), b_id);
     wait_for("b meets a again", || up(&b, &a) && up(&a, &b));
 }
+
+/// The cluster port of a member at its HTTP address, at its cluster port, and at a port that
+/// takes the connection and never answers (an HTTP port too busy to): that is an error that
+/// says so, not a TLS handshake with that port.
+#[test]
+fn the_cluster_port_of_an_address() {
+    let a = node("hello-a", "");
+    let waits = [Duration::from_millis(300), Duration::from_millis(500)];
+    let http = a.addr().to_string();
+    let cluster = format!("127.0.0.1:{}", cluster_port(&a));
+    assert_eq!(super::Cluster::cluster_addr_within(&http, &waits).unwrap(), cluster);
+    assert_eq!(super::Cluster::cluster_addr_within(&cluster, &waits).unwrap(), cluster);
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap().to_string();
+    let held = std::thread::spawn(move || {
+        let (s, _) = silent.accept().unwrap();
+        let (s2, _) = silent.accept().unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        drop((s, s2));
+    });
+    let t0 = Instant::now();
+    let e = super::Cluster::cluster_addr_within(&addr, &waits).unwrap_err().to_string();
+    assert!(e.contains("did not answer") && !e.contains("secret"), "{e}");
+    assert!(t0.elapsed() >= Duration::from_millis(700), "{:?}", t0.elapsed());
+    held.join().unwrap();
+}

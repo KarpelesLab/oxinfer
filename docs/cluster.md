@@ -41,6 +41,18 @@ members, `oxinfer cluster leave` leaves, `oxinfer cluster forget ID` drops a mem
 for good. `serve` takes the same options as `web`. Every `oxinfer cluster` command ends with
 status 1 when the server answers an error or does not answer, with the error on standard error.
 
+**An HTTP address or a cluster port.** Given a member's HTTP address, the server asks it for its
+cluster port (`GET /v1/cluster/hello`, plain HTTP, no key) and dials that. A port that takes
+the connection and does not answer within 3 s is asked again for 12 s, and then the join (or
+connect) is an error that says the server did not answer (too busy), not a cluster handshake
+with the HTTP port, which failed as `the member has a different cluster secret` before. A
+cluster port closes at once a connection that does not start with a TLS handshake, so that a
+cluster port given in place of the HTTP address is told apart without waiting (an older
+member's cluster port keeps such a connection for its 8 s handshake limit: given its cluster
+port, the join dials it after about 11 s, the first 3 s and those 8). Checked by `the_cluster_port_of_an_address`
+(the HTTP address gives the cluster port, the cluster port gives itself at once, a port that
+takes connections and never answers is that error after both waits, with short waits).
+
 **One more address.** A member that the others do not lead to (it is on another network, and
 none of the addresses the members pass on reaches it) is given by hand to a server that is in
 the cluster already: `oxinfer cluster connect HOST:PORT` (the member's HTTP address or its

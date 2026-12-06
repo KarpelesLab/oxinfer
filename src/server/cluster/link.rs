@@ -132,6 +132,14 @@ impl Link {
 
     /// The server's side of a connection just accepted.
     pub fn accept(id: &Identity, tcp: TcpStream) -> std::io::Result<Link> {
+        // What does not open with a TLS handshake record (a plain HTTP request: this port given
+        // as a member's HTTP address, whose hello asks for the cluster port) is closed at once,
+        // not read as the start of a record of a few kilobytes that never come.
+        tcp.set_read_timeout(Some(HANDSHAKE))?;
+        let mut first = [0u8; 1];
+        if matches!(tcp.peek(&mut first), Ok(1) if first[0] != 0x16) {
+            return Err(other("not a TLS handshake (a plain request to the cluster port)"));
+        }
         let conn = Connection::server(&id.server).map_err(|e| other(format!("TLS: {e}")))?;
         Self::handshake(tcp, conn, false)
     }

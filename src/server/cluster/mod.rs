@@ -74,6 +74,9 @@ const REVERSE_POOL: usize = 4;
 const REVERSE_MAX: usize = 2 * REVERSE_POOL;
 /// The longest a parked reverse link may take to say it is still there, when it is taken.
 const TAKE: Duration = Duration::from_secs(3);
+/// How long a member's HTTP port is given to answer the hello that names its cluster port
+/// ([`Cluster::cluster_addr`]), then once more.
+const HELLO_WAITS: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(12)];
 
 #[track_caller]
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2589,17 +2592,40 @@ impl Cluster {
 
     /// Where the cluster port of the server at `addr` is: `addr` may be its HTTP address (which
     /// tells, without a key, the port alone) or the cluster port itself.
-    fn cluster_addr(addr: &str) -> String {
-        let found = peer::connect_plain(addr)
-            .and_then(|w| peer::call(w, "GET", "/v1/cluster/hello", &[], Duration::from_secs(3), 1 << 16))
-            .ok()
-            .filter(|r| r.0 == 200)
-            .and_then(|r| serde_json::from_slice::<Value>(&r.1).ok())
-            .and_then(|v| v.get("cluster_port").and_then(Value::as_u64));
-        match (found, addr.rsplit_once(':')) {
-            (Some(port), Some((host, _))) => format!("{host}:{port}"),
-            _ => addr.to_string(),
+    ///
+    /// A port that takes the connection and does not answer the hello in time is an HTTP port
+    /// too busy to (a cluster port closes at once on what is not its TLS): it is asked again,
+    /// longer, and then it is an error, not a TLS handshake with an HTTP port (which fails as
+    /// if the secret were another cluster's).
+    fn cluster_addr(addr: &str) -> Result<String> {
+        Self::cluster_addr_within(addr, &HELLO_WAITS)
+    }
+
+    fn cluster_addr_within(addr: &str, waits: &[Duration]) -> Result<String> {
+        for wait in waits {
+            let t0 = Instant::now();
+            let r = peer::connect_plain(addr).and_then(|w| peer::call(w, "GET", "/v1/cluster/hello", &[], *wait, 1 << 16));
+            let r = match r {
+                Ok(r) => r,
+                // (Whatever error a read that timed out comes as.)
+                Err(_) if t0.elapsed() >= wait.mul_f64(0.9) => continue,
+                // Refused, closed, not HTTP: the cluster port itself, or nothing (said by the
+                // dial that follows).
+                Err(_) => return Ok(addr.to_string()),
+            };
+            let found = Some(r)
+                .filter(|r| r.0 == 200)
+                .and_then(|r| serde_json::from_slice::<Value>(&r.1).ok())
+                .and_then(|v| v.get("cluster_port").and_then(Value::as_u64));
+            return Ok(match (found, addr.rsplit_once(':')) {
+                (Some(port), Some((host, _))) => format!("{host}:{port}"),
+                _ => addr.to_string(),
+            });
         }
+        bail!(
+            "{addr} took the connection but did not answer GET /v1/cluster/hello within {:.0} s (a server too busy to answer): try again, or give its cluster port",
+            waits.iter().map(Duration::as_secs_f64).sum::<f64>()
+        )
     }
 
     /// Joins the cluster of the member at `addr` (its HTTP or cluster `HOST:PORT`) with that
@@ -2618,7 +2644,7 @@ impl Cluster {
         if addr.is_empty() || !addr.contains(':') {
             bail!("expected HOST:PORT of a member");
         }
-        let target = Self::cluster_addr(addr);
+        let target = Self::cluster_addr(addr)?;
         let (seed, same) = {
             let st = lock(&self.st);
             (st.node_seed, st.secret == secret)
@@ -2701,7 +2727,7 @@ impl Cluster {
                 .collect();
             (st.ident.clone(), st.epoch, known)
         };
-        let target = Self::cluster_addr(addr);
+        let target = Self::cluster_addr(addr)?;
         let link = match self.dial_addr(&ident, &target, None, "http", &Value::Null, CONNECT) {
             Ok((link, _)) => link,
             Err(e) if e.to_string() == "this node itself" => bail!("{addr} is this node"),
