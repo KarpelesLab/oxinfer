@@ -286,7 +286,18 @@ writes the member that answered its join to the file at once, as one of before (
 was written once it answered a poll, at the next tick: a server stopped within that second
 came back with the cluster's secret and no member to meet). Checked by `a_join_is_kept_at_once`
 (the file names the member as soon as the join answers; stopped at once and started again on
-that file, the node and the member see each other up). A member of before the
+that file, the node and the member see each other up). **A join to a member that is down**
+(`--join` at start, which takes the secret whether the member answers or not) is kept too:
+the address given is written to the file (`join`) at once and tried every 30 s (sooner at
+first), across restarts, until a member answers there; then it is that member's address like
+the others and leaves `join`. An HTTP address is asked for its cluster port at each try (while
+the member was down nothing said it: before, such an address was dialed as if it were the
+cluster port, and the join never completed even once the member was up). `oxinfer cluster
+forget ADDR` stops it, and `leave` or another join drops it. Checked by
+`a_join_to_a_member_that_is_down_is_kept` (a node started with a join to the HTTP address of a
+member that is stopped has the address in its file at once; stopped and started again
+without the join, it lists it under `seeds`; the member started again on that address, each
+sees the other up, the address leaves `join` and the member is in `members`). A member of before the
 last start that is still looked for is listed by `oxinfer cluster status` (`looking for member
 ID of before the last start at ADDR`, `cluster.seeds[].id`), and `oxinfer cluster forget ID`
 stops that.

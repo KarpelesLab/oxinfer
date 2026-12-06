@@ -520,10 +520,15 @@ struct Inner {
 }
 
 impl Inner {
-    /// Takes in the members of the state file: met again by their addresses.
-    fn remember(&mut self, members: Vec<(String, Vec<String>)>) {
+    /// Takes in the members of the state file: met again by their addresses; and the
+    /// addresses it holds that were given to join at and never answered: tried for as long as
+    /// it takes, as before the restart.
+    fn remember(&mut self, members: Vec<(String, Vec<String>)>, join: Vec<String>) {
         for a in members.iter().flat_map(|m| &m.1) {
             self.seeds.entry(a.clone()).or_default().remembered = Some(Instant::now());
+        }
+        for a in join {
+            self.seeds.entry(a).or_default().remembered = None;
         }
         self.remembered = members;
     }
@@ -647,6 +652,8 @@ struct Saved {
     port: u16,
     moved: bool,
     members: Vec<(String, Vec<String>)>,
+    /// Addresses given to join at whose member has not answered yet ([`Inner::seeds`]).
+    join: Vec<String>,
 }
 
 fn state_file(dir: &std::path::Path) -> PathBuf {
@@ -689,6 +696,11 @@ fn load(dir: &std::path::Path) -> Result<Option<Saved>> {
                     })
                     .collect()
             })
+            .unwrap_or_default(),
+        join: v
+            .get("join")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|a| a.as_str().map(str::to_string)).collect())
             .unwrap_or_default(),
     }))
 }
@@ -771,9 +783,9 @@ impl Cluster {
         let read = opts.enabled || opts.join.is_some() || opts.resume;
         let saved = if read { load(&dir)? } else { None };
         let enabled = opts.enabled || opts.join.is_some() || saved.as_ref().is_some_and(|s| s.enabled);
-        let (secret, node_seed, port, moved, members) = match saved {
-            Some(s) => (s.secret, s.node_seed, s.port, s.moved, s.members),
-            None => (Secret::generate(), random_seed(), 0, false, Vec::new()),
+        let (secret, node_seed, port, moved, members, join) = match saved {
+            Some(s) => (s.secret, s.node_seed, s.port, s.moved, s.members, s.join),
+            None => (Secret::generate(), random_seed(), 0, false, Vec::new(), Vec::new()),
         };
         let ident = Arc::new(Identity::derive(&secret, &node_seed)?);
         let mut timing = Timing::of(opts.fast);
@@ -835,7 +847,7 @@ impl Cluster {
         });
         // The members remembered from before are met again by their addresses.
         if enabled {
-            lock(&c.st).remember(members);
+            lock(&c.st).remember(members, join);
         }
         Ok(c)
     }
@@ -1075,6 +1087,9 @@ impl Cluster {
                 "id": id,
                 "addrs": addrs,
             }))).collect::<Vec<_>>(),
+            // Addresses given to join at whose member has not answered yet: tried again after a
+            // restart, as for as long as this one runs.
+            "join": st.seeds.iter().filter(|(_, s)| s.remembered.is_none()).map(|(a, _)| a).collect::<Vec<_>>(),
         });
         let r = crate::snapshot::private_dir(&self.dir).and_then(|()| {
             let path = state_file(&self.dir);
@@ -1107,7 +1122,7 @@ impl Cluster {
             if let Some(s) = load(&self.dir)? {
                 st.ident = Arc::new(Identity::derive(&s.secret, &s.node_seed)?);
                 (st.secret, st.node_seed, st.port, st.moved) = (s.secret, s.node_seed, s.port, s.moved);
-                st.remember(s.members);
+                st.remember(s.members, s.join);
             }
         }
         st.enabled = true;
@@ -1824,10 +1839,12 @@ impl Cluster {
                 new = true;
             }
         }
+        // (An address given to join at is kept in the state file until its member is known.)
+        let joined = addrs.iter().any(|a| st.seeds.get(a).is_some_and(|s| s.remembered.is_none()));
         for a in addrs {
             st.seeds.remove(a);
         }
-        if new {
+        if new || joined {
             self.save(&st);
         }
     }
@@ -2306,12 +2323,34 @@ impl Cluster {
     /// Measures one address: reachable, by whom it is answered, the round trip, the interfaces'
     /// MTU and speed, and now and then the throughput.
     fn probe(self: &Arc<Self>, id: Option<String>, addr: String) {
-        let (ident, epoch) = {
+        let (ident, epoch, given) = {
             let st = lock(&self.st);
-            (st.ident.clone(), st.epoch)
+            let given = id.is_none() && st.seeds.get(&addr).is_some_and(|s| s.remembered.is_none());
+            (st.ident.clone(), st.epoch, given)
         };
+        // An address given to join at may be the member's HTTP port, which did not answer then
+        // (nothing told its cluster port): it is asked again each time, until it does (a
+        // cluster port, or nothing, answers that at once).
+        let target = match given {
+            true => Self::cluster_addr_within(&addr, &HELLO_WAITS[..1]).unwrap_or_else(|_| addr.clone()),
+            false => addr.clone(),
+        };
+        let result = self.dial_addr(&ident, &target, id.as_deref(), "http", &Value::Null, CONNECT);
+        if target != addr
+            && let Ok((link, _)) = &result
+        {
+            let peer = link.peer.clone();
+            drop(result);
+            // (Its cluster port is from now on an address of the member's, measured as any
+            // other; the address given is done with.)
+            self.learn(&peer, std::slice::from_ref(&target), epoch, How::Reached);
+            let mut st = lock(&self.st);
+            if st.epoch == epoch && st.seeds.remove(&addr).is_some() {
+                self.save(&st);
+            }
+            return;
+        }
         let mut m = Addr::default();
-        let result = self.dial_addr(&ident, &addr, id.as_deref(), "http", &Value::Null, CONNECT);
         let mut found: Option<String> = None;
         match result {
             // (No descriptor left in this process: the address was not tried.)
@@ -2571,6 +2610,12 @@ impl Cluster {
     /// is, and not told on).
     fn forget_as(&self, id: &str, tomb: Option<bool>) -> bool {
         let mut st = lock(&self.st);
+        // (An address given to join at, by hand, whose member never answered: no longer tried.)
+        if tomb.is_none() && st.seeds.get(id).is_some_and(|s| s.remembered.is_none()) {
+            st.seeds.remove(id);
+            self.save(&st);
+            return true;
+        }
         match tomb {
             Some(true) => {
                 st.tombs.insert(id.to_string(), (Instant::now() + TOMB, true));

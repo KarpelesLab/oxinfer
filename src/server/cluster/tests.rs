@@ -3111,6 +3111,43 @@ fn a_join_is_kept_at_once() {
     wait_for("b meets a again", || up(&b, &a) && up(&a, &b));
 }
 
+/// A node started with a join to a member that is down (its HTTP address, which says nothing
+/// of its cluster port while it is down) keeps that address in its state file at once; started
+/// again without the join, it looks for the member there still, and meets it once it is up.
+/// Then the address is done with.
+#[test]
+fn a_join_to_a_member_that_is_down_is_kept() {
+    let joining = |dir: &std::path::Path| super::load(dir).ok().flatten().map(|s| s.join).unwrap_or_default();
+    let mut a = node("down-a", "");
+    let (a_dir, a_id, a_http, secret) = (a.dir.clone(), a.id(), a.addr().to_string(), a.secret());
+    a.stop();
+    drop(a);
+    let b_dir = state_dir("down-b");
+    let mut b = node_in(b_dir.clone(), "", |o| {
+        o.cluster.join = Some(a_http.clone());
+        o.cluster.secret = Some(secret.clone());
+    });
+    assert_eq!(joining(&b.dir), vec![a_http.clone()]);
+    assert_eq!(b.secret(), secret);
+    let b_id = b.id();
+    b.stop();
+    drop(b);
+    // Started again on its state alone: it still looks for the member at that address.
+    let b = node_in(b_dir, "", |_| {});
+    assert_eq!(b.id(), b_id);
+    let seeds = b.cluster()["cluster"]["seeds"].clone();
+    assert!(
+        seeds.as_array().is_some_and(|s| s.iter().any(|x| x["addr"] == a_http.as_str())),
+        "{seeds}"
+    );
+    // The member comes back (its HTTP address, its cluster port of before).
+    let a = node_in(a_dir, "", |o| o.listen = a_http.clone());
+    assert_eq!(a.id(), a_id);
+    wait_for("b meets a", || up(&b, &a) && up(&a, &b));
+    wait_for("the address given is done with", || joining(&b.dir).is_empty());
+    wait_for("the member is kept", || saved_members(&b.dir).iter().any(|m| m.0 == a_id));
+}
+
 /// The cluster port of a member at its HTTP address, at its cluster port, and at a port that
 /// takes the connection and never answers (an HTTP port too busy to): that is an error that
 /// says so, not a TLS handshake with that port.
