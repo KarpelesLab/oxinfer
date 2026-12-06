@@ -2532,6 +2532,51 @@ impl Backend for CudaBackend {
         (unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut total) } == 0).then(|| (usable_free(free, total) as u64, total as u64))
     }
 
+    fn measure_bandwidth(&self) -> Option<f64> {
+        let (free, _) = self.device_memory()?;
+        // Two buffers of 256 MB (less when the device has little to spare): far beyond any cache.
+        let bytes = (256usize << 20).min(free as usize / 8) & !0xfff;
+        if bytes < 32 << 20 {
+            return None;
+        }
+        let (mut a, mut b) = (0u64, 0u64);
+        // SAFETY: the context is current (`device_memory` bound it); the buffers are this
+        // function's own, freed before it returns, and every copy stays within them.
+        unsafe {
+            if self.cu.cuMemAlloc_v2(&mut a, bytes) != 0 {
+                return None;
+            }
+            if self.cu.cuMemAlloc_v2(&mut b, bytes) != 0 {
+                self.cu.cuMemFree_v2(a);
+                return None;
+            }
+            const REPS: usize = 16;
+            let mut best = 0f64;
+            let ok = self.cu.cuMemsetD8_v2(a, 1, bytes) == 0 && self.cu.cuCtxSynchronize() == 0;
+            // (The first round warms the device's clocks and is not counted.)
+            for round in 0..4 {
+                if !ok {
+                    break;
+                }
+                let t0 = Instant::now();
+                let copied = (0..REPS).all(|i| {
+                    let (s, d) = if i % 2 == 0 { (a, b) } else { (b, a) };
+                    self.cu.cuMemcpyDtoD_v2(d, s, bytes) == 0
+                });
+                if !copied || self.cu.cuCtxSynchronize() != 0 {
+                    break;
+                }
+                let s = t0.elapsed().as_secs_f64();
+                if round > 0 && s > 0.0 {
+                    best = best.max(2.0 * (bytes * REPS) as f64 / s / 1e9);
+                }
+            }
+            self.cu.cuMemFree_v2(a);
+            self.cu.cuMemFree_v2(b);
+            (best > 0.0).then_some(best)
+        }
+    }
+
     fn stats(&self) -> Option<String> {
         let n = self.stats.calls.load(Ordering::Relaxed);
         let passes = match (flux::report(), flux::unet::report()) {

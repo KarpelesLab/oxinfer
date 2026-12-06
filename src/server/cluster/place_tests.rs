@@ -859,6 +859,54 @@ fn dense_32b_q8() -> Model {
     )
 }
 
+/// A member that measured its GPU's bandwidth: the placement takes that figure before the
+/// table's, and says so. The figures are what `membench gpu-bandwidth` gave on shiro (1468
+/// GB/s of the RTX PRO 6000's 1792 published) and the Mac Studio (795 of the M3 Ultra's 819);
+/// a member that does not say (an older one) keeps the table's.
+#[test]
+fn a_measured_gpu_bandwidth() {
+    let m = Model::new(
+        "Qwen/Qwen3-8B",
+        Some("chat"),
+        &[("quant".into(), "q8".into())],
+        17 * GB,
+        9 * GB,
+        true,
+    );
+    let mut states = real_states();
+    let before = real_cluster_of(&states, 17 * GB);
+    let (opts, _) = pick(&m, &before, 5, Purpose::Load);
+    let table = |name: &str| est(&opts, &before, name);
+    let (shiro_table, mac_table, gpujp_table) = (table("shiro"), table("Marks-Mac-Studio"), table("gpujp"));
+    for (_, raw) in &mut states {
+        match raw["node"]["name"].as_str() {
+            Some("shiro") => raw["device"]["measured_gbps"] = json!(1468.0),
+            Some("Marks-Mac-Studio") => raw["device"]["measured_gbps"] = json!(795.0),
+            // (A device that measures far below its table: the measured figure wins.)
+            Some("gpujp") => raw["device"]["measured_gbps"] = json!(400.0),
+            _ => {}
+        }
+    }
+    let n = real_cluster_of(&states, 17 * GB);
+    assert_eq!(n[0].gpu_measured, Some(1468.0));
+    let (opts, l) = pick(&m, &n, 5, Purpose::Load);
+    let o = on(&opts, &n, "shiro");
+    assert_eq!((o.device, o.basis), ("cuda", Basis::Measured));
+    assert!(o.why.contains("bandwidth measured there: 1468 GB/s"), "{}", o.why);
+    // (Measured figures are brought to the table's scale: about the same estimates.)
+    for (name, table) in [("shiro", shiro_table), ("Marks-Mac-Studio", mac_table)] {
+        let r = est(&opts, &n, name) / table;
+        assert!((0.9..1.1).contains(&r), "{name}: {r}");
+    }
+    let r = est(&opts, &n, "gpujp") / gpujp_table;
+    assert!(r < 0.6, "{r}");
+    // The reference device rests on its own rates; a member that says nothing, on its table.
+    assert_eq!(on(&opts, &n, "mizuki").basis, Basis::Reference);
+    assert_eq!(on(&opts, &n, "spark-06e0").basis, Basis::Bandwidth);
+    // The line names the measured figure of the member chosen.
+    assert!(l.starts_with("shiro (cuda, measured 1468 GB/s)"), "{l}");
+}
+
 /// The GPUs' figures: the bandwidth table names each of these devices, and the estimates go as
 /// the bandwidths go (a Spark is not taken for a desktop card, an RTX PRO 6000 not for a 5080).
 #[test]

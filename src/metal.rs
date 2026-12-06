@@ -4634,6 +4634,66 @@ impl Backend for MetalBackend {
         Some(unsafe { f(self.device, self.o.sel(c"currentAllocatedSize")) })
     }
 
+    fn measure_bandwidth(&self) -> Option<f64> {
+        // Two private buffers of 256 MB, copied into each other by blit passes timed on the GPU.
+        let bytes: usize = 256 << 20;
+        if crate::platform::memory_headroom().is_some_and(|h| h < 4 * bytes as u64) {
+            return None;
+        }
+        let new_len: MsgNewBufLen = self.o.msg_send();
+        let msg0: Msg0 = self.o.msg_send();
+        let void: MsgVoid = self.o.msg_send();
+        let status: MsgU = self.o.msg_send();
+        let time: unsafe extern "C" fn(Id, Sel) -> f64 = self.o.msg_send();
+        let copy: unsafe extern "C" fn(Id, Sel, Id, usize, Id, usize, usize) = self.o.msg_send();
+        let (blit, copy_sel) = (
+            self.o.sel(c"blitCommandEncoder"),
+            self.o.sel(c"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"),
+        );
+        let (start, end) = (self.o.sel(c"GPUStartTime"), self.o.sel(c"GPUEndTime"));
+        // SAFETY: the buffers are this function's own (MTLResourceStorageModePrivate), released
+        // before it returns; every copy stays within them; the autorelease pool holds the
+        // command buffers and encoders.
+        unsafe {
+            let pool = (self.sels.pool_push)();
+            let a = new_len(self.device, self.sels.new_buffer_len, bytes, 2 << 4);
+            let b = new_len(self.device, self.sels.new_buffer_len, bytes, 2 << 4);
+            let mut best = 0f64;
+            if !a.is_null() && !b.is_null() {
+                const REPS: usize = 16;
+                // (The first round warms the GPU's clocks and is not counted.)
+                for round in 0..4 {
+                    let cb = msg0(self.queue, self.sels.command_buffer);
+                    let enc = msg0(cb, blit);
+                    if cb.is_null() || enc.is_null() {
+                        break;
+                    }
+                    for i in 0..REPS {
+                        let (s, d) = if i % 2 == 0 { (a, b) } else { (b, a) };
+                        copy(enc, copy_sel, s, 0, d, 0, bytes);
+                    }
+                    void(enc, self.sels.end_encoding);
+                    void(cb, self.sels.commit);
+                    void(cb, self.sels.wait);
+                    if status(cb, self.sels.status) != 4 {
+                        break;
+                    }
+                    let s = time(cb, end) - time(cb, start);
+                    if round > 0 && s > 0.0 {
+                        best = best.max(2.0 * (bytes * REPS) as f64 / s / 1e9);
+                    }
+                }
+            }
+            for x in [a, b] {
+                if !x.is_null() {
+                    void(x, self.sels.release);
+                }
+            }
+            (self.sels.pool_pop)(pool);
+            (best > 0.0).then_some(best)
+        }
+    }
+
     fn dit_session(&'static self) -> Option<Box<dyn crate::gpu::dit::Session>> {
         self.dit_session_impl()
     }

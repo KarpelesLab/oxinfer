@@ -422,6 +422,14 @@ pub trait Backend: Send + Sync {
     fn device_memory(&self) -> Option<(u64, u64)> {
         None
     }
+    /// The device memory's bandwidth as this process times it, GB/s: copies between two device
+    /// buffers (each byte read once and written once), the best of a few rounds. A fraction of
+    /// a second; it competes with what else runs on the device, so it is for a moment nothing
+    /// else does (a server's start, in the background). None: the backend does not measure it,
+    /// or could not (no memory to spare for the buffers).
+    fn measure_bandwidth(&self) -> Option<f64> {
+        None
+    }
     /// Bytes of device memory this process has allocated through the backend (Metal's
     /// `currentAllocatedSize`), when it says: the server's status page.
     fn allocated_memory(&self) -> Option<u64> {

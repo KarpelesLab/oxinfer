@@ -283,9 +283,13 @@ pub(crate) struct Node {
     /// of that, what models used in the last [`Policy::recent_s`] took.
     pub vram_idle: u64,
     pub vram_recent: u64,
-    /// The GPU's memory bandwidth as the member says (`device.bandwidth_gbps`: measured there,
-    /// or its own table's figure for its device); None: [`advisor::GPU_BANDWIDTH`] by its name.
+    /// The GPU's memory bandwidth as the member's table has it (`device.bandwidth_gbps`); None:
+    /// [`advisor::GPU_BANDWIDTH`] by its name.
     pub gpu_gbps: Option<f64>,
+    /// The GPU's memory bandwidth as the member measured it (`device.measured_gbps`,
+    /// [`crate::gpu::Backend::measure_bandwidth`]): preferred to the table's. None: not
+    /// measured (yet), or an older member.
+    pub gpu_measured: Option<f64>,
     /// What loaded models may take, and what a load can take now.
     pub budget: Option<u64>,
     pub free: Option<u64>,
@@ -392,6 +396,10 @@ impl Node {
             vram_recent: models.iter().filter(|m| idle(m) && recent(m)).map(|m| bytes(m, "vram")).sum(),
             gpu_gbps: raw
                 .pointer("/device/bandwidth_gbps")
+                .and_then(Value::as_f64)
+                .filter(|g| g.is_finite() && *g > 0.0),
+            gpu_measured: raw
+                .pointer("/device/measured_gbps")
                 .and_then(Value::as_f64)
                 .filter(|g| g.is_finite() && *g > 0.0),
             budget: u("/memory/budget"),
@@ -508,7 +516,8 @@ pub(crate) fn arch_in(raw: &Value, id: &str, source: &str) -> Option<String> {
 pub(crate) enum Basis {
     /// Tokens per second this model reached on that member.
     Observed,
-    /// The member's own measurement of its CPU kernels.
+    /// The member's own measurement: of its CPU kernels, or of its GPU's memory bandwidth (the
+    /// reference device's rates scaled by it).
     Measured,
     /// The GPU backend's reference device ([`advisor::GPU_REFS`]), which is this very device.
     Reference,
@@ -619,11 +628,13 @@ fn speed_on(m: &Model, n: &Node, mem: u64, p: &Policy) -> (f64, &'static str, Ba
     };
     let cpu = advisor::cpu_tok_s(&m.decode, &rates);
     let on_gpu = gpu.and_then(|k| {
-        let dev = advisor::GpuDevice::new(k, &n.gpu_name, n.gpu_gbps, n.unified, gpu_mem_gb?);
+        let dev = advisor::GpuDevice::new(k, &n.gpu_name, n.gpu_measured.or(n.gpu_gbps), n.unified, gpu_mem_gb?)
+            .measured(n.gpu_measured.is_some());
         let (s, basis) = advisor::gpu_tok_s_on(&d, &m.source, m.arch.as_deref(), &dev)?;
         let basis = match basis {
             advisor::Basis::Reference => Basis::Reference,
             advisor::Basis::Bandwidth => Basis::Bandwidth,
+            advisor::Basis::Measured => Basis::Measured,
             _ => Basis::Estimated,
         };
         Some((s, k.as_str(), basis))
@@ -732,6 +743,15 @@ fn seen_text(compute: bool, speed: f64, basis: Basis, p: &Policy) -> String {
     match basis {
         Basis::Observed => format!("{} (seen there)", s.trim_start_matches("est. ")),
         _ => s,
+    }
+}
+
+/// For a speed on a GPU that rests on the bandwidth the member measured of it: ` (bandwidth
+/// measured there: N GB/s)`; else nothing.
+fn measured_text(n: &Node, device: &str, basis: Basis) -> String {
+    match (basis, n.gpu_measured) {
+        (Basis::Measured, Some(g)) if device != "cpu" => format!(" (bandwidth measured there: {g:.0} GB/s)"),
+        _ => String::new(),
     }
 }
 
@@ -873,7 +893,12 @@ fn single(m: &Model, nodes: &[Node], i: usize, horizon: f64, p: &Policy) -> Opt 
         f64::INFINITY
     };
     if feasible && how != How::Loaded {
-        why.push_str(&format!("; {} on {}", seen_text(m.compute, speed, basis, p), device_text(dev)));
+        why.push_str(&format!(
+            "; {} on {}{}",
+            seen_text(m.compute, speed, basis, p),
+            device_text(dev),
+            measured_text(n, dev, basis)
+        ));
         if how != How::Loading {
             why.push_str(&format!(", ready in {}", secs(ready_s)));
         }
@@ -1142,7 +1167,11 @@ pub(crate) fn line(m: &Model, opts: &[Opt], nodes: &[Node], p: &Policy) -> Strin
             (How::Loading, _) => format!("{}: being loaded", names(o, nodes)),
             (_, Some((_, l, _))) => format!("{}: {} over {}, {speed}", names(o, nodes), gb(m.need), link_text(&l)),
             _ => {
-                let mut s = format!("{} ({}): {speed}", names(o, nodes), o.device);
+                let measured = match (o.basis, nodes[o.at].gpu_measured) {
+                    (Basis::Measured, Some(g)) if o.device != "cpu" => format!(", measured {g:.0} GB/s"),
+                    _ => String::new(),
+                };
+                let mut s = format!("{} ({}{measured}): {speed}", names(o, nodes), o.device);
                 if o.fetch > 0 {
                     s.push_str(&format!(" after a {} download ({})", gb(o.fetch), secs(o.ready_s)));
                 } else if o.evict > 0 {
@@ -1212,6 +1241,8 @@ pub(crate) fn report(m: &Model, opts: &[Opt], nodes: &[Node], me: usize, p: &Pol
 /// This machine's CPU kernel rates (GB/s per [`advisor::Format::ALL`] entry), once measured or
 /// read from the state directory.
 static RATES: Mutex<Option<[f64; 7]>> = Mutex::new(None);
+/// Its GPU's memory bandwidth, GB/s, the same way ([`crate::gpu::Backend::measure_bandwidth`]).
+static GPU_GBPS: Mutex<Option<f64>> = Mutex::new(None);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// What tells one machine's figures from another's: the CPU, its cores and features, the
@@ -1227,43 +1258,84 @@ fn hardware_key() -> String {
     )
 }
 
+/// What `speed.json` holds of the GPU when its figure is for the device `key`.
+fn saved_gpu(v: &Value, key: &str) -> Option<f64> {
+    let g = v.get("gpu")?;
+    if g.get("device")?.as_str()? != key {
+        return None;
+    }
+    g.get("gbps")?.as_f64().filter(|x| x.is_finite() && *x > 0.0)
+}
+
 /// Has this machine's CPU rates measured once, off any request's path: read from `dir` when
 /// the hardware is the one they were measured on, else timed on a thread of its own a few
 /// seconds after the start ([`advisor::calibrate`]: 2 to 3 s, up to 0.9 GB) and written there.
-/// Not in the tests' fast mode: a test that wants figures sets them ([`set_rates`]).
-pub(crate) fn measure_in_background(dir: &std::path::Path, fast: bool) {
+/// The same for the memory bandwidth of the GPU models run on here (`gpu`: what tells that
+/// device from another, None: no GPU), timed on it in a fraction of a second. Not in the
+/// tests' fast mode: a test that wants figures sets them ([`set_rates`], [`set_gpu_gbps`]).
+pub(crate) fn measure_in_background(dir: &std::path::Path, fast: bool, gpu: Option<String>) {
     if fast || STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
     let file = dir.join("speed.json");
     let key = hardware_key();
-    let saved = std::fs::read(&file)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    let saved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let cpu = saved
+        .as_ref()
         .filter(|v| v.get("key").and_then(Value::as_str) == Some(key.as_str()))
         .and_then(|v| {
             let r: Vec<f64> = v.get("cpu_gbps")?.as_array()?.iter().filter_map(Value::as_f64).collect();
             <[f64; 7]>::try_from(r).ok()
         });
-    if let Some(r) = saved {
+    let gpu_saved = gpu.as_deref().and_then(|k| saved_gpu(saved.as_ref()?, k));
+    if let Some(r) = cpu {
         set_rates(Some(r));
+    }
+    if let Some(g) = gpu_saved {
+        set_gpu_gbps(Some(g));
+    }
+    if cpu.is_some() && (gpu.is_none() || gpu_saved.is_some()) {
         return;
     }
     let _ = std::thread::Builder::new().name("oxinfer-cluster-measure".into()).spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(5));
-        // (Not on a machine that has no memory to spare for it.)
-        if crate::platform::memory_headroom().is_some_and(|h| h < 2 << 30) {
-            return;
+        let cpu = cpu.or_else(|| {
+            // (Not on a machine that has no memory to spare for it.)
+            if crate::platform::memory_headroom().is_some_and(|h| h < 2 << 30) {
+                return None;
+            }
+            let r = advisor::calibrate();
+            set_rates(Some(r));
+            Some(r)
+        });
+        let measured = gpu_saved.or_else(|| {
+            gpu.as_ref()?;
+            let g = crate::gpu::active()?.measure_bandwidth()?;
+            set_gpu_gbps(Some(g));
+            Some(g)
+        });
+        let mut v = json!({"key": key, "cpu_gbps": cpu});
+        if let (Some(device), Some(g)) = (&gpu, measured) {
+            v["gpu"] = json!({"device": device, "gbps": g});
         }
-        let r = advisor::calibrate();
-        set_rates(Some(r));
-        let _ = std::fs::write(&file, json!({"key": key, "cpu_gbps": r}).to_string());
+        let _ = std::fs::write(&file, v.to_string());
     });
 }
 
 /// Sets this process's measured rates (a test's figures; None: not measured).
 pub(crate) fn set_rates(r: Option<[f64; 7]>) {
     *RATES.lock().unwrap_or_else(|e| e.into_inner()) = r;
+}
+
+/// Sets this process's measured GPU bandwidth (None: not measured).
+pub(crate) fn set_gpu_gbps(g: Option<f64>) {
+    *GPU_GBPS.lock().unwrap_or_else(|e| e.into_inner()) = g;
+}
+
+/// `device.measured_gbps` of a member's state: its GPU's memory bandwidth as it measured it,
+/// GB/s (None until it has, and where models run on the CPU).
+pub(crate) fn gpu_gbps() -> Option<f64> {
+    GPU_GBPS.lock().unwrap_or_else(|e| e.into_inner()).map(f64::round)
 }
 
 /// `speed` of a member's state: what it measured of itself (null until it has).

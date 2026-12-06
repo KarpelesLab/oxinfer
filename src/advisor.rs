@@ -1382,6 +1382,31 @@ pub fn gpu_basis(kind: GpuKind, name: &str, gbps: Option<f64>) -> (f64, Basis) {
     }
 }
 
+/// What [`crate::gpu::Backend::measure_bandwidth`] reaches of a device's published bandwidth
+/// ([`GPU_BANDWIDTH`]), by backend: a measured figure is divided by this before it is compared
+/// with the reference device's published one, so that a measured device and one known by its
+/// name alone are on one scale. CUDA: the RTX 5080 (the reference device) measured 818 GB/s of
+/// its 960 (an RTX PRO 6000: 1468 of 1792, 0.82). Metal: an M3 Ultra measured 795 of its 819;
+/// no M5 Max (the reference device) was measured.
+pub const GPU_MEASURED_SHARE: &[(GpuKind, f64)] = &[(GpuKind::Cuda, 0.852), (GpuKind::Metal, 0.970)];
+
+/// [`gpu_basis`] for a device as its member describes it: a bandwidth it measured
+/// ([`GpuDevice::measured`]) is brought to a published figure ([`GPU_MEASURED_SHARE`]) and the
+/// basis is [`Basis::Measured`]; the reference device itself stays [`Basis::Reference`].
+pub fn gpu_basis_on(g: &GpuDevice) -> (f64, Basis) {
+    let share = GPU_MEASURED_SHARE.iter().find(|(k, _)| *k == g.kind).map(|(_, x)| *x);
+    let is_ref = GPU_REFS.iter().any(|r| r.kind == g.kind && holds_words(g.name, r.device));
+    match (g.measured, g.gbps.filter(|x| x.is_finite() && *x > 0.0), share) {
+        (true, Some(m), Some(share)) if !is_ref => match gpu_scale(g.kind, "", Some(m / share)) {
+            Some(x) => (x, Basis::Measured),
+            None => gpu_basis(g.kind, g.name, None),
+        },
+        // (A measured figure the backend has no share for: the name's, as before.)
+        (true, ..) => gpu_basis(g.kind, g.name, None),
+        _ => gpu_basis(g.kind, g.name, g.gbps),
+    }
+}
+
 /// Weights over this fraction of the memory are streamed from storage (the engine's rule,
 /// [`crate::stream::DeviceMemory::too_big`]).
 const RAM_FRACTION: f64 = 0.6;
@@ -1611,6 +1636,9 @@ pub enum Basis {
     /// GPU rates measured on another device of the backend, scaled by the two devices' memory
     /// bandwidths ([`gpu_scale`]).
     Bandwidth,
+    /// The same, with this device's bandwidth as its machine measured it
+    /// ([`crate::gpu::Backend::measure_bandwidth`]) rather than as published.
+    Measured,
 }
 
 impl Basis {
@@ -1620,6 +1648,7 @@ impl Basis {
             Basis::Reference => "gpu-reference",
             Basis::OtherDevice => "gpu-reference-other-device",
             Basis::Bandwidth => "gpu-reference-scaled",
+            Basis::Measured => "gpu-reference-measured",
         }
     }
 }
@@ -1961,6 +1990,9 @@ pub struct GpuDevice<'a> {
     pub unified: bool,
     /// Its memory, GB.
     pub mem_gb: f64,
+    /// `gbps` is what its machine measured ([`crate::gpu::Backend::measure_bandwidth`]), not
+    /// a published figure.
+    pub measured: bool,
 }
 
 impl<'a> GpuDevice<'a> {
@@ -1971,7 +2003,14 @@ impl<'a> GpuDevice<'a> {
             gbps,
             unified,
             mem_gb,
+            measured: false,
         }
+    }
+
+    /// The same device, `gbps` being a figure its machine measured (true) or a published one.
+    pub fn measured(mut self, measured: bool) -> Self {
+        self.measured = measured;
+        self
     }
 }
 
@@ -1988,12 +2027,12 @@ pub fn gpu_tok_s(d: &Decode, source: &str, kind: GpuKind, name: &str, unified: b
 /// the GPU `g`, and what the figure rests on ([`gpu_basis`]). None when the backend does not
 /// decode that model on the device ([`gpu_decodes`]) or the weights do not fit it.
 pub fn gpu_tok_s_on(d: &Decode, source: &str, arch: Option<&str>, g: &GpuDevice) -> Option<(f64, Basis)> {
-    let (kind, name, gbps, unified, mem_gb) = (g.kind, g.name, g.gbps, g.unified, g.mem_gb);
+    let (kind, unified, mem_gb) = (g.kind, g.unified, g.mem_gb);
     let r = GPU_REFS.iter().find(|r| r.kind == kind)?;
     if !gpu_decodes(kind, d, source, arch) || !fits_device(kind, unified, mem_gb, d.memory_gb) {
         return None;
     }
-    let (scale, basis) = gpu_basis(kind, name, gbps);
+    let (scale, basis) = gpu_basis_on(g);
     let s = speed(d.token_gb, r.rate(d.format) * scale, d.layers, r.layer_ms)?;
     Some((s, basis))
 }
@@ -3170,5 +3209,35 @@ mod tests {
         let list = accelerators(&plat, DevicePref::Auto);
         assert!(list[1].status.ends_with("models run on the CPU"), "{}", list[1].status);
         assert_eq!(list[1].to_json()["available"], false);
+    }
+
+    /// A bandwidth a member measured is brought to the published scale before it scales the
+    /// reference's rates; the reference device keeps its own rates; a published figure is
+    /// taken as it is.
+    #[test]
+    fn a_measured_bandwidth() {
+        let dev = |name, gbps, measured| GpuDevice::new(GpuKind::Cuda, name, gbps, false, 96.0).measured(measured);
+        let pro = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition";
+        let (table, b) = gpu_basis_on(&dev(pro, None, false));
+        assert_eq!(b, Basis::Bandwidth);
+        assert!((table - 1792.0 / 960.0).abs() < 1e-9);
+        // (Its 1468 GB/s measured: within a few percent of what its published figure gives.)
+        let (x, b) = gpu_basis_on(&dev(pro, Some(1468.0), true));
+        assert_eq!(b, Basis::Measured);
+        assert!((x / table - 1.0).abs() < 0.05, "{x} {table}");
+        // A card that measures half that (another program's load, a slower memory clock).
+        let (half, _) = gpu_basis_on(&dev(pro, Some(734.0), true));
+        assert!((half / x - 0.5).abs() < 1e-9);
+        // The reference device: its rates as measured on it, whatever it measures.
+        assert_eq!(
+            gpu_basis_on(&dev("NVIDIA GeForce RTX 5080", Some(500.0), true)),
+            (1.0, Basis::Reference)
+        );
+        // A device nobody lists: the measured figure is all there is.
+        let (x, b) = gpu_basis_on(&dev("Some New Card", Some(818.0), true));
+        assert_eq!(b, Basis::Measured);
+        assert!((x - 1.0).abs() < 0.01, "{x}");
+        assert_eq!(gpu_basis_on(&dev("Some New Card", None, false)).1, Basis::OtherDevice);
+        assert_eq!(Basis::Measured.as_str(), "gpu-reference-measured");
     }
 }

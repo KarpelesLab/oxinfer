@@ -661,9 +661,29 @@ cost = seconds until it can answer + work / speed
   DGX Spark's GB10 273, M3 Ultra 819, M4 Max 546, and the other current NVIDIA and Apple
   devices; the M5 Pro and Max figures are the M5's doubled and quadrupled, not checked). The
   basis then says `bandwidth` (`reference` on the reference device itself); a device the
-  table does not name keeps the reference's rates (`estimated`), as before. A member of this
-  version publishes its table's figure for its own device; a figure measured on the device
-  would take its place there (not done). The GGUF rates of CUDA are from one measurement on an
+  table does not name keeps the reference's rates (`estimated`), as before.
+
+  **A bandwidth the member measured** comes first. Once, a few seconds after it takes part (in
+  the background, as its CPU rates), a member copies between two buffers of 256 MB on its GPU
+  (CUDA: `cuMemcpyDtoD`; Metal: blit passes timed on the GPU; Vulkan: not measured, it decodes
+  nothing), 16 copies a round, the best of three rounds after one to warm up, each byte read
+  and written once: a fraction of a second. It keeps the figure in `speed.json` of the state
+  directory, for that device (its backend, name and memory), and publishes it as
+  `device.measured_gbps` (an older member does not; `device.bandwidth_gbps` stays the table's
+  figure, which an older member reads as before). A copy reaches less than the published
+  figure, so a measured figure is brought to the published scale before it is compared with
+  the reference's: divided by what the reference measures of its own (CUDA: the RTX 5080
+  measured 818 GB/s of its 960, 0.852; Metal: 0.970, from an M3 Ultra, 795 GB/s of its 819,
+  as no M5 Max was measured: `advisor::GPU_MEASURED_SHARE`). The basis then says `measured`,
+  the option's `why` ends with `bandwidth measured there: N GB/s`, and the line names it
+  (`shiro (cuda, measured 1468 GB/s): est. …`); the reference device itself keeps its own
+  rates (`reference`). Measured with `membench gpu-bandwidth` (the same function, five times):
+  the RTX 5080 of mizuki 807 to 819 GB/s, shiro's RTX PRO 6000 1467 to 1470 GB/s (0.82 of its
+  1792, beside the live server that used 10% of it), the Mac Studio's M3 Ultra 793 to 795
+  GB/s; no Spark, no L40S. Checked by `a_measured_bandwidth` (advisor) and
+  `a_measured_gpu_bandwidth` (the real cluster's states with those figures: shiro's and the
+  Mac's estimates within 10% of their table's, a card measured far below its table estimated
+  below it, a member that says nothing keeps `bandwidth`). The GGUF rates of CUDA are from one measurement on an
   RTX PRO 6000 (Qwen3-8B `Q4_K_M` at 169 tokens/s), brought to the 5080 by the bandwidths;
   that estimate is checked by a test to be within a third of it (it gives about 150).
 
@@ -818,8 +838,8 @@ Everything here ran on one machine. On the real cluster, with `oxinfer cluster p
   `load.models.ID.peak_tokens_per_sec` once it ran there (the option then says `observed`).
   The fit behind it ([`oxinfer --models`](cli.md)) was made on one x86 machine; a machine
   with unified memory may be far from it.
-- The GPU estimates (basis `bandwidth`: the reference's rates scaled by the device's
-  bandwidth) against a run on each GPU: the RTX PRO 6000, the L40S, a DGX Spark, the M3
+- The GPU estimates (basis `measured` or `bandwidth`: the reference's rates scaled by the
+  device's bandwidth) against a run on each GPU: the RTX PRO 6000, the L40S, a DGX Spark, the M3
   Ultra. A 121 GB machine with a CUDA GPU in unified memory is taken to hold on its GPU only
   what fits twice in its memory, and to run at 273/960 of an RTX 5080 there.
 - A split's `tokens_per_sec` and `link.per_token_ms` for GLM-5.3-Flash `Q4_K` on the two

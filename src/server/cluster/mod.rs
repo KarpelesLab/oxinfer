@@ -1108,7 +1108,12 @@ impl Cluster {
             }
         }
         st.enabled = true;
-        place::measure_in_background(&self.dir, self.opts.fast);
+        // (The GPU models run on here, told from another by its backend, name and memory.)
+        let gpu = crate::gpu::active().map(|b| {
+            let name = self.backend().1.map(|g| g.name.clone()).unwrap_or_default();
+            format!("{}|{name}|{}", b.name(), b.device_memory().map_or(0, |m| m.1 >> 30))
+        });
+        place::measure_in_background(&self.dir, self.opts.fast, gpu);
         if st.listening.is_none() {
             let before = st.port;
             let (listener, explicit, taken) = self.bind(before)?;
@@ -2921,6 +2926,9 @@ impl Cluster {
             // For the placement: the GPU's memory bandwidth, GB/s (this member's table's figure
             // for its device: [`crate::advisor::GPU_BANDWIDTH`]).
             "bandwidth_gbps": gpu.and_then(|g| crate::advisor::gpu_bandwidth(&g.name)),
+            // And as this member measured it, once (null until then; an older member does not
+            // say): the placement takes it before the table's.
+            "measured_gbps": gpu.and(place::gpu_gbps()),
         });
         if let Some(m) = node.get_mut("memory").and_then(Value::as_object_mut) {
             m.insert("total".into(), json!(total));

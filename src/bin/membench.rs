@@ -252,6 +252,28 @@ fn main() {
         bench_gguf(arg(2, 17408), arg(3, 5120), arg(4, 12));
         return;
     }
+    // `membench gpu-bandwidth`: what a cluster member measures of its GPU at its start
+    // (`Backend::measure_bandwidth`), five times.
+    if std::env::args().nth(1).as_deref() == Some("gpu-bandwidth") {
+        #[cfg(feature = "gpu")]
+        {
+            let plat = oxinfer::platform::detect();
+            println!("{}", plat.summary());
+            match oxinfer::gpu::init(&plat, oxinfer::platform::DevicePref::Auto) {
+                Ok(Some(be)) => {
+                    for _ in 0..5 {
+                        let t = Instant::now();
+                        let gbps = be.measure_bandwidth();
+                        println!("{}: {gbps:?} GB/s in {:.2} s", be.name(), t.elapsed().as_secs_f64());
+                    }
+                }
+                _ => println!("no accelerator backend"),
+            }
+        }
+        #[cfg(not(feature = "gpu"))]
+        println!("built without the gpu feature");
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("gpu") {
         #[cfg(feature = "gpu")]
         {
