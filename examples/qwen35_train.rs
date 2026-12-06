@@ -1,0 +1,286 @@
+//! Checks of Qwen3.5 LoRA training (`oxinfer::lora_train::qwen35`, the Qwen3.5 side of
+//! `oxinfer lora-train`) on a real checkpoint, on the CPU:
+//!
+//! ```text
+//! qwen35_train episodes MODEL PROFILE_DIR DATA.jsonl
+//! qwen35_train agree MODEL ADAPTER_DIR [--len N]
+//! qwen35_train fd MODEL [--layers A-B] [--targets LIST] [--len N] [--rel F]
+//! qwen35_train bench MODEL [--len N] [--targets LIST] [--reps N]
+//! qwen35_train generate MODEL DATA.jsonl [--lora DIR] [--max N] [--only-holdout]
+//! ```
+//!
+//! `episodes` writes `episodes.jsonl` and `outcomes.jsonl` for `oxinfer lora-train --profile
+//! PROFILE_DIR` from lines `{"id", "prompt", "completion", "reward"}` (reward 1 when absent), the
+//! prompt and the completion tokenized apart, as plain text (no chat template).
+//! `agree` runs the training forward with a saved adapter and the inference forward with the
+//! same adapter attached as `--lora` attaches it, and prints the largest logit difference.
+//! `fd` compares the gradient of one episode's loss along each adapted matrix's gradient
+//! (a random adapter with `B` nonzero) with a central difference of the loss (`--rel F`: a step
+//! moving the loss by about F of itself, default 1e-3).
+//! `bench` times the forward and backward of one episode of N tokens (half prompt, half
+//! completion) and prints tokens per second.
+//! `generate` decodes each line's prompt greedily (up to `--max` tokens, stopping at a newline
+//! or the end of text) and counts the replies equal to the line's completion; `--only-holdout`
+//! keeps the lines `lora-train` holds out (`oxinfer::lora_train::split` at 0.2).
+
+use anyhow::{Context, Result, bail};
+use oxinfer::config::QwenConfig;
+use oxinfer::lora_train::qwen35::Hybrid;
+use oxinfer::lora_train::{Adapter, Episode, Objective};
+use oxinfer::qwen::QwenModel;
+use oxinfer::safetensors::ModelFiles;
+
+struct Line {
+    id: String,
+    prompt: String,
+    completion: String,
+    reward: f32,
+}
+
+fn read_lines(path: &str) -> Result<Vec<Line>> {
+    let text = std::fs::read_to_string(path).with_context(|| path.to_string())?;
+    let mut out = Vec::new();
+    for (i, l) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(l).with_context(|| format!("{path}:{}", i + 1))?;
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+        out.push(Line {
+            id: s("id").unwrap_or_else(|| format!("l{i}")),
+            prompt: s("prompt").context("prompt")?,
+            completion: s("completion").context("completion")?,
+            reward: v.get("reward").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+        });
+    }
+    Ok(out)
+}
+
+/// A deterministic pseudo-random generator (xorshift64).
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+fn parse_layers(s: &str) -> Result<Vec<usize>> {
+    if let Some((a, b)) = s.split_once('-') {
+        return Ok((a.parse()?..=b.parse()?).collect());
+    }
+    s.split(',').map(|p| Ok(p.parse()?)).collect()
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let mode = args
+        .next()
+        .context("usage: qwen35_train episodes|agree|fd|bench|generate MODEL ...")?;
+    let model = args.next().context("MODEL")?;
+    let rest: Vec<String> = args.collect();
+    let opt = |name: &str| rest.iter().position(|a| a == name).and_then(|i| rest.get(i + 1)).cloned();
+    let flag = |name: &str| rest.iter().any(|a| a == name);
+    let dir = oxinfer::engine::resolve_model(&model, None)?;
+    let tok = oxinfer::engine::load_tokenizer(&dir)?;
+    let enc = |s: &str| -> Result<Vec<u32>> { Ok(tok.encode(s, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?.get_ids().to_vec()) };
+    if mode == "episodes" {
+        let out = std::path::PathBuf::from(rest.first().context("PROFILE_DIR")?);
+        let lines = read_lines(rest.get(1).context("DATA.jsonl")?)?;
+        std::fs::create_dir_all(&out)?;
+        let (mut eps, mut outs) = (String::new(), String::new());
+        let mut tokens = 0;
+        for l in &lines {
+            let (p, c) = (enc(&l.prompt)?, enc(&l.completion)?);
+            tokens += p.len() + c.len();
+            eps += &format!("{}\n", serde_json::json!({"id": l.id, "prompt_tokens": p, "completion_tokens": c}));
+            outs += &format!("{}\n", serde_json::json!({"id": l.id, "reward": l.reward, "kind": "dataset"}));
+        }
+        std::fs::write(out.join("episodes.jsonl"), &eps)?;
+        std::fs::write(out.join("outcomes.jsonl"), &outs)?;
+        println!("{} episodes ({tokens} tokens) written to {}", lines.len(), out.display());
+        return Ok(());
+    }
+    oxinfer::pool::init(oxinfer::pool::default_threads());
+    let t0 = std::time::Instant::now();
+    let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true)?));
+    let load = || QwenModel::load(QwenConfig::load(&dir)?, files, oxinfer::model::Quant::Bf16);
+    let m = load()?;
+    eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
+    let len: usize = opt("--len").map(|v| v.parse()).transpose()?.unwrap_or(64);
+    let text_tokens = |n: usize| -> Result<Vec<u32>> {
+        let text = "The quick brown fox jumps over the lazy dog. Gated DeltaNet layers keep a recurrent state \
+                    per head, updated by the delta rule, while every fourth layer attends to all tokens. ";
+        let mut t = Vec::new();
+        while t.len() < n {
+            t.extend(enc(text)?);
+        }
+        t.truncate(n);
+        Ok(t)
+    };
+    let targets: Vec<String> = opt("--targets")
+        .unwrap_or_else(|| "q_proj,v_proj,in_proj_qkv,out_proj".into())
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    match mode.as_str() {
+        "agree" => {
+            let ad_dir = std::path::PathBuf::from(rest.first().context("ADAPTER_DIR")?);
+            let ad = Adapter::load(&m, &ad_dir)?;
+            let tr = Hybrid::new(&m, 0)?;
+            let t = text_tokens(len)?;
+            let ours = tr.logits(Some(&ad), &t);
+            let base = tr.logits(None, &t);
+            let mut with = load()?;
+            let spec = oxinfer::lora::LoraSpec::parse(ad_dir.to_str().context("path")?)?;
+            oxinfer::lora::attach_specs(&mut with, &[spec], &dir, false)?;
+            let mut s = with.new_session();
+            let hs = with.forward_hidden_mm(&mut s, &t, &[]);
+            let theirs = with.logits(&hs, t.len());
+            let md = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            let scale = theirs.iter().fold(0f32, |a, v| a.max(v.abs()));
+            println!(
+                "{} tokens: trainer against the model with the adapter attached: max |diff| {:.3e}; the adapter moves the logits by up to {:.3}; logits up to {scale:.2}",
+                t.len(),
+                md(&ours, &theirs),
+                md(&base, &theirs)
+            );
+        }
+        "fd" => {
+            let layers = opt("--layers").map(|s| parse_layers(&s)).transpose()?;
+            let mut ad = Adapter::new(&m, 4, 8.0, &targets, layers.as_deref(), 3)?;
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+            let mods: Vec<(usize, String, Vec<f32>, Vec<f32>)> = ad
+                .modules()
+                .map(|(l, n, a, b)| (l, n.to_string(), a.to_vec(), b.to_vec()))
+                .collect();
+            for (l, n, a, b) in &mods {
+                let b: Vec<f32> = b.iter().map(|_| (rng.unit() - 0.5) * 0.02).collect();
+                ad.set_module(*l, n, a, &b)?;
+            }
+            let mods: Vec<(usize, String, Vec<f32>, Vec<f32>)> = ad
+                .modules()
+                .map(|(l, n, a, b)| (l, n.to_string(), a.to_vec(), b.to_vec()))
+                .collect();
+            let tr = Hybrid::new(&m, ad.first_layer())?;
+            let t = text_tokens(len)?;
+            let ep = Episode::new("fd", t[..len / 2].to_vec(), t[len / 2..].to_vec(), 1.0);
+            let obj = Objective::new(4.0);
+            let mut g = ad.zero_grads();
+            let t1 = std::time::Instant::now();
+            let loss = tr.episode(Some(&ad), &ep, obj, Some((&mut g, 1.0)))?;
+            eprintln!("loss {loss:.6}, forward and backward {:.2} s", t1.elapsed().as_secs_f64());
+            let (mut worst, mut sum, mut n) = (0f64, 0f64, 0);
+            let rel: f64 = opt("--rel").map(|v| v.parse()).transpose()?.unwrap_or(1e-3);
+            for (i, (l, name, a, b)) in mods.iter().enumerate() {
+                for part in 0..2 {
+                    let base = if part == 0 { a } else { b };
+                    let gi = if part == 0 { &g[i].0 } else { &g[i].1 };
+                    // Along the matrix's gradient (the largest signal: random directions give
+                    // derivatives the f32 loss cannot resolve), a step that moves the loss by
+                    // about `--rel` of itself (default 1e-3).
+                    let norm = gi.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt();
+                    if norm == 0.0 {
+                        continue;
+                    }
+                    let d: Vec<f32> = gi.iter().map(|x| (*x as f64 / norm) as f32).collect();
+                    let analytic = norm;
+                    let h = (rel * loss.max(1e-3) / norm) as f32;
+                    let shifted = |k: f32| -> Result<f64> {
+                        let p: Vec<f32> = base.iter().zip(&d).map(|(v, dv)| v + k * h * dv).collect();
+                        let mut a2 = ad.clone();
+                        if part == 0 {
+                            a2.set_module(*l, name, &p, b)?;
+                        } else {
+                            a2.set_module(*l, name, a, &p)?;
+                        }
+                        tr.episode(Some(&a2), &ep, obj, None)
+                    };
+                    let fd = (shifted(1.0)? - shifted(-1.0)?) / (2.0 * h as f64);
+                    let err = (fd - analytic).abs() / fd.abs().max(analytic.abs()).max(1e-12);
+                    worst = worst.max(err);
+                    sum += err;
+                    n += 1;
+                    println!(
+                        "layer {l} {name} {}: analytic {analytic:+.6e} finite difference {fd:+.6e} relative error {err:.2e}",
+                        if part == 0 { "A" } else { "B" }
+                    );
+                }
+            }
+            println!(
+                "{n} directional derivatives: relative error mean {:.2e}, worst {worst:.2e}",
+                sum / n as f64
+            );
+        }
+        "bench" => {
+            let reps: usize = opt("--reps").map(|v| v.parse()).transpose()?.unwrap_or(3);
+            let ad = Adapter::new(&m, 8, 16.0, &targets, None, 3)?;
+            let t1 = std::time::Instant::now();
+            let tr = Hybrid::new(&m, ad.first_layer())?;
+            eprintln!(
+                "transposes {:.2} GB in {:.1} s",
+                tr.transposed_bytes as f64 / 1e9,
+                t1.elapsed().as_secs_f64()
+            );
+            let t = text_tokens(len + 1)?;
+            let ep = Episode::new("b", t[..len / 2].to_vec(), t[len / 2..].to_vec(), 1.0);
+            let obj = Objective::new(4.0);
+            for r in 0..reps {
+                let t1 = std::time::Instant::now();
+                let _ = tr.episode(Some(&ad), &ep, obj, None)?;
+                let fwd = t1.elapsed().as_secs_f64();
+                let mut g = ad.zero_grads();
+                let t1 = std::time::Instant::now();
+                let _ = tr.episode(Some(&ad), &ep, obj, Some((&mut g, 1.0)))?;
+                let both = t1.elapsed().as_secs_f64();
+                println!(
+                    "rep {r}: {len} tokens, loss only {fwd:.2} s ({:.0} tok/s), with the backward {both:.2} s ({:.0} tok/s)",
+                    len as f64 / fwd,
+                    len as f64 / both
+                );
+            }
+        }
+        "generate" => {
+            let mut lines = read_lines(rest.first().context("DATA.jsonl")?)?;
+            if flag("--only-holdout") {
+                let eps: Vec<Episode> = lines.iter().map(|l| Episode::new(l.id.clone(), vec![0], vec![0], 1.0)).collect();
+                let (_, hold) = oxinfer::lora_train::split(eps, 0.2);
+                lines.retain(|l| hold.iter().any(|e| e.id == l.id));
+            }
+            let mut m = m;
+            if let Some(ad) = opt("--lora") {
+                let spec = oxinfer::lora::LoraSpec::parse(&ad)?;
+                oxinfer::lora::attach_specs(&mut m, &[spec], &dir, false)?;
+            }
+            let max: usize = opt("--max").map(|v| v.parse()).transpose()?.unwrap_or(48);
+            let stop = |s: &str| s.contains('\n') || s.contains("<|endoftext|>");
+            let mut exact = 0;
+            for l in &lines {
+                let mut s = m.new_session();
+                let p = enc(&l.prompt)?;
+                let mut logits = m.forward(&mut s, &p);
+                let mut out = Vec::new();
+                let mut text = String::new();
+                while out.len() < max {
+                    let next = oxinfer::sampler::argmax(&logits);
+                    out.push(next);
+                    text = tok.decode(&out, false).map_err(|e| anyhow::anyhow!("decode: {e}"))?;
+                    if stop(&text) {
+                        break;
+                    }
+                    logits = m.forward(&mut s, &[next]);
+                }
+                let reply = text.split(['\n']).next().unwrap_or("").replace("<|endoftext|>", "");
+                let want = l.completion.split('\n').next().unwrap_or("").replace("<|endoftext|>", "");
+                let ok = reply.trim() == want.trim();
+                exact += ok as usize;
+                println!("{} [{}] {:?} -> {:?}", l.id, if ok { "=" } else { " " }, l.prompt, reply);
+            }
+            println!("{exact} of {} replies equal to the expected completion", lines.len());
+        }
+        _ => bail!("unknown mode {mode}"),
+    }
+    Ok(())
+}

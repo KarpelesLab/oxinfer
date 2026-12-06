@@ -10,8 +10,8 @@ use std::path::PathBuf;
 pub const USAGE: &str = "usage: oxinfer lora-train --model DIR|org/name --profile DIR [options]\n\
 \n\
 Trains a LoRA adapter on the episodes of a learning profile and keeps it when it lowers the loss\n\
-of held-out episodes (see docs/learning.md). Dense Qwen3 and Llama 3 checkpoints, and Inkling-2\n\
-(inkling2, inkling2_loop), on the CPU.\n\
+of held-out episodes (see docs/learning.md). Dense Qwen3, Llama 3 and Qwen3.5 / 3.6 / 3.8\n\
+checkpoints, and Inkling-2 (inkling2, inkling2_loop), on the CPU.\n\
 \n\
   --model M             the base model the episodes were logged with (as for oxinfer --model)\n\
   --profile DIR         a profile directory: reads DIR/episodes.jsonl and DIR/outcomes.jsonl, creates\n\
@@ -21,7 +21,10 @@ of held-out episodes (see docs/learning.md). Dense Qwen3 and Llama 3 checkpoints
   --rank N              LoRA rank (default 8)\n\
   --alpha F             LoRA alpha (default 2 x rank)\n\
   --targets LIST        adapted projections, of q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj\n\
-                        (default q_proj,v_proj); Inkling-2: of wq_du,wk_dv,wv_dv,wr_du,gate_attn,\n\
+                        (default q_proj,v_proj); Qwen3.5: also in_proj_qkv,in_proj_z,in_proj_b,\n\
+                        in_proj_a,out_proj of the Gated DeltaNet layers, the first four only in the\n\
+                        full-attention layers (default q_proj,v_proj,in_proj_qkv,out_proj);\n\
+                        Inkling-2: of wq_du,wk_dv,wv_dv,wr_du,gate_attn,\n\
                         attn_sink_proj,wo_ud (default wo_ud)\n\
   --grad-window N       Inkling-2: backpropagate through the completion and the N positions before\n\
                         it only (default: the whole sequence)\n\
@@ -142,10 +145,14 @@ pub fn run(args: &[String]) -> Result<()> {
         bail!("--grad-window is for Inkling-2 models");
     }
     let cfg = config::QwenConfig::load(&path)
-        .with_context(|| format!("{spec} ({model_type}): lora-train covers dense Qwen3 and Llama 3 checkpoints"))?;
+        .with_context(|| format!("{spec} ({model_type}): lora-train covers dense Qwen3, Llama 3 and Qwen3.5 checkpoints"))?;
     let t0 = std::time::Instant::now();
     let files = safetensors::ModelFiles::open(&path, !mmap)?;
     let model = qwen::QwenModel::load(cfg, &files, quant)?;
+    // Qwen3.5: the default adapts every layer (the attention targets are in a quarter of them).
+    if !targets_given && oxinfer::lora_train::Family::target_names(&model).len() > oxinfer::lora_train::TARGETS.len() {
+        o.targets = ["q_proj", "v_proj", "in_proj_qkv", "out_proj"].map(String::from).to_vec();
+    }
     eprintln!(
         "[lora-train] {spec}: {} layers of {}, {} weights, loaded in {:.1}s",
         model.cfg.num_hidden_layers,
