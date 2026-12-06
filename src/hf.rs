@@ -262,7 +262,7 @@ pub fn resolve_gguf_with(repo: &str, quant: &str, cache_dir: Option<&Path>, mmpr
 /// projector is an extra, and a failure to fetch it is a note, not an error (the model then loads
 /// without image input, and a later load tries again).
 fn fetch_gguf(repo: &str, quant: &str, dir: &Path, list: &Listing, mmproj: &crate::pixtral::Mmproj) -> Result<PathBuf> {
-    let (name, parts) = gguf_parts(repo, quant, list)?;
+    let (name, parts) = gguf_parts(repo, quant, list, Some(dir))?;
     let proj = gguf_mmproj(list, &name, &mmprojs_present(dir, &name), mmproj);
     let count = parts.len() + usize::from(proj.is_some());
     for (i, p) in parts.iter().enumerate() {
@@ -374,6 +374,8 @@ fn shared_part_links(name: &str, parts: &[String]) -> Vec<(String, String)> {
                 base.to_string()
             } else if !at.is_empty() && folder_of(at) == of {
                 format!("../{base}")
+            } else if !of.is_empty() && folder_of(of) == at {
+                p[if at.is_empty() { 0 } else { at.len() + 1 }..].to_string()
             } else {
                 return None;
             };
@@ -383,7 +385,7 @@ fn shared_part_links(name: &str, parts: &[String]) -> Vec<(String, String)> {
 }
 
 /// The GGUF file of `repo` for `quant` and its parts (itself alone unless it is split).
-fn gguf_parts(repo: &str, quant: &str, list: &Listing) -> Result<(String, Vec<String>)> {
+fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Result<(String, Vec<String>)> {
     let ggufs = gguf_models(list);
     let want = format!("{}.gguf", quant.to_ascii_lowercase());
     // A split model is matched by its first part's name without `-00001-of-0000N`; the later
@@ -440,17 +442,30 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing) -> Result<(String, Vec<St
     // their last part. One unsplit GGUF whose name says "engram", in the folder of the parts or
     // in the one above (the Coder builds keep their parts in `IQ2_XXS/` and the tables at the
     // root; the loader looks in both), stands for one missing part.
+    //
+    // ISTA-DASLab's Qwen4-35B-A3B builds do the same with the n-gram table, in a folder below the
+    // parts and at two precisions (`ngram/Qwen4-35B-A3B-ngram-BF16.gguf`, `-Q8_0.gguf`): a name
+    // that says "ngram" (as "engram" does) one folder down counts too. Of several, the one
+    // already in the cache (`dir`), else the smallest download: the table is read a few rows per
+    // token, so its precision costs neither memory nor speed.
     let at = folder_of(&name);
     let missing: Vec<usize> = (0..parts.len()).filter(|&i| !list.contains_key(&parts[i])).collect();
-    let shared: Vec<&&String> = ggufs
+    let mut shared: Vec<&&String> = ggufs
         .iter()
         .filter(|f| {
             let base = f.rsplit('/').next().unwrap_or(f);
-            let near = folder_of(f) == at || (!at.is_empty() && folder_of(f) == folder_of(at));
-            crate::gguf::split_name(base).is_none() && base.to_ascii_lowercase().contains("engram") && near
+            let of = folder_of(f);
+            let near = of == at || (!at.is_empty() && of == folder_of(at)) || (!of.is_empty() && folder_of(of) == at);
+            crate::gguf::split_name(base).is_none() && base.to_ascii_lowercase().contains("ngram") && near
         })
         .collect();
-    if let ([i], [f]) = (missing.as_slice(), shared.as_slice()) {
+    let complete = |f: &str| {
+        let size = list.get(f).and_then(|(s, _)| *s);
+        dir.and_then(|d| std::fs::metadata(d.join(f)).ok())
+            .is_some_and(|m| m.len() > 0 && size.is_none_or(|s| s == m.len()))
+    };
+    shared.sort_by_key(|f| (!complete(f), list.get(f.as_str()).and_then(|(s, _)| *s).unwrap_or(u64::MAX)));
+    if let ([i], Some(f)) = (missing.as_slice(), shared.first()) {
         parts[*i] = f.to_string();
     }
     Ok((name, parts))
@@ -553,7 +568,7 @@ pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
 fn spec_files(repo: &str, quant: Option<&str>, dir: &Path, list: &Listing, meta: &mut Meta) -> Result<Vec<String>> {
     match quant {
         Some(q) => {
-            let (name, mut parts) = gguf_parts(repo, q, list)?;
+            let (name, mut parts) = gguf_parts(repo, q, list, Some(dir))?;
             parts.extend(gguf_mmproj(
                 list,
                 &name,
@@ -1834,17 +1849,17 @@ mod tests {
             "experimental/2026-11-26/Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf",
             "research/2026-11-26/Inkling-2-Mini-Uncensored-AD-Q4_K.gguf",
         ]);
-        let (name, parts) = gguf_parts("r/x", "AD-Q4_K", &list).unwrap();
+        let (name, parts) = gguf_parts("r/x", "AD-Q4_K", &list, None).unwrap();
         assert_eq!(name, "Inkling-2-Mini-Uncensored-AD-Q4_K.gguf");
         assert_eq!(parts, [name]);
         // Only in a folder: still found.
         assert_eq!(
-            gguf_parts("r/x", "AD-IQ1_M", &list).unwrap().0,
+            gguf_parts("r/x", "AD-IQ1_M", &list, None).unwrap().0,
             "experimental/2026-11-26/Inkling-2-Mini-Uncensored-AD-IQ1_M.gguf"
         );
         // Two at the same depth stay ambiguous.
         let list = listing_of(&["a/m-Q4_0.gguf", "b/m-Q4_0.gguf"]);
-        assert!(format!("{:#}", gguf_parts("r/x", "Q4_0", &list).unwrap_err()).contains("several GGUF files match"));
+        assert!(format!("{:#}", gguf_parts("r/x", "Q4_0", &list, None).unwrap_err()).contains("several GGUF files match"));
     }
 
     #[test]
@@ -1912,7 +1927,7 @@ mod tests {
         let m = "Inkling-2-Mini-IQ3_XXS.gguf";
         assert_eq!(gguf_mmproj(&list, m, &[], &auto).as_deref(), Some("mmproj-BF16.gguf"));
         // The model choice is unchanged by the projectors.
-        assert_eq!(gguf_parts("r/x", "IQ3_XXS", &list).unwrap().1, [m]);
+        assert_eq!(gguf_parts("r/x", "IQ3_XXS", &list, None).unwrap().1, [m]);
         // BF16, then F16, then F32, then any other.
         names.retain(|n| *n != "mmproj-BF16.gguf");
         assert_eq!(gguf_mmproj(&listing_of(&names), m, &[], &auto).as_deref(), Some("mmproj-F16.gguf"));
@@ -1993,7 +2008,7 @@ mod tests {
         names.push("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf".into());
         names.push("mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf".into());
         let list = listing_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
-        let (name, parts) = gguf_parts("r/x", "IQ1_M", &list).unwrap();
+        let (name, parts) = gguf_parts("r/x", "IQ1_M", &list, None).unwrap();
         assert_eq!(name, format!("{pre}-00001-of-00006.gguf"));
         assert_eq!(parts.len(), 6);
         assert_eq!(parts[5], "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf");
@@ -2009,7 +2024,7 @@ mod tests {
         let mut names: Vec<String> = (1..=5).map(|i| format!("{pre}-0000{i}-of-00006.gguf")).collect();
         names.push("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf".into());
         let list = listing_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
-        let (name, parts) = gguf_parts("r/x", "IQ2_XXS", &list).unwrap();
+        let (name, parts) = gguf_parts("r/x", "IQ2_XXS", &list, None).unwrap();
         assert_eq!(parts[5], "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf");
         assert!(parts.iter().all(|p| list.contains_key(p)));
         assert_eq!(
@@ -2021,8 +2036,48 @@ mod tests {
         );
         // Every part listed: nothing replaced, nothing linked.
         let list = listing_of(&["x-Q4-00001-of-00002.gguf", "x-Q4-00002-of-00002.gguf", "Engram.gguf"]);
-        let (name, parts) = gguf_parts("r/x", "Q4", &list).unwrap();
+        let (name, parts) = gguf_parts("r/x", "Q4", &list, None).unwrap();
         assert_eq!(parts, ["x-Q4-00001-of-00002.gguf", "x-Q4-00002-of-00002.gguf"]);
         assert!(shared_part_links(&name, &parts).is_empty());
+    }
+
+    #[test]
+    fn shared_ngram_part() {
+        // ISTA-DASLab's Qwen4-35B-A3B builds: the n-gram table, part 2 of every build, in
+        // `ngram/` at two precisions.
+        let pre = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S";
+        let mut list = listing_of(&[
+            "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+            "mmproj-Qwen4-35B-A3B-BF16.gguf",
+            "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+            "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+        ]);
+        list.get_mut("ngram/Qwen4-35B-A3B-ngram-BF16.gguf").unwrap().0 = Some(40_960_000_000);
+        list.get_mut("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf").unwrap().0 = Some(21_760_000_000);
+        let (name, parts) = gguf_parts("r/x", "IQ2_S", &list, None).unwrap();
+        // The smaller table unless the other is in the cache already.
+        assert_eq!(parts, [name.clone(), "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf".to_string()]);
+        assert_eq!(
+            shared_part_links(&name, &parts),
+            vec![(
+                format!("{pre}-00002-of-00002.gguf"),
+                "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf".to_string()
+            )]
+        );
+        let dir = std::env::temp_dir().join(format!("oxinfer-ngram-part-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ngram")).unwrap();
+        list.get_mut("ngram/Qwen4-35B-A3B-ngram-BF16.gguf").unwrap().0 = Some(3);
+        std::fs::write(dir.join("ngram/Qwen4-35B-A3B-ngram-BF16.gguf"), b"abc").unwrap();
+        let (_, parts) = gguf_parts("r/x", "IQ2_S", &list, Some(&dir)).unwrap();
+        assert_eq!(parts[1], "ngram/Qwen4-35B-A3B-ngram-BF16.gguf");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A model in a subfolder links to its table by the path from there.
+        let list = listing_of(&["Q2/m-Q2-00001-of-00002.gguf", "Q2/ngram/t-ngram.gguf"]);
+        let (name, parts) = gguf_parts("r/x", "Q2", &list, None).unwrap();
+        assert_eq!(
+            shared_part_links(&name, &parts),
+            vec![("Q2/m-Q2-00002-of-00002.gguf".to_string(), "ngram/t-ngram.gguf".to_string())]
+        );
     }
 }
