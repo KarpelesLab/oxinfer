@@ -190,7 +190,8 @@ tower, merger), then the first token (that plus the prompt's prefill):
 The greedy replies (64 tokens) are the same in every case, and the image features within
 1.1e-4 / 2.7e-4 (0.8B) and 5.3e-5 / 1.2e-3 (4B) of the previous build's at 512 / 1024 pixels,
 for features of magnitude 4 to 9. At 4000x3000 the attention over 47000 patches is still most of
-the time (28 s of the 0.8B tower's 38 s in a quieter run); on the GPU it would need an attention
+the time (28 s of the 0.8B tower's 38 s in a quieter run; since the AVX-512 softmax, about 16 s of
+25 s on a synthetic 4000x3000 image, in [Performance](performance.md)); on the GPU it would need an attention
 that streams the keys, which this path does not have. More in
 [Performance](performance.md#vision-encoders-on-an-x86-64-cpu).
 
