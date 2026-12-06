@@ -6904,6 +6904,36 @@ on the GPU the same layers are no faster, the 200 MB outputs' copies back cost w
 saves). Shared kernels touched: none changed (`sd::ops`, the GEMM and `cuda.rs` are as they
 were); `vision_attn` is new and used by `unlimited_ocr` and `qwen_vision` only.
 
+### The towers' attention kernel, round 2 (December 2026)
+
+Timed stage by stage on one core (a copy of the kernel's loop, 128 queries against 32768 keys of
+64 channels), the online softmax took 1.1 to 1.6 ns a query-key pair, more than the two
+products together (0.61 + 0.72): the compiler had left its loops over `[f32; 32]` arrays at about
+8 cycles a pair. It is now written with AVX-512 intrinsics (`vision_attn::x86::softmax_block`,
+`exp16`: `fast_exp`'s operations in the same order, so the same bits; 0.21 ns a pair). With the
+softmax out of the way, register tiles of 64 queries x 4 keys (or channels) beat the 32 x 8 ones:
+0.43 + 0.47 against 0.51 + 0.54 ns for the two products on one core; a task now takes two blocks
+of 64 queries (the 47000-token case had shown no difference between 2, 4 and 8 blocks of 32
+queries a task: the kernel was bound by its arithmetic, not by memory). Each query's
+arithmetic is unchanged, so the outputs are bit-identical to before (the bench's checksums,
+and the tower's features below, compare equal; `vision_attn::tests::softmax_block_matches_portable_bitwise`
+holds the softmax step and the exponential to the portable loop and `fast_exp` bit for bit).
+
+Threadripper 9970X, before (`6e0844c`) and after alternated under the lock, load average 27 to 45:
+
+| | before | after |
+|---|---|---|
+| kernel, one core, 3000 tokens x 12 heads (ns a query-key pair) | 1.96 / 1.97 | 1.19 / 1.20 |
+| kernel, 32 threads, 12000 tokens x 12 heads (s) | 0.158 to 0.167 | 0.086 to 0.100 |
+| kernel, 32 threads, 47000 tokens x 12 heads (s, one tower layer) | 2.40 | 1.31 |
+| Qwen3.5-0.8B tower, 4000x3000 JPEG (11750 tokens), `qwen_tower_dump --cpu` (s) | 36.6 / 35.6 | 25.5 / 25.1 |
+
+The image (a synthetic 4000x3000 JPEG, not the photo of the table above) gives byte-identical
+features in both builds. By the kernel's time per layer above, about 16 s of the 25 is still
+attention (12 layers); on one core the two products take about 2.2 and 2.5 cycles a pair (at
+the 5.2 GHz `/proc/cpuinfo` showed) against the 2 that two 512-bit FMA pipes allow, so what is
+left there is mostly the arithmetic itself.
+
 ## Quantization quality
 
 Q8 and Q4 are both measured against the bf16 output distribution (itself within 1e-4 of the
