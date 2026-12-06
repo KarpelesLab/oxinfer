@@ -857,8 +857,8 @@ pub struct DraftCosts {
     pub prior: crate::spec_cost::CostPrior,
     /// Plain rounds (no draft) in a row.
     pub plain_run: usize,
-    /// `round_secs[k]`: moving average of a round's wall time (drafting + verification) with `k`
-    /// drafts, and how many rounds it saw.
+    /// `round_secs[k]`: moving average of a round's wall time (drafting, verification, rewind)
+    /// with `k` drafts, and how many rounds it saw.
     pub round_secs: Vec<(f64, usize)>,
     /// Moving average of one recursive draft step (MTP layer + head over one row).
     pub step_secs: f64,
@@ -869,7 +869,10 @@ pub struct DraftCosts {
 
 impl DraftCosts {
     pub(crate) fn record(&mut self, k: usize, secs: f64, accepted: usize, step_secs: Option<f64>) {
-        let ema = |old: f64, n: usize, v: f64| if n == 0 { v } else { 0.7 * old + 0.3 * v };
+        // The second sample replaces the first, which may include building a GPU plan (a plain
+        // round of Qwen3.5-9B on an RTX 5080: 22.6 ms, then 7.4; kept at 70%, it priced plain
+        // steps at 18 ms for the rest of a reply, and drafting went on where it lost).
+        let ema = |old: f64, n: usize, v: f64| if n < 2 { v } else { 0.7 * old + 0.3 * v };
         if self.round_secs.len() <= k {
             self.round_secs.resize(k + 1, (0.0, 0));
         }
@@ -881,7 +884,7 @@ impl DraftCosts {
         }
         self.plain_run = 0;
         if let Some(s) = step_secs {
-            self.step_secs = ema(self.step_secs, (self.step_secs > 0.0) as usize, s);
+            self.step_secs = if self.step_secs > 0.0 { 0.7 * self.step_secs + 0.3 * s } else { s };
         }
         if self.tried.len() < k {
             self.tried.resize(k, 0);
@@ -1227,6 +1230,8 @@ impl<'m> MtpDecoder<'m> {
         // Draft: the pending rows end with (h_{n-1}, next), whose output gives the first draft.
         let t_round = crate::clock::Instant::now();
         let mut step_secs = None;
+        // Rows of the plain rounds before this one the MTP layer catches up on, and their time.
+        let mut catch_up = 0.0;
         let mut drafts = Vec::with_capacity(k);
         let mut qs: Vec<Vec<(u32, f32)>> = Vec::with_capacity(k);
         // A long prompt-lookup match that promises more than this round's MTP drafts (or plain
@@ -1243,7 +1248,11 @@ impl<'m> MtpDecoder<'m> {
             drafts = tokens;
         } else if k > 0 {
             // On the layer's device plan when it has one, each step with its head's logits.
+            let (rows, t_flush) = (self.pend_t.len(), crate::clock::Instant::now());
             let (mut g, mut lg) = self.flush_logits(true).expect("pending MTP row");
+            if rows > 1 {
+                catch_up = t_flush.elapsed().as_secs_f64() * (rows - 1) as f64 / rows as f64;
+            }
             debug_assert_eq!(self.msess.len(), n);
             for j in 0..k {
                 let q = match lg.take() {
@@ -1356,6 +1365,11 @@ impl<'m> MtpDecoder<'m> {
             lk.commit(&drafts, &lookup_class, &out, accepted);
         }
 
+        // (The rewind after a rejected draft included: 1.6-2.3 ms on CUDA. Not the rows of the plain
+        // rounds before, which a round after many of them catches up on: priced as part of the
+        // round, they made the probes of a reply decoding plainly look like losses, where the
+        // drafts were accepted.)
+        let round_secs = t_round.elapsed().as_secs_f64() - catch_up;
         self.stats.rounds += 1;
         self.stats.drafted += k;
         self.stats.accepted += accepted;
@@ -1369,10 +1383,10 @@ impl<'m> MtpDecoder<'m> {
         if mtp_k == self.k_cur && mtp_k > 0 {
             // A draft step's own cost (the head's share included) when the first step was
             // not timed: the drafting time spread over the steps.
-            let step = step_secs.or(Some(draft_secs / k as f64));
-            self.stats.costs.record(k, draft_secs + verify_secs, accepted, step);
+            let step = step_secs.or(Some((draft_secs - catch_up) / k as f64));
+            self.stats.costs.record(k, round_secs, accepted, step);
         } else if self.k_cur == 0 && k == 0 {
-            self.stats.costs.record(0, draft_secs + verify_secs, 0, None);
+            self.stats.costs.record(0, round_secs, 0, None);
         }
         if self.opts.cost_aware {
             if let Some(b) = self.stats.costs.choose(self.opts.draft_tokens.max(1)) {

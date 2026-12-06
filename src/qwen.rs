@@ -2479,17 +2479,23 @@ impl<'a> QwenModel<'a> {
         cap.dedup();
         // The smallest plan holding `t` (a DSpark block of 7 drafts verifies 8 tokens; one token,
         // a round without drafts, runs the single-token kernels as plain decoding does).
-        let plan = self.gpu_multi_plan(
-            &cap,
-            if t == 1 {
-                1
-            } else if t <= 8 {
-                8
-            } else {
-                MULTI_TOKENS
-            },
-            fast,
-        )?;
+        // One token without captures (a speculative round without drafts): the decode plan plain
+        // steps run on (a plan of its own took 6% longer a step on an RTX 5080, Qwen3.5-9B q4).
+        let plan = if t == 1 && cap.is_empty() {
+            self.gpu_plan()?
+        } else {
+            self.gpu_multi_plan(
+                &cap,
+                if t == 1 {
+                    1
+                } else if t <= 8 {
+                    8
+                } else {
+                    MULTI_TOKENS
+                },
+                fast,
+            )?
+        };
         let _timer = prof::start(Cat::Matmul);
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
@@ -2555,7 +2561,7 @@ impl<'a> QwenModel<'a> {
                 hidden: &mut hidden,
                 logits: Some(&mut logits),
                 params: None,
-                capture: Some(&mut captured),
+                capture: (!cap.is_empty()).then_some(&mut captured[..]),
                 scratch: false,
                 states_kept: kept,
             },
