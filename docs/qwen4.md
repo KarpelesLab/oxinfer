@@ -229,6 +229,9 @@ drafts) at about plain decoding's rate; MTP's greedy replies were plain decoding
 byte, in every run. A round of 2 drafts took 1.7 to 2.5 ms of drafting and 10 ms of
 verification (`OXINFER_MTP_TRACE=1`), against 6.5 ms for a plain step; a rejected draft adds a
 replay of 1.6 ms.
+With MTP's cost policy fixed afterwards ([platforms](platforms.md#cuda): rewinds counted, a
+plan's build not), two more runs each: plain 151.8, 150.6 / 144.2, 147.6 tok/s, MTP 189.4, 179.2 /
+130.0, 140.2 (code / prose), the replies again plain decoding's.
 
 Prefill, a 7574-token prompt (the first 17000 bytes of [performance](performance.md) and a
 request to summarize it): 222 tok/s on the CPU, 398-421 tok/s on the CUDA prefill plan (including

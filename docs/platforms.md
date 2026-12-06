@@ -231,6 +231,17 @@ before), and MTP is the default for Qwen3.5-4B / 9B again
 unified-memory device (a DGX Spark) they stay the default, and multi-token steps over the GGUF
 formats without a multi-token matvec take the prompt GEMMs:
 [performance](performance.md#dgx-spark-cuda-multi-token-steps-december-2026).
+There, Qwen3.8-27B UD-Q4_K_M with its DSpark draft ran the same prose reply at 15.0 to 19.4 tok/s
+from one run to the next: DSpark's cost policy kept a length's first verification (its plan's
+build included, 200-248 ms against 95-110 later) as that length's cost, never took that length
+again and so never measured it again. Priced from the other lengths instead, with a winning draft
+round followed by another, 8 runs of 400 tokens each with the default options (December 6):
+prose 14.9-19.4 tok/s (mean 16.9) -> 19.2-21.1 (20.1), code 20.8-29.1 (26.1) -> 24.8-29.1
+(27.6). MTP's cost policy now prices its rounds with their rewinds, without the rows a round
+catches up on after plain ones, and without a plan's build past a length's first round: on an
+RTX 5080, Qwen3.5-9B `--quant q4` with MTP decodes at 146-148 tok/s on code against 131-132
+plainly, and on prose the policy decodes plainly (120-121, its rounds not chained on the device
+as plain decoding's are).
 
 GGUF routed experts are read as stored (tables of the experts' matrices, the router's top k on
 the device), and Qwen4-Exp's ops (hyper-connections, n-gram gate, QSA indexer and its sparse
