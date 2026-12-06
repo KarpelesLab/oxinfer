@@ -8,6 +8,10 @@
 //! `cargo run --release --example decode_kl -- MODEL TEXT_FILE [TOKENS] [--gpu]` (a Qwen-family
 //! or Gemma GGUF / checkpoint; TOKENS default 256). With `--gpu` (Qwen family), the same
 //! one-token decoding on the GPU backend (its decode plans) against the same reference.
+//!
+//! Against llama.cpp: `--ids-out FILE` writes the text's token ids (as many as are compared) and
+//! stops; `tools/llama_pass_logits.cpp` runs them through llama.cpp and writes its logits at the
+//! same positions; `--against FILE` (repeatable) then compares those with each run here.
 
 use oxinfer::kernels::{PrefillGemm, set_prefill_gemm};
 use oxinfer::model::Quant;
@@ -41,13 +45,44 @@ fn main() -> anyhow::Result<()> {
     let usage = "usage: decode_kl MODEL TEXT_FILE [TOKENS]";
     let path = PathBuf::from(args.next().expect(usage));
     let text = std::fs::read_to_string(args.next().expect(usage))?;
-    let rest: Vec<String> = args.collect();
-    let gpu = rest.iter().any(|a| a == "--gpu");
-    let n: usize = rest.iter().find(|a| *a != "--gpu").map_or(Ok(256), |s| s.parse())?;
+    let (mut gpu, mut n, mut ids_out, mut against) = (false, 256usize, None, Vec::new());
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--gpu" => gpu = true,
+            "--ids-out" => ids_out = Some(args.next().expect("--ids-out FILE")),
+            "--against" => against.push(args.next().expect("--against FILE")),
+            v => n = v.parse()?,
+        }
+    }
     oxinfer::pool::init(oxinfer::pool::default_threads());
     let tok = oxinfer::engine::load_tokenizer(&path)?;
     let ids = tok.encode(text.as_str(), true)?.get_ids().to_vec();
     let ids = &ids[..n.min(ids.len())];
+    if let Some(f) = ids_out {
+        let ids = &ids[..ids.len() / 8 * 8];
+        std::fs::write(&f, ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" "))?;
+        println!("{} ids written to {f}", ids.len());
+        return Ok(());
+    }
+    // llama.cpp's logits at the same positions (`tools/llama_pass_logits.cpp`).
+    let against: Vec<(String, Vec<f32>)> = against
+        .iter()
+        .map(|f| {
+            let v = std::fs::read(f)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            Ok((
+                format!(
+                    "llama.cpp {}",
+                    std::path::Path::new(f).file_stem().unwrap_or_default().to_string_lossy()
+                ),
+                v,
+            ))
+        })
+        .collect::<anyhow::Result<_>>()?;
     let files = ModelFiles::open(&path, true)?;
     let gemma = path.to_string_lossy().to_lowercase().contains("gemma");
     const STEP: usize = 8;
@@ -95,6 +130,20 @@ fn main() -> anyhow::Result<()> {
     report("decode per 256 vs f32", &reference, &q8k);
     report("prompt fast vs f32", &reference, &fast);
     report("per 256 vs per 32", &q32, &q8k);
+    for (name, v) in &against {
+        let vocab = reference[0].len();
+        let rows: Vec<Vec<f32>> = v.chunks_exact(vocab).map(<[f32]>::to_vec).collect();
+        anyhow::ensure!(
+            rows.len() == reference.len(),
+            "{name}: {} rows, {} positions here",
+            rows.len(),
+            reference.len()
+        );
+        report(&format!("{name} vs f32"), &reference, &rows);
+        report(&format!("{name} vs per 256"), &q8k, &rows);
+        report(&format!("{name} vs per 32"), &q32, &rows);
+        report(&format!("{name} vs prompt fast"), &fast, &rows);
+    }
     if gpu && !gemma {
         // (A model loaded after the backend, its decode plans built at its first step, from
         // files of its own: the CPU runs interleaved GGUF weights in place for their kernels.)
