@@ -2337,100 +2337,107 @@ __device__ __forceinline__ void ld32x8_h(const u8* p, u32* w) {
 #pragma unroll
     for (int j = 0; j < 8; j++) w[j] = __funnelshift_r(r[j], r[j + 1], fs);
 }
+// One block of 32 weights of a row as the int8 matvecs take it: loaded and unpacked once
+// (`load`: the stored integers as int8, four to a word, and the block's scales), then dotted
+// with any number of tokens' blocks of x (`dot`, which the single- and multi-token kernels both
+// take, so their sums are the same bits).
+template <int K>
+struct MQ {
+    int w[8];
+    float d, m;
+    int s0, s1;
+    __device__ __forceinline__ void load(const u8* rp, u32 b) {
+        if constexpr (K == K_Q4_K || K == K_Q5_K) {
+            // Q5_K as Q4_K, the fifth bit of value j bit `sub` of byte j of the 32 high-bit bytes.
+            const u8* B = rp + (K == K_Q4_K ? 144 : 176) * (b >> 3);
+            u32 sub = b & 7;
+            uint4 hd = *(const uint4*)B;
+            u32 sh8 = 8 * (sub & 3), sc, mn;
+            if (sub < 4) {
+                sc = (hd.y >> sh8) & 63;
+                mn = (hd.z >> sh8) & 63;
+            } else {
+                u32 c = hd.w >> sh8;
+                sc = (c & 15) | (((hd.y >> sh8) >> 6 & 3) << 4);
+                mn = ((c >> 4) & 15) | (((hd.z >> sh8) >> 6 & 3) << 4);
+            }
+            const uint4* qp = (const uint4*)(B + (K == K_Q4_K ? 16 : 48) + 32 * (sub >> 1));
+            uint4 u0 = qp[0], u1 = qp[1];
+            const u32 ws[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+            u32 sh = 4 * (sub & 1);
+            if constexpr (K == K_Q4_K) {
+#pragma unroll
+                for (int j = 0; j < 8; j++) w[j] = (int)((ws[j] >> sh) & 0x0f0f0f0fu);
+            } else {
+                const uint4* hp = (const uint4*)(B + 16);
+                uint4 h0 = hp[0], h1 = hp[1];
+                const u32 hs[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+#pragma unroll
+                for (int j = 0; j < 8; j++) w[j] = (int)(((ws[j] >> sh) & 0x0f0f0f0fu) | (((hs[j] >> sub) & 0x01010101u) << 4));
+            }
+            d = h2f(hd.x & 0xffff);
+            m = h2f(hd.x >> 16);
+            s0 = (int)sc;
+            s1 = (int)mn;
+        } else if constexpr (K == K_Q6_K) {
+            const u8* B = rp + 210 * (b >> 3);
+            u32 sub = b & 7, n = sub >> 2, qq = sub & 3;
+            u32 lw[8], hw[8];
+            ld32x8_h(B + 64 * n + 32 * (qq & 1), lw);
+            ld32x8_h(B + 128 + 32 * n, hw);
+            u32 s1_ = 4 * (qq >> 1), s2 = 2 * qq;
+#pragma unroll
+            for (int j = 0; j < 8; j++) w[j] = (int)__vsub4(((lw[j] >> s1_) & 0x0f0f0f0fu) | (((hw[j] >> s2) & 0x03030303u) << 4), 0x20202020u);
+            const signed char* scs = (const signed char*)(B + 192 + 8 * n + 2 * qq);
+            s0 = scs[0];
+            s1 = scs[1];
+            d = h2f(rd16(B + 208));
+        } else if constexpr (K == K_IQ4_XS) {
+            // Superblocks of 136 bytes (8-byte aligned): d, the scales' high bits, their low
+            // halves, then 16 bytes of indices per block of 32 (word j's low halves are values
+            // 4j .. 4j + 3, its high halves values 16 + 4j ..).
+            const u8* B = rp + 136 * (b >> 3);
+            u32 ib = b & 7;
+            uint2 h = *(const uint2*)B;
+            s0 = (int)((((h.y >> (8 * (ib >> 1))) >> (4 * (ib & 1))) & 15) | ((((h.x >> 16) >> (2 * ib)) & 3) << 4)) - 32;
+            const uint2* qp = (const uint2*)(B + 8 + 16 * ib);
+            uint2 q0 = qp[0], q1 = qp[1];
+            const u32 qs[4] = {q0.x, q0.y, q1.x, q1.y};
+            const u32 t[4] = {kvalues_iq4nl_w[0], kvalues_iq4nl_w[1], kvalues_iq4nl_w[2], kvalues_iq4nl_w[3]};
+#pragma unroll
+            for (int j = 0; j < 4; j++) iq4_vals(qs[j], t, w[j], w[j + 4]);
+            d = h2f(h.x & 0xffff);
+        } else {
+            const u8* B = rp + 34 * b;
+            ld32x8_h(B + 2, (u32*)w);
+            d = h2f(rd16(B));
+        }
+    }
+    // (Integer sums: their order does not change them.)
+    __device__ __forceinline__ float dot(const int* xq, float2 xd) const {
+        if constexpr (K == K_Q6_K) {
+            int a0 = 0, a1 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                a0 = __dp4a(w[j], xq[j], a0);
+                a1 = __dp4a(w[j + 4], xq[j + 4], a1);
+            }
+            return xd.x * d * (float)(s0 * a0 + s1 * a1);
+        } else {
+            int acc = 0;
+#pragma unroll
+            for (int j = 0; j < 8; j++) acc = __dp4a(w[j], xq[j], acc);
+            if constexpr (K == K_Q4_K || K == K_Q5_K) return xd.x * d * (float)s0 * (float)acc - m * (float)s1 * xd.y;
+            else if constexpr (K == K_IQ4_XS) return xd.x * d * (float)(s0 * acc);
+            else return xd.x * d * (float)acc;
+        }
+    }
+};
 template <int K>
 __device__ __forceinline__ float mvq_dot(const u8* rp, u32 b, const int* xq, float2 xd) {
-    if constexpr (K == K_Q4_K) {
-        const u8* B = rp + 144 * (b >> 3);
-        u32 sub = b & 7;
-        uint4 hd = *(const uint4*)B;
-        u32 sh8 = 8 * (sub & 3), sc, mn;
-        if (sub < 4) {
-            sc = (hd.y >> sh8) & 63;
-            mn = (hd.z >> sh8) & 63;
-        } else {
-            u32 c = hd.w >> sh8;
-            sc = (c & 15) | (((hd.y >> sh8) >> 6 & 3) << 4);
-            mn = ((c >> 4) & 15) | (((hd.z >> sh8) >> 6 & 3) << 4);
-        }
-        const uint4* qp = (const uint4*)(B + 16 + 32 * (sub >> 1));
-        uint4 u0 = qp[0], u1 = qp[1];
-        const u32 ws[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
-        u32 sh = 4 * (sub & 1);
-        int acc = 0;
-#pragma unroll
-        for (int j = 0; j < 8; j++) acc = __dp4a((int)((ws[j] >> sh) & 0x0f0f0f0fu), xq[j], acc);
-        return xd.x * h2f(hd.x & 0xffff) * (float)sc * (float)acc - h2f(hd.x >> 16) * (float)mn * xd.y;
-    } else if constexpr (K == K_Q6_K) {
-        const u8* B = rp + 210 * (b >> 3);
-        u32 sub = b & 7, n = sub >> 2, qq = sub & 3;
-        u32 lw[8], hw[8];
-        ld32x8_h(B + 64 * n + 32 * (qq & 1), lw);
-        ld32x8_h(B + 128 + 32 * n, hw);
-        u32 s1 = 4 * (qq >> 1), s2 = 2 * qq;
-        int a0 = 0, a1 = 0;
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-            int v = (int)__vsub4(((lw[j] >> s1) & 0x0f0f0f0fu) | (((hw[j] >> s2) & 0x03030303u) << 4), 0x20202020u);
-            if (j < 4)
-                a0 = __dp4a(v, xq[j], a0);
-            else
-                a1 = __dp4a(v, xq[j], a1);
-        }
-        const signed char* scs = (const signed char*)(B + 192 + 8 * n + 2 * qq);
-        return xd.x * h2f(rd16(B + 208)) * (float)(scs[0] * a0 + scs[1] * a1);
-    } else if constexpr (K == K_Q5_K) {
-        // As Q4_K, the fifth bit of value j bit `sub` of byte j of the 32 high-bit bytes.
-        const u8* B = rp + 176 * (b >> 3);
-        u32 sub = b & 7;
-        uint4 hd = *(const uint4*)B;
-        u32 sh8 = 8 * (sub & 3), sc, mn;
-        if (sub < 4) {
-            sc = (hd.y >> sh8) & 63;
-            mn = (hd.z >> sh8) & 63;
-        } else {
-            u32 c = hd.w >> sh8;
-            sc = (c & 15) | (((hd.y >> sh8) >> 6 & 3) << 4);
-            mn = ((c >> 4) & 15) | (((hd.z >> sh8) >> 6 & 3) << 4);
-        }
-        const uint4* qp = (const uint4*)(B + 48 + 32 * (sub >> 1));
-        const uint4* hp = (const uint4*)(B + 16);
-        uint4 u0 = qp[0], u1 = qp[1], h0 = hp[0], h1 = hp[1];
-        const u32 ws[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
-        const u32 hs[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
-        u32 sh = 4 * (sub & 1);
-        int acc = 0;
-#pragma unroll
-        for (int j = 0; j < 8; j++) acc = __dp4a((int)(((ws[j] >> sh) & 0x0f0f0f0fu) | (((hs[j] >> sub) & 0x01010101u) << 4)), xq[j], acc);
-        return xd.x * h2f(hd.x & 0xffff) * (float)sc * (float)acc - h2f(hd.x >> 16) * (float)mn * xd.y;
-    } else if constexpr (K == K_IQ4_XS) {
-        // Superblocks of 136 bytes (8-byte aligned): d, the scales' high bits, their low halves,
-        // then 16 bytes of indices per block of 32.
-        const u8* B = rp + 136 * (b >> 3);
-        u32 ib = b & 7;
-        uint2 h = *(const uint2*)B;
-        int ls = (int)((((h.y >> (8 * (ib >> 1))) >> (4 * (ib & 1))) & 15) | ((((h.x >> 16) >> (2 * ib)) & 3) << 4)) - 32;
-        const uint2* qp = (const uint2*)(B + 8 + 16 * ib);
-        uint2 q0 = qp[0], q1 = qp[1];
-        const u32 qs[4] = {q0.x, q0.y, q1.x, q1.y};
-        const u32 t[4] = {kvalues_iq4nl_w[0], kvalues_iq4nl_w[1], kvalues_iq4nl_w[2], kvalues_iq4nl_w[3]};
-        int acc = 0;
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            int lo, hi;
-            iq4_vals(qs[j], t, lo, hi);
-            acc = __dp4a(lo, xq[j], acc);
-            acc = __dp4a(hi, xq[j + 4], acc);
-        }
-        return xd.x * h2f(h.x & 0xffff) * (float)(ls * acc);
-    } else {
-        const u8* B = rp + 34 * b;
-        u32 w[8];
-        ld32x8_h(B + 2, w);
-        int acc = 0;
-#pragma unroll
-        for (int j = 0; j < 8; j++) acc = __dp4a((int)w[j], xq[j], acc);
-        return xd.x * h2f(rd16(B)) * (float)acc;
-    }
+    MQ<K> q;
+    q.load(rp, b);
+    return q.dot(xq, xd);
 }
 #ifndef MVQ_ROWS
 #define MVQ_ROWS 1
@@ -2522,6 +2529,9 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
         const u8* rps[2] = {w.q + (u64)r0 * w.rb, w2.q + (u64)r0 * w2.rb};
         u32 b = lane;
         if (MVQ_ROWS == 1 && mv_staged<K, PAIR ? 2 : 1>(rps, nb, lane, warp, [&](const u8* const* sm, u32 bb) {
+                MQ<K> q0, q1;
+                q0.load(sm[0], lane);
+                if constexpr (PAIR) q1.load(sm[1], lane);
 #pragma unroll
                 for (int t = 0; t < MVQT; t++) {
                     if ((u32)t < nt) {
@@ -2529,8 +2539,8 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
                         int4 x0 = xr[2 * bb], x1 = xr[2 * bb + 1];
                         const int xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
                         float2 d = xd[(u64)t * nb + bb];
-                        a[0][0][t] += mvq_dot<K>(sm[0], lane, xv, d);
-                        if constexpr (PAIR) a[1][0][t] += mvq_dot<K>(sm[1], lane, xv, d);
+                        a[0][0][t] += q0.dot(xv, d);
+                        if constexpr (PAIR) a[1][0][t] += q1.dot(xv, d);
                     }
                 }
             }))
@@ -2539,6 +2549,14 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
         u32 b = lane;
 #endif
         for (; b < nb; b += 32) {
+            // Each row's block loaded and unpacked once for all the tokens.
+            MQ<K> q[2][MVQ_ROWS];
+#pragma unroll
+            for (int i = 0; i < MVQ_ROWS; i++) {
+                u32 row = min(r0 + i, n_out - 1);
+                q[0][i].load(w.q + (u64)row * w.rb, b);
+                if constexpr (PAIR) q[1][i].load(w2.q + (u64)row * w2.rb, b);
+            }
 #pragma unroll
             for (int t = 0; t < MVQT; t++) {
                 if ((u32)t < nt) {
@@ -2548,9 +2566,8 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
                     float2 d = xd[(u64)t * nb + b];
 #pragma unroll
                     for (int i = 0; i < MVQ_ROWS; i++) {
-                        u32 row = min(r0 + i, n_out - 1);
-                        a[0][i][t] += mvq_dot<K>(w.q + (u64)row * w.rb, b, xv, d);
-                        if constexpr (PAIR) a[1][i][t] += mvq_dot<K>(w2.q + (u64)row * w2.rb, b, xv, d);
+                        a[0][i][t] += q[0][i].dot(xv, d);
+                        if constexpr (PAIR) a[1][i][t] += q[1][i].dot(xv, d);
                     }
                 }
             }
