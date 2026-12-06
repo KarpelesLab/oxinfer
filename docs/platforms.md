@@ -235,7 +235,13 @@ formats without a multi-token matvec take the prompt GEMMs:
 GGUF routed experts are read as stored (tables of the experts' matrices, the router's top k on
 the device), and Qwen4-Exp's ops (hyper-connections, n-gram gate, QSA indexer and its sparse
 attention) have kernels: Qwen4-35B-A3B UD-Q4_K_M decodes at 88-132 tok/s on an RTX PRO 6000
-against 13-17 on that machine's CPU ([Qwen4](qwen4.md#cuda-decoding)).
+against 13-17 on that machine's CPU ([Qwen4](qwen4.md#cuda-decoding)). Its MTP layer drafts on
+the device too, and a multi-token step launches each op without a matmul once for all its tokens
+(each token's arithmetic its one-token launch's; `OXINFER_CUDA_MT_BATCH=0`: a launch per token):
+December 6 on that card, 139-153 tok/s plainly and 169-176 with MTP on the code prompt. A plan
+uploads every GGUF expert the card lacks in one allocation through page-locked buffers
+(`OXINFER_CUDA_BULK_UPLOAD=0`: one matrix at a time): Qwen4's 19.2 GB in 0.75 s, its first token
+2.2-2.4 s after the start against 4.3-4.7.
 
 The other GGUF MoE families on the same card (192 threads, load averages 100-175; 128 greedy
 tokens, prompt lookup off, two prompts; `OXINFER_GPU_DECODE_CHECK=1` over 48 steps of each):

@@ -199,18 +199,54 @@ Decoding, 128 tokens, greedy, prompt lookup off, two runs each:
 | `--device cuda` | 131.9, 87.7 | 103.3, 126.1 |
 | `--device cuda` + MTP | 69.5, 82.3 (67% of drafts accepted, 2.35 tokens per forward) | 79.3, 58.5 (58%, 1.65) |
 
-MTP is slower than plain decoding on the card: the MTP layer drafts on the CPU (its device draft
-is not there for Qwen4-Exp), about 5 ms a round, and a verification of 2 to 4 tokens took 16 to
-26 ms against about 8 ms for a one-token step: its per-token ops (the QSA ops, the recurrent
-ones, the router) launch once per token, and launching is most of a step's time here
-(`OXINFER_CUDA_DECODE_TRACE=1`: a one-token step's 1300 kernels launch in 3-4 ms of the host's
-time and run in 6-7 ms).
+That MTP was slower than plain decoding on the card: the MTP layer drafted on the CPU, about 5
+ms a round, and a verification of 2 to 4 tokens took 16 to 26 ms against about 8 ms for a
+one-token step, its per-token ops (the QSA ops, the recurrent ones, the router) launched once
+per token.
+
+**December 6** (the same card and machine, load averages 45 to 120; the builds without LTO, `lto
+= false`, 16 codegen units, "before" being v0.0.35). The MTP layer drafts on the device: its
+one-token plan (the fc over each stream, the hyper-connections, its QSA attention, its MoE block,
+its mixer and the shared head) runs a draft step in 0.6 to 0.8 ms of device time. A multi-token
+step launches each op without a matmul once for all its tokens (norms, element-wise ops, RoPE,
+the attention and QSA's, the router's top-k, the Gated DeltaNet conv and rule, the n-gram gate,
+QSA's keys, scores and top-k), each token's arithmetic its one-token launch's: a verification
+of 3 tokens 11.7 -> 9.2 ms of device time (`OXINFER_CUDA_MT_BATCH=0` gives the launches per token
+back). The n-gram conv state is page-locked like the Gated DeltaNet states, so every plan copies
+the states straight into the session (a one-token step's 1.2-1.5 ms copy through the staging
+buffer is gone). The same prompts, the prose one "Write a short story about a lighthouse keeper
+who finds a message in a bottle.", two runs each, tok/s:
+
+| | code | prose |
+|---|---|---|
+| before, `--device cuda` | 121.1, 127.5 | 114.2, 131.1 |
+| before, + MTP | 101.4, 117.9 (2.08-2.35 tokens per forward) | 79.3, 93.4 (1.57) |
+| after, `--device cuda` | 153.0, 151.3 | 151.0, 139.1 |
+| after, + MTP | 176.1, 169.0 (2.02-2.35 tokens per forward, 72-80% accepted) | 131.7, 142.4 (1.05) |
+
+On the prose prompt the cost-aware policy decodes plainly (115 to 121 of the rounds without
+drafts) at about plain decoding's rate; MTP's greedy replies were plain decoding's, byte for
+byte, in every run. A round of 2 drafts took 1.7 to 2.5 ms of drafting and 10 ms of
+verification (`OXINFER_MTP_TRACE=1`), against 6.5 ms for a plain step; a rejected draft adds a
+replay of 1.6 ms.
 
 Prefill, a 7574-token prompt (the first 17000 bytes of [performance](performance.md) and a
 request to summarize it): 222 tok/s on the CPU, 398-421 tok/s on the CUDA prefill plan (including
 its 5.9 s of building, the experts' upload), 136-157 tok/s with the prefill plan off
-(`OXINFER_PREFILL_GPU=0`: the CUDA backend's matmuls under the CPU path). Short prompts (97-102
-tokens) take 6-7 s on CUDA, nearly all of it the plans' building.
+(`OXINFER_PREFILL_GPU=0`: the CUDA backend's matmuls under the CPU path). December 6, the
+builds above, two runs each: 382 and 511 tok/s before, 578 and 580 after.
+
+**Start-up.** A plan uploaded the GGUF experts matrix by matrix (30720 of them, 19.2 GB), each a
+`cuMemAlloc` and a copy from the mapped file; a plan now uploads every expert the card lacks in
+one allocation, through page-locked buffers the thread pool fills while the copy engine sends
+the one before (0.73-0.75 s for the 19.2 GB, the file in the page cache; `OXINFER_CUDA_BULK_UPLOAD=0`
+for the old path). With MTP the verification and draft plans are built at the prefill rather
+than in the first rounds (80-100 ms each there). The code prompt (97 tokens), `--max-tokens 1`,
+three runs each, the file in the page cache: the first token 4.3-4.7 s after the start before,
+2.2-2.4 s after (2.5-2.6 s with `--mtp`); the process's whole run 5.4-5.8 s before, 2.9-3.4 s
+after. Of the 2.2 s: 0.8 s to the loaded model, 0.3 s of graph (its other weights' uploads), 0.95
+s for the experts, 0.2 s of plans and 0.15 s of prefill; the process's exit takes 0.7 s more. A
+first run after the file left the page cache reads it from storage instead (35 s here).
 
 Agreement with the CPU path, same machine:
 

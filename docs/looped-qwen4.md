@@ -179,6 +179,13 @@ on the code prompt at `T = 3` it gave plain decoding's 96 greedy tokens exactly,
 accepted (2.44 tokens per forward), at 64.2 tok/s against 75.9 plain: as for the base on this
 card, the verification passes cost more than they save.
 
+December 6, after MTP's drafts moved to the device and the multi-token steps' launches were
+batched ([Qwen4](qwen4.md#cuda-decoding)), the same card at load averages 45 to 120, builds
+without LTO, `--loop sliderforthewin/Looped-Qwen4-35B-A3B --loop-depth 3`, one run each, tok/s
+(code / prose): plain 69.8 / 62.1 before and 85.0 / 83.4 after; with `--mtp` 65.8 / 50.0
+before and 114.0 / 82.7 after (2.49 and 1.55 tokens per forward), the greedy replies plain
+decoding's byte for byte.
+
 Prompts: the CUDA prefill plan read the 8192-token chat text above at 312-336 tok/s at `T = 1`,
 241 at `T = 2` and 185-209 at `T = 3` (passes of 512 tokens, the plan's building included);
 Metal's prefill plan read its first 4096 tokens at 421, 373 and 338. The extra passes' caches
