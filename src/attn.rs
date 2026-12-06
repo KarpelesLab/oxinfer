@@ -165,9 +165,16 @@ pub(crate) fn score_rows<'k, T: KvElem>(
     out: &mut [f32],
 ) {
     let len = keys.len();
+    #[allow(unused_mut)]
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::simd::avx512() {
+        // SAFETY: AVX-512F (and so AVX2 and F16C) was detected.
+        done = unsafe { score_rows_avx512(q, keys.clone(), key, scale, out) };
+    }
     let mut s = [0f32; 8];
     for (b, qb) in q.chunks(8).enumerate() {
-        for (jj, j) in keys.clone().enumerate() {
+        for (jj, j) in keys.clone().enumerate().skip(done) {
             let k = key(j);
             dots(qb, k, &mut s[..qb.len()]);
             for (h, &v) in s[..qb.len()].iter().enumerate() {
@@ -177,6 +184,113 @@ pub(crate) fn score_rows<'k, T: KvElem>(
                 };
             }
         }
+    }
+}
+
+/// The whole groups of 16 keys of [`score_rows`] with AVX-512, in the same bits; returns the
+/// keys done (the rest is the caller's). Two keys share a register (8 lanes each, every lane the
+/// multiply then add of [`dot`] in the same order), two heads at a time; the 8 lane sums of 16
+/// keys are then transposed so that adding the lanes in order (`dot`'s `iter().sum()`) runs on
+/// 16 keys at once and the scores are stored whole, where the 8-lane kernel ([`dots`]) sums each
+/// key's lanes one by one. Heads of a multiple of 8 only (0 otherwise).
+///
+/// # Safety
+/// The CPU has AVX-512F.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,f16c")]
+unsafe fn score_rows_avx512<'k, T: KvElem>(
+    q: &[&[f32]],
+    keys: Range<usize>,
+    key: &dyn Fn(usize) -> &'k [T],
+    scale: Option<f32>,
+    out: &mut [f32],
+) -> usize {
+    use std::arch::x86_64::*;
+    let (len, hd) = (keys.len(), q.first().map_or(0, |r| r.len()));
+    if hd == 0 || !hd.is_multiple_of(8) || len < 16 {
+        return 0;
+    }
+    assert!(q.iter().all(|r| r.len() == hd) && out.len() >= q.len() * len);
+    let chunks = hd / 8;
+    // SAFETY: AVX-512F is enabled; the key rows are checked to be `hd` long, the query rows and
+    // `out` above.
+    unsafe {
+        // Lane permutations of the transposition (see below).
+        let i1 = _mm512_setr_epi32(0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27);
+        let i2 = _mm512_setr_epi32(0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29);
+        let i3 = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        let (i1b, i2b, i3b) = (
+            _mm512_add_epi32(i1, _mm512_set1_epi32(4)),
+            _mm512_add_epi32(i2, _mm512_set1_epi32(2)),
+            _mm512_add_epi32(i3, _mm512_set1_epi32(1)),
+        );
+        let mut jj = 0;
+        while jj + 16 <= len {
+            let kp: [*const T; 16] = std::array::from_fn(|i| {
+                let k = key(keys.start + jj + i);
+                assert_eq!(k.len(), hd);
+                k.as_ptr()
+            });
+            let mut h = 0;
+            while h < q.len() {
+                let r = (q.len() - h).min(2);
+                // acc[g][p]: lanes of keys 2p (low half) and 2p + 1 (high half), head h + g.
+                let mut acc = [[_mm512_setzero_ps(); 8]; 2];
+                for i in 0..chunks {
+                    let kk: [__m512; 8] = std::array::from_fn(|p| {
+                        let (a, b) = (T::ld8(kp[2 * p].add(8 * i)), T::ld8(kp[2 * p + 1].add(8 * i)));
+                        _mm512_castpd_ps(_mm512_insertf64x4::<1>(
+                            _mm512_castpd256_pd512(_mm256_castps_pd(a)),
+                            _mm256_castps_pd(b),
+                        ))
+                    });
+                    for g in 0..r {
+                        let q8 = _mm512_castps256_ps512(_mm256_loadu_ps(q[h + g].as_ptr().add(8 * i)));
+                        let qv = _mm512_shuffle_f32x4::<0b01_00_01_00>(q8, q8);
+                        for p in 0..8 {
+                            acc[g][p] = _mm512_add_ps(acc[g][p], _mm512_mul_ps(qv, kk[p]));
+                        }
+                    }
+                }
+                for (g, a) in acc.iter().enumerate().take(r) {
+                    // [key][lane] (16 x 8, two keys a register) to [lane][key] in three rounds of
+                    // two-register permutations: lanes 0-3 / 4-7 of 4 keys, then 0-1 / 2-3 / ...
+                    // of 8 keys, then single lanes of all 16.
+                    let mut b = [_mm512_setzero_ps(); 8];
+                    for m in 0..4 {
+                        b[2 * m] = _mm512_permutex2var_ps(a[2 * m], i1, a[2 * m + 1]);
+                        b[2 * m + 1] = _mm512_permutex2var_ps(a[2 * m], i1b, a[2 * m + 1]);
+                    }
+                    let c = [
+                        _mm512_permutex2var_ps(b[0], i2, b[2]),
+                        _mm512_permutex2var_ps(b[0], i2b, b[2]),
+                        _mm512_permutex2var_ps(b[1], i2, b[3]),
+                        _mm512_permutex2var_ps(b[1], i2b, b[3]),
+                        _mm512_permutex2var_ps(b[4], i2, b[6]),
+                        _mm512_permutex2var_ps(b[4], i2b, b[6]),
+                        _mm512_permutex2var_ps(b[5], i2, b[7]),
+                        _mm512_permutex2var_ps(b[5], i2b, b[7]),
+                    ];
+                    // Lane l of the 16 keys is c[l / 2] (low keys) and c[4 + l / 2] (high), the
+                    // even or odd lanes; the sum in lane order, as `dot`.
+                    let lane = |l: usize| {
+                        let idx = if l % 2 == 0 { i3 } else { i3b };
+                        _mm512_permutex2var_ps(c[l / 2], idx, c[4 + l / 2])
+                    };
+                    let mut s = lane(0);
+                    for l in 1..8 {
+                        s = _mm512_add_ps(s, lane(l));
+                    }
+                    if let Some(f) = scale {
+                        s = _mm512_mul_ps(s, _mm512_set1_ps(f));
+                    }
+                    _mm512_storeu_ps(out.as_mut_ptr().add((h + g) * len + jj), s);
+                }
+                h += r;
+            }
+            jj += 16;
+        }
+        jj
     }
 }
 
