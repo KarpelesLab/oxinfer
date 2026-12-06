@@ -33,6 +33,52 @@ const CHUNK: usize = if cfg!(test) { 8 } else { 64 };
 /// A layer's adapter as its forward reads it: the rank, the scale and the module of each target.
 type Lora<'f, 'x> = (usize, f32, &'f dyn Fn(usize) -> Option<&'x Module>);
 
+/// Wall time per part of the passes, printed when a trainer is dropped with
+/// `OXINFER_TRAIN_PROF` set.
+mod timing {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub(super) const NAMES: [&str; 8] = [
+        "forward",
+        "head",
+        "forward again",
+        "MLP backward",
+        "mixer backward, all",
+        " of which attention",
+        " of which DeltaNet rule",
+        " of which norms, conv",
+    ];
+    static NANOS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    pub(super) struct Span(usize, crate::clock::Instant);
+    pub(super) fn span(i: usize) -> Span {
+        Span(i, crate::clock::Instant::now())
+    }
+    impl Drop for Span {
+        fn drop(&mut self) {
+            NANOS[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+    pub(super) fn report() {
+        // (The last three are parts of the fifth.)
+        let total: u64 = NANOS[..5].iter().map(|n| n.load(Ordering::Relaxed)).sum();
+        for (n, a) in NAMES.iter().zip(&NANOS) {
+            let v = a.load(Ordering::Relaxed);
+            eprintln!(
+                "[train prof] {n:<24} {:>8.2} s {:>5.1}%",
+                v as f64 * 1e-9,
+                v as f64 * 100.0 / total.max(1) as f64
+            );
+        }
+    }
+}
+
+impl Drop for Hybrid<'_, '_> {
+    fn drop(&mut self) {
+        if std::env::var_os("OXINFER_TRAIN_PROF").is_some() {
+            timing::report();
+        }
+    }
+}
+
 /// The transposed frozen weights of a layer's mixer.
 enum MixT {
     Attn {
@@ -679,7 +725,10 @@ impl<'m, 'a> Hybrid<'m, 'a> {
             }
             _ => None,
         };
+        let span = timing::span(0);
         let (xf, kept, x_last) = self.forward(ad, &tokens[..t], backward);
+        drop(span);
+        let _span = timing::span(1);
         let (loss, g_xf) = head_loss(
             model,
             &self.head_t,
@@ -690,6 +739,7 @@ impl<'m, 'a> Hybrid<'m, 'a> {
             obj,
             grads.as_ref().map(|g| g.1),
         );
+        drop(_span);
         if let (Some((grads, _)), Some(ad), Some(low)) = (grads, ad, backward) {
             let h = c.hidden_size;
             let rope = self.rope(t);
@@ -697,9 +747,10 @@ impl<'m, 'a> Hybrid<'m, 'a> {
             rms_back_rows(&x_last, h, &model.final_norm, c.rms_norm_eps as f32, &g_xf, &mut gx);
             for l in (low..model.layers.len()).rev() {
                 let x_in = &kept[l - low];
+                let span = timing::span(2);
                 let mut x = x_in.clone();
                 let rec = self.layer(l, Some(ad), &mut x, t, &rope, true).expect("recorded");
-                drop(x);
+                drop((x, span));
                 self.layer_back(l, ad, &rec, x_in, &rope, t, l == low, &mut gx, grads);
             }
         }
@@ -739,6 +790,7 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         };
 
         // ---- MLP: x = x_mid + down(silu(gate(hn2)) * up(hn2)) ----
+        let span = timing::span(3);
         let mut tmp = vec![0f32; t * h];
         let mut g_act = vec![0f32; t * inter];
         linear(&wt.down, inter, h, gx, t, &mut g_act);
@@ -770,6 +822,8 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         add_inplace(gx, &tmp);
 
         // ---- the mixer: x_mid = x_in + mixer(hn) ----
+        drop(span);
+        let _span = timing::span(4);
         let g_hn = match (&layer.mixer, &rec.mix, &wt.mix) {
             (Mixer::Attn(at), MixRec::Attn(ar), MixT::Attn { qkv, o }) => {
                 let (g_qg, g_k, g_v) = self.attn_back(at, ar, o, rope, t, gx, &back);
@@ -875,7 +929,9 @@ impl<'m, 'a> Hybrid<'m, 'a> {
                 }
             });
         }
+        let span = timing::span(5);
         let (mut g_q, mut g_k, g_v) = attention_back(&ar.q, &ar.cache, &g_att, nh, t);
+        drop(span);
         // Queries: scaled, rotated, normed.
         {
             let gp = SendPtr(g_qg.as_mut_ptr());
@@ -939,6 +995,7 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         back(GDN_OUT, &gr.o_n, gy, Some(&mut g_on));
 
         // The gated norm: o_n = norm(o) * w * silu(z), per (token, value head).
+        let span = timing::span(7);
         let mut g_o = vec![0f32; t * value_dim];
         let mut g_z = vec![0f32; t * value_dim];
         {
@@ -961,6 +1018,8 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         }
 
         // The delta rule, backwards over each value head from its kept states.
+        drop(span);
+        let span = timing::span(6);
         let prep = Prep {
             sh,
             c: &gr.c,
@@ -1029,20 +1088,16 @@ impl<'m, 'a> Hybrid<'m, 'a> {
                         let gk = &mut gkn[i * hdk..(i + 1) * hdk];
                         // o = S^T q with S = decay S0 + k delta^T: dq = S do, dS += q do^T; then
                         // d delta = dS^T k, dk = dS delta.
+                        // (Row by row on the vector kernels: `S do = decay S0 do + k (delta . do)`.)
                         dd.fill(0.0);
+                        let de_go = dot(de, go);
                         for d in 0..hdk {
                             let (s0r, dsr) = (&s0[d * hdv..(d + 1) * hdv], &mut ds[d * hdv..(d + 1) * hdv]);
                             let (kd, qd) = (kk[d], q[d]);
-                            let (mut aq, mut ak) = (0f32, 0f32);
-                            for j in 0..hdv {
-                                let s = decay * s0r[j] + kd * de[j];
-                                aq += s * go[j];
-                                dsr[j] += qd * go[j];
-                                dd[j] += dsr[j] * kd;
-                                ak += dsr[j] * de[j];
-                            }
-                            gq[d] = aq;
-                            gk[d] = ak;
+                            gq[d] = decay * dot(s0r, go) + kd * de_go;
+                            axpy(dsr, qd, go);
+                            axpy(&mut dd, kd, dsr);
+                            gk[d] = dot(dsr, de);
                         }
                         // delta = beta (v - kv).
                         let v = prep.value(i, hv);
@@ -1060,13 +1115,10 @@ impl<'m, 'a> Hybrid<'m, 'a> {
                         for d in 0..hdk {
                             let (s0r, dsr) = (&s0[d * hdv..(d + 1) * hdv], &mut ds[d * hdv..(d + 1) * hdv]);
                             let kd = kk[d];
-                            let mut ak = 0f32;
-                            for j in 0..hdv {
-                                let g = dsr[j] + kd * dkv[j];
-                                ak += s0r[j] * dkv[j];
-                                gdecay += g * s0r[j];
-                                dsr[j] = decay * g;
-                            }
+                            let ak = dot(s0r, &dkv);
+                            axpy(dsr, kd, &dkv);
+                            gdecay += dot(dsr, s0r);
+                            dsr.iter_mut().for_each(|v| *v *= decay);
                             gk[d] += decay * ak;
                         }
                         // beta = sigmoid(b); decay = exp(coef * softplus(a + dt_bias)).
@@ -1083,6 +1135,8 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         }
         // The L2 normalization of the queries (times 1 / sqrt(hdk)) and keys, per key head: the
         // value heads that read a key head add their gradients.
+        drop(span);
+        let _span = timing::span(7);
         {
             let qscale = (hdk as f32).powf(-0.5);
             let rep = nv / nk;
