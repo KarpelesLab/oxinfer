@@ -27,6 +27,22 @@ use std::time::{Duration, Instant};
 /// the request, which `POST /v1/cluster/cancel` takes).
 pub(crate) const FORWARDED: &str = "X-Oxinfer-Forwarded";
 
+/// The header of a request a member forwarded over a cluster link: how many times it was sent
+/// on, this time included ([`ApiRequest::hops`]). A release that does not know it ignores it,
+/// and never sends on a request it was forwarded.
+pub(crate) const HOPS: &str = "X-Oxinfer-Hops";
+
+/// The most times a request is sent on from member to member: the member that took it from
+/// its client sends it on (1), and a member it waits on may move it again while it has moved
+/// fewer times than this. Each move is to a machine that would answer it clearly sooner
+/// ([`offload_decision`]), so it does not come back by itself; this bounds it all the same.
+pub(crate) const MAX_HOPS: u8 = 3;
+
+/// Whether a request that was sent on `hops` times may be sent on again.
+pub(crate) fn moves_on(hops: u8) -> bool {
+    hops < MAX_HOPS
+}
+
 /// What ends the name of a request forwarded for a user key ([`super::keys::Role::User`]): the
 /// server that takes it gives it a user key's rights, whatever key or link it came with. It
 /// rides in the name, which every release passes on and gives back to cancel, so that a server
@@ -614,6 +630,9 @@ pub(crate) struct Plan {
     /// The request is a user key's: it goes only where the model is downloaded, and is
     /// forwarded as such.
     pub user: bool,
+    /// How many times the request was sent on before it came here ([`ApiRequest::hops`]; 1
+    /// for one another member forwarded without saying).
+    pub hops: u8,
     /// The request counted on the first machine of `order` from the moment it was chosen, so
     /// that requests arriving together do not all see it idle.
     first: Mutex<Option<KeyGuard>>,
@@ -629,6 +648,7 @@ impl Plan {
             key: self.key,
             auto: false,
             user: self.user,
+            hops: self.hops,
             first: Default::default(),
         }
     }
@@ -2179,12 +2199,14 @@ impl Peers {
     pub fn plan(self: &Arc<Self>, api: &Api, req: &ApiRequest, path: &str, user: bool) -> Option<Plan> {
         let list = self.peers();
         if !list.iter().any(|p| !p.is_gone())
-            || req.forwarded.is_some()
             || !req.method.eq_ignore_ascii_case("POST")
             || path.starts_with("/v1/videos")
             || path.starts_with("/v1/cluster/")
         {
             return None;
+        }
+        if req.forwarded.is_some() {
+            return self.plan_forwarded(api, req, path, user);
         }
         let name = super::requested_model(req)?;
         // What the members said a while ago is asked again first.
@@ -2206,6 +2228,7 @@ impl Peers {
                     key: None,
                     auto: false,
                     user,
+                    hops: 0,
                     first: Default::default(),
                 });
             }
@@ -2233,6 +2256,7 @@ impl Peers {
                 key: None,
                 auto: false,
                 user,
+                hops: 0,
                 first: Default::default(),
             });
         }
@@ -2373,7 +2397,32 @@ impl Peers {
             key,
             auto: false,
             user,
+            hops: 0,
             first: Mutex::new(first),
+        })
+    }
+
+    /// A request another server forwarded here: it runs here, as always. As a plan of this
+    /// machine (which [`Api::run_here`] watches: waiting here for a session, it may go on to a
+    /// machine that would answer it sooner, [`Peers::offload`]) when a member sent it over a
+    /// cluster link, it moved fewer than [`MAX_HOPS`] times, and it names a model listed here
+    /// (not a profile's, which lives in this machine's learn directory). None: as before, it
+    /// runs here and stays.
+    fn plan_forwarded(&self, api: &Api, req: &ApiRequest, path: &str, user: bool) -> Option<Plan> {
+        let hops = req.hops.max(1);
+        if req.cluster.is_none() || !moves_on(hops) || api.cluster.others() == 0 || activity::kind_of(path).is_none() {
+            return None;
+        }
+        let model = super::requested_model(req)?;
+        api.models.status().iter().find(|m| m.spec.id == model)?;
+        Some(Plan {
+            order: vec![0],
+            model,
+            key: None,
+            auto: false,
+            user,
+            hops,
+            first: Default::default(),
         })
     }
 
@@ -2476,6 +2525,7 @@ impl Peers {
             key: None,
             auto: true,
             user,
+            hops: 0,
             first: Default::default(),
         })
     }
@@ -2857,10 +2907,13 @@ impl Peers {
             format!("{path}?{}", req.query)
         };
         let auth = format!("Bearer {}", peer.key);
+        // (The times it was sent on, this one included: [`MAX_HOPS`].)
+        let hops = plan.hops.saturating_add(1).to_string();
         let mut headers = vec![
             ("Host", peer.addr.as_str()),
             ("Authorization", auth.as_str()),
             (FORWARDED, name.as_str()),
+            (HOPS, hops.as_str()),
         ];
         if let Some(ct) = &req.content_type {
             headers.push(("Content-Type", ct));
@@ -3225,6 +3278,10 @@ mod tests {
         assert_eq!(finish_step(11.0), finish_step(11.3));
         assert!(finish_step(10.0) < finish_step(14.0));
         assert_eq!(finish_step(f64::INFINITY), u16::MAX);
+        // A request is sent on at most MAX_HOPS times: by the member its client asked, then
+        // by the members it waited on.
+        assert_eq!((0..=4).map(moves_on).collect::<Vec<_>>(), [true, true, true, false, false]);
+        assert_eq!(MAX_HOPS, 3);
     }
 
     #[test]

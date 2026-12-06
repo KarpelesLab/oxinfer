@@ -559,8 +559,9 @@ lately comes after every other, whatever it has loaded
 request: this is how a model that is only in one member's cache is used from any member. A
 chat model that fits no member whole goes to the member the placement makes the front of a
 split (below). A model whose size no member knows (nobody has its files) is tried on the
-member that was asked first, as before. A request another member forwarded is never forwarded
-again.
+member that was asked first, as before. A request another member forwarded runs on the member
+it was sent to; only while it waits there for a session may it move on
+([below](#a-request-that-waits-and-more-copies-of-a-busy-model)).
 
 A model loaded on an older member is used before it is loaded afresh on a newer one (a load
 costs seconds to minutes and the conversation caches are there); loaded on both, the newer one
@@ -582,8 +583,15 @@ would end on each member that has the model loaded (the requests there, in round
 each step of distance: a link of 1 ms, 10 ms, 100 ms or beyond, reverse links being the far
 ones). It moves when that is at least 25% sooner, and never when it would start here within
 2 s. A request that has started (its session taken, anything of its answer sent) never moves.
-The member that got the request from its client decides; a request another member forwarded
-here does not move again. That member's model need not have been listed anywhere else when the
+The member the request waits on decides, the member that got it from its client or one it was
+sent to: a request is sent on at most three times in all (`X-Oxinfer-Hops`, counted by each
+member that sends it on: the first member sends it with 1; a member it arrives at with 3 keeps
+it), over a cluster link only (not one forwarded by a static peer), and not a profile's
+(`MODEL@PROFILE`, whose profile is on that member). Each move is to a member that ends it
+clearly sooner, so it does not come back by itself; the count bounds it all the same. The
+member that sent it on stays in the path: the answer passes through it, and a cancel there
+reaches the member that runs it. An older member does not send on a request it was sent, and
+ignores the count. That member's model need not have been listed anywhere else when the
 request came: a copy loaded later (by hand, or as below) is found at the next look.
 
 **More copies.** A member on which requests of a model it has loaded have waited for 20 s

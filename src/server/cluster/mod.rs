@@ -2074,7 +2074,7 @@ impl Cluster {
             self.heard(&peer);
             // (Not held between requests: an idle link does not keep a stopped server alive.)
             let Some(api) = self.api() else { return };
-            let (mut length, mut ct, mut session, mut forwarded, mut ua) = (0usize, None, None, None, None);
+            let (mut length, mut ct, mut session, mut forwarded, mut ua, mut hops) = (0usize, None, None, None, None, 0u8);
             for _ in 0..200 {
                 let mut h = String::new();
                 match r.by_ref().take(16 << 10).read_line(&mut h) {
@@ -2092,6 +2092,7 @@ impl Cluster {
                     "content-type" => ct = Some(v),
                     "x-session-id" => session = Some(v),
                     "x-oxinfer-forwarded" => forwarded = Some(v),
+                    "x-oxinfer-hops" => hops = v.parse().unwrap_or(u8::MAX),
                     "user-agent" => ua = Some(v),
                     _ => {}
                 }
@@ -2110,6 +2111,7 @@ impl Cluster {
             req.cluster = Some(peer.clone());
             req.session = session;
             req.forwarded = forwarded;
+            req.hops = hops;
             req.user_agent = ua;
             req.peer = from.map(|a| a.to_string());
             let out = if req.path.starts_with("/v1/") {

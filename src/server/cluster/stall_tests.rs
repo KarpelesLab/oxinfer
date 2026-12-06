@@ -545,6 +545,67 @@ fn waiting_requests_go_to_a_new_copy() {
     assert_eq!(forwarded_to(&a, &b), before);
 }
 
+/// A request another member sent here, which waits here for a session, moves on to a copy of
+/// the model that appears on a third member, as one taken from a client would; the request
+/// that runs stays.
+#[test]
+fn a_forwarded_request_moves_on() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let dir = tiny_chat("onward");
+    tidy.0.push(dir.clone());
+    let m = dir.display().to_string();
+    let mut make = |name: &str, opts: String| {
+        let d = state_dir(&format!("onward-{name}"));
+        tidy.0.push(d.clone());
+        node_in(d, &opts, |_| {})
+    };
+    // a lists nothing: what it is asked goes to b, which runs one request of m at a time.
+    let a = make("a", String::new());
+    let b = make("b", format!("model=m={m},device=cpu,parallel=1"));
+    let c = make("c", "auto_models=1".to_string());
+    b.join(&a);
+    c.join(&a);
+    wait_for("everyone sees everyone", || {
+        up(&a, &b) && up(&b, &a) && up(&a, &c) && up(&c, &a) && up(&b, &c) && up(&c, &b)
+    });
+    b.api.models.load_now("m", &mut |_| true).unwrap();
+    wait_for("a knows b has m", || knows_loaded(&a, &b, "m"));
+    hang(&b, stop_at(Point::Generate, 0, false));
+    let addr = a.addr();
+    let first = std::thread::spawn(move || chat(addr, "m", "first"));
+    wait_for("the first request has b's session", || {
+        b.api
+            .requests()
+            .iter()
+            .any(|r| r.stage != Stage::Queued && r.stage != Stage::Starting)
+    });
+    let addr = a.addr();
+    let waiting = std::thread::spawn(move || chat(addr, "m", "waiting"));
+    wait_for("a request a sent waits on b", || {
+        b.api.requests().iter().any(|r| r.stage == Stage::Queued && r.origin.is_some())
+    });
+    // c loads a copy: the request that waits on b goes there, sent on by b.
+    let (status, out) = post(
+        c.addr(),
+        "/v1/cluster/models/load",
+        json!({"model": m, "id": "m", "options": "device=cpu,parallel=1", "member": "self"}),
+    );
+    assert_eq!(status, 200, "{out}");
+    wait_loaded(&c, "m");
+    let (status, out) = waiting.join().unwrap();
+    assert_eq!(status, 200, "{out}");
+    assert!(json_of(&out)["choices"][0]["message"]["content"].is_string(), "{out}");
+    assert_eq!(forwarded_to(&b, &c), 1, "b sent on the request it waited with");
+    assert_eq!(forwarded_to(&a, &c), 0, "a did not");
+    // The first is still b's, and ends there once let go.
+    hang(&b, None);
+    let (status, out) = first.join().unwrap();
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(forwarded_to(&b, &c), 1);
+    assert_eq!(forwarded_to(&a, &b), 2, "a sent both to b");
+}
+
 /// A model whose requests keep waiting on the one member that has it: that member has another
 /// load a copy, the requests that wait go there, and the copy is unloaded once idle.
 #[test]
