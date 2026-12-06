@@ -1097,6 +1097,12 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
             {
                 api.cluster.auto.mark_copy(id);
             }
+            // (A model another member moved here: not moved again for a while.)
+            if b.get("migrated").and_then(Value::as_bool) == Some(true)
+                && let Some(id) = out.get("id").and_then(Value::as_str).or_else(|| text(&b, "id"))
+            {
+                api.cluster.auto.mark_arrived(id);
+            }
             json_ok(out)
         }
         "node/unload" if post => json_ok(web::unload_here(api, &member("unload")?)?),

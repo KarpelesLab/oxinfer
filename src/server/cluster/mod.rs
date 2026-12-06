@@ -114,6 +114,9 @@ pub struct ClusterOptions {
     /// More addresses (`HOST` or `HOST:PORT`) to tell the other members this node is reachable
     /// at (key `cluster_advertise`, repeatable).
     pub advertise: Vec<String>,
+    /// Do not move a loaded model to a member much faster for it once that member is free
+    /// (key `cluster_migrate`, on by default: `cluster_migrate=0` sets this).
+    pub no_migrate: bool,
     /// For tests: the version and protocol range this node claims, and short intervals.
     #[doc(hidden)]
     pub version: Option<String>,
@@ -2953,6 +2956,8 @@ impl Cluster {
         node["tails"] = self.auto.tails_json();
         // (The models loaded here as copies another member asked for: [`auto::replicas`].)
         node["copies"] = self.auto.copies_json();
+        // (The models being moved from here to a member much faster for them: [`auto::migrate`].)
+        node["moving"] = self.auto.moving_json();
         // (The certificate of its HTTPS port: a member's word for it comes over the cluster's
         // own authenticated link.)
         node["tls"] = json!(api.tls().map(|t| t.brief()));

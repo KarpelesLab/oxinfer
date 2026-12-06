@@ -440,8 +440,8 @@ pub struct ServerOptions {
     /// [`watch::WatchOptions`] and docs/cluster.md.
     pub watch: watch::WatchOptions,
     /// The cluster this server is a member of (keys `cluster`, `cluster_listen`, `cluster_dir`,
-    /// `join`, `cluster_secret`, `cluster_advertise`): see [`cluster::ClusterOptions`] and
-    /// docs/cluster.md.
+    /// `join`, `cluster_secret`, `cluster_advertise`, `cluster_migrate`): see
+    /// [`cluster::ClusterOptions`] and docs/cluster.md.
     pub cluster: cluster::ClusterOptions,
     /// Serve the experimental `/v1/fhe` endpoints: inference over fully homomorphic encryption
     /// (key `fhe`, default off; docs/fhe.md). Only in a build with the `fhe` cargo feature: a
@@ -586,6 +586,7 @@ impl ServerOptions {
         "join",
         "cluster_secret",
         "cluster_advertise",
+        "cluster_migrate",
         "fhe",
         "fhe_insecure",
         "fhe_dir",
@@ -719,6 +720,7 @@ impl ServerOptions {
             "join" => self.cluster.join = opt_str(value),
             "cluster_secret" => self.cluster.secret = opt_str(value),
             "cluster_advertise" => self.cluster.advertise.extend(opt_str(value)),
+            "cluster_migrate" => self.cluster.no_migrate = !parse_bool(key, value)?,
             "config" => {
                 let text = std::fs::read_to_string(value).with_context(|| format!("config: {value}"))?;
                 let v: Value = serde_json::from_str(&text).with_context(|| format!("config: {value}"))?;

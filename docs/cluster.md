@@ -76,6 +76,7 @@ again like them (for two minutes when nobody answers there, as said
 | `--cluster-listen ADDR:PORT` | `cluster_listen` | where the cluster port listens |
 | `--cluster-advertise HOST[:PORT]` | `cluster_advertise` | one more address the others can reach this member at (repeatable) |
 | `--cluster-dir DIR` | `cluster_dir` | the state directory (default `~/.cache/oxinfer/cluster`) |
+| `--cluster-migrate 0` | `cluster_migrate` | do not move a loaded model to a much faster member ([below](#a-request-that-waits-and-more-copies-of-a-busy-model)); on by default |
 
 Each installation makes a secret of its own the first time it takes part. Joining replaces it
 with the cluster's: a machine is in one cluster at a time, and whoever holds a cluster's secret
@@ -565,8 +566,10 @@ it was sent to; only while it waits there for a session may it move on
 
 A model loaded on an older member is used before it is loaded afresh on a newer one (a load
 costs seconds to minutes and the conversation caches are there); loaded on both, the newer one
-is used. A loaded model is never moved by the placement, and a member where a load or a
-download of the model already runs is taken before any member that would start one.
+is used. A loaded model is not moved by a request (only by the member that has it, when a much
+faster member is free for it: [below](#a-request-that-waits-and-more-copies-of-a-busy-model)),
+and a member where a load or a download of the model already runs is taken before any member
+that would start one.
 
 ### A request that waits, and more copies of a busy model
 
@@ -608,6 +611,32 @@ state and unloads it once nobody used it for 10 minutes, while another member st
 model. Each figure is in `REPLICAS` (`src/server/cluster/auto.rs`) and `OFFLOAD`
 (`src/server/peer.rs`); none was measured: they are the order of a load and of an answer.
 
+**A loaded model moves to a much faster member.** A chat model loaded on a member (not split,
+not a copy another member asked for, not moved in the last 30 minutes) whose requests do not
+wait there (one may run) goes to a member that runs it at least **twice as fast**, once such a
+member is free for it: the one the placement ranks first ([below](#where-a-model-goes), the
+estimates on both sides: what was seen of the model where it is loaded is not compared with a
+guess elsewhere) among the members that run nothing, have the room without unloading a model
+in use or used in the last 10 minutes, and would be ready within 5 minutes. That holds for 2
+minutes without a break, with the same member, before anything is done. One member decides
+for a model: the one with the lowest node id among those that have it loaded, while no member
+loads it. The faster member is asked to load it; once it has, requests go there (the routing
+above takes the member that ends them first, and requests that wait move to it), and the copy
+on the slower member is unloaded as soon as no request of it runs or waits there: a request
+that started there ends there. Not loaded there within 10 minutes, the model stays where it
+was; loaded there, but the slower copy never free within 30 minutes more, both stay. A
+member lists the models it is moving under `moving` of its state (`{ID: node id}`), and a
+model moved to a member is not moved again from there for 30 minutes. Each figure is in
+`MIGRATE` (`src/server/cluster/auto.rs`): none was measured. It is on by default;
+`cluster_migrate=0` turns it off on a member (its models then stay; it may still receive
+others' models). It is on because it only ever unloads a model once another member has it
+loaded and nothing runs on it, it needs twice the speed by the placement's own estimates,
+and it waits 2 minutes before a move and 30 minutes between two moves of a model, so that a figure that moves a
+little does not move a model back and forth; what is not known is how close those estimates
+are on real machines ([what to check](#what-to-check-on-real-machines)): a member whose
+estimate is far above what it does takes models it then runs slower, which is what
+`cluster_migrate=0` is for.
+
 Checked by `offloading_a_waiting_request` (the decision: a request moves to a free copy when it
 would wait 20 s here; stays when it starts within 2 s, when the copy is as busy, or ten times
 slower; the third in a queue moves where the first would not; the nearer of two equal copies
@@ -620,7 +649,17 @@ waits there behind a held one stays there with a copy free elsewhere), and
 `a_model_in_demand_gets_another_copy` (the other member, which lists nothing and takes models
 on request, is made to load a copy while a request waits, the request is answered there, the
 copy is listed under `copies`, and is unloaded once idle; the tests' fast timing: 1.5 s of
-waiting, 3 s idle). Not checked on separate machines.
+waiting, 3 s idle), `a_forwarded_request_moves_on` (three servers of one process: the first
+lists nothing and sends what it is asked to the second, which runs one request of the model
+at a time; a request it sent waits there behind one held by the tests' hook; once the third
+loads a copy, the second sends the waiting request on to it, where it is answered, and the
+held one ends on the second) and `a_loaded_model_moves_to_a_much_faster_member` (two servers
+of one process, the second taken by the tests to run any model 10 times as fast as its
+hardware says (`place::TEST_SPEEDS`): at 1.5 times nothing moves, nor at 10 times with
+`cluster_migrate=0`; at 10 times the second loads the model while a request runs on the
+first, the first keeps its copy until that request ends, then unloads it, the next request
+asked of the first goes to the second, and nothing moves back; the tests' fast timing: 1.5 s
+to settle). Not checked on separate machines.
 
 ### Where a model goes
 
@@ -828,10 +867,11 @@ Not done, and not decided by this: members do not copy a model's files to one an
 member without the files always pays the hub's download; a pair one member of which lacks
 the files is listed (`by_hand`) and never chosen; an idle model is unloaded for a load only
 on the member the load goes to, by that member, as before (the placement counts what that
-costs, and nothing more); a loaded model is never moved to a better member that frees up
-later (the copies [above](#a-request-that-waits-and-more-copies-of-a-busy-model) add one
-where requests wait; none replaces a slower one: moving a model costs a load and its
-conversations' caches, and when that pays was not worked out); more than two members never
+costs, and nothing more); a loaded model moves to a better member that frees up later only
+when that member is twice as fast by these estimates and the model is lightly used
+([above](#a-request-that-waits-and-more-copies-of-a-busy-model)): moving a model costs a
+load and its conversations' caches, and when a smaller gain pays was not worked out; more
+than two members never
 share one model's layers. Tokens per second observed for a model are those of the
 member's current run (its best 10 s, all conversations of the model together): they are not
 kept across a restart.

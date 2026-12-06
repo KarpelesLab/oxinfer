@@ -606,6 +606,15 @@ pub(crate) struct Opt {
 /// and what the figure rests on. `mem`: the bytes of it that member would hold (a split's
 /// share), which is what has to fit a GPU.
 fn speed_on(m: &Model, n: &Node, mem: u64, p: &Policy) -> (f64, &'static str, Basis) {
+    #[cfg(test)]
+    if let Some(x) = test_speed(&n.id) {
+        let s = estimate_on(m, n, mem, p);
+        return (s.0 * x, s.1, s.2);
+    }
+    estimate_on(m, n, mem, p)
+}
+
+fn estimate_on(m: &Model, n: &Node, mem: u64, p: &Policy) -> (f64, &'static str, Basis) {
     let rates = n.cpu_rates.unwrap_or_else(|| advisor::guess_cpu_rates(n.cores));
     let cpu_basis = if n.cpu_rates.is_some() { Basis::Measured } else { Basis::Estimated };
     // (A discrete GPU whose memory models in use hold: the load would decline the device.)
@@ -1044,7 +1053,9 @@ fn split(m: &Model, nodes: &[Node], f: usize, w: usize, me: usize, horizon: f64,
 /// The order, which is the whole rule:
 ///
 /// 1. where it is **loaded** (a split's front included), then where a load of it **runs**: a
-///    loaded model is never moved, and a load in progress is joined, not started again;
+///    loaded model is not moved for a request (the member that has it moves it, by itself, to
+///    a much faster member that is free: `auto::migrate`), and a load in progress is joined,
+///    not started again;
 /// 2. the placements that can be done now on members that are not draining, by **cost**
 ///    (see the module): those within the class's tie of the best are equal, and among equals:
 ///    a member that has the **files**; one that need **unload** nothing; the **newest
@@ -1354,6 +1365,21 @@ pub(crate) fn speed_json() -> Value {
 /// nodes is taken to measure, whichever of the two reports it.
 #[cfg(test)]
 pub(crate) static TEST_LINKS: Mutex<Vec<(String, String, Link)>> = Mutex::new(Vec::new());
+
+/// For the cluster's tests, whose members are all the same machine: how many times as fast
+/// as its hardware says a node is taken to run any model.
+#[cfg(test)]
+pub(crate) static TEST_SPEEDS: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn test_speed(id: &str) -> Option<f64> {
+    TEST_SPEEDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(x, _)| x == id)
+        .map(|s| s.1)
+}
 
 #[cfg(test)]
 pub(crate) fn test_link(a: &str, b: &str) -> Option<Link> {

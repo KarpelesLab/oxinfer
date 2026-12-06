@@ -650,6 +650,78 @@ fn a_model_in_demand_gets_another_copy() {
     assert!(loaded(&a, "m"));
 }
 
+/// A model loaded on a member that another, idle one runs much faster: the other loads it, the
+/// request that runs on the first ends there, then the first unloads its copy, and what is
+/// asked of it goes to the other. Not with `cluster_migrate=0`, nor when the other is only a
+/// little faster.
+#[test]
+fn a_loaded_model_moves_to_a_much_faster_member() {
+    let _serial = serial();
+    let mut tidy = Tidy(Vec::new());
+    let dir = tiny_chat("migrate");
+    tidy.0.push(dir.clone());
+    let m = dir.display().to_string();
+    let mut make = |name: &str, opts: String| {
+        let d = state_dir(&format!("migrate-{name}"));
+        tidy.0.push(d.clone());
+        node_in(d, &opts, |_| {})
+    };
+    let speed = |n: &Node, x: f64| super::super::place::TEST_SPEEDS.lock().unwrap().push((n.id(), x));
+    // Only a little faster (under the factor): nothing moves.
+    let a = make("a", format!("model=m={m},device=cpu,parallel=1"));
+    let b = make("b", "auto_models=1".to_string());
+    speed(&b, 1.5);
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    a.api.models.load_now("m", &mut |_| true).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(loaded(&a, "m") && !loaded(&b, "m"));
+    drop((a, b));
+    // Much faster, but a may not move what it has.
+    let a = make("a2", format!("cluster_migrate=0; model=m={m},device=cpu,parallel=1"));
+    let b = make("b2", "auto_models=1".to_string());
+    speed(&b, 10.0);
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    a.api.models.load_now("m", &mut |_| true).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(loaded(&a, "m") && !loaded(&b, "m"));
+    drop((a, b));
+    // Much faster: it moves, after the request that runs on a.
+    let a = make("a3", format!("model=m={m},device=cpu,parallel=1"));
+    let b = make("b3", "auto_models=1".to_string());
+    speed(&b, 10.0);
+    b.join(&a);
+    wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
+    a.api.models.load_now("m", &mut |_| true).unwrap();
+    hang(&a, stop_at(Point::Generate, 0, false));
+    let addr = a.addr();
+    let first = std::thread::spawn(move || chat(addr, "m", "first"));
+    wait_for("the first request runs on a", || {
+        a.api
+            .requests()
+            .iter()
+            .any(|r| r.peer.is_none() && r.stage != Stage::Queued && r.stage != Stage::Starting)
+    });
+    wait_for("b loads m", || loaded(&b, "m"));
+    assert_eq!(a.cluster()["moving"]["m"], json!(b.id()));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(loaded(&a, "m"), "a keeps it while its request runs");
+    hang(&a, None);
+    let (status, out) = first.join().unwrap();
+    assert_eq!(status, 200, "{out}");
+    wait_for("a unloads its copy", || !loaded(&a, "m"));
+    assert_eq!(a.cluster()["moving"], json!({}));
+    wait_for("a knows", || knows_loaded(&a, &b, "m"));
+    let before = forwarded_to(&a, &b);
+    let (status, out) = chat(a.addr(), "m", "after");
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(forwarded_to(&a, &b), before + 1, "what is asked of a goes to b");
+    // b does not send it back (it is the faster), nor anywhere else.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(loaded(&b, "m") && !loaded(&a, "m"));
+}
+
 /// A member whose port answers one probe in two: the reverse links it was asked for stay while
 /// that goes on, neither side says by turns that it keeps them and that it does not, and a
 /// request in flight over them ends well.

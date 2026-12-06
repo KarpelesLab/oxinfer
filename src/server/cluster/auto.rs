@@ -117,6 +117,15 @@ struct State {
     decided: BTreeMap<String, Instant>,
     /// Models loaded here as a copy another member asked for: unloaded when idle.
     copies: BTreeMap<String, Instant>,
+    /// Models loaded here because another member moved them here ([`migrate`]), and when.
+    arrived: BTreeMap<String, Instant>,
+    /// Models loaded here that a member much faster for them could take, that member and
+    /// since when it could without a break ([`migrate`]).
+    could_move: BTreeMap<String, (String, Instant)>,
+    /// Models being moved from here: to which member, since when.
+    moving: BTreeMap<String, (String, String, Instant)>,
+    /// Models this member last moved, and when.
+    moved: BTreeMap<String, Instant>,
 }
 
 /// The automatic side of a [`Cluster`].
@@ -226,6 +235,23 @@ impl Auto {
     /// unloaded once idle while another member has it.
     pub fn mark_copy(&self, id: &str) {
         lock(&self.st).copies.insert(id.to_string(), Instant::now());
+    }
+
+    /// Model `id` was loaded here because another member moved it here ([`migrate`]): it is
+    /// not moved again for a while.
+    pub fn mark_arrived(&self, id: &str) {
+        lock(&self.st).arrived.insert(id.to_string(), Instant::now());
+    }
+
+    /// The models being moved from here, for the advertisement: `{id: member}`.
+    pub fn moving_json(&self) -> Value {
+        json!(
+            lock(&self.st)
+                .moving
+                .iter()
+                .map(|(id, (to, ..))| (id.clone(), json!(to)))
+                .collect::<serde_json::Map<_, _>>()
+        )
     }
 
     /// The models loaded here as copies, for the advertisement.
@@ -838,6 +864,7 @@ pub(crate) fn tick(c: &Arc<Cluster>, api: &Arc<Api>) {
         }
     }
     replicas(c, api);
+    migrate(c, api);
     upgrade(c, api);
 }
 
@@ -996,15 +1023,9 @@ fn replicas(c: &Arc<Cluster>, api: &Arc<Api>) {
     }
 }
 
-/// Where another copy of the loaded model `m` goes ([`replicas`]): the member, its name, and
-/// the placement's words for it.
-fn copy_target(
-    c: &Cluster,
-    api: &Api,
-    m: &registry::EntryStatus,
-    members: &[(String, Value)],
-    r: &Replicas,
-) -> Option<(String, String, String)> {
+/// The loaded model `m` and the members that are up and not draining, as the placement sees
+/// them ([`place::rank`]): this member first.
+fn placement_of(c: &Cluster, api: &Api, m: &registry::EntryStatus, members: &[(String, Value)]) -> (place::Model, Vec<place::Node>) {
     let id = &m.spec.id;
     let mine = peer::node_json(api);
     let mut me = place::Node::of(&c.node_id(), &mine, true).with_entry(model_entry(&mine, id), &mine, id);
@@ -1050,6 +1071,19 @@ fn copy_target(
     let fetched = registry::auto_name(super::super::web::base_of(&m.spec.source));
     let mut about = place::Model::new(&m.spec.source, Some("chat"), &m.spec.options, files, need, fetched);
     about.arch = m.details.as_ref().and_then(|d| d.model_type.clone());
+    (about, nodes)
+}
+
+/// Where another copy of the loaded model `m` goes ([`replicas`]): the member, its name, and
+/// the placement's words for it.
+fn copy_target(
+    c: &Cluster,
+    api: &Api,
+    m: &registry::EntryStatus,
+    members: &[(String, Value)],
+    r: &Replicas,
+) -> Option<(String, String, String)> {
+    let (about, nodes) = placement_of(c, api, m, members);
     let opts = place::rank(&about, &nodes, 0, place::Purpose::Load, &place::POLICY);
     let here = opts.iter().find(|o| o.at == 0 && o.with.is_none()).map_or(0.0, |o| o.speed);
     let pick = opts.iter().find(|o| {
@@ -1066,6 +1100,217 @@ fn copy_target(
     })?;
     let n = &nodes[pick.at];
     Some((n.id.clone(), n.name.clone(), pick.why.clone()))
+}
+
+/// The tunables of moving a loaded model to a member much faster for it ([`migrate`]).
+pub(crate) struct Migrate {
+    /// That member runs it at least this many times as fast as this one (the placement's
+    /// estimates on both, not what was seen here: one cost model for both sides).
+    pub factor: f64,
+    /// It could take it, the model being lightly used here, for this long without a break.
+    pub settle: Duration,
+    /// After a model was moved (from here, or here from elsewhere), it is not moved for this
+    /// long.
+    pub cooldown: Duration,
+    /// It is ready there within this many seconds (no long download).
+    pub max_ready_s: f64,
+    /// The copy there is loaded within this long, or the move is given up (it stays here).
+    pub patience: Duration,
+    /// Once it is, the copy here is unloaded as soon as no request of it runs or waits here;
+    /// after this long without such a moment, the move is given up (both copies stay).
+    pub unload_within: Duration,
+}
+
+pub(crate) const MIGRATE: Migrate = Migrate {
+    factor: 2.0,
+    settle: Duration::from_secs(120),
+    cooldown: Duration::from_secs(1800),
+    max_ready_s: 300.0,
+    patience: Duration::from_secs(600),
+    unload_within: Duration::from_secs(1800),
+};
+
+/// The same in the tests' fast mode.
+const MIGRATE_FAST: Migrate = Migrate {
+    settle: Duration::from_millis(1500),
+    cooldown: Duration::from_secs(30),
+    patience: Duration::from_secs(60),
+    unload_within: Duration::from_secs(60),
+    ..MIGRATE
+};
+
+/// A loaded model moves to a member that runs it much faster, once that member is free for it.
+///
+/// - A chat model loaded here (not split, not a copy another member asked for, not moved
+///   within [`Migrate::cooldown`]) whose requests do not wait here (at most one runs) may go
+///   to the member the placement ranks first among those that are idle, have room for it
+///   without unloading what is in use or was used lately, have it ready within
+///   [`Migrate::max_ready_s`] and run it [`Migrate::factor`] times as fast as here. That
+///   holds for [`Migrate::settle`] without a break, with the same member, before anything is
+///   done. One member decides for a model: the one with the lowest node id of those that have
+///   it loaded, while none loads it.
+/// - The member is asked to load it ([`super::models`]'s `node/load`, `migrated`). Requests go
+///   there by themselves once it is loaded (the routing takes the member that ends them first,
+///   and requests that wait here move to it: [`peer::Peers::offload`]).
+/// - Then the copy here is unloaded as soon as no request of it runs or waits here: a request
+///   that started here ends here. A copy that is not loaded there within
+///   [`Migrate::patience`] leaves the model here.
+///
+/// Off with `cluster_migrate=0`.
+fn migrate(c: &Arc<Cluster>, api: &Arc<Api>) {
+    if c.opts.no_migrate {
+        return;
+    }
+    let a = &c.auto;
+    let r = if c.opts.fast { &MIGRATE_FAST } else { &MIGRATE };
+    let status = api.models.status();
+    let members = members_up(c);
+    let reqs = api.activity.requests();
+    let of = |id: &str| {
+        reqs.iter()
+            .filter(|q| q.peer.is_none() && q.model.as_deref().is_some_and(|x| learn::base_model(x) == id))
+            .map(|q| q.stage)
+            .collect::<Vec<activity::Stage>>()
+    };
+    // The moves under way.
+    let moving: Vec<(String, (String, String, Instant))> = lock(&a.st).moving.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    for (id, (to, name, since)) in moving {
+        let done = |why: &str| {
+            if api.opts.log && !why.is_empty() {
+                eprintln!("[cluster: {id} to {name}: {why}]");
+            }
+            lock(&a.st).moving.remove(&id);
+        };
+        let Some(here) = status.iter().find(|m| m.spec.id == id && m.loaded) else {
+            done("");
+            continue;
+        };
+        let there = members
+            .iter()
+            .find(|(mid, _)| *mid == to)
+            .is_some_and(|(_, raw)| holding(raw, &id).is_some());
+        if !there {
+            if since.elapsed() > r.patience {
+                done("not loaded there in time; it stays here");
+            }
+            continue;
+        }
+        if here.busy || !of(&id).is_empty() {
+            if since.elapsed() > r.patience + r.unload_within {
+                done("still in use here; both copies stay");
+            }
+            continue;
+        }
+        // (A request that comes meanwhile keeps it: in use, it is not unloaded.)
+        if api.models.unload_waiting(&id, Duration::ZERO).unwrap_or(false) {
+            done("loaded there, unloaded here");
+        }
+    }
+    let me = c.node_id();
+    for m in status
+        .iter()
+        .filter(|m| m.loaded && m.split.is_none() && m.kind == Some(registry::Kind::Chat))
+    {
+        let id = &m.spec.id;
+        let calm = {
+            let st = lock(&a.st);
+            let recent = |t: Option<&Instant>| t.is_some_and(|t| t.elapsed() < r.cooldown);
+            !st.moving.contains_key(id) && !st.copies.contains_key(id) && !recent(st.arrived.get(id)) && !recent(st.moved.get(id))
+        };
+        let stages = of(id);
+        let light = !stages.contains(&activity::Stage::Queued) && stages.len() <= 1;
+        // One member decides: the lowest node id of those that have it loaded; none while a
+        // member loads it.
+        let first = !members
+            .iter()
+            .any(|(mid, raw)| mid.as_str() < me.as_str() && holding(raw, id).is_some());
+        let loading = members.iter().any(|(_, raw)| {
+            model_entry(raw, id).is_some_and(|e| {
+                e.get("loaded").and_then(Value::as_bool) != Some(true)
+                    && matches!(
+                        e.get("state").and_then(Value::as_str),
+                        Some("queued" | "waiting" | "downloading" | "loading")
+                    )
+            })
+        });
+        let target = (calm && light && first && !loading)
+            .then(|| migrate_target(c, api, m, &members, r))
+            .flatten();
+        let Some((to, name, why)) = target else {
+            lock(&a.st).could_move.remove(id);
+            continue;
+        };
+        let since = {
+            let mut st = lock(&a.st);
+            let e = st.could_move.entry(id.clone()).or_insert_with(|| (to.clone(), Instant::now()));
+            if e.0 != to {
+                *e = (to.clone(), Instant::now());
+            }
+            e.1
+        };
+        if since.elapsed() < r.settle {
+            continue;
+        }
+        {
+            let mut st = lock(&a.st);
+            st.could_move.remove(id);
+            st.moved.insert(id.clone(), Instant::now());
+            st.moving.insert(id.clone(), (to.clone(), name.clone(), Instant::now()));
+        }
+        if api.opts.log {
+            eprintln!("[cluster: {id} moves to {name}, which runs it much faster ({why}); unloaded here once loaded there]");
+        }
+        let body = json!({
+            "model": m.spec.source,
+            "id": id,
+            "options": m.spec.options.iter().filter(|(k, _)| k != "split_key").map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>(),
+            "migrated": true,
+        });
+        let api2 = api.clone();
+        let _ = std::thread::Builder::new().name("oxinfer-cluster-move".into()).spawn(move || {
+            if let Err(e) = super::models::ask(&api2, &to, "/v1/cluster/node/load", &body) {
+                eprintln!("[cluster: moving {} to {name}: {}]", body["id"].as_str().unwrap_or("?"), e.message);
+            }
+            api2.peers.nudge();
+        });
+    }
+}
+
+/// Where the loaded model `m` would run [`Migrate::factor`] times as fast as here
+/// ([`migrate`]): the member, its name, and the placement's words for it.
+fn migrate_target(
+    c: &Cluster,
+    api: &Api,
+    m: &registry::EntryStatus,
+    members: &[(String, Value)],
+    r: &Migrate,
+) -> Option<(String, String, String)> {
+    let (about, mut nodes) = placement_of(c, api, m, members);
+    // (Estimates on both sides: what was seen here is not compared with a guess there.)
+    for n in &mut nodes {
+        n.observed = None;
+    }
+    let opts = place::rank(&about, &nodes, 0, place::Purpose::Load, &place::POLICY);
+    let here = opts.iter().find(|o| o.at == 0 && o.with.is_none())?.speed;
+    let pick = opts.iter().find(|o| {
+        let n = &nodes[o.at];
+        o.at != 0
+            && o.feasible
+            && !o.manual
+            && o.with.is_none()
+            && !n.loaded
+            && !n.loading
+            && n.requests == 0
+            && o.evict <= n.evictable.saturating_sub(n.recent)
+            && o.ready_s <= r.max_ready_s
+            && o.speed >= here * r.factor
+    })?;
+    let n = &nodes[pick.at];
+    Some((
+        n.id.clone(),
+        n.name.clone(),
+        format!("{:.0} tok/s there, {here:.0} here; {}", pick.speed, pick.why),
+    ))
 }
 
 /// A member that sees a newer oxinfer in the cluster, or whose own release check found a newer
