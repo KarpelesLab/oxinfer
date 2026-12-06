@@ -274,6 +274,41 @@ after. Of the 2.2 s: 0.8 s to the loaded model, 0.3 s of graph (its other weight
 s for the experts, 0.2 s of plans and 0.15 s of prefill; the process's exit takes 0.7 s more. A
 first run after the file left the page cache reads it from storage instead (35 s here).
 
+**Later on December 6** (the same card, builds without LTO, "before" being the tree after the
+above). The multi-token int8 matvecs of the GGUF formats (`mvqt_K`: Q8_0 here, the dense
+matrices) load and unpack a row's block of weights once for all the step's tokens instead of
+once per token, and the native-format ones (the bf16 matrices) read each token's values once
+for all their rows. Device time of a 4-token verification summed per kind of op
+(`OXINFER_CUDA_DECODE_TRACE=2`, now an event after each op instead of a synchronization): the
+GGUF matvecs 5970 -> 5092 us (4023 in a one-token step), the bf16 ones 553 -> 324, the step 13.9
+-> 12.8 ms; the routed experts (2500 against 1268 us, each token's experts read for it) and the
+Gated DeltaNet rule (505 against 235) are most of the rest of the difference. The median
+verification of each length, `--mtp-fixed --draft-tokens 1..7`, 128 tokens of the code reply:
+8.2, 9.5, 12.6, 14.4, 15.5, 16.8 and 17.8 ms against 6.64 for a plain step (8.9 to 19.0 before;
+the prior of MTP's cost policy, `spec_cost::CUDA`, now these). 128 tokens, greedy, prompt lookup
+off, two runs each, tok/s:
+
+| | code | prose |
+|---|---|---|
+| before, `--device cuda` | 122.3, 152.6 | 115.7, 152.3 |
+| before, + MTP | 158.9, 178.9 | 129.8, 135.9 |
+| after, `--device cuda` | 152.0, 152.7 | 151.6, 152.1 |
+| after, + MTP | 191.4, 193.2 | 132.3, 136.0 |
+
+(The first "before" runs ran while the machine was busier.) On prose MTP still loses: in the
+rounds it drafts one token (about 55% of them accepted), drafting takes 0.8 to 1.3 ms and
+verifying 8.1 to 8.6 ms, and a rejected draft adds a rewind of 1.55 ms (the recurrent states
+restored and their kept tokens replayed, then the states copied down to the host), against 6.5
+ms for a plain step.
+
+Start-up and exit: the routed experts now go up on a thread of their own while the prefill and
+decode plans build their graphs (0.21-0.26 s), and at exit the mapped files' page tables are
+dropped across 16 threads before they are unmapped (unmapping the 35 GB took 0.68-0.74 s on one
+thread) while the model is left to the process's end (dropping it, its device buffers freed
+one by one, took 0.1 s). The code prompt, `--max-tokens 1`, three runs each: the first token
+2.24-2.59 s after the start before, 2.09-2.18 s after; from the reply to the process's end
+0.66-0.67 s before, 0.22-0.23 s after; the whole run 2.91-3.26 s before, 2.31-2.40 s after.
+
 Agreement with the CPU path, same machine:
 
 - `OXINFER_GPU_DECODE_CHECK=1` (each CUDA step also run on the CPU from the same session, then

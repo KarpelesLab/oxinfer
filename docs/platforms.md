@@ -243,6 +243,32 @@ RTX 5080, Qwen3.5-9B `--quant q4` with MTP decodes at 146-148 tok/s on code agai
 plainly, and on prose the policy decodes plainly (120-121, its rounds not chained on the device
 as plain decoding's are).
 
+The multi-token matvecs of oxinfer's own formats then read each weight once for a step's tokens
+in practice, not only in name: the Q4 ones had re-read the step's values from their shared tile
+once per row and token and unpacked each nibble once per token (a pass of 2 tokens cost 1.63
+one-token matvecs on the RTX 5080, of 4 tokens 2.53). They now take a kernel per token count (2,
+4, 8), the tile laid out without bank conflicts and filled for the next block of columns while
+this one is read, each nibble unpacked once for all the tokens; the Q8 and bf16 ones read each
+token's values once for all their rows. Each token's sums are still its one-token step's, bit
+for bit (`decode_matvecs_match_definition_and_each_other`; `tests/cuda_qwen4.rs` compares the
+logits of passes of 2 to 7 tokens with one-token steps' in bf16, Q8 and Q4). A 12288 x 4096 Q4
+matrix (8 copies taken in turn, `decode_matvec_bench`), 2 / 3 / 4 tokens against one: RTX 5080
+1.63 / 2.02 / 2.53 -> 1.24 / 1.40 / 1.57; RTX PRO 6000 1.41 / 1.55 / 1.70 after (4096 x 12288:
+0.98 / 1.12 / 1.22). Q8 at 2 / 4 tokens 1.48 / 1.81 -> 1.18 / 1.34, bf16 1.46 / 1.63 -> 1.15 /
+1.19 (RTX PRO 6000). 128 tokens (the 27B's code reply ends at 105), greedy, prompt lookup off, two
+runs each (December 6):
+
+| | code, plain | code + MTP | prose, plain | prose + MTP |
+|---|---|---|---|---|
+| RTX 5080, Qwen3.5-9B `--quant q4`, before | 131.9, 132.5 | 154.9, 149.0 | 133.2, 131.4 | 122.0, 121.6 |
+| after | 131.6, 131.2 | 187.1, 184.1 | 132.0, 131.1 | 133.5, 130.6 |
+| RTX PRO 6000, Qwen3.8-27B `--quant q4`, before | 67.2, 67.6 | 102.9, 103.7 | 67.3, 67.7 | 63.6, 64.2 |
+| after | 66.9, 67.2 | 138.1, 141.3 | 66.3, 67.1 | 75.7, 74.4 |
+
+With prose MTP now breaks even on the 9B (57% of the drafts accepted, 1.5 tokens per forward)
+and wins on the 27B (44-52%, 1.6-1.7). Qwen4-35B-A3B (GGUF, its routed experts read per token):
+[Qwen4](qwen4.md#cuda-decoding).
+
 GGUF routed experts are read as stored (tables of the experts' matrices, the router's top k on
 the device), and Qwen4-Exp's ops (hyper-connections, n-gram gate, QSA indexer and its sparse
 attention) have kernels: Qwen4-35B-A3B UD-Q4_K_M decodes at 88-132 tok/s on an RTX PRO 6000
