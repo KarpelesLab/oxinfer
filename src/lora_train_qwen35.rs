@@ -30,16 +30,15 @@ use crate::qwen::{Attn, Gdn};
 /// several chunks).
 const CHUNK: usize = if cfg!(test) { 8 } else { 64 };
 
-/// The most bytes of layer records an episode's forward keeps for the backward (default 4 GB,
-/// `OXINFER_TRAIN_RECORD_GB`); longer episodes run each layer again in the backward instead.
+/// The most bytes of layer records an episode's forward keeps for the backward: an eighth of the
+/// machine's memory, within 1-16 GB (4 GB when it is unknown), or `OXINFER_TRAIN_RECORD_GB`;
+/// longer episodes run each layer again in the backward instead.
 fn record_budget() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
-        let gb = std::env::var("OXINFER_TRAIN_RECORD_GB")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(4.0);
-        (gb.max(0.0) * 1e9) as usize
+        let auto = crate::platform::total_memory().map_or(4e9, |m| (m as f64 / 8.0).clamp(1e9, 16e9));
+        let gb = std::env::var("OXINFER_TRAIN_RECORD_GB").ok().and_then(|v| v.parse::<f64>().ok());
+        gb.map_or(auto, |g| g.max(0.0) * 1e9) as usize
     })
 }
 
