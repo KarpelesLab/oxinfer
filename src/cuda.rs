@@ -338,6 +338,23 @@ pub struct KernelNodeParams {
     ctx: *mut c_void,
 }
 
+impl KernelNodeParams {
+    /// A launch of `f` with `shmem` bytes of dynamic shared memory; `params` point at each
+    /// kernel argument, whose values are read when the node is added.
+    pub(crate) fn new(f: *mut c_void, grid: (u32, u32, u32), block: u32, shmem: u32, params: *mut *mut c_void) -> Self {
+        KernelNodeParams {
+            func: f,
+            grid: [grid.0, grid.1, grid.2],
+            block: [block, 1, 1],
+            shmem,
+            params,
+            extra: std::ptr::null_mut(),
+            kern: std::ptr::null_mut(),
+            ctx: std::ptr::null_mut(),
+        }
+    }
+}
+
 std::thread_local! {
     /// While a decode plan records a step as a CUDA graph (`graph_begin`): the graph and its last
     /// node; launches on this thread become nodes after it instead of running.
@@ -1468,16 +1485,7 @@ impl CudaBackend {
     fn launch_shm(&self, f: *mut c_void, grid: (u32, u32, u32), block: u32, shmem: u32, params: &mut [*mut c_void]) -> bool {
         if let Some((g, last)) = GRAPH_REC.get() {
             // Recording: a node after the last one (its argument values copied now).
-            let p = KernelNodeParams {
-                func: f,
-                grid: [grid.0, grid.1, grid.2],
-                block: [block, 1, 1],
-                shmem,
-                params: params.as_mut_ptr(),
-                extra: std::ptr::null_mut(),
-                kern: std::ptr::null_mut(),
-                ctx: std::ptr::null_mut(),
-            };
+            let p = KernelNodeParams::new(f, grid, block, shmem, params.as_mut_ptr());
             let mut node = std::ptr::null_mut();
             let n = (!last.is_null()) as usize;
             let ok = unsafe { self.cu.cuGraphAddKernelNode_v2(&mut node, g, &last, n, &p) } == Some(0);

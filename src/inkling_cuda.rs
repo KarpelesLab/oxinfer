@@ -52,8 +52,10 @@ dlsym::library! {
             pub fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: u64, bytes: usize, stream: *mut c_void) -> c_int;
             pub fn cuMemcpyDtoDAsync_v2(dst: u64, src: u64, bytes: usize, stream: *mut c_void) -> c_int;
             pub fn cuMemsetD8Async(dst: u64, v: u8, n: usize, stream: *mut c_void) -> c_int;
-            pub fn cuStreamBeginCapture_v2(stream: *mut c_void, mode: c_int) -> c_int;
-            pub fn cuStreamEndCapture(stream: *mut c_void, graph: *mut *mut c_void) -> c_int;
+            pub fn cuGraphCreate(graph: *mut *mut c_void, flags: u32) -> c_int;
+            pub fn cuGraphAddMemcpyNode(
+                node: *mut *mut c_void, graph: *mut c_void, deps: *const *mut c_void, n: usize, p: *const Memcpy3d, ctx: *mut c_void,
+            ) -> c_int;
             pub fn cuGraphInstantiateWithFlags(exec: *mut *mut c_void, graph: *mut c_void, flags: u64) -> c_int;
             pub fn cuGraphLaunch(exec: *mut c_void, stream: *mut c_void) -> c_int;
             pub fn cuGraphExecDestroy(exec: *mut c_void) -> c_int;
@@ -80,6 +82,42 @@ dlsym::library! {
 }
 
 type F = *mut c_void;
+
+/// `CUDA_MEMCPY3D`, for a copy between two device buffers in a graph.
+#[repr(C)]
+pub struct Memcpy3d {
+    src_x: usize,
+    src_y: usize,
+    src_z: usize,
+    src_lod: usize,
+    src_type: u32,
+    src_host: *const c_void,
+    src_dev: u64,
+    src_array: *mut c_void,
+    reserved0: *mut c_void,
+    src_pitch: usize,
+    src_height: usize,
+    dst_x: usize,
+    dst_y: usize,
+    dst_z: usize,
+    dst_lod: usize,
+    dst_type: u32,
+    dst_host: *mut c_void,
+    dst_dev: u64,
+    dst_array: *mut c_void,
+    reserved1: *mut c_void,
+    dst_pitch: usize,
+    dst_height: usize,
+    width: usize,
+    height: usize,
+    depth: usize,
+}
+
+std::thread_local! {
+    /// While [`Engine::capture`] records a pass into a graph: the graph, its last node, and
+    /// whether every node went in; launches and copies on this thread become nodes after it.
+    static REC: std::cell::Cell<Option<(F, F, bool)>> = const { std::cell::Cell::new(None) };
+}
 
 /// Pointers to the kernel arguments, for `cuLaunchKernel` (in one statement with the launch, so
 /// temporaries outlive it).
@@ -1750,6 +1788,14 @@ impl Engine {
 
     /// Launches `f` on the engine's stream.
     fn go(&self, f: F, grid: (u32, u32, u32), block: u32, args: &mut [*mut c_void]) {
+        if let Some((g, last, ok)) = REC.get() {
+            // Recording: a node after the last one (the argument values read now).
+            let p = crate::cuda::KernelNodeParams::new(f, (grid.0.max(1), grid.1.max(1), grid.2.max(1)), block, 0, args.as_mut_ptr());
+            let mut node = std::ptr::null_mut();
+            let added = ok && unsafe { self.cu.cuGraphAddKernelNode_v2(&mut node, g, &last, (!last.is_null()) as usize, &p) } == Some(0);
+            REC.set(Some((g, if added { node } else { last }, added)));
+            return;
+        }
         let ev = self.prof.as_ref().map(|_| {
             let (mut a, mut b) = (std::ptr::null_mut(), std::ptr::null_mut());
             unsafe {
@@ -1841,6 +1887,45 @@ impl Engine {
     }
 
     fn copy(&self, dst: u64, src: u64, floats: usize) {
+        if let Some((g, last, ok)) = REC.get() {
+            const DEVICE: u32 = 2; // CU_MEMORYTYPE_DEVICE
+            let bytes = floats * 4;
+            let p = Memcpy3d {
+                src_x: 0,
+                src_y: 0,
+                src_z: 0,
+                src_lod: 0,
+                src_type: DEVICE,
+                src_host: std::ptr::null(),
+                src_dev: src,
+                src_array: std::ptr::null_mut(),
+                reserved0: std::ptr::null_mut(),
+                src_pitch: bytes,
+                src_height: 1,
+                dst_x: 0,
+                dst_y: 0,
+                dst_z: 0,
+                dst_lod: 0,
+                dst_type: DEVICE,
+                dst_host: std::ptr::null_mut(),
+                dst_dev: dst,
+                dst_array: std::ptr::null_mut(),
+                reserved1: std::ptr::null_mut(),
+                dst_pitch: bytes,
+                dst_height: 1,
+                width: bytes,
+                height: 1,
+                depth: 1,
+            };
+            let mut node = std::ptr::null_mut();
+            let added = ok
+                && unsafe {
+                    self.x
+                        .cuGraphAddMemcpyNode(&mut node, g, &last, (!last.is_null()) as usize, &p, self.ctx)
+                } == 0;
+            REC.set(Some((g, if added { node } else { last }, added)));
+            return;
+        }
         unsafe { self.x.cuMemcpyDtoDAsync_v2(dst, src, floats * 4, self.stream) };
     }
 
@@ -2902,7 +2987,13 @@ impl Engine {
         Some(out)
     }
 
-    /// Captures a pass of `t` tokens as a graph.
+    /// Records a pass of `t` tokens as a graph: its launches and copies added as nodes one after
+    /// the other, not captured from the stream. A stream capture fails when another thread
+    /// synchronizes the context meanwhile (`cuCtxSynchronize`, which the backend's matmuls and
+    /// the decode plans call: it waits for the capturing stream too), and so does that thread's
+    /// call: on a DGX Spark, `lora_side_paths_match_the_cpu_and_switch_per_pass` beside the
+    /// backend's tests failed with launch error 901 (capture invalidated) and took one of them
+    /// with it in about one run in three.
     #[allow(clippy::too_many_arguments)]
     fn capture(
         &self,
@@ -2914,15 +3005,16 @@ impl Engine {
         ls: &LoraSet,
         lo: &LoraPass,
     ) -> Option<(F, F)> {
-        unsafe {
-            if self.x.cuStreamBeginCapture_v2(self.stream, 1) != 0 {
-                return None;
-            }
-        }
-        self.pass(m, ar, ds, t, capture, ls, lo);
         let mut g = std::ptr::null_mut();
-        if unsafe { self.x.cuStreamEndCapture(self.stream, &mut g) } != 0 || g.is_null() {
-            debug("graph capture failed");
+        if unsafe { self.x.cuGraphCreate(&mut g, 0) } != 0 || g.is_null() {
+            return None;
+        }
+        REC.set(Some((g, std::ptr::null_mut(), true)));
+        self.pass(m, ar, ds, t, capture, ls, lo);
+        let (_, last, ok) = REC.take().expect("inkling cuda: recording");
+        if !ok || last.is_null() {
+            unsafe { self.x.cuGraphDestroy(g) };
+            debug("graph recording failed");
             return None;
         }
         let mut exec = std::ptr::null_mut();
