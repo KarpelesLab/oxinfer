@@ -68,25 +68,49 @@ fn dot_n<T: KvElem, const G: usize>(q: &[&[f32]; G], k: &[T]) -> [f32; G] {
     })
 }
 
+/// Whether the NEON kernels take `T` (f32, or f16 widened by FCVTL); other value types keep
+/// the portable loops.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn neon_kv<T: KvElem>() -> bool {
+    T::F32 || std::any::TypeId::of::<T>() == std::any::TypeId::of::<half::f16>()
+}
+
+/// 4 values from `p`, widened (exactly).
+///
+/// # Safety
+/// [`neon_kv`] holds for `T`; `p` covers 4 values.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn ld4<T: KvElem>(p: *const T) -> std::arch::aarch64::float32x4_t {
+    // SAFETY: per the contract (T is f32 when `T::F32`, else f16).
+    unsafe {
+        if T::F32 {
+            std::arch::aarch64::vld1q_f32(p as *const f32)
+        } else {
+            crate::kernels::simd::f16x4_to_f32(p as *const u16)
+        }
+    }
+}
+
 /// The 8 lane sums `acc[g][j] = sum_i q[g][8 i + j] k[8 i + j]` (in order of `i`, a multiply
 /// then an add, as [`dot`]); every `qp[g]` points to `kc.len()` chunks.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn lanes<T: KvElem, const G: usize>(qp: &[*const [f32; 8]; G], kc: &[[T; 8]]) -> [[f32; 8]; G] {
     use std::arch::aarch64::*;
-    if !T::F32 {
+    if !neon_kv::<T>() {
         return lanes_portable(qp, kc);
     }
-    // SAFETY: T is f32.
-    let kc = unsafe { std::slice::from_raw_parts(kc.as_ptr() as *const [f32; 8], kc.len()) };
-    // SAFETY: NEON is baseline on aarch64; the pointers cover `kc.len()` chunks (caller).
+    // SAFETY: NEON is baseline on aarch64; T is f32 or f16 (checked); the pointers cover
+    // `kc.len()` chunks (caller).
     unsafe {
         let z = vdupq_n_f32(0.0);
         let mut lo = [z; G];
         let mut hi = [z; G];
         for (i, k8) in kc.iter().enumerate() {
-            let k0 = vld1q_f32(k8.as_ptr());
-            let k1 = vld1q_f32(k8.as_ptr().add(4));
+            let k0 = ld4(k8.as_ptr());
+            let k1 = ld4(k8.as_ptr().add(4));
             for g in 0..G {
                 let qg = qp[g].add(i) as *const f32;
                 lo[g] = vaddq_f32(lo[g], vmulq_f32(vld1q_f32(qg), k0));
@@ -165,13 +189,18 @@ pub(crate) fn score_rows<'k, T: KvElem>(
     out: &mut [f32],
 ) {
     let len = keys.len();
-    #[allow(unused_mut)]
-    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if crate::kernels::simd::avx512() {
+    let done = if crate::kernels::simd::avx512() {
         // SAFETY: AVX-512F (and so AVX2 and F16C) was detected.
-        done = unsafe { score_rows_avx512(q, keys.clone(), key, scale, out) };
-    }
+        unsafe { score_rows_avx512(q, keys.clone(), key, scale, out) }
+    } else {
+        0
+    };
+    // SAFETY: NEON is baseline on aarch64.
+    #[cfg(target_arch = "aarch64")]
+    let done = unsafe { score_rows_neon(q, keys.clone(), key, scale, out) };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let done = 0;
     let mut s = [0f32; 8];
     for (b, qb) in q.chunks(8).enumerate() {
         for (jj, j) in keys.clone().enumerate().skip(done) {
@@ -289,6 +318,92 @@ unsafe fn score_rows_avx512<'k, T: KvElem>(
                 h += r;
             }
             jj += 16;
+        }
+        jj
+    }
+}
+
+/// The whole groups of 4 keys of [`score_rows`] with NEON, in the same bits; returns the keys
+/// done (the rest is the caller's). Each key keeps [`dot`]'s 8 lanes (two registers, a multiply
+/// then an add, in order), two heads at a time; the lane sums of 4 keys are transposed so that
+/// adding the lanes in order runs on the 4 keys at once. Widths of a multiple of 8, f32 or f16
+/// keys only (0 otherwise).
+///
+/// # Safety
+/// None beyond NEON (baseline on aarch64).
+#[cfg(target_arch = "aarch64")]
+unsafe fn score_rows_neon<'k, T: KvElem>(
+    q: &[&[f32]],
+    keys: Range<usize>,
+    key: &dyn Fn(usize) -> &'k [T],
+    scale: Option<f32>,
+    out: &mut [f32],
+) -> usize {
+    use std::arch::aarch64::*;
+    let (len, hd) = (keys.len(), q.first().map_or(0, |r| r.len()));
+    if !neon_kv::<T>() || hd == 0 || !hd.is_multiple_of(8) || len < 4 {
+        return 0;
+    }
+    assert!(q.iter().all(|r| r.len() == hd) && out.len() >= q.len() * len);
+    let chunks = hd / 8;
+    /// `[key][lane]` to `[lane][key]`.
+    #[inline(always)]
+    unsafe fn transpose(a: [float32x4_t; 4]) -> [float32x4_t; 4] {
+        // SAFETY: NEON is baseline.
+        unsafe {
+            let (t0, t1) = (vtrn1q_f32(a[0], a[1]), vtrn2q_f32(a[0], a[1]));
+            let (t2, t3) = (vtrn1q_f32(a[2], a[3]), vtrn2q_f32(a[2], a[3]));
+            let d = |x: float32x4_t| vreinterpretq_f64_f32(x);
+            let f = |x: float64x2_t| vreinterpretq_f32_f64(x);
+            [
+                f(vtrn1q_f64(d(t0), d(t2))),
+                f(vtrn1q_f64(d(t1), d(t3))),
+                f(vtrn2q_f64(d(t0), d(t2))),
+                f(vtrn2q_f64(d(t1), d(t3))),
+            ]
+        }
+    }
+    // SAFETY: NEON is baseline; T is f32 or f16 (checked); the key rows are checked to be `hd`
+    // long, the query rows and `out` above.
+    unsafe {
+        let mut jj = 0;
+        while jj + 4 <= len {
+            let kp: [*const T; 4] = std::array::from_fn(|i| {
+                let k = key(keys.start + jj + i);
+                assert_eq!(k.len(), hd);
+                k.as_ptr()
+            });
+            let mut h = 0;
+            while h < q.len() {
+                let r = (q.len() - h).min(2);
+                let z = vdupq_n_f32(0.0);
+                // lo / hi[g][p]: lanes 0-3 / 4-7 of key p, head h + g.
+                let (mut lo, mut hi) = ([[z; 4]; 2], [[z; 4]; 2]);
+                for i in 0..chunks {
+                    let k: [(float32x4_t, float32x4_t); 4] = std::array::from_fn(|p| (ld4(kp[p].add(8 * i)), ld4(kp[p].add(8 * i + 4))));
+                    for g in 0..r {
+                        let qq = q[h + g].as_ptr().add(8 * i);
+                        let (q0, q1) = (vld1q_f32(qq), vld1q_f32(qq.add(4)));
+                        for p in 0..4 {
+                            lo[g][p] = vaddq_f32(lo[g][p], vmulq_f32(q0, k[p].0));
+                            hi[g][p] = vaddq_f32(hi[g][p], vmulq_f32(q1, k[p].1));
+                        }
+                    }
+                }
+                for g in 0..r {
+                    let (a, b) = (transpose(lo[g]), transpose(hi[g]));
+                    let mut s = a[0];
+                    for x in [a[1], a[2], a[3], b[0], b[1], b[2], b[3]] {
+                        s = vaddq_f32(s, x);
+                    }
+                    if let Some(f) = scale {
+                        s = vmulq_f32(s, vdupq_n_f32(f));
+                    }
+                    vst1q_f32(out.as_mut_ptr().add((h + g) * len + jj), s);
+                }
+                h += r;
+            }
+            jj += 4;
         }
         jj
     }
@@ -545,15 +660,15 @@ static PHASE_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 unsafe fn weighted_rows<T: KvElem, const R: usize>(w: &[&[f32]; R], rows: &[Row], c0: usize, c1: usize, out: &[*mut f32; R]) {
     let mut c = c0;
     #[cfg(target_arch = "aarch64")]
-    while T::F32 && c + 16 <= c1 {
+    while neon_kv::<T>() && c + 16 <= c1 {
         use std::arch::aarch64::*;
-        // SAFETY: NEON is baseline on aarch64; bounds per the contract.
+        // SAFETY: NEON is baseline on aarch64; T is f32 or f16; bounds per the contract.
         unsafe {
             let z = vdupq_n_f32(0.0);
             let mut acc = [[z; 4]; R];
             for (j, p) in rows.iter().enumerate() {
-                let p = (p.0 as *const f32).add(c);
-                let v = [vld1q_f32(p), vld1q_f32(p.add(4)), vld1q_f32(p.add(8)), vld1q_f32(p.add(12))];
+                let p = (p.0 as *const T).add(c);
+                let v = [ld4(p), ld4(p.add(4)), ld4(p.add(8)), ld4(p.add(12))];
                 for r in 0..R {
                     let x = *w[r].get_unchecked(j);
                     for q in 0..4 {
@@ -568,6 +683,11 @@ unsafe fn weighted_rows<T: KvElem, const R: usize>(w: &[&[f32]; R], rows: &[Row]
             }
         }
         c += 16;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::simd::avx512() {
+        // SAFETY: AVX-512F was detected; bounds per the contract.
+        c = unsafe { weighted_rows_avx512::<T, R>(w, rows, c, c1, out, c0) };
     }
     #[cfg(target_arch = "x86_64")]
     if crate::kernels::simd::avx2() {
@@ -592,6 +712,76 @@ unsafe fn weighted_rows<T: KvElem, const R: usize>(w: &[&[f32]; R], rows: &[Row]
             unsafe { std::ptr::copy_nonoverlapping(acc[r].as_ptr(), out[r].add(c - c0), cn - c) };
         }
         c = cn;
+    }
+}
+
+/// The whole 16-column steps of [`weighted_rows`] from column `c` with AVX-512: a register of 16
+/// columns per head, half values widened as they load, a multiply then an add per key as the
+/// scalar loop (bit-identical); returns the first column not done.
+///
+/// # Safety
+/// The CPU has AVX-512F; otherwise as [`weighted_rows`], with `out[r]` starting at column `c0`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,f16c")]
+unsafe fn weighted_rows_avx512<T: KvElem, const R: usize>(
+    w: &[&[f32]; R],
+    rows: &[Row],
+    mut c: usize,
+    c1: usize,
+    out: &[*mut f32; R],
+    c0: usize,
+) -> usize {
+    // SAFETY: per the contract.
+    unsafe {
+        while c + 64 <= c1 {
+            weighted_cols_avx512::<T, R, 4>(w, rows, c, out, c0);
+            c += 64;
+        }
+        if c + 32 <= c1 {
+            weighted_cols_avx512::<T, R, 2>(w, rows, c, out, c0);
+            c += 32;
+        }
+        if c + 16 <= c1 {
+            weighted_cols_avx512::<T, R, 1>(w, rows, c, out, c0);
+            c += 16;
+        }
+    }
+    c
+}
+
+/// Columns `c..c + 16 V` of [`weighted_rows_avx512`] in one pass over the rows.
+///
+/// # Safety
+/// As [`weighted_rows_avx512`], with `c + 16 V <= c1`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,f16c")]
+#[inline]
+unsafe fn weighted_cols_avx512<T: KvElem, const R: usize, const V: usize>(
+    w: &[&[f32]; R],
+    rows: &[Row],
+    c: usize,
+    out: &[*mut f32; R],
+    c0: usize,
+) {
+    use std::arch::x86_64::*;
+    // SAFETY: per the contract.
+    unsafe {
+        let mut acc = [[_mm512_setzero_ps(); V]; R];
+        for (j, p) in rows.iter().enumerate() {
+            let p = (p.0 as *const T).add(c);
+            let v: [__m512; V] = std::array::from_fn(|i| T::ld16(p.add(16 * i)));
+            for r in 0..R {
+                let x = _mm512_set1_ps(*w[r].get_unchecked(j));
+                for i in 0..V {
+                    acc[r][i] = _mm512_add_ps(acc[r][i], _mm512_mul_ps(x, v[i]));
+                }
+            }
+        }
+        for r in 0..R {
+            for i in 0..V {
+                _mm512_storeu_ps(out[r].add(c - c0 + 16 * i), acc[r][i]);
+            }
+        }
     }
 }
 
@@ -665,7 +855,137 @@ mod tests {
         }
     }
 
-    /// `score_rows` (on x86-64 with AVX-512, its 16-key kernel for whole groups) against `dot` of
+    /// [`dots`] with half keys against `dot_kv` (on aarch64, the NEON lanes widen them with FCVTL).
+    #[test]
+    fn dots_match_dot_kv_half_bitwise() {
+        let mut seed = 17;
+        for &d in &[1usize, 8, 64, 100, 128, 513] {
+            for g in 1..=11 {
+                let q: Vec<Vec<f32>> = (0..g).map(|_| (0..d).map(|_| lcg(&mut seed)).collect()).collect();
+                let k: Vec<half::f16> = (0..d).map(|_| half::f16::from_f32(lcg(&mut seed))).collect();
+                let qr: Vec<&[f32]> = q.iter().map(|v| &v[..]).collect();
+                let mut out = vec![0f32; g];
+                dots(&qr, &k, &mut out);
+                for (o, qv) in out.iter().zip(&q) {
+                    assert_eq!(o.to_bits(), dot_kv(qv, &k).to_bits(), "d {d} g {g}");
+                }
+            }
+        }
+    }
+
+    /// `weighted_rows` (whichever kernel the CPU dispatches to: AVX-512, AVX2, NEON, portable)
+    /// against `axpy` into zeroed rows, bit for bit, f32 and half values: 1 to 4 heads, column
+    /// ranges with and without a tail below 16, values of every magnitude of the f16 range.
+    #[test]
+    fn weighted_rows_match_axpy_bitwise() {
+        fn case<T: KvElem>(cv: fn(f32) -> T, seed: &mut u64) {
+            let (n, vw) = (53usize, 96usize);
+            let vals: Vec<Vec<T>> = (0..n)
+                .map(|j| (0..vw).map(|i| cv(lcg(seed) * [1.0, 3e-5, 7e2, 6e4][(i + j) % 4])).collect())
+                .collect();
+            let rows: Vec<Row> = vals.iter().map(|v| Row(v.as_ptr() as *const ())).collect();
+            let ws: Vec<Vec<f32>> = (0..4).map(|_| (0..n).map(|_| lcg(seed)).collect()).collect();
+            for (c0, c1) in [(0usize, vw), (3, 19), (8, 47), (5, 12), (64, 96), (16, 80)] {
+                for r in 1..=4usize {
+                    let mut want = vec![vec![0f32; c1 - c0]; r];
+                    for (h, o) in want.iter_mut().enumerate() {
+                        for (j, v) in vals.iter().enumerate() {
+                            let v: Vec<f32> = v[c0..c1].iter().map(|x| x.f32()).collect();
+                            axpy(o, ws[h][j], &v);
+                        }
+                    }
+                    let mut got = vec![vec![f32::NAN; c1 - c0]; r];
+                    let ds: Vec<*mut f32> = got.iter_mut().map(|v| v.as_mut_ptr()).collect();
+                    // SAFETY: rows are `vw >= c1` wide, outputs `c1 - c0`, weights `n`.
+                    unsafe {
+                        match r {
+                            4 => weighted_rows::<T, 4>(&[&ws[0], &ws[1], &ws[2], &ws[3]], &rows, c0, c1, &[ds[0], ds[1], ds[2], ds[3]]),
+                            3 => weighted_rows::<T, 3>(&[&ws[0], &ws[1], &ws[2]], &rows, c0, c1, &[ds[0], ds[1], ds[2]]),
+                            2 => weighted_rows::<T, 2>(&[&ws[0], &ws[1]], &rows, c0, c1, &[ds[0], ds[1]]),
+                            _ => weighted_rows::<T, 1>(&[&ws[0]], &rows, c0, c1, &[ds[0]]),
+                        }
+                    }
+                    for h in 0..r {
+                        for c in 0..c1 - c0 {
+                            assert_eq!(
+                                got[h][c].to_bits(),
+                                want[h][c].to_bits(),
+                                "{} cols {c0}..{c1} heads {r} [{h}][{c}]",
+                                std::any::type_name::<T>()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mut seed = 41;
+        case::<f32>(|x| x, &mut seed);
+        case::<half::f16>(half::f16::from_f32, &mut seed);
+    }
+
+    /// The AVX-512 and AVX2 value kernels each against the portable loop (the dispatch above
+    /// takes only the widest), f32 and half values, bit for bit.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_value_kernels_match_portable_bitwise() {
+        fn case<T: KvElem>(cv: fn(f32) -> T, seed: &mut u64) {
+            let (n, vw) = (41usize, 80usize);
+            let vals: Vec<Vec<T>> = (0..n).map(|_| (0..vw).map(|_| cv(lcg(seed))).collect()).collect();
+            let rows: Vec<Row> = vals.iter().map(|v| Row(v.as_ptr() as *const ())).collect();
+            let ws: Vec<Vec<f32>> = (0..3).map(|_| (0..n).map(|_| lcg(seed)).collect()).collect();
+            let w = [&ws[0][..], &ws[1][..], &ws[2][..]];
+            for (c0, c1) in [(0usize, vw), (5, 37), (64, 80)] {
+                let mut want = vec![vec![0f32; c1 - c0]; 3];
+                for (h, o) in want.iter_mut().enumerate() {
+                    for (j, v) in vals.iter().enumerate() {
+                        for (c, o) in o.iter_mut().enumerate() {
+                            *o += ws[h][j] * v[c0 + c].f32();
+                        }
+                    }
+                }
+                let whole = c0 + (c1 - c0) / 16 * 16;
+                for avx512 in [false, true] {
+                    if if avx512 {
+                        !crate::kernels::simd::avx512()
+                    } else {
+                        !crate::kernels::simd::avx2()
+                    } {
+                        continue;
+                    }
+                    let mut got = vec![vec![f32::NAN; c1 - c0]; 3];
+                    let ds: [*mut f32; 3] = [got[0].as_mut_ptr(), got[1].as_mut_ptr(), got[2].as_mut_ptr()];
+                    // SAFETY: the ISA was detected; rows are `vw >= c1` wide, outputs `c1 - c0`.
+                    let done = unsafe {
+                        if avx512 {
+                            weighted_rows_avx512::<T, 3>(&w, &rows, c0, c1, &ds, c0)
+                        } else {
+                            weighted_rows_avx2::<T, 3>(&w, &rows, c0, c1, &ds, c0)
+                        }
+                    };
+                    assert_eq!(done, whole);
+                    for h in 0..3 {
+                        for c in 0..c1 - c0 {
+                            if c < whole - c0 {
+                                assert_eq!(
+                                    got[h][c].to_bits(),
+                                    want[h][c].to_bits(),
+                                    "avx512 {avx512} cols {c0}..{c1} [{h}][{c}]"
+                                );
+                            } else {
+                                assert!(got[h][c].is_nan(), "column {c} written past the whole steps");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut seed = 5;
+        case::<f32>(|x| x, &mut seed);
+        case::<half::f16>(half::f16::from_f32, &mut seed);
+    }
+
+    /// `score_rows` (on x86-64 with AVX-512, its 16-key kernel for whole groups; on aarch64, the
+    /// 4-key NEON kernel) against `dot` of
     /// each (head, key), f32 and half keys, bit for bit: head counts odd and even, widths with
     /// and without a remainder of 8, key ranges with and without a remainder of 16, a scale.
     #[test]
