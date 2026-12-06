@@ -92,6 +92,29 @@ model's sensitivity to rounding (4 residual streams gated by sigmoids, 8 of 256 
 layer), not a misread weight; checked layer by layer only by those sums. llama.cpp's greedy texts
 and oxinfer's are both coherent and differ after the splits.
 
+Teacher-forced on the same tokens, the gap is the size of every other rounding difference,
+llama.cpp's own included. `decode_kl` (512 tokens, the next-token distribution at the last
+of every 8, 64 positions) on UD-Q4_K_M, against llama.cpp master (`2ed8d09`, 2026-12-06, a CPU
+build, f32 KV cache) through `tools/llama_pass_logits.cpp` and `decode_kl --against`, on an
+RTX PRO 6000 host's CPU (KL mean, argmax agreement):
+
+| pair | prose (`docs/sessions.md`) | code (`src/b64.rs`) |
+|---|---|---|
+| oxinfer decoding (int8 activations per 256) vs oxinfer exact f32 | 3.2e-2, 60/64 | 5.3e-3, 63/64 |
+| oxinfer per 256 vs per 32 | 2.5e-2, 61/64 | 4.1e-3, 63/64 |
+| llama.cpp one token at a time vs llama.cpp in passes of 8 | 2.5e-2, 58/64 | 7.0e-3, 63/64 |
+| llama.cpp one token at a time vs oxinfer exact f32 | 2.9e-2, 61/64 | 5.5e-3, 64/64 |
+| llama.cpp one token at a time vs oxinfer decoding per 256 | 2.6e-2, 61/64 | 5.8e-3, 63/64 |
+| llama.cpp in passes of 8 vs oxinfer exact f32 | 2.8e-2, 60/64 | 5.5e-3, 63/64 |
+
+llama.cpp is no farther from oxinfer's exact run than oxinfer's own int8 decoding is, or than
+llama.cpp is from itself with the same tokens in passes of 8: a misread weight or op in either
+would put the two programs farther apart than each program's own paths. The looseness is the
+model's: changing only where activations are rounded moves its output this much. The graph of
+llama.cpp's `qwen4exp` was also read against `src/qwen4exp.rs` (hyper-connection mix and
+combine, n-gram rows and EOS cuts, PLE gate and conv, gated attention, MoE and shared expert)
+without a difference in the math.
+
 ### Metal
 
 On a Mac Studio (M3 Ultra, macOS 27.2.1), oxinfer on Metal against oxinfer on the same Mac's
