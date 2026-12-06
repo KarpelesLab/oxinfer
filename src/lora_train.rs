@@ -1394,8 +1394,11 @@ fn attention_back(q: &[f32], cache: &LayerCache, g_att: &[f32], nh: usize, t: us
     let rep = nh / nkv;
     let stride = nkv * hd;
     // Tasks of one key / value head each write that head's keys and values: each takes every
-    // `split`-th query and sums into its own buffers.
-    let split = (pool::threads() / nkv).clamp(1, t);
+    // `split`-th query and sums into its own buffers, which are then added in task order. The
+    // split is fixed, not the pool's thread count: that would change the order of the sums, and
+    // so the gradients' last bits, with the pool (tests reinstall it with other sizes).
+    const TASKS: usize = 64;
+    let split = (TASKS / nkv).clamp(1, t);
     let mut g_q = vec![0f32; t * nh * hd];
     let qp = SendPtr(g_q.as_mut_ptr());
     let parts: Vec<Mutex<(Vec<f32>, Vec<f32>)>> = (0..nkv * split).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect();

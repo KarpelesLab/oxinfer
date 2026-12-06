@@ -107,6 +107,32 @@ fn records_or_recompute() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The gradients do not depend on the pool's size (other tests reinstall the global pool with
+/// 2 to 4 threads while these run: a reduction split by the thread count gave other bits).
+#[test]
+fn gradients_do_not_depend_on_threads() {
+    let dir = tiny_dir("threads", false);
+    let m = load(&dir);
+    let ad = random_adapter(&m, 7, None);
+    let eps = [episode("a", 9, 30, 1, 1.0), episode("b", 5, 11, 2, -0.7)];
+    let obj = Objective { neg_clip: 4.0 };
+    let tr = Hybrid::new(&m, 0).unwrap();
+    let mut runs = Vec::new();
+    for threads in [3, 7, 16] {
+        crate::pool::configure(threads);
+        runs.push(batch(&tr, &ad, &eps, obj, true));
+    }
+    crate::pool::configure(crate::pool::default_threads());
+    for (l, g) in &runs[1..] {
+        assert_eq!(*l, runs[0].0);
+        for (a, b) in g.iter().zip(&runs[0].1) {
+            assert_eq!(max_diff(&a.0, &b.0), 0.0);
+            assert_eq!(max_diff(&a.1, &b.1), 0.0);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The adapter's targets: the attention ones in the attention layer only, the DeltaNet ones in
 /// the others, the MLP everywhere; names and shapes as transformers' Qwen3.5 has them.
 #[test]
