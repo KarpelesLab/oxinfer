@@ -159,3 +159,55 @@ fn check(m: &QwenModel, files: &ModelFiles, what: &str) {
     assert!(rows >= n / 2, "{what}: {rows} MTP rows ran on the device");
     assert!(worst <= tol, "{what}: MTP rows on the device differ from the CPU's by {worst:.2e}");
 }
+
+/// Multi-token passes (speculative verification) against one-token steps, both on the device,
+/// with the weights in bf16 and in oxinfer's own Q8 and Q4 formats (the multi-token matvecs read
+/// each weight once for all the pass's tokens, `dmvk*` in `cuda_decode.cu`): every token's logits
+/// are its one-token step's, bit for bit.
+#[test]
+fn qwen4_multi_token_passes_give_one_token_steps_logits() {
+    let plat = oxinfer::platform::detect();
+    let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
+    let Ok(Some(_)) = oxinfer::gpu::init(&plat, pref) else {
+        eprintln!("no CUDA device: skipped");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-qwen4-mt-{}", std::process::id()));
+    oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
+    let files = ModelFiles::open(&dir, true).unwrap();
+    let prompt: Vec<u32> = (0..37u32).map(|i| (i * 37 + 5) % 256).collect();
+    let n = 29;
+    for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
+        let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
+        let m = QwenModel::load(cfg, &files, quant).unwrap();
+        // One-token steps on the device, greedy (the prompt on the CPU path).
+        let mut s = m.new_session();
+        let mut l = oxinfer::gpu::on_cpu(|| m.forward(&mut s, &prompt));
+        let (mut toks, mut one) = (Vec::new(), Vec::new());
+        for _ in 0..n {
+            let t = argmax(&l);
+            toks.push(t);
+            l = m.gpu_verify_hidden(&mut s, &[t], false).expect("a one-token step on the device").1;
+            one.push(l.clone());
+        }
+        // The same tokens in passes of 2 to 7.
+        let mut s = m.new_session();
+        oxinfer::gpu::on_cpu(|| m.forward(&mut s, &prompt));
+        let mut i = 0;
+        for len in [2usize, 3, 4, 5, 6, 7, 2] {
+            let (_, l) = m
+                .gpu_verify_hidden(&mut s, &toks[i..i + len], false)
+                .expect("a multi-token pass on the device");
+            let v = l.len() / len;
+            for j in 0..len {
+                let same = l[j * v..(j + 1) * v]
+                    .iter()
+                    .zip(&one[i + j])
+                    .all(|(p, q)| p.to_bits() == q.to_bits());
+                assert!(same, "{quant:?}, pass of {len} at {i}, token {j}: not the one-token step's logits");
+            }
+            i += len;
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

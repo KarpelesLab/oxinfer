@@ -81,28 +81,45 @@ template <> struct WC<1> {
         return __fmul_rn(s, d);
     }
 };
-// Unpacked once per chunk (a multi-token step dots it with every token's values).
+// A Q4 block: 16 bytes of nibbles kept packed, value i of the low half (i < 16) the low nibble
+// of byte i, of the high half its high nibble. A nibble becomes a float with a bit trick (exact:
+// 2^23 + n minus 2^23) instead of a conversion, a quarter of the throughput.
+__device__ __forceinline__ float q4lo(const uint4& u, int i) {
+    unsigned int w = i < 4 ? u.x : i < 8 ? u.y : i < 12 ? u.z : u.w;
+    return __uint_as_float(0x4b000000u | ((w >> (8 * (i & 3))) & 15)) - 8388608.f;
+}
+__device__ __forceinline__ float q4hi(const uint4& u, int i) {
+    unsigned int w = i < 4 ? u.x : i < 8 ? u.y : i < 12 ? u.z : u.w;
+    return __uint_as_float(0x4b000000u | ((w >> (8 * (i & 3) + 4)) & 15)) - 8388608.f;
+}
+// The sum of a block's 32 values, in the order every Q4 kernel takes it.
+__device__ __forceinline__ float q4sx(const float* v) {
+    float sx = 0.f;
+    for (int i = 0; i < 16; i++) sx += v[i] + v[16 + i];
+    return sx;
+}
 template <int AFF> struct WCQ4 {
-    float lo[16], hi[16];
+    uint4 u;
     float d, m;
     __device__ __forceinline__ void load(DW w, unsigned int row, unsigned int b, unsigned int n_in) {
-        uint4 u = ((const uint4*)(w.q + (size_t)row * (n_in / 2)))[b];
-        unsigned int ws[4] = { u.x, u.y, u.z, u.w };
-        for (int k = 0; k < 4; k++)
-            for (int j = 0; j < 4; j++) {
-                unsigned int byte = (ws[k] >> (8 * j)) & 255;
-                lo[k * 4 + j] = (float)(byte & 15);
-                hi[k * 4 + j] = (float)(byte >> 4);
-            }
+        u = ((const uint4*)(w.q + (size_t)row * (n_in / 2)))[b];
         d = f16f(((const unsigned short*)w.s)[(size_t)row * (n_in / 32) + b]);
         m = AFF ? bf16f(w.o[(size_t)row * w.gpr + b / w.gk]) : 0.f;
     }
-    // v: the block's 32 values (low nibbles take the first 16).
-    __device__ __forceinline__ float dot(const float* v) const {
-        float dq = 0.f, sx = 0.f;
-        for (int i = 0; i < 16; i++) { dq += lo[i] * v[i] + hi[i] * v[16 + i]; sx += v[i] + v[16 + i]; }
+    // One step of the nibbles' dot (value i of each half), as every Q4 kernel takes it.
+    __device__ __forceinline__ float step(float dq, int i, float v0, float v1) const {
+        return __fmaf_rn(q4hi(u, i), v1, __fmaf_rn(q4lo(u, i), v0, dq));
+    }
+    // The block's result from its nibbles' dot and the sum of its values.
+    __device__ __forceinline__ float fin(float dq, float sx) const {
         float r = __fmul_rn(d, __fsub_rn(dq, __fmul_rn(8.f, sx)));
         return AFF ? __fadd_rn(r, __fmul_rn(m, sx)) : r;
+    }
+    // v: the block's 32 values (low nibbles take the first 16).
+    __device__ __forceinline__ float dot(const float* v) const {
+        float dq = 0.f;
+        for (int i = 0; i < 16; i++) dq = step(dq, i, v[i], v[16 + i]);
+        return fin(dq, q4sx(v));
     }
 };
 template <> struct WC<2> : WCQ4<0> {};
@@ -204,24 +221,25 @@ __device__ __forceinline__ void dmvk(DW w, DW w2, const float* x, unsigned int x
         for (unsigned int cc = lane; cc < DMVK_TILE / CH<F>::N; cc += 32) {
             unsigned int c = k0 / CH<F>::N + cc;
             if (c >= nch) break;
+            // The rows' chunks first, then each token's values read once for all of them.
+            WC<F> wc[DMVK_NR], wc2[DMVK_NR];
 #pragma unroll
             for (int r = 0; r < DMVK_NR; r++) {
                 unsigned int row = min(r0 + r, n_out - 1);
-                WC<F> wc;
-                wc.load(w, row, c, n_in);
+                wc[r].load(w, row, c, n_in);
+                if (pair) wc2[r].load(w2, row, c, n_in);
+            }
 #pragma unroll
-                for (unsigned int t = 0; t < 8; t++) {
-                    if (t >= nt) break;
-                    a[r][t] = __fadd_rn(a[r][t], wc.dot(&xt[t][cc * CH<F>::N + cc * CH<F>::N / 32]));
-                }
-                if (pair) {
-                    WC<F> wc2;
-                    wc2.load(w2, row, c, n_in);
+            for (unsigned int t = 0; t < 8; t++) {
+                if (t >= nt) break;
+                float v[CH<F>::N];
+                const float* xv = &xt[t][cc * CH<F>::N + cc * CH<F>::N / 32];
 #pragma unroll
-                    for (unsigned int t = 0; t < 8; t++) {
-                        if (t >= nt) break;
-                        b[r][t] = __fadd_rn(b[r][t], wc2.dot(&xt[t][cc * CH<F>::N + cc * CH<F>::N / 32]));
-                    }
+                for (unsigned int i = 0; i < CH<F>::N; i++) v[i] = xv[i];
+#pragma unroll
+                for (int r = 0; r < DMVK_NR; r++) {
+                    a[r][t] = __fadd_rn(a[r][t], wc[r].dot(v));
+                    if (pair) b[r][t] = __fadd_rn(b[r][t], wc2[r].dot(v));
                 }
             }
         }
@@ -240,7 +258,155 @@ __device__ __forceinline__ void dmvk(DW w, DW w2, const float* x, unsigned int x
 extern "C" __global__ void NAME(DW w, DW w2, const float* x, unsigned int xs, float* y, unsigned int ys, unsigned int n_out, \
                                 unsigned int n_in, unsigned int mode, const float* gate, unsigned int gs, unsigned int nt) { \
     dmvk<F>(w, w2, x, xs, y, ys, n_out, n_in, mode, gate, gs, nt); }
-DMVK(dmvk_bf, 0) DMVK(dmvk_q8, 1) DMVK(dmvk_q4, 2) DMVK(dmvk_q4a, 3)
+DMVK(dmvk_bf, 0) DMVK(dmvk_q8, 1)
+
+// The Q4 formats over up to TM tokens (`dmvk<TM>_q4`, `dmvk<TM>_q4a`; `dmvk`'s blocks of 8
+// warps of 4 rows and its tiles of 1024 values of every token). A lane takes one block of 32
+// values per tile and row, the single-token kernel's blocks in its order. The tile keeps each
+// block of a token in 36 floats (32 and 4 of padding), so a lane reads its block's values 4 at a
+// time without bank conflicts, each once for all its rows; each nibble is unpacked once for all
+// the tokens, and a lane loads its next weights before the tile's barrier. Per token every op of
+// `WCQ4::dot` in its order, the sum of the values included: each token's sums are the
+// single-token kernel's.
+#define DMVK4_B 36
+template <int AFF, int TM, bool PAIR>
+__device__ __forceinline__ void dmvk_q4_body(DW w, DW w2, const float* x, unsigned int xs, float* y, unsigned int ys, unsigned int n_out,
+                                        unsigned int n_in, unsigned int mode, const float* gate, unsigned int gs, unsigned int nt) {
+    // Two tiles: the next one fills (`cp.async`) while this one is read; one with 8 tokens.
+    constexpr int NB = TM <= 4 ? 2 : 1;
+    __shared__ __align__(16) float xt[NB][TM][(DMVK_TILE / 32) * DMVK4_B];
+    const unsigned int lane = threadIdx.x & 31;
+    const unsigned int r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * DMVK_NR;
+    const bool pair = PAIR;
+    float a[DMVK_NR][TM], b[DMVK_NR][TM];
+#pragma unroll
+    for (int r = 0; r < DMVK_NR; r++)
+#pragma unroll
+        for (int t = 0; t < TM; t++) { a[r][t] = 0.f; b[r][t] = 0.f; }
+    const unsigned int nch = n_in / 32;
+    // (Rows of x 16-byte aligned: the tile read 4 values at a time.)
+    const bool al = ((((size_t)x) | ((size_t)xs * 4)) & 15) == 0;
+    // This tile's weights, and the next tile's, loaded before this tile's values are used.
+    WCQ4<AFF> wc[2][DMVK_NR], wn[2][DMVK_NR];
+    auto wload = [&](WCQ4<AFF>(&d)[2][DMVK_NR], unsigned int c) {
+        if (r0 < n_out && c < nch) {
+#pragma unroll
+            for (int r = 0; r < DMVK_NR; r++) {
+                d[0][r].load(w, min(r0 + r, n_out - 1), c, n_in);
+                if (pair) d[1][r].load(w2, min(r0 + r, n_out - 1), c, n_in);
+            }
+        }
+    };
+    // Tile k0 into buffer `buf`: aligned rows copied without registers, else through them.
+    auto fill = [&](unsigned int k0, int buf) {
+        for (unsigned int i = threadIdx.x; i < nt * (DMVK_TILE / 4); i += blockDim.x) {
+            const unsigned int t = i / (DMVK_TILE / 4), k = 4 * (i % (DMVK_TILE / 4));
+            const float* src = x + (size_t)t * xs + k0 + k;
+            float* dst = &xt[buf][t][(k / 32) * DMVK4_B + k % 32];
+            if (k0 + k >= n_in) {
+                *(float4*)dst = make_float4(0.f, 0.f, 0.f, 0.f);
+            } else if (al) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned int)__cvta_generic_to_shared(dst)), "l"(src));
+            } else {
+                *(float4*)dst = make_float4(src[0], src[1], src[2], src[3]);
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    wload(wc, lane);
+    if (NB == 2) fill(0, 0);
+    for (unsigned int k0 = 0, it = 0; k0 < n_in; k0 += DMVK_TILE, it++) {
+        const unsigned int c = k0 / 32 + lane;
+        const bool on = r0 < n_out && c < nch;
+        const int cur = NB == 2 ? (int)(it & 1) : 0;
+        if (NB == 2) {
+            // The next tile on its way, this one landed (every thread's copies, then the barrier).
+            if (k0 + DMVK_TILE < n_in) {
+                fill(k0 + DMVK_TILE, cur ^ 1);
+                asm volatile("cp.async.wait_group 1;\n" ::);
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::);
+            }
+        } else {
+            __syncthreads();
+            fill(k0, 0);
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+        wload(wn, c + DMVK_TILE / 32);
+#pragma unroll
+        for (int m = 0; m < 2; m++) {
+            if (!on) break;
+            if (m == 1 && !pair) break;
+            float dq[DMVK_NR][TM], sx[TM];
+#pragma unroll
+            for (int t = 0; t < TM; t++) {
+                sx[t] = 0.f;
+#pragma unroll
+                for (int r = 0; r < DMVK_NR; r++) dq[r][t] = 0.f;
+            }
+            // Values 4g .. 4g + 3 of each half.
+#pragma unroll
+            for (int g = 0; g < 4; g++) {
+                float lo[DMVK_NR][4], hi[DMVK_NR][4];
+#pragma unroll
+                for (int r = 0; r < DMVK_NR; r++)
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        lo[r][j] = q4lo(wc[m][r].u, 4 * g + j);
+                        hi[r][j] = q4hi(wc[m][r].u, 4 * g + j);
+                    }
+#pragma unroll
+                for (int t = 0; t < TM; t++) {
+                    if ((unsigned int)t >= nt) break;
+                    const float4 p = *(const float4*)&xt[cur][t][lane * DMVK4_B + 4 * g];
+                    const float4 q = *(const float4*)&xt[cur][t][lane * DMVK4_B + 16 + 4 * g];
+                    const float v0[4] = {p.x, p.y, p.z, p.w}, v1[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+#pragma unroll
+                        for (int r = 0; r < DMVK_NR; r++) dq[r][t] = __fmaf_rn(hi[r][j], v1[j], __fmaf_rn(lo[r][j], v0[j], dq[r][t]));
+                        sx[t] += v0[j] + v1[j];
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < TM; t++) {
+                if ((unsigned int)t >= nt) break;
+#pragma unroll
+                for (int r = 0; r < DMVK_NR; r++) {
+                    float v = wc[m][r].fin(dq[r][t], sx[t]);
+                    if (m) b[r][t] = __fadd_rn(b[r][t], v);
+                    else a[r][t] = __fadd_rn(a[r][t], v);
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < 2; m++)
+#pragma unroll
+            for (int r = 0; r < DMVK_NR; r++) wc[m][r] = wn[m][r];
+        // (Every warp done with this tile before the next iteration fills its buffer again.)
+        if (NB == 2) __syncthreads();
+    }
+    if (r0 >= n_out) return;
+#pragma unroll
+    for (int r = 0; r < DMVK_NR; r++)
+#pragma unroll
+        for (int t = 0; t < TM; t++) {
+            if ((unsigned int)t >= nt) break;
+            float av = warp_sum(a[r][t]), bv = pair ? warp_sum(b[r][t]) : 0.f;
+            if (lane == 0 && r0 + r < n_out) dmv_out(y + (size_t)t * ys + r0 + r, av, bv, mode, gate + (size_t)t * gs);
+        }
+}
+// `dmvk<TM>_<fmt>` the single matrices (modes 0, 1 and 4), `dmvk<TM>p_<fmt>` the pairs (2, 3).
+#define DMVK4(PRE, FMT, AFF, TM) \
+extern "C" __global__ void PRE##_##FMT(DW w, DW w2, const float* x, unsigned int xs, float* y, unsigned int ys, unsigned int n_out, \
+                                       unsigned int n_in, unsigned int mode, const float* gate, unsigned int gs, unsigned int nt) { \
+    dmvk_q4_body<AFF, TM, false>(w, w2, x, xs, y, ys, n_out, n_in, mode, gate, gs, nt); } \
+extern "C" __global__ void PRE##p_##FMT(DW w, DW w2, const float* x, unsigned int xs, float* y, unsigned int ys, unsigned int n_out, \
+                                        unsigned int n_in, unsigned int mode, const float* gate, unsigned int gs, unsigned int nt) { \
+    dmvk_q4_body<AFF, TM, true>(w, w2, x, xs, y, ys, n_out, n_in, mode, gate, gs, nt); }
+DMVK4(dmvk, q4, 0, 8) DMVK4(dmvk, q4a, 1, 8) DMVK4(dmvk4, q4, 0, 4) DMVK4(dmvk4, q4a, 1, 4) DMVK4(dmvk2, q4, 0, 2) DMVK4(dmvk2, q4a, 1, 2)
 
 // t rows of n floats, `ss` floats apart, into consecutive rows (inputs kept for a replay).
 extern "C" __global__ void dcopy_rows(const float* src, unsigned int ss, float* dst, unsigned int n, unsigned int t) {

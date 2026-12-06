@@ -385,6 +385,10 @@ dlsym::library! {
             pub fn cuEventCreate(event: *mut *mut c_void, flags: u32) -> c_int;
             pub fn cuEventRecord(event: *mut c_void, stream: *mut c_void) -> c_int;
             pub fn cuEventSynchronize(event: *mut c_void) -> c_int;
+            #[optional]
+            pub fn cuEventElapsedTime(ms: *mut f32, start: *mut c_void, end: *mut c_void) -> c_int;
+            #[optional]
+            pub fn cuEventDestroy_v2(event: *mut c_void) -> c_int;
             pub fn cuFuncSetAttribute(f: *mut c_void, attrib: c_int, value: c_int) -> c_int;
             pub fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: u64, bytes: usize, stream: *mut c_void) -> c_int;
             #[optional]
@@ -4631,8 +4635,22 @@ mod tests {
         };
         for (name, a, b, da, db) in &cases {
             let (ca, cb) = (dw(&be.upload_weight(a).unwrap()), dw(&be.upload_weight(b).unwrap()));
-            let (f1, fk) = (be.func(&format!("dmv_{name}")).unwrap(), be.func(&format!("dmvk_{name}")).unwrap());
-            for mode in 0u32..5 {
+            let f1 = be.func(&format!("dmv_{name}")).unwrap();
+            // The multi-token kernels with the tokens each takes (the Q4 formats' register
+            // tiles of 2, 4 and 8 tokens).
+            // (Their gate / up pairs' own kernels, `dmvk<T>p_q4`, for modes 2 and 3.)
+            let fks = |pair: bool| -> Vec<(*mut c_void, usize)> {
+                let p = if pair { "p" } else { "" };
+                if name.starts_with("q4") {
+                    vec![(format!("dmvk2{p}"), 2), (format!("dmvk4{p}"), 4), (format!("dmvk{p}"), t)]
+                } else {
+                    vec![("dmvk".to_string(), t)]
+                }
+                .into_iter()
+                .map(|(k, n)| (be.func(&format!("{k}_{name}")).unwrap(), n))
+                .collect()
+            };
+            for (mode, (fk, tk)) in (0u32..5).flat_map(|m| fks(m == 2 || m == 3).into_iter().map(move |f| (m, f))) {
                 // Single-token kernel, token by token.
                 assert!(be.htod(dy, &y0));
                 for j in 0..t {
@@ -4653,7 +4671,7 @@ mod tests {
                 let single = down(t * n_out);
                 // Multi-token kernel, all tokens at once.
                 assert!(be.htod(dy, &y0));
-                let (no, ni, xsu, ysu, gs, nt) = (n_out as u32, n_in as u32, xs as u32, n_out as u32, 1u32, t as u32);
+                let (no, ni, xsu, ysu, gs, nt) = (n_out as u32, n_in as u32, xs as u32, n_out as u32, 1u32, tk as u32);
                 let mut args = [
                     &ca as *const _ as *mut c_void,
                     &cb as *const _ as *mut c_void,
@@ -4669,11 +4687,13 @@ mod tests {
                     &nt as *const _ as *mut c_void,
                 ];
                 assert!(be.launch(fk, ((n_out as u32).div_ceil(32), 1), 256, &mut args));
-                let multi = down(t * n_out);
+                let mut multi = down(t * n_out);
                 assert!(
-                    single.iter().zip(&multi).all(|(p, q)| p.to_bits() == q.to_bits()),
-                    "{name} mode {mode}: the multi-token kernel differs from the single-token one"
+                    single[..tk * n_out].iter().zip(&multi).all(|(p, q)| p.to_bits() == q.to_bits()),
+                    "{name} mode {mode}, {tk} tokens: the multi-token kernel differs from the single-token one"
                 );
+                // (The tokens the kernel did not take are the single-token kernel's.)
+                multi[tk * n_out..].copy_from_slice(&single[tk * n_out..]);
                 // The definition, in f64.
                 let mut r = vec![0f32; t * n_out];
                 for j in 0..t {
@@ -6872,8 +6892,10 @@ mod tests {
         }
     }
 
-    /// `cargo test --release --lib decode_matvec_bench -- --ignored --nocapture`: the decode
-    /// matvecs on a 12288 x 4096 Q4 matrix, one token and four.
+    /// `cargo test --profile ci --lib decode_matvec_bench -- --ignored --nocapture`: the decode
+    /// matvecs on 12288 x 4096 matrices (8 copies taken in turn, more than the L2 cache holds),
+    /// one token, and 1 to 8 tokens on the multi-token kernels (`OXINFER_BENCH_PAIR=1`: gate /
+    /// up pairs with SiLU).
     #[test]
     #[ignore]
     fn decode_matvec_bench() {
@@ -6888,49 +6910,57 @@ mod tests {
             gpr: u32,
             gk: u32,
         }
-        let (n_out, n_in) = (12288usize, 4096usize);
+        let (n_out, n_in, copies) = (12288usize, 4096usize, 8usize);
+        let pair = std::env::var("OXINFER_BENCH_PAIR").is_ok_and(|v| v == "1");
         let mut seed = 5;
-        for name in ["q4", "bf"] {
+        for name in ["q4", "q8", "bf"] {
             let w = bf16(n_out * n_in, &mut seed);
-            let q = quantize_q4(&w, n_out, n_in);
-            let cw = if name == "q4" {
-                be.upload_weight(&WeightRef::Q4(&q)).unwrap()
-            } else {
-                be.upload_weight(&WeightRef::Bf16(&w)).unwrap()
-            };
-            let d = Dw {
-                q: cw.data,
-                s: cw.scales,
-                o: cw.offsets,
-                gpr: cw.gpr,
-                gk: cw.gk,
-            };
+            let (q4, q8) = (quantize_q4(&w, n_out, n_in), quantize_bf16(&w, n_out, n_in));
+            let ds: Vec<Dw> = (0..copies)
+                .map(|_| {
+                    let cw = match name {
+                        "q4" => be.upload_weight(&WeightRef::Q4(&q4)),
+                        "q8" => be.upload_weight(&WeightRef::Q8(&q8)),
+                        _ => be.upload_weight(&WeightRef::Bf16(&w)),
+                    }
+                    .unwrap();
+                    // (Kept to the end of the process, as the matrices of the other tests.)
+                    Dw {
+                        q: cw.data,
+                        s: cw.scales,
+                        o: cw.offsets,
+                        gpr: cw.gpr,
+                        gk: cw.gk,
+                    }
+                })
+                .collect();
             let x = vec![0.5f32; 8 * n_in];
             let dx = be.upload_bytes(x.as_ptr() as *const u8, x.len() * 4).unwrap();
             let mut dy = 0u64;
             unsafe { be.cu.cuMemAlloc_v2(&mut dy, 8 * n_out * 4) };
-            let bytes = if name == "q4" {
-                n_out * n_in / 2 + n_out * n_in / 16
-            } else {
-                n_out * n_in * 2
-            };
+            let bytes = match name {
+                "q4" => n_out * n_in / 2 + n_out * n_in / 16,
+                "q8" => n_out * n_in + n_out * n_in / 8,
+                _ => n_out * n_in * 2,
+            } * if pair { 2 } else { 1 };
             let f1 = be.func(&format!("dmv_{name}")).unwrap();
-            let fk = be.func(&format!("dmvk_{name}")).unwrap();
-            let (no, ni, mode, g0) = (n_out as u32, n_in as u32, 0u32, 0u64);
-            let time = |f: &dyn Fn()| {
-                f();
+            let (no, ni, mode, g0) = (n_out as u32, n_in as u32, if pair { 2u32 } else { 0 }, 0u64);
+            let time = |f: &dyn Fn(usize)| {
+                f(0);
                 unsafe { be.cu.cuCtxSynchronize() };
                 let t0 = std::time::Instant::now();
-                for _ in 0..50 {
-                    f();
+                for i in 0..200 {
+                    f(i % copies);
                 }
                 unsafe { be.cu.cuCtxSynchronize() };
-                t0.elapsed().as_secs_f64() / 50.0
+                t0.elapsed().as_secs_f64() / 200.0
             };
-            let s1 = time(&|| {
+            let s1 = time(&|i| {
+                let d = &ds[i];
+                let d2 = &ds[(i + 1) % copies];
                 let mut a = [
-                    &d as *const _ as *mut c_void,
-                    &d as *const _ as *mut c_void,
+                    d as *const _ as *mut c_void,
+                    d2 as *const _ as *mut c_void,
                     &dx as *const _ as *mut c_void,
                     &dy as *const _ as *mut c_void,
                     &no as *const _ as *mut c_void,
@@ -6940,12 +6970,27 @@ mod tests {
                 ];
                 be.launch(f1, (no.div_ceil(16), 1), 128, &mut a);
             });
-            for nt in [1u32, 4, 8] {
+            eprintln!("{name}: single {:.1} us ({:.0} GB/s)", s1 * 1e6, bytes as f64 / s1 / 1e9);
+            for nt in 1u32..=8 {
+                let k = match (name, nt) {
+                    ("q4", 0..=2) => "dmvk2",
+                    ("q4", 3..=4) => "dmvk4",
+                    _ => "dmvk",
+                };
+                // (The Q4 pairs' own kernels; a module without the token classes: its one
+                // multi-token kernel.)
+                let p = if pair && name == "q4" { "p" } else { "" };
+                let fk = be
+                    .func(&format!("{k}{p}_{name}"))
+                    .or_else(|| be.func(&format!("dmvk_{name}")))
+                    .unwrap();
                 let (xs, ys, gs) = (ni, no, 0u32);
-                let sk = time(&|| {
+                let sk = time(&|i| {
+                    let d = &ds[i];
+                    let d2 = &ds[(i + 1) % copies];
                     let mut a = [
-                        &d as *const _ as *mut c_void,
-                        &d as *const _ as *mut c_void,
+                        d as *const _ as *mut c_void,
+                        d2 as *const _ as *mut c_void,
                         &dx as *const _ as *mut c_void,
                         &xs as *const _ as *mut c_void,
                         &dy as *const _ as *mut c_void,
@@ -6960,11 +7005,10 @@ mod tests {
                     be.launch(fk, (no.div_ceil(32), 1), 256, &mut a);
                 });
                 eprintln!(
-                    "{name}: single {:.0} us ({:.0} GB/s); multi t={nt} {:.0} us ({:.0} GB/s)",
-                    s1 * 1e6,
-                    bytes as f64 / s1 / 1e9,
+                    "{name}: t={nt} {:.1} us ({:.0} GB/s), {:.2}x a single token",
                     sk * 1e6,
-                    bytes as f64 / sk / 1e9
+                    bytes as f64 / sk / 1e9,
+                    sk / s1
                 );
             }
         }

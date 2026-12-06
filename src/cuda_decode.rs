@@ -85,6 +85,15 @@ fn gemm_format(k: &super::GgKernels) -> bool {
     k.mvqt.is_null() || !mvqt_on() || *ALL.get_or_init(|| std::env::var("OXINFER_CUDA_MULTI_GEMM").is_ok_and(|v| v == "all"))
 }
 
+/// Which of [`COp::Mv`]'s multi-token kernels takes a launch of `nt` tokens (at most 8).
+fn mv_multi_class(nt: u32) -> usize {
+    match nt {
+        0..=2 => 0,
+        3..=4 => 1,
+        _ => 2,
+    }
+}
+
 fn gemm_min() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -290,8 +299,9 @@ impl COp {
 enum COp {
     Mv {
         f: F,
-        /// The multi-token kernel (multi-token plans; up to 8 tokens per launch).
-        fk: Option<F>,
+        /// The multi-token kernels (multi-token plans) over up to 2, 4 and 8 tokens per launch
+        /// (the Q4 formats' register tiles by token count; the other formats' one kernel).
+        fk: Option<[F; 3]>,
         w: Dw,
         w2: Dw,
         x: P,
@@ -1135,6 +1145,22 @@ fn check(be: &CudaBackend, what: impl FnOnce() -> String) {
 }
 
 impl CudaBackend {
+    /// The multi-token matvecs of a native format ([`COp::Mv`]'s `fk`): the Q4 formats' kernels
+    /// over up to 2, 4 and 8 tokens (those of gate / up pairs with `pair`), the other formats'
+    /// one kernel thrice.
+    fn mv_multi(&self, name: &str, pair: bool) -> Option<[F; 3]> {
+        let p = if pair { "p" } else { "" };
+        Some(if name.starts_with("q4") {
+            [
+                self.func(&format!("dmvk2{p}_{name}"))?,
+                self.func(&format!("dmvk4{p}_{name}"))?,
+                self.func(&format!("dmvk{p}_{name}"))?,
+            ]
+        } else {
+            [self.func(&format!("dmvk_{name}"))?; 3]
+        })
+    }
+
     /// Device allocation of `bytes` (zeroed), or None.
     fn alloc_zeroed(&self, bytes: usize) -> Option<u64> {
         let mut d = 0u64;
@@ -1546,7 +1572,7 @@ impl CudaBackend {
                         }
                         ops.push(COp::Mv {
                             f: self.func(&format!("dmv_{name}"))?,
-                            fk: if mt { Some(self.func(&format!("dmvk_{name}"))?) } else { None },
+                            fk: if mt { Some(self.mv_multi(name, cw2.is_some())?) } else { None },
                             w: Dw::of(cw),
                             w2: cw2.unwrap_or_default(),
                             x: byte(x),
@@ -3569,12 +3595,13 @@ impl CudaPlan<'_> {
                 gate,
                 ..
             } if t > 1 => {
-                // At most 8 tokens per launch (the kernel's shared tiles).
+                // At most 8 tokens per launch (the kernel's shared tiles), on the kernel of the
+                // fewest tokens that takes them.
                 let (xs, ys, gs) = ((x.ts / 4) as u32, (y.ts / 4) as u32, (gate.ts / 4) as u32);
                 return (0..t).step_by(8).all(|j0| {
                     let (xa, ya, ga, nt) = (x.at(j0), y.at(j0), gate.at(j0), (t - j0).min(8) as u32);
                     be.launch(
-                        fk,
+                        fk[mv_multi_class(nt)],
                         (n_out.div_ceil(32), 1),
                         256,
                         &mut args![w, w2, xa, xs, ya, ys, n_out, n_in, mode, ga, gs, nt],
@@ -4319,6 +4346,20 @@ impl CudaPlan<'_> {
         let mut queued = 0;
         let per_op = tr && std::env::var("OXINFER_CUDA_DECODE_TRACE").is_ok_and(|v| v == "2");
         let mut kinds: std::collections::BTreeMap<&str, (usize, f64)> = Default::default();
+        // (`OXINFER_CUDA_DECODE_TRACE=2`: an event after each op, the device time between them
+        // summed per kind of op.)
+        let mut events: Vec<(*mut c_void, &str)> = Vec::new();
+        let mark = |events: &mut Vec<(*mut c_void, &str)>, kind: &'static str| {
+            let mut e = std::ptr::null_mut();
+            // SAFETY: an event of the current context, recorded on the default stream.
+            if unsafe { be.cu.cuEventCreate(&mut e, 0) } == 0 {
+                unsafe { be.cu.cuEventRecord(e, std::ptr::null_mut()) };
+                events.push((e, kind));
+            }
+        };
+        if per_op {
+            mark(&mut events, "");
+        }
         self.q8_last.set(Default::default());
         self.xh_last.set(Default::default());
         // The new keys and values down under the later layers' kernels (prefill plans).
@@ -4384,7 +4425,6 @@ impl CudaPlan<'_> {
             if replayed {
                 break;
             }
-            let ts = std::time::Instant::now();
             self.before_op(i, end);
             let launched = self.launch_tokens(op, ms, t);
             if !recording {
@@ -4405,10 +4445,7 @@ impl CudaPlan<'_> {
             }
             self.after_op(op, t);
             if per_op {
-                unsafe { be.cu.cuCtxSynchronize() };
-                let e = kinds.entry(op.kind()).or_default();
-                e.0 += 1;
-                e.1 += ts.elapsed().as_secs_f64() * 1e6;
+                mark(&mut events, op.kind());
             }
             if let Some(sg) = &stager {
                 for &c in &self.kv_writer[i] {
@@ -4459,6 +4496,19 @@ impl CudaPlan<'_> {
         // States no op wrote (none in practice) go down after everything.
         let queued = queue && queued == self.states.len();
         if per_op {
+            unsafe { be.cu.cuCtxSynchronize() };
+            for w in events.windows(2) {
+                let mut ms = 0f32;
+                // SAFETY: two recorded events of this context.
+                if unsafe { be.cu.cuEventElapsedTime(&mut ms, w[0].0, w[1].0) } == Some(0) {
+                    let e = kinds.entry(w[1].1).or_default();
+                    e.0 += 1;
+                    e.1 += f64::from(ms) * 1e3;
+                }
+            }
+            for (e, _) in events.drain(..) {
+                unsafe { be.cu.cuEventDestroy_v2(e) };
+            }
             eprintln!(
                 "[cuda decode ops t={t}: {:?}]",
                 kinds.iter().map(|(k, (n, us))| format!("{k} {n}x {us:.0}us")).collect::<Vec<_>>()
@@ -4699,7 +4749,9 @@ impl CudaPlan<'_> {
             }
         }
         // The recurrent ops again over the first `keep` tokens, from the inputs they kept (the
-        // outputs land in the arena, unused).
+        // outputs land in the arena, unused): every kept token in one launch where the step's
+        // ops take its tokens in one (`launch_batched`, each token's arithmetic its one-token
+        // launch's; on Qwen4-35B-A3B a rewind took 1.5-1.6 ms with a launch per token).
         for op in &self.ops {
             let ok = match *op {
                 COp::GdnConv {
@@ -4710,11 +4762,28 @@ impl CudaPlan<'_> {
                     dim,
                     kc,
                     save,
+                    par,
                     ..
-                } => (0..keep).all(|j| {
-                    let (x, out, st, w) = (save.at(j), out.at(j), ms.state(state), w.a);
-                    be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, st, w, dim, kc])
-                }),
+                } => {
+                    let kept = COp::GdnConv {
+                        f,
+                        x: save,
+                        out,
+                        state,
+                        w,
+                        dim,
+                        kc,
+                        save,
+                        par,
+                    };
+                    match (keep > 1).then(|| self.launch_batched(&kept, ms, keep)).flatten() {
+                        Some(ok) => ok,
+                        None => (0..keep).all(|j| {
+                            let (x, out, st, w) = (save.at(j), out.at(j), ms.state(state), w.a);
+                            be.launch(f, (dim.div_ceil(256), 1), 256, &mut args![x, out, st, w, dim, kc])
+                        }),
+                    }
+                }
                 COp::GdnRule {
                     f,
                     out,
@@ -4723,12 +4792,38 @@ impl CudaPlan<'_> {
                     p,
                     threads,
                     save,
+                    lens,
+                    seq,
+                    seq_warp,
+                    seq_block,
                     ..
-                } => (0..keep).all(|j| {
-                    let (c, z, b, a) = (save[0].at(j), save[1].at(j), save[2].at(j), save[3].at(j));
-                    let (out, st, cst) = (out.at(j), ms.state(state), cst.a);
-                    be.launch(f, (p.nv, 1), threads, &mut args![c, z, b, a, out, st, cst, p])
-                }),
+                } => {
+                    let kept = COp::GdnRule {
+                        f,
+                        c: save[0],
+                        z: save[1],
+                        b: save[2],
+                        a: save[3],
+                        out,
+                        state,
+                        cst,
+                        p,
+                        threads,
+                        save,
+                        lens,
+                        seq,
+                        seq_warp,
+                        seq_block,
+                    };
+                    match (keep > 1).then(|| self.launch_batched(&kept, ms, keep)).flatten() {
+                        Some(ok) => ok,
+                        None => (0..keep).all(|j| {
+                            let (c, z, b, a) = (save[0].at(j), save[1].at(j), save[2].at(j), save[3].at(j));
+                            let (out, st, cst) = (out.at(j), ms.state(state), cst.a);
+                            be.launch(f, (p.nv, 1), threads, &mut args![c, z, b, a, out, st, cst, p])
+                        }),
+                    }
+                }
                 _ => true,
             };
             if !ok {
