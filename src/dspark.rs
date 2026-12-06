@@ -3222,6 +3222,8 @@ pub struct Adaptive {
     /// draft round): where draft rounds lose, a probe comes sooner then (copied text is where a
     /// draft model's blocks are accepted whole).
     pub hint: bool,
+    /// The last draft round's tokens and seconds (its draft pass and verification).
+    last: (f64, f64),
 }
 
 impl Default for Adaptive {
@@ -3237,6 +3239,7 @@ impl Default for Adaptive {
             rounds: 0,
             prior: crate::spec_cost::CostPrior::default(),
             hint: false,
+            last: (0.0, 0.0),
         }
     }
 }
@@ -3282,14 +3285,18 @@ impl Adaptive {
             self.verify.resize(verified + 1, (0.0, 0));
         }
         // The first pass of a length may build its plan and allocate what a rewind needs (a DGX
-        // Spark, Qwen3.8-27B: 248 ms where the later ones take 110), which says nothing of the
-        // rounds to come: for the draft rounds' gain it counts as the prior prices it from the
-        // lengths measured, when that is less.
+        // Spark, Qwen3.8-27B: 200-248 ms where the later ones take 95-110), which says nothing of
+        // the rounds to come: it counts as the prior prices it from the lengths measured, when
+        // that is less, for the draft rounds' gain and as the length's cost. (Kept as measured,
+        // it priced that length out of every later round, so that it was never measured again:
+        // the same reply verified 2 drafts a round in some runs, at 15.0-16.6 tok/s, and 3 to 7
+        // in others, at 18.5-19.4.) An estimate too low is corrected by the next round taking that
+        // length, which it makes likelier.
         let priced = match self.verify[verified].1 {
             0 => self.verify_time(verified).map_or(verify, |e| e.min(verify)),
             _ => verify,
         };
-        Self::ema(&mut self.verify[verified], verify);
+        Self::ema(&mut self.verify[verified], priced);
         if probs.is_empty() {
             self.plain_run += 1;
             return;
@@ -3322,6 +3329,7 @@ impl Adaptive {
             b.1 += 1.0;
         }
         let (t, s) = (emitted as f64, draft + priced);
+        self.last = (t, s);
         // The mean of the first few draft rounds, then a moving average: one unlucky round among
         // the first two (a block rejected early, or the first pass of a length) would otherwise
         // decide alone, and stop drafting where drafts win (the CPU's code: 8 plain rounds before
@@ -3381,6 +3389,14 @@ impl Adaptive {
         // margin).
         let loss = self.gain.1 - self.gain.0 * plain * (1.0 - Self::MARGIN);
         if loss <= 0.0 {
+            return self.best_k(k_max);
+        }
+        // The round before drafted and won by itself (a probe where the text turned predictable):
+        // drafting goes on while rounds win, without waiting for the average of the losing rounds
+        // before to turn and a whole further probe interval (a DGX Spark, Qwen3.8-27B, 8 runs of
+        // 400 tokens: 17.4-20.6 tok/s on prose and 22.8-29.8 on code without, 19.2-21.1 and
+        // 24.8-29.1 with).
+        if self.plain_run == 0 && self.last.0 > 0.0 && self.last.1 < self.last.0 * plain * (1.0 - Self::MARGIN) {
             return self.best_k(k_max);
         }
         // Draft rounds lose: a probe once the plain steps since the last one have earned its
