@@ -145,11 +145,20 @@ fn a_cleared_token_does_not_come_back() {
     wait_for("a has none", || has(&a).is_none() && has(&b).is_none());
     assert!(file(&s_dir).is_some_and(|f| f["token"] == FAKE), "s's store still has it");
 
+    // What s starts with is its store's token: read as a server opens it, before s starts (once
+    // started, a member may tell it of the clearing before this test looks).
+    let opened = super::super::super::hf_token::HfToken::open(Some(s_dir.join("keys")), false);
+    assert_eq!(opened.stored().as_deref(), Some(FAKE), "it starts with what its store has");
+    drop(opened);
     let s = keyed_in(&tmp.0, "s", |_| {});
     assert_eq!(s.id(), s_id);
-    assert_eq!(has(&s).as_deref(), Some(FAKE), "it starts with what its store has");
     wait_for("s takes the clearing", || has(&s).is_none());
     wait_for("s wrote the clearing", || file(&s_dir).is_some_and(|f| f["token"].is_null()));
+    // (The clearing s has is b's, the one write that is newer than its token: not one of its own.)
+    assert_eq!(
+        (&status(&s)["stored"]["updated"], &status(&s)["stored"]["source"]),
+        (&status(&b)["stored"]["updated"], &json!("cluster"))
+    );
     everyone_sees_everyone(&[&a, &b, &s]);
     // (Several exchanges later, nobody has it again.)
     let polls = |n: &Node| n.api.cluster.gossip_in.load(Ordering::Relaxed);
