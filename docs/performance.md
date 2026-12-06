@@ -4366,7 +4366,57 @@ Where oxinfer is still behind on this machine: **long contexts** (0.69-0.70x of 
 4096 tokens on Llama-3.2-1B with the f32 cache, 0.82-0.85x with `kv_cache=f16`: attention
 takes 5.4 ms a token where its 134 MB of half rows would take 1.8 ms at 75 GB/s); **short prompts**
 (under about a hundred tokens, as in the section above); **Q6_K and Q3_K** decode on few threads
-(per 32: their per-256 kernels were no faster on aarch64 either).
+(per 32: their per-256 kernels were no faster on aarch64 either). (Long-context attention since:
+[the next section](#x86-64-cpu-long-context-decode-attention-december-2026).)
+
+#### x86-64 CPU long-context decode attention (December 2026)
+
+The gap left above: one token after 4096 on Llama-3.2-1B spent 5.4 ms in attention with a half
+cache, where its 134 MB would stream in 1.8 ms. `attn::bench::decode_layers` reproduces that
+step on its own: one-token attention (`attn::attend_shared`, as `model::attention_kv` calls it
+for fewer (token, KV head) pairs than threads) over 16 layers' caches laid out as
+`model::LayerCache` (`[position][KV head][64]`, 8 KV heads of 4 query heads), a 512 MB buffer
+read between steps in place of the weights, with the time of each of the three phases. Before:
+f16 5.0-5.2 ms a step, of which scores 2.8-3.1, softmax 0.35, values 1.8-2.0; the plain parallel
+reads between steps ran at 65-69 GB/s, so attention drew 26-27 GB/s.
+
+- **Scores by contiguous blocks.** The scores phase gave a task to each (KV head, block of about
+  340 keys): a task read 128 bytes (f16) of every 1 KB row. A task now takes a block of about
+  43 positions for every KV head, a contiguous stretch of the cache, the heads taking turns by 16
+  keys. Scores 2.8-3.1 -> 1.8-1.9 ms a step.
+- **Scores 16 keys at a time on AVX-512** (`attn::score_rows_avx512`): two keys share a register
+  (8 lanes each), two heads at a time, and the lane sums of 16 keys are transposed so that
+  `dot`'s in-order sum of the 8 lanes runs on 16 keys at once, where the AVX2 kernel summed each
+  key's lanes one by one. Scores 1.8-1.9 -> 1.4-1.5 ms.
+
+Both keep every operation of the per-head loop in its order: the outputs are bit-identical (the
+bench's checksums compare equal; `attn::tests::score_rows_match_dot_bitwise` holds the new
+kernel to `dot` for f32 and half keys, and `shared_matches_per_head` now runs half caches too).
+Bench, 32 threads, four alternations under the lock (load average 68 to 79), ms a step:
+
+| cache | before | blocks | blocks + AVX-512 scores |
+|---|---|---|---|
+| f16 | 5.02-5.15 | 3.78-4.03 | 3.42-3.73 |
+| f32 | 6.73-7.16 | 6.09-6.46 | 5.81-5.95 |
+
+In the model (`OXINFER_ROWS_CPU=1 OXINFER_ROWS_CTX=4096 OXINFER_ROWS_PROFILE=1 rows_bench`,
+Llama-3.2-1B Q4_K_M, one row, 32 threads, `6e0844c` and this build alternated three times, load
+average 21 to 40): attention 5.1 / 5.4 / 5.3 -> 3.7 / 3.6 / 4.3 ms a token with `kv_cache=f16`,
+7.1 / 7.5 / 7.8 -> 5.7 / 6.1 / 6.8 with f32; the step 18.0 / 19.0 / 18.5 -> 17.2 / 16.7 / 20.0
+ms (f16; the last pair ran as the load rose) and 20.0 / 21.2 / 22.1 -> 18.7 / 19.9 / 22.4 (f32).
+
+Measured and not kept: software prefetching of the value rows 16 or 32 rows ahead (f16
+3.82-4.06 against 3.87-4.11 without, f32 6.40-6.47 against 6.13-6.50); value slices of 32
+columns on AVX-512, a cache line of half values (f16 4.48-4.85 against 4.26-4.62 ms with the
+slices of 16, two alternations); in a standalone copy of the kernel, a copy of the values into
+per-slice contiguous rows during the scores phase (the copy cost more than the value phase
+saved) and one value task per query head (the value phase 2.4-2.6 -> 4.6-6.3 ms).
+
+What is left: the value phase (1.7-1.9 ms f16, 3.0-3.2 f32) and the softmax (0.3). The values'
+sums run in key order (the per-head loop's bits), so a task walks every key of its column slice
+and the phase cannot split the keys: 32 tasks of 16 columns for this model, each reading 32
+bytes of every 1 KB row. A split-K merge (as flash decoding does) would end the bit equality
+between one-token steps and the verification passes that take the per-head loop.
 
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
