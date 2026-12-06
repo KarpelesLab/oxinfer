@@ -2261,6 +2261,29 @@ fn auto_models_admission() {
     std::fs::remove_dir_all(&base).ok();
 }
 
+/// The idle shutdown: with nothing loaded the listener stops on its own; requests that use no
+/// model do not keep it up.
+#[test]
+fn idle_shutdown() {
+    let s = serve("model=m=/nonexistent/model; idle_shutdown_min=0.05");
+    let a = s.addr();
+    let t0 = std::time::Instant::now();
+    let (st, _) = request(a, "GET", "/v1/models", "");
+    assert_eq!(st, 200);
+    assert!(!s.is_stopped());
+    while !s.is_stopped() {
+        assert!(t0.elapsed().as_secs() < 20, "still running after 20 s");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(t0.elapsed().as_secs_f64() >= 2.5, "stopped after {:?}", t0.elapsed());
+    s.wait().unwrap();
+    assert!(std::net::TcpStream::connect(a).is_err());
+    let mut o = oxinfer::server::ServerOptions::default();
+    o.set("idle_shutdown_min", "0").unwrap();
+    assert!(o.idle_shutdown.is_none());
+    assert!(o.set("idle_shutdown_min", "-1").is_err());
+}
+
 /// A model fetched and loaded because a request names it, then unloaded once idle.
 #[test]
 #[ignore = "fetches Qwen/Qwen3-0.6B"]

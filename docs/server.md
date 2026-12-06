@@ -280,6 +280,12 @@ idle models are unloaded first; so are those that took GPU memory when a chat mo
 would not fit in the GPU's free memory, and any idle model while the system has less memory
 available than its reserve (20% of RAM, at most 2 GB; other programs' demand counts). Models
 unused for `--idle-unload` minutes (default 30, `0` never; `idle_unload_min`) are unloaded too.
+With `--idle-shutdown MIN` (`idle_shutdown_min`, default never) the server exits once it has
+been idle that long: no model loaded or loading, no model request in flight, no download, load
+or video job, counted from the start or from the moment the last of these ended (usually the last
+model's unload, so `--idle-unload 10 --idle-shutdown 5` exits 15 minutes after the last request).
+Requests that use no model (`/v1/models`, the status page the GUI polls) do not keep it up.
+Through the C API, `oxi_server_wait` returns when it stops.
 A model that a request is using is never unloaded for another, and a model is not loaded
 beside models in use beyond a limit: `--memory-gb` when it was given, else the machine's memory
 less its reserve. The load is then refused with a 507 (`insufficient_memory`) that names the
@@ -1359,7 +1365,7 @@ Server options: `--listen ADDR` (port 0 picks one), `--api-key KEY` (or `$OXINFE
 requests need `Authorization: Bearer KEY`), `--keys-dir DIR|none` (where the [API keys](#api-keys)
 made with `oxinfer keys` are stored; a server that uses the library's or the C API's defaults
 reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `--max-body-mb N` (default 16),
-`--preload`, `--download`, `--memory-gb F`, `--idle-unload MIN`, `--no-auto-models`,
+`--preload`, `--download`, `--memory-gb F`, `--idle-unload MIN`, `--idle-shutdown MIN`, `--no-auto-models`,
 `--cache-dir DIR`, `--threads N`,
 `--stall-accept S`, `--stall-first S`, `--stall-token S`, `--stall-load S`, `--failover N`, `--suspect S`
 ([a request that makes no progress](cluster.md#a-member-that-takes-a-request-and-produces-nothing): defaults 30, 180, 120, 1800, 2, 60; `0` turns a limit off),

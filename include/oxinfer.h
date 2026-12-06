@@ -1428,6 +1428,9 @@ typedef int (*oxi_bytes_fn)(void *user, const char *data, size_t len);
  *   idle_unload_min=F    unload models unused for F minutes (default 30; 0: never); idle models
  *                        also go when a load needs their RAM or GPU memory, and while the
  *                        system is short of memory
+ *   idle_shutdown_min=F  stop the server after F minutes idle (default 0: never): no model
+ *                        loaded or loading, no model request, download or video job, since the
+ *                        start or since the last of these ended; oxi_server_wait then returns
  *   learn_dir=DIR        where the profiles of chat models live (requests for MODEL@PROFILE are
  *                        logged as episodes and run with the profile's adapter, see
  *                        docs/learning.md; default ~/.cache/oxinfer/learn; none: off)
@@ -1443,6 +1446,10 @@ char *oxi_server_start(OxiServer *s);
 
 /* Stops the listener (requests in flight finish first). Returns 0 or -1. */
 int oxi_server_stop(OxiServer *s);
+
+/* Blocks until the listener stops (oxi_server_stop from another thread, or idle_shutdown_min).
+ * Returns 0 (at once when it is not running), or -1 when a server thread panicked. */
+int oxi_server_wait(OxiServer *s);
 
 /* Handles one request without HTTP: `method` ("GET", "POST"), `path` ("/v1/chat/completions"),
  * `content_type` ("application/json" or "multipart/form-data; boundary=..."; may be NULL),

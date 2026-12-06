@@ -3958,6 +3958,31 @@ pub unsafe extern "C" fn oxi_server_stop(s: *mut OxiServer) -> c_int {
     })
 }
 
+/// Blocks until the listener stops (`oxi_server_stop` from another thread, or the idle shutdown
+/// of the `idle_shutdown_min` option). Returns 0 (at once when it is not running), or -1 when a
+/// server thread panicked.
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_server_wait(s: *mut OxiServer) -> c_int {
+    guard(-1, || {
+        let s = unsafe { server(s) }?;
+        loop {
+            {
+                let mut r = s.running.lock().unwrap_or_else(|p| p.into_inner());
+                match r.as_ref() {
+                    None => return Ok(0),
+                    Some(run) if run.is_stopped() => {
+                        r.take().unwrap().wait()?;
+                        return Ok(0);
+                    }
+                    Some(_) => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    })
+}
+
 /// Handles one request without HTTP (`method` and `path` as in HTTP; `content_type` and
 /// `authorization` may be NULL): the body, complete or streamed, goes to `on_body`, the content
 /// type to `*content_type_out` when it is not NULL (free with `oxi_string_free`). Returns the

@@ -285,6 +285,17 @@ pub(crate) struct Work {
 }
 
 impl Work {
+    /// A download or a model load started by hand is running.
+    pub(crate) fn active(&self) -> bool {
+        lock(&self.jobs).iter().any(|j| j.running())
+            || lock(&self.loads).iter().any(|l| {
+                matches!(
+                    lock(&l.st)["state"].as_str(),
+                    Some("queued" | "waiting" | "downloading" | "loading")
+                )
+            })
+    }
+
     fn new_id(&self, prefix: &str) -> String {
         format!("{prefix}{}", self.next.fetch_add(1, Ordering::Relaxed) + 1)
     }

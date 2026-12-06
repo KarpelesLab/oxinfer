@@ -51,6 +51,8 @@ options:\n\
 \x20 --memory-gb N         memory for loaded models together; least recently used ones are\n\
 \x20                       unloaded to make room (default 80% of RAM)\n\
 \x20 --idle-unload MIN     unload models unused for MIN minutes (default 30; 0: never)\n\
+\x20 --idle-shutdown MIN   exit after MIN minutes with no model loaded and nothing running or\n\
+\x20                       downloading, since the start or the last model's unload (default: never)\n\
 \x20 --no-auto-models      only the listed models (and those loaded in the GUI) can be requested\n\
 \x20 --cache-dir DIR       where repo ids are fetched to\n\
 \x20 --prompt-cache DIR    keep chat models' session snapshots in DIR (auto:\n\

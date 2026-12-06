@@ -415,6 +415,12 @@ pub struct ServerOptions {
     /// needs their memory (the budget, the system's or the GPU's) and while the system runs short
     /// of memory (other programs' demand included).
     pub idle_unload: Option<std::time::Duration>,
+    /// The server stops once it has been idle this long (key `idle_shutdown_min`, minutes;
+    /// default `0`, never; `--idle-shutdown`): no model loaded or loading, no model request in
+    /// flight, no download, load or video job, since its start or since the last of these
+    /// ended (the last model unloaded, say). Requests that use no model (listings, the status
+    /// page) do not count. [`http::Running::wait`] then returns.
+    pub idle_shutdown: Option<std::time::Duration>,
     /// Where the profiles of the chat models live (key `learn_dir`: a directory, created
     /// private; `auto`, the default, for `~/.cache/oxinfer/learn`; `none` turns profiles off): a
     /// chat request for `MODEL@PROFILE` runs `MODEL` with the LoRA adapter of
@@ -502,6 +508,7 @@ impl Default for ServerOptions {
             update_feed: None,
             auto_models: false,
             idle_unload: Some(std::time::Duration::from_secs(30 * 60)),
+            idle_shutdown: None,
             learn_dir: Some(default_learn_dir()),
             opencode_context: None,
             peers: Vec::new(),
@@ -570,6 +577,7 @@ impl ServerOptions {
         "update_feed",
         "auto_models",
         "idle_unload_min",
+        "idle_shutdown_min",
         "learn_dir",
         "opencode_context",
         "stall_accept",
@@ -676,16 +684,21 @@ impl ServerOptions {
             "fhe" => self.fhe = parse_bool(key, value)?,
             "fhe_insecure" => self.fhe_insecure = parse_bool(key, value)?,
             "fhe_dir" => self.fhe_dir = opt_str(value).map(PathBuf::from),
-            "idle_unload_min" => {
-                self.idle_unload = match value {
+            "idle_unload_min" | "idle_shutdown_min" => {
+                let d = match value {
                     "" | "0" | "off" | "never" | "none" => None,
                     v => {
                         let m = num(v)?;
                         if !(m > 0.0 && m.is_finite()) {
-                            bail!("idle_unload_min: expected minutes > 0 (0 or off: never), got {v:?}");
+                            bail!("{key}: expected minutes > 0 (0 or off: never), got {v:?}");
                         }
                         Some(std::time::Duration::from_secs_f64(m * 60.0))
                     }
+                };
+                if key == "idle_unload_min" {
+                    self.idle_unload = d;
+                } else {
+                    self.idle_shutdown = d;
                 }
             }
             "learn_dir" => {
@@ -1273,6 +1286,15 @@ impl Api {
     /// Unloads every idle model.
     pub fn unload_all(&self) {
         self.models.unload_idle(u64::MAX);
+    }
+
+    /// Whether the server is doing anything [`ServerOptions::idle_shutdown`] waits for: a model
+    /// loaded, loading or in use, a model request in flight, a download, load or video job.
+    pub fn active(&self) -> bool {
+        self.models.status().iter().any(|m| m.loaded || m.busy)
+            || !self.activity.requests().is_empty()
+            || !self.videos.running().is_empty()
+            || self.work.active()
     }
 
     /// The model requests in flight (running, or waiting for their model), oldest first.

@@ -90,6 +90,12 @@ impl Running {
         Ok(())
     }
 
+    /// Whether the server has stopped ([`Running::stop`], or the idle shutdown of
+    /// [`super::ServerOptions::idle_shutdown`]); [`Running::wait`] then returns at once.
+    pub fn is_stopped(&self) -> bool {
+        self.threads.iter().all(|t| t.is_finished())
+    }
+
     /// Stops accepting connections, lets the requests in flight finish and returns.
     pub fn stop(self) -> Result<()> {
         self.shutdown.store(true, Ordering::SeqCst);
@@ -228,6 +234,7 @@ pub fn start(api: Arc<Api>) -> Result<Running> {
         }
     })?;
     upkeep(&api, &tls, &shutdown);
+    idle_shutdown(&api, &shutdown);
     Ok(Running {
         addr: listeners[0].addr,
         listeners,
@@ -235,6 +242,38 @@ pub fn start(api: Arc<Api>) -> Result<Running> {
         shutdown,
         threads: vec![ender],
     })
+}
+
+/// [`super::ServerOptions::idle_shutdown`]: polled every second, from the start; the listeners
+/// stop once the API has been idle that long ([`Api::active`]).
+fn idle_shutdown(api: &Arc<Api>, shutdown: &Arc<AtomicBool>) {
+    let Some(after) = api.options().idle_shutdown else { return };
+    let (weak, stop, log) = (Arc::downgrade(api), shutdown.clone(), api.options().log);
+    let _ = std::thread::Builder::new().name("oxinfer-idle".into()).spawn(move || {
+        let mut since = std::time::Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let Some(api) = weak.upgrade() else { break };
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if api.active() {
+                since = std::time::Instant::now();
+            } else if since.elapsed() >= after {
+                if log {
+                    let s = after.as_secs_f64();
+                    let t = if s < 120.0 {
+                        format!("{s:.0} s")
+                    } else {
+                        format!("{:.0} min", s / 60.0)
+                    };
+                    eprintln!("[idle for {t}: shutting down]");
+                }
+                stop.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+    });
 }
 
 /// The background work of the listeners' TLS: the self-signed certificate follows the machine's
