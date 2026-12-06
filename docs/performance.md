@@ -4418,6 +4418,40 @@ and the phase cannot split the keys: 32 tasks of 16 columns for this model, each
 bytes of every 1 KB row. A split-K merge (as flash decoding does) would end the bit equality
 between one-token steps and the verification passes that take the per-head loop.
 
+#### CPU decode attention: the value phase, and aarch64 (December 2026)
+
+Same bench (`attn::bench::decode_layers`, Llama-3.2-1B shapes, 4096 keys, 16 layers), the
+previous build and this one alternated, ms a step:
+
+| machine | cache | before | after |
+|---|---|---|---|
+| DGX Spark (GB10, 20 threads), load 1 to 3 | f16 | 6.17-6.74 | 4.39-4.91 |
+| | f32 | 4.54-4.77 | 4.42-4.62 |
+| Threadripper 9970X (32 threads), load 5 to 9 | f16 | 2.90-3.03 | 2.83-2.95 |
+| | f32 | 4.96-4.98 | 4.85-4.90 |
+
+- **aarch64 half caches.** The NEON kernels took f32 caches only: with `kv_cache=f16` the scores
+  and the values ran on the portable loops. Half keys and values are now widened with FCVTL as
+  they load, and the scores take 4 keys at a time (`attn::score_rows_neon`: two heads, the lane
+  sums of 4 keys transposed so that `dot`'s in-order sum of the 8 lanes runs on the 4 keys at
+  once). On the Spark, f16 scores 1.81-1.84 -> 1.19-1.23 ms, values 3.81-4.40 -> 2.68-3.19.
+- **AVX-512 values** (`attn::weighted_rows_avx512`): 16 columns a register, up to 64 columns in one
+  pass over the rows. The value phase 1.53-1.58 -> 1.47-1.56 ms (f16) on the 9970X.
+
+Every sum keeps its order, so the outputs are bit-identical to before (the bench's checksums are
+equal on both machines, and equal between them; `attn::tests::weighted_rows_match_axpy_bitwise`,
+`x86_value_kernels_match_portable_bitwise` and `dots_match_dot_kv_half_bitwise` hold the new
+kernels to the scalar loops, on the Spark for NEON).
+
+The x86 value phase is bound by memory, not arithmetic: with half values a 16-column slice is 32
+bytes, so two tasks fetch each 64-byte line, and the phase moves about 85 GB/s of lines where
+plain parallel reads ran at 79-83 GB/s. Measured and not kept (f16, load 9 to 38): slices of 32
+columns (whole lines, 16 tasks: values 1.94-2.46 ms against 1.49-1.52), 64 columns (2.26-2.36
+in one pass), blocks of 2 heads (64 tasks, each line fetched by four: 3.04-3.08), software
+prefetching 16 to 128 rows ahead (within the noise, also on the Spark, where blocks of 2 heads
+took 4.48-4.59 ms against 2.74-2.92). What is left is unchanged: the value phase cannot split
+the keys without ending the bit equality described above.
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for
@@ -6983,6 +7017,47 @@ features in both builds. By the kernel's time per layer above, about 16 s of the
 attention (12 layers); on one core the two products take about 2.2 and 2.5 cycles a pair (at
 the 5.2 GHz `/proc/cpuinfo` showed) against the 2 that two 512-bit FMA pipes allow, so what is
 left there is mostly the arithmetic itself.
+
+### The towers' attention kernel, round 3: the exponential, and aarch64 (December 2026)
+
+Stage by stage on one core (`vision_attn::tests::bench_stages`: one task's loop, 128 queries
+against 4096 keys of 64 channels), the softmax step was 0.19 ns of about 1.0 ns a query-key pair,
+most of it `fast_exp`'s 27 vector operations. The kernels now evaluate the same polynomial with
+fused multiply-adds, the multiple of ln 2 rounded to even and the power of two applied with
+`vscalefps` (`vision_attn::exp_fma`: 12 operations, within 4e-7 of `fast_exp`, which the test
+checks over a sweep). The two products then run at about 2 cycles a pair each, the FMA pipes'
+limit, so the kernel's arithmetic is now mostly the products.
+
+The same kernel now runs on aarch64 (`vision_attn::arm`: the AVX-512 kernel's operations on
+4-wide NEON registers, register tiles of 4 keys or channels x 16 queries, 4 elements of a key
+or value row loaded as one vector and taken lane by lane, so the same bits; tests on the Spark
+hold the products to a scalar fused loop and the softmax step to the portable one, bit for bit).
+The Qwen tower takes it when no GPU is active (`OXINFER_TOWER_ATTN_REF=1` restores the chunked
+attention), SAM's attention (`unlimited_ocr`) always.
+
+Threadripper 9970X, the previous build and this one alternated under the lock:
+
+| | before | after |
+|---|---|---|
+| one core, ns a pair: scores / softmax / `P V` / total (load 9 to 13) | 0.40-0.46 / 0.19 / 0.40-0.46 / 0.98-1.11 | 0.39-0.41 / 0.10-0.11 / 0.39-0.41 / 0.88-0.93 |
+| kernel, 32 threads, 47000 tokens x 12 heads (s, one tower layer; load 31) | 1.195-1.223 | 1.060-1.127 |
+| Qwen3.5-0.8B tower, 4000x3000 (11750 tokens), `qwen_tower_dump --cpu` (s; load 17 to 38) | 24.43 / 23.90 | 24.16 / 22.26 |
+
+DGX Spark (GB10: 10 Cortex-X925 + 10 Cortex-A725, 20 threads), `qwen_tower_dump --cpu` built
+with the `ci` profile, the previous build (the chunked attention, `sd::ops::attention` on the
+CPU) and this one alternated: 133.8 / 132.6 -> 71.4 / 70.8 s. The kernel alone there: one X925
+core 2.14 ns a pair (scores 0.80, softmax 0.50, `P V` 0.84), one A725 core 7.59; 20 threads,
+47000 tokens x 12 heads, 4.62 to 4.70 s a layer.
+
+The image is a new synthetic 4000x3000 JPEG (`magick -seed 7 -size 4000x3000 plasma:fractal
+-quality 90`; the previous round's was not kept); on the 9970X the build before took 22.45 /
+22.97 s on it at load 10 to 24. The new exponential changes the last bits: the features differ
+from the previous build's by at most 6.1e-4 (rms 2.1e-6) for features of magnitude up to 5.1,
+and `vision_attn::tests::matches_plain_attention` holds at 1e-5. The Spark's features are
+byte-identical to the 9970X's; the chunked attention the Spark took before was up to 4.4e-2 (rms
+9.3e-5) from them. With the attention near the products' limit, what is left of the tower's
+time is in the kernel's multi-core rate (about 1.3 ns a pair per core on 32 threads against
+0.88 on one, on a shared machine) and the tower's linear layers.
 
 ## Quantization quality
 
