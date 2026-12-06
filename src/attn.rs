@@ -5,8 +5,9 @@
 //! shared by `g` heads was read `g` times, and a decode step with few key-value heads had few
 //! tasks. Here one step runs in three parallel phases, each reading every shared row once:
 //!
-//! 1. scores: tasks over blocks of keys, each scoring its keys against every head that shares them
-//!    ([`dots`]: one load of a key serves up to 8 heads);
+//! 1. scores: tasks over blocks of key positions (every unit's keys there, a contiguous stretch
+//!    of a cache), each scoring its keys against every head that shares them ([`dots`]: one load
+//!    of a key serves up to 8 heads);
 //! 2. weights: per (unit, head) the caller's softmax over the whole score row;
 //! 3. values: tasks over column slices of the value width (and blocks of heads), each
 //!    accumulating its heads' output slices over all keys in order ([`weighted_rows`]: a value
@@ -254,6 +255,10 @@ impl Drop for Kept {
     }
 }
 
+/// Keys of one unit scored at a time in the first phase of [`attend_shared`] (the units of a
+/// block of positions take turns).
+const SCORE_CHUNK: usize = 16;
+
 /// `scores(unit, keys, out)` of [`attend_shared`].
 pub(crate) type ScoreFn<'a> = dyn Fn(usize, Range<usize>, &mut [f32]) + Sync + 'a;
 
@@ -295,38 +300,59 @@ pub(crate) fn attend_shared<'v, T: KvElem>(
     let sp = Ptr(sc.as_mut_ptr());
     let vp = RowPtr(vrows.as_mut_ptr());
 
-    // 1. Scores (and the value rows' addresses), over blocks of keys: enough blocks to keep every
-    // thread busy, at least 16 keys each so the queries' loads are amortized; key-block-major, so
-    // the tasks running together read neighbouring rows of every unit (the units of one query
-    // are usually interleaved in memory, as KV heads are).
-    let kc = total.div_ceil(3 * threads).max(16);
+    #[cfg(test)]
+    let mut tp = std::time::Instant::now();
+    #[cfg(test)]
+    let mut lap = |i: usize| {
+        let t = std::time::Instant::now();
+        PHASE_NS[i].fetch_add((t - tp).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        tp = t;
+    };
+    // 1. Scores (and the value rows' addresses), over blocks of key positions, each task taking
+    // every unit's keys at its positions: the units of one query are usually interleaved in memory
+    // (KV heads), so a task reads one contiguous stretch of the cache. Within a block, the units
+    // take turns by [`SCORE_CHUNK`] keys, so the rows a turn reads are neighbours. (A task per
+    // (unit, block of keys), as before, read a few hundred bytes of every row at a stride of a
+    // kilobyte or more.)
     let nmax = ns.iter().copied().max().unwrap_or(0);
-    let nsr = &ns;
-    let tasks: Vec<(usize, usize)> = (0..nmax)
-        .step_by(kc)
-        .flat_map(|j| (0..units).filter(move |&u| j < nsr[u]).map(move |u| (u, j)))
-        .collect();
-    pool::run(tasks.len(), &|ti| {
-        let (u, j0) = tasks[ti];
-        let (n, j1) = (ns[u], (j0 + kc).min(ns[u]));
-        let len = j1 - j0;
-        let mut buf = vec![0f32; heads * len];
-        scores(u, j0..j1, &mut buf);
-        let base = heads * koffs[u];
-        for h in 0..heads {
-            // SAFETY: tasks write disjoint (unit, head, key) entries of `sc` and disjoint (unit,
-            // key) entries of `vrows`, both outliving the call.
-            let dst = unsafe { std::slice::from_raw_parts_mut(sp.get().add(base + h * n + j0), len) };
-            dst.copy_from_slice(&buf[h * len..(h + 1) * len]);
-        }
-        for j in j0..j1 {
-            let v = value(u, j);
-            assert!(v.len() >= vw);
-            // SAFETY: as above.
-            unsafe { *vp.get().add(koffs[u] + j) = Row(v.as_ptr() as *const ()) };
+    let kc = nmax.div_ceil(3 * threads).max(SCORE_CHUNK);
+    pool::run(nmax.div_ceil(kc), &|ti| {
+        let (b0, b1) = (ti * kc, ((ti + 1) * kc).min(nmax));
+        let mut buf = [0f32; 64 * SCORE_CHUNK];
+        let mut heap = Vec::new();
+        let buf: &mut [f32] = if heads <= 64 {
+            &mut buf[..heads * SCORE_CHUNK]
+        } else {
+            heap.resize(heads * SCORE_CHUNK, 0.0);
+            &mut heap
+        };
+        for j0 in (b0..b1).step_by(SCORE_CHUNK) {
+            for u in 0..units {
+                let (n, j1) = (ns[u], (j0 + SCORE_CHUNK).min(b1).min(ns[u]));
+                if j0 >= j1 {
+                    continue;
+                }
+                let len = j1 - j0;
+                scores(u, j0..j1, &mut buf[..heads * len]);
+                let base = heads * koffs[u];
+                for h in 0..heads {
+                    // SAFETY: tasks write disjoint (unit, head, key) entries of `sc` and disjoint
+                    // (unit, key) entries of `vrows`, both outliving the call.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(sp.get().add(base + h * n + j0), len) };
+                    dst.copy_from_slice(&buf[h * len..(h + 1) * len]);
+                }
+                for j in j0..j1 {
+                    let v = value(u, j);
+                    assert!(v.len() >= vw);
+                    // SAFETY: as above.
+                    unsafe { *vp.get().add(koffs[u] + j) = Row(v.as_ptr() as *const ()) };
+                }
+            }
         }
     });
 
+    #[cfg(test)]
+    lap(0);
     // 2. Weights, per (unit, head).
     pool::run(units * heads, &|ti| {
         let (u, h) = (ti / heads, ti % heads);
@@ -336,6 +362,8 @@ pub(crate) fn attend_shared<'v, T: KvElem>(
         weights(u, h, row);
     });
 
+    #[cfg(test)]
+    lap(1);
     // 3. Values, over column slices of the output rows and blocks of heads (a value row's slice
     // is read once per 4 heads, from a near cache).
     let (mut cw, mut hb) = (vw.min(64), heads);
@@ -385,7 +413,13 @@ pub(crate) fn attend_shared<'v, T: KvElem>(
             h += r;
         }
     });
+    #[cfg(test)]
+    lap(2);
 }
+
+/// Nanoseconds spent in each phase of [`attend_shared`] (tests' benches).
+#[cfg(test)]
+static PHASE_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// `out[r][c - c0] = sum_j w[r][j] rows[j][c]` for `c` in `c0..c1`, from zero in order of `j`
 /// (a multiply then an add, as an `axpy` into a zeroed row).
@@ -517,6 +551,44 @@ mod tests {
         }
     }
 
+    /// `score_rows` (on x86-64 with AVX-512, its 16-key kernel for whole groups) against `dot` of
+    /// each (head, key), f32 and half keys, bit for bit: head counts odd and even, widths with
+    /// and without a remainder of 8, key ranges with and without a remainder of 16, a scale.
+    #[test]
+    fn score_rows_match_dot_bitwise() {
+        fn case<T: KvElem>(cv: fn(f32) -> T, seed: &mut u64) {
+            for &hd in &[8usize, 12, 64, 72, 128, 256] {
+                for heads in [1usize, 2, 3, 4, 9] {
+                    for (j0, j1) in [(0usize, 0usize), (3, 8), (0, 16), (5, 38), (100, 164)] {
+                        for scale in [None, Some(0.125f32)] {
+                            let keys: Vec<Vec<T>> = (0..j1).map(|_| (0..hd).map(|_| cv(lcg(seed))).collect()).collect();
+                            let q: Vec<Vec<f32>> = (0..heads).map(|_| (0..hd).map(|_| lcg(seed)).collect()).collect();
+                            let qr: Vec<&[f32]> = q.iter().map(|v| &v[..]).collect();
+                            let len = j1 - j0;
+                            let mut out = vec![f32::NAN; heads * len];
+                            score_rows(&qr, j0..j1, &|j| &keys[j][..], scale, &mut out);
+                            for h in 0..heads {
+                                for jj in 0..len {
+                                    let k: Vec<f32> = keys[j0 + jj].iter().map(|x| x.f32()).collect();
+                                    let d = dot(&q[h], &k);
+                                    let want = scale.map_or(d, |f| d * f);
+                                    assert_eq!(
+                                        out[h * len + jj].to_bits(),
+                                        want.to_bits(),
+                                        "hd {hd} heads {heads} keys {j0}..{j1} [{h}][{jj}]"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut seed = 33;
+        case::<f32>(|x| x, &mut seed);
+        case::<half::f16>(half::f16::from_f32, &mut seed);
+    }
+
     /// The AVX2 lane sums and value accumulation against the portable loops, bit for bit (the two
     /// tests around this one check whichever the dispatch picked against `dot` and `axpy`).
     #[cfg(target_arch = "x86_64")]
@@ -599,17 +671,28 @@ mod tests {
             (8, 4, 128, 2, 1000),
             (1, 5, 40, 1, 17),
             (2, 12, 256, 1, 700),
+            (1, 72, 64, 2, 150),
+            (8, 4, 64, 3, 4093),
         ] {
             shared_case(cfg);
         }
     }
 
-    fn shared_case((nkv, rep, hd, t, start): (usize, usize, usize, usize, usize)) {
+    fn shared_case(cfg: (usize, usize, usize, usize, usize)) {
+        shared_case_as::<f32>(cfg, |x| x);
+        shared_case_as::<half::f16>(cfg, half::f16::from_f32);
+    }
+
+    /// [`shared_case`] with the keys and values stored as `T` (the per-head loop on their f32
+    /// values).
+    fn shared_case_as<T: KvElem>((nkv, rep, hd, t, start): (usize, usize, usize, usize, usize), cv: fn(f32) -> T) {
         let mut seed = 11 + hd as u64;
         let nh = nkv * rep;
         let len = start + t;
-        let k: Vec<f32> = (0..len * nkv * hd).map(|_| lcg(&mut seed)).collect();
-        let v: Vec<f32> = (0..len * nkv * hd).map(|_| lcg(&mut seed)).collect();
+        let ks: Vec<T> = (0..len * nkv * hd).map(|_| cv(lcg(&mut seed))).collect();
+        let vs: Vec<T> = (0..len * nkv * hd).map(|_| cv(lcg(&mut seed))).collect();
+        let k: Vec<f32> = ks.iter().map(|x| x.f32()).collect();
+        let v: Vec<f32> = vs.iter().map(|x| x.f32()).collect();
         let q: Vec<f32> = (0..t * nh * hd).map(|_| lcg(&mut seed) * 0.5).collect();
         let kat = |p: usize, g: usize| &k[(p * nkv + g) * hd..(p * nkv + g + 1) * hd];
         let vat = |p: usize, g: usize| &v[(p * nkv + g) * hd..(p * nkv + g + 1) * hd];
@@ -638,15 +721,20 @@ mod tests {
                 let qs: Vec<&[f32]> = (0..rep)
                     .map(|r| &q[(ti * nh + g * rep + r) * hd..(ti * nh + g * rep + r + 1) * hd])
                     .collect();
-                score_rows(&qs, keys, &|j| kat(j, g), None, out);
+                score_rows(&qs, keys, &|j| &ks[(j * nkv + g) * hd..(j * nkv + g + 1) * hd], None, out);
             },
             &|_, _, row| softmax_inplace(row),
-            &|u, j| vat(j, u % nkv),
+            &|u, j| &vs[(j * nkv + u % nkv) * hd..(j * nkv + u % nkv + 1) * hd],
             &|u, r| ((u / nkv) * nh + (u % nkv) * rep + r) * hd,
             &mut got,
         );
         for (a, b) in got.iter().zip(&want) {
-            assert_eq!(a.to_bits(), b.to_bits());
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{} {nkv} x {rep} x {hd}, {t} after {start}",
+                std::any::type_name::<T>()
+            );
         }
     }
 }
@@ -656,6 +744,106 @@ mod bench {
     use super::*;
     use crate::kernels::dot;
     use crate::kernels::softmax_inplace;
+
+    /// `cargo test --release --lib attn::bench::decode_layers -- --ignored --nocapture`
+    /// (ATTN_N, ATTN_KV, ATTN_REP, ATTN_HD, ATTN_LAYERS, ATTN_HALF=1): a one-token step's
+    /// attention over `ATTN_LAYERS` layers' caches laid out as `model::LayerCache` (`[pos][kv][hd]`)
+    /// on the path `model::attention_kv` takes, a 512 MB buffer read between steps (the weights).
+    #[test]
+    #[ignore]
+    fn decode_layers() {
+        let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let half = env("ATTN_HALF", 0) == 1;
+        if half {
+            go::<half::f16>(&env, half::f16::from_f32);
+        } else {
+            go::<f32>(&env, |x| x);
+        }
+        fn go<T: KvElem>(env: &dyn Fn(&str, usize) -> usize, cv: fn(f32) -> T) {
+            let (n, nkv, rep, hd, layers) = (
+                env("ATTN_N", 4096),
+                env("ATTN_KV", 8),
+                env("ATTN_REP", 4),
+                env("ATTN_HD", 64),
+                env("ATTN_LAYERS", 16),
+            );
+            let nh = nkv * rep;
+            let mk = |s: usize| -> Vec<T> {
+                (0..n * nkv * hd)
+                    .map(|i| (((i + s) * 7919) % 1000) as f32 * 1e-3 - 0.5)
+                    .map(cv)
+                    .collect()
+            };
+            let ks: Vec<Vec<T>> = (0..layers).map(|l| mk(l)).collect();
+            let vs: Vec<Vec<T>> = (0..layers).map(|l| mk(l + 99)).collect();
+            let q: Vec<f32> = (0..nh * hd).map(|i| ((i * 31) % 100) as f32 * 1e-2 - 0.5).collect();
+            let mut out = vec![0f32; nh * hd];
+            let flush: Vec<u64> = vec![1; 64 << 20];
+            let fl = |f: &[u64]| {
+                let s = std::sync::atomic::AtomicU64::new(0);
+                pool::run(64, &|i| {
+                    let c = &f[i * f.len() / 64..(i + 1) * f.len() / 64];
+                    s.fetch_add(c.iter().sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
+                });
+                s.into_inner()
+            };
+            let mut ts = Vec::new();
+            let mut bw = Vec::new();
+            for p in &PHASE_NS {
+                p.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            for _ in 0..40 {
+                let tf = std::time::Instant::now();
+                std::hint::black_box(fl(&flush));
+                bw.push(flush.len() as f64 * 8.0 / tf.elapsed().as_secs_f64() / 1e9);
+                let t0 = std::time::Instant::now();
+                for l in 0..layers {
+                    let (k, v) = (&ks[l], &vs[l]);
+                    let kat = |p: usize, g: usize| &k[(p * nkv + g) * hd..(p * nkv + g + 1) * hd];
+                    let vat = |p: usize, g: usize| &v[(p * nkv + g) * hd..(p * nkv + g + 1) * hd];
+                    attend_shared(
+                        nkv,
+                        rep,
+                        hd,
+                        &|_| n,
+                        &|g, keys, sc| {
+                            let qs: Vec<&[f32]> = (0..rep).map(|r| &q[(g * rep + r) * hd..(g * rep + r + 1) * hd]).collect();
+                            score_rows(&qs, keys, &|j| kat(j, g), None, sc);
+                        },
+                        &|_, _, row| softmax_inplace(row),
+                        &|g, j| vat(j, g),
+                        &|g, r| (g * rep + r) * hd,
+                        &mut out,
+                    );
+                }
+                ts.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ts.sort_by(f64::total_cmp);
+            let mb = (2 * n * nkv * hd * std::mem::size_of::<T>() * layers) as f64 / 1e6;
+            println!(
+                "{} n={n} kv={nkv} rep={rep} hd={hd} x{layers}: median {:.3} ms, best {:.3} ms ({mb:.0} MB: {:.0} GB/s at the median); checksum {}",
+                std::any::type_name::<T>(),
+                ts[ts.len() / 2],
+                ts[0],
+                mb / ts[ts.len() / 2],
+                out.iter().map(|x| x.to_bits() as u64).sum::<u64>()
+            );
+            let ph: Vec<f64> = PHASE_NS
+                .iter()
+                .map(|p| p.load(std::sync::atomic::Ordering::Relaxed) as f64 / 40e6)
+                .collect();
+            println!(
+                "  phases (mean ms a step): scores {:.3}, softmax {:.3}, values {:.3}",
+                ph[0], ph[1], ph[2]
+            );
+            bw.sort_by(f64::total_cmp);
+            println!(
+                "  plain parallel reads between steps: median {:.0} GB/s, best {:.0}",
+                bw[bw.len() / 2],
+                bw[bw.len() - 1]
+            );
+        }
+    }
 
     /// `cargo test --release --lib attn::bench -- --ignored --nocapture` (ATTN_N, ATTN_KV,
     /// ATTN_REP, ATTN_HD): one decode step, per-head tasks against the shared-row kernel.
