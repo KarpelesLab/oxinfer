@@ -1016,7 +1016,7 @@ impl<'a> Qwen35Tower<'a> {
             }
             // Bidirectional attention within each temporal group (frame pair).
             if fast_attention(hd) {
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 {
                     let rows = |data| crate::vision_attn::Rows { data, stride: h, off: 0 };
                     crate::vision_attn::attention(rows(&q), rows(&k), rows(&v), gt, per_t, nh, hd, None, &mut att);
@@ -1109,11 +1109,14 @@ fn mmproj_name(hf: &str) -> String {
 /// accelerator is loaded: it streams the keys without a score matrix, where the GPU attention
 /// ([`crate::sd::ops::attention`]) holds a `[queries, keys]` matrix per head and repacks the keys
 /// and values on the host for every chunk of queries ([`attention_chunked`]), slower than it at
-/// every size measured (docs/qwen.md).
+/// every size measured (docs/qwen.md). On aarch64 (NEON) only when no GPU is active: there it was
+/// measured against the CPU path only.
 fn fast_attention(hd: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     return crate::vision_attn::available() && hd.is_multiple_of(8) && std::env::var_os("OXINFER_TOWER_ATTN_REF").is_none();
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    return crate::gpu::active().is_none() && hd.is_multiple_of(8) && std::env::var_os("OXINFER_TOWER_ATTN_REF").is_none();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = hd;
         false

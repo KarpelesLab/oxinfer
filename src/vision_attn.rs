@@ -6,8 +6,9 @@
 //! rescaling of the sums run on vectors of 16 queries (AVX-512), every product a broadcast key
 //! or value element times such a vector, and nothing is transposed or stored one value at a time
 //! (the f32 GEMM's micro-kernel, which `sd::ops` uses, stores its `[token, row]` outputs one by
-//! one: 256 stores for 1024 multiply-adds at these 64-deep products). x86-64 with AVX-512 only;
-//! on SAM's 16384-token grid, 12 heads, it took 0.24 to 0.27 s with the position terms where
+//! one: 256 stores for 1024 multiply-adds at these 64-deep products). x86-64 with AVX-512, and
+//! aarch64 (`arm`: the same operations on 4-wide NEON registers, so the same bits); on SAM's
+//! 16384-token grid, 12 heads, it took 0.24 to 0.27 s with the position terms where
 //! `attention_fast` took 0.44 to 0.50 s and `attention` 0.60 to 0.67 s without them. The softmax
 //! is written with intrinsics too (`x86::softmax_block`): left to the compiler it took more time
 //! than both products.
@@ -15,16 +16,19 @@
 //! Optionally with SAM's decomposed relative positions (`q . Rh[qy - ky] + q . Rw[qx - kx]`
 //! added to the scaled scores, `crate::unlimited_ocr`). Equal to the plain softmax attention up
 //! to rounding: the queries are scaled before the product, the maxima are running ones, and the
-//! exponentials are [`crate::kernels::fast_exp`] (relative error about 1e-7).
+//! exponentials are [`exp_fma`] ([`crate::kernels::fast_exp`]'s polynomial with fused
+//! multiply-adds and ties to even: relative error about 1e-7).
 
 use crate::kernels::{dot, for_chunks};
 
-/// Query rows per block (a multiple of 16: [`NV`] AVX-512 vectors).
+/// Query rows per block (a multiple of 16: `NV` AVX-512 vectors).
 const QB: usize = 64;
 /// AVX-512 vectors per row of a block's queries.
+#[cfg(target_arch = "x86_64")]
 const NV: usize = QB / 16;
 /// Query blocks per task: the keys and values each block of keys brings into the core's caches
-/// serve them all (at 47000 tokens a head's keys and values are 24 MB, past the L3 cache).
+/// serve them all (at 47000 tokens a head's keys and values are 24 MB, past the L3 cache; with the
+/// AVX-512 softmax, 2, 4 and 8 blocks there took 1.13 to 1.24 s a layer each, 32 threads).
 const QG: usize = 2;
 /// Keys per block (a multiple of [`RB`]).
 const KB: usize = 64;
@@ -34,10 +38,21 @@ const KB: usize = 64;
 const RB: usize = 4;
 
 /// Whether [`attention`] runs here: on x86-64 with AVX-512 (the products are written for its
-/// 16-wide registers; elsewhere the callers keep their own paths).
+/// 16-wide registers) and on aarch64 (NEON, the same operations on 4-wide registers); elsewhere
+/// the callers keep their own paths.
 pub(crate) fn available() -> bool {
-    crate::kernels::simd::avx512()
+    #[cfg(target_arch = "x86_64")]
+    return crate::kernels::simd::avx512();
+    #[cfg(target_arch = "aarch64")]
+    return true;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return false;
 }
+
+#[cfg(target_arch = "aarch64")]
+use arm as kern;
+#[cfg(target_arch = "x86_64")]
+use x86 as kern;
 
 /// Rows of one operand: row `i`, head `h` is `data[i * stride + off + h * dh..][..dh]`.
 #[derive(Clone, Copy)]
@@ -70,7 +85,7 @@ pub(crate) struct RelPos<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention(q: Rows, k: Rows, v: Rows, nseq: usize, n: usize, heads: usize, dh: usize, rel: Option<RelPos>, out: &mut [f32]) {
     let qg = QG;
-    assert!(available(), "attention: needs AVX-512");
+    assert!(available(), "attention: needs AVX-512 or NEON");
     assert!(dh.is_multiple_of(RB) && out.len() >= nseq * n * heads * dh, "attention: shapes");
     if let Some(r) = rel {
         assert!(r.gh * r.gw == n && r.rel_h.len() >= (2 * r.gh - 1) * dh && r.rel_w.len() >= (2 * r.gw - 1) * dh);
@@ -115,12 +130,13 @@ pub(crate) fn attention(q: Rows, k: Rows, v: Rows, nseq: usize, n: usize, heads:
             let rows = lim.next_multiple_of(RB);
             let (kb, vb) = (&kh[b * KB * dh..(b * KB + rows) * dh], &vh[b * KB * dh..(b * KB + rows) * dh]);
             for qb in &mut blocks {
-                // SAFETY: AVX-512F was detected (`available`); the slices cover what is read and
-                // written (`rows` keys of `dh`, `[dh, QB]` queries and sums, `[KB, QB]` scores).
+                // SAFETY: AVX-512F was detected or this is aarch64 (`available`); the slices
+                // cover what is read and written (`rows` keys of `dh`, `[dh, QB]` queries and
+                // sums, `[KB, QB]` scores).
                 unsafe {
-                    x86::scores(qb.qs.as_ptr(), kb.as_ptr(), rows, dh, st.as_mut_ptr());
-                    x86::softmax_block(&mut st, &mut qb.acc, lim, &qb.bh, &qb.bw, j0, &mut qb.m, &mut qb.l);
-                    x86::pv_acc(st.as_ptr(), vb.as_ptr(), rows, dh, qb.acc.as_mut_ptr());
+                    kern::scores(qb.qs.as_ptr(), kb.as_ptr(), rows, dh, st.as_mut_ptr());
+                    kern::softmax_block(&mut st, &mut qb.acc, lim, &qb.bh, &qb.bw, j0, &mut qb.m, &mut qb.l);
+                    kern::pv_acc(st.as_ptr(), vb.as_ptr(), rows, dh, qb.acc.as_mut_ptr());
                 }
             }
         }
@@ -187,6 +203,23 @@ impl QBlock {
     }
 }
 
+/// The kernels' exponential, for one value: [`crate::kernels::fast_exp`]'s argument range, range
+/// reduction and polynomial, evaluated with fused multiply-adds and the multiple of ln 2 rounded
+/// to even (12 vector operations against `fast_exp`'s 27; within an ulp or two of it). The
+/// vector forms (`x86::exp16`, `arm::exp4`) give its bits.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+fn exp_fma(x: f32) -> f32 {
+    let x = x.clamp(-87.0, 88.0);
+    let fx = (x * std::f32::consts::LOG2_E).round_ties_even();
+    let r = (-fx).mul_add(-2.121_944_4e-4, (-fx).mul_add(0.693_359_4, x));
+    let mut p = r.mul_add(0.001_388_888_9, 0.008_333_334);
+    for c in [0.041_666_668, 0.166_666_67, 0.5, 1.0, 1.0] {
+        p = r.mul_add(p, c);
+    }
+    f32::from_bits(((fx as i32 + 127) << 23) as u32) * p
+}
+
 /// One key block of the online softmax, along the queries: `st` holds the block's scores
 /// `[KB, QB]` (the first `lim` keys real, keys `j0..`). The relative position terms `bh[ky] +
 /// bw[kx]` (`[gh, QB]`, `[gw, QB]`; none when empty) are added, the running maxima `m` and sums `l`
@@ -227,12 +260,12 @@ fn softmax_block_body(
     }
     let mut corr = [0f32; QB];
     for i in 0..QB {
-        corr[i] = crate::kernels::fast_exp(m[i] - mx[i]);
+        corr[i] = exp_fma(m[i] - mx[i]);
     }
     let mut sum = [0f32; QB];
     for row in rows.iter_mut() {
         for i in 0..QB {
-            row[i] = crate::kernels::fast_exp(row[i] - mx[i]);
+            row[i] = exp_fma(row[i] - mx[i]);
             sum[i] += row[i];
         }
     }
@@ -255,37 +288,27 @@ fn softmax_block_body(
 /// The kernels compiled for AVX-512. The two products keep `RB` rows of [`NV`] 16-query vectors
 /// in registers, a broadcast key / value element times a query vector per fused multiply-add; the
 /// softmax runs on the same vectors.
+#[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::{KB, NV, QB, RB};
     use std::arch::x86_64::*;
 
-    /// [`crate::kernels::fast_exp`] on 16 lanes: the same operations in the same order (no fused
-    /// multiply-add), so the same bits. `f32::round` (half away from zero) is `trunc(t +
-    /// copysign(0.49999997, t))`, exact for every f32.
+    /// [`super::exp_fma`] on 16 lanes, the same bits: `2^fx` applied with `vscalefps` (exact, as
+    /// the multiplication by the power of two for the `fx` of the clamped range).
     #[inline(always)]
     pub(super) unsafe fn exp16(x: __m512) -> __m512 {
         // SAFETY: AVX-512F is enabled in every caller.
         unsafe {
             let c = |v: f32| _mm512_set1_ps(v);
             let x = _mm512_min_ps(_mm512_max_ps(x, c(-87.0)), c(88.0));
-            let t = _mm512_mul_ps(x, c(std::f32::consts::LOG2_E));
-            let half = _mm512_castsi512_ps(_mm512_or_si512(
-                _mm512_and_si512(_mm512_castps_si512(t), _mm512_set1_epi32(i32::MIN)),
-                _mm512_castps_si512(c(0.499_999_97)),
-            ));
-            let fx = _mm512_roundscale_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(_mm512_add_ps(t, half));
-            let r = _mm512_sub_ps(
-                _mm512_sub_ps(x, _mm512_mul_ps(fx, c(0.693_359_4))),
-                _mm512_mul_ps(fx, c(-2.121_944_4e-4)),
-            );
-            let mut p = _mm512_add_ps(c(0.008_333_334), _mm512_mul_ps(r, c(0.001_388_888_9)));
-            p = _mm512_add_ps(c(0.041_666_668), _mm512_mul_ps(r, p));
-            p = _mm512_add_ps(c(0.166_666_67), _mm512_mul_ps(r, p));
-            p = _mm512_add_ps(c(0.5), _mm512_mul_ps(r, p));
-            p = _mm512_add_ps(c(1.0), _mm512_mul_ps(r, p));
-            p = _mm512_add_ps(c(1.0), _mm512_mul_ps(r, p));
-            let e = _mm512_slli_epi32::<23>(_mm512_add_epi32(_mm512_cvttps_epi32(fx), _mm512_set1_epi32(127)));
-            _mm512_mul_ps(_mm512_castsi512_ps(e), p)
+            let fx =
+                _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm512_mul_ps(x, c(std::f32::consts::LOG2_E)));
+            let r = _mm512_fnmadd_ps(fx, c(-2.121_944_4e-4), _mm512_fnmadd_ps(fx, c(0.693_359_4), x));
+            let mut p = _mm512_fmadd_ps(r, c(0.001_388_888_9), c(0.008_333_334));
+            for k in [0.041_666_668, 0.166_666_67, 0.5, 1.0, 1.0] {
+                p = _mm512_fmadd_ps(r, p, c(k));
+            }
+            _mm512_scalef_ps(p, fx)
         }
     }
 
@@ -431,6 +454,199 @@ mod x86 {
     }
 }
 
+/// The kernels on NEON: [`x86`]'s operations in the same order on 4-wide registers, so the same
+/// bits (fused multiply-adds in the products, none in the exponential). The products take
+/// register tiles of 4 keys (or channels) x 16 queries, four tiles per block of [`QB`] queries,
+/// the 4 key elements (or value channels) of a step loaded as one vector and taken lane by lane.
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use super::{KB, QB, RB};
+    use std::arch::aarch64::*;
+
+    /// 4-wide vectors per row of a block's queries.
+    const NV4: usize = QB / 4;
+
+    /// [`super::exp_fma`] on 4 lanes, the same bits.
+    #[inline(always)]
+    pub(super) unsafe fn exp4(x: float32x4_t) -> float32x4_t {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe {
+            let c = |v: f32| vdupq_n_f32(v);
+            let x = vminq_f32(vmaxq_f32(x, c(-87.0)), c(88.0));
+            let fx = vrndnq_f32(vmulq_f32(x, c(std::f32::consts::LOG2_E)));
+            let r = vfmsq_f32(vfmsq_f32(x, fx, c(0.693_359_4)), fx, c(-2.121_944_4e-4));
+            let mut p = vfmaq_f32(c(0.008_333_334), r, c(0.001_388_888_9));
+            for k in [0.041_666_668, 0.166_666_67, 0.5, 1.0, 1.0] {
+                p = vfmaq_f32(c(k), r, p);
+            }
+            let e = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(127)));
+            vmulq_f32(vreinterpretq_f32_s32(e), p)
+        }
+    }
+
+    /// One key block of the online softmax, as `x86::softmax_block` (the same bits).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn softmax_block(
+        st: &mut [f32],
+        acc: &mut [f32],
+        lim: usize,
+        bh: &[f32],
+        bw: &[f32],
+        j0: usize,
+        m: &mut [f32; QB],
+        l: &mut [f32; QB],
+    ) {
+        const { assert!(KB.is_multiple_of(RB) && QB == 4 * NV4) };
+        assert!(st.len() >= lim.next_multiple_of(RB) * QB && acc.len().is_multiple_of(QB));
+        // SAFETY: NEON is baseline; every access is within `st`, `acc`, `bh`, `bw`, `m`, `l`
+        // (checked above, and `bh` / `bw` hold `[gh, QB]` / `[gw, QB]` with `j0 + lim <= gh gw`,
+        // the caller's).
+        unsafe {
+            let p = st.as_mut_ptr();
+            let mut mx: [float32x4_t; NV4] = std::array::from_fn(|v| vld1q_f32(m.as_ptr().add(4 * v)));
+            if bw.is_empty() {
+                for j in 0..lim {
+                    for v in 0..NV4 {
+                        mx[v] = vmaxq_f32(mx[v], vld1q_f32(p.add(j * QB + 4 * v)));
+                    }
+                }
+            } else {
+                let gw = bw.len() / QB;
+                assert!(bh.len() * gw >= (j0 + lim) * QB);
+                for j in 0..lim {
+                    let (ky, kx) = ((j0 + j) / gw, (j0 + j) % gw);
+                    let (a, w) = (bh.as_ptr().add(ky * QB), bw.as_ptr().add(kx * QB));
+                    for v in 0..NV4 {
+                        let s = p.add(j * QB + 4 * v);
+                        let x = vaddq_f32(vaddq_f32(vld1q_f32(s), vld1q_f32(a.add(4 * v))), vld1q_f32(w.add(4 * v)));
+                        vst1q_f32(s, x);
+                        mx[v] = vmaxq_f32(mx[v], x);
+                    }
+                }
+            }
+            let one = vdupq_n_f32(1.0);
+            let mut moved = vdupq_n_u32(0);
+            let corr: [float32x4_t; NV4] = std::array::from_fn(|v| {
+                let c = exp4(vsubq_f32(vld1q_f32(m.as_ptr().add(4 * v)), mx[v]));
+                moved = vorrq_u32(moved, vmvnq_u32(vceqq_f32(c, one)));
+                c
+            });
+            let mut sum = [vdupq_n_f32(0.0); NV4];
+            for j in 0..lim {
+                for v in 0..NV4 {
+                    let s = p.add(j * QB + 4 * v);
+                    let e = exp4(vsubq_f32(vld1q_f32(s), mx[v]));
+                    vst1q_f32(s, e);
+                    sum[v] = vaddq_f32(sum[v], e);
+                }
+            }
+            for j in lim..lim.next_multiple_of(RB) {
+                for v in 0..NV4 {
+                    vst1q_f32(p.add(j * QB + 4 * v), vdupq_n_f32(0.0));
+                }
+            }
+            if vmaxvq_u32(moved) != 0 {
+                let a = acc.as_mut_ptr();
+                for c in 0..acc.len() / QB {
+                    for v in 0..NV4 {
+                        let s = a.add(c * QB + 4 * v);
+                        vst1q_f32(s, vmulq_f32(vld1q_f32(s), corr[v]));
+                    }
+                }
+            }
+            for v in 0..NV4 {
+                let lv = vld1q_f32(l.as_ptr().add(4 * v));
+                vst1q_f32(l.as_mut_ptr().add(4 * v), vaddq_f32(vmulq_f32(lv, corr[v]), sum[v]));
+                vst1q_f32(m.as_mut_ptr().add(4 * v), mx[v]);
+            }
+        }
+    }
+
+    /// `acc[r][v] += a[l][v] * b[r][l]` for the lanes `l` in order, one fused multiply-add each.
+    #[inline(always)]
+    unsafe fn tile(acc: &mut [[float32x4_t; 4]; RB], a: &[[float32x4_t; 4]; 4], b: &[float32x4_t; RB]) {
+        // SAFETY: NEON is baseline.
+        unsafe {
+            macro_rules! lane {
+                ($l:literal) => {
+                    for r in 0..RB {
+                        for v in 0..4 {
+                            acc[r][v] = vfmaq_laneq_f32::<$l>(acc[r][v], a[$l][v], b[r]);
+                        }
+                    }
+                };
+            }
+            lane!(0);
+            lane!(1);
+            lane!(2);
+            lane!(3);
+        }
+    }
+
+    /// `st[r][..] = sum_c kb[r][c] * qs[c][..]` for `rows` (a multiple of RB) keys, as
+    /// `x86::scores` (the same bits): per tile, 4 channels of each of the 4 keys as one vector.
+    pub(super) unsafe fn scores(qs: *const f32, kb: *const f32, rows: usize, dh: usize, st: *mut f32) {
+        const { assert!(RB == 4) };
+        // SAFETY: the caller's pointers cover `rows` keys of `dh` (a multiple of RB), the
+        // `[dh, QB]` queries and `[rows, QB]` scores; NEON is baseline.
+        unsafe {
+            for r0 in (0..rows).step_by(RB) {
+                let k = kb.add(r0 * dh);
+                for q0 in (0..QB).step_by(16) {
+                    let mut a = [[vdupq_n_f32(0.0); 4]; RB];
+                    for c in (0..dh).step_by(4) {
+                        let kv: [float32x4_t; RB] = std::array::from_fn(|r| vld1q_f32(k.add(r * dh + c)));
+                        let q: [[float32x4_t; 4]; 4] =
+                            std::array::from_fn(|l| std::array::from_fn(|v| vld1q_f32(qs.add((c + l) * QB + q0 + 4 * v))));
+                        tile(&mut a, &q, &kv);
+                    }
+                    for r in 0..RB {
+                        for v in 0..4 {
+                            vst1q_f32(st.add((r0 + r) * QB + q0 + 4 * v), a[r][v]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `acc[c][..] += sum_j p[j][..] * vb[j][c]` over `rows` keys (a multiple of RB; `dh` too),
+    /// as `x86::pv_acc` (the same bits): per tile, 4 keys' 4 channels transposed to `[channel][key]`.
+    pub(super) unsafe fn pv_acc(p: *const f32, vb: *const f32, rows: usize, dh: usize, acc: *mut f32) {
+        // SAFETY: as `scores`.
+        unsafe {
+            for c0 in (0..dh).step_by(RB) {
+                for q0 in (0..QB).step_by(16) {
+                    let mut a: [[float32x4_t; 4]; RB] =
+                        std::array::from_fn(|r| std::array::from_fn(|v| vld1q_f32(acc.add((c0 + r) * QB + q0 + 4 * v))));
+                    for j in (0..rows).step_by(4) {
+                        let pj: [[float32x4_t; 4]; 4] =
+                            std::array::from_fn(|l| std::array::from_fn(|v| vld1q_f32(p.add((j + l) * QB + q0 + 4 * v))));
+                        let w: [float32x4_t; 4] = std::array::from_fn(|l| vld1q_f32(vb.add((j + l) * dh + c0)));
+                        // Lane l of wt[r] is vb[j + l][c0 + r].
+                        let (t0, t1) = (vtrn1q_f32(w[0], w[1]), vtrn2q_f32(w[0], w[1]));
+                        let (t2, t3) = (vtrn1q_f32(w[2], w[3]), vtrn2q_f32(w[2], w[3]));
+                        let d = |x: float32x4_t| vreinterpretq_f64_f32(x);
+                        let f = |x: float64x2_t| vreinterpretq_f32_f64(x);
+                        let wt = [
+                            f(vtrn1q_f64(d(t0), d(t2))),
+                            f(vtrn1q_f64(d(t1), d(t3))),
+                            f(vtrn2q_f64(d(t0), d(t2))),
+                            f(vtrn2q_f64(d(t1), d(t3))),
+                        ];
+                        tile(&mut a, &pj, &wt);
+                    }
+                    for r in 0..RB {
+                        for v in 0..4 {
+                            vst1q_f32(acc.add((c0 + r) * QB + q0 + 4 * v), a[r][v]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SendPtr(*mut f32);
 // SAFETY: the tasks of `attention` write disjoint slices through it.
@@ -477,7 +693,7 @@ mod tests {
         }
     }
 
-    /// The AVX-512 softmax step gives the portable loop's bits: scores of both signs and sizes
+    /// The AVX-512 (NEON on aarch64) softmax step gives the portable loop's bits: scores of both signs and sizes
     /// (exponentials clamped at both ends, rounding ties of the exponent), blocks cut short,
     /// with and without position terms, maxima that move and that do not.
     #[test]
@@ -510,8 +726,8 @@ mod tests {
             let mut l: [f32; QB] = std::array::from_fn(|i| if i % 3 == 0 { 0.0 } else { 1.0 + unit().abs() });
             let (mut st2, mut acc2, mut m2, mut l2) = (st.clone(), acc.clone(), m, l);
             softmax_block_body(&mut st, &mut acc, lim, &bh, &bw, j0, &mut m, &mut l);
-            // SAFETY: AVX-512F was detected; the buffers are a whole block.
-            unsafe { x86::softmax_block(&mut st2, &mut acc2, lim, &bh, &bw, j0, &mut m2, &mut l2) };
+            // SAFETY: AVX-512F was detected or this is aarch64; the buffers are a whole block.
+            unsafe { kern::softmax_block(&mut st2, &mut acc2, lim, &bh, &bw, j0, &mut m2, &mut l2) };
             let rows = lim.next_multiple_of(RB) * QB;
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&st[..rows]), bits(&st2[..rows]), "probabilities, lim {lim} rel {rel}");
@@ -519,7 +735,8 @@ mod tests {
             assert_eq!(bits(&m), bits(&m2), "maxima, lim {lim} rel {rel}");
             assert_eq!(bits(&l), bits(&l2), "totals, lim {lim} rel {rel}");
         }
-        // The exponential alone, over a sweep of arguments, against `fast_exp`.
+        // The exponential alone, over a sweep of arguments (rounding ties of the multiple of
+        // ln 2, both clamps), against `exp_fma`, and `exp_fma` within 4e-7 of `fast_exp`.
         let xs: Vec<f32> = (-200_000..200_000)
             .map(|i| i as f32 * 5e-4)
             .chain([f32::MIN, -88.5, 88.5, f32::MAX, 0.0, -0.0])
@@ -528,17 +745,133 @@ mod tests {
             let mut a = [0f32; 16];
             a[..c.len()].copy_from_slice(c);
             let mut got = [0f32; 16];
+            #[cfg(target_arch = "x86_64")]
             #[target_feature(enable = "avx512f,avx2,fma")]
             unsafe fn run(a: &[f32; 16], out: &mut [f32; 16]) {
                 use std::arch::x86_64::*;
                 // SAFETY: AVX-512F is enabled; both arrays are 16 values.
                 unsafe { _mm512_storeu_ps(out.as_mut_ptr(), x86::exp16(_mm512_loadu_ps(a.as_ptr()))) }
             }
-            // SAFETY: AVX-512F was detected.
+            #[cfg(target_arch = "aarch64")]
+            unsafe fn run(a: &[f32; 16], out: &mut [f32; 16]) {
+                use std::arch::aarch64::*;
+                for i in (0..16).step_by(4) {
+                    // SAFETY: NEON is baseline; both arrays are 16 values.
+                    unsafe { vst1q_f32(out.as_mut_ptr().add(i), arm::exp4(vld1q_f32(a.as_ptr().add(i)))) }
+                }
+            }
+            // SAFETY: AVX-512F was detected or this is aarch64.
             unsafe { run(&a, &mut got) };
             for (x, g) in a.iter().zip(&got) {
-                assert_eq!(g.to_bits(), crate::kernels::fast_exp(*x).to_bits(), "exp({x})");
+                assert_eq!(g.to_bits(), exp_fma(*x).to_bits(), "exp({x})");
+                let f = crate::kernels::fast_exp(*x);
+                assert!(
+                    (exp_fma(*x) - f).abs() <= 4e-7 * f.max(f32::MIN_POSITIVE),
+                    "exp({x}): {} against {f}",
+                    exp_fma(*x)
+                );
             }
+        }
+    }
+
+    /// The two products of the kernel in use (AVX-512 or NEON) against a scalar loop of fused
+    /// multiply-adds in the same order, bit for bit: `dh` of 4, 8 and 72, blocks of 4 to 64 keys.
+    #[test]
+    fn products_match_scalar_fma_bitwise() {
+        if !available() {
+            return;
+        }
+        let mut s = 3u64;
+        let mut unit = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 40) as u32 as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        for (dh, rows) in [(4usize, 4usize), (8, 64), (72, 36), (64, 12)] {
+            let qs: Vec<f32> = (0..dh * QB).map(|_| unit()).collect();
+            let kb: Vec<f32> = (0..rows * dh).map(|_| unit()).collect();
+            let p: Vec<f32> = (0..rows * QB).map(|_| unit().abs()).collect();
+            let acc0: Vec<f32> = (0..dh * QB).map(|_| unit()).collect();
+            let mut st = vec![f32::NAN; rows * QB];
+            let mut acc = acc0.clone();
+            // SAFETY: AVX-512F was detected or this is aarch64; the buffers are `[dh, QB]`
+            // queries and sums, `rows` keys / values of `dh`, `[rows, QB]` scores.
+            unsafe {
+                kern::scores(qs.as_ptr(), kb.as_ptr(), rows, dh, st.as_mut_ptr());
+                kern::pv_acc(p.as_ptr(), kb.as_ptr(), rows, dh, acc.as_mut_ptr());
+            }
+            for r in 0..rows {
+                for i in 0..QB {
+                    let mut want = 0f32;
+                    for c in 0..dh {
+                        want = kb[r * dh + c].mul_add(qs[c * QB + i], want);
+                    }
+                    assert_eq!(st[r * QB + i].to_bits(), want.to_bits(), "scores dh {dh} [{r}][{i}]");
+                }
+            }
+            for c in 0..dh {
+                for i in 0..QB {
+                    let mut want = acc0[c * QB + i];
+                    for j in 0..rows {
+                        want = kb[j * dh + c].mul_add(p[j * QB + i], want);
+                    }
+                    assert_eq!(acc[c * QB + i].to_bits(), want.to_bits(), "sums dh {dh} [{c}][{i}]");
+                }
+            }
+        }
+    }
+
+    /// `cargo test --release --lib vision_attn::tests::bench_stages -- --ignored --nocapture`
+    /// (VA_N keys, VA_DH): one task's loop on the calling core, the time of each stage (the
+    /// scores product, the softmax step, the `P V` product) per query-key pair.
+    #[test]
+    #[ignore]
+    fn bench_stages() {
+        if !available() {
+            return;
+        }
+        let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (n, dh) = (env("VA_N", 4096).next_multiple_of(KB), env("VA_DH", 64));
+        let mk = |len: usize, s: usize| -> Vec<f32> { (0..len).map(|i| (((i + s) * 7919) % 1000) as f32 * 2e-3 - 1.0).collect() };
+        let (kh, vh) = (mk(n * dh, 2), mk(n * dh, 3));
+        let q = mk(QG * QB * dh, 1);
+        let rows = Rows {
+            data: &q,
+            stride: dh,
+            off: 0,
+        };
+        let scale = 1.0 / (dh as f32).sqrt();
+        for _ in 0..3 {
+            let mut blocks: Vec<QBlock> = (0..QG).map(|b| QBlock::new(rows, None, 0, b * QB, QB, 0, dh, scale)).collect();
+            let mut st = vec![0f32; KB * QB];
+            let mut t = [std::time::Duration::ZERO; 3];
+            for b in 0..n / KB {
+                let (kb, vb) = (&kh[b * KB * dh..(b + 1) * KB * dh], &vh[b * KB * dh..(b + 1) * KB * dh]);
+                for qb in &mut blocks {
+                    // SAFETY: AVX-512F was detected or this is aarch64; whole blocks.
+                    unsafe {
+                        let t0 = std::time::Instant::now();
+                        kern::scores(qb.qs.as_ptr(), kb.as_ptr(), KB, dh, st.as_mut_ptr());
+                        let t1 = std::time::Instant::now();
+                        kern::softmax_block(&mut st, &mut qb.acc, KB, &qb.bh, &qb.bw, b * KB, &mut qb.m, &mut qb.l);
+                        let t2 = std::time::Instant::now();
+                        kern::pv_acc(st.as_ptr(), vb.as_ptr(), KB, dh, qb.acc.as_mut_ptr());
+                        let t3 = std::time::Instant::now();
+                        t[0] += t1 - t0;
+                        t[1] += t2 - t1;
+                        t[2] += t3 - t2;
+                    }
+                }
+            }
+            let pairs = (QG * QB * n) as f64;
+            let ns = |d: std::time::Duration| d.as_secs_f64() * 1e9 / pairs;
+            println!(
+                "n {n} dh {dh}: scores {:.3}, softmax {:.3}, P V {:.3}, total {:.3} ns a pair; checksum {:.6}",
+                ns(t[0]),
+                ns(t[1]),
+                ns(t[2]),
+                ns(t[0] + t[1] + t[2]),
+                blocks.iter().map(|b| b.acc.iter().map(|&x| x as f64).sum::<f64>()).sum::<f64>()
+            );
         }
     }
 

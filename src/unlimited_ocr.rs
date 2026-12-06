@@ -576,12 +576,12 @@ fn sam_attention(qkv: &[f32], gh: usize, gw: usize, rel_h: &[f32], rel_w: &[f32]
 
 /// SAM's attention over `nseq` grids of `gh` x `gw` tokens at once (the windows of a block, or
 /// the one global grid; `qkv` is `[nseq * gh * gw, 3 * 768]`, `out` `[nseq * gh * gw, 768]`) on
-/// the blocked kernel of `crate::vision_attn` where the CPU has AVX-512: no `[n, n]` score
+/// the blocked kernel of `crate::vision_attn` on AVX-512 or aarch64 (NEON): no `[n, n]` score
 /// matrix (1 GB per head at 128 x 128) and every core on its own tiles. Elsewhere, or with
 /// `OXINFER_SAM_ATTN_REF` set, one grid and one head at a time through [`sam_attention`].
 fn sam_attention_grids(qkv: &[f32], nseq: usize, gh: usize, gw: usize, rel_h: &[f32], rel_w: &[f32], out: &mut [f32]) {
     let n = gh * gw;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if crate::vision_attn::available() && std::env::var_os("OXINFER_SAM_ATTN_REF").is_none() {
         let rows = |off| crate::vision_attn::Rows {
             data: qkv,
@@ -1971,7 +1971,7 @@ mod tests {
     }
 
     /// Times SAM's attention on the 128 x 128 global grid and on 100 windows (`--ignored`).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     #[ignore]
     fn sam_attention_bench() {
@@ -2000,7 +2000,7 @@ mod tests {
     /// SAM's attention on the blocked kernel against the one with the whole score matrix, on
     /// windows (several grids, keys not a multiple of the block) and on one grid of rows wider
     /// than a key block.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn sam_attention_blocked_matches() {
         let mut s = 5u64;
