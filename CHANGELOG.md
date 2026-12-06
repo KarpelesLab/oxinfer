@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.35](https://github.com/KarpelesLab/oxinfer/compare/v0.0.34...v0.0.35) - 2026-12-05
+
+### Other
+
+- *(cluster)* the memory split test reads one link speed from both ends
+- *(cluster)* the automatic split test reads one link speed from both ends
+
 ## [0.0.34](https://github.com/KarpelesLab/oxinfer/compare/v0.0.33...v0.0.34) - 2026-12-05
 
 ### Added
