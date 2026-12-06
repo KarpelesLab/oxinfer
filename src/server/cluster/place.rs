@@ -343,7 +343,9 @@ impl Node {
     pub fn of(id: &str, raw: &Value, usable: bool) -> Node {
         let u = |p: &str| raw.pointer(p).and_then(Value::as_u64);
         let s = |p: &str| raw.pointer(p).and_then(Value::as_str);
-        let gpu = match s("/device/backend") {
+        // (A member that runs on its GPU names the backend as it started, `cuda (sm_120)`; one
+        // that has not started it yet, by its kind alone.)
+        let gpu = match s("/device/backend").and_then(|b| b.split([' ', '(']).next()) {
             Some("cuda") => Some(GpuKind::Cuda),
             Some("metal") => Some(GpuKind::Metal),
             Some("vulkan") => Some(GpuKind::Vulkan),
@@ -1281,10 +1283,12 @@ fn saved_gpu(v: &Value, key: &str) -> Option<f64> {
 /// Has this machine's CPU rates measured once, off any request's path: read from `dir` when
 /// the hardware is the one they were measured on, else timed on a thread of its own a few
 /// seconds after the start ([`advisor::calibrate`]: 2 to 3 s, up to 0.9 GB) and written there.
-/// The same for the memory bandwidth of the GPU models run on here (`gpu`: what tells that
-/// device from another, None: no GPU), timed on it in a fraction of a second. Not in the
-/// tests' fast mode: a test that wants figures sets them ([`set_rates`], [`set_gpu_gbps`]).
-pub(crate) fn measure_in_background(dir: &std::path::Path, fast: bool, gpu: Option<String>) {
+/// The same for the memory bandwidth of the GPU models run on here (`gpu`: its backend and
+/// what tells that device from another, None: no GPU), timed on it in a fraction of a second
+/// once the process runs on it (a server starts its GPU with the first model it loads there:
+/// looked at every 30 s, and only while no request runs, `idle`). Not in the tests' fast
+/// mode: a test that wants figures sets them ([`set_rates`], [`set_gpu_gbps`]).
+pub(crate) fn measure_in_background(dir: &std::path::Path, fast: bool, gpu: Option<(GpuKind, String)>, idle: Box<dyn Fn() -> bool + Send>) {
     if fast || STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -1298,7 +1302,7 @@ pub(crate) fn measure_in_background(dir: &std::path::Path, fast: bool, gpu: Opti
             let r: Vec<f64> = v.get("cpu_gbps")?.as_array()?.iter().filter_map(Value::as_f64).collect();
             <[f64; 7]>::try_from(r).ok()
         });
-    let gpu_saved = gpu.as_deref().and_then(|k| saved_gpu(saved.as_ref()?, k));
+    let gpu_saved = gpu.as_ref().and_then(|(_, k)| saved_gpu(saved.as_ref()?, k));
     if let Some(r) = cpu {
         set_rates(Some(r));
     }
@@ -1319,17 +1323,35 @@ pub(crate) fn measure_in_background(dir: &std::path::Path, fast: bool, gpu: Opti
             set_rates(Some(r));
             Some(r)
         });
-        let measured = gpu_saved.or_else(|| {
-            gpu.as_ref()?;
-            let g = crate::gpu::active()?.measure_bandwidth()?;
-            set_gpu_gbps(Some(g));
-            Some(g)
-        });
-        let mut v = json!({"key": key, "cpu_gbps": cpu});
-        if let (Some(device), Some(g)) = (&gpu, measured) {
-            v["gpu"] = json!({"device": device, "gbps": g});
+        let write = |g: Option<f64>| {
+            let mut v = json!({"key": key, "cpu_gbps": cpu});
+            if let (Some((_, device)), Some(g)) = (&gpu, g) {
+                v["gpu"] = json!({"device": device, "gbps": g});
+            }
+            let _ = std::fs::write(&file, v.to_string());
+        };
+        write(gpu_saved);
+        let Some((kind, _)) = gpu.as_ref().filter(|_| gpu_saved.is_none()) else {
+            return;
+        };
+        // (A few tries: a device with no memory to spare for the buffers now may have later.)
+        let mut tries = 0;
+        while tries < 10 {
+            let active = crate::gpu::active();
+            // (The process runs its models on the CPU, or on another backend.)
+            if crate::gpu::initialized() && active.is_none_or(|b| !b.name().starts_with(kind.as_str())) {
+                return;
+            }
+            if let Some(b) = active.filter(|_| idle()) {
+                tries += 1;
+                if let Some(g) = b.measure_bandwidth() {
+                    set_gpu_gbps(Some(g));
+                    write(Some(g));
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(30));
         }
-        let _ = std::fs::write(&file, v.to_string());
     });
 }
 

@@ -710,14 +710,21 @@ cost = seconds until it can answer + work / speed
   basis then says `bandwidth` (`reference` on the reference device itself); a device the
   table does not name keeps the reference's rates (`estimated`), as before.
 
-  **A bandwidth the member measured** comes first. Once, a few seconds after it takes part (in
-  the background, as its CPU rates), a member copies between two buffers of 256 MB on its GPU
-  (CUDA: `cuMemcpyDtoD`; Metal: blit passes timed on the GPU; Vulkan: not measured, it decodes
-  nothing), 16 copies a round, the best of three rounds after one to warm up, each byte read
-  and written once: a fraction of a second. It keeps the figure in `speed.json` of the state
-  directory, for that device (its backend, name and memory), and publishes it as
+  **A bandwidth the member measured** comes first. Once, in the background (as its CPU rates),
+  a member copies between two buffers of 256 MB on its GPU (CUDA: `cuMemcpyDtoD`; Metal: blit
+  passes timed on the GPU; Vulkan: not measured, it decodes nothing), 16 copies a round, the
+  best of three rounds after one to warm up, each byte read and written once: a fraction of a
+  second. A server starts its GPU with the first model it loads there, so this is done once
+  that has happened (looked at every 30 s) and while no request runs on the member. It keeps
+  the figure in `speed.json` of the state directory, for that device (its backend, name and
+  memory), so that it is published from the next start on at once, and publishes it as
   `device.measured_gbps` (an older member does not; `device.bandwidth_gbps` stays the table's
-  figure, which an older member reads as before). A copy reaches less than the published
+  figure, which an older member reads as before). Seen on mizuki's `oxinfer serve` with a
+  cluster state directory of its own: nothing until Qwen3-0.6B was loaded on its RTX 5080, then
+  816 GB/s within 15 s in `GET /v1/cluster` and `speed.json`, and 816 at once after a restart
+  with no model loaded. (A member that has started its GPU names its backend as it started,
+  `cuda (sm_120)`: the placement took that for a machine without a GPU, and now reads the
+  backend's first word.) A copy reaches less than the published
   figure, so a measured figure is brought to the published scale before it is compared with
   the reference's: divided by what the reference measures of its own (CUDA: the RTX 5080
   measured 818 GB/s of its 960, 0.852; Metal: 0.970, from an M3 Ultra, 795 GB/s of its 819,

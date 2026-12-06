@@ -1111,12 +1111,19 @@ impl Cluster {
             }
         }
         st.enabled = true;
-        // (The GPU models run on here, told from another by its backend, name and memory.)
-        let gpu = crate::gpu::active().map(|b| {
-            let name = self.backend().1.map(|g| g.name.clone()).unwrap_or_default();
-            format!("{}|{name}|{}", b.name(), b.device_memory().map_or(0, |m| m.1 >> 30))
+        // (The GPU models run on here, told from another by its backend, name and memory; its
+        // bandwidth measured while no request runs.)
+        let gpu = self.backend().1.map(|g| {
+            let key = format!("{}|{}|{}", g.kind.as_str(), g.name, g.memory_bytes.unwrap_or(0) >> 30);
+            (g.kind, key)
         });
-        place::measure_in_background(&self.dir, self.opts.fast, gpu);
+        let me = Arc::downgrade(self);
+        let idle = Box::new(move || {
+            me.upgrade()
+                .and_then(|c| c.api())
+                .is_some_and(|api| api.activity.requests().is_empty())
+        });
+        place::measure_in_background(&self.dir, self.opts.fast, gpu, idle);
         if st.listening.is_none() {
             let before = st.port;
             let (listener, explicit, taken) = self.bind(before)?;

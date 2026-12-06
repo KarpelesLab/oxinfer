@@ -880,7 +880,11 @@ fn a_measured_gpu_bandwidth() {
     let (shiro_table, mac_table, gpujp_table) = (table("shiro"), table("Marks-Mac-Studio"), table("gpujp"));
     for (_, raw) in &mut states {
         match raw["node"]["name"].as_str() {
-            Some("shiro") => raw["device"]["measured_gbps"] = json!(1468.0),
+            // (As a member that started its GPU names its backend.)
+            Some("shiro") => {
+                raw["device"]["measured_gbps"] = json!(1468.0);
+                raw["device"]["backend"] = json!("cuda (sm_120)");
+            }
             Some("Marks-Mac-Studio") => raw["device"]["measured_gbps"] = json!(795.0),
             // (A device that measures far below its table: the measured figure wins.)
             Some("gpujp") => raw["device"]["measured_gbps"] = json!(400.0),
