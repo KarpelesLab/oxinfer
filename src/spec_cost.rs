@@ -10,9 +10,9 @@
 //! fast batched kernels, and the CPU's are different again. A policy therefore needs only a plain
 //! step measured to price every length, and its first measurement of a length replaces the
 //! guess. The tables are measured on an M5 Max (Qwen3-8B Q4_K_M and Q8_0 verification passes,
-//! the mean of the two formats; see docs/performance.md, `OXINFER_SPEC_SWEEP`), the CUDA one is
-//! a guess (no measurement): online measurements correct them within a few rounds of each
-//! length.
+//! the mean of the two formats; see docs/performance.md, `OXINFER_SPEC_SWEEP`), the CUDA ones
+//! on an RTX PRO 6000 and a DGX Spark (one model each): online measurements correct them within
+//! a few rounds of each length.
 
 /// Where verification passes run, for [`CostPrior::detect`].
 ///
@@ -68,8 +68,13 @@ const METAL_EXACT: [f64; 16] = [
 const METAL_FAST: [f64; 16] = [
     1.0, 1.59, 1.61, 1.62, 1.63, 1.64, 1.66, 1.68, 1.9, 1.97, 2.04, 2.11, 2.18, 2.25, 2.32, 2.4,
 ];
-/// Not measured: the Metal exact shape.
-const CUDA: [f64; 16] = METAL_EXACT;
+/// CUDA decode plans on a discrete card, measured up to 8 tokens on an RTX PRO 6000
+/// (Qwen4-35B-A3B UD-Q4_K_M with its MTP layer, `--mtp-fixed --draft-tokens 1..7`, the median
+/// verification of each length in 128 tokens of a code reply: 8.9, 10.1, 12.7, 14.5, 16.0, 17.6
+/// and 19.0 ms against 6.5 for a plain step), extended at the last growth per token beyond.
+const CUDA: [f64; 16] = [
+    1.0, 1.37, 1.55, 1.96, 2.23, 2.46, 2.71, 2.93, 3.15, 3.37, 3.59, 3.81, 4.03, 4.25, 4.47, 4.69,
+];
 /// The fast multi-token plans on a unified-memory device (the GEMMs read each weight once for
 /// the step, which is most of a one-token step there). Measured up to 8 tokens on a DGX Spark
 /// (Qwen3.8-27B UD-Q4_K_M with its DSpark draft, `--spec-draft-fixed --draft-tokens 1..7`: 100,
