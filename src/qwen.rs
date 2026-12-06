@@ -2066,11 +2066,12 @@ impl<'a> QwenModel<'a> {
 
     /// The plan for an intervention layout (None: without interventions).
     fn gpu_plan_for(&self, lay: Option<&crate::intervene::GpuLayout>) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
+        // (Not under `gpu::on_cpu`: the cache would keep its None.)
+        let be = crate::gpu::active()?;
         if !self.gpu_decode_on() {
             return None;
         }
         self.gpu_plans.get(lay.map_or(0, |l| l.signature()), || {
-            let be = crate::gpu::active()?;
             let g = self.gpu_graph(lay);
             if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                 eprintln!(
@@ -2252,6 +2253,7 @@ impl<'a> QwenModel<'a> {
     /// [`Self::gpu_prefill_plan`] copying out the residual after each of `cap` (layer indices,
     /// sorted): the features a speculative draft reads ([`crate::dspark::Target::forward_feats`]).
     fn gpu_prefill_plan_cap(&self, cap: &[usize]) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
+        crate::gpu::active()?;
         if !self.gpu_decode_on() {
             return None;
         }
@@ -2401,6 +2403,7 @@ impl<'a> QwenModel<'a> {
     }
 
     fn gpu_multi_plan(&self, layers: &[usize], tokens: usize, fast: bool) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
+        crate::gpu::active()?;
         if !self.gpu_decode_on() {
             return None;
         }

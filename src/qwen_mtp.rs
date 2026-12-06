@@ -311,13 +311,16 @@ impl<'a> QwenMtp<'a> {
 
     /// The layer and the shared LM head as one token's device graph: the input row is the
     /// token's embedding then the hidden state (`2H`), the output the normed state and its
-    /// logits. None where the plan cannot run what [`Self::forward`] and
-    /// [`Self::draft_distribution`] do (Qwen4-Exp, a trimmed head, LoRA, streamed or folded
-    /// weights, MoE MTP layers, attention biases).
+    /// logits (Qwen4-Exp: `crate::qwen4exp`'s graph, over the residual streams). None where the
+    /// plan cannot run what [`Self::forward`] and [`Self::draft_distribution`] do (a trimmed
+    /// head, LoRA, streamed or folded weights, MoE MTP layers but Qwen4-Exp's, attention biases).
     fn gpu_graph<'s>(&'s self, model: &'s QwenModel) -> Option<crate::gpu::decode::Graph<'s>> {
         use crate::gpu::decode::{Graph, LinMode, Op, pairable};
-        if self.exp.is_some() || self.head.is_some() || self.stream.is_some() || model.stream.is_some() {
+        if self.head.is_some() || self.stream.is_some() || model.stream.is_some() {
             return None;
+        }
+        if let Some(e) = &self.exp {
+            return model.exp_mtp_gpu_graph(e, &self.fc, &self.norm_emb, &self.norm_hidden, &self.attn, &self.ffn);
         }
         let cfg = &model.cfg;
         cfg.granite_scales().is_none().then_some(())?;
@@ -459,9 +462,10 @@ impl<'a> QwenMtp<'a> {
         })
     }
 
-    /// One row through the layer on the device plan: hidden state `hid` (`H`) with the token
-    /// after it, at the MTP cache's next position (appended to it, as [`Self::forward`] does).
-    /// The normed output and, with `want_logits`, the shared head's logits of it (as
+    /// One row through the layer on the device plan: hidden state `hid` (`H`; Qwen4-Exp: the
+    /// residual streams, `hc * H`) with the token after it, at the MTP cache's next position
+    /// (appended to it, as [`Self::forward`] does). The output (normed; Qwen4-Exp: the layer's
+    /// streams) and, with `want_logits`, the shared head's logits of it (as
     /// [`Self::draft_distribution`] reads them). None (nothing changed) without a plan.
     pub(crate) fn gpu_row(
         &self,
@@ -471,39 +475,97 @@ impl<'a> QwenMtp<'a> {
         tok: u32,
         want_logits: bool,
     ) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
+        let pos = sess.kv.len;
+        if self.exp.is_some() && pos + 1 > crate::qwen4exp::QSA_GPU_MAX_POS {
+            return None;
+        }
         let plan = self.gpu_plan(model)?;
         let h = self.hidden;
-        let mut x = vec![0f32; 2 * h];
+        let mut x = vec![0f32; h + hid.len()];
         self.embed.as_ref().unwrap_or(&model.embed).row(tok as usize, &mut x[..h]);
         x[h..].copy_from_slice(hid);
-        let pos = sess.kv.len;
-        let (mut cs, sin) = model.rope_cs(&sess.spans, pos, 1);
-        cs.extend_from_slice(&sin);
-        let mut hidden = vec![0f32; h];
+        let cs = match &self.exp {
+            Some(e) => {
+                let MtpSession { idx, spans, .. } = sess;
+                model.exp_mtp_pool(e, idx.as_mut()?, spans, pos, false);
+                model.exp_mtp_rope(spans, pos)
+            }
+            None => {
+                let (mut cs, sin) = model.rope_cs(&sess.spans, pos, 1);
+                cs.extend_from_slice(&sin);
+                cs
+            }
+        };
+        // The CPU path's row from the same cache ([`set_device_check`]).
+        let reference = DEVICE_CHECK.load(std::sync::atomic::Ordering::Relaxed).then(|| {
+            crate::gpu::on_cpu(|| {
+                let mut s = MtpSession {
+                    kv: sess.kv.clone(),
+                    idx: sess.idx.clone(),
+                    ratio: sess.ratio,
+                    spans: sess.spans.clone(),
+                    gpu: Default::default(),
+                };
+                let out = self.forward(model, &mut s, hid, &[tok]);
+                let lg = match &self.exp {
+                    Some(e) => model.logits(&e.mix_out(&model.cfg, &out, 1), 1),
+                    None => model.logits(&out, 1),
+                };
+                (out, lg)
+            })
+        });
+        let mut hidden = vec![0f32; hid.len()];
         let mut logits = want_logits.then(|| crate::kernels::zeros(model.cfg.vocab_size));
-        let ok = plan.step(
-            &mut sess.gpu,
-            crate::gpu::decode::Step {
-                pos,
-                t: 1,
-                rope_cs: &cs,
-                x: &x,
-                x2: &[],
-                kv: &mut [&mut sess.kv],
-                states: &mut [],
-                hidden: &mut hidden,
-                logits: logits.as_deref_mut(),
-                params: None,
-                capture: None,
-                scratch: false,
-                states_kept: false,
-            },
-        );
+        let ok = {
+            let MtpSession { kv, idx, gpu, .. } = sess;
+            let mut caches: Vec<&mut LayerCache> = vec![kv];
+            caches.extend(idx.as_mut().map(|c| c.kv_mut()));
+            plan.step(
+                gpu,
+                crate::gpu::decode::Step {
+                    pos,
+                    t: 1,
+                    rope_cs: &cs,
+                    x: &x,
+                    x2: &[],
+                    kv: &mut caches,
+                    states: &mut [],
+                    hidden: &mut hidden,
+                    logits: logits.as_deref_mut(),
+                    params: None,
+                    capture: None,
+                    scratch: false,
+                    states_kept: false,
+                },
+            )
+        };
         if !ok {
             return None;
         }
+        if let Some(e) = &self.exp {
+            let MtpSession { idx, spans, .. } = sess;
+            model.exp_mtp_pool(e, idx.as_mut()?, spans, pos, true);
+        }
         if let Some(l) = &mut logits {
             model.suppress(l);
+        }
+        if let Some((out, lg)) = reference {
+            // The largest difference relative to the reference's largest magnitude (finite values).
+            let rel = |a: &[f32], b: &[f32]| {
+                let fin = |v: &&f32| v.is_finite();
+                let scale = a.iter().filter(fin).fold(0f32, |m, v| m.max(v.abs())).max(f32::MIN_POSITIVE);
+                a.iter()
+                    .zip(b)
+                    .filter(|(x, y)| x.is_finite() && y.is_finite())
+                    .fold(0f32, |m, (x, y)| m.max((x - y).abs()))
+                    / scale
+            };
+            let mut e = rel(&out, &hidden);
+            if let Some(l) = &logits {
+                e = e.max(rel(&lg, l));
+            }
+            let mut w = DEVICE_WORST.lock().unwrap_or_else(|p| p.into_inner());
+            *w = (w.0 + 1, w.1.max(e));
         }
         Some((hidden, logits))
     }
@@ -690,6 +752,24 @@ impl<'a> QwenModel<'a> {
         }
         Ok(m)
     }
+}
+
+static DEVICE_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DEVICE_WORST: std::sync::Mutex<(usize, f32)> = std::sync::Mutex::new((0, 0.0));
+
+/// Tests: every row the MTP layer runs on its device plan is also run on the CPU path from the
+/// same cache, and the largest difference kept ([`device_check_worst`]).
+#[doc(hidden)]
+pub fn set_device_check(on: bool) {
+    DEVICE_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
+    *DEVICE_WORST.lock().unwrap_or_else(|p| p.into_inner()) = (0, 0.0);
+}
+
+/// Since [`set_device_check`]: the rows compared, and the largest difference of a row's outputs
+/// (and logits) from the CPU path's, relative to the CPU's largest magnitude.
+#[doc(hidden)]
+pub fn device_check_worst() -> (usize, f32) {
+    *DEVICE_WORST.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Models (Hugging Face names, without the organization) that decode with their MTP layer by
@@ -1089,6 +1169,13 @@ impl<'m> MtpDecoder<'m> {
             lk.extend(tokens);
         }
         self.msess.spans = self.sess.spans.clone();
+        if self.opts.draft_tokens > 0 {
+            // The plans the rounds run (the verification's, the layer's), built now rather than
+            // in the first rounds.
+            self.model
+                .gpu_multi_plan_pub(self.opts.draft_tokens.max(1) + 1, self.opts.fast_verify);
+            self.mtp.gpu_plan(self.model);
+        }
         let mut last = Vec::new();
         let mut start = 0;
         for c in tokens.chunks(self.model.prefill_chunk(chunk).max(1)) {
@@ -1253,6 +1340,7 @@ impl<'m> MtpDecoder<'m> {
         }
 
         // Commit: the main model keeps [next, out[..c-1]]; out[c-1] is the new `next`.
+        let t_acc = t_round.elapsed().as_secs_f64();
         let c = out.len();
         self.sess.rewind(n + c).expect("rewind inside the recorded span");
         // Drop the entries computed from draft hidden states. The pending rows are empty after
@@ -1296,6 +1384,15 @@ impl<'m> MtpDecoder<'m> {
             } else if accepted == 0 {
                 self.k_cur = self.k_cur.saturating_sub(1).max(1);
             }
+        }
+        if std::env::var_os("OXINFER_MTP_TRACE").is_some() {
+            eprintln!(
+                "[mtp round k {k} acc {accepted}: draft {:.2} verify {:.2} accept {:.2} commit {:.2} ms]",
+                draft_secs * 1e3,
+                verify_secs * 1e3,
+                (t_acc - draft_secs - verify_secs) * 1e3,
+                (t_round.elapsed().as_secs_f64() - t_acc) * 1e3
+            );
         }
         out
     }

@@ -490,7 +490,8 @@ impl<'a> Exp<'a> {
         let w = cfg.hc_count * cfg.hidden_size;
         ExpSession {
             toks: Vec::new(),
-            ple_conv: crate::quant::PageVec::zeroed(self.ple.as_ref().map_or(0, |p| p.hist() * w)),
+            // (Page-locked as the Gated DeltaNet states: a discrete card copies them straight in.)
+            ple_conv: crate::quant::PageVec::zeroed_pinned(self.ple.as_ref().map_or(0, |p| p.hist() * w)),
             ple_conv0: Vec::new(),
             ple_rec: Vec::new(),
             idx: self
@@ -678,7 +679,7 @@ fn qsa_score(qn: &[f32], kb: &[f32], d: usize, scale: f32) -> f32 {
 
 /// Positions the GPU decode plan's QSA scores cover (`Op::QsaSelect::cap` blocks); longer
 /// contexts decode on the CPU.
-const QSA_GPU_MAX_POS: usize = 1 << 18;
+pub(crate) const QSA_GPU_MAX_POS: usize = 1 << 18;
 
 /// `OXINFER_QSA_CHECK`: GPU decoding checks every sparse step's selections (and the pooled keys
 /// it made) against the CPU path's from the same queries and keys, printing mismatches.
@@ -1143,6 +1144,305 @@ impl<'a> QwenModel<'a> {
     }
 }
 
+/// What the Qwen4-Exp device graphs share (the decode plans' and the MTP layer's): the shapes, and
+/// how a matrix gets its device copy.
+struct ExpGb<'s, 'f> {
+    h: usize,
+    hc: usize,
+    lr: usize,
+    eps: f32,
+    dev: &'f dyn Fn(&'s Lin, usize, usize) -> Option<&'s crate::gpu::DeviceWeight>,
+    /// A matrix the plans cannot take (LoRA, or streamed without a streamer).
+    off: &'f dyn Fn(&Lin) -> bool,
+}
+
+type GView = crate::gpu::decode::View;
+
+/// The buffers a hyper-connection read uses (see [`ExpGb::mix`]).
+#[derive(Clone, Copy)]
+struct MixBufs {
+    xw: GView,
+    xn: GView,
+    lo: GView,
+    gate: GView,
+    inj: GView,
+}
+
+/// The buffers of a QSA attention block (see [`ExpGb::qsa_attn`]).
+#[derive(Clone, Copy)]
+struct QsaBufs {
+    hn: GView,
+    y: GView,
+    qkv: GView,
+    qo: GView,
+    att: GView,
+    scores: GView,
+    /// The indexer's raw queries then key, and the positions selected.
+    iq: GView,
+    sel: GView,
+}
+
+/// The buffers of a MoE block (see [`ExpGb::moe`]).
+#[derive(Clone, Copy)]
+struct MoeBufs {
+    hn: GView,
+    y: GView,
+    rlogits: GView,
+    sel: GView,
+    eact: GView,
+    act: GView,
+    act2: GView,
+}
+
+impl<'s> ExpGb<'s, '_> {
+    fn lin(
+        &self,
+        l: &'s Lin,
+        n_out: usize,
+        n_in: usize,
+        x: GView,
+        y: GView,
+        mode: crate::gpu::decode::LinMode,
+    ) -> Option<crate::gpu::decode::Op<'s>> {
+        Some(crate::gpu::decode::Op::Linear {
+            w: l.as_ref(),
+            dev: (self.dev)(l, n_out, n_in)?,
+            w2: None,
+            n_out,
+            n_in,
+            x,
+            y,
+            mode,
+        })
+    }
+
+    /// Per-stream RMSNorms of `src` into `dst` with the stream's weights (`wt`, `[hc * h]`).
+    fn gnorm(&self, g: &mut crate::gpu::decode::Graph<'s>, src: GView, dst: GView, wt: &'s [f32], eps: f32) {
+        let h = self.h;
+        for s in 0..self.hc {
+            g.ops.push(crate::gpu::decode::Op::norm(
+                src.at(s * h),
+                dst.at(s * h),
+                &wt[s * h..(s + 1) * h],
+                h,
+                eps,
+            ));
+        }
+    }
+
+    /// A hyper-connection read of the streams `b.xw` into `out` (and the write weights into
+    /// `b.inj`).
+    fn mix(&self, g: &mut crate::gpu::decode::Graph<'s>, c: &'s Hc, b: MixBufs, out: GView) -> Option<()> {
+        use crate::gpu::decode::{Ew, LinMode, Op};
+        let (h, hc, lr) = (self.h, self.hc, self.lr);
+        let w = hc * h;
+        self.gnorm(g, b.xw, b.xn, &c.norm, self.eps);
+        g.ops.push(self.lin(&c.down, lr, w, b.xn, b.lo, LinMode::Store)?);
+        g.ops.push(Op::Ew {
+            kind: Ew::SiluScale(1.0 / hc as f32),
+            a: b.lo,
+            b: None,
+            out: b.lo,
+            n: lr,
+        });
+        g.ops.push(self.lin(&c.up, w, lr, b.lo, b.gate, LinMode::Store)?);
+        g.ops.push(Op::HcPre {
+            gate: b.gate,
+            xn: b.xn,
+            out,
+            n: h,
+            hc,
+        });
+        if let Some(iw) = &c.inject {
+            g.ops.push(self.lin(iw, hc, w, b.xn, b.inj, LinMode::Store)?);
+        }
+        Some(())
+    }
+
+    /// A QSA attention block over `b.hn` into `b.y`: the indexer's keys into cache `slot + 1`, its
+    /// selection, the attention over cache `slot` at the positions selected.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attn(
+        &self,
+        g: &mut crate::gpu::decode::Graph<'s>,
+        cfg: &QwenConfig,
+        half: usize,
+        at: &'s crate::qwen::Attn,
+        ix: &'s Indexer,
+        b: QsaBufs,
+        slot: usize,
+    ) -> Option<()> {
+        use crate::gpu::decode::{LinMode, Op};
+        let h = self.h;
+        let (nh, nkv, hd) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
+        let qw = 2 * nh * hd;
+        let d = cfg.indexer_head_dim;
+        let nq = cfg.indexer_n_heads * d;
+        let ratio = cfg.indexer_compress_ratio.max(1);
+        let top = cfg.indexer_budget / ratio;
+        let eps = self.eps;
+        if at.bias.is_some() {
+            return None;
+        }
+        match &ix.k {
+            Some(k) => {
+                g.ops.push(self.lin(&ix.q, nq, h, b.hn, b.iq, LinMode::Store)?);
+                g.ops.push(self.lin(k, d, h, b.hn, b.iq.at(nq), LinMode::Store)?);
+            }
+            None => g.ops.push(self.lin(&ix.q, nq + d, h, b.hn, b.iq, LinMode::Store)?),
+        }
+        g.ops.push(Op::QsaKey {
+            k: b.iq.at(nq),
+            kv: slot + 1,
+            d,
+            ratio,
+            norm: &ix.k_norm,
+            eps,
+            half_rot: half,
+            rope: 1,
+        });
+        g.ops.push(Op::QsaSelect {
+            q: b.iq,
+            kv: slot + 1,
+            nh: cfg.indexer_n_heads,
+            d,
+            ratio,
+            top,
+            norm: &ix.q_norm,
+            eps,
+            scale: 1.0 / (d as f32).sqrt(),
+            half_rot: half,
+            rope: 0,
+            scores: b.scores,
+            cap: QSA_GPU_MAX_POS / ratio,
+            sel: b.sel,
+        });
+        g.ops.push(self.lin(&at.q, qw, h, b.hn, b.qkv, LinMode::Store)?);
+        g.ops.push(self.lin(&at.k, nkv * hd, h, b.hn, b.qkv.at(qw), LinMode::Store)?);
+        g.ops
+            .push(self.lin(&at.v, nkv * hd, h, b.hn, b.qkv.at(qw + nkv * hd), LinMode::Store)?);
+        g.ops.push(Op::QkRope {
+            qkv: b.qkv,
+            q_out: b.qo,
+            kv: slot,
+            nh,
+            nkv,
+            hd,
+            half_rot: half,
+            q_stride: 2 * hd,
+            k_off: qw,
+            v_off: qw + nkv * hd,
+            interleaved: false,
+            q_norm: at.q_norm.as_deref(),
+            k_norm: at.k_norm.as_deref(),
+            eps,
+            rope: 0,
+            v_norm: false,
+            v_from_k: false,
+        });
+        g.ops.push(Op::AttendSel {
+            q: b.qo,
+            out: b.att,
+            kv: slot,
+            nh,
+            nkv,
+            hd,
+            scale: (hd as f32).powf(-0.5),
+            gate: Some((b.qkv.at(hd), 2 * hd)),
+            sel: b.sel,
+            ratio,
+            top,
+        });
+        g.ops.push(self.lin(&at.o, h, nh * hd, b.att, b.y, LinMode::Store)?);
+        Some(())
+    }
+
+    /// A MoE block (the routed experts and the gated shared expert) over `b.hn` into `b.y`.
+    fn moe(&self, g: &mut crate::gpu::decode::Graph<'s>, ffn: &'s crate::qwen::Ffn, b: MoeBufs) -> Option<()> {
+        use crate::gpu::decode::{Experts, LinMode, Op};
+        let h = self.h;
+        let crate::qwen::Ffn::Moe(m) = ffn else { return None };
+        if m.experts.act != crate::moe::Act::Silu {
+            return None;
+        }
+        let (Some(sh), Some(shared_gate)) = (&m.shared, &m.shared_gate) else {
+            return None;
+        };
+        let ne = m.experts.down.len();
+        g.ops.push(Op::Route {
+            x: b.hn,
+            router: &m.router,
+            gate: Some(shared_gate),
+            n_exp: ne,
+            h,
+            k: m.experts.top_k,
+            logits: b.rlogits,
+            sel: b.sel,
+            expert_scale: None,
+            sigmoid: None,
+        });
+        let mut gw = Vec::with_capacity(ne);
+        let mut uw = Vec::with_capacity(ne);
+        for gu in &m.experts.gate_up {
+            match gu {
+                crate::moe::GateUp::Fused(l) if !(self.off)(l) => gw.push(l.as_ref()),
+                crate::moe::GateUp::Split(a, c) if !(self.off)(a) && !(self.off)(c) => {
+                    gw.push(a.as_ref());
+                    uw.push(c.as_ref());
+                }
+                _ => return None,
+            }
+        }
+        if m.experts.down.iter().any(|l| (self.off)(l)) {
+            return None;
+        }
+        g.ops.push(Op::Experts(Experts {
+            gate: gw,
+            up: (!uw.is_empty()).then_some(uw),
+            down: m.experts.down.iter().map(|l| l.as_ref()).collect(),
+            h,
+            inter: m.experts.inter,
+            k: m.experts.top_k,
+            x: b.hn,
+            sel: b.sel,
+            act: b.eact,
+            y: b.y,
+            gelu: false,
+            relu2: false,
+            add: false,
+            edits: None,
+            lora: None,
+        }));
+        // The shared expert, sigmoid-gated, added to the routed experts' sum.
+        let (sg, su) = (sh.gate.as_ref(), sh.up.as_ref());
+        if crate::gpu::decode::pairable(&sg, &su) {
+            g.ops.push(Op::Linear {
+                w: sg,
+                dev: (self.dev)(&sh.gate, sh.inter, h)?,
+                w2: Some((su, (self.dev)(&sh.up, sh.inter, h)?)),
+                n_out: sh.inter,
+                n_in: h,
+                x: b.hn,
+                y: b.act,
+                mode: LinMode::SiluPair,
+            });
+        } else {
+            g.ops.push(self.lin(&sh.gate, sh.inter, h, b.hn, b.act2, LinMode::Store)?);
+            g.ops.push(self.lin(&sh.up, sh.inter, h, b.hn, b.act, LinMode::Store)?);
+            g.ops.push(Op::Glu {
+                g: b.act2,
+                u: b.act,
+                out: b.act,
+                n: sh.inter,
+                gelu: false,
+            });
+        }
+        g.ops
+            .push(self.lin(&sh.down, h, sh.inter, b.act, b.y, LinMode::AddGated(b.rlogits.at(ne)))?);
+        Some(())
+    }
+}
+
 impl<'a> QwenModel<'a> {
     /// One token's Qwen4-Exp forward as a device graph (`crate::gpu::decode`): the hyper-connection
     /// mixes and writes, the n-gram block (its embedding rows gathered on the host: the second
@@ -1152,7 +1452,7 @@ impl<'a> QwenModel<'a> {
     /// `prefill`: for a prefill plan (`Backend::decode_plan_prefill`): no LM head, and the Gated
     /// DeltaNet layers share their buffers (no replays).
     pub(crate) fn exp_gpu_graph<'s>(&'s self, ex: &'s Exp<'s>, multi: bool, prefill: bool) -> Option<crate::gpu::decode::Graph<'s>> {
-        use crate::gpu::decode::{Ew, Experts, Graph, LinMode, Op};
+        use crate::gpu::decode::{Ew, Graph, LinMode, Op};
         use crate::qwen::{Ffn, Mixer};
         let cfg = &self.cfg;
         let (h, hc, lr) = (cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank);
@@ -1268,30 +1568,18 @@ impl<'a> QwenModel<'a> {
         if let Some(p) = ple {
             g.input2 = Some((emb, p.e));
         }
-        // Per-stream RMSNorms of `src` into `dst` with the stream's weights.
-        let gnorm = |g: &mut Graph<'s>, src: crate::gpu::decode::View, dst: crate::gpu::decode::View, wt: &'s [f32]| {
-            for s in 0..hc {
-                g.ops.push(Op::norm(src.at(s * h), dst.at(s * h), &wt[s * h..(s + 1) * h], h, eps));
-            }
+        let gb = ExpGb {
+            h,
+            hc,
+            lr,
+            eps,
+            dev: &dev,
+            off: &off,
         };
+        let gnorm = |g: &mut Graph<'s>, src, dst, wt: &'s [f32]| gb.gnorm(g, src, dst, wt, eps);
+        let mb = MixBufs { xw, xn, lo, gate, inj };
         // A hyper-connection read of xw into `out` (and the write weights into `inj`).
-        let mix = |g: &mut Graph<'s>, c: &'s Hc<'s>, out: crate::gpu::decode::View| -> Option<()> {
-            gnorm(g, xw, xn, &c.norm);
-            g.ops.push(lin(&c.down, lr, w, xn, lo, LinMode::Store)?);
-            g.ops.push(Op::Ew {
-                kind: Ew::SiluScale(1.0 / hc as f32),
-                a: lo,
-                b: None,
-                out: lo,
-                n: lr,
-            });
-            g.ops.push(lin(&c.up, w, lr, lo, gate, LinMode::Store)?);
-            g.ops.push(Op::HcPre { gate, xn, out, n: h, hc });
-            if let Some(iw) = &c.inject {
-                g.ops.push(lin(iw, hc, w, xn, inj, LinMode::Store)?);
-            }
-            Some(())
-        };
+        let mix = |g: &mut Graph<'s>, c: &'s Hc, out| gb.mix(g, c, mb, out);
         // The recurrent states and caches in the session's order (`exp_step_refs`: by cache
         // slot, see `crate::qwen4_loop::LoopAdapter::slot`), which with a loop adapter is not the
         // order the layers run in.
@@ -1509,169 +1797,38 @@ impl<'a> QwenModel<'a> {
                     g.ops.push(lin(&gd.out, h, value_dim, gout, y, LinMode::Store)?);
                 }
                 Mixer::Attn(at) => {
-                    if at.bias.is_some() {
-                        return None;
-                    }
                     let ix = el.indexer.as_ref()?;
                     let (iq, sl) = if check {
                         (cap.at(w + ai * per), cap.at(w + ai * per + nq + d))
                     } else {
                         (itmp, selb)
                     };
-                    match &ix.k {
-                        Some(k) => {
-                            g.ops.push(lin(&ix.q, nq, h, hn, iq, LinMode::Store)?);
-                            g.ops.push(lin(k, d, h, hn, iq.at(nq), LinMode::Store)?);
-                        }
-                        None => g.ops.push(lin(&ix.q, nq + d, h, hn, iq, LinMode::Store)?),
-                    }
                     ai += 1;
-                    let slot = kv_of[cslot];
-                    let islot = slot + 1;
-                    let half = self.inv_freq.len();
-                    g.ops.push(Op::QsaKey {
-                        k: iq.at(nq),
-                        kv: islot,
-                        d,
-                        ratio,
-                        norm: &ix.k_norm,
-                        eps,
-                        half_rot: half,
-                        rope: 1,
-                    });
-                    g.ops.push(Op::QsaSelect {
-                        q: iq,
-                        kv: islot,
-                        nh: cfg.indexer_n_heads,
-                        d,
-                        ratio,
-                        top,
-                        norm: &ix.q_norm,
-                        eps,
-                        scale: 1.0 / (d as f32).sqrt(),
-                        half_rot: half,
-                        rope: 0,
-                        scores,
-                        cap: cap_blocks,
-                        sel: sl,
-                    });
-                    g.ops.push(lin(&at.q, qw, h, hn, qkv, LinMode::Store)?);
-                    g.ops.push(lin(&at.k, nkv * hd, h, hn, qkv.at(qw), LinMode::Store)?);
-                    g.ops.push(lin(&at.v, nkv * hd, h, hn, qkv.at(qw + nkv * hd), LinMode::Store)?);
-                    g.ops.push(Op::QkRope {
+                    let qb = QsaBufs {
+                        hn,
+                        y,
                         qkv,
-                        q_out: qo,
-                        kv: slot,
-                        nh,
-                        nkv,
-                        hd,
-                        half_rot: self.inv_freq.len(),
-                        q_stride: 2 * hd,
-                        k_off: qw,
-                        v_off: qw + nkv * hd,
-                        interleaved: false,
-                        q_norm: at.q_norm.as_deref(),
-                        k_norm: at.k_norm.as_deref(),
-                        eps,
-                        rope: 0,
-                        v_norm: false,
-                        v_from_k: false,
-                    });
-                    g.ops.push(Op::AttendSel {
-                        q: qo,
-                        out: att,
-                        kv: slot,
-                        nh,
-                        nkv,
-                        hd,
-                        scale: (hd as f32).powf(-0.5),
-                        gate: Some((qkv.at(hd), 2 * hd)),
+                        qo,
+                        att,
+                        scores,
+                        iq,
                         sel: sl,
-                        ratio,
-                        top,
-                    });
-                    g.ops.push(lin(&at.o, h, nh * hd, att, y, LinMode::Store)?);
+                    };
+                    gb.qsa_attn(&mut g, cfg, self.inv_freq.len(), at, ix, qb, kv_of[cslot])?;
                 }
             }
             g.ops.push(Op::HcPost { x: xw, y, inj, n: h, hc });
             mix(&mut g, &el.mlp_hc, hn)?;
-            let Ffn::Moe(m) = &layer.ffn else { return None };
-            if m.experts.act != crate::moe::Act::Silu {
-                return None;
-            }
-            let (Some(sh), Some(shared_gate)) = (&m.shared, &m.shared_gate) else {
-                return None;
-            };
-            let ne = m.experts.down.len();
-            g.ops.push(Op::Route {
-                x: hn,
-                router: &m.router,
-                gate: Some(shared_gate),
-                n_exp: ne,
-                h,
-                k: m.experts.top_k,
-                logits: rlogits,
-                sel,
-                expert_scale: None,
-                sigmoid: None,
-            });
-            let mut gw = Vec::with_capacity(ne);
-            let mut uw = Vec::with_capacity(ne);
-            for gu in &m.experts.gate_up {
-                match gu {
-                    crate::moe::GateUp::Fused(l) if !off(l) => gw.push(l.as_ref()),
-                    crate::moe::GateUp::Split(a, b) if !off(a) && !off(b) => {
-                        gw.push(a.as_ref());
-                        uw.push(b.as_ref());
-                    }
-                    _ => return None,
-                }
-            }
-            if m.experts.down.iter().any(off) {
-                return None;
-            }
-            g.ops.push(Op::Experts(Experts {
-                gate: gw,
-                up: (!uw.is_empty()).then_some(uw),
-                down: m.experts.down.iter().map(|l| l.as_ref()).collect(),
-                h,
-                inter: m.experts.inter,
-                k: m.experts.top_k,
-                x: hn,
-                sel,
-                act: eact,
+            let mo = MoeBufs {
+                hn,
                 y,
-                gelu: false,
-                relu2: false,
-                add: false,
-                edits: None,
-                lora: None,
-            }));
-            // The shared expert, sigmoid-gated, added to the routed experts' sum.
-            let (sg, su) = (sh.gate.as_ref(), sh.up.as_ref());
-            if crate::gpu::decode::pairable(&sg, &su) {
-                g.ops.push(Op::Linear {
-                    w: sg,
-                    dev: dev(&sh.gate, sh.inter, h)?,
-                    w2: Some((su, dev(&sh.up, sh.inter, h)?)),
-                    n_out: sh.inter,
-                    n_in: h,
-                    x: hn,
-                    y: act,
-                    mode: LinMode::SiluPair,
-                });
-            } else {
-                g.ops.push(lin(&sh.gate, sh.inter, h, hn, act2, LinMode::Store)?);
-                g.ops.push(lin(&sh.up, sh.inter, h, hn, act, LinMode::Store)?);
-                g.ops.push(Op::Glu {
-                    g: act2,
-                    u: act,
-                    out: act,
-                    n: sh.inter,
-                    gelu: false,
-                });
-            }
-            g.ops.push(lin(&sh.down, h, sh.inter, act, y, LinMode::AddGated(rlogits.at(ne)))?);
+                rlogits,
+                sel,
+                eact,
+                act,
+                act2,
+            };
+            gb.moe(&mut g, &layer.ffn, mo)?;
             g.ops.push(Op::HcPost { x: xw, y, inj, n: h, hc });
         }
         g.ops.push(Op::Ew {
@@ -1690,6 +1847,178 @@ impl<'a> QwenModel<'a> {
         g.ops.push(lin(&self.lm_head, cfg.vocab_size, h, hidden, logits, LinMode::Store)?);
         g.logits = Some((logits, cfg.vocab_size));
         Some(g)
+    }
+
+    /// The MTP layer (see [`MtpExp`]; `fc`, the norms, attention and MoE block the layer's) as
+    /// one token's device graph, as `crate::qwen_mtp::QwenMtp::forward` runs it: the input row is
+    /// the token's embedding then the residual streams the layer reads (`H + hc * H`), the hidden
+    /// state read back the layer's output streams (the next draft step's input), the logits those
+    /// of its own mixer's output through the shared LM head. Its caches: the attention's, then the
+    /// indexer's keys (see [`IdxCache`]); RoPE tables as [`Self::exp_gpu_graph`]'s. None with
+    /// streamed or LoRA weights.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exp_mtp_gpu_graph<'s>(
+        &'s self,
+        e: &'s MtpExp,
+        fc: &'s Lin,
+        norm_emb: &'s [f32],
+        norm_hidden: &'s [f32],
+        attn: &'s crate::qwen::Attn,
+        ffn: &'s crate::qwen::Ffn,
+    ) -> Option<crate::gpu::decode::Graph<'s>> {
+        use crate::gpu::decode::{Ew, Graph, LinMode, Op};
+        if self.stream.is_some() {
+            return None;
+        }
+        let cfg = &self.cfg;
+        let (h, hc, lr) = (cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank);
+        let w = hc * h;
+        let eps = cfg.rms_norm_eps as f32;
+        let (nh, nkv, hd) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
+        let d = cfg.indexer_head_dim;
+        let nq = cfg.indexer_n_heads * d;
+        let ratio = cfg.indexer_compress_ratio.max(1);
+        let sel_n = (cfg.indexer_budget / ratio + 1) * ratio;
+        let dev = |l: &'s Lin, n_out: usize, n_in: usize| -> Option<&'s crate::gpu::DeviceWeight> {
+            if l.has_lora() || l.is_transient() {
+                return None;
+            }
+            l.device_weight(n_out, n_in)
+        };
+        let off = |l: &Lin| l.has_lora() || l.is_transient();
+        let gb = ExpGb {
+            h,
+            hc,
+            lr,
+            eps,
+            dev: &dev,
+            off: &off,
+        };
+        let crate::qwen::Ffn::Moe(m) = ffn else { return None };
+        let s_inter = m.shared.as_ref()?.inter;
+        let mut g = Graph::new();
+        let inp = g.buf(h + w);
+        let xw = g.buf(w);
+        let xn = g.buf(w);
+        let lo = g.buf(lr);
+        let gate = g.buf(w);
+        let hn = g.buf(h);
+        let inj = g.buf(hc);
+        let y = g.buf(h);
+        let qkv = g.buf(2 * nh * hd + 2 * nkv * hd);
+        let qo = g.buf(nh * hd);
+        let att = g.buf(nh * hd);
+        let iq = g.buf(nq + d);
+        let scores = g.buf(QSA_GPU_MAX_POS / ratio);
+        let selb = g.buf(sel_n);
+        let act = g.buf(s_inter);
+        let act2 = g.buf(s_inter);
+        let rlogits = g.buf(m.experts.down.len() + 1);
+        let sel = g.buf(2 * m.experts.top_k);
+        let eact = g.buf(m.experts.top_k * m.experts.inter);
+        let hidden = g.buf(h);
+        let logits = g.buf(cfg.vocab_size);
+        g.input = inp;
+        g.n_input = h + w;
+        g.hidden = xw;
+        g.n_hidden = w;
+        g.rope_halves = vec![self.inv_freq.len(); 2];
+        g.kv.push((nkv, hd));
+        g.kv.push((1, d));
+        // Per stream: fc([enorm(e) ; hnorm_s(h_s)]).
+        match &e.fc_hidden {
+            None => {
+                let cat = g.buf(hc * 2 * h);
+                for s in 0..hc {
+                    g.ops.push(Op::norm(inp, cat.at(s * 2 * h), norm_emb, h, eps));
+                    g.ops.push(Op::norm(
+                        inp.at(h + s * h),
+                        cat.at(s * 2 * h + h),
+                        &norm_hidden[s * h..(s + 1) * h],
+                        h,
+                        eps,
+                    ));
+                }
+                for s in 0..hc {
+                    g.ops.push(gb.lin(fc, h, 2 * h, cat.at(s * 2 * h), xw.at(s * h), LinMode::Store)?);
+                }
+            }
+            Some(fh) => {
+                let en = g.buf(h);
+                g.ops.push(Op::norm(inp, en, norm_emb, h, eps));
+                g.ops.push(gb.lin(fc, h, h, en, y, LinMode::Store)?);
+                gb.gnorm(&mut g, inp.at(h), xn, norm_hidden, eps);
+                for s in 0..hc {
+                    g.ops.push(gb.lin(fh, h, h, xn.at(s * h), xw.at(s * h), LinMode::Store)?);
+                    g.ops.push(Op::Ew {
+                        kind: Ew::Combine { sa: 1.0, sb: 1.0, s: 1.0 },
+                        a: xw.at(s * h),
+                        b: Some(y),
+                        out: xw.at(s * h),
+                        n: h,
+                    });
+                }
+            }
+        }
+        let mb = MixBufs { xw, xn, lo, gate, inj };
+        gb.mix(&mut g, &e.attn_hc, mb, hn)?;
+        let qb = QsaBufs {
+            hn,
+            y,
+            qkv,
+            qo,
+            att,
+            scores,
+            iq,
+            sel: selb,
+        };
+        gb.qsa_attn(&mut g, cfg, self.inv_freq.len(), attn, &e.indexer, qb, 0)?;
+        g.ops.push(Op::HcPost { x: xw, y, inj, n: h, hc });
+        gb.mix(&mut g, &e.mlp_hc, mb, hn)?;
+        let mo = MoeBufs {
+            hn,
+            y,
+            rlogits,
+            sel,
+            eact,
+            act,
+            act2,
+        };
+        gb.moe(&mut g, ffn, mo)?;
+        g.ops.push(Op::HcPost { x: xw, y, inj, n: h, hc });
+        g.head_from = g.ops.len();
+        gb.mix(&mut g, &e.mixer, mb, hidden)?;
+        g.ops
+            .push(gb.lin(&self.lm_head, cfg.vocab_size, h, hidden, logits, LinMode::Store)?);
+        g.logits = Some((logits, cfg.vocab_size));
+        Some(g)
+    }
+
+    /// The RoPE rows of an MTP device step at `pos` (see [`Self::exp_mtp_gpu_graph`]): cos then
+    /// sin of the position, then of the first position of the block it ends.
+    pub(crate) fn exp_mtp_rope(&self, spans: &[crate::qwen::VisionSpan], pos: usize) -> Vec<f32> {
+        let r = self.cfg.indexer_compress_ratio.max(1);
+        let mut cs = Vec::with_capacity(4 * self.inv_freq.len());
+        for p in [pos, (pos + 1).saturating_sub(r)] {
+            let (c, s) = self.rope_cs(spans, p, 1);
+            cs.extend_from_slice(&c);
+            cs.extend_from_slice(&s);
+        }
+        cs
+    }
+
+    /// The MTP layer's indexer keys around a device step at `pos`: before it (`after` false), the
+    /// pooled keys of the blocks before `pos` the host has not pooled; after it, the block the
+    /// step ended pooled again on the host (as [`Self::exp_gpu_repool`]).
+    pub(crate) fn exp_mtp_pool(&self, e: &MtpExp, ic: &mut IdxCache, spans: &[crate::qwen::VisionSpan], pos: usize, after: bool) {
+        let r = self.cfg.indexer_compress_ratio.max(1);
+        let rope_at = |p: usize, n: usize| self.rope_cs(spans, p, n);
+        if after {
+            ic.pooled_n = ic.pooled_n.min(pos / r);
+            self.qsa_pool(&e.indexer, ic, &rope_at, (pos + 1) / r);
+        } else if ic.pooled_n < pos / r {
+            self.qsa_pool(&e.indexer, ic, &rope_at, pos / r);
+        }
     }
 
     /// Runs token `tok` through the Qwen4-Exp GPU decode plan (see [`Self::exp_gpu_graph`]): the
@@ -1971,6 +2300,11 @@ impl IdxCache {
     pub fn truncate_to(&mut self, len: usize, ratio: usize) {
         self.truncate(len, ratio.max(1));
     }
+
+    /// The keys as a one-head KV cache (raw keys, pooled keys at the ends of blocks).
+    pub(crate) fn kv_mut(&mut self) -> &mut LayerCache {
+        &mut self.kv
+    }
 }
 
 impl QwenModel<'_> {
@@ -2197,7 +2531,13 @@ impl<'a> QwenModel<'a> {
         if sess.pos + t > QSA_GPU_MAX_POS {
             return None;
         }
-        let plan = self.gpu_multi_plan_pub(t, fast)?;
+        // One token (a speculative round without drafts): the decode plan plain steps run on,
+        // not a plan of its own.
+        let plan = if t == 1 && !qsa_check() {
+            self.gpu_plan()?
+        } else {
+            self.gpu_multi_plan_pub(t, fast)?
+        };
         let h = cfg.hidden_size;
         let w = cfg.hc_count * h;
         let pos = sess.pos;

@@ -3,7 +3,8 @@
 //! gate and conv, the QSA indexer (keys, block selection) and its sparse attention, the routed and
 //! the gated shared experts. One-token steps and multi-token passes on the device give the CPU
 //! path's logits (to f32 rounding: the prompt is past the QSA budget, so the steps attend
-//! sparsely), and MTP speculative decoding on the device gives plain greedy decoding's tokens.
+//! sparsely), and MTP speculative decoding on the device gives plain greedy decoding's tokens, its
+//! draft layer's rows on the device the CPU path's.
 //! The same with a loop adapter (`oxinfer::qwen4_loop`, `qwen::tiny::write_qwen4_loop`: six
 //! layers, three of them run three times, LoopCD-Hidden on): the plans take the passes' own
 //! caches, the workspace entry, the cross-pass mixers. Skipped without an NVIDIA GPU.
@@ -140,6 +141,9 @@ fn check(m: &QwenModel, files: &ModelFiles, what: &str) {
     let mut opts = oxinfer::qwen_mtp::MtpOptions::default();
     opts.draft_tokens = 3;
     opts.stop = Vec::new();
+    // Every row the MTP layer runs on its device plan also runs on its CPU path (the same cache
+    // and input): the layer's output streams and the head's logits agree.
+    oxinfer::qwen_mtp::set_device_check(true);
     let mut d = oxinfer::qwen_mtp::MtpDecoder::new(m, &mtp, opts);
     let l0 = d.prefill(&prompt, 512);
     let mut g = oxinfer::sampler::Sampler::new(0.0, 0, 1.0, 1);
@@ -149,5 +153,9 @@ fn check(m: &QwenModel, files: &ModelFiles, what: &str) {
         out.extend(d.step(&mut g, n - out.len()));
     }
     out.truncate(n);
+    let (rows, worst) = oxinfer::qwen_mtp::device_check_worst();
+    oxinfer::qwen_mtp::set_device_check(false);
     assert_eq!(out, plain, "{what}: MTP on the device: the plain greedy tokens");
+    assert!(rows >= n / 2, "{what}: {rows} MTP rows ran on the device");
+    assert!(worst <= tol, "{what}: MTP rows on the device differ from the CPU's by {worst:.2e}");
 }
