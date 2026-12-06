@@ -30,6 +30,22 @@ use crate::qwen::{Attn, Gdn};
 /// several chunks).
 const CHUNK: usize = if cfg!(test) { 8 } else { 64 };
 
+/// The most bytes of layer records an episode's forward keeps for the backward (default 4 GB,
+/// `OXINFER_TRAIN_RECORD_GB`); longer episodes run each layer again in the backward instead.
+fn record_budget() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let gb = std::env::var("OXINFER_TRAIN_RECORD_GB")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(4.0);
+        (gb.max(0.0) * 1e9) as usize
+    })
+}
+
+/// The backward of a layer's adapted target: `(slot, input, output gradient, input gradient)`.
+type Back<'b> = dyn Fn(usize, &[f32], &[f32], Option<&mut [f32]>) + 'b;
+
 /// A layer's adapter as its forward reads it: the rank, the scale and the module of each target.
 type Lora<'f, 'x> = (usize, f32, &'f dyn Fn(usize) -> Option<&'x Module>);
 
@@ -80,6 +96,8 @@ impl Drop for Hybrid<'_, '_> {
 }
 
 /// The transposed frozen weights of a layer's mixer.
+// Built once per layer, and one record at a time: the size difference is irrelevant.
+#[allow(clippy::large_enum_variant)]
 enum MixT {
     Attn {
         /// Query (with its gate rows), key, value: None in the lowest adapted layer.
@@ -131,6 +149,7 @@ struct GdnRec {
     states: Vec<f32>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum MixRec {
     Attn(AttnRec),
     Gdn(GdnRec),
@@ -282,6 +301,8 @@ pub struct Hybrid<'m, 'a> {
     head_t: Lin<'static>,
     /// Bytes held by the transposed weights.
     pub transposed_bytes: usize,
+    /// The most bytes of layer records an episode keeps ([`record_budget`]).
+    record_limit: usize,
 }
 
 impl Passes for Hybrid<'_, '_> {
@@ -415,6 +436,7 @@ impl<'m, 'a> Hybrid<'m, 'a> {
             wt,
             head_t,
             transposed_bytes,
+            record_limit: record_budget(),
         })
     }
 
@@ -679,9 +701,16 @@ impl<'m, 'a> Hybrid<'m, 'a> {
     }
 
     /// The final-normed hidden states `[t, hidden]` of `tokens` with adapter `ad`, and with
-    /// `keep_from`, the residual entering each layer from that one and the residual before the
-    /// final norm.
-    fn forward(&self, ad: Option<&Adapter>, tokens: &[u32], keep_from: Option<usize>) -> (Vec<f32>, Vec<Vec<f32>>, Vec<f32>) {
+    /// `keep_from`, the residual entering each layer from that one, the residual before the
+    /// final norm and (with `record`) those layers' records.
+    #[allow(clippy::type_complexity)]
+    fn forward(
+        &self,
+        ad: Option<&Adapter>,
+        tokens: &[u32],
+        keep_from: Option<usize>,
+        record: bool,
+    ) -> (Vec<f32>, Vec<Vec<f32>>, Vec<f32>, Vec<Rec>) {
         let model = self.model;
         let c = &model.cfg;
         let (t, h) = (tokens.len(), c.hidden_size);
@@ -689,21 +718,38 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         let mut x = vec![0f32; t * h];
         for_chunks(&mut x, h, t > 1, |ti, row| model.embed.row(tokens[ti] as usize, row));
         let mut kept = Vec::new();
+        let mut recs = Vec::new();
         for l in 0..model.layers.len() {
-            if keep_from.is_some_and(|f| l >= f) {
+            let keep = keep_from.is_some_and(|f| l >= f);
+            if keep {
                 kept.push(x.clone());
             }
-            self.layer(l, ad, &mut x, t, &rope, false);
+            if let Some(r) = self.layer(l, ad, &mut x, t, &rope, keep && record) {
+                recs.push(r);
+            }
         }
         let mut xf = vec![0f32; t * h];
         rmsnorm_f32w_rows(&x, h, &model.final_norm, c.rms_norm_eps as f32, &mut xf);
-        (xf, kept, if keep_from.is_some() { x } else { Vec::new() })
+        (xf, kept, if keep_from.is_some() { x } else { Vec::new() }, recs)
+    }
+
+    /// About the bytes of the records of layers `from..` for `t` tokens (what [`Self::layer`]
+    /// keeps when recording).
+    fn record_bytes(&self, from: usize, t: usize) -> usize {
+        let c = &self.model.cfg;
+        let sh = shape(self.model);
+        let (h, inter) = (c.hidden_size, c.intermediate_size);
+        let (qw, kvw) = (c.num_attention_heads * c.head_dim, c.num_key_value_heads * c.head_dim);
+        let attn = 2 * qw + 2 * kvw + 4 * qw;
+        let gdn = 3 * sh.conv_dim() + 3 * sh.value_dim() + 2 * sh.nv + (sh.nv * sh.hdk * sh.hdv).div_ceil(CHUNK);
+        let per_layer = 3 * h + 3 * inter + attn.max(gdn);
+        4 * t * per_layer * (self.model.layers.len() - from)
     }
 
     /// The logits `[t, vocab]` of `tokens` with adapter `ad` (None: the base model).
     pub fn logits(&self, ad: Option<&Adapter>, tokens: &[u32]) -> Vec<f32> {
         let c = &self.model.cfg;
-        let (xf, _, _) = self.forward(ad, tokens, None);
+        let (xf, _, _, _) = self.forward(ad, tokens, None, false);
         let mut out = vec![0f32; tokens.len() * c.vocab_size];
         linear(&self.model.lm_head, c.vocab_size, c.hidden_size, &xf, tokens.len(), &mut out);
         out
@@ -725,8 +771,11 @@ impl<'m, 'a> Hybrid<'m, 'a> {
             }
             _ => None,
         };
+        // The layers' records are kept from this pass when they fit in `record_limit`, else
+        // the backward runs each layer again.
+        let record = backward.is_some_and(|low| self.record_bytes(low, t) <= self.record_limit);
         let span = timing::span(0);
-        let (xf, kept, x_last) = self.forward(ad, &tokens[..t], backward);
+        let (xf, kept, x_last, mut recs) = self.forward(ad, &tokens[..t], backward, record);
         drop(span);
         let _span = timing::span(1);
         let (loss, g_xf) = head_loss(
@@ -747,10 +796,14 @@ impl<'m, 'a> Hybrid<'m, 'a> {
             rms_back_rows(&x_last, h, &model.final_norm, c.rms_norm_eps as f32, &g_xf, &mut gx);
             for l in (low..model.layers.len()).rev() {
                 let x_in = &kept[l - low];
-                let span = timing::span(2);
-                let mut x = x_in.clone();
-                let rec = self.layer(l, Some(ad), &mut x, t, &rope, true).expect("recorded");
-                drop((x, span));
+                let rec = match recs.pop() {
+                    Some(r) => r,
+                    None => {
+                        let _span = timing::span(2);
+                        let mut x = x_in.clone();
+                        self.layer(l, Some(ad), &mut x, t, &rope, true).expect("recorded")
+                    }
+                };
                 self.layer_back(l, ad, &rec, x_in, &rope, t, l == low, &mut gx, grads);
             }
         }
@@ -895,7 +948,7 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         rope: &Rope,
         t: usize,
         gy: &[f32],
-        back: &dyn Fn(usize, &[f32], &[f32], Option<&mut [f32]>),
+        back: &Back,
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let model = self.model;
         let c = &model.cfg;
@@ -973,15 +1026,7 @@ impl<'m, 'a> Hybrid<'m, 'a> {
     /// The backward of a Gated DeltaNet mixer given `gy`, the gradient of its output: the
     /// gradients of the `in_proj_qkv`, `in_proj_z`, `in_proj_b` and `in_proj_a` outputs.
     #[allow(clippy::too_many_arguments)]
-    fn gdn_back(
-        &self,
-        gd: &Gdn,
-        gr: &GdnRec,
-        out_t: &Lin,
-        t: usize,
-        gy: &[f32],
-        back: &dyn Fn(usize, &[f32], &[f32], Option<&mut [f32]>),
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn gdn_back(&self, gd: &Gdn, gr: &GdnRec, out_t: &Lin, t: usize, gy: &[f32], back: &Back) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
         let c = &self.model.cfg;
         let h = c.hidden_size;
         let eps = c.rms_norm_eps as f32;
@@ -1052,7 +1097,7 @@ impl<'m, 'a> Hybrid<'m, 'a> {
                 let mut kn = vec![0f32; CHUNK * hdk];
                 let mut kv = vec![0f32; CHUNK * hdv];
                 let mut delta = vec![0f32; CHUNK * hdv];
-                let mut bd = vec![(0f32, 0f32); CHUNK];
+                let mut bd = [(0f32, 0f32); CHUNK];
                 let (mut dd, mut dkv) = (vec![0f32; hdv], vec![0f32; hdv]);
                 for ch in (0..t.div_ceil(CHUNK)).rev() {
                     let (c0, c1) = (ch * CHUNK, ((ch + 1) * CHUNK).min(t));
@@ -1161,10 +1206,12 @@ impl<'m, 'a> Hybrid<'m, 'a> {
             });
         }
         // SiLU, then the causal depthwise convolution.
-        for (gc, &p) in g_c.iter_mut().zip(&gr.pre) {
-            let sg = 1.0 / (1.0 + fast_exp(-p));
-            *gc *= sg * (1.0 + p * (1.0 - sg));
-        }
+        for_chunks(&mut g_c, conv_dim, par, |i, row| {
+            for (gc, &p) in row.iter_mut().zip(&gr.pre[i * conv_dim..(i + 1) * conv_dim]) {
+                let sg = 1.0 / (1.0 + fast_exp(-p));
+                *gc *= sg * (1.0 + p * (1.0 - sg));
+            }
+        });
         let mut g_qkv = vec![0f32; t * conv_dim];
         for_chunks(&mut g_qkv, conv_dim, par, |src, row| {
             for j in 0..kc {

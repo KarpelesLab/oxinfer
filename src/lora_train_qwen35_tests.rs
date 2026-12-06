@@ -85,6 +85,28 @@ fn base_forward_matches_model() {
     }
 }
 
+/// The backward from the records kept by the forward and from each layer run again (episodes
+/// past the record budget) give the same gradients.
+#[test]
+fn records_or_recompute() {
+    let dir = tiny_dir("rec", false);
+    let m = load(&dir);
+    let ad = random_adapter(&m, 7, None);
+    let eps = [episode("a", 9, 30, 1, 1.0), episode("b", 5, 11, 2, -0.7)];
+    let obj = Objective { neg_clip: 4.0 };
+    let kept = Hybrid::new(&m, 0).unwrap();
+    let mut again = Hybrid::new(&m, 0).unwrap();
+    again.record_limit = 0;
+    let (lk, gk) = batch(&kept, &ad, &eps, obj, true);
+    let (la, ga) = batch(&again, &ad, &eps, obj, true);
+    assert_eq!(lk, la);
+    for (a, b) in gk.iter().zip(&ga) {
+        assert_eq!(max_diff(&a.0, &b.0), 0.0);
+        assert_eq!(max_diff(&a.1, &b.1), 0.0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The adapter's targets: the attention ones in the attention layer only, the DeltaNet ones in
 /// the others, the MLP everywhere; names and shapes as transformers' Qwen3.5 has them.
 #[test]
