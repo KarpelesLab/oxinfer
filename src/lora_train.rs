@@ -6,7 +6,8 @@
 //! ([`crate::lora`]), and decides from held-out episodes whether the adapter is worth keeping.
 //!
 //! What trains: the dense full-attention models of the Qwen path ([`crate::qwen::QwenModel`]):
-//! Qwen3 and Llama 3 (see [`Trainer::new`] for the exact conditions). There is no autograd: the
+//! Qwen3 and Llama 3 (see [`Trainer::new`] for the exact conditions), and the dense Qwen3.5 / 3.6
+//! / 3.8 models with their Gated DeltaNet layers ([`qwen35::Hybrid`]). There is no autograd: the
 //! forward keeps what the backward needs ([`Tape`]) and the backward is written by hand through
 //! the LM head, RMSNorm, the SiLU MLP, causal attention with RoPE and query / key norms, down to
 //! the lowest adapted layer. Only the adapter's `A` / `B` matrices get gradients (PEFT's
@@ -48,10 +49,38 @@ const GATE: usize = 4;
 const UP: usize = 5;
 const DOWN: usize = 6;
 
+/// The linear layers of a Qwen3.5 / 3.8 decoder layer an adapter can target: [`TARGETS`] (the
+/// first four in the full-attention layers only), then the Gated DeltaNet layers' projections.
+pub const QWEN35_TARGETS: [&str; 12] = [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_b",
+    "in_proj_a",
+    "out_proj",
+];
+const GDN_QKV: usize = 7;
+const GDN_Z: usize = 8;
+const GDN_B: usize = 9;
+const GDN_A: usize = 10;
+const GDN_OUT: usize = 11;
+/// The most targets a model class has.
+const MAX_SLOTS: usize = 12;
+
 /// The module path of target `slot` in layer `l`, from `layers.` on.
 fn module_name(l: usize, slot: usize) -> String {
-    let part = if slot <= O { "self_attn" } else { "mlp" };
-    format!("layers.{l}.{part}.{}", TARGETS[slot])
+    let part = match slot {
+        Q..=O => "self_attn",
+        GATE..=DOWN => "mlp",
+        _ => "linear_attn",
+    };
+    format!("layers.{l}.{part}.{}", QWEN35_TARGETS[slot])
 }
 
 /// What an adapter needs to know of the model class it is for: which linear layers of a decoder
@@ -73,11 +102,22 @@ pub trait Family {
     fn stored_rows(&self, _slot: usize) -> Option<Vec<usize>> {
         None
     }
+    /// Whether layer `l` has target `slot` (models whose layers differ: Qwen3.5's attention and
+    /// Gated DeltaNet layers).
+    fn has(&self, _l: usize, _slot: usize) -> bool {
+        true
+    }
+}
+
+/// Whether `model` has Gated DeltaNet layers or gated attention (Qwen3.5 / 3.6 / 3.8): its
+/// adapters are over [`QWEN35_TARGETS`] and train through [`qwen35::Hybrid`].
+fn is_hybrid(model: &QwenModel) -> bool {
+    model.cfg.attn_output_gate || model.layers.iter().any(|l| matches!(l.mixer, Mixer::Gdn(_)))
 }
 
 impl Family for QwenModel<'_> {
     fn target_names(&self) -> &'static [&'static str] {
-        &TARGETS
+        if is_hybrid(self) { &QWEN35_TARGETS } else { &TARGETS }
     }
     fn n_layers(&self) -> usize {
         self.layers.len()
@@ -88,8 +128,22 @@ impl Family for QwenModel<'_> {
     fn module_name(&self, l: usize, slot: usize) -> String {
         module_name(l, slot)
     }
+    fn key_prefix(&self) -> &'static str {
+        // Qwen3.5's releases are image-text models: the text model sits under `language_model`.
+        if is_hybrid(self) && self.cfg.image_token_id.is_some() {
+            "base_model.model.model.language_model."
+        } else {
+            "base_model.model.model."
+        }
+    }
     fn stored_rows(&self, slot: usize) -> Option<Vec<usize>> {
         stored_rows(self, slot)
+    }
+    fn has(&self, l: usize, slot: usize) -> bool {
+        matches!(
+            (&self.layers[l].mixer, slot),
+            (_, GATE..=DOWN) | (Mixer::Attn(_), Q..=O) | (Mixer::Gdn(_), GDN_QKV..=GDN_OUT)
+        )
     }
 }
 
@@ -256,7 +310,7 @@ pub struct Adapter {
     layers: Vec<usize>,
     pub(crate) mods: Vec<Module>,
     /// The module of each (layer, slot).
-    index: Vec<[Option<usize>; 7]>,
+    index: Vec<[Option<usize>; MAX_SLOTS]>,
     /// The targets' names by slot ([`Family::target_names`]).
     names: &'static [&'static str],
 }
@@ -337,6 +391,12 @@ impl Adapter {
         if layers.is_empty() || layers.iter().any(|&l| l >= nl) {
             bail!("LoRA layers {layers:?}: the model has layers 0-{}", nl - 1);
         }
+        // Only the layers that have one of the targets (Qwen3.5: the attention targets are in a
+        // quarter of the layers).
+        layers.retain(|&l| slots.iter().any(|&s| model.has(l, s)));
+        if layers.is_empty() {
+            bail!("none of the layers asked for has one of the targets {}", targets.join(","));
+        }
         let mut rng = Rng::new(seed);
         let mut ad = Self {
             rank,
@@ -344,11 +404,11 @@ impl Adapter {
             slots: slots.clone(),
             layers: layers.clone(),
             mods: Vec::new(),
-            index: vec![[None; 7]; nl],
+            index: vec![[None; MAX_SLOTS]; nl],
             names,
         };
         for &l in &layers {
-            for &s in &slots {
+            for &s in slots.iter().filter(|&&s| model.has(l, s)) {
                 let (n_out, n_in) = model.dims(l, s);
                 let bound = 1.0 / (n_in as f32).sqrt();
                 let a = (0..rank * n_in).map(|_| (2.0 * rng.unit() - 1.0) * bound).collect();
@@ -501,7 +561,7 @@ impl Adapter {
             let l: usize = it.next().and_then(|n| n.parse().ok()).with_context(|| format!("module {module}"))?;
             let rest: Vec<&str> = it.collect();
             let slot = names.iter().position(|t| rest.last() == Some(t));
-            let slot = slot.filter(|&s| model.module_name(l, s) == key && l < nl);
+            let slot = slot.filter(|&s| l < nl && model.module_name(l, s) == key && model.has(l, s));
             let slot = slot.with_context(|| format!("{}: the trainer has no module {module}", dir.display()))?;
             let e = found.entry((l, slot)).or_default();
             *(if is_a { &mut e.0 } else { &mut e.1 }) = Some(name.clone());
@@ -512,7 +572,7 @@ impl Adapter {
             slots: Vec::new(),
             layers: Vec::new(),
             mods: Vec::new(),
-            index: vec![[None; 7]; nl],
+            index: vec![[None; MAX_SLOTS]; nl],
             names,
         };
         for ((l, slot), (an, bn)) in found {
@@ -561,7 +621,12 @@ impl Adapter {
         if ad.mods.is_empty() {
             bail!("{}: no LoRA modules", dir.display());
         }
-        if ad.mods.len() != ad.slots.len() * ad.layers.len() {
+        let expected: usize = ad
+            .layers
+            .iter()
+            .map(|&l| ad.slots.iter().filter(|&&s| model.has(l, s)).count())
+            .sum();
+        if ad.mods.len() != expected {
             bail!("{}: not every adapted layer has every target", dir.display());
         }
         Ok(ad)
@@ -576,12 +641,20 @@ fn dims(model: &QwenModel, slot: usize) -> (usize, usize) {
         c.num_attention_heads * c.head_dim,
         c.num_key_value_heads * c.head_dim,
     );
+    let vd = c.linear_num_value_heads * c.linear_value_head_dim;
+    let conv = 2 * c.linear_num_key_heads * c.linear_key_head_dim + vd;
     match slot {
+        // Gated attention: each head's query rows, then its gate rows.
+        Q if c.attn_output_gate => (2 * qw, h),
         Q => (qw, h),
         K | V => (kvw, h),
         O => (h, qw),
         GATE | UP => (c.intermediate_size, h),
-        _ => (h, c.intermediate_size),
+        DOWN => (h, c.intermediate_size),
+        GDN_QKV => (conv, h),
+        GDN_Z => (vd, h),
+        GDN_B | GDN_A => (c.linear_num_value_heads, h),
+        _ => (h, vd),
     }
 }
 
@@ -646,10 +719,12 @@ pub fn transpose(l: &Lin, n_out: usize, n_in: usize) -> Result<Lin<'static>> {
 /// How `model` stores its projections (the first layer's query weight): `bf16`, `q8`, `q4` or a
 /// GGUF block type.
 pub fn weight_format(model: &QwenModel) -> String {
-    let Some(Mixer::Attn(at)) = model.layers.first().map(|l| &l.mixer) else {
-        return "unknown".into();
+    let w = match model.layers.first().map(|l| &l.mixer) {
+        Some(Mixer::Attn(at)) => &at.q.w,
+        Some(Mixer::Gdn(g)) => &g.qkv.w,
+        _ => return "unknown".into(),
     };
-    match &at.q.w {
+    match w {
         Weight::Bf16(..) => "bf16".into(),
         Weight::Q8(_) => "q8".into(),
         Weight::Q4(_) => "q4".into(),
@@ -1102,47 +1177,23 @@ impl<'m, 'a> Trainer<'m, 'a> {
     /// The mean loss of `ep`'s completion tokens ([`token_loss`], not yet weighted) under adapter
     /// `ad`; with `grads`, also adds `factor` times its gradient to them.
     pub fn episode(&self, ad: Option<&Adapter>, ep: &Episode, obj: Objective, grads: Option<(&mut Grads, f32)>) -> Result<f64> {
-        let c = &self.model.cfg;
-        let (h, vocab) = (c.hidden_size, c.vocab_size);
-        let mut tokens = ep.prompt.clone();
-        tokens.extend_from_slice(&ep.completion);
-        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= vocab) {
-            bail!("episode {}: token {bad} is outside the model's vocabulary of {vocab}", ep.id);
-        }
-        // Position `i` predicts token `i + 1`; a completion without a prompt has no prediction
-        // for its first token.
-        let first = ep.prompt.len().max(1) - 1;
+        let (tokens, first) = episode_tokens(ep, self.model.cfg.vocab_size)?;
         let t = tokens.len() - 1;
-        if t <= first {
-            bail!("episode {}: nothing to predict", ep.id);
-        }
-        let n = t - first;
         let (xf, tape) = self.forward(ad, &tokens[..t], grads.is_some());
-        let positive = ep.weight > 0.0;
-        // The head in chunks of rows: the logits of a long completion are large.
-        const ROWS: usize = 64;
-        let mut loss = 0f64;
-        let mut g_xf = vec![0f32; if grads.is_some() { t * h } else { 0 }];
-        let mut logits = vec![0f32; ROWS.min(n) * vocab];
-        for r0 in (first..t).step_by(ROWS) {
-            let rows = ROWS.min(t - r0);
-            let lg = &mut logits[..rows * vocab];
-            linear(&self.model.lm_head, vocab, h, &xf[r0 * h..(r0 + rows) * h], rows, lg);
-            let losses: Vec<Mutex<f64>> = (0..rows).map(|_| Mutex::new(0.0)).collect();
-            for_chunks(lg, vocab, true, |i, row| {
-                *losses[i].lock().unwrap() = token_loss(row, tokens[r0 + i + 1] as usize, positive, obj.neg_clip);
-            });
-            loss += losses.iter().map(|l| *l.lock().unwrap()).sum::<f64>();
-            if grads.is_some() {
-                linear(&self.head_t, h, vocab, lg, rows, &mut g_xf[r0 * h..(r0 + rows) * h]);
-            }
-        }
-        if let (Some((grads, factor)), Some(tape), Some(ad)) = (grads, tape, ad) {
-            let k = factor / n as f32;
-            g_xf.iter_mut().for_each(|v| *v *= k);
+        let (loss, g_xf) = head_loss(
+            self.model,
+            &self.head_t,
+            &xf,
+            &tokens,
+            first,
+            ep.weight > 0.0,
+            obj,
+            grads.as_ref().map(|g| g.1),
+        );
+        if let (Some((grads, _)), Some(tape), Some(ad)) = (grads, tape, ad) {
             self.backward(ad, &tape, &g_xf, grads);
         }
-        Ok(loss / n as f64)
+        Ok(loss)
     }
 
     /// Adds to `grads` the gradients of `ad`'s matrices given `g_xf`, the gradient of the loss
@@ -1274,6 +1325,65 @@ impl<'m, 'a> Trainer<'m, 'a> {
             add_inplace(&mut gx, &tmp);
         }
     }
+}
+
+/// An episode's prompt and completion as one sequence, and the position of the first prediction
+/// of a completion token (position `i` predicts token `i + 1`; a completion without a prompt has
+/// no prediction for its first token).
+fn episode_tokens(ep: &Episode, vocab: usize) -> Result<(Vec<u32>, usize)> {
+    let mut tokens = ep.prompt.clone();
+    tokens.extend_from_slice(&ep.completion);
+    if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= vocab) {
+        bail!("episode {}: token {bad} is outside the model's vocabulary of {vocab}", ep.id);
+    }
+    let first = ep.prompt.len().max(1) - 1;
+    if tokens.len() - 1 <= first {
+        bail!("episode {}: nothing to predict", ep.id);
+    }
+    Ok((tokens, first))
+}
+
+/// The mean loss ([`token_loss`]) of the completion tokens of `tokens` given the final-normed
+/// hidden states `xf` of all but the last token, predictions from position `first`; with
+/// `factor`, also `factor` times its gradient with respect to `xf` (else an empty vector).
+#[allow(clippy::too_many_arguments)]
+fn head_loss(
+    model: &QwenModel,
+    head_t: &Lin,
+    xf: &[f32],
+    tokens: &[u32],
+    first: usize,
+    positive: bool,
+    obj: Objective,
+    factor: Option<f32>,
+) -> (f64, Vec<f32>) {
+    let c = &model.cfg;
+    let (h, vocab) = (c.hidden_size, c.vocab_size);
+    let t = tokens.len() - 1;
+    let n = t - first;
+    // The head in chunks of rows: the logits of a long completion are large.
+    const ROWS: usize = 64;
+    let mut loss = 0f64;
+    let mut g_xf = vec![0f32; if factor.is_some() { t * h } else { 0 }];
+    let mut logits = vec![0f32; ROWS.min(n) * vocab];
+    for r0 in (first..t).step_by(ROWS) {
+        let rows = ROWS.min(t - r0);
+        let lg = &mut logits[..rows * vocab];
+        linear(&model.lm_head, vocab, h, &xf[r0 * h..(r0 + rows) * h], rows, lg);
+        let losses: Vec<Mutex<f64>> = (0..rows).map(|_| Mutex::new(0.0)).collect();
+        for_chunks(lg, vocab, true, |i, row| {
+            *losses[i].lock().unwrap() = token_loss(row, tokens[r0 + i + 1] as usize, positive, obj.neg_clip);
+        });
+        loss += losses.iter().map(|l| *l.lock().unwrap()).sum::<f64>();
+        if factor.is_some() {
+            linear(head_t, h, vocab, lg, rows, &mut g_xf[r0 * h..(r0 + rows) * h]);
+        }
+    }
+    if let Some(f) = factor {
+        let k = f / n as f32;
+        g_xf.iter_mut().for_each(|v| *v *= k);
+    }
+    (loss / n as f64, g_xf)
 }
 
 /// The backward of causal attention over one sequence: given `g_att` (`[t, nh * hd]`), the
@@ -1580,7 +1690,13 @@ pub fn run(
 ) -> Result<Report> {
     run_with(
         model,
-        &|first| Ok(Box::new(Trainer::new(model, first)?) as Box<dyn Passes + '_>),
+        &|first| {
+            Ok(if is_hybrid(model) {
+                Box::new(qwen35::Hybrid::new(model, first)?) as Box<dyn Passes + '_>
+            } else {
+                Box::new(Trainer::new(model, first)?) as Box<dyn Passes + '_>
+            })
+        },
         base,
         paths,
         kind_weights,
@@ -1783,6 +1899,9 @@ pub fn run_with<'p, F: Family + ?Sized>(
         transposed_bytes: tr.transposed_bytes(),
     })
 }
+
+#[path = "lora_train_qwen35.rs"]
+pub mod qwen35;
 
 #[cfg(test)]
 #[path = "lora_train_tests.rs"]

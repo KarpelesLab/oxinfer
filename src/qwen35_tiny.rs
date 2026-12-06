@@ -314,6 +314,76 @@ pub fn write_dense(dir: &Path, llama: bool) -> Result<()> {
     t.write(dir)
 }
 
+/// Writes a tiny random Qwen3.5 checkpoint for the LoRA trainer's tests (`crate::lora_train`)
+/// into the folder `dir`: width 64, two Gated DeltaNet layers, a gated full-attention layer (4
+/// heads over 2 key / value heads of 16, a quarter of each rotated), a third Gated DeltaNet
+/// layer; the DeltaNet layers with 4 value heads over 2 key heads of 16 and a convolution of 4;
+/// SiLU MLPs of 96, tied embeddings, [`write`]'s tokenizer.
+pub fn write_train(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    let (h, heads, kv, hd, inter) = (64usize, 4usize, 2usize, 16usize, 96usize);
+    let (nk, nv, dk, dv, kc) = (2usize, 4usize, 16usize, 16usize, 4usize);
+    let types = ["linear_attention", "linear_attention", "full_attention", "linear_attention"];
+    let config = json!({
+        "model_type": "qwen3_5_text",
+        "hidden_size": h, "intermediate_size": inter, "num_hidden_layers": types.len(),
+        "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": hd, "vocab_size": VOCAB,
+        "rms_norm_eps": 1e-6, "layer_types": types, "full_attention_interval": 4, "attn_output_gate": true,
+        "linear_conv_kernel_dim": kc, "linear_key_head_dim": dk, "linear_value_head_dim": dv,
+        "linear_num_key_heads": nk, "linear_num_value_heads": nv, "tie_word_embeddings": true,
+        "eos_token_id": SPECIAL_BASE + 2,
+        "rope_parameters": { "rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25 },
+    });
+    std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
+    let tok = crate::inkling::tiny::byte_tokenizer(&SPECIAL, SPECIAL_BASE);
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok)?)?;
+    let mut t = Tensors::new(13);
+    let s = |n: usize| 2.0 / (n as f32).sqrt();
+    t.add("model.embed_tokens.weight".into(), &[VOCAB, h], 0.6, 0.0);
+    // Zero-centred norms (1 + w), the DeltaNet's gated norm a plain weight.
+    t.add("model.norm.weight".into(), &[h], 0.4, 0.0);
+    let conv_dim = 2 * nk * dk + nv * dv;
+    for (l, ty) in types.iter().enumerate() {
+        let p = format!("model.layers.{l}.");
+        let mats: Vec<(&str, usize, usize)> = if *ty == "full_attention" {
+            vec![
+                ("self_attn.q_proj", 2 * heads * hd, h),
+                ("self_attn.k_proj", kv * hd, h),
+                ("self_attn.v_proj", kv * hd, h),
+                ("self_attn.o_proj", h, heads * hd),
+            ]
+        } else {
+            vec![
+                ("linear_attn.in_proj_qkv", conv_dim, h),
+                ("linear_attn.in_proj_z", nv * dv, h),
+                ("linear_attn.in_proj_b", nv, h),
+                ("linear_attn.in_proj_a", nv, h),
+                ("linear_attn.out_proj", h, nv * dv),
+            ]
+        };
+        for (n, o, i) in mats
+            .into_iter()
+            .chain([("mlp.gate_proj", inter, h), ("mlp.up_proj", inter, h), ("mlp.down_proj", h, inter)])
+        {
+            t.add(format!("{p}{n}.weight"), &[o, i], s(i), 0.0);
+        }
+        if *ty == "full_attention" {
+            t.add(format!("{p}self_attn.q_norm.weight"), &[hd], 0.4, 0.0);
+            t.add(format!("{p}self_attn.k_norm.weight"), &[hd], 0.4, 0.0);
+        } else {
+            let g = format!("{p}linear_attn.");
+            t.add(format!("{g}conv1d.weight"), &[conv_dim, 1, kc], 1.0, 0.0);
+            t.add(format!("{g}A_log"), &[nv], 1.0, 0.0);
+            t.add(format!("{g}dt_bias"), &[nv], 1.0, 0.0);
+            t.add(format!("{g}norm.weight"), &[dv], 0.4, 1.0);
+        }
+        for n in ["input_layernorm", "post_attention_layernorm"] {
+            t.add(format!("{p}{n}.weight"), &[h], 0.4, 0.0);
+        }
+    }
+    t.write(dir)
+}
+
 /// The scale of [`write_qwen4`]'s FP8 n-gram table.
 const FP8_TABLE_SCALE: f32 = 0.5;
 
