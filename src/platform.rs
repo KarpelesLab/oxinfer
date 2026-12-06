@@ -702,8 +702,8 @@ pub mod gpu {
         }
 
         pub fn probe() -> Result<Vec<GpuInfo>, String> {
-            // Once per process: the devices do not change while it runs, and the instance
-            // stays (see `exit_waits`).
+            // Once per process: the devices do not change while it runs, and an instance made
+            // here stays (see `exit_waits`).
             static FOUND: std::sync::OnceLock<Result<Vec<GpuInfo>, String>> = std::sync::OnceLock::new();
             let mut out = FOUND.get_or_init(enumerate).clone()?;
             // The order `--device vulkan` and `auto` take them in: `OXINFER_VULKAN_DEVICE=N` (the
@@ -721,25 +721,59 @@ pub mod gpu {
             Ok(out)
         }
 
+        /// What the probe reads of one physical device.
+        #[derive(Debug)]
+        struct Dev {
+            api: u32,
+            dev_type: u32,
+            local: u64,
+            name: String,
+        }
+
+        impl Dev {
+            fn info(&self, index: usize) -> GpuInfo {
+                let kind_s = match self.dev_type {
+                    1 => "integrated",
+                    2 => "discrete",
+                    3 => "virtual",
+                    4 => "cpu",
+                    _ => "other",
+                };
+                let api = self.api;
+                GpuInfo {
+                    kind: GpuKind::Vulkan,
+                    index,
+                    name: self.name.clone(),
+                    memory_bytes: if self.local > 0 { Some(self.local) } else { None },
+                    driver: format!("Vulkan {}.{}.{} ({kind_s})", api >> 22, (api >> 12) & 0x3ff, api & 0xfff),
+                    unified_memory: self.dev_type == 1,
+                }
+            }
+        }
+
         fn enumerate() -> Result<Vec<GpuInfo>, String> {
+            #[cfg(target_os = "linux")]
+            if let Some(found) = apart::enumerate() {
+                return found.map(|devs| devs.iter().enumerate().map(|(i, d)| d.info(i)).collect());
+            }
+            enumerate_here()
+        }
+
+        fn open() -> Result<Vk, String> {
             use dlsym::Bindings;
-            let mut lib = None;
-            let mut last = String::new();
             for c in CANDIDATES {
-                match unsafe { dlsym::Library::open(c) }
+                if let Ok(l) = unsafe { dlsym::Library::open(c) }
                     .map_err(|e| e.to_string())
                     .and_then(|l| Vk::load(l).map_err(|e| e.to_string()))
                 {
-                    Ok(l) => {
-                        lib = Some(l);
-                        break;
-                    }
-                    Err(e) => last = e,
+                    return Ok(l);
                 }
             }
-            let _ = &last;
-            let vk = lib.ok_or_else(|| "libvulkan not installed".to_string())?;
-            let _one = lifecycle();
+            Err("libvulkan not installed".to_string())
+        }
+
+        /// An instance of the loader, which loads the drivers (at the process's first).
+        fn create(vk: &Vk) -> Result<*mut c_void, String> {
             let info = InstanceCreateInfo {
                 s_type: 1, // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
                 p_next: std::ptr::null(),
@@ -751,18 +785,20 @@ pub mod gpu {
                 exts: std::ptr::null(),
             };
             let mut inst: *mut c_void = std::ptr::null_mut();
-            exit_waits();
             let rc = unsafe { vk.vkCreateInstance(&info as *const _ as *const c_void, std::ptr::null(), &mut inst) };
-            exit_waits();
             if rc != 0 || inst.is_null() {
                 return Err(format!("vkCreateInstance failed ({rc})"));
             }
+            Ok(inst)
+        }
+
+        fn devices(vk: &Vk, inst: *mut c_void) -> Vec<Dev> {
             let mut count = 0u32;
             unsafe { vk.vkEnumeratePhysicalDevices(inst, &mut count, std::ptr::null_mut()) };
             let mut devs = vec![std::ptr::null_mut::<c_void>(); count as usize];
             unsafe { vk.vkEnumeratePhysicalDevices(inst, &mut count, devs.as_mut_ptr()) };
             let mut out = Vec::new();
-            for (i, &d) in devs.iter().enumerate().take(count as usize) {
+            for &d in devs.iter().take(count as usize) {
                 // VkPhysicalDeviceProperties: apiVersion u32 @0, driverVersion @4, vendorID @8,
                 // deviceID @12, deviceType @16, deviceName[256] @20, ... (we over-allocate).
                 let mut props = vec![0u8; 2048];
@@ -784,27 +820,243 @@ pub mod gpu {
                         local += size;
                     }
                 }
-                let kind_s = match dev_type {
-                    1 => "integrated",
-                    2 => "discrete",
-                    3 => "virtual",
-                    4 => "cpu",
-                    _ => "other",
-                };
-                out.push(GpuInfo {
-                    kind: GpuKind::Vulkan,
-                    index: i,
+                out.push(Dev {
+                    api,
+                    dev_type,
+                    local,
                     name,
-                    memory_bytes: if local > 0 { Some(local) } else { None },
-                    driver: format!("Vulkan {}.{}.{} ({kind_s})", api >> 22, (api >> 12) & 0x3ff, api & 0xfff),
-                    unified_memory: dev_type == 1,
                 });
             }
+            out
+        }
+
+        /// The probe in this process: where the devices cannot be listed in a child (not Linux,
+        /// no fork, or this process already has libvulkan loaded).
+        fn enumerate_here() -> Result<Vec<GpuInfo>, String> {
+            let vk = open()?;
+            let _one = lifecycle();
+            exit_waits();
+            let inst = create(&vk);
+            exit_waits();
+            let out = devices(&vk, inst?);
             // The instance and the loader stay for the rest of the process: destroying it would
             // unload the driver, whose next load (a backend's instance) registers exit handlers
             // after `exit_waits`'s.
             std::mem::forget(vk);
-            Ok(out)
+            Ok(out.iter().enumerate().map(|(i, d)| d.info(i)).collect())
+        }
+
+        /// The devices listed by a child process, so that this one does not load the drivers to
+        /// probe. The first instance of a process loads them, and their libraries' constructors
+        /// (NVIDIA 595.99: libnvidia-gpucomp, -glvkspirv, -glcore and -glsi) register some 2,900
+        /// destructors with `__cxa_atexit` as they run. A process that ends while a background
+        /// thread (the cluster's) is in there runs those destructors while the constructors still
+        /// run, and no exit handler can be put ahead of them: [`exit_waits`] does not cover it (3
+        /// SIGSEGV in 300 runs on an RTX 5080, all in the driver's constructors on the probing
+        /// thread). A child that exits with `_exit` runs no handler, and is killed if it hangs.
+        #[cfg(target_os = "linux")]
+        mod apart {
+            use super::*;
+            use std::fmt::Write as _;
+            use std::time::{Duration, Instant};
+
+            unsafe extern "C" {
+                fn fork() -> c_int;
+                fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+                fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
+                fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
+                fn close(fd: c_int) -> c_int;
+                fn poll(fds: *mut PollFd, n: std::ffi::c_ulong, timeout_ms: c_int) -> c_int;
+                fn kill(pid: c_int, sig: c_int) -> c_int;
+                fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+                fn _exit(code: c_int) -> !;
+            }
+            #[repr(C)]
+            struct PollFd {
+                fd: c_int,
+                events: i16,
+                revents: i16,
+            }
+            const O_CLOEXEC: c_int = 0o2000000;
+            const POLLIN: i16 = 1;
+            const SIGKILL: c_int = 9;
+            const EINTR: i32 = 4;
+            /// A driver load takes 60-70 ms on an RTX 5080; a child past this is hung.
+            const LIMIT: Duration = Duration::from_secs(30);
+
+            /// `None` when the probe has to run in this process instead: libvulkan is already
+            /// loaded here (the drivers' state would be the parent's copy in the child, and
+            /// their first load is past anyway), or there is no pipe or child to be had.
+            pub(super) fn enumerate() -> Option<Result<Vec<Dev>, String>> {
+                // A backend creates and destroys its instances holding `lifecycle`: none is
+                // halfway through one while the child is made.
+                let _one = lifecycle();
+                let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+                if maps.contains("libvulkan") {
+                    return None;
+                }
+                let mut fds = [0 as c_int; 2];
+                if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+                    return None;
+                }
+                let pid = unsafe { fork() };
+                if pid < 0 {
+                    unsafe {
+                        close(fds[0]);
+                        close(fds[1]);
+                    }
+                    return None;
+                }
+                if pid == 0 {
+                    child(fds[1]);
+                }
+                unsafe { close(fds[1]) };
+                let got = collect(fds[0]);
+                unsafe { close(fds[0]) };
+                let mut status = 0;
+                if got.is_none() {
+                    unsafe { kill(pid, SIGKILL) };
+                }
+                while unsafe { waitpid(pid, &mut status, 0) } < 0 && errno() == EINTR {}
+                let Some(text) = got else {
+                    return Some(Err(format!("the device listing hung (killed after {} s)", LIMIT.as_secs())));
+                };
+                Some(decode(&text))
+            }
+
+            /// In the child: lists the devices, writes them to `fd`, and leaves with `_exit`.
+            /// No lock is taken (the parent's are copies here, possibly held).
+            fn child(fd: c_int) -> ! {
+                let text = match std::panic::catch_unwind(|| {
+                    let vk = open()?;
+                    let inst = create(&vk)?;
+                    Ok::<_, String>(devices(&vk, inst))
+                }) {
+                    Ok(Ok(devs)) => encode(&devs),
+                    Ok(Err(e)) => format!("err\t{}\n", one_line(&e)),
+                    Err(_) => "err\tthe device listing panicked\n".to_string(),
+                };
+                let mut b = text.as_bytes();
+                while !b.is_empty() {
+                    let n = unsafe { write(fd, b.as_ptr() as *const c_void, b.len()) };
+                    if n > 0 {
+                        b = &b[n as usize..];
+                    } else if n < 0 && errno() == EINTR {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                unsafe { _exit(0) }
+            }
+
+            /// Everything the child writes until it closes the pipe, or `None` past [`LIMIT`].
+            fn collect(fd: c_int) -> Option<String> {
+                let t0 = Instant::now();
+                let mut out = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let left = LIMIT.checked_sub(t0.elapsed())?;
+                    let mut p = PollFd {
+                        fd,
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    let r = unsafe { poll(&mut p, 1, left.as_millis().clamp(1, i32::MAX as u128) as c_int) };
+                    if r < 0 && errno() == EINTR {
+                        continue;
+                    }
+                    if r < 0 {
+                        return None;
+                    }
+                    if r == 0 {
+                        continue;
+                    }
+                    let n = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+                    match n {
+                        0 => return Some(String::from_utf8_lossy(&out).into_owned()),
+                        n if n > 0 => out.extend_from_slice(&buf[..n as usize]),
+                        _ if errno() == EINTR => {}
+                        _ => return None,
+                    }
+                }
+            }
+
+            fn errno() -> i32 {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            }
+
+            fn one_line(s: &str) -> String {
+                s.replace(['\t', '\n', '\r'], " ")
+            }
+
+            /// `ok` and then a line per device: API version, type, device-local bytes, name.
+            fn encode(devs: &[Dev]) -> String {
+                let mut s = String::from("ok\n");
+                for d in devs {
+                    let _ = writeln!(s, "{}\t{}\t{}\t{}", d.api, d.dev_type, d.local, one_line(&d.name));
+                }
+                s
+            }
+
+            fn decode(text: &str) -> Result<Vec<Dev>, String> {
+                let mut lines = text.lines();
+                match lines.next() {
+                    Some("ok") => {}
+                    Some(l) if l.starts_with("err\t") => return Err(l[4..].to_string()),
+                    _ => return Err("the device listing ended early".to_string()),
+                }
+                lines
+                    .map(|l| {
+                        let f: Vec<&str> = l.splitn(4, '\t').collect();
+                        let bad = || format!("bad device line {l:?}");
+                        if f.len() != 4 {
+                            return Err(bad());
+                        }
+                        Ok(Dev {
+                            api: f[0].parse().map_err(|_| bad())?,
+                            dev_type: f[1].parse().map_err(|_| bad())?,
+                            local: f[2].parse().map_err(|_| bad())?,
+                            name: f[3].to_string(),
+                        })
+                    })
+                    .collect()
+            }
+
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+
+                #[test]
+                fn listing_round_trips() {
+                    let devs = vec![
+                        Dev {
+                            api: (1 << 22) | (4 << 12) | 329,
+                            dev_type: 2,
+                            local: 17_094_475_776,
+                            name: "NVIDIA GeForce RTX 5080".into(),
+                        },
+                        Dev {
+                            api: 1 << 22,
+                            dev_type: 4,
+                            local: 0,
+                            name: "llvmpipe\t(LLVM)".into(),
+                        },
+                    ];
+                    let back = decode(&encode(&devs)).unwrap();
+                    assert_eq!(back.len(), 2);
+                    assert_eq!(back[0].info(0).driver, "Vulkan 1.4.329 (discrete)");
+                    assert_eq!(back[0].info(0).memory_bytes, Some(17_094_475_776));
+                    assert_eq!(back[1].name, "llvmpipe (LLVM)");
+                    assert!(back[1].info(1).is_software());
+                    assert_eq!(
+                        decode("err\tvkCreateInstance failed (-9)\n").unwrap_err(),
+                        "vkCreateInstance failed (-9)"
+                    );
+                    assert!(decode("").is_err());
+                    assert!(decode("ok\n1\t2\n").is_err());
+                }
+            }
         }
     }
 }
