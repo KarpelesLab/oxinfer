@@ -650,9 +650,44 @@ pub mod gpu {
         /// waits for it and every other call waits for the loader (2 of 9 runs of the test
         /// suite, whose Vulkan tests each open their own devices).
         pub fn lifecycle() -> std::sync::MutexGuard<'static, ()> {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner())
         }
+        static LIFECYCLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        /// Makes the process's exit wait (up to 10 s) for a Vulkan instance or device being
+        /// created or destroyed on another thread ([`lifecycle`]), and start no other one.
+        /// NVIDIA's driver registers exit handlers of its own when it loads (at the first
+        /// instance) that tear down what such a call still uses: a probe on a background thread
+        /// (the cluster's) still in `vkCreateInstance` or `vkDestroyInstance` when the process
+        /// ended crashed or hung it (13 of 100 runs on an RTX 5080, driver 595.99). Exit
+        /// handlers run last registered first: this one is registered once before the first
+        /// instance (ahead of the libraries' own finalizers) and once after it (ahead of the
+        /// driver's handlers too); the probe keeps that instance, so the driver stays loaded and
+        /// registers no handler after it.
+        #[cfg(unix)]
+        fn exit_waits() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            unsafe extern "C" {
+                fn atexit(f: extern "C" fn()) -> c_int;
+            }
+            extern "C" fn wait() {
+                static DONE: AtomicBool = AtomicBool::new(false);
+                if DONE.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < std::time::Duration::from_secs(10) {
+                    match LIFECYCLE.try_lock() {
+                        Ok(g) => return std::mem::forget(g),
+                        Err(std::sync::TryLockError::Poisoned(e)) => return std::mem::forget(e.into_inner()),
+                        Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    }
+                }
+            }
+            unsafe { atexit(wait) };
+        }
+        #[cfg(not(unix))]
+        fn exit_waits() {}
 
         #[repr(C)]
         struct InstanceCreateInfo {
@@ -667,6 +702,26 @@ pub mod gpu {
         }
 
         pub fn probe() -> Result<Vec<GpuInfo>, String> {
+            // Once per process: the devices do not change while it runs, and the instance
+            // stays (see `exit_waits`).
+            static FOUND: std::sync::OnceLock<Result<Vec<GpuInfo>, String>> = std::sync::OnceLock::new();
+            let mut out = FOUND.get_or_init(enumerate).clone()?;
+            // The order `--device vulkan` and `auto` take them in: `OXINFER_VULKAN_DEVICE=N` (the
+            // index listed by `--devices`) first when set, then discrete devices, integrated,
+            // virtual, others and software rasterizers; the larger memory first within a type.
+            let forced: Option<usize> = std::env::var("OXINFER_VULKAN_DEVICE").ok().and_then(|v| v.parse().ok());
+            let rank = |g: &GpuInfo| {
+                let ty = ["(discrete)", "(integrated)", "(virtual)", "(other)", "(cpu)"]
+                    .iter()
+                    .position(|t| g.driver.ends_with(t))
+                    .unwrap_or(3);
+                (Some(g.index) != forced, ty, std::cmp::Reverse(g.memory_bytes.unwrap_or(0)))
+            };
+            out.sort_by_key(rank);
+            Ok(out)
+        }
+
+        fn enumerate() -> Result<Vec<GpuInfo>, String> {
             use dlsym::Bindings;
             let mut lib = None;
             let mut last = String::new();
@@ -696,7 +751,9 @@ pub mod gpu {
                 exts: std::ptr::null(),
             };
             let mut inst: *mut c_void = std::ptr::null_mut();
+            exit_waits();
             let rc = unsafe { vk.vkCreateInstance(&info as *const _ as *const c_void, std::ptr::null(), &mut inst) };
+            exit_waits();
             if rc != 0 || inst.is_null() {
                 return Err(format!("vkCreateInstance failed ({rc})"));
             }
@@ -743,19 +800,10 @@ pub mod gpu {
                     unified_memory: dev_type == 1,
                 });
             }
-            unsafe { vk.vkDestroyInstance(inst, std::ptr::null()) };
-            // The order `--device vulkan` and `auto` take them in: `OXINFER_VULKAN_DEVICE=N` (the
-            // index listed by `--devices`) first when set, then discrete devices, integrated,
-            // virtual, others and software rasterizers; the larger memory first within a type.
-            let forced: Option<usize> = std::env::var("OXINFER_VULKAN_DEVICE").ok().and_then(|v| v.parse().ok());
-            let rank = |g: &GpuInfo| {
-                let ty = ["(discrete)", "(integrated)", "(virtual)", "(other)", "(cpu)"]
-                    .iter()
-                    .position(|t| g.driver.ends_with(t))
-                    .unwrap_or(3);
-                (Some(g.index) != forced, ty, std::cmp::Reverse(g.memory_bytes.unwrap_or(0)))
-            };
-            out.sort_by_key(rank);
+            // The instance and the loader stay for the rest of the process: destroying it would
+            // unload the driver, whose next load (a backend's instance) registers exit handlers
+            // after `exit_waits`'s.
+            std::mem::forget(vk);
             Ok(out)
         }
     }
