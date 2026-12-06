@@ -1228,3 +1228,22 @@ fn the_kept_gpu_figure() {
     let v = json!({"gpu": {"device": "cuda|x|16", "gbps": 700.0, "busy": true}});
     assert_eq!(saved_gpu(&v, "cuda|x|16"), Some((700.0, true)));
 }
+
+/// When a loaded model moves to a faster member ([`super::super::auto::move_pays`]): twice
+/// the speed at least, and time saved on the expected work at least the load's.
+#[test]
+fn when_a_move_pays() {
+    use super::super::auto::{MIGRATE, move_pays};
+    // An answer's worth of work (2,000 tokens), a model that loads in a second.
+    assert!(
+        !move_pays(10.0, 15.0, 1.0, 2_000.0, &MIGRATE),
+        "1.5 times: within what the estimates can be off by"
+    );
+    assert!(move_pays(10.0, 20.0, 1.0, 2_000.0, &MIGRATE));
+    // Fast already, a large load: 12 s saved on an answer does not pay 60 s of loading ...
+    assert!(!move_pays(100.0, 250.0, 60.0, 2_000.0, &MIGRATE));
+    // ... 20,000 tokens of use within the half hour do (120 s).
+    assert!(move_pays(100.0, 250.0, 60.0, 20_000.0, &MIGRATE));
+    // Slow here: a long load pays on one answer (200 s here, 50 s there).
+    assert!(move_pays(10.0, 40.0, 120.0, 2_000.0, &MIGRATE));
+}

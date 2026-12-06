@@ -1107,6 +1107,11 @@ pub(crate) struct Migrate {
     /// That member runs it at least this many times as fast as this one (the placement's
     /// estimates on both, not what was seen here: one cost model for both sides).
     pub factor: f64,
+    /// And the time it saves on the work expected of the model here within
+    /// [`Migrate::cooldown`] (what it produced here in as long before, at least one answer:
+    /// [`place::POLICY`]'s `horizon_request`) is at least this many times what loading it
+    /// there takes (its `ready_secs`).
+    pub payback: f64,
     /// It could take it, the model being lightly used here, for this long without a break.
     pub settle: Duration,
     /// After a model was moved (from here, or here from elsewhere), it is not moved for this
@@ -1121,8 +1126,31 @@ pub(crate) struct Migrate {
     pub unload_within: Duration,
 }
 
+/// Why each figure (docs/cluster.md, "A loaded model moves"):
+///
+/// - `factor`: each side's speed is an estimate. Those checked against runs were 4% to 9%
+///   under what was measured (the CPU's, on the machine it was fitted on) and 11% under
+///   (CUDA with GGUF weights), and a test holds the latter within a third. Off by a third in
+///   opposite directions, an estimated ratio of `(1 + 1/3) / (1 - 1/3)` = 2 is still at
+///   least 1: the member taken is not slower than this one, whichever way the estimates err
+///   within that bound.
+/// - `payback`: the copy here serves until the copy there is loaded, so a move costs no
+///   request a wait; it costs that member the load (`ready_secs`, which also stands for the
+///   conversations' caches read again there) and the risk of a wrong estimate. Saving at
+///   least that much time within the period a move holds (`cooldown`) is the least a move
+///   must bring.
+/// - `settle`: a member free for one answer is between two requests, not free; 2 minutes is
+///   an answer of 2,000 tokens at 17 tokens/s, and eight of an idle cluster's heartbeats
+///   (15 s), so a member that is busy now and then is seen busy within it.
+/// - `cooldown`: a move may take up to `max_ready_s` (5 min) of a member's time: 30 minutes
+///   between two moves of a model keeps that to a sixth of the time even for such a move,
+///   and at 3% for a load of a minute.
+/// - `max_ready_s`: as for another copy ([`REPLICAS`]): a load, not a long download.
+/// - `patience`: twice `max_ready_s`: the load and the polls that tell of it.
+/// - `unload_within`: one `cooldown`: a model that is in use here all that time stays.
 pub(crate) const MIGRATE: Migrate = Migrate {
     factor: 2.0,
+    payback: 1.0,
     settle: Duration::from_secs(120),
     cooldown: Duration::from_secs(1800),
     max_ready_s: 300.0,
@@ -1234,7 +1262,7 @@ fn migrate(c: &Arc<Cluster>, api: &Arc<Api>) {
             })
         });
         let target = (calm && light && first && !loading)
-            .then(|| migrate_target(c, api, m, &members, r))
+            .then(|| migrate_target(c, api, m, &members, r, expected_work(api, id, r.cooldown)))
             .flatten();
         let Some((to, name, why)) = target else {
             lock(&a.st).could_move.remove(id);
@@ -1276,14 +1304,47 @@ fn migrate(c: &Arc<Cluster>, api: &Arc<Api>) {
     }
 }
 
-/// Where the loaded model `m` would run [`Migrate::factor`] times as fast as here
-/// ([`migrate`]): the member, its name, and the placement's words for it.
+/// The tokens model `id` is expected to produce here within `within`: what its requests run
+/// here produced in as long before (of the last ones finished), and at least one answer
+/// ([`place::POLICY`]'s `horizon_request`).
+fn expected_work(api: &Api, id: &str, within: Duration) -> f64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let seen: u64 = api
+        .activity
+        .recent()
+        .iter()
+        .filter(|v| v.get("peer").is_none_or(Value::is_null))
+        .filter(|v| v.get("model").and_then(Value::as_str).is_some_and(|x| learn::base_model(x) == id))
+        .filter(|v| {
+            v.get("started")
+                .and_then(Value::as_u64)
+                .is_some_and(|t| now.saturating_sub(t) <= within.as_secs())
+        })
+        .filter_map(|v| v.get("tokens").and_then(Value::as_u64))
+        .sum();
+    (seen as f64).max(place::POLICY.horizon_request)
+}
+
+/// Whether moving a model to a member that runs it at `there` tokens per second, ready in
+/// `ready_s`, from here where it runs at `here`, saves on `work` tokens what [`Migrate`]
+/// asks: [`Migrate::factor`] times the speed, and [`Migrate::payback`] times the load's time.
+pub(crate) fn move_pays(here: f64, there: f64, ready_s: f64, work: f64, r: &Migrate) -> bool {
+    let saved = work / here.max(1e-9) - work / there.max(1e-9);
+    there >= here * r.factor && saved >= ready_s * r.payback
+}
+
+/// Where the loaded model `m` would run [`Migrate::factor`] times as fast as here and save
+/// more than its load on the expected `work` ([`move_pays`], [`migrate`]): the member, its
+/// name, and the placement's words for it.
 fn migrate_target(
     c: &Cluster,
     api: &Api,
     m: &registry::EntryStatus,
     members: &[(String, Value)],
     r: &Migrate,
+    work: f64,
 ) -> Option<(String, String, String)> {
     let (about, mut nodes) = placement_of(c, api, m, members);
     // (Estimates on both sides: what was seen here is not compared with a guess there.)
@@ -1303,13 +1364,19 @@ fn migrate_target(
             && n.requests == 0
             && o.evict <= n.evictable.saturating_sub(n.recent)
             && o.ready_s <= r.max_ready_s
-            && o.speed >= here * r.factor
+            && move_pays(here, o.speed, o.ready_s, work, r)
     })?;
     let n = &nodes[pick.at];
     Some((
         n.id.clone(),
         n.name.clone(),
-        format!("{:.0} tok/s there, {here:.0} here; {}", pick.speed, pick.why),
+        format!(
+            "{:.0} tok/s there, {here:.0} here: {:.0} s saved on {work:.0} tokens for a load of {:.0} s; {}",
+            pick.speed,
+            work / here.max(1e-9) - work / pick.speed.max(1e-9),
+            pick.ready_s,
+            pick.why
+        ),
     ))
 }
 

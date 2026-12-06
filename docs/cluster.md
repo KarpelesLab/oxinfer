@@ -628,8 +628,11 @@ wait there (one may run) goes to a member that runs it at least **twice as fast*
 member is free for it: the one the placement ranks first ([below](#where-a-model-goes), the
 estimates on both sides: what was seen of the model where it is loaded is not compared with a
 guess elsewhere) among the members that run nothing, have the room without unloading a model
-in use or used in the last 10 minutes, and would be ready within 5 minutes. That holds for 2
-minutes without a break, with the same member, before anything is done. One member decides
+in use or used in the last 10 minutes, and would be ready within 5 minutes, **where the move
+pays for its load**: the time it saves on the work expected of the model within the next 30
+minutes (the tokens its requests produced on this member in the last 30 minutes, of the last
+20 requests it keeps, and at least one answer of 2,000 tokens) is at least the time the load
+takes there. That holds for 2 minutes without a break, with the same member, before anything is done. One member decides
 for a model: the one with the lowest node id among those that have it loaded, while no member
 loads it. The faster member is asked to load it; once it has, requests go there (the routing
 above takes the member that ends them first, and requests that wait move to it), and the copy
@@ -638,7 +641,23 @@ that started there ends there. Not loaded there within 10 minutes, the model sta
 was; loaded there, but the slower copy never free within 30 minutes more, both stay. A
 member lists the models it is moving under `moving` of its state (`{ID: node id}`), and a
 model moved to a member is not moved again from there for 30 minutes. Each figure is in
-`MIGRATE` (`src/server/cluster/auto.rs`): none was measured. It is on by default;
+`MIGRATE` (`src/server/cluster/auto.rs`), and none is a measurement; what each is derived from:
+
+| figure | value | from |
+|---|---|---|
+| `factor` | 2 | the error of the speed estimates. Those checked against runs were 4% to 9% under (the CPU's, on the machine it was fitted on) and 11% under (CUDA with GGUF weights, held by a test within a third). With each side off by up to a third in opposite directions, an estimated ratio of (1 + 1/3) / (1 - 1/3) = 2 still means the member taken is not slower |
+| `payback` | 1 | the load against the speed-up. The copy where the model is serves until the other is loaded, so a move makes no request wait; it costs the other member the load (which also stands for the conversations' caches read again there). The time saved on the expected work must be at least that load's |
+| `settle` | 2 min | a member free between two requests is not free: 2 minutes is an answer of 2,000 tokens at 17 tokens/s, and eight heartbeats of an idle cluster (15 s) |
+| `cooldown` | 30 min | a move takes at most `max_ready_s` of a member's time: 30 minutes between two moves of a model keep loads to a sixth of the time for the slowest move taken, 3% for a load of a minute |
+| `max_ready_s` | 5 min | as for another copy: a load, not a long download |
+| `patience` | 10 min | twice `max_ready_s`: the load and the polls that tell of it |
+| `unload_within` | 30 min | one `cooldown`: a model in use all that time where it was stays there too |
+
+A model with waiting requests is not moved: another copy serves it sooner than a move does (it
+needs no member to be idle, and leaves the copy that runs). With the payback, a model that is
+already fast where it is moves only when it is used: at 100 tokens/s there and 250 on the other
+member, an answer of 2,000 tokens saves 12 s, which does not pay a load of 60 s; 20,000 tokens
+of use in the last half hour save 120 s, which does (`when_a_move_pays`). It is on by default;
 `cluster_migrate=0` turns it off on a member (its models then stay; it may still receive
 others' models). It is on because it only ever unloads a model once another member has it
 loaded and nothing runs on it, it needs twice the speed by the placement's own estimates,
@@ -670,7 +689,19 @@ hardware says (`place::TEST_SPEEDS`): at 1.5 times nothing moves, nor at 10 time
 `cluster_migrate=0`; at 10 times the second loads the model while a request runs on the
 first, the first keeps its copy until that request ends, then unloads it, the next request
 asked of the first goes to the second, and nothing moves back; the tests' fast timing: 1.5 s
-to settle). Not checked on separate machines.
+to settle). Across processes, by `tests/cluster_processes.rs`: separate `oxinfer serve`
+processes of one machine on loopback ports, each with its own state directory, model cache and
+secret, joined over HTTP and run with the tests' short intervals (`OXINFER_CLUSTER_FAST=1`,
+under which a member measures nothing and takes the CPU rates a test wrote to its
+`speed.json`): `a_loaded_model_moves_to_a_faster_process` (a member that has a tiny chat
+model loaded, with rates of 0.1 GB/s, and one that lists nothing and takes models on request,
+with 100 GB/s: the second loads the model, the first unloads its copy and says so in its log,
+a request asked of the first is answered by the second, and nothing moves back) and
+`a_forwarded_request_moves_on_between_processes` (three members: the first lists nothing and
+sends 40 requests at once to the second, which runs one at a time; once ten wait there, the
+third loads a copy by hand; all 40 are answered, the second sent some of those that waited on
+to the third (the request's second move), the first sent none there). Not checked on separate
+machines.
 
 ### Where a model goes
 
@@ -901,10 +932,9 @@ member without the files always pays the hub's download; a pair one member of wh
 the files is listed (`by_hand`) and never chosen; an idle model is unloaded for a load only
 on the member the load goes to, by that member, as before (the placement counts what that
 costs, and nothing more); a loaded model moves to a better member that frees up later only
-when that member is twice as fast by these estimates and the model is lightly used
-([above](#a-request-that-waits-and-more-copies-of-a-busy-model)): moving a model costs a
-load and its conversations' caches, and when a smaller gain pays was not worked out; more
-than two members never
+when that member is twice as fast by these estimates (what the estimates' error allows), the
+time saved on the expected use pays for the load, and the model is lightly used
+([above](#a-request-that-waits-and-more-copies-of-a-busy-model)); more than two members never
 share one model's layers. Tokens per second observed for a model are those of the
 member's current run (its best 10 s, all conversations of the model together): they are not
 kept across a restart.
