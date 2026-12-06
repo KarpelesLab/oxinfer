@@ -797,7 +797,14 @@ impl AvatarPipeline {
         secs[0] = t0.elapsed().as_secs_f64();
         t0 = Instant::now();
         // Audio: the speech cut (or zero-padded) to the video's length plus a second.
-        let total_frames = p.frames + (p.segments.max(1) - 1) * (p.frames - COND_FRAMES);
+        // Each continuation adds the frames past the previous clip's last COND_FRAMES (more than
+        // COND_FRAMES frames per clip is checked above only when there are continuations).
+        let continuations = p.segments.max(1) - 1;
+        let total_frames = if continuations == 0 {
+            p.frames
+        } else {
+            p.frames + continuations * (p.frames - COND_FRAMES)
+        };
         let samples = ((total_frames as f64 / FPS as f64 + 1.0) * SPEECH_RATE as f64).ceil() as usize;
         let (embs, rows) = {
             let enc = self.audio_encoder()?;
