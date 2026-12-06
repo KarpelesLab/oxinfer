@@ -2976,6 +2976,12 @@ fn run_qwen(mut args: Args) -> Result<()> {
     }
     model.set_stream(None);
     drop(streamer);
+    // The process ends here: the models' device memory and buffers go with it, without being
+    // freed one by one (0.1 s for Qwen4-35B-A3B on an RTX PRO 6000). The mapped files are still
+    // released (`safetensors`: their page tables dropped across threads).
+    std::mem::forget(mtp);
+    std::mem::forget(draft);
+    std::mem::forget(model);
     r
 }
 

@@ -113,7 +113,45 @@ impl Drop for Storage {
             Storage::Host(_) => return,
         };
         FILES.write().unwrap().retain(|r| r.addr != a);
+        #[cfg(all(unix, target_os = "linux"))]
+        if let Storage::Mmap(m, _) = self {
+            release_mapping(m);
+        }
     }
+}
+
+/// Drops the page tables of a large mapping across threads before it is unmapped: a mapped
+/// checkpoint whose pages were all read (35 GB of Qwen4-35B-A3B, its experts uploaded to a GPU)
+/// took 0.7 s to unmap on one thread at exit (an RTX PRO 6000 machine). `MADV_DONTNEED` on a
+/// read-only file mapping only drops the process's references to the page cache (a later read
+/// would fault the same bytes back), and ranges of it run in parallel, unlike `munmap`'s.
+#[cfg(all(unix, target_os = "linux"))]
+fn release_mapping(m: &Mmap) {
+    const MIN: usize = 1 << 30;
+    const CHUNK: usize = 256 << 20;
+    let len = m.len();
+    if len < MIN {
+        return;
+    }
+    let chunks = len.div_ceil(CHUNK);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(chunks);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let off = c * CHUNK;
+                    // SAFETY: the mapping is being dropped (no reference into it is left) and is a
+                    // read-only map of a file: dropping its pages loses nothing.
+                    let _ = unsafe { m.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, off, CHUNK.min(len - off)) };
+                }
+            });
+        }
+    });
 }
 
 /// A checkpoint file's bytes in memory (`FILES`): mapped, or read into memory (with the file
