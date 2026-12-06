@@ -387,6 +387,8 @@ dlsym::library! {
             pub fn cuEventSynchronize(event: *mut c_void) -> c_int;
             pub fn cuFuncSetAttribute(f: *mut c_void, attrib: c_int, value: c_int) -> c_int;
             pub fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: u64, bytes: usize, stream: *mut c_void) -> c_int;
+            #[optional]
+            pub fn cuMemcpyHtoDAsync_v2(dst: u64, src: *const c_void, bytes: usize, stream: *mut c_void) -> c_int;
             pub fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> c_int;
             pub fn cuLaunchKernel(
                 f: *mut c_void, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32,
@@ -1136,6 +1138,17 @@ pub(crate) fn touch_before_download<T: Copy>(dst: &mut [T]) {
     });
 }
 
+/// The page-locked buffers of [`CudaBackend::upload_many`]: while the copy engine sends one, the
+/// thread pool fills the next from the (pageable, usually mapped) source.
+struct UpStage {
+    bufs: Vec<(*mut u8, *mut c_void)>,
+    stream: *mut c_void,
+}
+
+/// Bytes of each [`UpStage`] buffer, and their number.
+const UP_BUF: usize = 32 << 20;
+const UP_BUFS: usize = 4;
+
 #[derive(Default)]
 struct Staging {
     x: u64,
@@ -1207,8 +1220,28 @@ struct Stats {
 }
 
 type WKey = (usize, usize, u64);
-/// The shared weights by key, with the number of references to each.
-type WCache = std::sync::Arc<Mutex<std::collections::HashMap<WKey, (CudaWeight, usize)>>>;
+/// The shared weights by key, with the number of references to each and, for one uploaded with
+/// others in one allocation ([`CudaBackend::upload_new_gguf`]), that allocation (freed with the
+/// last of them).
+type WCache = std::sync::Arc<Mutex<std::collections::HashMap<WKey, (CudaWeight, usize, Option<std::sync::Arc<DevBlock>>)>>>;
+
+/// A device allocation shared by several cached weights.
+struct DevBlock {
+    cu: std::sync::Arc<Cu>,
+    ctx: *mut c_void,
+    ptr: u64,
+}
+// SAFETY: as [`CacheRefs`].
+unsafe impl Send for DevBlock {}
+unsafe impl Sync for DevBlock {}
+
+impl Drop for DevBlock {
+    fn drop(&mut self) {
+        if unsafe { self.cu.cuCtxSetCurrent(self.ctx) } == 0 {
+            unsafe { self.cu.cuMemFree_v2(self.ptr) };
+        }
+    }
+}
 
 /// References to weights of the backend's shared cache: released on drop, each weight freed with
 /// its last reference.
@@ -1233,8 +1266,8 @@ impl Drop for CacheRefs {
             let Some(e) = c.get_mut(k) else { continue };
             e.1 -= 1;
             if e.1 == 0 {
-                let (cw, _) = c.remove(k).unwrap();
-                if current {
+                let (cw, _, block) = c.remove(k).unwrap();
+                if current && block.is_none() {
                     for p in [cw.data, cw.scales, cw.offsets] {
                         if p != 0 {
                             unsafe { self.cu.cuMemFree_v2(p) };
@@ -1269,6 +1302,8 @@ pub struct CudaBackend {
     /// moe_gather, moe_act, moe_combine.
     moe_funcs: [*mut c_void; 3],
     staging: Mutex<Staging>,
+    /// Page-locked buffers bulk uploads go through ([`CudaBackend::upload_many`]), made on first use.
+    up_stage: Mutex<Option<UpStage>>,
     stats: Stats,
     name: String,
     /// Compute capability (major, minor).
@@ -1397,6 +1432,7 @@ impl CudaBackend {
             aux_funcs,
             moe_funcs,
             staging: Mutex::new(Staging::default()),
+            up_stage: Mutex::new(None),
             stats: Stats::default(),
             name: format!("cuda (sm_{major}{minor})"),
             sm: (major, minor),
@@ -1807,7 +1843,7 @@ impl CudaBackend {
             }
             None => {
                 let cw = self.upload_weight(w)?;
-                c.insert(key, (cw, 1));
+                c.insert(key, (cw, 1, None));
                 cw
             }
         };
@@ -1815,9 +1851,169 @@ impl CudaBackend {
         Some(cw)
     }
 
+    /// The GGUF matrices of `groups` the shared cache does not hold yet, into it at once
+    /// ([`Self::upload_many`]; a discrete card only, where they cross the bus): what
+    /// [`Self::upload_cached`] would upload one after the other through pageable memory (a
+    /// MoE layer's experts are hundreds of them). Nothing when one does not fit.
+    fn upload_new_gguf(&self, groups: &[&[WeightRef]]) {
+        if integrated() || std::env::var("OXINFER_CUDA_BULK_UPLOAD").is_ok_and(|v| v == "0") {
+            return;
+        }
+        let mut c = self.wcache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut todo: Vec<(WKey, &crate::ggml::GgufMatrix, GgKernels, usize, f32)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for w in groups.iter().flat_map(|g| g.iter()) {
+            let WeightRef::Gguf(m) = w else { continue };
+            let Some(key) = weight_key(w) else { continue };
+            if c.contains_key(&key) || !seen.insert(key) {
+                continue;
+            }
+            let f = match &m.block_scales {
+                None => 1.0,
+                Some(bs) if !m.kind.is_float() && bs.rows >= m.n_out && bs.cols >= m.n_in => bs.s[0],
+                Some(_) => continue,
+            };
+            if !m.n_in.is_multiple_of(32) {
+                continue;
+            }
+            let Some(k) = self.gg_kernels(m.kind) else { continue };
+            todo.push((key, m, k, m.n_out * m.row_bytes(), f));
+        }
+        if todo.len() < 2 {
+            return;
+        }
+        // One allocation, each matrix 256-byte aligned in it.
+        let offs: Vec<usize> = todo
+            .iter()
+            .scan(0usize, |o, t| {
+                let at = *o;
+                *o += t.3.next_multiple_of(256);
+                Some(at)
+            })
+            .collect();
+        let total = offs.last().map_or(0, |&o| o) + todo.last().map_or(0, |t| t.3);
+        let (mut free, mut all) = (0usize, 0usize);
+        unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut all) };
+        if usable_free(free, all) < total + VRAM_RESERVE {
+            return;
+        }
+        let t0 = Instant::now();
+        let mut base = 0u64;
+        if unsafe { self.cu.cuMemAlloc_v2(&mut base, total) } != 0 {
+            return;
+        }
+        let block = std::sync::Arc::new(DevBlock {
+            cu: self.cu.clone(),
+            ctx: self.ctx,
+            ptr: base,
+        });
+        let jobs: Vec<(u64, *const u8, usize)> = todo
+            .iter()
+            .zip(&offs)
+            .map(|(t, &o)| (base + o as u64, t.1.data.as_ptr(), t.3))
+            .collect();
+        if !self.upload_many(&jobs) {
+            return;
+        }
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!(
+                "[cuda: {} matrices up in one allocation, {} MB in {:.1} ms]",
+                todo.len(),
+                total >> 20,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        for (t, o) in todo.into_iter().zip(offs) {
+            let cw = CudaWeight {
+                data: base + o as u64,
+                scales: 0,
+                offsets: 0,
+                gpr: 0,
+                gk: 0,
+                gg: Some((t.2, t.1.row_bytes() as u64, t.4)),
+            };
+            // Unreferenced until `upload_cached` takes it (count 0: as if just made).
+            c.insert(t.0, (cw, 0, Some(block.clone())));
+        }
+    }
+
+    /// Copies `jobs` (device destination, host source, bytes) through the page-locked buffers:
+    /// the thread pool fills one while the copy engine sends the one before (the sources are
+    /// pageable, often a mapped file: a plain `cuMemcpyHtoD` from them stages them through the
+    /// driver's own buffers one after the other). False (some copies may have landed) on an
+    /// error.
+    fn upload_many(&self, jobs: &[(u64, *const u8, usize)]) -> bool {
+        let mut guard = self.up_stage.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            let mut stream = std::ptr::null_mut();
+            if unsafe { self.cu.cuStreamCreate(&mut stream, 1) } != 0 {
+                return false;
+            }
+            let mut bufs = Vec::with_capacity(UP_BUFS);
+            for _ in 0..UP_BUFS {
+                let (mut p, mut e) = (std::ptr::null_mut(), std::ptr::null_mut());
+                if unsafe { self.cu.cuMemAllocHost_v2(&mut p, UP_BUF) } != 0 || unsafe { self.cu.cuEventCreate(&mut e, 2) } != 0 {
+                    return false;
+                }
+                bufs.push((p as *mut u8, e));
+            }
+            *guard = Some(UpStage { bufs, stream });
+        }
+        let st = guard.as_ref().unwrap();
+        // The pieces of each buffer: (destination, source, bytes, offset in the buffer).
+        let mut fills: Vec<Vec<(u64, usize, usize, usize)>> = vec![Vec::new()];
+        let mut used = 0usize;
+        for &(d, s, n) in jobs {
+            let mut o = 0;
+            while o < n {
+                if used == UP_BUF {
+                    fills.push(Vec::new());
+                    used = 0;
+                }
+                let len = (n - o).min(UP_BUF - used);
+                fills.last_mut().unwrap().push((d + o as u64, s as usize + o, len, used));
+                used += len;
+                o += len;
+            }
+        }
+        let mut pending = vec![false; st.bufs.len()];
+        for (i, fill) in fills.iter().enumerate() {
+            let b = i % st.bufs.len();
+            let (buf, ev) = st.bufs[b];
+            if pending[b] && unsafe { self.cu.cuEventSynchronize(ev) } != 0 {
+                return false;
+            }
+            // 1 MB pieces over the pool.
+            const PIECE: usize = 1 << 20;
+            let pieces: Vec<(usize, usize, usize)> = fill
+                .iter()
+                .flat_map(|&(_, s, n, o)| (0..n).step_by(PIECE).map(move |a| (s + a, o + a, PIECE.min(n - a))))
+                .collect();
+            let base = buf as usize;
+            crate::pool::run(pieces.len(), &|k| {
+                let (s, o, n) = pieces[k];
+                // SAFETY: disjoint pieces of the page-locked buffer, from the callers' sources.
+                unsafe { std::ptr::copy_nonoverlapping(s as *const u8, (base + o) as *mut u8, n) };
+            });
+            for &(d, _, n, o) in fill {
+                // SAFETY: inside the buffer; the event below keeps it until the copy has run.
+                let rc = unsafe { self.cu.cuMemcpyHtoDAsync_v2(d, buf.add(o) as *const c_void, n, st.stream) };
+                if rc != Some(0) {
+                    return false;
+                }
+            }
+            if unsafe { self.cu.cuEventRecord(ev, st.stream) } != 0 {
+                return false;
+            }
+            pending[b] = true;
+        }
+        unsafe { self.cu.cuStreamSynchronize(st.stream) == 0 }
+    }
+
     /// Every weight of `groups` through the cache, or none: what this call uploaded is freed again
     /// when one does not fit (the references are dropped).
     fn upload_all(&self, groups: &[&[WeightRef]]) -> Option<(Vec<Vec<CudaWeight>>, CacheRefs)> {
+        self.upload_new_gguf(groups);
         let mut refs = self.cache_refs();
         let mut out: Vec<Vec<CudaWeight>> = Vec::with_capacity(groups.len());
         for ws in groups {

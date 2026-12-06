@@ -1307,6 +1307,22 @@ impl CudaBackend {
         let mut failed = String::new();
         // A Q8 or Q4 matrix went to the ggml kernels (fast prefill plans).
         let quant = std::cell::Cell::new(false);
+        // Every layer's experts the shared cache lacks, up in one go before the ops take them
+        // (rather than layer after layer).
+        {
+            let groups: Vec<&[WeightRef]> = g
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Experts(ex) if ex.lora.is_none() => Some(ex),
+                    _ => None,
+                })
+                .flat_map(|ex| [Some(&ex.gate[..]), ex.up.as_deref(), Some(&ex.down[..])].into_iter().flatten())
+                .collect();
+            if !groups.is_empty() {
+                self.upload_new_gguf(&groups);
+            }
+        }
         let built: Option<()> = (|| {
             for (i, op) in g.ops.iter().enumerate() {
                 failed = format!("{i} ({})", op_name(op));
