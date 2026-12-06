@@ -2755,7 +2755,22 @@ impl<'a> QwenModel<'a> {
             if self.exp.is_some() && !record && prefill_gpu(t, "plan") {
                 // Qwen4-Exp: the prefill plan builds while the decode plan makes the expert
                 // weights resident (most of a first pass's setup).
+                // The routed experts go up while both build their graphs (Qwen4-35B-A3B on an
+                // RTX PRO 6000: 0.2-0.26 s of graphs, then 19.2 GB of experts in 0.72-0.86 s).
                 std::thread::scope(|s| {
+                    if self.stream.is_none()
+                        && let Some(be) = crate::gpu::active()
+                    {
+                        s.spawn(move || {
+                            let refs: Vec<Vec<crate::gpu::WeightRef>> = self
+                                .layers
+                                .iter()
+                                .map(|l| l.ffn.expert_lins().into_iter().flatten().map(|w| w.as_ref()).collect())
+                                .collect();
+                            let groups: Vec<&[crate::gpu::WeightRef]> = refs.iter().map(|v| &v[..]).collect();
+                            be.preload(&groups);
+                        });
+                    }
                     let pf = s.spawn(|| self.gpu_prefill_plan().is_some());
                     let _ = self.gpu_plan();
                     let _ = pf.join();

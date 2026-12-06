@@ -389,6 +389,10 @@ pub trait Backend: Send + Sync {
     ) -> Option<DeviceWeight> {
         None
     }
+    /// Makes the weights of `groups` (the routed experts of MoE layers) resident ahead of the
+    /// [`Backend::upload_moe`] calls that will take them, so the copy runs while the caller
+    /// builds the rest (a backend that keeps shared weights; nothing elsewhere).
+    fn preload(&self, _groups: &[&[WeightRef]]) {}
     /// The routed experts of an MoE layer (`dev` from `upload_moe`) in one submission: token `i`
     /// of `x` (`[t, h]`) goes through the experts `routes[i]` lists (expert index, weight), and
     /// `y[i] += sum of weight * down(act(gate) * up)`. Returns false if nothing was computed

@@ -2728,6 +2728,11 @@ impl Backend for CudaBackend {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn preload(&self, groups: &[&[WeightRef]]) {
+        if self.bind() {
+            self.upload_new_gguf(groups);
+        }
+    }
     fn name(&self) -> &str {
         &self.name
     }
