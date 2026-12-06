@@ -274,7 +274,7 @@ unsafe fn score_rows_avx512<'k, T: KvElem>(
                     // Lane l of the 16 keys is c[l / 2] (low keys) and c[4 + l / 2] (high), the
                     // even or odd lanes; the sum in lane order, as `dot`.
                     let lane = |l: usize| {
-                        let idx = if l % 2 == 0 { i3 } else { i3b };
+                        let idx = if l.is_multiple_of(2) { i3 } else { i3b };
                         _mm512_permutex2var_ps(c[l / 2], idx, c[4 + l / 2])
                     };
                     let mut s = lane(0);
@@ -888,7 +888,7 @@ mod bench {
                     .map(cv)
                     .collect()
             };
-            let ks: Vec<Vec<T>> = (0..layers).map(|l| mk(l)).collect();
+            let ks: Vec<Vec<T>> = (0..layers).map(&mk).collect();
             let vs: Vec<Vec<T>> = (0..layers).map(|l| mk(l + 99)).collect();
             let q: Vec<f32> = (0..nh * hd).map(|i| ((i * 31) % 100) as f32 * 1e-2 - 0.5).collect();
             let mut out = vec![0f32; nh * hd];
