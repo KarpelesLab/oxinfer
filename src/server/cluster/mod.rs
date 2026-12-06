@@ -78,6 +78,11 @@ const TAKE: Duration = Duration::from_secs(3);
 /// ([`Cluster::cluster_addr`]), then once more.
 const HELLO_WAITS: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(12)];
 
+/// Set to `1`, a server's cluster runs with the tests' short intervals
+/// ([`ClusterOptions::fast`]) and measures nothing of itself (a test writes the figures to
+/// `speed.json` of its state directory): for tests that run members as separate processes.
+pub(crate) const FAST_ENV: &str = "OXINFER_CLUSTER_FAST";
+
 #[track_caller]
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // (In the tests: a lock that is never given back is a panic that says where.)
@@ -777,7 +782,9 @@ impl Cluster {
     /// The cluster of a server with these options: its state read from disk, nothing started
     /// ([`Cluster::attach`] does that once the server exists).
     pub fn new(o: &super::ServerOptions) -> Result<Arc<Cluster>> {
-        let opts = o.cluster.clone();
+        let mut opts = o.cluster.clone();
+        // (For tests that run members as processes of their own: the tests' short intervals.)
+        opts.fast |= std::env::var_os(FAST_ENV).is_some_and(|v| v == "1");
         let dir = opts.dir.clone().unwrap_or_else(default_dir);
         // A server that takes no part does not touch the state directory.
         let read = opts.enabled || opts.join.is_some() || opts.resume;
