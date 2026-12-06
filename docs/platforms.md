@@ -237,6 +237,26 @@ the device), and Qwen4-Exp's ops (hyper-connections, n-gram gate, QSA indexer an
 attention) have kernels: Qwen4-35B-A3B UD-Q4_K_M decodes at 88-132 tok/s on an RTX PRO 6000
 against 13-17 on that machine's CPU ([Qwen4](qwen4.md#cuda-decoding)).
 
+The other GGUF MoE families on the same card (192 threads, load averages 100-175; 128 greedy
+tokens, prompt lookup off, two prompts; `OXINFER_GPU_DECODE_CHECK=1` over 48 steps of each):
+
+| File (routed experts' formats) | CUDA decode | CPU decode | Same top token as the CPU | KL mean (max) |
+|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-Q2_K_XL (gate / up IQ2_XS, down IQ3_XXS / IQ4_XS) | 236-238 tok/s | 30 tok/s | 96 of 96 | 2.0e-4 (5.1e-3), 2.7e-3 (3.8e-2) |
+| Qwen3.5-35B-A3B UD-IQ3_XXS (IQ2_S, IQ3_XXS) | 255-259 tok/s | 28 tok/s | 95 of 96 | 5.6e-4 (1.8e-2), 6.2e-3 (0.22, the step that differs) |
+| Gemma 4 26B-A4B UD-Q4_K_M (fused gate / up Q4_K, down Q5_1 / Q8_0) | 176 tok/s | 27 tok/s | 95 of 96 (KL 2.6e-4 at the other) | 5.6e-4 (1.1e-2), 1.4e-3 (1.5e-2) |
+| Gemma 4 26B-A4B MXFP4_MOE (fused gate / up MXFP4, down Q5_1 / Q8_0) | 180-183 tok/s | - | 95 of 96 (KL 2.8e-3 at the other) | 3.1e-4 (8.8e-3), 1.4e-3 (2.0e-2) |
+
+The two Qwen files are as close to the f32 reference as the CPU's own decode kernels
+(`decode_kl --gpu`: 160 tokens of text decoded one at a time, at every 8th against the exact f32
+prompt GEMM: KL 1.5e-2 on the GPU against 1.4e-2 for the CPU decode kernels on UD-Q2_K_XL, 8.4e-3
+against 8.1e-3 on UD-IQ3_XXS); with the prompt (about 700
+tokens) on the prefill plan, `qwen_greedy_dump` against the CPU gives 33 of 33 greedy steps on
+UD-IQ3_XXS and 14 of 33 on UD-Q2_K_XL (then a near tie, 0.136 against 0.105). With prompt lookup
+on (multi-token verification plans), all four give the same 128 tokens as plain CUDA decoding.
+Nemotron-H's MoE (`nemotron_h_moe`, squared-ReLU experts) is declined at its Mamba-2 op and decodes
+on the CPU (not run on a real file).
+
 Declined (decoding stays on the CPU): interventions, GGUF weights in the ternary / 1-bit formats,
 GGUF experts whose gate and up matrices differ in format, and models whose
 weights do not all fit in VRAM: Gemma 4 26B-A4B's experts do not on 16 GB
@@ -423,12 +443,13 @@ Still on the CPU, automatically: the ternary and 1-bit formats (TQ1_0, TQ2_0, Q1
 PTQ1_0) and FP8 matrices with block scales (no kernels; a model with one such matrix decodes on
 the CPU), Hadamard-folded matrices,
 GGUF experts whose gate and up matrices differ in format (GGUF MoE experts otherwise take the
-plans since December 2026, checked on Qwen4-35B-A3B and against the definition in
-`cuda::tests::ggml_experts_match_definition`; `qwen35moe` and Gemma 4 26B-A4B GGUF files not run
-since),
+plans since December 2026, checked on Qwen4-35B-A3B, `qwen35moe` and Gemma 4 26B-A4B files
+([above](#cuda)) and against the definition in `cuda::tests::ggml_experts_match_definition`),
 and models whose weights do not all fit in VRAM. Gemma GGUF files go through the same kernels
-(their sandwich norm one token at a time in a prefill plan) and were not run: none is on this
-machine. Prefill plans exist for GGUF weights and for bf16 matrices (a safetensors checkpoint
+(their sandwich norm one token at a time in a prefill plan): not run on this machine; on an RTX
+PRO 6000, Gemma 4 26B-A4B's prompt plan and decode steps gave the CPU's 128 greedy tokens on
+MXFP4_MOE and the same text up to byte 187 (where one breaks a docstring's line) on UD-Q4_K_M.
+Prefill plans exist for GGUF weights and for bf16 matrices (a safetensors checkpoint
 loaded without `--quant`: its rows are the ggml BF16 format's, read by that format's GEMM and
 matvec, the prompt's LM head included). oxinfer's Q8 / Q4 (`--quant`) take the fast plans
 through the same kernels with their block scales read in place (`K_OQ8`, `K_OQ4`), and the
