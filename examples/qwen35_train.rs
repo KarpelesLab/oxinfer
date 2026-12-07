@@ -7,6 +7,7 @@
 //! qwen35_train fd MODEL [--layers A-B] [--targets LIST] [--len N] [--rel F]
 //! qwen35_train bench MODEL [--len N] [--targets LIST] [--reps N]
 //! qwen35_train generate MODEL DATA.jsonl [--lora DIR] [--max N] [--only-holdout]
+//! qwen35_train dump MODEL OUT_DIR [--adapter DIR] [--layers A-B] [--targets LIST] [--len N]
 //! ```
 //!
 //! `episodes` writes `episodes.jsonl` and `outcomes.jsonl` for `oxinfer lora-train --profile
@@ -22,6 +23,13 @@
 //! `generate` decodes each line's prompt greedily (up to `--max` tokens, stopping at a newline
 //! or the end of text) and counts the replies equal to the line's completion; `--only-holdout`
 //! keeps the lines `lora-train` holds out (`oxinfer::lora_train::split` at 0.2).
+//! `dump` writes what `tools/lora_peft_check.py` compares with PyTorch and peft, for one episode
+//! of N tokens (half prompt, half completion): `adapter/` (the folder `--adapter` names, else a
+//! random rank-4 adapter with `B` nonzero, as `fd`'s), `grads/` (a PEFT folder of the same keys
+//! holding the gradients of the episode's loss with respect to `lora_A` and `lora_B`),
+//! `episode.json` (the tokens and the loss), and the logits `[N, vocab]` as little-endian f32:
+//! `logits.f32` (the trainer's, with the adapter), `logits_attached.f32` (the inference forward
+//! with the folder attached as `--lora` attaches it), `logits_base.f32` (without the adapter).
 
 use anyhow::{Context, Result, bail};
 use oxinfer::config::QwenConfig;
@@ -74,11 +82,27 @@ fn parse_layers(s: &str) -> Result<Vec<usize>> {
     s.split(',').map(|p| Ok(p.parse()?)).collect()
 }
 
+/// A rank-4 adapter (alpha 8) on `targets` of `layers` with `B` uniform in `+-0.01` (a new
+/// adapter's `B` is zero, which leaves `A` without gradient).
+fn random_adapter(m: &QwenModel, targets: &[String], layers: Option<&[usize]>) -> Result<Adapter> {
+    let mut ad = Adapter::new(m, 4, 8.0, targets, layers, 3)?;
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mods: Vec<(usize, String, Vec<f32>, Vec<f32>)> = ad
+        .modules()
+        .map(|(l, n, a, b)| (l, n.to_string(), a.to_vec(), b.to_vec()))
+        .collect();
+    for (l, n, a, b) in &mods {
+        let b: Vec<f32> = b.iter().map(|_| (rng.unit() - 0.5) * 0.02).collect();
+        ad.set_module(*l, n, a, &b)?;
+    }
+    Ok(ad)
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args
         .next()
-        .context("usage: qwen35_train episodes|agree|fd|bench|generate MODEL ...")?;
+        .context("usage: qwen35_train episodes|agree|fd|bench|generate|dump MODEL ...")?;
     let model = args.next().context("MODEL")?;
     let rest: Vec<String> = args.collect();
     let opt = |name: &str| rest.iter().position(|a| a == name).and_then(|i| rest.get(i + 1)).cloned();
@@ -148,18 +172,56 @@ fn main() -> Result<()> {
                 md(&base, &theirs)
             );
         }
+        "dump" => {
+            let out = std::path::PathBuf::from(rest.first().context("OUT_DIR")?);
+            let ad = match opt("--adapter") {
+                Some(d) => Adapter::load(&m, std::path::Path::new(&d))?,
+                None => {
+                    let layers = opt("--layers").map(|s| parse_layers(&s)).transpose()?;
+                    random_adapter(&m, &targets, layers.as_deref())?
+                }
+            };
+            let tr = Hybrid::new(&m, ad.first_layer())?;
+            let t = text_tokens(len)?;
+            let ep = Episode::new("dump", t[..len / 2].to_vec(), t[len / 2..].to_vec(), 1.0);
+            let mut g = ad.zero_grads();
+            let loss = tr.episode(Some(&ad), &ep, Objective::new(4.0), Some((&mut g, 1.0)))?;
+            let base_loss = tr.episode(None, &ep, Objective::new(4.0), None)?;
+            ad.save(&m, &out.join("adapter"), &model)?;
+            // The gradients in the adapter's own layout: `lora_A` gets dA, `lora_B` dB.
+            let mut ga = ad.clone();
+            let names: Vec<(usize, &str)> = ad.modules().map(|(l, n, _, _)| (l, n)).collect();
+            for ((l, n), (da, dbt)) in names.into_iter().zip(&g) {
+                ga.set_module(l, n, da, dbt)?;
+            }
+            ga.save(&m, &out.join("grads"), &model)?;
+            let write = |name: &str, v: &[f32]| -> Result<()> {
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                Ok(std::fs::write(out.join(name), bytes)?)
+            };
+            write("logits.f32", &tr.logits(Some(&ad), &t))?;
+            write("logits_base.f32", &tr.logits(None, &t))?;
+            drop(tr);
+            let mut with = load()?;
+            let spec = oxinfer::lora::LoraSpec::parse(out.join("adapter").to_str().context("path")?)?;
+            oxinfer::lora::attach_specs(&mut with, &[spec], &dir, false)?;
+            let mut s = with.new_session();
+            let hs = with.forward_hidden_mm(&mut s, &t, &[]);
+            write("logits_attached.f32", &with.logits(&hs, t.len()))?;
+            let info = serde_json::json!({
+                "model": model, "tokens": t, "prompt_len": len / 2, "loss": loss, "base_loss": base_loss,
+                "vocab": m.cfg.vocab_size, "rank": ad.rank, "alpha": ad.alpha, "modules": g.len(),
+            });
+            std::fs::write(out.join("episode.json"), serde_json::to_vec_pretty(&info)?)?;
+            println!(
+                "{} modules, {len} tokens: loss {loss:.6} (base {base_loss:.6}), written to {}",
+                g.len(),
+                out.display()
+            );
+        }
         "fd" => {
             let layers = opt("--layers").map(|s| parse_layers(&s)).transpose()?;
-            let mut ad = Adapter::new(&m, 4, 8.0, &targets, layers.as_deref(), 3)?;
-            let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-            let mods: Vec<(usize, String, Vec<f32>, Vec<f32>)> = ad
-                .modules()
-                .map(|(l, n, a, b)| (l, n.to_string(), a.to_vec(), b.to_vec()))
-                .collect();
-            for (l, n, a, b) in &mods {
-                let b: Vec<f32> = b.iter().map(|_| (rng.unit() - 0.5) * 0.02).collect();
-                ad.set_module(*l, n, a, &b)?;
-            }
+            let ad = random_adapter(&m, &targets, layers.as_deref())?;
             let mods: Vec<(usize, String, Vec<f32>, Vec<f32>)> = ad
                 .modules()
                 .map(|(l, n, a, b)| (l, n.to_string(), a.to_vec(), b.to_vec()))
