@@ -365,13 +365,13 @@ standard error.
 ### What trains
 
 The dense full-attention models of the Qwen path: **Qwen3** (per-head query / key norms) and
-**Llama 3** (none), from safetensors or GGUF, float or quantized; and the dense **Qwen3.5 /
-3.6 / 3.8** models (Gated DeltaNet layers and gated attention, `Qwen/Qwen3.5-4B-Base` as a base
-for fine-tuning) from their safetensors releases, through a backward pass of their own: see
+**Llama 3** (none), from safetensors or GGUF, float or quantized; and the **Qwen3.5 / 3.6 /
+3.8** models (Gated DeltaNet layers and gated attention, `Qwen/Qwen3.5-4B-Base` as a base for
+fine-tuning), dense or mixture-of-experts (Qwen3.5-35B-A3B, Qwen3.6-35B-A3B), from their
+safetensors releases or GGUF files, through a backward pass of their own: see
 [Qwen3.5](#qwen35). Every other model is refused with a message saying what is in the way:
-Qwen3.5 MoE, Qwen3.5 GGUF files (their value heads are stored in another order), Qwen2
-(attention biases), MoE models, Granite, LFM3, MiniMax; Gemma is another model class the
-trainer does not load.
+Qwen2 (attention biases), other MoE models, Granite, LFM3, MiniMax, Qwen4-Exp; Gemma is another
+model class the trainer does not load.
 **Inkling-2** (`inkling2`, `inkling2_loop`: Inkling-2-Mini) trains too, through a backward pass
 of its own behind the same command, objective, gate and adapter folder: see
 [Inkling-2](#inkling-2) for what differs (the targets, the memory, the speed).
@@ -623,12 +623,50 @@ and each layer's again for its record), the attention's backward 10%.
 **Precision** is the dense trainer's: f32 on the CPU, the frozen matmuls on the inference
 kernels. `--quant q8` / `q4` (a safetensors release quantized as it loads) gives the
 straight-through gradient described above, the transposed copy in bf16 (the same 1.49 GB for the
-0.8B as from bf16 weights). GGUF files of these models are refused (their value heads are stored
-in another order, which neither the backward nor the adapter writer undoes), and so are the MoE
-models (Qwen3.5-35B-A3B, Qwen3.6-35B-A3B) and Qwen4-Exp.
+0.8B as from bf16 weights). Qwen4-Exp is refused.
+
+**GGUF files** train as their safetensors releases do, with the straight-through gradient of
+their quantized weights. llama.cpp's converter stores the Gated DeltaNet value heads tiled
+(value head `h` reads key head `h mod n_k` instead of `h / (n_v / n_k)`; models with as many value
+as key heads, as the 0.8B and 2B, are unchanged): the backward runs in the file's order, and the
+adapter folder is written in Hugging Face's (the value rows of `in_proj_qkv`, the rows of
+`in_proj_z`, `in_proj_b`, `in_proj_a`, the columns of `out_proj`'s `lora_A` reordered; read back
+the same way), under `language_model` as for the image-text release the file comes from. A
+GGUF-trained adapter is the one the safetensors release, peft and `--lora` read: see the checks
+below.
 
 **No GPU.** Training runs on the CPU (the command starts no GPU backend); the adapter it writes
 runs on any device the model runs on.
+
+### Mixture-of-experts models
+
+Qwen3.5-35B-A3B and Qwen3.6-35B-A3B (`qwen3_5_moe`: 40 layers of 2048, 256 experts of 512 with
+8 chosen per token, a shared expert of 512 behind a sigmoid gate) train through the same passes,
+`src/lora_train_moe.rs` taking the MLP's place:
+
+```sh
+oxinfer lora-train --model Qwen/Qwen3.5-35B-A3B --profile DIR \
+  --targets q_proj,v_proj,in_proj_qkv,out_proj,experts.gate_up_proj,experts.down_proj
+```
+
+**Targets.** The twelve above, `gate_proj` / `up_proj` / `down_proj` being the shared expert's
+(`mlp.shared_expert.*`), and two more: `experts.gate_up_proj` and `experts.down_proj`, an
+update of its own for each of the 256 experts on the stacked expert weights, applied to the
+tokens routed to that expert. The folder holds them as peft's `target_parameters` writes them
+(`lora_A` `[256 r, in]`, `lora_B` `[out, 256 r]`; `gate_up_proj`'s under `mlp.experts.base_layer`
+when `down_proj` is adapted too, as peft nests them), which peft and `--lora` read. Rank 8 on
+both, every layer: 461 million parameters (11.5 million a layer). The router is frozen.
+
+**Routing** is the model's: softmax over the 256 router logits, the top 8 renormalized. The
+choice is held fixed in the backward (it has no gradient), and the gradient goes through the 8
+routing weights into the router's input, through each chosen expert, and through the shared
+expert and its gate, as autograd does on transformers' model.
+
+**Memory.** The experts are never transposed (a bf16 copy would be about 64 GB): their backward
+reads each routed expert's weights 16 rows at a time, dequantized to f32 as it goes, only for
+the experts the episode routed to. The shared expert, the attention and DeltaNet projections
+and the head are transposed as for the dense models. The record of an episode keeps, per layer
+and token, each chosen expert's gate and up outputs and its output (about 110 KB).
 
 ### What was checked of the Qwen3.5 trainer
 
@@ -760,6 +798,37 @@ run: held-out loss 1.337 to 0.0064 (q8) and 1.308 to 0.0071 (q4), peak resident 
 and 4.24 GB; the q4 adapter attached to the q4 model gave the record for 29 of the 29 held-out
 prompts, and the trainer's logits within 6.3e-5 of the attached model's (8.4e-5 for q8).
 
+#### GGUF files
+
+On the tiny checkpoint (4 value heads over 2 key heads) with its Gated DeltaNet weights
+reordered in memory as a GGUF file of the same weights loads (`cargo test --lib
+lora_train::qwen35`): the model's logits unchanged; an adapter saved from the safetensors order
+and read by the tiled model gives logits within 5.6e-6 (the adapter moving them by 4.5), and
+saved again, the same folder value for value; the tiled model's gradients written as a folder
+are the safetensors order's within 2.5e-5 of the largest; finite differences along 62
+directions, on average 3.3e-4, at worst 5.4e-3.
+
+`ggml-org/Qwen3.5-4B-GGUF` (BF16 and Q8_0, 16 key heads and 32 value heads: tiled) against
+`Qwen/Qwen3.5-4B`, DGX Spark CPU, `qwen35_train` (a random rank-4 adapter with `B` nonzero on
+all twelve targets):
+
+- gradients against central differences, layers 28-31, 96 tokens, 62 directions: on average
+  1.2e-3, at worst 1.6e-2 (BF16 file); 1.7e-3 and 1.7e-2 (Q8_0 file);
+- an adapter of every layer made and saved by the trainer on the BF16 file (`dump`), then read
+  by the trainer on the safetensors release (`dump --adapter`), 160 tokens
+  (`tools/lora_dump_compare.py`): the same loss (0.362265), logits within 1.4e-3 of each other
+  with the adapter, by the trainer and by `--lora` (the two files' base logits differ by 1.6e-3;
+  logits up to 27, the adapter moving them by 8.1), the 496 gradient tensors within 3.0e-5
+  (median) and 1.6e-4 (worst) relative L2 error;
+- the same folder with peft on the safetensors release (`tools/lora_peft_check.py`): peft made
+  its 496 tensors and read them unchanged; logits within 1.4e-3 of the trainer's on the GGUF
+  file; loss 0.362226 (torch) against 0.362265; gradients within 9.4e-4 (median) and 3.1e-3
+  (worst);
+- the Q8_0 file with the same adapter: logits up to 9.0 away from the bf16 release's, gradients
+  41% off (median), as far as the safetensors release loaded with `--quant q8` is (8.9, 41%):
+  an 8-bit model with this adapter on this near-converged episode (loss 0.36) is another
+  function; the Q8_0 file against `--quant q8`: logits within 0.93, gradients 2.9e-2 (median).
+
 #### Larger and later checkpoints
 
 Qwen3.8-27B (`Qwen/Qwen3.8-27B`, safetensors: 64 layers of 5120, Gated DeltaNet layers of 48
@@ -815,9 +884,8 @@ dataset's short style, 3 of them equal to the dataset's output:
 (The adapter's circle area is 16 x 3.14. Exact match is not the measure for open-ended
 instructions: the held-out loss is.)
 
-Not checked: Metal or any GPU (training runs on the CPU only), the Qwen3.5 MoE models and GGUF
-files (both refused), episodes over 8,192 tokens, and whether an adapter trained on the Alpaca
-slice helps on anything but that format.
+Not checked: Metal or any GPU (training runs on the CPU only), episodes over 8,192 tokens, and
+whether an adapter trained on the Alpaca slice helps on anything but that format.
 
 ## Inkling-2
 
