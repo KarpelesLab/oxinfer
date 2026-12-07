@@ -17,6 +17,14 @@ fn tiny_dir(tag: &str, wide: bool) -> PathBuf {
     dir
 }
 
+/// [`crate::qwen::tiny::write`]'s MoE checkpoint (4 experts, 2 per token, a gated shared expert).
+fn tiny_moe_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("oxinfer-lora-train35-moe-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    crate::qwen::tiny::write(&dir, true, false).unwrap();
+    dir
+}
+
 fn load(dir: &Path) -> QwenModel<'static> {
     let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(dir, true).unwrap()));
     QwenModel::load(QwenConfig::load(dir).unwrap(), files, Quant::Bf16).unwrap()
@@ -97,7 +105,8 @@ fn all_targets() -> Vec<String> {
 
 /// A random adapter on every target with `B` nonzero.
 fn random_adapter(m: &QwenModel, seed: u64, layers: Option<&[usize]>) -> Adapter {
-    let mut ad = Adapter::new(m, 4, 8.0, &all_targets(), layers, seed).unwrap();
+    let targets: Vec<String> = m.target_names().iter().map(|s| s.to_string()).collect();
+    let mut ad = Adapter::new(m, 4, 8.0, &targets, layers, seed).unwrap();
     let mut rng = Rng::new(seed + 1);
     for md in &mut ad.mods {
         md.bt.iter_mut().for_each(|v| *v = (rng.unit() - 0.5) * 0.2);
@@ -218,18 +227,26 @@ fn targets_per_layer() {
 /// and over its cap, sequences over several chunks of the delta rule's kept states.
 #[test]
 fn gradients_match_finite_differences() {
-    fd_check(false);
+    fd_check(false, false);
 }
 
 /// The same with the value heads in GGUF's tiled order ([`tile`]).
 #[test]
 fn gradients_match_finite_differences_tiled() {
-    fd_check(true);
+    fd_check(true, false);
 }
 
-fn fd_check(tiled: bool) {
+/// The same on the MoE checkpoint: the gradient through the routed experts (frozen) and the
+/// routing weights, the shared expert's targets.
+#[test]
+fn gradients_match_finite_differences_moe() {
+    fd_check(false, true);
+}
+
+fn fd_check(tiled: bool, moe: bool) {
     for neg_clip in [4.0f32, 0.002] {
-        let dir = tiny_dir(&format!("fd{}{tiled}", neg_clip < 1.0), false);
+        let tag = format!("fd{}{tiled}", neg_clip < 1.0);
+        let dir = if moe { tiny_moe_dir(&tag) } else { tiny_dir(&tag, false) };
         let mut m = load(&dir);
         if tiled {
             tile(&mut m);
@@ -243,6 +260,10 @@ fn fd_check(tiled: bool) {
         ];
         let obj = Objective { neg_clip };
         let (_, g) = batch(&tr, &ad, &eps, obj, true);
+        if moe {
+            super::moe::fixed::record();
+            batch(&tr, &ad, &eps, obj, false);
+        }
         let mut rng = Rng::new(9);
         let (mut worst, mut sum) = (0f64, 0f64);
         let mut failed = Vec::new();
@@ -263,11 +284,16 @@ fn fd_check(tiled: bool) {
                         let mut a2 = ad.clone();
                         let p = if part == 0 { &mut a2.mods[i].a } else { &mut a2.mods[i].bt };
                         p.iter_mut().zip(&d).for_each(|(v, dv)| *v += k * h * dv);
+                        // MoE: the routing of the unshifted adapter.
+                        if moe {
+                            super::moe::fixed::replay();
+                        }
                         batch(&tr, &a2, &eps, obj, false).0
                     };
                     (8.0 * (shifted(1.0) - shifted(-1.0)) - (shifted(2.0) - shifted(-2.0))) / (12.0 * h as f64)
                 };
-                let rel = |fd: f64| (fd - analytic).abs() / fd.abs().max(analytic.abs());
+                // (Relative to 1e-4 at least: smaller derivatives are at the f32 loss's resolution.)
+                let rel = |fd: f64| (fd - analytic).abs() / fd.abs().max(analytic.abs()).max(1e-4);
                 let (fd1, fd2) = (fd_at(1e-2), fd_at(2.5e-3));
                 let mut err = rel(fd1).min(rel(fd2));
                 if err >= 5e-2 {
@@ -278,7 +304,7 @@ fn fd_check(tiled: bool) {
                 sum += err;
                 let name = format!(
                     "{} {}",
-                    module_name(ad.mods[i].layer, ad.mods[i].slot),
+                    m.module_name(ad.mods[i].layer, ad.mods[i].slot),
                     if part == 0 { "A" } else { "B" }
                 );
                 if rel(fd1) > 1e-2 {
@@ -290,10 +316,11 @@ fn fd_check(tiled: bool) {
             }
         }
         eprintln!(
-            "tiled {tiled}, cap {neg_clip}: {} directional derivatives, relative error mean {:.2e}, worst {worst:.2e}",
+            "tiled {tiled}, moe {moe}, cap {neg_clip}: {} directional derivatives, relative error mean {:.2e}, worst {worst:.2e}",
             2 * ad.mods.len(),
             sum / (2 * ad.mods.len()) as f64
         );
+        super::moe::fixed::off();
         assert!(failed.is_empty(), "cap {neg_clip}: {failed:#?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -501,5 +528,51 @@ fn gguf_value_head_order() {
         }
     }
     eprintln!("tiled: loss {lt} against {l}; gradients in Hugging Face's order within {worst:e} of the largest");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The MoE checkpoint: the trainer's forward is the model's, with and without an adapter on every
+/// target (the shared expert's included), and the adapter folder attached as `--lora` attaches it
+/// gives the trainer's logits (the shared expert's modules named as transformers' and the
+/// inference path's); the records kept or rebuilt give the same gradients.
+#[test]
+fn moe_forward_adapter_and_records() {
+    let dir = tiny_moe_dir("fwd");
+    let m = load(&dir);
+    let tr = Hybrid::new(&m, 0).unwrap();
+    let t = toks(2 * CHUNK + 7, 5);
+    let (ours, theirs) = (tr.logits(None, &t), model_logits(&m, &t));
+    let scale = theirs.iter().fold(0f32, |a, v| a.max(v.abs()));
+    let d = max_diff(&ours, &theirs);
+    eprintln!("moe: trainer forward against the model's: max |diff| {d:e} (logits up to {scale:.2})");
+    assert!(d <= 1e-4 * scale, "{d}");
+
+    let ad = random_adapter(&m, 3, None);
+    let names: Vec<String> = ad.mods.iter().map(|md| m.module_name(md.layer, md.slot)).collect();
+    assert!(names.contains(&"layers.0.mlp.shared_expert.gate_proj".to_string()), "{names:?}");
+    let folder = dir.join("ad");
+    ad.save(&m, &folder, "tiny").unwrap();
+    assert_eq!(Adapter::load(&m, &folder).unwrap().mods.len(), ad.mods.len());
+    let mut with = load(&dir);
+    let spec = crate::lora::LoraSpec::parse(folder.to_str().unwrap()).unwrap();
+    let attached = crate::lora::attach_specs(&mut with, &[spec], &dir, false).unwrap();
+    eprintln!("moe: {} modules attached ({} in the adapter)", attached[0].modules, ad.mods.len());
+    assert!(ad.mods.iter().any(|md| md.slot == EXP_GU) && ad.mods.iter().any(|md| md.slot == EXP_DOWN));
+    let (lg, lw) = (tr.logits(Some(&ad), &t), model_logits(&with, &t));
+    let (d, moved) = (max_diff(&lg, &lw), max_diff(&lg, &theirs));
+    eprintln!("moe: with the adapter attached: max |diff| {d:e}; the adapter moves the logits by {moved:.3}");
+    assert!(d <= 1e-4 * scale && moved > 100.0 * d, "{d} {moved}");
+
+    let eps = [episode("a", 9, 30, 1, 1.0), episode("b", 5, 11, 2, -0.7)];
+    let obj = Objective { neg_clip: 4.0 };
+    let mut again = Hybrid::new(&m, 0).unwrap();
+    again.record_limit = 0;
+    let (lk, gk) = batch(&tr, &ad, &eps, obj, true);
+    let (la, ga) = batch(&again, &ad, &eps, obj, true);
+    assert_eq!(lk, la);
+    for (a, b) in gk.iter().zip(&ga) {
+        assert_eq!(max_diff(&a.0, &b.0), 0.0);
+        assert_eq!(max_diff(&a.1, &b.1), 0.0);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

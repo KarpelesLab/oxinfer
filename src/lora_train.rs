@@ -69,17 +69,40 @@ const GDN_Z: usize = 8;
 const GDN_B: usize = 9;
 const GDN_A: usize = 10;
 const GDN_OUT: usize = 11;
+
+/// The targets of the Qwen3.5 / 3.6 MoE models: [`QWEN35_TARGETS`] (the MLP's three on the shared
+/// expert, `mlp.shared_expert.*`), then the routed experts' stacked parameters, each expert with
+/// an update of its own (PEFT's `target_parameters`, `mlp.experts.gate_up_proj` and
+/// `mlp.experts.down_proj`).
+pub const QWEN35_MOE_TARGETS: [&str; 14] = [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_b",
+    "in_proj_a",
+    "out_proj",
+    "experts.gate_up_proj",
+    "experts.down_proj",
+];
+const EXP_GU: usize = 12;
+const EXP_DOWN: usize = 13;
 /// The most targets a model class has.
-const MAX_SLOTS: usize = 12;
+const MAX_SLOTS: usize = 14;
 
 /// The module path of target `slot` in layer `l`, from `layers.` on.
 fn module_name(l: usize, slot: usize) -> String {
     let part = match slot {
         Q..=O => "self_attn",
-        GATE..=DOWN => "mlp",
+        GATE..=DOWN | EXP_GU.. => "mlp",
         _ => "linear_attn",
     };
-    format!("layers.{l}.{part}.{}", QWEN35_TARGETS[slot])
+    format!("layers.{l}.{part}.{}", QWEN35_MOE_TARGETS[slot])
 }
 
 /// What an adapter needs to know of the model class it is for: which linear layers of a decoder
@@ -111,6 +134,12 @@ pub trait Family {
     fn has(&self, _l: usize, _slot: usize) -> bool {
         true
     }
+    /// How many updates target `slot` of layer `l` stacks, one per expert of a stacked expert
+    /// parameter (PEFT's `target_parameters`: `lora_A` `[n * r, n_in]`, `lora_B` `[n_out, r * n]`);
+    /// 1 for a linear layer.
+    fn stacked(&self, _l: usize, _slot: usize) -> usize {
+        1
+    }
 }
 
 /// Whether `model` has Gated DeltaNet layers or gated attention (Qwen3.5 / 3.6 / 3.8): its
@@ -121,16 +150,26 @@ fn is_hybrid(model: &QwenModel) -> bool {
 
 impl Family for QwenModel<'_> {
     fn target_names(&self) -> &'static [&'static str] {
-        if is_hybrid(self) { &QWEN35_TARGETS } else { &TARGETS }
+        if self.layers.iter().any(|l| matches!(l.ffn, Ffn::Moe(_))) {
+            &QWEN35_MOE_TARGETS
+        } else if is_hybrid(self) {
+            &QWEN35_TARGETS
+        } else {
+            &TARGETS
+        }
     }
     fn n_layers(&self) -> usize {
         self.layers.len()
     }
-    fn dims(&self, _l: usize, slot: usize) -> (usize, usize) {
-        dims(self, slot)
+    fn dims(&self, l: usize, slot: usize) -> (usize, usize) {
+        dims(self, l, slot)
     }
     fn module_name(&self, l: usize, slot: usize) -> String {
-        module_name(l, slot)
+        // A MoE layer's MLP targets are its shared expert's projections.
+        match (&self.layers[l].ffn, slot) {
+            (Ffn::Moe(_), GATE..=DOWN) => format!("layers.{l}.mlp.shared_expert.{}", QWEN35_TARGETS[slot]),
+            _ => module_name(l, slot),
+        }
     }
     fn key_prefix(&self) -> &'static str {
         // Qwen3.5's releases are image-text models: the text model sits under `language_model`.
@@ -153,8 +192,18 @@ impl Family for QwenModel<'_> {
     fn has(&self, l: usize, slot: usize) -> bool {
         matches!(
             (&self.layers[l].mixer, slot),
-            (_, GATE..=DOWN) | (Mixer::Attn(_), Q..=O) | (Mixer::Gdn(_), GDN_QKV..=GDN_OUT)
-        )
+            (_, GATE..=DOWN | EXP_GU..=EXP_DOWN) | (Mixer::Attn(_), Q..=O) | (Mixer::Gdn(_), GDN_QKV..=GDN_OUT)
+        ) && match (&self.layers[l].ffn, slot) {
+            (Ffn::Moe(m), GATE..=DOWN) => m.shared.is_some(),
+            (Ffn::Moe(_), _) => true,
+            (Ffn::Dense(_), _) => slot < EXP_GU,
+        }
+    }
+    fn stacked(&self, l: usize, slot: usize) -> usize {
+        match (&self.layers[l].ffn, slot) {
+            (Ffn::Moe(m), EXP_GU..=EXP_DOWN) => m.experts.n_experts(),
+            _ => 1,
+        }
     }
 }
 
@@ -307,6 +356,9 @@ pub(crate) struct Module {
     pub(crate) a: Vec<f32>,
     /// `[r, n_out]`: B transposed, rows in the order the model stores the weight's rows.
     pub(crate) bt: Vec<f32>,
+    /// Updates stacked, one per expert ([`Family::stacked`]): `a` is then `[n_exp, r, n_in]` and
+    /// `bt` `[n_exp, r, n_out]`.
+    pub(crate) n_exp: usize,
 }
 
 /// A LoRA adapter over the trainer's targets: the one being trained, or an existing one read
@@ -421,15 +473,17 @@ impl Adapter {
         for &l in &layers {
             for &s in slots.iter().filter(|&&s| model.has(l, s)) {
                 let (n_out, n_in) = model.dims(l, s);
+                let n_exp = model.stacked(l, s);
                 let bound = 1.0 / (n_in as f32).sqrt();
-                let a = (0..rank * n_in).map(|_| (2.0 * rng.unit() - 1.0) * bound).collect();
+                let a = (0..n_exp * rank * n_in).map(|_| (2.0 * rng.unit() - 1.0) * bound).collect();
                 ad.push(Module {
                     layer: l,
                     slot: s,
                     n_in,
                     n_out,
                     a,
-                    bt: vec![0f32; rank * n_out],
+                    bt: vec![0f32; n_exp * rank * n_out],
+                    n_exp,
                 });
             }
         }
@@ -520,7 +574,30 @@ impl Adapter {
         });
         let r = self.rank;
         let mut modules = Vec::with_capacity(self.mods.len());
-        for m in &self.mods {
+        let mut stacked = Vec::new();
+        for m in self.mods.iter().filter(|m| m.n_exp > 1) {
+            // PEFT nests the wrappers of a module's stacked parameters in the model's order of
+            // the parameters: `gate_up_proj`'s inside (`experts.base_layer`) when `down_proj` is
+            // wrapped too.
+            let inner = m.slot == EXP_GU && self.at(m.layer, EXP_DOWN).is_some();
+            let key = format!(
+                "{}layers.{}.mlp.experts{}",
+                model.key_prefix(),
+                m.layer,
+                if inner { ".base_layer" } else { "" }
+            );
+            let (ne, n_out) = (m.n_exp, m.n_out);
+            let mut b = vec![0f32; n_out * r * ne];
+            for e in 0..ne {
+                for k in 0..r {
+                    for o in 0..n_out {
+                        b[o * r * ne + k * ne + e] = m.bt[(e * r + k) * n_out + o];
+                    }
+                }
+            }
+            stacked.push((key, [ne * r, m.n_in], m.a.clone(), [n_out, r * ne], b));
+        }
+        for m in self.mods.iter().filter(|m| m.n_exp == 1) {
             let rows = model.stored_rows(m.slot);
             let mut b = vec![0f32; m.n_out * r];
             for p in 0..m.n_out {
@@ -547,7 +624,18 @@ impl Adapter {
                 b,
             });
         }
-        crate::lora::write_peft(dir, &cfg, r, &modules)
+        if stacked.is_empty() {
+            return crate::lora::write_peft(dir, &cfg, r, &modules);
+        }
+        let mut cfg = cfg;
+        let (params, linear): (Vec<String>, Vec<String>) = self.targets().into_iter().partition(|t| t.starts_with("experts."));
+        cfg["target_modules"] = serde_json::json!(linear);
+        cfg["target_parameters"] = serde_json::json!(params.iter().map(|p| format!("mlp.{p}")).collect::<Vec<_>>());
+        for m in modules {
+            let (n_in, n_out) = (m.a.len() / r, m.b.len() / r);
+            stacked.push((m.key, [r, n_in], m.a, [n_out, r], m.b));
+        }
+        write_tensors(dir, &cfg, &stacked)
     }
 
     /// Reads back a PEFT folder whose modules are all among [`TARGETS`] of `model`'s layers, with
@@ -583,8 +671,16 @@ impl Adapter {
             let mut it = key.split('.').skip(1);
             let l: usize = it.next().and_then(|n| n.parse().ok()).with_context(|| format!("module {module}"))?;
             let rest: Vec<&str> = it.collect();
-            let slot = names.iter().position(|t| rest.last() == Some(t));
-            let slot = slot.filter(|&s| l < nl && model.module_name(l, s) == key && model.has(l, s));
+            let slot = if matches!(rest[..], ["mlp", "experts"] | ["mlp", "experts", "base_layer"]) {
+                // A stacked expert parameter, told by its input width (`[n * r, n_in]`).
+                let n_in = st.info(&format!("{module}.lora_A.weight")).and_then(|i| i.shape.get(1).copied());
+                [EXP_GU, EXP_DOWN]
+                    .into_iter()
+                    .find(|&s| l < nl && model.has(l, s) && n_in == Some(model.dims(l, s).1))
+            } else {
+                let slot = names.iter().position(|t| rest.last() == Some(t));
+                slot.filter(|&s| l < nl && model.module_name(l, s) == key && model.has(l, s))
+            };
             let slot = slot.with_context(|| format!("{}: the trainer has no module {module}", dir.display()))?;
             let e = found.entry((l, slot)).or_default();
             *(if is_a { &mut e.0 } else { &mut e.1 }) = Some(name.clone());
@@ -607,8 +703,44 @@ impl Adapter {
                 );
             };
             let (n_out, n_in) = model.dims(l, slot);
+            let n_exp = model.stacked(l, slot);
             let (a, ash) = tensor_f32(&st, &an)?;
             let (b, bsh) = tensor_f32(&st, &bn)?;
+            if n_exp > 1 {
+                if ash != [n_exp * rank, n_in] || bsh != [n_out, rank * n_exp] {
+                    bail!(
+                        "{}: {} is {bsh:?} x {ash:?}, expected [{n_out}, {}] x [{}, {n_in}]",
+                        dir.display(),
+                        model.module_name(l, slot),
+                        rank * n_exp,
+                        rank * n_exp
+                    );
+                }
+                let mut bt = vec![0f32; n_exp * rank * n_out];
+                for e in 0..n_exp {
+                    for k in 0..rank {
+                        for o in 0..n_out {
+                            bt[(e * rank + k) * n_out + o] = b[o * rank * n_exp + k * n_exp + e];
+                        }
+                    }
+                }
+                if !ad.slots.contains(&slot) {
+                    ad.slots.push(slot);
+                }
+                if !ad.layers.contains(&l) {
+                    ad.layers.push(l);
+                }
+                ad.push(Module {
+                    layer: l,
+                    slot,
+                    n_in,
+                    n_out,
+                    a,
+                    bt,
+                    n_exp,
+                });
+                continue;
+            }
             if ash != [rank, n_in] || bsh != [n_out, rank] {
                 bail!(
                     "{}: {} is {bsh:?} x {ash:?}, expected [{n_out}, {rank}] x [{rank}, {n_in}]",
@@ -649,6 +781,7 @@ impl Adapter {
                 n_out,
                 a,
                 bt,
+                n_exp: 1,
             });
         }
         ad.slots.sort_unstable();
@@ -668,9 +801,14 @@ impl Adapter {
     }
 }
 
-/// `(n_out, n_in)` of target `slot`.
-fn dims(model: &QwenModel, slot: usize) -> (usize, usize) {
+/// `(n_out, n_in)` of target `slot` of layer `l`.
+fn dims(model: &QwenModel, l: usize, slot: usize) -> (usize, usize) {
     let c = &model.cfg;
+    // The MLP's width: a dense one's, a MoE's shared expert's.
+    let inter = match &model.layers[l].ffn {
+        Ffn::Dense(m) => m.inter,
+        Ffn::Moe(m) => m.shared.as_ref().map_or(0, |s| s.inter),
+    };
     let (h, qw, kvw) = (
         c.hidden_size,
         c.num_attention_heads * c.head_dim,
@@ -684,13 +822,53 @@ fn dims(model: &QwenModel, slot: usize) -> (usize, usize) {
         Q => (qw, h),
         K | V => (kvw, h),
         O => (h, qw),
-        GATE | UP => (c.intermediate_size, h),
-        DOWN => (h, c.intermediate_size),
+        GATE | UP => (inter, h),
+        DOWN => (h, inter),
         GDN_QKV => (conv, h),
         GDN_Z => (vd, h),
         GDN_B | GDN_A => (c.linear_num_value_heads, h),
-        _ => (h, vd),
+        GDN_OUT => (h, vd),
+        // A routed expert's: `gate_up_proj` (gate rows, then up rows) and `down_proj`.
+        _ => {
+            let mi = match &model.layers[l].ffn {
+                Ffn::Moe(m) => m.experts.inter,
+                Ffn::Dense(_) => 0,
+            };
+            if slot == EXP_GU { (2 * mi, h) } else { (h, mi) }
+        }
     }
+}
+
+/// Writes the PEFT folder `dir`: `adapter_config.json` and `adapter_model.safetensors` (f32) with
+/// `{key}.lora_A.weight` / `{key}.lora_B.weight` of each `(key, A's shape, A, B's shape, B)`.
+#[allow(clippy::type_complexity)]
+fn write_tensors(dir: &Path, cfg: &serde_json::Value, mods: &[(String, [usize; 2], Vec<f32>, [usize; 2], Vec<f32>)]) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    std::fs::write(dir.join("adapter_config.json"), serde_json::to_vec_pretty(cfg)?)?;
+    let mut header = serde_json::Map::new();
+    header.insert("__metadata__".into(), serde_json::json!({"format": "pt"}));
+    let mut data: Vec<u8> = Vec::new();
+    for (key, ash, a, bsh, b) in mods {
+        for (suffix, shape, vals) in [("lora_A", ash, a), ("lora_B", bsh, b)] {
+            debug_assert_eq!(shape[0] * shape[1], vals.len());
+            let start = data.len();
+            data.extend(vals.iter().flat_map(|x| x.to_le_bytes()));
+            header.insert(
+                format!("{key}.{suffix}.weight"),
+                serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+            );
+        }
+    }
+    let mut h = serde_json::to_string(&serde_json::Value::Object(header))?.into_bytes();
+    while !h.len().is_multiple_of(8) {
+        h.push(b' ');
+    }
+    let mut out = Vec::with_capacity(8 + h.len() + data.len());
+    out.extend_from_slice(&(h.len() as u64).to_le_bytes());
+    out.extend_from_slice(&h);
+    out.extend_from_slice(&data);
+    let path = dir.join("adapter_model.safetensors");
+    std::fs::write(&path, out).with_context(|| path.display().to_string())
 }
 
 /// The adapter row the model stores at each row of target `slot`'s weight, when the checkpoint

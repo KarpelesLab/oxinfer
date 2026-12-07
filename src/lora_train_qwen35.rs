@@ -26,6 +26,9 @@
 use super::*;
 use crate::qwen::{Attn, Gdn};
 
+#[path = "lora_train_moe.rs"]
+mod moe;
+
 /// Tokens between the delta rule states the backward keeps (fewer in tests, for sequences over
 /// several chunks).
 const CHUNK: usize = if cfg!(test) { 8 } else { 64 };
@@ -112,9 +115,36 @@ enum MixT {
 
 struct LayerT {
     mix: MixT,
-    gate: Lin<'static>,
-    up: Lin<'static>,
-    down: Lin<'static>,
+    ffn: FfnT,
+}
+
+/// The transposed frozen weights of a layer's MLP: a dense one's, or a MoE's shared expert's
+/// (`gate`, `up`, `down`; the routed experts are read as stored, [`moe::backward`]).
+enum FfnT {
+    Dense {
+        gate: Lin<'static>,
+        up: Lin<'static>,
+        down: Lin<'static>,
+    },
+    Moe {
+        shared: Option<[Lin<'static>; 3]>,
+    },
+}
+
+impl FfnT {
+    fn bytes(&self) -> usize {
+        match self {
+            FfnT::Dense { gate, up, down } => gate.bytes() + up.bytes() + down.bytes(),
+            FfnT::Moe { shared } => shared.iter().flatten().map(|l| l.bytes()).sum(),
+        }
+    }
+}
+
+/// What the backward of a layer's MLP reads: a dense one's gate and up outputs and activation, or
+/// a MoE's record.
+enum FfnRec {
+    Dense { g: Vec<f32>, u: Vec<f32>, act: Vec<f32> },
+    Moe(Box<moe::MoeRec>),
 }
 
 /// What the backward of a full-attention mixer reads.
@@ -160,9 +190,7 @@ struct Rec {
     mix: MixRec,
     x_mid: Vec<f32>,
     hn2: Vec<f32>,
-    g: Vec<f32>,
-    u: Vec<f32>,
-    act: Vec<f32>,
+    ffn: FfnRec,
     /// `A x` of each adapted target.
     lora_u: [Option<Vec<f32>>; MAX_SLOTS],
 }
@@ -341,7 +369,6 @@ impl<'m, 'a> Hybrid<'m, 'a> {
             (c.attention_multiplier.is_some(), "an attention multiplier"),
             (c.qk_norm_full(), "per-layer query / key norms"),
             (c.lightning, "lightning attention"),
-            (c.num_experts.is_some(), "mixture-of-experts MLPs (Qwen3.5 MoE)"),
             (!matches!(c.mlp_act(), crate::moe::Act::Silu), "an MLP activation other than SiLU"),
             (!c.suppress_tokens.is_empty(), "suppressed tokens"),
         ];
@@ -356,9 +383,11 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         }
         let attached = |ls: &[&Lin]| ls.iter().any(|w| w.has_lora());
         for (l, layer) in model.layers.iter().enumerate() {
-            let Ffn::Dense(mlp) = &layer.ffn else {
-                bail!("LoRA training does not cover this model: layer {l} has a mixture-of-experts MLP");
-            };
+            if let Ffn::Moe(m) = &layer.ffn
+                && let Some(why) = moe::unsupported(m)
+            {
+                bail!("LoRA training does not cover this model: layer {l}'s mixture of experts has {why}");
+            }
             if layer.post.is_some() || c.postnorm_scales(l).is_some() {
                 bail!("LoRA training does not cover this model: layer {l} has post norms");
             }
@@ -372,7 +401,7 @@ impl<'m, 'a> Hybrid<'m, 'a> {
                 Mixer::Gdn(g) => vec![&g.qkv, &g.z, &g.b, &g.a, &g.out],
                 _ => bail!("LoRA training does not cover this model: layer {l} is lightning attention or a convolution"),
             };
-            if attached(&lins) || attached(&[&mlp.gate, &mlp.up, &mlp.down]) {
+            if attached(&lins) || attached(&layer.ffn.lins()) {
                 bail!("the model has LoRA adapters attached: train on the base model");
             }
         }
@@ -385,7 +414,6 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         let sh = shape(model);
         let mut wt = Vec::new();
         for (l, layer) in model.layers.iter().enumerate().skip(first) {
-            let Ffn::Dense(mlp) = &layer.ffn else { unreachable!() };
             let below = l > first;
             let mix = match &layer.mixer {
                 Mixer::Attn(at) => MixT::Attn {
@@ -411,12 +439,24 @@ impl<'m, 'a> Hybrid<'m, 'a> {
                 },
                 _ => unreachable!("checked above"),
             };
-            wt.push(LayerT {
-                mix,
-                gate: transpose(&mlp.gate, mlp.inter, h)?,
-                up: transpose(&mlp.up, mlp.inter, h)?,
-                down: transpose(&mlp.down, h, mlp.inter)?,
-            });
+            let ffn = match &layer.ffn {
+                Ffn::Dense(mlp) => FfnT::Dense {
+                    gate: transpose(&mlp.gate, mlp.inter, h)?,
+                    up: transpose(&mlp.up, mlp.inter, h)?,
+                    down: transpose(&mlp.down, h, mlp.inter)?,
+                },
+                Ffn::Moe(m) => FfnT::Moe {
+                    shared: match &m.shared {
+                        Some(s) => Some([
+                            transpose(&s.gate, s.inter, h)?,
+                            transpose(&s.up, s.inter, h)?,
+                            transpose(&s.down, h, s.inter)?,
+                        ]),
+                        None => None,
+                    },
+                },
+            };
+            wt.push(LayerT { mix, ffn });
         }
         let head_t = transpose(&model.lm_head, c.vocab_size, h)?;
         let transposed_bytes = wt
@@ -426,7 +466,7 @@ impl<'m, 'a> Hybrid<'m, 'a> {
                     MixT::Attn { qkv, o } => qkv.iter().flatten().map(|l| l.bytes()).sum::<usize>() + o.bytes(),
                     MixT::Gdn { ins, out } => ins.iter().flatten().map(|l| l.bytes()).sum::<usize>() + out.bytes(),
                 };
-                mix + w.gate.bytes() + w.up.bytes() + w.down.bytes()
+                mix + w.ffn.bytes()
             })
             .sum::<usize>()
             + head_t.bytes();
@@ -470,33 +510,36 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         add_inplace(x, &y);
         let x_mid = if record { x.to_vec() } else { Vec::new() };
 
-        let Ffn::Dense(mlp) = &layer.ffn else { unreachable!() };
-        let inter = mlp.inter;
         let mut hn2 = vec![0f32; t * h];
         rmsnorm_f32w_rows(x, h, &layer.ln_post, eps, &mut hn2);
-        let mut g = vec![0f32; t * inter];
-        let mut u = vec![0f32; t * inter];
-        linear_multi(&mut [(&mlp.gate, inter, &mut g[..]), (&mlp.up, inter, &mut u[..])], h, &hn2, t);
-        for (slot, y) in [(GATE, &mut g), (UP, &mut u)] {
-            if let Some(m) = module(slot) {
-                lora_u[slot] = Some(lora_fwd(m, r, s, &hn2, t, y));
+        let ffn = match &layer.ffn {
+            Ffn::Dense(mlp) => {
+                let inter = mlp.inter;
+                let mut g = vec![0f32; t * inter];
+                let mut u = vec![0f32; t * inter];
+                linear_multi(&mut [(&mlp.gate, inter, &mut g[..]), (&mlp.up, inter, &mut u[..])], h, &hn2, t);
+                for (slot, y) in [(GATE, &mut g), (UP, &mut u)] {
+                    if let Some(m) = module(slot) {
+                        lora_u[slot] = Some(lora_fwd(m, r, s, &hn2, t, y));
+                    }
+                }
+                let mut act = g.clone();
+                silu_mul(&mut act, &u);
+                linear(&mlp.down, h, inter, &act, t, &mut y);
+                if let Some(m) = module(DOWN) {
+                    lora_u[DOWN] = Some(lora_fwd(m, r, s, &act, t, &mut y));
+                }
+                FfnRec::Dense { g, u, act }
             }
-        }
-        let mut act = g.clone();
-        silu_mul(&mut act, &u);
-        linear(&mlp.down, h, inter, &act, t, &mut y);
-        if let Some(m) = module(DOWN) {
-            lora_u[DOWN] = Some(lora_fwd(m, r, s, &act, t, &mut y));
-        }
+            Ffn::Moe(m) => FfnRec::Moe(Box::new(moe::forward(m, &hn2, t, h, (r, s, &module), &mut lora_u, &mut y))),
+        };
         add_inplace(x, &y);
         record.then_some(Rec {
             hn,
             mix,
             x_mid,
             hn2,
-            g,
-            u,
-            act,
+            ffn,
             lora_u,
         })
     }
@@ -738,12 +781,21 @@ impl<'m, 'a> Hybrid<'m, 'a> {
     fn record_bytes(&self, from: usize, t: usize) -> usize {
         let c = &self.model.cfg;
         let sh = shape(self.model);
-        let (h, inter) = (c.hidden_size, c.intermediate_size);
+        let h = c.hidden_size;
         let (qw, kvw) = (c.num_attention_heads * c.head_dim, c.num_key_value_heads * c.head_dim);
         let attn = 2 * qw + 2 * kvw + 4 * qw;
         let gdn = 3 * sh.conv_dim() + 3 * sh.value_dim() + 2 * sh.nv + (sh.nv * sh.hdk * sh.hdv).div_ceil(CHUNK);
-        let per_layer = 3 * h + 3 * inter + attn.max(gdn);
-        4 * t * per_layer * (self.model.layers.len() - from)
+        let per_layer = 4 * (3 * h + attn.max(gdn));
+        self.model.layers[from..]
+            .iter()
+            .map(|l| {
+                let ffn = match &l.ffn {
+                    Ffn::Dense(mlp) => 4 * 3 * mlp.inter,
+                    Ffn::Moe(m) => moe::record_bytes_per_token(m, h),
+                };
+                t * (per_layer + ffn)
+            })
+            .sum()
     }
 
     /// The logits `[t, vocab]` of `tokens` with adapter `ad` (None: the base model).
@@ -833,8 +885,6 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         let eps = c.rms_norm_eps as f32;
         let wt = &self.wt[l - self.first];
         let (r, s) = (ad.rank, ad.scale());
-        let Ffn::Dense(mlp) = &layer.ffn else { unreachable!() };
-        let inter = mlp.inter;
         let grads = std::cell::RefCell::new(grads);
         let back = |slot: usize, x: &[f32], gy: &[f32], gx: Option<&mut [f32]>| {
             if let (Some(i), Some(u)) = (ad.index[l][slot], &rec.lora_u[slot]) {
@@ -842,35 +892,52 @@ impl<'m, 'a> Hybrid<'m, 'a> {
             }
         };
 
-        // ---- MLP: x = x_mid + down(silu(gate(hn2)) * up(hn2)) ----
+        // ---- the MLP: x = x_mid + mlp(hn2) ----
         let span = timing::span(3);
         let mut tmp = vec![0f32; t * h];
-        let mut g_act = vec![0f32; t * inter];
-        linear(&wt.down, inter, h, gx, t, &mut g_act);
-        back(DOWN, &rec.act, gx, Some(&mut g_act));
-        let mut g_g = vec![0f32; t * inter];
-        let mut g_u = g_act;
-        {
-            let chunk = 4096;
-            let up = SendPtr(g_u.as_mut_ptr());
-            for_chunks(&mut g_g, chunk, true, |ci, gg| {
-                let o = ci * chunk;
-                // SAFETY: each task owns the same range of `g_u` as its chunk of `g_g`.
-                let gu = unsafe { std::slice::from_raw_parts_mut(up.get().add(o), gg.len()) };
-                for i in 0..gg.len() {
-                    let (x, u, ga) = (rec.g[o + i], rec.u[o + i], gu[i]);
-                    let sg = 1.0 / (1.0 + fast_exp(-x));
-                    gg[i] = ga * u * sg * (1.0 + x * (1.0 - sg));
-                    gu[i] = ga * x * sg;
+        let g_hn = match (&layer.ffn, &rec.ffn, &wt.ffn) {
+            (Ffn::Dense(mlp), FfnRec::Dense { g, u, act }, FfnT::Dense { gate, up, down }) => {
+                let inter = mlp.inter;
+                let mut g_act = vec![0f32; t * inter];
+                linear(down, inter, h, gx, t, &mut g_act);
+                back(DOWN, act, gx, Some(&mut g_act));
+                let mut g_g = vec![0f32; t * inter];
+                let mut g_u = g_act;
+                {
+                    let chunk = 4096;
+                    let up = SendPtr(g_u.as_mut_ptr());
+                    for_chunks(&mut g_g, chunk, true, |ci, gg| {
+                        let o = ci * chunk;
+                        // SAFETY: each task owns the same range of `g_u` as its chunk of `g_g`.
+                        let gu = unsafe { std::slice::from_raw_parts_mut(up.get().add(o), gg.len()) };
+                        for i in 0..gg.len() {
+                            let (x, u, ga) = (g[o + i], u[o + i], gu[i]);
+                            let sg = 1.0 / (1.0 + fast_exp(-x));
+                            gg[i] = ga * u * sg * (1.0 + x * (1.0 - sg));
+                            gu[i] = ga * x * sg;
+                        }
+                    });
                 }
-            });
-        }
-        let mut g_hn = vec![0f32; t * h];
-        linear(&wt.gate, h, inter, &g_g, t, &mut g_hn);
-        linear(&wt.up, h, inter, &g_u, t, &mut tmp);
-        add_inplace(&mut g_hn, &tmp);
-        back(GATE, &rec.hn2, &g_g, Some(&mut g_hn));
-        back(UP, &rec.hn2, &g_u, Some(&mut g_hn));
+                let mut g_hn = vec![0f32; t * h];
+                linear(gate, h, inter, &g_g, t, &mut g_hn);
+                linear(up, h, inter, &g_u, t, &mut tmp);
+                add_inplace(&mut g_hn, &tmp);
+                back(GATE, &rec.hn2, &g_g, Some(&mut g_hn));
+                back(UP, &rec.hn2, &g_u, Some(&mut g_hn));
+                g_hn
+            }
+            (Ffn::Moe(m), FfnRec::Moe(mr), FfnT::Moe { shared }) => {
+                // The routed experts' updates: their gradients written by expert, in place.
+                let exp = [EXP_GU, EXP_DOWN].map(|slot| {
+                    ad.index[l][slot].map(|i| {
+                        let mut g = grads.borrow_mut();
+                        (&ad.mods[i], SendPtr(g[i].0.as_mut_ptr()), SendPtr(g[i].1.as_mut_ptr()))
+                    })
+                });
+                moe::backward(m, mr, shared.as_ref(), &rec.hn2, gx, t, h, &back, (r, s, exp))
+            }
+            _ => unreachable!("the record is of the layer's MLP"),
+        };
         rms_back_rows(&rec.x_mid, h, &layer.ln_post, eps, &g_hn, &mut tmp);
         add_inplace(gx, &tmp);
 
