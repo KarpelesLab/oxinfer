@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.36](https://github.com/KarpelesLab/oxinfer/compare/v0.0.35...v0.0.36) - 2026-12-07
+
+### Added
+
+- *(cli)* oxinfer lora-train trains Qwen3.5 adapters
+- *(lora-train)* LoRA gradients for Qwen3.5 through its Gated DeltaNet layers
+- *(qwen4)* MTP drafts on the device for Qwen4-Exp
+- *(cluster)* a loaded model moves to a much faster member once it is free
+- *(cluster)* a request another member sent may move on
+- *(cluster)* members measure their GPU's memory bandwidth
+
+### Fixed
+
+- *(cluster)* a copy that has answered nothing is not taken for 10 tok/s
+- *(lora-train)* a quantized base's transposed weights in bf16, not f32
+- *(vulkan)* the device probe lists the devices in a child process on Linux
+- *(longcat-avatar)* no subtract overflow for single clips of 13 frames or fewer
+- *(cluster)* a model moves only when the move pays for its load
+- *(cluster)* a member busy all the time publishes its GPU bandwidth
+- *(cluster)* a join to a member that is down is kept and completes
+- *(lora-train)* attention gradients independent of the pool's size
+- *(spec)* MTP's cost policy prices rounds as they run
+- *(spec)* DSpark's cost policy no longer locks a length out
+- *(cuda)* Inkling's pass graphs are built, not captured from the stream
+- *(vulkan)* the device probe no longer races the process's exit
+- *(cluster)* measure the GPU once the server runs on it
+- *(cluster)* a busy HTTP port is not dialed as the cluster port
+- *(cluster)* a node that joins keeps the member at once
+
+### Other
+
+- *(performance)* CPU attention on the M3 Ultra, the NEON softmax, SAM, the tower beside CUDA
+- *(vision)* the Qwen tower's NEON attention beside CUDA too
+- *(attn)* f32 value slices of a whole 128-byte line on Apple's cores
+- *(vision)* NEON softmax step 8 query vectors at a time, cheaper exponential
+- *(cluster)* the waiting requests' run again with the fresh copy's fix
+- *(cluster)* a test cluster of four machines on one LAN
+- *(cluster)* OXINFER_CLUSTER_GPU_BUSY shortens the busy GPU watch for a run
+- *(learning)* Qwen3.5 training against PyTorch and peft, aarch64, long episodes, q8 / q4, 27B, Alpaca
+- *(lora-train)* qwen35_train takes --quant, generates multi-line replies
+- *(lora-train)* attention's backward in a query pass and a key-block pass
+- *(lora-train)* Qwen3.5 gradients and adapters against PyTorch and peft
+- *(cluster)* the burst of forwarded requests waits up to 300 s for an answer (the 90 s read timeout ran out on the 4-core Windows runner: status 0 after 91.9 s)
+- --idle-shutdown MIN (idle_shutdown_min; library, C API, config): the listeners stop after MIN minutes with no model loaded or loading, no model request in flight and no download / load / video job, counted from the start or from when the last of these ended (the last model's unload); requests without a model do not count; oxi_server_wait blocks until the server stops, Running::is_stopped
+- org/name:QUANT fetches a split model's n-gram part from a folder below the parts (ISTA-DASLab's Qwen4-35B-A3B GSQ-RCO builds ship every build's second part once as ngram/*-BF16.gguf and *-Q8_0.gguf): the table already in the cache, else the smallest, linked under the part's name; IQ2_S runs whole on CUDA (RTX PRO 6000: 110-153 tok/s decode) and at 19 tok/s on the CPU
+- *(qwen4)* multi-token kernels, MTP and start-up, measured
+- *(spec)* CUDA verification prior from the new multi-token kernels
+- *(qwen)* Qwen4's experts go up while the plans build their graphs
+- *(cli)* a faster exit after a Qwen-family reply
+- *(cuda)* int8 multi-token matvecs unpack each weight block once
+- *(cuda)* multi-token matvecs read each weight once per step
+- *(performance)* decode attention on aarch64, the tower attention's exponential
+- *(vision)* fused exponential in the tower attention, and the kernel on NEON
+- *(attn)* NEON half caches and AVX-512 values in decode attention
+- *(cuda)* the freed-memory test's load check takes the unload check's margin
+- *(qwen4)* llama.cpp's distance is the model's own rounding sensitivity
+- *(decode-kl)* compare with llama.cpp's logits at the same positions
+- *(cluster)* GPU bandwidth measured on the DGX Spark and the M3 Ultra
+- *(cluster)* models and requests move between separate processes
+- *(learning)* training Qwen3.5 adapters with oxinfer lora-train
+- *(lora-train)* the record budget follows the machine's memory
+- *(lora-train)* Qwen3.5 episodes keep their layer records when they fit
+- *(lora-train)* the Qwen3.5 delta rule's backward on the vector kernels
+- *(qwen)* the tower's attention time since the AVX-512 softmax
+- *(cpu)* clippy on the attention bench and the 16-key score kernel
+- *(perf)* x86-64 CPU long-context decode attention
+- *(cpu)* decode attention scores 16 keys at a time on AVX-512
+- *(cpu)* decode attention scores the cache by contiguous blocks of positions
+- *(perf)* the towers' attention kernel, round 2
+- *(vision)* the tower attention's softmax on AVX-512 intrinsics, 64-query tiles
+- *(platforms)* DSpark and MTP cost policies, measured
+- *(spec)* a measured CUDA prior for verification costs
+- *(qwen4)* CUDA MTP on the device, batched verification, start-up
+- *(cuda)* upload a plan's GGUF experts in one allocation, page-locked
+- *(cuda)* one launch per op for all tokens of a multi-token step
+- *(cuda)* Qwen3.5 / 3.6 MoE and Gemma 4 26B-A4B GGUF decoding checked
+- *(cluster)* a restarted member's store is read before it starts
+
 ## [0.0.35](https://github.com/KarpelesLab/oxinfer/compare/v0.0.34...v0.0.35) - 2026-12-05
 
 ### Other
