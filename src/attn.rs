@@ -597,7 +597,7 @@ pub(crate) fn attend_shared<'v, T: KvElem>(
     // is read once per 4 heads, from a near cache).
     let (mut cw, mut hb) = (vw.min(64), heads);
     while units * vw.div_ceil(cw) * heads.div_ceil(hb) < 2 * threads {
-        if cw > 16 {
+        if cw > min_value_slice::<T>() {
             cw /= 2;
         } else if hb > 4 {
             hb = hb.div_ceil(2).next_multiple_of(4);
@@ -644,6 +644,19 @@ pub(crate) fn attend_shared<'v, T: KvElem>(
     });
     #[cfg(test)]
     lap(2);
+}
+
+/// The narrowest column slice of the value phase of [`attend_shared`]: 16 columns, but 32 for
+/// `f32` values on Apple's cores, whose cache lines are 128 bytes: a 16-column slice there is half
+/// a line, which two tasks fetch (M3 Ultra, Llama-3.2-1B shapes at 4096 keys: the f32 value
+/// phase 1.96-2.05 -> 1.70-1.87 ms; half values, whose 32 or 64 columns took the same time as
+/// 16, keep 16). Each column's sum keeps its order: the same bits.
+fn min_value_slice<T: KvElem>() -> usize {
+    if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) && std::mem::size_of::<T>() == 4 {
+        32
+    } else {
+        16
+    }
 }
 
 /// Nanoseconds spent in each phase of [`attend_shared`] (tests' benches).
