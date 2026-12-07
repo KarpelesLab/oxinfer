@@ -196,9 +196,15 @@ the time (28 s of the 0.8B tower's 38 s in a quieter run; since the AVX-512 soft
 would need an attention that streams the keys, which this path does not have. More in
 [Performance](performance.md#vision-encoders-on-an-x86-64-cpu).
 
-On aarch64 the same kernel runs on NEON when no GPU is active (`--cpu`, or no accelerator): on a
-DGX Spark the 0.8B tower took 133.8 / 132.6 s at 4000x3000 with the previous chunked attention and
-71.4 / 70.8 s with it, its features byte-identical to the x86-64 kernel's.
+On aarch64 the same kernel runs on NEON when no GPU is active (`--cpu`, or no accelerator) and
+beside CUDA, not beside Metal: on a DGX Spark the 0.8B tower took 133.8 / 132.6 s at 4000x3000
+with the previous chunked attention and 71.4 / 70.8 s with it, its features byte-identical to the
+x86-64 kernel's; with a cheaper NEON softmax since, 67.5 / 67.8 s with `--cpu` and 60.6 / 61.2 s
+beside CUDA's linear layers, where CUDA's own attention took 146.4 / 144.8 s. On an M3 Ultra
+`--cpu` took 68.4 / 68.2 s (whole runs) with the chunked attention and 42.0 / 41.8 s with the
+kernel (40.5 to 41.3 s for the tower since); with Metal the tower took 13.1 / 13.2 s on Metal's
+attention and 37.5 / 37.7 s on the kernel, so Metal keeps its own. More in
+[Performance](performance.md).
 
 ## Qwen3.8-27B-Heretic and its packagings
 

@@ -4452,6 +4452,28 @@ prefetching 16 to 128 rows ahead (within the noise, also on the Spark, where blo
 took 4.48-4.59 ms against 2.74-2.92). What is left is unchanged: the value phase cannot split
 the keys without ending the bit equality described above.
 
+#### CPU decode attention on the M3 Ultra (December 2026)
+
+The same bench on a Mac Studio (M3 Ultra, 24 performance and 8 efficiency cores; a live cluster
+member ran on it meanwhile), ms a step (median of 40), builds alternated, 3 to 4 rounds each:
+
+| cache | before the NEON half caches (`0a5230e`) | with them (`85957a8`) | f32 slices of 32 columns |
+|---|---|---|---|
+| f16 | 5.22-5.30 | 3.13-3.24 | 3.04-3.21 (unchanged: 16 columns) |
+| f32 | 3.57-3.63 | 3.40-3.55 | 3.26-3.31 |
+
+- **The half caches** do on the M3 what they did on the Spark: f16 scores 1.42-1.60 -> 1.16-1.19
+  ms, values 3.46-3.58 -> 1.71-1.78.
+- **f32 value slices of a whole line** (`attn::min_value_slice`, Apple aarch64 only). The value
+  phase splits the columns down to slices of 16, 64 bytes of f32, half of an Apple core's
+  128-byte cache line, so two tasks fetch each line. Stopping f32 slices at 32 columns: values
+  1.99-2.05 -> 1.67-1.77 ms. Half values of 32 or 64 columns (64 or 128 bytes) took 2.92-3.00
+  and 2.84-2.95 ms against 2.66-3.03 at 16 (5 rounds), within the noise, so they keep 16; on the
+  Spark (64-byte lines) 32-column f32 slices were slower (5.00-6.49 against 4.77-5.32 ms, a
+  loaded machine), so only Apple's cores take them.
+
+The checksums are equal in every build (each column's sum keeps its key order).
+
 #### Inkling-2-Mini decoding on Metal (November 2026)
 
 The goal of this round was the 125 tok/s of decoding (and 1750 of prefill) reported for
@@ -7058,6 +7080,70 @@ byte-identical to the 9970X's; the chunked attention the Spark took before was u
 9.3e-5) from them. With the attention near the products' limit, what is left of the tower's
 time is in the kernel's multi-core rate (about 1.3 ns a pair per core on 32 threads against
 0.88 on one, on a shared machine) and the tower's linear layers.
+
+### The towers' attention kernel, round 4: the NEON softmax, the M3 Ultra, SAM and CUDA (December 2026)
+
+**The NEON softmax step.** On one X925 core the softmax step was 0.50 ns of 2.15 ns a pair
+(23%). It kept the maxima and sums of all 16 query vectors of a block live down the block's keys:
+with the exponential's constants that is more than NEON's 32 registers. It now takes 8 vectors at
+a time (`arm::G`; 4 vectors: 0.43 ns). The exponential (`arm::exp4`) rounds the multiple of ln 2
+by adding 1.5 * 2^23 instead of `FRINTN`, and adds the integer to the polynomial's exponent bits
+instead of building the power of two with `FCVTZS` and multiplying (4 vectors: 0.41 ns; then 2
+vectors 0.46, 8 vectors 0.39), and clamps below only, the step's arguments being at most 0 (8
+vectors: 0.37): 14 operations against 16 and two conversions. Both give `exp_fma`'s bits (the
+sweep of `softmax_block_matches_portable_bitwise`, for arguments up to 88 on NEON), so the
+outputs are unchanged and still equal to the AVX-512 kernel's. Builds alternated, ns a query-key
+pair (`vision_attn::tests::bench_stages`, 128 queries x 4096 keys of 64 channels, pinned with
+`taskset` on the Spark) and seconds:
+
+| | before | after |
+|---|---|---|
+| DGX Spark, one X925 core: softmax / total | 0.50-0.51 / 2.15-2.17 | 0.37-0.38 / 2.01-2.03 |
+| DGX Spark, one A725 core: softmax / total | 1.71 / 7.55 | 1.30 / 7.15 |
+| M3 Ultra, one core: softmax / total | 0.376-0.378 / 2.46 | 0.346-0.348 / 2.43 |
+| kernel, 47000 tokens x 12 heads: DGX Spark, 20 threads (s; load 4 to 15) | 4.66-4.85 | 4.45-4.55 |
+| kernel, the same: M3 Ultra (s) | 2.87-2.90 | 2.84-2.87 |
+| Qwen3.5-0.8B tower, 4000x3000, `qwen_tower_dump --cpu`: DGX Spark (s, the tower line) | 70.7 / 71.3 | 67.5 / 67.8 |
+| the same: M3 Ultra (s) | 42.3 / 42.3 | 41.3 / 40.5 |
+
+The two products are now most of the time: on the X925 0.80 + 0.85 of the 2.0 ns.
+
+**The M3 Ultra.** The tower with `--cpu`, the build before the NEON kernel (`0a5230e`, the chunked
+attention on the CPU) against the one with it (`85957a8`), whole runs of `qwen_tower_dump`
+alternated: 68.4 / 68.2 -> 42.0 / 41.8 s. The M3 Ultra did not need other blocking for this
+kernel: its softmax step took 0.38 ns with 16 vectors, 0.37 with 4 and 0.36 with 8 (the same
+exponential, both clamps), less of a change than on the X925, and its products run at 1.04 ns a
+pair each (the X925: 0.80 and 0.85), so it takes the same code. Its features are byte-identical
+between the builds of this round, and differ from the Spark's by at most 5.9e-4 (rms 2.0e-6; the
+same pixels): the kernel's bench checksums are equal on both machines, so the difference is in
+the tower's other layers. The previous chunked attention was up to 4.4e-2 (rms 9.3e-5) from the
+kernel there too.
+
+**SAM's attention** (`unlimited_ocr::tests::sam_attention_bench`: the 128 x 128 global grid and 100
+windows of 14 x 14, 12 heads, with the relative positions), the previous path
+(`OXINFER_SAM_ATTN_REF=1`: per grid and head, the whole score matrix) against the kernel, steady
+runs, s:
+
+| | previous path | NEON kernel (round 3) | this round |
+|---|---|---|---|
+| DGX Spark, global 128 x 128 | 8.42-9.80 | 0.62-0.64 | 0.59-0.60 |
+| DGX Spark, 100 windows | 0.149-0.154 | 0.045-0.048 | 0.048-0.051 |
+| M3 Ultra, global 128 x 128 | 1.38-1.45 | 0.376-0.391 | 0.373-0.397 |
+| M3 Ultra, 100 windows | 0.168-0.188 | 0.0117-0.0135 | 0.0115-0.017 |
+
+**With an accelerator.** On aarch64 the Qwen tower took the kernel only when no GPU was active.
+`qwen_tower_dump` on the 4000x3000 image (the tower line, s):
+
+| | the GPU's attention | the CPU kernel beside the GPU's linear layers | `--cpu` |
+|---|---|---|---|
+| DGX Spark, CUDA | 146.4 / 144.8 | 62.3 / 62.3 | 67.5 / 67.8 |
+| M3 Ultra, Metal | 13.1 / 13.2 (the first run 26.7 s in all: the shaders' compilation) | 37.7 / 37.5 | 41.3 / 40.5 |
+
+So the tower now takes the kernel beside CUDA too (`qwen_vision::fast_attention`; that build: 60.6 /
+61.2 s on the Spark), and keeps the GPU's attention beside Metal (and the other backends, not
+measured on aarch64). On the Spark the
+features beside CUDA are within 2.4e-5 of `--cpu`'s (rms 1.3e-7), where its GPU attention was up
+to 8.9e-3 from them (rms 2.3e-5).
 
 ## Quantization quality
 
