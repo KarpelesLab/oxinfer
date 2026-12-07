@@ -455,7 +455,7 @@ mod x86 {
 }
 
 /// The kernels on NEON: [`x86`]'s operations in the same order on 4-wide registers, so the same
-/// bits (fused multiply-adds in the products, none in the exponential). The products take
+/// bits (fused multiply-adds in the products and the exponential). The products take
 /// register tiles of 4 keys (or channels) x 16 queries, four tiles per block of [`QB`] queries,
 /// the 4 key elements (or value channels) of a step loaded as one vector and taken lane by lane.
 #[cfg(target_arch = "aarch64")]
@@ -465,26 +465,41 @@ mod arm {
 
     /// 4-wide vectors per row of a block's queries.
     const NV4: usize = QB / 4;
+    /// Query vectors the softmax step takes down a block's keys at a time: all 16 at once, as
+    /// before, with the exponential's constants are more than NEON's 32 registers (one X925 core,
+    /// ns a query-key pair of the step, the exponential still clamped at both ends: 2 vectors
+    /// 0.46, 4 0.41, 8 0.39; with the upper clamp dropped, 8 vectors 0.37).
+    const G: usize = 8;
 
-    /// [`super::exp_fma`] on 4 lanes, the same bits.
+    /// [`super::exp_fma`] on 4 lanes, the same bits, for `x <= 88` (the softmax's arguments are
+    /// at most 0, so only the lower clamp is applied): the multiple of ln 2 rounded by adding a
+    /// constant instead of `FRINTN`, and the power of two added to the exponent bits instead of
+    /// built with `FCVTZS` and multiplied (14 operations, against 16 and two conversions).
     #[inline(always)]
     pub(super) unsafe fn exp4(x: float32x4_t) -> float32x4_t {
         // SAFETY: NEON is baseline on aarch64.
         unsafe {
             let c = |v: f32| vdupq_n_f32(v);
-            let x = vminq_f32(vmaxq_f32(x, c(-87.0)), c(88.0));
-            let fx = vrndnq_f32(vmulq_f32(x, c(std::f32::consts::LOG2_E)));
+            let x = vmaxq_f32(x, c(-87.0));
+            // Adding 1.5 * 2^23 rounds the multiple of log2 e to an integer, ties to even (as
+            // `vrndnq_f32`, for magnitudes below 2^22), and leaves it in the low bits of `t`.
+            const MAGIC: f32 = 12_582_912.0;
+            let t = vaddq_f32(vmulq_f32(x, c(std::f32::consts::LOG2_E)), c(MAGIC));
+            let fx = vsubq_f32(t, c(MAGIC));
             let r = vfmsq_f32(vfmsq_f32(x, fx, c(0.693_359_4)), fx, c(-2.121_944_4e-4));
             let mut p = vfmaq_f32(c(0.008_333_334), r, c(0.001_388_888_9));
             for k in [0.041_666_668, 0.166_666_67, 0.5, 1.0, 1.0] {
                 p = vfmaq_f32(c(k), r, p);
             }
-            let e = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(127)));
-            vmulq_f32(vreinterpretq_f32_s32(e), p)
+            // `p * 2^fx` by adding `fx` to `p`'s exponent (`t`'s low bits shifted there; the bits
+            // above them shift out): exact, as the product, since `p` is within [0.7, 1.42] and
+            // the results for -87 <= x <= 88 are normal numbers (2^-126 comes with p >= 1.4).
+            vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), vshlq_n_s32::<23>(vreinterpretq_s32_f32(t))))
         }
     }
 
-    /// One key block of the online softmax, as `x86::softmax_block` (the same bits).
+    /// One key block of the online softmax, as `x86::softmax_block` (the same bits), [`G`] query
+    /// vectors at a time down the block's keys.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn softmax_block(
         st: &mut [f32],
@@ -503,41 +518,57 @@ mod arm {
         // the caller's).
         unsafe {
             let p = st.as_mut_ptr();
-            let mut mx: [float32x4_t; NV4] = std::array::from_fn(|v| vld1q_f32(m.as_ptr().add(4 * v)));
-            if bw.is_empty() {
-                for j in 0..lim {
-                    for v in 0..NV4 {
-                        mx[v] = vmaxq_f32(mx[v], vld1q_f32(p.add(j * QB + 4 * v)));
-                    }
-                }
-            } else {
-                let gw = bw.len() / QB;
-                assert!(bh.len() * gw >= (j0 + lim) * QB);
-                for j in 0..lim {
-                    let (ky, kx) = ((j0 + j) / gw, (j0 + j) % gw);
-                    let (a, w) = (bh.as_ptr().add(ky * QB), bw.as_ptr().add(kx * QB));
-                    for v in 0..NV4 {
-                        let s = p.add(j * QB + 4 * v);
-                        let x = vaddq_f32(vaddq_f32(vld1q_f32(s), vld1q_f32(a.add(4 * v))), vld1q_f32(w.add(4 * v)));
-                        vst1q_f32(s, x);
-                        mx[v] = vmaxq_f32(mx[v], x);
-                    }
+            let gw = bw.len() / QB;
+            // The position terms' rows of each key, `[lim]` (`bh` / `bw` offsets).
+            let mut pos = [(0usize, 0usize); KB];
+            if gw > 0 {
+                assert!(lim <= KB && bh.len() * gw >= (j0 + lim) * QB);
+                for (j, o) in pos[..lim].iter_mut().enumerate() {
+                    *o = ((j0 + j) / gw * QB, (j0 + j) % gw * QB);
                 }
             }
             let one = vdupq_n_f32(1.0);
             let mut moved = vdupq_n_u32(0);
-            let corr: [float32x4_t; NV4] = std::array::from_fn(|v| {
-                let c = exp4(vsubq_f32(vld1q_f32(m.as_ptr().add(4 * v)), mx[v]));
-                moved = vorrq_u32(moved, vmvnq_u32(vceqq_f32(c, one)));
-                c
-            });
-            let mut sum = [vdupq_n_f32(0.0); NV4];
-            for j in 0..lim {
-                for v in 0..NV4 {
-                    let s = p.add(j * QB + 4 * v);
-                    let e = exp4(vsubq_f32(vld1q_f32(s), mx[v]));
-                    vst1q_f32(s, e);
-                    sum[v] = vaddq_f32(sum[v], e);
+            let mut corr = [vdupq_n_f32(0.0); NV4];
+            // `G` vectors of queries at a time down the block's keys: their maxima and sums stay in
+            // registers (all 16 vectors' maxima and sums with the exponential's constants are
+            // more than NEON's 32 registers).
+            for v0 in (0..NV4).step_by(G) {
+                let m0: [float32x4_t; G] = std::array::from_fn(|u| vld1q_f32(m.as_ptr().add(4 * (v0 + u))));
+                let mut mx = m0;
+                if gw == 0 {
+                    for j in 0..lim {
+                        for u in 0..G {
+                            mx[u] = vmaxq_f32(mx[u], vld1q_f32(p.add(j * QB + 4 * (v0 + u))));
+                        }
+                    }
+                } else {
+                    for (j, &(oh, ow)) in pos[..lim].iter().enumerate() {
+                        let (a, w) = (bh.as_ptr().add(oh + 4 * v0), bw.as_ptr().add(ow + 4 * v0));
+                        for u in 0..G {
+                            let s = p.add(j * QB + 4 * (v0 + u));
+                            let x = vaddq_f32(vaddq_f32(vld1q_f32(s), vld1q_f32(a.add(4 * u))), vld1q_f32(w.add(4 * u)));
+                            vst1q_f32(s, x);
+                            mx[u] = vmaxq_f32(mx[u], x);
+                        }
+                    }
+                }
+                let mut sum = [vdupq_n_f32(0.0); G];
+                for j in 0..lim {
+                    for u in 0..G {
+                        let s = p.add(j * QB + 4 * (v0 + u));
+                        let e = exp4(vsubq_f32(vld1q_f32(s), mx[u]));
+                        vst1q_f32(s, e);
+                        sum[u] = vaddq_f32(sum[u], e);
+                    }
+                }
+                for u in 0..G {
+                    let c = exp4(vsubq_f32(m0[u], mx[u]));
+                    moved = vorrq_u32(moved, vmvnq_u32(vceqq_f32(c, one)));
+                    corr[v0 + u] = c;
+                    let lv = vld1q_f32(l.as_ptr().add(4 * (v0 + u)));
+                    vst1q_f32(l.as_mut_ptr().add(4 * (v0 + u)), vaddq_f32(vmulq_f32(lv, c), sum[u]));
+                    vst1q_f32(m.as_mut_ptr().add(4 * (v0 + u)), mx[u]);
                 }
             }
             for j in lim..lim.next_multiple_of(RB) {
@@ -553,11 +584,6 @@ mod arm {
                         vst1q_f32(s, vmulq_f32(vld1q_f32(s), corr[v]));
                     }
                 }
-            }
-            for v in 0..NV4 {
-                let lv = vld1q_f32(l.as_ptr().add(4 * v));
-                vst1q_f32(l.as_mut_ptr().add(4 * v), vaddq_f32(vmulq_f32(lv, corr[v]), sum[v]));
-                vst1q_f32(m.as_mut_ptr().add(4 * v), mx[v]);
             }
         }
     }
@@ -736,7 +762,8 @@ mod tests {
             assert_eq!(bits(&l), bits(&l2), "totals, lim {lim} rel {rel}");
         }
         // The exponential alone, over a sweep of arguments (rounding ties of the multiple of
-        // ln 2, both clamps), against `exp_fma`, and `exp_fma` within 4e-7 of `fast_exp`.
+        // ln 2, both clamps, the smallest and largest powers of two), against `exp_fma`, and
+        // `exp_fma` within 4e-7 of `fast_exp`.
         let xs: Vec<f32> = (-200_000..200_000)
             .map(|i| i as f32 * 5e-4)
             .chain([f32::MIN, -88.5, 88.5, f32::MAX, 0.0, -0.0])
@@ -763,7 +790,10 @@ mod tests {
             // SAFETY: AVX-512F was detected or this is aarch64.
             unsafe { run(&a, &mut got) };
             for (x, g) in a.iter().zip(&got) {
-                assert_eq!(g.to_bits(), exp_fma(*x).to_bits(), "exp({x})");
+                // NEON's form clamps below only (its arguments are at most 0).
+                if cfg!(target_arch = "x86_64") || *x <= 88.0 {
+                    assert_eq!(g.to_bits(), exp_fma(*x).to_bits(), "exp({x})");
+                }
                 let f = crate::kernels::fast_exp(*x);
                 assert!(
                     (exp_fma(*x) - f).abs() <= 4e-7 * f.max(f32::MIN_POSITIVE),
