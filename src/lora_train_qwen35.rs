@@ -1,10 +1,11 @@
-//! The LoRA trainer's passes for the dense hybrid models of the Qwen path: Qwen3.5 / 3.6 / 3.8
-//! (Gated DeltaNet layers interleaved with gated full attention, SiLU MLPs, zero-centred
-//! RMSNorm), the class [`super::Trainer`] does not cover.
+//! The LoRA trainer's passes for the hybrid models of the Qwen path: Qwen3.5 / 3.6 / 3.8 (Gated
+//! DeltaNet layers interleaved with gated full attention, zero-centred RMSNorm), with dense SiLU
+//! MLPs or mixtures of experts (`qwen3_5_moe`), from safetensors or GGUF files: the class
+//! [`super::Trainer`] does not cover.
 //!
 //! As there, the backward is written out by hand and only the adapter's matrices get gradients
-//! (targets: [`super::QWEN35_TARGETS`]). Per layer it goes through
-//! - the MLP and the norms, as the dense trainer;
+//! (targets: [`super::QWEN35_TARGETS`], [`super::QWEN35_MOE_TARGETS`]). Per layer it goes through
+//! - the MLP and the norms, as the dense trainer, or the mixture of experts (`moe`);
 //! - gated attention: the output gate (a sigmoid of the query projection's second half per
 //!   head), causal attention with grouped key / value heads, partial RoPE, per-head query / key
 //!   norms;
