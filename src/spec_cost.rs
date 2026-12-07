@@ -70,12 +70,13 @@ const METAL_FAST: [f64; 16] = [
 ];
 /// CUDA decode plans on a discrete card, measured up to 8 tokens on an RTX PRO 6000
 /// (Qwen4-35B-A3B UD-Q4_K_M with its MTP layer, `--mtp-fixed --draft-tokens 1..7`, the median
-/// verification of each length in 128 tokens of a code reply: 8.2, 9.5, 12.6, 14.4, 15.5, 16.8
-/// and 17.8 ms against 6.64 for a plain step, with the multi-token matvecs that unpack each
-/// weight once for all the tokens; 8.9 to 19.0 ms before them), extended at the last growth
-/// per token beyond.
+/// verification of each length in 128 tokens of a code reply: 8.20, 9.41, 10.86, 12.77, 13.74,
+/// 14.81 and 16.08 ms against 6.65 for a plain step (the tree before the routed experts' pairs
+/// grouped by expert, measured alongside: 8.21 to 15.66 ms; 8.9 to 19.0 before the multi-token
+/// matvecs that unpack each weight once for all the tokens), extended at the last growth per
+/// token beyond.
 const CUDA: [f64; 16] = [
-    1.0, 1.24, 1.43, 1.9, 2.16, 2.33, 2.53, 2.69, 2.84, 3.0, 3.15, 3.31, 3.46, 3.62, 3.77, 3.93,
+    1.0, 1.23, 1.42, 1.63, 1.92, 2.07, 2.23, 2.42, 2.61, 2.8, 2.99, 3.18, 3.37, 3.56, 3.75, 3.94,
 ];
 /// The fast multi-token plans on a unified-memory device (the GEMMs read each weight once for
 /// the step, which is most of a one-token step there). Measured up to 8 tokens on a DGX Spark
