@@ -26,6 +26,8 @@ use std::time::Instant;
 mod decode;
 #[path = "cuda_flux.rs"]
 mod flux;
+#[path = "lora_train_cuda.rs"]
+pub mod train;
 
 const TILE: usize = 64;
 const MIN_T: usize = 32;

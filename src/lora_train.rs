@@ -1550,7 +1550,7 @@ impl<'m, 'a> Trainer<'m, 'a> {
 /// An episode's prompt and completion as one sequence, and the position of the first prediction
 /// of a completion token (position `i` predicts token `i + 1`; a completion without a prompt has
 /// no prediction for its first token).
-fn episode_tokens(ep: &Episode, vocab: usize) -> Result<(Vec<u32>, usize)> {
+pub(crate) fn episode_tokens(ep: &Episode, vocab: usize) -> Result<(Vec<u32>, usize)> {
     let mut tokens = ep.prompt.clone();
     tokens.extend_from_slice(&ep.completion);
     if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= vocab) {
