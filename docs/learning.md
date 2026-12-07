@@ -515,6 +515,31 @@ The straight-through gradient of the Q8_0 model against a finite difference of i
 the gradient: 1e-4 to 2e-4 for one episode, 9e-3 to 4e-2 depending on the step for another
 (`lora_train::tests::real_weights`, ignored).
 
+Again after the attention's backward moved to two passes and the transposes to bf16, on the same
+machine and model files: the tiny checkpoints' tests as above (finite differences: on average
+7.9e-5 for Llama, 3.3e-4 and 5.4e-4 for Qwen3, 2.0e-2 at worst), and the run above with a profile
+of the same shape made again (the first was not kept: the same 20-question design, the model's
+own greedy answer of up to 45 tokens with reward -1, `Short answer: X.` with reward 1, the chat
+template without a system prompt, so 22 to 65 tokens each), `--lr 1e-3 --steps 30`, rank 8 on
+`q_proj` / `v_proj`:
+
+| | Q8_0 | Q4_K_M |
+|---|---|---|
+| transposes (bf16) | 2.46 GB, built in 1.7 s | 2.46 GB, 1.0 s |
+| 30 steps of 4 episodes | 0.85 s a step | 0.79 s a step |
+| peak resident memory | 4.08 GB | 3.58 GB |
+| training loss (33 episodes) | 2.645 to 0.023 | 2.607 to 0.029 |
+| held-out loss (7 episodes), base to adapter | 3.488 to 0.153 | 3.388 to 0.153 |
+
+Both adapters passed the gate and were written. With each attached on the CPU the model's logits
+were within 1.0e-4 (Q8_0) and 1.1e-4 (Q4_K_M) of the trainer's (logits up to 33, moved by up
+to 33 by the adapter). The straight-through gradient against the fourth-order difference along
+it (`real_weights`): for a penalized episode 1.7e-4 and 3.8e-4 (Q8_0), 4.5e-4 and 3.0e-3
+(Q4_K_M) at steps 1e-3 and 3e-3; for a rewarded one 8.3e-2 and 4.1e-2 (Q8_0), 8.6e-2 and 5.1e-3
+(Q4_K_M), where the finite differences themselves move by 10% to 80% from one step to the next
+(at 1e-2: 11.9 against 6.3-7.1 for Q8_0): the int8 rounding of the activations in the quantized
+kernels makes the loss uneven at that scale.
+
 With the server, by hand: `oxinfer serve --model llama=...Q8_0.gguf --learn-dir DIR`, eight
 chat requests for `llama@demo` with outcomes alternately good and bad (`kind` `tests`), then
 `oxinfer lora-train --profile DIR/llama/demo` beside the running server. The trainer read the
@@ -526,7 +551,8 @@ was written, and the profile's next request was answered with it attached (the s
 Not checked: whether an adapter trained this way makes a model better at anything (the numbers
 above are losses on synthetic episodes); Qwen3 real weights (none were at hand; only the tiny
 checkpoint); `--quant q8` / `q4` of a safetensors checkpoint; aarch64; episodes longer than
-1,023 tokens; training while the server reads the folder.
+1,023 tokens; training while the server reads the folder. The PyTorch reference
+(`lora_train::tests::reference`) was not run again after the attention and bf16 changes.
 
 ## Qwen3.5
 
@@ -750,7 +776,11 @@ Spark's CPU (121 GB):
 
 `Qwen/Qwen3.6-27B`'s `config.json` gives the same model class and shapes as Qwen3.8-27B's
 (`qwen3_5`, 64 layers of 5120, intermediate 17408, 24 heads over 4 key / value heads of 256,
-DeltaNet heads 48 over 16 of 128, a full-attention layer every fourth, untied head).
+DeltaNet heads 48 over 16 of 128, a full-attention layer every fourth, untied head). Its weights
+on a DGX Spark's CPU, gradients against central differences as above, layers 60-63, all twelve
+targets, one episode of 48 / 48 tokens: 62 directions, relative error on average 1.3e-3, at
+worst 5.9e-3 (`in_proj_a`'s B of layer 60, a gradient of 1.2e-3); loaded in 23.8 s, the
+episode's loss and gradient in 4.7 s, peak resident memory 60.1 GB.
 
 #### A public instruction dataset
 
