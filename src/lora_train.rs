@@ -25,7 +25,6 @@
 //! The objective ([`token_loss`]) is a reward-weighted token likelihood over the completion
 //! tokens; see docs/learning.md.
 
-use crate::ggml::{GgmlType, GgufMatrix};
 use crate::kernels::{
     add_inplace, apply_rope, apply_rope_interleaved, axpy, dot, fast_exp, for_chunks, rmsnorm_f32w, rmsnorm_f32w_rows, rope_tables,
     silu_mul, sum_squares,
@@ -680,40 +679,38 @@ impl<T> SendPtr<T> {
 }
 
 /// The transpose of the frozen weight `l` (`[n_out, n_in]`) as a weight `[n_in, n_out]` the
-/// matmul kernels run, for `W^T g`: bf16 for a bf16 weight (the same values), f32 for every other
-/// format (its dequantized values).
+/// matmul kernels run, for `W^T g`, in bf16: the same values for a bf16 weight, its dequantized
+/// values rounded to bf16 for every other format (`--quant q8` / `q4`, GGUF blocks), so that a
+/// quantized base's copy is no larger than a bf16 one's.
 pub fn transpose(l: &Lin, n_out: usize, n_in: usize) -> Result<Lin<'static>> {
     if l.fold.is_some() {
         bail!("Hadamard-folded weights cannot be trained on (their rows are in another basis)");
     }
     const ROWS: usize = 64;
     let blocks = n_out.div_ceil(ROWS);
-    if let Weight::Bf16(w, _) = &l.w {
-        let mut out = crate::quant::PageVec::<u16>::zeroed(n_out * n_in);
-        let op = SendPtr(out.as_mut_ptr());
-        pool::run(blocks, &|b| {
-            for r in b * ROWS..((b + 1) * ROWS).min(n_out) {
-                for (i, &x) in w[r * n_in..(r + 1) * n_in].iter().enumerate() {
-                    // SAFETY: column `r` of the output belongs to this block alone.
-                    unsafe { *op.get().add(i * n_out + r) = x };
-                }
-            }
-        });
-        return Ok(Lin::bf16_owned(out));
-    }
-    let mut out = crate::quant::PageVec::<u8>::zeroed(n_out * n_in * 4);
+    let mut out = crate::quant::PageVec::<u16>::zeroed(n_out * n_in);
     let op = SendPtr(out.as_mut_ptr());
+    let bf16 = match &l.w {
+        Weight::Bf16(w, _) => Some(w),
+        _ => None,
+    };
     pool::run(blocks, &|b| {
-        let mut row = vec![0f32; n_in];
+        let mut row = vec![0f32; if bf16.is_some() { 0 } else { n_in }];
         for r in b * ROWS..((b + 1) * ROWS).min(n_out) {
-            l.rows(&[r as u32], n_in, &mut row);
-            for (i, &x) in row.iter().enumerate() {
+            let put = |i: usize, x: u16| {
                 // SAFETY: column `r` of the output belongs to this block alone.
-                unsafe { (op.get().add((i * n_out + r) * 4) as *mut f32).write_unaligned(x) };
+                unsafe { *op.get().add(i * n_out + r) = x };
+            };
+            match bf16 {
+                Some(w) => w[r * n_in..(r + 1) * n_in].iter().enumerate().for_each(|(i, &x)| put(i, x)),
+                None => {
+                    l.rows(&[r as u32], n_in, &mut row);
+                    row.iter().enumerate().for_each(|(i, &x)| put(i, half::bf16::from_f32(x).to_bits()));
+                }
             }
         }
     });
-    Ok(Lin::gguf(GgufMatrix::new(GgmlType::F32, out.into(), n_in, n_out)?))
+    Ok(Lin::bf16_owned(out))
 }
 
 /// How `model` stores its projections (the first layer's query weight): `bf16`, `q8`, `q4` or a
