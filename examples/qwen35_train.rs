@@ -4,7 +4,7 @@
 //! ```text
 //! qwen35_train episodes MODEL PROFILE_DIR DATA.jsonl
 //! qwen35_train agree MODEL ADAPTER_DIR [--len N]
-//! qwen35_train fd MODEL [--layers A-B] [--targets LIST] [--len N] [--rel F]
+//! qwen35_train fd MODEL [--layers A-B] [--targets LIST] [--len N] [--rel F] [--fixed-routing]
 //! qwen35_train bench MODEL [--len N] [--targets LIST] [--reps N]
 //! qwen35_train generate MODEL DATA.jsonl [--lora DIR] [--max N] [--only-holdout] [--first N] [--multiline]
 //! qwen35_train dump MODEL OUT_DIR [--adapter DIR] [--layers A-B] [--targets LIST] [--len N]
@@ -20,7 +20,8 @@
 //! same adapter attached as `--lora` attaches it, and prints the largest logit difference.
 //! `fd` compares the gradient of one episode's loss along each adapted matrix's gradient
 //! (a random adapter with `B` nonzero) with a central difference of the loss (`--rel F`: a step
-//! moving the loss by about F of itself, default 1e-3).
+//! moving the loss by about F of itself, default 1e-3; `--fixed-routing`: on a MoE model the
+//! shifted passes choose the experts of the unshifted one, as the gradient assumes).
 //! `bench` times the forward and backward of one episode of N tokens (half prompt, half
 //! completion) and prints tokens per second.
 //! `generate` decodes each line's prompt greedily (up to `--max` tokens, stopping at a newline
@@ -37,7 +38,7 @@
 
 use anyhow::{Context, Result, bail};
 use oxinfer::config::QwenConfig;
-use oxinfer::lora_train::qwen35::Hybrid;
+use oxinfer::lora_train::qwen35::{Hybrid, Routing};
 use oxinfer::lora_train::{Adapter, Episode, Objective};
 use oxinfer::qwen::QwenModel;
 use oxinfer::safetensors::ModelFiles;
@@ -250,6 +251,12 @@ fn main() -> Result<()> {
             let t1 = std::time::Instant::now();
             let loss = tr.episode(Some(&ad), &ep, obj, Some((&mut g, 1.0)))?;
             eprintln!("loss {loss:.6}, forward and backward {:.2} s", t1.elapsed().as_secs_f64());
+            // MoE: the shifted passes choose the experts the unshifted one chose.
+            let fixed = flag("--fixed-routing");
+            if fixed {
+                tr.routing(Routing::Record);
+                tr.episode(Some(&ad), &ep, obj, None)?;
+            }
             let (mut worst, mut sum, mut n) = (0f64, 0f64, 0);
             let rel: f64 = opt("--rel").map(|v| v.parse()).transpose()?.unwrap_or(1e-3);
             for (i, (l, name, a, b)) in mods.iter().enumerate() {
@@ -273,6 +280,9 @@ fn main() -> Result<()> {
                             a2.set_module(*l, name, &p, b)?;
                         } else {
                             a2.set_module(*l, name, a, &p)?;
+                        }
+                        if fixed {
+                            tr.routing(Routing::Replay);
                         }
                         tr.episode(Some(&a2), &ep, obj, None)
                     };

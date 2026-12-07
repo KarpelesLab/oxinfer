@@ -228,7 +228,6 @@ pub(super) fn forward<'x>(
             w[ti * k + j] = wv;
         }
     }
-    #[cfg(test)]
     fixed::apply(&logits, ne, k, &mut routes, &mut w);
     // Each expert's tokens gathered into a segment (padded to whole GEMM tiles), all experts in
     // one grouped matmul.
@@ -507,10 +506,10 @@ pub(super) fn backward(
     gx
 }
 
-/// Tests: the routing of a pass recorded, then replayed in later passes (the choice held fixed,
+/// Checks: the routing of a pass recorded, then replayed in later passes (the choice held fixed,
 /// the weights from the new logits), so that finite differences follow the loss the gradient
-/// is of. Per thread: the tests' passes choose their routes on the calling thread.
-#[cfg(test)]
+/// is of ([`super::Hybrid::routing`]). Per thread: passes choose their routes on the calling
+/// thread.
 pub(super) mod fixed {
     use std::cell::RefCell;
 
@@ -526,13 +525,13 @@ pub(super) mod fixed {
         STATE.with(|s| *s.borrow_mut() = Some((true, Vec::new(), 0)));
     }
 
-    /// Replays what was recorded from the first pass on.
+    /// Replays what was recorded from the first pass on (nothing when nothing was recorded).
     pub(crate) fn replay() {
         STATE.with(|s| {
-            let mut s = s.borrow_mut();
-            let st = s.as_mut().expect("recorded");
-            st.0 = false;
-            st.2 = 0;
+            if let Some(st) = s.borrow_mut().as_mut() {
+                st.0 = false;
+                st.2 = 0;
+            }
         });
     }
 
@@ -549,7 +548,11 @@ pub(super) mod fixed {
                 list.push(routes.to_vec());
                 return;
             }
-            routes.copy_from_slice(&list[*at]);
+            // (Passes past the record, or of other lengths, choose for themselves.)
+            match list.get(*at) {
+                Some(r) if r.len() == routes.len() => routes.copy_from_slice(r),
+                _ => return,
+            }
             *at += 1;
             for (ti, (r, wr)) in routes.chunks(k).zip(w.chunks_mut(k)).enumerate() {
                 let l = &logits[ti * ne..(ti + 1) * ne];

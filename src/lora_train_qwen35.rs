@@ -322,7 +322,19 @@ impl Prep<'_> {
     }
 }
 
-/// The forward and backward passes of a Qwen3.5 / 3.6 / 3.8 dense model for LoRA training.
+/// How a MoE model's passes choose their experts ([`Hybrid::routing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Routing {
+    /// Keep the choices of the passes that follow.
+    Record,
+    /// Choose again what was kept, from the first kept pass on.
+    Replay,
+    /// Choose from the router's logits (the default).
+    Free,
+}
+
+/// The forward and backward passes of a Qwen3.5 / 3.6 / 3.8 model for LoRA training.
 pub struct Hybrid<'m, 'a> {
     model: &'m QwenModel<'a>,
     /// The lowest layer the backward reaches.
@@ -479,6 +491,19 @@ impl<'m, 'a> Hybrid<'m, 'a> {
             transposed_bytes,
             record_limit: record_budget(),
         })
+    }
+
+    /// For checks of the gradient against finite differences on MoE models: on this thread,
+    /// `Record` keeps the experts each MoE layer chooses in the passes that follow, `Replay`
+    /// makes the passes that follow choose those again, in the same order (the routing weights
+    /// from their own logits), `Free` stops both. The gradient is that of fixed routing: a
+    /// finite difference whose step changes the chosen experts does not follow it.
+    pub fn routing(&self, mode: Routing) {
+        match mode {
+            Routing::Record => moe::fixed::record(),
+            Routing::Replay => moe::fixed::replay(),
+            Routing::Free => moe::fixed::off(),
+        }
     }
 
     fn rope(&self, t: usize) -> Rope {
