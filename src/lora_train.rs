@@ -1386,59 +1386,108 @@ fn head_loss(
     (loss / n as f64, g_xf)
 }
 
+/// The softmax of the scores `s` in place, as [`crate::kernels::softmax_inplace`] computes it;
+/// returns the maximum and the inverse of the sum of the exponentials (`p_j = exp(s_j - max) inv`).
+fn softmax_stats(s: &mut [f32]) -> (f32, f32) {
+    let max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    crate::kernels::wide(
+        #[inline(always)]
+        || {
+            for v in s.iter_mut() {
+                *v = fast_exp(*v - max);
+            }
+        },
+    );
+    let mut sum = 0f32;
+    for v in s.iter() {
+        sum += *v;
+    }
+    let inv = 1.0 / sum;
+    s.iter_mut().for_each(|v| *v *= inv);
+    (max, inv)
+}
+
 /// The backward of causal attention over one sequence: given `g_att` (`[t, nh * hd]`), the
 /// gradients of the queries (`[t, nh * hd]`), keys and values (`[t, n_kv * hd]`) as `cache`
 /// holds them. The scores are computed again (as the forward's kernel does) rather than kept.
+///
+/// In two passes, as FlashAttention-2's backward: one task per (query, head) gets the query's
+/// gradient and its row's softmax maximum, sum and `D = sum_j p_j dp_j`; then one task per key /
+/// value head and block of keys gets the block's key and value gradients over the queries that
+/// see it, in its own buffers (a long sequence's per-query updates of every key's gradient do not
+/// fit in the caches). Each value is summed by one task in a fixed order, so the gradients do not
+/// depend on the pool's size (tests reinstall it with other sizes).
 fn attention_back(q: &[f32], cache: &LayerCache, g_att: &[f32], nh: usize, t: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let (hd, nkv) = (cache.hd, cache.n_kv);
     let rep = nh / nkv;
     let stride = nkv * hd;
-    // Tasks of one key / value head each write that head's keys and values: each takes every
-    // `split`-th query and sums into its own buffers, which are then added in task order. The
-    // split is fixed, not the pool's thread count: that would change the order of the sums, and
-    // so the gradients' last bits, with the pool (tests reinstall it with other sizes).
-    const TASKS: usize = 64;
-    let split = (TASKS / nkv).clamp(1, t);
+    let dots = crate::kernels::dots::<f32>;
     let mut g_q = vec![0f32; t * nh * hd];
-    let qp = SendPtr(g_q.as_mut_ptr());
-    let parts: Vec<Mutex<(Vec<f32>, Vec<f32>)>> = (0..nkv * split).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect();
-    pool::run(nkv * split, &|task| {
-        let (kvh, c) = (task / split, task % split);
-        let mut gk = vec![0f32; t * hd];
-        let mut gv = vec![0f32; t * hd];
-        let mut p = vec![0f32; t];
-        let mut gp = vec![0f32; t];
-        for ti in (c..t).step_by(split) {
-            let n = ti + 1;
-            for hh in kvh * rep..(kvh + 1) * rep {
-                let base = (ti * nh + hh) * hd;
-                let (qv, ga) = (&q[base..base + hd], &g_att[base..base + hd]);
-                crate::kernels::dots(qv, cache.k_from(0, kvh), stride, &mut p[..n]);
-                crate::kernels::softmax_inplace(&mut p[..n]);
-                crate::kernels::dots(ga, cache.v_from(0, kvh), stride, &mut gp[..n]);
-                let mean: f32 = p[..n].iter().zip(&gp[..n]).map(|(a, b)| a * b).sum();
-                // SAFETY: this task alone writes the queries of its heads.
-                let gq = unsafe { std::slice::from_raw_parts_mut(qp.get().add(base), hd) };
-                for j in 0..n {
-                    let gs = p[j] * (gp[j] - mean);
-                    axpy(gq, gs, cache.k_at(j, kvh));
-                    axpy(&mut gk[j * hd..(j + 1) * hd], gs, qv);
-                    axpy(&mut gv[j * hd..(j + 1) * hd], p[j], ga);
-                }
-            }
-        }
-        *parts[task].lock().unwrap() = (gk, gv);
-    });
+    // Per (query, head): the softmax row's maximum, the inverse of its sum, and D.
+    let mut stats = vec![[0f32; 3]; t * nh];
+    {
+        let (qp, sp) = (SendPtr(g_q.as_mut_ptr()), SendPtr(stats.as_mut_ptr()));
+        // The longest rows first.
+        pool::run(t * nh, &|task| {
+            let i = t * nh - 1 - task;
+            let (ti, hh) = (i / nh, i % nh);
+            let (kvh, n) = (hh / rep, ti + 1);
+            let (qv, ga) = (&q[i * hd..(i + 1) * hd], &g_att[i * hd..(i + 1) * hd]);
+            let mut p = vec![0f32; n];
+            let mut gp = vec![0f32; n];
+            dots(qv, cache.k_from(0, kvh), stride, &mut p);
+            let (max, inv) = softmax_stats(&mut p);
+            dots(ga, cache.v_from(0, kvh), stride, &mut gp);
+            let d: f32 = p.iter().zip(&gp).map(|(a, b)| a * b).sum();
+            // The scores' gradients, then the query's: their sum over the keys.
+            gp.iter_mut().zip(&p).for_each(|(g, p)| *g = p * (*g - d));
+            // SAFETY: task `i` alone writes the query gradient and the statistics of row `i`.
+            let gq = unsafe { std::slice::from_raw_parts_mut(qp.get().add(i * hd), hd) };
+            crate::kernels::weighted_values(&gp, cache.k_from(0, kvh), stride, hd, gq);
+            unsafe { *sp.get().add(i) = [max, inv, d] };
+        });
+    }
+    // Blocks of keys: at most 64, and at least 64 tasks when the sequence allows (the block
+    // depends on the sequence and the heads only, not on the pool).
+    let block = (t * nkv).div_ceil(64).clamp(1, 64);
+    let nb = t.div_ceil(block);
     let mut g_k = vec![0f32; t * stride];
     let mut g_v = vec![0f32; t * stride];
-    for (task, part) in parts.into_iter().enumerate() {
-        let kvh = task / split;
-        let (gk, gv) = part.into_inner().unwrap();
-        for j in 0..t {
-            let o = j * stride + kvh * hd;
-            add_inplace(&mut g_k[o..o + hd], &gk[j * hd..(j + 1) * hd]);
-            add_inplace(&mut g_v[o..o + hd], &gv[j * hd..(j + 1) * hd]);
-        }
+    {
+        let (kp, vp) = (SendPtr(g_k.as_mut_ptr()), SendPtr(g_v.as_mut_ptr()));
+        let stats = &stats;
+        // The first blocks, seen by the most queries, first.
+        pool::run(nkv * nb, &|task| {
+            let (b, kvh) = (task / nkv, task % nkv);
+            let (j0, j1) = (b * block, ((b + 1) * block).min(t));
+            let w = j1 - j0;
+            let mut gk = vec![0f32; w * hd];
+            let mut gv = vec![0f32; w * hd];
+            let (mut s, mut gp) = (vec![0f32; w], vec![0f32; w]);
+            for ti in j0..t {
+                let n = (ti + 1 - j0).min(w);
+                for hh in kvh * rep..(kvh + 1) * rep {
+                    let i = ti * nh + hh;
+                    let (qv, ga) = (&q[i * hd..(i + 1) * hd], &g_att[i * hd..(i + 1) * hd]);
+                    let [max, inv, d] = stats[i];
+                    dots(qv, cache.k_from(j0, kvh), stride, &mut s[..n]);
+                    dots(ga, cache.v_from(j0, kvh), stride, &mut gp[..n]);
+                    for j in 0..n {
+                        let p = fast_exp(s[j] - max) * inv;
+                        axpy(&mut gk[j * hd..(j + 1) * hd], p * (gp[j] - d), qv);
+                        axpy(&mut gv[j * hd..(j + 1) * hd], p, ga);
+                    }
+                }
+            }
+            for j in 0..w {
+                let o = (j0 + j) * stride + kvh * hd;
+                // SAFETY: the keys `j0..j1` of head `kvh` are this task's alone.
+                unsafe {
+                    std::slice::from_raw_parts_mut(kp.get().add(o), hd).copy_from_slice(&gk[j * hd..(j + 1) * hd]);
+                    std::slice::from_raw_parts_mut(vp.get().add(o), hd).copy_from_slice(&gv[j * hd..(j + 1) * hd]);
+                }
+            }
+        });
     }
     (g_q, g_k, g_v)
 }
