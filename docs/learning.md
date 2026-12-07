@@ -387,15 +387,18 @@ the layers (default all; the backward stops at the lowest one).
 Precision: f32 on the CPU, no GPU. The forward runs the frozen matmuls through the inference
 kernels on the weights as loaded, so the loss is the served model's. The backward needs
 `W^T g`, which no kernel computes, so every frozen weight from the lowest adapted layer up is
-transposed once at start: bf16 weights as bf16 (the same values), every quantized format as the
-f32 values it stores. For bf16 checkpoints the gradient is that of the loss. For quantized ones
-it is a straight-through estimate: the forward kernels also round activations to int8, the
-backward treats each matmul as the linear map of its dequantized weights.
+transposed once at start, in bf16: bf16 weights keep their values, every quantized format is
+dequantized and rounded to bf16. For bf16 checkpoints the gradient is that of the loss. For
+quantized ones it is a straight-through estimate: the forward kernels also round activations to
+int8, the backward treats each matmul as the linear map of its dequantized weights (to bf16's
+precision).
 
-Memory: the model, plus the transposes (2 bytes a weight for bf16 checkpoints, 4 for the others,
-embedding excluded, LM head included), plus the activations of one episode at a time (per
-adapted layer and token about `8 hidden + 3 intermediate + 3 heads x head_dim` floats). The
-attention backward computes the scores again instead of keeping them. An episode is one
+Memory: the model, plus the transposes (2 bytes a weight, embedding excluded, LM head included;
+earlier builds kept a quantized model's in f32, 4 bytes), plus the activations of one
+episode at a time (per adapted layer and token about `8 hidden + 3 intermediate + 3 heads x
+head_dim` floats). The attention backward computes the scores again instead of keeping them, in
+two passes as FlashAttention-2's (the queries' gradients, then the keys' and values' a block of
+up to 64 keys at a time). An episode is one
 sequence; `--batch` episodes are run one after the other and their gradients summed.
 `--max-tokens` (default 2048) leaves longer episodes out.
 
@@ -497,7 +500,7 @@ questions; the model's own answer with reward -1, a short answer in a fixed styl
 
 | | Q8_0 | Q4_K_M |
 |---|---|---|
-| transposes (f32) | 4.92 GB, built in 1.2 s | 4.92 GB, 1.4 s |
+| transposes (f32, as built then) | 4.92 GB, built in 1.2 s | 4.92 GB, 1.4 s |
 | 30 steps of 4 episodes | 0.96 s a step | 0.99 s a step |
 | peak resident memory | 6.5 GB | 6.0 GB |
 | training loss (29 episodes) | 5.70 to 0.07 | 4.51 to 0.02 |
@@ -577,11 +580,26 @@ weights are transposed once for the backward, as for the dense models (bf16: 8.3
 4B, 1.49 GB for the 0.8B, the head included). Peak resident memory of the runs below: 3.66 GB
 (0.8B) and 17.8 GB (4B-Base), episodes of 41 to 49 tokens.
 
+Long episodes: `--max-tokens` (default 2048) leaves longer ones out; raise it to train on them.
+One episode of the 0.8B (default targets, rank 8, 64-thread x86-64, `qwen35_train bench`):
+
+| tokens | loss only | loss and gradient | records | peak resident memory |
+|---:|---:|---:|---|---:|
+| 2,048 | 3.2 s | 6.4 s | kept | 11.3 GB |
+| 4,096 | 6.5 s | 21.9 s | rebuilt per layer | 5.3 GB |
+| 8,192 | 14.6 s | 48.2 s | rebuilt per layer | 6.9 GB |
+
+(Before attention's backward ran in two passes, 4,096 and 8,192 tokens took 31.1 s and 153 s:
+each task added every query's update to gradients of the whole sequence's keys and values,
+which outgrew the caches.) At 8,192 tokens the forward passes are 65% of the time (the loss's,
+and each layer's again for its record), the attention's backward 10%.
+
 **Precision** is the dense trainer's: f32 on the CPU, the frozen matmuls on the inference
-kernels. Only bf16 weights were run; `--quant q8` / `q4` would give a straight-through
-gradient as for the dense models, untried here. GGUF files of these models are refused (their
-value heads are stored in another order, which the adapter writer does not undo), and so are
-the MoE models (Qwen3.5-35B-A3B) and Qwen4-Exp.
+kernels. `--quant q8` / `q4` (a safetensors release quantized as it loads) gives the
+straight-through gradient described above, the transposed copy in bf16 (the same 1.49 GB for the
+0.8B as from bf16 weights). GGUF files of these models are refused (their value heads are stored
+in another order, which neither the backward nor the adapter writer undoes), and so are the MoE
+models (Qwen3.5-35B-A3B, Qwen3.6-35B-A3B) and Qwen4-Exp.
 
 **No GPU.** Training runs on the CPU (the command starts no GPU backend); the adapter it writes
 runs on any device the model runs on.
@@ -674,12 +692,102 @@ backward of the delta rule did not vectorize and which always rebuilt the record
 its gradient (0.9 s), the forward pass is about a third, the delta rule's backward a fifth, the transposed matmuls of the
 MLPs' and mixers' backward most of the rest; `OXINFER_TRAIN_PROF=1` prints the split.
 
-Not checked: a comparison with PyTorch and peft (no PyTorch at hand: the gradients were checked
-against finite differences only), whether transformers + peft load the folder (the names and
-shapes are transformers'; `target_modules` is a list of short names, and the 4B-Base's vision
-tower has no module of those names: its are `qkv`, `proj`, `linear_fc1`, `linear_fc2`),
-quantized weights, Qwen3.6 / 3.8 checkpoints, episodes longer than 1,024 tokens, aarch64 and Metal, and whether such an adapter
-helps on anything beyond the synthetic task above.
+#### Against PyTorch and peft
+
+`qwen35_train dump MODEL DIR` writes an adapter (a random rank-4 one with `B` nonzero, or
+`--adapter`'s), the gradients of one episode's loss with respect to every `lora_A` / `lora_B`,
+and the logits; `tools/lora_peft_check.py` loads the checkpoint with transformers (f32, eager
+attention, the Gated DeltaNet layers on transformers' PyTorch path) and the folder with
+`peft.PeftModel.from_pretrained`, and compares. torch 2.15.0 (CPU), transformers 5.26.0, peft
+0.22.0, x86-64:
+
+| model, episode, adapter | tensors | gradients: relative L2 error, median / worst | loss, torch / oxinfer | logits, max difference |
+|---|---:|---|---|---|
+| 0.8B, 64 tokens, random, 12 targets x 24 layers | 372 | 1.8e-4 / 8.1e-4 | 1.344229 / 1.344251 | 8.2e-5 |
+| 0.8B, 300 tokens, same | 372 | 1.2e-4 / 4.9e-4 | 0.257001 / 0.257003 | 8.2e-5 |
+| 0.8B, 2,048 tokens, same | 372 | 1.2e-5 / 6.4e-5 | 0.220295 / 0.220295 | 8.2e-5 |
+| 0.8B, 200 tokens, the trained adapter of the run above | 96 | 2.5e-5 / 8.5e-5 | 0.592469 / 0.592470 | 9.9e-5 |
+| 4B-Base, 160 tokens, random, 12 targets x 32 layers | 496 | 6.9e-4 / 2.5e-3 | 0.277659 / 0.277668 | 5.6e-4 |
+
+(Logits: peft's with the adapter against the trainer's; against the inference forward with the
+folder attached as `--lora` attaches it they are within 7.2e-5 to 6.5e-4 as well, and the base
+models' within 7.8e-5 and 4.6e-4. The adapters move the logits by 3.4 to 20.4; the argmax
+agrees at every position.) peft made exactly the folder's modules (no vision tower module,
+`layers_to_transform` read) and read their values unchanged. The worst tensors are small
+gradients (`in_proj_a`'s, `v_proj`'s A in the last layers).
+
+#### aarch64
+
+The synthetic 0.8B run above (69 steps), on a DGX Spark's CPU (Grace, 20 cores, NEON) and on the
+x86-64 machine: the same loss and gradient norm at every step to the printed 5 digits, the same
+held-out loss (1.34203 to 0.01061), and adapter files identical byte for byte. Again with the
+two-pass attention backward and bf16 transposes, the same again (held-out loss 1.34203 to
+0.01182 on both, adapter files identical). 53-54 s for the 69 steps on the Spark, 85 s on the
+x86-64 machine (busy with other jobs).
+
+#### Quantized weights
+
+The 0.8B loaded with `--quant q8` and `--quant q4`: gradients against central differences as
+above (layers 18-23, all twelve targets, 160 tokens, a step of 3e-4 of the loss), 92 directions,
+relative error on average 2.4e-3 (q8) and 3.0e-3 (q4), at worst 1.2e-2 and 2.8e-2; the synthetic
+run: held-out loss 1.337 to 0.0064 (q8) and 1.308 to 0.0071 (q4), peak resident memory 4.67 GB
+and 4.24 GB; the q4 adapter attached to the q4 model gave the record for 29 of the 29 held-out
+prompts, and the trainer's logits within 6.3e-5 of the attached model's (8.4e-5 for q8).
+
+#### Larger and later checkpoints
+
+Qwen3.8-27B (`Qwen/Qwen3.8-27B`, safetensors: 64 layers of 5120, Gated DeltaNet layers of 48
+value heads over 16 key heads, untied head; the config's `model_type` is Qwen3.5's), on a DGX
+Spark's CPU (121 GB):
+
+- gradients against central differences as above, layers 60-63, all twelve targets, one
+  episode of 48 / 48 tokens: 62 directions, relative error on average 1.3e-3, at worst 2.0e-2
+  (`in_proj_a`'s A of layer 61, a gradient of 3.6e-4); peak resident memory 60.1 GB;
+- every layer adapted (default targets, rank 8): the transposed copy is 51.1 GB (built in
+  23 s), peak resident memory 112.8 GB with the model's 52 GB, one episode of 256 tokens in
+  11.6 s for the loss and 21.5 s with the gradient (22 and 12 tokens a second). Adapting only
+  the top layers (`--layers`) keeps the copy to those layers and the head.
+
+`Qwen/Qwen3.6-27B`'s `config.json` gives the same model class and shapes as Qwen3.8-27B's
+(`qwen3_5`, 64 layers of 5120, intermediate 17408, 24 heads over 4 key / value heads of 256,
+DeltaNet heads 48 over 16 of 128, a full-attention layer every fourth, untied head).
+
+#### A public instruction dataset
+
+`tools/lora_alpaca_data.py 400` writes the first 400 rows of `tatsu-lab/alpaca` (CC BY-NC 4.0)
+whose instruction and input fit in 300 characters and output in 400, as Alpaca's prompt without
+its preamble (`### Instruction:\n...\n\n[### Input:\n...\n\n]### Response:\n`) and the output
+followed by `<|endoftext|>`, 20 to 130 tokens (55 on average). Qwen3.5-4B-Base, `oxinfer
+lora-train --profile DIR --lr 3e-4 --epochs 2` (rank 8, default targets, 316 episodes trained,
+84 held out, 158 steps), on a DGX Spark's CPU:
+
+| | |
+|---|---|
+| training loss, before / after | 1.598 / 0.463 |
+| held-out loss, base model / adapter | 1.508 / 1.005 |
+| 158 steps | 543 s (3.4 s a step) |
+| peak resident memory | 19.0 GB |
+
+Greedy replies to the first 8 held-out prompts (`qwen35_train generate ... --only-holdout
+--first 8 --multiline --max 120`): without the adapter, 7 of the 8 ran to the 120-token limit,
+5 of them going on with more `### Instruction:` / `### Response:` blocks of their own (one with
+a `<think>` block); with it, all 8 ended with the end-of-text token after a reply in the
+dataset's short style, 3 of them equal to the dataset's output:
+
+| prompt (instruction, input) | base model | adapter | dataset |
+|---|---|---|---|
+| Identify the odd one out. Twitter, Instagram, Telegram | "The odd one out is **Telegram**. **Reasoning:** ..." (then stops) | "Telegram" | "Telegram" |
+| Find the area of a circle given its radius. Radius = 4 | the formula in LaTeX, cut at 120 tokens | "The area of the circle is 50.24 square units." | "... equal to 12.5664 square units. ..." (wrong: that is 4 pi) |
+| Arrange the given numbers in ascending order. 2, 4, 0, 8, 3 | five numbered steps, "0, 2, 3, 4, 8", then the prompt's format again | "0, 2, 3, 4, 8" | "0, 2, 3, 4, 8" |
+| Give two examples of a liquid. | two bolded examples, then a new instruction of its own about solids | "Water and milk." | "Two examples of liquids are water and oil." |
+| Analyze the given text for its tone. (a sentence about COVID-19) | "neutral", then the prompt again and a `<think>` block | "The tone of the text is somber and reflective." | "The tone of the text is one of concern and recognition of ..." |
+
+(The adapter's circle area is 16 x 3.14. Exact match is not the measure for open-ended
+instructions: the held-out loss is.)
+
+Not checked: Metal or any GPU (training runs on the CPU only), the Qwen3.5 MoE models and GGUF
+files (both refused), episodes over 8,192 tokens, and whether an adapter trained on the Alpaca
+slice helps on anything but that format.
 
 ## Inkling-2
 
