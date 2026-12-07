@@ -112,8 +112,12 @@ fn main() -> Result<()> {
     let opt = |name: &str| rest.iter().position(|a| a == name).and_then(|i| rest.get(i + 1)).cloned();
     let flag = |name: &str| rest.iter().any(|a| a == name);
     let dir = oxinfer::engine::resolve_model(&model, None)?;
-    let tok = oxinfer::engine::load_tokenizer(&dir)?;
-    let enc = |s: &str| -> Result<Vec<u32>> { Ok(tok.encode(s, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?.get_ids().to_vec()) };
+    // (A checkpoint without a tokenizer, as tiny test models are, takes pseudo-random token ids.)
+    let tok = oxinfer::engine::load_tokenizer(&dir).ok();
+    let enc = |s: &str| -> Result<Vec<u32>> {
+        let tok = tok.as_ref().context("the checkpoint has no tokenizer")?;
+        Ok(tok.encode(s, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?.get_ids().to_vec())
+    };
     if mode == "episodes" {
         let out = std::path::PathBuf::from(rest.first().context("PROFILE_DIR")?);
         let lines = read_lines(rest.get(1).context("DATA.jsonl")?)?;
@@ -146,6 +150,10 @@ fn main() -> Result<()> {
         let text = "The quick brown fox jumps over the lazy dog. Gated DeltaNet layers keep a recurrent state \
                     per head, updated by the delta rule, while every fourth layer attends to all tokens. ";
         let mut t = Vec::new();
+        if tok.is_none() {
+            let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+            return Ok((0..n).map(|_| (rng.next() % m.cfg.vocab_size as u64) as u32).collect());
+        }
         while t.len() < n {
             t.extend(enc(text)?);
         }
@@ -357,7 +365,11 @@ fn main() -> Result<()> {
                 while out.len() < max {
                     let next = oxinfer::sampler::argmax(&logits);
                     out.push(next);
-                    text = tok.decode(&out, false).map_err(|e| anyhow::anyhow!("decode: {e}"))?;
+                    text = tok
+                        .as_ref()
+                        .context("the checkpoint has no tokenizer")?
+                        .decode(&out, false)
+                        .map_err(|e| anyhow::anyhow!("decode: {e}"))?;
                     if stop(&text) {
                         break;
                     }
