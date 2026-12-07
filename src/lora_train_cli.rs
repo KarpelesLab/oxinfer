@@ -11,7 +11,7 @@ pub const USAGE: &str = "usage: oxinfer lora-train --model DIR|org/name --profil
 \n\
 Trains a LoRA adapter on the episodes of a learning profile and keeps it when it lowers the loss\n\
 of held-out episodes (see docs/learning.md). Dense Qwen3, Llama 3 and Qwen3.5 / 3.6 / 3.8\n\
-checkpoints, and Inkling-2 (inkling2, inkling2_loop), on the CPU.\n\
+checkpoints, and Inkling-2 (inkling2, inkling2_loop), on the CPU; Qwen3.5 also on CUDA (--device).\n\
 \n\
   --model M             the base model the episodes were logged with (as for oxinfer --model)\n\
   --profile DIR         a profile directory: reads DIR/episodes.jsonl and DIR/outcomes.jsonl, creates\n\
@@ -46,6 +46,8 @@ checkpoints, and Inkling-2 (inkling2, inkling2_loop), on the CPU.\n\
   --fresh               start from a new adapter even when one exists (still compared with it)\n\
   --force               write the adapter whatever the held-out loss says\n\
   --quant bf16|q8|q4    precision the base weights are loaded with (default bf16; as served)\n\
+  --device cpu|cuda     where the passes run (default cpu); cuda: dense Qwen3.5 / 3.6 / 3.8, the\n\
+                        whole forward and backward on the GPU, the weights in device memory\n\
   --mmap                map the weights instead of reading them\n\
   --threads N           CPU threads\n\
   --cache-dir DIR       model cache\n\
@@ -56,7 +58,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut o = TrainOptions::default();
     let (mut model, mut profile, mut episodes, mut out) = (None, None, None, None);
     let (mut alpha, mut kinds, mut threads, mut cache_dir) = (None, Vec::new(), None, None);
-    let (mut quant, mut mmap) = (Quant::Bf16, false);
+    let (mut quant, mut mmap, mut device) = (Quant::Bf16, false, None);
     let (mut targets_given, mut grad_window) = (false, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -96,6 +98,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 quant = Quant::parse(&v).with_context(|| format!("--quant {v}: expected bf16, q8 or q4"))?;
             }
             "--mmap" => mmap = true,
+            "--device" => device = Some(val()?),
             "--threads" => threads = Some(val()?.parse()?),
             "--cache-dir" => cache_dir = Some(PathBuf::from(val()?)),
             other => bail!("lora-train: unknown option {other}\n\n{USAGE}"),
@@ -111,10 +114,21 @@ pub fn run(args: &[String]) -> Result<()> {
         (None, Some(e), Some(out)) => Paths::new(e.join("episodes.jsonl"), e.join("outcomes.jsonl"), out),
         _ => bail!("lora-train: give --profile DIR, or --episodes DIR with --out DIR\n\n{USAGE}"),
     };
+    let cuda = match device.as_deref() {
+        None | Some("cpu") => false,
+        Some("cuda") => true,
+        Some(d) => bail!("--device {d}: expected cpu or cuda"),
+    };
     pool::init(threads.unwrap_or_else(pool::default_threads));
+    if cuda {
+        oxinfer::gpu::ensure(oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda))?;
+    }
     let path = oxinfer::engine::resolve_model_with(&spec, cache_dir.as_deref(), &Default::default())?;
     let model_type = config::model_type(&path).unwrap_or_default();
     if let Ok(cfg) = inkling::Inkling2Config::load(&path) {
+        if cuda {
+            bail!("--device cuda trains the dense Qwen3.5 models only");
+        }
         if !targets_given {
             o.targets = vec!["wo_ud".into()];
         }
@@ -162,12 +176,41 @@ pub fn run(args: &[String]) -> Result<()> {
         oxinfer::lora_train::weight_format(&model),
         t0.elapsed().as_secs_f64()
     );
-    let report = oxinfer::lora_train::run(&model, &spec, &paths, &kinds, &o, &mut |l| eprintln!("[lora-train] {l}"))?;
+    let report = if cuda {
+        run_cuda(&model, &spec, &paths, &kinds, &o)?
+    } else {
+        oxinfer::lora_train::run(&model, &spec, &paths, &kinds, &o, &mut |l| eprintln!("[lora-train] {l}"))?
+    };
     if let Some(kb) = peak_rss_kb() {
         eprintln!("[lora-train] peak resident memory {:.2} GB", kb as f64 / 1e6);
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+/// [`oxinfer::lora_train::run`] with the passes on CUDA.
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+fn run_cuda(
+    model: &qwen::QwenModel,
+    spec: &str,
+    paths: &Paths,
+    kinds: &[(String, f32)],
+    o: &TrainOptions,
+) -> Result<oxinfer::lora_train::Report> {
+    oxinfer::lora_train::run_with(
+        model,
+        &|_| Ok(Box::new(oxinfer::cuda::train::CudaHybrid::new(model)?) as Box<dyn oxinfer::lora_train::Passes + '_>),
+        spec,
+        paths,
+        kinds,
+        o,
+        &mut |l| eprintln!("[lora-train] {l}"),
+    )
+}
+
+#[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
+fn run_cuda(_: &qwen::QwenModel, _: &str, _: &Paths, _: &[(String, f32)], _: &TrainOptions) -> Result<oxinfer::lora_train::Report> {
+    bail!("--device cuda: this build has no CUDA backend")
 }
 
 /// `A-B` or `a,b,c`.

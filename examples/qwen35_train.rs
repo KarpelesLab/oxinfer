@@ -1,5 +1,5 @@
 //! Checks of Qwen3.5 LoRA training (`oxinfer::lora_train::qwen35`, the Qwen3.5 side of
-//! `oxinfer lora-train`) on a real checkpoint, on the CPU:
+//! `oxinfer lora-train`) on a real checkpoint, on the CPU or on CUDA (`oxinfer::cuda::train`):
 //!
 //! ```text
 //! qwen35_train episodes MODEL PROFILE_DIR DATA.jsonl
@@ -8,10 +8,13 @@
 //! qwen35_train bench MODEL [--len N] [--targets LIST] [--reps N]
 //! qwen35_train generate MODEL DATA.jsonl [--lora DIR] [--max N] [--only-holdout] [--first N] [--multiline]
 //! qwen35_train dump MODEL OUT_DIR [--adapter DIR] [--layers A-B] [--targets LIST] [--len N]
+//! qwen35_train compare MODEL [--layers A-B] [--targets LIST] [--len N]
+//! qwen35_train optim MODEL [--steps N] [--targets LIST] [--len N]
 //! ```
 //!
 //! Every mode but `episodes` takes `--quant bf16|q8|q4`, the precision the weights are loaded with
-//! (default bf16), as `oxinfer lora-train --quant`.
+//! (default bf16), as `oxinfer lora-train --quant`, and `--device cpu|cuda`, where the trainer's
+//! passes run (default cpu; `compare` and `optim` always use CUDA).
 //!
 //! `episodes` writes `episodes.jsonl` and `outcomes.jsonl` for `oxinfer lora-train --profile
 //! PROFILE_DIR` from lines `{"id", "prompt", "completion", "reward"}` (reward 1 when absent), the
@@ -35,11 +38,16 @@
 //! `episode.json` (the tokens and the loss), and the logits `[N, vocab]` as little-endian f32:
 //! `logits.f32` (the trainer's, with the adapter), `logits_attached.f32` (the inference forward
 //! with the folder attached as `--lora` attaches it), `logits_base.f32` (without the adapter).
+//! `compare` runs one episode of N tokens (half prompt, half completion; a random rank-4 adapter
+//! with `B` nonzero, as `fd`'s) through the CUDA passes and the CPU's, and prints the relative L2
+//! error of each gradient tensor, the losses, the logits' largest difference, and whether a second
+//! CUDA run gives the same bits. `optim` takes N steps on one episode with the CUDA passes, the
+//! optimizer on the device and on the host, and prints the adapters' largest difference.
 
 use anyhow::{Context, Result, bail};
 use oxinfer::config::QwenConfig;
 use oxinfer::lora_train::qwen35::{Hybrid, Routing};
-use oxinfer::lora_train::{Adapter, Episode, Objective};
+use oxinfer::lora_train::{Adapter, Episode, Objective, Passes};
 use oxinfer::qwen::QwenModel;
 use oxinfer::safetensors::ModelFiles;
 
@@ -103,11 +111,138 @@ fn random_adapter(m: &QwenModel, targets: &[String], layers: Option<&[usize]>) -
     Ok(ad)
 }
 
+/// The CUDA trainer, in builds with the CUDA backend.
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+type Gpu<'m, 'a> = oxinfer::cuda::train::CudaHybrid<'m, 'a>;
+
+/// The passes on the CPU or on CUDA.
+enum Tr<'m, 'a> {
+    Cpu(Hybrid<'m, 'a>),
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    Gpu(Gpu<'m, 'a>),
+}
+
+impl<'m, 'a> Tr<'m, 'a> {
+    fn new(m: &'m QwenModel<'a>, first: usize, gpu: bool) -> Result<Self> {
+        if !gpu {
+            return Ok(Tr::Cpu(Hybrid::new(m, first)?));
+        }
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        return Ok(Tr::Gpu(Gpu::new(m)?));
+        #[allow(unreachable_code)]
+        {
+            bail!("--device cuda: this build has no CUDA backend")
+        }
+    }
+    fn passes(&self) -> &dyn Passes {
+        match self {
+            Tr::Cpu(t) => t,
+            #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+            Tr::Gpu(t) => t,
+        }
+    }
+    fn logits(&self, ad: Option<&Adapter>, tokens: &[u32]) -> Result<Vec<f32>> {
+        match self {
+            Tr::Cpu(t) => Ok(t.logits(ad, tokens)),
+            #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+            Tr::Gpu(t) => match ad {
+                Some(a) => t.logits(Some(&t.upload(a)?), tokens),
+                None => t.logits(None, tokens),
+            },
+        }
+    }
+}
+
+/// `|a - b| / |b|` over two tensors.
+fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
+    let d: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+    let n: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
+    (d / n.max(1e-300)).sqrt()
+}
+
+/// `compare` and `optim` (CUDA builds).
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+fn cuda_modes(mode: &str, m: &QwenModel, ad: Adapter, ep: &Episode, tokens: &[u32], steps: usize) -> Result<()> {
+    let obj = Objective::new(4.0);
+    let g = Gpu::new(m)?;
+    if mode == "optim" {
+        let (mut host, mut dev_ad) = (ad.clone(), ad.clone());
+        let mut opt = oxinfer::lora_train::AdamW::new(&host, 1e-3, 0.01);
+        let mut dev = g.upload(&ad)?;
+        for s in 0..steps {
+            let mut gr = host.zero_grads();
+            let lh = g.episode(Some(&host), ep, obj, Some((&mut gr, 1.0)))?;
+            let nh = oxinfer::lora_train::clip_grads(&mut gr, 1.0);
+            opt.step(&mut host, &gr);
+            let ld = g.accumulate(&dev, ep, obj, 1.0)?;
+            let nd = dev.step(1e-3, 0.01, 1.0)?;
+            println!("step {s}: loss host {lh:.6} device {ld:.6}, gradient norm host {nh:.5} device {nd:.5}");
+        }
+        dev.download(&mut dev_ad)?;
+        let worst = host
+            .modules()
+            .zip(dev_ad.modules())
+            .flat_map(|((_, _, a, b), (_, _, a2, b2))| a.iter().zip(a2).chain(b.iter().zip(b2)).map(|(x, y)| (x - y).abs()))
+            .fold(0f32, f32::max);
+        println!("{steps} steps: adapters within {worst:.3e} (host AdamW against the device's)");
+        return Ok(());
+    }
+    let t0 = std::time::Instant::now();
+    let mut gg = ad.zero_grads();
+    let lg = g.episode(Some(&ad), ep, obj, Some((&mut gg, 1.0)))?;
+    eprintln!("CUDA forward and backward {:.2} s", t0.elapsed().as_secs_f64());
+    let mut gg2 = ad.zero_grads();
+    let lg2 = g.episode(Some(&ad), ep, obj, Some((&mut gg2, 1.0)))?;
+    let same = lg == lg2
+        && gg.iter().zip(&gg2).all(|(a, b)| {
+            a.0.iter()
+                .zip(&b.0)
+                .chain(a.1.iter().zip(&b.1))
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+        });
+    let logits_g = g.logits(Some(&g.upload(&ad)?), tokens)?;
+    drop(g);
+    let (lc, gc, logits_c) = oxinfer::gpu::on_cpu(|| -> Result<_> {
+        let c = Hybrid::new(m, ad.first_layer())?;
+        let t0 = std::time::Instant::now();
+        let mut gc = ad.zero_grads();
+        let lc = c.episode(Some(&ad), ep, obj, Some((&mut gc, 1.0)))?;
+        eprintln!("CPU forward and backward {:.2} s", t0.elapsed().as_secs_f64());
+        Ok((lc, gc, c.logits(Some(&ad), tokens)))
+    })?;
+    let mut errs = Vec::new();
+    for ((l, name, _, _), (g, c)) in ad.modules().zip(gg.iter().zip(&gc)) {
+        for (part, a, b) in [("A", &g.0, &c.0), ("B", &g.1, &c.1)] {
+            let e = rel_l2(a, b);
+            println!("layer {l} {name} {part}: relative L2 error {e:.3e}");
+            errs.push(e);
+        }
+    }
+    errs.sort_by(f64::total_cmp);
+    let all_g: Vec<f32> = gg.iter().flat_map(|(a, b)| a.iter().chain(b)).copied().collect();
+    let all_c: Vec<f32> = gc.iter().flat_map(|(a, b)| a.iter().chain(b)).copied().collect();
+    let md = logits_g.iter().zip(&logits_c).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    println!(
+        "{} tensors: relative L2 error median {:.3e}, worst {:.3e}, all together {:.3e}; loss CUDA {lg:.6} CPU {lc:.6}; logits within {md:.3e}; a second CUDA run {}",
+        errs.len(),
+        errs[errs.len() / 2],
+        errs[errs.len() - 1],
+        rel_l2(&all_g, &all_c),
+        if same { "gives the same bits" } else { "differs" }
+    );
+    Ok(())
+}
+
+#[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))))]
+fn cuda_modes(_: &str, _: &QwenModel, _: Adapter, _: &Episode, _: &[u32], _: usize) -> Result<()> {
+    bail!("compare and optim need a build with the CUDA backend")
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args
         .next()
-        .context("usage: qwen35_train episodes|agree|fd|bench|generate|dump MODEL ...")?;
+        .context("usage: qwen35_train episodes|agree|fd|bench|generate|dump|compare|optim MODEL ...")?;
     let model = args.next().context("MODEL")?;
     let rest: Vec<String> = args.collect();
     let opt = |name: &str| rest.iter().position(|a| a == name).and_then(|i| rest.get(i + 1)).cloned();
@@ -137,6 +272,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     oxinfer::pool::init(oxinfer::pool::default_threads());
+    let gpu = match opt("--device").as_deref() {
+        None | Some("cpu") => matches!(mode.as_str(), "compare" | "optim"),
+        Some("cuda") => true,
+        Some(d) => bail!("--device {d}: expected cpu or cuda"),
+    };
+    if gpu {
+        oxinfer::gpu::ensure(oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda))?;
+    }
     let t0 = std::time::Instant::now();
     let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true)?));
     let quant = match opt("--quant") {
@@ -170,10 +313,10 @@ fn main() -> Result<()> {
         "agree" => {
             let ad_dir = std::path::PathBuf::from(rest.first().context("ADAPTER_DIR")?);
             let ad = Adapter::load(&m, &ad_dir)?;
-            let tr = Hybrid::new(&m, 0)?;
+            let tr = Tr::new(&m, 0, gpu)?;
             let t = text_tokens(len)?;
-            let ours = tr.logits(Some(&ad), &t);
-            let base = tr.logits(None, &t);
+            let ours = tr.logits(Some(&ad), &t)?;
+            let base = tr.logits(None, &t)?;
             let mut with = load()?;
             let spec = oxinfer::lora::LoraSpec::parse(ad_dir.to_str().context("path")?)?;
             oxinfer::lora::attach_specs(&mut with, &[spec], &dir, false)?;
@@ -198,12 +341,12 @@ fn main() -> Result<()> {
                     random_adapter(&m, &targets, layers.as_deref())?
                 }
             };
-            let tr = Hybrid::new(&m, ad.first_layer())?;
+            let tr = Tr::new(&m, ad.first_layer(), gpu)?;
             let t = text_tokens(len)?;
             let ep = Episode::new("dump", t[..len / 2].to_vec(), t[len / 2..].to_vec(), 1.0);
             let mut g = ad.zero_grads();
-            let loss = tr.episode(Some(&ad), &ep, Objective::new(4.0), Some((&mut g, 1.0)))?;
-            let base_loss = tr.episode(None, &ep, Objective::new(4.0), None)?;
+            let loss = tr.passes().episode(Some(&ad), &ep, Objective::new(4.0), Some((&mut g, 1.0)))?;
+            let base_loss = tr.passes().episode(None, &ep, Objective::new(4.0), None)?;
             ad.save(&m, &out.join("adapter"), &model)?;
             // The gradients in the adapter's own layout: `lora_A` gets dA, `lora_B` dB.
             let mut ga = ad.clone();
@@ -216,8 +359,8 @@ fn main() -> Result<()> {
                 let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                 Ok(std::fs::write(out.join(name), bytes)?)
             };
-            write("logits.f32", &tr.logits(Some(&ad), &t))?;
-            write("logits_base.f32", &tr.logits(None, &t))?;
+            write("logits.f32", &tr.logits(Some(&ad), &t)?)?;
+            write("logits_base.f32", &tr.logits(None, &t)?)?;
             drop(tr);
             let mut with = load()?;
             let spec = oxinfer::lora::LoraSpec::parse(out.join("adapter").to_str().context("path")?)?;
@@ -243,7 +386,8 @@ fn main() -> Result<()> {
                 .modules()
                 .map(|(l, n, a, b)| (l, n.to_string(), a.to_vec(), b.to_vec()))
                 .collect();
-            let tr = Hybrid::new(&m, ad.first_layer())?;
+            let tr = Tr::new(&m, ad.first_layer(), gpu)?;
+            let tr = tr.passes();
             let t = text_tokens(len)?;
             let ep = Episode::new("fd", t[..len / 2].to_vec(), t[len / 2..].to_vec(), 1.0);
             let obj = Objective::new(4.0);
@@ -306,12 +450,9 @@ fn main() -> Result<()> {
             let reps: usize = opt("--reps").map(|v| v.parse()).transpose()?.unwrap_or(3);
             let ad = Adapter::new(&m, 8, 16.0, &targets, None, 3)?;
             let t1 = std::time::Instant::now();
-            let tr = Hybrid::new(&m, ad.first_layer())?;
-            eprintln!(
-                "transposes {:.2} GB in {:.1} s",
-                tr.transposed_bytes as f64 / 1e9,
-                t1.elapsed().as_secs_f64()
-            );
+            let tr = Tr::new(&m, ad.first_layer(), gpu)?;
+            let tr = tr.passes();
+            eprintln!("{} in {:.1} s", tr.describe(), t1.elapsed().as_secs_f64());
             let t = text_tokens(len + 1)?;
             let ep = Episode::new("b", t[..len / 2].to_vec(), t[len / 2..].to_vec(), 1.0);
             let obj = Objective::new(4.0);
@@ -337,6 +478,14 @@ fn main() -> Result<()> {
             if let Some(kb) = hwm {
                 println!("peak resident memory {:.2} GB", kb / 1e6);
             }
+        }
+        "compare" | "optim" => {
+            let layers = opt("--layers").map(|s| parse_layers(&s)).transpose()?;
+            let ad = random_adapter(&m, &targets, layers.as_deref())?;
+            let t = text_tokens(len)?;
+            let ep = Episode::new("cmp", t[..len / 2].to_vec(), t[len / 2..].to_vec(), 1.0);
+            let steps: usize = opt("--steps").map(|v| v.parse()).transpose()?.unwrap_or(5);
+            cuda_modes(&mode, &m, ad, &ep, &t, steps)?;
         }
         "generate" => {
             let mut lines = read_lines(rest.first().context("DATA.jsonl")?)?;
