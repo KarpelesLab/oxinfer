@@ -712,7 +712,9 @@ only when nobody has seen the model run. Before, it took 10 tokens/s against the
 figures: across machines a copy of Qwen3.5-0.8B just loaded on an RTX 5080, which runs it at
 about 370 tokens/s, sent 3 of the requests it had been sent back to the Mac they came from
 (`it would start here in about 1100 s and end in 1200 s; there in 62 s`). Checked by
-`a_fresh_copy_is_not_taken_for_slow` (`src/server/peer.rs`); not run across machines again.
+`a_fresh_copy_is_not_taken_for_slow` (`src/server/peer.rs`), and across machines by the same
+run made again with the fix on the new copy's member: it sent 1 request back, on figures that
+were right (`start here in about 26 s … there in 20 s`), where it had sent 3 on the guess.
 
 ### Where a model goes
 
@@ -2158,7 +2160,10 @@ between the Mac and shiro: what the members measured is in line (below).
   of those back to the Mac: 3 because its copy, which had answered nothing yet, took itself
   for 10 tokens/s (`start here in about 1100 s … there in 62 s`: fixed since,
   [above](#a-request-that-waits-and-more-copies-of-a-busy-model)), 3 later on figures that were
-  right (44 to 49 s there, 35 s on the Mac).
+  right (44 to 49 s there, 35 s on the Mac). Made again with the fix on mizuki: all 40
+  answered, in at most 51.9 s; the Mac sent 23 on to mizuki once its copy was loaded (2 s
+  after the burst, with 39 waiting), and mizuki sent 1 back (`start here in about 26 s and end
+  in 28 s; there in 20 s`).
 - **Another copy, unasked.** During the first busy run below, shiro was started again taking
   models on request while mizuki's 6 clients waited on its 4 sessions: mizuki logged `requests
   of b wait here (2 now, for 62 s): another copy on shiro (… est. 413 tok/s …)`, shiro loaded
