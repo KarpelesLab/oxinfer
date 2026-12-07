@@ -700,15 +700,31 @@ a request asked of the first is answered by the second, and nothing moves back) 
 `a_forwarded_request_moves_on_between_processes` (three members: the first lists nothing and
 sends 40 requests at once to the second, which runs one at a time; once ten wait there, the
 third loads a copy by hand; all 40 are answered, the second sent some of those that waited on
-to the third (the request's second move), the first sent none there). Not checked on separate
-machines.
+to the third (the request's second move), the first sent none there). On four separate
+machines: [On four machines of one LAN](#on-four-machines-of-one-lan) (a move from a Mac to
+an RTX PRO 6000, and 35 of 40 waiting requests sent on from the Mac to a copy loaded on
+another machine).
+
+A copy that has answered nothing yet (just loaded, its first requests not started) takes
+for itself, when it weighs sending a waiting request on, the speed the other copies were
+seen at (their mean), as they are taken to run as here when they said nothing; 10 tokens/s
+only when nobody has seen the model run. Before, it took 10 tokens/s against the others'
+figures: across machines a copy of Qwen3.5-0.8B just loaded on an RTX 5080, which runs it at
+about 370 tokens/s, sent 3 of the requests it had been sent back to the Mac they came from
+(`it would start here in about 1100 s and end in 1200 s; there in 62 s`). Checked by
+`a_fresh_copy_is_not_taken_for_slow` (`src/server/peer.rs`); not run across machines again.
 
 ### Where a model goes
 
 One cost model decides every placement: which member a request has a model loaded on, where a
 load by hand goes, where a download goes, and which two members split a model
-(`src/server/cluster/place.rs`; every constant below is in its `POLICY`). **None of its speed
-estimates was checked against a cluster of real machines** (see [what to check](#what-to-check-on-real-machines)).
+(`src/server/cluster/place.rs`; every constant below is in its `POLICY`). Its GPU estimates
+were checked against runs on four machines for two models
+([On four machines of one LAN](#on-four-machines-of-one-lan)): the order of the members was
+right, and the estimates were low (6% to 7% under plain decoding on the two discrete NVIDIA
+cards, 12% to 30% under what the machines did by default, which drafts with the model's own
+MTP layer on Qwen3.5); the rest of
+[what to check](#what-to-check-on-real-machines) was not.
 
 For each placement that can be done (the whole model on one member, or split across a pair),
 two figures are estimated, and the placements are ordered by one:
@@ -772,7 +788,9 @@ cost = seconds until it can answer + work / speed
   of its own: measured at the first idle look once the GPU runs; busy all along, measured at
   10, 11, 12, 13 and 14 minutes, published at 14 with the best of the five, then raised; an
   idle moment's figure replaces it and ends the watch; a busy figure kept from before is only
-  raised; ten failures end it) and `the_kept_gpu_figure`; not on a busy GPU. It keeps
+  raised; ten failures end it) and `the_kept_gpu_figure`; on a busy RTX 5080 with the waits
+  shortened (`OXINFER_CLUSTER_GPU_BUSY=AFTER[,EVERY]`, seconds, for such a run: 60 and 20
+  there), the busy figure was the idle one ([below](#on-four-machines-of-one-lan)). It keeps
   the figure in `speed.json` of the state directory, for that device (its backend, name and
   memory), so that it is published from the next start on at once, and publishes it as
   `device.measured_gbps` (an older member does not; `device.bandwidth_gbps` stays the table's
@@ -945,8 +963,11 @@ kept across a restart.
 
 #### What to check on real machines
 
-Everything here ran on one machine. On the real cluster, with `oxinfer cluster place MODEL`
-(and `--json`) on each member:
+Everything here ran on one machine; the GPU estimates were since compared with runs on an RTX
+5080, an RTX PRO 6000, a DGX Spark and an M3 Ultra
+([On four machines of one LAN](#on-four-machines-of-one-lan)), not the CPU estimates, the
+L40S, a split or a download. On the real cluster, with `oxinfer cluster place MODEL` (and
+`--json`) on each member:
 
 - `speed.cpu_gbps` in each member's `GET /v1/cluster` against what that member decodes: for
   a model loaded on its CPU, `tokens_per_sec` of its first option (basis `measured`) against
@@ -1954,6 +1975,7 @@ second. The same was done through the web GUI in a headless browser
 
 None of this ran on a cluster of real machines: not the five-member one this was written for,
 no model of real size, no split model outside the tests, no member behind another network.
+What ran since on two Sparks and on four machines of one LAN is in the next two sections.
 
 ### On two Sparks
 
@@ -2055,6 +2077,114 @@ Not checked on the Sparks: a member or half of a split dying (the tests only; th
 the bug above, where the front reported `the worker failed at position 0`), members of two
 versions and an update, a cold load of GLM-5.3-Flash through the cluster, a split on the GPUs,
 the page's join form and buttons, and anything with more than two machines.
+
+### On four machines of one LAN
+
+A cluster made for the test, of one `oxinfer serve` on each of four machines, beside the
+servers those machines run (it never knew of them): each process with a state directory, a
+model cache and a `HOME` of its own in a scratch directory, the test's own secret (made by the
+first member, copied to the others over SSH and given as `--cluster-secret @FILE`), its HTTP
+port on loopback (the requests were made on each machine) and its cluster port on all
+addresses. One build of one commit (`--profile ci`), `--no-update-check --no-auto-update
+--learn-dir none`, the default intervals (not `OXINFER_CLUSTER_FAST`: every member measured
+its CPU and its GPU itself). Qwen3.5-0.8B (1.8 GB) and Qwen3.5-4B (9.3 GB, bf16) were fetched
+anonymously on each machine. One morning; one run of each thing unless a range is given.
+
+| member | machine | GPU, and the bandwidth the member measured | network |
+|---|---|---|---|
+| mizuki | x86-64, 64 threads, 125 GB | RTX 5080 16 GB: 816 GB/s (815 to 821 over the morning) | wired, 1 Gb/s, its own subnet, routed to the others |
+| shiro | x86-64, 192 threads, 251 GB | RTX PRO 6000 96 GB: 1472 GB/s | wired, 1 Gb/s |
+| Mac | Mac Studio, M3 Ultra, 96 GB | 784 GB/s | wired |
+| spark | DGX Spark (GB10), 121 GB | 245 GB/s | Wi-Fi |
+
+The round trips by `ping` were 14 to 88 ms from mizuki and the Spark to the others, 3 to 5 ms
+between the Mac and shiro: what the members measured is in line (below).
+
+- **Joining over the LAN.** The three others joined mizuki by its address
+  (`--join 192.168.88.24:18711`): each saw it up within the 10 s before the first look, and
+  all four saw each other up. The links they measured: mizuki to
+  the Mac 19.5 ms and 0.56 MB/s, to shiro 26.8 ms and 0.66 MB/s; shiro to the Mac 4.3 ms and
+  17.9 MB/s; the links to and from the Spark (Wi-Fi) 16 to 199 ms and 0.2 to 1.6 MB/s. (Over 20 ms of round
+  trip a burst is 512 KB, which says little of the link's rate.) Every machine's `172.17.0.1`
+  (Docker's bridge) was refused or timed out, and so were shiro's link-local address and the
+  Spark's direct-link ones, as expected from another network.
+- **The Mac could not dial its own network.** Its member got `No route to host` (os error 65)
+  from 192.168.0.25 and 192.168.0.51, which `nc` reached from the Mac, and which the same
+  binary reached from an SSH session but not when started detached as the member was: macOS's
+  local network privacy, by all appearances (not looked into further). It reached mizuki,
+  on another subnet. The others said `cannot dial this node: keeping reverse links open to
+  it`, and everything below between the Mac and shiro or the Spark went over reverse links.
+- **Placement.** `oxinfer cluster place Qwen/Qwen3.5-4B`, asked of mizuki once each GPU had run
+  a model: `shiro (cuda, measured 1472 GB/s): est. 135 tok/s`, then mizuki 85 (`reference`),
+  the Mac 59 and the Spark 29 (`measured`); asked of the Spark and of the Mac, the same order.
+  For Qwen3.5-0.8B (class `small`) the member asked came first, as designed.
+- **The estimates against the runs** (tokens per second; 1,024-token greedy answers to one
+  story prompt; "default" is what the server and the CLI do, which on Qwen3.5 drafts with the
+  model's own MTP layer, 1.86 to 1.96 tokens a forward here; "plain" is `--no-draft`; the
+  server's figure is `load.models.ID.peak_tokens_per_sec`, the others the CLI's decode rate):
+
+  | member | 0.8B est. | 0.8B seen (server) | 4B est. | 4B default | 4B plain |
+  |---|---|---|---|---|---|
+  | mizuki | 312 | 372 (+19%; 374 plain) | 84.6 | 105 server, 103 CLI (+22% to 24%) | 89.9 (+6%) |
+  | shiro | 419 | 504 (+20%) | 135 | 157 server and CLI (+16%) | 144 (+7%) |
+  | Mac | 283 | 317 (+12%) | 59.1 | 77 twice (+30%); later 58, 45 and 53 | 73.5 (+25%) |
+  | spark | 131 | 158 (+21%) | 28.6 | 35.3 and 35.6 CLI (+24%) | not run |
+
+  (The Mac's later runs were made while another job used 31 of its cores; the 77 before it
+  started.) So the order was right everywhere, and the estimates are low: for plain decoding
+  on the discrete NVIDIA cards by 6% to 7% with the 4B, on the M3 Ultra by 25%; the 0.8B by
+  12% to 21% everywhere; the MTP draft, which the estimate does not count, adds 9% to 17% to
+  the 4B on CUDA. Nothing was changed for it: the members' ratios, which decide a move, were
+  within 12% of the runs', and a move asks for twice the speed.
+- **A request sent to a member that loads the model.** With the 4B loaded on the Mac and
+  idle, a request asked of the Mac went to mizuki, which loaded its own copy (5.6 s) and
+  answered (16.7 s with the load): by the estimates it would end there in 29.6 s with the
+  load, on the Mac in 33.8 s, and those fall in steps of 25% that differ by one (36 and 37),
+  so the sooner one was taken, as designed ([Where a request runs](#where-a-request-runs)).
+  Figures 14% apart can be a step apart when a boundary falls between them.
+- **A loaded model moves to a faster member.** The 4B loaded by hand on the Mac at 02:42:10,
+  nothing asked of it, mizuki and shiro taking models on request: at 02:44:12 the Mac logged
+  `q4b moves to shiro, which runs it much faster (135 tok/s there, 59 here: 19 s saved on 2000
+  tokens for a load of 6 s; …)`, shiro loaded it in 2.9 s, the Mac unloaded its copy at
+  02:44:16 (`loaded there, unloaded here`), and a request asked of the Mac then was answered
+  by shiro (1,024 tokens in 7.2 s). mizuki (1.4 times the Mac by the estimates) was not a
+  candidate. Nothing moved back.
+- **Waiting requests move on to a new copy.** The Spark listed nothing and took no model on
+  request; the Mac listed Qwen3.5-0.8B with `parallel=1`; mizuki and shiro took nothing on
+  request. 40 requests of 1,000 tokens at once to the Spark, all sent on to the Mac; 1 s later,
+  with 19 waiting there, mizuki loaded a copy by hand (1.8 s). All 40 were answered, in 6.3 to
+  76.3 s: the Spark sent 40 to the Mac and none to mizuki, the Mac sent 35 on to mizuki
+  (`it would start here in about 18 s and end in 20 s; there in 3 s`, …), and mizuki sent 6
+  of those back to the Mac: 3 because its copy, which had answered nothing yet, took itself
+  for 10 tokens/s (`start here in about 1100 s … there in 62 s`: fixed since,
+  [above](#a-request-that-waits-and-more-copies-of-a-busy-model)), 3 later on figures that were
+  right (44 to 49 s there, 35 s on the Mac).
+- **Another copy, unasked.** During the first busy run below, shiro was started again taking
+  models on request while mizuki's 6 clients waited on its 4 sessions: mizuki logged `requests
+  of b wait here (2 now, for 62 s): another copy on shiro (… est. 413 tok/s …)`, shiro loaded
+  it, and the next 206 requests asked of mizuki ran on shiro.
+- **Members that go down and come back.** The Mac's member killed (`SIGKILL`): one member
+  showed it unreachable after 2 s, all three after 13 s. Started again on its state directory,
+  without `--join`: all three showed it up within 8 s; the Mac showed shiro up some 40 s
+  after its start, once shiro had opened reverse links to it again. shiro's member stopped
+  (`SIGTERM`): all three showed it unreachable within 5 s; started again on another cluster
+  port (18742 for 18741), without `--join`: up for all three within 10 s, and mizuki logged
+  `member 7a40b658 listens on port 18742 now, not 18741`.
+- **A busy GPU's bandwidth.** mizuki's member started with no GPU figure kept and
+  `OXINFER_CLUSTER_GPU_BUSY=60,20`, Qwen3.5-0.8B listed with `parallel=4` and loaded by the
+  first of 6 client loops of 400-token answers (each loop asking again as soon as it had its
+  answer; 517 answers, 206,800 tokens in 424 s, 5 or 6 requests in flight at every look): the
+  busy figure, 816.1 GB/s, was published 2 min 26 s after the start (`"busy": true` in
+  `speed.json`), raised to 818.7 and 820.8 by later measurements, and replaced by an idle one
+  (815.2, `"busy": false`) within 10 s of the clients' end. Idle, the same card measured 816 and
+  821. So with 6 requests on 4 sessions the best of five copies under load reaches what the
+  card does idle. (A first run was spoilt by the copy above: once shiro ran the requests,
+  mizuki's card had nothing to do and measured 821, idle, at the moment the busy figure was
+  due.)
+
+Not checked on these machines: the CPU estimates, the L40S (gpujp has no SSH), a split, the
+50 MB/s of a download, the Spark as the slower side of a move (its GPU's lock was held by
+other work for most of the morning), a member that dies while it runs a request.
 
 ## The link
 
