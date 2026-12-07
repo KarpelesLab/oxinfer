@@ -6,9 +6,12 @@
 //! qwen35_train agree MODEL ADAPTER_DIR [--len N]
 //! qwen35_train fd MODEL [--layers A-B] [--targets LIST] [--len N] [--rel F]
 //! qwen35_train bench MODEL [--len N] [--targets LIST] [--reps N]
-//! qwen35_train generate MODEL DATA.jsonl [--lora DIR] [--max N] [--only-holdout]
+//! qwen35_train generate MODEL DATA.jsonl [--lora DIR] [--max N] [--only-holdout] [--first N] [--multiline]
 //! qwen35_train dump MODEL OUT_DIR [--adapter DIR] [--layers A-B] [--targets LIST] [--len N]
 //! ```
+//!
+//! Every mode but `episodes` takes `--quant bf16|q8|q4`, the precision the weights are loaded with
+//! (default bf16), as `oxinfer lora-train --quant`.
 //!
 //! `episodes` writes `episodes.jsonl` and `outcomes.jsonl` for `oxinfer lora-train --profile
 //! PROFILE_DIR` from lines `{"id", "prompt", "completion", "reward"}` (reward 1 when absent), the
@@ -22,7 +25,8 @@
 //! completion) and prints tokens per second.
 //! `generate` decodes each line's prompt greedily (up to `--max` tokens, stopping at a newline
 //! or the end of text) and counts the replies equal to the line's completion; `--only-holdout`
-//! keeps the lines `lora-train` holds out (`oxinfer::lora_train::split` at 0.2).
+//! keeps the lines `lora-train` holds out (`oxinfer::lora_train::split` at 0.2), `--first N` the
+//! first N lines, and `--multiline` replies up to the end of text rather than their first line.
 //! `dump` writes what `tools/lora_peft_check.py` compares with PyTorch and peft, for one episode
 //! of N tokens (half prompt, half completion): `adapter/` (the folder `--adapter` names, else a
 //! random rank-4 adapter with `B` nonzero, as `fd`'s), `grads/` (a PEFT folder of the same keys
@@ -130,7 +134,11 @@ fn main() -> Result<()> {
     oxinfer::pool::init(oxinfer::pool::default_threads());
     let t0 = std::time::Instant::now();
     let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true)?));
-    let load = || QwenModel::load(QwenConfig::load(&dir)?, files, oxinfer::model::Quant::Bf16);
+    let quant = match opt("--quant") {
+        Some(q) => oxinfer::model::Quant::parse(&q).with_context(|| format!("--quant {q}: expected bf16, q8 or q4"))?,
+        None => oxinfer::model::Quant::Bf16,
+    };
+    let load = || QwenModel::load(QwenConfig::load(&dir)?, files, quant);
     let m = load()?;
     eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
     let len: usize = opt("--len").map(|v| v.parse()).transpose()?.unwrap_or(64);
@@ -303,6 +311,14 @@ fn main() -> Result<()> {
                     len as f64 / both
                 );
             }
+            // Linux: the process's peak resident set (`VmHWM`).
+            let hwm = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+                let l = s.lines().find(|l| l.starts_with("VmHWM:"))?.to_string();
+                l.split_whitespace().nth(1)?.parse::<f64>().ok()
+            });
+            if let Some(kb) = hwm {
+                println!("peak resident memory {:.2} GB", kb / 1e6);
+            }
         }
         "generate" => {
             let mut lines = read_lines(rest.first().context("DATA.jsonl")?)?;
@@ -316,8 +332,21 @@ fn main() -> Result<()> {
                 let spec = oxinfer::lora::LoraSpec::parse(&ad)?;
                 oxinfer::lora::attach_specs(&mut m, &[spec], &dir, false)?;
             }
+            if let Some(n) = opt("--first") {
+                lines.truncate(n.parse()?);
+            }
             let max: usize = opt("--max").map(|v| v.parse()).transpose()?.unwrap_or(48);
-            let stop = |s: &str| s.contains('\n') || s.contains("<|endoftext|>");
+            let multi = flag("--multiline");
+            let stop = |s: &str| (!multi && s.contains('\n')) || s.contains("<|endoftext|>");
+            // The reply: up to the end of text, or its first line.
+            let cut = |s: &str| -> String {
+                let s = s.split("<|endoftext|>").next().unwrap_or("");
+                if multi {
+                    s.to_string()
+                } else {
+                    s.split('\n').next().unwrap_or("").to_string()
+                }
+            };
             let mut exact = 0;
             for l in &lines {
                 let mut s = m.new_session();
@@ -334,8 +363,7 @@ fn main() -> Result<()> {
                     }
                     logits = m.forward(&mut s, &[next]);
                 }
-                let reply = text.split(['\n']).next().unwrap_or("").replace("<|endoftext|>", "");
-                let want = l.completion.split('\n').next().unwrap_or("").replace("<|endoftext|>", "");
+                let (reply, want) = (cut(&text), cut(&l.completion));
                 let ok = reply.trim() == want.trim();
                 exact += ok as usize;
                 println!("{} [{}] {:?} -> {:?}", l.id, if ok { "=" } else { " " }, l.prompt, reply);
