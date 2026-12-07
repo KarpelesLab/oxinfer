@@ -462,6 +462,100 @@ impl<'a> QwenMtp<'a> {
         })
     }
 
+    /// The layer as a multi-token device plan of [`MTP_PLAN_ROWS`] rows (Qwen4-Exp only), for
+    /// [`Self::gpu_rows`].
+    fn gpu_multi_plan(&self, model: &QwenModel) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
+        if self.exp.is_none() || std::env::var("OXINFER_MTP_MULTI_ROWS").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        self.gpu_plan(model)?;
+        self.gpu_plans.get(1, || {
+            let be = crate::gpu::active()?;
+            self.gpu_graph(model).and_then(|g| be.decode_plan_multi(&g, MTP_PLAN_ROWS))
+        })
+    }
+
+    /// Rows through the layer in one device step (at most [`MTP_PLAN_ROWS`]; Qwen4-Exp's layer):
+    /// as many [`Self::gpu_row`]s without logits, the outputs `[n, W]`. None (nothing changed)
+    /// without a plan.
+    pub(crate) fn gpu_rows(&self, model: &QwenModel, sess: &mut MtpSession, hids: &[f32], toks: &[u32]) -> Option<Vec<f32>> {
+        let (n, pos) = (toks.len(), sess.kv.len);
+        let e = self.exp.as_ref()?;
+        if n < 2 || n > MTP_PLAN_ROWS || pos + n > crate::qwen4exp::QSA_GPU_MAX_POS {
+            return None;
+        }
+        let plan = self.gpu_multi_plan(model)?;
+        let (h, w) = (self.hidden, hids.len() / n);
+        let mut x = vec![0f32; n * (h + w)];
+        for (j, (&tok, hid)) in toks.iter().zip(hids.chunks_exact(w)).enumerate() {
+            let row = &mut x[j * (h + w)..(j + 1) * (h + w)];
+            self.embed.as_ref().unwrap_or(&model.embed).row(tok as usize, &mut row[..h]);
+            row[h..].copy_from_slice(hid);
+        }
+        let cs = {
+            let MtpSession { idx, spans, .. } = sess;
+            model.exp_mtp_pool(e, idx.as_mut()?, spans, pos, false);
+            model.exp_mtp_rope_rows(spans, pos, n)
+        };
+        // The CPU path's rows from the same cache ([`set_device_check`]).
+        let reference = DEVICE_CHECK.load(std::sync::atomic::Ordering::Relaxed).then(|| {
+            crate::gpu::on_cpu(|| {
+                let mut s = MtpSession {
+                    kv: sess.kv.clone(),
+                    idx: sess.idx.clone(),
+                    ratio: sess.ratio,
+                    spans: sess.spans.clone(),
+                    gpu: Default::default(),
+                };
+                self.forward(model, &mut s, hids, toks)
+            })
+        });
+        let mut hidden = vec![0f32; n * w];
+        let ok = {
+            let MtpSession { kv, idx, gpu, .. } = sess;
+            let mut caches: Vec<&mut LayerCache> = vec![kv];
+            caches.extend(idx.as_mut().map(|c| c.kv_mut()));
+            plan.step(
+                gpu,
+                crate::gpu::decode::Step {
+                    pos,
+                    t: n,
+                    rope_cs: &cs,
+                    x: &x,
+                    x2: &[],
+                    kv: &mut caches,
+                    states: &mut [],
+                    hidden: &mut hidden,
+                    logits: None,
+                    params: None,
+                    capture: None,
+                    scratch: false,
+                    states_kept: false,
+                },
+            )
+        };
+        if !ok {
+            return None;
+        }
+        let MtpSession { idx, spans, .. } = sess;
+        model.exp_mtp_repool(e, idx.as_mut()?, spans, pos, n);
+        if let Some(out) = reference {
+            let scale = out
+                .iter()
+                .filter(|v| v.is_finite())
+                .fold(0f32, |m, v| m.max(v.abs()))
+                .max(f32::MIN_POSITIVE);
+            let d = out
+                .iter()
+                .zip(&hidden)
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
+                .fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            let mut wst = DEVICE_WORST.lock().unwrap_or_else(|p| p.into_inner());
+            *wst = (wst.0 + n, wst.1.max(d / scale));
+        }
+        Some(hidden)
+    }
+
     /// One row through the layer on the device plan: hidden state `hid` (`H`; Qwen4-Exp: the
     /// residual streams, `hc * H`) with the token after it, at the MTP cache's next position
     /// (appended to it, as [`Self::forward`] does). The output (normed; Qwen4-Exp: the layer's
@@ -802,9 +896,14 @@ pub fn max_exact_draft() -> usize {
     crate::kernels::decode_max_tokens() - 1
 }
 
-/// Most pending rows run one by one on the MTP layer's device plan (more, a prompt's, take the
-/// host path's multi-row matmuls).
+/// Most pending rows run on the MTP layer's device plans (more, a prompt's, take the host path's
+/// multi-row matmuls): one by one, or (Qwen4-Exp) [`MTP_PLAN_ROWS`] at a time but the last.
 const MULTI_ROWS_ON_PLAN: usize = 8;
+const MULTI_ROWS_ON_MULTI_PLAN: usize = 64;
+
+/// Rows of the MTP layer's multi-token device plan ([`QwenMtp::gpu_rows`]: the rows of the
+/// plain rounds before a round with drafts, which it catches up on).
+const MTP_PLAN_ROWS: usize = 8;
 
 /// Longest draft the cost-aware policy considers.
 pub const MAX_DRAFT: usize = 14;
@@ -865,9 +964,22 @@ pub struct DraftCosts {
     /// `tried[j]` / `ok[j]`: rounds whose draft reached position `j`, and those that accepted it.
     pub tried: Vec<usize>,
     pub ok: Vec<usize>,
+    /// Moving average of the MTP layer's catching up on one row of the plain rounds before a
+    /// round with drafts (not part of that round's time: it is the plain rounds' cost, which a
+    /// probe after them pays).
+    pub catch_row_secs: f64,
 }
 
 impl DraftCosts {
+    /// Records a catch-up on the rows of plain rounds: `secs` a row.
+    pub(crate) fn record_catch_up(&mut self, secs: f64) {
+        self.catch_row_secs = if self.catch_row_secs > 0.0 {
+            0.7 * self.catch_row_secs + 0.3 * secs
+        } else {
+            secs
+        };
+    }
+
     pub(crate) fn record(&mut self, k: usize, secs: f64, accepted: usize, step_secs: Option<f64>) {
         // The second sample replaces the first, which may include building a GPU plan (a plain
         // round of Qwen3.5-9B on an RTX 5080: 22.6 ms, then 7.4; kept at 70%, it priced plain
@@ -944,9 +1056,18 @@ impl DraftCosts {
         };
         let rate = |k: usize| self.round_time(k).map_or(0.0, |t| self.expected_tokens(k) / t);
         if rate(best) * plain >= 1.0 {
-            // One round in 8 drafts one more, so that the next length stays measured.
+            // One round in 8 drafts one more, so that the next length stays measured; one in 32
+            // once it is measured and loses by more than a tenth (on prose, Qwen4-35B-A3B on an
+            // RTX PRO 6000: 2 drafts 7.5 ms a token against 6.2 for 1).
             let rounds: usize = self.round_secs.iter().skip(1).map(|e| e.1).sum();
-            return Some(if rounds % 8 == 7 { (best + 1).min(k_max.max(1)) } else { best });
+            let next = (best + 1).min(k_max.max(1));
+            let known = self.round_secs.get(next).is_some_and(|e| e.1 >= 4);
+            let every = if next > best && known && rate(next) < 0.9 * rate(best) {
+                32
+            } else {
+                8
+            };
+            return Some(if rounds % every == every - 1 { next } else { best });
         }
         let (mut k_probe, mut loss) = (best, f64::INFINITY);
         for k in 1..=k_max.max(1) {
@@ -955,6 +1076,8 @@ impl DraftCosts {
                 (k_probe, loss) = (k, l);
             }
         }
+        // A probe also pays the MTP layer's catching up on the plain rounds' rows.
+        loss += self.catch_row_secs * self.plain_run as f64;
         let samples = self.round_secs.iter().skip(1).map(|e| e.1).sum();
         Some(if crate::spec_cost::probe_due(self.plain_run, loss, plain, samples) {
             k_probe
@@ -1114,18 +1237,38 @@ impl<'m> MtpDecoder<'m> {
             return None;
         }
         let h = self.model.mtp_width();
-        if n <= MULTI_ROWS_ON_PLAN {
+        // (Qwen4-Exp: the rows but the last in steps of up to `MTP_PLAN_ROWS` on the multi-token
+        // plan; on an RTX PRO 6000 a row of Qwen4-35B-A3B's layer alone took 0.25 ms, then the
+        // CPU path took over past 8 rows at 1-2 ms a row.)
+        let multi = n > 2 && n <= MULTI_ROWS_ON_MULTI_PLAN && self.mtp.gpu_multi_plan(self.model).is_some();
+        if n <= MULTI_ROWS_ON_PLAN || multi {
             let mut last = None;
-            for i in 0..n {
+            let mut i = 0;
+            while i < n {
+                let m = if multi { (n - 1 - i).min(MTP_PLAN_ROWS) } else { 0 };
+                if m >= 2
+                    && let Some(out) = self.mtp.gpu_rows(
+                        self.model,
+                        &mut self.msess,
+                        &self.pend_h[i * h..(i + m) * h],
+                        &self.pend_t[i..i + m],
+                    )
+                {
+                    last = Some((out[(m - 1) * h..].to_vec(), None));
+                    i += m;
+                    continue;
+                }
                 let row = &self.pend_h[i * h..(i + 1) * h];
                 match self
                     .mtp
                     .gpu_row(self.model, &mut self.msess, row, self.pend_t[i], want_logits && i + 1 == n)
                 {
-                    Some(r) => last = Some(r),
-                    None if i == 0 => break,
-                    // (A failure past the first row: the rest on the host path, below.)
+                    Some(r) => {
+                        last = Some(r);
+                        i += 1;
+                    }
                     None => {
+                        // (A failure past the first row: the rest on the host path, below.)
                         self.pend_h.drain(..i * h);
                         self.pend_t.drain(..i);
                         last = None;
@@ -1178,6 +1321,7 @@ impl<'m> MtpDecoder<'m> {
             self.model
                 .gpu_multi_plan_pub(self.opts.draft_tokens.max(1) + 1, self.opts.fast_verify);
             self.mtp.gpu_plan(self.model);
+            self.mtp.gpu_multi_plan(self.model);
         }
         let mut last = Vec::new();
         let mut start = 0;
@@ -1252,6 +1396,10 @@ impl<'m> MtpDecoder<'m> {
             let (mut g, mut lg) = self.flush_logits(true).expect("pending MTP row");
             if rows > 1 {
                 catch_up = t_flush.elapsed().as_secs_f64() * (rows - 1) as f64 / rows as f64;
+                // (After plain rounds: their rows.)
+                if self.stats.costs.plain_run > 0 {
+                    self.stats.costs.record_catch_up(catch_up / (rows - 1) as f64);
+                }
             }
             debug_assert_eq!(self.msess.len(), n);
             for j in 0..k {

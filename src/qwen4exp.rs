@@ -2021,6 +2021,29 @@ impl<'a> QwenModel<'a> {
         }
     }
 
+    /// [`Self::exp_mtp_pool`] after a device step of `t` rows at `pos`: the blocks the rows ended
+    /// pooled again on the host.
+    pub(crate) fn exp_mtp_repool(&self, e: &MtpExp, ic: &mut IdxCache, spans: &[crate::qwen::VisionSpan], pos: usize, t: usize) {
+        let r = self.cfg.indexer_compress_ratio.max(1);
+        let rope_at = |p: usize, n: usize| self.rope_cs(spans, p, n);
+        ic.pooled_n = ic.pooled_n.min(pos / r);
+        self.qsa_pool(&e.indexer, ic, &rope_at, (pos + t) / r);
+    }
+
+    /// The RoPE rows of a device step of the MTP layer over `t` rows at `pos`: each table's rows
+    /// in turn (the layout of [`Self::exp_rope_rows`]), from [`Self::exp_mtp_rope`]'s.
+    pub(crate) fn exp_mtp_rope_rows(&self, spans: &[crate::qwen::VisionSpan], pos: usize, t: usize) -> Vec<f32> {
+        let rows: Vec<Vec<f32>> = (0..t).map(|j| self.exp_mtp_rope(spans, pos + j)).collect();
+        let half = rows.first().map_or(0, |r| r.len() / 2);
+        let mut cs = Vec::with_capacity(t * 2 * half);
+        for k in 0..2 {
+            for r in &rows {
+                cs.extend_from_slice(&r[k * half..(k + 1) * half]);
+            }
+        }
+        cs
+    }
+
     /// Runs token `tok` through the Qwen4-Exp GPU decode plan (see [`Self::exp_gpu_graph`]): the
     /// mixed hidden state and, if wanted, the logits. None (nothing changed) when unavailable.
     pub(crate) fn exp_gpu_step(
@@ -2417,15 +2440,23 @@ impl<'a> QwenModel<'a> {
     fn ngram_rows(&self, ex: &Exp<'a>, toks: &[u32], t: usize) -> Vec<f32> {
         let Some(p) = &ex.ple else { return Vec::new() };
         let mut out = vec![0f32; t * p.e];
-        let mut rows = Vec::new();
+        let (mut rows, mut jobs) = (Vec::new(), Vec::new());
         for j in 0..t {
             rows.clear();
             p.rows(toks, toks.len() - t + j, &mut rows);
-            for (i, &r) in rows.iter().enumerate() {
-                let o = j * p.e + i * p.table.dim;
-                p.table.row(r, &mut out[o..o + p.table.dim]);
-            }
+            jobs.extend(rows.iter().enumerate().map(|(i, &r)| (r, j * p.e + i * p.table.dim)));
         }
+        // On the thread pool: a row is a page fault where the mapped table's page is not mapped
+        // yet, a read from storage where it is not in the page cache (Qwen4-35B-A3B on an RTX PRO
+        // 6000's host, a verification of 3 tokens: 0.2 ms, at times 2.4 to 16 ms, one row after
+        // the other).
+        let (table, dim, base) = (&p.table, p.table.dim, out.as_mut_ptr() as usize);
+        crate::pool::run(jobs.len(), &|k| {
+            let (r, o) = jobs[k];
+            // SAFETY: each job writes its own `dim` floats of `out`.
+            let dst = unsafe { std::slice::from_raw_parts_mut((base as *mut f32).add(o), dim) };
+            table.row(r, dst);
+        });
         out
     }
 
