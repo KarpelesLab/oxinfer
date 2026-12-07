@@ -560,6 +560,19 @@ pub(crate) fn offload_decision(
     })
 }
 
+/// One answer's tokens per second here, for [`offload_decision`]: the mean of the answers that
+/// run here (`running`), else the best this machine saw of the model (`peak`), else the mean of
+/// what the machines that have it loaded saw there (`there`: a copy that has answered nothing
+/// yet is taken to run as they do, as they are taken to run as here when they said nothing),
+/// else [`Offload::unknown_speed`]. Before, a copy that had answered nothing took that guess
+/// for itself against what the others had seen: a copy of 0.8B just loaded on an RTX 5080,
+/// with requests waiting, took itself for 10 tokens/s and sent them back to the member they
+/// came from ("start here in about 1100 s ... there in 62 s").
+pub(crate) fn speed_here(running: &[f64], peak: Option<f64>, there: &[f64], o: &Offload) -> f64 {
+    let mean = |v: &[f64]| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
+    mean(running).or(peak).or_else(|| mean(there)).unwrap_or(o.unknown_speed)
+}
+
 /// A version as numbers to compare (`0.0.24` and `v0.0.24-rc1` alike: the first four runs of
 /// digits).
 pub(crate) fn version_fields(v: &str) -> [u64; 4] {
@@ -2758,11 +2771,13 @@ impl Peers {
                 .and_then(Value::as_f64)
                 .filter(|x| *x > 0.0)
         };
-        let speed = if rates.is_empty() {
-            peak(&api.cluster.auto.load_json(api)).unwrap_or(OFFLOAD.unknown_speed)
-        } else {
-            rates.iter().sum::<f64>() / rates.len() as f64
-        };
+        let list = self.peers();
+        let seen_there: Vec<f64> = list
+            .iter()
+            .filter(|p| p.model(model).is_some_and(|m| m.loaded))
+            .filter_map(|p| p.raw().as_ref().and_then(peak))
+            .collect();
+        let speed = speed_here(&rates, peak(&api.cluster.auto.load_json(api)), &seen_there, &OFFLOAD);
         // The requests that run: what each has left; those that wait ahead of this one.
         let running: Vec<f64> = here
             .iter()
@@ -2773,7 +2788,6 @@ impl Peers {
             .iter()
             .filter(|r| r.stage == activity::Stage::Queued && r.id != me.id && r.elapsed > me.elapsed)
             .count();
-        let list = self.peers();
         let mut there = Vec::new();
         for (i, p) in list.iter().enumerate() {
             let Some(m) = p.model(model).filter(|m| m.loaded) else { continue };
@@ -3282,6 +3296,31 @@ mod tests {
         // by the members it waited on.
         assert_eq!((0..=4).map(moves_on).collect::<Vec<_>>(), [true, true, true, false, false]);
         assert_eq!(MAX_HOPS, 3);
+    }
+
+    /// A copy that has answered nothing yet, with requests waiting on it: it takes the speed the
+    /// other copies were seen at, not 10 tokens/s, and keeps the requests a copy as fast would
+    /// keep. (Seen across machines: 35 requests moved from a Mac to a copy just loaded on an
+    /// RTX 5080, which sent 3 of them back with "start here in about 1100 s ... there in 62 s".)
+    #[test]
+    fn a_fresh_copy_is_not_taken_for_slow() {
+        let o = &OFFLOAD;
+        assert_eq!(speed_here(&[300.0, 340.0], Some(100.0), &[50.0], o), 320.0);
+        assert_eq!(speed_here(&[], Some(100.0), &[50.0], o), 100.0);
+        assert_eq!(speed_here(&[], None, &[300.0, 334.0], o), 317.0);
+        assert_eq!(speed_here(&[], None, &[], o), o.unknown_speed);
+        // 30 requests wait ahead of this one here (one session, one answer running); the other
+        // copy has 40 of its own at 100 tokens/s.
+        let other = Runner {
+            at: 1,
+            requests: 40,
+            parallel: 1,
+            speed: 100.0,
+            far: 1,
+        };
+        let decide = |speed| offload_decision(&[2.0], 1, 30, 256.0, speed, &[other], o);
+        assert!(decide(o.unknown_speed).is_some(), "the old guess sends it away");
+        assert!(decide(speed_here(&[], None, &[100.0], o)).is_none(), "{:?}", decide(100.0));
     }
 
     #[test]
