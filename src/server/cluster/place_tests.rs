@@ -1218,6 +1218,21 @@ fn a_busy_member_publishes_its_gpu_bandwidth() {
     assert_eq!(taken.len(), 10);
 }
 
+/// `OXINFER_CLUSTER_GPU_BUSY` (for a run on real machines): `AFTER[,EVERY]` seconds in place
+/// of the 10 minutes and the minute; anything else leaves them.
+#[test]
+fn the_busy_watch_times_of_the_environment() {
+    let s = Duration::from_secs;
+    let d = gpu_watch(None);
+    assert_eq!((d.busy_after, d.busy_every, d.busy_samples), (s(600), s(60), 5));
+    let w = gpu_watch(Some("60,20"));
+    assert_eq!((w.busy_after, w.busy_every, w.busy_samples, w.look), (s(60), s(20), 5, d.look));
+    let w = gpu_watch(Some("90"));
+    assert_eq!((w.busy_after, w.busy_every), (s(90), s(60)));
+    let w = gpu_watch(Some("x,0"));
+    assert_eq!((w.busy_after, w.busy_every), (s(600), s(60)));
+}
+
 /// What `speed.json` keeps of the GPU: its figure for that device, and whether it was
 /// measured busy (a file of before says nothing of it: idle).
 #[test]

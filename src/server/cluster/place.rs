@@ -1311,6 +1311,26 @@ pub(crate) const GPU_WATCH: GpuWatch = GpuWatch {
     fails: 10,
 };
 
+/// For a run on real machines that cannot wait 10 minutes: `AFTER[,EVERY]` in seconds, in
+/// place of [`GpuWatch::busy_after`] and [`GpuWatch::busy_every`] (docs/cluster.md).
+pub(crate) const GPU_BUSY_ENV: &str = "OXINFER_CLUSTER_GPU_BUSY";
+
+/// [`GPU_WATCH`], with the times of `env` ([`GPU_BUSY_ENV`]'s value) when it parses.
+pub(crate) fn gpu_watch(env: Option<&str>) -> GpuWatch {
+    let mut w = GPU_WATCH;
+    let secs = |s: &str| s.trim().parse::<u64>().ok().map(Duration::from_secs);
+    if let Some(v) = env {
+        let (after, every) = v.split_once(',').unwrap_or((v, ""));
+        if let Some(a) = secs(after) {
+            w.busy_after = a;
+        }
+        if let Some(e) = secs(every).filter(|e| !e.is_zero()) {
+            w.busy_every = e;
+        }
+    }
+    w
+}
+
 /// Whether the process runs its models on the GPU it would measure ([`watch_gpu`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OnGpu {
@@ -1451,7 +1471,7 @@ pub(crate) fn measure_in_background(dir: &std::path::Path, fast: bool, gpu: Opti
             write(Some((g, busy)));
         };
         watch_gpu(
-            &GPU_WATCH,
+            &gpu_watch(std::env::var(GPU_BUSY_ENV).ok().as_deref()),
             gpu_saved.map(|g| g.0),
             &mut on_gpu,
             &mut || idle(),
