@@ -481,7 +481,7 @@ impl<'a> QwenMtp<'a> {
     pub(crate) fn gpu_rows(&self, model: &QwenModel, sess: &mut MtpSession, hids: &[f32], toks: &[u32]) -> Option<Vec<f32>> {
         let (n, pos) = (toks.len(), sess.kv.len);
         let e = self.exp.as_ref()?;
-        if n < 2 || n > MTP_PLAN_ROWS || pos + n > crate::qwen4exp::QSA_GPU_MAX_POS {
+        if !(2..=MTP_PLAN_ROWS).contains(&n) || pos + n > crate::qwen4exp::QSA_GPU_MAX_POS {
             return None;
         }
         let plan = self.gpu_multi_plan(model)?;
