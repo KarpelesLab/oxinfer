@@ -22,6 +22,56 @@ fn load(dir: &Path) -> QwenModel<'static> {
     QwenModel::load(QwenConfig::load(dir).unwrap(), files, Quant::Bf16).unwrap()
 }
 
+/// `m` as a GGUF file of the same weights loads: the Gated DeltaNet value heads in tiled order
+/// (`QwenConfig::v_heads_tiled`) in the value rows of `in_proj_qkv`, in `in_proj_z`, `in_proj_b`,
+/// `in_proj_a`, the columns of `out_proj`, the convolution's value channels, the per-head decay
+/// and bias. (The tiny checkpoint has 4 value heads over 2 key heads: the orders differ.)
+fn tile(m: &mut QwenModel) {
+    use crate::lora::tiled_v_rows;
+    let c = &m.cfg;
+    let (h, nk, nv, hdk, hdv) = (
+        c.hidden_size,
+        c.linear_num_key_heads,
+        c.linear_num_value_heads,
+        c.linear_key_head_dim,
+        c.linear_value_head_dim,
+    );
+    let kc = c.linear_conv_kernel_dim;
+    let (key_dim, vd) = (nk * hdk, nv * hdv);
+    let conv_dim = 2 * key_dim + vd;
+    let qkv_rows = tiled_v_rows(2 * key_dim, nk, nv, hdv);
+    let v_rows = tiled_v_rows(0, nk, nv, hdv);
+    let head_rows = tiled_v_rows(0, nk, nv, 1);
+    assert_ne!(head_rows, (0..nv).collect::<Vec<_>>());
+    let bf = |x: f32| half::bf16::from_f32(x).to_bits();
+    // Stored row `p` is row `order[p]` (rows), or stored column `p` column `order[p]` (cols).
+    let reorder = |l: &Lin, n_out: usize, n_in: usize, order: &[usize], rows: bool| -> Lin<'static> {
+        let mut out = crate::quant::PageVec::<u16>::zeroed(n_out * n_in);
+        let mut row = vec![0f32; n_in];
+        for r in 0..n_out {
+            let src = if rows { order[r] } else { r };
+            assert!(l.rows(&[src as u32], n_in, &mut row));
+            for i in 0..n_in {
+                out[r * n_in + i] = bf(if rows { row[i] } else { row[order[i]] });
+            }
+        }
+        Lin::bf16_owned(out)
+    };
+    for layer in &mut m.layers {
+        let Mixer::Gdn(g) = &mut layer.mixer else { continue };
+        g.qkv = reorder(&g.qkv, conv_dim, h, &qkv_rows, true);
+        g.z = reorder(&g.z, vd, h, &v_rows, true);
+        g.b = reorder(&g.b, nv, h, &head_rows, true);
+        g.a = reorder(&g.a, nv, h, &head_rows, true);
+        g.out = reorder(&g.out, h, vd, &v_rows, false);
+        let conv: Vec<f32> = (0..conv_dim * kc).map(|i| g.conv_w[qkv_rows[i / kc] * kc + i % kc]).collect();
+        g.conv_w = conv;
+        g.decay_coef = head_rows.iter().map(|&o| g.decay_coef[o]).collect();
+        g.dt_bias = head_rows.iter().map(|&o| g.dt_bias[o]).collect();
+    }
+    m.cfg.v_heads_tiled = true;
+}
+
 fn toks(n: usize, seed: u32) -> Vec<u32> {
     (0..n as u32).map(|i| (i * 37 + seed * 101 + i * i * 7 + 5) % 256).collect()
 }
@@ -168,9 +218,22 @@ fn targets_per_layer() {
 /// and over its cap, sequences over several chunks of the delta rule's kept states.
 #[test]
 fn gradients_match_finite_differences() {
+    fd_check(false);
+}
+
+/// The same with the value heads in GGUF's tiled order ([`tile`]).
+#[test]
+fn gradients_match_finite_differences_tiled() {
+    fd_check(true);
+}
+
+fn fd_check(tiled: bool) {
     for neg_clip in [4.0f32, 0.002] {
-        let dir = tiny_dir(&format!("fd{}", neg_clip < 1.0), false);
-        let m = load(&dir);
+        let dir = tiny_dir(&format!("fd{}{tiled}", neg_clip < 1.0), false);
+        let mut m = load(&dir);
+        if tiled {
+            tile(&mut m);
+        }
         let tr = Hybrid::new(&m, 0).unwrap();
         let ad = random_adapter(&m, 5, None);
         let eps = [
@@ -192,9 +255,9 @@ fn gradients_match_finite_differences() {
                     .zip(&d)
                     .map(|(a, b)| *a as f64 * *b as f64)
                     .sum();
-                // A fourth-order stencil, at two steps: the larger one resolves small derivatives
-                // in f32, the smaller one follows a loss that curves more (the deepest layers'
-                // DeltaNet inputs, through the L2 norms and the recurrence).
+                // A fourth-order stencil, at two steps (three if need be): the larger one resolves
+                // small derivatives in f32, the smaller ones follow a loss that curves more (the
+                // deepest layers' DeltaNet inputs, through the L2 norms and the recurrence).
                 let fd_at = |h: f32| {
                     let shifted = |k: f32| {
                         let mut a2 = ad.clone();
@@ -206,7 +269,11 @@ fn gradients_match_finite_differences() {
                 };
                 let rel = |fd: f64| (fd - analytic).abs() / fd.abs().max(analytic.abs());
                 let (fd1, fd2) = (fd_at(1e-2), fd_at(2.5e-3));
-                let err = rel(fd1).min(rel(fd2));
+                let mut err = rel(fd1).min(rel(fd2));
+                if err >= 5e-2 {
+                    // Smaller again where the loss curves the most.
+                    err = err.min(rel(fd_at(6.25e-4)));
+                }
                 worst = worst.max(err);
                 sum += err;
                 let name = format!(
@@ -223,7 +290,7 @@ fn gradients_match_finite_differences() {
             }
         }
         eprintln!(
-            "cap {neg_clip}: {} directional derivatives, relative error mean {:.2e}, worst {worst:.2e}",
+            "tiled {tiled}, cap {neg_clip}: {} directional derivatives, relative error mean {:.2e}, worst {worst:.2e}",
             2 * ad.mods.len(),
             sum / (2 * ad.mods.len()) as f64
         );
@@ -371,5 +438,68 @@ fn end_to_end() {
     }
     eprintln!("rewarded completions more likely: {up}/12, penalized less likely: {down}/12");
     assert!(up == 12 && down >= 10, "{up} {down}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GGUF's tiled value heads ([`tile`]): the model's logits are the safetensors order's, the
+/// trainer's forward is the model's; an adapter saved from the safetensors-order model and read
+/// back by the tiled one gives the same logits and loss, and the tiled model's gradients, saved
+/// as an adapter folder (Hugging Face's order), are the safetensors-order model's. So an adapter
+/// trained on a GGUF file is the one the safetensors release (and peft) reads.
+#[test]
+fn gguf_value_head_order() {
+    let dir = tiny_dir("tiled", false);
+    let m = load(&dir);
+    let mut mt = load(&dir);
+    tile(&mut mt);
+    let t = toks(2 * CHUNK + 3, 4);
+    let (base, base_t) = (model_logits(&m, &t), model_logits(&mt, &t));
+    let scale = base.iter().fold(0f32, |a, v| a.max(v.abs()));
+    assert!(max_diff(&base, &base_t) <= 1e-5 * scale, "{}", max_diff(&base, &base_t));
+    let (tr, trt) = (Hybrid::new(&m, 0).unwrap(), Hybrid::new(&mt, 0).unwrap());
+    assert!(max_diff(&trt.logits(None, &t), &base_t) <= 1e-4 * scale);
+
+    let ad = random_adapter(&m, 11, None);
+    let folder = dir.join("ad");
+    ad.save(&m, &folder, "tiny").unwrap();
+    let adt = Adapter::load(&mt, &folder).unwrap();
+    let (lg, lgt) = (tr.logits(Some(&ad), &t), trt.logits(Some(&adt), &t));
+    let moved = max_diff(&lg, &base);
+    eprintln!(
+        "tiled: logits with the adapter {:e} apart (the adapter moves them by {moved:.3})",
+        max_diff(&lg, &lgt)
+    );
+    assert!(max_diff(&lg, &lgt) <= 1e-4 * scale && moved > 0.1);
+    // Saved again by the tiled model: the same folder, value for value.
+    let again = dir.join("again");
+    adt.save(&mt, &again, "tiny").unwrap();
+    let back = Adapter::load(&m, &again).unwrap();
+    for (a, b) in ad.mods.iter().zip(&back.mods) {
+        assert_eq!((&a.a, &a.bt), (&b.a, &b.bt), "{}", module_name(a.layer, a.slot));
+    }
+
+    let eps = [episode("a", 9, 30, 1, 1.0), episode("b", 5, 11, 2, -0.7)];
+    let obj = Objective { neg_clip: 4.0 };
+    let (l, g) = batch(&tr, &ad, &eps, obj, true);
+    let (lt, gt) = batch(&trt, &adt, &eps, obj, true);
+    assert!((l - lt).abs() <= 1e-5 * l.abs(), "{l} {lt}");
+    let mut gfold = adt.clone();
+    for (md, (da, db)) in gfold.mods.iter_mut().zip(&gt) {
+        md.a.clone_from(da);
+        md.bt.clone_from(db);
+    }
+    let gdir = dir.join("grads");
+    gfold.save(&mt, &gdir, "tiny").unwrap();
+    let gback = Adapter::load(&m, &gdir).unwrap();
+    let mut worst = 0f32;
+    for (i, md) in gback.mods.iter().enumerate() {
+        for (a, b) in [(&md.a, &g[i].0), (&md.bt, &g[i].1)] {
+            let s = b.iter().fold(0f32, |x, v| x.max(v.abs()));
+            let d = max_diff(a, b) / s.max(1e-12);
+            worst = worst.max(d);
+            assert!(d <= 1e-3, "{}: {d}", module_name(md.layer, md.slot));
+        }
+    }
+    eprintln!("tiled: loss {lt} against {l}; gradients in Hugging Face's order within {worst:e} of the largest");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -101,6 +101,11 @@ pub trait Family {
     fn stored_rows(&self, _slot: usize) -> Option<Vec<usize>> {
         None
     }
+    /// The adapter column (input) the model stores at each input column of target `slot`'s
+    /// weight, when the checkpoint reorders them, as [`Family::stored_rows`] for the rows.
+    fn stored_cols(&self, _slot: usize) -> Option<Vec<usize>> {
+        None
+    }
     /// Whether layer `l` has target `slot` (models whose layers differ: Qwen3.5's attention and
     /// Gated DeltaNet layers).
     fn has(&self, _l: usize, _slot: usize) -> bool {
@@ -129,7 +134,9 @@ impl Family for QwenModel<'_> {
     }
     fn key_prefix(&self) -> &'static str {
         // Qwen3.5's releases are image-text models: the text model sits under `language_model`.
-        if is_hybrid(self) && self.cfg.image_token_id.is_some() {
+        // A GGUF file (its norms stored with the `+1`) carries no vision config, but comes from
+        // such a release: its adapter is for that release's safetensors too.
+        if is_hybrid(self) && (self.cfg.image_token_id.is_some() || !self.cfg.zero_centered_norm) {
             "base_model.model.model.language_model."
         } else {
             "base_model.model.model."
@@ -137,6 +144,11 @@ impl Family for QwenModel<'_> {
     }
     fn stored_rows(&self, slot: usize) -> Option<Vec<usize>> {
         stored_rows(self, slot)
+    }
+    fn stored_cols(&self, slot: usize) -> Option<Vec<usize>> {
+        let c = &self.cfg;
+        (slot == GDN_OUT && c.v_heads_tiled)
+            .then(|| crate::lora::tiled_v_rows(0, c.linear_num_key_heads, c.linear_num_value_heads, c.linear_value_head_dim))
     }
     fn has(&self, l: usize, slot: usize) -> bool {
         matches!(
@@ -517,9 +529,21 @@ impl Adapter {
                     b[o * r + k] = m.bt[k * m.n_out + p];
                 }
             }
+            let a = match model.stored_cols(m.slot) {
+                Some(cols) => {
+                    let mut a = vec![0f32; m.a.len()];
+                    for k in 0..r {
+                        for (p, &o) in cols.iter().enumerate() {
+                            a[k * m.n_in + o] = m.a[k * m.n_in + p];
+                        }
+                    }
+                    a
+                }
+                None => m.a.clone(),
+            };
             modules.push(crate::lora::PeftModule {
                 key: format!("{}{}", model.key_prefix(), model.module_name(m.layer, m.slot)),
-                a: m.a.clone(),
+                a,
                 b,
             });
         }
@@ -600,6 +624,18 @@ impl Adapter {
                     bt[k * n_out + p] = b[o * rank + k];
                 }
             }
+            let a = match model.stored_cols(slot) {
+                Some(cols) => {
+                    let mut stored = vec![0f32; a.len()];
+                    for k in 0..rank {
+                        for (p, &o) in cols.iter().enumerate() {
+                            stored[k * n_in + p] = a[k * n_in + o];
+                        }
+                    }
+                    stored
+                }
+                None => a,
+            };
             if !ad.slots.contains(&slot) {
                 ad.slots.push(slot);
             }
@@ -658,12 +694,21 @@ fn dims(model: &QwenModel, slot: usize) -> (usize, usize) {
 }
 
 /// The adapter row the model stores at each row of target `slot`'s weight, when the checkpoint
-/// reorders them (Llama GGUF: query / key rows in llama.cpp's RoPE order).
+/// reorders them (Llama GGUF: query / key rows in llama.cpp's RoPE order; Qwen3.5 GGUF: the Gated
+/// DeltaNet value heads in tiled order, in `in_proj_qkv`'s value rows, `in_proj_z`, `in_proj_b`,
+/// `in_proj_a`, and `out_proj`'s columns, [`Family::stored_cols`]).
 fn stored_rows(model: &QwenModel, slot: usize) -> Option<Vec<usize>> {
+    use crate::lora::tiled_v_rows;
     let c = &model.cfg;
+    let (nk, nv) = (c.linear_num_key_heads, c.linear_num_value_heads);
+    let key_dim = nk * c.linear_key_head_dim;
+    let tiled = c.v_heads_tiled;
     match slot {
         Q if c.rope_interleaved => Some(crate::lora::rope_pair_rows(c.num_attention_heads, c.head_dim)),
         K if c.rope_interleaved => Some(crate::lora::rope_pair_rows(c.num_key_value_heads, c.head_dim)),
+        GDN_QKV if tiled => Some(tiled_v_rows(2 * key_dim, nk, nv, c.linear_value_head_dim)),
+        GDN_Z if tiled => Some(tiled_v_rows(0, nk, nv, c.linear_value_head_dim)),
+        GDN_B | GDN_A if tiled => Some(tiled_v_rows(0, nk, nv, 1)),
         _ => None,
     }
 }

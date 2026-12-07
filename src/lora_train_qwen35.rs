@@ -182,6 +182,8 @@ struct Shape {
     nv: usize,
     hdk: usize,
     hdv: usize,
+    /// The value heads in GGUF's tiled order (`QwenConfig::v_heads_tiled`).
+    tiled: bool,
 }
 
 impl Shape {
@@ -194,9 +196,10 @@ impl Shape {
     fn conv_dim(&self) -> usize {
         2 * self.key_dim() + self.value_dim()
     }
-    /// The key head of value head `hv`.
+    /// The key head of value head `hv` (as stored: GGUF's tiled order reads key head
+    /// `hv % nk`, the safetensors order `hv / (nv / nk)`).
     fn key_head(&self, hv: usize) -> usize {
-        hv / (self.nv / self.nk)
+        if self.tiled { hv % self.nk } else { hv / (self.nv / self.nk) }
     }
 }
 
@@ -323,17 +326,15 @@ impl Passes for Hybrid<'_, '_> {
 impl<'m, 'a> Hybrid<'m, 'a> {
     /// A trainer for adapters whose lowest layer is `first` or above. Errors for models the
     /// backward does not cover: layers other than Gated DeltaNet and (gated or plain) causal full
-    /// attention, MoE MLPs, GGUF's reordered value heads, attached adapters.
+    /// attention, MoE MLPs, attached adapters. GGUF files train in their own (tiled) order of the
+    /// Gated DeltaNet value heads: the adapter's rows and columns are in the order the model
+    /// stores them, and [`Adapter::save`] / [`Adapter::load`] reorder them to Hugging Face's.
     pub fn new(model: &'m QwenModel<'a>, first: usize) -> Result<Self> {
         let c = &model.cfg;
         let unsupported = [
             (c.is_exp(), "Qwen4-Exp hyper-connections"),
             (c.lfm3.is_some(), "LFM3 layers"),
             (c.gdn_sigmoid_gate(), "a sigmoid Gated DeltaNet gate"),
-            (
-                c.v_heads_tiled,
-                "Gated DeltaNet value heads in GGUF's order (train on the safetensors release)",
-            ),
             (c.attention_bias, "attention biases"),
             (c.bidirectional, "bidirectional attention"),
             (c.granite_scales().is_some(), "Granite's multipliers"),
@@ -1030,7 +1031,7 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         let h = c.hidden_size;
         let eps = c.rms_norm_eps as f32;
         let sh = shape(self.model);
-        let Shape { nk, nv, hdk, hdv } = sh;
+        let Shape { nk, nv, hdk, hdv, .. } = sh;
         let (conv_dim, key_dim, value_dim) = (sh.conv_dim(), sh.key_dim(), sh.value_dim());
         let kc = c.linear_conv_kernel_dim;
         let par = t > 1;
@@ -1183,7 +1184,6 @@ impl<'m, 'a> Hybrid<'m, 'a> {
         let _span = timing::span(7);
         {
             let qscale = (hdk as f32).powf(-0.5);
-            let rep = nv / nk;
             let cv = &gr.c;
             for_chunks(&mut g_c, conv_dim, par, |i, row| {
                 let src = &cv[i * conv_dim..(i + 1) * conv_dim];
@@ -1191,7 +1191,7 @@ impl<'m, 'a> Hybrid<'m, 'a> {
                     for (off, gsrc, sc) in [(hk * hdk, &g_qn, qscale), (key_dim + hk * hdk, &g_kn, 1.0)] {
                         let x = &src[off..off + hdk];
                         let mut g = vec![0f32; hdk];
-                        for hv in (0..nv).filter(|&hv| hv / rep == hk) {
+                        for hv in (0..nv).filter(|&hv| sh.key_head(hv) == hk) {
                             add_inplace(&mut g, &gsrc[(hv * t + i) * hdk..(hv * t + i + 1) * hdk]);
                         }
                         let inv = (x.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt().recip();
@@ -1236,6 +1236,7 @@ fn shape(model: &QwenModel) -> Shape {
         nv: c.linear_num_value_heads,
         hdk: c.linear_key_head_dim,
         hdv: c.linear_value_head_dim,
+        tiled: c.v_heads_tiled,
     }
 }
 
