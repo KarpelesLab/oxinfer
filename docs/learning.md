@@ -857,6 +857,40 @@ experts' under `mlp.experts` and `mlp.experts.base_layer`) and read them unchang
 (torch) against 8.292646; the 78 gradient tensors within 1.2e-5 (median) and 2.8e-5 (worst)
 relative L2 error.
 
+`Qwen/Qwen3.5-35B-A3B` (bf16 safetensors, 67 GB, fused 3-D experts) on a DGX Spark's CPU (20
+cores, 121 GB), `qwen35_train`:
+
+- gradients against central differences, layers 36-39, all fourteen targets (a random rank-4
+  adapter, `B` nonzero, every expert's update included), 96 tokens, 78 directions: with the
+  routing held (`fd --fixed-routing`, the shifted passes choosing the unshifted pass's experts)
+  on average 9.2e-4, at worst 1.4e-2 (`in_proj_a`'s A of layer 38, a gradient of 4.9e-4) at a
+  step of 1e-3 of the loss, and 2.0e-3 / 9.9e-3 at 3e-4. With free routing: on average 6.3e-3,
+  at worst 0.17 (`out_proj`'s and `in_proj_a`'s A of layer 36, below the three MoE layers whose
+  choice they move: their finite differences went from -1.4e-4 to 3.0e-4 to 5.0e-4 at steps of
+  3e-4, 1e-3 and 3e-3 against 4.6e-4, the error growing as the step shrinks, as a jump in the
+  loss makes it). The 16 derivatives of the experts' updates were within 1.6e-3 either way.
+  Peak resident memory 72.3 GB; the episode's loss and gradient in 1.5 s;
+- one episode, every layer adapted, rank 8 (`bench`, two repetitions; tokens a second of the
+  whole episode, the transposed copy 3.78 GB built in 1.5 s, loaded in 23 s):
+
+| targets | tokens | loss only | loss and gradient | peak resident memory |
+|---|---:|---:|---:|---:|
+| `q_proj,v_proj,in_proj_qkv,out_proj` (experts frozen) | 256 | 91-138 | 48-53 | 77.9 GB |
+| the same | 1,024 | 106-175 | 46-48 | 87.1 GB |
+| the same and `experts.gate_up_proj,experts.down_proj` (466 million parameters) | 256 | 96-134 | 46-51 | 80.5 GB |
+| the same | 1,024 | 104-171 | 45-47 | 89.8 GB |
+| all fourteen targets | 256 | 96-132 | 45-50 | 80.6 GB |
+| the same | 1,024 | 104-162 | 44-46 | 89.8 GB |
+
+- `oxinfer lora-train --lr 1e-3 --steps 12` on the 120 record examples (`tools/lora_record_data.py`,
+  91 trained, 29 held out), targets `q_proj,v_proj,in_proj_qkv,out_proj,experts.gate_up_proj,
+  experts.down_proj` (466,329,600 parameters): training loss 1.192 to 0.0065, held-out loss
+  1.168 (base model) to 0.0037, 6.1 s a step (about 180 tokens a step), peak resident memory
+  86.0 GB, 3 min 53 s in all. With the folder attached as `--lora` attaches it (`qwen35_train
+  generate --lora`; the per-expert updates through the inference path's stacked-expert reader),
+  the 29 held-out prompts were answered with the record exactly, 29 of 29; without it 0 of 29
+  (the year, or the sentence again).
+
 #### Larger and later checkpoints
 
 Qwen3.8-27B (`Qwen/Qwen3.8-27B`, safetensors: 64 layers of 5120, Gated DeltaNet layers of 48
@@ -913,7 +947,10 @@ dataset's short style, 3 of them equal to the dataset's output:
 instructions: the held-out loss is.)
 
 Not checked: Metal or any GPU (training runs on the CPU only), episodes over 8,192 tokens, and
-whether an adapter trained on the Alpaca slice helps on anything but that format.
+whether an adapter trained on the Alpaca slice helps on anything but that format; of the MoE
+models, Qwen3.6-35B-A3B (only Qwen3.5-35B-A3B was run), their GGUF files, peft on the 35B
+itself (only on the tiny MoE: the 35B in f32 does not fit beside the trainer), and a router
+target (the router is frozen).
 
 ## Inkling-2
 
