@@ -1109,13 +1109,17 @@ fn mmproj_name(hf: &str) -> String {
 /// accelerator is loaded: it streams the keys without a score matrix, where the GPU attention
 /// ([`crate::sd::ops::attention`]) holds a `[queries, keys]` matrix per head and repacks the keys
 /// and values on the host for every chunk of queries ([`attention_chunked`]), slower than it at
-/// every size measured (docs/qwen.md). On aarch64 (NEON) only when no GPU is active: there it was
-/// measured against the CPU path only.
+/// every size measured (docs/qwen.md). On aarch64 (NEON) when no GPU is active or CUDA is (a DGX
+/// Spark at 4000x3000: the tower 61-62 s with this kernel beside CUDA's linear layers, 145-146 s
+/// with the GPU attention, 68 s on the CPU alone), but not beside Metal, whose attention is
+/// faster (M3 Ultra: 13 s against 38 s), nor beside the other backends, not measured there.
 fn fast_attention(hd: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     return crate::vision_attn::available() && hd.is_multiple_of(8) && std::env::var_os("OXINFER_TOWER_ATTN_REF").is_none();
     #[cfg(target_arch = "aarch64")]
-    return crate::gpu::active().is_none() && hd.is_multiple_of(8) && std::env::var_os("OXINFER_TOWER_ATTN_REF").is_none();
+    return crate::gpu::active().is_none_or(|b| b.name().starts_with("cuda"))
+        && hd.is_multiple_of(8)
+        && std::env::var_os("OXINFER_TOWER_ATTN_REF").is_none();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = hd;
