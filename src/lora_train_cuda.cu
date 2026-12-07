@@ -414,166 +414,169 @@ struct GdnP {
     float* out;         // [t][nv 128] (forward)
     float* states;      // [chunks][nv][128 x 128]: the state before tokens 0, CH, 2 CH, ...
     const float* go;    // [t][nv 128] (backward)
-    float* scr;         // [nv][CH][128 x 128] (backward)
-    float* gqn;         // [nv][t][128]
-    float* gkn;         // [nv][t][128]
+    float* scr;         // [nv][GG][CH][128 x GCW] (backward)
+    float* gqn;         // [GG][nv][t][128]: each column group's part
+    float* gkn;         // [GG][nv][t][128]
     float* gc;          // [t][cd]: the values' gradients
-    float* gb;          // [t][nv]
-    float* ga;          // [t][nv]
-    const float* coef;  // [nv]
-    const float* dtb;   // [nv]
-    const float* a;     // [t][nv]
+    float* gbp;         // [GG][t][nv]: parts of d beta
+    float* gdp;         // [GG][t][nv]: parts of d decay
     u32 t, nk, nv, cd, ch;
 };
 
-// The state of value head blockIdx.x, 128 x 128, as 16 x 16 threads of 8 x 8 (rows d = key
-// dimension, columns j = value dimension).
+// The state of value head blockIdx.x is 128 x 128 (rows d: key dimension, columns j: value
+// dimension); its columns are independent in the forward, so GG blocks (blockIdx.y) take GCW
+// columns each, as 32 x 8 threads of 4 x 4. In the backward the sums over the columns (the query's
+// and key's gradients, d beta, d decay) are written per group and added after, in order.
 #define GD 128
+#define GCW 32
+#define GG (GD / GCW)
+#define RLD 36
 
 // One token of the rule on the thread's tile: S *= decay, kv = S^T k, delta = beta (v - kv),
-// S += k delta^T, and with `out`, o = S^T q written there.
-__device__ __forceinline__ void gdn_step(float (&S)[8][8], const float* ks, const float* qs, const float* vs, float* red, float* dl,
+// S += k delta^T, and with `out`, o = S^T q written there (the group's columns).
+__device__ __forceinline__ void gdn_step(float (&S)[4][4], const float* ks, const float* qs, const float* vs, float* red, float* dl,
                                          float beta, float decay, float* out) {
-    u32 tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
-    float p[8];
+    u32 tid = threadIdx.x, ty = tid >> 3, tx = tid & 7;
+    float p[4];
 #pragma unroll
-    for (int c = 0; c < 8; c++) p[c] = 0.f;
+    for (int c = 0; c < 4; c++) p[c] = 0.f;
 #pragma unroll
-    for (int r = 0; r < 8; r++) {
-        float kd = ks[8 * ty + r];
+    for (int r = 0; r < 4; r++) {
+        float kd = ks[4 * ty + r];
 #pragma unroll
-        for (int c = 0; c < 8; c++) {
+        for (int c = 0; c < 4; c++) {
             S[r][c] *= decay;
             p[c] += S[r][c] * kd;
         }
     }
 #pragma unroll
-    for (int c = 0; c < 8; c++) red[ty * 132 + 8 * tx + c] = p[c];
+    for (int c = 0; c < 4; c++) red[ty * RLD + 4 * tx + c] = p[c];
     __syncthreads();
-    if (tid < GD) {
+    if (tid < GCW) {
         float kv = 0.f;
-        for (int y = 0; y < 16; y++) kv += red[y * 132 + tid];
+        for (int y = 0; y < 32; y++) kv += red[y * RLD + tid];
         dl[tid] = (vs[tid] - kv) * beta;
     }
     __syncthreads();
 #pragma unroll
-    for (int c = 0; c < 8; c++) p[c] = 0.f;
+    for (int c = 0; c < 4; c++) p[c] = 0.f;
 #pragma unroll
-    for (int r = 0; r < 8; r++) {
-        float kd = ks[8 * ty + r], qd = out ? qs[8 * ty + r] : 0.f;
+    for (int r = 0; r < 4; r++) {
+        float kd = ks[4 * ty + r], qd = out ? qs[4 * ty + r] : 0.f;
 #pragma unroll
-        for (int c = 0; c < 8; c++) {
-            S[r][c] += kd * dl[8 * tx + c];
+        for (int c = 0; c < 4; c++) {
+            S[r][c] += kd * dl[4 * tx + c];
             p[c] += S[r][c] * qd;
         }
     }
     if (out) {
 #pragma unroll
-        for (int c = 0; c < 8; c++) red[ty * 132 + 8 * tx + c] = p[c];
+        for (int c = 0; c < 4; c++) red[ty * RLD + 4 * tx + c] = p[c];
         __syncthreads();
-        if (tid < GD) {
+        if (tid < GCW) {
             float o = 0.f;
-            for (int y = 0; y < 16; y++) o += red[y * 132 + tid];
+            for (int y = 0; y < 32; y++) o += red[y * RLD + tid];
             out[tid] = o;
         }
     }
 }
 
-// Loads token i's query, key and value of head hv into shared memory.
-__device__ __forceinline__ void gdn_load(const GdnP& p, u32 i, u32 hv, float* qs, float* ks, float* vs) {
+// Loads token i's query and key (whole) and the group's values of head hv into shared memory.
+__device__ __forceinline__ void gdn_load(const GdnP& p, u32 i, u32 hv, u32 j0, float* qs, float* ks, float* vs) {
     u32 tid = threadIdx.x, hk = hv / (p.nv / p.nk);
     if (tid < GD) {
         qs[tid] = p.qn[((u64)i * p.nk + hk) * GD + tid];
         ks[tid] = p.kn[((u64)i * p.nk + hk) * GD + tid];
-    } else {
-        vs[tid - GD] = p.c[(u64)i * p.cd + 2 * p.nk * GD + hv * GD + tid - GD];
+    } else if (tid < GD + GCW) {
+        vs[tid - GD] = p.c[(u64)i * p.cd + 2 * p.nk * GD + hv * GD + j0 + tid - GD];
     }
 }
 
 extern "C" __global__ void __launch_bounds__(256) gdn_fwd(GdnP p) {
-    __shared__ float qs[GD], ks[GD], vs[GD], dl[GD], red[16 * 132];
-    u32 hv = blockIdx.x, tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+    __shared__ float qs[GD], ks[GD], vs[GCW], dl[GCW], red[32 * RLD];
+    u32 hv = blockIdx.x, j0 = blockIdx.y * GCW, tid = threadIdx.x, ty = tid >> 3, tx = tid & 7;
     u64 hs = GD * GD;
-    float S[8][8];
+    float S[4][4];
 #pragma unroll
-    for (int r = 0; r < 8; r++)
+    for (int r = 0; r < 4; r++)
 #pragma unroll
-        for (int c = 0; c < 8; c++) S[r][c] = 0.f;
+        for (int c = 0; c < 4; c++) S[r][c] = 0.f;
     for (u32 i = 0; i < p.t; i++) {
         if (p.states && i % p.ch == 0) {
-            float* st = p.states + ((u64)(i / p.ch) * p.nv + hv) * hs;
+            float* st = p.states + ((u64)(i / p.ch) * p.nv + hv) * hs + j0;
 #pragma unroll
-            for (int r = 0; r < 8; r++)
+            for (int r = 0; r < 4; r++)
 #pragma unroll
-                for (int c = 0; c < 8; c++) st[(8 * ty + r) * GD + 8 * tx + c] = S[r][c];
+                for (int c = 0; c < 4; c++) st[(4 * ty + r) * GD + 4 * tx + c] = S[r][c];
         }
-        gdn_load(p, i, hv, qs, ks, vs);
+        gdn_load(p, i, hv, j0, qs, ks, vs);
         float beta = p.beta[(u64)i * p.nv + hv], decay = p.decay[(u64)i * p.nv + hv];
         __syncthreads();
-        gdn_step(S, ks, qs, vs, red, dl, beta, decay, p.out + (u64)i * p.nv * GD + hv * GD);
+        gdn_step(S, ks, qs, vs, red, dl, beta, decay, p.out + (u64)i * p.nv * GD + hv * GD + j0);
         __syncthreads();
     }
 }
 
-// The rule's backward over head blockIdx.x: per chunk (last first), its states again from the one
-// kept before it (into `scr`), then its tokens backwards with the running dS in registers.
-extern "C" __global__ void __launch_bounds__(256, 1) gdn_back(GdnP p) {
-    __shared__ float qs[GD], ks[GD], vs[GD], gos[GD], dl[GD], vmk[GD], dkv[GD], red[16 * 132], sh[40];
-    u32 hv = blockIdx.x, tid = threadIdx.x, ty = tid >> 4, tx = tid & 15, lane = tid & 31, warp = tid >> 5;
-    u64 hs = GD * GD;
-    float* scr = p.scr + (u64)hv * p.ch * hs;
-    float dS[8][8], S[8][8];
+// The rule's backward over head blockIdx.x, columns blockIdx.y: per chunk (last first), its states
+// again from the one kept before it (into `scr`), then its tokens backwards with the running dS in
+// registers.
+extern "C" __global__ void __launch_bounds__(256) gdn_back(GdnP p) {
+    __shared__ float qs[GD], ks[GD], vs[GCW], gos[GCW], dl[GCW], vmk[GCW], dkv[GCW], red[32 * RLD], sh[8];
+    u32 hv = blockIdx.x, grp = blockIdx.y, j0 = grp * GCW;
+    u32 tid = threadIdx.x, ty = tid >> 3, tx = tid & 7, lane = tid & 31, warp = tid >> 5;
+    u64 hs = GD * GD, ts = GD * GCW;
+    float* scr = p.scr + ((u64)hv * GG + grp) * p.ch * ts;
+    float dS[4][4], S[4][4];
 #pragma unroll
-    for (int r = 0; r < 8; r++)
+    for (int r = 0; r < 4; r++)
 #pragma unroll
-        for (int c = 0; c < 8; c++) dS[r][c] = 0.f;
+        for (int c = 0; c < 4; c++) dS[r][c] = 0.f;
     u32 nch = (p.t + p.ch - 1) / p.ch;
     for (int chn = (int)nch - 1; chn >= 0; chn--) {
         u32 c0 = chn * p.ch, c1 = min(p.t, c0 + p.ch);
-        const float* st = p.states + ((u64)chn * p.nv + hv) * hs;
+        const float* st = p.states + ((u64)chn * p.nv + hv) * hs + j0;
 #pragma unroll
-        for (int r = 0; r < 8; r++)
+        for (int r = 0; r < 4; r++)
 #pragma unroll
-            for (int c = 0; c < 8; c++) S[r][c] = st[(8 * ty + r) * GD + 8 * tx + c];
+            for (int c = 0; c < 4; c++) S[r][c] = st[(4 * ty + r) * GD + 4 * tx + c];
         for (u32 i = c0; i < c1; i++) {
-            float* sp = scr + (u64)(i - c0) * hs;
+            float* sp = scr + (u64)(i - c0) * ts;
 #pragma unroll
-            for (int r = 0; r < 8; r++)
-#pragma unroll
-                for (int c = 0; c < 8; c++) sp[(8 * ty + r) * GD + 8 * tx + c] = S[r][c];
-            gdn_load(p, i, hv, qs, ks, vs);
+            for (int r = 0; r < 4; r++) *(float4*)&sp[(4 * ty + r) * GCW + 4 * tx] = make_float4(S[r][0], S[r][1], S[r][2], S[r][3]);
+            gdn_load(p, i, hv, j0, qs, ks, vs);
             float beta = p.beta[(u64)i * p.nv + hv], decay = p.decay[(u64)i * p.nv + hv];
             __syncthreads();
             gdn_step(S, ks, qs, vs, red, dl, beta, decay, nullptr);
             __syncthreads();
         }
         for (int i = (int)c1 - 1; i >= (int)c0; i--) {
-            const float* sp = scr + (u64)(i - c0) * hs;
+            const float* sp = scr + (u64)(i - c0) * ts;
 #pragma unroll
-            for (int r = 0; r < 8; r++)
-#pragma unroll
-                for (int c = 0; c < 8; c++) S[r][c] = sp[(8 * ty + r) * GD + 8 * tx + c];
-            gdn_load(p, i, hv, qs, ks, vs);
-            if (tid < GD) gos[tid] = p.go[(u64)i * p.nv * GD + hv * GD + tid];
+            for (int r = 0; r < 4; r++) {
+                float4 v = *(const float4*)&sp[(4 * ty + r) * GCW + 4 * tx];
+                S[r][0] = v.x, S[r][1] = v.y, S[r][2] = v.z, S[r][3] = v.w;
+            }
+            gdn_load(p, i, hv, j0, qs, ks, vs);
+            if (tid < GCW) gos[tid] = p.go[(u64)i * p.nv * GD + hv * GD + j0 + tid];
             u64 bi = (u64)i * p.nv + hv;
             float beta = p.beta[bi], decay = p.decay[bi];
             __syncthreads();
             // kv = (decay S0)^T k, delta = beta (v - kv).
-            float pc[8];
+            float pc[4];
 #pragma unroll
-            for (int c = 0; c < 8; c++) pc[c] = 0.f;
+            for (int c = 0; c < 4; c++) pc[c] = 0.f;
 #pragma unroll
-            for (int r = 0; r < 8; r++) {
-                float kd = ks[8 * ty + r];
+            for (int r = 0; r < 4; r++) {
+                float kd = ks[4 * ty + r];
 #pragma unroll
-                for (int c = 0; c < 8; c++) pc[c] += S[r][c] * kd;
+                for (int c = 0; c < 4; c++) pc[c] += S[r][c] * kd;
             }
 #pragma unroll
-            for (int c = 0; c < 8; c++) red[ty * 132 + 8 * tx + c] = pc[c];
+            for (int c = 0; c < 4; c++) red[ty * RLD + 4 * tx + c] = pc[c];
             __syncthreads();
-            if (tid < GD) {
+            if (tid < GCW) {
                 float kv = 0.f;
-                for (int y = 0; y < 16; y++) kv += red[y * 132 + tid];
+                for (int y = 0; y < 32; y++) kv += red[y * RLD + tid];
                 kv *= decay;
                 vmk[tid] = vs[tid] - kv;
                 dl[tid] = vmk[tid] * beta;
@@ -581,13 +584,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_back(GdnP p) {
             __syncthreads();
             // o = S^T q with S = decay S0 + k delta^T: dq = S do; dS += q do^T; then
             // d delta = dS^T k and the key's first part dS delta.
-            float gq[8], gk[8];
+            float gq[4], gk[4];
 #pragma unroll
-            for (int r = 0; r < 8; r++) {
-                float kd = ks[8 * ty + r], qd = qs[8 * ty + r], a = 0.f, b = 0.f;
+            for (int r = 0; r < 4; r++) {
+                float kd = ks[4 * ty + r], qd = qs[4 * ty + r], a = 0.f, b = 0.f;
 #pragma unroll
-                for (int c = 0; c < 8; c++) {
-                    float dlc = dl[8 * tx + c], goc = gos[8 * tx + c];
+                for (int c = 0; c < 4; c++) {
+                    float dlc = dl[4 * tx + c], goc = gos[4 * tx + c];
                     a += (decay * S[r][c] + kd * dlc) * goc;
                     dS[r][c] += qd * goc;
                     b += dS[r][c] * dlc;
@@ -596,36 +599,35 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_back(GdnP p) {
                 gk[r] = b;
             }
 #pragma unroll
-            for (int c = 0; c < 8; c++) pc[c] = 0.f;
+            for (int c = 0; c < 4; c++) pc[c] = 0.f;
 #pragma unroll
-            for (int r = 0; r < 8; r++) {
-                float kd = ks[8 * ty + r];
+            for (int r = 0; r < 4; r++) {
+                float kd = ks[4 * ty + r];
 #pragma unroll
-                for (int c = 0; c < 8; c++) pc[c] += dS[r][c] * kd;
+                for (int c = 0; c < 4; c++) pc[c] += dS[r][c] * kd;
             }
-#pragma unroll
-            for (int c = 0; c < 8; c++) red[ty * 132 + 8 * tx + c] = pc[c];
             __syncthreads();
-            float gbeta = 0.f;
-            if (tid < GD) {
+#pragma unroll
+            for (int c = 0; c < 4; c++) red[ty * RLD + 4 * tx + c] = pc[c];
+            __syncthreads();
+            if (tid < GCW) {
                 float dd = 0.f;
-                for (int y = 0; y < 16; y++) dd += red[y * 132 + tid];
-                p.gc[(u64)i * p.cd + 2 * p.nk * GD + hv * GD + tid] = beta * dd;
-                gbeta = dd * vmk[tid];
+                for (int y = 0; y < 32; y++) dd += red[y * RLD + tid];
+                p.gc[(u64)i * p.cd + 2 * p.nk * GD + hv * GD + j0 + tid] = beta * dd;
+                float gbeta = warp_sum(dd * vmk[tid]);
+                if (tid == 0) sh[0] = gbeta;
                 dkv[tid] = -beta * dd;
             }
-            gbeta = warp_sum(gbeta);
-            if (lane == 0 && warp < 4) sh[warp] = gbeta;
             __syncthreads();
             // kv = (decay S0)^T k: dS' = dS + k dkv^T, dk += decay S0 dkv; S' = decay S0:
             // d decay = <dS', S0>, dS0 = decay dS'.
             float gd = 0.f;
 #pragma unroll
-            for (int r = 0; r < 8; r++) {
-                float kd = ks[8 * ty + r], a = 0.f;
+            for (int r = 0; r < 4; r++) {
+                float kd = ks[4 * ty + r], a = 0.f;
 #pragma unroll
-                for (int c = 0; c < 8; c++) {
-                    float dk = dkv[8 * tx + c];
+                for (int c = 0; c < 4; c++) {
+                    float dk = dkv[4 * tx + c];
                     a += S[r][c] * dk;
                     dS[r][c] += kd * dk;
                     gd += dS[r][c] * S[r][c];
@@ -633,40 +635,54 @@ extern "C" __global__ void __launch_bounds__(256, 1) gdn_back(GdnP p) {
                 }
                 gk[r] += decay * a;
             }
-            // Rows' sums over the 16 threads of a row of tiles (lanes tx of one half warp).
+            // Rows' sums over the group's columns (the 8 lanes tx of a row of tiles).
 #pragma unroll
-            for (int r = 0; r < 8; r++) {
+            for (int r = 0; r < 4; r++) {
 #pragma unroll
-                for (int o = 8; o > 0; o >>= 1) {
-                    gq[r] += __shfl_xor_sync(0xffffffffu, gq[r], o, 16);
-                    gk[r] += __shfl_xor_sync(0xffffffffu, gk[r], o, 16);
+                for (int o = 4; o > 0; o >>= 1) {
+                    gq[r] += __shfl_xor_sync(0xffffffffu, gq[r], o, 8);
+                    gk[r] += __shfl_xor_sync(0xffffffffu, gk[r], o, 8);
                 }
             }
             if (tx == 0) {
-#pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    p.gqn[((u64)hv * p.t + i) * GD + 8 * ty + r] = gq[r];
-                    p.gkn[((u64)hv * p.t + i) * GD + 8 * ty + r] = gk[r];
-                }
+                u64 o = (((u64)grp * p.nv + hv) * p.t + i) * GD + 4 * ty;
+                *(float4*)&p.gqn[o] = make_float4(gq[0], gq[1], gq[2], gq[3]);
+                *(float4*)&p.gkn[o] = make_float4(gk[0], gk[1], gk[2], gk[3]);
             }
             gd = warp_sum(gd);
-            if (lane == 0) sh[8 + warp] = gd;
+            if (lane == 0) red[warp] = gd;
             __syncthreads();
             if (tid == 0) {
-                float gb = sh[0] + sh[1] + sh[2] + sh[3], g = 0.f;
-                for (int w = 0; w < 8; w++) g += sh[8 + w];
-                float ga_in = p.a[bi] + p.dtb[hv];
-                float dsoft = ga_in > 20.f ? 1.f : 1.f / (1.f + expf(-ga_in));
-                p.gb[bi] = gb * beta * (1.f - beta);
-                p.ga[bi] = g * decay * p.coef[hv] * dsoft;
+                float g = 0.f;
+                for (int w = 0; w < 8; w++) g += red[w];
+                u64 o = ((u64)grp * p.t + i) * p.nv + hv;
+                p.gbp[o] = sh[0];
+                p.gdp[o] = g;
             }
             __syncthreads();
         }
     }
 }
 
+// d b and d a from the column groups' parts of d beta and d decay: a thread per (token, head).
+extern "C" __global__ void gdn_ab_back(const float* gbp, const float* gdp, const float* beta, const float* decay, const float* a,
+                                       const float* coef, const float* dtb, float* gb, float* ga, u32 t, u32 nv) {
+    u32 e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= t * nv) return;
+    u32 hv = e % nv;
+    float sb = 0.f, sd = 0.f;
+    for (u32 g = 0; g < GG; g++) {
+        sb += gbp[(u64)g * t * nv + e];
+        sd += gdp[(u64)g * t * nv + e];
+    }
+    float b = beta[e], ga_in = a[e] + dtb[hv];
+    float dsoft = ga_in > 20.f ? 1.f : 1.f / (1.f + expf(-ga_in));
+    gb[e] = sb * b * (1.f - b);
+    ga[e] = sd * decay[e] * coef[hv] * dsoft;
+}
+
 // The L2 normalization's backward: a warp per (token, key head, q or k), the value heads reading
-// that key head summed in order.
+// that key head (each in its column groups' parts) summed in order.
 extern "C" __global__ void gdn_prep_back(const float* c, const float* gqn, const float* gkn, float* gc, u32 t, u32 nk, u32 nv, u32 hdk, u32 cd,
                                          float qscale) {
     u32 wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
@@ -682,7 +698,8 @@ extern "C" __global__ void gdn_prep_back(const float* c, const float* gqn, const
         u32 d = lane + 32 * e;
         gv[e] = 0.f, xv[e] = 0.f;
         if (d >= hdk) continue;
-        for (u32 hv = hk * rep; hv < (hk + 1) * rep; hv++) gv[e] += src[((u64)hv * t + i) * hdk + d];
+        for (u32 hv = hk * rep; hv < (hk + 1) * rep; hv++)
+            for (u32 g = 0; g < GG; g++) gv[e] += src[(((u64)g * nv + hv) * t + i) * hdk + d];
         xv[e] = x[d];
         ss += xv[e] * xv[e];
         xg += xv[e] * gv[e];

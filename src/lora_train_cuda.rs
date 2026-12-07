@@ -62,6 +62,8 @@ const CHUNK: usize = 64;
 const HEAD_ROWS: usize = 128;
 /// The delta rule's head size the kernels are written for.
 const GD: usize = 128;
+/// Blocks a head's state is split into, by columns (`GG` in `lora_train_cuda.cu`).
+const GG: usize = 4;
 
 /// `GemmB` of `lora_train_cuda.cu`.
 #[repr(C)]
@@ -115,11 +117,8 @@ struct GdnP {
     gqn: u64,
     gkn: u64,
     gc: u64,
-    gb: u64,
-    ga: u64,
-    coef: u64,
-    dtb: u64,
-    a: u64,
+    gbp: u64,
+    gdp: u64,
     t: u32,
     nk: u32,
     nv: u32,
@@ -183,6 +182,7 @@ struct Kern {
     prep_ab: F,
     gdn_fwd: F,
     gdn_back: F,
+    ab_back: F,
     prep_back: F,
     gnorm_fwd: F,
     gnorm_back: F,
@@ -207,6 +207,7 @@ impl Kern {
             if unsafe { be.cu.cuModuleGetFunction(&mut f, module, c.as_ptr()) } != 0 {
                 bail!("lora_train_cuda.cu: no kernel {name}");
             }
+            prof::name(f, name);
             Ok(f)
         };
         Ok(Self {
@@ -225,6 +226,7 @@ impl Kern {
             prep_ab: get("gdn_prep_ab")?,
             gdn_fwd: get("gdn_fwd")?,
             gdn_back: get("gdn_back")?,
+            ab_back: get("gdn_ab_back")?,
             prep_back: get("gdn_prep_back")?,
             gnorm_fwd: get("gnorm_fwd")?,
             gnorm_back: get("gnorm_back")?,
@@ -562,8 +564,48 @@ pub struct CudaHybrid<'m, 'a> {
     record_limit: std::cell::Cell<Option<usize>>,
 }
 
+/// Device time per kernel, with `OXINFER_TRAIN_PROF` set (each launch then waits for the device),
+/// printed when a trainer is dropped.
+mod prof {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static T: Mutex<Option<HashMap<usize, (&'static str, f64, u64)>>> = Mutex::new(None);
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("OXINFER_TRAIN_PROF").is_some())
+    }
+    pub(super) fn name(f: super::F, name: &str) {
+        if on() {
+            let n: &'static str = Box::leak(name.to_string().into_boxed_str());
+            T.lock().unwrap().get_or_insert_with(HashMap::new).insert(f as usize, (n, 0.0, 0));
+        }
+    }
+    pub(super) fn add(f: super::F, d: std::time::Duration) {
+        if let Some(e) = T.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(f as usize))) {
+            e.1 += d.as_secs_f64();
+            e.2 += 1;
+        }
+    }
+    pub(super) fn report() {
+        let g = T.lock().unwrap();
+        let Some(m) = g.as_ref() else { return };
+        let mut v: Vec<_> = m.values().filter(|e| e.2 > 0).collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let total: f64 = v.iter().map(|e| e.1).sum();
+        for (n, s, c) in v {
+            eprintln!(
+                "[train prof] {n:<14} {s:>8.3} s {:>5.1}% {c:>8} launches",
+                100.0 * s / total.max(1e-12)
+            );
+        }
+    }
+}
+
 impl Drop for CudaHybrid<'_, '_> {
     fn drop(&mut self) {
+        if prof::on() {
+            prof::report();
+        }
         self.stage.borrow_mut().take();
         if !self.be.bind() {
             return;
@@ -942,8 +984,16 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
     }
 
     fn launch(&self, f: F, grid: (u32, u32, u32), block: u32, params: &mut [*mut c_void]) -> Result<()> {
+        let t0 = prof::on().then(|| {
+            unsafe { self.be.cu.cuCtxSynchronize() };
+            std::time::Instant::now()
+        });
         if !self.be.launch_shm(f, grid, block, 0, params) {
             bail!("CUDA training: a kernel launch failed");
+        }
+        if let Some(t0) = t0 {
+            unsafe { self.be.cu.cuCtxSynchronize() };
+            prof::add(f, t0.elapsed());
         }
         Ok(())
     }
@@ -1402,7 +1452,7 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
                     ch: CHUNK as u32,
                     ..GdnP::default()
                 };
-                self.launch(self.k.gdn_fwd, (nv as u32, 1, 1), 256, &mut args![gp])?;
+                self.launch(self.k.gdn_fwd, (nv as u32, GG as u32, 1), 256, &mut args![gp])?;
                 r.o_n = self.buf(ar, t * vd)?;
                 let (rows, eps) = ((t * nv) as u32, c.rms_norm_eps as f32);
                 self.ew(self.k.gnorm_fwd, t * nv * 32, &mut args![r.o, r.z, *norm_w, r.o_n, rows, gdu, eps])?;
@@ -1590,8 +1640,9 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
                     &mut args![r.o, r.z, *norm_w, g_on, g_o, g_z, rows, gdu, eps],
                 )?;
                 let g_c = self.buf(ar, t * cd)?;
-                let (g_qn, g_kn) = (self.buf(ar, nv * t * GD)?, self.buf(ar, nv * t * GD)?);
+                let (g_qn, g_kn) = (self.buf(ar, GG * nv * t * GD)?, self.buf(ar, GG * nv * t * GD)?);
                 let (g_b, g_a) = (self.buf(ar, t * nv)?, self.buf(ar, t * nv)?);
+                let (g_bp, g_dp) = (self.buf(ar, GG * t * nv)?, self.buf(ar, GG * t * nv)?);
                 let scr = self.buf(ar, nv * CHUNK * GD * GD)?;
                 let (tu, nku, nvu, cdu) = (t as u32, nk as u32, nv as u32, cd as u32);
                 let gp = GdnP {
@@ -1606,11 +1657,8 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
                     gqn: g_qn,
                     gkn: g_kn,
                     gc: g_c,
-                    gb: g_b,
-                    ga: g_a,
-                    coef: *coef,
-                    dtb: *dtb,
-                    a: r.a,
+                    gbp: g_bp,
+                    gdp: g_dp,
                     t: tu,
                     nk: nku,
                     nv: nvu,
@@ -1618,7 +1666,12 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
                     ch: CHUNK as u32,
                     ..GdnP::default()
                 };
-                self.launch(self.k.gdn_back, (nv as u32, 1, 1), 256, &mut args![gp])?;
+                self.launch(self.k.gdn_back, (nv as u32, GG as u32, 1), 256, &mut args![gp])?;
+                self.ew(
+                    self.k.ab_back,
+                    t * nv,
+                    &mut args![g_bp, g_dp, r.beta, r.decay, r.a, *coef, *dtb, g_b, g_a, tu, nvu],
+                )?;
                 let qs = (GD as f32).powf(-0.5);
                 self.ew(
                     self.k.prep_back,
