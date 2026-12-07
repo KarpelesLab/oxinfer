@@ -115,7 +115,8 @@ fn random_adapter(m: &QwenModel, targets: &[String], layers: Option<&[usize]>) -
 #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 type Gpu<'m, 'a> = oxinfer::cuda::train::CudaHybrid<'m, 'a>;
 
-/// The passes on the CPU or on CUDA.
+/// The passes on the CPU or on CUDA (one, made once).
+#[allow(clippy::large_enum_variant)]
 enum Tr<'m, 'a> {
     Cpu(Hybrid<'m, 'a>),
     #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
@@ -154,6 +155,7 @@ impl<'m, 'a> Tr<'m, 'a> {
 }
 
 /// `|a - b| / |b|` over two tensors.
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
     let d: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
     let n: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();

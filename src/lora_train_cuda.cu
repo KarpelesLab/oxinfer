@@ -108,7 +108,7 @@ __device__ __forceinline__ void gemm_bf_body(const GemmB& p) {
         {
             u32 r = tid >> 2, c = (tid & 3) * 8, gr = m0 + r, gk = k0 + c;
             float v[8];
-            if (gr < p.m && gk + 8 <= kb1) {
+            if (gr < p.m && gk + 8 <= kb1 && (((u64)gr * p.ldx + gk) & 3) == 0) {
                 const float4* xp = (const float4*)(p.x + (u64)gr * p.ldx + gk);
                 float4 a = xp[0], b = xp[1];
                 v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;

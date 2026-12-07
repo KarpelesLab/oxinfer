@@ -569,7 +569,9 @@ pub struct CudaHybrid<'m, 'a> {
 mod prof {
     use std::collections::HashMap;
     use std::sync::Mutex;
-    static T: Mutex<Option<HashMap<usize, (&'static str, f64, u64)>>> = Mutex::new(None);
+    /// By kernel: its name, seconds, launches.
+    type Times = HashMap<usize, (&'static str, f64, u64)>;
+    static T: Mutex<Option<Times>> = Mutex::new(None);
     pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("OXINFER_TRAIN_PROF").is_some())
@@ -847,8 +849,8 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
         if l.fold.is_some() {
             bail!("Hadamard-folded weights cannot be trained on (their rows are in another basis)");
         }
-        if !n_in.is_multiple_of(8) || !n_out.is_multiple_of(8) {
-            bail!("CUDA training: a {n_out} x {n_in} weight (both must be multiples of 8)");
+        if !n_in.is_multiple_of(8) {
+            bail!("CUDA training: a {n_out} x {n_in} weight (its rows must be a multiple of 8 long)");
         }
         if let (Weight::Bf16(w, _), false) = (&l.w, self.shared) {
             let mut p = 0u64;
