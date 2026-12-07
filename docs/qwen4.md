@@ -302,6 +302,52 @@ verifying 8.1 to 8.6 ms, and a rejected draft adds a rewind of 1.55 ms (the recu
 restored and their kept tokens replayed, then the states copied down to the host), against 6.5
 ms for a plain step.
 
+**December 8** (the same card, builds without LTO, load averages 97 to 114; "before" being the
+tree after the above). What MTP lost on prose went to:
+
+- The rewind after a rejected draft: the recurrent states, restored and replayed on the device,
+  were copied down to the host (63 MB) before the rewind returned. They now go down on the copy
+  stream without waiting: the next step's kernels wait for each state's copy, and the
+  session's page-locked states wait for all of them before the host reads or writes them
+  (`OXINFER_CUDA_LAZY_REWIND=0` waits as before). A rejected round's rewind 1.56-1.57 ms ->
+  0.34-0.40 ms (`OXINFER_MTP_TRACE=1`, `--mtp-fixed --draft-tokens 1`, the prose prompt).
+- The MTP layer's rows: a one-token plan kept one CUDA graph, and the layer's rows alternate
+  between steps with the head's logits and steps without, so it was recorded again at every
+  change; it keeps two. Drafting a round of one draft 1.12-1.24 -> 1.02 ms.
+- The rows of plain rounds, which the MTP layer catches up on before a round with drafts: a
+  device step each (0.25 ms), and the CPU path past 8 rows (such rounds drafted for 8 to 23
+  ms). Every row but the last now goes through a multi-token plan of the layer, 8 at a time, up
+  to 64 rows; and the cost-aware policy adds the measured catch-up to a probe's expected loss.
+- The n-gram table's rows before a verification, gathered one after the other from the mapped
+  file: 0.2 ms for 3 tokens, at times 2.4 to 16 ms (pages not yet mapped or not in the page
+  cache). They are gathered on the thread pool.
+- The routed experts of a multi-token step: the gate / up pairs are grouped by expert (in
+  windows of 8 tokens, the first token that chose an expert unpacks its rows once for every
+  token that chose it; each token's sums as before, bit for bit; `OXINFER_CUDA_MOE_GROUP=0`
+  off): device time per step 1672 -> 1630 us at 2 tokens, 2515 -> 2351 us at 4. The down
+  projections are read per token as before (grouping them as well, with a pass that sums each
+  token's slots in order, was slower: 2501 -> 2825 us at 4 tokens).
+
+The median verification of each length (`--mtp-fixed --draft-tokens 1..7`, the code reply) is
+now 8.20, 9.41, 10.86, 12.77, 13.74, 14.81 and 16.08 ms against 6.65 for a plain step (the tree
+before, measured alongside: 8.21 to 15.66 ms; `spec_cost::CUDA`). The cost-aware policy also
+explores a longer draft one round in 32 instead of 8 once it is measured to lose by more than a
+tenth. 128 tokens, greedy, prompt lookup off, the two builds alternating, three runs each,
+tok/s:
+
+| | code | prose |
+|---|---|---|
+| before, `--device cuda` | 154.5, 155.1, 155.3 | 153.9, 154.4, 154.3 |
+| before, + MTP | 210.0, 209.7, 203.6 | 146.8, 137.7, 153.6 (1.07-1.44 tokens per forward) |
+| after, `--device cuda` | 154.7, 154.7, 155.2 | 154.1, 153.1, 148.8 |
+| after, + MTP | 218.8, 214.6, 216.5 | 160.6, 160.7, 162.8 (1.48-1.57 tokens per forward, 53-56% accepted) |
+
+On prose the policy now drafts one token most rounds. Every reply was plain decoding's, byte
+for byte. `tests/cuda_qwen4.rs` checks rewinds after rejected drafts (and a copy of the session
+made right after one) against one-token steps bit for bit, on the tiny checkpoint and, with
+`OXINFER_TEST_QWEN4` set to the GGUF, on this model (passes of 2 to 8 tokens with the grouped
+experts, then the rewinds).
+
 Start-up and exit: the routed experts now go up on a thread of their own while the prefill and
 decode plans build their graphs (0.21-0.26 s), and at exit the mapped files' page tables are
 dropped across 16 threads before they are unmapped (unmapping the 35 GB took 0.68-0.74 s on one
