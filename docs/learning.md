@@ -551,8 +551,12 @@ was written, and the profile's next request was answered with it attached (the s
 Not checked: whether an adapter trained this way makes a model better at anything (the numbers
 above are losses on synthetic episodes); Qwen3 real weights (none were at hand; only the tiny
 checkpoint); `--quant q8` / `q4` of a safetensors checkpoint; aarch64; episodes longer than
-1,023 tokens; training while the server reads the folder. The PyTorch reference
-(`lora_train::tests::reference`) was not run again after the attention and bf16 changes.
+1,023 tokens; training while the server reads the folder.
+
+The PyTorch reference again after the attention and bf16 changes, on a DGX Spark (aarch64; torch
+2.15.0, transformers 5.27.0, peft 0.22.0): the 42 matrices' gradients within 7.3e-7 (Qwen3) and
+6.0e-7 (Llama) relative L2 error, the worst matrix 1.1e-6; after the three AdamW steps the
+parameters differ from peft's by 5.7e-6 and 8.0e-5 of the distance they moved.
 
 ## Qwen3.5
 
@@ -828,6 +832,30 @@ all twelve targets):
   41% off (median), as far as the safetensors release loaded with `--quant q8` is (8.9, 41%):
   an 8-bit model with this adapter on this near-converged episode (loss 0.36) is another
   function; the Q8_0 file against `--quant q8`: logits within 0.93, gradients 2.9e-2 (median).
+
+#### Mixture of experts
+
+On `qwen::tiny::write`'s MoE checkpoint (4 experts with separate gate / up / down weights, 2
+per token, a gated shared expert; `cargo test --lib lora_train::qwen35`), x86-64 and aarch64:
+
+- the trainer's forward without an adapter against the model's: 7.0e-7 (logits up to 0.8);
+- an adapter on all fourteen targets attached as `--lora` attaches it: the trainer's logits
+  within 1.9e-6 (the adapter moving them by 0.97);
+- the records kept or rebuilt: the same gradients bit for bit;
+- gradients against finite differences, 78 directions (the experts' stacked updates included),
+  with the routing of the unshifted adapter held in the shifted passes (a test-only replay; the
+  gradient is the one of fixed routing, as autograd's): on average 4.4e-4, at worst 1.8e-2.
+  Without the replay one derivative of 62 followed a change of the chosen experts (finite
+  differences 0.39 and -0.023 against -0.050).
+
+Against PyTorch and peft (`tools/moe_lora_tiny.py`'s 4-layer `Qwen3_5MoeForCausalLM`: 8
+experts as fused 3-D `gate_up_proj` / `down_proj`, 3 per token, a shared expert; `qwen35_train
+dump` with all fourteen targets, 40 tokens, `tools/lora_peft_check.py`; torch 2.15.0,
+transformers 5.27.0, peft 0.22.0, aarch64): peft made the folder's 78 tensors (the stacked
+experts' under `mlp.experts` and `mlp.experts.base_layer`) and read them unchanged; logits within
+6.7e-5 of the trainer's and of `--lora`'s (moved by up to 7.0 by the adapter); loss 8.292643
+(torch) against 8.292646; the 78 gradient tensors within 1.2e-5 (median) and 2.8e-5 (worst)
+relative L2 error.
 
 #### Larger and later checkpoints
 
