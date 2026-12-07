@@ -30,6 +30,13 @@ pub struct PinnedAlloc {
 
 static PINNED: std::sync::OnceLock<PinnedAlloc> = std::sync::OnceLock::new();
 
+/// Set while a device copy may still be writing page-locked buffers ([`PageVec::zeroed_pinned`]:
+/// recurrent states the backend sends down behind the host's back after a rewind); reading or
+/// writing one first waits for it through [`PINNED_SETTLE`].
+pub(crate) static PINNED_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What waits for the copies of [`PINNED_PENDING`] (registered by the backend that queues them).
+pub(crate) static PINNED_SETTLE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
 /// Registers the page-locked allocator [`PageVec::zeroed_pinned`] uses (the first one stays).
 pub fn set_pinned_alloc(a: PinnedAlloc) {
     let _ = PINNED.set(a);
@@ -99,6 +106,7 @@ impl<T: Copy> Clone for PageVec<T> {
 impl<T: Copy> Drop for PageVec<T> {
     fn drop(&mut self) {
         if self.pinned {
+            self.settle();
             if let Some(a) = PINNED.get() {
                 (a.free)(self.ptr as *mut u8);
             }
@@ -108,14 +116,29 @@ impl<T: Copy> Drop for PageVec<T> {
         unsafe { std::alloc::dealloc(self.ptr as *mut u8, layout) };
     }
 }
+impl<T: Copy> PageVec<T> {
+    /// A page-locked buffer waits for the device copies that may still be landing in it
+    /// ([`PINNED_PENDING`]).
+    #[inline]
+    fn settle(&self) {
+        if self.pinned
+            && PINNED_PENDING.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(f) = PINNED_SETTLE.get()
+        {
+            f();
+        }
+    }
+}
 impl<T: Copy> Deref for PageVec<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
+        self.settle();
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 impl<T: Copy> DerefMut for PageVec<T> {
     fn deref_mut(&mut self) -> &mut [T] {
+        self.settle();
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }

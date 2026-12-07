@@ -778,6 +778,9 @@ struct GgKernels {
     /// module has none).
     pub(crate) mvx: *mut c_void,
     pub(crate) mvxs: *mut c_void,
+    /// `mvxg_K`: `mvx_K` over a multi-token step grouped by expert (each chosen expert's rows
+    /// unpacked once for the tokens that chose it; null when absent).
+    pub(crate) mvxg: *mut c_void,
 }
 
 impl GgKernels {
@@ -1423,6 +1426,7 @@ impl CudaBackend {
                 alloc: pinned_alloc,
                 free: pinned_free,
             });
+            let _ = crate::quant::PINNED_SETTLE.set(decode::settle_host);
         }
         Ok(Self {
             cu,
@@ -1724,6 +1728,7 @@ impl CudaBackend {
                     dq8_t: get("dq8_t".to_string()).unwrap_or(std::ptr::null_mut()),
                     mvx: get(format!("mvx_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvxs: get(format!("mvxs_{id}")).unwrap_or(std::ptr::null_mut()),
+                    mvxg: get(format!("mvxg_{id}")).unwrap_or(std::ptr::null_mut()),
                 })
             }
             Err(e) => {

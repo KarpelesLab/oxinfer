@@ -379,6 +379,9 @@ enum COp {
         r2off: u32,
         gelu: u32,
         add: u32,
+        /// The pairs of multi-token steps grouped by expert (`mvxg_K`; null: each token's
+        /// experts read for it).
+        gpair: F,
     },
     /// `Op::PleGate`: a block per stream (`dple_gate`).
     PleGate {
@@ -681,8 +684,9 @@ pub(super) struct CudaPlan<'b> {
     /// last op writing it has run, under the remaining layers' kernels.
     copy_stream: *mut c_void,
     events: Vec<*mut c_void>,
-    /// Per op: the states it writes last.
+    /// Per op: the states it writes last, and those it writes first.
     last_writer: Vec<Vec<usize>>,
+    first_writer: Vec<Vec<usize>>,
     /// The LoRA strengths' device address, and where to read them before a step.
     strengths: (u64, Vec<crate::lora::Strength>),
     /// The shared expert weights the plan reads.
@@ -713,8 +717,10 @@ pub(super) struct CudaPlan<'b> {
     xh_next: std::cell::Cell<(u64, u32)>,
     /// Single-token steps as a CUDA graph (one launch instead of a few hundred): the instantiated
     /// graph with what it was recorded for (the ops run and the session's device buffers), made
-    /// again when that changes. `graph_off`: recording failed once. `OXINFER_CUDA_GRAPH=0` off.
-    graph: std::cell::RefCell<Option<(Vec<u64>, *mut c_void)>>,
+    /// again when that changes; the last [`GRAPHS`] of them (an MTP layer's rows alternate between
+    /// steps with the head's logits and steps without: one graph had them recorded again at
+    /// every change). `graph_off`: recording failed once. `OXINFER_CUDA_GRAPH=0` off.
+    graph: std::cell::RefCell<Vec<(Vec<u64>, *mut c_void)>>,
     graph_off: std::cell::Cell<bool>,
     /// A step of this plan ran to its end once (every op launches).
     ran: AtomicBool,
@@ -862,7 +868,7 @@ struct TokFuncs {
 impl Drop for CudaPlan<'_> {
     fn drop(&mut self) {
         if self.be.bind() {
-            if let Some((_, exec)) = self.graph.take() {
+            for (_, exec) in self.graph.take() {
                 self.be.graph_free(exec);
             }
             for &p in &self.owned {
@@ -882,6 +888,43 @@ impl Drop for CudaPlan<'_> {
 fn snap_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_STATE_SNAP").map_or(true, |v| v != "0"))
+}
+
+/// Single-token graphs a plan keeps ([`CudaPlan::graph`]).
+const GRAPHS: usize = 2;
+
+/// `OXINFER_CUDA_MOE_GROUP=0`: multi-token steps read each token's routed experts for it (no
+/// grouping by expert, `COp::GExperts::term`).
+fn moe_group_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MOE_GROUP").map_or(true, |v| v != "0"))
+}
+
+/// `OXINFER_CUDA_LAZY_REWIND=0`: a rewind's replay waits for the recurrent states to reach the
+/// host, as before (otherwise they go down behind the host's back: the next step's kernels wait
+/// for each state's copy on the device, and the host's first read waits for all of them).
+fn lazy_rewind_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_LAZY_REWIND").map_or(true, |v| v != "0"))
+}
+
+/// The device-to-host copies of recurrent states still in flight after rewinds
+/// ([`CudaPlan::replay_at`]): per slot, its context and the event after its last copy.
+#[allow(clippy::type_complexity)]
+static LAZY: Mutex<Vec<(Arc<Cu>, usize, usize)>> = Mutex::new(Vec::new());
+
+/// Waits for the copies of [`LAZY`] (the page-locked host states call it before they are read
+/// or written: `crate::quant::PINNED_SETTLE`).
+pub(super) fn settle_host() {
+    let mut v = LAZY.lock().unwrap_or_else(|p| p.into_inner());
+    for (cu, ctx, ev) in v.drain(..) {
+        // SAFETY: the event belongs to the slot that queued it, which settles before it frees it.
+        unsafe {
+            cu.cuCtxSetCurrent(ctx as *mut c_void);
+            cu.cuEventSynchronize(ev as *mut c_void);
+        }
+    }
+    crate::quant::PINNED_PENDING.store(false, Ordering::Release);
 }
 
 impl CudaPlan<'_> {
@@ -1002,6 +1045,11 @@ struct CudaSlot {
     host_at: Vec<u64>,
     /// Whether a step's kernels may have written them (with `host_at`).
     host_touched: bool,
+    /// Per state, an event after its copy down to the host that a rewind queued without waiting
+    /// for it ([`CudaPlan::replay_at`]); `pend_on` while the kernels of a step have not yet been
+    /// queued behind them.
+    pend: Vec<*mut c_void>,
+    pend_on: bool,
     last: (u64, usize),
     cu: Arc<Cu>,
     ctx: *mut c_void,
@@ -1019,9 +1067,15 @@ unsafe impl Sync for CudaSlot {}
 
 impl Drop for CudaSlot {
     fn drop(&mut self) {
+        if !self.pend.is_empty() {
+            settle_host();
+        }
         unsafe {
             if self.cu.cuCtxSetCurrent(self.ctx) != 0 {
                 return;
+            }
+            for &e in &self.pend {
+                self.cu.cuEventDestroy_v2(e);
             }
             if self.kv_arena != 0 {
                 self.cu.cuMemFree_v2(self.kv_arena);
@@ -2214,6 +2268,8 @@ impl CudaBackend {
                                 r2off: if ex.up.is_some() { 0 } else { ex.inter as u32 },
                                 gelu: ex.gelu as u32,
                                 add: ex.add as u32,
+                                // (The ballots of `mvxg_K` take at most 16 experts a token.)
+                                gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
                             });
                             continue;
                         }
@@ -2394,20 +2450,31 @@ impl CudaBackend {
                 }
             }
         }
-        let last_writer: Vec<Vec<usize>> = {
-            let mut last = vec![usize::MAX; g.states.len()];
+        if tokens == 1 || pf || !moe_group_on() {
+            for op in ops.iter_mut() {
+                if let COp::GExperts { gpair, .. } = op {
+                    *gpair = std::ptr::null_mut();
+                }
+            }
+        }
+        let (first_writer, last_writer): (Vec<Vec<usize>>, Vec<Vec<usize>>) = {
+            let (mut first, mut last) = (vec![usize::MAX; g.states.len()], vec![usize::MAX; g.states.len()]);
             for (i, op) in ops.iter().enumerate() {
                 if let COp::GdnConv { state, .. } | COp::GdnRule { state, .. } = op {
                     last[*state] = i;
+                    first[*state] = first[*state].min(i);
                 }
             }
-            let mut v = vec![Vec::new(); ops.len()];
-            for (st, &i) in last.iter().enumerate() {
-                if i != usize::MAX {
-                    v[i].push(st);
+            let by_op = |at: &[usize]| {
+                let mut v = vec![Vec::new(); ops.len()];
+                for (st, &i) in at.iter().enumerate() {
+                    if i != usize::MAX {
+                        v[i].push(st);
+                    }
                 }
-            }
-            v
+                v
+            };
+            (by_op(&first), by_op(&last))
         };
         let kv_writer: Vec<Vec<usize>> = {
             let mut last = vec![usize::MAX; g.kv.len()];
@@ -2478,6 +2545,7 @@ impl CudaBackend {
                 })
                 .collect(),
             last_writer,
+            first_writer,
             strengths: (arena + str_off as u64, g.strengths.clone()),
             _cached: cached,
             q8x: if q8 {
@@ -2678,6 +2746,8 @@ impl CudaPlan<'_> {
                 snap: Vec::new(),
                 host_at: Vec::new(),
                 host_touched: false,
+                pend: Vec::new(),
+                pend_on: false,
                 last: (0, 0),
                 cu: be.cu.clone(),
                 ctx: be.ctx,
@@ -3065,7 +3135,8 @@ impl CudaPlan<'_> {
     }
 
     /// A `GExperts` over tokens `j0..j0 + nt` of the step: each token's experts as its one-token
-    /// launch takes them (grid z), the pairs then the down sums.
+    /// launch takes them (grid z), the pairs then the down sums; the pairs grouped by expert over
+    /// several tokens where the plan has the kernel (`COp::GExperts::gpair`).
     fn launch_gx(&self, op: &COp, j0: usize, nt: usize) -> bool {
         let COp::GExperts {
             pair,
@@ -3083,6 +3154,7 @@ impl CudaPlan<'_> {
             r2off,
             gelu,
             add,
+            gpair,
         } = *op
         else {
             return false;
@@ -3090,18 +3162,30 @@ impl CudaPlan<'_> {
         let st = |p: P| (p.ts / 4) as u32;
         let (xa, aa, ya, sa) = (x.at(j0), act.at(j0), y.at(j0), sel.at(j0));
         let (xs, as_, ys, ss) = (st(x), st(act), st(y), st(sel));
+        let n = nt as u32;
         // 4 warps a block, a row each.
-        self.be.launch3(
-            pair,
-            (inter.div_ceil(4), k, nt as u32),
-            128,
-            &mut args![tab_g, tab_u, xa, aa, inter, h, r2off, gelu, sa, xs, as_, ss],
-        ) && self.be.launch3(
-            sum,
-            (h.div_ceil(4), 1, nt as u32),
-            128,
-            &mut args![tab_d, aa, ya, h, inter, k, add, sa, as_, ys, ss],
-        )
+        let paired = if nt > 1 && !gpair.is_null() {
+            self.be.launch3(
+                gpair,
+                (inter.div_ceil(4), k, n),
+                128,
+                &mut args![tab_g, tab_u, xa, aa, inter, h, r2off, gelu, sa, xs, as_, ss, k, n],
+            )
+        } else {
+            self.be.launch3(
+                pair,
+                (inter.div_ceil(4), k, n),
+                128,
+                &mut args![tab_g, tab_u, xa, aa, inter, h, r2off, gelu, sa, xs, as_, ss],
+            )
+        };
+        paired
+            && self.be.launch3(
+                sum,
+                (h.div_ceil(4), 1, nt as u32),
+                128,
+                &mut args![tab_d, aa, ya, h, inter, k, add, sa, as_, ys, ss],
+            )
     }
 
     /// Whether the op launching writes the input (`out`, `n` floats a row) of a fast GEMM right
@@ -4269,6 +4353,13 @@ impl CudaPlan<'_> {
         // replays on them in place too). Not with a check that may decline the step after its
         // kernels ran (`pf`: the fast multi-token plans).
         let in_place = self.in_place();
+        // States a rewind is still sending down (`replay_at`): the kernels wait for each one's
+        // copy before writing it, unless the host's states are read first.
+        let was_pend = ms.pend_on;
+        if ms.pend_on && (in_place || !(s.states_kept && ms.states_valid)) {
+            settle_host();
+            ms.pend_on = false;
+        }
         if in_place {
             ms.host_at = s.states.iter_mut().map(|st| st.as_mut_ptr() as u64).collect();
         } else if !(s.states_kept && ms.states_valid) {
@@ -4409,10 +4500,18 @@ impl CudaPlan<'_> {
             k.extend((0..ms.states.len()).map(|i| ms.state(i)));
             k
         });
-        let replay = match (&graph_key, &*self.graph.borrow()) {
-            (Some(k), Some((gk, exec))) if k == gk => Some(*exec),
-            _ => None,
-        };
+        let replay = graph_key
+            .as_ref()
+            .and_then(|k| self.graph.borrow().iter().find(|(gk, _)| gk == k).map(|g| g.1));
+        if ms.pend_on && graph_key.is_some() {
+            // (Outside the graph: all of them first.)
+            for &e in &ms.pend {
+                if unsafe { be.cu.cuStreamWaitEvent(std::ptr::null_mut(), e, 0) } != 0 {
+                    return false;
+                }
+            }
+            ms.pend_on = false;
+        }
         if let Some(exec) = replay
             && !be.graph_launch(exec)
         {
@@ -4426,6 +4525,13 @@ impl CudaPlan<'_> {
                 break;
             }
             self.before_op(i, end);
+            if ms.pend_on {
+                for &st in &self.first_writer[i] {
+                    if unsafe { be.cu.cuStreamWaitEvent(std::ptr::null_mut(), ms.pend[st], 0) } != 0 {
+                        return false;
+                    }
+                }
+            }
             let launched = self.launch_tokens(op, ms, t);
             if !recording {
                 check(be, || {
@@ -4486,12 +4592,24 @@ impl CudaPlan<'_> {
                 self.graph_off.set(true);
                 return false;
             };
-            if let Some((_, old)) = self.graph.replace(Some((graph_key.unwrap_or_default(), exec))) {
-                be.graph_free(old);
+            let mut gs = self.graph.borrow_mut();
+            if gs.len() >= GRAPHS {
+                be.graph_free(gs.remove(0).1);
             }
+            gs.push((graph_key.unwrap_or_default(), exec));
+            drop(gs);
             if !be.graph_launch(exec) {
                 return false;
             }
+        }
+        if ms.pend_on {
+            // States no op of the step wrote (none in practice): their copies before what follows.
+            for &e in &ms.pend {
+                if unsafe { be.cu.cuStreamWaitEvent(std::ptr::null_mut(), e, 0) } != 0 {
+                    return false;
+                }
+            }
+            ms.pend_on = false;
         }
         // States no op wrote (none in practice) go down after everything.
         let queued = queue && queued == self.states.len();
@@ -4573,6 +4691,10 @@ impl CudaPlan<'_> {
             return false;
         }
         let t3 = std::time::Instant::now();
+        if was_pend {
+            // (Landed before the kernels that just ran: only the host's flag is left.)
+            settle_host();
+        }
         if !in_place && !self.states_down(&ms.states, s.states, queued, direct.is_some()) {
             return false;
         }
@@ -4722,6 +4844,15 @@ impl CudaPlan<'_> {
         }
         ms.states_valid = false;
         let in_place = self.in_place();
+        if ms.pend_on {
+            // Another rewind's copies down read the states this one writes.
+            for &e in &ms.pend {
+                if unsafe { be.cu.cuStreamWaitEvent(std::ptr::null_mut(), e, 0) } != 0 {
+                    return false;
+                }
+            }
+            ms.pend_on = false;
+        }
         let snap = self.snapshots() && ms.snap.len() == ms.states.len();
         if in_place {
             ms.host_at = states.iter_mut().map(|st| st.as_mut_ptr() as u64).collect();
@@ -4834,8 +4965,50 @@ impl CudaPlan<'_> {
             // (The kernels' writes are the host's once they are done.)
             return unsafe { be.cu.cuCtxSynchronize() } == 0;
         }
-        let direct = self.pinned_states(states).is_some();
-        if !self.states_down(&ms.states, states, false, direct) {
+        let direct = self.pinned_states(states);
+        if lazy_rewind_on()
+            && let Some(d) = &direct
+            && self.async_states()
+        {
+            // Down to the page-locked host states on the copy stream without waiting (1.3 ms for
+            // Qwen4-35B-A3B's 63 MB on an RTX PRO 6000, most of a rewind): the next step's
+            // kernels wait for each state's copy, the host's first look at them for all.
+            if ms.pend.len() != ms.states.len() {
+                for &e in &ms.pend {
+                    unsafe { be.cu.cuEventDestroy_v2(e) };
+                }
+                ms.pend = ms
+                    .states
+                    .iter()
+                    .map_while(|_| {
+                        let mut e: *mut c_void = std::ptr::null_mut();
+                        // CU_EVENT_DISABLE_TIMING
+                        (unsafe { be.cu.cuEventCreate(&mut e, 2) } == 0).then_some(e)
+                    })
+                    .collect();
+            }
+            if ms.pend.len() == ms.states.len() {
+                let cu = &be.cu;
+                for i in 0..ms.states.len() {
+                    let ok = self.queue_state(&ms.states, i, Some(d)) && unsafe { cu.cuEventRecord(ms.pend[i], self.copy_stream) } == 0;
+                    if !ok {
+                        // (What was queued lands before the host's copy below.)
+                        return self.states_down(&ms.states, states, false, true) && {
+                            ms.states_valid = true;
+                            true
+                        };
+                    }
+                }
+                let last = *ms.pend.last().unwrap_or(&std::ptr::null_mut());
+                let mut v = LAZY.lock().unwrap_or_else(|p| p.into_inner());
+                v.push((be.cu.clone(), be.ctx as usize, last as usize));
+                crate::quant::PINNED_PENDING.store(true, Ordering::Release);
+                ms.pend_on = true;
+                ms.states_valid = true;
+                return true;
+            }
+        }
+        if !self.states_down(&ms.states, states, false, direct.is_some()) {
             return false;
         }
         ms.states_valid = true;

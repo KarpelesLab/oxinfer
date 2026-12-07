@@ -2672,6 +2672,115 @@ __device__ __forceinline__ void mvxs_body(const W* tab, const float* act, float*
         *o = add ? *o + acc : acc;
     }
 }
+// The gate / up pairs of a multi-token step's routed experts grouped by expert (`mvxg_K`, grid as
+// `mvx_K`'s): the step's tokens in windows of MVXG; in a window, the first token that chose an
+// expert unpacks each of its rows once for every token of the window that chose it, the others'
+// blocks return. Each token's sums are made as `mvx_K` makes them (the same loops per token, the
+// same values bit for bit).
+#define MVXG 8
+// The window's choices of expert e, found by the warp at once (k at most 16): false when a token
+// of the window before `t` chose it (that token's block takes this one's rows), else each window
+// position's slot of e (k: none; only tokens from t on).
+__device__ __forceinline__ bool mvxg_group(const float* sel, u32 ss, u32 k, u32 e, u32 w0, u32 t, u32 w1, u32 lane, u32* slot) {
+    u32 n = (w1 - w0) * k, bits[4];
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+        u32 idx = 32 * q + lane;
+        bool m = idx < n && __float_as_uint(sel[(u64)(w0 + idx / k) * ss + idx % k]) == e;
+        bits[q] = __ballot_sync(0xffffffffu, m);
+    }
+    // The bits of window entries [a, a + k).
+    auto at = [&](u32 a) -> u32 {
+        u32 q = a >> 5, o = a & 31;
+        u64 v = (u64)bits[q & 3] | (q + 1 < 4 ? (u64)bits[(q + 1) & 3] << 32 : 0ull);
+        return (u32)(v >> o) & ((1u << k) - 1u);
+    };
+    for (u32 g = 0; g < t - w0; g++)
+        if (at(g * k)) return false;
+#pragma unroll
+    for (int g = 0; g < MVXG; g++) {
+        u32 m = (w0 + g >= t && w0 + g < w1) ? at(g * k) : 0u;
+        slot[g] = m ? __ffs(m) - 1 : k;
+    }
+    return true;
+}
+template <int K>
+__device__ __forceinline__ void mvxg_body(const W* tab, const W* tab2, const float* x, float* act, u32 inter, u32 h, u32 r2off, u32 gelu,
+                                          const float* sel, u32 xs, u32 as, u32 ss, u32 k, u32 nt) {
+    u32 lane = threadIdx.x & 31, row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), s = blockIdx.y, t = blockIdx.z;
+    if (row >= inter) return;
+    u32 w0 = t - t % MVXG, w1 = min(w0 + MVXG, nt);
+    u32 e = __float_as_uint(sel[(u64)t * ss + s]);
+    u32 slot[MVXG];
+    if (!mvxg_group(sel, ss, k, e, w0, t, w1, lane, slot)) return;
+    const W w = tab[e], w2 = tab2[e];
+    u32 r2 = row + r2off, nb = h / 32;
+    const u8 *ra = w.q + (u64)row * w.rb, *rb2 = w2.q + (u64)r2 * w2.rb;
+    const float* sc = w.s;
+    float a1[MVXG], a2[MVXG];
+#pragma unroll
+    for (int g = 0; g < MVXG; g++) a1[g] = a2[g] = 0.f;
+    // `rowdot2`'s loops, each token's x against the rows' values unpacked once.
+    u32 j = lane & 7, b = lane >> 3;
+    for (; b + 4 < nb; b += 8) {
+        float4 v[4];
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            v[2 * i] = dq<K>(ra, b + 4 * i, j);
+            v[2 * i + 1] = dq<K>(rb2, b + 4 * i, j);
+        }
+#pragma unroll
+        for (int g = 0; g < MVXG; g++) {
+            if (slot[g] >= k) continue;
+            const float* xt = x + (u64)(w0 + g) * xs;
+            float4 xv[2];
+#pragma unroll
+            for (int i = 0; i < 2; i++) xv[i] = *(const float4*)(xt + 32 * (b + 4 * i) + 4 * j);
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                float p1 = v[2 * i].x * xv[i].x + v[2 * i].y * xv[i].y + v[2 * i].z * xv[i].z + v[2 * i].w * xv[i].w;
+                float p2 = v[2 * i + 1].x * xv[i].x + v[2 * i + 1].y * xv[i].y + v[2 * i + 1].z * xv[i].z + v[2 * i + 1].w * xv[i].w;
+                if constexpr (BLOCK_SCALED(K)) {
+                    p1 *= BSC(sc, (row / w.sr) * w.ncb + (32 * (b + 4 * i)) / w.sc);
+                    p2 *= BSC(sc, (r2 / w.sr) * w.ncb + (32 * (b + 4 * i)) / w.sc);
+                }
+                a1[g] += p1;
+                a2[g] += p2;
+            }
+        }
+    }
+    for (; b < nb; b += 4) {
+        float4 v1 = dq<K>(ra, b, j), v2 = dq<K>(rb2, b, j);
+#pragma unroll
+        for (int g = 0; g < MVXG; g++) {
+            if (slot[g] >= k) continue;
+            float4 xv = *(const float4*)(x + (u64)(w0 + g) * xs + 32 * b + 4 * j);
+            float p1 = v1.x * xv.x + v1.y * xv.y + v1.z * xv.z + v1.w * xv.w;
+            float p2 = v2.x * xv.x + v2.y * xv.y + v2.z * xv.z + v2.w * xv.w;
+            if constexpr (BLOCK_SCALED(K)) {
+                p1 *= BSC(sc, (row / w.sr) * w.ncb + (32 * b) / w.sc);
+                p2 *= BSC(sc, (r2 / w.sr) * w.ncb + (32 * b) / w.sc);
+            }
+            a1[g] += p1;
+            a2[g] += p2;
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < MVXG; g++) {
+        if (slot[g] >= k) continue;
+        float gg = warp_sum(a1[g]) * w.f, u = warp_sum(a2[g]) * w2.f;
+        if (lane == 0) {
+            float a;
+            if (gelu) {
+                float c = 0.7978845608f * (gg + 0.044715f * gg * gg * gg);
+                a = 0.5f * gg * (1.0f + tanhf(c));
+            } else {
+                a = gg / (1.0f + expf(-gg));
+            }
+            act[(u64)(w0 + g) * as + (u64)slot[g] * inter + row] = a * u;
+        }
+    }
+}
 // x's rows (n floats, xs apart; grid (blocks, rows), a warp per block of 32) rounded to int8 for
 // `mvq_K`: rows of n bytes at xq, per block (d, d sum q) at xd (rows of n / 32).
 extern "C" __global__ void __launch_bounds__(256) dq8_x(const float* x, u32 n, u32 xs, u8* xq, float2* xd) {
@@ -2753,6 +2862,11 @@ __device__ __forceinline__ void gemmi_any(const W& w, const GemmP& p) {
     extern "C" __global__ void __launch_bounds__(256) mvxs_##K(const W* tab, const float* act, float* y, u32 h, u32 inter, u32 k, u32 add,  \
                                                                const float* sel, u32 as, u32 ys, u32 ss) {                                \
         mvxs_body<K>(tab, act, y, h, inter, k, add, sel, as, ys, ss);                                                                    \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(128) mvxg_##K(const W* tab, const W* tab2, const float* x, float* act, u32 inter, u32 h,    \
+                                                               u32 r2off, u32 gelu, const float* sel, u32 xs, u32 as, u32 ss, u32 k,      \
+                                                               u32 nt) {                                                                  \
+        mvxg_body<K>(tab, tab2, x, act, inter, h, r2off, gelu, sel, xs, as, ss, k, nt);                                                  \
     }
 // The stream-K GEMM's second pass (grid (blocks of `gemmhk`, bm bn / 1024), `fix` as its, bm x bn
 // its tile): a block whose share ends inside a tile it began adds, to 1024 outputs of the tile

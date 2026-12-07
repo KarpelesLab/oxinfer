@@ -208,6 +208,125 @@ fn qwen4_multi_token_passes_give_one_token_steps_logits() {
             }
             i += len;
         }
+        rewinds(&m, &mut s_new(&m, &prompt), &toks, &one, &format!("{quant:?}"));
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A session after `prompt` on the CPU path.
+fn s_new(m: &QwenModel, prompt: &[u32]) -> oxinfer::qwen::QwenSession {
+    let mut s = m.new_session();
+    oxinfer::gpu::on_cpu(|| m.forward(&mut s, prompt));
+    s
+}
+
+/// Rejected drafts: passes on the device of `keep` of the greedy tokens `toks` then wrong ones,
+/// cut back to the first `keep` (the recurrent states from before the pass restored on the device
+/// and the kept tokens replayed; the states then go down to the host behind its back). Every kept
+/// token's logits, the next pass's first among them, are its one-token step's (`one`) bit for
+/// bit, and so are those of a copy of the session made right after a rewind (its states the
+/// host's).
+fn rewinds(m: &QwenModel, s: &mut oxinfer::qwen::QwenSession, toks: &[u32], one: &[Vec<f32>], what: &str) {
+    let vocab = one[0].len() as u32;
+    let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(p, q)| p.to_bits() == q.to_bits());
+    let mut i = 0;
+    for (len, keep) in [(2usize, 1usize), (4, 2), (3, 1), (5, 3), (2, 1), (4, 1), (3, 2)] {
+        if i + keep >= toks.len() {
+            break;
+        }
+        let mut seq = toks[i..i + keep].to_vec();
+        seq.extend((0..len - keep).map(|j| (toks[i + keep] + 1 + j as u32) % vocab));
+        let pos = s.pos;
+        let (_, l) = m.gpu_verify_hidden(s, &seq, false).expect("a multi-token pass on the device");
+        let v = l.len() / len;
+        for j in 0..keep {
+            assert!(
+                same(&l[j * v..(j + 1) * v], &one[i + j]),
+                "{what}, rewound pass of {len} (keeping {keep}) at {i}, token {j}: not the one-token step's logits"
+            );
+        }
+        s.rewind(pos + keep).unwrap();
+        i += keep;
+        if i == 4 {
+            // The host's states right after the rewind: a copy of the session has no device
+            // state, so its step starts from them.
+            let mut c = s.clone();
+            let (_, lc) = m
+                .gpu_verify_hidden(&mut c, &[toks[i]], false)
+                .expect("a one-token step on the device");
+            assert!(same(&lc, &one[i]), "{what}: after a rewind, the host's states are not the device's");
+        }
+    }
+    // And one-token steps after the last rewind.
+    for (j, &t) in toks.iter().enumerate().skip(i).take(3) {
+        let (_, l) = m.gpu_verify_hidden(s, &[t], false).expect("a one-token step on the device");
+        assert!(
+            same(&l, &one[j]),
+            "{what}: one-token step {j} after the rewinds: not the one-token step's logits"
+        );
+    }
+}
+
+/// The same on a GGUF build of Qwen4-35B-A3B (`OXINFER_TEST_QWEN4`: its path; skipped without
+/// it): the routed experts read as stored, grouped by expert across a pass's tokens (`mvxg_K`,
+/// `mvxsg_K` in `inkling_cuda.cu`), give every token its one-token step's logits bit for bit, also
+/// after rewinds.
+#[test]
+fn qwen4_gguf_multi_token_passes_and_rewinds() {
+    let Some(path) = std::env::var_os("OXINFER_TEST_QWEN4") else {
+        eprintln!("OXINFER_TEST_QWEN4 not set: skipped");
+        return;
+    };
+    let plat = oxinfer::platform::detect();
+    let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
+    let Ok(Some(_)) = oxinfer::gpu::init(&plat, pref) else {
+        eprintln!("no CUDA device: skipped");
+        return;
+    };
+    let dir = oxinfer::engine::resolve_model(path.to_str().unwrap(), None).unwrap();
+    let dir = std::path::Path::new(&dir);
+    let prompt: Vec<u32> = oxinfer::engine::load_tokenizer(dir)
+        .unwrap()
+        .encode(
+            "Write a short story about a lighthouse keeper who finds a message in a bottle.",
+            false,
+        )
+        .unwrap()
+        .get_ids()
+        .to_vec();
+    let cfg = oxinfer::config::QwenConfig::load(dir).unwrap();
+    let files = ModelFiles::open(dir, false).unwrap();
+    let m = QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
+    let n = 24;
+    let start = |m: &QwenModel| {
+        let mut s = m.new_session();
+        let l = m.forward(&mut s, &prompt);
+        (s, l)
+    };
+    let (mut s, mut l) = start(&m);
+    let (mut toks, mut one) = (Vec::new(), Vec::new());
+    for _ in 0..n {
+        let t = argmax(&l);
+        toks.push(t);
+        l = m.gpu_verify_hidden(&mut s, &[t], false).expect("a one-token step on the device").1;
+        one.push(l.clone());
+    }
+    let (mut s, _) = start(&m);
+    let mut i = 0;
+    for len in [2usize, 3, 4, 5, 8, 2] {
+        let (_, l) = m
+            .gpu_verify_hidden(&mut s, &toks[i..i + len], false)
+            .expect("a multi-token pass on the device");
+        let v = l.len() / len;
+        for j in 0..len {
+            let same = l[j * v..(j + 1) * v]
+                .iter()
+                .zip(&one[i + j])
+                .all(|(p, q)| p.to_bits() == q.to_bits());
+            assert!(same, "pass of {len} at {i}, token {j}: not the one-token step's logits");
+        }
+        i += len;
+    }
+    let (mut s, _) = start(&m);
+    rewinds(&m, &mut s, &toks, &one, "GGUF");
 }
