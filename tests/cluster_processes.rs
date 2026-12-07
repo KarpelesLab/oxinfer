@@ -176,7 +176,9 @@ fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Stri
     let Ok(mut s) = std::net::TcpStream::connect(addr) else {
         return (0, String::new());
     };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(90)));
+    // (Generous: a burst of 40 answers that each take their session for half a second here
+    // waits 90 s and more on a slow 4-core CI runner.)
+    let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
     write!(
         s,
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
