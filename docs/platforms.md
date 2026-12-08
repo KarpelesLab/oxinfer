@@ -97,6 +97,7 @@ embedding (and Gemma's per-layer-embedding row) and samples from the logits. Wha
 | Qwen3 (dense) | the same plus per-head Q/K RMSNorm |
 | Qwen3.5 / 3.6 / 3.8 (dense) | full attention layers with the output gate and partial RoPE; Gated DeltaNet layers: in/z/b/a projections, causal conv + SiLU over the conv state, the gated delta rule (state rows in registers, read and written once) with the gated RMSNorm; the recurrent states are the host's own page-aligned memory, updated in place |
 | Qwen3.5 MoE (Zawen-35B-A3B, ...) | router and the shared expert's gate as one f32 matvec, top-k + softmax, the chosen experts' gate/up and weighted down matvecs read through per-expert address tables (fused or GGUF split gate/up), the shared expert scaled by its sigmoid gate |
+| MiniCPM5 MoE (safetensors, GGUF) | Qwen3.5's gated full attention without Q/K norms; a dense first layer; router as one f32 matvec, top-k of `sigmoid(logit) + bias` weighted by the renormalized sigmoid scores (`dtopk` mode 2), the experts as for Qwen3.5 MoE, the ungated shared expert added (see [MiniCPM5](minicpm.md)) |
 | Gemma 4 E2B / E4B / 26B-A4B, Gemma 3 | per-layer embeddings, sliding and full attention (two RoPE tables, head size up to 512), KV sharing across layers, value norms, K = V layers, sandwich norms (each fused with the next norm), GELU-tanh MLPs, 26B-A4B's routed GELU experts beside the dense MLP (router scale, per-expert scales), layer scalars, the softcapped head |
 
 Matvec kernels exist for bf16, oxinfer's Q8 and Q4 (also MLX affine Q4) and every GGUF format

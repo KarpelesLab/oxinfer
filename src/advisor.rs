@@ -410,6 +410,15 @@ pub const CATALOG: &[Model] = &[
     Model::new("Qwen/Qwen3.5-9B", Kind::Chat, 9.0, 19.3, QWEN_VL).speed(15.87, 32),
     Model::new("autotrust/JEV-9B", Kind::Chat, 9.0, 18.2, &[Decisions, Text]).note("typed decisions; image decisions with its vl/ folder"),
     Model::new("google/gemma-4-12B-it", Kind::Chat, 12.0, 24.0, GEMMA_L).note("supported, untested"),
+    Model::new("openbmb/MiniCPM5-15B-A2.5B", Kind::Chat, 15.0, 30.0, AGENT)
+        .speed(4.99, 28)
+        .moe()
+        .note("2.5B active; RTX PRO 6000: 194 tok/s decoding"),
+    Model::new("openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M", Kind::Chat, 15.0, 9.1, AGENT)
+        .fixed(Format::GgufQ4K, "GGUF Q4_K_M")
+        .speed(1.54, 28)
+        .moe()
+        .note("RTX PRO 6000: 302 tok/s decoding, 1240 tok/s prefill"),
     Model::new("google/gemma-4-26B-A4B-it", Kind::Chat, 25.8, 52.0, GEMMA_L)
         .speed(7.6, 30)
         .moe(),
@@ -2223,7 +2232,7 @@ fn ternary(lower: &str) -> bool {
 /// Kept with the plan builders (`qwen.rs`, `model_gpu.rs`, `qwen4exp.rs`, `nemotron.rs`,
 /// `inkling*.rs`, `deepseek41_gpu.rs`) and the backends' declines (`cuda_decode.rs`): Qwen2 /
 /// Qwen2.5-VL, LFM3, MiniMax, GLM-5.3, Kimi, LongCat, Mistral Large 4, DeepSeek V4.0, ERNIE,
-/// Raon, Ripple build no plan; CUDA declines Nemotron-H's (conv bias, sigmoid routing) and has
+/// Raon, Ripple build no plan; CUDA declines Nemotron-H's (Mamba-2, grouped norms) and has
 /// no DeepSeek V4.1 plan, which Metal has; Ergo runs on the CPU alone; Vulkan has no decode plan.
 pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option<bool> {
     if kind == GpuKind::Vulkan {
@@ -2251,7 +2260,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
             | "gemma4_text"
             | "gemma4_unified"
             | "gemma4_unified_text" => true,
-            m if crate::qwen4exp::is_model_type(m) || crate::inkling::is_model_type(m) => true,
+            m if crate::qwen4exp::is_model_type(m) || crate::inkling::is_model_type(m) || crate::minicpm::is_model_type(m) => true,
             m if crate::nemotron::is_model_type(m) => metal,
             "deepseek_v41" => metal,
             _ => false,
@@ -2293,6 +2302,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
         "gemma4",
         "granite-4",
         "inkling",
+        "minicpm5",
         "mnn-pocket",
         "zawen",
         "jev-",

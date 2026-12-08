@@ -328,6 +328,7 @@ impl Header {
             "deepseek41" => "deepseek_v41",
             "minimax-m2" => "minimax_m2",
             "minimax-m3" => "minimax_m3_vl_text",
+            "minicpm5_moe" => "minicpm5_moe",
             "glm5-next" => "glm5_next_text",
             "glm-dsa" => "glm_moe_dsa",
             "kimi-k3" => "kimi_k3",
@@ -336,7 +337,7 @@ impl Header {
             "inkling2" => "inkling2",
             "inkling2_loop" => "inkling2_loop",
             a => bail!(
-                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3vl, llama, granite, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, inkling2, inkling2_loop and qwen2 are)"
+                "GGUF architecture {a:?} is not supported (qwen35, qwen35moe, qwen4exp, qwen3, qwen3vl, llama, granite, gemma4, mistral-large4, deepseek4, deepseek41, minimax-m2, minimax-m3, glm5-next, glm-dsa, nemotron_h, nemotron_h_moe, inkling2, inkling2_loop, minicpm5_moe and qwen2 are)"
             ),
         })
     }
@@ -372,6 +373,9 @@ impl Header {
         }
         if crate::inkling::is_model_type(mt) {
             return crate::inkling::gguf_config(self);
+        }
+        if crate::minicpm::is_model_type(mt) {
+            return self.minicpm5_config();
         }
         let granite = mt == "granite";
         let llama = mt == "llama" || granite;
@@ -560,6 +564,62 @@ impl Header {
 
     /// The Gemma 4 text config (`Gemma4TextConfig` fields; the attention shape of the global
     /// layers comes from the per-layer KV head counts and the `key_length` / `key_length_swa` pair).
+    /// MiniCPM5 MoE (`minicpm5_moe`): the transformers keys `crate::minicpm` reads.
+    fn minicpm5_config(&self) -> Result<Json> {
+        let need = |k: &str| {
+            self.arch_u64(k)
+                .with_context(|| format!("GGUF metadata has no {}.{k}", self.arch()))
+        };
+        let h = need("embedding_length")?;
+        let heads = need("attention.head_count")?;
+        let head_dim = self.arch_u64("attention.key_length").unwrap_or(h / heads.max(1));
+        let rot = self.arch_u64("rope.dimension_count").unwrap_or(head_dim);
+        if rot != head_dim {
+            bail!("MiniCPM5 GGUF with partial RoPE ({rot} of {head_dim} dimensions) is not supported");
+        }
+        if let Some(t) = self.get(&format!("{}.rope.scaling.type", self.arch())).and_then(Value::as_str)
+            && t != "none"
+        {
+            bail!("GGUF RoPE scaling {t:?} is not supported");
+        }
+        // llama.cpp's gating functions: 1 softmax, 2 sigmoid (its default here).
+        if let Some(f) = self.arch_u64("expert_gating_func")
+            && f != 2
+        {
+            bail!("MiniCPM5 GGUF expert gating function {f} is not supported (2, sigmoid, is)");
+        }
+        let norm = !matches!(self.get(&format!("{}.expert_weights_norm", self.arch())), Some(Value::Bool(false)));
+        let vocab = self
+            .tensors
+            .iter()
+            .find(|t| t.name == "token_embd.weight")
+            .map(|t| t.ne[1])
+            .or_else(|| self.get("tokenizer.ggml.tokens").and_then(Value::as_array).map(|a| a.len()))
+            .context("GGUF has no token_embd.weight")?;
+        Ok(json!({
+            "model_type": "minicpm5_moe",
+            "hidden_size": h,
+            "intermediate_size": need("feed_forward_length")?,
+            "moe_intermediate_size": need("expert_feed_forward_length")?,
+            "num_hidden_layers": self.n_layers(),
+            "num_attention_heads": heads,
+            "num_key_value_heads": self.arch_u64("attention.head_count_kv").unwrap_or(heads),
+            "head_dim": head_dim,
+            "rms_norm_eps": self.arch_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-6),
+            "vocab_size": vocab,
+            "rope_theta": self.arch_f64("rope.freq_base").unwrap_or(5_000_000.0),
+            "tie_word_embeddings": self.has("token_embd.weight") && !self.has("output.weight"),
+            "n_routed_experts": need("expert_count")?,
+            "num_experts_per_tok": need("expert_used_count")?,
+            "n_shared_experts": self.arch_u64("expert_shared_count").unwrap_or(0),
+            "first_k_dense_replace": self.arch_u64("leading_dense_block_count").unwrap_or(1),
+            "routed_scaling_factor": self.arch_f64("expert_weights_scale").filter(|&s| s > 0.0).unwrap_or(1.0),
+            "norm_topk_prob": norm,
+            "use_gated_attention": true,
+            "eos_token_id": self.eos_ids(),
+        }))
+    }
+
     fn gemma4_config(&self) -> Result<Json> {
         let need = |k: &str| {
             self.arch_u64(k)
@@ -852,6 +912,8 @@ impl Header {
         // DeepSeek V3 / V4: digits in groups of up to three and CJK runs split off first, no
         // normalizer.
         let deepseek = matches!(pre, "deepseek-v3" | "joyai-llm");
+        // MiniCPM5: digits in groups of up to three split off first, no normalizer.
+        let minicpm5 = pre == "minicpm5";
         // Granite (as its tokenizer.json): GPT-2's ByteLevel split, no normalizer.
         let gpt2 = pre == "granite-docling";
         let regex = match pre {
@@ -873,13 +935,16 @@ impl Header {
                 r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             }
             "qwen2" => r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            "minicpm5" => {
+                r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+            }
             // (GLM-4 / GLM-5 use the same split.)
             "llama-bpe" | "glm4" => {
                 r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             }
             "granite-docling" => r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+",
             p => bail!(
-                "GGUF pre-tokenizer {p:?} is not supported (qwen35, qwen4, qwen2, llama-bpe, granite-docling, tekken, tekken-num3, deepseek-v3, joyai-llm, minimax-m2 and inkling2 are)"
+                "GGUF pre-tokenizer {p:?} is not supported (qwen35, qwen4, qwen2, llama-bpe, granite-docling, tekken, tekken-num3, deepseek-v3, joyai-llm, minimax-m2, inkling2 and minicpm5 are)"
             ),
         };
         let tokens = self
@@ -904,9 +969,9 @@ impl Header {
                     let special = types.and_then(|ty| ty[id].as_u64()) == Some(3);
                     added.push(json!({"id": id, "content": s, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special}));
                     // Tekken numbers its specials first (0..1000), DeepSeek's BOS / EOS / pad are
-                    // 0..3: the model vocabulary must hold them too, or the tokenizer renumbers
+                    // 0..3 (MiniCPM5: 0..21): the model vocabulary must hold them too, or the tokenizer renumbers
                     // the added tokens after it.
-                    if tekken || deepseek {
+                    if tekken || deepseek || minicpm5 {
                         vocab.insert(s.to_string(), json!(id));
                     }
                 }
@@ -923,6 +988,9 @@ impl Header {
             pretok.push(split(r"\p{N}{1,3}"));
             pretok.push(split("[一-龥぀-ゟ゠-ヿ]+"));
         }
+        if minicpm5 {
+            pretok.push(split(r"\p{N}{1,3}"));
+        }
         pretok.push(split(regex));
         pretok.push(byte_level.clone());
         Ok(json!({
@@ -930,7 +998,7 @@ impl Header {
             "truncation": null,
             "padding": null,
             "added_tokens": added,
-            "normalizer": if whole_words || deepseek || gpt2 { Json::Null } else { json!({"type": "NFC"}) },
+            "normalizer": if whole_words || deepseek || gpt2 || minicpm5 { Json::Null } else { json!({"type": "NFC"}) },
             "pre_tokenizer": {"type": "Sequence", "pretokenizers": pretok},
             "post_processor": byte_level,
             "decoder": byte_level,
@@ -1179,7 +1247,7 @@ pub fn hf_tensor(arch: &str, t: &Tensor, n_layers: usize) -> Option<(String, Vec
                     return Some((format!("model.layers.{l}.{n}"), shape));
                 }
                 (_, "attn_norm") => "input_layernorm.weight",
-                ("qwen3" | "qwen3vl" | "qwen2" | "llama" | "granite" | "minimax-m2" | "minimax-m3", "ffn_norm") => {
+                ("qwen3" | "qwen3vl" | "qwen2" | "llama" | "granite" | "minimax-m2" | "minimax-m3" | "minicpm5_moe", "ffn_norm") => {
                     "post_attention_layernorm.weight"
                 }
                 // Qwen2's query / key / value biases.
@@ -1201,6 +1269,8 @@ pub fn hf_tensor(arch: &str, t: &Tensor, n_layers: usize) -> Option<(String, Vec
                 (_, "attn_q_norm") => "self_attn.q_norm.weight",
                 (_, "attn_k_norm") => "self_attn.k_norm.weight",
                 (_, "attn_qkv") => "linear_attn.in_proj_qkv.weight",
+                // MiniCPM5: the query projection's gate rows (interleaved back at load).
+                ("minicpm5_moe", "attn_gate") => "self_attn.q_gate.weight",
                 (_, "attn_gate") => "linear_attn.in_proj_z.weight",
                 (_, "ssm_alpha") => "linear_attn.in_proj_a.weight",
                 (_, "ssm_beta") => "linear_attn.in_proj_b.weight",

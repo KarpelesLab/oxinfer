@@ -2031,6 +2031,92 @@ impl ChatFormat for RippleChat {
     }
 }
 
+/// MiniCPM5 (`crate::minicpm`): `<s>`, then ChatML turns written as they are (nothing trimmed).
+/// The generation prompt opens a `<think>` block, closed at once without thinking. Tools are
+/// declared in the system turn (a system prompt holding `<tool_def_sep>` gets them there, else
+/// after it), calls are `<function name=..>` elements ([`crate::tools::minicpm`]), and results come
+/// back as a user turn of `<tool_response>` blocks.
+pub struct MiniCpmChat;
+
+impl MiniCpmChat {
+    /// What follows the assistant header in the generation prompt.
+    fn think_tail(think: bool) -> &'static str {
+        if think { "<think>\n" } else { "<think>\n\n</think>\n\n" }
+    }
+}
+
+impl ChatFormat for MiniCpmChat {
+    fn conversation_start(&self, system: Option<&str>, _think: bool) -> String {
+        match system {
+            Some(s) => format!("<s><|im_start|>system\n{s}<|im_end|>\n"),
+            None => "<s>".to_string(),
+        }
+    }
+    fn user_turn(&self, content: &str, think: bool) -> String {
+        format!(
+            "<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n{}",
+            Self::think_tail(think)
+        )
+    }
+    fn end_of_model_turn(&self) -> String {
+        "<|im_end|>\n".to_string()
+    }
+    fn end_of_turn_token(&self) -> &'static str {
+        "<|im_end|>"
+    }
+    fn think_tokens(&self) -> (&'static str, &'static str) {
+        ("<think>", "</think>")
+    }
+    fn starts_in_thinking(&self, think: bool) -> bool {
+        think
+    }
+    fn conversation_start_tools(&self, system: Option<&str>, think: bool, tools: &[ToolSpec]) -> String {
+        if tools.is_empty() {
+            return self.conversation_start(system, think);
+        }
+        let defs = crate::tools::minicpm::tools_block(tools);
+        let body = match system {
+            Some(s) if s.contains("<tool_def_sep>") => s.replace("<tool_def_sep>", &defs),
+            Some(s) => format!("{s}\n\n{defs}"),
+            None => defs,
+        };
+        format!("<s><|im_start|>system\n{body}<|im_end|>\n")
+    }
+    fn tool_call_marker(&self) -> &'static str {
+        crate::tools::minicpm::MARKER
+    }
+    fn parse_tool_calls(&self, raw: &str) -> Vec<ToolCall> {
+        crate::tools::minicpm::parse_calls_for(raw, &[])
+    }
+    fn parse_tool_calls_for(&self, raw: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
+        crate::tools::minicpm::parse_calls_for(raw, tools)
+    }
+    fn tool_results(&self, results: &[ToolResult], think: bool) -> String {
+        // The assistant turn ended (<|im_end|> was sampled, not fed); results come as a user turn.
+        let mut s = String::from("<|im_end|>\n<|im_start|>user");
+        for r in results {
+            s.push_str("\n<tool_response>\n");
+            s.push_str(&r.content);
+            s.push_str("\n</tool_response>");
+        }
+        s.push_str("<|im_end|>\n<|im_start|>assistant\n");
+        s.push_str(Self::think_tail(think));
+        s
+    }
+    /// The template's layout: the text, then the calls, each after a line break (the first one
+    /// only after text).
+    fn assistant_text(&self, content: &str, calls: &[ToolCall]) -> String {
+        let mut s = content.to_string();
+        for (i, c) in calls.iter().enumerate() {
+            if i > 0 || !content.is_empty() {
+                s.push('\n');
+            }
+            s.push_str(&crate::tools::minicpm::call(c));
+        }
+        s
+    }
+}
+
 /// `eos` plus the chat format's end-of-turn token, looked up in the tokenizer.
 pub fn with_turn_end(fmt: &dyn ChatFormat, tok: &crate::tokenizer::Tokenizer, mut eos: Vec<u32>) -> Vec<u32> {
     if let Some(id) = tok.token_to_id(fmt.end_of_turn_token())

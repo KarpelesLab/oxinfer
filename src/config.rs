@@ -808,6 +808,7 @@ impl QwenConfig {
         let mt = raw.get("model_type").and_then(|v| v.as_str());
         let granite = mt == Some("granite");
         let llama = mt == Some("llama") || granite;
+        let minicpm5 = mt.is_some_and(crate::minicpm::is_model_type);
         // Qwen2 / Qwen2.5 and their vision-language models: no query / key norms, biased q / k / v
         // projections, contiguous M-RoPE sections.
         let qwen2 = matches!(mt, Some("qwen2" | "qwen2_vl" | "qwen2_5_vl"));
@@ -829,7 +830,16 @@ impl QwenConfig {
         {
             o.remove("rope_parameters");
         }
+        // MiniCPM5 MoE (`crate::minicpm`): DeepSeek-style MoE keys, read before the parse.
+        let minicpm5 = if minicpm5 {
+            Some(crate::minicpm::Moe::from_json(&text, has_head_dim)?)
+        } else {
+            None
+        };
         let mut cfg: QwenConfig = serde_json::from_value(text).context("parse qwen text config")?;
+        if let Some(m) = &minicpm5 {
+            m.configure(&mut cfg);
+        }
         if let Some(raw) = &lfm3 {
             crate::lfm3::configure(&mut cfg, raw)?;
             cfg.suppress_tokens = suppress_tokens;

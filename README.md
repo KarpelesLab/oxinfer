@@ -131,6 +131,7 @@ optional.
 | [LongCat-2.5, LongCat-2.0, LongCat-Flash-Lite-Sparse](docs/longcat.md) | 1.6T MoE with sparse attention and a hashed n-gram embedding; the 69B sibling on its real weights, LongCat-2.5 on tiny checkpoints only |
 | [Nemotron 3.5 Lightning and Transcribe](docs/nemotron.md) | Mamba-2 / attention / MoE hybrid; a 34B speech LM for speech to text |
 | [Inkling-2 Small](docs/inkling.md) | 594B MoE with images (relative-bias attention, short convolutions, attention residual); the decoder on tiny checkpoints only |
+| [MiniCPM5-15B-A2.5B](docs/minicpm.md) | 15B MoE (2.5B active) with gated attention, sigmoid-routed experts; bf16 and GGUF, CUDA decoding |
 | [Raon-1 nano](docs/raon.md) | delta-rule linear attention and gated MLA on four residual streams, per-layer embeddings |
 | [Ripple-65B Preview](docs/ripple.md) | dense 65B with sliding and full attention layers, gated attention, value residuals; run as NVFP4 |
 | [Liquid LFM3 and LFM3-Omni](docs/lfm3.md) | conv and attention hybrid for small devices; Omni reads images and audio and answers in text or speech |

@@ -1119,6 +1119,88 @@ pub mod qwen {
     }
 }
 
+// ---- MiniCPM5 -----------------------------------------------------------------------------------
+
+/// MiniCPM5: JSON signatures inside `<tools>` in the system turn; calls as
+/// `<function name="NAME"><param name="KEY">VALUE</param>...</function>` (`<function`, `</function>`,
+/// `<param` and `</param>` are tokens of the vocabulary), strings bare and other values as JSON, a
+/// value holding `<`, `&` or a line break inside `<![CDATA[...]]>`.
+pub mod minicpm {
+    use super::*;
+
+    /// The token that opens a call.
+    pub const MARKER: &str = "<function";
+
+    /// The template's `tool_definitions`: the tools, then its usage guidelines.
+    pub fn tools_block(tools: &[ToolSpec]) -> String {
+        let mut s = String::from("# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+        for t in tools {
+            let v = json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters } });
+            s.push('\n');
+            s.push_str(&qwen::py_json(&v));
+        }
+        s.push_str("\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>");
+        s
+    }
+
+    /// A call as the template renders it.
+    pub fn call(c: &ToolCall) -> String {
+        let mut s = format!("<function name=\"{}\">", c.name);
+        for (k, v) in &c.arguments {
+            let text = match v {
+                Value::String(t) => t.clone(),
+                other => qwen::py_json(other),
+            };
+            s.push_str(&format!("<param name=\"{k}\">"));
+            if text.contains(['<', '&', '\n']) {
+                s.push_str(&format!("<![CDATA[{text}]]>"));
+            } else {
+                s.push_str(&text);
+            }
+            s.push_str("</param>");
+        }
+        s.push_str("</function>");
+        s
+    }
+
+    /// Every `<function name="..">` call with its `<param name="..">` values (CDATA unwrapped).
+    /// Values are JSON when they parse as JSON (other than a bare string) and the tool does not
+    /// declare the parameter a string; strings otherwise.
+    pub fn parse_calls_for(raw: &str, tools: &[ToolSpec]) -> Vec<ToolCall> {
+        let declared_string = |tool: &str, key: &str| {
+            let t = tools.iter().find(|t| t.name == tool);
+            t.and_then(|t| t.parameters.get("properties")?.get(key)?.get("type")?.as_str()) == Some("string")
+        };
+        let mut calls = Vec::new();
+        for block in raw.split("<function name=\"").skip(1) {
+            let Some((name, rest)) = block.split_once("\">") else { continue };
+            let mut rest = rest.split("</function>").next().unwrap_or(rest);
+            let mut arguments = Map::new();
+            while let Some(i) = rest.find("<param name=\"") {
+                rest = &rest[i + "<param name=\"".len()..];
+                let Some((key, r)) = rest.split_once("\">") else { break };
+                // A CDATA value may hold `</param>` itself.
+                let (value, r) = match r.strip_prefix("<![CDATA[").and_then(|c| c.split_once("]]>")) {
+                    Some((v, after)) => (v, after.split_once("</param>").map_or("", |a| a.1)),
+                    None => r.split_once("</param>").unwrap_or((r, "")),
+                };
+                let parsed = serde_json::from_str::<Value>(value.trim())
+                    .ok()
+                    .filter(|j| !j.is_string() && !declared_string(name, key));
+                arguments.insert(key.to_string(), parsed.unwrap_or_else(|| Value::String(value.to_string())));
+                rest = r;
+            }
+            if !name.is_empty() {
+                calls.push(ToolCall {
+                    name: name.to_string(),
+                    arguments,
+                });
+            }
+        }
+        calls
+    }
+}
+
 // ---- GLM-5.3 ------------------------------------------------------------------------------------
 
 /// GLM-5.3 / GLM-5.3-Flash: JSON declarations inside `<tools>` in a system turn of their own;

@@ -456,7 +456,9 @@ extern "C" __global__ void NAME##_sum(const DW* tab, const float* act, float* y,
 DMVX(dmvx_bf, 0) DMVX(dmvx_q8, 1) DMVX(dmvx_q4, 2) DMVX(dmvx_q4a, 3)
 
 // ---- Top k of n router logits (ties to the lower index), softmax over the chosen, times
-// scale[id] if `has_scale`: ids (uint bits) then weights into `sel`. One block, a thread per logit.
+// scale[id] if `has_scale` is 1: ids (uint bits) then weights into `sel`. One block, a thread per
+// logit. has_scale 2: sigmoid routing, the k largest sigmoid(logit) + scale[id] (the selection
+// bias), weighted by their sigmoid(logit) renormalized over the k, times scale[n].
 __device__ __forceinline__ void dtopk_body(const float* logits, float* sel, unsigned int n, unsigned int k, unsigned int has_scale,
                                            const float* scale) {
     __shared__ float bv[32];
@@ -464,6 +466,7 @@ __device__ __forceinline__ void dtopk_body(const float* logits, float* sel, unsi
     __shared__ float chosen[64];
     unsigned int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nw = (blockDim.x + 31) >> 5;
     float v = tid < n ? logits[tid] : -__uint_as_float(0x7f800000u);
+    if (has_scale == 2u && tid < n) v = 1.f / (1.f + expf(-v)) + scale[tid];
     for (unsigned int j = 0; j < k; j++) {
         float m = warp_max(v);
         unsigned int idx = v == m ? tid : 0xffffffffu;
@@ -477,7 +480,11 @@ __device__ __forceinline__ void dtopk_body(const float* logits, float* sel, unsi
         if (tid == 0) { sel[j] = __uint_as_float(bidx); chosen[j] = best; }
         __syncthreads();
     }
-    if (tid == 0) {
+    if (tid == 0 && has_scale == 2u) {
+        float s = 0.f;
+        for (unsigned int j = 0; j < k; j++) { float e = 1.f / (1.f + expf(-logits[__float_as_uint(sel[j])])); chosen[j] = e; s += e; }
+        for (unsigned int j = 0; j < k; j++) sel[k + j] = chosen[j] / s * scale[n];
+    } else if (tid == 0) {
         float m = chosen[0], s = 0.f;
         for (unsigned int j = 0; j < k; j++) { float e = expf(chosen[j] - m); chosen[j] = e; s += e; }
         for (unsigned int j = 0; j < k; j++) sel[k + j] = chosen[j] / s * (has_scale ? scale[__float_as_uint(sel[j])] : 1.f);

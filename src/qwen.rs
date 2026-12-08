@@ -263,6 +263,37 @@ pub struct QwenModel<'a> {
     kv_half: bool,
 }
 
+/// The gated query projection from its two halves stored apart (llama.cpp's MiniCPM5 GGUF: `q`
+/// the `[nh * hd, h]` queries, `g` their gates, both in one ggml format): each head's query rows
+/// then its gate rows, the layout of a checkpoint's `q_proj` (`[2 * nh * hd, h]`).
+fn interleave_heads<'a>(files: &'a ModelFiles, q: &str, g: &str, nh: usize, hd: usize, h: usize) -> Result<Lin<'a>> {
+    let (Some(qm), Some(gm)) = (files.ggml(q), files.ggml(g)) else {
+        bail!("{q} / {g}: separate query and gate projections are read from GGUF files only");
+    };
+    let ((kq, bq), (kg, bg)) = (qm?, gm?);
+    if kq != kg {
+        bail!("{q} ({kq:?}) and {g} ({kg:?}): the query and gate projections must share a format");
+    }
+    let row = kq.row_bytes(h);
+    if bq.len() != nh * hd * row || bg.len() != nh * hd * row {
+        bail!("{q} / {g}: expected [{}, {h}] each", nh * hd);
+    }
+    let mut pv = crate::quant::PageVec::<u8>::zeroed(2 * nh * hd * row);
+    let head = hd * row;
+    for (i, d) in pv.chunks_mut(2 * head).enumerate() {
+        d[..head].copy_from_slice(&bq[i * head..(i + 1) * head]);
+        d[head..].copy_from_slice(&bg[i * head..(i + 1) * head]);
+    }
+    Ok(Lin::gguf(crate::ggml::GgufMatrix {
+        kind: kq,
+        data: crate::quant::QBuf::from(pv),
+        n_out: 2 * nh * hd,
+        n_in: h,
+        block_scales: None,
+        x4: false,
+    }))
+}
+
 /// Attaches `ad`'s modules of a full-attention block at `p` (`layers.N.self_attn.`): `dims` are
 /// the query (with its gate), attention output, key / value and hidden widths, `rows` the stored
 /// query and key row orders (Llama GGUF).
@@ -937,8 +968,16 @@ impl<'a> Loader<'a, '_> {
         let qw = 2 * nh * hd; // q and gate
         // MiniMax M2: one norm over all heads.
         let (qn, kn) = if cfg.qk_norm_full() { (nh * hd, nkv * hd) } else { (hd, hd) };
+        let gate_part = format!("{ap}q_gate.weight");
+        let q = if cfg.attn_output_gate && self.has(&gate_part) {
+            // MiniCPM5 GGUF: the queries and their gates as two matrices (`attn_q`, `attn_gate`),
+            // interleaved back per head.
+            interleave_heads(self.files, &format!("{ap}q_proj.weight"), &gate_part, nh, hd, h)?
+        } else {
+            self.lin(&format!("{ap}q_proj.weight"), if cfg.attn_output_gate { qw } else { nh * hd }, h)?
+        };
         Ok(Attn {
-            q: self.lin(&format!("{ap}q_proj.weight"), if cfg.attn_output_gate { qw } else { nh * hd }, h)?,
+            q,
             k: self.lin(&format!("{ap}k_proj.weight"), nkv * hd, h)?,
             v: self.lin(&format!("{ap}v_proj.weight"), nkv * hd, h)?,
             o: self.lin(&format!("{ap}o_proj.weight"), h, nh * hd)?,
@@ -1837,24 +1876,32 @@ impl<'a> QwenModel<'a> {
             if m.experts.act != crate::moe::Act::Silu || m.experts.down.iter().any(off) {
                 return None;
             }
-            // The plan routes by softmax and adds a gated shared expert (MiniMax: CPU for now).
-            let (Some(shared), Some(shared_gate), None) = (&m.shared, &m.shared_gate, &m.route_bias) else {
-                return None;
-            };
+            // The plan routes by softmax and adds a gated shared expert (Qwen), or by sigmoid
+            // scores with a selection bias and adds an ungated one (MiniCPM5). MiniMax (sigmoid
+            // routing without a shared expert): CPU for now.
+            let shared = m.shared.as_ref()?;
             let ne = m.experts.down.len();
-            g.ops.push(Op::Route {
-                x: hn,
-                router: &m.router,
-                gate: Some(shared_gate),
-                n_exp: ne,
-                h,
-                k: m.experts.top_k,
-                logits: rlogits,
-                sel,
-                expert_scale: None,
-                sigmoid: None,
-            });
-            mlp(g, shared, LinMode::AddGated(rlogits.at(ne)), de)?;
+            match (&m.shared_gate, &m.route_bias) {
+                (Some(_), Some(_)) | (None, None) => return None,
+                (gate, bias) => g.ops.push(Op::Route {
+                    x: hn,
+                    router: &m.router,
+                    gate: gate.as_deref(),
+                    n_exp: ne,
+                    h,
+                    k: m.experts.top_k,
+                    logits: rlogits,
+                    sel,
+                    expert_scale: None,
+                    sigmoid: bias.as_ref().map(|(b, s)| (&b[..], *s)),
+                }),
+            }
+            let shared_mode = if m.shared_gate.is_some() {
+                LinMode::AddGated(rlogits.at(ne))
+            } else {
+                LinMode::Add
+            };
+            mlp(g, shared, shared_mode, de)?;
             let mut gate = Vec::with_capacity(ne);
             let mut up = Vec::with_capacity(ne);
             for gu in &m.experts.gate_up {
@@ -2062,6 +2109,12 @@ impl<'a> QwenModel<'a> {
     /// passes build it ahead of the first decode step); None when unavailable.
     pub(crate) fn gpu_plan(&self) -> Option<std::sync::Arc<dyn crate::gpu::decode::DecodePlan>> {
         self.gpu_plan_for(None)
+    }
+
+    /// Whether single-token decode steps run as whole passes on the GPU (a decode plan exists for
+    /// this model on the installed backend); false without one, or when GPU decoding is off.
+    pub fn gpu_decode_available(&self) -> bool {
+        self.gpu_plan().is_some()
     }
 
     /// The plan for an intervention layout (None: without interventions).

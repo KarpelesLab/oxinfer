@@ -1,0 +1,140 @@
+# MiniCPM5-15B-A2.5B
+
+`openbmb/MiniCPM5-15B-A2.5B` (`minicpm5_moe`, `MiniCPM5MoEForCausalLM`; 28 layers of 2048,
+15B parameters of which 2.5B are active per token, 30.0 GB of bf16 safetensors) runs on the
+Qwen code path (`qwen.rs`), configured by `minicpm.rs`. Text, thinking and tool calls, on the
+CPU and with whole decode steps on a CUDA card. llama.cpp's GGUF conversions
+(`openbmb/MiniCPM5-15B-A2.5B-GGUF`) load too. Verified on the released weights against
+transformers' modeling code (`modeling_minicpm5_moe.py`) written out in float32.
+
+```sh
+oxinfer -m openbmb/MiniCPM5-15B-A2.5B -p "What is 17*23?"
+oxinfer -m openbmb/MiniCPM5-15B-A2.5B --think -p "How many primes are there below 100?"
+oxinfer -m openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M -p "What is the capital of Australia?"
+```
+
+## The architecture
+
+There is no modeling code in the repository; transformers (5.25 and later) has
+`MiniCPM5MoeForCausalLM`, and llama.cpp has `minicpm5_moe`. Unlike MiniCPM 1 to 4 there is no
+muP-style scaling (no `scale_emb`, `scale_depth` or `dim_model_base` in the config or the code).
+
+- Pre-norm decoder, RMSNorm (`weight * x`, eps 1e-6), 130,560-token vocabulary, untied head.
+- Full attention in every layer: 32 query heads and 2 KV heads of 128, RoPE on the halves
+  (theta 5e6), no query / key norms, no biases. The attention output is gated per channel:
+  `q_proj` holds, for each head, its 128 query rows then 128 gate rows (transformers renames it
+  `q_gate_proj`), and the heads' output is multiplied by `sigmoid(gate)` before `o_proj`. This is
+  Qwen3.5's gated full attention, which the Qwen code path already runs (on the GPU too).
+- Layer 0 (`first_k_dense_replace`): a dense SwiGLU MLP of 8192.
+- Layers 1-27: DeepSeek-V3-style MoE. The router (`mlp.gate.weight`, float32) scores the 160
+  experts by `sigmoid(logit)`; the 16 with the largest `sigmoid(logit) + e_score_correction_bias`
+  are chosen (one group: no group-limited routing), weighted by their sigmoid scores renormalized
+  over the 16, times `routed_scaling_factor` 3.66. Experts are SwiGLU of 512; one shared expert
+  (512, not gated) is added. This is the routing MiniMax M2 already had on the CPU; the GPU decode
+  plan now has it too (below).
+
+What `minicpm.rs` sets on the Qwen config: all layers full attention, the output gate on, no
+query / key norms, plain RMSNorm, sigmoid scoring with the selection bias, the shared expert's
+width (`moe_intermediate_size * n_shared_experts`) and the per-layer dense / sparse kinds. It
+refuses what it does not run: `use_gated_attention: false`, `n_group > 1`,
+`norm_topk_prob: false`, another activation, RoPE scaling.
+
+The GPU decode plan (`QwenModel::gpu_graph_mode`) used to require softmax routing and a gated
+shared expert; it now also takes sigmoid routing with an ungated shared expert. The CUDA backend's
+`dtopk` kernel got the sigmoid mode Metal's `dec_topk` already had (mode 2: chosen by
+`sigmoid(logit) + bias`, weighted by the renormalized sigmoid scores times the factor), for one-
+token steps and for prefill plans.
+
+### GGUF
+
+llama.cpp's converter splits `q_proj` into `attn_q` (the queries) and `attn_gate` (the gates);
+the loader interleaves the two matrices back per head, row by row in their ggml format (both
+must share it, as they do in openbmb's files), so the rest of the code sees the checkpoint's
+layout. The metadata maps to the same config (`gguf.rs`, `minicpm5_config`), and the tokenizer's
+`minicpm5` pre-tokenizer (digits in groups of up to three, then Qwen2's split without the digit
+rule, no normalizer) is rebuilt as the `tokenizer.json` has it.
+
+## Chat format
+
+`chat::MiniCpmChat`: `<s>`, then ChatML turns written as they are (nothing trimmed). The
+generation prompt opens a thinking block (`<think>\n`); without thinking it is closed at once
+(`<think>\n\n</think>\n\n`). Tools are declared as JSON in the system turn, after the system
+prompt (or in place of a `<tool_def_sep>` it holds), with the template's usage guidelines; calls
+are `<function name="NAME"><param name="KEY">VALUE</param></function>` (`<function`,
+`</function>`, `<param` and `</param>` are tokens), strings bare, other values as JSON, a value
+holding `<`, `&` or a line break inside `<![CDATA[...]]>`; results come back as a user turn of
+`<tool_response>` blocks. A unit test (`minicpm::tests::chat_matches_template`) holds the
+prompts byte-identical to the release's `chat_template.jinja` rendered by jinja2 with thinking on
+and off, a system prompt, tools with and without one, and a round of two calls (one in CDATA)
+and their results. `<|im_end|>` (130073) ends a turn.
+
+The prompt's token ids are the `tokenizers` library's for the same text (checked on the prompts
+of the agreement table).
+
+## Agreement
+
+The reference is `tools/ref_minicpm5.py`: transformers' `MiniCPM5MoeForCausalLM` written out with
+torch alone (the transformers here predates the model), reading the bf16 weights into float32
+one layer at a time. Last-position logits of a chat prompt:
+
+| check | max logit diff | KL | top token |
+|---|---|---|---|
+| bf16, "What is 17*23?" (20 tokens, no thinking), CPU | 1.6e-3 | 1.1e-8 | same ("17") |
+| bf16, the same, CUDA | 6.3e-2 | 3.5e-6 | same |
+| bf16, a 1338-token summary prompt with thinking, CPU | 0.26 | 2.9e-5 | same |
+| bf16, the same, CUDA (prefill plan) | 0.28 | 8.5e-7 | same |
+| Q4_K_M GGUF against the reference on its dequantized weights (`--gguf`), CPU | 0.67 | 2.2e-2 | same |
+| the same, CUDA | 0.66 | 6.6e-3 | same |
+| llama.cpp (CPU) on the same Q4_K_M file against that reference | 1.8 | 2.1e-2 | same |
+
+Logits reach 21 to 26. The Q4_K_M rows are as close to the float32 reference on the file's own
+weights as llama.cpp is (both quantize the activations on the CPU); against the bf16 reference
+the Q4_K_M file itself is at KL 0.12 (llama.cpp) to 0.15 (oxinfer, CPU), its quantization's
+cost. The prompt's token ids are the `tokenizers` library's for both prompts, and the GGUF's
+rebuilt tokenizer gives the same ids.
+
+GPU decoding against the CPU on the same weights (`OXINFER_GPU_DECODE_CHECK=1`): the same top
+token at every step (12 steps), KL at most 1.3e-12, logits within 5e-5; on the Q4_K_M file
+the same tokens (5 steps), KL at most 1.2e-5 (the CPU quantizes the activations to 8 bits).
+
+`minicpm::tests::tiny_model_matches_definition` runs a tiny random checkpoint (3 layers of 256,
+a dense first layer then two MoE layers of 8 experts, 3 per token, a shared expert, heads of 128)
+against the definition computed in f64, in one pass and token by token;
+`tests/cuda_minicpm.rs` does the same with the CUDA decode and prefill plans.
+
+## Speed
+
+`examples/parity_bench` (warm, `lookup=0 draft=none`), RTX PRO 6000 Blackwell (sm_120) otherwise
+idle; the CPU rows on the same machine (192 x86 cores, AVX-512, 96 threads) under a load
+average of 30 to 60 from other jobs, so they are lower bounds:
+
+| checkpoint | device | prefill pp512 / pp2048 (tok/s) | decode tg128 (tok/s) |
+|---|---|---|---|
+| bf16 safetensors (30.0 GB) | CUDA | 607-619 / 587-596 | 194 |
+| Q4_K_M GGUF (9.1 GB) | CUDA | 1239-1245 / 1232-1235 | 302 |
+| bf16 safetensors | CPU | 464-500 / - | 19-20 (tg64) |
+| Q4_K_M GGUF | CPU | 713-720 / - | 60-61 (tg64) |
+
+A decoded token reads 4.99 GB of bf16 weights (1.54 GB at Q4_K_M): the 16 routed experts and the
+shared one of 27 layers, the attention, and the 130,560-row head (0.53 GB in bf16). Prompt-lookup
+drafting (on by default) gives 1.1-1.4 tokens per forward on chat answers. The bf16 prefill on
+CUDA is half the Q4_K_M file's (GGUF experts have tiled copies for the GPU's GEMMs; where the
+bf16 experts' prompt time goes was not profiled).
+
+## Not done
+
+- MTP / DSpark: openbmb publishes a DSpark draft (`openbmb/MiniCPM5-15B-A2.5B-DSpark`); it was
+  not tried. Prompt-lookup drafting (the default) works.
+- Metal: the plan is the same graph and Metal's routing kernel has the sigmoid mode, but it was
+  not run on a Mac.
+- The other MiniCPM5 models (`MiniCPM5-2B`, `MiniCPM5-1B`: dense) were not looked at.
+- The GPTQ, MLX and LiteRT releases are not read; of the GGUFs only Q4_K_M was run (the BF16
+  and Q8_0 files take the same path).
+- Faster bf16 prefill on CUDA (above).
+
+```sh
+# the checks above (MODEL_DIR: the downloaded checkpoint; GGUF: gguf-py on PYTHONPATH)
+python tools/ref_minicpm5.py MODEL_DIR --prompt "What is 17*23?" --out ref.f32
+oxinfer -m MODEL_DIR -p "What is 17*23?" --dump-logits ox.f32
+python tools/ref_minicpm5.py MODEL_DIR --gguf FILE.gguf --prompt "What is 17*23?" --out ref_q4.f32
+```

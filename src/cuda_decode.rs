@@ -342,6 +342,9 @@ enum COp {
         n: u32,
         k: u32,
         scale: P,
+        /// 0 softmax, 1 softmax times `scale[id]`, 2 sigmoid routing (`scale`: the selection
+        /// bias, then the factor on the weights).
+        mode: u32,
     },
     Experts {
         pair: F,
@@ -2168,11 +2171,12 @@ impl CudaBackend {
                         logits,
                         sel,
                         expert_scale,
-                        sigmoid: None,
+                        sigmoid,
                     } => {
                         if router.len() != n_exp * h
                             || gate.is_some_and(|g| g.len() != h)
                             || expert_scale.is_some_and(|s| s.len() != n_exp)
+                            || sigmoid.is_some_and(|(b, _)| b.len() != n_exp || expert_scale.is_some())
                             || n_exp > 1024
                             || k == 0
                             || k > 64
@@ -2205,7 +2209,12 @@ impl CudaBackend {
                             sel: byte(sel),
                             n: n_exp as u32,
                             k: k as u32,
-                            scale: expert_scale.map_or(P::default(), &mut cst),
+                            scale: match (sigmoid, expert_scale) {
+                                // The selection bias, then the factor.
+                                (Some((b, sc)), _) => cst(&[b, &[sc][..]].concat()),
+                                (None, s) => s.map_or(P::default(), &mut cst),
+                            },
+                            mode: if sigmoid.is_some() { 2 } else { expert_scale.is_some() as u32 },
                         });
                     }
                     Op::Experts(ref ex) => {
@@ -2348,8 +2357,8 @@ impl CudaBackend {
                         });
                     }
                     Op::Steer { .. } | Op::NeuronEdit { .. } | Op::Fold { .. } => return None,
-                    // Nemotron-H's ops (Mamba-2, grouped norms, sigmoid routing): the CPU for now.
-                    Op::Mamba2(_) | Op::Norm { .. } | Op::GdnConv { .. } | Op::Route { .. } => return None,
+                    // Nemotron-H's ops (Mamba-2, grouped norms): the CPU for now.
+                    Op::Mamba2(_) | Op::Norm { .. } | Op::GdnConv { .. } => return None,
                 }
             }
             Some(())
@@ -2860,14 +2869,10 @@ impl CudaPlan<'_> {
                 n,
                 k,
                 scale,
+                mode,
             } => {
                 let (logits, sel, scale) = (logits.at(j), sel.at(j), scale.a);
-                be.launch(
-                    f,
-                    (1, 1),
-                    n.next_multiple_of(32),
-                    &mut args![logits, sel, n, k, (scale != 0) as u32, scale],
-                )
+                be.launch(f, (1, 1), n.next_multiple_of(32), &mut args![logits, sel, n, k, mode, scale])
             }
             COp::Experts {
                 pair,
@@ -3802,10 +3807,16 @@ impl CudaPlan<'_> {
                 )
             }
             COp::Topk {
-                logits, sel, n, k, scale, ..
+                logits,
+                sel,
+                n,
+                k,
+                scale,
+                mode,
+                ..
             } => {
-                let (la, sa, ls, ss, sc, has) = (logits.a, sel.a, st(logits), st(sel), scale.a, (scale.a != 0) as u32);
-                be.launch(tf.topk, (tt, 1), n.next_multiple_of(32), &mut args![la, sa, n, k, has, sc, ls, ss])
+                let (la, sa, ls, ss, sc) = (logits.a, sel.a, st(logits), st(sel), scale.a);
+                be.launch(tf.topk, (tt, 1), n.next_multiple_of(32), &mut args![la, sa, n, k, mode, sc, ls, ss])
             }
             COp::PleGate { k, q, v, out, n, hc, .. } => {
                 let (ka, qa, va, oa, ks, qs, vs, os) = (k.a, q.a, v.a, out.a, st(k), st(q), st(v), st(out));

@@ -2214,6 +2214,8 @@ impl Engine {
             "llama" => Family::Llama,
             // Granite runs on the Llama (Qwen3) code path with its own scales and chat format.
             "granite" => Family::Qwen,
+            // MiniCPM5 MoE: gated attention and DeepSeek-style experts on the Qwen code path.
+            m if crate::minicpm::is_model_type(m) => Family::Qwen,
             "minimax_m2" | "minimax_m3_vl" | "minimax_m3_vl_text" | "minimax" | "minimax_text_01" | "minimax_m1" | "minimax_vl_01" => {
                 Family::Qwen
             }
@@ -2477,6 +2479,8 @@ impl Engine {
                     &chat::GraniteChat
                 } else if model_type.starts_with("minimax") {
                     chat::minimax_for_model(&dir)
+                } else if crate::minicpm::is_model_type(&model_type) {
+                    &chat::MiniCpmChat
                 } else if model_type == "qwen2_5_vl" || model_type == "qwen2" {
                     Box::leak(Box::new(chat::Qwen2Chat::for_model(&dir)))
                 } else if model_type == "lfm3" || model_type == "lfm3_omni" {
