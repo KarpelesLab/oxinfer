@@ -189,6 +189,13 @@ __device__ __forceinline__ void dmv(DW w, DW w2, const float* x, float* y, unsig
 extern "C" __global__ void NAME(DW w, DW w2, const float* x, float* y, unsigned int n_out, unsigned int n_in, unsigned int mode, \
                                 const float* gate) { dmv<F>(w, w2, x, y, n_out, n_in, mode, gate); }
 DMV(dmv_bf, 0) DMV(dmv_q8, 1) DMV(dmv_q4, 2) DMV(dmv_q4a, 3) DMV(dmv_f32, 4)
+// `dmv_f32` for every token of a step (prefill plans' routers): grid row j takes token j (x, y and
+// gate `xs`, `ys` and `gs` floats apart), each token's sums the one-token kernel's.
+extern "C" __global__ void dmv_f32_t(DW w, DW w2, const float* x, float* y, unsigned int n_out, unsigned int n_in, unsigned int mode,
+                                     const float* gate, unsigned int xs, unsigned int ys, unsigned int gs) {
+    size_t t = blockIdx.y;
+    dmv<4>(w, w2, x + t * xs, y + t * ys, n_out, n_in, mode, gate ? gate + t * gs : gate);
+}
 
 // Several tokens (up to 8 per launch, `xs` / `ys` / `gs` floats apart): 8 warps per block, a row
 // each, sharing each 1024-column tile of the tokens' inputs through shared memory; every weight
@@ -499,6 +506,64 @@ extern "C" __global__ void dtopk_t(const float* logits, float* sel, unsigned int
                                    const float* scale, unsigned int ls, unsigned int ss) {
     size_t t = blockIdx.x;
     dtopk_body(logits + t * ls, sel + t * ss, n, k, has_scale, scale);
+}
+
+// ---- The routed experts of a prefill step grouped by expert (`COp::GExperts` over many tokens).
+// `dgx_plan` (one block of 1024 threads): from the step's choices (`sel`: per token k expert ids as
+// float bits then k weights, `ss` floats apart) the rows of each expert's segment, contiguous from
+// its offset, a row per (token, slot) that chose it (the order inside a segment is not fixed;
+// nothing depends on it): `tok[row]` the token, `wrow[row]` the slot's weight, `inv[slot]` its row;
+// and tiles of up to 64 rows per expert (`Tile` of `inkling_cuda.cu`: expert, first row, rows).
+struct DgxTile { unsigned int e, r0, n; };
+extern "C" __global__ void dgx_plan(const float* sel, unsigned int ss, unsigned int t, unsigned int k, unsigned int ne, int* tok,
+                                    float* wrow, int* inv, DgxTile* tiles, unsigned int* ntiles) {
+    __shared__ unsigned int c[1024], off[1025], fill[1024], toff[1025];
+    unsigned int n = t * k;
+    for (unsigned int e = threadIdx.x; e < ne; e += blockDim.x) { c[e] = 0; fill[e] = 0; }
+    __syncthreads();
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {
+        unsigned int e = __float_as_uint(sel[(size_t)(i / k) * ss + i % k]);
+        atomicAdd(&c[min(e, ne - 1)], 1u);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        off[0] = 0;
+        toff[0] = 0;
+        for (unsigned int e = 0; e < ne; e++) {
+            off[e + 1] = off[e] + c[e];
+            toff[e + 1] = toff[e] + (c[e] + 63) / 64;
+        }
+        *ntiles = toff[ne];
+    }
+    __syncthreads();
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float* st = sel + (size_t)(i / k) * ss;
+        unsigned int e = min(__float_as_uint(st[i % k]), ne - 1);
+        unsigned int at = off[e] + atomicAdd(&fill[e], 1u);
+        tok[at] = (int)(i / k);
+        wrow[at] = st[k + i % k];
+        inv[i] = (int)at;
+    }
+    __syncthreads();
+    for (unsigned int e = threadIdx.x; e < ne; e += blockDim.x)
+        for (unsigned int q = 0; q < (c[e] + 63) / 64; q++) {
+            DgxTile tl;
+            tl.e = e;
+            tl.r0 = off[e] + 64 * q;
+            tl.n = min(64u, c[e] - 64 * q);
+            tiles[toff[e] + q] = tl;
+        }
+}
+// y[tok] (+)= the sum over its k slots, in order, of the weighted down rows d[inv[slot]].
+extern "C" __global__ void dgx_combine(const float* d, const int* inv, float* y, unsigned int h, unsigned int k, unsigned int t,
+                                       unsigned int ys, unsigned int add) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)t * h) return;
+    size_t tk = i / h, c = i % h;
+    float a = 0.f;
+    for (unsigned int s = 0; s < k; s++) a += d[(size_t)inv[tk * k + s] * h + c];
+    float* o = y + tk * ys + c;
+    *o = add ? *o + a : a;
 }
 
 // ---- RMSNorm of rows of n: out (+)= x' * rsqrt(mean(x'^2) + eps) * w, x' = x * pre. A block per row.

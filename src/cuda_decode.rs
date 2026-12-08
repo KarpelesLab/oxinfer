@@ -385,6 +385,12 @@ enum COp {
         /// The pairs of multi-token steps grouped by expert (`mvxg_K`; null: each token's
         /// experts read for it).
         gpair: F,
+        /// Prefill plans: the tensor-core GEMMs of the gate / up and the down format
+        /// (`gemmi_K`, over the experts' tables; null: none), and the number of experts
+        /// ([`CudaPlan::launch_gx_gemm`]).
+        gemm_g: F,
+        gemm_d: F,
+        ne: u32,
     },
     /// `Op::PleGate`: a block per stream (`dple_gate`).
     PleGate {
@@ -832,6 +838,45 @@ struct PfFuncs {
     rule_bd: F,
     rule_out: F,
     gdn: (u64, u32),
+    /// The routers' f32 matvec (`dmv_f32`) and its launch for every token at once
+    /// (`dmv_f32_t`), the router's top-k for every token (`dtopk_t`).
+    mv_f32: F,
+    mv_f32t: F,
+    topk: F,
+    /// The routed experts grouped by expert ([`CudaPlan::launch_gx_gemm`]), None when the plan
+    /// has no GGUF experts or `OXINFER_CUDA_MOE_GEMM=0`.
+    gx: Option<GxBufs>,
+}
+
+/// The scratch of a prefill plan's grouped experts (in the arena): per row (a token's slot) its
+/// token, weight and the slot's row; the tiles and their count; the gate / up products, the
+/// activations and the weighted down rows.
+#[derive(Clone, Copy)]
+struct GxBufs {
+    plan: F,
+    combine: F,
+    tok: u64,
+    wrow: u64,
+    inv: u64,
+    tiles: u64,
+    ntiles: u64,
+    g: u64,
+    a: u64,
+    d: u64,
+}
+
+/// Fewest tokens of a prefill step whose routed GGUF experts run as GEMMs grouped by expert
+/// (`OXINFER_CUDA_MOE_GEMM`: the number, `0` never), each expert's weights read once for the
+/// tokens that chose it instead of once per token.
+fn gx_min() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(
+        || match std::env::var("OXINFER_CUDA_MOE_GEMM").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(0) => usize::MAX,
+            Some(n) => n.max(2),
+            None => 16,
+        },
+    )
 }
 unsafe impl Send for CudaPlan<'_> {}
 unsafe impl Sync for CudaPlan<'_> {}
@@ -1386,6 +1431,9 @@ impl CudaBackend {
             }
         };
         let mut ops: Vec<COp> = Vec::new();
+        // The grouped experts' scratch of a prefill plan (rows, gate / up floats, activation
+        // floats, down floats, tiles), the largest over its layers.
+        let mut gx_need = (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut head_from = usize::MAX;
         let mut failed = String::new();
         // A Q8 or Q4 matrix went to the ggml kernels (fast prefill plans).
@@ -2279,7 +2327,19 @@ impl CudaBackend {
                                 add: ex.add as u32,
                                 // (The ballots of `mvxg_K` take at most 16 experts a token.)
                                 gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
+                                gemm_g: kgk.gemmi,
+                                gemm_d: kdk.gemmi,
+                                ne: n as u32,
                             });
+                            // The grouped GEMMs' rows: a (token, slot) each.
+                            if pf && n <= 1024 && ex.k <= 64 {
+                                let rows = tokens * ex.k;
+                                gx_need.0 = gx_need.0.max(rows);
+                                gx_need.1 = gx_need.1.max(rows * 2 * ex.inter);
+                                gx_need.2 = gx_need.2.max(rows * ex.inter);
+                                gx_need.3 = gx_need.3.max(rows * ex.h);
+                                gx_need.4 = gx_need.4.max(rows.div_ceil(64) + n);
+                            }
                             continue;
                         }
                         // One format per projection (the gate's and the up's alike: one kernel).
@@ -2421,6 +2481,21 @@ impl CudaBackend {
         let gdn_off = region(gdn_floats.max(1) * tokens * 4);
         // Batched rows: per cache and token, the addresses of the row's keys and values.
         let kvt_off = region(g.kv.len().max(1) * tokens * 16);
+        // The grouped experts' scratch.
+        let gx_on = pf && gx_need.0 > 0 && gx_min() <= tokens;
+        let gx_offs = gx_on.then(|| {
+            let r = gx_need.0 * 4;
+            [
+                region(r),
+                region(r),
+                region(r),
+                region(gx_need.4 * 12),
+                region(4),
+                region(gx_need.1 * 4),
+                region(gx_need.2 * 4),
+                region(gx_need.3 * 4),
+            ]
+        });
         let save_off: Vec<usize> = saves.iter().map(|&n| region(n * 4)).collect();
         if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
             let (mut free, mut all) = (0usize, 0usize);
@@ -2644,6 +2719,24 @@ impl CudaBackend {
                     rule_bd: self.func("dgdn_bd_t")?,
                     rule_out: self.func("dgdn_out_t")?,
                     gdn: (arena + gdn_off as u64, gdn_floats as u32),
+                    mv_f32: self.func("dmv_f32")?,
+                    mv_f32t: self.func("dmv_f32_t")?,
+                    topk: self.func("dtopk_t")?,
+                    gx: match gx_offs {
+                        Some(o) => Some(GxBufs {
+                            plan: self.func("dgx_plan")?,
+                            combine: self.func("dgx_combine")?,
+                            tok: arena + o[0] as u64,
+                            wrow: arena + o[1] as u64,
+                            inv: arena + o[2] as u64,
+                            tiles: arena + o[3] as u64,
+                            ntiles: arena + o[4] as u64,
+                            g: arena + o[5] as u64,
+                            a: arena + o[6] as u64,
+                            d: arena + o[7] as u64,
+                        }),
+                        None => None,
+                    },
                 })
             } else {
                 None
@@ -3139,6 +3232,108 @@ impl CudaPlan<'_> {
         }
     }
 
+    /// A prefill step's `GExperts` grouped by expert: the rows (a token's slot each) sorted
+    /// into a segment per expert (`dgx_plan`), the gate / up products of each segment's tiles on
+    /// the tensor cores (`gemmi_K` over the experts' tables: each expert's rows unpacked once
+    /// per tile of up to 64 rows instead of once per token), the activation (`dglu_t`), the
+    /// down products weighted by the slots' weights, then each token's slots summed in order
+    /// (`dgx_combine`). The activations go to the GEMMs as split halves (about 1e-6 relative of
+    /// the f32 products).
+    fn launch_gx_gemm(&self, gx: &GxBufs, glu: F, op: &COp, t: usize) -> bool {
+        let COp::GExperts {
+            tab_g,
+            tab_u,
+            tab_d,
+            x,
+            y,
+            sel,
+            h,
+            inter,
+            k,
+            r2off,
+            gelu,
+            add,
+            gemm_g,
+            gemm_d,
+            ne,
+            ..
+        } = *op
+        else {
+            return false;
+        };
+        let be = self.be;
+        let st = |p: P| (p.ts / 4) as u32;
+        let (tt, n) = (t as u32, t as u32 * k);
+        let (sa, ss) = (sel.a, st(sel));
+        let (tok, wrow, inv, tiles, ntiles) = (gx.tok, gx.wrow, gx.inv, gx.tiles, gx.ntiles);
+        if !be.launch(gx.plan, (1, 1), 1024, &mut args![sa, ss, tt, k, ne, tok, wrow, inv, tiles, ntiles]) {
+            return false;
+        }
+        let max_tiles = n.div_ceil(64) + ne;
+        let w = Wg::default();
+        // Gate rows then up rows of each row of `g` (2 inter floats a row).
+        let gemm = |f: F, tab: u64, y: u64, n_out: u32| {
+            let p = super::GemmP {
+                x: x.a,
+                y,
+                gidx: tok,
+                tiles,
+                ntiles,
+                n_in: h,
+                n_out,
+                rows: n,
+                xs: st(x),
+                ys: 2 * inter,
+                wtab: tab,
+                ..Default::default()
+            };
+            be.launch(f, (n_out.div_ceil(64), max_tiles), 128, &mut args![w, p])
+        };
+        let ok = if r2off != 0 {
+            // One matrix of gate rows then up rows.
+            gemm(gemm_g, tab_g, gx.g, 2 * inter)
+        } else {
+            gemm(gemm_g, tab_g, gx.g, inter) && gemm(gemm_g, tab_u, gx.g + 4 * inter as u64, inter)
+        };
+        if !ok {
+            return false;
+        }
+        let (g, u, a, two) = (gx.g, gx.g + 4 * inter as u64, gx.a, 2 * inter);
+        if !be.launch(
+            glu,
+            (inter.div_ceil(256), n),
+            256,
+            &mut args![g, u, a, inter, gelu, two, two, inter],
+        ) {
+            return false;
+        }
+        let p = super::GemmP {
+            x: a,
+            y: gx.d,
+            tiles,
+            ntiles,
+            wrow,
+            n_in: inter,
+            n_out: h,
+            rows: n,
+            xs: inter,
+            ys: h,
+            mode: 3,
+            wtab: tab_d,
+            ..Default::default()
+        };
+        if !be.launch(gemm_d, (h.div_ceil(64), max_tiles), 128, &mut args![w, p]) {
+            return false;
+        }
+        let (d, ya, ys) = (gx.d, y.a, st(y));
+        be.launch(
+            gx.combine,
+            ((tt * h).div_ceil(256), 1),
+            256,
+            &mut args![d, inv, ya, h, k, tt, ys, add],
+        )
+    }
+
     /// A `GExperts` over tokens `j0..j0 + nt` of the step: each token's experts as its one-token
     /// launch takes them (grid z), the pairs then the down sums; the pairs grouped by expert over
     /// several tokens where the plan has the kernel (`COp::GExperts::gpair`).
@@ -3160,6 +3355,7 @@ impl CudaPlan<'_> {
             gelu,
             add,
             gpair,
+            ..
         } = *op
         else {
             return false;
@@ -3521,6 +3717,44 @@ impl CudaPlan<'_> {
                     threads,
                     &mut args![ca, za, ba, aa, oa, sa, cst, p, tt, cs, zs, bs, as_, os],
                 )
+            }
+            COp::Topk {
+                logits,
+                sel,
+                n,
+                k,
+                scale,
+                mode,
+                ..
+            } => {
+                // Every token's top-k in one launch (each token's the one-token kernel's).
+                let (la, sa, ls, ss, sc) = (logits.a, sel.a, st(logits), st(sel), scale.a);
+                be.launch(pf.topk, (tt, 1), n.next_multiple_of(32), &mut args![la, sa, n, k, mode, sc, ls, ss])
+            }
+            COp::Mv {
+                f,
+                w,
+                w2,
+                x,
+                y,
+                n_out,
+                n_in,
+                mode,
+                gate,
+                ..
+            } if f == pf.mv_f32 => {
+                // A router: every token's matvec in one launch (each token's sums the one-token
+                // kernel's).
+                let (xa, ya, ga, xs, ys, gs) = (x.a, y.a, gate.a, st(x), st(y), st(gate));
+                be.launch(
+                    pf.mv_f32t,
+                    (n_out.div_ceil(MV_ROWS * MV_NR), tt),
+                    32 * MV_ROWS,
+                    &mut args![w, w2, xa, ya, n_out, n_in, mode, ga, xs, ys, gs],
+                )
+            }
+            COp::GExperts { gemm_g, gemm_d, .. } if t >= gx_min() && !gemm_g.is_null() && !gemm_d.is_null() => {
+                self.launch_gx_gemm(pf.gx.as_ref()?, pf.glu, op, t)
             }
             _ => return None,
         })

@@ -1112,12 +1112,15 @@ struct GemmP {
     const u32* xl;
     u32 n_in, n_out, rows, xs, ys, mode, mi, inter;
     float beta, lbeta;
+    // With a tile table: a matrix per expert (`W` entries, as the decode plans' expert tables)
+    // instead of `w` with experts `w.es` bytes apart; null otherwise.
+    const W* wtab;
 };
 
 // X3: each operand as a (hi, lo) pair of halves and three products (hi hi, lo hi, hi lo): the
 // products to ~1e-6 relative instead of ~5e-4 (`gpu::exact`).
 template <int K, bool X3>
-__device__ __forceinline__ void gemm_body(const W& w, const GemmP& p) {
+__device__ __forceinline__ void gemm_body(const W& w_arg, const GemmP& p) {
     // The operand tiles (hi, and lo for X3), and the 64 x 65 outputs of the act epilogue.
     __shared__ u32 smem[X3 ? 4 * GBM * GLD : GBM * 65];
     u32* As = smem;
@@ -1137,6 +1140,7 @@ __device__ __forceinline__ void gemm_body(const W& w, const GemmP& p) {
         if (r0 >= p.rows) return;
         nr = min(GBM, p.rows - r0);
     }
+    const W w = p.wtab ? p.wtab[e] : w_arg;
     const u8* base = w.q + (u64)e * w.es;
     const float* sbase = w.s ? w.s + (u64)e * w.ss : w.s;
     float f = w.f * (w.ef ? w.ef[e] : 1.f);
@@ -1593,7 +1597,7 @@ __device__ __forceinline__ float2 dqs(const u8* row, u32 b, u32 half) {
 }
 
 template <int K>
-__device__ __forceinline__ void gemmi_body(const W& w, const GemmP& p) {
+__device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p) {
     // The activations' halves, the weights' values, per 16-wide step the scales and minima of the
     // weight rows and the activations' sums; the 64 x 65 outputs of the act epilogue after.
     __shared__ u32 smem[GBM * 65 > 3 * GBM * GLD + 6 * 64 ? GBM * 65 : 3 * GBM * GLD + 6 * 64];
@@ -1616,6 +1620,7 @@ __device__ __forceinline__ void gemmi_body(const W& w, const GemmP& p) {
         if (r0 >= p.rows) return;
         nr = min(GBM, p.rows - r0);
     }
+    const W w = p.wtab ? p.wtab[e] : w_arg;
     const u8* base = w.q + (u64)e * w.es;
     const float* sbase = w.s ? w.s + (u64)e * w.ss : w.s;
     float f = w.f * (w.ef ? w.ef[e] : 1.f);

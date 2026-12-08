@@ -148,6 +148,39 @@ tokens attention over the second 2048-token chunk is a third of that chunk's 760
   the same order, the dumped logits of 48 greedy steps bit-identical; tg128 194.4-195.5 ->
   201.8-203.5 tok/s (alternated twice).
 
+### DGX Spark (GB10)
+
+One DGX Spark (GB10, sm_121, unified memory, driver 580.173.02), December 9, the machine's
+cluster server idle (GPU at 0%, GLM not loaded), `parity_bench ... device=cuda lookup=0
+draft=none mtp=0`, warm, best of 3, the `ci` profile (no LTO). Q4_K_M GGUF, tok/s:
+
+| | pp512 | pp4096 | tg128 |
+|---|---:|---:|---:|
+| before | 284 | 283 | 103 |
+| routers and top-k batched | 324 | 323 | 103 |
+| + routed experts grouped by expert | **2228** | **2600** | 103 |
+
+Before, a prefill step ran the routed experts as each token's matvecs (`mvx_K` / `mvxs_K`, the
+decode kernels): every token read its 16 experts' rows, 28 MB a layer, so a prompt was bound by
+memory at about the rate of a decoded token's experts (88% of the step's device time; the RTX PRO
+6000's 1240 tok/s above was the same bound at its bandwidth). The router's f32 matvec and its
+top-k also ran once per token (333,504 launches for a 4096-token prompt, 9% of the time). Now a
+prefill step of 16 tokens or more (`OXINFER_CUDA_MOE_GEMM=N`: from N tokens, `0`: never):
+
+- every token's router matvec in one launch (`dmv_f32_t`) and every token's top-k in one
+  (`dtopk_t`), each token's arithmetic the one-token kernels' (the same bits);
+- the (token, slot) rows sorted into a segment per expert on the device (`dgx_plan`), the gate
+  and up products of each segment's tiles of up to 64 rows on the tensor cores (`gemmi_K`, the
+  stored values exact and the activations as split halves, over the decode plan's tables of the
+  experts' matrices: `GemmP::wtab`), the activation (`dglu_t`), the down products weighted by
+  the slots' weights, then each token's slots summed in order (`dgx_combine`).
+
+The grouped experts are closer to a float32 prefill than the per-token kernels were: the last
+prompt position of a 700-token prompt against the CPU path's f32 GEMM (`OXINFER_PREFILL_GEMM=exact`)
+is at KL 2.6e-3 (6.3e-3 with the per-token matvecs, 1.8e-2 for the CPU's default int8 GEMM),
+the same top token. After them a 4096-token prompt's device time is 68% the grouped GEMMs, 8%
+the dense layers' int8 GEMM, 6% attention, 4% each the routers and the combination.
+
 ## Not done
 
 - MTP / DSpark: openbmb publishes a DSpark draft (`openbmb/MiniCPM5-15B-A2.5B-DSpark`); it was

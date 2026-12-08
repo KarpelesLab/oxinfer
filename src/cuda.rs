@@ -941,6 +941,8 @@ struct GemmP {
     inter: u32,
     beta: f32,
     lbeta: f32,
+    /// A table of the experts' matrices (`W` entries) for the tiles' experts, or 0.
+    wtab: u64,
 }
 
 /// The fast prefill GEMM's parameters (`GemmH` in `inkling_cuda.cu`): `rows` f16 rows of `xh`
