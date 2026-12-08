@@ -1713,6 +1713,11 @@ pub struct LayerCache {
     /// Positions unchanged since a device copy of the cache last synced (truncations lower it;
     /// see `crate::gpu::decode`).
     pub(crate) kept: usize,
+    /// As `kept`, for the keys alone ([`Self::set_v`] does not lower it; raised only by the CUDA
+    /// plans, which take the larger of the two): a copy then sends only the values of the
+    /// positions in between (Qwen4-Exp's pooled indexer keys, rewritten on the host after every
+    /// prefill step).
+    pub(crate) kept_k: usize,
 }
 
 impl LayerCache {
@@ -1729,6 +1734,7 @@ impl LayerCache {
             aux: Vec::new(),
             aux_dim: 0,
             kept: 0,
+            kept_k: 0,
         }
     }
     /// An empty cache storing half keys and values (see [`Self::is_half`]) when `half`.
@@ -1982,6 +1988,7 @@ impl LayerCache {
     }
     pub(crate) fn truncate(&mut self, len: usize) {
         self.kept = self.kept.min(len);
+        self.kept_k = self.kept_k.min(len);
         if len < self.len {
             self.k.truncate(len * self.n_kv * self.hd);
             self.v.truncate(len * self.n_kv * self.hd);

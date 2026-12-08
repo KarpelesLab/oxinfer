@@ -2524,6 +2524,19 @@ impl<'a> QwenModel<'a> {
             let img = mm.iter().any(|m| m.0 == i);
             es.toks.push(if img { cfg.image_token_id.unwrap_or(tk) } else { tk });
         }
+        // The prompt's keys and values come down step by step: room for all of them at once (and
+        // for the chunks `generate::prefill` feeds after this one), the attention's caches and
+        // the indexer's. (Growing them in a step's launches held the device idle: 15 ms of a
+        // 2048-token step at 2048 positions.)
+        let ahead = crate::generate::prompt_ahead();
+        for c in sess.kv.iter_mut().flatten() {
+            c.reserve(t + ahead);
+        }
+        if let Some(es) = sess.exp.as_mut() {
+            for c in es.idx.iter_mut().flatten() {
+                c.kv.reserve(t + ahead);
+            }
+        }
         let mut hidden = vec![0f32; t * h];
         // (The residual streams of every position only for an MTP head reading them.)
         let want_wide = sess.exp.as_ref().is_some_and(|e| e.want_wide);
@@ -2538,6 +2551,10 @@ impl<'a> QwenModel<'a> {
                 self.ngram_rows(ex, &es.toks[..p + m], m)
             };
             self.exp_gpu_pool(ex, sess, p);
+            // (The device's recurrent states are the host's when the last step on the device left
+            // them and nothing on the host wrote them since: not sent up again, 63 MB for
+            // Qwen4-35B-A3B, which a step's first kernels waited for.)
+            let kept = sess.gpu_states_kept;
             let ok = {
                 let _timer = crate::prof::start(crate::prof::Cat::Matmul);
                 let QwenSession { kv, gpu, gdn, exp, .. } = sess;
@@ -2557,10 +2574,11 @@ impl<'a> QwenModel<'a> {
                         params: None,
                         capture: want_wide.then(|| &mut wide[c * w..(c + m) * w]),
                         scratch: false,
-                        states_kept: false,
+                        states_kept: kept,
                     },
                 )
             };
+            sess.gpu_states_kept = ok;
             if !ok {
                 if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                     eprintln!("[gpu prefill step failed at {p}]");
@@ -2572,7 +2590,6 @@ impl<'a> QwenModel<'a> {
             c += m;
         }
         sess.rec_span = None;
-        sess.gpu_states_kept = false;
         if c == 0 {
             sess.exp.as_mut()?.toks.truncate(pos);
             return None;

@@ -3015,6 +3015,14 @@ impl CudaPlan<'_> {
     /// for `t` more.
     fn sync_kv(&self, slot: &mut CudaSlot, kv: &mut [&mut crate::model::LayerCache], pos: usize, t: usize) -> bool {
         let cu = &self.be.cu;
+        // The positions whose keys the device holds as the host's (values rewritten in place,
+        // `LayerCache::set_v`, leave the keys).
+        let sks: Vec<usize> = slot
+            .kv
+            .iter()
+            .zip(kv.iter())
+            .map(|(m, c)| m.synced.min(c.len).min(c.kept.max(c.kept_k)))
+            .collect();
         // Room for pos + t positions in every mirror: one new arena for all of them.
         if slot.kv.iter().any(|m| m.cap < pos + t) {
             // As many positions as the host caches have room for (a prompt reserves its whole
@@ -3045,9 +3053,11 @@ impl CudaPlan<'_> {
                 let (k, v) = (at, at + sizes[i] as u64);
                 at += 2 * sizes[i] as u64;
                 let keep = m.synced.min(c.len).min(c.kept);
-                if keep > 0 {
-                    unsafe {
-                        cu.cuMemcpyDtoD_v2(k, m.k, keep * row * 4);
+                unsafe {
+                    if sks[i] > 0 {
+                        cu.cuMemcpyDtoD_v2(k, m.k, sks[i] * row * 4);
+                    }
+                    if keep > 0 {
                         cu.cuMemcpyDtoD_v2(v, m.v, keep * row * 4);
                     }
                 }
@@ -3068,21 +3078,27 @@ impl CudaPlan<'_> {
                 ));
                 return false;
             }
-            // A truncation (rewind) since the last step invalidates the copy from there on.
+            // A truncation (rewind) since the last step invalidates the copy from there on; values
+            // rewritten in place (`LayerCache::set_v`) only the values.
+            let sk = sks[i];
             m.synced = m.synced.min(c.len).min(c.kept);
             if m.synced < c.len {
                 let (hk, hv) = c.data();
-                let r = m.synced * row..c.len * row;
-                let off = (r.start * 4) as u64;
+                let (rk, rv) = (sk * row..c.len * row, m.synced * row..c.len * row);
+                let (ok, ov) = ((rk.start * 4) as u64, (rv.start * 4) as u64);
                 if trace() {
-                    eprintln!("[cuda decode: KV cache {i}: positions {} to {} up]", m.synced, c.len);
+                    eprintln!(
+                        "[cuda decode: KV cache {i}: keys of positions {sk} to {}, values from {} up]",
+                        c.len, m.synced
+                    );
                 }
-                if !self.be.htod(m.k + off, &hk[r.clone()]) || !self.be.htod(m.v + off, &hv[r]) {
+                if (!rk.is_empty() && !self.be.htod(m.k + ok, &hk[rk])) || !self.be.htod(m.v + ov, &hv[rv]) {
                     return false;
                 }
                 m.synced = c.len;
             }
             c.kept = c.len;
+            c.kept_k = c.len;
         }
         true
     }
@@ -5132,6 +5148,7 @@ impl CudaPlan<'_> {
                     1,
                 );
                 c.kept = c.len;
+                c.kept_k = c.len;
                 m.synced = r.pos + 1;
                 o += 2 * tr;
             }
@@ -5583,6 +5600,7 @@ impl CudaPlan<'_> {
                 // SAFETY: the stager wrote every staged key and value.
                 unsafe { c.commit(t) };
                 c.kept = c.len;
+                c.kept_k = c.len;
                 m.synced = pos + t;
             }
             return true;
@@ -5617,6 +5635,7 @@ impl CudaPlan<'_> {
         }
         for (c, ..) in items {
             c.kept = c.len;
+            c.kept_k = c.len;
         }
         true
     }

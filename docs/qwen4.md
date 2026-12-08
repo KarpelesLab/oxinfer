@@ -561,6 +561,7 @@ jobs, load average around 100 of 192 threads, the GPU otherwise idle); "before" 
 | | write weights with the down projections | 5878 | 8511 | 183.5 |
 | | experts' down sums a warp per slot | 6046 | 7960 | 185.4 |
 | | streams copied out only for MTP | 6344 | 9009 | |
+| | KV caches reserved for the prompt | 6361 | 9651 | 189.8 |
 | GSQ-RCO IQ2_S | before | 3354 | 4624 | 169.2 |
 | | QSA attention on the tensor cores | 3511 | 6132 | 168.4 |
 | | routers 8 tokens a weight read | 3540 | 6171 | |
@@ -618,6 +619,16 @@ matvecs 20, the selection 3 / 19, the element-wise ops 12 / 27.
   only the MTP head reads; now only when it does (`MtpDecoder` sets `want_wide`). A step's
   results 21 -> 1-5 ms. pp512 6046 -> 6344, pp4096 7960 -> 9009 tok/s (with `mtp=1` the prompt
   still takes them: pp512 3251, the MTP layer's own pass over the prompt included).
+- **The KV caches reserved for the prompt.** The second 2048-token step of a prompt began with
+  15 ms of the device idle: its launches waited while the host grew the 20 KV caches (the
+  attention's and the indexer's) to take the step's keys and values, moving them into new
+  memory. The prefill pass now reserves them for the whole prompt at its first chunk, as the
+  other GPU prefill passes do (`generate::prompt_ahead`). With it, two uploads a step that the
+  device did not need: the recurrent states (63 MB; `Step::states_kept` from the step before,
+  as decode steps pass it) and the indexer caches' keys, of which the host only rewrote the
+  pooled values (`LayerCache::kept_k`: a copy sends the keys of the positions `kept_k` covers
+  no more, only their values). The prompt's logits and greedy tokens the same bits
+  (`pf_check` at 2100 and 5000 tokens). pp4096 9009 -> 9651 tok/s.
 
 ### DGX Spark (GB10)
 
