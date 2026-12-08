@@ -403,6 +403,12 @@ enum COp {
         /// The pairs of multi-token steps grouped by expert (`mvxg_K`; null: each token's
         /// experts read for it).
         gpair: F,
+        /// The int8 pair and down sums (`mvxq_K`, `mvxsq_K`, x and the activations rounded by
+        /// `dq8`; null: the f32 kernels), which every step takes when present (a multi-token
+        /// step a grid row per token: the single-token steps' bits).
+        qpair: F,
+        qsum: F,
+        dq8: F,
         lora: Option<Box<CxLora>>,
         /// Prefill plans: the grouped GEMMs (`gemmhx_K`) of the gate / up format and of the down
         /// one (null: none, the steps take `gpair`), over `n_exp` experts.
@@ -740,6 +746,10 @@ pub(super) struct CudaPlan<'b> {
     /// `tokens` rows of x rounded to int8 (as wide as the widest matvec input) and their blocks'
     /// scales; 0 when off.
     q8x: (u64, u64),
+    /// The int8 expert matvecs' activations rounded (`COp::GExperts::qsum`): `tokens` rows of
+    /// k inter bytes and their blocks' scales, apart from `q8x` so that x's rows stay for the
+    /// shared expert's matvecs after (Qwen's, over the same x).
+    q8a: (u64, u64),
     /// The x those rows hold (address, floats apart, width, tokens), while no op since has
     /// written it: the q / k / v matvecs of a layer round their input once.
     q8_last: std::cell::Cell<(u64, u32, u32, u32)>,
@@ -988,6 +998,16 @@ const GRAPHS: usize = 2;
 
 /// `OXINFER_CUDA_MOE_GROUP=0`: multi-token steps read each token's routed experts for it (no
 /// grouping by expert, `COp::GExperts::term`).
+/// Most slots (routed experts a token) of the int8 down sums (`MVXS_SLOTS` in `inkling_cuda.cu`).
+const MVXQ_SLOTS: usize = 32;
+
+/// Lanes a row of the int8 expert matvecs (`mvxq_K`, `mvxsq_K`) over rows of `n_in` values: a lane
+/// per block of 32, 32 lanes or the blocks rounded up to a power of two (at least 4: at most 8
+/// rows a warp).
+fn mvxq_sub(n_in: u32) -> u32 {
+    (n_in / 32).next_power_of_two().clamp(4, 32)
+}
+
 fn moe_group_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MOE_GROUP").map_or(true, |v| v != "0"))
@@ -1448,6 +1468,8 @@ impl CudaBackend {
         // The grouped routed experts of prefill plans (`MoeBufs`): the most experts a token, the
         // widest experts, the widest input, the most experts.
         let mut moe_need = (0usize, 0usize, 0usize, 0usize);
+        // The int8 expert matvecs' activations: k inter values a token at most.
+        let mut q8a_need = 0usize;
         let mut consts: Vec<f32> = Vec::new();
         let mut cst = |v: &[f32]| -> P {
             consts.resize(consts.len().next_multiple_of(16), 0.0);
@@ -2523,6 +2545,9 @@ impl CudaBackend {
                                 gelu: ex.gelu as u32,
                                 add: ex.add as u32,
                                 gpair: if ex.k <= 16 { kb.mvxg } else { std::ptr::null_mut() },
+                                qpair: std::ptr::null_mut(),
+                                qsum: std::ptr::null_mut(),
+                                dq8: std::ptr::null_mut(),
                                 lora: None,
                                 gx: (kb.gemmhx, kb.gemmhx),
                                 n_exp: n as u32,
@@ -2564,6 +2589,18 @@ impl CudaBackend {
                             if kgk.mvx.is_null() || kdk.mvxs.is_null() {
                                 return None;
                             }
+                            // The int8 expert matvecs: x rounded in the plan's int8 rows
+                            // (`q8x`), the activations in rows of their own (`q8a`).
+                            let q8e = q8
+                                && !kgk.mvxq.is_null()
+                                && !kdk.mvxsq.is_null()
+                                && ex.h % 32 == 0
+                                && ex.inter % 32 == 0
+                                && ex.k <= MVXQ_SLOTS;
+                            if q8e {
+                                gemm_in_max = gemm_in_max.max(ex.h);
+                                q8a_need = q8a_need.max(ex.k * ex.inter);
+                            }
                             ops.push(COp::GExperts {
                                 pair: kgk.mvx,
                                 sum: kdk.mvxs,
@@ -2582,6 +2619,9 @@ impl CudaBackend {
                                 add: ex.add as u32,
                                 // (The ballots of `mvxg_K` take at most 16 experts a token.)
                                 gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
+                                qpair: if q8e { kgk.mvxq } else { std::ptr::null_mut() },
+                                qsum: if q8e { kdk.mvxsq } else { std::ptr::null_mut() },
+                                dq8: if q8e { kgk.dq8_x } else { std::ptr::null_mut() },
                                 lora,
                                 gx: if fast_gemm && pf && !kgk.gemmhx.is_null() && !kdk.gemmhx.is_null() && n <= 1024 {
                                     moe_need = (
@@ -2722,6 +2762,8 @@ impl CudaBackend {
         });
         let q8x_off = region(if q8 { gemm_in_max * tokens } else { 4 });
         let q8d_off = region(if q8 { gemm_in_max / 32 * 8 * tokens } else { 4 });
+        let q8a_off = region((q8a_need * tokens).max(4));
+        let q8ad_off = region((q8a_need / 32 * 8 * tokens).max(4));
         let part_off = region(part_floats.max(1) * 4);
         let pair_off = region(pair_floats.max(1) * tokens * 4);
         let gdn_floats = gdn_floats.next_multiple_of(16);
@@ -2883,6 +2925,7 @@ impl CudaBackend {
             } else {
                 (0, 0)
             },
+            q8a: (arena + q8a_off as u64, arena + q8ad_off as u64),
             q8_last: Default::default(),
             xh_last: Default::default(),
             xh_next: Default::default(),
@@ -3529,6 +3572,9 @@ impl CudaPlan<'_> {
             gelu,
             add,
             gpair,
+            qpair,
+            qsum,
+            dq8,
             ref lora,
             ..
         } = *op
@@ -3546,8 +3592,28 @@ impl CudaPlan<'_> {
             Some((l, _)) => (l.raw.at(j0), st(l.raw), 2u32),
             None => (aa, as_, gelu),
         };
-        // 4 warps a block, a row each.
-        let paired = if nt > 1 && !gpair.is_null() {
+        let q8 = !qpair.is_null() && self.q8x.0 != 0;
+        let ((xq, xd), (aq, ad)) = (self.q8x, self.q8a);
+        // x's rounded rows stay for the matvecs after over the same x (`q8_last`: the shared
+        // expert's), unless the op writes over that x (`before_op` leaves `q8_last` to this).
+        let kept = self.q8_last.replace(Default::default());
+        // (As a one-token step's matvecs key one row: a stride of 1.)
+        let key = (xa, if n == 1 { 1 } else { xs }, h, n);
+        let span = |a: u64, s: u32, w: u32| (a, a + 4 * ((n as u64 - 1) * s as u64 + w as u64));
+        let (x0, x1) = span(xa, xs, h);
+        let clear = |(a, b): (u64, u64)| b <= x0 || x1 <= a;
+        let keep = q8 && lora.is_none() && clear(span(ya, ys, h)) && clear(span(aa, as_, k * inter));
+        // 4 warps a block, a row each (int8: `32 / sub` rows each).
+        let paired = if q8 {
+            let sub = mvxq_sub(h);
+            (kept == key || be.launch(dq8, ((h / 32).div_ceil(8), n), 256, &mut args![xa, h, xs, xq, xd]))
+                && be.launch3(
+                    qpair,
+                    (inter.div_ceil(4 * 32 / sub), k, n),
+                    128,
+                    &mut args![tab_g, tab_u, xq, xd, pa, inter, h, r2off, pgelu, sa, pas, ss, sub],
+                )
+        } else if nt > 1 && !gpair.is_null() {
             be.launch3(
                 gpair,
                 (inter.div_ceil(4), k, n),
@@ -3579,25 +3645,41 @@ impl CudaPlan<'_> {
                 return false;
             }
         }
-        // A block per row, a warp per slot (`mvxs_K`).
-        be.launch3(
-            sum,
-            (h, 1, n),
-            32 * k.next_power_of_two().clamp(1, 8),
-            &mut args![tab_d, aa, ya, h, inter, k, add, sa, as_, ys, ss],
-        ) && lora.as_ref().is_none_or(|l| {
-            l.dn.is_none_or(|(a, bt, sc, r)| {
-                let (ua, us, sp) = (l.u.at(j0), st(l.u), l.str.a);
-                let (a, bt, sc) = (a.a, bt.a, sc.a);
-                be.launch3(l.down, (r, k, n), 128, &mut args![a, aa, ua, sa, inter, r, inter, as_, us, ss])
-                    && be.launch3(
-                        l.up,
-                        (h.div_ceil(256), 1, n),
-                        256,
-                        &mut args![ua, bt, sc, sp, sa, ya, h, r, k, us, ss, ys],
-                    )
+        // A block per row, a warp per slot (`mvxs_K`); int8: per `32 / sub` rows.
+        let summed = if q8 {
+            let (sub, ki) = (mvxq_sub(inter), k * inter);
+            be.launch(dq8, ((ki / 32).div_ceil(8), n), 256, &mut args![aa, ki, as_, aq, ad])
+                && be.launch3(
+                    qsum,
+                    (h.div_ceil(32 / sub), 1, n),
+                    32 * k.next_power_of_two().clamp(1, 8),
+                    &mut args![tab_d, aq, ad, ya, h, inter, k, add, sa, ys, ss, sub],
+                )
+        } else {
+            be.launch3(
+                sum,
+                (h, 1, n),
+                32 * k.next_power_of_two().clamp(1, 8),
+                &mut args![tab_d, aa, ya, h, inter, k, add, sa, as_, ys, ss],
+            )
+        };
+        if keep {
+            self.q8_last.set(key);
+        }
+        summed
+            && lora.as_ref().is_none_or(|l| {
+                l.dn.is_none_or(|(a, bt, sc, r)| {
+                    let (ua, us, sp) = (l.u.at(j0), st(l.u), l.str.a);
+                    let (a, bt, sc) = (a.a, bt.a, sc.a);
+                    be.launch3(l.down, (r, k, n), 128, &mut args![a, aa, ua, sa, inter, r, inter, as_, us, ss])
+                        && be.launch3(
+                            l.up,
+                            (h.div_ceil(256), 1, n),
+                            256,
+                            &mut args![ua, bt, sc, sp, sa, ya, h, r, k, us, ss, ys],
+                        )
+                })
             })
-        })
     }
 
     /// A prefill plan's `GExperts` over the step's `t` tokens as GEMMs grouped by expert: the
@@ -3606,6 +3688,8 @@ impl CudaPlan<'_> {
     /// GEMM, then each token's weighted sum of its slots (`dmoe_comb`). None when the plan has
     /// no room for it.
     fn launch_moe(&self, op: &COp, t: usize) -> Option<bool> {
+        // (Its outputs may overwrite the x of the int8 rows kept: `before_op` leaves them to it.)
+        self.q8_last.set(Default::default());
         let COp::GExperts {
             tab_g,
             tab_u,
@@ -4807,7 +4891,7 @@ impl CudaPlan<'_> {
     /// from the matvec before it hold only across consecutive matvecs.
     fn before_op(&self, i: usize, end: usize) {
         self.cur_op.set(i);
-        if !matches!(self.ops[i], COp::Gmv { .. } | COp::Gmv3 { .. }) {
+        if !matches!(self.ops[i], COp::Gmv { .. } | COp::Gmv3 { .. } | COp::GExperts { .. }) {
             self.q8_last.set(Default::default());
             self.xh_last.set(Default::default());
         }

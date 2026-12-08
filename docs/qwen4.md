@@ -647,6 +647,54 @@ element-wise ops 13 / 12, the attention 4 / 9, the routers 8, the norms 6. Left:
 contexts; the 512-token steps' expert GEMMs (32 of their 69 ms); the n-gram rows the host
 gathers before each step (16 ms at 2048 tokens), which could overlap the step before.
 
+### CUDA, round 3 (December 10)
+
+The same card, `parity_bench` settings as above (warm, best of 3, the GPU otherwise idle; the
+host shared, load average 60-100 of 192 threads); "before" is master `737e669`, built beside
+"after" and run in turn with it, two rounds each (the rounds' bests, tok/s):
+
+| | | tg128 | llama.cpp (round 1) |
+|---|---|---:|---:|
+| GSQ-RCO IQ2_S | before | 187.1 / 186.3 | 203.3 |
+| | int8 routed experts | **196.6 / 194.1** | |
+| UD-Q4_K_M | before | 192.1 / 192.3 | 186.9 |
+| | int8 routed experts | **202.2 / 200.1** | |
+
+- **The routed experts' matvecs on int8.** A decode step's experts (`mvx_K`, `mvxs_K`) decoded
+  each weight to f32 lane by lane, for every format: the dense matvecs had int8 kernels
+  (`mvq_K`) for Q4_K, Q5_K, Q6_K, Q8_0 and IQ4_XS, the experts none, and GSQ-RCO's IQ2_S /
+  IQ2_XS / IQ3 / IQ1 experts nothing but the f32 path. `mvxq_K` / `mvxsq_K` now take x and the
+  experts' activations rounded to int8 per block of 32 (`dq8_x`, the decode plans' rounding, as
+  llama.cpp's MMVQ takes q8_1 rows), and the formats' stored integers against them with dp4a:
+  `MQ` in `inkling_cuda.cu` reads IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S (grid values with their
+  signs, a scale per 16 or 32), IQ1_S and IQ1_M (eight times the grid value plus or minus one,
+  the scale over 8) besides the K-quants, Q8_0 and IQ4_XS, a lane per block of 32, rows of fewer
+  than 32 blocks (the down rows of 512 values) two to eight a warp. x's rounded rows stay for the
+  shared expert's matvecs after (one rounding of x a layer); the activations get rows of their
+  own. Multi-token steps take the same kernels a token per grid row, so their logits stay the
+  single-token steps' bits (in place of the grouped `mvxg_K`, which kept the f32 sums).
+  `cuda::tests::ggml_int8_blocks_match_dequantization`: each format's integers times its scales
+  are the CPU dequantizer's values, bit for bit; `ggml_experts_match_definition` runs the int8
+  plans over six pairs of formats (within 3e-2 of the largest output of the f64 definition, the
+  multi-token steps the single-token steps' bits). The experts' device time a token 823 -> 670
+  us (`OXINFER_CUDA_DECODE_TRACE=3`, the launches' events included). `gpu_exact` (or
+  `OXINFER_CUDA_MVQ=0`, or `OXINFER_CUDA_MVXQ=0` for the experts alone) keeps the f32 kernels.
+  Against the CPU path (`pf_check`, IQ2_S, 32 greedy tokens after prompts of 600, 2100 and 5000
+  tokens): the greedy tokens agree with the CPU's as far as before (32, 10 and 5 of 32: near
+  ties), and the before / after runs give the same 32 tokens at each length (the prompts'
+  logits are the same bits: prefill steps of 16 tokens and more keep the grouped GEMMs).
+
+On a DGX Spark (GB10; the same `parity_bench` settings, the `ci` profile, the cluster server idle,
+two rounds in turn): IQ2_S tg128 74.2 / 73.6 -> 77.5 / 76.4, UD-Q4_K_M 56.1 / 55.4 -> 58.8 /
+58.9; pp512 unchanged (1679 / 1667 -> 1639 / 1663 and 1795 / 1792 -> 1752 / 1801).
+
+The decoded token is now mostly launches: 1406 kernels a token in one CUDA graph (40 MoE layers,
+each with its norms, hyper-connection mixes and writes, routers and top-k as separate kernels),
+most of 2-6 us; the recurrent states already stay on the device between tokens (a step's states
+go neither up nor down). Fusing the small ops (a layer's norms with the mixes, the router with
+its top-k, the hyper-connection reads with their writes) is what is left to reach llama.cpp on
+IQ2_S.
+
 ### DGX Spark (GB10)
 
 One DGX Spark (GB10, sm_121, 121 GiB of unified memory, driver 580.173.02), December 9, the

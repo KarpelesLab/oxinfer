@@ -2351,6 +2351,27 @@ template <int K>
 __device__ __forceinline__ constexpr bool has_mvq() {
     return K == K_Q4_K || K == K_Q6_K || K == K_Q8_0 || K == K_Q5_K || K == K_IQ4_XS;
 }
+// The formats `MQ` reads as int8 (also the routed experts' int8 matvecs, `mvxq_K`): those of the
+// int8 matvecs and the i-quants whose values are small integers on a grid, with signs, times a
+// scale per 16 or 32 (IQ1_S / IQ1_M's offset of +-1/8 taken as 8 times the value, plus or minus
+// one, and the scale over 8).
+template <int K>
+__device__ __forceinline__ constexpr bool has_mq() {
+    return has_mvq<K>() || K == K_IQ2_XXS || K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ3_XXS || K == K_IQ3_S || K == K_IQ1_S ||
+           K == K_IQ1_M;
+}
+// Whether `MQ<K>` has a scale per 16 values (`s0` for the first 16 of a block, `s1` for the rest).
+template <int K>
+__device__ __forceinline__ constexpr bool mq16() {
+    return K == K_Q6_K || K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ1_M;
+}
+// The four bytes of `g` as int8, negated where bits 0..3 of `s` are set.
+__device__ __forceinline__ int sgn4(u32 g, u32 s) {
+    u32 m = (((s & 15u) * 0x00204081u) & 0x01010101u) * 0xffu;
+    return (int)__vsub4(g ^ m, m);
+}
+// IQ1's four grid values (bytes of -1, 0, 1) times 8, plus the offset (+-1 a byte).
+__device__ __forceinline__ int iq1x8(u32 g, u32 delta) { return (int)__vadd4((g << 3) & 0xf8f8f8f8u, delta); }
 // The eight 4-bit indices of `q` (a byte's low half, then its high half) as IQ4's values: `lo`
 // those of the four bytes' low halves, `hi` of their high halves, an int8 a byte (the table's
 // words `t`: the low three bits of an index select among 8 bytes, the fourth the half).
@@ -2447,6 +2468,114 @@ struct MQ {
 #pragma unroll
             for (int j = 0; j < 4; j++) iq4_vals(qs[j], t, w[j], w[j + 4]);
             d = h2f(h.x & 0xffff);
+        } else if constexpr (K == K_IQ2_XXS) {
+            // Per block of 32: four grid indices (8 values each), then four 7-bit sign indices
+            // and the 4-bit scale; values d (0.5 + ls) / 4 grid = d / 8 (2 ls + 1) grid.
+            const u8* B = rp + 66 * (b >> 3);
+            u32 ib = b & 7;
+            u32 a0 = rd32h(B + 2 + 8 * ib), a1 = rd32h(B + 6 + 8 * ib);
+#pragma unroll
+            for (int l = 0; l < 4; l++) {
+                u64 g = iq2xxs_grid[(a0 >> (8 * l)) & 255];
+                u32 sg = ksign((a1 >> (7 * l)) & 127);
+                w[2 * l] = sgn4((u32)g, sg);
+                w[2 * l + 1] = sgn4((u32)(g >> 32), sg >> 4);
+            }
+            s0 = 2 * (int)(a1 >> 28) + 1;
+            d = h2f(rd16(B)) * 0.125f;
+        } else if constexpr (K == K_IQ2_XS || K == K_IQ2_S) {
+            // IQ2_XS: four 16-bit entries (a 9-bit grid index, a 7-bit sign index); IQ2_S: four
+            // index bytes with two high bits each in qh, four sign bytes. A 4-bit scale per 16.
+            const u8* B = rp + (K == K_IQ2_XS ? 74 : 82) * (b >> 3);
+            u32 ib = b & 7;
+            u32 q0 = rd32h(B + 2 + (K == K_IQ2_XS ? 8 : 4) * ib);
+            u32 q1 = K == K_IQ2_XS ? rd32h(B + 6 + 8 * ib) : rd32h(B + 34 + 4 * ib);
+            u32 qh = K == K_IQ2_S ? (u32)B[66 + ib] : 0u;
+#pragma unroll
+            for (int l = 0; l < 4; l++) {
+                u64 g;
+                u32 sg;
+                if constexpr (K == K_IQ2_XS) {
+                    u32 q = ((l < 2 ? q0 : q1) >> (16 * (l & 1))) & 0xffffu;
+                    g = iq2xs_grid[q & 511];
+                    sg = ksign(q >> 9);
+                } else {
+                    g = iq2s_grid[((q0 >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300)];
+                    sg = (q1 >> (8 * l)) & 255;
+                }
+                w[2 * l] = sgn4((u32)g, sg);
+                w[2 * l + 1] = sgn4((u32)(g >> 32), sg >> 4);
+            }
+            u32 sv = B[(K == K_IQ2_XS ? 66 : 74) + ib];
+            s0 = 2 * (int)(sv & 15) + 1;
+            s1 = 2 * (int)(sv >> 4) + 1;
+            d = h2f(rd16(B)) * 0.125f;
+        } else if constexpr (K == K_IQ3_XXS) {
+            // Eight grid indices (4 values each), then the signs and scale as IQ2_XXS's;
+            // values d (0.5 + ls) / 2 grid = d / 4 (2 ls + 1) grid.
+            const u8* B = rp + 98 * (b >> 3);
+            u32 ib = b & 7;
+            u32 q0 = rd32h(B + 2 + 8 * ib), q1 = rd32h(B + 6 + 8 * ib), aux = rd32h(B + 66 + 4 * ib);
+#pragma unroll
+            for (int l = 0; l < 4; l++) {
+                u32 sg = ksign((aux >> (7 * l)) & 127), q = l < 2 ? q0 : q1;
+                w[2 * l] = sgn4(iq3xxs_grid[(q >> (16 * (l & 1))) & 255], sg);
+                w[2 * l + 1] = sgn4(iq3xxs_grid[(q >> (16 * (l & 1) + 8)) & 255], sg >> 4);
+            }
+            s0 = 2 * (int)(aux >> 28) + 1;
+            d = h2f(rd16(B)) * 0.25f;
+        } else if constexpr (K == K_IQ3_S) {
+            // Eight index bytes with a ninth bit each in qh, four sign bytes, a 4-bit scale per
+            // 32; values d (1 + 2 s) grid.
+            const u8* B = rp + 110 * (b >> 3);
+            u32 ib = b & 7;
+            u32 q0 = rd32h(B + 2 + 8 * ib), q1 = rd32h(B + 6 + 8 * ib), h = B[66 + ib], sw = rd32h(B + 74 + 4 * ib);
+#pragma unroll
+            for (int l = 0; l < 4; l++) {
+                u32 q = l < 2 ? q0 : q1, sg = (sw >> (8 * l)) & 255;
+#pragma unroll
+                for (int hf = 0; hf < 2; hf++) {
+                    u32 idx = ((q >> (16 * (l & 1) + 8 * hf)) & 255) | ((h << (8 - 2 * l - hf)) & 256);
+                    w[2 * l + hf] = sgn4(iq3s_grid[idx], sg >> (4 * hf));
+                }
+            }
+            s0 = 1 + 2 * (int)((B[106 + ib / 2] >> (4 * (ib % 2))) & 15);
+            d = h2f(rd16(B));
+        } else if constexpr (K == K_IQ1_S) {
+            // Four index bytes with 3 high bits each in qh, the block's offset sign and 3-bit
+            // scale; values d (2 s + 1) (grid +- 1/8) = d / 8 (2 s + 1) (8 grid +- 1).
+            const u8* B = rp + 50 * (b >> 3);
+            u32 ib = b & 7;
+            u32 qh = rd16(B + 34 + 2 * ib), qs = rd32h(B + 2 + 4 * ib);
+            u32 delta = (qh & 0x8000) ? 0xffffffffu : 0x01010101u;
+#pragma unroll
+            for (int l = 0; l < 4; l++) {
+                u64 g = iq1s_grid[((qs >> (8 * l)) & 255) | (((qh >> (3 * l)) & 7) << 8)];
+                w[2 * l] = iq1x8((u32)g, delta);
+                w[2 * l + 1] = iq1x8((u32)(g >> 32), delta);
+            }
+            s0 = 2 * (int)((qh >> 12) & 7) + 1;
+            d = h2f(rd16(B)) * 0.125f;
+        } else if constexpr (K == K_IQ1_M) {
+            // Four index bytes, a byte of high bits and offset signs per two groups of 8, 3-bit
+            // scales per 16, the superblock's f16 scale spread over the scales' top bits.
+            const u8* B = rp + 56 * (b >> 3);
+            u32 ib = b & 7;
+            u32 qs = rd32(B + 4 * ib), qh = rd16(B + 32 + 2 * ib);
+#pragma unroll
+            for (int l = 0; l < 4; l++) {
+                u32 hb = (qh >> (8 * (l / 2))) & 255;
+                u32 idx = ((qs >> (8 * l)) & 255) | ((hb << (l % 2 ? 4 : 8)) & 0x700);
+                u32 delta = (hb & (l % 2 ? 0x80 : 0x08)) ? 0xffffffffu : 0x01010101u;
+                u64 g = iq1s_grid[idx];
+                w[2 * l] = iq1x8((u32)g, delta);
+                w[2 * l + 1] = iq1x8((u32)(g >> 32), delta);
+            }
+            u32 s0w = rd16(B + 48), s1w = rd16(B + 50), s2w = rd16(B + 52), s3w = rd16(B + 54);
+            u32 sv = rd16(B + 48 + 2 * (ib / 2)) >> (6 * (ib % 2));
+            s0 = 2 * (int)(sv & 7) + 1;
+            s1 = 2 * (int)((sv >> 3) & 7) + 1;
+            d = h2f((u16)((s0w >> 12) | ((s1w >> 8) & 0x00f0) | ((s2w >> 4) & 0x0f00) | (s3w & 0xf000))) * 0.125f;
         } else {
             const u8* B = rp + 34 * b;
             ld32x8_h(B + 2, (u32*)w);
@@ -2455,7 +2584,7 @@ struct MQ {
     }
     // (Integer sums: their order does not change them.)
     __device__ __forceinline__ float dot(const int* xq, float2 xd) const {
-        if constexpr (K == K_Q6_K) {
+        if constexpr (mq16<K>()) {
             int a0 = 0, a1 = 0;
 #pragma unroll
             for (int j = 0; j < 4; j++) {
@@ -2468,8 +2597,8 @@ struct MQ {
 #pragma unroll
             for (int j = 0; j < 8; j++) acc = __dp4a(w[j], xq[j], acc);
             if constexpr (K == K_Q4_K || K == K_Q5_K) return xd.x * d * (float)s0 * (float)acc - m * (float)s1 * xd.y;
-            else if constexpr (K == K_IQ4_XS) return xd.x * d * (float)(s0 * acc);
-            else return xd.x * d * (float)acc;
+            else if constexpr (K == K_Q8_0) return xd.x * d * (float)acc;
+            else return xd.x * d * (float)(s0 * acc);
         }
     }
 };
@@ -2728,6 +2857,114 @@ __device__ __forceinline__ void mvxs_body(const W* tab, const float* act, float*
         *o = add ? *o + acc : acc;
     }
 }
+// The routed experts' int8 matvecs (`mvxq_K`, `mvxsq_K`: `mvx_K` / `mvxs_K` over x and the
+// activations rounded to int8 per block of 32 by `dq8_x`, the formats' stored integers against
+// them with dp4a, `MQ`), a lane per block of 32 and `sub` lanes a row (32, or the row's blocks
+// rounded up to a power of two when fewer: `sub` rows of 512 values share a warp 2 to a warp).
+// Each row's sums: the lanes' blocks in order, then a butterfly over the `sub` lanes, as every
+// token's (multi-token steps take the same kernels, a grid row per token: the same bits).
+// Pair (grid (rows / (4 warps x 32 / sub), k, tokens), 128 threads): x's rows `h` bytes apart in
+// `xq`, their blocks' (d, d sum) in `xd`; act[s][row] as `mvx_K` writes it.
+template <int K>
+__device__ __forceinline__ float mq_rows(const u8* rp, u32 nb, u32 b0, u32 sub, const u8* xq, const float2* xd) {
+    float a = 0.f;
+    if constexpr (has_mq<K>()) {
+#pragma unroll 2
+        for (u32 b = b0; b < nb; b += sub) {
+            int4 x0 = ((const int4*)xq)[2 * b], x1 = ((const int4*)xq)[2 * b + 1];
+            const int xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            a += mvq_dot<K>(rp, b, xv, xd[b]);
+        }
+    }
+    return a;
+}
+__device__ __forceinline__ float sub_sum(float v, u32 sub) {
+    for (u32 o = sub >> 1; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+template <int K>
+__device__ __forceinline__ void mvxq_body(const W* tab, const W* tab2, const u8* xq, const float2* xd, float* act, u32 inter, u32 h, u32 r2off,
+                                          u32 gelu, const float* sel, u32 as, u32 ss, u32 sub) {
+    u32 lane = threadIdx.x & 31, rpw = 32 / sub, s = blockIdx.y, t = blockIdx.z;
+    u32 row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * rpw + lane / sub, sl = lane % sub;
+    u32 nb = h / 32;
+    const float* st = sel + (u64)t * ss;
+    u32 e = __float_as_uint(st[s]);
+    const W w = tab[e], w2 = tab2[e];
+    const u8* xr = xq + (u64)t * h;
+    const float2* dr = xd + (u64)t * nb;
+    float g = 0.f, u = 0.f;
+    if (row < inter) {
+        u32 r2 = row + r2off;
+        g = mq_rows<K>(w.q + (u64)row * w.rb, nb, sl, sub, xr, dr);
+        u = mq_rows<K>(w2.q + (u64)r2 * w2.rb, nb, sl, sub, xr, dr);
+    }
+    g = sub_sum(g, sub) * w.f;
+    u = sub_sum(u, sub) * w2.f;
+    if (sl == 0 && row < inter) {
+        if (gelu == 2) {
+            act[(u64)t * as + (u64)s * 2 * inter + row] = g;
+            act[(u64)t * as + (u64)s * 2 * inter + inter + row] = u;
+            return;
+        }
+        float a;
+        if (gelu) {
+            float c = 0.7978845608f * (g + 0.044715f * g * g * g);
+            a = 0.5f * g * (1.0f + tanhf(c));
+        } else {
+            a = g / (1.0f + expf(-g));
+        }
+        act[(u64)t * as + (u64)s * inter + row] = a * u;
+    }
+}
+// Sum (grid (rows / (32 / sub), 1, tokens), a warp per slot): the k slots' activations, one row
+// of k inter bytes a token at `aq` (blocks' scales at `ad`); y[row] (+)= sum_s weight_s (down_e
+// act[s]), the slots added in order by one thread a row.
+template <int K>
+__device__ __forceinline__ void mvxsq_body(const W* tab, const u8* aq, const float2* ad, float* y, u32 h, u32 inter, u32 k, u32 add, const float* sel,
+                                           u32 ys, u32 ss, u32 sub) {
+    __shared__ float part[MVXS_SLOTS * 8];
+    u32 lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5, rpw = 32 / sub, t = blockIdx.z;
+    u32 r0 = blockIdx.x * rpw, ri = lane / sub, row = r0 + ri, sl = lane % sub, nb = inter / 32;
+    const float* st = sel + (u64)t * ss;
+    const u8* ar = aq + (u64)t * k * inter;
+    const float2* dr = ad + (u64)t * k * nb;
+    for (u32 s = warp; s < k; s += warps) {
+        u32 e = __float_as_uint(st[s]);
+        const W w = tab[e];
+        float r = row < h ? mq_rows<K>(w.q + (u64)row * w.rb, nb, sl, sub, ar + (u64)s * inter, dr + (u64)s * nb) : 0.f;
+        r = sub_sum(r, sub) * w.f;
+        if (sl == 0) part[s * rpw + ri] = r;
+    }
+    __syncthreads();
+    if (threadIdx.x < rpw && r0 + threadIdx.x < h) {
+        float acc = 0.f;
+        for (u32 s = 0; s < k; s++) acc += st[k + s] * part[s * rpw + threadIdx.x];
+        float* o = y + (u64)t * ys + r0 + threadIdx.x;
+        *o = add ? *o + acc : acc;
+    }
+}
+// Tests (`cuda::tests::ggml_int8_blocks_match_dequantization`): block b's 32 integers as `MQ<K>`
+// loads them at q[32 b ..] and its two scales per 16 (what multiplies each integer: d s0 or d s1;
+// 0 for the formats `MQ` does not take) at sc[2 b ..].
+template <int K>
+__device__ __forceinline__ void mq_dump_body(const u8* rp, u32 nb, int* q, float* sc) {
+    for (u32 b = threadIdx.x; b < nb; b += 32) {
+        if constexpr (has_mq<K>() && K != K_Q4_K && K != K_Q5_K) {
+            MQ<K> m;
+            m.load(rp, b);
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+#pragma unroll
+                for (int i = 0; i < 4; i++) q[32 * b + 4 * j + i] = (int)(signed char)(u8)((u32)m.w[j] >> (8 * i));
+            float s0 = K == K_Q8_0 ? m.d : m.d * (float)m.s0;
+            sc[2 * b] = s0;
+            sc[2 * b + 1] = mq16<K>() ? m.d * (float)m.s1 : s0;
+        } else {
+            sc[2 * b] = sc[2 * b + 1] = 0.f;
+        }
+    }
+}
 // The gate / up pairs of a multi-token step's routed experts grouped by expert (`mvxg_K`, grid as
 // `mvx_K`'s): the step's tokens in windows of MVXG; in a window, the first token that chose an
 // expert unpacks each of its rows once for every token of the window that chose it, the others'
@@ -2931,6 +3168,18 @@ __device__ __forceinline__ void gemmi_any(const W& w, const GemmP& p) {
                                                                u32 r2off, u32 gelu, const float* sel, u32 xs, u32 as, u32 ss, u32 k,      \
                                                                u32 nt) {                                                                  \
         mvxg_body<K>(tab, tab2, x, act, inter, h, r2off, gelu, sel, xs, as, ss, k, nt);                                                  \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(128) mvxq_##K(const W* tab, const W* tab2, const u8* xq, const float2* xd, float* act,   \
+                                                               u32 inter, u32 h, u32 r2off, u32 gelu, const float* sel, u32 as, u32 ss,   \
+                                                               u32 sub) {                                                                 \
+        mvxq_body<K>(tab, tab2, xq, xd, act, inter, h, r2off, gelu, sel, as, ss, sub);                                                   \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) mvxsq_##K(const W* tab, const u8* aq, const float2* ad, float* y, u32 h, u32 inter,  \
+                                                                u32 k, u32 add, const float* sel, u32 ys, u32 ss, u32 sub) {              \
+        mvxsq_body<K>(tab, aq, ad, y, h, inter, k, add, sel, ys, ss, sub);                                                               \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(32) mq_dump_##K(const u8* rp, u32 nb, int* q, float* sc) {                               \
+        mq_dump_body<K>(rp, nb, q, sc);                                                                                                  \
     }
 // The stream-K GEMM's second pass (grid (blocks of `gemmhk`, bm bn / 1024), `fix` as its, bm x bn
 // its tile): a block whose share ends inside a tile it began adds, to 1024 outputs of the tile

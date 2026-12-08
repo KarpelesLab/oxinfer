@@ -783,6 +783,14 @@ struct GgKernels {
     /// `mvxg_K`: `mvx_K` over a multi-token step grouped by expert (each chosen expert's rows
     /// unpacked once for the tokens that chose it; null when absent).
     pub(crate) mvxg: *mut c_void,
+    /// `mvxq_K` / `mvxsq_K`: `mvx_K` / `mvxs_K` over x and the activations rounded to int8
+    /// (`dq8_x`), the stored integers against them with dp4a; null for the formats without them
+    /// ([`mvxq_kind`]).
+    pub(crate) mvxq: *mut c_void,
+    pub(crate) mvxsq: *mut c_void,
+    /// `mq_dump_K`: the integers and scales `MQ` reads (tests).
+    #[cfg(test)]
+    pub(crate) mq_dump: *mut c_void,
     /// `gemmhx_K`: the routed experts of a prefill step grouped by expert, a launch for all of
     /// them over the tiles `dmoe_group` lists (null when absent).
     pub(crate) gemmhx: *mut c_void,
@@ -835,6 +843,17 @@ fn mv_rows(kind: crate::ggml::GgmlType, unified: bool) -> u32 {
         IQ4_XS | IQ4_NL | IQ3_S | IQ3_XXS | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | Q8_0 | Q4_0 => 2,
         _ => 0,
     }
+}
+
+/// Whether the routed experts of ggml kind `id` take the int8 matvecs (`mvxq_K` / `mvxsq_K`:
+/// `MQ` in `inkling_cuda.cu` reads the format as int8): Q8_0, the K-quants but Q2_K / Q3_K,
+/// IQ4_XS, and the i-quants of grid values (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S,
+/// IQ1_M), which llama.cpp's MMVQ reads the same way. `OXINFER_CUDA_MVXQ=0` keeps every format
+/// on the f32 expert matvecs (as `gpu::exact` does, with the other int8 matvecs).
+pub(crate) fn mvxq_kind(id: u32) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVXQ").map_or(true, |v| v != "0"))
+        && matches!(id, 8 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29)
 }
 
 /// Whether Q5_K and IQ4_XS get the int8 matvecs (`mvq_K` and the rest, as Q4_K, Q6_K and Q8_0
@@ -1737,6 +1756,16 @@ impl CudaBackend {
                     mvx: get(format!("mvx_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvxs: get(format!("mvxs_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvxg: get(format!("mvxg_{id}")).unwrap_or(std::ptr::null_mut()),
+                    mvxq: mvxq_kind(id)
+                        .then(|| get(format!("mvxq_{id}")))
+                        .flatten()
+                        .unwrap_or(std::ptr::null_mut()),
+                    mvxsq: mvxq_kind(id)
+                        .then(|| get(format!("mvxsq_{id}")))
+                        .flatten()
+                        .unwrap_or(std::ptr::null_mut()),
+                    #[cfg(test)]
+                    mq_dump: get(format!("mq_dump_{id}")).unwrap_or(std::ptr::null_mut()),
                     gemmhx: get(format!("gemmhx_{id}")).unwrap_or(std::ptr::null_mut()),
                 })
             }
@@ -5599,7 +5628,19 @@ mod tests {
             m.dequantize_rows(0, m.n_out, &mut v);
             v
         };
-        for (fused, kg, kd) in [(false, Q4_K, Q6_K), (true, IQ4_XS, Q5_K), (false, Q8_0, Q4_0)] {
+        // `i8`: the single- and multi-token plans with the int8 matvecs (`mvxq_K`, `mvxsq_K`,
+        // x and the activations rounded to int8), within the rounding of the definition.
+        for (fused, kg, kd, i8) in [
+            (false, Q4_K, Q6_K, false),
+            (true, IQ4_XS, Q5_K, false),
+            (false, Q8_0, Q4_0, false),
+            (false, IQ2_S, IQ2_XS, true),
+            (true, IQ3_XXS, IQ3_S, true),
+            (false, IQ1_S, IQ1_M, true),
+            (true, IQ2_XXS, Q4_K, true),
+            (false, Q6_K, IQ4_XS, true),
+            (false, Q8_0, Q5_K, true),
+        ] {
             let gate: Vec<GgufMatrix> = (0..ne)
                 .map(|_| mat(kg, if fused { 2 * inter } else { inter }, h, &mut seed))
                 .collect();
@@ -5740,8 +5781,8 @@ mod tests {
             let want: Vec<f32> = (0..n)
                 .flat_map(|i| reference(&xin[i * h..(i + 1) * h], &sain[i * inter..(i + 1) * inter]))
                 .collect();
-            let one = decode::with_pf_exact(true, || be.build_plan(&g, 1)).expect("single-token plan");
-            let multi = decode::with_pf_exact(true, || be.build_plan(&g, 8)).expect("multi-token plan");
+            let one = decode::with_pf_exact(!i8, || be.build_plan(&g, 1)).expect("single-token plan");
+            let multi = decode::with_pf_exact(!i8, || be.build_plan(&g, 8)).expect("multi-token plan");
             let pf = decode::with_pf_exact(true, || be.build_plan_pf(&g, 2048)).expect("prefill plan");
             // The fast prefill plan: steps of 32 tokens and more group the experts by expert
             // (`gemmhx_K`, f16 operands).
@@ -5749,8 +5790,17 @@ mod tests {
             let r1 = run(&one, &vec![1; n]);
             let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
             assert!(scale > 0.1, "{kg} / {kd}: outputs too small to tell ({scale})");
+            if i8 {
+                // (The int8 kernels ran: the exact plan's outputs are others.)
+                let exact = decode::with_pf_exact(true, || be.build_plan(&g, 1)).expect("exact single-token plan");
+                let re = run(&exact, &vec![1; n]);
+                assert!(
+                    re.iter().zip(&r1).any(|(a, b)| a.to_bits() != b.to_bits()),
+                    "{kg} / {kd}: the int8 plan gave the exact plan's bits"
+                );
+            }
             for (what, got, tol) in [
-                ("single-token", &r1, 1e-4f32),
+                ("single-token", &r1, if i8 { 3e-2 } else { 1e-4f32 }),
                 ("prefill", &run(&pf, &[13, 8, 40]), 2e-3),
                 ("fast prefill", &run(&fast, &[21, 40]), 1e-2),
             ] {
@@ -5765,6 +5815,59 @@ mod tests {
                 r1.iter().zip(&rm).all(|(a, b)| a.to_bits() == b.to_bits()),
                 "{kg} / {kd}: the multi-token plan's steps are not the single-token steps' bits"
             );
+        }
+    }
+
+    /// The integers and scales the int8 kernels read from each format (`MQ` in `inkling_cuda.cu`,
+    /// dumped by `mq_dump_K`): scale times integer is the CPU's dequantized value, bit for bit,
+    /// for every value of random blocks.
+    #[test]
+    fn ggml_int8_blocks_match_dequantization() {
+        use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+        use GgmlType::*;
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        let n_in = 256 * 16;
+        let mut seed = 11u64;
+        for kind in [Q8_0, Q6_K, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M] {
+            let k = be.gg_kernels(kind).expect("kernels");
+            assert!(!k.mq_dump.is_null(), "{kind}: no mq_dump");
+            let bytes = random_blocks(kind, n_in / kind.block_size(), &mut seed);
+            let m = GgufMatrix::from_bytes(kind, &bytes, 1, n_in).unwrap();
+            let mut want = vec![0f32; n_in];
+            m.dequantize_rows(0, 1, &mut want);
+            let rp = be.upload_bytes(bytes.as_ptr(), bytes.len()).unwrap();
+            let (mut q, mut sc) = (0u64, 0u64);
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut q, n_in * 4) }, 0);
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut sc, n_in / 16 * 4) }, 0);
+            let nb = (n_in / 32) as u32;
+            let mut args = [
+                &rp as *const _ as *mut c_void,
+                &nb as *const _ as *mut c_void,
+                &q as *const _ as *mut c_void,
+                &sc as *const _ as *mut c_void,
+            ];
+            assert!(be.launch(k.mq_dump, (1, 1), 32, &mut args));
+            let mut qi = vec![0i32; n_in];
+            let mut s = vec![0f32; n_in / 16];
+            assert_eq!(unsafe { be.cu.cuCtxSynchronize() }, 0);
+            assert_eq!(unsafe { be.cu.cuMemcpyDtoH_v2(qi.as_mut_ptr() as *mut c_void, q, n_in * 4) }, 0);
+            assert_eq!(
+                unsafe { be.cu.cuMemcpyDtoH_v2(s.as_mut_ptr() as *mut c_void, sc, n_in / 16 * 4) },
+                0
+            );
+            for (i, &w) in want.iter().enumerate() {
+                let got = s[i / 16] * qi[i] as f32;
+                assert!(
+                    got.to_bits() == w.to_bits() || (got == 0.0 && w == 0.0),
+                    "{kind}: value {i} is {} x {} = {got}, the CPU's {w}",
+                    s[i / 16],
+                    qi[i]
+                );
+            }
+            for p in [rp, q, sc] {
+                unsafe { be.cu.cuMemFree_v2(p) };
+            }
         }
     }
 
