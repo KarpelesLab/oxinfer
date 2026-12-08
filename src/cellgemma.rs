@@ -68,6 +68,7 @@ pub fn decoder_names(dir: &Path) -> Vec<String> {
 /// The files of a CellGemma repository fetched beside the transformers checkpoint (from the
 /// sorted names of its listing): every decoder's files, the sample controls and the
 /// knowledge-graph sentences (about 100 MB in all). Empty for any other repository.
+#[cfg(any(feature = "hf", test))]
 pub(crate) fn repo_files(names: &[&str]) -> Vec<String> {
     let decoder = |n: &&&str| {
         n.strip_prefix("decoders/")

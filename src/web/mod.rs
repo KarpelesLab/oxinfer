@@ -711,6 +711,7 @@ pub unsafe extern "C" fn web_sd_generate(
             } else {
                 crate::sd::sched::Sampler::EulerAncestral
             },
+            prompt_syntax: Default::default(),
         };
         let mut progress = |i: usize, n: usize| unsafe { host_progress(i as u32, n as u32) };
         let out = match &st.edit {
