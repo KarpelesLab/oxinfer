@@ -835,6 +835,40 @@ mod tests {
         assert_eq!(out, plain);
     }
 
+    /// An adapter on the n-gram embedding's projections (`layers.N.ple.key_proj` /
+    /// `value_proj`, which AtomicChat's Qwen4 abliteration adapter edits) attaches to them and
+    /// changes the logits.
+    #[test]
+    fn qwen4_ple_lora() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-ple-lora-{}", std::process::id()));
+        super::write_qwen4(&dir, false).unwrap();
+        let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+        let cfg = QwenConfig::load(&dir).unwrap();
+        let h = cfg.hidden_size;
+        let mut m = QwenModel::load(cfg, files, Quant::Bf16).unwrap();
+        let (layer, e) = {
+            let p = m.exp.as_ref().unwrap().ple.as_ref().unwrap();
+            (p.layer, p.e)
+        };
+        let a = toks(24, 5);
+        let base = m.forward(&mut m.new_session(), &a);
+        let ad_dir = dir.join("adapter");
+        let module = crate::lora::PeftModule {
+            key: format!("base_model.model.model.layers.{layer}.ple.value_proj"),
+            a: (0..e).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect(),
+            b: (0..h).map(|i| ((i % 5) as f32 - 2.0) * 0.3).collect(),
+        };
+        let config = serde_json::json!({"r": 1, "lora_alpha": 1, "target_modules": ["value_proj"]});
+        crate::lora::write_peft(&ad_dir, &config, 1, &[module]).unwrap();
+        let mut ad = crate::lora::LoraAdapter::load(&ad_dir).unwrap();
+        ad.set_strength(1.0);
+        assert_eq!(m.attach_lora(&mut ad).unwrap(), 1);
+        let adapted = m.forward(&mut m.new_session(), &a);
+        let diff = base.iter().zip(&adapted).fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+        assert!(diff > 1e-3, "the adapter changed nothing ({diff})");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The n-gram table as FP8 rows with one scale (Qwen/Qwen4-35B-A3B-FP8's layout) gives the
     /// logits of the same table in bf16, bit for bit, over a prompt that reads many of its rows.
     #[test]

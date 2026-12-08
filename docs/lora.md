@@ -16,6 +16,10 @@ model's code path. Two formats are read, for the same families:
 # A GGUF adapter on a GGUF base of the same architecture (strength 1, as llama.cpp's --lora)
 oxinfer --model AtomicChat/Inkling-2-Mini-GGUF:AD-IQ2_M \
   --lora AtomicChat/Inkling-2-Mini-Uncensored-GGUF/Inkling-2-Mini-Uncensored-LoRA.gguf -p "Hello"
+# The same for Qwen4 (rank 1 on every writer, the routed experts and the n-gram embedding's
+# value projection, ple.value_proj)
+oxinfer --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+  --lora AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/Qwen4-35B-A3B-Uncensored-LoRA.gguf -p "Hello"
 # A PEFT folder at strength 0.5 (llama.cpp's --lora-scaled FILE 0.5), and a second adapter
 oxinfer --model Qwen/Qwen3-8B --lora ./my-adapter:0.5 --lora org/other-adapter
 ```

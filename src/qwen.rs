@@ -1424,6 +1424,14 @@ impl<'a> QwenModel<'a> {
             }
             lora_ffn(ad, &mut layer.ffn, &format!("{lp}mlp."), h)?;
         }
+        // Qwen4's n-gram embedding projections (AtomicChat's abliteration adapters edit
+        // `ple.value_proj`, what the n-gram embedding writes to the stream).
+        if let Some(p) = self.exp.as_mut().and_then(|ex| ex.ple.as_mut()) {
+            let lp = format!("layers.{}.ple.", p.layer);
+            let (w, e) = (cfg.hc_count * h, p.e);
+            ad.attach(&mut p.key, &format!("{lp}key_proj"), w, e, None, None)?;
+            ad.attach(&mut p.value, &format!("{lp}value_proj"), h, e, None, None)?;
+        }
         ad.attach(&mut self.lm_head, "lm_head", cfg.vocab_size, h, None, None)?;
         // The MTP layer's modules (`mtp.*`) wait for it (`QwenModel::load_mtp`).
         if let Some(m) = ad.split_mtp() {

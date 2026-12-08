@@ -150,8 +150,8 @@ impl NgramTable<'_> {
 /// The n-gram hash embedding block (`Qwen4ExpTextPLELayer`), before layer `layer`.
 pub(crate) struct Ple<'a> {
     pub layer: usize,
-    key: Lin<'a>,   // [hc * h, e]
-    value: Lin<'a>, // [h, e]
+    pub(crate) key: Lin<'a>,   // [hc * h, e]
+    pub(crate) value: Lin<'a>, // [h, e]
     norm_key: Vec<f32>,
     norm_query: Vec<f32>,
     norm_conv: Vec<f32>,
@@ -168,7 +168,7 @@ pub(crate) struct Ple<'a> {
     eos: u32,
     per_ngram: usize,
     n: usize,
-    e: usize,
+    pub(crate) e: usize,
 }
 
 impl<'a> Ple<'a> {
