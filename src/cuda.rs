@@ -155,6 +155,10 @@ pub(crate) fn gemm_pair() -> bool {
 pub(crate) const GEMMQ_TILES: [(&str, u32, u32, u32, u32, u32); 3] =
     [("", 256, 128, 256, 0, 1), ("s", 128, 128, 256, 0, 1), ("g", 64, 128, 256, 8, 1)];
 
+/// Dynamic shared memory of the grouped experts' int8 GEMM (`gemmqx_K`: the 64 x 128 tile over
+/// groups of 8 steps).
+pub(crate) const GEMMQX_SHMEM: u32 = gemmq_shmem(64, 128, 8);
+
 /// The launch of the int8 GEMM for `n_out` outputs over `rows` rows of `n_in` (`pair`: a gate /
 /// up pair with its activation, `gemmqp*_K`): (kernel, blocks, threads, dynamic shared memory),
 /// or None for a format without one. Always by stream-K, as many blocks as are resident at once
@@ -794,6 +798,9 @@ struct GgKernels {
     /// `gemmhx_K`: the routed experts of a prefill step grouped by expert, a launch for all of
     /// them over the tiles `dmoe_group` lists (null when absent).
     pub(crate) gemmhx: *mut c_void,
+    /// `gemmqx_K`: `gemmhx_K` on int8 (`cuda_gemmq.cu`: rows rounded by `dq8_t`, the formats with
+    /// the int8 GEMM; null for the others), [`GEMMQX_SHMEM`] bytes of dynamic shared memory.
+    pub(crate) gemmqx: *mut c_void,
 }
 
 impl GgKernels {
@@ -1767,6 +1774,12 @@ impl CudaBackend {
                     #[cfg(test)]
                     mq_dump: get(format!("mq_dump_{id}")).unwrap_or(std::ptr::null_mut()),
                     gemmhx: get(format!("gemmhx_{id}")).unwrap_or(std::ptr::null_mut()),
+                    gemmqx: get(format!("gemmqx_{id}"))
+                        .filter(|&f| {
+                            // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+                            unsafe { self.cu.cuFuncSetAttribute(f, 8, GEMMQX_SHMEM as c_int) == 0 }
+                        })
+                        .unwrap_or(std::ptr::null_mut()),
                 })
             }
             Err(e) => {
@@ -5802,7 +5815,10 @@ mod tests {
             for (what, got, tol) in [
                 ("single-token", &r1, if i8 { 3e-2 } else { 1e-4f32 }),
                 ("prefill", &run(&pf, &[13, 8, 40]), 2e-3),
-                ("fast prefill", &run(&fast, &[21, 40]), 1e-2),
+                // (The fast prefill plan rounds x and the activations to int8 for the formats
+                // with the int8 GEMM, `gemmqx_K`: the int8 decode plans' error, measured the same
+                // to the digit on the pairs both take.)
+                ("fast prefill", &run(&fast, &[21, 40]), 3e-2),
             ] {
                 let worst = want.iter().zip(got.iter()).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
                 assert!(

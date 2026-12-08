@@ -1966,6 +1966,15 @@ extern "C" __global__ void dmoe_glu(const float* raw, unsigned short* acth, floa
     acth[e * n + i] = hv;
     dh_flag(__float_as_uint(a * sc) & 0x7fffffffu, flag, top_out);
 }
+// `dmoe_glu` with f32 rows only (the int8 path's: `dq8_t` rounds them and flags what is not
+// finite).
+extern "C" __global__ void dmoe_glu_f(const float* raw, float* actf, unsigned int n, unsigned int gelu) {
+    size_t e = blockIdx.y;
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = raw[e * 2 * n + i], u = raw[e * 2 * n + n + i];
+    actf[e * n + i] = (gelu ? dgelu(g) : g / (1.0f + expf(-g))) * u;
+}
 // y[t] (+)= inv sum_s weight_s d[t k + s] (the down GEMM's rows of h, slots in order; `inv` undoes
 // the activations' scale); grid (blocks of h, tokens), y rows `ys` floats apart.
 extern "C" __global__ void dmoe_comb(const float* d, const float* sel, float* y, unsigned int h, unsigned int k, unsigned int add,

@@ -338,7 +338,7 @@ __device__ __forceinline__ void gq_step(float (&acc)[MT][NT][4], const u8* A, co
 // parts of those blocks, in order.
 template <int BM, int BN, int NTH, int WNW, bool PAIR, int KU>
 __device__ __forceinline__ void gq_finish(const W& w, const W& w2, const GemmQ& p, float (&acc)[BM / (NTH / 32 / WNW) / 16][BN / (8 * WNW)][4],
-                                          u32 m0, u32 n0, bool part, bool open, float* fix, u64 kend) {
+                                          u32 m0, u32 n0, bool part, bool open, float* fix, u64 kend, const u32* map = nullptr) {
     constexpr int WMW = NTH / 32 / WNW, RPW = BM / WMW, MT = RPW / 16, NT = BN / (8 * WNW);
     constexpr int BNE = PAIR ? BN / 2 : BN;
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, c4 = lane & 3;
@@ -400,7 +400,7 @@ __device__ __forceinline__ void gq_finish(const W& w, const W& w2, const GemmQ& 
                 u32 cc = n0 + (PAIR ? wn / 2 : wn) + 8 * nt + 2 * c4 + (q & 1);
                 if (rr < p.rows && cc < p.n_out) {
                     float v = acc[mt][nt][q] * w.f;
-                    float* o = p.y + (u64)rr * p.ys + cc;
+                    float* o = p.y + (u64)(map ? map[rr] : rr) * p.ys + cc;
                     if constexpr (PAIR) {
                         // dglu's: SiLU, or the tanh GELU (mode 1).
                         float act = p.mode ? 0.5f * v * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v))) : v / (1.0f + expf(-v));
@@ -514,8 +514,10 @@ __device__ __forceinline__ void gemmq_body(const W& w, const W& w2, const GemmQ&
 // at once (their latencies overlap: a step with its own loads and barrier is bound by them when
 // its MMAs are few, as in a tile of 64 rows), then the group's steps run back to back. The
 // blocks' shares are of groups [kg0, kg1). Two threads a weight row.
+// `map` (`gemmqx_K`): tile row i reads activation row map[i] / adiv and writes output row map[i].
 template <int K, int BM, int BN, int NTH, int WNW, bool PAIR, int KS>
-__device__ __forceinline__ void gemmg_seg(const W& w, const W& w2, const GemmQ& p, u32 m0, u32 n0, u32 kg0, u32 kg1, float* fix, u64 kend) {
+__device__ __forceinline__ void gemmg_seg(const W& w, const W& w2, const GemmQ& p, u32 m0, u32 n0, u32 kg0, u32 kg1, float* fix, u64 kend,
+                                          const u32* map = nullptr, u32 adiv = 1) {
     constexpr int WMW = NTH / 32 / WNW, RPW = BM / WMW;
     constexpr int MT = RPW / 16, NT = BN / (8 * WNW);
     constexpr int QS = 32 * KS + 16; // bytes per shared row: ldmatrix rows on distinct banks
@@ -533,6 +535,7 @@ __device__ __forceinline__ void gemmg_seg(const W& w, const W& w2, const GemmQ& 
     u32 ar = tid / TPA, ap = tid % TPA;
     bool aok = m0 + ar < p.rows;
     u64 arow = min(m0 + ar, p.rows - 1);
+    if (map) arow = map[arow] / adiv;
     const u8* xq = p.xq + arow * p.n_in;
     const float2* xd = p.xd + arow * nb;
     u32 apos = (ar & ~15u) | ((ar & 7) << 1) | ((ar >> 3) & 1);
@@ -587,7 +590,7 @@ __device__ __forceinline__ void gemmg_seg(const W& w, const W& w2, const GemmQ& 
         for (u32 j = 0; j < jn; j++) gq_step<K, MT, NT>(acc, Aq + 32 * j, Ax + j * BM, Bq + 32 * j, Bx + j * BN, QS, wm, wn, lane);
         __syncthreads();
     }
-    gq_finish<BM, BN, NTH, WNW, PAIR, KS>(w, w2, p, acc, m0, n0, kg0 != 0, kg1 < ng, fix, kend);
+    gq_finish<BM, BN, NTH, WNW, PAIR, KS>(w, w2, p, acc, m0, n0, kg0 != 0, kg1 < ng, fix, kend, map);
 }
 template <int K, int BM, int BN, int NTH, int WNW, bool PAIR, int KS>
 __device__ __forceinline__ void gemmg_body(const W& w, const W& w2, const GemmQ& p, float* fix) {
@@ -601,6 +604,24 @@ __device__ __forceinline__ void gemmg_body(const W& w, const W& w2, const GemmQ&
         gemmg_seg<K, BM, BN, NTH, WNW, PAIR, KS>(w, w2, p, (tile % ntm) * BM, (tile / ntm) * BNE, kg0, kg1, fix, (u64)(tile + 1) * ng);
         k0 += kg1 - kg0;
     }
+}
+
+// The routed experts of a prefill step grouped by expert on int8 (`gemmqx_K`, as `gemmhx_K`:
+// `tiles` their count then (expert, first entry, entries) per tile of at most 64 entries of one
+// expert, `list` the entries by expert; block (n tile, tile) multiplies expert e's matrix by the
+// int8 rows of its entries (`map[i] / adiv`) into the entries' output rows), a whole tile per
+// block over groups of 8 steps (the 64-row tile of `gemmq*_K`).
+template <int K>
+__device__ __forceinline__ void gemmqx_body(const W* tab, GemmQ p, const u32* list, const u32* tiles, u32 adiv) {
+    u32 tile = blockIdx.y;
+    if (tile >= tiles[0]) return;
+    const u32* d = tiles + 1 + 3 * tile;
+    u32 n0 = blockIdx.x * 128;
+    if (n0 >= p.n_out) return;
+    p.rows = d[2];
+    const W w = tab[d[0]];
+    u32 ng = (p.n_in / 32 + 7) / 8;
+    gemmg_seg<K, 64, 128, 256, 4, false, 8>(w, w, p, 0, n0, 0, ng, nullptr, 0, list + d[1], adiv);
 }
 
 // The tiles (`GEMMQ_TILES` in `cuda.rs`): rows x weight rows, threads, warps along the weight
@@ -619,10 +640,13 @@ __device__ __forceinline__ void gemmg_body(const W& w, const W& w2, const GemmQ&
     extern "C" __global__ void __launch_bounds__(NTH, PER) gemmqp##SFX##_##K(W w, W w2, GemmQ p, float* fix) {                   \
         gemmg_body<K, BM, BN, NTH, WNW, true, KS>(w, w2, p, fix);                                                                \
     }
-#define GEMMQ(K)                      \
-    GEMMQ1(K, , 256, 128, 256, 1, 2)  \
-    GEMMQ1(K, s, 128, 128, 256, 1, 2) \
-    GEMMQG(K, g, 64, 128, 256, 1, 4, 8)
+#define GEMMQ(K)                                                                                                                  \
+    GEMMQ1(K, , 256, 128, 256, 1, 2)                                                                                              \
+    GEMMQ1(K, s, 128, 128, 256, 1, 2)                                                                                             \
+    GEMMQG(K, g, 64, 128, 256, 1, 4, 8)                                                                                           \
+    extern "C" __global__ void __launch_bounds__(256) gemmqx_##K(const W* tab, GemmQ p, const u32* list, const u32* tiles, u32 adiv) { \
+        gemmqx_body<K>(tab, p, list, tiles, adiv);                                                                                \
+    }
 #ifdef HAS_8
 GEMMQ(8)
 #endif

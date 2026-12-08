@@ -413,6 +413,10 @@ enum COp {
         /// Prefill plans: the grouped GEMMs (`gemmhx_K`) of the gate / up format and of the down
         /// one (null: none, the steps take `gpair`), over `n_exp` experts.
         gx: (F, F),
+        /// The same on int8 (`gemmqx_K`, with the plan's int8 GEMM: x and the activations
+        /// rounded by `dq8`), or null.
+        gq: (F, F),
+        dq8t: F,
         n_exp: u32,
     },
     /// `Op::PleGate`: a block per stream (`dple_gate`).
@@ -924,6 +928,8 @@ unsafe impl Sync for CudaPlan<'_> {}
 struct MoeBufs {
     group: F,
     glu: F,
+    /// `dmoe_glu_f`: the activations as f32 rows only (the int8 path rounds them).
+    glu_f: F,
     comb: F,
     list: u64,
     tiles: u64,
@@ -1006,6 +1012,13 @@ const MVXQ_SLOTS: usize = 32;
 /// rows a warp).
 fn mvxq_sub(n_in: u32) -> u32 {
     (n_in / 32).next_power_of_two().clamp(4, 32)
+}
+
+/// Whether prefill plans with the int8 GEMM run the grouped experts on it too (`gemmqx_K`);
+/// `OXINFER_CUDA_MOE_I8=0` keeps them on the f16 `gemmhx_K`.
+fn moe_q8_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MOE_I8").map_or(true, |v| v != "0"))
 }
 
 fn moe_group_on() -> bool {
@@ -2550,6 +2563,8 @@ impl CudaBackend {
                                 dq8: std::ptr::null_mut(),
                                 lora: None,
                                 gx: (kb.gemmhx, kb.gemmhx),
+                                gq: (std::ptr::null_mut(), std::ptr::null_mut()),
+                                dq8t: std::ptr::null_mut(),
                                 n_exp: n as u32,
                             });
                             continue;
@@ -2634,6 +2649,13 @@ impl CudaBackend {
                                 } else {
                                     (std::ptr::null_mut(), std::ptr::null_mut())
                                 },
+                                gq: if gemm_i8 && pf && moe_q8_on() && !kgk.gemmqx.is_null() && !kdk.gemmqx.is_null() && n <= 1024 {
+                                    gemm_in_max = gemm_in_max.max(ex.h);
+                                    (kgk.gemmqx, kdk.gemmqx)
+                                } else {
+                                    (std::ptr::null_mut(), std::ptr::null_mut())
+                                },
+                                dq8t: kgk.dq8_t,
                                 n_exp: n as u32,
                             });
                             continue;
@@ -2994,6 +3016,7 @@ impl CudaBackend {
                 Some((list, tiles, raw, acth, d)) => Some(MoeBufs {
                     group: self.func("dmoe_group")?,
                     glu: self.func("dmoe_glu")?,
+                    glu_f: self.func("dmoe_glu_f")?,
                     comb: self.func("dmoe_comb")?,
                     list: arena + list as u64,
                     tiles: arena + tiles as u64,
@@ -3703,6 +3726,8 @@ impl CudaPlan<'_> {
             gelu,
             add,
             gx: (gxg, gxd),
+            gq: (gqg, gqd),
+            dq8t,
             n_exp,
             act,
             ref lora,
@@ -3723,7 +3748,9 @@ impl CudaPlan<'_> {
             }
             None => None,
         };
-        let actf = if dn.is_some() { act.a } else { 0 };
+        // The int8 path (`gemmqx_K`): the activations as f32 in the op's rows, then rounded.
+        let q8 = !gqg.is_null() && self.q8x.0 != 0 && (act.ts / 4) as u32 == k * inter && h <= pf.xh_n;
+        let actf = if dn.is_some() || q8 { act.a } else { 0 };
         if pf.half.is_null() || h > pf.xh_n || !h.is_multiple_of(32) || !inter.is_multiple_of(32) {
             return None;
         }
@@ -3763,6 +3790,60 @@ impl CudaPlan<'_> {
         // combination undoes; the tokens' rows (normed) stay unscaled.
         let (sc, top) = (self.rscale_of(self.cur_op.get()), self.top_of(pf, self.cur_op.get()));
         let (one_f, inv, no_top) = (1f32, 1.0 / sc, 0u64);
+        if q8 {
+            // x's rows and the activations' (one per entry, in the f16 rows' room: int8 values
+            // then their blocks' scales) rounded to int8, the GEMMs over them.
+            let ((xq, xd), (aq, nent)) = (self.q8x, (acth, tt * k));
+            let ad = aq + (nent * inter) as u64;
+            let q = |xq: u64, xd: u64, y: u64, n_in: u32, n_out: u32, ys: u32| super::GemmQ {
+                xq,
+                xd,
+                y,
+                st: 0,
+                flag: 0,
+                n_in,
+                n_out,
+                rows: 0,
+                ys,
+                mode: 0,
+                seq: 0,
+            };
+            let shm = super::GEMMQX_SHMEM;
+            let gu = |tab: u64, y: u64, n_out: u32| {
+                let p = q(xq, xd, y, h, n_out, 2 * inter);
+                be.launch_shm(gqg, (n_out.div_ceil(128), maxt, 1), 256, shm, &mut args![tab, p, list, tiles, k])
+            };
+            let pd = q(aq, ad, d, inter, h, h);
+            return Some(
+                be.launch(m.group, (1, 1), 1024, &mut args![sa, ss, tt, k, n_exp, bm, list, tiles])
+                    && be.launch(dq8t, ((h / 32).div_ceil(8), tt), 256, &mut args![xa, h, xs, xq, xd, flag])
+                    && if tab_u == tab_g {
+                        gu(tab_g, raw, 2 * inter)
+                    } else {
+                        gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
+                    }
+                    && be.launch(m.glu_f, (inter.div_ceil(256), nent), 256, &mut args![raw, actf, inter, gelu])
+                    && be.launch(
+                        dq8t,
+                        ((inter / 32).div_ceil(8), nent),
+                        256,
+                        &mut args![actf, inter, inter, aq, ad, flag],
+                    )
+                    && be.launch_shm(gqd, (h.div_ceil(128), maxt, 1), 256, shm, &mut args![tab_d, pd, list, tiles, one])
+                    && be.launch(m.comb, (h.div_ceil(256), tt), 256, &mut args![d, sa, ya, h, k, add, ss, ys, one_f])
+                    && dn.is_none_or(|(l, (a, bt, sc, r))| {
+                        let (ua, us, sp, as_) = (l.u.a, st(l.u), l.str.a, k * inter);
+                        let (a, bt, sc) = (a.a, bt.a, sc.a);
+                        be.launch3(l.down, (r, k, tt), 128, &mut args![a, actf, ua, sa, inter, r, inter, as_, us, ss])
+                            && be.launch3(
+                                l.up,
+                                (h.div_ceil(256), 1, tt),
+                                256,
+                                &mut args![ua, bt, sc, sp, sa, ya, h, r, k, us, ss, ys],
+                            )
+                    }),
+            );
+        }
         Some(
             be.launch(m.group, (1, 1), 1024, &mut args![sa, ss, tt, k, n_exp, bm, list, tiles])
                 && be.launch(

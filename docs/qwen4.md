@@ -719,6 +719,43 @@ rows are each round's best):
   are first touched); generate's prefill hands the model 2048 tokens a call, so gathering the
   next step's rows during a step had nothing to overlap (tried: no change), and was dropped.
 
+**The grouped experts on int8** (the same binary with `OXINFER_CUDA_MOE_I8=0` / default, run in
+turn, two rounds; tok/s):
+
+| | | pp512 | pp4096 |
+|---|---|---:|---:|
+| UD-Q4_K_M | f16 grouped GEMMs (`gemmhx_K`) | 6460 / 6535 | 10538 / 10586 |
+| | int8 grouped GEMMs (`gemmqx_K`) | **7431 / 7314** | **11335 / 11342** |
+| | llama.cpp (round 1) | 6614 | 8853 |
+| GSQ-RCO IQ2_S | f16 | 5845 / 5823 | 9229 / 9213 |
+| | int8 | **6101 / 6088** | **9573 / 9537** |
+| | llama.cpp (round 1) | 5598 | 7353 |
+
+- Prefill plans that take the int8 GEMM for their dense matrices (`gemmq_K`, the default unless
+  `prefill_gemm` is exact) now run the routed experts' grouped GEMMs on it too: the step's
+  token rows rounded once (`dq8_t`), `gemmqx_K` (the 64 x 128 tile of `gemmq*_K` over groups of
+  8 steps, its activation rows read through the entry list and its outputs written to the
+  entries' rows, as `gemmhx_K` does) for the gate / up matrices, the activations as f32 rows
+  (`dmoe_glu_f`) rounded per entry, `gemmqx_K` for the down matrices. Formats with the int8 GEMM
+  (Q4_K, Q5_K, Q6_K, Q8_0, Q3_K, IQ4_XS, IQ4_NL, IQ3_S, IQ3_XXS) take it, the others keep
+  `gemmhx_K` (GSQ-RCO's IQ2 and IQ1 layers; its IQ3 ones gain). The experts of a 2048-token
+  step 57 -> 44 ms (UD-Q4_K_M). `OXINFER_CUDA_MOE_I8=0` keeps the f16 GEMMs.
+  `ggml_experts_match_definition`'s fast prefill plan now runs it (within 3e-2 of the largest
+  output of the f64 definition, as the int8 decode plans: its largest errors, 0.7-1.2% where the
+  f16 GEMMs' were 0.05%, are the int8 decode kernels' to the digit on the format pairs both
+  take, two separate implementations of the same rounding). Against the CPU path (`pf_check`, KL over the top 20 at the last
+  prompt position, f16 -> int8): IQ2_S 600 / 2100 / 5000 tokens 1.8e-5 / 3.1e-4 / 1.7e-4 ->
+  1.7e-5 / 2.7e-4 / 1.2e-4; UD-Q4_K_M 6.8e-5 / -8e-4 / 1.4e-4 -> 2.4e-5 / 3.7e-3 / 7.4e-5 (the
+  restricted KL can go below zero); the greedy continuations follow the CPU's as far as near
+  ties allow (32 / 10 / 5 -> 32 / 10 / 32 of 32 tokens on IQ2_S; 18 / 32 / 24 -> 18 / 32 / 3 on
+  UD-Q4_K_M, which splits at a near tie at 5000).
+
+On the DGX Spark (as above, two rounds; "before" master `9d5ee8e`, with the int8 decode
+experts, "after" it plus the staged QSA scores, the Gated DeltaNet loads ahead, which its plans
+do not take there (`dgdn_seqb`), and the int8 grouped experts): UD-Q4_K_M pp512 1754 / 1801 ->
+1969 / 1927, pp4096 2028 / 2161 -> 2311 / 2280; IQ2_S pp512 1694 / 1652 -> 1675 / 1683, pp4096
+2007 / 1974 -> 2065 / 2043.
+
 The decoded token is now mostly launches: 1406 kernels a token in one CUDA graph (40 MoE layers,
 each with its norms, hyper-connection mixes and writes, routers and top-k as separate kernels),
 most of 2-6 us; the recurrent states already stay on the device between tokens (a step's states
