@@ -559,6 +559,8 @@ jobs, load average around 100 of 192 threads, the GPU otherwise idle); "before" 
 | | routers 8 tokens a weight read | 3834 | 7075 | |
 | | plans' setup once | 5475 | 7844 | 166.5 |
 | | write weights with the down projections | 5878 | 8511 | 183.5 |
+| | experts' down sums a warp per slot | 6046 | 7960 | 185.4 |
+| | streams copied out only for MTP | 6344 | 9009 | |
 | GSQ-RCO IQ2_S | before | 3354 | 4624 | 169.2 |
 | | QSA attention on the tensor cores | 3511 | 6132 | 168.4 |
 | | routers 8 tokens a weight read | 3540 | 6171 | |
@@ -611,6 +613,11 @@ matvecs 20, the selection 3 / 19, the element-wise ops 12 / 27.
   (the 600-token `pf_check` file, prompt and 32 greedy steps, byte for byte the same). The
   experts' device time a token 1.23 -> 0.97 ms (`OXINFER_CUDA_DECODE_TRACE=3`), decoding
   183.5 -> 185.4 tok/s (the host's load moves this by a few tok/s between runs).
+- **The residual streams copied out only for MTP.** Prefill steps copied every position's
+  residual streams to the host (`ExpSession::last_wide`, 64 MB a 2048-token step, ~20 ms), which
+  only the MTP head reads; now only when it does (`MtpDecoder` sets `want_wide`). A step's
+  results 21 -> 1-5 ms. pp512 6046 -> 6344, pp4096 7960 -> 9009 tok/s (with `mtp=1` the prompt
+  still takes them: pp512 3251, the MTP layer's own pass over the prompt included).
 
 ### DGX Spark (GB10)
 

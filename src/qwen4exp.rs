@@ -382,6 +382,10 @@ pub struct ExpSession {
     /// The residual streams (`[t, hc * h]`) after the last layer of the last forward (what the MTP
     /// head reads).
     pub(crate) last_wide: Vec<f32>,
+    /// Whether GPU prefill passes copy every position's residual streams into `last_wide` (an MTP
+    /// head reads them: `crate::qwen_mtp::MtpDecoder` sets it; 64 MB a 2048-token step), else
+    /// they leave it empty.
+    pub(crate) want_wide: bool,
 }
 
 impl ExpSession {
@@ -503,6 +507,7 @@ impl<'a> Exp<'a> {
             w,
             ple_layer: self.ple.as_ref().map(|p| p.layer),
             last_wide: Vec::new(),
+            want_wide: false,
         }
     }
 }
@@ -2520,7 +2525,9 @@ impl<'a> QwenModel<'a> {
             es.toks.push(if img { cfg.image_token_id.unwrap_or(tk) } else { tk });
         }
         let mut hidden = vec![0f32; t * h];
-        let mut wide = vec![0f32; t * w];
+        // (The residual streams of every position only for an MTP head reading them.)
+        let want_wide = sess.exp.as_ref().is_some_and(|e| e.want_wide);
+        let mut wide = vec![0f32; if want_wide { t * w } else { 0 }];
         let mut c = 0;
         while c < t {
             let m = n.min(t - c);
@@ -2548,7 +2555,7 @@ impl<'a> QwenModel<'a> {
                         hidden: &mut hidden[c * h..(c + m) * h],
                         logits: None,
                         params: None,
-                        capture: Some(&mut wide[c * w..(c + m) * w]),
+                        capture: want_wide.then(|| &mut wide[c * w..(c + m) * w]),
                         scratch: false,
                         states_kept: false,
                     },
@@ -2578,8 +2585,10 @@ impl<'a> QwenModel<'a> {
             hidden.extend_from_slice(&hs);
             let es = sess.exp.as_mut().unwrap();
             let tail = std::mem::take(&mut es.last_wide);
-            wide.truncate(c * w);
-            wide.extend_from_slice(&tail);
+            if want_wide {
+                wide.truncate(c * w);
+                wide.extend_from_slice(&tail);
+            }
         }
         sess.exp.as_mut().unwrap().last_wide = wide;
         Some(hidden)

@@ -1349,6 +1349,10 @@ impl<'m> MtpDecoder<'m> {
                 .map(|(p, e)| (p - start, e.as_slice()))
                 .collect();
             start = end;
+            // (Qwen4-Exp: the residual streams of every position, which the layer reads.)
+            if let Some(e) = self.sess.exp.as_mut() {
+                e.want_wide = true;
+            }
             let hs = self.model.forward_hidden_mm(&mut self.sess, c, &local);
             self.pend_h.extend_from_slice(self.model.mtp_hidden(&self.sess, &hs));
             self.pend_t.extend_from_slice(&c[1..]);
