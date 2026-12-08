@@ -2623,6 +2623,43 @@ What is left on this GPU:
 - A newer llama.cpp was not built (no CMake on the machine); the Homebrew build does not load
   `qwen4exp` or Inkling-2.
 
+#### Metal round 3 on the M3 Ultra (December 9)
+
+The same Mac, otherwise idle, under `caffeinate -d -i -u`; "before" is master before the round
+(`a258c85`), alternated run by run. Details in each model's page.
+
+| | before | after |
+|---|---|---|
+| Qwen4-35B-A3B UD-Q4_K_M pp512 / pp4096 (`parity_bench`) | 1779-1782 / 2182 | 2059-2063 / 2336 |
+| the same, IQ2_S pp512 / pp2048 | 1777 / 2240 | 2055 / 2404 |
+| UD-Q4_K_M `--mtp`, prose (CLI, 128 tokens) | 83.9-87.2 | 95.3-96.0 |
+| UD-Q4_K_M `--mtp`, code | 129.9 | 135.2 |
+| Unlimited-SVG, 512 x 512 picture: image encoder / whole run | 2.59-2.69 / 5.6-6.8 s | 1.43-1.44 / 4.4-4.5 s |
+
+- [qwen4.md](qwen4.md#metal): split-K GEMMs for narrow outputs (the hyper-connections' 256 x
+  8192 down projections 29 -> 14 ms a 512-token step), Gated DeltaNet's prefill rule on 16 lanes
+  a state column (27 -> 15 ms), expert segments padded to 8 rows with 24- and 8-token last tiles
+  (95 -> 82 ms); one-token verification passes read the n-gram rows in place.
+- [unlimited-svg.md](unlimited-svg.md#speed-and-memory): SAM's global attention on the GPU.
+- [inkling.md](inkling.md#speed): the SIMD-group prefill's reply parting from the CPU's is the
+  drift of half operands (KL 9.5e-4 against the GPU's own f32 passes, which are as far from the
+  CPU as it is), not a fault.
+
+What is left on this GPU:
+
+- **Qwen4 prefill** (512 tokens, 254 ms of GPU time): the routed experts' grouped GEMMs 82 ms
+  (each expert's weights dequantized for ~16 rows), the dense GEMMs at 15-21 TFLOP/s, the 8192 x
+  256 up projections 10.5 ms, the rule 14.7 ms (still token by token: a chunked form would turn
+  it into matrix products).
+- **Qwen4 decoding**: 601 stages a step, unchanged this round (the GDN conv into its rule, the
+  router's top-k into the experts, the shared expert's down projection with the routed sum).
+- **MTP on prose**: a one-token pass 10 ms against a plain step's 9.6, and the MTP layer's
+  catching up before each probe.
+- **Unlimited-SVG**: the rest of the encoder (1.4 s: the linear layers as per-op GPU matmuls with
+  their copies, CLIP's 24 blocks, the norms and GELUs on the CPU).
+- **Cohere**: unchanged this round (the cross-attention keys on the host, one pass per encoder
+  chunk).
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
