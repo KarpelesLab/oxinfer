@@ -193,6 +193,30 @@ jobs), bf16 weights, the K562 MYC prediction above:
 | CPU (96 threads) | 266 tok/s | 14 tok/s |
 
 A prediction is about half prompt, half list: 27 s on CUDA for this one. Lists can run to the
-8192-token limit (the Tahoe example: 4096 genes, 88 s of decoding at 93 tok/s). The CUDA prefill keeps
-the GPU at 15-20% (the prefill plan is built and used); it is the Gemma 4 E4B path, not anything
-of CellGemma's, and is where a prediction's time could be cut.
+8192-token limit (the Tahoe example: 4096 genes, 88 s of decoding at 93 tok/s). The CUDA prefill
+in that table kept the GPU at 15-20%: every step of the prefill plan was declined and ran on the
+CPU (below), which is fixed since.
+
+**Prompts on CUDA (December 9).** Gemma 4 E4B's MLP products reach 1.6e6 (the first layer's
+GELU(gate) times up), past f16's range, and the fast prefill GEMMs take their inputs as f16 rows:
+every prompt step was declined ("an activation outside the GEMMs' range", `OXINFER_GPU_PLAN_DEBUG=1`)
+and the CPU path ran it. Now a declined step records, for each GEMM whose input went past the
+range, its largest value; that GEMM's f16 rows become its input times a power of two that brings
+the largest value under 16384 (its outputs times the inverse, through the weights' factor:
+exact), and the step runs again (nothing of the declined step is kept). The scales stay with the
+plan: the first steps learn them (19 of E4B's GEMM inputs over the first three prompts, scales 2^-11 to 2^-2), later
+steps run once. Inputs that stay in range are converted as before (scale 1, the same bits); the
+f16 rows are clamped to f16's range, so a step past it stays finite and every input past the
+range is measured in the same step. Applies to every model on the fast prefill plans.
+
+One DGX Spark (GB10, sm_121, unified memory), the machine's cluster server idle, `parity_bench
+google/cellgemma-e4b device=cuda lookup=0 draft=none`, warm, best of 3, tok/s:
+
+| | pp512 | pp4096 | tg128 |
+|---|---:|---:|---:|
+| before | 134 | 134 | 24.2 |
+| after | **1493** | **994** | 24.2 |
+
+Decoding reads the 9.4 GB of bf16 weights a token (about 220 GB/s here): `--quant q8` halves
+that. A 1292-token chat prompt: the last position's logits within 7.4e-3 of the CPU path's (KL
+6e-11), and the 48 greedy tokens after it the CPU's, token for token.

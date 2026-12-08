@@ -582,9 +582,22 @@ extern "C" __global__ void dnorm(const float* x, float* out, const float* w, DNP
     }
 }
 
+// The f16 rows of the fast GEMMs' inputs: v times the GEMM's input scale `sc` (a power of two, 1
+// unless the plan measured that input out of f16's range: `dhalf_t`), clamped to f16's range so
+// that a step past it stays finite. A value past the range sets *flag (the step is declined) and
+// raises *top (that GEMM's largest scaled magnitude, as bits) for the host to pick the scale.
+__device__ __forceinline__ float dh_in(float v, float sc) { return fminf(fmaxf(v * sc, -65504.f), 65504.f); }
+__device__ __forceinline__ void dh_flag(unsigned int top, unsigned int* flag, unsigned int* top_out) {
+    if (top >= 0x47000000u) {
+        *flag = 1u;
+        if (top_out) atomicMax(top_out, top);
+    }
+}
+
 // `dnorm` (a row per block) that also writes its rows as f16 for the next GEMM (`xh`, rows of
 // p.n halves, the values `dhalf_t` would make of them) and sets *flag as `dhalf_t` does.
-extern "C" __global__ void dnorm_h(const float* x, float* out, const float* w, DNP p, unsigned short* xh, unsigned int* flag) {
+extern "C" __global__ void dnorm_h(const float* x, float* out, const float* w, DNP p, unsigned short* xh, unsigned int* flag, float sc,
+                                   unsigned int* top_out) {
     __shared__ float red[32];
     const float* xr = x + (size_t)blockIdx.x * p.x_stride;
     float* o = out + (size_t)blockIdx.x * p.o_stride;
@@ -599,11 +612,11 @@ extern "C" __global__ void dnorm_h(const float* x, float* out, const float* w, D
         if (p.add) v += o[i];
         o[i] = v;
         unsigned short hv;
-        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hv) : "f"(v));
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hv) : "f"(dh_in(v, sc)));
         h[i] = hv;
-        top = max(top, __float_as_uint(v) & 0x7fffffffu);
+        top = max(top, __float_as_uint(v * sc) & 0x7fffffffu);
     }
-    if (top >= 0x47000000u) *flag = 1u;
+    dh_flag(top, flag, top_out);
 }
 
 // ---- x = (x + rmsnorm(y) * wy) * scale, then with has_next out = rmsnorm(x) * wn. One block.
@@ -1356,7 +1369,7 @@ extern "C" __global__ void dglu_t(const float* g, const float* u, float* out, un
 // `dglu_t` that also writes its rows as f16 for the next GEMM (`xh`, rows of n halves) and sets
 // *flag, as `dnorm_h`.
 extern "C" __global__ void dglu_th(const float* g, const float* u, float* out, unsigned int n, unsigned int gelu, unsigned int gs,
-                                   unsigned int us, unsigned int os, unsigned short* xh, unsigned int* flag) {
+                                   unsigned int us, unsigned int os, unsigned short* xh, unsigned int* flag, float sc, unsigned int* top_out) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     size_t t = blockIdx.y;
     if (i >= n) return;
@@ -1364,9 +1377,9 @@ extern "C" __global__ void dglu_th(const float* g, const float* u, float* out, u
     float v = (gelu ? dgelu(a) : a / (1.0f + expf(-a))) * u[t * us + i];
     out[t * os + i] = v;
     unsigned short hv;
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hv) : "f"(v));
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hv) : "f"(dh_in(v, sc)));
     xh[t * n + i] = hv;
-    if ((__float_as_uint(v) & 0x7fffffffu) >= 0x47000000u) *flag = 1u;
+    dh_flag(__float_as_uint(v * sc) & 0x7fffffffu, flag, top_out);
 }
 
 // `dew` per token; grid (blocks of n, tokens).
@@ -1815,18 +1828,20 @@ extern "C" __global__ void dgdn_out_t(const float* z, float* out, const float* c
 // The fast prefill GEMM's input (`gemmh_K`): the step's rows (n floats each, xs apart; grid
 // (blocks, tokens)) as f16 rows of n, with dguard_t's check (f16 holds up to 65504; the same
 // bound as the split GEMM keeps the declined steps alike).
-extern "C" __global__ void dhalf_t(const float* x, unsigned int n, unsigned int xs, unsigned short* xh, unsigned int* flag) {
+// `sc` and `top_out`: see `dh_in`; the GEMM multiplies its outputs by 1 / sc.
+extern "C" __global__ void dhalf_t(const float* x, unsigned int n, unsigned int xs, unsigned short* xh, unsigned int* flag, float sc,
+                                   unsigned int* top_out) {
     const float* r = x + (size_t)blockIdx.y * xs;
     unsigned int* o = (unsigned int*)(xh + (size_t)blockIdx.y * n);
     unsigned int top = 0u;
     for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; 2 * i < n; i += gridDim.x * blockDim.x) {
-        float a = r[2 * i], b = r[2 * i + 1];
+        float a = r[2 * i] * sc, b = r[2 * i + 1] * sc;
         top = max(top, max(__float_as_uint(a) & 0x7fffffffu, __float_as_uint(b) & 0x7fffffffu));
         unsigned int h;
-        asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(h) : "f"(a), "f"(b));
+        asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(h) : "f"(dh_in(a, 1.f)), "f"(dh_in(b, 1.f)));
         o[i] = h;
     }
-    if (top >= 0x47000000u) *flag = 1u;
+    dh_flag(top, flag, top_out);
 }
 
 // ---- The GEMMs of a prefill plan take their inputs as pairs of f16 halves: sets *flag when a

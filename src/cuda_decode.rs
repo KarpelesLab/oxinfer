@@ -724,6 +724,13 @@ pub(super) struct CudaPlan<'b> {
     /// The input (address, width) of the op after the one launching, when it is a GEMM: a norm or
     /// GLU writing that input writes its f16 rows too (`dnorm_h`, `dglu_th`) and sets `xh_last`.
     xh_next: std::cell::Cell<(u64, u32)>,
+    /// The fast GEMMs' input scales ([`CudaPlan::rescale`]), one per op (the GEMM's; 1 until an
+    /// input of it was measured out of f16's range), the scale of the rows `xh_last` holds, the
+    /// op launching, and whether a declined step raised a scale (it is then run again).
+    rscale: Vec<std::cell::Cell<f32>>,
+    xh_scale: std::cell::Cell<f32>,
+    cur_op: std::cell::Cell<usize>,
+    rescaled: std::cell::Cell<bool>,
     /// Single-token steps as a CUDA graph (one launch instead of a few hundred): the instantiated
     /// graph with what it was recorded for (the ops run and the session's device buffers), made
     /// again when that changes; the last [`GRAPHS`] of them (an MTP layer's rows alternate between
@@ -819,6 +826,9 @@ struct PfFuncs {
     xh_n: u32,
     norm_h: F,
     glu_h: F,
+    /// A word per op: the largest scaled magnitude of a fast GEMM's input past f16's range (as
+    /// bits; 0 when within), written by `dhalf_t` / `dnorm_h` / `dglu_th` ([`CudaPlan::rescale`]).
+    tops: u64,
     /// The stream-K GEMMs' scratch ([`super::gemmh_fix_floats`], [`super::gemmq_fix_floats`]).
     fix: u64,
     /// The int8 GEMM (`gemmq_K`, [`super::gemm_i8`]) over the rows of [`CudaPlan::q8x`]: its
@@ -2468,6 +2478,7 @@ impl CudaBackend {
         // The fast prefill GEMM's f16 input rows.
 
         let xh_off = region(if fast_gemm { gemm_in_max * tokens * 2 } else { 4 });
+        let tops_off = region(4 * ops.len().max(1));
         let fix_off = region(if fast_gemm {
             super::gemmh_fix_floats().max(if gemm_i8 { super::gemmq_fix_floats() } else { 0 }) * 4
         } else {
@@ -2589,6 +2600,7 @@ impl CudaBackend {
                 .chain([usize::MAX])
                 .chain(g.states.iter().copied())
                 .fold(0xcbf29ce484222325u64, |h, v| (h ^ v as u64).wrapping_mul(0x100000001b3));
+        let ops_len = ops.len();
         Some(CudaPlan {
             be: self,
             id: PLAN_ID.fetch_add(1, Ordering::Relaxed),
@@ -2640,6 +2652,10 @@ impl CudaBackend {
             q8_last: Default::default(),
             xh_last: Default::default(),
             xh_next: Default::default(),
+            rscale: (0..ops_len).map(|_| std::cell::Cell::new(1.0)).collect(),
+            xh_scale: std::cell::Cell::new(1.0),
+            cur_op: Default::default(),
+            rescaled: Default::default(),
             graph: Default::default(),
             graph_off: std::cell::Cell::new(std::env::var("OXINFER_CUDA_GRAPH").is_ok_and(|v| v == "0")),
             ran: AtomicBool::new(false),
@@ -2702,6 +2718,7 @@ impl CudaBackend {
                     half: if fast_gemm { self.func("dhalf_t")? } else { std::ptr::null_mut() },
                     xh: arena + xh_off as u64,
                     xh_n: gemm_in_max as u32,
+                    tops: arena + tops_off as u64,
                     norm_h: if fast_gemm { self.func("dnorm_h")? } else { std::ptr::null_mut() },
                     glu_h: if fast_gemm { self.func("dglu_th")? } else { std::ptr::null_mut() },
                     fix: arena + fix_off as u64,
@@ -3481,7 +3498,8 @@ impl CudaPlan<'_> {
                     return Some(ok);
                 }
                 if !pf.half.is_null() {
-                    // The fast GEMM: the rows as f16 once, then 128 x 128 tiles.
+                    // The fast GEMM: the rows as f16 once (times the input's scale, which the
+                    // outputs undo), then 128 x 128 tiles.
                     let xh = pf.xh;
                     let p = super::GemmH {
                         xh,
@@ -3496,13 +3514,21 @@ impl CudaPlan<'_> {
                     let key = (xa, xs, n_in, tt);
                     let fresh = self.xh_last.get() == key;
                     self.xh_last.set(key);
+                    let (sc, top) = (self.rscale_of(self.cur_op.get()), self.top_of(pf, self.cur_op.get()));
+                    if !fresh {
+                        self.xh_scale.set(sc);
+                    }
+                    let mut w = w;
+                    // (1 / 1 leaves the factor's bits: a GEMM whose input stays in range is
+                    // unchanged.)
+                    w.f /= self.xh_scale.get();
                     return Some(
                         (fresh
                             || be.launch(
                                 pf.half,
                                 ((n_in / 2).div_ceil(256).min(8), tt),
                                 256,
-                                &mut args![xa, n_in, xs, xh, flag],
+                                &mut args![xa, n_in, xs, xh, flag, sc, top],
                             ))
                             && if let Some((f, g, threads, bm, bn, shm)) = super::gemmh_stream_k(&k, n_out, tt, n_in, w.rb) {
                                 let fix = pf.fix;
@@ -3546,7 +3572,10 @@ impl CudaPlan<'_> {
                     let (xh, flag) = (pf.xh, pf.flag);
                     // The f16 rows the GEMM's `dhalf_t` would make (`xh_last`'s key as its).
                     self.xh_last.set((out, p.o_stride, p.n, tt));
-                    be.launch(pf.norm_h, (tt, 1), threads, &mut args![x, out, w, p, xh, flag])
+                    let next = self.cur_op.get() + 1;
+                    let (sc, top) = (self.rscale_of(next), self.top_of(pf, next));
+                    self.xh_scale.set(sc);
+                    be.launch(pf.norm_h, (tt, 1), threads, &mut args![x, out, w, p, xh, flag, sc, top])
                 } else {
                     be.launch(f, (tt, 1), threads, &mut args![x, out, w, p])
                 }
@@ -3556,11 +3585,14 @@ impl CudaPlan<'_> {
                 if self.feeds_gemm(pf, oa, n, t) {
                     let (xh, flag) = (pf.xh, pf.flag);
                     self.xh_last.set((oa, os, n, tt));
+                    let next = self.cur_op.get() + 1;
+                    let (sc, top) = (self.rscale_of(next), self.top_of(pf, next));
+                    self.xh_scale.set(sc);
                     be.launch(
                         pf.glu_h,
                         (n.div_ceil(256), tt),
                         256,
-                        &mut args![ga, ua, oa, n, gelu, gs, us, os, xh, flag],
+                        &mut args![ga, ua, oa, n, gelu, gs, us, os, xh, flag, sc, top],
                     )
                 } else {
                     be.launch(pf.glu, (n.div_ceil(256), tt), 256, &mut args![ga, ua, oa, n, gelu, gs, us, os])
@@ -4208,9 +4240,55 @@ impl CudaPlan<'_> {
 }
 
 impl CudaPlan<'_> {
+    /// The input scale of the fast GEMM of op `i` (1 past the ops).
+    fn rscale_of(&self, i: usize) -> f32 {
+        self.rscale.get(i).map_or(1.0, |c| c.get())
+    }
+
+    /// The word of `PfFuncs::tops` for op `i` (0: none).
+    fn top_of(&self, pf: &PfFuncs, i: usize) -> u64 {
+        if i < self.rscale.len() { pf.tops + 4 * i as u64 } else { 0 }
+    }
+
+    /// After a step declined for a GEMM input out of f16's range: each fast GEMM whose input
+    /// went past it (by finite values) takes a power-of-two scale bringing its largest value
+    /// to at most 16384 (its f16 rows are its input times the scale, its outputs times the
+    /// inverse: exact), and the step is to be run again (`rescaled`). Gemma 4's MLP products
+    /// reach 1.6e6 (E4B's first layer); without this every prompt step was declined and ran on
+    /// the CPU. Returns whether a scale changed.
+    fn rescale(&self, pf: &PfFuncs) -> bool {
+        let n = self.rscale.len();
+        let mut tops = vec![0u32; n];
+        if n == 0 || unsafe { self.be.cu.cuMemcpyDtoH_v2(tops.as_mut_ptr() as *mut c_void, pf.tops, n * 4) } != 0 {
+            return false;
+        }
+        let mut changed = false;
+        for (c, &b) in self.rscale.iter().zip(&tops) {
+            if b == 0 || b >= 0x7f80_0000 {
+                continue;
+            }
+            // The largest scaled value, then the power of two that brings it under 2^14.
+            let e = (f32::from_bits(b) / 16384.0).log2().ceil().max(1.0) as i32;
+            let s = c.get() * (2f32).powi(-e);
+            if s > 0.0 && s.is_normal() {
+                c.set(s);
+                changed = true;
+            }
+        }
+        if changed {
+            debug(&format!(
+                "a GEMM input past f16's range: {} input scale(s) now {:?}",
+                tops.iter().filter(|&&b| b != 0 && b < 0x7f80_0000).count(),
+                self.rscale.iter().map(|c| c.get()).filter(|&s| s != 1.0).collect::<Vec<_>>()
+            ));
+        }
+        changed
+    }
+
     /// Before op `i` of a step over `ops[..end]` launches: the rounded / converted rows of x kept
     /// from the matvec before it hold only across consecutive matvecs.
     fn before_op(&self, i: usize, end: usize) {
+        self.cur_op.set(i);
         if !matches!(self.ops[i], COp::Gmv { .. } | COp::Gmv3 { .. }) {
             self.q8_last.set(Default::default());
             self.xh_last.set(Default::default());
@@ -4658,7 +4736,7 @@ impl CudaPlan<'_> {
             dst += (self.tokens * 2 * half * 4) as u64;
         }
         if let Some(pf) = &self.pf
-            && !be.htod(pf.flag, &[0u32])
+            && !(be.htod(pf.flag, &[0u32]) && be.htod(pf.tops, &vec![0u32; self.rscale.len().max(1)]))
         {
             return false;
         }
@@ -4888,6 +4966,9 @@ impl CudaPlan<'_> {
             let mut flag = 1u32;
             if unsafe { be.cu.cuMemcpyDtoH_v2(&mut flag as *mut u32 as *mut c_void, pf.flag, 4) } != 0 || flag != 0 {
                 debug(&format!("step of {t} token(s) declined: an activation outside the GEMMs' range"));
+                if self.rescale(pf) {
+                    self.rescaled.set(true);
+                }
                 // Copies queued for the states must not land in the pinned buffer later.
                 if !self.copy_stream.is_null() {
                     unsafe { be.cu.cuStreamSynchronize(self.copy_stream) };
@@ -5038,8 +5119,34 @@ impl DecodePlan for CudaPlan<'_> {
         ok
     }
 
-    fn step(&self, slot: &mut Slot, s: Step) -> bool {
-        let ok = self.step_at(slot, s);
+    fn step(&self, slot: &mut Slot, mut s: Step) -> bool {
+        // A step declined for a GEMM input past f16's range runs again with that input scaled
+        // ([`CudaPlan::rescale`]; nothing of the declined step was kept), a few times at most.
+        let mut ok = false;
+        for _ in 0..4 {
+            self.rescaled.set(false);
+            ok = self.step_at(
+                slot,
+                Step {
+                    pos: s.pos,
+                    t: s.t,
+                    rope_cs: s.rope_cs,
+                    x: s.x,
+                    x2: s.x2,
+                    kv: &mut *s.kv,
+                    states: &mut *s.states,
+                    hidden: &mut *s.hidden,
+                    logits: s.logits.as_deref_mut(),
+                    params: s.params,
+                    capture: s.capture.as_deref_mut(),
+                    scratch: s.scratch,
+                    states_kept: s.states_kept,
+                },
+            );
+            if ok || !self.rescaled.get() {
+                break;
+            }
+        }
         if let Some(ms) = slot.0.as_mut().and_then(|b| b.downcast_mut::<CudaSlot>())
             && !ms.host_at.is_empty()
         {
