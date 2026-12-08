@@ -1037,6 +1037,14 @@ impl<'a> Decoder<'a> {
 
     /// Runs `tokens` at the next positions of `st`; returns the logits of the last.
     fn step(&self, st: &mut DecoderState, tokens: &[u32]) -> Vec<f32> {
+        self.step_multi(&mut [(st, tokens)]).pop().unwrap_or_default()
+    }
+
+    /// Runs each segment's tokens at the next positions of its state: the segments' rows go
+    /// through the matrices together (the weights read once for all of them), each segment's
+    /// attention over its own caches. Returns the logits of each segment's last token. (One
+    /// segment computes exactly what it computes alone.)
+    fn step_multi(&self, segs: &mut [(&mut DecoderState, &[u32])]) -> Vec<Vec<f32>> {
         let c = &self.cfg;
         let (d, nh, nkv, hd, eps) = (
             c.hidden_size,
@@ -1045,15 +1053,24 @@ impl<'a> Decoder<'a> {
             c.head_dim,
             c.rms_norm_eps,
         );
-        let t = tokens.len();
+        // Each segment's rows `r0 .. r0 + len`.
+        let mut ranges = Vec::with_capacity(segs.len());
+        let mut t = 0;
+        for (_, toks) in segs.iter() {
+            ranges.push((t, toks.len()));
+            t += toks.len();
+        }
+        if segs.is_empty() || segs.iter().any(|s| s.1.is_empty()) {
+            return Vec::new();
+        }
         let mut x = vec![0f32; t * d];
-        for (i, &id) in tokens.iter().enumerate() {
+        for (i, &id) in segs.iter().flat_map(|s| s.1.iter()).enumerate() {
             let row = &self.embed[id as usize * d..(id as usize + 1) * d];
             for (xv, &w) in x[i * d..(i + 1) * d].iter_mut().zip(row) {
                 *xv = bf16_to_f32(w);
             }
         }
-        let positions: Vec<usize> = (st.pos..st.pos + t).collect();
+        let positions: Vec<usize> = segs.iter().flat_map(|(st, toks)| st.pos..st.pos + toks.len()).collect();
         let (cos, sin) = rope_tables(&positions, &self.inv_freq);
         let half = hd / 2;
         let scale = (hd as f32).powf(-0.5);
@@ -1079,9 +1096,21 @@ impl<'a> Decoder<'a> {
             norm_rope(&mut q, &l.q_norm, nh);
             norm_rope(&mut k, &l.k_norm, nkv);
             scale_inplace(&mut q, scale);
-            st.selfs[li].push(&k, &v, t);
             let mut att = vec![0f32; t * nh * hd];
-            attention_masked(&q, &st.selfs[li], nh, t, st.pos, None, true, &mut att);
+            for ((st, _), &(r0, n)) in segs.iter_mut().zip(&ranges) {
+                let (qa, ka) = (nh * hd, nkv * hd);
+                st.selfs[li].push(&k[r0 * ka..(r0 + n) * ka], &v[r0 * ka..(r0 + n) * ka], n);
+                attention_masked(
+                    &q[r0 * qa..(r0 + n) * qa],
+                    &st.selfs[li],
+                    nh,
+                    n,
+                    st.pos,
+                    None,
+                    true,
+                    &mut att[r0 * qa..(r0 + n) * qa],
+                );
+            }
             linear(&l.o, d, nh * hd, &att, t, &mut o);
             for (xv, &ov) in x.iter_mut().zip(&o) {
                 *xv += ov;
@@ -1092,7 +1121,19 @@ impl<'a> Decoder<'a> {
             linear(&l.cq, nh * hd, d, &h, t, &mut q);
             for_chunks(&mut q, hd, t * nh > 16, |_, head| rmsnorm_f32w_inplace(head, &l.cq_norm, eps));
             scale_inplace(&mut q, scale);
-            attention_masked(&q, &st.cross[li], nh, t, 0, None, false, &mut att);
+            for ((st, _), &(r0, n)) in segs.iter().zip(&ranges) {
+                let qa = nh * hd;
+                attention_masked(
+                    &q[r0 * qa..(r0 + n) * qa],
+                    &st.cross[li],
+                    nh,
+                    n,
+                    0,
+                    None,
+                    false,
+                    &mut att[r0 * qa..(r0 + n) * qa],
+                );
+            }
             linear(&l.co, d, nh * hd, &att, t, &mut o);
             for (xv, &ov) in x.iter_mut().zip(&o) {
                 *xv += ov;
@@ -1104,12 +1145,17 @@ impl<'a> Decoder<'a> {
                 *xv += yv;
             }
         }
-        st.pos += t;
-        let last = &mut x[(t - 1) * d..];
-        rmsnorm_f32w_inplace(last, &self.norm, eps);
-        let mut logits = vec![0f32; c.vocab_size];
-        linear(&self.head, c.vocab_size, d, last, 1, &mut logits);
-        logits
+        // Each segment's last row, normed, through the output projection together.
+        let ns = segs.len();
+        let mut last = vec![0f32; ns * d];
+        for (((st, _), &(r0, n)), row) in segs.iter_mut().zip(&ranges).zip(last.chunks_exact_mut(d)) {
+            st.pos += n;
+            row.copy_from_slice(&x[(r0 + n - 1) * d..(r0 + n) * d]);
+            rmsnorm_f32w_inplace(row, &self.norm, eps);
+        }
+        let mut logits = vec![0f32; ns * c.vocab_size];
+        linear(&self.head, c.vocab_size, d, &last, ns, &mut logits);
+        logits.chunks_exact(c.vocab_size).map(|r| r.to_vec()).collect()
     }
 }
 
@@ -1243,6 +1289,20 @@ impl FeatureExtractor {
         }
         Features { data, frames, valid }
     }
+}
+
+/// Chunks of a long recording decoded together with greedy decoding (the decoder's weights are
+/// read once a step for all of them; each chunk's encoder output and decoder caches, ~30 MB,
+/// are kept until its group is done): 16, or `OXINFER_COHERE_BATCH` (0 or 1: one at a time).
+fn decode_group() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("OXINFER_COHERE_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16)
+            .max(1)
+    })
 }
 
 /// Where the feature extractor splits audio of `n` samples: chunks of at most
@@ -1558,6 +1618,85 @@ impl CohereAsr {
         (out, if count > 0 { (sum / count as f64) as f32 } else { 0.0 }, stopped)
     }
 
+    /// [`Self::generate`] with greedy decoding over several encoded chunks at once: the prompts
+    /// one chunk at a time, then at each step the unfinished chunks' next tokens in one decoder
+    /// pass (the decoder's weights read once a step for all of them). `stop` is asked before each
+    /// step; when it says so every chunk ends there, marked stopped.
+    pub fn generate_many(
+        &self,
+        encs: &[&Encoded],
+        prompt: &[u32],
+        req: &Request,
+        sampler: &mut crate::sampler::Sampler,
+        stop: &dyn Fn() -> bool,
+    ) -> Vec<(Vec<u32>, f32, bool)> {
+        let k = encs.len();
+        let d = self.cfg.encoder.hidden_size;
+        let room = self.cfg.max_length.saturating_sub(prompt.len());
+        let max_new = req.max_new_tokens.map_or(room, |m| m.min(room));
+        let mut sts: Vec<DecoderState> = encs.iter().map(|e| self.decoder.start(&e.states, e.n, d)).collect();
+        let mut logits: Vec<Vec<f32>> = sts.iter_mut().map(|st| self.decoder.step(st, prompt)).collect();
+        let _decode = crate::pool::decode_scope();
+        let mut out = vec![Vec::new(); k];
+        let mut sums = vec![(0f64, 0usize); k];
+        let mut done = vec![max_new == 0; k];
+        let mut stopped = false;
+        loop {
+            // The next token of each unfinished chunk.
+            let mut next: Vec<(usize, [u32; 1])> = Vec::new();
+            for i in 0..k {
+                if done[i] {
+                    continue;
+                }
+                let lg = &mut logits[i];
+                for &s in req.suppress_tokens {
+                    if let Some(v) = lg.get_mut(s as usize) {
+                        *v = f32::NEG_INFINITY;
+                    }
+                }
+                let id = sampler.sample(lg);
+                if id == self.cfg.eos_token_id {
+                    done[i] = true;
+                    continue;
+                }
+                let m = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let lse = m + lg.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
+                sums[i].0 += lg[id as usize] as f64 - lse;
+                sums[i].1 += 1;
+                out[i].push(id);
+                if out[i].len() == max_new {
+                    done[i] = true;
+                } else {
+                    next.push((i, [id]));
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            if stop() {
+                stopped = true;
+                break;
+            }
+            let mut segs: Vec<(&mut DecoderState, &[u32])> = Vec::with_capacity(next.len());
+            let mut want = next.iter().peekable();
+            for (i, st) in sts.iter_mut().enumerate() {
+                if let Some((j, tok)) = want.peek()
+                    && *j == i
+                {
+                    segs.push((st, tok.as_slice()));
+                    want.next();
+                }
+            }
+            for ((i, _), l) in next.iter().zip(self.decoder.step_multi(&mut segs)) {
+                logits[*i] = l;
+            }
+        }
+        out.into_iter()
+            .zip(sums)
+            .map(|(o, (sum, count))| (o, if count > 0 { (sum / count as f64) as f32 } else { 0.0 }, stopped))
+            .collect()
+    }
+
     /// The text of generated tokens (special tokens skipped, trimmed).
     pub fn decode_text(&self, tokens: &[u32]) -> String {
         self.tok.decode(tokens, true).unwrap_or_default().trim().to_string()
@@ -1578,83 +1717,105 @@ impl CohereAsr {
         // Word times count each earlier chunk as its feature frames, as the processor does.
         let frame_secs = self.cfg.features.hop_length as f64 / rate;
         let mut word_offset = 0f64;
-        for (s0, s1) in split_points(pcm, &self.cfg.features) {
-            if cancel.load(Ordering::SeqCst) {
-                out.stopped = true;
-                break;
+        // Greedy decoding takes the chunks in groups, decoded together (`generate_many`).
+        let group = if req.temperature <= 0.0 { decode_group() } else { 1 };
+        let stop = || cancel.load(Ordering::SeqCst);
+        'groups: for points in split_points(pcm, &self.cfg.features).chunks(group) {
+            // The group's features and encoder outputs (None: shorter than one encoder position,
+            // nothing to transcribe).
+            let mut items = Vec::with_capacity(points.len());
+            for &(s0, s1) in points {
+                if stop() {
+                    out.stopped = true;
+                    break 'groups;
+                }
+                let piece = &pcm[s0..s1];
+                let t0 = Instant::now();
+                let feats = self.fx.features(piece, dither);
+                out.feature_secs += t0.elapsed().as_secs_f64();
+                let chunk_offset = word_offset;
+                word_offset += feats.valid as f64 * frame_secs;
+                let enc = (self.encoder.positions(feats.valid) > 0).then(|| {
+                    let t1 = Instant::now();
+                    let enc = self.encode(&feats, req.word_timestamps);
+                    out.encode_secs += t1.elapsed().as_secs_f64();
+                    enc
+                });
+                items.push((s0, s1, feats, chunk_offset, enc));
             }
-            let piece = &pcm[s0..s1];
-            let t0 = Instant::now();
-            let feats = self.fx.features(piece, dither);
-            out.feature_secs += t0.elapsed().as_secs_f64();
-            let chunk_offset = word_offset;
-            word_offset += feats.valid as f64 * frame_secs;
-            let (start, end) = (s0 as f64 / rate, s1 as f64 / rate);
-            if self.encoder.positions(feats.valid) == 0 {
-                // Shorter than one encoder position: nothing to transcribe.
+            let t2 = Instant::now();
+            let encs: Vec<&Encoded> = items.iter().filter_map(|it| it.4.as_ref()).collect();
+            let results = if encs.len() > 1 {
+                self.generate_many(&encs, &prompt, req, &mut sampler, &stop)
+            } else {
+                encs.iter()
+                    .map(|enc| {
+                        self.generate(enc, &prompt, req, &mut sampler, &mut |_| {
+                            if stop() { Flow::Stop } else { Flow::Continue }
+                        })
+                    })
+                    .collect()
+            };
+            out.decode_secs += t2.elapsed().as_secs_f64();
+            let mut results = results.into_iter();
+            for (s0, s1, feats, chunk_offset, enc) in items {
+                let (start, end) = (s0 as f64 / rate, s1 as f64 / rate);
+                let Some(enc) = enc else {
+                    let chunk = Chunk {
+                        start,
+                        end,
+                        text: String::new(),
+                        tokens: Vec::new(),
+                        avg_logprob: 0.0,
+                        words: Vec::new(),
+                        alignment_error: None,
+                    };
+                    out.stopped |= on_chunk(&chunk) == Flow::Stop;
+                    out.chunks.push(chunk);
+                    if out.stopped {
+                        break 'groups;
+                    }
+                    continue;
+                };
+                let Some((tokens, avg_logprob, stopped)) = results.next() else {
+                    break 'groups;
+                };
+                out.tokens += tokens.len();
+                let text = self.decode_text(&tokens);
+                let (mut words, mut alignment_error) = (Vec::new(), None);
+                if req.word_timestamps
+                    && let Some(al) = &self.aligner
+                {
+                    let no_space = match req.language {
+                        Some(l) => NO_SPACE_LANGUAGES.contains(&l),
+                        None => is_chinese_or_japanese_script(&text),
+                    };
+                    let (w, err) = al.align(&self.tok, &text, no_space, &enc, &feats)?;
+                    words = w
+                        .into_iter()
+                        .map(|(word, a, b)| TimedWord {
+                            word,
+                            // Whole 10 ms frames: rounding only removes float noise.
+                            start: ((chunk_offset + a) * 100.0).round() / 100.0,
+                            end: ((chunk_offset + b) * 100.0).round() / 100.0,
+                        })
+                        .collect();
+                    alignment_error = err;
+                }
                 let chunk = Chunk {
                     start,
                     end,
-                    text: String::new(),
-                    tokens: Vec::new(),
-                    avg_logprob: 0.0,
-                    words: Vec::new(),
-                    alignment_error: None,
+                    text,
+                    tokens,
+                    avg_logprob,
+                    words,
+                    alignment_error,
                 };
-                out.stopped |= on_chunk(&chunk) == Flow::Stop;
+                out.stopped |= stopped || on_chunk(&chunk) == Flow::Stop;
                 out.chunks.push(chunk);
                 if out.stopped {
-                    break;
+                    break 'groups;
                 }
-                continue;
-            }
-            let t1 = Instant::now();
-            let enc = self.encode(&feats, req.word_timestamps);
-            out.encode_secs += t1.elapsed().as_secs_f64();
-            let t2 = Instant::now();
-            let (tokens, avg_logprob, stopped) = self.generate(&enc, &prompt, req, &mut sampler, &mut |_| {
-                if cancel.load(Ordering::SeqCst) {
-                    Flow::Stop
-                } else {
-                    Flow::Continue
-                }
-            });
-            out.decode_secs += t2.elapsed().as_secs_f64();
-            out.tokens += tokens.len();
-            let text = self.decode_text(&tokens);
-            let (mut words, mut alignment_error) = (Vec::new(), None);
-            if req.word_timestamps
-                && let Some(al) = &self.aligner
-            {
-                let no_space = match req.language {
-                    Some(l) => NO_SPACE_LANGUAGES.contains(&l),
-                    None => is_chinese_or_japanese_script(&text),
-                };
-                let (w, err) = al.align(&self.tok, &text, no_space, &enc, &feats)?;
-                words = w
-                    .into_iter()
-                    .map(|(word, a, b)| TimedWord {
-                        word,
-                        // Whole 10 ms frames: rounding only removes float noise.
-                        start: ((chunk_offset + a) * 100.0).round() / 100.0,
-                        end: ((chunk_offset + b) * 100.0).round() / 100.0,
-                    })
-                    .collect();
-                alignment_error = err;
-            }
-            let chunk = Chunk {
-                start,
-                end,
-                text,
-                tokens,
-                avg_logprob,
-                words,
-                alignment_error,
-            };
-            out.stopped |= stopped || on_chunk(&chunk) == Flow::Stop;
-            out.chunks.push(chunk);
-            if out.stopped {
-                break;
             }
         }
         let texts: Vec<&str> = out.chunks.iter().map(|c| c.text.as_str()).filter(|t| !t.is_empty()).collect();

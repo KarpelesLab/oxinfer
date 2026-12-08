@@ -157,6 +157,31 @@ other kernels 4.9 ms. The rest of the encoder's 0.8 s is the first chunk's weigh
 subsampling on the CPU (~30 ms a chunk); the decoder's steps on the CPU are now three quarters
 of the time.
 
+### Chunks decoded together
+
+With greedy decoding (the default) the chunks of a long recording are decoded in groups of up
+to 16: their encoder passes first, then each chunk's prompt, then at each step the unfinished
+chunks' next tokens in one decoder pass (`CohereAsr::generate_many`, `Decoder::step_multi`: the
+rows go through the decoder's matrices together, each chunk's attention over its own caches),
+so the decoder's weights are read once a step for all of them instead of once a token. The
+chunks are then reported in order (a group's first chunk comes once the whole group is
+decoded). Sampling (`--temp`) keeps one chunk at a time; `OXINFER_COHERE_BATCH=N` sets the group
+size (1: one at a time). Each chunk keeps its encoder output and decoder caches (~30 MB) until
+its group is done.
+
+The 294 s of English (9 chunks, one group): the same transcript and word times as one chunk at
+a time (and the 28 single-chunk clips unchanged). RTX PRO 6000 host, December 9 (load average
+50-90), `--device cuda --language en`, three runs each, alternated:
+
+| | encoder | decoder (786 tokens) | total | real time |
+|---|---|---|---|---|
+| one chunk at a time | 0.82-0.87 s | 3.08-3.59 s | 3.99-4.55 s | 64.5-73.6x |
+| chunks decoded together | 0.82-0.88 s | 1.48-1.67 s | 2.40-2.62 s | 112.0-122.4x (RTF 0.008) |
+
+On the CPU alone (one run each): decoder 3.15 -> 1.58 s, total 11.4 -> 10.2 s. A step of the 9
+chunks now spends as much in the attention (8 self- and 8 cross-attention calls a chunk, each
+small) as in the matrices.
+
 ### Metal: whole encoder passes
 
 On Metal the encoder's 48 layers run as one device pass per chunk (`metal_cohere.rs`,
@@ -213,10 +238,23 @@ rest; the CPU's element-wise passes and attention about as much again. The first
 uploads the 4.3 GB of weights (+0.4 s). 20 threads are fastest (10: 10.4 s, 14: 10.35 s). The
 decoder's 3.4 ms a token is about the CPU's bandwidth over its 264 MB of bf16 weights.
 
+With the whole encoder passes on the GPU and the chunks decoded together (above), the same
+machine, December 9 (the cluster server idle, GPU 0% before each run), the 294 s of English (9
+chunks), `--device cuda --language en`, the `ci` profile's binary; before is the same binary
+with `OXINFER_COHERE_DEVICE=0 OXINFER_COHERE_BATCH=1` (the per-op encoder, one chunk at a time),
+three runs each, alternated (one "before" run that another job's start disturbed, 15.7 s, left
+out):
+
+| | encoder | decoder (786 tokens) | total | real time |
+|---|---|---|---|---|
+| before | 5.34-5.51 s | 2.69-2.70 s | 8.11-8.28 s | 35.4-36.2x |
+| after | 1.63 s (3.56 s the first run: the weights' first read) | 1.21-1.30 s | 2.91-3.00 s (4.89 s) | 97.9-100.8x (60.1x) |
+
+A chunk's pass takes ~90 ms on the GB10 (GEMMs 69 ms, ~23 TFLOP/s; attention 8.6 ms; the
+other kernels 11.3 ms); the subsampling on the CPU ~50 ms a chunk. The transcript is the same.
+
 Not done:
 
-- **Batching the chunks of a long recording**: the decoder's weights are read once a token per
-  chunk; decoding the chunks together would read them once per step for all of them.
 - **The decoder on the device**: its steps run on the CPU (2.3 ms a token on the M3 Ultra).
 - **Chunks in one encoder pass**: more rows per GEMM (larger tiles, fewer weight reads) and
   fewer barriers.

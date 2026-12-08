@@ -169,6 +169,34 @@ fn decoder_steps_match_one_pass() {
 }
 
 #[test]
+fn chunks_decoded_together_match_one_at_a_time() {
+    // `generate_many` (the chunks' steps in one decoder pass) against `generate` per chunk.
+    let dir = tiny_dir("many");
+    let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
+    let encs: Vec<Encoded> = [(1.5, 11), (2.5, 12), (0.8, 13)]
+        .iter()
+        .map(|&(secs, seed)| m.encode(&m.feature_extractor().features(&audio(secs, seed), 1e-5), false))
+        .collect();
+    let prompt = m.prompt(&Request::default()).unwrap();
+    let req = Request {
+        max_new_tokens: Some(12),
+        ..Default::default()
+    };
+    let mut s = crate::sampler::Sampler::new(0.0, 0, 1.0, 0);
+    let refs: Vec<&Encoded> = encs.iter().collect();
+    let many = m.generate_many(&refs, &prompt, &req, &mut s, &|| false);
+    assert_eq!(many.len(), encs.len());
+    for (enc, (toks, lp, stopped)) in encs.iter().zip(&many) {
+        let (t1, lp1, st1) = m.generate(enc, &prompt, &req, &mut s, &mut |_| Flow::Continue);
+        assert_eq!((toks, *stopped), (&t1, st1));
+        assert!((lp - lp1).abs() < 1e-3, "{lp} vs {lp1}");
+    }
+    // Stopped before the first step: every chunk keeps its first token, marked stopped.
+    let stopped = m.generate_many(&refs, &prompt, &req, &mut s, &|| true);
+    assert!(stopped.iter().all(|(t, _, st)| *st && t.len() <= 1));
+}
+
+#[test]
 fn encoder_ignores_the_padding_frames() {
     // More zero frames past the audio (a batch padded to a longer input): the same positions
     // and states, as the reference masks them out.
