@@ -15,7 +15,8 @@ instead of drawing its own.
       --sampler euler --device cpu
   python tools/ref_sdxl.py --compare OUT
 
---mode img2img | inpaint take --image (and --mask) already at the working size; --lora
+--compel conditions the pipeline with compel's CompelForSDXL (compare with oxinfer's
+--prompt-syntax compel). --mode img2img | inpaint take --image (and --mask) already at the working size; --lora
 FILE[:SCALE] (repeatable) fuses LoRA files with diffusers' load_lora_weights (needs peft) before
 any bf16 rounding, as oxinfer merges them at load. --bf16-weights rounds the matmul / convolution
 weights to bf16 as oxinfer stores them, which isolates the implementation error.
@@ -68,6 +69,8 @@ def main():
     ap.add_argument("--strength", type=float, default=None)
     ap.add_argument("--spacing", help="override the scheduler's timestep_spacing (e.g. trailing for SDXL-Lightning)")
     ap.add_argument("--bf16-weights", action="store_true", help="round matmul/conv weights to bf16 as oxinfer stores them")
+    ap.add_argument("--compel", action="store_true",
+                    help="condition with compel's CompelForSDXL (oxinfer --prompt-syntax compel; needs compel 2.5.1)")
     a = ap.parse_args()
     if a.compare:
         return compare(a.compare)
@@ -175,8 +178,21 @@ def main():
             kw["strength"] = 1.0 if a.strength is None else a.strength
             kw["height"], kw["width"] = image.height, image.width
             roles = None  # checked against what the pipeline drew, below
+    if a.compel:
+        # The prompts through compel; diffusers gets the tensors (zeros for an empty negative).
+        from compel import CompelForSDXL
+        with torch.no_grad():
+            c = CompelForSDXL(pipe)(a.prompt, negative_prompt=a.negative or None)
+        del kw["prompt"]
+        kw.pop("negative_prompt", None)
+        kw.update(prompt_embeds=c.embeds, pooled_prompt_embeds=c.pooled_embeds)
+        if c.negative_embeds is not None:
+            kw.update(negative_prompt_embeds=c.negative_embeds, negative_pooled_prompt_embeds=c.negative_pooled_embeds)
     with torch.no_grad():
-        pe, _, pooled, _ = pipe.encode_prompt(a.prompt, do_classifier_free_guidance=False)
+        if a.compel:
+            pe, pooled = c.embeds, c.pooled_embeds
+        else:
+            pe, _, pooled, _ = pipe.encode_prompt(a.prompt, do_classifier_free_guidance=False)
         save(os.path.join(a.out, "ref_text_cond.bin"), pe[0].numpy())
         save(os.path.join(a.out, "ref_text_pooled.bin"), pooled[0].numpy())
         lat = pipe(**kw).images

@@ -1705,6 +1705,17 @@ fn sd3_images_with_step_progress() {
     let v: Value = serde_json::from_str(&body).unwrap();
     let png = b64_decode(v["data"][0]["b64_json"].as_str().unwrap()).unwrap();
     assert!(png.starts_with(b"\x89PNG"));
+    // compel's prompt syntax is Stable Diffusion 1.x / 2.x / XL's: refused here, as is an
+    // unknown syntax; plain is accepted.
+    for (syntax, ok) in [("compel", false), ("a1111", false), ("plain", true)] {
+        let mut r = req.clone();
+        r["prompt_syntax"] = json!(syntax);
+        let (st, body) = request(a, "POST", "/v1/images/generations", &r.to_string());
+        assert_eq!(st == 200, ok, "{syntax}: {body}");
+        if !ok {
+            assert!(body.contains("prompt_syntax"), "{body}");
+        }
+    }
     // Streamed: one progress event per step, then the image.
     let mut sreq = req.clone();
     sreq["stream"] = json!(true);

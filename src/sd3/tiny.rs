@@ -127,7 +127,7 @@ fn bytes_to_unicode() -> Vec<char> {
 }
 
 /// A CLIP BPE tokenizer: every byte alone and word-final, a few merges, the two specials.
-fn clip_tokenizer(dir: &Path, pad: &str) -> Result<()> {
+pub(crate) fn clip_tokenizer(dir: &Path, pad: &str) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let map = bytes_to_unicode();
     let mut vocab: Vec<String> = map.iter().map(|c| c.to_string()).collect();
@@ -170,7 +170,7 @@ fn clip_tokenizer(dir: &Path, pad: &str) -> Result<()> {
 const CLIP_VOCAB: usize = 520;
 
 /// A `CLIPTextModelWithProjection` (`hidden` wide, projection `hidden` too).
-fn clip_encoder(dir: &Path, hidden: usize, act: &str, seed: u64) -> Result<()> {
+pub(crate) fn clip_encoder(dir: &Path, hidden: usize, act: &str, seed: u64) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let (layers, heads, inter) = (2, 2, hidden * 2);
     write_json(

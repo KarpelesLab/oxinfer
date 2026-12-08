@@ -156,6 +156,8 @@ struct Args {
     negative: String,
     size: Option<(usize, usize)>,
     sampler: Option<String>,
+    /// Stable Diffusion: how the prompts are read (`--prompt-syntax`).
+    prompt_syntax: Option<String>,
     loras: Vec<oxinfer::sd::lora::LoraSpec>,
     /// Qwen4: a loop adapter (`--loop`, implied by the adapter repository's model reference),
     /// its depth and LoopCD-Hidden omega (see `oxinfer::qwen4_loop`).
@@ -469,6 +471,9 @@ fn usage() -> ! {
          \x20 --sampler NAME       euler or euler_a (default euler_a; SDXL: its scheduler's), or\n\
          \x20                      euler_trailing / euler_a_trailing (few-step LoRAs such as SDXL-Lightning)\n\
          \x20 --seed N             noise seed (default 42)\n\
+         \x20 --prompt-syntax S    plain (default), compel (compel's weighting: word++, (phrase)1.3,\n\
+         \x20                      (\"a\", \"b\").blend(0.7, 0.3), .and(); long prompts in 77-token chunks)\n\
+         \x20                      or compel-truncate (compel's syntax, 77 tokens)\n\
          \x20 --lora FILE[:SCALE]  merge a LoRA (kohya or diffusers safetensors; repeatable; scale 1);\n\
          \x20                      FILE may be org/repo/file.safetensors on Hugging Face\n\
          \x20 --init-image FILE    edit this image (PNG/JPEG/WebP/...; --image works too): with an\n\
@@ -889,6 +894,7 @@ fn parse_args() -> Result<Args> {
         qwen_image: Default::default(),
         size: None,
         sampler: None,
+        prompt_syntax: None,
         loras: Vec::new(),
         loop_adapter: None,
         loop_depth: None,
@@ -1164,6 +1170,7 @@ fn parse_args() -> Result<Args> {
             "--num-images" => a.num_images = val()?.parse()?,
             "--negative" => a.negative = val()?,
             "--sampler" => a.sampler = Some(val()?),
+            "--prompt-syntax" => a.prompt_syntax = Some(val()?),
             "--lora" => a.loras.push(oxinfer::sd::lora::LoraSpec::parse(&val()?)?),
             "--loop" => a.loop_adapter = Some(val()?),
             "--loop-depth" => a.loop_depth = Some(val()?.parse().context("--loop-depth: a number of passes")?),
@@ -2478,6 +2485,10 @@ fn run_image(args: &Args) -> Result<()> {
         v.width = width;
         v.height = height;
         v.sampler = sampler;
+        if let Some(s) = &args.prompt_syntax {
+            v.prompt_syntax = oxinfer::sd::compel::PromptSyntax::parse(s)
+                .with_context(|| format!("unknown --prompt-syntax {s} (use {})", oxinfer::sd::compel::PromptSyntax::NAMES))?;
+        }
         v
     };
     let what = match kind {
@@ -2492,8 +2503,18 @@ fn run_image(args: &Args) -> Result<()> {
         Some(_) => String::new(),
     };
     eprintln!(
-        "[{}x{}, {} steps, guidance {}, {:?}, seed {}{what}]",
-        width, height, params.steps, params.guidance, sampler, params.seed
+        "[{}x{}, {} steps, guidance {}, {:?}, seed {}{}{what}]",
+        width,
+        height,
+        params.steps,
+        params.guidance,
+        sampler,
+        params.seed,
+        if params.prompt_syntax.is_compel() {
+            format!(", {} prompt syntax", params.prompt_syntax.name())
+        } else {
+            String::new()
+        }
     );
     let mut progress = |i, n| eprint!("\r[step {i}/{n}]");
     let (img, tm) = match &edit {

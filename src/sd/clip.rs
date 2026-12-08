@@ -4,7 +4,7 @@
 //! CLIP ViT-L/14 (768 wide, quick_gelu); SD 2.x and SD-Turbo use OpenCLIP ViT-H (1024, gelu); SDXL
 //! uses both ViT-L and OpenCLIP bigG (1280, gelu, with its text projection: see `xl.rs`).
 
-use super::ops::{LayerNorm, Linear, Tensors, attention, gelu_erf, quick_gelu};
+use super::ops::{LayerNorm, Linear, Tensors, attention, attention_key_bias, gelu_erf, quick_gelu};
 use crate::kernels::{add_inplace, for_chunks};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -13,6 +13,8 @@ use std::path::Path;
 
 pub struct ClipTokenizer {
     vocab: HashMap<String, u32>,
+    /// Token strings by id (`convert_ids_to_tokens`), for compel's chunk boundaries.
+    rev: Vec<String>,
     ranks: HashMap<(String, String), usize>,
     byte_enc: [char; 256],
     pat: Regex,
@@ -68,9 +70,14 @@ impl ClipTokenizer {
             None => eos,
         };
         let max_len = cfg["model_max_length"].as_u64().filter(|&n| n <= 1024).unwrap_or(77) as usize;
+        let mut rev = vec![String::new(); vocab.values().max().map_or(0, |&m| m as usize + 1)];
+        for (t, &i) in &vocab {
+            rev[i as usize] = t.clone();
+        }
         let pat = Regex::new(r"(?i)<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+")?;
         Ok(Self {
             vocab,
+            rev,
             ranks,
             byte_enc: bytes_to_unicode(),
             pat,
@@ -113,10 +120,11 @@ impl ClipTokenizer {
         word
     }
 
-    /// Token ids for `text`, framed as `<bos> ... <eos>` and padded to `max_len`.
-    pub fn encode(&self, text: &str) -> Vec<u32> {
+    /// Token ids for `text` without the start / end markers, truncation or padding (what
+    /// `CLIPTokenizer` gives between `<bos>` and `<eos>`).
+    pub fn tokenize(&self, text: &str) -> Vec<u32> {
         let clean = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        let mut ids = vec![self.bos];
+        let mut ids = Vec::new();
         for m in self.pat.find_iter(&clean) {
             let mapped: String = m.as_str().bytes().map(|b| self.byte_enc[b as usize]).collect();
             for piece in self.bpe(&mapped) {
@@ -125,10 +133,22 @@ impl ClipTokenizer {
                 }
             }
         }
+        ids
+    }
+
+    /// Token ids for `text`, framed as `<bos> ... <eos>` and padded to `max_len`.
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        let mut ids = vec![self.bos];
+        ids.extend(self.tokenize(text));
         ids.truncate(self.max_len - 1);
         ids.push(self.eos);
         ids.resize(self.max_len, self.pad);
         ids
+    }
+
+    /// The vocabulary string of token `id` (`"cat</w>"`; empty for an unknown id).
+    pub fn token_str(&self, id: u32) -> &str {
+        self.rev.get(id as usize).map_or("", String::as_str)
     }
 }
 
@@ -271,6 +291,31 @@ impl ClipText {
         (penultimate, pooled)
     }
 
+    /// The last hidden state (after the final layer norm) or, with `penultimate`, the
+    /// penultimate one (`hidden_states[-2]`) for `ids`, with the keys whose `mask` entry is false
+    /// hidden from every query (transformers' `attention_mask`, on top of the causal mask):
+    /// `[ids.len(), hidden]`. Without a mask, or with an all-true one, this is
+    /// [`ClipText::forward`] / [`ClipText::forward_penultimate`].
+    pub fn hidden_states(&self, ids: &[u32], mask: Option<&[bool]>, penultimate: bool) -> Vec<f32> {
+        let Some(mask) = mask.filter(|m| m.iter().any(|&k| !k)) else {
+            return if penultimate {
+                self.forward_penultimate(ids).0
+            } else {
+                self.forward(ids)
+            };
+        };
+        assert_eq!(mask.len(), ids.len(), "one mask entry per token");
+        let t = ids.len();
+        // An additive score bias per key: 0 where attended, far below any score where masked.
+        let kb: Vec<f32> = mask.iter().map(|&k| if k { 0.0 } else { -1e30 }).collect();
+        let mut x = self.embed(ids);
+        let n = self.layers.len() - usize::from(penultimate && !self.layers.is_empty());
+        for l in &self.layers[..n] {
+            self.layer_masked(l, &mut x, t, Some(&kb));
+        }
+        if penultimate { x } else { self.final_ln.forward(&x, t) }
+    }
+
     /// Width of the pooled embedding of [`ClipText::forward_penultimate`].
     pub fn pooled_dim(&self) -> usize {
         self.proj.as_ref().map_or(self.hidden, |p| p.n_out)
@@ -367,10 +412,18 @@ impl ClipText {
 
     /// One pre-LN block, in place.
     fn layer(&self, l: &Layer, x: &mut [f32], t: usize) {
+        self.layer_masked(l, x, t, None);
+    }
+
+    /// [`ClipText::layer`] with an additive bias on each key's scores (`key_bias`, one per token).
+    fn layer_masked(&self, l: &Layer, x: &mut [f32], t: usize, key_bias: Option<&[f32]>) {
         let h = self.hidden;
         let y = l.ln1.forward(x, t);
         let (q, k, v) = (l.q.forward(&y, t), l.k.forward(&y, t), l.v.forward(&y, t));
-        let a = attention(&q, &k, &v, t, t, self.heads, h / self.heads, true);
+        let a = match key_bias {
+            Some(kb) => attention_key_bias(&q, &k, &v, t, self.heads, h / self.heads, kb),
+            None => attention(&q, &k, &v, t, t, self.heads, h / self.heads, true),
+        };
         add_inplace(x, &l.o.forward(&a, t));
         let y = l.ln2.forward(x, t);
         let mut m = l.fc1.forward(&y, t);

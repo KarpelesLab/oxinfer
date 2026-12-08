@@ -1023,7 +1023,10 @@ void oxi_sd_cancel(const OxiSd *s);
  *    its scheduler's),
  *    "init_image": "in.png" (PNG / JPEG / WebP / ...; needs the `media` feature),
  *    "mask": "mask.png" (white = repaint), "strength": 0.8 (image-to-image; inpainting 1),
- *    "image_guidance": 1.5 (InstructPix2Pix)}
+ *    "image_guidance": 1.5 (InstructPix2Pix),
+ *    "prompt_syntax": "plain" (default) | "compel" (compel 2.5's weighting syntax for the prompt and
+ *    the negative prompt: word++, (phrase)1.3, ("a", "b").blend(0.7, 0.3), .and(); long prompts in
+ *    77-token chunks, as CompelForSD / CompelForSDXL) | "compel-truncate" (the same, 77 tokens)}
  * Returns 1 (one image), or -1 (error or cancelled; see oxi_last_error). */
 int oxi_sd_generate(OxiSd *s, const char *prompt, const char *options_json, oxi_image_fn on_image, oxi_step_fn on_step,
                     void *user);

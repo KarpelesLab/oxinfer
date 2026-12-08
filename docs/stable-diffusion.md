@@ -544,6 +544,97 @@ Both stay close to the float32 reference; oxinfer's gap is mostly the bf16 stora
 weights (with the reference's weights rounded to bf16 too, the shorter runs of the table above
 agree to 68-80 dB), stable-diffusion.cpp's its fp16 weights and activations.
 
+### Prompt weighting (compel syntax)
+
+Prompts written for [compel](https://github.com/damian0815/compel) (2.5.1), the prompt-weighting
+library people use with diffusers, condition SD 1.x / 2.x and SDXL models the same way here when
+the request says so (`src/sd/compel.rs`). It is off by default: plain prompts are read as they
+always were (diffusers' own encoding, 77 tokens).
+
+```sh
+./target/release/oxinfer --model frankjoshua/albedobaseXL_v13 --prompt-syntax compel \
+    -p "a portrait of a woman++ with (red hair)1.2, freckles, (blurry)0.5" \
+    --negative "(worst quality, low quality)1.4, watermark" -o portrait.png
+```
+
+| Where | How |
+|---|---|
+| CLI | `--prompt-syntax compel` |
+| library | `Params::prompt_syntax = sd::compel::PromptSyntax::Compel`; `Pipeline::text_conditioning` gives the tensors |
+| C API | `"prompt_syntax": "compel"` in the options JSON of `oxi_sd_generate` / `oxi_sd_edit_rgb` |
+| server | `"prompt_syntax": "compel"` in `POST /v1/images/generations` and `/v1/images/edits` (Stable Diffusion models only) |
+
+`compel` is what `CompelForSD(pipe)` / `CompelForSDXL(pipe)` do (`truncate_long_prompts=False`:
+long prompts in several 77-token chunks); `compel-truncate` is `Compel(...)`'s own default
+(`truncate_long_prompts=True`: 77 tokens), e.g. `Compel(tokenizer=[tok, tok2],
+text_encoder=[te, te2], returned_embeddings_type=PENULTIMATE_HIDDEN_STATES_NON_NORMALIZED,
+requires_pooled=[False, True])`. The syntax applies to the prompt and the negative prompt.
+
+The syntax, as compel's parser reads it (the parser here reproduces its pyparsing grammar,
+corner cases included):
+
+| Syntax | Meaning |
+|---|---|
+| `word+`, `word++`, `word-`, `word--` | weight 1.1^n / 0.9^n (no space before the signs; `cat+dog` is one word) |
+| `(a phrase)1.3`, `(a phrase)+`, `"a phrase"0.8`, `(a phrase).attend(1.3)` | a weighted group; nested weights multiply. Bare `(a phrase)` does not weight; `(a phrase) 1.3` (space) is text |
+| `\(`, `\)`, `\"` | literal characters |
+| `("a cat", "a dog").blend(0.7, 0.3)` | a weighted sum of the two conditionings (weights normalized; `.blend(1, 2, no_normalize)` keeps them) |
+| `("a cat", "a forest").and()`, `.and(1, 0.5)` | the conditionings one after the other along the tokens, each scaled from the empty prompt's by its weight |
+| `a cat.swap(dog)` | compel's prompt-to-prompt: diffusers' pipelines get compel's conditioning of the original text and ignore the edit, so the original text (`a cat`) is what conditions |
+| `withLora(name, 0.5)`, `useLora(...)` | parsed and ignored, as `Compel` ignores them |
+
+A1111's `(word:1.3)` is not compel's syntax and is not read as a weight (compel reads it as the
+text `word:1 . 3`); neither is it a separate mode here.
+
+What the weights do (compel's `EmbeddingsProvider`, with the defaults of its wrappers):
+
+- each fragment is tokenized on its own; a token of weight `w` becomes `empty + (z - empty) * w`
+  where `z` is the encoder's output and `empty` that of the empty prompt (`<bos> <eos> <pad>...`);
+  tokens of weight 1 are left as they are;
+- a fragment weighted below 1 is also faded out: the prompt is encoded again with that fragment's
+  tokens masked out of the attention (`DownweightMode.MASK`; the CLIP encoders here take a key
+  mask for this), and the encodings are averaged with weights `1 : tan((1 - w) * pi / 2)` (one more
+  encoding per such fragment);
+- prompts longer than 75 tokens are cut into 77-token chunks, each `<bos> ... <eos>` and padded,
+  after the last `.` before the limit, else the last `,` `;` `:` (or `.`), else the last word end
+  (compel's `SplitLongTextMode.SENTENCES`; the wrappers do not copy the first chunk's end token);
+- the prompt and the negative prompt are padded to the same length with `empty`;
+- SDXL: the penultimate hidden states of both encoders, side by side
+  (`PENULTIMATE_HIDDEN_STATES_NON_NORMALIZED`); the pooled embedding is the second encoder's of
+  the raw prompt string, weighting syntax included (as compel computes it); SD 1.x / 2.x: the last
+  hidden state (`LAST_HIDDEN_STATES_NORMALIZED`);
+- an empty SDXL negative prompt is zeros (pooled too), as diffusers does when `CompelForSDXL` is
+  called without a negative prompt (`force_zeros_for_empty_prompt`).
+
+Where it differs from compel: compel fails on `.and()` with weights other than 1 under SDXL (it
+pads with a tuple), on a prompt that is only `withLora(...)` terms, and on a weight below 1 for a
+fragment without tokens; here the first is the same formula as SD 1.x's, the second is the empty
+prompt and the third changes nothing.
+
+Verified against compel 2.5.1 with transformers 5.27 and pyparsing 3.3.3 (`tools/ref_compel.py`):
+
+- the parser gives compel's fragments and weights (or fails where compel fails) on 1144 prompts:
+  hand-written ones covering every construct and its corner cases, and 1000 random strings of
+  syntax pieces (`tests/data/compel_parse.json`, the `parses_like_compel` test), and on 20000 more
+  random ones;
+- the conditioning of 18 prompt / negative pairs (every construct, prompts of 77 and 154 tokens,
+  sentence / phrase / word splits, padding of the shorter side, empty prompts) with AlbedoBase-XL's
+  text encoders, against `CompelForSDXL` in float32 with the linear weights rounded to bf16 as
+  oxinfer stores them: at most 1.4e-4 off (3.7e-4 in the start token's rows, whose values reach
+  786; 9.8e-4 for a non-normalized blend, whose values reach 2357), pooled embeddings 1.5e-5.
+  The same with `Compel(..., truncate_long_prompts=True)` over both encoders (`compel-truncate`)
+  and with `CompelForSD` over the first encoder alone (the SD 1.x path, last hidden state):
+  1.2e-4 and 4.1e-5. Without rounding the reference's weights the difference is that of
+  oxinfer's bf16 weights, as with plain prompts (up to 0.1 outside the start tokens);
+- a whole AlbedoBase-XL generation (512x512, 4 Euler steps, guidance 5, a 154-token weighted
+  prompt and a weighted negative) against diffusers 0.43 fed `CompelForSDXL`'s tensors
+  (`tools/ref_sdxl.py --compel --bf16-weights`, same noise): 81.6 dB PSNR on the CPU, 82.1 dB
+  with CUDA.
+
+Each fragment weighted below 1 costs one more pass of each text encoder over every chunk (the
+text step of the 154-token example above takes 1.4 s instead of 0.3 s); the UNet takes the longer
+context of a long prompt as it is.
+
 ## Editing images
 
 Give a Stable Diffusion pipeline an image and it edits it instead of starting from noise. What

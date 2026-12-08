@@ -1244,6 +1244,16 @@ pub fn attention_bias(q: &[f32], k: &[f32], v: &[f32], tq: usize, tk: usize, hea
     attention_cpu(q, k, v, tq, tk, heads, dh, false, Some((qb, kb)))
 }
 
+/// Causal self-attention over `t` tokens on the CPU with `key_bias[j]` added to every score of
+/// key `j` (a key mask: 0 to attend, a large negative value to hide the key), as the CLIP text
+/// encoders take transformers' `attention_mask`.
+pub fn attention_key_bias(q: &[f32], k: &[f32], v: &[f32], t: usize, heads: usize, dh: usize, key_bias: &[f32]) -> Vec<f32> {
+    assert_eq!(key_bias.len(), t, "attention key bias: one value per key");
+    let _t = timing::start(timing::ATTN);
+    let ones = vec![1f32; t];
+    attention_cpu(q, k, v, t, t, heads, dh, true, Some((&ones, key_bias)))
+}
+
 /// A rank-one score bias: one factor per query, one per key.
 type Bias<'a> = Option<(&'a [f32], &'a [f32])>;
 

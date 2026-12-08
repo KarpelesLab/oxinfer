@@ -1,0 +1,19211 @@
+[
+{
+"prompt": "",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "   ",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat, a dog",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat, a dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat,a dog",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat, a dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat.a dog",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat.a dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat+",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.1
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat++",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.2100000000000002
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat+++",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.3310000000000004
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat-",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 0.9
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat--",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 0.81
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat++ sitting on a mat-",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+},
+{
+"t": "cat",
+"w": 1.2100000000000002
+},
+{
+"t": "sitting on a",
+"w": 1.0
+},
+{
+"t": "mat",
+"w": 0.9
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat+ dog-",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.1
+},
+{
+"t": "dog",
+"w": 0.9
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat+dog",
+"parts": [
+{
+"frags": [
+{
+"t": "cat+dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat-dog",
+"parts": [
+{
+"frags": [
+{
+"t": "cat-dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat++,",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.2100000000000002
+},
+{
+"t": ",",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat++.",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.2100000000000002
+},
+{
+"t": ".",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a red cat++ ",
+"parts": [
+{
+"frags": [
+{
+"t": "a red",
+"w": 1.0
+},
+{
+"t": "cat",
+"w": 1.2100000000000002
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a red cat)+",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat",
+"w": 1.1
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a red cat)++",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat",
+"w": 1.2100000000000002
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a red cat)-",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat",
+"w": 0.9
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a red cat)1.3",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat",
+"w": 1.3
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a red cat)0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat",
+"w": 0.5
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a red cat)2",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat",
+"w": 2.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a red cat).5",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat",
+"w": 0.5
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a red cat) 1.3",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat 1.3",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a red cat)+ on a mat",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat",
+"w": 1.1
+},
+{
+"t": "on a mat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "((a red cat)1.2 on a mat)0.8",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat",
+"w": 0.96
+},
+{
+"t": "on a mat",
+"w": 0.8
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(((nested)1.1)1.1)1.1",
+"parts": [
+{
+"frags": [
+{
+"t": "nested",
+"w": 1.3310000000000004
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a (red)++ cat)",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+},
+{
+"t": "red",
+"w": 1.2100000000000002
+},
+{
+"t": "cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat)",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat) dog",
+"parts": [
+{
+"frags": [
+{
+"t": "cat dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a (cat) dog",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"a red cat\"1.4",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat",
+"w": 1.4
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"a red cat\"+",
+"parts": [
+{
+"frags": [
+{
+"t": "a red cat",
+"w": 1.1
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"a, red. cat\"0.7",
+"parts": [
+{
+"frags": [
+{
+"t": "a , red . cat",
+"w": 0.7
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a \"quoted\" word",
+"parts": [
+{
+"frags": [
+{
+"t": "a quoted word",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(literal parens\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "(literal parens)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a \\(b\\) c",
+"parts": [
+{
+"frags": [
+{
+"t": "a (b) c",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a \\\"b\\\" c",
+"parts": [
+{
+"frags": [
+{
+"t": "a \"b\" c",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\\,b",
+"parts": [
+{
+"frags": [
+{
+"t": "a\\, b",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\\+b+",
+"parts": [
+{
+"frags": [
+{
+"t": "a\\+b",
+"w": 1.1
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "price \\= 5",
+"parts": [
+{
+"frags": [
+{
+"t": "price \\= 5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat).attend(1.4)",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.4
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat.attend(0.6)",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 0.6
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"cat\".attend(+)",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.1
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat).attend(--)",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 0.81
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat, dog).blend(0.3, 0.7)",
+"parts": [
+{
+"blend": [
+[
+{
+"t": "cat",
+"w": 1.0
+}
+],
+[
+{
+"t": "dog",
+"w": 1.0
+}
+]
+],
+"bw": [
+0.3,
+0.7
+],
+"norm": true
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a cat\", \"a dog\").blend(0.3, 0.7)",
+"parts": [
+{
+"blend": [
+[
+{
+"t": "a cat",
+"w": 1.0
+}
+],
+[
+{
+"t": "a dog",
+"w": 1.0
+}
+]
+],
+"bw": [
+0.3,
+0.7
+],
+"norm": true
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a cat\", \"a dog\").blend(1, 1)",
+"parts": [
+{
+"blend": [
+[
+{
+"t": "a cat",
+"w": 1.0
+}
+],
+[
+{
+"t": "a dog",
+"w": 1.0
+}
+]
+],
+"bw": [
+1.0,
+1.0
+],
+"norm": true
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a cat\", \"a dog\").blend(1, 2, no_normalize)",
+"parts": [
+{
+"blend": [
+[
+{
+"t": "a cat",
+"w": 1.0
+}
+],
+[
+{
+"t": "a dog",
+"w": 1.0
+}
+]
+],
+"bw": [
+1.0,
+2.0
+],
+"norm": false
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a cat\", \"a dog\").blend()",
+"parts": [
+{
+"blend": [
+[
+{
+"t": "a cat",
+"w": 1.0
+}
+],
+[
+{
+"t": "a dog",
+"w": 1.0
+}
+]
+],
+"bw": [
+1.0,
+1.0
+],
+"norm": true
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a cat++\", \"a (dog)0.5\").blend(0.6, 0.4)",
+"parts": [
+{
+"blend": [
+[
+{
+"t": "a",
+"w": 1.0
+},
+{
+"t": "cat",
+"w": 1.2100000000000002
+}
+],
+[
+{
+"t": "a",
+"w": 1.0
+},
+{
+"t": "dog",
+"w": 0.5
+}
+]
+],
+"bw": [
+0.6,
+0.4
+],
+"norm": true
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a cat\", \"a dog\").blend(0.3)",
+"error": "ParsingException: while parsing Blend: mismatched prompts/weights counts [Prompt:[Fragment:'a'@1.0, Fragment:'cat'@1.0], Prompt:[Fragment:'a'@1.0, Fragment:'dog'@1.0]], [0.3]"
+},
+{
+"prompt": "(\"a cat\", \"a dog\").blend(0.5, 0.5) extra",
+"error": "ParseException: Expected end of text, found 'extra'  (at char 35), (line:1, col:36)"
+},
+{
+"prompt": "(\"a cat\", \"a dog\", \"a bird\").blend(1,1,1)",
+"parts": [
+{
+"blend": [
+[
+{
+"t": "a cat",
+"w": 1.0
+}
+],
+[
+{
+"t": "a dog",
+"w": 1.0
+}
+],
+[
+{
+"t": "a bird",
+"w": 1.0
+}
+]
+],
+"bw": [
+1.0,
+1.0,
+1.0
+],
+"norm": true
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a cat\", \"a dog\").and()",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.0
+}
+]
+},
+{
+"frags": [
+{
+"t": "a dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0,
+1.0
+]
+},
+{
+"prompt": "(\"a cat\", \"a dog\").and(1, 0.5)",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.0
+}
+]
+},
+{
+"frags": [
+{
+"t": "a dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0,
+0.5
+]
+},
+{
+"prompt": "(\"a cat\", \"a dog\").and(1)",
+"error": "ParsingException: while parsing Conjunction: mismatched parts/weights counts [Prompt:[Fragment:'a'@1.0, Fragment:'cat'@1.0], Prompt:[Fragment:'a'@1.0, Fragment:'dog'@1.0]], [1.0]"
+},
+{
+"prompt": "(cat, dog).and()",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.0
+}
+]
+},
+{
+"frags": [
+{
+"t": "dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0,
+1.0
+]
+},
+{
+"prompt": "(\"a cat\", \"a dog\").add(1, 2)",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.0
+}
+]
+},
+{
+"frags": [
+{
+"t": "a dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0,
+2.0
+]
+},
+{
+"prompt": "(\"a cat\", \"a dog\").and() trailing",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.0
+}
+]
+},
+{
+"frags": [
+{
+"t": "a dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0,
+1.0
+]
+},
+{
+"prompt": "(\"a cat++\", \"(a dog)0.5 in a forest\").and(0.8, 1.2)",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+},
+{
+"t": "cat",
+"w": 1.2100000000000002
+}
+]
+},
+{
+"frags": [
+{
+"t": "a dog",
+"w": 0.5
+},
+{
+"t": "in a forest",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+0.8,
+1.2
+]
+},
+{
+"prompt": "a cat.swap(dog)",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+},
+{
+"swap": [
+[
+{
+"t": "cat",
+"w": 1.0
+}
+],
+[
+{
+"t": "dog",
+"w": 1.0
+}
+]
+]
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a (red cat).swap(blue dog) on a mat",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+},
+{
+"swap": [
+[
+{
+"t": "red cat",
+"w": 1.0
+}
+],
+[
+{
+"t": "blue dog",
+"w": 1.0
+}
+]
+]
+},
+{
+"t": "on a mat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat.swap(dog, t_start=0.3)",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+},
+{
+"swap": [
+[
+{
+"t": "cat",
+"w": 1.0
+}
+],
+[
+{
+"t": "dog",
+"w": 1.0
+}
+]
+]
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat.swap()",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+},
+{
+"swap": [
+[
+{
+"t": "cat",
+"w": 1.0
+}
+],
+[
+{
+"t": "",
+"w": 1.0
+}
+]
+]
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a cat.swap(dog)\", \"b\").blend(1, 1)",
+"error": "ParsingException: while parsing Blend: sorry, you cannot do .swap() as part of a Blend"
+},
+{
+"prompt": "(a.swap(b), c).blend(1, 1)",
+"parts": [
+{
+"frags": [
+{
+"swap": [
+[
+{
+"t": "a",
+"w": 1.0
+}
+],
+[
+{
+"t": "b",
+"w": 1.0
+}
+]
+]
+},
+{
+"t": ", c .blend(1, 1)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(foo, 0.5) a cat",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat withLora(foo)",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "useLora(bar) a (cat)1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+},
+{
+"t": "cat",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat (",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat (",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat )",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat )",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a (cat",
+"parts": [
+{
+"frags": [
+{
+"t": "a (cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat)",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a ( cat ) dog",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a \"cat",
+"parts": [
+{
+"frags": [
+{
+"t": "a \"cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat\"",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a = b",
+"parts": [
+{
+"frags": [
+{
+"t": "a = b",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a = b)",
+"parts": [
+{
+"frags": [
+{
+"t": "(a = b)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a = b)1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "(a = b)1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+",
+"parts": [
+{
+"frags": [
+{
+"t": "+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-",
+"parts": [
+{
+"frags": [
+{
+"t": "-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++",
+"parts": [
+{
+"frags": [
+{
+"t": "++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a + b",
+"parts": [
+{
+"frags": [
+{
+"t": "a + b",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a - b",
+"parts": [
+{
+"frags": [
+{
+"t": "a - b",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-5 degrees",
+"parts": [
+{
+"frags": [
+{
+"t": "-5 degrees",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a -5",
+"parts": [
+{
+"frags": [
+{
+"t": "a -5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(1.5)",
+"parts": [
+{
+"frags": [
+{
+"t": "1 . 5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.5",
+"parts": [
+{
+"frags": [
+{
+"t": "1.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat1.5",
+"parts": [
+{
+"frags": [
+{
+"t": "cat1.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat)1.",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat)-1",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 0.9
+},
+{
+"t": "1",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat)+1.5",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.1
+},
+{
+"t": "1.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\tcat",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\ncat",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a  cat",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"a\\tb\"1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "a b",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"a\\x41b\"",
+"parts": [
+{
+"frags": [
+{
+"t": "a\\x41b",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"a\\101b\"",
+"parts": [
+{
+"frags": [
+{
+"t": "a\\101b",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a, b, c,d,e",
+"parts": [
+{
+"frags": [
+{
+"t": "a, b, c, d, e",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",,a",
+"parts": [
+{
+"frags": [
+{
+"t": ", ,a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a,,b",
+"parts": [
+{
+"frags": [
+{
+"t": "a, ,b",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a.,b",
+"parts": [
+{
+"frags": [
+{
+"t": "a., b",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "masterpiece, best quality, (photorealistic)1.3, a portrait of a woman++ with (red hair)1.2, (blurry)0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "masterpiece, best quality,",
+"w": 1.0
+},
+{
+"t": "photorealistic",
+"w": 1.3
+},
+{
+"t": ", a portrait of a",
+"w": 1.0
+},
+{
+"t": "woman",
+"w": 1.2100000000000002
+},
+{
+"t": "with",
+"w": 1.0
+},
+{
+"t": "red hair",
+"w": 1.2
+},
+{
+"t": ",",
+"w": 1.0
+},
+{
+"t": "blurry",
+"w": 0.5
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(masterpiece)1.2, (best quality)++, 1girl, solo, (long hair:1.3)",
+"parts": [
+{
+"frags": [
+{
+"t": "masterpiece",
+"w": 1.2
+},
+{
+"t": ",",
+"w": 1.0
+},
+{
+"t": "best quality",
+"w": 1.2100000000000002
+},
+{
+"t": ", 1girl, solo, long hair:1 . 3",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a cat)+ (a dog)- (a bird)1.0",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.1
+},
+{
+"t": "a dog",
+"w": 0.9
+},
+{
+"t": "a bird",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a (cat)1.0 dog",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat)1 (dog)1.0",
+"parts": [
+{
+"frags": [
+{
+"t": "cat dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"cat\")1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "((cat))1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"(cat)\")1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat)1.1(dog)1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.1
+},
+{
+"t": "dog",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat++dog",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.2100000000000002
+},
+{
+"t": "dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat++ dog++",
+"parts": [
+{
+"frags": [
+{
+"t": "cat dog",
+"w": 1.2100000000000002
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat)++(dog)--",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.2100000000000002
+},
+{
+"t": "dog",
+"w": 0.81
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"cat\"\"dog\"",
+"parts": [
+{
+"frags": [
+{
+"t": "cat dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat)\"dog\"1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.0
+},
+{
+"t": "dog",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "an image of (a cat)0.0",
+"parts": [
+{
+"frags": [
+{
+"t": "an image of",
+"w": 1.0
+},
+{
+"t": "a cat",
+"w": 0.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat)0.00001",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1e-05
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat)100",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 100.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat)-0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 0.9
+},
+{
+"t": "0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(nan)1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "nan",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a\", \"b\").blend(inf, 1)",
+"parts": [
+{
+"blend": [
+[
+{
+"t": "a",
+"w": 1.0
+}
+],
+[
+{
+"t": "b",
+"w": 1.0
+}
+]
+],
+"bw": [
+"inf",
+1.0
+],
+"norm": true
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a\", \"b\").blend(nan, 1)",
+"parts": [
+{
+"blend": [
+[
+{
+"t": "a",
+"w": 1.0
+}
+],
+[
+{
+"t": "b",
+"w": 1.0
+}
+]
+],
+"bw": [
+"nan",
+1.0
+],
+"norm": true
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a\", \"b\").blend(x, 1)",
+"error": "ValueError: could not convert string to float: 'x'"
+},
+{
+"prompt": "(\"a\", \"b\").blend(k=1, 1)",
+"error": "ValueError: could not convert string to float: 'k'"
+},
+{
+"prompt": "(\"a\",\"b\").blend(1,1)",
+"parts": [
+{
+"blend": [
+[
+{
+"t": "a",
+"w": 1.0
+}
+],
+[
+{
+"t": "b",
+"w": 1.0
+}
+]
+],
+"bw": [
+1.0,
+1.0
+],
+"norm": true
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a (b, c). d",
+"parts": [
+{
+"frags": [
+{
+"t": "a b , c . d",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(b. c)1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "b . c",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"\"1.2 cat",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.2
+},
+{
+"t": "cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "()1.2 cat",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"\"",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"   \"",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a\", ).blend(1)",
+"parts": [
+{
+"frags": [
+{
+"t": "a , .blend(1)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "( \"a\" , \"b\" ) .blend( 1 , 2 )",
+"parts": [
+{
+"blend": [
+[
+{
+"t": "a",
+"w": 1.0
+}
+],
+[
+{
+"t": "b",
+"w": 1.0
+}
+]
+],
+"bw": [
+1.0,
+2.0
+],
+"norm": true
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\"a\", \"b\") .and()",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+}
+]
+},
+{
+"frags": [
+{
+"t": "b",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0,
+1.0
+]
+},
+{
+"prompt": "cat .attend(1.2)",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(cat) .attend(1.2)",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "élève++ café",
+"parts": [
+{
+"frags": [
+{
+"t": "élève",
+"w": 1.2100000000000002
+},
+{
+"t": "café",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫++ 犬-",
+"parts": [
+{
+"frags": [
+{
+"t": "猫",
+"w": 1.2100000000000002
+},
+{
+"t": "犬",
+"w": 0.9
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a cat+",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.1
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(a cat)1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "a cat",
+"w": 1.2
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "emoji 😀++",
+"parts": [
+{
+"frags": [
+{
+"t": "emoji",
+"w": 1.0
+},
+{
+"t": "😀",
+"w": 1.2100000000000002
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\ncat ",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++a\\\"a---,(",
+"parts": [
+{
+"frags": [
+{
+"t": "++a\"a---, (",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2 x  red\n=\\,  ,猫",
+"parts": [
+{
+"frags": [
+{
+"t": "2 x red =\\, , 猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫猫 \\,.attend(1.2  a\t\\,\\)withLora(\t",
+"parts": [
+{
+"frags": [
+{
+"t": "猫猫 \\, .attend(1.2 a \\, )withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\n2猫ano_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2 2猫ano_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(foo_bara    foo_barno_normalize1.2.and((",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(foo_bara foo_barno_normalize1.2.and((",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t.  a\\)++\\,",
+"parts": [
+{
+"frags": [
+{
+"t": ".",
+"w": 1.0
+},
+{
+"t": "a)",
+"w": 1.2100000000000002
+},
+{
+"t": "\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,foo_bar.and(no_normalizered  \"--",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, foo_bar.and(no_normalizered \"--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\n",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2no_normalize1.2dogdog.swap(  (0.5red1.2 ",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2no_normalize1.2dogdog.swap( (0.5red1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,(2猫",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, (2猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar  .swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar .swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " t_start=0.2t_start=0.2\\(\\,1.2red=cat1.2\\,.a",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2t_start=0.2(\\, 1.2red=cat1.2\\, .a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(\n redred\\, t_start=0.2foo_bar\\(",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend( redred\\, t_start=0.2foo_bar(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=red.blend(\\(1.2\\\"\\).attend(\n-",
+"parts": [
+{
+"frags": [
+{
+"t": "=red.blend((1.2\").attend( -",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"dog",
+"parts": [
+{
+"frags": [
+{
+"t": "\"dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5--0.5red.and(withLora(.\na",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5--0.5red.and(withLora(. a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog\\(no_normalize\\\"foo_barcat\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "dog(no_normalize\"foo_barcat)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",--a((",
+"parts": [
+{
+"frags": [
+{
+"t": ", --a((",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "ano_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "ano_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "xredcat2  =withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "xredcat2 =withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red)1.2\\(0.5cat.and(,",
+"parts": [
+{
+"frags": [
+{
+"t": "red)1.2(0.5cat.and(,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize   --red",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize --red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.51.2xno_normalize-",
+"parts": [
+{
+"frags": [
+{
+"t": "0.51.2xno_normalize-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")0.5.blend(=cat.blend(\"",
+"parts": [
+{
+"frags": [
+{
+"t": ")0.5.blend(=cat.blend(\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red1.2\"(",
+"parts": [
+{
+"frags": [
+{
+"t": "red1.2\"(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5.0.5t_start=0.2dog\\(猫.and(red猫0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5.0.5t_start=0.2dog(猫.and(red猫0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(\t++2).attend(cat   x 0.5xt_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend( ++2).attend(cat x 0.5xt_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(0.5.blend(1.2--2cat",
+"parts": [
+{
+"frags": [
+{
+"t": "(0.5.blend(1.2--2cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+  .swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "+ .swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5 withLora(foo_bar\t---cat.swap(+++猫",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5 withLora(foo_bar ---cat.swap(+++猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)猫.and(cat ",
+"parts": [
+{
+"frags": [
+{
+"t": ")猫.and(cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogred\t)\\\"\\)dog)\".swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "dogred )\")dog)\".swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat.",
+"parts": [
+{
+"frags": [
+{
+"t": "cat.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(\"red\\\"\\,0.5no_normalize++no_normalize,--猫++",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(\"red\"\\, 0.5no_normalize++no_normalize, --猫++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "ano_normalize1.21.2redno_normalize.attend(dog ",
+"parts": [
+{
+"frags": [
+{
+"t": "ano_normalize1.21.2redno_normalize.attend(dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n2cat(猫1.2\n",
+"parts": [
+{
+"frags": [
+{
+"t": "2cat(猫1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".0.5=t_start=0.2foo_barcatxfoo_bar猫 2foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ".0.5=t_start=0.2foo_barcatxfoo_bar猫 2foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t x 猫=  foo_bar2",
+"parts": [
+{
+"frags": [
+{
+"t": "x 猫= foo_bar2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2no_normalize\t\t猫t_start=0.2at_start=0.22+",
+"parts": [
+{
+"frags": [
+{
+"t": "2no_normalize 猫t_start=0.2at_start=0.22+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize1.2\\,  x foo_barfoo_barno_normalize0.5xfoo_bar+",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize1.2\\, x foo_barfoo_barno_normalize0.5xfoo_bar+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2.and(foo_bar0.5cat  \t1.2withLora(  no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2.and(foo_bar0.5cat 1.2withLora( no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_barx.and(redno_normalize.attend(no_normalize2-++猫no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_barx.and(redno_normalize.attend(no_normalize2-++猫no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t1.2+dog 2猫t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2+dog 2猫t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "redx+no_normalizered",
+"parts": [
+{
+"frags": [
+{
+"t": "redx+no_normalizered",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫\t.and(t_start=0.2,+2xdog- ",
+"parts": [
+{
+"frags": [
+{
+"t": "猫 .and(t_start=0.2,",
+"w": 1.0
+},
+{
+"t": "+2xdog",
+"w": 0.9
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++--no_normalizered)a\\(.blend(red",
+"parts": [
+{
+"frags": [
+{
+"t": "++--no_normalizered)a(.blend(red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2adog  2cat=",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2adog 2cat=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")\ncatx\tred\\\"1.2.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": ") catx red\"1.2.swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a.blend(2  )  red  t_start=0.21.2\t",
+"parts": [
+{
+"frags": [
+{
+"t": "a.blend(2 ) red t_start=0.21.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog.red)cat \\)0.5foo_bart_start=0.22 foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "dog.red)cat )0.5foo_bart_start=0.22 foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5a)\\(--",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5a)(--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat=red++0.5\\\".blend(.   .blend(  1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "cat=red++0.5\".blend(. .blend( 1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.50.50.5catt_start=0.2\\,0.5猫 cat猫0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "0.50.50.5catt_start=0.2\\, 0.5猫 cat猫0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2\\)\\\"\")foo_bar--withLora(\\(t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2)\"\")foo_bar--withLora((t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x\\(+1.2.blend(cat",
+"parts": [
+{
+"frags": [
+{
+"t": "x(+1.2.blend(cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t,.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": ", .attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++t_start=0.2.swap(cat++",
+"parts": [
+{
+"frags": [
+{
+"t": "++t_start=0.2.swap(cat++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ( =red-t_start=0.2red\t1.2a",
+"parts": [
+{
+"frags": [
+{
+"t": "( =red-t_start=0.2red 1.2a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\" no_normalize.blend()x1.2.swap(cat \tfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "\" no_normalize.blend()x1.2.swap(cat foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  2 t_start=0.2 foo_bardog+a\t)",
+"parts": [
+{
+"frags": [
+{
+"t": "2 t_start=0.2 foo_bardog+a )",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2\n\"(x0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2 \"(x0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " \\\",.a--dog=\\,foo_bar2",
+"parts": [
+{
+"frags": [
+{
+"t": "\", .a--dog=\\, foo_bar2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5 x\\\"\"red-,x,猫a",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5 x\"\"red-, x, 猫a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a  ",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2,.attend(t_start=0.2--+withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2, .attend(t_start=0.2--+withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red\",= , 2withLora(foo_bar猫  x  ",
+"parts": [
+{
+"frags": [
+{
+"t": "red\", = , 2withLora(foo_bar猫 x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(x猫withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(x猫withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2cat1.2reddog",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2cat1.2reddog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar).and(\\,x",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar).and(\\, x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x0.5-no_normalize\twithLora(.0.5.++x,",
+"parts": [
+{
+"frags": [
+{
+"t": "x0.5-no_normalize withLora(.0.5.++x,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(catwithLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(catwithLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "red.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a=-redt_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "a=-redt_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize\\\"0.5catdog)cat,redacat2猫-",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize\"0.5catdog)cat,",
+"w": 1.0
+},
+{
+"t": "redacat2猫",
+"w": 0.9
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "--0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2.",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--t_start=0.2\t.blend(2red  no_normalize+2",
+"parts": [
+{
+"frags": [
+{
+"t": "--t_start=0.2 .blend(2red no_normalize+2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-- dogcat\"",
+"parts": [
+{
+"frags": [
+{
+"t": "-- dogcat\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)\t.blend(1.2dogno_normalizered\n1.22\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": ") .blend(1.2dogno_normalizered 1.22\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": ".t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(  .swap(猫,\nt_start=0.20.5no_normalize,)",
+"parts": [
+{
+"frags": [
+{
+"t": ".and( .swap(猫, t_start=0.20.5no_normalize, )",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(, \\).blend(.swap(x-.and(foo_bar+",
+"parts": [
+{
+"frags": [
+{
+"t": "(, ).blend(.swap(x-.and(foo_bar+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(猫",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\n.and(20.5猫",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2 .and(20.5猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " 0.5 t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5 t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(,(++dogred0.5\\(.attend( t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "(, (++dogred0.5(.attend( t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++2.blend(--.2a+\\\"=.,(",
+"parts": [
+{
+"frags": [
+{
+"t": "++2.blend(--.2a+\"=., (",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2-\\\"  \\,.attend(t_start=0.2foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2-\" \\, .attend(t_start=0.2foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+a\\,a\tfoo_bar.swap(\"x",
+"parts": [
+{
+"frags": [
+{
+"t": "+a\\, a foo_bar.swap(\"x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ")foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(=\tno_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "(= no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(\n ",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  2++--dog1.2\n\"\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "2",
+"w": 1.2100000000000002
+},
+{
+"t": "--dog1.2 \"(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.21.2(",
+"parts": [
+{
+"frags": [
+{
+"t": "1.21.2(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--cat  ",
+"parts": [
+{
+"frags": [
+{
+"t": "--cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2-  withLora(t_start=0.2.)2t_start=0.2no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "2",
+"w": 0.9
+},
+{
+"t": "withLora(t_start=0.2.)2t_start=0.2no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  red.",
+"parts": [
+{
+"frags": [
+{
+"t": "red.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫\\)+猫x",
+"parts": [
+{
+"frags": [
+{
+"t": "猫)+猫x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar++(no_normalize.and(xa0.5dog",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar",
+"w": 1.2100000000000002
+},
+{
+"t": "(no_normalize.and(xa0.5dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",.swap(\tfoo_bar猫2 猫\tcat\n",
+"parts": [
+{
+"frags": [
+{
+"t": ", .swap( foo_bar猫2 猫 cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x-t_start=0.2t_start=0.2 2\n\\\"cat.",
+"parts": [
+{
+"frags": [
+{
+"t": "x-t_start=0.2t_start=0.2 2 \"cat.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  猫",
+"parts": [
+{
+"frags": [
+{
+"t": "猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(,猫2++.and( 0.50.5",
+"parts": [
+{
+"frags": [
+{
+"t": "(,",
+"w": 1.0
+},
+{
+"t": "猫2",
+"w": 1.2100000000000002
+},
+{
+"t": ".and( 0.50.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n\"a.and(dog=.blend(.blend(2.blend(\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "\"a.and(dog=.blend(.blend(2.blend(\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ) 1.2\\(",
+"parts": [
+{
+"frags": [
+{
+"t": ") 1.2(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize--no_normalize\n2(,foo_bar0.50.5).blend(t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize",
+"w": 0.81
+},
+{
+"t": "no_normalize 2(, foo_bar0.50.5).blend(t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizecatfoo_bar0.5--)",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizecatfoo_bar0.5--)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.21.2\\\".blend(\"dog--dog猫-1.2)",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.21.2\".blend(\"dog--dog猫-1.2)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++\"\\( x\t0.5dog)withLora( red",
+"parts": [
+{
+"frags": [
+{
+"t": "++\"( x 0.5dog)withLora( red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog 1.2)",
+"parts": [
+{
+"frags": [
+{
+"t": "dog 1.2)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(.and(-.swap(x1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "(.and(-.swap(x1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red\"+foo_barxx\\(t_start=0.2no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "red\"+foo_barxx(t_start=0.2no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizeno_normalizex",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizeno_normalizex",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a.attend(.attend(\\,.blend(cat",
+"parts": [
+{
+"frags": [
+{
+"t": "a.attend(.attend(\\, .blend(cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫 .and(   \t\n 1.2 2",
+"parts": [
+{
+"frags": [
+{
+"t": "猫 .and( 1.2 2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--no_normalize \\)xxwithLora(.2cat",
+"parts": [
+{
+"frags": [
+{
+"t": "--no_normalize )xxwithLora(.2cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(foo_bar=0.5no_normalize)",
+"parts": [
+{
+"frags": [
+{
+"t": "(foo_bar=0.5no_normalize)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(t_start=0.2猫2",
+"parts": [
+{
+"frags": [
+{
+"t": "(t_start=0.2猫2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "awithLora(\n .swap(1.2foo_bar\"\\,.and(",
+"parts": [
+{
+"frags": [
+{
+"t": "awithLora( .swap(1.2foo_bar\"\\, .and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2no_normalize1.2\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "2no_normalize1.2)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog(\\, .and(",
+"parts": [
+{
+"frags": [
+{
+"t": "dog(\\, .and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "=.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2.swap( no_normalize\t",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2.swap( no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "redno_normalize 1.2\"",
+"parts": [
+{
+"frags": [
+{
+"t": "redno_normalize 1.2\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a猫\"a",
+"parts": [
+{
+"frags": [
+{
+"t": "a猫\"a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a  redno_normalize--+afoo_bar)",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+},
+{
+"t": "redno_normalize",
+"w": 0.81
+},
+{
+"t": "+afoo_bar)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "catdog\"++1.2,",
+"parts": [
+{
+"frags": [
+{
+"t": "catdog\"++1.2,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "xa\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "xa)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(a猫\"",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(a猫\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-withLora(2\t1.2\\(x.attend(\\\"\\\"red +",
+"parts": [
+{
+"frags": [
+{
+"t": "-withLora(2 1.2(x.attend(\"\"red +",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-2  0.5\\)0.52 dog1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "-2 0.5)0.52 dog1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar.t_start=0.2.no_normalize0.5+x20.5",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar.t_start=0.2.no_normalize0.5+x20.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".\" )++\t \\)",
+"parts": [
+{
+"frags": [
+{
+"t": ".\" )++ )",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " .attend(t_start=0.221.2withLora(++1.22a1.2(dogfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(t_start=0.221.2withLora(++1.22a1.2(dogfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "redno_normalize     ",
+"parts": [
+{
+"frags": [
+{
+"t": "redno_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+\\)catred.(0.50.5red++",
+"parts": [
+{
+"frags": [
+{
+"t": "+)catred.(0.50.5red++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.20.5",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.20.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend((x",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend((x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a . 猫.attend(.and(no_normalize0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "a . 猫.attend(.and(no_normalize0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--t_start=0.2\\(dog-1.2 ",
+"parts": [
+{
+"frags": [
+{
+"t": "--t_start=0.2(dog-1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=1.22no_normalize0.5\t.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "=1.22no_normalize0.5 .blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(dog2猫++",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(dog2猫++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".withLora(猫\") withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": ".withLora(猫\") withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+ 2   no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "+ 2 no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫0.5猫  cat0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "猫0.5猫 cat0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x).blend(dog",
+"parts": [
+{
+"frags": [
+{
+"t": "x).blend(dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(.and(t_start=0.2red 1.2dogdog\t=",
+"parts": [
+{
+"frags": [
+{
+"t": "(.and(t_start=0.2red 1.2dogdog =",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\, + ",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, +",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++dog\\(2 ",
+"parts": [
+{
+"frags": [
+{
+"t": "++dog(2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "xfoo_barred猫foo_barxxno_normalizered.blend(20.5",
+"parts": [
+{
+"frags": [
+{
+"t": "xfoo_barred猫foo_barxxno_normalizered.blend(20.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(a.attend(foo_bar0.5猫a-- catfoo_bar.and( ",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(a.attend(foo_bar0.5猫a-- catfoo_bar.and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogdog-++.swap(,\\,dog  ",
+"parts": [
+{
+"frags": [
+{
+"t": "dogdog",
+"w": 0.9
+},
+{
+"t": "++.swap(, \\, dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"x==\\\"1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "\"x==\"1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogxcat",
+"parts": [
+{
+"frags": [
+{
+"t": "dogxcat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x  \\(\\( 猫foo_bar+red",
+"parts": [
+{
+"frags": [
+{
+"t": "x (( 猫foo_bar+red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-0.5\n2\\)no_normalize.attend(++=\\(猫dogt_start=0.2\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "-0.5 2)no_normalize.attend(++=(猫dogt_start=0.2)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(-no_normalizered=a\".猫+",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(-no_normalizered=a\".猫+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2foo_barwithLora(--++dog+.no_normalize\\,0.5\t\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "2foo_barwithLora(--++dog+.no_normalize\\, 0.5 (",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5-x)\"x.猫猫cat",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5-x)\"x.猫猫cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ++++(=foo_barcat",
+"parts": [
+{
+"frags": [
+{
+"t": "++++(=foo_barcat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",\\(猫.blend(.swap(--0.5\n2foo_bar++redred ",
+"parts": [
+{
+"frags": [
+{
+"t": ", (猫.blend(.swap(--0.5",
+"w": 1.0
+},
+{
+"t": "2foo_bar",
+"w": 1.2100000000000002
+},
+{
+"t": "redred",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(dog 2--red.attend(2.blend( withLora(\\)\\)",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(dog",
+"w": 1.0
+},
+{
+"t": "2",
+"w": 0.81
+},
+{
+"t": "red.attend(2.blend( withLora())",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-,",
+"parts": [
+{
+"frags": [
+{
+"t": "-,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(dogx no_normalizex ",
+"parts": [
+{
+"frags": [
+{
+"t": "(dogx no_normalizex",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,foo_bar猫catno_normalizewithLora(catredt_start=0.2(-",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, foo_bar猫catno_normalizewithLora(catredt_start=0.2(-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize2",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2no_normalizeno_normalize-0.5 adog ",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2no_normalizeno_normalize-0.5 adog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizefoo_bar\\\".attend(.attend(\\\".swap(a",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizefoo_bar\".attend(.attend(\".swap(a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ,",
+"parts": [
+{
+"frags": [
+{
+"t": ",",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2  .dog)猫\\(.(\ncat=1.2 ",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2 .dog)猫(.( cat=1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2t_start=0.2no_normalizewithLora( x.blend()a)foo_barred",
+"parts": [
+{
+"frags": [
+{
+"t": "2t_start=0.2no_normalizewithLora( x.blend()a)foo_barred",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-\"withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "-\"withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--=-no_normalizea1.2\\,catt_start=0.2t_start=0.2\n20.5.",
+"parts": [
+{
+"frags": [
+{
+"t": "--=-no_normalizea1.2\\, catt_start=0.2t_start=0.2 20.5.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-)x",
+"parts": [
+{
+"frags": [
+{
+"t": "-)x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-猫withLora(,\t.and(",
+"parts": [
+{
+"frags": [
+{
+"t": "-猫withLora(, .and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--",
+"parts": [
+{
+"frags": [
+{
+"t": "--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=++withLora(.attend(2(x=\\,0.5red,0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "=++withLora(.attend(2(x=\\, 0.5red, 0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(.and(foo_bar\n2.ano_normalizecat1.2\\,cat",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(.and(foo_bar 2.ano_normalizecat1.2\\, cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".  .attend((\t\n",
+"parts": [
+{
+"frags": [
+{
+"t": ". .attend((",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\ndog\\,\\\"no_normalize\n",
+"parts": [
+{
+"frags": [
+{
+"t": "dog\\, \"no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"\naacata\"aaa\\)foo_bar\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "\" aacata\"aaa)foo_bar)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog\\)-red.swap(++1.2\\(.blend(xt_start=0.2.+2",
+"parts": [
+{
+"frags": [
+{
+"t": "dog)-red.swap(++1.2(.blend(xt_start=0.2.+2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar.and(2++",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar.and(2++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "redcat=",
+"parts": [
+{
+"frags": [
+{
+"t": "redcat=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2t_start=0.2catredx  .and( catredfoo_bar=0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2t_start=0.2catredx .and( catredfoo_bar=0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a.swap( catt_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "a.swap( catt_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2++t_start=0.2.and(.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2++t_start=0.2.and(.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫",
+"parts": [
+{
+"frags": [
+{
+"t": "猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(catdog",
+"parts": [
+{
+"frags": [
+{
+"t": "(catdog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"--a\\)foo_bar2",
+"parts": [
+{
+"frags": [
+{
+"t": "\"--a)foo_bar2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " dog.blend(no_normalizea\\(0.52.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "dog.blend(no_normalizea(0.52.blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\")2  a1.2=(",
+"parts": [
+{
+"frags": [
+{
+"t": "\")2 a1.2=(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar  -xt_start=0.2=cat)\\,+",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar -xt_start=0.2=cat)\\, +",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x,.attend(red0.5 \\)no_normalizex2no_normalizeno_normalize+.and(",
+"parts": [
+{
+"frags": [
+{
+"t": "x, .attend(red0.5",
+"w": 1.0
+},
+{
+"t": ")no_normalizex2no_normalizeno_normalize",
+"w": 1.1
+},
+{
+"t": ".and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"no_normalize\n,\n- 0.5-- \\(",
+"parts": [
+{
+"frags": [
+{
+"t": "\"no_normalize , - 0.5-- (",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,withLora(red",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, withLora(red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(--1.2catfoo_bar-cat0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "(--1.2catfoo_bar-cat0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n.attend(.attend(,.blend(t_start=0.2a",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(.attend(, .blend(t_start=0.2a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2x.attend(x-",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2x.attend(x-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)withLora(x\\\"dog20.5foo_bar 21.2 awithLora(",
+"parts": [
+{
+"frags": [
+{
+"t": ")withLora(x\"dog20.5foo_bar 21.2 awithLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_barxa猫++ ",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_barxa猫",
+"w": 1.2100000000000002
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " --\t\\)   redfoo_barwithLora(-t_start=0.2猫+",
+"parts": [
+{
+"frags": [
+{
+"t": "-- ) redfoo_barwithLora(-t_start=0.2猫+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(axdoga",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(axdoga",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x.swap((",
+"parts": [
+{
+"frags": [
+{
+"t": "x.swap((",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(no_normalize0.5\\\"\\\"red \\,",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(no_normalize0.5\"\"red \\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t.blend(dog\\(\\\"no_normalize\\(",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(dog(\"no_normalize(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+猫.swap(redwithLora(no_normalize.swap(\ndog.",
+"parts": [
+{
+"frags": [
+{
+"t": "+猫.swap(redwithLora(no_normalize.swap( dog.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "xa(dog2no_normalizeno_normalize \")  ",
+"parts": [
+{
+"frags": [
+{
+"t": "xa(dog2no_normalizeno_normalize \")",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+cat1.2xfoo_barwithLora(.attend(2withLora(red猫t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "+cat1.2xfoo_barwithLora(.attend(2withLora(red猫t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫at_start=0.2( a\\(\twithLora(\t",
+"parts": [
+{
+"frags": [
+{
+"t": "猫at_start=0.2( a( withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(\\,cat(foo_bar\n+a",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(\\, cat(foo_bar +a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=.and(t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "=.and(t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " .blend(.and(",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(.and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")\\\".blend(dogx",
+"parts": [
+{
+"frags": [
+{
+"t": ")\".blend(dogx",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  .attend(t_start=0.2no_normalize\\\"x.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(t_start=0.2no_normalize\"x.swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\\\"1.2,,.-catcat.blend()dog",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2\"1.2, ,.-catcat.blend()dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\\\".and(-no_normalize+no_normalizefoo_bar.blend(\\(\"\na=",
+"parts": [
+{
+"frags": [
+{
+"t": "a\".and(-no_normalize+no_normalizefoo_bar.blend((\" a=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2.and(--,.swap(t_start=0.2.\t\\) 2.",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2.and(--, .swap(t_start=0.2. ) 2.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2++no_normalizered(",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2++no_normalizered(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " dog0.5no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "dog0.5no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "awithLora(++--1.2 .",
+"parts": [
+{
+"frags": [
+{
+"t": "awithLora(++--1.2 .",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"--catdogx.attend(++",
+"parts": [
+{
+"frags": [
+{
+"t": "\"--catdogx.attend(++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5\\(1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5(1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(x.and(\\(dog---猫0.5\n",
+"parts": [
+{
+"frags": [
+{
+"t": "(x.and((dog---猫0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\\(.attend(\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "a(.attend((",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--\n\ncat\\,x\nafoo_bar+",
+"parts": [
+{
+"frags": [
+{
+"t": "-- cat\\, x",
+"w": 1.0
+},
+{
+"t": "afoo_bar",
+"w": 1.1
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n \\,adog++ \\\"\\,.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "\\,",
+"w": 1.0
+},
+{
+"t": "adog",
+"w": 1.2100000000000002
+},
+{
+"t": "\"\\, .swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(.swap(foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(.swap(foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2dogt_start=0.2 0.5++1.2.blend(1.21.20.5--t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2dogt_start=0.2 0.5++1.2.blend(1.21.20.5--t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " \\\"no_normalize0.5猫2.and(\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "\"no_normalize0.5猫2.and((",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)0.5withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": ")0.5withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")t_start=0.2dog\t",
+"parts": [
+{
+"frags": [
+{
+"t": ")t_start=0.2dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(\\,dogxfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(\\, dogxfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",2)\\(no_normalize++.attend(t_start=0.2t_start=0.2red ",
+"parts": [
+{
+"frags": [
+{
+"t": ", 2)(no_normalize++.attend(t_start=0.2t_start=0.2red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.22a1.2+\n21.2 1.2.2.blend((",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.22a1.2+ 21.2 1.2.2.blend((",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "catno_normalize\"猫.swap(no_normalize-.attend(a\n\n)",
+"parts": [
+{
+"frags": [
+{
+"t": "catno_normalize\"猫.swap(no_normalize-.attend(a )",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"++cat  .attend(++---.and(猫t_start=0.2no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "\"",
+"w": 1.2100000000000002
+},
+{
+"t": "cat .attend(++---.and(猫t_start=0.2no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2red(1.20.5t_start=0.2.and(1.2t_start=0.2a.\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2red(1.20.5t_start=0.2.and(1.2t_start=0.2a.\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)0.5=--.",
+"parts": [
+{
+"frags": [
+{
+"t": ")0.5=--.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".catx1.20.5withLora( \\,0.5\t++\\\"cat",
+"parts": [
+{
+"frags": [
+{
+"t": ".catx1.20.5withLora( \\, 0.5 ++\"cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "+)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "22no_normalizered t_start=0.2no_normalize0.5x+",
+"parts": [
+{
+"frags": [
+{
+"t": "22no_normalizered t_start=0.2no_normalize0.5x+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " +red\n1.2  0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "+red 1.2 0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++1.2.猫2",
+"parts": [
+{
+"frags": [
+{
+"t": "++1.2.猫2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".red+++  ",
+"parts": [
+{
+"frags": [
+{
+"t": ".red+++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(xcat-.and(.\"\n\\)\\)+ foo_barwithLora(",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(xcat-.and(.\"",
+"w": 1.0
+},
+{
+"t": "))",
+"w": 1.1
+},
+{
+"t": "foo_barwithLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog,\\,\\)t_start=0.2\\\"no_normalize))",
+"parts": [
+{
+"frags": [
+{
+"t": "dog, \\, )t_start=0.2\"no_normalize))",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " 猫\\)xx.and(",
+"parts": [
+{
+"frags": [
+{
+"t": "猫)xx.and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "redt_start=0.2red ",
+"parts": [
+{
+"frags": [
+{
+"t": "redt_start=0.2red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=)t_start=0.2=",
+"parts": [
+{
+"frags": [
+{
+"t": "=)t_start=0.2=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "redxred+\tdog( 2t_start=0.2\\,red",
+"parts": [
+{
+"frags": [
+{
+"t": "redxred",
+"w": 1.1
+},
+{
+"t": "dog( 2t_start=0.2\\, red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  .swap(.swap().猫dogfoo_barcat",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(.swap().猫dogfoo_barcat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫 a-++red.attend(猫x",
+"parts": [
+{
+"frags": [
+{
+"t": "猫",
+"w": 1.0
+},
+{
+"t": "a",
+"w": 0.9
+},
+{
+"t": "++red.attend(猫x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n redno_normalize\n0.5foo_bar \\,  猫\\(\t猫",
+"parts": [
+{
+"frags": [
+{
+"t": "redno_normalize 0.5foo_bar \\, 猫( 猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " \"\\)red",
+"parts": [
+{
+"frags": [
+{
+"t": "\")red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2x\n猫猫.swap(0.5++)withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2x 猫猫.swap(0.5++)withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\()no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "()no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--withLora((2xcat2-\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "--withLora((2xcat2-\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\n\n.\\)no_normalize-  dogno_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "a .)no_normalize- dogno_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(dogwithLora(..and(1.2dog(x\\,=\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "(dogwithLora(..and(1.2dog(x\\, =\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " x1.2red)(x",
+"parts": [
+{
+"frags": [
+{
+"t": "x1.2red)(x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2\t\\\"no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "2 \"no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red0.5\"foo_bar0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "red0.5\"foo_bar0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " withLora(no_normalizedogcatdog  catt_start=0.22.blend(foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(no_normalizedogcatdog catt_start=0.22.blend(foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"2猫withLora(0.51.2t_start=0.21.2.and(no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "\"2猫withLora(0.51.2t_start=0.21.2.and(no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2t_start=0.2+  -",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2t_start=0.2+ -",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog\\)\tcat.withLora(\\,.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "dog) cat.withLora(\\, .blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)+red0.5猫.swap(2redfoo_bar)  a",
+"parts": [
+{
+"frags": [
+{
+"t": ")+red0.5猫.swap(2redfoo_bar) a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-猫1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "-猫1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a.attend(\t=.attend(\\\"2",
+"parts": [
+{
+"frags": [
+{
+"t": "a.attend( =.attend(\"2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat.attend(withLora(catt_start=0.2x++++",
+"parts": [
+{
+"frags": [
+{
+"t": "cat.attend(withLora(catt_start=0.2x++++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x   x猫",
+"parts": [
+{
+"frags": [
+{
+"t": "x x猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " 1.2\\,.swap(.attend(猫-(x\\).blend(.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2\\, .swap(.attend(猫-(x).blend(.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫red猫\n\\\"foo_barcatwithLora(no_normalize\n\t=dog",
+"parts": [
+{
+"frags": [
+{
+"t": "猫red猫 \"foo_barcatwithLora(no_normalize =dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)0.5\n++.blend(--.and(1.2\"0.5t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": ")0.5 ++.blend(--.and(1.2\"0.5t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " -\\(dogreda\\\"catx\\\"-",
+"parts": [
+{
+"frags": [
+{
+"t": "-(dogreda\"catx\"",
+"w": 0.9
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--dog2t_start=0.22",
+"parts": [
+{
+"frags": [
+{
+"t": "--dog2t_start=0.22",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫,+\\,a0.51.2)foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "猫, +\\, a0.51.2)foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫1.2\\(\")dog0.5 a--t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "猫1.2(\")dog0.5",
+"w": 1.0
+},
+{
+"t": "a",
+"w": 0.81
+},
+{
+"t": "t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\, ( \\\"no_normalize\\\"reda ",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, ( \"no_normalize\"reda",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++.--foo_barx=)\\,0.5++0.5no_normalizet_start=0.2red",
+"parts": [
+{
+"frags": [
+{
+"t": "++.--foo_barx=)\\, 0.5++0.5no_normalizet_start=0.2red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogcat1.2\"  foo_bar +.",
+"parts": [
+{
+"frags": [
+{
+"t": "dogcat1.2\" foo_bar +.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog",
+"parts": [
+{
+"frags": [
+{
+"t": "dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++. \" \\\"\tt_start=0.2.attend(1.2.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "++. \\ t_start=0.2.attend(1.2.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a--.dog .attend(猫dogt_start=0.2\n\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 0.81
+},
+{
+"t": ".dog .attend(猫dogt_start=0.2 (",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(\".and(",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(\".and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"a\".)21.2",
+"parts": [
+{
+"frags": [
+{
+"t": "a .)21.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+++0.5x ()no_normalize++t_start=0.2 ",
+"parts": [
+{
+"frags": [
+{
+"t": "+++0.5x",
+"w": 1.0
+},
+{
+"t": "no_normalize",
+"w": 1.2100000000000002
+},
+{
+"t": "t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫.and(1.2 1.2a(--1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "猫.and(1.2 1.2a(--1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(++.a-t_start=0.2no_normalize,red.swap(--\"2",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(++.a-t_start=0.2no_normalize, red.swap(--\"2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  1.2foo_bar=\n cat2.swap(1.2 red  ++",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2foo_bar= cat2.swap(1.2 red ++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  .猫0.5)cat\"++猫",
+"parts": [
+{
+"frags": [
+{
+"t": ".猫0.5)cat\"++猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x.and(.swap(\\)t_start=0.2foo_bar,",
+"parts": [
+{
+"frags": [
+{
+"t": "x.and(.swap()t_start=0.2foo_bar,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,\\(a.swap(猫\\\"1.2\\)-.attend(-=t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, (a.swap(猫\"1.2)-.attend(-=t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "adog\nx.attend(-)dogdog\\\"\"foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "adog",
+"w": 1.0
+},
+{
+"t": "x",
+"w": 0.9
+},
+{
+"t": "dogdog\"\"foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(猫0.5\\)(,1.2foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(猫0.5)(, 1.2foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x猫x  -ared猫",
+"parts": [
+{
+"frags": [
+{
+"t": "x猫x -ared猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, 1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"猫.blend( (foo_bar2foo_bar  ",
+"parts": [
+{
+"frags": [
+{
+"t": "\"猫.blend( (foo_bar2foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat\txfoo_bar21.2=foo_barfoo_bar0.5+2",
+"parts": [
+{
+"frags": [
+{
+"t": "cat xfoo_bar21.2=foo_barfoo_bar0.5+2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".foo_bar 0.5.\\\".attend(foo_bardog",
+"parts": [
+{
+"frags": [
+{
+"t": ".foo_bar 0.5.\".attend(foo_bardog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++",
+"parts": [
+{
+"frags": [
+{
+"t": "++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(foo_bardog.at_start=0.2=\t1.2x",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(foo_bardog.at_start=0.2= 1.2x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize.withLora(.swap(--no_normalize)x",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize.withLora(.swap(--no_normalize)x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " t_start=0.2.-cat.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2.-cat.blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+.swap(1.2a 1.2\\\")x\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "+.swap(1.2a 1.2\")x(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "20.5t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "20.5t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " x)2猫1.2catno_normalize1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "x)2猫1.2catno_normalize1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2x.attend(,",
+"parts": [
+{
+"frags": [
+{
+"t": "2x.attend(,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2猫.and(--0.5x1.2x2\\( ",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2猫.and(--0.5x1.2x2(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5x=t_start=0.2.attend(.and(.and(-- \\)cat",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5x=t_start=0.2.attend(.and(.and(-- )cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "at_start=0.2猫\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "at_start=0.2猫(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"  ",
+"parts": [
+{
+"frags": [
+{
+"t": "\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"--.swap(no_normalize.\"",
+"parts": [
+{
+"frags": [
+{
+"t": "\"--.swap(no_normalize.\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2猫.t_start=0.2,0.5no_normalize\\)2t_start=0.2\t ",
+"parts": [
+{
+"frags": [
+{
+"t": "2猫.t_start=0.2, 0.5no_normalize)2t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(no_normalize,t_start=0.2--)dog",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(no_normalize, t_start=0.2--)dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\\(2ano_normalizet_start=0.2afoo_bar\\\".dog.",
+"parts": [
+{
+"frags": [
+{
+"t": "((2ano_normalizet_start=0.2afoo_bar\".dog.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog\t++++   2withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "dog ++++ 2withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--(\\(foo_bar\n-dog",
+"parts": [
+{
+"frags": [
+{
+"t": "--((foo_bar -dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n--\t\t\"\\\"2 2",
+"parts": [
+{
+"frags": [
+{
+"t": "--",
+"w": 1.0
+},
+{
+"t": "\\",
+"w": 2.0
+},
+{
+"t": "2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\\(,catwithLora(-猫+\n",
+"parts": [
+{
+"frags": [
+{
+"t": "a(, catwithLora(-猫+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)ax -xredcat",
+"parts": [
+{
+"frags": [
+{
+"t": ")ax -xredcat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"\n=+\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "\" =+\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5-foo_bar+.\\\"\\(a++t_start=0.2)",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5-foo_bar+.\"(a++t_start=0.2)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "xfoo_bar.swap(cat++(dog0.5no_normalizewithLora(dog",
+"parts": [
+{
+"frags": [
+{
+"t": "xfoo_bar.swap(cat++(dog0.5no_normalizewithLora(dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(-x0.5.attend(dog2a\\)",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(-x0.5.attend(dog2a)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5ared1.2\t.swap(.blend(dog猫",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5ared1.2 .swap(.blend(dog猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".x",
+"parts": [
+{
+"frags": [
+{
+"t": ".x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize\"cat猫0.5no_normalize\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize\"cat猫0.5no_normalize)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n.swap(catwithLora(",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(catwithLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog\"2red--\t ",
+"parts": [
+{
+"frags": [
+{
+"t": "dog\"2red--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat\\).attend(++.\\(++)\\\"cat++ .blend(猫",
+"parts": [
+{
+"frags": [
+{
+"t": "cat).attend(++.(++)\"cat++ .blend(猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x++--dog0.50.5cat++",
+"parts": [
+{
+"frags": [
+{
+"t": "x",
+"w": 1.2100000000000002
+},
+{
+"t": "--dog0.50.5cat++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " \"(2foo_bardog\"",
+"parts": [
+{
+"frags": [
+{
+"t": "\"(2foo_bardog\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " red\\\"\\(a \t--2\\\"no_normalize2x",
+"parts": [
+{
+"frags": [
+{
+"t": "red\"(a --2\"no_normalize2x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " no_normalize0.5.and(\\(withLora(--",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize0.5.and((withLora(--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "..attend(.and()",
+"parts": [
+{
+"frags": [
+{
+"t": "..attend(.and()",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog+\na",
+"parts": [
+{
+"frags": [
+{
+"t": "dog",
+"w": 1.1
+},
+{
+"t": "a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar\\)猫red2xt_start=0.2\"\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar)猫red2xt_start=0.2\"\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\".attend(猫( redwithLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "\".attend(猫( redwithLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " (猫withLora(1.2no_normalizex猫",
+"parts": [
+{
+"frags": [
+{
+"t": "(猫withLora(1.2no_normalizex猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+",
+"parts": [
+{
+"frags": [
+{
+"t": "+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)  \\,1.2)1.2++",
+"parts": [
+{
+"frags": [
+{
+"t": ") \\, 1.2)1.2++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++catt_start=0.2=no_normalize\"猫",
+"parts": [
+{
+"frags": [
+{
+"t": "++catt_start=0.2=no_normalize\"猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " .blend(  cat",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend( cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "xacat\")dog",
+"parts": [
+{
+"frags": [
+{
+"t": "xacat\")dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " no_normalizet_start=0.2cat  .and(red.attend((\\\"0.5  ",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizet_start=0.2cat .and(red.attend((\"0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(=2\"1.2(.swap(,red\\\"2no_normalizered",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(=2\"1.2(.swap(, red\"2no_normalizered",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "..and(foo_bar1.2(.attend(.2no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "..and(foo_bar1.2(.attend(.2no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)\\\".attend(\"foo_barno_normalize\\,,",
+"parts": [
+{
+"frags": [
+{
+"t": ")\".attend(\"foo_barno_normalize\\, ,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "red(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++  dogt_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "++ dogt_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(\\)redno_normalize.",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora()redno_normalize.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog0.5\n",
+"parts": [
+{
+"frags": [
+{
+"t": "dog0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red-t_start=0.2\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "red-t_start=0.2\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog(++1.22+\n+..swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "dog(++1.22+ +..swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+\n",
+"parts": [
+{
+"frags": [
+{
+"t": "+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x猫red--猫",
+"parts": [
+{
+"frags": [
+{
+"t": "x猫red",
+"w": 0.81
+},
+{
+"t": "猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\twithLora(\\) ++.attend(\\(red\\,cat\\,.and(",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora() ++.attend((red\\, cat\\, .and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "redred++猫.and(.and(\\),",
+"parts": [
+{
+"frags": [
+{
+"t": "redred",
+"w": 1.2100000000000002
+},
+{
+"t": "猫.and(.and(),",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend( \\)dog\\,  red",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend( )dog\\, red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"2",
+"parts": [
+{
+"frags": [
+{
+"t": "\"2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2a\\)xared0.5.attend(  =.blend(\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2a)xared0.5.attend( =.blend(\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫red\tno_normalize\n.attend(-dog --\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "猫red no_normalize .attend(-dog --\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(2no_normalize\" ,",
+"parts": [
+{
+"frags": [
+{
+"t": "(2no_normalize\" ,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"\\\".blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "\"\".blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n   a) x猫axdog ",
+"parts": [
+{
+"frags": [
+{
+"t": "a) x猫axdog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,.1.2catafoo_bar=1.2-.attend(x ",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, .1.2catafoo_bar=1.2-.attend(x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++\\(.attend(a",
+"parts": [
+{
+"frags": [
+{
+"t": "++(.attend(a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog\\)+x\\)no_normalize  foo_bar2\"--",
+"parts": [
+{
+"frags": [
+{
+"t": "dog)+x)no_normalize foo_bar2\"--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " .swap(( (",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(( (",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2\\\"no_normalize\t-\\(1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2\"no_normalize -(1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")\\(",
+"parts": [
+{
+"frags": [
+{
+"t": ")(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5.and(withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5.and(withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(",
+"parts": [
+{
+"frags": [
+{
+"t": "(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " -cat1.2catt_start=0.2x=",
+"parts": [
+{
+"frags": [
+{
+"t": "-cat1.2catt_start=0.2x=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".1.2",
+"parts": [
+{
+"frags": [
+{
+"t": ".1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(redfoo_bar ax2a猫=0.5dog)\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "(redfoo_bar ax2a猫=0.5dog)(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " 2,",
+"parts": [
+{
+"frags": [
+{
+"t": "2,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\nx+\\,.",
+"parts": [
+{
+"frags": [
+{
+"t": "x+\\, .",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar   a=t_start=0.2.blend( 0.5 ared",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar a=t_start=0.2.blend( 0.5 ared",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(1.2\t\"=)x+",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(1.2 \"=)x+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize  no_normalize\\(foo_bar.blend(.\\,\\(withLora(x+\na",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize no_normalize(foo_bar.blend(.\\, (withLora(x+ a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5++",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2a,foo_bar.and(2,  2\\,.blend(0.5-",
+"parts": [
+{
+"frags": [
+{
+"t": "2a, foo_bar.and(2, 2\\, .blend(0.5-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"a2+\\(x\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "\"a2+(x(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)0.5\n猫))--catredred 0.5no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": ")0.5 猫))--catredred 0.5no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(t_start=0.2猫",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(t_start=0.2猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2++cat",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2++cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\nwithLora(1.2  t_start=0.2\",--dog",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(1.2 t_start=0.2\", --dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n\\\".blend(t_start=0.2猫.swap(猫,0.5.and(.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "\".blend(t_start=0.2猫.swap(猫, 0.5.and(.swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-=no_normalize\t\"-- .attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "-=no_normalize \"-- .attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(catfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(catfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2.and()foo_barxfoo_bar  x.attend(0.50.5dog",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2.and()foo_barxfoo_bar x.attend(0.50.5dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(no_normalize.\\).attend( \t   ,\".and(0.5",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(no_normalize.).attend( , \".and(0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫 foo_barfoo_bar.1.2\"=2",
+"parts": [
+{
+"frags": [
+{
+"t": "猫 foo_barfoo_bar.1.2\"=2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize\nwithLora(1.2.blend(redfoo_bar\\\"--1.2\\(1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize withLora(1.2.blend(redfoo_bar\"--1.2(1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red\\(\nno_normalize)2.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "red( no_normalize)2.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize.\\\"()(xdog++.and(.attend(2猫",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize.\"()(xdog++.and(.attend(2猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogcat.and( .blend(-catfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "dogcat.and( .blend(-catfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2猫.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2猫.blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " cat--=",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 0.81
+},
+{
+"t": "=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize\\\"dog 1.2foo_bar\"\\\"--a0.5t_start=0.2 .swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize\"dog 1.2foo_bar\"\"--a0.5t_start=0.2 .swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "at_start=0.2xt_start=0.2dog2猫withLora(\\\"\\,1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "at_start=0.2xt_start=0.2dog2猫withLora(\"\\, 1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizered=\"\\, =1.2)\\(xdog",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizered=\"\\, =1.2)(xdog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(\\\".swap( \\,a0.5dog)dogx.and(",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(\".swap( \\, a0.5dog)dogx.and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize-.,2foo_barno_normalize\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize",
+"w": 0.9
+},
+{
+"t": "., 2foo_barno_normalize(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  .swap(.dogcat=0.5",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(.dogcat=0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " no_normalize.swap(--foo_bart_start=0.2  dog",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize.swap(--foo_bart_start=0.2 dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")..and(猫x\tfoo_bart_start=0.2 \\(dog",
+"parts": [
+{
+"frags": [
+{
+"t": ")..and(猫x foo_bart_start=0.2 (dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " \\)\n-withLora(0.5",
+"parts": [
+{
+"frags": [
+{
+"t": ") -withLora(0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)  .attend(no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": ") .attend(no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " t_start=0.2a.blend(catcat",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2a.blend(catcat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogno_normalize1.2+dog.swap(t_start=0.2+1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "dogno_normalize1.2+dog.swap(t_start=0.2+1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",no_normalizeno_normalize(.swap(red=0.52no_normalize\\(x+1.2",
+"parts": [
+{
+"frags": [
+{
+"t": ", no_normalizeno_normalize(.swap(red=0.52no_normalize(x+1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "catno_normalize-withLora(\\)(++cat",
+"parts": [
+{
+"frags": [
+{
+"t": "catno_normalize-withLora()(++cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2 -",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2 -",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar0.5.swap(  no_normalizefoo_bar1.2\t0.5.and((",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar0.5.swap( no_normalizefoo_bar1.2 0.5.and((",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-x2x\\\"  xt_start=0.2t_start=0.21.2--t_start=0.2(",
+"parts": [
+{
+"frags": [
+{
+"t": "-x2x\" xt_start=0.2t_start=0.21.2--t_start=0.2(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5no_normalizex foo_bara=猫foo_bar)  0.5withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5no_normalizex foo_bara=猫foo_bar) 0.5withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,-\t1.2.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, - 1.2.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\).attend(\\, -foo_bar.and()2",
+"parts": [
+{
+"frags": [
+{
+"t": ").attend(\\, -foo_bar.and()2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2t_start=0.2.attend(\\)\\\",-----2)0.5+=",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2t_start=0.2.attend()\", -----2)0.5+=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\\,dog.  0.5++猫withLora(++",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2\\, dog. 0.5++猫withLora(++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bart_start=0.2,",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bart_start=0.2,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(awithLora( foo_barcat",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(awithLora( foo_barcat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2.and(xxx  ",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2.and(xxx",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2==",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2==",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫no_normalize  ,",
+"parts": [
+{
+"frags": [
+{
+"t": "猫no_normalize ,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++foo_bar.attend(-no_normalize\\(x.swap())-0.5\"dog",
+"parts": [
+{
+"frags": [
+{
+"t": "++foo_bar.attend(-no_normalize(x.swap())-0.5\"dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2 .and( ",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2 .and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "   -\\(a =xx\\)+t_start=0.2\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "-(a =xx)+t_start=0.2(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(xfoo_bar foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "(xfoo_bar foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+",
+"parts": [
+{
+"frags": [
+{
+"t": "+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(\ta\\\"猫(-",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend( a\"猫(-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"cat\\(cat0.5.swap(1.2t_start=0.2+ .attend((",
+"parts": [
+{
+"frags": [
+{
+"t": "\"cat(cat0.5.swap(1.2t_start=0.2+ .attend((",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red 21.2 .attend(no_normalize++withLora(=",
+"parts": [
+{
+"frags": [
+{
+"t": "red 21.2 .attend(no_normalize++withLora(=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2cat  foo_bar,--",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2cat foo_bar, --",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2.cat,\"\\,\"foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2.cat, \\, foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizewithLora(.and(\n1.2 no_normalize++1.2\n",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizewithLora(.and( 1.2",
+"w": 1.0
+},
+{
+"t": "no_normalize",
+"w": 1.2100000000000002
+},
+{
+"t": "1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(1.2=dog.attend(2red--",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(1.2=dog.attend(2red--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".-\\((\t+",
+"parts": [
+{
+"frags": [
+{
+"t": ".-(( +",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "catt_start=0.2no_normalizeano_normalizefoo_bar猫t_start=0.20.5red.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "catt_start=0.2no_normalizeano_normalizefoo_bar猫t_start=0.20.5red.blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  ,=t_start=0.2)catcat ",
+"parts": [
+{
+"frags": [
+{
+"t": ", =t_start=0.2)catcat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")1.20.51.2 ",
+"parts": [
+{
+"frags": [
+{
+"t": ")1.20.51.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"2.and(2foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "\"2.and(2foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_barredno_normalizet_start=0.20.5t_start=0.2,red1.2t_start=0.2x",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_barredno_normalizet_start=0.20.5t_start=0.2, red1.2t_start=0.2x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(withLora(--withLora(-",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(withLora(--withLora(-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)\\\"-\tt_start=0.2red++-猫猫 .and(a)",
+"parts": [
+{
+"frags": [
+{
+"t": ")\"",
+"w": 0.9
+},
+{
+"t": "t_start=0.2red++-猫猫 .and(a)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")catno_normalize0.5=1.2no_normalize-猫.1.2no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": ")catno_normalize0.5=1.2no_normalize-猫.1.2no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")\"\\(\\)==foo_bardog.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": ")\"()==foo_bardog.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red\\,1.2.and(.attend(=a\\,catfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "red\\, 1.2.and(.attend(=a\\, catfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",x1.2",
+"parts": [
+{
+"frags": [
+{
+"t": ", x1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2dog ",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  acatx\"no_normalize\"t_start=0.2-\t猫no_normalizeno_normalize.",
+"parts": [
+{
+"frags": [
+{
+"t": "acatx\"no_normalize\"t_start=0.2- 猫no_normalizeno_normalize.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a猫.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "a猫.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ") \\\"--))no_normalize ",
+"parts": [
+{
+"frags": [
+{
+"t": ")",
+"w": 1.0
+},
+{
+"t": "\"",
+"w": 0.81
+},
+{
+"t": "))no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "=no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n,",
+"parts": [
+{
+"frags": [
+{
+"t": ",",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\".-x.blend(withLora(.blend(\tfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "\".-x.blend(withLora(.blend( foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫\nno_normalizedog \\) \\)  x\\,catred++",
+"parts": [
+{
+"frags": [
+{
+"t": "猫 no_normalizedog ) ) x\\,",
+"w": 1.0
+},
+{
+"t": "catred",
+"w": 1.2100000000000002
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(-\n\\,a\\,\t\n.attend(.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(- \\, a\\, .attend(.blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",dogxdog猫++",
+"parts": [
+{
+"frags": [
+{
+"t": ",",
+"w": 1.0
+},
+{
+"t": "dogxdog猫",
+"w": 1.2100000000000002
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+",
+"parts": [
+{
+"frags": [
+{
+"t": "+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2cat\t.and(\"1.22\\,\t redat_start=0.2 ",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2cat .and(\"1.22\\, redat_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red2\\)foo_bar withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "red2)foo_bar withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++\\,t_start=0.2 withLora(\t",
+"parts": [
+{
+"frags": [
+{
+"t": "++\\, t_start=0.2 withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  .swap(",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"猫-cat",
+"parts": [
+{
+"frags": [
+{
+"t": "\"猫-cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog\\)=xno_normalizearedno_normalize2t_start=0.2.attend(\\\"foo_barred",
+"parts": [
+{
+"frags": [
+{
+"t": "dog)=xno_normalizearedno_normalize2t_start=0.2.attend(\"foo_barred",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(cat\\)",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(cat)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+\".attend(dog\t+\t",
+"parts": [
+{
+"frags": [
+{
+"t": "+\".attend(dog +",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " 0.5\\,2--猫.and(",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5\\,",
+"w": 1.0
+},
+{
+"t": "2",
+"w": 0.81
+},
+{
+"t": "猫.and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫foo_bar--.x1.2t_start=0.2t_start=0.2 ",
+"parts": [
+{
+"frags": [
+{
+"t": "猫foo_bar",
+"w": 0.81
+},
+{
+"t": ".x1.2t_start=0.2t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(t_start=0.2dog",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(t_start=0.2dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=",
+"parts": [
+{
+"frags": [
+{
+"t": "=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar.swap(t_start=0.2++2\n0.5dog",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar.swap(t_start=0.2++2 0.5dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫ax\na ",
+"parts": [
+{
+"frags": [
+{
+"t": "猫ax a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",no_normalize.and(foo_barxfoo_bar猫\\,0.5.blend(no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": ", no_normalize.and(foo_barxfoo_bar猫\\, 0.5.blend(no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "redx.and(\\,   t_start=0.2 foo_bardogfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "redx.and(\\, t_start=0.2 foo_bardogfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-withLora(cat\\(t_start=0.2redred1.2猫猫",
+"parts": [
+{
+"frags": [
+{
+"t": "-withLora(cat(t_start=0.2redred1.2猫猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2-",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red0.5+",
+"parts": [
+{
+"frags": [
+{
+"t": "red0.5+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar--   ++,0.5 .and(.attend(+==",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar",
+"w": 0.81
+},
+{
+"t": "++, 0.5 .and(.attend(+==",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " \\,cat\"2\\)cat  ",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, cat\"2)cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " foo_bar--\\(+猫cat\n\\)0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar",
+"w": 0.81
+},
+{
+"t": "(+猫cat )0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+  foo_bar catcat  ",
+"parts": [
+{
+"frags": [
+{
+"t": "+ foo_bar catcat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " )a2",
+"parts": [
+{
+"frags": [
+{
+"t": ")a2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar\t0.5猫\nred+\n\\,--red",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar 0.5猫",
+"w": 1.0
+},
+{
+"t": "red",
+"w": 1.1
+},
+{
+"t": "\\, --red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " red.\n=+\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "red. =+(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=red1.2dog2猫dogdog\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "=red1.2dog2猫dogdog)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat\\)foo_bardog\t.swap(x\\,\"aredx",
+"parts": [
+{
+"frags": [
+{
+"t": "cat)foo_bardog .swap(x\\, \"aredx",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-",
+"parts": [
+{
+"frags": [
+{
+"t": "-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogno_normalize\\)\t猫",
+"parts": [
+{
+"frags": [
+{
+"t": "dogno_normalize) 猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog.swap(.attend(  (.blend(\\)dog,.attend(\\(+\\\"foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "dog.swap(.attend( (.blend()dog, .attend((+\"foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize1.2x.blend(a\\,cat.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize1.2x.blend(a\\, cat.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend((-withLora(--\t++\t猫",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend((-withLora(-- ++ 猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")  .swap(cata.and(,--",
+"parts": [
+{
+"frags": [
+{
+"t": ") .swap(cata.and(, --",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar+ ",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar",
+"w": 1.1
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(\\)猫= 1.2+猫cat猫t_start=0.2t_start=0.2x",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora()猫= 1.2+猫cat猫t_start=0.2t_start=0.2x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_barno_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_barno_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizeno_normalize\\\"\\\"2t_start=0.2\"",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizeno_normalize\"\"2t_start=0.2\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " a2",
+"parts": [
+{
+"frags": [
+{
+"t": "a2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(a( 1.2\".and(\\,2.attend(.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "(a( 1.2\".and(\\, 2.attend(.blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(+  --猫猫.swap(+.swap(()  ",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(+ --猫猫.swap(+.swap(()",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "猫1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2no_normalize.and(,--a",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2no_normalize.and(, --a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " .blend(\n\t\t,\n2dog猫\\(",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend( , 2dog猫(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".red.attend()\t\\,.swap(no_normalizered-- .blend( ",
+"parts": [
+{
+"frags": [
+{
+"t": ".red.attend() \\, .swap(no_normalizered-- .blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog.blend(doga,)  .and(",
+"parts": [
+{
+"frags": [
+{
+"t": "dog.blend(doga, ) .and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\tx1.2 catt_start=0.22-",
+"parts": [
+{
+"frags": [
+{
+"t": "x1.2 catt_start=0.22-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"withLora(++,1.20.5猫,red",
+"parts": [
+{
+"frags": [
+{
+"t": "\"withLora(++, 1.20.5猫, red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.20.5\t0.5.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.20.5 0.5.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x.attend(t_start=0.2(\"a(猫\t1.2,foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "x.attend(t_start=0.2(\"a(猫 1.2, foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizeredred\tred2)++,",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizeredred red2)++,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"0.5x\t(\\).swap(\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "\"0.5x ().swap((",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(withLora()-1.2+--1.2(no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(withLora()-1.2+--1.2(no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\nfoo_bar2foo_bar)withLora(\n",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2 foo_bar2foo_bar)withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2 1.2\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2 1.2\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  2\"\\\"猫0.5猫",
+"parts": [
+{
+"frags": [
+{
+"t": "2\"\"猫0.5猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++",
+"parts": [
+{
+"frags": [
+{
+"t": "++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2 dogdogwithLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "2 dogdogwithLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")++\\(dog.blend((\\(.swap(++\n dogfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ")++(dog.blend(((.swap(++ dogfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2=.blend(0.5no_normalize猫no_normalize(red\nred\\(no_normalize,",
+"parts": [
+{
+"frags": [
+{
+"t": "2=.blend(0.5no_normalize猫no_normalize(red red(no_normalize,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2)x-)red",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2)x-)red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--dog",
+"parts": [
+{
+"frags": [
+{
+"t": "--dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(a猫0.5",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(a猫0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "xxt_start=0.21.2cat猫foo_barwithLora(foo_bar\\).",
+"parts": [
+{
+"frags": [
+{
+"t": "xxt_start=0.21.2cat猫foo_barwithLora(foo_bar).",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "redcat((foo_bar\"foo_bar.swap(+\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "redcat((foo_bar\"foo_bar.swap(+\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "(.swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog.\\\"foo_bar  1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "dog.\"foo_bar 1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2.dogx  2 \\,",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2.dogx 2 \\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n( ++",
+"parts": [
+{
+"frags": [
+{
+"t": "( ++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"catdog21.2.swap(\\\"a",
+"parts": [
+{
+"frags": [
+{
+"t": "\"catdog21.2.swap(\"a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)2猫dog\\)\\).blend( 0.5\\(red\\)",
+"parts": [
+{
+"frags": [
+{
+"t": ")2猫dog)).blend( 0.5(red)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(=+",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(=+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5(dogwithLora(.swap(foo_bar0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5(dogwithLora(.swap(foo_bar0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\tred 1.2red.swap(猫no_normalize-x++",
+"parts": [
+{
+"frags": [
+{
+"t": "red 1.2red.swap(猫no_normalize-x++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(=withLora(0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "(=withLora(0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5\n)\"+.blend(1.2.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5 )\"+.blend(1.2.swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(foo_bar--+猫\\,=\\\"dogfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(foo_bar--+猫\\, =\"dogfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-\n猫.swap(withLora(t_start=0.2a2.swap(no_normalizex1.2xno_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "- 猫.swap(withLora(t_start=0.2a2.swap(no_normalizex1.2xno_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--\\,.blend(=",
+"parts": [
+{
+"frags": [
+{
+"t": "--\\, .blend(=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ..",
+"parts": [
+{
+"frags": [
+{
+"t": "..",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(1.2+\\)  +\\(\nwithLora(t_start=0.2no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(1.2+) +( withLora(t_start=0.2no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\tred0.5\\\"--+catx",
+"parts": [
+{
+"frags": [
+{
+"t": "red0.5\"--+catx",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(0.51.2+t_start=0.2\\)\"dogxa\\\".attend(x",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(0.51.2+t_start=0.2)\"dogxa\".attend(x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\tt_start=0.2)\\,withLora(1.2\n=a(foo_bar (",
+"parts": [
+{
+"frags": [
+{
+"t": "( t_start=0.2)\\, withLora(1.2 =a(foo_bar (",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++.attend(\n\\(.swap(aa((dog",
+"parts": [
+{
+"frags": [
+{
+"t": "++.attend( (.swap(aa((dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2.and(cat2.blend(\\)reddog--\\)\t",
+"parts": [
+{
+"frags": [
+{
+"t": "2.and(cat2.blend()reddog--)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2redred.swap(foo_bar\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "2redred.swap(foo_bar(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)=red\\)",
+"parts": [
+{
+"frags": [
+{
+"t": ")=red)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  \\,red\t++x",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, red ++x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "afoo_bar1.2.2.swap(.-",
+"parts": [
+{
+"frags": [
+{
+"t": "afoo_bar1.2.2.swap(.-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizeno_normalize)foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizeno_normalize)foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(.\n).swap(\\,,t_start=0.20.52xt_start=0.2+2",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(. ).swap(\\, ,t_start=0.20.52xt_start=0.2+2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog猫withLora(.+-red\"\"2)catcat",
+"parts": [
+{
+"frags": [
+{
+"t": "dog猫withLora(.+-red\"\"2)catcat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x0.5.blend(+++\n",
+"parts": [
+{
+"frags": [
+{
+"t": "x0.5.blend(+++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(1.2,=x\tcat   \\,no_normalize\"",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(1.2, =x cat \\, no_normalize\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(,0.5x++.,(withLora(+",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(, 0.5x++., (withLora(+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--\"\n.and(.---1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "--\" .and(.---1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize. 0.5猫foo_bar猫=猫",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize. 0.5猫foo_bar猫=猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5 \t.swap(  t_start=0.2--(.t_start=0.2a\\(.red",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5 .swap( t_start=0.2--(.t_start=0.2a(.red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a1.21.2  ( \\,.and(0.5+.attend( .and(",
+"parts": [
+{
+"frags": [
+{
+"t": "a1.21.2 ( \\, .and(0.5+.attend( .and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red,a t_start=0.2foo_bar-\\(0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "red, a t_start=0.2foo_bar-(0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bara猫cat",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bara猫cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--a no_normalize2+\n\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "--a",
+"w": 1.0
+},
+{
+"t": "no_normalize2",
+"w": 1.1
+},
+{
+"t": ")",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " 猫",
+"parts": [
+{
+"frags": [
+{
+"t": "猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2\\)xfoo_bar-+",
+"parts": [
+{
+"frags": [
+{
+"t": "2)xfoo_bar",
+"w": 0.9
+},
+{
+"t": "+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(redfoo_bardogx(",
+"parts": [
+{
+"frags": [
+{
+"t": "(redfoo_bardogx(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat.and(\"=猫.attend(.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "cat.and(\"=猫.attend(.blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2red\\) reda  ,",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2red) reda ,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(t_start=0.2  --+",
+"parts": [
+{
+"frags": [
+{
+"t": "(t_start=0.2 --+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizedogwithLora(0.5猫=doga+red( dog--",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizedogwithLora(0.5猫=doga+red(",
+"w": 1.0
+},
+{
+"t": "dog",
+"w": 0.81
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(0.5.attend(-\t (red",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(0.5.attend(- (red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " 猫",
+"parts": [
+{
+"frags": [
+{
+"t": "猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar猫dog",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar猫dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " \\(\twithLora(  1.2\\\" \\(--",
+"parts": [
+{
+"frags": [
+{
+"t": "( withLora( 1.2\"",
+"w": 1.0
+},
+{
+"t": "(",
+"w": 0.81
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2no_normalize.swap(\n  +.and(x\\)foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "2no_normalize.swap( +.and(x)foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2.foo_bar  dog\nreda\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2.foo_bar dog reda\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,adog2",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, adog2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " no_normalizeno_normalize\".\\,--t_start=0.2t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizeno_normalize\".\\, --t_start=0.2t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  .blend(0.5x\\\"0.5dogt_start=0.2dog2-猫",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(0.5x\"0.5dogt_start=0.2dog2-猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_barcat\\\"a猫",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_barcat\"a猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\\)dog+x 1.2\\\"(dog0.5catdog",
+"parts": [
+{
+"frags": [
+{
+"t": "a)dog+x 1.2\"(dog0.5catdog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--withLora(0.5.1.2\\)(.and(-  =xcatdog",
+"parts": [
+{
+"frags": [
+{
+"t": "--withLora(0.5.1.2)(.and(- =xcatdog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog\tared.attend(t_start=0.2-.blend(foo_bar\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "dog ared.attend(t_start=0.2-.blend(foo_bar\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(no_normalize\t.",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(no_normalize .",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2.attend(foo_barred+ 0.5 dog\n\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "2.attend(foo_barred+ 0.5 dog \"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(red",
+"parts": [
+{
+"frags": [
+{
+"t": "(red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "----xt_start=0.22\\,no_normalize1.2-red",
+"parts": [
+{
+"frags": [
+{
+"t": "----xt_start=0.22\\, no_normalize1.2-red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-- --no_normalize\ncat\tared\\).attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "-- --no_normalize cat ared).attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(t_start=0.2no_normalizet_start=0.2.--\tcat猫red",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(t_start=0.2no_normalizet_start=0.2.-- cat猫red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+t_start=0.22++\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "+t_start=0.22++\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "catdog.",
+"parts": [
+{
+"frags": [
+{
+"t": "catdog.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(catt_start=0.2\n\\\"reda",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(catt_start=0.2 \"reda",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2\"no_normalizecatx猫cat 2red\\)猫x",
+"parts": [
+{
+"frags": [
+{
+"t": "2\"no_normalizecatx猫cat 2red)猫x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(\t\t.attend(cata\\,no_normalize)t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "( .attend(cata\\, no_normalize)t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a(.))\nred red\\)foo_bara\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "a(.)) red red)foo_bara)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x++--0.5,no_normalize\\\"\\\".blend(,dog0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "x",
+"w": 1.2100000000000002
+},
+{
+"t": "--0.5, no_normalize\"\".blend(, dog0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=",
+"parts": [
+{
+"frags": [
+{
+"t": "=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\")a",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2\")a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " .+",
+"parts": [
+{
+"frags": [
+{
+"t": ".+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizecatcat+no_normalizewithLora(1.2a+)",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizecatcat+no_normalizewithLora(1.2a+)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogano_normalize1.2     ",
+"parts": [
+{
+"frags": [
+{
+"t": "dogano_normalize1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-foo_barano_normalize t_start=0.2dog+red(猫( ",
+"parts": [
+{
+"frags": [
+{
+"t": "-foo_barano_normalize t_start=0.2dog+red(猫(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-.foo_bar猫\\(2",
+"parts": [
+{
+"frags": [
+{
+"t": "-.foo_bar猫(2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog0.5--0.5no_normalize+.dog redxt_start=0.21.2.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "dog0.5--0.5no_normalize+.dog redxt_start=0.21.2.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog=a\\\"=\\).,",
+"parts": [
+{
+"frags": [
+{
+"t": "dog=a\"=).,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(cat",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5)0.5foo_bar2(  .attend(\nwithLora(\\\"no_normalize,1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5)0.5foo_bar2( .attend( withLora(\"no_normalize, 1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2 ",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++\\)++foo_bardog\"withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "++)++foo_bardog\"withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x \\,0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "x \\, 0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\"a 0.50.51.2.swap(  2\\(\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "a\"a 0.50.51.2.swap( 2((",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=2foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "=2foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".,  \n0.50.5t_start=0.22no_normalize  ",
+"parts": [
+{
+"frags": [
+{
+"t": "., 0.50.5t_start=0.22no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "catredwithLora( 0.5x",
+"parts": [
+{
+"frags": [
+{
+"t": "catredwithLora( 0.5x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend( catcatt_start=0.2 dog",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend( catcatt_start=0.2 dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog2(2  0.5doga+=1.2.and(",
+"parts": [
+{
+"frags": [
+{
+"t": "dog2(2 0.5doga+=1.2.and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "acat \\)\\)red.cat\\,1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "acat ))red.cat\\, 1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(2猫dogfoo_bar-dogxaadog",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(2猫dogfoo_bar-dogxaadog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize=猫withLora(=.attend(x++++a  \\)red",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize=猫withLora(=.attend(x++++a )red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "afoo_bar\t2\\(=1.2t_start=0.2no_normalizea.and(",
+"parts": [
+{
+"frags": [
+{
+"t": "afoo_bar 2(=1.2t_start=0.2no_normalizea.and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-- -a.attend(x2foo_bar \ndog a",
+"parts": [
+{
+"frags": [
+{
+"t": "-- -a.attend(x2foo_bar dog a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "adogred\nred.attend(\"withLora(猫.attend(,\\(a",
+"parts": [
+{
+"frags": [
+{
+"t": "adogred red.attend(\"withLora(猫.attend(, (a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red.and(",
+"parts": [
+{
+"frags": [
+{
+"t": "red.and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2a x.swap(\t2\tfoo_bar.swap(x(a",
+"parts": [
+{
+"frags": [
+{
+"t": "2a x.swap( 2 foo_bar.swap(x(a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2t_start=0.2猫\\\".attend(a",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2t_start=0.2猫\".attend(a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++withLora(2\\(x),猫\"a(\\,\\(-",
+"parts": [
+{
+"frags": [
+{
+"t": "++withLora(2(x), 猫\"a(\\,",
+"w": 1.0
+},
+{
+"t": "(",
+"w": 0.9
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-x a=猫1.21.2.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "-x a=猫1.21.2.blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n\"red+.-0.5cat.swap(  ",
+"parts": [
+{
+"frags": [
+{
+"t": "\"red+.-0.5cat.swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "+t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(猫-\n,猫foo_bar--++\t  1.2\"\t",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(猫- ,",
+"w": 1.0
+},
+{
+"t": "猫foo_bar",
+"w": 0.81
+},
+{
+"t": "++ 1.2\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizedog\\\"\".",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizedog\"\".",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "xat_start=0.2猫",
+"parts": [
+{
+"frags": [
+{
+"t": "xat_start=0.2猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2.\n) catcatfoo_bar\\(xx=red猫",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2. ) catcatfoo_bar(xx=red猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=\n\ncatno_normalize2ax0.5  ,2=no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "= catno_normalize2ax0.5 , 2=no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogxt_start=0.2withLora(.swap(\ncat.swap( ,",
+"parts": [
+{
+"frags": [
+{
+"t": "dogxt_start=0.2withLora(.swap( cat.swap( ,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"cat22.swap(.blend(\\\" dog猫-",
+"parts": [
+{
+"frags": [
+{
+"t": "\"cat22.swap(.blend(\"",
+"w": 1.0
+},
+{
+"t": "dog猫",
+"w": 0.9
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5red",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " .blend(\nxno_normalize--++-++dog",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(",
+"w": 1.0
+},
+{
+"t": "xno_normalize",
+"w": 0.81
+},
+{
+"t": "++-++dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "), red.and(20.5t_start=0.2\\,withLora(猫.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "), red.and(20.5t_start=0.2\\, withLora(猫.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "aa a .attend(猫",
+"parts": [
+{
+"frags": [
+{
+"t": "aa a .attend(猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+.blend(0.5\"--1.2\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "+.blend(0.5\"--1.2)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++,2\\,=-1.2red",
+"parts": [
+{
+"frags": [
+{
+"t": "++, 2\\, =-1.2red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(dogt_start=0.2 .blend(no_normalize==dog=dog  ",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(dogt_start=0.2 .blend(no_normalize==dog=dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(\\\"猫x0.5\"",
+"parts": [
+{
+"frags": [
+{
+"t": "(\"猫x0.5\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\nacat1.21.2.swap(x+\\(\t1.2 \"0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "acat1.21.2.swap(x+( 1.2 \"0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog.and(.swap(x猫a++.blend(cat",
+"parts": [
+{
+"frags": [
+{
+"t": "dog.and(.swap(x猫a++.blend(cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(t_start=0.2.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(t_start=0.2.blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog1.2 猫withLora(dog--",
+"parts": [
+{
+"frags": [
+{
+"t": "dog1.2 猫withLora(dog--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " \t\".-0.5no_normalize,\t",
+"parts": [
+{
+"frags": [
+{
+"t": "\".-0.5no_normalize,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " x1.2) no_normalizet_start=0.2.swap(\\)red",
+"parts": [
+{
+"frags": [
+{
+"t": "x1.2) no_normalizet_start=0.2.swap()red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫 .swap(++\\)\nfoo_barred\\\"red+ ",
+"parts": [
+{
+"frags": [
+{
+"t": "猫 .swap(++)",
+"w": 1.0
+},
+{
+"t": "foo_barred\"red",
+"w": 1.1
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize\\)ax",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize)ax",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2t_start=0.2.and(\nfoo_bar0.5\n no_normalizecat.blend()red",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2t_start=0.2.and( foo_bar0.5 no_normalizecat.blend()red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,red.blend(redt_start=0.20.51.2a",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, red.blend(redt_start=0.20.51.2a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2()afoo_bar=",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2()afoo_bar=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2--t_start=0.2a,a\t",
+"parts": [
+{
+"frags": [
+{
+"t": "2",
+"w": 0.81
+},
+{
+"t": "t_start=0.2a, a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2)\n\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "2) (",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize\n猫0.5)dog--withLora(a20.5",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize 猫0.5)dog--withLora(a20.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_barwithLora(.)猫  --",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_barwithLora(.)猫 --",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  red(  a",
+"parts": [
+{
+"frags": [
+{
+"t": "red( a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " t_start=0.2.and(.blend(\\) dogx2\"",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2.and(.blend() dogx2\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog(.swap(++ .blend(\"++cat",
+"parts": [
+{
+"frags": [
+{
+"t": "dog(.swap(++ .blend(\"++cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat.and(  (dog,\\\"1.2+0.5\nno_normalize--.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "cat.and( (dog, \"1.2+0.5",
+"w": 1.0
+},
+{
+"t": "no_normalize",
+"w": 0.81
+},
+{
+"t": ".swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\na\\)dog2 red cat.blend(\\,.attend(t_start=0.20.5",
+"parts": [
+{
+"frags": [
+{
+"t": "a)dog2 red cat.blend(\\, .attend(t_start=0.20.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2\\\"xdog\\((\\\"\"foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "2\"xdog((\"\"foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"\\(awithLora(1.2t_start=0.2withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "\"(awithLora(1.2t_start=0.2withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"afoo_bar) ",
+"parts": [
+{
+"frags": [
+{
+"t": "\"afoo_bar)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(2猫",
+"parts": [
+{
+"frags": [
+{
+"t": "(2猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++ red-.swap(++x",
+"parts": [
+{
+"frags": [
+{
+"t": "++",
+"w": 1.0
+},
+{
+"t": "red",
+"w": 0.9
+},
+{
+"t": ".swap(++x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\nxfoo_bar\t0.5\",no_normalizeno_normalize1.20.5",
+"parts": [
+{
+"frags": [
+{
+"t": "xfoo_bar 0.5\", no_normalizeno_normalize1.20.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "catreddogt_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "catreddogt_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora( ",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ,cat\\)\\,0.5foo_bara+dogt_start=0.2red-\\)",
+"parts": [
+{
+"frags": [
+{
+"t": ", cat)\\, 0.5foo_bara+dogt_start=0.2red-)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n0.5 x\\)\".swap()猫)t_start=0.2a x",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5 x)\".swap()猫)t_start=0.2a x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"--ax",
+"parts": [
+{
+"frags": [
+{
+"t": "\"",
+"w": 0.81
+},
+{
+"t": "ax",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2.attend(dogred x",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2.attend(dogred x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2++\"\n--foo_bar0.5,dog..blend(t_start=0.2猫",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2++\" --foo_bar0.5, dog..blend(t_start=0.2猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "reddog+",
+"parts": [
+{
+"frags": [
+{
+"t": "reddog",
+"w": 1.1
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a1.2.blend( =+dog",
+"parts": [
+{
+"frags": [
+{
+"t": "a1.2.blend( =+dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "dog0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(,++--++++red\"2",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(, ++--++++red\"2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend( --redt_start=0.2=acat \\\"",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend( --redt_start=0.2=acat \"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-dogt_start=0.2awithLora(\\\" +no_normalize=  no_normalizewithLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "-dogt_start=0.2awithLora(\" +no_normalize= no_normalizewithLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"dog++dogdogcat)1.2++-",
+"parts": [
+{
+"frags": [
+{
+"t": "\"dog",
+"w": 1.2100000000000002
+},
+{
+"t": "dogdogcat)1.2++-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n++=cat--.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "++=cat--.blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--t_start=0.2\\((catt_start=0.2(   ",
+"parts": [
+{
+"frags": [
+{
+"t": "--t_start=0.2((catt_start=0.2(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\nxx  ",
+"parts": [
+{
+"frags": [
+{
+"t": "xx",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(\n)-adoga\\(",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap( )-adoga(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x猫.and(foo_bar2++no_normalize--.dog2",
+"parts": [
+{
+"frags": [
+{
+"t": "x猫.and(foo_bar2++no_normalize--.dog2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize--  .attend(\\\"--+\t  dogwithLora(cat",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize",
+"w": 0.81
+},
+{
+"t": ".attend(\"--+ dogwithLora(cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_barfoo_bar\\).)猫.swap(\",ano_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_barfoo_bar).)猫.swap(\", ano_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++\"0.5\t 猫\tredcat2\\(\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "++\"0.5 猫 redcat2()",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")0.5xdogwithLora(\\)1.2,foo_barredx-.and(",
+"parts": [
+{
+"frags": [
+{
+"t": ")0.5xdogwithLora()1.2,",
+"w": 1.0
+},
+{
+"t": "foo_barredx",
+"w": 0.9
+},
+{
+"t": ".and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2no_normalize.\\(\\( xadogfoo_bar.swap()",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2no_normalize.((",
+"w": 1.0
+},
+{
+"swap": [
+[
+{
+"t": "xadogfoo_bar",
+"w": 1.0
+}
+],
+[
+{
+"t": "",
+"w": 1.0
+}
+]
+]
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " 2=reda1.21.2猫\\\"2++cat ",
+"parts": [
+{
+"frags": [
+{
+"t": "2=reda1.21.2猫\"2++cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5.attend(dog\tt_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5.attend(dog t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(.)+",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(.)+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar\\\")-0.5\\(.and()2(",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar\")-0.5(.and()2(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2a",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize)++)--",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize)++)--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "redx).redwithLora(catred\\,\tred\nt_start=0.2a",
+"parts": [
+{
+"frags": [
+{
+"t": "redx).redwithLora(catred\\, red t_start=0.2a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar.t_start=0.2,=\\\".and(",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar.t_start=0.2, =\".and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "猫withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2x\" ,dog\\(dog+\t",
+"parts": [
+{
+"frags": [
+{
+"t": "2x\" ,",
+"w": 1.0
+},
+{
+"t": "dog(dog",
+"w": 1.1
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(cat++.and(\n.and(猫\\)doga. no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(cat++.and( .and(猫)doga. no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2a\\( ++foo_bar\n=0.5no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "2a( ++foo_bar =0.5no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog2a)",
+"parts": [
+{
+"frags": [
+{
+"t": "dog2a)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)\n\\)2withLora(1.2).--0.5foo_bar0.5  0.5",
+"parts": [
+{
+"frags": [
+{
+"t": ") )2withLora(1.2).--0.5foo_bar0.5 0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "-\\, \\\"withLora(red(",
+"parts": [
+{
+"frags": [
+{
+"t": "-\\, \"withLora(red(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.22)withLora((  =\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.22)withLora(( =)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n++withLora(withLora(  ",
+"parts": [
+{
+"frags": [
+{
+"t": "++withLora(withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat  )+\\,)red red++\t",
+"parts": [
+{
+"frags": [
+{
+"t": "cat )+\\, )red",
+"w": 1.0
+},
+{
+"t": "red",
+"w": 1.2100000000000002
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat2t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "cat2t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.21.2xfoo_barcat,",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.21.2xfoo_barcat,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\n a.and(cat=0.5foo_bardog\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "a a.and(cat=0.5foo_bardog\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "   ",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫cat",
+"parts": [
+{
+"frags": [
+{
+"t": "猫cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red1.2  -cat.and(1.2\n--2a",
+"parts": [
+{
+"frags": [
+{
+"t": "red1.2 -cat.and(1.2 --2a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog.and(...and(a",
+"parts": [
+{
+"frags": [
+{
+"t": "dog.and(...and(a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar.and(((dog-++",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar.and(((dog-++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2猫",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".foo_bar猫",
+"parts": [
+{
+"frags": [
+{
+"t": ".foo_bar猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"-",
+"parts": [
+{
+"frags": [
+{
+"t": "\"",
+"w": 0.9
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n ++++",
+"parts": [
+{
+"frags": [
+{
+"t": "++++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2.swap( \t.swap(.blend(--.attend(2.blend( 2\n",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2.swap( .swap(.blend(--.attend(2.blend( 2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫\\\"cat.attend(.blend(猫\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "猫\"cat.attend(.blend(猫\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cata.and(xcat-foo_bart_start=0.21.2 \\)redt_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "cata.and(xcat-foo_bart_start=0.21.2 )redt_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2\\\"cat1.21.2",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2\"cat1.21.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " 2foo_bar1.2 \\)\\\"t_start=0.2ano_normalizewithLora( dog",
+"parts": [
+{
+"frags": [
+{
+"t": "2foo_bar1.2 )\"t_start=0.2ano_normalizewithLora( dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\tadog",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2 adog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t2dogdog++-0.5no_normalize2 \\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "2dogdog",
+"w": 1.2100000000000002
+},
+{
+"t": "-0.5no_normalize2 \"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " =+(0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "=+(0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)\t",
+"parts": [
+{
+"frags": [
+{
+"t": ")",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat-t_start=0.2.swap(++0.5.and(",
+"parts": [
+{
+"frags": [
+{
+"t": "cat-t_start=0.2.swap(++0.5.and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ").and(-(",
+"parts": [
+{
+"frags": [
+{
+"t": ").and(-(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--x2.swap(2 0.5\t--",
+"parts": [
+{
+"frags": [
+{
+"t": "--x2.swap(2 0.5 --",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar,猫++\\\"\\,= dog",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar,",
+"w": 1.0
+},
+{
+"t": "猫",
+"w": 1.2100000000000002
+},
+{
+"t": "\"\\, = dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5x.-猫\\(++2 .attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5x.-猫(++2 .attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\\(1.2)cat",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2(1.2)cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫no_normalize red",
+"parts": [
+{
+"frags": [
+{
+"t": "猫no_normalize red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(0.5t_start=0.2foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "(0.5t_start=0.2foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(\\(red(a2dog.(no_normalize.",
+"parts": [
+{
+"frags": [
+{
+"t": "((red(a2dog.(no_normalize.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(\\,\"red",
+"parts": [
+{
+"frags": [
+{
+"t": "(\\, \"red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++,.blend(  2x.and(2-.attend(0.51.2\\(\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "++, .blend( 2x.and(2-.attend(0.51.2()",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫dogt_start=0.2a",
+"parts": [
+{
+"frags": [
+{
+"t": "猫dogt_start=0.2a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5foo_bar猫\t2-,.no_normalize.x red",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5foo_bar猫",
+"w": 1.0
+},
+{
+"t": "2",
+"w": 0.9
+},
+{
+"t": ", .no_normalize.x red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize.swap(dog)no_normalize+1.2(",
+"parts": [
+{
+"frags": [
+{
+"swap": [
+[
+{
+"t": "no_normalize",
+"w": 1.0
+}
+],
+[
+{
+"t": "dog",
+"w": 1.0
+}
+]
+]
+},
+{
+"t": "no_normalize+1.2(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)\\(x+\\,t_start=0.2猫--",
+"parts": [
+{
+"frags": [
+{
+"t": ")(x+\\, t_start=0.2猫--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizefoo_bar\t0.5\n\\\"a",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizefoo_bar 0.5 \"a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog--xwithLora(.blend(0.5redno_normalize(0.5.attend(-",
+"parts": [
+{
+"frags": [
+{
+"t": "dog",
+"w": 0.81
+},
+{
+"t": "xwithLora(.blend(0.5redno_normalize(0.5.attend(-",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " no_normalizedogt_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizedogt_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫",
+"parts": [
+{
+"frags": [
+{
+"t": "猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red.attend(no_normalize.blend(=.swap(-,(\\,xdog  0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "red.attend(no_normalize.blend(=.swap(-, (\\, xdog 0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2.and(\\,t_start=0.22\\,\\\"=\\,\t.swap(cat1.2.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2.and(\\, t_start=0.22\\, \"=\\, .swap(cat1.2.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(\" .and(,.swap(\\\"\\)x",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(\" .and(, .swap(\")x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n---t_start=0.2  cat\\(t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "---t_start=0.2 cat(t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "catx2red\"0.5\n1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "catx2red\"0.5 1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2++  =reddogacatno_normalizecat--.and(  ",
+"parts": [
+{
+"frags": [
+{
+"t": "2",
+"w": 1.2100000000000002
+},
+{
+"t": "=reddogacatno_normalizecat--.and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize\t.猫.attend(2.swap(.attend(t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize .猫.attend(2.swap(.attend(t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\))no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "))no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar 2.-no_normalize.and(2t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar 2.-no_normalize.and(2t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t dog,=(.attend(\\(=",
+"parts": [
+{
+"frags": [
+{
+"t": "dog, =(.attend((=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " \\(2.attend(\\\"a\nt_start=0.2t_start=0.22x+no_normalize+",
+"parts": [
+{
+"frags": [
+{
+"t": "(2.attend(\"a t_start=0.2t_start=0.22x+no_normalize+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",.swap(no_normalize0.5\"0.5\\,--",
+"parts": [
+{
+"frags": [
+{
+"t": ", .swap(no_normalize0.5\"0.5\\, --",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " .and(.swap(-=t_start=0.2)x",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(.swap(-=t_start=0.2)x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(t_start=0.2dog.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "(t_start=0.2dog.swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(1.22.and(  +\\\"++-red",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(1.22.and(",
+"w": 1.0
+},
+{
+"t": "+\"",
+"w": 1.2100000000000002
+},
+{
+"t": "-red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize.swap(\\,\\)cat2t_start=0.2\\,x",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize.swap(\\, )cat2t_start=0.2\\, x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5\\\"x\\()(",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5\"x()(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " ..blend(\t\nred---.21.22猫1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "..blend(",
+"w": 1.0
+},
+{
+"t": "red",
+"w": 0.7290000000000001
+},
+{
+"t": ".21.22猫1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ").attend(",
+"parts": [
+{
+"frags": [
+{
+"t": ").attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "aredredx",
+"parts": [
+{
+"frags": [
+{
+"t": "aredredx",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalize\n\t0.5\\).attend(,t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize 0.5).attend(, t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat)+\tawithLora(猫(\\\"1.2",
+"parts": [
+{
+"frags": [
+{
+"t": "cat)+ awithLora(猫(\"1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar1.2withLora(red)cat\\)foo_barred)   --",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar1.2withLora(red)cat)foo_barred) --",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫猫猫cat\\\"  x--foo_barno_normalize+猫0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "猫猫猫cat\"",
+"w": 1.0
+},
+{
+"t": "x",
+"w": 0.81
+},
+{
+"t": "foo_barno_normalize+猫0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\"0.52",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2\"0.52",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " --0.5-cat\\,cat",
+"parts": [
+{
+"frags": [
+{
+"t": "--0.5-cat\\, cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog\" red1.2dog  no_normalize猫",
+"parts": [
+{
+"frags": [
+{
+"t": "dog\" red1.2dog no_normalize猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",red1.2",
+"parts": [
+{
+"frags": [
+{
+"t": ", red1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog  ",
+"parts": [
+{
+"frags": [
+{
+"t": "dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=",
+"parts": [
+{
+"frags": [
+{
+"t": "=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t x\nfoo_bar\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "x foo_bar\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " --foo_barcat",
+"parts": [
+{
+"frags": [
+{
+"t": "--foo_barcat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x=).attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "x=).attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n\\\"\t1.2foo_bar++t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "\" 1.2foo_bar++t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog.blend(no_normalize\\)=.swap(  =.blend(0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "dog.blend(no_normalize)=.swap( =.blend(0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5a-=\t\"猫.blend(withLora(dogred\\(\n",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5a-= \"猫.blend(withLora(dogred(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2+0.50.50.5.blend(++.blend(",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2+0.50.50.5.blend(++.blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(\\) a\n1.2.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend() a 1.2.swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=. )x2)猫--,",
+"parts": [
+{
+"frags": [
+{
+"t": "=. )x2)猫--,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\\)2 dog\t(foo_bar\t\\\"\"",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2)2 dog (foo_bar \"\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n猫.猫+21.2",
+"parts": [
+{
+"frags": [
+{
+"t": "猫.猫+21.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  ",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.20.5-+\\(cat",
+"parts": [
+{
+"frags": [
+{
+"t": "1.20.5-+(cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")  t_start=0.2t_start=0.2\\(",
+"parts": [
+{
+"frags": [
+{
+"t": ") t_start=0.2t_start=0.2(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(no_normalize\\(",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(no_normalize(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\nax",
+"parts": [
+{
+"frags": [
+{
+"t": "ax",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(\na",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend( a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)no_normalize\\)  .attend(.1.2)foo_bar,red\\)-foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ")no_normalize) .attend(.1.2)foo_bar, red)-foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(=dog\n no_normalizecatfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(=dog no_normalizecatfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(.attend(xcatno_normalizefoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(.attend(xcatno_normalizefoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2",
+"parts": [
+{
+"frags": [
+{
+"t": "2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogno_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "dogno_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(\n +cata  foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend( +cata foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " a,,",
+"parts": [
+{
+"frags": [
+{
+"t": "a, ,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog猫 cat,cat 0.52   no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "dog猫 cat, cat 0.52 no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2.swap(\"猫=withLora(1.2.blend(--\"\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2.swap(\"猫=withLora(1.2.blend(--\"(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"acatx\\(,-t_start=0.2red\\\"0.5foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "\"acatx(, -t_start=0.2red\"0.5foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a--",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 0.81
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog-- cat+--0.5 cat猫=",
+"parts": [
+{
+"frags": [
+{
+"t": "dog",
+"w": 0.81
+},
+{
+"t": "cat",
+"w": 1.1
+},
+{
+"t": "--0.5 cat猫=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\\,\t.blend(\" .blend(++--\n",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2\\, .blend(\" .blend(++--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2.attend(dog\\(. .swap(2.",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2.attend(dog(. .swap(2.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(++0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "(++0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"\n-cat.attend(=-)t_start=0.22",
+"parts": [
+{
+"frags": [
+{
+"t": "\" -cat.attend(=-)t_start=0.22",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " .and(t_start=0.2a2\\\"0.5areddog\\)foo_bar22",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(t_start=0.2a2\"0.5areddog)foo_bar22",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")no_normalize ().attend(foo_barx  ",
+"parts": [
+{
+"frags": [
+{
+"t": ")no_normalize .attend(foo_barx",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫.and(\\)xfoo_barfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "猫.and()xfoo_barfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar=\n++--\\(foo_barcat-a",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar= ++--(foo_barcat-a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=withLora(2   cat",
+"parts": [
+{
+"frags": [
+{
+"t": "=withLora(2 cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)dogcatwithLora(2xno_normalize\\)\\(猫.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": ")dogcatwithLora(2xno_normalize)(猫.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫0.5t_start=0.2red\t .blend(猫",
+"parts": [
+{
+"frags": [
+{
+"t": "猫0.5t_start=0.2red .blend(猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ", t_start=0.2red\\().attend(dog(.--",
+"parts": [
+{
+"frags": [
+{
+"t": ", t_start=0.2red().attend(dog(.--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a\"1.2-\t2cat.swap(foo_bar1.2 ",
+"parts": [
+{
+"frags": [
+{
+"t": "a\"1.2- 2cat.swap(foo_bar1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\nno_normalize \\(catx++xfoo_barfoo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalize",
+"w": 1.0
+},
+{
+"t": "(catx",
+"w": 1.2100000000000002
+},
+{
+"t": "xfoo_barfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--+\t=\tfoo_bar\\\"redxdog.swap(.and(x",
+"parts": [
+{
+"frags": [
+{
+"t": "--+ = foo_bar\"redxdog.swap(.and(x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,cat\\).attend(no_normalize.foo_bar1.2\".and(",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, cat).attend(no_normalize.foo_bar1.2\".and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(\\)t_start=0.2\n \"\n",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap()t_start=0.2 \"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\" foo_bar+.blend(.attend(\ta.\t-",
+"parts": [
+{
+"frags": [
+{
+"t": "\"",
+"w": 1.0
+},
+{
+"t": "foo_bar",
+"w": 1.1
+},
+{
+"t": ".blend(.attend( a. -",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar0.5dogx\\,2,red) no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar0.5dogx\\, 2, red) no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫dogdog\n \"=,x猫\\)afoo_bar)",
+"parts": [
+{
+"frags": [
+{
+"t": "猫dogdog \"=, x猫)afoo_bar)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t\\)dog\\))1.2+++foo_bar\\\"foo_barno_normalize.swap(0.5",
+"parts": [
+{
+"frags": [
+{
+"t": ")dog))1.2+++foo_bar\"foo_barno_normalize.swap(0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.20.5 ",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.20.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫dog1.2red dogt_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "猫dog1.2red dogt_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(.1.2redno_normalize猫t_start=0.2==x",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(.1.2redno_normalize猫t_start=0.2==x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x猫)21.2.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "x猫)21.2.swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\" t_start=0.22withLora(  --",
+"parts": [
+{
+"frags": [
+{
+"t": "\" t_start=0.22withLora( --",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogx1.2 1.2withLora(dog,a.=\\)",
+"parts": [
+{
+"frags": [
+{
+"t": "dogx1.2 1.2withLora(dog, a.=)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  0.5x",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,  \\,.(",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, \\, .(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",2(1.2.and(\\(t_start=0.2,++",
+"parts": [
+{
+"frags": [
+{
+"t": ", 2(1.2.and((t_start=0.2, ++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t,no_normalizex\tx\\)2  \\(\nt_start=0.2cat",
+"parts": [
+{
+"frags": [
+{
+"t": ", no_normalizex x)2 ( t_start=0.2cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5,redfoo_bar\\( .++x,.and(2",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5, redfoo_bar( .++x, .and(2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x\t+",
+"parts": [
+{
+"frags": [
+{
+"t": "x +",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  ,axfoo_bardog猫",
+"parts": [
+{
+"frags": [
+{
+"t": ", axfoo_bardog猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  .and(\\(xx)=2\\(-1.2",
+"parts": [
+{
+"frags": [
+{
+"t": ".and((xx)=2(-1.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫red.blend(+.=  0.5+ \\,0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "猫red.blend(+.= 0.5+ \\, 0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "=withLora(==).and(",
+"parts": [
+{
+"frags": [
+{
+"t": "=withLora(==).and(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",\\( dog\n.1.2no_normalize.withLora(1.2no_normalize))",
+"parts": [
+{
+"frags": [
+{
+"t": ", ( dog .1.2no_normalize.withLora(1.2no_normalize))",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t-\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "-\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red.blend(.blend(1.2,猫 no_normalize0.5cat.catdog",
+"parts": [
+{
+"frags": [
+{
+"t": "red.blend(.blend(1.2, 猫 no_normalize0.5cat.catdog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2\\(\\,t_start=0.2x",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2(\\, t_start=0.2x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red2dogfoo_bar(.swap(1.2red withLora( )",
+"parts": [
+{
+"frags": [
+{
+"t": "red2dogfoo_bar(.swap(1.2red withLora( )",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\n\\\"xfoo_bar1.2t_start=0.2)猫\t\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "\"xfoo_bar1.2t_start=0.2)猫 \"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ") ,red猫2--\ta",
+"parts": [
+{
+"frags": [
+{
+"t": ") ,",
+"w": 1.0
+},
+{
+"t": "red猫2",
+"w": 0.81
+},
+{
+"t": "a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"1.2\\,=withLora(\t-猫\\(a",
+"parts": [
+{
+"frags": [
+{
+"t": "\"1.2\\, =withLora( -猫(a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\).attend(2\n xwithLora(1.20.5no_normalize猫++cat",
+"parts": [
+{
+"frags": [
+{
+"t": ").attend(2 xwithLora(1.20.5no_normalize猫++cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dogred++0.5)no_normalize.- dog\\,",
+"parts": [
+{
+"frags": [
+{
+"t": "dogred",
+"w": 1.2100000000000002
+},
+{
+"t": "0.5)no_normalize.- dog\\,",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5 )foo_bar.blend(.blend(..attend(",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5 )foo_bar.blend(.blend(..attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\(foo_bar.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "(foo_bar.swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"dog--\\\"猫.no_normalizecat",
+"parts": [
+{
+"frags": [
+{
+"t": "\"dog",
+"w": 0.81
+},
+{
+"t": "\"猫.no_normalizecat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--=猫(\\\"x foo_bar\n\tcat.swap(withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "--=猫(\"x foo_bar cat.swap(withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " \t",
+"parts": [
+{
+"frags": [
+{
+"t": "",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\ndog",
+"parts": [
+{
+"frags": [
+{
+"t": "dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "ano_normalizedog,\nt_start=0.2-(+)\n",
+"parts": [
+{
+"frags": [
+{
+"t": "ano_normalizedog, t_start=0.2-(+)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(\\(\\(1.2+no_normalize.and(猫t_start=0.2猫x(=",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(((1.2+no_normalize.and(猫t_start=0.2猫x(=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "----",
+"parts": [
+{
+"frags": [
+{
+"t": "----",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "- 1.2.swap(",
+"parts": [
+{
+"frags": [
+{
+"t": "- 1.2.swap(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")1.2t_start=0.20.5=",
+"parts": [
+{
+"frags": [
+{
+"t": ")1.2t_start=0.20.5=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--a.\t.and(1.20.5no_normalize.",
+"parts": [
+{
+"frags": [
+{
+"t": "--a. .and(1.20.5no_normalize.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "red.and(\\(.swap(.blend()",
+"parts": [
+{
+"frags": [
+{
+"t": "red.and((.swap(.blend()",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog.-x",
+"parts": [
+{
+"frags": [
+{
+"t": "dog.-x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5 猫++++",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5",
+"w": 1.0
+},
+{
+"t": "猫",
+"w": 1.4641000000000004
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\".attend((.attend(猫",
+"parts": [
+{
+"frags": [
+{
+"t": "\".attend((.attend(猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--)red猫\t",
+"parts": [
+{
+"frags": [
+{
+"t": "--)red猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "xt_start=0.2.swap(+x.",
+"parts": [
+{
+"frags": [
+{
+"t": "xt_start=0.2.swap(+x.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a).\n\"\\(",
+"parts": [
+{
+"frags": [
+{
+"t": "a). \"(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\"dog--catdogt_start=0.2no_normalize  1.2  猫ano_normalize0.5",
+"parts": [
+{
+"frags": [
+{
+"t": "\"dog--catdogt_start=0.2no_normalize 1.2 猫ano_normalize0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ",1.2cat2\" .and(red)t_start=0.2  ",
+"parts": [
+{
+"frags": [
+{
+"t": ", 1.2cat2\" .and(red)t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x0.5( a猫",
+"parts": [
+{
+"frags": [
+{
+"t": "x0.5( a猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  --猫)awithLora(foo_bar\t猫",
+"parts": [
+{
+"frags": [
+{
+"t": "--猫)awithLora(foo_bar 猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ", no_normalize no_normalize0.5a",
+"parts": [
+{
+"frags": [
+{
+"t": ", no_normalize no_normalize0.5a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2x0.5redaa   \"t_start=0.2 =dog",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2x0.5redaa \"t_start=0.2 =dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2-\\(x2redx",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2-(x2redx",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2.and(++.",
+"parts": [
+{
+"frags": [
+{
+"t": "2.and(++.",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  dogat_start=0.2-x\t=(",
+"parts": [
+{
+"frags": [
+{
+"t": "dogat_start=0.2-x =(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(t_start=0.2withLora(foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(t_start=0.2withLora(foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2",
+"parts": [
+{
+"frags": [
+{
+"t": "2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "2foo_bar,withLora(catwithLora()red,  1.2++",
+"parts": [
+{
+"frags": [
+{
+"t": "2foo_bar, withLora(catwithLora()red, 1.2++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(no_normalize--\\\"0.5",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(no_normalize--\"0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "a+--猫withLora(.withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "a",
+"w": 1.1
+},
+{
+"t": "--猫withLora(.withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".swap(.swap(--\\(withLora(\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": ".swap(.swap(--(withLora(\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "foo_bar\nfoo_bar.blend(\"\na,red2--猫",
+"parts": [
+{
+"frags": [
+{
+"t": "foo_bar foo_bar.blend(\" a,",
+"w": 1.0
+},
+{
+"t": "red2",
+"w": 0.81
+},
+{
+"t": "猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.20.5+\nt_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.20.5+ t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat\\) red.attend(.1.2.blend()+dog",
+"parts": [
+{
+"frags": [
+{
+"t": "cat) red.attend(.1.2.blend()+dog",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "1.2\\\"xdog++\t1.2no_normalize\\\"  --  ",
+"parts": [
+{
+"frags": [
+{
+"t": "1.2\"xdog++ 1.2no_normalize\" --",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")(,a--= no_normalize++\\\",withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": ")(,",
+"w": 1.0
+},
+{
+"t": "a",
+"w": 0.81
+},
+{
+"t": "=",
+"w": 1.0
+},
+{
+"t": "no_normalize",
+"w": 1.2100000000000002
+},
+{
+"t": "\", withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++cat.and(\na++t_start=0.2",
+"parts": [
+{
+"frags": [
+{
+"t": "++cat.and(",
+"w": 1.0
+},
+{
+"t": "a",
+"w": 1.2100000000000002
+},
+{
+"t": "t_start=0.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x",
+"parts": [
+{
+"frags": [
+{
+"t": "x",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " \\,.and(猫(",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, .and(猫(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "xfoo_bar\\)猫2x--withLora(+",
+"parts": [
+{
+"frags": [
+{
+"t": "xfoo_bar)猫2x",
+"w": 0.81
+},
+{
+"t": "withLora(+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat ",
+"parts": [
+{
+"frags": [
+{
+"t": "cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2a\"",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2a\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ")0.5a.attend(",
+"parts": [
+{
+"frags": [
+{
+"t": ")0.5a.attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\)no_normalize\\)no_normalizea\"cat no_normalizeredwithLora(-++",
+"parts": [
+{
+"frags": [
+{
+"t": ")no_normalize)no_normalizea\"cat no_normalizeredwithLora(-++",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".attend(",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2-foo_barno_normalize\n--猫.and( withLora(\n",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2-foo_barno_normalize --猫.and( withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--",
+"parts": [
+{
+"frags": [
+{
+"t": "--",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\,1.2foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "\\, 1.2foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".and(2x 猫",
+"parts": [
+{
+"frags": [
+{
+"t": ".and(2x 猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "acat 2red0.5dog-1.2cat(猫",
+"parts": [
+{
+"frags": [
+{
+"t": "acat 2red0.5dog-1.2cat(猫",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"--withLora(2 red",
+"parts": [
+{
+"frags": [
+{
+"t": "\"",
+"w": 0.81
+},
+{
+"t": "withLora(2 red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "--+",
+"parts": [
+{
+"frags": [
+{
+"t": "--+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizet_start=0.2\\(2\\,  -\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizet_start=0.2(2\\, -\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+",
+"parts": [
+{
+"frags": [
+{
+"t": "+",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "x \t\tx\nred--\nfoo_bar\"",
+"parts": [
+{
+"frags": [
+{
+"t": "x x",
+"w": 1.0
+},
+{
+"t": "red",
+"w": 0.81
+},
+{
+"t": "foo_bar\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\\\"",
+"parts": [
+{
+"frags": [
+{
+"t": "\"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "+1.2.blend(\\)foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "+1.2.blend()foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat.swap(猫2.attend(\\(.blend(=dogfoo_bar\t",
+"parts": [
+{
+"frags": [
+{
+"t": "cat.swap(猫2.attend((.blend(=dogfoo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "(.attend(\\,cat--\\\"x21.2 ",
+"parts": [
+{
+"frags": [
+{
+"t": "(.attend(\\,",
+"w": 1.0
+},
+{
+"t": "cat",
+"w": 0.81
+},
+{
+"t": "\"x21.2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫.blend(\\) red2,2dog猫)",
+"parts": [
+{
+"frags": [
+{
+"t": "猫.blend() red2, 2dog猫)",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "cat.swap(withLora(.\\\"withLora(",
+"parts": [
+{
+"frags": [
+{
+"t": "cat.swap(withLora(.\"withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": ".blend(1.22.swap(t_start=0.2t_start=0.2猫no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": ".blend(1.22.swap(t_start=0.2t_start=0.2猫no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "\t猫xt_start=0.2withLora(  \\( +\\(\\\"a",
+"parts": [
+{
+"frags": [
+{
+"t": "猫xt_start=0.2withLora( ( +(\"a",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫=a\\(猫\nfoo_bar.cat",
+"parts": [
+{
+"frags": [
+{
+"t": "猫=a(猫 foo_bar.cat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "  x   t_start=0.2no_normalizeredcatfoo_bar.and(=",
+"parts": [
+{
+"frags": [
+{
+"t": "x t_start=0.2no_normalizeredcatfoo_bar.and(=",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "0.5foo_bar\" no_normalizeredxat_start=0.2猫 2",
+"parts": [
+{
+"frags": [
+{
+"t": "0.5foo_bar\" no_normalizeredxat_start=0.2猫 2",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizewithLora(.adog.blend(1.2xcat",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizewithLora(.adog.blend(1.2xcat",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizedog1.2a2\"\\)dog)foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizedog1.2a2\")dog)foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "++ a(t_start=0.22no_normalize",
+"parts": [
+{
+"frags": [
+{
+"t": "++ a(t_start=0.22no_normalize",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "dog\\\"0.5no_normalizet_start=0.2--foo_bar-foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "dog\"0.5no_normalizet_start=0.2--foo_bar-foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " .attend(awithLora(0.5( 猫.and(,--no_normalize0.5",
+"parts": [
+{
+"frags": [
+{
+"t": ".attend(awithLora(0.5( 猫.and(, --no_normalize0.5",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": " red++++-(doga.swap( \"",
+"parts": [
+{
+"frags": [
+{
+"t": "red",
+"w": 1.4641000000000004
+},
+{
+"t": "-(doga.swap( \"",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "no_normalizecat=withLora(--++\"dogred猫x=foo_bar",
+"parts": [
+{
+"frags": [
+{
+"t": "no_normalizecat=withLora(--++\"dogred猫x=foo_bar",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "猫.and(猫1.2,猫withLora( ",
+"parts": [
+{
+"frags": [
+{
+"t": "猫.and(猫1.2, 猫withLora(",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "t_start=0.2no_normalize\\,a\\,t_start=0.2)++.blend(dog\\(foo_barx\t",
+"parts": [
+{
+"frags": [
+{
+"t": "t_start=0.2no_normalize\\, a\\, t_start=0.2)++.blend(dog(foo_barx",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+},
+{
+"prompt": "withLora(.blend(cat0.5cat+0.52\n\\)red",
+"parts": [
+{
+"frags": [
+{
+"t": "withLora(.blend(cat0.5cat+0.52 )red",
+"w": 1.0
+}
+]
+}
+],
+"weights": [
+1.0
+]
+}
+]

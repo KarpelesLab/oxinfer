@@ -384,6 +384,8 @@ const EXTRA_KEYS: &[&str] = &[
     "creativity",
     "one_step_t",
     "overlap",
+    // Stable Diffusion: how the prompts are read (plain, compel, compel-truncate).
+    "prompt_syntax",
 ];
 
 /// The keys of [`EXTRA_KEYS`] that Kandinsky ImageSR reads.
@@ -587,6 +589,21 @@ fn generate_images(
     if job.mask.is_some() && !matches!(m, ImageModel::Sd(_) | ImageModel::QwenImage(_)) {
         bail!("masks are supported by Stable Diffusion and Qwen-Image models only");
     }
+    // compel's prompt syntax is Stable Diffusion's (1.x / 2.x / XL).
+    let prompt_syntax = match job.extra.iter().find(|(k, _)| k == "prompt_syntax") {
+        None => crate::sd::compel::PromptSyntax::Plain,
+        Some((_, v)) => {
+            let name = setting(v);
+            crate::sd::compel::PromptSyntax::parse(&name)
+                .ok_or_else(|| anyhow::anyhow!("prompt_syntax {name:?}: expected one of {}", crate::sd::compel::PromptSyntax::NAMES))?
+        }
+    };
+    if prompt_syntax.is_compel() && !matches!(m, ImageModel::Sd(_)) {
+        bail!(
+            "prompt_syntax {} is supported by Stable Diffusion (1.x, 2.x, XL) models only",
+            prompt_syntax.name()
+        );
+    }
     let mut out = Vec::new();
     if let ImageModel::NemotronImage(nm) = m {
         // Source images (edits) go into the prompt; the size is the request's, else the first
@@ -669,6 +686,7 @@ fn generate_images(
                     width: w.unwrap_or(if edit.is_some() { 0 } else { side }),
                     height: h.unwrap_or(if edit.is_some() { 0 } else { side }),
                     sampler: pipe.default_sampler(),
+                    prompt_syntax,
                 };
                 let (img, _) = match &edit {
                     Some(e) => pipe.generate_from(&p, e, &mut |k, n| {
@@ -804,7 +822,7 @@ fn generate_images(
                     (p.width, p.height) = (w, h);
                 }
                 p.seed = seed;
-                let moss = |k: &str| !NEMO_KEYS.contains(&k) && !SR_KEYS.contains(&k);
+                let moss = |k: &str| !NEMO_KEYS.contains(&k) && !SR_KEYS.contains(&k) && k != "prompt_syntax";
                 for (k, v) in job.extra.iter().filter(|(k, _)| moss(k)) {
                     p.set(k, &setting(v))?;
                 }

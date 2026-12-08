@@ -2035,6 +2035,8 @@ struct SdOptions {
     mask: Option<String>,
     strength: Option<f32>,
     image_guidance: Option<f32>,
+    /// `plain` (default), `compel` or `compel-truncate`.
+    prompt_syntax: Option<String>,
 }
 
 /// Loads a diffusers Stable Diffusion folder or repo id (`key=value` options: device,
@@ -2145,6 +2147,11 @@ fn sd_run(
                     Some(s) => s,
                     None => bail!("unknown sampler {name:?} ({})", crate::sd::sched::Sampler::NAMES),
                 },
+            },
+            prompt_syntax: match o.prompt_syntax.as_deref() {
+                None => crate::sd::compel::PromptSyntax::Plain,
+                Some(name) => crate::sd::compel::PromptSyntax::parse(name)
+                    .with_context(|| format!("unknown prompt_syntax {name:?} ({})", crate::sd::compel::PromptSyntax::NAMES))?,
             },
         };
         let mut progress = |i: usize, n: usize| {

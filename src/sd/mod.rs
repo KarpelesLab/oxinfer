@@ -9,6 +9,7 @@
 //! SIMD kernels on every CPU and the GPU backends (Metal, CUDA, WebGPU) when one is active.
 
 pub mod clip;
+pub mod compel;
 pub mod lora;
 pub mod ops;
 pub mod sched;
@@ -53,6 +54,8 @@ pub struct Params {
     pub width: usize,
     pub height: usize,
     pub sampler: Sampler,
+    /// How `prompt` and `negative` are read: as is, or with compel's weighting syntax.
+    pub prompt_syntax: compel::PromptSyntax,
 }
 
 /// A generated image: tightly packed RGB8.
@@ -244,25 +247,66 @@ impl Pipeline {
         self.xl.is_some()
     }
 
-    /// The conditioning of a prompt: the text context and, for SDXL, the added embedding
-    /// (pooled text + size ids) for a `width` x `height` image.
-    fn condition(&self, text: &str, negative: bool, width: usize, height: usize) -> Result<Cond> {
-        let Some(x) = &self.xl else {
-            return Ok(Cond {
+    /// The text conditioning of a request: the prompt's and, when `negative` is given (even
+    /// empty: the unconditional branch of guidance), the negative prompt's, both `[tokens,
+    /// cross_dim]` with the same token count, and for SDXL their pooled embeddings. With
+    /// [`compel::PromptSyntax::Plain`] both are diffusers' 77-token encodings; with compel's
+    /// syntax they are what `CompelForSD` / `CompelForSDXL` give for the pair (see
+    /// [`compel`]). An empty SDXL negative prompt is all zeros when the pipeline says so
+    /// (`force_zeros_for_empty_prompt`), as diffusers does when no negative embeddings are given.
+    pub fn text_conditioning(
+        &self,
+        prompt: &str,
+        negative: Option<&str>,
+        syntax: compel::PromptSyntax,
+    ) -> Result<(compel::Conditioning, Option<compel::Conditioning>)> {
+        let plain = |text: &str, neg: bool| match &self.xl {
+            None => compel::Conditioning {
                 ctx: self.encode_prompt(text),
-                added: None,
-            });
+                tokens: self.tokenizer.max_len,
+                pooled: None,
+            },
+            Some(x) => {
+                let c = x.encode(&self.tokenizer, &self.text, text, neg);
+                compel::Conditioning {
+                    tokens: c.ctx.len() / x.cross_dim(&self.text),
+                    ctx: c.ctx,
+                    pooled: c.pooled,
+                }
+            }
         };
-        let c = x.encode(&self.tokenizer, &self.text, text, negative);
-        if !negative {
-            dump_raw("text_pooled.bin", c.pooled.as_deref().unwrap_or(&[]));
+        if !syntax.is_compel() {
+            return Ok((plain(prompt, false), negative.map(|n| plain(n, true))));
         }
-        let ids = self.size_cond.unwrap_or(xl::SizeCond::for_image(width, height)).ids();
-        let add = self.unet.add.as_ref().context("SDXL UNet without added conditioning")?;
-        Ok(Cond {
-            added: Some(add.forward(c.pooled.as_deref().unwrap_or(&[]), &ids)?),
-            ctx: c.ctx,
-        })
+        let truncate = syntax == compel::PromptSyntax::CompelTruncate;
+        let enc = match &self.xl {
+            Some(x) => compel::Encoders::xl(&self.tokenizer, &self.text, &x.tokenizer, &x.text, truncate),
+            None => compel::Encoders::single(&self.tokenizer, &self.text, truncate),
+        };
+        enc.encode_pair(prompt, negative, self.xl.as_ref().is_some_and(|x| x.force_zeros))
+    }
+
+    /// [`Pipeline::text_conditioning`] as the UNet takes it: SDXL's pooled embeddings go into the
+    /// added conditioning (with the size ids of a `width` x `height` image).
+    fn conditions(&self, p: &Params, guided: bool, width: usize, height: usize) -> Result<(Cond, Option<Cond>)> {
+        let (pos, neg) = self.text_conditioning(&p.prompt, guided.then_some(p.negative.as_str()), p.prompt_syntax)?;
+        let cond = |c: compel::Conditioning| -> Result<Cond> {
+            let added = match &self.xl {
+                None => None,
+                Some(_) => {
+                    let ids = self.size_cond.unwrap_or(xl::SizeCond::for_image(width, height)).ids();
+                    let add = self.unet.add.as_ref().context("SDXL UNet without added conditioning")?;
+                    Some(add.forward(c.pooled.as_deref().unwrap_or(&[]), &ids)?)
+                }
+            };
+            Ok(Cond { ctx: c.ctx, added })
+        };
+        dump_raw("text_pooled.bin", pos.pooled.as_deref().unwrap_or(&[]));
+        if let Some(n) = &neg {
+            dump_raw("text_uncond.bin", &n.ctx);
+            dump_raw("text_uncond_pooled.bin", n.pooled.as_deref().unwrap_or(&[]));
+        }
+        Ok((cond(pos)?, neg.map(cond).transpose()?))
     }
 
     /// Default image side: the UNet's training sample size times the VAE factor of 8.
@@ -283,6 +327,7 @@ impl Pipeline {
             width: self.default_size(),
             height: self.default_size(),
             sampler: self.default_sampler(),
+            prompt_syntax: compel::PromptSyntax::Plain,
         }
     }
 
@@ -475,17 +520,12 @@ impl Pipeline {
         self.cancel.store(false, Relaxed);
         let mut tm = Timings::default();
         let t0 = Instant::now();
-        let cond = self.condition(&p.prompt, false, width, height)?;
-        let m = cond.ctx.len() / self.unet.cross_dim;
         let guided = match kind {
             Some(EditKind::Instruct) => p.guidance > 1.0 && image_guidance >= 1.0,
             _ => p.guidance > 1.0,
         };
-        let uncond = if guided {
-            Some(self.condition(&p.negative, true, width, height)?)
-        } else {
-            None
-        };
+        let (cond, uncond) = self.conditions(p, guided, width, height)?;
+        let m = cond.ctx.len() / self.unet.cross_dim;
         dump_raw("text_cond.bin", &cond.ctx);
         tm.text = t0.elapsed().as_secs_f64();
 
