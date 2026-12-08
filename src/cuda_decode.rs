@@ -67,6 +67,12 @@ const PF_TOKENS: usize = 512;
 /// the model's).
 const PF_TOKENS_WIDE: usize = 1024;
 const PF_WIDE_FLOATS: usize = 100_000;
+/// The step of a graph with routed experts (their GEMMs grouped by expert read each expert's
+/// weights once per tile of a step: longer steps fill the tiles), when its arena fits a quarter
+/// of the free VRAM. RTX PRO 6000, pp4096: Qwen4-35B-A3B UD-Q4_K_M 3853 -> 4905 tok/s,
+/// MiniCPM5-15B-A2.5B Q4_K_M 14519 -> 20755 (a dense model, CellGemma: 8329 -> 7753, so only
+/// these).
+const PF_TOKENS_MOE: usize = 2048;
 /// Tokens per attention launch of a prefill plan (the split partials are kept per token).
 const PF_ATTN: usize = 32;
 /// Prefill plans (and the fast multi-token plans) take the GEMM from this many tokens on, a
@@ -136,7 +142,7 @@ impl Dw {
 
 /// A device address and the bytes between consecutive tokens' rows (0: shared by all tokens).
 /// While a plan is built, the address is an offset tagged with its region (see `A` and `C`).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct P {
     a: u64,
     ts: u64,
@@ -177,7 +183,8 @@ struct NormP {
     x_stride: u32,
     o_stride: u32,
     pre: f32,
-    _p: u32,
+    /// Floats between the weights of consecutive rows (`dnorm`; 0: one weight vector).
+    w_stride: u32,
 }
 
 #[repr(C)]
@@ -302,6 +309,9 @@ enum COp {
         /// The multi-token kernels (multi-token plans) over up to 2, 4 and 8 tokens per launch
         /// (the Q4 formats' register tiles by token count; the other formats' one kernel).
         fk: Option<[F; 3]>,
+        /// Without `fk` (the routers' f32 matvec), the one-token kernel over every token of a
+        /// multi-token step at once (`dmv_f32_t`; null: a launch per token).
+        ft: F,
         w: Dw,
         w2: Dw,
         x: P,
@@ -385,12 +395,11 @@ enum COp {
         /// The pairs of multi-token steps grouped by expert (`mvxg_K`; null: each token's
         /// experts read for it).
         gpair: F,
-        /// Prefill plans: the tensor-core GEMMs of the gate / up and the down format
-        /// (`gemmi_K`, over the experts' tables; null: none), and the number of experts
-        /// ([`CudaPlan::launch_gx_gemm`]).
-        gemm_g: F,
-        gemm_d: F,
-        ne: u32,
+        lora: Option<Box<CxLora>>,
+        /// Prefill plans: the grouped GEMMs (`gemmhx_K`) of the gate / up format and of the down
+        /// one (null: none, the steps take `gpair`), over `n_exp` experts.
+        gx: (F, F),
+        n_exp: u32,
     },
     /// `Op::PleGate`: a block per stream (`dple_gate`).
     PleGate {
@@ -599,7 +608,7 @@ impl COp {
             COp::Gmv { x, y, .. } => vec![&mut x.a, &mut y.a],
             COp::Gmv3 { x, y: [a, b, c], .. } => vec![&mut x.a, &mut a.a, &mut b.a, &mut c.a],
             COp::Topk { logits, sel, scale, .. } => vec![&mut logits.a, &mut sel.a, &mut scale.a],
-            COp::Experts { x, act, y, sel, lora, .. } => {
+            COp::Experts { x, act, y, sel, lora, .. } | COp::GExperts { x, act, y, sel, lora, .. } => {
                 let mut v = vec![&mut x.a, &mut act.a, &mut y.a, &mut sel.a];
                 if let Some(l) = lora {
                     let CxLora {
@@ -612,7 +621,6 @@ impl COp {
                 }
                 v
             }
-            COp::GExperts { x, act, y, sel, .. } => vec![&mut x.a, &mut act.a, &mut y.a, &mut sel.a],
             COp::PleGate { k, q, v, out, .. } => vec![&mut k.a, &mut q.a, &mut v.a, &mut out.a],
             COp::LoopBlend { a, u, v, out, coef, .. } => vec![&mut a.a, &mut u.a, &mut v.a, &mut out.a, &mut coef.a],
             COp::QsaKey { k, kout, vout, w, cs, .. } => vec![&mut k.a, &mut kout.a, &mut vout.a, &mut w.a, &mut cs.a],
@@ -702,6 +710,8 @@ pub(super) struct CudaPlan<'b> {
     _cached: Vec<super::CacheRefs>,
     /// A prefill plan: the kernels over every token of a step.
     pf: Option<PfFuncs>,
+    /// The grouped routed experts of a prefill plan (see `COp::GExperts::gx`).
+    moe: Option<MoeBufs>,
     /// A fast multi-token plan ([`CudaBackend::build_plan_fast`]): `pf` holds the GEMMs' kernels
     /// only, and everything but the matmuls and the per-token ops without state runs as in the
     /// other multi-token plans.
@@ -864,31 +874,11 @@ struct PfFuncs {
     /// of several rows a token (heads) for every token at once (`dnorm_rt`).
     add_norm: F,
     norm_rt: F,
-    /// The routed experts grouped by expert ([`CudaPlan::launch_gx_gemm`]), None when the plan
-    /// has no GGUF experts or `OXINFER_CUDA_MOE_GEMM=0`.
-    gx: Option<GxBufs>,
 }
 
-/// The scratch of a prefill plan's grouped experts (in the arena): per row (a token's slot) its
-/// token, weight and the slot's row; the tiles and their count; the gate / up products, the
-/// activations and the weighted down rows.
-#[derive(Clone, Copy)]
-struct GxBufs {
-    plan: F,
-    combine: F,
-    tok: u64,
-    wrow: u64,
-    inv: u64,
-    tiles: u64,
-    ntiles: u64,
-    g: u64,
-    a: u64,
-    d: u64,
-}
-
-/// Fewest tokens of a prefill step whose routed GGUF experts run as GEMMs grouped by expert
-/// (`OXINFER_CUDA_MOE_GEMM`: the number, `0` never), each expert's weights read once for the
-/// tokens that chose it instead of once per token.
+/// Fewest tokens of a prefill step whose routed experts run as GEMMs grouped by expert
+/// ([`CudaPlan::launch_moe`]; `OXINFER_CUDA_MOE_GEMM`: the number, `0` never), each expert's
+/// weights read once per tile of the tokens that chose it instead of once per token.
 fn gx_min() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(
@@ -901,6 +891,23 @@ fn gx_min() -> usize {
 }
 unsafe impl Send for CudaPlan<'_> {}
 unsafe impl Sync for CudaPlan<'_> {}
+
+/// The scratch and kernels of a prefill plan's routed experts grouped by expert
+/// ([`CudaPlan::launch_moe`]): the entries by expert, the tiles, the gate / up outputs, the
+/// activations as f16 rows, the down outputs.
+struct MoeBufs {
+    group: F,
+    glu: F,
+    comb: F,
+    list: u64,
+    tiles: u64,
+    raw: u64,
+    acth: u64,
+    d: u64,
+}
+
+/// Entries of one expert per tile of `gemmhx_K` (its 64-row tile).
+const MOE_BM: u32 = 64;
 
 /// The kernels a batched step ([`DecodePlan::step_rows`]) launches once for all its rows, each
 /// row's arithmetic the one-token kernel's, and the table of the rows' cache addresses (per
@@ -932,6 +939,7 @@ struct TokFuncs {
     conv_st: F,
     rule: F,
     rule1k: F,
+    add_norm: F,
 }
 
 impl Drop for CudaPlan<'_> {
@@ -1312,8 +1320,15 @@ impl CudaBackend {
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| {
                 let floats: usize = g.bufs.iter().sum();
+                let moe = g.ops.iter().any(|op| matches!(op, Op::Experts(_)));
                 if super::integrated() && floats <= PF_WIDE_FLOATS {
                     PF_TOKENS_WIDE
+                } else if moe && !super::integrated() && self.bind() && {
+                    let (mut free, mut all) = (0usize, 0usize);
+                    unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut all) };
+                    4 * floats * 4 * PF_TOKENS_MOE <= free
+                } {
+                    PF_TOKENS_MOE
                 } else {
                     PF_TOKENS
                 }
@@ -1403,6 +1418,9 @@ impl CudaBackend {
         let mut gdn_floats = 0usize;
         // The widest input of a GGUF matmul (the fast prefill GEMM's f16 rows).
         let mut gemm_in_max = 0usize;
+        // The grouped routed experts of prefill plans (`MoeBufs`): the most experts a token, the
+        // widest experts, the widest input, the most experts.
+        let mut moe_need = (0usize, 0usize, 0usize, 0usize);
         let mut consts: Vec<f32> = Vec::new();
         let mut cst = |v: &[f32]| -> P {
             consts.resize(consts.len().next_multiple_of(16), 0.0);
@@ -1452,9 +1470,8 @@ impl CudaBackend {
             }
         };
         let mut ops: Vec<COp> = Vec::new();
-        // The grouped experts' scratch of a prefill plan (rows, gate / up floats, activation
-        // floats, down floats, tiles), the largest over its layers.
-        let mut gx_need = (0usize, 0usize, 0usize, 0usize, 0usize);
+        // The graph op of the last norm pushed (one-token plans join the next one's row to it).
+        let mut last_norm: Option<usize> = None;
         let mut head_from = usize::MAX;
         let mut failed = String::new();
         // A Q8 or Q4 matrix went to the ggml kernels (fast prefill plans).
@@ -1466,7 +1483,7 @@ impl CudaBackend {
                 .ops
                 .iter()
                 .filter_map(|op| match op {
-                    Op::Experts(ex) if ex.lora.is_none() => Some(ex),
+                    Op::Experts(ex) => Some(ex),
                     _ => None,
                 })
                 .flat_map(|ex| [Some(&ex.gate[..]), ex.up.as_deref(), Some(&ex.down[..])].into_iter().flatten())
@@ -1493,12 +1510,10 @@ impl CudaBackend {
                         out_stride,
                         eps,
                         add,
-                    } if w.as_deref().is_none_or(|w| w.len() == n) => ops.push(COp::Norm {
-                        f: self.func("dnorm")?,
-                        x: byte(x),
-                        out: byte(out),
-                        w: w.as_deref().map_or(P::default(), &mut cst),
-                        p: NormP {
+                    } if w.as_deref().is_none_or(|w| w.len() == n) => {
+                        let f = self.func("dnorm")?;
+                        let (xp, op, wp) = (byte(x), byte(out), w.as_deref().map_or(P::default(), &mut cst));
+                        let p = NormP {
                             n: n as u32,
                             eps,
                             has_w: w.is_some() as u32,
@@ -1506,11 +1521,65 @@ impl CudaBackend {
                             x_stride: x_stride as u32,
                             o_stride: out_stride as u32,
                             pre,
-                            _p: 0,
-                        },
-                        rows: rows as u32,
-                        threads: n.next_multiple_of(32).min(1024) as u32,
-                    }),
+                            w_stride: 0,
+                        };
+                        // One-token plans: a norm of the row right after the previous norm's rows,
+                        // with its weights right after theirs (Qwen4-Exp's per-stream norms), joins
+                        // it as one more row (one launch, each row's arithmetic its own launch's).
+                        let next = |a: P, r: u32| P {
+                            a: a.a + 4 * (r * p.n) as u64,
+                            ts: a.ts,
+                        };
+                        let joined = !mt
+                            && rows == 1
+                            && x_stride == n
+                            && out_stride == n
+                            && last_norm == Some(i.wrapping_sub(1))
+                            && i != g.head_from
+                            && !g.units.iter().any(|u| u.0 == i)
+                            && match ops.last_mut() {
+                                Some(COp::Norm {
+                                    f: lf,
+                                    x: lx,
+                                    out: lo,
+                                    w: lw,
+                                    p: lp,
+                                    rows: lr,
+                                    ..
+                                }) if *lf == f
+                                    && lp.n == p.n
+                                    && lp.eps == p.eps
+                                    && lp.has_w == p.has_w
+                                    && lp.add == p.add
+                                    && lp.pre == p.pre
+                                    && lp.x_stride == p.n
+                                    && lp.o_stride == p.n
+                                    && (lp.w_stride == p.n || *lr == 1)
+                                    && next(*lx, *lr) == xp
+                                    && next(*lo, *lr) == op
+                                    && (p.has_w == 0 || next(*lw, *lr) == wp) =>
+                                {
+                                    *lr += 1;
+                                    if p.has_w != 0 {
+                                        lp.w_stride = p.n;
+                                    }
+                                    true
+                                }
+                                _ => false,
+                            };
+                        if !joined {
+                            ops.push(COp::Norm {
+                                f,
+                                x: xp,
+                                out: op,
+                                w: wp,
+                                p,
+                                rows: rows as u32,
+                                threads: n.next_multiple_of(32).min(1024) as u32,
+                            });
+                        }
+                        last_norm = Some(i);
+                    }
                     Op::Linear {
                         ref w,
                         dev,
@@ -1699,6 +1768,7 @@ impl CudaBackend {
                         ops.push(COp::Mv {
                             f: self.func(&format!("dmv_{name}"))?,
                             fk: if mt { Some(self.mv_multi(name, cw2.is_some())?) } else { None },
+                            ft: std::ptr::null_mut(),
                             w: Dw::of(cw),
                             w2: cw2.unwrap_or_default(),
                             x: byte(x),
@@ -2269,6 +2339,7 @@ impl CudaBackend {
                         ops.push(COp::Mv {
                             f: self.func("dmv_f32")?,
                             fk: None,
+                            ft: if mt { self.func("dmv_f32_t")? } else { std::ptr::null_mut() },
                             w: Dw {
                                 q: cst(&w).a,
                                 ..Dw::default()
@@ -2304,6 +2375,102 @@ impl CudaBackend {
                         if ex.down.len() != n || ex.up.as_ref().is_some_and(|u| u.len() != n) {
                             return None;
                         }
+                        let lora = match &ex.lora {
+                            Some(l) => {
+                                let mut stack = |st: &Option<crate::gpu::decode::LoraStack>| {
+                                    st.as_ref().map(|st| {
+                                        let sc: Vec<f32> = st.scale.iter().map(|&i| f32::from_bits(i)).collect();
+                                        (cst(&st.a), cst(&st.bt), cst(&sc), st.r as u32)
+                                    })
+                                };
+                                let (gate_up, dn) = (stack(&l.gate_up), stack(&l.down));
+                                Some(Box::new(CxLora {
+                                    down: self.func("dxlora_down")?,
+                                    act: self.func("dxlora_act")?,
+                                    up: self.func("dxlora_up")?,
+                                    gate_up,
+                                    dn,
+                                    str: str_p,
+                                    raw: byte(l.raw),
+                                    u: byte(l.u),
+                                }))
+                            }
+                            None => None,
+                        };
+                        // Prefill plans: bf16 experts as the ggml BF16 format (the same rows of
+                        // bf16 values), on the GGUF experts' kernels and their GEMMs grouped by
+                        // expert.
+                        let all_bf16 = |ws: &[WeightRef]| ws.iter().all(|w| matches!(w, WeightRef::Bf16(_)));
+                        if pf
+                            && fast_gemm
+                            && lora.is_none()
+                            && n <= 1024
+                            && all_bf16(&ex.gate)
+                            && all_bf16(&ex.down)
+                            && ex.up.as_deref().is_none_or(all_bf16)
+                            && let Some(kb) = self.gg_kernels(crate::ggml::GgmlType::BF16)
+                            && !kb.gemmhx.is_null()
+                            && !kb.mvx.is_null()
+                            && !kb.mvxs.is_null()
+                        {
+                            let mut groups: Vec<&[WeightRef]> = vec![&ex.gate, &ex.down];
+                            if let Some(u) = &ex.up {
+                                groups.push(u);
+                            }
+                            let (all, r) = self.upload_all(&groups)?;
+                            cached.push(r);
+                            let mut tab = |ws: &[CudaWeight], n_in: usize| -> Option<u64> {
+                                let t: Vec<Wg> = ws
+                                    .iter()
+                                    .map(|cw| Wg {
+                                        q: cw.data,
+                                        rb: 2 * n_in as u64,
+                                        f: 1.0,
+                                        sr: 1,
+                                        sc: 1,
+                                        ncb: 1,
+                                        ..Wg::default()
+                                    })
+                                    .collect();
+                                let p = self.upload_bytes(t.as_ptr() as *const u8, std::mem::size_of_val(&t[..]))?;
+                                owned.push(p);
+                                Some(p)
+                            };
+                            let tab_g = tab(&all[0], ex.h)?;
+                            let tab_d = tab(&all[1], ex.inter)?;
+                            let tab_u = match all.get(2) {
+                                Some(u) => tab(u, ex.h)?,
+                                None => tab_g,
+                            };
+                            moe_need = (
+                                moe_need.0.max(ex.k),
+                                moe_need.1.max(ex.inter),
+                                moe_need.2.max(ex.h),
+                                moe_need.3.max(n),
+                            );
+                            ops.push(COp::GExperts {
+                                pair: kb.mvx,
+                                sum: kb.mvxs,
+                                tab_g,
+                                tab_u,
+                                tab_d,
+                                x: byte(ex.x),
+                                act: byte(ex.act),
+                                y: byte(ex.y),
+                                sel: byte(ex.sel),
+                                h: ex.h as u32,
+                                inter: ex.inter as u32,
+                                k: ex.k as u32,
+                                r2off: if ex.up.is_some() { 0 } else { ex.inter as u32 },
+                                gelu: ex.gelu as u32,
+                                add: ex.add as u32,
+                                gpair: if ex.k <= 16 { kb.mvxg } else { std::ptr::null_mut() },
+                                lora: None,
+                                gx: (kb.gemmhx, kb.gemmhx),
+                                n_exp: n as u32,
+                            });
+                            continue;
+                        }
                         if matches!(ex.gate[0], WeightRef::Gguf(_)) {
                             // GGUF experts: one ggml format per projection (the gate's and the
                             // up's alike), read as stored through tables of their matrices.
@@ -2315,7 +2482,7 @@ impl CudaBackend {
                             };
                             let kg = kind(&ex.gate)?;
                             kind(&ex.down)?;
-                            if ex.lora.is_some() || ex.up.as_ref().is_some_and(|u| kind(u) != Some(kg)) {
+                            if ex.up.as_ref().is_some_and(|u| kind(u) != Some(kg)) {
                                 return None;
                             }
                             let mut groups: Vec<&[WeightRef]> = vec![&ex.gate, &ex.down];
@@ -2357,19 +2524,20 @@ impl CudaBackend {
                                 add: ex.add as u32,
                                 // (The ballots of `mvxg_K` take at most 16 experts a token.)
                                 gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
-                                gemm_g: kgk.gemmi,
-                                gemm_d: kdk.gemmi,
-                                ne: n as u32,
+                                lora,
+                                gx: if fast_gemm && pf && !kgk.gemmhx.is_null() && !kdk.gemmhx.is_null() && n <= 1024 {
+                                    moe_need = (
+                                        moe_need.0.max(ex.k),
+                                        moe_need.1.max(ex.inter),
+                                        moe_need.2.max(ex.h),
+                                        moe_need.3.max(n),
+                                    );
+                                    (kgk.gemmhx, kdk.gemmhx)
+                                } else {
+                                    (std::ptr::null_mut(), std::ptr::null_mut())
+                                },
+                                n_exp: n as u32,
                             });
-                            // The grouped GEMMs' rows: a (token, slot) each.
-                            if pf && n <= 1024 && ex.k <= 64 {
-                                let rows = tokens * ex.k;
-                                gx_need.0 = gx_need.0.max(rows);
-                                gx_need.1 = gx_need.1.max(rows * 2 * ex.inter);
-                                gx_need.2 = gx_need.2.max(rows * ex.inter);
-                                gx_need.3 = gx_need.3.max(rows * ex.h);
-                                gx_need.4 = gx_need.4.max(rows.div_ceil(64) + n);
-                            }
                             continue;
                         }
                         // One format per projection (the gate's and the up's alike: one kernel).
@@ -2393,72 +2561,6 @@ impl CudaBackend {
                         }
                         let (all, r) = self.upload_all(&groups)?;
                         cached.push(r);
-                        // Prefill plans: bf16 experts as the ggml BF16 format (2 bytes a value),
-                        // so that a step takes them grouped by expert as the GGUF ones
-                        // (`COp::GExperts`, [`CudaPlan::launch_gx_gemm`]).
-                        if pf
-                            && fg == "bf"
-                            && fd == "bf"
-                            && ex.lora.is_none()
-                            && n <= 1024
-                            && ex.k <= 64
-                            && let Some(kb) = self.gg_kernels(crate::ggml::GgmlType::BF16)
-                            && !kb.mvx.is_null()
-                            && !kb.mvxs.is_null()
-                            && !kb.gemmi.is_null()
-                        {
-                            let mut tab = |ws: &[CudaWeight], n_in: usize| -> Option<u64> {
-                                let t: Vec<Wg> = ws
-                                    .iter()
-                                    .map(|cw| Wg {
-                                        q: cw.data,
-                                        rb: 2 * n_in as u64,
-                                        f: 1.0,
-                                        sr: 1,
-                                        sc: 1,
-                                        ncb: 1,
-                                        ..Wg::default()
-                                    })
-                                    .collect();
-                                let p = self.upload_bytes(t.as_ptr() as *const u8, std::mem::size_of_val(&t[..]))?;
-                                owned.push(p);
-                                Some(p)
-                            };
-                            let tab_g = tab(&all[0], ex.h)?;
-                            let tab_d = tab(&all[1], ex.inter)?;
-                            let tab_u = match all.get(2) {
-                                Some(u) => tab(u, ex.h)?,
-                                None => tab_g,
-                            };
-                            ops.push(COp::GExperts {
-                                pair: kb.mvx,
-                                sum: kb.mvxs,
-                                tab_g,
-                                tab_u,
-                                tab_d,
-                                x: byte(ex.x),
-                                act: byte(ex.act),
-                                y: byte(ex.y),
-                                sel: byte(ex.sel),
-                                h: ex.h as u32,
-                                inter: ex.inter as u32,
-                                k: ex.k as u32,
-                                r2off: if ex.up.is_some() { 0 } else { ex.inter as u32 },
-                                gelu: ex.gelu as u32,
-                                add: ex.add as u32,
-                                gpair: std::ptr::null_mut(),
-                                gemm_g: kb.gemmi,
-                                gemm_d: kb.gemmi,
-                                ne: n as u32,
-                            });
-                            let rows = tokens * ex.k;
-                            gx_need.0 = gx_need.0.max(rows);
-                            gx_need.1 = gx_need.1.max(rows * 2 * ex.inter);
-                            gx_need.2 = gx_need.2.max(rows * ex.inter);
-                            gx_need.3 = gx_need.3.max(rows * ex.h);
-                            gx_need.4 = gx_need.4.max(rows.div_ceil(64) + n);
-                            continue;
-                        }
                         let mut tab = |ws: &[CudaWeight]| -> Option<u64> {
                             let t: Vec<Dw> = ws.iter().map(Dw::of).collect();
                             let p = self.upload_bytes(t.as_ptr() as *const u8, std::mem::size_of_val(&t[..]))?;
@@ -2470,28 +2572,6 @@ impl CudaBackend {
                         let tab_u = match all.get(2) {
                             Some(u) => tab(u)?,
                             None => tab_g,
-                        };
-                        let lora = match &ex.lora {
-                            Some(l) => {
-                                let mut stack = |st: &Option<crate::gpu::decode::LoraStack>| {
-                                    st.as_ref().map(|st| {
-                                        let sc: Vec<f32> = st.scale.iter().map(|&i| f32::from_bits(i)).collect();
-                                        (cst(&st.a), cst(&st.bt), cst(&sc), st.r as u32)
-                                    })
-                                };
-                                let (gate_up, dn) = (stack(&l.gate_up), stack(&l.down));
-                                Some(Box::new(CxLora {
-                                    down: self.func("dxlora_down")?,
-                                    act: self.func("dxlora_act")?,
-                                    up: self.func("dxlora_up")?,
-                                    gate_up,
-                                    dn,
-                                    str: str_p,
-                                    raw: byte(l.raw),
-                                    u: byte(l.u),
-                                }))
-                            }
-                            None => None,
                         };
                         ops.push(COp::Experts {
                             pair: self.func(&format!("dmvx_{fg}_pair"))?,
@@ -2590,20 +2670,17 @@ impl CudaBackend {
         let gdn_off = region(gdn_floats.max(1) * tokens * 4);
         // Batched rows: per cache and token, the addresses of the row's keys and values.
         let kvt_off = region(g.kv.len().max(1) * tokens * 16);
-        // The grouped experts' scratch.
-        let gx_on = pf && gx_need.0 > 0 && gx_min() <= tokens;
-        let gx_offs = gx_on.then(|| {
-            let r = gx_need.0 * 4;
-            [
-                region(r),
-                region(r),
-                region(r),
-                region(gx_need.4 * 12),
-                region(4),
-                region(gx_need.1 * 4),
-                region(gx_need.2 * 4),
-                region(gx_need.3 * 4),
-            ]
+        let (mk, mi, mh, mn) = moe_need;
+        let ment = tokens * mk;
+        let moe_tiles = 1 + 3 * (ment.div_ceil(MOE_BM as usize) + mn + 1);
+        let moe_off = (ment > 0 && gx_min() <= tokens).then(|| {
+            (
+                region(ment * 4),
+                region(moe_tiles * 4),
+                region(ment * 2 * mi * 4),
+                region(ment * mi * 2),
+                region(ment * mh * 4),
+            )
         });
         let save_off: Vec<usize> = saves.iter().map(|&n| region(n * 4)).collect();
         if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
@@ -2782,7 +2859,8 @@ impl CudaBackend {
                 }
                 p as *mut f32
             },
-            rows: if mt && !pf {
+            // (Prefill plans take its token kernels for the ops without a GEMM of their own.)
+            rows: if mt {
                 Some(RowFuncs {
                     glu: self.func("dglu_t")?,
                     ew: self.func("dew_t")?,
@@ -2803,12 +2881,26 @@ impl CudaBackend {
                         conv_st: self.func("dgdn_conv_st")?,
                         rule: self.func("dgdn_rule_t")?,
                         rule1k: self.func("dgdn_rule_t1k")?,
+                        add_norm: self.func("dadd_norm_t")?,
                     },
                 })
             } else {
                 None
             },
             fast_mt,
+            moe: match moe_off {
+                Some((list, tiles, raw, acth, d)) => Some(MoeBufs {
+                    group: self.func("dmoe_group")?,
+                    glu: self.func("dmoe_glu")?,
+                    comb: self.func("dmoe_comb")?,
+                    list: arena + list as u64,
+                    tiles: arena + tiles as u64,
+                    raw: arena + raw as u64,
+                    acth: arena + acth as u64,
+                    d: arena + d as u64,
+                }),
+                None => None,
+            },
             pf: if gemm {
                 Some(PfFuncs {
                     guard: self.func("dguard_t")?,
@@ -2843,21 +2935,6 @@ impl CudaBackend {
                     ple: self.func("dple_gate_t")?,
                     add_norm: self.func("dadd_norm_t")?,
                     norm_rt: self.func("dnorm_rt")?,
-                    gx: match gx_offs {
-                        Some(o) => Some(GxBufs {
-                            plan: self.func("dgx_plan")?,
-                            combine: self.func("dgx_combine")?,
-                            tok: arena + o[0] as u64,
-                            wrow: arena + o[1] as u64,
-                            inv: arena + o[2] as u64,
-                            tiles: arena + o[3] as u64,
-                            ntiles: arena + o[4] as u64,
-                            g: arena + o[5] as u64,
-                            a: arena + o[6] as u64,
-                            d: arena + o[7] as u64,
-                        }),
-                        None => None,
-                    },
                 })
             } else {
                 None
@@ -3120,7 +3197,7 @@ impl CudaPlan<'_> {
                         &mut args![tab_d, act, y, h, inter, k, add, sel],
                     );
                 };
-                let (raw, u, st) = (l.raw.at(j), l.u.at(j), l.str.a);
+                let (raw, u, st, z) = (l.raw.at(j), l.u.at(j), l.str.a, 0u32);
                 // With a gate / up update: the raw outputs, their updates, then the activation.
                 let pre = match l.gate_up {
                     Some((a, bt, sc, r)) => {
@@ -3130,12 +3207,12 @@ impl CudaPlan<'_> {
                             (inter.div_ceil(MV_ROWS), k),
                             32 * MV_ROWS,
                             &mut args![tab_g, tab_u, x, raw, inter, h, r2off, two, sel],
-                        ) && be.launch(l.down, (r, k), 128, &mut args![a, x, u, sel, h, r, zero])
+                        ) && be.launch(l.down, (r, k), 128, &mut args![a, x, u, sel, h, r, zero, z, z, z])
                             && be.launch(
                                 l.act,
                                 (inter.div_ceil(256), k),
                                 256,
-                                &mut args![raw, u, bt, sc, st, sel, act, inter, r, gelu],
+                                &mut args![raw, u, bt, sc, st, sel, act, inter, r, gelu, z, z, z, z],
                             )
                     }
                     None => be.launch(
@@ -3152,8 +3229,8 @@ impl CudaPlan<'_> {
                     &mut args![tab_d, act, y, h, inter, k, add, sel],
                 ) && l.dn.is_none_or(|(a, bt, sc, r)| {
                     let (a, bt, sc) = (a.a, bt.a, sc.a);
-                    be.launch(l.down, (r, k), 128, &mut args![a, act, u, sel, inter, r, inter])
-                        && be.launch(l.up, (h.div_ceil(256), 1), 256, &mut args![u, bt, sc, st, sel, y, h, r, k])
+                    be.launch(l.down, (r, k), 128, &mut args![a, act, u, sel, inter, r, inter, z, z, z])
+                        && be.launch(l.up, (h.div_ceil(256), 1), 256, &mut args![u, bt, sc, st, sel, y, h, r, k, z, z, z])
                 })
             }
             COp::GExperts { .. } => self.launch_gx(op, j, 1),
@@ -3326,8 +3403,8 @@ impl CudaPlan<'_> {
                 be.launch(f, (n.div_ceil(256), 1), 256, &mut args![a, b, out, n, kind, p[0], p[1], p[2]])
             }
             COp::LoraDown { f, a, x, u, n_in, r, nch } => {
-                let (a, x, u) = (a.a, x.at(j), u.at(j));
-                be.launch(f, (r * nch, 1), 256, &mut args![a, x, u, n_in, r])
+                let (a, x, u, z) = (a.a, x.at(j), u.at(j), 0u32);
+                be.launch(f, (r * nch, 1), 256, &mut args![a, x, u, n_in, r, z, z])
             }
             COp::LoraUp {
                 f,
@@ -3341,118 +3418,16 @@ impl CudaPlan<'_> {
                 nch,
                 n_out,
             } => {
-                let (bt, sc, st, u, y, gate) = (bt.a, sc.a, str.a, u.at(j), y.at(j), gate.at(j));
+                let (bt, sc, st, u, y, gate, z) = (bt.a, sc.a, str.a, u.at(j), y.at(j), gate.at(j), 0u32);
                 let has_gate = (gate != 0) as u32;
                 be.launch(
                     f,
                     (n_out.div_ceil(256), 1),
                     256,
-                    &mut args![bt, sc, st, u, y, gate, r, nch, n_out, has_gate],
+                    &mut args![bt, sc, st, u, y, gate, r, nch, n_out, has_gate, z, z, z],
                 )
             }
         }
-    }
-
-    /// A prefill step's `GExperts` grouped by expert: the rows (a token's slot each) sorted
-    /// into a segment per expert (`dgx_plan`), the gate / up products of each segment's tiles on
-    /// the tensor cores (`gemmi_K` over the experts' tables: each expert's rows unpacked once
-    /// per tile of up to 64 rows instead of once per token), the activation (`dglu_t`), the
-    /// down products weighted by the slots' weights, then each token's slots summed in order
-    /// (`dgx_combine`). The activations go to the GEMMs as split halves (about 1e-6 relative of
-    /// the f32 products).
-    fn launch_gx_gemm(&self, gx: &GxBufs, glu: F, op: &COp, t: usize) -> bool {
-        let COp::GExperts {
-            tab_g,
-            tab_u,
-            tab_d,
-            x,
-            y,
-            sel,
-            h,
-            inter,
-            k,
-            r2off,
-            gelu,
-            add,
-            gemm_g,
-            gemm_d,
-            ne,
-            ..
-        } = *op
-        else {
-            return false;
-        };
-        let be = self.be;
-        let st = |p: P| (p.ts / 4) as u32;
-        let (tt, n) = (t as u32, t as u32 * k);
-        let (sa, ss) = (sel.a, st(sel));
-        let (tok, wrow, inv, tiles, ntiles) = (gx.tok, gx.wrow, gx.inv, gx.tiles, gx.ntiles);
-        if !be.launch(gx.plan, (1, 1), 1024, &mut args![sa, ss, tt, k, ne, tok, wrow, inv, tiles, ntiles]) {
-            return false;
-        }
-        let max_tiles = n.div_ceil(64) + ne;
-        let w = Wg::default();
-        // Gate rows then up rows of each row of `g` (2 inter floats a row).
-        let gemm = |f: F, tab: u64, y: u64, n_out: u32| {
-            let p = super::GemmP {
-                x: x.a,
-                y,
-                gidx: tok,
-                tiles,
-                ntiles,
-                n_in: h,
-                n_out,
-                rows: n,
-                xs: st(x),
-                ys: 2 * inter,
-                wtab: tab,
-                ..Default::default()
-            };
-            be.launch(f, (n_out.div_ceil(64), max_tiles), 128, &mut args![w, p])
-        };
-        let ok = if r2off != 0 {
-            // One matrix of gate rows then up rows.
-            gemm(gemm_g, tab_g, gx.g, 2 * inter)
-        } else {
-            gemm(gemm_g, tab_g, gx.g, inter) && gemm(gemm_g, tab_u, gx.g + 4 * inter as u64, inter)
-        };
-        if !ok {
-            return false;
-        }
-        let (g, u, a, two) = (gx.g, gx.g + 4 * inter as u64, gx.a, 2 * inter);
-        if !be.launch(
-            glu,
-            (inter.div_ceil(256), n),
-            256,
-            &mut args![g, u, a, inter, gelu, two, two, inter],
-        ) {
-            return false;
-        }
-        let p = super::GemmP {
-            x: a,
-            y: gx.d,
-            tiles,
-            ntiles,
-            wrow,
-            n_in: inter,
-            n_out: h,
-            rows: n,
-            xs: inter,
-            ys: h,
-            mode: 3,
-            wtab: tab_d,
-            ..Default::default()
-        };
-        if !be.launch(gemm_d, (h.div_ceil(64), max_tiles), 128, &mut args![w, p]) {
-            return false;
-        }
-        let (d, ya, ys) = (gx.d, y.a, st(y));
-        be.launch(
-            gx.combine,
-            ((tt * h).div_ceil(256), 1),
-            256,
-            &mut args![d, inv, ya, h, k, tt, ys, add],
-        )
     }
 
     /// A `GExperts` over tokens `j0..j0 + nt` of the step: each token's experts as its one-token
@@ -3476,38 +3451,190 @@ impl CudaPlan<'_> {
             gelu,
             add,
             gpair,
+            ref lora,
             ..
         } = *op
         else {
             return false;
         };
+        let be = self.be;
         let st = |p: P| (p.ts / 4) as u32;
         let (xa, aa, ya, sa) = (x.at(j0), act.at(j0), y.at(j0), sel.at(j0));
         let (xs, as_, ys, ss) = (st(x), st(act), st(y), st(sel));
         let n = nt as u32;
+        // With a gate / up update the pairs write their raw outputs (`gelu` 2) for `dxlora_act`.
+        let gu = lora.as_ref().and_then(|l| l.gate_up.map(|g| (l, g)));
+        let (pa, pas, pgelu) = match gu {
+            Some((l, _)) => (l.raw.at(j0), st(l.raw), 2u32),
+            None => (aa, as_, gelu),
+        };
         // 4 warps a block, a row each.
         let paired = if nt > 1 && !gpair.is_null() {
-            self.be.launch3(
+            be.launch3(
                 gpair,
                 (inter.div_ceil(4), k, n),
                 128,
-                &mut args![tab_g, tab_u, xa, aa, inter, h, r2off, gelu, sa, xs, as_, ss, k, n],
+                &mut args![tab_g, tab_u, xa, pa, inter, h, r2off, pgelu, sa, xs, pas, ss, k, n],
             )
         } else {
-            self.be.launch3(
+            be.launch3(
                 pair,
                 (inter.div_ceil(4), k, n),
                 128,
-                &mut args![tab_g, tab_u, xa, aa, inter, h, r2off, gelu, sa, xs, as_, ss],
+                &mut args![tab_g, tab_u, xa, pa, inter, h, r2off, pgelu, sa, xs, pas, ss],
             )
         };
-        paired
-            && self.be.launch3(
-                sum,
-                (h.div_ceil(4), 1, nt as u32),
-                128,
-                &mut args![tab_d, aa, ya, h, inter, k, add, sa, as_, ys, ss],
-            )
+        if !paired {
+            return false;
+        }
+        if let Some((l, (a, bt, sc, r))) = gu {
+            let (ua, us, sp, zero) = (l.u.at(j0), st(l.u), l.str.a, 0u32);
+            let (a, bt, sc) = (a.a, bt.a, sc.a);
+            if !(be.launch3(l.down, (r, k, n), 128, &mut args![a, xa, ua, sa, h, r, zero, xs, us, ss])
+                && be.launch3(
+                    l.act,
+                    (inter.div_ceil(256), k, n),
+                    256,
+                    &mut args![pa, ua, bt, sc, sp, sa, aa, inter, r, gelu, pas, us, ss, as_],
+                ))
+            {
+                return false;
+            }
+        }
+        be.launch3(
+            sum,
+            (h.div_ceil(4), 1, n),
+            128,
+            &mut args![tab_d, aa, ya, h, inter, k, add, sa, as_, ys, ss],
+        ) && lora.as_ref().is_none_or(|l| {
+            l.dn.is_none_or(|(a, bt, sc, r)| {
+                let (ua, us, sp) = (l.u.at(j0), st(l.u), l.str.a);
+                let (a, bt, sc) = (a.a, bt.a, sc.a);
+                be.launch3(l.down, (r, k, n), 128, &mut args![a, aa, ua, sa, inter, r, inter, as_, us, ss])
+                    && be.launch3(
+                        l.up,
+                        (h.div_ceil(256), 1, n),
+                        256,
+                        &mut args![ua, bt, sc, sp, sa, ya, h, r, k, us, ss, ys],
+                    )
+            })
+        })
+    }
+
+    /// A prefill plan's `GExperts` over the step's `t` tokens as GEMMs grouped by expert: the
+    /// entries listed by expert (`dmoe_group`), the tokens' rows as f16, the gate / up GEMM
+    /// (`gemmhx_K`, the raw pair outputs), the activation as f16 rows (`dmoe_glu`), the down
+    /// GEMM, then each token's weighted sum of its slots (`dmoe_comb`). None when the plan has
+    /// no room for it.
+    fn launch_moe(&self, op: &COp, t: usize) -> Option<bool> {
+        let COp::GExperts {
+            tab_g,
+            tab_u,
+            tab_d,
+            x,
+            y,
+            sel,
+            h,
+            inter,
+            k,
+            gelu,
+            add,
+            gx: (gxg, gxd),
+            n_exp,
+            act,
+            ref lora,
+            ..
+        } = *op
+        else {
+            return None;
+        };
+        let (m, pf) = (self.moe.as_ref()?, self.pf.as_ref()?);
+        // With a LoRA update of the down projections: the f32 activations in the op's rows (each
+        // token's k slots of inter), for its side path.
+        let dn = match lora {
+            Some(l) => {
+                if l.gate_up.is_some() || (act.ts / 4) as u32 != k * inter {
+                    return None;
+                }
+                l.dn.map(|d| (l, d))
+            }
+            None => None,
+        };
+        let actf = if dn.is_some() { act.a } else { 0 };
+        if pf.half.is_null() || h > pf.xh_n || !h.is_multiple_of(32) || !inter.is_multiple_of(32) {
+            return None;
+        }
+        let be = self.be;
+        let st = |p: P| (p.ts / 4) as u32;
+        let (tt, flag, xh) = (t as u32, pf.flag, pf.xh);
+        let (sa, ss, xa, xs, ya, ys) = (sel.a, st(sel), x.a, st(x), y.a, st(y));
+        let (list, tiles, raw, acth, d) = (m.list, m.tiles, m.raw, m.acth, m.d);
+        let (bm, one) = (MOE_BM, 1u32);
+        // The most tiles: an expert's entries end a partial tile at most once.
+        let maxt = (tt * k).div_ceil(MOE_BM) + n_exp;
+        self.xh_last.set(Default::default());
+        let gu = |tab: u64, y: u64, n_out: u32| {
+            let p = super::GemmH {
+                xh,
+                y,
+                n_in: h,
+                n_out,
+                rows: 0,
+                xs: h,
+                ys: 2 * inter,
+                mode: 0,
+            };
+            be.launch(gxg, (n_out.div_ceil(128), maxt), 256, &mut args![tab, p, list, tiles, k])
+        };
+        let pd = super::GemmH {
+            xh: acth,
+            y: d,
+            n_in: inter,
+            n_out: h,
+            rows: 0,
+            xs: inter,
+            ys: h,
+            mode: 0,
+        };
+        // The activations' f16 rows take the op's input scale ([`CudaPlan::rescale`]), which the
+        // combination undoes; the tokens' rows (normed) stay unscaled.
+        let (sc, top) = (self.rscale_of(self.cur_op.get()), self.top_of(pf, self.cur_op.get()));
+        let (one_f, inv, no_top) = (1f32, 1.0 / sc, 0u64);
+        Some(
+            be.launch(m.group, (1, 1), 1024, &mut args![sa, ss, tt, k, n_exp, bm, list, tiles])
+                && be.launch(
+                    pf.half,
+                    ((h / 2).div_ceil(256).min(8), tt),
+                    256,
+                    &mut args![xa, h, xs, xh, flag, one_f, no_top],
+                )
+                && if tab_u == tab_g {
+                    // The fused gate / up matrix: its 2 inter rows at once.
+                    gu(tab_g, raw, 2 * inter)
+                } else {
+                    gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
+                }
+                && be.launch(
+                    m.glu,
+                    (inter.div_ceil(256), tt * k),
+                    256,
+                    &mut args![raw, acth, actf, inter, gelu, flag, sc, top],
+                )
+                && be.launch(gxd, (h.div_ceil(128), maxt), 256, &mut args![tab_d, pd, list, tiles, one])
+                && be.launch(m.comb, (h.div_ceil(256), tt), 256, &mut args![d, sa, ya, h, k, add, ss, ys, inv])
+                && dn.is_none_or(|(l, (a, bt, sc, r))| {
+                    // As `launch_gx`'s: u from each slot's activations, then the weighted updates.
+                    let (ua, us, sp, as_) = (l.u.a, st(l.u), l.str.a, k * inter);
+                    let (a, bt, sc) = (a.a, bt.a, sc.a);
+                    be.launch3(l.down, (r, k, tt), 128, &mut args![a, actf, ua, sa, inter, r, inter, as_, us, ss])
+                        && be.launch3(
+                            l.up,
+                            (h.div_ceil(256), 1, tt),
+                            256,
+                            &mut args![ua, bt, sc, sp, sa, ya, h, r, k, us, ss, ys],
+                        )
+                }),
+        )
     }
 
     /// Whether the op launching writes the input (`out`, `n` floats a row) of a fast GEMM right
@@ -3970,9 +4097,6 @@ impl CudaPlan<'_> {
                     &mut args![w, w2, xa, ya, n_out, n_in, mode, ga, xs, ys, gs],
                 )
             }
-            COp::GExperts { gemm_g, gemm_d, .. } if t >= gx_min() && !gemm_g.is_null() && !gemm_d.is_null() => {
-                self.launch_gx_gemm(pf.gx.as_ref()?, pf.glu, op, t)
-            }
             _ => return None,
         })
     }
@@ -4148,6 +4272,27 @@ impl CudaPlan<'_> {
                     )
                 });
             }
+            COp::Mv {
+                fk: None,
+                ft,
+                w,
+                w2,
+                x,
+                y,
+                n_out,
+                n_in,
+                mode,
+                gate,
+                ..
+            } if t > 1 && !ft.is_null() => {
+                let (xa, ya, ga, xs, ys, gs) = (x.a, y.a, gate.a, (x.ts / 4) as u32, (y.ts / 4) as u32, (gate.ts / 4) as u32);
+                return be.launch(
+                    ft,
+                    (n_out.div_ceil(MV_ROWS * MV_NR), t as u32),
+                    32 * MV_ROWS,
+                    &mut args![w, w2, xa, ya, n_out, n_in, mode, ga, xs, ys, gs],
+                );
+            }
             COp::Gmv3 { k, w, x, y, n, n_in } if t > 1 => {
                 let st = |p: P| (p.ts / 4) as u32;
                 return self.launch_gmv3(
@@ -4192,7 +4337,42 @@ impl CudaPlan<'_> {
                     ),
                 };
             }
+            COp::GExperts { gx, ref lora, .. } if t >= gx_min() && !gx.0.is_null() && lora.as_ref().is_none_or(|l| l.gate_up.is_none()) => {
+                if let Some(ok) = self.launch_moe(op, t) {
+                    return ok;
+                }
+                return self.launch_gx(op, 0, t);
+            }
             COp::GExperts { .. } if t > 1 => return self.launch_gx(op, 0, t),
+            // The LoRA side paths over every token at once (grid z), each token's sums its
+            // one-token launch's.
+            COp::LoraDown { f, a, x, u, n_in, r, nch } if t > 1 => {
+                let st = |p: P| (p.ts / 4) as u32;
+                let (aa, xa, ua, tx, tu) = (a.a, x.a, u.a, st(x), st(u));
+                return be.launch3(f, (r * nch, 1, t as u32), 256, &mut args![aa, xa, ua, n_in, r, tx, tu]);
+            }
+            COp::LoraUp {
+                f,
+                bt,
+                sc,
+                str,
+                u,
+                y,
+                gate,
+                r,
+                nch,
+                n_out,
+            } if t > 1 => {
+                let st = |p: P| (p.ts / 4) as u32;
+                let (bt, sc, sa, ua, ya, ga) = (bt.a, sc.a, str.a, u.a, y.a, gate.a);
+                let (tu, ty, tg, has_gate) = (st(u), st(y), st(gate), (ga != 0) as u32);
+                return be.launch3(
+                    f,
+                    (n_out.div_ceil(256), 1, t as u32),
+                    256,
+                    &mut args![bt, sc, sa, ua, ya, ga, r, nch, n_out, has_gate, tu, ty, tg],
+                );
+            }
             COp::GdnConv { x, save, dim, .. } if save.a != 0 => {
                 if !self.copy_rows(x, save, dim, t) {
                     return false;
@@ -4272,6 +4452,27 @@ impl CudaPlan<'_> {
             COp::PleGate { k, q, v, out, n, hc, .. } => {
                 let (ka, qa, va, oa, ks, qs, vs, os) = (k.a, q.a, v.a, out.a, st(k), st(q), st(v), st(out));
                 be.launch(tf.ple, (hc, tt), 256, &mut args![ka, qa, va, oa, n, ks, qs, vs, os])
+            }
+            COp::AddNorm {
+                y,
+                x,
+                out,
+                wy,
+                wn,
+                n,
+                eps,
+                scale,
+                has_next,
+                threads,
+                ..
+            } => {
+                let (ya, xa, oa, wya, wna, ys, xs, os) = (y.a, x.a, out.a, wy.a, wn.a, st(y), st(x), st(out));
+                be.launch(
+                    tf.add_norm,
+                    (tt, 1),
+                    threads,
+                    &mut args![ya, xa, oa, wya, wna, n, eps, scale, has_next, ys, xs, os],
+                )
             }
             COp::LoopBlend {
                 a,

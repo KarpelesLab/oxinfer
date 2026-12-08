@@ -2113,8 +2113,10 @@ __device__ __forceinline__ GhSmem<BM, BN>& gh_smem() {
         return sm;
     }
 }
-template <int K, int BM, int BN, int NTH = 256>
-__device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u32 n0, u32 kb0, u32 kb1, float* fix) {
+// MAP (`gemmhx_K`): tile row i reads activation row map[i] / adiv and writes output row map[i].
+template <int K, int BM, int BN, int NTH = 256, bool MAP = false>
+__device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u32 n0, u32 kb0, u32 kb1, float* fix,
+                                          const u32* map = nullptr, u32 adiv = 1) {
     // NTH / 32 warps, 4 along the outputs; each warp RPW rows x BN / 4 outputs.
     // NTH / 32 warps, WNW along the outputs (2 for the 256-row tile on 8 warps: 64 x 64 warp
     // tiles, fewer fragment loads per MMA; 1 for the 512 x 64 tile, the same warp tiles), else 4.
@@ -2131,7 +2133,9 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
     bool aok[BM / RP];
 #pragma unroll
     for (int i = 0; i < BM / RP; i++) {
-        xa[i] = p.xh + (u64)min(m0 + ar + RP * i, p.rows - 1) * p.xs + ac;
+        u32 r = min(m0 + ar + RP * i, p.rows - 1);
+        if constexpr (MAP) r = map[r] / adiv;
+        xa[i] = p.xh + (u64)r * p.xs + ac;
         aok[i] = m0 + ar + RP * i < p.rows;
     }
     // Weights: TPR threads per row, VPT values of the step's block of 32 each.
@@ -2266,6 +2270,7 @@ __device__ __forceinline__ void gemmh_seg(const W& w, const GemmH& p, u32 m0, u3
                 if (fix)
                     fix[lr * BN + lc] = v;
                 else if (rr < p.rows && cc < p.n_out) {
+                    if constexpr (MAP) rr = map[rr];
                     float* o = p.y + (u64)rr * p.ys + cc;
                     *o = p.mode ? *o + v : v;
                 }
@@ -2276,6 +2281,23 @@ __device__ __forceinline__ void gemmh_body(const W& w, const GemmH& p) {
     u32 m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
     if (m0 >= p.rows) return;
     gemmh_seg<K, BM, BN>(w, p, m0, n0, 0, p.n_in / 32, nullptr);
+}
+// The routed experts of a prefill step grouped by expert (`gemmhx_K`, `cuda_decode.rs`'s
+// `COp::GExperts` in prefill plans): `tiles` holds their count then (expert, first entry, entries)
+// per tile of at most BM entries of one expert, `list` the step's entries (token t's slot s is
+// t k + s) by expert, as `dmoe_group` wrote them; block (n tile, tile) multiplies expert e's
+// matrix (`tab[e]`) by the activation rows of its entries (`map[i] / adiv`: the token's row for
+// the gate / up, the entry's for the down) into the entries' output rows. Each output row's sums
+// do not depend on the others in its tile.
+template <int K, int BM, int BN>
+__device__ __forceinline__ void gemmhx_body(const W* tab, GemmH p, const u32* list, const u32* tiles, u32 adiv) {
+    u32 tile = blockIdx.y;
+    if (tile >= tiles[0]) return;
+    const u32* d = tiles + 1 + 3 * tile;
+    u32 n0 = blockIdx.x * BN;
+    if (n0 >= p.n_out) return;
+    p.rows = d[2];
+    gemmh_seg<K, BM, BN, 256, true>(tab[d[0]], p, 0, n0, 0, p.n_in / 32, nullptr, list + d[1], adiv);
 }
 // Stream-K (`gemmhk_K`): the grid's blocks (a persistent grid of what the GPU holds at once)
 // take equal shares of all 128 x 128 tiles' 32-wide steps, tiles in order (rows fastest). A
@@ -2649,6 +2671,12 @@ __device__ __forceinline__ void mvx_body(const W* tab, const W* tab2, const floa
     float2 gu = rowdot2<K>(w, w.q + (u64)row * w.rb, w2.q + (u64)r2 * w2.rb, w.s, row, r2, xt, h / 32, lane);
     float g = gu.x * w.f, u = gu.y * w2.f;
     if (lane == 0) {
+        // gelu 2: the raw gate then up outputs (2 inter per slot), for LoRA updates (`dxlora_act`).
+        if (gelu == 2) {
+            act[(u64)t * as + (u64)s * 2 * inter + row] = g;
+            act[(u64)t * as + (u64)s * 2 * inter + inter + row] = u;
+            return;
+        }
         float a;
         if (gelu) {
             float c = 0.7978845608f * (g + 0.044715f * g * g * g);
@@ -2775,6 +2803,11 @@ __device__ __forceinline__ void mvxg_body(const W* tab, const W* tab2, const flo
         if (slot[g] >= k) continue;
         float gg = warp_sum(a1[g]) * w.f, u = warp_sum(a2[g]) * w2.f;
         if (lane == 0) {
+            if (gelu == 2) {
+                act[(u64)(w0 + g) * as + (u64)slot[g] * 2 * inter + row] = gg;
+                act[(u64)(w0 + g) * as + (u64)slot[g] * 2 * inter + inter + row] = u;
+                continue;
+            }
             float a;
             if (gelu) {
                 float c = 0.7978845608f * (gg + 0.044715f * gg * gg * gg);
@@ -2831,6 +2864,9 @@ __device__ __forceinline__ void gemmi_any(const W& w, const GemmP& p) {
     extern "C" __global__ void __launch_bounds__(128) gemmi_##K(W w, GemmP p) { gemmi_any<K>(w, p); }                         \
     extern "C" __global__ void __launch_bounds__(256, 2) gemmh_##K(W w, GemmH p) { gemmh_body<K, 128, 128>(w, p); }                 \
     extern "C" __global__ void __launch_bounds__(256, 3) gemmhm_##K(W w, GemmH p) { gemmh_body<K, 64, 128>(w, p); }                 \
+    extern "C" __global__ void __launch_bounds__(256, 3) gemmhx_##K(const W* tab, GemmH p, const u32* list, const u32* tiles, u32 adiv) { \
+        gemmhx_body<K, 64, 128>(tab, p, list, tiles, adiv);                                                                         \
+    }                                                                                                                                  \
     extern "C" __global__ void __launch_bounds__(256, 3) gemmhs_##K(W w, GemmH p) { gemmh_body<K, 64, 64>(w, p); }                 \
     extern "C" __global__ void __launch_bounds__(256, 2) gemmhk_##K(W w, GemmH p, float* fix) { gemmhk_body<K, 128, 256>(w, p, fix); } \
     extern "C" __global__ void __launch_bounds__(256, 1) gemmhk2_##K(W w, GemmH p, float* fix) { gemmhk_body<K, 256, 256>(w, p, fix); } \

@@ -220,6 +220,22 @@ google/cellgemma-e4b device=cuda lookup=0 draft=none`, warm, best of 3, tok/s:
 | `quant=q8`, before | 263 | 204 | 41.3 |
 | `quant=q8`, after | **3627** | **1818** | 41.3 |
 
+The RTX PRO 6000 above (otherwise idle), the same `parity_bench` settings, tok/s; "scales" is
+master `52d121a` (the rescaling above), "after" master with the residual's add + norm and the
+per-head norms of every token in one launch (`b7a08e5`, above: Gemma 4's sandwich norms ran as a
+launch per token in prefill steps, 108 of a 512-token step's 278 ms here) and the grouped
+experts' round ([Qwen4](qwen4.md#cuda-prompts-and-adapters-december-9); nothing of it is
+CellGemma's but the batched norms):
+
+| | pp512 | pp4096 | tg128 |
+|---|---:|---:|---:|
+| before (`8e01551`) | 267 | 314 | 116.9 |
+| scales | 1388 | 3096 | |
+| after | **12754** | **7617** | 114.5 |
+
+A 2100-token prompt then 32 greedy tokens (`pf_check`) against the CPU path: the same 32
+tokens, the last prompt position's top-20 log-probabilities within 3.6e-3.
+
 Decoding reads the 9.4 GB of bf16 weights a token (about 220 GB/s here): `--quant q8` halves
 that. A 1292-token chat prompt: the last position's logits within 7.4e-3 of the CPU path's (KL
 6e-11), and the 48 greedy tokens after it the CPU's, token for token.

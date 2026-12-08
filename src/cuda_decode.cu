@@ -508,68 +508,12 @@ extern "C" __global__ void dtopk_t(const float* logits, float* sel, unsigned int
     dtopk_body(logits + t * ls, sel + t * ss, n, k, has_scale, scale);
 }
 
-// ---- The routed experts of a prefill step grouped by expert (`COp::GExperts` over many tokens).
-// `dgx_plan` (one block of 1024 threads): from the step's choices (`sel`: per token k expert ids as
-// float bits then k weights, `ss` floats apart) the rows of each expert's segment, contiguous from
-// its offset, a row per (token, slot) that chose it (the order inside a segment is not fixed;
-// nothing depends on it): `tok[row]` the token, `wrow[row]` the slot's weight, `inv[slot]` its row;
-// and tiles of up to 64 rows per expert (`Tile` of `inkling_cuda.cu`: expert, first row, rows).
-struct DgxTile { unsigned int e, r0, n; };
-extern "C" __global__ void dgx_plan(const float* sel, unsigned int ss, unsigned int t, unsigned int k, unsigned int ne, int* tok,
-                                    float* wrow, int* inv, DgxTile* tiles, unsigned int* ntiles) {
-    __shared__ unsigned int c[1024], off[1025], fill[1024], toff[1025];
-    unsigned int n = t * k;
-    for (unsigned int e = threadIdx.x; e < ne; e += blockDim.x) { c[e] = 0; fill[e] = 0; }
-    __syncthreads();
-    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {
-        unsigned int e = __float_as_uint(sel[(size_t)(i / k) * ss + i % k]);
-        atomicAdd(&c[min(e, ne - 1)], 1u);
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        off[0] = 0;
-        toff[0] = 0;
-        for (unsigned int e = 0; e < ne; e++) {
-            off[e + 1] = off[e] + c[e];
-            toff[e + 1] = toff[e] + (c[e] + 63) / 64;
-        }
-        *ntiles = toff[ne];
-    }
-    __syncthreads();
-    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float* st = sel + (size_t)(i / k) * ss;
-        unsigned int e = min(__float_as_uint(st[i % k]), ne - 1);
-        unsigned int at = off[e] + atomicAdd(&fill[e], 1u);
-        tok[at] = (int)(i / k);
-        wrow[at] = st[k + i % k];
-        inv[i] = (int)at;
-    }
-    __syncthreads();
-    for (unsigned int e = threadIdx.x; e < ne; e += blockDim.x)
-        for (unsigned int q = 0; q < (c[e] + 63) / 64; q++) {
-            DgxTile tl;
-            tl.e = e;
-            tl.r0 = off[e] + 64 * q;
-            tl.n = min(64u, c[e] - 64 * q);
-            tiles[toff[e] + q] = tl;
-        }
-}
-// y[tok] (+)= the sum over its k slots, in order, of the weighted down rows d[inv[slot]].
-extern "C" __global__ void dgx_combine(const float* d, const int* inv, float* y, unsigned int h, unsigned int k, unsigned int t,
-                                       unsigned int ys, unsigned int add) {
-    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (size_t)t * h) return;
-    size_t tk = i / h, c = i % h;
-    float a = 0.f;
-    for (unsigned int s = 0; s < k; s++) a += d[(size_t)inv[tk * k + s] * h + c];
-    float* o = y + tk * ys + c;
-    *o = add ? *o + a : a;
-}
-
 // ---- RMSNorm of rows of n: out (+)= x' * rsqrt(mean(x'^2) + eps) * w, x' = x * pre. A block per row.
-struct DNP { unsigned int n; float eps; unsigned int has_w; unsigned int add; unsigned int x_stride; unsigned int o_stride; float pre; unsigned int _p; };
+// `ws`: floats between consecutive rows' weights (0: one weight vector for every row).
+struct DNP { unsigned int n; float eps; unsigned int has_w; unsigned int add; unsigned int x_stride; unsigned int o_stride; float pre; unsigned int ws; };
 __device__ __forceinline__ void dnorm_body(const float* x, float* out, const float* w, DNP p) {
     __shared__ float red[32];
+    w += (size_t)blockIdx.x * p.ws;
     const float* xr = x + (size_t)blockIdx.x * p.x_stride;
     float* o = out + (size_t)blockIdx.x * p.o_stride;
     float s = 0.f;
@@ -1293,10 +1237,14 @@ extern "C" __global__ void dew(const float* a, const float* b, float* out, unsig
     dew_one(a, b, out, n, kind, p0, p1, p2, i);
 }
 
-// ---- Runtime LoRA updates (crate::lora, `Op::Lora`; one token per launch, as the Metal kernels).
+// ---- Runtime LoRA updates (crate::lora, `Op::Lora`; each token's sums as the Metal kernels'; grid
+// z is the token of a multi-token step, its rows `t*` floats further).
 // Partial sums of u = A x over chunks of 1024 inputs: block c * r + k writes u[c * r + k].
-extern "C" __global__ void dlora_down(const float* a, const float* x, float* u, unsigned int n_in, unsigned int r) {
+extern "C" __global__ void dlora_down(const float* a, const float* x, float* u, unsigned int n_in, unsigned int r, unsigned int tx,
+                                      unsigned int tu) {
     __shared__ float red[32];
+    x += (size_t)blockIdx.z * tx;
+    u += (size_t)blockIdx.z * tu;
     unsigned int k = blockIdx.x % r, c = blockIdx.x / r;
     unsigned int i0 = c * 1024, i1 = min(i0 + 1024, n_in);
     const float* ar = a + (size_t)k * n_in;
@@ -1308,8 +1256,12 @@ extern "C" __global__ void dlora_down(const float* a, const float* x, float* u, 
 // y[o] += g sum_k u_k S[sc[k]] bt[k, o], u_k the sum of component k's chunks in order (g: the
 // sigmoid of *gate, or 1).
 extern "C" __global__ void dlora_up(const float* bt, const unsigned int* sc, const float* str, const float* u, float* y,
-                                    const float* gate, unsigned int r, unsigned int nch, unsigned int n_out, unsigned int has_gate) {
+                                    const float* gate, unsigned int r, unsigned int nch, unsigned int n_out, unsigned int has_gate,
+                                    unsigned int tu, unsigned int ty, unsigned int tg) {
     __shared__ float us[256];
+    u += (size_t)blockIdx.z * tu;
+    y += (size_t)blockIdx.z * ty;
+    gate += (size_t)blockIdx.z * tg;
     for (unsigned int k = threadIdx.x; k < r && k < 256; k += blockDim.x) {
         float v = 0.f;
         for (unsigned int c = 0; c < nch; c++) v += u[c * r + k];
@@ -1324,10 +1276,15 @@ extern "C" __global__ void dlora_up(const float* bt, const unsigned int* sc, con
     y[o] += acc;
 }
 // Routed experts (`Experts::lora`): stacks [n_exp, r, ...]; `sel` holds the k ids then weights.
+// Grid z is the token of a multi-token step: its rows `t*` floats further (0 for one token).
 // u[s, c] = A_e[c] . x_s (x_s = x + s * xs): block (c, s).
 extern "C" __global__ void dxlora_down(const float* a, const float* x, float* u, const float* sel, unsigned int n_in, unsigned int r,
-                                       unsigned int xs) {
+                                       unsigned int xs, unsigned int tx, unsigned int tu, unsigned int ts) {
     __shared__ float red[32];
+    size_t t = blockIdx.z;
+    x += t * tx;
+    u += t * tu;
+    sel += t * ts;
     unsigned int c = blockIdx.x, s = blockIdx.y, e = __float_as_uint(sel[s]);
     const float* ar = a + ((size_t)e * r + c) * n_in;
     const float* xr = x + (size_t)s * xs;
@@ -1338,7 +1295,13 @@ extern "C" __global__ void dxlora_down(const float* a, const float* x, float* u,
 }
 // act[s, o] = act(g + dg) * (v + dv) from the raw pair outputs (`raw`: [k, 2 n]).
 extern "C" __global__ void dxlora_act(const float* raw, const float* u, const float* bt, const unsigned int* sc, const float* str,
-                                      const float* sel, float* act, unsigned int n, unsigned int r, unsigned int gelu) {
+                                      const float* sel, float* act, unsigned int n, unsigned int r, unsigned int gelu, unsigned int traw,
+                                      unsigned int tu, unsigned int ts, unsigned int tact) {
+    size_t t = blockIdx.z;
+    raw += t * traw;
+    u += t * tu;
+    sel += t * ts;
+    act += t * tact;
     unsigned int o = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y, w = 2 * n;
     if (o >= n) return;
     unsigned int e = __float_as_uint(sel[s]);
@@ -1354,7 +1317,12 @@ extern "C" __global__ void dxlora_act(const float* raw, const float* u, const fl
 }
 // y[o] += sum_s weight_s sum_c u[s, c] S[sc] bt_e[c, o].
 extern "C" __global__ void dxlora_up(const float* u, const float* bt, const unsigned int* sc, const float* str, const float* sel,
-                                     float* y, unsigned int n_out, unsigned int r, unsigned int k) {
+                                     float* y, unsigned int n_out, unsigned int r, unsigned int k, unsigned int tu, unsigned int ts,
+                                     unsigned int ty) {
+    size_t t = blockIdx.z;
+    u += t * tu;
+    sel += t * ts;
+    y += t * ty;
     unsigned int o = blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= n_out) return;
     float acc = 0.f;
@@ -1859,6 +1827,75 @@ extern "C" __global__ void dhalf_t(const float* x, unsigned int n, unsigned int 
         o[i] = h;
     }
     dh_flag(top, flag, top_out);
+}
+
+// ---- The routed experts of a prefill step grouped by expert (`COp::GExperts` in prefill plans,
+// the GEMMs `gemmhx_K`). One block of 1024 threads: the entries (token t's slot s is t k + s, of
+// the t tokens' choices in `sel`, rows `ss` floats apart) counted per expert, listed by expert in
+// `list` (in any order within an expert: each entry's sums are its own), and the tiles of at most
+// `bm` entries of one expert written to `tiles` (their count, then expert, first entry, entries).
+extern "C" __global__ void __launch_bounds__(1024) dmoe_group(const float* sel, unsigned int ss, unsigned int t, unsigned int k,
+                                                              unsigned int n_exp, unsigned int bm, unsigned int* list,
+                                                              unsigned int* tiles) {
+    __shared__ unsigned int cnt[1024], at[1024];
+    unsigned int n = t * k;
+    for (unsigned int e = threadIdx.x; e < n_exp; e += blockDim.x) cnt[e] = 0;
+    __syncthreads();
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {
+        unsigned int e = __float_as_uint(sel[(size_t)(i / k) * ss + i % k]);
+        atomicAdd(&cnt[min(e, n_exp - 1)], 1u);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned int o = 0, nt = 0;
+        for (unsigned int e = 0; e < n_exp; e++) {
+            at[e] = o;
+            for (unsigned int b = 0; b < cnt[e]; b += bm) {
+                tiles[1 + 3 * nt] = e;
+                tiles[2 + 3 * nt] = o + b;
+                tiles[3 + 3 * nt] = min(bm, cnt[e] - b);
+                nt++;
+            }
+            o += cnt[e];
+        }
+        tiles[0] = nt;
+    }
+    __syncthreads();
+    for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) {
+        unsigned int e = __float_as_uint(sel[(size_t)(i / k) * ss + i % k]);
+        list[atomicAdd(&at[min(e, n_exp - 1)], 1u)] = i;
+    }
+}
+// act = act(gate) * up of every entry's raw pair (`raw`: rows of 2 n, the gate then the up), as
+// f16 rows of n for the down GEMM, times the op's input scale `sc` (as `dglu_th`'s: clamped to
+// f16's range, *flag and the largest value past it at `top_out`), and the f32 rows at `actf`
+// when not null. Grid (blocks of n, entries).
+extern "C" __global__ void dmoe_glu(const float* raw, unsigned short* acth, float* actf, unsigned int n, unsigned int gelu,
+                                    unsigned int* flag, float sc, unsigned int* top_out) {
+    size_t e = blockIdx.y;
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = raw[e * 2 * n + i], u = raw[e * 2 * n + n + i];
+    float a = (gelu ? dgelu(g) : g / (1.0f + expf(-g))) * u;
+    if (actf) actf[e * n + i] = a;
+    unsigned short hv;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hv) : "f"(dh_in(a, sc)));
+    acth[e * n + i] = hv;
+    dh_flag(__float_as_uint(a * sc) & 0x7fffffffu, flag, top_out);
+}
+// y[t] (+)= inv sum_s weight_s d[t k + s] (the down GEMM's rows of h, slots in order; `inv` undoes
+// the activations' scale); grid (blocks of h, tokens), y rows `ys` floats apart.
+extern "C" __global__ void dmoe_comb(const float* d, const float* sel, float* y, unsigned int h, unsigned int k, unsigned int add,
+                                     unsigned int ss, unsigned int ys, float inv) {
+    size_t t = blockIdx.y;
+    unsigned int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= h) return;
+    const float* st = sel + t * ss;
+    float acc = 0.f;
+    for (unsigned int s = 0; s < k; s++) acc += st[k + s] * d[(t * k + s) * h + o];
+    acc *= inv;
+    float* out = y + t * ys + o;
+    *out = add ? *out + acc : acc;
 }
 
 // ---- The GEMMs of a prefill plan take their inputs as pairs of f16 halves: sets *flag when a

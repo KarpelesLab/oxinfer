@@ -781,6 +781,9 @@ struct GgKernels {
     /// `mvxg_K`: `mvx_K` over a multi-token step grouped by expert (each chosen expert's rows
     /// unpacked once for the tokens that chose it; null when absent).
     pub(crate) mvxg: *mut c_void,
+    /// `gemmhx_K`: the routed experts of a prefill step grouped by expert, a launch for all of
+    /// them over the tiles `dmoe_group` lists (null when absent).
+    pub(crate) gemmhx: *mut c_void,
 }
 
 impl GgKernels {
@@ -1731,6 +1734,7 @@ impl CudaBackend {
                     mvx: get(format!("mvx_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvxs: get(format!("mvxs_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvxg: get(format!("mvxg_{id}")).unwrap_or(std::ptr::null_mut()),
+                    gemmhx: get(format!("gemmhx_{id}")).unwrap_or(std::ptr::null_mut()),
                 })
             }
             Err(e) => {
@@ -5547,7 +5551,7 @@ mod tests {
                 }
                 out.iter().map(|&v| v as f32).collect()
             };
-            let n = 21usize;
+            let n = 61usize;
             let xin: Vec<f32> = (0..n * h).map(|_| rnd(&mut seed) * 2.0).collect();
             let sain: Vec<f32> = (0..n * inter).map(|_| rnd(&mut seed)).collect();
             let run = |plan: &dyn DecodePlan, steps: &[usize]| -> Vec<f32> {
@@ -5586,17 +5590,24 @@ mod tests {
             let one = decode::with_pf_exact(true, || be.build_plan(&g, 1)).expect("single-token plan");
             let multi = decode::with_pf_exact(true, || be.build_plan(&g, 8)).expect("multi-token plan");
             let pf = decode::with_pf_exact(true, || be.build_plan_pf(&g, 2048)).expect("prefill plan");
+            // The fast prefill plan: steps of 32 tokens and more group the experts by expert
+            // (`gemmhx_K`, f16 operands).
+            let fast = decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048)).expect("fast prefill plan");
             let r1 = run(&one, &vec![1; n]);
             let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
             assert!(scale > 0.1, "{kg} / {kd}: outputs too small to tell ({scale})");
-            for (what, got, tol) in [("single-token", &r1, 1e-4f32), ("prefill", &run(&pf, &[13, 8]), 2e-3)] {
+            for (what, got, tol) in [
+                ("single-token", &r1, 1e-4f32),
+                ("prefill", &run(&pf, &[13, 8, 40]), 2e-3),
+                ("fast prefill", &run(&fast, &[21, 40]), 1e-2),
+            ] {
                 let worst = want.iter().zip(got.iter()).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
                 assert!(
                     worst <= tol * scale,
                     "{kg} / {kd} (fused {fused}): {what} plan differs from the definition by {worst:.2e} (largest {scale:.2e})"
                 );
             }
-            let rm = run(&multi, &[8, 8, 5]);
+            let rm = run(&multi, &[8, 8, 5, 8, 8, 8, 8, 8]);
             assert!(
                 r1.iter().zip(&rm).all(|(a, b)| a.to_bits() == b.to_bits()),
                 "{kg} / {kd}: the multi-token plan's steps are not the single-token steps' bits"

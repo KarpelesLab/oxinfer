@@ -117,9 +117,30 @@ average of 30 to 60 from other jobs, so they are lower bounds:
 
 A decoded token reads 4.99 GB of bf16 weights (1.54 GB at Q4_K_M): the 16 routed experts and the
 shared one of 27 layers, the attention, and the 130,560-row head (0.53 GB in bf16). Prompt-lookup
-drafting (on by default) gives 1.1-1.4 tokens per forward on chat answers. The bf16 prefill on
-CUDA is half the Q4_K_M file's (GGUF experts have tiled copies for the GPU's GEMMs; where the
-bf16 experts' prompt time goes was not profiled).
+drafting (on by default) gives 1.1-1.4 tokens per forward on chat answers. Both prefills were
+bound by the routed experts read per token (below: the experts are now GEMMs grouped by expert).
+
+**December 9**, the same card (otherwise idle) and `parity_bench` settings, best of 3, tok/s;
+"before" is master `8e01551`, "grouped (gemmi)" master `52d121a` (the DGX Spark round below,
+measured here), "after" the experts on the fast f16 GEMM grouped by expert (`gemmhx_K`, see
+[Qwen4](qwen4.md#cuda-prompts-and-adapters-december-9)), the bf16 checkpoint's experts included
+(its prefill plans read them as the ggml BF16 format, the same rows):
+
+| checkpoint | | pp512 | pp4096 | tg128 |
+|---|---|---:|---:|---:|
+| bf16 safetensors | before | 646 | 644 | 197.7 |
+| | after | 14110 | 9110 | 196.2 |
+| | + 2048-token steps | **13828** | **19198** | 200.6 |
+| Q4_K_M GGUF | before | 1226 | 1242 | 305.2 |
+| | grouped (gemmi) | 9332 | 9151 | |
+| | after | 15594 | 15154 | 305.2 |
+| | + 2048-token steps | **15681** | **20441** | 310.5 |
+
+The bf16 checkpoint's experts were not grouped before (only GGUF experts were): they ran as each
+token's `dmvx_bf` matvecs in every prefill step. Against the CPU path (`pf_check`, a 2100-token
+prompt and 32 greedy tokens): bf16 32 of 32 greedy tokens the CPU's (as before), the last prompt
+position's top-20 within 0.11 in log-probability; Q4_K_M KL 2.2e-5 over the top 20 (5.9e-6
+before), 17 of 32 tokens the CPU's (11 before; a near tie splits the text).
 
 ### Metal (M3 Ultra)
 
@@ -152,6 +173,9 @@ tokens attention over the second 2048-token chunk is a third of that chunk's 760
   201.8-203.5 tok/s (alternated twice).
 
 ### DGX Spark (GB10)
+
+(Measured with the grouped experts on `gemmi_K`, which the f16 `gemmhx_K` path above has
+replaced since; not measured again on the GB10.)
 
 One DGX Spark (GB10, sm_121, unified memory, driver 580.173.02), December 9, the machine's
 cluster server idle (GPU at 0%, GLM not loaded), `parity_bench ... device=cuda lookup=0
@@ -199,7 +223,6 @@ before), the same top token. Decoding (bf16: 4.99 GB a token) is at about 220 GB
 - The other MiniCPM5 models (`MiniCPM5-2B`, `MiniCPM5-1B`: dense) were not looked at.
 - The GPTQ, MLX and LiteRT releases are not read; of the GGUFs only Q4_K_M was run (the BF16
   and Q8_0 files take the same path).
-- Faster bf16 prefill on CUDA (above).
 
 ```sh
 # the checks above (MODEL_DIR: the downloaded checkpoint; GGUF: gguf-py on PYTHONPATH)
