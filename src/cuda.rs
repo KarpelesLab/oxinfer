@@ -1863,11 +1863,14 @@ impl CudaBackend {
     }
 
     /// The GGUF matrices of `groups` the shared cache does not hold yet, into it at once
-    /// ([`Self::upload_many`]; a discrete card only, where they cross the bus): what
-    /// [`Self::upload_cached`] would upload one after the other through pageable memory (a
-    /// MoE layer's experts are hundreds of them). Nothing when one does not fit.
+    /// ([`Self::upload_many`]): what [`Self::upload_cached`] would upload one after the other
+    /// through pageable memory (a MoE layer's experts are hundreds of them). Nothing when one
+    /// does not fit. On a unified-memory device too: there each expert matrix (under 1 MB, below
+    /// [`touch_pages`]'s threshold) went up from pages of the mapped file not yet in the process's
+    /// page table, at about 0.4 GB/s (Qwen4-35B-A3B's 19.2 GB of experts: a first prompt 42.7 s on
+    /// a DGX Spark, 2.2 s this way).
     fn upload_new_gguf(&self, groups: &[&[WeightRef]]) {
-        if integrated() || std::env::var("OXINFER_CUDA_BULK_UPLOAD").is_ok_and(|v| v == "0") {
+        if std::env::var("OXINFER_CUDA_BULK_UPLOAD").is_ok_and(|v| v == "0") {
             return;
         }
         let mut c = self.wcache.lock().unwrap_or_else(|p| p.into_inner());

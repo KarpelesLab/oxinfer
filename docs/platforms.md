@@ -279,7 +279,11 @@ the device too, and a multi-token step launches each op without a matmul once fo
 December 6 on that card, 139-153 tok/s plainly and 169-176 with MTP on the code prompt. A plan
 uploads every GGUF expert the card lacks in one allocation through page-locked buffers
 (`OXINFER_CUDA_BULK_UPLOAD=0`: one matrix at a time): Qwen4's 19.2 GB in 0.75 s, its first token
-2.2-2.4 s after the start against 4.3-4.7.
+2.2-2.4 s after the start against 4.3-4.7. A unified-memory device (DGX Spark) does the same since
+December 9: there each expert matrix (under 1 MB, below the page pass that bigger uploads get)
+went up from pages of the mapped file not yet in the process's page table, at about 0.4 GB/s;
+Qwen4's first 97-token prompt took 42.7 s, now 2.2 s (the 19.2 GB in 1.4 s), MiniCPM5's whole
+CLI run 16.4 s -> 2.2 s.
 
 The other GGUF MoE families on the same card (192 threads, load averages 100-175; 128 greedy
 tokens, prompt lookup off, two prompts; `OXINFER_GPU_DECODE_CHECK=1` over 48 steps of each):
