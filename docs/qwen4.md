@@ -704,10 +704,16 @@ grouped path, built again), "master" `50b94ae`, "after" this round's two changes
 |---|---:|---:|---:|
 | UD-Q4_K_M, gemmi_K | 890 | 930 | 52.4 |
 | UD-Q4_K_M, master (`gemmhx_K`) | 1083 | 1147 | 53.7 |
-| UD-Q4_K_M, after | **1366** | **1337** | 53.9 |
+| UD-Q4_K_M, after | 1366 | 1337 | 53.9 |
+| UD-Q4_K_M, + the RTX's round 2 (above) | **1741** | **2001** | **55.9** |
 | `:IQ2_S`, gemmi_K | 698 | 745 | 67.8 |
 | `:IQ2_S`, master | 977 | 1088 | 70.4 |
-| `:IQ2_S`, after | **1293** | **1274** | 69.7 |
+| `:IQ2_S`, after | 1293 | 1274 | 69.7 |
+| `:IQ2_S`, + the RTX's round 2 | **1662** | **1979** | **72.6** |
+
+The "+ the RTX's round 2" rows: the changes of "CUDA prompts, round 2" (above) on top of
+these, the same machine and settings, its cluster server idle (GPU 0%): the QSA attention on
+the tensor cores, the reserved KV caches and the setup run once give pp4096 +50%.
 
 `gemmhx_K` is no slower here than on the RTX PRO 6000: 1.2-1.5x `gemmi_K`'s prompts. The two
 changes, both for unified memory ([platforms](platforms.md#prompts-on-the-gb10)):
