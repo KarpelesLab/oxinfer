@@ -27,6 +27,7 @@ use std::time::Instant;
 mod anemll_cli;
 mod arktts_cli;
 mod bagel_cli;
+mod cellgemma_cli;
 #[cfg(feature = "server")]
 mod cluster_cli;
 mod demucs_cli;
@@ -278,6 +279,8 @@ struct Args {
     flux2: flux2_cli::Flux2Args,
     // Kandinsky ImageSR.
     ksr: kandinsky_sr_cli::KsrArgs,
+    // CellGemma.
+    cell: cellgemma_cli::CellArgs,
     moss: moss_image_cli::MossArgs,
     // Nemotron-Labs-Image.
     nemo_image: nemotron_image_cli::NemoImageArgs,
@@ -781,6 +784,7 @@ fn usage() -> ! {
     eprintln!("\n{}", flux_cli::USAGE);
     eprintln!("\n{}", flux2_cli::USAGE);
     eprintln!("\n{}", kandinsky_sr_cli::USAGE);
+    eprintln!("\n{}", cellgemma_cli::USAGE);
     eprintln!("{}", sd3_cli::USAGE);
     eprintln!("{}", bagel_cli::USAGE);
     #[cfg(feature = "server")]
@@ -958,6 +962,7 @@ fn parse_args() -> Result<Args> {
         flux: Default::default(),
         flux2: Default::default(),
         ksr: Default::default(),
+        cell: Default::default(),
         moss: Default::default(),
         nemo_image: Default::default(),
         avatar: Default::default(),
@@ -1323,6 +1328,7 @@ fn parse_args() -> Result<Args> {
             _ if a.flux.parse(&k, &mut val)? => {}
             _ if a.flux2.parse(&k, &mut val)? => {}
             _ if a.ksr.parse(&k, &mut val)? => {}
+            _ if a.cell.parse(&k, &mut val)? => {}
             _ if a.sd3.parse(&k, &mut val)? => {}
             _ if a.bagel.parse(&k, &mut val)? => {}
             _ if a.ocr.parse(&k, &mut val)? => {}
@@ -1768,6 +1774,10 @@ fn main() -> Result<()> {
     } else {
         resolve_model_with(&spec, args.cache_dir.as_deref(), &args.mmproj)?
     };
+    // CellGemma's prompts have no system turn (its model card).
+    if args.system.is_none() && oxinfer::cellgemma::is_cellgemma(&args.model) {
+        args.no_system = true;
+    }
     if let Some(d) = &args.draft
         && d.as_os_str() != "auto"
     {
@@ -1811,6 +1821,9 @@ fn main() -> Result<()> {
     }
     if args.decide.is_some() || args.decide_json.is_some() {
         return run_decide(&args);
+    }
+    if cellgemma_cli::wants(&args) {
+        return cellgemma_cli::run(&args);
     }
     if args.decision_from.is_some() {
         bail!("--decision-from goes with --decide or --decide-json");

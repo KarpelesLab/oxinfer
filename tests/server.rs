@@ -3088,3 +3088,60 @@ fn subdirs_of(dir: &std::path::Path) -> Vec<String> {
     v.sort();
     v
 }
+
+/// `POST /v1/perturbations` on the tiny random CellGemma (`oxinfer::cellgemma::tiny`): a
+/// generated list decoded by the dataset's decoder, a given list, and the request errors.
+#[test]
+fn cellgemma_perturbations() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-server-cellgemma-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    oxinfer::cellgemma::tiny::write_tiny(&dir, 1).unwrap();
+    let s = serve(&format!("model=cg={},device=cpu", dir.display()));
+    let ask = |body: Value| {
+        let (st, out) = request(s.addr(), "POST", "/v1/perturbations", &body.to_string());
+        (st, serde_json::from_str::<Value>(&out).unwrap_or(Value::Null))
+    };
+    let (st, v) = ask(
+        json!({"model": "cg", "decoder": "tiny", "knockdown": ["MYC"], "control": {"sample": 1},
+        "temperature": 0, "max_tokens": 4, "seed": 5, "top": 3}),
+    );
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(
+        (v["object"].as_str(), v["model"].as_str(), v["decoder"].as_str()),
+        (Some("perturbation"), Some("cg"), Some("tiny"))
+    );
+    assert_eq!(v["control_id"], "cell-1");
+    assert!(v["usage"]["prompt_tokens"].as_u64().unwrap() > 300, "{v}");
+    assert!(v["usage"]["completion_tokens"].as_u64().unwrap() <= 4, "{v}");
+    assert!(
+        v["perturbation"]
+            .as_str()
+            .unwrap()
+            .starts_with("Gene knockdown: MYC\nMYC functional MAX"),
+        "{v}"
+    );
+    assert_eq!(v["genes"].as_array().unwrap().len(), oxinfer::cellgemma::tiny::GENES.len());
+    assert_eq!(v["top"].as_array().unwrap().len(), 3);
+    assert_eq!(v["seed"], 5);
+    // A given list: decoded without generating; the vectors left out on request.
+    let (st, v) = ask(json!({"model": "cg", "decoder": "tiny", "perturbation": "x", "control": 1,
+        "text": "+MYC -ACTB +NOTAGENE", "vectors": false}));
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["finish_reason"], "given");
+    assert_eq!((&v["up"], &v["down"]), (&json!(["MYC"]), &json!(["ACTB"])));
+    assert!(v.get("lfc").is_none() && v["top"][0]["gene"].is_string(), "{v}");
+    // Errors: the request's (400), an unknown model (404), the method (405).
+    for bad in [
+        json!({"model": "cg", "perturbation": "x"}),
+        json!({"model": "cg", "decoder": "tiny"}),
+        json!({"model": "cg", "decoder": "k562", "perturbation": "x"}),
+        json!({"model": "cg", "decoder": "tiny", "knockdown": "NOPE"}),
+        json!({"decoder": "tiny", "perturbation": "x"}),
+    ] {
+        assert_eq!(ask(bad.clone()).0, 400, "{bad}");
+    }
+    assert_eq!(ask(json!({"model": "nope", "decoder": "tiny", "perturbation": "x"})).0, 404);
+    assert_eq!(request(s.addr(), "GET", "/v1/perturbations", "").0, 405);
+    s.stop().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

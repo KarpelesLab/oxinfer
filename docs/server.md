@@ -49,6 +49,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
 | `POST /v1/completions` | chat | raw continuations (no template): `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka); `prompt_name` (extension) |
+| `POST /v1/perturbations` | chat (CellGemma) | CellGemma's predicted expression response of a control cell to a perturbation: `decoder`, `perturbation` / `drug` / `knockdown`, `control` (a sample cell or a cell given in full), `temperature`, `top_k`, `top_p`, `seed`, `max_tokens`, `text` (decode a given output), `top`, `vectors`: see [CellGemma](cellgemma.md#server-library-c-api) |
 | `POST /v1/images/generations` | image (Stable Diffusion, MOSS-Image, SD 3 / 3.5, FLUX.1, FLUX.2, Chroma, Qwen-Image, OmniGen2, Step1X-Edit, BAGEL, Janus-Pro, MiniMax-H3-Image, Nemotron-Labs-Image) | `size`, `n`, `response_format` (`b64_json`, or `url` as a PNG data URL), `stream` (server-sent events with a progress event per step, [below](#image-progress)); extensions `seed`, `steps`, `guidance`, `negative_prompt` (Nemotron-Labs-Image: `temperature`, `top_p`, `top_k`, `structure`, `system_prompt`, `max_tokens`, `guidance`, and for edits `image_guidance`, `source_layout`, `source_prompt`) |
 | `POST /v1/images/edits` | image | multipart: `image` (or `image[]`, several for Qwen-Image-Edit-2509+, OmniGen2 and FLUX.2), `mask` (Stable Diffusion), `prompt`, the same fields, `strength` (SD 3: image to image). Kandinsky ImageSR answers on this route only: the image comes back at `scale` (1, 2 or 4; default 4) times its size, with `creativity`, `one_step_t` and `overlap` as [its settings](kandinsky-sr.md#library-server); `prompt` must be there and is not read |
 | `POST /v1/audio/transcriptions`, `/v1/audio/translations` | Whisper, Nemotron 3.5 Transcribe ([its differences](nemotron.md#speech-to-text-nemotron-35-transcribe): `prompt` is the instruction, one segment, no word timestamps or beam search) | multipart: `file` (any format oxideav decodes), `language`, `prompt`, `temperature`, `response_format` json / text / verbose_json / srt / vtt, `timestamp_granularities[]` word / segment, `beam_size`, `patience`, `length_penalty`, `best_of`; several `file` parts are transcribed as a batch and answered as a JSON array (json / verbose_json) |
@@ -780,10 +781,10 @@ from loopback addresses. Every user of the machine is local too.
 **What a user key may do.**
 
 - Every inference endpoint: `POST /v1/chat/completions`, `/v1/messages`,
-  `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/images/generations`,
-  `/v1/images/edits`, `/v1/images/depth`, `/v1/audio/transcriptions`, `/v1/audio/translations`,
-  `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/videos`, `/v1/videos/generations`,
-  `/v1/videos/depth`; `GET /v1/audio/voices`; the video jobs (`GET /v1/videos`, and `GET`,
+  `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/perturbations`,
+  `/v1/images/generations`, `/v1/images/edits`, `/v1/images/depth`, `/v1/audio/transcriptions`,
+  `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/videos`,
+  `/v1/videos/generations`, `/v1/videos/depth`; `GET /v1/audio/voices`; the video jobs (`GET /v1/videos`, and `GET`,
   `POST`, `DELETE` under `/v1/videos/ID`).
 - `GET /v1/models` and `/v1/models/ID`: the models it can use, and only those, without the
   profiles. `GET /v1/cluster/models`: the same models with where they are (loaded, on which

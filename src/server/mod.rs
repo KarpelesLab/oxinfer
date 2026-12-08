@@ -1475,6 +1475,7 @@ impl Api {
                 | "/v1/messages/count_tokens"
                 | "/v1/completions"
                 | "/v1/embeddings"
+                | "/v1/perturbations"
                 | "/v1/images/generations"
                 | "/v1/images/edits"
                 | "/v1/audio/transcriptions"
@@ -2060,6 +2061,7 @@ impl Api {
             "/v1/messages/count_tokens" if post => openai::count_tokens(self, &json_body(req)?),
             "/v1/completions" if post => openai::completions(self, &json_body(req)?),
             "/v1/embeddings" if post => openai::embeddings(self, &json_body(req)?),
+            "/v1/perturbations" if post => openai::perturbations(self, &json_body(req)?),
             "/v1/images/generations" if post => media::image_generations(self, &json_body(req)?),
             "/v1/images/edits" if post => media::image_edits(self, req),
             "/v1/audio/transcriptions" if post => media::transcriptions(self, req, false),
@@ -2079,6 +2081,7 @@ impl Api {
             | "/v1/messages/count_tokens"
             | "/v1/completions"
             | "/v1/embeddings"
+            | "/v1/perturbations"
             | "/v1/images/generations"
             | "/v1/images/edits"
             | "/v1/audio/transcriptions"

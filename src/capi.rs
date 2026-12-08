@@ -584,6 +584,29 @@ pub unsafe extern "C" fn oxi_decide_info_json(e: *mut OxiEngine) -> *mut c_char 
     })
 }
 
+/// A CellGemma prediction (see `oxinfer.h`): a `/v1/perturbations` JSON request in, the JSON
+/// response out.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_perturb(e: *mut OxiEngine, request_json: *const c_char) -> *mut c_char {
+    guard(std::ptr::null_mut(), || {
+        let e = unsafe { engine(e) }?;
+        let req = unsafe { str_arg(request_json, "request_json") }?;
+        let req: serde_json::Value = serde_json::from_str(req).context("request_json is not JSON")?;
+        let out = lock(e).perturb_json(&req)?;
+        Ok(out_string(out.to_string()))
+    })
+}
+
+/// The CellGemma assets of the loaded checkpoint as JSON (decoders, sample controls), or NULL
+/// with an error when it is not CellGemma.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oxi_perturb_info_json(e: *mut OxiEngine) -> *mut c_char {
+    guard(std::ptr::null_mut(), || {
+        let path = lock(unsafe { engine(e) }?).info().path.clone();
+        Ok(out_string(crate::cellgemma::info_json(&path)?.to_string()))
+    })
+}
+
 // ---- LoRA adapters --------------------------------------------------------------------------
 
 /// The LoRA adapters attached at load (`lora=` options) as a JSON array of `{"index", "path",

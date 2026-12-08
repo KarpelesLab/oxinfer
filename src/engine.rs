@@ -3080,7 +3080,15 @@ impl Engine {
             stop,
             sampler: sampler_for(&sampling),
             sampling,
-            config: ChatConfig::default(),
+            // CellGemma's prompts have no system turn (its model card).
+            config: ChatConfig {
+                system: if crate::cellgemma::is_cellgemma(&info.path) {
+                    SystemPrompt::None
+                } else {
+                    SystemPrompt::Default
+                },
+                ..ChatConfig::default()
+            },
             info,
             files,
             // Bigger prefill chunks keep the GPU busier (CPU: `generate::CPU_PREFILL_CHUNK`).
@@ -4392,6 +4400,107 @@ impl Engine {
         let dec = self.decide(&r)?;
         let d = self.decision.as_deref().unwrap();
         Ok(dec.to_json(&d.model_name, &d.protocol()))
+    }
+
+    /// CellGemma (`google/cellgemma-e4b`, see [`crate::cellgemma`]): predicts the expression
+    /// response of a control cell to a perturbation. Builds the model card's prompt (with the
+    /// decoder's mean-shift prediction), generates the ranked `+GENE` / `-GENE` list (streamed
+    /// to `on_delta`; skipped when [`PerturbationRequest::text`] gives it) and runs the
+    /// dataset's expression decoder over it. The conversation is reset before and after; the
+    /// sampling and chat settings are left as they were.
+    ///
+    /// [`PerturbationRequest::text`]: crate::cellgemma::PerturbationRequest::text
+    pub fn perturb(
+        &mut self,
+        req: &crate::cellgemma::PerturbationRequest,
+        on_delta: &mut dyn FnMut(&Delta) -> Flow,
+    ) -> Result<crate::cellgemma::Prediction> {
+        use crate::cellgemma as cg;
+        let t0 = Instant::now();
+        let assets = cg::assets(&self.info.path)?;
+        let decoder = assets.decoder(&req.decoder)?;
+        let control = req.control(&assets)?;
+        let perturbation = req.perturbation_text(&assets)?;
+        let baseline = decoder.baseline(&control);
+        let prompt = cg::prompt(&perturbation, &control, &baseline);
+        let (text, finish, prompt_tokens, completion_tokens, seed) = match &req.text {
+            Some(t) => (t.clone(), "given", 0, 0, None),
+            None => {
+                let seed = req.seed.unwrap_or_else(|| {
+                    let t = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    (t.as_nanos() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 16
+                });
+                let (sampling, config) = (self.sampling, self.config.clone());
+                self.set_sampling(SamplingParams {
+                    temperature: req.temperature,
+                    top_k: req.top_k,
+                    top_p: req.top_p,
+                    seed,
+                    ..SamplingParams::default()
+                });
+                self.config.max_tokens = req.max_tokens;
+                self.config.response_format = ResponseFormat::Text;
+                self.config.tool_choice = ToolChoice::Auto;
+                self.config.logprobs = None;
+                self.config.no_repeat_ngram = 0;
+                self.reset();
+                let r = self.complete(&cg::turn_text(&prompt), on_delta);
+                self.reset();
+                self.set_sampling(sampling);
+                self.config = config;
+                let r = r?;
+                let finish = match r.finish {
+                    StopReason::Stop => "stop",
+                    StopReason::Length => "length",
+                    StopReason::Cancelled => "cancelled",
+                };
+                (
+                    r.text.trim().to_string(),
+                    finish,
+                    r.stats.prompt_tokens,
+                    r.stats.generated_tokens,
+                    Some(seed),
+                )
+            }
+        };
+        let reconstruction = cg::reconstruct(&text, &control, &decoder);
+        Ok(cg::Prediction {
+            decoder: req.decoder.clone(),
+            perturbation,
+            prompt,
+            text,
+            control_id: control.id.clone(),
+            genes: control.genes,
+            control: control.expression,
+            reconstruction,
+            finish,
+            prompt_tokens,
+            completion_tokens,
+            seed,
+            seconds: t0.elapsed().as_secs_f64(),
+        })
+    }
+
+    /// [`Engine::perturb`] with a `POST /v1/perturbations` JSON request
+    /// ([`crate::cellgemma::PerturbationRequest::from_json`]); returns the JSON response
+    /// ([`crate::cellgemma::Prediction::to_json`]).
+    pub fn perturb_json(&mut self, req: &serde_json::Value) -> Result<serde_json::Value> {
+        let r = crate::cellgemma::PerturbationRequest::from_json(req)?;
+        let p = self.perturb(&r, &mut |_| Flow::Continue)?;
+        let model = req
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.model_name());
+        Ok(p.to_json(&model, r.top, r.vectors))
+    }
+
+    /// The checkpoint's folder name (`google--cellgemma-e4b` for a repository in the cache).
+    fn model_name(&self) -> String {
+        let n = self.info.path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        n.replacen("--", "/", 1)
     }
 
     /// Encodes `text` (after the unfed token of the last reply, if any) and checks the context

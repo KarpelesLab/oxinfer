@@ -1869,6 +1869,30 @@ pub(super) fn embeddings(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     )))
 }
 
+// ---- perturbations (CellGemma) ---------------------------------------------------------------
+
+/// `POST /v1/perturbations`: CellGemma's predicted expression response of a control cell to a
+/// perturbation ([`crate::cellgemma::PerturbationRequest::from_json`] for the fields, besides
+/// `model`; [`crate::cellgemma::Prediction::to_json`] for the response).
+pub(super) fn perturbations(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
+    let model = string(body, "model")?.ok_or_else(|| ApiError::bad("model is required").param("model"))?;
+    // (Checked before the model is acquired: a malformed request loads nothing.)
+    crate::cellgemma::PerturbationRequest::from_json(body).map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    api.models.check(model, Kind::Chat)?;
+    let lease = api.models.acquire_chat(model, None)?;
+    let mut engine = lease.engine(&[], None, None)?;
+    let mut body = body.clone();
+    // Sampled unless the request gives a seed: a fresh one per request, reported back.
+    if body.get("seed").is_none_or(Value::is_null) {
+        body["seed"] = random_seed().into();
+    }
+    let out = crate::generate::with_prefill_progress(&mut |done, total| super::activity::prompt(done, total), || {
+        engine.perturb_json(&body)
+    })
+    .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    Ok(Output::Full(ApiResponse::json(200, &out)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -391,6 +391,29 @@ char *oxi_decide(OxiEngine *engine, const char *request_json);
  * native_choice_options, temperatures, source), or NULL when the model has none. */
 char *oxi_decide_info_json(OxiEngine *engine);
 
+/* CellGemma (google/cellgemma-e4b): the predicted expression response of a control cell to a
+ * perturbation. Generates the ranked +GENE / -GENE list with the model card's prompt, then runs
+ * the dataset's expression decoder over it. The conversation is reset; sampling and chat
+ * settings are kept. `request_json` is a /v1/perturbations body:
+ *   {"decoder": "k562",                   (the dataset: decoders/<name>/ of the checkpoint)
+ *    "perturbation": "text",              ({kg:GENE}: the gene's knowledge-graph sentence)
+ *    "drug": {"name", "smiles", "concentration"},   "knockdown": ["MYC", ...],
+ *    "control": {"sample": N, "dataset": "..."} | {"genes": [...], "expression": [...]},
+ *    "temperature": 0.7, "top_k": 64, "top_p": 0.95, "seed": N, "max_tokens": 8192,
+ *    "text": "+GENE -GENE ...",           (decode this instead of generating)
+ *    "top": 20, "vectors": true}
+ * A perturbation (text, drug or knockdown) is required; the rest is optional.
+ * Returns the response as a JSON object (free with oxi_string_free), or NULL on error:
+ *   {"object": "perturbation", "model", "decoder", "perturbation", "prompt", "control_id",
+ *    "text", "up", "down", "top": [{"gene", "lfc", "expression", "control"}], "finish_reason",
+ *    "seed", "usage", "elapsed_seconds",
+ *    and with vectors: "genes", "control", "baseline", "expression", "lfc"} */
+char *oxi_perturb(OxiEngine *engine, const char *request_json);
+
+/* The CellGemma assets of the loaded checkpoint as JSON ({"decoders": [...], "samples":
+ * [{"dataset", "cell_line", "cells"}], "kg_sentences": bool}), or NULL when it has none. */
+char *oxi_perturb_info_json(OxiEngine *engine);
+
 /* ---- Runtime interventions (Qwen3.5 / 3.8, Qwen3, Llama 3, Gemma 4 / 3) --------------------------
  *
  * Applied while the model runs; the weights are not changed and nothing is reloaded, so they can

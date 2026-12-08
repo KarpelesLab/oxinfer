@@ -139,6 +139,7 @@ const INFERENCE: &[(&str, &str)] = &[
     ("POST", "/v1/messages/count_tokens"),
     ("POST", "/v1/completions"),
     ("POST", "/v1/embeddings"),
+    ("POST", "/v1/perturbations"),
     ("POST", "/v1/images/generations"),
     ("POST", "/v1/images/edits"),
     ("POST", "/v1/audio/transcriptions"),

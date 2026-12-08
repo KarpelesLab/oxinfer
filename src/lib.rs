@@ -51,6 +51,7 @@ pub mod batch;
 pub mod bert;
 #[cfg(feature = "capi")]
 pub mod capi;
+pub mod cellgemma;
 pub mod chat;
 pub mod clock;
 #[doc(hidden)]

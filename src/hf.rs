@@ -1266,6 +1266,12 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
         let pre = format!("{folder}/");
         files.extend(names.iter().filter(|n| n.starts_with(&pre)).map(|n| n.to_string()));
     }
+    // CellGemma: its expression decoders, sample controls and knowledge-graph sentences.
+    for f in crate::cellgemma::repo_files(&names) {
+        if !files.contains(&f) {
+            files.push(f);
+        }
+    }
     Ok(files)
 }
 
