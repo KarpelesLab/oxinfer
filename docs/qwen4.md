@@ -688,7 +688,7 @@ then answered 25 primes below 100, and `--tools` ran its calculator (48271 x 913
 product). Not compared with a reference tower (no
 transformers here).
 
-Not done: the MTP layer's draft on CUDA (it runs on the CPU), CUDA on a card the weights do not
+Not done: CUDA on a card the weights do not
 fit (16 GB: the plans are declined, decoding stays on the CPU; not run), the MLX layout, the
 release's token-level anti-injection (message text tokenized with special tokens off), reasoning
 efforts other than `high` / `off`, video input; on Metal, a comparison with llama.cpp (above) and

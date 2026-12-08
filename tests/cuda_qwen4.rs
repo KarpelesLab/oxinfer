@@ -56,7 +56,7 @@ fn qwen4_decodes_on_the_device() {
     let spec = oxinfer::lora::LoraSpec::new(ad, 1.0);
     let att = oxinfer::lora::attach_specs(&mut m, &[spec], &dir, false).unwrap();
     assert!(att[0].modules > 0, "the adapter attached nothing");
-    check(&m, &files, "LoRA", false);
+    check(&m, &files, "LoRA", true);
     // The adapter changes the logits (the device steps above ran its updates).
     let mut s = m.new_session();
     let with = m.forward(&mut s, &[1, 2, 3]);
@@ -90,7 +90,7 @@ fn lcg(s: &mut u64) -> f32 {
 /// A random PEFT adapter (f32 safetensors) for `write_qwen4`'s model in `dir`: rank 2 on the
 /// attention's query and output, the Gated DeltaNet's z and output, the shared expert's gate and
 /// (gated) down, the n-gram block's value projection, and the routed experts (one module per
-/// expert: gate / up on the first layer, down on every layer).
+/// expert: gate / up on the first layer, down on every layer), and the LM head.
 fn tiny_qwen4_adapter(dir: &std::path::Path) -> std::path::PathBuf {
     let ad = dir.join("adapter");
     std::fs::create_dir_all(&ad).unwrap();
@@ -125,6 +125,8 @@ fn tiny_qwen4_adapter(dir: &std::path::Path) -> std::path::PathBuf {
             pair(format!("{p}mlp.experts.{x}.down_proj"), h, mi);
         }
     }
+    // The LM head, which the MTP layer's drafts read too.
+    pair("lm_head".into(), oxinfer::qwen::tiny::VOCAB, h);
     let mut header = serde_json::Map::new();
     let mut data = Vec::new();
     for (name, shape, vals) in &t {

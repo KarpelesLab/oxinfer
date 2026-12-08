@@ -218,6 +218,37 @@ pub fn write_adapter(dir: &Path, seed: u64, scale: f32) -> Result<()> {
     std::fs::write(&path, config.to_string()).with_context(|| path.display().to_string())
 }
 
+/// Writes a random PEFT LoRA adapter of [`write`]'s dense MTP layer into the folder `dir`: rank
+/// 4, alpha 8, on `mtp.fc`, the layer's query, key, value and output projections and its MLP
+/// projections, `A` and `B` noise of width `scale` from `seed`.
+pub fn write_mtp_adapter(dir: &Path, seed: u64, scale: f32) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    let (r, heads, kv, hd, inter) = (4usize, 2usize, 1usize, 128usize, 512usize);
+    let mut t = Tensors::new(seed);
+    let p = "base_model.model.mtp.";
+    let mods = [
+        ("fc".to_string(), H, 2 * H),
+        ("layers.0.self_attn.q_proj".into(), 2 * heads * hd, H),
+        ("layers.0.self_attn.k_proj".into(), kv * hd, H),
+        ("layers.0.self_attn.v_proj".into(), kv * hd, H),
+        ("layers.0.self_attn.o_proj".into(), H, heads * hd),
+        ("layers.0.mlp.gate_proj".into(), inter, H),
+        ("layers.0.mlp.up_proj".into(), inter, H),
+        ("layers.0.mlp.down_proj".into(), H, inter),
+    ];
+    for (m, n_out, n_in) in mods {
+        t.add(format!("{p}{m}.lora_A.weight"), &[r, n_in], scale, 0.0);
+        t.add(format!("{p}{m}.lora_B.weight"), &[n_out, r], scale, 0.0);
+    }
+    t.write_as(&dir.join("adapter_model.safetensors"))?;
+    let config = json!({
+        "peft_type": "LORA", "r": r, "lora_alpha": 2 * r,
+        "target_modules": ["fc", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    });
+    let path = dir.join("adapter_config.json");
+    std::fs::write(&path, config.to_string()).with_context(|| path.display().to_string())
+}
+
 /// Writes a tiny random DSpark draft for [`write`]'s models into the folder `dir` (`config.json`
 /// and bf16 safetensors in the Hugging Face layout): one Qwen3 GQA layer half as wide as the
 /// target, with its own embeddings and LM head, blocks of 3, reading the streams entering the

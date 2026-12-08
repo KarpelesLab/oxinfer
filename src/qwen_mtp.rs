@@ -313,7 +313,9 @@ impl<'a> QwenMtp<'a> {
     /// token's embedding then the hidden state (`2H`), the output the normed state and its
     /// logits (Qwen4-Exp: `crate::qwen4exp`'s graph, over the residual streams). None where the
     /// plan cannot run what [`Self::forward`] and [`Self::draft_distribution`] do (a trimmed
-    /// head, LoRA, streamed or folded weights, MoE MTP layers but Qwen4-Exp's, attention biases).
+    /// head, streamed or folded weights, MoE MTP layers but Qwen4-Exp's, attention biases).
+    /// Runtime LoRA updates (of the layer's modules or the shared head) run as side paths of
+    /// their matvecs.
     fn gpu_graph<'s>(&'s self, model: &'s QwenModel) -> Option<crate::gpu::decode::Graph<'s>> {
         use crate::gpu::decode::{Graph, LinMode, Op, pairable};
         if self.head.is_some() || self.stream.is_some() || model.stream.is_some() {
@@ -339,13 +341,14 @@ impl<'a> QwenMtp<'a> {
         let qw = if gated { 2 * nh * hd } else { nh * hd };
         let vocab = cfg.vocab_size;
         let dev = |l: &'s Lin, n_out: usize, n_in: usize| -> Option<&'s crate::gpu::DeviceWeight> {
-            if l.has_lora() || l.is_transient() || l.fold.is_some() {
+            if l.is_transient() || l.fold.is_some() {
                 return None;
             }
             l.device_weight(n_out, n_in)
         };
-        let lin = |l: &'s Lin, n_out: usize, n_in: usize, x, y, mode| -> Option<Op<'s>> {
-            Some(Op::Linear {
+        // The linear op, then its runtime LoRA updates (`Graph::lora_ops`) if it has any.
+        let put = |g: &mut Graph<'s>, l: &'s Lin, n_out: usize, n_in: usize, x, y, mode| -> Option<()> {
+            g.ops.push(Op::Linear {
                 w: l.as_ref(),
                 dev: dev(l, n_out, n_in)?,
                 w2: None,
@@ -354,7 +357,12 @@ impl<'a> QwenMtp<'a> {
                 x,
                 y,
                 mode,
-            })
+            });
+            if let Some((down, up)) = g.lora_ops(l, x, y, None)? {
+                g.ops.push(down);
+                g.ops.push(up);
+            }
+            Some(())
         };
         let mut g = Graph::new();
         let inp = g.buf(2 * h);
@@ -376,11 +384,11 @@ impl<'a> QwenMtp<'a> {
         g.kv.push((nkv, hd));
         g.ops.push(Op::norm(inp, cat, &self.norm_emb, h, eps));
         g.ops.push(Op::norm(inp.at(h), cat.at(h), &self.norm_hidden, h, eps));
-        g.ops.push(lin(&self.fc, h, 2 * h, cat, x, LinMode::Store)?);
+        put(&mut g, &self.fc, h, 2 * h, cat, x, LinMode::Store)?;
         g.ops.push(Op::norm(x, hn, &self.ln_in, h, eps));
-        g.ops.push(lin(&at.q, qw, h, hn, qkv, LinMode::Store)?);
-        g.ops.push(lin(&at.k, nkv * hd, h, hn, qkv.at(qw), LinMode::Store)?);
-        g.ops.push(lin(&at.v, nkv * hd, h, hn, qkv.at(qw + nkv * hd), LinMode::Store)?);
+        put(&mut g, &at.q, qw, h, hn, qkv, LinMode::Store)?;
+        put(&mut g, &at.k, nkv * hd, h, hn, qkv.at(qw), LinMode::Store)?;
+        put(&mut g, &at.v, nkv * hd, h, hn, qkv.at(qw + nkv * hd), LinMode::Store)?;
         g.ops.push(Op::QkRope {
             qkv,
             q_out: qo,
@@ -412,9 +420,9 @@ impl<'a> QwenMtp<'a> {
             gate: gated.then_some((qkv.at(hd), 2 * hd)),
             block: None,
         });
-        g.ops.push(lin(&at.o, h, nh * hd, att, x, LinMode::Add)?);
+        put(&mut g, &at.o, h, nh * hd, att, x, LinMode::Add)?;
         g.ops.push(Op::norm(x, hn, &self.ln_post, h, eps));
-        if pairable(&m.gate.as_ref(), &m.up.as_ref()) {
+        if pairable(&m.gate.as_ref(), &m.up.as_ref()) && !m.gate.has_lora() && !m.up.has_lora() {
             g.ops.push(Op::Linear {
                 w: m.gate.as_ref(),
                 dev: dev(&m.gate, m.inter, h)?,
@@ -426,8 +434,8 @@ impl<'a> QwenMtp<'a> {
                 mode: LinMode::SiluPair,
             });
         } else {
-            g.ops.push(lin(&m.gate, m.inter, h, hn, act2, LinMode::Store)?);
-            g.ops.push(lin(&m.up, m.inter, h, hn, act, LinMode::Store)?);
+            put(&mut g, &m.gate, m.inter, h, hn, act2, LinMode::Store)?;
+            put(&mut g, &m.up, m.inter, h, hn, act, LinMode::Store)?;
             g.ops.push(Op::Glu {
                 g: act2,
                 u: act,
@@ -436,10 +444,10 @@ impl<'a> QwenMtp<'a> {
                 gelu: false,
             });
         }
-        g.ops.push(lin(&m.down, h, m.inter, act, x, LinMode::Add)?);
+        put(&mut g, &m.down, h, m.inter, act, x, LinMode::Add)?;
         g.ops.push(Op::norm(x, hidden, &self.norm, h, eps));
         g.head_from = g.ops.len();
-        g.ops.push(lin(&model.lm_head, vocab, h, hidden, logits, LinMode::Store)?);
+        put(&mut g, &model.lm_head, vocab, h, hidden, logits, LinMode::Store)?;
         g.logits = Some((logits, vocab));
         Some(g)
     }

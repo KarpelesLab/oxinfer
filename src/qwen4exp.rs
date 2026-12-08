@@ -1884,7 +1884,7 @@ impl<'a> QwenModel<'a> {
     /// state read back the layer's output streams (the next draft step's input), the logits those
     /// of its own mixer's output through the shared LM head. Its caches: the attention's, then the
     /// indexer's keys (see [`IdxCache`]); RoPE tables as [`Self::exp_gpu_graph`]'s. None with
-    /// streamed or LoRA weights.
+    /// streamed weights (runtime LoRA updates run as side paths).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn exp_mtp_gpu_graph<'s>(
         &'s self,
@@ -1908,13 +1908,15 @@ impl<'a> QwenModel<'a> {
         let nq = cfg.indexer_n_heads * d;
         let ratio = cfg.indexer_compress_ratio.max(1);
         let sel_n = (cfg.indexer_budget / ratio + 1) * ratio;
+        // (Runtime LoRA updates, of the shared head or the main model's modules the layer reads,
+        // run as side paths: `ExpGb::put`, `Graph::expert_lora`.)
         let dev = |l: &'s Lin, n_out: usize, n_in: usize| -> Option<&'s crate::gpu::DeviceWeight> {
-            if l.has_lora() || l.is_transient() {
+            if l.is_transient() {
                 return None;
             }
             l.device_weight(n_out, n_in)
         };
-        let off = |l: &Lin| l.has_lora() || l.is_transient();
+        let off = |l: &Lin| l.is_transient();
         let gb = ExpGb {
             h,
             hc,
@@ -1969,16 +1971,16 @@ impl<'a> QwenModel<'a> {
                     ));
                 }
                 for s in 0..hc {
-                    g.ops.push(gb.lin(fc, h, 2 * h, cat.at(s * 2 * h), xw.at(s * h), LinMode::Store)?);
+                    gb.put(&mut g, fc, h, 2 * h, cat.at(s * 2 * h), xw.at(s * h), LinMode::Store)?;
                 }
             }
             Some(fh) => {
                 let en = g.buf(h);
                 g.ops.push(Op::norm(inp, en, norm_emb, h, eps));
-                g.ops.push(gb.lin(fc, h, h, en, y, LinMode::Store)?);
+                gb.put(&mut g, fc, h, h, en, y, LinMode::Store)?;
                 gb.gnorm(&mut g, inp.at(h), xn, norm_hidden, eps);
                 for s in 0..hc {
-                    g.ops.push(gb.lin(fh, h, h, xn.at(s * h), xw.at(s * h), LinMode::Store)?);
+                    gb.put(&mut g, fh, h, h, xn.at(s * h), xw.at(s * h), LinMode::Store)?;
                     g.ops.push(Op::Ew {
                         kind: Ew::Combine { sa: 1.0, sb: 1.0, s: 1.0 },
                         a: xw.at(s * h),
@@ -2017,8 +2019,7 @@ impl<'a> QwenModel<'a> {
         g.ops.push(Op::HcPost { x: xw, y, inj, n: h, hc });
         g.head_from = g.ops.len();
         gb.mix(&mut g, &e.mixer, mb, hidden)?;
-        g.ops
-            .push(gb.lin(&self.lm_head, cfg.vocab_size, h, hidden, logits, LinMode::Store)?);
+        gb.put(&mut g, &self.lm_head, cfg.vocab_size, h, hidden, logits, LinMode::Store)?;
         g.logits = Some((logits, cfg.vocab_size));
         Some(g)
     }

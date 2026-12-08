@@ -73,5 +73,34 @@ fn mtp_on_the_device_gives_plain_greedy_decoding() {
         let after = m.forward(&mut sess, &[next]);
         assert_eq!(bits(&after), plain_last, "drafts of {k}: the logits after the reply");
     }
+
+    // A runtime LoRA adapter on the MTP layer (its `fc`, attention and MLP): the layer still
+    // drafts on the device, through the adapted matvecs' side paths, each row as the CPU path's
+    // (the same cache and input); the drafts change, the verified reply does not.
+    drop(mtp);
+    drop(m);
+    let ad = dir.join("mtp-adapter");
+    oxinfer::qwen::tiny::write_mtp_adapter(&ad, 9, 0.5).unwrap();
+    let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
+    let mut m = QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
+    oxinfer::lora::attach_specs(&mut m, &[oxinfer::lora::LoraSpec::new(ad, 1.0)], &dir, false).unwrap();
+    let mtp = m.load_mtp(&files).unwrap();
+    let mut opts = oxinfer::qwen_mtp::MtpOptions::default();
+    opts.draft_tokens = 3;
+    oxinfer::qwen_mtp::set_device_check(true);
+    let mut d = oxinfer::qwen_mtp::MtpDecoder::new(&m, &mtp, opts);
+    let l0 = d.prefill(&prompt, 512);
+    let mut g = oxinfer::sampler::Sampler::new(0.0, 0, 1.0, 1);
+    let mut out = vec![oxinfer::sampler::argmax(&l0)];
+    d.push(out[0]);
+    while out.len() < n {
+        out.extend(d.step(&mut g, n - out.len()));
+    }
+    out.truncate(n);
+    let (rows, worst) = oxinfer::qwen_mtp::device_check_worst();
+    oxinfer::qwen_mtp::set_device_check(false);
+    assert_eq!(out, plain, "adapted MTP layer: the plain greedy tokens");
+    assert!(rows >= n / 2, "adapted MTP layer: {rows} rows ran on the device");
+    assert!(worst <= 1e-3, "adapted MTP layer: device rows differ from the CPU's by {worst:.2e}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

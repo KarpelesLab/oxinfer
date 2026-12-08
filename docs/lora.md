@@ -130,6 +130,15 @@ kernels). `tests/cuda_qwen4.rs` attaches a random rank-2 adapter (attention, Gat
 shared expert, `ple.value_proj`, experts' gate / up and down) to the tiny Qwen4 and checks
 one-token steps, multi-token passes and the prefill plan against the CPU path.
 
+The MTP layer's device plans (`QwenMtp::gpu_graph`: the dense Qwen3.5 / 3.8 layer, and
+Qwen4-Exp's) take the same side paths: the layer's own adapted modules (`mtp.fc`, its attention
+and MLP; a gate / up pair with an update runs unpaired) and the shared LM head's update. Before,
+an adapted head or MTP-layer module made the layer draft on the CPU while the verification ran
+on the device. `tests/cuda_mtp.rs` attaches a random rank-4 adapter to the tiny Qwen3.5's MTP
+layer and `tests/cuda_qwen4.rs` adds the LM head to the tiny Qwen4's adapter: with MTP drafting,
+the greedy reply is plain decoding's, and every row the layer runs on the device matches its
+CPU path's from the same cache (`qwen_mtp::set_device_check`).
+
 The strengths are read on the host before every step and written to the device (`Graph::strengths`
 by adapter switch, gain and scale), so `set_lora_strength`, a decision adapter switched per request
 or a strength of 0 changes nothing in the plan. At strength 0 the side paths still run (and add
