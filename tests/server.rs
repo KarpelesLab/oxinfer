@@ -46,8 +46,15 @@ fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Stri
     (status, out)
 }
 
+/// Options from `key=value` pairs, without the API keys stored on this machine
+/// (`~/.cache/oxinfer/keys`, the default outside the library's own tests): with some there, a
+/// server is not the keyless one most tests expect. A `keys_dir` in `opts` still wins.
+fn options(opts: &str) -> anyhow::Result<ServerOptions> {
+    ServerOptions::from_pairs(&format!("keys_dir=none; {opts}"))
+}
+
 fn serve(opts: &str) -> http::Running {
-    let mut o = ServerOptions::from_pairs(opts).unwrap();
+    let mut o = options(opts).unwrap();
     o.set("listen", "127.0.0.1:0").unwrap();
     o.set("log", "0").unwrap();
     http::start(Api::new(o).unwrap()).unwrap()
@@ -341,7 +348,7 @@ fn web_auth_and_read_only() {
     s.stop().unwrap();
     // A non-loopback listener without a key: the management API reads, but changes nothing
     // (through the API itself: no socket is bound).
-    let mut o = ServerOptions::from_pairs(&format!("web=1; log=0; listen=0.0.0.0:0; cache_dir={}", cache.display())).unwrap();
+    let mut o = options(&format!("web=1; log=0; listen=0.0.0.0:0; cache_dir={}", cache.display())).unwrap();
     o.set("workers", "2").unwrap();
     let api = Api::new(o).unwrap();
     assert!(api.web_read_only());
@@ -401,7 +408,7 @@ fn web_update_check_and_update() {
     let newer = release_feed(&dir, "newer.json", "v999.0.0", Some("http://127.0.0.1:9/oxinfer.tar.gz"));
     let older = release_feed(&dir, "older.json", "v0.0.1", None);
     let api_with = |extra: &str| {
-        let o = ServerOptions::from_pairs(&format!("web=1; log=0; cache_dir={}; {extra}", cache.display())).unwrap();
+        let o = options(&format!("web=1; log=0; cache_dir={}; {extra}", cache.display())).unwrap();
         Api::new(o).unwrap()
     };
     let post = || oxinfer::server::ApiRequest::post_json("/api/web/update", "{}");
@@ -2442,7 +2449,7 @@ fn status_page_and_prompt_cache() {
     s.stop().unwrap();
 
     // A non-loopback listener without a key: the status reads, the actions are refused.
-    let o = ServerOptions::from_pairs(&format!("web=1; log=0; listen=0.0.0.0:0; prompt_cache={}", pc.display())).unwrap();
+    let o = options(&format!("web=1; log=0; listen=0.0.0.0:0; prompt_cache={}", pc.display())).unwrap();
     let api = Api::new(o).unwrap();
     let get = oxinfer::server::ApiRequest::new("GET", "/api/web/activity", None, vec![]);
     assert_eq!(api.handle(&get).collect().status, 200);
@@ -3050,7 +3057,7 @@ fn profiles_log_episodes_take_outcomes_and_switch_adapters() {
     let (st, _) = request(off.addr(), "GET", "/v1/episodes", "");
     assert_eq!(st, 404);
     off.stop().unwrap();
-    let mut o = ServerOptions::from_pairs(&spec("")).unwrap();
+    let mut o = options(&spec("")).unwrap();
     o.set("listen", "0.0.0.0:1").unwrap();
     o.set("log", "0").unwrap();
     let api = Api::new(o).unwrap();
