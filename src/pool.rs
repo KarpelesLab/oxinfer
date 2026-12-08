@@ -421,14 +421,19 @@ pub fn set_decode_threads(n: usize) {
 }
 
 /// The threads the regions of a [`decode_scope`] use with a pool of `threads`: those set by
-/// [`set_decode_threads`] or `OXINFER_DECODE_THREADS`, else all but two from 12 threads on.
+/// [`set_decode_threads`] or `OXINFER_DECODE_THREADS`, else all but two from 12 threads on, and
+/// no more than the performance cores where a minority of the cores are efficiency cores.
 ///
 /// A one-token step is about a hundred short regions bound by memory bandwidth, and on a machine
 /// that also runs other work, one of all-the-cores' threads losing its core in the middle of a
 /// region holds the region up. On an 18-core M5 Max shared with other jobs (Llama 3.2 1B Q8_0),
 /// 16 threads decoded about 2% faster than 18 on average over seven comparisons (from 1.4% slower
 /// to 4.9% faster); the fastest count moved between 12 and 18 with the load, and a tuner
-/// choosing among 12-18 by measured step times was too noisy to beat the fixed choice.
+/// choosing among 12-18 by measured step times was too noisy to beat the fixed choice. On an M3
+/// Ultra (24 performance and 8 efficiency cores, otherwise idle), a region's share on an
+/// efficiency core finishes last: 30 threads decoded MiniCPM5-15B-A2.5B Q4_K_M at 93 tok/s,
+/// Qwen3-8B Q4_K_M at 41, Cohere Transcribe's decoder 785 tokens in 2.69 s; 24 threads (16 to 24
+/// alike) at 106, 45 and in 1.81 s; 26 or 28 threads at 97.
 pub fn decode_threads(threads: usize) -> usize {
     let mut n = DECODE_THREADS.load(Relaxed);
     if n == usize::MAX {
@@ -439,7 +444,11 @@ pub fn decode_threads(threads: usize) -> usize {
         DECODE_THREADS.store(n, Relaxed);
     }
     match n {
-        0 if threads >= 12 => threads - 2,
+        0 if threads >= 12 => {
+            static CORES: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+            let &(p, e) = CORES.get_or_init(cpu_cores);
+            if e > 0 && e < p && p < threads - 2 { p } else { threads - 2 }
+        }
         0 => threads,
         n => n.min(threads),
     }

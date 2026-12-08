@@ -2574,6 +2574,25 @@ against 11 ms for a step, the cost-aware policy drafts in a few rounds only (6 o
 code prompt) and still loses about 9%, and `--mtp-fixed` gives 71 (code, 2.7 tokens per pass)
 and 49 tok/s (prose).
 
+#### CPU decode threads on the M3 Ultra (December 2026)
+
+One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
+pool's from 12 on (tuned on an M5 Max, whose 18 cores are all fast ones). On the M3 Ultra (24
+performance and 8 efficiency cores, pool of 32) that was 30, so every region waited for its
+shares on the efficiency cores. The default now stops at the performance cores where a minority
+of the cores are efficiency cores (Apple's `hw.perflevel0/1`; elsewhere unchanged). Same Mac,
+otherwise idle, `parity_bench device=cpu tg=64 lookup=0 draft=none`, best of 2,
+`OXINFER_DECODE_THREADS` = 30 (the old default) / 16-24 / 26-28:
+
+| | 30 threads | 16 / 20 / 22 / 24 | 26 / 28 |
+|---|---|---|---|
+| MiniCPM5-15B-A2.5B Q4_K_M | 93.3, 93.6 | 105.5 / 105.7 / 105.4 / 105.8, 106.0 | 97.0 / 96.6 |
+| Qwen3-8B Q4_K_M | 41.2 | 45.4 (24) | |
+| Cohere Transcribe 2 decoder (785 tokens, s) | 2.69 | 1.81 (16 and 24) | |
+
+The Cohere Transcribe decoder did not use the decode threads at all before (all 32); it does
+now ([cohere-transcribe.md](cohere-transcribe.md)).
+
 #### CPU prefill GEMMs (November 2026)
 
 CPU prefill matmuls (more than `decode_max_tokens` tokens; decoding is unchanged) pick their
