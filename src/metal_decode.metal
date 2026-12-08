@@ -2580,12 +2580,13 @@ kernel void dec_topk(device const float* logits [[buffer(0)]], device float* sel
     // Sigmoid routing (p.z == 2): chosen by sigmoid(logit) + bias (`scale[0 .. n]`).
     if (p.z == 2 && tid < n) v = 1.0f / (1.0f + exp(-v)) + scale[tid];
     uint nsg = (nt + 31) / 32;
-    if (p.w == 0 && k <= 32 && nsg * k <= 64) {
+    if (p.w == 0 && k <= 32 && nsg * k <= 128) {
         // Each SIMD-group's own top k (no threadgroup barrier), then SIMD-group 0 picks the k
-        // best of those candidates: the same picks in the same order (of finite logits: the
-        // global top k are among their SIMD-groups' top k), one barrier instead of 2 k.
-        threadgroup float cv[64];
-        threadgroup uint ci[64];
+        // best of those candidates (up to 4 a lane): the same picks in the same order (of finite
+        // logits: the global top k are among their SIMD-groups' top k), one barrier instead of
+        // 2 k.
+        threadgroup float cv[128];
+        threadgroup uint ci[128];
         float lv = -INFINITY;
         uint li = 0xffffffffu;
         for (uint j = 0; j < k; j++) {
@@ -2597,13 +2598,19 @@ kernel void dec_topk(device const float* logits [[buffer(0)]], device float* sel
         if (lane < k) { cv[sg * k + lane] = lv; ci[sg * k + lane] = li; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint nc = nsg * k;
-        float a0 = lane < nc ? cv[lane] : -INFINITY, a1 = lane + 32 < nc ? cv[lane + 32] : -INFINITY;
-        uint i0 = lane < nc ? ci[lane] : 0xffffffffu, i1 = lane + 32 < nc ? ci[lane + 32] : 0xffffffffu;
+        float a[4];
+        uint ia[4];
+        for (uint q = 0; q < 4; q++) {
+            uint c = lane + 32 * q;
+            a[q] = c < nc ? cv[c] : -INFINITY;
+            ia[q] = c < nc ? ci[c] : 0xffffffffu;
+        }
         for (uint j = 0; j < k && sg == 0; j++) {
-            float m = simd_max(max(a0, a1));
-            uint idx = simd_min(min(a0 == m ? i0 : 0xffffffffu, a1 == m ? i1 : 0xffffffffu));
-            if (i0 == idx) a0 = -INFINITY;
-            if (i1 == idx) a1 = -INFINITY;
+            float m = simd_max(max(max(a[0], a[1]), max(a[2], a[3])));
+            uint lo = 0xffffffffu;
+            for (uint q = 0; q < 4; q++) lo = min(lo, a[q] == m ? ia[q] : 0xffffffffu);
+            uint idx = simd_min(lo);
+            for (uint q = 0; q < 4; q++) if (ia[q] == idx) a[q] = -INFINITY;
             if (tid == 0) { sel[j] = as_type<float>(idx); chosen[j] = m; }
         }
     } else for (uint j = 0; j < k; j++) {

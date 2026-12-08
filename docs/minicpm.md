@@ -121,12 +121,38 @@ drafting (on by default) gives 1.1-1.4 tokens per forward on chat answers. The b
 CUDA is half the Q4_K_M file's (GGUF experts have tiled copies for the GPU's GEMMs; where the
 bf16 experts' prompt time goes was not profiled).
 
+### Metal (M3 Ultra)
+
+Mac Studio, M3 Ultra (80-core GPU, 96 GB, no GPU matrix units), macOS 27.2.1, otherwise idle
+(load average under 2; the user's server idle), `parity_bench` under `caffeinate -d -i -u`
+(`lookup=0 draft=none`), best of 3 after a warm-up pass. Whole decode steps and prompts run on
+the GPU plans (the same graph as CUDA's; `dec_topk`'s sigmoid mode). The GGUF's greedy text is
+coherent and the GPU step agrees with the CPU's (`OXINFER_GPU_DECODE_CHECK=1`: the same top token
+at every step, KL 3e-8 to 2.2e-3, the CPU's int8 activations against the GPU's f32).
+
+| checkpoint | pp512 | pp4096 | tg128 |
+|---|---|---|---|
+| Q4_K_M GGUF | 3029 | 3007 | 194.4 -> 203.5 (`dec_topk`, below) |
+
+llama.cpp (the Homebrew build 5780 on that Mac) does not know `minicpm5_moe`. Where the
+Q4_K_M step goes (`OXINFER_DEC_ONLY`, 5.1 ms a token before the change below): the dense
+matvecs (attention, shared expert, the 130,560-row head) 1.9 ms, the routed experts with their
+routing 2.2 ms, attention 0.27, norms / GLUs / RoPE 0.38; 1.54 GB a token is 300-310 GB/s. The
+prompt's GEMMs run at 19-22 TFLOP/s (the SIMD-group half GEMMs' rate on this GPU); at 4096
+tokens attention over the second 2048-token chunk is a third of that chunk's 760 ms.
+
+- **`dec_topk` with 160 experts, 16 chosen** (`metal_decode.metal`): the one-barrier path (each
+  SIMD-group's own top k, then SIMD-group 0 picks from the candidates) took at most 64
+  candidates, so MiniCPM5's 5 SIMD-groups x 16 fell back to 16 rounds of two threadgroup
+  barriers each, in every layer. The candidate stage now holds 4 a lane (128): the same picks in
+  the same order, the dumped logits of 48 greedy steps bit-identical; tg128 194.4-195.5 ->
+  201.8-203.5 tok/s (alternated twice).
+
 ## Not done
 
 - MTP / DSpark: openbmb publishes a DSpark draft (`openbmb/MiniCPM5-15B-A2.5B-DSpark`); it was
   not tried. Prompt-lookup drafting (the default) works.
-- Metal: the plan is the same graph and Metal's routing kernel has the sigmoid mode, but it was
-  not run on a Mac.
+- Metal: the bf16 checkpoint was not run on the Mac yet (the GGUF was, above).
 - The other MiniCPM5 models (`MiniCPM5-2B`, `MiniCPM5-1B`: dense) were not looked at.
 - The GPTQ, MLX and LiteRT releases are not read; of the GGUFs only Q4_K_M was run (the BF16
   and Q8_0 files take the same path).
