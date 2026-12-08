@@ -860,6 +860,10 @@ struct PfFuncs {
     qscore: F,
     qtopk: F,
     ple: F,
+    /// Gemma's sandwich-norm residual steps for every token at once (`dadd_norm_t`), and norms
+    /// of several rows a token (heads) for every token at once (`dnorm_rt`).
+    add_norm: F,
+    norm_rt: F,
     /// The routed experts grouped by expert ([`CudaPlan::launch_gx_gemm`]), None when the plan
     /// has no GGUF experts or `OXINFER_CUDA_MOE_GEMM=0`.
     gx: Option<GxBufs>,
@@ -2528,18 +2532,30 @@ impl CudaBackend {
         // tokens in one launch (`launch_pf`), not token by token.
         let batched = |op: &COp| match op {
             COp::Gmv { w2: None, .. }
-            | COp::Norm { rows: 1, .. }
+            | COp::Norm { .. }
             | COp::Glu { .. }
             | COp::Ew { .. }
             | COp::QkRope { .. }
             | COp::GdnConv { .. }
-            | COp::GdnRule { .. } => true,
-            COp::Attn { fa, ft, p, .. } => (!fa.is_null() || !ft.is_null()) && p.block == 0,
+            | COp::GdnRule { .. }
+            | COp::AddNorm { .. }
+            | COp::PleGate { .. }
+            | COp::Topk { .. }
+            | COp::QsaKey { .. }
+            | COp::QsaSel { .. }
+            | COp::GExperts { .. } => true,
+            // (A prefill plan's only `Mv` is a router: `dmv_f32_t`.)
+            COp::Mv { fk: None, .. } => true,
+            COp::Attn { fa, ft, p, .. } => (!fa.is_null() || !ft.is_null()) && (p.block == 0 || (p.block == 4 && !ft.is_null())),
             _ => false,
         };
-        if pf && quant.get() && !ops.iter().all(batched) {
+        if pf
+            && quant.get()
+            && let Some(op) = ops.iter().find(|op| !batched(op))
+        {
             debug(&format!(
-                "plan of {tokens} token(s) declined: an op without a kernel over a step's tokens"
+                "plan of {tokens} token(s) declined: an op without a kernel over a step's tokens ({})",
+                op.describe()
             ));
             free(&owned);
             return None;
@@ -2825,6 +2841,8 @@ impl CudaBackend {
                     qscore: self.func("dqsa_score_t")?,
                     qtopk: self.func("dqsa_topk_t")?,
                     ple: self.func("dple_gate_t")?,
+                    add_norm: self.func("dadd_norm_t")?,
+                    norm_rt: self.func("dnorm_rt")?,
                     gx: match gx_offs {
                         Some(o) => Some(GxBufs {
                             plan: self.func("dgx_plan")?,
@@ -3820,6 +3838,40 @@ impl CudaPlan<'_> {
             COp::PleGate { k, q, v, out, n, hc, .. } => {
                 let (ka, qa, va, oa, ks, qs, vs, os) = (k.a, q.a, v.a, out.a, st(k), st(q), st(v), st(out));
                 be.launch(pf.ple, (hc, tt), 256, &mut args![ka, qa, va, oa, n, ks, qs, vs, os])
+            }
+            COp::Norm {
+                x,
+                out,
+                w,
+                p,
+                rows,
+                threads,
+                ..
+            } if rows > 1 => {
+                // Rows (heads) of each token: grid (rows, tokens), rows `p.x_stride` apart.
+                let (xa, oa, wa, xts, ots) = (x.a, out.a, w.a, st(x), st(out));
+                be.launch(pf.norm_rt, (rows, tt), threads, &mut args![xa, oa, wa, p, xts, ots])
+            }
+            COp::AddNorm {
+                y,
+                x,
+                out,
+                wy,
+                wn,
+                n,
+                eps,
+                scale,
+                has_next,
+                threads,
+                ..
+            } => {
+                let (ya, xa, oa, wy, wn, ys, xs, os) = (y.a, x.a, out.a, wy.a, wn.a, st(y), st(x), st(out));
+                be.launch(
+                    pf.add_norm,
+                    (tt, 1),
+                    threads,
+                    &mut args![ya, xa, oa, wy, wn, n, eps, scale, has_next, ys, xs, os],
+                )
             }
             COp::GdnConv {
                 x,

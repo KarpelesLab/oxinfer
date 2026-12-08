@@ -568,7 +568,7 @@ extern "C" __global__ void dgx_combine(const float* d, const int* inv, float* y,
 
 // ---- RMSNorm of rows of n: out (+)= x' * rsqrt(mean(x'^2) + eps) * w, x' = x * pre. A block per row.
 struct DNP { unsigned int n; float eps; unsigned int has_w; unsigned int add; unsigned int x_stride; unsigned int o_stride; float pre; unsigned int _p; };
-extern "C" __global__ void dnorm(const float* x, float* out, const float* w, DNP p) {
+__device__ __forceinline__ void dnorm_body(const float* x, float* out, const float* w, DNP p) {
     __shared__ float red[32];
     const float* xr = x + (size_t)blockIdx.x * p.x_stride;
     float* o = out + (size_t)blockIdx.x * p.o_stride;
@@ -580,6 +580,12 @@ extern "C" __global__ void dnorm(const float* x, float* out, const float* w, DNP
         if (p.has_w) v *= w[i];
         if (p.add) o[i] += v; else o[i] = v;
     }
+}
+extern "C" __global__ void dnorm(const float* x, float* out, const float* w, DNP p) { dnorm_body(x, out, w, p); }
+// `dnorm` of rows per token (grid (rows, tokens)) for every token of a step: token j's rows from
+// x + j xts and out + j ots, each row's arithmetic the one-token kernel's.
+extern "C" __global__ void dnorm_rt(const float* x, float* out, const float* w, DNP p, unsigned int xts, unsigned int ots) {
+    dnorm_body(x + (size_t)blockIdx.y * xts, out + (size_t)blockIdx.y * ots, w, p);
 }
 
 // The f16 rows of the fast GEMMs' inputs: v times the GEMM's input scale `sc` (a power of two, 1
@@ -620,8 +626,8 @@ extern "C" __global__ void dnorm_h(const float* x, float* out, const float* w, D
 }
 
 // ---- x = (x + rmsnorm(y) * wy) * scale, then with has_next out = rmsnorm(x) * wn. One block.
-extern "C" __global__ void dadd_norm(const float* y, float* x, float* out, const float* wy, const float* wn, unsigned int n, float eps,
-                                     float scale, unsigned int has_next) {
+__device__ __forceinline__ void dadd_norm_body(const float* y, float* x, float* out, const float* wy, const float* wn, unsigned int n,
+                                               float eps, float scale, unsigned int has_next) {
     __shared__ float red[32];
     float s = 0.f;
     for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) s += y[i] * y[i];
@@ -635,6 +641,17 @@ extern "C" __global__ void dadd_norm(const float* y, float* x, float* out, const
     if (!has_next) return;
     float k2 = rsqrtf(dblock_sum(s2, red) / (float)n + eps);
     for (unsigned int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] * k2 * wn[i];
+}
+extern "C" __global__ void dadd_norm(const float* y, float* x, float* out, const float* wy, const float* wn, unsigned int n, float eps,
+                                     float scale, unsigned int has_next) {
+    dadd_norm_body(y, x, out, wy, wn, n, eps, scale, has_next);
+}
+// `dadd_norm` for every token of a step: block j takes token j (y, x and out rows `ys`, `xs` and
+// `os` floats apart), each token's arithmetic the one-token kernel's.
+extern "C" __global__ void dadd_norm_t(const float* y, float* x, float* out, const float* wy, const float* wn, unsigned int n, float eps,
+                                       float scale, unsigned int has_next, unsigned int ys, unsigned int xs, unsigned int os) {
+    size_t t = blockIdx.x;
+    dadd_norm_body(y + t * ys, x + t * xs, out + t * os, wy, wn, n, eps, scale, has_next);
 }
 
 // ---- Attention inputs of the token: blocks nh query heads, then nkv key heads, then nkv value

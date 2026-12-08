@@ -215,11 +215,28 @@ google/cellgemma-e4b device=cuda lookup=0 draft=none`, warm, best of 3, tok/s:
 | | pp512 | pp4096 | tg128 |
 |---|---:|---:|---:|
 | before | 134 | 134 | 24.2 |
-| after | **1493** | **994** | 24.2 |
+| inputs past f16's range scaled | 1493 | 994 | 24.2 |
+| + the sandwich norms and the heads' norms batched (below) | **3568** | **1808** | 24.2 |
+| `quant=q8`, before | 263 | 204 | 41.3 |
+| `quant=q8`, after | **3627** | **1818** | 41.3 |
 
 Decoding reads the 9.4 GB of bf16 weights a token (about 220 GB/s here): `--quant q8` halves
 that. A 1292-token chat prompt: the last position's logits within 7.4e-3 of the CPU path's (KL
 6e-11), and the 48 greedy tokens after it the CPU's, token for token.
+
+The prefill plans then still ran two of Gemma's ops a token at a time: the sandwich norm's
+residual step (`dadd_norm`, two a layer) and the norms of several rows a token (the heads'
+query / key / value norms). They take a step's tokens in one launch now (`dadd_norm_t`,
+`dnorm_rt`, each token's arithmetic the one-token kernel's: the logits are bit-identical), and
+since every op of the graph then has such a launch, the Q8 / Q4 weights of `--quant` get a
+prefill plan too (they were declined, "an op without a kernel over a step's tokens", which
+now names the op, and their prompts ran op by op). With `--quant q8` the 1292-token prompt's
+last logits are at KL 2.9e-7 from the CPU path's on the same weights, the same top token.
+
+The K562 MYC prediction (4484 prompt tokens, `--perturb k562 --knockdown MYC`, the CLI's
+whole prefill including the plan's build and its first steps' rescaling): 30.1 s (149 tok/s)
+before, 7.3 s (616 tok/s) with the range scaling alone; its list decodes at 22.4 tok/s (36
+tok/s with `--quant q8`).
 
 **Metal (M3 Ultra, December 9).** Mac Studio, M3 Ultra (80-core GPU, 96 GB), otherwise idle,
 under `caffeinate -d -i -u`: whole prompts and decoding steps on the GPU plans (Gemma 4 E4B's,

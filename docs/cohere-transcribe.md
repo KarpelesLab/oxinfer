@@ -162,10 +162,28 @@ A chunk of ~400 positions takes ~185 ms on the GPU: the GEMMs ~120 ms (2.0 G wei
 (`OXINFER_COHERE_SKIP`), the other kernels ~25. Encoding the next chunk on a thread while the
 host decodes the current one (tried) gained nothing: the decoder's threads lost what the overlap saved.
 
+### DGX Spark (GB10)
+
+One DGX Spark (GB10, sm_121, 20 Arm cores), December 9, the machine's cluster server idle; 321.3
+s of English (the two English clips repeated to 11 chunks), `--device cuda --language en`, three
+runs: encoder 6.17-6.42 s, decoder 2.87-3.03 s (882 tokens), total 9.13-9.53 s (33.7-35.2x real
+time); `--device cpu` 18.8 s (17x). Where a chunk of ~400 positions goes on CUDA (an encoder
+timing per section, 0.53 s a chunk once the weights are up): the two half feed-forwards 0.27
+s, attention on the CPU 0.11 s (0.085 s on the prefill attention's NEON tiles: tried, not kept
+alone), the convolution module 0.065 s, the attention's projections 0.05 s, the subsampling
+0.05 s. Of the matrix products' time, the GEMMs themselves are about a third (`nsys`: 1.54 s of
+the 11 chunks, at ~18 TFLOP/s), synchronization, copies and the host's work between them the
+rest; the CPU's element-wise passes and attention about as much again. The first chunk also
+uploads the 4.3 GB of weights (+0.4 s). 20 threads are fastest (10: 10.4 s, 14: 10.35 s). The
+decoder's 3.4 ms a token is about the CPU's bandwidth over its 264 MB of bf16 weights.
+
 Not done:
 
-- **A device-resident encoder** for CUDA: the GPU does the matrix products in about 0.6 s of
-  the 6.7 s above; copies and the CPU parts take the rest. (Metal has one, above.)
+- **A device-resident encoder** for CUDA (`crate::gpu::cohere`, as Metal's above): the GPU does
+  the matrix products in about 0.6 s of the 6.7 s above; copies and the CPU parts take the rest.
+  On a DGX Spark the encoder is 6.2 of 9.1-9.5 s (above).
+- **Batching the chunks of a long recording**: the decoder's weights are read once a token per
+  chunk; decoding the chunks together would read them once per step for all of them.
 - **The decoder on the device**: its steps run on the CPU (2.3 ms a token on the M3 Ultra).
 - **Chunks in one encoder pass**: more rows per GEMM (larger tiles, fewer weight reads) and
   fewer barriers.
