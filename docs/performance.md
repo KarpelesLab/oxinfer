@@ -2579,6 +2579,50 @@ Round 2 (December 9, [qwen4.md](qwen4.md#metal)): the multi-token matvecs are ch
 4-token verification pass takes 22 ms instead of 30: `--mtp` 83.6 -> 102-108 tok/s,
 `--mtp --mtp-fixed` 94.6 -> 124 (code prompt, UD-Q4_K_M), plain decoding 99.
 
+#### Metal round 2 on the M3 Ultra (December 9)
+
+The same Mac, otherwise idle, under `caffeinate -d -i -u`; "before" is master before the round
+(`50b94ae`), alternated run by run. Details in each model's page.
+
+| | before | after |
+|---|---|---|
+| Qwen4-35B-A3B UD-Q4_K_M, tg128 (`parity_bench`) | 99.2-99.8 | 102.6-103.3 |
+| the same, IQ2_S | 106.5-108.2 | 109.7-109.9 |
+| UD-Q4_K_M `--mtp` (cost-aware), code prompt | 83.5-83.7 | 130.9-134.3 |
+| UD-Q4_K_M `--mtp --mtp-fixed`, code prompt | 94.5-94.7 | 137.4-140.3 |
+| UD-Q4_K_M `--mtp --exact-verify`, code prompt | 107.4 | 125.5-127.6 |
+| Inkling-2-Mini AD-Q4_K pp512 / pp2048 / tg128 | 172 / 195 / 80.8 | 1167 / 1100 / 80.4 |
+| Cohere Transcribe, 285.6 s of English (real time) | 104x (2.74 s) | 126-127x (2.25-2.27 s) |
+
+- [qwen4.md](qwen4.md#metal): multi-token matvecs by GPU class (`metal::GpuClass`), the
+  hyper-connection writes with the next read's norms in one kernel, multi-token plans taking the
+  one-kernel reads.
+- [inkling.md](inkling.md#speed): prefill passes on GPUs without matrix units.
+- [cohere-transcribe.md](cohere-transcribe.md#metal-whole-encoder-passes): the decoder's steps on
+  the GPU.
+- baidu/Unlimited-SVG (bf16), a 512 x 512 picture of flat shapes (1057 image tokens): image
+  encoder 2.77 s, prompt 2842 tok/s, 174 tokens at 104-110 tok/s, 5.9 s in all; the SAM / CLIP
+  encoder (per-op GPU matmuls, the rest on the CPU) is half the time. Amazon's Ergo (626 GB)
+  does not fit this Mac and was not run.
+
+What is left on this GPU:
+
+- **Qwen4 prefill** (a 553-token step, `OXINFER_PF_PROFILE`, op by op: 349 ms): the routed
+  experts' grouped GEMMs 110 ms at ~10 TFLOP/s (about 17 rows an expert: each expert's weights
+  read for few rows), the hyper-connections' 256 x 8192 down projections 32 ms at 5.8 TFLOP/s (4
+  output tiles: a split over K would fill the GPU), the 8192 x 256 up projections 13 ms, Gated
+  DeltaNet's rule 33 ms (token by token), the dense GEMMs at 15-17 TFLOP/s.
+- **Qwen4 decoding**: 601 stages a step; the Gated DeltaNet conv into its rule or the projection
+  before it, the MoE router's top-k into the experts, the shared expert's down projection with
+  the routed experts' sum.
+- **MTP**: the 4-token pass (18-19 ms against ~10 for a token) spends 9 ms in matvecs and 5 in
+  the routed experts (each token's own 8 read for it); on prose (a third of the drafts
+  accepted) `--mtp` stays ~17% under plain decoding.
+- **Cohere**: a decoder step's ~13 stages a layer (4 ms with 9 rows), the cross-attention keys on
+  the host (0.1 s), the encoder's chunks one pass each (1.65 s).
+- A newer llama.cpp was not built (no CMake on the machine); the Homebrew build does not load
+  `qwen4exp` or Inkling-2.
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
