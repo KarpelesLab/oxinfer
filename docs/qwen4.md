@@ -372,6 +372,54 @@ Agreement with the CPU path, same machine:
   0.057 on the CPU), top-10 log-probabilities within 2.05. As large as oxinfer against itself
   through its other kernel path (above).
 
+### DGX Spark (GB10)
+
+One DGX Spark (GB10, sm_121, 121 GiB of unified memory, driver 580.173.02), December 9, the
+machine's cluster server idle (GPU at 0%, GLM not loaded); UD-Q4_K_M, the file in the page cache.
+`parity_bench ... device=cuda lookup=0 draft=none mtp=0`, warm, best of 3, the `ci` profile (no
+LTO); "before" is master `c8c79a2` built on the machine, each row adds a change. tok/s:
+
+| | pp512 | pp4096 | tg128 |
+|---|---:|---:|---:|
+| before | 284 | 258 | 52.4 |
+| routed experts grouped by expert, routers and top-k batched (MiniCPM5's page) | 772 | 592 | 51.9 |
+| QSA keys, scores, selection, sparse attention and the n-gram gate batched | **894** | **938** | 52.5 |
+| ISTA-DASLab GSQ-RCO `:IQ2_S` (13.4 GB), before | 328 | 294 | 65.9 |
+| `:IQ2_S`, after all three | **768** | **747** | 67.5 |
+
+(The `:IQ2_S` rows ran with unsloth's n-gram table, the UD-Q4_K_M build's second file, linked as
+its second part: the release's Q8_0 table, 21.8 GB, had not finished downloading. A token reads
+16 of its rows on the host; the table's format does not change the device's work.)
+
+- A prefill plan launched QSA's ops (the pooled keys, the block scores and their top-k, the
+  sparse attention over the selected blocks) and the n-gram gate once per token: 123,520
+  launches of each for a 4096-token prompt, 55% of its device time once the experts were
+  grouped. They now take a step's tokens at once (the multi-token plans' `dqsa_key_t`,
+  `dqsa_score_t`, `dqsa_topk_t`, `dple_gate_t`; the sparse attention `dattnst_*` 32 tokens a
+  launch, as the dense attention), each token's arithmetic its one-token launch's: the 7489-token
+  prompt below gives the same last-position logits, bit for bit, with the experts per token
+  (`OXINFER_CUDA_MOE_GEMM=0`).
+- The first prompt of a process took 42.7 s for 97 tokens (the whole CLI run 47 s): the plan's
+  19.2 GB of experts went up matrix by matrix from pages of the mapped file the process had not
+  touched, about 0.4 GB/s (see [platforms](platforms.md#cuda)). They go up in one allocation
+  through page-locked buffers as on a discrete card: 1.4 s for the 19.2 GB, that prompt 2.2 s,
+  the whole run 6.2 s.
+
+A 7489-token prompt (the first 17000 bytes of [performance](performance.md) and a request to
+summarize it, `--raw`, the CLI's whole prefill including the plan's build): 73.9 s before, 11.3
+s after (24.1 s with the experts per token). Its last-position logits against the CPU path's: KL
+0.147 before, the top token a different one of a near tie (as on the RTX PRO 6000 above); 0.067
+after, the CPU's top token.
+
+Decoding is unchanged (52 tok/s, 19 ms a token): per token the Q8_0 matrices' int8 matvecs take
+11.6 ms (the Gated DeltaNet's merged projections 3.6, the Q8_0 LM head 2.3, the rest many small
+ones: 80 hyper-connection and output projections of 2048 rows, 160 of 256 rows or less, each
+10-25 us), the routed experts 5.4 ms, norms and element-wise ops 1.2 ms. About 3.1 GB a token at
+the 220 GB/s a kernel streams here leaves about 14 ms. With `--mtp` the code prompt decodes at
+76 tok/s (3.17 tokens per forward, 86% of the drafts accepted) against 51 without.
+llama.cpp's build on the machine (`6d8a888`, November 27) does not read this file
+(`unknown pre-tokenizer type: 'qwen4'`).
+
 ## Images, server
 
 The vision tower is Qwen3.5's, as in [Qwen3.8-Flash-Next](qwen-flash-next.md) (`mmproj-BF16.gguf`

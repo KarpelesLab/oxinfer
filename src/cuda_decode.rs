@@ -853,6 +853,13 @@ struct PfFuncs {
     mv_f32: F,
     mv_f32t: F,
     topk: F,
+    /// Every token of a step in one launch, each token's arithmetic its one-token launch's:
+    /// QSA's keys (`dqsa_key_t`), block scores and selection (`dqsa_score_t`, `dqsa_topk_t`),
+    /// the n-gram gate (`dple_gate_t`).
+    qkey: F,
+    qscore: F,
+    qtopk: F,
+    ple: F,
     /// The routed experts grouped by expert ([`CudaPlan::launch_gx_gemm`]), None when the plan
     /// has no GGUF experts or `OXINFER_CUDA_MOE_GEMM=0`.
     gx: Option<GxBufs>,
@@ -1944,9 +1951,19 @@ impl CudaBackend {
                         {
                             return None;
                         }
-                        // (Prefill plans: a launch per token, the partials of one; multi-token
-                        // plans: every token's in one launch, `dattnst_*`.)
-                        part_floats = part_floats.max(nh * ATTN_SPLIT * (hd + 2) * if mt && !pf { tokens } else { 1 });
+                        // (Prefill plans: `PF_ATTN` tokens a launch, `dattnst_*`; multi-token
+                        // plans: every token's in one launch.)
+                        part_floats = part_floats.max(
+                            nh * ATTN_SPLIT
+                                * (hd + 2)
+                                * if pf {
+                                    PF_ATTN
+                                } else if mt {
+                                    tokens
+                                } else {
+                                    1
+                                },
+                        );
                         let rep = nh / nkv;
                         let grp = [8, 4, 2, 1]
                             .into_iter()
@@ -1954,8 +1971,7 @@ impl CudaBackend {
                             .unwrap_or(1);
                         ops.push(COp::Attn {
                             f: self.func(&format!("dattns_{d}_{grp}"))?,
-                            // (Prefill plans do not take it: `p.block` is not 0.)
-                            ft: if mt && !pf {
+                            ft: if mt {
                                 self.func(&format!("dattnst_{d}_{grp}"))?
                             } else {
                                 std::ptr::null_mut()
@@ -2373,6 +2389,72 @@ impl CudaBackend {
                         }
                         let (all, r) = self.upload_all(&groups)?;
                         cached.push(r);
+                        // Prefill plans: bf16 experts as the ggml BF16 format (2 bytes a value),
+                        // so that a step takes them grouped by expert as the GGUF ones
+                        // (`COp::GExperts`, [`CudaPlan::launch_gx_gemm`]).
+                        if pf
+                            && fg == "bf"
+                            && fd == "bf"
+                            && ex.lora.is_none()
+                            && n <= 1024
+                            && ex.k <= 64
+                            && let Some(kb) = self.gg_kernels(crate::ggml::GgmlType::BF16)
+                            && !kb.mvx.is_null()
+                            && !kb.mvxs.is_null()
+                            && !kb.gemmi.is_null()
+                        {
+                            let mut tab = |ws: &[CudaWeight], n_in: usize| -> Option<u64> {
+                                let t: Vec<Wg> = ws
+                                    .iter()
+                                    .map(|cw| Wg {
+                                        q: cw.data,
+                                        rb: 2 * n_in as u64,
+                                        f: 1.0,
+                                        sr: 1,
+                                        sc: 1,
+                                        ncb: 1,
+                                        ..Wg::default()
+                                    })
+                                    .collect();
+                                let p = self.upload_bytes(t.as_ptr() as *const u8, std::mem::size_of_val(&t[..]))?;
+                                owned.push(p);
+                                Some(p)
+                            };
+                            let tab_g = tab(&all[0], ex.h)?;
+                            let tab_d = tab(&all[1], ex.inter)?;
+                            let tab_u = match all.get(2) {
+                                Some(u) => tab(u, ex.h)?,
+                                None => tab_g,
+                            };
+                            ops.push(COp::GExperts {
+                                pair: kb.mvx,
+                                sum: kb.mvxs,
+                                tab_g,
+                                tab_u,
+                                tab_d,
+                                x: byte(ex.x),
+                                act: byte(ex.act),
+                                y: byte(ex.y),
+                                sel: byte(ex.sel),
+                                h: ex.h as u32,
+                                inter: ex.inter as u32,
+                                k: ex.k as u32,
+                                r2off: if ex.up.is_some() { 0 } else { ex.inter as u32 },
+                                gelu: ex.gelu as u32,
+                                add: ex.add as u32,
+                                gpair: std::ptr::null_mut(),
+                                gemm_g: kb.gemmi,
+                                gemm_d: kb.gemmi,
+                                ne: n as u32,
+                            });
+                            let rows = tokens * ex.k;
+                            gx_need.0 = gx_need.0.max(rows);
+                            gx_need.1 = gx_need.1.max(rows * 2 * ex.inter);
+                            gx_need.2 = gx_need.2.max(rows * ex.inter);
+                            gx_need.3 = gx_need.3.max(rows * ex.h);
+                            gx_need.4 = gx_need.4.max(rows.div_ceil(64) + n);
+                            continue;
+                        }
                         let mut tab = |ws: &[CudaWeight]| -> Option<u64> {
                             let t: Vec<Dw> = ws.iter().map(Dw::of).collect();
                             let p = self.upload_bytes(t.as_ptr() as *const u8, std::mem::size_of_val(&t[..]))?;
@@ -2739,6 +2821,10 @@ impl CudaBackend {
                     mv_f32: self.func("dmv_f32")?,
                     mv_f32t: self.func("dmv_f32_t")?,
                     topk: self.func("dtopk_t")?,
+                    qkey: self.func("dqsa_key_t")?,
+                    qscore: self.func("dqsa_score_t")?,
+                    qtopk: self.func("dqsa_topk_t")?,
+                    ple: self.func("dple_gate_t")?,
                     gx: match gx_offs {
                         Some(o) => Some(GxBufs {
                             plan: self.func("dgx_plan")?,
@@ -3673,20 +3759,67 @@ impl CudaPlan<'_> {
                 p,
                 grp,
                 hd,
+                idx,
                 ..
-            } if !ft.is_null() && p.block == 0 => {
+            } if !ft.is_null() && (p.block == 0 || p.block == 4) => {
                 let m = &slot.kv[kv];
-                let (qs, os, gs, part) = (st(q), st(out), st(gate), self.part);
+                let (qs, os, gs, is, part) = (st(q), st(out), st(gate), st(idx), self.part);
                 (0..t).step_by(PF_ATTN).all(|j0| {
                     let nb = (t - j0).min(PF_ATTN) as u32;
                     let (qa, oa, ga, sp) = (q.at(j0), out.at(j0), gate.at(j0), self.sp + 16 * j0 as u64);
-                    be.launch3(
-                        ft,
-                        (p.nh / grp, ATTN_SPLIT as u32, nb),
-                        256,
-                        &mut args![qa, m.k, m.v, oa, ga, part, sp, p, qs, os, gs],
-                    ) && be.launch(pf.combine, (p.nh, nb), 256, &mut args![part, oa, ga, sp, p, hd, os, gs])
+                    (if p.block == 4 {
+                        // QSA's sparse attention over each token's selected blocks.
+                        let ia = idx.at(j0);
+                        be.launch3(
+                            ft,
+                            (p.nh / grp, ATTN_SPLIT as u32, nb),
+                            256,
+                            &mut args![qa, m.k, m.v, oa, ga, part, sp, p, ia, qs, os, gs, is],
+                        )
+                    } else {
+                        be.launch3(
+                            ft,
+                            (p.nh / grp, ATTN_SPLIT as u32, nb),
+                            256,
+                            &mut args![qa, m.k, m.v, oa, ga, part, sp, p, qs, os, gs],
+                        )
+                    }) && be.launch(pf.combine, (p.nh, nb), 256, &mut args![part, oa, ga, sp, p, hd, os, gs])
                 })
+            }
+            COp::QsaKey {
+                k,
+                kv,
+                kout,
+                vout,
+                w,
+                cs,
+                p,
+                ..
+            } => {
+                let (m, sp) = (&slot.kv[kv], self.sp);
+                let (ka, kc, vc, ko, vo, wa, ca, ks, os, css) = (k.a, m.k, m.v, kout.a, vout.a, w.a, cs.a, st(k), st(kout), st(cs));
+                be.launch(pf.qkey, (1, tt), p.d, &mut args![ka, kc, vc, ko, vo, wa, ca, sp, p, ks, os, css])
+            }
+            COp::QsaSel {
+                q,
+                kv,
+                w,
+                cs,
+                scores,
+                sel,
+                p,
+                blocks,
+                ..
+            } => {
+                let (vc, sp) = (slot.kv[kv].v, self.sp);
+                let (qa, wa, ca, sa, la, qs, ss, css, ls, top, r) =
+                    (q.a, w.a, cs.a, scores.a, sel.a, st(q), st(scores), st(cs), st(sel), p.top, p.r);
+                be.launch(pf.qscore, (blocks, tt), 256, &mut args![qa, vc, wa, sa, ca, sp, p, qs, ss, css])
+                    && be.launch(pf.qtopk, (tt, 1), 1024, &mut args![sa, la, sp, top, r, ss, ls])
+            }
+            COp::PleGate { k, q, v, out, n, hc, .. } => {
+                let (ka, qa, va, oa, ks, qs, vs, os) = (k.a, q.a, v.a, out.a, st(k), st(q), st(v), st(out));
+                be.launch(pf.ple, (hc, tt), 256, &mut args![ka, qa, va, oa, n, ks, qs, vs, os])
             }
             COp::GdnConv {
                 x,

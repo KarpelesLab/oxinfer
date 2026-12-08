@@ -159,6 +159,8 @@ draft=none mtp=0`, warm, best of 3, the `ci` profile (no LTO). Q4_K_M GGUF, tok/
 | before | 284 | 283 | 103 |
 | routers and top-k batched | 324 | 323 | 103 |
 | + routed experts grouped by expert | **2228** | **2600** | 103 |
+| bf16 safetensors, before | 86 | 86 | 44.6 |
+| bf16, after (the bf16 experts grouped too, below) | **1719** | **2162** | 44.8 |
 
 Before, a prefill step ran the routed experts as each token's matvecs (`mvx_K` / `mvxs_K`, the
 decode kernels): every token read its 16 experts' rows, 28 MB a layer, so a prompt was bound by
@@ -180,6 +182,12 @@ prompt position of a 700-token prompt against the CPU path's f32 GEMM (`OXINFER_
 is at KL 2.6e-3 (6.3e-3 with the per-token matvecs, 1.8e-2 for the CPU's default int8 GEMM),
 the same top token. After them a 4096-token prompt's device time is 68% the grouped GEMMs, 8%
 the dense layers' int8 GEMM, 6% attention, 4% each the routers and the combination.
+
+The bf16 checkpoint's experts (the decode plan's own bf16 kernels, `dmvx_bf_*`, a token at a
+time) go into a prefill plan as the ggml BF16 format (2 bytes a value: tables of `W` over the
+same device copies), so its prompts take the same grouped GEMMs (`gemmi_30`): 86 -> 1719 /
+2162 tok/s. The last position of the 700-token prompt against the CPU path: KL 1.2e-4 (3.7e-4
+before), the same top token. Decoding (bf16: 4.99 GB a token) is at about 220 GB/s already.
 
 ## Not done
 
