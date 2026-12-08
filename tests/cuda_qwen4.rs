@@ -46,7 +46,24 @@ fn qwen4_decodes_on_the_device() {
     let files = ModelFiles::open(&dir, true).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
     let m = QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
-    check(&m, &files, "base");
+    check(&m, &files, "base", true);
+    // A runtime LoRA adapter on the device's side paths (the matvecs' and the routed experts'),
+    // on a model loaded again (its plans are built with the adapter in them).
+    drop(m);
+    let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
+    let mut m = QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
+    let ad = tiny_qwen4_adapter(&dir);
+    let spec = oxinfer::lora::LoraSpec::new(ad, 1.0);
+    let att = oxinfer::lora::attach_specs(&mut m, &[spec], &dir, false).unwrap();
+    assert!(att[0].modules > 0, "the adapter attached nothing");
+    check(&m, &files, "LoRA", false);
+    // The adapter changes the logits (the device steps above ran its updates).
+    let mut s = m.new_session();
+    let with = m.forward(&mut s, &[1, 2, 3]);
+    att[0].set_strength(0.0).unwrap();
+    let mut s = m.new_session();
+    let without = m.forward(&mut s, &[1, 2, 3]);
+    assert!(rel(&with, &without) > 1e-2, "the adapter changes nothing");
     std::fs::remove_dir_all(&dir).unwrap();
 
     // Looped: Gated DeltaNet, Gated DeltaNet, QSA, Gated DeltaNet, QSA, Gated DeltaNet; layers 2
@@ -61,12 +78,81 @@ fn qwen4_decodes_on_the_device() {
     let mut m = QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
     m.attach_loop(&ck, &Default::default()).unwrap();
     assert_eq!(m.loop_adapter().map(|l| (l.depth, l.cd_omega())), Some((3, 0.15)));
-    check(&m, &files, "looped");
+    check(&m, &files, "looped", true);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// One-token steps, multi-token passes, the prefill plan and MTP on the device against the CPU.
-fn check(m: &QwenModel, files: &ModelFiles, what: &str) {
+fn lcg(s: &mut u64) -> f32 {
+    *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    ((*s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+}
+
+/// A random PEFT adapter (f32 safetensors) for `write_qwen4`'s model in `dir`: rank 2 on the
+/// attention's query and output, the Gated DeltaNet's z and output, the shared expert's gate and
+/// (gated) down, the n-gram block's value projection, and the routed experts (one module per
+/// expert: gate / up on the first layer, down on every layer).
+fn tiny_qwen4_adapter(dir: &std::path::Path) -> std::path::PathBuf {
+    let ad = dir.join("adapter");
+    std::fs::create_dir_all(&ad).unwrap();
+    let (h, heads, hd, nv, dv, mi, ne, e, r) = (128usize, 4usize, 64usize, 4usize, 32usize, 64usize, 4usize, 128usize, 2usize);
+    let mut seed = 5u64;
+    let mut t: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut pair = |name: String, n_out: usize, n_in: usize| {
+        let a: Vec<f32> = (0..r * n_in).map(|_| lcg(&mut seed) * 2.0 / (n_in as f32).sqrt()).collect();
+        let b: Vec<f32> = (0..n_out * r).map(|_| lcg(&mut seed) * 0.2).collect();
+        t.push((format!("base_model.model.{name}.lora_A.weight"), vec![r, n_in], a));
+        t.push((format!("base_model.model.{name}.lora_B.weight"), vec![n_out, r], b));
+    };
+    for (l, ty) in oxinfer::qwen::tiny::QWEN4_LAYERS.iter().enumerate() {
+        let p = format!("model.language_model.layers.{l}.");
+        if *ty == "full_attention" {
+            pair(format!("{p}self_attn.q_proj"), 2 * heads * hd, h);
+            pair(format!("{p}self_attn.o_proj"), h, heads * hd);
+        } else {
+            pair(format!("{p}linear_attn.in_proj_z"), nv * dv, h);
+            pair(format!("{p}linear_attn.out_proj"), h, nv * dv);
+        }
+        if l == 1 {
+            pair(format!("{p}ple.value_proj"), h, e);
+        }
+        pair(format!("{p}mlp.shared_expert.gate_proj"), mi, h);
+        pair(format!("{p}mlp.shared_expert.down_proj"), h, mi);
+        for x in 0..ne {
+            if l == 0 {
+                pair(format!("{p}mlp.experts.{x}.gate_proj"), mi, h);
+                pair(format!("{p}mlp.experts.{x}.up_proj"), mi, h);
+            }
+            pair(format!("{p}mlp.experts.{x}.down_proj"), h, mi);
+        }
+    }
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    for (name, shape, vals) in &t {
+        let start = data.len();
+        for v in vals {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        header.insert(
+            name.clone(),
+            serde_json::json!({ "dtype": "F32", "shape": shape, "data_offsets": [start, data.len()] }),
+        );
+    }
+    let mut json = serde_json::to_vec(&header).unwrap();
+    while !json.len().is_multiple_of(8) {
+        json.push(b' ');
+    }
+    let mut out = (json.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&json);
+    out.extend_from_slice(&data);
+    std::fs::write(ad.join("adapter_model.safetensors"), out).unwrap();
+    let cfg = serde_json::json!({ "peft_type": "LORA", "r": r, "lora_alpha": 2 * r, "target_modules": ["q_proj"] });
+    std::fs::write(ad.join("adapter_config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    ad
+}
+
+/// One-token steps, multi-token passes, the prefill plan and (with `mtp`) MTP on the device
+/// against the CPU.
+fn check(m: &QwenModel, files: &ModelFiles, what: &str, mtp: bool) {
     // Past the indexer's budget of 8 tokens (2 blocks of 4), across an EOS (the n-grams restart).
     let mut prompt: Vec<u32> = (0..37u32).map(|i| (i * 37 + 5) % 256).collect();
     prompt[9] = oxinfer::qwen::tiny::SPECIAL_BASE;
@@ -127,6 +213,9 @@ fn check(m: &QwenModel, files: &ModelFiles, what: &str) {
     let e = rel(&cpu_prompt, &l);
     assert!(e <= tol, "{what}: the prompt's logits differ from the CPU path's by {e:.2e}");
 
+    if !mtp {
+        return;
+    }
     // Plain decoding (the model's own choice of path) and MTP speculative decoding: the same
     // greedy tokens.
     let mut s = m.new_session();

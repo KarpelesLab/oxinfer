@@ -1158,6 +1158,20 @@ struct ExpGb<'s, 'f> {
 
 type GView = crate::gpu::decode::View;
 
+/// After the linear op of `l` (input `x`, output `y`): its runtime LoRA updates, if any (None
+/// when the device cannot take them).
+fn lora_after<'s>(g: &mut crate::gpu::decode::Graph<'s>, l: &'s Lin, x: GView, y: GView, mode: crate::gpu::decode::LinMode) -> Option<()> {
+    let gate = match mode {
+        crate::gpu::decode::LinMode::AddGated(v) => Some(v),
+        _ => None,
+    };
+    if let Some((down, up)) = g.lora_ops(l, x, y, gate)? {
+        g.ops.push(down);
+        g.ops.push(up);
+    }
+    Some(())
+}
+
 /// The buffers a hyper-connection read uses (see [`ExpGb::mix`]).
 #[derive(Clone, Copy)]
 struct MixBufs {
@@ -1216,6 +1230,23 @@ impl<'s> ExpGb<'s, '_> {
         })
     }
 
+    /// The linear op of `l` into the graph, then its runtime LoRA updates if it has any (see
+    /// [`crate::gpu::decode::Graph::lora_ops`]).
+    #[allow(clippy::too_many_arguments)]
+    fn put(
+        &self,
+        g: &mut crate::gpu::decode::Graph<'s>,
+        l: &'s Lin,
+        n_out: usize,
+        n_in: usize,
+        x: GView,
+        y: GView,
+        mode: crate::gpu::decode::LinMode,
+    ) -> Option<()> {
+        g.ops.push(self.lin(l, n_out, n_in, x, y, mode)?);
+        lora_after(g, l, x, y, mode)
+    }
+
     /// Per-stream RMSNorms of `src` into `dst` with the stream's weights (`wt`, `[hc * h]`).
     fn gnorm(&self, g: &mut crate::gpu::decode::Graph<'s>, src: GView, dst: GView, wt: &'s [f32], eps: f32) {
         let h = self.h;
@@ -1237,7 +1268,7 @@ impl<'s> ExpGb<'s, '_> {
         let (h, hc, lr) = (self.h, self.hc, self.lr);
         let w = hc * h;
         self.gnorm(g, b.xw, b.xn, &c.norm, self.eps);
-        g.ops.push(self.lin(&c.down, lr, w, b.xn, b.lo, LinMode::Store)?);
+        self.put(g, &c.down, lr, w, b.xn, b.lo, LinMode::Store)?;
         g.ops.push(Op::Ew {
             kind: Ew::SiluScale(1.0 / hc as f32),
             a: b.lo,
@@ -1245,7 +1276,7 @@ impl<'s> ExpGb<'s, '_> {
             out: b.lo,
             n: lr,
         });
-        g.ops.push(self.lin(&c.up, w, lr, b.lo, b.gate, LinMode::Store)?);
+        self.put(g, &c.up, w, lr, b.lo, b.gate, LinMode::Store)?;
         g.ops.push(Op::HcPre {
             gate: b.gate,
             xn: b.xn,
@@ -1254,7 +1285,7 @@ impl<'s> ExpGb<'s, '_> {
             hc,
         });
         if let Some(iw) = &c.inject {
-            g.ops.push(self.lin(iw, hc, w, b.xn, b.inj, LinMode::Store)?);
+            self.put(g, iw, hc, w, b.xn, b.inj, LinMode::Store)?;
         }
         Some(())
     }
@@ -1286,10 +1317,10 @@ impl<'s> ExpGb<'s, '_> {
         }
         match &ix.k {
             Some(k) => {
-                g.ops.push(self.lin(&ix.q, nq, h, b.hn, b.iq, LinMode::Store)?);
-                g.ops.push(self.lin(k, d, h, b.hn, b.iq.at(nq), LinMode::Store)?);
+                self.put(g, &ix.q, nq, h, b.hn, b.iq, LinMode::Store)?;
+                self.put(g, k, d, h, b.hn, b.iq.at(nq), LinMode::Store)?;
             }
-            None => g.ops.push(self.lin(&ix.q, nq + d, h, b.hn, b.iq, LinMode::Store)?),
+            None => self.put(g, &ix.q, nq + d, h, b.hn, b.iq, LinMode::Store)?,
         }
         g.ops.push(Op::QsaKey {
             k: b.iq.at(nq),
@@ -1317,10 +1348,9 @@ impl<'s> ExpGb<'s, '_> {
             cap: QSA_GPU_MAX_POS / ratio,
             sel: b.sel,
         });
-        g.ops.push(self.lin(&at.q, qw, h, b.hn, b.qkv, LinMode::Store)?);
-        g.ops.push(self.lin(&at.k, nkv * hd, h, b.hn, b.qkv.at(qw), LinMode::Store)?);
-        g.ops
-            .push(self.lin(&at.v, nkv * hd, h, b.hn, b.qkv.at(qw + nkv * hd), LinMode::Store)?);
+        self.put(g, &at.q, qw, h, b.hn, b.qkv, LinMode::Store)?;
+        self.put(g, &at.k, nkv * hd, h, b.hn, b.qkv.at(qw), LinMode::Store)?;
+        self.put(g, &at.v, nkv * hd, h, b.hn, b.qkv.at(qw + nkv * hd), LinMode::Store)?;
         g.ops.push(Op::QkRope {
             qkv: b.qkv,
             q_out: b.qo,
@@ -1353,7 +1383,7 @@ impl<'s> ExpGb<'s, '_> {
             ratio,
             top,
         });
-        g.ops.push(self.lin(&at.o, h, nh * hd, b.att, b.y, LinMode::Store)?);
+        self.put(g, &at.o, h, nh * hd, b.att, b.y, LinMode::Store)?;
         Some(())
     }
 
@@ -1396,6 +1426,7 @@ impl<'s> ExpGb<'s, '_> {
         if m.experts.down.iter().any(|l| (self.off)(l)) {
             return None;
         }
+        let lora = g.expert_lora(&m.experts, m.experts.top_k)?;
         g.ops.push(Op::Experts(Experts {
             gate: gw,
             up: (!uw.is_empty()).then_some(uw),
@@ -1411,11 +1442,11 @@ impl<'s> ExpGb<'s, '_> {
             relu2: false,
             add: false,
             edits: None,
-            lora: None,
+            lora,
         }));
         // The shared expert, sigmoid-gated, added to the routed experts' sum.
         let (sg, su) = (sh.gate.as_ref(), sh.up.as_ref());
-        if crate::gpu::decode::pairable(&sg, &su) {
+        if crate::gpu::decode::pairable(&sg, &su) && !sh.gate.has_lora() && !sh.up.has_lora() {
             g.ops.push(Op::Linear {
                 w: sg,
                 dev: (self.dev)(&sh.gate, sh.inter, h)?,
@@ -1427,8 +1458,8 @@ impl<'s> ExpGb<'s, '_> {
                 mode: LinMode::SiluPair,
             });
         } else {
-            g.ops.push(self.lin(&sh.gate, sh.inter, h, b.hn, b.act2, LinMode::Store)?);
-            g.ops.push(self.lin(&sh.up, sh.inter, h, b.hn, b.act, LinMode::Store)?);
+            self.put(g, &sh.gate, sh.inter, h, b.hn, b.act2, LinMode::Store)?;
+            self.put(g, &sh.up, sh.inter, h, b.hn, b.act, LinMode::Store)?;
             g.ops.push(Op::Glu {
                 g: b.act2,
                 u: b.act,
@@ -1437,8 +1468,7 @@ impl<'s> ExpGb<'s, '_> {
                 gelu: false,
             });
         }
-        g.ops
-            .push(self.lin(&sh.down, h, sh.inter, b.act, b.y, LinMode::AddGated(b.rlogits.at(ne)))?);
+        self.put(g, &sh.down, h, sh.inter, b.act, b.y, LinMode::AddGated(b.rlogits.at(ne)))?;
         Some(())
     }
 }
@@ -1464,18 +1494,17 @@ impl<'a> QwenModel<'a> {
         // Streamed weights (layers outside the resident set, routed experts) are wrapped by the
         // plan per step (see `crate::gpu::decode::Graph::units`).
         let streams = self.stream.is_some();
+        // Runtime LoRA updates run as side paths of their matvecs (`Op::LoraDown` / `Op::LoraUp`,
+        // the routed experts' `Experts::lora`).
         let dev = |l: &'s Lin, n_out: usize, n_in: usize| -> Option<&'s crate::gpu::DeviceWeight> {
-            if l.has_lora() {
-                return None;
-            }
             if l.is_transient() {
                 return streams.then(crate::gpu::decode::streamed_weight);
             }
             l.device_weight(n_out, n_in)
         };
-        let off = |l: &Lin| l.has_lora() || (l.is_transient() && !streams);
-        let lin = |l: &'s Lin, n_out: usize, n_in: usize, x, y, mode| -> Option<Op<'s>> {
-            Some(Op::Linear {
+        let off = |l: &Lin| l.is_transient() && !streams;
+        let put = |g: &mut Graph<'s>, l: &'s Lin, n_out: usize, n_in: usize, x, y, mode| -> Option<()> {
+            g.ops.push(Op::Linear {
                 w: l.as_ref(),
                 dev: dev(l, n_out, n_in)?,
                 w2: None,
@@ -1484,7 +1513,8 @@ impl<'a> QwenModel<'a> {
                 x,
                 y,
                 mode,
-            })
+            });
+            lora_after(g, l, x, y, mode)
         };
         let mut g = Graph::new();
         if let Some(s) = &self.stream {
@@ -1676,8 +1706,8 @@ impl<'a> QwenModel<'a> {
                         }
                         lnorm(&mut g, sp, cat, &lp.entry.norm_s);
                         lnorm(&mut g, anc, cat.at(w), &lp.entry.norm_a);
-                        g.ops.push(lin(&lp.entry.a_lin, rank, 2 * w, cat, lrk, LinMode::Store)?);
-                        g.ops.push(lin(&lp.entry.b_lin, w, rank, lrk, dlt, LinMode::Store)?);
+                        put(&mut g, &lp.entry.a_lin, rank, 2 * w, cat, lrk, LinMode::Store)?;
+                        put(&mut g, &lp.entry.b_lin, w, rank, lrk, dlt, LinMode::Store)?;
                         blend(&mut g, anc, Some(cat), dlt, &lp.passes[pass - 1].entry);
                     }
                 }
@@ -1686,8 +1716,8 @@ impl<'a> QwenModel<'a> {
                 {
                     let m = &lp.mixers[mi];
                     lnorm(&mut g, sp, cat, &m.norm);
-                    g.ops.push(lin(&m.a_lin, rank, w, cat, lrk, LinMode::Store)?);
-                    g.ops.push(lin(&m.b_lin, w, rank, lrk, dlt, LinMode::Store)?);
+                    put(&mut g, &m.a_lin, rank, w, cat, lrk, LinMode::Store)?;
+                    put(&mut g, &m.b_lin, w, rank, lrk, dlt, LinMode::Store)?;
                     blend(&mut g, xw, None, dlt, &lp.passes[pass - 1].mixers[mi]);
                 }
                 if pass == 0
@@ -1719,8 +1749,8 @@ impl<'a> QwenModel<'a> {
             {
                 let st = ple_st;
                 let hist = p.hist();
-                g.ops.push(lin(&p.key, w, p.e, emb, kb, LinMode::Store)?);
-                g.ops.push(lin(&p.value, h, p.e, emb, vb, LinMode::Store)?);
+                put(&mut g, &p.key, w, p.e, emb, kb, LinMode::Store)?;
+                put(&mut g, &p.value, h, p.e, emb, vb, LinMode::Store)?;
                 gnorm(&mut g, kb, kn, &p.norm_key);
                 gnorm(&mut g, xw, qn, &p.norm_query);
                 g.ops.push(Op::PleGate {
@@ -1762,11 +1792,10 @@ impl<'a> QwenModel<'a> {
                         (gproj, gconv)
                     };
                     let st = st_of[cslot];
-                    g.ops.push(lin(&gd.qkv, conv_dim, h, hn, gproj, LinMode::Store)?);
-                    g.ops.push(lin(&gd.z, value_dim, h, hn, gproj.at(conv_dim), LinMode::Store)?);
-                    g.ops.push(lin(&gd.b, nv, h, hn, gproj.at(conv_dim + value_dim), LinMode::Store)?);
-                    g.ops
-                        .push(lin(&gd.a, nv, h, hn, gproj.at(conv_dim + value_dim + nv), LinMode::Store)?);
+                    put(&mut g, &gd.qkv, conv_dim, h, hn, gproj, LinMode::Store)?;
+                    put(&mut g, &gd.z, value_dim, h, hn, gproj.at(conv_dim), LinMode::Store)?;
+                    put(&mut g, &gd.b, nv, h, hn, gproj.at(conv_dim + value_dim), LinMode::Store)?;
+                    put(&mut g, &gd.a, nv, h, hn, gproj.at(conv_dim + value_dim + nv), LinMode::Store)?;
                     g.ops.push(Op::GdnConv {
                         x: gproj,
                         out: gconv,
@@ -1794,7 +1823,7 @@ impl<'a> QwenModel<'a> {
                         eps,
                         sigmoid_gate: true,
                     }));
-                    g.ops.push(lin(&gd.out, h, value_dim, gout, y, LinMode::Store)?);
+                    put(&mut g, &gd.out, h, value_dim, gout, y, LinMode::Store)?;
                 }
                 Mixer::Attn(at) => {
                     let ix = el.indexer.as_ref()?;
@@ -1844,7 +1873,7 @@ impl<'a> QwenModel<'a> {
         if prefill {
             return Some(g);
         }
-        g.ops.push(lin(&self.lm_head, cfg.vocab_size, h, hidden, logits, LinMode::Store)?);
+        put(&mut g, &self.lm_head, cfg.vocab_size, h, hidden, logits, LinMode::Store)?;
         g.logits = Some((logits, cfg.vocab_size));
         Some(g)
     }

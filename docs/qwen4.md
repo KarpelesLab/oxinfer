@@ -388,6 +388,85 @@ one by one, took 0.1 s). The code prompt, `--max-tokens 1`, three runs each: the
 2.24-2.59 s after the start before, 2.09-2.18 s after; from the reply to the process's end
 0.66-0.67 s before, 0.22-0.23 s after; the whole run 2.91-3.26 s before, 2.31-2.40 s after.
 
+### CUDA prompts and adapters (December 9)
+
+The same card and machine, `examples/parity_bench` (`device=cuda lookup=0 draft=none mtp=0`,
+warm, best of 3, prompts cut from `tools/bench/corpus.txt`), no other process on the GPU for the
+Qwen4 rows (other sessions' test binaries came and went during some MiniCPM5 and CellGemma runs:
+their 4096-token medians were up to 40% under the best); "before" is
+master `8e01551`, "grouped (gemmi)" master `52d121a` (another round's grouped experts, measured
+here), "after" this change. tok/s:
+
+| | | pp512 | pp4096 | tg128 |
+|---|---|---:|---:|---:|
+| UD-Q4_K_M | before | 892 | 713 | 149.6 |
+| | grouped (gemmi) | 1965 | 1264 | |
+| | after | 3487 | 3633 | 153.2 |
+| | + 2048-token steps, joined norms | **3511** | **5033** | **170.1** |
+| | llama.cpp | 6614 | 8853 | 186.9 |
+| UD-Q4_K_M + AtomicChat's LoRA (rank 1, 122 writers, every routed expert) | before | 228 | | 19.7 |
+| | after | 3692 | 3359 | 140.8 |
+| | + 2048-token steps, joined norms | **3712** | **4830** | **150.8** |
+| GSQ-RCO IQ2_S | before | 885 | 733 | 153.6 |
+| | after | 3319 | 3488 | 152.5 |
+| | + 2048-token steps, joined norms | **3295** | **4591** | **168.1** |
+| | llama.cpp | 5598 | 7353 | 203.3 |
+
+llama.cpp: the `llama-server` that ollama bundles (version 0.8.0-dev, commit `39febd2ad`, its CUDA
+13 backend through `GGML_BACKEND_PATH`; no CUDA build of llama.cpp master is on this machine and
+none was built), `-ngl 99 -fa on -c 8192`, `--override-kv tokenizer.ggml.pre=str:qwen35` (it does
+not know unsloth's `qwen4` pre-tokenizer name; the prompts went in as token ids), the same
+prompts through `/completion` (`cache_prompt` off, best of 3 after a warm-up, its `timings`). It
+is still 1.6-1.9x faster on prompts and 1.1-1.2x on decoding; it does not load MiniCPM5.
+
+Where a 512-token prompt step went before (`OXINFER_CUDA_DECODE_TRACE=2`, device time per kind
+of op, UD-Q4_K_M): 525 ms, of it the routed experts 212 ms (`mvxg_K`: each token's experts
+read for it, in windows of 8 tokens), the router's top-k 93 ms and its f32 matvec 74 ms (a launch
+per token: 20480 of each in a step), the attention over QSA's selected positions 78 ms (a launch
+per token too), the dense GEMMs 28 ms, the QSA selection 13 ms and its keys 6 ms. Now:
+
+- **Every token at once** (`a9c7374`, `8480f11`, `b7a08e5` and this change): the routers'
+  matvec and top-k (`dmv_f32_t`, `dtopk_t`), QSA's keys, block scores, selection and sparse
+  attention, the n-gram gate, Gemma 4's add + norm, and now also a loop adapter's per-stream
+  blends (prefill plans take the multi-token plans' token kernels, `launch_batched`, for every op
+  without a GEMM or a prefill kernel of its own), each token's arithmetic its one-token launch's. With these alone a step took 278 ms (the prompt's logits the
+  same bits as with the per-token launches, `pf_check` at 600 and 2100 tokens).
+- **The routed experts as GEMMs grouped by expert** (`CudaPlan::launch_moe`, prefill steps of
+  `OXINFER_CUDA_MOE_GEMM` tokens and more, default 16, `0` never): `dmoe_group` lists the step's
+  (token, slot) entries by expert in tiles of up to 64 entries of one expert; `gemmhx_K` (the
+  fast prefill GEMM's 64 x 128 tile, `gemmh_seg`, its activation rows gathered through the list
+  and its output rows scattered back) multiplies each tile by its expert's gate / up matrix (the
+  fused rows at once), `dmoe_glu` makes the activation's f16 rows, `gemmhx_K` again for the down
+  matrices, and `dmoe_comb` adds each token's slots in order with their weights. Each expert's
+  weights are unpacked once per tile instead of once per 8 tokens that chose it: 218 -> 31 ms a
+  step. This replaces the grouped `gemmi_K` path of `a9c7374` / `8480f11` (split-half
+  activations, an `mma` per 16 x 8 x 16 on each half: 1.7-3.0x slower here, MiniCPM5 included;
+  the DGX Spark rows below were measured with it). The activations are f16 rows as
+  the dense GEMMs' (`cuda::tests::ggml_experts_match_definition`: within 4e-4 of the largest
+  output of the definition in f64; the per-token kernels 2e-6), and take the op's input scale
+  when they leave f16's range (`CudaPlan::rescale`, undone in `dmoe_comb`).
+- **Steps of 2048 tokens** for graphs with routed experts (`PF_TOKENS_MOE`, when the step's
+  activations fit a quarter of the free VRAM; `OXINFER_CUDA_PREFILL_TOKENS` still sets it): a
+  grouped GEMM's tiles hold up to 64 entries of an expert, and a 512-token step gives each expert
+  16 on average; 2048-token steps fill them, and the step's fixed costs (about 50 ms of launches
+  a step on this loaded host) count a quarter as much. Dense models keep 512 (CellGemma's pp4096
+  8329 -> 7753 with 2048).
+- **Joined norms.** A one-token step normed each of the 4 hyper-connection streams with its own
+  launch (336 a token); consecutive norms of adjacent rows whose weights follow each other in
+  the plan's constants now run as one launch of several rows (84 a token, each row's arithmetic
+  the same: `DNP::ws`). Their device time a token 1.75 -> 0.51 ms, decoding 153 -> 170 tok/s.
+- **Adapters stay on the GPU.** A LoRA adapter made the graph builders decline the plans, so
+  AtomicChat's Qwen4 adapter decoded and prefilled on the CPU path; now every adapted matvec
+  gets its side path and the routed experts theirs (see [LoRA](lora.md#gpu-plans)), multi-token
+  and prefill steps launch them once for all tokens, and the grouped experts add the down
+  updates from the f32 activations.
+
+Against the CPU path (`pf_check`, the prompt then 32 greedy tokens; the last prompt position's
+top-20 log-probabilities): at 2100 tokens KL 4.0e-3 (the per-token kernels 6.8e-4), 13 of 32
+greedy tokens the CPU's either way (the text splits at a near tie); at 600 tokens 2.7e-2 (3.5e-2
+before). With the adapter, `OXINFER_GPU_DECODE_CHECK=1` (each CUDA step also on the CPU): the
+same argmax at every step checked, KL 1e-5 to 3e-3.
+
 Agreement with the CPU path, same machine:
 
 - `OXINFER_GPU_DECODE_CHECK=1` (each CUDA step also run on the CPU from the same session, then
@@ -405,6 +484,9 @@ Agreement with the CPU path, same machine:
   through its other kernel path (above).
 
 ### DGX Spark (GB10)
+
+(Measured with the grouped experts on `gemmi_K`, which the f16 `gemmhx_K` path above has
+replaced since; not measured again on the GB10.)
 
 One DGX Spark (GB10, sm_121, 121 GiB of unified memory, driver 580.173.02), December 9, the
 machine's cluster server idle (GPU at 0%, GLM not loaded); UD-Q4_K_M, the file in the page cache.

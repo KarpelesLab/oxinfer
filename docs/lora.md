@@ -115,6 +115,21 @@ In the Metal prefill plan the same runs on the grouped expert rows (each row's e
 the routing). Prefill without a plan (`OXINFER_PREFILL_GPU=0`, models the plan does not cover)
 still runs adapted experts on the CPU, the dense matmuls on the GPU.
 
+Qwen4 / Qwen4-Exp (`qwen4exp.rs`) build the same side paths into their decode, multi-token and
+prefill graphs (run on CUDA; Metal, whose plans take the same graphs, was not run): every adapted matvec (the hyper-connections' reads and writes,
+the n-gram block's key / value projections, Gated DeltaNet, QSA attention, the indexer, the
+shared expert with its gate) gets its `LoraDown` / `LoraUp`, and the routed experts their
+`Experts::lora`, also over GGUF experts (CUDA: the `mvx_K` pairs write the raw gate / up rows
+with `gelu` 2 for `dxlora_act`; the down updates follow `mvxs_K`). Before, an adapted matrix made
+the graph builders decline the plan, and AtomicChat's Qwen4 adapter (rank 1 on 122 writers, the
+routed experts and `ple.value_proj`) decoded on the CPU. On CUDA multi-token and prefill steps
+launch the side paths once for every token (grid z, each token's sums its one-token launch's),
+and prefill steps whose routed experts run as GEMMs grouped by expert add the down updates from
+the f32 activations (an update of the gate / up rows keeps those steps on the per-token expert
+kernels). `tests/cuda_qwen4.rs` attaches a random rank-2 adapter (attention, Gated DeltaNet,
+shared expert, `ple.value_proj`, experts' gate / up and down) to the tiny Qwen4 and checks
+one-token steps, multi-token passes and the prefill plan against the CPU path.
+
 The strengths are read on the host before every step and written to the device (`Graph::strengths`
 by adapter switch, gain and scale), so `set_lora_strength`, a decision adapter switched per request
 or a strength of 0 changes nothing in the plan. At strength 0 the side paths still run (and add
