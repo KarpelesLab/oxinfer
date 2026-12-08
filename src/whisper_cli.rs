@@ -201,6 +201,7 @@ pub fn run(args: &Args) -> Result<()> {
     o.timestamps = args.timestamps || args.word_timestamps || matches!(format, Format::Srt | Format::Vtt);
     o.initial_prompt = args.initial_prompt.clone();
     o.prefix = args.prefix.clone();
+    o.transcript_mode = args.transcript_mode.clone();
     o.condition_on_prev_tokens = args.condition_on_prev;
     o.beam_size = args.beam;
     o.patience = args.patience;

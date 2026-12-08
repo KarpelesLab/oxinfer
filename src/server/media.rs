@@ -906,7 +906,8 @@ fn generate_images(
 /// `POST /v1/audio/transcriptions` and `/v1/audio/translations` (multipart: `file`, `model`,
 /// `language`, `prompt`, `response_format`, `temperature`, `timestamp_granularities[]`).
 /// Beyond the OpenAI API: `beam_size`, `patience`, `length_penalty` and `best_of` (beam search
-/// and best-of-n sampling, as openai-whisper), and several `file` parts, transcribed together
+/// and best-of-n sampling, as openai-whisper), `transcript_mode` (Cohere Transcribe: `verbatim`
+/// or `clean`), and several `file` parts, transcribed together
 /// as a batch and answered with a JSON array of the per-file results, in order (`json` and
 /// `verbose_json` only).
 pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) -> ApiResult<Output> {
@@ -959,6 +960,7 @@ pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) 
         task: translate.then_some(crate::whisper::Task::Translate),
         timestamps: format != "json" && format != "text",
         word_timestamps: words,
+        transcript_mode: text("transcript_mode"),
         ..Default::default()
     };
     if let Some(t) = text("temperature") {
@@ -976,7 +978,19 @@ pub(super) fn transcriptions(api: &Arc<Api>, req: &ApiRequest, translate: bool) 
     let Loaded::Transcription(t) = lease.model() else { unreachable!() };
     // Bad search options (patience without beam_size, ...) are the request's fault.
     let mut trs = t.transcribe_batch(&refs, &o).map_err(|e| {
-        let bad = ["beam_size", "patience", "best_of", "length_penalty", "word timestamps", "prefix"];
+        let bad = [
+            "beam_size",
+            "patience",
+            "best_of",
+            "length_penalty",
+            "word timestamps",
+            "prefix",
+            "prompt",
+            "transcript_mode",
+            "language",
+            "Cohere Transcribe",
+            "condition_on_prev_tokens",
+        ];
         let msg = format!("{e:#}");
         ApiError::new(if bad.iter().any(|k| msg.starts_with(k)) { 400 } else { 500 }, msg)
     })?;

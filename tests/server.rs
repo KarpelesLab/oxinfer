@@ -3145,3 +3145,95 @@ fn cellgemma_perturbations() {
     s.stop().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A 16 kHz mono 16-bit WAV of `secs` of two tones.
+fn tone_wav(secs: f32) -> Vec<u8> {
+    let n = (secs * 16000.0) as usize;
+    let mut pcm = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        let t = i as f32 / 16000.0;
+        let v = 0.3 * (std::f32::consts::TAU * 220.0 * t).sin() + 0.1 * (std::f32::consts::TAU * 610.0 * t).sin();
+        pcm.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
+    }
+    let mut w = b"RIFF".to_vec();
+    w.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&16000u32.to_le_bytes());
+    w.extend_from_slice(&32000u32.to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    w.extend(pcm);
+    w
+}
+
+/// A multipart POST of text fields and one `file` part; the status and body.
+fn post_form(addr: SocketAddr, path: &str, fields: &[(&str, &str)], file: &[u8]) -> (u16, String) {
+    let mut raw = Vec::new();
+    for (k, v) in fields {
+        raw.extend_from_slice(format!("--B\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+    }
+    raw.extend_from_slice(b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n");
+    raw.extend_from_slice(file);
+    raw.extend_from_slice(b"\r\n--B--\r\n");
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        c,
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        raw.len()
+    )
+    .unwrap();
+    c.write_all(&raw).unwrap();
+    let mut out = Vec::new();
+    c.read_to_end(&mut out).unwrap();
+    let text = String::from_utf8_lossy(&out).to_string();
+    let status = text.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
+    (status, body)
+}
+
+/// Cohere Transcribe 2 (the tiny random checkpoint) on the transcription route: detected as a
+/// transcription model, the transcript mode and word timestamps taken, what it does not do
+/// refused as the request's fault.
+#[test]
+fn cohere_transcribe_on_the_transcription_route() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-cohere-tiny-srv-{}", std::process::id()));
+    oxinfer::cohere_asr::tiny::write(&dir).unwrap();
+    let s = serve(&format!("model=cohere={}", dir.display()));
+    let a = s.addr();
+    let (_, body) = request(a, "GET", "/v1/models/cohere", "");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["kind"], "transcription", "{body}");
+    let wav = tone_wav(2.5);
+    let (st, body) = post_form(
+        a,
+        "/v1/audio/transcriptions",
+        &[
+            ("model", "cohere"),
+            ("language", "en"),
+            ("transcript_mode", "clean"),
+            ("response_format", "verbose_json"),
+            ("timestamp_granularities[]", "word"),
+        ],
+        &wav,
+    );
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["language"], "en");
+    assert_eq!(v["segments"].as_array().unwrap().len(), 1, "{body}");
+    assert!(v["words"].is_array(), "{body}");
+    for (fields, path) in [
+        (vec![("model", "cohere"), ("transcript_mode", "tidy")], "/v1/audio/transcriptions"),
+        (vec![("model", "cohere"), ("language", "fr")], "/v1/audio/transcriptions"),
+        (vec![("model", "cohere"), ("beam_size", "2")], "/v1/audio/transcriptions"),
+        (vec![("model", "cohere")], "/v1/audio/translations"),
+    ] {
+        let (st, body) = post_form(a, path, &fields, &wav);
+        assert_eq!(st, 400, "{fields:?} {path}: {body}");
+    }
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}

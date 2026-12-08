@@ -231,6 +231,7 @@ struct Args {
     word_timestamps: bool,
     initial_prompt: Option<String>,
     prefix: Option<String>,
+    transcript_mode: Option<String>,
     format: Option<String>,
     precision: Option<String>,
     fallback: bool,
@@ -713,7 +714,9 @@ fn usage() -> ! {
          \n\
          speech to text (Whisper models: openai/whisper-*, distil-whisper/*, detected from config.json;\n\
          NVIDIA Nemotron 3.5 Transcribe with --transcribe: one segment per file, --initial-prompt is\n\
-         the instruction given to the model, no timestamps, beam search or fallback):\n\
+         the instruction given to the model, no timestamps, beam search or fallback; Cohere Transcribe 2\n\
+         (CohereLabs/cohere-transcribe-2.0): 14 languages, one segment per 35 s chunk, word timestamps,\n\
+         no translation, prompt, prefix, beam search or fallback):\n\
          \x20 --transcribe FILE    audio to transcribe (WAV/MP3/FLAC/AAC/OGG via oxideav; any length);\n\
          \x20                      repeat it for several files, decoded together (--batch N at a time,\n\
          \x20                      default 8) with the results each file gets alone\n\
@@ -724,6 +727,7 @@ fn usage() -> ! {
          \x20 --format F           text (default), json, srt or vtt; --json for json\n\
          \x20 --initial-prompt T   context text for the decoder (names, spelling, style)\n\
          \x20 --prefix T           text the transcript starts with\n\
+         \x20 --transcript-mode M  Cohere Transcribe: verbatim (default: fillers and repetitions kept) or clean\n\
          \x20 --fallback           temperature fallback on repetitive or unlikely windows (openai defaults)\n\
          \x20 --condition-on-prev  feed each window the previous text\n\
          \x20 --beam N             beam search with N beams (openai-whisper's beam_size) at temperature 0;\n\
@@ -923,6 +927,7 @@ fn parse_args() -> Result<Args> {
         word_timestamps: false,
         initial_prompt: None,
         prefix: None,
+        transcript_mode: None,
         format: None,
         precision: None,
         fallback: false,
@@ -1295,6 +1300,7 @@ fn parse_args() -> Result<Args> {
             "--word-timestamps" => a.word_timestamps = true,
             "--initial-prompt" => a.initial_prompt = Some(val()?),
             "--prefix" => a.prefix = Some(val()?),
+            "--transcript-mode" => a.transcript_mode = Some(val()?),
             "--format" => a.format = Some(val()?),
             "--json" => a.format = Some("json".into()),
             "--precision" => a.precision = Some(val()?),
@@ -2266,7 +2272,7 @@ fn run(mut args: Args) -> Result<()> {
         return nemotron_image_cli::run(&args);
     }
     let model_type = config::model_type(&args.model)?;
-    if model_type == "whisper" || args.transcribe.is_some() {
+    if model_type == "whisper" || model_type == oxinfer::cohere_asr::MODEL_TYPE || args.transcribe.is_some() {
         #[cfg(feature = "media")]
         return whisper_cli::run(&args);
         #[cfg(not(feature = "media"))]

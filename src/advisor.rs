@@ -818,6 +818,8 @@ pub const CATALOG: &[Model] = &[
     Model::new("openai/whisper-large-v3", Kind::Speech, 1.55, 3.1, STT),
     Model::new("nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", Kind::Speech, 34.0, 67.5, STT)
         .note("a speech LM (audio encoders in front of Nemotron-H); one segment per file, no timestamps"),
+    Model::new("CohereLabs/cohere-transcribe-2.0", Kind::Speech, 2.0, 4.3, &[SpeechToText])
+        .note("14 languages, word timestamps, verbatim or clean transcripts"),
     Model::new("isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF:Q4_K_M", Kind::Tts, 3.3, 2.5, &[TextToSpeech])
         .note("with hubertsiuzdak/snac_24khz"),
     Model::new("lex-au/Orpheus-3b-FT-Q8_0.gguf:Q8_0", Kind::Tts, 3.3, 4.1, &[TextToSpeech]).note("with hubertsiuzdak/snac_24khz"),

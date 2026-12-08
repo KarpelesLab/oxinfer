@@ -1111,7 +1111,11 @@ const LAYOUTS: &[Layout] = &[
 /// transformers checkpoint, fetched with it when the repository has them: single files and
 /// whole folders, each named by its family's constant (which the loader reads them by).
 const EXTRA_FILES: &[&str] = &[crate::fish::CODEC_FILE, crate::arktts::CODEC_FILE];
-const EXTRA_FOLDERS: &[&str] = &[crate::lfm3_omni::CODEC_DIR, crate::nemotron_image::TOKENIZER_DIR];
+const EXTRA_FOLDERS: &[&str] = &[
+    crate::lfm3_omni::CODEC_DIR,
+    crate::nemotron_image::TOKENIZER_DIR,
+    crate::cohere_asr::ALIGNMENT_TOKENIZER_DIR,
+];
 
 /// The files a fetch of the repository takes (besides the small ones `meta` reads).
 fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -> Result<Vec<String>> {

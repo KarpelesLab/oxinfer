@@ -204,6 +204,9 @@ pub struct TranscribeOptions {
     /// Inputs decoded together by [`Transcriber::transcribe_batch`] (the others wait for a free
     /// place). Each holds its features and one window's cross-attention keys and values.
     pub batch_size: usize,
+    /// Cohere Transcribe's transcript mode: `verbatim` (fillers and repetitions kept, the
+    /// default) or `clean`. None for the other families.
+    pub transcript_mode: Option<String>,
 }
 
 impl Default for TranscribeOptions {
@@ -229,6 +232,7 @@ impl Default for TranscribeOptions {
             length_penalty: None,
             best_of: None,
             batch_size: 8,
+            transcript_mode: None,
         }
     }
 }
@@ -328,8 +332,9 @@ pub struct TranscriberInfo {
     pub device: String,
     pub threads: usize,
     pub load_secs: f64,
-    /// `whisper`, or `nemotron-transcribe` for a NeMo speech LM (then `d_model` and
-    /// `encoder_layers` are the speech encoder's, `decoder_layers` the language model's blocks).
+    /// `whisper`, `nemotron-transcribe` for a NeMo speech LM (then `d_model` and
+    /// `encoder_layers` are the speech encoder's, `decoder_layers` the language model's blocks),
+    /// or `cohere-transcribe` (Cohere Transcribe 2: `d_model` is the encoder's).
     pub family: String,
 }
 
@@ -348,6 +353,7 @@ pub struct Transcriber {
 enum Core {
     Whisper(Box<WhisperCore>),
     Speech(Box<crate::nemotron_asr::SpeechLm>),
+    Cohere(Box<crate::cohere_asr::CohereAsr>),
 }
 
 /// The parts of a Whisper [`Transcriber`], which its methods reach through `Deref`.
@@ -364,7 +370,7 @@ impl std::ops::Deref for Transcriber {
     fn deref(&self) -> &WhisperCore {
         match &self.core {
             Core::Whisper(w) => w,
-            Core::Speech(_) => panic!("not a Whisper model"),
+            Core::Speech(_) | Core::Cohere(_) => panic!("not a Whisper model"),
         }
     }
 }
@@ -468,9 +474,43 @@ impl Transcriber {
                 cancel: Arc::new(AtomicBool::new(false)),
             });
         }
+        if model_type == crate::cohere_asr::MODEL_TYPE {
+            let quant = |p: Precision| match p {
+                Precision::Q8 => crate::model::Quant::Q8,
+                Precision::Q4 => crate::model::Quant::Q4,
+                _ => crate::model::Quant::Bf16,
+            };
+            let m = crate::cohere_asr::CohereAsr::load(dir, quant(opts.encoder), quant(opts.decoder), opts.mmap)?;
+            let back = |q: crate::model::Quant| match q {
+                crate::model::Quant::Q8 => Precision::Q8,
+                crate::model::Quant::Q4 => Precision::Q4,
+                crate::model::Quant::Bf16 => Precision::Bf16,
+            };
+            let c = &m.cfg;
+            let info = TranscriberInfo {
+                path: dir.to_path_buf(),
+                d_model: c.encoder.hidden_size,
+                encoder_layers: c.encoder.num_hidden_layers,
+                decoder_layers: c.decoder.num_hidden_layers,
+                n_mels: c.encoder.num_mel_bins,
+                vocab_size: c.decoder.vocab_size,
+                multilingual: true,
+                encoder: back(m.encoder_quant),
+                decoder: back(m.decoder_quant),
+                device: gpu.map_or("cpu".to_string(), |b| b.name().to_string()),
+                threads: pool::threads(),
+                load_secs: t0.elapsed().as_secs_f64(),
+                family: "cohere-transcribe".to_string(),
+            };
+            return Ok(Self {
+                core: Core::Cohere(Box::new(m)),
+                info,
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+        }
         if model_type != "whisper" {
             bail!(
-                "{}: model_type {model_type} is not a speech-to-text model (Whisper, Nemotron 3.5 Transcribe)",
+                "{}: model_type {model_type} is not a speech-to-text model (Whisper, Nemotron 3.5 Transcribe, Cohere Transcribe 2)",
                 dir.display()
             );
         }
@@ -513,6 +553,7 @@ impl Transcriber {
         match &self.core {
             Core::Whisper(w) => &w.tok,
             Core::Speech(s) => &s.tok,
+            Core::Cohere(c) => &c.tok,
         }
     }
     /// Whisper's special tokens (panics for another family).
@@ -524,8 +565,124 @@ impl Transcriber {
     pub fn speech_lm(&self) -> Option<&crate::nemotron_asr::SpeechLm> {
         match &self.core {
             Core::Speech(s) => Some(s),
-            Core::Whisper(_) => None,
+            _ => None,
         }
+    }
+
+    /// The Cohere Transcribe 2 model ([`crate::cohere_asr::CohereAsr`]); None for the others.
+    pub fn cohere(&self) -> Option<&crate::cohere_asr::CohereAsr> {
+        match &self.core {
+            Core::Cohere(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Transcribes with Cohere Transcribe 2: each recording on its own, each chunk of long audio
+    /// (35 s at most) one segment.
+    fn transcribe_cohere(
+        &self,
+        m: &crate::cohere_asr::CohereAsr,
+        pcms: &[&[f32]],
+        o: &TranscribeOptions,
+        on_segment: &mut dyn FnMut(usize, &Segment) -> Flow,
+    ) -> Result<Vec<Transcript>> {
+        if o.beam_size.is_some() || o.best_of.is_some() || o.patience.is_some() || o.length_penalty.is_some() {
+            bail!(
+                "beam_size, best_of, patience and length_penalty are Whisper's: Cohere Transcribe decodes greedily (or samples at a temperature)"
+            );
+        }
+        if o.prefix.is_some() {
+            bail!("prefix is not supported for Cohere Transcribe");
+        }
+        if o.initial_prompt.is_some() {
+            bail!(
+                "prompt (initial_prompt) is not supported for Cohere Transcribe: its decoder prompt holds the language and transcript mode only"
+            );
+        }
+        if o.task == Some(Task::Translate) {
+            bail!("Cohere Transcribe transcribes in the spoken language: it does not translate");
+        }
+        if o.condition_on_prev_tokens {
+            bail!("condition_on_prev_tokens is Whisper's: Cohere Transcribe decodes each chunk on its own");
+        }
+        if o.word_timestamps && !m.has_word_timestamps() {
+            bail!(
+                "word timestamps need the checkpoint's alignment heads and its {}/tokenizer.json",
+                crate::cohere_asr::ALIGNMENT_TOKENIZER_DIR
+            );
+        }
+        if o.temperatures.is_empty() {
+            bail!("temperatures must not be empty");
+        }
+        // A code or a name, as for Whisper.
+        let language = o.language.as_deref().map(|l| language_code(l).unwrap_or(l).to_string());
+        let req = crate::cohere_asr::Request {
+            language: language.as_deref(),
+            transcript_mode: o.transcript_mode.as_deref(),
+            temperature: o.temperatures[0],
+            seed: o.seed,
+            max_new_tokens: o.max_new_tokens,
+            suppress_tokens: o.suppress_tokens.as_deref().unwrap_or(&[]),
+            word_timestamps: o.word_timestamps,
+        };
+        // Bad options fail before any audio is processed.
+        m.prompt(&req)?;
+        let _run = RUN.lock().unwrap_or_else(|p| p.into_inner());
+        self.cancel.store(false, Ordering::SeqCst);
+        let rate = m.cfg.features.sampling_rate as f64;
+        let mut outs = Vec::with_capacity(pcms.len());
+        for (i, pcm) in pcms.iter().enumerate() {
+            let started = Instant::now();
+            let mut id = 0usize;
+            let mut segments = Vec::new();
+            let r = m.transcribe(pcm, &req, &self.cancel, &mut |c| {
+                let seg = Segment {
+                    id,
+                    start: c.start,
+                    end: c.end,
+                    text: c.text.clone(),
+                    compression_ratio: compress::compression_ratio(&c.tokens),
+                    tokens: c.tokens.clone(),
+                    temperature: req.temperature,
+                    avg_logprob: c.avg_logprob,
+                    no_speech_prob: 0.0,
+                    words: c
+                        .words
+                        .iter()
+                        .map(|w| Word {
+                            word: w.word.clone(),
+                            start: w.start,
+                            end: w.end,
+                            probability: 1.0,
+                        })
+                        .collect(),
+                };
+                id += 1;
+                let flow = on_segment(i, &seg);
+                segments.push(seg);
+                flow
+            })?;
+            let audio_secs = pcm.len() as f64 / rate;
+            let total_secs = started.elapsed().as_secs_f64();
+            outs.push(Transcript {
+                text: r.text,
+                language: language.clone().unwrap_or_default(),
+                language_probability: None,
+                segments,
+                stopped: r.stopped,
+                stats: TranscribeStats {
+                    audio_secs,
+                    mel_secs: r.feature_secs,
+                    encode_secs: r.encode_secs,
+                    decode_secs: r.decode_secs,
+                    total_secs,
+                    windows: r.chunks.len(),
+                    tokens: r.tokens,
+                    rtf: total_secs / audio_secs.max(1e-9),
+                },
+            });
+        }
+        Ok(outs)
     }
 
     /// Transcribes with a NeMo speech LM: each recording is one prompt, answered as one segment.
@@ -688,6 +845,9 @@ impl Transcriber {
         if matches!(self.core, Core::Speech(_)) {
             bail!("language detection is Whisper's: Nemotron 3.5 Transcribe transcribes the language as spoken");
         }
+        if matches!(self.core, Core::Cohere(_)) {
+            bail!("language detection is Whisper's: Cohere Transcribe detects the language as it transcribes, without reporting it");
+        }
         if !self.sp.multilingual {
             bail!("this model is English-only");
         }
@@ -744,8 +904,14 @@ impl Transcriber {
         o: &TranscribeOptions,
         on_segment: &mut dyn FnMut(usize, &Segment) -> Flow,
     ) -> Result<Vec<Transcript>> {
+        if o.transcript_mode.is_some() && !matches!(self.core, Core::Cohere(_)) {
+            bail!("transcript_mode is Cohere Transcribe's");
+        }
         if let Core::Speech(lm) = &self.core {
             return self.transcribe_speech(lm, pcms, o, on_segment);
+        }
+        if let Core::Cohere(m) = &self.core {
+            return self.transcribe_cohere(m, pcms, o, on_segment);
         }
         let _run = RUN.lock().unwrap_or_else(|p| p.into_inner());
         self.cancel.store(false, Ordering::SeqCst);

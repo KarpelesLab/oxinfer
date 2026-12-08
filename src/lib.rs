@@ -54,6 +54,8 @@ pub mod capi;
 pub mod cellgemma;
 pub mod chat;
 pub mod clock;
+pub mod cohere_align;
+pub mod cohere_asr;
 #[doc(hidden)]
 pub mod comfy_quant;
 pub mod config;

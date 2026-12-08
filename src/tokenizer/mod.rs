@@ -881,6 +881,15 @@ impl Tokenizer {
         v
     }
 
+    /// `text` through the normalizer (`backend_tokenizer.normalizer.normalize_str`); unchanged
+    /// without one.
+    pub fn normalize_str(&self, text: &str) -> String {
+        match &self.normalizer {
+            Some(n) => n.normalize(text.to_string()),
+            None => text.to_string(),
+        }
+    }
+
     /// The id of a token (added tokens first, then the model vocabulary).
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
         self.added_ids.get(token).copied().or_else(|| self.model.token_to_id(token))

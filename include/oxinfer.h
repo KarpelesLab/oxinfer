@@ -554,6 +554,11 @@ char *oxi_transcriber_info_json(OxiTranscriber *t);
  *   "length_penalty": null       rank the finished hypotheses by logprob / ((5 + length) / 6)^a,
  *                                a in 0..1 (null: logprob / length)
  *   "best_of": null              sequences sampled at each temperature above 0, the best kept
+ *   "transcript_mode": null      Cohere Transcribe 2: "verbatim" (fillers and repetitions kept,
+ *                                the default) or "clean"; an error for the other models
+ * Cohere Transcribe 2 (CohereLabs/cohere-transcribe-2.0) takes "language" (one of its 14, or
+ * null: detected, not reported), "transcript_mode", "word_timestamps", "temperatures" (the
+ * first), "seed", "max_new_tokens", "suppress_tokens"; one segment per 35 s chunk.
  * openai-whisper's robust defaults: {"temperatures": [0, 0.2, 0.4, 0.6, 0.8, 1],
  *   "compression_ratio_threshold": 2.4, "logprob_threshold": -1, "no_speech_threshold": 0.6}.
  *
