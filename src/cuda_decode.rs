@@ -102,6 +102,11 @@ fn mv_multi_class(nt: u32) -> usize {
     }
 }
 
+/// Matrices of at most this many rows skip a prefill step's GEMMs for the multi-token matvecs
+/// (each token's sums its one-token step's): a GEMM tile of 64 to 512 outputs over a handful of
+/// rows left the GPU idle (Qwen4-Exp's write weights, 4 x 8192: 110 us a 2048-token step).
+const PF_MV_MAX_OUT: u32 = 16;
+
 fn gemm_min() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -3771,7 +3776,7 @@ impl CudaPlan<'_> {
                 n_out,
                 n_in,
                 mode,
-            } if t >= gemm_min() => {
+            } if t >= gemm_min() && n_out > PF_MV_MAX_OUT => {
                 let (xa, xs, flag) = (x.a, st(x), pf.flag);
                 if pf.qst != 0
                     && k.i8()
@@ -4287,7 +4292,10 @@ impl CudaPlan<'_> {
         if !(fresh || be.launch(k.dq8_x, ((n_in / 32).div_ceil(8), t), 256, &mut args![x, n_in, xs, xq, xd])) {
             return false;
         }
-        if t > 1 && !k.mvqt.is_null() && !k.mvqpt.is_null() && mvqt_on() {
+        // (Not for a few rows over a prefill step's many tokens: a launch of one block per 8
+        // tokens; a grid row per token there.)
+        let few = n_out <= PF_MV_MAX_OUT && t > 8 * super::MVQT;
+        if t > 1 && !few && !k.mvqt.is_null() && !k.mvqpt.is_null() && mvqt_on() {
             // One sweep of the weights for up to `MVQT` tokens.
             return (0..t).step_by(super::MVQT as usize).all(|j0| {
                 let nt = (t - j0).min(super::MVQT);

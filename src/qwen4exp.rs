@@ -1269,6 +1269,12 @@ impl<'s> ExpGb<'s, '_> {
         let w = hc * h;
         self.gnorm(g, b.xw, b.xn, &c.norm, self.eps);
         self.put(g, &c.down, lr, w, b.xn, b.lo, LinMode::Store)?;
+        // The write weights next to the down projection, from the same normed streams (the
+        // checkpoints' merged `down_inject` matrix in two): CUDA runs both as one launch
+        // (`Gmv3`) where neither has a LoRA update between them.
+        if let Some(iw) = &c.inject {
+            self.put(g, iw, hc, w, b.xn, b.inj, LinMode::Store)?;
+        }
         g.ops.push(Op::Ew {
             kind: Ew::SiluScale(1.0 / hc as f32),
             a: b.lo,
@@ -1284,9 +1290,6 @@ impl<'s> ExpGb<'s, '_> {
             n: h,
             hc,
         });
-        if let Some(iw) = &c.inject {
-            self.put(g, iw, hc, w, b.xn, b.inj, LinMode::Store)?;
-        }
         Some(())
     }
 

@@ -558,10 +558,12 @@ jobs, load average around 100 of 192 threads, the GPU otherwise idle); "before" 
 | | QSA attention on the tensor cores | 3722 | 6576 | 167.0 |
 | | routers 8 tokens a weight read | 3834 | 7075 | |
 | | plans' setup once | 5475 | 7844 | 166.5 |
+| | write weights with the down projections | 5878 | 8511 | 183.5 |
 | GSQ-RCO IQ2_S | before | 3354 | 4624 | 169.2 |
 | | QSA attention on the tensor cores | 3511 | 6132 | 168.4 |
 | | routers 8 tokens a weight read | 3540 | 6171 | |
 | | plans' setup once | 5072 | 7138 | 164.8 |
+| | write weights with the down projections | 5369 | 7614 | 181.9 |
 
 Where a 2048-token prompt step went before (`OXINFER_CUDA_DECODE_TRACE=2`; `=3` now sums the
 device time per matvec shape too, and the step's line counts its launches), UD-Q4_K_M, the
@@ -594,6 +596,15 @@ matvecs 20, the selection 3 / 19, the element-wise ops 12 / 27.
   upload checking each expert matrix against the device's weight cache, `weight_key` sampling
   its bytes): 40-60 ms of host time a chunk, about a third of a 512-token prompt. It now runs while either plan is still to be
   built (`PlanCache::has`).
+- **The write weights with the down projections.** Each hyper-connection read projects the
+  normed streams twice, down to the low rank (256 x 8192) and to the write weights (4 x 8192):
+  the checkpoints' one `hc_*_down_inject` matrix, split in two. The graphs now put the second
+  right after the first, so a one-token step runs both as one int8 launch (`Gmv3`, `mvq3_K`; 80
+  launches a token fewer, each with a single block of 4 rows), and prefill steps run matrices of
+  at most 16 rows as the per-token int8 matvecs (a grid row per token) instead of a GEMM tile of
+  4 useful rows in 128 (the 80 write-weight products of a 2048-token step 9.0 -> 0.8 ms).
+  Decoding 166.5 -> 183.5 tok/s. Against the CPU path (`pf_check`, as above): 600 tokens KL
+  6.8e-5, 2100 tokens 8e-4, 5000 tokens 1.4e-4; 18, 32 and 24 greedy tokens of 32 the CPU's.
 
 ### DGX Spark (GB10)
 
