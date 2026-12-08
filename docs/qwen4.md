@@ -195,7 +195,8 @@ whole decoding steps on the GPU (hyper-connections, n-gram embedding and QSA ind
 
 MTP does not pay on Metal: a 4-token verification pass takes about 30 ms against 11 ms for a
 step, so the cost-aware policy drafts in few rounds (6 of 116 on the code prompt) and still
-loses about 9% to plain decoding. Memory (macOS's peak resident set, which does not count the
+loses about 9% to plain decoding (since the multi-token matvecs were chosen for the M3, MTP
+gains 3-25%: see *MTP on Metal, round 2* below). Memory (macOS's peak resident set, which does not count the
 mapped weights the GPU reads): 1.6-2.0 GB on Metal after a short prompt, 2.3 GB with an image,
 2.4-3.0 GB with MTP, 3.0 / 3.9 GB after 4227 / 8989 tokens; on the CPU (which counts the mapped
 pages touched) 15.5-17.2 GB after a short prompt, 16.3-18.4 GB with MTP, 19.2 GB with an image,
@@ -239,6 +240,35 @@ one-token plan's ops and barriers.
   another kernel: within 1e-6 of theirs (`decode_hc_up_matches_three_ops`); the logits of 48
   greedy steps within 1e-5 of the three ops' (`OXINFER_DEC_HC_UP=0`) on IQ2_S, within 7e-3 on
   UD-Q4_K_M (the differences grow over the steps), the same tokens. Alternated twice: +8% / +7%.
+
+**MTP on Metal, round 2** (December 9; UD-Q4_K_M, the code prompt above through the CLI, 128
+greedy tokens, prompt lookup off, two runs alternated with the build before; tok/s):
+
+| | before | multi-token matvecs by GPU class |
+|---|---|---|
+| plain decoding | 99.1-99.3 | 98.7-99.0 (unchanged: one-token plans) |
+| `--mtp` (cost-aware) | 83.5-83.7 (1.15 tokens a pass) | 102.3-108.1 (1.74-2.02) |
+| `--mtp --mtp-fixed` (3 drafts) | 94.5-94.7 (30 ms a 4-token pass) | 123.3-124.5 (22 ms) |
+| `--mtp --mtp-fixed --exact-verify` | 107.4 (26 ms) | 106.3 (26 ms; the same text as plain decoding) |
+
+The 4-token verification pass took 30 ms against ~10 for a one-token step, and the matvecs were
+17 of them (`OXINFER_DEC_ONLY=barrier,mv`): fast plans ran every matvec on the fast verification
+kernel (`fv_*`), whose threadgroups take 32 rows each: the hyper-connections' down projections
+(256 x 8192, 81 a pass) ran on 8 threadgroups, their write weights (4 x 8192) on one, at 54-59 us
+where the exact multi-token kernels take 8-14 (`decode_mvk_bench`, which now times the fast
+kernel beside the exact ones). The kernel choices were measured on an M5 Max; on an M3 Ultra
+(80 cores) a fast plan now takes the exact kernels for outputs under 2048 rows, for 2048-4095
+rows below 6 tokens, and for wider ones below 3 tokens (at 2 tokens the exact kernels are as
+fast: 2048 x 4096 Q8_0 19 against 32 us), the fast kernel otherwise (`fv_m3_from`;
+`OXINFER_FV_FROM=a,b` moves the bounds). The exact kernels' own choices on M3-class GPUs
+(`mvk_table_m3`, rows split over SIMD-groups, 3-8 tokens) take the kinds reduced token by token
+for rows of one chunk a lane (Q8_0 2048 x 4096 at 4 tokens 61 -> 33 us, Q6_K 43 -> 31, Q4_K on
+packed rows 41 -> 36) and packed quants for long rows (Q8_0 4096 x 12288 at 4 tokens 195 ->
+155 us). The GPU's class comes from its
+Metal name (`metal::GpuClass`: M1-M3 and A14-A17 take the M3 choices; M4, M5 and any other GPU
+the M5 Max's, unchanged; `OXINFER_METAL_TUNE=m3` / `m5` overrides it). The pass is now 22 ms:
+matvecs 9 ms, routed experts 5 (each token's 8 experts read for it), norms 3, GLUs and element
+ops 2, Gated DeltaNet 2, barriers 3.
 
 llama.cpp on the Mac (Homebrew build 5780) does not load `qwen4exp`.
 

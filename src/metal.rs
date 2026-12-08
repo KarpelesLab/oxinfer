@@ -2520,6 +2520,54 @@ fn kquant_parts(k: GgmlType) -> Option<&'static [&'static [(u32, u32)]]> {
 /// A shared wrap (`MetalBackend::shared_wraps`): buffer, GPU address, plans using it.
 type SharedWrap = (usize, u64, usize);
 
+/// Which GPUs a kernel choice was tuned on: some decode kernels are chosen per class, as measured
+/// on an M3 Ultra (`M3`: the GPUs of M1-M3 and A14-A17) or an M5 Max (`M5`: M4, M5 and later, and
+/// any GPU not recognized). `OXINFER_METAL_TUNE=m3` / `m5` overrides the device's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GpuClass {
+    M3,
+    M5,
+}
+
+static GPU_CLASS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(GpuClass::M5 as u8);
+
+/// The class of a GPU by its Metal name ("Apple M3 Ultra", "Apple A17 Pro GPU") and family.
+fn gpu_class_of(name: &str, apple10: bool) -> GpuClass {
+    match std::env::var("OXINFER_METAL_TUNE").as_deref() {
+        Ok("m3") => return GpuClass::M3,
+        Ok("m5") => return GpuClass::M5,
+        _ => {}
+    }
+    if apple10 {
+        return GpuClass::M5;
+    }
+    // The chip's generation: the number after "M" (M1-M3) or "A" (A14-A17) in the name.
+    let generation = |p: char| {
+        name.split_whitespace().find_map(|w| {
+            let n = w.strip_prefix(p)?;
+            let d: String = n.chars().take_while(|c| c.is_ascii_digit()).collect();
+            d.parse::<u32>().ok().filter(|_| d.len() == n.len())
+        })
+    };
+    match (generation('M'), generation('A')) {
+        (Some(1..=3), _) | (_, Some(14..=17)) => GpuClass::M3,
+        _ => GpuClass::M5,
+    }
+}
+
+fn set_gpu_class(c: GpuClass) {
+    GPU_CLASS.store(c as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The class of the GPU of the last [`MetalBackend`] made (one GPU a process on Apple silicon).
+pub(crate) fn gpu_class() -> GpuClass {
+    if GPU_CLASS.load(std::sync::atomic::Ordering::Relaxed) == GpuClass::M3 as u8 {
+        GpuClass::M3
+    } else {
+        GpuClass::M5
+    }
+}
+
 pub struct MetalBackend {
     stats: Stats,
     o: Objc,
@@ -2642,6 +2690,9 @@ impl MetalBackend {
         // bypasses them at run time.
         let supports_family: unsafe extern "C" fn(Id, Sel, i64) -> u8 = o.msg_send();
         let apple10 = unsafe { supports_family(device, o.sel(c"supportsFamily:"), 1010) } != 0;
+        // SAFETY: `name` returns an NSString owned by the device.
+        let gpu_name = unsafe { o.nsstring_to_string(msg0(device, o.sel(c"name"))) };
+        set_gpu_class(gpu_class_of(&gpu_name, apple10));
         let mma_env = std::env::var("OXINFER_METAL_MMA").ok();
         let want_mma = match mma_env.as_deref() {
             Some("0") => false,

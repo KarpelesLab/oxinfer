@@ -227,6 +227,9 @@ impl MvkKind {
 fn mvk_table(fmt: MvFmt, long: bool, tall: bool, ks: usize, tt: usize) -> (usize, MvkKind) {
     use GgmlType::*;
     use MvkKind::*;
+    if let Some(v) = mvk_table_m3(fmt, long, tall, ks, tt) {
+        return v;
+    }
     let many = tt >= 6;
     let h = |half: bool| if half { Half } else { Float };
     if tt > 8 {
@@ -284,6 +287,30 @@ fn mvk_table(fmt: MvFmt, long: bool, tall: bool, ks: usize, tt: usize) -> (usize
         MvFmt::Bf16 | MvFmt::Gguf(F16) => (if !long && tt <= 6 { 1 } else { 2 }, Float),
         _ => (2, Float),
     }
+}
+
+/// [`mvk_table`]'s choices on M3-class GPUs ([`crate::metal::GpuClass::M3`]) where they differ,
+/// rows split over several SIMD-groups at 3 to 8 tokens (`decode_mvk_bench` over every variant on
+/// an M3 Ultra: 4096 x 4096, 2048 x 4096, 8192 x 2048, 4096 x 12288 and 12288 x 4096). The rows
+/// of one chunk a lane take the kinds reduced token by token, one row a threadgroup for the 8-bit
+/// and 6-bit formats (Q8_0 2048 x 4096, 4 tokens: 61 -> 33 us; Q6_K 2048 x 4096: 43 -> 31), packed
+/// Q4_K rows (2048 x 4096, 4 tokens: 41 -> 36 us on four rows); long rows take packed quants.
+fn mvk_table_m3(fmt: MvFmt, long: bool, tall: bool, ks: usize, tt: usize) -> Option<(usize, MvkKind)> {
+    use GgmlType::*;
+    use MvkKind::*;
+    if crate::metal::gpu_class() != crate::metal::GpuClass::M3 || ks == 1 || tall || !(3..=8).contains(&tt) {
+        return None;
+    }
+    let many = tt >= 6;
+    Some(match (fmt, long) {
+        (MvFmt::Gguf(Q8_0), false) => (1, OneH),
+        (MvFmt::Gguf(Q8_0), true) if !many => (2, Packed),
+        (MvFmt::Gguf(Q6_K), false) if tt >= 4 => (1, OneH),
+        (MvFmt::Gguf(Q6_K), true) if tt == 3 => (1, Half),
+        (MvFmt::Gguf(Q4_K), false) => (if many { 4 } else { 1 }, OneP),
+        (MvFmt::Gguf(Q4_K), true) => (2, Packed),
+        _ => return None,
+    })
 }
 
 /// A weight format with a decode matvec kernel.
@@ -1165,6 +1192,33 @@ const FV_FORMATS: [MvFmt; 9] = [
     MvFmt::Gguf(GgmlType::Q6_K),
 ];
 
+/// Fast plans on M3-class GPUs ([`crate::metal::GpuClass::M3`]): the token count from which a
+/// matvec of `n_out` rows takes the fast kernel instead of the exact ones (`usize::MAX`: never;
+/// None: other GPUs, the fast kernel always). The fast kernel's threadgroups take 32 rows each, so
+/// short outputs leave most of an 80-core GPU idle, and at 2 tokens the exact kernels are as fast
+/// or faster (`decode_mvk_bench`, M3 Ultra, Q8_0, 4 tokens: 256 x 8192 54 -> 12 us, 4 x 8192 59
+/// -> 8, 512 x 2048 16 -> 8; 2 tokens: 2048 x 4096 32 -> 19, 8192 x 2048 33 -> 29). From 4096
+/// rows the fast kernel from 3 tokens on, from 2048 rows from 6 (2048 x 4096 at 4 tokens: Q4_K 50
+/// -> 36 us, Q6_K 49 -> 31), below 2048 rows never. `OXINFER_FV_FROM=a,b` sets the token counts
+/// (`a` from 4096 rows, `b` from 2048).
+fn fv_m3_from(n_out: usize) -> Option<usize> {
+    if crate::metal::gpu_class() != crate::metal::GpuClass::M3 {
+        return None;
+    }
+    static B: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    let &(wide, mid) = B.get_or_init(|| {
+        let v: Vec<usize> = std::env::var("OXINFER_FV_FROM")
+            .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_default();
+        (v.first().copied().unwrap_or(3).max(1), v.get(1).copied().unwrap_or(6).max(1))
+    });
+    Some(match n_out {
+        4096.. => wide,
+        2048.. => mid,
+        _ => usize::MAX,
+    })
+}
+
 /// The fast verification matmul of a format (affine: oxinfer Q4 with MLX offsets) for up to `tt`
 /// tokens (one of [`MVK_TOKENS`]).
 fn fv_name(f: MvFmt, affine: bool, tt: usize) -> String {
@@ -1529,7 +1583,13 @@ pub(crate) fn mvk_class(t: usize) -> usize {
 pub(crate) enum MvkPipe {
     Exact([(Id, usize, usize); MVK_CLASSES.len()]),
     Fast(Id, usize, usize),
+    /// The exact kernels below `from` tokens (at most [`MVK_MIXED`] + 1: those of the first token
+    /// classes), the fast one from there on (see [`fv_m3_from`]).
+    Mixed([(Id, usize, usize); MVK_MIXED], (Id, usize, usize), usize),
 }
+
+/// Exact kernels an `MvkPipe::Mixed` holds (of 1 to 5 tokens: no larger than `Exact`).
+pub(crate) const MVK_MIXED: usize = 5;
 
 impl MvkPipe {
     /// The pipeline, rows per threadgroup and threads per threadgroup for a step of `t` tokens.
@@ -1537,6 +1597,13 @@ impl MvkPipe {
         match *self {
             MvkPipe::Exact(p) => p[mvk_class(t)],
             MvkPipe::Fast(pipe, nr, threads) => (pipe, nr, threads),
+            MvkPipe::Mixed(p, fast, from) => {
+                if t >= from {
+                    fast
+                } else {
+                    p[mvk_class(t)]
+                }
+            }
         }
     }
 }
@@ -4233,8 +4300,20 @@ impl MetalBackend {
                     } else {
                         None
                     };
+                    // M3-class GPUs: the exact kernels where the fast one's 32-row threadgroups
+                    // are too few to fill the GPU, or the step too short (see `fv_m3_from`).
+                    let fv = match (fv, fv_m3_from(n_out)) {
+                        (Some((p, rows)), Some(from)) if from > 1 => {
+                            match self.mvk_pipes(mw.fmt, n_out, n_in, ks, tokens.min(tt), mw2.is_some()) {
+                                Some(MvkPipe::Exact(e)) if from > MVK_MIXED + 1 => Some(MvkPipe::Exact(e)),
+                                Some(MvkPipe::Exact(e)) => Some(MvkPipe::Mixed(std::array::from_fn(|c| e[c]), (p, rows, 128), from)),
+                                _ => Some(MvkPipe::Fast(p, rows, 128)),
+                            }
+                        }
+                        (fv, _) => fv.map(|(p, rows)| MvkPipe::Fast(p, rows, 128)),
+                    };
                     let t = match fv {
-                        Some((p, rows)) => Some((MvkPipe::Fast(p, rows, 128), ts(x) as u32, ts(y) as u32, gate.map_or(0, ts) as u32)),
+                        Some(p) => Some((p, ts(x) as u32, ts(y) as u32, gate.map_or(0, ts) as u32)),
                         None if mt => Some((
                             self.mvk_pipes(mw.fmt, n_out, n_in, ks, tokens.min(tt), mw2.is_some())?,
                             ts(x) as u32,
@@ -12061,6 +12140,15 @@ mod tests {
                             )
                         });
                         let _ = write!(line, " | t{t} nr{nr}{}{} {us:.1} ({:.2}x)", kind.suffix(), g.suffix(), us / one);
+                    }
+                    // The fast verification matmul of the same step (fast plans), if the format has one.
+                    if gk == 0
+                        && t <= MVK_TOKENS[MVK_TOKENS.len() - 1]
+                        && let Some(fp) = be.fv_pipe(&wt(0), *MVK_TOKENS.iter().find(|&&c| c >= t).unwrap())
+                    {
+                        let us =
+                            best(&|e, c| encode_fv(e, fp, &wt(c), None, MvMode::Store, t, (st.x, 0), (st.y, 0), (st.y, 0), n_in, n_out));
+                        let _ = write!(line, " | t{t} fv {us:.1} ({:.2}x)", us / one);
                     }
                 }
                 println!("{line}");

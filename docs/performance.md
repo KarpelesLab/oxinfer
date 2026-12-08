@@ -2574,6 +2574,11 @@ against 11 ms for a step, the cost-aware policy drafts in a few rounds only (6 o
 code prompt) and still loses about 9%, and `--mtp-fixed` gives 71 (code, 2.7 tokens per pass)
 and 49 tok/s (prose).
 
+Round 2 (December 9, [qwen4.md](qwen4.md#metal)): the multi-token matvecs are chosen per GPU class
+(`metal::GpuClass`; the M3's figures from `decode_mvk_bench`, the M5 Max's choices unchanged), so a
+4-token verification pass takes 22 ms instead of 30: `--mtp` 83.6 -> 102-108 tok/s,
+`--mtp --mtp-fixed` 94.6 -> 124 (code prompt, UD-Q4_K_M), plain decoding 99.
+
 #### CPU decode threads on the M3 Ultra (December 2026)
 
 One-token steps run their parallel regions on `pool::decode_threads` threads: all but two of the
