@@ -522,6 +522,41 @@ Agreement with the CPU path, same machine:
   0.057 on the CPU), top-10 log-probabilities within 2.05. As large as oxinfer against itself
   through its other kernel path (above).
 
+### CUDA prompts, round 2 (December 10)
+
+The same card, `parity_bench` settings as above (warm, best of 3; the host shared with other
+jobs, load average around 100 of 192 threads, the GPU otherwise idle); "before" is master
+`50b94ae`, each row adds a change. tok/s:
+
+| | | pp512 | pp4096 | tg128 |
+|---|---|---:|---:|---:|
+| UD-Q4_K_M | before | 3557 | 4641 | 165.7 |
+| | QSA attention on the tensor cores | 3722 | 6576 | 167.0 |
+| GSQ-RCO IQ2_S | before | 3354 | 4624 | 169.2 |
+| | QSA attention on the tensor cores | 3511 | 6132 | 168.4 |
+
+Where a 2048-token prompt step went before (`OXINFER_CUDA_DECODE_TRACE=2`; `=3` now sums the
+device time per matvec shape too, and the step's line counts its launches), UD-Q4_K_M, the
+first step of a 4096-token prompt / the second: 290 / 394 ms, of it QSA's attention 87 / 160
+ms, the routed experts 58, the dense GEMMs 52, the Gated DeltaNet's rule 40, the routers' f32
+matvecs 20, the selection 3 / 19, the element-wise ops 12 / 27.
+
+- **QSA's attention on the tensor cores.** Prefill steps ran each token's sparse attention with
+  the multi-token plans' f32 kernel (`dattnst_*`, a block per head group and token, 32 tokens a
+  launch). Now a step whose tokens all select every block (up to 2051 visible positions: the
+  attention is causal) takes the dense prefill plans' tensor-core flash attention (`dfattn_D`,
+  f16 queries, keys, values and probabilities, f32 sums), and a step past the budget the same
+  kernel over each token's own blocks (`dfattns_D`): `dqsa_mask_t` turns each token's list of
+  positions (`dqsa_topk_t`'s) into a bit per block of 4, the kernel masks each row's scores by
+  its bits and skips a key tile no row of its 64 sees. The step's attention 87 -> 3.8 ms and
+  160 -> 8.3 ms. `cuda::tests::prefill_sparse_flash_attention_matches_definition` holds it to
+  1e-3 of the f64 definition over random selections (as the dense kernel's test);
+  `OXINFER_CUDA_QSA_FA=0` keeps the f32 kernel. Against the CPU path (`pf_check`, 32 greedy
+  tokens, KL over the top-20 at the last prompt position): 600 tokens 7.5e-5 (5.2e-5 before),
+  2100 tokens 5.9e-4 (1.9e-4), 5000 tokens (sparse from 2052 on) 1.9e-4 (5.1e-4); the greedy
+  continuations agree with the CPU's as far as before (18, 31 and 22 of 32 against 18, 31, 24:
+  near ties).
+
 ### DGX Spark (GB10)
 
 (Measured with the grouped experts on `gemmi_K`, which the f16 `gemmhx_K` path above has

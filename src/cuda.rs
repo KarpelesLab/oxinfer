@@ -359,6 +359,8 @@ std::thread_local! {
     /// While a decode plan records a step as a CUDA graph (`graph_begin`): the graph and its last
     /// node; launches on this thread become nodes after it instead of running.
     static GRAPH_REC: std::cell::Cell<Option<(*mut c_void, *mut c_void)>> = const { std::cell::Cell::new(None) };
+    /// Kernels launched (or recorded) on this thread, for the decode traces.
+    pub(crate) static LAUNCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 dlsym::library! {
@@ -1532,6 +1534,7 @@ impl CudaBackend {
 
     /// [`Self::launch3`] with `shmem` bytes of dynamic shared memory.
     fn launch_shm(&self, f: *mut c_void, grid: (u32, u32, u32), block: u32, shmem: u32, params: &mut [*mut c_void]) -> bool {
+        LAUNCHES.set(LAUNCHES.get() + 1);
         if let Some((g, last)) = GRAPH_REC.get() {
             // Recording: a node after the last one (its argument values copied now).
             let p = KernelNodeParams::new(f, grid, block, shmem, params.as_mut_ptr());
@@ -4599,6 +4602,151 @@ mod tests {
                 );
             }
             for ptr in [dk, dv, dq, dg, dsp, dout] {
+                unsafe { be.cu.cuMemFree_v2(ptr) };
+            }
+        }
+    }
+
+    /// QSA's sparse attention on the tensor cores (`dqsa_mask_t`, then `dfattns_D`): each query
+    /// of a step after cached positions over its own blocks (random ones, in `dqsa_topk_t`'s
+    /// list format, every block while at most `top` are complete), the incomplete tail and its
+    /// own position, with an output gate, against the f64 definition.
+    #[test]
+    fn prefill_sparse_flash_attention_matches_definition() {
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Dap {
+            nh: u32,
+            nkv: u32,
+            window: u32,
+            has_gate: u32,
+            g_stride: u32,
+            block: u32,
+            scale: f32,
+            _q: u32,
+        }
+        let mut seed = 11;
+        let (r, top) = (4usize, 9usize);
+        for (d, nh, nkv) in [(64usize, 4usize, 2usize), (128, 4, 2), (256, 8, 2)] {
+            let (t, pos0) = (300usize, 37usize);
+            let len = pos0 + t;
+            let (qs, gs) = (nh * d + 16, nh * d);
+            let k: Vec<f32> = (0..len * nkv * d).map(|_| rnd(&mut seed) * 2.0).collect();
+            let v: Vec<f32> = (0..len * nkv * d).map(|_| rnd(&mut seed) * 2.0).collect();
+            let q: Vec<f32> = (0..t * qs).map(|_| rnd(&mut seed) * 2.0).collect();
+            let gate: Vec<f32> = (0..t * gs).map(|_| rnd(&mut seed) * 4.0).collect();
+            let sp: Vec<u32> = (0..t).flat_map(|j| [(pos0 + j) as u32, pos0 as u32, t as u32, j as u32]).collect();
+            // Each token's positions: `top` random complete blocks in order, then the tail.
+            let sels = top * r + r;
+            let mut sel = vec![0u32; t * sels];
+            let mut seen: Vec<Vec<usize>> = Vec::with_capacity(t);
+            for j in 0..t {
+                let pos = pos0 + j;
+                let nb = (pos + 1) / r;
+                if nb <= top {
+                    seen.push((0..=pos).collect());
+                    continue;
+                }
+                let mut blocks: Vec<usize> = (0..nb).collect();
+                for i in 0..top {
+                    let pick = i + ((rnd(&mut seed) + 1.0) * 0.5 * (nb - i) as f32) as usize % (nb - i);
+                    blocks.swap(i, pick);
+                }
+                let mut b = blocks[..top].to_vec();
+                b.sort_unstable();
+                let mut list: Vec<usize> = b.iter().flat_map(|&b| b * r..(b + 1) * r).collect();
+                list.extend(nb * r..=pos);
+                for (i, &p) in list.iter().enumerate() {
+                    sel[j * sels + i] = p as u32;
+                }
+                seen.push(list);
+            }
+            let up = |v: &[f32]| be.upload_bytes(v.as_ptr() as *const u8, v.len() * 4).unwrap();
+            let (dk, dv, dq, dg) = (up(&k), up(&v), up(&q), up(&gate));
+            let dsp = be.upload_bytes(sp.as_ptr() as *const u8, sp.len() * 4).unwrap();
+            let dsel = be.upload_bytes(sel.as_ptr() as *const u8, sel.len() * 4).unwrap();
+            let mw = len.div_ceil(r).div_ceil(32) as u32;
+            let (mut dout, mut dmsk) = (0u64, 0u64);
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dout, t * nh * d * 4) }, 0);
+            assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dmsk, t * mw as usize * 4) }, 0);
+            let (fm, f) = (be.func("dqsa_mask_t").unwrap(), be.func(&format!("dfattns_{d}")).unwrap());
+            let scale = 1.0 / (d as f32).sqrt();
+            let p = Dap {
+                nh: nh as u32,
+                nkv: nkv as u32,
+                window: 0,
+                has_gate: 1,
+                g_stride: d as u32,
+                block: 0,
+                scale,
+                _q: 0,
+            };
+            let (tt, qsu, os, gsu) = (t as u32, qs as u32, (nh * d) as u32, gs as u32);
+            let (topu, rsh, selsu) = (top as u32, r.trailing_zeros(), sels as u32);
+            let mut margs = [
+                &dsel as *const _ as *mut c_void,
+                &dsp as *const _ as *mut c_void,
+                &dmsk as *const _ as *mut c_void,
+                &topu as *const _ as *mut c_void,
+                &rsh as *const _ as *mut c_void,
+                &selsu as *const _ as *mut c_void,
+                &mw as *const _ as *mut c_void,
+            ];
+            assert!(be.launch(fm, (tt, 1), 256, &mut margs));
+            let mut args = [
+                &dq as *const _ as *mut c_void,
+                &dk as *const _ as *mut c_void,
+                &dv as *const _ as *mut c_void,
+                &dout as *const _ as *mut c_void,
+                &dg as *const _ as *mut c_void,
+                &dsp as *const _ as *mut c_void,
+                &p as *const _ as *mut c_void,
+                &tt as *const _ as *mut c_void,
+                &qsu as *const _ as *mut c_void,
+                &os as *const _ as *mut c_void,
+                &gsu as *const _ as *mut c_void,
+                &dmsk as *const _ as *mut c_void,
+                &mw as *const _ as *mut c_void,
+                &rsh as *const _ as *mut c_void,
+            ];
+            assert!(be.launch(f, (tt.div_ceil(64), nh as u32), 128, &mut args));
+            let mut out = vec![0f32; t * nh * d];
+            assert_eq!(
+                unsafe { be.cu.cuMemcpyDtoH_v2(out.as_mut_ptr() as *mut c_void, dout, out.len() * 4) },
+                0
+            );
+            let mut worst = 0f64;
+            for (j, keys) in seen.iter().enumerate() {
+                for h in 0..nh {
+                    let kvh = h / (nh / nkv);
+                    let qr = &q[j * qs + h * d..j * qs + (h + 1) * d];
+                    let sc: Vec<f64> = keys
+                        .iter()
+                        .map(|&kp| {
+                            let kr = &k[(kp * nkv + kvh) * d..(kp * nkv + kvh + 1) * d];
+                            qr.iter().zip(kr).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() * scale as f64
+                        })
+                        .collect();
+                    let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let e: Vec<f64> = sc.iter().map(|s| (s - m).exp()).collect();
+                    let l: f64 = e.iter().sum();
+                    for i in 0..d {
+                        let mut r: f64 = keys
+                            .iter()
+                            .zip(&e)
+                            .map(|(&kp, w)| w * v[(kp * nkv + kvh) * d + i] as f64)
+                            .sum::<f64>()
+                            / l;
+                        r /= 1.0 + (-(gate[j * gs + h * d + i] as f64)).exp();
+                        worst = worst.max((out[j * nh * d + h * d + i] as f64 - r).abs());
+                    }
+                }
+            }
+            // f16 operands, as `prefill_flash_attention_matches_definition`.
+            assert!(worst < 1e-3, "dfattns_{d} heads {nh}/{nkv}: error {worst:.2e}");
+            for ptr in [dk, dv, dq, dg, dsp, dsel, dout, dmsk] {
                 unsafe { be.cu.cuMemFree_v2(ptr) };
             }
         }

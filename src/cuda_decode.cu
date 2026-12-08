@@ -1937,9 +1937,14 @@ __device__ __forceinline__ void fa_ldsm4t(unsigned int* r, const void* p) {
 }
 #define FA_Q 64
 #define FA_K 64
-template <int D, int KT>
+// SEL (QSA's sparse attention over a step's tokens, `dfattns_D`): row j sees the keys of the blocks
+// of r = 1 << rsh positions whose bits are set in its mw words at msk + j * mw (`dqsa_mask_t`), up
+// to its own position; a tile no row of the block sees is skipped. r <= KT, both powers of two, so
+// a tile's blocks are KT >> rsh bits of one word.
+template <int D, int KT, bool SEL = false>
 __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, const float* vc, float* out, const float* gate,
-                                            const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, unsigned int gs) {
+                                            const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, unsigned int gs,
+                                            const unsigned int* msk = nullptr, unsigned int mw = 0, unsigned int rsh = 0) {
     constexpr unsigned int LD = D + 8; // halves per shared row (ldmatrix rows on distinct banks)
     __shared__ __align__(16) unsigned short Ks[KT * LD];
     __shared__ __align__(16) unsigned short Vs[KT * LD];
@@ -1978,7 +1983,18 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
 #pragma unroll
     for (int i = 0; i < D / 8; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     for (unsigned int k0 = klo; k0 <= plast; k0 += KT) {
-        __syncthreads();
+        // (SEL: the tile's blocks each of the thread's two rows sees.)
+        unsigned int bm0 = 0, bm1 = 0;
+        if (SEL) {
+            unsigned int blk = k0 >> rsh, nbits = KT >> rsh, sh = blk & 31u;
+            unsigned int all = nbits >= 32 ? ~0u : (1u << nbits) - 1u;
+            if (qr0 < t) bm0 = (msk[(size_t)qr0 * mw + (blk >> 5)] >> sh) & all;
+            if (qr1 < t) bm1 = (msk[(size_t)qr1 * mw + (blk >> 5)] >> sh) & all;
+            // (Also the barrier before the tile's keys replace the last one's.)
+            if (!__syncthreads_or(bm0 | bm1)) continue;
+        } else {
+            __syncthreads();
+        }
         // The tile's keys and values (rows past plast as zeros) as f16.
         for (unsigned int i = tid; i < KT * D / 4; i += 128) {
             unsigned int r = i / (D / 4), c = 4 * (i % (D / 4));
@@ -2012,8 +2028,8 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
 #pragma unroll
             for (int e = 0; e < 2; e++) {
                 unsigned int kp = k0 + 8 * nt + 2 * c4 + e;
-                if (kp > P0 || kp < lo0) s[nt][e] = NEG;
-                if (kp > P1 || kp < lo1) s[nt][2 + e] = NEG;
+                if (kp > P0 || kp < lo0 || (SEL && !((bm0 >> ((kp - k0) >> rsh)) & 1u))) s[nt][e] = NEG;
+                if (kp > P1 || kp < lo1 || (SEL && !((bm1 >> ((kp - k0) >> rsh)) & 1u))) s[nt][2 + e] = NEG;
                 mx0 = fmaxf(mx0, s[nt][e]);
                 mx1 = fmaxf(mx1, s[nt][2 + e]);
             }
@@ -2090,6 +2106,38 @@ extern "C" __global__ void __launch_bounds__(128) dfattn_##D(const float* q, con
                                                              const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
                                                              unsigned int gs) { dfattn_body<D, KT>(q, kc, vc, out, gate, sp, p, t, qs, os, gs); }
 DFATTN(64, 64) DFATTN(128, 64) DFATTN(256, 32)
+// QSA's sparse attention over a step's tokens on the tensor cores (`Op::AttendSel`, fast prefill
+// plans): `dfattn_D` with each row's blocks from `dqsa_mask_t`.
+#define DFATTNS(D, KT) \
+extern "C" __global__ void __launch_bounds__(128) dfattns_##D(const float* q, const float* kc, const float* vc, float* out, const float* gate, \
+                                                              const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
+                                                              unsigned int gs, const unsigned int* msk, unsigned int mw, unsigned int rsh) { \
+    dfattn_body<D, KT, true>(q, kc, vc, out, gate, sp, p, t, qs, os, gs, msk, mw, rsh); }
+DFATTNS(64, 64) DFATTNS(128, 64) DFATTNS(256, 32)
+// The blocks (of r = 1 << rsh positions) each token of a step attends under QSA, as bits: block j of
+// the grid takes token j (position sp[4 j], its list `dqsa_topk_t` wrote at sel + j * sels), its
+// mw words at msk + j * mw. Every block up to its own while at most `top` are complete (the
+// attention is then causal), else the listed ones and the incomplete tail.
+extern "C" __global__ void dqsa_mask_t(const unsigned int* sel, const unsigned int* sp, unsigned int* msk, unsigned int top,
+                                       unsigned int rsh, unsigned int sels, unsigned int mw) {
+    unsigned int j = blockIdx.x, tid = threadIdx.x;
+    unsigned int pos = sp[4 * j], nb = (pos + 1) >> rsh, last = pos >> rsh;
+    unsigned int* m = msk + (size_t)j * mw;
+    bool dense = nb <= top;
+    for (unsigned int w = tid; w < mw; w += blockDim.x) {
+        unsigned int v = 0;
+        if (dense && w <= (last >> 5)) v = w < (last >> 5) ? ~0u : (2u << (last & 31u)) - 1u;
+        m[w] = v;
+    }
+    if (dense) return;
+    __syncthreads();
+    const unsigned int* s = sel + (size_t)j * sels;
+    for (unsigned int i = tid; i < top; i += blockDim.x) {
+        unsigned int b = s[i << rsh] >> rsh;
+        atomicOr(&m[b >> 5], 1u << (b & 31u));
+    }
+    if (tid == 0 && (nb << rsh) <= pos) atomicOr(&m[nb >> 5], 1u << (nb & 31u));
+}
 
 // ---- `dfattn2_D`: dfattn with the heads of a GQA group packed into one block and the key /
 // value tiles streamed. A 256-thread block (8 warps of 16 query rows) takes `hb` heads that

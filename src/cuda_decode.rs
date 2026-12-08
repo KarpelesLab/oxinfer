@@ -497,6 +497,11 @@ enum COp {
         /// null with `fa`), taken for steps over at least `fa2_from` positions.
         fa2: F,
         fa2_from: usize,
+        /// `Op::AttendSel` on fast prefill plans: the tensor-core kernel over each token's
+        /// selected blocks (`dfattns_D`) and the bits it reads them from (`dqsa_mask_t`; else
+        /// null). `fa` then takes the steps that select every block (causal attention).
+        fs: F,
+        mask: F,
         combine: F,
         q: P,
         out: P,
@@ -682,6 +687,8 @@ pub(super) struct CudaPlan<'b> {
     cs: u64,
     kvout: (u64, usize),
     part: u64,
+    /// Bytes at `part`.
+    part_bytes: usize,
     copy_rows: F,
     ops: Vec<COp>,
     head_from: usize,
@@ -1206,6 +1213,16 @@ fn fattn2_from(hd: usize) -> usize {
         Err(_) if hd == 64 => 0,
         Err(_) => 1024,
     }
+}
+
+/// Whether fast prefill plans run QSA's attention (`Op::AttendSel`) on the tensor cores: the
+/// causal `dfattn_D` while every token selects all blocks, else `dfattns_D` over each token's
+/// blocks (f16 keys, values and probabilities, as the dense prefill attention). With
+/// `OXINFER_CUDA_QSA_FA=0` the f32 `dattnst_*` of the multi-token plans, `PF_ATTN` tokens a
+/// launch, as before.
+fn qsa_fa_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_QSA_FA").map_or(true, |v| v != "0"))
 }
 
 /// `OXINFER_CUDA_DECODE_TRACE=1`: times each step's parts (synchronizing after the kernels).
@@ -1981,6 +1998,8 @@ impl CudaBackend {
                             } else {
                                 std::ptr::null_mut()
                             },
+                            fs: std::ptr::null_mut(),
+                            mask: std::ptr::null_mut(),
                             combine: self.func("dattn_combine")?,
                             q: byte(q),
                             out: byte(out),
@@ -2043,6 +2062,15 @@ impl CudaBackend {
                             .into_iter()
                             .find(|&g| rep.is_multiple_of(g) && g * d <= 16)
                             .unwrap_or(1);
+                        // The tensor-core kernels: blocks of a power of two of positions, at
+                        // most a key tile and at least 1/32 of it ([`qsa_fa_on`]).
+                        let kt = if hd == 256 { 32 } else { 64 };
+                        let sel_fast = fast_attn
+                            && qsa_fa_on()
+                            && matches!(hd, 64 | 128 | 256)
+                            && ratio.is_power_of_two()
+                            && ratio <= kt
+                            && kt / ratio <= 32;
                         ops.push(COp::Attn {
                             f: self.func(&format!("dattns_{d}_{grp}"))?,
                             ft: if mt {
@@ -2051,9 +2079,23 @@ impl CudaBackend {
                                 std::ptr::null_mut()
                             },
                             fr: std::ptr::null_mut(),
-                            fa: std::ptr::null_mut(),
+                            fa: if sel_fast {
+                                self.func(&format!("dfattn_{hd}"))?
+                            } else {
+                                std::ptr::null_mut()
+                            },
                             fa2: std::ptr::null_mut(),
                             fa2_from: usize::MAX,
+                            fs: if sel_fast {
+                                self.func(&format!("dfattns_{hd}"))?
+                            } else {
+                                std::ptr::null_mut()
+                            },
+                            mask: if sel_fast {
+                                self.func("dqsa_mask_t")?
+                            } else {
+                                std::ptr::null_mut()
+                            },
                             combine: self.func("dattn_combine")?,
                             q: byte(q),
                             out: byte(out),
@@ -2787,6 +2829,7 @@ impl CudaBackend {
             cs: arena + cs_off as u64,
             kvout: (arena + kvout_off as u64, kvout_len),
             part: arena + part_off as u64,
+            part_bytes: part_floats.max(1) * 4,
             copy_rows: self.func("dcopy_rows")?,
             ops,
             head_from,
@@ -3858,6 +3901,56 @@ impl CudaPlan<'_> {
                     p.hd,
                     &mut args![qa, oa, kc, vc, ko, vo, qn, kn, cs, sp, p, qs, os],
                 )
+            }
+            COp::Attn {
+                fa,
+                fs,
+                mask,
+                q,
+                out,
+                kv,
+                gate,
+                p,
+                idx,
+                ..
+            } if !fs.is_null() && p.block == 4 && {
+                // The step's selections fit the bits' room at `part` (one word per 32 blocks a
+                // token).
+                let r = p.window as usize;
+                let mw = (slot.kv[kv].synced + t).div_ceil(r).div_ceil(32);
+                t * mw * 4 <= self.part_bytes
+            } =>
+            {
+                let m = &slot.kv[kv];
+                let (qa, oa, ga, sp, qs, os, gs, is) = (q.a, out.a, gate.a, self.sp, st(q), st(out), st(gate), st(idx));
+                let (r, top) = (p.window, p._q);
+                // Causal while the last token's complete blocks fit the budget (`qsa_pick`).
+                let dense = (m.synced + t) / r as usize <= top as usize;
+                let pd = AttnP {
+                    window: 0,
+                    block: 0,
+                    _q: 0,
+                    ..p
+                };
+                if dense {
+                    be.launch(
+                        fa,
+                        (tt.div_ceil(64), p.nh),
+                        128,
+                        &mut args![qa, m.k, m.v, oa, ga, sp, pd, tt, qs, os, gs],
+                    )
+                } else {
+                    let (msk, rsh) = (self.part, r.trailing_zeros());
+                    let mw = ((m.synced + t).div_ceil(r as usize).div_ceil(32)) as u32;
+                    let ia = idx.a;
+                    be.launch(mask, (tt, 1), 256, &mut args![ia, sp, msk, top, rsh, is, mw])
+                        && be.launch(
+                            fs,
+                            (tt.div_ceil(64), p.nh),
+                            128,
+                            &mut args![qa, m.k, m.v, oa, ga, sp, pd, tt, qs, os, gs, msk, mw, rsh],
+                        )
+                }
             }
             COp::Attn {
                 fa,
@@ -5096,6 +5189,7 @@ impl CudaPlan<'_> {
             }
         }
         let t1 = std::time::Instant::now();
+        let n_launch0 = super::LAUNCHES.get();
         // Inputs: rows `ts` floats apart; per token (position, first position, tokens, index);
         // each RoPE table's rows.
         let rows = |src: &[f32], n: usize, ts: usize| -> Vec<f32> {
@@ -5144,12 +5238,14 @@ impl CudaPlan<'_> {
             .then(|| self.pinned_states(s.states))
             .flatten();
         let mut queued = 0;
-        let per_op = tr && std::env::var("OXINFER_CUDA_DECODE_TRACE").is_ok_and(|v| v == "2");
-        let mut kinds: std::collections::BTreeMap<&str, (usize, f64)> = Default::default();
+        let trace_level = std::env::var("OXINFER_CUDA_DECODE_TRACE").ok();
+        let per_op = tr && matches!(trace_level.as_deref(), Some("2" | "3"));
+        let by_shape = per_op && trace_level.as_deref() == Some("3");
+        let mut kinds: std::collections::BTreeMap<String, (usize, f64)> = Default::default();
         // (`OXINFER_CUDA_DECODE_TRACE=2`: an event after each op, the device time between them
-        // summed per kind of op.)
-        let mut events: Vec<(*mut c_void, &str)> = Vec::new();
-        let mark = |events: &mut Vec<(*mut c_void, &str)>, kind: &'static str| {
+        // summed per kind of op; `3`: per kind and matvec shape.)
+        let mut events: Vec<(*mut c_void, String)> = Vec::new();
+        let mark = |events: &mut Vec<(*mut c_void, String)>, kind: String| {
             let mut e = std::ptr::null_mut();
             // SAFETY: an event of the current context, recorded on the default stream.
             if unsafe { be.cu.cuEventCreate(&mut e, 0) } == 0 {
@@ -5158,7 +5254,7 @@ impl CudaPlan<'_> {
             }
         };
         if per_op {
-            mark(&mut events, "");
+            mark(&mut events, String::new());
         }
         self.q8_last.set(Default::default());
         self.xh_last.set(Default::default());
@@ -5260,7 +5356,7 @@ impl CudaPlan<'_> {
             }
             self.after_op(op, t);
             if per_op {
-                mark(&mut events, op.kind());
+                mark(&mut events, if by_shape { op.describe() } else { op.kind().to_string() });
             }
             if let Some(sg) = &stager {
                 for &c in &self.kv_writer[i] {
@@ -5328,7 +5424,7 @@ impl CudaPlan<'_> {
                 let mut ms = 0f32;
                 // SAFETY: two recorded events of this context.
                 if unsafe { be.cu.cuEventElapsedTime(&mut ms, w[0].0, w[1].0) } == Some(0) {
-                    let e = kinds.entry(w[1].1).or_default();
+                    let e = kinds.entry(w[1].1.clone()).or_default();
                     e.0 += 1;
                     e.1 += f64::from(ms) * 1e3;
                 }
@@ -5342,6 +5438,7 @@ impl CudaPlan<'_> {
             );
         }
         let tl = std::time::Instant::now();
+        let n_launch = super::LAUNCHES.get() - n_launch0;
         if tr {
             unsafe { be.cu.cuCtxSynchronize() };
         }
@@ -5416,7 +5513,7 @@ impl CudaPlan<'_> {
             let mut last = LAST.lock().unwrap();
             let gap = last.map_or(0.0, |l| t0.saturating_duration_since(l).as_secs_f64() * 1e6);
             eprintln!(
-                "[cuda decode step t={t}: states up {:.0} us, ops {:.0} us (launched in {:.0}), results {:.0} us, states down {:.0} us; {gap:.0} us since the last step]",
+                "[cuda decode step t={t}: states up {:.0} us, ops {:.0} us ({n_launch} launches in {:.0}), results {:.0} us, states down {:.0} us; {gap:.0} us since the last step]",
                 (t1 - t0).as_secs_f64() * 1e6,
                 (t2 - t1).as_secs_f64() * 1e6,
                 (tl - t1).as_secs_f64() * 1e6,
