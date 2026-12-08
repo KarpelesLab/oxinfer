@@ -812,6 +812,26 @@ keeps the CPU prefill. tok/s:
 From the CLI, a 1693-token chat prompt: 242.5 -> 988.0 tok/s; the greedy reply is the CPU
 prefill's for its first ~30 tokens (half activations against the CPU's, as on the M5).
 
+That is the drift of half operands, not a fault (checked the same day): `inkling2_cuda_check` on
+a 1700-token pseudo-random prompt in chunks of 512, the last 256 positions and 32 decode steps,
+against the engine's f32 passes on the same GPU (`OXINFER_INKLING_SG_PF=0`, whose prompt runs as
+passes of the exact multi-token kernels):
+
+| | prefill (256 positions): mean / max KL, same top | decode (32): mean KL, same top | greedy (33) |
+|---|---|---|---|
+| SIMD-group half GEMMs against the f32 passes | 9.5e-4 / 1.8e-2, 248/256 | 3.6e-4, 32/32 | 33/33 |
+| SIMD-group half GEMMs against the CPU | 1.7e-3 / 0.14, 250/256 | 1.2e-3, 30/32 | 4/33 |
+| f32 passes against the CPU | 1.5e-3 / 7.5e-2, 248/256 | 1.0e-3, 30/32 | 4/33 |
+
+The half GEMMs are closer to the GPU's own f32 path than the CPU is (on aarch64 the CPU path's
+experts take the int8 GEMM and its decode kernels round activations to int8;
+`OXINFER_PREFILL_GEMM=exact` left its logits byte-identical), no position stands out (no chunk
+boundary or window ring), and asked to summarize 6500 characters of [qwen4.md](qwen4.md) from
+the CLI (2403 tokens, 200 greedy tokens), the f32 passes' reply parts from the CPU's after 22
+characters and from the half GEMMs' after 22, the half GEMMs' from the CPU's after 138. The
+M5's matrix-unit prefill rounds its operands the same way (half rows,
+f32 sums).
+
 **transformers' quantized experts against oxinfer's.** Their kernels read the release's layout in
 place: per row, the E2M1 codes (16 bytes per 32 values, one `uint4` per lane, so a SIMD-group reads
 512 contiguous bytes) and the E4M3 scales as `ushort` pairs; oxinfer repacks the NVFP4 experts into
