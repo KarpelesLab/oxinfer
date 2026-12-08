@@ -688,6 +688,37 @@ On a DGX Spark (GB10; the same `parity_bench` settings, the `ci` profile, the cl
 two rounds in turn): IQ2_S tg128 74.2 / 73.6 -> 77.5 / 76.4, UD-Q4_K_M 56.1 / 55.4 -> 58.8 /
 58.9; pp512 unchanged (1679 / 1667 -> 1639 / 1663 and 1795 / 1792 -> 1752 / 1801).
 
+**Long prompts** (the same settings, prefill only, two rounds in turn; base `84f3164`, which
+has the change above and no other in prompts; the GPU shared at times with a test run, so the
+rows are each round's best):
+
+| | | pp512 | pp4096 | pp8192 |
+|---|---|---:|---:|---:|
+| UD-Q4_K_M | before | 6829 / 6907 | 9786 / 9811 | 9401 / 9331 |
+| | QSA scores staged, Gated DeltaNet loads ahead | 6901 / 6929 | **10539 / 10395** | **10401 / 10366** |
+| GSQ-RCO IQ2_S | before | 5823 / 5819 | 8623 / 8620 | 8241 / 8252 |
+| | QSA scores staged, Gated DeltaNet loads ahead | 5826 / 5714 | **8909 / 8856** | **9034 / 8893** |
+
+- **QSA's block scores through shared memory.** `dqsa_score_t` gave each thread a block of
+  keys and had it read that block's pooled key from memory itself: a warp's load touched 32
+  rows 512 bytes apart, a cache line per lane. A block of 256 threads now brings its 256 keys in
+  32 dimensions at a time, a warp per row (coalesced), into shared memory (stride 257: no bank
+  conflicts), and each thread sums its key against every indexer head from there, the 8 partial
+  sums of each head over the dimensions in the same order: the same scores, bit for bit (blocks
+  with fewer than 128 keys, the last of a context, keep the direct reads). The selection of a
+  2048-token step (`OXINFER_CUDA_DECODE_TRACE=2`, UD-Q4_K_M, an 8192-token prompt's steps):
+  2.4 / 22.6 / 30.5 / 41.2 ms -> 3.7 / 9.5 / 12.5 / 16.0. (The radix top-k after it was not
+  the cost: a parallel search for each pass's digit, tried, measured the same.)
+- **The Gated DeltaNet recurrence loads a token ahead.** `dgdn_seqw` (a warp per state column,
+  the fast prefill plans') read each token's key, query, beta, decay and value after the token
+  before had finished, so every token of the 2048 waited for a load; they now come in one token
+  ahead, the arithmetic unchanged: the rule's 30 layers 42-44 -> 29-31 ms a 2048-token step.
+- The prompts' logits are the same bits as before (`pf_check`, IQ2_S, 2100 and 5000 tokens:
+  log-probability difference 0, KL 0). The n-gram rows the host gathers (the section above's
+  16 ms) were measured again at 2-5 ms a step (17 ms only at the first, where the table's pages
+  are first touched); generate's prefill hands the model 2048 tokens a call, so gathering the
+  next step's rows during a step had nothing to overlap (tried: no change), and was dropped.
+
 The decoded token is now mostly launches: 1406 kernels a token in one CUDA graph (40 MoE layers,
 each with its norms, hyper-connection mixes and writes, routers and top-k as separate kernels),
 most of 2-6 us; the recurrent states already stay on the device between tokens (a step's states

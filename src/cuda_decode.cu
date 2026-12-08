@@ -879,6 +879,8 @@ extern "C" __global__ void dqsa_key_t(const float* k, float* kc, float* vc, floa
 // pooled key (value row b r + r - 1): per head the 8-accumulator dot of `crate::kernels::dot`, relu,
 // summed over the heads, times scale. Grid: enough blocks for the most blocks scored.
 struct DQS { unsigned int nh, d, half_rot, r, top; float eps, scale; unsigned int _p; };
+// Most indexer heads of `dqsa_score`'s staged keys (more: each thread reads its own key).
+#define QSA_SC_HEADS 8
 __device__ __forceinline__ void dqsa_score_body(const float* q, const float* vc, const float* w, float* sc, const float* cs,
                                                 const unsigned int* sp, DQS p) {
     __shared__ float qn[1024];
@@ -910,9 +912,51 @@ __device__ __forceinline__ void dqsa_score_body(const float* q, const float* vc,
     }
     __syncthreads();
     unsigned int b = blockIdx.x * blockDim.x + tid;
+    float s = 0.f;
+    // (A block of a few keys, the last of a short context, reads them as below: staging them would
+    // cost more.)
+    if (p.nh <= QSA_SC_HEADS && blockDim.x <= 256 && d % 32 == 0 && nb - blockIdx.x * blockDim.x >= blockDim.x / 2) {
+        // The block's keys come through shared memory 32 dimensions at a time, each warp loading
+        // whole rows (a thread reading its own key from memory took a cache line per lane per
+        // load), and every head's 8 partial sums run over the dimensions in order: the same sums
+        // as below, bit for bit.
+        __shared__ float kt[32 * 257];
+        float acc[QSA_SC_HEADS][8];
+#pragma unroll
+        for (int h = 0; h < QSA_SC_HEADS; h++)
+#pragma unroll
+            for (int l = 0; l < 8; l++) acc[h][l] = 0.f;
+        unsigned int b0 = blockIdx.x * blockDim.x;
+        for (unsigned int a0 = 0; a0 < d; a0 += 32) {
+            __syncthreads();
+            for (unsigned int rr = warp; rr < blockDim.x; rr += nw) {
+                unsigned int bb = b0 + rr;
+                kt[lane * 257 + rr] = bb < nb ? vc[((size_t)bb * p.r + p.r - 1) * d + a0 + lane] : 0.f;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int h = 0; h < QSA_SC_HEADS; h++) {
+                if ((unsigned int)h >= p.nh) break;
+#pragma unroll
+                for (unsigned int a = 0; a < 32; a += 8)
+#pragma unroll
+                    for (unsigned int l = 0; l < 8; l++)
+                        acc[h][l] = __fadd_rn(acc[h][l], __fmul_rn(qn[h * d + a0 + a + l], kt[(a + l) * 257 + tid]));
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < QSA_SC_HEADS; h++) {
+            if ((unsigned int)h >= p.nh) break;
+            float dt = 0.f;
+#pragma unroll
+            for (int l = 0; l < 8; l++) dt = __fadd_rn(dt, acc[h][l]);
+            s = __fadd_rn(s, fmaxf(dt, 0.f));
+        }
+        if (b < nb) sc[b] = s * p.scale;
+        return;
+    }
     if (b >= nb) return;
     const float* kb = vc + ((size_t)b * p.r + p.r - 1) * d;
-    float s = 0.f;
     for (unsigned int h = 0; h < p.nh; h++) {
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         for (unsigned int a = 0; a < d; a += 8)
@@ -1717,24 +1761,56 @@ __device__ __forceinline__ void dgdn_seqw_body(const float* c, const float* sc, 
     const float* bd = sc + 2 * p.key_dim + hv;
     const float* v = c + 2 * p.key_dim + hv * hdv + j;
     float* o_ = out + hv * hdv + j;
-    for (size_t t = 0; t < nt; t++) {
-        float beta = bd[t * ss], decay = bd[t * ss + p.nv];
-        float k[NP], kv = 0.f;
+    // A token's inputs (its key and query values, beta, decay, value) do not depend on the state:
+    // the next token's are loaded while this one's sums run (the same arithmetic in the same
+    // order, without a load's latency on the recurrence each token).
+    float k[NP], q[NP], beta = 0.f, decay = 0.f, vt = 0.f;
+    if (nt > 0) {
+        beta = bd[0];
+        decay = bd[p.nv];
+        vt = v[0];
 #pragma unroll
         for (int i = 0; i < NP; i++) {
-            k[i] = kn[t * ss + i * 32];
+            k[i] = kn[i * 32];
+            q[i] = qn[i * 32];
+        }
+    }
+    for (size_t t = 0; t < nt; t++) {
+        float k2[NP], q2[NP], beta2 = 0.f, decay2 = 0.f, v2 = 0.f;
+        if (t + 1 < nt) {
+            size_t u = t + 1;
+            beta2 = bd[u * ss];
+            decay2 = bd[u * ss + p.nv];
+            v2 = v[u * cs];
+#pragma unroll
+            for (int i = 0; i < NP; i++) {
+                k2[i] = kn[u * ss + i * 32];
+                q2[i] = qn[u * ss + i * 32];
+            }
+        }
+        float kv = 0.f;
+#pragma unroll
+        for (int i = 0; i < NP; i++) {
             s[i] = s[i] * decay;
             kv = fmaf(s[i], k[i], kv);
         }
-        float delta = (v[t * cs] - warp_sum(kv)) * beta;
+        float delta = (vt - warp_sum(kv)) * beta;
         float o = 0.f;
 #pragma unroll
         for (int i = 0; i < NP; i++) {
             s[i] = fmaf(k[i], delta, s[i]);
-            o = fmaf(s[i], qn[t * ss + i * 32], o);
+            o = fmaf(s[i], q[i], o);
         }
         o = warp_sum(o);
         if (lane == 0) o_[t * os] = o;
+#pragma unroll
+        for (int i = 0; i < NP; i++) {
+            k[i] = k2[i];
+            q[i] = q2[i];
+        }
+        beta = beta2;
+        decay = decay2;
+        vt = v2;
     }
 #pragma unroll
     for (int i = 0; i < NP; i++) S[(size_t)i * 32 * hdv] = s[i];
