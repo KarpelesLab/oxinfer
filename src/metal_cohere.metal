@@ -294,3 +294,111 @@ kernel void ca_copy(device const float4* src [[buffer(0)]], device float4* dst [
                     uint i [[thread_position_in_grid]]) {
     if (i < n4) dst[i] = src[i];
 }
+
+// ---- Decoder steps (`MetalCohereDec` in metal_cohere.rs): rows of several sequences, one token
+// each. Row t's (slot, position, cross-attention row offset, cross-attention length) in `meta`.
+// The self-attention caches: per layer, per slot, `max_len` rows of `nkv * hd`; the cross ones:
+// per layer, every slot's rows one after the other (`sum_n` rows of `nh * hd`).
+struct CDQ { uint nh; uint nkv; uint hd; uint rope; float eps; float scale; uint max_len; uint slots; uint layer; uint _p0; uint _p1; uint _p2; };
+// Threadgroup (h, t), hd threads: query head h < nh of row t RMS-normed with qn, rotated by row
+// t's cos / sin (`cs`: [t][hd], cos then sin) with `rope`, times `scale`, in place; key head h - nh
+// normed with kn and rotated into the key cache; value head h - nh - nkv copied into the value
+// cache (`dec`'s arithmetic as `crate::cohere_asr::Decoder::step_multi`'s).
+kernel void cd_qk(device float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]],
+                  device const float* qn [[buffer(3)]], device const float* kn [[buffer(4)]], device const float* cs [[buffer(5)]],
+                  device const uint4* meta [[buffer(6)]], device float* kc [[buffer(7)]], device float* vc [[buffer(8)]],
+                  constant CDQ& p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float buf[512];
+    threadgroup float red[32];
+    const uint h = tg.x, t = tg.y, hd = p.hd, half_ = hd / 2, kvd = p.nkv * hd;
+    const uint4 m = meta[t];
+    const ulong crow = ((ulong)(p.layer * p.slots + m.x) * p.max_len + m.y) * kvd;
+    if (h >= p.nh + p.nkv) {
+        uint vh = h - p.nh - p.nkv;
+        vc[crow + vh * hd + i] = v[(ulong)t * kvd + vh * hd + i];
+        return;
+    }
+    const bool isq = h < p.nh;
+    float x = isq ? q[(ulong)t * p.nh * hd + h * hd + i] : k[(ulong)t * kvd + (h - p.nh) * hd + i];
+    float s = simd_sum(x * x);
+    if (lane == 0) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s = 0.f;
+    for (uint j = 0; j < (hd + 31) / 32; j++) s += red[j];
+    float r = powr(s / float(hd) + p.eps, -0.5f);
+    x *= r * (isq ? qn[i] : kn[i]);
+    if (p.rope != 0) {
+        buf[i] = x;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint f = i % half_;
+        float c = cs[(ulong)t * hd + f], sn = cs[(ulong)t * hd + half_ + f];
+        x = i < half_ ? buf[i] * c - buf[i + half_] * sn : buf[i] * c + buf[i - half_] * sn;
+    }
+    if (isq) q[(ulong)t * p.nh * hd + h * hd + i] = x * p.scale;
+    else kc[crow + (h - p.nh) * hd + i] = x;
+}
+
+// Most keys `cd_attn` takes (its scores stay in threadgroup memory).
+#define CD_MAXK 4096
+struct CDA { uint nh; uint nkv; uint hd; uint cross; uint max_len; uint slots; uint layer; uint sum_n; };
+// Threadgroup (h, t): query head h of row t (scaled already) over its sequence's keys: the self
+// cache's positions 0 .. pos, or its cross rows; softmax, then the values' weighted sum.
+kernel void cd_attn(device const float* q [[buffer(0)]], device const float* kc [[buffer(1)]], device const float* vc [[buffer(2)]],
+                    device float* out [[buffer(3)]], device const uint4* meta [[buffer(4)]], constant CDA& p [[buffer(5)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]], uint2 nt2 [[threads_per_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sc[CD_MAXK];
+    threadgroup float4 qv[64];
+    threadgroup float red[32];
+    const uint nt = nt2.x;
+    const uint h = tg.x, t = tg.y, hd = p.hd, kvd = p.nkv * hd, nsg = (nt + 31) / 32;
+    const uint4 m = meta[t];
+    const uint kh = h / (p.nh / p.nkv);
+    ulong base;
+    uint len;
+    if (p.cross != 0) {
+        base = ((ulong)p.layer * p.sum_n + m.z) * kvd;
+        len = m.w;
+    } else {
+        base = (ulong)(p.layer * p.slots + m.x) * p.max_len * kvd;
+        len = m.y + 1;
+    }
+    len = min(len, (uint)CD_MAXK);
+    device const float* K = kc + base + kh * hd;
+    device const float* V = vc + base + kh * hd;
+    device const float4* q4 = (device const float4*)(q + (ulong)t * p.nh * hd + h * hd);
+    for (uint j = i; j < hd / 4; j += nt) qv[j] = q4[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = -INFINITY;
+    for (uint j = i; j < len; j += nt) {
+        device const float4* kr = (device const float4*)(K + (ulong)j * kvd);
+        float s = 0.f;
+        for (uint d4 = 0; d4 < hd / 4; d4++) s += dot(kr[d4], qv[d4]);
+        sc[j] = s;
+        mx = max(mx, s);
+    }
+    mx = simd_max(mx);
+    if (lane == 0) red[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    for (uint j = 1; j < nsg; j++) mx = max(mx, red[j]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.f;
+    for (uint j = i; j < len; j += nt) {
+        float e = exp(sc[j] - mx);
+        sc[j] = e;
+        sum += e;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) red[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = 0.f;
+    for (uint j = 0; j < nsg; j++) sum += red[j];
+    const float inv = 1.0f / sum;
+    for (uint dd = i; dd < hd; dd += nt) {
+        float a = 0.f;
+        for (uint j = 0; j < len; j++) a += sc[j] * V[(ulong)j * kvd + dd];
+        out[(ulong)t * p.nh * hd + h * hd + dd] = a * inv;
+    }
+}

@@ -72,3 +72,52 @@ pub trait Session: Send {
         tap_out: &mut Vec<(usize, Vec<f32>)>,
     ) -> bool;
 }
+
+/// The decoder's layers (`crate::cohere_asr`'s): RMSNorms before the self-attention (per-head
+/// RMSNorm and rotate-half RoPE of the queries and keys, grouped key heads), the cross-attention
+/// (per-head RMSNorm of the queries; the keys, normed, and values made once per sequence) and the
+/// SwiGLU feed-forward; no biases.
+pub struct DecLayer<'a> {
+    pub self_norm: &'a [f32],
+    pub q: Lin<'a>,
+    pub k: Lin<'a>,
+    pub v: Lin<'a>,
+    pub o: Lin<'a>,
+    pub q_norm: &'a [f32],
+    pub k_norm: &'a [f32],
+    pub cross_norm: &'a [f32],
+    pub cq: Lin<'a>,
+    pub co: Lin<'a>,
+    pub cq_norm: &'a [f32],
+    pub ffn_norm: &'a [f32],
+    pub ffn: Ffn<'a>,
+}
+
+pub struct Decoder<'a> {
+    pub d: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub inter: usize,
+    pub vocab: usize,
+    pub eps: f32,
+    pub layers: Vec<DecLayer<'a>>,
+    /// The final RMSNorm's weights.
+    pub norm: &'a [f32],
+    /// The output projection (`[vocab, d]`).
+    pub head: Lin<'a>,
+}
+
+/// Decoder steps on the device for several sequences at once (the chunks of a recording): each
+/// step feeds one token to each of some of the sequences, at its next position.
+pub trait DecSession: Send {
+    /// Starts `cross.len()` sequences (slot `i` of later steps: per layer the cross-attention's
+    /// keys and values over its `ns[i]` encoder positions, `[ns[i], d]` rows each, the keys
+    /// normed), their self-attention caches empty with room for `max_len` positions. False when
+    /// the device declined.
+    fn start(&mut self, m: &Decoder, cross: &[Vec<(Vec<f32>, Vec<f32>)>], ns: &[usize], max_len: usize) -> bool;
+    /// One step: row `j` is `x[j]` (`[d]`, the token's embedding) of sequence `slots[j]` at its
+    /// next position and rotate-half RoPE rows `cos[j]` / `sin[j]` (`[head_dim / 2]` each; no
+    /// slot twice); with `logits`, every row's (`[rows, vocab]`).
+    fn step(&mut self, m: &Decoder, slots: &[usize], x: &[f32], cos: &[f32], sin: &[f32], logits: Option<&mut [f32]>) -> bool;
+}

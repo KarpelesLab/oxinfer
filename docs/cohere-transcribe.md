@@ -223,6 +223,28 @@ A chunk of ~400 positions takes ~185 ms on the GPU: the GEMMs ~120 ms (2.0 G wei
 (`OXINFER_COHERE_SKIP`), the other kernels ~25. Encoding the next chunk on a thread while the
 host decodes the current one (tried) gained nothing: the decoder's threads lost what the overlap saved.
 
+**The decoder on the device** (December 9). Greedy decoding runs the decoder's steps on Metal
+(`MetalCohereDec`, `crate::gpu::cohere::DecSession`): the chunks of a group (as the CPU path
+groups them, up to 16) are sequences of one session, a step feeds one token to each unfinished
+chunk, and every matrix is read once for all the step's rows (the decode plans' multi-token
+matvecs, bf16 weights, f32 sums); the per-head RMSNorm and RoPE of the queries and keys and the
+caches' stores (`cd_qk`), and both attentions per row over its own chunk's caches (`cd_attn`, f32)
+run in the same command buffer. The prompt is fed to every chunk at once, a token a step. The
+cross-attention keys and values are made on the host as before and uploaded once. A single chunk
+decoded greedily takes the session too; sampling keeps the host path, and
+`OXINFER_COHERE_DEC_DEVICE=0` keeps it for everything. On the 28 clips: 28/28 verbatim and
+clean transcripts and 942/942 word times as before; the 285.6 s file gives the same transcript.
+
+| | encoder | decoder (785 tokens) | total | real time |
+|---|---|---|---|---|
+| before (decoder on the CPU, chunks decoded together) | 1.65 s | 1.02 s | 2.74 s | 104x |
+| after | 1.65 s | 0.54-0.55 s | 2.25-2.27 s | 126-127x |
+
+Of the decoder's 0.55 s (`OXINFER_COHERE_PROF=1`): the cross-attention keys on the host 0.10 s,
+the prompt 0.045 s, 93 steps 0.40 s (4.1 ms each with 9 rows, 3.1 ms with 4): about 13
+barrier-separated stages a layer, each mostly latency at these sizes, not the 266 MB of weights
+a step reads.
+
 ### DGX Spark (GB10)
 
 One DGX Spark (GB10, sm_121, 20 Arm cores), December 9, the machine's cluster server idle; 321.3
@@ -255,7 +277,9 @@ other kernels 11.3 ms); the subsampling on the CPU ~50 ms a chunk. The transcrip
 
 Not done:
 
-- **The decoder on the device**: its steps run on the CPU (2.3 ms a token on the M3 Ultra).
+- **The decoder on CUDA**: its steps run on the CPU there (Metal: above). On Metal, fewer
+  stages a step (the norms into the matvecs after them, the query norms into the attention) and
+  the cross-attention keys and values made on the device.
 - **Chunks in one encoder pass**: more rows per GEMM (larger tiles, fewer weight reads) and
   fewer barriers.
 - **Batching**: several recordings are transcribed in turn, not in shared passes.

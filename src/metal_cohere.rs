@@ -3,10 +3,15 @@
 //! long as the session. The matmuls are the half GEMMs (`MMA_SHADER_SRC`: half input rows with a
 //! power-of-two scale, on the matrix units or the SIMD-group matrices), attention, the
 //! convolution module's middle and the norms the `ca_*` kernels of `metal_cohere.metal`.
+//!
+//! The decoder's steps ([`MetalCohereDec`]) run there too: up to [`DEC_ROWS`] rows a step (a
+//! token of each of several chunks), each matrix read once for all of them (the multi-token
+//! matvecs of the decode plans), the per-head norms, RoPE and the cache stores and both
+//! attentions (`cd_qk`, `cd_attn`) per row over its own chunk's caches, in one command buffer.
 
-use super::decode::{FastEnc, Fns, run_concurrent};
+use super::decode::{FastEnc, Fns, MvMode, MvWeight, MvkPipe, NormParams, encode_mvk_t, mv_variant, run_concurrent};
 use super::*;
-use crate::gpu::cohere::{Encoder, Ffn, Lin, Session};
+use crate::gpu::cohere::{DecSession, Decoder, Encoder, Ffn, Lin, Session};
 
 pub(crate) const SRC: &str = include_str!("metal_cohere.metal");
 
@@ -581,6 +586,504 @@ impl Session for MetalCohere {
             // SAFETY: tap ti's n rows are at ti * r * d.
             unsafe { std::ptr::copy_nonoverlapping(t.add(ti * r * d), v.as_mut_ptr(), n * d) };
             tap_out.push((li, v));
+        }
+        true
+    }
+}
+
+// ---- Decoder steps -----------------------------------------------------------------------------
+
+/// Most rows a decoder step takes (the multi-token matvecs' widest class).
+const DEC_ROWS: usize = 16;
+/// Most keys `cd_attn` takes (`CD_MAXK` in the shader).
+const CD_MAXK: usize = 4096;
+
+/// Buffer slots of a decoder session.
+#[derive(Clone, Copy)]
+enum D {
+    X = 0,
+    H,
+    Q,
+    K,
+    V,
+    Att,
+    G,
+    Log,
+    Cs,
+    Meta,
+    SelfK,
+    SelfV,
+    CrossK,
+    CrossV,
+    Consts,
+}
+const NDBUF: usize = 15;
+
+/// A matvec of the decoder: its weight and multi-token kernels.
+struct DMv {
+    w: MvWeight,
+    pipes: MvkPipe,
+}
+
+/// The decoder's matvecs and norms, made once per decoder.
+struct DecPrep {
+    /// The address of the first layer's first norm weight they were made from.
+    key: usize,
+    /// Per layer: q, k, v, o, cross q, cross o, the gate (of the gate / up pair), down.
+    mv: Vec<[DMv; 8]>,
+    /// The gate / up pair's up matrix per layer.
+    up: Vec<MvWeight>,
+    head: DMv,
+    /// Byte offsets in `D::Consts`: per layer self_norm, q_norm, k_norm, cross_norm, cq_norm,
+    /// ffn_norm; the final norm.
+    norms: Vec<[usize; 6]>,
+    norm: usize,
+}
+
+pub(crate) struct MetalCohereDec {
+    be: &'static MetalBackend,
+    f: Fns,
+    norm: Id,
+    qk: Id,
+    attn: Id,
+    bufs: Vec<DBuf>,
+    prep: Option<DecPrep>,
+    /// The sequences: their cross rows' offsets and counts, their next positions.
+    cross: Vec<(usize, usize)>,
+    pos: Vec<usize>,
+    max_len: usize,
+    sum_n: usize,
+}
+
+// SAFETY: as `MetalCohere`.
+unsafe impl Send for MetalCohereDec {}
+
+#[repr(C)]
+struct Cdq {
+    nh: u32,
+    nkv: u32,
+    hd: u32,
+    rope: u32,
+    eps: f32,
+    scale: f32,
+    max_len: u32,
+    slots: u32,
+    layer: u32,
+    _p: [u32; 3],
+}
+
+#[repr(C)]
+struct Cda {
+    nh: u32,
+    nkv: u32,
+    hd: u32,
+    cross: u32,
+    max_len: u32,
+    slots: u32,
+    layer: u32,
+    sum_n: u32,
+}
+
+impl MetalBackend {
+    /// [`crate::gpu::Backend::cohere_dec_session`]: on the multi-token matvecs.
+    pub(crate) fn cohere_dec_session_impl(&'static self) -> Option<Box<dyn DecSession>> {
+        Some(Box::new(MetalCohereDec {
+            be: self,
+            f: Fns::new(self),
+            norm: self.named_pipeline("dec_rms_norm")?,
+            qk: self.named_pipeline("cd_qk")?,
+            attn: self.named_pipeline("cd_attn")?,
+            bufs: (0..NDBUF)
+                .map(|_| DBuf {
+                    id: std::ptr::null_mut(),
+                    cap: 0,
+                })
+                .collect(),
+            prep: None,
+            cross: Vec::new(),
+            pos: Vec::new(),
+            max_len: 0,
+            sum_n: 0,
+        }))
+    }
+}
+
+impl Drop for MetalCohereDec {
+    fn drop(&mut self) {
+        let void: MsgVoid = self.be.o.msg_send();
+        for b in &self.bufs {
+            if !b.id.is_null() {
+                unsafe { void(b.id, self.be.sels.release) };
+            }
+        }
+    }
+}
+
+/// Grows `s` to at least `bytes` (contents lost when it grows).
+fn grow(be: &MetalBackend, s: &mut DBuf, bytes: usize) -> bool {
+    if s.cap >= bytes && !s.id.is_null() {
+        return true;
+    }
+    let new_len: MsgNewBufLen = be.o.msg_send();
+    let void: MsgVoid = be.o.msg_send();
+    let cap = bytes.max(256).div_ceil(PAGE) * PAGE;
+    let id = unsafe { new_len(be.device, be.sels.new_buffer_len, cap, 0) };
+    if id.is_null() {
+        return false;
+    }
+    if !s.id.is_null() {
+        unsafe { void(s.id, be.sels.release) };
+    }
+    s.id = id;
+    s.cap = cap;
+    true
+}
+
+impl MetalCohereDec {
+    fn ensure(&mut self, b: D, bytes: usize) -> bool {
+        grow(self.be, &mut self.bufs[b as usize], bytes)
+    }
+
+    fn host(&self, b: D) -> *mut f32 {
+        self.f.contents(self.bufs[b as usize].id) as *mut f32
+    }
+
+    /// The matvecs' kernels and the norms' weights (once per decoder).
+    fn prepare(&mut self, m: &Decoder) -> bool {
+        let key = m.layers.first().map_or(0, |l| l.self_norm.as_ptr() as usize);
+        if self.prep.as_ref().is_some_and(|p| p.key == key) {
+            return true;
+        }
+        let be = self.be;
+        let keep = |l: &Lin| {
+            if let Some(mw) = l.dev.downcast_ref::<MetalWeight>() {
+                mw.keep_resident(&be.residency);
+            }
+        };
+        let dmv = |l: &Lin, pair: bool| -> Option<DMv> {
+            if l.bias.is_some() {
+                return None;
+            }
+            let w = MvWeight::new(&l.w, l.dev, l.n_out, l.n_in)?;
+            let (_, ks) = mv_variant(w.fmt, l.n_in);
+            let pipes = be.mvk_pipes(w.fmt, l.n_out, l.n_in, ks, DEC_ROWS, pair)?;
+            keep(l);
+            Some(DMv { w, pipes })
+        };
+        let mut mv = Vec::with_capacity(m.layers.len());
+        let mut up = Vec::with_capacity(m.layers.len());
+        for l in &m.layers {
+            let set = (|| {
+                Some([
+                    dmv(&l.q, false)?,
+                    dmv(&l.k, false)?,
+                    dmv(&l.v, false)?,
+                    dmv(&l.o, false)?,
+                    dmv(&l.cq, false)?,
+                    dmv(&l.co, false)?,
+                    dmv(&l.ffn.gate, true)?,
+                    dmv(&l.ffn.down, false)?,
+                ])
+            })();
+            let u = &l.ffn.up;
+            let (Some(set), Some(uw)) = (set, MvWeight::new(&u.w, u.dev, u.n_out, u.n_in)) else {
+                return false;
+            };
+            if uw.fmt != set[6].w.fmt || u.bias.is_some() {
+                return false;
+            }
+            keep(u);
+            mv.push(set);
+            up.push(uw);
+        }
+        let Some(head) = dmv(&m.head, false) else {
+            return false;
+        };
+        let mut consts: Vec<f32> = Vec::new();
+        let mut put = |x: &[f32]| -> usize {
+            let o = consts.len();
+            consts.extend_from_slice(x);
+            consts.resize(consts.len().next_multiple_of(64), 0.0);
+            o * 4
+        };
+        let norms: Vec<[usize; 6]> = m
+            .layers
+            .iter()
+            .map(|l| {
+                [
+                    put(l.self_norm),
+                    put(l.q_norm),
+                    put(l.k_norm),
+                    put(l.cross_norm),
+                    put(l.cq_norm),
+                    put(l.ffn_norm),
+                ]
+            })
+            .collect();
+        let norm = put(m.norm);
+        if !self.ensure(D::Consts, consts.len() * 4) {
+            return false;
+        }
+        // SAFETY: sized above; the device is idle.
+        unsafe { std::ptr::copy_nonoverlapping(consts.as_ptr(), self.host(D::Consts), consts.len()) };
+        self.prep = Some(DecPrep {
+            key,
+            mv,
+            up,
+            head,
+            norms,
+            norm,
+        });
+        true
+    }
+}
+
+impl DecSession for MetalCohereDec {
+    fn start(&mut self, m: &Decoder, cross: &[Vec<(Vec<f32>, Vec<f32>)>], ns: &[usize], max_len: usize) -> bool {
+        let (d, nh, nkv, hd, nl) = (m.d, m.heads, m.kv_heads, m.head_dim, m.layers.len());
+        let s = cross.len();
+        let shapes = nh * hd == d
+            && nkv > 0
+            && nh.is_multiple_of(nkv)
+            && hd.is_multiple_of(32)
+            && (32..=256).contains(&hd)
+            && (1..=CD_MAXK).contains(&max_len)
+            && s > 0
+            && ns.len() == s
+            && ns.iter().all(|&n| (1..=CD_MAXK).contains(&n))
+            && m.head.n_out == m.vocab
+            && m.layers.iter().all(|l| {
+                [&l.q, &l.o, &l.cq, &l.co].iter().all(|x| x.n_out == d && x.n_in == d)
+                    && [&l.k, &l.v].iter().all(|x| x.n_out == nkv * hd && x.n_in == d)
+                    && [l.q_norm, l.k_norm, l.cq_norm].iter().all(|w| w.len() == hd)
+                    && [l.self_norm, l.cross_norm, l.ffn_norm].iter().all(|w| w.len() == d)
+                    && l.ffn.gate.n_out == m.inter
+                    && l.ffn.up.n_out == m.inter
+                    && l.ffn.down.n_in == m.inter
+                    && l.ffn.down.n_out == d
+            })
+            && cross
+                .iter()
+                .zip(ns)
+                .all(|(c, &n)| c.len() == nl && c.iter().all(|(k, v)| k.len() == n * d && v.len() == n * d));
+        if !shapes || !self.prepare(m) {
+            return false;
+        }
+        let sum_n: usize = ns.iter().sum();
+        let kvd = nkv * hd;
+        let ok = self.ensure(D::SelfK, nl * s * max_len * kvd * 4)
+            && self.ensure(D::SelfV, nl * s * max_len * kvd * 4)
+            && self.ensure(D::CrossK, nl * sum_n * d * 4)
+            && self.ensure(D::CrossV, nl * sum_n * d * 4);
+        if !ok {
+            return false;
+        }
+        self.cross.clear();
+        let mut off = 0;
+        for &n in ns {
+            self.cross.push((off, n));
+            off += n;
+        }
+        // SAFETY: sized above; the device is idle. Layer l's rows of every sequence in order.
+        unsafe {
+            let (kb, vb) = (self.host(D::CrossK), self.host(D::CrossV));
+            for (c, &(o, n)) in cross.iter().zip(&self.cross) {
+                for (l, (k, v)) in c.iter().enumerate() {
+                    let at = (l * sum_n + o) * d;
+                    std::ptr::copy_nonoverlapping(k.as_ptr(), kb.add(at), n * d);
+                    std::ptr::copy_nonoverlapping(v.as_ptr(), vb.add(at), n * d);
+                }
+            }
+        }
+        self.pos = vec![0; s];
+        self.max_len = max_len;
+        self.sum_n = sum_n;
+        true
+    }
+
+    fn step(&mut self, m: &Decoder, slots: &[usize], x: &[f32], cos: &[f32], sin: &[f32], logits: Option<&mut [f32]>) -> bool {
+        let (d, nh, nkv, hd, nl, v) = (m.d, m.heads, m.kv_heads, m.head_dim, m.layers.len(), m.vocab);
+        let t = slots.len();
+        let half = hd / 2;
+        let s = self.pos.len();
+        if t == 0
+            || t > DEC_ROWS
+            || x.len() != t * d
+            || cos.len() != t * half
+            || sin.len() != t * half
+            || slots.iter().any(|&j| j >= s || self.pos[j] >= self.max_len)
+            || (1..t).any(|i| slots[..i].contains(&slots[i]))
+            || logits.as_ref().is_some_and(|l| l.len() < t * v)
+            || self.prep.is_none()
+        {
+            return false;
+        }
+        let kvd = nkv * hd;
+        let ok = self.ensure(D::X, t * d * 4)
+            && self.ensure(D::H, t * d * 4)
+            && self.ensure(D::Q, t * d * 4)
+            && self.ensure(D::K, t * kvd * 4)
+            && self.ensure(D::V, t * kvd * 4)
+            && self.ensure(D::Att, t * d * 4)
+            && self.ensure(D::G, t * m.inter * 4)
+            && self.ensure(D::Log, t * v * 4)
+            && self.ensure(D::Cs, t * hd * 4)
+            && self.ensure(D::Meta, t * 16);
+        if !ok {
+            return false;
+        }
+        // SAFETY: sized above; the device is idle (the last step was waited for).
+        unsafe {
+            std::ptr::copy_nonoverlapping(x.as_ptr(), self.host(D::X), t * d);
+            let cs = self.host(D::Cs);
+            let meta = self.host(D::Meta) as *mut u32;
+            for (j, &sl) in slots.iter().enumerate() {
+                std::ptr::copy_nonoverlapping(cos.as_ptr().add(j * half), cs.add(j * hd), half);
+                std::ptr::copy_nonoverlapping(sin.as_ptr().add(j * half), cs.add(j * hd + half), half);
+                let (co, cn) = self.cross[sl];
+                let row = [sl as u32, self.pos[sl] as u32, co as u32, cn as u32];
+                std::ptr::copy_nonoverlapping(row.as_ptr(), meta.add(4 * j), 4);
+            }
+        }
+        let ids: [Id; NDBUF] = std::array::from_fn(|i| self.bufs[i].id);
+        let id = |b: D| ids[b as usize];
+        let pr = self.prep.as_ref().unwrap();
+        let cst = id(D::Consts);
+        let (max_len, sum_n) = (self.max_len, self.sum_n);
+        let want = logits.is_some();
+        let norm_threads = (d / 8).next_multiple_of(32).clamp(32, 1024);
+        let scale = (hd as f32).powf(-0.5);
+        // The RMSNorm of X's rows with the weights at `w` into H.
+        let norm = |e: &FastEnc, w: usize| {
+            e.pipe(self.norm);
+            e.buf(id(D::X), 0, 0);
+            e.buf(id(D::H), 0, 1);
+            e.buf(cst, w, 2);
+            e.bytes(
+                &NormParams {
+                    n: d as u32,
+                    eps: m.eps,
+                    has_w: 1,
+                    add: 0,
+                    x_stride: d as u32,
+                    o_stride: d as u32,
+                    pre: 1.0,
+                    _p: 0,
+                },
+                3,
+            );
+            e.dispatch((t, 1), norm_threads);
+            e.barrier();
+        };
+        // `y = W x` (by `mode`) of every row, x / y rows `sx` / `sy` floats apart; no barrier.
+        let mv = |e: &FastEnc, a: &DMv, w2: Option<&MvWeight>, mode: MvMode, xb: D, yb: D, sx: usize, sy: usize| {
+            encode_mvk_t(
+                e,
+                a.pipes.pick(t),
+                &a.w,
+                w2,
+                mode,
+                t,
+                (id(xb), 0),
+                (id(yb), 0),
+                (id(yb), 0),
+                (sx, sy, 0),
+            );
+        };
+        let qk = |e: &FastEnc, l: usize, nkh: usize, rope: bool, qn: usize, kn: usize| {
+            e.pipe(self.qk);
+            e.buf(id(D::Q), 0, 0);
+            e.buf(id(D::K), 0, 1);
+            e.buf(id(D::V), 0, 2);
+            e.buf(cst, qn, 3);
+            e.buf(cst, kn, 4);
+            e.buf(id(D::Cs), 0, 5);
+            e.buf(id(D::Meta), 0, 6);
+            e.buf(id(D::SelfK), 0, 7);
+            e.buf(id(D::SelfV), 0, 8);
+            e.bytes(
+                &Cdq {
+                    nh: nh as u32,
+                    nkv: nkh as u32,
+                    hd: hd as u32,
+                    rope: rope as u32,
+                    eps: m.eps,
+                    scale,
+                    max_len: max_len as u32,
+                    slots: s as u32,
+                    layer: l as u32,
+                    _p: [0; 3],
+                },
+                9,
+            );
+            e.dispatch((nh + 2 * nkh, t), hd);
+            e.barrier();
+        };
+        let attn = |e: &FastEnc, l: usize, cross: bool| {
+            e.pipe(self.attn);
+            e.buf(id(D::Q), 0, 0);
+            e.buf(id(if cross { D::CrossK } else { D::SelfK }), 0, 1);
+            e.buf(id(if cross { D::CrossV } else { D::SelfV }), 0, 2);
+            e.buf(id(D::Att), 0, 3);
+            e.buf(id(D::Meta), 0, 4);
+            e.bytes(
+                &Cda {
+                    nh: nh as u32,
+                    nkv: if cross { nh } else { nkv } as u32,
+                    hd: hd as u32,
+                    cross: cross as u32,
+                    max_len: max_len as u32,
+                    slots: s as u32,
+                    layer: l as u32,
+                    sum_n: sum_n as u32,
+                },
+                5,
+            );
+            e.dispatch((nh, t), hd);
+            e.barrier();
+        };
+        let (ok, _) = run_concurrent(self.be, &self.f, std::slice::from_ref(&(0..1)), |e, _| {
+            for li in 0..nl {
+                let (w, nm) = (&pr.mv[li], &pr.norms[li]);
+                // Self-attention.
+                norm(e, nm[0]);
+                mv(e, &w[0], None, MvMode::Store, D::H, D::Q, d, d);
+                mv(e, &w[1], None, MvMode::Store, D::H, D::K, d, kvd);
+                mv(e, &w[2], None, MvMode::Store, D::H, D::V, d, kvd);
+                e.barrier();
+                qk(e, li, nkv, true, nm[1], nm[2]);
+                attn(e, li, false);
+                mv(e, &w[3], None, MvMode::Add, D::Att, D::X, d, d);
+                e.barrier();
+                // Cross-attention.
+                norm(e, nm[3]);
+                mv(e, &w[4], None, MvMode::Store, D::H, D::Q, d, d);
+                e.barrier();
+                qk(e, li, 0, false, nm[4], nm[4]);
+                attn(e, li, true);
+                mv(e, &w[5], None, MvMode::Add, D::Att, D::X, d, d);
+                e.barrier();
+                // The feed-forward.
+                norm(e, nm[5]);
+                mv(e, &w[6], Some(&pr.up[li]), MvMode::SiluPair, D::H, D::G, d, m.inter);
+                e.barrier();
+                mv(e, &w[7], None, MvMode::Add, D::G, D::X, m.inter, d);
+                e.barrier();
+            }
+            if want {
+                norm(e, pr.norm);
+                mv(e, &pr.head, None, MvMode::Store, D::H, D::Log, d, v);
+            }
+        });
+        if !ok {
+            return false;
+        }
+        for &sl in slots {
+            self.pos[sl] += 1;
+        }
+        if let Some(l) = logits {
+            // SAFETY: Log holds t rows of the vocabulary; the step has completed.
+            unsafe { std::ptr::copy_nonoverlapping(self.host(D::Log), l.as_mut_ptr(), t * v) };
         }
         true
     }

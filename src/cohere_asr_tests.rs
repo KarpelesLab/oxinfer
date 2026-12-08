@@ -244,6 +244,42 @@ fn metal_device_encoder_matches_host() {
     }
 }
 
+#[test]
+fn device_decoder_matches_host() {
+    // The decoder's steps on the active backend's session (Metal: the multi-token matvecs, f32
+    // attention) against the host path's, three chunks at once and one alone: the same greedy
+    // tokens, about the same mean log-probabilities. Nothing to check without a session.
+    if crate::gpu::ensure(DevicePref::Auto).ok().flatten().is_none() || crate::gpu::exact() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("oxinfer-cohere-tiny-{}-devdec", std::process::id()));
+    tiny::write_sized(&dir, (32, 2, 48, 3, 5), (128, 4, 2, 32, 192, 2)).unwrap();
+    let dir = TinyDir(dir);
+    let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
+    let encs: Vec<Encoded> = [(1.5, 21), (2.5, 22), (0.8, 23)]
+        .iter()
+        .map(|&(secs, seed)| crate::gpu::on_cpu(|| m.encode(&m.feature_extractor().features(&audio(secs, seed), 1e-5), false)))
+        .collect();
+    let prompt = m.prompt(&Request::default()).unwrap();
+    let req = Request {
+        max_new_tokens: Some(12),
+        ..Default::default()
+    };
+    let mut s = crate::sampler::Sampler::new(0.0, 0, 1.0, 0);
+    for refs in [encs.iter().collect::<Vec<_>>(), vec![&encs[1]]] {
+        let host = crate::gpu::on_cpu(|| m.generate_many(&refs, &prompt, &req, &mut s, &|| false));
+        let Some(dev) = m.generate_many_device(&refs, &prompt, &req, &mut s, &|| false) else {
+            eprintln!("device_decoder_matches_host: no device session, nothing compared");
+            return;
+        };
+        assert_eq!(dev.len(), host.len());
+        for ((t1, lp1, _), (t2, lp2, _)) in dev.iter().zip(&host) {
+            assert_eq!(t1, t2);
+            assert!((lp1 - lp2).abs() < 1e-3, "{lp1} vs {lp2}");
+        }
+    }
+}
+
 #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 #[test]
 fn cuda_device_encoder_matches_host() {

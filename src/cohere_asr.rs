@@ -948,6 +948,9 @@ struct Decoder<'a> {
     layers: Vec<DecLayer<'a>>,
     norm: Vec<f32>,
     inv_freq: Vec<f32>,
+    /// The device session of decoder steps ([`crate::gpu::cohere::DecSession`]), made on first
+    /// use.
+    gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::cohere::DecSession>>>,
 }
 
 /// The decoder's caches for one sequence: per layer the self-attention keys and values and the
@@ -1009,21 +1012,114 @@ impl<'a> Decoder<'a> {
             norm: vector(files, &format!("{p}final_norm.weight"), d)?,
             inv_freq: rope_inv_freq(hd, c.rope_theta, 1.0),
             cfg: c.clone(),
+            gpu: std::sync::Mutex::new(None),
         })
+    }
+
+    /// The cross-attention keys (normed per head) and values of every layer over the encoder
+    /// output `enc` (`[n, enc_d]`), `[n, heads * head_dim]` each.
+    fn cross_kv(&self, enc: &[f32], n: usize, enc_d: usize) -> Vec<(Vec<f32>, Vec<f32>)> {
+        let c = &self.cfg;
+        let (d, nh, hd, eps) = (c.hidden_size, c.num_attention_heads, c.head_dim, c.rms_norm_eps);
+        let mut mem = vec![0f32; n * d];
+        linear(&self.bridge, d, enc_d, enc, n, &mut mem);
+        self.layers
+            .iter()
+            .map(|l| {
+                let (mut k, mut v) = (vec![0f32; n * nh * hd], vec![0f32; n * nh * hd]);
+                crate::model::linear_multi(&mut [(&l.ck, nh * hd, &mut k), (&l.cv, nh * hd, &mut v)], d, &mem, n);
+                for_chunks(&mut k, hd, true, |_, head| rmsnorm_f32w_inplace(head, &l.ck_norm, eps));
+                (k, v)
+            })
+            .collect()
+    }
+
+    /// The decoder as `crate::gpu::cohere` describes it to a device session; None without device
+    /// weights for every matrix, in exact mode, or with `OXINFER_COHERE_DEC_DEVICE=0`.
+    fn device(&self) -> Option<crate::gpu::cohere::Decoder<'_>> {
+        use crate::gpu::cohere::{DecLayer as DL, Decoder as DD, Ffn as DF, Lin as DLin};
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if crate::gpu::exact() || *OFF.get_or_init(|| std::env::var("OXINFER_COHERE_DEC_DEVICE").is_ok_and(|v| v == "0")) {
+            return None;
+        }
+        let c = &self.cfg;
+        let (d, nh, nkv, hd, inter) = (
+            c.hidden_size,
+            c.num_attention_heads,
+            c.num_key_value_heads,
+            c.head_dim,
+            c.intermediate_size,
+        );
+        fn lin<'s>(l: &'s Lin<'_>, n_out: usize, n_in: usize) -> Option<DLin<'s>> {
+            Some(DLin {
+                w: l.as_ref(),
+                dev: l.device_weight(n_out, n_in)?,
+                n_out,
+                n_in,
+                bias: None,
+            })
+        }
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| {
+                if l.ffn.gate_b.is_some() || l.ffn.up_b.is_some() || l.ffn.down_b.is_some() {
+                    return None;
+                }
+                Some(DL {
+                    self_norm: &l.self_norm,
+                    q: lin(&l.q, nh * hd, d)?,
+                    k: lin(&l.k, nkv * hd, d)?,
+                    v: lin(&l.v, nkv * hd, d)?,
+                    o: lin(&l.o, d, nh * hd)?,
+                    q_norm: &l.q_norm,
+                    k_norm: &l.k_norm,
+                    cross_norm: &l.cross_norm,
+                    cq: lin(&l.cq, nh * hd, d)?,
+                    co: lin(&l.co, d, nh * hd)?,
+                    cq_norm: &l.cq_norm,
+                    ffn_norm: &l.ffn_norm,
+                    ffn: DF {
+                        gate: lin(&l.ffn.gate, inter, d)?,
+                        up: lin(&l.ffn.up, inter, d)?,
+                        down: lin(&l.ffn.down, d, inter)?,
+                    },
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(DD {
+            d,
+            heads: nh,
+            kv_heads: nkv,
+            head_dim: hd,
+            inter,
+            vocab: c.vocab_size,
+            eps: c.rms_norm_eps,
+            layers,
+            norm: &self.norm,
+            head: lin(&self.head, c.vocab_size, d)?,
+        })
+    }
+
+    /// The f32 rows of the embeddings of `ids`.
+    fn embed_rows(&self, ids: &[u32]) -> Vec<f32> {
+        let d = self.cfg.hidden_size;
+        let mut x = vec![0f32; ids.len() * d];
+        for (row, &id) in x.chunks_exact_mut(d).zip(ids) {
+            for (xv, &w) in row.iter_mut().zip(&self.embed[id as usize * d..(id as usize + 1) * d]) {
+                *xv = bf16_to_f32(w);
+            }
+        }
+        x
     }
 
     /// A state for decoding over the encoder output `enc` (`[n, enc_d]`): the cross-attention
     /// keys and values of every layer.
     fn start(&self, enc: &[f32], n: usize, enc_d: usize) -> DecoderState {
         let c = &self.cfg;
-        let (d, nh, hd, eps) = (c.hidden_size, c.num_attention_heads, c.head_dim, c.rms_norm_eps);
-        let mut mem = vec![0f32; n * d];
-        linear(&self.bridge, d, enc_d, enc, n, &mut mem);
+        let (nh, hd) = (c.num_attention_heads, c.head_dim);
         let mut cross = Vec::with_capacity(self.layers.len());
-        for l in &self.layers {
-            let (mut k, mut v) = (vec![0f32; n * nh * hd], vec![0f32; n * nh * hd]);
-            crate::model::linear_multi(&mut [(&l.ck, nh * hd, &mut k), (&l.cv, nh * hd, &mut v)], d, &mem, n);
-            for_chunks(&mut k, hd, true, |_, head| rmsnorm_f32w_inplace(head, &l.ck_norm, eps));
+        for (k, v) in self.cross_kv(enc, n, enc_d) {
             let mut cache = LayerCache::new(nh, hd);
             cache.push(&k, &v, n);
             cross.push(cache);
@@ -1630,6 +1726,9 @@ impl CohereAsr {
         sampler: &mut crate::sampler::Sampler,
         stop: &dyn Fn() -> bool,
     ) -> Vec<(Vec<u32>, f32, bool)> {
+        if let Some(r) = self.generate_many_device(encs, prompt, req, sampler, stop) {
+            return r;
+        }
         let k = encs.len();
         let d = self.cfg.encoder.hidden_size;
         let room = self.cfg.max_length.saturating_sub(prompt.len());
@@ -1697,6 +1796,126 @@ impl CohereAsr {
             .collect()
     }
 
+    /// [`Self::generate_many`] with the decoder's steps on the device
+    /// ([`crate::gpu::cohere::DecSession`]: the chunks' rows through every matrix together, each
+    /// row's attention over its own chunk's caches; the prompt's tokens fed to every chunk at
+    /// once); None when the device declined (before anything was sampled).
+    fn generate_many_device(
+        &self,
+        encs: &[&Encoded],
+        prompt: &[u32],
+        req: &Request,
+        sampler: &mut crate::sampler::Sampler,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Vec<(Vec<u32>, f32, bool)>> {
+        let k = encs.len();
+        let dec = &self.decoder;
+        if k == 0 || k > 16 || prompt.is_empty() {
+            return None;
+        }
+        let be = crate::gpu::active()?;
+        let mut guard = dec.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(be.cohere_dec_session()?);
+        }
+        let sess = guard.as_mut()?;
+        let dd = dec.device()?;
+        let d = self.cfg.encoder.hidden_size;
+        let v = dd.vocab;
+        let room = self.cfg.max_length.saturating_sub(prompt.len());
+        let max_new = req.max_new_tokens.map_or(room, |m| m.min(room));
+        let t0 = crate::clock::Instant::now();
+        let cross: Vec<Vec<(Vec<f32>, Vec<f32>)>> = encs.iter().map(|e| dec.cross_kv(&e.states, e.n, d)).collect();
+        let t_cross = t0.elapsed().as_secs_f64();
+        let ns: Vec<usize> = encs.iter().map(|e| e.n).collect();
+        if !sess.start(&dd, &cross, &ns, prompt.len() + max_new + 1) {
+            return None;
+        }
+        drop(cross);
+        // The prompt, its token j at position j of every chunk.
+        let all: Vec<usize> = (0..k).collect();
+        let mut logits = vec![0f32; k * v];
+        for (j, &id) in prompt.iter().enumerate() {
+            let x = dec.embed_rows(&vec![id; k]);
+            let (cos, sin) = rope_tables(&vec![j; k], &dec.inv_freq);
+            let last = j + 1 == prompt.len();
+            if !sess.step(&dd, &all, &x, &cos, &sin, last.then_some(&mut logits[..])) {
+                return None;
+            }
+        }
+        let t_prompt = t0.elapsed().as_secs_f64();
+        let (mut t_dev, mut n_steps) = (0f64, 0usize);
+        let _decode = crate::pool::decode_scope();
+        let mut out = vec![Vec::new(); k];
+        let mut sums = vec![(0f64, 0usize); k];
+        let mut done = vec![max_new == 0; k];
+        // Each chunk's logits row in `logits` (the rows of the last step).
+        let mut row: Vec<usize> = (0..k).collect();
+        let mut stopped = false;
+        loop {
+            let mut next: Vec<(usize, u32)> = Vec::new();
+            for i in 0..k {
+                if done[i] {
+                    continue;
+                }
+                let lg = &mut logits[row[i] * v..(row[i] + 1) * v];
+                for &s in req.suppress_tokens {
+                    if let Some(x) = lg.get_mut(s as usize) {
+                        *x = f32::NEG_INFINITY;
+                    }
+                }
+                let id = sampler.sample(lg);
+                if id == self.cfg.eos_token_id {
+                    done[i] = true;
+                    continue;
+                }
+                let m = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let lse = m + lg.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
+                sums[i].0 += lg[id as usize] as f64 - lse;
+                sums[i].1 += 1;
+                out[i].push(id);
+                if out[i].len() == max_new {
+                    done[i] = true;
+                } else {
+                    next.push((i, id));
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            if stop() {
+                stopped = true;
+                break;
+            }
+            let slots: Vec<usize> = next.iter().map(|n| n.0).collect();
+            let ids: Vec<u32> = next.iter().map(|n| n.1).collect();
+            let x = dec.embed_rows(&ids);
+            let positions: Vec<usize> = next.iter().map(|&(i, _)| prompt.len() + out[i].len() - 1).collect();
+            let (cos, sin) = rope_tables(&positions, &dec.inv_freq);
+            let ts = crate::clock::Instant::now();
+            let ok = sess.step(&dd, &slots, &x, &cos, &sin, Some(&mut logits[..next.len() * v]));
+            t_dev += ts.elapsed().as_secs_f64();
+            n_steps += 1;
+            assert!(ok, "Metal: a Cohere decoder step failed");
+            for (r, &(i, _)) in next.iter().enumerate() {
+                row[i] = r;
+            }
+        }
+        if std::env::var_os("OXINFER_COHERE_PROF").is_some() {
+            eprintln!(
+                "[decoder on the device: {k} chunks, cross-attention keys {t_cross:.3}s, prompt {:.3}s, {n_steps} steps {:.3}s (of which the device's passes {t_dev:.3}s)]",
+                t_prompt - t_cross,
+                t0.elapsed().as_secs_f64() - t_prompt
+            );
+        }
+        Some(
+            out.into_iter()
+                .zip(sums)
+                .map(|(o, (sum, count))| (o, if count > 0 { (sum / count as f64) as f32 } else { 0.0 }, stopped))
+                .collect(),
+        )
+    }
+
     /// The text of generated tokens (special tokens skipped, trimmed).
     pub fn decode_text(&self, tokens: &[u32]) -> String {
         self.tok.decode(tokens, true).unwrap_or_default().trim().to_string()
@@ -1745,8 +1964,15 @@ impl CohereAsr {
             }
             let t2 = Instant::now();
             let encs: Vec<&Encoded> = items.iter().filter_map(|it| it.4.as_ref()).collect();
+            // (A single chunk decoded greedily takes the device's steps too, when it has them.)
+            let one_greedy = encs.len() == 1 && req.temperature <= 0.0;
             let results = if encs.len() > 1 {
                 self.generate_many(&encs, &prompt, req, &mut sampler, &stop)
+            } else if let Some(r) = one_greedy
+                .then(|| self.generate_many_device(&encs, &prompt, req, &mut sampler, &stop))
+                .flatten()
+            {
+                r
             } else {
                 encs.iter()
                     .map(|enc| {

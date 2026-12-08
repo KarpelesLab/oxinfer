@@ -351,6 +351,11 @@ pub trait Backend: Send + Sync {
     fn cohere_session(&'static self) -> Option<Box<dyn cohere::Session>> {
         None
     }
+    /// A session running Cohere Transcribe 2 decoder steps on the device (see
+    /// [`cohere::DecSession`]); None when the backend has none.
+    fn cohere_dec_session(&'static self) -> Option<Box<dyn cohere::DecSession>> {
+        None
+    }
     /// The realtime voice isolator's weights uploaded for whole stream steps on the device (see
     /// [`vi`]); None when the backend has none.
     fn vi_device(&'static self, _m: &vi::Model) -> Option<std::sync::Arc<dyn vi::Device>> {

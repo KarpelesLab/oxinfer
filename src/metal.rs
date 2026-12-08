@@ -4820,6 +4820,10 @@ impl Backend for MetalBackend {
         self.cohere_session_impl()
     }
 
+    fn cohere_dec_session(&'static self) -> Option<Box<dyn crate::gpu::cohere::DecSession>> {
+        self.cohere_dec_session_impl()
+    }
+
     fn vi_device(&'static self, m: &crate::gpu::vi::Model) -> Option<std::sync::Arc<dyn crate::gpu::vi::Device>> {
         self.vi_device_impl(m)
     }

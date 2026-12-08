@@ -99,7 +99,17 @@ pub fn write(dir: &Path) -> Result<()> {
 /// layers and a depthwise kernel of `kc` (shapes the device passes take: heads of 160, widths
 /// in multiples of 64).
 pub fn write_encoder(dir: &Path, d: usize, heads: usize, inter: usize, layers: usize, kc: usize) -> Result<()> {
-    let (dd, dh, dkv, dhd, dinter, dlayers) = (32usize, 4usize, 2usize, 8usize, 48usize, 2usize);
+    write_sized(dir, (d, heads, inter, layers, kc), (32, 4, 2, 8, 48, 2))
+}
+
+/// [`write_encoder`] with a decoder of width `dd`, `dh` heads of `dhd` over `dkv` key-value
+/// heads, feed-forwards of `dinter` and `dlayers` layers (shapes the device steps take: heads of
+/// 32 or more).
+pub fn write_sized(
+    dir: &Path,
+    (d, heads, inter, layers, kc): (usize, usize, usize, usize, usize),
+    (dd, dh, dkv, dhd, dinter, dlayers): (usize, usize, usize, usize, usize, usize),
+) -> Result<()> {
     let (ch, mels, ah) = (8usize, 128usize, 16usize);
     std::fs::create_dir_all(dir.join(crate::cohere_asr::ALIGNMENT_TOKENIZER_DIR))?;
     let config = json!({

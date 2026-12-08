@@ -2473,17 +2473,18 @@ pub(crate) fn mv_variant(fmt: MvFmt, n_in: usize) -> (usize, usize) {
     (1, (nch / 16).clamp(1, 4).next_power_of_two().min(4))
 }
 
+/// Parameters of `dec_rms_norm` (`NP` in the shader).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct NormParams {
-    n: u32,
-    eps: f32,
-    has_w: u32,
-    add: u32,
-    x_stride: u32,
-    o_stride: u32,
-    pre: f32,
-    _p: u32,
+pub(crate) struct NormParams {
+    pub(crate) n: u32,
+    pub(crate) eps: f32,
+    pub(crate) has_w: u32,
+    pub(crate) add: u32,
+    pub(crate) x_stride: u32,
+    pub(crate) o_stride: u32,
+    pub(crate) pre: f32,
+    pub(crate) _p: u32,
 }
 
 #[repr(C)]
