@@ -1510,6 +1510,53 @@ kernel void dec_rms_norm_rt(device const float* x [[buffer(0)]], device float* o
     rms_norm_body(x + (ulong)r.y * ts.x, out + (ulong)r.y * ts.y, w, p, r.x, tid, nt.x, sg, lane, red);
 }
 
+// Qwen4-Exp's hyper-connection write and the next read's per-stream norms (`dec_hc_post_norm` in
+// metal_decode.rs): threadgroup (s, t) takes stream s of token t, `x[s n + i] += y[i] * 2
+// sigmoid(inj[s] / hc)` (dec_ew mode 5, hp its parameters), then `rms_norm_body`'s arithmetic on
+// the values written (rows of n <= 8 * threads; `p._p`: each stream's weights n floats on). ts:
+// the tokens' x, y, inj, out strides.
+kernel void dec_hc_post_norm(device float* x [[buffer(0)]], device float* out [[buffer(1)]], device const float* w [[buffer(2)]],
+                             constant NP& p [[buffer(3)]], device const float* y [[buffer(4)]], device const float* inj [[buffer(5)]],
+                             constant float4& hp [[buffer(6)]], constant uint4& ts [[buffer(7)]],
+                             uint2 r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                             uint2 nt2 [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[32];
+    const uint s = r.x, t = r.y, nt = nt2.x;
+    device float* xr = x + (ulong)t * ts.x + (ulong)s * p.x_stride;
+    device const float* yr = y + (ulong)t * ts.y;
+    device float* o = out + (ulong)t * ts.w + (ulong)s * p.o_stride;
+    w += (ulong)s * p._p;
+    float g = 2.0f / (1.0f + precise::exp(-inj[(ulong)t * ts.z + s] * hp.z));
+    float xv[8], wv[8];
+    for (uint j = 0; j < 8; j++) {
+        uint i = tid + j * nt;
+        float v = 0.f;
+        if (i < p.n) {
+            v = xr[i];
+            v += yr[i] * g;
+            xr[i] = v;
+        }
+        xv[j] = v * p.pre;
+    }
+    for (uint j = 0; j < 8; j++) { uint i = tid + j * nt; wv[j] = i < p.n ? w[i] : 1.f; }
+    float sum = 0.f;
+    for (uint j = 0; j < 8; j++) sum += xv[j] * xv[j];
+    sum = simd_sum(sum);
+    uint nsg = (nt + 31) / 32;
+    if (nsg > 1) {
+        if (lane == 0) red[sg] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sum = 0.f;
+        for (uint i = 0; i < nsg; i++) sum += red[i];
+    }
+    float k = rsqrt(sum / float(p.n) + p.eps);
+    for (uint j = 0; j < 8; j++) {
+        uint i = tid + j * nt;
+        if (i < p.n) o[i] = xv[j] * k * wv[j];
+    }
+}
+
 // ---- Attention inputs for one token: per-head RMSNorm (optional) and RoPE of the queries (into
 // `qo`, contiguous heads) and keys (into the key cache at `pos`), values copied into the value
 // cache. Threadgroups: nh query heads, then nkv key heads, then nkv value heads; one thread per

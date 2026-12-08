@@ -270,6 +270,30 @@ the M5 Max's, unchanged; `OXINFER_METAL_TUNE=m3` / `m5` overrides it). The pass 
 matvecs 9 ms, routed experts 5 (each token's 8 experts read for it), norms 3, GLUs and element
 ops 2, Gated DeltaNet 2, barriers 3.
 
+- **Hyper-connection writes with the next read's norms** (`dec_hc_post_norm`, decode and
+  multi-token plans): each write (`x_s += y * 2 sigmoid(inj_s / 4)` over the 4 streams) was a
+  stage of its own before the 4 streams' RMSNorms; one kernel now takes a stream a threadgroup,
+  writes its new values and norms them (the norm's arithmetic on the values written, as
+  `dec_rms_norm` reads them back): 78 stages a step fewer (679 -> 601 barriers), 4 dispatches
+  fewer a write. The logits of 48 greedy steps bit-identical with `OXINFER_DEC_HC_POST=0` (the
+  separate ops) on UD-Q4_K_M and IQ2_S. And multi-token plans now also take the one-kernel
+  hyper-connection reads (`mvh_*`, a dispatch a token), as one-token plans do, so
+  `--exact-verify` verifies with the one-token arithmetic there too (before, the verification
+  ran the three separate ops, within an ulp of `mvh_*`).
+
+  | | before | after |
+  |---|---|---|
+  | tg128 UD-Q4_K_M (`parity_bench`, alternated twice) | 99.2 / 99.8 | 103.3 / 102.6 |
+  | tg128 IQ2_S | 106.5 / 108.2 | 109.9 / 109.7 |
+  | `--mtp --mtp-fixed`, code (4-token pass) | 123.3-124.5 (22 ms) | 137.4-140.3 (18-19 ms) |
+  | `--mtp` (cost-aware), code | 102.3-108.1 | 130.9-134.3 (2.65-3.02 tokens a pass) |
+  | `--mtp --mtp-fixed --exact-verify`, code | 106.3 (26 ms) | 125.5-127.6 (21 ms; the plain greedy text) |
+  | plain / `--mtp`, prose (a short story) | 98.3-98.7 / 76.7-77.3 (the build before round 2) | 101.8-102.2 / 84.6-86.0 |
+
+  On prose the MTP layer's drafts are accepted a third of the time and the cost-aware policy
+  drafts in 4 of 121 rounds, yet the MTP head still runs every step: `--mtp` stays ~17% below
+  plain decoding there.
+
 llama.cpp on the Mac (Homebrew build 5780) does not load `qwen4exp`.
 
 ### CUDA decoding

@@ -1026,7 +1026,8 @@ fn dec_glu_after(g: &Graph) -> Vec<bool> {
     v
 }
 
-/// One-token plans: Qwen4-Exp's hyper-connection reads (`Ew::SiluScale(1 / hc)` of the down
+/// Decode plans (one-token and multi-token, a dispatch a token): Qwen4-Exp's hyper-connection
+/// reads (`Ew::SiluScale(1 / hc)` of the down
 /// projection's outputs in place, the up projection of them, `Op::HcPre` of its outputs) as one
 /// kernel, `mvh_<fmt>_<L>` (L = 32 / hc lanes a row, the up projection's rows of at most L
 /// chunks): two dispatches and two barriers fewer a read, the results within an ulp or two of the
@@ -1079,6 +1080,50 @@ fn dec_hc_up(g: &Graph) -> Vec<u8> {
             v[i] = 1;
             v[i + 1] = 2;
             v[i + 2] = 2;
+        }
+    }
+    v
+}
+
+/// Decode plans (one-token and multi-token, not prefill): Qwen4-Exp's hyper-connection write
+/// (`Op::HcPost`) and the per-stream RMSNorms of the next read right after it (one norm of each
+/// of the `hc` streams it wrote, in order, weights of one row each, no pre-scale) as one kernel,
+/// `dec_hc_post_norm` (a threadgroup a stream: the write's arithmetic, then `dec_rms_norm`'s on
+/// the values it wrote): a dispatch and a barrier fewer a write. Marks the write (1) and the norms
+/// it takes (2). `OXINFER_DEC_HC_POST=0`: the separate ops.
+fn dec_hc_post_norm(g: &Graph) -> Vec<u8> {
+    let mut v = vec![0u8; g.ops.len()];
+    if std::env::var("OXINFER_DEC_HC_POST").is_ok_and(|x| x == "0") {
+        return v;
+    }
+    for (i, op) in g.ops.iter().enumerate() {
+        let Op::HcPost { x, n, hc, .. } = *op else { continue };
+        if i + hc >= g.head_from || n > 8 * 1024 {
+            continue;
+        }
+        let mut eps0 = None;
+        let mut out0 = None;
+        let ok = (0..hc).all(|s| match &g.ops[i + 1 + s] {
+            Op::Norm {
+                x: nx,
+                out,
+                w: Some(w),
+                pre,
+                n: nn,
+                rows: 1,
+                add: false,
+                eps,
+                ..
+            } => {
+                let e0 = *eps0.get_or_insert(*eps);
+                let o0 = *out0.get_or_insert(*out);
+                *nx == x.at(s * n) && *out == o0.at(s * n) && out.buf != x.buf && *nn == n && w.len() == n && *pre == 1.0 && e0 == *eps
+            }
+            _ => false,
+        });
+        if ok {
+            v[i] = 1;
+            v[i + 1..i + 1 + hc].fill(2);
         }
     }
     v
@@ -1803,6 +1848,7 @@ fn op_kind(op: &MOp) -> String {
         MOp::Attn { .. } => "attn".into(),
         MOp::XHalf { .. } => "xhalf".into(),
         MOp::Norm { .. } => "norm".into(),
+        MOp::HcPostNorm { .. } => "hc write+norm".into(),
         MOp::Ew { .. } => "ew".into(),
         MOp::Glu { .. } => "glu".into(),
         MOp::Fold { .. } => "fold".into(),
@@ -2345,7 +2391,7 @@ struct GdnRuleParams {
 fn dec_only_kind(op: &MOp) -> &'static str {
     match op {
         MOp::Barrier => "barrier",
-        MOp::Norm { .. } => "norm",
+        MOp::Norm { .. } | MOp::HcPostNorm { .. } => "norm",
         MOp::Mv { .. } => "mv",
         MOp::Topk { .. } | MOp::Experts { .. } => "moe",
         MOp::QkRope { .. } => "qk",
@@ -2642,6 +2688,23 @@ fn qsa_list(sel: &Option<(Id, usize, usize, usize, usize)>, pos: usize) -> Optio
 #[derive(Clone)]
 enum MOp {
     Barrier,
+    /// A hyper-connection write and the per-stream norms after it (`dec_hc_post_norm`): x, y, inj
+    /// and out arena offsets, the norms' weights (each stream's row) in the constants, the
+    /// write's `dec_ew` parameters, and (multi-token plans) the x, y, inj, out token strides in
+    /// floats.
+    HcPostNorm {
+        pipe: Id,
+        x: usize,
+        y: usize,
+        inj: usize,
+        out: usize,
+        w: usize,
+        p: NormParams,
+        hp: [f32; 4],
+        hc: usize,
+        threads: usize,
+        ts: [u32; 4],
+    },
     Norm {
         pipe: Id,
         x: usize,
@@ -2670,9 +2733,9 @@ enum MOp {
         gate: usize,
         /// Multi-token plans: the kernels and the x, y, gate strides in floats.
         t: Option<(MvkPipe, u32, u32, u32)>,
-        /// Multi-token plans without `t` (the MoE router): the x and y strides in bytes, the
-        /// single-token kernel then running once per token.
-        each: (usize, usize),
+        /// Multi-token plans without `t` (the MoE router, hyper-connection reads): the x, y and
+        /// gate strides in bytes, the single-token kernel then running once per token.
+        each: (usize, usize, usize),
     },
     Topk {
         pipe: Id,
@@ -3919,15 +3982,17 @@ impl MetalBackend {
         };
         // Decode plans (but fast verification's): GLUs taken by the matvec before them.
         let glu_mv = if pf || fast { vec![false; g.ops.len()] } else { dec_glu_after(g) };
-        // One-token plans: hyper-connection reads in one kernel.
-        let hc_up = if pf || fast || mt { vec![0u8; g.ops.len()] } else { dec_hc_up(g) };
+        // Decode plans: hyper-connection reads in one kernel.
+        let hc_up = if pf { vec![0u8; g.ops.len()] } else { dec_hc_up(g) };
+        // Decode plans: hyper-connection writes with the next read's norms.
+        let hc_post = if pf { vec![0u8; g.ops.len()] } else { dec_hc_post_norm(g) };
         for (i, op) in g.ops.iter().enumerate() {
             op_mop.push(ops.len());
             if tail_skip(i) {
                 // (Computed by the layer's `MOp::PfMoeTail`.)
                 continue;
             }
-            if pre_norm.contains(&Some(i)) || glu_mv[i] || hc_up[i] == 2 {
+            if pre_norm.contains(&Some(i)) || glu_mv[i] || hc_up[i] == 2 || hc_post[i] == 2 {
                 // (Computed by the next op, `dec_norm_add_norm`, a GLU by the matvec before, or
                 // a hyper-connection read's up projection and read by `mvh_*`.)
                 continue;
@@ -3971,9 +4036,59 @@ impl MetalBackend {
                         mode: MvMode::Store,
                         gate: byte(xn),
                         t: None,
-                        each: (0, 0),
+                        each: if mt { (ts(a) * 4, ts(out) * 4, ts(xn) * 4) } else { (0, 0, 0) },
                     });
                     (vec![rng(a, n_in), rng(xn, hc * n)], vec![rng(out, n)])
+                }
+                Op::HcPost { x, y, inj, n, hc } if hc_post[i] == 1 => {
+                    // The write and the next read's norms (`dec_hc_post_norm`).
+                    let mut wts = Vec::with_capacity(hc * n);
+                    let (mut out, mut eps) = (x, 0.0);
+                    for s in 0..hc {
+                        let Op::Norm {
+                            w: Some(w),
+                            out: o,
+                            eps: e,
+                            ..
+                        } = &g.ops[i + 1 + s]
+                        else {
+                            return None;
+                        };
+                        if s == 0 {
+                            (out, eps) = (*o, *e);
+                        }
+                        wts.extend_from_slice(w);
+                    }
+                    emit.push(MOp::HcPostNorm {
+                        pipe: self.named_pipeline("dec_hc_post_norm")?,
+                        x: byte(x),
+                        y: byte(y),
+                        inj: byte(inj),
+                        out: byte(out),
+                        w: cst(&wts),
+                        p: NormParams {
+                            n: n as u32,
+                            eps,
+                            has_w: 1,
+                            add: 0,
+                            x_stride: n as u32,
+                            o_stride: n as u32,
+                            pre: 1.0,
+                            _p: n as u32,
+                        },
+                        hp: [5.0, n as f32, 1.0 / hc as f32, 0.0],
+                        hc,
+                        threads: norm_threads(n),
+                        ts: if mt {
+                            [ts(x) as u32, ts(y) as u32, ts(inj) as u32, ts(out) as u32]
+                        } else {
+                            [0; 4]
+                        },
+                    });
+                    (
+                        vec![rng(y, n), rng(inj, hc), rng(x, hc * n)],
+                        vec![rng(x, hc * n), rng(out, hc * n)],
+                    )
                 }
                 Op::Norm {
                     x,
@@ -4335,7 +4450,7 @@ impl MetalBackend {
                         mode,
                         gate: gate.map_or(0, byte),
                         t,
-                        each: (0, 0),
+                        each: (0, 0, 0),
                     });
                     let mut r = vec![rng(x, n_in)];
                     if matches!(mode, MvMode::Add | MvMode::AddGated) {
@@ -4511,7 +4626,7 @@ impl MetalBackend {
                                     ts(logits) as u32,
                                     0,
                                 )),
-                                each: (0, 0),
+                                each: (0, 0, 0),
                             });
                         }
                         emit.push(MOp::Barrier);
@@ -4550,7 +4665,7 @@ impl MetalBackend {
                         mode: MvMode::Store,
                         gate: 0,
                         t: mvk,
-                        each: (ts(x) * 4, ts(logits) * 4),
+                        each: (ts(x) * 4, ts(logits) * 4, 0),
                     });
                     emit.push(MOp::Barrier);
                     if pf {
@@ -6871,11 +6986,42 @@ impl MetalPlan<'_> {
 }
 
 impl MetalPlan<'_> {
+    /// Encodes an `MOp::HcPostNorm` for `t` tokens (a threadgroup per stream and token).
+    fn encode_hc_post(e: &FastEnc, op: &MOp, arena: Id, consts: Id, t: usize) {
+        let MOp::HcPostNorm {
+            pipe,
+            x,
+            y,
+            inj,
+            out,
+            w,
+            p,
+            hp,
+            hc,
+            threads,
+            ts,
+        } = op
+        else {
+            unreachable!("not a hyper-connection write")
+        };
+        e.pipe(*pipe);
+        e.buf(arena, *x, 0);
+        e.buf(arena, *out, 1);
+        e.buf(consts, *w, 2);
+        e.bytes(p, 3);
+        e.buf(arena, *y, 4);
+        e.buf(arena, *inj, 5);
+        e.bytes(hp, 6);
+        e.bytes(ts, 7);
+        e.dispatch((*hc, t), *threads);
+    }
+
     /// Encodes one op of a multi-token plan for `t` tokens at positions `pos..`.
     #[allow(clippy::too_many_arguments)]
     fn encode_multi(&self, e: &FastEnc, op: &MOp, arena: Id, consts: Id, kvb: &[(Id, Id)], stb: &[(Id, usize)], pos: usize, t: usize) {
         match op {
             MOp::Barrier => e.barrier(),
+            MOp::HcPostNorm { .. } => Self::encode_hc_post(e, op, arena, consts, t),
             MOp::Mamba2 {
                 xbc,
                 z,
@@ -6974,8 +7120,8 @@ impl MetalPlan<'_> {
                 each,
             } => {
                 for j in 0..t {
-                    let (xo, yo) = (*x + j * each.0, *y + j * each.1);
-                    encode_mv(e, *pipe, *nr, *ks, w, w2.as_ref(), (arena, xo), (arena, yo), *mode, (arena, *gate));
+                    let (xo, yo, go) = (*x + j * each.0, *y + j * each.1, *gate + j * each.2);
+                    encode_mv(e, *pipe, *nr, *ks, w, w2.as_ref(), (arena, xo), (arena, yo), *mode, (arena, go));
                 }
             }
             MOp::Topk {
@@ -8905,6 +9051,7 @@ impl MetalPlan<'_> {
         let (arena, consts) = (self.arena, self.consts);
         match op {
             MOp::Barrier => e.barrier(),
+            MOp::HcPostNorm { .. } => Self::encode_hc_post(e, op, arena, consts, 1),
             MOp::XHalf { .. }
             | MOp::Gemm { .. }
             | MOp::GemmF32 { .. }
