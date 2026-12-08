@@ -294,6 +294,45 @@ ops 2, Gated DeltaNet 2, barriers 3.
   drafts in 4 of 121 rounds, yet the MTP head still runs every step: `--mtp` stays ~17% below
   plain decoding there.
 
+**Prefill on Metal, round 3** (December 9, M3 Ultra). A 512-token step, op by op
+(`OXINFER_PF_PROFILE=1`, `parity_bench pp=512`), was 298 ms of GPU time: the routed experts'
+grouped GEMMs 95 ms, the hyper-connections' 256 x 8192 down projections 29 ms (4 output tiles
+of 64: a fifth of the GPU's cores busy), Gated DeltaNet's rule 27 ms, the shared experts' and
+other 512 x 2048 GEMMs 13 ms. Three changes, all for GPUs without matrix units (the M5's
+kernels and choices are unchanged):
+
+- **Split-K GEMMs for narrow outputs** (`<kernel>_k` and `mma_splitk_sum`, `MOp::Gemm::split`):
+  a prefill GEMM of at most 1024 outputs whose 32-token tiles are fewer than 160 splits its
+  inputs into parts (each at least 256 wide) for about 320 threadgroups, each part's scaled
+  products into a region of the arena, then their sum in order (with the add or row stride
+  of the GEMM's own stores). 256 x 8192: 29.0 -> 14.3 ms, 512 x 2048: 13.0 -> 10.5 ms
+  (`OXINFER_PF_SPLITK=0` turns it off).
+- **Gated DeltaNet's rule on 16 lanes a state column** (`pf_gdn_seq16`): the recurrence ran 4
+  lanes of 32 rows a column, 512 SIMD-groups for the whole GPU, latency-bound; 16 lanes of 8
+  rows (sums over the column's lanes as a butterfly) 27.4 -> 14.7 ms (8 lanes: 16.9;
+  `OXINFER_PF_GDN_LANES=4|8|16`, default 16 without matrix units, 4 with them).
+- **Expert segments padded to 8 rows** (`GPAD`): the device routing padded each expert's rows to
+  16, so at ~16 rows an expert about a third of the grouped GEMMs' rows were padding; segments
+  are now padded to 8 and a tile's last rows run as a 24- or 8-token tile (instantiations of
+  their own: skipping the 8-row blocks past a segment by a test in the loop made every GEMM 40%
+  slower). Experts 95 -> 82 ms, bit for bit the same outputs.
+
+512-token step: 298 -> 254 ms of GPU time. `parity_bench`, alternated twice with the build
+before, best of 3, tok/s:
+
+| | before | after |
+|---|---|---|
+| UD-Q4_K_M pp512 / pp4096 | 1778.7-1781.5 / 2181.9-2182.5 | 2058.7-2063.1 / 2336.0-2336.4 |
+| IQ2_S pp512 / pp2048 | 1777.1 / 2240.3 | 2055.0 / 2403.9 |
+| MiniCPM5-15B-A2.5B Q4_K_M pp512 / pp2048 | 3030.0 / 3428.3 | 3091.2 / 3445.7 |
+| Qwen3-8B Q4_K_M pp512 / pp2048 | 1380.3 / 1434.1 | 1372.8 / 1429.1 |
+
+Against the kernels of before in the same binary (`qwen_greedy_dump` on 6500 characters of this
+page, ~1700 tokens, then 32 greedy tokens): the prompt's last logits within KL 1.4e-3 (split-K)
+and 8.2e-4 (the rule's lanes), the 8-row padding bit-identical; two runs with the kernels of before
+differ by KL 7.6e-4 themselves (and part after 19 tokens), so these changes are within the
+device prefill's own run-to-run spread.
+
 llama.cpp on the Mac (Homebrew build 5780) does not load `qwen4exp`.
 
 ### CUDA decoding

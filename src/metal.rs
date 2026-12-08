@@ -1063,6 +1063,13 @@ using namespace mpp::tensor_ops;
 // to add the products to the outputs.
 struct MP { uint n_out; uint n_in; uint w_off; uint s_off; uint rows; uint _p0; uint _p1; uint _p2; };
 #define MKB 64
+// The grouped GEMMs' segment padding (`pf_route`): 16 rows on the matrix units, 8 on SIMD-group
+// matrices (whose last tiles of a segment run as 24- or 8-token tiles, `MMAG_T32`).
+#if MMA_UNITS
+#define GPAD 16
+#else
+#define GPAD 8
+#endif
 #if MMA_UNITS
 typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> XT;
 typedef tensor<device float, dextents<int32_t, 2>, tensor_inline> YT;
@@ -1293,7 +1300,7 @@ inline void mma_bf_tile(device const bfloat* w, device const half* xh, device co
 #define MMA_WS threadgroup half Ws[64 * SG_LDW];
 template <typename W, int TM>
 inline void sg_tile(W w, device const half* xh, device const float* rs, device float* y, uint n_out, uint n_in, uint rows,
-                    uint o0, uint t0, uint tid, threadgroup half* Ws, uint ldy, uint add) {
+                    uint o0, uint t0, uint tid, threadgroup half* Ws, uint ldy, uint add, uint kb = 0, uint ke = 0) {
     // SGO SIMD-groups along the outputs (NA 8-row blocks each), 4 / SGO along the tokens (NB).
     constexpr int SGO = TM >= 64 ? 2 : 4, NA = 8 / SGO, NB = TM / (32 / SGO);
     uint sg = tid / 32;
@@ -1304,7 +1311,7 @@ inline void sg_tile(W w, device const half* xh, device const float* rs, device f
     uint row = tid / 2, blk = tid % 2;   // each thread dequantizes one 32-block of one row
     threadgroup half4* wd = (threadgroup half4*)(Ws + row * SG_LDW + blk * 32);
     device const half* xs = xh + (ulong)(t0 + st) * n_in;
-    for (uint k0 = 0; k0 < n_in; k0 += MKB) {
+    for (uint k0 = kb, kend = ke != 0 ? ke : n_in; k0 < kend; k0 += MKB) {
         half4 wv[8];
         loadh(w, o0 + row, k0 / 32 + blk, wv);
         for (uint i = 0; i < 8; i++) wd[i] = wv[i];
@@ -1353,10 +1360,36 @@ inline void mma_tile(W w, device const half* xh, device const float* rs, device 
     constexpr int T = TM > 64 ? 64 : TM;
     for (uint h = 0; h < TM / T; h++) sg_tile<W, T>(w, xh, rs, y, n_out, n_in, rows, o0, t0 + h * T, tid, Ws, ldy, add);
 }
+// Split over K (prefill plans, narrow outputs: few output tiles leave most of the GPU idle):
+// 32-token tiles, grid z the K part (ks.x inputs each), each part's scaled products into rows of
+// n_out floats ks.y floats after the previous part's; `mma_splitk_sum` adds the parts up. (MAKE
+// comes as the variadic arguments, commas and all.)
+#define MMAD_K(NAME, WT, ...) \
+kernel void NAME##_k(device const void* qb [[buffer(0)]], device const void* sb [[buffer(1)]], device const half* xh [[buffer(2)]], \
+                     device float* y [[buffer(3)]], constant MP& p [[buffer(4)]], device const float* rs [[buffer(5)]], \
+                     constant uint2& ks [[buffer(9)]], uint3 tg [[threadgroup_position_in_grid]], \
+                     uint tid [[thread_index_in_threadgroup]]) { MMA_WS \
+    WT w = __VA_ARGS__; uint k0 = tg.z * ks.x; \
+    sg_tile<WT, 32>(w, xh, rs, y + (ulong)tg.z * ks.y, p.n_out, p.n_in, p.rows, tg.x * 64, tg.y * 32, tid, Ws, 0, 0, k0, min(k0 + ks.x, p.n_in)); }
+// The parts of a split GEMM added in order (p: n_out, output row stride, parts, add; `stride`
+// floats between parts), grid (n_out, tokens).
+kernel void mma_splitk_sum(device const float* part [[buffer(0)]], device float* y [[buffer(1)]], constant uint4& p [[buffer(2)]],
+                           constant uint& stride [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+    uint i = gid.x, t = gid.y;
+    if (i >= p.x) return;
+    device const float* s = part + (ulong)t * p.x + i;
+    float v = s[0];
+    for (uint z = 1; z < p.z; z++) v += s[(ulong)z * stride];
+    device float* o = y + (ulong)t * p.y + i;
+    *o = p.w != 0 ? *o + v : v;
+}
+#endif
+#if MMA_UNITS
+#define MMAD_K(NAME, WT, ...)
 #endif
 // Dense: 128-token tiles, 32-token tiles (`_s`) for short inputs and 64-token ones (`_m`) for
 // narrow outputs (prefill plans). (MAKE expands to text with commas, so it is only ever used
-// directly in a body, never forwarded to another macro.)
+// directly in a body, never forwarded to another macro but as variadic arguments: `MMAD_K`.)
 #define MMA_SIG(NAME) \
 kernel void NAME(device const void* qb [[buffer(0)]], device const void* sb [[buffer(1)]], device const half* xh [[buffer(2)]], \
                  device float* y [[buffer(3)]], constant MP& p [[buffer(4)]], device const float* rs [[buffer(5)]], \
@@ -1367,7 +1400,8 @@ MMA_SIG(NAME) { MMA_WS \
 MMA_SIG(NAME##_s) { MMA_WS \
     WT w = MAKE; mma_tile<WT, 32>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 64, p._p1 + tg.y * 32, tid, Ws, p._p0, p._p2); } \
 MMA_SIG(NAME##_m) { MMA_WS \
-    WT w = MAKE; mma_tile<WT, 64>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 64, p._p1 + tg.y * 64, tid, Ws, p._p0, p._p2); }
+    WT w = MAKE; mma_tile<WT, 64>(w, xh, rs, y, p.n_out, p.n_in, p.rows, tg.x * 64, p._p1 + tg.y * 64, tid, Ws, p._p0, p._p2); } \
+MMAD_K(NAME, WT, MAKE)
 // Grouped: per-expert weight addresses, and one tile per threadgroup row. Each format comes with
 // tiles of GTM rows (NAME), 128 rows (NAME_l: the bulk of an expert's rows when it has many, the
 // weights dequantized once for 4x the rows) and 16 rows (NAME_s: an odd remainder, half the
@@ -1381,10 +1415,20 @@ kernel void NAME(device const EP* ep [[buffer(0)]], device const GT* tiles [[buf
 #define MMAG_PRE MMA_WS \
     GT g = tiles[tg.y]; device const void* qb = ep[g.e].q; device const void* sb = ep[g.e].s;
 #define MMAG_ARGS w, xh + (ulong)g.r0 * p.n_in, rs + g.r0, y + (ulong)g.r0 * p.n_out, p.n_out, p.n_in, g.rows, tg.x * 64, g.t0, tid, Ws
+#if MMA_UNITS
+#define MMAG_T32(WT) mma_tile<WT, GTM>(MMAG_ARGS);
+#define MMAG_T16(WT) mma_tile<WT, 16>(MMAG_ARGS);
+#else
+// Segments padded to 8 rows (GPAD): a tile's last rows run as a 24- or 8-token tile (a separate
+// instantiation: products skipped by a runtime test per 8-row block ran 40% slower). M3 Ultra,
+// Qwen4-35B-A3B's experts at 512 tokens: 95 -> 82 ms.
+#define MMAG_T32(WT) if (g.rows - g.t0 <= 24) mma_tile<WT, 24>(MMAG_ARGS); else mma_tile<WT, GTM>(MMAG_ARGS);
+#define MMAG_T16(WT) if (g.rows - g.t0 <= 8) mma_tile<WT, 8>(MMAG_ARGS); else mma_tile<WT, 16>(MMAG_ARGS);
+#endif
 #define MMAG(NAME, WT, MAKE) \
-MMAG_SIG(NAME) { MMAG_PRE WT w = MAKE; mma_tile<WT, GTM>(MMAG_ARGS); } \
+MMAG_SIG(NAME) { MMAG_PRE WT w = MAKE; MMAG_T32(WT) } \
 MMAG_SIG(NAME##_l) { MMAG_PRE WT w = MAKE; mma_tile<WT, 128>(MMAG_ARGS); } \
-MMAG_SIG(NAME##_s) { MMAG_PRE WT w = MAKE; mma_tile<WT, 16>(MMAG_ARGS); }
+MMAG_SIG(NAME##_s) { MMAG_PRE WT w = MAKE; MMAG_T16(WT) }
 MMAD(mma_q8, Q8W, MK_Q8) MMAD(mma_q4, Q4W, MK_Q4)
 #if MMA_UNITS
 // 128-token tiles of hi + lo half inputs (xl at buffer 8; metal_h3.rs `--inputs split`).
@@ -1929,9 +1973,11 @@ kernel void pf_route(device const float* sel [[buffer(0)]], device uint* src [[b
     for (uint j = 0; j < RT_PER; j++) {
         uint x = tid * RT_PER + j;
         uint c = x < p.n_exp ? atomic_load_explicit(&cnt[x], memory_order_relaxed) : 0;
-        uint l = (c + 15) / 16 * 16;
+        uint l = (c + GPAD - 1) / GPAD * GPAD;
         uint a = l / 128, r = l - a * 128, b = r / GTM;
-        len[j] = l; c0[j] = a; c1[j] = b; c2[j] = r - b * GTM > 0 ? 1 : 0;
+        // (8-row padding: a remainder of more than 16 rows takes one more GTM tile.)
+        if (r - b * GTM > 16) b++;
+        len[j] = l; c0[j] = a; c1[j] = b; c2[j] = r > b * GTM ? 1 : 0;
         sl += l; s0 += a; s1 += b; s2 += c2[j];
     }
     uint rows, n0, n1, n2;
@@ -1956,7 +2002,7 @@ kernel void pf_route(device const float* sel [[buffer(0)]], device uint* src [[b
     if (tid == 0) {
         uint t0 = 0, i0 = mine[2], i1 = mine[3];
         for (; t0 + 128 <= l; t0 += 128) tiles[i0++] = uint4(me, start, l, t0);
-        for (; t0 + GTM <= l; t0 += GTM) tiles[p.max_tiles + i1++] = uint4(me, start, l, t0);
+        for (; t0 < l && (t0 + GTM <= l || l - t0 > 16); t0 += GTM) tiles[p.max_tiles + i1++] = uint4(me, start, l, t0);
         if (t0 < l) tiles[2 * p.max_tiles + mine[4]] = uint4(me, start, l, t0);
     }
     uint c = atomic_load_explicit(&cnt[me], memory_order_relaxed);
@@ -2760,7 +2806,13 @@ impl MetalBackend {
             }
             b
         };
-        let sg_src = || format!("#define GTM {MMA_GTM}\n#define MMA_UNITS 0\n{base_src}{MMA_SHADER_SRC}{}", extra());
+        // `OXINFER_MMA_SG_SRC=FILE`: the SIMD-group library's GEMM source from a file (kernel work).
+        let sg_src = || {
+            let mma = std::env::var_os("OXINFER_MMA_SG_SRC")
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .unwrap_or_else(|| MMA_SHADER_SRC.to_string());
+            format!("#define GTM {MMA_GTM}\n#define MMA_UNITS 0\n{base_src}{mma}{}", extra())
+        };
         let sg_lib = |e: Option<String>| -> Result<(Id, bool, bool, Option<String>)> {
             match compile(&sg_src(), false) {
                 Ok(l) => Ok((l, true, false, e)),
@@ -3760,6 +3812,25 @@ impl MetalBackend {
             },
             (WeightRef::Gguf(g), _) => (pick(find(&m.gguf, g.kind)?, find(&m.gguf_s, g.kind)?), 64),
         })
+    }
+
+    /// The split-K GEMM pipeline (`<kernel>_k`, SIMD-group matrices only: GPUs without matrix
+    /// units) for prefill GEMMs with narrow outputs; 64 outputs per threadgroup, 32-token tiles.
+    pub(crate) fn mma_split_pipe(&self, w: &WeightRef, affine: bool, n_out: usize, n_in: usize) -> Option<Id> {
+        let m = self.mma()?;
+        if m.units || affine || !n_in.is_multiple_of(MMA_KB) || !n_out.is_multiple_of(64) {
+            return None;
+        }
+        let base = match w {
+            WeightRef::Q8(_) => "mma_q8".to_string(),
+            WeightRef::Q4(_) => "mma_q4".to_string(),
+            WeightRef::Gguf(g) if fp8_ok(g) => {
+                find_kind(&m.gguf, g.kind)?;
+                format!("mma_{}", g.kind.name())
+            }
+            _ => return None,
+        };
+        self.named_pipeline(&format!("{base}_k"))
     }
 
     /// The 128-token dense GEMM over hi + lo half inputs (`*_x2`, matrix units: bf16, Q8,

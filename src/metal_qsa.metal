@@ -512,3 +512,46 @@ kernel void pf_gdn_seq(device const float* c [[buffer(0)]], device const float* 
     }
     for (uint d = 0; d < 32; d++) S[d * hdv] = s[d];
 }
+// pf_gdn_seq with P lanes per column (R = 128 / P rows each, 32 / P columns a SIMD-group): more
+// SIMD-groups and shorter chains per token than 4 lanes (the recurrence is latency-bound: 512
+// SIMD-groups of 4 lanes a column fill an 80-core GPU poorly). Grid (value heads, hdv / (128 / P))
+// of 128 threads; the sums over a column's lanes as a butterfly (every lane the same sum).
+template <uint P>
+inline void gdn_seq_p(device const float* c, device const float* g, device float* out, device float* state, constant GR& p,
+                      constant uint4& ts, uint2 tg, uint sg, uint lane) {
+    constexpr uint R = 128 / P, CS = 32 / P;
+    uint hv = tg.x, hdk = p.hdk, hdv = p.hdv;
+    uint hk = (p.tiled & 1u) != 0 ? hv % p.nk : hv / (p.nv / p.nk);
+    uint part = lane % P, j = tg.y * (4 * CS) + sg * CS + lane / P;
+    uint r0 = part * R;
+    device float* S = state + (ulong)hv * hdk * hdv + (ulong)r0 * hdv + j;
+    float s[R];
+    for (uint d = 0; d < R; d++) s[d] = S[d * hdv];
+    for (uint t = 0; t < ts.x; t++) {
+        device const float* gt = g + (ulong)t * ts.w;
+        device const float* qv = gt + hk * hdk + r0;
+        device const float* kv4 = gt + p.key_dim + hk * hdk + r0;
+        float beta = gt[2 * p.key_dim + hv], decay = gt[2 * p.key_dim + p.nv + hv];
+        float kv = 0.f;
+        for (uint d = 0; d < R; d++) {
+            s[d] *= decay;
+            kv += s[d] * kv4[d];
+        }
+        for (uint m = 1; m < P; m <<= 1) kv += simd_shuffle_xor(kv, m);
+        float delta = (c[(ulong)t * ts.y + 2 * p.key_dim + hv * hdv + j] - kv) * beta;
+        float o = 0.f;
+        for (uint d = 0; d < R; d++) {
+            s[d] += kv4[d] * delta;
+            o += s[d] * qv[d];
+        }
+        for (uint m = 1; m < P; m <<= 1) o += simd_shuffle_xor(o, m);
+        if (part == 0) out[(ulong)t * ts.z + hv * hdv + j] = o;
+    }
+    for (uint d = 0; d < R; d++) S[d * hdv] = s[d];
+}
+#define GDN_SEQ_P(P) \
+kernel void pf_gdn_seq##P(device const float* c [[buffer(0)]], device const float* g [[buffer(1)]], device float* out [[buffer(2)]], \
+                          device float* state [[buffer(3)]], constant GR& p [[buffer(5)]], constant uint4& ts [[buffer(6)]], \
+                          uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+                          uint lane [[thread_index_in_simdgroup]]) { gdn_seq_p<P>(c, g, out, state, p, ts, tg, sg, lane); }
+GDN_SEQ_P(8) GDN_SEQ_P(16)

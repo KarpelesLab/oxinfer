@@ -1914,6 +1914,43 @@ pub(crate) fn pf_report() {
     eprintln!("  total {:.1} ms", tot * 1e3);
 }
 
+/// Prefill GEMMs on GPUs without matrix units: those with at most this many outputs may split
+/// their K range when their tiles are fewer than [`PF_SMALL_TILES`] (`MOp::Gemm::split`).
+const PF_SPLIT_MAX_OUT: usize = 1024;
+/// Threadgroups a split GEMM aims at (80-core M3 Ultra: 256 x 8192 at 512 tokens, 64 tiles,
+/// in 5 parts).
+const PF_SPLIT_TGS: usize = 320;
+/// Floats of one GEMM's split parts: at most (`PF_SPLIT_TGS` + tiles) tiles of 64 x 32.
+const PF_SPLIT_FLOATS: usize = 2 * PF_SPLIT_TGS * 64 * 32;
+/// `OXINFER_PF_SPLITK=0` turns the split-K prefill GEMMs off (comparisons).
+fn pf_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_PF_SPLITK").map_or(true, |v| v != "0"))
+}
+/// The parts of a split-K prefill GEMM of `t` tokens (1: no split): enough to fill about
+/// [`PF_SPLIT_TGS`] threadgroups, at least 256 inputs each, and the K range of each part.
+fn pf_split(n_out: usize, n_in: usize, t: usize) -> (usize, usize) {
+    let tiles = (n_out / 64) * t.div_ceil(super::MMA_TM_S);
+    if tiles >= PF_SMALL_TILES {
+        return (1, n_in);
+    }
+    let s = PF_SPLIT_TGS.div_ceil(tiles).min(n_in / 256).max(1);
+    let kc = (n_in / super::MMA_KB).div_ceil(s) * super::MMA_KB;
+    (n_in.div_ceil(kc), kc)
+}
+
+/// Lanes per state column of the prefill Gated DeltaNet recurrence (`OXINFER_PF_GDN_LANES` 4, 8
+/// or 16; default 4 on GPUs with matrix units, as tuned on the M5 Max, and 16 without: M3 Ultra,
+/// Qwen4-35B-A3B's 30 layers at 512 tokens 27.4 -> 14.7 ms, 8 lanes 16.9).
+fn pf_gdn_lanes(units: bool) -> usize {
+    static L: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    L.get_or_init(|| match std::env::var("OXINFER_PF_GDN_LANES").ok().and_then(|v| v.parse().ok()) {
+        Some(l @ (4 | 8 | 16)) => Some(l),
+        _ => None,
+    })
+    .unwrap_or(if units { 4 } else { 16 })
+}
+
 /// Widest rows of `pf_moe_tail` (256 threads x PF_TAIL_V float4s).
 const PF_TAIL_MAX: usize = 256 * 4 * 4;
 /// Prefill GEMMs with fewer 128-row tiles than this take 32-row ones (measured on an M5 Max).
@@ -3099,6 +3136,10 @@ enum MOp {
         /// A gate / up pair with its SwiGLU in the stores (`mmap_*`, `pipes` theirs; `n_out` the
         /// GLU's width): the up weight's data and scales, and its w_off and s_off.
         pair: Option<(Id, Id, [u32; 4])>,
+        /// GPUs without matrix units, narrow outputs: the split-K pipeline (`<kernel>_k`), the
+        /// parts' sum (`mma_splitk_sum`) and the arena offset of the parts (`PF_RES + 4`; see
+        /// [`pf_split`]).
+        split: Option<(Id, Id, usize)>,
     },
     /// Prefill plans: `y = W x` with f32 weights in the constants (`gemm_f32`, 64 x 64 tiles; the
     /// MoE routers), x rows `n_in` apart, y rows `n_out` apart.
@@ -3779,7 +3820,7 @@ impl MetalBackend {
         total += (g.strengths.len().max(1) * 4).next_multiple_of(256);
         // Prefill plans: the GEMM scratch (half rows, their scales, outputs before an add or a
         // pair's activation).
-        let (mut pf_xh, mut pf_rs, mut pf_tmp, mut pf_tmp_n, mut pf_rt) = (0, 0, 0, 0, 0);
+        let (mut pf_xh, mut pf_rs, mut pf_tmp, mut pf_tmp_n, mut pf_rt, mut pf_split) = (0, 0, 0, 0, 0, 0);
         if pf {
             let (mut ni, mut no) = (0, 0);
             for op in &g.ops {
@@ -3805,6 +3846,11 @@ impl MetalBackend {
                 .unwrap_or(0);
             pf_rt = total;
             total += (tokens * ne * 4).next_multiple_of(256);
+            // Split-K parts (two GEMMs' worth: a gate / up pair runs side by side).
+            if self.mma.as_ref().is_some_and(|m| !m.units) && pf_split_on() {
+                pf_split = total;
+                total += 2 * PF_SPLIT_FLOATS * 4;
+            }
         }
         // Prefill plans: the chunked Mamba-2 scan's per-chunk states (`MOp::Mamba2::ssd`), one
         // layer's at a time.
@@ -4214,6 +4260,10 @@ impl MetalBackend {
                             ldy: 0,
                             add: false,
                             pair: None,
+                            split: (pf_split > 0 && n_out <= PF_SPLIT_MAX_OUT)
+                                .then(|| Some((self.mma_split_pipe(w, affine, n_out, n_in)?, self.named_pipeline("mma_splitk_sum")?)))
+                                .flatten()
+                                .map(|(p, sum)| (p, sum, pf_split)),
                         })
                     };
                     let mmas = if !pf || is_streamed(dev) || w2.as_ref().is_some_and(|(_, d)| is_streamed(d)) {
@@ -4225,10 +4275,25 @@ impl MetalBackend {
                             _ => None,
                         }
                     };
-                    if let Some((mut g1, g2)) = mmas {
+                    if let Some((mut g1, mut g2)) = mmas {
                         // (x itself only when converted here: the GEMMs read the half rows.)
                         let mut r = vec![(PF_RES, 0, usize::MAX)];
                         let mut wv = vec![];
+                        // Split-K parts: one region for all such GEMMs (a pair's second its
+                        // second half).
+                        if let Some(MOp::Gemm {
+                            split: Some((_, _, at)), ..
+                        }) = g2.as_mut()
+                        {
+                            *at += PF_SPLIT_FLOATS * 4;
+                        }
+                        if [Some(&g1), g2.as_ref()]
+                            .iter()
+                            .any(|g| matches!(g, Some(MOp::Gemm { split: Some(_), .. })))
+                        {
+                            r.push((PF_RES + 4, 0, usize::MAX));
+                            wv.push((PF_RES + 4, 0, usize::MAX));
+                        }
                         if xh_of != Some((x.buf, x.off, n_in)) {
                             r.push(rng(x, n_in));
                             emit.push(MOp::XHalf {
@@ -6300,7 +6365,13 @@ impl MetalBackend {
                     MOp::Barrier => "|".into(),
                     MOp::Norm { x, out, .. } => format!("norm({x}->{out})"),
                     MOp::XHalf { x, .. } => format!("xh({x})"),
-                    MOp::Gemm { n_out, y, add, .. } => format!("gemm{n_out}(->{y}{})", if *add { "+" } else { "" }),
+                    MOp::Gemm { n_out, y, add, split, .. } => {
+                        format!(
+                            "gemm{n_out}{}(->{y}{})",
+                            if split.is_some() { "k" } else { "" },
+                            if *add { "+" } else { "" }
+                        )
+                    }
                     MOp::Glu { out, .. } => format!("glu(->{out})"),
                     MOp::QkRope { .. } => "qkrope".into(),
                     MOp::PfFlash { .. } => "flash".into(),
@@ -8044,7 +8115,47 @@ impl MetalPlan<'_> {
                 ldy,
                 add,
                 pair,
+                split,
             } => {
+                // Narrow outputs without matrix units: the K range in parts, then their sum.
+                if let Some((pipe, sum, at)) = split
+                    && offs.is_none()
+                    && pair.is_none()
+                    && let (s @ 2.., kc) = pf_split(*n_out, *n_in, t)
+                {
+                    let rk = t.next_multiple_of(super::MMA_TM_S);
+                    let stride = (rk * n_out) as u32;
+                    e.pipe(*pipe);
+                    e.buf(*data, 0, 0);
+                    e.buf(*scales, 0, 1);
+                    e.buf(arena, pf.xh, 2);
+                    e.buf(arena, *at, 3);
+                    e.bytes(
+                        &super::MmaParams {
+                            n_out: *n_out as u32,
+                            n_in: *n_in as u32,
+                            w_off: *w_off,
+                            s_off: *s_off,
+                            rows: rk as u32,
+                            _p: [0; 3],
+                        },
+                        4,
+                    );
+                    e.buf(arena, pf.rs, 5);
+                    e.bytes(&[kc as u32, stride], 9);
+                    e.dispatch3((n_out / 64, rk / super::MMA_TM_S, s), 128);
+                    e.barrier();
+                    e.pipe(*sum);
+                    e.buf(arena, *at, 0);
+                    e.buf(arena, *y, 1);
+                    e.bytes(
+                        &[*n_out as u32, if *ldy != 0 { *ldy } else { *n_out as u32 }, s as u32, *add as u32],
+                        2,
+                    );
+                    e.bytes(&stride, 3);
+                    e.dispatch((n_out.div_ceil(256), t), 256);
+                    return;
+                }
                 // Few 128-row tiles (narrow outputs): 64-row ones, or 32-row ones if those are
                 // still few, keep more of the GPU busy. Without matrix units always 64-row ones
                 // (the SIMD-group kernels run 128-row tiles as two of 64, ~10% slower).
@@ -8420,8 +8531,16 @@ impl MetalPlan<'_> {
                 eps,
                 sigmoid,
             } => {
+                // Lanes per state column of the recurrence (`pf_gdn_seq` 4, `pf_gdn_seqP`).
+                let lanes = pf_gdn_lanes(m.units);
                 let two = (p.hdk == 128 && p.nv <= p.hdk)
-                    .then(|| Some((self.be.named_pipeline("pf_gdn_prep")?, self.be.named_pipeline("pf_gdn_seq")?)))
+                    .then(|| {
+                        let seq = match lanes {
+                            4 => "pf_gdn_seq".to_string(),
+                            l => format!("pf_gdn_seq{l}"),
+                        };
+                        Some((self.be.named_pipeline("pf_gdn_prep")?, self.be.named_pipeline(&seq)?))
+                    })
                     .flatten();
                 if let Some((prep, seq)) = two {
                     // Per-token norms and gates in parallel, then the recurrence alone.
@@ -8442,7 +8561,7 @@ impl MetalPlan<'_> {
                     e.buf(stb[*state].0, stb[*state].1, 3);
                     e.bytes(p, 5);
                     e.bytes(&[t as u32, ts[0], ts[2], gw], 6);
-                    e.dispatch((p.nv as usize, p.hdv as usize / 32), 128);
+                    e.dispatch((p.nv as usize, p.hdv as usize * lanes / 128), 128);
                 } else {
                     e.pipe(*rule);
                     e.buf(arena, *c, 0);
