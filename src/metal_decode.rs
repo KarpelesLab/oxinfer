@@ -488,6 +488,14 @@ pub(crate) fn shader_src() -> String {
                 let _ = writeln!(s, "{}", f.instantiate_mv(nr, ks));
             }
         }
+        // Short rows: `mvs_<fmt>_<L>` (see `mv_short`).
+        if f.specialized() {
+            for l in MVS_LANES {
+                let one = f.instantiate_mv(l, MVS_KS);
+                let name = format!("mv_{n}_{l}_{MVS_KS}");
+                let _ = writeln!(s, "{}", one.replacen("MV_", "MVS_", 1).replacen(&name, &format!("mvs_{n}_{l}"), 1));
+            }
+        }
         // A few rows at once (`mvt_<fmt>_1_<ks>`, see `MetalBackend::mvt_pipe`).
         for ks in [1, 2, 4] {
             let name = format!("mvt_{n}_1_{ks}");
@@ -1401,6 +1409,11 @@ pub(crate) enum MvMode {
 impl MetalBackend {
     /// The matvec pipeline for a format and variant.
     pub(crate) fn mv_pipe(&self, fmt: MvFmt, nr: usize, ks: usize) -> Option<Id> {
+        if nr >= 8 {
+            // The short-row kernels (`mv_short`).
+            return (ks == MVS_KS && fmt.specialized())
+                .then(|| self.named_pipeline(&format!("mvs_{}_{}", fmt.name(), MVS_KS * 32 / nr)))?;
+        }
         if !fmt.specialized() && (nr, ks) != (2, 4) {
             return None;
         }
@@ -2253,6 +2266,25 @@ fn attn_narrow(pipe: Id, grp: usize, narrow: &[Option<Id>; 2], n: usize) -> (Id,
 /// of 2048-4096 on 1-2 SIMD-groups (each lane streaming 2-4 chunks) left the passes 1-4.5%
 /// slower (Orpheus 3B Q4_K_M 4.70 -> 4.49 ms, Llama 3.2 1B 1.94 -> 1.88 ms) while streaming
 /// matvecs without barriers ran as fast either way.
+/// Lanes a row of the short-row matvecs (`mvs_<fmt>_<L>`), and their SIMD-groups a threadgroup.
+const MVS_LANES: [usize; 4] = [2, 4, 8, 16];
+const MVS_KS: usize = 4;
+
+/// The short-row matvec for rows of `n_in` (at most 16 chunks of a specialized format): (rows,
+/// SIMD-groups) a threadgroup, as [`encode_mv`] dispatches them and [`MetalBackend::mv_pipe`]
+/// names them (`4 * 32 / L` rows). The one-row kernel's results, a quarter to an eighth of its
+/// threadgroups and all their lanes busy: Qwen4-35B-A3B's hyper-connection matrices (8192 rows
+/// of 256), the shared experts' down projections (rows of 512). `OXINFER_MV_SHORT=0`: off.
+pub(crate) fn mv_short(fmt: MvFmt, n_in: usize) -> Option<(usize, usize)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("OXINFER_MV_SHORT").map_or(true, |v| v != "0")) || !fmt.specialized() {
+        return None;
+    }
+    let nch = n_in / fmt.chunk();
+    let l = MVS_LANES.into_iter().find(|&l| l >= nch)?;
+    (nch > 0 && n_in.is_multiple_of(fmt.chunk())).then_some((MVS_KS * 32 / l, MVS_KS))
+}
+
 pub(crate) fn mv_variant(fmt: MvFmt, n_in: usize) -> (usize, usize) {
     if !fmt.specialized() {
         return (2, 4); // the only variant compiled for the generic kernel
@@ -4113,6 +4145,8 @@ impl MetalBackend {
                         )),
                         None => None,
                     };
+                    // (The multi-token kernels above keep the one-row variant's `ks`: the same bits.)
+                    let (nr, ks) = mv_short(mw.fmt, n_in).unwrap_or((nr, ks));
                     emit.push(MOp::Mv {
                         pipe: self.mv_pipe(mw.fmt, nr, ks)?,
                         nr,
@@ -5932,6 +5966,33 @@ impl MetalBackend {
         let part_stride = (part_floats * 4).next_multiple_of(256);
         total += part_stride * tokens;
         let new_len: MsgNewBufLen = self.o.msg_send();
+        if !pf && std::env::var("OXINFER_GPU_PLAN_DEBUG").is_ok_and(|v| v == "dec") {
+            // The one-token plan's ops in order (`|`: a barrier), kinds as `OXINFER_DEC_ONLY`
+            // names them, matvecs with their shape and format.
+            let line: Vec<String> = ops
+                .iter()
+                .map(|o| match o {
+                    MOp::Barrier => "|".into(),
+                    MOp::Mv { w, w2, .. } => {
+                        format!(
+                            "mv{}x{}:{}{}",
+                            w.n_out,
+                            w.n_in,
+                            w.fmt.name(),
+                            if w2.is_some() { "(pair)" } else { "" }
+                        )
+                    }
+                    MOp::Experts { h, inter, k, .. } => format!("experts({k}x{inter}x{h})"),
+                    o => dec_only_kind(o).into(),
+                })
+                .collect();
+            eprintln!(
+                "[decode plan: {} ops, {} barriers: {}]",
+                ops.len(),
+                ops.iter().filter(|o| matches!(o, MOp::Barrier)).count(),
+                line.join(" ")
+            );
+        }
         if pf && std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
             eprintln!(
                 "[prefill plan: {tokens} tokens, arena {:.2} GB, expert staging {:.2} GB]",
@@ -10584,6 +10645,7 @@ mod tests {
             (13, 1536, &[4, 16]),
             (11, 3072, &[6, 7]),
             (5, 12288, &[2, 8]),
+            (29, 256, &[2, 3]),
         ];
         for &(fmt, gk) in &fmts {
             for &(n_out, n_in, toks) in shapes {
@@ -10672,6 +10734,36 @@ mod tests {
                             });
                             assert!(ok);
                             let want: Vec<f32> = unsafe { std::slice::from_raw_parts(f.contents(st.y) as *const f32, y0.len()) }.to_vec();
+                            // The short-row kernel (`mv_short`) gives the one-row kernel's bits.
+                            if let Some((snr, sks)) = mv_short(fmt, n_in).filter(|_| ks == 1 && gk == 0) {
+                                reset();
+                                let spipe = be.mv_pipe(fmt, snr, sks).unwrap();
+                                let (ok, _) = run_concurrent(&be, &f, &[std::ops::Range { start: 0, end: 1 }], |e, _| {
+                                    for j in 0..ntok {
+                                        encode_mv(
+                                            e,
+                                            spipe,
+                                            snr,
+                                            sks,
+                                            &wt(0),
+                                            pair,
+                                            (st.x, j * sx * 4),
+                                            (st.y, j * sy * 4),
+                                            mode,
+                                            (st.y, (j * sy + n_out) * 4),
+                                        );
+                                    }
+                                });
+                                assert!(ok);
+                                let got = unsafe { std::slice::from_raw_parts(f.contents(st.y) as *const f32, y0.len()) };
+                                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                                    assert_eq!(
+                                        a.to_bits(),
+                                        b.to_bits(),
+                                        "{fmt:?} [{n_out}, {n_in}] short rows {mode:?} at {i}: {a} vs {b}"
+                                    );
+                                }
+                            }
                             // `OXINFER_MV_DUMP=file`: the one-token results appended to `file`
                             // (compare builds: one-token decoding must not change).
                             if let Some(path) = std::env::var_os("OXINFER_MV_DUMP") {
@@ -11874,7 +11966,7 @@ mod tests {
                 unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), be.contents(st.x) as *mut f32, n_in) };
                 let reps = 64;
                 let mut line = format!("{:>6} {n_out:>6}x{n_in:<5}", fmt.name());
-                for &(nr, ks) in &MV_VARIANTS {
+                for &(nr, ks) in MV_VARIANTS.iter().chain(&mv_short(fmt, n_in)) {
                     let suffix = std::env::var("OXINFER_MV_SUFFIX").unwrap_or_default();
                     let Some(pipe) = (if suffix.is_empty() {
                         be.mv_pipe(fmt, nr, ks)
@@ -11883,7 +11975,7 @@ mod tests {
                     }) else {
                         continue;
                     };
-                    if !fmt.specialized() && (nr, ks) != (2, 4) {
+                    if !fmt.specialized() && (nr, ks) != (2, 4) && nr < 8 {
                         continue;
                     }
                     let wt = |c: usize| MvWeight {

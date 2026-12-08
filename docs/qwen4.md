@@ -56,7 +56,7 @@ What is new is outside the network:
 |---|---|---|
 | unsloth/Qwen4-35B-A3B-GGUF `:UD-Q4_K_M` | GGUF, two files (23.7 + 11.5 GB), `mmproj-BF16.gguf` (0.90 GB), `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GB) | run on the CPU (x86-64 and an M3 Ultra) and on Metal: text, thinking, tools, images, MTP, server (below) |
 | the same repository's other quants (`UD-IQ1_S` to `UD-Q8_K_XL`, `Q8_0`) | the same layout, other ggml types (IQ1-IQ4, Q2_K-Q6_K, Q8_0; table IQ4_NL, Q5_1 or Q8_0) | not run; the types are ones the GGUF loader reads |
-| ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF `:IQ2_S`, `:Q2_K_XL`, `:IQ3_XXS`, `:IQ3_S` | for little memory: GSQ-quantized GGUFs with a ggml type per tensor (RCO's choice; routed experts IQ1_S to IQ3_S, the rest IQ4_XS to Q8_0), 13.4-16.6 GB, merged weights as unsloth's; the n-gram table, every build's second part, is shipped once in `ngram/` (BF16 41 GB, Q8_0 21.8 GB) instead of as `-00002-of-00002.gguf`: `org/name:QUANT` fetches the one already in the cache, else the smaller, and links it as the part (as llama.cpp wants it) | `:IQ2_S` run on x86-64: correct, coherent replies; CUDA decode (RTX PRO 6000) 110-153 tok/s, prefill ~100 tok/s on short prompts; CPU decode 19 tok/s |
+| ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF `:IQ2_S`, `:Q2_K_XL`, `:IQ3_XXS`, `:IQ3_S` | for little memory: GSQ-quantized GGUFs with a ggml type per tensor (RCO's choice; routed experts IQ1_S to IQ3_S, the rest IQ4_XS to Q8_0), 13.4-16.6 GB, merged weights as unsloth's; the n-gram table, every build's second part, is shipped once in `ngram/` (BF16 41 GB, Q8_0 21.8 GB) instead of as `-00002-of-00002.gguf`: `org/name:QUANT` fetches the one already in the cache, else the smaller, and links it as the part (as llama.cpp wants it) | `:IQ2_S` run on x86-64: correct, coherent replies; CUDA decode (RTX PRO 6000) 110-153 tok/s, prefill ~100 tok/s on short prompts; CPU decode 19 tok/s; Metal (M3 Ultra): decode 98-99 tok/s, prefill 1768 / 2161 tok/s at 512 / 4096 tokens (below) |
 | Qwen/Qwen4-35B-A3B (and its copy unsloth/Qwen4-35B-A3B) | bf16 safetensors, 113.7 GB; the table in 128 row shards with int64 hash constants, the vision tower, `mtp.*` | not run with its weights: on files of the real sizes holding the real headers, the small tensors (norms, hash constants) and zeros elsewhere, the model loads, a forward pass runs, `--mtp` loads its MTP layer, `--image` its vision tower (6.60 GB read per token) |
 | Qwen/Qwen4-35B-A3B-FP8 | FP8 E4M3 experts in 128 x 128 blocks (one tensor per expert), the table FP8 with one scale (`ngram_embedding.weight_scale`), the rest bf16, 60.2 GB | not run with its weights, checked as the bf16 release (5.59 GB read per token); the FP8 table loads as an FP8 matrix with one block (a tiny checkpoint's FP8 table gives the logits of the same table in bf16 bit for bit) |
 | unsloth/Qwen4-35B-A3B-MLX-4bit | MLX affine 4-, 5- and 8-bit weights, 34.0 GB | **not supported**: a layout of its own, not only a format: the hyper-connections' down and write rows merged into one quantized `input_mix_weight_down` of 260 rows, the n-gram table as 16 per-head 4-bit tables, convolution weights in MLX's `[C, K, 1]` order; no vision tower and no MTP layer in the files |
@@ -200,6 +200,38 @@ mapped weights the GPU reads): 1.6-2.0 GB on Metal after a short prompt, 2.3 GB 
 2.4-3.0 GB with MTP, 3.0 / 3.9 GB after 4227 / 8989 tokens; on the CPU (which counts the mapped
 pages touched) 15.5-17.2 GB after a short prompt, 16.3-18.4 GB with MTP, 19.2 GB with an image,
 23.3 / 24.4 GB after the long prompts.
+
+**December 9, `parity_bench`** (warm, best of 3 after a warm-up pass, `lookup=0 draft=none
+mtp=0`, raw corpus text; the same Mac otherwise idle, under `caffeinate -d -i -u`). ISTA-DASLab's
+`:IQ2_S` ran on Metal for the first time: the GPU step against the CPU's
+(`OXINFER_GPU_DECODE_CHECK=1`, a chat prompt, 24 steps) gave the same top token at every step,
+KL at most 1.0e-3, and a coherent reply. tok/s:
+
+| | pp512 | pp4096 | tg128 before | tg128 after (short-row matvecs) |
+|---|---|---|---|---|
+| unsloth `:UD-Q4_K_M` | 1770 | 2175 | 87.9-88.5 | 91.8-92.4 |
+| ISTA-DASLab `:IQ2_S` | 1768 | 2161 | 92.0-92.2 | 98.3-99.3 |
+
+The IQ2_S file reads 2.02 GB a token (UD-Q4_K_M more), yet decodes barely faster: a step is
+841 barrier-separated stages (21 a layer: the hyper-connections' norms, down / up projections,
+read and write around the attention or Gated DeltaNet block and around the MoE block), and at
+~10 ms a step most of the time is the stages' latency, not the weights' bytes
+(`OXINFER_DEC_ONLY`: the dense matvecs 5.7 ms, the routed experts 2.0, norms / GLUs / RoPE 1.8,
+QSA 0.8, attention 0.3, the barriers alone 0.8). `OXINFER_GPU_PLAN_DEBUG=dec` prints the
+one-token plan's ops and barriers.
+
+- **Short-row matvecs** (`mvs_<fmt>_<L>`, `metal_decode.rs` `mv_short`): rows of at most 16
+  chunks (the hyper-connections' up projections, 8192 rows of 256; the shared experts' down
+  projections, rows of 512) ran one row a threadgroup of 32 lanes with 8-16 of them busy. Now L
+  lanes a row (L >= the row's chunks), 32 / L rows a SIMD-group, 4 SIMD-groups a threadgroup;
+  the lanes' sums go through an XOR butterfly that gives `simd_sum`'s bits, so the results are
+  the one-row kernel's (`decode_mvk_matches_single_token` checks every mode bit for bit; the
+  logits of 32 greedy steps of Qwen4 IQ2_S and MiniCPM5 Q4_K_M are bit-identical with
+  `OXINFER_MV_SHORT=0`, the switch back). `decode_mv_bench`: Q8_0 8192 x 256 14.8 -> 7.6 us, Q4_K
+  5.5 us from 14.4, Q8_0 2048 x 512 6.0 -> 4.9 us. Decoding, alternated twice: above (+4% / +7%);
+  MiniCPM5 (rows of 512 in its shared expert only) unchanged.
+
+llama.cpp on the Mac (Homebrew build 5780) does not load `qwen4exp`.
 
 ### CUDA decoding
 

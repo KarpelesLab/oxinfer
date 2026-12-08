@@ -713,6 +713,33 @@ inline void mv_body(F f, F f2, device const float* x, device float* y, constant 
     mv_finish<NR, KS>(acc, acc2, y, p.mode, tg * NR, p.n_out, sg, lane, red, gate);
 }
 
+// Short rows (at most 16 chunks, `mvs_<fmt>_<L>`): L lanes a row (L >= the row's chunks, a
+// power of two: a lane one chunk at most), 32 / L rows a SIMD-group, KS SIMD-groups a
+// threadgroup, where the one-row kernel (`mv_<fmt>_1_1`) left 32 - L lanes of its SIMD-group
+// idle and launched a threadgroup a row. The lanes' sums are added by an XOR butterfly over the
+// row's lanes, which gives `simd_sum`'s bits over the one-row kernel's lanes (the others there
+// hold exact zeros): the same results (`decode_mvk_matches_single_token`).
+template <typename F, typename X, uint CH, uint L, uint KS>
+inline void mvs_body(F f, F f2, device const float* x, device float* y, constant MV& p, uint tg, uint sg, uint lane,
+                     device const float* gate) {
+#pragma clang fp contract(off)
+    uint row = (tg * KS + sg) * (32 / L) + lane / L;
+    uint rr = min(row, p.n_out - 1), c = lane % L;
+    bool pair = p.mode == 2 || p.mode == 3 || p.mode == 6;
+    float a = 0.f, b = 0.f;
+    if (c < p.n_in / CH) {
+        X xr;
+        xload(x, c, xr);
+        a = mdot(f, rr, c, xr);
+        if (pair) b = mdot(f2, rr, c, xr);
+    }
+    for (uint o = 1; o < L; o *= 2) {
+        a += simd_shuffle_xor(a, o);
+        b += simd_shuffle_xor(b, o);
+    }
+    if (c == 0 && row < p.n_out) mv_store(a, b, y, p.mode, row, p.n_out, gate);
+}
+
 #define MV_SIG(NAME) \
 kernel void NAME(device const uchar* wb [[buffer(0)]], device const uchar* sb [[buffer(1)]], device const float* x [[buffer(2)]], \
                  device float* y [[buffer(3)]], constant MV& p [[buffer(4)]], device const uchar* wb2 [[buffer(5)]], \
@@ -742,6 +769,23 @@ MV_SIG(NAME) { threadgroup float red[2 * NR * KS]; \
 MV_SIG(NAME) { threadgroup float red[2 * NR * KS]; IQ4_TABLE \
     MIQ4_XS f = { wb + p.w_off, p.gpr, kvt }; MIQ4_XS f2 = { wb2 + p.w2_off, p.gpr, kvt }; \
     mv_body<MIQ4_XS, X32, 32, NR, KS>(f, f2, x, y, p, tg, sg, lane, red, gate); }
+#define MVS_RAW(NAME, T, X, CH, L, KS) \
+MV_SIG(NAME) { T f = { wb + p.w_off, p.gpr }; T f2 = { wb2 + p.w2_off, p.gpr }; \
+    mvs_body<T, X, CH, L, KS>(f, f2, x, y, p, tg, sg, lane, gate); }
+#define MVS_Q8(NAME, L, KS) \
+MV_SIG(NAME) { \
+    MQ8 f = { (device const char*)(wb + p.w_off), (device const float*)(sb + p.s_off), p.n_in }; \
+    MQ8 f2 = { (device const char*)(wb2 + p.w2_off), (device const float*)(sb2 + p.s2_off), p.n_in }; \
+    mvs_body<MQ8, X16, 16, L, KS>(f, f2, x, y, p, tg, sg, lane, gate); }
+#define MVS_Q4(NAME, L, KS) \
+MV_SIG(NAME) { \
+    MQ4 f = { wb + p.w_off, (device const half*)(sb + p.s_off), p.n_in, (device const ushort*)(ob + p.o_off), p.gpr, p.gk }; \
+    MQ4 f2 = { wb2 + p.w2_off, (device const half*)(sb2 + p.s2_off), p.n_in, (device const ushort*)(ob2 + p.o2_off), p.gpr, p.gk }; \
+    mvs_body<MQ4, X32, 32, L, KS>(f, f2, x, y, p, tg, sg, lane, gate); }
+#define MVS_IQ4(NAME, L, KS) \
+MV_SIG(NAME) { IQ4_TABLE \
+    MIQ4_XS f = { wb + p.w_off, p.gpr, kvt }; MIQ4_XS f2 = { wb2 + p.w2_off, p.gpr, kvt }; \
+    mvs_body<MIQ4_XS, X32, 32, L, KS>(f, f2, x, y, p, tg, sg, lane, gate); }
 #define MV_GEN(NAME, W, NR, KS) \
 MV_SIG(NAME) { threadgroup float red[2 * NR * KS]; \
     MGen<W> f = { W{ { wb + p.w_off, p.gpr } } }; MGen<W> f2 = { W{ { wb2 + p.w2_off, p.gpr } } }; \
