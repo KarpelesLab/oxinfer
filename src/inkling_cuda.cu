@@ -30,6 +30,19 @@ struct W {
     u32 ncb;
 };
 
+// A matrix whose `W` the kernel may read from memory (`GemmP::wtab`): its pointers are to global
+// memory, which the compiler sees for a kernel parameter's but not for a struct it loads, and
+// without this it reads the weights through generic loads (`LD.E` for `LDG.E`: Inkling's
+// `gemmi_8` went from 229 to 296 us a call once its `W` could come from a table). Not taken by
+// the expert kernels that always read `tab[e]` (`gemmhx_K`'s grouped experts measured 9% slower
+// with global loads, `mvx_K` / `mvxs_K` the same).
+__device__ __forceinline__ W wglob(W w) {
+    __builtin_assume(__isGlobal(w.q));
+    if (w.s) __builtin_assume(__isGlobal(w.s));
+    if (w.ef) __builtin_assume(__isGlobal(w.ef));
+    return w;
+}
+
 #define K_F32 0
 #define K_F16 1
 #define K_Q4_0 2
@@ -1140,7 +1153,7 @@ __device__ __forceinline__ void gemm_body(const W& w_arg, const GemmP& p) {
         if (r0 >= p.rows) return;
         nr = min(GBM, p.rows - r0);
     }
-    const W w = p.wtab ? p.wtab[e] : w_arg;
+    const W w = wglob(p.wtab ? p.wtab[e] : w_arg);
     const u8* base = w.q + (u64)e * w.es;
     const float* sbase = w.s ? w.s + (u64)e * w.ss : w.s;
     float f = w.f * (w.ef ? w.ef[e] : 1.f);
@@ -1620,7 +1633,7 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p) {
         if (r0 >= p.rows) return;
         nr = min(GBM, p.rows - r0);
     }
-    const W w = p.wtab ? p.wtab[e] : w_arg;
+    const W w = wglob(p.wtab ? p.wtab[e] : w_arg);
     const u8* base = w.q + (u64)e * w.es;
     const float* sbase = w.s ? w.s + (u64)e * w.ss : w.s;
     float f = w.f * (w.ef ? w.ef[e] : 1.f);

@@ -986,6 +986,22 @@ oxinfer's caches are f32 by default; with `--kv-cache f16` decoding at 32k is 10
 110.3 and 99.5 tok/s. At 32k of context llama.cpp's prefill drops to 40% of its 2048-token rate,
 oxinfer's to 55%. llama.cpp has no reader for the release's NVFP4 safetensors.
 
+**A regression, found December 10** (the same card; the host shared with other jobs, load
+average around 100 of 192 threads, the GPU otherwise idle). Q8_0 measured pp512 2984, pp2048
+2900, tg128 116 against the table's 3558 / 4261 / 120. The build of the table (`fa19865`), built
+again and run in the same minutes: 3547 / 3319 / 116.9, so prefill had lost 15% to a change
+(`OXINFER_INKLING_PROFILE=1`: `gemmi_8`, 67% of a prefill's device time, 229 -> 296 us a call),
+and the rest of the distance to the table (pp2048 3319 against 4261) is this host's load.
+The split GEMMs had learned to take a matrix per expert from a table (`GemmP::wtab`, for the
+language models' grouped experts); with the `W` loaded from memory the compiler could no longer
+tell that the weight pointers were global, and read every weight through generic loads (`LD.E`
+for `LDG.E` in the SASS). `wglob` in `inkling_cuda.cu` tells it again
+(`__builtin_assume(__isGlobal(..))`): `gemmi_8` 234 us a call, pp512 3001 -> 3414 tok/s, pp2048
+2887 -> 3400 (`inkling2_cuda_check`, second run), the logits the same (a 600-token prompt against
+the CPU's: the same KL to the digit, the same greedy tokens). The kernels that always read their
+`W` from a table (the language models' `gemmhx_K`, `mvx_K`, `mvxs_K`) keep generic loads:
+`gemmhx_K` measured 9% slower with global ones, the others the same.
+
 ### Threadripper 9970X and RTX 5080 (16 GB)
 
 Threadripper 9970X (32 cores / 64 threads, AVX-512 with VNNI, 125 GB; 32 threads, the default)
