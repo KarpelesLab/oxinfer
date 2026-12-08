@@ -503,6 +503,8 @@ struct Encoder<'a> {
     layers: Vec<EncLayer<'a>>,
     out_norm: Vec<f32>,
     inv_freq: Vec<f32>,
+    /// Whole encoder passes on the device ([`crate::gpu::cohere`]), made on first use.
+    gpu: std::sync::Mutex<Option<Box<dyn crate::gpu::cohere::Session>>>,
 }
 
 /// Output length of a stride-2 convolution with "same" padding over `n` positions.
@@ -595,6 +597,7 @@ impl<'a> Encoder<'a> {
             out_norm: vector(files, "encoder.final_norm.weight", d)?,
             inv_freq: rope_inv_freq(hd, c.rope_theta, 1.0),
             cfg: c.clone(),
+            gpu: std::sync::Mutex::new(None),
         })
     }
 
@@ -710,12 +713,110 @@ impl<'a> Encoder<'a> {
         out
     }
 
+    /// The layers over the subsampled positions `x` in one device session pass
+    /// ([`crate::gpu::cohere`]), when the active backend has one and takes every layer (not in
+    /// exact mode, where the per-op path keeps the CPU's arithmetic).
+    fn forward_device(&self, x: &[f32], n: usize, taps: &[usize]) -> Option<Encoded> {
+        use crate::gpu::cohere::{Encoder as DEnc, Ffn as DFfn, Layer as DLayer, Lin as DLin};
+        let be = crate::gpu::active()?;
+        if crate::gpu::exact() || n == 0 {
+            return None;
+        }
+        let c = &self.cfg;
+        let (d, inter) = (c.hidden_size, c.intermediate_size);
+        fn lin<'s>(l: &'s Lin<'_>, n_out: usize, n_in: usize, b: Option<&'s [f32]>) -> Option<DLin<'s>> {
+            Some(DLin {
+                w: l.as_ref(),
+                dev: l.device_weight(n_out, n_in)?,
+                n_out,
+                n_in,
+                bias: b,
+            })
+        }
+        fn ffn<'s>(f: &'s Ffn<'_>, d: usize, inter: usize) -> Option<DFfn<'s>> {
+            Some(DFfn {
+                gate: lin(&f.gate, inter, d, f.gate_b.as_deref())?,
+                up: lin(&f.up, inter, d, f.up_b.as_deref())?,
+                down: lin(&f.down, d, inter, f.down_b.as_deref())?,
+            })
+        }
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| {
+                let qkv_b = |i: usize| l.qkv_b.as_ref().map(|b| b[i].as_slice());
+                Some(DLayer {
+                    norm_ff1: &l.norm_ff1,
+                    ff1: ffn(&l.ff1, d, inter)?,
+                    norm_att: &l.norm_att,
+                    q: lin(&l.q, d, d, qkv_b(0))?,
+                    k: lin(&l.k, d, d, qkv_b(1))?,
+                    v: lin(&l.v, d, d, qkv_b(2))?,
+                    q_norm: &l.q_norm,
+                    k_norm: &l.k_norm,
+                    o: lin(&l.o, d, d, Some(&l.o_b))?,
+                    norm_conv: &l.norm_conv,
+                    pw1: lin(&l.pw1, 2 * d, d, l.pw1_b.as_deref())?,
+                    dw: &l.dw,
+                    dw_b: l.dw_b.as_deref(),
+                    bn_scale: &l.bn_scale,
+                    bn_shift: &l.bn_shift,
+                    pw2: lin(&l.pw2, d, d, l.pw2_b.as_deref())?,
+                    norm_ff2: &l.norm_ff2,
+                    ff2: ffn(&l.ff2, d, inter)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let enc = DEnc {
+            d,
+            heads: c.num_attention_heads,
+            head_dim: c.head_dim,
+            inter,
+            kernel: c.conv_kernel_size,
+            eps: c.rms_norm_eps,
+            ff_scale: 0.5,
+            inv_freq: &self.inv_freq,
+            layers,
+            out_norm: &self.out_norm,
+        };
+        let mut sess = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if sess.is_none() {
+            *sess = Some(be.cohere_session()?);
+        }
+        let (mut states, mut out_taps) = (Vec::new(), Vec::new());
+        sess.as_mut()?
+            .encode(&enc, x, n, taps, &mut states, &mut out_taps)
+            .then_some(Encoded { states, n, taps: out_taps })
+    }
+
     /// Runs the encoder over normalized features; `taps` are block indices whose outputs (before
     /// the final norm) are kept.
     fn forward(&self, feats: &[f32], frames: usize, valid: usize, taps: &[usize]) -> Encoded {
+        let x = self.subsample(feats, frames, valid);
+        self.layers_forward(x, taps)
+    }
+
+    /// The layers (and the final norm) over the subsampled positions `x` (`[n, d]`): in one
+    /// device pass where the backend has one, else op by op.
+    fn layers_forward(&self, x: Vec<f32>, taps: &[usize]) -> Encoded {
+        let n = x.len() / self.cfg.hidden_size;
+        let t0 = crate::clock::Instant::now();
+        if let Some(e) = self.forward_device(&x, n, taps) {
+            if std::env::var_os("OXINFER_COHERE_PROF").is_some() {
+                eprintln!(
+                    "[cohere encoder: {n} positions, layers on the device {:.1} ms]",
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            return e;
+        }
+        self.layers_cpu(x, taps)
+    }
+
+    /// [`Self::layers_forward`] op by op (matmuls on the accelerator where it takes them).
+    fn layers_cpu(&self, mut x: Vec<f32>, taps: &[usize]) -> Encoded {
         let c = &self.cfg;
         let (d, nh, hd) = (c.hidden_size, c.num_attention_heads, c.head_dim);
-        let mut x = self.subsample(feats, frames, valid);
         let n = x.len() / d;
         let eps = c.rms_norm_eps;
         let positions: Vec<usize> = (0..n).collect();
@@ -1392,11 +1493,15 @@ impl CohereAsr {
 
     /// Encodes one chunk's features; keeps the blocks the alignment heads read when `taps`.
     pub fn encode(&self, feats: &Features, taps: bool) -> Encoded {
-        let blocks: Vec<usize> = match (&self.cfg.alignment, taps) {
+        self.encoder.forward(&feats.data, feats.frames, feats.valid, &self.tap_blocks(taps))
+    }
+
+    /// The encoder blocks whose outputs the alignment heads read (with `taps`).
+    fn tap_blocks(&self, taps: bool) -> Vec<usize> {
+        match (&self.cfg.alignment, taps) {
             (Some(a), true) => vec![a.word_timestamp_layer, a.word_boundary_layer],
             _ => Vec::new(),
-        };
-        self.encoder.forward(&feats.data, feats.frames, feats.valid, &blocks)
+        }
     }
 
     /// Encoder positions of a chunk of `samples` samples.
@@ -1418,6 +1523,8 @@ impl CohereAsr {
         let room = self.cfg.max_length.saturating_sub(prompt.len());
         let max_new = req.max_new_tokens.map_or(room, |m| m.min(room));
         let mut logits = self.decoder.step(&mut st, prompt);
+        // One-token steps: the pool's decode threads (short regions, see `pool::decode_scope`).
+        let _decode = crate::pool::decode_scope();
         let (mut sum, mut count) = (0f64, 0usize);
         let mut out = Vec::new();
         let mut stopped = false;

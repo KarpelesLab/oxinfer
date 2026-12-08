@@ -44,6 +44,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+#[path = "metal_cohere.rs"]
+mod cohere;
 #[path = "metal_decode.rs"]
 pub(crate) mod decode;
 #[path = "metal_dit.rs"]
@@ -2654,7 +2656,8 @@ impl MetalBackend {
         ) + dit::LTX_SRC
             + dit::H3_SRC
             + vi::SRC
-            + onnx::SRC;
+            + onnx::SRC
+            + cohere::SRC;
         let compile = |src: &str, metal4: bool| -> Result<Id> {
             let src = CString::new(src)?;
             let ns_src = unsafe { msg_str(nsstring_cls, o.sel(c"stringWithUTF8String:"), src.as_ptr()) };
@@ -4760,6 +4763,10 @@ impl Backend for MetalBackend {
 
     fn whisper_session(&'static self) -> Option<Box<dyn crate::gpu::whisper::Session>> {
         self.whisper_session_impl()
+    }
+
+    fn cohere_session(&'static self) -> Option<Box<dyn crate::gpu::cohere::Session>> {
+        self.cohere_session_impl()
     }
 
     fn vi_device(&'static self, m: &crate::gpu::vi::Model) -> Option<std::sync::Arc<dyn crate::gpu::vi::Device>> {

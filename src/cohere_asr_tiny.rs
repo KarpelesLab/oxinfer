@@ -92,7 +92,13 @@ impl Tensors {
 
 /// Writes the checkpoint folder `dir` (created if needed).
 pub fn write(dir: &Path) -> Result<()> {
-    let (d, heads, inter, layers, kc) = (32usize, 2usize, 48usize, 3usize, 5usize);
+    write_encoder(dir, 32, 2, 48, 3, 5)
+}
+
+/// [`write`] with an encoder of width `d`, `heads` heads, feed-forwards of `inter`, `layers`
+/// layers and a depthwise kernel of `kc` (shapes the device passes take: heads of 160, widths
+/// in multiples of 64).
+pub fn write_encoder(dir: &Path, d: usize, heads: usize, inter: usize, layers: usize, kc: usize) -> Result<()> {
     let (dd, dh, dkv, dhd, dinter, dlayers) = (32usize, 4usize, 2usize, 8usize, 48usize, 2usize);
     let (ch, mels, ah) = (8usize, 128usize, 16usize);
     std::fs::create_dir_all(dir.join(crate::cohere_asr::ALIGNMENT_TOKENIZER_DIR))?;

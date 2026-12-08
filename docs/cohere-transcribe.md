@@ -121,10 +121,54 @@ Blackwell (otherwise idle), for 294 s of English (the two English clips repeated
 
 Single 10-25 s clips run 20-30x real time either way.
 
+### Metal: whole encoder passes
+
+On Metal the encoder's 48 layers run as one device pass per chunk (`metal_cohere.rs`,
+`crate::gpu::cohere`): the subsampled positions go up once, the activations stay in device
+buffers, and only the final states (and the two blocks the alignment heads read, with word
+timestamps) come back. The matrix products are the half GEMMs of the prefill plans (half input
+rows with a power-of-two scale, f32 sums; 64- or 32-row tiles, as the plans pick them for a few
+hundred rows), the rest f32 kernels: the residual steps fused with the next RMSNorm, the
+feed-forwards' SwiGLU, the heads' RMSNorm and RoPE, an unmasked attention for heads of 160
+(`ca_attn_*`: a threadgroup takes 4 queries, its SIMD-groups split the keys), and the convolution
+module's GLU, depthwise convolution, batch norm and SiLU in one kernel. The subsampling stays on
+the CPU (15-30 ms a chunk); exact mode (`OXINFER_METAL_MMA=0`) keeps the per-op path.
+`OXINFER_COHERE_PROF=1` prints each chunk's time, `OXINFER_COHERE_SKIP=gemm,attn,conv` leaves
+those ops out (timing only).
+
+On the release's 28 clips (the language given, Metal against the reference transcripts): 28/28
+identical transcripts in both modes, and 942/942 word times identical, as on the CPU.
+`cohere_asr::tests::metal_device_encoder_matches_host` holds a tiny random checkpoint's encoder
+(heads of 160, taps included) within 2% of the host path's.
+
+The decoder's one-token steps take the pool's decode threads now (`pool::decode_scope`, as the
+LLM decoders do): on this Mac, all but the efficiency cores (see
+[performance.md](performance.md#cpu-decode-threads-on-the-m3-ultra-december-2026)).
+
+Mac Studio, M3 Ultra (80-core GPU, no matrix units), macOS 27.2.1, otherwise idle, the 285.6 s
+of English above (the two English clips repeated, 9 chunks), the CLI under `caffeinate -d -i
+-u`, three runs each, alternated:
+
+| | encoder | decoder (785 tokens) | total | real time |
+|---|---|---|---|---|
+| before (matmuls on the GPU, per op) | 7.83-7.96 s | 2.54-2.89 s | 10.43-10.91 s | 26.2-27.4x |
+| after | 1.65-1.66 s | 1.79-1.85 s | 3.52-3.57 s | 80-81x |
+
+Of which the decode threads (`examples/transcribe`, the encoder passes on the device either
+way): decoder 2.69 s on 30 threads, 1.81 s on 16-24.
+
+A chunk of ~400 positions takes ~185 ms on the GPU: the GEMMs ~120 ms (2.0 G weights times
+~400 rows, 1.6 TFLOP, at ~12 TFLOP/s: few rows keep the GPU partly idle), attention ~40 ms
+(`OXINFER_COHERE_SKIP`), the other kernels ~25. Encoding the next chunk on a thread while the
+host decodes the current one (tried) gained nothing: the decoder's threads lost what the overlap saved.
+
 Not done:
 
-- **A device-resident encoder** for CUDA (and Metal): the GPU does the matrix products in about
-  0.6 s of the 6.7 s above; copies and the CPU parts take the rest.
+- **A device-resident encoder** for CUDA: the GPU does the matrix products in about 0.6 s of
+  the 6.7 s above; copies and the CPU parts take the rest. (Metal has one, above.)
+- **The decoder on the device**: its steps run on the CPU (2.3 ms a token on the M3 Ultra).
+- **Chunks in one encoder pass**: more rows per GEMM (larger tiles, fewer weight reads) and
+  fewer barriers.
 - **Batching**: several recordings are transcribed in turn, not in shared passes.
 - **Forced alignment of a given text** (`align_word_timestamps` with a reference transcript,
   across chunks): only the model's own transcripts are timed.

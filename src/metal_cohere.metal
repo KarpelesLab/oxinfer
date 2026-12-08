@@ -1,0 +1,296 @@
+// ---- Cohere Transcribe 2 encoder passes (metal_cohere.rs, crate::gpu::cohere) ----
+// Row kernels around the half GEMMs (x_half's scaled half rows: a power-of-two scale per row, its
+// inverse in `rs`). Activations are f32 rows of the positions, `rows` of them padded to the GEMM
+// tile; rows from `n` on are kept at zero where a kernel writes them. 256 threads per row.
+inline float ca_row_scale(float m, thread float& inv) {
+    int e = 0;
+    if (m > 0.f && isfinite(m)) { frexp(m, e); e = clamp(14 - e, -100, 100); }
+    inv = ldexp(1.0f, -e);
+    return ldexp(1.0f, e);
+}
+inline float ca_tg_sum(float v, uint sg, uint lane, threadgroup float* red) {
+    v = simd_sum(v);
+    if (lane == 0) red[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.f;
+    for (uint i = 0; i < 8; i++) s += red[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return s;
+}
+inline float ca_tg_max(float v, uint sg, uint lane, threadgroup float* red) {
+    v = simd_max(v);
+    if (lane == 0) red[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.f;
+    for (uint i = 0; i < 8; i++) s = max(s, red[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return s;
+}
+inline float ca_amax4(float4 v) { v = abs(v); return max(max(v.x, v.y), max(v.z, v.w)); }
+inline float4 ca_silu4(float4 v) { return v / (1.0f + exp(-v)); }
+
+// x[r] += scale * (y[r] + b) (with `has_y`), then with `norm` x[r]'s RMSNorm (weight w) into
+// scaled half rows (xh, rs) or, with `to_f32`, f32 rows of `out`. Rows from n on: zero outputs.
+struct CohRN { uint d; uint n; float scale; float eps; uint has_y; uint norm; uint to_f32; uint _p; };
+kernel void ca_res_norm(device float* x [[buffer(0)]], device const float* y [[buffer(1)]],
+                        device const float* b [[buffer(2)]], device const float* w [[buffer(3)]],
+                        device half* xh [[buffer(4)]], device float* rs [[buffer(5)]], device float* out [[buffer(6)]],
+                        constant CohRN& p [[buffer(7)]],
+                        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8];
+    uint d4 = p.d / 4;
+    device float4* xr = (device float4*)(x + (ulong)r * p.d);
+    if (r >= p.n) {
+        if (p.norm == 0) return;
+        if (p.to_f32 != 0) {
+            for (uint c = tid; c < d4; c += 256) ((device float4*)(out + (ulong)r * p.d))[c] = float4(0.f);
+        } else {
+            for (uint c = tid; c < d4; c += 256) ((device half4*)(xh + (ulong)r * p.d))[c] = half4(0.f);
+            if (tid == 0) rs[r] = 1.f;
+        }
+        return;
+    }
+    float ss = 0.f;
+    for (uint c = tid; c < d4; c += 256) {
+        float4 v = xr[c];
+        if (p.has_y != 0) {
+            v += p.scale * (((device const float4*)(y + (ulong)r * p.d))[c] + ((device const float4*)b)[c]);
+            xr[c] = v;
+        }
+        ss += dot(v, v);
+    }
+    if (p.norm == 0) return;
+    float inv = 1.0f / sqrt(ca_tg_sum(ss, sg, lane, red) / float(p.d) + p.eps);
+    device const float4* w4 = (device const float4*)w;
+    if (p.to_f32 != 0) {
+        device float4* o = (device float4*)(out + (ulong)r * p.d);
+        for (uint c = tid; c < d4; c += 256) o[c] = xr[c] * inv * w4[c];
+        return;
+    }
+    float mx = 0.f;
+    for (uint c = tid; c < d4; c += 256) mx = max(mx, ca_amax4(xr[c] * inv * w4[c]));
+    mx = ca_tg_max(mx, sg, lane, red);
+    float sinv, s = ca_row_scale(mx, sinv);
+    device half4* o = (device half4*)(xh + (ulong)r * p.d);
+    for (uint c = tid; c < d4; c += 256) o[c] = half4(xr[c] * inv * w4[c] * s);
+    if (tid == 0) rs[r] = sinv;
+}
+
+// silu(g + gb) * (u + ub) of rows of n into scaled half rows (the feed-forwards' hidden layer).
+struct CohGL { uint n; uint rows_valid; uint _p0; uint _p1; };
+kernel void ca_glu_half(device const float* g [[buffer(0)]], device const float* u [[buffer(1)]],
+                        device const float* gb [[buffer(2)]], device const float* ub [[buffer(3)]],
+                        device half* xh [[buffer(4)]], device float* rs [[buffer(5)]], constant CohGL& p [[buffer(6)]],
+                        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8];
+    uint n4 = p.n / 4;
+    device half4* o = (device half4*)(xh + (ulong)r * p.n);
+    if (r >= p.rows_valid) {
+        for (uint c = tid; c < n4; c += 256) o[c] = half4(0.f);
+        if (tid == 0) rs[r] = 1.f;
+        return;
+    }
+    device const float4* g4 = (device const float4*)(g + (ulong)r * p.n);
+    device const float4* u4 = (device const float4*)(u + (ulong)r * p.n);
+    device const float4* gb4 = (device const float4*)gb;
+    device const float4* ub4 = (device const float4*)ub;
+    float mx = 0.f;
+    for (uint c = tid; c < n4; c += 256) mx = max(mx, ca_amax4(ca_silu4(g4[c] + gb4[c]) * (u4[c] + ub4[c])));
+    mx = ca_tg_max(mx, sg, lane, red);
+    float inv, s = ca_row_scale(mx, inv);
+    for (uint c = tid; c < n4; c += 256) o[c] = half4(ca_silu4(g4[c] + gb4[c]) * (u4[c] + ub4[c]) * s);
+    if (tid == 0) rs[r] = inv;
+}
+
+// Threadgroup (row, head, j): j = 0 the query (+ bias, RMSNorm of the head, rotate-half RoPE,
+// times `scale`), 1 the key (the same without the scale), 2 the value (+ bias), in place.
+// cos / sin: `[n][hd / 2]` of the rows' positions. hd threads (hd <= 256, even).
+struct CohQK { uint d; uint hd; uint n; float eps; float scale; uint has_bias; uint _p0; uint _p1; };
+kernel void ca_qk(device float* q [[buffer(0)]], device float* k [[buffer(1)]], device float* v [[buffer(2)]],
+                  device const float* qb [[buffer(3)]], device const float* kb [[buffer(4)]], device const float* vb [[buffer(5)]],
+                  device const float* qn [[buffer(6)]], device const float* kn [[buffer(7)]],
+                  device const float* cs [[buffer(8)]], device const float* sn [[buffer(9)]], constant CohQK& p [[buffer(10)]],
+                  uint3 g [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8];
+    threadgroup float hv[256];
+    uint r = g.x, h = g.y, j = g.z;
+    if (r >= p.n) return;
+    device float* m = j == 0 ? q : (j == 1 ? k : v);
+    device const float* bias = j == 0 ? qb : (j == 1 ? kb : vb);
+    ulong at = (ulong)r * p.d + h * p.hd + i;
+    float x = m[at];
+    if (p.has_bias != 0) x += bias[h * p.hd + i];
+    if (j == 2) {
+        m[at] = x;
+        return;
+    }
+    // (hd threads: fewer than 8 SIMD-groups leave their slots of `red` unwritten.)
+    if (i == 0) for (uint z = 0; z < 8; z++) red[z] = 0.f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = simd_sum(x * x);
+    if (lane == 0) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.f;
+    for (uint z = 0; z < 8; z++) tot += red[z];
+    float inv = 1.0f / sqrt(tot / float(p.hd) + p.eps);
+    float xn = x * inv * (j == 0 ? qn[i] : kn[i]);
+    hv[i] = xn;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint half_d = p.hd / 2;
+    float out;
+    if (i < half_d) {
+        float c = cs[(ulong)r * half_d + i], sv = sn[(ulong)r * half_d + i];
+        out = xn * c - hv[i + half_d] * sv;
+    } else {
+        uint t = i - half_d;
+        float c = cs[(ulong)r * half_d + t], sv = sn[(ulong)r * half_d + t];
+        out = xn * c + hv[t] * sv;
+    }
+    m[at] = j == 0 ? out * p.scale : out;
+}
+
+// Unmasked attention over the n positions, f32. A threadgroup takes CA_QPS query rows of a head
+// (grid: query blocks, heads); its 4 SIMD-groups split the keys (blocks of 32, every fourth one
+// each), then their partial softmax states are merged. In a SIMD-group the lanes take 32 keys at
+// a time (each key row read once for the CA_QPS queries), then each query's online softmax and
+// the 32 values' weighted sum, a lane owning dims lane, lane + 32, ... (hd <= 256, a multiple of
+// 32). q is already scaled.
+#define CA_QPS 4
+struct CohAT { uint n; uint d; uint hd; uint _p; };
+// (ND = hd / 32 a compile-time constant: the per-lane accumulators indexed by runtime bounds
+// went to stack memory, 25x slower.)
+template <uint ND>
+inline void ca_attn_body(device const float* q, device const float* k, device const float* v, device float* o,
+                         constant CohAT& p, uint2 g, uint sg, uint lane, uint tid,
+                         threadgroup float4 (*qs)[64], threadgroup float (*ml)[CA_QPS][2], threadgroup float (*part)[CA_QPS][256]) {
+    uint row0 = g.x * CA_QPS, h = g.y;
+    constexpr uint hd4 = ND * 8, nd = ND;
+    for (uint t = tid; t < CA_QPS * hd4; t += 128) {
+        uint i = t / hd4, c = t % hd4;
+        qs[i][c] = ((device const float4*)(q + (ulong)min(row0 + i, p.n - 1) * p.d + h * p.hd))[c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m[CA_QPS], l[CA_QPS], acc[CA_QPS][ND];
+    for (uint i = 0; i < CA_QPS; i++) {
+        m[i] = -INFINITY;
+        l[i] = 0.f;
+        for (uint c = 0; c < ND; c++) acc[i][c] = 0.f;
+    }
+    for (uint kb = sg * 32; kb < p.n; kb += 128) {
+        uint j = kb + lane;
+        float4 a[CA_QPS];
+        for (uint i = 0; i < CA_QPS; i++) a[i] = float4(0.f);
+        if (j < p.n) {
+            device const float4* kr = (device const float4*)(k + (ulong)j * p.d + h * p.hd);
+            for (uint c = 0; c < hd4; c++) {
+                float4 kv = kr[c];
+                for (uint i = 0; i < CA_QPS; i++) a[i] = fma(qs[i][c], kv, a[i]);
+            }
+        }
+        float pr[CA_QPS];
+        for (uint i = 0; i < CA_QPS; i++) {
+            float s = j < p.n ? a[i].x + a[i].y + a[i].z + a[i].w : -INFINITY;
+            float mn = max(m[i], simd_max(s));
+            float corr = exp(m[i] - mn);
+            pr[i] = j < p.n ? exp(s - mn) : 0.f;
+            l[i] = l[i] * corr + simd_sum(pr[i]);
+            for (uint c = 0; c < nd; c++) acc[i][c] *= corr;
+            m[i] = mn;
+        }
+        uint cnt = min(32u, p.n - kb);
+        for (uint jj = 0; jj < cnt; jj++) {
+            device const float* vr = v + (ulong)(kb + jj) * p.d + h * p.hd + lane;
+            float pj[CA_QPS];
+            for (uint i = 0; i < CA_QPS; i++) pj[i] = simd_shuffle(pr[i], jj);
+            for (uint c = 0; c < nd; c++) {
+                float vv = vr[32 * c];
+                for (uint i = 0; i < CA_QPS; i++) acc[i][c] = fma(pj[i], vv, acc[i][c]);
+            }
+        }
+    }
+    // Merge the 4 SIMD-groups' states (a SIMD-group without keys has m = -inf, l = 0).
+    for (uint i = 0; i < CA_QPS; i++) {
+        if (lane == 0) { ml[sg][i][0] = m[i]; ml[sg][i][1] = l[i]; }
+        for (uint c = 0; c < nd; c++) part[sg][i][lane + 32 * c] = acc[i][c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // SIMD-group i writes query i.
+    for (uint i = sg; i < CA_QPS; i += 4) {
+        if (row0 + i >= p.n) continue;
+        float mx = max(max(ml[0][i][0], ml[1][i][0]), max(ml[2][i][0], ml[3][i][0]));
+        float w[4], lt = 0.f;
+        for (uint s = 0; s < 4; s++) {
+            w[s] = ml[s][i][1] > 0.f ? exp(ml[s][i][0] - mx) : 0.f;
+            lt += w[s] * ml[s][i][1];
+        }
+        float il = 1.0f / lt;
+        device float* orow = o + (ulong)(row0 + i) * p.d + h * p.hd;
+        for (uint c = lane; c < 32 * ND; c += 32) {
+            float a = 0.f;
+            for (uint s = 0; s < 4; s++) a += w[s] * part[s][i][c];
+            orow[c] = a * il;
+        }
+    }
+}
+
+#define CA_ATTN(ND) \
+kernel void ca_attn_##ND(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]], \
+                         device float* o [[buffer(3)]], constant CohAT& p [[buffer(4)]], \
+                         uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+                         uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup float4 qs[CA_QPS][64]; \
+    threadgroup float ml[4][CA_QPS][2]; \
+    threadgroup float part[4][CA_QPS][256]; \
+    ca_attn_body<ND>(q, k, v, o, p, g, sg, lane, tid, qs, ml, part); }
+CA_ATTN(2) CA_ATTN(4) CA_ATTN(5) CA_ATTN(8)
+
+// The convolution module's middle: GLU of the pointwise output a (`[rows][2 d]` + b1: a * sigmoid
+// of the second half), the depthwise convolution over time (kernel kc, "same" padding, positions
+// from n on and before 0 zero; weights `[d][kc]`, bias dwb), the batch norm (scale, shift), SiLU,
+// into scaled half rows. d <= 2048.
+struct CohCV { uint d; uint n; uint kc; uint has_dwb; };
+kernel void ca_conv_half(device const float* a [[buffer(0)]], device const float* b1 [[buffer(1)]],
+                         device const float* dw [[buffer(2)]], device const float* dwb [[buffer(3)]],
+                         device const float* bns [[buffer(4)]], device const float* bnh [[buffer(5)]],
+                         device half* xh [[buffer(6)]], device float* rs [[buffer(7)]], constant CohCV& p [[buffer(8)]],
+                         uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8];
+    threadgroup float row[2048];
+    device half* o = xh + (ulong)r * p.d;
+    if (r >= p.n) {
+        for (uint c = tid; c < p.d; c += 256) o[c] = half(0.f);
+        if (tid == 0) rs[r] = 1.f;
+        return;
+    }
+    int pad = int(p.kc - 1) / 2;
+    float mx = 0.f;
+    for (uint c = tid; c < p.d; c += 256) {
+        float s = p.has_dwb != 0 ? dwb[c] : 0.f;
+        float ba = b1[c], bg = b1[p.d + c];
+        for (uint j = 0; j < p.kc; j++) {
+            int src = int(r) + int(j) - pad;
+            if (src < 0 || src >= int(p.n)) continue;
+            device const float* ar = a + (ulong)src * 2 * p.d;
+            float gv = (ar[c] + ba) / (1.0f + exp(-(ar[p.d + c] + bg)));
+            s += dw[c * p.kc + j] * gv;
+        }
+        float y = s * bns[c] + bnh[c];
+        y = y / (1.0f + exp(-y));
+        row[c] = y;
+        mx = max(mx, abs(y));
+    }
+    mx = ca_tg_max(mx, sg, lane, red);
+    float inv, sc = ca_row_scale(mx, inv);
+    for (uint c = tid; c < p.d; c += 256) o[c] = half(row[c] * sc);
+    if (tid == 0) rs[r] = inv;
+}
+
+// dst = src (n floats; taps of the block outputs).
+kernel void ca_copy(device const float4* src [[buffer(0)]], device float4* dst [[buffer(1)]], constant uint& n4 [[buffer(2)]],
+                    uint i [[thread_position_in_grid]]) {
+    if (i < n4) dst[i] = src[i];
+}

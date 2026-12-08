@@ -184,6 +184,39 @@ fn encoder_ignores_the_padding_frames() {
 }
 
 #[test]
+fn metal_device_encoder_matches_host() {
+    // The whole-pass encoder of the active backend (Metal: half GEMMs, f32 everything else)
+    // against the host path on the same weights, taps included. Nothing to check without one.
+    if crate::gpu::ensure(DevicePref::Auto).ok().flatten().is_none() || crate::gpu::exact() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("oxinfer-cohere-tiny-{}-device", std::process::id()));
+    tiny::write_encoder(&dir, 320, 2, 256, 3, 9).unwrap();
+    let dir = TinyDir(dir);
+    let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
+    for (secs, seed) in [(3.0, 1), (9.5, 2)] {
+        let f = m.feature_extractor().features(&audio(secs, seed), 1e-5);
+        let host = crate::gpu::on_cpu(|| m.encode(&f, true));
+        let dev = m.encode(&f, true);
+        if m.encoder.gpu.lock().unwrap().is_none() {
+            return; // the backend has no session
+        }
+        assert_eq!((dev.n, dev.taps.len()), (host.n, host.taps.len()));
+        let rel = |a: &[f32], b: &[f32]| {
+            let m = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            a.iter().zip(b).fold(0f32, |e, (x, y)| e.max((x - y).abs())) / m
+        };
+        let e = rel(&dev.states, &host.states);
+        assert!(e < 2e-2, "{secs} s: states differ by {e}");
+        for ((li, a), (lj, b)) in dev.taps.iter().zip(&host.taps) {
+            assert_eq!(li, lj);
+            let e = rel(a, b);
+            assert!(e < 2e-2, "{secs} s: tap {li} differs by {e}");
+        }
+    }
+}
+
+#[test]
 fn transcribes_through_the_transcriber() {
     let (asr, _dir) = tiny("transcriber");
     assert_eq!(asr.info().family, "cohere-transcribe");

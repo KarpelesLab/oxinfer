@@ -8,6 +8,8 @@ use std::any::Any;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+#[path = "gpu_cohere.rs"]
+pub mod cohere;
 #[path = "gpu_decode.rs"]
 pub mod decode;
 #[path = "gpu_dit.rs"]
@@ -342,6 +344,11 @@ pub trait Backend: Send + Sync {
     /// A session running whole Whisper encoder passes on the device (see [`whisper`]); None when
     /// the backend has none.
     fn whisper_session(&'static self) -> Option<Box<dyn whisper::Session>> {
+        None
+    }
+    /// A session running whole Cohere Transcribe 2 encoder passes on the device (see
+    /// [`cohere`]); None when the backend has none.
+    fn cohere_session(&'static self) -> Option<Box<dyn cohere::Session>> {
         None
     }
     /// The realtime voice isolator's weights uploaded for whole stream steps on the device (see
