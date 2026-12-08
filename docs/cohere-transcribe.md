@@ -100,7 +100,7 @@ on). oxinfer, bf16 weights with float32 activations, the language given:
 |---|---|---|
 | verbatim transcripts | 28/28 identical | 28/28 identical |
 | clean transcripts | 28/28 identical | |
-| word times (boundary head), verbatim | 942/942 words with the same start and end | |
+| word times (boundary head), verbatim | 942/942 words with the same start and end | 942/942 |
 
 Without the language, 26 of the 28 transcripts are the given-language ones; the other two
 differ in punctuation (ar) and a word (ja), and the Japanese one is transformers' own
@@ -108,11 +108,11 @@ language-detected transcript (checked with transformers main on the same clip).
 
 ## Speed
 
-The encoder's matrix products run through the shared matmul: on the CPU's bf16 kernels, or with
-a CUDA card on the GPU (the activations go back and forth for every product: no whole-encoder
-device pass yet), the rest of the encoder and the decoder steps on the CPU. On a shared
-192-core x86 machine (load average around 50-80 from other jobs) with an RTX PRO 6000
-Blackwell (otherwise idle), for 294 s of English (the two English clips repeated, 9 chunks):
+On the CPU the encoder's matrix products run on the CPU's bf16 kernels; with a CUDA card or on
+Metal the encoder's 48 layers run as one device pass per chunk (below), the decoder steps on the
+CPU. On a shared 192-core x86 machine (load average around 50-80 from other jobs) with an RTX
+PRO 6000 Blackwell (otherwise idle), for 294 s of English (the two English clips repeated, 9
+chunks), before the CUDA encoder passes:
 
 | | encoder | decoder (786 tokens) | total | real time |
 |---|---|---|---|---|
@@ -120,6 +120,42 @@ Blackwell (otherwise idle), for 294 s of English (the two English clips repeated
 | CUDA (matmuls) | 6.7 s | 2.6 s | 9.3 s | 31x (RTF 0.032) |
 
 Single 10-25 s clips run 20-30x real time either way.
+
+### CUDA: whole encoder passes
+
+With a CUDA card the encoder's 48 layers run as one device pass per chunk too (`cuda_cohere.rs`
+and `cuda_cohere.cu`, the same `crate::gpu::cohere` interface as Metal's): the subsampled
+positions go up once, the activations stay in device buffers, only the final states and the two
+tapped blocks come back. The matrix products are the prefill plans' fast GEMM (`gemmh*_K`, by
+stream-K where the tiles would not fill the GPU evenly: f16 input rows, the bf16 weights' values
+as f16, f32 sums), its input rows written with a power-of-two scale per row (as Metal's half
+GEMMs take them) that the kernel after the GEMM undoes; the rest f32 kernels: the residual steps
+fused with the next RMSNorm (and the taps), SwiGLU, the heads' RMSNorm and RoPE, an unmasked
+attention for heads of 64, 128 or 160 (`co_attn_*`: 16 queries a block, key tiles of 32 in
+shared memory), and the convolution module's GLU, depthwise convolution, batch norm and SiLU in
+one kernel. The first chunk also uploads the weights (4.3 GB, ~0.3 s). `OXINFER_COHERE_DEVICE=0`
+(any backend) or exact mode (`OXINFER_METAL_MMA=0`) keeps the per-op path;
+`OXINFER_GPU_PROFILE=1` with `--profile` times each stage of the passes.
+
+On the release's 28 clips (`--device cuda`, the language given): 28/28 identical verbatim
+transcripts and 942/942 identical word times, as before.
+`cohere_asr::tests::cuda_device_encoder_matches_host` holds a tiny random checkpoint's encoder
+(heads of 160, taps included) within 0.5% of the host path's (4e-4 measured).
+
+The same machine (load average 125-160 from other jobs, the GPU otherwise idle), December 9, the
+294 s of English (9 chunks), `--device cuda --language en`, the `ci` profile's binary, three runs
+each, alternated:
+
+| | encoder | decoder (786 tokens) | total | real time |
+|---|---|---|---|---|
+| before (matmuls on the GPU, per op) | 6.49-6.66 s | 2.85-3.00 s | 9.52-9.74 s | 30.2-30.8x (RTF 0.033) |
+| after | 0.76-0.82 s | 2.95-3.02 s | 3.79-3.92 s | 75.0-77.4x (RTF 0.013) |
+
+A chunk of ~400 positions takes ~30 ms on the GPU (`OXINFER_GPU_PROFILE`): the GEMMs 22 ms
+(1.6 TFLOP, ~72 TFLOP/s: a few hundred rows leave the tiles partly idle), attention 3.8 ms, the
+other kernels 4.9 ms. The rest of the encoder's 0.8 s is the first chunk's weight upload and the
+subsampling on the CPU (~30 ms a chunk); the decoder's steps on the CPU are now three quarters
+of the time.
 
 ### Metal: whole encoder passes
 
@@ -179,9 +215,6 @@ decoder's 3.4 ms a token is about the CPU's bandwidth over its 264 MB of bf16 we
 
 Not done:
 
-- **A device-resident encoder** for CUDA (`crate::gpu::cohere`, as Metal's above): the GPU does
-  the matrix products in about 0.6 s of the 6.7 s above; copies and the CPU parts take the rest.
-  On a DGX Spark the encoder is 6.2 of 9.1-9.5 s (above).
 - **Batching the chunks of a long recording**: the decoder's weights are read once a token per
   chunk; decoding the chunks together would read them once per step for all of them.
 - **The decoder on the device**: its steps run on the CPU (2.3 ms a token on the M3 Ultra).

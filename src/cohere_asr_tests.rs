@@ -216,6 +216,48 @@ fn metal_device_encoder_matches_host() {
     }
 }
 
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+#[test]
+fn cuda_device_encoder_matches_host() {
+    // CUDA's whole-pass encoder (f16 GEMM rows with a scale per row, f32 everything else) against
+    // the host path on the same weights, taps included: the pass must be taken. Nothing to check
+    // without a CUDA device.
+    let is_cuda = || {
+        crate::gpu::active()
+            .and_then(|b| b.as_any())
+            .is_some_and(|a| a.downcast_ref::<crate::cuda::CudaBackend>().is_some())
+    };
+    if crate::gpu::ensure(DevicePref::Auto).ok().flatten().is_none() || crate::gpu::exact() || !is_cuda() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("oxinfer-cohere-tiny-{}-cuda", std::process::id()));
+    tiny::write_encoder(&dir, 320, 2, 256, 3, 9).unwrap();
+    let dir = TinyDir(dir);
+    let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
+    let rel = |a: &[f32], b: &[f32]| {
+        let m = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        a.iter().zip(b).fold(0f32, |e, (x, y)| e.max((x - y).abs())) / m
+    };
+    // 3 s: fewer positions than a GEMM tile; 9.5 s: more than the attention's key tiles hold.
+    for (secs, seed) in [(3.0, 1), (9.5, 2)] {
+        let f = m.feature_extractor().features(&audio(secs, seed), 1e-5);
+        let host = crate::gpu::on_cpu(|| m.encode(&f, true));
+        let x = m.encoder.subsample(&f.data, f.frames, f.valid);
+        let dev = m
+            .encoder
+            .forward_device(&x, host.n, &m.tap_blocks(true))
+            .expect("the CUDA encoder pass was declined");
+        assert_eq!((dev.n, dev.taps.len()), (host.n, host.taps.len()));
+        let e = rel(&dev.states, &host.states);
+        assert!(e < 5e-3, "{secs} s: states differ by {e}");
+        for ((li, a), (lj, b)) in dev.taps.iter().zip(&host.taps) {
+            assert_eq!(li, lj);
+            let e = rel(a, b);
+            assert!(e < 5e-3, "{secs} s: tap {li} differs by {e}");
+        }
+    }
+}
+
 #[test]
 fn transcribes_through_the_transcriber() {
     let (asr, _dir) = tiny("transcriber");

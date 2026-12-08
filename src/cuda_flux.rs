@@ -851,6 +851,9 @@ mod sd3;
 #[path = "cuda_unet.rs"]
 pub(super) mod unet;
 
+#[path = "cuda_cohere.rs"]
+pub(super) mod cohere;
+
 #[cfg(test)]
 #[path = "cuda_flux_tests.rs"]
 mod tests;

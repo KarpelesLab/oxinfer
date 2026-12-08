@@ -715,11 +715,14 @@ impl<'a> Encoder<'a> {
 
     /// The layers over the subsampled positions `x` in one device session pass
     /// ([`crate::gpu::cohere`]), when the active backend has one and takes every layer (not in
-    /// exact mode, where the per-op path keeps the CPU's arithmetic).
+    /// exact mode, where the per-op path keeps the CPU's arithmetic; `OXINFER_COHERE_DEVICE=0`
+    /// keeps the per-op path too).
     fn forward_device(&self, x: &[f32], n: usize, taps: &[usize]) -> Option<Encoded> {
         use crate::gpu::cohere::{Encoder as DEnc, Ffn as DFfn, Layer as DLayer, Lin as DLin};
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let be = crate::gpu::active()?;
-        if crate::gpu::exact() || n == 0 {
+        let off = *OFF.get_or_init(|| std::env::var("OXINFER_COHERE_DEVICE").is_ok_and(|v| v == "0"));
+        if crate::gpu::exact() || n == 0 || off {
             return None;
         }
         let c = &self.cfg;

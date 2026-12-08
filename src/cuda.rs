@@ -2806,10 +2806,11 @@ impl Backend for CudaBackend {
 
     fn stats(&self) -> Option<String> {
         let n = self.stats.calls.load(Ordering::Relaxed);
-        let passes = match (flux::report(), flux::unet::report()) {
-            (Some(a), Some(b)) => Some(format!("{a}\n  {b}")),
-            (a, b) => a.or(b),
-        };
+        let parts: Vec<String> = [flux::report(), flux::unet::report(), flux::cohere::report()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let passes = (!parts.is_empty()).then(|| parts.join("\n  "));
         if n == 0 {
             return passes;
         }
@@ -2840,6 +2841,10 @@ impl Backend for CudaBackend {
 
     fn unet_session(&'static self) -> Option<Box<dyn crate::gpu::unet::Session>> {
         flux::unet::CudaUnet::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::unet::Session>)
+    }
+
+    fn cohere_session(&'static self) -> Option<Box<dyn crate::gpu::cohere::Session>> {
+        flux::cohere::CudaCohere::new(self).map(|s| Box::new(s) as Box<dyn crate::gpu::cohere::Session>)
     }
 
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool {
