@@ -333,6 +333,26 @@ and 8.2e-4 (the rule's lanes), the 8-row padding bit-identical; two runs with th
 differ by KL 7.6e-4 themselves (and part after 19 tokens), so these changes are within the
 device prefill's own run-to-run spread.
 
+**MTP on prose, round 3** (December 9, M3 Ultra, the CLI, 128 greedy tokens, prompt lookup off).
+On the prose prompt the cost-aware policy drafts in 3 of 124 rounds, so `--mtp` decodes almost
+plainly, yet ran at 84-87 tok/s against 103-105 for plain decoding: a round without drafts is a
+one-token pass of the same decode plan as a plain step, but its verification took 11 ms against
+9.6 (`OXINFER_MTP_TRACE=1`). The difference was the n-gram embedding's rows: a verification
+pass gathers them on the thread pool (on CUDA's host, pages of the mapped table not yet read made
+a 3-token pass's rows take 2.4-16 ms one after the other), and for one token waking the pool cost
+more than the rows; a plain step reads them in place. One-token passes now read them in place
+too (the same rows; `OXINFER_NGRAM_POOL1=1` the pool). Alternated with the build before:
+
+| | before | after |
+|---|---|---|
+| `--mtp`, prose | 83.9-87.2 tok/s (verification 1.37 s, 11 ms a pass) | 95.3-96.0 (1.23-1.26 s, 10 ms) |
+| `--mtp`, code | 129.9 | 135.2 |
+| plain decoding | 102.9-104.8 | (unchanged) |
+
+`--mtp --exact-verify` gives plain decoding's reply byte for byte on the prose prompt. What
+remains on prose is the passes' 10 ms against a plain step's 9.6 and the rows the MTP layer
+catches up on before each probe.
+
 llama.cpp on the Mac (Homebrew build 5780) does not load `qwen4exp`.
 
 ### CUDA decoding

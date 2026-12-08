@@ -2489,6 +2489,14 @@ impl<'a> QwenModel<'a> {
         // 6000's host, a verification of 3 tokens: 0.2 ms, at times 2.4 to 16 ms, one row after
         // the other).
         let (table, dim, base) = (&p.table, p.table.dim, out.as_mut_ptr() as usize);
+        if t == 1 && std::env::var("OXINFER_NGRAM_POOL1").is_err() {
+            // One token (a speculative round without drafts): its rows here, as a plain step
+            // gathers them (waking the pool took longer than the rows).
+            for &(r, o) in &jobs {
+                table.row(r, &mut out[o..o + dim]);
+            }
+            return out;
+        }
         crate::pool::run(jobs.len(), &|k| {
             let (r, o) = jobs[k];
             // SAFETY: each job writes its own `dim` floats of `out`.
