@@ -532,8 +532,10 @@ jobs, load average around 100 of 192 threads, the GPU otherwise idle); "before" 
 |---|---|---:|---:|---:|
 | UD-Q4_K_M | before | 3557 | 4641 | 165.7 |
 | | QSA attention on the tensor cores | 3722 | 6576 | 167.0 |
+| | routers 8 tokens a weight read | 3834 | 7075 | |
 | GSQ-RCO IQ2_S | before | 3354 | 4624 | 169.2 |
 | | QSA attention on the tensor cores | 3511 | 6132 | 168.4 |
+| | routers 8 tokens a weight read | 3540 | 6171 | |
 
 Where a 2048-token prompt step went before (`OXINFER_CUDA_DECODE_TRACE=2`; `=3` now sums the
 device time per matvec shape too, and the step's line counts its launches), UD-Q4_K_M, the
@@ -556,6 +558,11 @@ matvecs 20, the selection 3 / 19, the element-wise ops 12 / 27.
   2100 tokens 5.9e-4 (1.9e-4), 5000 tokens (sparse from 2052 on) 1.9e-4 (5.1e-4); the greedy
   continuations agree with the CPU's as far as before (18, 31 and 22 of 32 against 18, 31, 24:
   near ties).
+- **The routers' f32 matvecs, 8 tokens a weight read.** `dmv_f32_t` read each router's 2 MB of
+  f32 weights once per token; `dmvk_f32_t` (the multi-token plans' `dmvk` in f32, a grid row per
+  8 tokens) reads each chunk once for 8, each token's sums in the one-token kernel's order: the
+  prompt's logits are the same bits (`pf_check` at 600 and 2100 tokens). 19 -> 8.4 ms a
+  2048-token step.
 
 ### DGX Spark (GB10)
 

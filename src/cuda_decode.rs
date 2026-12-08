@@ -298,6 +298,7 @@ impl COp {
             }
             COp::Gmv3 { n, n_in, .. } => format!("matvec-ggml {} + {} + {} x {n_in}", n[0], n[1], n[2]),
             COp::Mv { n_out, n_in, mode, .. } => format!("matvec {n_out} x {n_in}, mode {mode}"),
+            COp::Ew { kind, n, .. } => format!("ew kind {kind} of {n}"),
             _ => self.kind().to_string(),
         }
     }
@@ -866,7 +867,8 @@ struct PfFuncs {
     rule_out: F,
     gdn: (u64, u32),
     /// The routers' f32 matvec (`dmv_f32`) and its launch for every token at once
-    /// (`dmv_f32_t`), the router's top-k for every token (`dtopk_t`).
+    /// (`dmvk_f32_t`: 8 tokens a grid row, each weight chunk read once for them), the router's
+    /// top-k for every token (`dtopk_t`).
     mv_f32: F,
     mv_f32t: F,
     topk: F,
@@ -2970,7 +2972,7 @@ impl CudaBackend {
                     rule_out: self.func("dgdn_out_t")?,
                     gdn: (arena + gdn_off as u64, gdn_floats as u32),
                     mv_f32: self.func("dmv_f32")?,
-                    mv_f32t: self.func("dmv_f32_t")?,
+                    mv_f32t: self.func("dmvk_f32_t")?,
                     topk: self.func("dtopk_t")?,
                     qkey: self.func("dqsa_key_t")?,
                     qscore: self.func("dqsa_score_t")?,
@@ -3058,6 +3060,9 @@ impl CudaPlan<'_> {
                 let (hk, hv) = c.data();
                 let r = m.synced * row..c.len * row;
                 let off = (r.start * 4) as u64;
+                if trace() {
+                    eprintln!("[cuda decode: KV cache {i}: positions {} to {} up]", m.synced, c.len);
+                }
                 if !self.be.htod(m.k + off, &hk[r.clone()]) || !self.be.htod(m.v + off, &hv[r]) {
                     return false;
                 }
@@ -4185,9 +4190,9 @@ impl CudaPlan<'_> {
                 let (xa, ya, ga, xs, ys, gs) = (x.a, y.a, gate.a, st(x), st(y), st(gate));
                 be.launch(
                     pf.mv_f32t,
-                    (n_out.div_ceil(MV_ROWS * MV_NR), tt),
-                    32 * MV_ROWS,
-                    &mut args![w, w2, xa, ya, n_out, n_in, mode, ga, xs, ys, gs],
+                    (n_out.div_ceil(32), tt.div_ceil(8)),
+                    256,
+                    &mut args![w, w2, xa, xs, ya, ys, n_out, n_in, mode, ga, gs, tt],
                 )
             }
             _ => return None,
@@ -5143,6 +5148,7 @@ impl CudaPlan<'_> {
         let Some(ms) = self.slot(slot) else { return false };
         check(be, || "the session's buffers were made".into());
         let pos = s.pos;
+        let tk = std::time::Instant::now();
         if !self.sync_kv(ms, s.kv, pos, t) {
             debug("step: KV caches could not be synced (VRAM?)");
             return false;
@@ -5511,9 +5517,10 @@ impl CudaPlan<'_> {
             // The host's time between the last step's end and this one's start.
             static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
             let mut last = LAST.lock().unwrap();
-            let gap = last.map_or(0.0, |l| t0.saturating_duration_since(l).as_secs_f64() * 1e6);
+            let gap = last.map_or(0.0, |l| tk.saturating_duration_since(l).as_secs_f64() * 1e6);
             eprintln!(
-                "[cuda decode step t={t}: states up {:.0} us, ops {:.0} us ({n_launch} launches in {:.0}), results {:.0} us, states down {:.0} us; {gap:.0} us since the last step]",
+                "[cuda decode step t={t}: KV caches up {:.0} us, states up {:.0} us, ops {:.0} us ({n_launch} launches in {:.0}), results {:.0} us, states down {:.0} us; {gap:.0} us since the last step]",
+                (t0 - tk).as_secs_f64() * 1e6,
                 (t1 - t0).as_secs_f64() * 1e6,
                 (t2 - t1).as_secs_f64() * 1e6,
                 (tl - t1).as_secs_f64() * 1e6,

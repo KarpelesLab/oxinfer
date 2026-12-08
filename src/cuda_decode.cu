@@ -266,6 +266,13 @@ extern "C" __global__ void NAME(DW w, DW w2, const float* x, unsigned int xs, fl
                                 unsigned int n_in, unsigned int mode, const float* gate, unsigned int gs, unsigned int nt) { \
     dmvk<F>(w, w2, x, xs, y, ys, n_out, n_in, mode, gate, gs, nt); }
 DMVK(dmvk_bf, 0) DMVK(dmvk_q8, 1)
+// `dmvk` in f32 over every token of a step (prefill plans' routers): grid row g takes tokens 8 g
+// to 8 g + 7 of the t, each weight chunk read once for them; each token's sums `dmv_f32`'s.
+extern "C" __global__ void dmvk_f32_t(DW w, DW w2, const float* x, unsigned int xs, float* y, unsigned int ys, unsigned int n_out,
+                                      unsigned int n_in, unsigned int mode, const float* gate, unsigned int gs, unsigned int t) {
+    size_t t0 = (size_t)blockIdx.y * 8;
+    dmvk<4>(w, w2, x + t0 * xs, xs, y + t0 * ys, ys, n_out, n_in, mode, gate + t0 * gs, gs, min(8u, t - (unsigned int)t0));
+}
 
 // The Q4 formats over up to TM tokens (`dmvk<TM>_q4`, `dmvk<TM>_q4a`; `dmvk`'s blocks of 8
 // warps of 4 rows and its tiles of 1024 values of every token). A lane takes one block of 32
