@@ -428,6 +428,11 @@ impl MvFmt {
             _ => 32,
         }
     }
+    /// Whether `mvh_<fmt>_<L>` exists (see `dec_hc_up`): the specialized formats whose x chunks
+    /// are plain values (not the K-quants' chunks with their sums).
+    pub(crate) fn mvh(self) -> bool {
+        self.specialized() && !matches!(self, MvFmt::Gguf(GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K))
+    }
     /// Whether the multi-token kernels have a packed form ([`MvkKind::Packed`]).
     pub(crate) fn packs(self) -> bool {
         matches!(self, MvFmt::Gguf(GgmlType::Q8_0 | GgmlType::Q4_K))
@@ -488,12 +493,16 @@ pub(crate) fn shader_src() -> String {
                 let _ = writeln!(s, "{}", f.instantiate_mv(nr, ks));
             }
         }
-        // Short rows: `mvs_<fmt>_<L>` (see `mv_short`).
+        // Short rows: `mvs_<fmt>_<L>` (see `mv_short`), and the hyper-connection read's up
+        // projections `mvh_<fmt>_<L>` (see `dec_hc_up`).
         if f.specialized() {
             for l in MVS_LANES {
                 let one = f.instantiate_mv(l, MVS_KS);
                 let name = format!("mv_{n}_{l}_{MVS_KS}");
                 let _ = writeln!(s, "{}", one.replacen("MV_", "MVS_", 1).replacen(&name, &format!("mvs_{n}_{l}"), 1));
+                if f.mvh() {
+                    let _ = writeln!(s, "{}", one.replacen("MV_", "MVH_", 1).replacen(&name, &format!("mvh_{n}_{l}"), 1));
+                }
             }
         }
         // A few rows at once (`mvt_<fmt>_1_<ks>`, see `MetalBackend::mvt_pipe`).
@@ -985,6 +994,64 @@ fn dec_glu_after(g: &Graph) -> Vec<bool> {
             && i + 1 < g.head_from
         {
             v[i + 1] = true;
+        }
+    }
+    v
+}
+
+/// One-token plans: Qwen4-Exp's hyper-connection reads (`Ew::SiluScale(1 / hc)` of the down
+/// projection's outputs in place, the up projection of them, `Op::HcPre` of its outputs) as one
+/// kernel, `mvh_<fmt>_<L>` (L = 32 / hc lanes a row, the up projection's rows of at most L
+/// chunks): two dispatches and two barriers fewer a read, the results within an ulp or two of the
+/// three ops'. Marks the SiLU (1) and the two ops it takes (2). `OXINFER_DEC_HC_UP=0`: the three
+/// ops.
+fn dec_hc_up(g: &Graph) -> Vec<u8> {
+    let mut v = vec![0u8; g.ops.len()];
+    if std::env::var("OXINFER_DEC_HC_UP").is_ok_and(|x| x == "0") {
+        return v;
+    }
+    for (i, w) in g.ops.windows(3).enumerate() {
+        use crate::gpu::decode::Ew;
+        if let [
+            Op::Ew {
+                kind: Ew::SiluScale(sc),
+                a,
+                b: None,
+                out,
+                n: lr,
+            },
+            Op::Linear {
+                w: uw,
+                dev,
+                w2: None,
+                n_out,
+                n_in,
+                x,
+                y,
+                mode: LinMode::Store,
+            },
+            Op::HcPre {
+                gate, out: hout, n, hc, ..
+            },
+        ] = w
+            && a == out
+            && x == a
+            && n_in == lr
+            && gate == y
+            && n_out == &(n * hc)
+            && [2, 4, 8, 16].contains(hc)
+            && *sc == 1.0 / *hc as f32
+            && hout.buf != y.buf
+            && !crate::gpu::decode::is_streamed(dev)
+            && i + 2 < g.head_from
+            && let Some(fmt) = MvFmt::of(uw)
+            && fmt.mvh()
+            && n_in.is_multiple_of(fmt.chunk())
+            && n_in / fmt.chunk() <= 32 / hc
+        {
+            v[i] = 1;
+            v[i + 1] = 2;
+            v[i + 2] = 2;
         }
     }
     v
@@ -3785,14 +3852,17 @@ impl MetalBackend {
         };
         // Decode plans (but fast verification's): GLUs taken by the matvec before them.
         let glu_mv = if pf || fast { vec![false; g.ops.len()] } else { dec_glu_after(g) };
+        // One-token plans: hyper-connection reads in one kernel.
+        let hc_up = if pf || fast || mt { vec![0u8; g.ops.len()] } else { dec_hc_up(g) };
         for (i, op) in g.ops.iter().enumerate() {
             op_mop.push(ops.len());
             if tail_skip(i) {
                 // (Computed by the layer's `MOp::PfMoeTail`.)
                 continue;
             }
-            if pre_norm.contains(&Some(i)) || glu_mv[i] {
-                // (Computed by the next op, `dec_norm_add_norm`, or a GLU by the matvec before.)
+            if pre_norm.contains(&Some(i)) || glu_mv[i] || hc_up[i] == 2 {
+                // (Computed by the next op, `dec_norm_add_norm`, a GLU by the matvec before, or
+                // a hyper-connection read's up projection and read by `mvh_*`.)
                 continue;
             }
             let mut smv: Option<([usize; 3], Option<[usize; 3]>)> = None;
@@ -3810,6 +3880,34 @@ impl MetalBackend {
             let mut xh_next: Option<(usize, usize, usize)> = None;
             let mut fused_out: Option<Range> = None;
             let (r, w): (Vec<Range>, Vec<Range>) = match *op {
+                Op::Ew { a, .. } if hc_up[i] == 1 => {
+                    // The hyper-connection read (`dec_hc_up`): the SiLU, the up projection and
+                    // the read in `mvh_*`.
+                    let (
+                        Some(&Op::Linear {
+                            ref w, dev, n_out, n_in, ..
+                        }),
+                        Some(&Op::HcPre { xn, out, n, hc, .. }),
+                    ) = (g.ops.get(i + 1), g.ops.get(i + 2))
+                    else {
+                        return None;
+                    };
+                    let mw = MvWeight::new(w, dev, n_out, n_in)?;
+                    emit.push(MOp::Mv {
+                        pipe: self.named_pipeline(&format!("mvh_{}_{}", mw.fmt.name(), 32 / hc))?,
+                        nr: 4 * hc,
+                        ks: 4,
+                        w: mw,
+                        w2: None,
+                        x: byte(a),
+                        y: byte(out),
+                        mode: MvMode::Store,
+                        gate: byte(xn),
+                        t: None,
+                        each: (0, 0),
+                    });
+                    (vec![rng(a, n_in), rng(xn, hc * n)], vec![rng(out, n)])
+                }
                 Op::Norm {
                     x,
                     out,
@@ -10809,6 +10907,112 @@ mod tests {
                     }
                 }
                 for b in [db.id, sb.id, obb.id] {
+                    unsafe { (f.void)(b, f.s_release) };
+                }
+            }
+        }
+    }
+
+    /// `mvh_*` (`dec_hc_up`) against the three ops it replaces (`dec_ew` SiLU of the down
+    /// projection, the up projection's short-row matvec, `dec_ew` hyper-connection read), within
+    /// 1e-6 of the largest output, for each stream count and the formats it is made for.
+    #[test]
+    fn decode_hc_up_matches_three_ops() {
+        let Ok(be) = MetalBackend::new() else { return };
+        let f = Fns::new(&be);
+        let ew = be.named_pipeline("dec_ew").unwrap();
+        let mut seed = 21u64;
+        for fmt in all_formats().into_iter().filter(|f| f.mvh()) {
+            for hc in [2usize, 4, 8] {
+                let n_in = 32 / hc * fmt.chunk();
+                if let MvFmt::Gguf(k) = fmt
+                    && !n_in.is_multiple_of(k.block_size())
+                {
+                    continue;
+                }
+                let n = 40;
+                let n_out = hc * n;
+                let (d, sc, _) = matrix(fmt, n_out, n_in, &mut seed);
+                let mut data = PageVec::<u8>::zeroed(d.len().next_multiple_of(4096));
+                let mut scl = PageVec::<u8>::zeroed(sc.len().next_multiple_of(4096));
+                data[..d.len()].copy_from_slice(&d);
+                scl[..sc.len()].copy_from_slice(&sc);
+                let db = be.wrap(data.as_ptr(), data.len()).unwrap();
+                let sb = be.wrap(scl.as_ptr(), scl.len()).unwrap();
+                let w = MvWeight {
+                    fmt,
+                    n_out,
+                    n_in,
+                    data: db.id,
+                    data_off: db.offset_bytes as u64,
+                    scales: sb.id,
+                    scales_off: sb.offset_bytes as u64,
+                    offs: db.id,
+                    offs_off: 0,
+                    gpr: match fmt {
+                        MvFmt::Gguf(k) => k.row_bytes(n_in) as u32,
+                        MvFmt::Bf16 => (n_in * 2) as u32,
+                        _ => 0,
+                    },
+                    gk: 0,
+                };
+                // x: lo (n_in) at 0, xn (n_out) at 1024 floats; y: the gate (n_out) at 0, the
+                // three ops' output (n) at 4096 floats, the fused kernel's at 8192.
+                let mut st = be.staging.lock().unwrap();
+                let st = &mut *st;
+                assert!(be.ensure_staging(st, 4096 * 4, 12288 * 4));
+                let lo: Vec<f32> = (0..n_in).map(|_| lcg(&mut seed) * 6.0).collect();
+                let xn: Vec<f32> = (0..n_out).map(|_| lcg(&mut seed) * 2.0).collect();
+                unsafe {
+                    let xp = f.contents(st.x) as *mut f32;
+                    std::ptr::copy_nonoverlapping(lo.as_ptr(), xp, n_in);
+                    std::ptr::copy_nonoverlapping(xn.as_ptr(), xp.add(1024), n_out);
+                }
+                let (snr, sks) = mv_short(fmt, n_in).unwrap();
+                let spipe = be.mv_pipe(fmt, snr, sks).unwrap();
+                let hpipe = be.named_pipeline(&format!("mvh_{}_{}", fmt.name(), 32 / hc)).unwrap();
+                let sc = 1.0 / hc as f32;
+                let (ok, _) = run_concurrent(&be, &f, &[std::ops::Range { start: 0, end: 1 }], |e, _| {
+                    // The fused kernel first (it reads lo before the SiLU below rewrites it).
+                    encode_mv(
+                        e,
+                        hpipe,
+                        4 * hc,
+                        4,
+                        &w,
+                        None,
+                        (st.x, 0),
+                        (st.y, 8192 * 4),
+                        MvMode::Store,
+                        (st.x, 1024 * 4),
+                    );
+                    e.barrier();
+                    e.pipe(ew);
+                    e.buf(st.x, 0, 0);
+                    e.buf(st.x, 0, 1);
+                    e.buf(st.x, 0, 2);
+                    e.bytes(&[3.0f32, sc, 0.0, 0.0], 3);
+                    e.bytes(&(n_in as u32), 4);
+                    e.dispatch((n_in.div_ceil(256), 1), 256);
+                    e.barrier();
+                    encode_mv(e, spipe, snr, sks, &w, None, (st.x, 0), (st.y, 0), MvMode::Store, (st.y, 0));
+                    e.barrier();
+                    e.pipe(ew);
+                    e.buf(st.y, 0, 0);
+                    e.buf(st.x, 1024 * 4, 1);
+                    e.buf(st.y, 4096 * 4, 2);
+                    e.bytes(&[4.0f32, hc as f32, 0.0, sc], 3);
+                    e.bytes(&(n as u32), 4);
+                    e.dispatch((n.div_ceil(256), 1), 256);
+                });
+                assert!(ok);
+                let y = unsafe { std::slice::from_raw_parts(f.contents(st.y) as *const f32, 12288) };
+                let m = (0..n).fold(0f32, |m, i| m.max(y[4096 + i].abs()));
+                for i in 0..n {
+                    let (a, b) = (y[8192 + i], y[4096 + i]);
+                    assert!((a - b).abs() <= 1e-6 * m, "{fmt:?} hc {hc} output {i}: {a} vs {b} (largest {m})");
+                }
+                for b in [db.id, sb.id] {
                     unsafe { (f.void)(b, f.s_release) };
                 }
             }

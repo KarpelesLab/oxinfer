@@ -2709,6 +2709,58 @@ inline void ew_body(device const float* a, device const float* b, device float* 
     else if (p.x == 3.f) { float u = v * p.y; out[i] = u / (1.0f + precise::exp(-u)); }
     else out[i] = (v * p.y + b[i] * p.z) * p.w;
 }
+// ---- Qwen4-Exp's hyper-connection read with the up projection before it (`dec_hc_up`): the SiLU
+// of the scaled down projection (`x`, dec_ew mode 3), the up projection's HC rows of output i
+// (row s n + i of stream s: L = 32 / HC lanes each, as `mvs_body` takes a row), then
+// `y[i] = (1 / HC) sum_s sigmoid(g_s) xn[s n + i]` (dec_ew mode 4), n = n_out / HC. A SIMD-group an
+// output, 4 a threadgroup. The arithmetic of the three ops it replaces, in their order (the up
+// projection's outputs are not stored), compiled in another context: within an ulp or two of
+// their results, not bit for bit (`decode_hc_up_matches_three_ops`).
+template <typename F, typename X, uint CH, uint L>
+inline void mvh_body(F f, device const float* x, device float* y, constant MV& p, uint tg, uint sg, uint lane,
+                     device const float* xn) {
+    constexpr uint HC = 32 / L;
+    uint n = p.n_out / HC;
+    const float sc = 1.0f / float(HC);
+    uint i = tg * 4 + sg, ii = min(i, n - 1), s = lane / L, c = lane % L;
+    float a = 0.f;
+    if (c < p.n_in / CH) {
+        X xr;
+        xload(x, c, xr);
+        for (uint k = 0; k < sizeof(xr.v) / sizeof(float4); k++) {
+            float4 v = xr.v[k], o;
+            for (uint e = 0; e < 4; e++) {
+                float u = v[e] * sc;
+                o[e] = u / (1.0f + exp(-u));
+            }
+            xr.v[k] = o;
+        }
+        a = mdot(f, s * n + ii, c, xr);
+    }
+    {
+#pragma clang fp contract(off)
+        for (uint o = 1; o < L; o *= 2) a += simd_shuffle_xor(a, o);
+    }
+    // The streams' dots to lane 0, then dec_ew mode 4's loop.
+    float g[HC];
+    for (uint j = 0; j < HC; j++) g[j] = simd_shuffle(a, j * L);
+    if (lane == 0 && i < n) {
+        float sum = 0.f;
+        for (uint j = 0; j < HC; j++) sum += xn[j * n + i] / (1.0f + precise::exp(-g[j]));
+        y[i] = sum * sc;
+    }
+}
+#define MVH_RAW(NAME, T, X, CH, L, KS) \
+MV_SIG(NAME) { T f = { wb + p.w_off, p.gpr }; mvh_body<T, X, CH, L>(f, x, y, p, tg, sg, lane, gate); }
+#define MVH_Q8(NAME, L, KS) \
+MV_SIG(NAME) { MQ8 f = { (device const char*)(wb + p.w_off), (device const float*)(sb + p.s_off), p.n_in }; \
+    mvh_body<MQ8, X16, 16, L>(f, x, y, p, tg, sg, lane, gate); }
+#define MVH_Q4(NAME, L, KS) \
+MV_SIG(NAME) { MQ4 f = { wb + p.w_off, (device const half*)(sb + p.s_off), p.n_in, (device const ushort*)(ob + p.o_off), p.gpr, p.gk }; \
+    mvh_body<MQ4, X32, 32, L>(f, x, y, p, tg, sg, lane, gate); }
+#define MVH_IQ4(NAME, L, KS) \
+MV_SIG(NAME) { IQ4_TABLE MIQ4_XS f = { wb + p.w_off, p.gpr, kvt }; mvh_body<MIQ4_XS, X32, 32, L>(f, x, y, p, tg, sg, lane, gate); }
+
 kernel void dec_ew(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], device float* out [[buffer(2)]],
                    constant float4& p [[buffer(3)]], constant uint& n [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i >= n) return;
