@@ -253,6 +253,15 @@ pub trait Backend: Send + Sync {
     ) -> bool {
         false
     }
+    /// SAM's global attention (`crate::unlimited_ocr`): heads of 64 over the `gh * gw` tokens of
+    /// a grid whose q, k and v are the thirds of the `qkv` rows (`[n, 3 * heads * 64]`), the
+    /// decomposed relative positions (`rel_h` `[2 gh - 1, 64]`, `rel_w` `[2 gw - 1, 64]`; the
+    /// unscaled query against the row of the offset) added to the scaled scores; `out`
+    /// `[n, heads * 64]`. False: the caller runs it on the CPU.
+    #[allow(clippy::too_many_arguments)]
+    fn sam_attention(&self, _qkv: &[f32], _gh: usize, _gw: usize, _heads: usize, _rel_h: &[f32], _rel_w: &[f32], _out: &mut [f32]) -> bool {
+        false
+    }
     /// A session running whole diffusion-transformer passes on the device (see [`dit`]); None
     /// when the backend has none.
     fn dit_session(&'static self) -> Option<Box<dyn dit::Session>> {

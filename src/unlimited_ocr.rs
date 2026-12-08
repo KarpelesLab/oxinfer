@@ -581,6 +581,14 @@ fn sam_attention(qkv: &[f32], gh: usize, gw: usize, rel_h: &[f32], rel_w: &[f32]
 /// `OXINFER_SAM_ATTN_REF` set, one grid and one head at a time through [`sam_attention`].
 fn sam_attention_grids(qkv: &[f32], nseq: usize, gh: usize, gw: usize, rel_h: &[f32], rel_w: &[f32], out: &mut [f32]) {
     let n = gh * gw;
+    // The global grid on the accelerator when it has the kernel (Metal: `sam_attn64`; M3 Ultra,
+    // 128 x 128: 0.37 s a block on the CPU kernel); `OXINFER_SAM_ATTN_GPU=0` keeps the CPU.
+    if nseq == 1
+        && std::env::var("OXINFER_SAM_ATTN_GPU").map_or(true, |v| v != "0")
+        && crate::gpu::active().is_some_and(|be| be.sam_attention(qkv, gh, gw, SAM_HEADS, rel_h, rel_w, out))
+    {
+        return;
+    }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if crate::vision_attn::available() && std::env::var_os("OXINFER_SAM_ATTN_REF").is_none() {
         let rows = |off| crate::vision_attn::Rows {
@@ -1994,6 +2002,32 @@ mod tests {
             let t = std::time::Instant::now();
             sam_attention_grids(&qkv, nw, ws, ws, &rel, &rel, &mut out);
             eprintln!("100 windows of 14x14: {:.4} s", t.elapsed().as_secs_f64());
+        }
+    }
+
+    /// SAM's global attention on Metal (`sam_relpos` + `sam_attn64`) against the whole score
+    /// matrix, on grids of 32 x 64 and 40 x 32.
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    #[test]
+    fn sam_attention_metal_matches() {
+        use crate::gpu::Backend;
+        let Ok(be) = crate::metal::MetalBackend::new() else { return };
+        let mut s = 9u64;
+        let mut unit = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 40) as u32 as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        for (gh, gw) in [(32, 64), (40, 32)] {
+            let n = gh * gw;
+            let qkv: Vec<f32> = (0..n * 3 * SAM_DIM).map(|_| 2.0 * unit()).collect();
+            let rel_h: Vec<f32> = (0..(2 * gh - 1) * SAM_HD).map(|_| 0.5 * unit()).collect();
+            let rel_w: Vec<f32> = (0..(2 * gw - 1) * SAM_HD).map(|_| 0.5 * unit()).collect();
+            let mut want = vec![0f32; n * SAM_DIM];
+            sam_attention(&qkv, gh, gw, &rel_h, &rel_w, &mut want);
+            let mut got = vec![0f32; n * SAM_DIM];
+            assert!(be.sam_attention(&qkv, gh, gw, SAM_HEADS, &rel_h, &rel_w, &mut got));
+            let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(worst < 2e-4, "{gh} x {gw}: max diff {worst}");
         }
     }
 

@@ -458,6 +458,105 @@ kernel void flash_attn64(device const float* q [[buffer(0)]], device const float
     simdgroup_store(o4, os + 32, p.d); simdgroup_store(o5, os + 40, p.d); simdgroup_store(o6, os + 48, p.d); simdgroup_store(o7, os + 56, p.d);
 }
 
+// ---- SAM's global attention (unlimited_ocr: Unlimited-OCR-2 / Unlimited-SVG) -------------------
+// flash_attn64 over q, k and v read from the qkv rows (p.sq floats apart: q at h * 64, k at
+// p.koff + h * 64, v at p.voff + h * 64), with the decomposed relative positions added to the
+// scaled scores: rh[i][ky] + rw[i][kx] for query i and key ky * gw + kx (this head's tables, gh
+// and gw floats per query, from sam_relpos). n and gw multiples of 32. Output rows p.so apart.
+struct SAMA { uint n; uint sq; uint koff; uint voff; uint so; uint gh; uint gw; float scale; };
+kernel void sam_attn64(device const float* qkv [[buffer(0)]], device const float* rh [[buffer(1)]],
+                       device const float* rw [[buffer(2)]], device float* o [[buffer(3)]], constant SAMA& p [[buffer(4)]],
+                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float Ks[32 * FLD];
+    threadgroup float Vs[32 * FLD];
+    threadgroup float Ss[4 * 8 * SLD];
+    threadgroup float Dg[4 * 64];
+    uint q0 = tg.x * 32 + sg * 8;
+    ulong hoff = (ulong)tg.y * 64;
+    threadgroup float* S = Ss + sg * 8 * SLD;
+    threadgroup float* D = Dg + sg * 64;
+    for (uint i = lane; i < 64; i += 32) D[i] = 0.0f;
+    device const float* qs = qkv + (ulong)q0 * p.sq + hoff;
+    simdgroup_float8x8 qa0, qa1, qa2, qa3, qa4, qa5, qa6, qa7;
+    simdgroup_load(qa0, qs + 0, p.sq); simdgroup_load(qa1, qs + 8, p.sq); simdgroup_load(qa2, qs + 16, p.sq); simdgroup_load(qa3, qs + 24, p.sq);
+    simdgroup_load(qa4, qs + 32, p.sq); simdgroup_load(qa5, qs + 40, p.sq); simdgroup_load(qa6, qs + 48, p.sq); simdgroup_load(qa7, qs + 56, p.sq);
+    simdgroup_float8x8 o0(0.f), o1(0.f), o2(0.f), o3(0.f), o4(0.f), o5(0.f), o6(0.f), o7(0.f);
+    simdgroup_float8x8 kt, vt, pa, dg;
+    uint r = lane / 4, part = lane % 4;
+    device const float* rhq = rh + (ulong)(q0 + r) * p.gh;
+    device const float* rwq = rw + (ulong)(q0 + r) * p.gw;
+    float m = -INFINITY, l = 0.0f;
+    for (uint kb = 0; kb < p.n; kb += 32) {
+        for (uint i = tid; i < 32 * 16; i += 128) {
+            uint row = i / 16, c4 = i % 16;
+            device const float* kr = qkv + (ulong)(kb + row) * p.sq + hoff;
+            *(threadgroup float4*)(Ks + row * FLD + c4 * 4) = ((device const float4*)(kr + p.koff))[c4];
+            *(threadgroup float4*)(Vs + row * FLD + c4 * 4) = ((device const float4*)(kr + p.voff))[c4];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 s0(0.f), s1(0.f), s2(0.f), s3(0.f);
+        FQK(0, qa0) FQK(1, qa1) FQK(2, qa2) FQK(3, qa3) FQK(4, qa4) FQK(5, qa5) FQK(6, qa6) FQK(7, qa7)
+        simdgroup_store(s0, S + 0, SLD); simdgroup_store(s1, S + 8, SLD); simdgroup_store(s2, S + 16, SLD); simdgroup_store(s3, S + 24, SLD);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        // Online softmax: 4 lanes per query row, 8 keys each; the block's keys share a row ky.
+        float bh = rhq[kb / p.gw];
+        device const float* bw = rwq + kb % p.gw + part * 8;
+        float x[8];
+        float bm = -INFINITY;
+        for (uint j = 0; j < 8; j++) {
+            x[j] = S[r * SLD + part * 8 + j] * p.scale + (bh + bw[j]);
+            bm = max(bm, x[j]);
+        }
+        bm = max(bm, simd_shuffle_xor(bm, 1));
+        bm = max(bm, simd_shuffle_xor(bm, 2));
+        float mn = max(m, bm);
+        float alpha = exp(m - mn);
+        float ps = 0.0f;
+        for (uint j = 0; j < 8; j++) { float e = exp(x[j] - mn); S[r * SLD + part * 8 + j] = e; ps += e; }
+        ps += simd_shuffle_xor(ps, 1);
+        ps += simd_shuffle_xor(ps, 2);
+        l = l * alpha + ps;
+        m = mn;
+        if (part == 0) D[r * 9] = alpha;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        FSCALE
+        FPV(0) FPV(1) FPV(2) FPV(3)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (part == 0) D[r * 9] = 1.0f / l;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    FSCALE
+    device float* os = o + (ulong)q0 * p.so + hoff;
+    simdgroup_store(o0, os + 0, p.so); simdgroup_store(o1, os + 8, p.so); simdgroup_store(o2, os + 16, p.so); simdgroup_store(o3, os + 24, p.so);
+    simdgroup_store(o4, os + 32, p.so); simdgroup_store(o5, os + 40, p.so); simdgroup_store(o6, os + 48, p.so); simdgroup_store(o7, os + 56, p.so);
+}
+// The relative-position tables of one head for sam_attn64: rh[i][ky] = q_i . Rh[qy - ky + gh - 1]
+// and rw[i][kx] = q_i . Rw[qx - kx + gw - 1] (q_i unscaled: qkv rows p.sq apart, this head's q at
+// hoff; Rh / Rw rows of 64). Grid: one threadgroup of gh + gw threads per query.
+kernel void sam_relpos(device const float* qkv [[buffer(0)]], device const float* Rh [[buffer(1)]],
+                       device const float* Rw [[buffer(2)]], device float* rh [[buffer(3)]], device float* rw [[buffer(4)]],
+                       constant SAMA& p [[buffer(5)]], constant uint& hoff [[buffer(6)]],
+                       uint i [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup float4 qv[16];
+    if (t < 16) qv[t] = ((device const float4*)(qkv + (ulong)i * p.sq + hoff))[t];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint qy = i / p.gw, qx = i % p.gw;
+    device const float4* R;
+    device float* dst;
+    if (t < p.gh) {
+        R = (device const float4*)(Rh + (ulong)(qy + p.gh - 1 - t) * 64);
+        dst = rh + (ulong)i * p.gh + t;
+    } else {
+        uint kx = t - p.gh;
+        R = (device const float4*)(Rw + (ulong)(qx + p.gw - 1 - kx) * 64);
+        dst = rw + (ulong)i * p.gw + kx;
+    }
+    float s = 0.f;
+    for (uint c = 0; c < 16; c++) s += dot(qv[c], R[c]);
+    *dst = s;
+}
+
 // ---- Fused attention, head size 128, no mask (FLUX, Qwen-Image, ...) ---------------------------
 // As flash_attn64 with twice the head width: keys and values stream in blocks of 16 (two 16 x 128
 // f32 tiles fit the 32 KB of threadgroup memory), 4 lanes per query row hold 4 scores each.
@@ -3520,6 +3619,95 @@ impl MetalBackend {
         )
     }
 
+    /// [`Backend::sam_attention`]: per head, the relative-position tables (`sam_relpos`) then the
+    /// attention (`sam_attn64`), in one command buffer; f32 throughout.
+    #[allow(clippy::too_many_arguments)]
+    fn sam_attention_impl(&self, qkv: &[f32], gh: usize, gw: usize, heads: usize, rel_h: &[f32], rel_w: &[f32], out: &mut [f32]) -> bool {
+        let n = gh * gw;
+        let d = heads * 64;
+        if !n.is_multiple_of(32)
+            || !gw.is_multiple_of(32)
+            || gh + gw > 1024
+            || qkv.len() < n * 3 * d
+            || out.len() < n * d
+            || rel_h.len() < (2 * gh - 1) * 64
+            || rel_w.len() < (2 * gw - 1) * 64
+        {
+            return false;
+        }
+        let (Some(relpos), Some(attn)) = (self.named_pipeline("sam_relpos"), self.named_pipeline("sam_attn64")) else {
+            return false;
+        };
+        let (rh_n, rw_n) = ((2 * gh - 1) * 64, (2 * gw - 1) * 64);
+        let mut st = self.staging.lock().unwrap();
+        let st = &mut *st;
+        let ok = self.grow(&mut st.aq, n * 3 * d * 4)
+            && self.grow(&mut st.ak, n * (gh + gw) * 4)
+            && self.grow(&mut st.av, (rh_n + rw_n) * 4)
+            && self.grow(&mut st.ao, n * d * 4);
+        if !ok {
+            return false;
+        }
+        let t0 = Instant::now();
+        let (aq, ak, av, ao) = (st.aq.id, st.ak.id, st.av.id, st.ao.id);
+        // SAFETY: the staging buffers hold at least the sizes grown above.
+        unsafe {
+            par_copy(self.contents(aq) as *mut f32, qkv.as_ptr(), n * 3 * d);
+            let rp = self.contents(av) as *mut f32;
+            std::ptr::copy_nonoverlapping(rel_h.as_ptr(), rp, rh_n);
+            std::ptr::copy_nonoverlapping(rel_w.as_ptr(), rp.add(rh_n), rw_n);
+        }
+        #[repr(C)]
+        struct Sama {
+            n: u32,
+            sq: u32,
+            koff: u32,
+            voff: u32,
+            so: u32,
+            gh: u32,
+            gw: u32,
+            scale: f32,
+        }
+        let p = Sama {
+            n: n as u32,
+            sq: (3 * d) as u32,
+            koff: d as u32,
+            voff: (2 * d) as u32,
+            so: d as u32,
+            gh: gh as u32,
+            gw: gw as u32,
+            scale: 1.0 / 8.0,
+        };
+        let mut out = out;
+        self.submit(
+            t0,
+            &mut out,
+            |e, _| {
+                for h in 0..heads {
+                    // (A serial encoder: each head's tables are written, then read.)
+                    e.pipe(relpos);
+                    e.buf(aq, 0, 0);
+                    e.buf(av, 0, 1);
+                    e.buf(av, rh_n * 4, 2);
+                    e.buf(ak, 0, 3);
+                    e.buf(ak, n * gh * 4, 4);
+                    e.bytes(&p, 5);
+                    e.bytes(&((h * 64) as u32), 6);
+                    e.dispatch((n, 1), gh + gw);
+                    e.pipe(attn);
+                    e.buf(aq, h * 64 * 4, 0);
+                    e.buf(ak, 0, 1);
+                    e.buf(ak, n * gh * 4, 2);
+                    e.buf(ao, h * 64 * 4, 3);
+                    e.bytes(&p, 4);
+                    e.dispatch((n / 32, 1), 128);
+                }
+            },
+            // SAFETY: `ao` holds n rows of d floats.
+            |out| unsafe { par_copy(out.as_mut_ptr(), self.contents(ao) as *const f32, n * d) },
+        )
+    }
+
     /// [`MetalBackend::flash_attention`] for 128-wide heads on the matrix units: q, k and v are
     /// staged as half (`flash_attn128_mma`) when `half`, else as f32 (`flash_attn128_mma_f32`),
     /// rows padded to 64 with zeros.
@@ -4559,6 +4747,10 @@ impl Backend for MetalBackend {
             self.stats.copy_out_ns.fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
             ok
         }
+    }
+
+    fn sam_attention(&self, qkv: &[f32], gh: usize, gw: usize, heads: usize, rel_h: &[f32], rel_w: &[f32], out: &mut [f32]) -> bool {
+        self.sam_attention_impl(qkv, gh, gw, heads, rel_h, rel_w, out)
     }
 
     fn attention(

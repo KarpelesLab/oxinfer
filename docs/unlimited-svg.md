@@ -174,6 +174,17 @@ difference 1e-5); see [Performance](performance.md#vision-encoders-on-an-x86-64-
 memory above was measured before that change; the GPU's memory use was not measured (the card
 was shared with other jobs during these runs).
 
+**On Metal** (M3 Ultra, December 9; the 512 x 512 picture of flat shapes, 1057 image tokens,
+174 tokens of reply): the SAM's four global-attention blocks (16384 tokens, 12 heads of 64) ran
+on the CPU kernel beside the GPU's linear layers, 0.37 s a block. They now run on the GPU
+(`Backend::sam_attention`, Metal's `sam_relpos` + `sam_attn64`: per head, a kernel writes each
+query's relative-position terms against the grid's rows and columns, `[n, 128 + 128]`, then a
+flash attention of f32 SIMD-group matrices adds them to the scaled scores as it streams the keys;
+`OXINFER_SAM_ATTN_GPU=0` keeps the CPU). Within 2e-4 of the whole-score-matrix path
+(`sam_attention_metal_matches`); the same SVG, byte for byte. Three runs alternated: image
+encoder 2.59-2.69 -> 1.43-1.44 s, the whole run 5.62-6.80 -> 4.42-4.47 s (prompt 2752-2764 ->
+3005-3114 tok/s, reply 109-110 tok/s). The windows' attention (0.012 s) stays on the CPU.
+
 ## Not done, not verified
 
 - **The checkpoint's code as the reference**: see above. Nothing was compared with a run of
@@ -182,7 +193,8 @@ was shared with other jobs during these runs).
   about 120 shapes) and nothing else. No photo, no scan, no dense diagram; no reply longer than 2619
   tokens (a context of 3679), though the model card speaks of replies past 10000 tokens.
   Sampling (`--temp`) was not tried.
-- **Speed**: only the encoder's attention was reworked (above). The encoder and the per-token
+- **Speed**: only the encoder's attention was reworked (above; on Metal the global blocks run on
+  the GPU). The rest of the encoder and the per-token
   attention run on the CPU even with a GPU active (the encoder's linear layers go to the GPU and
   are no faster there).
   Decoding slows as the reply grows (every token reads all the earlier ones).
