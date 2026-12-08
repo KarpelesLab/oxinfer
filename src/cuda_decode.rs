@@ -2419,7 +2419,13 @@ impl CudaBackend {
                         });
                     }
                     Op::Experts(ref ex) => {
-                        if ex.relu2 || ex.edits.is_some() || !ex.h.is_multiple_of(32) || !ex.inter.is_multiple_of(32) || ex.gate.is_empty()
+                        // (At most 32 slots: `mvxs_K`'s `MVXS_SLOTS`.)
+                        if ex.k > 32
+                            || ex.relu2
+                            || ex.edits.is_some()
+                            || !ex.h.is_multiple_of(32)
+                            || !ex.inter.is_multiple_of(32)
+                            || ex.gate.is_empty()
                         {
                             return None;
                         }
@@ -3557,10 +3563,11 @@ impl CudaPlan<'_> {
                 return false;
             }
         }
+        // A block per row, a warp per slot (`mvxs_K`).
         be.launch3(
             sum,
-            (h.div_ceil(4), 1, n),
-            128,
+            (h, 1, n),
+            32 * k.next_power_of_two().clamp(1, 8),
             &mut args![tab_d, aa, ya, h, inter, k, add, sa, as_, ys, ss],
         ) && lora.as_ref().is_none_or(|l| {
             l.dn.is_none_or(|(a, bt, sc, r)| {

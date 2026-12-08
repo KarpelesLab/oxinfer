@@ -605,6 +605,12 @@ matvecs 20, the selection 3 / 19, the element-wise ops 12 / 27.
   4 useful rows in 128 (the 80 write-weight products of a 2048-token step 9.0 -> 0.8 ms).
   Decoding 166.5 -> 183.5 tok/s. Against the CPU path (`pf_check`, as above): 600 tokens KL
   6.8e-5, 2100 tokens 8e-4, 5000 tokens 1.4e-4; 18, 32 and 24 greedy tokens of 32 the CPU's.
+- **The routed experts' down sums a warp per slot.** `mvxs_K` took a row's 8 slots one after
+  the other in one warp (8 dependent reads of a 512-value row); a block per row now has a warp
+  per slot, and one thread adds the slots' products in their order: the same sums, bit for bit
+  (the 600-token `pf_check` file, prompt and 32 greedy steps, byte for byte the same). The
+  experts' device time a token 1.23 -> 0.97 ms (`OXINFER_CUDA_DECODE_TRACE=3`), decoding
+  183.5 -> 185.4 tok/s (the host's load moves this by a few tok/s between runs).
 
 ### DGX Spark (GB10)
 

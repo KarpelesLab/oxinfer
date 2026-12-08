@@ -2656,8 +2656,9 @@ __device__ __forceinline__ void mvq3_body(const W& w0, const W& w1, const W& w2,
 // weights): `tab` / `tab2` hold each expert's matrix, a token's `sel` its k expert ids (u32 bits)
 // then their k weights; grid z is the token (rows `xs`, `as`, `ys`, `ss` floats apart), a warp per
 // row. Pair (grid (rows / warps, k, tokens)): act[s][row] = act(gate_e x) * (up_e x), the up rows at
-// `r2off` of the same matrix when tab2 is tab (SiLU, or tanh GELU with `gelu`). Sum (grid (rows /
-// warps, 1, tokens)): y[row] (+)= sum_s weight_s (down_e act[s]), the slots in order.
+// `r2off` of the same matrix when tab2 is tab (SiLU, or tanh GELU with `gelu`). Sum (grid (rows,
+// 1, tokens), a block per row, a warp per slot, at most MVXS_SLOTS): y[row] (+)= sum_s weight_s
+// (down_e act[s]), the slots in order.
 template <int K>
 __device__ __forceinline__ void mvx_body(const W* tab, const W* tab2, const float* x, float* act, u32 inter, u32 h, u32 r2off, u32 gelu,
                                          const float* sel, u32 xs, u32 as, u32 ss) {
@@ -2687,20 +2688,29 @@ __device__ __forceinline__ void mvx_body(const W* tab, const W* tab2, const floa
         act[(u64)t * as + (u64)s * inter + row] = a * u;
     }
 }
+// Most slots (routed experts a token) `mvxs_K` takes.
+#define MVXS_SLOTS 32
 template <int K>
 __device__ __forceinline__ void mvxs_body(const W* tab, const float* act, float* y, u32 h, u32 inter, u32 k, u32 add, const float* sel, u32 as,
                                           u32 ys, u32 ss) {
-    u32 lane = threadIdx.x & 31, row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), t = blockIdx.z;
+    // A block per row, its warps taking the slots (warp w slots w, w + warps, ...: their row
+    // products at once instead of one after the other), then one thread adding them in slot order
+    // as a single warp did: the same sums bit for bit.
+    __shared__ float part[MVXS_SLOTS];
+    u32 lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5, row = blockIdx.x, t = blockIdx.z;
     if (row >= h) return;
     const float* st = sel + (u64)t * ss;
     const float* at = act + (u64)t * as;
-    float acc = 0.f;
-    for (u32 s = 0; s < k; s++) {
+    for (u32 s = warp; s < k; s += warps) {
         u32 e = __float_as_uint(st[s]);
         const W w = tab[e];
-        acc += st[k + s] * (rowdot<K>(w, w.q + (u64)row * w.rb, w.s, row, at + (u64)s * inter, inter / 32, lane) * w.f);
+        float r = rowdot<K>(w, w.q + (u64)row * w.rb, w.s, row, at + (u64)s * inter, inter / 32, lane) * w.f;
+        if (lane == 0) part[s] = r;
     }
-    if (lane == 0) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float acc = 0.f;
+        for (u32 s = 0; s < k; s++) acc += st[k + s] * part[s];
         float* o = y + (u64)t * ys + row;
         *o = add ? *o + acc : acc;
     }
