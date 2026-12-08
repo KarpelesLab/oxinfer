@@ -110,7 +110,7 @@ optional.
 | [Session snapshots and the prompt cache](docs/sessions.md) | saving and restoring a conversation's state |
 | [Embeddings](docs/embeddings.md) | dense, sparse and ColBERT embedding models |
 | [Typed decisions](docs/decisions.md) | the Jev decision models, over text and images |
-| [Runtime interventions](docs/interventions.md) | neuron edits, steering, abliteration, SAE features |
+| [Runtime interventions](docs/interventions.md) | neuron edits, steering, abliteration, SAE features, GLP vectors ([weightless](https://weightle.ss/)) |
 | [Heretic](docs/heretic.md) | `oxinfer heretic`: an ablation with a weight per layer, found by search and kept as hooks or as a LoRA adapter (the method of Philipp Emanuel Weidmann's Heretic) |
 | [LoRA adapters](docs/lora.md) | PEFT and llama.cpp GGUF adapters on language models, at run time or merged |
 | [Learning from outcomes](docs/learning.md) | `MODEL@PROFILE`: logged episodes, reported outcomes, a per-profile adapter on the loaded model |

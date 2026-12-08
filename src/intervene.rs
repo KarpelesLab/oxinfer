@@ -411,6 +411,26 @@ pub struct SaeInspect {
     pub top_k: usize,
 }
 
+/// A GLP vector file ([`crate::glp`]: weightless's GGUF Layer Projection), applied as its
+/// metadata says: `glp.mode = project` takes `alpha (h . d) d` out of the residual after layer
+/// N (`residual_stream_post_layer`, the default) or out of the attention / MLP block's write
+/// (`attn_out_pre_residual`, `ffn_out_pre_residual`) for each `direction.N`; `add` (or a plain
+/// llama.cpp control vector) adds `alpha` times it. What the reader does not implement is
+/// refused, never applied another way.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Glp {
+    /// The file (a path, or `org/repo/file` on HuggingFace).
+    pub file: String,
+    /// The strength (default the file's `glp.alpha_default`, else 1); the file's
+    /// `glp.dir_scales` and `glp.layer_scales` still multiply it.
+    pub alpha: Option<f32>,
+    /// Only these of the file's layers (default all).
+    pub layers: Option<Vec<usize>>,
+    pub positions: Positions,
+}
+
 /// Everything to apply while the model runs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -423,6 +443,8 @@ pub struct Spec {
     pub sae_inspect: Vec<SaeInspect>,
     /// Heretic's weighted ablation of the attention and MLP outputs.
     pub heretic: Vec<Heretic>,
+    /// GLP vectors (weightless's projective control vectors, [`crate::glp`]).
+    pub glp: Vec<Glp>,
 }
 
 impl Spec {
@@ -433,6 +455,7 @@ impl Spec {
             && self.sae.is_empty()
             && self.sae_inspect.is_empty()
             && self.heretic.is_empty()
+            && self.glp.is_empty()
     }
 
     /// Parses JSON (an object with the fields of [`Spec`]).
@@ -534,6 +557,12 @@ pub fn load_vectors(path: &Path, n_layers: usize, hidden: usize) -> Result<Vecto
     let gguf = bytes.starts_with(b"GGUF");
     if gguf {
         let h = crate::gguf::parse_header(&bytes[..], bytes.len())?;
+        if let Some(why) = crate::glp::not_additive(&h) {
+            bail!(
+                "{}: a GLP vector ({why}), not one to add or ablate as is: apply it as a glp entry (--glp)",
+                path.display()
+            );
+        }
         for t in &h.tensors {
             let raw = bytes.get(t.start..t.end).context("gguf: tensor out of range")?;
             let v: Vec<f32> = match t.ggml_type {
@@ -870,6 +899,7 @@ pub struct Compiled {
     /// Per residual point, the [`Heretic`] edits of the block that wrote to the stream since
     /// the previous point.
     pub(crate) comps: Vec<Vec<CompItem>>,
+    notes: Vec<String>,
     id: u64,
     gpu: OnceLock<Option<GpuData>>,
 }
@@ -1137,6 +1167,75 @@ impl Compiled {
             }
         }
 
+        // GLP vectors.
+        let mut notes = Vec::new();
+        for g in &spec.glp {
+            let p = (ctx.resolve)(&g.file)?;
+            let f = crate::glp::GlpFile::read(&p)?;
+            f.check_model(nl, h).with_context(|| g.file.clone())?;
+            notes.extend(f.notes.iter().map(|n| format!("{}: {n}", g.file)));
+            if let Some(ls) = &g.layers
+                && let Some(l) = ls.iter().find(|l| !f.layers.contains_key(l))
+            {
+                bail!("{}: no direction for layer {l}", g.file);
+            }
+            let writer = match f.hook {
+                crate::glp::Hook::ResidualPostLayer => None,
+                crate::glp::Hook::AttnOut => Some(Component::Attn),
+                crate::glp::Hook::FfnOut => Some(Component::Mlp),
+            };
+            if f.mode == crate::glp::Mode::Project
+                && writer.is_some()
+                && let Err(why) = host.component_hooks()
+            {
+                bail!(
+                    "{}: projects block outputs ({}), which cannot run as hooks here: {why}",
+                    g.file,
+                    f.hook.key()
+                );
+            }
+            for (&l, basis) in &f.layers {
+                if g.layers.as_ref().is_some_and(|ls| !ls.contains(&l)) {
+                    continue;
+                }
+                let alphas = f.alphas(l, g.alpha);
+                let point = match writer {
+                    Some(Component::Attn) => point_index(l, Point::Mid),
+                    _ => point_index(l, Point::Post),
+                };
+                match (f.mode, writer) {
+                    (crate::glp::Mode::Add, _) => {
+                        // What a block writes, plus v, is the residual after it plus v.
+                        add_vec(&mut points, point, g.positions, &basis[0], alphas[0]);
+                    }
+                    (_, None) => {
+                        // a' = (1 - alpha) a: x += -alpha (d . x) d, all directions reading the
+                        // same x (one sum over an orthonormal basis).
+                        let ops = points[point].get_or_insert_with(PointOps::default);
+                        for (d, a) in basis.iter().zip(alphas) {
+                            ops.items.push(Item {
+                                enc: d.clone(),
+                                dec: d.clone(),
+                                bias: 0.0,
+                                act: ItemAct::Linear,
+                                op: ItemOp::Scale(1.0 - a),
+                                positions: g.positions,
+                            });
+                        }
+                    }
+                    (_, Some(_)) => {
+                        for (d, a) in basis.iter().zip(alphas) {
+                            comps[point].push(CompItem {
+                                r: Arc::new(d.clone()),
+                                w: a,
+                                positions: g.positions,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         // SAEs.
         let get_sae = |f: &str| -> Result<Arc<Sae>> {
             // A SAELens directory, or a file (local or in a repo).
@@ -1248,9 +1347,16 @@ impl Compiled {
             neurons,
             inspect,
             comps,
+            notes,
             id: IDS.fetch_add(1, Ordering::Relaxed),
             gpu: OnceLock::new(),
         })
+    }
+
+    /// What compiling found worth telling the user without refusing anything (a GLP vector
+    /// transferred from another site, a content hash that does not match).
+    pub fn notes(&self) -> &[String] {
+        &self.notes
     }
 
     /// Whether SAE inspection is on (the session then needs a feature sink).
@@ -2307,6 +2413,120 @@ mod tests {
         let mut one = mean(&x);
         st.point_copies(p, &mut one, h, 1, 5);
         assert!(one.iter().zip(&single).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+
+    /// GLP vectors: a projection takes alpha (x . d) d out of layer N's output (and the GPU
+    /// layout carries it), an additive one adds; the additive readers refuse a projection, and
+    /// a block-output hook needs a model that takes them.
+    #[test]
+    fn glp_vectors() {
+        use crate::glp::tests::{project_meta, write};
+        let host = toy();
+        let dir = std::env::temp_dir().join(format!("oxinfer-glp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let meta = project_meta("1", "4");
+        let m: Vec<(&str, &str)> = meta.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let proj = dir.join("p.gguf");
+        std::fs::write(&proj, write(&m, &[("direction.1", vec![s, s, 0.0, 0.0])])).unwrap();
+        let add = dir.join("a.gguf");
+        std::fs::write(&add, write(&[], &[("direction.0", vec![0.0, 0.0, 1.0, 0.0])])).unwrap();
+        let glp = |f: &Path, alpha: Option<f32>| Glp {
+            file: f.display().to_string(),
+            alpha,
+            ..Default::default()
+        };
+        let spec = Spec {
+            glp: vec![glp(&proj, None), glp(&add, Some(2.0))],
+            ..Default::default()
+        };
+        let c = Compiled::new(&spec, &host, &ctx(None)).unwrap();
+        assert!(c.notes().is_empty());
+        let st = State {
+            iv: Some(Arc::new(c)),
+            ..Default::default()
+        };
+        let mut x = vec![3.0, 1.0, 5.0, 7.0];
+        st.point(point_index(1, Point::Post), &mut x, 4, 0);
+        // (x . d) d = (2, 2): 4 times it out.
+        for (a, b) in x.iter().zip([-5.0, -7.0, 5.0, 7.0]) {
+            assert!((a - b).abs() < 1e-5, "{x:?}");
+        }
+        let mut y = vec![3.0, 1.0, 5.0, 7.0];
+        st.point(point_index(0, Point::Post), &mut y, 4, 0);
+        assert_eq!(y, [3.0, 1.0, 7.0, 7.0]);
+        assert!(st.iv.as_ref().unwrap().gpu_data().is_some());
+        // The alpha of the entry wins over the file's.
+        let c = Compiled::new(
+            &Spec {
+                glp: vec![glp(&proj, Some(1.0))],
+                ..Default::default()
+            },
+            &host,
+            &ctx(None),
+        )
+        .unwrap();
+        let st = State {
+            iv: Some(Arc::new(c)),
+            ..Default::default()
+        };
+        let mut x = vec![3.0, 1.0, 5.0, 7.0];
+        st.point(point_index(1, Point::Post), &mut x, 4, 0);
+        for (a, b) in x.iter().zip([1.0, -1.0, 5.0, 7.0]) {
+            assert!((a - b).abs() < 1e-5, "{x:?}");
+        }
+        // Not as a steering vector or an ablation direction.
+        let e = format!(
+            "{:#}",
+            Compiled::new(
+                &Spec {
+                    steer: vec![Steer {
+                        file: Some(proj.display().to_string()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                &host,
+                &ctx(None)
+            )
+            .unwrap_err()
+        );
+        assert!(e.contains("glp.mode = project"), "{e}");
+        // The MLP's write: this host takes no block-output hooks.
+        let mut m = meta.clone();
+        m.push(("glp.hook_point", "ffn_out_pre_residual".into()));
+        m.retain(|(k, v)| *k != "glp.hook_point" || v != "residual_stream_post_layer");
+        let m: Vec<(&str, &str)> = m.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let ffn = dir.join("f.gguf");
+        std::fs::write(&ffn, write(&m, &[("direction.1", vec![s, s, 0.0, 0.0])])).unwrap();
+        let e = format!(
+            "{:#}",
+            Compiled::new(
+                &Spec {
+                    glp: vec![glp(&ffn, None)],
+                    ..Default::default()
+                },
+                &host,
+                &ctx(None)
+            )
+            .unwrap_err()
+        );
+        assert!(e.contains("ffn_out_pre_residual"), "{e}");
+        // Layers the file does not have.
+        let mut g = glp(&proj, None);
+        g.layers = Some(vec![0]);
+        assert!(
+            Compiled::new(
+                &Spec {
+                    glp: vec![g],
+                    ..Default::default()
+                },
+                &host,
+                &ctx(None)
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

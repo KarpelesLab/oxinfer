@@ -111,6 +111,26 @@ The spec is a JSON object. It goes to `--interventions FILE`, to the engine opti
   which projects the direction out of the whole stream at every point, an entry with weight 1
   everywhere only stops the blocks from writing along it. Decode steps with such an entry run on
   the CPU.
+- **GLP vectors** (`"glp": [{"file": "v.gguf", "alpha": 4, "layers": [10, 11], "positions": "all"}]`).
+  The format of [weightless](https://weightle.ss/) (GGUF Layer Projection, spec in
+  [msuiche/weightless](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)): a
+  llama.cpp control vector whose metadata says what to do with its `direction.N` tensors.
+  `glp.mode = project` takes `alpha (h . d) d` out of the output of layer N
+  (`glp.hook_point = residual_stream_post_layer`, the default), or out of what the layer's
+  attention or MLP block writes (`attn_out_pre_residual`, `ffn_out_pre_residual`, as a Heretic
+  entry does; Qwen-path families, decode on the CPU). `add`, or a plain control vector without
+  `glp.*` keys, adds `alpha` times the direction there. `alpha` defaults to the file's
+  `glp.alpha_default` (else 1) and is multiplied by `glp.dir_scales` / `glp.layer_scales`.
+  Rank-k files (`direction.N.j`, spec version 2) project out the whole orthonormal basis.
+
+  The reader refuses rather than guesses: an unknown `glp.mode`, `glp.spec_version` past 3 or
+  `glp.hook_point`, rank > 1 or scales in a version-1 file, a basis that is not orthonormal,
+  `direction.0` at a block-output site, and `glp.layer_ids_zero_based` that disagrees with the
+  tensor names all stop the load. The hyper-connection fold site of spec version 3
+  (`hc_fold_pre_engram`, DeepSeek V4.1) is refused too: no model here hooks it. A
+  `glp.derived_at` other than the hook point and a `glp.content_sha256` that does not match the
+  directions are printed as notes. A projection file given to `steer`, `ablate` or `heretic` is
+  an error, since adding it would push along the direction instead of removing it.
 - **SAE features.** `op` is one of:
   - `clamp` sets the activation to `value` (Neuronpedia's clamp);
   - `scale` multiplies it;
@@ -129,7 +149,8 @@ The spec is a JSON object. It goes to `--interventions FILE`, to the engine opti
   follows transformers' `hidden_states` and its row 0 is dropped. So is a lone 1-D vector.
 - **GGUF control vectors**, as llama.cpp `--control-vector` and repeng's `export_gguf` write them:
   `direction.N` is added to the output of layer N, exactly as llama.cpp applies it. The same
-  vectors as GGUF and as safetensors give bit-identical logits.
+  vectors as GGUF and as safetensors give bit-identical logits. A GLP file whose `glp.mode` is
+  not `add` (or of rank > 1) is refused here: it goes in a `glp` entry.
 - **PyTorch `torch.save`** state dicts with the same names.
 
 **SAEs.** Two formats load:
@@ -157,6 +178,10 @@ oxinfer -m Qwen/Qwen3.5-2B --steer refusal.safetensors:1.0 --steer-layers 12 -p 
 
 # A llama.cpp / repeng control vector, generated tokens only
 oxinfer -m Qwen/Qwen3.5-2B --steer happy.gguf:2 --positions generated -p "Describe a bus stop."
+
+# A GLP vector (weightless): projected out where and as strongly as its metadata says;
+# :3.5 overrides glp.alpha_default, --glp-layers keeps some of its layers
+oxinfer -m Qwen/Qwen3.5-2B --glp vector.gguf:3.5 -p "..."
 
 # SAE: inspect, then steer (the SAE file is fetched from Hugging Face)
 oxinfer -m Qwen/Qwen3.5-2B-Base --raw -p "I adopted a cat." \
@@ -341,6 +366,8 @@ neutral "two sentences about X" prompts):
 | steering, ablation | yes | yes | yes |
 | SAE ReLU / JumpReLU features, SAE `add` | yes | yes | yes (up to 64 directional items per hook point) |
 | TopK SAE clamp / scale / zero, SAE inspection, capture | yes | yes | no: those decode steps run on the CPU |
+| `glp` entries at the residual (`residual_stream_post_layer`, or additive) | yes | yes | yes |
+| `glp` entries at a block's write (`attn_out_pre_residual`, `ffn_out_pre_residual`) | yes | not run | no: those decode steps run on the CPU |
 | `heretic` entries (Qwen-path families only, see [heretic.md](heretic.md#where-it-runs)) | yes | not run | no: those decode steps run on the CPU |
 
 Every combination runs. When the GPU graph cannot take a hook, decoding falls back to the CPU on

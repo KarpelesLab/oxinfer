@@ -416,9 +416,13 @@ char *oxi_decide_info_json(OxiEngine *engine);
  *                 "direction_index": F | null,          one interpolated direction, or per layer
  *                 "weight_distributions": {"attn.o_proj": {"max_weight": F, "max_weight_position": F,
  *                   "min_weight": F, "min_weight_distance": F}, "mlp.down_proj": {...}},
- *                 "positions": ...}]}                    Heretic's weighted ablation (docs/heretic.md)
+ *                 "positions": ...}],                   Heretic's weighted ablation (docs/heretic.md)
+ *    "glp":     [{"file": "vector.gguf", "alpha": F,     a GLP vector (weightless): projected out or
+ *                 "layers": [..], "positions": ...}]}   added as its glp.* metadata says; alpha
+ *                                                       default glp.alpha_default
  * Vector files: safetensors with `layers.N` (the output of layer N), llama.cpp / repeng GGUF
- * control vectors (`direction.N`, same meaning) or torch .pt. Returns 0 or -1. */
+ * control vectors (`direction.N`, same meaning) or torch .pt; a GLP file whose glp.mode is not
+ * add is refused there (a "glp" entry takes it). Returns 0 or -1. */
 int oxi_engine_set_interventions(OxiEngine *engine, const char *spec_json);
 
 /* Token hook: called with the reply's `n` tokens so far each time one is committed (the new one

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use oxinfer::chat::ChatFormat;
 use oxinfer::generate::TextLm;
 use oxinfer::intervene::{
-    self, Ablate, FeatureEdit, FeatureOp, Host, Point, Pool, SaeInspect, SaeSteer, Spec, State, Steer, TokenFeatures,
+    self, Ablate, FeatureEdit, FeatureOp, Glp, Host, Point, Pool, SaeInspect, SaeSteer, Spec, State, Steer, TokenFeatures,
 };
 use oxinfer::tokenizer::Tokenizer;
 use std::path::PathBuf;
@@ -22,6 +22,8 @@ pub struct IvArgs {
     pub positions: Option<String>,
     pub ablate: Vec<String>,
     pub ablate_layers: Option<String>,
+    pub glp: Vec<String>,
+    pub glp_layers: Option<String>,
     pub sae: Option<String>,
     pub sae_layer: Option<usize>,
     pub sae_features: Vec<String>,
@@ -47,6 +49,10 @@ runtime interventions (Qwen3.5 / 3.8, Qwen3, Llama 3, Gemma 4 / 3, Mistral Large
 \x20 --ablate FILE[:L]    project the direction (the file's layer L vector) out of the residual stream\n\
 \x20                      everywhere it is written (runtime abliteration; repeatable)\n\
 \x20 --ablate-layers L    only in these layers (A-B or a,b,c)\n\
+\x20 --glp FILE[:A]       a GLP vector (weightless, https://weightle.ss/): its directions projected out\n\
+\x20                      (glp.mode=project) or added, where and as strongly as its metadata says;\n\
+\x20                      A overrides glp.alpha_default (repeatable; path or org/repo/file)\n\
+\x20 --glp-layers L       only these layers of the --glp files (A-B or a,b,c)\n\
 \x20 --sae S              a sparse autoencoder: Qwen-Scope layerN.sae.pt (path or org/repo/file), or a\n\
 \x20                      SAELens directory; --sae-layer N overrides its layer\n\
 \x20 --sae-feature F      ID:clamp=V | ID:scale=F | ID:add=V | ID:zero (repeatable; error term kept)\n\
@@ -68,6 +74,8 @@ impl IvArgs {
             "--positions" => self.positions = Some(val()?),
             "--ablate" => self.ablate.push(val()?),
             "--ablate-layers" => self.ablate_layers = Some(val()?),
+            "--glp" => self.glp.push(val()?),
+            "--glp-layers" => self.glp_layers = Some(val()?),
             "--sae" => self.sae = Some(val()?),
             "--sae-layer" => self.sae_layer = Some(val()?.parse()?),
             "--sae-feature" => self.sae_features.push(val()?),
@@ -122,6 +130,17 @@ impl IvArgs {
                 v.file = Some(file.to_string());
                 v.direction_layer = layer.map(|l| l as usize);
                 v.layers = self.ablate_layers.as_deref().map(parse_layers).transpose()?;
+                v.positions = positions;
+                v
+            });
+        }
+        for g in &self.glp {
+            let (file, alpha) = split_num(g);
+            spec.glp.push({
+                let mut v = Glp::default();
+                v.file = file.to_string();
+                v.alpha = alpha;
+                v.layers = self.glp_layers.as_deref().map(parse_layers).transpose()?;
                 v.positions = positions;
                 v
             });
@@ -245,19 +264,23 @@ pub fn install<M: TextLm + Host>(
     let c = intervene::Compiled::new(&spec, model, &ctx)?;
     let gpu = c.gpu_data().is_some();
     eprintln!(
-        "[interventions: {} neuron edits, {} steering, {} ablations, {} heretic entries, {} SAE steering, {} SAE inspection; {}]",
+        "[interventions: {} neuron edits, {} steering, {} ablations, {} heretic entries, {} GLP vectors, {} SAE steering, {} SAE inspection; {}]",
         spec.neurons.len(),
         spec.steer.len(),
         spec.ablate.len(),
         spec.heretic.len(),
+        spec.glp.len(),
         spec.sae.len(),
         spec.sae_inspect.len(),
         if gpu {
             "GPU decode keeps running on the GPU"
         } else {
-            "decode steps run on the CPU (TopK SAE features, inspection or heretic entries)"
+            "decode steps run on the CPU (TopK SAE features, inspection, heretic entries or GLP block-output hooks)"
         }
     );
+    for n in c.notes() {
+        eprintln!("[interventions: {n}]");
+    }
     let sink = c.inspects().then(|| Arc::new(Mutex::new(Vec::new())));
     st.iv = Some(Arc::new(c));
     st.features = sink.clone();
