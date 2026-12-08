@@ -562,11 +562,19 @@ jobs, load average around 100 of 192 threads, the GPU otherwise idle); "before" 
 | | experts' down sums a warp per slot | 6046 | 7960 | 185.4 |
 | | streams copied out only for MTP | 6344 | 9009 | |
 | | KV caches reserved for the prompt | 6361 | 9651 | 189.8 |
+| | llama.cpp (round 1) | 6614 | 8853 | 186.9 |
 | GSQ-RCO IQ2_S | before | 3354 | 4624 | 169.2 |
 | | QSA attention on the tensor cores | 3511 | 6132 | 168.4 |
 | | routers 8 tokens a weight read | 3540 | 6171 | |
 | | plans' setup once | 5072 | 7138 | 164.8 |
 | | write weights with the down projections | 5369 | 7614 | 181.9 |
+| | + the three changes after it (down sums, streams, KV reserve) | 5664 | 8442 | 184.7 |
+| | llama.cpp (round 1) | 5598 | 7353 | 203.3 |
+
+llama.cpp's rows are the section above's (the same `llama-server`, measured then; not run
+again). On UD-Q4_K_M oxinfer is now at 96% of its pp512 and ahead at pp4096 and in decoding; on
+IQ2_S ahead in prompts, 9% behind in decoding (the GSQ formats' expert matvecs: IQ2_S and its
+neighbours have no int8 kernels and decode their values to f32 lane by lane).
 
 Where a 2048-token prompt step went before (`OXINFER_CUDA_DECODE_TRACE=2`; `=3` now sums the
 device time per matvec shape too, and the step's line counts its launches), UD-Q4_K_M, the
@@ -629,6 +637,15 @@ matvecs 20, the selection 3 / 19, the element-wise ops 12 / 27.
   pooled values (`LayerCache::kept_k`: a copy sends the keys of the positions `kept_k` covers
   no more, only their values). The prompt's logits and greedy tokens the same bits
   (`pf_check` at 2100 and 5000 tokens). pp4096 9009 -> 9651 tok/s.
+
+A 2048-token step now (the 4096-token prompt's first / second, device time): 190 / 207 ms, of
+it the routed experts 59 (the grouped GEMMs: about 600 GB/s of expert weights read at 512
+tokens, 18 GB a step there), the dense GEMMs 45 / 44, the Gated DeltaNet's rule 40 (a token at a
+time per head), QSA's selection 2 / 19 (a radix top-k of up to 1024 block scores per token), the
+element-wise ops 13 / 12, the attention 4 / 9, the routers 8, the norms 6. Left: an int8
+(MMQ-style) grouped expert GEMM, a chunked Gated DeltaNet rule, a faster top-k for long
+contexts; the 512-token steps' expert GEMMs (32 of their 69 ms); the n-gram rows the host
+gathers before each step (16 ms at 2048 tokens), which could overlap the step before.
 
 ### DGX Spark (GB10)
 
