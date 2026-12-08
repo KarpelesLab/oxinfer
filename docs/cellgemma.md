@@ -220,3 +220,20 @@ google/cellgemma-e4b device=cuda lookup=0 draft=none`, warm, best of 3, tok/s:
 Decoding reads the 9.4 GB of bf16 weights a token (about 220 GB/s here): `--quant q8` halves
 that. A 1292-token chat prompt: the last position's logits within 7.4e-3 of the CPU path's (KL
 6e-11), and the 48 greedy tokens after it the CPU's, token for token.
+
+**Metal (M3 Ultra, December 9).** Mac Studio, M3 Ultra (80-core GPU, 96 GB), otherwise idle,
+under `caffeinate -d -i -u`: whole prompts and decoding steps on the GPU plans (Gemma 4 E4B's,
+nothing of CellGemma's). `parity_bench google/cellgemma-e4b lookup=0 draft=none`, warm, best of
+3, tok/s:
+
+| | pp512 | pp4096 | tg128 |
+|---|---:|---:|---:|
+| Metal, bf16 | 2761 | 3589 | 66.9 |
+
+The K562 MYC prediction above (`--seed 1`): the 4484-token prompt in 1.39 s (3216 tok/s), the
+1058-token list in 17.8 s (59.5 tok/s at that depth), 35 s with the 16 s load from disk; the list
+opens as the CUDA run's (`+HBZ -VIM +BLVRB -C1QBP +SLC25A37 -PAICS +HBG2 ...`; later the
+sampled lists part), 254 up and 273 down. Decoding is bound by the weights' bytes: a step reads 9.39 GB
+(the 282,240-row head 1.44 GB of it), 628 GB/s at 66.9 tok/s, the matvecs alone
+(`OXINFER_DEC_ONLY=barrier,mv`) 703 GB/s, near the bf16 matvec's rate on this GPU; `--quant q8`
+would halve the bytes. llama.cpp's Homebrew build there (5780) does not load Gemma 4.

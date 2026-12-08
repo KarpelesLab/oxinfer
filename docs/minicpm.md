@@ -133,7 +133,10 @@ at every step, KL 3e-8 to 2.2e-3, the CPU's int8 activations against the GPU's f
 | checkpoint | pp512 | pp4096 | tg128 |
 |---|---|---|---|
 | Q4_K_M GGUF | 3029 | 3007 | 194.4 -> 203.5 (`dec_topk`, below) |
+| bf16 safetensors (30.0 GB, loaded into memory) | 2644 | 2841 | 117.1 |
 
+The bf16 checkpoint's GPU steps agree with the CPU's at KL 1e-13 or less (logits within 7e-5, the
+same top token at every step); its decoding reads 4.99 GB a token, 584 GB/s at 117 tok/s.
 llama.cpp (the Homebrew build 5780 on that Mac) does not know `minicpm5_moe`. Where the
 Q4_K_M step goes (`OXINFER_DEC_ONLY`, 5.1 ms a token before the change below): the dense
 matvecs (attention, shared expert, the 130,560-row head) 1.9 ms, the routed experts with their
@@ -193,7 +196,6 @@ before), the same top token. Decoding (bf16: 4.99 GB a token) is at about 220 GB
 
 - MTP / DSpark: openbmb publishes a DSpark draft (`openbmb/MiniCPM5-15B-A2.5B-DSpark`); it was
   not tried. Prompt-lookup drafting (the default) works.
-- Metal: the bf16 checkpoint was not run on the Mac yet (the GGUF was, above).
 - The other MiniCPM5 models (`MiniCPM5-2B`, `MiniCPM5-1B`: dense) were not looked at.
 - The GPTQ, MLX and LiteRT releases are not read; of the GGUFs only Q4_K_M was run (the BF16
   and Q8_0 files take the same path).
