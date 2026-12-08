@@ -82,6 +82,7 @@ MMAG(mmag_nvfp4, NVFP4W, MK_GG(NVFP4W)) MMAG(mmag_mxf8, MXF8W, MK_MXF8)
 #define MK_MXF8B MXF8B{ (device const uchar*)qb, (device const uchar*)sb, p.n_in }
 MMAG(mmag_mxf8b, MXF8B, MK_MXF8B)
 
+#if MMA_UNITS
 // ---- Prefill attention on the matrix units (flash attention) ------------------------------------
 // `ink_attn` with its splits and `ink_attn_merge` in one kernel for a pass's queries, as `pfm_body`
 // (metal_pfmma.metal): a threadgroup of NSG SIMD-groups takes Q tokens of one query head and walks
@@ -391,3 +392,4 @@ kernel void ink_fa_q(INK_FA_ARGS(char)) {
     InkFaQ8<HD, 64, 128> src{kc, vc, ks, vs, tk, tv, tks, tvs, kvh * HD, p.kw, skv};
     ink_fa_body<HD, 16, 64, 4, half, true>(a, c, p, src, tg, ntg, sg, lane, ss, sr, sf);
 }
+#endif

@@ -795,6 +795,23 @@ not merged at the time), whose `ArthurZ/metal-moe-decode` kernels run the expert
 checkpoint's banks; a 24-token prompt and 128 greedy tokens in a token loop, best of 3, idle GPU,
 load 7; oxinfer on the same release in the same conditions: pp512 1613, tg128 57-63.)
 
+**On an M3 Ultra** (Mac Studio, 80-core GPU without matrix units, 96 GB, macOS 27.2.1, otherwise
+idle, under `caffeinate -d -i -u`; December 9), AtomicChat AD-Q4_K, `inkling2_bench -p 512,2048
+-n 128 -r 3`: the engine compiled its prefill kernels (the half-row GEMMs, grouped expert GEMMs,
+the prefill passes) only for GPUs with matrix units, so prompts ran on the CPU there; they now
+take the SIMD-group builds of the same GEMMs (`MMA_UNITS 0`, as the general prefill plans do on
+these GPUs: half operands, f32 sums, 64-token tiles) and the split attention with its merge
+(`ink_attn`, the flash kernels `ink_fa_*` needing the matrix units). `OXINFER_INKLING_SG_PF=0`
+keeps the CPU prefill. tok/s:
+
+| | pp512 | pp2048 | tg128 |
+|---|---:|---:|---:|
+| before (prefill on the CPU) | 172 | 195 | 80.8 |
+| after | **1167** | **1100** | 80.4 |
+
+From the CLI, a 1693-token chat prompt: 242.5 -> 988.0 tok/s; the greedy reply is the CPU
+prefill's for its first ~30 tokens (half activations against the CPU's, as on the M5).
+
 **transformers' quantized experts against oxinfer's.** Their kernels read the release's layout in
 place: per row, the E2M1 codes (16 bytes per 32 values, one `uint4` per lane, so a SIMD-group reads
 512 contiguous bytes) and the E4M3 scales as `ushort` pairs; oxinfer repacks the NVFP4 experts into

@@ -493,10 +493,11 @@ fn expert_formats() -> Vec<(String, String, &'static str, usize, String)> {
 }
 
 /// The Inkling-2 kernels and their expert instantiations, after the sources they use (the
-/// weight loaders, the decode kernels' matvec templates); with `mma`, the matrix-unit GEMMs and
-/// the prefill kernels too. `OXINFER_INKLING_METAL=FILE` takes the kernels from a file (kernel
-/// work).
-pub(crate) fn shader_src(mma: bool) -> String {
+/// weight loaders, the decode kernels' matvec templates); with `mma`, the half-row GEMMs and the
+/// prefill kernels too, on the matrix units with `units` (and the prefill flash attention, which
+/// needs them), else on SIMD-group matrices (M1-M4). `OXINFER_INKLING_METAL=FILE` takes the
+/// kernels from a file (kernel work).
+pub(crate) fn shader_src(mma: bool, units: bool) -> String {
     let mut s = format!(
         "{}{}{}{}",
         super::SHADER_SRC,
@@ -505,7 +506,12 @@ pub(crate) fn shader_src(mma: bool) -> String {
         super::decode::decode_src()
     );
     if mma {
-        s = format!("#define GTM {}\n#define MMA_UNITS 1\n{s}{}", super::MMA_GTM, super::MMA_SHADER_SRC);
+        s = format!(
+            "#define GTM {}\n#define MMA_UNITS {}\n{s}{}",
+            super::MMA_GTM,
+            units as u32,
+            super::MMA_SHADER_SRC
+        );
     }
     match std::env::var_os("OXINFER_INKLING_METAL").and_then(|f| std::fs::read_to_string(f).ok()) {
         Some(src) => s.push_str(&src),
@@ -1111,8 +1117,9 @@ struct PfPipes {
     kv_ring: Id,
     situ_half: Id,
     combine: Id,
-    /// `ink_fa_f` / `ink_fa_h` / `ink_fa_q`: prefill attention (f32 / f16 / q8 caches).
-    fa: [Id; 3],
+    /// `ink_fa_f` / `ink_fa_h` / `ink_fa_q`: prefill attention (f32 / f16 / q8 caches), on the
+    /// matrix units only.
+    fa: Option<[Id; 3]>,
 }
 
 /// The embedding table on the device: the kernel, the table's addresses (MLX: values, scales,
@@ -1625,8 +1632,10 @@ impl Consts {
 /// The library of [`shader_src`], compiled once per process, and its pipelines by name.
 struct Lib {
     lib: Id,
-    /// With the matrix-unit GEMMs (Metal 4) and the prefill kernels.
+    /// With the half-row GEMMs and the prefill kernels.
     mma: bool,
+    /// The GEMMs on the matrix units (Metal 4), and the prefill flash attention.
+    units: bool,
     pipes: std::sync::Mutex<std::collections::HashMap<String, usize>>,
 }
 unsafe impl Send for Lib {}
@@ -1642,14 +1651,18 @@ fn library(be: &MetalBackend) -> anyhow::Result<&'static Lib> {
             .into_inner_unsafe();
         let msg_str: unsafe extern "C" fn(Id, super::Sel, *const std::ffi::c_char) -> Id = o.msg_send();
         let msg0: Msg0 = o.msg_send();
-        let mma = be.mma().is_some_and(|m| m.units);
-        let src = std::ffi::CString::new(shader_src(mma)).map_err(|e| e.to_string())?;
+        // The half-row GEMMs (and with them the prefill passes) wherever the backend has them:
+        // on the matrix units, or on SIMD-group matrices without them (`OXINFER_INKLING_SG_PF=0`:
+        // prefill on the CPU there, as before).
+        let units = be.mma().is_some_and(|m| m.units);
+        let mma = units || (be.mma().is_some() && !std::env::var("OXINFER_INKLING_SG_PF").is_ok_and(|v| v == "0"));
+        let src = std::ffi::CString::new(shader_src(mma, units)).map_err(|e| e.to_string())?;
         let t0 = std::time::Instant::now();
         let ns = unsafe { msg_str(get_class(c"NSString".as_ptr()), o.sel(c"stringWithUTF8String:"), src.as_ptr()) };
         let new_lib: MsgNewLib = o.msg_send();
         let mut err: Id = std::ptr::null_mut();
         let mut opts: Id = std::ptr::null_mut();
-        if mma {
+        if units {
             let cls = unsafe { get_class(c"MTLCompileOptions".as_ptr()) };
             if !cls.is_null() {
                 opts = unsafe { msg0(msg0(cls, o.sel(c"alloc")), o.sel(c"init")) };
@@ -1676,6 +1689,7 @@ fn library(be: &MetalBackend) -> anyhow::Result<&'static Lib> {
         Ok(Lib {
             lib,
             mma,
+            units,
             pipes: Default::default(),
         })
     });
@@ -2427,7 +2441,10 @@ impl InkMetal {
                 kv_ring: pipe("ink_kv_ring")?,
                 situ_half: pipe("ink_situ_half")?,
                 combine: pipe("ink_combine")?,
-                fa: [pipe("ink_fa_f")?, pipe("ink_fa_h")?, pipe("ink_fa_q")?],
+                fa: match lib.units {
+                    true => Some([pipe("ink_fa_f")?, pipe("ink_fa_h")?, pipe("ink_fa_q")?]),
+                    false => None,
+                },
             }),
             None => None,
         };
@@ -2756,12 +2773,15 @@ impl InkMetal {
         add: bool,
     ) {
         // Few 128-token tiles (narrow outputs): 64- or 32-token ones keep more of the GPU busy.
+        // Without matrix units 64-token ones anyway (the SIMD-group kernels run 128-token tiles
+        // as two of 64, slower; as the decode plans' prefill GEMMs).
         let few = |tm: usize| (n_out / g.pipes[0].1) * t.div_ceil(tm) < 160;
+        let units = self.be.mma().is_some_and(|m| m.units);
         let (tile, tm) = match std::env::var("OXINFER_INKLING_TILE").ok().and_then(|v| v.parse::<usize>().ok()) {
             Some(0) => (0, 128),
             Some(2) => (2, 64),
             Some(_) => (1, 32),
-            None if !few(128) => (0, 128),
+            None if !few(128) && units => (0, 128),
             None if !few(64) => (2, 64),
             None => (1, 32),
         };
@@ -3699,7 +3719,7 @@ impl InkMetal {
         // Prefill passes: flash attention on the matrix units, the merge, sink and gate in it
         // (`ink_fa_*`; a sliding window's keys from its ring and the pass's rows apart).
         let fa = match &self.pfp {
-            Some(pp) if t > MAX_T && (!tmp || pfb.is_some()) && hd == 128 && fa_on() => Some(pp.fa[fi]),
+            Some(PfPipes { fa: Some(fa), .. }) if t > MAX_T && (!tmp || pfb.is_some()) && hd == 128 && fa_on() => Some(fa[fi]),
             _ => None,
         };
         if let Some(pipe) = fa {
@@ -5469,7 +5489,7 @@ mod fa_tests {
     fn flash_attention_matches_splits() {
         let Ok(be) = MetalBackend::new() else { return };
         let lib = library(&be).unwrap();
-        if !lib.mma {
+        if !lib.units {
             return;
         }
         let f = Fns::new(&be);
@@ -5671,7 +5691,7 @@ mod fa_tests {
     fn flash_attention_bench() {
         let Ok(be) = MetalBackend::new() else { return };
         let lib = library(&be).unwrap();
-        if !lib.mma {
+        if !lib.units {
             return;
         }
         let f = Fns::new(&be);
