@@ -220,6 +220,26 @@ google/cellgemma-e4b device=cuda lookup=0 draft=none`, warm, best of 3, tok/s:
 | `quant=q8`, before | 263 | 204 | 41.3 |
 | `quant=q8`, after | **3627** | **1818** | 41.3 |
 
+Measured again later the same day (the same machine and settings): master `b7a08e5` built
+again 2707 / 1617 / 24.0 (`quant=q8` 2813 / 1625 / 41.1), master `50b94ae` 2713 / 1605 / 24.0
+(3570 / 1646 / 41.2): pp512 was bimodal from run to run (2700-3360) and pp4096 11% under the
+rows above, with the same code. Two causes, both for unified memory ([platforms](platforms.md#prompts-on-the-gb10)):
+a step's hidden rows came down into the prompt's freshly allocated buffer, whose pages the
+driver filled at 80 ms per 10 MB (now written first: 3 ms), and the graph (66,826 activation
+floats a token) took the small graphs' 1024-token steps, 7% slower here at 4096 tokens than
+512 (now from 50,000 floats down only). After both:
+
+| | pp512 | pp4096 | tg128 |
+|---|---:|---:|---:|
+| master (`50b94ae`) | 2713 | 1605 | 24.0 |
+| after | **3446** | **1841** | 23.9 |
+| `quant=q8`, master | 3570 | 1646 | 41.2 |
+| `quant=q8`, after | **3605** | **1840** | 41.0 |
+
+(pp512 after: 3350-3590 over five runs.) `pf_check` (2100 tokens, then 32 greedy tokens)
+against the CPU path: 32 of 32 tokens, the top-20 log-probabilities within 1.8e-3 (2.5e-3
+before).
+
 The RTX PRO 6000 above (otherwise idle), the same `parity_bench` settings, tok/s; "scales" is
 master `52d121a` (the rescaling above), "after" master with the residual's add + norm and the
 per-head norms of every token in one launch (`b7a08e5`, above: Gemma 4's sandwich norms ran as a

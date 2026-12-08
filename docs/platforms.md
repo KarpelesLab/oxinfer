@@ -1349,6 +1349,18 @@ every load, which the site's link did not always answer).
   Q4_K_M 13745 / 13986 / 13895 / 13131 -> 13647 / 14734 / 14900 / 14017; Qwen3.5-9B `--quant
   q4` 2433 / 2466 / 2455 / 2354 -> 2429 / 2462 / 2453 / 2386. The 27B with steps of 512 / 1024
   / 2048 (UD-Q3_K_XL at 2048 tokens, the earlier tree): 847 / 829 / 816, so it keeps 512.
+  (Later, December 9: once a step's outputs stopped coming down into unwritten pages, below,
+  the bound became 50,000 floats. pp4096 with 512 / 1024-token steps: Llama-3.2-1B Q4_K_M 16562
+  / 17505 and Qwen3.5-0.8B 11801 / 12812 keep 1024; Qwen3.5-9B bf16 2128 / 2046 and CellGemma
+  1826 / 1711 take 512 again. Graphs with routed experts take 2048-token steps here too, as on
+  discrete cards: [Qwen4](qwen4.md#dgx-spark-gb10), [MiniCPM5](minicpm.md#dgx-spark-gb10).)
+- *A step's outputs into written pages* (December 9, unified memory). A prefill step's hidden
+  rows (and a batched step's) came down with `cuMemcpyDtoH` straight into the caller's buffer,
+  which for a prompt is freshly allocated: the driver filled pages not yet in the page table
+  at about 0.13 GB/s, 79-84 ms for a 1024-token step's 10 MB of CellGemma (3 ms once the pages
+  were written first, as `CudaBackend::dtoh` already did for other downloads). Steps of more
+  than one token now take that path: CellGemma pp512 2707 -> 3578, Qwen4-35B-A3B UD-Q4_K_M
+  1083 -> 1366 (one-token steps reuse their buffers and keep the plain copy).
 - *The delta rule's recurrence with many value heads* (unified memory only). Master's
   recurrence runs a warp per column of a head's state, 32 x 48 blocks of 128 threads for the
   27B on this GPU's 48 SMs. The rule of a 512-token step, by recurrence kernel, Qwen3.5-0.8B

@@ -573,9 +573,6 @@ matvecs 20, the selection 3 / 19, the element-wise ops 12 / 27.
 
 ### DGX Spark (GB10)
 
-(Measured with the grouped experts on `gemmi_K`, which the f16 `gemmhx_K` path above has
-replaced since; not measured again on the GB10.)
-
 One DGX Spark (GB10, sm_121, 121 GiB of unified memory, driver 580.173.02), December 9, the
 machine's cluster server idle (GPU at 0%, GLM not loaded); UD-Q4_K_M, the file in the page cache.
 `parity_bench ... device=cuda lookup=0 draft=none mtp=0`, warm, best of 3, the `ci` profile (no
@@ -621,6 +618,35 @@ the 220 GB/s a kernel streams here leaves about 14 ms. With `--mtp` the code pro
 76 tok/s (3.17 tokens per forward, 86% of the drafts accepted) against 51 without.
 llama.cpp's build on the machine (`6d8a888`, November 27) does not read this file
 (`unknown pre-tokenizer type: 'qwen4'`).
+
+**Again with `gemmhx_K`.** The table above was measured with the grouped experts on `gemmi_K`;
+later the same day, with the f16 `gemmhx_K` path (above), the same machine and settings
+(UD-Q4_K_M, then `:IQ2_S`): "gemmi_K" is master `b7a08e5` (the last tree with the earlier
+grouped path, built again), "master" `50b94ae`, "after" this round's two changes (below), tok/s:
+
+| | pp512 | pp4096 | tg128 |
+|---|---:|---:|---:|
+| UD-Q4_K_M, gemmi_K | 890 | 930 | 52.4 |
+| UD-Q4_K_M, master (`gemmhx_K`) | 1083 | 1147 | 53.7 |
+| UD-Q4_K_M, after | **1366** | **1337** | 53.9 |
+| `:IQ2_S`, gemmi_K | 698 | 745 | 67.8 |
+| `:IQ2_S`, master | 977 | 1088 | 70.4 |
+| `:IQ2_S`, after | **1293** | **1274** | 69.7 |
+
+`gemmhx_K` is no slower here than on the RTX PRO 6000: 1.2-1.5x `gemmi_K`'s prompts. The two
+changes, both for unified memory ([platforms](platforms.md#prompts-on-the-gb10)):
+
+- A step's hidden rows came down into the prompt's freshly allocated buffer, whose pages the
+  driver fills many times slower than written ones (80 ms for 10 MB); steps of more than one
+  token now write the pages first, as the other downloads did: pp512 1083 -> 1366.
+- Graphs with routed experts take 2048-token steps as on discrete cards (they had 512 here):
+  pp4096 1149 -> 1341 (1024: 1266), `:IQ2_S` 1074 -> 1283 (1199), the arena 2.1 GB.
+
+Against the CPU path (`pf_check`, 2100 tokens then 32 greedy tokens): UD-Q4_K_M 31 of 32
+tokens the CPU's either way (KL over the top 20 9.8e-4 after, 1.3e-3 with `gemmi_K`), after
+against `gemmi_K` 32 of 32; `:IQ2_S` 8 of 32 either way (the text splits at the same near tie,
+KL 5.3e-4 after, 4.1e-4 master), after against master 32 of 32. Decoding is unchanged (53.8-54.6
+tok/s alternated with master).
 
 ## Images, server
 

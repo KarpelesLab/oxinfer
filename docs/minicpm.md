@@ -174,9 +174,6 @@ tokens attention over the second 2048-token chunk is a third of that chunk's 760
 
 ### DGX Spark (GB10)
 
-(Measured with the grouped experts on `gemmi_K`, which the f16 `gemmhx_K` path above has
-replaced since; not measured again on the GB10.)
-
 One DGX Spark (GB10, sm_121, unified memory, driver 580.173.02), December 9, the machine's
 cluster server idle (GPU at 0%, GLM not loaded), `parity_bench ... device=cuda lookup=0
 draft=none mtp=0`, warm, best of 3, the `ci` profile (no LTO). Q4_K_M GGUF, tok/s:
@@ -215,6 +212,29 @@ time) go into a prefill plan as the ggml BF16 format (2 bytes a value: tables of
 same device copies), so its prompts take the same grouped GEMMs (`gemmi_30`): 86 -> 1719 /
 2162 tok/s. The last position of the 700-token prompt against the CPU path: KL 1.2e-4 (3.7e-4
 before), the same top token. Decoding (bf16: 4.99 GB a token) is at about 220 GB/s already.
+
+**Again with `gemmhx_K`.** The table above was measured with the grouped experts on `gemmi_K`;
+later the same day, with the f16 `gemmhx_K` path above, the same machine and settings:
+"gemmi_K" is master `b7a08e5` built again, "master" `50b94ae`, "after" this round's two
+changes for unified memory ([Qwen4](qwen4.md#dgx-spark-gb10), [platforms](platforms.md#prompts-on-the-gb10)),
+tok/s:
+
+| | pp512 | pp4096 | tg128 |
+|---|---:|---:|---:|
+| Q4_K_M, gemmi_K | 2252 | 2556 | 102.3 |
+| Q4_K_M, master (`gemmhx_K`) | 3519 | 3992 | 102.6 |
+| Q4_K_M, after | **3455** | **4358** | 102.9 |
+| bf16, gemmi_K | 1684 | 2135 | 44.9 |
+| bf16, master | 2376 | 3188 | 45.0 |
+| bf16, after | **2411** | **3743** | 44.7 |
+
+The f16 GEMMs take 1.4-1.6x `gemmi_K`'s prompts here too. After: graphs with routed experts
+take 2048-token steps on unified memory as on discrete cards (MiniCPM5's 1024 before, through
+the small-graph rule): pp4096 Q4_K_M 4030 -> 4377, bf16 3170 -> 3706 (pp512 is one step either
+way). Against the CPU path (`pf_check`, 2100 tokens then 32 greedy tokens): bf16 32 of 32 tokens
+the CPU's (KL over the top 20 3.9e-5 after, 5.2e-5 with `gemmi_K`); Q4_K_M 8 of 32 either way
+(the same split, KL 3.9e-4 after, 7.1e-4 with `gemmi_K`); after against `gemmi_K` 32 of 32 on
+both.
 
 ## Not done
 

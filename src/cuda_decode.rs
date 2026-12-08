@@ -60,18 +60,20 @@ const PF_MAX_TOKENS: usize = 2048;
 const PF_TOKENS: usize = 512;
 /// On a unified-memory device, the step of a graph whose activations take at most
 /// [`PF_WIDE_FLOATS`] floats per token (`OXINFER_GPU_PLAN_DEBUG=1` prints the figure:
-/// Llama-3.2-1B 29706, Qwen3.5-0.8B 35879, Qwen3.5-9B 79943, Qwen3.8-27B 109671): fewer steps
-/// for the smaller models, whose steps' fixed costs count. Measured on a DGX Spark against
-/// 512-token steps (docs/platforms.md, "Prompts on the GB10"); the 27B was level to 4% slower
-/// with 1024 and stays at 512. Discrete cards keep 512 (not measured there, and their memory is
-/// the model's).
+/// Llama-3.2-1B 29706, Qwen3.5-0.8B 35879, CellGemma 66826, Qwen3.5-9B 79943, Qwen3.8-27B
+/// 109671): fewer steps for the smallest models, whose steps' fixed costs count. Measured on a
+/// DGX Spark against 512-token steps (docs/platforms.md, "Prompts on the GB10"), pp4096:
+/// Llama-3.2-1B 16562 -> 17505, Qwen3.5-0.8B 11801 -> 12812; the larger ones were slower with
+/// 1024 (Qwen3.5-9B 2128 -> 2046, CellGemma 1826 -> 1711; the 27B level to 4% slower) and keep
+/// 512. Discrete cards keep 512 (not measured there, and their memory is the model's).
 const PF_TOKENS_WIDE: usize = 1024;
-const PF_WIDE_FLOATS: usize = 100_000;
+const PF_WIDE_FLOATS: usize = 50_000;
 /// The step of a graph with routed experts (their GEMMs grouped by expert read each expert's
 /// weights once per tile of a step: longer steps fill the tiles), when its arena fits a quarter
-/// of the free VRAM. RTX PRO 6000, pp4096: Qwen4-35B-A3B UD-Q4_K_M 3853 -> 4905 tok/s,
-/// MiniCPM5-15B-A2.5B Q4_K_M 14519 -> 20755 (a dense model, CellGemma: 8329 -> 7753, so only
-/// these).
+/// of the free VRAM ([`super::usable_free`]). RTX PRO 6000, pp4096: Qwen4-35B-A3B UD-Q4_K_M
+/// 3853 -> 4905 tok/s, MiniCPM5-15B-A2.5B Q4_K_M 14519 -> 20755 (a dense model, CellGemma: 8329
+/// -> 7753, so only these). DGX Spark (unified memory), against its 512- / 1024-token steps:
+/// Qwen4 UD-Q4_K_M 1149 -> 1341, MiniCPM5 Q4_K_M 4030 -> 4377, bf16 3170 -> 3706.
 const PF_TOKENS_MOE: usize = 2048;
 /// Tokens per attention launch of a prefill plan (the split partials are kept per token).
 const PF_ATTN: usize = 32;
@@ -1327,9 +1329,10 @@ impl CudaBackend {
     }
 
     /// Compiles `g` as a prefill plan (`Backend::decode_plan_prefill`): steps of up to
-    /// `OXINFER_CUDA_PREFILL_TOKENS` tokens (default 512, or [`PF_TOKENS_WIDE`]; at most
-    /// `tokens`), the matmuls as tensor-core GEMMs over the stored GGUF blocks and every other
-    /// op over all the step's tokens in one launch (attention in batches); bf16 matrices go
+    /// `OXINFER_CUDA_PREFILL_TOKENS` tokens (default 512, or [`PF_TOKENS_MOE`] /
+    /// [`PF_TOKENS_WIDE`]; at most `tokens`), the matmuls as tensor-core GEMMs over the stored
+    /// GGUF blocks and every other op over all the step's tokens in one launch (attention in
+    /// batches); bf16 matrices go
     /// through the ggml BF16 kernels, Q8 and Q4 ones (fast plans only) through `K_OQ8` /
     /// `K_OQ4`. Graphs with affine Q4 weights are declined (their prompts keep the op-by-op
     /// path).
@@ -1340,14 +1343,14 @@ impl CudaBackend {
             .unwrap_or_else(|| {
                 let floats: usize = g.bufs.iter().sum();
                 let moe = g.ops.iter().any(|op| matches!(op, Op::Experts(_)));
-                if super::integrated() && floats <= PF_WIDE_FLOATS {
-                    PF_TOKENS_WIDE
-                } else if moe && !super::integrated() && self.bind() && {
+                if moe && self.bind() && {
                     let (mut free, mut all) = (0usize, 0usize);
                     unsafe { self.cu.cuMemGetInfo_v2(&mut free, &mut all) };
-                    4 * floats * 4 * PF_TOKENS_MOE <= free
+                    4 * floats * 4 * PF_TOKENS_MOE <= super::usable_free(free, all)
                 } {
                     PF_TOKENS_MOE
+                } else if super::integrated() && floats <= PF_WIDE_FLOATS {
+                    PF_TOKENS_WIDE
                 } else {
                     PF_TOKENS
                 }
@@ -5036,8 +5039,17 @@ impl CudaPlan<'_> {
                 return false;
             }
         }
-        // Results down (each copy waits for the kernels before it on the stream).
-        let dtoh = |dst: &mut [f32], src: u64| unsafe { be.cu.cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, src, dst.len() * 4) == 0 };
+        // Results down (each copy waits for the kernels before it on the stream). A step of
+        // several tokens writes the pages of its buffers first on a unified-memory device
+        // (`be.dtoh`): a prompt's freshly allocated outputs filled by the driver took 80 ms for
+        // 10 MB on a DGX Spark, 3 ms written first; one token's reused buffers go straight.
+        let dtoh = |dst: &mut [f32], src: u64| {
+            if b > 1 {
+                be.dtoh(dst, src)
+            } else {
+                unsafe { be.cu.cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, src, dst.len() * 4) == 0 }
+            }
+        };
         let down = |dst: &mut [f32], (p, n, ts): (u64, usize, usize)| -> bool {
             if ts == n {
                 return dtoh(&mut dst[..b * n], p);
@@ -5465,8 +5477,17 @@ impl CudaPlan<'_> {
                 return false;
             }
         }
-        // Results down (each copy waits for the kernels before it on the stream).
-        let dtoh = |dst: &mut [f32], src: u64| unsafe { be.cu.cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, src, dst.len() * 4) == 0 };
+        // Results down (each copy waits for the kernels before it on the stream). A step of
+        // several tokens writes the pages of its buffers first on a unified-memory device
+        // (`be.dtoh`): a prompt's freshly allocated outputs filled by the driver took 80 ms for
+        // 10 MB on a DGX Spark, 3 ms written first; one token's reused buffers go straight.
+        let dtoh = |dst: &mut [f32], src: u64| {
+            if t > 1 {
+                be.dtoh(dst, src)
+            } else {
+                unsafe { be.cu.cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, src, dst.len() * 4) == 0 }
+            }
+        };
         let down = |dst: &mut [f32], (p, n, ts): (u64, usize, usize)| -> bool {
             if t == 1 || ts == n {
                 return dtoh(&mut dst[..t * n], p);
