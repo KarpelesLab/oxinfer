@@ -999,6 +999,11 @@ impl PlanCache {
     /// Plans kept besides the plain model's (the least recently built go first).
     const KEEP: usize = 4;
 
+    /// Whether the plan for `key` was built (or found impossible) already.
+    pub fn has(&self, key: u64) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(k, _)| *k == key)
+    }
+
     /// The plan for `key`, built by `make` the first time (a failure is remembered too).
     pub fn get(&self, key: u64, make: impl FnOnce() -> Option<Box<dyn DecodePlan>>) -> Option<std::sync::Arc<dyn DecodePlan>> {
         let built = || -> Option<SharedPlan> {

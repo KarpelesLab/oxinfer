@@ -2319,10 +2319,7 @@ impl<'a> QwenModel<'a> {
             return None;
         }
         let tokens = prefill_plan_tokens();
-        let key = cap.iter().fold((1u64 << 61) | tokens as u64, |k, &l| {
-            k.wrapping_mul(0x100000001b3).wrapping_add(l as u64 + 1)
-        });
-        self.gpu_plans.get(key, || {
+        self.gpu_plans.get(prefill_plan_key(cap), || {
             let be = crate::gpu::active()?;
             let t0 = crate::clock::Instant::now();
             let plan = self
@@ -2813,7 +2810,9 @@ impl<'a> QwenModel<'a> {
         }
         if t > 1 && gpu {
             let t0 = crate::clock::Instant::now();
-            if self.exp.is_some() && !record && prefill_gpu(t, "plan") {
+            // (Once: each pass took 20-50 ms on Qwen4-35B-A3B for the experts' cache keys.)
+            let built = self.gpu_plans.has(0) && self.gpu_plans.has(prefill_plan_key(&[]));
+            if self.exp.is_some() && !record && !built && prefill_gpu(t, "plan") {
                 // Qwen4-Exp: the prefill plan builds while the decode plan makes the expert
                 // weights resident (most of a first pass's setup).
                 // The routed experts go up while both build their graphs (Qwen4-35B-A3B on an
@@ -3910,6 +3909,14 @@ pub(crate) fn prefill_plan_tokens() -> usize {
         .and_then(|v| v.parse().ok())
         .filter(|&n: &usize| n >= PREFILL_GPU_MIN)
         .unwrap_or(2048)
+}
+
+/// The key of the GPU prefill plan copying out the residual after each of `cap` in the model's
+/// plan cache.
+fn prefill_plan_key(cap: &[usize]) -> u64 {
+    cap.iter().fold((1u64 << 61) | prefill_plan_tokens() as u64, |k, &l| {
+        k.wrapping_mul(0x100000001b3).wrapping_add(l as u64 + 1)
+    })
 }
 
 /// Whether a Qwen4-Exp pass of `t` tokens offloads past the matmuls (`OXINFER_PREFILL_GPU=0`: not).

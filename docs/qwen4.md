@@ -533,9 +533,11 @@ jobs, load average around 100 of 192 threads, the GPU otherwise idle); "before" 
 | UD-Q4_K_M | before | 3557 | 4641 | 165.7 |
 | | QSA attention on the tensor cores | 3722 | 6576 | 167.0 |
 | | routers 8 tokens a weight read | 3834 | 7075 | |
+| | plans' setup once | 5475 | 7844 | 166.5 |
 | GSQ-RCO IQ2_S | before | 3354 | 4624 | 169.2 |
 | | QSA attention on the tensor cores | 3511 | 6132 | 168.4 |
 | | routers 8 tokens a weight read | 3540 | 6171 | |
+| | plans' setup once | 5072 | 7138 | 164.8 |
 
 Where a 2048-token prompt step went before (`OXINFER_CUDA_DECODE_TRACE=2`; `=3` now sums the
 device time per matvec shape too, and the step's line counts its launches), UD-Q4_K_M, the
@@ -563,6 +565,11 @@ matvecs 20, the selection 3 / 19, the element-wise ops 12 / 27.
   8 tokens) reads each chunk once for 8, each token's sums in the one-token kernel's order: the
   prompt's logits are the same bits (`pf_check` at 600 and 2100 tokens). 19 -> 8.4 ms a
   2048-token step.
+- **The plans' setup once.** Every prompt chunk of more than one token ran the first pass's
+  setup again (the prefill and decode plans looked up on threads, and the routed experts' bulk
+  upload checking each expert matrix against the device's weight cache, `weight_key` sampling
+  its bytes): 40-60 ms of host time a chunk, about a third of a 512-token prompt. It now runs while either plan is still to be
+  built (`PlanCache::has`).
 
 ### DGX Spark (GB10)
 
