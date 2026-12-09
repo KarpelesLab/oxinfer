@@ -135,6 +135,13 @@ impl<'m, 'a> Tr<'m, 'a> {
             bail!("--device cuda: this build has no CUDA backend")
         }
     }
+    /// MoE routing held for finite differences (CPU only: CUDA refuses MoE models).
+    fn routing(&self, mode: Routing) {
+        #[allow(irrefutable_let_patterns)]
+        if let Tr::Cpu(t) = self {
+            t.routing(mode);
+        }
+    }
     fn passes(&self) -> &dyn Passes {
         match self {
             Tr::Cpu(t) => t,
@@ -388,8 +395,8 @@ fn main() -> Result<()> {
                 .modules()
                 .map(|(l, n, a, b)| (l, n.to_string(), a.to_vec(), b.to_vec()))
                 .collect();
-            let tr = Tr::new(&m, ad.first_layer(), gpu)?;
-            let tr = tr.passes();
+            let trn = Tr::new(&m, ad.first_layer(), gpu)?;
+            let tr = trn.passes();
             let t = text_tokens(len)?;
             let ep = Episode::new("fd", t[..len / 2].to_vec(), t[len / 2..].to_vec(), 1.0);
             let obj = Objective::new(4.0);
@@ -400,7 +407,7 @@ fn main() -> Result<()> {
             // MoE: the shifted passes choose the experts the unshifted one chose.
             let fixed = flag("--fixed-routing");
             if fixed {
-                tr.routing(Routing::Record);
+                trn.routing(Routing::Record);
                 tr.episode(Some(&ad), &ep, obj, None)?;
             }
             let (mut worst, mut sum, mut n) = (0f64, 0f64, 0);
@@ -428,7 +435,7 @@ fn main() -> Result<()> {
                             a2.set_module(*l, name, a, &p)?;
                         }
                         if fixed {
-                            tr.routing(Routing::Replay);
+                            trn.routing(Routing::Replay);
                         }
                         tr.episode(Some(&a2), &ep, obj, None)
                     };
