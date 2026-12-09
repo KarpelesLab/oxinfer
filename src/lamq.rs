@@ -678,9 +678,6 @@ pub struct Pack {
     ple: Option<Arc<PleTable>>,
 }
 
-/// Router mode names a pack declares, the first being the default (for messages and the CLI).
-pub const ROUTER_MODES: &[&str] = &["stock", "fast"];
-
 impl Pack {
     /// Opens the pack in `dir` (the weights mapped, not read).
     pub fn open(dir: &Path) -> Result<Self> {

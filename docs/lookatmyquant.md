@@ -50,7 +50,8 @@ ports:
   weight's Hadamard fold ([`crate::hadamard`]). The few `nvfp4r` linears (E2M1 values, E4M3
   scales per 16, rotated per block of 16) are decoded to f32 at load (12 MB here).
   `stage4_row_scale.*` multiplies the row scales; the distillation's rank-16 adapters
-  (`lora.<layer>.<module>.{A,B}`, 28 MB) are attached as always-on LoRA updates.
+  (`lora.<layer>.<module>.{A,B}` on the attention, Gated DeltaNet and shared-expert linears,
+  about 28 MB by the card) are attached as always-on LoRA updates.
 - **Embedding and head** (`embed_packed`, `head_packed`): 12 row buckets each (bf16, lm8,
   lm6 / lm5, rtr4, rtr3, rtr2), each with its own input signs; the head's logits are computed per
   bucket and put back in vocabulary order.
@@ -160,11 +161,25 @@ layer metadata):
 | Repository | format | Status |
 |---|---|---|
 | `-3.5-10.6GB` | split, routers `stock` / `fast`; dense lm5-lm8, rtr3-rtr4, nvfp4r; experts rtr2-rtr4 | run (above) |
-| `-11.4GB` | whole (`qwen4-packed-1`, 9.7 GB of experts in memory), the split's source | run (below) |
+| `-11.4GB` (18.45 GB) | whole (`qwen4-packed-1`: all 10240 experts in memory, 9.7 GB of them), the split's source | run on the CPU, see below |
+| `-19.1GB` (26.1 GB) | whole, 16.9 GB of experts; experts also lm5-lm8 and nvfp4r (their gate/up or down as E2M1 with E4M3 scales per 16, read from the unrotated input through a rotation of 16) | run on the CPU, see below |
 | `-14.7GB` | whole; experts rtr3-rtr4 | not run |
-| `-19.1GB` | whole; experts also lm5-lm8 and nvfp4r | not run |
 | `-5.3-13.5GB` | split, four router modes; experts rtr3-rtr4 | not run |
 | `-drafter` (EAGLE-3) | a draft model for LookAtMyQuant's runtime | not supported |
+
+The two whole builds against the reference, as above (teacher-forced, 512 tokens, the last of
+every 8; KL mean / max, argmax), and their speed on the M3 Ultra's CPU (the story prompt, 128
+greedy tokens, prompt lookup off, two runs):
+
+| | prose | code | the reference against itself, prose | decoding |
+|---|---|---|---|---|
+| `-11.4GB` | 1.30e-2 / 0.10, 63/64 | 8.4e-4 / 1.5e-2, 64/64 | | 20.0, 20.7 tok/s |
+| `-19.1GB` | 3.03e-2 / 0.54, 62/64 (against the reference one token at a time: 2.60e-2 / 0.36, 62/64) | 2.49e-3 / 7.9e-2, 64/64 | 2.88e-2 / 0.21, 60/64 | 21.5, 22.0 tok/s |
+
+The 19.1GB build moves more between the reference's own two ways of feeding the same tokens
+than the others do, and oxinfer is within that. A whole build keeps its experts mapped: the
+11.4GB build's peak resident set was 7.55 GB after 128 tokens (footprint 1.26 GB), the pages
+of the experts touched so far.
 
 ## Tools
 

@@ -458,8 +458,8 @@ fn usage() -> ! {
          \x20                      GGUF, UD-Q4_K_M by default); none runs the base\n\
          \x20 --loop-depth N       passes over the loop's layers (default 3, the adapter's; 1 = the base)\n\
          \x20 --loop-cd OMEGA      LoopCD-Hidden: push the last pass away from the first (default 0: off)\n\
-         \x20 --router-mode MODE   LookAtMyQuant split checkpoints: the experts' router set, stock\n\
-         \x20                      (default) or fast (fewer cold experts read from storage, less accurate)\n\
+         \x20 --router-mode MODE   LookAtMyQuant split checkpoints: the experts' router set, one its manifest\n\
+         \x20                      lists (3.5-10.6GB: stock, the default, or fast: fewer cold experts read)\n\
          \x20 --cold-cache-mb N    LookAtMyQuant split checkpoints: cache of cold experts (default 256)\n\
          \x20 --cache-dir DIR      where fetched models are cached\n\
          \x20 --offline            with any command: ask no hub, repo ids load from the cache or fail\n\
