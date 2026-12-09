@@ -1138,6 +1138,62 @@ GEMM(gemm_F32, F32W2, MK_GG(F32W2)) GG(F16) GG(Q4_1) GG(Q5_0) GG(Q5_1)
 GG(Q4_0) GG(IQ4_NL) GG(Q8_0) GG(Q4_K) GG(Q5_K) GG(Q6_K) GG(Q3_K) GG(Q2_K) GG(IQ4_XS)
 GG(IQ2_XXS) GG(IQ2_XS) GG(IQ2_S) GG(IQ3_XXS) GG(IQ3_S) GG(IQ1_S) GG(IQ1_M) GG(MXFP4)
 GG(Q2_0) GG(PQ2_0) GG(PTQ1_0)
+// LookAtMyQuant table codes (`crate::lamq`): rows of n_in codes (rb bytes); the row scales then
+// the table at s_off floats of the scales buffer (n_out scales, then 16 to 4096 values). K is the
+// trellis width (rtr1-4: weight c is the 12-bit window at bit (n - 1 - c) K of the row's
+// little-endian bit stream, zero past its end) or 100 + bits for the Lloyd-Max codes (lm4: low
+// nibble first; lm5: a bit stream from bit 0; lm6: four in three bytes; lm8: a byte each).
+template <uint K> struct LamqW { device const uchar* q; device const float* sc; device const float* tab; uint rb; uint n; };
+inline uint lq_rd3(device const uchar* r, uint o, uint rb) {
+    uint v = 0;
+    if (o < rb) v = uint(r[o]);
+    if (o + 1 < rb) v |= uint(r[o + 1]) << 8;
+    if (o + 2 < rb) v |= uint(r[o + 2]) << 16;
+    return v;
+}
+template <uint K> inline void load(LamqW<K> w, uint row, uint b, thread float4* out) {
+    device const uchar* r = w.q + (ulong)row * w.rb;
+    float v[32];
+    if (K <= 4) {
+        for (uint i = 0; i < 32; i++) {
+            uint bp = (w.n - 1 - (b * 32 + i)) * K;
+            v[i] = w.tab[(lq_rd3(r, bp >> 3, w.rb) >> (bp & 7)) & 4095u];
+        }
+    } else if (K == 108) {
+        for (uint i = 0; i < 32; i++) v[i] = w.tab[r[b * 32 + i]];
+    } else if (K == 104) {
+        for (uint i = 0; i < 16; i++) {
+            uint c = r[b * 16 + i];
+            v[2 * i] = w.tab[c & 15u];
+            v[2 * i + 1] = w.tab[c >> 4];
+        }
+    } else if (K == 106) {
+        for (uint j = 0; j < 8; j++) {
+            uint t = lq_rd3(r, b * 24 + 3 * j, w.rb);
+            for (uint q = 0; q < 4; q++) v[4 * j + q] = w.tab[(t >> (6 * q)) & 63u];
+        }
+    } else {
+        for (uint i = 0; i < 32; i++) {
+            uint bp = 5 * (b * 32 + i);
+            v[i] = w.tab[(lq_rd3(r, bp >> 3, w.rb) >> (bp & 7)) & 31u];
+        }
+    }
+    float s = w.sc[row];
+    for (uint i = 0; i < 8; i++) out[i] = float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]) * s;
+}
+#define MK_LQ(K, BITS) LamqW<K>{ (device const uchar*)qb + p.w_off, (device const float*)sb + p.s_off, (device const float*)sb + p.s_off + p.n_out, p.n_in * BITS / 8, p.n_in }
+#define MK_LQ_RTR1 MK_LQ(1, 1)
+#define MK_LQ_RTR2 MK_LQ(2, 2)
+#define MK_LQ_RTR3 MK_LQ(3, 3)
+#define MK_LQ_RTR4 MK_LQ(4, 4)
+#define MK_LQ_LM4 MK_LQ(104, 4)
+#define MK_LQ_LM5 MK_LQ(105, 5)
+#define MK_LQ_LM6 MK_LQ(106, 6)
+#define MK_LQ_LM8 MK_LQ(108, 8)
+GEMM(gemm_LAMQ_RTR1, LamqW<1>, MK_LQ_RTR1) GEMM(gemm_LAMQ_RTR2, LamqW<2>, MK_LQ_RTR2)
+GEMM(gemm_LAMQ_RTR3, LamqW<3>, MK_LQ_RTR3) GEMM(gemm_LAMQ_RTR4, LamqW<4>, MK_LQ_RTR4)
+GEMM(gemm_LAMQ_LM4, LamqW<104>, MK_LQ_LM4) GEMM(gemm_LAMQ_LM5, LamqW<105>, MK_LQ_LM5)
+GEMM(gemm_LAMQ_LM6, LamqW<106>, MK_LQ_LM6) GEMM(gemm_LAMQ_LM8, LamqW<108>, MK_LQ_LM8)
 "#;
 
 /// GEMMs on the matrix units of M5 / A19 GPU cores (Metal 4 tensor operations, `matmul2d` from
@@ -2178,6 +2234,29 @@ const GGUF_GPU_TYPES: [GgmlType; 24] = [
     GgmlType::PTQ1_0,
 ];
 
+/// LookAtMyQuant table-code types (`crate::lamq`) with a Metal GEMM (`gemm_LAMQ_*` in
+/// `GGUF_SHADER_SRC`, prompt passes only: they have no decode matvec or matrix-unit GEMM).
+const LAMQ_GPU_TYPES: [GgmlType; 8] = [
+    GgmlType::LM4,
+    GgmlType::LM5,
+    GgmlType::LM6,
+    GgmlType::LM8,
+    GgmlType::RTR1,
+    GgmlType::RTR2,
+    GgmlType::RTR3,
+    GgmlType::RTR4,
+];
+
+/// Whether a LookAtMyQuant matrix carries what `gemm_LAMQ_*` reads: its row scales then its
+/// table as block scales.
+fn lamq_ok(m: &crate::ggml::GgufMatrix) -> bool {
+    m.kind.is_lamq()
+        && !m.x4
+        && m.block_scales
+            .as_ref()
+            .is_some_and(|b| b.e8m0.is_none() && b.s.len() == m.n_out + crate::lamq::table_len(m.kind))
+}
+
 /// GGUF types with a matrix-unit GEMM (`mma_<TYPE>` / `mmag_<TYPE>` in `MMA_SHADER_SRC`): all but
 /// F32, whose values would lose precision as half, and MXFP4 / NVFP4 (which have the GEMMs but
 /// no decode matvec, so they are not in [`GGUF_GPU_TYPES`]; NVFP4, with its tensor-wide factor,
@@ -2984,6 +3063,7 @@ impl MetalBackend {
         let gguf_pipes = GGUF_GPU_TYPES
             .iter()
             .chain(&[GgmlType::F8E4M3, GgmlType::MXFP4, GgmlType::NVFP4])
+            .chain(&LAMQ_GPU_TYPES)
             .map(|&k| Ok((k, pipeline(&CString::new(format!("gemm_{}", k.name()))?)?)))
             .collect::<Result<Vec<_>>>()?;
         let group_stats = pipeline(c"group_stats")?;
@@ -4495,7 +4575,7 @@ impl Backend for MetalBackend {
         let mw = match w {
             WeightRef::Gguf(m) => {
                 self.gguf_pipe(m.kind)?;
-                if !fp8_ok(m) {
+                if !fp8_ok(m) && !lamq_ok(m) {
                     return None;
                 }
                 MetalWeight {
@@ -5736,6 +5816,39 @@ mod tests {
             assert!(be.matmul_mma(&x, t, n_in, &mut jobs) == Some(true));
             let e = row_err(&y, &cpu(w, n_out, n_in, &x, t), n_out);
             assert!(e < 3e-3, "relative error {e}");
+        }
+    }
+
+    /// LookAtMyQuant table codes (`gemm_LAMQ_*`, the generic GEMMs' prompt path) against the
+    /// CPU's decoded rows, every kind, partial token tiles included.
+    #[test]
+    fn lamq_matmul_matches_cpu() {
+        let Some(be) = backend() else { return };
+        let (n_out, n_in) = (128, 256);
+        let mut seed = 5;
+        for kind in LAMQ_GPU_TYPES {
+            let mut codes = crate::quant::PageVec::<u8>::zeroed(n_out * kind.row_bytes(n_in));
+            for b in codes.iter_mut() {
+                *b = (rnd(&mut seed).to_bits() >> 9) as u8;
+            }
+            let scales: Vec<f32> = (0..n_out).map(|_| 0.5 + rnd(&mut seed)).collect();
+            let table: Vec<f32> = (0..crate::lamq::table_len(kind)).map(|_| 2.0 * rnd(&mut seed)).collect();
+            let m = crate::lamq::matrix(kind, codes.into(), &scales, &table, n_out, n_in).unwrap();
+            let w = WeightRef::Gguf(&m);
+            for t in [37, 70] {
+                let x = input(t, n_in, &mut seed);
+                let dev = be.upload(&w, n_out, n_in).unwrap();
+                let mut y = vec![0f32; t * n_out];
+                let mut jobs = [Job {
+                    w: WeightRef::Gguf(&m),
+                    dev: &dev,
+                    n_out,
+                    y: &mut y,
+                }];
+                assert!(be.matmul(&x, t, n_in, &mut jobs), "{kind}: matmul declined");
+                let e = row_err(&y, &cpu(&w, n_out, n_in, &x, t), n_out);
+                assert!(e < 1e-4, "{kind}, {t} tokens: relative error {e}");
+            }
         }
     }
 

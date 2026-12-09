@@ -1058,10 +1058,51 @@ fn linear_multi_folded(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &
             Some(f) => {
                 xf.resize(t * n_in, 0f32);
                 f.apply(&x[..t * n_in], n_in, &mut xf);
-                linear_multi_cpu(&mut sub, n_in, &xf, t);
+                linear_multi_lamq_device(&mut sub, n_in, &xf, t);
             }
             None => linear_multi_base(&mut sub, n_in, x, t),
         }
+    }
+}
+
+/// The jobs of one Hadamard fold over its transformed input `xf`: LookAtMyQuant weights (whose
+/// rotation is part of their format, see [`crate::lamq`]) on the accelerator when it wants the
+/// op (prompt passes), everything else on the CPU.
+fn linear_multi_lamq_device(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, xf: &[f32], t: usize) {
+    let be = crate::gpu::active();
+    let mut rest: Vec<(&Lin, usize, &mut [f32])> = Vec::with_capacity(jobs.len());
+    let mut gpu: Vec<crate::gpu::Job> = Vec::new();
+    let mut gpu_meta: Vec<(&Lin, usize)> = Vec::new();
+    for (l, n, y) in jobs.iter_mut() {
+        let dev = match (be, &l.w) {
+            (Some(b), Weight::Gguf(m)) if m.kind.is_lamq() && l.active_lora().is_none() && b.wants(*n, n_in, t) => {
+                l.device_weight_unfolded(*n, n_in)
+            }
+            _ => None,
+        };
+        match dev {
+            Some(dev) => {
+                gpu.push(crate::gpu::Job {
+                    w: l.as_ref(),
+                    dev,
+                    n_out: *n,
+                    y,
+                });
+                gpu_meta.push((*l, *n));
+            }
+            None => rest.push((*l, *n, &mut **y)),
+        }
+    }
+    if !gpu.is_empty() {
+        let _timer = prof::start(Cat::Matmul);
+        if !be.unwrap().matmul(xf, t, n_in, &mut gpu) {
+            for (job, (l, n)) in gpu.into_iter().zip(gpu_meta) {
+                rest.push((l, n, job.y));
+            }
+        }
+    }
+    if !rest.is_empty() {
+        linear_multi_cpu(&mut rest, n_in, xf, t);
     }
 }
 

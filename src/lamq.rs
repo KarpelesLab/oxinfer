@@ -1222,6 +1222,18 @@ impl Head<'_> {
 
 // ----------------------------------------------------------------------------- experts
 
+/// A buffer handed to the tasks of a parallel region (each task its own buffer).
+#[derive(Clone, Copy)]
+struct SyncPtr(*mut f32);
+unsafe impl Send for SyncPtr {}
+unsafe impl Sync for SyncPtr {}
+
+impl SyncPtr {
+    fn get(self) -> *mut f32 {
+        self.0
+    }
+}
+
 /// One side of an expert (gate/up or down): its weights, input and output rotations.
 type Side<'a> = (Lin<'a>, Option<Arc<Fold>>, Option<Arc<Fold>>);
 
@@ -1268,26 +1280,22 @@ impl<'a> Held<'_, 'a> {
     }
 }
 
-/// `y = W x` for each expert of a stage: the decode kernel in one parallel region for the experts
-/// with few tokens, the f32 path's GEMM for the others. `xs[i]` (`[n_i, n_in]`) and `ys[i]`
-/// (`[n_i, n_out]`) are expert `i`'s input and output.
+/// `y = W x` for each expert of a stage, all in one parallel region of the decode kernel (each
+/// row decoded once for all the expert's tokens). `xs[i]` (`[n_i, n_in]`) and `ys[i]` (`[n_i,
+/// n_out]`) are expert `i`'s input and output.
 fn expert_stage(lins: &[&Lin], xs: &[&[f32]], ns: &[usize], ys: &mut [Vec<f32>], n_out: usize, n_in: usize) {
     let mut jobs = Vec::with_capacity(lins.len());
     for (i, l) in lins.iter().enumerate() {
         let crate::model::Weight::Gguf(m) = &l.w else {
             unreachable!("LookAtMyQuant experts are table-code matrices")
         };
-        assert!(ys[i].len() >= ns[i] * n_out && xs[i].len() >= ns[i] * n_in);
-        if ns[i] <= DECODE_MAX_T {
-            jobs.push(Job {
-                m,
-                x: xs[i],
-                t: ns[i],
-                y: ys[i].as_mut_ptr(),
-            });
-        } else {
-            crate::model::linear(l, n_out, n_in, xs[i], ns[i], &mut ys[i]);
-        }
+        assert!(ys[i].len() >= ns[i] * n_out && xs[i].len() >= ns[i] * n_in && m.n_out == n_out && m.n_in == n_in);
+        jobs.push(Job {
+            m,
+            x: xs[i],
+            t: ns[i],
+            y: ys[i].as_mut_ptr(),
+        });
     }
     // SAFETY: each output has `n_i * n_out` floats (checked) and is its job's alone.
     unsafe { run_jobs(&jobs) };
@@ -1340,33 +1348,58 @@ impl Experts<'_> {
         let mut g: Vec<Vec<f32>> = ns.iter().map(|&n| vec![0f32; n * 2 * mi]).collect();
         let gu: Vec<&Lin> = ws.iter().map(|w| &w.gu).collect();
         expert_stage(&gu, &xs, &ns, &mut g, 2 * mi, h);
-        // Output rotation, SiLU gate, the down projection's input rotation.
-        let mut ar: Vec<Vec<f32>> = Vec::with_capacity(ws.len());
-        for (w, gi) in ws.iter().zip(g.iter_mut()) {
-            if let Some(f) = &w.gu_out {
-                gi.chunks_mut(2 * mi).for_each(|r| f.unfold(r));
-            }
-            let n = gi.len() / (2 * mi);
-            let mut a = vec![0f32; n * mi];
-            for (arow, grow) in a.chunks_mut(mi).zip(gi.chunks(2 * mi)) {
-                let (gg, uu) = grow.split_at(mi);
-                for ((o, &gv), &uv) in arow.iter_mut().zip(gg).zip(uu) {
-                    *o = gv / (1.0 + (-gv).exp()) * uv;
+        // Output rotation, SiLU gate, the down projection's input rotation: a task per expert
+        // when there are rows enough to share (prompts), else on this thread.
+        let par = ns.iter().sum::<usize>() > 32;
+        let mut ar: Vec<Vec<f32>> = ns.iter().map(|&n| vec![0f32; n * mi]).collect();
+        {
+            let gp: Vec<SyncPtr> = g.iter_mut().map(|v| SyncPtr(v.as_mut_ptr())).collect();
+            let ap: Vec<SyncPtr> = ar.iter_mut().map(|v| SyncPtr(v.as_mut_ptr())).collect();
+            let run = |i: usize| {
+                let (w, n) = (ws[i], ns[i]);
+                // SAFETY: task i alone touches expert i's buffers, which outlive the region.
+                let gi = unsafe { std::slice::from_raw_parts_mut(gp[i].get(), n * 2 * mi) };
+                let ai = unsafe { std::slice::from_raw_parts_mut(ap[i].get(), n * mi) };
+                if let Some(f) = &w.gu_out {
+                    gi.chunks_mut(2 * mi).for_each(|r| f.unfold(r));
                 }
+                let mut a = vec![0f32; n * mi];
+                for (arow, grow) in a.chunks_mut(mi).zip(gi.chunks(2 * mi)) {
+                    let (gg, uu) = grow.split_at(mi);
+                    for ((o, &gv), &uv) in arow.iter_mut().zip(gg).zip(uu) {
+                        *o = gv / (1.0 + (-gv).exp()) * uv;
+                    }
+                }
+                w.dn_in.apply(&a, mi, ai);
+            };
+            if par {
+                crate::pool::run(ws.len(), &run);
+            } else {
+                (0..ws.len()).for_each(run);
             }
-            let mut r = vec![0f32; n * mi];
-            w.dn_in.apply(&a, mi, &mut r);
-            ar.push(r);
         }
         drop(g);
         let mut d: Vec<Vec<f32>> = ns.iter().map(|&n| vec![0f32; n * h]).collect();
         let dn: Vec<&Lin> = ws.iter().map(|w| &w.dn).collect();
         let xs: Vec<&[f32]> = ar.iter().map(|v| &v[..]).collect();
         expert_stage(&dn, &xs, &ns, &mut d, h, mi);
-        for ((w, tk), di) in ws.iter().zip(&toks).zip(d.iter_mut()) {
-            if let Some(f) = &w.dn_out {
-                di.chunks_mut(h).for_each(|r| f.unfold(r));
+        {
+            let dp: Vec<SyncPtr> = d.iter_mut().map(|v| SyncPtr(v.as_mut_ptr())).collect();
+            let run = |i: usize| {
+                if let Some(f) = &ws[i].dn_out {
+                    // SAFETY: task i alone touches expert i's output.
+                    let di = unsafe { std::slice::from_raw_parts_mut(dp[i].get(), ns[i] * h) };
+                    di.chunks_mut(h).for_each(|r| f.unfold(r));
+                }
+            };
+            if par {
+                crate::pool::run(ws.len(), &run);
+            } else {
+                (0..ws.len()).for_each(run);
             }
+        }
+        // The weighted sum, in the experts' order (the same bits whatever ran in parallel).
+        for (tk, di) in toks.iter().zip(&d) {
             for (&(ti, wt), dr) in tk.iter().zip(di.chunks(h)) {
                 for (o, &v) in y[ti * h..(ti + 1) * h].iter_mut().zip(dr) {
                     *o += wt * v;
@@ -1695,6 +1728,10 @@ pub struct PleTable {
     n_buckets: usize,
     buckets: Vec<PleBucket>,
     tables: HashMap<GgmlType, Vec<f32>>,
+    /// The index's per-block counts (`[blocks, buckets]`: the rows of each bucket before the
+    /// block), in memory (3.3 MB for the published table); the per-row bucket bytes stay in the
+    /// file.
+    prefix: Vec<u32>,
     reads: std::sync::atomic::AtomicU64,
 }
 
@@ -1765,6 +1802,9 @@ impl PleTable {
         if idx.metadata()?.len() < want {
             bail!("ple_ngram_index.bin: {} bytes, {want} expected", idx.metadata()?.len());
         }
+        let mut pb = vec![0u8; 4 * n_blk * meta.n_buckets];
+        pread(&idx, &mut pb, meta.num_rows as u64)?;
+        let prefix = pb.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         Ok(PleTable {
             bin: std::fs::File::open(dir.join("ple_ngram.bin"))?,
             idx,
@@ -1774,6 +1814,7 @@ impl PleTable {
             n_buckets: meta.n_buckets,
             buckets,
             tables: tables.clone(),
+            prefix,
             reads: Default::default(),
         })
     }
@@ -1801,16 +1842,18 @@ impl PleTable {
         let bi = r / self.block_rows;
         let start = bi * self.block_rows;
         // The bucket of `r` and how many rows of that bucket come before it in its block.
-        let mut blk = vec![0u8; r - start + 1];
-        pread(&self.idx, &mut blk, start as u64)?;
+        let mut blk = [0u8; 4096];
+        let blk = match blk.get_mut(..r - start + 1) {
+            Some(b) => b,
+            None => &mut vec![0u8; r - start + 1][..],
+        };
+        pread(&self.idx, blk, start as u64)?;
         let kb = blk[r - start] as usize;
         if kb >= self.n_buckets {
             bail!("n-gram row {r}: bucket {kb}");
         }
         let prev = blk[..r - start].iter().filter(|&&b| b as usize == kb).count();
-        let mut p4 = [0u8; 4];
-        pread(&self.idx, &mut p4, (self.num_rows + 4 * (bi * self.n_buckets + kb)) as u64)?;
-        let loc = u32::from_le_bytes(p4) as usize + prev;
+        let loc = self.prefix[bi * self.n_buckets + kb] as usize + prev;
         let b = &self.buckets[kb];
         match &b.fmt {
             PleFmt::Zero => out.fill(0.0),
