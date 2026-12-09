@@ -1100,6 +1100,7 @@ type Layout = fn(names: &[&str]) -> Option<Vec<String>>;
 /// member's) and a load from the command line take the same files. A family whose loader calls
 /// [`resolve_files`] with names of its own belongs here.
 const LAYOUTS: &[Layout] = &[
+    crate::lamq::repo_files,
     crate::voice_isolator::repo_files,
     crate::ocria::repo_files,
     crate::zonos::repo_files,
@@ -1761,6 +1762,44 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(got, ["config.json", "tokenizer.json", "model.safetensors"]);
+    }
+
+    /// LookAtMyQuant packs (shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB): every file
+    /// but the card, the cold experts and the n-gram table included.
+    #[test]
+    fn lamq_pack() {
+        let got = files_of(&[
+            ".gitattributes",
+            "README.md",
+            "config.json",
+            "embed_meta.json",
+            "embed_packed.safetensors",
+            "layer_00_cold.bin",
+            "layer_00_meta.json",
+            "layer_00_packed.safetensors",
+            "luts.safetensors",
+            "manifest.json",
+            "ple_ngram.bin",
+            "steering.safetensors",
+            "tokenizer.json",
+        ])
+        .unwrap();
+        assert_eq!(
+            got,
+            [
+                "config.json",
+                "embed_meta.json",
+                "embed_packed.safetensors",
+                "layer_00_cold.bin",
+                "layer_00_meta.json",
+                "layer_00_packed.safetensors",
+                "luts.safetensors",
+                "manifest.json",
+                "ple_ngram.bin",
+                "steering.safetensors",
+                "tokenizer.json"
+            ]
+        );
     }
 
     #[test]

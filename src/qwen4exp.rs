@@ -2439,6 +2439,10 @@ pub fn is_model_type(mt: &str) -> bool {
 /// Whether a Qwen4-Exp checkpoint is too big to hold in memory: its weights other than the n-gram
 /// table over 75% of RAM (the table is read from storage as used).
 pub fn too_big(path: &std::path::Path) -> bool {
+    // A LookAtMyQuant pack keeps its hot weights and reads the rest itself: never streamed.
+    if crate::lamq::is_pack(path) {
+        return false;
+    }
     let bytes = crate::safetensors::checkpoint_bytes(path).saturating_sub(ngram_table_bytes(path));
     crate::platform::total_memory().is_some_and(|m| bytes as f64 > 0.75 * m as f64) || !crate::platform::fits_in_memory(bytes)
 }

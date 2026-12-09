@@ -243,6 +243,8 @@ impl QwenMmConfig {
                 }
                 _ => Ok(None),
             },
+            // (A LookAtMyQuant pack keeps the config's vision tower settings but not its weights.)
+            Mmproj::Auto if crate::lamq::is_pack(model) => Ok(None),
             Mmproj::Auto if model.is_dir() => Self::load(model),
             Mmproj::Auto => Ok(None),
         }
