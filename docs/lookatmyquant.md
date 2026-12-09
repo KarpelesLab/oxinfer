@@ -13,9 +13,11 @@ reads it as it is (nothing re-quantized, nothing converted):
 ./target/release/oxinfer serve --model shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB
 ```
 
-Text, thinking and tool calls as [Qwen4](qwen4.md)'s chat format (the checkpoint's
-`tokenizer.json` and template; the prompt ids are the reference runtime's, below). No images
-(the pack has no vision tower) and no MTP layer.
+Text and thinking (`--think`) in [Qwen4](qwen4.md)'s chat format, the checkpoint's
+`tokenizer.json` and template (the prompt ids are the reference runtime's, below); tool calls go
+through the same format but were not exercised on this pack. `oxinfer serve` was checked with
+the pack as a model with `router_mode=fast` (a chat completion). No images (the pack has no
+vision tower) and no MTP layer.
 
 ## Options
 
@@ -92,9 +94,9 @@ one token at a time; KL over the whole vocabulary, mean / max, and argmax agreem
 | pair | prose (`docs/sessions.md`) | code (`src/b64.rs`) |
 |---|---|---|
 | oxinfer (passes of 8) vs the reference (passes of 8) | 1.16e-2 / 6.5e-2, 63/64 | 1.08e-3 / 4.1e-2, 64/64 |
-| oxinfer (passes of 8) vs the reference (one token at a time) | | 7.3e-4 / 1.4e-2, 64/64 |
+| oxinfer (passes of 8) vs the reference (one token at a time) | 1.25e-2 / 9.2e-2, 63/64 | 7.3e-4 / 1.4e-2, 64/64 |
 | the reference against itself (passes of 8 vs one token) | 9.7e-3 / 8.2e-2, 62/64 | 1.1e-3 / 2.7e-2, 64/64 |
-| oxinfer against itself (one token vs passes of 8) | 5.0e-3 / 4.0e-2, 62/64 | |
+| oxinfer against itself (one token vs passes of 8) | 5.0e-3 / 4.0e-2, 62/64 | 9.0e-4 / 3.5e-2, 64/64 |
 
 oxinfer is as close to the reference as the reference is to itself with the same tokens fed
 differently (it computes in bf16 and f16 where oxinfer keeps f32).
@@ -110,17 +112,24 @@ Greedy, the chat prompts without a system prompt, 128 tokens after the prompt
 
 ## Speed and memory
 
-Mac Studio M3 Ultra (32 cores, macOS 27.2.1), the files in the page cache, builds without LTO,
-128-200 greedy tokens, prompt lookup on unless said:
+Mac Studio M3 Ultra (32 cores, macOS 27.2.1), the files in the page cache, builds without LTO;
+128 greedy tokens after the chat prompts above, prompt lookup off, two runs each:
 
 | | CPU (`--device cpu`) | Metal |
 |---|---|---|
-| decoding | 14.3-18.0 tok/s | 14.9-17.8 tok/s (decoding on the CPU) |
-| prompt, 95 tokens (chat) | 37-71 tok/s | 31-34 tok/s |
-| prompt, 750 tokens (chunks of 256) | 95.8 tok/s | 106.5 tok/s |
-| prompt, 3316 tokens (chunks of 1024) | 100.7 tok/s | 112.4 tok/s |
-| peak resident set (40-token prompt + 200 tokens) | 3.41 GB | 3.52 GB |
-| peak footprint (dirty memory) | 1.28 GB | 1.51 GB |
+| decoding, story / code | 17.6-17.8 / 17.4-18.1 tok/s | 17.6-17.7 / 18.0 tok/s (decoding on the CPU) |
+| decoding with prompt lookup (the default), story | 15.8 | 15.8 |
+| decoding with a 1 GB cold-expert cache, story | 18.9 | |
+| decoding with `--router-mode fast`, story | 17.5 | |
+| prompt, 40 tokens | 54-56 tok/s | 50-51 tok/s |
+| prompt, 750 tokens (chunks of 256, the CLI's default) | 110.4 tok/s | 124.3 tok/s |
+| prompt, 3316 tokens (chunks of 1024) | 117.2 tok/s | 133.7 tok/s |
+| peak resident set (40-token prompt + 200 tokens) | 3.42 GB | 3.47 GB |
+| peak footprint (dirty memory) | 1.29 GB | 1.50 GB |
+
+The reference runtime on the same Mac (its own greedy loop, `stream_qwen4`, MLX on the GPU;
+`tools/lamq_logits.py ... speed`, the same prompt ids, 127 tokens, two runs): 7.2-7.4 tok/s on
+the story prompt, 8.4 on the code one.
 
 The resident set counts the mapped hot weights' pages (2.9 GB of files) as macOS reports it,
 the n-gram table and the cold experts never (read into the 256 MB cache). A prompt pass reads
@@ -139,13 +148,16 @@ Verified in the iOS Simulator (iPhone 16 Pro, iOS 18.6, Xcode's Simulator on the
 `ios/capi_greedy.c` built for `aarch64-apple-ios-sim`, run with `xcrun simctl spawn`, the model
 read from the Mac's cache), the story prompt above, no system prompt, 200 greedy tokens:
 
-| | output | peak resident set |
+| | output | peak resident set (sampled every 0.2 s) |
 |---|---|---|
-| Simulator, CPU (`device=cpu`) | identical to the Mac's (`capi_greedy` on macOS, `device=cpu`) | |
-| Simulator, Metal (the default) | identical to the Mac's with `OXINFER_METAL_MMA=0` (the Simulator's GPU has no matrix units), and to the CPU's | 3.44 GB (sampled every 0.2 s) |
+| Simulator, CPU (`device=cpu`) | identical to the Mac's (`capi_greedy` on macOS, `device=cpu`) | 3.36 GB |
+| Simulator, Metal (the default) | identical to the Mac's with `OXINFER_METAL_MMA=0` (the Simulator's GPU has no matrix units), and to the CPU's | 3.80 GB |
 | Simulator, an 8 GB phone's budget (`OXINFER_DEVICE_MEM_GB=8`, `OXINFER_APP_MEM_GB=5`) | identical; no streaming chosen | |
 
-`cargo build-capi --target aarch64-apple-ios` builds; `ios/build-rust.sh` packages it.
+(The Simulator's Metal copies the weights it takes for the prompt's GEMMs into buffers of its
+own, where a device or a Mac wraps the mapped pages in place: hence the larger figure there.)
+The C API library builds for `aarch64-apple-ios` (`cargo build-capi --target aarch64-apple-ios`,
+as `ios/build-rust.sh` does), and the cross-checks CI runs for that target pass.
 
 **Not verified**: a real iPhone or iPad. The speed there, flash reads of the cold experts
 (141 MB a token in `stock` mode, by the card) and how jetsam treats the mapped weights near the
