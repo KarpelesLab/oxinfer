@@ -13,7 +13,7 @@
 //! `crate::qwen_vl`); the Qwen3.5-family checkpoints have none, and the chat engine does not
 //! run it.
 
-use crate::bert::{LayerNorm, gelu_erf};
+use crate::bert::LayerNorm;
 use crate::kernels::*;
 use crate::model::{Lin, Quant, linear, load_lin};
 use crate::safetensors::ModelFiles;
@@ -962,6 +962,12 @@ impl<'a> Qwen35Tower<'a> {
         let d = cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size * cfg.patch_size;
         assert_eq!(px.data.len(), n * d, "pixel buffer does not match the grid");
         let eps = 1e-6;
+        let tr = Trace::from_env();
+        let dump = |name: &str, v: &[f32], width: usize| {
+            if let Some(t) = &tr {
+                t.dump(name, v, width);
+            }
+        };
 
         // Patch embedding + resampled position embeddings (the same for every temporal group).
         let mut x = vec![0f32; n * h];
@@ -973,9 +979,13 @@ impl<'a> Qwen35Tower<'a> {
                 *o += b + e;
             }
         });
+        dump("embed", &x, h);
 
         // Axial RoPE angles per patch: the first quarter of each half rotates with the row, the
-        // second with the column.
+        // second with the column. The angle is the f32 product, as in the reference; its cosine
+        // and sine are taken in f64 and rounded, the same bits on every platform (the f32
+        // `sinf` of macOS and of glibc differ by one ulp on about 1 angle in 2000, which was the
+        // whole of an M3 Ultra's difference from x86-64 and the DGX Spark: docs/performance.md).
         let q4 = self.inv_freq.len();
         let half = 2 * q4;
         let mut cos = vec![0f32; per_t * half];
@@ -983,14 +993,16 @@ impl<'a> Qwen35Tower<'a> {
         for k in 0..per_t {
             let (r, c) = self.patch_rc(k, gw);
             for (j, &f) in self.inv_freq.iter().enumerate() {
-                let (a, b) = (r as f32 * f, c as f32 * f);
-                cos[k * half + j] = a.cos();
-                sin[k * half + j] = a.sin();
-                cos[k * half + q4 + j] = b.cos();
-                sin[k * half + q4 + j] = b.sin();
+                let (a, b) = (f64::from(r as f32 * f), f64::from(c as f32 * f));
+                cos[k * half + j] = a.cos() as f32;
+                sin[k * half + j] = a.sin() as f32;
+                cos[k * half + q4 + j] = b.cos() as f32;
+                sin[k * half + q4 + j] = b.sin() as f32;
             }
         }
         debug_assert_eq!(2 * half, hd);
+        dump("cos", &cos, half);
+        dump("sin", &sin, half);
 
         let mut hn = vec![0f32; n * h];
         let mut qkv = vec![0f32; n * 3 * h];
@@ -999,9 +1011,12 @@ impl<'a> Qwen35Tower<'a> {
         let mut mid = vec![0f32; n * self.inter];
         let mut deep = Vec::new();
         for (li, b) in self.blocks.iter().enumerate() {
+            let op = |o: &str| format!("b{li:02}_{o}");
             hn.copy_from_slice(&x);
             b.norm1.apply_rows(&mut hn, eps);
+            dump(&op("norm1"), &hn, h);
             b.qkv.forward(&hn, n, &mut qkv);
+            dump(&op("qkv"), &qkv, 3 * h);
             let (mut q, mut k, mut v) = (vec![0f32; n * h], vec![0f32; n * h], vec![0f32; n * h]);
             for_chunks(&mut q, h, true, |i, row| row.copy_from_slice(&qkv[i * 3 * h..i * 3 * h + h]));
             for_chunks(&mut k, h, true, |i, row| {
@@ -1016,6 +1031,8 @@ impl<'a> Qwen35Tower<'a> {
                     apply_rope(head, &cos[pk * half..(pk + 1) * half], &sin[pk * half..(pk + 1) * half]);
                 });
             }
+            dump(&op("q_rope"), &q, h);
+            dump(&op("k_rope"), &k, h);
             // Bidirectional attention within each temporal group (frame pair).
             if fast_attention(hd) {
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1030,19 +1047,26 @@ impl<'a> Qwen35Tower<'a> {
                     att[r].copy_from_slice(&o);
                 }
             }
+            dump(&op("att"), &att, h);
             b.proj.forward(&att, n, &mut y);
+            dump(&op("proj"), &y, h);
             add_inplace(&mut x, &y);
 
             hn.copy_from_slice(&x);
             b.norm2.apply_rows(&mut hn, eps);
+            dump(&op("norm2"), &hn, h);
             b.fc1.forward(&hn, n, &mut mid);
+            dump(&op("fc1"), &mid, self.inter);
             for_chunks(&mut mid, self.inter, true, |_, r| {
                 for v in r.iter_mut() {
                     *v = gelu_tanh(*v);
                 }
             });
+            dump(&op("gelu"), &mid, self.inter);
             b.fc2.forward(&mid, n, &mut y);
+            dump(&op("fc2"), &y, h);
             add_inplace(&mut x, &y);
+            dump(&op("x"), &x, h);
             if let Some(i) = cfg.deepstack_visual_indexes.iter().position(|&d| d == li) {
                 let (norm, fc1, fc2) = &self.deepstack[i];
                 let mm = cfg.spatial_merge_size * cfg.spatial_merge_size;
@@ -1060,18 +1084,63 @@ impl<'a> Qwen35Tower<'a> {
 
         // Merger: LayerNorm per patch, each merge block's patches concatenated, MLP (exact GELU).
         self.merger_norm.apply_rows(&mut x, eps);
+        dump("merger_norm", &x, h);
         let mm = cfg.spatial_merge_size * cfg.spatial_merge_size;
         let (tokens, mh) = (n / mm, h * mm);
         let mut m1 = vec![0f32; tokens * mh];
         self.merger_fc1.forward(&x, tokens, &mut m1);
+        dump("merger_fc1", &m1, mh);
         for_chunks(&mut m1, mh, true, |_, r| {
             for v in r.iter_mut() {
                 *v = gelu_erf(*v);
             }
         });
+        dump("merger_gelu", &m1, mh);
         let mut out = vec![0f32; tokens * cfg.out_hidden_size];
         self.merger_fc2.forward(&m1, tokens, &mut out);
+        dump("merger_fc2", &out, cfg.out_hidden_size);
         (out, deep)
+    }
+}
+
+/// The exact GELU of the mergers: [`crate::bert::gelu_erf`]'s polynomial with its exponential
+/// taken in f64 and rounded, the same bits on every platform (the f32 `expf` of macOS and of
+/// glibc differ in the last bit on some arguments: after the RoPE tables, the only difference
+/// left between an M3 Ultra's tower and a DGX Spark's, docs/performance.md).
+fn gelu_erf(x: f32) -> f32 {
+    let z = x * std::f32::consts::FRAC_1_SQRT_2;
+    let a = z.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * a);
+    let poly = t * (0.254_829_6 + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152_1 + t * 1.061_405_4))));
+    let erf = 1.0 - poly * f64::from(-a * a).exp() as f32;
+    0.5 * x * (1.0 + erf.copysign(z))
+}
+
+/// `OXINFER_TOWER_TRACE=PREFIX`: [`Qwen35Tower::encode_deep`] writes every op's output
+/// (`PREFIX_embed.bin`, `PREFIX_b00_norm1.bin` ... `PREFIX_b00_x.bin` per block, the merger's,
+/// the RoPE tables), f32 little-endian, to compare two machines or builds op by op.
+/// `OXINFER_TOWER_TRACE_ROWS=N` keeps the first `N` rows of each (default: all).
+struct Trace {
+    prefix: String,
+    rows: usize,
+}
+
+impl Trace {
+    fn from_env() -> Option<Self> {
+        let prefix = std::env::var("OXINFER_TOWER_TRACE").ok().filter(|p| !p.is_empty())?;
+        let rows = std::env::var("OXINFER_TOWER_TRACE_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX);
+        Some(Self { prefix, rows })
+    }
+
+    fn dump(&self, name: &str, v: &[f32], width: usize) {
+        let v = &v[..v.len().min(self.rows.saturating_mul(width))];
+        let path = format!("{}_{name}.bin", self.prefix);
+        if let Err(e) = std::fs::write(&path, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()) {
+            eprintln!("[tower trace: {path}: {e}]");
+        }
     }
 }
 
