@@ -983,19 +983,18 @@ impl Pack {
     }
 
     /// One bucket of the embedding or the head: `(weights, input signs)`.
-    fn bucket<'a>(&'a self, st: &'a SafeTensors, b: &BucketMeta, cols: usize) -> Result<(Lin<'a>, Option<Arc<Fold>>)> {
+    fn bucket(&self, st: &SafeTensors, b: &BucketMeta, cols: usize) -> Result<(GgufMatrix, Option<Arc<Fold>>)> {
         let k = b.bucket;
         if b.fmt == "fp16" {
             let name = format!("b{k}.dense");
             let info = st.info(&name).with_context(|| name.clone())?;
-            return Ok((
-                match info.dtype.as_str() {
-                    "BF16" => bf16_lin(st.bytes(&name)?, b.rows, cols)?,
-                    "F16" => Lin::from_gguf(GgmlType::F16, st.bytes(&name)?, b.rows, cols)?,
-                    d => bail!("{name}: dtype {d}"),
-                },
-                None,
-            ));
+            let kind = match info.dtype.as_str() {
+                "BF16" => GgmlType::BF16,
+                "F16" => GgmlType::F16,
+                d => bail!("{name}: dtype {d}"),
+            };
+            // SAFETY: borrowed from the mapped file the pack keeps (as long as its tables).
+            return Ok((unsafe { GgufMatrix::borrowed(kind, st.bytes(&name)?, b.rows, cols)? }, None));
         }
         let kind = kind_of(&b.fmt).with_context(|| format!("bucket {k}: format {} is not supported", b.fmt))?;
         let sc = f16s(st.bytes(&format!("b{k}.scales"))?);
@@ -1022,7 +1021,7 @@ impl Pack {
         if s.len() != cols {
             bail!("bucket {k}: {} signs", s.len());
         }
-        Ok((Lin::gguf(m), Some(fold(s))))
+        Ok((m, Some(fold(s))))
     }
 
     /// The output head (row buckets).
@@ -1032,7 +1031,8 @@ impl Pack {
         let mut buckets = Vec::with_capacity(meta.buckets.len());
         let mut seen = vec![false; vocab];
         for b in &meta.buckets {
-            let (mut lin, f) = self.bucket(st, b, cols)?;
+            let (m, f) = self.bucket(st, b, cols)?;
+            let mut lin = Lin::gguf(m);
             lin.fold = f;
             let rows: Vec<u32> = i32s(st.bytes(&format!("b{}.rows", b.bucket))?)
                 .into_iter()
@@ -1181,7 +1181,8 @@ impl Pack {
 /// `row_to_local[r]` of bucket `row_to_bucket[r]`, decoded and rotated back with the bucket's
 /// signs (`diag(s) H q`).
 pub struct LamqTable<'a> {
-    buckets: Vec<(Lin<'a>, Option<Arc<Fold>>)>,
+    /// (Plain matrices, not `Lin`s: a table keeps no device state.)
+    buckets: Vec<(GgufMatrix, Option<Arc<Fold>>)>,
     row_to_bucket: &'a [u8],
     row_to_local: &'a [u8],
     cols: usize,
@@ -1190,16 +1191,15 @@ pub struct LamqTable<'a> {
 impl LamqTable<'_> {
     /// Bytes of the codes and scales held.
     pub fn bytes(&self) -> usize {
-        self.buckets.iter().map(|(l, _)| l.bytes()).sum::<usize>() + self.row_to_bucket.len() + self.row_to_local.len()
+        self.buckets.iter().map(|(m, _)| m.bytes()).sum::<usize>() + self.row_to_bucket.len() + self.row_to_local.len()
     }
 
     /// Row `r` into `out` (`cols` values).
     pub fn row(&self, r: usize, out: &mut [f32]) {
         let b = self.row_to_bucket[r] as usize;
-        let loc = i32::from_le_bytes(self.row_to_local[4 * r..4 * r + 4].try_into().unwrap()) as u32;
-        let (lin, f) = &self.buckets[b];
-        let ok = lin.rows(&[loc], self.cols, out);
-        debug_assert!(ok);
+        let loc = i32::from_le_bytes(self.row_to_local[4 * r..4 * r + 4].try_into().unwrap()) as usize;
+        let (m, f) = &self.buckets[b];
+        m.dequantize_rows(loc, loc + 1, &mut out[..self.cols]);
         if let Some(f) = f {
             f.unfold(out);
         }
