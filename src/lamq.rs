@@ -393,17 +393,21 @@ pub(crate) unsafe fn run_jobs(jobs: &[Job]) {
         let (m, n, no) = (j.m, j.m.n_in, j.m.n_out);
         let bs = m.block_scales.as_ref().expect("LookAtMyQuant matrix without scales");
         let (sc, table) = bs.s.split_at(no);
+        // (Rows sliced here: `GgufMatrix::row` works its length out again for every row.)
+        let rb = m.row_bytes();
+        debug_assert!(!m.x4);
         ROW.with(|w| {
             let mut w = w.borrow_mut();
             w.resize(n, 0.0);
             for r in r0 as usize..r1 as usize {
+                let row = &m.data[r * rb..(r + 1) * rb];
                 if j.t == 1 {
-                    let d = dot_row(m.kind, m.row(r), table, &j.x[..n]) * sc[r];
+                    let d = dot_row(m.kind, row, table, &j.x[..n]) * sc[r];
                     // SAFETY: row r of this job's output (the contract).
                     unsafe { *j.y.add(r) = d };
                     continue;
                 }
-                decode_table(m.kind, m.row(r), table, &mut w);
+                decode_table(m.kind, row, table, &mut w);
                 for c in 0..j.t {
                     let d = crate::kernels::dot(&w, &j.x[c * n..(c + 1) * n]) * sc[r];
                     // SAFETY: row r of token c of this job's output (the contract).
@@ -551,11 +555,6 @@ fn pread(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
         use std::os::unix::fs::FileExt;
         f.read_exact_at(buf, off)
     }
-    #[cfg(target_os = "wasi")]
-    {
-        use std::os::wasi::fs::FileExt;
-        f.read_exact_at(buf, off)
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
@@ -569,10 +568,15 @@ fn pread(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(any(unix, windows, target_os = "fullrust", target_os = "wasi")))]
+    // (WASI: its positional read is unstable; a seek and a read, one at a time.)
+    #[cfg(not(any(unix, windows, target_os = "fullrust")))]
     {
-        let _ = (f, buf, off);
-        Err(std::io::Error::other("positional reads are not available on this platform"))
+        use std::io::{Read, Seek, SeekFrom};
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = f;
+        f.seek(SeekFrom::Start(off))?;
+        f.read_exact(buf)
     }
 }
 
