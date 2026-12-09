@@ -28,7 +28,7 @@
 //! trainer's is in docs/learning.md.
 
 use super::{CudaBackend, CudaWeightBox};
-use crate::lora_train::{Adapter, Episode, Grads, Objective, Passes};
+use crate::lora_train::{Adapter, Episode, Grads, KeptOptimizer, Objective, Passes};
 use crate::model::{Lin, Weight};
 use crate::qwen::{Ffn, Mixer, QwenModel};
 use anyhow::{Result, bail};
@@ -662,6 +662,37 @@ impl Passes for CudaHybrid<'_, '_> {
     }
     fn transposed_bytes(&self) -> usize {
         self.dequantized_bytes
+    }
+    fn optimizer(&self, ad: &Adapter, lr: f32, weight_decay: f32) -> Result<Option<Box<dyn KeptOptimizer + '_>>> {
+        // The staged copy of `Passes::episode` is not needed while the run keeps its own.
+        self.stage.borrow_mut().take();
+        let d = self.upload(ad)?;
+        Ok(Some(Box::new(Kept {
+            tr: self,
+            d,
+            lr,
+            weight_decay,
+        })))
+    }
+}
+
+/// [`CudaHybrid`]'s [`KeptOptimizer`]: a [`DeviceAdapter`] stepped on the device.
+struct Kept<'p, 'm, 'a> {
+    tr: &'p CudaHybrid<'m, 'a>,
+    d: DeviceAdapter,
+    lr: f32,
+    weight_decay: f32,
+}
+
+impl KeptOptimizer for Kept<'_, '_, '_> {
+    fn accumulate(&mut self, ep: &Episode, obj: Objective, factor: f32) -> Result<f64> {
+        self.tr.accumulate(&self.d, ep, obj, factor)
+    }
+    fn step(&mut self, clip: f32) -> Result<f32> {
+        self.d.step(self.lr, self.weight_decay, clip)
+    }
+    fn download(&self, ad: &mut Adapter) -> Result<()> {
+        self.d.download(ad)
     }
 }
 
@@ -1858,5 +1889,78 @@ mod tests {
         for ((_, _, a, b), (_, _, a2, b2)) in host.modules().zip(back.modules()) {
             assert!(rel(a2, a) < 1e-4 && rel(b2, b) < 1e-4, "{} {}", rel(a2, a), rel(b2, b));
         }
+    }
+
+    /// The training loop with the optimizer kept on the device ([`Passes::optimizer`]) against
+    /// the same run with the host's: the same step losses and gradient norms as logged, both adapters
+    /// written, their matrices within 1e-3 of each other.
+    #[test]
+    fn lora_cuda_loop_keeps_the_optimizer_on_the_device() {
+        let Some(be) = backend() else { return };
+        let m = tiny("loop");
+        let dir = std::env::temp_dir().join(format!("oxinfer-lora-cuda-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut el, mut ol) = (String::new(), String::new());
+        for i in 0..10u32 {
+            let reward = if i % 3 == 2 { -1.0 } else { 1.0 };
+            let id = format!("e{i}");
+            el += &format!(
+                "{}\n",
+                serde_json::json!({"id": id, "prompt_tokens": toks(12 + i as usize, i), "completion_tokens": toks(20, 50 + i % 2)})
+            );
+            ol += &format!("{}\n", serde_json::json!({"id": id, "reward": reward, "kind": "tests"}));
+        }
+        std::fs::write(dir.join("episodes.jsonl"), el).unwrap();
+        std::fs::write(dir.join("outcomes.jsonl"), ol).unwrap();
+        let targets: Vec<String> = QWEN35_TARGETS.iter().map(|s| s.to_string()).collect();
+        let mut runs = Vec::new();
+        for host in [false, true] {
+            let out = dir.join(if host { "host" } else { "device" });
+            let paths = crate::lora_train::Paths::new(dir.join("episodes.jsonl"), dir.join("outcomes.jsonl"), &out);
+            let opts = crate::lora_train::TrainOptions {
+                targets: targets.clone(),
+                rank: 4,
+                alpha: 8.0,
+                lr: 3e-3,
+                steps: 6,
+                batch: 3,
+                weight_decay: 0.01,
+                force: true,
+                host_optimizer: host,
+                ..Default::default()
+            };
+            let mut steps = Vec::new();
+            let rep = crate::lora_train::run_with(
+                &m,
+                &|_| Ok(Box::new(CudaHybrid::with_backend(&m, be)?) as Box<dyn Passes + '_>),
+                "tiny",
+                &paths,
+                &[],
+                &opts,
+                &mut |l| {
+                    if l.starts_with("step ") {
+                        let f: Vec<f64> = l.split([' ', ',']).filter_map(|w| w.parse::<f64>().ok()).collect();
+                        steps.push((f[0], f[1]));
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(rep.device_optimizer, !host);
+            assert!(rep.written);
+            runs.push((steps, Adapter::load(&m, &out).unwrap(), rep.train_loss_after));
+        }
+        let ((sd, ad_d, ld), (sh, ad_h, lh)) = (&runs[0], &runs[1]);
+        assert_eq!(sd.len(), 6);
+        for ((l1, n1), (l2, n2)) in sd.iter().zip(sh) {
+            eprintln!("step loss {l1} / {l2}, norm {n1} / {n2}");
+            // (As logged: the loss to 5 decimals, the norm to 4.)
+            assert!((l1 - l2).abs() <= 2e-5 + 1e-4 * l2.abs() && (n1 - n2).abs() <= 2e-4 + 1e-4 * n2.abs());
+        }
+        for ((_, _, a, b), (_, _, a2, b2)) in ad_h.modules().zip(ad_d.modules()) {
+            assert!(rel(a2, a) < 1e-3 && rel(b2, b) < 1e-3, "{} {}", rel(a2, a), rel(b2, b));
+        }
+        eprintln!("training loss after: device {ld:.6} host {lh:.6}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

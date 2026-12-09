@@ -47,7 +47,10 @@ checkpoints, and Inkling-2 (inkling2, inkling2_loop), on the CPU; Qwen3.5 also o
   --force               write the adapter whatever the held-out loss says\n\
   --quant bf16|q8|q4    precision the base weights are loaded with (default bf16; as served)\n\
   --device cpu|cuda     where the passes run (default cpu); cuda: dense Qwen3.5 / 3.6 / 3.8, the\n\
-                        whole forward and backward on the GPU, the weights in device memory\n\
+                        whole forward and backward on the GPU, the weights in device memory, the\n\
+                        adapter and AdamW's state too\n\
+  --host-optimizer      with --device cuda: run AdamW on the host instead (the gradients come back\n\
+                        after each episode)\n\
   --mmap                map the weights instead of reading them\n\
   --threads N           CPU threads\n\
   --cache-dir DIR       model cache\n\
@@ -93,6 +96,7 @@ pub fn run(args: &[String]) -> Result<()> {
             "--seed" => o.seed = val()?.parse()?,
             "--fresh" => o.fresh = true,
             "--force" => o.force = true,
+            "--host-optimizer" => o.host_optimizer = true,
             "--quant" => {
                 let v = val()?;
                 quant = Quant::parse(&v).with_context(|| format!("--quant {v}: expected bf16, q8 or q4"))?;

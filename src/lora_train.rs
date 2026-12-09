@@ -1136,6 +1136,28 @@ pub trait Passes {
     fn transposed_bytes(&self) -> usize {
         0
     }
+    /// An adapter (a copy of `ad`) with its gradients and AdamW's state (learning rate `lr`,
+    /// weight decay `weight_decay`) kept where the passes run, for the training loop's steps:
+    /// None (the default) when the passes keep none, and the loop runs the optimizer on the host.
+    fn optimizer(&self, ad: &Adapter, lr: f32, weight_decay: f32) -> Result<Option<Box<dyn KeptOptimizer + '_>>> {
+        let _ = (ad, lr, weight_decay);
+        Ok(None)
+    }
+}
+
+/// An adapter, its gradients and AdamW's moments kept by the passes (on a GPU), made by
+/// [`Passes::optimizer`]: the training loop's steps without the adapter or its gradients
+/// crossing to the host. Its update is [`clip_grads`] then [`AdamW::step`]'s.
+pub trait KeptOptimizer {
+    /// The mean loss of `ep`'s completion tokens under the kept adapter, adding `factor` times
+    /// its gradient to the kept gradients.
+    fn accumulate(&mut self, ep: &Episode, obj: Objective, factor: f32) -> Result<f64>;
+    /// One optimizer step: the kept gradients scaled down to norm `clip` when larger (0: no
+    /// clipping), AdamW's update, the gradients zeroed. Returns their norm before clipping.
+    fn step(&mut self, clip: f32) -> Result<f32>;
+    /// Copies the kept adapter's matrices into `ad` (the adapter it was made from, or one of the
+    /// same shape).
+    fn download(&self, ad: &mut Adapter) -> Result<()>;
 }
 
 impl Passes for Trainer<'_, '_> {
@@ -1797,6 +1819,8 @@ pub struct TrainOptions {
     pub force: bool,
     /// Start from a new adapter even when one exists.
     pub fresh: bool,
+    /// Run the optimizer on the host even when the passes can keep it ([`Passes::optimizer`]).
+    pub host_optimizer: bool,
 }
 
 impl Default for TrainOptions {
@@ -1818,6 +1842,7 @@ impl Default for TrainOptions {
             seed: 0,
             force: false,
             fresh: false,
+            host_optimizer: false,
         }
     }
 }
@@ -1853,6 +1878,8 @@ pub struct Report {
     pub written: bool,
     pub seconds_per_step: f64,
     pub transposed_bytes: usize,
+    /// Whether the adapter and the optimizer's state were kept by the passes (on the device).
+    pub device_optimizer: bool,
 }
 
 /// FNV-1a of an episode id: which side of the split it is on, the same in every run.
@@ -2083,7 +2110,16 @@ pub fn run_with<'p, F: Family + ?Sized>(
     } else {
         opts.epochs.max(1) * train.len().div_ceil(batch)
     };
-    let mut opt = AdamW::new(&ad, opts.lr, opts.weight_decay);
+    let mut kept = if opts.host_optimizer {
+        None
+    } else {
+        tr.optimizer(&ad, opts.lr, opts.weight_decay)?
+    };
+    let device_optimizer = kept.is_some();
+    let mut opt = (!device_optimizer).then(|| AdamW::new(&ad, opts.lr, opts.weight_decay));
+    if device_optimizer {
+        log("the adapter and the optimizer's state are kept on the device");
+    }
     let mut rng = Rng::new(opts.seed ^ 0x5eed);
     let mut order: Vec<usize> = Vec::new();
     let t0 = crate::clock::Instant::now();
@@ -2099,19 +2135,35 @@ pub fn run_with<'p, F: Family + ?Sized>(
             picked.push(order.pop().unwrap());
         }
         let den: f32 = picked.iter().map(|&i| train[i].weight.abs()).sum();
-        let mut grads = ad.zero_grads();
         let mut loss = 0f64;
-        for &i in &picked {
-            let w = train[i].weight.abs() / den;
-            loss += w as f64 * tr.episode(Some(&ad), &train[i], obj, Some((&mut grads, w)))?;
-        }
-        let norm = clip_grads(&mut grads, opts.clip);
-        opt.step(&mut ad, &grads);
+        let norm = match (kept.as_mut(), opt.as_mut()) {
+            (Some(k), _) => {
+                for &i in &picked {
+                    let w = train[i].weight.abs() / den;
+                    loss += w as f64 * k.accumulate(&train[i], obj, w)?;
+                }
+                k.step(opts.clip)?
+            }
+            (None, Some(opt)) => {
+                let mut grads = ad.zero_grads();
+                for &i in &picked {
+                    let w = train[i].weight.abs() / den;
+                    loss += w as f64 * tr.episode(Some(&ad), &train[i], obj, Some((&mut grads, w)))?;
+                }
+                let norm = clip_grads(&mut grads, opts.clip);
+                opt.step(&mut ad, &grads);
+                norm
+            }
+            (None, None) => unreachable!("one of the two optimizers exists"),
+        };
         log(&format!(
             "step {}/{steps}: loss {loss:.5}, gradient norm {norm:.4}, {:.2}s",
             step + 1,
             t0.elapsed().as_secs_f64()
         ));
+    }
+    if let Some(k) = kept.take() {
+        k.download(&mut ad)?;
     }
     let seconds_per_step = t0.elapsed().as_secs_f64() / steps.max(1) as f64;
     let train_loss_after = eval(tr, Some(&ad), &train, obj)?;
@@ -2169,6 +2221,7 @@ pub fn run_with<'p, F: Family + ?Sized>(
         written: write,
         seconds_per_step,
         transposed_bytes: tr.transposed_bytes(),
+        device_optimizer,
     })
 }
 
