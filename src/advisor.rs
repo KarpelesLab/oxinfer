@@ -277,6 +277,9 @@ pub struct Model {
     /// more per layer.
     pub moe: bool,
     pub note: &'static str,
+    /// Memory the model keeps, in GB, where it is less than the download (0: the download): a
+    /// LookAtMyQuant split reads its cold experts and n-gram table from storage as needed.
+    pub memory_gb: f64,
 }
 
 impl Model {
@@ -292,7 +295,13 @@ impl Model {
             layers: 0,
             moe: false,
             note: "",
+            memory_gb: 0.0,
         }
+    }
+    /// Keeps `gb` in memory rather than the whole download (see [`Model::memory_gb`]).
+    const fn memory(mut self, gb: f64) -> Model {
+        self.memory_gb = gb;
+        self
     }
     /// Bytes read per token (GB) and layers: the model gets a speed estimate.
     const fn speed(mut self, token_gb: f64, layers: u16) -> Model {
@@ -500,6 +509,15 @@ pub const CATALOG: &[Model] = &[
         .speed(5.58, 72)
         .moe()
         .note("a 0.1 GB loop adapter over unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M: layers 12-27 run 3 times (--loop-depth); :QUANT picks another quant of the base"),
+    // LookAtMyQuant's 3.5 GB split: the loader's bytes per token (the codes read: hot weights
+    // and the routed experts), 3.5 GB peak resident measured on an M3 Ultra.
+    Model::new("shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB", Kind::Chat, 35.0, 18.6, AGENT)
+        .fixed(Format::GgufLow, "LookAtMyQuant 2-3 bit split")
+        .speed(1.31, 40)
+        .moe()
+        .memory(3.5)
+        .note("2.9 GB of hot weights in memory, cold experts (8.6 GB) and the n-gram table (6.9 GB) read from storage as \
+             needed; --router-mode stock|fast; M3 Ultra CPU 18 tok/s decoding (Metal: prompt GEMMs only); no images"),
     // Ripple-65B: the NVFP4 checkpoint ran (its bytes per token are the loader's); the bf16 one
     // was never downloaded (a token reads all of it but the embedding table).
     Model::new("ricursiveAI/Ripple-65B-Preview-NVFP4", Kind::Chat, 65.0, 57.2, AGENT)
@@ -1706,7 +1724,10 @@ pub struct Row {
 fn variants_of(m: &Model) -> Vec<(String, Format, &'static str, f64, f64)> {
     // (label, format, args, memory, bytes per token)
     match m.source {
-        Source::Fixed(f, label) => vec![(label.to_string(), f, "", m.download_gb, m.token_gb)],
+        Source::Fixed(f, label) => {
+            let memory = if m.memory_gb > 0.0 { m.memory_gb } else { m.download_gb };
+            vec![(label.to_string(), f, "", memory, m.token_gb)]
+        }
         // Mixture of experts: every expert is quantized, so the whole checkpoint shrinks even
         // where the bytes per token (and so the speed) are not known.
         Source::Safetensors if m.token_gb == 0.0 && m.moe && m.kind == Kind::Chat => vec![
@@ -2237,7 +2258,8 @@ fn ternary(lower: &str) -> bool {
 /// Raon, Ripple build no plan; CUDA declines Nemotron-H's (Mamba-2, grouped norms) and has
 /// no DeepSeek V4.1 plan, which Metal has; Ergo runs on the CPU alone; Vulkan has no decode plan.
 pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option<bool> {
-    if kind == GpuKind::Vulkan {
+    // LookAtMyQuant packs (Qwen4 by their model_type): no decode plan, the prompt's GEMMs on Metal.
+    if kind == GpuKind::Vulkan || source.to_ascii_lowercase().contains("lookatmyquant") {
         return Some(false);
     }
     let metal = kind == GpuKind::Metal;

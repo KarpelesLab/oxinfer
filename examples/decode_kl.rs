@@ -11,7 +11,8 @@
 //!
 //! Against llama.cpp: `--ids-out FILE` writes the text's token ids (as many as are compared) and
 //! stops; `tools/llama_pass_logits.cpp` runs them through llama.cpp and writes its logits at the
-//! same positions; `--against FILE` (repeatable) then compares those with each run here.
+//! same positions; `--against FILE` (repeatable) then compares those with each run here. The same
+//! for LookAtMyQuant packs against their reference runtime: `tools/lamq_logits.py ... passes`.
 
 use oxinfer::kernels::{PrefillGemm, set_prefill_gemm};
 use oxinfer::model::Quant;
@@ -74,11 +75,13 @@ fn main() -> anyhow::Result<()> {
                 .iter()
                 .map(|c| f32::from_le_bytes(*c))
                 .collect();
+            // (Named by the file: `llama_*` from llama.cpp, `lamq_*` from LookAtMyQuant's runtime.)
             Ok((
-                format!(
-                    "llama.cpp {}",
-                    std::path::Path::new(f).file_stem().unwrap_or_default().to_string_lossy()
-                ),
+                std::path::Path::new(f)
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
                 v,
             ))
         })

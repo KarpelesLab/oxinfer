@@ -1348,7 +1348,8 @@ pub struct ModelInfo {
     pub vocab_size: usize,
     /// Precision of the streamed weights (Core ML models: `Bf16`, meaningless there).
     pub quant: Quant,
-    /// Checkpoint format: "gguf", "mlx", "oxinfer" (pre-quantized), "safetensors" or "coreml".
+    /// Checkpoint format: "gguf", "mlx", "oxinfer" (pre-quantized), "safetensors", "coreml" or
+    /// "lookatmyquant" (a packed split or whole checkpoint, [`crate::lamq`]).
     pub format: &'static str,
     pub checkpoint_bytes: u64,
     /// Weight bytes read per decoded token.
@@ -3049,6 +3050,8 @@ impl Engine {
         };
         let format = if files.metadata("format") == Some("gguf") {
             "gguf"
+        } else if files.lamq().is_some() {
+            "lookatmyquant"
         } else if files.is_mlx() {
             "mlx"
         } else if Quant::stored(files).is_some() {
@@ -3083,7 +3086,11 @@ impl Engine {
             vocab_size: vocab,
             quant,
             format,
-            checkpoint_bytes: files.total_bytes(),
+            // (A LookAtMyQuant pack: the files it keeps in memory, not only its steering file.)
+            checkpoint_bytes: match files.lamq() {
+                Some(p) => crate::lamq::resident_bytes(p.dir()),
+                None => files.total_bytes(),
+            },
             streamed_bytes: streamed,
             device: gpu.map(|b| b.name().to_string()).unwrap_or_else(|| "cpu".into()),
             threads: pool::threads(),
