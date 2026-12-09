@@ -1,0 +1,184 @@
+# LookAtMyQuant (Qwen4-35B-A3B in 3.5 GB)
+
+[shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB)
+is [Qwen4-35B-A3B](qwen4.md) packed by LookAtMyQuant's compiler as a *split* checkpoint
+(`qwen4-packed-1-split`): the dense weights, the output head, the embedding and 1345 of the
+10240 routed experts stay in memory (2.9 GB), the other 8895 experts (8.6 GB) and the n-gram
+table (6.9 GB) are read from storage as tokens need them. 18.6 GB on disk, 140 files. oxinfer
+reads it as it is (nothing re-quantized, nothing converted):
+
+```sh
+./target/release/oxinfer --model shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB -p "What is 17 times 23?"
+./target/release/oxinfer --model shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB --router-mode fast -p "..."
+./target/release/oxinfer serve --model shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB
+```
+
+Text, thinking and tool calls as [Qwen4](qwen4.md)'s chat format (the checkpoint's
+`tokenizer.json` and template; the prompt ids are the reference runtime's, below). No images
+(the pack has no vision tower) and no MTP layer.
+
+## Options
+
+| | CLI | engine / server / C API key | default |
+|---|---|---|---|
+| the experts' router set | `--router-mode MODE` | `router_mode` | the manifest's default (`stock`) |
+| the cold-expert cache | `--cold-cache-mb N` | `cold_cache_mb` | 256 MB |
+
+The split carries two router sets in `steering.safetensors` (`split.routers.{stock,fast}`):
+`stock`, the model's own (byte for byte the checkpoint's `mlp.gate.weight` in all 40 layers),
+and `fast`, trained to route to resident experts more often (the card: 59.3 instead of 141 MB
+of cold experts read per token, at lower accuracy). The mode is chosen when the model loads;
+the server takes it per model (`router_mode=fast` among the model's options). A checkpoint
+without router sets refuses a mode; the 5.3-13.5GB split lists four (`stock`, `balanced`,
+`sweetspot`, `turbo`), which the option takes as its manifest names them.
+
+## How it is read
+
+The format follows the reference runtime ([ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant),
+MIT; `runtime_cuda/qwen4/codec.py`, `runtime_cuda/inkling/formats.py`, `runtime_cuda/qwen4/model.py`
+and the MLX engine `runtime_mlx/qwen4/model.py`, at `2d6dfc6`), whose decoders `src/lamq.rs`
+ports:
+
+- **Packed linears** (`layer_XX_packed.safetensors`, `lin.<module>.*`): rows of codes in a
+  rotated basis, `y = Q R x` with `R = H diag(s_in) / sqrt(n)` (the normalized Sylvester
+  Hadamard matrix after the input's signs). `Q` is a per-row f16 scale times a table value per
+  weight: Lloyd-Max codes (`lm4` / `lm5` / `lm6` / `lm8`: an index into 16 to 256 levels) or row
+  trellis codes (`rtr1` to `rtr4`: weight `c` of a row of `n` is the 12-bit window at bit
+  `(n - 1 - c) k` of the row's little-endian bit stream, an index into 4096 values;
+  `luts.safetensors` holds the tables). They load as new ggml kinds (`LAMQ_LM4` ...
+  `LAMQ_RTR4`) whose block scales are the row scales then the table, with the rotation as the
+  weight's Hadamard fold ([`crate::hadamard`]). The few `nvfp4r` linears (E2M1 values, E4M3
+  scales per 16, rotated per block of 16) are decoded to f32 at load (12 MB here).
+  `stage4_row_scale.*` multiplies the row scales; the distillation's rank-16 adapters
+  (`lora.<layer>.<module>.{A,B}`, 28 MB) are attached as always-on LoRA updates.
+- **Embedding and head** (`embed_packed`, `head_packed`): 12 row buckets each (bf16, lm8,
+  lm6 / lm5, rtr4, rtr3, rtr2), each with its own input signs; the head's logits are computed per
+  bucket and put back in vocabulary order.
+- **Routed experts**: gate/up `[1024, 2048]` and down `[2048, 512]` per expert, with an input
+  rotation (shared by a layer's experts for gate/up), an output rotation each, rtr2-rtr4 codes
+  here (lm5-lm8 and nvfp4r experts in other builds). The hot ones are slabs of the layer files;
+  the cold ones are read with `pread` from `layer_XX_cold.bin` (4096-byte aligned entries) into a
+  cache of bounded size, least recently used out, the buffers of evicted experts reused (no page
+  faults per read). A pass reads its missing experts in parallel before any runs.
+- **N-gram table** (`ple_ngram.bin`, 160M rows of 128 in 21 buckets): a row is found through
+  `ple_ngram_index.bin` (a bucket byte per row, read with `pread`; the per-block bucket counts,
+  3.3 MB, kept in memory) and read with `pread`, then decoded and rotated back. Nothing of the
+  6.9 GB is mapped, so its pages never count in the process's memory.
+- **The rest** (norms, gates, routers, the hyper-connections' inject weights, the final mixer,
+  convolutions, the QSA indexer) is bf16 under transformers' names in `steering.safetensors`,
+  which the checkpoint opens as its ordinary tensors: the model is then
+  [`QwenModel`](qwen4.md)'s Qwen4 graph.
+
+On the CPU the new kinds run on a decode kernel of their own (passes of up to 8 tokens: a row
+decoded 8 weights per 64-bit read, fused with the dot product, f32 activations) and longer passes
+on the f32 path's tiled GEMM over decoded rows. On Metal the prompt's dense GEMMs run on
+`gemm_LAMQ_*` (the generic GEMMs with a decoder per kind, within 1e-4 of the CPU's rows), the
+input rotated on the CPU; decoding and the routed experts stay on the CPU (the whole-step decode
+plans decline a pack: its experts are not all resident). CUDA has no kernels for these kinds:
+there everything runs on the CPU.
+
+## Agreement with the reference runtime
+
+The reference is `runtime_mlx` (MLX 0.32.5, the repository at `2d6dfc6`, on the M3 Ultra) fed
+the same token ids (`tools/lamq_logits.py`, run with `python -I`). Its chat rendering
+(`tools/lamq_prompt.py`, the checkpoint's template through transformers) and oxinfer's
+(`--no-system`) give the same prompt ids.
+
+Teacher-forced, 512 tokens, the next-token distribution after every 8th (`decode_kl
+--against`; oxinfer one token at a time and in passes of 8, the reference in passes of 8 and
+one token at a time; KL over the whole vocabulary, mean / max, and argmax agreement):
+
+| pair | prose (`docs/sessions.md`) | code (`src/b64.rs`) |
+|---|---|---|
+| oxinfer (passes of 8) vs the reference (passes of 8) | 1.16e-2 / 6.5e-2, 63/64 | 1.08e-3 / 4.1e-2, 64/64 |
+| oxinfer (passes of 8) vs the reference (one token at a time) | | 7.3e-4 / 1.4e-2, 64/64 |
+| the reference against itself (passes of 8 vs one token) | 9.7e-3 / 8.2e-2, 62/64 | 1.1e-3 / 2.7e-2, 64/64 |
+| oxinfer against itself (one token vs passes of 8) | 5.0e-3 / 4.0e-2, 62/64 | |
+
+oxinfer is as close to the reference as the reference is to itself with the same tokens fed
+differently (it computes in bf16 and f16 where oxinfer keeps f32).
+
+Greedy, the chat prompts without a system prompt, 128 tokens after the prompt
+(`qwen_greedy_dump --cpu` against `tools/lamq_logits.py ... greedy`):
+
+| prompt | same greedy steps | first difference |
+|---|---|---|
+| "What is 17 times 23?" | 61/129 | after the reply's `<|im_end|>` (the reference's next token 248046 at 0.53, oxinfer's 198 at 0.29): the whole reply identical |
+| "Write a Python function that checks whether a number is prime." | 129/129 | none |
+| "Write a short story about a lighthouse keeper who finds a message in a bottle." | 6/129 | a near tie (0.367 / 0.313 in the reference) |
+
+## Speed and memory
+
+Mac Studio M3 Ultra (32 cores, macOS 27.2.1), the files in the page cache, builds without LTO,
+128-200 greedy tokens, prompt lookup on unless said:
+
+| | CPU (`--device cpu`) | Metal |
+|---|---|---|
+| decoding | 14.3-18.0 tok/s | 14.9-17.8 tok/s (decoding on the CPU) |
+| prompt, 95 tokens (chat) | 37-71 tok/s | 31-34 tok/s |
+| prompt, 750 tokens (chunks of 256) | 95.8 tok/s | 106.5 tok/s |
+| prompt, 3316 tokens (chunks of 1024) | 100.7 tok/s | 112.4 tok/s |
+| peak resident set (40-token prompt + 200 tokens) | 3.41 GB | 3.52 GB |
+| peak footprint (dirty memory) | 1.28 GB | 1.51 GB |
+
+The resident set counts the mapped hot weights' pages (2.9 GB of files) as macOS reports it,
+the n-gram table and the cold experts never (read into the 256 MB cache). A prompt pass reads
+most cold experts of every layer once per chunk (about 190 MB a layer), so prompts are bound by
+the CPU's work on the routed experts, not storage, once the files are cached.
+
+## iOS and iPadOS
+
+The pack runs through the C API (`ios/`, `include/oxinfer.h`) as other models do, the weights
+mapped (clean pages, not charged to the app), the cold experts and the n-gram table read with
+`pread` (no mapping: nothing grows the app's footprint beyond the cache). Its memory is the
+same as on the Mac: about 1.3-1.5 GB of footprint, 2.9 GB of mapped weights. The engine never
+streams it (its resident files, 3.1 GB, are what weight streaming would decide on).
+
+Verified in the iOS Simulator (iPhone 16 Pro, iOS 18.6, Xcode's Simulator on the M3 Ultra;
+`ios/capi_greedy.c` built for `aarch64-apple-ios-sim`, run with `xcrun simctl spawn`, the model
+read from the Mac's cache), the story prompt above, no system prompt, 200 greedy tokens:
+
+| | output | peak resident set |
+|---|---|---|
+| Simulator, CPU (`device=cpu`) | identical to the Mac's (`capi_greedy` on macOS, `device=cpu`) | |
+| Simulator, Metal (the default) | identical to the Mac's with `OXINFER_METAL_MMA=0` (the Simulator's GPU has no matrix units), and to the CPU's | 3.44 GB (sampled every 0.2 s) |
+| Simulator, an 8 GB phone's budget (`OXINFER_DEVICE_MEM_GB=8`, `OXINFER_APP_MEM_GB=5`) | identical; no streaming chosen | |
+
+`cargo build-capi --target aarch64-apple-ios` builds; `ios/build-rust.sh` packages it.
+
+**Not verified**: a real iPhone or iPad. The speed there, flash reads of the cold experts
+(141 MB a token in `stock` mode, by the card) and how jetsam treats the mapped weights near the
+app's limit are unmeasured; the Simulator's speed means nothing (its GPU is the host's behind a
+virtualization layer, its CPU the Mac's). A download in the app takes 18.6 GB of storage
+(`Documents/hub/`).
+
+## Other LookAtMyQuant builds
+
+The author's other Qwen4-35B-A3B builds are the same format (surveyed from their manifests and
+layer metadata):
+
+| Repository | format | Status |
+|---|---|---|
+| `-3.5-10.6GB` | split, routers `stock` / `fast`; dense lm5-lm8, rtr3-rtr4, nvfp4r; experts rtr2-rtr4 | run (above) |
+| `-11.4GB` | whole (`qwen4-packed-1`, 9.7 GB of experts in memory), the split's source | run (below) |
+| `-14.7GB` | whole; experts rtr3-rtr4 | not run |
+| `-19.1GB` | whole; experts also lm5-lm8 and nvfp4r | not run |
+| `-5.3-13.5GB` | split, four router modes; experts rtr3-rtr4 | not run |
+| `-drafter` (EAGLE-3) | a draft model for LookAtMyQuant's runtime | not supported |
+
+## Tools
+
+```sh
+# On a Mac with the reference installed in a venv (numpy, mlx, mlx-lm, safetensors), its
+# repository at REF: the reference's logits for oxinfer's comparison tools.
+python -I tools/lamq_logits.py REF MODEL_DIR passes ids.txt lamq.bin        # decode_kl --against lamq.bin
+python -I tools/lamq_logits.py REF MODEL_DIR greedy ids.txt 128 lamq.bin    # qwen_greedy_dump --compare
+python -I tools/lamq_logits.py REF MODEL_DIR speed ids.txt 128              # its own decode loop, timed
+python -I tools/lamq_prompt.py REF MODEL_DIR "What is 17 times 23?"         # its chat rendering, as ids
+```
+
+The decoders are checked against the reference's code transcribed (`decode_trellis_np`,
+`unpack_lm_codes_np`, the E4M3 table: `lamq::tests`), and a tiny synthetic pack of the tiny
+Qwen4 model (every format, adapters, row scales, buckets, resident and cold experts, nvfp4r
+experts, two router sets) runs as a transformers checkpoint holding its effective weights
+(`tiny_pack_runs_as_its_dense_twin`), so CI checks the format without the 18 GB download.
