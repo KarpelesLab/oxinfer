@@ -1313,8 +1313,6 @@ impl<'m> MtpDecoder<'m> {
 
     fn prefill_mm_inner(&mut self, tokens: &[u32], chunk: usize, overrides: &[(usize, Vec<f32>)]) -> Vec<f32> {
         assert!(!tokens.is_empty());
-        let h = self.model.cfg.hidden_size;
-        let w = self.model.mtp_width();
         if self.next.take().is_some() {
             self.pend_t.pop();
         }
@@ -1323,14 +1321,28 @@ impl<'m> MtpDecoder<'m> {
             lk.extend(tokens);
         }
         self.msess.spans = self.sess.spans.clone();
-        if self.opts.draft_tokens > 0 {
-            // The plans the rounds run (the verification's, the layer's), built now rather than
-            // in the first rounds.
-            self.model
-                .gpu_multi_plan_pub(self.opts.draft_tokens.max(1) + 1, self.opts.fast_verify);
-            self.mtp.gpu_plan(self.model);
-            self.mtp.gpu_multi_plan(self.model);
-        }
+        let (model, mtp) = (self.model, self.mtp);
+        let (verify_t, fast) = (self.opts.draft_tokens.max(1) + 1, self.opts.fast_verify);
+        std::thread::scope(|s| {
+            if self.opts.draft_tokens > 0 {
+                // The plans the rounds run (the verification's, the layer's), built now rather
+                // than in the first rounds, and beside the prompt's own (its prefill plan, the
+                // decode plan and the experts' upload): one after the other before the prompt,
+                // they held its first token back by 0.4-0.7 s (Qwen4-35B-A3B on an RTX PRO 6000).
+                // The prompt's flushes into the layer wait for the layer's plans.
+                s.spawn(move || {
+                    model.gpu_multi_plan_pub(verify_t, fast);
+                    mtp.gpu_plan(model);
+                    mtp.gpu_multi_plan(model);
+                });
+            }
+            self.prefill_chunks(tokens, chunk, overrides)
+        })
+    }
+
+    /// [`Self::prefill_mm_inner`]'s pass over the prompt's chunks.
+    fn prefill_chunks(&mut self, tokens: &[u32], chunk: usize, overrides: &[(usize, Vec<f32>)]) -> Vec<f32> {
+        let (h, w) = (self.model.cfg.hidden_size, self.model.mtp_width());
         let mut last = Vec::new();
         let mut start = 0;
         for c in tokens.chunks(self.model.prefill_chunk(chunk).max(1)) {

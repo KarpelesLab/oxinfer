@@ -1895,8 +1895,7 @@ impl CudaBackend {
     }
 
     /// [`Self::upload_weight`] through the cache of shared weights, the reference counted in `refs`.
-    fn upload_cached(&self, w: &WeightRef, refs: &mut CacheRefs) -> Option<CudaWeight> {
-        let key = weight_key(w)?;
+    fn upload_cached_key(&self, w: &WeightRef, key: WKey, refs: &mut CacheRefs) -> Option<CudaWeight> {
         let mut c = self.wcache.lock().unwrap_or_else(|p| p.into_inner());
         let cw = match c.get_mut(&key) {
             Some(e) => {
@@ -1914,7 +1913,7 @@ impl CudaBackend {
     }
 
     /// The GGUF matrices of `groups` the shared cache does not hold yet, into it at once
-    /// ([`Self::upload_many`]): what [`Self::upload_cached`] would upload one after the other
+    /// ([`Self::upload_many`]): what [`Self::upload_cached_key`] would upload one after the other
     /// through pageable memory (a MoE layer's experts are hundreds of them). Nothing when one
     /// does not fit. On a unified-memory device too: there each expert matrix (under 1 MB, below
     /// [`touch_pages`]'s threshold) went up from pages of the mapped file not yet in the process's
@@ -1924,12 +1923,26 @@ impl CudaBackend {
         if std::env::var("OXINFER_CUDA_BULK_UPLOAD").is_ok_and(|v| v == "0") {
             return;
         }
+        let ws: Vec<&WeightRef> = groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .filter(|w| matches!(w, WeightRef::Gguf(_)))
+            .collect();
+        let keys = weight_keys(&ws);
+        self.upload_new_keyed(&ws, &keys);
+    }
+
+    /// [`Self::upload_new_gguf`] of weights whose keys are known (`keys[i]`: `ws[i]`'s).
+    fn upload_new_keyed(&self, ws: &[&WeightRef], keys: &[Option<WKey>]) {
+        if std::env::var("OXINFER_CUDA_BULK_UPLOAD").is_ok_and(|v| v == "0") {
+            return;
+        }
         let mut c = self.wcache.lock().unwrap_or_else(|p| p.into_inner());
         let mut todo: Vec<(WKey, &crate::ggml::GgufMatrix, GgKernels, usize, f32)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for w in groups.iter().flat_map(|g| g.iter()) {
+        for (&w, &key) in ws.iter().zip(keys) {
             let WeightRef::Gguf(m) = w else { continue };
-            let Some(key) = weight_key(w) else { continue };
+            let Some(key) = key else { continue };
             if c.contains_key(&key) || !seen.insert(key) {
                 continue;
             }
@@ -1997,7 +2010,7 @@ impl CudaBackend {
                 gk: 0,
                 gg: Some((t.2, t.1.row_bytes() as u64, t.4)),
             };
-            // Unreferenced until `upload_cached` takes it (count 0: as if just made).
+            // Unreferenced until `upload_cached_key` takes it (count 0: as if just made).
             c.insert(t.0, (cw, 0, Some(block.clone())));
         }
     }
@@ -2078,11 +2091,18 @@ impl CudaBackend {
     /// Every weight of `groups` through the cache, or none: what this call uploaded is freed again
     /// when one does not fit (the references are dropped).
     fn upload_all(&self, groups: &[&[WeightRef]]) -> Option<(Vec<Vec<CudaWeight>>, CacheRefs)> {
-        self.upload_new_gguf(groups);
+        // (The keys once, for both: each reads three spans of every matrix.)
+        let all: Vec<&WeightRef> = groups.iter().flat_map(|g| g.iter()).collect();
+        let keys = weight_keys(&all);
+        self.upload_new_keyed(&all, &keys);
         let mut refs = self.cache_refs();
+        let mut keys = keys.into_iter();
         let mut out: Vec<Vec<CudaWeight>> = Vec::with_capacity(groups.len());
         for ws in groups {
-            let v = ws.iter().map(|w| self.upload_cached(w, &mut refs)).collect::<Option<Vec<_>>>()?;
+            let v = ws
+                .iter()
+                .map(|w| self.upload_cached_key(w, keys.next()??, &mut refs))
+                .collect::<Option<Vec<_>>>()?;
             out.push(v);
         }
         Some((out, refs))
@@ -2556,6 +2576,24 @@ pub(crate) const fn dfattn2_shmem(d: usize) -> u32 {
 pub(crate) fn dfattn2_heads(nh: usize, nkv: usize) -> u32 {
     let g = nh / nkv.max(1);
     [8, 4, 2, 1].into_iter().find(|&b| g.is_multiple_of(b)).unwrap_or(1) as u32
+}
+
+/// [`weight_key`] of each of `ws`, over the thread pool when they are many: each key reads three
+/// spans of its matrix, a page fault where a mapped file's page is not in the page table yet
+/// (Qwen4-35B-A3B's 30720 expert matrices on an RTX PRO 6000's host: 0.19-0.23 s one after the
+/// other, before the routed experts could go up).
+fn weight_keys(ws: &[&WeightRef]) -> Vec<Option<WKey>> {
+    if ws.len() < 64 {
+        return ws.iter().map(|w| weight_key(w)).collect();
+    }
+    let out: Vec<std::sync::OnceLock<Option<WKey>>> = (0..ws.len()).map(|_| std::sync::OnceLock::new()).collect();
+    const CHUNK: usize = 64;
+    crate::pool::run(ws.len().div_ceil(CHUNK), &|i| {
+        for j in i * CHUNK..((i + 1) * CHUNK).min(ws.len()) {
+            let _ = out[j].set(weight_key(ws[j]));
+        }
+    });
+    out.into_iter().map(|k| k.into_inner().flatten()).collect()
 }
 
 fn weight_key(w: &WeightRef) -> Option<(usize, usize, u64)> {
