@@ -14,9 +14,9 @@
 //!   `n` is the 12-bit window starting at bit `(n - 1 - c) k` of the row's little-endian bit
 //!   stream, an index into 4096 values). They load as [`GgmlType::LM4`] ... [`GgmlType::RTR4`]
 //!   matrices whose block scales hold the row scales then the table, with the input rotation as
-//!   the weight's Hadamard fold (so they run on the CPU's f32 path). A few `nvfp4r` matrices
-//!   (E2M1 with E4M3 scales per 16, rotated per block of 16) load as ggml NVFP4 with a fold of
-//!   16. Rank-16 adapters of the distillation (`lora.*` in `steering.safetensors`) are attached
+//!   the weight's Hadamard fold (so they run on the CPU's f32 path). The few dense `nvfp4r`
+//!   matrices (E2M1 with E4M3 scales per 16, rotated per block of 16) are decoded to f32;
+//!   `nvfp4r` expert sides load as ggml NVFP4 blocks with a fold of 16. Rank-16 adapters of the distillation (`lora.*` in `steering.safetensors`) are attached
 //!   as always-on LoRA updates of their linears; `stage4_row_scale.*` is folded into the row
 //!   scales.
 //! - **The embedding and the output head** are row buckets of different formats
@@ -92,9 +92,9 @@ pub fn resident_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-/// Applies the router mode (`stock` when the pack has modes and none is given) and the
-/// cold-expert cache size (MB) to the pack `files` is, before its model loads; an error for a
-/// router mode on another checkpoint.
+/// Applies a router mode (else the pack keeps its manifest's default, `stock` for the published
+/// split) and the cold-expert cache size (MB) to the pack `files` is, before its model loads; an
+/// error for a router mode on another checkpoint.
 pub fn configure(files: &mut ModelFiles, router_mode: Option<&str>, cold_cache_mb: Option<usize>) -> Result<()> {
     let Some(p) = files.lamq_mut() else {
         if let Some(m) = router_mode {
