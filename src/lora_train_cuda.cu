@@ -972,6 +972,313 @@ extern "C" __global__ void __launch_bounds__(256) attn_back_kv(AttP p) {
     }
 }
 
+// ---- Tiled attention (FlashAttention-2's blocking, f32 on the CUDA cores) ----
+// A block of 256 threads (16 x 16: ty = tid / 16, tx = tid % 16) holds a tile of scores, rows
+// ty + 16 r and columns tx + 16 c, and a tile of outputs, rows ty + 16 r and columns of each
+// 64-wide slice of the head tx + 16 e. Every dot product of a query and a key is summed over the
+// head in order (fmaf, d ascending), in every kernel: the backward's scores are the forward's,
+// bit for bit. Row sums and maxima over a tile reduce across the 16 lanes of a half warp in a
+// fixed order.
+
+#define TA_LD 33  // floats per shared row of a 32-wide slice
+#define TP_LD 65  // floats per shared row of a 64-wide tile of probabilities
+
+// acc[r][c] += A[ty + 16 r] . B[tx + 16 c] over the head (hd floats): A's rows `lda` floats apart
+// (rows from `an` on read as 0), B's likewise. As / Bs hold 16 RM and 16 RN rows of 33.
+template <int RM, int RN>
+__device__ __forceinline__ void ta_dot(float (&acc)[RM][RN], const float* A, u32 lda, u32 an, const float* B, u32 ldb, u32 bn, u32 hd,
+                                       float* As, float* Bs) {
+    u32 tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+    for (u32 d0 = 0; d0 < hd; d0 += 32) {
+#pragma unroll
+        for (int s = 0; s < RM * 2; s++) {
+            u32 e = tid + 256 * s, r = e >> 5, k = e & 31;
+            As[r * TA_LD + k] = r < an ? A[(u64)r * lda + d0 + k] : 0.f;
+        }
+#pragma unroll
+        for (int s = 0; s < RN * 2; s++) {
+            u32 e = tid + 256 * s, r = e >> 5, k = e & 31;
+            Bs[r * TA_LD + k] = r < bn ? B[(u64)r * ldb + d0 + k] : 0.f;
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int k = 0; k < 32; k++) {
+            float a[RM], b[RN];
+#pragma unroll
+            for (int r = 0; r < RM; r++) a[r] = As[(ty + 16 * r) * TA_LD + k];
+#pragma unroll
+            for (int c = 0; c < RN; c++) b[c] = Bs[(tx + 16 * c) * TA_LD + k];
+#pragma unroll
+            for (int r = 0; r < RM; r++)
+#pragma unroll
+                for (int c = 0; c < RN; c++) acc[r][c] = fmaf(a[r], b[c], acc[r][c]);
+        }
+        __syncthreads();
+    }
+}
+
+// o[r][s][e] += sum_k P[ty + 16 r][k] V[k][64 s + tx + 16 e], k < 64: P in shared memory (rows of
+// TP_LD), V's rows `ldv` floats apart (rows from `vn` on read as 0); Vs holds 64 x 64 floats.
+template <int RM>
+__device__ __forceinline__ void ta_pv(float (&o)[RM][4][4], const float* P, const float* V, u32 ldv, u32 vn, u32 hd, float* Vs) {
+    u32 tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+#pragma unroll
+    for (int s = 0; s < 4; s++) {
+        if (64 * s >= hd) break;
+        u32 d0 = 64 * s;
+#pragma unroll
+        for (int q = 0; q < 16; q++) {
+            u32 e = tid + 256 * q, r = e >> 6, k = e & 63;
+            Vs[e] = (r < vn && d0 + k < hd) ? V[(u64)r * ldv + d0 + k] : 0.f;
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (int k = 0; k < 64; k++) {
+            float pv[RM], vv[4];
+#pragma unroll
+            for (int r = 0; r < RM; r++) pv[r] = P[(ty + 16 * r) * TP_LD + k];
+#pragma unroll
+            for (int e = 0; e < 4; e++) vv[e] = Vs[k * 64 + tx + 16 * e];
+#pragma unroll
+            for (int r = 0; r < RM; r++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) o[r][s][e] = fmaf(pv[r], vv[e], o[r][s][e]);
+        }
+        __syncthreads();
+    }
+}
+
+// Sum and maximum over the 16 lanes of a half warp (the threads of one ty).
+__device__ __forceinline__ float half_sum(float v) {
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float half_max(float v) {
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+// The forward: a block per (64 queries, head), the keys 64 at a time up to the diagonal, with
+// the online softmax. Writes `out` and `stats` as attn_fwd does.
+extern "C" __global__ void __launch_bounds__(256) attn_fwd_t(AttP p) {
+    __shared__ float sm[2 * 64 * TA_LD];
+    __shared__ float Ps[64 * TP_LD];
+    u32 tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+    u32 nqt = (p.t + 63) / 64, qt = nqt - 1 - blockIdx.x, h = blockIdx.y, kvh = h / (p.nh / p.nkv);
+    u32 i0 = 64 * qt, qn = min(64u, p.t - i0), kw = p.nkv * p.hd, qw = p.nh * p.hd;
+    const float* Q = p.q + ((u64)i0 * p.nh + h) * p.hd;
+    float o[4][4][4], m[4], l[4];
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
+        m[r] = -INFINITY, l[r] = 0.f;
+#pragma unroll
+        for (int s = 0; s < 4; s++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) o[r][s][e] = 0.f;
+    }
+    for (u32 j0 = 0; j0 <= i0; j0 += 64) {
+        float s[4][4];
+#pragma unroll
+        for (int r = 0; r < 4; r++)
+#pragma unroll
+            for (int c = 0; c < 4; c++) s[r][c] = 0.f;
+        u32 kn = min(64u, p.t - j0);
+        ta_dot<4, 4>(s, Q, qw, qn, p.k + ((u64)j0 * p.nkv + kvh) * p.hd, kw, kn, p.hd, sm, sm + 64 * TA_LD);
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            u32 i = i0 + ty + 16 * r;
+            float mx = -INFINITY;
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                u32 j = j0 + tx + 16 * c;
+                if (j > i || i >= p.t) s[r][c] = -INFINITY;
+                mx = fmaxf(mx, s[r][c]);
+            }
+            mx = half_max(mx);
+            float mn = fmaxf(m[r], mx);
+            float corr = mn == -INFINITY ? 1.f : expf(m[r] - mn);
+            float ls = 0.f;
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                float pe = s[r][c] == -INFINITY ? 0.f : expf(s[r][c] - mn);
+                ls += pe;
+                Ps[(ty + 16 * r) * TP_LD + tx + 16 * c] = pe;
+            }
+            l[r] = l[r] * corr + half_sum(ls);
+            m[r] = mn;
+#pragma unroll
+            for (int q = 0; q < 4; q++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) o[r][q][e] *= corr;
+        }
+        __syncthreads();
+        ta_pv<4>(o, Ps, p.v + ((u64)j0 * p.nkv + kvh) * p.hd, kw, kn, p.hd, sm);
+    }
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
+        u32 i = i0 + ty + 16 * r;
+        if (i >= p.t) continue;
+        u64 row = (u64)i * p.nh + h;
+        float inv = 1.f / l[r];
+#pragma unroll
+        for (int s = 0; s < 4; s++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                u32 d = 64 * s + tx + 16 * e;
+                if (d < p.hd) p.out[row * p.hd + d] = o[r][s][e] * inv;
+            }
+        if (tx == 0) {
+            p.stats[2 * row] = m[r];
+            p.stats[2 * row + 1] = inv;
+        }
+    }
+}
+
+// D = sum_d ga out per (query, head) (= sum_j p_j dp_j), a warp per row.
+extern "C" __global__ void __launch_bounds__(256) attn_dd(AttP p) {
+    u32 wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (wid >= p.t * p.nh) return;
+    float s = 0.f;
+    for (u32 d = lane; d < p.hd; d += 32) s += p.ga[(u64)wid * p.hd + d] * p.out[(u64)wid * p.hd + d];
+    s = warp_sum(s);
+    if (lane == 0) p.dd[wid] = s;
+}
+
+// The queries' gradient: a block per (64 queries, head), the keys 64 at a time:
+// gq = sum_j p_j (dp_j - D) k_j. Needs `dd` (attn_dd).
+extern "C" __global__ void __launch_bounds__(256) attn_back_q_t(AttP p) {
+    __shared__ float sm[2 * 64 * TA_LD];
+    __shared__ float Ps[64 * TP_LD];
+    u32 tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+    u32 nqt = (p.t + 63) / 64, qt = nqt - 1 - blockIdx.x, h = blockIdx.y, kvh = h / (p.nh / p.nkv);
+    u32 i0 = 64 * qt, qn = min(64u, p.t - i0), kw = p.nkv * p.hd, qw = p.nh * p.hd;
+    const float* Q = p.q + ((u64)i0 * p.nh + h) * p.hd;
+    const float* G = p.ga + ((u64)i0 * p.nh + h) * p.hd;
+    float g[4][4][4], m[4], inv[4], D[4];
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
+        u32 i = i0 + ty + 16 * r;
+        u64 row = (u64)min(i, p.t - 1) * p.nh + h;
+        m[r] = p.stats[2 * row], inv[r] = p.stats[2 * row + 1], D[r] = p.dd[row];
+#pragma unroll
+        for (int s = 0; s < 4; s++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) g[r][s][e] = 0.f;
+    }
+    for (u32 j0 = 0; j0 <= i0; j0 += 64) {
+        float s[4][4], dp[4][4];
+#pragma unroll
+        for (int r = 0; r < 4; r++)
+#pragma unroll
+            for (int c = 0; c < 4; c++) s[r][c] = dp[r][c] = 0.f;
+        u32 kn = min(64u, p.t - j0);
+        ta_dot<4, 4>(s, Q, qw, qn, p.k + ((u64)j0 * p.nkv + kvh) * p.hd, kw, kn, p.hd, sm, sm + 64 * TA_LD);
+        ta_dot<4, 4>(dp, G, qw, qn, p.v + ((u64)j0 * p.nkv + kvh) * p.hd, kw, kn, p.hd, sm, sm + 64 * TA_LD);
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            u32 i = i0 + ty + 16 * r;
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                u32 j = j0 + tx + 16 * c;
+                float pj = (j > i || i >= p.t) ? 0.f : expf(s[r][c] - m[r]) * inv[r];
+                Ps[(ty + 16 * r) * TP_LD + tx + 16 * c] = pj * (dp[r][c] - D[r]);
+            }
+        }
+        __syncthreads();
+        ta_pv<4>(g, Ps, p.k + ((u64)j0 * p.nkv + kvh) * p.hd, kw, kn, p.hd, sm);
+    }
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
+        u32 i = i0 + ty + 16 * r;
+        if (i >= p.t) continue;
+        u64 row = (u64)i * p.nh + h;
+#pragma unroll
+        for (int s = 0; s < 4; s++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                u32 d = 64 * s + tx + 16 * e;
+                if (d < p.hd) p.gq[row * p.hd + d] = g[r][s][e];
+            }
+    }
+}
+
+// The keys' and values' gradients: a block per (32 keys, key / value head), over the query
+// heads that read it and their queries from the first key on, 64 at a time:
+// gk = sum_i p (dp - D_i) q_i, gv = sum_i p ga_i.
+extern "C" __global__ void __launch_bounds__(256) attn_back_kv_t(AttP p) {
+    __shared__ float sm[64 * 64]; // As (32 rows of 33), Bs (64 rows of 33); Vs (64 x 64) over both
+    __shared__ float Ps[32 * TP_LD];
+    u32 tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+    u32 j0 = 32 * blockIdx.x, kvh = blockIdx.y, rep = p.nh / p.nkv;
+    u32 kn = min(32u, p.t - j0), kw = p.nkv * p.hd, qw = p.nh * p.hd;
+    const float* K = p.k + ((u64)j0 * p.nkv + kvh) * p.hd;
+    const float* V = p.v + ((u64)j0 * p.nkv + kvh) * p.hd;
+    float gk[2][4][4], gv[2][4][4];
+#pragma unroll
+    for (int r = 0; r < 2; r++)
+#pragma unroll
+        for (int s = 0; s < 4; s++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) gk[r][s][e] = gv[r][s][e] = 0.f;
+    float* As = sm;
+    float* Bs = sm + 32 * TA_LD;
+    for (u32 hh = 0; hh < rep; hh++) {
+        u32 h = kvh * rep + hh;
+        for (u32 i0 = j0; i0 < p.t; i0 += 64) {
+            u32 qn = min(64u, p.t - i0);
+            const float* Q = p.q + ((u64)i0 * p.nh + h) * p.hd;
+            const float* G = p.ga + ((u64)i0 * p.nh + h) * p.hd;
+            float s[2][4], dp[2][4];
+#pragma unroll
+            for (int r = 0; r < 2; r++)
+#pragma unroll
+                for (int c = 0; c < 4; c++) s[r][c] = dp[r][c] = 0.f;
+            ta_dot<2, 4>(s, K, kw, kn, Q, qw, qn, p.hd, As, Bs);
+            ta_dot<2, 4>(dp, V, kw, kn, G, qw, qn, p.hd, As, Bs);
+            float ds[2][4];
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                u32 i = i0 + tx + 16 * c;
+                u64 row = (u64)min(i, p.t - 1) * p.nh + h;
+                float m = p.stats[2 * row], inv = p.stats[2 * row + 1], D = p.dd[row];
+#pragma unroll
+                for (int r = 0; r < 2; r++) {
+                    u32 j = j0 + ty + 16 * r;
+                    float pj = (i < j || i >= p.t || j >= p.t) ? 0.f : expf(s[r][c] - m) * inv;
+                    ds[r][c] = pj * (dp[r][c] - D);
+                    Ps[(ty + 16 * r) * TP_LD + tx + 16 * c] = pj;
+                }
+            }
+            __syncthreads();
+            ta_pv<2>(gv, Ps, G, qw, qn, p.hd, sm);
+#pragma unroll
+            for (int r = 0; r < 2; r++)
+#pragma unroll
+                for (int c = 0; c < 4; c++) Ps[(ty + 16 * r) * TP_LD + tx + 16 * c] = ds[r][c];
+            __syncthreads();
+            ta_pv<2>(gk, Ps, Q, qw, qn, p.hd, sm);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        u32 j = j0 + ty + 16 * r;
+        if (j >= p.t) continue;
+        u64 row = (u64)j * p.nkv + kvh;
+#pragma unroll
+        for (int s = 0; s < 4; s++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                u32 d = 64 * s + tx + 16 * e;
+                if (d < p.hd) {
+                    p.gk[row * p.hd + d] = gk[r][s][e];
+                    p.gv[row * p.hd + d] = gv[r][s][e];
+                }
+            }
+    }
+}
+
 // att = att_pre * sigmoid(gate), the gate of (token i, head h) at qg + i qwg + h 2 hd + hd.
 extern "C" __global__ void gate_fwd(const float* pre, const float* qg, float* att, u32 t, u32 nh, u32 hd) {
     u64 e = (u64)blockIdx.x * blockDim.x + threadIdx.x;

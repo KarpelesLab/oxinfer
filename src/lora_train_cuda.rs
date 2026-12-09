@@ -191,6 +191,10 @@ struct Kern {
     attn_fwd: F,
     attn_back_q: F,
     attn_back_kv: F,
+    attn_fwd_t: F,
+    attn_dd: F,
+    attn_back_q_t: F,
+    attn_back_kv_t: F,
     gate_fwd: F,
     gate_back: F,
     tok_loss: F,
@@ -235,6 +239,10 @@ impl Kern {
             attn_fwd: get("attn_fwd")?,
             attn_back_q: get("attn_back_q")?,
             attn_back_kv: get("attn_back_kv")?,
+            attn_fwd_t: get("attn_fwd_t")?,
+            attn_dd: get("attn_dd")?,
+            attn_back_q_t: get("attn_back_q_t")?,
+            attn_back_kv_t: get("attn_back_kv_t")?,
             gate_fwd: get("gate_fwd")?,
             gate_back: get("gate_back")?,
             tok_loss: get("tok_loss")?,
@@ -562,6 +570,8 @@ pub struct CudaHybrid<'m, 'a> {
     shared: bool,
     /// The record budget in bytes, over [`Self::record_budget`]'s (tests).
     record_limit: std::cell::Cell<Option<usize>>,
+    /// The attention kernels of a warp per query (tests: against the tiled ones).
+    warp_attn: std::cell::Cell<bool>,
 }
 
 /// Device time per kernel, with `OXINFER_TRAIN_PROF` set (each launch then waits for the device),
@@ -810,6 +820,7 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
             sms: super::sms().max(1),
             shared,
             record_limit: std::cell::Cell::new(None),
+            warp_attn: std::cell::Cell::new(false),
         };
         let c = &model.cfg;
         let h = c.hidden_size;
@@ -1353,6 +1364,13 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
         Ok(loss)
     }
 
+    /// The attention kernels of a warp per query (`OXINFER_TRAIN_ATTN=warp`, or the tests'
+    /// [`Self::warp_attn`]) instead of the tiled ones.
+    fn warp_attention(&self) -> bool {
+        static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.warp_attn.get() || *ENV.get_or_init(|| std::env::var("OXINFER_TRAIN_ATTN").is_ok_and(|v| v == "warp"))
+    }
+
     fn copy(&self, dst: u64, src: u64, floats: usize) -> Result<()> {
         if unsafe { self.be.cu.cuMemcpyDtoD_v2(dst, src, 4 * floats) } != 0 {
             bail!("CUDA training: a device copy failed");
@@ -1421,7 +1439,11 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
                     hd: hd as u32,
                     ..AttP::default()
                 };
-                self.launch(self.k.attn_fwd, ((t * nh).div_ceil(8) as u32, 1, 1), 256, &mut args![ap])?;
+                if self.warp_attention() {
+                    self.launch(self.k.attn_fwd, ((t * nh).div_ceil(8) as u32, 1, 1), 256, &mut args![ap])?;
+                } else {
+                    self.launch(self.k.attn_fwd_t, (t.div_ceil(64) as u32, nh as u32, 1), 256, &mut args![ap])?;
+                }
                 r.att = if gated {
                     let att = self.buf(ar, t * qw)?;
                     let (tu, nhu, hdu) = (t as u32, nh as u32, hd as u32);
@@ -1621,6 +1643,7 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
                     q: r.q,
                     k: r.kn,
                     v: r.v,
+                    out: r.att_pre,
                     stats: r.stats,
                     ga: g_att,
                     gq: g_q,
@@ -1633,8 +1656,15 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
                     hd: hdu,
                     ..AttP::default()
                 };
-                self.launch(self.k.attn_back_q, ((t * nh).div_ceil(8) as u32, 1, 1), 256, &mut args![ap])?;
-                self.launch(self.k.attn_back_kv, ((t * nkv) as u32, 1, 1), 256, &mut args![ap])?;
+                if self.warp_attention() {
+                    self.launch(self.k.attn_back_q, ((t * nh).div_ceil(8) as u32, 1, 1), 256, &mut args![ap])?;
+                    self.launch(self.k.attn_back_kv, ((t * nkv) as u32, 1, 1), 256, &mut args![ap])?;
+                } else {
+                    self.launch(self.k.attn_dd, ((t * nh).div_ceil(8) as u32, 1, 1), 256, &mut args![ap])?;
+                    let qt = t.div_ceil(64) as u32;
+                    self.launch(self.k.attn_back_q_t, (qt, nh as u32, 1), 256, &mut args![ap])?;
+                    self.launch(self.k.attn_back_kv_t, (t.div_ceil(32) as u32, nkv as u32, 1), 256, &mut args![ap])?;
+                }
                 let g_kraw = self.buf(ar, t * kvw)?;
                 let (hq, hk) = self.head_ps(r, *q_norm, *k_norm, rope);
                 self.launch(self.k.head_back, ((t * nh) as u32, 1, 1), 128, &mut args![hq, g_q, g_qg])?;
@@ -1843,6 +1873,37 @@ mod tests {
         let d = lc.iter().zip(&lg).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         eprintln!("logits within {d:.2e}");
         assert!(d < 2e-3, "logits within {d}");
+    }
+
+    /// The tiled attention kernels against those of a warp per query: episodes shorter than a
+    /// tile, of whole tiles and not, logits and every gradient tensor.
+    #[test]
+    fn lora_cuda_tiled_attention_matches_warp_kernels() {
+        let Some(be) = backend() else { return };
+        let m = tiny("tiles");
+        let ad = adapter(&m, 11, None);
+        let gpu = CudaHybrid::with_backend(&m, be).unwrap();
+        let obj = Objective::new(4.0);
+        for (w, p, c) in [(1.0f32, 9, 20), (1.0, 64, 64), (-0.7, 100, 157), (1.0, 31, 290)] {
+            let ep = Episode::new("e", toks(p, 8), toks(c, 9), w);
+            let (mut gt, mut gw) = (ad.zero_grads(), ad.zero_grads());
+            let lt = gpu.episode(Some(&ad), &ep, obj, Some((&mut gt, 1.0))).unwrap();
+            gpu.warp_attn.set(true);
+            let lw = gpu.episode(Some(&ad), &ep, obj, Some((&mut gw, 1.0))).unwrap();
+            gpu.warp_attn.set(false);
+            let e = worst(&gt, &gw);
+            eprintln!("{} tokens: loss tiled {lt:.7} warp {lw:.7}, worst gradient tensor {e:.2e}", p + c);
+            assert!((lt - lw).abs() <= 1e-5 * lw.abs().max(1e-3), "loss {lt} {lw}");
+            assert!(e < 1e-4, "worst gradient tensor {e:.3e}");
+        }
+        let t = toks(333, 3);
+        let d = gpu.upload(&ad).unwrap();
+        let lt = gpu.logits(Some(&d), &t).unwrap();
+        gpu.warp_attn.set(true);
+        let lw = gpu.logits(Some(&d), &t).unwrap();
+        let diff = lt.iter().zip(&lw).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        eprintln!("logits within {diff:.2e}");
+        assert!(diff < 1e-4, "logits within {diff}");
     }
 
     /// An adapter from layer 2 up: the backward stops there, with the CPU trainer's gradients.
