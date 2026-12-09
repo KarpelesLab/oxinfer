@@ -639,8 +639,111 @@ the same way), under `language_model` as for the image-text release the file com
 GGUF-trained adapter is the one the safetensors release, peft and `--lora` read: see the checks
 below.
 
-**No GPU.** Training runs on the CPU (the command starts no GPU backend); the adapter it writes
-runs on any device the model runs on.
+**On the CPU by default.** Without `--device cuda` (below) training runs on the CPU (the command
+starts no GPU backend); the adapter it writes runs on any device the model runs on.
+
+### On CUDA
+
+`oxinfer lora-train --device cuda` (and `qwen35_train --device cuda`) runs the passes on an NVIDIA
+GPU, `src/lora_train_cuda.rs` with its kernels in `src/lora_train_cuda.cu` (compiled by NVRTC on
+first use and cached as the backend's other modules). The loop, episodes, objective, gate and
+adapter folder are the CPU's; only the passes move:
+
+- **What runs on the device**: the whole forward with what the backward reads, the head's loss
+  and its gradient over the completion, and the whole backward down to the lowest adapted layer:
+  the frozen projections transposed (`W^T g` read from the weights as stored: no transposed copy
+  is made), the adapters' products, RMSNorm, SwiGLU, gated attention with partial RoPE and
+  per-head norms (FlashAttention-2's two backward passes, per query then per key), the causal
+  convolution and the gated delta rule (states kept every 64 tokens and rebuilt a chunk at a time,
+  each head's state split by value columns over four blocks). The host looks up the embeddings and
+  sums the loss. `oxinfer::cuda::train::DeviceAdapter` keeps an adapter, its gradients and AdamW's
+  moments on the device for a step there (`lora-train` itself keeps the CPU's optimizer: the
+  gradients come back after each episode).
+- **Memory**: the bf16 weights are the model's own device copies; `--quant q8` / `q4` loads get a
+  bf16 copy of the dequantized values (so they save no device memory). The layers' records are
+  kept when they fit in free device memory (`OXINFER_TRAIN_RECORD_GB` caps it), else each layer
+  runs again in the backward, as on the CPU.
+- **Precision**: the frozen products run on the tensor cores against bf16 weights with each f32
+  activation split into two bf16 halves (about 16 bits), every 32-wide step summed in f32; the rest
+  is f32 (the softmax sums of the head in f64). Every reduction has a fixed order: a pass gives the
+  same bits every time on a given GPU. For a quantized load both passes use the bf16-rounded
+  dequantized weights (the CPU's forward uses its quantized kernels, which round activations to
+  int8), so there the two trainers differ by more.
+- `OXINFER_TRAIN_PROF=1` prints the device time per kernel.
+
+Against the CPU trainer, one episode (half prompt, half completion; a random rank-4 adapter with
+`B` nonzero; `qwen35_train compare`), RTX 5080, relative L2 error per gradient tensor (`A` and `B`
+of every module):
+
+| model, episode, targets | tensors | median / worst | all together | loss, CUDA / CPU | logits, max difference |
+|---|---:|---|---:|---|---:|
+| 0.8B, 64 tokens, default 4 | 96 | 1.7e-4 / 6.2e-4 | 1.8e-4 | 1.317567 / 1.317566 | 2.5e-4 |
+| 0.8B, 512 tokens, all 12 | 372 | 6.4e-5 / 3.0e-4 | 5.8e-5 | 0.258959 / 0.258958 | 2.0e-4 |
+| 0.8B, 2,048 tokens, all 12 | 372 | 3.5e-5 / 2.6e-4 | 3.1e-5 | 0.220294 / 0.220295 | 3.3e-4 |
+| 4B-Base, 160 tokens, all 12 | 496 | 6.2e-4 / 2.0e-3 | 5.3e-4 | 0.277669 / 0.277668 | 1.2e-3 |
+| 4B-Base, 512 tokens, all 12 | 496 | 2.5e-4 / 9.8e-4 | 2.4e-4 | 0.195808 / 0.195806 | 5.5e-3 |
+| 0.8B `--quant q8`, 160 tokens, default 4 | 96 | 8.6e-3 / 2.4e-2 | 8.8e-3 | 0.245947 / 0.245934 | 0.11 |
+| 0.8B `--quant q4`, 160 tokens, default 4 | 96 | 9.4e-3 / 3.5e-2 | 9.2e-3 | 0.219195 / 0.220160 | 0.14 |
+
+(The rows ran on the build before the delta rule's column split, but the 0.8B 2,048-token row,
+run again after it; before, its worst tensor was 2.5e-4, the rest within the digits shown. The CPU trainer is itself 6.9e-4 / 2.5e-3 from peft on
+the 4B-Base at 160 tokens, table above.) A second CUDA run gave the same bits in every row. The
+worst tensors are small ones (`in_proj_z`, `in_proj_a` A of middle layers). Unit tests on the tiny
+checkpoint with heads of 128 (`cargo test --lib cuda::train`, skipped without an NVIDIA device):
+worst gradient tensor 5.8e-5 from the CPU trainer's for a rewarded and a penalized episode over
+four of the rule's chunks, logits within 3.6e-5, the same bits again and with the records rebuilt
+per layer, an adapter from layer 2 up, and the device's AdamW against the host's (also on the 0.8B:
+5 steps, adapters within 6.8e-6, `qwen35_train optim`).
+
+The specialization run of the next section (120 synthetic examples, 69 steps of batches of 4,
+`--lr 1e-3`, 3 epochs) with `--device cuda` and without, RTX 5080 and the same 64-thread
+Threadripper:
+
+| | 0.8B CPU | 0.8B CUDA | 4B-Base CPU | 4B-Base CUDA |
+|---|---:|---:|---:|---:|
+| loss of steps 1 / 2 / 5 | 1.48802 / 0.80851 / 0.00864 | 1.48802 / 0.80850 / 0.00864 | 1.37773 / 0.81758 / 0.02885 | 1.37773 / 0.81757 / 0.02892 |
+| 69 steps | 62.7 s | 14.9 s | 214 s | 33.2 s |
+| training loss after | 0.00019 | 0.00044 | 0.00015 | 0.00004 |
+| held-out loss, base / adapter | 1.342 / 0.0118 | 1.342 / 0.0093 | 1.325 / 0.0024 | 1.325 / 0.0012 |
+| peak resident memory (host) | 3.83 GB | 1.99 GB | 18.25 GB | 9.41 GB |
+
+The 0.8B's step losses were within 1.5% of the CPU's for the first 12 steps (a run on the build
+before the column split, which ended at 17.9 s and held-out loss 0.0142), then part (with the loss
+near 0, AdamW's normalized steps magnify the gradients' differences); both adapters pass the gate.
+
+Speed: tokens of one episode per second (`qwen35_train bench`, rank 8 on the default targets, half
+the episode completion; the third repetition), loss only / loss and gradient:
+
+| model, episode | RTX 5080, CUDA | Threadripper, 64 threads | RTX PRO 6000, CUDA | that machine's CPU, 192 threads |
+|---|---:|---:|---:|---:|
+| 0.8B, 48 tokens | 2,136 / 917 | 535 / 199 | | |
+| 0.8B, 512 tokens | 11,922 / 3,617 | 761 / 322 | | |
+| 0.8B, 2,048 tokens | 11,465 / 2,405 | 855 / 320 | | |
+| 4B-Base, 48 tokens | 896 / 424 | 176 / 67 | 1,084 / 530 | 145 / 52 |
+| 4B-Base, 512 tokens | 3,338 / 894 | 303 / 119 | 5,696 / 2,114 | 209 / 105 |
+| 4B-Base, 2,048 tokens | 3,194 / 652 | 268 / 68 | 6,770 / 1,664 | 245 / 107 |
+| 9B, 48 tokens | | | 997 / 442 | 123 / 45 |
+| 9B, 512 tokens | | | 3,801 / 1,527 | 184 / 91 |
+| 9B, 2,048 tokens | | | 4,485 / 1,098 | 145 / 48 |
+| Qwen3.8-27B, 48 tokens | | | 338 / 151 | |
+| Qwen3.8-27B, 512 tokens | | | 1,336 / 538 | 59 / 28 (second repetition) |
+| Qwen3.8-27B, 2,048 tokens | | | 1,386 / 331 | |
+
+On the RTX 5080 (16 GB) the 4B-Base's records do not fit beside its weights, so each layer runs
+again in the backward; on the RTX PRO 6000 (`OXINFER_TRAIN_RECORD_GB=24`, a live server sharing
+the card) they were kept up to that budget. Peak resident host memory there: 9.4 GB (4B-Base),
+19.2 GB (9B), 54.7 GB (27B) with CUDA, against 18.9 to 38.7 GB, 36 to 41.6 GB and 121.9 GB on the
+CPU. The RTX PRO 6000 numbers ran on the build before two later changes that do not touch real
+models' arithmetic (loads of weights with fewer than 8 rows; clippy fixes). Device time of two
+4B-Base episodes of 512 tokens with their gradient and two without, RTX 5080, before the delta
+rule's column split: forward products 37% (the forward runs twice there), the rule's backward 22%,
+transposed products 12%, the adapters' small products 10%, attention 13%; the split took the
+rule's backward from 0.386 s to 0.112 s (8% of the device time after it).
+
+Not done on CUDA: the dense Qwen3 / Llama trainer and Inkling-2 (refused with `--device cuda`),
+Qwen3.5 GGUF files and the MoE models (refused; the CPU trainer covers both), the optimizer on the device inside `lora-train`,
+Gated DeltaNet heads other than 128 wide, attention heads wider than 256, and tuned attention
+kernels (one warp per query, so long episodes' attention is quadratic on CUDA cores).
 
 ### Mixture-of-experts models
 
@@ -946,11 +1049,12 @@ dataset's short style, 3 of them equal to the dataset's output:
 (The adapter's circle area is 16 x 3.14. Exact match is not the measure for open-ended
 instructions: the held-out loss is.)
 
-Not checked: Metal or any GPU (training runs on the CPU only), episodes over 8,192 tokens, and
-whether an adapter trained on the Alpaca slice helps on anything but that format; of the MoE
-models, Qwen3.6-35B-A3B (only Qwen3.5-35B-A3B was run), their GGUF files, peft on the 35B
-itself (only on the tiny MoE: the 35B in f32 does not fit beside the trainer), and a router
-target (the router is frozen).
+Not checked: Metal or GPUs other than NVIDIA ones (CUDA training, dense Qwen3.5 only: "On
+CUDA" above), episodes over 8,192 tokens, and whether an adapter trained on the Alpaca slice
+helps on anything but that format; of the MoE models, Qwen3.6-35B-A3B (only Qwen3.5-35B-A3B
+was run), their GGUF files, training them on CUDA, peft on the 35B itself (only on the tiny
+MoE: the 35B in f32 does not fit beside the trainer), and a router target (the router is
+frozen).
 
 ## Inkling-2
 
