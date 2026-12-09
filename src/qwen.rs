@@ -119,6 +119,9 @@ pub(crate) struct Moe<'a> {
     /// Qwen4-Exp: prefill passes take the router logits from the matmul path (on the GPU when
     /// there is one), through this f32 copy of `router` made on first use.
     pub(crate) router_mm: Option<std::sync::OnceLock<Lin<'static>>>,
+    /// A LookAtMyQuant pack's routed experts (hot in memory, cold read from storage), which run
+    /// in place of `experts` (then empty; see [`crate::lamq`]).
+    pub(crate) lamq: Option<Box<crate::lamq::Experts<'a>>>,
 }
 
 // One per layer, built once.
@@ -261,6 +264,9 @@ pub struct QwenModel<'a> {
     pub(crate) part: Part,
     /// New sessions' attention caches store half keys and values ([`Self::set_kv_half`]).
     kv_half: bool,
+    /// A LookAtMyQuant pack's output head (row buckets of different formats), which computes the
+    /// logits in place of `lm_head` (then empty; see [`crate::lamq`]).
+    pub(crate) lamq_head: Option<crate::lamq::Head<'a>>,
 }
 
 /// The gated query projection from its two halves stored apart (llama.cpp's MiniCPM5 GGUF: `q`
@@ -915,7 +921,11 @@ pub(crate) struct Loader<'a, 'c> {
 impl<'a> Loader<'a, '_> {
     pub fn has(&self, n: &str) -> bool {
         let f = self.files;
-        f.has(n) || f.has(&format!("{n}.q8")) || f.has(&format!("{n}.q4")) || f.has(&format!("{n}_packed"))
+        f.has(n)
+            || f.has(&format!("{n}.q8"))
+            || f.has(&format!("{n}.q4"))
+            || f.has(&format!("{n}_packed"))
+            || f.lamq().is_some_and(|p| p.has(n))
     }
 
     /// Small parameter vectors are stored as BF16 in some checkpoints and F32 in others.
@@ -1009,6 +1019,40 @@ impl<'a> Loader<'a, '_> {
         if cfg.num_experts_per_tok == 0 || cfg.num_experts_per_tok > n_exp {
             bail!("num_experts_per_tok {} with {n_exp} experts", cfg.num_experts_per_tok);
         }
+        // A LookAtMyQuant pack: its own experts (and router set), the shared expert as usual.
+        if let Some(p) = files.lamq() {
+            let l: usize = mp
+                .split("layers.")
+                .nth(1)
+                .and_then(|r| r.split('.').next())
+                .and_then(|n| n.parse().ok())
+                .with_context(|| format!("{mp}: no layer number"))?;
+            let ex = p.experts(l, cfg.num_experts_per_tok)?;
+            if ex.n != n_exp || ex.inter != mi {
+                bail!(
+                    "layer {l}: {} experts of {} in the pack, the config says {n_exp} of {mi}",
+                    ex.n,
+                    ex.inter
+                );
+            }
+            let router = match p.router(files, l)? {
+                Some(r) => r,
+                None => self.getf(&format!("{mp}gate.weight"), &[n_exp, h])?,
+            };
+            if router.len() != n_exp * h {
+                bail!("layer {l}: router of {} values", router.len());
+            }
+            let gate_name = format!("{mp}shared_expert_gate.weight");
+            return Ok(Ffn::Moe(Moe {
+                router,
+                experts: Experts::fused(Vec::new(), Vec::new(), cfg.num_experts_per_tok, mi, cfg.mlp_act()),
+                shared: Some(self.mlp(&format!("{mp}shared_expert."), cfg.shared_expert_intermediate_size)?),
+                shared_gate: Some(self.getf(&gate_name, &[1, h])?),
+                route_bias: None,
+                router_mm: None,
+                lamq: Some(Box::new(ex)),
+            }));
+        }
         let experts = Experts::load(
             files,
             &format!("{mp}experts."),
@@ -1054,6 +1098,7 @@ impl<'a> Loader<'a, '_> {
             },
             route_bias,
             router_mm: cfg.is_exp().then(std::sync::OnceLock::new),
+            lamq: None,
         }))
     }
 }
@@ -1115,7 +1160,14 @@ impl<'a> QwenModel<'a> {
             h,
             if tied { quant } else { table_quant(quant) },
         )?;
-        let lm_head = if tied {
+        // A LookAtMyQuant pack's head is row buckets of different formats (`lamq_head`).
+        let lamq_head = match files.lamq() {
+            Some(p) => Some(p.head()?),
+            None => None,
+        };
+        let lm_head = if lamq_head.is_some() {
+            Lin::bf16_owned(crate::quant::PageVec::zeroed(0))
+        } else if tied {
             ld.lin(&format!("{prefix}embed_tokens.weight"), cfg.vocab_size, h)?
         } else {
             ld.lin(head, cfg.vocab_size, h)?
@@ -1274,6 +1326,26 @@ impl<'a> QwenModel<'a> {
                 }
             }
         }
+        if let Some(p) = files.lamq() {
+            let (mut hot, mut hb, mut all) = (0, 0, 0);
+            for l in &layers {
+                if let Ffn::Moe(Moe { lamq: Some(e), .. }) = &l.ffn {
+                    hot += e.hot_count();
+                    hb += e.hot_bytes();
+                    all += e.n;
+                }
+            }
+            eprintln!(
+                "[LookAtMyQuant {}: {hot} of {all} routed experts in memory ({:.2} GB){}{}]",
+                p.format(),
+                hb as f64 / 1e9,
+                p.cold().map_or(String::new(), |c| format!(
+                    ", the others read from storage (cache {} MB)",
+                    c.stats().budget >> 20
+                )),
+                p.router_mode().map_or(String::new(), |m| format!(", router mode {m}"))
+            );
+        }
         // Hadamard-folded checkpoints: every folded tensor must have been loaded through a path
         // that applies its transform (otherwise the model computes noise).
         let unclaimed = files.unclaimed_folds();
@@ -1311,6 +1383,7 @@ impl<'a> QwenModel<'a> {
             mtp_loras: Default::default(),
             part,
             kv_half: false,
+            lamq_head,
         })
     }
 
@@ -2707,7 +2780,10 @@ impl<'a> QwenModel<'a> {
         let _unit = crate::stream::enter(&self.stream, self.layers.len());
         let _timer = prof::start(Cat::Head);
         let mut logits = crate::kernels::zeros_from(t * self.cfg.vocab_size, 1 << 16);
-        linear(&self.lm_head, self.cfg.vocab_size, self.cfg.hidden_size, hidden, t, &mut logits);
+        match &self.lamq_head {
+            Some(hd) => hd.logits(hidden, t, &mut logits),
+            None => linear(&self.lm_head, self.cfg.vocab_size, self.cfg.hidden_size, hidden, t, &mut logits),
+        }
         if let Some((_, _, inv)) = self.cfg.granite_scales() {
             logits.iter_mut().for_each(|v| *v *= inv);
         }
@@ -2731,7 +2807,7 @@ impl<'a> QwenModel<'a> {
         if self.is_front() {
             return self.split_logits(hidden, t);
         }
-        if self.stream.is_none() && t <= 4 && self.cfg.granite_scales().is_none() {
+        if self.stream.is_none() && t <= 4 && self.cfg.granite_scales().is_none() && self.lamq_head.is_none() {
             let _timer = prof::start(Cat::Head);
             let (v, h) = (self.cfg.vocab_size, self.cfg.hidden_size);
             let mut logits = crate::kernels::zeros(t * v);
@@ -3833,7 +3909,7 @@ impl Moe<'_> {
 
     /// The chosen experts and their weights for one token's router logits.
     pub(crate) fn route(&self, logits: &[f32]) -> Vec<(usize, f32)> {
-        let k = self.experts.top_k;
+        let k = self.lamq.as_ref().map_or(self.experts.top_k, |l| l.top_k);
         match &self.route_bias {
             Some((bias, scale)) => crate::moe::route_sigmoid(logits, bias, k, *scale),
             None => route_top_k(logits, k),
@@ -3855,7 +3931,7 @@ impl Moe<'_> {
                 .as_ref()
                 .map(|g| (0..t).map(|ti| 1.0 / (1.0 + (-dot(g, &x[ti * h..(ti + 1) * h])).exp())).collect()),
         });
-        let ne = self.experts.n_experts();
+        let ne = self.lamq.as_ref().map_or_else(|| self.experts.n_experts(), |l| l.n);
         let mut logits = crate::kernels::zeros(t * ne);
         match &self.router_mm {
             Some(r) if prefill_gpu(t, "router") => {
@@ -3889,6 +3965,23 @@ impl Moe<'_> {
             }
         }
         let routes: Vec<_> = logits.chunks(ne).map(|l| self.route(l)).collect();
+        if let Some(lq) = &self.lamq {
+            // The shared expert first (gated), then the routed experts add theirs.
+            match &self.shared {
+                Some(s) => {
+                    s.forward(x, t, h, y, hook.map(|k| (k, Target::Shared)));
+                    if let Some(g) = &self.shared_gate {
+                        for (ti, row) in y[..t * h].chunks_mut(h).enumerate() {
+                            let sg = 1.0 / (1.0 + (-dot(g, &x[ti * h..(ti + 1) * h])).exp());
+                            row.iter_mut().for_each(|v| *v *= sg);
+                        }
+                    }
+                }
+                None => y[..t * h].fill(0.0),
+            }
+            lq.forward(x, t, &routes, y);
+            return;
+        }
         // The routed experts add to `y`, which a shared expert would have written first.
         if shared.is_none() {
             y[..t * h].fill(0.0);

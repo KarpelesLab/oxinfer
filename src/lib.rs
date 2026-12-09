@@ -103,6 +103,7 @@ pub mod janus;
 pub mod kandinsky_sr;
 pub mod kernels;
 pub mod kimi;
+pub mod lamq;
 pub mod lfm3;
 pub mod lfm3_omni;
 pub mod longcat;

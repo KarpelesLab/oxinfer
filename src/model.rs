@@ -94,6 +94,8 @@ pub enum Table<'a> {
     Folded(Box<Table<'a>>, std::sync::Arc<crate::hadamard::Fold>),
     /// A table with runtime LoRA updates of its rows (see [`crate::lora::EmbedDelta`]).
     Adapted(Box<Table<'a>>, Box<crate::lora::EmbedDelta>),
+    /// A LookAtMyQuant embedding of row buckets of different formats ([`crate::lamq`]).
+    Lamq(Box<crate::lamq::LamqTable<'a>>),
 }
 
 impl<'a> Table<'a> {
@@ -129,7 +131,7 @@ impl<'a> Table<'a> {
                 vec![span(&m.data[r / 4 * gb..(r / 4 + 1) * gb])]
             }
             Table::Gguf(m) => vec![span(m.row(r))],
-            Table::Host { .. } | Table::Mlx { .. } => Vec::new(),
+            Table::Host { .. } | Table::Mlx { .. } | Table::Lamq(_) => Vec::new(),
             Table::Folded(t, _) | Table::Adapted(t, _) => t.row_ranges(r, cols),
         }
     }
@@ -154,6 +156,7 @@ impl<'a> Table<'a> {
                 d.add_row(r, out);
             }
             Table::Gguf(m) => m.dequantize_rows(r, r + 1, out),
+            Table::Lamq(t) => t.row(r, out),
             Table::Mlx { parts, q } => {
                 let (wb, gb) = (n * q.bits / 8, n / q.group * 2);
                 let mut w = vec![0u32; wb / 4];
@@ -232,6 +235,7 @@ impl<'a> Table<'a> {
             Table::Gguf(m) => m.bytes(),
             Table::Folded(t, _) => t.bytes(),
             Table::Adapted(t, d) => t.bytes() + d.bytes(),
+            Table::Lamq(t) => t.bytes(),
             Table::Host { .. } => 0,
             Table::Mlx { parts, .. } => parts
                 .iter()
@@ -256,6 +260,11 @@ impl<'a> Table<'a> {
     /// Loads table `full` (`[rows, cols]`): the pre-quantized form when the checkpoint has one,
     /// otherwise bf16, recording `store_as` for `--save-quantized`.
     pub fn load(files: &'a ModelFiles, full: &str, rows: usize, cols: usize, store_as: Quant) -> Result<Self> {
+        if let Some(p) = files.lamq()
+            && full == "model.language_model.embed_tokens.weight"
+        {
+            return p.embed_table();
+        }
         let t = Self::load_stored(files, full, rows, cols, store_as)?;
         Ok(match files.fold(full, true) {
             Some(f) => Table::Folded(Box::new(t), f),
@@ -333,6 +342,12 @@ impl<'a> Table<'a> {
 /// A streamed linear weight `[n_out, n_in]` named `full`: pre-quantized from the checkpoint when
 /// present (zero-copy), otherwise bf16 quantized to `q` at load (and recorded for `--save-quantized`).
 pub fn load_lin<'a>(files: &'a ModelFiles, full: &str, n_out: usize, n_in: usize, q: Quant) -> Result<Lin<'a>> {
+    // A LookAtMyQuant pack's packed linears (the others are its steering file's tensors).
+    if let Some(p) = files.lamq()
+        && let Some(l) = p.lin(files, full, n_out, n_in)?
+    {
+        return Ok(l);
+    }
     let mut l = load_lin_stored(files, full, n_out, n_in, q)?;
     // A ComfyUI weight brings its own input transform (rotation, `pre_quant_scale`).
     if let Some(f) = files.fold(full, false) {
@@ -1158,15 +1173,28 @@ pub(crate) fn linear_rows_device(jobs: &mut [(&Lin, Option<&Lin>, usize, &mut [f
 /// The CPU part of [`linear_multi`]: one fused region per storage format (GGUF checkpoints mix
 /// formats freely, so mixed batches are split; GGUF matrices of different types share one).
 fn linear_multi_cpu(jobs: &mut [(&Lin, usize, &mut [f32])], n_in: usize, x: &[f32], t: usize) {
-    let fmt = |l: &Lin| match l.w {
+    let fmt = |l: &Lin| match &l.w {
         Weight::Bf16(..) => 0,
         Weight::Q8(_) => 1,
         Weight::Q4(_) => 2,
+        // LookAtMyQuant codes of a few tokens: their own decode kernel (`crate::lamq::run_jobs`).
+        Weight::Gguf(m) if m.kind.is_lamq() && t <= crate::lamq::DECODE_MAX_T => 4,
         Weight::Gguf(_) => 3,
     };
     let f0 = fmt(jobs[0].0);
+    if f0 == 4 && jobs.iter().all(|(l, _, _)| fmt(l) == 4) {
+        let mut v: Vec<(&GgufMatrix, &mut [f32])> = jobs
+            .iter_mut()
+            .map(|(l, _, y)| match &l.w {
+                Weight::Gguf(m) => (m, &mut **y),
+                _ => unreachable!(),
+            })
+            .collect();
+        crate::lamq::matmul_multi(&mut v, x, t);
+        return;
+    }
     if jobs.iter().any(|(l, _, _)| fmt(l) != f0) {
-        for f in 0..4 {
+        for f in 0..5 {
             let mut sub: Vec<(&Lin, usize, &mut [f32])> = jobs
                 .iter_mut()
                 .filter(|(l, _, _)| fmt(l) == f)

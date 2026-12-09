@@ -407,6 +407,13 @@ pub struct EngineOptions {
     /// LoopCD-Hidden's omega for a loop adapter (default: the adapter's, 0 = off; its authors
     /// also ran 0.15). Key `loop_cd`.
     pub loop_cd: Option<f32>,
+    /// LookAtMyQuant split checkpoints ([`crate::lamq`]): the router set the experts are chosen
+    /// with, `stock` (the default) or `fast` (fewer cold experts read from storage, lower
+    /// accuracy). Key `router_mode`.
+    pub router_mode: Option<String>,
+    /// LookAtMyQuant split checkpoints: the size of the cache of cold experts read from storage,
+    /// in MB (default 256). Key `cold_cache_mb`.
+    pub cold_cache_mb: Option<usize>,
 }
 
 /// Default of [`EngineOptions::prompt_checkpoints`].
@@ -594,6 +601,8 @@ impl Default for EngineOptions {
             loop_adapter: None,
             loop_depth: None,
             loop_cd: None,
+            router_mode: None,
+            cold_cache_mb: None,
         }
     }
 }
@@ -729,6 +738,8 @@ impl EngineOptions {
         "loop",
         "loop_depth",
         "loop_cd",
+        "router_mode",
+        "cold_cache_mb",
     ];
 
     /// Sets an option by name (see the field docs for the keys). Unknown keys are errors.
@@ -975,6 +986,8 @@ impl EngineOptions {
                     }
                 }
             }
+            "router_mode" => self.router_mode = opt_str(value),
+            "cold_cache_mb" => self.cold_cache_mb = parse_opt_usize(key, value)?,
             _ => bail!("unknown option {key:?} (known: {})", Self::KEYS.join(", ")),
         }
         Ok(())
@@ -2376,7 +2389,11 @@ impl Engine {
         };
         // (Amazon Ergo's experts are read in place, never copied: always mapped.)
         let mmap = opts.mmap || stream.is_some() || too_big || exp || family == Family::Ergo;
-        let files = arena.keep(ModelFiles::open(&dir, !mmap)?);
+        let files = {
+            let mut f = ModelFiles::open(&dir, !mmap)?;
+            crate::lamq::configure(&mut f, opts.router_mode.as_deref(), opts.cold_cache_mb)?;
+            arena.keep(f)
+        };
         let tok = load_tokenizer(&dir)?;
         let eos = config::load_eos_ids(&dir);
         let (lm, fmt, quant, layers, hidden, vocab, streamed): (Lm, &'static (dyn ChatFormat + Sync), _, _, _, _, _) = match family {

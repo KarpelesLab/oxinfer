@@ -130,6 +130,8 @@ pub(crate) fn grouped_norm(x: &[f32], w: &[f32], h: usize, eps: f32, out: &mut [
 struct NgramTable<'a> {
     parts: Vec<(usize, Table<'a>)>,
     dim: usize,
+    /// A LookAtMyQuant pack's table (`ple_ngram.bin`), read with positional reads instead.
+    lamq: Option<std::sync::Arc<crate::lamq::PleTable>>,
 }
 
 impl NgramTable<'_> {
@@ -138,10 +140,19 @@ impl NgramTable<'_> {
         (&self.parts[i].1, r - self.parts[i].0)
     }
     fn row(&self, r: usize, out: &mut [f32]) {
+        if let Some(t) = &self.lamq {
+            if let Err(e) = t.row(r, out) {
+                panic!("n-gram table row {r}: {e:#}");
+            }
+            return;
+        }
         let (t, r) = self.part(r);
         t.row(r, out);
     }
     fn row_ranges(&self, r: usize) -> Vec<(usize, usize)> {
+        if self.lamq.is_some() {
+            return Vec::new();
+        }
         let (t, r) = self.part(r);
         t.row_ranges(r, self.dim)
     }
@@ -564,9 +575,14 @@ fn load_ple<'a>(ld: &Loader<'a, '_>, files: &'a ModelFiles, prefix: &str, layer:
         );
     }
     let dim = e / heads;
-    // The table: one GGUF tensor, or the checkpoint's row shards.
+    // The table: one GGUF tensor, or the checkpoint's row shards (or a LookAtMyQuant pack's).
     let mut parts = Vec::new();
-    if let Some(info) = files.info("model.ngram_embedding.weight") {
+    let lamq = files.lamq().and_then(|p| p.ple_arc());
+    if let Some(t) = &lamq {
+        if t.dim() != dim {
+            bail!("the pack's n-gram table has rows of {}, the config needs {dim}", t.dim());
+        }
+    } else if let Some(info) = files.info("model.ngram_embedding.weight") {
         let rows = info.shape[0];
         parts.push((0, Table::load(files, "model.ngram_embedding.weight", rows, dim, Quant::Bf16)?));
     } else {
@@ -584,13 +600,16 @@ fn load_ple<'a>(ld: &Loader<'a, '_>, files: &'a ModelFiles, prefix: &str, layer:
             row += rows;
         }
     }
-    if parts.is_empty() {
+    if parts.is_empty() && lamq.is_none() {
         bail!("missing the n-gram embedding table");
     }
-    let total: usize = files
-        .info("model.ngram_embedding.weight")
-        .map(|i| i.shape[0])
-        .unwrap_or_else(|| parts.iter().map(|(r, t)| r + table_rows(t, dim)).max().unwrap_or(0));
+    let total: usize = match &lamq {
+        Some(t) => t.rows(),
+        None => files
+            .info("model.ngram_embedding.weight")
+            .map(|i| i.shape[0])
+            .unwrap_or_else(|| parts.iter().map(|(r, t)| r + table_rows(t, dim)).max().unwrap_or(0)),
+    };
     let need = (0..heads).map(|i| offsets[i] + sizes[i]).max().unwrap_or(0) as usize;
     if total < need {
         bail!("the n-gram table has {total} rows, the hash needs {need}");
@@ -608,7 +627,7 @@ fn load_ple<'a>(ld: &Loader<'a, '_>, files: &'a ModelFiles, prefix: &str, layer:
         conv_w,
         kernel,
         dilation: n,
-        table: NgramTable { parts, dim },
+        table: NgramTable { parts, dim, lamq },
         mult,
         offsets,
         sizes,
@@ -1492,6 +1511,10 @@ impl<'a> QwenModel<'a> {
     pub(crate) fn exp_gpu_graph<'s>(&'s self, ex: &'s Exp<'s>, multi: bool, prefill: bool) -> Option<crate::gpu::decode::Graph<'s>> {
         use crate::gpu::decode::{Ew, Graph, LinMode, Op};
         use crate::qwen::{Ffn, Mixer};
+        // A LookAtMyQuant pack (bucketed head, cold experts): not on the whole-pass plans.
+        if self.lamq_head.is_some() {
+            return None;
+        }
         let cfg = &self.cfg;
         let (h, hc, lr) = (cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank);
         let w = hc * h;

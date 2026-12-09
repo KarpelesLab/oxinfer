@@ -748,6 +748,9 @@ pub struct ModelFiles {
     /// GGUF tensors interleaved in place for the CPU decode kernels ([`ModelFiles::ggml_cpu`]);
     /// reading their bytes otherwise is an error.
     interleaved: Mutex<std::collections::HashSet<String>>,
+    /// A LookAtMyQuant pack ([`crate::lamq`]): its packed weights, beside the steering file's
+    /// tensors (this checkpoint's own).
+    lamq: Option<Box<crate::lamq::Pack>>,
 }
 
 /// Maximum shard size written by `write_quantized`.
@@ -792,6 +795,11 @@ pub fn checkpoint_bytes(path: &Path) -> u64 {
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     if crate::gguf::is_gguf(path) {
         return crate::gguf::split_files(path).map_or(0, |v| v.iter().map(|p| size(p)).sum());
+    }
+    // A LookAtMyQuant pack: what stays in memory (cold experts and the n-gram table are read
+    // from storage as needed).
+    if crate::lamq::is_pack(path) {
+        return crate::lamq::resident_bytes(path);
     }
     std::fs::read_dir(path).map_or(0, |rd| {
         rd.flatten()
@@ -842,6 +850,7 @@ impl ModelFiles {
             copies: Mutex::new(HashMap::new()),
             discarded: Mutex::new(Default::default()),
             interleaved: Mutex::new(Default::default()),
+            lamq: None,
         }
     }
 
@@ -877,6 +886,13 @@ impl ModelFiles {
             }
             fits
         };
+        // A LookAtMyQuant pack: its steering file as the checkpoint's tensors, the packed weights
+        // beside them (mapped, as the cold experts and the n-gram table are read in place).
+        if crate::lamq::is_pack(dir) {
+            let mut files = Self::open_file(&dir.join("steering.safetensors"), false)?;
+            files.lamq = Some(Box::new(crate::lamq::Pack::open(dir)?));
+            return Ok(files);
+        }
         if crate::gguf::is_gguf(dir) {
             // A split model (`-00001-of-00009.gguf`): every part, named as the first describes.
             let parts = crate::gguf::split_files(dir)?;
@@ -911,6 +927,7 @@ impl ModelFiles {
                 copies: Mutex::new(HashMap::new()),
                 discarded: Mutex::new(Default::default()),
                 interleaved: Mutex::new(Default::default()),
+                lamq: None,
             });
         }
         // A `.safetensors` file given directly (a sidecar such as MiniMax-H3-Image's PDD heads).
@@ -993,6 +1010,7 @@ impl ModelFiles {
             copies: Mutex::new(HashMap::new()),
             discarded: Mutex::new(Default::default()),
             interleaved: Mutex::new(Default::default()),
+            lamq: None,
         };
         if files.is_mlx() {
             let cfg = crate::fsx::read(&dir.join("config.json"))
@@ -1022,6 +1040,16 @@ impl ModelFiles {
             files.rename(crate::inkling::mlx_name);
         }
         Ok(files)
+    }
+
+    /// The LookAtMyQuant pack this checkpoint is ([`crate::lamq`]), if it is one.
+    pub fn lamq(&self) -> Option<&crate::lamq::Pack> {
+        self.lamq.as_deref()
+    }
+
+    /// [`Self::lamq`], to set its options before a model loads.
+    pub fn lamq_mut(&mut self) -> Option<&mut crate::lamq::Pack> {
+        self.lamq.as_deref_mut()
     }
 
     /// Renames tensors: `f` gives the new name of a tensor (None keeps its name).

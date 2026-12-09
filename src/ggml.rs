@@ -95,6 +95,26 @@ pub enum GgmlType {
     PQ2_0 = 142,
     /// PrismML's llama.cpp fork: [`GgmlType::TQ1_0`]'s base-3 packing with one scale per 128.
     PTQ1_0 = 143,
+    /// LookAtMyQuant Lloyd-Max codes ([`crate::lamq`]): 4-bit indices (low nibble first) into the
+    /// matrix's table of 16 levels, times a per-row scale. The table and the scales are the
+    /// matrix's block scales (`s`: the row scales, then the table). Not a GGUF type.
+    LM4 = 0x1100,
+    /// [`GgmlType::LM4`] with 5-bit indices (a little-endian bit stream, 32 levels).
+    LM5 = 0x1101,
+    /// [`GgmlType::LM4`] with 6-bit indices (four in three bytes, 64 levels).
+    LM6 = 0x1102,
+    /// [`GgmlType::LM4`] with 8-bit indices (256 levels).
+    LM8 = 0x1103,
+    /// LookAtMyQuant row trellis codes ([`crate::lamq`]): every weight a 12-bit window of the
+    /// row's bit stream (1 bit per weight, the last column lowest) indexing the matrix's table of
+    /// 4096 values, times a per-row scale (block scales as [`GgmlType::LM4`]'s). Not a GGUF type.
+    RTR1 = 0x1110,
+    /// [`GgmlType::RTR1`] with 2 bits per weight.
+    RTR2 = 0x1111,
+    /// [`GgmlType::RTR1`] with 3 bits per weight.
+    RTR3 = 0x1112,
+    /// [`GgmlType::RTR1`] with 4 bits per weight.
+    RTR4 = 0x1113,
 }
 
 impl GgmlType {
@@ -173,6 +193,14 @@ impl GgmlType {
             Q2_0 => "Q2_0",
             PQ2_0 => "PQ2_0",
             PTQ1_0 => "PTQ1_0",
+            LM4 => "LAMQ_LM4",
+            LM5 => "LAMQ_LM5",
+            LM6 => "LAMQ_LM6",
+            LM8 => "LAMQ_LM8",
+            RTR1 => "LAMQ_RTR1",
+            RTR2 => "LAMQ_RTR2",
+            RTR3 => "LAMQ_RTR3",
+            RTR4 => "LAMQ_RTR4",
         }
     }
     /// Elements per block.
@@ -182,6 +210,7 @@ impl GgmlType {
         match self {
             F32 | F16 | BF16 | F8E4M3 | I8 => 1,
             Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | IQ4_NL | MXFP4 => 32,
+            LM4 | LM5 | LM6 | LM8 | RTR1 | RTR2 | RTR3 | RTR4 => 32,
             NVFP4 | Q2_0 => 64,
             Q1_0 | PQ2_0 | PTQ1_0 => 128,
             _ => QK_K,
@@ -221,16 +250,31 @@ impl GgmlType {
             Q1_0 | Q2_0 => 18,
             PQ2_0 => 34,
             PTQ1_0 => 28,
+            // Whole bit streams: 32 weights take `bits` 32-bit words' worth of bytes.
+            LM4 => 16,
+            LM5 => 20,
+            LM6 => 24,
+            LM8 => 32,
+            RTR1 => 4,
+            RTR2 => 8,
+            RTR3 => 12,
+            RTR4 => 16,
         }
     }
     /// Runs through the f32 path (dequantized rows) rather than int8 dot products: plain float
-    /// storage and FP8. (NVFP4 takes the int8 kernels: its E2M1 codes doubled, its per-16
-    /// scales halved, the tensor-wide factor applied to the sums.)
+    /// storage, FP8 and LookAtMyQuant's table codes. (NVFP4 takes the int8 kernels: its E2M1
+    /// codes doubled, its per-16 scales halved, the tensor-wide factor applied to the sums.)
     pub fn is_float(self) -> bool {
         matches!(
             self,
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F8E4M3 | GgmlType::I8
-        )
+        ) || self.is_lamq()
+    }
+    /// A LookAtMyQuant table-code type ([`GgmlType::LM4`] to [`GgmlType::RTR4`]): its rows decode
+    /// only with the matrix's scales and table ([`GgufMatrix::dequantize_rows`]).
+    pub fn is_lamq(self) -> bool {
+        use GgmlType::*;
+        matches!(self, LM4 | LM5 | LM6 | LM8 | RTR1 | RTR2 | RTR3 | RTR4)
     }
     /// Bytes of a row of `n` elements (`n` must be a multiple of the block size).
     pub fn row_bytes(self, n: usize) -> usize {
@@ -555,6 +599,17 @@ impl GgufMatrix {
             }
             return;
         }
+        if self.kind.is_lamq() {
+            let bs = self
+                .block_scales
+                .as_ref()
+                .expect("a LookAtMyQuant matrix without its scales and table");
+            let (sc, lut) = bs.s.split_at(self.n_out);
+            for (i, r) in (r0..r1).enumerate() {
+                crate::lamq::decode_row(self.kind, self.row(r), sc[r], lut, &mut out[i * n..(i + 1) * n]);
+            }
+            return;
+        }
         if self.kind == GgmlType::I8 {
             for (i, r) in (r0..r1).enumerate() {
                 let s = self.block_scales.as_ref().map_or(1.0, |bs| bs.get(r / bs.rows));
@@ -850,6 +905,11 @@ pub fn dequantize_row(kind: GgmlType, src: &[u8], out: &mut [f32]) {
             }
             return;
         }
+        // The table indices themselves: the table and the row scales belong to the matrix.
+        k if k.is_lamq() => {
+            crate::lamq::codes_row(k, src, out);
+            return;
+        }
         _ => {}
     }
     let (bs, ts) = (kind.block_size(), kind.type_size());
@@ -1142,7 +1202,7 @@ pub fn dequantize_row(kind: GgmlType, src: &[u8], out: &mut [f32]) {
                     }
                 }
             }
-            F32 | F16 | BF16 | F8E4M3 | I8 => unreachable!(),
+            F32 | F16 | BF16 | F8E4M3 | I8 | LM4 | LM5 | LM6 | LM8 | RTR1 | RTR2 | RTR3 | RTR4 => unreachable!(),
         }
     }
 }
@@ -1430,7 +1490,9 @@ pub fn decode_i8(kind: GgmlType, b: &[u8], q: &mut [i8], s: &mut [f32], m: &mut 
             }
             false
         }
-        F32 | F16 | BF16 | F8E4M3 | I8 => unreachable!("decode_i8 on f32-path type {kind}"),
+        F32 | F16 | BF16 | F8E4M3 | I8 | LM4 | LM5 | LM6 | LM8 | RTR1 | RTR2 | RTR3 | RTR4 => {
+            unreachable!("decode_i8 on f32-path type {kind}")
+        }
     }
 }
 

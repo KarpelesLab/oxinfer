@@ -164,6 +164,10 @@ struct Args {
     loop_adapter: Option<String>,
     loop_depth: Option<usize>,
     loop_cd: Option<f32>,
+    /// LookAtMyQuant split checkpoints: `--router-mode stock|fast` and `--cold-cache-mb`
+    /// (`oxinfer::lamq`).
+    router_mode: Option<String>,
+    cold_cache_mb: Option<usize>,
     /// Image editing: the input images (repeatable: Qwen-Image-Edit-2509 / 2511 take several;
     /// the others the first), a mask (white = repaint), strength, image guidance.
     init_images: Vec<PathBuf>,
@@ -454,6 +458,9 @@ fn usage() -> ! {
          \x20                      GGUF, UD-Q4_K_M by default); none runs the base\n\
          \x20 --loop-depth N       passes over the loop's layers (default 3, the adapter's; 1 = the base)\n\
          \x20 --loop-cd OMEGA      LoopCD-Hidden: push the last pass away from the first (default 0: off)\n\
+         \x20 --router-mode MODE   LookAtMyQuant split checkpoints: the experts' router set, stock\n\
+         \x20                      (default) or fast (fewer cold experts read from storage, less accurate)\n\
+         \x20 --cold-cache-mb N    LookAtMyQuant split checkpoints: cache of cold experts (default 256)\n\
          \x20 --cache-dir DIR      where fetched models are cached\n\
          \x20 --offline            with any command: ask no hub, repo ids load from the cache or fail\n\
          \x20                      (also HF_HUB_OFFLINE=1)\n\
@@ -899,6 +906,8 @@ fn parse_args() -> Result<Args> {
         loop_adapter: None,
         loop_depth: None,
         loop_cd: None,
+        router_mode: None,
+        cold_cache_mb: None,
         mask: None,
         strength: None,
         image_guidance: None,
@@ -1175,6 +1184,8 @@ fn parse_args() -> Result<Args> {
             "--loop" => a.loop_adapter = Some(val()?),
             "--loop-depth" => a.loop_depth = Some(val()?.parse().context("--loop-depth: a number of passes")?),
             "--loop-cd" => a.loop_cd = Some(val()?.parse().context("--loop-cd: a number")?),
+            "--router-mode" => a.router_mode = Some(val()?),
+            "--cold-cache-mb" => a.cold_cache_mb = Some(val()?.parse().context("--cold-cache-mb: a number")?),
             "--init-image" => a.init_images.push(PathBuf::from(val()?)),
             "--frames" => a.frames = Some(val()?.parse()?),
             "--last-image" => a.last_image = Some(PathBuf::from(val()?)),
@@ -1885,6 +1896,8 @@ fn run_session(args: &Args) -> Result<()> {
     opts.loop_adapter = Some(args.loop_adapter.clone().unwrap_or_else(|| "none".into()));
     opts.loop_depth = args.loop_depth;
     opts.loop_cd = args.loop_cd;
+    opts.router_mode = args.router_mode.clone();
+    opts.cold_cache_mb = args.cold_cache_mb;
     let mut e = Engine::load(&args.model.to_string_lossy(), &opts)?;
     let info = e.info().clone();
     eprintln!(
@@ -2852,7 +2865,8 @@ fn run_qwen(mut args: Args) -> Result<()> {
         auto_stream(&mut args);
     }
     let eos = config::load_eos_ids(&args.model);
-    let files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
+    let mut files = safetensors::ModelFiles::open(&args.model, !args.mmap)?;
+    oxinfer::lamq::configure(&mut files, args.router_mode.as_deref(), args.cold_cache_mb)?;
     let mut model = qwen::QwenModel::load(cfg, &files, args.quant)?;
     match args.kv_cache {
         Some(oxinfer::inkling::KvCache::Q8) => bail!("--kv-cache q8 is for Inkling-2 only (f32 or f16 here)"),
