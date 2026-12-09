@@ -144,3 +144,679 @@ fn signs_unpack_little_endian() {
     assert_eq!(signs_bits(&[0b0000_0101], 4), vec![1.0, -1.0, 1.0, -1.0]);
     assert_eq!(signs_i8(&[1, 255, 1]), vec![1.0, -1.0, 1.0]);
 }
+
+// ----------------------------------------------------------------------------- a tiny pack
+
+/// Little-endian bytes of f32 values.
+fn f32b(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn f16b(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect()
+}
+
+/// f32 values rounded through f16 (the stored row scales).
+fn f16r(v: &[f32]) -> Vec<f32> {
+    v.iter().map(|x| half::f16::from_f32(*x).to_f32()).collect()
+}
+
+fn i8b(v: &[f32]) -> Vec<u8> {
+    v.iter().map(|&s| if s < 0.0 { 0xFFu8 } else { 1 }).collect()
+}
+
+fn bitsb(v: &[f32]) -> Vec<u8> {
+    let mut b = vec![0u8; v.len().div_ceil(8)];
+    for (i, &s) in v.iter().enumerate() {
+        if s > 0.0 {
+            b[i / 8] |= 1 << (i % 8);
+        }
+    }
+    b
+}
+
+/// A safetensors file of `(name, dtype, shape, bytes)`.
+fn st_write(path: &Path, list: Vec<(String, &str, Vec<usize>, Vec<u8>)>) {
+    let mut head = serde_json::Map::new();
+    let mut data = Vec::new();
+    for (name, dtype, shape, bytes) in list {
+        let s = data.len();
+        data.extend(bytes);
+        head.insert(
+            name,
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [s, data.len()]}),
+        );
+    }
+    let mut h = serde_json::Value::Object(head).to_string();
+    while !h.len().is_multiple_of(8) {
+        h.push(' ');
+    }
+    let mut f = (h.len() as u64).to_le_bytes().to_vec();
+    f.extend_from_slice(h.as_bytes());
+    f.extend(data);
+    std::fs::write(path, f).unwrap();
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn u(&mut self) -> u64 {
+        lcg(&mut self.0)
+    }
+    /// Uniform in [-1, 1).
+    fn f(&mut self) -> f32 {
+        (self.u() % 2_000_001) as f32 / 1e6 - 1.0
+    }
+    fn signs(&mut self, n: usize) -> Vec<f32> {
+        (0..n).map(|_| if self.u() & 1 == 1 { 1.0 } else { -1.0 }).collect()
+    }
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.u() as u8).collect()
+    }
+}
+
+/// The tables of the tiny pack: levels in [-1.5, 1.5].
+fn tiny_table(kind: GgmlType) -> Vec<f32> {
+    let n = table_len(kind);
+    (0..n).map(|i| ((i * 2654435761) % 3001) as f32 / 1000.0 - 1.5).collect()
+}
+
+const PACK_KINDS: [(&str, GgmlType); 8] = [
+    ("lm4", GgmlType::LM4),
+    ("lm5", GgmlType::LM5),
+    ("lm6", GgmlType::LM6),
+    ("lm8", GgmlType::LM8),
+    ("rtr1", GgmlType::RTR1),
+    ("rtr2", GgmlType::RTR2),
+    ("rtr3", GgmlType::RTR3),
+    ("rtr4", GgmlType::RTR4),
+];
+
+/// Random codes of a `[m, n]` matrix of `kind` with row scales of about `s`: (codes, f16-rounded
+/// scales, the decoded `Q` (`[m, n]`, still rotated)).
+fn random_codes(r: &mut Rng, kind: GgmlType, m: usize, n: usize, s: f32) -> (Vec<u8>, Vec<f32>, Vec<f32>) {
+    let codes = r.bytes(m * kind.row_bytes(n));
+    let sc = f16r(&(0..m).map(|_| s * (0.75 + 0.25 * r.f())).collect::<Vec<_>>());
+    let table = tiny_table(kind);
+    let mut q = vec![0f32; m * n];
+    for i in 0..m {
+        decode_row(
+            kind,
+            &codes[i * kind.row_bytes(n)..(i + 1) * kind.row_bytes(n)],
+            sc[i],
+            &table,
+            &mut q[i * n..(i + 1) * n],
+        );
+    }
+    (codes, sc, q)
+}
+
+/// The dense weight `W` (`[m, n]`, `y = W x`) of rows `q` behind the input rotation `fin` and,
+/// for experts, the output rotation `fout`: `W = U_out Q A_in`.
+fn effective(q: &[f32], m: usize, n: usize, fin: &Fold, fout: Option<&Fold>) -> Vec<f32> {
+    let mut w = vec![0f32; m * n];
+    let mut e = vec![0f32; n];
+    let mut col = vec![0f32; n];
+    for j in 0..n {
+        e.fill(0.0);
+        e[j] = 1.0;
+        fin.apply(&e, n, &mut col);
+        let mut y: Vec<f32> = (0..m).map(|i| crate::kernels::dot(&q[i * n..(i + 1) * n], &col)).collect();
+        if let Some(f) = fout {
+            f.unfold(&mut y);
+        }
+        for i in 0..m {
+            w[i * n + j] = y[i];
+        }
+    }
+    w
+}
+
+/// Writes a tiny LookAtMyQuant pack at `dir` from [`crate::qwen::tiny::write_qwen4`]'s model, and
+/// at `twin` the same model as a transformers checkpoint holding the pack's effective weights
+/// (in f32): every packed format among the linears, an nvfp4r one with a row scale, rank-4
+/// adapters, bucketed embedding and head, a bucketed n-gram table over blocks of 512 rows, and
+/// experts 0-1 of each layer in memory with 2-3 in `layer_XX_cold.bin` (`split`) or all four
+/// in memory.
+fn write_tiny_pack(dir: &Path, twin: &Path, split: bool) {
+    let dense = dir.with_extension("dense");
+    crate::qwen::tiny::write_qwen4(&dense, false).unwrap();
+    let files = ModelFiles::open(&dense, true).unwrap();
+    let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dense.join("config.json")).unwrap()).unwrap();
+    let tc = &cfg["text_config"];
+    let u = |k: &str| tc[k].as_u64().unwrap() as usize;
+    let (h, hc, lr, ne, mi) = (
+        u("hidden_size"),
+        u("hc_count"),
+        u("hc_lowrank"),
+        u("num_experts"),
+        u("moe_intermediate_size"),
+    );
+    let types: Vec<String> = tc["layer_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let w = hc * h;
+    for d in [dir, twin] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let comp = dense.join(crate::engine::COMPAT_TOKENIZER_DIR);
+        std::fs::copy(comp.join("tokenizer.json"), d.join("tokenizer.json")).unwrap();
+        std::fs::copy(dense.join("generation_config.json"), d.join("generation_config.json")).unwrap();
+    }
+    let mut r = Rng(0x5eed + split as u64);
+    // The twin starts as the dense checkpoint (f32), its packed weights replaced below.
+    let mut tw: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut raw: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for name in files.names() {
+        let info = files.info(name).unwrap();
+        if info.dtype == "I64" {
+            raw.push((name.clone(), "I64", info.shape.clone(), files.bytes(name).unwrap().to_vec()));
+        } else {
+            tw.push((name.clone(), info.shape.clone(), files.f32(name).unwrap()));
+        }
+    }
+    let set = |tw: &mut Vec<(String, Vec<usize>, Vec<f32>)>, name: &str, v: Vec<f32>| {
+        let e = tw.iter_mut().find(|e| e.0 == name).unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(e.2.len(), v.len(), "{name}");
+        e.2 = v;
+    };
+    let get = |name: &str| files.f32(name).unwrap();
+    let lm = "model.language_model.";
+    // Steering: the dense model's small tensors under their names (packed weights left out).
+    let mut steer: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut packed_names: Vec<String> = Vec::new();
+    let mut kind_i = 0usize;
+    for (l, ty) in types.iter().enumerate() {
+        let p = format!("{lm}layers.{l}.");
+        let mut subs: Vec<(String, usize, usize)> = Vec::new();
+        for m in ["attn_hyper_connection.", "mlp_hyper_connection."] {
+            subs.push((format!("{m}input_mix_weight_down"), lr, w));
+            subs.push((format!("{m}input_mix_weight_up"), w, lr));
+        }
+        if ty == "full_attention" {
+            let (nh, kv, hd) = (u("num_attention_heads"), u("num_key_value_heads"), u("head_dim"));
+            subs.push(("self_attn.q_proj".into(), 2 * nh * hd, h));
+            subs.push(("self_attn.k_proj".into(), kv * hd, h));
+            subs.push(("self_attn.v_proj".into(), kv * hd, h));
+            subs.push(("self_attn.o_proj".into(), h, nh * hd));
+        } else {
+            let (nk, nv, dk, dv) = (
+                u("linear_num_key_heads"),
+                u("linear_num_value_heads"),
+                u("linear_key_head_dim"),
+                u("linear_value_head_dim"),
+            );
+            subs.push(("linear_attn.in_proj_qkv".into(), 2 * nk * dk + nv * dv, h));
+            subs.push(("linear_attn.in_proj_z".into(), nv * dv, h));
+            subs.push(("linear_attn.out_proj".into(), h, nv * dv));
+        }
+        for (n, o, i) in [("gate", mi, h), ("up", mi, h), ("down", h, mi)] {
+            subs.push((format!("mlp.shared_expert.{n}_proj"), o, i));
+        }
+        if l == 1 {
+            subs.push(("ple.key_proj".into(), w, u("ple_embed_dim")));
+            subs.push(("ple.value_proj".into(), h, u("ple_embed_dim")));
+        }
+        let mut lt: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut linears = serde_json::Map::new();
+        for (sub, m, n) in subs {
+            let full = format!("{p}{sub}.weight");
+            packed_names.push(full.clone());
+            let pre = format!("lin.{sub}.");
+            // One nvfp4r linear with a row scale (as the published split's layer 1 shared gate).
+            let nv4 = l == 1 && sub == "mlp.shared_expert.gate_proj";
+            let row_scale: Option<Vec<f32>> =
+                (nv4 || (l == 0 && sub == "linear_attn.in_proj_z")).then(|| f16r(&(0..m).map(|_| 1.0 + 0.25 * r.f()).collect::<Vec<_>>()));
+            let s = 1.0 / (n as f32).sqrt();
+            let mut weff = if nv4 {
+                let codes = r.bytes(m * n / 2);
+                // Positive E4M3 block scales near 1/8 .. 1/2.
+                let bs: Vec<u8> = (0..m * n / 16).map(|_| 0x28 + (r.u() % 16) as u8).collect();
+                let outer = 0.5 * s;
+                let sb = r.signs(16);
+                let q = nvfp4r_f32(&codes, &bs, outer, row_scale.as_deref(), m, n).unwrap();
+                let q: Vec<f32> = q.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                let f = Fold {
+                    block: 16,
+                    signs: sb.iter().cycle().take(n).copied().collect(),
+                    perm: None,
+                    regular: false,
+                };
+                lt.push((format!("{pre}codes"), "U8", vec![m, n / 2], codes));
+                lt.push((format!("{pre}block_scales"), "U8", vec![m, n / 16], bs));
+                lt.push((format!("{pre}outer"), "F32", vec![1], f32b(&[outer])));
+                lt.push((format!("{pre}s_blk"), "I8", vec![16], i8b(&sb)));
+                linears.insert(sub.clone(), serde_json::json!({"fmt": "nvfp4r", "shape": [m, n], "out_rot": false}));
+                effective(&q, m, n, &f, None)
+            } else {
+                let (fmt, kind) = PACK_KINDS[kind_i % PACK_KINDS.len()];
+                kind_i += 1;
+                let (codes, sc, _) = random_codes(&mut r, kind, m, n, 0.8 * s);
+                // The loader multiplies the stored scales by the row scale before decoding.
+                let eff_sc: Vec<f32> = match &row_scale {
+                    Some(rs) => sc.iter().zip(rs).map(|(a, b)| a * b).collect(),
+                    None => sc.clone(),
+                };
+                let table = tiny_table(kind);
+                let mut q = vec![0f32; m * n];
+                for i in 0..m {
+                    decode_row(
+                        kind,
+                        &codes[i * kind.row_bytes(n)..(i + 1) * kind.row_bytes(n)],
+                        eff_sc[i],
+                        &table,
+                        &mut q[i * n..(i + 1) * n],
+                    );
+                }
+                let si = r.signs(n);
+                lt.push((format!("{pre}codes"), "U8", vec![m, kind.row_bytes(n)], codes));
+                lt.push((format!("{pre}scales"), "F16", vec![m], f16b(&sc)));
+                lt.push((format!("{pre}s_in"), "I8", vec![n], i8b(&si)));
+                linears.insert(sub.clone(), serde_json::json!({"fmt": fmt, "shape": [m, n], "out_rot": false}));
+                effective(&q, m, n, &fold(si), None)
+            };
+            if let Some(rs) = &row_scale {
+                steer.push((format!("stage4_row_scale.{l}.{sub}"), "F16", vec![m], f16b(rs)));
+            }
+            // A rank-4 adapter on the attention and shared-expert linears.
+            if sub.starts_with("self_attn.") || sub.starts_with("linear_attn.") || sub.starts_with("mlp.shared_expert.up") {
+                let rk = 4;
+                let a = f16r(&(0..rk * n).map(|_| 0.3 * s * r.f()).collect::<Vec<_>>());
+                let b = f16r(&(0..m * rk).map(|_| 0.3 * r.f()).collect::<Vec<_>>());
+                for i in 0..m {
+                    for j in 0..n {
+                        weff[i * n + j] += (0..rk).map(|k| b[i * rk + k] * a[k * n + j]).sum::<f32>();
+                    }
+                }
+                steer.push((format!("lora.{l}.{sub}.A"), "F16", vec![rk, n], f16b(&a)));
+                steer.push((format!("lora.{l}.{sub}.B"), "F16", vec![m, rk], f16b(&b)));
+            }
+            set(&mut tw, &full, weff);
+        }
+        // Experts: gate/up rtr2 or rtr3, down rtr2 or rtr4; 0-1 hot, 2-3 cold when split.
+        let gu_in = r.signs(h);
+        lt.push(("exp.gu.s_in".into(), "I8", vec![h], i8b(&gu_in)));
+        let gu_fold = fold(gu_in);
+        let gfmt = |e: usize| {
+            if e.is_multiple_of(2) {
+                ("rtr2", GgmlType::RTR2, 1u8)
+            } else {
+                ("rtr3", GgmlType::RTR3, 2u8)
+            }
+        };
+        let dfmt = |e: usize| {
+            if e < 2 {
+                ("rtr2", GgmlType::RTR2, 1u8)
+            } else {
+                ("rtr4", GgmlType::RTR4, 3u8)
+            }
+        };
+        let hot = |e: usize| !split || e < 2;
+        let mut tw_gu = vec![0f32; ne * 2 * mi * h];
+        let mut tw_dn = vec![0f32; ne * h * mi];
+        type SideParts = Vec<(&'static str, &'static str, Vec<u8>)>;
+        // Per expert: gate/up and down parts as the cold file orders them.
+        let mut parts: Vec<(SideParts, SideParts)> = Vec::new();
+        for e in 0..ne {
+            let (_, gk, _) = gfmt(e);
+            let (_, dk, _) = dfmt(e);
+            let (gc, gs, gq) = random_codes(&mut r, gk, 2 * mi, h, 0.8 / (h as f32).sqrt());
+            let g_out = r.signs(2 * mi);
+            let (dc, ds, dq) = random_codes(&mut r, dk, h, mi, 0.8 / (mi as f32).sqrt());
+            let (d_in, d_out) = (r.signs(mi), r.signs(h));
+            tw_gu[e * 2 * mi * h..(e + 1) * 2 * mi * h].copy_from_slice(&effective(&gq, 2 * mi, h, &gu_fold, Some(&fold(g_out.clone()))));
+            tw_dn[e * h * mi..(e + 1) * h * mi].copy_from_slice(&effective(&dq, h, mi, &fold(d_in.clone()), Some(&fold(d_out.clone()))));
+            parts.push((
+                vec![
+                    ("codes", "int32", gc),
+                    ("scales", "float16", f16b(&gs)),
+                    ("s_out_bits", "uint8", bitsb(&g_out)),
+                ],
+                vec![
+                    ("codes", "int32", dc),
+                    ("scales", "float16", f16b(&ds)),
+                    ("s_in_bits", "uint8", bitsb(&d_in)),
+                    ("s_out_bits", "uint8", bitsb(&d_out)),
+                ],
+            ));
+        }
+        set(&mut tw, &format!("{p}mlp.experts.gate_up_proj"), tw_gu);
+        set(&mut tw, &format!("{p}mlp.experts.down_proj"), tw_dn);
+        let fmt_ids: (Vec<u8>, Vec<u8>) = ((0..ne).map(|e| gfmt(e).2).collect(), (0..ne).map(|e| dfmt(e).2).collect());
+        let mut slots = (vec![-1i32; ne], vec![-1i32; ne]);
+        for (si, side) in ["gu", "dn"].iter().enumerate() {
+            let mut by_fmt: Vec<(&str, Vec<usize>)> = Vec::new();
+            for e in (0..ne).filter(|&e| hot(e)) {
+                let f = if si == 0 { gfmt(e).0 } else { dfmt(e).0 };
+                match by_fmt.iter_mut().find(|x| x.0 == f) {
+                    Some(x) => x.1.push(e),
+                    None => by_fmt.push((f, vec![e])),
+                }
+            }
+            for (f, es) in &by_fmt {
+                let (m, n) = if si == 0 { (2 * mi, h) } else { (h, mi) };
+                let kind = kind_of(f).unwrap();
+                let mut cat: [Vec<u8>; 4] = Default::default();
+                for (slot, &e) in es.iter().enumerate() {
+                    if si == 0 {
+                        slots.0[e] = slot as i32;
+                    } else {
+                        slots.1[e] = slot as i32;
+                    }
+                    let pv = if si == 0 { &parts[e].0 } else { &parts[e].1 };
+                    for (k, (_, _, b)) in pv.iter().enumerate() {
+                        cat[k].extend_from_slice(b);
+                    }
+                }
+                let ns = es.len();
+                let pre = format!("exp.{side}.{f}.");
+                lt.push((
+                    format!("{pre}codes"),
+                    "U8",
+                    vec![ns, m, kind.row_bytes(n)],
+                    std::mem::take(&mut cat[0]),
+                ));
+                lt.push((format!("{pre}scales"), "F16", vec![ns, m], std::mem::take(&mut cat[1])));
+                if si == 0 {
+                    lt.push((format!("{pre}s_out_bits"), "U8", vec![ns, m / 8], std::mem::take(&mut cat[2])));
+                } else {
+                    lt.push((format!("{pre}s_in_bits"), "U8", vec![ns, n / 8], std::mem::take(&mut cat[2])));
+                    lt.push((format!("{pre}s_out_bits"), "U8", vec![ns, m / 8], std::mem::take(&mut cat[3])));
+                }
+                lt.push((
+                    format!("{pre}eids"),
+                    "I32",
+                    vec![ns],
+                    es.iter().flat_map(|&e| (e as i32).to_le_bytes()).collect(),
+                ));
+            }
+        }
+        lt.push(("exp.gu.fmt".into(), "U8", vec![ne], fmt_ids.0.clone()));
+        lt.push(("exp.dn.fmt".into(), "U8", vec![ne], fmt_ids.1.clone()));
+        let i32b = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let slot_key = if split { "hot_slot" } else { "slot" };
+        lt.push((format!("exp.gu.{slot_key}"), "I32", vec![ne], i32b(&slots.0)));
+        lt.push((format!("exp.dn.{slot_key}"), "I32", vec![ne], i32b(&slots.1)));
+        // The cold file: 4096-aligned entries.
+        let mut cold = Vec::new();
+        let mut index = serde_json::Map::new();
+        for e in (0..ne).filter(|&e| !hot(e)) {
+            let off = cold.len();
+            let mut plist = Vec::new();
+            for (side, pv) in [("gu", &parts[e].0), ("dn", &parts[e].1)] {
+                for (name, dt, b) in pv {
+                    plist.push(serde_json::json!({"side": side, "name": name, "dtype": dt, "shape": [b.len()], "nbytes": b.len()}));
+                    cold.extend_from_slice(b);
+                }
+            }
+            let nb = cold.len() - off;
+            cold.resize(cold.len().next_multiple_of(4096), 0);
+            index.insert(
+                e.to_string(),
+                serde_json::json!({"offset": off, "nbytes": nb, "gu_fmt": gfmt(e).0, "dn_fmt": dfmt(e).0, "parts": plist}),
+            );
+        }
+        let mut gu_formats = serde_json::Map::new();
+        let mut dn_formats = serde_json::Map::new();
+        for e in 0..ne {
+            gu_formats.insert(gfmt(e).0.into(), serde_json::json!({"count": 1, "out_rot": true}));
+            dn_formats.insert(dfmt(e).0.into(), serde_json::json!({"count": 1, "out_rot": true}));
+        }
+        let mut exp = serde_json::json!({
+            "num_experts": ne, "hidden_size": h, "intermediate_size": mi,
+            "gu_formats": gu_formats, "dn_formats": dn_formats,
+        });
+        if split {
+            std::fs::write(dir.join(format!("layer_{l:02}_cold.bin")), &cold).unwrap();
+            exp["cold_file"] = format!("layer_{l:02}_cold.bin").into();
+            exp["cold_index"] = index.into();
+        }
+        let meta = serde_json::json!({"layer_idx": l, "is_split": split, "linears": linears, "experts": exp});
+        std::fs::write(dir.join(format!("layer_{l:02}_meta.json")), serde_json::to_vec(&meta).unwrap()).unwrap();
+        st_write(&dir.join(format!("layer_{l:02}_packed.safetensors")), lt);
+        // The routers: the checkpoint's as `stock`, another for `fast`.
+        let router = get(&format!("{p}mlp.gate.weight"));
+        steer.push((format!("split.routers.stock.layer_{l:02}"), "F32", vec![ne, h], f32b(&router)));
+        let other: Vec<f32> = router.iter().map(|_| r.f()).collect();
+        steer.push((format!("split.routers.fast.layer_{l:02}"), "F32", vec![ne, h], f32b(&other)));
+    }
+    // Embedding and head: rows in three buckets (bf16, lm8, rtr3).
+    let vocab = u("vocab_size");
+    for (stem, name) in [
+        ("embed", format!("{lm}embed_tokens.weight")),
+        ("head", "lm_head.weight".to_string()),
+    ] {
+        let bucket = |row: usize| {
+            if row < 8 {
+                0
+            } else if row.is_multiple_of(3) {
+                1
+            } else {
+                2
+            }
+        };
+        let mut list: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut twin_rows = vec![0f32; vocab * h];
+        let dense_rows = get(&name);
+        let mut metab = Vec::new();
+        let mut local = vec![0i32; vocab];
+        for (k, fmt) in ["fp16", "lm8", "rtr3"].iter().enumerate() {
+            let rows: Vec<usize> = (0..vocab).filter(|&v| bucket(v) == k).collect();
+            for (i, &v) in rows.iter().enumerate() {
+                local[v] = i as i32;
+            }
+            list.push((
+                format!("b{k}.rows"),
+                "I32",
+                vec![rows.len()],
+                rows.iter().flat_map(|&v| (v as i32).to_le_bytes()).collect(),
+            ));
+            if *fmt == "fp16" {
+                let mut b = Vec::new();
+                for &v in &rows {
+                    for &x in &dense_rows[v * h..(v + 1) * h] {
+                        let bits = ((x.to_bits() + 0x8000) >> 16) as u16;
+                        b.extend_from_slice(&bits.to_le_bytes());
+                        twin_rows[v * h..(v + 1) * h].copy_from_slice(&dense_rows[v * h..(v + 1) * h]);
+                    }
+                }
+                list.push((format!("b{k}.dense"), "BF16", vec![rows.len(), h], b));
+            } else {
+                let kind = kind_of(fmt).unwrap();
+                let (codes, sc, q) = random_codes(
+                    &mut r,
+                    kind,
+                    rows.len(),
+                    h,
+                    if stem == "embed" { 0.6 } else { 1.0 / (h as f32).sqrt() },
+                );
+                let si = r.signs(h);
+                let f = fold(si.clone());
+                for (i, &v) in rows.iter().enumerate() {
+                    let mut row = q[i * h..(i + 1) * h].to_vec();
+                    f.unfold(&mut row);
+                    twin_rows[v * h..(v + 1) * h].copy_from_slice(&row);
+                }
+                list.push((format!("b{k}.codes"), "U8", vec![rows.len(), kind.row_bytes(h)], codes));
+                list.push((format!("b{k}.scales"), "F16", vec![rows.len()], f16b(&sc)));
+                list.push((format!("b{k}.s_in"), "I8", vec![h], i8b(&si)));
+            }
+            metab.push(serde_json::json!({"bucket": k, "fmt": fmt, "rows": rows.len()}));
+        }
+        list.push((
+            "row_to_bucket".into(),
+            "U8",
+            vec![vocab],
+            (0..vocab).map(|v| bucket(v) as u8).collect(),
+        ));
+        list.push((
+            "row_to_local".into(),
+            "I32",
+            vec![vocab],
+            local.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        ));
+        st_write(&dir.join(format!("{stem}_packed.safetensors")), list);
+        std::fs::write(
+            dir.join(format!("{stem}_meta.json")),
+            serde_json::to_vec(&serde_json::json!({"shape": [vocab, h], "buckets": metab})).unwrap(),
+        )
+        .unwrap();
+        set(&mut tw, &name, twin_rows);
+    }
+    // The n-gram table: buckets lm4 / rtr2 / lm6 over blocks of 512 rows.
+    let ep = format!("{lm}layers.1.ple.ple_embedding.");
+    let shards: Vec<String> = (0..2).map(|k| format!("{ep}ngram_embedding.shard_{k}.weight")).collect();
+    let dim = files.info(&shards[0]).unwrap().shape[1];
+    let rows: usize = shards.iter().map(|s| files.info(s).unwrap().shape[0]).sum();
+    let block = 512;
+    let bfmt = [("lm4", GgmlType::LM4), ("rtr2", GgmlType::RTR2), ("lm6", GgmlType::LM6)];
+    let ids: Vec<u8> = (0..rows).map(|_| (r.u() % 3) as u8).collect();
+    let mut table_rows = vec![0f32; rows * dim];
+    let mut bin = Vec::new();
+    let mut ple_meta = Vec::new();
+    let mut st = Vec::new();
+    for (kb, (fmt, kind)) in bfmt.iter().enumerate() {
+        let members: Vec<usize> = (0..rows).filter(|&i| ids[i] as usize == kb).collect();
+        let (codes, sc, q) = random_codes(&mut r, *kind, members.len(), dim, 0.5);
+        let si = r.signs(dim);
+        let f = fold(si.clone());
+        let rb = kind.row_bytes(dim);
+        let off = bin.len();
+        for (i, &v) in members.iter().enumerate() {
+            bin.extend_from_slice(&codes[i * rb..(i + 1) * rb]);
+            bin.extend_from_slice(&half::f16::from_f32(sc[i]).to_le_bytes());
+            let mut row = q[i * dim..(i + 1) * dim].to_vec();
+            f.unfold(&mut row);
+            table_rows[v * dim..(v + 1) * dim].copy_from_slice(&row);
+        }
+        st.push((format!("b{kb}.s_in"), "I8", vec![dim], i8b(&si)));
+        ple_meta.push(serde_json::json!({"bucket": kb, "fmt": fmt, "rows": members.len(), "row_bytes": rb + 2, "byte_offset": off}));
+    }
+    let n_blk = rows.div_ceil(block);
+    let mut idx = ids.clone();
+    for bi in 0..n_blk {
+        for kb in 0..bfmt.len() {
+            let before = ids[..bi * block].iter().filter(|&&x| x as usize == kb).count() as u32;
+            idx.extend_from_slice(&before.to_le_bytes());
+        }
+    }
+    std::fs::write(dir.join("ple_ngram.bin"), &bin).unwrap();
+    std::fs::write(dir.join("ple_ngram_index.bin"), &idx).unwrap();
+    st_write(&dir.join("ple_ngram_meta.safetensors"), st);
+    std::fs::write(
+        dir.join("ple_ngram_meta.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "num_rows": rows, "dim": dim, "block_rows": block, "n_buckets": bfmt.len(), "buckets": ple_meta,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let half_rows = files.info(&shards[0]).unwrap().shape[0];
+    set(&mut tw, &shards[0], table_rows[..half_rows * dim].to_vec());
+    set(&mut tw, &shards[1], table_rows[half_rows * dim..].to_vec());
+    // Tables, steering, manifest.
+    st_write(
+        &dir.join("luts.safetensors"),
+        PACK_KINDS
+            .iter()
+            .map(|(f, k)| (f.to_string(), "F32", vec![table_len(*k)], f32b(&tiny_table(*k))))
+            .collect(),
+    );
+    for (name, shape, v) in &tw {
+        if !packed_names.contains(name)
+            && !name.contains(".experts.")
+            && !name.contains("ngram_embedding")
+            && !name.starts_with("mtp.")
+            && name != "lm_head.weight"
+            && !name.ends_with("embed_tokens.weight")
+        {
+            steer.push((name.clone(), "F32", shape.clone(), f32b(v)));
+        }
+    }
+    steer.extend(raw.iter().cloned());
+    st_write(&dir.join("steering.safetensors"), steer);
+    let manifest = serde_json::json!({
+        "format": if split { "qwen4-packed-1-split" } else { "qwen4-packed-1" },
+        "model": "tiny", "router_modes": if split { serde_json::json!(["stock", "fast"]) } else { serde_json::json!([]) },
+        "default_router_mode": if split { serde_json::json!("stock") } else { serde_json::Value::Null },
+    });
+    std::fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    // The twin: f32 tensors (without the MTP layer: the pack has none).
+    let mut list: Vec<(String, &str, Vec<usize>, Vec<u8>)> = tw
+        .into_iter()
+        .filter(|e| !e.0.starts_with("mtp."))
+        .map(|(n, s, v)| (n, "F32", s, f32b(&v)))
+        .collect();
+    list.extend(raw);
+    st_write(&twin.join("model.safetensors"), list);
+    let _ = std::fs::remove_dir_all(&dense);
+}
+
+/// Logits of a prompt in one pass, then of four tokens one at a time.
+fn tiny_logits(dir: &Path, mode: Option<&str>) -> Vec<Vec<f32>> {
+    let mut files = ModelFiles::open(dir, true).unwrap();
+    configure(&mut files, mode, None).unwrap();
+    let cfg = crate::config::QwenConfig::load(dir).unwrap();
+    let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
+    let mut s = m.new_session();
+    let prompt: Vec<u32> = b"The lighthouse keeper".iter().map(|&b| b as u32).collect();
+    let mut out = vec![m.forward(&mut s, &prompt)];
+    for t in *b"a b." {
+        out.push(m.forward(&mut s, &[t as u32]));
+    }
+    out
+}
+
+#[test]
+fn tiny_pack_runs_as_its_dense_twin() {
+    let base = std::env::temp_dir().join(format!("oxinfer-lamq-tiny-{}", std::process::id()));
+    let (whole, split, twin) = (base.join("whole"), base.join("split"), base.join("twin"));
+    let twin2 = base.join("twin2");
+    write_tiny_pack(&whole, &twin, false);
+    write_tiny_pack(&split, &twin2, true);
+    let w = tiny_logits(&whole, None);
+    let t = tiny_logits(&twin, None);
+    let s = tiny_logits(&split, None);
+    let t2 = tiny_logits(&twin2, None);
+    let close = |a: &[Vec<f32>], b: &[Vec<f32>], what: &str| {
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert!(x.iter().all(|v| v.is_finite()), "{what}: step {i} not finite");
+            let range = y.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let d = x.iter().zip(y).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+            let (ax, ay) = (crate::sampler::argmax(x) as usize, crate::sampler::argmax(y) as usize);
+            // (The twin's weights load as bf16.)
+            assert!(d <= 0.03 * range.max(1.0), "{what}: step {i}: logits {d} apart (range {range})");
+            // The same top token unless the twin's two are closer than the logits' difference.
+            assert!(ax == ay || (y[ay] - y[ax]).abs() <= 2.0 * d, "{what}: step {i}: argmax {ax} / {ay}");
+        }
+    };
+    close(&w, &t, "whole pack vs twin");
+    close(&s, &t2, "split pack vs twin");
+    // A split pack's cold experts compute what resident ones do: the same pack with a cache too
+    // small for any two experts gives the same bits.
+    let small = {
+        let mut files = ModelFiles::open(&split, true).unwrap();
+        configure(&mut files, None, Some(1)).unwrap();
+        files.lamq().unwrap().set_cold_cache(1);
+        let cfg = crate::config::QwenConfig::load(&split).unwrap();
+        let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
+        let mut sess = m.new_session();
+        let prompt: Vec<u32> = b"The lighthouse keeper".iter().map(|&b| b as u32).collect();
+        let l = m.forward(&mut sess, &prompt);
+        let st = files.lamq().unwrap().cold().unwrap().stats();
+        assert!(st.misses > 0, "no cold expert read");
+        l
+    };
+    assert_eq!(small, s[0], "cold experts through a tiny cache");
+    // Another router set routes differently.
+    let f = tiny_logits(&split, Some("fast"));
+    assert_ne!(f[0], s[0], "router mode fast");
+    // A pack without router sets refuses a mode.
+    let mut files = ModelFiles::open(&whole, true).unwrap();
+    assert!(configure(&mut files, Some("fast"), None).is_err());
+    drop(files);
+    let _ = std::fs::remove_dir_all(&base);
+}
