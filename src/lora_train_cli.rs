@@ -24,6 +24,8 @@ checkpoints, and Inkling-2 (inkling2, inkling2_loop), on the CPU.\n\
                         (default q_proj,v_proj); Qwen3.5: also in_proj_qkv,in_proj_z,in_proj_b,\n\
                         in_proj_a,out_proj of the Gated DeltaNet layers, the first four only in the\n\
                         full-attention layers (default q_proj,v_proj,in_proj_qkv,out_proj);\n\
+                        Qwen3.5 / 3.6 MoE: also experts.gate_up_proj,experts.down_proj (an update\n\
+                        per routed expert), gate_proj / up_proj / down_proj being the shared expert;\n\
                         Inkling-2: of wq_du,wk_dv,wv_dv,wr_du,gate_attn,\n\
                         attn_sink_proj,wo_ud (default wo_ud)\n\
   --grad-window N       Inkling-2: backpropagate through the completion and the N positions before\n\
