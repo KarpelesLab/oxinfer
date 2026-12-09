@@ -436,19 +436,24 @@ fn write_tiny_pack(dir: &Path, twin: &Path, split: bool) {
             }
             set(&mut tw, &full, weff);
         }
-        // Experts: gate/up rtr2 or rtr3, down rtr2 or rtr4; 0-1 hot, 2-3 cold when split.
+        // Experts: gate/up rtr2 or rtr3 (expert 1: nvfp4r), down rtr2 or rtr4 (expert 3: nvfp4r);
+        // 0-1 hot, 2-3 cold when split.
         let gu_in = r.signs(h);
         lt.push(("exp.gu.s_in".into(), "I8", vec![h], i8b(&gu_in)));
         let gu_fold = fold(gu_in);
         let gfmt = |e: usize| {
-            if e.is_multiple_of(2) {
+            if e == 1 {
+                ("nvfp4r", GgmlType::RTR2, 8u8)
+            } else if e.is_multiple_of(2) {
                 ("rtr2", GgmlType::RTR2, 1u8)
             } else {
                 ("rtr3", GgmlType::RTR3, 2u8)
             }
         };
         let dfmt = |e: usize| {
-            if e < 2 {
+            if e == 3 {
+                ("nvfp4r", GgmlType::RTR2, 8u8)
+            } else if e < 2 {
                 ("rtr2", GgmlType::RTR2, 1u8)
             } else {
                 ("rtr4", GgmlType::RTR4, 3u8)
@@ -460,28 +465,69 @@ fn write_tiny_pack(dir: &Path, twin: &Path, split: bool) {
         type SideParts = Vec<(&'static str, &'static str, Vec<u8>)>;
         // Per expert: gate/up and down parts as the cold file orders them.
         let mut parts: Vec<(SideParts, SideParts)> = Vec::new();
+        // An nvfp4r side: its parts and effective weight (no Hadamard rotations around it, its
+        // own of 16).
+        let nv = |r: &mut Rng, m: usize, n: usize| -> (SideParts, Vec<f32>) {
+            let codes = r.bytes(m * n / 2);
+            let bs: Vec<u8> = (0..m * n / 16).map(|_| 0x28 + (r.u() % 16) as u8).collect();
+            let outer = 0.5 / (n as f32).sqrt();
+            let sb = r.signs(16);
+            let q = nvfp4r_f32(&codes, &bs, outer, None, m, n).unwrap();
+            let q: Vec<f32> = q.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let f = Fold {
+                block: 16,
+                signs: sb.iter().cycle().take(n).copied().collect(),
+                perm: None,
+                regular: false,
+            };
+            let w = effective(&q, m, n, &f, None);
+            (
+                vec![
+                    ("codes", "uint8", codes),
+                    ("block_scales", "uint8", bs),
+                    ("outer", "float32", f32b(&[outer])),
+                    ("s_blk", "int8", i8b(&sb)),
+                ],
+                w,
+            )
+        };
         for e in 0..ne {
-            let (_, gk, _) = gfmt(e);
-            let (_, dk, _) = dfmt(e);
-            let (gc, gs, gq) = random_codes(&mut r, gk, 2 * mi, h, 0.8 / (h as f32).sqrt());
-            let g_out = r.signs(2 * mi);
-            let (dc, ds, dq) = random_codes(&mut r, dk, h, mi, 0.8 / (mi as f32).sqrt());
-            let (d_in, d_out) = (r.signs(mi), r.signs(h));
-            tw_gu[e * 2 * mi * h..(e + 1) * 2 * mi * h].copy_from_slice(&effective(&gq, 2 * mi, h, &gu_fold, Some(&fold(g_out.clone()))));
-            tw_dn[e * h * mi..(e + 1) * h * mi].copy_from_slice(&effective(&dq, h, mi, &fold(d_in.clone()), Some(&fold(d_out.clone()))));
-            parts.push((
-                vec![
-                    ("codes", "int32", gc),
-                    ("scales", "float16", f16b(&gs)),
-                    ("s_out_bits", "uint8", bitsb(&g_out)),
-                ],
-                vec![
-                    ("codes", "int32", dc),
-                    ("scales", "float16", f16b(&ds)),
-                    ("s_in_bits", "uint8", bitsb(&d_in)),
-                    ("s_out_bits", "uint8", bitsb(&d_out)),
-                ],
-            ));
+            let (gf, gk, _) = gfmt(e);
+            let (df, dk, _) = dfmt(e);
+            let (gp, gw) = if gf == "nvfp4r" {
+                nv(&mut r, 2 * mi, h)
+            } else {
+                let (gc, gs, gq) = random_codes(&mut r, gk, 2 * mi, h, 0.8 / (h as f32).sqrt());
+                let g_out = r.signs(2 * mi);
+                let w = effective(&gq, 2 * mi, h, &gu_fold, Some(&fold(g_out.clone())));
+                (
+                    vec![
+                        ("codes", "int32", gc),
+                        ("scales", "float16", f16b(&gs)),
+                        ("s_out_bits", "uint8", bitsb(&g_out)),
+                    ],
+                    w,
+                )
+            };
+            let (dp, dw) = if df == "nvfp4r" {
+                nv(&mut r, h, mi)
+            } else {
+                let (dc, ds, dq) = random_codes(&mut r, dk, h, mi, 0.8 / (mi as f32).sqrt());
+                let (d_in, d_out) = (r.signs(mi), r.signs(h));
+                let w = effective(&dq, h, mi, &fold(d_in.clone()), Some(&fold(d_out.clone())));
+                (
+                    vec![
+                        ("codes", "int32", dc),
+                        ("scales", "float16", f16b(&ds)),
+                        ("s_in_bits", "uint8", bitsb(&d_in)),
+                        ("s_out_bits", "uint8", bitsb(&d_out)),
+                    ],
+                    w,
+                )
+            };
+            tw_gu[e * 2 * mi * h..(e + 1) * 2 * mi * h].copy_from_slice(&gw);
+            tw_dn[e * h * mi..(e + 1) * h * mi].copy_from_slice(&dw);
+            parts.push((gp, dp));
         }
         set(&mut tw, &format!("{p}mlp.experts.gate_up_proj"), tw_gu);
         set(&mut tw, &format!("{p}mlp.experts.down_proj"), tw_dn);
@@ -498,7 +544,6 @@ fn write_tiny_pack(dir: &Path, twin: &Path, split: bool) {
             }
             for (f, es) in &by_fmt {
                 let (m, n) = if si == 0 { (2 * mi, h) } else { (h, mi) };
-                let kind = kind_of(f).unwrap();
                 let mut cat: [Vec<u8>; 4] = Default::default();
                 for (slot, &e) in es.iter().enumerate() {
                     if si == 0 {
@@ -513,6 +558,14 @@ fn write_tiny_pack(dir: &Path, twin: &Path, split: bool) {
                 }
                 let ns = es.len();
                 let pre = format!("exp.{side}.{f}.");
+                if *f == "nvfp4r" {
+                    lt.push((format!("{pre}codes"), "U8", vec![ns, m, n / 2], std::mem::take(&mut cat[0])));
+                    lt.push((format!("{pre}block_scales"), "U8", vec![ns, m, n / 16], std::mem::take(&mut cat[1])));
+                    lt.push((format!("{pre}outer"), "F32", vec![ns], std::mem::take(&mut cat[2])));
+                    lt.push((format!("{pre}s_blk"), "I8", vec![ns, 16], std::mem::take(&mut cat[3])));
+                    continue;
+                }
+                let kind = kind_of(f).unwrap();
                 lt.push((
                     format!("{pre}codes"),
                     "U8",
@@ -562,8 +615,9 @@ fn write_tiny_pack(dir: &Path, twin: &Path, split: bool) {
         let mut gu_formats = serde_json::Map::new();
         let mut dn_formats = serde_json::Map::new();
         for e in 0..ne {
-            gu_formats.insert(gfmt(e).0.into(), serde_json::json!({"count": 1, "out_rot": true}));
-            dn_formats.insert(dfmt(e).0.into(), serde_json::json!({"count": 1, "out_rot": true}));
+            let rot = |f: &str| f != "nvfp4r";
+            gu_formats.insert(gfmt(e).0.into(), serde_json::json!({"count": 1, "out_rot": rot(gfmt(e).0)}));
+            dn_formats.insert(dfmt(e).0.into(), serde_json::json!({"count": 1, "out_rot": rot(dfmt(e).0)}));
         }
         let mut exp = serde_json::json!({
             "num_experts": ne, "hidden_size": h, "intermediate_size": mi,

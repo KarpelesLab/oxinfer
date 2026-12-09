@@ -1077,8 +1077,31 @@ impl Pack {
                 _ => bail!("layer {l}, expert {e}: gate/up and down not both resident"),
             }
             let side = |sd: &str, fmt: &str, slot: usize, m: usize, n: usize, unrot: &[String]| -> Result<Side<'_>> {
-                let kind = kind_of(fmt).with_context(|| format!("layer {l}: expert format {fmt} is not supported"))?;
                 let p = format!("exp.{sd}.{fmt}.");
+                if fmt == "nvfp4r" {
+                    let (cb, bb) = (m * n / 2, m * n / 16);
+                    let codes = byte(&format!("{p}codes"))?;
+                    let bs = byte(&format!("{p}block_scales"))?;
+                    let outer = byte(&format!("{p}outer"))?;
+                    let sb = byte(&format!("{p}s_blk"))?;
+                    if codes.len() < (slot + 1) * cb
+                        || bs.len() < (slot + 1) * bb
+                        || outer.len() < 4 * (slot + 1)
+                        || sb.len() < 16 * (slot + 1)
+                    {
+                        bail!("layer {l}: {p}* too short for slot {slot}");
+                    }
+                    let lin = nvfp4r_lin(
+                        &codes[slot * cb..(slot + 1) * cb],
+                        &bs[slot * bb..(slot + 1) * bb],
+                        f32::from_le_bytes(outer[4 * slot..4 * slot + 4].try_into()?),
+                        &sb[16 * slot..16 * (slot + 1)],
+                        m,
+                        n,
+                    )?;
+                    return Ok((lin, None, None));
+                }
+                let kind = kind_of(fmt).with_context(|| format!("layer {l}: expert format {fmt} is not supported"))?;
                 let codes = byte(&format!("{p}codes"))?;
                 let rb = kind.row_bytes(n) * m;
                 if codes.len() < (slot + 1) * rb {
@@ -1124,15 +1147,7 @@ impl Pack {
             let (gf, df) = (fmt_of_id(gu_fmt[e]), fmt_of_id(dn_fmt[e]));
             let (gu, _, gu_out) = side("gu", gf, gs[e] as usize, 2 * mi, h, &lf.unrotated[0])?;
             let (dn, dn_in, dn_out) = side("dn", df, ds[e] as usize, h, mi, &lf.unrotated[1])?;
-            hot[e] = Some(ExpertW {
-                gu,
-                dn,
-                gu_out,
-                dn_in: dn_in.with_context(|| format!("layer {l}, expert {e}: no down input signs"))?,
-                dn_out,
-                bytes: 0,
-                backing: None,
-            });
+            hot[e] = Some(ExpertW::new(gu, dn, gu_out, dn_in, dn_out).with_context(|| format!("layer {l}, expert {e}"))?);
         }
         let cold = if hot.iter().any(Option::is_none) {
             Some(
@@ -1243,13 +1258,56 @@ pub(crate) struct ExpertW<'a> {
     gu: Lin<'a>,
     dn: Lin<'a>,
     gu_out: Option<Arc<Fold>>,
-    dn_in: Arc<Fold>,
+    /// The down projection's input rotation (none for `nvfp4r`, whose weight carries its own
+    /// fold: such sides run on `crate::model::linear` over the unrotated input).
+    dn_in: Option<Arc<Fold>>,
     dn_out: Option<Arc<Fold>>,
     /// Cache bytes (cold experts).
     bytes: usize,
     /// A cold expert's memory, which `gu` and `dn` borrow (handed back to the store's free
     /// buffers when the expert leaves the cache).
     backing: Option<Box<[u64]>>,
+}
+
+impl<'a> ExpertW<'a> {
+    fn new(gu: Lin<'a>, dn: Lin<'a>, gu_out: Option<Arc<Fold>>, dn_in: Option<Arc<Fold>>, dn_out: Option<Arc<Fold>>) -> Result<Self> {
+        if is_codes(&dn) && dn_in.is_none() {
+            bail!("no down input signs");
+        }
+        Ok(ExpertW {
+            gu,
+            dn,
+            gu_out,
+            dn_in,
+            dn_out,
+            bytes: 0,
+            backing: None,
+        })
+    }
+}
+
+/// Whether `l` is a table-code matrix (run on the decode kernel over a rotated input), else an
+/// `nvfp4r` side (its own fold, `crate::model::linear`).
+fn is_codes(l: &Lin) -> bool {
+    matches!(&l.w, crate::model::Weight::Gguf(m) if m.kind.is_lamq())
+}
+
+/// An `nvfp4r` expert side: ggml NVFP4 blocks (the same bytes regrouped, the tensor-wide factor
+/// `outer`) read through the block-of-16 rotation of `s_blk` (its fold): what the reference
+/// computes from the expert's unrotated input.
+fn nvfp4r_lin(codes: &[u8], bs: &[u8], outer: f32, s_blk: &[u8], m: usize, n: usize) -> Result<Lin<'static>> {
+    let mut lin = Lin::gguf(crate::model::nvfp4_blocks(codes, bs, outer, m, n)?);
+    let sb = signs_i8(s_blk);
+    if sb.len() != 16 || !n.is_multiple_of(16) {
+        bail!("nvfp4r: {} block signs", sb.len());
+    }
+    lin.fold = Some(Arc::new(Fold {
+        block: 16,
+        signs: sb.iter().cycle().take(n).copied().collect(),
+        perm: None,
+        regular: false,
+    }));
+    Ok(lin)
 }
 
 /// The routed experts of one layer: the hot ones in memory, the rest from the cold store.
@@ -1286,9 +1344,12 @@ impl<'a> Held<'_, 'a> {
 fn expert_stage(lins: &[&Lin], xs: &[&[f32]], ns: &[usize], ys: &mut [Vec<f32>], n_out: usize, n_in: usize) {
     let mut jobs = Vec::with_capacity(lins.len());
     for (i, l) in lins.iter().enumerate() {
-        let crate::model::Weight::Gguf(m) = &l.w else {
-            unreachable!("LookAtMyQuant experts are table-code matrices")
-        };
+        let crate::model::Weight::Gguf(m) = &l.w else { unreachable!() };
+        if !m.kind.is_lamq() {
+            // An nvfp4r side over its unrotated input (`xs[i]`), with its own fold.
+            crate::model::linear(l, n_out, n_in, xs[i], ns[i], &mut ys[i]);
+            continue;
+        }
         assert!(ys[i].len() >= ns[i] * n_out && xs[i].len() >= ns[i] * n_in && m.n_out == n_out && m.n_in == n_in);
         jobs.push(Job {
             m,
@@ -1344,7 +1405,17 @@ impl Experts<'_> {
             .iter()
             .map(|tk| (tk.len() != t).then(|| tk.iter().flat_map(|&(ti, _)| &xr[ti * h..(ti + 1) * h]).copied().collect()))
             .collect();
-        let xs: Vec<&[f32]> = gathered.iter().map(|g| g.as_deref().unwrap_or(&xr)).collect();
+        // nvfp4r gate/up sides read the unrotated input.
+        let raw: Vec<Option<Vec<f32>>> = toks
+            .iter()
+            .zip(&ws)
+            .map(|(tk, w)| (!is_codes(&w.gu)).then(|| tk.iter().flat_map(|&(ti, _)| &x[ti * h..(ti + 1) * h]).copied().collect()))
+            .collect();
+        let xs: Vec<&[f32]> = gathered
+            .iter()
+            .zip(&raw)
+            .map(|(g, r)| r.as_deref().or(g.as_deref()).unwrap_or(&xr))
+            .collect();
         let mut g: Vec<Vec<f32>> = ns.iter().map(|&n| vec![0f32; n * 2 * mi]).collect();
         let gu: Vec<&Lin> = ws.iter().map(|w| &w.gu).collect();
         expert_stage(&gu, &xs, &ns, &mut g, 2 * mi, h);
@@ -1370,7 +1441,10 @@ impl Experts<'_> {
                         *o = gv / (1.0 + (-gv).exp()) * uv;
                     }
                 }
-                w.dn_in.apply(&a, mi, ai);
+                match &w.dn_in {
+                    Some(f) => f.apply(&a, mi, ai),
+                    None => ai.copy_from_slice(&a),
+                }
             };
             if par {
                 crate::pool::run(ws.len(), &run);
@@ -1601,10 +1675,18 @@ impl ColdStore {
             .with_context(|| format!("layer {l}: expert {e} is not in the cold file"))?;
         let f = self.files[l].as_ref().context("no cold file")?;
         let (h, mi) = self.dims[l];
-        let gk = kind_of(&ent.gu_fmt).with_context(|| format!("layer {l}: cold expert format {} is not supported", ent.gu_fmt))?;
-        let dk = kind_of(&ent.dn_fmt).with_context(|| format!("layer {l}: cold expert format {} is not supported", ent.dn_fmt))?;
+        // (None: nvfp4r, decoded on its own, no scales or table in the buffer.)
+        let kd = |f: &str| -> Result<Option<GgmlType>> {
+            match f {
+                "nvfp4r" => Ok(None),
+                f => Ok(Some(
+                    kind_of(f).with_context(|| format!("layer {l}: cold expert format {f} is not supported"))?,
+                )),
+            }
+        };
+        let (gk, dk) = (kd(&ent.gu_fmt)?, kd(&ent.dn_fmt)?);
         let raw_words = ent.nbytes.div_ceil(8);
-        let (gf, df) = (2 * mi + table_len(gk), h + table_len(dk));
+        let (gf, df) = (gk.map_or(0, |k| 2 * mi + table_len(k)), dk.map_or(0, |k| h + table_len(k)));
         let mut buf = self.buffer(raw_words + (gf + df).div_ceil(2));
         let (raw_w, fl_w) = buf.split_at_mut(raw_words);
         // SAFETY: plain bytes and floats over the buffer's words (any bit pattern is valid).
@@ -1622,61 +1704,69 @@ impl ColdStore {
         }
         let (fg, fd) = fl.split_at_mut(gf);
         let raw: &[u8] = raw;
-        let side = |sd: &str, kind: GgmlType, fmt: &str, m: usize, n: usize, unrot: &[String], fl: &mut [f32]| -> Result<Side<'static>> {
-            let get = |nm: &str| -> Result<&[u8]> {
-                let (o, len) = parts
-                    .get(&(sd, nm))
-                    .copied()
-                    .with_context(|| format!("layer {l}, expert {e}: no {sd}.{nm}"))?;
-                Ok(&raw[o..o + len])
+        let side =
+            |sd: &str, kind: Option<GgmlType>, fmt: &str, m: usize, n: usize, unrot: &[String], fl: &mut [f32]| -> Result<Side<'static>> {
+                let get = |nm: &str| -> Result<&[u8]> {
+                    let (o, len) = parts
+                        .get(&(sd, nm))
+                        .copied()
+                        .with_context(|| format!("layer {l}, expert {e}: no {sd}.{nm}"))?;
+                    Ok(&raw[o..o + len])
+                };
+                let Some(kind) = kind else {
+                    let outer = get("outer")?;
+                    let lin = nvfp4r_lin(
+                        get("codes")?,
+                        get("block_scales")?,
+                        f32::from_le_bytes(outer.get(..4).context("nvfp4r outer")?.try_into()?),
+                        get("s_blk")?,
+                        m,
+                        n,
+                    )?;
+                    return Ok((lin, None, None));
+                };
+                let codes = get("codes")?;
+                let sc = get("scales")?;
+                let table = self.tables.get(&kind).with_context(|| format!("no table for {kind}"))?;
+                if sc.len() != 2 * m || codes.len() != m * kind.row_bytes(n) {
+                    bail!(
+                        "layer {l}, expert {e}: {sd} parts of {} / {} bytes for [{m}, {n}] {kind}",
+                        codes.len(),
+                        sc.len()
+                    );
+                }
+                for (o, c) in fl[..m].iter_mut().zip(sc.as_chunks::<2>().0) {
+                    *o = f16_to_f32(u16::from_le_bytes(*c));
+                }
+                fl[m..].copy_from_slice(table);
+                // SAFETY: the codes and floats live in the expert's buffer, which the expert keeps
+                // (and does not move: a boxed slice) for as long as its matrices exist.
+                let mut mat = GgufMatrix::new(
+                    kind,
+                    unsafe { QBuf::borrowed(std::slice::from_raw_parts(codes.as_ptr(), codes.len())) },
+                    m,
+                    n,
+                )?;
+                mat.block_scales = Some(BlockScales {
+                    s: unsafe { QBuf::borrowed(std::slice::from_raw_parts(fl.as_ptr(), fl.len())) },
+                    e8m0: None,
+                    rows: 1,
+                    cols: n,
+                });
+                let s_in = parts.get(&(sd, "s_in_bits")).map(|&(o, len)| fold(signs_bits(&raw[o..o + len], n)));
+                let s_out = match parts.get(&(sd, "s_out_bits")) {
+                    Some(&(o, len)) if !unrot.iter().any(|u| u == fmt) => Some(fold(signs_bits(&raw[o..o + len], m))),
+                    _ => None,
+                };
+                Ok((Lin::gguf(mat), s_in, s_out))
             };
-            let codes = get("codes")?;
-            let sc = get("scales")?;
-            let table = self.tables.get(&kind).with_context(|| format!("no table for {kind}"))?;
-            if sc.len() != 2 * m || codes.len() != m * kind.row_bytes(n) {
-                bail!(
-                    "layer {l}, expert {e}: {sd} parts of {} / {} bytes for [{m}, {n}] {kind}",
-                    codes.len(),
-                    sc.len()
-                );
-            }
-            for (o, c) in fl[..m].iter_mut().zip(sc.as_chunks::<2>().0) {
-                *o = f16_to_f32(u16::from_le_bytes(*c));
-            }
-            fl[m..].copy_from_slice(table);
-            // SAFETY: the codes and floats live in the expert's buffer, which the expert keeps
-            // (and does not move: a boxed slice) for as long as its matrices exist.
-            let mut mat = GgufMatrix::new(
-                kind,
-                unsafe { QBuf::borrowed(std::slice::from_raw_parts(codes.as_ptr(), codes.len())) },
-                m,
-                n,
-            )?;
-            mat.block_scales = Some(BlockScales {
-                s: unsafe { QBuf::borrowed(std::slice::from_raw_parts(fl.as_ptr(), fl.len())) },
-                e8m0: None,
-                rows: 1,
-                cols: n,
-            });
-            let s_in = parts.get(&(sd, "s_in_bits")).map(|&(o, len)| fold(signs_bits(&raw[o..o + len], n)));
-            let s_out = match parts.get(&(sd, "s_out_bits")) {
-                Some(&(o, len)) if !unrot.iter().any(|u| u == fmt) => Some(fold(signs_bits(&raw[o..o + len], m))),
-                _ => None,
-            };
-            Ok((Lin::gguf(mat), s_in, s_out))
-        };
         let (gu, _, gu_out) = side("gu", gk, &ent.gu_fmt, 2 * mi, h, &self.unrotated[l][0], fg)?;
         let (dn, dn_in, dn_out) = side("dn", dk, &ent.dn_fmt, h, mi, &self.unrotated[l][1], fd)?;
-        let bytes = buf.len() * 8;
-        Ok(ExpertW {
-            gu,
-            dn,
-            gu_out,
-            dn_in: dn_in.with_context(|| format!("layer {l}, expert {e}: no down input signs"))?,
-            dn_out,
-            bytes,
-            backing: Some(buf),
-        })
+        let bytes = buf.len() * 8 + gu.bytes().max(dn.bytes()) * usize::from(gk.is_none() || dk.is_none());
+        let mut w = ExpertW::new(gu, dn, gu_out, dn_in, dn_out).with_context(|| format!("layer {l}, expert {e}"))?;
+        w.bytes = bytes;
+        w.backing = Some(buf);
+        Ok(w)
     }
 }
 
