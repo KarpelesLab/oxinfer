@@ -196,6 +196,10 @@ impl Drop for CudaLamqSlot {
     }
 }
 
+static COPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static XL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MISS_B: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PLAN_IDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 /// A pack model's CUDA decode plan (see the module's documentation).
@@ -829,7 +833,23 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
                 .max()
                 .unwrap_or(0)
                 .next_multiple_of(4096);
-            let n = (store.cached().1 / slot.max(1)).max(3 * kx);
+            // On a discrete card: half the free device memory past 1 GB, at most every cold
+            // expert (`OXINFER_LAMQ_GPU_CACHE_MB` sets it); on one sharing the host's memory,
+            // the pack's cache size.
+            let all: usize = layers.iter().map(|l| l.cold.iter().flatten().count()).sum();
+            let budget = match std::env::var("OXINFER_LAMQ_GPU_CACHE_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                Some(mb) => mb << 20,
+                None if super::integrated() => store.cached().1,
+                None => {
+                    let (mut free, mut total) = (0usize, 0usize);
+                    unsafe { be.cu.cuMemGetInfo_v2(&mut free, &mut total) };
+                    (free.saturating_sub(1 << 30) / 2).min(all * slot).max(store.cached().1)
+                }
+            };
+            let n = (budget / slot.max(1)).max(3 * kx);
             let mut base = 0u64;
             if unsafe { be.cu.cuMemAlloc_v2(&mut base, n * slot) } != 0 {
                 return Err("no cold-expert cache".into());
@@ -1568,13 +1588,15 @@ impl LamqPlan {
 
     /// Prepares layer `lx`'s chosen experts (routing at arena `sel`): descriptors at its `xtab`,
     /// the cold ones read and copied into the cache first.
-    fn prepare(&self, lx: &LayerX, sel: u64, cache: &mut Option<ColdCache>) -> bool {
+    fn prepare(&self, lx: &LayerX, sel: u64, cache: &mut Option<ColdCache>, wait: &mut f64) -> bool {
         let cu = &self.be.cu;
         let k = lx.k;
         let mut s = vec![0f32; 2 * k];
+        let tw = std::time::Instant::now();
         if unsafe { cu.cuMemcpyDtoH_v2(s.as_mut_ptr() as *mut c_void, sel, 8 * k) } != 0 {
             return false;
         }
+        *wait += tw.elapsed().as_secs_f64();
         let mut chosen: Vec<(u32, f32)> = (0..k).map(|j| (s[j].to_bits(), s[k + j])).collect();
         chosen.sort_by_key(|c| c.0);
         if chosen.iter().any(|c| c.0 as usize >= lx.n) {
@@ -1644,7 +1666,9 @@ impl LamqPlan {
             if need.len() > c.stage_bytes / slot.max(1) {
                 return false;
             }
+            let tr = std::time::Instant::now();
             crate::pool::run(pieces.len(), &run);
+            READ_NS.fetch_add(tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             if ok.load(std::sync::atomic::Ordering::Relaxed) != pieces.len() {
                 if let Some(c) = cache.as_mut() {
                     for &(s, _, _) in &need {
@@ -1655,12 +1679,15 @@ impl LamqPlan {
                 }
                 return false;
             }
+            let tc = std::time::Instant::now();
             for (j, &(s, _, n)) in need.iter().enumerate() {
                 let dst = c.base + (s * c.slot) as u64;
                 if unsafe { cu.cuMemcpyHtoD_v2(dst, (stage + j * slot) as *const c_void, n) } != 0 {
                     return false;
                 }
             }
+            COPY_NS.fetch_add(tc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            MISS_B.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(store) = &self.cold {
             store.note_device(hits, misses, bytes);
@@ -1865,7 +1892,7 @@ impl DecodePlan for LamqPlan {
         }
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let t0 = std::time::Instant::now();
-        let mut t_prep = 0f64;
+        let (mut t_prep, mut t_wait) = (0f64, 0f64);
         let mut ok = true;
         for op in &self.ops {
             ok &= match op {
@@ -1873,7 +1900,12 @@ impl DecodePlan for LamqPlan {
                 LOp::Experts { i, x, sel, y, add } => {
                     let tp = std::time::Instant::now();
                     let lx = &self.layers[*i];
-                    let r = self.prepare(lx, *sel, &mut cache) && self.experts(lx, *x, *y, *add);
+                    let r = self.prepare(lx, *sel, &mut cache, &mut t_wait) && {
+                        let tl = std::time::Instant::now();
+                        let r = self.experts(lx, *x, *y, *add);
+                        XL_NS.fetch_add(tl.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        r
+                    };
                     t_prep += tp.elapsed().as_secs_f64();
                     r
                 }
@@ -1893,10 +1925,15 @@ impl DecodePlan for LamqPlan {
         ok &= unsafe { cu.cuCtxSynchronize() } == 0;
         if std::env::var_os("OXINFER_LAMQ_TRACE").is_some() {
             eprintln!(
-                "[lamq cuda step {}: {:.2} ms, layers' expert preparation {:.2} ms]",
+                "[lamq cuda step {}: {:.2} ms, layers' expert preparation {:.2} ms (waiting for the routing {:.2} ms, cold reads {:.2} ms, copies up {:.2} ms, expert launches {:.2} ms, {:.1} MB read)]",
                 s.pos,
                 t0.elapsed().as_secs_f64() * 1e3,
-                t_prep * 1e3
+                t_prep * 1e3,
+                t_wait * 1e3,
+                READ_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+                COPY_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+                XL_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+                MISS_B.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
             );
         }
         if !ok {

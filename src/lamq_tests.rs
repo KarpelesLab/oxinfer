@@ -853,6 +853,9 @@ fn tiny_pack_decodes_on_cuda() {
     if std::env::var_os("OXINFER_LAMQ_CUDA_TEST").is_none() {
         return;
     }
+    // (A device cache of the fewest slots, as the pack's own: evictions.)
+    // SAFETY: an opt-in test, alone in its process.
+    unsafe { std::env::set_var("OXINFER_LAMQ_GPU_CACHE_MB", "0") };
     if !crate::gpu::initialized() {
         let plat = crate::platform::detect();
         let g = plat.gpus.iter().find(|g| g.kind == crate::platform::GpuKind::Cuda);
