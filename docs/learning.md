@@ -653,12 +653,14 @@ adapter folder are the CPU's; only the passes move:
   and its gradient over the completion, and the whole backward down to the lowest adapted layer:
   the frozen projections transposed (`W^T g` read from the weights as stored: no transposed copy
   is made), the adapters' products, RMSNorm, SwiGLU, gated attention with partial RoPE and
-  per-head norms (FlashAttention-2's two backward passes, per query then per key), the causal
+  per-head norms (FlashAttention-2's blocking: see "Attention" below), the causal
   convolution and the gated delta rule (states kept every 64 tokens and rebuilt a chunk at a time,
   each head's state split by value columns over four blocks). The host looks up the embeddings and
-  sums the loss. `oxinfer::cuda::train::DeviceAdapter` keeps an adapter, its gradients and AdamW's
-  moments on the device for a step there (`lora-train` itself keeps the CPU's optimizer: the
-  gradients come back after each episode).
+  sums the loss. The adapter, its gradients and AdamW's moments stay on the device for the whole
+  run (`oxinfer::cuda::train::DeviceAdapter`, through `Passes::optimizer`): the step's clipping
+  and update run there, and the adapter comes back once, at the end. `--host-optimizer` keeps
+  the CPU's AdamW instead (the gradients then come back after each episode and the adapter goes
+  up before the next).
 - **Memory**: the bf16 weights are the model's own device copies; `--quant q8` / `q4` loads get a
   bf16 copy of the dequantized values (so they save no device memory). The layers' records are
   kept when they fit in free device memory (`OXINFER_TRAIN_RECORD_GB` caps it), else each layer
@@ -738,12 +740,59 @@ models' arithmetic (loads of weights with fewer than 8 rows; clippy fixes). Devi
 4B-Base episodes of 512 tokens with their gradient and two without, RTX 5080, before the delta
 rule's column split: forward products 37% (the forward runs twice there), the rule's backward 22%,
 transposed products 12%, the adapters' small products 10%, attention 13%; the split took the
-rule's backward from 0.386 s to 0.112 s (8% of the device time after it).
+rule's backward from 0.386 s to 0.112 s (8% of the device time after it). (The tables above
+ran before the two changes below.)
+
+**The optimizer on the device.** The specialization run above again (120 examples, 69 steps,
+`--lr 1e-3`, `--device cuda`), RTX 5080, the adapter and AdamW kept on the device (the default
+now) against `--host-optimizer`, the same build:
+
+| | 0.8B, device | 0.8B, host | 4B-Base, device | 4B-Base, host |
+|---|---:|---:|---:|---:|
+| loss of steps 1 / 2 / 5 | 1.48802 / 0.80850 / 0.00864 | 1.48802 / 0.80850 / 0.00864 | 1.37773 / 0.81757 / 0.02892 | 1.37773 / 0.81757 / 0.02892 |
+| seconds a step | 0.207 | 0.228 | 0.422 | 0.509 |
+| held-out loss, base / adapter | 1.342 / 0.0154 | 1.342 / 0.0112 | 1.325 / 0.0014 | 1.325 / 0.0024 |
+
+The step losses agree to the printed digits (0.8B: within 0.65% for the first 20 steps), and
+part after (the first step more than 1% apart: 21 for the 0.8B, 20 for the 4B-Base), where the
+loss is near 0 and AdamW's normalized steps magnify differences of the last bits, as between
+the CPU and CUDA runs above. The time saved is the gradients' download, the adapter's upload
+and the host's update per step: 9% (0.8B, 1.8 million parameters) and 17% (4B-Base, 4.3
+million). Unit test on the tiny checkpoint (`lora_cuda_loop_keeps_the_optimizer_on_the_device`):
+6 steps of 3 episodes with weight decay, the same logged losses and gradient norms either way,
+the adapters within 1e-3.
+
+**Attention.** The attention kernels are tiled as FlashAttention-2's, f32 on the CUDA cores: the
+forward and the queries' gradient a block of 256 threads per 64 queries and head, the keys
+64 at a time (the scores, the online softmax, the outputs in registers); the keys' and values'
+gradient a block per 32 keys and key / value head, over the query heads that read them and
+their queries 64 at a time. Each score is summed over the head in one order in every kernel,
+so the backward's scores are the forward's bit for bit, and `D = sum_j p_j dp_j` is taken as
+`dO . O`. `OXINFER_TRAIN_ATTN=warp` runs the earlier kernels (a warp per query). Against
+them (`lora_cuda_tiled_attention_matches_warp_kernels`, tiny checkpoint, episodes of 29 to
+321 tokens): the same loss to 7 digits, worst gradient tensor 9.3e-6, logits within 2.2e-6;
+against the CPU trainer the unit test's worst tensor is unchanged (5.7e-5).
+
+One episode, rank 8 on the default targets, half of it completion (`qwen35_train bench`, the
+third repetition), RTX 5080, loss only / loss and gradient:
+
+| GPU, model, episode | tiled | a warp per query |
+|---|---:|---:|
+| RTX 5080, 0.8B, 2,048 tokens | 0.13 s / 0.42 s | 0.18 s / 0.85 s |
+| RTX 5080, 0.8B, 8,192 tokens | 0.59 s / 2.49 s | 1.38 s / 10.79 s |
+| RTX 5080, 4B-Base, 2,048 tokens | 0.50 s / 1.78 s | 0.63 s / 3.13 s |
+| RTX PRO 6000, 4B-Base, 2,048 tokens | 0.24 s / 0.68 s | 0.30 s / 1.23 s |
+| RTX PRO 6000, 4B-Base, 8,192 tokens | 1.02 s / 3.92 s | 1.99 s / 14.87 s |
+
+(RTX PRO 6000: `OXINFER_TRAIN_RECORD_GB=24`, a live server sharing the card. The 4B-Base at
+8,192 tokens does not fit beside its weights on the 16 GB RTX 5080: out of device memory with
+either kernel.) Device time of the 0.8B's 8,192-token episode with its gradient
+(`OXINFER_TRAIN_PROF=1`): attention 34% (forward 14%, keys and values 13%, queries 7%), the
+forward products 22%, the delta rule 24%.
 
 Not done on CUDA: the dense Qwen3 / Llama trainer and Inkling-2 (refused with `--device cuda`),
-Qwen3.5 GGUF files and the MoE models (refused; the CPU trainer covers both), the optimizer on the device inside `lora-train`,
-Gated DeltaNet heads other than 128 wide, attention heads wider than 256, and tuned attention
-kernels (one warp per query, so long episodes' attention is quadratic on CUDA cores).
+Qwen3.5 GGUF files and the MoE models (refused; the CPU trainer covers both), Gated DeltaNet
+heads other than 128 wide, attention heads wider than 256, and attention on the tensor cores.
 
 ### Mixture-of-experts models
 
