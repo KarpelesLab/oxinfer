@@ -2144,15 +2144,7 @@ impl<'a> QwenModel<'a> {
         let es = sess.exp.as_mut()?;
         es.toks.truncate(pos);
         es.toks.push(tok);
-        let mut x2 = Vec::new();
-        if let Some(p) = &ex.ple {
-            let mut rows = Vec::new();
-            p.rows(&es.toks, pos, &mut rows);
-            x2 = vec![0f32; p.e];
-            for (i, &r) in rows.iter().enumerate() {
-                p.table.row(r, &mut x2[i * p.table.dim..(i + 1) * p.table.dim]);
-            }
-        }
+        let x2 = self.ngram_rows(ex, &es.toks, 1);
         self.exp_gpu_pool(ex, sess, pos);
         let w = cfg.hc_count * h;
         let mut cap = vec![0f32; w + if qsa_check() { self.exp_check_floats() } else { 0 }];
@@ -2500,6 +2492,42 @@ fn exp_step_refs<'s>(
     (caches, v)
 }
 
+/// Whether one token's n-gram rows (`(row, offset)` jobs) are read here rather than on the pool:
+/// when every page they touch is in the page cache (`mincore`; elsewhere always).
+/// `OXINFER_NGRAM_POOL1=1`: always on the pool; `=0`: always here.
+fn ngram_inline(table: &NgramTable, jobs: &[(usize, usize)]) -> bool {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| std::env::var("OXINFER_NGRAM_POOL1").ok().map(|v| v == "0")) {
+        Some(inline) => inline,
+        None => jobs.iter().all(|&(r, _)| table.row_ranges(r).iter().all(|&(a, n)| resident(a, n))),
+    }
+}
+
+/// Whether the pages of `[addr, addr + len)` are all in memory.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+fn resident(addr: usize, len: usize) -> bool {
+    unsafe extern "C" {
+        fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+        fn getpagesize() -> i32;
+    }
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: no arguments.
+    let page = *PAGE.get_or_init(|| (unsafe { getpagesize() }).max(4096) as usize);
+    let a0 = addr & !(page - 1);
+    let n = (addr + len.max(1) - a0).div_ceil(page);
+    let mut v = [0u8; 8];
+    if n > v.len() {
+        return false;
+    }
+    // SAFETY: a range of a live mapping (the table's rows), page-aligned; `v` has `n` entries.
+    (unsafe { mincore(a0 as *mut std::ffi::c_void, n * page, v.as_mut_ptr()) }) == 0 && v[..n].iter().all(|&b| b & 1 != 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+fn resident(_addr: usize, _len: usize) -> bool {
+    true
+}
+
 impl<'a> QwenModel<'a> {
     /// The n-gram embedding rows (`[t, e]`) of the last `t` tokens of `toks`.
     fn ngram_rows(&self, ex: &Exp<'a>, toks: &[u32], t: usize) -> Vec<f32> {
@@ -2516,9 +2544,13 @@ impl<'a> QwenModel<'a> {
         // 6000's host, a verification of 3 tokens: 0.2 ms, at times 2.4 to 16 ms, one row after
         // the other).
         let (table, dim, base) = (&p.table, p.table.dim, out.as_mut_ptr() as usize);
-        if t == 1 && std::env::var("OXINFER_NGRAM_POOL1").is_err() {
-            // One token (a speculative round without drafts): its rows here, as a plain step
-            // gathers them (waking the pool took longer than the rows).
+        if t == 1 && ngram_inline(table, &jobs) {
+            // One token (a plain step, a speculative round without drafts) whose rows are all in
+            // the page cache: here (waking the pool took longer than the rows: 58-59 us a step
+            // against 83-91 on an RTX PRO 6000's host, 256 steps of Qwen4-35B-A3B). A row read
+            // from storage takes milliseconds: then on the pool, the reads side by side (the same
+            // steps with the table out of the page cache: a median of 5.8-6.9 ms a step one row
+            // after the other, 1.6-1.9 on the pool).
             for &(r, o) in &jobs {
                 table.row(r, &mut out[o..o + dim]);
             }
