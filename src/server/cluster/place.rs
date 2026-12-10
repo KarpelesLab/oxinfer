@@ -26,9 +26,9 @@
 //! [`Node::gpu_held`]). A member that publishes no figure (oxinfer 0.0.27 and before) is
 //! estimated from its hardware.
 //!
-//! Every constant is in [`POLICY`]. None of the speed estimates was checked against a cluster
-//! of real machines (the tests model the members of one such cluster from their hardware and
-//! their measured CPU rates): `oxinfer cluster place MODEL` prints them for that.
+//! Every constant is in [`POLICY`]. The speed estimates are checked against runs on four
+//! machines (docs/cluster.md, "The estimates against runs"; `the_estimates_against_runs` in the
+//! tests): `oxinfer cluster place MODEL` prints them on a running cluster.
 
 use crate::advisor::{self, Decode};
 use crate::platform::GpuKind;
@@ -55,7 +55,8 @@ pub(crate) struct Policy {
     pub small_enough: f64,
     /// A model that takes less memory than this is small: bound by latency, not throughput.
     pub small_bytes: u64,
-    /// What a download from the hub is taken to reach, bytes per second (not measured).
+    /// What a download from the hub is taken to reach, bytes per second, where no member has
+    /// measured one ([`hub_rate`]).
     pub hub_bps: f64,
     /// What reading weights from the cache's disk is taken to reach (not measured).
     pub disk_bps: f64,
@@ -93,7 +94,7 @@ pub(crate) const POLICY: Policy = Policy {
     small_tie: 0.25,
     small_enough: 30.0,
     small_bytes: 4 << 30,
-    hub_bps: 50e6,
+    hub_bps: 20e6,
     disk_bps: 1.5e9,
     busy_wait_s: 120.0,
     split_handicap: 1.25,
@@ -231,6 +232,10 @@ pub(crate) struct Model {
     /// Its checkpoint's `model_type`, when a member that has its files says it (`arch`): which
     /// backends decode it on the GPU ([`advisor::family_decodes`]). None: read from its name.
     pub arch: Option<String>,
+    /// What a decoded token sends across a split's link, bytes (the row out, the logits back:
+    /// [`super::auto::split_token_bytes`]), when the member that ranks has its configuration;
+    /// None: [`Policy::split_token_bytes`].
+    pub link_bytes: Option<f64>,
 }
 
 impl Model {
@@ -247,6 +252,7 @@ impl Model {
             fetchable,
             cpu_only: opt("device") == Some("cpu"),
             arch: None,
+            link_bytes: None,
         }
     }
 }
@@ -310,6 +316,9 @@ pub(crate) struct Node {
     /// Its CPU kernels' rates as it measured them (GB/s per format); None: it says nothing
     /// (an older member, or not measured yet) and they are guessed from its cores.
     pub cpu_rates: Option<[f64; 7]>,
+    /// What its downloads from the hub reached, bytes per second (`speed.hub_bps`: the median
+    /// of its last few, [`note_download`]); None: it has measured none (or is an older member).
+    pub hub_bps: Option<f64>,
     /// Requests it runs now.
     pub requests: usize,
     pub disk_free: Option<u64>,
@@ -414,6 +423,10 @@ impl Node {
             limit: u("/memory/limit"),
             cores: u("/device/cores").unwrap_or(0) as usize,
             cpu_rates,
+            hub_bps: raw
+                .pointer("/speed/hub_bps")
+                .and_then(Value::as_f64)
+                .filter(|b| b.is_finite() && *b > 0.0),
             requests: u("/load/requests").unwrap_or(0) as usize,
             disk_free: u("/cache/free"),
             links,
@@ -691,10 +704,33 @@ fn link_of(nodes: &[Node], a: usize, b: usize, me: usize, p: &Policy) -> (Link, 
     )
 }
 
+/// The median of `v` (None: empty).
+fn median(v: &[f64]) -> Option<f64> {
+    let mut v: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    Some(if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 })
+}
+
+/// The rate member `i` is taken to download from the hub at, bytes per second: what it
+/// measured of its own downloads (`hub_bps`), else the median of what the other members
+/// measured of theirs (members of one cluster tend to share a network, and a figure measured
+/// anywhere is nearer than a guess), else [`Policy::hub_bps`].
+pub(crate) fn hub_rate(nodes: &[Node], i: usize, p: &Policy) -> f64 {
+    if let Some(b) = nodes[i].hub_bps {
+        return b;
+    }
+    let others: Vec<f64> = nodes.iter().filter_map(|n| n.hub_bps).collect();
+    median(&others).unwrap_or(p.hub_bps)
+}
+
 /// What a decoded token of a split model spends on the link: one round trip, and the bytes
 /// that cross it at the link's rate.
-fn link_token_s(l: &Link, p: &Policy) -> f64 {
-    l.rtt_us as f64 / 1e6 + p.split_token_bytes / l.bps.map_or(p.unknown_bps, |b| b as f64).max(1.0)
+fn link_token_s(l: &Link, bytes: Option<f64>, p: &Policy) -> f64 {
+    l.rtt_us as f64 / 1e6 + bytes.unwrap_or(p.split_token_bytes) / l.bps.map_or(p.unknown_bps, |b| b as f64).max(1.0)
 }
 
 /// How far `n` is from the member that was asked: 0 that member, then by the link's round
@@ -872,7 +908,7 @@ fn single(m: &Model, nodes: &[Node], i: usize, horizon: f64, p: &Policy) -> Opt 
     let ready_s = if n.loaded || n.loading {
         0.0
     } else {
-        fetch as f64 / p.hub_bps
+        fetch as f64 / hub_rate(nodes, i, p)
             + need as f64 / p.disk_bps
             + evict as f64 / p.disk_bps
             + if blocked { p.busy_wait_s } else { 0.0 }
@@ -992,15 +1028,23 @@ fn split(m: &Model, nodes: &[Node], f: usize, w: usize, me: usize, horizon: f64,
         _ if m.fetchable => true,
         _ => return None,
     };
-    let (sf, df, bf) = speed_on(m, a, need / 2, p);
-    let (sw, dw, bw) = speed_on(m, b, need / 2, p);
+    // (A split decodes plainly: no MTP draft.)
+    let plain = Model {
+        decode: Decode { mtp: false, ..m.decode },
+        ..m.clone()
+    };
+    let (sf, _, _) = speed_on(&plain, a, need / 2, p);
+    let (sw, _, _) = speed_on(&plain, b, need / 2, p);
+    let share = share_of(need, a.most(), b.most(), 1.0 / sf.max(1e-9), 1.0 / sw.max(1e-9))?;
+    let part = |s: f64| (need as f64 * s) as u64;
+    // (Each half on what it holds of the model: a GPU that takes its part decodes it there.)
+    let (sf, df, bf) = speed_on(&plain, a, part(share), p);
+    let (sw, dw, bw) = speed_on(&plain, b, part(1.0 - share), p);
     let (tf, tw) = (1.0 / sf.max(1e-9), 1.0 / sw.max(1e-9));
-    let share = share_of(need, a.most(), b.most(), tf, tw)?;
     let (link, measured) = link_of(nodes, f, w, me, p);
-    let hop = link_token_s(&link, p);
+    let hop = link_token_s(&link, m.link_bytes, p);
     let busy = |n: &Node| (1 + n.requests) as f64;
     let speed = 1.0 / (share * tf * busy(a) + (1.0 - share) * tw * busy(b) + hop);
-    let part = |s: f64| (need as f64 * s) as u64;
     let evict = |n: &Node, need: u64| match n.room() {
         Some(r) if need > r => need - r,
         _ => 0,
@@ -1008,7 +1052,9 @@ fn split(m: &Model, nodes: &[Node], f: usize, w: usize, me: usize, horizon: f64,
     let (ef, ew) = (evict(a, part(share)), evict(b, part(1.0 - share)));
     let blocked = (ef > a.evictable && a.budget.is_some()) || (ew > b.evictable && b.budget.is_some());
     let fetch = if manual { m.files } else { 0 };
-    let ready_s = fetch as f64 / p.hub_bps
+    // (The member that lacks the files fetches them.)
+    let fetcher = if fa.is_none() { f } else { w };
+    let ready_s = fetch as f64 / hub_rate(nodes, fetcher, p)
         + (part(share).max(part(1.0 - share)) + ef.max(ew)) as f64 / p.disk_bps
         + if blocked { p.busy_wait_s } else { 0.0 };
     let cost = (ready_s + horizon / speed) * p.split_handicap;
@@ -1228,7 +1274,7 @@ pub(crate) fn opt_json(m: &Model, o: &Opt, nodes: &[Node], me: usize) -> Value {
             "rtt_us": l.rtt_us,
             "bytes_per_sec": l.bps,
             "reverse": l.reverse,
-            "per_token_ms": (hop * 1e4).round() / 10.0,
+            "per_token_ms": (hop * 1e6).round() / 1e3,
             "measured": measured,
         })),
         "why": o.why,
@@ -1411,6 +1457,12 @@ pub(crate) fn measure_in_background(dir: &std::path::Path, fast: bool, gpu: Opti
         let r: Vec<f64> = v.get("cpu_gbps")?.as_array()?.iter().filter_map(Value::as_f64).collect();
         <[f64; 7]>::try_from(r).ok()
     };
+    // (Download rates are the network's, not the hardware's: kept whatever the key, in the
+    // tests' fast mode too.)
+    *lock_of(&SPEED_FILE) = Some(file.clone());
+    if let Some(h) = saved.as_ref().and_then(|v| v.get("hub_bps")?.as_array().cloned()) {
+        set_hub_rates(h.iter().filter_map(Value::as_f64).collect());
+    }
     if fast {
         // (A test's figures, for this process's servers: none written, none taken.)
         if let Some(r) = saved.as_ref().and_then(rates) {
@@ -1449,11 +1501,16 @@ pub(crate) fn measure_in_background(dir: &std::path::Path, fast: bool, gpu: Opti
             Some(r)
         });
         let write = |g: Option<(f64, bool)>| {
-            let mut v = json!({"key": key, "cpu_gbps": cpu});
-            if let (Some((_, device)), Some((g, busy))) = (&gpu, g) {
-                v["gpu"] = json!({"device": device, "gbps": g, "busy": busy});
-            }
-            let _ = std::fs::write(&file, v.to_string());
+            save_speed(|v| {
+                v["key"] = json!(key);
+                v["cpu_gbps"] = json!(cpu);
+                match (&gpu, g) {
+                    (Some((_, device)), Some((g, busy))) => v["gpu"] = json!({"device": device, "gbps": g, "busy": busy}),
+                    _ => {
+                        v.as_object_mut().map(|o| o.remove("gpu"));
+                    }
+                }
+            });
         };
         write(gpu_saved);
         let Some((kind, _)) = gpu.as_ref().filter(|_| gpu_saved.is_none_or(|g| g.1)) else {
@@ -1498,15 +1555,136 @@ pub(crate) fn gpu_gbps() -> Option<f64> {
     GPU_GBPS.lock().unwrap_or_else(|e| e.into_inner()).map(f64::round)
 }
 
-/// `speed` of a member's state: what it measured of itself (null until it has).
+/// `speed` of a member's state: what it measured of itself (null until it has): its CPU
+/// kernels' rates, and the median of its last downloads' rates (`hub_bps`, bytes per second).
 pub(crate) fn speed_json() -> Value {
-    match *RATES.lock().unwrap_or_else(|e| e.into_inner()) {
+    let rates = *RATES.lock().unwrap_or_else(|e| e.into_inner());
+    let hub = hub_bps();
+    let mut v = match rates {
         Some(r) => json!({
             "cpu_gbps": r.map(|x| (x * 10.0).round() / 10.0),
             "formats": advisor::Format::ALL.map(|f| f.as_str()),
             "basis": "measured",
         }),
-        None => Value::Null,
+        None if hub.is_some() => json!({}),
+        None => return Value::Null,
+    };
+    if let Some(h) = hub {
+        v["hub_bps"] = json!(h.round() as u64);
+    }
+    v
+}
+
+// ---- what its downloads reach -------------------------------------------------------------------
+
+/// Which downloads count as a measure of the hub's rate, and how many are kept.
+pub(crate) struct HubRates {
+    /// Smaller downloads are not counted: the requests that start a fetch (the file list, a
+    /// redirect, a TLS handshake each) would weigh more than the bytes.
+    pub min_bytes: u64,
+    /// The last this many rates are kept (in `speed.json`), and their median published.
+    pub keep: usize,
+}
+
+/// 64 MiB: at 10 MB/s, 6.7 s of transfer against well under a second of requests; five
+/// downloads: the median is that of three in the middle, one odd download does not move it.
+pub(crate) const HUB_RATES: HubRates = HubRates {
+    min_bytes: 64 << 20,
+    keep: 5,
+};
+
+/// This member's measured download rates, bytes per second, oldest first.
+static HUB: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+/// Its `speed.json`, once the cluster has started ([`measure_in_background`]).
+static SPEED_FILE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+fn lock_of<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Changes `speed.json` of the state directory by `f` (what else it holds stays), if the
+/// cluster has started.
+fn save_speed(f: impl FnOnce(&mut Value)) {
+    let Some(file) = lock_of(&SPEED_FILE).clone() else { return };
+    let mut v = std::fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    f(&mut v);
+    let _ = std::fs::write(&file, v.to_string());
+}
+
+/// Sets this process's download rates (read from `speed.json`, or a test's), the last
+/// [`HubRates::keep`] of them.
+pub(crate) fn set_hub_rates(mut r: Vec<f64>) {
+    r.retain(|x| x.is_finite() && *x > 0.0);
+    let n = r.len().saturating_sub(HUB_RATES.keep);
+    r.drain(..n);
+    *lock_of(&HUB) = r;
+}
+
+/// A download from the hub that fetched `bytes` in `secs` (from its start to its last file
+/// whole): counted when it is large enough ([`HubRates::min_bytes`]), kept with the last ones
+/// and written to `speed.json`.
+pub(crate) fn note_download(bytes: u64, secs: f64) {
+    if bytes < HUB_RATES.min_bytes || !secs.is_finite() || secs <= 0.0 {
+        return;
+    }
+    let kept = {
+        let mut h = lock_of(&HUB);
+        h.push(bytes as f64 / secs);
+        let n = h.len().saturating_sub(HUB_RATES.keep);
+        h.drain(..n);
+        h.clone()
+    };
+    save_speed(|v| v["hub_bps"] = json!(kept.iter().map(|x| x.round() as u64).collect::<Vec<_>>()));
+}
+
+/// The median of this member's measured download rates, bytes per second (None: none yet).
+pub(crate) fn hub_bps() -> Option<f64> {
+    median(&lock_of(&HUB))
+}
+
+/// Measures one download as it reports its progress, file by file ([`note_download`] at its
+/// end): the bytes each file grew by (a resumed part, a file already whole, count nothing),
+/// over the time since the meter was made.
+pub(crate) struct DownloadMeter {
+    start: std::time::Instant,
+    /// Per file: the bytes it had when first seen, and now.
+    files: Vec<(String, u64, u64)>,
+    done: bool,
+}
+
+impl Default for DownloadMeter {
+    fn default() -> Self {
+        DownloadMeter {
+            start: std::time::Instant::now(),
+            files: Vec::new(),
+            done: false,
+        }
+    }
+}
+
+impl DownloadMeter {
+    /// `file` has `done` bytes on disk now.
+    pub(crate) fn report(&mut self, file: &str, done: u64) {
+        match self.files.iter_mut().find(|f| f.0 == file) {
+            Some(f) => f.2 = f.2.max(done),
+            None => self.files.push((file.to_string(), done, done)),
+        }
+    }
+
+    /// The bytes fetched so far.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.2.saturating_sub(f.1)).sum()
+    }
+
+    /// The download ended well: its rate is noted (once).
+    pub(crate) fn finish(&mut self) {
+        if !std::mem::replace(&mut self.done, true) {
+            note_download(self.bytes(), self.start.elapsed().as_secs_f64());
+        }
     }
 }
 

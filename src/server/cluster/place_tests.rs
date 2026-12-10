@@ -954,13 +954,120 @@ fn the_real_devices_by_bandwidth() {
     assert_eq!((o.device, o.basis), ("cuda", Basis::Bandwidth));
     // mizuki's 5080 is the reference device itself.
     assert_eq!(on(&opts, &n, "mizuki").basis, Basis::Reference);
-    // Qwen3-8B Q4_K_M on the RTX PRO 6000 was measured at 169 tok/s (commit e7c05c3): the
-    // estimate is within a third of it.
+    // Qwen3-8B Q4_K_M on the RTX PRO 6000 was measured at 220.8 tok/s (169 at commit e7c05c3):
+    // the estimate from its table bandwidth is within 15% of it (it was held within a third).
     let q = chat("Qwen/Qwen3-8B-GGUF:Q4_K_M", 5);
     let n = real_cluster(5 * GB);
     let (opts, _) = pick(&q, &n, 0, Purpose::Load);
     let s = est(&opts, &n, "shiro");
-    assert!((113.0..225.0).contains(&s), "{s}");
+    assert!((s / 220.8 - 1.0).abs() < 0.15, "{s}");
+}
+
+/// The runs the estimates were fitted on and checked against (docs/cluster.md, "The
+/// estimates against runs"): 512 greedy tokens each, the CLI's decode rate, the better of two
+/// runs. GPUs with the bandwidth their members measured, in the default decoding (the MTP
+/// draft on Qwen3.5-4B / 9B) or plain (`--no-draft`); CPUs with the rates `calibrate` gave
+/// them that day. Every GPU estimate is within 12% of its run, every CPU one within 20%.
+#[test]
+fn the_estimates_against_runs() {
+    let gpu = |name: &str, backend: &str, dev: (&str, u64, bool), measured: Option<f64>| {
+        let mut raw = state(name, backend, dev, 20, 130 * GB, None);
+        if let Some(g) = measured {
+            raw["device"]["measured_gbps"] = json!(g);
+        }
+        real(name, &raw)
+    };
+    let mizuki = gpu("mizuki", "cuda", ("NVIDIA GeForce RTX 5080", 16_303 * MIB, false), Some(816.0));
+    let shiro = gpu(
+        "shiro",
+        "cuda",
+        ("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 97_887 * MIB, false),
+        Some(1472.0),
+    );
+    let spark = gpu("spark", "cuda", ("NVIDIA GB10", 0, true), Some(245.0));
+    let mac = gpu("mac", "metal", ("Apple M3 Ultra", 0, true), Some(784.0));
+    // (model, memory GB, MTP default or plain, member, tokens per second measured)
+    let runs: &[(&str, u64, bool, &Node, f64)] = &[
+        ("Qwen/Qwen3.5-0.8B", 2, false, &mizuki, 369.1),
+        ("Qwen/Qwen3.5-4B", 9, false, &mizuki, 88.4),
+        ("Qwen/Qwen3.5-4B", 9, true, &mizuki, 106.7),
+        ("bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M", 1, false, &mizuki, 695.6),
+        ("Qwen/Qwen3-8B-GGUF:Q4_K_M", 5, false, &mizuki, 134.1),
+        ("Qwen/Qwen3.5-0.8B", 2, false, &shiro, 496.4),
+        ("Qwen/Qwen3.5-4B", 9, false, &shiro, 141.9),
+        ("Qwen/Qwen3.5-4B", 9, true, &shiro, 164.6),
+        ("bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M", 1, false, &shiro, 929.7),
+        ("Qwen/Qwen3-8B-GGUF:Q4_K_M", 5, false, &shiro, 220.8),
+        ("Qwen/Qwen3.5-9B", 19, false, &shiro, 83.4),
+        ("Qwen/Qwen3.5-9B", 19, true, &shiro, 111.8),
+        ("Qwen/Qwen3.5-0.8B", 2, false, &spark, 131.0),
+        ("Qwen/Qwen3.5-9B", 19, false, &spark, 13.9),
+        ("Qwen/Qwen3.5-9B", 19, true, &spark, 20.0),
+        ("bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M", 1, false, &spark, 246.2),
+        ("Qwen/Qwen3.5-0.8B", 2, false, &mac, 308.6),
+        ("Qwen/Qwen3.5-4B", 9, false, &mac, 78.4),
+        ("Qwen/Qwen3.5-4B", 9, true, &mac, 86.2),
+        ("Qwen/Qwen3.5-9B", 19, false, &mac, 45.2),
+        ("Qwen/Qwen3.5-9B", 19, true, &mac, 53.0),
+        ("bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M", 1, false, &mac, 436.6),
+        ("Qwen/Qwen3-8B-GGUF:Q4_K_M", 5, false, &mac, 105.2),
+    ];
+    let speed = |source: &str, gb: u64, mtp: bool, n: &Node, options: &[(String, String)]| {
+        let mut m = Model::new(source, Some("chat"), options, gb * GB, gb * GB, true);
+        // (The MTP draft is the default of Qwen3.5-4B and 9B, not of the others.)
+        assert_eq!(m.decode.mtp, source.contains("Qwen3.5-4B") || source.contains("Qwen3.5-9B"));
+        m.decode.mtp = mtp;
+        speed_on(&m, n, gb * GB, &POLICY)
+    };
+    for &(source, gb, mtp, n, seen) in runs {
+        let (s, device, _) = speed(source, gb, mtp, n, &[]);
+        assert_ne!(device, "cpu", "{source} on {}", n.name);
+        assert!(
+            (s / seen - 1.0).abs() < 0.12,
+            "{source} (mtp {mtp}) on {}: est. {s:.1}, seen {seen}",
+            n.name
+        );
+    }
+    // The CPUs: a DGX Spark's Grace and a Threadripper 9970X (with other jobs on it).
+    let cpu = |name: &str, rates: [f64; 7]| Node {
+        cpu_rates: Some(rates),
+        ..member(name, name)
+    };
+    let grace = cpu("grace", [130.0, 137.0, 149.0, 133.0, 140.0, 139.0, 143.0]);
+    let tr = cpu("threadripper", [75.0, 80.0, 96.0, 80.0, 89.0, 81.0, 92.0]);
+    let q = |x: &str| vec![("quant".to_string(), x.to_string())];
+    // (model, memory GB, load options, MTP default or plain, member, tokens per second)
+    type CpuRun<'a> = (&'a str, u64, &'a [(String, String)], bool, &'a Node, f64);
+    let cpu_runs: &[CpuRun] = &[
+        ("Qwen/Qwen3.5-0.8B", 2, &[], false, &grace, 60.8),
+        ("Qwen/Qwen3.5-0.8B", 2, &q("q8"), false, &grace, 110.2),
+        ("Qwen/Qwen3.5-0.8B", 2, &q("q4"), false, &grace, 171.8),
+        ("Qwen/Qwen3.5-9B", 19, &[], false, &grace, 7.6),
+        ("Qwen/Qwen3.5-9B", 19, &[], true, &grace, 11.3),
+        ("Qwen/Qwen3.5-9B", 10, &q("q8"), false, &grace, 13.5),
+        ("Qwen/Qwen3.5-9B", 6, &q("q4"), false, &grace, 24.2),
+        ("bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M", 1, &[], false, &grace, 116.0),
+        ("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0", 1, &[], false, &grace, 78.9),
+        ("Qwen/Qwen3.5-0.8B", 2, &[], false, &tr, 37.6),
+        ("Qwen/Qwen3.5-0.8B", 2, &q("q8"), false, &tr, 62.2),
+        ("Qwen/Qwen3.5-0.8B", 2, &q("q4"), false, &tr, 98.6),
+        ("Qwen/Qwen3.5-4B", 9, &[], false, &tr, 7.2),
+        ("Qwen/Qwen3.5-4B", 9, &[], true, &tr, 8.9),
+        ("Qwen/Qwen3.5-9B", 19, &[], false, &tr, 4.2),
+        ("Qwen/Qwen3.5-9B", 10, &q("q8"), false, &tr, 7.3),
+        ("Qwen/Qwen3.5-9B", 6, &q("q4"), false, &tr, 13.7),
+        ("bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M", 1, &[], false, &tr, 73.8),
+        ("bartowski/Llama-3.2-1B-Instruct-GGUF:Q8_0", 1, &[], false, &tr, 44.0),
+    ];
+    for &(source, gb, options, mtp, n, seen) in cpu_runs {
+        let (s, device, _) = speed(source, gb, mtp, n, options);
+        assert_eq!(device, "cpu");
+        assert!(
+            (s / seen - 1.0).abs() < 0.2,
+            "{source} {options:?} (mtp {mtp}) on {}: est. {s:.1}, seen {seen}",
+            n.name
+        );
+    }
 }
 
 /// A 35 GB model: shiro's GPU, whoever is asked, and the rest in the order of their speeds;
@@ -992,7 +1099,8 @@ fn a_35_gb_model_goes_to_the_rtx_pro_6000() {
 }
 
 /// shiro's GPU holds an 80 GB model a request uses: a 35 GB model goes to the next fastest
-/// (gpujp's L40S, which holds it), and shiro's row says why. Once the 80 GB model is idle,
+/// (the Mac's M3 Ultra or gpujp's L40S, which hold it, within 15% of each other by the
+/// estimates: neither was run with such a model), and shiro's row says why. Once the 80 GB model is idle,
 /// shiro again (it would be unloaded), at a cost when it was used a moment ago.
 #[test]
 fn a_busy_rtx_pro_6000_passes_to_the_next() {
@@ -1010,10 +1118,13 @@ fn a_busy_rtx_pro_6000_passes_to_the_next() {
     assert!(n[0].gpu_held(35 * GB, &POLICY));
     for me in 0..n.len() {
         let (opts, l) = pick(&m, &n, me, Purpose::Request);
-        assert_eq!(place_of(&opts, &n), ["gpujp"], "{l}");
-        assert!(l.starts_with("gpujp (cuda)"), "{l}");
+        let to = place_of(&opts, &n);
+        assert!(to == ["gpujp"] || to == ["Marks-Mac-Studio"], "{l}");
+        assert!(l.starts_with("gpujp (cuda)") || l.starts_with("Marks-Mac-Studio (metal)"), "{l}");
     }
     let (opts, _) = pick(&m, &n, 0, Purpose::Request);
+    let (mac, l40s) = (est(&opts, &n, "Marks-Mac-Studio"), est(&opts, &n, "gpujp"));
+    assert!((mac / l40s - 1.0).abs() < 0.15, "{mac} {l40s}");
     let o = on(&opts, &n, "shiro");
     assert!(
         o.device == "cpu" && o.why.contains("its GPU's memory is held by models in use"),
@@ -1261,4 +1372,135 @@ fn when_a_move_pays() {
     assert!(move_pays(100.0, 250.0, 60.0, 20_000.0, &MIGRATE));
     // Slow here: a long load pays on one answer (200 s here, 50 s there).
     assert!(move_pays(10.0, 40.0, 120.0, 2_000.0, &MIGRATE));
+}
+
+/// What a download is taken to take: the member's own measured rate (the median of its last
+/// downloads), else the median of the others' measured rates, else the policy's guess; and how
+/// a download's progress becomes a rate (bytes it fetched, not what was there before; small
+/// downloads not counted; the last five kept).
+#[test]
+fn download_rates_measured_and_shared() {
+    const MB: f64 = 1e6;
+    let m = chat("org/dense-20b", 20);
+    let mut n = vec![pc(), far()];
+    link(&mut n, 0, 1, 800, 110_000_000, false);
+    with_files(&mut n, &[1], 20 * GB);
+    let ready = |n: &[Node]| {
+        let opts = rank(&m, n, 0, Purpose::Load, &POLICY);
+        opts.iter().find(|o| o.at == 0 && o.how == How::Download).unwrap().ready_s
+    };
+    let disk = 20e9 / POLICY.disk_bps;
+    // Nobody measured: 20 GB at the policy's rate, and reading 20 GB from the disk.
+    assert!((ready(&n) - (20e9 / POLICY.hub_bps + disk)).abs() < 1e-6, "{}", ready(&n));
+    assert_eq!(hub_rate(&n, 0, &POLICY), POLICY.hub_bps);
+    // The other member measured 10 MB/s: the pc, which measured nothing, is taken to as well.
+    n[1].hub_bps = Some(10.0 * MB);
+    assert_eq!(hub_rate(&n, 0, &POLICY), 10.0 * MB);
+    assert!((ready(&n) - (2000.0 + disk)).abs() < 1e-6, "{}", ready(&n));
+    // Its own measurement comes first: 100 MB/s.
+    n[0].hub_bps = Some(100.0 * MB);
+    assert!((ready(&n) - (200.0 + disk)).abs() < 1e-6, "{}", ready(&n));
+    // Of several others, their median.
+    let mut three = vec![pc(), far(), far(), far()];
+    for (i, r) in [(1, 5.0), (2, 30.0), (3, 12.0)] {
+        three[i].hub_bps = Some(r * MB);
+    }
+    assert_eq!(hub_rate(&three, 0, &POLICY), 12.0 * MB);
+    // The state's figure is read.
+    let raw = json!({"speed": {"hub_bps": 12_700_000u64}});
+    assert_eq!(Node::of("x", &raw, true).hub_bps, Some(12.7 * MB));
+    assert_eq!(Node::of("x", &json!({"speed": null}), true).hub_bps, None);
+    // A meter: a file resumed at 100 MB and one already whole count for what they grew by.
+    let mut meter = DownloadMeter::default();
+    meter.report("a.safetensors", 100_000_000);
+    meter.report("b.safetensors", 50_000_000);
+    meter.report("a.safetensors", 400_000_000);
+    meter.report("b.safetensors", 50_000_000);
+    assert_eq!(meter.bytes(), 300_000_000);
+    // The rates kept: the last five, their median published; a small download is not counted.
+    set_hub_rates(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    assert_eq!(hub_bps(), Some(5.0));
+    note_download(HUB_RATES.min_bytes - 1, 1.0);
+    assert_eq!(hub_bps(), Some(5.0));
+    note_download(1 << 30, 0.0);
+    assert_eq!(hub_bps(), Some(5.0));
+    // (Two downloads of 1 GiB in 10 s, 107 MB/s each: with 5, 6 and 7 left, the median is 7.)
+    note_download(1 << 30, 10.0);
+    note_download(1 << 30, 10.0);
+    assert_eq!(hub_bps(), Some(7.0));
+    assert_eq!(speed_json()["hub_bps"], 7);
+    set_hub_rates(Vec::new());
+    assert_eq!(hub_bps(), None);
+}
+
+/// The DGX Spark as the slower side of a move (docs/cluster.md, "The Spark as the slower side
+/// of a move"), with the figures their members measured: the Spark's GB10 at 245 GB/s and its
+/// Grace CPU's rates, shiro's RTX PRO 6000 at 1472 GB/s and its CPU's. Qwen3.5-9B, which both
+/// decode on the GPU (19.3 GB; the Spark keeps a device copy beside the host's), loaded on the
+/// Spark: it moves to shiro, idle, which runs it 4.7 times as fast by the estimates (5.6 times
+/// by the runs: 20.0 and 111.8 tokens/s). The same with `device=cpu` (both CPUs) does not move,
+/// nor when shiro would have to download it first, nor ever from shiro to the Spark.
+#[test]
+fn the_spark_as_the_slower_side_of_a_move() {
+    use super::super::auto::{MIGRATE, migrate_pick};
+    let mut spark = state("spark", "cuda", ("NVIDIA GB10", 0, true), 20, 130_663_002_112, None);
+    spark["device"]["measured_gbps"] = json!(245.0);
+    spark["speed"] = json!({"cpu_gbps": [130.0, 137.0, 149.0, 133.0, 140.0, 139.0, 143.0]});
+    let mut shiro = state(
+        "shiro",
+        "cuda",
+        ("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 97_887 * MIB, false),
+        192,
+        269_526_294_528,
+        None,
+    );
+    shiro["device"]["measured_gbps"] = json!(1472.0);
+    shiro["speed"] = json!({"cpu_gbps": [159.0, 166.0, 194.0, 166.0, 203.0, 193.0, 238.0]});
+    // (Where the model is loaded is the first node: the member that decides.)
+    let pair = |first: &serde_json::Value, second: &serde_json::Value, files: [bool; 2]| {
+        let mut n = vec![real("a1", first), real("b2", second)];
+        link(&mut n, 0, 1, 400, 1_100_000_000, false);
+        n[0].loaded = true;
+        for (x, has) in n.iter_mut().zip(files) {
+            x.files = has.then_some(19_300_000_000);
+        }
+        n
+    };
+    let nine = |options: &[(String, String)]| Model::new("Qwen/Qwen3.5-9B", Some("chat"), options, 19_300_000_000, 19_300_000_000, true);
+    let work = POLICY.horizon_request;
+    // On the GPUs: 21.9 tok/s on the Spark (15.2 plain, the MTP draft's 1.44 in unified memory),
+    // 102 on shiro (83.1 plain, 1.23): far past the factor of 2, and 72 s saved on an answer
+    // for a load of 13 s.
+    let m = nine(&[]);
+    let (here, to) = migrate_pick(&m, pair(&spark, &shiro, [true, true]), &MIGRATE, work).expect("it moves to shiro");
+    assert_eq!((to.at, to.device), (1, "cuda"));
+    assert!(
+        (here / 20.0 - 1.0).abs() < 0.12 && (to.speed / 111.8 - 1.0).abs() < 0.12,
+        "{here} {}",
+        to.speed
+    );
+    assert!((4.0..5.5).contains(&(to.speed / here)), "{here} {}", to.speed);
+    assert!(
+        to.ready_s < 15.0 && work / here - work / to.speed > 5.0 * to.ready_s,
+        "{}",
+        to.ready_s
+    );
+    // Without the files there, shiro downloads them first: 19.3 GB at the 20 MB/s nobody
+    // measured is 16 minutes, past the 5 a move may take; at the 29 MB/s shiro measured, 11
+    // minutes: still too long.
+    assert!(migrate_pick(&m, pair(&spark, &shiro, [true, false]), &MIGRATE, work).is_none());
+    let mut fast_dl = pair(&spark, &shiro, [true, false]);
+    fast_dl[1].hub_bps = Some(29e6);
+    assert!(migrate_pick(&m, fast_dl, &MIGRATE, work).is_none());
+    // On the CPUs (`device=cpu`): the Spark's Grace at 7.4 tok/s plain, shiro's CPU at 9.0 by
+    // its own rates (the MTP draft's gain on both alike): 1.2 times, no move.
+    let cpu = nine(&[("device".into(), "cpu".into())]);
+    let n = pair(&spark, &shiro, [true, true]);
+    let opts = rank(&cpu, &n, 0, Purpose::Load, &POLICY);
+    let (s0, s1) = (est(&opts, &n, "spark"), est(&opts, &n, "shiro"));
+    assert!(s1 / s0 < MIGRATE.factor && s1 > s0, "{s0} {s1}");
+    assert!(migrate_pick(&cpu, n, &MIGRATE, work).is_none());
+    // Loaded on shiro, the Spark is never where it goes.
+    assert!(migrate_pick(&m, pair(&shiro, &spark, [true, true]), &MIGRATE, work).is_none());
+    assert!(migrate_pick(&m, pair(&shiro, &spark, [true, true]), &MIGRATE, 1e6).is_none());
 }

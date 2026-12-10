@@ -254,6 +254,10 @@ impl Job {
                         f.done = t;
                     }
                 }
+                // What the hub gave this download, for the cluster's placement.
+                let done: u64 = s.files.iter().map(|f| f.done).sum();
+                let fetched = done.saturating_sub(s.start_bytes.unwrap_or(done));
+                super::cluster::place::note_download(fetched, self.started.elapsed().as_secs_f64());
             }
             Err(_) if self.cancel.load(Ordering::Relaxed) => s.status = "cancelled",
             Err(e) => {

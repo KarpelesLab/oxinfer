@@ -1003,11 +1003,15 @@ impl Registry {
                     // of the wait is the load.
                     #[cfg(feature = "hf")]
                     {
+                        // (What the hub gives this download, for the cluster's placement.)
+                        let mut meter = super::cluster::place::DownloadMeter::default();
                         let mut hook = |p: &crate::hf::Progress| {
                             let last = p.count > 0 && p.index == p.count && p.total == Some(p.done);
                             if p.index > 0 {
                                 activity::download(p.done, p.total);
+                                meter.report(p.file, p.done);
                                 if last {
+                                    meter.finish();
                                     activity::set_stage(activity::Stage::Loading);
                                 }
                             }
