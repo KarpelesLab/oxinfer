@@ -76,8 +76,8 @@ On the CPU the new kinds run on a decode kernel of their own (passes of up to 8 
 decoded 8 weights per 64-bit read, fused with the dot product, f32 activations) and longer passes
 on the f32 path's tiled GEMM over decoded rows. On Metal the prompt's dense GEMMs run on
 `gemm_LAMQ_*` (the generic GEMMs with a decoder per kind, within 1e-4 of the CPU's rows), the
-input rotated on the CPU, the routed experts of a prompt on the CPU; decoding runs on the GPU
-(below). CUDA has no kernels for these kinds: there everything runs on the CPU.
+input rotated on the CPU; a prompt's routed experts and decoding run on the GPU (below). CUDA
+has no kernels for these kinds: there everything runs on the CPU.
 
 ## Decoding on Metal
 
@@ -116,10 +116,20 @@ reads mostly hidden behind the device. `OXINFER_LAMQ_GPU=0` keeps decoding on th
 `OXINFER_LAMQ_TRACE=1` prints each step's times, `OXINFER_LAMQ_PROFILE=1` each kind of stage's
 (every stage then in a command buffer of its own).
 
+A prompt pass (more than 8 tokens) runs its routed experts on the same device, through the
+decode plan's buffers and cold-expert cache: the layer's (expert, token) pairs grouped by
+expert, each expert's codes decoded once for up to 8 of its tokens, the plan's transform
+kernels per pair, each token's sum in ascending expert order, in batches of experts the cache
+holds (the cold ones read into it first); the rest of the pass is the CPU path with its dense
+GEMMs on Metal. Its arena grows with the chunk (about 35 MB for 256 tokens, 135 MB for 1024).
+`OXINFER_LAMQ_GPU_PROMPT=0` keeps the experts on the CPU; nvfp4r experts always are.
+
 Against the CPU path on the same Mac (`OXINFER_GPU_DECODE_CHECK=1`: every step also run on the
 CPU from the same state; the story prompt, 24 steps): the same argmax at every step, KL at most
 6.4e-12, logits at most 2.3e-5 apart. Greedy, 128 tokens after the story and the code prompts:
-the same text as the CPU's (`--device cpu`). The matvec and expert kernels against the CPU's
+the same text as the CPU's (`--device cpu`). A prompt and 32 greedy tokens (`qwen_greedy_dump`,
+the first 3000 characters of `docs/sessions.md` as raw text, chunks of 256) against `--cpu`:
+33/33 steps identical, the top-10 log-probabilities within 5e-4. The matvec and expert kernels against the CPU's
 decoding (`lq_mv_matches_cpu`, `experts_match_cpu`: every table-code kind, nvfp4r expert sides,
 codes at unaligned addresses): within 2.4e-7 (relative); the tiny pack's decoding on Metal
 against its CPU decoding (`tiny_pack_decodes_on_metal`, `OXINFER_LAMQ_METAL_TEST=1`): within
@@ -170,12 +180,20 @@ Mac Studio M3 Ultra (32 cores, macOS 27.2.1), the files in the page cache, build
 | prompt, 40 tokens | 54-56 tok/s | 50-51 tok/s |
 | prompt, 750 tokens (chunks of 256, the CLI's default) | 110.4 tok/s | 124.3 tok/s |
 | prompt, 3316 tokens (chunks of 1024) | 117.2 tok/s | 133.7 tok/s |
+| prompt, 905 tokens, chunks of 1024 (the default with a GPU) | | 252 tok/s (the experts on the CPU: 128) |
+| prompt, 905 tokens, chunks of 256 | | 158 tok/s (95) |
+| prompt, 4017 tokens, chunks of 1024 | | 275 tok/s (136) |
+| prompt, 4017 tokens, chunks of 256 | | 165 tok/s (98) |
+| peak resident set / footprint, the 4017-token prompt in chunks of 1024 | | 3.43 / 3.27 GB (6.01 / 3.42 GB) |
 | peak resident set (40-token prompt + 200 tokens) | 3.39 GB | 3.01 GB |
 | peak footprint (dirty memory) | 1.26 GB | 1.82 GB |
 | the same with a 1 GB cache (128 tokens) | 4.29 / 1.99 GB | 4.60 / 3.22 GB |
 
-(Decoding and memory measured on 2026-12-10 with the Metal decode plan; the prompt rows are the
-earlier measurement, the prompt path unchanged.) The Metal plan's footprint adds its cold-expert
+(Decoding and memory measured on 2026-12-10 with the Metal decode plan; the 40-, 750- and
+3316-token prompt rows are the earlier measurement, before a prompt's experts ran on the GPU;
+the 905- and 4017-token ones (`Summarize this document in three sentences.` then the first
+3500 or 14000 characters of `docs/sessions.md`, 8 tokens generated) on 2026-12-10, in
+parentheses with `OXINFER_LAMQ_GPU_PROMPT=0`.) The Metal plan's footprint adds its cold-expert
 cache (256 MB, a buffer of its own, filled as experts are read), its constants (the row scales
 and tables, 21 MB) and the KV copies to what the prompt left (the CPU cache it empties).
 
