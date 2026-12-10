@@ -76,8 +76,9 @@ On the CPU the new kinds run on a decode kernel of their own (passes of up to 8 
 decoded 8 weights per 64-bit read, fused with the dot product, f32 activations) and longer passes
 on the f32 path's tiled GEMM over decoded rows. On Metal the prompt's dense GEMMs run on
 `gemm_LAMQ_*` (the generic GEMMs with a decoder per kind, within 1e-4 of the CPU's rows), the
-input rotated on the CPU; a prompt's routed experts and decoding run on the GPU (below). CUDA
-has no kernels for these kinds: there everything runs on the CPU.
+input rotated on the CPU; a prompt's routed experts and decoding run on the GPU (below). On
+CUDA decoding and a prompt's routed experts run on the GPU (below); a prompt's dense linears
+stay on the CPU.
 
 ## Decoding on Metal
 
@@ -135,6 +136,47 @@ codes at unaligned addresses): within 2.4e-7 (relative); the tiny pack's decodin
 against its CPU decoding (`tiny_pack_decodes_on_metal`, `OXINFER_LAMQ_METAL_TEST=1`): within
 2e-3 of the logits' range, as far as the CPU path's own one-token and one-pass logits are apart
 on that model (1.5e-3).
+
+## Decoding on CUDA
+
+`src/lamq_cuda.rs` runs the same one-token graph with kernels of its own (`src/lamq_cuda.cu`:
+the Metal plan's matvec, expert and hyper-connection kernels with warps for SIMD-groups, and
+the graph's other ops), one launch after the other on the default stream (about 1540 a token).
+The pack's mapped files, the constants and the LoRA factors are copied to device memory once.
+At each MoE layer the host copies the routing back (waiting for the device), reads the missing
+cold experts from the cold file into page-locked memory (pieces of 128 KB over all threads),
+copies them into a device cache and writes the descriptors. On a discrete card that cache takes
+half the free device memory past 1 GB, at most every cold expert (`OXINFER_LAMQ_GPU_CACHE_MB`
+sets it). On a card that shares the host's memory it takes the pack's cache size (not run on
+one). The KV caches stay authoritative on the host (device copies synced before a step, the new
+rows copied back after it); the recurrent states are copied up before a step and back after
+it. A prompt's routed experts run as on Metal (the same grouping, `lq_pgemm`). Prefetching the
+next layer's experts is not done; nvfp4r experts are taken by decoding, not by a prompt pass.
+
+RTX 5080 (16 GB, PCIe 4 x16; the local machine, 64-core x86, the files in the page cache, other
+jobs running: load average 35-50), the `-3.5-10.6GB` pack, `--profile ci` builds, the chat
+prompts above, prompt lookup off, two runs each:
+
+| | CPU (`--device cpu`) | CUDA |
+|---|---|---|
+| decoding, story / code, 128 greedy tokens | 9.8-9.9 / 9.9-10.7 tok/s | 47.3-47.4 / 46.0-46.2 tok/s |
+| the same with the pack's 256 MB device cache (`OXINFER_LAMQ_GPU_CACHE_MB=256`, 203 slots) | | 25.5-25.6 / 28.8-28.9 tok/s |
+| prompt, 905 / 4017 tokens (the prompts of the Metal table) | 63-80 / 71-78 tok/s | 113-141 / 121 tok/s (the experts on the CPU: 94 / 88) |
+| peak resident set, 128 tokens | 3.30-3.38 / 3.55-3.56 GB | 4.15-4.19 GB |
+| device memory (`nvidia-smi`, 256 tokens) | | 7.6 GB, 4.4 GB of it the cold-expert cache (3389 slots) |
+
+With 203 slots a step read about 310 MB of cold experts (7 ms) and copied them up (13 ms); with
+3389, 15-30 MB. A step now takes about 15 ms: about 8 ms waiting for the device's routing, the
+rest launches and cold reads (`OXINFER_LAMQ_TRACE=1` splits it).
+
+Against the CPU path on the same machine (`OXINFER_GPU_DECODE_CHECK=1`, the story prompt, 24
+steps): the same argmax at every step, KL at most 5.3e-12, logits at most 1.5e-5 apart.
+Greedy, 128 tokens, story and code: the same text as `--device cpu`. `qwen_greedy_dump` (the
+first 3000 characters of `docs/sessions.md`, chunks of 256, 32 tokens) against `--cpu`: 33/33
+steps identical, the top-10 log-probabilities within 5e-4. The tiny pack on CUDA against its
+CPU decoding (`tiny_pack_decodes_on_cuda`, `OXINFER_LAMQ_CUDA_TEST=1`, a device cache of 6
+slots): within 2e-3 of the logits' range. Not checked: shiro's RTX PRO 6000, the DGX Sparks
+(memory shared with the host), the other builds on CUDA.
 
 ## Agreement with the reference runtime
 
@@ -248,8 +290,8 @@ layer metadata):
 | `-3.5-10.6GB` | split, routers `stock` / `fast`; dense lm5-lm8, rtr3-rtr4, nvfp4r; experts rtr2-rtr4 | run (above) |
 | `-11.4GB` (18.45 GB) | whole (`qwen4-packed-1`: all 10240 experts in memory, 9.7 GB of them), the split's source | run on the CPU, see below |
 | `-19.1GB` (26.1 GB) | whole, 16.9 GB of experts; experts also lm5-lm8 and nvfp4r (their gate/up or down as E2M1 with E4M3 scales per 16, read from the unrotated input through a rotation of 16) | run on the CPU, see below |
-| `-14.7GB` | whole; experts rtr3-rtr4 | not run |
-| `-5.3-13.5GB` | split, four router modes; experts rtr3-rtr4 | not run |
+| `-14.7GB` (20 GB on disk) | whole; experts rtr3-rtr4 | run on the CPU and Metal, see below |
+| `-5.3-13.5GB` (20 GB on disk) | split, router modes `stock`, `balanced`, `sweetspot` (its default), `turbo`; 2225 hot experts | run on the CPU and Metal, see below |
 | `-drafter` (EAGLE-3) | a draft model for LookAtMyQuant's runtime | not supported |
 
 The two whole builds against the reference, as above (teacher-forced, 512 tokens, the last of
@@ -265,6 +307,27 @@ The 19.1GB build moves more between the reference's own two ways of feeding the 
 than the others do, and oxinfer is within that. A whole build keeps its experts mapped: the
 11.4GB build's peak resident set was 7.55 GB after 128 tokens (footprint 1.26 GB), the pages
 of the experts touched so far.
+
+The `-14.7GB` and `-5.3-13.5GB` builds needed no new format support. On the M3 Ultra
+(2026-12-10, as in the speed table above: 128 greedy tokens after the story and code prompts,
+prompt lookup off; the decode check is `OXINFER_GPU_DECODE_CHECK=1` on the story prompt, 24
+steps; "same text": the CPU's and Metal's 128 tokens identical on both prompts):
+
+| | decoding, story / code: CPU | Metal | peak resident set / footprint: CPU | Metal | decode check (argmax, max KL, max logit difference) | same text |
+|---|---|---|---|---|---|---|
+| `-14.7GB` (two runs each) | 20.8 / 21.8-21.9 tok/s | 40.0-41.3 / 41.1-41.2 tok/s | 9.67-10.50 / 1.21 GB | 2.19-2.20 / 1.65-1.67 GB | 24/24, 1.4e-11, 1.9e-5 | yes |
+| `-5.3-13.5GB`, `stock` | 17.2 / 17.4 | 31.7 / 31.5 | 4.50-4.78 / 1.11-1.14 GB | 1.78 / 1.29-1.30 GB | 24/24, 1.4e-11, 1.9e-5 | yes |
+| `-5.3-13.5GB`, `balanced` | 17.2 / 18.2 | 31.9 / 31.9 | 4.53-4.93 / 1.08-1.17 GB | 1.78 / 1.29-1.30 GB | 24/24, 1.8e-11, 1.7e-5 | yes |
+| `-5.3-13.5GB`, `sweetspot` | 18.2 / 18.5 | 32.9 / 35.1 | 4.85-5.30 / 1.04-1.12 GB | 1.78 / 1.30 GB | 24/24, 1.2e-11, 2.0e-5 | yes |
+| `-5.3-13.5GB`, `turbo` | 18.2 / 18.8 | 33.8 / 34.7 | 4.89-5.23 / 1.03-1.12 GB | 1.78 / 1.30 GB | 24/24, 3.0e-11, 2.5e-5 | yes |
+
+Prompts (the 905- and 4017-token prompts of the speed table, chunks of 1024, Metal; in
+parentheses with `OXINFER_LAMQ_GPU_PROMPT=0`): `-14.7GB` 347 / 375 tok/s (145 / 158), peak
+resident set 2.13 / 3.17 GB (13.30 / 15.91); `-5.3-13.5GB` (`sweetspot`) 333 / 363 tok/s
+(145 / 148), 1.70 / 2.75 GB (4.94 / 6.64). The whole build's CPU resident set counts its mapped
+experts' pages as they are touched; the Metal plan's reads of the same mapping are not counted.
+Not checked: these two against the reference runtime, on CUDA, or in the Simulator. Both were
+deleted from the Mac after the runs (20 GB each).
 
 ## Tools
 
