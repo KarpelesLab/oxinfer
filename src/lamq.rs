@@ -1047,7 +1047,19 @@ impl Pack {
         if seen.iter().any(|s| !s) {
             bail!("head: rows missing from every bucket");
         }
-        Ok(Head { buckets, vocab, cols })
+        let spans = self
+            .layers
+            .iter()
+            .map(|l| &l.st)
+            .chain([&self.embed.0, &self.head.0])
+            .filter_map(|st| st.mapping().map(|m| (m.bytes.as_ptr() as usize, m.bytes.len())))
+            .collect();
+        Ok(Head {
+            buckets,
+            vocab,
+            cols,
+            spans,
+        })
     }
 
     /// The routed experts of layer `l` (`top_k` per token).
@@ -1071,13 +1083,14 @@ impl Pack {
             bail!("layer {l}: {} gate/up input signs", gu_in.len());
         }
         let mut hot: Vec<Option<ExpertW<'_>>> = (0..ne).map(|_| None).collect();
+        let mut gpu_hot: Vec<Option<XDesc>> = vec![None; ne];
         for e in 0..ne {
             match (gs[e] >= 0, ds[e] >= 0) {
                 (true, true) => {}
                 (false, false) => continue,
                 _ => bail!("layer {l}, expert {e}: gate/up and down not both resident"),
             }
-            let side = |sd: &str, fmt: &str, slot: usize, m: usize, n: usize, unrot: &[String]| -> Result<Side<'_>> {
+            let side = |sd: &str, fmt: &str, slot: usize, m: usize, n: usize, unrot: &[String]| -> Result<(Side<'_>, Option<XSide>)> {
                 let p = format!("exp.{sd}.{fmt}.");
                 if fmt == "nvfp4r" {
                     let (cb, bb) = (m * n / 2, m * n / 16);
@@ -1100,7 +1113,15 @@ impl Pack {
                         m,
                         n,
                     )?;
-                    return Ok((lin, None, None));
+                    let xs = XSide {
+                        kind: GgmlType::NVFP4,
+                        codes: codes[slot * cb..].as_ptr() as usize,
+                        scales: bs[slot * bb..].as_ptr() as usize,
+                        s_in: sb[16 * slot..].as_ptr() as usize,
+                        s_out: outer[4 * slot..].as_ptr() as usize,
+                        table: 0,
+                    };
+                    return Ok(((lin, None, None), Some(xs)));
                 }
                 let kind = kind_of(fmt).with_context(|| format!("layer {l}: expert format {fmt} is not supported"))?;
                 let codes = byte(&format!("{p}codes"))?;
@@ -1110,14 +1131,18 @@ impl Pack {
                 }
                 let scb = byte(&format!("{p}scales"))?;
                 let sc = f16s(&scb[slot * m * 2..(slot + 1) * m * 2]);
-                let table = match st.info(&format!("{p}lut")) {
-                    Some(_) => byte(&format!("{p}lut"))?
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| f32::from_le_bytes(*c))
-                        .collect(),
-                    None => self.table(kind)?.to_vec(),
+                let (table, table_at): (Vec<f32>, usize) = match st.info(&format!("{p}lut")) {
+                    Some(_) => {
+                        let b = byte(&format!("{p}lut"))?;
+                        (
+                            b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+                            b.as_ptr() as usize,
+                        )
+                    }
+                    None => {
+                        let t = self.table(kind)?;
+                        (t.to_vec(), t.as_ptr() as usize)
+                    }
                 };
                 // SAFETY: borrowed from the mapped layer file the pack keeps.
                 let mat = matrix(
@@ -1128,14 +1153,16 @@ impl Pack {
                     m,
                     n,
                 )?;
-                let bits = |name: &str, len: usize| -> Result<Option<Arc<Fold>>> {
+                // (With the sign bits' address, for the device descriptors.)
+                let bits = |name: &str, len: usize| -> Result<Option<(Arc<Fold>, usize)>> {
                     let full = format!("{p}{name}");
                     if st.info(&full).is_none() {
                         return Ok(None);
                     }
                     let b = byte(&full)?;
                     let per = len.div_ceil(8);
-                    Ok(Some(fold(signs_bits(&b[slot * per..(slot + 1) * per], len))))
+                    let r = &b[slot * per..(slot + 1) * per];
+                    Ok(Some((fold(signs_bits(r, len)), r.as_ptr() as usize)))
                 };
                 let s_in = if sd == "dn" { bits("s_in_bits", n)? } else { None };
                 let s_out = if unrot.iter().any(|u| u == fmt) {
@@ -1143,11 +1170,22 @@ impl Pack {
                 } else {
                     bits("s_out_bits", m)?
                 };
-                Ok((Lin::gguf(mat), s_in, s_out))
+                let xs = XSide {
+                    kind,
+                    codes: codes[slot * rb..].as_ptr() as usize,
+                    scales: scb[slot * m * 2..].as_ptr() as usize,
+                    s_in: s_in.as_ref().map_or(0, |b| b.1),
+                    s_out: s_out.as_ref().map_or(0, |b| b.1),
+                    table: table_at,
+                };
+                Ok(((Lin::gguf(mat), s_in.map(|b| b.0), s_out.map(|b| b.0)), Some(xs)))
             };
             let (gf, df) = (fmt_of_id(gu_fmt[e]), fmt_of_id(dn_fmt[e]));
-            let (gu, _, gu_out) = side("gu", gf, gs[e] as usize, 2 * mi, h, &lf.unrotated[0])?;
-            let (dn, dn_in, dn_out) = side("dn", df, ds[e] as usize, h, mi, &lf.unrotated[1])?;
+            let ((gu, _, gu_out), gx) = side("gu", gf, gs[e] as usize, 2 * mi, h, &lf.unrotated[0])?;
+            let ((dn, dn_in, dn_out), dx) = side("dn", df, ds[e] as usize, h, mi, &lf.unrotated[1])?;
+            if let (Some(gu), Some(dn)) = (gx, dx) {
+                gpu_hot[e] = Some(XDesc { gu, dn });
+            }
             hot[e] = Some(ExpertW::new(gu, dn, gu_out, dn_in, dn_out).with_context(|| format!("layer {l}, expert {e}"))?);
         }
         let cold = if hot.iter().any(Option::is_none) {
@@ -1167,9 +1205,33 @@ impl Pack {
             top_k,
             gu_in: fold(gu_in),
             hot,
+            gpu_hot,
             cold,
         })
     }
+}
+
+// ----------------------------------------------------------------------------- device decoding
+
+/// The decode plan of a pack's model on the active backend (Metal: `crate::metal::lamq`): its
+/// one-token graph (`QwenModel::exp_gpu_graph` with the routed experts as placeholders and no
+/// head) run with the table-code matvecs, the experts read in place (the hot ones) or into a
+/// device cache from the cold files between layers, and the bucketed head. None where the
+/// backend has none (the CPU then decodes).
+pub(crate) fn gpu_plan(
+    be: &'static dyn crate::gpu::Backend,
+    m: &crate::qwen::QwenModel<'_>,
+    g: &crate::gpu::decode::Graph<'_>,
+) -> Option<Box<dyn crate::gpu::decode::DecodePlan>> {
+    if std::env::var("OXINFER_LAMQ_GPU").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    if let Some(mb) = be.as_any().and_then(|a| a.downcast_ref::<crate::metal::MetalBackend>()) {
+        return crate::metal::lamq::plan(mb, m, g);
+    }
+    let _ = (be, m, g);
+    None
 }
 
 // ----------------------------------------------------------------------------- tables and head
@@ -1209,9 +1271,41 @@ pub(crate) struct Head<'a> {
     buckets: Vec<(Lin<'a>, Vec<u32>)>,
     vocab: usize,
     cols: usize,
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    spans: Vec<(usize, usize)>,
 }
 
-impl Head<'_> {
+impl<'a> Head<'a> {
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// The buckets: each one's weights (with its input signs as the fold) and its rows.
+    pub(crate) fn buckets(&self) -> &[(Lin<'a>, Vec<u32>)] {
+        &self.buckets
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// Rows (the vocabulary) and columns.
+    pub(crate) fn shape(&self) -> (usize, usize) {
+        (self.vocab, self.cols)
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// The pack's mapped files (`(address, length)`), which the device plans wrap once.
+    pub(crate) fn spans(&self) -> &[(usize, usize)] {
+        &self.spans
+    }
+
     /// Logits `[t, vocab]` of `t` rows of `x`, into `out`.
     pub(crate) fn logits(&self, x: &[f32], t: usize, out: &mut [f32]) {
         let mut ys: Vec<Vec<f32>> = self.buckets.iter().map(|(_, r)| vec![0f32; t * r.len()]).collect();
@@ -1321,7 +1415,57 @@ pub(crate) struct Experts<'a> {
     /// The gate/up input rotation, shared by the layer's experts.
     gu_in: Arc<Fold>,
     hot: Vec<Option<ExpertW<'a>>>,
+    /// Where the hot experts' parts are in the mapped layer file (None: not resident, or an
+    /// `nvfp4r` side), for the device plans.
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    gpu_hot: Vec<Option<XDesc>>,
     cold: Option<Arc<ColdStore>>,
+}
+
+/// One side (gate/up or down) of a routed expert as the device plans read it: its table codes,
+/// f16 row scales, input and output sign bits (0: none) and table (f32); for an `nvfp4r` side
+/// (`kind` NVFP4) its E2M1 codes, E4M3 block scales, its 16 block signs (int8) in `s_in` and its
+/// tensor-wide factor (f32) in `s_out`. In a [`XDesc`] of a hot expert these are addresses in the
+/// mapped layer file (the table: in memory); in a [`ColdDesc`] the parts' byte offsets in the
+/// cold entry (the table an address).
+#[cfg_attr(
+    not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct XSide {
+    pub kind: GgmlType,
+    pub codes: usize,
+    pub scales: usize,
+    pub s_in: usize,
+    pub s_out: usize,
+    pub table: usize,
+}
+
+/// A routed expert for the device plans (see [`XSide`]).
+#[cfg_attr(
+    not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct XDesc {
+    pub gu: XSide,
+    pub dn: XSide,
+}
+
+/// A cold expert for the device plans: its entry's length in the layer's cold file and its parts
+/// (offsets in the entry, see [`XSide`]).
+#[cfg_attr(
+    not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ColdDesc {
+    pub nbytes: usize,
+    pub x: XDesc,
 }
 
 /// An expert held for a pass.
@@ -1483,6 +1627,61 @@ impl Experts<'_> {
         }
     }
 
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// The layer's index in the pack.
+    pub(crate) fn layer(&self) -> usize {
+        self.layer
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// The hidden size the experts read and write.
+    pub(crate) fn hidden(&self) -> usize {
+        self.h
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// The gate/up input signs (`+1 / -1`, `hidden` of them).
+    pub(crate) fn gu_in_signs(&self) -> &[f32] {
+        &self.gu_in.signs
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// Expert `e`'s device descriptor if it is resident (None: cold, or a side the device plans
+    /// do not take).
+    pub(crate) fn gpu_hot(&self, e: usize) -> Option<XDesc> {
+        self.gpu_hot[e]
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// Whether expert `e` is resident.
+    pub(crate) fn is_hot(&self, e: usize) -> bool {
+        self.hot[e].is_some()
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// The cold store the non-resident experts come from.
+    pub(crate) fn cold_store(&self) -> Option<&Arc<ColdStore>> {
+        self.cold.as_ref()
+    }
+
     /// Experts kept in memory.
     pub(crate) fn hot_count(&self) -> usize {
         self.hot.iter().filter(|e| e.is_some()).count()
@@ -1576,6 +1775,124 @@ impl ColdStore {
             misses: Default::default(),
             read: Default::default(),
         })
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// Cold expert `e` of layer `l` for the device plans: its entry and its parts (None: not in
+    /// the cold file, or a format they do not take).
+    pub(crate) fn gpu_desc(&self, l: usize, e: usize) -> Option<ColdDesc> {
+        let ent = self.index.get(l)?.get(&(e as u32))?;
+        let (h, mi) = self.dims[l];
+        let mut at: HashMap<(&str, &str), (usize, usize)> = HashMap::new();
+        let mut pos = 0;
+        for p in &ent.parts {
+            at.insert((p.side.as_str(), p.name.as_str()), (pos, p.nbytes));
+            pos += p.nbytes;
+        }
+        if pos > ent.nbytes {
+            return None;
+        }
+        let side = |sd: &str, fmt: &str, m: usize, n: usize, unrot: &[String]| -> Option<XSide> {
+            if fmt == "nvfp4r" {
+                let (codes, cl) = *at.get(&(sd, "codes"))?;
+                let (scales, sl) = *at.get(&(sd, "block_scales"))?;
+                let (s_in, il) = *at.get(&(sd, "s_blk"))?;
+                let (s_out, ol) = *at.get(&(sd, "outer"))?;
+                if cl != m * n / 2 || sl != m * n / 16 || il != 16 || ol < 4 {
+                    return None;
+                }
+                return Some(XSide {
+                    kind: GgmlType::NVFP4,
+                    codes,
+                    scales,
+                    s_in,
+                    s_out,
+                    table: 0,
+                });
+            }
+            let kind = kind_of(fmt)?;
+            let (codes, cl) = *at.get(&(sd, "codes"))?;
+            let (scales, sl) = *at.get(&(sd, "scales"))?;
+            if cl != m * kind.row_bytes(n) || sl != 2 * m {
+                return None;
+            }
+            let s_in = at.get(&(sd, "s_in_bits")).map_or(0, |v| v.0);
+            let s_out = match at.get(&(sd, "s_out_bits")) {
+                Some(v) if !unrot.iter().any(|u| u == fmt) => v.0,
+                _ => 0,
+            };
+            Some(XSide {
+                kind,
+                codes,
+                scales,
+                s_in,
+                s_out,
+                table: self.tables.get(&kind)?.as_ptr() as usize,
+            })
+        };
+        let gu = side("gu", &ent.gu_fmt, 2 * mi, h, &self.unrotated[l][0])?;
+        let dn = side("dn", &ent.dn_fmt, h, mi, &self.unrotated[l][1])?;
+        // (Every table-code down projection has its input signs.)
+        if dn.kind != GgmlType::NVFP4 && !at.contains_key(&("dn", "s_in_bits")) {
+            return None;
+        }
+        Some(ColdDesc {
+            nbytes: ent.nbytes,
+            x: XDesc { gu, dn },
+        })
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// Reads cold expert `e` of layer `l`'s entry as stored into `buf` (its first `nbytes`).
+    pub(crate) fn read_entry(&self, l: usize, e: usize, buf: &mut [u8]) -> Result<()> {
+        let ent = self.index[l]
+            .get(&(e as u32))
+            .with_context(|| format!("layer {l}: expert {e} is not in the cold file"))?;
+        let f = self.files[l].as_ref().context("no cold file")?;
+        pread(f, &mut buf[..ent.nbytes], ent.offset).with_context(|| format!("layer {l}: reading cold expert {e}"))
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// Adds the device plans' cache hits, misses and bytes read to [`Self::stats`].
+    pub(crate) fn note_device(&self, hits: u64, misses: u64, bytes: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.hits.fetch_add(hits, Relaxed);
+        self.misses.fetch_add(misses, Relaxed);
+        self.read.fetch_add(bytes, Relaxed);
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// Empties the cache and its free buffers (a device plan decoding keeps a cache of its own).
+    pub(crate) fn trim(&self) {
+        let old = {
+            let mut lru = self.lru.lock().unwrap();
+            lru.bytes = 0;
+            std::mem::take(&mut lru.map)
+        };
+        drop(old);
+        self.free.lock().unwrap().clear();
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    /// Bytes the cache holds now and may hold.
+    pub(crate) fn cached(&self) -> (usize, usize) {
+        let lru = self.lru.lock().unwrap();
+        (lru.bytes, lru.budget)
     }
 
     /// Counts since load.

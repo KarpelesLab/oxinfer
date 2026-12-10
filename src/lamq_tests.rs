@@ -824,6 +824,75 @@ fn tiny_logits(dir: &Path, mode: Option<&str>) -> Vec<Vec<f32>> {
     out
 }
 
+/// The tiny split pack decoding on Metal (`crate::metal::lamq`) against the CPU path: the prompt,
+/// then 24 tokens one at a time (the CPU's greedy ones fed to both; past the QSA budget of two
+/// blocks of four positions, so the selection runs), with a cold-expert cache of one MB
+/// (evictions). Runs with `OXINFER_LAMQ_METAL_TEST=1` only: it installs the Metal backend for the
+/// whole test process.
+#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+#[test]
+fn tiny_pack_decodes_on_metal() {
+    if std::env::var_os("OXINFER_LAMQ_METAL_TEST").is_none() {
+        return;
+    }
+    if !crate::gpu::initialized() {
+        crate::gpu::install(
+            crate::metal::MetalBackend::new()
+                .ok()
+                .map(|b| Box::new(b) as Box<dyn crate::gpu::Backend>),
+        );
+    }
+    assert!(crate::gpu::active().is_some(), "no Metal device");
+    let base = std::env::temp_dir().join(format!("oxinfer-lamq-metal-{}", std::process::id()));
+    let (split, twin) = (base.join("split"), base.join("twin"));
+    write_tiny_pack(&split, &twin, true);
+    let prompt: Vec<u32> = b"The lighthouse keeper".iter().map(|&b| b as u32).collect();
+    let run = |gpu: bool, toks: &[u32]| -> (Vec<Vec<f32>>, Vec<u32>, bool) {
+        let go = || {
+            let mut files = ModelFiles::open(&split, true).unwrap();
+            configure(&mut files, None, Some(1)).unwrap();
+            let cfg = crate::config::QwenConfig::load(&split).unwrap();
+            let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
+            let on = m.gpu_decode_available();
+            let mut s = m.new_session();
+            let mut out = vec![m.forward(&mut s, &prompt)];
+            let mut fed = Vec::new();
+            for i in 0..24 {
+                let t = toks.get(i).copied().unwrap_or_else(|| crate::sampler::argmax(out.last().unwrap()));
+                fed.push(t);
+                out.push(m.forward(&mut s, &[t]));
+            }
+            (out, fed, on)
+        };
+        if gpu { go() } else { crate::gpu::on_cpu(go) }
+    };
+    let (cpu, toks, _) = run(false, &[]);
+    let (gpu, _, on) = run(true, &toks);
+    // (How far the CPU path moves with its own other summation order: the same positions in
+    // one pass.)
+    let batch = crate::gpu::on_cpu(|| {
+        let mut files = ModelFiles::open(&split, true).unwrap();
+        configure(&mut files, None, Some(1)).unwrap();
+        let cfg = crate::config::QwenConfig::load(&split).unwrap();
+        let m = crate::qwen::QwenModel::load(cfg, &files, crate::model::Quant::Bf16).unwrap();
+        let mut s = m.new_session();
+        let mut all = prompt.clone();
+        all.extend_from_slice(&toks[..12]);
+        m.forward(&mut s, &all)
+    });
+    let dc = cpu[12].iter().zip(&batch).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+    eprintln!("cpu one token at a time vs one pass at step 12: max difference {dc:.2e}");
+    assert!(on, "no Metal decode plan for the tiny pack");
+    for (i, (c, g)) in cpu.iter().zip(&gpu).enumerate() {
+        assert!(g.iter().all(|v| v.is_finite()), "step {i}: not finite");
+        let range = c.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = c.iter().zip(g).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+        eprintln!("step {i}: max |cpu - metal| {d:.2e} (range {range:.2})");
+        assert!(d <= 2e-3 * range.max(1.0), "step {i}: logits {d} apart (range {range})");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn tiny_pack_runs_as_its_dense_twin() {
     let base = std::env::temp_dir().join(format!("oxinfer-lamq-tiny-{}", std::process::id()));

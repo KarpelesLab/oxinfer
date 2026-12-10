@@ -1178,12 +1178,28 @@ struct ExpGb<'s, 'f> {
     dev: &'f dyn Fn(&'s Lin, usize, usize) -> Option<&'s crate::gpu::DeviceWeight>,
     /// A matrix the plans cannot take (LoRA, or streamed without a streamer).
     off: &'f dyn Fn(&Lin) -> bool,
+    /// A LookAtMyQuant pack's graph (`crate::lamq`'s own plans run it): folded weights take their
+    /// input through an `Op::Fold`, the routed experts are a placeholder `Op::Experts`.
+    lamq: bool,
 }
 
 type GView = crate::gpu::decode::View;
 
 /// After the linear op of `l` (input `x`, output `y`): its runtime LoRA updates, if any (None
 /// when the device cannot take them).
+/// The input of `l`'s matvec: `x`, or for a folded weight of a LookAtMyQuant graph (`lamq`) its
+/// transform (`Op::Fold` into a buffer of its own; the LoRA updates still read `x`).
+fn fold_in<'s>(g: &mut crate::gpu::decode::Graph<'s>, l: &'s Lin, x: GView, n_in: usize, lamq: bool) -> GView {
+    match l.fold.as_deref() {
+        Some(fold) if lamq => {
+            let out = g.buf(n_in);
+            g.ops.push(crate::gpu::decode::Op::Fold { x, out, n: n_in, fold });
+            out
+        }
+        _ => x,
+    }
+}
+
 fn lora_after<'s>(g: &mut crate::gpu::decode::Graph<'s>, l: &'s Lin, x: GView, y: GView, mode: crate::gpu::decode::LinMode) -> Option<()> {
     let gate = match mode {
         crate::gpu::decode::LinMode::AddGated(v) => Some(v),
@@ -1267,7 +1283,8 @@ impl<'s> ExpGb<'s, '_> {
         y: GView,
         mode: crate::gpu::decode::LinMode,
     ) -> Option<()> {
-        g.ops.push(self.lin(l, n_out, n_in, x, y, mode)?);
+        let xin = fold_in(g, l, x, n_in, self.lamq);
+        g.ops.push(self.lin(l, n_out, n_in, xin, y, mode)?);
         lora_after(g, l, x, y, mode)
     }
 
@@ -1419,6 +1436,9 @@ impl<'s> ExpGb<'s, '_> {
         use crate::gpu::decode::{Experts, LinMode, Op};
         let h = self.h;
         let crate::qwen::Ffn::Moe(m) = ffn else { return None };
+        if let Some(lq) = &m.lamq {
+            return self.lamq_moe(g, m, lq, b);
+        }
         if m.experts.act != crate::moe::Act::Silu {
             return None;
         }
@@ -1498,6 +1518,68 @@ impl<'s> ExpGb<'s, '_> {
         self.put(g, &sh.down, h, sh.inter, b.act, b.y, LinMode::AddGated(b.rlogits.at(ne)))?;
         Some(())
     }
+
+    /// [`Self::moe`] of a LookAtMyQuant pack's layer (`crate::lamq`'s plans): the routing, the
+    /// shared expert's gate and up projections (which the device runs while the host reads the
+    /// chosen cold experts), a placeholder `Op::Experts` (no weights: the plan takes the layer's
+    /// experts from the pack) storing the routed experts' sum, then the gated shared expert's down
+    /// projection added.
+    fn lamq_moe(
+        &self,
+        g: &mut crate::gpu::decode::Graph<'s>,
+        m: &'s crate::qwen::Moe<'s>,
+        lq: &'s crate::lamq::Experts<'s>,
+        b: MoeBufs,
+    ) -> Option<()> {
+        use crate::gpu::decode::{Experts, LinMode, Op};
+        let h = self.h;
+        let (Some(sh), Some(shared_gate)) = (&m.shared, &m.shared_gate) else {
+            return None;
+        };
+        if !self.lamq || sh.act != crate::moe::Act::Silu {
+            return None;
+        }
+        let ne = lq.n;
+        g.ops.push(Op::Route {
+            x: b.hn,
+            router: &m.router,
+            gate: Some(shared_gate),
+            n_exp: ne,
+            h,
+            k: lq.top_k,
+            logits: b.rlogits,
+            sel: b.sel,
+            expert_scale: None,
+            sigmoid: None,
+        });
+        self.put(g, &sh.gate, sh.inter, h, b.hn, b.act2, LinMode::Store)?;
+        self.put(g, &sh.up, sh.inter, h, b.hn, b.act, LinMode::Store)?;
+        g.ops.push(Op::Glu {
+            g: b.act2,
+            u: b.act,
+            out: b.act,
+            n: sh.inter,
+            gelu: false,
+        });
+        g.ops.push(Op::Experts(Experts {
+            gate: Vec::new(),
+            up: None,
+            down: Vec::new(),
+            h,
+            inter: lq.inter,
+            k: lq.top_k,
+            x: b.hn,
+            sel: b.sel,
+            act: b.eact,
+            y: b.y,
+            gelu: false,
+            relu2: false,
+            add: false,
+            edits: None,
+            lora: None,
+        }));
+        self.put(g, &sh.down, h, sh.inter, b.act, b.y, LinMode::AddGated(b.rlogits.at(ne)))
+    }
 }
 
 impl<'a> QwenModel<'a> {
@@ -1511,8 +1593,10 @@ impl<'a> QwenModel<'a> {
     pub(crate) fn exp_gpu_graph<'s>(&'s self, ex: &'s Exp<'s>, multi: bool, prefill: bool) -> Option<crate::gpu::decode::Graph<'s>> {
         use crate::gpu::decode::{Ew, Graph, LinMode, Op};
         use crate::qwen::{Ffn, Mixer};
-        // A LookAtMyQuant pack (bucketed head, cold experts): not on the whole-pass plans.
-        if self.lamq_head.is_some() {
+        // A LookAtMyQuant pack (bucketed head, cold experts): one-token graphs for `crate::lamq`'s
+        // own plans (no LM head: the plan computes the buckets' logits from the hidden state).
+        let lq = self.lamq_head.is_some();
+        if lq && (multi || prefill || ex.looped.is_some()) {
             return None;
         }
         let cfg = &self.cfg;
@@ -1528,20 +1612,22 @@ impl<'a> QwenModel<'a> {
         // Runtime LoRA updates run as side paths of their matvecs (`Op::LoraDown` / `Op::LoraUp`,
         // the routed experts' `Experts::lora`).
         let dev = |l: &'s Lin, n_out: usize, n_in: usize| -> Option<&'s crate::gpu::DeviceWeight> {
-            if l.is_transient() {
-                return streams.then(crate::gpu::decode::streamed_weight);
+            // (A pack's plan reads the weights in place: no device copies.)
+            if l.is_transient() || lq {
+                return (streams || lq).then(crate::gpu::decode::streamed_weight);
             }
             l.device_weight(n_out, n_in)
         };
         let off = |l: &Lin| l.is_transient() && !streams;
         let put = |g: &mut Graph<'s>, l: &'s Lin, n_out: usize, n_in: usize, x, y, mode| -> Option<()> {
+            let xin = fold_in(g, l, x, n_in, lq);
             g.ops.push(Op::Linear {
                 w: l.as_ref(),
                 dev: dev(l, n_out, n_in)?,
                 w2: None,
                 n_out,
                 n_in,
-                x,
+                x: xin,
                 y,
                 mode,
             });
@@ -1590,6 +1676,11 @@ impl<'a> QwenModel<'a> {
                     top_k = top_k.max(m.experts.top_k);
                     e_inter = e_inter.max(m.experts.inter);
                     s_inter = s_inter.max(m.shared.as_ref()?.inter);
+                    if let Some(lx) = &m.lamq {
+                        n_exp = n_exp.max(lx.n);
+                        top_k = top_k.max(lx.top_k);
+                        e_inter = e_inter.max(lx.inter);
+                    }
                 }
                 Ffn::Dense(_) => return None,
             }
@@ -1611,7 +1702,7 @@ impl<'a> QwenModel<'a> {
         let gconv = g.buf(conv_dim);
         let gout = g.buf(value_dim);
         let hidden = g.buf(h);
-        let logits = g.buf(if prefill { 1 } else { cfg.vocab_size });
+        let logits = g.buf(if prefill || lq { 1 } else { cfg.vocab_size });
         g.input = x0;
         g.hidden = hidden;
         g.n_hidden = h;
@@ -1636,6 +1727,7 @@ impl<'a> QwenModel<'a> {
             eps,
             dev: &dev,
             off: &off,
+            lamq: lq,
         };
         let gnorm = |g: &mut Graph<'s>, src, dst, wt: &'s [f32]| gb.gnorm(g, src, dst, wt, eps);
         let mb = MixBufs { xw, xn, lo, gate, inj };
@@ -1901,7 +1993,7 @@ impl<'a> QwenModel<'a> {
         g.units.push((g.ops.len(), self.layers.len()));
         mix(&mut g, &ex.mixer, hidden)?;
         g.head_from = g.ops.len();
-        if prefill {
+        if prefill || lq {
             return Some(g);
         }
         put(&mut g, &self.lm_head, cfg.vocab_size, h, hidden, logits, LinMode::Store)?;
@@ -1955,6 +2047,7 @@ impl<'a> QwenModel<'a> {
             eps,
             dev: &dev,
             off: &off,
+            lamq: false,
         };
         let crate::qwen::Ffn::Moe(m) = ffn else { return None };
         let s_inter = m.shared.as_ref()?.inter;

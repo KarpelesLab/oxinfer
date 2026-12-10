@@ -2213,7 +2213,12 @@ impl<'a> QwenModel<'a> {
                     g.as_ref().map_or("none".into(), |g| format!("{} ops", g.ops.len()))
                 );
             }
-            let p = be.decode_plan(&g?);
+            let g = g?;
+            // A LookAtMyQuant pack's graph runs on the pack's own plans (`crate::lamq`).
+            let p = match &self.lamq_head {
+                Some(_) => crate::lamq::gpu_plan(be, self, &g),
+                None => be.decode_plan(&g),
+            };
             if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                 eprintln!("[gpu decode plan: {}]", if p.is_some() { "built" } else { "none" });
             }

@@ -58,6 +58,8 @@ pub(crate) mod ds41;
 pub(crate) mod inkling;
 #[path = "metal_inkling_draft.rs"]
 pub(crate) mod inkling_draft;
+#[path = "lamq_metal.rs"]
+pub(crate) mod lamq;
 #[path = "metal_onnx.rs"]
 mod onnx;
 #[path = "metal_prefill.rs"]
