@@ -645,7 +645,7 @@ model moved to a member is not moved again from there for 30 minutes. Each figur
 
 | figure | value | from |
 |---|---|---|
-| `factor` | 2 | the error of the speed estimates. Those checked against runs were 4% to 9% under (the CPU's, on the machine it was fitted on) and 11% under (CUDA with GGUF weights, held by a test within a third). With each side off by up to a third in opposite directions, an estimated ratio of (1 + 1/3) / (1 - 1/3) = 2 still means the member taken is not slower |
+| `factor` | 2 | the error of the speed estimates. Against 23 GPU runs on four machines they are within 12%, against 19 CPU runs on two within 20% ([The estimates against runs](#the-estimates-against-runs)); a mixture of experts, a compute-bound model and the L40S were not run. With each side off by up to a third in opposite directions, an estimated ratio of (1 + 1/3) / (1 - 1/3) = 2 still means the member taken is not slower. Within the 20% seen, (1.2 / 0.8) = 1.5 would do; 2 keeps the third for what was not run |
 | `payback` | 1 | the load against the speed-up. The copy where the model is serves until the other is loaded, so a move makes no request wait; it costs the other member the load (which also stands for the conversations' caches read again there). The time saved on the expected work must be at least that load's |
 | `settle` | 2 min | a member free between two requests is not free: 2 minutes is an answer of 2,000 tokens at 17 tokens/s, and eight heartbeats of an idle cluster (15 s) |
 | `cooldown` | 30 min | a move takes at most `max_ready_s` of a member's time: 30 minutes between two moves of a model keep loads to a sixth of the time for the slowest move taken, 3% for a load of a minute |
@@ -720,13 +720,13 @@ were right (`start here in about 26 s … there in 20 s`), where it had sent 3 o
 
 One cost model decides every placement: which member a request has a model loaded on, where a
 load by hand goes, where a download goes, and which two members split a model
-(`src/server/cluster/place.rs`; every constant below is in its `POLICY`). Its GPU estimates
-were checked against runs on four machines for two models
-([On four machines of one LAN](#on-four-machines-of-one-lan)): the order of the members was
-right, and the estimates were low (6% to 7% under plain decoding on the two discrete NVIDIA
-cards, 12% to 30% under what the machines did by default, which drafts with the model's own
-MTP layer on Qwen3.5); the rest of
-[what to check](#what-to-check-on-real-machines) was not.
+(`src/server/cluster/place.rs`; every constant below is in its `POLICY`). Its estimates were
+fitted on, and are checked against, runs on four machines
+([The estimates against runs](#the-estimates-against-runs)): 23 GPU runs (an RTX 5080, an RTX
+PRO 6000, a DGX Spark, an M3 Ultra; plain decoding and the default MTP draft) within 12% of
+the estimates, 19 CPU runs (a DGX Spark's Grace CPU, a Threadripper) within 20%. Before that
+fit, the same runs were 39% under to 15% over on the GPUs and 51% under to 33% over on the
+CPUs; the rest of [what to check](#what-to-check-on-real-machines) was not.
 
 For each placement that can be done (the whole model on one member, or split across a pair),
 two figures are estimated, and the placements are ordered by one:
@@ -735,11 +735,32 @@ two figures are estimated, and the placements are ordered by one:
 cost = seconds until it can answer + work / speed
 ```
 
-- **Seconds until it can answer**: the bytes to download at 50 MB/s (a guess: the hub's rate
-  is not measured, and members do not copy files to one another), the model's bytes read from
-  disk at 1.5 GB/s (a guess), the same for idle models that would be unloaded to make room,
-  and 120 s when the memory it needs is held by models that are in use. Zero where it is
-  loaded.
+- **Seconds until it can answer**: the bytes to download at the member's download rate
+  (below; members do not copy files to one another), the model's bytes read from disk at
+  1.5 GB/s (a guess), the same for idle models that would be unloaded to make room, and 120 s
+  when the memory it needs is held by models that are in use. Zero where it is loaded.
+
+  **The download rate** of a member, bytes per second, is the first of:
+
+  1. what it measured of its own downloads: the median of the rates of its last 5 downloads
+     from the hub of 64 MiB or more, each `bytes fetched / seconds from its start to its last
+     file whole` (a resumed part and a file already whole count nothing), kept in `speed.json`
+     of its state directory and published as `speed.hub_bps` of its state;
+  2. the median of what the other members measured (members of one cluster tend to share a
+     network: a rate measured beside it is nearer than a guess);
+  3. 20 MB/s: the median of what four machines of one LAN measured, one model each, with
+     `oxinfer --model REPO` fetching anonymously (mizuki 102 MB/s, Qwen3-8B Q4_K_M, 5.03 GB in
+     49 s; shiro 29 MB/s, Qwen3.5-9B, 19.3 GB in 658 s; the Mac Studio 14.8 MB/s, 29.3 GB of
+     Qwen3.5 checkpoints in 1985 s; a DGX Spark on Wi-Fi 4.4 MB/s, 1.3 GB of Qwen3.5-4B in
+     300 s). The figure was 50 MB/s, a guess: three of the four were slower.
+
+  `ready = fetch bytes / download rate + bytes / 1.5 GB/s + ...`. Both the downloads of the
+  web GUI and of the cluster (`POST /api/web/downloads`) and those of a load that fetches its
+  model (a request for a repo id, a load by hand) are measured. 64 MiB: at 10 MB/s, 6.7 s of
+  transfer against well under a second for the requests that start a fetch; five: one odd
+  download does not move the median. Checked by `download_rates_measured_and_shared` (the
+  order of the three, the median, the meter, the threshold); not checked on a running
+  cluster.
 - **Work**: 2,000 tokens for a request (an answer or two: a download only wins when the
   member that has the files is far slower), 50,000 for a load by hand and for what the model
   list shows (a session: the steady speed counts more).
@@ -759,8 +780,37 @@ cost = seconds until it can answer + work / speed
   for a mixture of experts the catalog knows). What a member already runs divides its speed
   (by one plus its requests).
 
+  **The MTP draft.** Qwen3.5-4B and 9B decode with their own MTP layer by default
+  (`qwen_mtp::BY_DEFAULT`, on every backend: the CLI and the server alike), which the estimate
+  did not count: on the GPUs it was 18% to 39% under what those models did by default. It is now
+  multiplied by the draft's gain where the model is one of those, in its own safetensors (bf16
+  or quantized at load; a GGUF file is not counted, whether its conversion kept the layer not
+  being known from its name), by where it decodes (`advisor::mtp_gain`):
+
+  | where | gain | from (default over `--no-draft`, tokens per second) |
+  |---|---|---|
+  | CUDA, a discrete card | 1.23 | Qwen3.5-4B on the RTX 5080 106.7 / 88.4 = 1.21, on the RTX PRO 6000 164.6 / 141.9 = 1.16; Qwen3.5-9B on the RTX PRO 6000 111.8 / 83.4 = 1.34: their geometric mean |
+  | CUDA, unified memory | 1.44 | Qwen3.5-9B on a DGX Spark 20.0 / 13.9 (its multi-token passes cost little more than one token's: `spec_cost`'s `CUDA_FAST`) |
+  | Metal | 1.13 | the M3 Ultra: Qwen3.5-4B 86.2 / 78.4 = 1.10, 9B 53.0 / 45.2 = 1.17 |
+  | the CPU | 1.3 | Qwen3.5-4B on the Threadripper 8.9 / 7.2 = 1.23, 9B on a DGX Spark's Grace 11.3 / 7.6 = 1.49: between the two |
+
+  (The gain grows with the model: the draft costs a smaller share of a larger model's step.
+  One figure per kind of device is what two models allow; each run is within 12% of its
+  estimate on a GPU, 20% on a CPU, the draft counted.) A split decodes plainly: its halves are
+  estimated without the draft.
+
+  **The CPU estimates** are `1 / (bytes per token / (rate x fit) + layers x 0.15 ms)`, the
+  rate being what the member's own kernels measured for the format (`calibrate`, below) and
+  the fit 0.94 for bf16, 0.92 for q8, 0.8 for q4 and 0.86 for GGUF (`advisor::CPU_FIT`,
+  `CPU_LAYER_MS`). They were 0.35 ms and 1.2, 1.1, 0.8, 0.78, fitted on one x86 machine; on
+  a DGX Spark's Grace CPU and on that machine again (busy with other jobs then), a small and a
+  large model of each format gave 0.09 to 0.2 ms a layer and fits of 0.78 to 0.97, and the
+  earlier figures were 51% under to 33% over (Qwen3.5-0.8B q4 on the Spark, Qwen3.5-4B bf16
+  on the Threadripper). The runs and both estimates are in
+  [The estimates against runs](#the-estimates-against-runs).
+
   **A GPU** cannot be timed without loading a model: its rates are those measured on one
-  reference device per backend (an RTX 5080 for CUDA, an M5 Max for Metal), **scaled by the
+  reference device per backend (an RTX 5080 for CUDA, an M3 Ultra for Metal), **scaled by the
   device's memory bandwidth over the reference's** (decoding reads every weight once a token:
   it is bound by the memory). The bandwidth is what the member says (`device.bandwidth_gbps`
   of its state), else the maker's published figure for the device's name
@@ -805,7 +855,7 @@ cost = seconds until it can answer + work / speed
   figure, so a measured figure is brought to the published scale before it is compared with
   the reference's: divided by what the reference measures of its own (CUDA: the RTX 5080
   measured 818 GB/s of its 960, 0.852; Metal: 0.969, the M3 Ultra's 793.4 GB/s of its 819
-  (the median of five runs), as no M5 Max was measured: `advisor::GPU_MEASURED_SHARE`). The basis then says `measured`,
+  (the median of five runs): `advisor::GPU_MEASURED_SHARE`). The basis then says `measured`,
   the option's `why` ends with `bandwidth measured there: N GB/s`, and the line names it
   (`shiro (cuda, measured 1468 GB/s): est. …`); the reference device itself keeps its own
   rates (`reference`). Measured with `membench gpu-bandwidth` (the same function, five times):
@@ -818,9 +868,29 @@ cost = seconds until it can answer + work / speed
   the Spark keeps the CUDA share); no L40S. Checked by `a_measured_bandwidth` (advisor) and
   `a_measured_gpu_bandwidth` (the real cluster's states with those figures: shiro's and the
   Mac's estimates within 10% of their table's, a card measured far below its table estimated
-  below it, a member that says nothing keeps `bandwidth`). The GGUF rates of CUDA are from one measurement on an
-  RTX PRO 6000 (Qwen3-8B `Q4_K_M` at 169 tokens/s), brought to the 5080 by the bandwidths;
-  that estimate is checked by a test to be within a third of it (it gives about 150).
+  below it, a member that says nothing keeps `bandwidth`).
+
+  **The reference rates** (`advisor::GPU_REFS`), fitted on the runs of
+  [The estimates against runs](#the-estimates-against-runs), each brought to the reference
+  device by the bandwidth its member measured: `1 / (bytes per token / (rate x scale) +
+  layers x cost)`. CUDA (the RTX 5080): 0.04 ms a layer and 820 GB/s for bf16, from
+  Qwen3.5-0.8B and 4B plain on the 5080, the RTX PRO 6000 and the DGX Spark (each pair of a
+  small and a large model gives 0.038 to 0.041 ms and 743 to 836 GB/s); 850 GB/s for GGUF
+  Q4_K, between Llama 3.2 1B Q4_K_M on the three (777 to 1008) and Qwen3-8B Q4_K_M on the
+  5080 and the RTX PRO 6000 (762 and 811). They were 0.06 ms, 850 and 650: 34% and 35% under
+  Llama on the two discrete cards, 15% to 17% under Qwen3.5-0.8B. Metal (now the M3 Ultra,
+  which was run, in place of an M5 Max's figures from an earlier build, 400 GB/s for every
+  format and 0.03 ms): 0.055 ms and 780 GB/s for bf16 from Qwen3.5-0.8B and 9B (4B checks
+  it: 2% off), 590 for GGUF Q4_K from Llama (567) and Qwen3-8B (609); the old reference was
+  25% to 39% under the M3 Ultra's Qwen3.5-4B and 9B. Brought to an M5 Max by the bandwidths
+  (614 of 819 GB/s), the new figures are 22% and 25% under its 478 and 347 tokens/s of
+  Llama 3.2 1B Q4_K_M and Q8_0 in [performance.md](performance.md#decoding-on-the-gpu), 3%
+  over its 351 of Qwen3.5-0.8B q8 (an M5 Max was not run). Not measured again: q8 and q4 on
+  CUDA (the first fit's 740 and 540 GB/s), any of them on Metal (they take bf16's figure), and
+  GGUF types other than Q4_K (Q4_K's figure). The test that held Qwen3-8B `Q4_K_M` on the RTX
+  PRO 6000 within a third of a run (169 tokens/s then, 220.8 now) holds it within 15%
+  (`the_real_devices_by_bandwidth`: 227), and `the_estimates_against_runs` holds every GPU
+  run within 12%.
 
   **Whether the model decodes on that GPU at all**: only where the backend has a decode plan
   for the model's family and reads its weights' format; elsewhere the GPU takes the prompt's
@@ -842,9 +912,14 @@ cost = seconds until it can answer + work / speed
   declined by the card: it is estimated on that member's CPU, and its row says `its GPU's
   memory is held by models in use`. Idle models there are unloaded for it, as before.
 - **A split** runs at `1 / (share x time on the front + (1 - share) x time on the other +
-  time on the link)`, where the link's time per token is its round trip plus a megabyte (the
-  logits coming back) at its measured rate, **between those two members**; its cost is
-  multiplied by 1.25, because a split model decodes plainly (no prompt cache, no draft). The
+  time on the link)`, where the link's time per token is its round trip plus what a token
+  sends at its measured rate, **between those two members**: the row out (the hidden size, or
+  GLM-5.3's hyper-connection copies of it) and the logits back, as `f32`, `(row + vocabulary)
+  x 4` bytes from the model's configuration when the member that ranks has its files
+  (`auto::split_token_bytes`), else a megabyte (Qwen3.5's 248,320 logits). Each half is
+  estimated on the part of the model it holds (a GPU that takes its part decodes it there;
+  it was half the model either way) and without the MTP draft. Its cost is multiplied by
+  1.25, because a split model decodes plainly (no prompt cache, no draft). The
   same figure ranks it against one member that holds the model whole: a pair on a slow link
   loses to a slower member alone, and a member that holds the model whole is never half of a
   split.
@@ -939,7 +1014,9 @@ timed themselves at the same moment) with their one link under `links` (8 us, 5.
 this machine, which is the one the CPU estimate was fitted on, 5.4 tokens/s for Qwen3.5-9B
 bf16, 57 for Llama-3.2-1B `Q4_K_M` and 15.2 for Gemma 4 26B-A4B 4-bit were printed, where
 5.9, 60.7 and 15.9 were measured ([`oxinfer --models`](cli.md)'s table). Nothing was loaded
-through these two servers, and no other machine was asked.
+through these two servers, and no other machine was asked. (These are the estimates of the
+first fit; the figures now are those of [The estimates against runs](#the-estimates-against-runs),
+and this transcript was not made again.)
 
 The same is `placement` of `GET /v1/cluster/models` (per model) and of `POST
 /v1/cluster/models/place` and `/load`: `class`, `bound`, `line` (the placement and the next
@@ -966,10 +1043,13 @@ kept across a restart.
 #### What to check on real machines
 
 Everything here ran on one machine; the GPU estimates were since compared with runs on an RTX
-5080, an RTX PRO 6000, a DGX Spark and an M3 Ultra
-([On four machines of one LAN](#on-four-machines-of-one-lan)), not the CPU estimates, the
-L40S, a split or a download. On the real cluster, with `oxinfer cluster place MODEL` (and
-`--json`) on each member:
+5080, an RTX PRO 6000, a DGX Spark and an M3 Ultra, the CPU estimates with runs on a DGX
+Spark's Grace and a Threadripper, and refitted
+([The estimates against runs](#the-estimates-against-runs)); a split's share and link on one
+machine ([below](#the-links-rate-and-a-splits-estimate)); the download rates of four machines
+(above). Not the L40S, a split across machines through the cluster, nor the members' own
+measured download rates on a running cluster. On the real cluster, with `oxinfer cluster place
+MODEL` (and `--json`) on each member:
 
 - `speed.cpu_gbps` in each member's `GET /v1/cluster` against what that member decodes: for
   a model loaded on its CPU, `tokens_per_sec` of its first option (basis `measured`) against
@@ -986,8 +1066,9 @@ L40S, a split or a download. On the real cluster, with `oxinfer cluster place MO
   member, the one behind another network included.
 - That `links[]` of each member's state names the address in use (the 200 Gb/s one), and
   that a member reached over reverse links shows `reverse: true` there.
-- The 50 MB/s of a download and the 1.5 GB/s of a load against a real download and a cold
-  load on each member: they decide when a download to a faster member wins.
+- `speed.hub_bps` of each member once it has downloaded a model, against the download's own
+  report; and the 1.5 GB/s of a load against a cold load on each member: they decide when a
+  download to a faster member wins.
 - The compute-bound classes (image, video, audio): the 25x / 12x / 2x were not measured at
   all.
 
@@ -1015,6 +1096,26 @@ machines were not asked again):
   or its folder's (`org--name`): the same estimate as for the repository id. A file renamed
   to something else is still taken as dense. What the line says now on those machines was not
   looked at.
+- **The share and the link, checked across processes** (`a_split_costs_what_its_estimate_says`
+  in `tests/cluster_processes.rs`): a tiny chat model said to take 1 GB, a member that gives it
+  0.3 GB and one 0.9 GB, separate `oxinfer serve` processes on loopback. The placement gives
+  the front a share of 0.3, and the cut made is that one (layer 1 of 4). A decoded token
+  (over each of fifteen streamed answers from its second token to its last, the median) took
+  0.165 to 0.186 ms with the model whole in one process, 0.223 to 0.233 ms split, in three
+  runs: the link cost 0.037 to 0.066 ms a token. The estimate took a megabyte to cross the
+  link with each token, 0.18 ms at the 6.3 GB/s the members measured between them on
+  loopback (round trips of 9 to 96 us), since the tiny model's row and logits are 2 KB. Read
+  from the model's configuration (above), it is 0.008 to 0.010 ms: the round trip, under the
+  cost by 0.03 to 0.06 ms (what a hop costs beyond its bytes on loopback: the TLS records, the
+  worker's thread waking; not added, being 30 to 60 us). The test holds the estimate within a
+  factor of three of the cost, 50 us either way, and its bytes' share under 10 us (the
+  megabyte's 0.17 ms fails it). The halves were also estimated as half the model
+  each whatever the share: a GPU that holds its 30% but not half the model was taken for the
+  CPU; each half is now estimated on its own part. On the two Sparks the split by hand cost 2.0
+  to 2.5 ms a token ([below](#the-link)) where this formula gives about 1.2 ms (1 MB of logits
+  over a link that moves a megabyte in about a millisecond, and its round trip): that split
+  decoded on the GPUs, whose transfers to and from the host are not counted, and the
+  difference is 1% of its 100 ms a token. Through the cluster across machines: not checked.
 
 ### A model too large for one member
 
@@ -2187,9 +2288,103 @@ between the Mac and shiro: what the members measured is in line (below).
   mizuki's card had nothing to do and measured 821, idle, at the moment the busy figure was
   due.)
 
-Not checked on these machines: the CPU estimates, the L40S (gpujp has no SSH), a split, the
-50 MB/s of a download, the Spark as the slower side of a move (its GPU's lock was held by
-other work for most of the morning), a member that dies while it runs a request.
+Not checked on these machines that morning: the CPU estimates, the L40S (gpujp has no SSH), a
+split, the 50 MB/s of a download, the Spark as the slower side of a move (its GPU's lock was
+held by other work for most of the morning), a member that dies while it runs a request. The
+estimates, the download rates and the Spark's side of a move were taken up again later
+(below); the L40S, a split across machines and a member that dies were not.
+
+### The estimates against runs
+
+The CLI of one build (`--profile ci`) on each machine, under each machine's lock for its GPU
+work, beside the live servers (which were not touched): one greedy answer of 512 tokens to
+one story prompt (`--no-system --max-tokens 512`), twice; the decode rate the CLI prints,
+the better of the two. "default" is what the CLI and the server do (the MTP draft on
+Qwen3.5-4B / 9B), "plain" is `--no-draft`. The GPU estimates take the bandwidth each member
+measured on the morning above (the RTX 5080 816 GB/s, the RTX PRO 6000 1472, the DGX Spark
+245, the M3 Ultra 784); the CPU ones the rates `calibrate` gave that day (the Spark's Grace:
+bf16 130, q8 137, q4 149, GGUF Q8_0 133, Q4_K 140 GB/s; the Threadripper of mizuki: 75, 80,
+96, 80, 89, with other jobs on it, a load average of 17 to 49 over the runs). Qwen3-8B
+`Q4_K_M` is not in the catalog: it is estimated as any GGUF of its size (93% of 5 GB read a
+token, 34 layers), as a member would. The "before" column is the estimate before this fit
+(the MTP draft not counted), "now" the estimate now (`the_estimates_against_runs` holds every
+"now" within 12% on a GPU, 20% on a CPU):
+
+| machine | model | tokens/s | before | now |
+|---|---|---|---|---|
+| mizuki (RTX 5080) | Qwen3.5-0.8B | 369.1 | 312 (-15%) | 359 (-3%) |
+| | Qwen3.5-4B plain | 88.4 | 85 (-4%) | 87 (-2%) |
+| | Qwen3.5-4B default | 106.7 | 85 (-21%) | 107 (0%) |
+| | Llama 3.2 1B Q4_K_M | 695.6 | 456 (-34%) | 632 (-9%) |
+| | Qwen3-8B Q4_K_M | 134.1 | 109 (-19%) | 146 (+9%) |
+| shiro (RTX PRO 6000) | Qwen3.5-0.8B | 496.4 | 413 (-17%) | 506 (+2%) |
+| | Qwen3.5-4B plain | 141.9 | 135 (-5%) | 143 (+1%) |
+| | Qwen3.5-4B default | 164.6 | 135 (-18%) | 176 (+7%) |
+| | Qwen3.5-9B plain | 83.4 | 81 (-3%) | 83 (0%) |
+| | Qwen3.5-9B default | 111.8 | 81 (-27%) | 102 (-9%) |
+| | Llama 3.2 1B Q4_K_M | 929.7 | 608 (-35%) | 860 (-8%) |
+| | Qwen3-8B Q4_K_M | 220.8 | 166 (-25%) | 227 (+3%) |
+| DGX Spark (GB10) | Qwen3.5-0.8B | 131.0 | 136 (+4%) | 142 (+8%) |
+| | Qwen3.5-9B plain | 13.9 | 16 (+12%) | 15 (+9%) |
+| | Qwen3.5-9B default | 20.0 | 16 (-22%) | 22 (+9%) |
+| | Llama 3.2 1B Q4_K_M | 246.2 | 197 (-20%) | 264 (+7%) |
+| Mac Studio (M3 Ultra) | Qwen3.5-0.8B | 308.6 | 280 (-9%) | 308 (0%) |
+| | Qwen3.5-4B plain | 78.4 | 59 (-25%) | 80 (+2%) |
+| | Qwen3.5-4B default | 86.2 | 59 (-31%) | 90 (+5%) |
+| | Qwen3.5-9B plain | 45.2 | 32 (-29%) | 45 (0%) |
+| | Qwen3.5-9B default | 53.0 | 32 (-39%) | 51 (-4%) |
+| | Llama 3.2 1B Q4_K_M | 436.6 | 501 (+15%) | 447 (+2%) |
+| | Qwen3-8B Q4_K_M | 105.2 | 102 (-3%) | 103 (-3%) |
+| DGX Spark (Grace CPU) | Qwen3.5-0.8B bf16 | 60.8 | 55.5 (-9%) | 63.0 (+4%) |
+| | Qwen3.5-0.8B q8 | 110.2 | 71.2 (-35%) | 96.7 (-12%) |
+| | Qwen3.5-0.8B q4 | 171.8 | 83.9 (-51%) | 140 (-18%) |
+| | Qwen3.5-9B bf16 plain | 7.6 | 8.9 (+17%) | 7.4 (-2%) |
+| | Qwen3.5-9B bf16 default | 11.3 | 8.9 (-21%) | 9.6 (-15%) |
+| | Qwen3.5-9B q8 plain | 13.5 | 14.1 (+5%) | 13.2 (-2%) |
+| | Qwen3.5-9B q4 plain | 24.2 | 20.6 (-15%) | 23.7 (-2%) |
+| | Llama 3.2 1B Q4_K_M | 116.0 | 77.4 (-33%) | 110.6 (-5%) |
+| | Llama 3.2 1B Q8_0 | 78.9 | 54.9 (-30%) | 72.2 (-9%) |
+| mizuki (Threadripper CPU) | Qwen3.5-0.8B bf16 | 37.6 | 39.9 (+6%) | 40.2 (+7%) |
+| | Qwen3.5-0.8B q8 | 62.2 | 55.4 (-11%) | 66.0 (+6%) |
+| | Qwen3.5-0.8B q4 | 98.6 | 72.1 (-27%) | 110 (+12%) |
+| | Qwen3.5-4B bf16 plain | 7.2 | 9.6 (+33%) | 8.1 (+12%) |
+| | Qwen3.5-4B bf16 default | 8.9 | 9.6 (+8%) | 10.5 (+18%) |
+| | Qwen3.5-9B bf16 plain | 4.2 | 5.3 (+27%) | 4.3 (+4%) |
+| | Qwen3.5-9B q8 plain | 7.3 | 8.8 (+21%) | 7.9 (+8%) |
+| | Qwen3.5-9B q4 plain | 13.7 | 14.4 (+5%) | 15.9 (+16%) |
+| | Llama 3.2 1B Q4_K_M | 73.8 | 58.4 (-21%) | 77.8 (+5%) |
+| | Llama 3.2 1B Q8_0 | 44.0 | 37.6 (-15%) | 46.6 (+6%) |
+
+(The Spark's Qwen3.5-0.8B on its GPU was 131 tokens/s in the CLI here and 158 in the server's
+`peak_tokens_per_sec` the morning above, a difference not looked into. The "before" GPU
+figures of the 0.8B are the ones that morning printed for the members; the others are
+computed with the earlier constants. mizuki's CPU figures are low for its memory, which other
+jobs shared: the earlier fit's own run of Qwen3.5-9B bf16 there was 5.9 tokens/s, where this
+one was 4.2.) What the fit changed is in [Where a model goes](#where-a-model-goes): the MTP
+draft's gain, the CPU's layer cost and fits, the CUDA reference's layer cost and GGUF rate,
+and the Metal reference, now the M3 Ultra.
+
+### The Spark as the slower side of a move
+
+A model the DGX Spark and shiro both hold, loaded on the Spark, shiro idle with the files:
+by the estimates above, with what their members measured, the move rule
+([A loaded model moves to a much faster member](#a-request-that-waits-and-more-copies-of-a-busy-model))
+gives:
+
+| model, where it decodes | Spark est. (run) | shiro est. (run) | ratio est. (runs) | moves? |
+|---|---|---|---|---|
+| Qwen3.5-9B bf16, the GPUs | 21.9 (20.0) | 102 (111.8) | 4.7 (5.6) | yes: past the factor of 2, and 72 s saved on one answer of 2,000 tokens for a load of 13 s (19.3 GB at 1.5 GB/s) |
+| the same, shiro without the files | 21.9 | 102 | 4.7 | no: 19.3 GB at 20 MB/s (nobody measured) is 16 min, at the 29 MB/s shiro measured 11 min, past the 5 min a move may take |
+| the same with `device=cpu` | 9.6 (11.3, plain 7.6) | 11.7 (not run) | 1.2 | no: shiro's CPU (`calibrate`: bf16 159 GB/s) is not twice the Grace's (130) |
+| Qwen3.5-0.8B, the GPUs | 142 (131) | 506 (496) | 3.6 (3.8) | yes, when shiro is idle (10 s saved on an answer for a load of about a second) |
+
+So the Spark is a side a model leaves for shiro whenever both decode it on their GPUs, the
+estimated ratio being under the runs' (the Spark's GPU estimates are 7% to 9% high, shiro's
+up to 9% low), and never the other way round; with both on their CPUs the two are about as
+fast and nothing moves. Checked by `the_spark_as_the_slower_side_of_a_move`
+(`src/server/cluster/place_tests.rs`, the first three rows and shiro to the Spark, through
+`auto::migrate_pick`, the rule `migrate` applies); on the machines: not run (the move was run
+from the Mac to shiro, [above](#on-four-machines-of-one-lan)).
 
 ## The link
 
