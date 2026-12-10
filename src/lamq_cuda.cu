@@ -798,3 +798,72 @@ extern "C" __global__ void __launch_bounds__(256) k_attn(const float* q, const f
         out[h * hd + i] = o;
     }
 }
+
+// ---- A prompt pass's routed experts (see lamq_metal.metal's lq_pgemm / lq_pcomb).
+// out[p, r] = scale_r * (row r of side `side` of pair p's expert . x of pair p) for the pairs of
+// a tile (up to 8 consecutive pairs of one expert: tiles holds the first pair and the count),
+// each row's codes decoded once for the tile. x of pair p: row ptok[p] (by_pair 0) or row p.
+// Grid (n_out / 32, tiles), 256 threads, 4 rows a warp. Table-code kinds only.
+extern "C" __global__ void __launch_bounds__(256) lq_pgemm(const XD* xd, const float* tabs, const float* x, float* out, u32 n_out, u32 n_in,
+                                                           u32 side, u32 by_pair, const u32* tiles, const u32* ptok) {
+    __shared__ float tt[4096];
+    const u32 p0 = tiles[2u * blockIdx.y], cnt = tiles[2u * blockIdx.y + 1u];
+    const XD& e = xd[p0];
+    const u32 k = side == 0u ? e.gk : e.dk;
+    const unsigned char* q = side == 0u ? e.gq : e.dq;
+    const unsigned char* scl = side == 0u ? e.gs : e.ds;
+    const float* tab = tabs + (side == 0u ? e.gt : e.dt);
+    u32 tl = k <= 4u ? 4096u : (1u << (k - 100u));
+    for (u32 i = threadIdx.x; i < tl; i += 256u) tt[i] = tab[i];
+    __syncthreads();
+    const u32 n = n_in, rb = lq_row_bytes(k, n);
+    const float* xs[8];
+    for (u32 c = 0; c < 8u; c++) {
+        u32 pc = p0 + min(c, cnt - 1u);
+        xs[c] = x + (u64)(by_pair != 0u ? pc : ptok[pc]) * n;
+    }
+    u32 wp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    for (u32 j = 0; j < 4u; j++) {
+        u32 r = (blockIdx.x * 8u + wp) * 4u + j;
+        if (r >= n_out) break;
+        LqRow rw = lq_row(q + (u64)r * rb);
+        float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        for (u32 g = lane; g < n / 8u; g += 32u) {
+            float w[8];
+            if (k <= 4u) {
+                u64 v = lq_rd(rw.w, rw.boff, (n - 8u - 8u * g) * k, rb * 8u);
+                for (u32 u = 0; u < 8u; u++) w[u] = tt[(u32)(v >> ((7u - u) * k)) & 4095u];
+            } else {
+                u32 b = k - 100u, mask = (1u << b) - 1u;
+                u64 v = lq_rd(rw.w, rw.boff, 8u * b * g, rb * 8u);
+                for (u32 u = 0; u < 8u; u++) w[u] = tt[(u32)(v >> (b * u)) & mask];
+            }
+            for (u32 c = 0; c < 8u; c++) {
+                if (c >= cnt) break;
+                const float* xv = xs[c] + 8u * g;
+                float a = 0.f;
+                for (u32 u = 0; u < 8u; u++) a += w[u] * xv[u];
+                acc[c] += a;
+            }
+        }
+        float s = f16u(scl + 2ull * r);
+        for (u32 c = 0; c < 8u; c++) {
+            float d = warp_sum(acc[c]);
+            if (lane == 0u && c < cnt) out[(u64)(p0 + c) * n_out + r] = d * s;
+        }
+    }
+}
+// y[t] += sum over token t's pairs (tp: k pair indices in ascending expert order, then their k
+// routing weights) of w d[pair]: grid (h / 256, tokens).
+extern "C" __global__ void lq_pcomb(const float* d, float* y, const u32* tp, u32 h, u32 k) {
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= h) return;
+    const u32* l = tp + (u64)t * 2u * k;
+    float acc = y[(u64)t * h + i];
+    for (u32 j = 0; j < k; j++) {
+        u32 pr = l[j];
+        if (pr == 0xffffffffu) continue;
+        acc += __uint_as_float(l[k + j]) * d[(u64)pr * h + i];
+    }
+    y[(u64)t * h + i] = acc;
+}

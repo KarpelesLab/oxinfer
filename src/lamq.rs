@@ -1239,7 +1239,7 @@ pub(crate) fn gpu_plan(
     None
 }
 
-/// [`Experts::forward`] of a prompt pass on the device (Metal: `crate::metal::lamq`'s), when the
+/// [`Experts::forward`] of a prompt pass on the device (`crate::metal::lamq`'s, `crate::cuda::lamq`'s), when the
 /// model's decode plan is there; false (nothing done) otherwise.
 fn gpu_experts(ex: &Experts, x: &[f32], t: usize, routes: &[Vec<(usize, f32)>], y: &mut [f32]) -> bool {
     if std::env::var("OXINFER_LAMQ_GPU_PROMPT").is_ok_and(|v| v == "0") {
@@ -1249,6 +1249,11 @@ fn gpu_experts(ex: &Experts, x: &[f32], t: usize, routes: &[Vec<(usize, f32)>], 
     if crate::gpu::active().is_some() {
         let _timer = crate::prof::start(crate::prof::Cat::Matmul);
         return crate::metal::lamq::experts_prompt(ex as *const Experts as usize, x, t, routes, y);
+    }
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    if crate::gpu::active().is_some() {
+        let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+        return crate::cuda::lamq::experts_prompt(ex as *const Experts as usize, x, t, routes, y);
     }
     let _ = (ex, x, t, routes, y);
     false

@@ -48,6 +48,8 @@ struct Funcs {
     qsa_score: *mut c_void,
     qsa_topk: *mut c_void,
     attn: *mut c_void,
+    pgemm: *mut c_void,
+    pcomb: *mut c_void,
 }
 unsafe impl Send for Funcs {}
 unsafe impl Sync for Funcs {}
@@ -91,6 +93,8 @@ fn funcs(be: &CudaBackend) -> Option<&'static Funcs> {
             qsa_score: get(c"k_qsa_score")?,
             qsa_topk: get(c"k_qsa_topk")?,
             attn: get(c"k_attn")?,
+            pgemm: get(c"lq_pgemm")?,
+            pcomb: get(c"lq_pcomb")?,
         })
     })
     .as_ref()
@@ -222,11 +226,11 @@ pub(crate) struct LamqPlan {
     logits: (u64, usize),
     strengths: Vec<crate::lora::Strength>,
     strengths_at: u64,
-    layers: Vec<LayerX>,
+    layers: Arc<Vec<LayerX>>,
     xs: [u64; 5],
     tables: u64,
     cold: Option<Arc<crate::lamq::ColdStore>>,
-    cache: Mutex<Option<ColdCache>>,
+    cache: Arc<Mutex<Option<ColdCache>>>,
     busy: Mutex<()>,
     fns: &'static Funcs,
 }
@@ -235,12 +239,13 @@ unsafe impl Sync for LamqPlan {}
 
 impl Drop for LamqPlan {
     fn drop(&mut self) {
+        PROMPTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.plan != self.id);
         let cu = &self.be.cu;
         self.be.bind();
         for &d in &self.owned {
             unsafe { cu.cuMemFree_v2(d) };
         }
-        if let Some(c) = self.cache.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(c) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).take() {
             unsafe {
                 cu.cuMemFree_v2(c.base);
                 if !c.stage.is_null() {
@@ -885,9 +890,32 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
                 .map_or("none".into(), |c| format!("{} slots of {} KB", c.owner.len(), c.slot >> 10))
         );
     }
+    let id = PLAN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let layers = Arc::new(layers);
+    let cache = Arc::new(Mutex::new(cache));
+    let core = Arc::new(PromptCore {
+        be,
+        fns,
+        tables,
+        layers: layers.clone(),
+        cold: cold_store.clone(),
+        cache: cache.clone(),
+        arena: Mutex::new((0, 0)),
+    });
+    {
+        let mut reg = PROMPTS.lock().unwrap_or_else(|e| e.into_inner());
+        for (li, e) in moe.iter().enumerate() {
+            reg.push(PromptEntry {
+                experts: *e as *const crate::lamq::Experts as usize,
+                layer: li,
+                plan: id,
+                core: core.clone(),
+            });
+        }
+    }
     Ok(LamqPlan {
         be,
-        id: PLAN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        id,
         owned,
 
         csb,
@@ -907,7 +935,7 @@ fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>
         xs,
         tables,
         cold: cold_store,
-        cache: Mutex::new(cache),
+        cache,
         busy: Mutex::new(()),
         fns,
     })
@@ -1531,6 +1559,72 @@ fn lower(
     Some(())
 }
 
+/// Reads cold experts `need` (cache slot, expert, bytes) of layer `layer` into their slots: in
+/// rounds of what the page-locked staging holds, each read in pieces over all threads, then
+/// copied up. On a failed read the round's slots are emptied.
+fn fill_slots(cu: &super::Cu, store: &crate::lamq::ColdStore, layer: usize, need: &[(usize, usize, usize)], c: &mut ColdCache) -> bool {
+    let (stage, slot) = (c.stage as usize, c.slot);
+    let per = c.stage_bytes / slot.max(1);
+    if per == 0 {
+        return false;
+    }
+    const PIECE: usize = 128 << 10;
+    for round in need.chunks(per) {
+        let pieces: Vec<(usize, usize, usize, usize)> = round
+            .iter()
+            .enumerate()
+            .flat_map(|(j, &(_, x, n))| (0..n.div_ceil(PIECE)).map(move |p| (j, x, p * PIECE, PIECE.min(n - p * PIECE))))
+            .collect();
+        let ok = std::sync::atomic::AtomicUsize::new(0);
+        let run = |i: usize| {
+            let (j, x, at, n) = pieces[i];
+            // SAFETY: each read fills its own part of the staging (a slot's worth per entry).
+            let buf = unsafe { std::slice::from_raw_parts_mut((stage + j * slot + at) as *mut u8, n) };
+            if store.read_entry_at(layer, x, at, buf).is_ok() {
+                ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let tr = std::time::Instant::now();
+        crate::pool::run(pieces.len(), &run);
+        READ_NS.fetch_add(tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if ok.load(std::sync::atomic::Ordering::Relaxed) != pieces.len() {
+            for &(s, _, _) in round {
+                if let Some(o) = c.owner[s].take() {
+                    c.map.remove(&o);
+                }
+            }
+            return false;
+        }
+        let tc = std::time::Instant::now();
+        for (j, &(s, _, n)) in round.iter().enumerate() {
+            let dst = c.base + (s * c.slot) as u64;
+            if unsafe { cu.cuMemcpyHtoD_v2(dst, (stage + j * slot) as *const c_void, n) } != 0 {
+                return false;
+            }
+        }
+        COPY_NS.fetch_add(tc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    true
+}
+
+/// The device addresses of a cold expert's parts in cache slot `sl`.
+fn cold_addrs(c: &ColdCache, sl: usize, cd: &crate::lamq::ColdDesc) -> [u64; 8] {
+    let at = c.base + (sl * c.slot) as u64;
+    let d = cd.x;
+    // (Part offsets: 0 is the entry's first part, the gate/up codes, never a sign part.)
+    let off = |o: usize| if o == 0 { 0 } else { at + o as u64 };
+    [
+        at + d.gu.codes as u64,
+        at + d.gu.scales as u64,
+        off(d.gu.s_in),
+        off(d.gu.s_out),
+        at + d.dn.codes as u64,
+        at + d.dn.scales as u64,
+        off(d.dn.s_in),
+        off(d.dn.s_out),
+    ]
+}
+
 /// The slot of `key` (see the Metal plan's `claim`).
 fn claim(c: &mut ColdCache, key: (u32, u32), keep: u64) -> Option<(usize, bool)> {
     if let Some(&s) = c.map.get(&key) {
@@ -1628,65 +1722,15 @@ impl LamqPlan {
             } else {
                 hits += 1;
             }
-            let at = c.base + (sl * c.slot) as u64;
-            let d = cd.x;
-            let off = |o: usize| if o == 0 { 0 } else { at + o as u64 };
-            addrs[j] = [
-                at + d.gu.codes as u64,
-                at + d.gu.scales as u64,
-                off(d.gu.s_in),
-                off(d.gu.s_out),
-                at + d.dn.codes as u64,
-                at + d.dn.scales as u64,
-                off(d.dn.s_in),
-                off(d.dn.s_out),
-            ];
+            addrs[j] = cold_addrs(c, sl, &cd);
         }
         if !need.is_empty() {
-            let (Some(c), Some(store)) = (cache.as_ref(), self.cold.as_ref()) else {
+            let (Some(c), Some(store)) = (cache.as_mut(), self.cold.as_ref()) else {
                 return false;
             };
-            // Read into the page-locked staging (in pieces over all threads), then copied up.
-            let (stage, slot) = (c.stage as usize, c.slot);
-            const PIECE: usize = 128 << 10;
-            let pieces: Vec<(usize, usize, usize, usize)> = need
-                .iter()
-                .enumerate()
-                .flat_map(|(j, &(_, x, n))| (0..n.div_ceil(PIECE)).map(move |p| (j, x, p * PIECE, PIECE.min(n - p * PIECE))))
-                .collect();
-            let ok = std::sync::atomic::AtomicUsize::new(0);
-            let run = |i: usize| {
-                let (j, x, at, n) = pieces[i];
-                // SAFETY: each read fills its own part of the staging (a slot's worth per entry).
-                let buf = unsafe { std::slice::from_raw_parts_mut((stage + j * slot + at) as *mut u8, n) };
-                if store.read_entry_at(lx.layer, x, at, buf).is_ok() {
-                    ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            };
-            if need.len() > c.stage_bytes / slot.max(1) {
+            if !fill_slots(cu, store, lx.layer, &need, c) {
                 return false;
             }
-            let tr = std::time::Instant::now();
-            crate::pool::run(pieces.len(), &run);
-            READ_NS.fetch_add(tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            if ok.load(std::sync::atomic::Ordering::Relaxed) != pieces.len() {
-                if let Some(c) = cache.as_mut() {
-                    for &(s, _, _) in &need {
-                        if let Some(o) = c.owner[s].take() {
-                            c.map.remove(&o);
-                        }
-                    }
-                }
-                return false;
-            }
-            let tc = std::time::Instant::now();
-            for (j, &(s, _, n)) in need.iter().enumerate() {
-                let dst = c.base + (s * c.slot) as u64;
-                if unsafe { cu.cuMemcpyHtoD_v2(dst, (stage + j * slot) as *const c_void, n) } != 0 {
-                    return false;
-                }
-            }
-            COPY_NS.fetch_add(tc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             MISS_B.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(store) = &self.cold {
@@ -1966,4 +2010,320 @@ impl DecodePlan for LamqPlan {
         }
         true
     }
+}
+
+// ----------------------------------------------------------------------------- prompt experts
+
+/// What a prompt pass's routed experts take from a pack's decode plan (the layers' experts, the
+/// tables, the cold-expert cache), and an arena of their own.
+struct PromptCore {
+    be: &'static CudaBackend,
+    fns: &'static Funcs,
+    tables: u64,
+    layers: Arc<Vec<LayerX>>,
+    cold: Option<Arc<crate::lamq::ColdStore>>,
+    cache: Arc<Mutex<Option<ColdCache>>>,
+    /// The prompt passes' arena and its size.
+    arena: Mutex<(u64, usize)>,
+}
+unsafe impl Send for PromptCore {}
+unsafe impl Sync for PromptCore {}
+
+impl Drop for PromptCore {
+    fn drop(&mut self) {
+        let a = self.arena.get_mut().unwrap_or_else(|e| e.into_inner()).0;
+        if a != 0 {
+            self.be.bind();
+            unsafe { self.be.cu.cuMemFree_v2(a) };
+        }
+    }
+}
+
+/// A layer's experts (`crate::lamq::Experts`, by address) in a live plan.
+struct PromptEntry {
+    experts: usize,
+    layer: usize,
+    plan: usize,
+    core: Arc<PromptCore>,
+}
+
+/// The pack layers whose prompt passes can run their routed experts on the device (the plans
+/// register theirs; a plan's drop takes them out before its memory goes).
+static PROMPTS: Mutex<Vec<PromptEntry>> = Mutex::new(Vec::new());
+
+/// The routed experts of a prompt pass of `t` tokens added to `y` on the device of the decode
+/// plan of the model `ex` belongs to (as the Metal plan's `experts_prompt`: pairs of (expert,
+/// token) grouped by expert, each expert's codes decoded once for up to 8 of its tokens, in
+/// batches of experts the cold-expert cache holds). False (nothing changed) where the plan
+/// cannot (no plan yet, an nvfp4r expert, a device failure).
+pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usize, f32)>], y: &mut [f32]) -> bool {
+    let reg = PROMPTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ent) = reg.iter().find(|e| e.experts == ex) else {
+        return false;
+    };
+    let core = &ent.core;
+    let be = core.be;
+    if !be.bind() {
+        return false;
+    }
+    let cu = &be.cu;
+    let lx = &core.layers[ent.layer];
+    let (h, mi, k, ne) = (lx.h, lx.inter, lx.k, lx.n);
+    if routes.len() < t || x.len() < t * h || y.len() < t * h || routes.iter().any(|r| r.len() > k) {
+        return false;
+    }
+    let mut by: Vec<Vec<(u32, f32)>> = vec![Vec::new(); ne];
+    for (tk, r) in routes[..t].iter().enumerate() {
+        for &(e, w) in r {
+            if e >= ne {
+                return false;
+            }
+            by[e].push((tk as u32, w));
+        }
+    }
+    let used: Vec<usize> = (0..ne).filter(|&e| !by[e].is_empty()).collect();
+    if used.iter().any(|&e| lx.kinds[e].contains(&300)) {
+        return false;
+    }
+    let mut cache = core.cache.lock().unwrap_or_else(|e| e.into_inner());
+    let slots = cache.as_ref().map_or(0, |c| c.owner.len());
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut cold_in = 0;
+    for &e in &used {
+        let cold = lx.hot[e].is_none();
+        if cold && slots == 0 {
+            return false;
+        }
+        if cold && cold_in == slots {
+            batches.push(std::mem::take(&mut cur));
+            cold_in = 0;
+        }
+        cold_in += cold as usize;
+        cur.push(e);
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    let pmax = batches
+        .iter()
+        .map(|b| b.iter().map(|&e| by[e].len()).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    let mut lay = 0usize;
+    let mut take = |b: usize| {
+        let o = lay;
+        lay += b.next_multiple_of(256);
+        o
+    };
+    let (xo, xro, yo) = (take(4 * t * h), take(4 * t * h), take(4 * t * h));
+    let (xdo, pto, go, ao, dout) = (
+        take(XD_BYTES * pmax),
+        take(4 * pmax),
+        take(4 * pmax * 2 * mi),
+        take(4 * pmax * mi),
+        take(4 * pmax * h),
+    );
+    let (tlo, tpo) = (take(8 * pmax), take(8 * t * k));
+    let mut ar = core.arena.lock().unwrap_or_else(|e| e.into_inner());
+    if ar.1 < lay {
+        if ar.0 != 0 {
+            unsafe { cu.cuMemFree_v2(ar.0) };
+        }
+        let mut d = 0u64;
+        if unsafe { cu.cuMemAlloc_v2(&mut d, lay) } != 0 {
+            *ar = (0, 0);
+            return false;
+        }
+        *ar = (d, lay);
+    }
+    let base = ar.0;
+    let at = |o: usize| base + o as u64;
+    unsafe {
+        if cu.cuMemcpyHtoD_v2(at(xo), x.as_ptr() as *const c_void, 4 * t * h) != 0 || cu.cuMemsetD8_v2(at(yo), 0, 4 * t * h) != 0 {
+            return false;
+        }
+    }
+    let fns = core.fns;
+    let go_k = |f: *mut c_void, grid: (u32, u32, u32), block: u32, shmem: u32, args: &[A]| -> bool {
+        let mut vals: Vec<u64> = args
+            .iter()
+            .map(|a| match *a {
+                A::P(v) => v,
+                A::U(v) => v as u64,
+                A::F(v) => v.to_bits() as u64,
+                _ => 0,
+            })
+            .collect();
+        let mut ptrs: Vec<*mut c_void> = vals.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
+        be.launch_shm(f, grid, block, shmem, &mut ptrs)
+    };
+    let (h32, mi32, k32) = (h as u32, mi as u32, k as u32);
+    let mut ok = go_k(
+        fns.fold,
+        (t as u32, 1, 1),
+        (h32 / 2).min(1024),
+        4 * h32,
+        &[
+            A::P(at(xo)),
+            A::P(at(xro)),
+            A::P(lx.signs),
+            A::U(h32),
+            A::U(2),
+            A::F(1.0 / (h as f32).sqrt()),
+        ],
+    );
+    for batch in &batches {
+        let mut addrs: Vec<[u64; 8]> = Vec::with_capacity(batch.len());
+        let mut need = Vec::new();
+        if let Some(c) = cache.as_mut() {
+            c.clock += 1;
+        }
+        for &e in batch {
+            if let Some(a) = lx.hot[e] {
+                addrs.push(a);
+                continue;
+            }
+            let (Some(c), Some(cd)) = (cache.as_mut(), lx.cold[e]) else {
+                return false;
+            };
+            let keep = c.clock;
+            let Some((sl, read)) = claim(c, (lx.layer as u32, e as u32), keep) else {
+                return false;
+            };
+            if read {
+                need.push((sl, e, cd.nbytes));
+            }
+            addrs.push(cold_addrs(c, sl, &cd));
+        }
+        if !need.is_empty() {
+            let (Some(store), Some(c)) = (core.cold.as_ref(), cache.as_mut()) else {
+                return false;
+            };
+            // (The previous batch's kernels read slots this one may take.)
+            if unsafe { cu.cuCtxSynchronize() } != 0 || !fill_slots(cu, store, lx.layer, &need, c) {
+                return false;
+            }
+            let bytes: usize = need.iter().map(|n| n.2).sum();
+            store.note_device(0, need.len() as u64, bytes as u64);
+        }
+        // Pairs, tiles and the tokens' lists.
+        let mut xd = vec![0u8; XD_BYTES * pmax.max(1)];
+        let mut ptok: Vec<u32> = Vec::new();
+        let mut tiles: Vec<u32> = Vec::new();
+        let mut tp: Vec<u32> = vec![u32::MAX; t * 2 * k];
+        let mut fill = vec![0usize; t];
+        let mut np = 0usize;
+        for (j, &e) in batch.iter().enumerate() {
+            let p0 = np;
+            for &(tk, w) in &by[e] {
+                let d = &mut xd[np * XD_BYTES..(np + 1) * XD_BYTES];
+                for (q, a) in addrs[j].iter().enumerate() {
+                    d[8 * q..8 * q + 8].copy_from_slice(&a.to_le_bytes());
+                }
+                for (q, v) in [lx.kinds[e][0], lx.kinds[e][1], lx.tabs[e][0], lx.tabs[e][1], w.to_bits(), 0]
+                    .iter()
+                    .enumerate()
+                {
+                    d[64 + 4 * q..68 + 4 * q].copy_from_slice(&v.to_le_bytes());
+                }
+                ptok.push(tk);
+                let (tk, q) = (tk as usize, &mut fill[tk as usize]);
+                tp[tk * 2 * k + *q] = np as u32;
+                tp[tk * 2 * k + k + *q] = w.to_bits();
+                *q += 1;
+                np += 1;
+            }
+            let mut q = p0;
+            while q < np {
+                let c = (np - q).min(8);
+                tiles.extend([q as u32, c as u32]);
+                q += c;
+            }
+        }
+        let nt = (tiles.len() / 2) as u32;
+        unsafe {
+            // (Synchronous copies from pageable memory: after the previous batch's kernels.)
+            ok &= cu.cuMemcpyHtoD_v2(at(xdo), xd.as_ptr() as *const c_void, np * XD_BYTES) == 0;
+            ok &= cu.cuMemcpyHtoD_v2(at(pto), ptok.as_ptr() as *const c_void, 4 * np) == 0;
+            ok &= cu.cuMemcpyHtoD_v2(at(tlo), tiles.as_ptr() as *const c_void, 4 * tiles.len()) == 0;
+            ok &= cu.cuMemcpyHtoD_v2(at(tpo), tp.as_ptr() as *const c_void, 4 * tp.len()) == 0;
+        }
+        let np32 = np as u32;
+        ok &= go_k(
+            fns.pgemm,
+            ((2 * mi32).div_ceil(32), nt, 1),
+            256,
+            0,
+            &[
+                A::P(at(xdo)),
+                A::P(core.tables),
+                A::P(at(xro)),
+                A::P(at(go)),
+                A::U(2 * mi32),
+                A::U(h32),
+                A::U(0),
+                A::U(0),
+                A::P(at(tlo)),
+                A::P(at(pto)),
+            ],
+        );
+        ok &= go_k(
+            fns.xmid,
+            (np32, 1, 1),
+            mi32.min(1024),
+            0,
+            &[
+                A::P(at(xdo)),
+                A::P(at(go)),
+                A::P(at(ao)),
+                A::U(mi32),
+                A::F(1.0 / ((2 * mi) as f32).sqrt()),
+                A::F(1.0 / (mi as f32).sqrt()),
+            ],
+        );
+        ok &= go_k(
+            fns.pgemm,
+            (h32.div_ceil(32), nt, 1),
+            256,
+            0,
+            &[
+                A::P(at(xdo)),
+                A::P(core.tables),
+                A::P(at(ao)),
+                A::P(at(dout)),
+                A::U(h32),
+                A::U(mi32),
+                A::U(1),
+                A::U(1),
+                A::P(at(tlo)),
+                A::P(at(pto)),
+            ],
+        );
+        ok &= go_k(
+            fns.xunf,
+            (np32, 1, 1),
+            (h32 / 2).min(1024),
+            0,
+            &[A::P(at(xdo)), A::P(at(dout)), A::U(h32), A::F(1.0 / (h as f32).sqrt())],
+        );
+        ok &= go_k(
+            fns.pcomb,
+            (h32.div_ceil(256), t as u32, 1),
+            256,
+            0,
+            &[A::P(at(dout)), A::P(at(yo)), A::P(at(tpo)), A::U(h32), A::U(k32)],
+        );
+        if !ok {
+            return false;
+        }
+    }
+    let mut ys = vec![0f32; t * h];
+    if unsafe { cu.cuMemcpyDtoH_v2(ys.as_mut_ptr() as *mut c_void, at(yo), 4 * t * h) } != 0 {
+        return false;
+    }
+    for (o, v) in y[..t * h].iter_mut().zip(&ys) {
+        *o += *v;
+    }
+    true
 }
