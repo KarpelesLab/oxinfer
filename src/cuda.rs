@@ -361,6 +361,71 @@ impl KernelNodeParams {
     }
 }
 
+/// `CUDA_MEMCPY3D`, for a graph's copy nodes ([`CudaBackend::graph_dtoh`]: one row of bytes).
+#[repr(C)]
+pub struct Memcpy3d {
+    src_x: usize,
+    src_y: usize,
+    src_z: usize,
+    src_lod: usize,
+    src_type: u32,
+    src_host: *const c_void,
+    src_device: u64,
+    src_array: *mut c_void,
+    reserved0: *mut c_void,
+    src_pitch: usize,
+    src_height: usize,
+    dst_x: usize,
+    dst_y: usize,
+    dst_z: usize,
+    dst_lod: usize,
+    dst_type: u32,
+    dst_host: *mut c_void,
+    dst_device: u64,
+    dst_array: *mut c_void,
+    reserved1: *mut c_void,
+    dst_pitch: usize,
+    dst_height: usize,
+    width: usize,
+    height: usize,
+    depth: usize,
+}
+
+impl Memcpy3d {
+    /// `bytes` from device memory at `src` to host memory at `dst`.
+    fn dtoh(dst: *mut c_void, src: u64, bytes: usize) -> Self {
+        // CU_MEMORYTYPE_HOST, CU_MEMORYTYPE_DEVICE
+        let (host, device) = (1, 2);
+        Memcpy3d {
+            src_x: 0,
+            src_y: 0,
+            src_z: 0,
+            src_lod: 0,
+            src_type: device,
+            src_host: std::ptr::null(),
+            src_device: src,
+            src_array: std::ptr::null_mut(),
+            reserved0: std::ptr::null_mut(),
+            src_pitch: bytes,
+            src_height: 1,
+            dst_x: 0,
+            dst_y: 0,
+            dst_z: 0,
+            dst_lod: 0,
+            dst_type: host,
+            dst_host: dst,
+            dst_device: 0,
+            dst_array: std::ptr::null_mut(),
+            reserved1: std::ptr::null_mut(),
+            dst_pitch: bytes,
+            dst_height: 1,
+            width: bytes,
+            height: 1,
+            depth: 1,
+        }
+    }
+}
+
 std::thread_local! {
     /// While a decode plan records a step as a CUDA graph (`graph_begin`): the graph and its last
     /// node; launches on this thread become nodes after it instead of running.
@@ -425,6 +490,10 @@ dlsym::library! {
             pub fn cuGraphExecDestroy(exec: *mut c_void) -> c_int;
             #[optional]
             pub fn cuGraphDestroy(g: *mut c_void) -> c_int;
+            #[optional]
+            pub fn cuGraphAddMemcpyNode(
+                node: *mut *mut c_void, g: *mut c_void, deps: *const *mut c_void, n: usize, p: *const Memcpy3d, ctx: *mut c_void,
+            ) -> c_int;
         }
     }
 }
@@ -1554,6 +1623,19 @@ impl CudaBackend {
     /// Runs an instantiated graph on the default stream.
     pub(crate) fn graph_launch(&self, exec: *mut c_void) -> bool {
         (unsafe { self.cu.cuGraphLaunch(exec, std::ptr::null_mut()) }) == Some(0)
+    }
+
+    /// While recording: a copy of `bytes` from the device at `src` into page-locked host memory
+    /// at `dst`, after the last node recorded, on a branch of its own (the nodes recorded after
+    /// it do not wait for it; the graph's end does). False when not recording or without the
+    /// driver's copy nodes.
+    pub(crate) fn graph_dtoh(&self, dst: *mut c_void, src: u64, bytes: usize) -> bool {
+        let Some((g, last)) = GRAPH_REC.get() else { return false };
+        let p = Memcpy3d::dtoh(dst, src, bytes);
+        let mut node = std::ptr::null_mut();
+        let n = (!last.is_null()) as usize;
+        // SAFETY: a graph of this thread being recorded; `p` describes one row of `bytes`.
+        (unsafe { self.cu.cuGraphAddMemcpyNode(&mut node, g, &last, n, &p, self.ctx) }) == Some(0)
     }
 
     pub(crate) fn graph_free(&self, exec: *mut c_void) {

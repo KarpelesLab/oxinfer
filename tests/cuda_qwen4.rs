@@ -254,7 +254,9 @@ fn check(m: &QwenModel, files: &ModelFiles, what: &str, mtp: bool) {
 /// Multi-token passes (speculative verification) against one-token steps, both on the device,
 /// with the weights in bf16 and in oxinfer's own Q8 and Q4 formats (the multi-token matvecs read
 /// each weight once for all the pass's tokens, `dmvk*` in `cuda_decode.cu`): every token's logits
-/// are its one-token step's, bit for bit.
+/// are its one-token step's, bit for bit. A pass whose length came before runs as a CUDA graph
+/// (recorded at its second use, replayed after; the one-token steps from their second on), so
+/// the lengths repeat: the graphs' logits are the launches' op by op, bit for bit.
 #[test]
 fn qwen4_multi_token_passes_give_one_token_steps_logits() {
     let plat = oxinfer::platform::detect();
@@ -267,7 +269,8 @@ fn qwen4_multi_token_passes_give_one_token_steps_logits() {
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
     let prompt: Vec<u32> = (0..37u32).map(|i| (i * 37 + 5) % 256).collect();
-    let n = 29;
+    let lens = [2usize, 3, 4, 5, 6, 7, 2, 3, 3, 3, 4, 4, 2];
+    let n = lens.iter().sum();
     for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
         let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
         let m = QwenModel::load(cfg, &files, quant).unwrap();
@@ -285,7 +288,7 @@ fn qwen4_multi_token_passes_give_one_token_steps_logits() {
         let mut s = m.new_session();
         oxinfer::gpu::on_cpu(|| m.forward(&mut s, &prompt));
         let mut i = 0;
-        for len in [2usize, 3, 4, 5, 6, 7, 2] {
+        for len in lens {
             let (_, l) = m
                 .gpu_verify_hidden(&mut s, &toks[i..i + len], false)
                 .expect("a multi-token pass on the device");
@@ -388,7 +391,9 @@ fn qwen4_gguf_multi_token_passes_and_rewinds() {
     let cfg = oxinfer::config::QwenConfig::load(dir).unwrap();
     let files = ModelFiles::open(dir, false).unwrap();
     let m = QwenModel::load(cfg, &files, Quant::Bf16).unwrap();
-    let n = 24;
+    // (Lengths that come again: their later passes run as graphs.)
+    let lens = [2usize, 3, 4, 5, 8, 2, 3, 3, 3, 4, 4];
+    let n = lens.iter().sum();
     let start = |m: &QwenModel| {
         let mut s = m.new_session();
         let l = m.forward(&mut s, &prompt);
@@ -404,7 +409,7 @@ fn qwen4_gguf_multi_token_passes_and_rewinds() {
     }
     let (mut s, _) = start(&m);
     let mut i = 0;
-    for len in [2usize, 3, 4, 5, 8, 2] {
+    for len in lens {
         let (_, l) = m
             .gpu_verify_hidden(&mut s, &toks[i..i + len], false)
             .expect("a multi-token pass on the device");

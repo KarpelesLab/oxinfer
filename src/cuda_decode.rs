@@ -770,12 +770,16 @@ pub(super) struct CudaPlan<'b> {
     xh_scale: std::cell::Cell<f32>,
     cur_op: std::cell::Cell<usize>,
     rescaled: std::cell::Cell<bool>,
-    /// Single-token steps as a CUDA graph (one launch instead of a few hundred): the instantiated
-    /// graph with what it was recorded for (the ops run and the session's device buffers), made
-    /// again when that changes; the last [`GRAPHS`] of them (an MTP layer's rows alternate between
-    /// steps with the head's logits and steps without: one graph had them recorded again at
-    /// every change). `graph_off`: recording failed once. `OXINFER_CUDA_GRAPH=0` off.
+    /// Steps as CUDA graphs (one launch instead of a few hundred or thousand): the instantiated
+    /// graph with what it was recorded for (the step's tokens, the ops run, the session's device
+    /// buffers and where the recurrent states go down), made again when that changes; the last
+    /// [`CudaPlan::graphs_kept`] of them (an MTP layer's rows alternate between steps with the
+    /// head's logits and steps without: one graph had them recorded again at every change; a
+    /// verification plan runs passes of 2 to 8 tokens). `graph_off`: recording failed once.
+    /// `OXINFER_CUDA_GRAPH=0` off; `OXINFER_CUDA_MT_GRAPH=0` single-token steps only.
     graph: std::cell::RefCell<Vec<(Vec<u64>, *mut c_void)>>,
+    /// Keys of steps run once without a graph (recorded at their second step).
+    graph_seen: std::cell::RefCell<Vec<Vec<u64>>>,
     graph_off: std::cell::Cell<bool>,
     /// A step of this plan ran to its end once (every op launches).
     ran: AtomicBool,
@@ -1002,6 +1006,16 @@ fn snap_on() -> bool {
 /// Single-token graphs a plan keeps ([`CudaPlan::graph`]).
 const GRAPHS: usize = 2;
 
+/// Most tokens of a step recorded as a graph ([`CudaPlan::graph`]; more, a prompt's, launch op
+/// by op: each step a graph of its own would be recorded for one use).
+const GRAPH_MAX_T: usize = 16;
+
+/// Whether multi-token steps run as graphs too (`OXINFER_CUDA_MT_GRAPH=0`: one-token steps only).
+fn mt_graph_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MT_GRAPH").map_or(true, |v| v != "0"))
+}
+
 /// `OXINFER_CUDA_MOE_GROUP=0`: multi-token steps read each token's routed experts for it (no
 /// grouping by expert, `COp::GExperts::term`).
 /// Most slots (routed experts a token) of the int8 down sums (`MVXS_SLOTS` in `inkling_cuda.cu`).
@@ -1054,6 +1068,24 @@ pub(super) fn settle_host() {
 }
 
 impl CudaPlan<'_> {
+    /// Graphs this plan keeps: [`GRAPHS`] of one token, and one of each length of a multi-token
+    /// plan's steps.
+    fn graphs_kept(&self) -> usize {
+        GRAPHS + self.tokens.min(GRAPH_MAX_T) - 1
+    }
+
+    /// Records state `i`'s copy down (as [`Self::queue_state`] queues it) into the graph being
+    /// recorded, a branch after the op that wrote it last.
+    fn record_state(&self, dev: &[(u64, usize)], i: usize, direct: Option<&[usize]>) -> bool {
+        let o: usize = dev[..i].iter().map(|d| d.1).sum();
+        let dst = match direct {
+            Some(d) => d[i] as *mut c_void,
+            // SAFETY: the pinned buffer holds every state.
+            None => unsafe { self.pinned.0.add(o) as *mut c_void },
+        };
+        self.be.graph_dtoh(dst, dev[i].0, dev[i].1 * 4)
+    }
+
     /// Whether states go down through the pinned buffer on the copy stream.
     fn async_states(&self) -> bool {
         !self.pinned.0.is_null() && !self.copy_stream.is_null() && self.events.len() == self.states.len()
@@ -2956,6 +2988,7 @@ impl CudaBackend {
             cur_op: Default::default(),
             rescaled: Default::default(),
             graph: Default::default(),
+            graph_seen: Default::default(),
             graph_off: std::cell::Cell::new(std::env::var("OXINFER_CUDA_GRAPH").is_ok_and(|v| v == "0")),
             ran: AtomicBool::new(false),
             kv_stream: {
@@ -5443,8 +5476,10 @@ impl CudaPlan<'_> {
         }
         let want_logits = s.logits.is_some() && self.logits.is_some();
         let end = if want_logits { self.ops.len() } else { self.head_from };
-        // (Measured on Qwen4-35B-A3B, RTX PRO 6000: one-token steps as a CUDA graph with the
-        // states down after it decoded at 109 tok/s, against 121 with the states going down here.)
+        // The states go down as their last writer is done, under the later layers' kernels: on
+        // the copy stream, or in a graph a copy node after that writer. (Measured on
+        // Qwen4-35B-A3B, RTX PRO 6000: one-token steps as a CUDA graph with the states down after
+        // it decoded at 109 tok/s, against 121 with the states going down on the copy stream.)
         let queue = !in_place && self.async_states();
         // Straight into page-locked host states only where a failed step cannot leave them
         // half written: not on prefill plans (which may decline a step after its kernels), and
@@ -5514,10 +5549,16 @@ impl CudaPlan<'_> {
         // A single-token step without copies interleaved runs as a graph: replayed when recorded
         // for the same ops and device buffers, else recorded (the launches below become its
         // nodes) and then run.
-        let graph_key = (t == 1 && !per_op && stager.is_none() && !queue && !self.graph_off.get()).then(|| {
-            let mut k = vec![end as u64];
+        // (Steps of several tokens: the decode plans', not a prompt's, whose checks may decline
+        // a step; the states' copies down as copy nodes of the graph.)
+        let graph_t = t == 1 || (t <= GRAPH_MAX_T && self.pf.is_none() && mt_graph_on());
+        let graph_key = (graph_t && !per_op && stager.is_none() && !self.graph_off.get()).then(|| {
+            let mut k = vec![end as u64, t as u64, queue as u64];
             k.extend(ms.kv.iter().flat_map(|m| [m.k, m.v]));
             k.extend((0..ms.states.len()).map(|i| ms.state(i)));
+            if queue {
+                k.extend(direct.iter().flatten().map(|&p| p as u64));
+            }
             k
         });
         let replay = graph_key
@@ -5539,7 +5580,24 @@ impl CudaPlan<'_> {
         }
         ms.host_touched = in_place;
         let replayed = replay.is_some();
-        let recording = !replayed && graph_key.is_some() && be.graph_begin();
+        // A step is recorded the second time its key comes (recording one costs about as much
+        // as running it op by op: 1800 nodes, 4-5 ms on Qwen4-35B-A3B; a verification's last
+        // passes, cut short by the reply's length, have lengths that never come again).
+        let second = !replayed
+            && graph_key.as_ref().is_some_and(|k| {
+                let mut seen = self.graph_seen.borrow_mut();
+                if let Some(i) = seen.iter().position(|s| s == k) {
+                    seen.remove(i);
+                    true
+                } else {
+                    if seen.len() >= self.graphs_kept() {
+                        seen.remove(0);
+                    }
+                    seen.push(k.clone());
+                    false
+                }
+            });
+        let recording = second && be.graph_begin();
         for (i, op) in self.ops[..end].iter().enumerate() {
             if replayed {
                 break;
@@ -5600,12 +5658,27 @@ impl CudaPlan<'_> {
             }
             if queue {
                 for &st in &self.last_writer[i] {
-                    if !self.queue_state(&ms.states, st, direct.as_deref()) {
+                    let ok = if recording {
+                        self.record_state(&ms.states, st, direct.as_deref())
+                    } else {
+                        self.queue_state(&ms.states, st, direct.as_deref())
+                    };
+                    if !ok {
+                        if recording {
+                            if let Some(exec) = be.graph_end() {
+                                be.graph_free(exec);
+                            }
+                            self.graph_off.set(true);
+                        }
                         return false;
                     }
                     queued += 1;
                 }
             }
+        }
+        if replayed && queue {
+            // (The graph's copy nodes, recorded as above.)
+            queued = self.last_writer[..end].iter().map(|w| w.len()).sum();
         }
         if recording {
             let Some(exec) = be.graph_end() else {
@@ -5613,10 +5686,15 @@ impl CudaPlan<'_> {
                 return false;
             };
             let mut gs = self.graph.borrow_mut();
-            if gs.len() >= GRAPHS {
+            if gs.len() >= self.graphs_kept() {
                 be.graph_free(gs.remove(0).1);
             }
             gs.push((graph_key.unwrap_or_default(), exec));
+            debug(&format!(
+                "plan of {} token(s): a step of {t} recorded as a graph ({} kept)",
+                self.tokens,
+                gs.len()
+            ));
             drop(gs);
             if !be.graph_launch(exec) {
                 return false;

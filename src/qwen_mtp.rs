@@ -991,8 +991,15 @@ impl DraftCosts {
     pub(crate) fn record(&mut self, k: usize, secs: f64, accepted: usize, step_secs: Option<f64>) {
         // The second sample replaces the first, which may include building a GPU plan (a plain
         // round of Qwen3.5-9B on an RTX 5080: 22.6 ms, then 7.4; kept at 70%, it priced plain
-        // steps at 18 ms for the rest of a reply, and drafting went on where it lost).
-        let ema = |old: f64, n: usize, v: f64| if n < 2 { v } else { 0.7 * old + 0.3 * v };
+        // steps at 18 ms for the rest of a reply, and drafting went on where it lost). The second
+        // keeps the faster of the two: on CUDA a step's graph is recorded at its second use
+        // (4-5 ms more for a verification of Qwen4-35B-A3B on an RTX PRO 6000), and taken as
+        // the round's time it made the policy draft half as often on a code reply.
+        let ema = |old: f64, n: usize, v: f64| match n {
+            0 => v,
+            1 => old.min(v),
+            _ => 0.7 * old + 0.3 * v,
+        };
         if self.round_secs.len() <= k {
             self.round_secs.resize(k + 1, (0.0, 0));
         }
