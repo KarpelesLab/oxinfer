@@ -1849,13 +1849,15 @@ impl ColdStore {
         not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")),
         allow(dead_code)
     )]
-    /// Reads cold expert `e` of layer `l`'s entry as stored into `buf` (its first `nbytes`).
-    pub(crate) fn read_entry(&self, l: usize, e: usize, buf: &mut [u8]) -> Result<()> {
+    /// Bytes `at..at + buf.len()` of cold expert `e` of layer `l`'s entry into `buf` (parts of
+    /// one entry read in parallel).
+    pub(crate) fn read_entry_at(&self, l: usize, e: usize, at: usize, buf: &mut [u8]) -> Result<()> {
         let ent = self.index[l]
             .get(&(e as u32))
             .with_context(|| format!("layer {l}: expert {e} is not in the cold file"))?;
         let f = self.files[l].as_ref().context("no cold file")?;
-        pread(f, &mut buf[..ent.nbytes], ent.offset).with_context(|| format!("layer {l}: reading cold expert {e}"))
+        let n = buf.len().min(ent.nbytes.saturating_sub(at));
+        pread(f, &mut buf[..n], ent.offset + at as u64).with_context(|| format!("layer {l}: reading cold expert {e}"))
     }
 
     #[cfg_attr(

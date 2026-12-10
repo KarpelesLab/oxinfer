@@ -101,13 +101,29 @@ inline float lq_dot(uint k, device const uchar* q, uint rb, uint n, TT tab, XT x
 // The normalized Sylvester Walsh-Hadamard transform's butterflies over blocks of `block` of
 // v[0 .. n) (powers of two), in the CPU's order (`hadamard::fwht`, without its final scale); every
 // thread calls it.
+// Three of the transform's stages (bits b .. b + r - 1 of the index, r <= 3) a pass: each
+// thread takes groups of 2^r values 2^b apart and does their stages in registers in the same
+// ascending order (the same arithmetic as one stage a barrier, a third of the barriers).
 inline void lq_fwht_blocks(threadgroup float* v, uint n, uint block, uint tid, uint nt) {
-    for (uint h = 1; h < block; h *= 2u) {
-        for (uint i = tid; i < n / 2u; i += nt) {
-            uint a = (i / h) * 2u * h + i % h;
-            float u = v[a], w = v[a + h];
-            v[a] = u + w;
-            v[a + h] = u - w;
+    uint lb = 0;
+    while ((1u << lb) < block) lb++;
+    for (uint b = 0; b < lb; b += 3u) {
+        uint r = min(3u, lb - b), m = 1u << r;
+        uint lo = (1u << b) - 1u;
+        for (uint gi = tid; gi < n >> r; gi += nt) {
+            uint base = ((gi >> b) << (b + r)) | (gi & lo);
+            float t[8];
+            for (uint j = 0; j < m; j++) t[j] = v[base + (j << b)];
+            for (uint h = 1; h < m; h *= 2u) {
+                for (uint j = 0; j < m; j++) {
+                    if ((j & h) == 0u) {
+                        float u = t[j], w = t[j + h];
+                        t[j] = u + w;
+                        t[j + h] = u - w;
+                    }
+                }
+            }
+            for (uint j = 0; j < m; j++) v[base + (j << b)] = t[j];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -122,11 +138,24 @@ inline void lq_fwht(threadgroup float* v, uint n, uint tid, uint nt) { lq_fwht_b
 // then the transform over blocks of `block`, times `fscale`) is computed first, in threadgroup
 // memory (each threadgroup its own copy).
 struct MVP { uint n_out; uint n_in; uint kind; uint mode; uint rb; uint has_idx; uint has_scale; uint ks;
-             uint fold; uint block; uint has_signs; float fscale; };
+             uint fold; uint block; uint has_signs; float fscale; uint lr; uint lnch; uint _p0; uint _p1; };
+// The runtime LoRA update of row r, added to its product (`lr` > 0): sum_k u_k S[sc[k]] bt[k, r],
+// u_k the sum of the `lnch` chunks of `lora_down`'s partial sums (u[c lr + k]).
+struct LqLora { device const float* u; device const float* bt; device const uint* sc; device const float* str; };
+// (Every lane of the SIMD-group calls it: lane k takes component k, lanes past lr step by 32.)
+inline float lq_lora(constant MVP& p, LqLora l, uint r, uint lane) {
+    float a = 0.f;
+    for (uint k = lane; k < p.lr; k += 32u) {
+        float uk = 0.f;
+        for (uint c = 0; c < p.lnch; c++) uk += l.u[c * p.lr + k];
+        a += uk * l.str[l.sc[k]] * l.bt[(ulong)k * p.n_out + r];
+    }
+    return simd_sum(a);
+}
 template <uint NR>
 inline void lq_mv_body(device const uchar* w, device const float* sc, device const float* x, device float* y, constant MVP& p,
-                       device const float* gate, device const uint* idx, device const float* signs, uint tg, uint tid, uint sg,
-                       uint lane, threadgroup float* xs, threadgroup float* red) {
+                       device const float* gate, device const uint* idx, device const float* signs, LqLora lo, uint tg, uint tid,
+                       uint sg, uint lane, threadgroup float* xs, threadgroup float* red) {
     uint ks = p.ks, n = p.n_in;
     uint rpt = 8u / ks * NR;
     uint r0 = tg * rpt + (sg / ks) * NR, part = sg % ks;
@@ -162,26 +191,32 @@ inline void lq_mv_body(device const uchar* w, device const float* sc, device con
             acc[j] = s;
         }
     }
+    float lt[NR];
+    for (uint j = 0; j < NR; j++) lt[j] = p.lr != 0u ? lq_lora(p, lo, min(r0 + j, p.n_out - 1u), lane) : 0.f;
     if (lane != 0u) return;
     for (uint j = 0; j < NR; j++) {
         uint r = r0 + j;
         if (r >= p.n_out) break;
         float d = acc[j];
         if (p.has_scale != 0u) d *= sc[r];
+        if (p.lr != 0u) d += lt[j];
         uint o = p.has_idx != 0u ? idx[r] : r;
         if (p.mode == 0u) y[o] = d;
         else if (p.mode == 1u) y[o] += d;
-        else y[o] += d / (1.0f + exp(-gate[0]));
+        else if (p.mode == 2u) y[o] += d / (1.0f + exp(-gate[0]));
+        else y[o] = d / (1.0f + exp(-gate[0]));
     }
 }
 #define LQ_MV(NAME, NR) \
 kernel void NAME(device const uchar* w [[buffer(0)]], device const float* sc [[buffer(1)]], device const float* x [[buffer(2)]], \
                  device float* y [[buffer(3)]], constant MVP& p [[buffer(4)]], device const float* gate [[buffer(5)]], \
                  device const uint* idx [[buffer(6)]], device const float* signs [[buffer(7)]], \
+                 device const float* lu [[buffer(8)]], device const float* lbt [[buffer(9)]], device const uint* lsc [[buffer(10)]], \
+                 device const float* lstr [[buffer(11)]], \
                  uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float xs[4096]; threadgroup float red[16]; \
-    lq_mv_body<NR>(w, sc, x, y, p, gate, idx, signs, tg, tid, sg, lane, xs, red); }
+    lq_mv_body<NR>(w, sc, x, y, p, gate, idx, signs, LqLora{ lu, lbt, lsc, lstr }, tg, tid, sg, lane, xs, red); }
 LQ_MV(lq_mv, 1)
 LQ_MV(lq_mv2, 2)
 
@@ -190,7 +225,7 @@ LQ_MV(lq_mv2, 2)
 // threadgroup of 256 threads. No fused input transform, no split rows.
 template <uint NR>
 inline void lq_mvt_body(device const uchar* w, device const float* sc, device const float* x, device float* y, constant MVP& p,
-                        device const float* gate, device const uint* idx, uint tg, uint tid, uint sg, uint lane,
+                        device const float* gate, device const uint* idx, LqLora lo, uint tg, uint tid, uint sg, uint lane,
                         threadgroup float* tab) {
     uint tl = p.kind <= 4u ? 4096u : (p.kind < 200u ? (1u << (p.kind - 100u)) : 0u);
     for (uint i = tid; i < tl; i += 256u) tab[i] = sc[p.n_out + i];
@@ -201,25 +236,31 @@ inline void lq_mvt_body(device const uchar* w, device const float* sc, device co
         uint r = min(r0 + j, p.n_out - 1u);
         acc[j] = simd_sum(lq_dot(p.kind, w + (ulong)r * p.rb, p.rb, p.n_in, (threadgroup const float*)tab, x, lane, 32u));
     }
+    float lt[NR];
+    for (uint j = 0; j < NR; j++) lt[j] = p.lr != 0u ? lq_lora(p, lo, min(r0 + j, p.n_out - 1u), lane) : 0.f;
     if (lane != 0u) return;
     for (uint j = 0; j < NR; j++) {
         uint r = r0 + j;
         if (r >= p.n_out) break;
         float d = acc[j];
         if (p.has_scale != 0u) d *= sc[r];
+        if (p.lr != 0u) d += lt[j];
         uint o = p.has_idx != 0u ? idx[r] : r;
         if (p.mode == 0u) y[o] = d;
         else if (p.mode == 1u) y[o] += d;
-        else y[o] += d / (1.0f + exp(-gate[0]));
+        else if (p.mode == 2u) y[o] += d / (1.0f + exp(-gate[0]));
+        else y[o] = d / (1.0f + exp(-gate[0]));
     }
 }
 #define LQ_MVT(NAME, NR) \
 kernel void NAME(device const uchar* w [[buffer(0)]], device const float* sc [[buffer(1)]], device const float* x [[buffer(2)]], \
                  device float* y [[buffer(3)]], constant MVP& p [[buffer(4)]], device const float* gate [[buffer(5)]], \
-                 device const uint* idx [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                 device const uint* idx [[buffer(6)]], device const float* lu [[buffer(8)]], device const float* lbt [[buffer(9)]], \
+                 device const uint* lsc [[buffer(10)]], device const float* lstr [[buffer(11)]], \
+                 uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float tab[4096]; \
-    lq_mvt_body<NR>(w, sc, x, y, p, gate, idx, tg, tid, sg, lane, tab); }
+    lq_mvt_body<NR>(w, sc, x, y, p, gate, idx, LqLora{ lu, lbt, lsc, lstr }, tg, tid, sg, lane, tab); }
 LQ_MVT(lq_mvt1, 1)
 LQ_MVT(lq_mvt2, 2)
 LQ_MVT(lq_mvt4, 4)
@@ -422,4 +463,147 @@ kernel void lq_xsum(device const XD* xt [[buffer(0)]], device const float* d [[b
     float acc = p.add != 0u ? y[i] : 0.f;
     for (uint s = 0; s < p.k; s++) acc += xt[s].w * d[s * h + i];
     y[i] = acc;
+}
+
+// ---- Qwen4's hyper-connection read, fused (see lamq_metal.rs `hc_a` / `hc_b`).
+// lq_hca, one threadgroup of 1024 threads over the hc streams of h (hc h <= 8192 values, E = hc h /
+// 1024 a thread): with `post`, the write of the layer before (`x[s h + i] += y[i] 2 sigmoid(inj[s] /
+// hc)`, written back); the per-stream RMSNorms (`xn`, written: the inject and the up projection's
+// read take it), then the down projection's input transform (signs, the transform over all hc h
+// values, times `fscale`) into `xf`.
+struct HCA { uint h; uint hc; uint post; float eps; float fscale; uint block; uint _p1; uint _p2; };
+kernel void lq_hca(device float* xw [[buffer(0)]], device const float* y [[buffer(1)]], device const float* inj [[buffer(2)]],
+                   device const float* w [[buffer(3)]], device const float* signs [[buffer(4)]], device float* xn [[buffer(5)]],
+                   device float* xf [[buffer(6)]], constant HCA& p [[buffer(7)]], uint tid [[thread_index_in_threadgroup]],
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float v[8192];
+    const uint n = p.h * p.hc, na = min(1024u, n), e = n / na;
+    const bool on = tid < na;
+    const uint i0 = on ? tid * e : 0u, s = i0 / p.h;
+    float x[8];
+    float ss = 0.f;
+    float g = p.post != 0u ? 2.0f / (1.0f + precise::exp(-inj[s] * (1.0f / float(p.hc)))) : 0.f;
+    for (uint j = 0; j < (on ? e : 0u); j++) {
+        float a = xw[i0 + j];
+        if (p.post != 0u) {
+            a += y[(i0 + j) - s * p.h] * g;
+            xw[i0 + j] = a;
+        }
+        x[j] = a;
+        ss += a * a;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) v[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // (A stream is h / e threads: h / e / 32 SIMD-groups.)
+    uint per = p.h / e / 32u;
+    float tot = 0.f;
+    for (uint q = 0; q < per; q++) tot += v[s * per + q];
+    float k = rsqrt(tot / float(p.h) + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < (on ? e : 0u); j++) {
+        float a = x[j] * k * w[i0 + j];
+        xn[i0 + j] = a;
+        v[i0 + j] = a * signs[i0 + j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    lq_fwht_blocks(v, n, p.block, tid, 1024u);
+    for (uint j = 0; j < (on ? e : 0u); j++) xf[i0 + j] = v[i0 + j] * p.fscale;
+}
+
+// lq_hcb: the rest of the read after the down projection (`lo`, lr values): silu(lo / hc), the up
+// projection's input transform (signs, blocks of `block`, times `fscale`; each threadgroup its own
+// copy), the up projection's rows s h + i of every stream s for output i (one output a SIMD-group,
+// 8 a threadgroup), then out[i] = (1 / hc) sum_s sigmoid(g_s) xn[s h + i] (`dec_ew` mode 4's
+// arithmetic). `sc`: the up projection's row scales then table (table-code kinds).
+struct HCB { uint h; uint hc; uint lr; uint kind; uint rb; uint has_scale; uint block; uint has_signs; float fscale; float act;
+             uint _p0; uint _p1; };
+kernel void lq_hcb(device const uchar* wq [[buffer(0)]], device const float* sc [[buffer(1)]], device const float* lo [[buffer(2)]],
+                   device const float* xn [[buffer(3)]], device float* out [[buffer(4)]], device const float* signs [[buffer(5)]],
+                   constant HCB& p [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float xs[1024];
+    threadgroup float tab[4096];
+    uint tl = p.kind <= 4u ? 4096u : (p.kind < 200u ? (1u << (p.kind - 100u)) : 0u);
+    uint n_out = p.h * p.hc;
+    for (uint i = tid; i < tl; i += 256u) tab[i] = sc[n_out + i];
+    for (uint i = tid; i < p.lr; i += 256u) {
+        float u = lo[i] * p.act;
+        float a = u / (1.0f + precise::exp(-u));
+        xs[i] = p.has_signs != 0u ? a * signs[i] : a;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    lq_fwht_blocks(xs, p.lr, p.block, tid, 256u);
+    for (uint i = tid; i < p.lr; i += 256u) xs[i] *= p.fscale;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint i = tg * 8u + sg;
+    if (i >= p.h) return;
+    float acc = 0.f;
+    for (uint s = 0; s < p.hc; s++) {
+        uint r = s * p.h + i;
+        float d = simd_sum(lq_dot(p.kind, wq + (ulong)r * p.rb, p.rb, p.lr, (threadgroup const float*)tab, (threadgroup const float*)xs, lane, 32u));
+        if (p.has_scale != 0u) d *= sc[r];
+        acc += xn[s * p.h + i] / (1.0f + precise::exp(-d));
+    }
+    if (lane == 0u) out[i] = acc * (1.0f / float(p.hc));
+}
+
+// lq_hca in two stages for hc h > 1024 (the transform over all hc h values): lq_hca1, a threadgroup
+// of 1024 threads a block of 1024 values (stream s = the block's): the write of the layer before
+// (`post`) on the fly (xw is written by lq_hca2: another threadgroup reads this block's stream
+// too), the stream's RMSNorm (xn, written), the signs and the transform's stages within the block
+// (bits 0-9) into xf; lq_hca2, a thread a position i of the blocks: the stages across the blocks
+// (bits 10 and up) of the values i + 1024 b, times `fscale`, in place, and the write of xw.
+kernel void lq_hca1(device const float* xw [[buffer(0)]], device const float* y [[buffer(1)]], device const float* inj [[buffer(2)]],
+                    device const float* w [[buffer(3)]], device const float* signs [[buffer(4)]], device float* xn [[buffer(5)]],
+                    device float* xf [[buffer(6)]], constant HCA& p [[buffer(7)]], uint b [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float v[1024];
+    threadgroup float red[32];
+    const uint i = b * 1024u + tid, s = i / p.h, s0 = s * p.h;
+    float g = p.post != 0u ? 2.0f / (1.0f + precise::exp(-inj[s] * (1.0f / float(p.hc)))) : 0.f;
+    // The stream's sum of squares (its h values, h / 1024 a thread).
+    float ss = 0.f;
+    for (uint j = tid; j < p.h; j += 1024u) {
+        float a = xw[s0 + j];
+        if (p.post != 0u) a += y[j] * g;
+        ss += a * a;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.f;
+    for (uint q = 0; q < 32u; q++) tot += red[q];
+    float k = rsqrt(tot / float(p.h) + p.eps);
+    float a = xw[i];
+    if (p.post != 0u) a += y[i - s0] * g;
+    float o = a * k * w[i];
+    xn[i] = o;
+    v[tid] = o * signs[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    lq_fwht_blocks(v, 1024u, min(p.block, 1024u), tid, 1024u);
+    xf[i] = v[tid];
+}
+kernel void lq_hca2(device float* xw [[buffer(0)]], device const float* y [[buffer(1)]], device const float* inj [[buffer(2)]],
+                    device float* xf [[buffer(6)]], constant HCA& p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+    const uint n = p.h * p.hc, nb = n / 1024u, bb = p.block / 1024u;
+    if (i >= 1024u) return;
+    float t[8];
+    for (uint b = 0; b < nb; b++) t[b] = xf[b * 1024u + i];
+    for (uint h = 1; h < bb; h *= 2u)
+        for (uint b = 0; b < nb; b++)
+            if ((b & h) == 0u) {
+                float u = t[b], q = t[b + h];
+                t[b] = u + q;
+                t[b + h] = u - q;
+            }
+    for (uint b = 0; b < nb; b++) xf[b * 1024u + i] = t[b] * p.fscale;
+    if (p.post != 0u) {
+        for (uint b = 0; b < nb; b++) {
+            uint e = b * 1024u + i, s = e / p.h;
+            float g = 2.0f / (1.0f + precise::exp(-inj[s] * (1.0f / float(p.hc))));
+            xw[e] += y[e - s * p.h] * g;
+        }
+    }
 }

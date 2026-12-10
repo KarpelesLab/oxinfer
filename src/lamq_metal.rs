@@ -48,6 +48,11 @@ struct Pipes {
     xdn: Id,
     xunf: Id,
     xsum: Id,
+    /// The fused hyper-connection read (`lq_hca`, `lq_hcb`).
+    hca: Id,
+    hcb: Id,
+    hca1: Id,
+    hca2: Id,
 }
 unsafe impl Send for Pipes {}
 unsafe impl Sync for Pipes {}
@@ -106,6 +111,10 @@ fn compile(be: &MetalBackend) -> Option<Pipes> {
         xdn: pipe(c"lq_xdn")?,
         xunf: pipe(c"lq_xunf")?,
         xsum: pipe(c"lq_xsum")?,
+        hca: pipe(c"lq_hca")?,
+        hcb: pipe(c"lq_hcb")?,
+        hca1: pipe(c"lq_hca1")?,
+        hca2: pipe(c"lq_hca2")?,
     })
 }
 
@@ -224,7 +233,12 @@ struct LayerX {
     xtab: usize,
     /// Some gate/up side is nvfp4r (`lq_xnv` then runs).
     nv: bool,
+    /// The gate/up input transform runs before the routing mark (into `xs[0]`).
+    prefolded: bool,
 }
+
+/// Bytes of a piece of a cold expert's read (`LamqPlan::read_slots`).
+const READ_PIECE: usize = 128 << 10;
 
 /// Rows a SIMD-group of the expert matvecs (`LQ_XR` in lamq_metal.metal).
 const XR: usize = 4;
@@ -289,7 +303,7 @@ fn encode_experts(
     pp: &Pipes,
     b: &XBufs,
     dims: (usize, usize, usize),
-    signs: usize,
+    signs: Option<usize>,
     nv: bool,
     xtab: usize,
     x: usize,
@@ -314,14 +328,16 @@ fn encode_experts(
         e.bytes_slice(f, i);
     };
     let [xr, gbuf, abuf, dbuf, xn] = b.xs;
-    // The gate/up input transform.
-    e.pipe(pp.fold);
-    e.buf(b.arena, x, 0);
-    e.buf(b.arena, xr, 1);
-    e.buf(b.consts, signs, 2);
-    wv(&[h as u32, h as u32, 1, (1.0 / (h as f32).sqrt()).to_bits()], 3);
-    e.dispatch((1, 1), (h / 2).min(1024));
-    e.barrier();
+    // The gate/up input transform (unless it ran before the routing mark).
+    if let Some(signs) = signs {
+        e.pipe(pp.fold);
+        e.buf(b.arena, x, 0);
+        e.buf(b.arena, xr, 1);
+        e.buf(b.consts, signs, 2);
+        wv(&[h as u32, h as u32, 1, (1.0 / (h as f32).sqrt()).to_bits()], 3);
+        e.dispatch((1, 1), (h / 2).min(1024));
+        e.barrier();
+    }
     if nv {
         e.pipe(pp.xnv);
         e.buf(b.arena, xtab, 0);
@@ -454,6 +470,8 @@ pub(crate) struct LamqPlan {
     /// The layer (in `layers`) and routing selection (arena) of each `LOp::Experts`, in order,
     /// and where the next one's predicted experts are.
     xorder: Vec<(usize, usize, Option<usize>)>,
+    /// Pipelines' names (`OXINFER_LAMQ_PROFILE`).
+    names: HashMap<usize, &'static str>,
 }
 unsafe impl Send for LamqPlan {}
 unsafe impl Sync for LamqPlan {}
@@ -480,6 +498,287 @@ fn words<T>(v: &T) -> Vec<u32> {
     debug_assert!(n.is_multiple_of(4));
     // SAFETY: plain-old-data parameter structs of 4-byte fields.
     unsafe { std::slice::from_raw_parts(v as *const T as *const u32, n / 4) }.to_vec()
+}
+
+/// `OXINFER_LAMQ_SHARED_FIRST=0`: the shared expert's down projection after the routed experts
+/// (comparisons).
+fn shared_first_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_LAMQ_SHARED_FIRST").map_or(true, |v| v != "0"))
+}
+
+/// `OXINFER_LAMQ_FUSE_HC=0`: the hyper-connection reads as their graph ops (comparisons).
+fn fuse_hc_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_LAMQ_FUSE_HC").map_or(true, |v| v != "0"))
+}
+
+/// `[HcPost]`, the per-stream norms of a hyper-connection read and its down projection's input
+/// transform (`ops` from the first) as one `lq_hca`: the ops it takes, the op, its access.
+#[allow(clippy::type_complexity)]
+fn hc_a(bd: &mut Build, pipes: &Pipes, ops: &[Op], byte: &dyn Fn(View) -> usize) -> Option<(usize, Vec<(LOp, Access)>)> {
+    let (post, at) = match ops.first()? {
+        Op::HcPost { x, y, inj, n, hc } => (Some((*x, *y, *inj, *n, *hc)), 1),
+        _ => (None, 0),
+    };
+    let Op::Norm {
+        x: x0,
+        out: o0,
+        n: h,
+        rows: 1,
+        add: false,
+        eps,
+        pre,
+        w: Some(w0),
+        ..
+    } = ops.get(at)?
+    else {
+        return None;
+    };
+    if *pre != 1.0 || w0.len() != *h {
+        return None;
+    }
+    // hc norms over consecutive streams of one buffer, their weights consecutive rows.
+    let mut hc = 1;
+    while let Some(Op::Norm {
+        x,
+        out,
+        n,
+        rows: 1,
+        add: false,
+        eps: e2,
+        pre: 1.0,
+        w: Some(w),
+        ..
+    }) = ops.get(at + hc)
+    {
+        if *n != *h || e2 != eps || *x != x0.at(hc * h) || *out != o0.at(hc * h) || w.as_ptr() as usize != w0.as_ptr() as usize + 4 * hc * h
+        {
+            break;
+        }
+        hc += 1;
+    }
+    let n = hc * h;
+    let Some(Op::Fold {
+        x: fx,
+        out: xf,
+        n: fnn,
+        fold,
+    }) = ops.get(at + hc)
+    else {
+        return None;
+    };
+    if *fx != *o0 || *fnn != n || n > 8192 || fold.perm.is_some() || fold.regular || fold.signs.len() != n || !n.is_multiple_of(fold.block)
+    {
+        return None;
+    }
+    let e = n / n.min(1024);
+    if e > 8 || !n.is_multiple_of(n.min(1024)) || !(h / e).is_multiple_of(32) {
+        return None;
+    }
+    if let Some((px, _, _, pn, phc)) = post
+        && (px != *x0 || pn != *h || phc != hc)
+    {
+        return None;
+    }
+    // SAFETY: the norms' weights are one slice of the model's (consecutive rows, checked).
+    let wall = unsafe { std::slice::from_raw_parts(w0.as_ptr(), n) };
+    let (wo, so) = (bd.cst(wall), bd.cst(&fold.signs));
+    let (xo, no, fo) = (byte(*x0), byte(*o0), byte(*xf));
+    let (yo, io) = post.map_or((xo, xo), |(_, y, inj, _, _)| (byte(y), byte(inj)));
+    #[repr(C)]
+    struct Hca {
+        h: u32,
+        hc: u32,
+        post: u32,
+        eps: f32,
+        fscale: f32,
+        block: u32,
+        _p: [u32; 2],
+    }
+    let bufs = vec![
+        (B::A(xo), 0),
+        (B::A(yo), 1),
+        (B::A(io), 2),
+        (B::C(wo), 3),
+        (B::C(so), 4),
+        (B::A(no), 5),
+        (B::A(fo), 6),
+    ];
+    let pw = vec![(
+        words(&Hca {
+            h: *h as u32,
+            hc: hc as u32,
+            post: post.is_some() as u32,
+            eps: *eps,
+            fscale: 1.0 / (fold.block as f32).sqrt(),
+            block: fold.block as u32,
+            _p: [0; 2],
+        }),
+        7,
+    )];
+    // More than a threadgroup's 1024 values: two stages (`lq_hca1`, `lq_hca2`), the transform's
+    // stages within blocks of 1024 then across them.
+    if n > 1024
+        && n.is_multiple_of(1024)
+        && (fold.block <= 1024 || fold.block.is_multiple_of(1024))
+        && 1024usize.is_multiple_of(fold.block.min(1024))
+    {
+        let mut a1 = Access {
+            rd: vec![(xo, xo + 4 * n)],
+            wr: vec![(no, no + 4 * n), (fo, fo + 4 * n)],
+            ..Default::default()
+        };
+        let mut a2 = Access {
+            rd: vec![(fo, fo + 4 * n)],
+            wr: vec![(fo, fo + 4 * n)],
+            ..Default::default()
+        };
+        if post.is_some() {
+            for a in [&mut a1, &mut a2] {
+                a.rd.push((yo, yo + 4 * h));
+                a.rd.push((io, io + 4 * hc));
+            }
+            a2.rd.push((xo, xo + 4 * n));
+            a2.wr.push((xo, xo + 4 * n));
+        }
+        let o1 = LOp::D {
+            pipe: pipes.hca1,
+            bufs: bufs.clone(),
+            words: pw.clone(),
+            grid: (n / 1024, 1),
+            threads: 1024,
+        };
+        let o2 = LOp::D {
+            pipe: pipes.hca2,
+            bufs,
+            words: pw,
+            grid: (4, 1),
+            threads: 256,
+        };
+        return Some((at + hc + 1, vec![(o1, a1), (o2, a2)]));
+    }
+    let op = LOp::D {
+        pipe: pipes.hca,
+        bufs,
+        words: pw,
+        grid: (1, 1),
+        threads: 1024,
+    };
+    let mut a = Access {
+        rd: vec![(xo, xo + 4 * n)],
+        wr: vec![(no, no + 4 * n), (fo, fo + 4 * n)],
+        ..Default::default()
+    };
+    if post.is_some() {
+        a.rd.push((yo, yo + 4 * h));
+        a.rd.push((io, io + 4 * hc));
+        a.wr.push((xo, xo + 4 * n));
+    }
+    Some((at + hc + 1, vec![(op, a)]))
+}
+
+/// The rest of a hyper-connection read after its down projection: the SiLU of the scaled
+/// projection, the up projection's input transform, the up projection and the streams' gated mix
+/// (`Op::Ew`, `Op::Fold`, `Op::Linear`, `Op::HcPre`, from the first of `ops`) as one `lq_hcb`.
+fn hc_b(bd: &mut Build, pipes: &Pipes, ops: &[Op], byte: &dyn Fn(View) -> usize) -> Option<(usize, LOp, Access)> {
+    let [
+        Op::Ew {
+            kind: Ew::SiluScale(act),
+            a: lo,
+            b: None,
+            out: lo2,
+            n: lr,
+        },
+        Op::Fold {
+            x: fx,
+            out: f2,
+            n: fnn,
+            fold,
+        },
+        Op::Linear {
+            w,
+            w2: None,
+            n_out,
+            n_in,
+            x: lx,
+            y: gate,
+            mode: LinMode::Store,
+            ..
+        },
+        Op::HcPre {
+            gate: g2,
+            xn,
+            out,
+            n: h,
+            hc,
+        },
+        ..,
+    ] = ops
+    else {
+        return None;
+    };
+    if lo != lo2 || fx != lo || fnn != lr || lx != f2 || n_in != lr || *n_out != hc * h || g2 != gate || *lr > 1024 {
+        return None;
+    }
+    if fold.perm.is_some() || fold.regular || fold.signs.len() != *lr || !lr.is_multiple_of(fold.block) || !lr.is_multiple_of(32) {
+        return None;
+    }
+    let (code, data, sc, rb) = weight(bd, w, *n_out, *n_in)?;
+    if code == 300 {
+        return None;
+    }
+    let so = bd.cst(&fold.signs);
+    let (loo, xno, oo) = (byte(*lo), byte(*xn), byte(*out));
+    #[repr(C)]
+    struct Hcb {
+        h: u32,
+        hc: u32,
+        lr: u32,
+        kind: u32,
+        rb: u32,
+        has_scale: u32,
+        block: u32,
+        has_signs: u32,
+        fscale: f32,
+        act: f32,
+        _p: [u32; 2],
+    }
+    let op = LOp::D {
+        pipe: pipes.hcb,
+        bufs: vec![
+            (data, 0),
+            (B::C(sc.unwrap_or(0)), 1),
+            (B::A(loo), 2),
+            (B::A(xno), 3),
+            (B::A(oo), 4),
+            (B::C(so), 5),
+        ],
+        words: vec![(
+            words(&Hcb {
+                h: *h as u32,
+                hc: *hc as u32,
+                lr: *lr as u32,
+                kind: code,
+                rb: rb as u32,
+                has_scale: sc.is_some() as u32,
+                block: fold.block as u32,
+                has_signs: 1,
+                fscale: 1.0 / (fold.block as f32).sqrt(),
+                act: *act,
+                _p: [0; 2],
+            }),
+            6,
+        )],
+        grid: (h.div_ceil(8), 1),
+        threads: 256,
+    };
+    let a = Access {
+        rd: vec![(loo, loo + 4 * lr), (xno, xno + 4 * hc * h)],
+        wr: vec![(oo, oo + 4 * h)],
+        ..Default::default()
+    };
+    Some((4, op, a))
 }
 
 /// `OXINFER_LAMQ_PREFETCH=0`: no prediction of the next layer's experts (comparisons).
@@ -621,7 +920,16 @@ pub(crate) fn plan(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g:
 fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>) -> Result<LamqPlan, String> {
     let pipes = pipes(be).ok_or("its kernels did not compile")?;
     let head = m.lamq_head.as_ref().ok_or("not a pack")?;
-    let named = |n: &str| be.named_pipeline(n).ok_or_else(|| format!("no kernel {n}"));
+    let names: std::cell::RefCell<HashMap<usize, &'static str>> = Default::default();
+    let named = |n: &str| {
+        let p = be.named_pipeline(n).ok_or_else(|| format!("no kernel {n}"))?;
+        // (The kernels' names, for OXINFER_LAMQ_PROFILE: a few, leaked once a plan.)
+        names
+            .borrow_mut()
+            .entry(p as usize)
+            .or_insert_with(|| Box::leak(n.to_string().into_boxed_str()));
+        Ok(p)
+    };
     let mut bd = Build {
         be,
         consts: vec![0u8; 16],
@@ -768,6 +1076,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
             kinds,
             tabs,
             nv,
+            prefolded: false,
             cold,
             xtab: xtab0 + i * kx * XD_BYTES,
         });
@@ -783,62 +1092,231 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     }
     // Each compiled op's arena reads and writes (and caches and states), from its graph op.
     let mut acc: Vec<Access> = Vec::with_capacity(g.ops.len());
-    let mut fused = false;
+    // A linear at graph op i (with the fold before it whose output only it reads, `fold_in`'s
+    // buffers, when the kernel can take it) and the runtime LoRA update after it: one `lq_mv` (the
+    // update's `lora_down` beside the fold); `store_gated`: an `AddGated` linear stores instead
+    // (the routed experts then add theirs). The graph ops taken, or None.
+    let lin = |bd: &mut Build, ops: &mut Vec<LOp>, acc: &mut Vec<Access>, i: usize, store_gated: bool| -> Result<Option<usize>, String> {
+        let (fold, li) = match (g.ops.get(i), g.ops.get(i + 1)) {
+            (
+                Some(Op::Fold { x: fx, out, n, fold }),
+                Some(Op::Linear {
+                    x: lx,
+                    n_in,
+                    n_out,
+                    w2: None,
+                    ..
+                }),
+            ) if lx == out && n_in == n && *n_out <= 16384 && fusable(fold, *n) && fuse_on() => (Some((*fx, &**fold)), i + 1),
+            _ => (None, i),
+        };
+        let Some(Op::Linear {
+            w,
+            w2: None,
+            n_out,
+            n_in,
+            x: lx,
+            y,
+            mode,
+            ..
+        }) = g.ops.get(li)
+        else {
+            return Ok(None);
+        };
+        let lora = match (g.ops.get(li + 1), g.ops.get(li + 2)) {
+            (
+                Some(down @ Op::LoraDown { u, r, .. }),
+                Some(Op::LoraUp {
+                    bt,
+                    scale,
+                    u: u2,
+                    y: y2,
+                    r: r2,
+                    n_out: no2,
+                    ..
+                }),
+            ) if u == u2 && y == y2 && r == r2 && no2 == n_out => Some((down, *u, *r, bt, scale)),
+            _ => None,
+        };
+        let (md, gate) = match mode {
+            LinMode::Store => (0, None),
+            LinMode::Add => (1, None),
+            LinMode::AddGated(v) => (if store_gated { 3 } else { 2 }, Some(byte(*v))),
+            _ => return Err("a linear's mode".into()),
+        };
+        let mut ml = None;
+        if let Some((down, u, r, bt, scale)) = lora {
+            lower(bd, ops, down, &byte, &named, pipes, g, &rope_cs).ok_or("a LoRA update")?;
+            acc.resize(ops.len(), access(down, &byte));
+            let btb = match bt {
+                std::borrow::Cow::Borrowed(v) => bd.floats(v).ok_or("a LoRA update")?,
+                std::borrow::Cow::Owned(v) => B::C(bd.cst_owned(v)),
+            };
+            ml = Some(MvLora {
+                u: byte(u),
+                r,
+                nch: crate::gpu::decode::lora_chunks(*n_in),
+                bt: btb,
+                sc: bd.cst_u32(scale),
+            });
+        }
+        let xin = fold.map_or(byte(*lx), |(fx, _)| byte(fx));
+        mv_op_f(
+            bd,
+            ops,
+            pipes,
+            w,
+            *n_out,
+            *n_in,
+            xin,
+            byte(*y),
+            md,
+            gate,
+            None,
+            fold.map(|f| f.1),
+            ml,
+        )
+        .ok_or_else(|| format!("op {li} (linear) is not supported"))?;
+        let mut a = access(&g.ops[li], &byte);
+        a.rd[0] = (xin, xin + 4 * n_in);
+        if md == 3 {
+            // (It no longer reads its output.)
+            a.rd.retain(|r| *r != (byte(*y), byte(*y) + 4 * n_out));
+        }
+        if let Some(l) = &ml {
+            a.rd.push((l.u, l.u + 4 * l.r * l.nch));
+        }
+        acc.resize(ops.len(), a);
+        Ok(Some((li - i) + 1 + if lora.is_some() { 2 } else { 0 }))
+    };
+    // Graph ops a fused kernel took already.
+    let mut skip = 0usize;
     for (i, op) in g.ops.iter().enumerate() {
-        if std::mem::take(&mut fused) {
+        if skip > 0 {
+            skip -= 1;
             continue;
         }
-        // A fold whose output only its linear reads (`fold_in`'s buffers): the linear does it.
-        if let (
-            Op::Fold { x: fx, out, n, fold },
-            Some(Op::Linear {
-                w,
-                w2: None,
-                n_out,
-                n_in,
-                x: lx,
-                y,
-                mode,
-                ..
-            }),
-        ) = (op, g.ops.get(i + 1))
-            && lx == out
-            && n_in == n
-            && *n_out <= 16384
-            && fusable(fold, *n)
-            && fuse_on()
+        // The hyper-connection read's halves (`lq_hca`, `lq_hcb`).
+        if fuse_hc_on() {
+            if let Some((used, lops)) = hc_a(&mut bd, pipes, &g.ops[i..], &byte) {
+                for (o, a) in lops {
+                    ops.push(o);
+                    acc.push(a);
+                }
+                skip = used - 1;
+                continue;
+            }
+            if let Some((used, op, a)) = hc_b(&mut bd, pipes, &g.ops[i..], &byte) {
+                ops.push(op);
+                acc.push(a);
+                skip = used - 1;
+                continue;
+            }
+        }
+        // The routed experts' placeholder: the gated shared expert's down projection after it
+        // goes before it, stored (it needs no routing: it runs while the host prepares the
+        // experts), and the experts add their sum.
+        if let Op::Experts(ex) = op
+            && ex.gate.is_empty()
+            && !ex.add
+            && let Some(used) = {
+                let ahead = match g.ops.get(i + 1) {
+                    Some(Op::Fold { .. }) => g.ops.get(i + 2),
+                    o => o,
+                };
+                match ahead {
+                    Some(Op::Linear {
+                        y,
+                        mode: LinMode::AddGated(_),
+                        n_out,
+                        ..
+                    }) if *y == ex.y && *n_out == ex.h && shared_first_on() => lin(&mut bd, &mut ops, &mut acc, i + 1, true)?,
+                    _ => None,
+                }
+            }
         {
-            let (md, gate) = match mode {
-                LinMode::Store => (0, None),
-                LinMode::Add => (1, None),
-                LinMode::AddGated(v) => (2, Some(byte(*v))),
-                _ => return Err("a linear's mode".into()),
-            };
-            mv_op_f(
-                &mut bd,
-                &mut ops,
-                pipes,
-                w,
-                *n_out,
-                *n_in,
-                byte(*fx),
-                byte(*y),
-                md,
-                gate,
-                None,
-                Some(fold),
-            )
-            .ok_or_else(|| format!("op {} (linear) is not supported", i + 1))?;
-            let mut a = access(&g.ops[i + 1], &byte);
-            a.rd[0] = (byte(*fx), byte(*fx) + 4 * n);
-            acc.resize(ops.len(), a);
-            fused = true;
+            let li = unit_of(i).ok_or("experts outside a layer")?;
+            let xi = layers.iter().position(|l| l.layer == li).ok_or("experts of an unknown layer")?;
+            if ex.k != layers[xi].k || ex.h != layers[xi].h {
+                return Err("experts' shape".into());
+            }
+            ops.push(LOp::Experts {
+                i: xi,
+                x: byte(ex.x),
+                sel: byte(ex.sel),
+                y: byte(ex.y),
+                add: true,
+            });
+            acc.push(Access::default());
+            skip = used;
+            continue;
+        }
+        if let Some(used) = lin(&mut bd, &mut ops, &mut acc, i, false)? {
+            skip = used - 1;
             continue;
         }
         lower(&mut bd, &mut ops, op, &byte, &named, pipes, g, &rope_cs)
             .ok_or_else(|| format!("op {i} ({}) is not supported", op_name(op)))?;
         let a = access(op, &byte);
         acc.resize(ops.len(), a);
+        // The routing's own ops: the router's matvec, the shared expert gate's, the top k.
+        if let Op::Route {
+            x,
+            n_exp,
+            h,
+            k,
+            logits,
+            sel,
+            gate,
+            ..
+        } = op
+        {
+            let n = ops.len();
+            let (xr, lg) = ((byte(*x), byte(*x) + 4 * h), byte(*logits));
+            let mvs = if gate.is_some() { 2 } else { 1 };
+            acc[n - 2 - mvs] = Access {
+                rd: vec![xr],
+                wr: vec![(lg, lg + 4 * n_exp)],
+                ..Default::default()
+            };
+            if gate.is_some() {
+                acc[n - 3] = Access {
+                    rd: vec![xr],
+                    wr: vec![(lg + 4 * n_exp, lg + 4 * n_exp + 4)],
+                    ..Default::default()
+                };
+            }
+            acc[n - 2] = Access {
+                rd: vec![(lg, lg + 4 * (n_exp + 1))],
+                wr: vec![(byte(*sel), byte(*sel) + 8 * k)],
+                ..Default::default()
+            };
+        }
+        // The routed experts' input transform (it needs no routing): before the routing's mark.
+        if let Op::Route { x, h, .. } = op
+            && let Some(li) = unit_of(i)
+            && let Some(xi) = layers.iter().position(|l| l.layer == li)
+            && layers[xi].h == *h
+            && matches!(ops.pop(), Some(LOp::RouteDone))
+        {
+            acc.pop();
+            let (xo, xr) = (byte(*x), xs[0]);
+            ops.push(LOp::D {
+                pipe: pipes.fold,
+                bufs: vec![(B::A(xo), 0), (B::A(xr), 1), (B::C(layers[xi].signs), 2)],
+                words: vec![(vec![*h as u32, *h as u32, 1, (1.0 / (*h as f32).sqrt()).to_bits()], 3)],
+                grid: (1, 1),
+                threads: (h / 2).min(1024),
+            });
+            acc.push(Access {
+                rd: vec![(xo, xo + 4 * h)],
+                wr: vec![(xr, xr + 4 * h)],
+                ..Default::default()
+            });
+            ops.push(LOp::RouteDone);
+            acc.push(Access::default());
+            layers[xi].prefolded = true;
+        }
         // The next MoE layer's experts predicted from this one's input (its router over it),
         // before the routing's mark: the host reads them ahead (`prefetch_experts`).
         if let Op::Route { x, h, k, .. } = op
@@ -879,7 +1357,6 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
             )
             .ok_or("the next layer's router")?;
             let topk = named("dec_topk")?;
-            ops.push(LOp::Barrier);
             ops.push(LOp::D {
                 pipe: topk,
                 bufs: vec![(B::A(plog), 0), (B::A(ps), 1), (B::A(plog), 3)],
@@ -888,12 +1365,18 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
                 threads: nx.n.next_multiple_of(32),
             });
             ops.push(LOp::RouteDone);
-            let pa = Access {
-                rd: vec![(byte(*x), byte(*x) + 4 * h), (plog, plog + 4 * nx.n)],
-                wr: vec![(plog, plog + 4 * nx.n), (ps, ps + 8 * k)],
+            let n = ops.len();
+            acc.resize(n, Access::default());
+            acc[n - 3] = Access {
+                rd: vec![(byte(*x), byte(*x) + 4 * h)],
+                wr: vec![(plog, plog + 4 * nx.n)],
                 ..Default::default()
             };
-            acc.resize(ops.len(), pa);
+            acc[n - 2] = Access {
+                rd: vec![(plog, plog + 4 * nx.n)],
+                wr: vec![(ps, ps + 8 * k)],
+                ..Default::default()
+            };
             pred[xi] = Some(ps);
         }
         if let Op::Experts(ex) = op {
@@ -1032,6 +1515,22 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
         ev_ready,
         ev_next: std::sync::atomic::AtomicU64::new(1),
         xorder,
+        names: {
+            let mut m = names.into_inner();
+            for (p, n) in [
+                (pipes.mv, "lq_mv"),
+                (pipes.mv2, "lq_mv2"),
+                (pipes.mvt[0], "lq_mvt"),
+                (pipes.fold, "lq_fold"),
+                (pipes.hca, "lq_hca"),
+                (pipes.hcb, "lq_hcb"),
+                (pipes.hca1, "lq_hca1"),
+                (pipes.hca2, "lq_hca2"),
+            ] {
+                m.insert(p as usize, n);
+            }
+            m
+        },
     })
 }
 
@@ -1224,39 +1723,65 @@ fn access(op: &Op, byte: &dyn Fn(View) -> usize) -> Access {
     a
 }
 
-/// `ops` with a [`LOp::Barrier`] before every op that reads what an op since the last barrier
-/// wrote, or writes what one read or wrote (`acc[i]`: op i's access); the routing marks and the
-/// experts start command buffers (and put barriers between their own dispatches).
+/// `ops` reordered into stages with a [`LOp::Barrier`] between them (`acc[i]`: op i's access):
+/// each op goes to the stage after the last one holding an op it depends on (it reads what that
+/// one writes, writes what it reads or writes, or shares a cache or state with it), in the ops'
+/// order within a stage. The routing marks, the experts and explicit barriers bound the
+/// reordering (they start command buffers or order things themselves).
 fn with_barriers(ops: Vec<LOp>, acc: &[Access]) -> Vec<LOp> {
     let hit = |a: &[(usize, usize)], b: &[(usize, usize)]| a.iter().any(|x| b.iter().any(|y| x.0 < y.1 && y.0 < x.1));
-    let mut out = Vec::with_capacity(ops.len() * 3 / 2);
-    let mut now = Access::default();
-    let clear = |n: &mut Access| {
-        n.rd.clear();
-        n.wr.clear();
-        n.kv.clear();
-        n.st.clear();
+    let dep = |i: &Access, j: &Access| {
+        hit(&i.wr, &j.rd)
+            || hit(&i.wr, &j.wr)
+            || hit(&i.rd, &j.wr)
+            || i.kv.iter().any(|k| j.kv.contains(k))
+            || i.st.iter().any(|s| j.st.contains(s))
     };
-    for (op, a) in ops.into_iter().zip(acc) {
+    let mut out = Vec::with_capacity(ops.len() * 3 / 2);
+    let mut seg: Vec<(LOp, usize)> = Vec::new();
+    let flush = |seg: &mut Vec<(LOp, usize)>, out: &mut Vec<LOp>| {
+        let mut lvl: Vec<usize> = Vec::with_capacity(seg.len());
+        for j in 0..seg.len() {
+            let mut l = 0;
+            for i in 0..j {
+                if lvl[i] + 1 > l && dep(&acc[seg[i].1], &acc[seg[j].1]) {
+                    l = lvl[i] + 1;
+                }
+            }
+            lvl.push(l);
+        }
+        let top = lvl.iter().copied().max().unwrap_or(0);
+        let mut taken: Vec<Option<LOp>> = seg.drain(..).map(|(o, _)| Some(o)).collect();
+        for l in 0..=top {
+            if l > 0 {
+                out.push(LOp::Barrier);
+            }
+            for (j, o) in taken.iter_mut().enumerate() {
+                if lvl[j] == l {
+                    out.push(o.take().unwrap());
+                }
+            }
+        }
+    };
+    for (i, op) in ops.into_iter().enumerate() {
         if matches!(op, LOp::RouteDone | LOp::Experts { .. } | LOp::Barrier) {
-            clear(&mut now);
-            out.push(op);
+            if !seg.is_empty() {
+                flush(&mut seg, &mut out);
+                // (What follows a stage of its own waits for it.)
+                if matches!(op, LOp::Barrier) {
+                    out.push(op);
+                    continue;
+                }
+            }
+            if !matches!(op, LOp::Barrier) {
+                out.push(op);
+            }
             continue;
         }
-        let conflict = hit(&a.rd, &now.wr)
-            || hit(&a.wr, &now.wr)
-            || hit(&a.wr, &now.rd)
-            || a.kv.iter().any(|k| now.kv.contains(k))
-            || a.st.iter().any(|s| now.st.contains(s));
-        if conflict {
-            out.push(LOp::Barrier);
-            clear(&mut now);
-        }
-        now.rd.extend_from_slice(&a.rd);
-        now.wr.extend_from_slice(&a.wr);
-        now.kv.extend_from_slice(&a.kv);
-        now.st.extend_from_slice(&a.st);
-        out.push(op);
+        seg.push((op, i));
+    }
+    if !seg.is_empty() {
+        flush(&mut seg, &mut out);
     }
     out
 }
@@ -1341,7 +1866,7 @@ fn mv_op(
     gate: Option<usize>,
     idx: Option<usize>,
 ) -> Option<()> {
-    mv_op_f(bd, ops, pipes, w, n_out, n_in, x, y, mode, gate, idx, None)
+    mv_op_f(bd, ops, pipes, w, n_out, n_in, x, y, mode, gate, idx, None, None)
 }
 
 /// [`mv_op`] with the input transform `fold` of the weight done in the kernel (x: its input).
@@ -1359,10 +1884,143 @@ fn mv_op_f(
     gate: Option<usize>,
     idx: Option<usize>,
     fold: Option<&crate::hadamard::Fold>,
+    lora: Option<MvLora>,
 ) -> Option<()> {
     if !n_in.is_multiple_of(32) {
         return None;
     }
+    let (code, data, sc, rb) = weight(bd, w, n_out, n_in)?;
+    let fd = match fold {
+        Some(f) => {
+            if !fusable(f, n_in) {
+                return None;
+            }
+            let signs = if f.signs.is_empty() { 0 } else { bd.cst(&f.signs) };
+            Some((signs, f.block, !f.signs.is_empty(), 1.0 / (f.block as f32).sqrt()))
+        }
+        None => None,
+    };
+    // SIMD-groups a row (enough threadgroups for short matrices, a group of 8 weights a lane at
+    // least) and rows a SIMD-group (tall matrices: fewer threadgroups, each staging its input).
+    let ks = match n_out {
+        0..=512 => 8,
+        513..=2048 => 4,
+        2049..=4096 => 2,
+        _ => 1,
+    }
+    .min((n_in / 256).max(1));
+    let nr = if n_out >= 8192 && n_in >= 1024 { 2 } else { 1 };
+    #[repr(C)]
+    struct Mvp {
+        n_out: u32,
+        n_in: u32,
+        kind: u32,
+        mode: u32,
+        rb: u32,
+        has_idx: u32,
+        has_scale: u32,
+        ks: u32,
+        fold: u32,
+        block: u32,
+        has_signs: u32,
+        fscale: f32,
+        lr: u32,
+        lnch: u32,
+        _p: [u32; 2],
+    }
+    // (The LoRA update's buffers: its partial sums, B transposed, strength ids, strengths.)
+    let (lr, lnch, lbufs) = match &lora {
+        Some(l) => (
+            l.r as u32,
+            l.nch as u32,
+            vec![(B::A(l.u), 8), (l.bt, 9), (B::C(l.sc), 10), (B::A(usize::MAX), 11)],
+        ),
+        None => (0, 0, vec![(B::A(y), 8), (B::A(y), 9), (B::C(0), 10), (B::A(usize::MAX), 11)]),
+    };
+    // Tall matrices without a fused transform: the table in threadgroup memory (table lookups
+    // from there; a trellis matrix of 8192 x 2048: 77 -> 38 us on an M3 Ultra, `lq_mv_bench`).
+    if fd.is_none() && idx.is_none() && n_out >= 2048 && (code <= 4 || n_out >= 4096) || idx.is_some() && code < 200 {
+        ops.push(LOp::D {
+            pipe: pipes.mvt[0],
+            bufs: vec![
+                (data, 0),
+                (B::C(sc.unwrap_or(0)), 1),
+                (B::A(x), 2),
+                (B::A(y), 3),
+                (B::A(gate.unwrap_or(y)), 5),
+                (B::C(idx.unwrap_or(0)), 6),
+            ]
+            .into_iter()
+            .chain(lbufs.iter().copied())
+            .collect(),
+            words: vec![(
+                words(&Mvp {
+                    n_out: n_out as u32,
+                    n_in: n_in as u32,
+                    kind: code,
+                    mode,
+                    rb: rb as u32,
+                    has_idx: idx.is_some() as u32,
+                    has_scale: sc.is_some() as u32,
+                    ks: 1,
+                    fold: 0,
+                    block: 0,
+                    has_signs: 0,
+                    fscale: 1.0,
+                    lr,
+                    lnch,
+                    _p: [0; 2],
+                }),
+                4,
+            )],
+            grid: (n_out.div_ceil(8), 1),
+            threads: 256,
+        });
+        return Some(());
+    }
+    ops.push(LOp::D {
+        pipe: if nr == 2 { pipes.mv2 } else { pipes.mv },
+        bufs: vec![
+            (data, 0),
+            (B::C(sc.unwrap_or(0)), 1),
+            (B::A(x), 2),
+            (B::A(y), 3),
+            (B::A(gate.unwrap_or(y)), 5),
+            (B::C(idx.unwrap_or(0)), 6),
+            (B::C(fd.map_or(0, |f| f.0)), 7),
+        ]
+        .into_iter()
+        .chain(lbufs.iter().copied())
+        .collect(),
+        words: vec![(
+            words(&Mvp {
+                n_out: n_out as u32,
+                n_in: n_in as u32,
+                kind: code,
+                mode,
+                rb: rb as u32,
+                has_idx: idx.is_some() as u32,
+                has_scale: sc.is_some() as u32,
+                ks: ks as u32,
+                fold: fd.is_some() as u32,
+                block: fd.map_or(0, |f| f.1 as u32),
+                has_signs: fd.is_some_and(|f| f.2) as u32,
+                fscale: fd.map_or(1.0, |f| f.3),
+                lr,
+                lnch,
+                _p: [0; 2],
+            }),
+            4,
+        )],
+        grid: (n_out.div_ceil(8 / ks * nr), 1),
+        threads: 256,
+    });
+    Some(())
+}
+
+/// A weight as `lq_mv` reads it: its kind's code, its data (in place), its row scales then table in
+/// the constants (table-code kinds), its row bytes. None: a format the kernels do not take.
+fn weight(bd: &mut Build, w: &WeightRef, n_out: usize, n_in: usize) -> Option<(u32, B, Option<usize>, usize)> {
     let (kind, data, sc) = match w {
         WeightRef::Bf16(v) => {
             if v.len() != n_out * n_in {
@@ -1404,109 +2062,18 @@ fn mv_op_f(
         GgmlType::F32 => 4 * n_in,
         k => k.row_bytes(n_in),
     };
-    // The fused input transform: its signs, block and scale.
-    let fd = match fold {
-        Some(f) => {
-            if !fusable(f, n_in) {
-                return None;
-            }
-            let signs = if f.signs.is_empty() { 0 } else { bd.cst(&f.signs) };
-            Some((signs, f.block, !f.signs.is_empty(), 1.0 / (f.block as f32).sqrt()))
-        }
-        None => None,
-    };
-    // SIMD-groups a row (enough threadgroups for short matrices, a group of 8 weights a lane at
-    // least) and rows a SIMD-group (tall matrices: fewer threadgroups, each staging its input).
-    let ks = match n_out {
-        0..=512 => 8,
-        513..=2048 => 4,
-        2049..=4096 => 2,
-        _ => 1,
-    }
-    .min((n_in / 256).max(1));
-    let nr = if n_out >= 8192 && n_in >= 1024 { 2 } else { 1 };
-    #[repr(C)]
-    struct Mvp {
-        n_out: u32,
-        n_in: u32,
-        kind: u32,
-        mode: u32,
-        rb: u32,
-        has_idx: u32,
-        has_scale: u32,
-        ks: u32,
-        fold: u32,
-        block: u32,
-        has_signs: u32,
-        fscale: f32,
-    }
-    // Tall matrices without a fused transform: the table in threadgroup memory (table lookups
-    // from there; a trellis matrix of 8192 x 2048: 77 -> 38 us on an M3 Ultra, `lq_mv_bench`).
-    if fd.is_none() && idx.is_none() && n_out >= 2048 && (code <= 4 || n_out >= 4096) || idx.is_some() && code < 200 {
-        ops.push(LOp::D {
-            pipe: pipes.mvt[0],
-            bufs: vec![
-                (data, 0),
-                (B::C(sc.unwrap_or(0)), 1),
-                (B::A(x), 2),
-                (B::A(y), 3),
-                (B::A(gate.unwrap_or(y)), 5),
-                (B::C(idx.unwrap_or(0)), 6),
-            ],
-            words: vec![(
-                words(&Mvp {
-                    n_out: n_out as u32,
-                    n_in: n_in as u32,
-                    kind: code,
-                    mode,
-                    rb: rb as u32,
-                    has_idx: idx.is_some() as u32,
-                    has_scale: sc.is_some() as u32,
-                    ks: 1,
-                    fold: 0,
-                    block: 0,
-                    has_signs: 0,
-                    fscale: 1.0,
-                }),
-                4,
-            )],
-            grid: (n_out.div_ceil(8), 1),
-            threads: 256,
-        });
-        return Some(());
-    }
-    ops.push(LOp::D {
-        pipe: if nr == 2 { pipes.mv2 } else { pipes.mv },
-        bufs: vec![
-            (data, 0),
-            (B::C(sc.unwrap_or(0)), 1),
-            (B::A(x), 2),
-            (B::A(y), 3),
-            (B::A(gate.unwrap_or(y)), 5),
-            (B::C(idx.unwrap_or(0)), 6),
-            (B::C(fd.map_or(0, |f| f.0)), 7),
-        ],
-        words: vec![(
-            words(&Mvp {
-                n_out: n_out as u32,
-                n_in: n_in as u32,
-                kind: code,
-                mode,
-                rb: rb as u32,
-                has_idx: idx.is_some() as u32,
-                has_scale: sc.is_some() as u32,
-                ks: ks as u32,
-                fold: fd.is_some() as u32,
-                block: fd.map_or(0, |f| f.1 as u32),
-                has_signs: fd.is_some_and(|f| f.2) as u32,
-                fscale: fd.map_or(1.0, |f| f.3),
-            }),
-            4,
-        )],
-        grid: (n_out.div_ceil(8 / ks * nr), 1),
-        threads: 256,
-    });
-    Some(())
+    Some((code, data, sc, rb))
+}
+
+/// A runtime LoRA update added by `lq_mv` itself (the graph's `Op::LoraUp` after the linear): the
+/// arena offset of `lora_down`'s partial sums, rank, chunks, B transposed, the strength ids.
+#[derive(Clone, Copy)]
+struct MvLora {
+    u: usize,
+    r: usize,
+    nch: usize,
+    bt: B,
+    sc: usize,
 }
 
 /// Whether `lq_mv` can take fold `f` of an `n_in`-wide input itself (in its threadgroup memory).
@@ -1968,7 +2535,6 @@ fn lower(
                     None,
                 )?;
             }
-            ops.push(LOp::Barrier);
             ops.push(LOp::D {
                 pipe: p("dec_topk")?,
                 bufs: vec![(a(*logits), 0), (a(*sel), 1), (a(*logits), 3)],
@@ -2341,7 +2907,8 @@ impl LamqPlan {
             tables: self.tables,
             xs: self.xs,
         };
-        encode_experts(e, self.pipes, &xb, (lx.h, lx.inter, lx.k), lx.signs, lx.nv, lx.xtab, x, y, add);
+        let signs = if lx.prefolded { None } else { Some(lx.signs) };
+        encode_experts(e, self.pipes, &xb, (lx.h, lx.inter, lx.k), signs, lx.nv, lx.xtab, x, y, add);
     }
 
     /// Reads the cold entries `need` (slot, expert, bytes) of layer `l` into their cache slots, in
@@ -2352,21 +2919,28 @@ impl LamqPlan {
         };
         let ok = AtomicUsize::new(0);
         let (cbase, slot) = (c.base, c.slot);
+        // Pieces of READ_PIECE bytes, all of them in parallel (a layer's few entries would keep
+        // most threads idle: memory copies from the page cache).
+        let pieces: Vec<(usize, usize, usize, usize)> = need
+            .iter()
+            .flat_map(|&(s, x, n)| (0..n.div_ceil(READ_PIECE)).map(move |p| (s, x, p * READ_PIECE, READ_PIECE.min(n - p * READ_PIECE))))
+            .collect();
         let run = |i: usize| {
-            let (s, x, n) = need[i];
-            // SAFETY: each read fills its own slot of the cache buffer, which no command buffer
-            // in flight reads (`claim` keeps the slots of the experts the device may be running).
-            let buf = unsafe { std::slice::from_raw_parts_mut((cbase + s * slot) as *mut u8, n) };
-            if store.read_entry(l, x, buf).is_ok() {
+            let (s, x, at, n) = pieces[i];
+            // SAFETY: each read fills its own part of a slot of the cache buffer, which no command
+            // buffer in flight reads (`claim` keeps the slots of the experts the device may be
+            // running).
+            let buf = unsafe { std::slice::from_raw_parts_mut((cbase + s * slot + at) as *mut u8, n) };
+            if store.read_entry_at(l, x, at, buf).is_ok() {
                 ok.fetch_add(1, Ordering::Relaxed);
             }
         };
-        if need.len() == 1 {
+        if pieces.len() == 1 {
             run(0);
         } else {
-            crate::pool::run(need.len(), &run);
+            crate::pool::run(pieces.len(), &run);
         }
-        if ok.load(Ordering::Relaxed) == need.len() {
+        if ok.load(Ordering::Relaxed) == pieces.len() {
             return true;
         }
         // (Leave no slot claiming what it does not hold.)
@@ -2546,6 +3120,9 @@ impl DecodePlan for LamqPlan {
             res.push(c.buf);
         }
         let trace = trace();
+        let profile = std::env::var_os("OXINFER_LAMQ_PROFILE").is_some();
+        let mut prof: HashMap<String, (f64, usize)> = HashMap::new();
+        let mut stage: Vec<String> = Vec::new();
         let t0 = std::time::Instant::now();
         let (mut t_wait, mut t_prep) = (0f64, 0f64);
         // The step's event values: routing j done (`ev_route`), experts j ready (`ev_ready`).
@@ -2622,8 +3199,57 @@ impl DecodePlan for LamqPlan {
                         let e = FastEnc { enc, f };
                         e.use_resources(&res);
                         self.encode_experts(&e, &self.layers[*i], *x, *y, *add);
+                        if profile {
+                            (f.void)(enc, f.s_end);
+                            (f.void)(cb, f.s_commit);
+                            (f.void)(cb, f.s_wait);
+                            let time: unsafe extern "C" fn(Id, super::Sel) -> f64 = be.o.msg_send();
+                            let gt = time(cb, be.o.sel(c"GPUEndTime")) - time(cb, be.o.sel(c"GPUStartTime"));
+                            let e = prof.entry("experts (with the wait for the host)".into()).or_insert((0.0, 0));
+                            e.0 += gt;
+                            e.1 += 1;
+                            cbs.push(cb);
+                            cb = (f.msg0)(be.queue, f.s_cb);
+                            enc = new_enc(cb);
+                        }
                     }
-                    op => self.encode(&FastEnc { enc, f }, op, st, s.pos, s.rope_cs),
+                    LOp::Barrier if profile => {
+                        // Each stage in a command buffer of its own, timed by its ops' kernels.
+                        (f.void)(enc, f.s_end);
+                        (f.void)(cb, f.s_commit);
+                        (f.void)(cb, f.s_wait);
+                        let time: unsafe extern "C" fn(Id, super::Sel) -> f64 = be.o.msg_send();
+                        let gt = time(cb, be.o.sel(c"GPUEndTime")) - time(cb, be.o.sel(c"GPUStartTime"));
+                        stage.sort_unstable();
+                        stage.dedup();
+                        let e = prof.entry(stage.join("+")).or_insert((0.0, 0));
+                        e.0 += gt;
+                        e.1 += 1;
+                        stage.clear();
+                        cbs.push(cb);
+                        cb = (f.msg0)(be.queue, f.s_cb);
+                        enc = new_enc(cb);
+                    }
+                    op => {
+                        if profile {
+                            stage.push(match op {
+                                LOp::D { pipe, words, .. } => {
+                                    let n = self.names.get(&(*pipe as usize)).copied().unwrap_or("?");
+                                    if n.starts_with("lq_mv") {
+                                        format!("{n}({}x{})", words[0].0[0], words[0].0[1])
+                                    } else {
+                                        n.to_string()
+                                    }
+                                }
+                                LOp::QkRope { .. } => "qk_rope".into(),
+                                LOp::QsaKey { .. } => "qsa_key".into(),
+                                LOp::QsaSel { .. } => "qsa_sel".into(),
+                                LOp::Attn { .. } => "attn".into(),
+                                _ => "?".into(),
+                            });
+                        }
+                        self.encode(&FastEnc { enc, f }, op, st, s.pos, s.rope_cs)
+                    }
                 }
             }
             if s.logits.is_some() {
@@ -2672,6 +3298,15 @@ impl DecodePlan for LamqPlan {
                     cache.as_ref().map_or(0, |c| c.pf_reads),
                     cache.as_ref().map_or(0, |c| c.pf_used),
                 );
+            }
+            if profile {
+                let mut v: Vec<_> = prof.iter().collect();
+                v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+                let tot: f64 = v.iter().map(|x| x.1.0).sum();
+                eprintln!("[lamq profile, step {}: {:.2} ms in stages]", s.pos, tot * 1e3);
+                for (n, (t, c)) in v.iter().take(25) {
+                    eprintln!("  {:8.3} ms {c:5} {:6.1} us  {n}", t * 1e3, t * 1e6 / *c as f64);
+                }
             }
             (be.sels.pool_pop)(pool);
             ok
@@ -2939,6 +3574,7 @@ mod tests {
                         gate_at,
                         idx_at,
                         Some(fo),
+                        None,
                     )
                     .unwrap(),
                     _ => mv_op(
@@ -3175,7 +3811,7 @@ mod tests {
             let enc = (f.enc_type)(cb, f.s_enc_type, 1);
             let e = FastEnc { enc, f: &f };
             e.use_resources(&[wb]);
-            encode_experts(&e, pipes, &xb, (h, mi, k), 0, true, xtab, xo, yo, false);
+            encode_experts(&e, pipes, &xb, (h, mi, k), Some(0), true, xtab, xo, yo, false);
             (f.void)(enc, f.s_end);
             (f.void)(cb, f.s_commit);
             (f.void)(cb, f.s_wait);
@@ -3207,6 +3843,42 @@ mod tests {
             (seed >> 33) as u32
         };
         let time: unsafe extern "C" fn(Id, super::super::Sel) -> f64 = be.o.msg_send();
+        // A chain of small dispatches (folds of 2048 values, one threadgroup each): with a barrier
+        // between them, and without.
+        {
+            let ab = new_buffer(be, 1 << 20).unwrap();
+            let cst = new_buffer(be, 1 << 16).unwrap();
+            for (barrier, tgs) in [(true, 1usize), (false, 1), (true, 64), (false, 64)] {
+                let reps = 500;
+                let t = unsafe {
+                    let cb = (f.msg0)(be.queue, f.s_cb);
+                    let enc = (f.enc_type)(cb, f.s_enc_type, 1);
+                    let e = FastEnc { enc, f: &f };
+                    for i in 0..reps {
+                        e.pipe(pipes.fold);
+                        e.buf(ab, (i % 2) * 8192 * 64, 0);
+                        e.buf(ab, ((i + 1) % 2) * 8192 * 64 + 4096, 1);
+                        e.buf(cst, 0, 2);
+                        e.bytes_slice(
+                            std::slice::from_raw_parts([2048u32 * tgs as u32, 2048, 0, 0x3d000000].as_ptr() as *const f32, 4),
+                            3,
+                        );
+                        e.dispatch((tgs, 1), 1024);
+                        if barrier {
+                            e.barrier();
+                        }
+                    }
+                    (f.void)(enc, f.s_end);
+                    (f.void)(cb, f.s_commit);
+                    (f.void)(cb, f.s_wait);
+                    time(cb, be.o.sel(c"GPUEndTime")) - time(cb, be.o.sel(c"GPUStartTime"))
+                };
+                eprintln!(
+                    "chain of folds ({tgs} threadgroups), barriers {barrier}: {:.2} us each",
+                    t / reps as f64 * 1e6
+                );
+            }
+        }
         for (kind, n_out, n_in) in [
             (GgmlType::RTR4, 8192, 2048),
             (GgmlType::LM5, 8192, 2048),
