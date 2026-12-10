@@ -267,7 +267,8 @@ LQ_MVT(lq_mvt4, 4)
 LQ_MVT(lq_mvt8, 8)
 
 // ---- A folded weight's input transform (`hadamard::Fold::apply`, no permutation): out = H (D x)
-// over blocks of `block` (<= 8192) values, a threadgroup a block; `scale` = 1 / sqrt(block).
+// over blocks of `block` (<= 8192) values, a threadgroup a block; `scale` = 1 / sqrt(block);
+// `has_signs` 2: the signs of one block for every block (rows of tokens).
 struct FP { uint n; uint block; uint has_signs; float scale; };
 kernel void lq_fold(device const float* x [[buffer(0)]], device float* out [[buffer(1)]], device const float* signs [[buffer(2)]],
                     constant FP& p [[buffer(3)]], uint tg [[threadgroup_position_in_grid]],
@@ -276,7 +277,7 @@ kernel void lq_fold(device const float* x [[buffer(0)]], device float* out [[buf
     uint b0 = tg * p.block;
     for (uint i = tid; i < p.block; i += nt) {
         float a = x[b0 + i];
-        v[i] = p.has_signs != 0u ? a * signs[b0 + i] : a;
+        v[i] = p.has_signs != 0u ? a * signs[p.has_signs == 2u ? i : b0 + i] : a;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     lq_fwht(v, p.block, tid, nt);
@@ -606,4 +607,85 @@ kernel void lq_hca2(device float* xw [[buffer(0)]], device const float* y [[buff
             xw[e] += y[e - s * p.h] * g;
         }
     }
+}
+
+// ---- The routed experts of a prompt pass (lamq_metal.rs `experts_prompt`): the (expert, token)
+// pairs of a layer grouped by expert, a descriptor per pair (the expert's, `XD`).
+// The 8 table values (no scale) of group g of a row of kind k (a table-code kind).
+template <typename TT>
+inline void lq_dec8(uint k, LqRow rw, uint rb, uint n, TT tab, uint g, thread float* w) {
+    if (k <= 4u) {
+        ulong v = lq_rd(rw.w, rw.boff, (n - 8u - 8u * g) * k, rb * 8u);
+        for (uint u = 0; u < 8u; u++) w[u] = tab[uint(v >> ((7u - u) * k)) & 4095u];
+    } else {
+        uint b = k - 100u, mask = (1u << b) - 1u;
+        ulong v = lq_rd(rw.w, rw.boff, 8u * b * g, rb * 8u);
+        for (uint u = 0; u < 8u; u++) w[u] = tab[uint(v >> (b * u)) & mask];
+    }
+}
+
+// out[p, r] = scale_r * (row r of side `side` (0 gate/up, 1 down) of pair p's expert . x of pair
+// p) for the pairs of a tile (up to 8 consecutive pairs of one expert: `tiles` holds the first
+// pair and the count): each row's codes decoded once for the tile's pairs. x of pair p: row
+// `ptok[p]` of x (by_pair 0) or row p (1). Grid (n_out / 32, tiles), 256 threads, 4 rows a
+// SIMD-group; the expert's table in threadgroup memory. Table-code kinds only.
+struct PG { uint n_out; uint n_in; uint side; uint by_pair; };
+kernel void lq_pgemm(device const XD* xd [[buffer(0)]], device const float* tabs [[buffer(1)]], device const float* x [[buffer(2)]],
+                     device float* out [[buffer(3)]], constant PG& p [[buffer(4)]], device const uint* tiles [[buffer(5)]],
+                     device const uint* ptok [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tt[4096];
+    const uint p0 = tiles[2 * tg.y], cnt = tiles[2 * tg.y + 1];
+    device const XD& e = xd[p0];
+    const uint k = p.side == 0u ? e.gk : e.dk;
+    device const uchar* q = p.side == 0u ? e.gq : e.dq;
+    device const uchar* scl = p.side == 0u ? e.gs : e.ds;
+    device const float* tab = tabs + (p.side == 0u ? e.gt : e.dt);
+    uint tl = k <= 4u ? 4096u : (1u << (k - 100u));
+    for (uint i = tid; i < tl; i += 256u) tt[i] = tab[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n = p.n_in, rb = lq_row_bytes(k, n);
+    device const float* xs[8];
+    for (uint c = 0; c < 8u; c++) {
+        uint pc = p0 + min(c, cnt - 1u);
+        xs[c] = x + (ulong)(p.by_pair != 0u ? pc : ptok[pc]) * n;
+    }
+    for (uint j = 0; j < 4u; j++) {
+        uint r = (tg.x * 8u + sg) * 4u + j;
+        if (r >= p.n_out) break;
+        LqRow rw = lq_row(q + (ulong)r * rb);
+        float acc[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        for (uint g = lane; g < n / 8u; g += 32u) {
+            float w[8];
+            lq_dec8(k, rw, rb, n, (threadgroup const float*)tt, g, w);
+            float4 wa = float4(w[0], w[1], w[2], w[3]), wb = float4(w[4], w[5], w[6], w[7]);
+            for (uint c = 0; c < 8u; c++) {
+                if (c >= cnt) break;
+                acc[c] += dot(wa, lq_ld4(xs[c] + 8u * g)) + dot(wb, lq_ld4(xs[c] + 8u * g + 4u));
+            }
+        }
+        float s = lq_f16u(scl + 2ul * r);
+        for (uint c = 0; c < 8u; c++) {
+            float d = simd_sum(acc[c]);
+            if (lane == 0u && c < cnt) out[(ulong)(p0 + c) * p.n_out + r] = d * s;
+        }
+    }
+}
+
+// y[t] += sum over token t's pairs (`tp`: k pair indices, in ascending expert order, then their k
+// routing weights) of w d[pair] (`h` values a row): grid (h / 256, tokens).
+struct PC { uint h; uint k; uint _p0; uint _p1; };
+kernel void lq_pcomb(device const float* d [[buffer(0)]], device float* y [[buffer(1)]], device const uint* tp [[buffer(2)]],
+                     constant PC& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+    uint i = gid.x, t = gid.y;
+    if (i >= p.h) return;
+    device const uint* l = tp + (ulong)t * 2u * p.k;
+    float acc = y[(ulong)t * p.h + i];
+    for (uint j = 0; j < p.k; j++) {
+        uint pr = l[j];
+        if (pr == 0xffffffffu) continue;
+        acc += as_type<float>(l[p.k + j]) * d[(ulong)pr * p.h + i];
+    }
+    y[(ulong)t * p.h + i] = acc;
 }

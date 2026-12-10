@@ -30,8 +30,8 @@ use crate::ggml::GgmlType;
 use crate::gpu::WeightRef;
 use crate::gpu::decode::{DecodePlan, Ew, Graph, LinMode, Op, Slot, Step, View};
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const SRC: &str = include_str!("lamq_metal.metal");
 
@@ -53,6 +53,9 @@ struct Pipes {
     hcb: Id,
     hca1: Id,
     hca2: Id,
+    /// The prompt passes' experts (`lq_pgemm`, `lq_pcomb`).
+    pgemm: Id,
+    pcomb: Id,
 }
 unsafe impl Send for Pipes {}
 unsafe impl Sync for Pipes {}
@@ -115,6 +118,8 @@ fn compile(be: &MetalBackend) -> Option<Pipes> {
         hcb: pipe(c"lq_hcb")?,
         hca1: pipe(c"lq_hca1")?,
         hca2: pipe(c"lq_hca2")?,
+        pgemm: pipe(c"lq_pgemm")?,
+        pcomb: pipe(c"lq_pcomb")?,
     })
 }
 
@@ -216,6 +221,7 @@ enum LOp {
 }
 
 /// One MoE layer's experts as the plan reads them.
+#[derive(Clone)]
 struct LayerX {
     layer: usize,
     n: usize,
@@ -263,6 +269,50 @@ struct ColdCache {
     pf: Vec<bool>,
     pf_reads: u64,
     pf_used: u64,
+}
+unsafe impl Send for ColdCache {}
+
+/// Reads the cold entries `need` (slot, expert, bytes) of layer `l` into their cache slots, in
+/// parallel; false (the slots given up) if one failed.
+fn read_slots_with(store: &crate::lamq::ColdStore, l: usize, need: &[(usize, usize, usize)], cache: &mut Option<ColdCache>) -> bool {
+    let Some(c) = cache.as_ref() else {
+        return false;
+    };
+    let ok = AtomicUsize::new(0);
+    let (cbase, slot) = (c.base, c.slot);
+    // Pieces of READ_PIECE bytes, all of them in parallel (a layer's few entries would keep
+    // most threads idle: memory copies from the page cache).
+    let pieces: Vec<(usize, usize, usize, usize)> = need
+        .iter()
+        .flat_map(|&(s, x, n)| (0..n.div_ceil(READ_PIECE)).map(move |p| (s, x, p * READ_PIECE, READ_PIECE.min(n - p * READ_PIECE))))
+        .collect();
+    let run = |i: usize| {
+        let (s, x, at, n) = pieces[i];
+        // SAFETY: each read fills its own part of a slot of the cache buffer, which no command
+        // buffer in flight reads (`claim` keeps the slots of the experts the device may be
+        // running).
+        let buf = unsafe { std::slice::from_raw_parts_mut((cbase + s * slot + at) as *mut u8, n) };
+        if store.read_entry_at(l, x, at, buf).is_ok() {
+            ok.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    if pieces.len() == 1 {
+        run(0);
+    } else {
+        crate::pool::run(pieces.len(), &run);
+    }
+    if ok.load(Ordering::Relaxed) == pieces.len() {
+        return true;
+    }
+    // (Leave no slot claiming what it does not hold.)
+    if let Some(c) = cache.as_mut() {
+        for &(s, _, _) in need {
+            if let Some(o) = c.owner[s].take() {
+                c.map.remove(&o);
+            }
+        }
+    }
+    false
 }
 
 /// The slot of `key` in the cache: `(slot, whether it must be read)`; a new key takes a free slot,
@@ -457,7 +507,7 @@ pub(crate) struct LamqPlan {
     /// Attention partials in the arena.
     part: usize,
     cold: Option<std::sync::Arc<crate::lamq::ColdStore>>,
-    cache: Mutex<Option<ColdCache>>,
+    cache: Arc<Mutex<Option<ColdCache>>>,
     /// Steps run one at a time (one arena).
     busy: Mutex<()>,
     pipes: &'static Pipes,
@@ -478,9 +528,11 @@ unsafe impl Sync for LamqPlan {}
 
 impl Drop for LamqPlan {
     fn drop(&mut self) {
+        // (Before the buffers go: no prompt pass reads them after this.)
+        PROMPTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.plan != self.id);
         let mut ids = vec![self.arena, self.consts, self.tables, self.ev_route, self.ev_ready];
         ids.extend(self.spans.iter().map(|s| s.2));
-        if let Some(c) = self.cache.get_mut().unwrap().take() {
+        if let Some(c) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).take() {
             ids.push(c.buf);
         }
         ids.sort();
@@ -1443,7 +1495,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     let tables = new_buffer(be, bd.tables.len() * 4).ok_or("no tables")?;
     unsafe { std::ptr::copy_nonoverlapping(bd.tables.as_ptr(), f.contents(tables) as *mut f32, bd.tables.len()) };
     // The device cold-expert cache: the pack's cache size in slots of the largest entry.
-    let cache = match &cold_store {
+    let cache: Option<ColdCache> = match &cold_store {
         Some(store) => {
             let slot = layers
                 .iter()
@@ -1471,6 +1523,34 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
         }
         None => None,
     };
+    let cache = Arc::new(Mutex::new(cache));
+    let id = PLAN_IDS.fetch_add(1, Ordering::Relaxed);
+    let mut res: Vec<Id> = bd.spans.iter().map(|s| s.2).collect();
+    if let Some(c) = cache.lock().unwrap().as_ref() {
+        res.push(c.buf);
+    }
+    let prompt = Arc::new(PromptCore {
+        be,
+        pipes,
+        consts,
+        tables,
+        res,
+        layers: layers.clone(),
+        cold: cold_store.clone(),
+        cache: cache.clone(),
+        arena: Mutex::new((std::ptr::null_mut(), 0)),
+    });
+    {
+        let mut reg = PROMPTS.lock().unwrap_or_else(|e| e.into_inner());
+        for (li, e) in moe.iter().enumerate() {
+            reg.push(PromptEntry {
+                experts: *e as *const crate::lamq::Experts as usize,
+                layer: li,
+                plan: id,
+                core: prompt.clone(),
+            });
+        }
+    }
     if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
         eprintln!(
             "[LookAtMyQuant metal plan: {} ops ({} barriers), arena {:.1} MB, constants {:.1} MB, tables {} KB, {} wrapped spans, cold cache {}]",
@@ -1481,6 +1561,8 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
             (bd.tables.len() * 4) >> 10,
             bd.spans.len(),
             cache
+                .lock()
+                .unwrap()
                 .as_ref()
                 .map_or("none".into(), |c| format!("{} slots of {} KB", c.owner.len(), c.slot >> 10))
         );
@@ -1488,7 +1570,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
     Ok(LamqPlan {
         be,
         f,
-        id: PLAN_IDS.fetch_add(1, Ordering::Relaxed),
+        id,
         arena,
         consts,
         spans: bd.spans,
@@ -1508,7 +1590,7 @@ fn build(be: &'static MetalBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_
         xs,
         part,
         cold: cold_store,
-        cache: Mutex::new(cache),
+        cache: cache.clone(),
         busy: Mutex::new(()),
         pipes,
         ev_route,
@@ -2911,47 +2993,12 @@ impl LamqPlan {
         encode_experts(e, self.pipes, &xb, (lx.h, lx.inter, lx.k), signs, lx.nv, lx.xtab, x, y, add);
     }
 
-    /// Reads the cold entries `need` (slot, expert, bytes) of layer `l` into their cache slots, in
-    /// parallel; false (the slots given up) if one failed.
+    /// [`read_slots_with`] of the plan's cold store.
     fn read_slots(&self, l: usize, need: &[(usize, usize, usize)], cache: &mut Option<ColdCache>) -> bool {
-        let (Some(c), Some(store)) = (cache.as_ref(), self.cold.as_ref()) else {
-            return false;
-        };
-        let ok = AtomicUsize::new(0);
-        let (cbase, slot) = (c.base, c.slot);
-        // Pieces of READ_PIECE bytes, all of them in parallel (a layer's few entries would keep
-        // most threads idle: memory copies from the page cache).
-        let pieces: Vec<(usize, usize, usize, usize)> = need
-            .iter()
-            .flat_map(|&(s, x, n)| (0..n.div_ceil(READ_PIECE)).map(move |p| (s, x, p * READ_PIECE, READ_PIECE.min(n - p * READ_PIECE))))
-            .collect();
-        let run = |i: usize| {
-            let (s, x, at, n) = pieces[i];
-            // SAFETY: each read fills its own part of a slot of the cache buffer, which no command
-            // buffer in flight reads (`claim` keeps the slots of the experts the device may be
-            // running).
-            let buf = unsafe { std::slice::from_raw_parts_mut((cbase + s * slot + at) as *mut u8, n) };
-            if store.read_entry_at(l, x, at, buf).is_ok() {
-                ok.fetch_add(1, Ordering::Relaxed);
-            }
-        };
-        if pieces.len() == 1 {
-            run(0);
-        } else {
-            crate::pool::run(pieces.len(), &run);
+        match self.cold.as_ref() {
+            Some(store) => read_slots_with(store, l, need, cache),
+            None => false,
         }
-        if ok.load(Ordering::Relaxed) == pieces.len() {
-            return true;
-        }
-        // (Leave no slot claiming what it does not hold.)
-        if let Some(c) = cache.as_mut() {
-            for &(s, _, _) in need {
-                if let Some(o) = c.owner[s].take() {
-                    c.map.remove(&o);
-                }
-            }
-        }
-        false
     }
 
     /// Reads the cold experts the device predicted for layer `lx` (`psel`: the top experts of
@@ -3351,6 +3398,318 @@ impl DecodePlan for LamqPlan {
         }
         true
     }
+}
+
+// ----------------------------------------------------------------------------- prompt experts
+
+/// What a prompt pass's routed experts take from a pack's decode plan (its buffers, the layers'
+/// experts, the cold-expert cache), and an arena of their own.
+struct PromptCore {
+    be: &'static MetalBackend,
+    pipes: &'static Pipes,
+    consts: Id,
+    tables: Id,
+    /// Buffers the expert kernels reach through addresses.
+    res: Vec<Id>,
+    layers: Vec<LayerX>,
+    cold: Option<Arc<crate::lamq::ColdStore>>,
+    cache: Arc<Mutex<Option<ColdCache>>>,
+    /// The prompt passes' arena and its size.
+    arena: Mutex<(Id, usize)>,
+}
+unsafe impl Send for PromptCore {}
+unsafe impl Sync for PromptCore {}
+
+impl Drop for PromptCore {
+    fn drop(&mut self) {
+        let a = self.arena.get_mut().unwrap_or_else(|e| e.into_inner()).0;
+        if !a.is_null() {
+            let f = Fns::new(self.be);
+            unsafe { (f.void)(a, f.s_release) };
+        }
+    }
+}
+
+/// A layer's experts (`crate::lamq::Experts`, by address) in a live plan.
+struct PromptEntry {
+    experts: usize,
+    layer: usize,
+    plan: usize,
+    core: Arc<PromptCore>,
+}
+
+/// The pack layers whose prompt passes can run their routed experts on the device (the decode
+/// plans register theirs; a plan's drop takes them out before its buffers go).
+static PROMPTS: Mutex<Vec<PromptEntry>> = Mutex::new(Vec::new());
+
+/// The routed experts of a prompt pass of `t` tokens (`x` `[t, h]`, `routes` per token) added to
+/// `y`, on the device of the decode plan of the model `ex` belongs to: the pairs of (expert,
+/// token) grouped by expert, the experts' codes decoded once for up to 8 of their tokens, in
+/// batches of experts the cold-expert cache holds (the cold ones read into it first). False
+/// (nothing changed) where the plan cannot (no plan yet, an nvfp4r expert, a device failure).
+pub(crate) fn experts_prompt(ex: usize, x: &[f32], t: usize, routes: &[Vec<(usize, f32)>], y: &mut [f32]) -> bool {
+    let reg = PROMPTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ent) = reg.iter().find(|e| e.experts == ex) else {
+        return false;
+    };
+    let core = &ent.core;
+    let lx = &core.layers[ent.layer];
+    let (h, mi, k, ne) = (lx.h, lx.inter, lx.k, lx.n);
+    if routes.len() < t || x.len() < t * h || y.len() < t * h || routes.iter().any(|r| r.len() > k) {
+        return false;
+    }
+    // The tokens of each expert, in token order.
+    let mut by: Vec<Vec<(u32, f32)>> = vec![Vec::new(); ne];
+    for (tk, r) in routes[..t].iter().enumerate() {
+        for &(e, w) in r {
+            if e >= ne {
+                return false;
+            }
+            by[e].push((tk as u32, w));
+        }
+    }
+    let used: Vec<usize> = (0..ne).filter(|&e| !by[e].is_empty()).collect();
+    if used.iter().any(|&e| lx.kinds[e].contains(&300)) {
+        return false;
+    }
+    let mut cache = core.cache.lock().unwrap_or_else(|e| e.into_inner());
+    let slots = cache.as_ref().map_or(0, |c| c.owner.len());
+    // Batches of experts, in ascending order, with at most a cache's worth of cold ones.
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut cold_in = 0;
+    for &e in &used {
+        let cold = lx.hot[e].is_none();
+        if cold && slots == 0 {
+            return false;
+        }
+        if cold && cold_in == slots {
+            batches.push(std::mem::take(&mut cur));
+            cold_in = 0;
+        }
+        cold_in += cold as usize;
+        cur.push(e);
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    let pmax = batches
+        .iter()
+        .map(|b| b.iter().map(|&e| by[e].len()).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    // The arena: x, its rotation, the per-token sums, then per pair: descriptor, token,
+    // gate/up outputs, activations, down outputs; the tiles and the tokens' pair lists.
+    let mut lay = 0usize;
+    let mut take = |b: usize| {
+        let o = lay;
+        lay += b.next_multiple_of(256);
+        o
+    };
+    let (xo, xro, yo) = (take(4 * t * h), take(4 * t * h), take(4 * t * h));
+    let (xdo, pto, go, ao, dout) = (
+        take(XD_BYTES * pmax),
+        take(4 * pmax),
+        take(4 * pmax * 2 * mi),
+        take(4 * pmax * mi),
+        take(4 * pmax * h),
+    );
+    let (tlo, tpo) = (take(8 * pmax), take(8 * t * k));
+    let be = core.be;
+    let f = Fns::new(be);
+    let mut ar = core.arena.lock().unwrap_or_else(|e| e.into_inner());
+    if ar.1 < lay {
+        if !ar.0.is_null() {
+            unsafe { (f.void)(ar.0, f.s_release) };
+        }
+        let Some(b) = new_buffer(be, lay) else {
+            *ar = (std::ptr::null_mut(), 0);
+            return false;
+        };
+        *ar = (b, lay);
+    }
+    let arena = ar.0;
+    let base = f.contents(arena);
+    unsafe {
+        std::ptr::copy_nonoverlapping(x.as_ptr(), base.add(xo) as *mut f32, t * h);
+        std::ptr::write_bytes(base.add(yo), 0, 4 * t * h);
+    }
+    let pipes = core.pipes;
+    let wv = |e: &FastEnc, w: &[u32], i: usize| {
+        let fl = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const f32, w.len()) };
+        e.bytes_slice(fl, i);
+    };
+    let mut ok = true;
+    for (bi, batch) in batches.iter().enumerate() {
+        // The batch's experts: in place, or read into the cache.
+        let mut addrs: Vec<[u64; 8]> = Vec::with_capacity(batch.len());
+        let mut need = Vec::new();
+        if let Some(c) = cache.as_mut() {
+            c.clock += 1;
+            c.prefetched = false;
+        }
+        for &e in batch {
+            if let Some(a) = lx.hot[e] {
+                addrs.push(a);
+                continue;
+            }
+            let (Some(c), Some(cd)) = (cache.as_mut(), lx.cold[e]) else {
+                return false;
+            };
+            let keep = c.clock;
+            let Some((sl, read)) = claim(c, (lx.layer as u32, e as u32), keep) else {
+                return false;
+            };
+            if read {
+                need.push((sl, e, cd.nbytes));
+            }
+            addrs.push(cold_addrs(c, sl, &cd));
+        }
+        if !need.is_empty() {
+            let Some(store) = core.cold.as_ref() else { return false };
+            if !read_slots_with(store, lx.layer, &need, &mut cache) {
+                return false;
+            }
+            let bytes: usize = need.iter().map(|n| n.2).sum();
+            store.note_device(0, need.len() as u64, bytes as u64);
+        }
+        // Pairs, tiles and the tokens' lists.
+        let mut tiles: Vec<u32> = Vec::new();
+        let mut np = 0usize;
+        let mut tp: Vec<u32> = vec![u32::MAX; t * 2 * k];
+        let mut fill = vec![0usize; t];
+        unsafe {
+            for (j, &e) in batch.iter().enumerate() {
+                let p0 = np;
+                for &(tk, w) in &by[e] {
+                    let d = base.add(xdo + np * XD_BYTES);
+                    std::ptr::copy_nonoverlapping(addrs[j].as_ptr() as *const u8, d, 64);
+                    let tw = d.add(64) as *mut u32;
+                    *tw = lx.kinds[e][0];
+                    *tw.add(1) = lx.kinds[e][1];
+                    *tw.add(2) = lx.tabs[e][0];
+                    *tw.add(3) = lx.tabs[e][1];
+                    *tw.add(4) = w.to_bits();
+                    *tw.add(5) = 0;
+                    *(base.add(pto) as *mut u32).add(np) = tk;
+                    let (tk, q) = (tk as usize, &mut fill[tk as usize]);
+                    tp[tk * 2 * k + *q] = np as u32;
+                    tp[tk * 2 * k + k + *q] = w.to_bits();
+                    *q += 1;
+                    np += 1;
+                }
+                let mut q = p0;
+                while q < np {
+                    let c = (np - q).min(8);
+                    tiles.extend([q as u32, c as u32]);
+                    q += c;
+                }
+            }
+            std::ptr::copy_nonoverlapping(tiles.as_ptr(), base.add(tlo) as *mut u32, tiles.len());
+            std::ptr::copy_nonoverlapping(tp.as_ptr(), base.add(tpo) as *mut u32, tp.len());
+        }
+        let nt = tiles.len() / 2;
+        let pr = |n_out: usize, n_in: usize| -> [u32; 8] {
+            [
+                n_out as u32,
+                n_in as u32,
+                np as u32,
+                0,
+                (1.0 / ((2 * mi) as f32).sqrt()).to_bits(),
+                (1.0 / (mi as f32).sqrt()).to_bits(),
+                (1.0 / (h as f32).sqrt()).to_bits(),
+                0,
+            ]
+        };
+        unsafe {
+            let pool = (be.sels.pool_push)();
+            let cb = (f.msg0)(be.queue, f.s_cb);
+            let enc = (f.enc_type)(cb, f.s_enc_type, 1);
+            let e = FastEnc { enc, f: &f };
+            e.use_resources(&core.res);
+            if bi == 0 {
+                // The gate/up input transform of every token.
+                e.pipe(pipes.fold);
+                e.buf(arena, xo, 0);
+                e.buf(arena, xro, 1);
+                e.buf(core.consts, lx.signs, 2);
+                wv(&e, &[(t * h) as u32, h as u32, 2, (1.0 / (h as f32).sqrt()).to_bits()], 3);
+                e.dispatch((t, 1), (h / 2).min(1024));
+                e.barrier();
+            }
+            e.pipe(pipes.pgemm);
+            e.buf(arena, xdo, 0);
+            e.buf(core.tables, 0, 1);
+            e.buf(arena, xro, 2);
+            e.buf(arena, go, 3);
+            wv(&e, &[(2 * mi) as u32, h as u32, 0, 0], 4);
+            e.buf(arena, tlo, 5);
+            e.buf(arena, pto, 6);
+            e.dispatch(((2 * mi).div_ceil(32), nt), 256);
+            e.barrier();
+            e.pipe(pipes.xmid);
+            e.buf(arena, xdo, 0);
+            e.buf(arena, go, 1);
+            e.buf(arena, ao, 2);
+            wv(&e, &pr(mi, 2 * mi), 3);
+            e.dispatch((np, 1), mi.min(1024));
+            e.barrier();
+            e.pipe(pipes.pgemm);
+            e.buf(arena, xdo, 0);
+            e.buf(core.tables, 0, 1);
+            e.buf(arena, ao, 2);
+            e.buf(arena, dout, 3);
+            wv(&e, &[h as u32, mi as u32, 1, 1], 4);
+            e.buf(arena, tlo, 5);
+            e.buf(arena, pto, 6);
+            e.dispatch((h.div_ceil(32), nt), 256);
+            e.barrier();
+            e.pipe(pipes.xunf);
+            e.buf(arena, xdo, 0);
+            e.buf(arena, dout, 1);
+            wv(&e, &pr(h, mi), 2);
+            e.dispatch((np, 1), (h / 2).min(1024));
+            e.barrier();
+            e.pipe(pipes.pcomb);
+            e.buf(arena, dout, 0);
+            e.buf(arena, yo, 1);
+            e.buf(arena, tpo, 2);
+            wv(&e, &[h as u32, k as u32, 0, 0], 3);
+            e.dispatch((h.div_ceil(256), t), 256);
+            (f.void)(enc, f.s_end);
+            (f.void)(cb, f.s_commit);
+            (f.void)(cb, f.s_wait);
+            ok &= (f.status)(cb, f.s_status) == 4;
+            (be.sels.pool_pop)(pool);
+        }
+        if !ok {
+            return false;
+        }
+    }
+    // The sums added to y (the shared expert's output already there).
+    let ys = unsafe { std::slice::from_raw_parts(base.add(yo) as *const f32, t * h) };
+    for (o, v) in y[..t * h].iter_mut().zip(ys) {
+        *o += *v;
+    }
+    true
+}
+
+/// The device addresses of a cold expert's parts in cache slot `sl`.
+fn cold_addrs(c: &ColdCache, sl: usize, cd: &crate::lamq::ColdDesc) -> [u64; 8] {
+    let at = c.gpu + (sl * c.slot) as u64;
+    let d = cd.x;
+    // (Part offsets: 0 is the entry's first part, the gate/up codes, never a sign part.)
+    let off = |o: usize| if o == 0 { 0 } else { at + o as u64 };
+    [
+        at + d.gu.codes as u64,
+        at + d.gu.scales as u64,
+        off(d.gu.s_in),
+        off(d.gu.s_out),
+        at + d.dn.codes as u64,
+        at + d.dn.scales as u64,
+        off(d.dn.s_in),
+        off(d.dn.s_out),
+    ]
 }
 
 #[cfg(test)]

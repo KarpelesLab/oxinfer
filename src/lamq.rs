@@ -1234,6 +1234,21 @@ pub(crate) fn gpu_plan(
     None
 }
 
+/// [`Experts::forward`] of a prompt pass on the device (Metal: `crate::metal::lamq`'s), when the
+/// model's decode plan is there; false (nothing done) otherwise.
+fn gpu_experts(ex: &Experts, x: &[f32], t: usize, routes: &[Vec<(usize, f32)>], y: &mut [f32]) -> bool {
+    if std::env::var("OXINFER_LAMQ_GPU_PROMPT").is_ok_and(|v| v == "0") {
+        return false;
+    }
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    if crate::gpu::active().is_some() {
+        let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+        return crate::metal::lamq::experts_prompt(ex as *const Experts as usize, x, t, routes, y);
+    }
+    let _ = (ex, x, t, routes, y);
+    false
+}
+
 // ----------------------------------------------------------------------------- tables and head
 
 /// A token embedding of row buckets (`embed_packed.safetensors`): row `r` is row
@@ -1511,6 +1526,10 @@ impl Experts<'_> {
     /// Adds the routed experts' outputs for `routes` (per token: `(expert, weight)`) of the `t`
     /// rows of `x` (`[t, h]`) to `y`.
     pub(crate) fn forward(&self, x: &[f32], t: usize, routes: &[Vec<(usize, f32)>], y: &mut [f32]) {
+        // Prompt passes: on the device of the model's decode plan where there is one.
+        if t > DECODE_MAX_T && gpu_experts(self, x, t, routes, y) {
+            return;
+        }
         let (h, mi) = (self.h, self.inter);
         let mut used: Vec<usize> = routes.iter().flatten().map(|r| r.0).collect();
         used.sort_unstable();
