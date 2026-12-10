@@ -1210,25 +1210,23 @@ pub fn presets_json() -> serde_json::Value {
 
 /// Fixed CPU cost per layer and decoded token, in milliseconds, on top of streaming the weights.
 ///
-/// This and [`CPU_FIT`] were fitted on a Threadripper 9970X (32 cores, 4-channel DDR5) against
-/// 200 greedy tokens of ten checkpoints. Measured and predicted tokens/s there, with the rates
-/// [`calibrate`] gave (bf16 74, q8 80, q4 94, GGUF Q8_0 84, Q4_K 96 GB/s):
-///
-/// | checkpoint | measured | predicted |
-/// |---|---|---|
-/// | Qwen3.5-0.8B bf16 / q8 / q4 | 33.0 / 49.1 / 73.2 | 39.5 / 55 / 71.5 |
-/// | Qwen3.5-9B bf16 / q8 / q4 | 5.9 / 9.7 / 14.6 | 5.3 / 8.9 / 14.2 |
-/// | Qwen3-4B MLX 4-bit | 19.5 | 22.5 |
-/// | Llama 3.2 1B GGUF Q4_K_M / Q8_0 | 60.7 / 39.4 | 60.3 / 39.5 |
-/// | Gemma 4 26B-A4B MLX 4-bit (MoE) | 15.9 | 15.9 (fixes [`CPU_MOE_LAYER_MS`]) |
-pub const CPU_LAYER_MS: f64 = 0.35;
+/// This and [`CPU_FIT`] are fitted on two machines (docs/cluster.md, "The CPU estimates"): a
+/// DGX Spark's Grace CPU (20 cores; [`calibrate`]: bf16 130, q8 137, q4 149, GGUF Q8_0 133,
+/// Q4_K 140 GB/s) and a Threadripper 9970X (64 threads; bf16 75, q8 80, q4 96, GGUF Q8_0 80,
+/// Q4_K 89 GB/s, while other jobs ran on it), 512 greedy tokens of Qwen3.5-0.8B and 9B (bf16,
+/// q8, q4), Qwen3.5-4B bf16 and Llama 3.2 1B GGUF Q4_K_M / Q8_0. Each pair of a small and a
+/// large model of one format gives a layer cost between 0.09 and 0.2 ms on both machines (the
+/// earlier fit's 0.35 ms, on the second machine alone, put Qwen3.5-9B bf16 17% above the
+/// Spark's 7.6 tokens/s and Llama GGUF 30% and 33% under its 79 and 116). Every one of the 17
+/// runs is now within 18% of what was measured (the earlier fit: -51% to +33%).
+pub const CPU_LAYER_MS: f64 = 0.15;
 /// The same for a mixture-of-experts layer (router, top-k, one small matmul group per expert):
-/// fitted on Gemma 4 26B-A4B 4-bit alone.
+/// fitted on Gemma 4 26B-A4B 4-bit alone, with the earlier dense fit (not measured again).
 pub const CPU_MOE_LAYER_MS: f64 = 1.1;
 /// The rate a format's kernel reaches inside a model, over the rate [`calibrate`] measures on
 /// its synthetic matrix, per [`Format::ALL`] entry (the fit above; GGUF Q4_0 and Q2_K were not
 /// measured on a model and take the other GGUF formats' factor).
-pub const CPU_FIT: [f64; 7] = [1.2, 1.1, 0.8, 0.78, 0.78, 0.78, 0.78];
+pub const CPU_FIT: [f64; 7] = [0.94, 0.92, 0.8, 0.86, 0.86, 0.86, 0.86];
 
 /// The speed of GPU decoding as measured on one device of a backend.
 #[derive(Clone, Copy, Debug)]
@@ -1246,26 +1244,36 @@ pub struct GpuRef {
     pub moe: bool,
 }
 
-/// - CUDA: an RTX 5080, 200 greedy tokens of Qwen3.5-0.8B and 9B (bf16, q8, q4) and Qwen3-4B
-///   4-bit (when GGUF files and mixtures of experts decoded at the CPU's speed there). The GGUF
-///   rates are from an RTX PRO 6000 (Qwen3-8B Q4_K_M at 169 tok/s, commit e7c05c3: about 1.2
-///   TB/s of its 1.8) brought to the 5080 by the two cards' bandwidths ([`GPU_BANDWIDTH`]);
-///   Q8_0 and the other GGUF types were not measured and take Q4_K's figure.
-/// - Metal: the README's M5 Max table (Llama 3.2 1B Q4_K_M / Q8_0, Qwen3.5-0.8B q8).
+/// - CUDA: an RTX 5080. bf16 and the layers' cost from 512 greedy tokens of Qwen3.5-0.8B and
+///   4B (`--no-draft`) on it, on an RTX PRO 6000 and on a DGX Spark, each brought to the 5080
+///   by the bandwidth its member measured (docs/cluster.md, "The GPU estimates"): the three
+///   give 0.038 to 0.041 ms a layer and 743 to 836 GB/s. GGUF Q4_K from Llama 3.2 1B Q4_K_M on
+///   the three and Qwen3-8B Q4_K_M on the 5080 and the RTX PRO 6000 (762 to 1008 GB/s); Q8_0
+///   and the other GGUF types were not measured and take Q4_K's figure. q8 and q4 are the
+///   first fit's (Qwen3.5-9B on the 5080, 200 tokens), not measured again.
+/// - Metal: the M3 Ultra of a Mac Studio (its member measured 784 GB/s), 512 greedy tokens of
+///   Qwen3.5-0.8B and 9B bf16 (`--no-draft`; 4B checks it, 2% off), Llama 3.2 1B Q4_K_M and
+///   Qwen3-8B Q4_K_M (567 and 609 GB/s for Q4_K). q8, q4 and the other GGUF types were not
+///   measured there: q8 and q4 take bf16's figure, the GGUF ones Q4_K's. (The reference was an
+///   M5 Max's figures from an earlier build, 400 GB/s for every format and 0.03 ms a layer:
+///   25% to 29% under what the M3 Ultra did with Qwen3.5-4B and 9B, scaled by the bandwidths.
+///   The M3 Ultra's figures brought to an M5 Max (614 of 819 GB/s) are 22% and 25% under its
+///   478 and 347 tokens/s of Llama 3.2 1B Q4_K_M and Q8_0 in docs/performance.md, 3% over its
+///   351 of Qwen3.5-0.8B q8.)
 /// - Vulkan runs prefill matmuls only.
 pub const GPU_REFS: &[GpuRef] = &[
     GpuRef {
         kind: GpuKind::Cuda,
         device: "RTX 5080",
-        layer_ms: 0.06,
-        rates: [850.0, 740.0, 540.0, 650.0, 650.0, 650.0, 650.0],
+        layer_ms: 0.04,
+        rates: [820.0, 740.0, 540.0, 850.0, 850.0, 850.0, 850.0],
         moe: true,
     },
     GpuRef {
         kind: GpuKind::Metal,
-        device: "M5 Max",
-        layer_ms: 0.03,
-        rates: [400.0; 7],
+        device: "M3 Ultra",
+        layer_ms: 0.055,
+        rates: [780.0, 780.0, 780.0, 590.0, 590.0, 590.0, 590.0],
         moe: true,
     },
 ];
@@ -1418,8 +1426,7 @@ pub fn gpu_basis(kind: GpuKind, name: &str, gbps: Option<f64>) -> (f64, Basis) {
 /// its 960 (an RTX PRO 6000: 1468 of 1792, 0.82; a DGX Spark's GB10, unified memory: 226 to
 /// 227 of its 273, 0.83, which this share puts at 266, 3% under its table's). Metal: the M3
 /// Ultra of a Mac Studio measured 793 to 794 GB/s of its 819 (five runs of `membench
-/// gpu-bandwidth`, the median 793.4: 0.969); no M5 Max (the reference device) was measured,
-/// so this is the M3 Ultra's share.
+/// gpu-bandwidth`, the median 793.4: 0.969), the reference device itself.
 pub const GPU_MEASURED_SHARE: &[(GpuKind, f64)] = &[(GpuKind::Cuda, 0.852), (GpuKind::Metal, 0.969)];
 
 /// [`gpu_basis`] for a device as its member describes it: a bandwidth it measured
@@ -1882,6 +1889,9 @@ pub struct Decode {
     pub format: Format,
     /// From the catalog (measured on the checkpoint), not guessed from the size.
     pub known: bool,
+    /// It decodes with its own MTP layer unless told otherwise ([`mtp_by_default`]): the
+    /// speed estimates count that ([`mtp_gain`]).
+    pub mtp: bool,
 }
 
 /// A dense model reads this fraction of its weights per token (the rest: the embedding table,
@@ -2002,15 +2012,58 @@ pub fn decode_of(source: &str, quant: Option<&str>, memory_gb: f64) -> Decode {
         moe,
         format,
         known: measured.is_some(),
+        mtp: mtp_by_default(source, format),
     }
 }
+
+/// Whether the model loaded from `source` in `format` decodes with its own MTP layer by default:
+/// a Qwen3.5 checkpoint that [`crate::qwen_mtp::BY_DEFAULT`] names (`org/name`, a folder named
+/// `name` or `org--name`), in its own safetensors (bf16, or quantized at load). A GGUF file is
+/// not counted: whether a conversion kept the MTP layer is not known from its name (not checked).
+pub fn mtp_by_default(source: &str, format: Format) -> bool {
+    if matches!(format, Format::GgufQ8 | Format::GgufQ4K | Format::GgufQ4 | Format::GgufLow) {
+        return false;
+    }
+    let base = source.split(':').next().unwrap_or(source).replace('\\', "/");
+    let last = base.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let name = last.rsplit("--").next().unwrap_or(last);
+    crate::qwen_mtp::BY_DEFAULT.iter().any(|d| d.eq_ignore_ascii_case(name))
+}
+
+/// What decoding with the MTP layer gains over plain decoding, as a factor of the plain speed,
+/// by where the model decodes (`gpu`: its backend, None: the CPU; `unified`: the GPU shares the
+/// machine's memory). Measured on Qwen3.5-4B / 9B (docs/cluster.md, "On four machines of one
+/// LAN"): the default's tokens per second over `--no-draft`'s, 512-token greedy answers.
+pub fn mtp_gain(gpu: Option<GpuKind>, unified: bool) -> f64 {
+    match (gpu, unified) {
+        (None, _) => MTP_GAIN_CPU,
+        (Some(GpuKind::Cuda), false) => MTP_GAIN_CUDA,
+        (Some(GpuKind::Cuda), true) => MTP_GAIN_CUDA_UNIFIED,
+        (Some(GpuKind::Metal), _) => MTP_GAIN_METAL,
+        _ => 1.0,
+    }
+}
+
+/// [`mtp_gain`]'s figures, each from the runs of one kind of device (default over `--no-draft`,
+/// the better of two runs each): the CPU, Qwen3.5-4B on a Threadripper 9970X (8.9 / 7.2 = 1.23)
+/// and Qwen3.5-9B on a DGX Spark's Grace CPU (11.3 / 7.6 = 1.49), between the two; CUDA,
+/// Qwen3.5-4B on an RTX 5080 (106.7 / 88.4 = 1.21) and an RTX PRO 6000 (164.6 / 141.9 = 1.16), Qwen3.5-9B on
+/// the RTX PRO 6000 (111.8 / 83.4 = 1.34), their geometric mean;
+/// CUDA in unified memory, whose multi-token passes cost little more than one token's
+/// ([`crate::spec_cost`]'s `CUDA_FAST`), Qwen3.5-9B on a DGX Spark (20.0 / 13.9 = 1.44); Metal,
+/// Qwen3.5-4B and 9B on an M3 Ultra (86.2 / 78.4 = 1.10, 53.0 / 45.2 = 1.17).
+const MTP_GAIN_CPU: f64 = 1.3;
+const MTP_GAIN_CUDA: f64 = 1.23;
+const MTP_GAIN_CUDA_UNIFIED: f64 = 1.44;
+const MTP_GAIN_METAL: f64 = 1.13;
 
 /// Tokens per second of `d` decoding on a CPU that streams at `rates` ([`calibrate`], or
 /// [`guess_cpu_rates`]).
 pub fn cpu_tok_s(d: &Decode, rates: &[f64; 7]) -> Option<f64> {
     let i = d.format.index();
     let layer_ms = if d.moe { CPU_MOE_LAYER_MS } else { CPU_LAYER_MS };
-    speed(d.token_gb, rates[i] * CPU_FIT[i], d.layers, layer_ms)
+    let gain = if d.mtp { mtp_gain(None, false) } else { 1.0 };
+    speed(d.token_gb, rates[i] * CPU_FIT[i], d.layers, layer_ms).map(|s| s * gain)
 }
 
 /// A GPU as a cluster member describes it, for [`gpu_tok_s_on`].
@@ -2069,7 +2122,8 @@ pub fn gpu_tok_s_on(d: &Decode, source: &str, arch: Option<&str>, g: &GpuDevice)
     }
     let (scale, basis) = gpu_basis_on(g);
     let s = speed(d.token_gb, r.rate(d.format) * scale, d.layers, r.layer_ms)?;
-    Some((s, basis))
+    let gain = if d.mtp { mtp_gain(Some(kind), unified) } else { 1.0 };
+    Some((s * gain, basis))
 }
 
 /// Whether the backend `kind` decodes the model `d` loaded from `source` whole on the GPU (a

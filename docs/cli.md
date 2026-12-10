@@ -199,37 +199,29 @@ seconds per token = bytes per token / rate(weight format) + layers x cost per la
 
 - **CPU.** The rates are measured when the command runs: the single-token kernel of each format
   on a random matrix of 268M weights (larger than the caches), about 0.1 s each, 2 to 3 s and up
-  to 0.9 GB in all; they are printed (`CPU kernels, GB/s: ...`). Two constants were fitted on the
-  9970X against 200 greedy tokens of ten checkpoints: 0.35 ms per layer (1.1 ms for a
-  mixture-of-experts layer), and the ratio between a kernel's rate inside a model and on the
-  synthetic matrix (1.2 for bf16, 1.1 for q8, 0.8 for q4, 0.78 for GGUF). Measured against
-  predicted there, tokens/s on the CPU:
-
-  | checkpoint | measured | predicted |
-  |---|---|---|
-  | Qwen3.5-0.8B bf16 / q8 / q4 | 33.0 / 49.1 / 73.2 | 39.5 / 55 / 71.5 |
-  | Qwen3.5-9B bf16 / q8 / q4 | 5.9 / 9.7 / 14.6 | 5.3 / 8.9 / 14.2 |
-  | Qwen3-4B MLX 4-bit | 19.5 | 22.5 |
-  | Llama 3.2 1B GGUF Q4_K_M / Q8_0 | 60.7 / 39.4 | 60.3 / 39.5 |
-  | Gemma 4 26B-A4B MLX 4-bit | 15.9 | 15.9 (the MoE constant is fitted on it) |
-  | Orpheus 3B GGUF Q4_K_M as a text model (not part of the fit) | 25.8 | 26.1 |
-
-  The machine was shared while these were measured (load average 10 to 60), and the kernel
-  rates move with the load by 10 to 30%, so does the estimate. No other CPU was measured: on an
-  Apple or a two-channel desktop CPU the kernel rates are measured the same way, but the two
-  fitted constants are this machine's.
+  to 0.9 GB in all; they are printed (`CPU kernels, GB/s: ...`). Two constants are fitted on
+  runs of 512 greedy tokens on a DGX Spark's Grace CPU and on the 9970X (shared with other
+  jobs then): 0.15 ms per layer (1.1 ms for a mixture-of-experts layer, from the first fit),
+  and the ratio between a kernel's rate inside a model and on the synthetic matrix (0.94 for
+  bf16, 0.92 for q8, 0.8 for q4, 0.86 for GGUF). Every one of 19 runs (Qwen3.5-0.8B, 4B and 9B
+  in bf16, q8 and q4, Llama 3.2 1B GGUF Q4_K_M and Q8_0) is within 20% of its estimate; the
+  runs and the estimates are in [cluster.md](cluster.md#the-estimates-against-runs). The first
+  fit (0.35 ms and 1.2 / 1.1 / 0.8 / 0.78, on the 9970X alone, 200 tokens of ten checkpoints)
+  was 51% under to 33% over on the same runs. An Apple CPU and a two-channel desktop CPU were
+  not run.
 - **GPU.** A GPU cannot be timed without loading a model, so the rates are those of one device
-  per backend. CUDA, on the RTX 5080: 850 / 740 / 540 GB/s for bf16 / q8 / q4 and 0.06 ms per
-  layer, which gives 312 / 387 / 450 tokens/s for Qwen3.5-0.8B (measured 304 / 368 / 421), 71 /
-  98 for Qwen3.5-9B q8 / q4 (measured 71.6 / 101.4) and 152 for Qwen3-4B 4-bit (measured 171).
-  GGUF files and the 26B-A4B mixture of experts decoded at the CPU's speed with `--device cuda`
-  (53.7 and 17.1 tokens/s against 57.0 and 16.1), so they are estimated on the CPU. Metal: 400
-  GB/s and 0.03 ms per layer, from the M5 Max figures of
-  [Decoding on the GPU](performance.md#decoding-on-the-gpu) (not measured again). On another device of the
+  per backend. CUDA, on the RTX 5080: 820 / 740 / 540 GB/s for bf16 / q8 / q4, 850 for GGUF and
+  0.04 ms per layer; Metal, on the M3 Ultra: 780 GB/s (bf16; q8 and q4 not measured, the same
+  figure), 590 for GGUF and 0.055 ms per layer. Both are fitted on runs of Qwen3.5-0.8B, 4B and
+  9B and of two GGUF models on an RTX 5080, an RTX PRO 6000, a DGX Spark and the M3 Ultra,
+  each brought to the reference by its measured bandwidth: every run is within 12%
+  ([cluster.md](cluster.md#the-estimates-against-runs)). (The first fit was 850 / 740 / 540
+  and 0.06 ms on the 5080, and for Metal an M5 Max's 400 GB/s and 0.03 ms.) On another device of the
   backend the same rates are used and the estimate is marked `?` (`"basis":
   "gpu-reference-other-device"` in the JSON): it is the reference device's speed, not this
   one's. Vulkan has no decode plans, so its models are estimated on the CPU.
-- **What is not modelled:** speculative decoding (MTP, DSpark, prompt lookup), long contexts
+- **What is not modelled:** speculative decoding (MTP, DSpark, prompt lookup; the cluster's
+  placement counts the MTP draft of Qwen3.5-4B / 9B, [cluster.md](cluster.md#where-a-model-goes)), long contexts
   (attention grows with the context), prefill speed, thermal limits, and a GPU shared with other
   programs. Qwen3.5-9B in bf16 (15.9 GB per token) with `--device cuda` on the 16 GB card ran at
   3.7 tokens/s, slower than the CPU's 5.9: the table sends it to the CPU, the engine's `auto`
