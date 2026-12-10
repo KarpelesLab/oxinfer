@@ -1,5 +1,7 @@
-//! LoRA training of the dense Qwen3.5 / 3.6 / 3.8 models on CUDA: the passes of
-//! [`crate::lora_train::qwen35::Hybrid`] with every activation in device memory, kernels in
+//! LoRA training of the dense Qwen3.5 / 3.6 / 3.8 models on CUDA, and of the dense Qwen3 and
+//! Llama 3 models (layers of attention and MLP only): the passes of
+//! [`crate::lora_train::qwen35::Hybrid`] (and [`crate::lora_train::Trainer`]) with every
+//! activation in device memory, kernels in
 //! `lora_train_cuda.cu` (compiled by NVRTC on first use, cached as the backend's other modules).
 //!
 //! What runs on the device, per episode: the forward pass (RMSNorm, the frozen projections, the

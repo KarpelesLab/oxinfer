@@ -217,13 +217,20 @@ fn cuda_modes(mode: &str, m: &QwenModel, ad: Adapter, ep: &Episode, tokens: &[u3
         });
     let logits_g = g.logits(Some(&g.upload(&ad)?), tokens)?;
     drop(g);
+    // The CPU trainer of the model's class: Qwen3.5's, or the dense Qwen3 / Llama one.
+    let hybrid = oxinfer::lora_train::Family::target_names(m).len() > oxinfer::lora_train::TARGETS.len();
     let (lc, gc, logits_c) = oxinfer::gpu::on_cpu(|| -> Result<_> {
-        let c = Hybrid::new(m, ad.first_layer())?;
         let t0 = std::time::Instant::now();
         let mut gc = ad.zero_grads();
-        let lc = c.episode(Some(&ad), ep, obj, Some((&mut gc, 1.0)))?;
-        eprintln!("CPU forward and backward {:.2} s", t0.elapsed().as_secs_f64());
-        Ok((lc, gc, c.logits(Some(&ad), tokens)))
+        let (lc, logits) = if hybrid {
+            let c = Hybrid::new(m, ad.first_layer())?;
+            (c.episode(Some(&ad), ep, obj, Some((&mut gc, 1.0)))?, c.logits(Some(&ad), tokens))
+        } else {
+            let c = oxinfer::lora_train::Trainer::new(m, ad.first_layer())?;
+            (c.episode(Some(&ad), ep, obj, Some((&mut gc, 1.0)))?, c.logits(Some(&ad), tokens))
+        };
+        eprintln!("CPU forward and backward (and logits) {:.2} s", t0.elapsed().as_secs_f64());
+        Ok((lc, gc, logits))
     })?;
     let mut errs = Vec::new();
     for ((l, name, _, _), (g, c)) in ad.modules().zip(gg.iter().zip(&gc)) {

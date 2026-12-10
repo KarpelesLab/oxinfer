@@ -384,7 +384,8 @@ matrices get gradients, in PEFT's convention `W x + (alpha / r) B A x` with `A` 
 `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` (default `q_proj,v_proj`), `--layers`
 the layers (default all; the backward stops at the lowest one).
 
-Precision: f32 on the CPU, no GPU. The forward runs the frozen matmuls through the inference
+Precision: f32 on the CPU (`--device cuda` runs these models on an NVIDIA GPU too: see
+[On CUDA](#on-cuda), "The dense Qwen3 and Llama models"). The forward runs the frozen matmuls through the inference
 kernels on the weights as loaded, so the loss is the served model's. The backward needs
 `W^T g`, which no kernel computes, so every frozen weight from the lowest adapted layer up is
 transposed once at start, in bf16: bf16 weights keep their values, every quantized format is
@@ -790,7 +791,33 @@ either kernel.) Device time of the 0.8B's 8,192-token episode with its gradient
 (`OXINFER_TRAIN_PROF=1`): attention 34% (forward 14%, keys and values 13%, queries 7%), the
 forward products 22%, the delta rule 24%.
 
-Not done on CUDA: the dense Qwen3 / Llama trainer and Inkling-2 (refused with `--device cuda`),
+**The dense Qwen3 and Llama models** run on the same passes (their layers are attention and MLP
+only: no gate, full rotation, per-head norms for Qwen3), the targets the CPU trainer's seven.
+Against the CPU trainer (`qwen35_train compare`, a random rank-4 adapter with `B` nonzero on all
+seven targets, half of the episode completion), RTX 5080:
+
+| model, episode | tensors | median / worst | all together | loss, CUDA / CPU | logits, max difference |
+|---|---:|---|---:|---|---:|
+| Qwen3-0.6B, 160 tokens | 392 | 1.3e-4 / 1.2e-3 | 1.3e-4 | 0.233451 / 0.233449 | 7.3e-4 |
+| Qwen3-0.6B, 2,048 tokens | 392 | 6.9e-5 / 3.3e-4 | 7.3e-5 | 0.058340 / 0.058339 | 3.1e-3 |
+| Llama-3.2-1B-Instruct (`unsloth/`, bf16), 160 tokens | 224 | 1.4e-4 / 4.3e-4 | 1.4e-4 | 0.276003 / 0.276003 | 1.4e-4 |
+| the same, 2,048 tokens | 224 | 1.2e-4 / 3.1e-4 | 1.3e-4 | 0.173680 / 0.173680 | 1.6e-4 |
+
+A second CUDA run gave the same bits in each row. The specialization run (the 120 record
+examples, 69 steps, `--lr 1e-3`, default targets `q_proj,v_proj`), the same RTX 5080 and the
+64-thread CPU:
+
+| | Qwen3-0.6B CUDA | Qwen3-0.6B CPU | Llama-3.2-1B CUDA | Llama-3.2-1B CPU |
+|---|---:|---:|---:|---:|
+| loss of steps 1 / 2 / 5 | 1.83218 / 0.95113 / 0.26806 | 1.83218 / 0.95109 / 0.26804 | 2.06114 / 1.51133 / 0.58250 | 2.06115 / 1.51134 / 0.58252 |
+| seconds a step | 0.187 | 0.674 | 0.126 | 0.696 |
+| held-out loss, base / adapter | 1.778 / 0.0091 | 1.778 / 0.0093 | 1.843 / 0.0067 | 1.843 / 0.0045 |
+| peak resident memory (host) | 1.69 GB | 2.97 GB | 2.65 GB | 5.09 GB |
+
+Not checked of them on CUDA: GGUF files and `--quant` loads (they get the bf16 copies described
+above), and other sizes.
+
+Not done on CUDA: Inkling-2 (refused with `--device cuda`),
 Qwen3.5 GGUF files and the MoE models (refused; the CPU trainer covers both), Gated DeltaNet
 heads other than 128 wide, attention heads wider than 256, and attention on the tensor cores.
 

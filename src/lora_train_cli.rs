@@ -11,7 +11,7 @@ pub const USAGE: &str = "usage: oxinfer lora-train --model DIR|org/name --profil
 \n\
 Trains a LoRA adapter on the episodes of a learning profile and keeps it when it lowers the loss\n\
 of held-out episodes (see docs/learning.md). Dense Qwen3, Llama 3 and Qwen3.5 / 3.6 / 3.8\n\
-checkpoints, and Inkling-2 (inkling2, inkling2_loop), on the CPU; Qwen3.5 also on CUDA (--device).\n\
+checkpoints, and Inkling-2 (inkling2, inkling2_loop), on the CPU; the dense ones also on CUDA (--device).\n\
 \n\
   --model M             the base model the episodes were logged with (as for oxinfer --model)\n\
   --profile DIR         a profile directory: reads DIR/episodes.jsonl and DIR/outcomes.jsonl, creates\n\
@@ -47,9 +47,10 @@ checkpoints, and Inkling-2 (inkling2, inkling2_loop), on the CPU; Qwen3.5 also o
   --fresh               start from a new adapter even when one exists (still compared with it)\n\
   --force               write the adapter whatever the held-out loss says\n\
   --quant bf16|q8|q4    precision the base weights are loaded with (default bf16; as served)\n\
-  --device cpu|cuda     where the passes run (default cpu); cuda: dense Qwen3.5 / 3.6 / 3.8, the\n\
-                        whole forward and backward on the GPU, the weights in device memory, the\n\
-                        adapter and AdamW's state too\n\
+  --device cpu|cuda     where the passes run (default cpu); cuda: dense Qwen3, Llama 3 and\n\
+                        Qwen3.5 / 3.6 / 3.8 (not Qwen3.5 GGUF files or MoE models), the whole\n\
+                        forward and backward on the GPU, the weights in device memory, the adapter\n\
+                        and AdamW's state too\n\
   --host-optimizer      with --device cuda: run AdamW on the host instead (the gradients come back\n\
                         after each episode)\n\
   --mmap                map the weights instead of reading them\n\
@@ -132,7 +133,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let model_type = config::model_type(&path).unwrap_or_default();
     if let Ok(cfg) = inkling::Inkling2Config::load(&path) {
         if cuda {
-            bail!("--device cuda trains the dense Qwen3.5 models only");
+            bail!("--device cuda trains the dense Qwen3, Llama 3 and Qwen3.5 models only");
         }
         if !targets_given {
             o.targets = vec!["wo_ud".into()];
