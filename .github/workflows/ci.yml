@@ -23,7 +23,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     # With the `ci` profile the slowest job seen is macOS without a cache at 15 minutes (11 of
     # them the tests); with one, 5 to 10. Three times that, so a job that hangs stops here.
-    timeout-minutes: 45
+    # Windows (4 cores) takes 36 to 45 minutes with a cache (December 2026: the tests' build
+    # about 16, the lib tests 16, the cluster process tests 6), so it gets 90.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 45 }}
     strategy:
       fail-fast: false
       matrix:
