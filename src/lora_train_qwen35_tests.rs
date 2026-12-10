@@ -106,7 +106,12 @@ fn all_targets() -> Vec<String> {
 /// A random adapter on every target with `B` nonzero.
 fn random_adapter(m: &QwenModel, seed: u64, layers: Option<&[usize]>) -> Adapter {
     let targets: Vec<String> = m.target_names().iter().map(|s| s.to_string()).collect();
-    let mut ad = Adapter::new(m, 4, 8.0, &targets, layers, seed).unwrap();
+    random_adapter_on(m, &targets, seed, layers)
+}
+
+/// A random adapter on `targets` with `B` nonzero.
+fn random_adapter_on(m: &QwenModel, targets: &[String], seed: u64, layers: Option<&[usize]>) -> Adapter {
+    let mut ad = Adapter::new(m, 4, 8.0, targets, layers, seed).unwrap();
     let mut rng = Rng::new(seed + 1);
     for md in &mut ad.mods {
         md.bt.iter_mut().for_each(|v| *v = (rng.unit() - 0.5) * 0.2);
@@ -236,13 +241,13 @@ fn gradients_match_finite_differences_tiled() {
     fd_check(true, false);
 }
 
-/// The same on the MoE checkpoint: the gradient through the routed experts (frozen) and the
-/// routing weights, the shared expert's targets.
+/// The same on the MoE checkpoint: the gradient through the routed experts and their updates,
+/// the routing weights and the router's update, the shared expert's targets (the routing held
+/// as the gradient holds it: see `fd_check`).
 #[test]
 fn gradients_match_finite_differences_moe() {
     fd_check(false, true);
 }
-
 fn fd_check(tiled: bool, moe: bool) {
     for neg_clip in [4.0f32, 0.002] {
         let tag = format!("fd{}{tiled}", neg_clip < 1.0);
@@ -307,6 +312,9 @@ fn fd_check(tiled: bool, moe: bool) {
                     m.module_name(ad.mods[i].layer, ad.mods[i].slot),
                     if part == 0 { "A" } else { "B" }
                 );
+                if ad.mods[i].slot == ROUTER {
+                    eprintln!("cap {neg_clip} {name} (router): analytic {analytic:.6} relative error {err:.2e}");
+                }
                 if rel(fd1) > 1e-2 {
                     eprintln!("cap {neg_clip} {name}: analytic {analytic:.6} finite differences {fd1:.6} (h 1e-2) {fd2:.6} (h 2.5e-3)");
                 }
@@ -547,7 +555,9 @@ fn moe_forward_adapter_and_records() {
     eprintln!("moe: trainer forward against the model's: max |diff| {d:e} (logits up to {scale:.2})");
     assert!(d <= 1e-4 * scale, "{d}");
 
-    let ad = random_adapter(&m, 3, None);
+    // (Every target but the router, whose update the inference path does not take.)
+    let targets: Vec<String> = QWEN35_MOE_TARGETS.iter().map(|s| s.to_string()).collect();
+    let ad = random_adapter_on(&m, &targets, 3, None);
     let names: Vec<String> = ad.mods.iter().map(|md| m.module_name(md.layer, md.slot)).collect();
     assert!(names.contains(&"layers.0.mlp.shared_expert.gate_proj".to_string()), "{names:?}");
     let folder = dir.join("ad");
@@ -574,5 +584,28 @@ fn moe_forward_adapter_and_records() {
         assert_eq!(max_diff(&a.0, &b.0), 0.0);
         assert_eq!(max_diff(&a.1, &b.1), 0.0);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The router's update (`mlp.gate`, `[experts, hidden]`) in the folder and back, value for value,
+/// and the inference path refusing the folder (it does not take the router's update).
+#[test]
+fn moe_router_target_round_trip() {
+    let dir = tiny_moe_dir("router");
+    let m = load(&dir);
+    let ad = random_adapter_on(&m, &["gate".to_string(), "experts.down_proj".to_string()], 4, None);
+    let r = ad.mods.iter().find(|md| md.slot == ROUTER).unwrap();
+    assert_eq!((r.n_out, r.n_in), (4, crate::qwen::tiny::H));
+    assert_eq!(m.module_name(r.layer, ROUTER), format!("layers.{}.mlp.gate", r.layer));
+    let folder = dir.join("ad");
+    ad.save(&m, &folder, "tiny").unwrap();
+    let back = Adapter::load(&m, &folder).unwrap();
+    assert_eq!(back.targets(), ad.targets());
+    for (a, b) in ad.mods.iter().zip(&back.mods) {
+        assert_eq!((a.layer, a.slot, &a.a, &a.bt), (b.layer, b.slot, &b.a, &b.bt));
+    }
+    let mut with = load(&dir);
+    let spec = crate::lora::LoraSpec::parse(folder.to_str().unwrap()).unwrap();
+    assert!(crate::lora::attach_specs(&mut with, &[spec], &dir, false).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }

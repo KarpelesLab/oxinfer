@@ -90,10 +90,30 @@ pub const QWEN35_MOE_TARGETS: [&str; 14] = [
     "experts.gate_up_proj",
     "experts.down_proj",
 ];
+/// [`QWEN35_MOE_TARGETS`] and the router, `mlp.gate` (`[experts, hidden]`): the targets an
+/// adapter of a Qwen3.5 / 3.6 MoE model takes, by slot.
+pub const QWEN35_MOE_ALL_TARGETS: [&str; 15] = [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_b",
+    "in_proj_a",
+    "out_proj",
+    "experts.gate_up_proj",
+    "experts.down_proj",
+    "gate",
+];
 const EXP_GU: usize = 12;
 const EXP_DOWN: usize = 13;
+const ROUTER: usize = 14;
 /// The most targets a model class has.
-const MAX_SLOTS: usize = 14;
+const MAX_SLOTS: usize = 15;
 
 /// The module path of target `slot` in layer `l`, from `layers.` on.
 fn module_name(l: usize, slot: usize) -> String {
@@ -102,7 +122,7 @@ fn module_name(l: usize, slot: usize) -> String {
         GATE..=DOWN | EXP_GU.. => "mlp",
         _ => "linear_attn",
     };
-    format!("layers.{l}.{part}.{}", QWEN35_MOE_TARGETS[slot])
+    format!("layers.{l}.{part}.{}", QWEN35_MOE_ALL_TARGETS[slot])
 }
 
 /// What an adapter needs to know of the model class it is for: which linear layers of a decoder
@@ -151,7 +171,7 @@ fn is_hybrid(model: &QwenModel) -> bool {
 impl Family for QwenModel<'_> {
     fn target_names(&self) -> &'static [&'static str] {
         if self.layers.iter().any(|l| matches!(l.ffn, Ffn::Moe(_))) {
-            &QWEN35_MOE_TARGETS
+            &QWEN35_MOE_ALL_TARGETS
         } else if is_hybrid(self) {
             &QWEN35_TARGETS
         } else {
@@ -192,7 +212,7 @@ impl Family for QwenModel<'_> {
     fn has(&self, l: usize, slot: usize) -> bool {
         matches!(
             (&self.layers[l].mixer, slot),
-            (_, GATE..=DOWN | EXP_GU..=EXP_DOWN) | (Mixer::Attn(_), Q..=O) | (Mixer::Gdn(_), GDN_QKV..=GDN_OUT)
+            (_, GATE..=DOWN | EXP_GU..=ROUTER) | (Mixer::Attn(_), Q..=O) | (Mixer::Gdn(_), GDN_QKV..=GDN_OUT)
         ) && match (&self.layers[l].ffn, slot) {
             (Ffn::Moe(m), GATE..=DOWN) => m.shared.is_some(),
             (Ffn::Moe(_), _) => true,
@@ -828,6 +848,10 @@ fn dims(model: &QwenModel, l: usize, slot: usize) -> (usize, usize) {
         GDN_Z => (vd, h),
         GDN_B | GDN_A => (c.linear_num_value_heads, h),
         GDN_OUT => (h, vd),
+        ROUTER => match &model.layers[l].ffn {
+            Ffn::Moe(m) => (m.experts.n_experts(), h),
+            Ffn::Dense(_) => (0, h),
+        },
         // A routed expert's: `gate_up_proj` (gate rows, then up rows) and `down_proj`.
         _ => {
             let mi = match &model.layers[l].ffn {

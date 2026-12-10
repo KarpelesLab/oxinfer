@@ -25,7 +25,8 @@ checkpoints, and Inkling-2 (inkling2, inkling2_loop), on the CPU; Qwen3.5 also o
                         in_proj_a,out_proj of the Gated DeltaNet layers, the first four only in the\n\
                         full-attention layers (default q_proj,v_proj,in_proj_qkv,out_proj);\n\
                         Qwen3.5 / 3.6 MoE: also experts.gate_up_proj,experts.down_proj (an update\n\
-                        per routed expert), gate_proj / up_proj / down_proj being the shared expert;\n\
+                        per routed expert) and gate (the router: --lora and the server do not read\n\
+                        its update yet), gate_proj / up_proj / down_proj being the shared expert;\n\
                         Inkling-2: of wq_du,wk_dv,wv_dv,wr_du,gate_attn,\n\
                         attn_sink_proj,wo_ud (default wo_ud)\n\
   --grad-window N       Inkling-2: backpropagate through the completion and the N positions before\n\
@@ -172,6 +173,9 @@ pub fn run(args: &[String]) -> Result<()> {
     // Qwen3.5: the default adapts every layer (the attention targets are in a quarter of them).
     if !targets_given && oxinfer::lora_train::Family::target_names(&model).len() > oxinfer::lora_train::TARGETS.len() {
         o.targets = ["q_proj", "v_proj", "in_proj_qkv", "out_proj"].map(String::from).to_vec();
+    }
+    if o.targets.iter().any(|t| t == "gate") {
+        eprintln!("[lora-train] the router's update (gate) is trained, but --lora and the server do not read it yet");
     }
     eprintln!(
         "[lora-train] {spec}: {} layers of {}, {} weights, loaded in {:.1}s",

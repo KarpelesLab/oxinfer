@@ -24,7 +24,8 @@
 //! `fd` compares the gradient of one episode's loss along each adapted matrix's gradient
 //! (a random adapter with `B` nonzero) with a central difference of the loss (`--rel F`: a step
 //! moving the loss by about F of itself, default 1e-3; `--fixed-routing`: on a MoE model the
-//! shifted passes choose the experts of the unshifted one, as the gradient assumes).
+//! shifted passes choose the experts of the unshifted one, as the gradient assumes; without it
+//! each line counts the expert choices the two shifted passes changed).
 //! `bench` times the forward and backward of one episode of N tokens (half prompt, half
 //! completion) and prints tokens per second.
 //! `generate` decodes each line's prompt greedily (up to `--max` tokens, stopping at a newline
@@ -141,6 +142,11 @@ impl<'m, 'a> Tr<'m, 'a> {
         if let Tr::Cpu(t) = self {
             t.routing(mode);
         }
+    }
+    /// The choices that differed from the recorded ones since `Routing::Compare` (CPU only).
+    fn routes_changed(&self) -> usize {
+        #[allow(irrefutable_let_patterns)]
+        if let Tr::Cpu(t) = self { t.routes_changed() } else { 0 }
     }
     fn passes(&self) -> &dyn Passes {
         match self {
@@ -404,9 +410,11 @@ fn main() -> Result<()> {
             let t1 = std::time::Instant::now();
             let loss = tr.episode(Some(&ad), &ep, obj, Some((&mut g, 1.0)))?;
             eprintln!("loss {loss:.6}, forward and backward {:.2} s", t1.elapsed().as_secs_f64());
-            // MoE: the shifted passes choose the experts the unshifted one chose.
+            // MoE: the shifted passes choose the experts of the unshifted one (`--fixed-routing`),
+            // or choose freely and count the choices that differ from it.
             let fixed = flag("--fixed-routing");
-            if fixed {
+            let moe = m.cfg.num_experts.is_some();
+            if moe {
                 trn.routing(Routing::Record);
                 tr.episode(Some(&ad), &ep, obj, None)?;
             }
@@ -426,7 +434,7 @@ fn main() -> Result<()> {
                     let d: Vec<f32> = gi.iter().map(|x| (*x as f64 / norm) as f32).collect();
                     let analytic = norm;
                     let h = (rel * loss.max(1e-3) / norm) as f32;
-                    let shifted = |k: f32| -> Result<f64> {
+                    let shifted = |k: f32| -> Result<(f64, usize)> {
                         let p: Vec<f32> = base.iter().zip(&d).map(|(v, dv)| v + k * h * dv).collect();
                         let mut a2 = ad.clone();
                         if part == 0 {
@@ -434,18 +442,25 @@ fn main() -> Result<()> {
                         } else {
                             a2.set_module(*l, name, a, &p)?;
                         }
-                        if fixed {
-                            trn.routing(Routing::Replay);
+                        if moe {
+                            trn.routing(if fixed { Routing::Replay } else { Routing::Compare });
                         }
-                        tr.episode(Some(&a2), &ep, obj, None)
+                        let l = tr.episode(Some(&a2), &ep, obj, None)?;
+                        Ok((l, trn.routes_changed()))
                     };
-                    let fd = (shifted(1.0)? - shifted(-1.0)?) / (2.0 * h as f64);
+                    let ((lp, cp), (lm, cm)) = (shifted(1.0)?, shifted(-1.0)?);
+                    let fd = (lp - lm) / (2.0 * h as f64);
                     let err = (fd - analytic).abs() / fd.abs().max(analytic.abs()).max(1e-12);
                     worst = worst.max(err);
                     sum += err;
                     n += 1;
+                    let flips = if moe && !fixed {
+                        format!(" (expert choices changed: {cp} / {cm})")
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "layer {l} {name} {}: analytic {analytic:+.6e} finite difference {fd:+.6e} relative error {err:.2e}",
+                        "layer {l} {name} {}: analytic {analytic:+.6e} finite difference {fd:+.6e} relative error {err:.2e}{flips}",
                         if part == 0 { "A" } else { "B" }
                     );
                 }

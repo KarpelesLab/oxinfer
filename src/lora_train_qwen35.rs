@@ -332,6 +332,10 @@ pub enum Routing {
     Replay,
     /// Choose from the router's logits (the default).
     Free,
+    /// Choose from the router's logits, and count the choices (a token's expert in one of a MoE
+    /// layer's k slots) that differ from what was kept, from the first kept pass on
+    /// ([`Hybrid::routes_changed`]).
+    Compare,
 }
 
 /// The forward and backward passes of a Qwen3.5 / 3.6 / 3.8 model for LoRA training.
@@ -503,7 +507,14 @@ impl<'m, 'a> Hybrid<'m, 'a> {
             Routing::Record => moe::fixed::record(),
             Routing::Replay => moe::fixed::replay(),
             Routing::Free => moe::fixed::off(),
+            Routing::Compare => moe::fixed::compare(),
         }
+    }
+
+    /// The choices that differed from the kept ones in the passes since `Routing::Compare` was
+    /// last asked for (on this thread).
+    pub fn routes_changed(&self) -> usize {
+        moe::fixed::changed()
     }
 
     fn rope(&self, t: usize) -> Rope {

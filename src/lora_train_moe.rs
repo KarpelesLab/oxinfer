@@ -7,10 +7,12 @@
 //!   adapter's MLP targets (`mlp.shared_expert.*`, PEFT's names on transformers' model), and each
 //!   routed expert an update of its own on `experts.gate_up_proj` / `experts.down_proj` (PEFT's
 //!   `target_parameters` on the stacked expert weights), applied to the tokens routed to it. The
-//!   router is frozen.
+//!   router (`mlp.gate`, `[experts, hidden]`) takes a LoRA update of its own: it moves the logits
+//!   the choice is made from, and its gradient is that of the routing weights.
 //! - **Routing.** The top-k choice is taken from the forward pass and held fixed (it has no
 //!   gradient); the gradient flows through the routing weights (the softmax of the chosen
-//!   experts' logits) into the router's input, as autograd does on transformers' model.
+//!   experts' logits) into the router's input and the router's update, as autograd does on
+//!   transformers' model.
 //! - **The experts' backward** reads each expert's weights a block of rows at a time, dequantized
 //!   to f32 as it goes ([`axpy_rows`]), only for the experts the episode routed to: no transposed
 //!   copy of the experts is made (Qwen3.5-35B-A3B's would be about 70 GB). The shared expert's
@@ -220,6 +222,10 @@ pub(super) fn forward<'x>(
     // The router: softmax over the experts, the top k renormalized.
     let mut logits = vec![0f32; t * ne];
     crate::moe::router_logits(&moe.router, x, h, t, &mut logits);
+    // The router's update (a LoRA on `mlp.gate`) moves the logits the choice is made from.
+    if let Some(m) = module(ROUTER) {
+        lora_u[ROUTER] = Some(lora_fwd(m, r, s, x, t, &mut logits));
+    }
     let mut routes = vec![0u32; t * k];
     let mut w = vec![0f32; t * k];
     for ti in 0..t {
@@ -406,8 +412,10 @@ pub(super) fn backward(
         back(GATE, x, &g_g, Some(&mut gx));
         back(UP, x, &g_u, Some(&mut gx));
     }
-    // The routing weights `w_j = softmax(logits of the chosen)_j` into the router's input.
-    for_chunks(&mut gx, h, par, |ti, o| {
+    // The routing weights `w_j = softmax(logits of the chosen)_j`: the logits' gradient (zero
+    // for the experts not chosen), into the router's input and its update.
+    let mut g_logits = vec![0f32; t * ne];
+    for_chunks(&mut g_logits, ne, par, |ti, gl| {
         let g = &gy[ti * h..(ti + 1) * h];
         let gw: Vec<f32> = (0..k)
             .map(|j| {
@@ -418,10 +426,17 @@ pub(super) fn backward(
         let ws = &rec.w[ti * k..(ti + 1) * k];
         let m: f32 = gw.iter().zip(ws).map(|(a, b)| a * b).sum();
         for j in 0..k {
-            let e = rec.routes[ti * k + j] as usize;
-            axpy(o, ws[j] * (gw[j] - m), &moe.router[e * h..(e + 1) * h]);
+            gl[rec.routes[ti * k + j] as usize] = ws[j] * (gw[j] - m);
         }
     });
+    for_chunks(&mut gx, h, par, |ti, o| {
+        for j in 0..k {
+            let e = rec.routes[ti * k + j] as usize;
+            axpy(o, g_logits[ti * ne + e], &moe.router[e * h..(e + 1) * h]);
+        }
+    });
+    back(ROUTER, x, &g_logits, Some(&mut gx));
+    drop(g_logits);
     // Through each expert, over its rows, on its weights dequantized a block at a time.
     let rows = rec.src.len();
     let mut gxs = vec![0f32; rows * h];
@@ -513,8 +528,16 @@ pub(super) fn backward(
 pub(super) mod fixed {
     use std::cell::RefCell;
 
-    /// Recording (`true`) or replaying, the routes of each MoE forward in order, the next one.
-    type State = (bool, Vec<Vec<u32>>, usize);
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Record,
+        Replay,
+        Compare,
+    }
+
+    /// The mode, the routes of each MoE forward kept in order, the next one, and (comparing) the
+    /// choices that differed.
+    type State = (Mode, Vec<Vec<u32>>, usize, usize);
 
     thread_local! {
         static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -522,17 +545,33 @@ pub(super) mod fixed {
 
     /// Starts recording.
     pub(crate) fn record() {
-        STATE.with(|s| *s.borrow_mut() = Some((true, Vec::new(), 0)));
+        STATE.with(|s| *s.borrow_mut() = Some((Mode::Record, Vec::new(), 0, 0)));
+    }
+
+    fn rewind(mode: Mode) {
+        STATE.with(|s| {
+            if let Some(st) = s.borrow_mut().as_mut() {
+                st.0 = mode;
+                st.2 = 0;
+                st.3 = 0;
+            }
+        });
     }
 
     /// Replays what was recorded from the first pass on (nothing when nothing was recorded).
     pub(crate) fn replay() {
-        STATE.with(|s| {
-            if let Some(st) = s.borrow_mut().as_mut() {
-                st.0 = false;
-                st.2 = 0;
-            }
-        });
+        rewind(Mode::Replay);
+    }
+
+    /// Lets the passes choose, counting their choices that differ from the recorded ones from
+    /// the first pass on.
+    pub(crate) fn compare() {
+        rewind(Mode::Compare);
+    }
+
+    /// The choices counted since [`compare`].
+    pub(crate) fn changed() -> usize {
+        STATE.with(|s| s.borrow().as_ref().map_or(0, |st| st.3))
     }
 
     /// Stops recording or replaying.
@@ -543,17 +582,24 @@ pub(super) mod fixed {
     pub(super) fn apply(logits: &[f32], ne: usize, k: usize, routes: &mut [u32], w: &mut [f32]) {
         STATE.with(|s| {
             let mut s = s.borrow_mut();
-            let Some((rec, list, at)) = s.as_mut() else { return };
-            if *rec {
+            let Some((mode, list, at, changed)) = s.as_mut() else { return };
+            if *mode == Mode::Record {
                 list.push(routes.to_vec());
                 return;
             }
             // (Passes past the record, or of other lengths, choose for themselves.)
-            match list.get(*at) {
-                Some(r) if r.len() == routes.len() => routes.copy_from_slice(r),
-                _ => return,
-            }
+            let Some(r) = list.get(*at).filter(|r| r.len() == routes.len()) else {
+                return;
+            };
             *at += 1;
+            if *mode == Mode::Compare {
+                // A token's chosen set, whatever the order of its k slots.
+                for (a, b) in r.chunks(k).zip(routes.chunks(k)) {
+                    *changed += b.iter().filter(|e| !a.contains(e)).count();
+                }
+                return;
+            }
+            routes.copy_from_slice(r);
             for (ti, (r, wr)) in routes.chunks(k).zip(w.chunks_mut(k)).enumerate() {
                 let l = &logits[ti * ne..(ti + 1) * ne];
                 let m = r.iter().map(|&e| l[e as usize]).fold(f32::NEG_INFINITY, f32::max);
