@@ -26,6 +26,8 @@ use std::time::Instant;
 mod decode;
 #[path = "cuda_flux.rs"]
 mod flux;
+#[path = "lamq_cuda.rs"]
+pub(crate) mod lamq;
 #[path = "lora_train_cuda.rs"]
 pub mod train;
 

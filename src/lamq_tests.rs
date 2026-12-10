@@ -842,8 +842,39 @@ fn tiny_pack_decodes_on_metal() {
                 .map(|b| Box::new(b) as Box<dyn crate::gpu::Backend>),
         );
     }
-    assert!(crate::gpu::active().is_some(), "no Metal device");
-    let base = std::env::temp_dir().join(format!("oxinfer-lamq-metal-{}", std::process::id()));
+    tiny_pack_gpu_check("metal");
+}
+
+/// [`tiny_pack_decodes_on_metal`] on CUDA: runs with `OXINFER_LAMQ_CUDA_TEST=1` only (it
+/// installs the CUDA backend for the whole test process).
+#[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+#[test]
+fn tiny_pack_decodes_on_cuda() {
+    if std::env::var_os("OXINFER_LAMQ_CUDA_TEST").is_none() {
+        return;
+    }
+    if !crate::gpu::initialized() {
+        let plat = crate::platform::detect();
+        let g = plat.gpus.iter().find(|g| g.kind == crate::platform::GpuKind::Cuda);
+        crate::gpu::install(
+            g.and_then(|g| crate::cuda::CudaBackend::new(g.index).ok())
+                .map(|b| Box::new(b) as Box<dyn crate::gpu::Backend>),
+        );
+    }
+    tiny_pack_gpu_check("cuda");
+}
+
+/// The tiny pack decoded on the installed GPU backend against the CPU path, teacher-forced.
+#[cfg(all(
+    feature = "gpu",
+    any(
+        all(any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"),
+        not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))
+    )
+))]
+fn tiny_pack_gpu_check(dev: &str) {
+    assert!(crate::gpu::active().is_some(), "no {dev} device");
+    let base = std::env::temp_dir().join(format!("oxinfer-lamq-{dev}-{}", std::process::id()));
     let (split, twin) = (base.join("split"), base.join("twin"));
     write_tiny_pack(&split, &twin, true);
     let prompt: Vec<u32> = b"The lighthouse keeper".iter().map(|&b| b as u32).collect();
@@ -882,12 +913,12 @@ fn tiny_pack_decodes_on_metal() {
     });
     let dc = cpu[12].iter().zip(&batch).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
     eprintln!("cpu one token at a time vs one pass at step 12: max difference {dc:.2e}");
-    assert!(on, "no Metal decode plan for the tiny pack");
+    assert!(on, "no {dev} decode plan for the tiny pack");
     for (i, (c, g)) in cpu.iter().zip(&gpu).enumerate() {
         assert!(g.iter().all(|v| v.is_finite()), "step {i}: not finite");
         let range = c.iter().fold(0f32, |m, v| m.max(v.abs()));
         let d = c.iter().zip(g).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
-        eprintln!("step {i}: max |cpu - metal| {d:.2e} (range {range:.2})");
+        eprintln!("step {i}: max |cpu - {dev}| {d:.2e} (range {range:.2})");
         assert!(d <= 2e-3 * range.max(1.0), "step {i}: logits {d} apart (range {range})");
     }
     let _ = std::fs::remove_dir_all(&base);

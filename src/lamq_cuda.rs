@@ -1,0 +1,1932 @@
+//! LookAtMyQuant packs decoding on CUDA ([`crate::lamq::gpu_plan`]): the pack model's one-token
+//! graph (as `crate::metal::lamq` takes it: `QwenModel::exp_gpu_graph` built for a pack) run with
+//! the kernels of `lamq_cuda.cu`, one launch after the other on the default stream.
+//!
+//! - The resident weights (the pack's files, the constants: row scales and tables, the routers,
+//!   the LoRA factors) are copied to device memory once, when the plan is built.
+//! - The routed experts: at each layer the host copies the routing back (a synchronous copy:
+//!   it waits for the layer so far), takes the resident experts from the device copy of the layer
+//!   file and the cold ones from a device cache of the pack's cache size (read from the cold file
+//!   into page-locked memory, then copied up), writes their descriptors and launches the
+//!   layer's expert kernels.
+//! - The KV caches stay authoritative on the host: device copies synced before a step, the new
+//!   rows copied back after it; the recurrent states are copied up before a step and back after.
+
+use super::CudaBackend;
+use crate::ggml::GgmlType;
+use crate::gpu::WeightRef;
+use crate::gpu::decode::{DecodePlan, Ew, Graph, LinMode, Op, Slot, Step, View};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
+
+const SRC: &str = include_str!("lamq_cuda.cu");
+
+/// The module's kernels.
+struct Funcs {
+    mv: *mut c_void,
+    fold: *mut c_void,
+    xnv: *mut c_void,
+    xgu: *mut c_void,
+    xdn: *mut c_void,
+    xmid: *mut c_void,
+    xunf: *mut c_void,
+    xsum: *mut c_void,
+    hca1: *mut c_void,
+    hca2: *mut c_void,
+    hcb: *mut c_void,
+    norm: *mut c_void,
+    ew: *mut c_void,
+    glu: *mut c_void,
+    topk: *mut c_void,
+    lora_down: *mut c_void,
+    ple_gate: *mut c_void,
+    gdn_conv: *mut c_void,
+    gdn_rule: *mut c_void,
+    qk_rope: *mut c_void,
+    qsa_key: *mut c_void,
+    qsa_score: *mut c_void,
+    qsa_topk: *mut c_void,
+    attn: *mut c_void,
+}
+unsafe impl Send for Funcs {}
+unsafe impl Sync for Funcs {}
+
+fn funcs(be: &CudaBackend) -> Option<&'static Funcs> {
+    static F: std::sync::OnceLock<Option<Funcs>> = std::sync::OnceLock::new();
+    F.get_or_init(|| {
+        let m = match be.cached_module(SRC, "lamq-{sm}", "lamq.cu") {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("[LookAtMyQuant cuda kernels: {e:#}]");
+                return None;
+            }
+        };
+        let get = |n: &std::ffi::CStr| -> Option<*mut c_void> {
+            let mut f = std::ptr::null_mut();
+            (unsafe { be.cu.cuModuleGetFunction(&mut f, m, n.as_ptr()) } == 0).then_some(f)
+        };
+        Some(Funcs {
+            mv: get(c"lq_mv")?,
+            fold: get(c"lq_fold")?,
+            xnv: get(c"lq_xnv")?,
+            xgu: get(c"lq_xgu")?,
+            xdn: get(c"lq_xdn")?,
+            xmid: get(c"lq_xmid")?,
+            xunf: get(c"lq_xunf")?,
+            xsum: get(c"lq_xsum")?,
+            hca1: get(c"lq_hca1")?,
+            hca2: get(c"lq_hca2")?,
+            hcb: get(c"lq_hcb")?,
+            norm: get(c"k_norm")?,
+            ew: get(c"k_ew")?,
+            glu: get(c"k_glu")?,
+            topk: get(c"k_topk")?,
+            lora_down: get(c"k_lora_down")?,
+            ple_gate: get(c"k_ple_gate")?,
+            gdn_conv: get(c"k_gdn_conv")?,
+            gdn_rule: get(c"k_gdn_rule")?,
+            qk_rope: get(c"k_qk_rope")?,
+            qsa_key: get(c"k_qsa_key")?,
+            qsa_score: get(c"k_qsa_score")?,
+            qsa_topk: get(c"k_qsa_topk")?,
+            attn: get(c"k_attn")?,
+        })
+    })
+    .as_ref()
+}
+
+/// A kernel argument.
+#[derive(Clone, Copy, Debug)]
+enum A {
+    /// A device address or a 64-bit value.
+    P(u64),
+    U(u32),
+    F(f32),
+    /// The step's device KV copy `i`: its keys (false) or values (true).
+    Kv(usize, bool),
+    /// The step's device copy of recurrent state `i`.
+    St(usize),
+    /// The step's position.
+    Pos,
+}
+
+/// A launch.
+struct K {
+    f: *mut c_void,
+    grid: (u32, u32, u32),
+    block: u32,
+    shmem: u32,
+    args: Vec<A>,
+}
+
+enum LOp {
+    K(K),
+    /// The routed experts of [`LamqPlan::layers`]`[i]`: their routing at arena `sel`.
+    Experts {
+        i: usize,
+        x: u64,
+        sel: u64,
+        y: u64,
+        add: bool,
+    },
+}
+
+/// One MoE layer's experts as the plan reads them.
+struct LayerX {
+    layer: usize,
+    n: usize,
+    k: usize,
+    h: usize,
+    inter: usize,
+    signs: u64,
+    hot: Vec<Option<[u64; 8]>>,
+    kinds: Vec<[u32; 2]>,
+    tabs: Vec<[u32; 2]>,
+    cold: Vec<Option<crate::lamq::ColdDesc>>,
+    nv: bool,
+    /// The descriptors' place in the arena.
+    xtab: u64,
+}
+
+const XD_BYTES: usize = 88;
+
+/// The device cache of cold experts (slots of `slot` bytes), least recently used out, and the
+/// page-locked memory the reads go through.
+struct ColdCache {
+    base: u64,
+    slot: usize,
+    owner: Vec<Option<(u32, u32)>>,
+    stamp: Vec<u64>,
+    map: HashMap<(u32, u32), usize>,
+    clock: u64,
+    stage: *mut u8,
+    stage_bytes: usize,
+}
+unsafe impl Send for ColdCache {}
+
+/// A step's device KV copy and recurrent states.
+struct CudaLamqSlot {
+    plan: usize,
+    kv: Vec<(u64, u64, usize, usize)>,
+    states: Vec<(u64, usize)>,
+    cu: Arc<super::Cu>,
+    ctx: *mut c_void,
+}
+unsafe impl Send for CudaLamqSlot {}
+unsafe impl Sync for CudaLamqSlot {}
+impl Drop for CudaLamqSlot {
+    fn drop(&mut self) {
+        if self.kv.iter().all(|m| m.0 == 0) && self.states.is_empty() {
+            return;
+        }
+        unsafe { self.cu.cuCtxSetCurrent(self.ctx) };
+        for &(k, v, _, _) in &self.kv {
+            for b in [k, v] {
+                if b != 0 {
+                    unsafe { self.cu.cuMemFree_v2(b) };
+                }
+            }
+        }
+        for &(s, _) in &self.states {
+            if s != 0 {
+                unsafe { self.cu.cuMemFree_v2(s) };
+            }
+        }
+    }
+}
+
+static PLAN_IDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+/// A pack model's CUDA decode plan (see the module's documentation).
+pub(crate) struct LamqPlan {
+    be: &'static CudaBackend,
+    id: usize,
+    /// Device memory the plan owns.
+    owned: Vec<u64>,
+
+    csb: u64,
+    cs_len: usize,
+    ops: Vec<LOp>,
+    head: Vec<LOp>,
+    kv: Vec<(usize, usize)>,
+    states: Vec<usize>,
+    input: (u64, usize),
+    input2: Option<(u64, usize)>,
+    hidden: (u64, usize),
+    capture: Option<(u64, usize)>,
+    logits: (u64, usize),
+    strengths: Vec<crate::lora::Strength>,
+    strengths_at: u64,
+    layers: Vec<LayerX>,
+    xs: [u64; 5],
+    tables: u64,
+    cold: Option<Arc<crate::lamq::ColdStore>>,
+    cache: Mutex<Option<ColdCache>>,
+    busy: Mutex<()>,
+    fns: &'static Funcs,
+}
+unsafe impl Send for LamqPlan {}
+unsafe impl Sync for LamqPlan {}
+
+impl Drop for LamqPlan {
+    fn drop(&mut self) {
+        let cu = &self.be.cu;
+        self.be.bind();
+        for &d in &self.owned {
+            unsafe { cu.cuMemFree_v2(d) };
+        }
+        if let Some(c) = self.cache.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            unsafe {
+                cu.cuMemFree_v2(c.base);
+                if !c.stage.is_null() {
+                    cu.cuMemFreeHost(c.stage as *mut c_void);
+                }
+            }
+        }
+    }
+}
+
+/// What the build accumulates: host bytes copied up (once per address), the constants.
+struct Build {
+    be: &'static CudaBackend,
+    /// (host start, host end, device address).
+    spans: Vec<(usize, usize, u64)>,
+    consts: Vec<u8>,
+    seen: HashMap<(usize, usize), usize>,
+    tables: Vec<f32>,
+    table_at: HashMap<usize, u32>,
+}
+
+impl Build {
+    fn cst_bytes(&mut self, b: &[u8]) -> usize {
+        let key = (b.as_ptr() as usize, b.len());
+        if let Some(&o) = self.seen.get(&key) {
+            return o;
+        }
+        let o = self.consts.len().next_multiple_of(16);
+        self.consts.resize(o, 0);
+        self.consts.extend_from_slice(b);
+        self.seen.insert(key, o);
+        o
+    }
+    fn cst(&mut self, v: &[f32]) -> usize {
+        // SAFETY: f32s as bytes.
+        self.cst_bytes(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) })
+    }
+    fn cst_u32(&mut self, v: &[u32]) -> usize {
+        self.cst_bytes(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) })
+    }
+    fn cst_owned(&mut self, v: &[f32]) -> usize {
+        let o = self.consts.len().next_multiple_of(16);
+        self.consts.resize(o, 0);
+        for x in v {
+            self.consts.extend_from_slice(&x.to_le_bytes());
+        }
+        o
+    }
+    /// The device address of `len` host bytes at `ptr` (inside a copied span, else copied now).
+    fn dev(&mut self, ptr: usize, len: usize) -> Option<u64> {
+        if let Some(s) = self.spans.iter().find(|s| ptr >= s.0 && ptr + len <= s.1) {
+            return Some(s.2 + (ptr - s.0) as u64);
+        }
+        let d = self.be.upload_bytes(ptr as *const u8, len)?;
+        self.spans.push((ptr, ptr + len, d));
+        Some(d)
+    }
+    fn table(&mut self, addr: usize, n: usize) -> u32 {
+        if let Some(&o) = self.table_at.get(&addr) {
+            return o;
+        }
+        let o = self.tables.len() as u32;
+        // SAFETY: the pack's tables live as long as the model (the plan's owner).
+        self.tables
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(addr as *const f32, n) });
+        self.table_at.insert(addr, o);
+        o
+    }
+}
+
+/// A constants offset as a device address, resolved once the constants are uploaded.
+const CBIT: u64 = 1 << 63;
+
+fn kind_code(k: GgmlType) -> Option<u32> {
+    Some(match k {
+        GgmlType::RTR1 => 1,
+        GgmlType::RTR2 => 2,
+        GgmlType::RTR3 => 3,
+        GgmlType::RTR4 => 4,
+        GgmlType::LM4 => 104,
+        GgmlType::LM5 => 105,
+        GgmlType::LM6 => 106,
+        GgmlType::LM8 => 108,
+        GgmlType::BF16 => 200,
+        GgmlType::F16 => 201,
+        GgmlType::F32 => 202,
+        GgmlType::NVFP4 => 300,
+        _ => return None,
+    })
+}
+
+/// A weight as `lq_mv` reads it: kind code, device data, row scales then table (a constants
+/// offset), row bytes.
+fn weight(bd: &mut Build, w: &WeightRef, n_out: usize, n_in: usize) -> Option<(u32, u64, Option<u64>, usize)> {
+    let (kind, data, sc) = match w {
+        WeightRef::Bf16(v) => {
+            if v.len() != n_out * n_in {
+                return None;
+            }
+            (GgmlType::BF16, bd.dev(v.as_ptr() as usize, v.len() * 2)?, None)
+        }
+        WeightRef::Gguf(m) => {
+            if m.n_out != n_out || m.n_in != n_in || m.x4 {
+                return None;
+            }
+            let sc = if m.kind.is_lamq() {
+                let bs = m.block_scales.as_ref()?;
+                if bs.e8m0.is_some() || bs.s.len() != n_out + crate::lamq::table_len(m.kind) {
+                    return None;
+                }
+                Some(CBIT | bd.cst(&bs.s) as u64)
+            } else if matches!(m.kind, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) && m.block_scales.is_none() {
+                None
+            } else {
+                return None;
+            };
+            let align = match m.kind {
+                GgmlType::F16 | GgmlType::BF16 => 2,
+                GgmlType::F32 => 4,
+                _ => 1,
+            };
+            if !(m.data.as_ptr() as usize).is_multiple_of(align) {
+                return None;
+            }
+            (m.kind, bd.dev(m.data.as_ptr() as usize, m.data.len())?, sc)
+        }
+        _ => return None,
+    };
+    let code = kind_code(kind)?;
+    let rb = match kind {
+        GgmlType::BF16 | GgmlType::F16 => 2 * n_in,
+        GgmlType::F32 => 4 * n_in,
+        k => k.row_bytes(n_in),
+    };
+    Some((code, data, sc, rb))
+}
+
+/// A LoRA update the matvec adds (the graph's `LoraUp` after the linear).
+#[derive(Clone, Copy)]
+struct MvLora {
+    u: u64,
+    bt: u64,
+    sc: u64,
+    /// The strengths (arena).
+    st: u64,
+    r: u32,
+    nch: u32,
+}
+
+/// `lq_mv` of `w` over arena address `x` into `y` (mode 0 store, 1 add, 2 gated add, 3 gated
+/// store; `idx`: scattered rows, a constants address).
+#[allow(clippy::too_many_arguments)]
+fn mv_op(
+    bd: &mut Build,
+    ops: &mut Vec<LOp>,
+    fns: &Funcs,
+    w: &WeightRef,
+    n_out: usize,
+    n_in: usize,
+    x: u64,
+    y: u64,
+    mode: u32,
+    gate: Option<u64>,
+    idx: Option<u64>,
+    lora: Option<MvLora>,
+) -> Option<()> {
+    if !n_in.is_multiple_of(32) {
+        return None;
+    }
+    let (code, data, sc, rb) = weight(bd, w, n_out, n_in)?;
+    let ks = match n_out {
+        0..=512 => 8,
+        513..=2048 => 4,
+        2049..=4096 => 2,
+        _ => 1,
+    }
+    .min((n_in / 256).max(1));
+    let l = lora.unwrap_or(MvLora {
+        u: 0,
+        bt: 0,
+        sc: 0,
+        st: 0,
+        r: 0,
+        nch: 0,
+    });
+    ops.push(LOp::K(K {
+        f: fns.mv,
+        grid: (n_out.div_ceil(8 / ks) as u32, 1, 1),
+        block: 256,
+        shmem: 0,
+        args: vec![
+            A::P(data),
+            A::P(sc.unwrap_or(CBIT)),
+            A::P(x),
+            A::P(y),
+            A::U(n_out as u32),
+            A::U(n_in as u32),
+            A::U(code),
+            A::U(mode),
+            A::U(rb as u32),
+            A::U(sc.is_some() as u32),
+            A::U(ks as u32),
+            A::P(gate.unwrap_or(0)),
+            A::P(idx.unwrap_or(0)),
+            A::P(l.u),
+            A::P(l.bt),
+            A::P(l.sc),
+            A::P(l.st),
+            A::U(l.r),
+            A::U(l.nch),
+        ],
+    }));
+    Some(())
+}
+
+/// `lq_fold` of `n` values at `x` into `out` with `f`'s blocks and signs (`per_block`: one block's
+/// signs for every block).
+fn fold_op(bd: &mut Build, ops: &mut Vec<LOp>, fns: &Funcs, f: &crate::hadamard::Fold, x: u64, out: u64, n: usize) -> Option<()> {
+    if f.perm.is_some() || f.regular || f.block > 8192 || !f.block.is_power_of_two() || !n.is_multiple_of(f.block) {
+        return None;
+    }
+    let has = !f.signs.is_empty();
+    if has && f.signs.len() != n {
+        return None;
+    }
+    let signs = if has { CBIT | bd.cst(&f.signs) as u64 } else { CBIT };
+    ops.push(LOp::K(K {
+        f: fns.fold,
+        grid: ((n / f.block) as u32, 1, 1),
+        block: (f.block / 2).clamp(32, 1024) as u32,
+        shmem: (4 * f.block) as u32,
+        args: vec![
+            A::P(x),
+            A::P(out),
+            A::P(signs),
+            A::U(f.block as u32),
+            A::U(has as u32),
+            A::F(1.0 / (f.block as f32).sqrt()),
+        ],
+    }));
+    Some(())
+}
+
+/// The plan of `m`'s graph `g` on `be` (see [`crate::lamq::gpu_plan`]).
+pub(crate) fn plan(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>) -> Option<Box<dyn DecodePlan>> {
+    if !be.bind() {
+        return None;
+    }
+    match build(be, m, g) {
+        Ok(p) => Some(Box::new(p)),
+        Err(why) => {
+            if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+                eprintln!("[LookAtMyQuant cuda plan: {why}]");
+            }
+            None
+        }
+    }
+}
+
+fn build(be: &'static CudaBackend, m: &crate::qwen::QwenModel<'_>, g: &Graph<'_>) -> Result<LamqPlan, String> {
+    let fns = funcs(be).ok_or("its kernels did not build")?;
+    let head = m.lamq_head.as_ref().ok_or("not a pack")?;
+    let mut bd = Build {
+        be,
+        spans: Vec::new(),
+        consts: vec![0u8; 16],
+        seen: HashMap::new(),
+        tables: Vec::new(),
+        table_at: HashMap::new(),
+    };
+    // The pack's files, copied up once.
+    for &(a, l) in head.spans() {
+        let d = be
+            .upload_bytes(a as *const u8, l)
+            .ok_or("the pack's files do not fit in device memory")?;
+        bd.spans.push((a, a + l, d));
+    }
+    // The arena layout (offsets), its address once allocated.
+    let mut off = Vec::with_capacity(g.bufs.len());
+    let mut at = 0usize;
+    for &n in &g.bufs {
+        off.push(at);
+        at += (n * 4).next_multiple_of(256);
+    }
+    let mut take = |bytes: usize| {
+        let o = at;
+        at += bytes.next_multiple_of(256);
+        o
+    };
+    let (vocab, cols) = head.shape();
+    let logits_o = take(vocab * 4);
+    let head_x_o = take(head.buckets().len() * cols * 4);
+    let mut moe: Vec<&crate::lamq::Experts> = Vec::new();
+    for l in &m.layers {
+        if let crate::qwen::Ffn::Moe(crate::qwen::Moe { lamq: Some(e), .. }) = &l.ffn {
+            moe.push(e);
+        }
+    }
+    let (mut kx, mut hx, mut ix) = (1, 1, 1);
+    for e in &moe {
+        (kx, hx, ix) = (kx.max(e.top_k), hx.max(e.hidden()), ix.max(e.inter));
+    }
+    let xs_o = [
+        take(hx * 4),
+        take(kx * 2 * ix * 4),
+        take(kx * ix * 4),
+        take(kx * hx * 4),
+        take(kx * hx * 4),
+    ];
+    let str_o = take(g.strengths.len().max(1) * 4);
+    let xtab_o = take(moe.len() * kx * XD_BYTES);
+    // Attention scores: a row per head of the most positions an attention takes.
+    let mut att_rows = 1;
+    let mut att_cap = 1;
+    for op in &g.ops {
+        if let Op::AttendSel { nh, ratio, top, .. } = *op {
+            att_rows = att_rows.max(nh);
+            att_cap = att_cap.max((top + 2) * ratio);
+        }
+    }
+    let att_o = take(att_rows * att_cap * 4);
+    let cs_len: usize = g.rope_halves.iter().map(|h| 2 * h).sum();
+    let mut arena = 0u64;
+    if unsafe { be.cu.cuMemAlloc_v2(&mut arena, at.max(256)) } != 0 {
+        return Err("no arena".into());
+    }
+    let mut owned = vec![arena];
+    let mut csb = 0u64;
+    if unsafe { be.cu.cuMemAlloc_v2(&mut csb, (cs_len * 4).max(256)) } != 0 {
+        return Err("no rope buffer".into());
+    }
+    owned.push(csb);
+    let byte = |v: View| arena + (off[v.buf] + v.off * 4) as u64;
+    let a_at = |o: usize| arena + o as u64;
+    let xs = xs_o.map(a_at);
+    // The layers' experts.
+    let mut layers = Vec::with_capacity(moe.len());
+    let mut cold_store = None;
+    for (i, e) in moe.iter().enumerate() {
+        let (h, mi) = (e.hidden(), e.inter);
+        if 2 * mi > 2048 || h > 4096 || !h.is_power_of_two() || !mi.is_power_of_two() || e.top_k > 32 {
+            return Err(format!("experts of {h} x {mi}"));
+        }
+        let signs = CBIT | bd.cst(e.gu_in_signs()) as u64;
+        let (mut hot, mut kinds, mut tabs, mut cold) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for x in 0..e.n {
+            let desc = if e.is_hot(x) {
+                let d = e
+                    .gpu_hot(x)
+                    .ok_or_else(|| format!("layer {}: expert {x} in a format the plan does not take", e.layer()))?;
+                let lens = |s: &crate::lamq::XSide, m: usize, n: usize| -> [usize; 4] {
+                    if s.kind == GgmlType::NVFP4 {
+                        [m * n / 2, m * n / 16, 16, 4]
+                    } else {
+                        [m * s.kind.row_bytes(n), 2 * m, n / 8, m / 8]
+                    }
+                };
+                let (lg, ld) = (lens(&d.gu, 2 * mi, h), lens(&d.dn, h, mi));
+                let parts = [
+                    (d.gu.codes, lg[0]),
+                    (d.gu.scales, lg[1]),
+                    (d.gu.s_in, lg[2]),
+                    (d.gu.s_out, lg[3]),
+                    (d.dn.codes, ld[0]),
+                    (d.dn.scales, ld[1]),
+                    (d.dn.s_in, ld[2]),
+                    (d.dn.s_out, ld[3]),
+                ];
+                let mut a = [0u64; 8];
+                for (j, &(p, len)) in parts.iter().enumerate() {
+                    if p != 0 {
+                        a[j] = bd.dev(p, len).ok_or("an expert's memory")?;
+                    }
+                }
+                hot.push(Some(a));
+                cold.push(None);
+                d
+            } else {
+                let store = e.cold_store().ok_or("cold experts without a cold store")?;
+                cold_store.get_or_insert_with(|| store.clone());
+                let c = store
+                    .gpu_desc(e.layer(), x)
+                    .ok_or_else(|| format!("layer {}: cold expert {x} in a format the plan does not take", e.layer()))?;
+                hot.push(None);
+                cold.push(Some(c));
+                c.x
+            };
+            kinds.push([
+                kind_code(desc.gu.kind).ok_or("expert kind")?,
+                kind_code(desc.dn.kind).ok_or("expert kind")?,
+            ]);
+            let mut tab = |s: &crate::lamq::XSide| {
+                if s.kind == GgmlType::NVFP4 {
+                    0
+                } else {
+                    bd.table(s.table, crate::lamq::table_len(s.kind))
+                }
+            };
+            tabs.push([tab(&desc.gu), tab(&desc.dn)]);
+        }
+        let nv = kinds.iter().any(|k: &[u32; 2]| k[0] == 300);
+        layers.push(LayerX {
+            layer: e.layer(),
+            n: e.n,
+            k: e.top_k,
+            h,
+            inter: mi,
+            signs,
+            hot,
+            kinds,
+            tabs,
+            cold,
+            nv,
+            xtab: a_at(xtab_o + i * kx * XD_BYTES),
+        });
+    }
+    // The ops.
+    let unit_of = |i: usize| g.units.iter().rev().find(|u| u.0 <= i).map(|u| u.1);
+    let mut cs_off = Vec::with_capacity(g.rope_halves.len());
+    let mut acc = 0;
+    for &h in &g.rope_halves {
+        cs_off.push(acc);
+        acc += 2 * h;
+    }
+    let cs_at = |rope: usize| csb + 4 * cs_off[rope] as u64;
+    let mut ops: Vec<LOp> = Vec::with_capacity(g.ops.len());
+    let mut skip = 0usize;
+    let mut i = 0;
+    while i < g.ops.len() {
+        if skip > 0 {
+            skip -= 1;
+            i += 1;
+            continue;
+        }
+        let op = &g.ops[i];
+        // The hyper-connection read's halves.
+        if let Some((used, lops)) = hc_a(&mut bd, fns, &g.ops[i..], &byte) {
+            ops.extend(lops);
+            skip = used - 1;
+            i += 1;
+            continue;
+        }
+        if let Some((used, lop)) = hc_b(&mut bd, fns, &g.ops[i..], &byte) {
+            ops.push(lop);
+            skip = used - 1;
+            i += 1;
+            continue;
+        }
+        // A linear and the LoRA update after it.
+        if let Op::Linear {
+            w,
+            w2: None,
+            n_out,
+            n_in,
+            x,
+            y,
+            mode,
+            ..
+        } = op
+        {
+            let lora = match (g.ops.get(i + 1), g.ops.get(i + 2)) {
+                (
+                    Some(Op::LoraDown { a, x: dx, u, r, n_in: dn }),
+                    Some(Op::LoraUp {
+                        bt,
+                        scale,
+                        u: u2,
+                        y: y2,
+                        r: r2,
+                        n_out: no2,
+                        ..
+                    }),
+                ) if u == u2 && y == y2 && r == r2 && no2 == n_out && dn == n_in => Some((a, *dx, *u, *r, bt, scale)),
+                _ => None,
+            };
+            let (md, gate) = match mode {
+                LinMode::Store => (0, None),
+                LinMode::Add => (1, None),
+                LinMode::AddGated(v) => (2, Some(byte(*v))),
+                _ => return Err("a linear's mode".into()),
+            };
+            let mut ml = None;
+            if let Some((a, dx, u, r, bt, scale)) = lora {
+                let nch = crate::gpu::decode::lora_chunks(*n_in);
+                let ad = match a {
+                    std::borrow::Cow::Borrowed(v) => bd.dev(v.as_ptr() as usize, v.len() * 4).ok_or("a LoRA factor")?,
+                    std::borrow::Cow::Owned(v) => CBIT | bd.cst_owned(v) as u64,
+                };
+                ops.push(LOp::K(K {
+                    f: fns.lora_down,
+                    grid: ((nch * r) as u32, 1, 1),
+                    block: 256,
+                    shmem: 0,
+                    args: vec![A::P(ad), A::P(byte(dx)), A::P(byte(u)), A::U(*n_in as u32), A::U(r as u32)],
+                }));
+                let btd = match bt {
+                    std::borrow::Cow::Borrowed(v) => bd.dev(v.as_ptr() as usize, v.len() * 4).ok_or("a LoRA factor")?,
+                    std::borrow::Cow::Owned(v) => CBIT | bd.cst_owned(v) as u64,
+                };
+                ml = Some(MvLora {
+                    u: byte(u),
+                    bt: btd,
+                    sc: CBIT | bd.cst_u32(scale) as u64,
+                    st: a_at(str_o),
+                    r: r as u32,
+                    nch: nch as u32,
+                });
+                skip = 2;
+            }
+            mv_op(&mut bd, &mut ops, fns, w, *n_out, *n_in, byte(*x), byte(*y), md, gate, None, ml)
+                .ok_or_else(|| format!("op {i} (linear) is not supported"))?;
+            i += 1;
+            continue;
+        }
+        lower(&mut bd, &mut ops, op, &byte, fns, g, &cs_at, a_at(att_o), att_cap).ok_or_else(|| format!("op {i} is not supported"))?;
+        if let Op::Experts(ex) = op {
+            if !ex.gate.is_empty() {
+                return Err("routed experts other than the pack's".into());
+            }
+            let li = unit_of(i).ok_or("experts outside a layer")?;
+            let xi = layers.iter().position(|l| l.layer == li).ok_or("experts of an unknown layer")?;
+            if ex.k != layers[xi].k || ex.h != layers[xi].h {
+                return Err("experts' shape".into());
+            }
+            ops.push(LOp::Experts {
+                i: xi,
+                x: byte(ex.x),
+                sel: byte(ex.sel),
+                y: byte(ex.y),
+                add: ex.add,
+            });
+        }
+        i += 1;
+    }
+    // The head.
+    let mut hops = Vec::new();
+    for (bi, (lin, rows)) in head.buckets().iter().enumerate() {
+        let mut x = byte(g.hidden);
+        if let Some(f) = lin.fold.as_deref() {
+            let hx = a_at(head_x_o + bi * cols * 4);
+            fold_op(&mut bd, &mut hops, fns, f, x, hx, cols).ok_or("a head bucket's transform")?;
+            x = hx;
+        }
+        let idx = CBIT | bd.cst_u32(rows) as u64;
+        mv_op(
+            &mut bd,
+            &mut hops,
+            fns,
+            &lin.as_ref(),
+            rows.len(),
+            cols,
+            x,
+            a_at(logits_o),
+            0,
+            None,
+            Some(idx),
+            None,
+        )
+        .ok_or_else(|| format!("a head bucket of {} rows", rows.len()))?;
+    }
+    // The constants and tables, uploaded; their offsets resolved.
+    let consts = be.upload_bytes(bd.consts.as_ptr(), bd.consts.len()).ok_or("no constants")?;
+    owned.push(consts);
+    let tables = be
+        .upload_bytes(bd.tables.as_ptr() as *const u8, (bd.tables.len() * 4).max(4))
+        .ok_or("no tables")?;
+    owned.push(tables);
+    for d in bd.spans.iter().map(|s| s.2) {
+        owned.push(d);
+    }
+    let fix = |v: u64| if v & CBIT != 0 { consts + (v & !CBIT) } else { v };
+    for op in ops.iter_mut().chain(hops.iter_mut()) {
+        if let LOp::K(k) = op {
+            for a in k.args.iter_mut() {
+                if let A::P(v) = a {
+                    *v = fix(*v);
+                }
+            }
+        }
+    }
+    for l in layers.iter_mut() {
+        l.signs = fix(l.signs);
+    }
+    // The device cold-expert cache.
+    let cache = match &cold_store {
+        Some(store) => {
+            let slot = layers
+                .iter()
+                .flat_map(|l| l.cold.iter().flatten().map(|c| c.nbytes))
+                .max()
+                .unwrap_or(0)
+                .next_multiple_of(4096);
+            let n = (store.cached().1 / slot.max(1)).max(3 * kx);
+            let mut base = 0u64;
+            if unsafe { be.cu.cuMemAlloc_v2(&mut base, n * slot) } != 0 {
+                return Err("no cold-expert cache".into());
+            }
+            let stage_bytes = kx * slot;
+            let mut stage = std::ptr::null_mut();
+            if unsafe { be.cu.cuMemAllocHost_v2(&mut stage, stage_bytes) } != 0 {
+                unsafe { be.cu.cuMemFree_v2(base) };
+                return Err("no page-locked staging".into());
+            }
+            Some(ColdCache {
+                base,
+                slot,
+                owner: vec![None; n],
+                stamp: vec![0; n],
+                map: HashMap::new(),
+                clock: 0,
+                stage: stage as *mut u8,
+                stage_bytes,
+            })
+        }
+        None => None,
+    };
+    if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+        eprintln!(
+            "[LookAtMyQuant cuda plan: {} launches, arena {:.1} MB, constants {:.1} MB, {} copied spans, cold cache {}]",
+            ops.len(),
+            at as f64 / 1e6,
+            bd.consts.len() as f64 / 1e6,
+            bd.spans.len(),
+            cache
+                .as_ref()
+                .map_or("none".into(), |c| format!("{} slots of {} KB", c.owner.len(), c.slot >> 10))
+        );
+    }
+    Ok(LamqPlan {
+        be,
+        id: PLAN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        owned,
+
+        csb,
+        cs_len,
+        ops,
+        head: hops,
+        kv: g.kv.clone(),
+        states: g.states.clone(),
+        input: (byte(g.input), if g.n_input == 0 { g.n_hidden } else { g.n_input }),
+        input2: g.input2.map(|(v, n)| (byte(v), n)),
+        hidden: (byte(g.hidden), g.n_hidden),
+        capture: g.capture.map(|(v, n)| (byte(v), n)),
+        logits: (a_at(logits_o), vocab),
+        strengths: g.strengths.clone(),
+        strengths_at: a_at(str_o),
+        layers,
+        xs,
+        tables,
+        cold: cold_store,
+        cache: Mutex::new(cache),
+        busy: Mutex::new(()),
+        fns,
+    })
+}
+
+/// `[HcPost]`, the norms of a hyper-connection read and its down projection's transform as
+/// `lq_hca1` / `lq_hca2` (more than 1024 values; else the graph's ops).
+fn hc_a(bd: &mut Build, fns: &Funcs, ops: &[Op], byte: &dyn Fn(View) -> u64) -> Option<(usize, Vec<LOp>)> {
+    let (post, at) = match ops.first()? {
+        Op::HcPost { x, y, inj, n, hc } => (Some((*x, *y, *inj, *n, *hc)), 1),
+        _ => (None, 0),
+    };
+    let Op::Norm {
+        x: x0,
+        out: o0,
+        n: h,
+        rows: 1,
+        add: false,
+        eps,
+        pre,
+        w: Some(w0),
+        ..
+    } = ops.get(at)?
+    else {
+        return None;
+    };
+    if *pre != 1.0 || w0.len() != *h {
+        return None;
+    }
+    let mut hc = 1;
+    while let Some(Op::Norm {
+        x,
+        out,
+        n,
+        rows: 1,
+        add: false,
+        eps: e2,
+        w: Some(w),
+        ..
+    }) = ops.get(at + hc)
+    {
+        if *n != *h || e2 != eps || *x != x0.at(hc * h) || *out != o0.at(hc * h) || w.as_ptr() as usize != w0.as_ptr() as usize + 4 * hc * h
+        {
+            break;
+        }
+        hc += 1;
+    }
+    let n = hc * h;
+    let Some(Op::Fold {
+        x: fx,
+        out: xf,
+        n: fnn,
+        fold,
+    }) = ops.get(at + hc)
+    else {
+        return None;
+    };
+    if *fx != *o0 || *fnn != n || n > 8192 || n <= 1024 || !n.is_multiple_of(1024) || fold.perm.is_some() || fold.regular {
+        return None;
+    }
+    if fold.signs.len() != n
+        || !(fold.block <= 1024 && 1024usize.is_multiple_of(fold.block) || fold.block.is_multiple_of(1024) && fold.block <= n)
+    {
+        return None;
+    }
+    if let Some((px, _, _, pn, phc)) = post
+        && (px != *x0 || pn != *h || phc != hc)
+    {
+        return None;
+    }
+    // SAFETY: the norms' weights are one slice of the model's (consecutive rows, checked).
+    let wall = unsafe { std::slice::from_raw_parts(w0.as_ptr(), n) };
+    let (wo, so) = (CBIT | bd.cst(wall) as u64, CBIT | bd.cst(&fold.signs) as u64);
+    let (xo, no, fo) = (byte(*x0), byte(*o0), byte(*xf));
+    let (yo, io) = post.map_or((xo, xo), |(_, y, inj, _, _)| (byte(y), byte(inj)));
+    let p = post.is_some() as u32;
+    let o1 = LOp::K(K {
+        f: fns.hca1,
+        grid: ((n / 1024) as u32, 1, 1),
+        block: 1024,
+        shmem: 0,
+        args: vec![
+            A::P(xo),
+            A::P(yo),
+            A::P(io),
+            A::P(wo),
+            A::P(so),
+            A::P(no),
+            A::P(fo),
+            A::U(*h as u32),
+            A::U(hc as u32),
+            A::U(p),
+            A::F(*eps),
+            A::U(fold.block as u32),
+        ],
+    });
+    let o2 = LOp::K(K {
+        f: fns.hca2,
+        grid: (4, 1, 1),
+        block: 256,
+        shmem: 0,
+        args: vec![
+            A::P(xo),
+            A::P(yo),
+            A::P(io),
+            A::P(fo),
+            A::U(*h as u32),
+            A::U(hc as u32),
+            A::U(p),
+            A::U(fold.block as u32),
+            A::F(1.0 / (fold.block as f32).sqrt()),
+        ],
+    });
+    Some((at + hc + 1, vec![o1, o2]))
+}
+
+/// The rest of a hyper-connection read as `lq_hcb` (see the Metal plan's `hc_b`).
+fn hc_b(bd: &mut Build, fns: &Funcs, ops: &[Op], byte: &dyn Fn(View) -> u64) -> Option<(usize, LOp)> {
+    let [
+        Op::Ew {
+            kind: Ew::SiluScale(act),
+            a: lo,
+            b: None,
+            out: lo2,
+            n: lr,
+        },
+        Op::Fold {
+            x: fx,
+            out: f2,
+            n: fnn,
+            fold,
+        },
+        Op::Linear {
+            w,
+            w2: None,
+            n_out,
+            n_in,
+            x: lx,
+            y: gate,
+            mode: LinMode::Store,
+            ..
+        },
+        Op::HcPre {
+            gate: g2,
+            xn,
+            out,
+            n: h,
+            hc,
+        },
+        ..,
+    ] = ops
+    else {
+        return None;
+    };
+    if lo != lo2 || fx != lo || fnn != lr || lx != f2 || n_in != lr || *n_out != hc * h || g2 != gate || *lr > 1024 {
+        return None;
+    }
+    if fold.perm.is_some() || fold.regular || fold.signs.len() != *lr || !lr.is_multiple_of(fold.block) || !lr.is_multiple_of(32) {
+        return None;
+    }
+    let (code, data, sc, rb) = weight(bd, w, *n_out, *n_in)?;
+    if code == 300 {
+        return None;
+    }
+    let so = CBIT | bd.cst(&fold.signs) as u64;
+    Some((
+        4,
+        LOp::K(K {
+            f: fns.hcb,
+            grid: (h.div_ceil(8) as u32, 1, 1),
+            block: 256,
+            shmem: 0,
+            args: vec![
+                A::P(data),
+                A::P(sc.unwrap_or(CBIT)),
+                A::P(byte(*lo)),
+                A::P(byte(*xn)),
+                A::P(byte(*out)),
+                A::P(so),
+                A::U(*h as u32),
+                A::U(*hc as u32),
+                A::U(*lr as u32),
+                A::U(code),
+                A::U(rb as u32),
+                A::U(sc.is_some() as u32),
+                A::U(fold.block as u32),
+                A::F(1.0 / (fold.block as f32).sqrt()),
+                A::F(*act),
+            ],
+        }),
+    ))
+}
+
+/// Translates one graph op (the placeholder experts: nothing; the linears: see `build`).
+#[allow(clippy::too_many_arguments)]
+fn lower(
+    bd: &mut Build,
+    ops: &mut Vec<LOp>,
+    op: &Op,
+    byte: &dyn Fn(View) -> u64,
+    fns: &Funcs,
+    g: &Graph,
+    cs_at: &dyn Fn(usize) -> u64,
+    att: u64,
+    att_cap: usize,
+) -> Option<()> {
+    let k = |f: *mut c_void, grid: (u32, u32, u32), block: u32, args: Vec<A>| {
+        LOp::K(K {
+            f,
+            grid,
+            block,
+            shmem: 0,
+            args,
+        })
+    };
+    let ew = |ops: &mut Vec<LOp>, a: View, b: View, out: View, n: usize, kind: u32, p: [f32; 3]| {
+        ops.push(k(
+            fns.ew,
+            (n.div_ceil(256) as u32, 1, 1),
+            256,
+            vec![
+                A::P(byte(a)),
+                A::P(byte(b)),
+                A::P(byte(out)),
+                A::U(n as u32),
+                A::U(kind),
+                A::F(p[0]),
+                A::F(p[1]),
+                A::F(p[2]),
+            ],
+        ));
+    };
+    match op {
+        Op::Norm {
+            x,
+            out,
+            w,
+            pre,
+            n,
+            rows,
+            x_stride,
+            out_stride,
+            eps,
+            add,
+        } => {
+            let (wb, per) = match w {
+                Some(w) if w.len() == *n => (CBIT | bd.cst(w) as u64, 0),
+                Some(w) if w.len() == n * rows => (CBIT | bd.cst(w) as u64, *n),
+                Some(_) => return None,
+                None => (CBIT, 0),
+            };
+            ops.push(k(
+                fns.norm,
+                (*rows as u32, 1, 1),
+                256,
+                vec![
+                    A::P(byte(*x)),
+                    A::P(byte(*out)),
+                    A::P(wb),
+                    A::U(*n as u32),
+                    A::F(*eps),
+                    A::U(w.is_some() as u32),
+                    A::U(*add as u32),
+                    A::U(*x_stride as u32),
+                    A::U(*out_stride as u32),
+                    A::F(*pre),
+                    A::U(per as u32),
+                ],
+            ));
+        }
+        Op::Fold { x, out, n, fold } => fold_op(bd, ops, fns, fold, byte(*x), byte(*out), *n)?,
+        Op::Ew { kind, a, b, out, n } => {
+            let (kd, p) = match *kind {
+                Ew::Scale(s) => (0, [s, 0.0, 0.0]),
+                Ew::Combine { sa, sb, s } => (2, [sa, sb, s]),
+                Ew::SiluScale(s) => (3, [s, 0.0, 0.0]),
+                _ => return None,
+            };
+            ew(ops, *a, b.unwrap_or(*a), *out, *n, kd, p);
+        }
+        Op::HcPre { gate, xn, out, n, hc } => ew(ops, *gate, *xn, *out, *n, 4, [*hc as f32, 0.0, 1.0 / *hc as f32]),
+        Op::HcPost { x, y, inj, n, hc } => ew(ops, *y, *inj, *x, hc * n, 5, [*n as f32, 1.0 / *hc as f32, 0.0]),
+        Op::Glu {
+            g: gg,
+            u,
+            out,
+            n,
+            gelu: false,
+        } => ops.push(k(
+            fns.glu,
+            (n.div_ceil(256) as u32, 1, 1),
+            256,
+            vec![A::P(byte(*gg)), A::P(byte(*u)), A::P(byte(*out)), A::U(*n as u32)],
+        )),
+        Op::PleGate { k: kk, q, v, out, n, hc } => ops.push(k(
+            fns.ple_gate,
+            (*hc as u32, 1, 1),
+            1024,
+            vec![A::P(byte(*kk)), A::P(byte(*q)), A::P(byte(*v)), A::P(byte(*out)), A::U(*n as u32)],
+        )),
+        Op::GdnConv {
+            x,
+            out,
+            state,
+            w,
+            dim,
+            kc,
+            bias: None,
+        } => {
+            if g.states.get(*state) != Some(&((kc - 1) * dim)) {
+                return None;
+            }
+            let wd = if w.len() * 4 < 1 << 16 {
+                CBIT | bd.cst(w) as u64
+            } else {
+                bd.dev(w.as_ptr() as usize, w.len() * 4)?
+            };
+            ops.push(k(
+                fns.gdn_conv,
+                (dim.div_ceil(256) as u32, 1, 1),
+                256,
+                vec![
+                    A::P(byte(*x)),
+                    A::P(byte(*out)),
+                    A::St(*state),
+                    A::P(wd),
+                    A::U(*dim as u32),
+                    A::U(*kc as u32),
+                ],
+            ));
+        }
+        Op::GdnRule(r) => {
+            let ok = r.hdk.is_multiple_of(32)
+                && r.hdk <= 256
+                && r.hdv.is_multiple_of(32)
+                && r.hdk / 32 * r.hdv <= 1024
+                && r.nk > 0
+                && r.nv.is_multiple_of(r.nk);
+            if !ok || g.states.get(r.state) != Some(&(r.nv * r.hdk * r.hdv)) || r.norm_w.len() != r.hdv {
+                return None;
+            }
+            let mut v = r.decay_coef.to_vec();
+            v.extend_from_slice(r.dt_bias);
+            v.extend_from_slice(r.norm_w);
+            let c = CBIT | bd.cst_owned(&v) as u64;
+            ops.push(k(
+                fns.gdn_rule,
+                (r.nv as u32, 1, 1),
+                (r.hdk / 32 * r.hdv) as u32,
+                vec![
+                    A::P(byte(r.c)),
+                    A::P(byte(r.z)),
+                    A::P(byte(r.b)),
+                    A::P(byte(r.a)),
+                    A::P(byte(r.out)),
+                    A::St(r.state),
+                    A::P(c),
+                    A::U(r.nk as u32),
+                    A::U(r.nv as u32),
+                    A::U((r.nk * r.hdk) as u32),
+                    A::U(r.tiled as u32 | (r.sigmoid_gate as u32) << 1),
+                    A::F(r.eps),
+                    A::F((r.hdk as f32).powf(-0.5)),
+                    A::U(r.hdk as u32),
+                    A::U(r.hdv as u32),
+                ],
+            ));
+        }
+        Op::QkRope {
+            qkv,
+            q_out,
+            kv,
+            nh,
+            nkv,
+            hd,
+            half_rot,
+            q_stride,
+            k_off,
+            v_off,
+            interleaved: false,
+            q_norm,
+            k_norm,
+            eps,
+            rope,
+            v_norm: false,
+            v_from_k: false,
+        } => {
+            if g.kv.get(*kv) != Some(&(*nkv, *hd)) || *hd > 512 || g.rope_halves.get(*rope) != Some(half_rot) {
+                return None;
+            }
+            let qn = q_norm.map_or(CBIT, |w| CBIT | bd.cst(w) as u64);
+            let kn = k_norm.map_or(CBIT, |w| CBIT | bd.cst(w) as u64);
+            ops.push(k(
+                fns.qk_rope,
+                ((nh + 2 * nkv) as u32, 1, 1),
+                *hd as u32,
+                vec![
+                    A::P(byte(*qkv)),
+                    A::P(byte(*q_out)),
+                    A::Kv(*kv, false),
+                    A::Kv(*kv, true),
+                    A::P(qn),
+                    A::P(kn),
+                    A::U(*nh as u32),
+                    A::U(*nkv as u32),
+                    A::U(*hd as u32),
+                    A::U(*half_rot as u32),
+                    A::U(*q_stride as u32),
+                    A::U(*k_off as u32),
+                    A::U(*v_off as u32),
+                    A::Pos,
+                    A::U(q_norm.is_some() as u32),
+                    A::U(k_norm.is_some() as u32),
+                    A::F(*eps),
+                    A::P(cs_at(*rope)),
+                ],
+            ));
+        }
+        Op::QsaKey {
+            k: kk,
+            kv,
+            d,
+            ratio,
+            norm,
+            eps,
+            half_rot,
+            rope,
+        } => {
+            if *d > 512
+                || norm.len() != *d
+                || 2 * half_rot > *d
+                || g.rope_halves.get(*rope) != Some(half_rot)
+                || g.kv.get(*kv) != Some(&(1, *d))
+            {
+                return None;
+            }
+            ops.push(k(
+                fns.qsa_key,
+                (1, 1, 1),
+                *d as u32,
+                vec![
+                    A::P(byte(*kk)),
+                    A::Kv(*kv, false),
+                    A::Kv(*kv, true),
+                    A::P(CBIT | bd.cst(norm) as u64),
+                    A::U(*d as u32),
+                    A::U(*ratio as u32),
+                    A::U(*half_rot as u32),
+                    A::Pos,
+                    A::F(*eps),
+                    A::P(cs_at(*rope)),
+                ],
+            ));
+        }
+        Op::QsaSelect {
+            q,
+            kv,
+            nh,
+            d,
+            ratio,
+            top,
+            norm,
+            eps,
+            scale,
+            half_rot,
+            rope,
+            scores,
+            cap,
+            sel,
+        } => {
+            if *nh > 8 || nh * d > 1024 || norm.len() != *d || 2 * half_rot > *d || g.rope_halves.get(*rope) != Some(half_rot) {
+                return None;
+            }
+            ops.push(k(
+                fns.qsa_score,
+                (cap.div_ceil(256) as u32, 1, 1),
+                256,
+                vec![
+                    A::P(byte(*q)),
+                    A::Kv(*kv, true),
+                    A::P(CBIT | bd.cst(norm) as u64),
+                    A::P(byte(*scores)),
+                    A::U(*nh as u32),
+                    A::U(*d as u32),
+                    A::U(*half_rot as u32),
+                    A::U(*ratio as u32),
+                    A::U(*top as u32),
+                    A::Pos,
+                    A::F(*eps),
+                    A::F(*scale),
+                    A::P(cs_at(*rope)),
+                ],
+            ));
+            ops.push(k(
+                fns.qsa_topk,
+                (1, 1, 1),
+                1024,
+                vec![
+                    A::P(byte(*scores)),
+                    A::P(byte(*sel)),
+                    A::U(*top as u32),
+                    A::U(*ratio as u32),
+                    A::Pos,
+                ],
+            ));
+        }
+        Op::AttendSel {
+            q,
+            out,
+            kv,
+            nh,
+            nkv,
+            hd,
+            scale,
+            gate,
+            sel,
+            ratio,
+            top,
+        } => {
+            if g.kv.get(*kv) != Some(&(*nkv, *hd)) || *hd > 512 || *nkv == 0 || !nh.is_multiple_of(*nkv) {
+                return None;
+            }
+            let (gb, gs) = gate.map_or((byte(*out), 0), |(v, s)| (byte(v), s));
+            ops.push(k(
+                fns.attn,
+                (*nh as u32, 1, 1),
+                256,
+                vec![
+                    A::P(byte(*q)),
+                    A::Kv(*kv, false),
+                    A::Kv(*kv, true),
+                    A::P(byte(*out)),
+                    A::P(gb),
+                    A::U(gs as u32),
+                    A::U(gate.is_some() as u32),
+                    A::P(byte(*sel)),
+                    A::U(*nh as u32),
+                    A::U(*nkv as u32),
+                    A::U(*hd as u32),
+                    A::F(*scale),
+                    A::Pos,
+                    A::U(*ratio as u32),
+                    A::U(*top as u32),
+                    A::P(att),
+                    A::U(att_cap as u32),
+                ],
+            ));
+        }
+        Op::Route {
+            x,
+            router,
+            gate,
+            n_exp,
+            h,
+            k: kk,
+            logits,
+            sel,
+            expert_scale: None,
+            sigmoid: None,
+        } => {
+            if *n_exp > 1024 || *kk > 32 || router.len() != n_exp * h {
+                return None;
+            }
+            let rw = crate::ggml::GgufMatrix {
+                kind: GgmlType::F32,
+                // SAFETY: the router lives as long as the model, which keeps the plan.
+                data: unsafe { crate::quant::QBuf::borrowed(std::slice::from_raw_parts(router.as_ptr() as *const u8, router.len() * 4)) },
+                n_out: *n_exp,
+                n_in: *h,
+                block_scales: None,
+                x4: false,
+            };
+            mv_op(
+                bd,
+                ops,
+                fns,
+                &WeightRef::Gguf(&rw),
+                *n_exp,
+                *h,
+                byte(*x),
+                byte(*logits),
+                0,
+                None,
+                None,
+                None,
+            )?;
+            if let Some(gw) = gate {
+                let gm = crate::ggml::GgufMatrix {
+                    kind: GgmlType::F32,
+                    data: unsafe { crate::quant::QBuf::borrowed(std::slice::from_raw_parts(gw.as_ptr() as *const u8, gw.len() * 4)) },
+                    n_out: 1,
+                    n_in: *h,
+                    block_scales: None,
+                    x4: false,
+                };
+                mv_op(
+                    bd,
+                    ops,
+                    fns,
+                    &WeightRef::Gguf(&gm),
+                    1,
+                    *h,
+                    byte(*x),
+                    byte(logits.at(*n_exp)),
+                    0,
+                    None,
+                    None,
+                    None,
+                )?;
+            }
+            ops.push(k(
+                fns.topk,
+                (1, 1, 1),
+                n_exp.next_multiple_of(32) as u32,
+                vec![A::P(byte(*logits)), A::P(byte(*sel)), A::U(*n_exp as u32), A::U(*kk as u32)],
+            ));
+        }
+        Op::Experts(_) => {}
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The slot of `key` (see the Metal plan's `claim`).
+fn claim(c: &mut ColdCache, key: (u32, u32), keep: u64) -> Option<(usize, bool)> {
+    if let Some(&s) = c.map.get(&key) {
+        c.stamp[s] = c.clock;
+        return Some((s, false));
+    }
+    let s = (0..c.owner.len())
+        .filter(|&s| c.stamp[s] < keep || c.owner[s].is_none())
+        .min_by_key(|&s| (c.owner[s].is_some(), c.stamp[s]))?;
+    if let Some(old) = c.owner[s].take() {
+        c.map.remove(&old);
+    }
+    c.owner[s] = Some(key);
+    c.map.insert(key, s);
+    c.stamp[s] = c.clock;
+    Some((s, true))
+}
+
+impl LamqPlan {
+    fn slot_of<'s>(&self, slot: &'s mut Slot) -> &'s mut CudaLamqSlot {
+        let fresh = !matches!(slot.0.as_ref().and_then(|b| b.downcast_ref::<CudaLamqSlot>()), Some(m) if m.plan == self.id);
+        if fresh {
+            slot.0 = Some(Box::new(CudaLamqSlot {
+                plan: self.id,
+                kv: vec![(0, 0, 0, 0); self.kv.len()],
+                states: Vec::new(),
+                cu: self.be.cu.clone(),
+                ctx: self.be.ctx,
+            }));
+        }
+        slot.0.as_mut().unwrap().downcast_mut::<CudaLamqSlot>().unwrap()
+    }
+
+    fn launch(&self, k: &K, st: &CudaLamqSlot, pos: usize) -> bool {
+        let mut vals: Vec<u64> = Vec::with_capacity(k.args.len());
+        for a in &k.args {
+            vals.push(match *a {
+                A::P(v) => v,
+                A::U(v) => v as u64,
+                A::F(v) => v.to_bits() as u64,
+                A::Kv(i, v) => {
+                    if v {
+                        st.kv[i].1
+                    } else {
+                        st.kv[i].0
+                    }
+                }
+                A::St(i) => st.states[i].0,
+                A::Pos => pos as u64,
+            });
+        }
+        let mut ptrs: Vec<*mut c_void> = vals.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
+        self.be.launch_shm(k.f, k.grid, k.block, k.shmem, &mut ptrs)
+    }
+
+    /// Prepares layer `lx`'s chosen experts (routing at arena `sel`): descriptors at its `xtab`,
+    /// the cold ones read and copied into the cache first.
+    fn prepare(&self, lx: &LayerX, sel: u64, cache: &mut Option<ColdCache>) -> bool {
+        let cu = &self.be.cu;
+        let k = lx.k;
+        let mut s = vec![0f32; 2 * k];
+        if unsafe { cu.cuMemcpyDtoH_v2(s.as_mut_ptr() as *mut c_void, sel, 8 * k) } != 0 {
+            return false;
+        }
+        let mut chosen: Vec<(u32, f32)> = (0..k).map(|j| (s[j].to_bits(), s[k + j])).collect();
+        chosen.sort_by_key(|c| c.0);
+        if chosen.iter().any(|c| c.0 as usize >= lx.n) {
+            return false;
+        }
+        let mut addrs = vec![[0u64; 8]; k];
+        let mut need: Vec<(usize, usize, usize)> = Vec::new();
+        let (mut hits, mut misses, mut bytes) = (0u64, 0u64, 0u64);
+        if let Some(c) = cache.as_mut() {
+            c.clock += 1;
+        }
+        for (j, &(x, _)) in chosen.iter().enumerate() {
+            let x = x as usize;
+            if let Some(a) = lx.hot[x] {
+                addrs[j] = a;
+                continue;
+            }
+            let (Some(c), Some(cd)) = (cache.as_mut(), lx.cold[x]) else {
+                return false;
+            };
+            let keep = c.clock;
+            let Some((sl, read)) = claim(c, (lx.layer as u32, x as u32), keep) else {
+                return false;
+            };
+            if read {
+                misses += 1;
+                bytes += cd.nbytes as u64;
+                need.push((sl, x, cd.nbytes));
+            } else {
+                hits += 1;
+            }
+            let at = c.base + (sl * c.slot) as u64;
+            let d = cd.x;
+            let off = |o: usize| if o == 0 { 0 } else { at + o as u64 };
+            addrs[j] = [
+                at + d.gu.codes as u64,
+                at + d.gu.scales as u64,
+                off(d.gu.s_in),
+                off(d.gu.s_out),
+                at + d.dn.codes as u64,
+                at + d.dn.scales as u64,
+                off(d.dn.s_in),
+                off(d.dn.s_out),
+            ];
+        }
+        if !need.is_empty() {
+            let (Some(c), Some(store)) = (cache.as_ref(), self.cold.as_ref()) else {
+                return false;
+            };
+            // Read into the page-locked staging (in pieces over all threads), then copied up.
+            let (stage, slot) = (c.stage as usize, c.slot);
+            const PIECE: usize = 128 << 10;
+            let pieces: Vec<(usize, usize, usize, usize)> = need
+                .iter()
+                .enumerate()
+                .flat_map(|(j, &(_, x, n))| (0..n.div_ceil(PIECE)).map(move |p| (j, x, p * PIECE, PIECE.min(n - p * PIECE))))
+                .collect();
+            let ok = std::sync::atomic::AtomicUsize::new(0);
+            let run = |i: usize| {
+                let (j, x, at, n) = pieces[i];
+                // SAFETY: each read fills its own part of the staging (a slot's worth per entry).
+                let buf = unsafe { std::slice::from_raw_parts_mut((stage + j * slot + at) as *mut u8, n) };
+                if store.read_entry_at(lx.layer, x, at, buf).is_ok() {
+                    ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            };
+            if need.len() > c.stage_bytes / slot.max(1) {
+                return false;
+            }
+            crate::pool::run(pieces.len(), &run);
+            if ok.load(std::sync::atomic::Ordering::Relaxed) != pieces.len() {
+                if let Some(c) = cache.as_mut() {
+                    for &(s, _, _) in &need {
+                        if let Some(o) = c.owner[s].take() {
+                            c.map.remove(&o);
+                        }
+                    }
+                }
+                return false;
+            }
+            for (j, &(s, _, n)) in need.iter().enumerate() {
+                let dst = c.base + (s * c.slot) as u64;
+                if unsafe { cu.cuMemcpyHtoD_v2(dst, (stage + j * slot) as *const c_void, n) } != 0 {
+                    return false;
+                }
+            }
+        }
+        if let Some(store) = &self.cold {
+            store.note_device(hits, misses, bytes);
+        }
+        let mut tab = vec![0u8; k * XD_BYTES];
+        for (j, &(x, w)) in chosen.iter().enumerate() {
+            let x = x as usize;
+            let p = &mut tab[j * XD_BYTES..(j + 1) * XD_BYTES];
+            for (q, a) in addrs[j].iter().enumerate() {
+                p[8 * q..8 * q + 8].copy_from_slice(&a.to_le_bytes());
+            }
+            for (q, v) in [lx.kinds[x][0], lx.kinds[x][1], lx.tabs[x][0], lx.tabs[x][1], w.to_bits(), 0]
+                .iter()
+                .enumerate()
+            {
+                p[64 + 4 * q..68 + 4 * q].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        unsafe { cu.cuMemcpyHtoD_v2(lx.xtab, tab.as_ptr() as *const c_void, tab.len()) == 0 }
+    }
+
+    /// Launches layer `lx`'s expert kernels.
+    fn experts(&self, lx: &LayerX, x: u64, y: u64, add: bool) -> bool {
+        let (h, mi, k) = (lx.h as u32, lx.inter as u32, lx.k as u32);
+        let [xr, gb, ab, db, xn] = self.xs;
+        let fns = self.fns;
+        let st = CudaLamqSlot {
+            plan: 0,
+            kv: Vec::new(),
+            states: Vec::new(),
+            cu: self.be.cu.clone(),
+            ctx: self.be.ctx,
+        };
+        let mut ok = true;
+        let mut l = |f, grid, block, shmem, args: Vec<A>| {
+            ok &= self.launch(
+                &K {
+                    f,
+                    grid,
+                    block,
+                    shmem,
+                    args,
+                },
+                &st,
+                0,
+            );
+        };
+        l(
+            fns.fold,
+            (1, 1, 1),
+            (h / 2).min(1024),
+            4 * h,
+            vec![A::P(x), A::P(xr), A::P(lx.signs), A::U(h), A::U(1), A::F(1.0 / (h as f32).sqrt())],
+        );
+        if lx.nv {
+            l(
+                fns.xnv,
+                ((h / 16).div_ceil(64), k, 1),
+                64,
+                0,
+                vec![A::P(lx.xtab), A::P(x), A::P(xn), A::U(h)],
+            );
+        }
+        l(
+            fns.xgu,
+            ((2 * mi).div_ceil(32), k, 1),
+            256,
+            0,
+            vec![
+                A::P(lx.xtab),
+                A::P(self.tables),
+                A::P(xr),
+                A::P(gb),
+                A::U(2 * mi),
+                A::U(h),
+                A::P(xn),
+            ],
+        );
+        l(
+            fns.xmid,
+            (k, 1, 1),
+            mi.min(1024),
+            0,
+            vec![
+                A::P(lx.xtab),
+                A::P(gb),
+                A::P(ab),
+                A::U(mi),
+                A::F(1.0 / ((2 * mi) as f32).sqrt()),
+                A::F(1.0 / (mi as f32).sqrt()),
+            ],
+        );
+        l(
+            fns.xdn,
+            (h.div_ceil(32), k, 1),
+            256,
+            0,
+            vec![A::P(lx.xtab), A::P(self.tables), A::P(ab), A::P(db), A::U(h), A::U(mi)],
+        );
+        l(
+            fns.xunf,
+            (k, 1, 1),
+            (h / 2).min(1024),
+            0,
+            vec![A::P(lx.xtab), A::P(db), A::U(h), A::F(1.0 / (h as f32).sqrt())],
+        );
+        l(
+            fns.xsum,
+            (h.div_ceil(256), 1, 1),
+            256,
+            0,
+            vec![A::P(lx.xtab), A::P(db), A::P(y), A::U(h), A::U(k), A::U(add as u32)],
+        );
+        ok
+    }
+}
+
+impl DecodePlan for LamqPlan {
+    fn step(&self, slot: &mut Slot, s: Step) -> bool {
+        if s.t != 1 || s.scratch || !self.be.bind() {
+            return false;
+        }
+        let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let cu = self.be.cu.clone();
+        let st = self.slot_of(slot);
+        // KV copies in line with the host caches, room for one more position.
+        if s.kv.len() != self.kv.len() || s.states.len() != self.states.len() {
+            return false;
+        }
+        for (i, (m, c)) in st.kv.iter_mut().zip(s.kv.iter_mut()).enumerate() {
+            let row = self.kv[i].0 * self.kv[i].1;
+            if c.len != s.pos || c.n_kv * c.hd != row || c.is_half() {
+                return false;
+            }
+            m.3 = m.3.min(c.len).min(c.kept);
+            if m.2 < s.pos + 1 {
+                let cap = (s.pos + 2 + s.pos / 8).next_multiple_of(256);
+                let (mut k, mut v) = (0u64, 0u64);
+                unsafe {
+                    if cu.cuMemAlloc_v2(&mut k, cap * row * 4) != 0 || cu.cuMemAlloc_v2(&mut v, cap * row * 4) != 0 {
+                        return false;
+                    }
+                    if m.0 != 0 {
+                        cu.cuMemcpyDtoD_v2(k, m.0, m.3 * row * 4);
+                        cu.cuMemcpyDtoD_v2(v, m.1, m.3 * row * 4);
+                        cu.cuMemFree_v2(m.0);
+                        cu.cuMemFree_v2(m.1);
+                    }
+                }
+                (m.0, m.1, m.2) = (k, v, cap);
+            }
+            if m.3 < c.len {
+                let (hk, hv) = c.data();
+                let r = m.3 * row..c.len * row;
+                unsafe {
+                    cu.cuMemcpyHtoD_v2(m.0 + 4 * r.start as u64, hk[r.clone()].as_ptr() as *const c_void, 4 * r.len());
+                    cu.cuMemcpyHtoD_v2(m.1 + 4 * r.start as u64, hv[r.clone()].as_ptr() as *const c_void, 4 * r.len());
+                }
+                m.3 = c.len;
+            }
+            c.kept = c.len;
+        }
+        // The recurrent states up.
+        st.states.resize(s.states.len(), (0, 0));
+        for (i, (d, h)) in st.states.iter_mut().zip(s.states.iter()).enumerate() {
+            if h.len() != self.states[i] {
+                return false;
+            }
+            if d.0 == 0 {
+                if unsafe { cu.cuMemAlloc_v2(&mut d.0, h.len() * 4) } != 0 {
+                    return false;
+                }
+                d.1 = h.len();
+            }
+            if unsafe { cu.cuMemcpyHtoD_v2(d.0, h.as_ptr() as *const c_void, h.len() * 4) } != 0 {
+                return false;
+            }
+        }
+        // Inputs.
+        unsafe {
+            let (o, n) = self.input;
+            if s.x.len() < n || cu.cuMemcpyHtoD_v2(o, s.x.as_ptr() as *const c_void, 4 * n) != 0 {
+                return false;
+            }
+            if let Some((o, n)) = self.input2
+                && (s.x2.len() < n || cu.cuMemcpyHtoD_v2(o, s.x2.as_ptr() as *const c_void, 4 * n) != 0)
+            {
+                return false;
+            }
+            if s.rope_cs.len() >= self.cs_len && self.cs_len > 0 {
+                cu.cuMemcpyHtoD_v2(self.csb, s.rope_cs.as_ptr() as *const c_void, 4 * self.cs_len);
+            }
+            let sv: Vec<f32> = self.strengths.iter().map(|x| x.get()).collect();
+            if !sv.is_empty() {
+                cu.cuMemcpyHtoD_v2(self.strengths_at, sv.as_ptr() as *const c_void, 4 * sv.len());
+            }
+        }
+        if let Some(c) = &self.cold
+            && c.cached().0 > 0
+        {
+            c.trim();
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let t0 = std::time::Instant::now();
+        let mut t_prep = 0f64;
+        let mut ok = true;
+        for op in &self.ops {
+            ok &= match op {
+                LOp::K(k) => self.launch(k, st, s.pos),
+                LOp::Experts { i, x, sel, y, add } => {
+                    let tp = std::time::Instant::now();
+                    let lx = &self.layers[*i];
+                    let r = self.prepare(lx, *sel, &mut cache) && self.experts(lx, *x, *y, *add);
+                    t_prep += tp.elapsed().as_secs_f64();
+                    r
+                }
+            };
+            if !ok {
+                break;
+            }
+        }
+        if ok && s.logits.is_some() {
+            for op in &self.head {
+                if let LOp::K(k) = op {
+                    ok &= self.launch(k, st, s.pos);
+                }
+            }
+        }
+        drop(cache);
+        ok &= unsafe { cu.cuCtxSynchronize() } == 0;
+        if std::env::var_os("OXINFER_LAMQ_TRACE").is_some() {
+            eprintln!(
+                "[lamq cuda step {}: {:.2} ms, layers' expert preparation {:.2} ms]",
+                s.pos,
+                t0.elapsed().as_secs_f64() * 1e3,
+                t_prep * 1e3
+            );
+        }
+        if !ok {
+            return false;
+        }
+        unsafe {
+            let (o, n) = self.hidden;
+            cu.cuMemcpyDtoH_v2(s.hidden.as_mut_ptr() as *mut c_void, o, 4 * n.min(s.hidden.len()));
+            if let (Some((o, n)), Some(c)) = (self.capture, s.capture) {
+                cu.cuMemcpyDtoH_v2(c.as_mut_ptr() as *mut c_void, o, 4 * n.min(c.len()));
+            }
+            if let Some(l) = s.logits {
+                let (o, n) = self.logits;
+                cu.cuMemcpyDtoH_v2(l.as_mut_ptr() as *mut c_void, o, 4 * n.min(l.len()));
+            }
+            for (d, h) in st.states.iter().zip(s.states.iter_mut()) {
+                cu.cuMemcpyDtoH_v2(h.as_mut_ptr() as *mut c_void, d.0, h.len() * 4);
+            }
+        }
+        for (i, (m, c)) in st.kv.iter_mut().zip(s.kv.iter_mut()).enumerate() {
+            let row = self.kv[i].0 * self.kv[i].1;
+            let (mut k, mut v) = (vec![0f32; row], vec![0f32; row]);
+            unsafe {
+                cu.cuMemcpyDtoH_v2(k.as_mut_ptr() as *mut c_void, m.0 + 4 * (s.pos * row) as u64, 4 * row);
+                cu.cuMemcpyDtoH_v2(v.as_mut_ptr() as *mut c_void, m.1 + 4 * (s.pos * row) as u64, 4 * row);
+            }
+            c.push(&k, &v, 1);
+            c.kept = c.len;
+            m.3 = c.len;
+        }
+        true
+    }
+}

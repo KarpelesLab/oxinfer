@@ -1213,7 +1213,8 @@ impl Pack {
 
 // ----------------------------------------------------------------------------- device decoding
 
-/// The decode plan of a pack's model on the active backend (Metal: `crate::metal::lamq`): its
+/// The decode plan of a pack's model on the active backend (Metal: `crate::metal::lamq`, CUDA:
+/// `crate::cuda::lamq`): its
 /// one-token graph (`QwenModel::exp_gpu_graph` with the routed experts as placeholders and no
 /// head) run with the table-code matvecs, the experts read in place (the hot ones) or into a
 /// device cache from the cold files between layers, and the bucketed head. None where the
@@ -1229,6 +1230,10 @@ pub(crate) fn gpu_plan(
     #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
     if let Some(mb) = be.as_any().and_then(|a| a.downcast_ref::<crate::metal::MetalBackend>()) {
         return crate::metal::lamq::plan(mb, m, g);
+    }
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+    if let Some(cb) = be.as_any().and_then(|a| a.downcast_ref::<crate::cuda::CudaBackend>()) {
+        return crate::cuda::lamq::plan(cb, m, g);
     }
     let _ = (be, m, g);
     None
