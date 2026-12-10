@@ -76,9 +76,55 @@ On the CPU the new kinds run on a decode kernel of their own (passes of up to 8 
 decoded 8 weights per 64-bit read, fused with the dot product, f32 activations) and longer passes
 on the f32 path's tiled GEMM over decoded rows. On Metal the prompt's dense GEMMs run on
 `gemm_LAMQ_*` (the generic GEMMs with a decoder per kind, within 1e-4 of the CPU's rows), the
-input rotated on the CPU; decoding and the routed experts stay on the CPU (the whole-step decode
-plans decline a pack: its experts are not all resident). CUDA has no kernels for these kinds:
-there everything runs on the CPU.
+input rotated on the CPU, the routed experts of a prompt on the CPU; decoding runs on the GPU
+(below). CUDA has no kernels for these kinds: there everything runs on the CPU.
+
+## Decoding on Metal
+
+A pack's decode steps run on a plan of their own (`src/lamq_metal.rs`, kernels in
+`src/lamq_metal.metal`): the model's one-token graph (the Qwen4 graph of the other checkpoints,
+built for a pack: the folded weights' input transforms as ops of their own, the routed experts
+as placeholders, no head) with
+
+- the table-code linears on matvec kernels that read the codes in place (the mapped layer files
+  wrapped once as buffers), the row scales and tables from a constants buffer, the kind's table
+  staged in threadgroup memory for the tall matrices (the bf16, f16 and f32 matrices take the
+  same kernel); the distillation's LoRA updates added by the matvec itself;
+- the backend's own decode kernels for the norms, Gated DeltaNet, QSA attention, routing and the
+  n-gram block; the hyper-connection read as three kernels of the plan's;
+- the routed experts as five dispatches a layer over the k chosen ones (gate/up rows, the output
+  transform and SiLU and the down projection's input transform, the down rows, its output
+  transform, the weighted sum), each expert's format read from a descriptor: the resident
+  experts in place in the mapped layer file, the cold ones from a device cache of the pack's
+  cache size (`--cold-cache-mb`; the CPU path's cache is emptied meanwhile);
+- the bucketed head: each bucket's input transform and rows.
+
+The ops are put in stages by what they read and write (about 770 barriers a token). The host
+is in the loop once a layer: all of a step's command buffers are committed ahead; each layer's
+routing signals a shared event, the host reads the chosen experts back, reads the missing cold
+ones from the layer's cold file (in pieces of 128 KB over all threads) into the cache and
+writes their descriptors, then signals the device on. Meanwhile the device runs the shared
+expert, and the host reads ahead the experts the next layer's router chooses from this layer's
+input (`OXINFER_LAMQ_PREFETCH=0` turns that off). The KV caches stay authoritative on the
+host (device copies synced before a step, the new rows appended after); the recurrent states
+are the host's memory wrapped in place.
+
+On the M3 Ultra a step is about 34 ms: about 20 ms of the device's dependent stages, about 9 ms
+of the 40 round trips to the host (a step with every layer's experts prepared ahead, the
+routing ignored, took 19.9 ms where the real one took 28.8, both with the reads left out), the
+reads mostly hidden behind the device. `OXINFER_LAMQ_GPU=0` keeps decoding on the CPU;
+`OXINFER_LAMQ_TRACE=1` prints each step's times, `OXINFER_LAMQ_PROFILE=1` each kind of stage's
+(every stage then in a command buffer of its own).
+
+Against the CPU path on the same Mac (`OXINFER_GPU_DECODE_CHECK=1`: every step also run on the
+CPU from the same state; the story prompt, 24 steps): the same argmax at every step, KL at most
+6.4e-12, logits at most 2.3e-5 apart. Greedy, 128 tokens after the story and the code prompts:
+the same text as the CPU's (`--device cpu`). The matvec and expert kernels against the CPU's
+decoding (`lq_mv_matches_cpu`, `experts_match_cpu`: every table-code kind, nvfp4r expert sides,
+codes at unaligned addresses): within 2.4e-7 (relative); the tiny pack's decoding on Metal
+against its CPU decoding (`tiny_pack_decodes_on_metal`, `OXINFER_LAMQ_METAL_TEST=1`): within
+2e-3 of the logits' range, as far as the CPU path's own one-token and one-pass logits are apart
+on that model (1.5e-3).
 
 ## Agreement with the reference runtime
 
@@ -117,15 +163,21 @@ Mac Studio M3 Ultra (32 cores, macOS 27.2.1), the files in the page cache, build
 
 | | CPU (`--device cpu`) | Metal |
 |---|---|---|
-| decoding, story / code | 17.6-17.8 / 17.4-18.1 tok/s | 17.6-17.7 / 18.0 tok/s (decoding on the CPU) |
-| decoding with prompt lookup (the default), story | 15.8 | 15.8 |
-| decoding with a 1 GB cold-expert cache, story | 18.9 | |
-| decoding with `--router-mode fast`, story | 17.5 | |
+| decoding, story / code | 17.2-17.2 / 17.4-18.2 tok/s | 29.0-29.1 / 29.0-29.1 tok/s |
+| decoding with prompt lookup (the default), story | 15.4 | 25.2 (the drafts' verification passes run on the CPU) |
+| decoding with a 1 GB cold-expert cache, story | 18.5 | 30.6 |
+| decoding with `--router-mode fast`, story | 18.5 | 27.8 |
 | prompt, 40 tokens | 54-56 tok/s | 50-51 tok/s |
 | prompt, 750 tokens (chunks of 256, the CLI's default) | 110.4 tok/s | 124.3 tok/s |
 | prompt, 3316 tokens (chunks of 1024) | 117.2 tok/s | 133.7 tok/s |
-| peak resident set (40-token prompt + 200 tokens) | 3.42 GB | 3.47 GB |
-| peak footprint (dirty memory) | 1.29 GB | 1.50 GB |
+| peak resident set (40-token prompt + 200 tokens) | 3.39 GB | 3.01 GB |
+| peak footprint (dirty memory) | 1.26 GB | 1.82 GB |
+| the same with a 1 GB cache (128 tokens) | 4.29 / 1.99 GB | 4.60 / 3.22 GB |
+
+(Decoding and memory measured on 2026-12-10 with the Metal decode plan; the prompt rows are the
+earlier measurement, the prompt path unchanged.) The Metal plan's footprint adds its cold-expert
+cache (256 MB, a buffer of its own, filled as experts are read), its constants (the row scales
+and tables, 21 MB) and the KV copies to what the prompt left (the CPU cache it empties).
 
 The reference runtime on the same Mac (its own greedy loop, `stream_qwen4`, MLX on the GPU;
 `tools/lamq_logits.py ... speed`, the same prompt ids, 127 tokens, two runs): 7.2-7.4 tok/s on
@@ -152,10 +204,13 @@ read from the Mac's cache), the story prompt above, no system prompt, 200 greedy
 |---|---|---|
 | Simulator, CPU (`device=cpu`) | identical to the Mac's (`capi_greedy` on macOS, `device=cpu`) | 3.36 GB |
 | Simulator, Metal (the default) | identical to the Mac's with `OXINFER_METAL_MMA=0` (the Simulator's GPU has no matrix units), and to the CPU's | 3.80 GB |
+| Simulator, Metal, the decode plan (2026-12-10; `capi_greedy` with the plan on macOS and the Simulator, and with `device=cpu` on macOS) | identical to the Mac's (Metal and CPU) | 7.83 GB |
 | Simulator, an 8 GB phone's budget (`OXINFER_DEVICE_MEM_GB=8`, `OXINFER_APP_MEM_GB=5`) | identical; no streaming chosen | |
 
 (The Simulator's Metal copies the weights it takes for the prompt's GEMMs into buffers of its
-own, where a device or a Mac wraps the mapped pages in place: hence the larger figure there.)
+own, where a device or a Mac wraps the mapped pages in place: hence the larger figure there; the
+decode plan wraps all 2.9 GB of mapped files, which the Simulator copies too, and keeps the
+recurrent states as copies it fills and reads back every step.)
 The C API library builds for `aarch64-apple-ios` (`cargo build-capi --target aarch64-apple-ios`,
 as `ios/build-rust.sh` does), and the cross-checks CI runs for that target pass.
 
