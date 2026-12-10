@@ -816,12 +816,84 @@ do not take there (`dgdn_seqb`), and the int8 grouped experts): UD-Q4_K_M pp512 
 1969 / 1927, pp4096 2028 / 2161 -> 2311 / 2280; IQ2_S pp512 1694 / 1652 -> 1675 / 1683, pp4096
 2007 / 1974 -> 2065 / 2043.
 
-The decoded token is now mostly launches: 1406 kernels a token in one CUDA graph (40 MoE layers,
+The decoded token is now mostly launches: 1406 kernels a token (not in a CUDA graph then: see round 4 below; 40 MoE layers,
 each with its norms, hyper-connection mixes and writes, routers and top-k as separate kernels),
 most of 2-6 us; the recurrent states already stay on the device between tokens (a step's states
 go neither up nor down). Fusing the small ops (a layer's norms with the mixes, the router with
 its top-k, the hyper-connection reads with their writes) is what is left to reach llama.cpp on
 IQ2_S.
+
+### CUDA, round 4: MTP (December 10)
+
+The same card and host (shared: load averages 25 to 50 of 192 threads, the GPU otherwise idle),
+UD-Q4_K_M, builds of the `ci` profile; "before" is master `42b78fb`, built beside "after" and run
+in turn with it. Decoding: the CLI, 128 greedy tokens, prompt lookup off, the code and prose
+prompts above.
+
+- **Steps as CUDA graphs.** Only the plans without recurrent states (the MTP layer's) ran their
+  one-token steps as a graph: Qwen4's plans send each recurrent state down on the copy stream
+  right after the kernel that last wrote it, and those copies kept every main-model step, one
+  token or a verification of several, on launches op by op (the 1406 kernels above). The copies
+  are now copy nodes of the graph (`cuGraphAddMemcpyNode`), each a branch after its state's last
+  writer, so they still overlap the later layers; and a non-prefill plan records steps of up to
+  16 tokens too, a graph per length (`OXINFER_CUDA_MT_GRAPH=0`: one-token steps only;
+  `OXINFER_CUDA_GRAPH=0`: none). A step is recorded at the second use of its key (the tokens, the
+  session's device buffers, where the states go down): recording 1800 nodes cost 4-5 ms, about a
+  step, and the last passes of a reply have lengths that do not come again. MTP's cost policy
+  keeps the faster of a length's first two rounds (it took the second, now the one that records).
+  Median verification by length (`--mtp --mtp-fixed --draft-tokens 1..7`, the code reply, two
+  runs each, before / after), and plain decoding:
+
+  | | 1 token (`--draft-tokens 0`) | 2 | 3 | 4 | 5 | 6 | 7 | 8 | plain tok/s |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | before, ms | 4.89 | 6.79 | 7.49 | 8.26 | 8.99 | 9.74 | 10.51 | 11.33 | 198.7-199.6 |
+  | after, ms | 4.71 | 6.56 | 7.32 | 8.14 | 8.75 | 9.59 | 10.38 | 11.19 | 205.1-206.2 |
+
+  The same text with graphs on and off (`OXINFER_CUDA_GRAPH=0`, `OXINFER_CUDA_MT_GRAPH=0`), plain
+  and with `--mtp`, on both prompts; `tests/cuda_qwen4.rs` repeats pass lengths so that their
+  graphs replay, and every token's logits stay its one-token step's bit for bit (the tiny
+  checkpoint on this card and on an RTX 5080, the GGUF here).
+- **Start-up.** The routed experts' cache keys (three spans of each of 30720 matrices, page faults
+  on the mapped file) were computed one after the other under the weight cache's lock before
+  their bulk upload could start (0.19-0.23 s); now on the thread pool, before the lock. With
+  `--mtp` the verification plan and the MTP layer's two plans were built one after the other
+  before the prompt (1.2 s for the first, the experts' upload included); now on a thread of their
+  own beside the prompt's prefill plan, decode plan and upload. The decode graph's 0.19-0.29 s
+  (its dense weights' uploads) already overlapped the experts' upload and still does: the two now
+  share the link (the experts' 19.2 GB 0.66-0.68 s alone, 0.85-0.90 s beside the dense ones;
+  staging buffers of 16-128 MB, 3-8 of them, moved it no more than the runs' spread).
+  The code prompt, `--max-tokens 1`, the prompt done after the start (three runs each): 1.96-2.09
+  -> 1.81-1.84 s; with `--mtp` 2.32-2.38 -> 1.88-1.94 s.
+- **The n-gram rows of a one-token step.** A plain step (and an MTP round without drafts) read its
+  16 table rows one after the other in place; rows read from storage held it for milliseconds.
+  It now reads them in place when `mincore` finds all their pages in memory and on the thread
+  pool otherwise (`OXINFER_NGRAM_POOL1=1` always the pool, `=0` never). 256 tokens, two runs per
+  mode, the table dropped from the page cache before each run: in place 70.5 / 79.0 tok/s (a
+  median of 5.8-6.9 ms of rows a step), the pool 148.2 / 138.0 (1.6-1.9 ms), this 143.9 / 149.4;
+  with the table in the page cache: 204.2-204.8 (58-59 us), 202.3-202.7 (83-91 us),
+  203.8-204.5 (58-63 us).
+- **The CUDA prior** (`spec_cost::CUDA`) is the table above over its 1-token round: 1.39, 1.55,
+  1.73, 1.86, 2.04, 2.20, 2.38 up to 8 tokens (it was 1.23 to 2.42 over 6.65 ms).
+
+`--mtp` (cost-aware) and plain decoding, three runs each, before / after, tok/s:
+
+| | code | prose |
+|---|---|---|
+| plain, before | 199.1, 199.3, 200.4 | 199.3, 198.1 (and 53.1, a run disturbed by the host) |
+| plain, after | 205.5, 205.7, 205.8 | 205.3, 203.5, 204.8 |
+| `--mtp`, before | 245.4, 235.8, 236.7 | 184.2, 182.5, 171.7 |
+| `--mtp`, after | 236.0, 236.6, 232.4 | 193.7, 187.9, 183.3 |
+| `--mtp --mtp-fixed --draft-tokens 2`, before / after | 251.1, 253.0 / 254.1, 255.7 | not run |
+
+What is left. The verification's gain from graphs (2-3%) is within the cost-aware policy's
+run-to-run spread on the code reply, and the policy stays below a fixed draft of 2 there (232-237
+against 254-256 tok/s), and below plain decoding on prose. Drafting is the larger cost now: a
+round of 3 drafts spends 3.45 ms drafting (2 drafts 1.78, 1 draft 0.94) against 8.1 ms verifying,
+a step of the MTP layer with the head's logits 0.55-0.58 ms of kernels
+(`OXINFER_CUDA_DECODE_TRACE=1`) and 0.1 ms for the logits' copy, plus the host's argmax, so the policy's choice of length and the layer's steps are where
+MTP would gain next. Not checked: the GSQ-RCO IQ2_S file with these changes, the DGX Spark (its
+fast multi-token plans are prefill plans, which keep launching op by op), and the RTX 5080 with
+the real model (it does not fit).
 
 ### DGX Spark (GB10)
 
