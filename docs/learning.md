@@ -811,12 +811,23 @@ update of its own for each of the 256 experts on the stacked expert weights, app
 tokens routed to that expert. The folder holds them as peft's `target_parameters` writes them
 (`lora_A` `[256 r, in]`, `lora_B` `[out, 256 r]`; `gate_up_proj`'s under `mlp.experts.base_layer`
 when `down_proj` is adapted too, as peft nests them), which peft and `--lora` read. Rank 8 on
-both, every layer: 461 million parameters (11.5 million a layer). The router is frozen.
+both, every layer: 461 million parameters (11.5 million a layer).
+
+**The router**, `mlp.gate` (`[256, 2048]`), is a fifteenth target, `gate`: a LoRA whose `B A x` is
+added to the router's logits before the top 8 are chosen, so it moves both the choice and the
+routing weights (rank 8: 18,432 parameters a layer). A low-rank update rather than the whole
+matrix: the router is small (524,288 weights a layer, 21 million for the 40 layers, which a
+full update would also afford), but a LoRA goes through the same folder, loader and optimizer
+as every other target, and starts at the base model (`B` zero) as they do. Its gradient is
+that of the routing weights (below), the choice held fixed. **Not served yet:** the inference
+path does not read the router's update, so `--lora` and the server refuse a folder holding one
+("module(s) match no layer"), and `lora-train` says so when it is asked to train it. A
+folder without `gate` is unchanged.
 
 **Routing** is the model's: softmax over the 256 router logits, the top 8 renormalized. The
 choice is held fixed in the backward (it has no gradient), and the gradient goes through the 8
-routing weights into the router's input, through each chosen expert, and through the shared
-expert and its gate, as autograd does on transformers' model.
+routing weights into the router's input and the router's update, through each chosen expert,
+and through the shared expert and its gate, as autograd does on transformers' model.
 
 **Memory.** The experts are never transposed (a bf16 copy would be about 64 GB): their backward
 reads each routed expert's weights 16 rows at a time, dequantized to f32 as it goes, only for
@@ -999,6 +1010,24 @@ per token, a gated shared expert; `cargo test --lib lora_train::qwen35`), x86-64
   gradient is the one of fixed routing, as autograd's): on average 4.4e-4, at worst 1.8e-2.
   Without the replay one derivative of 62 followed a change of the chosen experts (finite
   differences 0.39 and -0.023 against -0.050).
+- with the router's update (all fifteen targets, 86 directions, the replay as above): the 8
+  router directions within 4.6e-5 to 3.0e-3 of the finite differences (derivatives of 3e-4 to
+  3e-3); all 86 on average 1.1e-3, at worst 4.7e-2 (`in_proj_qkv`'s B of layer 0, whose loss
+  curves more with the router's random update on top: its stencils at the two larger steps give
+  -0.30 and -0.019 against 0.11); the folder written and read back value for value, and refused
+  by `--lora`.
+
+**How the router's gradient is checked.** The loss is not differentiable in the router's
+update: a step that changes which 8 experts a token takes makes the loss jump, and a central
+difference across a jump measures the jump, not the slope (the smaller the step, the larger
+the error). The gradient is the one of the loss with the choice held, which is what autograd
+computes on transformers' model too (the top-k indices carry no gradient). So the finite
+differences are taken on that same function: the unshifted pass records each MoE layer's
+choice and the shifted passes reuse it, their routing weights recomputed from their own logits
+(`qwen35_train fd --fixed-routing`, `Routing::Replay`). The gradient's other half, how often
+real steps cross a jump, is counted rather than assumed: without `--fixed-routing`, `fd` prints
+for each derivative the expert choices the two shifted passes changed (`Routing::Compare`), so
+a derivative far off can be told from one that crossed a change of routing.
 
 Against PyTorch and peft (`tools/moe_lora_tiny.py`'s 4-layer `Qwen3_5MoeForCausalLM`: 8
 experts as fused 3-D `gate_up_proj` / `down_proj`, 3 per token, a shared expert; `qwen35_train
@@ -1102,8 +1131,8 @@ Not checked: Metal or GPUs other than NVIDIA ones (CUDA training, dense Qwen3.5 
 CUDA" above), episodes over 8,192 tokens, and whether an adapter trained on the Alpaca slice
 helps on anything but that format; of the MoE models, Qwen3.6-35B-A3B (only Qwen3.5-35B-A3B
 was run), their GGUF files, training them on CUDA, peft on the 35B itself (only on the tiny
-MoE: the 35B in f32 does not fit beside the trainer), and a router target (the router is
-frozen).
+MoE: the 35B in f32 does not fit beside the trainer), the router's update with peft, and serving
+it (the inference path does not read it).
 
 ## Inkling-2
 

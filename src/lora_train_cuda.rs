@@ -1654,7 +1654,6 @@ impl<'m, 'a> CudaHybrid<'m, 'a> {
                     nh: nhu,
                     nkv: nkv as u32,
                     hd: hdu,
-                    ..AttP::default()
                 };
                 if self.warp_attention() {
                     self.launch(self.k.attn_back_q, ((t * nh).div_ceil(8) as u32, 1, 1), 256, &mut args![ap])?;
