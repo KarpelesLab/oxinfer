@@ -291,6 +291,9 @@ fn places(seats: &[Seat], q: &Query) -> Ranked {
         .iter()
         .filter_map(|s| s.raw())
         .find_map(|raw| place::arch_in(raw, q.id, files_of).or_else(|| place::arch_in(raw, q.id, q.source)));
+    // (What a split's token sends: from its configuration, when it is a path here.)
+    let path = std::path::Path::new(q.source);
+    model.link_bytes = path.is_absolute().then(|| super::auto::split_token_bytes(path)).flatten();
     // (This member is the first seat, and always answers.)
     let opts = place::rank(&model, &nodes, 0, q.purpose, &place::POLICY);
     let mut out: Vec<Place> = Vec::new();

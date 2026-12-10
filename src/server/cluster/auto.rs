@@ -509,6 +509,7 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str, here: bool
     }
     let mut about = place::Model::new(&spec.source, Some("chat"), &spec.options, size, whole, fetched);
     about.arch = crate::config::model_type(&dir).ok();
+    about.link_bytes = split_token_bytes(&dir);
     let opts = place::rank(&about, &nodes, 0, place::Purpose::Request, &place::POLICY);
     // (`here`: the model was asked of this member and nobody else can be given it: the best
     // placement that has this member in front.)
@@ -582,6 +583,21 @@ pub(crate) fn split_for(api: &Arc<Api>, req: &ApiRequest, path: &str, here: bool
         );
     }
     Ok(())
+}
+
+/// What a decoded token of the model in `dir` sends across a split's link, in bytes: the row
+/// the front sends (the hidden state, or GLM-5.3's hyper-connection copies of it) and the
+/// logits that come back, as `f32` ([`crate::split`]'s wire format; its headers, some 40 bytes,
+/// are left out). None: a configuration that is not read (not an architecture that is cut).
+pub(crate) fn split_token_bytes(dir: &std::path::Path) -> Option<f64> {
+    let (row, vocab) = if crate::glm5::is_model_type(&crate::config::model_type(dir).ok()?) {
+        let c = crate::glm5::Glm5Config::load(dir).ok()?;
+        (c.hc_mult * c.hidden_size, c.vocab_size)
+    } else {
+        let c = crate::config::QwenConfig::load(dir).ok()?;
+        (c.hidden_size, c.vocab_size)
+    };
+    Some(((row + vocab) * 4) as f64)
 }
 
 /// A link for an engine of this process, outside the server's model list, to run `source` split
@@ -1128,12 +1144,12 @@ pub(crate) struct Migrate {
 
 /// Why each figure (docs/cluster.md, "A loaded model moves"):
 ///
-/// - `factor`: each side's speed is an estimate. Those checked against runs were 4% to 9%
-///   under what was measured (the CPU's, on the machine it was fitted on) and 11% under
-///   (CUDA with GGUF weights), and a test holds the latter within a third. Off by a third in
-///   opposite directions, an estimated ratio of `(1 + 1/3) / (1 - 1/3)` = 2 is still at
-///   least 1: the member taken is not slower than this one, whichever way the estimates err
-///   within that bound.
+/// - `factor`: each side's speed is an estimate. Against 23 GPU runs on four machines (CUDA
+///   and Metal, plain and with the MTP draft) they are within 12%, against 19 CPU runs on two
+///   within 20% (`the_estimates_against_runs`); a mixture of experts, a compute-bound model and
+///   the L40S were not run. Off by a third in opposite directions, an estimated ratio of
+///   `(1 + 1/3) / (1 - 1/3)` = 2 is still at least 1: the member taken is not slower than
+///   this one. Within the 20% seen, 1.5 would do; 2 keeps the third for what was not run.
 /// - `payback`: the copy here serves until the copy there is loaded, so a move costs no
 ///   request a wait; it costs that member the load (`ready_secs`, which also stands for the
 ///   conversations' caches read again there) and the risk of a wrong estimate. Saving at
@@ -1335,25 +1351,16 @@ pub(crate) fn move_pays(here: f64, there: f64, ready_s: f64, work: f64, r: &Migr
     there >= here * r.factor && saved >= ready_s * r.payback
 }
 
-/// Where the loaded model `m` would run [`Migrate::factor`] times as fast as here and save
-/// more than its load on the expected `work` ([`move_pays`], [`migrate`]): the member, its
-/// name, and the placement's words for it.
-fn migrate_target(
-    c: &Cluster,
-    api: &Api,
-    m: &registry::EntryStatus,
-    members: &[(String, Value)],
-    r: &Migrate,
-    work: f64,
-) -> Option<(String, String, String)> {
-    let (about, mut nodes) = placement_of(c, api, m, members);
+/// The rule of [`migrate_target`] over the members as they describe themselves (`nodes[0]`:
+/// this one, where the model is loaded): the speed here, and the placement it would move to.
+pub(crate) fn migrate_pick(about: &place::Model, mut nodes: Vec<place::Node>, r: &Migrate, work: f64) -> Option<(f64, place::Opt)> {
     // (Estimates on both sides: what was seen here is not compared with a guess there.)
     for n in &mut nodes {
         n.observed = None;
     }
-    let opts = place::rank(&about, &nodes, 0, place::Purpose::Load, &place::POLICY);
+    let opts = place::rank(about, &nodes, 0, place::Purpose::Load, &place::POLICY);
     let here = opts.iter().find(|o| o.at == 0 && o.with.is_none())?.speed;
-    let pick = opts.iter().find(|o| {
+    let pick = opts.into_iter().find(|o| {
         let n = &nodes[o.at];
         o.at != 0
             && o.feasible
@@ -1366,6 +1373,22 @@ fn migrate_target(
             && o.ready_s <= r.max_ready_s
             && move_pays(here, o.speed, o.ready_s, work, r)
     })?;
+    Some((here, pick))
+}
+
+/// Where the loaded model `m` would run [`Migrate::factor`] times as fast as here and save
+/// more than its load on the expected `work` ([`move_pays`], [`migrate`]): the member, its
+/// name, and the placement's words for it.
+fn migrate_target(
+    c: &Cluster,
+    api: &Api,
+    m: &registry::EntryStatus,
+    members: &[(String, Value)],
+    r: &Migrate,
+    work: f64,
+) -> Option<(String, String, String)> {
+    let (about, nodes) = placement_of(c, api, m, members);
+    let (here, pick) = migrate_pick(&about, nodes.clone(), r, work)?;
     let n = &nodes[pick.at];
     Some((
         n.id.clone(),

@@ -166,6 +166,13 @@ impl Drop for Scratch {
     }
 }
 
+/// One test at a time: the split's test times tokens to tens of microseconds, which another
+/// test's burst of requests on the same cores would swamp.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A loopback port nothing listens on.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
@@ -219,6 +226,62 @@ fn write_rates(dir: &Path, gbps: f64) {
     .unwrap();
 }
 
+/// The moments the tokens of a streamed greedy answer to `prompt` arrived.
+fn token_times(addr: SocketAddr, model: &str, prompt: &str) -> Vec<Instant> {
+    let body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 200,
+        "temperature": 0,
+        "stream": true,
+    })
+    .to_string();
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    s.set_nodelay(true).unwrap();
+    write!(
+        s,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let (mut times, mut buf, mut seen) = (Vec::new(), [0u8; 65536], String::new());
+    loop {
+        let n = s.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        let now = Instant::now();
+        seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+        // (Each event that carries a piece of the answer is a token.)
+        while let Some(i) = seen.find("\n\n") {
+            let event: String = seen.drain(..i + 2).collect();
+            if event.contains("\"content\":\"") && !event.contains("\"content\":\"\"") {
+                times.push(now);
+            }
+        }
+    }
+    times
+}
+
+/// Seconds a decoded token takes: over each streamed answer, from its second token to its last
+/// (several tokens may come in one read: the ends of a long answer are what counts), the median
+/// over answers to a few prompts, three times each.
+fn per_token_secs(addr: SocketAddr, model: &str) -> f64 {
+    let mut each = Vec::new();
+    for prompt in ["hello there", "tell me a story", "what is the weather like", "count to ten", "abc"] {
+        for _ in 0..3 {
+            let t = token_times(addr, model, prompt);
+            if t.len() >= 40 {
+                each.push((t[t.len() - 1] - t[1]).as_secs_f64() / (t.len() - 2) as f64);
+            }
+        }
+    }
+    assert!(each.len() >= 5, "enough long answers to time: {}", each.len());
+    each.sort_by(f64::total_cmp);
+    each[each.len() / 2]
+}
+
 fn chat(addr: SocketAddr, model: &str, text: &str) -> (u16, String) {
     let body = json!({
         "model": model,
@@ -234,6 +297,7 @@ fn chat(addr: SocketAddr, model: &str, text: &str) -> (u16, String) {
 /// the first is answered by the other. Nothing moves back.
 #[test]
 fn a_loaded_model_moves_to_a_faster_process() {
+    let _serial = one_at_a_time();
     let tmp = Scratch::new("migrate");
     let model = tmp.0.join("model");
     oxinfer::inkling::tiny::write_tiny(&model, 5).unwrap();
@@ -270,12 +334,89 @@ fn a_loaded_model_moves_to_a_faster_process() {
     assert!(b.loaded("m") && !a.loaded("m"));
 }
 
+/// A model that fits neither of two members whole is split between them: the share the
+/// placement gives the front is the cut that is made, and what the placement takes a token to
+/// spend on the link between the two is what the split costs over the model whole, per
+/// decoded token. A tiny chat model said to take 1 GB, one member that gives it 0.3 GB and one
+/// 0.9 GB, on loopback: the whole model's tokens are timed in a process of its own first.
+#[test]
+fn a_split_costs_what_its_estimate_says() {
+    let _serial = one_at_a_time();
+    let tmp = Scratch::new("split");
+    let model = tmp.0.join("q");
+    oxinfer::qwen::tiny::write(&model, false, false).unwrap();
+    // The whole model in one process: what a token costs without the link.
+    let alone = Member::start(
+        "alone",
+        &tmp.0.join("alone"),
+        &[
+            "--no-auto-models",
+            "--model",
+            &format!("q={},device=cpu,prompt_cache=none", model.display()),
+            "--preload",
+        ],
+    );
+    let whole = per_token_secs(alone.http, "q");
+    drop(alone);
+    let spec = format!("q={},device=cpu,memory_gb=1,prompt_cache=none", model.display());
+    let (fd, td) = (tmp.0.join("front"), tmp.0.join("tail"));
+    // (The same rates: the share is the memory's.)
+    write_rates(&fd, 50.0);
+    write_rates(&td, 50.0);
+    let a = Member::start("front", &fd, &["--no-auto-models", "--memory-gb", "0.3", "--model", &spec]);
+    let b = Member::start("tail", &td, &["--no-auto-models", "--memory-gb", "0.9", "--model", &spec]);
+    b.join(&a);
+    a.wait("each sees the other up", || a.sees_up(&b) && b.sees_up(&a));
+    let placement = || {
+        let (status, body) = request(a.http, "GET", "/v1/cluster/models", "");
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["models"]
+            .as_array()
+            .and_then(|ms| ms.iter().find(|m| m["id"] == "q").cloned())
+            .map(|m| m["placement"]["options"][0].clone())
+            .unwrap_or(Value::Null)
+    };
+    a.wait("the placement is a split over a measured link", || {
+        let o = placement();
+        o["split"] == true && o["link"]["measured"] == true && o["link"]["bytes_per_sec"].as_u64().is_some()
+    });
+    let o = placement();
+    assert_eq!(o["members"][0]["self"], true, "{o}");
+    let share = o["share"].as_f64().unwrap();
+    let est_ms = o["link"]["per_token_ms"].as_f64().unwrap();
+    let split = per_token_secs(a.http, "q");
+    // The cut made is the share placed: layers 0..1 of 4 here.
+    let tails = b.view()["tails"].clone();
+    let from = tails[0]["from"].as_u64().unwrap_or(0);
+    assert_eq!(from, (share * 4.0).round() as u64, "share {share}, tails {tails}");
+    let link_ms = (split - whole) * 1e3;
+    eprintln!(
+        "whole {:.3} ms a token, split {:.3} ms: the link {link_ms:.3} ms, estimated {est_ms:.3} ms ({o})",
+        whole * 1e3,
+        split * 1e3
+    );
+    // Within a factor of three, and 50 us either way: on loopback a hop costs 30 to 60 us
+    // beyond its round trip and bytes (seen 0.037 to 0.066 ms against estimates of 0.008 to
+    // 0.010), and the round trip measured moves between 9 and 96 us. The megabyte the estimate
+    // took for a token before it read the model's own row and logits (2 KB here) put it at
+    // 0.18 ms on this link: the next check fails it.
+    assert!(
+        est_ms >= link_ms / 3.0 - 0.05 && est_ms <= link_ms * 3.0 + 0.05,
+        "the link's cost a token: {link_ms:.3} ms, estimated {est_ms:.3} ms ({o})"
+    );
+    // The row and the logits of the tiny model (256 and 263 floats), not a megabyte.
+    let rtt_ms = o["link"]["rtt_us"].as_f64().unwrap() / 1e3;
+    assert!(est_ms - rtt_ms < 0.01, "{o}");
+}
+
 /// Requests one member forwards to a second, where they wait for the model's one session,
 /// move on from there to a third member once that one has a copy: sent on twice in all, and
 /// answered by the third; the first member sent none there itself. A burst of 40 requests of
 /// a tiny chat model, each of which takes its session for about half a second.
 #[test]
 fn a_forwarded_request_moves_on_between_processes() {
+    let _serial = one_at_a_time();
     const N: usize = 40;
     let tmp = Scratch::new("onward");
     let model = tmp.0.join("model");
