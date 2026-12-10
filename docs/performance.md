@@ -7250,6 +7250,57 @@ measured on aarch64). On the Spark the
 features beside CUDA are within 2.4e-5 of `--cpu`'s (rms 1.3e-7), where its GPU attention was up
 to 8.9e-3 from them (rms 2.3e-5).
 
+### The towers' attention kernel, round 5: one tower on every machine, and Vulkan (December 2026)
+
+**The M3 Ultra's 5.9e-4.** Round 4 left the M3 Ultra's features up to 5.9e-4 (rms 2.0e-6) from
+the DGX Spark's, which were byte-identical to x86-64's. `OXINFER_TOWER_TRACE=PREFIX` now makes
+`Qwen35Tower::encode_deep` write every op's output (`OXINFER_TOWER_TRACE_ROWS=N`: the first `N`
+rows of each), and `tools/tower_trace_compare.py A B` compares two such dumps op by op. On the
+same pixels (512x384 and 1024x768 synthetic JPEGs, `qwen_tower_dump --cpu`, Qwen3.5-0.8B), M3
+Ultra against the Spark:
+
+| op | max difference | values that differ |
+|---|---|---|
+| patch embedding, LayerNorms, the four linear layers, the attention kernel, tanh GELU (equal inputs) | 0 | none |
+| RoPE `sin` table (f32 `sinf`, macOS libm against glibc) | 1.5e-8 (one ulp) | 0.05% |
+| RoPE `cos` table | 0 | none |
+| block 0's `k` after RoPE (first effect of the `sin` table) | 2.4e-7 | 0.02% |
+| block 0's attention output | 4.8e-7 | 0.69% |
+| merger's exact GELU (f32 `expf`), with the RoPE fixed and equal inputs | 1.2e-7 | 0.42% |
+| features, before (512x384 / 1024x768) | 1.5e-4 / 5.4e-4 (rms 1.5e-6 / 2.5e-6) | 99% |
+| features, RoPE fixed (both sizes) | 2.4e-7 (rms 4.2e-9) | 14% |
+| features, both fixed (512x384, 1024x768, 4000x3000) | 0 | none |
+
+So the 5.9e-4 was rounding, not an error: one ulp of `sinf` on 1 angle in 2000, carried through
+12 blocks, then one ulp of `expf` in the merger. Neither libm is wrong; the tower now takes both
+in f64 and rounds to f32 (the angle itself stays the f32 product, as in the reference), so the
+features are byte-identical on the M3 Ultra, the Spark and the Threadripper 9970X at all three
+sizes (MD5 of the 4000x3000 features equal on the three). All of this is the `--cpu` tower; the
+accelerators' linear layers round differently (below). The change moves x86-64's own features by up to 2.5e-4 (rms
+2.0e-6) at 1024x768, the size of the old difference; it was not rerun against transformers this
+round (no machine at hand had it installed).
+
+**Vulkan.** The Vulkan backend runs the tower's linear layers (bf16 GEMM) and has no attention.
+On x86-64 the tower already took the CPU kernel whatever the device; on aarch64 it took it only
+with no GPU or CUDA, so beside Vulkan it fell to the CPU's chunked attention. It now takes the
+kernel beside every backend but Metal. `qwen_tower_dump` (now with `--device`) on the 4000x3000
+image, the tower line, two runs each:
+
+| | `--cpu` | CUDA | Vulkan, CPU chunked attention (before) | Vulkan, kernel (now) |
+|---|---|---|---|---|
+| DGX Spark (GB10 via NVIDIA's Vulkan driver; load 1 to 19, under the bench lock) | 65.2 / 66.4 s | 59.5 / 60.3 s | 127.9 / 127.6 s | 60.1 / 60.4 s |
+| Threadripper 9970X + RTX 5080 (load 11 to 41) | 24.5 / 25.1 s | 20.6 / 22.7 s | (the kernel already) | 22.4 / 25.3 s |
+| the same, 1024x768 | 0.63 / 0.64 s | 0.47 / 0.58 s | | 0.65 / 0.64 s |
+
+Vulkan's features are byte-identical to CUDA's on both machines (and the Spark's to the 5080's),
+and 3.6e-5 (rms 1.8e-7) from `--cpu`'s at 4000x3000, 6.0e-6 (rms 1.1e-7) at 1024x768, features
+up to 5.1. The M3 Ultra has no Vulkan loader installed (MoltenVK), so Vulkan there was not
+checked. On the Spark the Vulkan loader also tries the freedreno driver and prints an error for
+it before taking NVIDIA's; harmless.
+
+**The DGX Spark, rechecked.** The Spark's numbers above (65-66 s `--cpu`, 60 s beside CUDA) are
+1 to 4% below round 4's (67.5 / 67.8 and 60.6 / 61.2 s), on this round's build.
+
 ## Quantization quality
 
 Q8 and Q4 are both measured against the bf16 output distribution (itself within 1e-4 of the

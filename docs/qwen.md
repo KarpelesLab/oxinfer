@@ -197,14 +197,23 @@ would need an attention that streams the keys, which this path does not have. Mo
 [Performance](performance.md#vision-encoders-on-an-x86-64-cpu).
 
 On aarch64 the same kernel runs on NEON when no GPU is active (`--cpu`, or no accelerator) and
-beside CUDA, not beside Metal: on a DGX Spark the 0.8B tower took 133.8 / 132.6 s at 4000x3000
+beside CUDA and Vulkan, not beside Metal: on a DGX Spark the 0.8B tower took 133.8 / 132.6 s at 4000x3000
 with the previous chunked attention and 71.4 / 70.8 s with it, its features byte-identical to the
 x86-64 kernel's; with a cheaper NEON softmax since, 67.5 / 67.8 s with `--cpu` and 60.6 / 61.2 s
 beside CUDA's linear layers, where CUDA's own attention took 146.4 / 144.8 s. On an M3 Ultra
 `--cpu` took 68.4 / 68.2 s (whole runs) with the chunked attention and 42.0 / 41.8 s with the
 kernel (40.5 to 41.3 s for the tower since); with Metal the tower took 13.1 / 13.2 s on Metal's
-attention and 37.5 / 37.7 s on the kernel, so Metal keeps its own. More in
-[Performance](performance.md).
+attention and 37.5 / 37.7 s on the kernel, so Metal keeps its own. Beside Vulkan (the Spark's
+GB10 through NVIDIA's Vulkan driver), which runs the linear layers and has no attention, the tower
+took 127.9 / 127.6 s on the CPU's chunked attention and takes 60.1 / 60.4 s on the kernel, its
+features byte-identical to CUDA's and 3.6e-5 from `--cpu`'s; on the RTX 5080 Vulkan gives the
+same features as CUDA too. Vulkan on the M3 Ultra was not checked (no Vulkan loader there).
+
+The `--cpu` tower gives the same bits on the M3 Ultra, the DGX Spark and x86-64 (MD5 of the
+features equal at 512x384, 1024x768 and 4000x3000). The M3 Ultra was up to 5.9e-4 apart before:
+traced op by op (`OXINFER_TOWER_TRACE`), that was one ulp of macOS's `sinf` against glibc's on 1
+RoPE angle in 2000, carried through 12 blocks, and one ulp of `expf` in the merger's GELU; both
+are now taken in f64 and rounded. More in [Performance](performance.md).
 
 ## Qwen3.8-27B-Heretic and its packagings
 
