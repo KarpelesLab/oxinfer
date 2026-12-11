@@ -1551,11 +1551,12 @@ pub fn split_files(path: &Path) -> Result<Vec<std::path::PathBuf>> {
         .collect()
 }
 
-/// Part `no` (from 0) of a split model of `count` parts that is not named as one: a GGUF file in
-/// `dir` or its parent whose header says so (the engram tables that the DeepSeek V4.1 conversions
-/// share between their quantizations, `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`).
+/// Part `no` (from 0) of a split model of `count` parts that is not named as one. DeepSeek V4.1
+/// shares an engram file between quants in `dir` or its parent. Qwen4 GSQ-RCO shares the n-gram
+/// table in `dir/ngram/`, at more than one precision. Prefer the smallest matching table there.
 fn unnamed_part(dir: &Path, no: usize, count: usize) -> Option<std::path::PathBuf> {
     let split = |h: &Header, k: &str| h.get(k).and_then(Value::as_u64).map(|v| v as usize);
+    let matches_part = |h: &Header| split(h, "split.no") == Some(no) && split(h, "split.count") == Some(count);
     [Some(dir), dir.parent()]
         .into_iter()
         .flatten()
@@ -1565,7 +1566,27 @@ fn unnamed_part(dir: &Path, no: usize, count: usize) -> Option<std::path::PathBu
             let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             n.ends_with(".gguf") && split_name(n).is_none() && !is_mmproj_name(n) && !n.starts_with("dspark")
         })
-        .find(|p| header(p).is_ok_and(|h| split(&h, "split.no") == Some(no) && split(&h, "split.count") == Some(count)))
+        .find(|p| header(p).is_ok_and(|h| matches_part(&h)))
+        .or_else(|| {
+            std::fs::read_dir(dir.join("ngram"))
+                .ok()?
+                .flatten()
+                .filter(|e| e.file_name().to_str().is_some_and(is_ngram_name))
+                .filter_map(|e| {
+                    let p = e.path();
+                    let size = p.metadata().ok()?.len();
+                    let h = header(&p).ok()?;
+                    (matches_part(&h) && h.has("per_layer_token_embd.weight")).then_some((size, p))
+                })
+                .min()
+                .map(|(_, p)| p)
+        })
+}
+
+/// A separately named Qwen4 n-gram shard, such as `Qwen4-35B-A3B-ngram-Q8_0.gguf`.
+pub(crate) fn is_ngram_name(name: &str) -> bool {
+    let n = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    n.ends_with(".gguf") && (n.starts_with("ngram-") || n.contains("-ngram-"))
 }
 
 /// Whether GGUF file name `name` (a file name or a repository path) is a llama.cpp vision
@@ -1577,8 +1598,8 @@ pub fn is_mmproj_name(name: &str) -> bool {
 }
 
 /// The first file of the GGUF model in folder `dir` (a single `.gguf`, or part 1 of a split one;
-/// `mmproj*` vision files and `dspark*` drafts are not models), when the folder holds no other
-/// checkpoint.
+/// leaving out vision projectors, n-gram tables and `dspark*` drafts), when the folder holds
+/// no other checkpoint.
 pub fn model_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
     if !dir.is_dir() || dir.join("config.json").is_file() {
         return None;
@@ -1589,7 +1610,11 @@ pub fn model_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            n.ends_with(".gguf") && !is_mmproj_name(n) && !n.starts_with("dspark") && split_name(n).is_none_or(|s| s.1 == 1)
+            n.ends_with(".gguf")
+                && !is_mmproj_name(n)
+                && !is_ngram_name(n)
+                && !n.starts_with("dspark")
+                && split_name(n).is_none_or(|s| s.1 == 1)
         })
         .collect();
     ggufs.sort();
@@ -1681,6 +1706,49 @@ mod tests {
     fn put_str(b: &mut Vec<u8>, s: &str) {
         b.extend((s.len() as u64).to_le_bytes());
         b.extend(s.as_bytes());
+    }
+
+    #[test]
+    fn finds_shared_qwen4_ngram_shard() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-gguf-ngram-{}", std::process::id()));
+        let tables = dir.join("ngram");
+        std::fs::create_dir_all(&tables).unwrap();
+        let first = dir.join("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf");
+        let second = dir.join("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf");
+        std::fs::write(&first, b"GGUF").unwrap();
+
+        let write_table = |path: &Path, split_no: u16, kind: crate::ggml::GgmlType| {
+            let mut b = b"GGUF".to_vec();
+            b.extend(3u32.to_le_bytes()); // version
+            b.extend(1u64.to_le_bytes()); // one tensor
+            b.extend(2u64.to_le_bytes()); // two metadata entries
+            for (key, value) in [("split.no", split_no), ("split.count", 2)] {
+                put_str(&mut b, key);
+                b.extend(2u32.to_le_bytes()); // U16
+                b.extend(value.to_le_bytes());
+            }
+            put_str(&mut b, "per_layer_token_embd.weight");
+            b.extend(2u32.to_le_bytes());
+            b.extend(128u64.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend(kind.id().to_le_bytes());
+            b.extend(0u64.to_le_bytes());
+            b.resize(b.len().next_multiple_of(32) + 128 / kind.block_size() * kind.type_size(), 0);
+            std::fs::write(path, b).unwrap();
+        };
+
+        use crate::ggml::GgmlType::{BF16, Q8_0};
+        write_table(&tables.join("unrelated-ngram-Q8_0.gguf"), 0, Q8_0);
+        assert!(split_files(&first).is_err());
+        let bf16 = tables.join("Qwen4-35B-A3B-ngram-BF16.gguf");
+        write_table(&bf16, 1, BF16);
+        assert_eq!(split_files(&first).unwrap(), vec![first.clone(), bf16.clone()]);
+        let q8 = tables.join("Qwen4-35B-A3B-ngram-Q8_0.gguf");
+        write_table(&q8, 1, Q8_0);
+        assert_eq!(split_files(&first).unwrap(), vec![first.clone(), q8]);
+        std::fs::copy(bf16, &second).unwrap();
+        assert_eq!(split_files(&first).unwrap(), vec![first, second]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The tokenizer rebuilt from a GGUF file against the checkpoint's own `tokenizer.json`, on a

@@ -62,6 +62,17 @@ What is new is outside the network:
 | shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB (and the author's other builds) | LookAtMyQuant's `qwen4-packed-1-split`: 2-4 bit Lloyd-Max / trellis codes in a Hadamard-rotated basis, 2.9 GB resident, cold experts and the n-gram table read from storage, two router sets | run on the CPU, Metal (decoding on the GPU, 29 tok/s on an M3 Ultra against 17-18 on its CPU) and CUDA (46-47 tok/s on an RTX 5080), the iOS Simulator; against the reference runtime as close as it is to itself: see [LookAtMyQuant](lookatmyquant.md) |
 | unsloth/Qwen4-35B-A3B-MLX-4bit | MLX affine 4-, 5- and 8-bit weights, 34.0 GB | **not supported**: a layout of its own, not only a format: the hyper-connections' down and write rows merged into one quantized `input_mix_weight_down` of 260 rows, the n-gram table as 16 per-head 4-bit tables, convolution weights in MLX's `[C, K, 1]` order; no vision tower and no MTP layer in the files |
 
+To run the ISTA-DASLab build from Hugging Face, select a quant with `:QUANT`.
+
+```sh
+oxinfer --model ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS -p "Why is the sky blue?"
+```
+
+For a local download, pass the path to the quant's `-00001-of-00002.gguf` file and keep either
+shared table in `ngram/` beside it. Oxinfer opens the table directly. If both tables are present,
+it uses the smaller Q8_0 table. A table linked or copied to the usual `-00002-of-00002.gguf`
+filename takes precedence.
+
 The `qwen4_moe` config, the tokenizer from `tokenizer-compat/`, the chat template there, the
 table's shards and int64 constants, the fused QSA projection and the MTP layer's `fc_embedding` /
 `fc_hidden` are also run on a tiny random checkpoint in the release's layout

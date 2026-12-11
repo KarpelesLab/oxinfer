@@ -231,11 +231,11 @@ pub fn resolve_file(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     })
 }
 
-/// The GGUF files of a listing that hold a model (not vision projectors), sorted.
+/// The GGUF files of a listing that can be selected by quant, sorted.
 fn gguf_models(list: &Listing) -> Vec<&String> {
     let mut v: Vec<&String> = list
         .keys()
-        .filter(|k| k.ends_with(".gguf") && !crate::gguf::is_mmproj_name(k))
+        .filter(|k| k.ends_with(".gguf") && !crate::gguf::is_mmproj_name(k) && !crate::gguf::is_ngram_name(k))
         .collect();
     v.sort();
     v
@@ -450,13 +450,16 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Re
     // token, so its precision costs neither memory nor speed.
     let at = folder_of(&name);
     let missing: Vec<usize> = (0..parts.len()).filter(|&i| !list.contains_key(&parts[i])).collect();
-    let mut shared: Vec<&&String> = ggufs
-        .iter()
+    let mut shared: Vec<&String> = list
+        .keys()
         .filter(|f| {
             let base = f.rsplit('/').next().unwrap_or(f);
             let of = folder_of(f);
             let near = of == at || (!at.is_empty() && of == folder_of(at)) || (!of.is_empty() && folder_of(of) == at);
-            crate::gguf::split_name(base).is_none() && base.to_ascii_lowercase().contains("ngram") && near
+            near && base.ends_with(".gguf")
+                && !crate::gguf::is_mmproj_name(base)
+                && crate::gguf::split_name(base).is_none()
+                && base.to_ascii_lowercase().contains("ngram")
         })
         .collect();
     let complete = |f: &str| {
@@ -464,7 +467,13 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Re
         dir.and_then(|d| std::fs::metadata(d.join(f)).ok())
             .is_some_and(|m| m.len() > 0 && size.is_none_or(|s| s == m.len()))
     };
-    shared.sort_by_key(|f| (!complete(f), list.get(f.as_str()).and_then(|(s, _)| *s).unwrap_or(u64::MAX)));
+    shared.sort_by_key(|f| {
+        (
+            !complete(f),
+            list.get(f.as_str()).and_then(|(s, _)| *s).unwrap_or(u64::MAX),
+            f.as_str(),
+        )
+    });
     if let ([i], Some(f)) = (missing.as_slice(), shared.first()) {
         parts[*i] = f.to_string();
     }
@@ -2097,13 +2106,23 @@ mod tests {
         let pre = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S";
         let mut list = listing_of(&[
             "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
             "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf",
             "mmproj-Qwen4-35B-A3B-BF16.gguf",
             "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
             "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
         ]);
         list.get_mut("ngram/Qwen4-35B-A3B-ngram-BF16.gguf").unwrap().0 = Some(40_960_000_000);
         list.get_mut("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf").unwrap().0 = Some(21_760_000_000);
+        for q in ["IQ2_S", "Q2_K_XL", "IQ3_XXS", "IQ3_S"] {
+            let (name, parts) = gguf_parts("r/x", q, &list, None).unwrap();
+            assert_eq!(name, format!("Qwen4-35B-A3B-GSQ-RCO-{q}-00001-of-00002.gguf"));
+            assert_eq!(parts, [name, "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf".to_string()]);
+        }
+        for q in ["BF16", "Q8_0"] {
+            assert!(gguf_parts("r/x", q, &list, None).is_err());
+        }
         let (name, parts) = gguf_parts("r/x", "IQ2_S", &list, None).unwrap();
         // The smaller table unless the other is in the cache already.
         assert_eq!(parts, [name.clone(), "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf".to_string()]);

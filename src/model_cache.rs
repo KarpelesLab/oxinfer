@@ -33,7 +33,7 @@ pub struct Entry {
     pub modified: Option<u64>,
     /// Seconds since the epoch of the last load by oxinfer ([`touch`]), when recorded.
     pub last_used: Option<u64>,
-    /// The GGUF model files in it (relative paths; vision projectors left out), sorted.
+    /// The GGUF model files in it (relative paths; vision projectors and n-gram tables left out), sorted.
     pub ggufs: Vec<String>,
     /// It holds a model's configuration (`config.json`, `model_index.json`, `modules.json`,
     /// `meta.yaml`), a GGUF file, a checkpoint of the voice isolator or the checkpoints of a
@@ -107,15 +107,15 @@ pub const PICK_QUANT: &str = "holds GGUF files";
 
 /// What a repository of GGUF files named without a quant is answered: `repo` holds the GGUF
 /// model files `files` (repository paths) and none of them was asked for. Names the quants
-/// `repo:QUANT` takes ([`gguf_quant`] of each file; draft sidecars and the later parts of split
-/// files left out) and one of them to try: a 4-bit one when the repository has it (`Q4_K_M`,
+/// `repo:QUANT` takes ([`gguf_quant`] of each file; sidecars and the later parts of split files
+/// left out) and one of them to try: a 4-bit one when the repository has it (`Q4_K_M`,
 /// then `Q4_0`, `Q4_K_S`, `Q4_K`), else `Q8_0`, else the first.
 ///
 /// The message holds [`PICK_QUANT`], by which the server tells this answer from a failed load.
 pub fn pick_quant_message(repo: &str, files: &[&str]) -> String {
     let sidecar = |f: &str| {
         let base = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
-        ["mtp-", "dflash-", "dspark-", "mmproj"].iter().any(|p| base.starts_with(p))
+        ["mtp-", "dflash-", "dspark-", "mmproj"].iter().any(|p| base.starts_with(p)) || crate::gguf::is_ngram_name(&base)
     };
     let mut quants: Vec<String> = Vec::new();
     let mut unnamed: Vec<&str> = Vec::new();
@@ -185,7 +185,7 @@ fn walk(dir: &Path, rel: &str, depth: usize, acc: &mut (u64, usize, Option<u64>,
             acc.2 = acc.2.max(secs(md.modified()));
             let lower = name.to_ascii_lowercase();
             let later_part = matches!(crate::gguf::split_name(&name), Some((_, i, _, _)) if i > 1);
-            if lower.ends_with(".gguf") && !crate::gguf::is_mmproj_name(&lower) && !later_part {
+            if lower.ends_with(".gguf") && !crate::gguf::is_mmproj_name(&lower) && !crate::gguf::is_ngram_name(&lower) && !later_part {
                 acc.3.push(path);
             }
         }
@@ -456,6 +456,8 @@ mod tests {
         // One file, the quant in lower case (isaiahbjork/orpheus-3b-0.1-ft-Q4_K_M-GGUF).
         let m = pick_quant_message("o/r", &["orpheus-3b-0.1-ft-q4_k_m.gguf"]);
         assert!(m.contains("for example o/r:q4_k_m (its quants: q4_k_m)"), "{m}");
+        let m = pick_quant_message("o/r", &["m-IQ2_S-00001-of-00002.gguf", "ngram/m-ngram-Q8_0.gguf"]);
+        assert!(m.contains("for example o/r:IQ2_S (its quants: IQ2_S)"), "{m}");
         // No quant to name.
         assert!(pick_quant_message("o/r", &["model.gguf"]).contains("o/r/FILE: model.gguf"));
     }
@@ -470,9 +472,10 @@ mod tests {
         std::fs::write(m.join("config.json"), b"{}").unwrap();
         std::fs::write(m.join("sub/w.safetensors"), vec![0u8; 1000]).unwrap();
         let g = root.join("org--gguf");
-        std::fs::create_dir_all(&g).unwrap();
+        std::fs::create_dir_all(g.join("ngram")).unwrap();
         std::fs::write(g.join("m-Q4_K_M.gguf"), b"GGUF").unwrap();
         std::fs::write(g.join("mmproj-f16.gguf"), b"GGUF").unwrap();
+        std::fs::write(g.join("ngram/m-ngram-Q8_0.gguf"), b"GGUF").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
         let l = list(Some(&root)).unwrap();
