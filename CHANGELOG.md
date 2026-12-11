@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.38](https://github.com/KarpelesLab/oxinfer/compare/v0.0.37...v0.0.38) - 2026-12-11
+
+### Added
+
+- *(lora-train)* the dense Qwen3 and Llama trainer on CUDA, checked
+- *(lora-train)* the MoE router as a LoRA target (gate)
+- *(lora-train)* keep the adapter and AdamW on the device in lora-train --device cuda
+
+### Other
+
+- *(learning)* the router target and how its gradient is checked
+- *(learning)* the device optimizer and the tiled attention, measured
+- *(lora-train)* tiled CUDA attention kernels for training
+
 ## [0.0.37](https://github.com/KarpelesLab/oxinfer/compare/v0.0.36...v0.0.37) - 2026-12-11
 
 ### Added
