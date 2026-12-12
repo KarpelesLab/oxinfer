@@ -53,6 +53,7 @@ pub mod bert;
 pub mod capi;
 pub mod cellgemma;
 pub mod chat;
+pub mod clef;
 pub mod clock;
 pub mod cohere_align;
 pub mod cohere_asr;

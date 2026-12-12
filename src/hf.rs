@@ -1286,6 +1286,12 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
             files.push(f);
         }
     }
+    // Clef-2: the joint schema head, and Qwen4's tiktoken vocabulary (no tokenizer.json).
+    for f in crate::clef::repo_files(&names) {
+        if !files.contains(&f) {
+            files.push(f);
+        }
+    }
     Ok(files)
 }
 

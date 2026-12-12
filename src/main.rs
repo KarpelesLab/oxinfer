@@ -28,6 +28,7 @@ mod anemll_cli;
 mod arktts_cli;
 mod bagel_cli;
 mod cellgemma_cli;
+mod clef_cli;
 #[cfg(feature = "server")]
 mod cluster_cli;
 mod demucs_cli;
@@ -229,6 +230,8 @@ struct Args {
     options: Vec<String>,
     decide_json: Option<PathBuf>,
     decision_from: Option<String>,
+    // Clef-2 (SystemOne requests).
+    systemone: Option<PathBuf>,
     // Speech to text (Whisper models).
     transcribe: Option<PathBuf>,
     language: Option<String>,
@@ -724,6 +727,11 @@ fn usage() -> ! {
          \x20                      or repo id (org/name/subdir for a subfolder, e.g. autotrust/JEV-9B/vl),\n\
          \x20                      on top of --model (fetches the small files only)\n\
          \n\
+         decision models (Clef-2: Cloudflare/clef-2):\n\
+         \x20 --systemone FILE     SystemOne /v1/systemone requests (an object, an array or one object\n\
+         \x20                      per line; - for stdin); one JSON response per line, logits on stderr;\n\
+         \x20                      --image / --video are added to every request\n\
+         \n\
          speech to text (Whisper models: openai/whisper-*, distil-whisper/*, detected from config.json;\n\
          NVIDIA Nemotron 3.5 Transcribe with --transcribe: one segment per file, --initial-prompt is\n\
          the instruction given to the model, no timestamps, beam search or fallback; Cohere Transcribe 2\n\
@@ -935,6 +943,7 @@ fn parse_args() -> Result<Args> {
         options: Vec::new(),
         decide_json: None,
         decision_from: None,
+        systemone: None,
         transcribe: None,
         language: None,
         translate: false,
@@ -1303,6 +1312,7 @@ fn parse_args() -> Result<Args> {
             "--question" => a.question = Some(val()?),
             "--option" => a.options.push(val()?),
             "--decide-json" => a.decide_json = Some(PathBuf::from(val()?)),
+            "--systemone" => a.systemone = Some(PathBuf::from(val()?)),
             "--decision-from" => a.decision_from = Some(val()?),
             "--show-tokens" => a.show_tokens = true,
             "--transcribe" if a.transcribe.is_some() => a.transcribe_more.push(PathBuf::from(val()?)),
@@ -1848,6 +1858,9 @@ fn main() -> Result<()> {
     }
     if cellgemma_cli::wants(&args) {
         return cellgemma_cli::run(&args);
+    }
+    if args.systemone.is_some() {
+        return clef_cli::run(&args);
     }
     if args.decision_from.is_some() {
         bail!("--decision-from goes with --decide or --decide-json");

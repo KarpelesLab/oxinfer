@@ -4525,6 +4525,76 @@ impl Engine {
         Ok(p.to_json(&model, r.top, r.vectors))
     }
 
+    /// Clef-2 (`Cloudflare/clef-2`, see [`crate::clef`]): scores a record's typed questions with
+    /// the checkpoint's joint schema head over one backbone pass, in a scratch session (the
+    /// conversation is not touched). Images and videos go through the vision tower first.
+    pub fn systemone(&mut self, req: &crate::clef::Request) -> Result<crate::clef::Response> {
+        let t0 = Instant::now();
+        let clef = crate::clef::assets(&self.info.path)?;
+        let (mut media, mut feats) = (String::new(), Vec::new());
+        if req.has_media() {
+            if !req.images.is_empty() {
+                let images = crate::decide::ImageSource::to_rgb_all(&req.images)?;
+                let _run = run_lock();
+                let enc = mm::encode_rgb_images(&self.info.path, self.files, self.info.hidden_size, &images, req.max_soft_tokens)?;
+                for (text, feat) in enc {
+                    media.push_str(&text);
+                    feats.push(feat);
+                }
+            }
+            if !req.videos.is_empty() {
+                let a = Attachments {
+                    videos: req.videos.clone(),
+                    video: req.video.clone(),
+                    max_soft_tokens: req.max_soft_tokens,
+                    ..Attachments::default()
+                };
+                let (text, f) = self.prepare_media(&a)?;
+                media.push_str(&text);
+                feats.extend(f);
+            }
+        }
+        let vision_secs = t0.elapsed().as_secs_f64();
+        let enc = crate::clef::encode(&self.tok, req, req.has_media().then_some(media.as_str()))?;
+        let ids = &enc.input_ids;
+        if let Some(max) = self.max_context
+            && ids.len() > max
+        {
+            bail!("record of {} tokens exceeds max_context {max}", ids.len());
+        }
+        let t1 = Instant::now();
+        let chunk = self.prefill_chunk;
+        let hidden = {
+            let _run = run_lock();
+            match &self.lm {
+                Lm::Qwen { model, .. } => crate::clef::hidden_states(*model, ids, &feats, chunk)?,
+                Lm::QwenMtp { dec } => crate::clef::hidden_states(dec.model(), ids, &feats, chunk)?,
+                Lm::QwenDspark { dec } => crate::clef::hidden_states(dec.model(), ids, &feats, chunk)?,
+                _ => bail!("the joint schema head reads a Qwen4 backbone; this is {}", self.info.model_type),
+            }
+        };
+        let prefill_secs = t1.elapsed().as_secs_f64();
+        let t2 = Instant::now();
+        let logits = clef.logits(&enc, &hidden)?;
+        let mut stats = crate::clef::Stats::default();
+        stats.input_tokens = ids.len();
+        stats.images = req.images.len();
+        stats.media_tokens = feats.iter().map(|f| f.n).sum();
+        stats.vision_secs = vision_secs;
+        stats.prefill_secs = prefill_secs;
+        stats.head_secs = t2.elapsed().as_secs_f64();
+        stats.total_secs = t0.elapsed().as_secs_f64();
+        crate::clef::Response::new(req, &enc, logits, stats)
+    }
+
+    /// [`Engine::systemone`] with a SystemOne `POST /v1/systemone` JSON request
+    /// ([`crate::clef::Request::from_json`]); returns the response body
+    /// ([`crate::clef::Response::to_json`]).
+    pub fn systemone_json(&mut self, req: &serde_json::Value) -> Result<serde_json::Value> {
+        let r = crate::clef::Request::from_json(req)?;
+        Ok(self.systemone(&r)?.to_json())
+    }
+
     /// The checkpoint's folder name (`google--cellgemma-e4b` for a repository in the cache).
     fn model_name(&self) -> String {
         let n = self.info.path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -5379,6 +5449,10 @@ pub fn load_tokenizer(model: &Path) -> Result<Tokenizer> {
     let compat = model.join(COMPAT_TOKENIZER_DIR).join("tokenizer.json");
     if !crate::fsx::exists(&path) && crate::fsx::exists(&compat) {
         path = compat;
+    }
+    // Qwen4 with only its tiktoken vocabulary (Cloudflare/clef-2: no `tokenizer-compat/`).
+    if crate::clef::uses_tiktoken(model) {
+        return crate::clef::tiktoken_tokenizer(model);
     }
     // Kimi K3: a tiktoken vocabulary and no tokenizer.json.
     if !crate::fsx::exists(&path) && crate::fsx::exists(&model.join("tiktoken.model")) {

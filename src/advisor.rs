@@ -502,6 +502,9 @@ pub const CATALOG: &[Model] = &[
         .speed(5.59, 40)
         .moe()
         .note("FP8 experts and n-gram table; not run with its weights (its GGUF was)"),
+    Model::new("Cloudflare/clef-2", Kind::Chat, 35.0, 113.9, &[Decisions, ImageInput, VideoInput])
+        .moe()
+        .note("a decision model on Qwen4-35B-A3B: typed questions scored by a joint schema head (--systemone, POST /v1/systemone)"),
     // Looped Qwen4: unsloth's UD-Q4_K_M and the loop adapter; bytes per token and layers are the
     // base's with layers 12-27 run three times.
     Model::new("sliderforthewin/Looped-Qwen4-35B-A3B", Kind::Chat, 35.0, 35.3, QWEN4)
