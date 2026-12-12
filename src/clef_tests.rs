@@ -17,10 +17,8 @@ fn pattern(salt: usize, n: usize, offset: f32, scale: f32) -> Vec<f32> {
 fn head_shapes(h: usize, w: usize, f: usize, routing: usize, layers: usize) -> Vec<(String, Vec<usize>)> {
     let mut s: Vec<(String, Vec<usize>)> = Vec::new();
     let mut add = |n: &str, shape: &[usize]| s.push((n.to_string(), shape.to_vec()));
-    for n in ["hidden_norm"] {
-        add(&format!("{n}.weight"), &[h]);
-        add(&format!("{n}.bias"), &[h]);
-    }
+    add("hidden_norm.weight", &[h]);
+    add("hidden_norm.bias", &[h]);
     for n in [
         "memory_projection",
         "question_projection",
@@ -480,4 +478,29 @@ fn write_tiny_clef() {
         "logits": r.logits.iter().map(|l| &l.2).collect::<Vec<_>>(),
     });
     std::fs::write(dir.join("record.json"), serde_json::to_vec_pretty(&rec).unwrap()).unwrap();
+}
+
+/// Qwen4's tiktoken tokenizer and [`encode`] against the release's tokenizer and
+/// `encode_record` (`tools/clef_tokens.py`): `$OXINFER_CLEF_TOKENIZER` holds `tiktoken.model` and
+/// `tokenizer_config.json`, `$OXINFER_CLEF_TOKEN_CASES` the script's output.
+#[test]
+#[ignore = "needs Qwen4's tiktoken.model and the output of tools/clef_tokens.py"]
+fn tiktoken_against_the_release() {
+    let dir = PathBuf::from(std::env::var("OXINFER_CLEF_TOKENIZER").expect("OXINFER_CLEF_TOKENIZER"));
+    let cases: Value = serde_json::from_slice(&std::fs::read(std::env::var("OXINFER_CLEF_TOKEN_CASES").unwrap()).unwrap()).unwrap();
+    let tok = tiktoken_tokenizer(&dir).unwrap();
+    let mut n = 0;
+    for c in cases["texts"].as_array().unwrap() {
+        let want: Vec<u32> = serde_json::from_value(c[1].clone()).unwrap();
+        let text = c[0].as_str().unwrap();
+        assert_eq!(tok.encode(text, false).unwrap().get_ids(), want, "{text:?}");
+        n += want.len();
+    }
+    for c in cases["records"].as_array().unwrap() {
+        let want: Vec<u32> = serde_json::from_value(c[1].clone()).unwrap();
+        let req = Request::from_json(&c[0]).unwrap();
+        assert_eq!(encode(&tok, &req, None).unwrap().input_ids, want);
+        n += want.len();
+    }
+    eprintln!("{n} tokens the same");
 }

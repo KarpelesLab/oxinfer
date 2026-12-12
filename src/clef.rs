@@ -942,12 +942,21 @@ impl Tensors<'_> {
         let b = self.0.bytes(name)?;
         Ok(match info.dtype.as_str() {
             "BF16" => b
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| crate::kernels::bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect(),
-            "F32" => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            "F32" => b
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
             "F16" => b
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| crate::quant::f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect(),
             d => bail!("{HEAD_FILE}: {name} has dtype {d}"),
@@ -960,7 +969,9 @@ impl Tensors<'_> {
             return Ok(self
                 .0
                 .bytes(name)?
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect());
         }
@@ -1272,17 +1283,17 @@ impl LmHead {
         let b = &self.st.bytes(&self.name)?[start..start + self.hidden * width];
         match info.dtype.as_str() {
             "BF16" => {
-                for (o, c) in out.iter_mut().zip(b.chunks_exact(2)) {
+                for (o, c) in out.iter_mut().zip(b.as_chunks::<2>().0) {
                     *o = crate::kernels::bf16_to_f32(u16::from_le_bytes([c[0], c[1]]));
                 }
             }
             "F16" => {
-                for (o, c) in out.iter_mut().zip(b.chunks_exact(2)) {
+                for (o, c) in out.iter_mut().zip(b.as_chunks::<2>().0) {
                     *o = crate::quant::f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
                 }
             }
             _ => {
-                for (o, c) in out.iter_mut().zip(b.chunks_exact(4)) {
+                for (o, c) in out.iter_mut().zip(b.as_chunks::<4>().0) {
                     *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 }
             }

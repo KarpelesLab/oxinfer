@@ -4576,14 +4576,15 @@ impl Engine {
         let prefill_secs = t1.elapsed().as_secs_f64();
         let t2 = Instant::now();
         let logits = clef.logits(&enc, &hidden)?;
-        let mut stats = crate::clef::Stats::default();
-        stats.input_tokens = ids.len();
-        stats.images = req.images.len();
-        stats.media_tokens = feats.iter().map(|f| f.n).sum();
-        stats.vision_secs = vision_secs;
-        stats.prefill_secs = prefill_secs;
-        stats.head_secs = t2.elapsed().as_secs_f64();
-        stats.total_secs = t0.elapsed().as_secs_f64();
+        let stats = crate::clef::Stats {
+            input_tokens: ids.len(),
+            images: req.images.len(),
+            media_tokens: feats.iter().map(|f| f.n).sum(),
+            vision_secs,
+            prefill_secs,
+            head_secs: t2.elapsed().as_secs_f64(),
+            total_secs: t0.elapsed().as_secs_f64(),
+        };
         crate::clef::Response::new(req, &enc, logits, stats)
     }
 
