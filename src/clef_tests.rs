@@ -451,3 +451,33 @@ fn engine_scores_a_record() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Writes the tiny checkpoint of [`engine_scores_a_record`] with its head into
+/// `$OXINFER_CLEF_TINY` and `record.json` beside it (the README request's ids, question and
+/// option spans, and the engine's logits), for `tools/clef_tiny_ref.py` to run the release's
+/// transformers model and `JointSchemaHead` on the same ids.
+#[test]
+#[ignore = "writes a checkpoint for an external check"]
+fn write_tiny_clef() {
+    use crate::engine::{Engine, EngineOptions};
+    let dir = PathBuf::from(std::env::var("OXINFER_CLEF_TINY").expect("OXINFER_CLEF_TINY"));
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::qwen::tiny::write_qwen4(&dir, false).unwrap();
+    write_head(&dir, 128, 16, 4, 20, 1, 2);
+    let mut opts = EngineOptions::default();
+    opts.device = crate::platform::DevicePref::Cpu;
+    let mut e = Engine::load(&dir.to_string_lossy(), &opts).unwrap();
+    let req = Request::from_json(&readme_request()).unwrap();
+    let r = e.systemone(&req).unwrap();
+    let tok = crate::engine::load_tokenizer(&dir).unwrap();
+    let enc = encode(&tok, &req, None).unwrap();
+    let rec = json!({
+        "input_ids": enc.input_ids,
+        "questions": enc.questions.iter().map(|q| json!({
+            "id": q.id, "type": q.kind.index(), "question_span": [q.question_span.0, q.question_span.1],
+            "option_spans": q.option_spans.iter().map(|s| [s.0, s.1]).collect::<Vec<_>>(), "option_ids": q.option_ids,
+        })).collect::<Vec<_>>(),
+        "logits": r.logits.iter().map(|l| &l.2).collect::<Vec<_>>(),
+    });
+    std::fs::write(dir.join("record.json"), serde_json::to_vec_pretty(&rec).unwrap()).unwrap();
+}
