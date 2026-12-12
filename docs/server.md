@@ -781,7 +781,7 @@ from loopback addresses. Every user of the machine is local too.
 **What a user key may do.**
 
 - Every inference endpoint: `POST /v1/chat/completions`, `/v1/messages`,
-  `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/perturbations`,
+  `/v1/messages/count_tokens`, `/v1/completions`, `/v1/embeddings`, `/v1/perturbations`, `/v1/systemone`,
   `/v1/images/generations`, `/v1/images/edits`, `/v1/images/depth`, `/v1/audio/transcriptions`,
   `/v1/audio/translations`, `/v1/audio/speech`, `/v1/audio/isolations`, `/v1/ocr`, `/v1/videos`,
   `/v1/videos/generations`, `/v1/videos/depth`; `GET /v1/audio/voices`; the video jobs (`GET /v1/videos`, and `GET`,

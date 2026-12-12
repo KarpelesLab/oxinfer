@@ -11,7 +11,9 @@ for comparing oxinfer's logits with the reference's.
 
 `--code` is the folder holding `joint_schema_model.py` (the release's, read before running it).
 The model runs on the CPU (`--dtype` float32 or bfloat16); its weights are loaded by
-transformers. For each request, the output line has the reference's input ids, question and
+transformers, or with `--mmap` (bfloat16 only) mapped from the safetensors files in place, the
+n-gram table's 128 row shards read as they are (transformers would concatenate them into one
+41 GB tensor): the model then fits in less memory than its 114 GB. For each request, the output line has the reference's input ids, question and
 option spans, logits and SystemOne response, and the backbone's last hidden state of the last
 token and its norm.
 """
@@ -23,6 +25,79 @@ import time
 import torch
 
 
+class ShardedEmbedding(torch.nn.Module):
+    """`nn.Embedding` over row shards (the checkpoint's `ngram_embedding.shard_N.weight`)."""
+
+    def __init__(self, shards):
+        super().__init__()
+        self.shards = shards
+        self.rows = shards[0].shape[0]
+        self.weight = shards[0]  # (the module reads `.weight.device`)
+
+    def forward(self, ids):
+        flat = ids.reshape(-1)
+        out = torch.empty(flat.shape[0], self.shards[0].shape[1], dtype=self.shards[0].dtype)
+        part = torch.div(flat, self.rows, rounding_mode="floor")
+        for p in part.unique().tolist():
+            sel = part == p
+            out[sel] = self.shards[p][flat[sel] - p * self.rows]
+        return out.reshape(*ids.shape, -1)
+
+
+def mmap_model(path):
+    """The model with its weights mapped from the files (no copy), on the CPU in bfloat16."""
+    import mmap
+    import os
+    import struct
+
+    from transformers import AutoConfig, Qwen4MoeForConditionalGeneration
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as mq
+
+    dtypes = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16, "I64": torch.int64,
+              "I32": torch.int32}
+    tensors = {}
+    for f in sorted(os.listdir(path)):
+        if not (f.startswith("model") and f.endswith(".safetensors")):
+            continue
+        fh = open(os.path.join(path, f), "rb")
+        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        n = struct.unpack("<Q", mm[:8])[0]
+        header = json.loads(mm[8:8 + n])
+        for name, info in header.items():
+            if name == "__metadata__":
+                continue
+            s, e = info["data_offsets"]
+            dt = dtypes[info["dtype"]]
+            count = (e - s) // torch.empty((), dtype=dt).element_size()
+            t = torch.frombuffer(mm, dtype=dt, count=count, offset=8 + n + s) if count else torch.empty(0, dtype=dt)
+            tensors[name] = t.reshape(info["shape"])
+    config = AutoConfig.from_pretrained(path)
+    with torch.device("meta"):
+        model = Qwen4MoeForConditionalGeneration(config)
+    shards = {}
+    for name in list(tensors):
+        if ".ngram_embedding.shard_" in name:
+            prefix, rest = name.split(".ngram_embedding.shard_")
+            shards.setdefault(prefix, {})[int(rest.split(".")[0])] = tensors.pop(name)
+    wanted = model.state_dict()
+    state = {k: v for k, v in tensors.items() if k in wanted}
+    missing, _ = model.load_state_dict(state, strict=False, assign=True)
+    for prefix, parts in shards.items():
+        module = model.get_submodule(prefix)
+        module.ngram_embedding = ShardedEmbedding([parts[i] for i in range(len(parts))])
+    missing = [k for k in missing if ".ngram_embedding." not in k and not k.startswith("model.visual.")]
+    if missing:
+        raise RuntimeError(f"not in the checkpoint: {missing[:10]}")
+    # Buffers outside the state dict (rotary frequencies) are made again on the CPU.
+    model.model.language_model.rotary_emb = mq.Qwen4MoeTextRotaryEmbedding(config=config.text_config)
+    model.model.visual.rotary_emb = mq.Qwen4MoeVisionRotaryEmbedding(config.vision_config)
+    left = [n for n, b in list(model.named_parameters()) + list(model.named_buffers())
+            if b.device.type == "meta" and not n.startswith("model.visual.")]
+    if left:
+        raise RuntimeError(f"still on meta: {left[:10]}")
+    return model
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -31,6 +106,7 @@ def main():
     ap.add_argument("--requests")
     ap.add_argument("--out")
     ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16"])
+    ap.add_argument("--mmap", action="store_true")
     a = ap.parse_args()
     sys.path.insert(0, a.code)
     import joint_schema_model as jsm
@@ -39,8 +115,12 @@ def main():
 
     dtype = getattr(torch, a.dtype)
     t0 = time.time()
-    backbone = Qwen4MoeForConditionalGeneration.from_pretrained(a.model, dtype=dtype, device_map={"": "cpu"},
-                                                               attn_implementation="sdpa")
+    if a.mmap:
+        dtype = torch.bfloat16
+        backbone = mmap_model(a.model)
+    else:
+        backbone = Qwen4MoeForConditionalGeneration.from_pretrained(a.model, dtype=dtype, device_map={"": "cpu"},
+                                                                   attn_implementation="sdpa")
     backbone.eval().requires_grad_(False)
     head_config = json.load(open(f"{a.model}/joint_head_config.json"))
     head = jsm.JointSchemaHead(**head_config)
@@ -86,12 +166,18 @@ def main():
                                                    use_cache=False, return_dict=True).last_hidden_state
             logits = model(batch)[0]
             response = jsm.systemone(model, processor, request)
+            head32 = jsm.JointSchemaHead(**head_config)
+            head32.load_state_dict(load_file(f"{a.model}/joint_head.safetensors"), strict=True)
+            head32 = head32.float().eval()
+            logits32 = head32(hidden.float(), batch["input_ids"], batch["attention_mask"], batch["records"],
+                              backbone.get_output_embeddings().weight.float())[0]
         last = hidden[0, -1].float()
         out.write(json.dumps({
             "input_ids": list(encoded.input_ids),
             "questions": [{"id": q.question_id, "question_span": q.question_span, "option_spans": q.option_spans,
                            "option_ids": q.option_ids} for q in encoded.questions],
             "logits": [x.float().tolist() for x in logits],
+            "logits_head_f32": [x.tolist() for x in logits32],
             "response": response,
             "last_hidden": last.tolist(),
             "seconds": time.time() - t,
