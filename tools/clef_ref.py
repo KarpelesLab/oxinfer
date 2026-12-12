@@ -158,30 +158,40 @@ def main():
         if not line.strip():
             continue
         request = json.loads(line)
+        if request.get("images"):
+            from PIL import Image
+            request["images"] = [Image.open(f).convert("RGB") for f in request["images"]]
         t = time.time()
         encoded = jsm.encode_record(processor.tokenizer, request, processor=processor)
+        media = encoded.media is not None
         with torch.inference_mode():
             batch = jsm.collate_records([encoded], processor.tokenizer.pad_token_id, torch.device("cpu"))
-            hidden = backbone.model.language_model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"],
-                                                   use_cache=False, return_dict=True).last_hidden_state
             logits = model(batch)[0]
             response = jsm.systemone(model, processor, request)
-            head32 = jsm.JointSchemaHead(**head_config)
-            head32.load_state_dict(load_file(f"{a.model}/joint_head.safetensors"), strict=True)
-            head32 = head32.float().eval()
-            logits32 = head32(hidden.float(), batch["input_ids"], batch["attention_mask"], batch["records"],
-                              backbone.get_output_embeddings().weight.float())[0]
-        last = hidden[0, -1].float()
-        out.write(json.dumps({
-            "input_ids": list(encoded.input_ids),
-            "questions": [{"id": q.question_id, "question_span": q.question_span, "option_spans": q.option_spans,
-                           "option_ids": q.option_ids} for q in encoded.questions],
-            "logits": [x.float().tolist() for x in logits],
-            "logits_head_f32": [x.tolist() for x in logits32],
-            "response": response,
-            "last_hidden": last.tolist(),
-            "seconds": time.time() - t,
-        }) + "\n")
+            row = {
+                "input_ids": list(encoded.input_ids),
+                "questions": [{"id": q.question_id, "question_span": q.question_span,
+                               "option_spans": q.option_spans, "option_ids": q.option_ids}
+                              for q in encoded.questions],
+                "logits": [x.float().tolist() for x in logits],
+                "response": response,
+            }
+            if not media:
+                # The head in float32 on the same hidden states (oxinfer's head runs in f32).
+                hidden = backbone.model.language_model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"],
+                                                       use_cache=False, return_dict=True).last_hidden_state
+                head32 = jsm.JointSchemaHead(**head_config)
+                head32.load_state_dict(load_file(f"{a.model}/joint_head.safetensors"), strict=True)
+                head32 = head32.float().eval()
+                logits32 = head32(hidden.float(), batch["input_ids"], batch["attention_mask"], batch["records"],
+                                  backbone.get_output_embeddings().weight.float())[0]
+                row["logits_head_f32"] = [x.tolist() for x in logits32]
+                row["last_hidden"] = hidden[0, -1].float().tolist()
+            else:
+                row["logits_head_f32"] = row["logits"]
+                row["image_grid_thw"] = encoded.media["image_grid_thw"].tolist()
+        row["seconds"] = time.time() - t
+        out.write(json.dumps(row) + "\n")
         out.flush()
         print(json.dumps(response), file=sys.stderr)
 
