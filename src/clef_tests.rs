@@ -404,8 +404,10 @@ fn engine_scores_a_record() {
     crate::qwen::tiny::write_qwen4(&dir, false).unwrap();
     // The tiny model is 128 wide.
     write_head(&dir, 128, 16, 4, 20, 1, 2);
-    let mut opts = EngineOptions::default();
-    opts.device = crate::platform::DevicePref::Cpu;
+    let opts = EngineOptions {
+        device: crate::platform::DevicePref::Cpu,
+        ..Default::default()
+    };
     let mut e = Engine::load(&dir.to_string_lossy(), &opts).unwrap();
     let out = e.systemone_json(&readme_request()).unwrap();
     assert_eq!(out["model"], "Cloudflare/clef-2");
@@ -424,9 +426,11 @@ fn engine_scores_a_record() {
     let req = Request::from_json(&readme_request()).unwrap();
     let whole = e.systemone(&req).unwrap();
     assert_eq!(whole.stats.input_tokens, out["usage"]["input_tokens"].as_u64().unwrap() as usize);
-    let mut o7 = EngineOptions::default();
-    o7.device = crate::platform::DevicePref::Cpu;
-    o7.prefill_chunk = Some(7);
+    let o7 = EngineOptions {
+        device: crate::platform::DevicePref::Cpu,
+        prefill_chunk: Some(7),
+        ..Default::default()
+    };
     let mut e7 = Engine::load(&dir.to_string_lossy(), &o7).unwrap();
     let parts = e7.systemone(&req).unwrap();
     for ((_, _, a), (_, _, b)) in whole.logits.iter().zip(&parts.logits) {
@@ -462,8 +466,10 @@ fn write_tiny_clef() {
     std::fs::create_dir_all(&dir).unwrap();
     crate::qwen::tiny::write_qwen4(&dir, false).unwrap();
     write_head(&dir, 128, 16, 4, 20, 1, 2);
-    let mut opts = EngineOptions::default();
-    opts.device = crate::platform::DevicePref::Cpu;
+    let opts = EngineOptions {
+        device: crate::platform::DevicePref::Cpu,
+        ..Default::default()
+    };
     let mut e = Engine::load(&dir.to_string_lossy(), &opts).unwrap();
     let req = Request::from_json(&readme_request()).unwrap();
     let r = e.systemone(&req).unwrap();
