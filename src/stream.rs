@@ -846,20 +846,22 @@ impl Streamer {
                 .spawn(move || inner.io_loop())
                 .context("start the weight streaming thread")?
         };
-        let ev = {
-            let inner = inner.clone();
-            std::thread::Builder::new()
-                .name("oxinfer-evict".into())
-                .spawn(move || inner.evict_loop())
-                .context("start the page-cache eviction thread")?
-        };
-        Ok(Arc::new(Self {
+        // If starting the evictor fails, Drop must still join the reader before the
+        // caller can unmap the files.
+        let s = Self {
             inner,
             thread: Mutex::new(Some(th)),
-            evictor: Mutex::new(Some(ev)),
+            evictor: Mutex::new(None),
             plan,
             device: Mutex::new(None),
-        }))
+        };
+        let inner = s.inner.clone();
+        let ev = std::thread::Builder::new()
+            .name("oxinfer-evict".into())
+            .spawn(move || inner.evict_loop())
+            .context("start the page-cache eviction thread")?;
+        *s.evictor.lock().unwrap() = Some(ev);
+        Ok(Arc::new(s))
     }
 
     pub fn plan(&self) -> &StreamPlan {
@@ -965,7 +967,8 @@ impl Streamer {
         if !st.loaded[p] {
             let t = Instant::now();
             inner.c.stalls.fetch_add(1, Relaxed);
-            while !st.loaded[p] {
+            // After an explicit shutdown, let the OS fault mapped pages in on demand.
+            while !st.loaded[p] && !st.stop {
                 st = inner.cv.wait(st).unwrap();
             }
             inner.c.stall_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
@@ -982,7 +985,7 @@ impl Streamer {
         {
             // A part the reader is fetching on a prediction is waited for, not read twice.
             let mut st = inner.st.lock().unwrap();
-            loop {
+            while !st.stop {
                 let pc = inner.parts.lock().unwrap();
                 if !pc.loading.is_some_and(|k| k.0 == u && ids.contains(&k.1)) {
                     break;
@@ -2082,6 +2085,39 @@ pub fn attach_inkling(model: &mut crate::inkling::Inkling2Model<'_>, files: &Mod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_forks_keep_reader_until_last_session_drops() {
+        use crate::engine::{Engine, EngineOptions, Flow};
+
+        let dir = std::env::temp_dir().join(format!("oxinfer-stream-fork-{}", std::process::id()));
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let mut opts = EngineOptions::default();
+        opts.set("device", "cpu").unwrap();
+        opts.stream = Some(StreamOptions {
+            resident_bytes: Some(0),
+            prefetch_bytes: 4096,
+            ..Default::default()
+        });
+        let mut original = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+        original.config_mut().max_tokens = 2;
+        let stream = original.streamer().unwrap().clone();
+        assert!(stream.plan().units.iter().any(|(_, _, resident)| !resident));
+        let mut fork = original.fork().unwrap();
+        assert!(Arc::ptr_eq(&stream, fork.streamer().unwrap()));
+        drop(fork.fork().unwrap());
+        assert!(!stream.inner.st.lock().unwrap().stop);
+        let expected = original.complete("abc", &mut |_| Flow::Continue).unwrap();
+        drop(original);
+        assert!(!stream.inner.st.lock().unwrap().stop);
+        let reply = fork.complete("abc", &mut |_| Flow::Continue).unwrap();
+        assert_eq!(reply.tokens, expected.tokens);
+        drop(fork);
+        assert!(stream.inner.st.lock().unwrap().stop);
+        assert!(stream.thread.lock().unwrap().is_none());
+        assert!(stream.evictor.lock().unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn spec(uses: f64) -> UnitSpec {
         UnitSpec {

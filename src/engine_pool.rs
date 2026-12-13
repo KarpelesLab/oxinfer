@@ -10,7 +10,8 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 impl Engine {
     /// Another session of the loaded model for a conversation of its own: the same weights,
     /// plans, draft and settings (sampling, chat config, prompt cache directory), and empty
-    /// caches. It shares this engine's [`crate::batch::Group`] (if any), so their requests can
+    /// caches. Either session may outlive the other, including when streaming weights.
+    /// It shares this engine's [`crate::batch::Group`] (if any), so their requests can
     /// run at the same time. Engines with interventions or a token hook, Core ML models and the
     /// families with a single conversation per load (Unlimited-OCR) cannot fork.
     pub fn fork(&self) -> Result<Engine> {
@@ -46,8 +47,6 @@ impl Engine {
             clock_override: self.clock_override,
             cancel: Arc::new(AtomicBool::new(false)),
             stats: Stats::default(),
-            // The first engine stops it when it drops.
-            streamer: None,
             decision: None,
             iv: IvState {
                 cache_dir: self.iv.cache_dir.clone(),

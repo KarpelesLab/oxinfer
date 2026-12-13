@@ -1403,7 +1403,12 @@ impl CancelHandle {
 
 /// Owns heap values that `'static` references handed out by [`Arena::keep`] point into, and
 /// frees them in reverse order (models before the files they borrow).
-struct Arena(Vec<(*mut (), Dropper)>);
+#[derive(Default)]
+struct Arena {
+    values: Vec<(*mut (), Dropper)>,
+    /// Shared by all sessions, including forks that outlive the engine that loaded the model.
+    streamer: Option<Arc<crate::stream::Streamer>>,
+}
 
 /// Frees one value of the arena.
 type Dropper = unsafe fn(*mut ());
@@ -1419,7 +1424,7 @@ impl Arena {
             drop(unsafe { Box::from_raw(p as *mut T) });
         }
         let p = Box::into_raw(Box::new(v));
-        self.0.push((p as *mut (), drop_box::<T>));
+        self.values.push((p as *mut (), drop_box::<T>));
         // SAFETY: the box lives until the arena drops, after every user of the reference (the
         // engine declares the arena as its last field).
         unsafe { &*p }
@@ -1430,13 +1435,17 @@ impl Arena {
     /// The pointer the arena keeps the value behind `r` under (None: not one of its values).
     fn raw_of<T>(&self, r: &T) -> Option<*mut T> {
         let p = r as *const T as *mut ();
-        self.0.iter().find(|e| e.0 == p).map(|e| e.0 as *mut T)
+        self.values.iter().find(|e| e.0 == p).map(|e| e.0 as *mut T)
     }
 }
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        while let Some((p, d)) = self.0.pop() {
+        // Statistics handles can outlive the model. Join the reader before unmapping its files.
+        if let Some(s) = &self.streamer {
+            s.shutdown();
+        }
+        while let Some((p, d)) = self.values.pop() {
             unsafe { d(p) }
         }
     }
@@ -2075,8 +2084,6 @@ pub struct Engine {
     pub(crate) clock_override: Option<i64>,
     cancel: Arc<AtomicBool>,
     stats: Stats,
-    /// The weight streamer (`EngineOptions::stream`), stopped on drop before the files go.
-    streamer: Option<Arc<crate::stream::Streamer>>,
     /// Decision assets ([`Engine::decide`]).
     decision: Option<Box<DecisionAssets>>,
     /// Runtime interventions ([`Engine::set_interventions`]).
@@ -2122,10 +2129,6 @@ impl Drop for Engine {
     fn drop(&mut self) {
         if let Err(e) = self.flush_prompt_cache() {
             eprintln!("[prompt cache: {e:#}]");
-        }
-        // The model holds handles too; stop the reader thread before the arena unmaps the files.
-        if let Some(s) = &self.streamer {
-            s.shutdown();
         }
     }
 }
@@ -2338,7 +2341,7 @@ impl Engine {
             fast_draft: opts.fast_draft,
         };
 
-        let mut arena = Arena(Vec::new());
+        let mut arena = Arena::default();
         let mut streamer = None;
         let decision;
         // Streaming reads the weights in place: always mapped. So is a Mistral Large 4 checkpoint
@@ -3100,6 +3103,7 @@ impl Engine {
             coreml: None,
             loop_depth,
         };
+        arena.streamer = streamer;
         let sampling = SamplingParams::default();
         Ok(Engine {
             lm,
@@ -3144,7 +3148,6 @@ impl Engine {
             clock_override: None,
             cancel: Arc::new(AtomicBool::new(false)),
             stats: Stats::default(),
-            streamer,
             decision,
             mmproj,
             iv: IvState {
@@ -3205,7 +3208,7 @@ impl Engine {
             coreml: Some(l.info),
             loop_depth: None,
         };
-        let mut arena = Arena(Vec::new());
+        let mut arena = Arena::default();
         let files = arena.keep(ModelFiles::empty());
         let sampling = SamplingParams::default();
         Ok(Engine {
@@ -3232,7 +3235,6 @@ impl Engine {
             clock_override: None,
             cancel: Arc::new(AtomicBool::new(false)),
             stats: Stats::default(),
-            streamer: None,
             decision: None,
             mmproj: crate::pixtral::Mmproj::None,
             iv: IvState::default(),
@@ -3267,7 +3269,7 @@ impl Engine {
     /// ([`crate::stream::Streamer::stats`], subtract two snapshots), the plan, the page-cache
     /// footprint, and the emulated flash bandwidth.
     pub fn streamer(&self) -> Option<&Arc<crate::stream::Streamer>> {
-        self.streamer.as_ref()
+        self._arena.streamer.as_ref()
     }
 
     /// The memory this device offers the engine: [`crate::stream::DeviceMemory::detect`] with
@@ -3608,7 +3610,7 @@ impl Engine {
     /// The model is shared with this engine's forks ([`Engine::fork`]): none of them may be
     /// running, and each must be rebound ([`Engine::rebind`]) before it is used again.
     pub(crate) unsafe fn change_adapters(&mut self, attach: Option<(&Path, f32)>) -> Result<Option<crate::lora::Switched>> {
-        if self.streamer.is_some() {
+        if self.streamer().is_some() {
             bail!("adapters are not attached to a model streamed from disk");
         }
         if self.iv.spec.is_some() || self.decision.is_some() {
