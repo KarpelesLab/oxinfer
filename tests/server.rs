@@ -1,7 +1,7 @@
-//! The OpenAI-compatible server over real HTTP on a random port. The routing and error checks
-//! run by default; the ones with a model are ignored by default (they fetch or take from the
-//! cache `Qwen/Qwen3-0.6B` and `BAAI/bge-small-en-v1.5`; override with `OXINFER_E2E_CHAT` /
-//! `OXINFER_E2E_EMBED`):
+//! OpenAI and Anthropic APIs over real HTTP on a random port. Tests run offline with
+//! tiny generated models by default. Tests that need natural-language replies use
+//! `Qwen/Qwen3-0.6B` and `BAAI/bge-small-en-v1.5` (override with `OXINFER_E2E_CHAT` /
+//! `OXINFER_E2E_EMBED`). Those and the full speech models are opt-in:
 //!
 //! ```text
 //! cargo test --release --test server -- --include-ignored --nocapture
@@ -731,6 +731,28 @@ fn env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
+/// A local, byte-tokenized Qwen3 for tests of the server, independent of reply quality.
+struct TinyChat(std::path::PathBuf);
+
+impl TinyChat {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("oxinfer-server-{name}-{}", std::process::id()));
+        oxinfer::qwen::tiny::write_dense(&dir, false).unwrap();
+        Self(dir)
+    }
+
+    // Also exercise these tests on a full-sized model when running with a chat override.
+    fn source(&self) -> String {
+        env("OXINFER_E2E_CHAT", &format!("{},device=cpu", self.0.display()))
+    }
+}
+
+impl Drop for TinyChat {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
 #[test]
 #[ignore = "fetches Qwen/Qwen3-0.6B and BAAI/bge-small-en-v1.5"]
 fn chat_and_embeddings() {
@@ -1051,9 +1073,9 @@ fn structured_outputs_forced_calls_and_logprobs() {
 /// logits of the two pass shapes differ by up to 0.63, KL 1.3e-4, in `examples/prefill_kl`;
 /// 2.4e-5 on bf16 weights). Whether it is streamed changes nothing there either.
 #[test]
-#[ignore = "fetches Qwen/Qwen3-0.6B"]
 fn logprobs_streamed_and_repeated() {
-    let chat = env("OXINFER_E2E_CHAT", "Qwen/Qwen3-0.6B");
+    let model = TinyChat::new("logprobs");
+    let chat = model.source();
     let opts = format!("model=chat={chat}{}", env("OXINFER_E2E_OPTS", ""));
     let req = |stream: bool| {
         json!({"model": "chat", "messages": [{"role": "user", "content": "Name three colors."}], "temperature": 0, "max_tokens": 30,
@@ -1140,9 +1162,9 @@ fn logprobs_streamed_and_repeated() {
 }
 
 #[test]
-#[ignore = "fetches Qwen/Qwen3-0.6B"]
 fn prompt_cache_across_restarts() {
-    let chat = env("OXINFER_E2E_CHAT", "Qwen/Qwen3-0.6B");
+    let model = TinyChat::new("restart");
+    let chat = model.source();
     let dir = std::env::temp_dir().join(format!("oxinfer-pc-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = format!("model=chat={chat}; prompt_cache={}", dir.display());
@@ -2302,13 +2324,16 @@ fn idle_shutdown() {
     assert!(o.set("idle_shutdown_min", "-1").is_err());
 }
 
-/// A model fetched and loaded because a request names it, then unloaded once idle.
+/// Load a model on demand, unload it after 3 s of idleness (upkeep looks every 5 s),
+/// and load it again. With a repo override this exercises automatic admission as well.
 #[test]
-#[ignore = "fetches Qwen/Qwen3-0.6B"]
-fn auto_models_fetch_and_idle_unload() {
-    let chat = env("OXINFER_E2E_CHAT", "Qwen/Qwen3-0.6B");
-    // 3 s of idleness (the upkeep looks every 5 s).
-    let s = serve("auto_models=1; idle_unload_min=0.05");
+fn load_and_idle_unload() {
+    let model = TinyChat::new("idle");
+    let (chat, opts) = match std::env::var("OXINFER_E2E_CHAT") {
+        Ok(repo) if !std::path::Path::new(&repo).exists() => (repo, "auto_models=1".to_string()),
+        _ => ("chat".to_string(), format!("model=chat={}", model.source())),
+    };
+    let s = serve(&format!("{opts}; idle_unload_min=0.05"));
     let a = s.addr();
     let req = json!({"model": chat, "messages": [{"role": "user", "content": "Reply with just OK."}], "max_tokens": 20});
     let (st, body) = request(a, "POST", "/v1/chat/completions", &req.to_string());
@@ -2593,16 +2618,16 @@ fn cancel_requests_and_unload_models() {
 
 /// Cancelling a chat completion mid-reply, and clearing a loaded model's prompt-cache snapshots.
 #[test]
-#[ignore = "fetches Qwen/Qwen3-0.6B"]
 fn cancel_chat_and_clear_prompt_cache_with_a_model() {
-    let chat = env("OXINFER_E2E_CHAT", "Qwen/Qwen3-0.6B");
+    let model = TinyChat::new("cancel");
+    let chat = model.source();
     let pc = std::env::temp_dir().join(format!("oxinfer-status-pc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&pc);
     fake_snapshot(&pc, "other", "another-model", "gemma3", &[1, 2, 3]);
     let s = serve(&format!("web=1; model=chat={chat}; prompt_cache={}", pc.display()));
     let a = s.addr();
     let system = "You are a careful assistant for a library. ".repeat(12);
-    let long = json!({"model": "chat", "max_tokens": 4000, "temperature": 0.7, "messages": [
+    let long = json!({"model": "chat", "max_tokens": 3000, "temperature": 0, "messages": [
         {"role": "system", "content": system.clone()}, {"role": "user", "content": "Write a very long story about a lighthouse."}]})
     .to_string();
     let t = std::thread::spawn(move || request(a, "POST", "/v1/chat/completions", &long));
@@ -2654,9 +2679,9 @@ fn cancel_chat_and_clear_prompt_cache_with_a_model() {
 /// Concurrent chat requests on one model (`parallel`, `crate::batch`): each streamed reply equals
 /// the one its request gets alone (greedy), with the decode steps batched.
 #[test]
-#[ignore = "fetches Qwen/Qwen3-0.6B"]
 fn concurrent_chats_match_alone() {
-    let chat = env("OXINFER_E2E_CHAT", "Qwen/Qwen3-0.6B");
+    let model = TinyChat::new("parallel");
+    let chat = model.source();
     let prompts: Vec<String> = (0..4)
         .map(|i| {
             format!(
