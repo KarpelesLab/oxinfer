@@ -10,13 +10,25 @@
 //! each length instead (llama-bench `-p N -d D`);
 //! `text=FILE` takes the prompts from FILE rather than the corpus).
 
-use oxinfer::engine::{Engine, EngineOptions, Flow};
+use anyhow::{Context, ensure};
+use oxinfer::engine::{Engine, EngineOptions, Family, Flow};
+
+fn prompt_length(pps: &[usize], depths: &[usize], pp_depths: &[usize]) -> anyhow::Result<usize> {
+    ensure!(
+        !pps.iter().chain(depths).chain(pp_depths).any(|&n| n == 0),
+        "lengths must be positive"
+    );
+    let n = pps.iter().copied().max().unwrap_or(0);
+    let d = pp_depths.iter().copied().max().unwrap_or(0);
+    let total = d.checked_add(n).context("pp_depth + pp overflows")?;
+    Ok(total.max(64).max(depths.iter().copied().max().unwrap_or(0)))
+}
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let model = args
         .next()
-        .expect("usage: parity_bench MODEL [pp=..] [tg=N] [reps=N] [key=value ...]");
+        .context("usage: parity_bench MODEL [pp=..] [tg=N] [reps=N] [key=value ...]")?;
     let mut opts = EngineOptions::default();
     let (mut pps, mut tg, mut reps) = (vec![512usize, 2048], 128usize, 3usize);
     let mut depths: Vec<usize> = Vec::new();
@@ -24,7 +36,7 @@ fn main() -> anyhow::Result<()> {
     let mut chain_ab = false;
     let mut text: Option<String> = None;
     for kv in args {
-        let (k, v) = kv.split_once('=').expect("options are key=value");
+        let (k, v) = kv.split_once('=').context("options are key=value")?;
         match k {
             "pp" => {
                 pps = v
@@ -54,6 +66,10 @@ fn main() -> anyhow::Result<()> {
             _ => opts.set(k, v)?,
         }
     }
+    ensure!(reps > 0, "reps must be positive");
+    ensure!(pp_depths.is_empty() || !pps.is_empty(), "pp_depth needs pp lengths");
+    ensure!(depths.is_empty() || tg > 0, "depth needs tg > 0");
+    let longest = prompt_length(&pps, &depths, &pp_depths)?;
     let mut e = Engine::load(&model, &opts)?;
     let i = e.info();
     eprintln!(
@@ -64,36 +80,25 @@ fn main() -> anyhow::Result<()> {
         text.as_deref()
             .unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/bench/corpus.txt")),
     )?;
-    // Long prompts repeat the corpus (llama-bench's prompts are random tokens; the dense models'
-    // speed depends only on the length).
-    let longest = pps.iter().chain(&depths).copied().max().unwrap_or(0) + pp_depths.iter().copied().max().unwrap_or(0);
-    let mut ids = e.tokenizer().encode(corpus.as_str(), false)?.get_ids().to_vec();
-    let copies = longest / ids.len().max(1) + 1;
-    if copies > 1 {
-        let text = vec![corpus.as_str(); copies].join("\n\n");
-        ids = e.tokenizer().encode(text.as_str(), false)?.get_ids().to_vec();
+    // Keep the exact IDs, including cuts through a multibyte character. Decoding and
+    // re-encoding such a cut can change the length. Only the initial prefix gets a BOS.
+    let encoded = e.tokenizer().encode(corpus.as_str(), false)?;
+    let body = encoded.get_ids();
+    ensure!(!body.is_empty(), "empty tokenized corpus");
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(longest)?;
+    if matches!(e.info().family, Family::Gemma4 | Family::Gemma3) {
+        ids.push(e.tokenizer().token_to_id("<bos>").context("missing Gemma BOS")?);
     }
-    // Text of exactly n tokens (re-encoded: trim until it is).
-    let text_of = |e: &Engine, n: usize| -> anyhow::Result<String> {
-        let mut k = n.min(ids.len());
-        loop {
-            let s = e.tokenizer().decode(&ids[..k], false)?;
-            let c = e.tokenizer().encode(s.as_str(), false)?.get_ids().len();
-            if c <= n || k == 0 {
-                return Ok(s);
-            }
-            k -= c - n;
-        }
-    };
-    let run = |e: &mut Engine, prompt: &str, max: usize| -> anyhow::Result<(usize, f64, usize, f64)> {
+    ids.extend(body.iter().copied().cycle().take(longest - ids.len()));
+    let run = |e: &mut Engine, prompt: &[u32], max: usize| -> anyhow::Result<(usize, f64, usize, f64)> {
         e.reset();
         e.config_mut().max_tokens = max;
-        e.complete(prompt, &mut |_| Flow::Continue)?;
+        e.complete_ids(prompt, &mut |_| Flow::Continue)?;
         let s = e.stats();
         Ok((s.prompt_tokens, s.prefill_tok_s(), s.generated_tokens, s.decode_tok_s()))
     };
-    let warm = text_of(&e, 64)?;
-    run(&mut e, &warm, 4)?;
+    run(&mut e, &ids[..64], 4)?;
     let stat = |mut v: Vec<f64>| {
         v.sort_by(|a, b| b.total_cmp(a));
         format!(
@@ -105,15 +110,16 @@ fn main() -> anyhow::Result<()> {
     };
     // Prompt processing at depth: N more tokens after a prompt of D (the same context continued).
     for &d in &pp_depths {
-        let prefix = text_of(&e, d)?;
+        let prefix = &ids[..d];
         for &n in &pps {
-            let chunk = e.tokenizer().decode(&ids[d + 64..d + 64 + n], false)?;
+            let chunk = &ids[d..d + n];
             let mut v = Vec::new();
             let mut toks = 0;
-            for _ in 0..reps.max(1) {
-                run(&mut e, &prefix, 1)?;
+            for _ in 0..reps {
+                // Generating a token here would feed it as an extra ID in the measured pass.
+                run(&mut e, prefix, 0)?;
                 e.config_mut().max_tokens = 1;
-                e.complete(&chunk, &mut |_| Flow::Continue)?;
+                e.complete_ids(chunk, &mut |_| Flow::Continue)?;
                 let s = e.stats();
                 toks = s.prompt_tokens;
                 v.push(s.prefill_tok_s());
@@ -122,20 +128,15 @@ fn main() -> anyhow::Result<()> {
         }
     }
     for &n in if pp_depths.is_empty() { &pps[..] } else { &[] } {
-        // Exactly n prompt tokens with the BOS the model adds, as llama-bench counts them.
-        let mut p = text_of(&e, n)?;
-        let (got, ..) = run(&mut e, &p, 1)?;
-        if got > n {
-            p = text_of(&e, n.saturating_sub(got - n))?;
-        }
+        let p = &ids[..n];
         // A warm-up at this size (plans and scratch are sized on first use).
-        run(&mut e, &p, 1)?;
+        run(&mut e, p, 1)?;
         let mut v = Vec::new();
         let mut toks = 0;
         // (A profile covers the measured passes only.)
         oxinfer::gpu::pf_reset();
         for _ in 0..reps {
-            let (t, r, _, _) = run(&mut e, &p, 1)?;
+            let (t, r, _, _) = run(&mut e, p, 1)?;
             toks = t;
             v.push(r);
         }
@@ -143,12 +144,12 @@ fn main() -> anyhow::Result<()> {
     }
     // Decoding at depth (llama-bench `-d D -n G`): G tokens after a prompt of D tokens.
     for &d in &depths {
-        let p = text_of(&e, d)?;
-        run(&mut e, &p, 2)?;
+        let p = &ids[..d];
+        run(&mut e, p, 2)?;
         let mut v = Vec::new();
         let mut g = 0;
         for _ in 0..reps {
-            let (_, _, n, r) = run(&mut e, &p, tg)?;
+            let (_, _, n, r) = run(&mut e, p, tg)?;
             g = n;
             v.push(r);
         }
@@ -157,13 +158,13 @@ fn main() -> anyhow::Result<()> {
     if !depths.is_empty() {
         // (depth runs replace the short-prompt decode)
     } else if tg > 0 && chain_ab {
-        let p = text_of(&e, 16)?;
+        let p = &ids[..16];
         let (mut off, mut on) = (Vec::new(), Vec::new());
         let mut g = 0;
         for _ in 0..reps {
             for chain in [false, true] {
                 oxinfer::gpu::set_decode_chain(Some(chain));
-                let (_, _, n, r) = run(&mut e, &p, tg)?;
+                let (_, _, n, r) = run(&mut e, p, tg)?;
                 g = n;
                 if chain { on.push(r) } else { off.push(r) }
             }
@@ -172,11 +173,11 @@ fn main() -> anyhow::Result<()> {
         println!("tg{tg} ({g} tok) chain off: {}", stat(off));
         println!("tg{tg} ({g} tok) chain on: {}", stat(on));
     } else if tg > 0 {
-        let p = text_of(&e, 16)?;
+        let p = &ids[..16];
         let mut v = Vec::new();
         let mut g = 0;
         for _ in 0..reps {
-            let (_, _, n, r) = run(&mut e, &p, tg)?;
+            let (_, _, n, r) = run(&mut e, p, tg)?;
             g = n;
             v.push(r);
         }
@@ -190,4 +191,18 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn includes_warmup_and_continuation() {
+        assert_eq!(prompt_length(&[], &[], &[]).unwrap(), 64);
+        assert_eq!(prompt_length(&[8, 24], &[16], &[32, 64]).unwrap(), 88);
+        assert_eq!(prompt_length(&[8], &[256], &[32]).unwrap(), 256);
+        assert!(prompt_length(&[1], &[], &[usize::MAX]).is_err());
+        assert!(prompt_length(&[0], &[], &[]).is_err());
+    }
 }
