@@ -1612,20 +1612,47 @@ pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
 
 // ---- completions ------------------------------------------------------------------------------
 
+enum Prompt {
+    Text(String),
+    Tokens(Vec<u32>),
+}
+
+/// Both text endpoints take a single input or a batch. Keep token arrays intact, including
+/// partial UTF-8 bytes, special tokens and segmentations the tokenizer would normalize.
+fn prompts(body: &Value, key: &'static str, limit: usize) -> ApiResult<Vec<Prompt>> {
+    let invalid = || ApiError::bad(format!("{key} must be text, token ids or an array of these")).param(key);
+    let inputs = match body.get(key) {
+        Some(Value::Array(a)) if !a.is_empty() && !a[0].is_number() => a.as_slice(),
+        Some(input) => std::slice::from_ref(input),
+        None => return Err(invalid()),
+    };
+    if inputs.len() > limit {
+        return Err(ApiError::bad(format!("at most {limit} {key}s")).param(key));
+    }
+    inputs
+        .iter()
+        .map(|input| match input {
+            Value::String(s) => Ok(Prompt::Text(s.clone())),
+            Value::Array(a) if !a.is_empty() => {
+                let ids = a
+                    .iter()
+                    .map(|t| t.as_u64().and_then(|id| u32::try_from(id).ok()))
+                    .collect::<Option<Vec<_>>>();
+                Ok(Prompt::Tokens(ids.ok_or_else(|| {
+                    ApiError::bad("token ids must be unsigned 32-bit integers").param(key)
+                })?))
+            }
+            _ => Err(invalid()),
+        })
+        .collect()
+}
+
 /// `POST /v1/completions`: raw continuations, no chat template.
 pub(super) fn completions(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     let model = string(body, "model")?
         .ok_or_else(|| ApiError::bad("model is required").param("model"))?
         .to_string();
-    let prompts: Vec<Value> = match body.get("prompt") {
-        Some(Value::String(s)) => vec![Value::String(s.clone())],
-        Some(Value::Array(a)) if a.iter().all(Value::is_number) && !a.is_empty() => vec![Value::Array(a.clone())],
-        Some(Value::Array(a)) if !a.is_empty() => a.clone(),
-        _ => return Err(ApiError::bad("prompt must be a string, an array of strings or of token ids").param("prompt")),
-    };
-    if prompts.len() > 32 {
-        return Err(ApiError::bad("at most 32 prompts").param("prompt"));
-    }
+    let prompts = prompts(body, "prompt", 32)?;
     if string(body, "suffix")?.is_some_and(|s| !s.is_empty()) {
         return Err(ApiError::bad("suffix is not supported").param("suffix"));
     }
@@ -1725,7 +1752,7 @@ pub(super) fn completions(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
 
 struct Completion {
     model: String,
-    prompts: Vec<Value>,
+    prompts: Vec<Prompt>,
     params: Gen,
     echo: bool,
 }
@@ -1741,7 +1768,10 @@ impl Completion {
         let mut on = on;
         let lease = api.models.acquire_chat(&self.model, on.as_deref_mut())?;
         // (Matched as a one-message conversation.)
-        let first = self.prompts.first().and_then(Value::as_str).unwrap_or_default();
+        let first = match self.prompts.first() {
+            Some(Prompt::Text(s)) => s.as_str(),
+            _ => "",
+        };
         let mut engine = lease.engine(&[crate::engine::Message::user(first)], None, on.as_deref_mut())?;
         let mut reading = |done: usize, total: usize| {
             super::activity::prompt(done, total);
@@ -1761,41 +1791,48 @@ impl Completion {
         let seed = self.params.seed.unwrap_or_else(random_seed);
         let mut out = Vec::new();
         for p in &self.prompts {
-            let prompt = match p {
-                Value::String(s) => s.clone(),
-                Value::Array(ids) => {
-                    let ids: Option<Vec<u32>> = ids.iter().map(|t| t.as_u64().map(|t| t as u32)).collect();
-                    let ids = ids.ok_or_else(|| ApiError::bad("token prompts must be arrays of integers").param("prompt"))?;
+            let echo = match p {
+                _ if !self.echo => String::new(),
+                Prompt::Text(s) => s.clone(),
+                Prompt::Tokens(ids) => {
+                    // Validate before streaming the echo. complete_ids checks again before inference.
                     engine
                         .tokenizer()
-                        .decode(&ids, false)
+                        .validate_ids(ids, engine.info().vocab_size)
+                        .map_err(|e| ApiError::bad(format!("{e:#}")).param("prompt"))?;
+                    engine
+                        .tokenizer()
+                        .decode(ids, false)
                         .map_err(|e| ApiError::bad(format!("decode the prompt tokens: {e}")).param("prompt"))?
                 }
-                _ => return Err(ApiError::bad("prompt must be a string, an array of strings or of token ids").param("prompt")),
             };
             for _ in 0..self.params.n {
                 let k = out.len();
                 engine.reset();
                 engine.set_sampling(self.params.sampling(&spec, choice_seed(seed, k)));
                 let mut filter = StopFilter::new(&self.params.stop);
-                let mut text = if self.echo { prompt.clone() } else { String::new() };
-                if self.echo && !emit(k, &prompt, &[]) {
+                let mut text = echo.clone();
+                if self.echo && !emit(k, &echo, &[]) {
                     break;
                 }
                 let mut gone = false;
                 let echoed = text.chars().count();
                 let mut logs = LogCollector::new(engine, self.params.logprobs.is_some());
                 let reply = crate::generate::with_prefill_progress(&mut reading, || {
-                    engine.complete(&prompt, &mut |d| {
+                    let mut delta = |d: &crate::engine::Delta| {
                         logs.push(d.logprob);
                         super::activity::token();
                         let t = filter.push(d.text);
                         text.push_str(&t);
                         gone |= (!t.is_empty() && !emit(k, &t, &logs.take())) || super::activity::cancelled();
                         if gone || filter.hit { Flow::Stop } else { Flow::Continue }
-                    })
+                    };
+                    match p {
+                        Prompt::Text(s) => engine.complete(s, &mut delta),
+                        Prompt::Tokens(ids) => engine.complete_ids(ids, &mut delta),
+                    }
                 })
-                .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+                .map_err(|e| ApiError::bad(format!("{e:#}")).param("prompt"))?;
                 let rest = filter.finish();
                 let (logprobs, last) = logs.finish(filter.hit);
                 if !rest.is_empty() || !last.is_empty() {
@@ -1829,16 +1866,7 @@ impl Completion {
 /// `prompt_name` for models with named prompts).
 pub(super) fn embeddings(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     let model = string(body, "model")?.ok_or_else(|| ApiError::bad("model is required").param("model"))?;
-    let bad_input = || ApiError::bad("input must be a string, an array of strings, or token ids").param("input");
-    let inputs: Vec<Value> = match body.get("input") {
-        Some(Value::String(s)) => vec![Value::String(s.clone())],
-        Some(Value::Array(a)) if !a.is_empty() && a.iter().all(Value::is_number) => vec![Value::Array(a.clone())],
-        Some(Value::Array(a)) if !a.is_empty() => a.clone(),
-        _ => return Err(bad_input()),
-    };
-    if inputs.len() > 2048 {
-        return Err(ApiError::bad("at most 2048 inputs").param("input"));
-    }
+    let inputs = prompts(body, "input", 2048)?;
     let base64 = match string(body, "encoding_format")? {
         None | Some("float") => false,
         Some("base64") => true,
@@ -1851,29 +1879,19 @@ pub(super) fn embeddings(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
         .map(str::to_string)
         .or_else(|| lease.spec().option("prompt_name").map(str::to_string));
     let Loaded::Embedding(m) = lease.model() else { unreachable!() };
+    if let Some(d) = dims
+        && (d == 0 || (d > m.emb.dim() && !m.emb.head_dims().contains(&d)))
+    {
+        return Err(ApiError::bad(format!("cannot give {d} dimensions (the model has {})", m.emb.dim())).param("dimensions"));
+    }
     let (mut data, mut tokens) = (Vec::new(), 0);
     for (i, inp) in inputs.iter().enumerate() {
-        let text = match inp {
-            Value::String(s) => s.clone(),
-            Value::Array(ids) => {
-                let ids: Option<Vec<u32>> = ids.iter().map(|t| t.as_u64().map(|t| t as u32)).collect();
-                m.emb
-                    .tok
-                    .decode(&ids.ok_or_else(bad_input)?, true)
-                    .map_err(|e| ApiError::bad(format!("decode tokens: {e}")))?
-            }
-            _ => return Err(bad_input()),
-        };
-        tokens += m.emb.tok.encode(text.as_str(), true).map(|e| e.len()).unwrap_or(0);
-        if let Some(d) = dims
-            && (d == 0 || (d > m.emb.dim() && !m.emb.head_dims().contains(&d)))
-        {
-            return Err(ApiError::bad(format!("cannot give {d} dimensions (the model has {})", m.emb.dim())).param("dimensions"));
+        let e = match inp {
+            Prompt::Text(text) => m.emb.embed_dim(text, prompt_name.as_deref(), dims),
+            Prompt::Tokens(ids) => m.emb.embed_ids(ids, prompt_name.as_deref(), dims),
         }
-        let e = m
-            .emb
-            .embed_dim(&text, prompt_name.as_deref(), dims)
-            .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+        .map_err(|e| ApiError::bad(format!("{e:#}")).param("input"))?;
+        tokens += e.prompt_tokens;
         let embedding = if base64 {
             let bytes: Vec<u8> = e.dense.iter().flat_map(|x| x.to_le_bytes()).collect();
             Value::String(crate::b64::encode(&bytes))
@@ -1915,6 +1933,91 @@ pub(super) fn perturbations(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::{ApiRequest, ServerOptions, keys::tests::TempDir};
+
+    fn request(api: &Arc<Api>, path: &str, body: Value, status: u16) -> Value {
+        let res = api.handle(&ApiRequest::post_json(path, &body.to_string())).collect();
+        let v: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(res.status, status, "{body} -> {v}");
+        v
+    }
+
+    #[test]
+    fn completions_preserve_supplied_tokens() {
+        let dir = TempDir::new("completion-ids");
+        crate::qwen::tiny::write_dense(&dir.0, false).unwrap();
+        let opts = format!(
+            "keys_dir=none; update_check=0; log=0; threads=2; model=m={},device=cpu,lookup=0",
+            dir.0.display()
+        );
+        let api = Api::new(ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+        let complete = |prompt: Value, echo: bool, status| {
+            let req = json!({"model":"m","prompt":prompt,"max_tokens":1,"temperature":0,"echo":echo});
+            request(&api, "/v1/completions", req, status)
+        };
+        // A single leading byte of a UTF-8 character, then an accent that text encoding
+        // would compose with its preceding letter, then a special token.
+        let batch = complete(json!([[195], [101, 204, 129], [256]]), true, 200);
+        assert_eq!(batch["usage"]["prompt_tokens"], 5);
+        assert_eq!(batch["choices"].as_array().unwrap().len(), 3);
+        assert!(batch["choices"][2]["text"].as_str().unwrap().starts_with("<|endoftext|>"));
+        assert_eq!(complete(json!([195]), false, 200)["usage"]["prompt_tokens"], 1);
+        for bad in [
+            json!([]),
+            json!([[]]),
+            json!([-1]),
+            json!([1.5]),
+            json!([97, 99999]),
+            json!([4294967393u64]),
+        ] {
+            assert_eq!(complete(bad, true, 400)["error"]["param"], "prompt");
+        }
+        assert_eq!(complete(json!([99999]), false, 400)["error"]["param"], "prompt");
+
+        let req = json!({"model":"m","prompt":"hello","max_tokens":8,"temperature":1,"n":2,"seed":0,"logprobs":1});
+        let a = request(&api, "/v1/completions", req.clone(), 200);
+        let b = request(&api, "/v1/completions", req, 200);
+        assert_ne!(a["choices"][0]["logprobs"], a["choices"][1]["logprobs"]);
+        assert_eq!(a["choices"], b["choices"]);
+    }
+
+    #[test]
+    fn embedding_usage_counts_actual_input_ids() {
+        let dir = TempDir::new("embedding-ids");
+        crate::qwen::tiny::write_dense(&dir.0, false).unwrap();
+        for (name, value) in [
+            ("modules", json!([])),
+            ("config_sentence_transformers", json!({"prompts":{"query":"query: "}})),
+            ("sentence_bert_config", json!({"max_seq_length":16})),
+            ("tokenizer_config", json!({"add_eos_token":true,"eos_token":"<|im_end|>"})),
+        ] {
+            std::fs::write(dir.0.join(format!("{name}.json")), value.to_string()).unwrap();
+        }
+        let opts = format!(
+            "keys_dir=none; update_check=0; log=0; threads=2; model=m={},kind=embedding",
+            dir.0.display()
+        );
+        let api = Api::new(ServerOptions::from_pairs(&opts).unwrap()).unwrap();
+        let embed = |input: Value, prompt: Option<&str>, status| {
+            let req = json!({"model":"m","input":input,"prompt_name":prompt});
+            request(&api, "/v1/embeddings", req, status)
+        };
+        let named = embed(json!("hello"), Some("query"), 200);
+        let full = embed(json!("query: hello"), None, 200);
+        let ids = embed(json!(b"hello"), Some("query"), 200);
+        assert_eq!(named["data"], full["data"]);
+        assert_eq!(ids["data"], full["data"]);
+        for r in [named, full, ids] {
+            assert_eq!(r["usage"], json!({"prompt_tokens":13,"total_tokens":13}));
+        }
+        let truncated = embed(json!("a long input which does not fit"), Some("query"), 200);
+        assert_eq!(truncated["usage"]["prompt_tokens"], 16);
+        let batch = embed(json!([[195], [101, 204, 129], [256]]), None, 200);
+        assert_eq!(batch["usage"]["total_tokens"], 8); // Five supplied IDs and three end tokens.
+        for bad in [json!([[]]), json!([4294967393u64]), json!([97, 99999]), json!([1.5])] {
+            assert_eq!(embed(bad, None, 400)["error"]["param"], "input");
+        }
+    }
 
     #[test]
     fn stages_are_comments_or_events_and_throttled() {
@@ -2075,6 +2178,10 @@ mod tests {
         let r = with(json!({"response_format": {"type": "json_schema", "json_schema": {"name": "n", "strict": true, "schema": schema}}}))
             .unwrap();
         assert_eq!(r.response_format, ResponseFormat::JsonSchema(schema));
+        let impossible = json!({"type":"integer", "const":"abc"});
+        let err = with(json!({"response_format":{"type":"json_schema","json_schema":{"name":"n","strict":true,"schema":impossible}}}))
+            .unwrap_err();
+        assert_eq!((err.status, err.param), (400, Some("response_format")));
         assert_eq!(
             with(json!({"response_format": {"type": "json_object"}})).unwrap().response_format,
             ResponseFormat::JsonObject

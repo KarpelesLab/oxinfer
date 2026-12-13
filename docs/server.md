@@ -62,6 +62,16 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 | `GET /v1/audio/voices?model=ID` | speech models, LFM3-Omni | the model's voices up front (it is loaded first when needed): `data` (`id`, `name`, and `label` / `language` for ZONOS3), `default`, `aliases` (OpenAI's names, which take the default), `accepts_any`; `/v1/models/{id}` also has `voices` once the model is loaded |
 | `POST /v1/videos` (also `/v1/videos/generations`), `GET /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `POST /v1/videos/{id}/cancel`, `DELETE /v1/videos/{id}` | video (MiniMax-H3) | asynchronous jobs in the shape of OpenAI's videos API: see [below](#video-generation) |
 
+`prompt` on `/v1/completions` and `input` on `/v1/embeddings` accept text, a nonempty array of
+token IDs, or a batch of either. Each ID must be an unsigned 32-bit integer in the model's
+vocabulary. Completions feed IDs exactly as supplied, so include any desired start token.
+`echo` decodes them for display only. Embeddings preserve the input IDs while applying
+the model's named prompt, special-token template and truncation. Their `usage.prompt_tokens`
+counts the tokens evaluated after those steps, summed across the batch.
+
+Chat and completion requests take integer values for counts and `seed`. With `n` greater than
+one, each choice gets a distinct sampler state, including when `seed` is zero.
+
 Spoken replies, image progress and video jobs are described below; in the library they are
 `Api::handle` on their paths, in C `oxi_server_handle` (and the direct entry points named in each
 section).
