@@ -11,10 +11,14 @@ export const MIRROR_API = 'https://ws.atonline.com/_special/rest/AI/Model:get';
 /// module's 32-bit address space).
 const SHARD = 1 << 30;
 
+function isRepo(s) {
+  return !s.startsWith('./') && !s.startsWith('../') && /^[\w.-]+\/[\w.-]+$/.test(s);
+}
+
 /// "org/name" -> its Hugging Face file URL base; URLs and paths ("./x", "/x") are used as they are.
 export function sourceBase(spec) {
   const s = spec.trim().replace(/\/+$/, '');
-  if (/^[\w.-]+\/[\w.-]+$/.test(s)) return `https://huggingface.co/${s}/resolve/main`;
+  if (isRepo(s)) return `https://huggingface.co/${s}/resolve/main`;
   return s;
 }
 
@@ -93,58 +97,100 @@ function decodedSize(response) {
 
 /// A Response for `url`, from the cache when present; otherwise downloaded into the cache first
 /// (written straight to disk, so a multi-GB file never sits in memory twice).
-async function cachedResponse(url, onBytes, key = url) {
-  const cache = await openCache();
+async function cachedResponse(url, onBytes, key = url, expected = 0) {
+  let cache = await openCache();
   if (cache) {
-    const hit = await cache.match(key);
-    if (hit) return { response: hit, cached: true };
+    try {
+      const hit = await cache.match(key);
+      if (hit && (!expected || decodedSize(hit) === expected)) return { response: hit, cached: true };
+      if (hit) await cache.delete(key);
+    } catch {
+      cache = null;
+    }
   }
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
-  if (!cache || !r.body) return { response: r, cached: false };
-  let got = 0;
-  const size = decodedSize(r);
-  const counted = r.body.pipeThrough(
-    new TransformStream({
-      transform(chunk, ctl) {
-        got += chunk.byteLength;
-        onBytes(got, size);
-        ctl.enqueue(chunk);
+
+  // Retry a broken transfer once. A storage failure uses the same retry budget but bypasses
+  // Cache Storage, so a full disk cannot prevent a direct, streaming load.
+  for (let attempt = 0; ; attempt++) {
+    let response;
+    try {
+      response = await fetch(url);
+    } catch (error) {
+      if (attempt) throw error;
+      continue;
+    }
+    if (!response.ok || response.status === 206 || !response.body) {
+      throw new Error(`${url}: HTTP ${response.status}, expected a complete file`);
+    }
+    if (!cache) return { response, cached: false };
+
+    const size = expected || decodedSize(response);
+    const reader = response.body.getReader();
+    let got = 0;
+    let transferError;
+    const counted = new ReadableStream({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (!done) got += value.byteLength;
+          // Reject before closing the stream. Cache.put commits only a completed body.
+          if (size && (got > size || (done && got !== size))) {
+            throw new Error(`${url}: got ${got} of ${size} bytes`);
+          }
+          if (done) return controller.close();
+          onBytes(got, size);
+          controller.enqueue(value);
+        } catch (error) {
+          transferError = error;
+          throw error;
+        }
       },
-    }),
-  );
-  try {
-    const headers = new Headers(r.headers);
-    if (!size) headers.delete('content-length');
-    await cache.put(key, new Response(counted, { headers }));
-    const stored = await cache.match(key);
-    if (stored) return { response: stored, cached: false, decoded: got };
-  } catch {
-    // Quota exceeded or private mode: fall back to a plain download.
+      cancel: () => reader.cancel(),
+    });
+    try {
+      const headers = new Headers(response.headers);
+      headers.delete('content-encoding'); // the stored response contains decoded bytes
+      if (size) headers.set('content-length', size);
+      else headers.delete('content-length');
+      await cache.put(key, new Response(counted, { headers }));
+      const stored = await cache.match(key);
+      if (stored) return { response: stored, cached: false, decoded: got };
+      throw new Error(`${url}: cache entry disappeared`);
+    } catch (error) {
+      await reader.cancel().catch(() => {});
+      if (attempt) throw transferError || error;
+      if (!transferError) cache = null;
+    }
   }
-  const again = await fetch(url);
-  if (!again.ok) throw new Error(`${url}: HTTP ${again.status}`);
-  return { response: again, cached: false };
 }
 
 async function readInto(g, name, size, stream, onBytes, host = isHostShard(name)) {
   const path = `${ROOT}/${name}`;
   const reader = stream.getReader();
-  const bytes = host ? new Uint8Array(size) : null;
-  const w = host ? null : g.putFileStream(path, size);
-  let off = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (off + value.byteLength > size) throw new Error(`${name}: more than ${size} bytes`);
-    if (host) bytes.set(value, off);
-    else w.write(value);
-    off += value.byteLength;
-    onBytes(off);
+  let writer;
+  try {
+    const bytes = host ? new Uint8Array(size) : null;
+    if (!host) writer = g.putFileStream(path, size);
+    let off = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (off + value.byteLength > size) throw new Error(`${name}: more than ${size} bytes`);
+      if (host) bytes.set(value, off);
+      else writer.write(value);
+      off += value.byteLength;
+      onBytes(off);
+    }
+    if (off !== size) throw new Error(`${name}: got ${off} of ${size} bytes`);
+    if (host) g.putHostFile(path, bytes);
+    else writer.done();
+  } catch (error) {
+    writer?.abort?.();
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
-  if (off !== size) throw new Error(`${name}: got ${off} of ${size} bytes`);
-  if (host) g.putHostFile(path, bytes);
-  else w.done();
 }
 
 // Keep known-size weights streaming. For an unknown decoded size, let the browser spool the file
@@ -259,7 +305,7 @@ async function readMlxSharded(g, name, stream, onBytes) {
 /// `progress({ file, index, count, got, size, phase })`, phase: 'download' | 'read'.
 export async function loadModel(g, spec, progress) {
   const s = spec.trim().replace(/\/+$/, '');
-  let files = /^[\w.-]+\/[\w.-]+$/.test(s) ? await mirrorFiles(s) : null;
+  let files = isRepo(s) ? await mirrorFiles(s) : null;
   if (!files) {
     const base = sourceBase(s);
     files = (await listFiles(base)).map((name) => ({ name, url: `${base}/${name}`, size: 0, key: `${base}/${name}` }));
@@ -271,7 +317,7 @@ export async function loadModel(g, spec, progress) {
     const { name } = f;
     const report = (phase, known) => (got, size = known) => progress({ file: name, index, count: files.length, got, size, phase });
     if (mlx && name === 'model.safetensors.index.json') continue; // replaced below
-    const { response, decoded } = await cachedResponse(f.url, report('download', f.size), f.key);
+    const { response, decoded } = await cachedResponse(f.url, report('download', f.size), f.key, f.size);
     const size = f.size || decoded || decodedSize(response);
     if (name === 'config.json') {
       const config = await response.blob();
@@ -281,7 +327,7 @@ export async function loadModel(g, spec, progress) {
       } catch {
         /* not JSON: the loader reports it */
       }
-      await readInto(g, name, config.size, config.stream(), report('read', config.size));
+      await readInto(g, name, size || config.size, config.stream(), report('read', size || config.size));
       total += config.size;
     } else if (mlx && name.endsWith('.safetensors')) {
       const shards = await readMlxSharded(g, name, response.body, report('read', size));

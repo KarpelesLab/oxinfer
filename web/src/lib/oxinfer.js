@@ -734,18 +734,34 @@ export class Oxinfer {
     this.ex.web_free(pp, pn);
   }
 
-  /// Allocates a file of `size` bytes and returns a function that receives chunks in order, so a
-  /// download can stream straight into module memory; call `.done()` to register it.
+  /// Stream into module memory. Finish with done() to transfer ownership or abort() on error.
   putFileStream(path, size) {
+    if (!Number.isSafeInteger(size) || size < 0 || size > 0x7fffffff) {
+      throw new Error(`${path}: invalid file size for wasm32 (${size} bytes)`);
+    }
     const p = this.ex.web_alloc(size || 1) >>> 0;
     let off = 0;
-    const self = this;
+    let closed = false;
+    const checkOpen = () => {
+      if (closed) throw new Error(`${path}: file stream closed`);
+    };
     return {
-      write(chunk) { self.u8(p, size).set(chunk, off); off += chunk.byteLength; },
-      done() {
-        const [pp, pn] = self.strArg(path);
-        self.ex.web_put_file(pp, pn, p, size);
-        self.ex.web_free(pp, pn);
+      write: (chunk) => {
+        checkOpen();
+        this.u8(p, size).set(chunk, off);
+        off += chunk.byteLength;
+      },
+      done: () => {
+        checkOpen();
+        if (off !== size) throw new Error(`${path}: got ${off} of ${size} bytes`);
+        const [pp, pn] = this.strArg(path);
+        closed = true;
+        this.ex.web_put_file(pp, pn, p, size);
+        this.ex.web_free(pp, pn);
+      },
+      abort: () => {
+        if (!closed) this.ex.web_free(p, size || 1);
+        closed = true;
       },
     };
   }
