@@ -1406,6 +1406,8 @@ impl CancelHandle {
 #[derive(Default)]
 struct Arena {
     values: Vec<(*mut (), Dropper)>,
+    /// Configuration and shards in load order, including sidecars and automatic drafts.
+    snapshot_assets: Vec<(Option<u64>, Vec<u64>)>,
     /// Shared by all sessions, including forks that outlive the engine that loaded the model.
     streamer: Option<Arc<crate::stream::Streamer>>,
 }
@@ -1419,6 +1421,14 @@ unsafe impl Send for Arena {}
 unsafe impl Sync for Arena {}
 
 impl Arena {
+    fn keep_files(&mut self, path: &Path, files: ModelFiles) -> Result<&'static ModelFiles> {
+        let config = crate::fsx::read(&path.join("config.json"))
+            .ok()
+            .map(|b| crate::snapshot::hash_fast(&b));
+        self.snapshot_assets.push((config, files.snapshot_shards()?));
+        Ok(self.keep(files))
+    }
+
     fn keep<T: Send + Sync + 'static>(&mut self, v: T) -> &'static T {
         unsafe fn drop_box<T>(p: *mut ()) {
             drop(unsafe { Box::from_raw(p as *mut T) });
@@ -1981,25 +1991,44 @@ fn reset_lookup(lk: Option<crate::lookup::Lookup>) -> Option<crate::lookup::Look
 /// What the fingerprint of a loaded model for snapshots covers besides its LoRA adapters: the
 /// checkpoint, its precision and format, the device and the speculative decoding (whose caches
 /// are part of the state).
-fn fingerprint_source(info: &ModelInfo, opts: &EngineOptions) -> String {
-    format!(
-        "oxinfer-snapshot-1|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}{}",
-        info.path.display(),
+fn fingerprint_source(info: &ModelInfo, opts: &EngineOptions, arena: &Arena) -> String {
+    let model = (
+        &info.path,
         info.checkpoint_bytes,
-        info.model_type,
+        &info.model_type,
         info.format,
         info.quant.as_str(),
-        info.device,
+        &info.device,
+        info.loop_depth,
+        &opts.loop_adapter,
+        opts.loop_cd,
+        &opts.router_mode,
+    );
+    let draft = (
         info.speculative,
-        opts.draft,
-        opts.mtp_from,
+        &opts.draft,
+        &opts.mtp_from,
         opts.fast_verify,
+        opts.fast_draft,
         opts.draft_device,
-        match info.loop_depth {
-            Some(d) => format!("|loop:{d}:{:?}:{:?}", opts.loop_adapter, opts.loop_cd),
-            None => String::new(),
-        }
-    )
+        opts.draft_tokens,
+        opts.draft_p_min,
+        opts.draft_conf_min,
+        opts.mtp_fixed,
+        opts.mtp_cost,
+    );
+    let numerics = (
+        opts.kv_cache,
+        opts.gpu_exact,
+        opts.prefill_gemm,
+        opts.gpu_moe,
+        opts.cpu_q8k,
+        opts.gpu_decode,
+        opts.gpu_chain,
+        opts.gpu_kv,
+        opts.gpu_expert_tiles,
+    );
+    format!("oxinfer-snapshot-2|{model:?}|{draft:?}|{numerics:?}|{:?}", arena.snapshot_assets)
 }
 
 /// The fingerprint of a loaded model for snapshots: [`fingerprint_source`] and the LoRA
@@ -2007,7 +2036,7 @@ fn fingerprint_source(info: &ModelInfo, opts: &EngineOptions) -> String {
 fn fingerprint(source: &str, loras: &[crate::lora::Attached], tag: &str) -> String {
     let mut s = source.to_string();
     for l in loras {
-        s += &format!("|lora:{}:{}:{}", l.path.display(), l.strength_now(), l.merged);
+        s += &format!("|lora:{:?}:{:016x}:{}:{}", l.path, l.snapshot_id, l.strength_now(), l.merged);
     }
     // The adapter switched on for the session's requests ([`Engine::set_adapter_tag`]).
     if !tag.is_empty() {
@@ -2019,7 +2048,7 @@ fn fingerprint(source: &str, loras: &[crate::lora::Attached], tag: &str) -> Stri
 /// Opens and loads the DSpark draft at `path` for a target of hidden size `hidden` and
 /// vocabulary `vocab`, kept in `arena`.
 fn load_dspark(arena: &mut Arena, path: &Path, hidden: usize, vocab: usize, quant: Quant) -> Result<&'static Dspark<'static>> {
-    let df = arena.keep(ModelFiles::open(path, true)?);
+    let df = arena.keep_files(path, ModelFiles::open(path, true)?)?;
     let dr = Dspark::load(path, df, hidden, vocab, quant).with_context(|| format!("DSpark draft {}", path.display()))?;
     Ok(arena.keep(dr))
 }
@@ -2398,7 +2427,7 @@ impl Engine {
         let files = {
             let mut f = ModelFiles::open(&dir, !mmap)?;
             crate::lamq::configure(&mut f, opts.router_mode.as_deref(), opts.cold_cache_mb)?;
-            arena.keep(f)
+            arena.keep_files(&dir, f)?
         };
         let tok = load_tokenizer(&dir)?;
         let eos = config::load_eos_ids(&dir);
@@ -2419,7 +2448,7 @@ impl Engine {
                 let model = arena.keep(model);
                 let drafter = match &draft_dir {
                     Some(d) if !dspark_given => {
-                        let df = arena.keep(ModelFiles::open(d, true)?);
+                        let df = arena.keep_files(d, ModelFiles::open(d, true)?)?;
                         let dr = Drafter::load(d, df)?;
                         if dr.backbone_hidden != model.cfg.hidden_size {
                             bail!(
@@ -2512,7 +2541,7 @@ impl Engine {
                     chat::QwenChat::for_model(&dir)
                 };
                 let side = match (&side_dir, mtp) {
-                    (Some(d), true) => Some(arena.keep(ModelFiles::open(d, false)?)),
+                    (Some(d), true) => Some(arena.keep_files(d, ModelFiles::open(d, false)?)?),
                     _ => None,
                 };
                 // The MTP layer where it is the default (`qwen_mtp::BY_DEFAULT`), unless `draft`
@@ -2612,7 +2641,7 @@ impl Engine {
                 };
                 let lm = match dspark {
                     Some(d) => {
-                        let df = arena.keep(ModelFiles::open(&d, true)?);
+                        let df = arena.keep_files(&d, ModelFiles::open(&d, true)?)?;
                         let dr = Dspark::load(&d, df, c.hidden_size, c.vocab_size, opts.quant)
                             .with_context(|| format!("DSpark draft {}", d.display()))?;
                         let dr: &'static Dspark<'static> = arena.keep(dr);
@@ -2692,7 +2721,7 @@ impl Engine {
                 let lm = match dspark {
                     Some(d) => {
                         // Mapped when the target streams: a pass reads few of the draft's experts.
-                        let df = arena.keep(ModelFiles::open(&d, streamer.is_none())?);
+                        let df = arena.keep_files(&d, ModelFiles::open(&d, streamer.is_none())?)?;
                         let dr = Dspark::load(&d, df, c.hidden_size, c.vocab_size, opts.quant)
                             .with_context(|| format!("DSpark draft {}", d.display()))?;
                         let dr: &'static Dspark<'static> = arena.keep(dr);
@@ -3174,7 +3203,7 @@ impl Engine {
             _arena: Arc::new(arena),
         })
         .map(|mut e| {
-            e.fingerprint_source = fingerprint_source(&e.info, opts);
+            e.fingerprint_source = fingerprint_source(&e.info, opts, &e._arena);
             e.fingerprint = fingerprint(&e.fingerprint_source, &e.loras, &e.adapter_tag);
             e
         })
@@ -6188,6 +6217,86 @@ mod tests {
             }
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[test]
+    fn snapshot_keys_track_loaded_weights_config_and_cache_precision() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-snapshot-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let mut opts = cpu_options();
+        opts.prompt_cache = Some(dir.join("pc"));
+        opts.prompt_cache_min_tokens = Some(1);
+        let load = |options: &EngineOptions| {
+            let mut e = Engine::load(dir.to_str().unwrap(), options).unwrap();
+            e.config_mut().max_tokens = 3;
+            e
+        };
+        let path = dir.join("session.oxsnap");
+        let input = [Message::system("Be brief."), Message::user("Hello there.")];
+        let key = {
+            let mut e = load(&opts);
+            e.chat(&input, &mut quiet).unwrap();
+            e.save_session(&path).unwrap();
+            assert!(e.flush_prompt_cache().unwrap());
+            e.prompt_cache_fingerprint().to_owned()
+        };
+        // Reopening the same bytes with a different memory/cache policy still works.
+        let mut other = opts.clone();
+        other.mmap = !other.mmap;
+        other.prompt_cache = None;
+        let mut e = load(&other);
+        assert_eq!(key, e.prompt_cache_fingerprint());
+        assert!(e.load_session(&path).unwrap() > 0);
+        drop(e);
+        other.set("kv_cache", "f16").unwrap();
+        assert_ne!(key, load(&other).prompt_cache_fingerprint());
+        let weights = dir.join("model.safetensors");
+        let original = std::fs::read(&weights).unwrap();
+        let mut changed = original.clone();
+        let middle = changed.len() / 2;
+        changed[middle] ^= 1;
+        std::fs::write(&weights, changed).unwrap();
+        let mut e = load(&opts);
+        assert_ne!(key, e.prompt_cache_fingerprint());
+        assert!(e.load_session(&path).unwrap_err().to_string().contains("another model"));
+        assert_eq!(e.chat(&input, &mut quiet).unwrap().stats.restored_tokens, 0);
+        drop(e);
+        std::fs::write(&weights, original).unwrap();
+        assert_eq!(key, load(&opts).prompt_cache_fingerprint(), "file timestamps leaked into the key");
+        let config = dir.join("config.json");
+        let text = std::fs::read_to_string(&config).unwrap();
+        let changed = text.replace("10000.0", "20000.0");
+        assert_ne!(text, changed);
+        std::fs::write(config, changed).unwrap();
+        assert_ne!(key, load(&opts).prompt_cache_fingerprint());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn snapshot_keys_track_draft_replacements_and_options() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-snapshot-draft-{}", std::process::id()));
+        let draft = dir.join("dspark-draft");
+        crate::qwen::tiny::write(&dir, false, false).unwrap();
+        crate::qwen::tiny::write_draft(&draft, 11).unwrap();
+        let mut opts = cpu_options();
+        opts.draft = Some(draft.display().to_string());
+        let key = |o: &EngineOptions| {
+            Engine::load(dir.to_str().unwrap(), o)
+                .unwrap()
+                .prompt_cache_fingerprint()
+                .to_owned()
+        };
+        let first = key(&opts);
+        let mut changed = opts.clone();
+        changed.fast_draft = !changed.fast_draft;
+        assert_ne!(first, key(&changed));
+        let size = || std::fs::metadata(draft.join("model.safetensors")).unwrap().len();
+        let n = size();
+        crate::qwen::tiny::write_draft(&draft, 22).unwrap();
+        assert_eq!(n, size());
+        assert_ne!(first, key(&opts));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// With a draft, conversations go to the prompt cache and come back from it in another

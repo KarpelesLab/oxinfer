@@ -144,7 +144,10 @@ impl PoolAdapter {
     /// What sessions and the prompt cache tell this adapter's conversations apart by
     /// ([`Engine::set_adapter_tag`]).
     fn tag(&self) -> String {
-        format!("{}|{}|{}", self.info.path.display(), self.version, self.info.strength)
+        format!(
+            "{:?}|{:?}|{}|{:016x}",
+            self.info.path, self.version, self.info.strength, self.info.snapshot_id
+        )
     }
 }
 
@@ -811,6 +814,40 @@ mod tests {
         let mut base = Engine::load(model.to_str().unwrap(), &opts).unwrap();
         *base.config_mut() = fork.config().clone();
         assert_eq!(fresh.tokens, chat(&mut base).tokens);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn snapshot_keys_track_replaced_lora_weights_even_with_the_same_version() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-snapshot-lora-{}", std::process::id()));
+        let ad = dir.join("adapter");
+        crate::qwen::tiny::write(&dir, false, false).unwrap();
+        let mut plain = EngineOptions::default();
+        plain.set("device", "cpu").unwrap();
+        let mut with = plain.clone();
+        with.set("lora", ad.to_str().unwrap()).unwrap();
+        let load = |opts: &EngineOptions| Engine::load(dir.to_str().unwrap(), opts).unwrap();
+        let pool = EnginePool::new(load(&plain), 1, BatchOptions::default());
+        let pool_key = || {
+            pool.attach_adapter("a", &ad, 1.0, "unchanged").unwrap();
+            let e = pool.acquire_with(&[], Some("a"), std::time::Duration::ZERO, &mut || false).unwrap();
+            e.prompt_cache_fingerprint().to_owned()
+        };
+        crate::qwen::tiny::write_adapter(&ad, 11, 0.6).unwrap();
+        let size = || std::fs::metadata(ad.join("adapter_model.safetensors")).unwrap().len();
+        let n = size();
+        let pooled = pool_key();
+        let mut first = load(&with);
+        let key = first.prompt_cache_fingerprint().to_owned();
+        assert_eq!(key, load(&with).prompt_cache_fingerprint());
+        crate::qwen::tiny::write_adapter(&ad, 22, 0.6).unwrap();
+        assert_eq!(n, size());
+        assert_ne!(pooled, pool_key());
+        assert_ne!(key, load(&with).prompt_cache_fingerprint());
+        // Changing strength must continue to use the originally loaded factors.
+        first.set_lora_strength(0, 0.5).unwrap();
+        first.set_lora_strength(0, 1.0).unwrap();
+        assert_eq!(key, first.prompt_cache_fingerprint());
         std::fs::remove_dir_all(&dir).ok();
     }
 

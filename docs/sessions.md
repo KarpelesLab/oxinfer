@@ -45,10 +45,23 @@ continue an edited conversation after the hooks change. That history stays in me
 cannot be saved. Remove the interventions before loading a snapshot, or remove them and call
 `Engine::reset` to start a new conversation that can be saved again.
 
-If you used interventions with a prompt cache in version 0.0.37 or earlier, clear the affected
-model's entries with `Engine::clear_prompt_cache` or select a fresh cache directory before
-reusing prompts. Older snapshots do not record whether the model applied edits. Recreate any
-explicit session files that contain edited history from the original prompts.
+**Compatibility after 0.0.38.** The engine now uses a new model fingerprint. Recreate
+explicit session files from the original prompts. The prompt cache skips snapshots made by
+older engines and fills again as requests arrive. The old files count toward the directory
+cap until evicted. `Engine::clear_prompt_cache` removes entries for the current fingerprint
+only.
+
+The fingerprint includes the model path, format, device, precision, cache format, draft and
+numerical options, checkpoint configuration and weights. It also covers the weights of
+automatic drafts and MTP sidecars, and the [loaded LoRA factors](lora.md). Changing the
+prompt cache location, mapping a file instead of copying it or touching a file's timestamp
+does not change its identity.
+
+To keep startup fast for streamed models, the engine hashes all bytes of each checkpoint
+shard up to 8 MiB. For larger shards it hashes the length and 17 evenly spaced 4 KiB samples
+including both ends and the middle. An edit outside those samples can go undetected. Use
+a distinct path for a new model or draft revision, especially for small edits to large
+files. The fingerprint checks cache compatibility and does not verify file integrity.
 
 **Attachments.** Placeholder tokens are the same for every image, so a cache (or a snapshot)
 whose tokens match a prompt's may hold other pictures there. Each soft token is identified by a

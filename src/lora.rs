@@ -758,6 +758,26 @@ fn tensor_f32(st: &SafeTensors, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
 }
 
 impl LoraAdapter {
+    /// Hash the effective update before attachment consumes its factors. PEFT and GGUF
+    /// adapters can be replaced in place, and a caller's version can stay the same.
+    fn snapshot_id(&self) -> u64 {
+        use crate::snapshot::{hash_f32, hash_fast};
+        let mut bytes = self.scale.to_bits().to_le_bytes().to_vec();
+        bytes.push(self.stored_order.into());
+        let mut pair = |name: &str, r: usize, a: &[f32], b: &[f32]| {
+            for id in [hash_fast(name.as_bytes()), r as u64, hash_f32(a), hash_f32(b)] {
+                bytes.extend_from_slice(&id.to_le_bytes());
+            }
+        };
+        for (name, p) in &self.modules {
+            pair(name, p.r, &p.a, &p.b);
+        }
+        if let Some(p) = &self.embed {
+            pair("", p.r, &p.a, &p.b);
+        }
+        hash_fast(&bytes)
+    }
+
     /// Loads the adapter in `dir` (all tensors as f32).
     pub fn load(dir: &Path) -> Result<Self> {
         let cfg_path = dir.join("adapter_config.json");
@@ -1343,6 +1363,7 @@ pub struct Attached {
     /// Tensors of the file that were skipped (norm vectors of GGUF adapters).
     pub skipped: Vec<String>,
     gain: Arc<AtomicU32>,
+    pub(crate) snapshot_id: u64,
     /// The engine owns cache invalidation. Its public metadata and clones are read-only.
     managed: bool,
 }
@@ -1413,6 +1434,7 @@ pub fn attach_specs<M: Adaptable + ?Sized>(model: &mut M, specs: &[LoraSpec], ba
     let mut out = Vec::with_capacity(specs.len());
     for s in specs {
         let mut ad = LoraAdapter::open(&s.path, base).with_context(|| format!("LoRA {}", s.path.display()))?;
+        let snapshot_id = ad.snapshot_id();
         ad.set_strength(s.scale);
         ad.set_merge(merge);
         let n = model
@@ -1429,6 +1451,7 @@ pub fn attach_specs<M: Adaptable + ?Sized>(model: &mut M, specs: &[LoraSpec], ba
             bytes: ad.bytes,
             skipped: ad.skipped.clone(),
             gain: ad.gain(),
+            snapshot_id,
             managed: false,
         });
     }
@@ -1476,6 +1499,7 @@ pub fn attach_switched<M: Adaptable + ?Sized>(model: &mut M, path: &Path, base: 
         bail!("LoRA strength {strength} is not a finite number");
     }
     let mut ad = LoraAdapter::open(path, base).with_context(|| format!("LoRA {}", path.display()))?;
+    let snapshot_id = ad.snapshot_id();
     ad.set_strength(strength);
     let switch = ad.switch();
     switch.store(false, Ordering::SeqCst);
@@ -1498,6 +1522,7 @@ pub fn attach_switched<M: Adaptable + ?Sized>(model: &mut M, path: &Path, base: 
             bytes: ad.bytes,
             skipped: ad.skipped.clone(),
             gain: ad.gain(),
+            snapshot_id,
             managed: false,
         },
         switch,

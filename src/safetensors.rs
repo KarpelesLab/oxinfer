@@ -94,6 +94,34 @@ enum Storage {
 }
 
 impl Storage {
+    fn snapshot_hash(&self) -> Result<u64> {
+        use crate::snapshot::hash_fast;
+        let len = match self {
+            Storage::Host(h) => h.len,
+            other => other.bytes().len(),
+        };
+        let hash = |start: usize, count: usize| -> Result<u64> {
+            if let Storage::Host(h) = self {
+                let mut buf = vec![0; count];
+                crate::fsx::read_host(*h, start as u64, &mut buf)?;
+                Ok(hash_fast(&buf))
+            } else {
+                Ok(hash_fast(&self.bytes()[start..start + count]))
+            }
+        };
+        if len <= 8 << 20 {
+            return hash(0, len);
+        }
+        const PAGE: usize = 4096;
+        let mut samples = (len as u64).to_le_bytes().to_vec();
+        // Include both ends and the midpoint. Use wide arithmetic for large 32-bit mappings.
+        for i in 0..=16 {
+            let start = ((len - PAGE) as u64 * i / 16) as usize;
+            samples.extend_from_slice(&hash(start, PAGE)?.to_le_bytes());
+        }
+        Ok(hash_fast(&samples))
+    }
+
     fn bytes(&self) -> &[u8] {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
@@ -839,6 +867,12 @@ pub enum Stored {
 }
 
 impl ModelFiles {
+    /// Hash the original file bytes before loaders can discard or repack them. Sampling
+    /// keeps opening a streamed model bounded even when a shard is tens of GB.
+    pub(crate) fn snapshot_shards(&self) -> Result<Vec<u64>> {
+        self.shards.iter().map(|s| s.mmap.snapshot_hash()).collect()
+    }
+
     /// No tensors (models whose weights are not safetensors, e.g. Core ML packages).
     pub fn empty() -> Self {
         Self {

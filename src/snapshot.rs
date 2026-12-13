@@ -234,6 +234,11 @@ fn as_bytes<T: Copy>(v: &[T]) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
+/// Hash the loaded LoRA factors in their stable little-endian representation.
+pub(crate) fn hash_f32(v: &[f32]) -> u64 {
+    hash_fast(&as_bytes(v))
+}
+
 /// Writes a snapshot file section by section.
 pub struct SnapWriter<W: Write> {
     w: W,

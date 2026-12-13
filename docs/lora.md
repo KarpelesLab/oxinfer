@@ -44,8 +44,10 @@ adapter.
 | Search | `oxinfer heretic --model M --out DIR` writes a rank-1 PEFT folder that orthogonalises attention and MLP output projections against a direction ([Heretic](heretic.md)) |
 | Server | the same model options: `qwen=Qwen/Qwen3-8B,lora=./adapter:0.5,lora=./other`; in a JSON config, `"options": {"lora": ["./a", "./b:0.5"]}` (an array) or one string |
 
-The prompt cache keys snapshots by the adapters and their strengths, so a cached conversation of
-the base model is never restored into an adapted one (or the reverse).
+The prompt cache keys snapshots by adapter path, loaded factors, scale, strength and merge
+state. Replacing an adapter at the same path with different weights changes the key on the
+next load, even if the file size and the pool's version string stay the same. A running engine
+keeps the key for the weights it loaded until the adapter is replaced or its strength changes.
 
 Forks share the model's gains. Set the strength before calling `Engine::fork`, or wait until
 only one session remains. While multiple sessions share a model, `Engine::set_lora_strength`
@@ -68,7 +70,7 @@ What it does, and what that costs:
   change), and requests arriving meanwhile wait;
 - every session of the pool then starts again: conversations in memory are read again on their
   next request (or restored from the prompt cache, which keys its snapshots by the adapter's
-  path, version and strength as well);
+  path, loaded weights, version and strength as well);
 - the GPU decode and prefill plans are dropped and compiled again on their next use, since
   they hold the adapters' side paths (see below);
 - the switch is the model's, so the requests running at one time all use the same adapter, or
