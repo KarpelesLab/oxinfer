@@ -395,7 +395,7 @@ fn usage() -> ! {
          \x20 --no-lookup-memory   prompt lookup: no veto of drafts the model refuted in the same context\n\
          \x20 --lookup-fixed       prompt lookup: verify every match in full (default: cost-aware length)\n\
          \x20 --prompt-cache DIR   keep conversation snapshots (KV caches, recurrent states, tokens) in DIR\n\
-         \x20                      (`auto`: ~/.cache/oxinfer/prompt-cache, created private) and restore\n\
+         \x20                      (default auto: ~/.cache/oxinfer/prompt-cache; none disables) and restore\n\
          \x20                      the longest one the prompt starts with instead of recomputing it.\n\
          \x20                      In raw mode use a single text prompt. Interventions bypass the cache.\n\
          \x20 --prompt-cache-gb F  size cap of the prompt cache (default 20; least recently used go first)\n\
@@ -1768,12 +1768,14 @@ fn main() -> Result<()> {
     if args.check_update || args.update {
         return run_update(&args);
     }
-    // A disabled prompt cache alone must not switch the command into session mode.
-    if matches!(args.prompt_cache.as_deref(), Some("" | "off" | "none" | "0")) {
-        args.prompt_cache = None;
-    }
-    let session = args.prompt_cache.is_some() || args.save_session.is_some() || args.load_session.is_some();
+    // Only explicitly requested persistence imposes session-mode restrictions. Keep an
+    // explicit opt-out through dispatch so ordinary generation cannot turn it back on.
+    let cache_off = matches!(args.prompt_cache.as_deref(), Some("" | "off" | "none" | "0"));
+    let session = (args.prompt_cache.is_some() && !cache_off) || args.save_session.is_some() || args.load_session.is_some();
     if session {
+        if cache_off {
+            args.prompt_cache = None;
+        }
         validate_session(&args)?;
     }
     // Resolve repo ids to cached local directories.
@@ -1995,10 +1997,13 @@ fn run_session(args: &Args) -> Result<()> {
     opts.lookup_min_match = args.lookup_min_match;
     opts.lookup_memory = args.lookup_memory;
     opts.lookup_fixed = args.lookup_fixed;
-    if let Some(p) = &args.prompt_cache
-        && opts.interventions.is_none()
-    {
+    if opts.interventions.is_some() || args.load_session.is_some() {
+        opts.prompt_cache = None;
+    } else if let Some(p) = &args.prompt_cache {
         opts.set("prompt_cache", p)?;
+    } else if args.save_session.is_some() {
+        // An explicit snapshot alone should only write the file the caller named.
+        opts.prompt_cache = None;
     }
     opts.prompt_cache_gb = args.prompt_cache_gb;
     opts.loras = args.loras.clone();
@@ -2489,28 +2494,39 @@ fn run(mut args: Args) -> Result<()> {
     if !args.loras.is_empty() && !adaptable {
         bail!("--lora: LoRA adapters are supported for Qwen, Llama, Gemma and Inkling-2 models, not {model_type}");
     }
+    // Only ordinary generation on snapshot-capable families takes the automatic cache
+    // path. Diagnostics, specialized commands and explicit opt-outs keep their own runners.
+    let generate = |args: Args, uncached: fn(Args) -> Result<()>| {
+        if args.prompt_cache.is_none() && validate_session(&args).is_ok() {
+            run_session(&args)
+        } else {
+            uncached(args)
+        }
+    };
     match model_type.as_str() {
-        "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" | "gemma3" | "gemma3_text" => run_gemma(args),
+        "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" | "gemma3" | "gemma3_text" => generate(args, run_gemma),
         "qwen3" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6" | "qwen3_8" | "qwen2" | "qwen2_5_vl"
-        | "qwen3_vl" | "lfm3" | "lfm3_omni" => run_qwen(args),
+        | "qwen3_vl" | "lfm3" | "lfm3_omni" => generate(args, run_qwen),
         // Qwen4-Exp and Qwen4.
         mt if oxinfer::qwen4exp::is_model_type(mt) => run_qwen(args),
-        // Llama 3 runs on the Qwen3 code path.
-        "llama" | "granite" => run_qwen(args),
+        // The CLI also accepts base models without the chat template the engine requires.
+        "llama" if !chat::Llama3Chat::matches_model(&args.model) => run_qwen(args),
+        "granite" if !chat::GraniteChat::matches_model(&args.model) => run_qwen(args),
+        "llama" | "granite" => generate(args, run_qwen),
         // MiniCPM5 MoE: gated attention and DeepSeek-style experts on the Qwen code path.
-        mt if oxinfer::minicpm::is_model_type(mt) => run_qwen(args),
+        mt if oxinfer::minicpm::is_model_type(mt) => generate(args, run_qwen),
         // MiniMax M2 / M2.1 / M2.5 / M2.7: the Qwen code path with MiniMax's attention norms and router.
         "minimax_m2" | "minimax_m3_vl" | "minimax_m3_vl_text" | "minimax" | "minimax_text_01" | "minimax_m1" | "minimax_vl_01" => {
-            run_qwen(args)
+            generate(args, run_qwen)
         }
         "mistral_large4" | "mistral_large4_text" => run_mistral4(args),
-        "deepseek_v4" | "deepseek_v41" | "ernie5_5_moe" => run_deepseek4(args),
+        "deepseek_v4" | "deepseek_v41" | "ernie5_5_moe" => generate(args, run_deepseek4),
         m if oxinfer::glm5::is_model_type(m) => run_glm5(args),
         m if oxinfer::longcat::is_model_type(m) => run_longcat(args),
         "kimi_k3" | "kimi_k31" => run_kimi(args),
         "ergo" => run_ergo(args),
         m if oxinfer::nemotron::is_model_type(m) => run_nemotron(args),
-        m if oxinfer::inkling::is_model_type(m) => run_inkling(args),
+        m if oxinfer::inkling::is_model_type(m) => generate(args, run_inkling),
         m if oxinfer::unlimited_ocr::is_model_type(m) || oxinfer::unlimited_svg::is_model_type(m) => unlimited_ocr_cli::run(&args),
         "ricursive" => run_ripple(args),
         "raon1_nano" => run_raon(args),

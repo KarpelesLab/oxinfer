@@ -50,7 +50,17 @@ fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Stri
 /// (`~/.cache/oxinfer/keys`, the default outside the library's own tests): with some there, a
 /// server is not the keyless one most tests expect. A `keys_dir` in `opts` still wins.
 fn options(opts: &str) -> anyhow::Result<ServerOptions> {
-    ServerOptions::from_pairs(&format!("keys_dir=none; {opts}"))
+    ServerOptions::from_pairs(&format!("keys_dir=none; prompt_cache=none; {opts}"))
+}
+
+#[test]
+fn default_prompt_cache() {
+    let mut opts = ServerOptions::from_pairs("").unwrap();
+    assert_eq!(opts.prompt_cache, Some(oxinfer::snapshot::default_dir()));
+    opts.set("prompt_cache", "none").unwrap();
+    assert!(opts.prompt_cache.is_none());
+    opts.set("prompt_cache", "auto").unwrap();
+    assert_eq!(opts.prompt_cache, ServerOptions::default().prompt_cache);
 }
 
 fn serve(opts: &str) -> http::Running {

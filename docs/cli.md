@@ -18,7 +18,7 @@ Useful flags:
 | `--tools` | let the model call built-in tools: `get_current_datetime` and `calculate` (see [Tool calling](tool-calling.md)) |
 | `--print-prompt` | print the fully formatted prompt and exit |
 | `--raw` | Feed the prompt as-is, without a chat template. Gemma starts with `<bos>`. Use this for base models such as `Qwen/Qwen3.5-4B-Base`. Without `--raw`, a Qwen-family folder with no template in `chat_template.jinja` or `tokenizer_config.json` uses ChatML. |
-| `--prompt-cache DIR` | Restore matching prefixes of chat or raw prompts from the [prompt cache](sessions.md). Use `auto` for the default directory or `none` to disable it. `--prompt-cache-gb F` caps its size (20 GB by default). |
+| `--prompt-cache DIR` | Supported chat and raw prompts reuse the [disk cache](sessions.md) by default (`auto`, `~/.cache/oxinfer/prompt-cache`). Give a directory to move it or `none` to disable it. `--prompt-cache-gb F` sets its size budget (20 GB by default). |
 | `--save-session FILE`, `--load-session FILE` | Save after generation or resume an explicit [session snapshot](sessions.md). To continue raw text, specify `--raw` on both commands. |
 | `--systemone FILE` | Run [Clef-2](clef.md) on a SystemOne request, a JSON array or one request per line. Use `-` for stdin. |
 | `--max-tokens N` | cap on generated tokens |

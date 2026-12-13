@@ -373,7 +373,7 @@ pub struct ServerOptions {
     /// a prefix with it) restores it instead of recomputing it; conversations are stored after
     /// each reply (once the response is sent), and for recurrent models (Qwen3.5) also the prefix
     /// shared by all conversations with the same system prompt and tools. Key `prompt_cache` (a
-    /// directory, created private; `auto` for `~/.cache/oxinfer/prompt-cache`; a model's own
+    /// directory, created private; default `auto` for `~/.cache/oxinfer/prompt-cache`; a model's own
     /// `prompt_cache` option overrides it, `none` turns it off for that model).
     pub prompt_cache: Option<PathBuf>,
     /// The prompt cache's size cap in GB (key `prompt_cache_gb`, default 20; see
@@ -500,7 +500,7 @@ impl Default for ServerOptions {
             parallel: DEFAULT_PARALLEL,
             session_cache: crate::engine::default_cache_budget(),
             log: true,
-            prompt_cache: None,
+            prompt_cache: crate::snapshot::automatic_dir(),
             prompt_cache_gb: None,
             web: false,
             thinking_key: None,
@@ -668,13 +668,7 @@ impl ServerOptions {
                 }
             }
             "log" => self.log = parse_bool(key, value)?,
-            "prompt_cache" => {
-                self.prompt_cache = match value {
-                    "" | "none" | "off" | "0" => None,
-                    "auto" | "on" | "1" => Some(crate::snapshot::default_dir()),
-                    v => Some(PathBuf::from(v)),
-                }
-            }
+            "prompt_cache" => self.prompt_cache = crate::snapshot::cache_option(value),
             "prompt_cache_gb" => self.prompt_cache_gb = opt_str(value).map(|v| num(&v)).transpose()?,
             "web" => self.web = parse_bool(key, value)?,
             "thinking_key" => self.thinking_key = opt_str(value),

@@ -314,9 +314,13 @@ A chat request that extends the previous conversation of a model
 reuses its cache: only the new tokens are fed (`usage.prompt_tokens_details.cached_tokens`); this
 works for Qwen3.5's recurrent layers too, and a conversation whose earlier messages carry media is
 fed again. Models without recurrent state also keep the prefix a new conversation shares with the
-previous one. With `--prompt-cache DIR` (or `auto`, the default of `oxinfer web`; per model `prompt_cache=`), conversations are
-also kept on disk across requests, conversations and restarts and restored when a prompt starts
-with one (see [Session snapshots and the prompt cache](sessions.md#session-snapshots-and-the-prompt-cache)).
+previous one.
+
+Both `oxinfer serve` and `oxinfer web` keep [snapshots](sessions.md) on disk by default
+so that matching prompts can reuse work after a restart. Snapshots include conversation
+tokens. Use `--prompt-cache none` to disable disk caching, or set `prompt_cache=none` on
+a single model. Use `--prompt-cache DIR` to choose a directory and `--prompt-cache-gb F`
+to adjust its 20 GB budget.
 
 ### Concurrent requests
 

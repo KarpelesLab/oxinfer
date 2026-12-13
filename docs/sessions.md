@@ -9,8 +9,23 @@ be written to a file and read back bit for bit (`snapshot.rs`):
 ```sh
 oxinfer --model Qwen/Qwen3-8B-GGUF:Q8_0 -p "$(cat long_prompt.txt)" --save-session s.oxsnap
 oxinfer --model Qwen/Qwen3-8B-GGUF:Q8_0 --load-session s.oxsnap -p "And then?"   # continues it
-oxinfer --model Qwen/Qwen3-8B-GGUF:Q8_0 --prompt-cache auto -p "..."            # keyed cache
+oxinfer --model Qwen/Qwen3-8B-GGUF:Q8_0 -p "$(cat long_prompt.txt)"          # automatic cache
+oxinfer --model Qwen/Qwen3-8B-GGUF:Q8_0 --prompt-cache none -p "..."          # no disk cache
 ```
+
+**Disk caching is on by default** for supported native chat engines, CLI chat and raw
+generation, `serve` and `web`. Snapshots contain prompt and reply tokens and model state.
+Use `--prompt-cache none`, `prompt_cache=none` in engine or server options, or
+`EngineOptions::prompt_cache = None` in Rust to prevent new disk cache reads and writes.
+Existing files remain until cleared or evicted. Explicit `--save-session` and
+`--load-session` commands use only the named file unless you also request a cache when saving.
+
+The default (`auto`) uses `~/.cache/oxinfer/prompt-cache` or the `prompt-cache` directory
+beside `OXINFER_CACHE`. Set `OXINFER_PROMPT_CACHE` to override that path. Use a dedicated
+directory because oxinfer makes it private. If the default is unavailable, inference
+continues without disk caching. An invalid custom directory passed explicitly fails at load.
+By default, snapshots start at 64 tokens (`prompt_cache_min_tokens`). The newest snapshot
+is retained even if it alone exceeds the size budget.
 
 A **prompt cache** (`--prompt-cache DIR|auto`, engine / C API / per-model server key
 `prompt_cache`, server-wide `prompt_cache=`) is a directory of such snapshots keyed by model

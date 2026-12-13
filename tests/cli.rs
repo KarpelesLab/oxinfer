@@ -12,6 +12,7 @@ fn temp(name: &str) -> PathBuf {
 fn run(root: &Path, args: &[&str], success: bool) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_oxinfer"))
         .current_dir(root)
+        .env("OXINFER_PROMPT_CACHE", root.join("default-cache"))
         .args(["--offline", "--cache-dir", "cache"])
         .args(args)
         .output()
@@ -93,22 +94,37 @@ fn persistence_preserves_inputs() {
             .unwrap_or_else(|| panic!("missing {what} in {log}"))
             .to_string()
     };
-    let plain = ask("abc", &["--raw"], true);
+    let plain = ask("abc", &["--raw", "--prompt-cache", "none"], true);
     let cached = ask("abc", &["--raw", "--prompt-cache", "pc"], true);
     assert_eq!(ids(&plain, "[prompt ids"), ids(&cached, "[prompt ids"));
     assert_eq!(ids(&plain, "[output ids"), ids(&cached, "[output ids"));
     let long = "abc".repeat(40);
+    let default_cache = dir.join("default-cache");
+    assert!(!default_cache.exists());
+    fs::write(&default_cache, b"unavailable").unwrap();
+    let fallback = ask(&long, &["--raw"], true);
+    assert!(fallback.contains("prompt cache"), "{fallback}");
+    ask(&long, &["--raw", "--prompt-cache", "default-cache"], false);
+    fs::remove_file(&default_cache).unwrap();
+    let cold = ask(&long, &["--raw"], true);
+    let warm = ask(&long, &["--raw"], true);
+    assert!(warm.contains("restored from the prompt cache"), "{warm}");
+    let disabled = ask(&long, &["--raw", "--prompt-cache", "none"], true);
+    assert!(!disabled.contains("prompt cache"), "{disabled}");
+    for result in [&cold, &warm, &fallback] {
+        assert_eq!(ids(result, "[output ids"), ids(&disabled, "[output ids"));
+    }
     let cached_raw = ["--raw", "--prompt-cache", "pc"];
     ask(&long, &cached_raw, true);
     let restored = ask(&long, &cached_raw, true);
     assert!(restored.contains("restored from the prompt cache"), "{restored}");
     let saved = ask("abc", &["--raw", "--save-session", "raw.snap"], true);
     assert_eq!(ids(&plain, "[prompt ids"), ids(&saved, "[prompt ids"));
-    let resumed = ask("abc", &["--raw", "--load-session", "raw.snap"], true);
+    let resumed = ask("abc", &["--raw", "--load-session", "raw.snap", "--prompt-cache", "off"], true);
     // A raw continuation adds only the generated token still pending and the prompt.
     assert!(resumed.contains("[prefill 4 tok"), "{resumed}");
 
-    let tools = ask("abc", &["--tools", "--no-system"], true);
+    let tools = ask("abc", &["--tools", "--no-system", "--prompt-cache", "none"], true);
     let cached_tools = ask("abc", &["--tools", "--no-system", "--prompt-cache", "pc"], true);
     assert_eq!(ids(&tools, "[prompt ids"), ids(&cached_tools, "[prompt ids"));
     let edit = "0:1,add=50,positions=prompt";

@@ -38,11 +38,7 @@ pub(crate) struct SnapIndex(HashMap<PathBuf, Snap>);
 fn cache_dirs(api: &Api, models: &[EntryStatus]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = api.opts.prompt_cache.iter().cloned().collect();
     for m in models {
-        let own = match m.spec.option("prompt_cache") {
-            None | Some("" | "none" | "off" | "0") => None,
-            Some("auto" | "on" | "1") => Some(crate::snapshot::default_dir()),
-            Some(v) => Some(PathBuf::from(v)),
-        };
+        let own = m.spec.option("prompt_cache").and_then(crate::snapshot::cache_option);
         let loaded = m.details.as_ref().and_then(|d| d.prompt_cache.clone());
         for d in own.into_iter().chain(loaded) {
             if !dirs.contains(&d) {

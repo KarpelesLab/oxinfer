@@ -128,7 +128,8 @@ int64_t oxi_cache_remove(const char *cache_dir, const char *name);
  *                        (default 1)
  *   lookup_fixed=0|1     prompt lookup: verify every match in full (default 0: cost-aware)
  *   prompt_cache=DIR|auto|none  keep session snapshots (KV caches, recurrent states, tokens) in
- *                        DIR (auto: ~/.cache/oxinfer/prompt-cache), created private (0700);
+ *                        DIR (default auto, ~/.cache/oxinfer/prompt-cache), created private
+ *                        (0700). Use none to disable disk caching.
  *                        oxi_engine_chat restores the one that saves the most of a prompt and
  *                        stores conversations (oxi_engine_flush_prompt_cache). Gemma 4 / 3,
  *                        Qwen, Llama 3 (and their DSpark / MTP drafts), Inkling-2 (and its

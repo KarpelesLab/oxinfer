@@ -542,11 +542,28 @@ pub fn default_dir() -> PathBuf {
         let p = PathBuf::from(p);
         return p.parent().map(Path::to_path_buf).unwrap_or(p).join("prompt-cache");
     }
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()));
+    let home = PathBuf::from(
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .unwrap_or_else(|| ".".into()),
+    );
     if cfg!(target_os = "ios") {
         return home.join("Library").join("Caches").join("oxinfer").join("prompt-cache");
     }
     home.join(".cache").join("oxinfer").join("prompt-cache")
+}
+
+/// Native chat engines use disk snapshots by default. A browser has no native cache directory.
+pub(crate) fn automatic_dir() -> Option<PathBuf> {
+    (!cfg!(target_arch = "wasm32")).then(default_dir)
+}
+
+pub(crate) fn cache_option(value: &str) -> Option<PathBuf> {
+    match value {
+        "" | "none" | "off" | "0" => None,
+        "auto" | "on" | "1" => Some(default_dir()),
+        v => Some(PathBuf::from(v)),
+    }
 }
 
 /// Creates `dir` (and its parents) private to the user, or makes an existing one private.

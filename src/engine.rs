@@ -357,7 +357,9 @@ pub struct EngineOptions {
     /// drop), and, for models with recurrent state, the prompt prefix every conversation with the
     /// same system prompt and tools shares. Created private (mode 0700); a shared directory like
     /// `/tmp` is refused. Key `prompt_cache` (a directory, `auto` for
-    /// [`crate::snapshot::default_dir`], empty or `none` for none). Families: Gemma 4 / 3, Qwen
+    /// [`crate::snapshot::default_dir`], the native default, empty or `none` to disable).
+    /// If the default directory is unavailable, generation continues without disk caching.
+    /// Families: Gemma 4 / 3, Qwen
     /// (Qwen3, Qwen3.5 / 3.6 / 3.8 dense and MoE, Qwen2.5-VL), Llama 3, with or without their
     /// DSpark / MTP drafts, Inkling-2 and DeepSeek V4 / V4.1, with or without their drafts (CPU
     /// and Metal);
@@ -594,7 +596,7 @@ impl Default for EngineOptions {
             lookup_min_match: None,
             lookup_memory: true,
             lookup_fixed: false,
-            prompt_cache: None,
+            prompt_cache: crate::snapshot::automatic_dir(),
             prompt_cache_gb: None,
             prompt_cache_min_tokens: None,
             prompt_checkpoints: None,
@@ -649,13 +651,14 @@ impl EngineOptions {
         if self.interventions.is_some() {
             return no("interventions are");
         }
-        if self.prompt_cache.is_some() {
+        if self.prompt_cache.as_ref().is_some_and(|d| *d != crate::snapshot::default_dir()) {
             return no("the prompt cache (prompt_cache; none turns it off for this model) is");
         }
         if self.stream_mode == StreamMode::On || self.stream.is_some() {
             return no("weight streaming (stream) is");
         }
         let mut o = self.clone();
+        o.prompt_cache = None;
         o.draft = Some("none".into());
         o.lookup = Some(false);
         o.stream_mode = StreamMode::Off;
@@ -932,13 +935,7 @@ impl EngineOptions {
             "lookup_min_match" => self.lookup_min_match = parse_opt_usize(key, value)?,
             "lookup_memory" => self.lookup_memory = parse_bool(key, value)?,
             "lookup_fixed" => self.lookup_fixed = parse_bool(key, value)?,
-            "prompt_cache" => {
-                self.prompt_cache = match value {
-                    "" | "none" | "off" | "0" => None,
-                    "auto" | "on" | "1" => Some(crate::snapshot::default_dir()),
-                    v => Some(PathBuf::from(v)),
-                }
-            }
+            "prompt_cache" => self.prompt_cache = crate::snapshot::cache_option(value),
             "prompt_cache_gb" => {
                 self.prompt_cache_gb = match value {
                     "" => None,
@@ -3095,14 +3092,20 @@ impl Engine {
         } else {
             "safetensors"
         };
-        let pcache = match &opts.prompt_cache {
+        let pcache = match opts.prompt_cache.as_ref().filter(|_| lm.snapshots()) {
             Some(d) => {
                 let cap = opts.prompt_cache_gb.unwrap_or(crate::snapshot::DEFAULT_CAP_GB);
-                Some(crate::snapshot::PromptCache::open(d, (cap * 1e9) as u64).with_context(|| format!("prompt cache {}", d.display()))?)
+                match crate::snapshot::PromptCache::open(d, (cap * 1e9) as u64) {
+                    Ok(pc) => Some(pc),
+                    Err(err) if *d == crate::snapshot::default_dir() => {
+                        eprintln!("[prompt cache {} unavailable, continuing without it: {err:#}]", d.display());
+                        None
+                    }
+                    Err(err) => return Err(err).with_context(|| format!("prompt cache {}", d.display())),
+                }
             }
             None => None,
         };
-        let pcache = pcache.filter(|_| lm.snapshots());
         let speculative = match &lm {
             Lm::QwenMtp { .. } => Speculative::Mtp,
             Lm::Gemma { drafter: Some(_), .. } => Speculative::Drafter,
@@ -3480,15 +3483,22 @@ impl Engine {
         if self.iv.spec.is_some() || self.iv.edited {
             return Ok(false);
         }
-        let toks = self.session_tokens().to_vec();
-        let truncatable = self.lm.truncatable();
         let Some(pc) = &self.pcache else { return Ok(false) };
-        let media = self.session_media().to_vec();
-        if toks.len() < self.pcache_min || pc.covers(&self.fingerprint, &toks, &media, truncatable) {
+        let toks = self.session_tokens();
+        let truncatable = self.lm.truncatable();
+        let media = self.session_media();
+        if toks.len() < self.pcache_min || pc.covers(&self.fingerprint, toks, media, truncatable) {
             return Ok(false);
         }
+        let (toks, media) = (toks.to_vec(), media.to_vec());
         let mut pc = self.pcache.take().unwrap();
         let r = pc.store(&self.fingerprint, &toks, &media, truncatable, |f| self.write_snapshot(f));
+        if let Err(err) = &r
+            && pc.dir() == crate::snapshot::default_dir()
+        {
+            eprintln!("[prompt cache write failed, disabling it for this session: {err:#}]");
+            return Ok(false);
+        }
         self.pcache = Some(pc);
         r.map(|_| true)
     }
@@ -5790,7 +5800,25 @@ mod tests {
     fn cpu_options() -> EngineOptions {
         let mut o = EngineOptions::default();
         o.set("device", "cpu").unwrap();
+        o.prompt_cache = None;
         o
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn native_prompt_cache_defaults() {
+        let mut opts = EngineOptions::default();
+        let dir = crate::snapshot::default_dir();
+        assert_eq!(opts.prompt_cache.as_ref(), Some(&dir));
+        assert!(opts.for_split().unwrap().prompt_cache.is_none());
+        opts.prompt_cache = Some(dir.join("custom"));
+        assert!(opts.for_split().is_err());
+        for value in ["none", "off", "0", ""] {
+            opts.set("prompt_cache", value).unwrap();
+            assert!(opts.prompt_cache.is_none());
+            opts.set("prompt_cache", "auto").unwrap();
+            assert_eq!(opts.prompt_cache.as_ref(), Some(&dir));
+        }
     }
 
     /// A next turn whose past reply is rendered otherwise than the model wrote it (Inkling-2
