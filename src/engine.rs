@@ -4291,11 +4291,7 @@ impl Engine {
     /// tokens. Include any desired start token in `ids`. As with [`Engine::complete`], call
     /// [`Engine::reset`] first for a fresh context.
     pub fn complete_ids(&mut self, ids: &[u32], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
-        for &id in ids {
-            if id as usize >= self.info.vocab_size || self.tok.token_str(id).is_none() {
-                bail!("unknown prompt token id {id}");
-            }
-        }
+        self.tok.validate_ids(ids, self.info.vocab_size)?;
         self.turn_ids(ids.to_vec(), &[], false)?.finish(self, on_delta)
     }
 

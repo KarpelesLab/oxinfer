@@ -900,7 +900,7 @@ impl Tokenizer {
         self.token_str(id).map(str::to_string)
     }
 
-    pub(crate) fn token_str(&self, id: u32) -> Option<&str> {
+    fn token_str(&self, id: u32) -> Option<&str> {
         match self.added.get(&id) {
             Some(a) => Some(self.normalized_cache.get(&id).map(String::as_str).unwrap_or(&a.content)),
             None => self.model.id_to_token(id),
