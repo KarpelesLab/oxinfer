@@ -108,6 +108,11 @@ pub fn run(args: &Args) -> Result<()> {
             gen_set.push((k.clone(), v.clone()));
         }
     }
+    if args.download_only {
+        let dir = Pipeline::download(&model, o)?;
+        eprintln!("[model at {}]", dir.display());
+        return Ok(());
+    }
     let t0 = Instant::now();
     let mut pipe = Pipeline::load(&model, o)?;
     for l in pipe.lora_report() {

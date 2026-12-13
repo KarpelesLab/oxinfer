@@ -574,12 +574,17 @@ fn cached_repo(repo: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
     has_weights(&d).then_some(d)
 }
 
+struct Sources {
+    dir: PathBuf,
+    text_dir: PathBuf,
+    tok_path: PathBuf,
+    tr_path: PathBuf,
+    vae_dir: PathBuf,
+    loras: Vec<lora::LoraSpec>,
+}
+
 impl Pipeline {
-    /// Loads a pipeline: `model` is a MOSS-Image diffusers folder or repo id, or a preset id (see
-    /// [`crate::advisor::PRESETS`]). The transformer and the VAE load now, the text encoder on
-    /// first use.
-    pub fn load(model: &str, mut opts: Options) -> Result<Self> {
-        let t0 = Instant::now();
+    fn sources(model: &str, opts: &mut Options) -> Result<Sources> {
         let mut model = model.to_string();
         if !Path::new(&model).exists()
             && let Some(p) = crate::advisor::preset(&model)
@@ -612,7 +617,6 @@ impl Pipeline {
         if !is_moss_image(&dir) {
             bail!("{}: not a MOSS-Image diffusers folder", dir.display());
         }
-        crate::gpu::ensure(opts.device)?;
         let text_dir = match &text_spec {
             Some(s) => resolve_any(s, cache)?,
             None if has_weights(&dir.join("text_encoder")) => dir.join("text_encoder"),
@@ -622,7 +626,6 @@ impl Pipeline {
             .into_iter()
             .find(|p| crate::fsx::exists(p))
             .context("no tokenizer.json (tokenizer/ or the text encoder's folder)")?;
-        let tok = crate::tokenizer::Tokenizer::from_bytes(crate::fsx::read(&tok_path)?).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
         let tr_path = match &opts.transformer {
             Some(s) => resolve_any(s, cache)?,
             None => dir.join("transformer"),
@@ -641,6 +644,47 @@ impl Pipeline {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let vae_dir = match &opts.vae {
+            Some(s) => resolve_any(s, cache)?,
+            None => dir.join("vae"),
+        };
+        Ok(Sources {
+            dir,
+            text_dir,
+            tok_path,
+            tr_path,
+            vae_dir,
+            loras,
+        })
+    }
+
+    /// Fetches a pipeline, including a preset's LoRAs, without loading weights or starting a GPU.
+    /// Returns the resolved base directory.
+    pub fn download(model: &str, mut opts: Options) -> Result<PathBuf> {
+        let src = Self::sources(model, &mut opts)?;
+        for path in [&src.text_dir, &src.tr_path, &src.vae_dir] {
+            if !path.is_file() && crate::safetensors::checkpoint_bytes(path) == 0 {
+                bail!("no weights in {}", path.display());
+            }
+        }
+        Ok(src.dir)
+    }
+
+    /// Loads a pipeline: `model` is a MOSS-Image diffusers folder or repo id, or a preset id (see
+    /// [`crate::advisor::PRESETS`]). The transformer and the VAE load now, the text encoder on
+    /// first use.
+    pub fn load(model: &str, mut opts: Options) -> Result<Self> {
+        let t0 = Instant::now();
+        let Sources {
+            dir,
+            text_dir,
+            tok_path,
+            tr_path,
+            vae_dir,
+            loras,
+        } = Self::sources(model, &mut opts)?;
+        crate::gpu::ensure(opts.device)?;
+        let tok = crate::tokenizer::Tokenizer::from_bytes(crate::fsx::read(&tok_path)?).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
         let set = if loras.is_empty() {
             lora::LoraSet::default()
         } else {
@@ -649,10 +693,6 @@ impl Pipeline {
         };
         let tr =
             Transformer::load(&tr_path, opts.quant, &set, opts.in_memory).with_context(|| format!("transformer {}", tr_path.display()))?;
-        let vae_dir = match &opts.vae {
-            Some(s) => resolve_any(s, cache)?,
-            None => dir.join("vae"),
-        };
         let vae = Vae::load(&vae_dir).with_context(|| format!("VAE {}", vae_dir.display()))?;
         if vae.mean.len() != tr.cfg.latent_channels {
             bail!(

@@ -1833,12 +1833,30 @@ fn main() -> Result<()> {
         l.path = oxinfer::lora::resolve(&l.path.to_string_lossy(), args.cache_dir.as_deref())?;
     }
     if args.download_only {
-        // (LongCat-Video-Avatar fetches its parts itself: two repositories.)
+        // These loaders defer all or part of the download, including dependencies of a preset.
         if longcat_avatar_cli::wants(&args) {
             return longcat_avatar_cli::run(&args);
         }
         if ltx_cli::wants(&args) {
             return ltx_cli::run(&args);
+        }
+        if moss_image_cli::wants(&args) {
+            return moss_image_cli::run(&args);
+        }
+        if oxinfer::zonos::is_zonos(&args.model) {
+            let mut opts = oxinfer::zonos::ZonosOptions::default();
+            opts.cache_dir = args.cache_dir.clone();
+            opts.decoder = args.snac.clone();
+            let (model, decoder) = oxinfer::zonos::Zonos::resolve(&spec, &opts)?;
+            eprintln!("[model at {}, decoder at {}]", model.display(), decoder.display());
+            return Ok(());
+        }
+        if oxinfer::fish::is_drama(&args.model) {
+            args.model = oxinfer::fish::Drama::resolve(&spec, args.cache_dir.as_deref())?;
+        }
+        if args.draft.as_deref().is_some_and(|p| p == std::path::Path::new("auto")) && !args.no_draft {
+            let draft = resolve_auto_draft(&args.model, args.cache_dir.as_deref())?;
+            eprintln!("[draft at {}]", draft.display());
         }
         eprintln!("[model at {}]", args.model.display());
         return Ok(());

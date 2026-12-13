@@ -529,16 +529,9 @@ fn sample_code(logits: &[f32], recent: &[u32], o: &ZonosSpeak, codebook_size: us
 }
 
 impl Zonos {
-    /// Loads the model: a repo id ([`REPO`]: the backbone, the decoder and the default voices are
-    /// fetched, about 1.1 GB), a folder holding the `gguf/` files, or the backbone GGUF itself
-    /// (the decoder and `voices/` beside it).
-    pub fn load(model: &str, opts: &ZonosOptions) -> Result<Self> {
-        let t0 = Instant::now();
-        if let Some(n) = opts.threads {
-            let mut o = crate::pool::options();
-            o.threads = n;
-            crate::pool::configure_with(o);
-        }
+    /// Resolves the backbone and selected codec of a ZONOS3 model. Repository loads also
+    /// fetch the available default voices and speaker encoder. No weights are loaded.
+    pub fn resolve(model: &str, opts: &ZonosOptions) -> Result<(PathBuf, PathBuf)> {
         let decoder_file = match opts.decoder.as_deref() {
             None | Some("keep2") | Some("keep2_plain") => DEFAULT_DECODER.to_string(),
             Some("full") | Some("full_mr") => "zac.gguf".to_string(),
@@ -576,6 +569,24 @@ impl Zonos {
                 decoder_path.display()
             );
         }
+        if !backbone.is_file() {
+            bail!("{}: the backbone is missing", backbone.display());
+        }
+        Ok((backbone, decoder_path))
+    }
+
+    /// Loads the model: a repo id ([`REPO`]: the backbone, the decoder and the default voices are
+    /// fetched, about 1.1 GB), a folder holding the `gguf/` files, or the backbone GGUF itself
+    /// (the decoder and `voices/` beside it).
+    pub fn load(model: &str, opts: &ZonosOptions) -> Result<Self> {
+        let t0 = Instant::now();
+        if let Some(n) = opts.threads {
+            let mut o = crate::pool::options();
+            o.threads = n;
+            crate::pool::configure_with(o);
+        }
+        let (backbone, decoder_path) = Self::resolve(model, opts)?;
+        let dir = backbone.parent().unwrap_or(Path::new(".")).to_path_buf();
         let lm = Lm::load(&Gg::open(&backbone, "zonos3")?, opts.exact)?;
         let decoder = Decoder::load(&Gg::open(&decoder_path, "mossdual_istft")?)?;
         if decoder.n_codebooks != lm.cfg.n_codebooks || decoder.codebook_size != lm.cfg.codebook_size {

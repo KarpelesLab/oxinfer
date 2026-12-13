@@ -20,6 +20,7 @@ Useful flags:
 | `--raw` | feed the prompt as-is after `<bos>`, no chat template: how a base model continues a text (`Qwen/Qwen3.5-4B-Base`). Without it a prompt is formatted with the model's chat template; a Qwen-family folder that has none (no `chat_template.jinja`, none in `tokenizer_config.json`) gets Qwen's ChatML format, with a warning |
 | `--max-tokens N` | cap on generated tokens |
 | `--threads N` | worker threads (default: one per physical core; every logical CPU where SMT siblings cannot be told apart) |
+| `--download-only` | Fetch the model and any selected drafter, then exit. This includes preset dependencies such as Kromoss LoRAs, the Drama codec and the selected ZONOS3 decoder (`--snac`). Use `--offline --cache-dir DIR` to check a prepared cache without contacting a hub. |
 | `--quant q8` | quantize streamed weights to int8 at load (blocks of 32, f32 scales); ~1.8x less memory traffic |
 | `--quant q4` | GGUF-style Q4_0 (blocks of 32, 4-bit, f16 scale) for all streamed weights; ~3.5x less traffic |
 | `--draft DIR` | speculative decoding with Google's `gemma-4-E4B-it-assistant` drafter (greedy only; output identical to plain greedy), or a DSpark draft (greedy and sampled): Mistral Large 4 / DeepSeek V4 a draft GGUF (default: the `dspark*.gguf` beside the model, which `auto` requires), Qwen / Gemma 4 a Hugging Face draft or dflash GGUF, see [DSpark](mistral-large-4.md#dspark-speculative-decoding) and [Qwen and Gemma 4 drafts](qwen.md#dspark-drafts-for-qwen-and-gemma-4) |

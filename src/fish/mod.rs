@@ -573,14 +573,23 @@ fn sample(logits: &[f32], temperature: f32, top_k: usize, top_p: f32, rng: &mut 
 }
 
 impl Drama {
+    /// Resolves a Drama checkpoint together with its codec, without loading weights.
+    pub fn resolve(model: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
+        let dir = crate::engine::resolve_model(model, cache_dir)?;
+        #[cfg(feature = "hf")]
+        if !dir.join(CODEC_FILE).is_file() && !Path::new(model).is_dir() {
+            crate::hf::resolve_files(model, &[CODEC_FILE], cache_dir)?;
+        }
+        if !dir.join(CODEC_FILE).is_file() {
+            bail!("{}: the codec is missing ({CODEC_FILE} of {REPO})", dir.display());
+        }
+        Ok(dir)
+    }
+
     /// Loads the model: a repo id ([`REPO`]: the checkpoint and `codec.pth` are fetched, 41.5 GB)
     /// or a folder holding them.
     pub fn load(model: &str, opts: &DramaOptions) -> Result<Self> {
-        let dir = crate::engine::resolve_model(model, opts.cache_dir.as_deref())?;
-        #[cfg(feature = "hf")]
-        if !dir.join(CODEC_FILE).is_file() && !Path::new(model).is_dir() {
-            crate::hf::resolve_files(model, &[CODEC_FILE], opts.cache_dir.as_deref())?;
-        }
+        let dir = Self::resolve(model, opts.cache_dir.as_deref())?;
         Self::load_dir(&dir, opts)
     }
 
