@@ -2,7 +2,9 @@
 
 Run [`tools/test_extra.py`](../tools/test_extra.py) from the repository root with Python 3.
 Start with `--fixtures` for a check that needs no downloaded models. Choose the other
-groups according to the weights and hardware available.
+groups according to the weights and hardware available. Linux CI runs `--fixtures`,
+the [benchmark example tests](performance.md#release-comparison-and-greedy-agreement)
+and the 2048-pixel MiniMax-H3 reference case in addition to the normal suite.
 
 ```sh
 python3 tools/test_extra.py --fixtures
@@ -58,7 +60,7 @@ cargo test --locked --offline --profile ci --all-features \
 
 | At 0.0.38 | Count | How to exercise them |
 | --- | ---: | --- |
-| HTTP server | 11 | The two server groups above cover six real-model checks. The other five cover repeated logprobs, cache restart, automatic loading, cancellation and concurrent chat. These can use local test fixtures. |
+| HTTP server | 11 | The two server groups above cover six real-model checks. The other five now run by default with generated Qwen weights. They cover repeated logprobs, cache restart, idle unloading and reloading, cancellation and concurrent chat. Set `OXINFER_E2E_CHAT` to a repository ID to exercise automatic model admission as well. |
 | Media and CUDA integration | 6 | `--media` and `--inkling-cuda PATH` |
 | Fixture exporters | 6 | `--fixtures` checks Rust exports. Use the reference scripts under [`tools/`](../tools/) for numerical comparisons with external implementations. |
 | Released audio models | 2 | `--orpheus` and `--demucs` |

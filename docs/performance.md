@@ -1,5 +1,8 @@
 # Performance
 
+For a repeatable [release comparison and CPU/CUDA agreement check](#release-comparison-and-greedy-agreement),
+use the local benchmark examples and a single checkpoint.
+
 Decode is memory-bandwidth bound: every generated token streams all dense weights once.
 On an M5 Max (18 cores, ~280 GB/s measured CPU read bandwidth):
 
@@ -7351,3 +7354,78 @@ The KL column uses one fixed prompt whose last-token distribution is unusually s
 shows is that the file adds nothing on top of Q4 itself (the per-layer embedding table at Q4 is
 within noise of keeping it at higher precision). Q8 files match Q8-at-load the same way (E4B
 7.1e-5 vs 6.7e-5). On Qwen3.5-0.8B, Q4 is too lossy in either form (KL ~1.3); use Q8 there.
+
+## Release comparison and greedy agreement
+
+Use a local Qwen3.5 checkpoint with MTP tensors. Build the examples on each revision with
+the same compiler and profile, keeping each revision's binaries in a separate directory.
+The following commands assume the repository root, Linux with CUDA, and Python 3.8 or newer.
+The release timing script also supports macOS and accepts `--devices cpu` for a CPU-only run.
+
+```sh
+model=/path/to/Qwen3.5-0.8B
+out=/tmp/oxinfer-current
+cargo build --locked --profile ci --no-default-features --features gpu \
+  --target-dir "$out" --example pf_check --example parity_bench
+tools/bench/with-lock.sh tools/bench/check_greedy.sh "$out/ci/examples/pf_check" "$model"
+
+# With parity_bench built separately on the two releases
+tools/bench/with-lock.sh python3 tools/bench/release_compare.py --model "$model" \
+  --binary v0.0.37=/tmp/oxinfer-37/ci/examples/parity_bench \
+  --binary v0.0.38=/tmp/oxinfer-38/ci/examples/parity_bench > results.jsonl
+```
+
+[`check_greedy.sh`](../tools/bench/check_greedy.sh) uses the first 128 and 512 tokens of
+[`corpus.txt`](../tools/bench/corpus.txt) by default. Supply other lengths after the model
+argument. Each run generates up to 32 greedy tokens with eight threads, prompt lookup off,
+`gpu_exact=1` and `fast_verify=0`. The script compares plain decoding with fixed-depth MTP
+(three draft tokens) with and without probability logging. A speculative run that proposes
+zero tokens or any difference in token IDs or trace lengths fails the check. Early end of
+sequence can shorten all traces equally.
+
+For manual comparisons, `pf_check --compare A B` reports the common greedy prefix and the
+first step's top-token overlap. It computes the largest absolute log-probability difference
+on the shared IDs and KL after renormalizing each distribution on those IDs. Always check the
+overlap alongside KL. A single shared token yields zero conditional KL regardless of its
+original probability. Use `--require-same` to enforce token agreement.
+
+[`release_compare.py`](../tools/bench/release_compare.py) starts a fresh process for each
+version and backend and reverses version order on alternate rounds. Each process warms up,
+then measures prompt processing at 128 and 512 tokens and generation of 32 tokens after a
+16-token prompt. The runner requests the same corpus and eight threads, disables prompt
+lookup and drafting, and stops on an unexpected device, thread count or reported token count.
+Each JSON line gives median rates across three repetitions and that process's peak resident
+memory from `wait4`. RSS includes resident mapped pages and host allocations. GPU memory
+is separate. Use more rounds on an idle host to investigate small differences.
+
+### Local comparison on Qwen3.5-0.8B
+
+The following ranges span two rounds each on a shared Linux machine with an AMD Ryzen
+Threadripper 9970X and GeForce RTX 5080. Both releases used the same bf16 checkpoint and
+`ci` profile. Throughput is in tokens per second.
+
+| Revision | Device | Prompt 128 | Prompt 512 | Generate 32 | Peak RSS (MiB) |
+|---|---|---:|---:|---:|---:|
+| 0.0.37 | CPU | 606–763 | 810–907 | 25.8–28.7 | 1885–1887 |
+| 0.0.38 | CPU | 727–728 | 930–956 | 26.5–27.3 | 1886–1890 |
+| 0.0.37 | CUDA | 4784–5056 | 8083–8560 | 301–321 | 2020–2021 |
+| 0.0.38 | CUDA | 4996–5398 | 8670–8707 | 306–307 | 2019–2021 |
+
+Host memory stayed within 5 MiB across releases per backend. The spread between rounds
+limits the conclusions we can draw about small changes in speed.
+
+### Greedy agreement on the same machine
+
+With the engine changes through `eaea79c`, all 32 generated IDs agreed across CPU, CUDA
+and both MTP runs for each prompt below. The first-step column compares plain CPU and CUDA
+over all 20 top tokens, which were shared in each case. The accepted and proposed counts
+were identical on both devices with probability logging on and off.
+
+| bf16 checkpoint | Prompt tokens | MTP accepted / proposed | First-step max absolute log-probability difference |
+|---|---:|---:|---:|
+| Qwen3.5-0.8B | 128 | 17 / 39 | 1.24e-5 |
+| Qwen3.5-0.8B | 512 | 20 / 31 | 2.48e-5 |
+| Qwen3.5-4B | 128 | 22 / 27 | 1.38e-5 |
+
+These checks cover the specified greedy prompts and exact GPU mode. Sampling and other
+precision settings can give different sequences.
