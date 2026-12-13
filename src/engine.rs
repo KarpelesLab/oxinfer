@@ -362,7 +362,7 @@ pub struct EngineOptions {
     /// DSpark / MTP drafts, Inkling-2 and DeepSeek V4 / V4.1, with or without their drafts (CPU
     /// and Metal);
     /// not Mistral Large 4, Qwen4-Exp, Core ML, nor the Gemma 4 assistant drafter's state (none:
-    /// it keeps no cache).
+    /// it keeps no cache). Chats with [`EngineOptions::interventions`] bypass this cache.
     pub prompt_cache: Option<PathBuf>,
     /// Dense Qwen-path models (Qwen3, Qwen3.5 / 3.6 / 3.8, Llama), GLM-5.3 and GLM-5.3-Flash:
     /// run the model across two machines ([`crate::split`], docs/cluster.md). The value is the
@@ -2044,6 +2044,8 @@ struct IvState {
     spec: Option<crate::intervene::Spec>,
     compiled: Option<Arc<crate::intervene::Compiled>>,
     calibration: Option<crate::intervene::Calibration>,
+    /// The session contains state computed under hooks, even if they have since been removed.
+    edited: bool,
     saes: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Arc<crate::intervene::Sae>>>,
     features: Arc<std::sync::Mutex<Vec<crate::intervene::TokenFeatures>>>,
     cache_dir: Option<PathBuf>,
@@ -3377,11 +3379,15 @@ impl Engine {
     /// Writes the session (KV caches, recurrent states, positions, speculative decoders' caches,
     /// and the tokens) to `path` (created mode 0600, replaced atomically), for
     /// [`Engine::load_session`] on this model with the same options, in this process or another.
-    /// Returns the file size. Families: see [`EngineOptions::prompt_cache`].
+    /// Returns the file size. Families: see [`EngineOptions::prompt_cache`]. Sessions with
+    /// interventions active or in their history cannot be saved (see [`Engine::set_interventions`]).
     pub fn save_session(&mut self, path: &Path) -> Result<u64> {
         let _run = run_lock();
         if !self.lm.snapshots() {
             bail!("session snapshots are not supported for this model");
+        }
+        if self.iv.spec.is_some() || self.iv.edited {
+            bail!("cannot save a session with interventions; remove them and start a fresh conversation");
         }
         let path = if path.is_relative() {
             Path::new(".").join(path)
@@ -3395,7 +3401,7 @@ impl Engine {
     /// this model): the conversation continues from it as if it had been computed here (the
     /// next [`Engine::send`] continues it, [`Engine::chat`] reuses it when the conversation
     /// starts with its tokens). The file must come from the same model and options. Returns the
-    /// tokens restored.
+    /// tokens restored. Remove any active interventions before loading.
     pub fn load_session(&mut self, path: &Path) -> Result<usize> {
         let _run = run_lock();
         self.read_snapshot(path)
@@ -3437,6 +3443,11 @@ impl Engine {
     /// Writes the current conversation to the prompt cache unless it is too short, unknown or
     /// already there.
     fn store_snapshot(&mut self) -> Result<bool> {
+        // The cache key excludes edits, their calibration and any external vector files.
+        // Evicting a session goes through here even when chat did not queue a write.
+        if self.iv.spec.is_some() || self.iv.edited {
+            return Ok(false);
+        }
         let toks = self.session_tokens().to_vec();
         let truncatable = self.lm.truncatable();
         let Some(pc) = &self.pcache else { return Ok(false) };
@@ -3476,6 +3487,9 @@ impl Engine {
     fn read_snapshot(&mut self, path: &Path) -> Result<usize> {
         if !self.lm.snapshots() {
             bail!("session snapshots are not supported for this model");
+        }
+        if self.iv.spec.is_some() {
+            bail!("cannot load a session while interventions are active");
         }
         let mut r = crate::snapshot::SnapReader::open(path)?;
         if r.meta()["model"].as_str() != Some(self.fingerprint.as_str()) {
@@ -3545,6 +3559,8 @@ impl Engine {
         self.turns = 0;
         self.unfed = None;
         self.chat_ids = None;
+        self.pcache_pending = false;
+        self.iv.edited = false;
         self.install_iv();
     }
 
@@ -3755,21 +3771,24 @@ impl Engine {
     /// weights are untouched and nothing is reloaded: changing a strength between requests only
     /// recompiles the small hook set (vector files and SAEs are cached). Neuron edits in the
     /// [`crate::intervene::Unit::ResidMedian`] unit without an explicit `resid_median` are
-    /// measured on the next request's prompt (once; see [`Engine::calibrate`]). The current
-    /// conversation's cache keeps what was computed before.
+    /// measured on the next request's prompt (once; see [`Engine::calibrate`]). [`Engine::send`]
+    /// continues the current conversation with its earlier state intact. [`Engine::chat`] feeds
+    /// the full prompt while interventions are active. Snapshots cannot represent intervention
+    /// history, so edited conversations stay in memory until replaced or reset.
     pub fn set_interventions(&mut self, spec: Option<crate::intervene::Spec>) -> Result<()> {
-        if spec.as_ref().is_some_and(|s| !s.is_empty()) && self.info.coreml.is_some() {
+        let spec = spec.filter(|s| !s.is_empty());
+        if spec.is_some() && self.info.coreml.is_some() {
             bail!("interventions are not supported for Core ML models");
         }
-        self.iv.spec = spec.filter(|s| !s.is_empty());
-        self.iv.compiled = None;
-        // The next Engine::chat call recomputes its prompt under the new hooks.
+        let compiled = match &spec {
+            Some(s) if !s.needs_calibration() || self.iv.calibration.is_some() => Some(self.compile_iv(s, self.iv.calibration.as_ref())?),
+            _ => None,
+        };
+        // Store the unedited conversation under its original options before switching hooks.
+        self.flush_prompt_cache()?;
+        self.iv.spec = spec;
+        self.iv.compiled = compiled;
         self.chat_ids = None;
-        if let Some(spec) = self.iv.spec.clone()
-            && (!spec.needs_calibration() || self.iv.calibration.is_some())
-        {
-            self.iv.compiled = Some(Arc::new(self.compile_iv(&spec)?));
-        }
         self.install_iv();
         Ok(())
     }
@@ -3789,17 +3808,17 @@ impl Engine {
             let _run = run_lock();
             self.calibrate_ids(&ids)?
         };
-        self.iv.calibration = Some(c.clone());
-        if let Some(spec) = self.iv.spec.clone() {
-            self.iv.compiled = Some(Arc::new(self.compile_iv(&spec)?));
-            self.install_iv();
-        }
+        self.install_calibration(c.clone())?;
         Ok(c)
     }
 
     /// Forgets the measured residual norms (the next request's prompt is measured again).
     pub fn clear_calibration(&mut self) {
         self.iv.calibration = None;
+        if self.iv.spec.as_ref().is_some_and(crate::intervene::Spec::needs_calibration) {
+            self.iv.compiled = None;
+            self.install_iv();
+        }
     }
 
     /// The calibration in effect, if any.
@@ -3949,15 +3968,28 @@ impl Engine {
         }
     }
 
-    fn compile_iv(&self, spec: &crate::intervene::Spec) -> Result<crate::intervene::Compiled> {
+    fn compile_iv(
+        &self,
+        spec: &crate::intervene::Spec,
+        calibration: Option<&crate::intervene::Calibration>,
+    ) -> Result<Arc<crate::intervene::Compiled>> {
         let cache = self.iv.cache_dir.clone();
         let resolve = move |s: &str| resolve_file(s, cache.as_deref());
         let ctx = crate::intervene::Ctx {
             resolve: &resolve,
-            calibration: self.iv.calibration.as_ref(),
+            calibration,
             saes: Some(&self.iv.saes),
         };
-        crate::intervene::Compiled::new(spec, self.iv_host()?, &ctx)
+        Ok(Arc::new(crate::intervene::Compiled::new(spec, self.iv_host()?, &ctx)?))
+    }
+
+    fn install_calibration(&mut self, c: crate::intervene::Calibration) -> Result<()> {
+        if let Some(spec) = &self.iv.spec {
+            self.iv.compiled = Some(self.compile_iv(spec, Some(&c))?);
+            self.install_iv();
+        }
+        self.iv.calibration = Some(c);
+        Ok(())
     }
 
     fn iv_host(&self) -> Result<&dyn crate::intervene::Host> {
@@ -4023,16 +4055,12 @@ impl Engine {
     /// Before a turn: measures the prompt when a calibration is pending (unedited model), clears
     /// the feature record.
     fn prepare_iv(&mut self, ids: &[u32]) -> Result<()> {
-        if let Some(spec) = self.iv.spec.clone()
-            && self.iv.compiled.is_none()
-        {
+        if self.iv.spec.is_some() && self.iv.compiled.is_none() {
             let c = {
                 let _run = run_lock();
                 self.calibrate_ids(ids)?
             };
-            self.iv.calibration = Some(c);
-            self.iv.compiled = Some(Arc::new(self.compile_iv(&spec)?));
-            self.install_iv();
+            self.install_calibration(c)?;
         }
         self.iv.features.lock().unwrap().clear();
         Ok(())
@@ -4662,6 +4690,7 @@ impl Engine {
         }
         let TurnMedia { overrides, spans, marks } = media;
         self.prepare_iv(&ids)?;
+        self.iv.edited |= self.iv.spec.is_some();
         self.unfed = None;
         Ok(PendingTurn {
             ids,
@@ -6204,6 +6233,91 @@ mod tests {
             std::fs::remove_dir_all(&cache).ok();
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[test]
+    fn interventions_do_not_reuse_or_publish_unedited_snapshots() {
+        use crate::intervene::Spec;
+
+        let dir = std::env::temp_dir().join(format!("oxinfer-hook-cache-{}", std::process::id()));
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let cache = dir.join("cache");
+        let session = dir.join("saved.oxsnap");
+        let edit = Spec::from_json(r#"{"neurons":[{"layer":0,"neuron":1,"op":"add","value":50,"positions":"prompt"}]}"#).unwrap();
+        let mut opts = cpu_options();
+        opts.lookup = Some(false);
+        opts.prompt_cache_min_tokens = Some(1);
+        let load = |opts: &EngineOptions| {
+            let mut e = Engine::load(dir.to_str().unwrap(), opts).unwrap();
+            e.config_mut().system = SystemPrompt::None;
+            e.config_mut().max_tokens = 8;
+            e
+        };
+        let messages = [Message::user(
+            "This is the same message that we plan to send three times, so the cache may be reused on the second run.",
+        )];
+        let chat = |e: &mut Engine| e.chat(&messages, &mut quiet).unwrap();
+        let mut fresh = load(&opts);
+        fresh.set_interventions(Some(edit.clone())).unwrap();
+        let edited = chat(&mut fresh);
+        opts.prompt_cache = Some(cache);
+        let mut e = load(&opts);
+        let plain = chat(&mut e);
+        assert_ne!(edited.tokens, plain.tokens);
+        e.save_session(&session).unwrap();
+        assert!(e.pcache_pending);
+        e.set_interventions(Some(edit.clone())).unwrap();
+        assert!(!e.pcache_pending);
+        assert_eq!(e.prompt_cache_info().unwrap().1, 1);
+        assert!(e.load_session(&session).is_err());
+        opts.interventions = Some(edit);
+        let mut reloaded = load(&opts);
+        for engine in [&mut e, &mut reloaded] {
+            let r = chat(engine);
+            assert_eq!(r.stats.cached_tokens, 0);
+            assert_eq!(r.tokens, edited.tokens);
+            assert!(!engine.flush_prompt_cache().unwrap());
+            assert!(engine.save_session(&session).is_err());
+        }
+        e.set_interventions(None).unwrap();
+        // Continuing from the edited state must not make it eligible for unedited snapshots.
+        e.complete("continuation", &mut quiet).unwrap();
+        assert!(e.save_session(&session).is_err());
+        e.evict_cache().unwrap();
+        assert_eq!(e.prompt_cache_info().unwrap().1, 1);
+        let restored = chat(&mut e);
+        assert!(restored.stats.restored_tokens > 0);
+        assert_eq!(restored.tokens, plain.tokens);
+        e.flush_prompt_cache().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn recurrent_chat_calibrates_on_the_full_prompt() {
+        use crate::intervene::Spec;
+
+        let dir = std::env::temp_dir().join(format!("oxinfer-hook-calibrate-{}", std::process::id()));
+        crate::qwen::tiny::write(&dir, false, false).unwrap();
+        let mut opts = cpu_options();
+        opts.prompt_cache = Some(dir.join("cache"));
+        opts.prompt_cache_min_tokens = Some(1);
+        opts.interventions = Some(Spec::from_json(r#"{"neurons":[{"layer":0,"neuron":1,"dose":1.0,"unit":"resid_median"}]}"#).unwrap());
+        let mut e = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+        e.config_mut().system = SystemPrompt::None;
+        e.config_mut().max_tokens = 2;
+        for text in ["First prompt to calibrate on.", "A second, quite different prompt."] {
+            let messages = [Message::user(text)];
+            let prompt = e.render(&messages).unwrap().0;
+            let measured = e.calibrate(&prompt).unwrap();
+            let expected = e.chat(&messages, &mut quiet).unwrap();
+            e.clear_calibration();
+            let actual = e.chat(&messages, &mut quiet).unwrap();
+            assert_eq!(e.calibration(), Some(&measured));
+            assert_eq!(actual.tokens, expected.tokens);
+            assert_eq!(actual.stats.cached_tokens, 0);
+            assert_eq!(e.prompt_cache_info().unwrap().1, 0);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

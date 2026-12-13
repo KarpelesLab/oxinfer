@@ -147,6 +147,7 @@ impl Engine {
     /// Attachments in the reused part must be the ones the cache holds there (their soft tokens'
     /// embeddings are compared, see [`crate::snapshot::MediaMarks`]); Qwen models, whose images
     /// take position tables of their own, start over when the reused part has any.
+    /// With [`Engine::set_interventions`] active, the full prompt runs on every call.
     pub fn chat(&mut self, messages: &[Message], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.keep_default_system(messages);
         let (text, feats) = self.render(messages)?;
@@ -172,6 +173,15 @@ impl Engine {
                 marks: mm::soft_token_marks(&ids, &feats)?,
             }
         };
+        let turns = messages.iter().filter(|m| m.role == Role::User).count().max(1);
+        if self.iv.spec.is_some() {
+            // Hooks can depend on the prompt/generation boundary, and inspection needs every
+            // position. Keep the whole prompt together for calibration before the first pass.
+            self.reset();
+            let reply = self.turn_prepared(ids, media, self.config.think)?.finish(self, on_delta)?;
+            self.turns = turns;
+            return Ok(reply);
+        }
         // Attachments' soft tokens are reused where the cache holds the same ones (their
         // identities, `media.marks`, match). Except with Qwen's M-RoPE spans, whose position
         // tables are the session's: prompts with soft tokens in the reused part start over.
@@ -338,7 +348,7 @@ impl Engine {
             fed.truncate(ctx);
             fed
         });
-        self.turns = messages.iter().filter(|m| m.role == Role::User).count().max(1);
+        self.turns = turns;
         Ok(reply)
     }
 

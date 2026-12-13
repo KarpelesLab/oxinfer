@@ -37,6 +37,14 @@ engines (a server's other models) or processes wrote count too. In memory, `Engi
 conversation for these models (it used to start over unless the new conversation extended the
 old one).
 
+**Interventions.** With [runtime interventions](interventions.md) active, `Engine::chat`
+evaluates the entire prompt each time. It bypasses both in-memory prefix reuse and the disk
+cache so that calibration, edits at specific positions and feature inspection see the complete
+prompt. Changing the hooks flushes any pending unedited snapshot first. `Engine::send` can
+continue an edited conversation after the hooks change. That history stays in memory and
+cannot be saved. Remove the interventions before loading a snapshot, or remove them and call
+`Engine::reset` to start a new conversation that can be saved again.
+
 **Attachments.** Placeholder tokens are the same for every image, so a cache (or a snapshot)
 whose tokens match a prompt's may hold other pictures there. Each soft token is identified by a
 hash of its attachment's embeddings and its row in them (`snapshot::MediaMarks`,
