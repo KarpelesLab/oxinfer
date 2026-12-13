@@ -51,7 +51,11 @@ export class WasmChat {
       const calls = engine.toolCalls();
       if (!calls.length) break;
       const results = [];
-      for (const c of calls) results.push({ name: c.name, content: await hooks.onTool(c) });
+      for (const c of calls) {
+        results.push({ name: c.name, content: await hooks.onTool(c) });
+        if (this.stopRequested) break;
+      }
+      if (this.stopRequested) break;
       hooks.onNextReply();
       await engine.toolResults(results);
     }
@@ -124,7 +128,7 @@ export class HttpChat {
     let pending = false;
     const t0 = performance.now();
     try {
-      for (let round = 0; ; round++) {
+      for (let round = 0; !this.stopped; round++) {
         const messages = [...(s.system ? [{ role: 'system', content: s.system }] : []), ...this.messages, ...turn];
         content = '';
         let reasoning = '';
@@ -159,9 +163,6 @@ export class HttpChat {
           usageTokens += r.usage.completion_tokens || 0;
         }
         const assistant = { role: 'assistant', content };
-        if (r.toolCalls.length) {
-          assistant.tool_calls = r.toolCalls.map((c, i) => ({ id: c.id || `call_${round}_${i}`, type: 'function', function: { name: c.name, arguments: c.arguments } }));
-        }
         turn.push(assistant);
         if (!r.toolCalls.length || !s.tools || this.stopped || round >= MAX_TOOL_ROUNDS) break;
         for (const [i, c] of r.toolCalls.entries()) {
@@ -172,8 +173,14 @@ export class HttpChat {
             args = { _raw: c.arguments };
           }
           const result = await hooks.onTool({ name: c.name, arguments: args });
-          turn.push({ role: 'tool', tool_call_id: assistant.tool_calls[i].id, content: result });
+          // Record a call and its result together, so a stop leaves no unanswered calls.
+          const id = c.id || `call_${round}_${i}`;
+          assistant.tool_calls ??= [];
+          assistant.tool_calls.push({ id, type: 'function', function: { name: c.name, arguments: c.arguments } });
+          turn.push({ role: 'tool', tool_call_id: id, content: result });
+          if (this.stopped) break;
         }
+        if (this.stopped) break;
         hooks.onNextReply();
       }
     } catch (e) {

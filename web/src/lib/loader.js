@@ -83,6 +83,14 @@ async function openCache() {
   }
 }
 
+// Fetch delivers decoded bytes. Content-Length can describe the compressed transfer, and a
+// cross-origin server need not expose Content-Encoding. Mirror listings give the file size.
+function decodedSize(response) {
+  const encoding = response.headers.get('content-encoding');
+  if (response.type === 'cors' || (encoding && encoding !== 'identity')) return 0;
+  return Number(response.headers.get('content-length')) || 0;
+}
+
 /// A Response for `url`, from the cache when present; otherwise downloaded into the cache first
 /// (written straight to disk, so a multi-GB file never sits in memory twice).
 async function cachedResponse(url, onBytes, key = url) {
@@ -95,7 +103,7 @@ async function cachedResponse(url, onBytes, key = url) {
   if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
   if (!cache || !r.body) return { response: r, cached: false };
   let got = 0;
-  const size = Number(r.headers.get('content-length') || 0);
+  const size = decodedSize(r);
   const counted = r.body.pipeThrough(
     new TransformStream({
       transform(chunk, ctl) {
@@ -106,9 +114,11 @@ async function cachedResponse(url, onBytes, key = url) {
     }),
   );
   try {
-    await cache.put(key, new Response(counted, { headers: r.headers }));
+    const headers = new Headers(r.headers);
+    if (!size) headers.delete('content-length');
+    await cache.put(key, new Response(counted, { headers }));
     const stored = await cache.match(key);
-    if (stored) return { response: stored, cached: false };
+    if (stored) return { response: stored, cached: false, decoded: got };
   } catch {
     // Quota exceeded or private mode: fall back to a plain download.
   }
@@ -120,35 +130,39 @@ async function cachedResponse(url, onBytes, key = url) {
 async function readInto(g, name, size, stream, onBytes, host = isHostShard(name)) {
   const path = `${ROOT}/${name}`;
   const reader = stream.getReader();
-  if (host) {
-    const bytes = new Uint8Array(size);
-    let off = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes.set(value, off);
-      off += value.byteLength;
-      onBytes(off);
-    }
-    g.putHostFile(path, bytes);
-    return;
-  }
-  const w = g.putFileStream(path, size);
+  const bytes = host ? new Uint8Array(size) : null;
+  const w = host ? null : g.putFileStream(path, size);
   let off = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    w.write(value);
+    if (off + value.byteLength > size) throw new Error(`${name}: more than ${size} bytes`);
+    if (host) bytes.set(value, off);
+    else w.write(value);
     off += value.byteLength;
     onBytes(off);
   }
   if (off !== size) throw new Error(`${name}: got ${off} of ${size} bytes`);
-  w.done();
+  if (host) g.putHostFile(path, bytes);
+  else w.done();
+}
+
+// Keep known-size weights streaming. For an unknown decoded size, let the browser spool the file
+// to a Blob before reserving its final buffer in the module or host.
+async function readResponse(g, name, response, size, report, host = isHostShard(name)) {
+  let stream = response.body;
+  if (!size || !stream) {
+    const blob = await response.blob();
+    size = blob.size;
+    stream = blob.stream();
+  }
+  await readInto(g, name, size, stream, (got) => report(got, size), host);
+  return size;
 }
 
 /// Reads one MLX safetensors file (any size) as host shards of at most SHARD bytes, split at tensor
 /// boundaries, each with its own header (offsets rebased, data 16-byte aligned). Returns the
-/// tensor -> shard map for the index that replaces the original file names.
+/// tensor -> shard map for the index that replaces the original file names, and bytes read.
 async function readMlxSharded(g, name, stream, onBytes) {
   const reader = stream.getReader();
   let pending = new Uint8Array(0);
@@ -237,7 +251,7 @@ async function readMlxSharded(g, name, stream, onBytes) {
     g.putHostFile(`${ROOT}/${sh.file}`, sh.bytes);
     for (const k of sh.names) weightMap[k] = sh.file;
   }
-  return weightMap;
+  return { weightMap, got };
 }
 
 /// Downloads (or reuses) every file of a model into the module: `spec` is a repo id (the mirror
@@ -257,31 +271,25 @@ export async function loadModel(g, spec, progress) {
     const { name } = f;
     const report = (phase, known) => (got, size = known) => progress({ file: name, index, count: files.length, got, size, phase });
     if (mlx && name === 'model.safetensors.index.json') continue; // replaced below
-    let { response } = await cachedResponse(f.url, report('download', f.size), f.key);
-    const size = Number(response.headers.get('content-length') || 0) || f.size;
+    const { response, decoded } = await cachedResponse(f.url, report('download', f.size), f.key);
+    const size = f.size || decoded || decodedSize(response);
     if (name === 'config.json') {
-      const bytes = new Uint8Array(await response.clone().arrayBuffer());
+      const config = await response.blob();
       try {
         // MLX checkpoints say how they are quantized; their weights are resharded below.
-        mlx = !!JSON.parse(new TextDecoder().decode(bytes)).quantization;
+        mlx = !!JSON.parse(await config.text()).quantization;
       } catch {
         /* not JSON: the loader reports it */
       }
+      await readInto(g, name, config.size, config.stream(), report('read', config.size));
+      total += config.size;
+    } else if (mlx && name.endsWith('.safetensors')) {
+      const shards = await readMlxSharded(g, name, response.body, report('read', size));
+      Object.assign(weightMap, shards.weightMap);
+      total += shards.got;
+    } else {
+      total += await readResponse(g, name, response, size, report('read', size));
     }
-    if (mlx && name.endsWith('.safetensors')) {
-      Object.assign(weightMap, await readMlxSharded(g, name, response.body, report('read', size)));
-      total += size;
-      continue;
-    }
-    if (!size || !response.body) {
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      response = new Response(bytes);
-      await readInto(g, name, bytes.byteLength, response.body, report('read', bytes.byteLength));
-      total += bytes.byteLength;
-      continue;
-    }
-    await readInto(g, name, size, response.body, report('read', size));
-    total += size;
   }
   if (mlx) g.putFile(`${ROOT}/model.safetensors.index.json`, new TextEncoder().encode(JSON.stringify({ metadata: {}, weight_map: weightMap })));
   return total;
@@ -296,7 +304,19 @@ const WANTED = /^(config\.json|generation_config\.json|tokenizer\.json|tokenizer
 
 /// Reads a folder picked with <input webkitdirectory> into the module.
 export async function loadFromFolder(g, fileList, progress) {
-  const files = [...fileList].filter((f) => WANTED.test(f.name));
+  // The picker also returns every file in draft, adapter and other subdirectories.
+  const files = [];
+  const names = new Set();
+  let root;
+  for (const f of fileList) {
+    const parts = (f.webkitRelativePath || f.name).split('/');
+    if (parts.length > 2 || !WANTED.test(f.name)) continue;
+    const folder = parts.length === 2 ? parts[0] : '';
+    root ??= folder;
+    if (folder !== root || names.has(f.name)) throw new Error(`Ambiguous model folder at ${f.name}. Select a single model folder.`);
+    files.push(f);
+    names.add(f.name);
+  }
   const config = files.find((f) => f.name === 'config.json');
   if (!config) throw new Error('That folder has no config.json, so it is not a model folder.');
   let mlx = false;
@@ -310,7 +330,7 @@ export async function loadFromFolder(g, fileList, progress) {
   for (const [index, f] of files.entries()) {
     const report = (got) => progress({ file: f.name, index, count: files.length, got, size: f.size, phase: 'read' });
     if (mlx && f.name === 'model.safetensors.index.json') continue;
-    if (mlx && f.name.endsWith('.safetensors')) Object.assign(weightMap, await readMlxSharded(g, f.name, f.stream(), report));
+    if (mlx && f.name.endsWith('.safetensors')) Object.assign(weightMap, (await readMlxSharded(g, f.name, f.stream(), report)).weightMap);
     else await readInto(g, f.name, f.size, f.stream(), report);
     total += f.size;
   }
@@ -369,19 +389,14 @@ export async function loadDiffusersFromUrl(g, base, progress) {
   for (const choices of DIFFUSERS_WEIGHTS) {
     let done = false;
     for (const name of choices) {
-      let response;
+      let response, decoded;
       try {
-        ({ response } = await cachedResponse(`${base}/${name}`, (got, size) => progress({ file: name, index, count, got, size, phase: 'download' })));
+        ({ response, decoded } = await cachedResponse(`${base}/${name}`, (got, size) => progress({ file: name, index, count, got, size, phase: 'download' })));
       } catch {
         continue; // try the other variant
       }
-      const size = Number(response.headers.get('content-length') || 0);
-      const report = (got) => progress({ file: name, index, count, got, size, phase: 'read' });
-      if (size && response.body) await readInto(g, name, size, response.body, report, true);
-      else {
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        g.putHostFile(`${ROOT}/${name}`, bytes);
-      }
+      const report = (got, size) => progress({ file: name, index, count, got, size, phase: 'read' });
+      await readResponse(g, name, response, decoded || decodedSize(response), report, true);
       done = true;
       break;
     }
