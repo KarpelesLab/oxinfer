@@ -4249,6 +4249,18 @@ impl Engine {
         self.turn(&text, &[], false)?.finish(self, on_delta)
     }
 
+    /// Continues an already tokenized prompt, preserving its exact IDs, including special
+    /// tokens. Include any desired start token in `ids`. As with [`Engine::complete`], call
+    /// [`Engine::reset`] first for a fresh context.
+    pub fn complete_ids(&mut self, ids: &[u32], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
+        for &id in ids {
+            if id as usize >= self.info.vocab_size || self.tok.token_str(id).is_none() {
+                bail!("unknown prompt token id {id}");
+            }
+        }
+        self.turn_ids(ids.to_vec(), &[], false)?.finish(self, on_delta)
+    }
+
     /// The decision assets, when loaded (a Jev bundle, or [`EngineOptions::decision_from`]).
     pub fn decision_assets(&self) -> Option<&DecisionAssets> {
         self.decision.as_deref()
@@ -4605,7 +4617,12 @@ impl Engine {
     /// Encodes `text` (after the unfed token of the last reply, if any) and checks the context
     /// limit; the actual work happens in [`PendingTurn::finish`].
     fn turn(&mut self, text: &str, feats: &[mm::MmFeature], think: bool) -> Result<PendingTurn> {
-        let mut ids = self.tok.encode(text, false).map_err(|e| anyhow!("encode: {e}"))?.get_ids().to_vec();
+        let ids = self.tok.encode(text, false).map_err(|e| anyhow!("encode: {e}"))?.get_ids().to_vec();
+        self.turn_ids(ids, feats, think)
+    }
+
+    /// [`Engine::turn`] for encoded tokens, fed as they are.
+    fn turn_ids(&mut self, mut ids: Vec<u32>, feats: &[mm::MmFeature], think: bool) -> Result<PendingTurn> {
         if ids.is_empty() {
             bail!("empty prompt");
         }
@@ -4613,11 +4630,6 @@ impl Engine {
             ids.insert(0, t);
         }
         self.chat_ids = None;
-        self.turn_ids(ids, feats, think)
-    }
-
-    /// [`Engine::turn`] for encoded tokens, fed as they are.
-    fn turn_ids(&mut self, ids: Vec<u32>, feats: &[mm::MmFeature], think: bool) -> Result<PendingTurn> {
         let media = if feats.is_empty() {
             TurnMedia::default()
         } else {
@@ -6185,6 +6197,23 @@ mod tests {
             std::fs::remove_dir_all(&cache).ok();
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[test]
+    fn complete_ids_preserves_prompt_and_pending_token() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-complete-ids-{}", std::process::id()));
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
+        e.config_mut().max_tokens = 1;
+        // A single byte of a multi-byte character must survive, even at a turn boundary.
+        let first = e.complete_ids(&[195], &mut quiet).unwrap();
+        assert_eq!(first.stats.prompt_tokens, 1);
+        assert!(e.complete_ids(&[], &mut quiet).is_err());
+        assert!(e.complete_ids(&[97, u32::MAX], &mut quiet).is_err());
+        let ids = [101, 204, 129];
+        e.complete_ids(&ids, &mut quiet).unwrap();
+        assert!(e.session_tokens().starts_with(&[195, first.tokens[0], 101, 204, 129]));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Qwen3.5 (dense and MoE, plain and with MTP): a next turn whose past reply is rendered
