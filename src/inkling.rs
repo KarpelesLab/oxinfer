@@ -2396,7 +2396,7 @@ impl<'a> Inkling2Model<'a> {
     }
 
     /// Positions a session of this model can go back ([`Inkling2Session::truncate`]): what its
-    /// device allows (0 on CUDA), [`ROLLBACK`] on the CPU. Speculative decoding needs one.
+    /// device allows ([`ROLLBACK`] on CUDA and the CPU). Speculative decoding needs one.
     pub fn rollback_limit(&self) -> usize {
         self.device().map_or(ROLLBACK, |d| d.rollback())
     }

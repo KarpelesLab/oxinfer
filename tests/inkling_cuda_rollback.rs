@@ -1,6 +1,7 @@
 //! Inkling-2 sessions going back on CUDA (`DevSession::truncate` of `inkling_cuda`), on the real
 //! weights: needs an NVIDIA GPU and `ggml-org/Inkling-2-Mini-GGUF:Q8_0` (downloaded on first use,
-//! 27.8 GB; `OXINFER_INKLING_ROLLBACK_MODEL` names another checkpoint). Ignored by default:
+//! 27.8 GB; `OXINFER_INKLING_ROLLBACK_MODEL` names another checkpoint, e.g. AtomicChat's
+//! AD-IQ2_M for a 16 GB GPU). Ignored by default:
 //!
 //! ```text
 //! cargo test --release --test inkling_cuda_rollback -- --ignored --nocapture --test-threads 1
@@ -19,6 +20,7 @@
 
 use oxinfer::engine::{Engine, EngineOptions, Flow};
 use oxinfer::inkling::{Inkling2Config, Inkling2Model};
+use oxinfer::platform::{DevicePref, GpuKind};
 use oxinfer::safetensors::ModelFiles;
 
 fn model_name() -> String {
@@ -37,7 +39,7 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 #[test]
 #[ignore = "needs an NVIDIA GPU and the Inkling-2-Mini weights"]
 fn truncate_matches_an_uninterrupted_run() {
-    oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Auto).unwrap();
+    oxinfer::gpu::init(&oxinfer::platform::detect(), DevicePref::Gpu(GpuKind::Cuda)).unwrap();
     let be = oxinfer::gpu::active().expect("no GPU backend");
     eprintln!("[backend: {}]", be.name());
     let dir = oxinfer::engine::resolve_model(&model_name(), None).unwrap();
@@ -56,6 +58,7 @@ fn truncate_matches_an_uninterrupted_run() {
     // The reference: the prompt, then greedy one token at a time.
     let mut sess = m.new_session();
     let mut logits = m.forward(&mut sess, &prompt);
+    assert!(sess.on_device(), "reference prompt fell back to the host");
     let mut toks = Vec::new();
     let mut want = Vec::new();
     for _ in 0..steps {
@@ -78,11 +81,13 @@ fn truncate_matches_an_uninterrupted_run() {
                 for c in junk.chunks(junk_pass) {
                     m.forward(&mut s, c);
                 }
+                assert!(s.on_device(), "rollback would run on the host");
                 let len = s.pos - back;
                 s.truncate(len).unwrap();
             }
             let n = per.min(steps - i);
             let got = m.forward(&mut s, &toks[i..i + n]);
+            assert!(s.on_device(), "comparison ran on the host");
             let w = &want[i + n - 1];
             let d = max_diff(&got, w);
             worst = worst.max(d);
@@ -104,13 +109,25 @@ fn truncate_matches_an_uninterrupted_run() {
 }
 
 fn greedy(opts: &EngineOptions, prompt: &str, n: usize) -> Vec<u32> {
-    run(&mut Engine::load(&model_name(), opts).unwrap(), prompt, n)
+    run(
+        &mut Engine::load(&model_name(), opts).unwrap(),
+        prompt,
+        n,
+        opts.lookup == Some(true),
+    )
 }
 
-fn run(e: &mut Engine, prompt: &str, n: usize) -> Vec<u32> {
+fn run(e: &mut Engine, prompt: &str, n: usize, require_lookup: bool) -> Vec<u32> {
     e.config_mut().max_tokens = n;
     let r = e.complete(prompt, &mut |_| Flow::Continue).unwrap();
-    eprintln!("[{} tokens, {:.1} tok/s]", r.tokens.len(), r.stats.decode_tok_s());
+    assert!(!r.tokens.is_empty());
+    assert!(!require_lookup || r.stats.drafted > 0, "lookup proposed no drafts");
+    eprintln!(
+        "[{} tokens, {} drafted, {:.1} tok/s]",
+        r.tokens.len(),
+        r.stats.drafted,
+        r.stats.decode_tok_s()
+    );
     r.tokens
 }
 
@@ -122,17 +139,18 @@ fn speculative_greedy_is_plain_greedy() {
                   fn mul(a: u32, b: u32) -> u32 {\n    a * b\n}\n\nfn div(a: u32, b: u32) -> u32 {\n";
     let n = 64;
     let mut plain = EngineOptions::default();
+    plain.set("device", "cuda").unwrap();
+    plain.set("draft", "none").unwrap();
     plain.set("lookup", "0").unwrap();
     let want = greedy(&plain, prompt, n);
-    let mut lookup = EngineOptions::default();
+    let mut lookup = plain.clone();
     lookup.set("lookup", "1").unwrap();
     assert_eq!(greedy(&lookup, prompt, n), want, "prompt lookup changed the greedy text");
     // A draft model, when one is found (on CUDA drafts are off: the same plain text either way).
-    let mut draft = EngineOptions::default();
-    draft.set("lookup", "0").unwrap();
+    let mut draft = plain;
     draft.set("draft", "auto").unwrap();
     match Engine::load(&model_name(), &draft) {
-        Ok(mut e) => assert_eq!(run(&mut e, prompt, n), want, "the draft model changed the greedy text"),
+        Ok(mut e) => assert_eq!(run(&mut e, prompt, n, false), want, "the draft model changed the greedy text"),
         Err(e) => eprintln!("[no draft model: {e}]"),
     }
 }
