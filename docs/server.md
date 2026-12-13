@@ -1403,7 +1403,26 @@ content type, body in; a complete body or a streamed one out), and `oxinfer::ser
 serves it; `Engine::chat` runs a whole conversation (a list of `Message`s) with the cache reuse
 above. The C API has `oxi_server_new` (the options as `key=value` pairs or JSON),
 `oxi_server_start` / `oxi_server_stop`, `oxi_server_handle` (one request, streamed bodies through a
-callback) and `oxi_engine_chat`. `tools/openai_check.py` checks every endpoint with the official
+callback) and `oxi_engine_chat`.
+
+### Checking client compatibility
+
+Run `cargo test --profile ci --features server --test server` for the local fixtures. These
+include parallel and cancelled requests, cache reuse across restarts, streamed log probabilities
+and idle unload. Set `OXINFER_E2E_CHAT` to repeat those checks with a full chat model.
+
+To exercise both official Python clients, install `openai` and `anthropic` in a virtual
+environment and start `oxinfer serve --model chat=Qwen/Qwen3-0.6B --model bge=BAAI/bge-small-en-v1.5`.
+Run the following against its address, adding `--api-key KEY` if required. The OpenAI client
+uses the URL ending in `/v1` and the Anthropic client adds that path itself.
+
+```sh
+python3 tools/openai_check.py http://127.0.0.1:8080/v1 --chat chat --embed bge
+python3 tools/anthropic_check.py http://127.0.0.1:8080 --chat chat
+```
+
+The Anthropic check exercises token counting, plain and streamed tool calls, a tool result,
+stop sequences, usage and invalid request errors. `tools/openai_check.py` uses the official
 `openai` Python client (chat, multi-turn with cache reuse, streaming, stop sequences, tool calls
 and their results, streamed tool calls, thinking, structured outputs, forced tool calls, log
 probabilities, completions, errors, vision, embeddings, image
