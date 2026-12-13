@@ -17,7 +17,10 @@ Useful flags:
 | `--no-system` | no system prompt (also implied by `--raw` and `--dump-logits`) |
 | `--tools` | let the model call built-in tools: `get_current_datetime` and `calculate` (see [Tool calling](tool-calling.md)) |
 | `--print-prompt` | print the fully formatted prompt and exit |
-| `--raw` | feed the prompt as-is after `<bos>`, no chat template: how a base model continues a text (`Qwen/Qwen3.5-4B-Base`). Without it a prompt is formatted with the model's chat template; a Qwen-family folder that has none (no `chat_template.jinja`, none in `tokenizer_config.json`) gets Qwen's ChatML format, with a warning |
+| `--raw` | Feed the prompt as-is, without a chat template. Gemma starts with `<bos>`. Use this for base models such as `Qwen/Qwen3.5-4B-Base`. Without `--raw`, a Qwen-family folder with no template in `chat_template.jinja` or `tokenizer_config.json` uses ChatML. |
+| `--prompt-cache DIR` | Restore matching prefixes of chat or raw prompts from the [prompt cache](sessions.md). Use `auto` for the default directory or `none` to disable it. `--prompt-cache-gb F` caps its size (20 GB by default). |
+| `--save-session FILE`, `--load-session FILE` | Save after generation or resume an explicit [session snapshot](sessions.md). To continue raw text, specify `--raw` on both commands. |
+| `--systemone FILE` | Run [Clef-2](clef.md) on a SystemOne request, a JSON array or one request per line. Use `-` for stdin. |
 | `--max-tokens N` | cap on generated tokens |
 | `--threads N` | worker threads (default: one per physical core; every logical CPU where SMT siblings cannot be told apart) |
 | `--download-only` | Fetch the model and any selected drafter, then exit. This includes preset dependencies such as Kromoss LoRAs, the Drama codec and the selected ZONOS3 decoder (`--snac`). Use `--offline --cache-dir DIR` to check a prepared cache without contacting a hub. |
@@ -55,6 +58,27 @@ Useful flags:
 By default the whole safetensors file is read into RAM at startup (a few seconds), which
 gives steady decode speed from the first token. `--mmap` starts faster but pays page
 faults on the first pass.
+
+### Combining session options
+
+In chat mode the first user message receives all `--image`, `--video` and `--audio` attachments.
+`--tools` declares and runs the built-ins. To continue a saved conversation that used them,
+pass `--tools` again. An explicit `--load-session` keeps the saved system prompt and cannot be
+combined with `--prompt-cache`, `--system` or `--no-system`.
+
+A raw session accepts one text prompt per invocation, without chat mode, attachments, tool
+declarations, a system prompt or thinking mode. For example, these commands continue a text
+without adding a chat template.
+
+```sh
+oxinfer --model Qwen/Qwen3-0.6B --raw -p "Chapter one" --save-session story.oxsnap
+oxinfer --model Qwen/Qwen3-0.6B --raw -p "The next day" --load-session story.oxsnap
+```
+
+[Interventions](interventions.md) bypass prompt-cache reads and writes. Explicit snapshot
+save and load are unavailable with interventions. Session options apply to text generation
+and cannot be combined with diagnostic modes such as `--print-prompt`, `--dump-logits`,
+`--dump-mm`, `--stream-trace` or activation capture.
 
 ## Release binaries and self-update
 
@@ -248,10 +272,14 @@ the same verdicts, and sets a model up from it: size and disk check, download wi
 | `oxinfer keys add [--name NAME] [--role user\|admin]`, `keys list`, `keys revoke NAME\|ID` | the [API keys](server.md#api-keys) of the running server (`--server HOST:PORT`, default `127.0.0.1:8080`; `--api-key KEY` or `$OXINFER_API_KEY` for an admin key where one is needed: not on the server's own machine, unless it was started with `--no-local-admin`; `--json`), or of this machine's store file when the server cannot be asked (nothing answers, it refuses changes over HTTP, or it wants an admin key that was not given: a line on standard error says so; `--local` to go straight to the file, `--keys-dir DIR` for a store elsewhere than `~/.cache/oxinfer/keys`), which a running server takes in within 5 seconds and tells its cluster: `add` prints the new key on standard output, once (the server keeps its SHA-256), and what it is on standard error; a user key (the default) runs inference on the models that are already downloaded and nothing else, an admin key does everything; in a [cluster](cluster.md#api-keys-in-a-cluster) a key and its revocation are every member's. The first key closes a non-loopback listener to requests without one, and `add` says so |
 | `oxinfer fhe info`, `fhe run -p PROMPT [--model mlp-v0\|tiny-attn-v0] [--check]`, `fhe keygen`, `fhe keys`, `fhe delete-keys ID` | experimental, only in a build with the `fhe` cargo feature (not in the release binaries): the client of [inference over homomorphic encryption](fhe.md) with a server started with `--fhe` (`--server HOST:PORT`, `--api-key KEY` or `$OXINFER_API_KEY`: an admin key, not needed on the server's own machine). `run` makes a secret key on first use (kept under `--key-dir`, default `~/.config/oxinfer/fhe`, never sent), uploads the evaluation keys, encrypts the prompt, has the server run the model on the ciphertexts and decrypts the scores; `--check` compares with the model run in the clear. Research code, not audited: not for data that needs protection |
 | `oxinfer cluster status`, `secret`, `join HOST:PORT`, `connect HOST:PORT`, `leave`, `enable`, `forget ID`, `place MODEL [--request]` | the [cluster](cluster.md#a-cluster) of the running server (`--server HOST:PORT`, default `127.0.0.1:8080`; `--api-key KEY` or `$OXINFER_API_KEY`, which the server's own machine does not need unless the server was started with `--no-local-admin`; `--json`). An error the server answers ends the command with status 1 and says when a key is what is missing. `place MODEL` prints where a model (an id of the cluster's list, a repo id or a path) would be loaded now and why: every placement, one member or a pair that splits it, with the speed and the time to be ready expected of each, best first ([Where a model goes](cluster.md#where-a-model-goes)); `--request` ranks as for a request, which weighs a download more |
+| `oxinfer split-worker MODEL --listen ADDR:PORT --key KEY` | Run the last layers of a [model split across two machines](cluster.md#a-split-model-by-hand-one-model-two-machines). |
+| `oxinfer depth IMAGE\|VIDEO\|FRAMES_DIR...` | Estimate metric depth from images, videos or directories of frames with [Depth Pro 2](depth.md). |
+| `oxinfer ocr IMAGE... [--json] [--markdown]` | Extract text and document layout with [OCRia-nano-1](ocr-nano.md). |
+| `oxinfer isolate IN [OUT] [--mode streaming]` | Separate voice and background with [Inworld Voice Isolator](voice-isolation.md). |
 | `oxinfer separate IN [OUT_DIR] [--model htdemucs\|htdemucs_ft\|htdemucs_6s\|FILE] [--stems A,B] [--two-stems STEM] [--shifts N]` | [music source separation](demucs.md) with Demucs: one WAV per stem (drums, bass, other, vocals) in `OUT_DIR` (default `IN_stems`) |
 | `oxinfer models list [--json]` | the folders of the model cache (`$OXINFER_CACHE`, default `~/.cache/oxinfer/hub`) with their size, when oxinfer last loaded them and the specs that load them (`org/name`, `org/name:QUANT` for each GGUF file), and the free space of its disk |
 | `oxinfer models rm NAME... [--yes]` | deletes cache folders, named by folder (`org--name`) or repo id (`org/name`), after a confirmation (`--yes` to skip it; required when stdin is not a terminal); only folders directly inside the cache directory are removed, never a path outside it |
-| `oxinfer lora-train --model M --profile DIR [--rank N] [--targets LIST] [--lr F] [--steps N] [--kind-weight K=W,...] [--holdout F] [--force]` | trains a LoRA adapter from a learning profile's `episodes.jsonl` and `outcomes.jsonl` and writes `DIR/adapter` when it lowers the loss of held-out episodes (dense Qwen3 and Llama 3, Qwen3.5 / 3.6 / 3.8 dense models with their Gated DeltaNet layers, and Inkling-2 with `--grad-window N` for long episodes, on the CPU; `--episodes DIR --out DIR` for other layouts; `--help` lists every option; see [Training a LoRA from episodes](learning.md#training-a-lora-from-episodes)) |
+| `oxinfer lora-train --model M --profile DIR [--device cpu\|cuda] [--rank N] [--targets LIST] [--lr F] [--steps N] [--kind-weight K=W,...] [--holdout F] [--force]` | [Train a LoRA from episodes](learning.md#training-a-lora-from-episodes) and write `DIR/adapter` when held-out loss falls. The CPU supports dense Qwen3, Llama 3, dense Qwen3.5 / 3.6 / 3.8 and Inkling-2 with `--grad-window N` for long episodes. [CUDA](learning.md#on-cuda) supports dense Qwen3, Llama 3 and dense Qwen3.5 / 3.6 / 3.8, excluding Qwen3.5 GGUF. Use `--episodes DIR --out DIR` for other layouts and `--help` for all options. |
 | `oxinfer heretic --model M (--out DIR \| --profile DIR) [--good SRC] [--bad SRC] [--markers FILE] [--trials N] [--startup-trials N] [--seed N] [--kl-budget F] [--params FILE] [--force]` | Heretic's method (by Philipp Emanuel Weidmann): searches an ablation of the attention and MLP outputs that removes a behaviour (by default refusals) measured by markers in the replies to the "bad" prompts, while keeping the first-token distribution on the "good" prompts; writes the result, when it does better on held-out prompts within the KL budget, as an interventions file and as a LoRA adapter folder (Qwen-path models; prompt sets are files or hub datasets; the search continues from its journal; `--help` lists every option; see [Heretic](heretic.md)) |
 
 `--cache-dir DIR` works with both `models` commands. The same operations are

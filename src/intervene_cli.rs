@@ -289,8 +289,11 @@ pub fn install<M: TextLm + Host>(
 
 /// Prints the recorded SAE features, one line per position (`ids`: the tokens from position 0).
 pub fn print_features(sink: &Arc<Mutex<Vec<TokenFeatures>>>, tok: &Tokenizer, ids: &[u32]) {
-    let v = sink.lock().unwrap();
-    for f in v.iter() {
+    print_feature_rows(&sink.lock().unwrap(), tok, ids);
+}
+
+pub fn print_feature_rows(features: &[TokenFeatures], tok: &Tokenizer, ids: &[u32]) {
+    for f in features {
         let t = ids
             .get(f.pos)
             .and_then(|&i| tok.decode(&[i], false).ok())

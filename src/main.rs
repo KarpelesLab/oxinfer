@@ -321,7 +321,7 @@ fn usage() -> ! {
          \x20 --tools              let the model call built-in tools (date and time, calculator)\n\
          \x20 --print-prompt       print the formatted prompt and exit\n\
          \x20 --think              enable thinking mode\n\
-         \x20 --raw                no chat template (prompt is fed as-is, with <bos>)\n\
+         \x20 --raw                no chat template (prompt is fed as-is, with <bos> for Gemma)\n\
          \x20 --max-tokens N       max new tokens (default 1024)\n\
          \x20 --temp F             temperature, 0 = greedy (default 0)\n\
          \x20 --top-k N            top-k (default 64)\n\
@@ -396,7 +396,8 @@ fn usage() -> ! {
          \x20 --lookup-fixed       prompt lookup: verify every match in full (default: cost-aware length)\n\
          \x20 --prompt-cache DIR   keep conversation snapshots (KV caches, recurrent states, tokens) in DIR\n\
          \x20                      (`auto`: ~/.cache/oxinfer/prompt-cache, created private) and restore\n\
-         \x20                      the longest one the prompt starts with instead of recomputing it\n\
+         \x20                      the longest one the prompt starts with instead of recomputing it.\n\
+         \x20                      In raw mode use a single text prompt. Interventions bypass the cache.\n\
          \x20 --prompt-cache-gb F  size cap of the prompt cache (default 20; least recently used go first)\n\
          \x20 --load-session FILE  start from a session saved with --save-session (same model and options)\n\
          \x20 --save-session FILE  save the session (KV caches, recurrent states, tokens) after the reply\n\
@@ -1767,6 +1768,14 @@ fn main() -> Result<()> {
     if args.check_update || args.update {
         return run_update(&args);
     }
+    // A disabled prompt cache alone must not switch the command into session mode.
+    if matches!(args.prompt_cache.as_deref(), Some("" | "off" | "none" | "0")) {
+        args.prompt_cache = None;
+    }
+    let session = args.prompt_cache.is_some() || args.save_session.is_some() || args.load_session.is_some();
+    if session {
+        validate_session(&args)?;
+    }
     // Resolve repo ids to cached local directories.
     let spec = args.model.to_string_lossy().to_string();
     // A loop adapter: given, or implied by its repository's model reference (fetched with it).
@@ -1868,7 +1877,7 @@ fn main() -> Result<()> {
         v.efficiency_threads = args.efficiency_threads;
         v
     });
-    if args.prompt_cache.is_some() || args.save_session.is_some() || args.load_session.is_some() {
+    if session {
         return run_session(&args);
     }
     if args.decide.is_some() || args.decide_json.is_some() {
@@ -1886,13 +1895,81 @@ fn main() -> Result<()> {
     run(args)
 }
 
-/// Text generation through the engine with session persistence (`--prompt-cache`,
-/// `--load-session`, `--save-session`): a one-shot prompt or a `--chat` loop, the conversation
-/// run by `Engine::chat` (which restores from the prompt cache) or, after `--load-session`,
-/// continued with `Engine::send`.
+/// Session snapshots and the prompt cache belong to generation. Catch conflicting modes
+/// before resolving a repository or loading weights.
+fn validate_session(args: &Args) -> Result<()> {
+    for (enabled, option) in [
+        (args.print_prompt, "--print-prompt"),
+        (args.dump_logits.is_some(), "--dump-logits"),
+        (args.dump_mm.is_some(), "--dump-mm"),
+        (args.save_quantized.is_some(), "--save-quantized"),
+        (args.download_only, "--download-only"),
+        (args.stream_trace, "--stream-trace"),
+        (args.iv.make_direction.is_some(), "--make-direction"),
+        (args.iv.capture.is_some(), "--capture-activations"),
+        (args.embed || args.similarity, "--embed / --similarity"),
+        (
+            args.decide.is_some() || args.decide_json.is_some() || args.decision_from.is_some(),
+            "--decide / --decide-json / --decision-from",
+        ),
+        (args.systemone.is_some(), "--systemone"),
+        (cellgemma_cli::wants(args), "CellGemma prediction"),
+        (args.transcribe.is_some(), "--transcribe"),
+        (args.speak.is_some() || args.speak_file.is_some(), "--speak / --speak-file"),
+        (
+            args.decode_tokens.is_some() || args.snac_encode.is_some() || args.decode_codes.is_some(),
+            "audio codec commands",
+        ),
+        (args.generate_image.is_some(), "--generate-image"),
+        (args.moss.preset.is_some(), "--preset"),
+        (args.output.is_some(), "--output"),
+    ] {
+        if enabled {
+            bail!("{option} cannot be combined with --prompt-cache, --save-session or --load-session");
+        }
+    }
+    if args.raw && (args.chat || args.tools || args.think || args.system.is_some() || !mm_request(args).is_empty()) {
+        bail!("--raw sessions take plain text only. Remove --chat, --tools, --think, --system and media attachments");
+    }
+    if args.load_session.is_some() && (args.system.is_some() || args.no_system) {
+        bail!("--load-session keeps the saved system prompt. Remove --system or --no-system");
+    }
+    if args.load_session.is_some() && args.prompt_cache.is_some() {
+        bail!("--load-session continues an explicit snapshot. Remove --prompt-cache to use it");
+    }
+    Ok(())
+}
+
+/// Text generation with session persistence. A fresh prompt can restore a cached prefix.
+/// An explicitly loaded session instead continues from its last token.
 fn run_session(args: &Args) -> Result<()> {
-    use oxinfer::engine::{ChatConfig, Engine, EngineOptions, Message, SamplingParams, SystemPrompt};
+    use oxinfer::engine::{Attachments, ChatConfig, Engine, EngineOptions, Message, SamplingParams, StreamMode, SystemPrompt};
     let mut opts = EngineOptions::default();
+    opts.kv_cache = args.kv_cache;
+    opts.mmproj = args.mmproj.clone();
+    opts.memory_limit = args.memory_limit_gb.map(|gb| (gb * 1e9) as u64);
+    if let Some(units) = &args.coreml_units {
+        opts.set("coreml_units", units)?;
+    }
+    if let Some(prefill) = &args.coreml_prefill {
+        opts.set("coreml_prefill", prefill)?;
+    }
+    if args.stream {
+        opts.stream_mode = StreamMode::On;
+        opts.stream = Some(stream_options(args));
+    } else if args.no_stream {
+        opts.stream_mode = StreamMode::Off;
+    }
+    if let Some(cost) = args.mtp_cost {
+        opts.mtp_cost = cost;
+    }
+    opts.interventions = args.iv.spec()?;
+    if opts.interventions.is_some() {
+        if args.save_session.is_some() || args.load_session.is_some() {
+            bail!("interventions cannot be combined with --save-session or --load-session");
+        }
+        eprintln!("[interventions active, bypassing prompt cache]");
+    }
     opts.quant = args.quant;
     opts.mmap = args.mmap;
     opts.preload = args.preload;
@@ -1918,7 +1995,9 @@ fn run_session(args: &Args) -> Result<()> {
     opts.lookup_min_match = args.lookup_min_match;
     opts.lookup_memory = args.lookup_memory;
     opts.lookup_fixed = args.lookup_fixed;
-    if let Some(p) = &args.prompt_cache {
+    if let Some(p) = &args.prompt_cache
+        && opts.interventions.is_none()
+    {
         opts.set("prompt_cache", p)?;
     }
     opts.prompt_cache_gb = args.prompt_cache_gb;
@@ -1930,6 +2009,9 @@ fn run_session(args: &Args) -> Result<()> {
     opts.router_mode = args.router_mode.clone();
     opts.cold_cache_mb = args.cold_cache_mb;
     let mut e = Engine::load(&args.model.to_string_lossy(), &opts)?;
+    if let Some(text) = &args.iv.calibrate_text {
+        e.calibrate(text)?;
+    }
     let info = e.info().clone();
     eprintln!(
         "[{} {} ({}, {}) on {}, loaded in {:.1}s, speculative {:?}]",
@@ -1950,6 +2032,7 @@ fn run_session(args: &Args) -> Result<()> {
         (Some(s), _) => SystemPrompt::Text(s.clone()),
         _ => SystemPrompt::Default,
     };
+    c.tools = tool_specs(args);
     c.think = args.think;
     c.max_tokens = args.max_tokens;
     c.no_repeat_ngram = args.no_repeat_ngram;
@@ -1973,38 +2056,83 @@ fn run_session(args: &Args) -> Result<()> {
         None => false,
     };
     let mut messages: Vec<Message> = Vec::new();
-    let turn = |e: &mut Engine, text: &str, messages: &mut Vec<Message>| -> Result<()> {
+    let mut media = Attachments::default();
+    media.images = args.images.clone();
+    media.audios = args.audios.clone();
+    media.videos = args.videos.clone();
+    media.video = args.video.clone();
+    media.max_soft_tokens = args.max_soft_tokens;
+    let mut turn = |e: &mut Engine, text: &str| -> Result<()> {
         let mut out = std::io::stdout();
         let mut print = |d: &oxinfer::engine::Delta| {
             let _ = out.write_all(d.text.as_bytes());
             let _ = out.flush();
             Flow::Continue
         };
-        let reply = if loaded {
-            e.send(text, &mut print)?
-        } else {
-            messages.push(Message::user(text));
-            e.chat(messages, &mut print)?
-        };
-        println!();
-        messages.push(Message::assistant(reply.text.clone()));
-        let s = &reply.stats;
-        report(s.prompt_tokens, s.prefill_secs, s.generated_tokens, s.decode_secs);
-        if s.cached_tokens > 0 {
-            eprintln!(
-                "[{} prompt tokens reused ({} restored from the prompt cache in {:.3}s)]",
-                s.cached_tokens, s.restored_tokens, s.restore_secs
-            );
+        // The command line's attachments belong to the first user turn.
+        let media = std::mem::take(&mut media);
+        let mut base = if loaded { e.context_len() } else { 0 };
+        if args.profile {
+            prof::reset();
         }
-        if s.drafted > 0 {
-            eprintln!(
-                "[speculative: {} forwards, {:.2} tok/forward, drafts accepted {}/{} = {:.0}%]",
-                s.forwards,
-                s.tokens_per_forward(),
-                s.accepted,
-                s.drafted,
-                100.0 * s.acceptance()
-            );
+        let mut reply = match (args.raw, loaded) {
+            (true, true) => e.complete(text, &mut print)?,
+            (true, false) => e.complete_cached(text, &mut print)?,
+            (false, true) => e.send_with_media(text, &media, &mut print)?,
+            (false, false) => {
+                messages.push(Message::user(text).with_media(media));
+                e.chat(&messages, &mut print)?
+            }
+        };
+        for round in 0..=5 {
+            println!();
+            let s = &reply.stats;
+            report(s.prompt_tokens, s.prefill_secs, s.generated_tokens, s.decode_secs);
+            if args.show_tokens {
+                if let Some(ids) = e.session_tokens().get(base..base + s.cached_tokens + s.prompt_tokens) {
+                    eprintln!("[prompt ids ({}): {ids:?}]", ids.len());
+                }
+                eprintln!("[output ids: {:?}]", reply.tokens);
+            }
+            if args.profile {
+                prof::report(s.prefill_secs + s.decode_secs, s.prompt_tokens + s.generated_tokens);
+            }
+            if opts.interventions.is_some() {
+                intervene_cli::print_feature_rows(&e.sae_features(), e.tokenizer(), e.session_tokens());
+            }
+            if s.cached_tokens > 0 {
+                eprintln!(
+                    "[{} prompt tokens reused ({} restored from the prompt cache in {:.3}s)]",
+                    s.cached_tokens, s.restored_tokens, s.restore_secs
+                );
+            }
+            if s.drafted > 0 {
+                eprintln!(
+                    "[speculative: {} forwards, {:.2} tok/forward, drafts accepted {}/{} = {:.0}%]",
+                    s.forwards,
+                    s.tokens_per_forward(),
+                    s.accepted,
+                    s.drafted,
+                    100.0 * s.acceptance()
+                );
+            }
+            if !loaded && !args.raw {
+                messages.push(Message::assistant(reply.text).with_tool_calls(reply.tool_calls.clone()));
+            }
+            if reply.tool_calls.is_empty() || round == 5 {
+                break;
+            }
+            let results = run_tools(&reply.tool_calls);
+            if args.profile {
+                prof::reset();
+            }
+            reply = if loaded {
+                base = e.context_len();
+                e.send_tool_results(&results, &mut print)?
+            } else {
+                messages.extend(results.into_iter().map(|r| Message::tool(r.name, r.content)));
+                e.chat(&messages, &mut print)?
+            };
         }
         let t = Instant::now();
         if e.flush_prompt_cache()? {
@@ -2013,6 +2141,9 @@ fn run_session(args: &Args) -> Result<()> {
         Ok(())
     };
     if args.chat {
+        if let Some(prompt) = &args.prompt {
+            turn(&mut e, prompt)?;
+        }
         let stdin = std::io::stdin();
         loop {
             eprint!("> ");
@@ -2022,7 +2153,7 @@ fn run_session(args: &Args) -> Result<()> {
             }
             let line = line.trim_end_matches(['\n', '\r']);
             if !line.trim().is_empty() {
-                turn(&mut e, line, &mut messages)?;
+                turn(&mut e, line)?;
             }
         }
     } else {
@@ -2034,7 +2165,7 @@ fn run_session(args: &Args) -> Result<()> {
                 s
             }
         };
-        turn(&mut e, &prompt, &mut messages)?;
+        turn(&mut e, &prompt)?;
     }
     if let Some(p) = &args.save_session {
         let t = Instant::now();
@@ -2412,6 +2543,17 @@ fn tool_specs(args: &Args) -> Vec<oxinfer::tools::ToolSpec> {
     if args.tools { oxinfer::tools::builtin_specs() } else { Vec::new() }
 }
 
+fn run_tools(calls: &[oxinfer::tools::ToolCall]) -> Vec<oxinfer::tools::ToolResult> {
+    calls
+        .iter()
+        .map(|c| {
+            let content = oxinfer::tools::run_builtin(c);
+            eprintln!("[tool {}({}) -> {content}]", c.name, serde_json::Value::Object(c.arguments.clone()));
+            oxinfer::tools::ToolResult::new(c.name.clone(), content)
+        })
+        .collect()
+}
+
 /// After a reply, runs the built-in tools it called, feeds the results back and lets the model
 /// continue, for up to 5 rounds. Returns the tokens generated after the last round.
 #[allow(clippy::too_many_arguments)]
@@ -2434,14 +2576,7 @@ fn continue_with_tools<M: oxinfer::dspark::Target>(
         if calls.is_empty() {
             break;
         }
-        let results: Vec<oxinfer::tools::ToolResult> = calls
-            .iter()
-            .map(|c| {
-                let content = oxinfer::tools::run_builtin(c);
-                eprintln!("[tool {}({}) -> {content}]", c.name, serde_json::Value::Object(c.arguments.clone()));
-                oxinfer::tools::ToolResult::new(c.name.clone(), content)
-            })
-            .collect();
+        let results = run_tools(&calls);
         let text = fmt.tool_results(&results, args.think);
         let ids = tok
             .encode(text.as_str(), false)
@@ -3924,12 +4059,7 @@ fn default_draft_tokens(args: &Args) -> usize {
     args.draft_tokens.unwrap_or(if args.stream { 8 } else { 3 })
 }
 
-/// Starts weight streaming for `--stream` (`attach` hooks the model up with the options) and
-/// prints the plan.
-fn start_stream(
-    args: &Args,
-    attach: impl FnOnce(oxinfer::stream::StreamOptions) -> Result<std::sync::Arc<oxinfer::stream::Streamer>>,
-) -> Result<std::sync::Arc<oxinfer::stream::Streamer>> {
+fn stream_options(args: &Args) -> oxinfer::stream::StreamOptions {
     use oxinfer::stream::StreamOptions;
     let mut opts = StreamOptions::default().with_env();
     opts.cache_budget = args.cache_budget_gb.map(|g| (g * 1e9) as u64);
@@ -3952,7 +4082,16 @@ fn start_stream(
     if let Some(n) = args.stream_threads {
         opts.io_threads = n;
     }
-    let s = attach(opts)?;
+    opts
+}
+
+/// Starts weight streaming for `--stream` (`attach` hooks the model up with the options) and
+/// prints the plan.
+fn start_stream(
+    args: &Args,
+    attach: impl FnOnce(oxinfer::stream::StreamOptions) -> Result<std::sync::Arc<oxinfer::stream::Streamer>>,
+) -> Result<std::sync::Arc<oxinfer::stream::Streamer>> {
+    let s = attach(stream_options(args))?;
     let plan = s.plan();
     let o = s.options();
     let resident: Vec<&str> = plan.units.iter().filter(|u| u.2).map(|u| u.0.as_str()).collect();

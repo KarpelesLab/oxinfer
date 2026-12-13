@@ -65,3 +65,75 @@ fn download_only_resolves_deferred_files() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn persistence_preserves_inputs() {
+    let dir = temp("session");
+    oxinfer::qwen::tiny::write_dense(&dir.join("tiny"), false).unwrap();
+    let ask = |prompt: &str, options: &[&str], success| {
+        let mut args = vec![
+            "--model",
+            "tiny",
+            "--device",
+            "cpu",
+            "--threads",
+            "2",
+            "--show-tokens",
+            "--max-tokens",
+            "1",
+            "-p",
+            prompt,
+        ];
+        args.extend_from_slice(options);
+        run(&dir, &args, success)
+    };
+    let ids = |log: &str, what: &str| {
+        log.lines()
+            .find(|line| line.starts_with(what))
+            .unwrap_or_else(|| panic!("missing {what} in {log}"))
+            .to_string()
+    };
+    let plain = ask("abc", &["--raw"], true);
+    let cached = ask("abc", &["--raw", "--prompt-cache", "pc"], true);
+    assert_eq!(ids(&plain, "[prompt ids"), ids(&cached, "[prompt ids"));
+    assert_eq!(ids(&plain, "[output ids"), ids(&cached, "[output ids"));
+    let long = "abc".repeat(40);
+    let cached_raw = ["--raw", "--prompt-cache", "pc"];
+    ask(&long, &cached_raw, true);
+    let restored = ask(&long, &cached_raw, true);
+    assert!(restored.contains("restored from the prompt cache"), "{restored}");
+    let saved = ask("abc", &["--raw", "--save-session", "raw.snap"], true);
+    assert_eq!(ids(&plain, "[prompt ids"), ids(&saved, "[prompt ids"));
+    let resumed = ask("abc", &["--raw", "--load-session", "raw.snap"], true);
+    // A raw continuation adds only the generated token still pending and the prompt.
+    assert!(resumed.contains("[prefill 4 tok"), "{resumed}");
+
+    let tools = ask("abc", &["--tools", "--no-system"], true);
+    let cached_tools = ask("abc", &["--tools", "--no-system", "--prompt-cache", "pc"], true);
+    assert_eq!(ids(&tools, "[prompt ids"), ids(&cached_tools, "[prompt ids"));
+    let edit = "0:1,add=50,positions=prompt";
+    let edited = ask("abc", &["--raw", "--neuron-edit", edit], true);
+    let cached_edit = ask("abc", &["--raw", "--neuron-edit", edit, "--prompt-cache", "pc"], true);
+    assert_eq!(ids(&edited, "[output ids"), ids(&cached_edit, "[output ids"));
+    assert!(cached_edit.contains("bypassing prompt cache"));
+
+    ask("abc", &["--save-session", "chat.snap"], true);
+    for opt in [
+        ["--prompt-cache", "pc"],
+        ["--save-session", "out.snap"],
+        ["--load-session", "chat.snap"],
+    ] {
+        let log = ask("abc", &[opt[0], opt[1], "--image", "missing.jpg"], false);
+        assert!(log.contains("vision tower") || log.contains("media"), "{log}");
+    }
+    assert!(!dir.join("out.snap").exists());
+    for flag in ["--tools", "--chat", "--think"] {
+        let log = ask("abc", &["--prompt-cache", "pc", "--raw", flag], false);
+        assert!(log.contains("--raw"), "{log}");
+    }
+    for flag in ["--print-prompt", "--embed", "--stream-trace"] {
+        let log = ask("abc", &["--prompt-cache", "pc", flag], false);
+        assert!(log.contains(flag), "{log}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
