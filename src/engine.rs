@@ -1112,7 +1112,7 @@ pub struct SamplingParams {
     pub top_p: f32,
     pub seed: u64,
     /// Repetition penalty (1 = off; see [`Sampler::repetition_penalty`]) over the tokens the
-    /// sampler has generated since it was set. Not used by MTP speculative decoding.
+    /// sampler has generated since it was set, including accepted speculative tokens.
     pub repetition_penalty: f32,
     /// Min-p (0 = off; see [`Sampler::min_p`]).
     pub min_p: f32,
@@ -3303,7 +3303,6 @@ impl Engine {
         &self.stop
     }
 
-    /// Replaces the sampler (and reseeds it).
     /// The bytes every token adds to decoded text (computed on first use): what
     /// [`TokenLogprob`] entries are shown with, and what constrained decoding reads.
     pub fn token_vocab(&mut self) -> Arc<crate::constrain::Vocab> {
@@ -3320,6 +3319,7 @@ impl Engine {
         }
     }
 
+    /// Replaces and reseeds the sampler.
     pub fn set_sampling(&mut self, s: SamplingParams) {
         self.sampling = s;
         self.sampler = sampler_for(&s);
