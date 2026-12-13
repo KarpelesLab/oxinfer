@@ -632,14 +632,10 @@ pub fn exact_up_to(t: usize) {
 pub fn accept(sampler: &mut Sampler, logits: &[f32], v: usize, drafts: &[u32], stop: &[u32]) -> (Vec<u32>, usize) {
     let mut out = Vec::with_capacity(drafts.len() + 1);
     let mut accepted = 0;
-    let penalty = sampler.repetition_penalty != 1.0;
     for (j, &d) in drafts.iter().enumerate() {
         let p = sampler.dist_of(&logits[j * v..(j + 1) * v], false);
         let t = speculative_accept_dist(sampler, &p, &Dist::point(d), d).unwrap_or(d);
         sampler.commit(t);
-        if penalty {
-            sampler.observe(&[t]);
-        }
         out.push(t);
         if t != d {
             break;

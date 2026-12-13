@@ -241,10 +241,13 @@ impl Sampler {
         self.guide.is_some()
     }
 
-    /// Tells the guide that `token` was chosen from the logits last given to
-    /// [`Sampler::distribution`] (speculative decoding commits tokens it did not get from
-    /// [`Sampler::sample`]). Nothing to do without a guide.
+    /// Records a chosen token for the repetition penalty and the guide. In speculative
+    /// decoding call this for each verified token before computing the next distribution.
+    /// [`Sampler::sample`] already commits its result.
     pub fn commit(&mut self, token: u32) {
+        if self.repetition_penalty != 1.0 {
+            self.observe(&[token]);
+        }
         let Some(g) = &mut self.guide else { return };
         let g = g.get_mut();
         g.draft = None;
@@ -453,8 +456,8 @@ impl Sampler {
     /// The exact distribution `sample` draws from (temperature, top-k, top-p applied), as
     /// `(token, probability)` pairs summing to 1 by decreasing probability (in token order
     /// without a top-k or top-p cut, every token listed); one token with
-    /// probability 1 when greedy. With a guide, the distribution is the filtered one, and the
-    /// token chosen from it must be given to [`Sampler::commit`].
+    /// probability 1 when greedy. With a guide, the distribution is the filtered one.
+    /// Give the chosen token to [`Sampler::commit`] to update the penalty and guide.
     pub fn distribution(&self, logits: &[f32]) -> Vec<(u32, f32)> {
         self.dist(logits, false)
     }
@@ -530,13 +533,9 @@ impl Sampler {
         dist.last().map_or(0, |d| d.0)
     }
 
-    /// Draws a token from `logits` (all tokens of the vocabulary). With a repetition penalty,
-    /// the token is recorded as seen; with a guide, it is committed.
+    /// Draws and commits a token from `logits` (all tokens of the vocabulary).
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
         let id = self.sample_inner(logits);
-        if self.repetition_penalty != 1.0 {
-            self.observe(&[id]);
-        }
         self.commit(id);
         id
     }
@@ -1109,6 +1108,13 @@ mod tests {
         assert_eq!(l, vec![0.5, 1.5, 1.0, -2.0]);
         s.clear_history();
         assert_eq!(s.sample(&logits), 1);
+        // An unverified draft must not affect the target distribution. Each committed
+        // token, including a replacement for a rejected draft, affects the next one.
+        s.clear_history();
+        s.draft_commit(1);
+        assert_eq!(s.distribution(&logits)[0].0, 1);
+        s.commit(1);
+        assert_eq!(s.distribution(&logits)[0].0, 2);
     }
 
     /// Allows the tokens of a list, one position after the other.

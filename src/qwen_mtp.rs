@@ -1790,6 +1790,39 @@ pub fn speculative_accept_dist(sampler: &mut Sampler, p: &Dist, q: &Dist, d: u32
 mod tests {
     use super::*;
 
+    #[test]
+    fn speculative_repetition_penalty_matches_plain_decoding() {
+        use crate::engine::{Engine, EngineOptions, Flow};
+        let dir = std::env::temp_dir().join(format!("oxinfer-draft-penalty-{}", std::process::id()));
+        let draft = dir.join("dspark");
+        crate::qwen::tiny::write(&dir, false, true).unwrap();
+        crate::qwen::tiny::write_draft(&draft, 2).unwrap();
+        let run = |mtp: bool, dspark: bool, penalty: f32| {
+            let mut opts = EngineOptions::default();
+            opts.set("device", "cpu").unwrap();
+            opts.lookup = Some(false);
+            opts.fast_verify = false;
+            opts.mtp_fixed = true;
+            opts.draft_tokens = Some(2);
+            opts.mtp = mtp;
+            opts.draft = dspark.then(|| draft.display().to_string());
+            let mut e = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+            let mut sampling = e.sampling();
+            sampling.repetition_penalty = penalty;
+            sampling.temperature = 0.0;
+            e.set_sampling(sampling);
+            e.config_mut().max_tokens = 32;
+            let reply = e.complete("abc", &mut |_| Flow::Continue).unwrap();
+            assert_eq!(reply.stats.drafted > 0, mtp || dspark);
+            reply.tokens
+        };
+        let plain = run(false, false, 2.0);
+        assert_ne!(plain, run(false, false, 1.0), "the fixture must exercise the penalty");
+        assert_eq!(plain, run(true, false, 2.0), "MTP");
+        assert_eq!(plain, run(false, true, 2.0), "DSpark");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// [`speculative_accept_dist`] with dense distributions (the whole vocabulary) keeps the
     /// target's: a dense draft, a point draft and a draft of pairs.
     #[test]
