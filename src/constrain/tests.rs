@@ -466,6 +466,27 @@ fn forced_calls_need_tools_a_syntax_and_a_supported_schema() {
     assert!(err(ToolChoice::Required, &[], Some(ToolSyntax::QwenJson)).contains("no tools"));
     assert!(err(ToolChoice::Required, &tools, None).contains("no tool calling"));
     assert!(err(ToolChoice::Function("x".into()), &tools, Some(ToolSyntax::QwenJson)).contains("not among the tools"));
+    let fixed = [ToolSpec {
+        name: "weather".into(),
+        description: String::new(),
+        parameters: json!({"type": "object", "const": {"city": "Paris"}}),
+    }];
+    let c = compile(&v, &ResponseFormat::Text, &ToolChoice::Required, &fixed, Some(ToolSyntax::QwenJson))
+        .unwrap()
+        .unwrap();
+    let c = Arc::new(c);
+    assert_eq!(
+        call_accepts(
+            &c,
+            "<tool_call>\n{\"name\": \"weather\", \"arguments\": {\"city\":\"Paris\"}}\n</tool_call>"
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        call_accepts(&c, "<tool_call>\n{\"name\": \"weather\", \"arguments\": {}}\n</tool_call>"),
+        None
+    );
+    assert!(err(ToolChoice::Required, &fixed, Some(ToolSyntax::QwenXml)).contains("enum or const"));
     let odd = [ToolSpec {
         name: "odd".into(),
         description: String::new(),

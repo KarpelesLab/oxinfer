@@ -1425,7 +1425,7 @@ The supported schema subset is the one of OpenAI's strict structured outputs:
 | `type` | `object`, `array`, `string`, `number`, `integer`, `boolean`, `null`, or a list of them |
 | `properties`, `required`, `additionalProperties` | keys are written in the schema's order; properties that are not required may be left out; `additionalProperties: false` (also assumed next to `properties`); an object without `properties` takes any keys, with values of `additionalProperties` when that is a schema |
 | `items`, `minItems`, `maxItems` | bounds up to 10 000 |
-| `enum`, `const` | any JSON values |
+| `enum`, `const` | any JSON values satisfying the other constraints on the same schema node. If none qualify the request returns 400. |
 | `anyOf` | |
 | `$ref`, `$defs` / `definitions` | references inside the schema (`#`, `#/$defs/...`), recursion included |
 | `title`, `description`, `default`, `examples`, `format`, `$schema`, `$id`, `$comment`, `deprecated`, `readOnly`, `writeOnly` | constrain nothing (string formats are not enforced) |

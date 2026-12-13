@@ -508,6 +508,9 @@ impl Builder<'_> {
         let bare = self.bare();
         let mut c = Compiler::new(&mut self.g, &mut self.prims, &tool.parameters, &Dialect::Json);
         let o = c.object_schema(&tool.parameters, "#")?;
+        if o.contains_key("enum") || o.contains_key("const") {
+            bail!("this tool syntax cannot constrain the entire argument object with enum or const");
+        }
         let Ok(props) = Compiler::properties(o, "#")? else {
             return Ok(None);
         };

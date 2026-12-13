@@ -377,6 +377,7 @@ impl<'a> Compiler<'a> {
     pub fn resolve(&self, mut s: &'a Value, path: &str) -> Result<&'a Value> {
         for _ in 0..32 {
             let Some(r) = s.get("$ref") else { return Ok(s) };
+            self.keywords(s, path)?;
             s = self.target(r, path)?;
         }
         bail!("{path}: $ref chain too long")
@@ -455,20 +456,101 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// The members of `enum` (of the schema's types) or `const`.
-    fn choices<'v>(o: &'v Map<String, Value>, path: &str) -> Result<Option<Vec<&'v Value>>> {
-        if let Some(c) = o.get("const") {
-            return Ok(Some(vec![c]));
+    /// A literal must satisfy the same constraints as a generated value. Compare the parsed
+    /// values so that object key order and the output dialect do not affect membership.
+    fn accepts(&self, s: &Value, v: &Value, path: &str, depth: usize) -> Result<bool> {
+        if depth > 32 {
+            bail!("{path}: the schema refers to itself without a value in between");
         }
-        let Some(e) = o.get("enum") else { return Ok(None) };
-        let e = e.as_array().with_context(|| format!("{path}: enum must be an array"))?;
+        let Some(o) = self.keywords(s, path)? else { return Ok(true) };
+        if let Some(r) = o.get("$ref") {
+            return self.accepts(self.target(r, path)?, v, path, depth + 1);
+        }
+        if let Some(Value::Array(branches)) = o.get("anyOf") {
+            for b in branches {
+                if self.accepts(b, v, path, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if o.get("const").is_some_and(|c| c != v) || o.get("enum").and_then(Value::as_array).is_some_and(|e| !e.contains(v)) {
+            return Ok(false);
+        }
+        self.accepts_type(o, v, path)
+    }
+
+    fn accepts_type(&self, o: &Map<String, Value>, v: &Value, path: &str) -> Result<bool> {
+        if Self::types(o, path)?.is_some_and(|ts| !ts.iter().any(|t| is_type(v, t))) {
+            return Ok(false);
+        }
+        if let Value::Array(a) = v {
+            let (min, max) = Self::bounds(o, path)?;
+            if a.len() < min || max.is_some_and(|m| a.len() > m) {
+                return Ok(false);
+            }
+            if let Some(item) = o.get("items") {
+                for x in a {
+                    if !self.accepts(item, x, path, 0)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        if let Value::Object(obj) = v {
+            match Self::properties(o, path)? {
+                Ok(props) => {
+                    let mut matched = 0;
+                    for (k, prop, required) in props {
+                        if let Some(x) = obj.get(k) {
+                            if !self.accepts(prop, x, path, 0)? {
+                                return Ok(false);
+                            }
+                            matched += 1;
+                        } else if required {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(matched == obj.len());
+                }
+                Err(Some(additional)) => {
+                    for x in obj.values() {
+                        if !self.accepts(additional, x, path, 0)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Err(None) => {}
+            }
+        }
+        Ok(true)
+    }
+
+    /// Filter a finite set before emitting literal alternatives. Compile any structural
+    /// siblings too, so even an optional property absent from every literal is checked.
+    fn choices<'v>(&mut self, o: &'v Map<String, Value>, path: &str) -> Result<Option<Vec<&'v Value>>> {
+        let candidates = match (o.get("enum"), o.get("const")) {
+            (None, None) => return Ok(None),
+            (None, Some(c)) => std::slice::from_ref(c),
+            (Some(e), _) => e.as_array().with_context(|| format!("{path}: enum must be an array"))?.as_slice(),
+        };
         let types = Self::types(o, path)?;
-        let vals: Vec<&Value> = e
-            .iter()
-            .filter(|v| types.as_ref().is_none_or(|ts| ts.iter().any(|t| is_type(v, t))))
-            .collect();
+        if let Some(ts) = types {
+            if ts.contains(&"object") {
+                self.object(o, path)?;
+            }
+            if ts.contains(&"array") {
+                self.array_of(o, path)?;
+            }
+        }
+        let mut vals = Vec::new();
+        for v in candidates {
+            if o.get("const").is_none_or(|c| c == v) && self.accepts_type(o, v, path)? {
+                vals.push(v);
+            }
+        }
         if vals.is_empty() {
-            bail!("{path}: enum has no value of the schema's type");
+            bail!("{path}: no enum or const value satisfies the schema");
         }
         Ok(Some(vals))
     }
@@ -480,7 +562,7 @@ impl<'a> Compiler<'a> {
             let ptr = r.as_str().with_context(|| format!("{path}: $ref must be a string"))?;
             return self.reference(ptr, path);
         }
-        if let Some(vals) = Self::choices(o, path)? {
+        if let Some(vals) = self.choices(o, path)? {
             let alts = vals.into_iter().map(|v| self.literal(v)).collect();
             return Ok(self.g.rule(alts));
         }
@@ -516,7 +598,7 @@ impl<'a> Compiler<'a> {
         Ok(self.g.rule(alts))
     }
 
-    fn array_of(&mut self, o: &Map<String, Value>, path: &str) -> Result<RuleId> {
+    fn bounds(o: &Map<String, Value>, path: &str) -> Result<(usize, Option<usize>)> {
         let count = |k: &str| -> Result<Option<usize>> {
             match o.get(k) {
                 None => Ok(None),
@@ -531,6 +613,11 @@ impl<'a> Compiler<'a> {
         if max.is_some_and(|m| m < min) {
             bail!("{path}: maxItems is below minItems");
         }
+        Ok((min, max))
+    }
+
+    fn array_of(&mut self, o: &Map<String, Value>, path: &str) -> Result<RuleId> {
+        let (min, max) = Self::bounds(o, path)?;
         let item = match o.get("items") {
             Some(s) => self.node(s, &format!("{path}/items"))?,
             None => self.any(),
@@ -591,6 +678,9 @@ impl<'a> Compiler<'a> {
     /// The rule of the object schema `s` (see [`Compiler::object_schema`]).
     pub fn object_value(&mut self, s: &'a Value, path: &str) -> Result<RuleId> {
         let o = self.object_schema(s, path)?;
+        if o.contains_key("enum") || o.contains_key("const") {
+            return self.node(s, path);
+        }
         self.object(o, path)
     }
 
@@ -660,7 +750,7 @@ impl<'a> Compiler<'a> {
             return Ok((vec![vec![Sym::Rule(bare)]], vec![vec![Sym::Rule(self.any())]]));
         };
         let (mut text, mut json) = (Vec::new(), Vec::new());
-        if let Some(vals) = Self::choices(o, path)? {
+        if let Some(vals) = self.choices(o, path)? {
             for v in vals {
                 match v {
                     Value::String(t) => text.push(self.g.lit(t.as_bytes())),
@@ -861,6 +951,38 @@ mod tests {
         );
         check_sets(json!(true), &["1", r#"{"a":[]}"#, "null"], &["{", "nul"]);
         check_sets(json!({"description": "anything", "format": "x"}), &["[1]", r#""s""#], &["]"]);
+    }
+
+    #[test]
+    fn literals_must_satisfy_all_sibling_constraints() {
+        check_sets(
+            json!({"type": "array", "minItems": 1, "maxItems": 1, "items": {"type":"integer"}, "enum":[[], [1], [2,3], ["x"]]}),
+            &["[1]"],
+            &["[]", "[2,3]", r#"["x"]"#, "[2]"],
+        );
+        check_sets(
+            json!({"enum":[{"x": 1}, {"x": "2"}, {}, {"x": 1, "y": 3}], "properties":{"x":{"type":"integer"}}, "required":["x"]}),
+            &[r#"{"x":1}"#],
+            &[r#"{"x":"2"}"#, "{}", r#"{"x":1,"y":3}"#],
+        );
+        check_sets(
+            json!({"$defs":{"n":{"anyOf":[{"type":"integer"}, {"const":null}]}},
+                   "additionalProperties":{"$ref":"#/$defs/n"}, "enum":[{"x":1,"y":null},{"x":"1"}]}),
+            &[r#"{"x":1,"y":null}"#],
+            &[r#"{"x":"1"}"#],
+        );
+        check_sets(json!({"const":"a","enum":["a","b"]}), &[r#""a""#], &[r#""b""#]);
+        for schema in [
+            json!({"type":"integer", "const":"abc"}),
+            json!({"type":"widget", "const":1}),
+            json!({"enum":[1], "const":2}),
+            json!({"const":[], "minItems":1}),
+            json!({"const":{}, "properties":{"x":{"minimum":1}}}),
+            json!({"const":[1], "items":{"enum":[2]}}),
+            json!({"const":[1], "items":{"$ref":"#"}}),
+        ] {
+            assert!(check(&schema).is_err(), "{schema}");
+        }
     }
 
     #[test]
