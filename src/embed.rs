@@ -78,9 +78,16 @@ impl Dense {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Embedding {
+    /// Token count actually evaluated, including the prompt and model-specific special tokens.
+    pub prompt_tokens: usize,
     pub dense: Vec<f32>,
     pub sparse: Option<Vec<(u32, f32)>>,
     pub colbert: Option<Vec<Vec<f32>>>,
+}
+
+enum Input<'a> {
+    Text(&'a str),
+    Tokens(&'a [u32]),
 }
 
 impl Embedding {
@@ -503,6 +510,7 @@ impl<'a> Embedder<'a> {
             l2_normalize(&mut v);
         }
         Ok(Embedding {
+            prompt_tokens: ids.len(),
             dense: v,
             sparse: None,
             colbert: None,
@@ -518,6 +526,26 @@ impl<'a> Embedder<'a> {
     /// size (stella) uses the head of that size; any other model truncates the vector to its
     /// first `dim` values and renormalizes (Matryoshka, [`Embedding::truncate`]).
     pub fn embed_dim(&self, text: &str, prompt_name: Option<&str>, dim: Option<usize>) -> Result<Embedding> {
+        self.embed_input(Input::Text(text), prompt_name, dim)
+    }
+
+    /// Like [`Self::embed_dim`] with token IDs in place of text. The model's named prompt,
+    /// truncation and special-token template still apply. Input tokens are never re-tokenized.
+    pub fn embed_ids(&self, ids: &[u32], prompt_name: Option<&str>, dim: Option<usize>) -> Result<Embedding> {
+        let vocab_size = match &self.backbone {
+            Backbone::Gemma(m) => m.cfg.vocab_size,
+            Backbone::Gemma2(m) => m.cfg.vocab_size,
+            Backbone::Qwen(m) => m.cfg.vocab_size,
+            Backbone::Bert(m) => m.cfg.vocab_size,
+            Backbone::Mpnet(m) => m.cfg.vocab_size,
+            Backbone::Nomic(m) => m.vocab_size,
+            Backbone::ModernBert(m) => m.cfg.vocab_size,
+        };
+        self.tok.validate_ids(ids, vocab_size)?;
+        self.embed_input(Input::Tokens(ids), prompt_name, dim)
+    }
+
+    fn embed_input(&self, input: Input<'_>, prompt_name: Option<&str>, dim: Option<usize>) -> Result<Embedding> {
         let head = match dim {
             Some(d) if !self.heads.is_empty() && d != self.dim() => {
                 let Some((n_out, path, cell)) = self.heads.iter().find(|h| h.0 == d) else {
@@ -538,7 +566,7 @@ impl<'a> Embedder<'a> {
             }
             _ => None,
         };
-        let mut e = self.embed_head(text, prompt_name, head)?;
+        let mut e = self.embed_head(input, prompt_name, head)?;
         if let Some(d) = dim
             && d != e.dense.len()
         {
@@ -547,16 +575,27 @@ impl<'a> Embedder<'a> {
         Ok(e)
     }
 
-    /// Embeds `text`; `head` replaces the last dense module.
-    fn embed_head(&self, text: &str, prompt_name: Option<&str>, head: Option<&Dense>) -> Result<Embedding> {
+    /// Embeds `input` with `head` replacing the last dense module.
+    fn embed_head(&self, input: Input<'_>, prompt_name: Option<&str>, head: Option<&Dense>) -> Result<Embedding> {
         let name = prompt_name.or(self.default_prompt.as_deref());
         let prompt = match name {
             Some(n) => self.prompt(n).with_context(|| format!("the model has no prompt named {n}"))?,
             None => "",
         };
-        let full = format!("{prompt}{text}");
-        let enc = self.tok.encode(full.as_str(), true).map_err(|e| anyhow!("encode: {e}"))?;
-        let mut ids: Vec<u32> = enc.get_ids().to_vec();
+        let enc = match input {
+            Input::Text(text) => self.tok.encode(format!("{prompt}{text}").as_str(), true),
+            Input::Tokens(ids) => {
+                let mut full = if prompt.is_empty() {
+                    Vec::new()
+                } else {
+                    self.tok.encode(prompt, false).map_err(|e| anyhow!("encode prompt: {e}"))?.ids
+                };
+                full.extend_from_slice(ids);
+                self.tok.encode_ids(full)
+            }
+        }
+        .map_err(|e| anyhow!("encode: {e}"))?;
+        let mut ids = enc.ids;
         if let Some(eos) = self.append {
             // As the template would: the text is cut to leave room for the token.
             ids.truncate(self.max_len.saturating_sub(1));
@@ -643,7 +682,12 @@ impl<'a> Embedder<'a> {
                 })
                 .collect()
         });
-        Ok(Embedding { dense: v, sparse, colbert })
+        Ok(Embedding {
+            prompt_tokens: t,
+            dense: v,
+            sparse,
+            colbert,
+        })
     }
 }
 

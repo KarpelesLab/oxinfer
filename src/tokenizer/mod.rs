@@ -907,6 +907,19 @@ impl Tokenizer {
         }
     }
 
+    /// Caller-supplied IDs must exist in the tokenizer and fit the model's embedding table.
+    pub(crate) fn validate_ids(&self, ids: &[u32], vocab_size: usize) -> Result<()> {
+        if ids.is_empty() {
+            bail!("empty token input");
+        }
+        for &id in ids {
+            if id as usize >= vocab_size || self.token_str(id).is_none() {
+                bail!("unknown token id {id}");
+            }
+        }
+        Ok(())
+    }
+
     /// The vocabulary size: the model's, plus the added tokens it does not already contain.
     pub fn get_vocab_size(&self, with_added_tokens: bool) -> usize {
         let base = self.model.vocab_size();
@@ -1083,8 +1096,17 @@ impl Tokenizer {
             EncodeInput::Single(a) => (a, None),
             EncodeInput::Dual(a, b) => (a, Some(b)),
         };
-        let mut encoding = self.encode_sequence(&a, 0)?;
-        let mut pair = b.map(|b| self.encode_sequence(&b, 1)).transpose()?;
+        let encoding = self.encode_sequence(&a, 0)?;
+        let pair = b.map(|b| self.encode_sequence(&b, 1)).transpose()?;
+        self.finish_encoding(encoding, pair, add_special_tokens)
+    }
+
+    /// Apply the model's template, truncation and padding to an already tokenized sequence.
+    pub(crate) fn encode_ids(&self, ids: Vec<u32>) -> Result<Encoding> {
+        self.finish_encoding(Encoding::new(ids, 0), None, true)
+    }
+
+    fn finish_encoding(&self, mut encoding: Encoding, mut pair: Option<Encoding>, add_special_tokens: bool) -> Result<Encoding> {
         if let Some(t) = &self.truncation {
             let added = match &self.post_processor {
                 Some(p) if add_special_tokens => p.added_tokens(pair.is_some()),

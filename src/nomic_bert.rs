@@ -160,6 +160,7 @@ struct NomicLayer<'a> {
 pub struct NomicBertModel<'a> {
     pub cfg: NomicBertConfig,
     pub quant: Quant,
+    pub(crate) vocab_size: usize,
     word: Table<'a>,
     /// Learned absolute positions, when the model has no rotary embeddings.
     pos: Option<(Table<'a>, usize)>,
@@ -214,6 +215,7 @@ impl<'a> NomicBertModel<'a> {
         Ok(Self {
             cfg,
             quant,
+            vocab_size: rows(&wname),
             word,
             pos,
             token_type,

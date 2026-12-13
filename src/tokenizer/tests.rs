@@ -20,6 +20,10 @@ fn byte_level_bpe_with_added_tokens() {
     assert_eq!(t.decode(e.get_ids(), true).unwrap(), "ab aba");
     assert_eq!(t.token_to_id("<|end|>"), Some(6));
     assert_eq!(t.get_vocab_size(true), 7);
+    t.validate_ids(&[0, 6], 7).unwrap();
+    assert!(t.validate_ids(&[], 7).is_err());
+    assert!(t.validate_ids(&[6], 6).is_err());
+    assert!(t.validate_ids(&[7], 8).is_err());
 }
 
 #[test]
@@ -33,6 +37,7 @@ fn template_post_processor_and_truncation() {
         "model": {"type": "WordLevel", "vocab": {"<s>": 0, "</s>": 1, "<unk>": 2, "x": 3, "y": 4}, "unk_token": "<unk>"}
     }"#);
     let e = t.encode("x y z", true).unwrap();
+    assert_eq!(t.encode_ids(vec![3, 4, 2]).unwrap(), e);
     assert_eq!(e.get_ids(), [0, 3, 4, 2, 1]);
     assert_eq!(e.get_special_tokens_mask(), [1, 0, 0, 0, 1]);
     t.with_truncation(Some(TruncationParams {
@@ -41,6 +46,7 @@ fn template_post_processor_and_truncation() {
     }))
     .unwrap();
     assert_eq!(t.encode("x y z", true).unwrap().get_ids(), [0, 3, 4, 1]);
+    assert_eq!(t.encode_ids(vec![3, 4, 2]).unwrap().get_ids(), [0, 3, 4, 1]);
     assert_eq!(t.encode("x y z", false).unwrap().get_ids(), [3, 4, 2]);
 }
 
