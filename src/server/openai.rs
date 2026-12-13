@@ -82,6 +82,24 @@ fn num(v: &Value, k: &'static str) -> ApiResult<Option<f64>> {
     }
 }
 
+/// Count parameters are integers. Going through f64 would round large values and truncate fractions.
+fn count(v: &Value, k: &'static str) -> ApiResult<Option<usize>> {
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(n) => n
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| ApiError::bad(format!("{k} must be a non-negative integer")).param(k)),
+    }
+}
+
+/// The sampler maps seed 0 to 1. Advance from its actual first state, skipping 0 even at wraparound.
+fn choice_seed(seed: u64, choice: usize) -> u64 {
+    let (state, wrapped) = seed.max(1).overflowing_add(choice as u64);
+    state + u64::from(wrapped)
+}
+
 fn string<'a>(v: &'a Value, k: &'static str) -> ApiResult<Option<&'a str>> {
     match v.get(k) {
         None | Some(Value::Null) => Ok(None),
@@ -113,7 +131,7 @@ impl Gen {
         if stop.len() > 16 || stop.iter().any(String::is_empty) {
             return Err(ApiError::bad("stop: at most 16 non-empty sequences").param("stop"));
         }
-        let n = num(v, "n")?.unwrap_or(1.0) as usize;
+        let n = count(v, "n")?.unwrap_or(1);
         if !(1..=max_n).contains(&n) {
             return Err(ApiError::bad(format!("n must be between 1 and {max_n}")).param("n"));
         }
@@ -131,18 +149,19 @@ impl Gen {
             },
             Some(_) => return Err(ApiError::bad("logprobs must be a boolean (chat) or a count (completions)").param("logprobs")),
         };
-        let logprobs = match num(v, "top_logprobs")? {
+        let logprobs = match count(v, "top_logprobs")? {
             None => logprobs,
-            Some(t) if !(0.0..=20.0).contains(&t) => {
+            Some(t) if t > 20 => {
                 return Err(ApiError::bad("top_logprobs must be between 0 and 20").param("top_logprobs"));
             }
             Some(_) if logprobs.is_none() => return Err(ApiError::bad("top_logprobs requires logprobs to be true").param("top_logprobs")),
-            Some(t) => Some(t as usize),
+            Some(t) => Some(t),
         };
-        let max_tokens = num(v, "max_completion_tokens")?.or(num(v, "max_tokens")?);
-        if max_tokens.is_some_and(|m| m < 1.0) {
-            return Err(ApiError::bad("max_tokens must be at least 1").param("max_tokens"));
-        }
+        let limit = |key| match count(v, key)? {
+            Some(0) => Err(ApiError::bad(format!("{key} must be at least 1")).param(key)),
+            n => Ok(n),
+        };
+        let max_tokens = limit("max_completion_tokens")?.or(limit("max_tokens")?);
         let temperature = num(v, "temperature")?;
         if temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
             return Err(ApiError::bad("temperature must be between 0 and 2").param("temperature"));
@@ -155,25 +174,25 @@ impl Gen {
         if min_p.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
             return Err(ApiError::bad("min_p must be between 0 and 1").param("min_p"));
         }
-        let no_repeat_ngram = match num(v, "no_repeat_ngram_size")? {
-            None => None,
-            Some(n) if n >= 0.0 && n.fract() == 0.0 && n <= 1e6 => Some(n as usize),
-            Some(_) => {
-                return Err(ApiError::bad("no_repeat_ngram_size must be a non-negative integer").param("no_repeat_ngram_size"));
-            }
-        };
+        let no_repeat_ngram = count(v, "no_repeat_ngram_size")?;
+        if no_repeat_ngram.is_some_and(|n| n > 1_000_000) {
+            return Err(ApiError::bad("no_repeat_ngram_size must be at most 1000000").param("no_repeat_ngram_size"));
+        }
         Ok(Self {
             temperature: temperature.map(|t| t as f32),
             top_p: top_p.map(|p| p as f32),
-            top_k: num(v, "top_k")?.map(|k| k as usize),
+            top_k: count(v, "top_k")?,
             min_p: min_p.map(|p| p as f32),
             repetition_penalty: num(v, "repetition_penalty")?.map(|p| p as f32),
             seed: match v.get("seed") {
-                Some(Value::Number(n)) => n.as_u64().or_else(|| n.as_i64().map(|i| i as u64)),
                 None | Some(Value::Null) => None,
-                Some(_) => return Err(ApiError::bad("seed must be an integer").param("seed")),
+                Some(n) => Some(
+                    n.as_u64()
+                        .or_else(|| n.as_i64().map(|i| i as u64))
+                        .ok_or_else(|| ApiError::bad("seed must be an integer").param("seed"))?,
+                ),
             },
-            max_tokens: max_tokens.map(|m| m as usize),
+            max_tokens,
             stop,
             n,
             stream,
@@ -790,7 +809,7 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
     let seed = req.params.seed.unwrap_or_else(random_seed);
     let mut out = Vec::new();
     for i in 0..req.params.n {
-        engine.set_sampling(req.params.sampling(&spec, seed.wrapping_add(i as u64)));
+        engine.set_sampling(req.params.sampling(&spec, choice_seed(seed, i)));
         let mut filter = StopFilter::new(&req.params.stop);
         let (mut text, mut thinking) = (String::new(), String::new());
         let mut gone = false;
@@ -1610,7 +1629,7 @@ pub(super) fn completions(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     if string(body, "suffix")?.is_some_and(|s| !s.is_empty()) {
         return Err(ApiError::bad("suffix is not supported").param("suffix"));
     }
-    if num(body, "best_of")?.is_some_and(|b| b > 1.0) {
+    if count(body, "best_of")?.is_some_and(|b| b != 1) {
         return Err(ApiError::bad("best_of is not supported").param("best_of"));
     }
     let mut params = Gen::parse(body, 8)?;
@@ -1757,7 +1776,7 @@ impl Completion {
             for _ in 0..self.params.n {
                 let k = out.len();
                 engine.reset();
-                engine.set_sampling(self.params.sampling(&spec, seed.wrapping_add(k as u64)));
+                engine.set_sampling(self.params.sampling(&spec, choice_seed(seed, k)));
                 let mut filter = StopFilter::new(&self.params.stop);
                 let mut text = if self.echo { prompt.clone() } else { String::new() };
                 if self.echo && !emit(k, &prompt, &[]) {
@@ -1825,7 +1844,7 @@ pub(super) fn embeddings(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
         Some("base64") => true,
         Some(f) => return Err(ApiError::bad(format!("encoding_format {f:?}: expected float or base64")).param("encoding_format")),
     };
-    let dims = num(body, "dimensions")?.map(|d| d as usize);
+    let dims = count(body, "dimensions")?;
     api.models.check(model, Kind::Embedding)?;
     let mut lease = api.models.acquire(model, Kind::Embedding)?;
     let prompt_name = string(body, "prompt_name")?
@@ -2114,6 +2133,46 @@ mod tests {
             legacy,
             json!({"tokens": ["Hel"], "token_logprobs": [-0.5], "top_logprobs": [{"Hel": -0.5, "lo": -2.0}], "text_offset": [4]})
         );
+    }
+
+    #[test]
+    fn count_and_seed_parameters_are_integers() {
+        for key in [
+            "n",
+            "max_tokens",
+            "max_completion_tokens",
+            "top_k",
+            "top_logprobs",
+            "no_repeat_ngram_size",
+            "seed",
+        ] {
+            let err = Gen::parse(&json!({key: 1.5, "logprobs": true}), 8).unwrap_err();
+            assert_eq!((err.status, err.param), (400, Some(key)));
+        }
+        for key in ["top_k", "best_of", "dimensions"] {
+            for n in [json!(1.5), json!(-1), json!(1e30)] {
+                assert_eq!(count(&json!({key: n}), key).unwrap_err().param, Some(key));
+            }
+        }
+        assert_eq!(Gen::parse(&json!({"seed": -1}), 8).unwrap().seed, Some(u64::MAX));
+        assert_eq!(Gen::parse(&json!({"seed": 0}), 8).unwrap().seed, Some(0));
+        assert_eq!(Gen::parse(&json!({"seed": u64::MAX}), 8).unwrap().seed, Some(u64::MAX));
+        assert_eq!(
+            Gen::parse(&json!({"max_completion_tokens": 0}), 8).unwrap_err().param,
+            Some("max_completion_tokens")
+        );
+    }
+
+    #[test]
+    fn choices_have_distinct_reproducible_seeds() {
+        for seed in [0, 1, 1234, u64::MAX - 1, u64::MAX] {
+            let states = (0..256).map(|i| choice_seed(seed, i)).collect::<std::collections::HashSet<_>>();
+            assert!(!states.contains(&0));
+            assert_eq!(states.len(), 256);
+            assert_eq!(choice_seed(seed, 0), seed.max(1));
+        }
+        assert_eq!(choice_seed(0, 1), 2);
+        assert_eq!(choice_seed(u64::MAX, 1), 1);
     }
 
     #[test]
