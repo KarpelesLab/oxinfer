@@ -90,10 +90,13 @@ impl Drop for Node {
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn state_dir(tag: &str) -> PathBuf {
+    // A node can be stopped and started again from the same state. Keep the root
+    // until the test thread exits, after all its nodes and model mappings drop.
+    thread_local! {
+        static ROOT: super::super::keys::tests::TempDir = super::super::keys::tests::TempDir::new("cluster-state");
+    }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("oxinfer-cluster-test-{}-{tag}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+    ROOT.with(|root| root.0.join(format!("{tag}-{n}")))
 }
 
 /// The options of a test's node on the state directory `dir`.
@@ -169,7 +172,7 @@ fn up(n: &Node, other: &Node) -> bool {
 }
 
 fn tiny_chat(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("oxinfer-cluster-test-model-{tag}-{}", std::process::id()));
+    let dir = state_dir(tag);
     crate::inkling::tiny::write_tiny(&dir, 5).unwrap();
     dir
 }
@@ -512,7 +515,7 @@ fn versions_drain_and_upgrade() {
 /// machine gives, ends cleanly when the other half dies, and is set up again afterwards.
 #[test]
 fn automatic_split() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-cluster-test-split-{}", std::process::id()));
+    let dir = state_dir("split");
     crate::qwen::tiny::write(&dir, false, false).unwrap();
     let m = dir.display();
     // One machine, the whole model: the reference.
@@ -641,7 +644,7 @@ fn a_split_over_reverse_links() {
 
 fn engine_link(tag: &str, reverse: bool) {
     use crate::engine::{Engine, EngineOptions, Flow, Message};
-    let dir = std::env::temp_dir().join(format!("oxinfer-cluster-test-{tag}-{}", std::process::id()));
+    let dir = state_dir(tag);
     crate::qwen::tiny::write(&dir, false, false).unwrap();
     let source = dir.to_str().unwrap();
     let a = node("a", "");
