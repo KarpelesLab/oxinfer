@@ -354,9 +354,10 @@ IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS and MXFP4. Three things run on the
   tokens of four `pf_check` prompts) agrees with the CPU's at least as far as the f32 matvec's:
   all four the same with both on three, and on the fourth (Qwen3-8B, 40 tokens) the int8 one
   agrees with the CPU for all 64 tokens where the f32 one parts at the 43rd. Single-token steps
-  run as a CUDA graph (one `cuGraphLaunch` for the step's few hundred kernels, recorded on the
-  first step and again when the session's device buffers or the ops run change; steps with
-  copies interleaved and the per-op trace launch as before; `OXINFER_CUDA_GRAPH=0` off): the
+  run as a CUDA graph (one `cuGraphLaunch` for the step's few hundred kernels). A plan records
+  the graph on the second matching step. Graphs belong to one session, even if the next
+  session reuses the same addresses. The per-op trace and `OXINFER_CUDA_GRAPH=0` disable
+  graph replay. In the original single-token measurements the
   host queues a step in 14 us instead of 415 (Llama-3.2-1B) / 727 (Qwen3-8B), and the GPU's
   time per token goes 969 -> 934 us / 4346 -> 4263 (idle RTX PRO 6000, `--no-lookup`), the
   kernels' own gaps being small already. Consecutive int8 matvecs of one format over one x (a

@@ -1189,6 +1189,9 @@ struct Mirror {
 /// step (for a replay).
 struct CudaSlot {
     layout: u64,
+    // A graph's copy nodes refer to the allocations of a particular session. CUDA can
+    // reuse all their addresses when another session takes its place.
+    generation: u64,
     kv: Vec<Mirror>,
     /// The one device buffer every mirror's keys and values live in (all layers grow together:
     /// one allocation and one free per growth, not two per layer).
@@ -1313,6 +1316,7 @@ fn trace() -> bool {
 }
 
 static PLAN_ID: AtomicU64 = AtomicU64::new(1);
+static SLOT_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     /// Plans built on this thread are exact (true: prefill plans take the split-half GEMM,
@@ -3209,6 +3213,7 @@ impl CudaPlan<'_> {
         if !matches!(slot.0.as_ref().and_then(|b| b.downcast_ref::<CudaSlot>()), Some(m) if m.layout == self.layout) {
             slot.0 = Some(Box::new(CudaSlot {
                 layout: self.layout,
+                generation: SLOT_ID.fetch_add(1, Ordering::Relaxed),
                 kv: (0..self.kv.len())
                     .map(|_| Mirror {
                         k: 0,
@@ -5553,7 +5558,7 @@ impl CudaPlan<'_> {
         // a step; the states' copies down as copy nodes of the graph.)
         let graph_t = t == 1 || (t <= GRAPH_MAX_T && self.pf.is_none() && mt_graph_on());
         let graph_key = (graph_t && !per_op && stager.is_none() && !self.graph_off.get()).then(|| {
-            let mut k = vec![end as u64, t as u64, queue as u64];
+            let mut k = vec![ms.generation, end as u64, t as u64, queue as u64];
             k.extend(ms.kv.iter().flat_map(|m| [m.k, m.v]));
             k.extend((0..ms.states.len()).map(|i| ms.state(i)));
             if queue {

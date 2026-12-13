@@ -4,7 +4,7 @@
 //! discrete card the session's states are page-locked memory the plans copy straight into. The
 //! greedy reply must be plain greedy decoding's on the same device, token for token, and the
 //! logits after it those of a session that decoded plainly, bit for bit (the multi-token plans of
-//! a discrete card are exact). Skipped without an NVIDIA GPU.
+//! a discrete card are exact). Skipped without an NVIDIA GPU unless OXINFER_REQUIRE_CUDA=1.
 //!
 //! Its own test binary: it installs the process-wide GPU backend.
 
@@ -23,6 +23,10 @@ fn mtp_on_the_device_gives_plain_greedy_decoding() {
     let plat = oxinfer::platform::detect();
     let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
     let Ok(Some(_)) = oxinfer::gpu::init(&plat, pref) else {
+        assert!(
+            !std::env::var("OXINFER_REQUIRE_CUDA").is_ok_and(|v| v == "1"),
+            "the CUDA release check requires a working NVIDIA device"
+        );
         eprintln!("no CUDA device: skipped");
         return;
     };
@@ -47,8 +51,10 @@ fn mtp_on_the_device_gives_plain_greedy_decoding() {
     let plain_last = bits(&l);
 
     // Fixed drafts of 1 to 4 tokens: verification passes of 2 to 5 tokens, with rewinds
-    // wherever a draft is rejected.
-    for k in 1..=4 {
+    // wherever a draft is rejected. Repeat the same lengths with fresh sessions. Their
+    // buffers can land at the same addresses, but a graph from a dropped session must
+    // never be replayed against the new allocations.
+    for k in (1..=4).chain(1..=4) {
         let mut opts = oxinfer::qwen_mtp::MtpOptions::default();
         opts.draft_tokens = k;
         let mut d = oxinfer::qwen_mtp::MtpDecoder::new(&m, &mtp, opts);

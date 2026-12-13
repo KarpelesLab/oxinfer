@@ -5842,7 +5842,17 @@ up from page-locked memory), pp512 6438-6462 -> 6522-6530, pp2048 6815-6821 -> 6
 
 `tests/cuda_mtp.rs` runs a tiny Qwen3.5 with MTP on CUDA (drafts of 1 to 4 tokens, rewinds
 included): the plain greedy tokens, and the logits after the reply those of plain decoding bit
-for bit.
+for bit. It repeats those lengths with fresh sessions to catch stale graph reuse. For a
+release check on a Linux NVIDIA host, run the following from the repository root. Setting
+`OXINFER_REQUIRE_CUDA=1` makes a missing or failed device fail the test.
+
+```sh
+export OXINFER_REQUIRE_CUDA=1
+cargo test --locked --profile ci --all-features --test cuda_mtp
+OXINFER_CUDA_MT_GRAPH=0 cargo test --locked --profile ci --all-features --test cuda_mtp
+OXINFER_CUDA_PINNED_STATES=0 cargo test --locked --profile ci --all-features --test cuda_mtp
+OXINFER_CUDA_GRAPH=0 cargo test --locked --profile ci --all-features --test cuda_mtp
+```
 
 Concurrent requests (`tools/bench/serve_conc.py`, `oxinfer serve --parallel 8 --model
 M,device=cuda,lookup=0,draft=none,mtp=0`, 8 equal short prompts, 256 tokens each, two
