@@ -156,8 +156,11 @@ struct Gate {
     /// The adapter switched on (None: none). [`EXCLUSIVE`] while the adapters change.
     mode: Option<String>,
     running: usize,
-    /// What the waiting requests want.
-    waiters: Vec<Option<String>>,
+    /// Tickets in arrival order, including requests for the same adapter.
+    waiters: std::collections::VecDeque<u64>,
+    next: u64,
+    /// Changes whenever a session becomes available, even during a wait callback.
+    released: u64,
 }
 
 /// [`Gate::mode`] while the set of adapters changes (no adapter has this name).
@@ -171,7 +174,6 @@ pub struct EnginePool {
     slots: Vec<Slot>,
     tok: Tokenizer,
     group: Arc<Group>,
-    free: (Mutex<()>, Condvar),
     /// [`EnginePool::set_cache_budget`] (`u64::MAX`: none).
     budget: AtomicU64,
     /// The adapters attached since the load, by name.
@@ -193,11 +195,32 @@ pub struct IdleCache {
     pub tokens: usize,
 }
 
+/// A request waiting at the adapter gate (ticket) or admitted (no ticket). Both must
+/// leave even if a user callback unwinds.
+struct Admission<'a> {
+    pool: &'a EnginePool,
+    ticket: Option<u64>,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let mut g = lock(&self.pool.gate.0);
+        if let Some(ticket) = self.ticket {
+            g.waiters.retain(|&t| t != ticket);
+        } else {
+            g.running -= 1;
+            g.released = g.released.wrapping_add(1);
+        }
+        self.pool.gate.1.notify_all();
+    }
+}
+
 /// A session of an [`EnginePool`] in use (released on drop).
 pub struct PoolGuard<'a> {
-    pool: &'a EnginePool,
     index: usize,
     engine: MutexGuard<'a, Engine>,
+    // Field order matters. Unlock the engine before waking the next request.
+    admission: Admission<'a>,
     /// The adapter its request runs with.
     adapter: Option<PoolAdapter>,
 }
@@ -223,7 +246,7 @@ impl PoolGuard<'_> {
 
     /// Records the conversation the session now holds (matched against the next requests).
     pub fn remember(&self, messages: &[Message]) {
-        *self.pool.slots[self.index].last.lock().unwrap_or_else(|p| p.into_inner()) = messages.to_vec();
+        *self.admission.pool.slots[self.index].last.lock().unwrap_or_else(|p| p.into_inner()) = messages.to_vec();
     }
 
     /// The adapter switched on while this session is held ([`EnginePool::acquire_with`]; None:
@@ -235,19 +258,16 @@ impl PoolGuard<'_> {
 
 impl Drop for PoolGuard<'_> {
     fn drop(&mut self) {
-        let s = &self.pool.slots[self.index];
+        let s = &self.admission.pool.slots[self.index];
         s.used.store(CLOCK.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         s.bytes.store(self.engine.cache_bytes().unwrap_or(0), Ordering::Relaxed);
         // The other idle sessions over the budget (this one, still held, is kept: the budget
         // bounds the others).
-        let budget = self.pool.budget.load(Ordering::Relaxed);
+        let budget = self.admission.pool.budget.load(Ordering::Relaxed);
         if budget != u64::MAX {
-            self.pool.trim(budget);
+            self.admission.pool.trim(budget);
         }
         *lock(&s.adapter) = self.engine.adapter_tag().to_string();
-        self.pool.leave();
-        let _g = self.pool.free.0.lock().unwrap_or_else(|p| p.into_inner());
-        self.pool.free.1.notify_all();
     }
 }
 
@@ -314,64 +334,66 @@ impl EnginePool {
                 })
                 .collect(),
             group,
-            free: (Mutex::new(()), Condvar::new()),
             budget: AtomicU64::new(u64::MAX),
             adapters: Mutex::new(Vec::new()),
             gate: (Mutex::new(Gate::default()), Condvar::new()),
         }
     }
 
-    /// Enters the gate for requests running with adapter `want` (None: none), setting the
-    /// switches when no request runs: at once when it can (`wait` None: false otherwise), else
-    /// waiting, `wait.1` called about every `wait.0` and giving up (false) when it returns
-    /// false. [`EnginePool::leave`] must follow a true.
-    fn enter(&self, want: Option<&str>, mut wait: Option<(std::time::Duration, &mut dyn FnMut() -> bool)>) -> bool {
-        let want = want.map(str::to_string);
+    /// Admit requests in order, allowing a run of requests for the same adapter to
+    /// proceed together. No caller code may run under the gate lock.
+    fn enter(&self, want: Option<&str>, mut wait: Option<(std::time::Duration, &mut dyn FnMut() -> bool)>) -> Option<Admission<'_>> {
+        // Drop the gate lock first if an early return drops a queued admission.
+        let mut queued: Option<Admission<'_>> = None;
         let mut g = lock(&self.gate.0);
-        let mut queued = false;
         loop {
-            // The same adapter as the running requests, unless a request for another waits.
-            if g.running == 0 || (g.mode == want && !g.waiters.iter().any(|w| *w != g.mode)) {
+            let first = g.waiters.front().copied() == queued.as_ref().and_then(|a| a.ticket);
+            if first && (g.running == 0 || (want != Some(EXCLUSIVE) && g.mode.as_deref() == want)) {
                 break;
             }
-            let Some((every, more)) = wait.as_mut() else { return false };
-            if !queued {
-                g.waiters.push(want.clone());
-                queued = true;
+            let (every, more) = wait.as_mut()?;
+            if queued.is_none() {
+                let ticket = g.next;
+                g.next = g.next.wrapping_add(1);
+                g.waiters.push_back(ticket);
+                queued = Some(Admission {
+                    pool: self,
+                    ticket: Some(ticket),
+                });
             }
-            g = self.gate.1.wait_timeout(g, *every).unwrap_or_else(|p| p.into_inner()).0;
-            if g.running != 0 && !more() {
-                if let Some(i) = g.waiters.iter().position(|w| *w == want) {
-                    g.waiters.remove(i);
+            let (guard, result) = self.gate.1.wait_timeout(g, *every).unwrap_or_else(|p| p.into_inner());
+            g = guard;
+            if result.timed_out() {
+                drop(g);
+                if !more() {
+                    return None;
                 }
-                self.gate.1.notify_all();
-                return false;
+                g = lock(&self.gate.0);
             }
-        }
-        if queued && let Some(i) = g.waiters.iter().position(|w| *w == want) {
-            g.waiters.remove(i);
         }
         if g.running == 0 {
             for a in lock(&self.adapters).iter() {
-                a.switch.set(Some(a.name.as_str()) == want.as_deref());
+                a.switch.set(Some(a.name.as_str()) == want);
             }
-            g.mode = want;
+            g.mode = want.map(str::to_owned);
         }
         g.running += 1;
-        true
-    }
-
-    fn leave(&self) {
-        let mut g = lock(&self.gate.0);
-        g.running = g.running.saturating_sub(1);
-        drop(g);
-        self.gate.1.notify_all();
+        if let Some(mut admission) = queued {
+            g.waiters.pop_front();
+            admission.ticket = None;
+            // The next request can enter too if its mode matches.
+            self.gate.1.notify_all();
+            return Some(admission);
+        }
+        Some(Admission { pool: self, ticket: None })
     }
 
     /// `f` on every session while no request runs (waiting for those in flight to end; the
     /// requests arriving meanwhile wait): where the model's adapters change.
     fn exclusive<R>(&self, f: impl FnOnce(&mut [MutexGuard<'_, Engine>]) -> R) -> R {
-        self.enter(Some(EXCLUSIVE), Some((std::time::Duration::from_secs(1), &mut || true)));
+        let _admission = self
+            .enter(Some(EXCLUSIVE), Some((std::time::Duration::from_secs(1), &mut || true)))
+            .unwrap();
         let mut engines: Vec<MutexGuard<'_, Engine>> = self.slots.iter().map(|s| lock(&s.engine)).collect();
         let r = f(&mut engines);
         for s in &self.slots {
@@ -379,8 +401,6 @@ impl EnginePool {
             lock(&s.adapter).clear();
             s.bytes.store(0, Ordering::Relaxed);
         }
-        drop(engines);
-        self.leave();
         r
     }
 
@@ -577,19 +597,19 @@ impl EnginePool {
     /// The idle session best for a conversation of `messages` (None: all are busy): the one whose
     /// last conversation shares the most of its beginning, else the least recently used.
     pub fn try_acquire(&self, messages: &[Message]) -> Option<PoolGuard<'_>> {
-        if !self.enter(None, None) {
-            return None;
-        }
-        let g = self.take(messages, None);
-        if g.is_none() {
-            self.leave();
-        }
-        g
+        let admission = self.enter(None, None)?;
+        let (index, engine, adapter) = self.take(messages, None)?;
+        Some(PoolGuard {
+            index,
+            engine,
+            admission,
+            adapter,
+        })
     }
 
     /// The idle session best for `messages` run with `adapter`, the gate entered: the sessions
     /// whose last conversation ran with the same adapter first.
-    fn take(&self, messages: &[Message], adapter: Option<&str>) -> Option<PoolGuard<'_>> {
+    fn take(&self, messages: &[Message], adapter: Option<&str>) -> Option<(usize, MutexGuard<'_, Engine>, Option<PoolAdapter>)> {
         let adapter = adapter.and_then(|n| self.adapter(n));
         let tag = adapter.as_ref().map(PoolAdapter::tag).unwrap_or_default();
         let mut best: Option<(usize, u64, usize, MutexGuard<'_, Engine>)> = None;
@@ -615,12 +635,7 @@ impl EnginePool {
         if let Err(e) = engine.set_adapter_tag(&tag) {
             eprintln!("[prompt cache: {e:#}]");
         }
-        Some(PoolGuard {
-            pool: self,
-            index,
-            engine,
-            adapter,
-        })
+        Some((index, engine, adapter))
     }
 
     /// [`EnginePool::try_acquire`], waiting for a session to be free; `wait` is called about
@@ -644,32 +659,36 @@ impl EnginePool {
     ) -> Option<PoolGuard<'_>> {
         // (An adapter detached since counts as none from here on.)
         let adapter = adapter.filter(|n| self.adapter(n).is_some());
-        if !self.enter(adapter, Some((every, &mut *wait))) {
-            return None;
-        }
+        let admission = self.enter(adapter, Some((every, &mut *wait)))?;
         loop {
-            if let Some(g) = self.take(messages, adapter) {
-                return Some(g);
+            let released = lock(&self.gate.0).released;
+            if let Some((index, engine, adapter)) = self.take(messages, adapter) {
+                return Some(PoolGuard {
+                    index,
+                    engine,
+                    admission,
+                    adapter,
+                });
             }
             if !wait() {
-                self.leave();
                 return None;
             }
-            let g = self.free.0.lock().unwrap_or_else(|p| p.into_inner());
-            // (Re-checked under the lock a release notifies under: no wake-up is missed for long.)
-            let _ = self.free.1.wait_timeout(g, every).unwrap_or_else(|p| p.into_inner());
+            let g = lock(&self.gate.0);
+            if g.released == released {
+                let _ = self.gate.1.wait_timeout(g, every).unwrap_or_else(|p| p.into_inner());
+            }
         }
     }
 
     /// Session `i`, waiting for it.
     pub fn slot(&self, i: usize) -> PoolGuard<'_> {
-        self.enter(None, Some((std::time::Duration::from_secs(1), &mut || true)));
+        let admission = self.enter(None, Some((std::time::Duration::from_secs(1), &mut || true))).unwrap();
         let mut engine = self.slots[i].engine.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(e) = engine.set_adapter_tag("") {
             eprintln!("[prompt cache: {e:#}]");
         }
         PoolGuard {
-            pool: self,
+            admission,
             index: i,
             engine,
             adapter: None,
@@ -1013,6 +1032,9 @@ mod tests {
         drop(base2);
         let mut tries = 0;
         let none = pool.acquire_with(&m, Some("p"), every, &mut || {
+            // Reporting progress or cancelling may consult this pool.
+            assert!(pool.gate.0.try_lock().is_ok());
+            assert!(pool.try_acquire(&m).is_none(), "a new arrival bypassed the queue");
             tries += 1;
             tries < 3
         });
@@ -1025,6 +1047,78 @@ mod tests {
         drop(with);
         assert!(pool.try_acquire(&m).is_some());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pool_rechecks_releases_during_callbacks_and_cleans_up_cancelled_waiters() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("oxinfer-pool-wait-{}", std::process::id()));
+        crate::inkling::tiny::write_tiny(&dir, 3).unwrap();
+        let mut o = EngineOptions::default();
+        o.set("device", "cpu").unwrap();
+        let pool = EnginePool::new(Engine::load(dir.to_str().unwrap(), &o).unwrap(), 1, BatchOptions::default());
+        let mut held = pool.try_acquire(&[]);
+        assert!(held.is_some());
+        let every = Duration::from_secs(3);
+        assert!(pool.acquire(&[], every, &mut || false).is_none());
+        // A callback that unwinds must leave neither a ticket nor an active request behind.
+        assert!(catch_unwind(AssertUnwindSafe(|| pool.acquire(&[], every, &mut || panic!("cancel")))).is_err());
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                pool.enter(Some("other"), Some((Duration::ZERO, &mut || panic!("cancel"))))
+            }))
+            .is_err()
+        );
+        assert_eq!(lock(&pool.gate.0).running, 1);
+        assert!(lock(&pool.gate.0).waiters.is_empty());
+        let before = Instant::now();
+        let next = pool
+            .acquire(&[], every, &mut || {
+                drop(held.take());
+                true
+            })
+            .unwrap();
+        assert!(before.elapsed() < every, "slept through the release");
+        drop(next);
+        assert_eq!(lock(&pool.gate.0).running, 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn concurrent_pool_waiters_switch_in_queue_order() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("oxinfer-pool-order-{}", std::process::id()));
+        crate::inkling::tiny::write_tiny(&dir, 3).unwrap();
+        let mut o = EngineOptions::default();
+        o.set("device", "cpu").unwrap();
+        let pool = EnginePool::new(Engine::load(dir.to_str().unwrap(), &o).unwrap(), 2, BatchOptions::default());
+        let held = pool.try_acquire(&[]).unwrap();
+        let (report, events) = std::sync::mpsc::channel();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            for (index, mode) in [Some("a"), None, Some("a"), Some("b")].into_iter().enumerate() {
+                let pool = &pool;
+                let report = &report;
+                scope.spawn(move || {
+                    let _admission = pool
+                        .enter(mode, Some((Duration::from_millis(5), &mut || std::time::Instant::now() < deadline)))
+                        .unwrap();
+                    report.send(index).unwrap();
+                });
+                while lock(&pool.gate.0).waiters.len() <= index {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+            }
+            drop(held);
+            for i in 0..4 {
+                assert_eq!(events.recv_timeout(Duration::from_secs(5)).unwrap(), i);
+            }
+        });
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
