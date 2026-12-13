@@ -40,6 +40,9 @@ impl Member {
             .args(["--learn-dir", "none", "--no-update-check", "--no-auto-update"])
             .args(args)
             .env("OXINFER_CLUSTER_FAST", "1")
+            // These tiny models fit one worker. Giving every process a full set of
+            // decode workers makes the measured link cost include CPU contention.
+            .env("OXINFER_DECODE_THREADS", "1")
             // (Nothing of this machine's caches, tokens or keys.)
             .env("OXINFER_CACHE", dir.join("hub"))
             .env("HF_HOME", dir.join("hf"))
@@ -405,9 +408,13 @@ fn a_split_costs_what_its_estimate_says() {
         est_ms >= link_ms / 3.0 - 0.05 && est_ms <= link_ms * 3.0 + 0.05,
         "the link's cost a token: {link_ms:.3} ms, estimated {est_ms:.3} ms ({o})"
     );
-    // The row and the logits of the tiny model (256 and 263 floats), not a megabyte.
+    // Check the estimator independently of scheduling noise, including the API's
+    // rounding to the nearest microsecond.
     let rtt_ms = o["link"]["rtt_us"].as_f64().unwrap() / 1e3;
-    assert!(est_ms - rtt_ms < 0.01, "{o}");
+    let bps = o["link"]["bytes_per_sec"].as_f64().unwrap();
+    let bytes = (oxinfer::qwen::tiny::H + oxinfer::qwen::tiny::VOCAB) * size_of::<f32>();
+    let expected_ms = rtt_ms + bytes as f64 * 1e3 / bps;
+    assert!((est_ms - expected_ms).abs() <= 0.000_501, "expected {expected_ms} ms: {o}");
 }
 
 /// Requests one member forwards to a second, where they wait for the model's one session,
