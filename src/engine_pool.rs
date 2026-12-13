@@ -13,8 +13,13 @@ impl Engine {
     /// caches. Either session may outlive the other, including when streaming weights.
     /// It shares this engine's [`crate::batch::Group`] (if any), so their requests can
     /// run at the same time. Engines with interventions or a token hook, Core ML models and the
-    /// families with a single conversation per load (Unlimited-OCR) cannot fork.
+    /// families with a single conversation per load (Unlimited-OCR) cannot fork. A pool
+    /// with named adapters must run all sessions through its adapter gate. Detach those
+    /// adapters before forking an independent session.
     pub fn fork(&self) -> Result<Engine> {
+        if self._arena.pooled_adapters.load(Ordering::Acquire) {
+            bail!("cannot fork a session while the pool has named adapters");
+        }
         if self.iv.spec.is_some() || self.token_hook.is_some() {
             bail!("an engine with interventions or a token hook cannot fork");
         }
@@ -65,7 +70,7 @@ impl Engine {
             fingerprint: self.fingerprint.clone(),
             fingerprint_source: self.fingerprint_source.clone(),
             loras: self.loras.clone(),
-            adapter_tag: String::new(),
+            adapter_tag: self.adapter_tag.clone(),
             group: self.group.clone(),
             _arena: self._arena.clone(),
         })
@@ -203,8 +208,8 @@ pub struct IdleCache {
 struct Admission<'a> {
     pool: &'a EnginePool,
     ticket: Option<u64>,
-    /// Set by PoolGuard on release, applied once the engine lock has dropped.
-    trim: Option<u64>,
+    /// A failed acquisition leaves the gate without freeing any slot.
+    released: bool,
 }
 
 impl Drop for Admission<'_> {
@@ -214,11 +219,17 @@ impl Drop for Admission<'_> {
             g.waiters.retain(|&t| t != ticket);
         } else {
             g.running -= 1;
-            g.released = g.released.wrapping_add(1);
+            if self.released {
+                g.released = g.released.wrapping_add(1);
+            }
         }
-        self.pool.gate.1.notify_all();
+        if self.released || g.running == 0 || self.ticket.is_some() {
+            self.pool.gate.1.notify_all();
+        }
         drop(g);
-        if let Some(budget) = self.trim {
+        if self.released
+            && let Some(budget) = self.pool.cache_budget()
+        {
             self.pool.trim_caches(budget, true);
         }
     }
@@ -275,7 +286,7 @@ impl Drop for PoolGuard<'_> {
         if Arc::get_mut(&mut self.engine.cancel).is_none() {
             self.engine.cancel = Arc::new(AtomicBool::new(false));
         }
-        self.admission.trim = self.admission.pool.cache_budget();
+        self.admission.released = true;
         *lock(&s.adapter) = self.engine.adapter_tag().to_string();
     }
 }
@@ -354,6 +365,7 @@ impl EnginePool {
     fn enter(&self, want: Option<&str>, mut wait: Option<(std::time::Duration, &mut dyn FnMut() -> bool)>) -> Option<Admission<'_>> {
         // Drop the gate lock first if an early return drops a queued admission.
         let mut queued: Option<Admission<'_>> = None;
+        let mut last_poll = None;
         let mut g = lock(&self.gate.0);
         loop {
             let first = g.waiters.front().copied() == queued.as_ref().and_then(|a| a.ticket);
@@ -368,16 +380,21 @@ impl EnginePool {
                 queued = Some(Admission {
                     pool: self,
                     ticket: Some(ticket),
-                    trim: None,
+                    released: false,
                 });
             }
-            let (guard, result) = self.gate.1.wait_timeout(g, *every).unwrap_or_else(|p| p.into_inner());
+            // Unrelated releases also wake the gate. Never postpone a cancellation
+            // check indefinitely when other workers keep notifying it.
+            let since_poll = last_poll.get_or_insert_with(Instant::now);
+            let remaining = every.saturating_sub(since_poll.elapsed());
+            let (guard, result) = self.gate.1.wait_timeout(g, remaining).unwrap_or_else(|p| p.into_inner());
             g = guard;
-            if result.timed_out() {
+            if result.timed_out() || since_poll.elapsed() >= *every {
                 drop(g);
                 if !more() {
                     return None;
                 }
+                last_poll = Some(Instant::now());
                 g = lock(&self.gate.0);
             }
         }
@@ -398,31 +415,42 @@ impl EnginePool {
         Some(Admission {
             pool: self,
             ticket: None,
-            trim: None,
+            released: false,
         })
     }
 
     /// `f` on every session while no request runs (waiting for those in flight to end; the
     /// requests arriving meanwhile wait): where the model's adapters change.
-    fn exclusive<R>(&self, f: impl FnOnce(&mut [MutexGuard<'_, Engine>]) -> R) -> R {
+    fn exclusive<R>(&self, f: impl FnOnce(&mut [MutexGuard<'_, Engine>]) -> R) -> Result<R> {
         let _admission = self
             .enter(Some(EXCLUSIVE), Some((std::time::Duration::from_secs(1), &mut || true)))
             .unwrap();
         let mut engines: Vec<MutexGuard<'_, Engine>> = self.slots.iter().map(|s| lock(&s.engine)).collect();
+        // Engine::fork can precede construction of this pool, or a caller can fork an
+        // idle session. Only mutate shared weights when every owner is locked here.
+        let arena = &engines[0]._arena;
+        if Arc::strong_count(arena) != engines.len() || engines.iter().any(|e| !Arc::ptr_eq(&e._arena, arena)) {
+            bail!("cannot change named adapters while a session outside the pool shares the model");
+        }
         let r = f(&mut engines);
+        engines[0]
+            ._arena
+            .pooled_adapters
+            .store(!lock(&self.adapters).is_empty(), Ordering::Release);
         for s in &self.slots {
             lock(&s.last).clear();
             lock(&s.adapter).clear();
             s.bytes.store(0, Ordering::Relaxed);
         }
-        r
+        Ok(r)
     }
 
     /// Attaches the LoRA adapter at `path` (a PEFT folder or a llama.cpp GGUF adapter, see
     /// [`crate::lora`]) to the loaded model as `name`, without reloading its weights: runtime
     /// updates of `strength`, switched off but for the requests that select it
     /// ([`EnginePool::acquire_with`]). `version` is the caller's mark of the file's state
-    /// (`PoolAdapter::version`). An adapter of that name is replaced.
+    /// (`PoolAdapter::version`). An adapter of that name is replaced. Drop any forks
+    /// outside the pool first, since every session must observe the adapter switches.
     ///
     /// Waits for the requests in flight to end (none sees the change); then every session
     /// starts again (their conversations are read again, or restored from the prompt cache) and
@@ -459,7 +487,7 @@ impl EnginePool {
             };
             lock(&self.adapters).push(a.clone());
             Ok(a)
-        })
+        })?
     }
 
     /// Takes adapter `name` off the model ([`EnginePool::attach_adapter`] tells what that
@@ -486,6 +514,7 @@ impl EnginePool {
             }
             true
         })
+        .unwrap_or(false)
     }
 
     /// Removes adapter `name` from the list and retires its updates.
@@ -941,6 +970,34 @@ mod tests {
     }
 
     #[test]
+    fn named_adapters_require_all_model_sessions_to_be_in_the_pool() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-pool-owners-{}", std::process::id()));
+        let ad = dir.join("adapter");
+        crate::qwen::tiny::write(&dir, false, false).unwrap();
+        crate::qwen::tiny::write_adapter(&ad, 11, 0.6).unwrap();
+        let mut opts = EngineOptions::default();
+        opts.set("device", "cpu").unwrap();
+        let mut engine = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+        engine.set_adapter_tag("external").unwrap();
+        let outside = engine.fork().unwrap();
+        assert_eq!(outside.adapter_tag(), engine.adapter_tag());
+        assert_eq!(outside.prompt_cache_fingerprint(), engine.prompt_cache_fingerprint());
+        let pool = EnginePool::new(engine, 2, BatchOptions::default());
+        let attach = || pool.attach_adapter("a", &ad, 1.0, "v1");
+        assert!(attach().unwrap_err().to_string().contains("outside the pool"));
+        assert!(pool.adapters().is_empty());
+        drop(outside);
+        let fork = pool.slot(0).fork().unwrap();
+        assert!(attach().is_err());
+        drop(fork);
+        attach().unwrap();
+        assert!(pool.slot(1).fork().is_err());
+        assert!(pool.detach_adapter("a"));
+        assert!(pool.slot(0).fork().is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn snapshot_keys_track_replaced_lora_weights_even_with_the_same_version() {
         let dir = std::env::temp_dir().join(format!("oxinfer-snapshot-lora-{}", std::process::id()));
         let ad = dir.join("adapter");
@@ -1222,7 +1279,16 @@ mod tests {
         let mut held = pool.try_acquire(&[]);
         assert!(held.is_some());
         let every = Duration::from_secs(3);
-        assert!(pool.acquire(&[], every, &mut || false).is_none());
+        let released = lock(&pool.gate.0).released;
+        assert!(
+            pool.acquire(&[], every, &mut || {
+                // A callback probing for an idle slot must not trigger an immediate retry.
+                assert!(pool.try_acquire(&[]).is_none());
+                assert_eq!(lock(&pool.gate.0).released, released);
+                false
+            })
+            .is_none()
+        );
         // A callback that unwinds must leave neither a ticket nor an active request behind.
         assert!(catch_unwind(AssertUnwindSafe(|| pool.acquire(&[], every, &mut || panic!("cancel")))).is_err());
         assert!(

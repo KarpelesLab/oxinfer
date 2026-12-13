@@ -1408,6 +1408,8 @@ struct Arena {
     values: Vec<(*mut (), Dropper)>,
     /// Configuration and shards in load order, including sidecars and automatic drafts.
     snapshot_assets: Vec<(Option<u64>, Vec<u64>)>,
+    /// A fork outside the pool cannot observe its per-request adapter gate.
+    pooled_adapters: AtomicBool,
     /// Shared by all sessions, including forks that outlive the engine that loaded the model.
     streamer: Option<Arc<crate::stream::Streamer>>,
 }

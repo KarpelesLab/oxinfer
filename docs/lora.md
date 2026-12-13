@@ -55,6 +55,11 @@ returns an error and leaves all gains and caches intact. The adapter handles fro
 `Engine::loras` and `PoolAdapter::info` are read-only, including clones. For different adapters
 across concurrent requests, use the pool's named adapters below.
 
+Drop any independent forks before attaching a named adapter. Every session that shares the
+weights must be in the pool so the pool can pause all of them during an update. While named
+adapters are attached, acquire sessions from the pool. `Engine::fork` becomes available
+again after the last named adapter is detached.
+
 ## Adapters on a loaded model
 
 `EnginePool::attach_adapter(name, path, strength, version)` puts an adapter on a model that is
