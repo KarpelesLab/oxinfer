@@ -9,6 +9,7 @@
     "build": "vite build",
     "build:native": "vite build --mode native",
     "preview": "vite preview",
+    "smoke:chromium": "node scripts/chromium.cjs",
     "smoke": "node scripts/browser.mjs && node scripts/downloads.mjs && node scripts/shards.mjs && node scripts/smoke.mjs"
   },
   "dependencies": {

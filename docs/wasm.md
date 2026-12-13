@@ -118,9 +118,33 @@ fetch or interrupted cache write once, starting the file from the beginning. If 
 or disabled it can stream directly into memory. A failed direct stream frees the unfinished
 buffer. Retry the load to fetch that file again.
 
-Feature flags: `media` (oxideav image/audio/video file decoding), `hf` (HuggingFace fetching),
-`gpu` (dlsym-loaded backends), all on by default; `oxideav` (oxideav-core types in the API, implied
-by `media`; see [Using oxinfer from oxideav](library.md#using-oxinfer-from-oxideav-and-other-crates)), `capi`,
-and `web` (the browser module, off by default and only meaningful for `wasm32-unknown-unknown`);
-`--no-default-features` gives the plain CPU build.
-Cross-compiling needs no C toolchain: the tokenizer uses its pure-Rust regex backend.
+### Optional Chromium checks
+
+Run these commands from `web/` after `npm run wasm`. The Playwright test serves a generated
+one-layer Qwen3 model on localhost. It cuts off a compressed response during the first download,
+checks that the next load hits Cache Storage and compares the greedy output from both loads.
+
+```sh
+npm install --no-save --package-lock=false playwright
+npx playwright install chromium
+npm run smoke:chromium
+npm run smoke:chromium -- --gpu
+OXINFER_MLX=/path/to/Qwen3-4B-4bit npm run smoke:chromium -- --gpu
+```
+
+`--gpu` requires WebGPU and JSPI. It checks that prefill uploads weights, compares four WGSL
+matrix formats against a JavaScript reference and exercises GPU buffer reuse after a failed
+readback. Extra arguments go to Chromium. For headless Linux with a Vulkan adapter, the flags
+used for the NVIDIA run were `--enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan
+--disable-vulkan-surface`. The optional `OXINFER_MLX` folder adds a real Q4 load and generation
+and checks each host shard against the 1 GiB limit. This run needs enough memory for the model.
+
+## Cargo features
+
+The default features are `media` (oxideav image, audio and video decoding), `hf` (Hugging Face
+fetching) and `gpu` (dynamically loaded backends). The `media` feature enables `oxideav` for
+oxideav-core types in the API. See [Using oxinfer from oxideav](library.md#using-oxinfer-from-oxideav-and-other-crates).
+
+Other optional features include `capi` and `web`. The browser module uses `web` on
+`wasm32-unknown-unknown`. Use `--no-default-features` for a plain CPU build.
+The tokenizer uses its pure-Rust regex backend when cross-compiling, so no C toolchain is needed.

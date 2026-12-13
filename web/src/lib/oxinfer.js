@@ -319,6 +319,24 @@ export class WebGpuHost {
     this.temps = [];
   }
 
+  // All stages are reused. Unmap the entire batch even if one map or a consumer fails
+  // (unmap also cancels a pending map). Otherwise the next GPU copy targets a mapped buffer.
+  async readback(outs, writeY) {
+    try {
+      await Promise.all(outs.map(({ st, bytes }) => st.mapAsync(GPUMapMode.READ, 0, bytes)));
+      for (const { st, bytes, slot } of outs) {
+        writeY(slot, new Float32Array(st.getMappedRange(0, bytes)));
+      }
+    } finally {
+      for (const { st } of outs) st.unmap();
+      this.releaseTemps();
+    }
+  }
+
+  checkBindings(...sizes) {
+    if (sizes.some((n) => n > this.maxBinding)) throw new Error('activation exceeds WebGPU storage binding limit');
+  }
+
   auxPipeline(name, code) {
     if (!this.pipelines[name]) {
       this.pipelines[name] = this.device.createComputePipeline({ layout: 'auto', compute: { module: this.device.createShaderModule({ code }), entryPoint: 'main' } });
@@ -360,6 +378,7 @@ export class WebGpuHost {
   /// `writeO(Float32Array [heads][tqp][dho])`.
   async attention(q, k, vt, d, writeO) {
     const { heads, tqp, tkp, dhp, dho, tk, causal, scale } = d;
+    this.checkBindings(tqp * dhp * 4, tkp * dhp * 4, dho * tkp * 4, tqp * tkp * 4, tqp * dho * 4);
     const qb = this.buf('aq', q.byteLength);
     const kb = this.buf('ak', k.byteLength);
     const vb = this.buf('av', vt.byteLength);
@@ -410,10 +429,7 @@ export class WebGpuHost {
     const stage = this.buf('ao_stage', bytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
     enc.copyBufferToBuffer(ob, 0, stage, 0, bytes);
     this.device.queue.submit([enc.finish()]);
-    await stage.mapAsync(GPUMapMode.READ, 0, bytes);
-    writeO(new Float32Array(stage.getMappedRange(0, bytes)));
-    stage.unmap();
-    this.releaseTemps();
+    await this.readback([{ st: stage, bytes }], (_, out) => writeO(out));
   }
 
   /// k x k convolution: `x` is the channels-last image ([h*w, cin] f32 view, copied by
@@ -424,6 +440,7 @@ export class WebGpuHost {
     const t = d.oh * d.ow;
     const tPad = Math.ceil(t / TILE) * TILE;
     const xBytes = Math.max(16, x.byteLength);
+    this.checkBindings(xBytes, tPad * d.nOut * 4);
     if (!this.cxBuf || this.cxBuf.size < xBytes) {
       if (this.cxBuf) this.cxBuf.destroy();
       this.cxBuf = this.device.createBuffer({ size: xBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -479,10 +496,7 @@ export class WebGpuHost {
     pass.end();
     enc.copyBufferToBuffer(y, 0, st, 0, t * d.nOut * 4);
     this.device.queue.submit([enc.finish()]);
-    await st.mapAsync(GPUMapMode.READ, 0, t * d.nOut * 4);
-    writeY(new Float32Array(st.getMappedRange(0, t * d.nOut * 4)));
-    st.unmap();
-    this.releaseTemps();
+    await this.readback([{ st, bytes: t * d.nOut * 4 }], (_, out) => writeY(out));
   }
 
   storage(bytes, extra = 0) {
@@ -549,6 +563,7 @@ export class WebGpuHost {
   async matmul(x, t, nIn, jobs, writeY) {
     const tPad = Math.ceil(t / TILE) * TILE;
     const xBytes = tPad * nIn * 4;
+    this.checkBindings(xBytes, ...jobs.map((j) => tPad * j.nOut * 4));
     if (!this.xBuf || this.xBuf.size < xBytes) {
       if (this.xBuf) this.xBuf.destroy();
       this.xBuf = this.device.createBuffer({ size: xBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -582,11 +597,7 @@ export class WebGpuHost {
       outs.push({ st, bytes: t * j.nOut * 4, slot });
     });
     this.device.queue.submit([enc.finish()]);
-    await Promise.all(outs.map((o) => o.st.mapAsync(GPUMapMode.READ, 0, o.bytes)));
-    for (const o of outs) {
-      writeY(o.slot, new Float32Array(o.st.getMappedRange(0, o.bytes)));
-      o.st.unmap();
-    }
+    await this.readback(outs, writeY);
   }
 }
 

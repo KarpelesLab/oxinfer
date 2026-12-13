@@ -1,6 +1,7 @@
-// Standalone check of the WGSL GEMM against a JS reference, for the three weight formats.
+// Standalone check of the WGSL GEMM against a JS reference, for four weight formats.
 import { WebGpuHost } from '../src/lib/oxinfer.js';
-const gpu = await WebGpuHost.create((s) => console.error(s));
+const gpu = await WebGpuHost.create(console.log);
+if (!gpu) throw new Error('No WebGPU adapter');
 const f16 = (v) => { // f32 -> f16 bits (round to nearest, enough for small scales)
   const f = new Float32Array([v]); const u = new Uint32Array(f.buffer)[0];
   const sign = (u >>> 16) & 0x8000; let exp = ((u >>> 23) & 0xff) - 127 + 15; let mant = u & 0x7fffff;
@@ -63,11 +64,30 @@ async function check(kind, nOut, nIn, t) {
     let acc = 0; for (let k = 0; k < nIn; k++) acc += wf[n * nIn + k] * x[tt * nIn + k];
     maxd = Math.max(maxd, Math.abs(acc - y[tt * nOut + n])); maxr = Math.max(maxr, Math.abs(acc));
   }
+  if (!Number.isFinite(maxd) || maxd > 1e-4 * Math.max(1, maxr)) {
+    throw new Error(`kind ${kind}: GPU and CPU differ by ${maxd} (max reference ${maxr})`);
+  }
   console.log(`kind ${kind} ${nOut}x${nIn} t=${t}: max diff ${maxd.toExponential(2)} (max |ref| ${maxr.toFixed(2)}) ${ms.toFixed(2)} ms`);
 }
 for (const kind of [0, 1, 2, 4]) await check(kind, 128, 64, 70);
 await check(4, 192, 256, 33);
 await check(0, 256, 96, 16);
+// A failed read of the first result must leave the entire batch reusable.
+const jobs = [{ handle: 0, nOut: 128 }, { handle: 0, nOut: 128 }];
+const x = new Float32Array(64 * 64);
+let callbacks = 0;
+try {
+  await gpu.matmul(x, 64, 64, jobs, () => { throw new Error('interrupted'); });
+  throw new Error('expected a rejected callback');
+} catch (error) {
+  if (error.message !== 'interrupted') throw error;
+}
+await gpu.matmul(x, 64, 64, jobs, (_, values) => {
+  if (values.some((v) => v !== 0)) throw new Error('bad result after readback failure');
+  callbacks++;
+});
+if (callbacks !== jobs.length) throw new Error('missing result after readback failure');
+
 // timing at model-like sizes
 async function bench(kind, nOut, nIn, t, reps = 10) {
   const data = new Uint8Array(kind === 2 ? nOut * nIn / 2 : kind === 1 ? nOut * nIn : nOut * nIn * 2);
@@ -80,9 +100,11 @@ async function bench(kind, nOut, nIn, t, reps = 10) {
   const ms = (performance.now() - t0) / reps;
   console.log(`bench kind ${kind} ${nOut}x${nIn} t=${t}: ${ms.toFixed(2)} ms/call = ${(2 * t * nOut * nIn / ms / 1e9).toFixed(0)} GFLOP/s`);
 }
-await bench(1, 3584, 1024, 128);
-await bench(1, 3584, 1024, 512);
-await bench(0, 4096, 4096, 1024);
-await bench(1, 4096, 4096, 1024);
-await bench(2, 4096, 4096, 1024);
-await bench(1, 64, 32, 64);
+if (typeof window === 'undefined') {
+  await bench(1, 3584, 1024, 128);
+  await bench(1, 3584, 1024, 512);
+  await bench(0, 4096, 4096, 1024);
+  await bench(1, 4096, 4096, 1024);
+  await bench(2, 4096, 4096, 1024);
+  await bench(1, 64, 32, 64);
+}
