@@ -2676,6 +2676,70 @@ fn cancel_chat_and_clear_prompt_cache_with_a_model() {
     std::fs::remove_dir_all(&pc).ok();
 }
 
+/// Use the same producer as HTTP with an exact disconnect point. No kernel buffering or
+/// timing assumptions about how many tokens the model can produce before a cancel.
+#[test]
+fn text_stream_cancellation_and_disconnect() {
+    use oxinfer::server::{ApiRequest, Output};
+    let model = TinyChat::new("disconnect");
+    let api = Api::new(options(&format!("log=0; model=m={},device=cpu,parallel=1", model.0.display())).unwrap()).unwrap();
+    for path in ["/v1/chat/completions", "/v1/completions", "/v1/messages"] {
+        let req = ApiRequest::post_json(
+            path,
+            &json!({
+                "model": "m", "messages": [{"role":"user","content":"hi"}], "prompt": "hi",
+                "stream": true, "stream_options": {"include_usage": true}, "temperature": 0, "max_tokens": 12
+            })
+            .to_string(),
+        );
+        for disconnect in [false, true] {
+            let Output::Stream { producer, .. } = api.handle(&req) else {
+                panic!("{path}")
+            };
+            let mut body = String::new();
+            let mut stopped = false;
+            producer(&mut |bytes| {
+                assert!(!(disconnect && stopped), "wrote after disconnect on {path}");
+                body.push_str(std::str::from_utf8(bytes).unwrap());
+                let r = &api.requests()[0];
+                if !stopped && r.tokens > 0 {
+                    stopped = true;
+                    assert!(api.unload("m").is_err(), "unloaded a busy model");
+                    if disconnect {
+                        return false;
+                    }
+                    assert!(api.cancel(&r.id));
+                }
+                true
+            });
+            assert!(stopped, "{path}: {body}");
+            assert!(api.requests().is_empty());
+            assert_eq!(api.status()["recent"][0]["outcome"], "cancelled", "{path}: {body}");
+            if !disconnect {
+                let events = sse_events(&body);
+                assert_eq!(events.iter().filter(|e| e.get("error").is_some()).count(), 1, "{body}");
+                let last = events.last().unwrap();
+                if path == "/v1/messages" {
+                    assert_eq!(last["type"], "error", "{body}");
+                    assert!(!body.contains("message_stop") && !body.contains("[DONE]"), "{body}");
+                } else {
+                    assert_eq!(last["error"]["code"], "cancelled", "{body}");
+                    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+                }
+            }
+        }
+        // Neither kind of interruption affects a subsequent use of the same session.
+        let response = api.handle(&req).collect();
+        let body = String::from_utf8(response.body).unwrap();
+        assert!(
+            body.contains(if path == "/v1/messages" { "message_stop" } else { "[DONE]" }),
+            "{body}"
+        );
+        assert!(!body.contains("\"error\""), "{body}");
+        assert!(api.unload("m").unwrap());
+    }
+}
+
 /// Concurrent chat requests on one model (`parallel`, `crate::batch`): each streamed reply equals
 /// the one its request gets alone (greedy), with the decode steps batched.
 #[test]

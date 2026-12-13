@@ -128,17 +128,22 @@ impl Task {
     /// Asks the request to stop (it does at its next stopping point).
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
-        for h in lock(&self.hooks).iter() {
+        let hooks = std::mem::take(&mut *lock(&self.hooks));
+        for h in hooks {
             h();
         }
     }
 
     /// Runs `hook` when the request is cancelled (at once when it is already).
     pub fn on_cancel(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        // A concurrent cancel must either see this hook or have already set the flag.
+        let mut hooks = lock(&self.hooks);
         if self.cancelled() {
+            drop(hooks);
             hook();
+        } else {
+            hooks.push(hook);
         }
-        lock(&self.hooks).push(hook);
     }
 
     /// Takes the request from the thread that runs it, which makes no progress: that thread is

@@ -1637,21 +1637,30 @@ impl Api {
                         let task = reg.task.clone();
                         let _scope = activity::enter(&task);
                         let _at = watch::at(format!("the stream of {}", task.id));
-                        // A cancel ends the body at its next write, with an error event.
-                        let mut told = false;
+                        // Once the client has left, suppress even the producer's final events.
+                        let mut disconnected = false;
                         let failed = {
                             let mut write = |b: &[u8]| {
-                                if task.cancelled() {
-                                    if !told && events {
-                                        told = true;
-                                        sink(cancel_event(kind, anthropic).as_bytes());
-                                    }
+                                if disconnected || task.cancelled() {
                                     return false;
                                 }
-                                sink(b)
+                                if sink(b) {
+                                    return true;
+                                }
+                                disconnected = true;
+                                task.cancel();
+                                false
                             };
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| producer(&mut write))).err()
                         };
+                        // An engine may stop without another write (e.g. midway through a
+                        // tool call). The client still needs the cancellation event.
+                        if task.cancelled() {
+                            if events && !disconnected {
+                                sink(cancel_event(kind, anthropic).as_bytes());
+                            }
+                            return;
+                        }
                         match failed {
                             None => reg.finish("ok", Some(200)),
                             Some(p) => {
