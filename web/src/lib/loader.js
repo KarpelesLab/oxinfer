@@ -157,7 +157,7 @@ async function cachedResponse(url, onBytes, key = url, expected = 0) {
       if (stored) return { response: stored, cached: false, decoded: got };
       throw new Error(`${url}: cache entry disappeared`);
     } catch (error) {
-      await reader.cancel().catch(() => {});
+      void reader.cancel().catch(() => {});
       if (attempt) throw transferError || error;
       if (!transferError) cache = null;
     }
@@ -186,7 +186,7 @@ async function readInto(g, name, size, stream, onBytes, host = isHostShard(name)
     else writer.done();
   } catch (error) {
     writer?.abort?.();
-    await reader.cancel().catch(() => {});
+    void reader.cancel().catch(() => {});
     throw error;
   } finally {
     reader.releaseLock();
@@ -206,98 +206,109 @@ async function readResponse(g, name, response, size, report, host = isHostShard(
   return size;
 }
 
-/// Reads one MLX safetensors file (any size) as host shards of at most SHARD bytes, split at tensor
-/// boundaries, each with its own header (offsets rebased, data 16-byte aligned). Returns the
-/// tensor -> shard map for the index that replaces the original file names, and bytes read.
-async function readMlxSharded(g, name, stream, onBytes) {
-  const reader = stream.getReader();
-  let pending = new Uint8Array(0);
-  let got = 0;
-  const next = async () => {
-    const { done, value } = await reader.read();
-    if (done) return false;
-    got += value.byteLength;
-    onBytes(got);
-    const p = new Uint8Array(pending.byteLength + value.byteLength);
-    p.set(pending);
-    p.set(value, pending.byteLength);
-    pending = p;
-    return true;
-  };
-  while (pending.byteLength < 8) if (!(await next())) throw new Error(`${name}: truncated`);
-  const n = Number(new DataView(pending.buffer).getBigUint64(0, true));
-  while (pending.byteLength < 8 + n) if (!(await next())) throw new Error(`${name}: truncated header`);
-  const header = JSON.parse(new TextDecoder().decode(pending.subarray(8, 8 + n)));
-  const meta = header.__metadata__;
-  const tensors = Object.entries(header)
-    .filter(([k]) => k !== '__metadata__')
-    .sort((a, b) => a[1].data_offsets[0] - b[1].data_offsets[0]);
-  // Plan: consecutive tensors per shard, [start, end) in the original data section.
-  const shards = [];
-  for (const [k, t] of tensors) {
-    const [a, b] = t.data_offsets;
-    const cur = shards[shards.length - 1];
-    if (cur && b - cur.start <= SHARD) {
-      cur.names.push(k);
-      cur.end = b;
-    } else shards.push({ start: a, end: b, names: [k] });
-  }
+// Count the rebased JSON header, including UTF-8 names and alignment, in each allocation.
+// Track its size incrementally so a file with many small tensors stays linear after sorting.
+function planMlxShards(name, header, limit) {
   const enc = new TextEncoder();
-  const stem = name.replace(/\.safetensors$/, '');
-  for (const [i, sh] of shards.entries()) {
-    const h = {};
-    if (meta) h.__metadata__ = meta;
-    for (const k of sh.names) {
-      const t = header[k];
-      h[k] = { dtype: t.dtype, shape: t.shape, data_offsets: [t.data_offsets[0] - sh.start, t.data_offsets[1] - sh.start] };
-    }
-    let json = JSON.stringify(h);
-    json += ' '.repeat((16 - ((8 + enc.encode(json).byteLength) % 16)) % 16);
-    const hb = enc.encode(json);
-    sh.file = `${stem}-oxinfer-${String(i + 1).padStart(3, '0')}.safetensors`;
-    sh.base = 8 + hb.byteLength;
-    sh.bytes = new Uint8Array(sh.base + (sh.end - sh.start));
-    new DataView(sh.bytes.buffer).setBigUint64(0, BigInt(hb.byteLength), true);
-    sh.bytes.set(hb, 8);
+  const tensors = Object.entries(header).filter(([k]) => k !== '__metadata__');
+  if (!tensors.length) throw new Error(`${name}: empty tensor list`);
+  for (const [k, t] of tensors) {
+    const offsets = t?.data_offsets;
+    if (!Array.isArray(offsets) || offsets.length !== 2 || !offsets.every(Number.isSafeInteger) ||
+        offsets[0] < 0 || offsets[1] < offsets[0]) throw new Error(`${name}: invalid data offsets for ${k}`);
   }
-  // Route the data section into the shards as it streams in.
-  let pos = 0; // offset in the original data section of pending[8 + n]
-  let si = 0;
-  const route = (chunk) => {
-    let off = 0;
-    while (off < chunk.byteLength && si < shards.length) {
-      const sh = shards[si];
-      if (pos + off >= sh.end) {
-        si++;
-        continue;
+  tensors.sort(([, a], [, b]) => a.data_offsets[0] - b.data_offsets[0] || a.data_offsets[1] - b.data_offsets[1]);
+  const shards = [];
+  const meta = header.__metadata__ ? { __metadata__: header.__metadata__ } : {};
+  const baseSize = 8 + enc.encode(JSON.stringify(meta)).length;
+  let end = 0;
+  for (const [key, tensor] of tensors) {
+    const [a, b] = tensor.data_offsets;
+    if (a !== end) throw new Error(`${name}: non-contiguous data offsets for ${key}`);
+    for (;;) {
+      let sh = shards.at(-1);
+      if (!sh || sh.full) {
+        sh = { start: a, header: Object.assign(Object.create(null), meta), size: baseSize, names: [] };
+        shards.push(sh);
       }
-      const from = Math.max(pos + off, sh.start);
-      const len = Math.min(chunk.byteLength - (from - pos), sh.end - from);
-      if (len <= 0) {
-        off = chunk.byteLength;
+      const entry = { ...tensor, data_offsets: [a - sh.start, b - sh.start] };
+      const comma = sh.names.length || header.__metadata__ ? 1 : 0;
+      const size = sh.size + comma + enc.encode(JSON.stringify({ [key]: entry })).length - 2; // omit braces
+      const base = Math.ceil(size / 16) * 16;
+      if (base + (b - sh.start) <= limit) {
+        sh.header[key] = entry;
+        sh.names.push(key);
+        sh.size = size;
+        sh.base = base;
+        sh.end = end = b;
         break;
       }
-      sh.bytes.set(chunk.subarray(from - pos, from - pos + len), sh.base + (from - sh.start));
-      off = from - pos + len;
+      if (!sh.names.length) throw new Error(`${name}: tensor ${key} cannot fit in a ${limit}-byte shard`);
+      sh.full = true;
     }
-    pos += chunk.byteLength;
+  }
+  return shards;
+}
+
+/// Reads one MLX safetensors file as host shards split at tensor boundaries. The index uses
+/// the new shard names. Delay registration until the whole file has arrived and passed validation.
+export async function readMlxSharded(g, name, stream, onBytes, { limit = SHARD, expected = 0 } = {}) {
+  const reader = stream.getReader();
+  let pending;
+  let got = 0;
+  const more = async () => {
+    while (!pending?.length) {
+      const { done, value } = await reader.read();
+      if (done) return false;
+      pending = value;
+      got += value.length;
+      onBytes(got);
+    }
+    return true;
   };
-  route(pending.subarray(8 + n));
-  pending = null;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    got += value.byteLength;
-    onBytes(got);
-    route(value);
+  const fill = async (bytes, part) => {
+    for (let pos = 0; pos < bytes.length;) {
+      if (!await more()) throw new Error(`${name}: truncated ${part} at byte ${got}`);
+      const n = Math.min(bytes.length - pos, pending.length);
+      bytes.set(pending.subarray(0, n), pos);
+      pending = pending.subarray(n);
+      pos += n;
+    }
+  };
+  try {
+    const prefix = new Uint8Array(8);
+    await fill(prefix, 'header');
+    const n = Number(new DataView(prefix.buffer).getBigUint64(0, true));
+    if (n > 100_000_000 || (expected && 8 + n > expected)) throw new Error(`${name}: invalid header length ${n}`);
+    const header = new Uint8Array(n);
+    await fill(header, 'header');
+    const shards = planMlxShards(name, JSON.parse(new TextDecoder().decode(header)), limit);
+    const bytes = 8 + n + shards.at(-1).end;
+    if (expected && bytes !== expected) throw new Error(`${name}: header implies ${bytes} of ${expected} bytes`);
+    const enc = new TextEncoder();
+    for (const sh of shards) {
+      sh.bytes = new Uint8Array(sh.base + (sh.end - sh.start));
+      new DataView(sh.bytes.buffer).setBigUint64(0, BigInt(sh.base - 8), true);
+      sh.bytes.set(enc.encode(JSON.stringify(sh.header)), 8);
+      sh.bytes.fill(32, sh.size, sh.base); // pad with ASCII spaces
+      await fill(sh.bytes.subarray(sh.base), 'tensor data');
+    }
+    if (await more()) throw new Error(`${name}: unexpected data after byte ${bytes}`);
+
+    const stem = name.replace(/\.safetensors$/, '');
+    const weightMap = Object.create(null);
+    for (const [i, sh] of shards.entries()) {
+      const file = `${stem}-oxinfer-${String(i + 1).padStart(3, '0')}.safetensors`;
+      g.putHostFile(`${ROOT}/${file}`, sh.bytes);
+      for (const k of sh.names) weightMap[k] = file;
+    }
+    return { weightMap, got };
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
-  const weightMap = {};
-  for (const sh of shards) {
-    if (pos < sh.end) throw new Error(`${name}: got ${pos} of ${sh.end} data bytes`);
-    g.putHostFile(`${ROOT}/${sh.file}`, sh.bytes);
-    for (const k of sh.names) weightMap[k] = sh.file;
-  }
-  return { weightMap, got };
 }
 
 /// Downloads (or reuses) every file of a model into the module: `spec` is a repo id (the mirror
@@ -312,7 +323,7 @@ export async function loadModel(g, spec, progress) {
   }
   let total = 0;
   let mlx = false;
-  const weightMap = {};
+  const weightMap = Object.create(null);
   for (const [index, f] of files.entries()) {
     const { name } = f;
     const report = (phase, known) => (got, size = known) => progress({ file: name, index, count: files.length, got, size, phase });
@@ -330,9 +341,16 @@ export async function loadModel(g, spec, progress) {
       await readInto(g, name, size || config.size, config.stream(), report('read', size || config.size));
       total += config.size;
     } else if (mlx && name.endsWith('.safetensors')) {
-      const shards = await readMlxSharded(g, name, response.body, report('read', size));
-      Object.assign(weightMap, shards.weightMap);
-      total += shards.got;
+      try {
+        const shards = await readMlxSharded(g, name, response.body, report('read', size), { expected: size });
+        Object.assign(weightMap, shards.weightMap);
+        total += shards.got;
+      } catch (error) {
+        // A clean EOF on a chunked transfer may have satisfied Cache.put despite a missing tensor.
+        const cache = await openCache();
+        await cache?.delete(f.key).catch(() => {});
+        throw error;
+      }
     } else {
       total += await readResponse(g, name, response, size, report('read', size));
     }
@@ -372,11 +390,11 @@ export async function loadFromFolder(g, fileList, progress) {
     /* the loader reports a bad config */
   }
   let total = 0;
-  const weightMap = {};
+  const weightMap = Object.create(null);
   for (const [index, f] of files.entries()) {
     const report = (got) => progress({ file: f.name, index, count: files.length, got, size: f.size, phase: 'read' });
     if (mlx && f.name === 'model.safetensors.index.json') continue;
-    if (mlx && f.name.endsWith('.safetensors')) Object.assign(weightMap, (await readMlxSharded(g, f.name, f.stream(), report)).weightMap);
+    if (mlx && f.name.endsWith('.safetensors')) Object.assign(weightMap, (await readMlxSharded(g, f.name, f.stream(), report, { expected: f.size })).weightMap);
     else await readInto(g, f.name, f.size, f.stream(), report);
     total += f.size;
   }

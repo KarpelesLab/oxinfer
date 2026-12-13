@@ -100,10 +100,23 @@ from the wasm build match the native binary on the same file:
 | E2B-it Q4 | 10 tok/s | 124 tok/s | 7.7 tok/s |
 | E4B-it Q4 | 5 tok/s | 125 tok/s | 4.0 tok/s |
 
-Limits: decode is single-threaded CPU and bandwidth-bound (one core streams ~10 GB/s of Q4
-weights), and stays off the GPU for the same reasons as on Metal. Weights in module memory must
-fit in 4 GiB, and no single file can exceed 2 GiB. `web/scripts/test_gemm.mjs` checks the WGSL kernels
-against a JavaScript reference.
+Decode runs on one CPU thread and is bandwidth-bound (one core streams ~10 GB/s of Q4 weights).
+The module has a 4 GiB address space. A single file streamed directly into module memory must
+be smaller than 2 GiB.
+
+MLX checkpoints with a `quantization` section in `config.json` can have larger safetensors files.
+The browser reads them sequentially and keeps the weights in JavaScript memory. It splits at
+tensor boundaries, rewrites the index and limits each resulting file to 1 GiB including the
+aligned header. Each tensor must fit in one such file. The full set of shards still needs to fit
+in host memory. Both URL and folder loads validate the data offsets and file length before
+registering the shards.
+
+The browser caches downloaded files in Cache Storage. For mirror files, the revision identifies
+a cache entry even when the signed URL changes. The loader checks decoded sizes against the
+mirror listing or a reliable Content-Length before committing an entry. It retries a failed
+fetch or interrupted cache write once, starting the file from the beginning. If storage is full
+or disabled it can stream directly into memory. A failed direct stream frees the unfinished
+buffer. Retry the load to fetch that file again.
 
 Feature flags: `media` (oxideav image/audio/video file decoding), `hf` (HuggingFace fetching),
 `gpu` (dlsym-loaded backends), all on by default; `oxideav` (oxideav-core types in the API, implied
