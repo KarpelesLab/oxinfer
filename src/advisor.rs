@@ -2944,7 +2944,8 @@ mod tests {
             let has = |c: Cap| m.can(c);
             assert!(
                 match m.kind {
-                    Kind::Chat => has(Cap::Text),
+                    // A decision-only model (Clef-2) scores options and writes no text.
+                    Kind::Chat => has(Cap::Text) || has(Cap::Decisions),
                     Kind::Embedding => has(Cap::Embeddings),
                     Kind::Speech => has(Cap::SpeechToText),
                     Kind::Tts => has(Cap::TextToSpeech),
