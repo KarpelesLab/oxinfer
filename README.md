@@ -180,6 +180,7 @@ optional.
 | | |
 |---|---|
 | [Performance](docs/performance.md) | measurements, GPU decoding, comparison with llama.cpp, quantization |
+| [Extra tests](docs/extra-tests.md) | local checkpoints, generated media, CUDA rollback and the ignored test inventory |
 | [Speculative decoding](docs/speculative-decoding.md) | drafters, MTP, multi-token passes, prompt lookup |
 | [Streaming weights from flash](docs/streaming.md) | models larger than RAM, mixed GPU / CPU decoding |
 | [Platforms and accelerators](docs/platforms.md) | what runs where; CUDA, Vulkan |

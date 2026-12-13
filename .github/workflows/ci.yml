@@ -78,6 +78,12 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test --locked --profile ci --all-features --lib -- --ignored --exact minimax_h3::tiny::tests::tiny_ref2va_default_edge
 
+      - name: Test fixture exports and benchmark examples
+        if: runner.os == 'Linux'
+        run: |
+          python3 tools/test_extra.py --fixtures
+          cargo test --locked --profile ci --all-features --example parity_bench --example pf_check
+
   msrv:
     name: MSRV (rust-version)
     runs-on: ubuntu-latest
