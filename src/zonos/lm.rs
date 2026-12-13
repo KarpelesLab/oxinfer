@@ -119,7 +119,7 @@ pub struct Lm {
     cond: Vec<Vec<f32>>,
     /// The tokenizer JSON the file embeds.
     pub tokenizer_json: String,
-    /// See [`Mat`]: f32 products on the dequantized weights instead of the int8 kernels.
+    /// See `Mat`: f32 products on the dequantized weights instead of the int8 kernels.
     pub exact: bool,
     pub weight_bytes: usize,
 }

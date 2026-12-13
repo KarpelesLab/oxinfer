@@ -10,7 +10,7 @@
 //! (causally). A query that can see at most `topk` blocks attends to everything, so below
 //! `topk * block` positions (2048 for the releases) the layers are exactly dense; past that the
 //! selection runs per (token, KV head) and attention reads only those keys
-//! ([`crate::qwen4exp::attention_lists`]). The index keys of each layer are cached beside its
+//! (`crate::qwen4exp::attention_lists`). The index keys of each layer are cached beside its
 //! keys and values (`LayerCache::aux_push`), so rewinds and snapshots keep them in step.
 
 use crate::config::IndexerConfig;

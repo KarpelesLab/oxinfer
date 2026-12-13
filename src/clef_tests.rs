@@ -456,7 +456,7 @@ fn engine_scores_a_record() {
 
 /// Writes the tiny checkpoint of [`engine_scores_a_record`] with its head into
 /// `$OXINFER_CLEF_TINY` and `record.json` beside it (the README request's ids, question and
-/// option spans, and the engine's logits), for `tools/clef_tiny_ref.py` to run the release's
+/// option spans, and the engine's logits), for `tools/clef_ref.py` to run the release's
 /// transformers model and `JointSchemaHead` on the same ids.
 #[test]
 #[ignore = "writes a checkpoint for an external check"]

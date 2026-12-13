@@ -8,7 +8,7 @@
 //! first byte of a connection tells which: a TLS handshake record starts with `0x16`, which no
 //! HTTP request does. A TLS connection gets the certificate [`super::tls`] chooses for the name
 //! it asks for; a plain one is served as before when its client is local, and sent to
-//! `https://` otherwise ([`super::tls::Tls::plain_http`]).
+//! `https://` otherwise (`super::tls::Tls::plain_http`).
 
 use super::tls::{self, Bound, PlainRequest, Tls, Verdict};
 use super::{Api, ApiError, ApiRequest, Output};

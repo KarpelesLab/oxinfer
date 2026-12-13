@@ -18,7 +18,7 @@
 //!   position encoding (the Mamba blocks carry the order).
 //! - MoE (`moe`): a sigmoid router with a selection bias, the top k renormalized and scaled;
 //!   experts and the shared expert are plain two-layer MLPs with a squared ReLU,
-//!   `down(relu(up x)^2)` (no gate projection, unlike the experts of [`crate::moe`]).
+//!   `down(relu(up x)^2)` (no gate projection, unlike the experts of `crate::moe`).
 //! - MLP (`mlp`): the same two-layer MLP, dense (the Nemotron-H 8B / 47B / 56B models).
 //!
 //! The time step is clamped to the config's `time_step_limit`, `[0, inf]` in the released
@@ -36,7 +36,7 @@
 //!   `dt_bias` under `_fp32_params`, and the experts stacked with the two matrix axes swapped
 //!   (`gate_and_up_projs` `[n, in, out]`, `down_projs`), which are transposed into owned
 //!   matrices at load (at the precision asked for);
-//! - llama.cpp GGUF files, named onto transformers' tensors by [`gguf_name`].
+//! - llama.cpp GGUF files, named onto transformers' tensors by `gguf_name`.
 //!
 //! Not here: the multi-token prediction head (`mtp.*`), which transformers does not run
 //! either; expert groups (`n_group > 1`) and the MoE latent projection (`moe_latent_size`),
@@ -79,7 +79,7 @@ pub enum Block {
 }
 
 /// The settings of a Nemotron-H model (`config.json`, the `text_config` / `llm_config` of a
-/// speech LM, or a GGUF header through [`gguf_config`]).
+/// speech LM, or a GGUF header through `gguf_config`).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NemotronConfig {

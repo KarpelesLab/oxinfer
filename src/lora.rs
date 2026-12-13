@@ -14,7 +14,7 @@
 //! embedding's `lora_embedding_A` (`[r, vocab]`) / `lora_embedding_B` (`[hidden, r]`) go on the
 //! embedding table ([`EmbedDelta`]).
 //!
-//! llama.cpp's GGUF adapters (`convert_lora_to_gguf.py`) are read too ([`gguf`]): their tensor
+//! llama.cpp's GGUF adapters (`convert_lora_to_gguf.py`) are read too (`gguf`): their tensor
 //! names are mapped to the same module paths, their layout is the base GGUF file's.
 //!
 //! User adapters ([`attach_specs`], `--lora FILE[:SCALE]`, the engine's `lora` option) are on from
@@ -24,7 +24,7 @@
 //! ([`crate::model::Lin::merge_lora`]).
 //!
 //! Routed MoE experts (Qwen MoE: `layers.N.mlp.experts`, Gemma 4 26B-A4B: `layers.N.experts`) are
-//! adapted per expert, in either layout PEFT produces for them ([`LoraAdapter::attach_experts`]):
+//! adapted per expert, in either layout PEFT produces for them (`LoraAdapter::attach_experts`):
 //! - stacked parameters (`LoraConfig(target_parameters=["experts.gate_up_proj",
 //!   "experts.down_proj"])` on the current transformers classes, whose experts are 3-D
 //!   `[experts, out, in]` parameters): one wrapper per parameter, nested, saved as
@@ -56,7 +56,7 @@ mod gguf;
 pub use crate::sd::lora::LoraSpec;
 
 /// The low-rank update of one linear layer, attached to its `Lin`. Several adapters on the same
-/// layer chain their updates ([`LoraDelta::push`]).
+/// layer chain their updates (`LoraDelta::push`).
 pub struct LoraDelta {
     /// `[r, n_in]`
     a: Vec<f32>,
@@ -933,7 +933,7 @@ impl LoraAdapter {
 
     /// Loads a llama.cpp LoRA adapter (`general.type = adapter`, `adapter.type = lora`, as
     /// `convert_lora_to_gguf.py` writes them) for the base model whose GGUF header is `base`:
-    /// see [`gguf`]. Its tensors are named after the base file's (`blk.N.attn_output.weight.lora_a`)
+    /// see `gguf`. Its tensors are named after the base file's (`blk.N.attn_output.weight.lora_a`)
     /// and laid out as stored there, so it only goes on a GGUF base of the same architecture.
     pub fn load_gguf(path: &Path, base: &crate::gguf::Header) -> Result<Self> {
         gguf::load(path, base)
@@ -977,7 +977,7 @@ impl LoraAdapter {
         self.active.store(true, Ordering::Relaxed);
     }
 
-    /// Merge the updates into the weights as they are attached (see [`LoraAdapter::put`]).
+    /// Merge the updates into the weights as they are attached (see `LoraAdapter::put`).
     pub fn set_merge(&mut self, on: bool) {
         self.merge = on;
     }
@@ -1469,7 +1469,7 @@ impl Switched {
 
 /// Loads the adapter at `path` (see [`LoraAdapter::open`]) for the base model at `base` and
 /// attaches it to `model` as runtime updates of `strength`, switched off. When the adapter does
-/// not fit the model, the updates attached before the failure are retired ([`retire`]): the
+/// not fit the model, the updates attached before the failure are retired (`retire`): the
 /// model computes what it did before.
 pub fn attach_switched<M: Adaptable + ?Sized>(model: &mut M, path: &Path, base: &Path, strength: f32) -> Result<Switched> {
     if !strength.is_finite() {

@@ -390,7 +390,7 @@ impl Lm {
         Ok(x)
     }
 
-    /// Feeds `t` rows (see [`Lm::embed`]) to the slow transformer. Returns the logits of the next
+    /// Feeds `t` rows (see `Lm::embed`) to the slow transformer. Returns the logits of the next
     /// semantic token (`codebook_size` values, then the end token's) and the normalized hidden
     /// state of the last row, which the fast transformer starts from.
     pub fn slow(&self, cache: &mut Cache, rows: &[u32], t: usize) -> Result<(Vec<f32>, Vec<f32>)> {

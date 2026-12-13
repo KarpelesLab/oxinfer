@@ -92,7 +92,7 @@ pub struct JanusOptions {
     pub mmap: bool,
     /// Compute device (process-wide; set by the first model loaded).
     pub device: DevicePref,
-    /// Where repo ids are downloaded (default [`crate::hf::cache_root`]).
+    /// Where repo ids are downloaded (default `crate::hf::cache_root`).
     pub cache_dir: Option<PathBuf>,
     /// Load the image generation parts (Janus-Pro: `gen_head`, `gen_embed`, `gen_aligner`, VQ
     /// decoder; JanusFlow: the generation encoder and decoder, and the VAE).

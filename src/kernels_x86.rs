@@ -288,7 +288,7 @@ pub unsafe fn block_tc<W: Load8>(
     }
 }
 
-/// Prefill GEMM micro-kernel: 8 weight rows times 8 tokens from a packed panel `xt` ([n_in][8]);
+/// Prefill GEMM micro-kernel: 8 weight rows times 8 tokens from a packed panel `xt` (`[n_in][8]`);
 /// weights are broadcast, accumulators are vectors over tokens.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]

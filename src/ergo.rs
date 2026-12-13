@@ -22,7 +22,7 @@
 //!   `sigmoid(logit) + router_bias` are taken, weighted by their sigmoid scores renormalized over
 //!   the chosen ones times `moe_routed_scaling_factor`. Each routed expert's output goes through
 //!   an RMS norm with that expert's own scale *before* the weighted sum, which is why the routed
-//!   experts do not run on [`crate::moe::Experts`] (it sums raw outputs). Experts have no gate:
+//!   experts do not run on `crate::moe::Experts` (it sums raw outputs). Experts have no gate:
 //!   one up projection, a squared ReLU, one down projection.
 //!
 //! Checkpoints are in the layout Amazon's training framework exports (`tok_embeddings`, `output`,
@@ -31,9 +31,9 @@
 //! in / 2]` bytes of two E2M1 codes (element `2j` in the low nibble of byte `j`), `*_scale` are
 //! `[experts, out, in / 32]` E8M0 exponent bytes, one per 32 elements along the input. The shared
 //! expert and the router are stored `[in, out]`. The routed experts are 575 of the release's 626
-//! GB, so nothing of them is copied or repacked: [`mxfp4_linear`] decodes the rows of the experts
+//! GB, so nothing of them is copied or repacked: `mxfp4_linear` decodes the rows of the experts
 //! a token is routed to straight from the mapped file, and the `[in, out]` matrices run as they
-//! are stored ([`in_out_linear`]). A checkpoint whose experts are bf16 (`[experts, in, out]`, the
+//! are stored (`in_out_linear`). A checkpoint whose experts are bf16 (`[experts, in, out]`, the
 //! layout of Amazon-FMR/Ergo-bf16) loads too; the MXFP8 one does not.
 //!
 //! The reference rounds what enters a matrix to bf16 and its experts' activations to MXFP8;

@@ -967,7 +967,7 @@ impl<'a> KimiModel<'a> {
 
     /// [`Self::forward_hidden_mm`] that also writes to `feats` (`[t, layers.len() * hidden]`) the
     /// running sum entering each of `layers`, `num_hidden_layers` standing for the last layer's
-    /// output. `record`: keep what a rollback inside this pass needs ([`KimiSession::truncate`]).
+    /// output. `record`: keep what a rollback inside this pass needs ([`KimiModel::truncate`]).
     pub fn forward_capture(
         &self,
         sess: &mut KimiSession,

@@ -1,9 +1,9 @@
 //! Requests that make no progress ([`WatchOptions`]; docs/cluster.md, "A member that accepts a
 //! request and produces nothing").
 //!
-//! Every tracked request counts its signs of progress ([`super::activity`]: a stage begun, prompt
-//! tokens read, a token, bytes fetched). One thread of the server ([`start`]) looks every second
-//! at those of the kinds that report each token ([`reports`]):
+//! Every tracked request counts its signs of progress (`super::activity`: a stage begun, prompt
+//! tokens read, a token, bytes fetched). One thread of the server (`start`) looks every second
+//! at those of the kinds that report each token (`reports`):
 //!
 //! - a request that **runs here** and shows none for longer than its stage's limit is marked as
 //!   stuck: logged once with what it waits on, shown so in the status (`stalled`), and, when
@@ -13,7 +13,7 @@
 //!   in its state (`work` of its `GET /v1/cluster`, read at each poll) and through the bytes of
 //!   its answer: without progress for longer than the limit, its connection is ended, and the
 //!   request runs on the next machine when nothing of the answer went out, or ends with an
-//!   error event when part of it did ([`super::peer::Peers::forward`]).
+//!   error event when part of it did (`super::peer::Peers::forward`).
 //!
 //! No limit is on a request's whole time: a generation that goes on producing tokens is never
 //! cut, however long it takes.

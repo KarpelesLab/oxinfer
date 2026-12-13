@@ -134,7 +134,7 @@ pub struct LookupStats {
     pub vetoed: usize,
 }
 
-/// The verification-outcome memory: per context (a hash of the last [`MEMORY_CONTEXT`] tokens,
+/// The verification-outcome memory: per context (a hash of the last `MEMORY_CONTEXT` tokens,
 /// direct-mapped, tagged), the draft token the target last rejected there and the token it
 /// produced instead.
 #[derive(Clone)]

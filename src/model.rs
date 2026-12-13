@@ -1588,7 +1588,7 @@ pub struct Layer<'a> {
 
 impl<'a> Model<'a> {
     /// The int8 layers with row scales (ComfyUI's int8 ConvRot text encoders) replaced by Q8
-    /// views of their bytes ([`Lin::q8_view_of_i8`]), which the device's GEMMs and plans take
+    /// views of their bytes (`Lin::q8_view_of_i8`), which the device's GEMMs and plans take
     /// (their Hadamard transform as the plan's `Op::Fold`); returns the replaced layers, which
     /// must outlive the model's use of the views (they hold the bytes when not mapped).
     pub fn q8_views_of_i8(&mut self) -> Vec<Lin<'a>> {
@@ -1815,7 +1815,7 @@ impl LayerCache {
     }
     /// Whether keys and values are stored as half (`kv_cache=f16`): the f32 accessors
     /// ([`Self::k_at`], [`Self::data`], ...) are then not available, and only the attention of
-    /// [`attention_ext`] / [`attention_rows`] reads it ([`Self::view_half`]).
+    /// `attention_ext` / `attention_rows` reads it (`Self::view_half`).
     pub fn is_half(&self) -> bool {
         self.half
     }
@@ -2576,8 +2576,8 @@ impl<'a> Model<'a> {
     /// whole chunk and those layers only on its last token (on none for earlier chunks), as
     /// llama.cpp does; the result is then the last token's hidden state alone.
     ///
-    /// A chunk of fewer tokens than [`crate::qwen::PREFILL_GPU_MIN`] (a short next turn, the end
-    /// of a prompt the cache held most of) runs on the prefill plan too ([`small_prompt_gpu`]).
+    /// A chunk of fewer tokens than `crate::qwen::PREFILL_GPU_MIN` (a short next turn, the end
+    /// of a prompt the cache held most of) runs on the prefill plan too (`small_prompt_gpu`).
     pub fn prefill_hidden(&self, sess: &mut Session, tokens: &[u32], mm: &[(usize, &[f32])], last: bool) -> Vec<f32> {
         let t = tokens.len();
         if t > 1 && mm.is_empty() && crate::qwen::prefill_gpu(t.max(crate::qwen::PREFILL_GPU_MIN), "plan") {

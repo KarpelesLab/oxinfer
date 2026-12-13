@@ -592,7 +592,7 @@ impl std::fmt::Debug for RawRaster {
     }
 }
 
-/// Ruling lines and the image-branch input from a rendered page (see [`render_raw`]).
+/// Ruling lines and the image-branch input from a rendered page.
 pub fn process_raster(raw: &RawRaster, with_rules: bool, with_img: bool) -> (Option<Rules>, Option<PageImage>) {
     if !with_rules && !with_img {
         return (None, None);

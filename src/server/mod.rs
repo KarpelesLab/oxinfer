@@ -850,12 +850,12 @@ pub struct ApiRequest {
     /// How many times the request was sent on by a server before it came here (the
     /// `X-Oxinfer-Hops` header of a request over a cluster link; 0: not said). A member that
     /// forwarded a request it was itself forwarded counts one more: the hops bound how often a
-    /// request moves from member to member ([`peer::MAX_HOPS`]).
+    /// request moves from member to member (`peer::MAX_HOPS`).
     pub hops: u8,
     /// The request names a client behind the one that connected (`X-Forwarded-For`,
     /// `Forwarded`, `X-Real-IP`, `Via` and the like): a reverse proxy passed it on, so the
     /// connection's address is the proxy's, not the client's. It only ever narrows what the
-    /// request may do ([`Api::local`]); no address is read from those headers.
+    /// request may do (`Api::local`); no address is read from those headers.
     pub proxied: bool,
     pub body: Vec<u8>,
 }

@@ -1355,7 +1355,7 @@ impl Pipeline {
     /// Qwen-Image-Layered: decomposes `image` into `p.layers` RGBA layers (back to front as the
     /// model orders them), following diffusers' `QwenImageLayeredPipeline`. `p.prompt` is a
     /// caption of the whole image (empty: the text encoder writes one, kept in
-    /// [`Pipeline::caption`]); `p.resolution` (640 or 1024) sets the working size, with the
+    /// `Pipeline::caption`); `p.resolution` (640 or 1024) sets the working size, with the
     /// image's aspect ratio.
     pub fn decompose(&mut self, image: &RgbImage, p: &Params, progress: &mut dyn FnMut(usize, usize)) -> Result<(Vec<RgbaImage>, Timings)> {
         if self.kind != Kind::Layered {

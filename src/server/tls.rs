@@ -6,11 +6,11 @@
 //!
 //! - the certificate: the user's own (`tls_cert` / `tls_key`), or a self-signed one made on
 //!   first use and kept in the state directory ([`super::ServerOptions::tls_dir`]), for the
-//!   names and addresses clients may know this machine by ([`Tls::wanted_names`]), made again
+//!   names and addresses clients may know this machine by (`Tls::wanted_names`), made again
 //!   when that set grows or the certificate nears its end; and beside it the certificate of a
 //!   public authority for one name, when one is held;
 //! - which clients are local ([`is_local`]) and what a plain-HTTP request from another gets
-//!   ([`Tls::plain_http`]): a redirect to `https://` for a page, a refusal for anything else.
+//!   (`Tls::plain_http`): a redirect to `https://` for a page, a refusal for anything else.
 //! - the challenges of the certificate authority that are answered on the listeners.
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -68,7 +68,7 @@ pub fn canonical(ip: IpAddr) -> IpAddr {
 /// Whether an address is a local one by its range: loopback, the private networks of RFC 1918,
 /// link-local (169.254/16, fe80::/10), carrier-grade NAT (100.64/10) and IPv6 unique local
 /// addresses (fc00::/7). Clients at such addresses are served plain HTTP; so are the machine's
-/// own addresses ([`Tls::is_local`]).
+/// own addresses (`Tls::is_local`).
 pub fn is_local(ip: IpAddr) -> bool {
     match canonical(ip) {
         IpAddr::V4(a) => {

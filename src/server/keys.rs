@@ -16,17 +16,17 @@
 //! | `POST /v1/keys/revoke` | `{"key"}`: a name or an id (or the beginning of one); also `DELETE /v1/keys/{id}` |
 //!
 //! All three are an admin's (a loopback listener, the server's own key or an admin key), by the
-//! management API's rules ([`super::Api::manage`]), and never served over a cluster link.
+//! management API's rules (`super::Api::manage`), and never served over a cluster link.
 //!
 //! The store can also be acted on without a server, by whoever may write its file
 //! ([`local_add`], [`local_list`], [`local_revoke`]; `oxinfer keys --local`): the way a server
 //! that refuses every change over HTTP (a non-loopback listener without a key) gets its first
 //! key. Writers take turns (a lock file) and each merges the file into what it writes, and a
-//! running server takes in what the file gained ([`Keys::reload`], every five seconds, and
+//! running server takes in what the file gained (`Keys::reload`, every five seconds, and
 //! when a request presents a key it does not know).
 //!
-//! In a cluster the members tell one another their records ([`Keys::gossip_for`],
-//! [`Keys::merge`]), so that a key works on every member. The records form a set that only
+//! In a cluster the members tell one another their records (`Keys::gossip_for`,
+//! `Keys::merge`), so that a key works on every member. The records form a set that only
 //! grows, each with a revocation that is only ever set: merging two copies is their union, a
 //! record revoked in either being revoked in the result. Nothing is decided by a clock or a
 //! counter, so two members that make keys at once both keep theirs, and a member that was away

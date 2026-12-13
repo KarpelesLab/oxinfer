@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 /// The repository of the released model.
 pub const REPO: &str = "Edge0/Audio8-TTS-Realistic-Air";
 /// The codec's file, beside the checkpoint in the repository, unless `config.json` names
-/// another (a download takes it with the weights: [`crate::hf`]'s extra files).
+/// another (a download takes it with the weights: `crate::hf`'s extra files).
 pub const CODEC_FILE: &str = "codec.pth";
 
 /// Frames between two pieces of streamed audio (about 1.5 s).

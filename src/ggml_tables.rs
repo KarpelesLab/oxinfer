@@ -1,5 +1,5 @@
 //! Lookup tables of the ggml i-quant formats, generated from ggml/src/ggml-common.h of
-//! llama.cpp (https://github.com/ggml-org/llama.cpp, MIT License, Copyright (c) 2023-2024 The ggml
+//! llama.cpp (<https://github.com/ggml-org/llama.cpp>, MIT License, Copyright (c) 2023-2024 The ggml
 //! authors). Grid entries pack one int8 or uint8 value per byte, lowest byte first.
 
 #![allow(clippy::unreadable_literal)]

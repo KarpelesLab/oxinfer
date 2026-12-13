@@ -1,7 +1,7 @@
 //! Thinking Machines' Inkling-2 text decoder, as transformers' `Inkling2TextModel` (`inkling2`:
 //! thinkingmachines/Inkling-2-Small and Inkling-2-Small-MXFP8) and `Inkling2LoopTextModel`
 //! (`inkling2_loop`: thinkingmachines/Inkling-2-Mini, see [`LoopConfig`]), from the releases or
-//! from GGUF files ([`gguf_config`], [`gguf_name`]). The vision tower is in
+//! from GGUF files (`gguf_config`, `gguf_name`). The vision tower is in
 //! [`crate::inkling_vision`].
 //!
 //! - The token embedding goes through an RMS norm. There are no position embeddings and no
@@ -2739,7 +2739,7 @@ impl<'a> Inkling2Model<'a> {
         Some(kept)
     }
 
-    /// One token for each session in one pass on the device ([`DevEngine::run_rows`]): the
+    /// One token for each session in one pass on the device (`DevEngine::run_rows`): the
     /// logits of each, those of its one-token pass. None where the device does not take it (a
     /// session with interventions or kept on the host, no device, one row).
     pub fn forward_rows(&self, sess: &mut [&mut Inkling2Session], tokens: &[u32]) -> Option<Vec<Vec<f32>>> {

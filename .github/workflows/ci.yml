@@ -53,6 +53,12 @@ jobs:
       - name: Clippy (all features, warnings denied)
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+      - name: Check public documentation
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --all-features --no-deps --lib
+
       # The feature sets dependents use: none (there with the binary, tests and examples too, as
       # their feature gates break unseen otherwise), oxideav-core types only, and the defaults.
       - name: Clippy (feature subsets)

@@ -821,7 +821,7 @@ impl QwenSession {
         self.split.as_ref().is_some_and(|s| s.recurrent)
     }
 
-    /// Takes a [`Checkpoint`] of the current position (none when there is one already, `max` is
+    /// Takes a `Checkpoint` of the current position (none when there is one already, `max` is
     /// 0 or the session is not [checkpointable](QwenSession::checkpointable)), keeping at most
     /// `max`: past that the lowest one (a shared prefix, say) and the newest stay, the second
     /// lowest goes. Each holds the recurrent layers' states, read from the host's buffers, which
@@ -3606,7 +3606,7 @@ impl QwenModel<'_> {
     }
 
     /// [`crate::generate::TextLm::prefill_hidden`]: a chunk of fewer tokens than
-    /// [`PREFILL_GPU_MIN`] runs on the prefill plan too (see [`crate::model::small_prompt_gpu`]).
+    /// `PREFILL_GPU_MIN` runs on the prefill plan too (see `crate::model::small_prompt_gpu`).
     pub fn prefill_hidden(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         self.prefill_hidden_last(sess, tokens, mm, true)
     }

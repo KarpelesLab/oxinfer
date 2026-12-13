@@ -320,7 +320,7 @@ macro_rules! wide_fn {
 }
 pub(crate) use wide_fn;
 
-/// y[t][o] = sum_i w[o][i] * x[t][i]
+/// `y[t][o] = sum_i w[o][i] * x[t][i]`
 ///
 /// `w` is `[n_out, n_in]` bf16 row-major (PyTorch Linear layout),
 /// `x` is `[t, n_in]` f32, `y` is `[t, n_out]` f32.
@@ -1941,7 +1941,7 @@ pub trait QMat: Sync {
         false
     }
     /// Whether `rows_multi` of `t` tokens reads the activations with the tokens side by side
-    /// ([`crate::quant::LaneAct`]: x86-64 with AVX-512 VNNI), which the driver then makes before
+    /// (`crate::quant::LaneAct`: x86-64 with AVX-512 VNNI), which the driver then makes before
     /// its parallel region. For two tokens too where that beats the pair kernels (`rows_tc`).
     fn lanes(&self, _t: usize) -> bool {
         false
@@ -2372,7 +2372,7 @@ thread_local! {
     static PREFILL_GEMM_HERE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// See [`set_decode_max_tokens`] (and [`decode_max_scope`], which overrides it on one thread).
+/// See [`set_decode_max_tokens`] (and `decode_max_scope`, which overrides it on one thread).
 pub fn decode_max_tokens() -> usize {
     match DECODE_MAX_HERE.with(|c| c.get()) {
         0 => DECODE_MAX_TOKENS.load(std::sync::atomic::Ordering::Relaxed),
@@ -2386,7 +2386,7 @@ pub fn decode_max_tokens() -> usize {
 /// GEMM when compute-bound, which matters little when the weights stream from storage.
 ///
 /// Process-wide, except in this crate's lib tests, where it is the calling thread's (as
-/// [`decode_max_scope`] without the restore): tests run in parallel, and one raising the limit
+/// `decode_max_scope` without the restore): tests run in parallel, and one raising the limit
 /// would move another's passes of 8 to 15 tokens between the decode kernels and the GEMM, whose
 /// rounding differs, while it compares them bit for bit.
 pub fn set_decode_max_tokens(n: usize) {
@@ -4148,7 +4148,7 @@ pub fn rmsnorm_f32w_rows_inplace(x: &mut [f32], n: usize, w: &[f32], eps: f32) {
     for_chunks(x, n, par, |_, xi| rmsnorm_f32w_inplace(xi, w, eps));
 }
 
-/// a[i] = silu(a[i]) * b[i]
+/// `a[i] = silu(a[i]) * b[i]`
 pub fn silu_mul(a: &mut [f32], b: &[f32]) {
     let _timer = prof::start(Cat::Elementwise);
     let par = a.len() >= PAR_MIN;
@@ -4216,7 +4216,7 @@ fn par_chunk(len: usize) -> usize {
     (len.div_ceil(pool::threads())).max(1024).next_multiple_of(16)
 }
 
-/// a[i] = gelu(a[i]) * b[i]
+/// `a[i] = gelu(a[i]) * b[i]`
 pub fn gelu_mul(a: &mut [f32], b: &[f32]) {
     let _timer = prof::start(Cat::Elementwise);
     let par = a.len() >= PAR_MIN;

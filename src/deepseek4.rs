@@ -32,7 +32,7 @@
 //!
 //! Checkpoints: DeepSeek's naming (`layers.N.attn.wq_a.weight`, `layers.N.ffn.experts.E.w1.weight`,
 //! ...; float tensors; the experts are renamed `gate_proj` / `down_proj` / `up_proj` on open,
-//! [`native_name`]) and llama.cpp GGUF files (`deepseek4`, named onto the same by [`gguf_name`]).
+//! `native_name`) and llama.cpp GGUF files (`deepseek4`, named onto the same by `gguf_name`).
 //! The model's DSpark draft is in [`crate::dspark`].
 //!
 //! Runtime interventions ([`crate::intervene`]). The residual stream is the `hc_mult` copies, and
@@ -449,7 +449,7 @@ impl DeepSeek4Session {
         self.gpu_kept = self.gpu_kept.min(pos);
     }
 
-    /// Takes a [`Checkpoint`] of the current position (none when there is one already or `max`
+    /// Takes a `Checkpoint` of the current position (none when there is one already or `max`
     /// is 0), keeping at most `max`: past that the lowest one (a shared prefix, say) and the
     /// newest stay, the second lowest goes. Each holds the window's raw keys and the
     /// compressors' pending rows of every layer (DeepSeek-V4.1-Flash: about 22 MB).

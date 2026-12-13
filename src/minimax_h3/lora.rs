@@ -25,7 +25,7 @@
 //!
 //! Without an alpha the scale is 1 (alpha = rank). Either naming goes on either layout of the
 //! base weights: a module on a matrix this checkpoint stores split, fused or with its rows in
-//! another order is redistributed by rows ([`Dit::lora_parts`]). The release's own layout
+//! another order is redistributed by rows (`Dit::lora_parts`). The release's own layout
 //! (`qkv_proj` interleaved per head) has the names of ComfyUI's, so a `qkv_proj` module is always
 //! read as ComfyUI's. A key that is not a low-rank pair or a module that matches no layer is an
 //! error. Modules on the AdaLN projections (`minimax_h3_fl2v_turbo_8step_v1.2`) need the

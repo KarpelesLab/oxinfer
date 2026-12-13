@@ -8,7 +8,7 @@
 //! folded, a `QuantizeLinear` feeding one `DequantizeLinear` becomes one fake-quantization step,
 //! and `Relu` / fake quantization after a `Conv` or an `Add` run inside it. Convolutions run
 //! channels-last (`[N, H, W, C]` in memory while shapes stay `[N, C, H, W]`): pointwise ones as
-//! one GEMM over the pixels ([`crate::sd::ops::matmul_f32`]), depthwise ones vectorized across
+//! one GEMM over the pixels (`crate::sd::ops::matmul_f32`), depthwise ones vectorized across
 //! the channels, the others as im2col + GEMM; tensors go back to `NCHW` where an operator needs
 //! it, and every graph output is `NCHW`.
 //!
@@ -17,7 +17,7 @@
 //! memory.
 //!
 //! Quantized (QDQ) graphs run with ONNX Runtime's integer arithmetic where its CPU provider fuses
-//! them into `QLinearConv` / `QLinearAdd` ([`exactify`]): a convolution sums the integers
+//! them into `QLinearConv` / `QLinearAdd` (`exactify`): a convolution sums the integers
 //! behind its fake-quantized input (`q - zp`) times the int8 weights plus the int32 bias (exact
 //! in f32 below 2^24, which load time checks) and rounds `float(sum) * (s_in * w_scale /
 //! s_out)` half to even; an addition computes `f32(sa / sc) (qa - za) + f32(sb / sc) (qb - zb)

@@ -628,7 +628,7 @@ impl Sd3Transformer {
 
     /// What the passes of a generation read of one prompt and do not change: its context tokens
     /// through `context_embedder` and its pooled embedding through the text projection, computed
-    /// once instead of at every step ([`Transformer::forward_text`]).
+    /// once instead of at every step ([`Sd3Transformer::forward_text`]).
     pub fn text(&self, ctx: &[f32], n_ctx: usize, pooled: &[f32]) -> Result<TextCond> {
         let c = &self.cfg;
         if ctx.len() != n_ctx * c.joint_dim || pooled.len() != c.pooled_dim {
@@ -690,7 +690,7 @@ impl Sd3Transformer {
         self.forward_text(latent, h, w, &self.text(ctx, n_ctx, pooled)?, t)
     }
 
-    /// [`Transformer::forward`] on a prompt's [`Transformer::text`] (the same result: the
+    /// [`Sd3Transformer::forward`] on a prompt's [`Sd3Transformer::text`] (the same result: the
     /// text's part computed once per generation).
     pub fn forward_text(&self, latent: &[f32], h: usize, w: usize, text: &TextCond, t: f32) -> Result<Vec<f32>> {
         let c = &self.cfg;
@@ -738,7 +738,7 @@ fn mlp2(l: &[Dense; 2], x: &[f32]) -> Vec<f32> {
     l[1].forward_vec(&h)
 }
 
-/// A prompt's part of the SD 3 transformer's input ([`Transformer::text`]): the same for every
+/// A prompt's part of the SD 3 transformer's input ([`Sd3Transformer::text`]): the same for every
 /// step of a generation.
 pub struct TextCond {
     /// `[n_ctx, hidden]`: the context tokens after `context_embedder`.

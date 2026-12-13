@@ -22,7 +22,7 @@
 //!
 //! Which kernels a quantized matmul takes is not decided by the model and the pass alone: the
 //! thread that runs it says whether it is reading a prompt, which prefill GEMM is selected and
-//! up to how many tokens the decode kernels run ([`crate::kernels::PassKernels`]). The front's
+//! up to how many tokens the decode kernels run (`crate::kernels::PassKernels`). The front's
 //! answer goes with every pass and every request for logits, and the worker runs its half under
 //! it, whatever its own process has set.
 //!
@@ -36,8 +36,8 @@
 //! else the model sends; each answered with `u32` status, `u32` message length, `u64` position,
 //! `u32` rows, `u32` logits, the message, the rows and the logits.
 //!
-//! Another architecture joins by implementing [`Tail`] for its model (the worker's side of a
-//! pass), sending its front's passes through [`Sess`], and naming itself in [`plan`] and
+//! Another architecture joins by implementing `Tail` for its model (the worker's side of a
+//! pass), sending its front's passes through `Sess`, and naming itself in [`plan`] and
 //! [`Worker::start`].
 
 use crate::glm5::{Glm5Config, Glm5Model};

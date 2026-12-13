@@ -14,7 +14,7 @@
 //! path).
 //!
 //! The block layouts and the i-quant grid tables (`ggml_tables.rs`) come from ggml
-//! (https://github.com/ggml-org/llama.cpp, MIT License, Copyright (c) 2023-2024 The ggml authors).
+//! (<https://github.com/ggml-org/llama.cpp>, MIT License, Copyright (c) 2023-2024 The ggml authors).
 
 use crate::kernels::{QMat, bf16_to_f32};
 use crate::quant::{PageVec, PairAct, QAct, QBLOCK, QBuf, f16_to_f32};

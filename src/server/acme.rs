@@ -14,7 +14,7 @@
 //! directory (`acme/` in [`super::ServerOptions::tls_dir`], files readable by the user only),
 //! one directory per authority. The certificate is reused across restarts and renewed at two
 //! thirds of its life. The authority's budget is small and, for g-dns.net names, shared by
-//! everyone who uses them, so the client holds back ([`next_attempt`]): a certificate is asked
+//! everyone who uses them, so the client holds back (`next_attempt`): a certificate is asked
 //! for a name (the signing request sent, which is what the authority counts) at most once a day,
 //! a failure doubles the wait before the next try (five minutes at first, a day at most), and
 //! the authority's `Retry-After` is kept. Before anything is asked, the name is resolved and must

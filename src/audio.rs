@@ -57,7 +57,7 @@ fn resample_at(x: &[f32], i: usize, ratio: f64, cutoff: f64) -> f32 {
 /// `i * from mod to`: the normalized kernels of the `to / gcd` phases are tabulated once (in
 /// f64, as the sums are) and every output whose 65 taps are inside the input is one dot product,
 /// in parallel blocks; the outputs at the two ends, whose taps are cut, come from the definition
-/// ([`resample_at`]), as does every output when the rates share no useful divisor. Within 6e-8
+/// (`resample_at`), as does every output when the rates share no useful divisor. Within 6e-8
 /// of the definition evaluated tap by tap on one thread (what this function did before: a sine
 /// and a cosine per tap, 1.77 s for two minutes of 24 kHz audio where this takes 1 to 2 ms; see
 /// the tests and docs/whisper.md).

@@ -2,14 +2,14 @@
 //! master (docs/cluster.md).
 //!
 //! Every member runs the whole server. Each holds the cluster secret, from which it derives the
-//! cluster's certificate authority ([`ident`]); members talk over mutual TLS 1.3 on the cluster
-//! port ([`link`]), so only holders of the secret can speak to one another, and what they say is
+//! cluster's certificate authority (`ident`); members talk over mutual TLS 1.3 on the cluster
+//! port (`link`), so only holders of the secret can speak to one another, and what they say is
 //! encrypted. Over those links travel: HTTP requests handled by the member's ordinary request
 //! handler (the member's state and its view of the membership every few seconds, and at once when
 //! its state changes: docs/cluster.md, "How often the members talk"; pings,
-//! and the clients' requests forwarded to the member that should run them: [`super::peer`]), a
+//! and the clients' requests forwarded to the member that should run them: `super::peer`), a
 //! bounded burst to measure a link's throughput, and the rows of a model split between two
-//! members ([`auto`], [`crate::split`]).
+//! members (`auto`, [`crate::split`]).
 //!
 //! A member is known by its node id (of its own key) and reached at any of its addresses: those
 //! it lists (its interfaces), those other members saw it connect from. Each address is probed;

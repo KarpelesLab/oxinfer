@@ -165,7 +165,7 @@ pub struct LoadOptions {
     pub mmap: bool,
     /// Compute device (process-wide; set by the first model loaded).
     pub device: DevicePref,
-    /// Where repo ids are downloaded (default [`crate::hf::cache_root`]).
+    /// Where repo ids are downloaded (default `crate::hf::cache_root`).
     pub cache_dir: Option<PathBuf>,
     /// The image tokenizer: a folder (`Nemotron-Labs-Image-Tokenizer/`) or a repo id holding
     /// that folder. None: the checkpoint's own folder, else [`REPO`]'s, fetched on first use.

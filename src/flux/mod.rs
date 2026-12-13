@@ -1,5 +1,5 @@
-//! FLUX.1: text to image ([schnell] / [dev]) and instruction-based image editing (FLUX.1
-//! Kontext [dev]), following diffusers' `FluxPipeline` / `FluxKontextPipeline`.
+//! FLUX.1: text to image (``[schnell]`` / ``[dev]``) and instruction-based image editing (FLUX.1
+//! Kontext `[dev]`), following diffusers' `FluxPipeline` / `FluxKontextPipeline`.
 //!
 //! The pieces are reusable on their own: [`vae`] (the 16-channel FLUX autoencoder, encode and
 //! decode, 2x2 latent packing), [`sched`] (flow-matching Euler with resolution-dependent shift),
@@ -20,7 +20,7 @@
 //! Several references are appended one after the other, each at its own position
 //! ([`RefLayout`]).
 //!
-//! Chroma (`lodestones/Chroma1-HD`, diffusers' `ChromaPipeline`) is FLUX.1 [schnell] with the
+//! Chroma (`lodestones/Chroma1-HD`, diffusers' `ChromaPipeline`) is FLUX.1 `[schnell]` with the
 //! modulation layers replaced by one small network, T5 alone as the text encoder, a token mask
 //! and true classifier-free guidance: [`chroma`] has what differs, and the same [`Pipeline`]
 //! runs it (text to image).
@@ -29,7 +29,7 @@
 //! (diffusers' `FluxImg2ImgPipeline` / `FluxInpaintPipeline`: `strength`, mask blending in latent
 //! space), FLUX.1 Fill (384 input channels: noise, masked-image latents and the mask), FLUX.1
 //! Canny / Depth (128: noise and the control image's latents; also as BFL's control LoRAs on
-//! FLUX.1 [dev]) and FLUX.1 Redux image prompts ([`redux`]). LoRA files are applied at load
+//! FLUX.1 `[dev]`) and FLUX.1 Redux image prompts ([`redux`]). LoRA files are applied at load
 //! ([`lora`]); the transformer also loads from BFL's single-file safetensors and the VAE from
 //! `ae.safetensors`.
 
@@ -76,7 +76,7 @@ pub const PREFERRED_KONTEXT_RESOLUTIONS: [(usize, usize); 17] = [
     (1568, 672),
 ];
 
-/// The default diffusers base for GGUF transformers: an ungated copy of FLUX.1 Kontext [dev]
+/// The default diffusers base for GGUF transformers: an ungated copy of FLUX.1 Kontext `[dev]`
 /// (its text encoders, VAE, tokenizers and scheduler are those of every FLUX.1 model).
 pub const DEFAULT_BASE: &str = "unsloth/FLUX.1-Kontext-dev";
 
@@ -250,7 +250,7 @@ pub struct Inputs<'a> {
     /// Inpainting / Fill: white (>= 50% luma) is repainted, black kept; any size (resized to the
     /// output like the image).
     pub mask: Option<&'a RgbImage>,
-    /// FLUX.1 Canny / Depth (or [dev] with a control LoRA): the edge or depth map.
+    /// FLUX.1 Canny / Depth (or `[dev]` with a control LoRA): the edge or depth map.
     pub control: Option<&'a RgbImage>,
     /// FLUX.1 Redux: image prompts (the pipeline must be loaded with `LoadOptions::redux`).
     pub image_prompts: &'a [RgbImage],

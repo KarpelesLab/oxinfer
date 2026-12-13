@@ -1,6 +1,6 @@
 //! Tiny random Qwen3.5 checkpoints (bf16 noise from a fixed-seed generator: deterministic,
 //! meaningless) for tests that run the model, its MTP layer, the engine and the server without a
-//! real one ([`write`]): three Gated DeltaNet layers then a gated full-attention layer of width
+//! real one ([`write()`]): three Gated DeltaNet layers then a gated full-attention layer of width
 //! 256, with the head sizes the GPU decode kernels take (128), dense or MoE (4 experts, 2 per
 //! token, a gated shared expert), with or without an MTP layer, beside a byte-level
 //! `tokenizer.json` (one token per byte) carrying the chat format's tokens ([`SPECIAL`] from
@@ -195,7 +195,7 @@ pub fn write(dir: &Path, moe: bool, mtp: bool) -> Result<()> {
     t.write(dir)
 }
 
-/// Writes a random PEFT LoRA adapter for [`write`]'s dense models into the folder `dir`
+/// Writes a random PEFT LoRA adapter for [`write()`]'s dense models into the folder `dir`
 /// (`adapter_config.json`, `adapter_model.safetensors`): rank 4, alpha 8, on the MLP projections
 /// of every layer, `A` and `B` noise of width `scale` from `seed`.
 pub fn write_adapter(dir: &Path, seed: u64, scale: f32) -> Result<()> {
@@ -218,7 +218,7 @@ pub fn write_adapter(dir: &Path, seed: u64, scale: f32) -> Result<()> {
     std::fs::write(&path, config.to_string()).with_context(|| path.display().to_string())
 }
 
-/// Writes a random PEFT LoRA adapter of [`write`]'s dense MTP layer into the folder `dir`: rank
+/// Writes a random PEFT LoRA adapter of [`write()`]'s dense MTP layer into the folder `dir`: rank
 /// 4, alpha 8, on `mtp.fc`, the layer's query, key, value and output projections and its MLP
 /// projections, `A` and `B` noise of width `scale` from `seed`.
 pub fn write_mtp_adapter(dir: &Path, seed: u64, scale: f32) -> Result<()> {
@@ -249,7 +249,7 @@ pub fn write_mtp_adapter(dir: &Path, seed: u64, scale: f32) -> Result<()> {
     std::fs::write(&path, config.to_string()).with_context(|| path.display().to_string())
 }
 
-/// Writes a tiny random DSpark draft for [`write`]'s models into the folder `dir` (`config.json`
+/// Writes a tiny random DSpark draft for [`write()`]'s models into the folder `dir` (`config.json`
 /// and bf16 safetensors in the Hugging Face layout): one Qwen3 GQA layer half as wide as the
 /// target, with its own embeddings and LM head, blocks of 3, reading the streams entering the
 /// target's layers 0 and 1, a Markov head and a confidence head.
@@ -301,7 +301,7 @@ pub fn write_draft(dir: &Path, seed: u64) -> Result<()> {
 /// Writes a tiny random dense checkpoint into the folder `dir`, in the Hugging Face layout of
 /// Qwen3 (`llama` false: per-head query / key norms) or Llama 3 (`llama` true: none): three
 /// full-attention layers of width 64 (4 heads over 2 key / value heads of 16), SiLU MLPs of 128,
-/// tied embeddings, [`write`]'s tokenizer. The models the LoRA trainer's tests run
+/// tied embeddings, [`write()`]'s tokenizer. The models the LoRA trainer's tests run
 /// (`crate::lora_train`).
 pub fn write_dense(dir: &Path, llama: bool) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
@@ -349,7 +349,7 @@ pub fn write_dense(dir: &Path, llama: bool) -> Result<()> {
 /// into the folder `dir`: width 64, two Gated DeltaNet layers, a gated full-attention layer (4
 /// heads over 2 key / value heads of 16, a quarter of each rotated), a third Gated DeltaNet
 /// layer; the DeltaNet layers with 4 value heads over 2 key heads of 16 and a convolution of 4;
-/// SiLU MLPs of 96, tied embeddings, [`write`]'s tokenizer.
+/// SiLU MLPs of 96, tied embeddings, [`write()`]'s tokenizer.
 pub fn write_train(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
     let (h, heads, kv, hd, inter) = (64usize, 4usize, 2usize, 16usize, 96usize);

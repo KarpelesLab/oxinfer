@@ -176,7 +176,7 @@ impl Updates {
 /// web GUI or this was called already.
 ///
 /// With a `restart`, the server also looks for a newer release by itself from then on, and
-/// installs it once idle ([`poll`]; [`super::super::ServerOptions::auto_update`]).
+/// installs it once idle (`poll`; [`super::super::ServerOptions::auto_update`]).
 pub fn allow_self_update(api: &Arc<Api>, restart: Option<Restart>) -> bool {
     let Some(w) = api.web.as_ref() else { return false };
     let polls = restart.is_some() && w.updates.enabled && w.updates.auto;

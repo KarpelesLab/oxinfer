@@ -363,7 +363,7 @@ impl KernelNodeParams {
     }
 }
 
-/// `CUDA_MEMCPY3D`, for a graph's copy nodes ([`CudaBackend::graph_dtoh`]: one row of bytes).
+/// `CUDA_MEMCPY3D`, for a graph's copy nodes (`CudaBackend::graph_dtoh`: one row of bytes).
 #[repr(C)]
 pub struct Memcpy3d {
     src_x: usize,
@@ -3300,8 +3300,8 @@ impl Backend for CudaBackend {
     /// GGUF weights, and bf16 matrices as the ggml BF16 format (the LM head of a prompt's last
     /// token, a draft's few rows): the decode plans' matvec (`mv_K`, a grid row per input row;
     /// `mvp_K` for a gate / up pair, SiLU). Over Q8 and Q4 weights, unless `gpu::exact`, a matrix
-    /// of [`QUANT_ROWS_MIN`] outputs or more alone (an LM head) through the same kernel
-    /// ([`Self::quant_wg`]: f32 sums, where the CPU's head rounds the activations to int8); a
+    /// of `QUANT_ROWS_MIN` outputs or more alone (an LM head) through the same kernel
+    /// (`Self::quant_wg`: f32 sums, where the CPU's head rounds the activations to int8); a
     /// draft's layers in those formats stay on the CPU.
     fn matvec_rows(&self, x: &[f32], t: usize, n_in: usize, jobs: &mut [crate::gpu::RowsJob]) -> bool {
         if jobs.is_empty() || !(1..=4).contains(&t) || !n_in.is_multiple_of(32) || x.len() < t * n_in || !self.bind() {

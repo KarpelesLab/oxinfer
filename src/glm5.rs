@@ -36,7 +36,7 @@
 //!
 //! Checkpoints: the release's safetensors (FP8 block-quantized matrices with
 //! `weight_scale_inv`, one module per expert; what `save_pretrained` writes too) and llama.cpp
-//! GGUF files, named onto the same tensors by [`gguf_name`].
+//! GGUF files, named onto the same tensors by `gguf_name`.
 //!
 //! Runtime interventions ([`crate::intervene`]): residual points as DeepSeek V4 on the copies
 //! (the mean is read, edits go to every copy) or on the single stream; neurons are the input of
@@ -68,7 +68,7 @@ pub fn is_model_type(mt: &str) -> bool {
 }
 
 /// The settings of a GLM-5.3 text model (`text_config` of a `glm5_next` checkpoint, the root of a
-/// `glm_moe_dsa` one, or a GGUF header through [`gguf_config`]).
+/// `glm_moe_dsa` one, or a GGUF header through `gguf_config`).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Glm5Config {

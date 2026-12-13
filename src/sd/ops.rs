@@ -1035,7 +1035,7 @@ pub fn gelu_erf(x: f32) -> f32 {
 }
 
 /// [`gelu_erf`] in f32, branch-free so that a loop over it vectorizes (16 values per step under
-/// [`crate::kernels::wide`]): erfc by the same Numerical Recipes Chebyshev fit, with
+/// `crate::kernels::wide`): erfc by the same Numerical Recipes Chebyshev fit, with
 /// [`crate::kernels::fast_exp`]. [`erf`] evaluates the fit in f64, one value at a time; the two
 /// agree within 3e-7 of the result's scale (see the tests of `demucs` and `voice_isolator`).
 #[inline(always)]

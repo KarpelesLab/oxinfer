@@ -59,7 +59,7 @@ use tower::{Tower, TowerConfig, TowerState};
 /// The repository of the released model.
 pub const REPO: &str = "fishaudio/drama-3";
 /// The codec's file, beside the checkpoint in the repository (a download takes it with the
-/// weights: [`crate::hf`]'s extra files).
+/// weights: `crate::hf`'s extra files).
 pub const CODEC_FILE: &str = "codec.pth";
 
 const TTS_INSTRUCTION: &str = "convert the provided text to speech";

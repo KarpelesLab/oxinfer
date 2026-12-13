@@ -11,7 +11,7 @@
 //! tokens, and the backward through all of it down to the lowest adapted layer: the frozen
 //! projections transposed (`W^T g` read from the weights as stored, no transposed copy), the
 //! adapters' products, the norms, SwiGLU, the attention (FlashAttention-2's two passes: per
-//! query, then per key), and the delta rule (its states kept every [`CHUNK`] tokens and rebuilt
+//! query, then per key), and the delta rule (its states kept every `CHUNK` tokens and rebuilt
 //! a chunk at a time, as on the CPU). The host looks up the token embeddings and sums the loss.
 //! [`DeviceAdapter`] keeps an adapter, its gradients and AdamW's moments on the device, so a
 //! training step (gradient-norm clipping and the update) runs there too.

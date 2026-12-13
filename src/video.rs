@@ -1,6 +1,6 @@
 //! Video input: frame sampling as the Hugging Face video processors do it, and (with the
 //! `media` feature) decoding through oxideav, from a video file or from a directory of frames.
-//! Decoded frames in memory are [`crate::av::VideoClip`] (the `oxideav` feature).
+//! Decoded frames in memory are `crate::av::VideoClip` (the `oxideav` feature).
 //!
 //! oxideav (pure Rust) demuxes MP4 / MOV / Matroska / WebM / AVI and decodes H.264, H.265, AV1,
 //! VP8, VP9, MPEG-4 Part 2 and Motion JPEG; a directory of image files (sorted by name) is read
@@ -91,7 +91,7 @@ pub struct Clip {
     /// Frames in the clip.
     pub total: usize,
     /// Presentation time of each sampled frame in seconds from the first frame, when the frames
-    /// carry timestamps (in-memory clips, [`crate::av::VideoClip`]); `None`: index / fps.
+    /// carry timestamps (in-memory clips, `crate::av::VideoClip`); `None`: index / fps.
     pub pts: Option<Vec<f64>>,
 }
 

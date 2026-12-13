@@ -1,5 +1,5 @@
 //! Chroma (`lodestones/Chroma1-HD`, diffusers `ChromaPipeline` / `ChromaTransformer2DModel`):
-//! FLUX.1 [schnell] with the per-block modulation layers pruned. What differs from FLUX.1 is
+//! FLUX.1 `[schnell]` with the per-block modulation layers pruned. What differs from FLUX.1 is
 //! here; the blocks, RoPE, VAE, T5 encoder and scheduler are the FLUX ones.
 //!
 //! - No CLIP and no pooled-text projection, no guidance embedding. Every modulation vector of

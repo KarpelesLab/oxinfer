@@ -1128,7 +1128,7 @@ impl WhisperModel {
     }
 
     /// Whether greedy steps of a sequence in state `st` chain on the device
-    /// ([`WhisperModel::greedy_chain`]).
+    /// (`WhisperModel::greedy_chain`).
     pub fn chains(&self, st: &DecState) -> bool {
         st.dev.is_some()
             && *self.dev_chains.get_or_init(|| {

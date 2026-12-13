@@ -63,7 +63,7 @@ pub fn is_pack(dir: &Path) -> bool {
 }
 
 /// A Hugging Face repository listing of a packed checkpoint: every file but the model card
-/// (the hub's file selection, [`crate::hf`]).
+/// (the hub's file selection, `crate::hf`).
 pub fn repo_files(names: &[&str]) -> Option<Vec<String>> {
     let has = |n: &str| names.contains(&n);
     if !(has(MANIFEST) && has("steering.safetensors") && has("luts.safetensors") && has("config.json")) {

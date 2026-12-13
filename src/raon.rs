@@ -10,14 +10,14 @@
 //!   `B = (I + 11^T / n) / 2`, `E = Q Z Q^T` (`Q`: the Helmert basis, `Z` the selector's
 //!   `(n - 1)^2` values) and `rho = max(0, max(-E / B))`, which keeps `Phi` non-negative with
 //!   rows and columns summing to one. The model's output is the mean of the streams, normed.
-//! - RDA layers (Raon Delta Attention, most layers): Kimi's KDA ([`crate::kimi::kda_forward`]:
+//! - RDA layers (Raon Delta Attention, most layers): Kimi's KDA (`crate::kimi::kda_forward`:
 //!   short causal convolutions, a gated delta rule per head with a per-channel decay bounded
 //!   below, a gated RMS norm of the output) with a write gate: the value enters the state with
 //!   `sigmoid(b + w)` where the state is erased with `sigmoid(b)`; queries and keys are normed
 //!   as `x / max(|x|, 1e-6)`; the decay's low-rank projection has its own width
 //!   (`rda_decay_rank`).
 //! - MLA layers (`rda_config.mla_layers`): latent attention with a query LoRA, no rotary part and
-//!   an output gate, as Kimi K3's ([`crate::kimi::mla_forward`]).
+//!   an output gate, as Kimi K3's (`crate::kimi::mla_forward`).
 //! - A dense SwiGLU MLP in every layer.
 //! - Per-layer embeddings (layout version 2): per token and layer
 //!   `p = (RMSNorm(W_l e) + sqrt(d) T[token]_l) / sqrt(2)` (`e`: the token's embedding, `T` a

@@ -7,7 +7,7 @@
 //! `j + 16`). One SDOT by element multiplies a 16-byte piece with four activations and leaves
 //! each row's sum in its own lane, so the kernel computes four rows with the instructions plain
 //! rows take for one or two (`kernels_ggml.rs`, `x4_kern`). Q4_K and Q6_K super-blocks are
-//! laid out the same way (see [`layout`]: scales first, then the values in pieces), as
+//! laid out the same way (see `layout`: scales first, then the values in pieces), as
 //! llama.cpp's `block_q4_Kx8` / `block_q6_Kx8` interleave eight rows.
 //!
 //! The same bytes are moved, so an interleaved matrix takes no more memory than the plain one;

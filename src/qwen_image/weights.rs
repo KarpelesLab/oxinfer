@@ -363,7 +363,7 @@ impl Dense<'_> {
         }
     }
 
-    /// [`Dense::add_rest`] after a base matmul computed elsewhere (the device's
+    /// `Dense::add_rest` after a base matmul computed elsewhere (the device's
     /// matrix-vector products), the LoRA down projection on the CPU.
     pub fn finish(&self, x: &[f32], rows: usize, y: &mut [f32]) {
         let mut h = vec![0f32; self.lora.as_ref().map_or(0, |l| rows * l.r)];

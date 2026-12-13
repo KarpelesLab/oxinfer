@@ -79,7 +79,7 @@ fn transformer_dir(int8: bool) -> &'static str {
 }
 
 /// The files a download of a LongCat-Video-Avatar repository takes, told from the names of its
-/// listing (`names`): [`AVATAR_FILES`] and the int8 transformer's folder (its configuration,
+/// listing (`names`): `AVATAR_FILES` and the int8 transformer's folder (its configuration,
 /// index and shards), as [`resolve`] fetches them for the default preset. None for another
 /// repository. The text encoder, tokenizer and VAE come from [`BASE_REPO`] at load.
 #[cfg(feature = "hf")]

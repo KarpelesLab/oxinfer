@@ -26,7 +26,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Finished requests kept for the status page.
 const RECENT: usize = 20;
 
-/// What a request is doing ([`Task::stage`]).
+/// The current stage of a tracked request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Stage {

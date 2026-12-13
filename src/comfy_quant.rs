@@ -32,14 +32,14 @@
 //!   32 rows of 16 with the tile's four 32-row bands side by side) and a tensor-wide
 //!   `weight_scale_2`; rows and columns padded to multiples of 16. `pre_quant_scale` (ModelOpt's
 //!   AWQ smoothing) multiplies the input. Repacked into ggml's NVFP4 blocks, as
-//!   [`crate::model::nvfp4_matrix`] does for the other packings.
+//!   `crate::model::nvfp4_matrix` does for the other packings.
 //!
 //! Every product runs in float32 on the decoded weights, which is what ComfyUI computes where it
 //! has no kernel for a format (its "emulated ops", `full_precision_matrix_mult`; the NVFP4 text
 //! encoder of MiniMax-H3 asks for it in its `comfy_quant`). ComfyUI's int8 kernels also round the
 //! rotated input to int8 with one scale per row (the "A8" of W6A8): that is not reproduced, and
 //! `input_scale` (a calibrated activation scale for its FP8 / NVFP4 kernels) is not read.
-//! `float8_e4m3fn` entries are left to [`crate::model::fp8_scaled`], `float8_e5m2` and `mxfp8`
+//! `float8_e4m3fn` entries are left to `crate::model::fp8_scaled`, `float8_e5m2` and `mxfp8`
 //! ones to whatever read or refused them before; `convrot_w4a4` is refused.
 
 use crate::ggml::{GgufMatrix, e4m3_to_f32};

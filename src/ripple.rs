@@ -19,7 +19,7 @@
 //!   threshold, the other branch within plus and minus the threshold.
 //!
 //! The attention over the cache, its window and the rotary tables are Gemma's
-//! ([`crate::model::attention`]). Checkpoints: Ricursive's safetensors layout, in bf16 or with
+//! (`crate::model::attention`). Checkpoints: Ricursive's safetensors layout, in bf16 or with
 //! the MLPs in NVFP4 (ModelOpt's layout, as Ripple-65B-Preview-NVFP4; its `input_scale` tensors,
 //! for quantized activations, are not used).
 

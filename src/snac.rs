@@ -8,7 +8,7 @@
 //! - each codebook's entries are projected to the latent (`out_proj`, a 1x1 conv; precomputed
 //!   per entry here) and repeated to the finest rate (`vq_strides`), the codebooks summed;
 //! - a depthwise k7 conv and a 1x1 conv to `decoder_dim` channels;
-//! - the 32 / 44 kHz models only: local windowed attention ([`LocalAttention`]);
+//! - the 32 / 44 kHz models only: local windowed attention (`LocalAttention`);
 //! - per decoder rate: Snake, a transposed conv (kernel 2 * stride) halving the channels, a
 //!   noise block (`x + randn(t) * W x`) and three residual units (Snake, depthwise k7 conv with
 //!   dilation 1 / 3 / 9, Snake, 1x1 conv);

@@ -33,7 +33,7 @@
 //! GGUF.
 //!
 //! DSpine drafts (Tencent, `DFlashDraftModel` with `dflash_config.selected_prefix_code_bridge`)
-//! are a causal DFlash backbone with a "code bridge" in place of the Markov head, see [`Bridge`].
+//! are a causal DFlash backbone with a "code bridge" in place of the Markov head, see `Bridge`.
 //!
 //! The target verifies `[anchor, drafts..]` in one pass (standard speculative sampling, as
 //! [`crate::qwen_mtp`]); the features of the committed positions then join the draft's cache.
@@ -1172,7 +1172,7 @@ fn find_draft(model: &Path, fast: bool) -> Option<(PathBuf, bool)> {
         .find_map(|&(d, def)| draft_in(&cache.join(d.replace('/', "--"))).map(|p| (p, def)))
 }
 
-/// The DSpark draft beside `model` (see [`find_draft`]), if any: what `draft=auto` uses before
+/// The DSpark draft beside `model` (see `find_draft`), if any: what `draft=auto` uses before
 /// fetching one ([`auto_repo`]).
 pub fn draft_for(model: &Path) -> Option<PathBuf> {
     find_draft(model, true).map(|d| d.0)

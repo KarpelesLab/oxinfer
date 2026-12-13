@@ -10,7 +10,7 @@
 //! - **Precision.** float32 activations and gradients on the CPU. The frozen weights are used as
 //!   loaded, at their stored values: the forward products through the f32 GEMM (which decodes
 //!   bf16, NVFP4, MXFP8 and GGUF blocks to f32), the transposed products of the backward pass on
-//!   rows dequantized to f32 a block at a time ([`lin_t`]); no weight is dequantized whole, and
+//!   rows dequantized to f32 a block at a time (`lin_t`); no weight is dequantized whole, and
 //!   only the experts a sequence routes to are read.
 //! - **Routing.** The top-k choice of experts is taken from the forward pass and held fixed
 //!   (it has no gradient); the routing weights are the renormalized sigmoid scores of the chosen

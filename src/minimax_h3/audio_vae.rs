@@ -650,7 +650,7 @@ impl PreBlock {
 /// The audio VAE's encoder: a mono waveform to the posterior mean (`ref2va`'s reference audio).
 /// DAC's waveform encoder (a convolution of 7, then per stride a block of three residual units
 /// at dilations 1, 3 and 9, a Snake and a strided convolution of `2 * stride` doubling the
-/// channels, then a Snake and a convolution of 3), [`PreBlock`] and the `mean_proj` head.
+/// channels, then a Snake and a convolution of 3), `PreBlock` and the `mean_proj` head.
 pub struct AudioEncoder {
     pub cfg: AudioVaeConfig,
     conv_in: Conv,

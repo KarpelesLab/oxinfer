@@ -46,7 +46,7 @@
 //! [`EngineOptions::threads`]) apply to all, and generations of different engines are
 //! serialized by a global lock.
 //!
-//! Downloads: wrap [`Engine::load`] in [`crate::hf::with_progress`] to receive progress and to
+//! Downloads: wrap [`Engine::load`] in `crate::hf::with_progress` to receive progress and to
 //! cancel a download.
 
 use crate::chat::{self, ChatFormat};
@@ -176,7 +176,7 @@ pub struct EngineOptions {
     /// is exact ([`crate::dspark::DsparkOptions::fast_draft`]; the output is the same either
     /// way). Default true. Key `fast_draft`.
     pub fast_draft: bool,
-    /// Where repo ids are downloaded (default [`crate::hf::cache_root`]). Key `cache_dir`.
+    /// Where repo ids are downloaded (default `crate::hf::cache_root`). Key `cache_dir`.
     pub cache_dir: Option<PathBuf>,
     /// Qwen3.5/3.8, Gemma 4 / 3, Mistral Large 4: stream the weights from the (mapped) file for models larger than
     /// memory, prefetching the next layers while one computes (implies `mmap`; see
@@ -5317,7 +5317,7 @@ fn is_coreml_dir(dir: &Path) -> bool {
 
 /// Resolves a model spec to a local checkpoint: a directory or GGUF file, or (with the `hf`
 /// feature) a repo id (`org/name`, `org/name:QUANT`) fetched into `cache_dir` (default
-/// [`crate::hf::cache_root`]).
+/// `crate::hf::cache_root`).
 /// `draft=auto` (CLI `--draft auto`): the DSpark draft beside the model or in the download cache
 /// ([`crate::dspark::draft_for`]), else (with the `hf` feature) the model's known draft fetched
 /// into the cache ([`crate::dspark::auto_repo`]).
@@ -5362,7 +5362,7 @@ pub fn resolve_model(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
 
 /// [`resolve_model`] with the model's `mmproj` choice ([`EngineOptions::mmproj`]): fetching a
 /// GGUF repository (`org/name:QUANT`) with `auto` also fetches its top-level `mmproj*.gguf`
-/// vision projector beside the model, unless one is there already ([`crate::hf::resolve_with`]);
+/// vision projector beside the model, unless one is there already (`crate::hf::resolve_with`);
 /// `none` or a given file fetch the model alone.
 pub fn resolve_model_with(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral::Mmproj) -> Result<PathBuf> {
     // A folder holding one GGUF model (a single file or the parts of a split one): its first file.

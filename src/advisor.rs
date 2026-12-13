@@ -1508,7 +1508,7 @@ pub struct Hardware {
     pub accelerators: Vec<Accelerator>,
 }
 
-/// `$OXINFER_CACHE`, else `~/.cache/oxinfer/hub` (as [`crate::hf::cache_root`], without the
+/// `$OXINFER_CACHE`, else `~/.cache/oxinfer/hub` (as `crate::hf::cache_root`, without the
 /// `hf` feature).
 pub fn default_cache_dir() -> PathBuf {
     if let Ok(p) = std::env::var("OXINFER_CACHE") {

@@ -324,7 +324,7 @@ fn fix_chars(s: &str) -> String {
     out
 }
 
-/// The reference's `prompt_clean`: `ftfy.fix_text` reduced to [`fix_chars`] (no mojibake repair,
+/// The reference's `prompt_clean`: `ftfy.fix_text` reduced to `fix_chars` (no mojibake repair,
 /// no Unicode normalization, no control-character removal), HTML entities unescaped twice, runs
 /// of whitespace collapsed, trimmed.
 pub fn clean_prompt(s: &str) -> String {

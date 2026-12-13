@@ -1452,7 +1452,7 @@ impl DepthStream<'_> {
 /// File extensions read as videos (a folder is read as a sequence of image frames).
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
 
-/// Whether `path` is a video for [`load_video`]: a folder, or a file with a video extension.
+/// Whether `path` is a video for `load_video`: a folder, or a file with a video extension.
 pub fn is_video_path(path: &Path) -> bool {
     path.is_dir()
         || path

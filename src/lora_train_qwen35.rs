@@ -17,7 +17,7 @@
 //! Memory: the forward keeps only the residual entering each layer from the lowest adapted one
 //! (gradient checkpointing per layer); the backward runs each layer again from it to rebuild
 //! what its gradient reads, one layer at a time. The delta rule's backward keeps the state every
-//! [`CHUNK`] tokens and rebuilds the states between from there, a chunk at a time, so a layer's
+//! `CHUNK` tokens and rebuilds the states between from there, a chunk at a time, so a layer's
 //! states are never all held (they are `hdk x hdv` floats per value head and token: 2 MB a token
 //! for Qwen3.5-4B).
 //!

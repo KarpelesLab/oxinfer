@@ -1,5 +1,5 @@
 //! The model cache on disk: the folders repo ids are fetched into (`$OXINFER_CACHE`, default
-//! `~/.cache/oxinfer/hub`, one `org--name` folder per repository; see [`crate::hf`]), listed with
+//! `~/.cache/oxinfer/hub`, one `org--name` folder per repository; see `crate::hf`), listed with
 //! their size and when they were last used, and removed one at a time (`oxinfer models list`,
 //! `oxinfer models rm`, the web GUI's storage page, `oxi_cache_list` / `oxi_cache_remove` in the C
 //! API).

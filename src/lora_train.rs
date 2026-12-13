@@ -8,7 +8,7 @@
 //! What trains: the dense full-attention models of the Qwen path ([`crate::qwen::QwenModel`]):
 //! Qwen3 and Llama 3 (see [`Trainer::new`] for the exact conditions), and the dense Qwen3.5 / 3.6
 //! / 3.8 models with their Gated DeltaNet layers ([`qwen35::Hybrid`]). There is no autograd: the
-//! forward keeps what the backward needs ([`Tape`]) and the backward is written by hand through
+//! forward keeps what the backward needs (`Tape`) and the backward is written by hand through
 //! the LM head, RMSNorm, the SiLU MLP, causal attention with RoPE and query / key norms, down to
 //! the lowest adapted layer. Only the adapter's `A` / `B` matrices get gradients (PEFT's
 //! convention: `W x + (alpha / r) B A x`, `B` zero at the start).

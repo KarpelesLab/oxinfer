@@ -388,7 +388,7 @@ impl EnginePool {
     /// [`crate::lora`]) to the loaded model as `name`, without reloading its weights: runtime
     /// updates of `strength`, switched off but for the requests that select it
     /// ([`EnginePool::acquire_with`]). `version` is the caller's mark of the file's state
-    /// ([`PoolAdapter::version`]). An adapter of that name is replaced.
+    /// (`PoolAdapter::version`). An adapter of that name is replaced.
     ///
     /// Waits for the requests in flight to end (none sees the change); then every session
     /// starts again (their conversations are read again, or restored from the prompt cache) and

@@ -2040,7 +2040,7 @@ struct SdOptions {
 }
 
 /// Loads a diffusers Stable Diffusion folder or repo id (`key=value` options: device,
-/// cache_dir, lora=FILE[:SCALE] (repeatable), gpu_pass=0|1).
+/// cache_dir, `lora=FILE[:SCALE]` (repeatable), gpu_pass=0|1).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oxi_sd_load(
     model: *const c_char,
