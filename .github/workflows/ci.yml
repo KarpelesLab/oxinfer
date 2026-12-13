@@ -72,6 +72,12 @@ jobs:
       - name: Test (all features)
         run: cargo test --profile ci --all-features
 
+      # The default 2048-pixel reference uses only generated weights and pixels, but is
+      # expensive enough to run separately from the parallel model tests.
+      - name: Test the full-size MiniMax-H3 reference with tiny weights
+        if: runner.os == 'Linux'
+        run: cargo test --locked --profile ci --all-features --lib -- --ignored --exact minimax_h3::tiny::tests::tiny_ref2va_default_edge
+
   msrv:
     name: MSRV (rust-version)
     runs-on: ubuntu-latest
