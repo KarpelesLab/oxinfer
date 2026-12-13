@@ -499,9 +499,8 @@ impl<'a> StopFilter<'a> {
         {
             self.hit = true;
             self.which = Some(st.clone());
-            let out = self.held[..i].to_string();
-            self.held.clear();
-            return out;
+            // Retain the hidden bytes until the log probabilities have been split too.
+            return self.held.drain(..i).collect();
         }
         // Keep the longest tail that is the start of a stop sequence.
         let keep = self
@@ -522,7 +521,7 @@ impl<'a> StopFilter<'a> {
     }
 
     fn finish(&mut self) -> String {
-        std::mem::take(&mut self.held)
+        if self.hit { String::new() } else { std::mem::take(&mut self.held) }
     }
 }
 
@@ -645,16 +644,26 @@ impl LogCollector {
         }
     }
 
-    /// The entries to send with the next piece.
-    fn take(&mut self) -> Vec<LogEntry> {
-        self.all.extend(self.pending.iter().cloned());
-        std::mem::take(&mut self.pending)
+    /// Release only whole tokens. A stop prefix can span multiple tokens, or begin
+    /// inside a token whose first characters have already gone out.
+    fn take(&mut self, mut held_bytes: usize) -> Vec<LogEntry> {
+        let mut ready = std::mem::take(&mut self.pending);
+        if held_bytes > 0 {
+            let mut end = ready.len();
+            while end > 0 && held_bytes > 0 {
+                end -= 1;
+                held_bytes = held_bytes.saturating_sub(ready[end].bytes.len());
+            }
+            self.pending = ready.split_off(end);
+        }
+        self.all.extend(ready.iter().cloned());
+        ready
     }
 
     /// The entries of the reply; with `cut` (a stop sequence), without the tokens whose text
     /// was never released.
     fn finish(mut self, cut: bool) -> (Option<Vec<LogEntry>>, Vec<LogEntry>) {
-        let rest = if cut { Vec::new() } else { self.take() };
+        let rest = if cut { Vec::new() } else { self.take(0) };
         (self.vocab.is_some().then_some(self.all), rest)
     }
 }
@@ -829,7 +838,7 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
                 } else {
                     let t = filter.push(d.text);
                     text.push_str(&t);
-                    t.is_empty() || emit(i, &t, false, &logs.take())
+                    t.is_empty() || emit(i, &t, false, &logs.take(filter.held.len()))
                 };
                 // A cancel from the status page stops it as a client gone away would.
                 gone |= !ok || super::activity::cancelled();
@@ -1383,7 +1392,7 @@ fn thinking_blocks(api: &Api, body: &Value) -> (usize, usize) {
 }
 
 fn messages_inner(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiResult<Output> {
-    if body.get("max_tokens").is_none() {
+    if body["max_tokens"].is_null() {
         return Err(ApiError::bad("max_tokens is required").param("max_tokens"));
     }
     let req = ChatRequest::parse(&anthropic_to_openai(body, Some(&api.signer))?)?.resolved(api, session)?;
@@ -1687,13 +1696,19 @@ pub(super) fn completions(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
                     })
                 };
                 let mut offset = 0;
+                let mut echo = job.echo;
                 let mut piece = |sink: Sink, _: usize, t: &str, l: &[LogEntry]| {
                     let logprobs = if job.params.logprobs.is_some() {
                         LogEntry::legacy(l, offset)
                     } else {
                         Value::Null
                     };
-                    offset += t.chars().count();
+                    // A stop prefix may delay a token's logprob past some of its text.
+                    if std::mem::take(&mut echo) {
+                        offset = t.chars().count();
+                    } else {
+                        offset += l.iter().map(|e| e.token.chars().count()).sum::<usize>();
+                    }
                     sse(sink, &chunk(t, Value::Null, logprobs))
                 };
                 let out = std::cell::RefCell::new(&mut *sink);
@@ -1824,7 +1839,7 @@ impl Completion {
                         super::activity::token();
                         let t = filter.push(d.text);
                         text.push_str(&t);
-                        gone |= (!t.is_empty() && !emit(k, &t, &logs.take())) || super::activity::cancelled();
+                        gone |= (!t.is_empty() && !emit(k, &t, &logs.take(filter.held.len()))) || super::activity::cancelled();
                         if gone || filter.hit { Flow::Stop } else { Flow::Continue }
                     };
                     match p {

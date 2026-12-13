@@ -543,6 +543,10 @@ fn anthropic_messages_routing_and_errors() {
     assert_eq!(st, 404);
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["type"], "not_found_error");
     let no_max = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).to_string();
+    let mut null_max = json_of(&no_max);
+    null_max["max_tokens"] = Value::Null;
+    let (st, body) = request_with(a, "POST", "/v1/messages", &ok_key, &null_max.to_string());
+    assert_eq!(st, 400, "{body}");
     let (st, body) = request_with(a, "POST", "/v1/messages", &ok_key, &no_max);
     assert_eq!(st, 400);
     assert_eq!(
@@ -751,6 +755,99 @@ impl Drop for TinyChat {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).ok();
     }
+}
+
+/// A repeated prefix releases one token while still holding the next two. Neither those
+/// tokens nor the rest of the stop sequence should appear in the log probabilities.
+#[test]
+fn stop_sequence_logprobs_and_stream_usage() {
+    let model = TinyChat::new("stop");
+    let s = serve(&format!("model=m={},device=cpu", model.0.display()));
+    for (answer, stop, expected) in [("aaab!", "aab", "\"a"), ("aaa", "aab", "\"aaa\""), ("猫猫猫x", "猫猫x", "\"猫")] {
+        for stream in [false, true] {
+            let req = json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "stream": stream, "stream_options": {"include_usage": true}, "temperature": 0,
+                "response_format": {"type": "json_schema", "json_schema": {"name": "fixed", "schema": {"const": answer}}},
+                "max_tokens": 32, "stop": [stop], "logprobs": true
+            });
+            let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+            assert_eq!(st, 200, "{body}");
+            let mut chunks = if stream { sse_events(&body) } else { vec![json_of(&body)] };
+            if stream {
+                assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+                let usage = chunks.pop().unwrap();
+                assert_eq!(usage["choices"], json!([]), "{body}");
+                assert!(usage["usage"]["completion_tokens"].as_u64() > Some(0), "{body}");
+                assert!(chunks.iter().all(|c| c["usage"].is_null()), "{body}");
+            }
+            let choices: Vec<_> = chunks.iter().map(|c| &c["choices"][0]).collect();
+            assert_eq!(choices.last().unwrap()["finish_reason"], "stop", "{body}");
+            let field = if stream { "delta" } else { "message" };
+            let text: String = choices.iter().filter_map(|c| c[field]["content"].as_str()).collect();
+            assert_eq!(text.trim(), expected, "{body}");
+            let tokens: Vec<u8> = choices
+                .iter()
+                .filter_map(|c| c["logprobs"]["content"].as_array())
+                .flatten()
+                .flat_map(|l| l["bytes"].as_array().unwrap())
+                .map(|b| b.as_u64().unwrap() as u8)
+                .collect();
+            assert_eq!(tokens, text.as_bytes(), "{body}");
+        }
+    }
+    s.stop().unwrap();
+}
+
+#[test]
+fn forced_tool_blocks_and_finish_events() {
+    let model = TinyChat::new("tool");
+    let s = serve(&format!("model=m={},device=cpu", model.0.display()));
+    let schema = json!({"type": "object", "properties": {"city": {"const": "Tokyo"}}, "required": ["city"]});
+    let mut req = json!({
+        "model": "m", "messages": [{"role": "user", "content": "hi"}],
+        "temperature": 0, "max_tokens": 160, "stream": true,
+        "tools": [{"type": "function", "function": {"name": "weather", "parameters": schema}}],
+        "tool_choice": "required"
+    });
+    let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let events = sse_events(&body);
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    assert_eq!(events.last().unwrap()["choices"][0]["finish_reason"], "tool_calls", "{body}");
+    let call = &events[events.len() - 2]["choices"][0]["delta"]["tool_calls"][0];
+    assert_eq!(call["index"], 0, "{body}");
+    assert_eq!(call["function"]["name"], "weather", "{body}");
+    assert_eq!(json_of(call["function"]["arguments"].as_str().unwrap()), json!({"city":"Tokyo"}));
+
+    req["tools"] = json!([{"name": "weather", "input_schema": schema}]);
+    req["tool_choice"] = json!({"type": "tool", "name": "weather"});
+    let (st, body) = request(s.addr(), "POST", "/v1/messages", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let events: Vec<_> = sse_events(&body).into_iter().filter(|e| e["type"] != "ping").collect();
+    let kinds: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ],
+        "{body}"
+    );
+    assert_eq!(events[1]["content_block"]["name"], "weather");
+    assert_eq!(events[2]["delta"]["type"], "input_json_delta");
+    assert_eq!(
+        json_of(events[2]["delta"]["partial_json"].as_str().unwrap()),
+        json!({"city":"Tokyo"})
+    );
+    assert_eq!(events[4]["delta"]["stop_reason"], "tool_use");
+    assert!(events[4]["usage"]["output_tokens"].as_u64() > Some(0));
+    assert!(!body.contains("[DONE]"));
+    s.stop().unwrap();
 }
 
 #[test]

@@ -1479,10 +1479,12 @@ In the formats that write string arguments bare (Qwen 3.5 / 3.8, DeepSeek V4) a 
 A forced call cut by `max_tokens` is not reported as a call. With `response_format` and tools but
 no forced call, the model chooses between the document and a call.
 
-`logprobs: true` with `top_logprobs: N` (0 to 20) returns, for every token of the answer (not the
-thinking, the delimiters, a tool call or the stop token), `{token, logprob, bytes, top_logprobs}`
-in `choices[].logprobs.content`, streamed with the chunk that carries the token's text;
-`/v1/completions` takes `logprobs: N` and returns the legacy `tokens` / `token_logprobs` /
+`logprobs: true` with `top_logprobs: N` (0 to 20) returns `{token, logprob, bytes, top_logprobs}`
+in `choices[].logprobs.content` for each whole token in the visible answer. Thinking, delimiters,
+tool calls and stop sequences have no entries. A stream holds back a token's entry until its
+whole text is visible. If a stop sequence begins inside that token, the visible prefix remains
+in the text and the server omits the token's entry. `usage.completion_tokens` still counts
+the generated tokens. `/v1/completions` takes `logprobs: N` and returns the legacy `tokens` / `token_logprobs` /
 `top_logprobs` / `text_offset`. The log probabilities are of the distribution the model produced:
 the softmax of its logits at temperature 1, before the repetition penalty, `temperature`, `top_p`,
 `top_k` and before any constraint (as OpenAI's, which do not move with the sampling settings; a
