@@ -12,7 +12,8 @@ llama.cpp runs through `llama-server` (one server start per variant and repetiti
 sent to it is the exact text oxinfer builds with its chat template (`--print-prompt`), so both
 engines process the same tokens. Each server gets one warm-up request (Metal compiles batched
 kernels on first use); oxinfer runs once per workload as a fresh process (it compiles its
-shaders before the timers start).
+shaders before the timers start). Disk prompt caching is disabled to measure full prefill
+on every repetition. Use prompt_cache.py to measure reuse across process restarts.
 
 Workloads (all greedy):
   pp512, pp2048   prompt processing of a ~512 / ~2048 token prompt (text from corpus.txt, a
@@ -87,7 +88,7 @@ def llama_args(variant, a):
 
 
 def ox_args(variant, a):
-    base = [a.oxinfer, "--model", a.model, "--no-system", "--show-tokens"] + a.ox_extra.split()
+    base = [a.oxinfer, "--model", a.model, "--no-system", "--show-tokens", "--prompt-cache", "none"] + a.ox_extra.split()
     if a.threads and variant == "ox-cpu":
         base += ["--threads", str(a.threads)]
     return base + {

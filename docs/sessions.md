@@ -307,6 +307,36 @@ Snapshots hold f32 caches: about 0.3 MB per token for Qwen3-8B, 0.09 MB for Qwen
 of its layers have a KV cache), 0.7 MB for Gemma 4 12B, whose sliding-window layers keep every
 position.
 
+## Measuring the default disk cache
+
+Use a local model and run the benchmark from the repository root. Adjust the binary path
+and device for your build. Set `TMPDIR` to a directory on the disk you want to measure.
+
+```sh
+tools/bench/with-lock.sh python3 tools/bench/prompt_cache.py \
+    --oxinfer target/ci/oxinfer --device metal --model /path/to/Qwen3-8B-Q4_K_M.gguf
+```
+
+After one untimed warm-up, each repetition runs three separate CLI processes. One disables
+disk caching, one uses an empty temporary cache and one reuses it. The script checks the
+prompt length, the restored token count and the four greedy output IDs. It reports wall
+time including startup, model loading, generation and any snapshot write. The temporary
+cache is removed after each repetition. For throughput comparisons,
+[`bench.py`](../tools/bench/bench.py) disables disk caching so each run processes the full prompt.
+
+Median wall time over three repetitions with the `ci` profile, eight CPU threads and the
+first 3,600 characters of `tools/bench/corpus.txt` as a raw prompt follows.
+
+| Model and device | Disabled | Empty cache | Warm restart | Tokens restored | Snapshot |
+|---|---:|---:|---:|---:|---:|
+| Qwen3-8B Q4_K_M, M3 Ultra Metal | 1.359 s | 1.402 s | 0.689 s | 1,060 / 1,061 | 313.8 MB |
+| Qwen3.5-0.8B, Threadripper 9970X CPU | 2.482 s | 2.590 s | 1.213 s | 1,071 / 1,072 | 46.5 MB |
+| Qwen3.5-0.8B, RTX 5080 CUDA | 1.284 s | 1.517 s | 1.265 s | 1,071 / 1,072 | 46.5 MB |
+
+All three modes produced the same output IDs on each device. The first write added latency.
+Warm restarts took about half as long on the CPU and Metal examples. The CUDA difference
+was smaller than the variation between runs on this shared host.
+
 ## The default system prompt
 
 The default system prompt (the command line without `--system`, `SystemPrompt::Default` in the
