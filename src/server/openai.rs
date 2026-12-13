@@ -1736,10 +1736,12 @@ pub(super) fn completions(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
                     }
                 }
                 sink(b"data: [DONE]\n\n");
+                api.flush_prompt_cache_later(&job.model);
             }),
         });
     }
     let choices = job.run(api, &mut |_, _, _| true, None)?;
+    api.flush_prompt_cache_later(&job.model);
     let list: Vec<Value> = choices
         .iter()
         .enumerate()
@@ -1756,11 +1758,13 @@ pub(super) fn completions(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
         .collect();
     let completion: usize = choices.iter().map(|c| c.completion_tokens).sum();
     let prompt: usize = choices.iter().step_by(job.params.n).map(|c| c.prompt_tokens).sum();
+    let cached: usize = choices.iter().step_by(job.params.n).map(|c| c.cached_tokens).sum();
     Ok(Output::Full(ApiResponse::json(
         200,
         &json!({
             "id": id, "object": "text_completion", "created": created, "model": job.model, "choices": list,
-            "usage": { "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion },
+            "usage": { "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
+                "prompt_tokens_details": { "cached_tokens": cached } },
         }),
     )))
 }
@@ -1810,7 +1814,7 @@ impl Completion {
                 _ if !self.echo => String::new(),
                 Prompt::Text(s) => s.clone(),
                 Prompt::Tokens(ids) => {
-                    // Validate before streaming the echo. complete_ids checks again before inference.
+                    // Validate before streaming the echo. complete_ids_cached checks again before inference.
                     engine
                         .tokenizer()
                         .validate_ids(ids, engine.info().vocab_size)
@@ -1823,7 +1827,6 @@ impl Completion {
             };
             for _ in 0..self.params.n {
                 let k = out.len();
-                engine.reset();
                 engine.set_sampling(self.params.sampling(&spec, choice_seed(seed, k)));
                 let mut filter = StopFilter::new(&self.params.stop);
                 let mut text = echo.clone();
@@ -1843,8 +1846,8 @@ impl Completion {
                         if gone || filter.hit { Flow::Stop } else { Flow::Continue }
                     };
                     match p {
-                        Prompt::Text(s) => engine.complete(s, &mut delta),
-                        Prompt::Tokens(ids) => engine.complete_ids(ids, &mut delta),
+                        Prompt::Text(s) => engine.complete_cached(s, &mut delta),
+                        Prompt::Tokens(ids) => engine.complete_ids_cached(ids, &mut delta),
                     }
                 })
                 .map_err(|e| ApiError::bad(format!("{e:#}")).param("prompt"))?;
@@ -1865,8 +1868,8 @@ impl Completion {
                     text,
                     thinking: String::new(),
                     tool_calls: Vec::new(),
-                    prompt_tokens: reply.stats.prompt_tokens,
-                    cached_tokens: 0,
+                    prompt_tokens: reply.stats.prompt_tokens + reply.stats.cached_tokens,
+                    cached_tokens: reply.stats.cached_tokens,
                     completion_tokens: reply.stats.generated_tokens,
                 });
             }

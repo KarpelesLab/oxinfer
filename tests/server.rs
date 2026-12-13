@@ -1314,6 +1314,50 @@ fn prompt_cache_across_restarts() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn raw_cache_across_restarts() {
+    let model = TinyChat::new("raw-restart");
+    let dir = model.0.join("pc");
+    let opts = format!("model=chat={},device=cpu; prompt_cache={}", model.0.display(), dir.display());
+    let text = "abc".repeat(40);
+    let complete = |prompt: Value, n: usize| {
+        let s = serve(&opts);
+        let req = json!({"model": "chat", "prompt": prompt, "temperature": 0, "max_tokens": 2, "n": n});
+        let (st, body) = request(s.addr(), "POST", "/v1/completions", &req.to_string());
+        assert_eq!(st, 200, "{body}");
+        let result = json_of(&body);
+        for _ in 0..200 {
+            if std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "oxsnap"))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        s.stop().unwrap();
+        result
+    };
+    let first = complete(json!(text), 1);
+    let again = complete(json!(text.as_bytes()), 2);
+    assert_eq!(first["choices"][0]["text"], again["choices"][0]["text"]);
+    assert_eq!(first["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    assert_eq!(again["usage"]["prompt_tokens"], text.len());
+    assert_eq!(again["usage"]["prompt_tokens_details"]["cached_tokens"], text.len() - 1);
+
+    let s = serve(&opts);
+    let req = json!({"model": "chat", "prompt": text, "temperature": 0, "max_tokens": 2,
+        "stream": true, "stream_options": {"include_usage": true}});
+    let (st, body) = request(s.addr(), "POST", "/v1/completions", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let chunks = sse_events(&body);
+    let usage = &chunks.last().unwrap()["usage"];
+    assert_eq!(usage["prompt_tokens"], text.len());
+    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], text.len() - 1);
+    s.stop().unwrap();
+}
+
 /// A thinking conversation on a tiny random Inkling-2-Mini: each request extends the previous
 /// one with the reply as returned (its `reasoning_content` too, which the re-rendered
 /// conversation leaves out, so the reply's tokens differ from those in the cache). The second
@@ -2843,7 +2887,20 @@ fn text_stream_cancellation_and_disconnect() {
             "{body}"
         );
         assert!(!body.contains("\"error\""), "{body}");
-        assert!(api.unload("m").unwrap());
+        // Post-response cache maintenance can still be acquiring the model slot.
+        // Unload is nonblocking, so retry just that transient busy result.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match api.unload("m") {
+                Err(err) if err.to_string().contains("is in use") && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => {
+                    assert!(result.unwrap());
+                    break;
+                }
+            }
+        }
     }
 }
 

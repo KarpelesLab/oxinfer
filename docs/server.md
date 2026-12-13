@@ -65,7 +65,12 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 `prompt` on `/v1/completions` and `input` on `/v1/embeddings` accept text, a nonempty array of
 token IDs, or a batch of either. Each ID must be an unsigned 32-bit integer in the model's
 vocabulary. Completions feed IDs exactly as supplied, so include any desired start token.
-`echo` decodes them for display only. Embeddings preserve the input IDs while applying
+`echo` decodes them for display only. Both text and token-ID completions reuse matching
+prefixes in memory and on disk. `usage.prompt_tokens_details.cached_tokens` counts reused
+tokens once per prompt, even with multiple choices. For streaming, request
+`stream_options.include_usage` to see this count in the final usage chunk.
+
+Embeddings preserve the input IDs while applying
 the model's named prompt, special-token template and truncation. Their `usage.prompt_tokens`
 counts the tokens evaluated after those steps, summed across the batch.
 
@@ -1385,7 +1390,7 @@ reads `~/.cache/oxinfer/keys` too, `keys_dir=none` for none), `--cors ORIGIN`, `
 `--cache-dir DIR`, `--threads N`,
 `--stall-accept S`, `--stall-first S`, `--stall-token S`, `--stall-load S`, `--failover N`, `--suspect S`
 ([a request that makes no progress](cluster.md#a-member-that-takes-a-request-and-produces-nothing): defaults 30, 180, 120, 1800, 2, 60; `0` turns a limit off),
-`--prompt-cache DIR|auto` and `--prompt-cache-gb F` (the chat models' prompt cache),
+`--prompt-cache DIR|auto|none` and `--prompt-cache-gb F` (the chat models' prompt cache),
 `--learn-dir DIR|none` (the [profiles](#profiles-episodes-and-outcomes)' logs and adapters),
 `--opencode-context N|none` (the cap on the context written to [opencode](#opencode)'s entries),
 `--thinking-key KEY` (the key of [thinking signatures](#anthropic-messages-api)),
