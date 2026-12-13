@@ -7360,7 +7360,8 @@ within noise of keeping it at higher precision). Q8 files match Q8-at-load the s
 Use a local Qwen3.5 checkpoint with MTP tensors. Build the examples on each revision with
 the same compiler and profile, keeping each revision's binaries in a separate directory.
 The following commands assume the repository root, Linux with CUDA, and Python 3.8 or newer.
-The release timing script also supports macOS and accepts `--devices cpu` for a CPU-only run.
+On Apple Silicon, export `OXINFER_TEST_GPU=metal` for `check_greedy.sh` and pass
+`--devices cpu,metal` to `release_compare.py`. For CPU-only timings use `--devices cpu`.
 
 ```sh
 model=/path/to/Qwen3.5-0.8B
@@ -7414,6 +7415,12 @@ Threadripper 9970X and GeForce RTX 5080. Both releases used the same bf16 checkp
 Host memory stayed within 5 MiB across releases per backend. The spread between rounds
 limits the conclusions we can draw about small changes in speed.
 
+A separate alternating comparison of 0.0.38 with the updated engine and benchmark on the
+same host found peak RSS within 5 MiB of the release in both rounds on each backend.
+CPU generation measured 36.6–38.9 tok/s on the release and 38.2–38.4 on the updated build.
+CUDA measured 294–311 and 313–316 tok/s respectively. The two comparisons ran at different
+times and show how much absolute rates can change with the machine's load.
+
 ### Greedy agreement on the same machine
 
 With the engine changes through `eaea79c`, all 32 generated IDs agreed across CPU, CUDA
@@ -7429,3 +7436,33 @@ were identical on both devices with probability logging on and off.
 
 These checks cover the specified greedy prompts and exact GPU mode. Sampling and other
 precision settings can give different sequences.
+
+### M3 Ultra and DGX Spark
+
+The same 0.8B check ran on an Apple M3 Ultra and two NVIDIA GB10 systems. The weights
+and tokenizer had matching SHA-256 hashes on all four machines. The three additional GPU
+traces matched the x86 CPU's 32 IDs at both 128 and 512 prompt tokens. Both Sparks also
+returned byte-identical top-20 traces to each other. Against each machine's own CPU, the
+largest first-step log-probability difference was 1.764e-5 on Metal and 2.623e-5 on CUDA.
+MTP accepted 17 of 39 and 20 of 31 proposals respectively for the two lengths on all three.
+
+One timing round per machine with the same eight threads and three repetitions, using the
+benchmark at `82d0e9b` on ARM and the same engine and examples on x86. The rates are
+medians in tokens per second. RSS accounting differs between macOS and Linux.
+
+| Host | Backend | Prompt 128 | Prompt 512 | Generate 32 | Peak RSS (MiB) |
+|---|---|---:|---:|---:|---:|
+| Threadripper 9970X | CPU | 844 | 963 | 31.4 | 1910 |
+| RTX 5080 | CUDA | 5108 | 7636 | 286.0 | 2041 |
+| M3 Ultra | CPU | 709 | 720 | 129.8 | 1963 |
+| M3 Ultra | Metal | 1489 | 2057 | 298.5 | 2096 |
+| DGX Spark A | CPU | 799 | 832 | 49.9 | 1894 |
+| DGX Spark A | CUDA | 3806 | 5773 | 141.6 | 1764 |
+| DGX Spark B | CPU | 868 | 903 | 62.9 | 1886 |
+| DGX Spark B | CUDA | 3983 | 6020 | 142.5 | 1766 |
+
+The [Inkling rollback tests](extra-tests.md) also ran on the RTX 5080 with AD-IQ2_M and
+on one Spark with Q8_0. Replaying after rolling back 1, 3, 7 or 64 positions gave zero
+maximum absolute logit difference in both cases. Prompt lookup proposed 22 and 16 tokens
+respectively and preserved each device's 64-token greedy result. No separate draft model
+was available for these two checkpoints.
