@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.38](https://github.com/KarpelesLab/oxinfer/compare/v0.0.37...v0.0.38) - 2026-12-13
+
+### Added
+
+- *(embed)* accept validated token IDs and expose the evaluated token count
+- *(engine)* reuse cached prefixes for raw completions without a chat template
+- *(engine)* continue exact token ID prompts without retokenizing
+- *(clef)* Cloudflare/clef-2, the joint schema head and SystemOne
+- *(lora-train)* the dense Qwen3 and Llama trainer on CUDA, checked
+- *(lora-train)* the MoE router as a LoRA target (gate)
+- *(lora-train)* keep the adapter and AdamW on the device in lora-train --device cuda
+
+### Fixed
+
+- *(cli)* preserve raw prompts, media and generation options across sessions
+- *(cuda)* isolate graph replay across sessions that reuse buffer addresses
+- *(cli)* resolve deferred speech models, image presets and auto drafts for download-only
+- *(server)* preserve token arrays and report embedding usage from evaluated input
+- *(engine)* calibrate and run interventions on complete prompts outside the snapshot cache
+- *(constrain)* enforce sibling constraints on enum and const values
+- *(lora)* prevent shared strength changes from leaving stale session caches
+- *(sampling)* record speculative commits in repetition history
+- *(server)* validate integer parameters and keep choice seeds distinct at zero and wraparound
+- *(stream)* keep readers alive until the last engine session drops
+- *(web)* keep nested models out of the loader, size decoded streams and stop tool loops
+- *(advisor)* a decision-only chat entry passes the catalog check
+
+### Other
+
+- *(web)* restrict the browser randomness dependency to its WebAssembly target
+- *(sessions)* explain migration for older caches used with interventions
+- repair public Rust links and check all-feature documentation in CI
+- *(engine)* share token ID validation with embedding inputs
+- update speculative sampling and CUDA adapter training guidance
+- *(clef)* Clef-2, checked against the reference on the real weights
+- *(clef)* /v1/systemone is a user key's; the reference with mapped weights
+- *(clef)* engine options as initializers (clippy)
+- *(clef)* Qwen4's tiktoken tokenizer against the release's
+- *(clef)* the tiny checkpoint against transformers and the release's head
+- *(learning)* the router target and how its gradient is checked
+- *(learning)* the device optimizer and the tiled attention, measured
+- *(lora-train)* tiled CUDA attention kernels for training
+
 ## [0.0.37](https://github.com/KarpelesLab/oxinfer/compare/v0.0.36...v0.0.37) - 2026-12-11
 
 ### Added
