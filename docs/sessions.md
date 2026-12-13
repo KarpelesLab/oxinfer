@@ -45,6 +45,11 @@ continue an edited conversation after the hooks change. That history stays in me
 cannot be saved. Remove the interventions before loading a snapshot, or remove them and call
 `Engine::reset` to start a new conversation that can be saved again.
 
+If you used interventions with a prompt cache in version 0.0.37 or earlier, clear the affected
+model's entries with `Engine::clear_prompt_cache` or select a fresh cache directory before
+reusing prompts. Older snapshots do not record whether the model applied edits. Recreate any
+explicit session files that contain edited history from the original prompts.
+
 **Attachments.** Placeholder tokens are the same for every image, so a cache (or a snapshot)
 whose tokens match a prompt's may hold other pictures there. Each soft token is identified by a
 hash of its attachment's embeddings and its row in them (`snapshot::MediaMarks`,
