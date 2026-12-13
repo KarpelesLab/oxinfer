@@ -746,6 +746,8 @@ impl PromptCache {
             e.model == model
                 && (e.tokens == tokens || (truncatable && e.tokens.starts_with(tokens)))
                 && media_agree(&e.media, media, tokens.len()) == tokens.len()
+                // Another engine sharing this directory may have evicted it since our scan.
+                && e.path.is_file()
         })
     }
 
@@ -945,6 +947,8 @@ mod tests {
         assert_eq!(c.entries().len(), n - 1);
         assert_eq!(c.clear(None).0, n - 1);
         assert!(c.entries().is_empty() && PromptCache::open(&dir, 1 << 20).unwrap().entries().is_empty());
+        // The other engine still has the old index. It should be able to store the prefix again.
+        assert!(!c2.covers("m", &[1, 2, 3, 4], &[], true));
         std::fs::remove_dir_all(&dir).ok();
     }
 

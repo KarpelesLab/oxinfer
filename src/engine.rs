@@ -1383,7 +1383,7 @@ pub struct Capabilities {
     pub context: Option<usize>,
 }
 
-/// Stops the running (or next) generation of an engine from any thread.
+/// Stops the running generation of an engine from any thread.
 #[derive(Clone, Debug)]
 pub struct CancelHandle(Arc<AtomicBool>);
 
@@ -3367,7 +3367,8 @@ impl Engine {
         &mut self.config
     }
 
-    /// A handle that stops generation from another thread.
+    /// A handle that stops generation from another thread. In an [`EnginePool`] it
+    /// only applies to the current [`PoolGuard`].
     pub fn cancel_handle(&self) -> CancelHandle {
         CancelHandle(self.cancel.clone())
     }

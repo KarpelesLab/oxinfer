@@ -203,6 +203,8 @@ pub struct IdleCache {
 struct Admission<'a> {
     pool: &'a EnginePool,
     ticket: Option<u64>,
+    /// Set by PoolGuard on release, applied once the engine lock has dropped.
+    trim: Option<u64>,
 }
 
 impl Drop for Admission<'_> {
@@ -215,6 +217,10 @@ impl Drop for Admission<'_> {
             g.released = g.released.wrapping_add(1);
         }
         self.pool.gate.1.notify_all();
+        drop(g);
+        if let Some(budget) = self.trim {
+            self.pool.trim_caches(budget, true);
+        }
     }
 }
 
@@ -264,12 +270,12 @@ impl Drop for PoolGuard<'_> {
         let s = &self.admission.pool.slots[self.index];
         s.used.store(CLOCK.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         s.bytes.store(self.engine.cache_bytes().unwrap_or(0), Ordering::Relaxed);
-        // The other idle sessions over the budget (this one, still held, is kept: the budget
-        // bounds the others).
-        let budget = self.admission.pool.budget.load(Ordering::Relaxed);
-        if budget != u64::MAX {
-            self.admission.pool.trim(budget);
+        // A client disconnecting late can still hold its cancellation handle. A later
+        // request reusing this session must have a private stop flag.
+        if Arc::get_mut(&mut self.engine.cancel).is_none() {
+            self.engine.cancel = Arc::new(AtomicBool::new(false));
         }
+        self.admission.trim = self.admission.pool.cache_budget();
         *lock(&s.adapter) = self.engine.adapter_tag().to_string();
     }
 }
@@ -362,6 +368,7 @@ impl EnginePool {
                 queued = Some(Admission {
                     pool: self,
                     ticket: Some(ticket),
+                    trim: None,
                 });
             }
             let (guard, result) = self.gate.1.wait_timeout(g, *every).unwrap_or_else(|p| p.into_inner());
@@ -388,7 +395,11 @@ impl EnginePool {
             self.gate.1.notify_all();
             return Some(admission);
         }
-        Some(Admission { pool: self, ticket: None })
+        Some(Admission {
+            pool: self,
+            ticket: None,
+            trim: None,
+        })
     }
 
     /// `f` on every session while no request runs (waiting for those in flight to end; the
@@ -546,25 +557,59 @@ impl EnginePool {
     /// Lets idle session `index` go of its caches ([`Engine::evict_cache`]); None when it is
     /// busy (or does not exist). Returns the bytes freed.
     pub fn evict(&self, index: usize) -> Option<Result<u64>> {
+        self.evict_if_unchanged(index, None)
+    }
+
+    fn evict_if_unchanged(&self, index: usize, used: Option<u64>) -> Option<Result<u64>> {
         let s = self.slots.get(index)?;
         let mut e = s.engine.try_lock().ok()?;
+        if used.is_some_and(|t| t != s.used.load(Ordering::Relaxed)) {
+            return None;
+        }
         let r = e.evict_cache();
         s.bytes.store(e.cache_bytes().unwrap_or(0), Ordering::Relaxed);
+        drop(e);
+        self.notify_free();
         Some(r)
+    }
+
+    fn notify_free(&self) {
+        let mut g = lock(&self.gate.0);
+        g.released = g.released.wrapping_add(1);
+        self.gate.1.notify_all();
     }
 
     /// Evicts the least recently used idle sessions' caches until the sessions hold at most
     /// `budget` bytes (or no idle one is left); returns the bytes freed.
     pub fn trim(&self, budget: u64) -> u64 {
+        self.trim_caches(budget, false)
+    }
+
+    fn trim_caches(&self, budget: u64, keep_latest: bool) -> u64 {
+        if self.cache_bytes() <= budget {
+            return 0;
+        }
+        // Sort without borrowing engines. Two simultaneous releases used to hold
+        // their own session while trimming, so neither could evict the other.
+        let mut order: Vec<_> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.used.load(Ordering::Relaxed), i))
+            .collect();
+        order.sort_unstable();
+        if keep_latest {
+            order.pop();
+        }
         let mut freed = 0;
-        for c in self.idle_caches() {
+        for (used, index) in order {
             if self.cache_bytes() <= budget {
                 break;
             }
-            if c.bytes == 0 {
+            if self.slots[index].bytes.load(Ordering::Relaxed) == 0 {
                 continue;
             }
-            match self.evict(c.index) {
+            match self.evict_if_unchanged(index, Some(used)) {
                 Some(Ok(b)) => freed += b,
                 Some(Err(e)) => eprintln!("[session cache: {e:#}]"),
                 None => {}
@@ -702,7 +747,13 @@ impl EnginePool {
     pub fn each_idle<R>(&self, mut f: impl FnMut(&mut Engine) -> R) -> Vec<R> {
         self.slots
             .iter()
-            .filter_map(|s| s.engine.try_lock().ok().map(|mut e| f(&mut e)))
+            .filter_map(|s| {
+                let mut e = s.engine.try_lock().ok()?;
+                let result = f(&mut e);
+                drop(e);
+                self.notify_free();
+                Some(result)
+            })
             .collect()
     }
 }
@@ -775,6 +826,78 @@ mod tests {
         pool.set_cache_budget(None);
         turn(&b);
         assert_eq!(pool.idle_caches().len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cancelling_a_released_session_does_not_cancel_its_next_request() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-pool-stop-{}", std::process::id()));
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let mut opts = EngineOptions::default();
+        opts.set("device", "cpu").unwrap();
+        let mut engine = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+        engine.config_mut().max_tokens = 5;
+        let pool = EnginePool::new(engine, 1, BatchOptions::default());
+        let input = [Message::system("Be brief."), Message::user("Hello.")];
+        let mut first = pool.slot(0);
+        let old = first.cancel_handle();
+        let turn = |e: &mut Engine, stop: &CancelHandle| {
+            e.chat(&input, &mut |_| {
+                stop.cancel();
+                Flow::Continue
+            })
+            .unwrap()
+        };
+        assert_eq!(turn(&mut first, &old).finish, StopReason::Cancelled);
+        drop(first);
+        let mut next = pool.slot(0);
+        let result = turn(&mut next, &old);
+        assert_ne!(result.finish, StopReason::Cancelled);
+        assert!(result.tokens.len() > 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn simultaneous_releases_trim_the_pool_and_preserve_the_newest_cache() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-pool-budget-{}", std::process::id()));
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let mut opts = EngineOptions::default();
+        opts.set("device", "cpu").unwrap();
+        let mut engine = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+        engine.config_mut().max_tokens = 3;
+        let pool = EnginePool::new(engine, 2, BatchOptions::default());
+        pool.set_cache_budget(Some(0));
+        assert_eq!(pool.len(), 2);
+        for _ in 0..4 {
+            std::thread::scope(|scope| {
+                // Both guards stay live until the other turn finishes. Bound the wait
+                // even if a worker fails before sending its signal.
+                let (tx0, rx0) = std::sync::mpsc::channel();
+                let (tx1, rx1) = std::sync::mpsc::channel();
+                for (index, (tx, rx)) in [(tx0, rx1), (tx1, rx0)].into_iter().enumerate() {
+                    let pool = &pool;
+                    scope.spawn(move || {
+                        let mut session = pool.slot(index);
+                        let input = [Message::system("Be brief."), Message::user(format!("Hello {index}"))];
+                        let result = session.chat(&input, &mut quiet);
+                        tx.send(()).unwrap();
+                        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+                        drop(session);
+                        result.unwrap();
+                    });
+                }
+            });
+            let idle = pool.idle_caches();
+            assert_eq!(idle.len(), 1);
+            assert_eq!(
+                idle[0].used,
+                pool.slots.iter().map(|s| s.used.load(Ordering::Relaxed)).max().unwrap()
+            );
+            assert!(pool.evict_if_unchanged(idle[0].index, Some(idle[0].used - 1)).is_none());
+            assert_eq!(pool.cache_bytes(), idle[0].bytes);
+        }
+        assert!(pool.trim(0) > 0);
+        assert!(pool.idle_caches().is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
