@@ -109,6 +109,8 @@ fn persistence_preserves_inputs() {
     let cold = ask(&long, &["--raw"], true);
     let warm = ask(&long, &["--raw"], true);
     assert!(warm.contains("restored from the prompt cache"), "{warm}");
+    let divergent = ask(&format!("abc{}", "xyz".repeat(40)), &["--raw"], true);
+    assert!(!divergent.contains("restored from the prompt cache"), "{divergent}");
     let disabled = ask(&long, &["--raw", "--prompt-cache", "none"], true);
     assert!(!disabled.contains("prompt cache"), "{disabled}");
     for result in [&cold, &warm, &fallback] {

@@ -161,6 +161,13 @@ impl Engine {
         self.cached_prompt(self.completion_text(prompt, true), &[], None, on_delta)
     }
 
+    /// Like [`Engine::complete_cached`] for exact token IDs. Include any desired start
+    /// token in `ids`, as with [`Engine::complete_ids`].
+    pub fn complete_ids_cached(&mut self, ids: &[u32], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
+        self.tok.validate_ids(ids, self.info.vocab_size)?;
+        self.cached_prompt_ids(ids.to_vec(), &[], None, on_delta)
+    }
+
     fn cached_prompt(
         &mut self,
         text: String,
@@ -169,6 +176,16 @@ impl Engine {
         on_delta: &mut dyn FnMut(&Delta) -> Flow,
     ) -> Result<Reply> {
         let ids = self.tok.encode(text, false).map_err(|e| anyhow!("encode: {e}"))?.get_ids().to_vec();
+        self.cached_prompt_ids(ids, feats, messages, on_delta)
+    }
+
+    fn cached_prompt_ids(
+        &mut self,
+        ids: Vec<u32>,
+        feats: &[mm::MmFeature],
+        messages: Option<&[Message]>,
+        on_delta: &mut dyn FnMut(&Delta) -> Flow,
+    ) -> Result<Reply> {
         if ids.is_empty() {
             bail!("empty prompt");
         }
@@ -230,12 +247,25 @@ impl Engine {
         let mut stored = None;
         for again in [false, true] {
             let Some(pc) = self.pcache.as_mut() else { break };
+            // Reading a whole snapshot for a few shared template tokens can cost
+            // much more than feeding them. Apply the automatic cache's minimum
+            // to the extra work saved over the in-memory prefix too.
+            let min_gain = if truncatable && pc.is_default() {
+                self.pcache_min.max(1)
+            } else {
+                1
+            };
+            if (ids.len() - 1).saturating_sub(skip) < min_gain {
+                break;
+            }
             if again {
                 pc.rescan();
+            } else {
+                pc.refresh();
             }
             match pc
                 .best(&self.fingerprint, &ids, &media.marks, truncatable)
-                .filter(|(_, n)| *n > skip && !(spans && *n > first_soft))
+                .filter(|(_, n)| n.saturating_sub(skip) >= min_gain && !(spans && *n > first_soft))
             {
                 Some((e, n)) if e.path.is_file() => {
                     stored = Some((e.path.clone(), n));

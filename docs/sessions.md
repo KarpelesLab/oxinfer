@@ -24,8 +24,15 @@ The default (`auto`) uses `~/.cache/oxinfer/prompt-cache` or the `prompt-cache` 
 beside `OXINFER_CACHE`. Set `OXINFER_PROMPT_CACHE` to override that path. Use a dedicated
 directory because oxinfer makes it private. If the default is unavailable, inference
 continues without disk caching. An invalid custom directory passed explicitly fails at load.
-By default, snapshots start at 64 tokens (`prompt_cache_min_tokens`). The newest snapshot
-is retained even if it alone exceeds the size budget.
+By default, snapshots start at 64 tokens (`prompt_cache_min_tokens`). For models that can
+trim a snapshot to a shorter prefix, the default cache also requires that many additional
+tokens over the prefix already in memory. This avoids reading a large snapshot just for
+the opening tokens of a chat template. The newest snapshot is retained even if it alone
+exceeds the size budget.
+
+In Rust, use `Engine::chat`, `Engine::complete_cached` or `Engine::complete_ids_cached`
+for a fresh request with prefix reuse. The last two take raw text and exact token IDs,
+respectively. Use `Engine::complete` or `Engine::complete_ids` to append to a session.
 
 A **prompt cache** (`--prompt-cache DIR|auto`, engine / C API / per-model server key
 `prompt_cache`, server-wide `prompt_cache=`) is a directory of such snapshots keyed by model
@@ -47,8 +54,10 @@ its client sends the reply back as the model wrote it, thinking included (most d
 cost a whole snapshot each turn (9.4 GB at 136k tokens for Inkling-2-Mini with f32 caches). A
 prefix found stored already is marked as used, so that the shared one outlives the
 conversations' larger snapshots in the least-recently-used order. The cap holds for the
-directory: before evicting, a store reads the directory again, so the snapshots that other
-engines (a server's other models) or processes wrote count too. In memory, `Engine::chat` now also keeps the common prefix with the previous
+directory. Before evicting, a store reads the directory again so snapshots written by other
+engines or processes count too. A pooled session starts with a copy of the existing index
+and checks the directory's modification time before looking up a prefix. Rescans reuse
+token lists from unchanged snapshots. In memory, `Engine::chat` now also keeps the common prefix with the previous
 conversation for these models (it used to start over unless the new conversation extended the
 old one).
 

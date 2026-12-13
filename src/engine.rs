@@ -3494,7 +3494,7 @@ impl Engine {
         let mut pc = self.pcache.take().unwrap();
         let r = pc.store(&self.fingerprint, &toks, &media, truncatable, |f| self.write_snapshot(f));
         if let Err(err) = &r
-            && pc.dir() == crate::snapshot::default_dir()
+            && pc.is_default()
         {
             eprintln!("[prompt cache write failed, disabling it for this session: {err:#}]");
             return Ok(false);
@@ -6042,8 +6042,15 @@ mod tests {
             "{} cached past the picture at {before}",
             s.stats.cached_tokens
         );
-        let s2 = again.chat(&swapped, &mut quiet).unwrap();
+        // The first engine just published the swapped prompt. Use a third image
+        // to check that neither of the stored prompts matches past the change.
+        let mut other = swapped.clone();
+        other[i].media = pic(1);
+        let s2 = again.chat(&other, &mut quiet).unwrap();
         assert!(s2.stats.cached_tokens <= before && s2.stats.restored_tokens <= before);
+        let restored = again.chat(&swapped, &mut quiet).unwrap();
+        assert_eq!(restored.stats.restored_tokens + 1, s.stats.cached_tokens + s.stats.prompt_tokens);
+        assert_eq!(restored.tokens, s.tokens);
         let f = fresh.chat(&swapped, &mut quiet).unwrap();
         assert_eq!(f.tokens, s.tokens);
         std::fs::remove_dir_all(&cache).ok();

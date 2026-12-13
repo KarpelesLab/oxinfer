@@ -24,10 +24,8 @@ impl Engine {
             bail!("an engine with interventions or a token hook cannot fork");
         }
         let lm = self.lm.fork().context("this model runs one conversation per load")?;
-        let pcache = match &self.pcache {
-            Some(pc) => Some(crate::snapshot::PromptCache::open(pc.dir(), pc.cap())?),
-            None => None,
-        };
+        // The first prompt refreshes this index if another session has published a snapshot.
+        let pcache = self.pcache.clone();
         Ok(Engine {
             lm,
             tok: self.tok.clone(),

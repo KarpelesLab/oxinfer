@@ -644,11 +644,13 @@ pub struct CacheEntry {
 
 /// A directory of session snapshots keyed by model and token prefix, least recently used ones
 /// removed beyond a size cap (see the module docs).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PromptCache {
     dir: PathBuf,
+    default_location: bool,
     cap: u64,
     entries: Vec<CacheEntry>,
+    changed: Option<std::time::SystemTime>,
 }
 
 /// Default size cap of a prompt cache.
@@ -661,8 +663,10 @@ impl PromptCache {
         private_dir(dir)?;
         let mut c = Self {
             dir: dir.to_path_buf(),
+            default_location: dir == default_dir(),
             cap,
             entries: Vec::new(),
+            changed: None,
         };
         c.rescan();
         Ok(c)
@@ -670,6 +674,10 @@ impl PromptCache {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub(crate) fn is_default(&self) -> bool {
+        self.default_location
     }
 
     /// The size cap in bytes.
@@ -686,23 +694,52 @@ impl PromptCache {
         self.entries.iter().map(|e| e.bytes).sum()
     }
 
+    fn modified(&self) -> Option<std::time::SystemTime> {
+        std::fs::metadata(&self.dir).and_then(|md| md.modified()).ok()
+    }
+
+    /// A store publishes by rename. Check for changes from other sessions or processes
+    /// without opening every snapshot on each prompt.
+    pub(crate) fn refresh(&mut self) {
+        if self.changed.is_none() || self.changed != self.modified() {
+            self.rescan();
+        }
+    }
+
     /// Re-reads the directory (snapshots written or removed by other processes).
     pub fn rescan(&mut self) {
-        self.entries.clear();
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
+        self.scan_except(None);
+    }
+
+    fn scan_except(&mut self, written: Option<&Path>) {
+        self.changed = self.modified();
+        let old = std::mem::take(&mut self.entries);
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            self.changed = None;
+            return;
+        };
+        let mut known: std::collections::HashMap<_, _> = old.into_iter().map(|e| (e.path.clone(), e)).collect();
         for e in rd.flatten() {
             let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some(EXT) {
+            if p.extension().and_then(|x| x.to_str()) != Some(EXT) || Some(p.as_path()) == written {
                 continue;
             }
-            if let Ok(entry) = Self::index(&p) {
+            let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+            if !md.is_file() {
+                continue;
+            }
+            if let Some(entry) = known.remove(&p)
+                && entry.bytes == md.len()
+                && Some(entry.used) == md.modified().ok()
+            {
+                self.entries.push(entry);
+            } else if let Ok(entry) = Self::index(&p, &md) {
                 self.entries.push(entry);
             }
         }
     }
 
-    fn index(p: &Path) -> Result<CacheEntry> {
-        let md = std::fs::symlink_metadata(p)?;
+    fn index(p: &Path, md: &std::fs::Metadata) -> Result<CacheEntry> {
         let mut r = SnapReader::open(p)?;
         let model = r.meta()["model"].as_str().context("no model")?.to_string();
         let n = r.meta()["tokens"].as_u64().context("no token count")? as usize;
@@ -800,8 +837,7 @@ impl PromptCache {
         let path = self.path_for(model, tokens, media);
         let bytes = write_atomic(&path, write)?;
         // (What others wrote since: the cap is the directory's.)
-        self.rescan();
-        self.entries.retain(|e| e.path != path);
+        self.scan_except(Some(&path));
         if truncatable {
             let (keep, drop): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries).into_iter().partition(|e| {
                 !(e.model == model && tokens.starts_with(&e.tokens) && media_agree(&e.media, media, e.tokens.len()) == e.tokens.len())
@@ -817,7 +853,9 @@ impl PromptCache {
             tokens: tokens.to_vec(),
             media: media.to_vec(),
             bytes,
-            used: std::time::SystemTime::now(),
+            used: std::fs::metadata(&path)
+                .and_then(|md| md.modified())
+                .unwrap_or_else(|_| std::time::SystemTime::now()),
         });
         self.evict(Some(&path));
         Ok(path)
@@ -1013,8 +1051,11 @@ mod tests {
         assert_eq!(PromptCache::open(&dir, 1 << 30).unwrap().entries()[0].media, m1);
         // Two caches of one directory: the second one's store evicts the first one's snapshots.
         let mut a = PromptCache::open(&dir, 300_000).unwrap();
-        let mut b = PromptCache::open(&dir, 300_000).unwrap();
+        let mut b = a.clone();
+        std::thread::sleep(std::time::Duration::from_millis(20));
         a.store("a", &[5, 5], &[], false, write(&[5, 5], &[], "a", 50_000)).unwrap();
+        b.refresh();
+        assert!(b.covers("a", &[5, 5], &[], false));
         std::thread::sleep(std::time::Duration::from_millis(20));
         b.store("b", &[6, 6], &[], false, write(&[6, 6], &[], "b", 50_000)).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
