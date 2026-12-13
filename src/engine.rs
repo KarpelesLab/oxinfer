@@ -3167,7 +3167,7 @@ impl Engine {
             fingerprint: String::new(),
             fingerprint_source: String::new(),
             adapter_tag: String::new(),
-            loras,
+            loras: loras.into_iter().map(crate::lora::Attached::managed).collect(),
             group: None,
             _arena: Arc::new(arena),
         })
@@ -3557,19 +3557,24 @@ impl Engine {
     /// which runs exactly the base model's code path) for the following requests. The
     /// conversation starts again (its cache was computed at the old strength), after the prompt
     /// cache got what was pending; the prompt cache tells the strengths apart. An error for an
-    /// adapter merged into the weights (`lora_merge`).
+    /// adapter merged into the weights (`lora_merge`) or while other sessions of the model
+    /// exist ([`Engine::fork`]). For per-request adapters use [`EnginePool::attach_adapter`].
     pub fn set_lora_strength(&mut self, index: usize, strength: f32) -> Result<()> {
         let n = self.loras.len();
         let l = self
             .loras
             .get(index)
-            .with_context(|| format!("no LoRA adapter {index} ({n} attached)"))?
-            .clone();
+            .with_context(|| format!("no LoRA adapter {index} ({n} attached)"))?;
         if l.merged > 0 || !strength.is_finite() {
-            return l.set_strength(strength);
+            return l.apply_strength(strength);
+        }
+        // The gain is shared by every session's CPU updates and GPU plans, but the KV
+        // caches and snapshot keys are session-local. Only their sole owner can change it.
+        if Arc::get_mut(&mut self._arena).is_none() {
+            bail!("cannot change LoRA strength while another session shares the model");
         }
         self.flush_prompt_cache()?;
-        l.set_strength(strength)?;
+        self.loras[index].apply_strength(strength)?;
         self.fingerprint = fingerprint(&self.fingerprint_source, &self.loras, &self.adapter_tag);
         self.reset();
         Ok(())

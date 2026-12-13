@@ -47,6 +47,12 @@ adapter.
 The prompt cache keys snapshots by the adapters and their strengths, so a cached conversation of
 the base model is never restored into an adapted one (or the reverse).
 
+Forks share the model's gains. Set the strength before calling `Engine::fork`, or wait until
+only one session remains. While multiple sessions share a model, `Engine::set_lora_strength`
+returns an error and leaves all gains and caches intact. The adapter handles from
+`Engine::loras` and `PoolAdapter::info` are read-only, including clones. For different adapters
+across concurrent requests, use the pool's named adapters below.
+
 ## Adapters on a loaded model
 
 `EnginePool::attach_adapter(name, path, strength, version)` puts an adapter on a model that is

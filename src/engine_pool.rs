@@ -420,7 +420,7 @@ impl EnginePool {
             let a = PoolAdapter {
                 name: name.to_string(),
                 version: version.to_string(),
-                info: switch.adapter.clone(),
+                info: switch.adapter.clone().managed(),
                 switch,
             };
             lock(&self.adapters).push(a.clone());
@@ -756,6 +756,45 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn runtime_lora_strength_requires_the_only_session() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-fork-gain-{}", std::process::id()));
+        let model = dir.join("model");
+        let ad = dir.join("adapter");
+        crate::qwen::tiny::write(&model, false, false).unwrap();
+        crate::qwen::tiny::write_adapter(&ad, 11, 0.45).unwrap();
+        let mut opts = EngineOptions::default();
+        opts.set("device", "cpu").unwrap();
+        opts.set("lora", ad.to_str().unwrap()).unwrap();
+        let mut original = Engine::load(model.to_str().unwrap(), &opts).unwrap();
+        original.config_mut().system = SystemPrompt::None;
+        original.config_mut().max_tokens = 5;
+        let mut fork = original.fork().unwrap();
+        let chat = |e: &mut Engine| e.chat(&[Message::user("Hello")], &mut quiet).unwrap();
+        let before = chat(&mut fork);
+        let key = fork.prompt_cache_fingerprint().to_string();
+        let handle = original.loras()[0].clone();
+        assert!(handle.set_strength(0.0).is_err());
+        assert!(original.set_lora_strength(0, 0.0).is_err());
+        assert!(fork.set_lora_strength(0, 0.0).is_err());
+        assert_eq!(fork.loras()[0].strength_now(), 1.0);
+        assert_eq!(fork.prompt_cache_fingerprint(), key);
+        let cached = chat(&mut fork);
+        assert!(cached.stats.cached_tokens > 0);
+        assert_eq!(cached.tokens, before.tokens);
+        drop(original);
+        fork.set_lora_strength(0, 0.0).unwrap();
+        assert_eq!(handle.strength_now(), 0.0);
+        assert_ne!(fork.prompt_cache_fingerprint(), key);
+        let fresh = chat(&mut fork);
+        assert_eq!(fresh.stats.cached_tokens, 0);
+        opts.loras.clear();
+        let mut base = Engine::load(model.to_str().unwrap(), &opts).unwrap();
+        *base.config_mut() = fork.config().clone();
+        assert_eq!(fresh.tokens, chat(&mut base).tokens);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// An adapter attached to a loaded model: off for the requests without it (the replies of
     /// before), on for those that select it (the replies of a model loaded with it), per request
     /// on the same weights; replaced and detached without a reload.
@@ -801,6 +840,7 @@ mod tests {
         // A name that is not attached is the base model.
         assert_eq!(turn(Some("p")), (base.clone(), None));
         let a = pool.attach_adapter("p", &ad1, 1.0, "v1").unwrap();
+        assert!(a.info.set_strength(0.0).is_err());
         assert_eq!((a.info.rank, a.info.modules, a.info.merged), (4, 12, 0));
         assert_eq!(turn(None).0, base);
         assert_eq!(turn(Some("p")), (with1.clone(), Some("v1".into())));

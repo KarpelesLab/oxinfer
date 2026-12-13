@@ -1343,17 +1343,32 @@ pub struct Attached {
     /// Tensors of the file that were skipped (norm vectors of GGUF adapters).
     pub skipped: Vec<String>,
     gain: Arc<AtomicU32>,
+    /// The engine owns cache invalidation. Its public metadata and clones are read-only.
+    managed: bool,
 }
 
 impl Attached {
+    pub(crate) fn managed(mut self) -> Self {
+        self.managed = true;
+        self
+    }
+
     /// The strength now.
     pub fn strength_now(&self) -> f32 {
         f32::from_bits(self.gain.load(Ordering::Relaxed))
     }
 
-    /// Changes the strength of the runtime updates (0: off, exactly the base model). Merged
-    /// updates are in the weights and cannot change: an error when there are any.
+    /// Changes the strength of an unmerged adapter from [`attach_specs`] (0 switches it off).
+    /// For engine-owned adapters use [`crate::engine::Engine::set_lora_strength`] or replace
+    /// a named adapter through [`crate::engine::EnginePool::attach_adapter`].
     pub fn set_strength(&self, s: f32) -> Result<()> {
+        if self.managed {
+            bail!("change LoRA strength through the owning engine or pool");
+        }
+        self.apply_strength(s)
+    }
+
+    pub(crate) fn apply_strength(&self, s: f32) -> Result<()> {
         if self.merged > 0 {
             bail!(
                 "LoRA {}: {} of its updates are merged into the weights (lora_merge), so its strength is fixed",
@@ -1414,6 +1429,7 @@ pub fn attach_specs<M: Adaptable + ?Sized>(model: &mut M, specs: &[LoraSpec], ba
             bytes: ad.bytes,
             skipped: ad.skipped.clone(),
             gain: ad.gain(),
+            managed: false,
         });
     }
     Ok(out)
@@ -1482,6 +1498,7 @@ pub fn attach_switched<M: Adaptable + ?Sized>(model: &mut M, path: &Path, base: 
             bytes: ad.bytes,
             skipped: ad.skipped.clone(),
             gain: ad.gain(),
+            managed: false,
         },
         switch,
     })
