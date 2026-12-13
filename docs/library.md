@@ -21,6 +21,11 @@ let reply = engine.send("Why is the sky blue?", &mut |d| {
 println!("\n{:.1} tok/s, {:.0}% drafts accepted", reply.stats.decode_tok_s(), 100.0 * reply.stats.acceptance());
 ```
 
+For a raw continuation without a chat template, `Engine::complete` appends text to the current
+context. `Engine::complete_ids` appends exact token IDs, including any desired start token, and
+rejects empty or unknown input. To supply a whole raw prompt each time and reuse matching
+prefixes, use `Engine::complete_cached`. This method also uses the optional disk prompt cache.
+
 `examples/chat.rs` is a complete chat. Wrap `Engine::load` in `oxinfer::hf::with_progress` for
 download progress and cancellation. Loading `org/repo:QUANT` fetches the GGUF repository's
 top-level `mmproj*.gguf` vision projector beside the model when it has one (BF16, else F16, else

@@ -4275,13 +4275,16 @@ impl Engine {
     /// Feeds `prompt` as is (no chat template; `<bos>` first for Gemma in an empty context) and
     /// generates a continuation. Call [`Engine::reset`] first for a fresh context.
     pub fn complete(&mut self, prompt: &str, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
-        let gemma = matches!(self.info.family, Family::Gemma4 | Family::Gemma3);
-        let text = if self.context_len() == 0 && self.unfed.is_none() && gemma {
+        let text = self.completion_text(prompt, self.context_len() == 0 && self.unfed.is_none());
+        self.turn(&text, &[], false)?.finish(self, on_delta)
+    }
+
+    fn completion_text(&self, prompt: &str, fresh: bool) -> String {
+        if fresh && matches!(self.info.family, Family::Gemma4 | Family::Gemma3) {
             format!("<bos>{prompt}")
         } else {
             prompt.to_string()
-        };
-        self.turn(&text, &[], false)?.finish(self, on_delta)
+        }
     }
 
     /// Continues an already tokenized prompt, preserving its exact IDs, including special
@@ -6318,6 +6321,41 @@ mod tests {
             assert_eq!(e.prompt_cache_info().unwrap().1, 0);
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn complete_cached_reuses_the_raw_prompt_without_a_chat_template() {
+        for recurrent in [false, true] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-raw-cache-{recurrent}-{}", std::process::id()));
+            if recurrent {
+                crate::qwen::tiny::write(&dir, false, false).unwrap();
+            } else {
+                crate::qwen::tiny::write_dense(&dir, false).unwrap();
+            }
+            let mut opts = cpu_options();
+            opts.prompt_cache = Some(dir.join("cache"));
+            opts.prompt_cache_min_tokens = Some(1);
+            let load = || {
+                let mut e = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+                e.config_mut().max_tokens = 2;
+                e
+            };
+            let mut e = load();
+            let fresh = e.complete("abc", &mut quiet).unwrap();
+            // A full raw prompt replaces the previous input, even without a reset.
+            let first = e.complete_cached("abc", &mut quiet).unwrap();
+            assert_eq!(first.stats.prompt_tokens, 3);
+            assert_eq!(first.tokens, fresh.tokens);
+            e.flush_prompt_cache().unwrap();
+            drop(e);
+            let mut restored = load();
+            let second = restored.complete_cached("abc", &mut quiet).unwrap();
+            assert_eq!(second.stats.restored_tokens, 2);
+            assert_eq!(second.stats.prompt_tokens, 1);
+            assert_eq!(second.tokens, fresh.tokens);
+            drop(restored);
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]

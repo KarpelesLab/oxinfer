@@ -151,6 +151,23 @@ impl Engine {
     pub fn chat(&mut self, messages: &[Message], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.keep_default_system(messages);
         let (text, feats) = self.render(messages)?;
+        self.cached_prompt(text, &feats, Some(messages), on_delta)
+    }
+
+    /// Generates a raw continuation as [`Engine::complete`] in a fresh context. The prompt
+    /// replaces the current conversation, reusing matching prefixes and snapshots as
+    /// [`Engine::chat`] does. Use [`Engine::complete`] to append to the existing context.
+    pub fn complete_cached(&mut self, prompt: &str, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
+        self.cached_prompt(self.completion_text(prompt, true), &[], None, on_delta)
+    }
+
+    fn cached_prompt(
+        &mut self,
+        text: String,
+        feats: &[mm::MmFeature],
+        messages: Option<&[Message]>,
+        on_delta: &mut dyn FnMut(&Delta) -> Flow,
+    ) -> Result<Reply> {
         let ids = self.tok.encode(text, false).map_err(|e| anyhow!("encode: {e}"))?.get_ids().to_vec();
         if ids.is_empty() {
             bail!("empty prompt");
@@ -168,17 +185,18 @@ impl Engine {
             TurnMedia::default()
         } else {
             TurnMedia {
-                overrides: mm::overrides(&ids, &feats, self.info.hidden_size)?,
-                spans: mm::vision_spans(&ids, &feats)?,
-                marks: mm::soft_token_marks(&ids, &feats)?,
+                overrides: mm::overrides(&ids, feats, self.info.hidden_size)?,
+                spans: mm::vision_spans(&ids, feats)?,
+                marks: mm::soft_token_marks(&ids, feats)?,
             }
         };
-        let turns = messages.iter().filter(|m| m.role == Role::User).count().max(1);
+        let turns = messages.map_or(0, |ms| ms.iter().filter(|m| m.role == Role::User).count().max(1));
+        let think = messages.is_some() && self.config.think;
         if self.iv.spec.is_some() {
             // Hooks can depend on the prompt/generation boundary, and inspection needs every
             // position. Keep the whole prompt together for calibration before the first pass.
             self.reset();
-            let reply = self.turn_prepared(ids, media, self.config.think)?.finish(self, on_delta)?;
+            let reply = self.turn_prepared(ids, media, think)?.finish(self, on_delta)?;
             self.turns = turns;
             return Ok(reply);
         }
@@ -275,7 +293,7 @@ impl Engine {
         let (cached, mut pre_secs) = (skip, 0.0);
         let checkpoints = self.checkpoints > 0 && self.lm.checkpoints();
         if (self.pcache.is_some() && !truncatable) || checkpoints {
-            let shared = self.shared_prefix_len(messages, &ids);
+            let shared = messages.map_or(0, |ms| self.shared_prefix_len(ms, &ids));
             for b in [shared, ids.len() - 1] {
                 if b == 0 || b < skip || b >= ids.len() || (spans && b > first_soft) {
                     continue;
@@ -321,7 +339,6 @@ impl Engine {
         // The cache ends where the conversation's tokens are fed from: the token the last reply
         // stopped on, if any, is among them.
         self.unfed = None;
-        let think = self.config.think;
         // Prompt parts fed above count as fed.
         let pre = (skip - cached, pre_secs);
         let mut reply = self
