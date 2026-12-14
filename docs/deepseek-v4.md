@@ -432,8 +432,10 @@ UI. No video or audio.
   the list of blocks of DeepSeek's encoder, joined by blank lines, and a span goes where its
   image block is: the content parts of the OpenAI chat API, the content blocks of the
   Anthropic one and the engine's `Message::user_parts` keep the order given (text, image,
-  text); attachments without an order (`--image`, `Message::user_with`) go first, then the
-  text. Only an attachment's placeholder gets the image token: `<｜deepseek_image｜>` spelled
+  text); attachments without an order (`Message::with_media`, `--image` with one `-p`) go
+  first, then the text. On the command line several `-p` give the order: `-p "Look at this."
+  --image a.png -p "What is it?"` is text, image, text (with one `-p` the images go first
+  wherever they stand). Only an attachment's placeholder gets the image token: `<｜deepseek_image｜>` spelled
   in a message's text is tokenized as text (DeepSeek's encoder refuses such a message). A
   span can be cut across prefill passes.
 - Where the tower comes from: for a GGUF model, llama.cpp's projector file (`mmproj-*.gguf`,
@@ -529,23 +531,31 @@ checkpoint as GGUF with its tower as a projector file beside it (`deepseek41_ggu
 a span of 98 positions, the budget of 1024 a projector file implies): prefill 2.3e-4 /
 1.1e-10 (300/300), decode 6.8e-5 / 3.4e-11 (16/16). The prompt of a chat with two images, each
 placeholder written once per position, gets the ids of DeepSeek's `encode_case` and
-`prepare_vl_inputs` (143 of 143, the official tokenizer). The prompts the server makes of 15
-chat requests, 12 in the OpenAI form and 3 in the Anthropic one, are those of DeepSeek's
-`encode_messages` on the same blocks, with one position an image
-(`tools/deepseek41_image_tokens.py`, `tests/data/deepseek41_image_tokens.json`): images
-before, after and between texts, two images, an image alone, text parts only, a text that
-starts with newlines, two turns, consecutive user messages, a system message, thinking; 337
-tokens with the tests' small tokenizer, 239 with the official one (a test that needs
-`OXINFER_DS41_TOKENIZER`). The one case that differs is a placeholder spelled in the text,
-which the reference refuses. Through the engine and the server on
+`prepare_vl_inputs` (143 of 143, the official tokenizer). The prompts of 22 chat requests, 18
+in the OpenAI form and 4 in the Anthropic one, rendered as `Engine::chat` renders a
+conversation (`engine::render_conversation`), are those of DeepSeek's `encode_messages` on
+the same blocks, with one position an image (`tools/deepseek41_image_tokens.py`,
+`tests/data/deepseek41_image_tokens.json`): images before, after and between texts, two
+images, an image alone, text parts only, a text that starts with newlines, two turns,
+consecutive user messages, a system message at the start and one among the other messages,
+thinking with a past reply's reasoning sent back, and tool results followed by a message
+with images, which the encoder merges into one user message (with tools declared and
+without, and as an Anthropic `tool_result` block beside an image); 2898 tokens with the
+tests' small tokenizer, 1423 with the official one (a test that needs
+`OXINFER_DS41_TOKENIZER`). Two more requests spell the placeholder in a message's text: the
+encoder refuses them, and here the spelled one is text. Through the engine and the server on
 a tiny model written in Rust (`deepseek4::tiny::write_chat_vision`): unit and server tests
 hold the rendered prompt, that the reply depends on the picture and not on how the prompt is
 cut into passes, that both chat APIs give the same prompt and reply, and that a next turn
 reuses the cache past the picture, with the server's default of four sessions. The same tiny
 model as a GGUF in llama.cpp's `deepseek41` layout with its tokenizer in the header
 (`deepseek4::tiny::write_gguf`) and the tower as a projector file beside it: an engine test
-and a command-line test (`--image`) load it and get the checkpoint's prompt ids and reply;
-the image token's id is then the placeholder's place in the GGUF's vocabulary. The web UI's
+and a command-line test (`--image`, and several `-p` around it) load it and get the
+checkpoint's prompt ids and reply; the image token's id is then the placeholder's place in
+the GGUF's vocabulary. `tools/deepseek41_gguf.py` writes the checkpoint's tokenizer into the
+header too: its file of the Python tiny checkpoint (the official tokenizer)
+chats from the command line with the checkpoint's prompt ids and reply tokens, with a
+picture (one `-p`, and text, image, text) and without. The web UI's
 chat view sends a picture as a data URL in an `image_url` part before the text, streamed with
 usage and progress events: a server test sends that request and the next turn's (the same
 prompt, reply and token counts as without streaming; the second turn reuses the first's
