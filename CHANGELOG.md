@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.39](https://github.com/KarpelesLab/oxinfer/compare/v0.0.38...v0.0.39) - 2026-12-14
+
+### Added
+
+- *(server)* cache raw text and token completions and report prefix reuse
+- *(cache)* enable disk prompt reuse by default for native generation and servers
+
+### Fixed
+
+- *(server)* synchronize prompt cache clearing with background snapshot writes
+- *(bench)* measure exact prompt lengths and compare per-process peak RSS across releases
+
+### Other
+
+- *(cluster)* separate wall-clock split latency from link cost and reply correctness
+- *(cluster)* keep image and chat fixtures on the same CPU backend
+- *(cluster)* wait for the full burst to reach the first holder before loading a replica
+- *(bench)* measure cold and warm CLI restarts separately from full prefill
+- *(cache)* reuse snapshot indexes and skip low-value disk restores
+- *(bench)* run greedy parity on Metal and report verified M3 Ultra and GB10 results
+- *(cluster)* isolate decoder contention and check reported split costs against measured bandwidth
+- *(cluster)* reclaim scratch models and state after the last node restart
+- Align logprobs with visible stop-filtered tokens and exercise streamed tool events
+- Cancel disconnected streams once and always finish admin cancellation with an error
+- Recover WebGPU readback buffers and exercise real Chromium inference and retries
+- record release benchmarks, memory use and CPU, CUDA and MTP token agreement
+- Check Anthropic tool calls, stop sequences and errors through the official client
+- run offline fixture exports and benchmark example tests
+- *(engine)* check real MTP proposals, exact token traces and normalized top probabilities
+- Exercise logprobs, cancellation, parallel chat, restart and idle unloading with tiny models
+- *(inkling)* require CUDA rollback and actual lookup proposals on real weights
+- Bound MLX browser shards including headers and reject partial tensor files
+- Run opt-in tests with cached models and generated media and document ignored cases
+- Validate browser downloads before caching and release failed Wasm streams
+- Keep named adapter switches inside the pool and bound queue cancellation polling
+- Isolate pooled cancellation and trim idle caches after concurrent releases
+- Key saved sessions by loaded model, draft and LoRA contents and precision settings
+- Fix pool wait callbacks, missed releases and adapter queue fairness
+
 ## [0.0.38](https://github.com/KarpelesLab/oxinfer/compare/v0.0.37...v0.0.38) - 2026-12-13
 
 ### Added
