@@ -1601,6 +1601,14 @@ impl ModelFiles {
         self.touched.lock().unwrap().entry(name.to_string()).or_insert(None);
     }
 
+    /// The tensors no loader has read so far (sorted): what a loader left out of a checkpoint.
+    pub fn unread(&self) -> Vec<String> {
+        let touched = self.touched.lock().unwrap();
+        let mut v: Vec<String> = self.names().filter(|n| !touched.contains_key(*n)).cloned().collect();
+        v.sort();
+        v
+    }
+
     /// Records whether `name` was used as a matmul weight or as a lookup table (`write_quantized`
     /// puts lookup-only tensors in their own shard).
     pub fn note_use(&self, name: &str, lin: bool, table: bool) {

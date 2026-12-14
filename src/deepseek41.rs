@@ -359,7 +359,7 @@ pub(super) fn load_layer<'a>(ld: &Loader<'a, '_>, l: usize, hash: Option<&Hash>)
 
 /// The mixing weights of every token's copies `x` (`[t, hc * H]`): `pre` `[t, hc]`, `post`
 /// `[t, hc]`, `comb` `[t, hc * hc]`.
-fn mixes(c: &DeepSeek4Config, w: &Hc, x: &[f32], t: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+pub(super) fn mixes(c: &DeepSeek4Config, w: &Hc, x: &[f32], t: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let (n, h) = (c.hc_mult, c.hidden_size);
     let mut pre = vec![0f32; t * n];
     let mut post = vec![0f32; t * n];
@@ -378,13 +378,16 @@ fn mixes(c: &DeepSeek4Config, w: &Hc, x: &[f32], t: usize) -> (Vec<f32>, Vec<f32
     (pre, post, comb)
 }
 
-/// Every token's copies collapsed with `pre` (`[t, hc]`) and RMS-normed with `norm`.
-fn collapse(c: &DeepSeek4Config, pre: &[f32], x: &[f32], norm: &[f32], t: usize) -> Vec<f32> {
+/// Every token's copies collapsed with `pre` (`[t, hc]`) and RMS-normed with `norm` (None: left
+/// as collapsed).
+pub(super) fn collapse(c: &DeepSeek4Config, pre: &[f32], x: &[f32], norm: Option<&[f32]>, t: usize) -> Vec<f32> {
     let (n, h) = (c.hc_mult, c.hidden_size);
     let mut y = vec![0f32; t * h];
     for_chunks(&mut y, h, t > 1, |ti, yr| {
         hc_collapse(&pre[ti * n..(ti + 1) * n], &x[ti * n * h..(ti + 1) * n * h], yr);
-        rmsnorm_f32w_inplace(yr, norm, c.rms_norm_eps as f32);
+        if let Some(w) = norm {
+            rmsnorm_f32w_inplace(yr, w, c.rms_norm_eps as f32);
+        }
     });
     y
 }
@@ -541,7 +544,7 @@ pub(super) fn forward(
         capture(l, &x);
         let ph = prof::phase(1, "hc mix");
         let (apre, post, comb) = mixes(c, &layer.hc_attn, &x, t);
-        let xa = collapse(c, &pre, &x, &layer.attn_norm, t);
+        let xa = collapse(c, &pre, &x, Some(&layer.attn_norm), t);
         drop(ph);
         let rope = &ropes[usize::from(layer.ratio > 0)];
         let mut o = vec![0f32; t * h];
@@ -550,7 +553,7 @@ pub(super) fn forward(
         hc_post(c, &mut x, &o, &post, &comb, t);
         point(2 * l + 1, &mut x);
         let (fpre, post, comb) = mixes(c, &layer.hc_ffn, &x, t);
-        let xf = collapse(c, &apre, &x, &layer.ffn_norm, t);
+        let xf = collapse(c, &apre, &x, Some(&layer.ffn_norm), t);
         drop(ph);
         o.fill(0.0);
         let need = |ids: &[usize]| {
@@ -569,7 +572,7 @@ pub(super) fn forward(
         pre = fpre;
     }
     capture(m.layers.len(), &x);
-    let out = collapse(c, &pre, &x, &m.norm, t);
+    let out = collapse(c, &pre, &x, Some(&m.norm), t);
     sess.pos += t;
     sess.trim();
     out

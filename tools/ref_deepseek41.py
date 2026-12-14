@@ -96,7 +96,8 @@ def model_args(M, cfg, max_seq_len):
     return M.ModelArgs(
         max_batch_size=1, max_seq_len=max_seq_len, temperature=0, dtype="bf16", expert_dtype=None,
         vocab_size=t["vocab_size"], dim=t["hidden_size"], moe_inter_dim=t["moe_intermediate_size"],
-        n_layers=t["num_hidden_layers"], n_mtp_layers=0, n_heads=t["num_attention_heads"],
+        n_layers=t["num_hidden_layers"], n_mtp_layers=t.get("num_nextn_predict_layers", 0),
+        n_heads=t["num_attention_heads"],
         n_routed_experts=t["n_routed_experts"], n_shared_experts=t["n_shared_experts"],
         n_activated_experts=t["num_experts_per_tok"], score_func=t["scoring_func"],
         norm_topk_prob=t["norm_topk_prob"], route_scale=t["routed_scaling_factor"], swiglu_limit=t["swiglu_limit"],
@@ -122,7 +123,31 @@ def model_args(M, cfg, max_seq_len):
         vision_downsample_ratio=v.get("downsample_ratio", 3), vision_max_n_token=v.get("max_image_tokens", 1024),
         vision_min_pixels=v.get("min_pixels", 0), vision_max_wh_ratio=v.get("max_wh_ratio"),
         image_token_id=cfg.get("image_token_id", 129264),
+        # The DSpark draft stages (`mtp.*`), when the checkpoint has them.
+        dspark_block_size=t.get("dspark_block_size", 0), dspark_noise_token_id=t.get("dspark_noise_token_id", 0),
+        dspark_target_layer_ids=tuple(t.get("dspark_target_layer_ids", ())),
+        dspark_markov_rank=t.get("dspark_markov_rank", 256),
+        dspark_n_routed_experts=t.get("dspark_n_routed_experts", 0),
+        dspark_n_activated_experts=t.get("dspark_num_experts_per_tok", 0),
     )
+
+
+def load_weights(model, d):
+    """Loads `model.safetensors` of `d` (floats) into the reference; returns the `engram.*`
+    hash inputs oxinfer reads from the checkpoint (derived by engram.py here)."""
+    from safetensors.torch import load_file
+
+    sd = load_file(f"{d}/model.safetensors")
+    extra = {k: sd.pop(k) for k in list(sd) if k.startswith("engram.")}
+    sd = {k: (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
+    # The draft stages share the model's embeddings and head.
+    for i in range(len(model.mtp)):
+        sd[f"mtp.{i}.embed.weight"], sd[f"mtp.{i}.head.weight"] = sd["embed.weight"], sd["head.weight"]
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    assert not missing and not unexpected, (missing, unexpected)
+    if model.engram_hash is not None:
+        assert torch.equal(extra["engram.token_map"].long(), model.engram_hash.token_map), "token map"
+        assert torch.equal(extra["engram.multipliers"], model.engram_hash.multipliers), "multipliers"
 
 
 def tokenizer(d):
@@ -132,7 +157,7 @@ def tokenizer(d):
 
 
 def main():
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import save_file
 
     d, inference, out, n, nd = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
     seed = int(sys.argv[6]) if len(sys.argv) > 6 and not sys.argv[6].startswith("--") else 0
@@ -145,15 +170,7 @@ def main():
     args = model_args(M, cfg, max(1024, n + nd + 8))
     model = M.Transformer(args, tokenizer(d))
     model.float()
-    sd = load_file(f"{d}/model.safetensors")
-    # (The hash inputs oxinfer reads from the checkpoint are derived here by engram.py.)
-    extra = {k: sd.pop(k) for k in list(sd) if k.startswith("engram.")}
-    sd = {k: (v.float() if v.is_floating_point() else v) for k, v in sd.items()}
-    missing, unexpected = model.load_state_dict(sd, strict=False)
-    assert not missing and not unexpected, (missing, unexpected)
-    if model.engram_hash is not None:
-        assert torch.equal(extra["engram.token_map"].long(), model.engram_hash.token_map), "token map"
-        assert torch.equal(extra["engram.multipliers"], model.engram_hash.multipliers), "multipliers"
+    load_weights(model, d)
 
     g = torch.Generator().manual_seed(seed)
     ids = torch.cat([torch.tensor([0]), torch.randint(1000, 128000, (n - 1,), generator=g)]).unsqueeze(0)

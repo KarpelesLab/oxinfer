@@ -197,7 +197,8 @@ with torch.inference_mode():
         h = s(h, n - 1, a, main_x)
     ids, logits, conf = stages[-1].forward_head(h, a)
 ref = logits[0].float()
-print("reference drafts", ids[0, 1:].tolist(), "ours", meta["drafts"], "confidence", torch.sigmoid(conf[0]).tolist())
+print("reference drafts", ids[0, 1:].tolist(), "ours", meta["drafts"])
+print("confidence: reference", torch.sigmoid(conf[0]).tolist(), "ours", meta.get("conf"))
 for i in range(meta["k"]):
     x, y = ours[i], ref[i]
     d = (x - y).abs().max().item()

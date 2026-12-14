@@ -2701,18 +2701,14 @@ impl Engine {
                     &chat::DeepSeekChat
                 };
                 // DSpark as for Mistral Large 4: the given draft, `auto` / the default for the one
-                // beside a GGUF model, `none` for none. (V4.1's draft stages are not read yet: a
-                // draft beside the model is left alone.)
+                // beside a GGUF model, `none` for none (V4 and V4.1).
                 let dspark = match (opts.draft.as_deref(), &draft_dir) {
-                    (Some("auto"), _) | (_, Some(_)) if c.v41 => {
-                        bail!("DSpark drafts are not supported for DeepSeek V4.1 yet")
-                    }
                     (Some("auto"), _) | (_, Some(_)) if c.ernie.is_some() => {
                         bail!("DSpark drafts are not supported for ERNIE 5.5")
                     }
                     (Some("auto"), _) => Some(resolve_auto_draft(&dir, opts.cache_dir.as_deref())?),
                     (_, Some(d)) => Some(d.clone()),
-                    (None, None) if crate::dspark::BY_DEFAULT && !c.v41 && c.ernie.is_none() => {
+                    (None, None) if crate::dspark::BY_DEFAULT && c.ernie.is_none() => {
                         crate::dspark::default_draft_for(&dir, opts.fast_verify)
                     }
                     _ => None,

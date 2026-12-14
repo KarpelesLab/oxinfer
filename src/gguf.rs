@@ -796,6 +796,12 @@ impl Header {
             self.arch_u64(k)
                 .with_context(|| format!("GGUF metadata has no {}.{k}", self.arch()))
         };
+        // A DSpark draft (`dflash`, window-only stages) may leave the indexer's keys out, as
+        // llama.cpp's conversion of DeepSeek V4.1's does.
+        let index = |k: &str, or: usize| match self.arch_u64(k) {
+            None if self.arch() == "dflash" => Ok(or),
+            _ => need(k),
+        };
         let vocab = self
             .tensors
             .iter()
@@ -861,9 +867,9 @@ impl Header {
             "compress_rope_theta": self.arch_f64("attention.compress_rope_freq_base").unwrap_or(160_000.0),
             "rope_theta": self.arch_f64("rope.freq_base").unwrap_or(10_000.0),
             "rope_scaling": rope_scaling,
-            "index_n_heads": need("attention.indexer.head_count")?,
-            "index_head_dim": need("attention.indexer.key_length")?,
-            "index_topk": need("attention.indexer.top_k")?,
+            "index_n_heads": index("attention.indexer.head_count", 1)?,
+            "index_head_dim": index("attention.indexer.key_length", need("attention.key_length")?)?,
+            "index_topk": index("attention.indexer.top_k", 0)?,
             "hc_mult": self.arch_u64("hyper_connection.count").unwrap_or(4),
             "hc_sinkhorn_iters": self.arch_u64("hyper_connection.sinkhorn_iterations").unwrap_or(20),
             "hc_eps": self.arch_f64("hyper_connection.epsilon").unwrap_or(1e-6),

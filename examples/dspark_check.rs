@@ -1,12 +1,18 @@
 //! Checks a DSpark draft against a reference (`tools/ref_dspark.py` for Mistral Large 4,
-//! `tools/ref_dspark_ds4.py` for DeepSeek V4, `tools/ref_dspark_hf.py` for Qwen / Gemma 4,
+//! `tools/ref_dspark_ds4.py` for DeepSeek V4, `tools/ref_dspark_ds41.py` for DeepSeek V4.1,
+//! `tools/ref_dspark_hf.py` for Qwen / Gemma 4,
 //! `tools/ref_dspine.py` for DSpine drafts) and
 //! measures its acceptance:
 //!
 //! ```text
 //! dspark_check MODEL DRAFT PROMPT OUT_DIR [--k N] [--cpu] [--raw] [--gen N] [--draft-device cpu|gpu] [--bench N]
 //!     [--quant Q] [--think] [--fast] [--drift]
+//! dspark_check MODEL DRAFT --load
 //! ```
+//!
+//! `--load` only opens the draft for the target `MODEL` (both mapped, the target's header
+//! alone read), to try the loader on a real file, even one whose tensor data was not downloaded,
+//! and prints the draft's shape and the tensors the loader did not read (DeepSeek V4 / V4.1).
 //!
 //! Runs the chat-formatted `PROMPT` (as is with `--raw`; `--think` turns thinking on for Qwen
 //! and Gemma 4) through the target, takes its greedy next token as the anchor, and writes to
@@ -90,8 +96,8 @@ fn check<M: Target<Sess: Clone>>(m: &M, d: &Dspark, tok: &Tokenizer, ids: &[u32]
         t0.elapsed().as_secs_f64(),
         tok.decode(&[anchor], false)
     );
-    let (dl, drafts) = d.draft_logits(m, dec.draft_session_mut(), anchor, k);
-    eprintln!("[drafts {drafts:?} = {:?}]", tok.decode(&drafts, false));
+    let (dl, drafts, conf) = d.draft_logits_conf(m, dec.draft_session_mut(), anchor, k);
+    eprintln!("[drafts {drafts:?} = {:?}, confidence {conf:?}]", tok.decode(&drafts, false));
     // The features of the prompt positions, recomputed (same kernels, so the same values).
     let mut s = m.new_session();
     let mut feats = Vec::new();
@@ -125,7 +131,7 @@ fn check<M: Target<Sess: Clone>>(m: &M, d: &Dspark, tok: &Tokenizer, ids: &[u32]
         }
         write_f32(&o.out.join("head_rows.f32"), &rows)?;
     }
-    let meta = serde_json::json!({"n": ids.len(), "anchor": anchor, "k": drafts.len(), "drafts": drafts, "ids": ids});
+    let meta = serde_json::json!({"n": ids.len(), "anchor": anchor, "k": drafts.len(), "drafts": drafts, "ids": ids, "conf": conf});
     std::fs::write(o.out.join("meta.json"), meta.to_string())?;
 
     if o.bench > 0 {
@@ -253,6 +259,44 @@ fn check<M: Target<Sess: Clone>>(m: &M, d: &Dspark, tok: &Tokenizer, ids: &[u32]
     Ok(())
 }
 
+/// `--load`: opens the draft at `draft_spec` for the DeepSeek V4 / V4.1 target `model` (its
+/// config alone), and says what the loader read.
+fn load_only(model: &str, draft_spec: &str) -> Result<()> {
+    let dir = oxinfer::engine::resolve_model(model, None)?;
+    let draft_path = oxinfer::engine::resolve_model(draft_spec, None)?;
+    let cfg = oxinfer::config::DeepSeek4Config::load(&dir)?;
+    let dfiles = ModelFiles::open(&draft_path, false)?;
+    let d = Dspark::load(&draft_path, &dfiles, cfg.hidden_size, cfg.vocab_size, Quant::Bf16)?;
+    let c = &d.cfg;
+    let stages = match &c.backbone {
+        Backbone::Ds4(ds) => format!(
+            "{} experts (top {}), one-pass hyper-connections: {}, norm epsilon {:e}",
+            ds.n_routed_experts, ds.num_experts_per_tok, ds.v41, ds.rms_norm_eps
+        ),
+        _ => "not DeepSeek stages".to_string(),
+    };
+    let unread = dfiles.unread();
+    println!(
+        "loaded: {} stages of {}, {stages}, window {:?}, block {} ({} drafts), target layers {:?} of {}, mask {:?}, {:.2} GB read per draft pass, {} tensors of {} read, {:.1} GB",
+        c.n_layers,
+        c.hidden,
+        c.windows.first(),
+        c.block_size,
+        c.max_draft(),
+        c.target_layers,
+        cfg.num_hidden_layers,
+        c.mask,
+        d.pass_bytes() as f64 / 1e9,
+        dfiles.names().count() - unread.len(),
+        dfiles.names().count(),
+        dfiles.total_bytes() as f64 / 1e9
+    );
+    if !unread.is_empty() {
+        println!("not read: {unread:?}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let usage = "usage: dspark_check MODEL DRAFT PROMPT OUT_DIR [--k N] [--cpu] [--raw] [--gen N] [--draft-device cpu|gpu] [--bench N] \
                  [--quant Q] [--think] [--fast] [--drift]";
@@ -260,6 +304,9 @@ fn main() -> Result<()> {
     let model = args.next().context(usage)?;
     let draft_spec = args.next().context(usage)?;
     let prompt = args.next().context(usage)?;
+    if prompt == "--load" {
+        return load_only(&model, &draft_spec);
+    }
     let out = PathBuf::from(args.next().context(usage)?);
     let (mut k, mut cpu, mut raw, mut gen_n, mut device, mut bench) = (None, false, false, 0usize, None, 0usize);
     let (mut quant, mut think, mut fast, mut drift) = (Quant::Bf16, false, false, false);
@@ -295,6 +342,8 @@ fn main() -> Result<()> {
     let mt = oxinfer::config::model_type(&dir)?;
     let fmt: &dyn ChatFormat = if mt == "deepseek_v4" {
         &oxinfer::chat::DeepSeekChat
+    } else if mt == "deepseek_v41" {
+        &oxinfer::chat::DeepSeek41Chat
     } else if mt.starts_with("mistral_large4") {
         &oxinfer::chat::MistralChat
     } else if mt.starts_with("gemma") {
@@ -317,7 +366,7 @@ fn main() -> Result<()> {
         fast,
         drift,
     };
-    if mt == "deepseek_v4" {
+    if mt == "deepseek_v4" || mt == "deepseek_v41" {
         let cfg = oxinfer::config::DeepSeek4Config::load(&dir)?;
         let mut m = oxinfer::deepseek4::DeepSeek4Model::load(cfg, &files, quant)?;
         let streamer = if big {

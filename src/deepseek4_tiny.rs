@@ -292,6 +292,7 @@ enum Meta {
     F32(f32),
     Str(&'static str),
     U32s(Vec<u32>),
+    Bool(bool),
 }
 
 /// Writes a tiny random DeepSeek V4 DSpark draft for the target `c` (a V4 model of [`write_v4`]
@@ -299,15 +300,23 @@ enum Meta {
 /// release's draft names it: one DeepSeek V4 stage (window-only attention, the target's shapes
 /// and window, 4 experts of which 2 per token), blocks of 4 with `mask` as the noise token,
 /// reading the streams entering the target's layers 1 and 2 and the last layer's output.
+///
+/// For a V4.1 target (`c.v41`: [`write_v41`], [`write_chat`]), a V4.1 draft as llama.cpp
+/// converts the release's: two stages with one-pass hyper-connections
+/// (`hyper_connection.single_pass`, no `output_hc_*`), no indexer keys in the header, a Markov
+/// head of rank 4 and a confidence head, reading the streams entering the last three layers.
 pub fn write_draft(path: &Path, c: &DeepSeek4Config, mask: u32, seed: u64) -> Result<()> {
     let (h, nh, hd, ql) = (c.hidden_size, c.num_attention_heads, c.head_dim, c.q_lora_rank);
     let (g, r, hc) = (c.o_groups, c.o_lora_rank, c.hc_mult);
     let (ne, mi) = (c.n_routed_experts, c.moe_intermediate_size);
-    let targets = [1u32, 2, c.num_hidden_layers as u32];
+    let nl = c.num_hidden_layers as u32;
+    let targets = if c.v41 { [nl - 3, nl - 2, nl - 1] } else { [1u32, 2, nl] };
     let n_feat = targets.len() * h;
-    let meta: Vec<(&str, Meta)> = vec![
+    let stages = if c.v41 { 2 } else { 1 };
+    const RANK: usize = 4;
+    let mut meta: Vec<(&str, Meta)> = vec![
         ("general.architecture", Meta::Str("dflash")),
-        ("dflash.block_count", Meta::U32(1)),
+        ("dflash.block_count", Meta::U32(stages as u32)),
         ("dflash.vocab_size", Meta::U32(c.vocab_size as u32)),
         ("dflash.embedding_length", Meta::U32(h as u32)),
         ("dflash.attention.head_count", Meta::U32(nh as u32)),
@@ -316,58 +325,72 @@ pub fn write_draft(path: &Path, c: &DeepSeek4Config, mask: u32, seed: u64) -> Re
         ("dflash.attention.q_lora_rank", Meta::U32(ql as u32)),
         ("dflash.attention.output_group_count", Meta::U32(g as u32)),
         ("dflash.attention.output_lora_rank", Meta::U32(r as u32)),
-        ("dflash.attention.layer_norm_rms_epsilon", Meta::F32(1e-6)),
+        ("dflash.attention.layer_norm_rms_epsilon", Meta::F32(c.rms_norm_eps as f32)),
         ("dflash.expert_count", Meta::U32(ne as u32)),
         ("dflash.expert_used_count", Meta::U32(c.num_experts_per_tok as u32)),
         ("dflash.expert_feed_forward_length", Meta::U32(mi as u32)),
         ("dflash.expert_weights_scale", Meta::F32(1.5)),
         ("dflash.swiglu_clamp_exp", Meta::F32(1.5)),
         ("dflash.attention.sliding_window", Meta::U32(c.sliding_window as u32)),
-        ("dflash.attention.compress_ratios", Meta::U32s(vec![0])),
-        ("dflash.attention.indexer.head_count", Meta::U32(2)),
-        ("dflash.attention.indexer.key_length", Meta::U32(8)),
-        ("dflash.attention.indexer.top_k", Meta::U32(2)),
+        ("dflash.attention.compress_ratios", Meta::U32s(vec![0; stages])),
         ("dflash.hyper_connection.count", Meta::U32(hc as u32)),
         ("dflash.block_size", Meta::U32(4)),
         ("dflash.target_layers", Meta::U32s(targets.to_vec())),
         ("tokenizer.ggml.mask_token_id", Meta::U32(mask)),
     ];
+    if c.v41 {
+        meta.push(("dflash.hyper_connection.single_pass", Meta::Bool(true)));
+        meta.push(("dflash.has_confidence_head", Meta::Bool(true)));
+    } else {
+        meta.push(("dflash.attention.indexer.head_count", Meta::U32(2)));
+        meta.push(("dflash.attention.indexer.key_length", Meta::U32(8)));
+        meta.push(("dflash.attention.indexer.top_k", Meta::U32(2)));
+    }
     // (name, shape as the loader sees it (the GGUF's dimensions reversed), noise scale, bias)
     let mix = (2 + hc) * hc;
     let mut tensors: Vec<(String, Vec<usize>, f32, f32)> = vec![
         ("fc.weight".into(), vec![h, n_feat], mat(n_feat, 1.0), 0.0),
         ("enc.output_norm.weight".into(), vec![h], 0.2, 1.0),
         ("output_norm.weight".into(), vec![h], 0.2, 1.0),
-        ("output_hc_fn.weight".into(), vec![hc, hc * h], mat(hc * h, 4.0), 0.0),
-        ("output_hc_base.weight".into(), vec![hc], 0.5, 0.0),
-        ("output_hc_scale.weight".into(), vec![1], 0.25, 0.75),
     ];
-    let p = "blk.0.";
-    for part in ["attn", "ffn"] {
-        tensors.push((format!("{p}{part}_norm.weight"), vec![h], 0.2, 1.0));
-        tensors.push((format!("{p}hc_{part}_fn.weight"), vec![mix, hc * h], mat(hc * h, 4.0), 0.0));
-        tensors.push((format!("{p}hc_{part}_base.weight"), vec![mix], 0.5, 0.0));
-        tensors.push((format!("{p}hc_{part}_scale.weight"), vec![3], 0.25, 0.75));
+    if c.v41 {
+        let v = c.vocab_size;
+        tensors.push(("markov_w1.weight".into(), vec![v, RANK], 1.0, 0.0));
+        tensors.push(("markov_w2.weight".into(), vec![v, RANK], mat(RANK, 2.0), 0.0));
+        tensors.push(("conf_proj.weight".into(), vec![1, h + RANK], mat(h + RANK, 1.0), 0.0));
+    } else {
+        tensors.push(("output_hc_fn.weight".into(), vec![hc, hc * h], mat(hc * h, 4.0), 0.0));
+        tensors.push(("output_hc_base.weight".into(), vec![hc], 0.5, 0.0));
+        tensors.push(("output_hc_scale.weight".into(), vec![1], 0.25, 0.75));
     }
-    for (n, shape, scale, bias) in [
-        ("attn_q_a.weight", vec![ql, h], mat(h, 2.0), 0.0),
-        ("attn_q_a_norm.weight", vec![ql], 0.2, 1.0),
-        ("attn_q_b.weight", vec![nh * hd, ql], mat(ql, 2.0), 0.0),
-        ("attn_kv.weight", vec![hd, h], mat(h, 2.0), 0.0),
-        ("attn_kv_a_norm.weight", vec![hd], 0.2, 1.0),
-        ("attn_output_a.weight", vec![g * r, nh * hd / g], mat(nh * hd / g, 1.0), 0.0),
-        ("attn_output_b.weight", vec![h, g * r], mat(g * r, 1.0), 0.0),
-        ("attn_sinks.weight", vec![nh], 1.0, 0.0),
-        ("ffn_gate_inp.weight", vec![ne, h], mat(h, 3.0), 0.0),
-        ("exp_probs_b.bias", vec![ne], 0.3, 0.0),
-        ("ffn_gate_exps.weight", vec![ne, mi, h], mat(h, 2.0), 0.0),
-        ("ffn_up_exps.weight", vec![ne, mi, h], mat(h, 2.0), 0.0),
-        ("ffn_down_exps.weight", vec![ne, h, mi], mat(mi, 1.0), 0.0),
-        ("ffn_gate_shexp.weight", vec![mi, h], mat(h, 2.0), 0.0),
-        ("ffn_up_shexp.weight", vec![mi, h], mat(h, 2.0), 0.0),
-        ("ffn_down_shexp.weight", vec![h, mi], mat(mi, 1.0), 0.0),
-    ] {
-        tensors.push((format!("{p}{n}"), shape, scale, bias));
+    for st in 0..stages {
+        let p = format!("blk.{st}.");
+        for part in ["attn", "ffn"] {
+            tensors.push((format!("{p}{part}_norm.weight"), vec![h], 0.2, 1.0));
+            tensors.push((format!("{p}hc_{part}_fn.weight"), vec![mix, hc * h], mat(hc * h, 4.0), 0.0));
+            tensors.push((format!("{p}hc_{part}_base.weight"), vec![mix], 0.5, 0.0));
+            tensors.push((format!("{p}hc_{part}_scale.weight"), vec![3], 0.25, 0.75));
+        }
+        for (n, shape, scale, bias) in [
+            ("attn_q_a.weight", vec![ql, h], mat(h, 2.0), 0.0),
+            ("attn_q_a_norm.weight", vec![ql], 0.2, 1.0),
+            ("attn_q_b.weight", vec![nh * hd, ql], mat(ql, 2.0), 0.0),
+            ("attn_kv.weight", vec![hd, h], mat(h, 2.0), 0.0),
+            ("attn_kv_a_norm.weight", vec![hd], 0.2, 1.0),
+            ("attn_output_a.weight", vec![g * r, nh * hd / g], mat(nh * hd / g, 1.0), 0.0),
+            ("attn_output_b.weight", vec![h, g * r], mat(g * r, 1.0), 0.0),
+            ("attn_sinks.weight", vec![nh], 1.0, 0.0),
+            ("ffn_gate_inp.weight", vec![ne, h], mat(h, 3.0), 0.0),
+            ("exp_probs_b.bias", vec![ne], 0.3, 0.0),
+            ("ffn_gate_exps.weight", vec![ne, mi, h], mat(h, 2.0), 0.0),
+            ("ffn_up_exps.weight", vec![ne, mi, h], mat(h, 2.0), 0.0),
+            ("ffn_down_exps.weight", vec![ne, h, mi], mat(mi, 1.0), 0.0),
+            ("ffn_gate_shexp.weight", vec![mi, h], mat(h, 2.0), 0.0),
+            ("ffn_up_shexp.weight", vec![mi, h], mat(h, 2.0), 0.0),
+            ("ffn_down_shexp.weight", vec![h, mi], mat(mi, 1.0), 0.0),
+        ] {
+            tensors.push((format!("{p}{n}"), shape, scale, bias));
+        }
     }
 
     let put_str = |b: &mut Vec<u8>, s: &str| {
@@ -392,6 +415,10 @@ pub fn write_draft(path: &Path, c: &DeepSeek4Config, mask: u32, seed: u64) -> Re
             Meta::Str(s) => {
                 b.extend(8u32.to_le_bytes());
                 put_str(&mut b, s);
+            }
+            Meta::Bool(x) => {
+                b.extend(7u32.to_le_bytes());
+                b.push(*x as u8);
             }
             Meta::U32s(a) => {
                 b.extend(9u32.to_le_bytes());

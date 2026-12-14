@@ -3357,10 +3357,7 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
         None => None,
     };
     let cfg = config::DeepSeek4Config::load(&args.model)?;
-    // V4.1's draft stages (bias for image tokens, 128 experts, a confidence head) are not read yet.
     let draft = match draft {
-        Some(_) if cfg.v41 && args.draft.is_some() => bail!("DSpark drafts are not supported for DeepSeek V4.1 yet"),
-        Some(_) if cfg.v41 => None,
         Some(_) if cfg.ernie.is_some() && args.draft.is_some() => bail!("DSpark drafts are not supported for ERNIE 5.5"),
         Some(_) if cfg.ernie.is_some() => None,
         d => d,

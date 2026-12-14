@@ -177,7 +177,8 @@ pub enum Backbone {
     Mla { lat: usize, dn: usize, dr: usize, vd: usize },
     /// Grouped-query attention layers (Qwen3 or Gemma 4 style).
     Gqa(GqaConfig),
-    /// Full DeepSeek V4 stages (hyper-connections, compressed attention, MoE; `crate::deepseek4`).
+    /// Full DeepSeek V4 or V4.1 (`v41`) stages (hyper-connections, window-only attention, MoE;
+    /// `crate::deepseek4`).
     Ds4(Box<crate::config::DeepSeek4Config>),
 }
 
@@ -302,7 +303,13 @@ impl DsparkConfig {
             .collect::<Result<_>>()?;
         // DeepSeek V4: full DeepSeek V4 stages (hyper-connections, MoE), `crate::deepseek4`.
         if get("hyper_connection.count").is_some() {
-            let ds = crate::config::DeepSeek4Config::from_json(h.deepseek4_config()?)?;
+            let mut json = h.deepseek4_config()?;
+            // DeepSeek V4.1's stages: one-pass hyper-connections without an `hc_head`, no norm on
+            // the query heads ([`crate::deepseek4::Ds4Draft`]).
+            if b("hyper_connection.single_pass") == Some(true) {
+                json["v41"] = true.into();
+            }
+            let ds = crate::config::DeepSeek4Config::from_json(json)?;
             let Some(noise) = h.get("tokenizer.ggml.mask_token_id").and_then(Value::as_u64) else {
                 bail!("bad DeepSeek V4 DSpark metadata (no mask token)");
             };
@@ -806,6 +813,9 @@ struct BridgeState {
     raw: Vec<f32>,
     rms: Vec<f32>,
     q: Vec<f32>,
+    /// DeepSeek V4 / V4.1 stages: the block's collapsed states before the final norm (`[nb, H]`),
+    /// which their confidence head reads.
+    pre_norm: Vec<f32>,
 }
 
 /// The confidence head: weights over `[hidden]` or `[hidden, markov_w1[prev]]`, and a bias.
@@ -1122,9 +1132,10 @@ pub fn draft_in(path: &Path) -> Option<PathBuf> {
 
 /// The DSpark draft beside model `model`, and whether it is used by default:
 ///
-/// - a `dspark*.gguf` file in a GGUF model's folder or the folder above (as unsloth lays them
-///   out), or a `dspark*` draft folder or GGUF inside a model folder: by default for the Mistral
-///   Large 4 and DeepSeek V4 drafts, and for a model with a default [`KNOWN`] draft;
+/// - a `dspark*.gguf` or `*-DSpark.gguf` file in a GGUF model's folder or the folder above (as
+///   unsloth and AtomicChat lay them out), or a `dspark*` draft folder or GGUF inside a model
+///   folder: by default for the Mistral Large 4 and DeepSeek V4 / V4.1 drafts, and for a model
+///   with a default [`KNOWN`] draft;
 /// - else a [`KNOWN`] draft of this model in the download cache (the folder holding the model's
 ///   folder), default or not as the table says (`fast`: with fast verification).
 fn find_draft(model: &Path, fast: bool) -> Option<(PathBuf, bool)> {
@@ -1136,7 +1147,8 @@ fn find_draft(model: &Path, fast: bool) -> Option<(PathBuf, bool)> {
             .map(|e| e.path())
             .filter(|p| {
                 let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-                n.starts_with("dspark") && (n.ends_with(".gguf") || p.is_dir()) && is_draft(p)
+                let named = n.starts_with("dspark") && (n.ends_with(".gguf") || p.is_dir());
+                (named || n.ends_with("-dspark.gguf")) && is_draft(p)
             })
             .collect();
         v.sort();
@@ -1988,7 +2000,11 @@ impl<'a> Dspark<'a> {
             let hd = d.cfg.head_dim;
             let lo = pos.saturating_sub(c.windows.first().copied().unwrap_or(0));
             let ctx: Vec<&[f32]> = sess.a.iter().map(|kv| &kv[lo * hd..pos * hd]).collect();
-            return d.block(&x, nb, pos, &ctx);
+            let (hid, raw) = d.block(&x, nb, pos, &ctx);
+            if let Some(st) = stash.as_deref_mut() {
+                st.pre_norm = raw;
+            }
+            return hid;
         }
         let m = self.dense();
         let positions: Vec<usize> = (pos..pos + nb).collect();
@@ -2321,12 +2337,27 @@ impl<'a> Dspark<'a> {
     /// The final logits of each of `k` slots (`[k, vocab]`) with the chain following the
     /// argmax, and those greedy drafts (for checks against a reference).
     pub fn draft_logits<M: Target + ?Sized>(&self, target: &M, sess: &mut DsparkSession, anchor: u32, k: usize) -> (Vec<f32>, Vec<u32>) {
+        let (out, drafts, _) = self.draft_logits_conf(target, sess, anchor, k);
+        (out, drafts)
+    }
+
+    /// [`Self::draft_logits`] with each slot's confidence (the confidence head's estimate that
+    /// the draft is accepted; empty without that head).
+    pub fn draft_logits_conf<M: Target + ?Sized>(
+        &self,
+        target: &M,
+        sess: &mut DsparkSession,
+        anchor: u32,
+        k: usize,
+    ) -> (Vec<f32>, Vec<u32>, Vec<f32>) {
         let mut out = Vec::new();
-        let drafts = self.slots(target, sess, anchor, k, false, &mut |_, logits, _| {
+        let mut confs = Vec::new();
+        let drafts = self.slots(target, sess, anchor, k, false, &mut |_, logits, conf| {
             out.extend_from_slice(logits);
+            confs.extend(conf);
             Some(crate::sampler::argmax(logits))
         });
-        (out, drafts)
+        (out, drafts, confs)
     }
 
     /// One draft pass: the whole block, the (soft-capped) logits of the first `k` draft slots,
@@ -2444,9 +2475,14 @@ impl<'a> Dspark<'a> {
                 self.lin(&mut [(&m.w2, v, &mut bias[..])], r, &feat, 1);
                 add_inplace(li, &bias);
             }
-            // Confidence: sigmoid(w . [hidden, markov_w1[prev]] + b).
+            // Confidence: sigmoid(w . [hidden, markov_w1[prev]] + b), the hidden state before
+            // the final norm for DeepSeek V4 / V4.1 stages.
             let conf = self.conf.as_ref().map(|cf| {
-                let mut z = cf.b + dot(&cf.w[..h], hid_i);
+                let hid_c = match stash.pre_norm.get((first + i) * h..(first + i + 1) * h) {
+                    Some(raw) => raw,
+                    None => hid_i,
+                };
+                let mut z = cf.b + dot(&cf.w[..h], hid_c);
                 if cf.w.len() > h {
                     z += dot(&cf.w[h..], &w1);
                 }

@@ -2107,9 +2107,10 @@ pub(crate) fn moe_forward(
     m.experts.forward(x, t, h, &routes, y, need, hook, Some(&shared));
 }
 
-/// The DSpark draft of DeepSeek V4 (the `mtp.*` stages of deepseek-ai/DeepSeek-V4-Flash-DSpark;
-/// llama.cpp's `dflash` GGUF with hyper-connections, its tensors named as the target's by
-/// [`gguf_name`]), as the checkpoint's `inference/model.py`:
+/// The DSpark draft of DeepSeek V4 (the `mtp.*` stages of deepseek-ai/DeepSeek-V4-Flash-DSpark)
+/// and of DeepSeek V4.1 (the `mtp.*` stages of the model's own checkpoint, e.g.
+/// deepseek-ai/DeepSeek-V4.1-Flash-1214); llama.cpp's `dflash` GGUF with hyper-connections, its
+/// tensors named as the target's by [`gguf_name`]), as the checkpoint's `inference/model.py`:
 ///
 /// - Context: the target's residual (mean of its copies) after a few layers (`dspark_target_layer_ids`,
 ///   40..42 of 43), concatenated, projected (`main_proj`, GGUF `fc`) and RMS-normed (`main_norm`,
@@ -2121,13 +2122,21 @@ pub(crate) fn moe_forward(
 ///   to the whole block (no causal mask); the draft's own `hc_head` and norm, the target's head.
 ///   Slot `i` predicts the token at `n + i + 1`.
 /// - Markov head: each slot's logits get `markov_w2 markov_w1[prev]`, chained on the drafted tokens
-///   (in [`crate::dspark`]).
+///   (in [`crate::dspark`]); the confidence head reads the collapsed state before the final norm.
+///
+/// V4.1's stages (`cfg.v41`, the header's `hyper_connection.single_pass`) are V4.1 blocks: the
+/// hyper-connections in one pass (a sublayer collapses the copies with the `pre` of the sublayer
+/// before it, the first attention reading copy 0; the last MoE's `pre` collapses them for the
+/// final norm, there is no `hc_head`), no norm on the query heads, `norm_topk_prob` routing; the
+/// features are the residual entering the target layers (after their engram lookup), where V4's
+/// are layer outputs.
 pub(crate) struct Ds4Draft<'a> {
     pub cfg: DeepSeek4Config,
     stages: Vec<Layer<'a>>,
     fc: Lin<'a>, // [H, n_feat]
     main_norm: Vec<f32>,
-    hc_head: Hc,
+    /// None for V4.1's stages.
+    hc_head: Option<Hc>,
     norm: Vec<f32>,
     inv: Vec<f32>,
 }
@@ -2151,7 +2160,7 @@ impl<'a> Ds4Draft<'a> {
         Ok(Self {
             fc: ld.lin("fc.weight", h, n_feat)?,
             main_norm: ld.getf("enc.output_norm.weight", &[h])?,
-            hc_head: ld.hc_head("")?,
+            hc_head: if cfg.v41 { None } else { Some(ld.hc_head("")?) },
             norm: ld.getf("norm.weight", &[h])?,
             stages,
             inv,
@@ -2199,8 +2208,9 @@ impl<'a> Ds4Draft<'a> {
 
     /// Runs the block whose input embeddings are `emb` (`[nb, H]`: the anchor's, then the noise
     /// token's) at positions `pos..` over each stage's window keys `ctx` (`[n_ctx, head_dim]`);
-    /// returns the final-normed states `[nb, H]`.
-    pub(crate) fn block(&self, emb: &[f32], nb: usize, pos: usize, ctx: &[&[f32]]) -> Vec<f32> {
+    /// returns the final-normed states `[nb, H]` and the collapsed states before that norm (what
+    /// the confidence head reads).
+    pub(crate) fn block(&self, emb: &[f32], nb: usize, pos: usize, ctx: &[&[f32]]) -> (Vec<f32>, Vec<f32>) {
         let c = &self.cfg;
         let (h, n) = (c.hidden_size, c.hc_mult);
         let mut x = vec![0f32; nb * n * h];
@@ -2212,9 +2222,25 @@ impl<'a> Ds4Draft<'a> {
         let positions: Vec<usize> = (pos..pos + nb).collect();
         let (cos, sin) = rope_tables(&positions, &self.inv);
         let tokens = vec![0u32; nb];
+        // V4.1: the `pre` of the sublayer before (the first attention reads copy 0).
+        let mut pre = vec![0f32; nb * n];
+        pre.chunks_mut(n).for_each(|p| p[0] = 1.0);
         for (l, layer) in self.stages.iter().enumerate() {
-            let (xa, post, comb) = hc_pre(c, &layer.hc_attn, &layer.attn_norm, &x, nb);
             let mut o = vec![0f32; nb * h];
+            if c.v41 {
+                let (apre, post, comb) = v41::mixes(c, &layer.hc_attn, &x, nb);
+                let xa = v41::collapse(c, &pre, &x, Some(&layer.attn_norm), nb);
+                self.attn(&layer.attn, &xa, nb, ctx[l], (&cos, &sin), &mut o);
+                hc_post(c, &mut x, &o, &post, &comb, nb);
+                let (fpre, post, comb) = v41::mixes(c, &layer.hc_ffn, &x, nb);
+                let xf = v41::collapse(c, &apre, &x, Some(&layer.ffn_norm), nb);
+                o.fill(0.0);
+                moe_forward(c, &layer.moe, &xf, &tokens, &[], nb, &mut o, None, None);
+                hc_post(c, &mut x, &o, &post, &comb, nb);
+                pre = fpre;
+                continue;
+            }
+            let (xa, post, comb) = hc_pre(c, &layer.hc_attn, &layer.attn_norm, &x, nb);
             self.attn(&layer.attn, &xa, nb, ctx[l], (&cos, &sin), &mut o);
             hc_post(c, &mut x, &o, &post, &comb, nb);
             let (xf, post, comb) = hc_pre(c, &layer.hc_ffn, &layer.ffn_norm, &x, nb);
@@ -2222,9 +2248,13 @@ impl<'a> Ds4Draft<'a> {
             moe_forward(c, &layer.moe, &xf, &tokens, &[], nb, &mut o, None, None);
             hc_post(c, &mut x, &o, &post, &comb, nb);
         }
-        let mut out = hc_head(c, &self.hc_head, &x, nb);
+        let raw = match &self.hc_head {
+            Some(w) => hc_head(c, w, &x, nb),
+            None => v41::collapse(c, &pre, &x, None, nb),
+        };
+        let mut out = raw.clone();
         rmsnorm_f32w_rows_inplace(&mut out, h, &self.norm, c.rms_norm_eps as f32);
-        out
+        (out, raw)
     }
 
     /// A stage's attention: the block's queries over the window keys `ctx` and the block's own
@@ -2243,8 +2273,11 @@ impl<'a> Ds4Draft<'a> {
         linear(&a.wq_b, nh * hd, ql, &qa, nb, &mut q);
         for_chunks(&mut q, hd, false, |i, qh| {
             let ti = i / nh;
-            let s = 1.0 / (dot(qh, qh) / hd as f32 + eps).sqrt();
-            scale_inplace(qh, s);
+            // (V4.1 has no norm on the query heads.)
+            if !c.v41 {
+                let s = 1.0 / (dot(qh, qh) / hd as f32 + eps).sqrt();
+                scale_inplace(qh, s);
+            }
             rope_tail(qh, &cos[ti * half..(ti + 1) * half], &sin[ti * half..(ti + 1) * half], false);
         });
         norm_rope_rows(&mut kv, hd, Some(&a.kv_norm), eps, cos, sin);
@@ -2723,14 +2756,15 @@ mod tests {
         v.iter().map(|x| x.to_bits()).collect()
     }
 
-    /// With a DSpark draft (the tiny one of [`tiny::write_draft`]): a decoder that went back to
-    /// a checkpoint drafts and decodes as a fresh one, and its snapshot continues as it does
-    /// ([`crate::dspark::checks::checkpoint_matches_fresh`]).
-    #[test]
-    fn draft_checkpoint_cut_back_matches_fresh() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-dcp-{}", std::process::id()));
-        let cfg = tiny::write_v4(&dir, serde_json::json!({})).unwrap();
-        let path = std::env::temp_dir().join(format!("oxinfer-ds4-dcp-draft-{}.gguf", std::process::id()));
+    /// The tiny V4 or V4.1 model with its tiny draft ([`tiny::write_draft`]).
+    fn tiny_with_draft(tag: &str, v41: bool) -> (DeepSeek4Model<'static>, crate::dspark::Dspark<'static>) {
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-{tag}-{v41}-{}", std::process::id()));
+        let cfg = if v41 {
+            tiny::write_v41(&dir, serde_json::json!({})).unwrap()
+        } else {
+            tiny::write_v4(&dir, serde_json::json!({})).unwrap()
+        };
+        let path = std::env::temp_dir().join(format!("oxinfer-ds4-{tag}-{v41}-draft-{}.gguf", std::process::id()));
         tiny::write_draft(&path, &cfg, 3, 5).unwrap();
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
         let df: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&path, true).unwrap()));
@@ -2739,10 +2773,86 @@ mod tests {
         let d = crate::dspark::Dspark::load(&path, df, h, v, Quant::Bf16).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_file(&path).ok();
-        let first = tokens(300, 0, v);
-        let next = tokens(30, 3, v);
-        for chunk in [1, 16] {
-            crate::dspark::checks::checkpoint_matches_fresh(&m, &d, &first, 100, &next, chunk, &format!("V4 DSpark {chunk}"));
+        (m, d)
+    }
+
+    /// With a DSpark draft (the tiny one of [`tiny::write_draft`]): a decoder that went back to
+    /// a checkpoint drafts and decodes as a fresh one, and its snapshot continues as it does
+    /// ([`crate::dspark::checks::checkpoint_matches_fresh`]).
+    #[test]
+    fn draft_checkpoint_cut_back_matches_fresh() {
+        for v41 in [false, true] {
+            let (m, d) = tiny_with_draft("dcp", v41);
+            let v = m.cfg.vocab_size;
+            let first = tokens(300, 0, v);
+            let next = tokens(30, 3, v);
+            let name = if v41 { "V4.1" } else { "V4" };
+            for chunk in [1, 16] {
+                crate::dspark::checks::checkpoint_matches_fresh(&m, &d, &first, 100, &next, chunk, &format!("{name} DSpark {chunk}"));
+            }
+        }
+    }
+
+    /// The V4.1 draft's header: stages in one pass without an `hc_head`, the features entering
+    /// the last three layers, the Markov and confidence heads; its confidence is a probability
+    /// that depends on the state before the final norm.
+    #[test]
+    fn v41_draft_loads_and_drafts() {
+        let (m, d) = tiny_with_draft("dload", true);
+        let c = &d.cfg;
+        let crate::dspark::Backbone::Ds4(ds) = &c.backbone else {
+            panic!("not DeepSeek stages")
+        };
+        assert!(ds.v41 && ds.rms_norm_eps < 1e-15);
+        assert_eq!((c.n_layers, c.block_size, c.max_draft()), (2, 4, 4));
+        let n = m.cfg.num_hidden_layers;
+        assert_eq!(c.target_layers, [n - 3, n - 2, n - 1]);
+        let v = m.cfg.vocab_size;
+        let ids = tokens(40, 1, v);
+        let dec = |ids: &[u32]| {
+            let mut dec = crate::dspark::DsparkDecoder::new(&m, &d, Default::default());
+            drop(dec.prefill(ids, 16));
+            let (lg, toks, conf) = d.draft_logits_conf(&m, dec.draft_session_mut(), 5, 4);
+            assert_eq!((lg.len(), toks.len(), conf.len()), (4 * v, 4, 4));
+            assert!(lg.iter().all(|x| x.is_finite()) && conf.iter().all(|&p| p > 0.0 && p < 1.0));
+            (bits(&lg), toks, bits(&conf))
+        };
+        // The same prompt in one pass or in passes of 16 gives the same draft; another prompt
+        // (other features in the window) another one.
+        let a = dec(&ids);
+        assert!(a == dec(&ids));
+        assert!(a.0 != dec(&tokens(40, 2, v)).0);
+    }
+
+    /// Greedy decoding with the tiny V4 / V4.1 draft gives the tokens of plain greedy decoding,
+    /// whatever the draft length (the random draft's tokens are rejected: every round rolls the
+    /// target and the draft's cache back).
+    #[test]
+    fn draft_greedy_matches_plain() {
+        use crate::dspark::{DsparkDecoder, DsparkOptions};
+        use crate::generate::{self, Flow};
+        use crate::sampler::Sampler;
+        for v41 in [false, true] {
+            let (m, d) = tiny_with_draft("dgreedy", v41);
+            let v = m.cfg.vocab_size;
+            let ids = tokens(70, 2, v);
+            let mut ps = m.new_session();
+            let hs = generate::prefill(&m, &mut ps, &ids, 16, &[]);
+            let lg = m.logits(&hs[hs.len() - m.cfg.hidden_size..], 1);
+            let mut sp = Sampler::new(0.0, 0, 1.0, 1);
+            let plain = generate::decode(&m, &mut ps, lg, &mut sp, &[], 60, &mut |_| Flow::Continue);
+            for k in [1, 2, d.cfg.max_draft()] {
+                let mut o = DsparkOptions::default();
+                o.draft_tokens = k;
+                o.cost_aware = false;
+                o.fast_verify = false;
+                o.device = Some(false);
+                let mut dec = DsparkDecoder::new(&m, &d, o);
+                let lg = dec.prefill(&ids, 16);
+                let spec = generate::decode_rounds(&mut dec, &lg, &mut sp, &[], 60, &mut |_| Flow::Continue);
+                assert_eq!(spec.tokens, plain.tokens, "v41 {v41}, {k} drafts");
+                assert!(dec.stats.drafted > 0, "v41 {v41}: no drafts");
+            }
         }
     }
 
