@@ -2593,12 +2593,7 @@ fn continue_with_tools<M: oxinfer::dspark::Target>(
             break;
         }
         let results = run_tools(&calls);
-        let text = fmt.tool_results(&results, args.think);
-        let ids = tok
-            .encode(text.as_str(), false)
-            .map_err(|e| anyhow::anyhow!("encode: {e}"))?
-            .get_ids()
-            .to_vec();
+        let ids = fmt.tool_results_prompt(&results, args.think).encode(tok)?;
         let t0 = Instant::now();
         let hs = generate::prefill(model, sess, &ids, args.prefill_chunk.unwrap_or(256), &[]);
         let h = model.hidden_size();
@@ -2772,10 +2767,6 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
         return Ok(());
     }
     let (mm_text, mut mm_feats) = mm;
-    let encode = |text: &str| -> Result<Vec<u32>> {
-        let enc = tok.encode(text, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
-        Ok(enc.get_ids().to_vec())
-    };
     let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
         .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
         .with_min_p(args.min_p);
@@ -2796,16 +2787,17 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
             }
             let text = if first {
                 first = false;
-                fmt.first_turn(
+                fmt.first_turn_prompt(
                     system_prompt(args).as_deref(),
                     args.think,
                     &tool_specs(args),
-                    &format!("{mm_text}{line}"),
+                    &chat::Prompt::user(&mm_text, line),
                 )
             } else {
-                fmt.end_of_model_turn() + &fmt.user_turn(line, args.think)
+                fmt.end_of_model_turn_prompt()
+                    .with(&fmt.user_turn_prompt(&chat::Prompt::literal(line), args.think))
             };
-            let ids = encode(&text)?;
+            let ids = text.encode(tok)?;
             if args.show_tokens {
                 eprintln!("[prompt ids: {ids:?}]");
             }
@@ -2852,17 +2844,17 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
             s
         }
     };
-    let prompt = format!("{mm_text}{prompt}");
     let text = if args.raw {
-        prompt
+        chat::Prompt::template(format!("{mm_text}{prompt}"))
     } else {
-        fmt.first_turn(system_prompt(args).as_deref(), args.think, &tool_specs(args), &prompt)
+        let content = chat::Prompt::user(&mm_text, &prompt);
+        fmt.first_turn_prompt(system_prompt(args).as_deref(), args.think, &tool_specs(args), &content)
     };
     if args.print_prompt {
         print!("{text}");
         return Ok(());
     }
-    let ids = encode(&text)?;
+    let ids = text.encode(tok)?;
     if args.show_tokens {
         eprintln!("[prompt ids ({}): {ids:?}]", ids.len());
     }
@@ -4452,10 +4444,6 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
     if args.tools || args.dump_logits.is_some() || args.print_prompt || iv_requested(&args.iv) {
         bail!("DSpark decoding does not combine with --tools, --dump-logits, --print-prompt or interventions");
     }
-    let encode = |text: &str| -> Result<Vec<u32>> {
-        let enc = tok.encode(text, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
-        Ok(enc.get_ids().to_vec())
-    };
     // Qwen / Gemma 4 drafts: the whole block, cost-aware (a draft or a plain step per round, the
     // verified length) unless fixed or streaming (where the cutoff p_min decides, see the
     // README). Mistral Large 4 / DeepSeek V4: 3 drafts.
@@ -4501,8 +4489,8 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
     );
     let chunk = args.prefill_chunk.unwrap_or(256);
     let mut unfed: Option<u32> = None;
-    let mut turn = |dec: &mut DsparkDecoder<M>, text: &str| -> Result<()> {
-        let mut ids = encode(text)?;
+    let mut turn = |dec: &mut DsparkDecoder<M>, text: &chat::Prompt| -> Result<()> {
+        let mut ids = text.encode(tok)?;
         if ids.is_empty() {
             bail!("empty prompt");
         }
@@ -4584,11 +4572,11 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
                 s
             }
         };
-        let prompt = format!("{mm_text}{prompt}");
         let text = if args.raw {
-            prompt
+            chat::Prompt::template(format!("{mm_text}{prompt}"))
         } else {
-            fmt.first_turn(system_prompt(args).as_deref(), args.think, &[], &prompt)
+            let content = chat::Prompt::user(&mm_text, &prompt);
+            fmt.first_turn_prompt(system_prompt(args).as_deref(), args.think, &[], &content)
         };
         return turn(&mut dec, &text);
     }
@@ -4606,9 +4594,11 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
         }
         let text = if first {
             first = false;
-            fmt.first_turn(system_prompt(args).as_deref(), args.think, &[], &format!("{mm_text}{line}"))
+            let content = chat::Prompt::user(&mm_text, line);
+            fmt.first_turn_prompt(system_prompt(args).as_deref(), args.think, &[], &content)
         } else {
-            fmt.end_of_model_turn() + &fmt.user_turn(line, args.think)
+            fmt.end_of_model_turn_prompt()
+                .with(&fmt.user_turn_prompt(&chat::Prompt::literal(line), args.think))
         };
         turn(&mut dec, &text)?;
     }

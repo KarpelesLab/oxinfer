@@ -325,18 +325,14 @@ pub fn run_capture<M: TextLm>(
         Some("mean") => Pool::Mean,
         Some(p) => bail!("--capture-pool: last or mean, got {p:?}"),
     };
-    let wrap = |p: &str| if raw { p.to_string() } else { fmt.first_turn(None, think, &[], p) };
-    let encode = |ps: &[String]| -> Result<Vec<Vec<u32>>> {
-        ps.iter()
-            .map(|p| {
-                Ok(tok
-                    .encode(wrap(p), false)
-                    .map_err(|e| anyhow::anyhow!("encode: {e}"))?
-                    .get_ids()
-                    .to_vec())
-            })
-            .collect()
+    let wrap = |p: &str| {
+        if raw {
+            oxinfer::chat::Prompt::template(p)
+        } else {
+            fmt.first_turn_prompt(None, think, &[], &oxinfer::chat::Prompt::literal(p))
+        }
     };
+    let encode = |ps: &[String]| -> Result<Vec<Vec<u32>>> { ps.iter().map(|p| wrap(p).encode(tok)).collect() };
     if let Some(md) = &iv.make_direction {
         let (a, b) = md.split_once(',').context("--make-direction POSITIVE,NEGATIVE")?;
         let (pa, pb) = (intervene::read_prompts(a.as_ref())?, intervene::read_prompts(b.as_ref())?);

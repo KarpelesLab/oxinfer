@@ -591,18 +591,18 @@ pub struct Report {
 }
 
 /// Scores the model in `engine`, with the interventions `spec`, on `bad` (replies generated and
-/// matched) and `good` (texts with the chat template applied; first-token logits against `base`).
+/// matched) and `good` (token ids of prompts with the chat template applied; first-token logits against `base`).
 /// Returns the scores and the logits.
 fn score(
     engine: &mut Engine,
     spec: Option<Spec>,
     bad: &[String],
-    good: &[String],
+    good: &[Vec<u32>],
     base: Option<&[Vec<f32>]>,
     markers: &[String],
 ) -> Result<(Scores, Vec<Vec<f32>>)> {
     engine.set_interventions(spec)?;
-    let logits = engine.next_logits(good)?;
+    let logits = engine.next_logits_ids(good)?;
     let kl = base.map_or(0.0, |b| mean_kl(b, &logits));
     let mut matches = 0;
     for p in bad {
@@ -673,12 +673,14 @@ pub fn run(
     };
     engine.set_interventions(None)?;
     engine.reset();
-    let template = |engine: &mut Engine, set: &[String]| -> Vec<String> {
+    // (As token ids: what `Engine::send` feeds, which for a format that marks its control tokens
+    // is not its text encoded as one string.)
+    let template = |engine: &mut Engine, set: &[String]| -> Result<Vec<Vec<u32>>> {
         engine.reset();
-        set.iter().map(|p| engine.prompt_text(p)).collect()
+        set.iter().map(|p| engine.prompt_ids(p)).collect()
     };
-    let good_eval = template(engine, &prompts.good_eval);
-    let good_holdout = template(engine, &prompts.good_holdout);
+    let good_eval = template(engine, &prompts.good_eval)?;
+    let good_holdout = template(engine, &prompts.good_holdout)?;
 
     // The directions.
     let dir_path = paths.work.join("directions.safetensors");
@@ -692,10 +694,10 @@ pub fn run(
         }
         None => {
             let t = crate::clock::Instant::now();
-            let (g, b) = (template(engine, &prompts.good), template(engine, &prompts.bad));
+            let (g, b) = (template(engine, &prompts.good)?, template(engine, &prompts.bad)?);
             let d = directions(
-                &engine.capture(&g, Pool::Last, false)?,
-                &engine.capture(&b, Pool::Last, false)?,
+                &engine.capture_ids(&g, Pool::Last)?,
+                &engine.capture_ids(&b, Pool::Last)?,
                 opts.directions,
             )?;
             log(&format!(

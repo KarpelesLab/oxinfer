@@ -150,15 +150,16 @@ impl Engine {
     /// With [`Engine::set_interventions`] active, the full prompt runs on every call.
     pub fn chat(&mut self, messages: &[Message], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.keep_default_system(messages);
-        let (text, feats) = self.render(messages)?;
-        self.cached_prompt(text, &feats, Some(messages), on_delta)
+        let (prompt, feats) = self.render_prompt(messages)?;
+        self.cached_prompt(&prompt, &feats, Some(messages), on_delta)
     }
 
     /// Generates a raw continuation as [`Engine::complete`] in a fresh context. The prompt
     /// replaces the current conversation, reusing matching prefixes and snapshots as
     /// [`Engine::chat`] does. Use [`Engine::complete`] to append to the existing context.
     pub fn complete_cached(&mut self, prompt: &str, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
-        self.cached_prompt(self.completion_text(prompt, true), &[], None, on_delta)
+        let prompt = chat::Prompt::template(self.completion_text(prompt, true));
+        self.cached_prompt(&prompt, &[], None, on_delta)
     }
 
     /// Like [`Engine::complete_cached`] for exact token IDs. Include any desired start
@@ -170,12 +171,12 @@ impl Engine {
 
     fn cached_prompt(
         &mut self,
-        text: String,
+        prompt: &chat::Prompt,
         feats: &[mm::MmFeature],
         messages: Option<&[Message]>,
         on_delta: &mut dyn FnMut(&Delta) -> Flow,
     ) -> Result<Reply> {
-        let ids = self.tok.encode(text, false).map_err(|e| anyhow!("encode: {e}"))?.get_ids().to_vec();
+        let ids = prompt.encode(&self.tok)?;
         self.cached_prompt_ids(ids, feats, messages, on_delta)
     }
 
@@ -458,7 +459,7 @@ impl Engine {
 
     /// The length of the prompt prefix that every conversation with the same system prompt and
     /// tools shares: `ids`' common prefix with the first turn rendered with an empty message.
-    fn shared_prefix_len(&self, messages: &[Message], ids: &[u32]) -> usize {
+    pub(super) fn shared_prefix_len(&self, messages: &[Message], ids: &[u32]) -> usize {
         let c = &self.config;
         let sys: Vec<&str> = messages
             .iter()
@@ -474,13 +475,26 @@ impl Engine {
         } else {
             Some(sys.join("\n\n"))
         };
-        let head = self.fmt.first_turn(system.as_deref(), c.think, &c.tools, "");
-        let Ok(enc) = self.tok.encode(head, false) else { return 0 };
-        enc.get_ids().iter().zip(ids).take_while(|(a, b)| a == b).count()
+        // (Tokenized as the conversation's prompt is: the ids of a marked prompt are not those
+        // of its text.)
+        let head = self
+            .fmt
+            .first_turn_prompt(system.as_deref(), c.think, &c.tools, &chat::Prompt::new());
+        let Ok(head) = head.encode(&self.tok) else { return 0 };
+        head.iter().zip(ids).take_while(|(a, b)| a == b).count()
     }
 
     /// The conversation's prompt text and the soft tokens of its attachments, in order.
+    #[cfg(test)]
     pub(crate) fn render(&self, messages: &[Message]) -> Result<(String, Vec<mm::MmFeature>)> {
+        let (prompt, feats) = self.render_prompt(messages)?;
+        Ok((prompt.to_string(), feats))
+    }
+
+    /// The conversation's prompt (its text in parts: what the user, the tools and the system
+    /// prompt say is marked as such for the formats that tell it from their own tokens) and the
+    /// soft tokens of its attachments, in order.
+    pub(crate) fn render_prompt(&self, messages: &[Message]) -> Result<(chat::Prompt, Vec<mm::MmFeature>)> {
         let (fmt, c) = (self.fmt, &self.config);
         let think = c.think;
         let sys: Vec<&str> = messages
@@ -498,7 +512,7 @@ impl Engine {
             Some(sys.join("\n\n"))
         };
         let rest: Vec<&Message> = messages.iter().filter(|m| m.role != Role::System).collect();
-        let (mut text, mut feats) = (String::new(), Vec::new());
+        let (mut text, mut feats) = (chat::Prompt::new(), Vec::new());
         let mut started = false;
         let mut i = 0;
         while i < rest.len() {
@@ -508,23 +522,22 @@ impl Engine {
             }
             match m.role {
                 Role::User => {
-                    let mut content = String::new();
+                    let mut content = chat::Prompt::new();
                     while i < rest.len() && rest[i].role == Role::User {
                         let (mm_text, f) = self.prepare_media(&rest[i].media)?;
                         feats.extend(f);
                         if !content.is_empty() {
-                            content.push_str("\n\n");
+                            content.push_literal("\n\n");
                         }
-                        content.push_str(&mm_text);
-                        content.push_str(&rest[i].content);
+                        content.append(&chat::Prompt::user(&mm_text, &rest[i].content));
                         i += 1;
                     }
                     if started {
                         // After a reply: its stop token, then the new turn.
-                        text.push_str(&fmt.end_of_model_turn());
-                        text.push_str(&fmt.user_turn(&content, think));
+                        text.append(&fmt.end_of_model_turn_prompt());
+                        text.append(&fmt.user_turn_prompt(&content, think));
                     } else {
-                        text = fmt.first_turn(system.as_deref(), think, &c.tools, &content);
+                        text = fmt.first_turn_prompt(system.as_deref(), think, &c.tools, &content);
                         started = true;
                     }
                 }
@@ -532,7 +545,7 @@ impl Engine {
                     if !started {
                         bail!("the conversation must start with a user message (after the system messages)");
                     }
-                    text.push_str(&fmt.assistant_text_after(&m.content, &m.tool_calls, think));
+                    text.append(&fmt.assistant_prompt_after(&m.content, &m.tool_calls, think));
                     i += 1;
                 }
                 Role::Tool => {
@@ -554,11 +567,11 @@ impl Engine {
                         });
                         i += 1;
                     }
-                    let t = fmt.tool_results(&results, think);
+                    let t = fmt.tool_results_prompt(&results, think);
                     if t.is_empty() {
                         bail!("this model's chat format has no tool calling");
                     }
-                    text.push_str(&t);
+                    text.append(&t);
                 }
                 Role::System => unreachable!(),
             }

@@ -327,20 +327,16 @@ pub unsafe extern "C" fn web_chat_turn(
 impl Engine {
     fn chat_turn(&mut self, user: &str, system: Option<&str>, think: bool, max_tokens: usize) -> Result<usize> {
         let fmt = self.lm.fmt();
-        let text = if self.turns == 0 {
-            fmt.first_turn(system, think, &self.tools, user)
+        let user = crate::chat::Prompt::literal(user);
+        let prompt = if self.turns == 0 {
+            fmt.first_turn_prompt(system, think, &self.tools, &user)
         } else if !self.out.is_empty() {
             // The previous reply ended (with or without its stop token); close the model turn.
-            fmt.end_of_model_turn() + &fmt.user_turn(user, think)
+            fmt.end_of_model_turn_prompt().with(&fmt.user_turn_prompt(&user, think))
         } else {
-            fmt.user_turn(user, think)
+            fmt.user_turn_prompt(&user, think)
         };
-        let ids = self
-            .tok
-            .encode(text.as_str(), false)
-            .map_err(|e| anyhow!("encode: {e}"))?
-            .get_ids()
-            .to_vec();
+        let ids = prompt.encode(&self.tok)?;
         self.out.clear();
         self.logits.clear();
         self.feed(&ids);
@@ -388,13 +384,7 @@ impl Engine {
     /// Feeds tool results after a reply that ended on its calls; generation then continues
     /// (`web_next`) with a new reply segment. Returns the number of tokens fed.
     fn tool_results(&mut self, results: &[crate::tools::ToolResult]) -> Result<usize> {
-        let text = self.lm.fmt().tool_results(results, self.think);
-        let ids = self
-            .tok
-            .encode(text.as_str(), false)
-            .map_err(|e| anyhow!("encode: {e}"))?
-            .get_ids()
-            .to_vec();
+        let ids = self.lm.fmt().tool_results_prompt(results, self.think).encode(&self.tok)?;
         self.out.clear();
         self.logits.clear();
         self.feed(&ids);
