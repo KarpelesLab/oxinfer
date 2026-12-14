@@ -111,7 +111,15 @@ literal text in which the spelling of a special token is ordinary text, or text 
 before. `Prompt::encode(&tokenizer)` gives the ids and `to_string()` the text. DeepSeek V4.1
 marks its parts (see [DeepSeek V4.1 Flash](deepseek-v4.md#deepseek-v41-flash)); every other
 format returns its rendered text as one part, with the ids it always had. Code that tokenizes
-`ChatFormat` output itself should call the `*_prompt` methods. On the engine,
+`ChatFormat` output itself should call the `*_prompt` methods (`chat::expect_text_prompts`
+refuses a format that marks its parts, for code that tokenizes rendered text). DeepSeek V4 and
+V4.1 also render a conversation as a whole, `ChatFormat::conversation_prompt` over a
+`chat::Conversation` of `chat::Turn`s, because what a turn looks like depends on the messages
+after it (a past turn's thinking is closed, its reasoning kept or dropped; V4.1 writes a
+system message where it stands): `Engine::chat` uses it, `Message::with_reasoning` gives a
+past reply's reasoning (`Message::reasoning`), `Message::call` the call a tool message
+answers, `ChatConfig::reasoning_effort` (`chat::ReasoningEffort`) the reasoning budget, and
+`Engine::chat_prompt_ids` the tokens `chat` would feed. On the engine,
 `Engine::prompt_text` is still the text `send` would feed and `Engine::prompt_ids` the tokens;
 `Engine::capture_ids` and `Engine::next_logits_ids` take such ids.
 `Tokenizer::encode_literal` encodes text with no added token matched, and

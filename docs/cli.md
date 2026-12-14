@@ -15,6 +15,7 @@ Useful flags:
 | `--no-repeat-ngram N` | no `N` tokens twice in the context, the prompt and earlier turns included (transformers' `no_repeat_ngram_size`; default 0: off; not with the Gemma 4 `--draft`) |
 | `--system TEXT` | system prompt (default: a short one saying the model runs locally, with the local date, weekday and time zone; not the time of day, which the model gets from `get_current_datetime` with `--tools`) |
 | `--no-system` | no system prompt (also implied by `--raw` and `--dump-logits`) |
+| `--reasoning-effort V` | with `--think`, how thoroughly to reason, for the models whose prompt says it: DeepSeek V4.1 a number from 1 to 100, `low` (50), `high` (75, the default) or `max` (100); DeepSeek V4 `max` (see [DeepSeek V4](deepseek-v4.md)); `none` turns thinking off; other models ignore it |
 | `--tools` | let the model call built-in tools: `get_current_datetime` and `calculate` (see [Tool calling](tool-calling.md)) |
 | `--print-prompt` | print the fully formatted prompt and exit |
 | `--raw` | Feed the prompt as-is, without a chat template. Gemma starts with `<bos>`. Use this for base models such as `Qwen/Qwen3.5-4B-Base`. Without `--raw`, a Qwen-family folder with no template in `chat_template.jinja` or `tokenizer_config.json` uses ChatML. |

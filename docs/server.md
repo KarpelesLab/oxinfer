@@ -45,7 +45,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 |---|---|---|
 | `GET /health` (also `/v1/health`, no key needed) | | `{"status": "ok", "degraded", "warnings"}`: `degraded` is true when the process runs slower than its hardware allows, and `warnings` says why (the GPU's matrix-unit kernels failed to compile, so everything runs on the slower kernels; a kernel's pipeline failed; the GPU backend failed to start and the CPU took over). The same pair is in `GET /api/web/activity`, each warning is printed to the server log as a `[WARNING: ...]` line when it happens, `gpu::warnings()` returns them in the library and `oxi_warnings()` in C |
 | `GET /v1/models`, `/v1/models/{id}` | all | the whitelist, with `kind` and `loaded`; a chat model, once loaded, also has `capabilities` (`["completion", "vision"]` when it takes images, else `["completion"]`) and `modalities` (`{"input": ["text", "image"], "output": ["text"]}`) |
-| `POST /v1/chat/completions` | chat (Gemma 4 / 3, Qwen 3.5 / 3.8 / 3, Llama 3, Mistral Large 4, DeepSeek V4, Core ML) | system / developer, multi-turn, `image_url` (data: or http(s) URLs) and `video_url` parts (vision checkpoints), `input_audio` (Gemma 4), `tools` / `tool_choice` (`auto`, `none`, `required` or a function: forced calls) with `tool_calls` out, `response_format` (`json_object`, `json_schema`: constrained decoding), `logprobs` / `top_logprobs`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` (an extension, as transformers' `generate`: no n-gram of that many tokens twice in the context, the prompt included), `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `n`, `stream` (SSE, `stream_options.include_usage`), thinking with `reasoning_effort` (`none` off, anything else on), `enable_thinking` or `chat_template_kwargs.enable_thinking`, returned as `reasoning_content`; `modalities: ["text", "audio"]` with `audio` (LFM3-Omni, Haru: a spoken reply, [below](#spoken-replies-lfm3-omni-haru)) |
+| `POST /v1/chat/completions` | chat (Gemma 4 / 3, Qwen 3.5 / 3.8 / 3, Llama 3, Mistral Large 4, DeepSeek V4, Core ML) | system / developer, multi-turn, `image_url` (data: or http(s) URLs) and `video_url` parts (vision checkpoints), `input_audio` (Gemma 4), `tools` / `tool_choice` (`auto`, `none`, `required` or a function: forced calls) with `tool_calls` out, `response_format` (`json_object`, `json_schema`: constrained decoding), `logprobs` / `top_logprobs`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` (an extension, as transformers' `generate`: no n-gram of that many tokens twice in the context, the prompt included), `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `n`, `stream` (SSE, `stream_options.include_usage`), thinking with `reasoning_effort` (`none` off, anything else on; DeepSeek V4.1 also takes it as its reasoning budget: a number from 1 to 100, `low` / `minimal` 50, `medium` / `high` / `xhigh` 75, `max` 100, and DeepSeek V4 `max`), `enable_thinking` or `chat_template_kwargs.enable_thinking`, returned as `reasoning_content`; an assistant message's `reasoning_content` sent back (DeepSeek V4 / V4.1 write it for the turns their encoder keeps the reasoning of: after the last user message, and all of them with tools; other models leave it out); tools with a `namespace` (declared and called as `NAMESPACE::NAME`, DeepSeek V4.1's naming; such calls come back with their `namespace`); `modalities: ["text", "audio"]` with `audio` (LFM3-Omni, Haru: a spoken reply, [below](#spoken-replies-lfm3-omni-haru)) |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
 | `POST /v1/completions` | chat | raw continuations (no template): `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka); `prompt_name` (extension) |
@@ -239,13 +239,19 @@ Thinking blocks carry a `signature`: an HMAC-SHA256 of the thinking text under t
 Claude Code send the blocks back in later turns, interleaved with `tool_use` and `tool_result`
 turns; a block whose signature verifies is accepted, and its reasoning counts in
 `count_tokens` within the current tool loop (the model's own record of the conversation holds
-it, so it is not fed again). A block that does not verify (edited, from another server, or from
+it, so it is not fed again; DeepSeek V4 / V4.1 write it in the prompt where their encoder
+keeps a past reply's reasoning: after the last user message, and everywhere with tools). A
+block that does not verify (edited, from another server, or from
 before a restart with a random key) and `redacted_thinking` blocks are dropped without an error:
 nothing a client sends as thinking reaches the model. Servers that share a key accept each
 other's blocks, and a set key keeps them valid across restarts.
 `/v1/messages/count_tokens` counts the system prompt, messages and tool definitions with the
 model's tokenizer (loading it if needed), plus four tokens per message for the template: an
-estimate within a few tokens. Not supported: the server tools, PDF documents, images in tool
+estimate within a few tokens. For DeepSeek V4 / V4.1 and a request without images it is the
+token count of the prompt `/v1/messages` would feed (equal to that request's `input_tokens`
+plus `cache_read_input_tokens` on a round of tool calling in thinking mode,
+`tests/server.rs` `deepseek_chat_follows_the_encoder`), computed without waiting for a
+session. Not supported: the server tools, PDF documents, images in tool
 results, the Batches and Files APIs. In the library it is `Api::handle`
 on that path, in C `oxi_server_handle`.
 
@@ -1380,6 +1386,7 @@ of the loader for the other kinds (Whisper `encoder` / `decoder` precision, Orph
 | `kind` | `chat`, `embedding`, `image`, `transcription`, `speech`, `video`, `isolation` or `ocr` (default: detected). An Orpheus checkpoint is detected as `speech` (a GGUF file by the `orpheus` in its name) and answers chat requests with a 400 that says so; `kind=chat` serves its Llama as a text model on the chat endpoints instead (checked with the Q4_K_M GGUF). A GGUF repository is named with its file, `org/name:QUANT`: without it the model's requests fail with the list of the repository's GGUF files |
 | `system` | system prompt when a request has none (default none; `default` for the CLI's prompt with the local date, weekday and time zone, the same all day; a conversation keeps the one of its first turn) |
 | `think` | thinking by default (`1`); requests override it |
+| `reasoning_effort` | the reasoning budget when a request sets none, for the models whose prompt says it: DeepSeek V4.1 a number from 1 to 100, `low`, `high` or `max`; DeepSeek V4 `max` |
 | `max_tokens` | reply length when a request sets none (default 4096) |
 | `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty` | sampling defaults (default OpenAI's: temperature 1, top-p 1; no top-k, min-p or penalty) |
 | `no_repeat_ngram` | the n-gram ban when a request sets no `no_repeat_ngram_size` (default 0: off) |

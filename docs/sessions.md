@@ -145,7 +145,10 @@ layer, the window's raw keys and the compressors' pending rows as they were at i
 compressed keys are cut back to their count then): about 22 MB for V4.1-Flash, so the default
 two cost little. `Engine::chat` takes them as for Inkling-2 (`prompt_checkpoints`, default 2, 0
 off), and a next turn whose past reply lost its thinking goes back to the previous prompt but its
-last token. Snapshots (`--save-session`, `--prompt-cache`) hold the host's session, which stays
+last token (the generation prompt's `<think>`: a turn before the last user message is rendered
+closed, `<｜Assistant｜></think>reply`, so the prompts part there; with tools declared the turn
+keeps `<think>` and its reasoning, and a client that sends the reasoning back extends the cache
+through the reply). Snapshots (`--save-session`, `--prompt-cache`) hold the host's session, which stays
 authoritative on Metal too (V4.1's GPU decode appends each pass's keys to it); the device's
 copies of the caches are rebuilt from it at the first pass after a restore or a cut back
 (`deepseek41_gpu.rs`).
