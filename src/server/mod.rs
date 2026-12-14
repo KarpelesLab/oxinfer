@@ -1080,6 +1080,9 @@ pub struct Api {
     activity: Arc<activity::Activity>,
     /// The prompt-cache snapshots' metadata, by file (the status page reads it often).
     snap_index: std::sync::Mutex<status::SnapIndex>,
+    /// Background writes share this lock. A clear takes it exclusively so it cannot
+    /// miss a session that is busy publishing a snapshot after its response.
+    cache_maintenance: std::sync::RwLock<()>,
     /// The profiles' logs and adapters ([`ServerOptions::learn_dir`]).
     learn: learn::Learn,
     /// The FHE endpoints' state, when [`ServerOptions::fhe`].
@@ -1158,6 +1161,7 @@ impl Api {
             videos: video::Videos::default(),
             activity: Arc::new(activity::Activity::new()),
             snap_index: Default::default(),
+            cache_maintenance: Default::default(),
             loopback,
         });
         // The upkeep: idle models out, and models out while the system is short of memory.
@@ -1166,7 +1170,11 @@ impl Api {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 let Some(api) = weak.upgrade() else { break };
-                api.models.sweep(api.opts.idle_unload);
+                {
+                    // Evicting idle sessions can also write pending snapshots.
+                    let _maintenance = api.cache_maintenance.read().unwrap_or_else(|p| p.into_inner());
+                    api.models.sweep(api.opts.idle_unload);
+                }
                 api.keys.flush(false);
                 // Keys written to the store by a command on this machine (`oxinfer keys
                 // --local`): taken in, and told to the cluster's members at once.
@@ -1273,6 +1281,7 @@ impl Api {
         let api = self.clone();
         let id = id.to_string();
         let _ = std::thread::Builder::new().name("oxinfer-prompt-cache".into()).spawn(move || {
+            let _maintenance = api.cache_maintenance.read().unwrap_or_else(|p| p.into_inner());
             api.models.flush_prompt_cache(&id);
             api.models.trim_sessions();
         });
@@ -1307,7 +1316,8 @@ impl Api {
 
     /// Removes prompt-cache snapshots ([`ServerOptions::prompt_cache`] and the models' own
     /// directories): of model `model` (an id; it must have been loaded since the start, which
-    /// tells its snapshots apart), or all of them. Loaded idle models forget them too.
+    /// tells its snapshots apart), or all of them. Waits for background writes, then
+    /// drops pending snapshots on idle sessions. Active requests may still store new ones.
     pub fn clear_prompt_cache(&self, model: Option<&str>) -> Result<PromptCacheCleared> {
         status::clear_prompt_cache(self, model, None, None).map_err(|e| anyhow::anyhow!(e.message))
     }
@@ -2607,6 +2617,48 @@ mod tests {
 
     fn api(opts: &str) -> Arc<Api> {
         Api::new(ServerOptions::from_pairs(opts).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn clearing_waits_for_an_in_progress_prompt_cache_flush() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-clear-flush-{}", std::process::id()));
+        let cache = dir.join("cache");
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let api = api(&format!(
+            "keys_dir=none; model=m={},device=cpu,parallel=1; prompt_cache={}",
+            dir.display(),
+            cache.display()
+        ));
+        // Finish a reply without automatically scheduling its background write yet.
+        let reply = || {
+            let lease = api.models.acquire_chat("m", None).unwrap();
+            let mut engine = lease.engine(&[], None, None).unwrap();
+            engine.config_mut().max_tokens = 1;
+            engine
+                .complete_cached(&"abc".repeat(40), &mut |_| crate::engine::Flow::Continue)
+                .unwrap();
+        };
+        reply();
+        // A clear that gets there first drops the pending write.
+        assert_eq!(api.clear_prompt_cache(Some("m")).unwrap().entries, 0);
+        api.models.flush_prompt_cache("m");
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+
+        reply();
+        // Hold the engine run lock so the worker cannot finish before we observe it.
+        let run = crate::engine::run_lock_static();
+        api.flush_prompt_cache_later("m");
+        let start = std::time::Instant::now();
+        while api.cache_maintenance.try_write().is_ok() {
+            assert!(start.elapsed().as_secs() < 10, "background flush never started");
+            std::thread::yield_now();
+        }
+        drop(run);
+        // Once the flush has started the clear must see and remove its file.
+        assert_eq!(api.clear_prompt_cache(Some("m")).unwrap().entries, 1);
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        drop(api);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

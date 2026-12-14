@@ -462,6 +462,10 @@ denoising step, or streamed write); the prompt pass itself is not interrupted. I
 status 499 with `"code": "cancelled"`, or, streamed, an error event (`data: {"error": ...}` and
 `data: [DONE]` for chat and completions, `event: error` for images and `/v1/messages`).
 
+Clearing the prompt cache waits for background writes on this server and discards matching
+snapshots waiting to be written by idle sessions. Active requests and other processes sharing
+the directory can still create new snapshots.
+
 These endpoints follow the management API's rules: the API key when one is set, JSON bodies and
 the page's own origin for changes, a loopback `Host` on a loopback listener, and read-only (403)
 on a non-loopback listener without a key, except [from the machine itself](#from-the-machine-itself). Without `web=1` they are not served; the library has

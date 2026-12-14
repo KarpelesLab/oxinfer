@@ -173,6 +173,10 @@ pub(crate) fn clear_prompt_cache(
         (None, Some(f)) => Some(f.to_string()),
         (None, None) => None,
     };
+    // A flush holds its session until the file is renamed. Without this guard the
+    // scan could miss the new file and each_idle_engine could skip that same session.
+    // Hold it through both steps so a scheduled flush cannot start between them.
+    let _clear = api.cache_maintenance.write().unwrap_or_else(|p| p.into_inner());
     let mut out = PromptCacheCleared::default();
     {
         let mut index = api.snap_index.lock().unwrap_or_else(|p| p.into_inner());
