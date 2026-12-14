@@ -696,11 +696,13 @@ under which a member measures nothing and takes the CPU rates a test wrote to it
 `speed.json`): `a_loaded_model_moves_to_a_faster_process` (a member that has a tiny chat
 model loaded, with rates of 0.1 GB/s, and one that lists nothing and takes models on request,
 with 100 GB/s: the second loads the model, the first unloads its copy and says so in its log,
-a request asked of the first is answered by the second, and nothing moves back) and
-`a_forwarded_request_moves_on_between_processes` (three members: the first lists nothing and
-sends 40 requests at once to the second, which runs one at a time; once ten wait there, the
-third loads a copy by hand; all 40 are answered, the second sent some of those that waited on
-to the third (the request's second move), the first sent none there). On four separate
+a request asked of the first is answered by the second, and nothing moves back).
+
+`a_forwarded_request_moves_on_between_processes` uses three members. The first lists nothing
+and sends 40 requests to the second, which runs one at a time. The test loads a copy on the
+third only once all 40 have reached the second and at least ten are still queued there.
+It checks that all 40 get replies and that the second member forwards some queued requests
+to the third without the first sending any there directly. On four separate
 machines: [On four machines of one LAN](#on-four-machines-of-one-lan) (a move from a Mac to
 an RTX PRO 6000, and 35 of 40 waiting requests sent on from the Mac to a copy loaded on
 another machine).

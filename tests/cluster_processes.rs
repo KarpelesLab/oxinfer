@@ -455,9 +455,13 @@ fn a_forwarded_request_moves_on_between_processes() {
             std::thread::spawn(move || answer(addr, i))
         })
         .collect();
-    b.wait("ten of them wait on b", || {
+    // A late client could go straight to c if the front hasn't routed the whole
+    // burst. Count finished clients before sampling b's active requests so a
+    // reply finishing between the two observations can't count twice.
+    b.wait("all requests reached b and at least ten are queued", || {
+        let finished = asked.iter().filter(|t| t.is_finished()).count();
         b.own_entry("m")
-            .is_some_and(|m| m["queued"].as_u64().is_some_and(|q| q >= N as u64 / 4))
+            .is_some_and(|m| m["requests"] == N - finished && m["queued"].as_u64().is_some_and(|q| q >= N as u64 / 4))
     });
     // c loads a copy: requests that wait on b go there, sent on by b.
     let body = json!({"model": model.display().to_string(), "id": "m", "options": "device=cpu,parallel=1", "member": "self"});
