@@ -1485,7 +1485,10 @@ the plain greedy text of their prompt, with every drafter setting.
 
 Not so every longer one, on this file: of the 512-token runs, one of 6 with the drafter alone,
 3 of 6 with the drafter and prompt lookup, and 2 of 6 with prompt lookup alone (both prose
-runs) left the plain greedy text part of the way. The cause is the target's, not the drafter's: on these
+runs) left the plain greedy text part of the way. Through the engine's sessions (the CLI
+without `--prompt-cache off`, whose prefill differs) the code prompt's 128-token reply with the
+drafter, with prompt lookup, and with both was one text, which parts from the plain reply
+(`--no-draft --no-lookup`) at character 331. The cause is the target's, not the drafter's: on these
 weights a pass of several tokens does not give the logits of one-token passes (`inkling2_bench
 MODEL --exact 2,4,8`: 44-68% of the logits differ, by at most 8.6e-6; the stream already
 differs after the first layer application, by 1.4e-6; 0 differ on the files listed under
