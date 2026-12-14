@@ -13,9 +13,16 @@
 #   --split-engram (llama style): the engram tables as an extra last part that is not named as
 #     one (ISTA-DASLab's `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`); OUT must then be named
 #     `...-00001-of-00002.gguf`.
+#   --mmproj FILE: also the vision tower of a checkpoint that has one (deepseek41_tiny.py
+#     --vision) as llama.cpp's projector file (`clip`, projector `deepseek41v`): its tensor names
+#     (`v.blk.N.*`, `mm.1` / `mm.2`, the delimiter embeddings), the patch embedding as a
+#     convolution kernel in float32, each fused SwiGLU input projection as its gate and up halves,
+#     the header keys of the released `mmproj-*.gguf`. Name it `mmproj-*.gguf` beside OUT for
+#     oxinfer to find it.
 # Tensors keep their precision (float32 / bf16); no tokenizer is written (the result is for
 # examples/deepseek4_check, not for chatting).
 # usage: deepseek41_gguf.py MODEL_DIR INFERENCE_DIR OUT.gguf [--style llama|buffers] [--split-engram]
+#            [--mmproj FILE]
 import json, os, re, struct, sys
 
 import numpy as np
@@ -72,6 +79,45 @@ def write(path, kvs, tensors):
     with open(path, "wb") as f:
         f.write(head + b"\0" * (-len(head) % 32) + data)
 
+
+if "--mmproj" in sys.argv:
+    v = cfg["vision_config"]
+    p = v["patch_size"]
+    VIS = {
+        "vision.patch_embed.proj.bias": "v.patch_embd.bias", "vision.norm.weight": "v.post_ln.weight",
+        "aligner.w1.weight": "mm.1.weight", "aligner.w1.bias": "mm.1.bias", "aligner.w2.weight": "mm.2.weight",
+        "aligner.w2.bias": "mm.2.bias", "image_start": "v.token_embd.img_start", "image_end": "v.token_embd.img_end",
+        "image_newline": "v.image_newline",
+    }
+    BLOCK = {
+        "norm1.weight": "ln1.weight", "norm2.weight": "ln2.weight", "attn.wqkv.weight": "attn_qkv.weight",
+        "attn.wqkv.bias": "attn_qkv.bias", "attn.wo.weight": "attn_out.weight", "attn.wo.bias": "attn_out.bias",
+        "mlp.w2.weight": "ffn_down.weight",
+    }
+    vt = {"v.patch_embd.weight": sd["vision.patch_embed.proj.weight"].float().reshape(-1, 3, p, p)}
+    for k, x in sd.items():
+        m = re.fullmatch(r"vision\.blocks\.(\d+)\.(.*)", k)
+        if k in VIS:
+            vt[VIS[k]] = x
+        elif m and m.group(2) == "mlp.w1.weight":
+            gate, up = x.chunk(2, dim=0)
+            vt[f"v.blk.{m.group(1)}.ffn_gate.weight"], vt[f"v.blk.{m.group(1)}.ffn_up.weight"] = gate, up
+        elif m:
+            vt[f"v.blk.{m.group(1)}.{BLOCK[m.group(2)]}"] = x
+    write(sys.argv[sys.argv.index("--mmproj") + 1], [
+        kv("general.architecture", STR, "clip"), kv("general.type", STR, "mmproj"),
+        kv("clip.has_vision_encoder", BOOL, True), kv("clip.vision.projection_dim", U32, t["hidden_size"]),
+        kv("clip.vision.image_size", U32, p * v["downsample_ratio"] * 16), kv("clip.vision.patch_size", U32, p),
+        kv("clip.vision.embedding_length", U32, v["hidden_size"]),
+        kv("clip.vision.feed_forward_length", U32, v["intermediate_size"]),
+        kv("clip.vision.block_count", U32, v["num_hidden_layers"]),
+        kv("clip.vision.attention.head_count", U32, v["num_attention_heads"]),
+        kv("clip.vision.image_mean", ARR, [0.5, 0.5, 0.5], F32), kv("clip.vision.image_std", ARR, [0.5, 0.5, 0.5], F32),
+        kv("clip.projector_type", STR, "deepseek41v"), kv("clip.vision.attention.layer_norm_epsilon", F32, 1e-6),
+        kv("clip.use_silu", BOOL, True), kv("clip.vision.projector.scale_factor", U32, v["downsample_ratio"]),
+        kv("clip.vision.image_min_pixels", U32, v["min_pixels"]),
+    ], vt)
+    print("saved", sys.argv[sys.argv.index("--mmproj") + 1], len(vt), "tensors (mmproj)")
 
 LAYER = {
     "attn_norm.weight": "attn_norm.weight", "ffn_norm.weight": "ffn_norm.weight",

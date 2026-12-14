@@ -9,12 +9,16 @@
 #   prefill: logits at every position; decode: greedy steps (model.py's own decode path, one
 #   token at a time), logits at each step.
 # usage: ref_deepseek41.py MODEL_DIR INFERENCE_DIR OUT.safetensors N_PROMPT N_DECODE [SEED]
-#            [--chunk N] [--image H W AT]
+#            [--chunk N] [--image H W AT | --image-file FILE AT]
 #   INFERENCE_DIR: the checkpoint's inference/ folder. --chunk: the prompt as one prefill of N
 #   tokens followed by one-token steps (model.py only prefills from position 0).
 #   --image: an image span of a random H x W picture (pixels) starting at prompt position AT, in
 #   the prefill chunk; its pixels (`image`, [H, W, 3] in 0..1) and the span's embeddings
 #   (`image_embeds`) are written too.
+#   --image-file: the span of an image file as `image_processor.load_image` prepares it (resized,
+#   padded, normalized), starting at AT; its pixels as Pillow decodes them (`image_rgb`, U8
+#   [h, w, 3]) and the span's embeddings are written, for oxinfer to run its own preprocessing
+#   and tower on the same pixels (deepseek4_check does when `image_rgb` is there).
 import importlib.util, json, os, sys, types
 
 import torch
@@ -163,6 +167,7 @@ def main():
     seed = int(sys.argv[6]) if len(sys.argv) > 6 and not sys.argv[6].startswith("--") else 0
     chunk = int(sys.argv[sys.argv.index("--chunk") + 1]) if "--chunk" in sys.argv else n
     image = [int(x) for x in sys.argv[sys.argv.index("--image") + 1:][:3]] if "--image" in sys.argv else None
+    image_file = sys.argv[sys.argv.index("--image-file") + 1:][:2] if "--image-file" in sys.argv else None
     torch.set_num_threads(8)
     torch.set_default_dtype(torch.float32)
     M = reference(inference)
@@ -176,24 +181,36 @@ def main():
     ids = torch.cat([torch.tensor([0]), torch.randint(1000, 128000, (n - 1,), generator=g)]).unsqueeze(0)
     res = {}
     images = types_ = None
-    if image is not None:
+    if image is not None or image_file is not None:
         import image_processor as IP
 
-        hh, ww, at = image
-        px = torch.rand(hh, ww, 3, generator=g)
-        p = args.vision_patch_size
-        n_llm_h, n_llm_w, bh, bw = IP.plan_image_grid(ww, hh, args)
-        assert (bh, bw) == (hh, ww), f"pick a size the processor keeps: {hh}x{ww} -> {bh}x{bw}"
-        n_vit_h, n_vit_w = bh // p, bw // p
-        x = ((px.permute(2, 0, 1) - 0.5) / 0.5).float()
-        patches = x.reshape(3, n_vit_h, p, n_vit_w, p).permute(1, 3, 0, 2, 4).reshape(n_vit_h * n_vit_w, 3, p, p)
+        if image_file is not None:
+            import io
+
+            import numpy as np
+            from PIL import Image
+
+            data, at = open(image_file[0], "rb").read(), int(image_file[1])
+            with Image.open(io.BytesIO(data)) as source:
+                res["image_rgb"] = torch.from_numpy(np.asarray(source.convert("RGB"), dtype=np.uint8).copy())
+            patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = IP.load_image({"data": data}, args)
+            patches = patches.float()
+        else:
+            hh, ww, at = image
+            px = torch.rand(hh, ww, 3, generator=g)
+            p = args.vision_patch_size
+            n_llm_h, n_llm_w, bh, bw = IP.plan_image_grid(ww, hh, args)
+            assert (bh, bw) == (hh, ww), f"pick a size the processor keeps: {hh}x{ww} -> {bh}x{bw}"
+            n_vit_h, n_vit_w = bh // p, bw // p
+            x = ((px.permute(2, 0, 1) - 0.5) / 0.5).float()
+            patches = x.reshape(3, n_vit_h, p, n_vit_w, p).permute(1, 3, 0, 2, 4).reshape(n_vit_h * n_vit_w, 3, p, p)
+            res["image"] = px.contiguous()
         tt = IP.image_token_types(n_llm_h, n_llm_w)
         assert at + tt.numel() <= chunk, "the image span must be in the prefill chunk"
         ids[0, at:at + tt.numel()] = args.image_token_id
         types_ = torch.full((1, n), IP.TEXT, dtype=torch.long)
         types_[0, at:at + tt.numel()] = tt
         images = [[IP.ImageInput(at, patches, n_vit_h, n_vit_w, tt)]]
-        res["image"] = px.contiguous()
         res["image_at"] = torch.tensor([at, tt.numel(), n_llm_h, n_llm_w], dtype=torch.int64)
         with torch.no_grad():
             h = torch.zeros(1, n, args.dim)

@@ -3,7 +3,9 @@
 //! (I64), `logits` `[n, vocab]` at
 //! every prompt position, and optionally `gen` (I64, greedy tokens) with `decode_logits`
 //! `[len(gen), vocab]`, the logits after feeding each of them one at a time; for V4.1 also
-//! `image_at` / `image_embeds`, an image span of the prompt as the reference embeds it; for ERNIE
+//! `image_at` / `image_embeds`, an image span of the prompt as the reference embeds it (with
+//! `image_rgb`, the picture's pixels, oxinfer preprocesses and embeds it with its own tower, and
+//! the reference's embeddings are only compared with); for ERNIE
 //! 5.5 also `mtp_logits` `[n - 1, vocab]`, the MTP layer over the prompt, and `draft` /
 //! `draft_logits`, a chain of its drafts after the prompt):
 //!
@@ -307,11 +309,48 @@ fn main() -> Result<()> {
 
     // DeepSeek V4.1: an image span of the prompt, as the reference's embeddings of its positions.
     let h = m.cfg.hidden_size;
-    let (img_at, img) = if st.info("image_embeds").is_some() {
+    let (img_at, mut img) = if st.info("image_embeds").is_some() {
         (i64s(&st, "image_at")?[0] as usize, f32s(&st, "image_embeds")?)
     } else {
         (0, Vec::new())
     };
+    if let Some(info) = st.info("image_rgb") {
+        // The picture itself: oxinfer's preprocessing and tower, on the pixels the reference read.
+        use oxinfer::deepseek41_vision as dv;
+        // (A GGUF model's tower: the mmproj file beside it.)
+        let (vc, token, side) = dv::load_with(&dir, &oxinfer::pixtral::Mmproj::Auto)?
+            .context("the reference has an image, the checkpoint no vision tower (for a GGUF model: no mmproj file beside it)")?;
+        let side = side.map(|p| dv::open_mmproj(&p)).transpose()?;
+        let tower = dv::DeepSeek41Vision::load(vc, side.as_ref().unwrap_or(&files), h)?;
+        let px = tower.preprocess(st.bytes("image_rgb")?, info.shape[1], info.shape[0], 0)?;
+        let ours = tower.encode(&px);
+        let at = i64s(&st, "image_at")?;
+        anyhow::ensure!(
+            [px.plan.tokens(), px.plan.n_llm_h, px.plan.n_llm_w] == [at[1] as usize, at[2] as usize, at[3] as usize],
+            "image span: {} positions ({}x{}), the reference's {} ({}x{})",
+            px.plan.tokens(),
+            px.plan.n_llm_h,
+            px.plan.n_llm_w,
+            at[1],
+            at[2],
+            at[3]
+        );
+        anyhow::ensure!(
+            ids[img_at..img_at + px.plan.tokens()].iter().all(|&t| t == token),
+            "the span's positions do not all carry the image token {token}"
+        );
+        let max = ours.iter().zip(&img).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let top = img.iter().map(|x| x.abs()).fold(0f32, f32::max);
+        println!(
+            "image: {}x{} pixels -> a span of {} positions at {img_at} ({}x{} cells), as the reference's; tower max abs diff {max:.2e} (largest value {top:.2})",
+            info.shape[1],
+            info.shape[0],
+            px.plan.tokens(),
+            px.plan.n_llm_h,
+            px.plan.n_llm_w
+        );
+        img = ours;
+    }
     let mut sess = m.new_session();
     let mut ours = Vec::with_capacity(refs.len());
     // ERNIE 5.5: the residual before the head at every position, for the MTP layer.

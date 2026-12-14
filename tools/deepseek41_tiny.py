@@ -9,10 +9,13 @@
 # clamped SwiGLU experts. The module tree and the parameter shapes are those of DeepSeek's own
 # `inference/model.py` (tools/ref_deepseek41.py).
 #
-# usage: deepseek41_tiny.py OUT_DIR REAL_REPO_DIR [--f32] [--vision] [--dspark]
+# usage: deepseek41_tiny.py OUT_DIR REAL_REPO_DIR [--f32] [--vision] [--vision-tokens N] [--dspark]
 #   REAL_REPO_DIR holds tokenizer.json / tokenizer_config.json and inference/ of
 #   deepseek-ai/DeepSeek-V4.1-Flash. Matrices are stored in bf16 (--f32: float32).
 #   --vision: with a small vision tower and aligner (and the image routing bias).
+#   --vision-tokens: the most positions an image takes (default 64; 1024, the release's and the
+#   one a llama.cpp projector file implies, for a checkpoint converted with deepseek41_gguf.py
+#   --mmproj).
 #   --dspark: with three DSpark draft stages (`mtp.0..2`, as the release has them: window-only
 #   V4.1 blocks with their own expert count, the feature projection, the Markov and confidence
 #   heads) reading the streams entering layers 4 (after its engram lookup), 6 and 7; checked by
@@ -34,6 +37,7 @@ out, real = sys.argv[1], sys.argv[2]
 f32 = "--f32" in sys.argv
 vision = "--vision" in sys.argv
 dspark = "--dspark" in sys.argv
+vision_tokens = int(sys.argv[sys.argv.index("--vision-tokens") + 1]) if "--vision-tokens" in sys.argv else 64
 os.makedirs(out, exist_ok=True)
 for fn in ("tokenizer.json", "tokenizer_config.json"):
     shutil.copy(os.path.join(real, fn), os.path.join(out, fn))
@@ -76,7 +80,7 @@ if vision:
     cfg["vision_config"] = {
         "model_type": "deepseek_v41_vision", "num_hidden_layers": 3, "hidden_size": 64, "num_attention_heads": 4,
         "intermediate_size": 96, "patch_size": 14, "rope_theta": 10000, "downsample_ratio": 3,
-        "max_image_tokens": 64, "min_pixels": 3136, "max_wh_ratio": None,
+        "max_image_tokens": vision_tokens, "min_pixels": 3136, "max_wh_ratio": None,
     }
 
 # The rows of each engram table: its heads' prime bucket counts.
