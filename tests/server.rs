@@ -1636,6 +1636,46 @@ fn deepseek41_chat_with_images() {
     assert_eq!(st, 200, "{body}");
     let m: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(m["content"][0]["text"], between["choices"][0]["message"]["content"], "{body}");
+    // The web UI's chat view (`web/src/lib/chat.js`, `HttpChat`; `api.js`, `chatStream`): a
+    // system message, the picture as a data URL in an `image_url` part before the text,
+    // streamed with usage and progress events; then the conversation so far with the reply as
+    // it was streamed and a new message. The same prompt and reply as without streaming, and
+    // the second turn reuses the first's cache.
+    let page = |messages: &[Value]| {
+        let req = json!({"model": "ds", "messages": messages, "max_tokens": 8, "temperature": 0, "top_p": 1,
+            "reasoning_effort": "none", "stream": true, "stream_options": {"include_usage": true, "progress": true}});
+        let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+        assert_eq!(st, 200, "{body}");
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        let chunks = sse_events(&body);
+        assert!(chunks.iter().all(|c| c["error"].is_null()), "{body}");
+        let text: String = chunks.iter().filter_map(|c| c["choices"][0]["delta"]["content"].as_str()).collect();
+        let usage = chunks
+            .iter()
+            .find(|c| !c["usage"].is_null())
+            .unwrap_or_else(|| panic!("no usage in {body}"))["usage"]
+            .clone();
+        (text, usage)
+    };
+    let system = json!({"role": "system", "content": "You look at pictures."});
+    let plain_turn = ok(&[system.clone(), with(1)]);
+    let (text, usage) = page(&[system.clone(), with(1)]);
+    let all = |u: &Value| u["prompt_tokens"].as_u64().unwrap();
+    assert_eq!(all(&usage), tokens(&plain_turn), "{usage}");
+    assert_eq!(usage["completion_tokens"], plain_turn["usage"]["completion_tokens"], "{usage}");
+    assert_eq!(text, plain_turn["choices"][0]["message"]["content"].as_str().unwrap_or_default());
+    let (_, usage2) = page(&[
+        system,
+        with(1),
+        json!({"role": "assistant", "content": text}),
+        json!({"role": "user", "content": "And what color is it?"}),
+    ]);
+    let cached = usage2["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    assert!(
+        cached + 1 >= all(&usage),
+        "{cached} cached of the page's first prompt of {}: {usage2}",
+        all(&usage)
+    );
     // No tower: refused, and listed as text only.
     let (st, body) = ask("plain", &[with(1)]);
     assert!((400..500).contains(&st) && body.contains("no vision tower"), "{st} {body}");
