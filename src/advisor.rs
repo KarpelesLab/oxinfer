@@ -775,8 +775,9 @@ pub const CATALOG: &[Model] = &[
         &[Text, ImageInput, Thinking, Tools],
     )
     .fixed(Format::GgufQ4, "GGUF AD-MXFP4")
+    .speed(12.5, 40)
     .moe()
-    .note("supported, untested: the loader maps every tensor (headers only), not run on the weights; MXFP4 experts; image input from its mmproj file (the tower alone matches DeepSeek's code on the released weights); its DSpark draft (8.5 GB) is fetched with it"),
+    .note("tested: runs streamed (8.0 GB resident) on the CPU and on Metal, greedy tokens as llama.cpp's on chat prompts, 5-6 tok/s on an M3 Ultra with 96 GB (bound by storage: 290 GB of MXFP4 experts); image input from its mmproj file (the tower alone matches DeepSeek's code on the released weights); its DSpark draft (8.5 GB) is fetched with it"),
     Model::new(
         "unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-Q2_K_XL",
         Kind::Chat,

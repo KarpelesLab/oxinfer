@@ -392,7 +392,8 @@ tool calls has the text before `\n\n<｜DSML｜` as its text (the DSML block use
 it). On the one
 GGUF so far, AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF AD-MXFP4 (433 GB in ten parts, llama.cpp's
 layout with the table as a part of the folder, the release's MXFP4 experts), the loader maps
-all 1043 tensors (headers only, as above); it was not run on the weights. Its DSpark draft
+all 1043 tensors, and the model runs on the weights, streamed, on the CPU and on the Metal
+decode stream ([below](#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights)). Its DSpark draft
 (`DeepSeek-V4.1-Flash-1214-DSpark.gguf`) loads too ([the V4.1 draft](#the-v41-draft); headers
 only as well).
 
@@ -669,6 +670,83 @@ during a big pass (8k: 82.9 tok/s against 86.6; 32k: 76.4 against 73.4, but 1840
 SSD instead of 717: the read-ahead defeats the page cache); 8192-token chunks (75.7 tok/s against
 73.4, 441 GB read instead of 717, but 21.6 GB of peak memory instead of 8.2 and a colder cache
 after the prefill).
+
+#### DeepSeek-V4.1-Flash-1214 AD-MXFP4 on the real weights
+
+AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF AD-MXFP4 (433.0 GB in ten parts: Q8_0 dense matrices,
+MXFP4 routed experts, 289.5 GB of them, and a 135.2 GB Q5_K engram table), on a Mac Studio M3
+Ultra with 96 GB of memory, against llama.cpp `a10292098` (CPU, mmap) on the same files. The
+machine ran other jobs (load average 3-17 through the runs). `--model
+AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4` fetched the ten parts and the `mmproj` file
+and nothing else of the repository; the draft file was fetched by hand (the build that
+downloaded predates the default draft; a later build finds it there and drafts with it).
+
+Streamed with the default budget (72 GB): 8.0 GB resident, 12.5 GB read per token, the experts
+read on demand through a 63.4 GB part cache, 22% of them. The process's own memory (peak
+footprint) is 1.3-1.5 GB decoding on the CPU and 2.0-3.3 GB on Metal; its resident set, mapped
+page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
+
+- Chat with the default settings: plain, `--think`, `--tools` (one `calculate` call, its result
+  used in the reply), and two calls in one reply (`calculate` with `get_current_datetime`; two
+  `calculate` calls with `--think`): both parsed, both run, and the next turn gives both
+  results.
+- Greedy decoding against llama.cpp, 33 steps a prompt, the same token ids fed to both. Chat
+  template (which starts with the BOS): the same tokens at every step on the chat and the
+  thinking prompt (mean KL 0.023-0.030, one step at 0.45-0.55, and 0.0005; top-20 overlap 18.5
+  to 19.3 of 20). Raw text with a BOS in front: French 33 of 33 (mean KL 0.0015-0.0017), code
+  33 of 33 (0.0001-0.0002), "The capital of France is" 15 of 33, parting where two tokens are
+  near even (mean KL 0.007 until then; 0.00006 at the first step).
+- Raw text without a BOS (`add_bos_token` is false in this file, so that is what a raw prompt
+  and llama-perplexity feed) is unstable in this model: within oxinfer, a short prompt of it
+  gives one distribution with 8-bit activations and another with floats. First step of the
+  14-token code prompt, KL from the CPU path with float activations (`OXINFER_PREFILL_GEMM=f32`):
+  0.0000 to two int8 planes (`int8x2`), 0.24 to the default int8 GEMM, 0.13 to the Metal
+  prefill, 0.37 to llama.cpp (which rounds activations to 8 bits as well); with the BOS in
+  front, 0.0004 to the int8 GEMM, 0.0004 to Metal and 0.0014 to llama.cpp. So on the three
+  short raw prompts the greedy tokens part from llama.cpp's at steps 0 to 19, and on the
+  562-token wikitext excerpt at step 8 (mean KL 0.014-0.015 until then).
+- Perplexity, wikitext-2 test, 4 chunks of 512 (no BOS, as above), Metal prefill: 2.0994 against
+  llama.cpp's 2.0854; chunk by chunk 2.377 / 4.320 / 1.299 / 1.457 against 2.254 / 4.393 /
+  1.308 / 1.461 (+5.5%, -1.7%, -0.7%, -0.3%). Four chunks do not tell a bias from that
+  instability; more were not run (3.3 minutes a chunk here, 2.0 with llama.cpp: see prefill
+  below).
+- CPU decode against Metal decode, the same six prompts: the same tokens at all 33 steps on four
+  (mean KL 0.0002-0.008), and on two of the three short raw prompts without a BOS a parting at
+  steps 0 and 2 (the instability above; with the BOS, 33 of 33 twice, mean KL 0.0001-0.0009,
+  and 17 of 33). The 96-token story of the speed runs below is the same text in every run, CPU
+  and Metal.
+- Decoding needs MXFP4 expert kernels on the Metal stream (`mvxd_MXFP4_pair` / `_sum`; without
+  them the plan declined and every step ran on the CPU). `metal::ds41::tests::experts_match_cpu`
+  holds them against the f64 products of the dequantized values (within 1e-4),
+  `gpu_decode_mxfp4_experts` a tiny model with MXFP4 experts against the CPU path on the same
+  values as floats (6e-6 of the logits' scale). The kernels alone, 6 experts of 2304 x 5120
+  (`decode_experts_bench`): 185 us, 610 GB/s of weights, 4e-7 from the dequantized product
+  (IQ1_M: 287 GB/s).
+- Decode speed, 96 tokens after the 20-token lighthouse prompt, no drafting, interleaved runs:
+  **Metal 5.3 / 6.4 tok/s, CPU 6.3 / 6.2 tok/s**; after `--cold-start` 5.8 and 6.0; Metal in
+  a later run 7.3. Both are
+  bound by storage: 88-89% of the experts a step uses are in the part cache, the rest (0.4-0.7
+  GB a token) is read, and the CPU path waits for reads 53-58% of its time. Of a Metal step's
+  100-330 ms, 37-58 ms are GPU time (15-21 partial passes), the rest expert reads. llama.cpp
+  on the greedy prompts: 1.0-1.2 tok/s (16 threads, `--no-repack`: with its default repacking
+  it copies the Q8_0 and MXFP4 tensors into its own memory, which this machine does not have).
+- Expert prediction into a full part cache cost speed here: 4.3-4.7 tok/s with it (33 experts
+  read ahead a step for 25 misses instead of 29) against 6.0-6.3 without, so the default now
+  predicts only while the part cache has room (`--stream-predict 2` forced: 4.6 tok/s).
+- With the DSpark draft, which is the default once its file is there, one run of the same
+  prompt (with the default system prompt): 4.5 tok/s, 79% of 43 drafts accepted, 1.57 tokens a
+  forward.
+- Prefill is bound by storage too: a pass of a few hundred tokens routes to most experts of
+  every layer, and the part cache holds 22% of them. 562 tokens of wikitext: 25-116 s on Metal
+  and 33-44 s on the CPU, by what the runs before left in the page cache (25 s is 22.6 tok/s);
+  chat prompts with the tool descriptions (450-489 tokens): 37-93 s; 512-token chunks back to
+  back (the perplexity run): 180-216 s each, where llama.cpp took 117 s (not looked into). The
+  20-token prompt: 4.3-4.4 s on the CPU path, 7.3-12 s on Metal (3360 expert buffers are
+  wrapped first, 1.2-6.9 s).
+- A long prompt, the passphrase test above at 7,067 tokens, Metal: prefill 37.4 tok/s (189 s,
+  641.5 GB read from storage, 3.4 GB/s), the passphrase found, peak footprint 7.0 GB; the 14
+  tokens of the answer at 2.9 tok/s with prompt-lookup drafting (the prefill leaves other
+  experts in the part cache than decoding uses). Longer prompts were not run.
 
 #### Decode and prefill against llama.cpp
 
@@ -1124,7 +1202,9 @@ Kept:
   6-9x; that figure came from one profiled run on a loaded GPU and was not reproduced.
 - Cold passes predict experts (`--stream-predict N`, engine / C API / server key
   `stream_predict`, `gpu::set_stream_predict`, `OXINFER_DS41_PREDICT` overriding them; default
-  2, 0 off; only while experts miss, so a warm step encodes nothing more): each layer also runs
+  2, 0 off; only while experts miss, so a warm step encodes nothing more, and by default only
+  while the part cache has room for a step's experts, see
+  [1214](#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights)): each layer also runs
   the routers of the next n
   layers on its own input (a 384 x 5120 bf16 matvec and the routing kernel each), and the
   chosen experts not in memory are listed like misses. The host reads those of the layers the
