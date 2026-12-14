@@ -4,7 +4,7 @@
 //! `graph_inkling2` (ggml-org/llama.cpp PR 32218, "Inkling 2 DSpark support", `src/models/
 //! dspark.cpp`; transformers does not have it).
 //!
-//! The GGUF conversion comes in two layouts, both read here ([`GgufLayout`]): the pull
+//! The GGUF conversion comes in two layouts, both read here (`GgufLayout`): the pull
 //! request's (unsloth's first upload, now `dspark-Inkling-2-Mini-Q8_0_Old.gguf`), which keeps
 //! the release's tensors (`dspark_fuse`, `dspark_hidden_out`), and the merged converter's
 //! (`conversion/inkling2.py`: unsloth's and AtomicChat's `dspark-Inkling-2-Mini-Q8_0.gguf`),
@@ -106,7 +106,7 @@ impl InkDraftConfig {
     }
 
     /// A llama.cpp `dflash` GGUF of the drafter (its `dspark_fuse` or `blk.0.ctx_mix` tensor
-    /// tells it apart, [`GgufLayout::of`]).
+    /// tells it apart, `GgufLayout::of`).
     pub fn from_header(h: &crate::gguf::Header) -> Result<Self> {
         use crate::gguf::Value;
         let merged = GgufLayout::of(|n| h.tensors.iter().any(|t| t.name == n)) == Some(GgufLayout::Merged);

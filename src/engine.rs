@@ -7020,6 +7020,8 @@ mod tests {
                 o.set("draft_device", "cpu").unwrap();
                 o.set("draft_tokens", "2").unwrap();
                 o.set("draft_p_min", "0").unwrap();
+                // Prompt lookup drafts too, where the reply repeats itself: only the draft file here.
+                o.set("lookup", "off").unwrap();
                 if let Some(d) = draft {
                     o.set("draft", d).unwrap();
                 }
