@@ -657,6 +657,10 @@ pub(crate) struct Plan {
     /// Layers ahead whose experts a cold pass predicts, and whether the pass being encoded does.
     predict: usize,
     pred_on: std::sync::atomic::AtomicBool,
+    /// Whether `predict` was asked for (it then holds whatever the part cache's room), and the
+    /// bytes of the experts a step uses (see [`Self::predicts`]).
+    predict_chosen: bool,
+    step_exp_bytes: u64,
     lock: Mutex<()>,
     id: u64,
     /// Selectors: `retain`, `GPUStartTime`, `GPUEndTime`.
@@ -1241,6 +1245,11 @@ impl Plan {
         // SAFETY: the buffer holds the bytes.
         unsafe { std::ptr::copy_nonoverlapping(c.0.as_ptr(), contents(be, consts), c.0.len()) };
         own.push(consts);
+        // The experts of one step: k of each layer.
+        let step_exp_bytes: u64 = layers
+            .iter()
+            .map(|lp: &LayerPlan| d.k as u64 * lp.exp_mem.first().map_or(0, |e| e.iter().map(|m| m.1 as u64).sum()))
+            .sum();
         let zero = new_buf(be, max_exp.next_multiple_of(16384))?;
         // SAFETY: zeroed (new buffers are, but make it explicit).
         unsafe { std::ptr::write_bytes(contents(be, zero), 0, max_exp) };
@@ -1294,6 +1303,8 @@ impl Plan {
             cold: std::sync::atomic::AtomicBool::new(true),
             predict: crate::gpu::stream_predict(),
             pred_on: std::sync::atomic::AtomicBool::new(false),
+            predict_chosen: crate::gpu::stream_predict_chosen(),
+            step_exp_bytes,
             lock: Mutex::new(()),
             id: PLAN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             s_retain: be.o.sel(c"retain"),
@@ -1518,6 +1529,17 @@ impl Plan {
         ok
     }
 
+    /// Whether a pass that misses experts predicts those of the layers ahead: by default only
+    /// while the part cache has room for a step's experts. Experts read on a prediction enter
+    /// the part cache; into a full one (experts that outgrow it several times, a steady rate of
+    /// misses) each puts another expert out, and most are not used. DeepSeek-V4.1-Flash-1214
+    /// AD-MXFP4, 289 GB of experts over a 63 GB part cache, 96 tokens: 33 experts read ahead a
+    /// step for 25 misses instead of 29, 4.3-4.7 tok/s against 6.0-6.3 without. From an empty
+    /// cache (IQ1_M, 128 cold tokens) predicting cut the misses from 3260 to 1991.
+    fn predicts(&self, hk: &crate::stream::StreamHook) -> bool {
+        self.predict > 0 && (self.predict_chosen || hk.part_cache_room() >= self.step_exp_bytes)
+    }
+
     /// Whether passes of more than one token run here (verification on the device).
     pub(crate) fn multi(&self) -> bool {
         self.multi
@@ -1739,7 +1761,7 @@ impl Plan {
         };
         let mut upto = upto.unwrap_or(chunk.min(nl));
         self.pred_on.store(
-            chunk < nl && hook.is_some() && self.predict > 0,
+            chunk < nl && hook.is_some_and(|hk| self.predicts(hk)),
             std::sync::atomic::Ordering::Relaxed,
         );
         self.take_list(self.off.pred.t(g.s0), nl * PRED_MAX * self.k * TMAX);

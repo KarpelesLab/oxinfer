@@ -582,13 +582,18 @@ impl StreamHook {
     /// reads of their pages not in memory, all in flight at once), for experts a pass is likely
     /// to route to soon: a later [`Self::need_parts`] then waits for reads under way instead of
     /// starting them. Parts in use or cached are skipped; nothing is accounted to the part
-    /// cache. Returns the bytes requested.
+    /// cache. Returns the bytes requested (counted as read from storage).
     pub fn advise_parts(&self, i: usize, ids: &[usize]) -> u64 {
         self.s.advise_parts(self.base + i, ids)
     }
     /// The streamer's settings.
     pub fn options(&self) -> &StreamOptions {
         self.s.options()
+    }
+    /// Bytes of on-demand parts the part cache can still take without putting any out.
+    pub fn part_cache_room(&self) -> u64 {
+        let (used, cap) = self.s.part_cache_usage();
+        cap.saturating_sub(used)
     }
     /// [`Self::enter`] without a guard, for passes that keep several units busy at once (a GPU
     /// pass enters the next layer while the device still reads the last): waits for unit `i`,
@@ -1085,6 +1090,8 @@ impl Streamer {
             sys::advise(&inner.files[s.file], s);
             total += s.len as u64;
         }
+        // (Counted here: a request that follows finds the pages of a read under way present.)
+        inner.c.bytes_read.fetch_add(total, Relaxed);
         total
     }
 

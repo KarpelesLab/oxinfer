@@ -830,6 +830,9 @@ static STREAM_DECODE: AtomicU8 = AtomicU8::new(0);
 /// experts they choose that are not in memory are read with the misses, so the next layers do not
 /// miss them). 0 turns it off; None restores the default (2, or `OXINFER_DS41_PREDICT`, which
 /// overrides any setting). Process-wide, read when a model builds its decode plan; at most 4.
+/// The default predicts only while the streamer's part cache has room for a step's experts: in
+/// a full one every expert read on a prediction puts another out (see
+/// [`stream_predict_chosen`]); a count given here or by the variable predicts always.
 pub fn set_stream_predict(layers: Option<usize>) {
     STREAM_PREDICT.store(layers.map_or(usize::MAX, |n| n.min(STREAM_PREDICT_MAX)), Ordering::Relaxed);
 }
@@ -846,6 +849,13 @@ pub fn stream_predict() -> usize {
         usize::MAX => 2,
         n => n,
     }
+}
+
+/// Whether [`stream_predict`]'s count was asked for ([`set_stream_predict`] with a count, or
+/// `OXINFER_DS41_PREDICT`) rather than the default.
+pub fn stream_predict_chosen() -> bool {
+    STREAM_PREDICT.load(Ordering::Relaxed) != usize::MAX
+        || std::env::var("OXINFER_DS41_PREDICT").is_ok_and(|v| v.trim().parse::<usize>().is_ok())
 }
 
 /// The most layers [`set_stream_predict`] takes.
