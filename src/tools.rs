@@ -1725,17 +1725,17 @@ pub fn run_builtin(call: &ToolCall) -> String {
     match call.name.as_str() {
         "get_current_datetime" => now_string(),
         "calculate" => match call.arguments.get("expression").and_then(|v| v.as_str()) {
-            Some(e) => match calc::eval(e) {
-                Ok(v) => calc::format(v),
-                Err(err) => format!("error: {err}"),
-            },
+            Some(e) => calc::evaluate(e).unwrap_or_else(|err| format!("error: {err}")),
             None => "error: missing argument \"expression\"".into(),
         },
         other => format!("error: unknown tool {other}"),
     }
 }
 
-/// A small arithmetic evaluator for the `calculate` tool.
+/// A small arithmetic evaluator for the `calculate` tool. Integers are exact: an integer
+/// literal and the sum, difference, product, remainder, whole power and exact quotient of
+/// integers are computed in 128 bits ([`evaluate`]); anything else (a fraction, a function, an
+/// inexact division, a result past 128 bits) is an `f64`.
 pub mod calc {
     pub fn format(v: f64) -> String {
         if v.fract() == 0.0 && v.abs() < 1e15 {
@@ -1745,22 +1745,61 @@ pub mod calc {
         }
     }
 
+    /// The value of the expression as an `f64` (rounded when it is an integer past 2^53: see
+    /// [`evaluate`] for the exact digits).
     pub fn eval(s: &str) -> Result<f64, String> {
+        Ok(value(s)?.f())
+    }
+
+    /// The value of the expression as text: every digit of an integer result, else
+    /// [`format`] of the `f64`.
+    pub fn evaluate(s: &str) -> Result<String, String> {
+        Ok(match value(s)? {
+            V::Int(i) => i.to_string(),
+            V::F(f) => format(f),
+        })
+    }
+
+    fn value(s: &str) -> Result<V, String> {
         let toks = lex(s)?;
         let mut p = P { t: &toks, i: 0 };
         let v = p.expr()?;
         if p.i != toks.len() {
             return Err(format!("unexpected {:?}", toks[p.i]));
         }
-        if !v.is_finite() {
+        if !v.f().is_finite() {
             return Err("result is not a finite number".into());
         }
         Ok(v)
     }
 
+    /// A value: an exact integer, or a float.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum V {
+        Int(i128),
+        F(f64),
+    }
+
+    impl V {
+        fn f(self) -> f64 {
+            match self {
+                V::Int(i) => i as f64,
+                V::F(f) => f,
+            }
+        }
+
+        /// `int(a, b)` when both are integers and it has a result, else `float` of the two.
+        fn op(self, o: V, int: impl Fn(i128, i128) -> Option<i128>, float: impl Fn(f64, f64) -> f64) -> V {
+            match (self, o) {
+                (V::Int(a), V::Int(b)) => int(a, b).map_or_else(|| V::F(float(a as f64, b as f64)), V::Int),
+                _ => V::F(float(self.f(), o.f())),
+            }
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq)]
     enum T {
-        Num(f64),
+        Num(V),
         Id(String),
         Op(char),
     }
@@ -1789,7 +1828,12 @@ pub mod calc {
                     }
                 }
                 let txt: String = c[st..i].iter().filter(|&&x| x != '_').collect();
-                out.push(T::Num(txt.parse().map_err(|_| format!("bad number {txt}"))?));
+                // Digits alone are an integer (one past 128 bits is a float).
+                let v = match txt.parse::<i128>() {
+                    Ok(n) if txt.bytes().all(|b| b.is_ascii_digit()) => V::Int(n),
+                    _ => V::F(txt.parse().map_err(|_| format!("bad number {txt}"))?),
+                };
+                out.push(T::Num(v));
             } else if ch.is_alphabetic() {
                 let st = i;
                 while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
@@ -1827,51 +1871,58 @@ pub mod calc {
                 false
             }
         }
-        fn expr(&mut self) -> Result<f64, String> {
+        fn expr(&mut self) -> Result<V, String> {
             let mut v = self.term()?;
             loop {
                 if self.eat('+') {
-                    v += self.term()?;
+                    v = v.op(self.term()?, i128::checked_add, |a, b| a + b);
                 } else if self.eat('-') {
-                    v -= self.term()?;
+                    v = v.op(self.term()?, i128::checked_sub, |a, b| a - b);
                 } else {
                     return Ok(v);
                 }
             }
         }
-        fn term(&mut self) -> Result<f64, String> {
+        fn term(&mut self) -> Result<V, String> {
             let mut v = self.unary()?;
             loop {
                 if self.eat('*') {
-                    v *= self.unary()?;
+                    v = v.op(self.unary()?, i128::checked_mul, |a, b| a * b);
                 } else if self.eat('/') {
-                    v /= self.unary()?;
+                    // An integer when the division is exact.
+                    let exact = |a: i128, b: i128| a.checked_rem(b).filter(|r| *r == 0).and_then(|_| a.checked_div(b));
+                    v = v.op(self.unary()?, exact, |a, b| a / b);
                 } else if self.eat('%') {
-                    v %= self.unary()?;
+                    // (The sign of the dividend, as for floats.)
+                    v = v.op(self.unary()?, i128::checked_rem, |a, b| a % b);
                 } else {
                     return Ok(v);
                 }
             }
         }
-        fn unary(&mut self) -> Result<f64, String> {
+        fn unary(&mut self) -> Result<V, String> {
             if self.eat('-') {
-                return Ok(-self.unary()?);
+                return Ok(match self.unary()? {
+                    V::Int(i) => i.checked_neg().map_or(V::F(-(i as f64)), V::Int),
+                    V::F(f) => V::F(-f),
+                });
             }
             if self.eat('+') {
                 return self.unary();
             }
             self.power()
         }
-        fn power(&mut self) -> Result<f64, String> {
+        fn power(&mut self) -> Result<V, String> {
             let base = self.atom()?;
             if self.eat('^') {
                 // Right-associative, and binds tighter than a leading minus on its exponent.
                 let e = self.unary()?;
-                return Ok(base.powf(e));
+                let whole = |a: i128, b: i128| a.checked_pow(u32::try_from(b).ok()?);
+                return Ok(base.op(e, whole, f64::powf));
             }
             Ok(base)
         }
-        fn atom(&mut self) -> Result<f64, String> {
+        fn atom(&mut self) -> Result<V, String> {
             match self.peek().cloned() {
                 Some(T::Num(n)) => {
                     self.i += 1;
@@ -1888,12 +1939,20 @@ pub mod calc {
                 Some(T::Id(id)) => {
                     self.i += 1;
                     match id.as_str() {
-                        "pi" => return Ok(std::f64::consts::PI),
-                        "e" => return Ok(std::f64::consts::E),
+                        "pi" => return Ok(V::F(std::f64::consts::PI)),
+                        "e" => return Ok(V::F(std::f64::consts::E)),
                         _ => {}
                     }
                     let arg = self.atom()?;
-                    Ok(match id.as_str() {
+                    // (An integer rounds to itself.)
+                    if let (V::Int(i), "abs" | "floor" | "ceil" | "round") = (arg, id.as_str()) {
+                        return Ok(match id.as_str() {
+                            "abs" => i.checked_abs().map_or(V::F((i as f64).abs()), V::Int),
+                            _ => arg,
+                        });
+                    }
+                    let arg = arg.f();
+                    Ok(V::F(match id.as_str() {
                         "sqrt" => arg.sqrt(),
                         "sin" => arg.sin(),
                         "cos" => arg.cos(),
@@ -1906,7 +1965,7 @@ pub mod calc {
                         "ceil" => arg.ceil(),
                         "round" => arg.round(),
                         other => return Err(format!("unknown function {other}")),
-                    })
+                    }))
                 }
                 other => Err(format!("unexpected {other:?}")),
             }
@@ -2046,5 +2105,36 @@ mod tests {
         assert!((calc::eval("sqrt(2) * sqrt 2").unwrap() - 2.0).abs() < 1e-12);
         assert_eq!(calc::format(calc::eval("10 % 4 + 1_000").unwrap()), "1002");
         assert!(calc::eval("1 +").is_err());
+    }
+
+    /// Integer arithmetic is exact past the 53 bits of an `f64`; what is no integer is a float.
+    #[test]
+    fn calculator_integers_are_exact() {
+        let run = |e: &str| run_builtin(&ToolCall::new("calculate", json!({ "expression": e }).as_object().unwrap().clone()));
+        assert_eq!(run("987654321 * 123456789"), "121932631112635269");
+        assert_eq!(run("987654321 × 123456789 - 1"), "121932631112635268");
+        assert_eq!(run("-(2^100) + 1"), "-1267650600228229401496703205375");
+        assert_eq!(run("2^64 * 2^62"), "85070591730234615865843651857942052864");
+        assert_eq!(run("121932631112635269 / 123456789"), "987654321");
+        assert_eq!(run("(10^30 + 7) % 10^9"), "7");
+        assert_eq!(run("-7 % 3"), "-1");
+        assert_eq!(run("abs(-9007199254740993) + round 2 - floor(1) + ceil 0"), "9007199254740994");
+        assert_eq!(run("12345678901234567890123 - 12345678901234567890000"), "123");
+        // Inexact division, fractions, functions and exponents that are no whole number: floats.
+        assert_eq!(run("7 / 2"), "3.5");
+        assert_eq!(run("1 / 3"), (1.0f64 / 3.0).to_string());
+        assert_eq!(run("2 ^ -1"), "0.5");
+        assert_eq!(run("2 ^ 0.5 * 2 ^ 0.5"), calc::format(2f64.powf(0.5) * 2f64.powf(0.5)));
+        assert_eq!(run("1.5 * 2"), "3");
+        assert_eq!(run("1e3 + 1"), "1001");
+        assert_eq!(run("sqrt 16"), "4");
+        // Past 128 bits: a float, as before.
+        assert_eq!(run("2^127"), calc::format(2f64.powi(127)));
+        assert_eq!(run("2^126 * 4 / 4"), calc::format(2f64.powi(126)));
+        assert_eq!(run("340282366920938463463374607431768211456 + 0"), calc::format(2f64.powi(128)));
+        assert_eq!(run("1 / 0"), "error: result is not a finite number");
+        assert_eq!(run("5 % 0"), "error: result is not a finite number");
+        assert_eq!(run("2 ^ 5000"), "error: result is not a finite number");
+        assert_eq!(calc::eval("987654321 * 123456789").unwrap(), 121932631112635269i64 as f64);
     }
 }
