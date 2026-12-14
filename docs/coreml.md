@@ -41,6 +41,13 @@ same greedy tokens, and bit-identical logits where the model has them:
 | anemll-Qwen-Qwen2.5-0.5B-Instruct-ctx2048-monolithic_0.3.5 | monolithic | 300 tokens, logits identical, both prefill modes |
 | anemll-google-gemma-3-270m-it-ctx512-monolithic_0.3.5 | monolithic, argmax | 250 tokens, both prefill modes |
 
+The runner tokenizes its prompts in the chat format's parts (`chat::Prompt`, as the other
+paths do since DeepSeek V4.1). Run on the Qwen3-0.6B package (Mac Studio M3 Ultra, Neural
+Engine and `--coreml-units cpu`), with the build before that change and the one after: a
+prompt, `--think`, `--system`, a prompt that spells `<|im_end|>` and `<think>`, `--raw`, and
+a `--chat` of three turns give the same prompt ids and the same greedy tokens (9 prompts, 281
+generated tokens; the two builds' outputs are byte-identical).
+
 Prefill modes: full batches (64 tokens) go through the `prefill` functions and the rest through
 `infer`, token by token, as in ANEMLL. `auto` does this only when `meta.yaml` declares
 `prefill_dynamic_slice` or `update_mask_prefill` and otherwise feeds every token through `infer`, as
