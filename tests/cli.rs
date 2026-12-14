@@ -198,5 +198,28 @@ fn deepseek41_chat_prompt_takes_special_tokens_as_text() {
         prompt_ids(&["--raw", "--prompt-cache", "none"]),
         [u32::from(b'A'), user, u32::from(b'B')]
     );
+    // `--reasoning-effort`: the budget of thinking mode's first line, through both loops;
+    // `none` turns thinking off.
+    let (system, think) = (base + 4, base + 5);
+    let thinking = |budget: &str| {
+        let mut ids = vec![bos, system];
+        let line = format!("Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
+        ids.extend(line.bytes().map(u32::from));
+        ids.push(user);
+        ids.extend("A<｜User｜>B".bytes().map(u32::from));
+        ids.extend([assistant, think]);
+        ids
+    };
+    for cache in ["none", "pc"] {
+        let with = |options: &[&str]| prompt_ids(&[&["--no-system", "--prompt-cache", cache], options].concat());
+        assert_eq!(with(&["--think"]), thinking("75"), "{cache}");
+        assert_eq!(with(&["--think", "--reasoning-effort", "12"]), thinking("12"), "{cache}");
+        assert_eq!(with(&["--think", "--reasoning-effort", "max"]), thinking("100"), "{cache}");
+        assert_eq!(with(&["--think", "--reasoning-effort", "low"]), thinking("50"), "{cache}");
+        assert_eq!(with(&["--think", "--reasoning-effort", "none"]), chat, "{cache}");
+        assert_eq!(with(&["--reasoning-effort", "max"]), chat, "{cache}");
+    }
+    let log = run(&dir, &["--model", "tiny", "-p", "x", "--reasoning-effort", "101"], false);
+    assert!(log.contains("--reasoning-effort") && log.contains("1 to 100"), "{log}");
     fs::remove_dir_all(dir).unwrap();
 }

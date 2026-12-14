@@ -143,6 +143,8 @@ impl Voice {
             None => default_system(o.mode, o.voice.as_deref())?,
         };
         let fmt = Lfm3Chat;
+        // (The rendered text is tokenized as one string.)
+        crate::chat::expect_text_prompts(&fmt)?;
         let mut text = fmt.conversation_start(Some(system.as_str()).filter(|s| !s.is_empty()), false);
         text.push_str(&fmt.user_turn(&format!("{mm_text}{user}"), false));
         let mut ids = tok

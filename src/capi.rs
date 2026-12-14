@@ -248,6 +248,15 @@ pub unsafe extern "C" fn oxi_engine_set(e: *mut OxiEngine, key: *const c_char, v
                 }
             }
             "think" => g.config_mut().think = num("0 or 1")? != 0.0,
+            "reasoning_effort" => {
+                g.config_mut().reasoning_effort = match value {
+                    None | Some("") => None,
+                    Some(e) => Some(e.parse().map_err(|e: String| anyhow!(e))?),
+                };
+                if crate::chat::ReasoningEffort::is_none(v) {
+                    g.config_mut().think = false;
+                }
+            }
             "max_tokens" => g.config_mut().max_tokens = num("a count")? as usize,
             "response_format" => {
                 g.config_mut().response_format = match value {
@@ -264,7 +273,7 @@ pub unsafe extern "C" fn oxi_engine_set(e: *mut OxiEngine, key: *const c_char, v
             "min_p" => s.min_p = num("a number")? as f32,
             "no_repeat_ngram" | "no_repeat_ngram_size" => g.config_mut().no_repeat_ngram = num("a count")? as usize,
             _ => bail!(
-                "unknown setting {key:?} (system, think, max_tokens, response_format, temperature, top_k, top_p, min_p, seed, repetition_penalty, no_repeat_ngram)"
+                "unknown setting {key:?} (system, think, reasoning_effort, max_tokens, response_format, temperature, top_k, top_p, min_p, seed, repetition_penalty, no_repeat_ngram)"
             ),
         }
         if s != g.sampling() {

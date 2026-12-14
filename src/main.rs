@@ -83,6 +83,9 @@ struct Args {
     tools: bool,
     print_prompt: bool,
     think: bool,
+    /// `--reasoning-effort`, and whether it was `none` (thinking off).
+    reasoning_effort: Option<chat::ReasoningEffort>,
+    reasoning_none: bool,
     raw: bool,
     chat: bool,
     max_tokens: usize,
@@ -321,6 +324,9 @@ fn usage() -> ! {
          \x20 --tools              let the model call built-in tools (date and time, calculator)\n\
          \x20 --print-prompt       print the formatted prompt and exit\n\
          \x20 --think              enable thinking mode\n\
+         \x20 --reasoning-effort V with --think: how thoroughly to reason, for the models whose prompt\n\
+         \x20                      says it (DeepSeek V4.1: 1-100, low, high (default) or max; DeepSeek\n\
+         \x20                      V4: max); none turns thinking off\n\
          \x20 --raw                no chat template (prompt is fed as-is, with <bos> for Gemma)\n\
          \x20 --max-tokens N       max new tokens (default 1024)\n\
          \x20 --temp F             temperature, 0 = greedy (default 0)\n\
@@ -827,6 +833,8 @@ fn parse_args() -> Result<Args> {
         tools: false,
         print_prompt: false,
         think: false,
+        reasoning_effort: None,
+        reasoning_none: false,
         raw: false,
         chat: false,
         max_tokens: 1024,
@@ -1013,6 +1021,11 @@ fn parse_args() -> Result<Args> {
             "--tools" => a.tools = true,
             "--print-prompt" => a.print_prompt = true,
             "--think" => a.think = true,
+            "--reasoning-effort" => {
+                let v = val()?;
+                a.reasoning_none = chat::ReasoningEffort::is_none(&v);
+                a.reasoning_effort = Some(v.parse().map_err(|e: String| anyhow::anyhow!("--reasoning-effort: {e}"))?);
+            }
             "--raw" => a.raw = true,
             "--chat" => a.chat = true,
             "--max-tokens" | "-n" => {
@@ -1381,7 +1394,22 @@ fn parse_args() -> Result<Args> {
             None => usage(),
         }
     }
+    if a.reasoning_none {
+        a.think = false;
+    }
     Ok(a)
+}
+
+/// The start of a conversation through its first user message and the generation prompt
+/// ([`ChatFormat::first_turn_prompt`]), with `--reasoning-effort` for the formats that write
+/// one (they render the conversation of that one message).
+fn first_turn_prompt(fmt: &dyn ChatFormat, args: &Args, tools: &[oxinfer::tools::ToolSpec], content: &chat::Prompt) -> chat::Prompt {
+    let system = system_prompt(args);
+    let turns = [chat::Turn::User(content.clone())];
+    let mut conv = chat::Conversation::new(&turns);
+    (conv.system, conv.tools, conv.think, conv.effort) = (system.as_deref(), tools, args.think, args.reasoning_effort);
+    fmt.conversation_prompt(&conv)
+        .unwrap_or_else(|| fmt.first_turn_prompt(system.as_deref(), args.think, tools, content))
 }
 
 fn default_threads() -> usize {
@@ -2051,6 +2079,7 @@ fn run_session(args: &Args) -> Result<()> {
     };
     c.tools = tool_specs(args);
     c.think = args.think;
+    c.reasoning_effort = args.reasoning_effort;
     c.max_tokens = args.max_tokens;
     c.no_repeat_ngram = args.no_repeat_ngram;
     e.set_sampling({
@@ -2799,12 +2828,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
             }
             let text = if first {
                 first = false;
-                fmt.first_turn_prompt(
-                    system_prompt(args).as_deref(),
-                    args.think,
-                    &tool_specs(args),
-                    &chat::Prompt::user(&mm_text, line),
-                )
+                first_turn_prompt(fmt, args, &tool_specs(args), &chat::Prompt::user(&mm_text, line))
             } else {
                 fmt.end_of_model_turn_prompt()
                     .with(&fmt.user_turn_prompt(&chat::Prompt::literal(line), args.think))
@@ -2860,7 +2884,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
         chat::Prompt::template(format!("{mm_text}{prompt}"))
     } else {
         let content = chat::Prompt::user(&mm_text, &prompt);
-        fmt.first_turn_prompt(system_prompt(args).as_deref(), args.think, &tool_specs(args), &content)
+        first_turn_prompt(fmt, args, &tool_specs(args), &content)
     };
     if args.print_prompt {
         print!("{text}");
@@ -4254,10 +4278,6 @@ fn run_qwen_mtp(
     if args.tools || args.dump_logits.is_some() || args.print_prompt {
         bail!("--mtp does not combine with --tools, --dump-logits or --print-prompt");
     }
-    let encode = |text: &str| -> Result<Vec<u32>> {
-        let enc = tok.encode(text, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
-        Ok(enc.get_ids().to_vec())
-    };
     let opts = {
         let mut v = MtpOptions::default();
         v.draft_tokens = default_draft_tokens(args);
@@ -4299,8 +4319,9 @@ fn run_qwen_mtp(
         );
     }
     let chunk = args.prefill_chunk.unwrap_or(256);
-    let mut turn = |dec: &mut MtpDecoder, text: &str| -> Result<()> {
-        let ids = encode(text)?;
+    // (The prompt in parts: a format that marks its control tokens is tokenized as it says.)
+    let mut turn = |dec: &mut MtpDecoder, text: &chat::Prompt| -> Result<()> {
+        let ids = text.encode(tok)?;
         if ids.is_empty() {
             bail!("empty prompt");
         }
@@ -4399,11 +4420,10 @@ fn run_qwen_mtp(
                 s
             }
         };
-        let prompt = format!("{mm_text}{prompt}");
         let text = if args.raw {
-            prompt
+            chat::Prompt::template(format!("{mm_text}{prompt}"))
         } else {
-            fmt.first_turn(system_prompt(args).as_deref(), args.think, &[], &prompt)
+            first_turn_prompt(fmt, args, &[], &chat::Prompt::user(&mm_text, &prompt))
         };
         return turn(&mut dec, &text);
     }
@@ -4421,9 +4441,10 @@ fn run_qwen_mtp(
         }
         let text = if first {
             first = false;
-            fmt.first_turn(system_prompt(args).as_deref(), args.think, &[], &format!("{mm_text}{line}"))
+            first_turn_prompt(fmt, args, &[], &chat::Prompt::user(&mm_text, line))
         } else {
-            fmt.end_of_model_turn() + &fmt.user_turn(line, args.think)
+            fmt.end_of_model_turn_prompt()
+                .with(&fmt.user_turn_prompt(&chat::Prompt::literal(line), args.think))
         };
         turn(&mut dec, &text)?;
     }
@@ -4592,7 +4613,7 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
             chat::Prompt::template(format!("{mm_text}{prompt}"))
         } else {
             let content = chat::Prompt::user(&mm_text, &prompt);
-            fmt.first_turn_prompt(system_prompt(args).as_deref(), args.think, &[], &content)
+            first_turn_prompt(fmt, args, &[], &content)
         };
         return turn(&mut dec, &text);
     }
@@ -4611,7 +4632,7 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
         let text = if first {
             first = false;
             let content = chat::Prompt::user(&mm_text, line);
-            fmt.first_turn_prompt(system_prompt(args).as_deref(), args.think, &[], &content)
+            first_turn_prompt(fmt, args, &[], &content)
         } else {
             fmt.end_of_model_turn_prompt()
                 .with(&fmt.user_turn_prompt(&chat::Prompt::literal(line), args.think))
@@ -4699,6 +4720,8 @@ fn run_gemma_loaded(args: &Args, model: &Model, files: &safetensors::ModelFiles,
         return run_text(args, model, &tok, &eos, &chat::Gemma3Chat, Default::default());
     }
     let fmt = chat::GemmaChat::for_model(&args.model);
+    // (This runner tokenizes the rendered text as one string.)
+    chat::expect_text_prompts(fmt)?;
     let eos = chat::with_turn_end(fmt, &tok, eos);
     eprintln!(
         "[loaded {} layers, hidden {}, {:.1} GB checkpoint ({}), {:?} weights streaming {:.2} GB/token, {} threads, {:.2}s]",

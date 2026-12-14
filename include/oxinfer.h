@@ -240,6 +240,9 @@ void oxi_engine_free(OxiEngine *engine);
  *                weekday and time zone, not the time of day; a conversation keeps the one of
  *                its first turn), "" = none
  *   think        0|1 thinking mode
+ *   reasoning_effort  with think, for the models whose prompt says it: DeepSeek V4.1 a number
+ *                from 1 to 100, "low" (50), "high" (75, the default) or "max" (100); DeepSeek V4
+ *                "max"; "none" also turns think off; NULL or "" = the model's default
  *   max_tokens   max tokens per reply (default 1024)
  *   response_format  constrained decoding of the answer (thinking stays free): "json_object"
  *                (any JSON object), or OpenAI's response_format object as JSON,
@@ -253,8 +256,8 @@ void oxi_engine_free(OxiEngine *engine);
  *   repetition_penalty  1 = off (default); > 1 penalizes tokens already generated
  *   no_repeat_ngram  0 = off (default); N: no N tokens twice in the context, the prompt
  *                included (transformers' no_repeat_ngram_size; also "no_repeat_ngram_size")
- * system and think shape the start of a conversation: set them before the first message or
- * call oxi_engine_reset(). Returns 0 or -1. */
+ * system, think and reasoning_effort shape the start of a conversation: set them before the
+ * first message or call oxi_engine_reset(). Returns 0 or -1. */
 int oxi_engine_set(OxiEngine *engine, const char *key, const char *value);
 
 /* Sends a user message and streams the reply to `cb` (may be NULL). Blocks until the reply ends.
@@ -290,8 +293,12 @@ int oxi_engine_complete(OxiEngine *engine, const char *text, oxi_token_fn cb, vo
  *    "media": {...},                          (user messages: attachments, the format of
  *                                              oxi_engine_send_media)
  *    "tool_calls": [{"name": "...", "arguments": {...}}],   (assistant: the calls it made)
- *    "name": "..."}                           (tool: the tool whose result this is)
- * System messages are the system prompt (else the `system` setting); the conversation replaces
+ *    "name": "...",                           (tool: the tool whose result this is)
+ *    "call": 0,                               (tool: the index of the call it answers)
+ *    "reasoning_content": "..."}              (assistant: the reply's reasoning; DeepSeek V4 /
+ *                                              V4.1 write it for the turns that keep theirs)
+ * System messages are the system prompt (else the `system` setting; DeepSeek V4.1 writes one
+ * that stands among the other messages where it stands); the conversation replaces
  * the engine's, and when it extends the previous call's (that conversation, its reply and new
  * messages) only the new tokens are fed. For tool definitions and the calls of the reply, use
  * the server's chat completions (oxi_server_handle). Returns as oxi_engine_send. */

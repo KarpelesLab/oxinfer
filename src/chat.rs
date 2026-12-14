@@ -154,6 +154,23 @@ impl<'a> Conversation<'a> {
     }
 }
 
+/// Whether `fmt` gives its prompts in marked parts ([`Prompt::is_marked`]: DeepSeek V4.1), so
+/// that their ids are not those of the rendered text tokenized as one string.
+pub fn marks_its_prompts(fmt: &dyn ChatFormat) -> bool {
+    fmt.first_turn_prompt(Some(""), true, &[], &Prompt::literal("x")).is_marked()
+}
+
+/// For code that tokenizes the text of [`ChatFormat::first_turn`], [`ChatFormat::user_turn`]
+/// and the other methods that give text: fails for a format that marks its prompts, whose
+/// control tokens such code would also find in what the user wrote. Such code should call the
+/// `*_prompt` methods and [`Prompt::encode`].
+pub fn expect_text_prompts(fmt: &dyn ChatFormat) -> anyhow::Result<()> {
+    if marks_its_prompts(fmt) {
+        anyhow::bail!("this model's chat format marks its control tokens: its prompts cannot be tokenized as plain text here");
+    }
+    Ok(())
+}
+
 /// Chat formatting for a model family.
 pub trait ChatFormat {
     fn conversation_start(&self, system: Option<&str>, think: bool) -> String;
@@ -2982,6 +2999,27 @@ mod tests {
             .collect()
     }
 
+    /// The calls of the fixture's past replies come back from what the format writes for
+    /// them (arrays, objects, floats, non-ASCII text): the parser reads what the model writes.
+    /// Returns the calls checked. (But for the replies that spell the DSML token in their text
+    /// or arguments, which no parser of text can tell from the markup.)
+    fn calls_round_trip(f: &dyn ChatFormat, c: &serde_json::Value) -> usize {
+        let mut n = 0;
+        for m in c["messages"].as_array().unwrap() {
+            let calls: Vec<ToolCall> = match m.get("tool_calls") {
+                Some(t) if !m.to_string().contains("DSML") => serde_json::from_value(t.clone()).unwrap(),
+                _ => continue,
+            };
+            if calls.is_empty() {
+                continue;
+            }
+            let text = f.assistant_text_after(m["content"].as_str().unwrap(), &calls, true);
+            assert_eq!(f.parse_tool_calls(&text), calls, "{}", c["name"]);
+            n += calls.len();
+        }
+        n
+    }
+
     fn fixture_effort(c: &serde_json::Value) -> Option<ReasoningEffort> {
         match &c["effort"] {
             serde_json::Value::Null => None,
@@ -3113,7 +3151,7 @@ mod tests {
             s.into_iter().map(|[a, b]| a..b).collect()
         };
         let whole = |text: &str| tok.encode(text, false).unwrap().get_ids().to_vec();
-        let (mut cases, mut marked, mut tokens) = (0, 0, 0);
+        let (mut cases, mut marked, mut tokens, mut calls) = (0, 0, 0, 0);
         for c in fixture["cases"].as_array().unwrap() {
             let name = &c["name"];
             let p = deepseek_case(&DeepSeek41Chat, c);
@@ -3122,6 +3160,7 @@ mod tests {
             if c["pieces"].as_bool().unwrap() {
                 assert_eq!(deepseek_case_by_turn(&DeepSeek41Chat, c), p, "{name}");
             }
+            calls += calls_round_trip(&DeepSeek41Chat, c);
             assert_eq!(p.control_spans(), spans(&c["spans"]), "{name}");
             let want = ids(&c[key]);
             assert_eq!(p.encode(tok).unwrap(), want, "{name}");
@@ -3150,6 +3189,7 @@ mod tests {
             cases += 1;
             tokens += want.len();
         }
+        assert_eq!(calls, 25);
         (cases, marked, tokens)
     }
 
@@ -3216,7 +3256,7 @@ mod tests {
     #[test]
     fn deepseek4_text_matches_encoder() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/data/deepseek41_tokens.json")).unwrap();
-        let (mut cases, mut by_turn) = (0, 0);
+        let (mut cases, mut by_turn, mut calls) = (0, 0, 0);
         for c in fixture["v4"].as_array().unwrap() {
             let name = &c["name"];
             let p = deepseek_case(&DeepSeekChat, c);
@@ -3226,9 +3266,10 @@ mod tests {
                 assert_eq!(deepseek_case_by_turn(&DeepSeekChat, c), p, "{name}");
                 by_turn += 1;
             }
+            calls += calls_round_trip(&DeepSeekChat, c);
             cases += 1;
         }
-        assert_eq!((cases, by_turn), (38, 18));
+        assert_eq!((cases, by_turn, calls), (38, 18, 12));
     }
 
     /// With the checkpoint's own tokenizer: `$OXINFER_DS41_TOKENIZER` is its `tokenizer.json`,
@@ -3245,6 +3286,34 @@ mod tests {
         };
         let (cases, marked, tokens) = deepseek41_against_encoder(&tok, "ids");
         eprintln!("{cases} prompts ({marked} with special tokens spelled in their text), {tokens} tokens the same");
+    }
+
+    /// The runners that tokenize rendered text (the Gemma runner, LFM3-Omni, Nemotron ASR) have
+    /// formats that do not mark their prompts; [`expect_text_prompts`] refuses the one that does.
+    #[test]
+    fn text_runners_have_text_formats() {
+        let minimax = MiniMaxChat::for_template(None);
+        let text: [&dyn ChatFormat; 12] = [
+            &GemmaChat,
+            &GemmaChatLarge,
+            &Gemma3Chat,
+            &Lfm3Chat,
+            &NemotronChat,
+            &QWEN,
+            &QWEN3,
+            &Llama3Chat,
+            &MistralChat,
+            &DeepSeekChat,
+            &KimiChat,
+            &minimax,
+        ];
+        for f in text {
+            assert!(!marks_its_prompts(f));
+            expect_text_prompts(f).unwrap();
+        }
+        assert!(marks_its_prompts(&DeepSeek41Chat));
+        let e = expect_text_prompts(&DeepSeek41Chat).unwrap_err().to_string();
+        assert!(e.contains("marks its control tokens"), "{e}");
     }
 
     /// Formats that do not mark their parts: the `*_prompt` methods give the rendered text as

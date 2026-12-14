@@ -85,6 +85,8 @@ pub fn run(args: &Args) -> Result<()> {
         oxinfer::mm::prepare(&crate::mm_request(args), &files, model.cfg.hidden_size)?
     };
     let fmt = Lfm3Chat;
+    // (The rendered text is tokenized as one string.)
+    oxinfer::chat::expect_text_prompts(&fmt)?;
     let mut text = fmt.conversation_start(Some(&system).filter(|s| !s.is_empty()).map(|s| s.as_str()), false);
     text.push_str(&fmt.user_turn(&format!("{mm_text}{user}"), false));
     if args.print_prompt {

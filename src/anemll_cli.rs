@@ -5,7 +5,7 @@
 use crate::{Args, Printer, report, system_prompt};
 use anyhow::{Context, Result, bail};
 use oxinfer::anemll::{AnemllModel, Meta, Next, Options, PrefillMode};
-use oxinfer::chat::ChatFormat;
+use oxinfer::chat::{ChatFormat, Prompt};
 use oxinfer::coreml::ComputeUnits;
 use oxinfer::sampler::Sampler;
 use oxinfer::tokenizer::Tokenizer;
@@ -88,15 +88,13 @@ pub fn run(args: &Args) -> Result<()> {
     let meta = Meta::load(&args.model)?;
     let tok = meta.tokenizer()?;
     let fmt = meta.chat_format()?;
-    let encode = |text: &str| -> Result<Vec<u32>> {
-        let enc = tok.encode(text, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
-        Ok(enc.get_ids().to_vec())
-    };
+    // (Prompts in parts: a format that marks its control tokens is tokenized as it says.)
+    let encode = |prompt: &Prompt| prompt.encode(&tok);
     let first_prompt = |prompt: &str| {
         if args.raw {
-            prompt.to_string()
+            Prompt::template(prompt)
         } else {
-            fmt.first_turn(system_prompt(args).as_deref(), args.think, &[], prompt)
+            fmt.first_turn_prompt(system_prompt(args).as_deref(), args.think, &[], &Prompt::literal(prompt))
         }
     };
     let prompt = if args.chat {
@@ -193,7 +191,8 @@ pub fn run(args: &Args) -> Result<()> {
                 first = false;
                 first_prompt(line)
             } else {
-                fmt.end_of_model_turn() + &fmt.user_turn(line, args.think)
+                fmt.end_of_model_turn_prompt()
+                    .with(&fmt.user_turn_prompt(&Prompt::literal(line), args.think))
             };
             let ids = encode(&text)?;
             if args.show_tokens {
