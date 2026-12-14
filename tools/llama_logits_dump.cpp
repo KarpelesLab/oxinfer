@@ -3,6 +3,9 @@
 // Feeds the token ids (whitespace separated) as one batch, then generates N_GEN tokens greedily
 // one at a time. Writes, per step (the prompt's last position, then each generated token), the
 // full f32 output row; prints the chosen ids.
+// LGDUMP_NO_REPACK=1 in the environment: no weight repacking (llama.cpp's --no-repack). The CPU
+// backend otherwise copies every Q4_0, Q8_0 and MXFP4 matrix into its own memory at load, the
+// whole checkpoint for a file of those types: needed for one larger than the machine's memory.
 #include "llama.h"
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +35,7 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
+    if (getenv("LGDUMP_NO_REPACK")) mp.use_extra_bufts = false;
     llama_model * model = llama_model_load_from_file(path, mp);
     if (!model) { fprintf(stderr, "load failed\n"); return 1; }
     auto cp = llama_context_default_params();
