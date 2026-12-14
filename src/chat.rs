@@ -3231,12 +3231,18 @@ mod tests {
         assert_eq!((cases, by_turn), (38, 18));
     }
 
-    /// With the checkpoint's own tokenizer: `$OXINFER_DS41_TOKENIZER` is its `tokenizer.json`.
+    /// With the checkpoint's own tokenizer: `$OXINFER_DS41_TOKENIZER` is its `tokenizer.json`,
+    /// or a GGUF file of the model, whose tokenizer is rebuilt from the header as the loader
+    /// does ([`crate::engine::load_tokenizer`]).
     #[test]
-    #[ignore = "needs DeepSeek-V4.1-Flash's tokenizer.json"]
+    #[ignore = "needs DeepSeek-V4.1-Flash's tokenizer.json or a GGUF file of it"]
     fn deepseek41_tokens_match_encoder_real_tokenizer() {
-        let path = std::env::var("OXINFER_DS41_TOKENIZER").expect("OXINFER_DS41_TOKENIZER=tokenizer.json");
-        let tok = crate::tokenizer::Tokenizer::from_file(path).unwrap();
+        let path = std::env::var("OXINFER_DS41_TOKENIZER").expect("OXINFER_DS41_TOKENIZER=tokenizer.json or MODEL.gguf");
+        let path = std::path::Path::new(&path);
+        let tok = match crate::gguf::is_gguf(path) {
+            true => crate::engine::load_tokenizer(path).unwrap(),
+            false => crate::tokenizer::Tokenizer::from_file(path).unwrap(),
+        };
         let (cases, marked, tokens) = deepseek41_against_encoder(&tok, "ids");
         eprintln!("{cases} prompts ({marked} with special tokens spelled in their text), {tokens} tokens the same");
     }
