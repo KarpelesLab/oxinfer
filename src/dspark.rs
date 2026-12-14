@@ -1069,7 +1069,12 @@ fn is_quant_tag(p: &str) -> bool {
 /// folder's (`org--name` in the download cache, a converted copy's `name-oxinfer-q4`, a GGUF
 /// repository's `name-GGUF`) and, for a GGUF file, its file name up to the quantization.
 pub(crate) fn model_names(model: &Path) -> Vec<String> {
-    let gguf = crate::gguf::is_gguf(model);
+    model_names_of(model, crate::gguf::is_gguf(model))
+}
+
+/// [`model_names`] of a path that is (`gguf`) or is not a GGUF file, without reading it: also
+/// for a file not fetched yet.
+fn model_names_of(model: &Path, gguf: bool) -> Vec<String> {
     let mut v = Vec::new();
     let folder = if gguf { model.parent() } else { Some(model) };
     if let Some(n) = folder.and_then(Path::file_name).and_then(|n| n.to_str()) {
@@ -1096,7 +1101,11 @@ pub fn known_drafts(model: &Path) -> Vec<(&'static str, bool)> {
 
 /// [`known_drafts`] with when each is a default.
 fn known_drafts_by(model: &Path) -> Vec<(&'static str, ByDefault)> {
-    let names = model_names(model);
+    known_drafts_named(&model_names(model))
+}
+
+/// The [`KNOWN`] drafts of a model of these names ([`model_names`]), the default ones first.
+fn known_drafts_named(names: &[String]) -> Vec<(&'static str, ByDefault)> {
     let mut v: Vec<(&'static str, ByDefault)> = KNOWN
         .iter()
         .filter(|(t, _, _)| {
@@ -1146,9 +1155,9 @@ fn find_draft(model: &Path, fast: bool) -> Option<(PathBuf, bool)> {
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
-                let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-                let named = n.starts_with("dspark") && (n.ends_with(".gguf") || p.is_dir());
-                (named || n.ends_with("-dspark.gguf")) && is_draft(p)
+                let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let folder = n.to_ascii_lowercase().starts_with("dspark") && p.is_dir();
+                (folder || crate::gguf::is_dspark_name(n)) && is_draft(p)
             })
             .collect();
         v.sort();
@@ -1183,6 +1192,53 @@ fn find_draft(model: &Path, fast: bool) -> Option<(PathBuf, bool)> {
     known
         .iter()
         .find_map(|&(d, def)| draft_in(&cache.join(d.replace('/', "--"))).map(|p| (p, def)))
+}
+
+/// Which of a GGUF repository's own draft files (`dspark*.gguf`, `*-DSpark.gguf`: the names
+/// [`draft_for`] finds beside a model) a fetch of `org/name:QUANT` brings along
+/// (`crate::hf::resolve_for`, `crate::engine::resolve_model_for`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Fetch {
+    /// None: the model alone (`draft=none`, a given draft, MTP, or a file that is not a model
+    /// to generate with).
+    None,
+    /// The draft the model then uses when none is asked for ([`default_draft`]), if the
+    /// repository has it.
+    #[default]
+    Default,
+    /// The repository's draft beside the model whether it is a default or not (`draft=auto`).
+    Any,
+}
+
+impl Fetch {
+    /// What a load with these `draft` ([`crate::engine::EngineOptions::draft`]) and `mtp`
+    /// options brings: the default draft when no draft is named, the repository's with `auto`,
+    /// none with `none`, a draft given by path or repo id, or MTP.
+    pub fn for_options(draft: Option<&str>, mtp: bool) -> Fetch {
+        match draft {
+            _ if mtp => Fetch::None,
+            None => Fetch::Default,
+            Some("auto") => Fetch::Any,
+            Some(_) => Fetch::None,
+        }
+    }
+}
+
+/// Whether the draft file `draft` of GGUF repository `repo` is one its model `model` (the path
+/// the model has once fetched: the repository's cache folder and the file's path in it) uses
+/// by default, told from the names alone, before any file is there. [`find_draft`] reads the
+/// draft's header for this (a Mistral Large 4 or DeepSeek V4 / V4.1 draft is a default); here
+/// those two families are known by a name saying so (the draft's, the model's or the
+/// repository's), and a model with a default [`KNOWN`] draft as there.
+#[cfg(feature = "hf")]
+pub(crate) fn default_by_name(repo: &str, model: &Path, draft: &str) -> bool {
+    let file = model.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let named = [repo, file, draft].iter().any(|n| {
+        let n = n.to_ascii_lowercase();
+        n.contains("mistral-large-4") || n.contains("deepseek-v4")
+    });
+    named || known_drafts_named(&model_names_of(model, true)).iter().any(|d| d.1.applies(true))
 }
 
 /// The DSpark draft beside `model` (see `find_draft`), if any: what `draft=auto` uses before

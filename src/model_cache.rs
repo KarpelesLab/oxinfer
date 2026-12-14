@@ -115,7 +115,9 @@ pub const PICK_QUANT: &str = "holds GGUF files";
 pub fn pick_quant_message(repo: &str, files: &[&str]) -> String {
     let sidecar = |f: &str| {
         let base = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
-        ["mtp-", "dflash-", "dspark-", "mmproj"].iter().any(|p| base.starts_with(p)) || crate::gguf::is_ngram_name(&base)
+        ["mtp-", "dflash-", "mmproj"].iter().any(|p| base.starts_with(p))
+            || crate::gguf::is_dspark_name(&base)
+            || crate::gguf::is_ngram_name(&base)
     };
     let mut quants: Vec<String> = Vec::new();
     let mut unnamed: Vec<&str> = Vec::new();

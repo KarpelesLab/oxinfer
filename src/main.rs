@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use oxinfer::chat::{self, ChatFormat};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use oxinfer::engine::save_quantized;
-use oxinfer::engine::{load_tokenizer, resolve_auto_draft, resolve_file, resolve_model_with};
+use oxinfer::engine::{load_tokenizer, resolve_auto_draft, resolve_file, resolve_model_for};
 
 /// The browser build has no file system to write a checkpoint to.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -1818,7 +1818,12 @@ fn main() -> Result<()> {
         // Drama 3's repository: its loader also fetches the codec.
         args.model.clone()
     } else {
-        resolve_model_with(&spec, args.cache_dir.as_deref(), &args.mmproj)?
+        // (With the repository's own DSpark draft, unless --no-draft, a given draft or MTP.)
+        let draft = match args.draft.as_deref().map(|d| d.to_string_lossy()) {
+            _ if args.no_draft => oxinfer::dspark::Fetch::None,
+            d => oxinfer::dspark::Fetch::for_options(d.as_deref(), args.mtp || args.mtp_from.is_some()),
+        };
+        resolve_model_for(&spec, args.cache_dir.as_deref(), &args.mmproj, draft)?
     };
     // CellGemma's prompts have no system turn (its model card).
     if args.system.is_none() && oxinfer::cellgemma::is_cellgemma(&args.model) {
@@ -1828,16 +1833,22 @@ fn main() -> Result<()> {
         && d.as_os_str() != "auto"
     {
         let spec = d.to_string_lossy().to_string();
-        let d = resolve_model_with(&spec, args.cache_dir.as_deref(), &oxinfer::pixtral::Mmproj::None)?;
+        let d = resolve_model_for(
+            &spec,
+            args.cache_dir.as_deref(),
+            &oxinfer::pixtral::Mmproj::None,
+            oxinfer::dspark::Fetch::None,
+        )?;
         // A draft repository holding several GGUF quantizations: its Q8_0 draft.
         args.draft = Some(oxinfer::dspark::draft_in(&d).unwrap_or(d));
     }
     if let Some(d) = &args.mtp_from {
         let spec = d.to_string_lossy().to_string();
-        args.mtp_from = Some(resolve_model_with(
+        args.mtp_from = Some(resolve_model_for(
             &spec,
             args.cache_dir.as_deref(),
             &oxinfer::pixtral::Mmproj::None,
+            oxinfer::dspark::Fetch::None,
         )?);
     }
     // A file, or a PEFT adapter folder (language models) fetched as one.

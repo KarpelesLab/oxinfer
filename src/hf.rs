@@ -99,15 +99,24 @@ fn report(p: &Progress) {
 /// A local directory is used as is; otherwise `spec` must be a repo id (`org/name`), which is
 /// fetched into the cache (if needed) and its directory returned. For `org/name:QUANT` the
 /// repository's vision projector comes along when it has one ([`resolve_with`] with
-/// [`Mmproj::Auto`](crate::pixtral::Mmproj::Auto)).
+/// [`Mmproj::Auto`](crate::pixtral::Mmproj::Auto)), and the DSpark draft the model uses by
+/// default ([`resolve_for`] with [`Fetch::Default`](crate::dspark::Fetch::Default)).
 pub fn resolve(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     resolve_with(spec, cache_dir, &crate::pixtral::Mmproj::Auto)
 }
 
 /// [`resolve`] with the model's `mmproj` choice: for a GGUF repository (`org/name:QUANT`),
 /// `auto` also fetches one of its top-level `mmproj*.gguf` vision files beside the model
-/// ([`resolve_gguf_with`]); `none` or a given file fetch none.
+/// ([`resolve_gguf_with`]); `none` or a given file fetch none. The repository's default DSpark
+/// draft comes along ([`resolve_for`]).
 pub fn resolve_with(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral::Mmproj) -> Result<PathBuf> {
+    resolve_for(spec, cache_dir, mmproj, crate::dspark::Fetch::Default)
+}
+
+/// [`resolve_with`] with the model's draft choice too: for a GGUF repository (`org/name:QUANT`),
+/// which of its own DSpark draft files is fetched where the model then finds it
+/// ([`resolve_gguf_for`]).
+pub fn resolve_for(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral::Mmproj, draft: crate::dspark::Fetch) -> Result<PathBuf> {
     let p = Path::new(spec);
     if p.is_dir() || crate::gguf::is_gguf(p) {
         return Ok(p.to_path_buf());
@@ -116,7 +125,7 @@ pub fn resolve_with(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtra
     if let Some((repo, quant)) = spec.split_once(':')
         && repo.split('/').count() == 2
     {
-        return resolve_gguf_with(repo, quant, cache_dir, mmproj);
+        return resolve_gguf_for(repo, quant, cache_dir, mmproj, draft);
     }
     // One file of a repository (`org/name/path/file.safetensors`: a single-file checkpoint).
     if crate::model_cache::file_spec(spec).is_some() {
@@ -202,7 +211,7 @@ pub fn resolve_file(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
     if let Some((repo, quant)) = spec.split_once(':')
         && repo.split('/').count() == 2
     {
-        return resolve_gguf_with(repo, quant, cache_dir, &crate::pixtral::Mmproj::None);
+        return resolve_gguf_for(repo, quant, cache_dir, &crate::pixtral::Mmproj::None, crate::dspark::Fetch::None);
     }
     let parts: Vec<&str> = spec.split('/').collect();
     if parts.len() < 2 || parts.iter().any(|s| s.is_empty() || s.starts_with('.')) || spec.starts_with('/') {
@@ -252,19 +261,48 @@ pub fn resolve_gguf(repo: &str, quant: &str, cache_dir: Option<&Path>) -> Result
 /// [`resolve_gguf`] with the model's `mmproj` choice: `auto` also fetches the repository's
 /// top-level `mmproj*.gguf` (BF16, else F16, else F32, else another) beside the model, where
 /// [`crate::pixtral::mmproj_for`] finds it, unless one is there already; `none` or a given file
-/// fetch the model alone.
+/// fetch no projector. The repository's default DSpark draft comes along ([`resolve_gguf_for`]
+/// with [`Fetch::Default`](crate::dspark::Fetch::Default)).
 pub fn resolve_gguf_with(repo: &str, quant: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral::Mmproj) -> Result<PathBuf> {
-    let dir = repo_dir(repo, cache_dir);
-    with_listing(repo, &dir, &|list| fetch_gguf(repo, quant, &dir, list, mmproj))
+    resolve_gguf_for(repo, quant, cache_dir, mmproj, crate::dspark::Fetch::Default)
 }
 
-/// The fetch of [`resolve_gguf_with`] from one listing. The model's parts are needed; the vision
-/// projector is an extra, and a failure to fetch it is a note, not an error (the model then loads
-/// without image input, and a later load tries again).
-fn fetch_gguf(repo: &str, quant: &str, dir: &Path, list: &Listing, mmproj: &crate::pixtral::Mmproj) -> Result<PathBuf> {
+/// [`resolve_gguf_with`] with the model's draft choice too. The repository's own DSpark draft
+/// (`dspark*.gguf` or `*-DSpark.gguf`, in the model's folder or the one above a folder of parts:
+/// where [`crate::dspark::draft_for`] looks) is fetched to the same place in the cache:
+/// [`Fetch::Default`](crate::dspark::Fetch::Default) when the model then uses it without being
+/// asked ([`crate::dspark::default_draft`]: Mistral Large 4, DeepSeek V4 / V4.1 and the models
+/// with a default [`crate::dspark::KNOWN`] draft), [`Fetch::Any`](crate::dspark::Fetch::Any)
+/// whenever the repository has one, [`Fetch::None`](crate::dspark::Fetch::None) never. Of
+/// several the `Q8_0` one, as [`crate::dspark::draft_in`]; none when a draft is beside the
+/// model already.
+pub fn resolve_gguf_for(
+    repo: &str,
+    quant: &str,
+    cache_dir: Option<&Path>,
+    mmproj: &crate::pixtral::Mmproj,
+    draft: crate::dspark::Fetch,
+) -> Result<PathBuf> {
+    let dir = repo_dir(repo, cache_dir);
+    with_listing(repo, &dir, &|list| fetch_gguf(repo, quant, &dir, list, mmproj, draft))
+}
+
+/// The fetch of [`resolve_gguf_for`] from one listing. The model's parts are needed; the vision
+/// projector and the draft are extras, and a failure to fetch one is a note, not an error (the
+/// model then loads without image input or decodes without the draft, and a later load tries
+/// again).
+fn fetch_gguf(
+    repo: &str,
+    quant: &str,
+    dir: &Path,
+    list: &Listing,
+    mmproj: &crate::pixtral::Mmproj,
+    draft: crate::dspark::Fetch,
+) -> Result<PathBuf> {
     let (name, parts) = gguf_parts(repo, quant, list, Some(dir))?;
     let proj = gguf_mmproj(list, &name, &mmprojs_present(dir, &name), mmproj);
-    let count = parts.len() + usize::from(proj.is_some());
+    let draft = gguf_draft(repo, list, dir, &name, draft);
+    let count = parts.len() + usize::from(proj.is_some()) + usize::from(draft.is_some());
     for (i, p) in parts.iter().enumerate() {
         let (size, src) = list
             .get(p)
@@ -280,8 +318,21 @@ fn fetch_gguf(repo: &str, quant: &str, dir: &Path, list: &Listing, mmproj: &crat
                 size.map_or(String::new(), |s| format!(" ({})", human_gb(s)))
             );
         }
-        if let Err(e) = fetch_file(repo, dir, p, *size, src, count, count) {
+        if let Err(e) = fetch_file(repo, dir, p, *size, src, parts.len() + 1, count) {
             eprintln!("note: {p} was not fetched ({e:#}); {name} loads without image input until a later load completes it");
+        }
+    }
+    if let Some(p) = &draft {
+        let (size, src) = &list[p];
+        let have = std::fs::metadata(dir.join(p)).map_or(0, |m| m.len());
+        if have == 0 || size.is_some_and(|s| s != have) {
+            eprintln!(
+                "note: also fetching {p}{}, the repository's DSpark draft for speculative decoding (draft none skips it)",
+                size.map_or(String::new(), |s| format!(" ({})", human_gb(s)))
+            );
+        }
+        if let Err(e) = fetch_file(repo, dir, p, *size, src, count, count) {
+            eprintln!("note: {p} was not fetched ({e:#}); {name} decodes without its draft until a later load completes it");
         }
     }
     // The shared part also under the name of the part it stands for, as llama.cpp opens the
@@ -350,6 +401,62 @@ fn gguf_mmproj(list: &Listing, name: &str, present: &[String], mmproj: &crate::p
     cands.first().map(|s| s.to_string())
 }
 
+/// The DSpark draft of a GGUF repository to fetch for its model `name` (cached in `dir`), given
+/// the model's draft choice: a file of the listing named as a release names its draft
+/// ([`crate::gguf::is_dspark_name`]) in the first of the folders [`crate::dspark::draft_for`]
+/// looks in that has one, the model's own and then the one above it in the repository (unsloth
+/// and AtomicChat keep the parts in a folder per quantization and the draft at the top level).
+/// Of several there, the first that says `Q8_0`, else the first (as
+/// [`crate::dspark::draft_in`]): one alone is fetched, since several drafts in a folder are
+/// found as none.
+///
+/// None with [`Fetch::None`](crate::dspark::Fetch::None); with
+/// [`Fetch::Default`](crate::dspark::Fetch::Default) unless the model uses that draft by default
+/// ([`crate::dspark::default_by_name`]; never when the backend prefers plain decoding); when the
+/// repository has none there (a draft in a folder of its own, as unsloth's `dspark/`, is not
+/// found by the model either); or when the folder holds another draft file already. A listed
+/// one that is there (perhaps partly) is returned, so that it completes.
+fn gguf_draft(repo: &str, list: &Listing, dir: &Path, name: &str, draft: crate::dspark::Fetch) -> Option<String> {
+    use crate::dspark::Fetch;
+    if draft == Fetch::None || (draft == Fetch::Default && crate::gpu::plain_decode_preferred()) {
+        return None;
+    }
+    // (`org/name:DSpark` names the draft itself.)
+    if crate::gguf::is_dspark_name(name) {
+        return None;
+    }
+    let at = folder_of(name);
+    let mut folders = vec![at];
+    if !at.is_empty() {
+        folders.push(folder_of(at));
+    }
+    let pick = folders.into_iter().find_map(|f| {
+        let mut listed: Vec<&String> = list
+            .keys()
+            .filter(|k| folder_of(k) == f && crate::gguf::is_dspark_name(k) && crate::gguf::split_name(k).is_none())
+            .collect();
+        listed.sort();
+        let present: Vec<String> = std::fs::read_dir(dir.join(f))
+            .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        let present: Vec<String> = present
+            .into_iter()
+            .filter(|n| crate::gguf::is_dspark_name(n))
+            .map(|n| if f.is_empty() { n } else { format!("{f}/{n}") })
+            .collect();
+        if !present.is_empty() {
+            // (Some(None): a draft is there that the listing does not have; nothing joins it.)
+            return Some(match present.as_slice() {
+                [one] => listed.iter().find(|l| **l == one).map(|l| l.to_string()),
+                _ => None,
+            });
+        }
+        let q8 = listed.iter().find(|l| l.to_ascii_uppercase().contains("Q8_0"));
+        q8.or(listed.first()).map(|l| Some(l.to_string()))
+    })??;
+    (draft == Fetch::Any || crate::dspark::default_by_name(repo, &dir.join(name), &pick)).then_some(pick)
+}
+
 /// The folder of a repository path (empty at the top level).
 fn folder_of(name: &str) -> &str {
     name.rsplit_once('/').map_or("", |(d, _)| d)
@@ -405,11 +512,11 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Re
             f.ends_with(&want) && f[..f.len() - want.len()].ends_with(['-', '.', '_', '/'])
         })
         .collect();
-    // A repository's draft sidecars (`mtp-*.gguf`, `dflash-*.gguf`) often carry the same quant
+    // A repository's draft sidecars (`mtp-*.gguf`, `dflash-*.gguf`, `dspark-*.gguf`) often carry the same quant
     // suffix as its models: with several matches, they give way to the model.
     let is_sidecar = |f: &str| {
         let base = f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase();
-        ["mtp-", "dflash-", "dspark-"].iter().any(|p| base.starts_with(p))
+        ["mtp-", "dflash-"].iter().any(|p| base.starts_with(p)) || crate::gguf::is_dspark_name(&base)
     };
     let models: Vec<&&String> = hits.iter().copied().filter(|f| !is_sidecar(f)).collect();
     let hits = if hits.len() > 1 && !models.is_empty() { models } else { hits };
@@ -458,6 +565,7 @@ fn gguf_parts(repo: &str, quant: &str, list: &Listing, dir: Option<&Path>) -> Re
             let near = of == at || (!at.is_empty() && of == folder_of(at)) || (!of.is_empty() && folder_of(of) == at);
             near && base.ends_with(".gguf")
                 && !crate::gguf::is_mmproj_name(base)
+                && !crate::gguf::is_dspark_name(base)
                 && crate::gguf::split_name(base).is_none()
                 && base.to_ascii_lowercase().contains("ngram")
         })
@@ -584,6 +692,7 @@ fn spec_files(repo: &str, quant: Option<&str>, dir: &Path, list: &Listing, meta:
                 &mmprojs_present(dir, &name),
                 &crate::pixtral::Mmproj::Auto,
             ));
+            parts.extend(gguf_draft(repo, list, dir, &name, crate::dspark::Fetch::Default));
             Ok(parts)
         }
         None => repo_files(repo, list, meta, Some(dir)),
@@ -2061,6 +2170,235 @@ mod tests {
         // What resolve_gguf_with fetches is what mmproj_for then finds.
         assert_eq!(crate::pixtral::mmproj_for(&dir.join("x.gguf")), Some(dir.join("mmproj-F16.gguf")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The repository's DSpark draft a fetch of `org/name:QUANT` takes, on listings as the
+    /// repositories have them.
+    #[test]
+    fn gguf_draft_choice() {
+        use crate::dspark::Fetch;
+        // (A cache folder that does not exist: nothing is there yet.)
+        let cache = std::env::temp_dir().join(format!("oxinfer-no-draft-cache-{}", std::process::id()));
+        let draft_of = |repo: &str, names: &[String], quant: &str, how: Fetch| -> Option<String> {
+            let list = listing_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            let dir = cache.join(repo.replace('/', "--"));
+            let (name, parts) = gguf_parts(repo, quant, &list, Some(&dir)).unwrap();
+            let d = gguf_draft(repo, &list, &dir, &name, how);
+            // A draft is never a part, and what `plan` counts is what the fetch takes.
+            assert!(
+                crate::gguf::is_dspark_name(&name) || parts.iter().all(|p| !crate::gguf::is_dspark_name(p)),
+                "{parts:?}"
+            );
+            if how == Fetch::Default {
+                let all = spec_files(repo, Some(quant), &dir, &list, &mut |n| bail!("{n}: not to be read")).unwrap();
+                assert_eq!(all[..parts.len()], parts[..]);
+                assert_eq!(
+                    all.iter().filter(|f| crate::gguf::is_dspark_name(f)).collect::<Vec<_>>(),
+                    d.iter().collect::<Vec<_>>()
+                );
+                assert_eq!(all.last().filter(|f| crate::gguf::is_dspark_name(f)), d.as_ref());
+            }
+            d
+        };
+        let split = |pre: &str, n: usize| -> Vec<String> { (1..=n).map(|i| format!("{pre}-{i:05}-of-{n:05}.gguf")).collect() };
+        let with = |mut v: Vec<String>, more: &[&str]| -> Vec<String> {
+            v.extend(more.iter().map(|s| s.to_string()));
+            v
+        };
+
+        // AtomicChat's DeepSeek V4.1 1214: the parts in a folder, the draft at the top level.
+        let repo = "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF";
+        let names = with(
+            [
+                split("AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4", 10),
+                split("AD-IQ1_M/DeepSeek-V4.1-Flash-1214-AD-IQ1_M", 6),
+            ]
+            .concat(),
+            &["DeepSeek-V4.1-Flash-1214-DSpark.gguf", "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"],
+        );
+        let draft = Some("DeepSeek-V4.1-Flash-1214-DSpark.gguf".to_string());
+        assert_eq!(draft_of(repo, &names, "AD-MXFP4", Fetch::Default), draft);
+        assert_eq!(draft_of(repo, &names, "AD-IQ1_M", Fetch::Any), draft);
+        assert_eq!(draft_of(repo, &names, "AD-MXFP4", Fetch::None), None);
+        // Named by `:DSpark` the draft is the file asked for, alone.
+        assert_eq!(draft_of(repo, &names, "DSpark", Fetch::Any), None);
+        let list = listing_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let (name, parts) = gguf_parts(repo, "DSpark", &list, None).unwrap();
+        assert_eq!((name.as_str(), parts.len()), ("DeepSeek-V4.1-Flash-1214-DSpark.gguf", 1));
+
+        // unsloth's Mistral Large 4 and DeepSeek V4.1 1017: a Q8_0 draft at the top level, a
+        // BF16 one in `dspark/` (where no model looks). A model quantization named as the draft
+        // (`Q8_0`) is the model.
+        for (repo, m) in [
+            ("unsloth/Mistral-Large-4-1T-A52B-GGUF", "Mistral-Large-4-1T-A52B"),
+            ("unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "DeepSeek-V4.1-Flash-1017"),
+        ] {
+            let names = with(
+                [split(&format!("UD-Q2_K_XL/{m}-UD-Q2_K_XL"), 9), split(&format!("Q8_0/{m}-Q8_0"), 3)].concat(),
+                &[
+                    &format!("dspark-{m}-Q8_0.gguf"),
+                    &format!("dspark/dspark-{m}-BF16.gguf"),
+                    "mmproj-BF16.gguf",
+                    "mmproj-F16.gguf",
+                ],
+            );
+            for q in ["UD-Q2_K_XL", "Q8_0"] {
+                assert_eq!(
+                    draft_of(repo, &names, q, Fetch::Default),
+                    Some(format!("dspark-{m}-Q8_0.gguf")),
+                    "{repo}:{q}"
+                );
+            }
+        }
+
+        // unsloth's Inkling-2 Mini: models and two drafts at the top level. The model has a
+        // default known draft; one draft is taken (two in a folder are found as none).
+        let repo = "unsloth/Inkling-2-Mini-GGUF";
+        let names: Vec<String> = [
+            "Inkling-2-Mini-UD-IQ3_XXS.gguf",
+            "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+            "dspark-Inkling-2-Mini-Q8_0.gguf",
+            "dspark-Inkling-2-Mini-Q8_0_Old.gguf",
+            "dspark/dspark-Inkling-2-Mini-BF16.gguf",
+            "mmproj-BF16.gguf",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(
+            crate::dspark::KNOWN
+                .iter()
+                .any(|k| k.1 == repo && k.2 == crate::dspark::ByDefault::Yes)
+        );
+        assert_eq!(
+            draft_of(repo, &names, "UD-IQ3_XXS", Fetch::Default),
+            Some("dspark-Inkling-2-Mini-Q8_0.gguf".to_string())
+        );
+
+        // unsloth's MiniMax M3.1 Flash: a draft no model uses unless asked (`draft=auto`).
+        let repo = "unsloth/MiniMax-M3.1-Flash-GGUF";
+        let names = with(
+            split("UD-Q2_K_XL/MiniMax-M3.1-Flash-UD-Q2_K_XL", 4),
+            &["dspark-MiniMax-M3.1-Flash-Q8_0.gguf", "mmproj-BF16.gguf"],
+        );
+        assert_eq!(draft_of(repo, &names, "UD-Q2_K_XL", Fetch::Default), None);
+        assert_eq!(
+            draft_of(repo, &names, "UD-Q2_K_XL", Fetch::Any),
+            Some("dspark-MiniMax-M3.1-Flash-Q8_0.gguf".to_string())
+        );
+
+        // No draft where the model looks: unsloth's DeepSeek V4 (none), Qwen4's `MTP/` folder,
+        // a draft two folders above or in a neighbouring folder.
+        let names = split("UD-Q2_K_XL/DeepSeek-V4-Flash-UD-Q2_K_XL", 3);
+        assert_eq!(draft_of("unsloth/DeepSeek-V4-Flash-GGUF", &names, "UD-Q2_K_XL", Fetch::Any), None);
+        let names = with(
+            split("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M", 2),
+            &["MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"],
+        );
+        assert_eq!(draft_of("unsloth/Qwen4-35B-A3B-GGUF", &names, "UD-Q4_K_M", Fetch::Any), None);
+        let names = with(
+            split("a/Q4/DeepSeek-V4.1-x-Q4", 2),
+            &["DeepSeek-V4.1-x-DSpark.gguf", "a/other/dspark-x.gguf"],
+        );
+        assert_eq!(draft_of("r/DeepSeek-V4.1-x-GGUF", &names, "Q4", Fetch::Any), None);
+        // The model's own folder comes before the one above.
+        let names = with(names, &["a/dspark-above.gguf", "a/Q4/dspark-beside.gguf"]);
+        assert_eq!(
+            draft_of("r/DeepSeek-V4.1-x-GGUF", &names, "Q4", Fetch::Default),
+            Some("a/Q4/dspark-beside.gguf".to_string())
+        );
+    }
+
+    /// What `resolve_gguf_for` fetches (here from a listing that holds the files) is what draft
+    /// discovery then finds and uses by default; a draft that is there already is left alone.
+    #[test]
+    fn drafts_on_disk() {
+        use crate::deepseek4::tiny;
+        use crate::dspark::Fetch;
+        let root = std::env::temp_dir().join(format!("oxinfer-draft-fetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = crate::config::DeepSeek4Config::from_json(tiny::v41_json(serde_json::json!({}))).unwrap();
+        let made = root.join("made.gguf");
+        tiny::write_draft(&made, &cfg, 3, 5).unwrap();
+        let draft = std::fs::read(&made).unwrap();
+        let repo = "org/DeepSeek-V4.1-Tiny-GGUF";
+        let file = |b: &[u8]| (Some(b.len() as u64), Source::Inline(b.to_vec()));
+        let model = b"GGUF\x03\0\0\0";
+        let list: Listing = [
+            ("AD-X/Tiny-AD-X-00001-of-00002.gguf", file(model)),
+            ("AD-X/Tiny-AD-X-00002-of-00002.gguf", file(model)),
+            ("Tiny-BF16.gguf", file(model)),
+            ("Tiny-DSpark.gguf", file(&draft)),
+        ]
+        .into_iter()
+        .map(|(n, f)| (n.to_string(), f))
+        .collect();
+        let none = crate::pixtral::Mmproj::None;
+        let files = |dir: &Path| -> Vec<String> {
+            let mut v: Vec<String> = cached_listing(dir).into_keys().collect();
+            v.sort();
+            v
+        };
+        let parts = ["AD-X/Tiny-AD-X-00001-of-00002.gguf", "AD-X/Tiny-AD-X-00002-of-00002.gguf"];
+
+        // draft=none: the model alone, and no draft is found.
+        let dir = root.join("plain");
+        let m = fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::None).unwrap();
+        assert_eq!(m, dir.join(parts[0]));
+        assert_eq!(files(&dir), parts);
+        assert_eq!(crate::dspark::draft_for(&m), None);
+
+        // The default: the draft above the folder of parts, found from the first part and from
+        // the folder; fetching again (the file is whole) changes nothing.
+        let dir = root.join("org--DeepSeek-V4.1-Tiny-GGUF");
+        for _ in 0..2 {
+            let m = fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::Default).unwrap();
+            assert_eq!(files(&dir), [parts[0], parts[1], "Tiny-DSpark.gguf"]);
+            let at = dir.join("Tiny-DSpark.gguf");
+            assert_eq!(std::fs::read(&at).unwrap(), draft);
+            for model in [m.as_path(), m.parent().unwrap()] {
+                assert_eq!(crate::dspark::default_draft(model).as_deref(), Some(at.as_path()));
+            }
+            assert_eq!(crate::gguf::model_in_dir(m.parent().unwrap()), Some(m.clone()));
+        }
+        // A model at the top level takes the draft beside it, and the draft is not the model.
+        let m = fetch_gguf(repo, "BF16", &dir, &list, &none, Fetch::Default).unwrap();
+        assert_eq!(m, dir.join("Tiny-BF16.gguf"));
+        assert_eq!(crate::dspark::default_draft(&m), Some(dir.join("Tiny-DSpark.gguf")));
+        // A draft of another size than the listing says is fetched again.
+        std::fs::write(dir.join("Tiny-DSpark.gguf"), &draft[..draft.len() / 2]).unwrap();
+        assert_eq!(
+            gguf_draft(repo, &list, &dir, parts[0], Fetch::Default).as_deref(),
+            Some("Tiny-DSpark.gguf")
+        );
+        fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::Default).unwrap();
+        assert_eq!(std::fs::read(dir.join("Tiny-DSpark.gguf")).unwrap(), draft);
+
+        // A draft placed by hand: nothing joins it (two in a folder would be found as none).
+        let dir = root.join("own");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&made, dir.join("dspark-own.gguf")).unwrap();
+        let m = fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::Default).unwrap();
+        assert_eq!(files(&dir), [parts[0], parts[1], "dspark-own.gguf"]);
+        assert_eq!(crate::dspark::default_draft(&m), Some(dir.join("dspark-own.gguf")));
+
+        // Offline, the listing is the cache's: with the draft there it is counted, without it
+        // the model resolves alone.
+        let dir = root.join("org--DeepSeek-V4.1-Tiny-GGUF");
+        let cached = cached_listing(&dir);
+        assert!(is_cached_listing(&cached));
+        assert_eq!(
+            gguf_draft(repo, &cached, &dir, parts[0], Fetch::Default).as_deref(),
+            Some("Tiny-DSpark.gguf")
+        );
+        fetch_gguf(repo, "AD-X", &dir, &cached, &none, Fetch::Default).unwrap();
+        let dir = root.join("plain");
+        let cached = cached_listing(&dir);
+        assert_eq!(gguf_draft(repo, &cached, &dir, parts[0], Fetch::Default), None);
+        fetch_gguf(repo, "AD-X", &dir, &cached, &none, Fetch::Default).unwrap();
+        assert_eq!(files(&dir), parts);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

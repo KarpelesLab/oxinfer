@@ -147,8 +147,10 @@ pub struct EngineOptions {
     /// ([`crate::dspark::draft_for`]: a `dspark*.gguf` beside a GGUF model, a `dspark*` draft
     /// inside a model folder, or a [`crate::dspark::KNOWN`] draft of this model), else fetched
     /// ([`crate::dspark::auto_repo`], with the `hf` feature); unset: one found that way that is a
-    /// default ([`crate::dspark::default_draft`], when [`crate::dspark::BY_DEFAULT`]; nothing is
-    /// fetched); `none` for none. Key `draft`.
+    /// default ([`crate::dspark::default_draft`], when [`crate::dspark::BY_DEFAULT`]; no draft
+    /// repository is fetched); `none` for none. A model named `org/name:QUANT` brings its
+    /// repository's own draft file with it when unset or `auto` ([`crate::dspark::Fetch`]). Key
+    /// `draft`.
     pub draft: Option<String>,
     /// Maximum draft tokens per round (default 3 for MTP and DSpark, 6 for a drafter; DSpark
     /// at most its block). Key `draft_tokens`.
@@ -2176,19 +2178,24 @@ impl Engine {
             }
             None => opts,
         };
-        let dir = resolve_model_with(model, opts.cache_dir.as_deref(), &opts.mmproj)?;
+        // (With the repository's own DSpark draft when this load would use it.)
+        let fetch_draft = crate::dspark::Fetch::for_options(opts.draft.as_deref(), opts.mtp || opts.mtp_from.is_some());
+        let dir = resolve_model_for(model, opts.cache_dir.as_deref(), &opts.mmproj, fetch_draft)?;
         let no_mmproj = crate::pixtral::Mmproj::None;
+        let no_draft = crate::dspark::Fetch::None;
         let side_dir = opts
             .mtp_from
             .as_deref()
-            .map(|s| resolve_model_with(s, opts.cache_dir.as_deref(), &no_mmproj))
+            .map(|s| resolve_model_for(s, opts.cache_dir.as_deref(), &no_mmproj, no_draft))
             .transpose()?;
         // A draft repository holding several GGUF quantizations: its Q8_0 draft.
         let draft_dir = opts
             .draft
             .as_deref()
             .filter(|s| *s != "none" && *s != "auto")
-            .map(|s| resolve_model_with(s, opts.cache_dir.as_deref(), &no_mmproj).map(|d| crate::dspark::draft_in(&d).unwrap_or(d)))
+            .map(|s| {
+                resolve_model_for(s, opts.cache_dir.as_deref(), &no_mmproj, no_draft).map(|d| crate::dspark::draft_in(&d).unwrap_or(d))
+            })
             .transpose()?;
         if is_coreml_dir(&dir) {
             if opts.decision_from.is_some() {
@@ -5414,7 +5421,7 @@ pub fn resolve_auto_draft(model: &Path, cache_dir: Option<&Path>) -> Result<Path
         return Ok(p);
     }
     let repo = crate::dspark::auto_repo(model).context("draft=auto: no DSpark draft beside the model, and none known for it")?;
-    let dir = resolve_model_with(repo, cache_dir, &crate::pixtral::Mmproj::None)?;
+    let dir = resolve_model_for(repo, cache_dir, &crate::pixtral::Mmproj::None, crate::dspark::Fetch::None)?;
     crate::dspark::draft_in(&dir).with_context(|| format!("{repo}: no DSpark draft in {}", dir.display()))
 }
 
@@ -5451,8 +5458,23 @@ pub fn resolve_model(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
 /// [`resolve_model`] with the model's `mmproj` choice ([`EngineOptions::mmproj`]): fetching a
 /// GGUF repository (`org/name:QUANT`) with `auto` also fetches its top-level `mmproj*.gguf`
 /// vision projector beside the model, unless one is there already (`crate::hf::resolve_with`);
-/// `none` or a given file fetch the model alone.
+/// `none` or a given file fetch no projector. The repository's default DSpark draft comes
+/// along ([`resolve_model_for`] with [`crate::dspark::Fetch::Default`]).
 pub fn resolve_model_with(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral::Mmproj) -> Result<PathBuf> {
+    resolve_model_for(spec, cache_dir, mmproj, crate::dspark::Fetch::Default)
+}
+
+/// [`resolve_model_with`] with the model's draft choice too ([`crate::dspark::Fetch`], from
+/// [`EngineOptions::draft`] by [`crate::dspark::Fetch::for_options`]): fetching a GGUF
+/// repository (`org/name:QUANT`) also fetches its own DSpark draft (`dspark*.gguf`,
+/// `*-DSpark.gguf`) to where [`crate::dspark::draft_for`] finds it beside the model, when the
+/// load would use it (`crate::hf::resolve_gguf_for`).
+pub fn resolve_model_for(
+    spec: &str,
+    cache_dir: Option<&Path>,
+    mmproj: &crate::pixtral::Mmproj,
+    draft: crate::dspark::Fetch,
+) -> Result<PathBuf> {
     // A folder holding one GGUF model (a single file or the parts of a split one): its first file.
     if let Some(f) = crate::gguf::model_in_dir(Path::new(spec)) {
         return Ok(f);
@@ -5462,13 +5484,13 @@ pub fn resolve_model_with(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::
         // The loop adapter's repository: its base, with the adapter fetched beside it.
         if let Some(base) = crate::qwen4_loop::base_of(spec) {
             crate::qwen4_loop::resolve(crate::qwen4_loop::REPO, cache_dir)?;
-            return crate::hf::resolve_with(&base, cache_dir, mmproj);
+            return crate::hf::resolve_for(&base, cache_dir, mmproj, draft);
         }
-        crate::hf::resolve_with(spec, cache_dir, mmproj)
+        crate::hf::resolve_for(spec, cache_dir, mmproj, draft)
     }
     #[cfg(not(feature = "hf"))]
     {
-        let _ = (cache_dir, mmproj);
+        let _ = (cache_dir, mmproj, draft);
         let p = PathBuf::from(spec);
         if p.is_dir() || crate::gguf::is_gguf(&p) {
             Ok(p)

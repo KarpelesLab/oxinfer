@@ -1603,6 +1603,15 @@ pub fn is_mmproj_name(name: &str) -> bool {
     n.ends_with(".gguf") && (n.starts_with("mmproj") || ["-mmproj", "_mmproj", ".mmproj"].iter().any(|p| n.contains(p)))
 }
 
+/// Whether a file name is a DSpark draft's as releases name it: `dspark*.gguf` (unsloth's
+/// `dspark-Mistral-Large-4-1T-A52B-Q8_0.gguf`) or `*-DSpark.gguf` (AtomicChat's
+/// `DeepSeek-V4.1-Flash-1214-DSpark.gguf`), case-insensitive. The names
+/// `crate::dspark::draft_for` looks for beside a model and a download brings along.
+pub fn is_dspark_name(name: &str) -> bool {
+    let n = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    n.ends_with(".gguf") && (n.starts_with("dspark") || n.ends_with("-dspark.gguf"))
+}
+
 /// The first file of the GGUF model in folder `dir` (a single `.gguf`, or part 1 of a split one;
 /// leaving out vision projectors, n-gram tables and `dspark*` / `*-DSpark.gguf` drafts), when the folder holds
 /// no other checkpoint.
@@ -1616,12 +1625,7 @@ pub fn model_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            n.ends_with(".gguf")
-                && !is_mmproj_name(n)
-                && !is_ngram_name(n)
-                && !n.starts_with("dspark")
-                && !n.to_ascii_lowercase().ends_with("-dspark.gguf")
-                && split_name(n).is_none_or(|s| s.1 == 1)
+            n.ends_with(".gguf") && !is_mmproj_name(n) && !is_ngram_name(n) && !is_dspark_name(n) && split_name(n).is_none_or(|s| s.1 == 1)
         })
         .collect();
     ggufs.sort();

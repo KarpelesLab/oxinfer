@@ -776,7 +776,7 @@ pub const CATALOG: &[Model] = &[
     )
     .fixed(Format::GgufQ4, "GGUF AD-MXFP4")
     .moe()
-    .note("supported, untested: the loader maps every tensor (headers only), not run on the weights; MXFP4 experts; image input from its mmproj file (the tower alone matches DeepSeek's code on the released weights)"),
+    .note("supported, untested: the loader maps every tensor (headers only), not run on the weights; MXFP4 experts; image input from its mmproj file (the tower alone matches DeepSeek's code on the released weights); its DSpark draft (8.5 GB) is fetched with it"),
     Model::new(
         "unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-Q2_K_XL",
         Kind::Chat,

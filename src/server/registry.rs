@@ -1109,8 +1109,13 @@ impl Registry {
         for e in self.active() {
             self.detect(e)?;
             if e.spec.source.contains('/') && !Path::new(&e.spec.source).exists() {
-                crate::engine::resolve_model_with(&e.spec.source, self.cache_dir.as_deref(), &spec_mmproj(&e.spec))
-                    .with_context(|| e.spec.id.clone())?;
+                crate::engine::resolve_model_for(
+                    &e.spec.source,
+                    self.cache_dir.as_deref(),
+                    &spec_mmproj(&e.spec),
+                    spec_draft(&e.spec),
+                )
+                .with_context(|| e.spec.id.clone())?;
             }
         }
         Ok(())
@@ -1359,9 +1364,9 @@ impl Registry {
             return Ok(p);
         }
         if source.contains(':') {
-            // org/name:QUANT, a GGUF file: the model itself (with its vision projector, as the
-            // load fetches it).
-            return crate::engine::resolve_model_with(source, self.cache_dir.as_deref(), &spec_mmproj(spec));
+            // org/name:QUANT, a GGUF file: the model itself (with its vision projector and its
+            // draft, as the load fetches them).
+            return crate::engine::resolve_model_for(source, self.cache_dir.as_deref(), &spec_mmproj(spec), spec_draft(spec));
         }
         #[cfg(feature = "hf")]
         {
@@ -1604,6 +1609,13 @@ impl Registry {
 /// The `mmproj` option of a model (what fetching a GGUF repository brings beside the model).
 fn spec_mmproj(spec: &ModelSpec) -> crate::pixtral::Mmproj {
     spec.option("mmproj").map(crate::pixtral::Mmproj::parse).unwrap_or_default()
+}
+
+/// The draft a model's options ask for (what fetching a GGUF repository brings beside the model).
+fn spec_draft(spec: &ModelSpec) -> crate::dspark::Fetch {
+    let set = |k: &str| spec.option(k).filter(|v| !v.is_empty());
+    let mtp = set("mtp").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    crate::dspark::Fetch::for_options(set("draft"), mtp || set("mtp_from").is_some())
 }
 
 fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>, cache: Option<&str>) -> Result<ImageModel> {
