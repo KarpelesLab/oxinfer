@@ -86,6 +86,10 @@ struct Args {
     /// `--reasoning-effort`, and whether it was `none` (thinking off).
     reasoning_effort: Option<chat::ReasoningEffort>,
     reasoning_none: bool,
+    /// `--latest-reminder`, `--task`, `--keep-reasoning` (DeepSeek V4 / V4.1).
+    latest_reminder: Option<String>,
+    task: Option<chat::Task>,
+    keep_reasoning: bool,
     raw: bool,
     chat: bool,
     max_tokens: usize,
@@ -329,6 +333,12 @@ fn usage() -> ! {
          \x20 --reasoning-effort V with --think: how thoroughly to reason, for the models whose prompt\n\
          \x20                      says it (DeepSeek V4.1: 1-100, low, high (default) or max; DeepSeek\n\
          \x20                      V4: max); none turns thinking off\n\
+         \x20 --latest-reminder TEXT  DeepSeek V4 / V4.1: a latest_reminder message (the date, the\n\
+         \x20                      place...) after the system prompt\n\
+         \x20 --task NAME          DeepSeek V4 / V4.1: the task the reply is for, whose token ends the\n\
+         \x20                      prompt (action, query, authority, domain, title, read_url)\n\
+         \x20 --keep-reasoning     DeepSeek V4 / V4.1: keep the reasoning of past replies in the prompt\n\
+         \x20                      (they drop it without tools)\n\
          \x20 --raw                no chat template (prompt is fed as-is, with <bos> for Gemma)\n\
          \x20 --max-tokens N       max new tokens (default 1024)\n\
          \x20 --temp F             temperature, 0 = greedy (default 0)\n\
@@ -838,6 +848,9 @@ fn parse_args() -> Result<Args> {
         think: false,
         reasoning_effort: None,
         reasoning_none: false,
+        latest_reminder: None,
+        task: None,
+        keep_reasoning: false,
         raw: false,
         chat: false,
         max_tokens: 1024,
@@ -1039,6 +1052,9 @@ fn parse_args() -> Result<Args> {
                 a.reasoning_none = chat::ReasoningEffort::is_none(&v);
                 a.reasoning_effort = Some(v.parse().map_err(|e: String| anyhow::anyhow!("--reasoning-effort: {e}"))?);
             }
+            "--latest-reminder" => a.latest_reminder = Some(val()?),
+            "--task" => a.task = Some(val()?.parse().map_err(|e: String| anyhow::anyhow!("--task: {e}"))?),
+            "--keep-reasoning" => a.keep_reasoning = true,
             "--raw" => a.raw = true,
             "--chat" => a.chat = true,
             "--max-tokens" | "-n" => {
@@ -1441,7 +1457,11 @@ fn ordered_content(fmt: &dyn ChatFormat, args: &Args, mm_text: &str, text: &str)
 
 fn first_turn_prompt(fmt: &dyn ChatFormat, args: &Args, tools: &[oxinfer::tools::ToolSpec], content: &chat::Prompt) -> chat::Prompt {
     let system = system_prompt(args);
-    let turns = [chat::Turn::User(content.clone())];
+    // (`--latest-reminder` and `--task`, for the formats that have them.)
+    let mut turns = Vec::new();
+    turns.extend(args.latest_reminder.as_deref().map(chat::Turn::Reminder));
+    turns.push(chat::Turn::User(content.clone()));
+    turns.extend(args.task.map(chat::Turn::Task));
     let mut conv = chat::Conversation::new(&turns);
     (conv.system, conv.tools, conv.think, conv.effort) = (system.as_deref(), tools, args.think, args.reasoning_effort);
     fmt.conversation_prompt(&conv)
@@ -2118,6 +2138,9 @@ fn run_session(args: &Args) -> Result<()> {
     c.tools = tool_specs(args);
     c.think = args.think;
     c.reasoning_effort = args.reasoning_effort;
+    c.latest_reminder = args.latest_reminder.clone();
+    c.task = args.task;
+    c.keep_reasoning = args.keep_reasoning;
     c.max_tokens = args.max_tokens;
     c.no_repeat_ngram = args.no_repeat_ngram;
     e.set_sampling({
@@ -2208,7 +2231,12 @@ fn run_session(args: &Args) -> Result<()> {
                 );
             }
             if !loaded && !args.raw {
-                messages.push(Message::assistant(reply.text).with_tool_calls(reply.tool_calls.clone()));
+                let mut m = Message::assistant(reply.text).with_tool_calls(reply.tool_calls.clone());
+                // (`--keep-reasoning`: the reply goes back with its reasoning.)
+                if args.keep_reasoning && !reply.thinking.is_empty() {
+                    m = m.with_reasoning(reply.thinking);
+                }
+                messages.push(m);
             }
             if reply.tool_calls.is_empty() || round == 5 {
                 break;

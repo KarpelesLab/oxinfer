@@ -344,3 +344,136 @@ fn deepseek41_chat_prompt_takes_special_tokens_as_text() {
     assert!(log.contains("--reasoning-effort") && log.contains("1 to 100"), "{log}");
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// `--latest-reminder`, `--task` and `--keep-reasoning` on tiny DeepSeek V4 / V4.1 models whose
+/// tokenizer has the reminder and task tokens: the reminder after the system prompt, the task's
+/// token in place of the generation prompt (`action` after it), through the plain decoding loop
+/// and through the engine alike, and in `--print-prompt`; a tokenizer without these tokens is an
+/// error.
+#[test]
+fn deepseek_reminder_and_task_flags() {
+    let dir = temp("ds4-tasks");
+    oxinfer::deepseek4::tiny::write_chat_tasks(&dir.join("v4"), false, false, serde_json::json!({})).unwrap();
+    oxinfer::deepseek4::tiny::write_chat_tasks(&dir.join("v41"), true, false, serde_json::json!({})).unwrap();
+    oxinfer::deepseek4::tiny::write_chat(&dir.join("plain"), true, serde_json::json!({})).unwrap();
+    let base = oxinfer::deepseek4::tiny::SPECIAL_BASE;
+    let (bos, user, assistant, system, think, think_end) = (base, base + 2, base + 3, base + 4, base + 5, base + 6);
+    // (After the chat format's 7 tokens and the 9 it marks: the reminder, then the tasks.)
+    let (reminder, action, query) = (base + 16, base + 17, base + 18);
+    let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<u32>>();
+    for model in ["v4", "v41"] {
+        let prompt_ids = |options: &[&str]| -> Vec<u32> {
+            let mut args = vec![
+                "--model",
+                model,
+                "--device",
+                "cpu",
+                "--threads",
+                "2",
+                "--show-tokens",
+                "--max-tokens",
+                "1",
+                "--system",
+                "Be brief.",
+                "-p",
+                "Hi",
+            ];
+            args.extend_from_slice(options);
+            let log = run(&dir, &args, true);
+            let line = log
+                .lines()
+                .find(|l| l.starts_with("[prompt ids"))
+                .unwrap_or_else(|| panic!("no prompt ids in {log}"));
+            let list = &line[line.find(": [").unwrap() + 3..line.rfind("]]").unwrap()];
+            list.split(", ").map(|n| n.parse().unwrap()).collect()
+        };
+        let head = || {
+            let mut ids = vec![bos];
+            ids.extend((model == "v41").then_some(system));
+            ids.extend(bytes("Be brief."));
+            ids
+        };
+        let expect = |note: Option<&str>, tail: &[u32]| {
+            let mut ids = head();
+            if let Some(note) = note {
+                ids.push(reminder);
+                ids.extend(bytes(note));
+            }
+            ids.push(user);
+            ids.extend(bytes("Hi"));
+            ids.extend_from_slice(tail);
+            ids
+        };
+        for cache in ["none", "pc"] {
+            let with = |options: &[&str]| prompt_ids(&[&["--prompt-cache", cache], options].concat());
+            assert_eq!(with(&[]), expect(None, &[assistant, think_end]), "{model} {cache}");
+            assert_eq!(
+                with(&["--latest-reminder", "Saturday"]),
+                expect(Some("Saturday"), &[assistant, think_end]),
+                "{model} {cache}"
+            );
+            assert_eq!(with(&["--task", "query"]), expect(None, &[query]), "{model} {cache}");
+            assert_eq!(
+                with(&["--latest-reminder", "Saturday", "--task", "action"]),
+                expect(Some("Saturday"), &[assistant, think_end, action]),
+                "{model} {cache}"
+            );
+            // (`--keep-reasoning` changes nothing of a first turn.)
+            assert_eq!(
+                with(&["--keep-reasoning"]),
+                expect(None, &[assistant, think_end]),
+                "{model} {cache}"
+            );
+        }
+        // Thinking mode: `action` after `<think>`, another task in place of it.
+        if model == "v4" {
+            let with = |options: &[&str]| prompt_ids(&[&["--prompt-cache", "none", "--think"], options].concat());
+            assert_eq!(with(&["--task", "action"]), expect(None, &[assistant, think, action]));
+            assert_eq!(with(&["--task", "query"]), expect(None, &[query]));
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_oxinfer"))
+            .current_dir(&dir)
+            .args([
+                "--offline",
+                "--cache-dir",
+                "cache",
+                "--model",
+                model,
+                "--system",
+                "Be brief.",
+                "-p",
+                "Hi",
+            ])
+            .args(["--print-prompt", "--latest-reminder", "Saturday", "--task", "title"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            out.ends_with("Be brief.<｜latest_reminder｜>Saturday<｜User｜>Hi<｜title｜>"),
+            "{model}: {out}"
+        );
+    }
+    let log = run(&dir, &["--model", "v41", "-p", "Hi", "--task", "summary"], false);
+    assert!(log.contains("--task") && log.contains("read_url"), "{log}");
+    // A tokenizer without the tokens.
+    for cache in ["none", "pc"] {
+        let log = run(
+            &dir,
+            &[
+                "--model",
+                "plain",
+                "--device",
+                "cpu",
+                "-p",
+                "Hi",
+                "--prompt-cache",
+                cache,
+                "--latest-reminder",
+                "Saturday",
+            ],
+            false,
+        );
+        assert!(log.contains("latest_reminder"), "{cache}: {log}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
