@@ -30,13 +30,27 @@ pub const SPECIAL: [&str; 7] = [
     "<think>",
     "</think>",
 ];
+/// What V4.1's format marks besides (the tags of tool calls, the grounding tags of a past
+/// reply), after [`SPECIAL`] in [`write_chat`]'s tokenizer: a control token the tokenizer lacks
+/// is an error ([`crate::chat::Prompt::encode`]).
+pub const MARKED: [&str; 9] = [
+    "｜DSML｜",
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+];
 /// The id of the first special token.
 pub const SPECIAL_BASE: u32 = 256;
+/// The vocabulary of [`write_chat`]'s checkpoints: the bytes, [`SPECIAL`] and [`MARKED`].
+pub const CHAT_VOCAB: usize = 256 + SPECIAL.len() + MARKED.len();
 /// The id of the image placeholder ([`crate::deepseek41_vision::IMAGE_PLACEHOLDER`]) in
-/// [`write_chat_vision`]'s tokenizer, after [`SPECIAL`].
-pub const IMAGE_TOKEN: u32 = SPECIAL_BASE + SPECIAL.len() as u32;
-/// The vocabulary of [`write_chat`]'s checkpoints: the bytes and [`SPECIAL`].
-pub const CHAT_VOCAB: usize = 256 + SPECIAL.len();
+/// [`write_chat_vision`]'s tokenizer, after [`SPECIAL`] and [`MARKED`].
+pub const IMAGE_TOKEN: u32 = CHAT_VOCAB as u32;
 
 /// The `config.json` of the tiny V4 model; `over`: keys replaced.
 pub fn v4_json(over: Value) -> Value {
@@ -333,6 +347,7 @@ pub fn write_chat_vision(dir: &Path, over: Value) -> Result<DeepSeek4Config> {
     json["vision_config"] = vision_json();
     let c = write_v41_json(dir, json)?;
     let mut special = SPECIAL.to_vec();
+    special.extend(MARKED);
     special.push(crate::deepseek41_vision::IMAGE_PLACEHOLDER);
     let tok = crate::inkling::tiny::byte_tokenizer(&special, SPECIAL_BASE);
     std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok)?)?;
@@ -464,7 +479,8 @@ fn gguf_bytes(meta: &[(&str, Meta)], tensors: &[(String, Vec<usize>, Vec<f32>)])
 
 /// Writes a tiny V4 (or with `v41`, V4.1) model the engine loads: the model of [`write_v4`] /
 /// [`write_v41`] over a vocabulary of [`CHAT_VOCAB`] (plus the keys of `over`), beside a
-/// byte-level `tokenizer.json` (one token per byte) with [`SPECIAL`] from [`SPECIAL_BASE`].
+/// byte-level `tokenizer.json` (one token per byte) with [`SPECIAL`] then [`MARKED`] from
+/// [`SPECIAL_BASE`].
 pub fn write_chat(dir: &Path, v41: bool, over: Value) -> Result<DeepSeek4Config> {
     let mut o = json!({"vocab_size": CHAT_VOCAB});
     if v41 {
@@ -474,7 +490,8 @@ pub fn write_chat(dir: &Path, v41: bool, over: Value) -> Result<DeepSeek4Config>
         o[k] = v.clone();
     }
     let c = if v41 { write_v41(dir, o)? } else { write_v4(dir, o)? };
-    let tok = crate::inkling::tiny::byte_tokenizer(&SPECIAL, SPECIAL_BASE);
+    let special: Vec<&str> = SPECIAL.iter().chain(&MARKED).copied().collect();
+    let tok = crate::inkling::tiny::byte_tokenizer(&special, SPECIAL_BASE);
     std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok)?)?;
     Ok(c)
 }

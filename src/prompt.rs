@@ -80,8 +80,8 @@ impl Prompt {
         self.push(Kind::Template, text);
     }
 
-    /// Appends one control token of the template (`<｜User｜>`). With a tokenizer that has no
-    /// such added token it is text (as it is when the whole prompt is tokenized as one string).
+    /// Appends one control token of the template (`<｜User｜>`). It must be an added token of
+    /// the tokenizer the prompt is encoded with ([`Prompt::encode`]).
     pub fn push_control(&mut self, token: &str) {
         self.push(Kind::Control, token);
     }
@@ -151,7 +151,8 @@ impl Prompt {
     /// control tokens is encoded on its own with no added token matched
     /// ([`Tokenizer::encode_literal`]), and template text as [`Tokenizer::encode`] does it
     /// (without the post-processor's tokens). A control token the tokenizer does not have as an
-    /// added token counts as literal text.
+    /// added token is an error, as in DeepSeek's `tokenize_prompt` (encoded as text it would be
+    /// a prompt the model was not trained on, with nothing to show for it).
     pub fn encode(&self, tok: &Tokenizer) -> Result<Vec<u32>> {
         let mut ids = Vec::new();
         let mut literal = String::new();
@@ -165,13 +166,13 @@ impl Prompt {
         for (kind, text) in &self.parts {
             match kind {
                 Kind::Literal => literal.push_str(text),
-                Kind::Control => match tok.added_token_to_id(text) {
-                    Some(id) => {
-                        flush(&mut literal, &mut ids)?;
-                        ids.push(id);
-                    }
-                    None => literal.push_str(text),
-                },
+                Kind::Control => {
+                    let id = tok
+                        .added_token_to_id(text)
+                        .ok_or_else(|| anyhow!("the tokenizer does not define the control token {text:?} of this model's chat format"))?;
+                    flush(&mut literal, &mut ids)?;
+                    ids.push(id);
+                }
                 Kind::Template => {
                     flush(&mut literal, &mut ids)?;
                     let enc = tok.encode(text.as_str(), false).map_err(|e| anyhow!("encode: {e}"))?;
@@ -235,7 +236,8 @@ mod tests {
         assert_eq!(Prompt::template("ab<|end|><b>ab").encode(&t).unwrap(), [3, 10, 11, 3]);
         assert_eq!(t.encode_literal("ab<|end|><b>ab").unwrap(), [3, 4, 6, 7, 8, 9, 6, 5, 4, 1, 5, 3]);
         assert_eq!(Prompt::literal("a<b>b").encode(&t).unwrap(), [0, 4, 1, 5, 1]);
-        // "a" + "b" are one piece ("ab" merges); a control token that is no added token is text.
+        // "a" + "b" are one piece ("ab" merges); a control token that is no added token is an
+        // error.
         assert_eq!(t.added_token_to_id("ab"), None);
         let mut p = Prompt::new();
         p.push_control("<|end|>");
@@ -243,7 +245,9 @@ mod tests {
         p.push_literal("b<b>");
         p.push_control("<b>");
         p.push_template("<b>a");
+        assert_eq!(p.encode(&t).unwrap(), [10, 3, 4, 1, 5, 11, 11, 0]);
         p.push_control("ab");
-        assert_eq!(p.encode(&t).unwrap(), [10, 3, 4, 1, 5, 11, 11, 0, 3]);
+        let e = p.encode(&t).unwrap_err().to_string();
+        assert!(e.contains("does not define the control token \"ab\""), "{e}");
     }
 }
