@@ -45,7 +45,7 @@ img = client.images.generate(model="sd", prompt="a lighthouse at dusk", size="51
 |---|---|---|
 | `GET /health` (also `/v1/health`, no key needed) | | `{"status": "ok", "degraded", "warnings"}`: `degraded` is true when the process runs slower than its hardware allows, and `warnings` says why (the GPU's matrix-unit kernels failed to compile, so everything runs on the slower kernels; a kernel's pipeline failed; the GPU backend failed to start and the CPU took over). The same pair is in `GET /api/web/activity`, each warning is printed to the server log as a `[WARNING: ...]` line when it happens, `gpu::warnings()` returns them in the library and `oxi_warnings()` in C |
 | `GET /v1/models`, `/v1/models/{id}` | all | the whitelist, with `kind` and `loaded`; a chat model, once loaded, also has `capabilities` (`["completion", "vision"]` when it takes images, else `["completion"]`) and `modalities` (`{"input": ["text", "image"], "output": ["text"]}`) |
-| `POST /v1/chat/completions` | chat (Gemma 4 / 3, Qwen 3.5 / 3.8 / 3, Llama 3, Mistral Large 4, DeepSeek V4, Core ML) | system / developer, multi-turn, `image_url` (data: or http(s) URLs) and `video_url` parts (vision checkpoints), `input_audio` (Gemma 4), `tools` / `tool_choice` (`auto`, `none`, `required` or a function: forced calls) with `tool_calls` out, `response_format` (`json_object`, `json_schema`: constrained decoding), `logprobs` / `top_logprobs`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` (an extension, as transformers' `generate`: no n-gram of that many tokens twice in the context, the prompt included), `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `n`, `stream` (SSE, `stream_options.include_usage`), thinking with `reasoning_effort` (`none` off, anything else on; DeepSeek V4.1 also takes it as its reasoning budget: a number from 1 to 100, `low` / `minimal` 50, `medium` / `high` / `xhigh` 75, `max` 100, and DeepSeek V4 `max`), `enable_thinking` or `chat_template_kwargs.enable_thinking`, returned as `reasoning_content`; an assistant message's `reasoning_content` sent back (DeepSeek V4 / V4.1 write it for the turns their encoder keeps the reasoning of: after the last user message, and all of them with tools; other models leave it out); tools with a `namespace` (declared and called as `NAMESPACE::NAME`, DeepSeek V4.1's naming; such calls come back with their `namespace`); `modalities: ["text", "audio"]` with `audio` (LFM3-Omni, Haru: a spoken reply, [below](#spoken-replies-lfm3-omni-haru)) |
+| `POST /v1/chat/completions` | chat (Gemma 4 / 3, Qwen 3.5 / 3.8 / 3, Llama 3, Mistral Large 4, DeepSeek V4, Core ML) | system / developer, multi-turn, `image_url` (data: or http(s) URLs) and `video_url` parts (vision checkpoints), `input_audio` (Gemma 4), `tools` / `tool_choice` (`auto`, `none`, `required` or a function: forced calls) with `tool_calls` out, `response_format` (`json_object`, `json_schema`: constrained decoding), `logprobs` / `top_logprobs`, `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `no_repeat_ngram_size` (an extension, as transformers' `generate`: no n-gram of that many tokens twice in the context, the prompt included), `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `n`, `stream` (SSE, `stream_options.include_usage`), thinking with `reasoning_effort` (`none` off, anything else on; DeepSeek V4.1 also takes it as its reasoning budget: a number from 1 to 100, `low` / `minimal` 50, `medium` / `high` / `xhigh` 75, `max` 100, and DeepSeek V4 `max`), `enable_thinking` or `chat_template_kwargs.enable_thinking`, returned as `reasoning_content`; an assistant message's `reasoning_content` sent back (DeepSeek V4 / V4.1 write it for the turns their encoder keeps the reasoning of: after the last user message, and all of them with tools; other models leave it out); tools with a `namespace` (declared and called as `NAMESPACE::NAME`, DeepSeek V4.1's naming; such calls come back with their `namespace`); for DeepSeek V4 / V4.1, their encoder's other inputs under its own names ([details](deepseek-v4.md#reminders-tasks-response-format-and-kept-reasoning)): messages of role `latest_reminder`, `task` on a user or assistant message (`action`, `query`, `authority`, `domain`, `title`, `read_url`), `drop_thinking` (`false` keeps the reasoning of past replies in the prompt; also read from `chat_template_kwargs`), `response_format` also written in the system message, and for V4.1 `image_url` parts in a `tool` message's content (other models refuse images in a tool result, a reminder or a task); `modalities: ["text", "audio"]` with `audio` (LFM3-Omni, Haru: a spoken reply, [below](#spoken-replies-lfm3-omni-haru)) |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | chat | Anthropic's Messages API (Claude Code, the `anthropic` SDKs): see [below](#anthropic-messages-api) |
 | `POST /v1/completions` | chat | raw continuations (no template): `prompt` as text, texts or token ids, `echo`, `stop`, `stream` |
 | `POST /v1/embeddings` | embedding | `encoding_format` float / base64, `dimensions` (Matryoshka); `prompt_name` (extension) |
@@ -216,12 +216,15 @@ curl -s localhost:8080/v1/messages -H 'Content-Type: application/json' -H 'anthr
 The request is the chat request it means (`anthropic_to_openai` in `src/server/openai.rs`):
 `system` (a string or text blocks) as the system prompt; `text`, `image` (base64 or URL sources)
 and plain-text `document` blocks; `tool_use` blocks of assistant turns as tool calls and
-`tool_result` blocks (`is_error` prefixes the text with `Error:`) as tool results; `tools`
+`tool_result` blocks (`is_error` prefixes the text with `Error:`) as tool results, with their
+`image` blocks for DeepSeek V4.1 (the blocks in their order; other models refuse them); `tools`
 (`name`, `description`, `input_schema`; Anthropic's server tools such as web search are left
 out) and `tool_choice` (`auto`, `any`, `tool`, `none`); `thinking` (`enabled` or `adaptive`:
 thinking on, `disabled`: off, absent: the model's default); `max_tokens` (required, as with
 Anthropic), `temperature`, `top_p`, `top_k`, `stop_sequences`. Consecutive messages of one role
-are one turn, as with Anthropic. `cache_control` marks (on any block, the system prompt or the
+are one turn, as with Anthropic. Extensions for DeepSeek V4 / V4.1, passed on to the chat
+request as they are: messages of role `latest_reminder`, a message's `task`, `drop_thinking`
+and `response_format` (see the chat endpoint above). `cache_control` marks (on any block, the system prompt or the
 tools), `metadata`, the `anthropic-beta` and `anthropic-version` headers and the `?beta=true`
 query are accepted and ignored (the server's own cache reuse applies). The reply has
 `thinking`, `text` and `tool_use` content blocks, `stop_reason` `end_turn`, `max_tokens`,
@@ -247,12 +250,17 @@ nothing a client sends as thinking reaches the model. Servers that share a key a
 other's blocks, and a set key keeps them valid across restarts.
 `/v1/messages/count_tokens` counts the system prompt, messages and tool definitions with the
 model's tokenizer (loading it if needed), plus four tokens per message for the template: an
-estimate within a few tokens. For DeepSeek V4 / V4.1 and a request without images it is the
+estimate within a few tokens. For DeepSeek V4 / V4.1 it is the
 token count of the prompt `/v1/messages` would feed (equal to that request's `input_tokens`
 plus `cache_read_input_tokens` on a round of tool calling in thinking mode,
 `tests/server.rs` `deepseek_chat_follows_the_encoder`), computed without waiting for a
-session. Not supported: the server tools, PDF documents, images in tool
-results, the Batches and Files APIs. In the library it is `Api::handle`
+session. With images too for V4.1: an image's positions follow from its size and the vision
+tower's geometry, so the images are decoded for their size and the tower is not run
+(`deepseek41_tool_results_with_images`: equal to the fed prompt's count for images of four
+sizes, in a user message and in a tool result). Requests with audio or video, and images for
+the other models, are counted by the estimate. Not supported: the server tools, PDF
+documents, images in tool results for other models than DeepSeek V4.1, the Batches and
+Files APIs. In the library it is `Api::handle`
 on that path, in C `oxi_server_handle`.
 
 ### Progress before the first token

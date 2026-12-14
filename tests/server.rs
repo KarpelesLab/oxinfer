@@ -1850,6 +1850,32 @@ fn deepseek_requests_follow_the_encoder() {
     }
 }
 
+/// A model of another chat format (a tiny Qwen3) has none of this: a `latest_reminder` message,
+/// a task and an image in a tool result are errors, not text of some other kind.
+#[test]
+fn other_formats_refuse_deepseek_fields() {
+    let tiny = TinyChat::new("no-reminders");
+    let s = serve(&format!("model=m={},device=cpu", tiny.0.display()));
+    let ask = |messages: Value| {
+        let req = json!({"model": "m", "messages": messages, "temperature": 0, "max_tokens": 2});
+        request(s.addr(), "POST", "/v1/chat/completions", &req.to_string())
+    };
+    let (st, body) = ask(json!([{"role": "user", "content": "Hi"}]));
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = ask(json!([{"role": "latest_reminder", "content": "Saturday"}, {"role": "user", "content": "Hi"}]));
+    assert!(st >= 400 && body.contains("latest_reminder"), "{st} {body}");
+    let (st, body) = ask(json!([{"role": "user", "content": "Hi", "task": "query"}]));
+    assert!(st >= 400 && body.contains("task"), "{st} {body}");
+    let picture = format!("data:image/bmp;base64,{}", b64_encode(&bmp(8, 8, 1)));
+    let (st, body) = ask(json!([
+        {"role": "user", "content": "Chart?"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "chart", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": [{"type": "image_url", "image_url": {"url": picture}}]},
+    ]));
+    assert!(st >= 400 && body.contains("error"), "{st} {body}");
+    s.stop().unwrap();
+}
+
 /// Images inside tool results on a tiny random DeepSeek V4.1 with a vision tower, and the count
 /// of a prompt with images: a tool result's content parts keep their order, an image its span
 /// (17 positions for 24 x 16 pixels) with a blank line between the blocks, the same from an

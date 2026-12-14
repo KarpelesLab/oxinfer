@@ -43,11 +43,14 @@ when it sent none), and with tools declared every turn keeps its reasoning; tool
 consecutive user messages are one user message, a round's results in the order of its calls;
 array, object and number arguments of a call are written as the encoder's `to_json` writes
 them (`[1, 2]`, `{"a": 1.5}`, `1e-05`); `--reasoning-effort max` (`reasoning_effort`) puts the
-encoder's instruction in front. Checked against `encoding_dsv4.py`: the same text for 38
-conversations (`chat::tests::deepseek4_text_matches_encoder`; the fixture is
-`tools/deepseek41_tokens.py`'s). Not rendered: the `developer` and `latest_reminder` roles,
-task tokens and `response_format` in the system prompt; system messages among the others are
-joined into the system prompt (V4 has no token for them).
+encoder's instruction in front. The encoder's other inputs are taken as for V4.1
+([below](#reminders-tasks-response-format-and-kept-reasoning)): `latest_reminder` messages,
+a message's task, the response format in the system prompt and `drop_thinking`. Checked
+against `encoding_dsv4.py`: the same text for 79 conversations
+(`chat::tests::deepseek4_text_matches_encoder`; the fixture is `tools/deepseek41_tokens.py`'s).
+Not rendered: the `developer` role as the encoder writes it (the servers take it as a system
+message); system messages among the others are joined into the system prompt (V4 has no
+token for them). V4 has no images, so a tool result with one is refused.
 
 [Runtime interventions](interventions.md#runtime-interventions-neuron-edits-steering-abliteration-sae-features)
 work on this family: neuron edits of the shared and routed experts, steering, ablation, SAE
@@ -314,11 +317,70 @@ and everywhere with tools, results in the order of the calls, `to_json` argument
 system message among the others stands where it is, after a `<｜System｜>` token (it opens a
 turn as a user message does). A tool in a namespace is declared and called as
 `NAMESPACE::NAME`; the servers take OpenAI tools with a `namespace` (a string, or an object
-whose `description` goes in front of the tool's) and return such calls with one. In a
-stateful session (`Engine::send`, `--chat`) the context holds each reply as the model wrote
-it, reasoning included: what the encoder renders with `drop_thinking` off. `latest_reminder`
-messages, task tokens, `response_format` in the system prompt and images inside tool results
-are not rendered: no field of the engine's or the servers' messages carries them.
+whose `description` goes in front of the tool's) and return such calls with one.
+
+### Reminders, tasks, response format and kept reasoning
+
+What else the V4 and V4.1 encoders take, with the encoder's own names where a request
+carries it (the servers' fields are in [server.md](server.md), the flags in
+[cli.md](cli.md)):
+
+| encoder | request (both chat APIs) | engine | CLI |
+|---|---|---|---|
+| a message of role `latest_reminder` | the same message, where it stands | `Message::latest_reminder`; `ChatConfig::latest_reminder` puts one after the system messages that open a conversation which has none | `--latest-reminder TEXT` |
+| a message's `task` (`action`, `query`, `authority`, `domain`, `title`, `read_url`) | `task` on a user or assistant message | `Message::with_task`; `ChatConfig::task` for the user messages that have none | `--task NAME` |
+| `response_format` of the system message | `response_format` of the request | `ChatConfig::response_format` | |
+| `drop_thinking=False` | `"drop_thinking": false` (also in `chat_template_kwargs`) | `ChatConfig::keep_reasoning` | `--keep-reasoning` |
+| image blocks in a tool message (V4.1) | image parts in a `tool` message's content; `image` blocks in an Anthropic `tool_result` | `Message::tool(..).with_parts(..).with_media(..)` | |
+
+- A reminder is `<｜latest_reminder｜>` and its text. A reply that follows one directly is
+  opened before it, as the encoder does (`<｜User｜>Hi<｜Assistant｜></think><｜latest_reminder｜>...`).
+- A task's token ends the prompt in place of `<｜Assistant｜>` and `<think>` / `</think>`
+  (`action` comes after them: `<｜Assistant｜><think><｜action｜>`); on an assistant message it
+  follows the reply's end of sentence. The reply to a task is not split into reasoning and
+  text, and is written back without a reasoning part. A user message merged into the one
+  before it loses its task, and a user message is not merged into one that has a task, as in
+  the encoder.
+- The response format is written at the end of the system message that opens the conversation
+  (after the tools; an empty system message is added for it): `## Response Format:` and the
+  schema as the encoder's `to_json` writes it. For `json_schema` that is the request's schema,
+  and the reply is also held to it by constrained decoding, as for every other model. For
+  `json_object`, which names no schema, `{"type": "object"}` is written: the encoder defines
+  no such form, this is oxinfer's choice. `text` writes nothing.
+- These tokens must be in the tokenizer: without `<｜latest_reminder｜>` or the task's token
+  the request is an error that names it (V4 included, whose prompt is otherwise tokenized as
+  one string).
+- An image in a tool result is its span inside `<tool_result>`, the result's blocks joined
+  by blank lines in their order.
+
+In a stateful session (`Engine::send`, `Engine::send_tool_results`, the C API; the command
+line's `--chat` sends the whole conversation each turn, `Engine::chat`) the engine keeps the
+session's messages and renders the
+conversation as `Engine::chat` does, so a session reads as the encoder writes it: in thinking
+mode without tools the reasoning of the replies before the new message is dropped. (It used
+to stay, each reply being kept as the model wrote it: the encoder's `drop_thinking` off, now
+`keep_reasoning`.) What this costs in cache reuse: when the conversation's text only grows
+(chat mode, tools declared, `keep_reasoning`) the cache is continued from its own tokens and
+nothing is fed again; when a past reply's reasoning goes, the cache is cut back to the end of
+the previous prompt, where it has a checkpoint, and the last reply's text is fed again without
+its reasoning (`engine::tests::deepseek_sessions_follow_the_encoder`: the second turn's prompt
+is `Engine::chat`'s for the same messages, with all of the first prompt but its last token
+reused). The two conflict only there, and the encoder's form wins. A context that came from
+elsewhere (a restored session snapshot, so `--chat` after `--load-session`;
+`Engine::complete`) is continued as before: the turn is appended to it as the model's reply
+left it, and `ChatConfig::latest_reminder` / `task` are not written in such appended turns.
+
+Checked against the encoders (`tools/deepseek41_tokens.py`, both encoders run with
+`drop_thinking` as the case says): 52 conversations with reminders (17), tasks (23), a
+response format (8) and kept reasoning (7) among the 117 below. Through the servers
+(`tools/deepseek41_image_tokens.py`, [below](#image-input)): 29 request bodies with these fields
+and with images in tool results. On tiny models whose tokenizer has the reminder and task
+tokens (`deepseek4::tiny::write_chat_tasks`), `tests/server.rs`
+(`deepseek_requests_follow_the_encoder`, `deepseek41_tool_results_with_images`) checks the
+prompt's length for each field through both APIs, and `tests/cli.rs`
+(`deepseek_reminder_and_task_flags`) the prompt ids of the flags through both decoding loops.
+None of this was run on the real weights: what the models answer to a reminder or a task is
+not measured here.
 
 Agreement with DeepSeek's code, run in float32 with its TileLang kernels replaced by PyTorch and
 the engram table read as floats (`tools/ref_deepseek41.py`), on a tiny random checkpoint in the
@@ -391,11 +453,13 @@ is text; so is any special token in a past reply but the eight grounding tags. R
 (`--raw`, `Engine::complete`, `/v1/completions`) are tokenized whole, special tokens included,
 as before, and so are the prompts of every other model. Checked against `tokenize_prompt` with
 the checkpoint's `tokenizer.json` (`tools/deepseek41_tokens.py` writes the fixture): the same
-ids for 75 prompts, 16332 tokens. 65 are conversations rendered here, whose text and control-token
+ids for 127 prompts, 21565 tokens. 117 are conversations rendered here, whose text and control-token
 ranges are the encoder's too: chat and thinking mode, tools with and without a system prompt,
 rounds of tool calling, and special tokens spelled in the user message, the system prompt, a tool
-description, tool results, a past reply and its call's name and arguments (12 of the 65 have
-other ids than their text tokenized whole; the other 53 have the same); and, of the 65, 16
+description, tool results, a past reply and its call's name and arguments (21 of the 117 have
+other ids than their text tokenized whole; the other 96 have the same); 52 with reminders,
+tasks, a response format or kept reasoning
+([above](#reminders-tasks-response-format-and-kept-reasoning)); and, of the first 65, 16
 conversations with past replies and their reasoning (13 in thinking mode: with and without
 tools, the reasoning sent back or not, results pending, a reply to continue, grounding tags in
 the reasoning; 3 in chat mode, where reasoning sent back is not written), 2 with arguments and
@@ -403,16 +467,18 @@ schemas of every JSON kind (nested arrays and objects, non-ASCII text, escapes, 
 `1e-05`, `1e+16` and `1.2345678901234567e+30`, booleans, null) and one whose reply ends in
 blank lines before its calls, 9 with a system
 message among the others, 7 with a reasoning effort, one with a tool in a namespace, and 5
-with merged user messages or results sent in another order than the calls. 26 of the 65 are
+with merged user messages or results sent in another order than the calls. 27 of the 117 are
 also rendered a turn at a time (the `*_prompt` methods), with the same parts, and the calls
-of the past replies parse back from the rendered text (25 calls; 12 for V4). 10 are the
-encoder's five test conversations in both modes, which use roles this format does not render:
-its text and spans, tokenized here. A unit test holds this with the tokenizer cut down to 600 merges
+of the past replies parse back from the rendered text (32 calls; 15 for V4). 10 are the
+encoder's five test conversations in both modes, which have fields this format does not
+render (tools on a system message among the others): its text and spans, tokenized here. A unit test holds this with the tokenizer cut down to 600 merges
 (`deepseek41_tokens_match_encoder`), and with the real one when
 `OXINFER_DS41_TOKENIZER` names the checkpoint's `tokenizer.json` or a GGUF file of the model
 (`deepseek41_tokens_match_encoder_real_tokenizer`, ignored otherwise): run with the
 `tokenizer.json` of `-1214` and with the tokenizer rebuilt from the header of AtomicChat's
-AD-MXFP4 GGUF as the loader rebuilds it, the same 16332 ids with both. On the tiny checkpoint,
+AD-MXFP4 GGUF as the loader rebuilds it, the same 16332 ids with both for the 75 prompts the
+fixture had then; with the `tokenizer.json` of `-1214` again for the 127 it has now, the same
+21565 ids (the GGUF's tokenizer was not run again). On the tiny checkpoint,
 engine and server tests check that a spelled token is fed as its bytes, that the next turn of
 a thinking conversation reuses the previous prompt but its last token (the generation prompt's
 `<think>`, which a closed turn replaces with `</think>`), and that `/v1/messages/count_tokens`
@@ -592,8 +658,8 @@ checkpoint as GGUF with its tower as a projector file beside it (`deepseek41_ggu
 a span of 98 positions, the budget of 1024 a projector file implies): prefill 2.3e-4 /
 1.1e-10 (300/300), decode 6.8e-5 / 3.4e-11 (16/16). The prompt of a chat with two images, each
 placeholder written once per position, gets the ids of DeepSeek's `encode_case` and
-`prepare_vl_inputs` (143 of 143, the official tokenizer). The prompts of 22 chat requests, 18
-in the OpenAI form and 4 in the Anthropic one, rendered as `Engine::chat` renders a
+`prepare_vl_inputs` (143 of 143, the official tokenizer). The prompts of 51 chat requests, 41
+in the OpenAI form and 10 in the Anthropic one, rendered as `Engine::chat` renders a
 conversation (`engine::render_conversation`), are those of DeepSeek's `encode_messages` on
 the same blocks, with one position an image (`tools/deepseek41_image_tokens.py`,
 `tests/data/deepseek41_image_tokens.json`): images before, after and between texts, two
@@ -601,8 +667,12 @@ images, an image alone, text parts only, a text that starts with newlines, two t
 consecutive user messages, a system message at the start and one among the other messages,
 thinking with a past reply's reasoning sent back, and tool results followed by a message
 with images, which the encoder merges into one user message (with tools declared and
-without, and as an Anthropic `tool_result` block beside an image); 2898 tokens with the
-tests' small tokenizer, 1423 with the official one (a test that needs
+without, and as an Anthropic `tool_result` block beside an image), images inside tool
+results (text and image blocks in both orders, an image alone, two results sent in another
+order than their calls, Anthropic `tool_result` blocks with images), and reminders, tasks,
+a response format and `drop_thinking`
+([above](#reminders-tasks-response-format-and-kept-reasoning)); 10475 tokens with the
+tests' small tokenizer, 4931 with the official one (a test that needs
 `OXINFER_DS41_TOKENIZER`). Two more requests spell the placeholder in a message's text: the
 encoder refuses them, and here the spelled one is text. Through the engine and the server on
 a tiny model written in Rust (`deepseek4::tiny::write_chat_vision`): unit and server tests

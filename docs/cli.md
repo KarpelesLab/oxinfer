@@ -16,6 +16,9 @@ Useful flags:
 | `--system TEXT` | system prompt (default: a short one saying the model runs locally, with the local date, weekday and time zone; not the time of day, which the model gets from `get_current_datetime` with `--tools`) |
 | `--no-system` | no system prompt (also implied by `--raw` and `--dump-logits`) |
 | `--reasoning-effort V` | with `--think`, how thoroughly to reason, for the models whose prompt says it: DeepSeek V4.1 a number from 1 to 100, `low` (50), `high` (75, the default) or `max` (100); DeepSeek V4 `max` (see [DeepSeek V4](deepseek-v4.md)); `none` turns thinking off; other models ignore it |
+| `--latest-reminder TEXT` | DeepSeek V4 / V4.1: a `latest_reminder` message (the date, the place, the language...) after the system prompt, as their encoder writes it (see [DeepSeek V4.1](deepseek-v4.md#reminders-tasks-response-format-and-kept-reasoning)); the tokenizer must have the `<｜latest_reminder｜>` token |
+| `--task NAME` | DeepSeek V4 / V4.1: the task the reply is for, `action`, `query`, `authority`, `domain`, `title` or `read_url`: its token ends the prompt in place of the generation prompt (`action` after it), and the reply is not split into reasoning and text |
+| `--keep-reasoning` | DeepSeek V4 / V4.1 with `--think --chat`: keep the reasoning of past replies in the prompt (the encoder's `drop_thinking` off); by default it is dropped without tools, as their encoder does |
 | `--tools` | let the model call built-in tools: `get_current_datetime` and `calculate` (see [Tool calling](tool-calling.md)) |
 | `--print-prompt` | print the fully formatted prompt and exit |
 | `--raw` | Feed the prompt as-is, without a chat template. Gemma starts with `<bos>`. Use this for base models such as `Qwen/Qwen3.5-4B-Base`. Without `--raw`, a Qwen-family folder with no template in `chat_template.jinja` or `tokenizer_config.json` uses ChatML. |

@@ -17,6 +17,11 @@ calculator:
 # The result of 1234.5 x 6789 - 2^20 is **7332444.5**.
 ```
 
+The calculator keeps integers exact: integer operands of `+`, `-`, `*`, `%`, `^` and of a
+division without a remainder are 128-bit integers, so `987654321 * 123456789` is
+`121932631112635269` (as doubles it was `121932631112635260`). A fraction, a function, or a
+result past 128 bits falls back to double precision.
+
 In the browser the model gets `get_datetime` and `run_javascript`, which runs the code it writes in
 a Web Worker with the network and storage APIs removed and a 5 s limit (hardening, not a security
 boundary). Its system prompt describes where it runs: browser, operating system, language, time

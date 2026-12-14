@@ -266,7 +266,9 @@ mod tests {
         p.push_control("<e>");
         p.push_template("more");
         let rest = p.after("<s>Hi <e> there").unwrap();
-        assert_eq!((rest.to_string().as_str(), rest.control_spans()), ("<e>more", vec![0..3]));
+        assert_eq!(rest.to_string(), "<e>more");
+        assert_eq!(rest.control_spans().first(), Some(&(0..3)));
+        assert_eq!(rest.control_spans().len(), 1);
         assert_eq!(p.after("").unwrap(), p);
         assert!(p.after("<s>Hi <e> there<e>more").unwrap().is_empty());
         // Inside a part, before text that is no control token, or another text.
