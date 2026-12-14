@@ -272,6 +272,9 @@ fn prepare_sources(src: &Sources, files: &ModelFiles, text_hidden: usize) -> Res
     if let Some((ic, side)) = crate::inkling_vision::Inkling2VisionConfig::load_with(args.model, &args.mmproj)? {
         return prepare_inkling(src, files, text_hidden, ic, side);
     }
+    if let Some((vc, token_id, side)) = crate::deepseek41_vision::load_with(args.model, &args.mmproj)? {
+        return prepare_deepseek41(src, files, text_hidden, vc, token_id, side);
+    }
     if crate::lfm3_omni::is_omni(args.model) {
         return prepare_lfm3_omni(src, files, text_hidden);
     }
@@ -541,6 +544,64 @@ fn prepare_inkling(
         text.push_str("<|end_message|>");
         feats.push(MmFeature {
             token_id: tower.cfg.image_token_id,
+            emb,
+            n,
+            grids: Vec::new(),
+        });
+    }
+    Ok((text, feats))
+}
+
+/// DeepSeek V4.1 images: each a run of placeholders, one per position of its span (start, the
+/// rows of the grid each closed by a newline, end: the tower gives the embeddings of them all),
+/// followed by a blank line as the reference encoder joins content blocks, in front of the text.
+fn prepare_deepseek41(
+    src: &Sources,
+    files: &ModelFiles,
+    text_hidden: usize,
+    vc: crate::config::Ds41VisionConfig,
+    token_id: u32,
+    side: Option<PathBuf>,
+) -> Result<(String, Vec<MmFeature>)> {
+    use crate::deepseek41_vision as dv;
+    let args = src.req;
+    if src.n_videos() > 0 || src.n_audios() > 0 {
+        bail!("this model takes images only (no video or audio)");
+    }
+    let t = Instant::now();
+    // A GGUF model's tower: the mmproj file, under the checkpoint's names.
+    let side = match side {
+        Some(p) => Some(dv::open_mmproj(&p)?),
+        None => None,
+    };
+    let tower = dv::DeepSeek41Vision::load(vc, side.as_ref().unwrap_or(files), text_hidden)?;
+    let (mut text, mut feats) = (String::new(), Vec::new());
+    for i in 0..src.n_images() {
+        let (what, img) = src.image(i)?;
+        let px = tower.preprocess(&img.data, img.width, img.height, args.max_soft_tokens)?;
+        let emb = tower.encode(&px);
+        let n = emb.len() / text_hidden;
+        eprintln!(
+            "[image {what}: {}x{} -> {}x{} pixels, {}x{} patches -> {}x{} cells, {} positions, {:.2}s]",
+            img.width,
+            img.height,
+            px.plan.width,
+            px.plan.height,
+            px.n_vit_w,
+            px.n_vit_h,
+            px.plan.n_llm_w,
+            px.plan.n_llm_h,
+            n,
+            t.elapsed().as_secs_f64()
+        );
+        if let (Some(prefix), 0) = (args.dump_mm, i) {
+            dump(&format!("{}_pixels.bin", prefix.display()), &px.patches)?;
+            dump(&format!("{}_image.bin", prefix.display()), &emb)?;
+        }
+        text.push_str(&dv::IMAGE_PLACEHOLDER.repeat(n));
+        text.push_str("\n\n");
+        feats.push(MmFeature {
+            token_id,
             emb,
             n,
             grids: Vec::new(),

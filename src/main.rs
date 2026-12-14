@@ -445,8 +445,9 @@ fn usage() -> ! {
          \x20 --frames-fps F       frame rate of a directory of frames (default 24)\n\
          \x20 --max-soft-tokens N  image token budget: Gemma 4: 70, 140, 280 (default), 560 or 1120;\n\
          \x20                      Qwen: merged tokens of 32x32 pixels (default 16384)\n\
+         \x20                      DeepSeek V4.1: positions of an image's span (default 1024)\n\
          \x20 --dump-mm PREFIX     write multimodal soft tokens / patches as f32 files (for reference checks)\n\
-         \x20 --mmproj FILE|none   Mistral Large 4, Qwen3.5-family (Qwen3.8-Flash-Next): the vision tower\n\
+         \x20 --mmproj FILE|none   Mistral Large 4, Qwen3.5-family (Qwen3.8-Flash-Next), DeepSeek V4.1: the vision tower\n\
          \x20                      (llama.cpp mmproj GGUF, path or org/repo/file; default: the checkpoint's,\n\
          \x20                      or the mmproj*.gguf beside a GGUF model, which org/repo:QUANT\n\
          \x20                      fetches with it), or none (nothing fetched)\n\
@@ -3356,6 +3357,9 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
         None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && !oxinfer::gpu::plain_decode_preferred() => beside.clone(),
         None => None,
     };
+    if let oxinfer::pixtral::Mmproj::File(p) = &args.mmproj {
+        args.mmproj = oxinfer::pixtral::Mmproj::File(resolve_file(&p.to_string_lossy(), args.cache_dir.as_deref())?);
+    }
     let cfg = config::DeepSeek4Config::load(&args.model)?;
     let draft = match draft {
         Some(_) if cfg.ernie.is_some() && args.draft.is_some() => bail!("DSpark drafts are not supported for ERNIE 5.5"),
@@ -3414,9 +3418,13 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
     if let Some(out) = &args.save_quantized {
         return save_quantized(&args.model, out, &files, model.quant);
     }
-    if !mm_request(&args).is_empty() {
+    let mm = if mm_request(&args).is_empty() {
+        Default::default()
+    } else if !model.cfg.v41 {
         bail!("{name} takes text only here");
-    }
+    } else {
+        oxinfer::mm::prepare(&mm_request(&args), &files, model.cfg.hidden_size)?
+    };
     // The draft (11 GB, mostly experts of which a pass reads a few) is mapped when the target
     // streams, so that its unused experts take no memory.
     let draft_files = match &draft {
@@ -3447,8 +3455,8 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
     *STREAM.lock().unwrap() = streamer.clone();
     TRACE.store(args.stream_trace, std::sync::atomic::Ordering::Relaxed);
     let r = match &draft {
-        Some(d) => run_dspark(&args, &model, d, &tok, &eos, fmt, streamer.as_deref(), Default::default()),
-        None => run_text(&args, &model, &tok, &eos, fmt, Default::default()),
+        Some(d) => run_dspark(&args, &model, d, &tok, &eos, fmt, streamer.as_deref(), mm),
+        None => run_text(&args, &model, &tok, &eos, fmt, mm),
     };
     // (`mincore` over V4.1's 231 GB of files takes seconds: only when tracing.)
     if let Some(s) = &streamer

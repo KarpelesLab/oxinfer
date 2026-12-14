@@ -4309,6 +4309,14 @@ impl Engine {
             Family::Inkling2 if crate::gguf::is_gguf(&self.info.path) => {
                 bail!("this checkpoint has no vision tower (for a GGUF model: no inkling2v mmproj file beside it; set the mmproj option)")
             }
+            Family::DeepSeek4 if self.mmproj == crate::pixtral::Mmproj::None => bail!("image input is disabled (mmproj none)"),
+            Family::DeepSeek4
+                if self.info.model_type == "deepseek_v41"
+                    && crate::deepseek41_vision::load_with(&self.info.path, &self.mmproj)?.is_some() => {}
+            Family::DeepSeek4 if self.info.model_type == "deepseek_v41" && crate::gguf::is_gguf(&self.info.path) => {
+                bail!("this checkpoint has no vision tower (for a GGUF model: no deepseek41v mmproj file beside it; set the mmproj option)")
+            }
+            Family::DeepSeek4 => bail!("this checkpoint has no vision tower (text only)"),
             _ => bail!("attachments are supported for Gemma 4 and Qwen3.5-family vision models only"),
         }
         Ok(())
@@ -6129,6 +6137,120 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxinfer-ds4-engine-{tag}-{v41}-{}", std::process::id()));
         crate::deepseek4::tiny::write_chat(&dir, v41, serde_json::json!({})).unwrap();
         dir
+    }
+
+    /// DeepSeek V4.1 takes images through its vision tower: a picture becomes a run of
+    /// placeholders, one per position of its span (start, the rows of cells each with a newline,
+    /// end), then a blank line, in front of the user's text, as DeepSeek's encoder renders an
+    /// image block before a text block; the reply depends on the picture and not on how the
+    /// prompt is cut into passes; the next turn reuses the cache past the picture, and another
+    /// engine gets the prompt back from the prompt cache. Without a tower (a text-only
+    /// checkpoint, `mmproj none`) images are refused.
+    #[cfg(feature = "media")]
+    #[test]
+    fn deepseek41_chat_with_images() {
+        use crate::deepseek41_vision::IMAGE_PLACEHOLDER;
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-engine-vision-{}", std::process::id()));
+        crate::deepseek4::tiny::write_chat_vision(&dir, serde_json::json!({})).unwrap();
+        let cache = std::env::temp_dir().join(format!("oxinfer-ds41-pc-vision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        // 24 x 16 pixels: 12 x 8 patches of 2, 4 x 3 cells, 3 * (4 + 1) + 2 = 17 positions.
+        let pics: Vec<PathBuf> = (0..3u8)
+            .map(|i| {
+                let p = dir.join(format!("pic{i}.bmp"));
+                bmp(&p, 24, 16, 1 + i * 70);
+                p
+            })
+            .collect();
+        let pic = |i: usize| Attachments {
+            images: vec![pics[i].clone()],
+            ..Default::default()
+        };
+        let mut o = cpu_options();
+        o.set("prompt_cache", cache.to_str().unwrap()).unwrap();
+        o.set("prompt_cache_min_tokens", "8").unwrap();
+        let load = |o: &EngineOptions| {
+            let mut e = Engine::load(dir.to_str().unwrap(), o).unwrap();
+            e.config_mut().max_tokens = 8;
+            e
+        };
+        let mut e = load(&o);
+        assert!(e.accepts_images());
+        let convo = |i: usize| {
+            vec![
+                Message::system("You look at pictures."),
+                Message::user("What is in the picture?").with_media(pic(i)),
+            ]
+        };
+        let (text, feats) = e.render(&convo(0)).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "<｜begin▁of▁sentence｜><｜System｜>You look at pictures.<｜User｜>{}\n\nWhat is in the picture?<｜Assistant｜></think>",
+                IMAGE_PLACEHOLDER.repeat(17)
+            )
+        );
+        assert_eq!(
+            (feats.len(), feats[0].n, feats[0].token_id),
+            (1, 17, crate::deepseek4::tiny::IMAGE_TOKEN)
+        );
+        let ids = e.tok.encode(text.as_str(), false).unwrap().get_ids().to_vec();
+        assert_eq!(ids.iter().filter(|&&t| t == crate::deepseek4::tiny::IMAGE_TOKEN).count(), 17);
+        let r = e.chat(&convo(0), &mut quiet).unwrap();
+        assert_eq!(r.stats.prompt_tokens, ids.len());
+        // Another picture of the same size: the same prompt tokens, another reply.
+        let other = load(&cpu_options()).chat(&convo(1), &mut quiet).unwrap();
+        assert_eq!(other.stats.prompt_tokens, ids.len());
+        assert_ne!(other.tokens, r.tokens, "the reply does not depend on the picture");
+        // The prompt in passes of 5 tokens (the span cut in four): the same reply.
+        let mut chunked = cpu_options();
+        chunked.set("prefill_chunk", "5").unwrap();
+        assert_eq!(load(&chunked).chat(&convo(0), &mut quiet).unwrap().tokens, r.tokens);
+        // A second turn with a second picture: the first prompt is reused.
+        let mut next = convo(0);
+        next.push(Message::assistant(format!("{}.", r.text)));
+        next.push(Message::user("And in this one?").with_media(pic(2)));
+        let r2 = e.chat(&next, &mut quiet).unwrap();
+        assert!(
+            r2.stats.cached_tokens + 1 >= ids.len(),
+            "{} cached of the previous prompt's {}",
+            r2.stats.cached_tokens,
+            ids.len()
+        );
+        e.flush_prompt_cache().unwrap();
+        let fresh = load(&cpu_options()).chat(&next, &mut quiet).unwrap();
+        assert_eq!(fresh.tokens, r2.tokens);
+        // From the disk in another engine: all of the prompt but its last token.
+        let again = load(&o).chat(&next, &mut quiet).unwrap();
+        assert_eq!(again.stats.restored_tokens + 1, r2.stats.cached_tokens + r2.stats.prompt_tokens);
+        assert_eq!(again.tokens, r2.tokens);
+        // The first picture swapped: nothing past it is reused.
+        let mut swapped = next.clone();
+        swapped[1].media = pic(1);
+        let before = ids.iter().position(|&t| t == crate::deepseek4::tiny::IMAGE_TOKEN).unwrap();
+        let s = e.chat(&swapped, &mut quiet).unwrap();
+        assert!(
+            s.stats.cached_tokens <= before,
+            "{} cached past the picture at {before}",
+            s.stats.cached_tokens
+        );
+        assert_eq!(load(&cpu_options()).chat(&swapped, &mut quiet).unwrap().tokens, s.tokens);
+
+        // No tower: `mmproj none`, and a text-only checkpoint.
+        let mut none = cpu_options();
+        none.set("mmproj", "none").unwrap();
+        let mut e = load(&none);
+        assert!(!e.accepts_images());
+        let err = e.chat(&convo(0), &mut quiet).unwrap_err();
+        assert!(format!("{err:#}").contains("mmproj none"), "{err:#}");
+        let plain = tiny_deepseek("noimage", true);
+        let mut e = Engine::load(plain.to_str().unwrap(), &cpu_options()).unwrap();
+        assert!(!e.accepts_images());
+        let err = e.chat(&convo(0), &mut quiet).unwrap_err();
+        assert!(format!("{err:#}").contains("no vision tower"), "{err:#}");
+        std::fs::remove_dir_all(&plain).ok();
+        std::fs::remove_dir_all(&cache).ok();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// DeepSeek V4 / V4.1: a next turn whose past reply is rendered otherwise than the model

@@ -1536,6 +1536,93 @@ fn deepseek41_chat_takes_special_tokens_in_messages_as_text() {
     }
 }
 
+/// Images on a tiny random DeepSeek V4.1 with a vision tower, through both chat APIs: the model
+/// is listed as taking images once loaded; a picture adds the positions of its span (17 for
+/// 24 x 16 pixels) and the blank line after it to the prompt, the same whether it comes as an
+/// OpenAI `image_url` or an Anthropic `image` block, and the two give the same reply; another
+/// picture gives another; the next turn reuses the cache past the picture. A text-only V4.1
+/// checkpoint refuses images.
+#[test]
+fn deepseek41_chat_with_images() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-vision-{}", std::process::id()));
+    let plain = std::env::temp_dir().join(format!("oxinfer-ds41-server-novision-{}", std::process::id()));
+    oxinfer::deepseek4::tiny::write_chat_vision(&dir, json!({})).unwrap();
+    oxinfer::deepseek4::tiny::write_chat(&plain, true, json!({})).unwrap();
+    let s = serve(&format!(
+        "model=ds={},device=cpu,parallel=1; model=plain={},device=cpu",
+        dir.display(),
+        plain.display()
+    ));
+    let ask = |model: &str, messages: &[Value]| {
+        let req = json!({"model": model, "messages": messages, "temperature": 0, "max_tokens": 8});
+        request(s.addr(), "POST", "/v1/chat/completions", &req.to_string())
+    };
+    let ok = |messages: &[Value]| {
+        let (st, body) = ask("ds", messages);
+        assert_eq!(st, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let picture = |seed: u8| b64_encode(&bmp(24, 16, seed));
+    let with = |seed: u8| {
+        json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": format!("data:image/bmp;base64,{}", picture(seed))}},
+            {"type": "text", "text": "What is in the picture?"}]})
+    };
+    let text_only = ok(&[json!({"role": "user", "content": "What is in the picture?"})]);
+    let a = ok(&[with(1)]);
+    let tokens = |v: &Value| v["usage"]["prompt_tokens"].as_u64().unwrap();
+    // The span and the two line feeds after it (the tiny tokenizer has a token per byte).
+    assert_eq!(tokens(&a), tokens(&text_only) + 17 + 2, "{a}");
+    let b = ok(&[with(141)]);
+    assert_eq!(tokens(&b), tokens(&a));
+    assert_ne!(
+        b["choices"][0]["message"]["content"], a["choices"][0]["message"]["content"],
+        "the reply does not depend on the picture"
+    );
+    // Listed with image input now that it is loaded.
+    let (st, body) = request(s.addr(), "GET", "/v1/models", "");
+    assert_eq!(st, 200, "{body}");
+    let models: Value = serde_json::from_str(&body).unwrap();
+    let entry = |id: &str| models["data"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap().clone();
+    assert_eq!(entry("ds")["modalities"]["input"], json!(["text", "image"]), "{body}");
+    // The Anthropic API: the same picture, the same prompt and reply.
+    let req = json!({"model": "ds", "max_tokens": 8, "temperature": 0, "messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": picture(1)}},
+        {"type": "text", "text": "What is in the picture?"}]}]});
+    let (st, body) = request(s.addr(), "POST", "/v1/messages", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let m: Value = serde_json::from_str(&body).unwrap();
+    let input = m["usage"]["input_tokens"].as_u64().unwrap() + m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    assert_eq!(input, tokens(&a), "{body}");
+    assert_eq!(m["content"][0]["text"], a["choices"][0]["message"]["content"], "{body}");
+    // A second turn: the first prompt, picture included, comes from the cache (one session:
+    // among several, a conversation that starts with a picture is not matched to its own).
+    let reply = a["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+    let next = ok(&[
+        with(1),
+        json!({"role": "assistant", "content": format!("{reply}.")}),
+        json!({"role": "user", "content": "And what color is it?"}),
+    ]);
+    let cached = next["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+    assert!(
+        cached + 1 >= tokens(&a),
+        "{cached} cached of the previous prompt's {}: {next}",
+        tokens(&a)
+    );
+    // No tower: refused, and listed as text only.
+    let (st, body) = ask("plain", &[with(1)]);
+    assert!((400..500).contains(&st) && body.contains("no vision tower"), "{st} {body}");
+    let (st, body) = ask("plain", &[json!({"role": "user", "content": "Hello"})]);
+    assert_eq!(st, 200, "{body}");
+    let (_, body) = request(s.addr(), "GET", "/v1/models", "");
+    let models: Value = serde_json::from_str(&body).unwrap();
+    let entry = |id: &str| models["data"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap().clone();
+    assert_eq!(entry("plain")["modalities"]["input"], json!(["text"]), "{body}");
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&plain).ok();
+}
+
 /// The same on tiny random DeepSeek V4 and V4.1 models, thinking on, with a prompt cache: the
 /// second turn reuses the cache up to the previous prompt (in-memory checkpoints), and
 /// after a restart the conversation comes back from the disk snapshots with the same reply.
