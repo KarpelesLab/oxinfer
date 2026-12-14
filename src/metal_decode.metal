@@ -437,20 +437,23 @@ inline float mdot(MXIQ2_S f, uint row, uint c, thread const X32& x) {
 // elements 0..15 and high nibbles 16..31, E2M1 codes), the routed experts of DeepSeek's releases
 // (`mvxd_MXFP4`). A byte's two values come from `mxfp4_h` as halves (doubled, as ggml's table: 0,
 // 1, 2, 3, 4, 6, 8, 12 and their negatives; low nibble in the low half), two bytes a multiply-add
-// against x's elements (j, j + 16, j + 1, j + 17); the block's scale (halved) on the sum.
+// against x's elements (j, j + 16, j + 1, j + 17) into two sums in turn; the block's scale
+// (halved) on the total. (2304 x 5120 gate / up pairs with 5120 x 2304 down sums, 6 experts: 565
+// GB/s with one sum, 600 with two; a table of 16 floats per nibble 543, the values built from
+// the codes' bits 505; one or four rows a SIMD-group instead of two 510.)
 struct MXMXFP4 { device const uchar* w; ulong rb; };
 inline float mdot(MXMXFP4 f, uint row, uint c, thread const X32& x) {
     device const uchar* B = f.w + (ulong)row * f.rb + (ulong)c * 17;
     uint e = B[0];
     float d = e < 2 ? as_type<float>(0x00200000u << e) : as_type<float>((e - 1) << 23);
-    float4 s = 0.f;
+    float4 s = 0.f, t = 0.f;
     for (uint i = 0; i < 4; i++) {
         uchar4 b = uchar4(*(device const packed_uchar4*)(B + 1 + 4 * i));
         float4 lo = x.v[i], hi = x.v[4 + i];
         s = fma(float4(as_type<half4>(uint2(mxfp4_h[b.x], mxfp4_h[b.y]))), float4(lo.x, hi.x, lo.y, hi.y), s);
-        s = fma(float4(as_type<half4>(uint2(mxfp4_h[b.z], mxfp4_h[b.w]))), float4(lo.z, hi.z, lo.w, hi.w), s);
+        t = fma(float4(as_type<half4>(uint2(mxfp4_h[b.z], mxfp4_h[b.w]))), float4(lo.z, hi.z, lo.w, hi.w), t);
     }
-    return d * hsum(s);
+    return d * hsum(s + t);
 }
 // ---- K-quants: 256-value super-blocks, 8 chunks of 32 each. Chunk k of a super-block covers 16
 // bytes of quants: group g = k / 2 (64 values), half h = k % 2; its low nibbles are values
