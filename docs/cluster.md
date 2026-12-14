@@ -1110,10 +1110,13 @@ machines were not asked again):
   from the model's configuration (above), it is 0.008 to 0.010 ms: the round trip, under the
   cost by 0.03 to 0.06 ms (what a hop costs beyond its bytes on loopback: the TLS records, the
   worker's thread waking; not added, being 30 to 60 us). The test uses one decode worker per
-  process to limit CPU contention and holds the estimate within a factor of three of the cost,
-  50 us either way. It also checks the reported estimate against the measured round trip plus
-  the time for the model's row and logits at the measured bandwidth, allowing for rounding
-  to the nearest microsecond. The halves were also estimated as half the model
+  process. It compares the greedy reply from the split with the whole model's reply and
+  checks the reported estimate against the measured round trip plus the time for the model's
+  row and logits at the measured bandwidth, allowing for rounding to the nearest microsecond.
+  The test times both runs. Their wall-clock difference also includes host scheduling
+  delays. To check the factor-of-three bound with a 50 µs margin on an idle host,
+  run `tools/bench/with-lock.sh cargo test --profile ci --all-features --test cluster_processes -- --ignored --exact split_latency_on_an_idle_host --nocapture`.
+  The halves were also estimated as half the model
   each whatever the share: a GPU that holds its 30% but not half the model was taken for the
   CPU; each half is now estimated on its own part. On the two Sparks the split by hand cost 2.0
   to 2.5 ms a token ([below](#the-link)) where this formula gives about 1.2 ms (1 MB of logits
