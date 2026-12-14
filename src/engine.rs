@@ -6704,6 +6704,233 @@ mod tests {
         }
     }
 
+    /// A tool result with an image on DeepSeek V4.1: the result's blocks in their order inside
+    /// `<tool_result>`, the image's span where its block is, and a reply that depends on it.
+    /// DeepSeek V4 takes no attachments there.
+    #[cfg(feature = "media")]
+    #[test]
+    fn deepseek41_tool_results_with_images() {
+        use crate::deepseek41_vision::IMAGE_PLACEHOLDER;
+        use crate::tools::ToolCall;
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-engine-toolimg-{}", std::process::id()));
+        crate::deepseek4::tiny::write_chat_vision(&dir, serde_json::json!({})).unwrap();
+        let pic = dir.join("pic.bmp");
+        bmp(&pic, 24, 16, 9);
+        let media = || Attachments {
+            images: vec![pic.clone()],
+            ..Default::default()
+        };
+        let load = || {
+            let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
+            e.config_mut().max_tokens = 8;
+            e
+        };
+        let convo = |parts: Vec<Part>| {
+            vec![
+                Message::user("Chart?"),
+                Message::assistant("").with_tool_calls(vec![ToolCall::new("chart", Default::default())]),
+                Message::tool("chart", "A chart:").with_parts(parts).with_media(media()),
+            ]
+        };
+        let e = load();
+        let span = IMAGE_PLACEHOLDER.repeat(17);
+        let rendered = |parts: Vec<Part>| {
+            let (p, feats) = e.render_prompt(&convo(parts)).unwrap();
+            assert_eq!(feats.iter().map(|f| f.n).collect::<Vec<_>>(), [17]);
+            let text = p.to_string();
+            let at = text.find("<｜User｜><tool_result>").unwrap();
+            (text[at..].to_string(), p.encode(&e.tok).unwrap())
+        };
+        let (after, after_ids) = rendered(vec![Part::Text("A chart:".into()), Part::Image]);
+        assert_eq!(
+            after,
+            format!("<｜User｜><tool_result>A chart:\n\n{span}</tool_result><｜Assistant｜></think>")
+        );
+        let (before, before_ids) = rendered(vec![Part::Image, Part::Text("A chart:".into())]);
+        assert_eq!(
+            before,
+            format!("<｜User｜><tool_result>{span}\n\nA chart:</tool_result><｜Assistant｜></think>")
+        );
+        assert_ne!(after_ids, before_ids);
+        // Without parts: the image in front of the text, as in a user message.
+        assert_eq!(rendered(Vec::new()).0, before);
+        let reply = |e: &mut Engine, m: &[Message]| e.chat(m, &mut quiet).unwrap();
+        let a = reply(&mut load(), &convo(vec![Part::Text("A chart:".into()), Part::Image]));
+        assert_eq!(a.stats.prompt_tokens, after_ids.len());
+        // Another picture of the same size: the same prompt tokens, another reply.
+        let other = dir.join("other.bmp");
+        bmp(&other, 24, 16, 150);
+        let mut swapped = convo(vec![Part::Text("A chart:".into()), Part::Image]);
+        swapped[2].media.images = vec![other];
+        let b = reply(&mut load(), &swapped);
+        assert_eq!(b.stats.prompt_tokens, a.stats.prompt_tokens);
+        assert_ne!(a.tokens, b.tokens, "the reply does not depend on the picture");
+        // The picture before the text: another prompt, another reply.
+        let c = reply(&mut load(), &convo(vec![Part::Image, Part::Text("A chart:".into())]));
+        assert_eq!(c.stats.prompt_tokens, a.stats.prompt_tokens);
+        assert_ne!(a.tokens, c.tokens, "the reply does not depend on where the picture is");
+        // The stateful calls take text results alone; V4 no attachment in a result.
+        let v4 = tiny_deepseek("toolimg", false);
+        let e4 = Engine::load(v4.to_str().unwrap(), &cpu_options()).unwrap();
+        let err = e4.render_prompt(&convo(Vec::new())).map(|_| ()).unwrap_err();
+        assert!(format!("{err:#}").contains("no attachments in a tool result"), "{err:#}");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&v4).ok();
+    }
+
+    /// The stateful calls on DeepSeek V4 / V4.1 ([`Engine::send`]) render the session's
+    /// messages as [`Engine::chat`] does: a past reply's reasoning is dropped as the encoders
+    /// drop it (the cache is cut back to the previous prompt, where it has a checkpoint) unless
+    /// [`ChatConfig::keep_reasoning`] is set; a conversation the cache holds as it is rendered
+    /// is continued from the cache's own tokens. [`ChatConfig::latest_reminder`] and
+    /// [`ChatConfig::task`] are written, and the answer to a task has no reasoning part.
+    #[test]
+    fn deepseek_sessions_follow_the_encoder() {
+        let (bos, eos) = ("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>");
+        let (user, assistant) = ("<｜User｜>", "<｜Assistant｜>");
+        for v41 in [false, true] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-ds4-engine-session-{v41}-{}", std::process::id()));
+            crate::deepseek4::tiny::write_chat_tasks(&dir, v41, false, serde_json::json!({})).unwrap();
+            let load = |think: bool| {
+                let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
+                e.config_mut().max_tokens = 12;
+                e.config_mut().think = think;
+                e.config_mut().system = SystemPrompt::Text("Be brief.".into());
+                e
+            };
+            // Thinking: the second turn is the conversation `chat` renders, the first reply's
+            // reasoning gone, fed from the checkpoint at the end of the first prompt.
+            let mut e = load(true);
+            let first = e.prompt_ids("Hi").unwrap();
+            let r1 = e.send("Hi", &mut quiet).unwrap();
+            assert!(!r1.thinking.is_empty(), "the model closed its reasoning at once");
+            let r2 = e.send("Bye", &mut quiet).unwrap();
+            let convo = |r: &Reply| {
+                vec![
+                    Message::user("Hi"),
+                    Message::assistant(r.text.clone()).with_reasoning(r.thinking.clone()),
+                    Message::user("Bye"),
+                ]
+            };
+            let dropped = e.chat_prompt_ids(&convo(&r1)).unwrap();
+            let text = e.render(&convo(&r1)).unwrap().0;
+            assert!(
+                text.ends_with(&format!("{user}Hi{assistant}</think>{}{eos}{user}Bye{assistant}<think>", r1.text)),
+                "v41 {v41}: {text}"
+            );
+            assert_eq!(r2.stats.cached_tokens + r2.stats.prompt_tokens, dropped.len(), "v41 {v41}");
+            assert_eq!(e.history[..dropped.len()], dropped[..], "v41 {v41}");
+            assert!(
+                r2.stats.cached_tokens + 1 >= first.len(),
+                "v41 {v41}: {} cached of the first prompt's {}",
+                r2.stats.cached_tokens,
+                first.len()
+            );
+            // The same reply as the conversation sent whole.
+            assert_eq!(load(true).chat(&convo(&r1), &mut quiet).unwrap().tokens, r2.tokens, "v41 {v41}");
+            // A third turn: again what `chat` renders of the session.
+            let r3 = e.send("Again", &mut quiet).unwrap();
+            let mut three = convo(&r1);
+            three.push(Message::assistant(r2.text.clone()).with_reasoning(r2.thinking.clone()));
+            three.push(Message::user("Again"));
+            let ids3 = e.chat_prompt_ids(&three).unwrap();
+            assert_eq!(r3.stats.cached_tokens + r3.stats.prompt_tokens, ids3.len(), "v41 {v41}");
+            assert!(r3.stats.cached_tokens + 1 >= dropped.len(), "v41 {v41}");
+            // `reset` starts another conversation.
+            e.reset();
+            let again = e.send("Hi", &mut quiet).unwrap();
+            assert_eq!((again.tokens, again.stats.prompt_tokens), (r1.tokens.clone(), first.len()));
+
+            // The reasoning kept: the first turn stays as the model wrote it.
+            let mut k = load(true);
+            k.config_mut().keep_reasoning = true;
+            let k1 = k.send("Hi", &mut quiet).unwrap();
+            assert_eq!(k1.tokens, r1.tokens);
+            let k2 = k.send("Bye", &mut quiet).unwrap();
+            let kept = k.render(&convo(&k1)).unwrap().0;
+            assert!(
+                kept.contains(&format!("{user}Hi{assistant}<think>{}</think>", k1.thinking)),
+                "{kept}"
+            );
+            assert!(
+                k2.stats.cached_tokens + k2.stats.prompt_tokens > dropped.len(),
+                "v41 {v41}: the reasoning is not in the prompt"
+            );
+            assert!(k2.stats.cached_tokens + 1 >= first.len(), "v41 {v41}");
+
+            // Chat mode with a reply held to a schema (so that its text is its tokens): the
+            // conversation is the cache's and more, and nothing of it is fed again.
+            let mut c = load(false);
+            c.config_mut().response_format = crate::constrain::ResponseFormat::JsonSchema(
+                serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}),
+            );
+            let p1 = c.prompt_ids("Hi").unwrap();
+            let c1 = c.send("Hi", &mut quiet).unwrap();
+            assert!(c1.text.is_ascii() && c1.text.starts_with('{'), "{:?}", c1.text);
+            let held = c.context_len();
+            assert!(held >= p1.len() + c1.tokens.len() - 1);
+            let c2 = c.send("Bye", &mut quiet).unwrap();
+            assert!(
+                c2.stats.cached_tokens >= held,
+                "v41 {v41}: {} cached of the {held} tokens in the cache",
+                c2.stats.cached_tokens
+            );
+            assert_eq!(c.history[..p1.len()], p1[..]);
+            assert_eq!(c.history[p1.len()..p1.len() + c1.tokens.len()], c1.tokens[..], "v41 {v41}");
+            let whole = vec![Message::user("Hi"), Message::assistant(c1.text.clone()), Message::user("Bye")];
+            let text = c.render(&whole).unwrap().0;
+            // (The cache holds the tokens the model has run: all but the reply's last one.)
+            let fed = c.tok.decode(&c.history[..c.history.len() - c2.tokens.len()], false).unwrap();
+            assert_eq!(format!("{fed}</think>"), text, "v41 {v41}");
+            assert!(text.contains(
+                "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{\"type\": \"object\", "
+            ));
+
+            // The configured reminder and task.
+            let mut t = load(true);
+            let sys = if v41 {
+                format!(
+                    "{bos}<｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBe brief."
+                )
+            } else {
+                format!("{bos}Be brief.")
+            };
+            t.config_mut().latest_reminder = Some("Saturday".into());
+            assert_eq!(
+                t.prompt_text("Hi"),
+                format!("{sys}<｜latest_reminder｜>Saturday{user}Hi{assistant}<think>")
+            );
+            t.config_mut().task = Some(chat::Task::Query);
+            assert_eq!(
+                t.prompt_text("Hi"),
+                format!("{sys}<｜latest_reminder｜>Saturday{user}Hi<｜query｜>")
+            );
+            let q = t.send("Hi", &mut quiet).unwrap();
+            // (The reply starts as text, not as reasoning: this random model writes no
+            // `</think>` within these tokens, as the first turn above shows.)
+            assert!(!q.tokens.contains(&t.tok.added_token_to_id("</think>").unwrap()));
+            assert!(!q.text.is_empty(), "v41 {v41}: {:?} {:?}", q.thinking, q.tokens);
+            // The answer is written back without a reasoning part.
+            let asked = vec![Message::user("Hi"), Message::assistant(q.text.clone()), Message::user("Bye")];
+            let text = t.render(&asked).unwrap().0;
+            assert!(
+                text.ends_with(&format!("{user}Hi<｜query｜>{}{eos}{user}Bye<｜query｜>", q.text)),
+                "v41 {v41}: {text}"
+            );
+            t.reset();
+            t.config_mut().task = Some(chat::Task::Action);
+            assert!(t.prompt_text("Hi").ends_with(&format!("{user}Hi{assistant}<think><｜action｜>")));
+            // A tokenizer without these tokens: an error.
+            let plain = tiny_deepseek("session-plain", v41);
+            let mut e = Engine::load(plain.to_str().unwrap(), &cpu_options()).unwrap();
+            e.config_mut().latest_reminder = Some("Saturday".into());
+            let err = e.send("Hi", &mut quiet).map(|_| ()).unwrap_err();
+            assert!(format!("{err:#}").contains("latest_reminder"), "{err:#}");
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::remove_dir_all(&plain).ok();
+        }
+    }
+
     /// DeepSeek V4 / V4.1 conversations are rendered as their encoders render them
     /// ([`ChatFormat::conversation_prompt`]): in thinking mode the turns before the last user
     /// message are closed and their reasoning dropped, unless tools are declared; V4.1 writes

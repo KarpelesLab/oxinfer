@@ -1690,6 +1690,278 @@ fn deepseek41_chat_with_images() {
     std::fs::remove_dir_all(&plain).ok();
 }
 
+/// What the DeepSeek V4 / V4.1 encoders take besides the usual messages, through both chat APIs
+/// on tiny random models whose tokenizer has the reminder and task tokens (one token per byte
+/// otherwise, so a prompt's length tells what was written): a `latest_reminder` message, a
+/// message's `task`, `response_format` written in the system message, and `drop_thinking`.
+#[test]
+fn deepseek_requests_follow_the_encoder() {
+    for v41 in [false, true] {
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-server-req-{v41}-{}", std::process::id()));
+        let plain = std::env::temp_dir().join(format!("oxinfer-ds4-server-req-plain-{v41}-{}", std::process::id()));
+        oxinfer::deepseek4::tiny::write_chat_tasks(&dir, v41, false, json!({})).unwrap();
+        oxinfer::deepseek4::tiny::write_chat(&plain, v41, json!({})).unwrap();
+        let s = serve(&format!(
+            "model=ds={},device=cpu; model=plain={},device=cpu",
+            dir.display(),
+            plain.display()
+        ));
+        let post = |path: &str, req: &Value| {
+            let (st, body) = request(s.addr(), "POST", path, &req.to_string());
+            (st, serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body)))
+        };
+        let chat = |messages: Value, extra: Value| {
+            let mut req = json!({"model": "ds", "messages": messages, "temperature": 0, "max_tokens": 2});
+            for (k, x) in extra.as_object().unwrap() {
+                req[k] = x.clone();
+            }
+            post("/v1/chat/completions", &req)
+        };
+        // The prompt's tokens of a chat request with these messages and fields.
+        let prompt = |messages: Value, extra: Value| {
+            let (st, v) = chat(messages, extra);
+            assert_eq!(st, 200, "{v}");
+            v["usage"]["prompt_tokens"].as_u64().unwrap()
+        };
+        // The same of a Messages request.
+        let anthropic = |messages: Value, extra: Value| {
+            let mut req = json!({"model": "ds", "system": "Be brief.", "max_tokens": 2, "temperature": 0, "messages": messages});
+            for (k, x) in extra.as_object().unwrap() {
+                req[k] = x.clone();
+            }
+            let (st, v) = post("/v1/messages", &req);
+            assert_eq!(st, 200, "{v}");
+            v["usage"]["input_tokens"].as_u64().unwrap() + v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0)
+        };
+        let system = || json!({"role": "system", "content": "Be brief."});
+        let user = |text: &str| json!({"role": "user", "content": text});
+        let hi = prompt(json!([system(), user("Hi")]), json!({}));
+        assert_eq!(anthropic(json!([user("Hi")]), json!({})), hi, "v41 {v41}");
+
+        // A reminder: its token and its text, where it stands.
+        let note = "2026-02-21, Saturday";
+        let reminder = json!({"role": "latest_reminder", "content": note});
+        let reminded = prompt(json!([system(), reminder, user("Hi")]), json!({}));
+        assert_eq!(reminded, hi + 1 + note.len() as u64, "v41 {v41}");
+        assert_eq!(anthropic(json!([reminder, user("Hi")]), json!({})), reminded, "v41 {v41}");
+        let later = json!([system(), user("Hi"), {"role": "assistant", "content": "Hello."}, reminder, user("Bye")]);
+        let without = json!([system(), user("Hi"), {"role": "assistant", "content": "Hello."}, user("Bye")]);
+        assert_eq!(
+            prompt(later, json!({})),
+            prompt(without, json!({})) + 1 + note.len() as u64,
+            "v41 {v41}"
+        );
+        // A tokenizer without the reminder's token cannot write it: an error, not other text.
+        let (st, v) = post(
+            "/v1/chat/completions",
+            &json!({"model": "plain", "max_tokens": 2, "messages": [reminder, user("Hi")]}),
+        );
+        assert!(st >= 400 && v.to_string().contains("latest_reminder"), "{st} {v}");
+
+        // A task: its token in place of `<｜Assistant｜></think>` (in thinking mode, of
+        // `<｜Assistant｜><think>`); `action` after them.
+        let task = |name: &str| json!([system(), {"role": "user", "content": "Hi", "task": name}]);
+        let thinking = prompt(json!([system(), user("Hi")]), json!({"think": true}));
+        for name in ["query", "authority", "domain", "title", "read_url"] {
+            assert_eq!(prompt(task(name), json!({})), hi - 1, "v41 {v41}: {name}");
+            assert_eq!(prompt(task(name), json!({"think": true})), thinking - 1, "v41 {v41}: {name}");
+        }
+        assert_eq!(prompt(task("action"), json!({})), hi + 1, "v41 {v41}");
+        assert_eq!(prompt(task("action"), json!({"think": true})), thinking + 1, "v41 {v41}");
+        assert_eq!(
+            anthropic(json!([{"role": "user", "content": "Hi", "task": "query"}]), json!({})),
+            hi - 1,
+            "v41 {v41}"
+        );
+        // On a reply: the conversation ends with the reply, its end of sentence and the token.
+        let titled = json!([system(), user("Hi"), {"role": "assistant", "content": "Hello.", "task": "title"}]);
+        let open = json!([system(), user("Hi"), {"role": "assistant", "content": "Hello."}, user("")]);
+        // (`open` ends `<eos><｜User｜><｜Assistant｜></think>`, `titled` `<eos><｜title｜>`.)
+        assert_eq!(prompt(titled, json!({})) + 2, prompt(open, json!({})), "v41 {v41}");
+        let (st, v) = chat(task("summary"), json!({}));
+        assert_eq!((st, &v["error"]["param"]), (400, &json!("messages")), "{v}");
+        let (st, v) = chat(
+            json!([{"role": "system", "content": "Be brief.", "task": "query"}, user("Hi")]),
+            json!({}),
+        );
+        assert_eq!(st, 400, "{v}");
+
+        // The response format: a section of the system message, the schema as the encoder
+        // writes JSON; the reply is still held to the schema.
+        let header = "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n";
+        let schema = json!({"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]});
+        let written = r#"{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}"#;
+        let format = json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}});
+        let (st, v) = chat(json!([system(), user("Hi")]), format.clone());
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(
+            v["usage"]["prompt_tokens"].as_u64().unwrap(),
+            hi + (header.len() + written.len()) as u64,
+            "v41 {v41}"
+        );
+        let reply = v["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+        assert!(reply.trim_start().starts_with('{'), "v41 {v41}: {reply:?}");
+        assert_eq!(
+            anthropic(json!([user("Hi")]), format.clone()),
+            hi + (header.len() + written.len()) as u64
+        );
+        // Without a system message: one that holds the section alone. V4.1 writes it after
+        // its `<｜System｜>` token, V4 right after the beginning of the sentence.
+        // (V4 writes the blank line before the section only after something.)
+        assert_eq!(
+            prompt(json!([user("Hi")]), format) + if v41 { 0 } else { 2 },
+            prompt(json!([user("Hi")]), json!({})) + u64::from(v41) + (header.len() + written.len()) as u64,
+            "v41 {v41}"
+        );
+        // A JSON object of no given schema: written as the schema of any object.
+        assert_eq!(
+            prompt(json!([system(), user("Hi")]), json!({"response_format": {"type": "json_object"}})),
+            hi + (header.len() + r#"{"type": "object"}"#.len()) as u64,
+            "v41 {v41}"
+        );
+        assert_eq!(
+            prompt(json!([system(), user("Hi")]), json!({"response_format": {"type": "text"}})),
+            hi
+        );
+
+        // `drop_thinking`: a past reply's reasoning is dropped without tools unless it is false
+        // (`<｜Assistant｜></think>Hello.` then, `<｜Assistant｜><think>abc</think>Hello.` kept).
+        let two = json!([system(), user("Hi"), {"role": "assistant", "content": "Hello.", "reasoning_content": "abc"}, user("Bye")]);
+        let dropped = prompt(two.clone(), json!({"think": true}));
+        assert_eq!(prompt(two.clone(), json!({"think": true, "drop_thinking": true})), dropped);
+        assert_eq!(
+            prompt(two.clone(), json!({"think": true, "drop_thinking": false})),
+            dropped + 4,
+            "v41 {v41}"
+        );
+        assert_eq!(
+            prompt(
+                two.clone(),
+                json!({"think": true, "chat_template_kwargs": {"drop_thinking": false}})
+            ),
+            dropped + 4,
+            "v41 {v41}"
+        );
+        let (st, v) = chat(two, json!({"drop_thinking": "no"}));
+        assert_eq!((st, &v["error"]["param"]), (400, &json!("drop_thinking")), "{v}");
+        s.stop().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&plain).ok();
+    }
+}
+
+/// Images inside tool results on a tiny random DeepSeek V4.1 with a vision tower, and the count
+/// of a prompt with images: a tool result's content parts keep their order, an image its span
+/// (17 positions for 24 x 16 pixels) with a blank line between the blocks, the same from an
+/// OpenAI `tool` message and from an Anthropic `tool_result` block; `count_tokens` gives the
+/// count of the prompt `/v1/messages` feeds, images included, whatever their size. DeepSeek V4,
+/// which has no images, refuses them.
+#[test]
+fn deepseek41_tool_results_with_images() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-toolimg-{}", std::process::id()));
+    let v4 = std::env::temp_dir().join(format!("oxinfer-ds4-server-toolimg-{}", std::process::id()));
+    oxinfer::deepseek4::tiny::write_chat_tasks(&dir, true, true, json!({})).unwrap();
+    oxinfer::deepseek4::tiny::write_chat(&v4, false, json!({})).unwrap();
+    let s = serve(&format!(
+        "model=ds={},device=cpu; model=v4={},device=cpu",
+        dir.display(),
+        v4.display()
+    ));
+    let post = |path: &str, req: &Value| {
+        let (st, body) = request(s.addr(), "POST", path, &req.to_string());
+        (st, serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body)))
+    };
+    let tools = json!([{"type": "function", "function": {"name": "chart", "description": "A chart.", "parameters": {"type": "object"}}}]);
+    let url = |w: usize, h: usize| json!({"type": "image_url", "image_url": {"url": format!("data:image/bmp;base64,{}", b64_encode(&bmp(w, h, 3)))}});
+    let call = json!({"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "chart", "arguments": "{}"}}]});
+    let openai = |model: &str, result: Value| {
+        let messages = json!([{"role": "user", "content": "Chart?"}, call, {"role": "tool", "tool_call_id": "c1", "content": result}]);
+        post(
+            "/v1/chat/completions",
+            &json!({"model": model, "messages": messages, "tools": tools, "temperature": 0, "max_tokens": 12}),
+        )
+    };
+    let tokens = |(st, v): (u16, Value)| {
+        assert_eq!(st, 200, "{v}");
+        (v["usage"]["prompt_tokens"].as_u64().unwrap(), v["choices"][0]["message"].clone())
+    };
+    let (text, _) = tokens(openai("ds", json!("A chart:")));
+    let (with, reply) = tokens(openai("ds", json!([{"type": "text", "text": "A chart:"}, url(24, 16)])));
+    // The blank line between the blocks and the span.
+    assert_eq!(with, text + 2 + 17);
+    let (alone, _) = tokens(openai("ds", json!([url(24, 16)])));
+    assert_eq!(alone, with - "A chart:".len() as u64 - 2);
+    // The order of the blocks is the prompt's: another reply with the image first.
+    let (first, _) = tokens(openai("ds", json!([url(24, 16), {"type": "text", "text": "A chart:"}])));
+    assert_eq!(first, with);
+    let long = json!({"type": "text", "text": "A chart, as asked:"});
+    assert_ne!(
+        tokens(openai("ds", json!([url(24, 16), long]))).1,
+        tokens(openai("ds", json!([long, url(24, 16)]))).1,
+        "the reply does not depend on where the picture is"
+    );
+    // The Anthropic API: the same prompt and reply.
+    let block = |w: usize, h: usize| json!({"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": b64_encode(&bmp(w, h, 3))}});
+    let body = |model: &str, result: Value| {
+        json!({"model": model, "max_tokens": 12, "temperature": 0,
+        "tools": [{"name": "chart", "description": "A chart.", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": "Chart?"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "chart", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": result}]},
+        ]})
+    };
+    let fed = |v: &Value| v["usage"]["input_tokens"].as_u64().unwrap() + v["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let (st, m) = post(
+        "/v1/messages",
+        &body("ds", json!([{"type": "text", "text": "A chart:"}, block(24, 16)])),
+    );
+    assert_eq!(st, 200, "{m}");
+    assert_eq!(fed(&m), with, "{m}");
+    assert_eq!(
+        m["content"][0]["text"].as_str().unwrap_or_default(),
+        reply["content"].as_str().unwrap_or_default(),
+        "{m}"
+    );
+
+    // `count_tokens`: the prompt's own count, for images of several sizes, in a user message
+    // and in a tool result (counted from their sizes: the tower is not run).
+    let mut counts = Vec::new();
+    for (w, h) in [(24, 16), (48, 32), (16, 40), (8, 8)] {
+        let mut req = body("ds", json!([block(w, h), {"type": "text", "text": "A chart:"}]));
+        req["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "assistant", "content": "Here."}));
+        req["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": [{"type": "text", "text": "And this one?"}, block(h, w)]}));
+        let (st, counted) = post("/v1/messages/count_tokens", &req);
+        assert_eq!(st, 200, "{counted}");
+        let (st, m) = post("/v1/messages", &req);
+        assert_eq!(st, 200, "{m}");
+        assert_eq!(counted["input_tokens"].as_u64().unwrap(), fed(&m), "{w} x {h}");
+        counts.push(fed(&m));
+    }
+    assert!(counts[1] > counts[0], "a larger image takes no more positions: {counts:?}");
+    counts.dedup();
+    assert!(counts.len() > 2, "{counts:?}");
+
+    // V4 has no images: a tool result with one is refused.
+    let (st, v) = openai("v4", json!([{"type": "text", "text": "A chart:"}, url(24, 16)]));
+    assert!((400..500).contains(&st), "{st} {v}");
+    let (st, _) = openai(
+        "v4",
+        json!([{"type": "text", "text": "A chart:"}, {"type": "text", "text": "none"}]),
+    );
+    assert_eq!(st, 200);
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&v4).ok();
+}
+
 /// DeepSeek V4 / V4.1 through the chat endpoints, what their encoders do with a conversation
 /// (the tiny tokenizer has one token per byte, so a prompt's length tells what was written):
 /// the reasoning effort, a past reply's reasoning kept with tools and dropped without, a system

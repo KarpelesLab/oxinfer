@@ -2719,10 +2719,12 @@ mod tests {
         assert_eq!((s.temperature, s.top_k, s.top_p), (1.0, 0, 1.0));
     }
 
-    /// A request with images among its content parts, rendered for DeepSeek V4.1 as the engine
-    /// renders it (`n` placeholders an image), against the encoder of DeepSeek-V4.1-Flash-1214
-    /// (`tests/data/deepseek41_image_tokens.json`, of `tools/deepseek41_image_tokens.py`): the
-    /// prompt, and the ids for `tok` (`key`: the fixture's). Returns the tokens compared.
+    /// A request rendered for DeepSeek V4.1 as the engine renders it (`n` placeholders an
+    /// image), against the encoder of DeepSeek-V4.1-Flash-1214
+    /// (`tests/data/deepseek41_image_tokens.json`, of `tools/deepseek41_image_tokens.py`):
+    /// images among the content parts of user messages and of tool results, `latest_reminder`
+    /// messages, a message's `task`, `response_format` and `drop_thinking`, through both APIs.
+    /// The prompt, and the ids for `tok` (`key`: the fixture's). Returns the tokens compared.
     fn deepseek41_blocks_against_encoder(tok: &crate::tokenizer::Tokenizer, key: &str) -> usize {
         use crate::chat::{DeepSeek41Chat, Prompt};
         const IMAGE: &str = crate::deepseek41_vision::IMAGE_PLACEHOLDER;
@@ -2743,12 +2745,13 @@ mod tests {
                     ..Default::default()
                 })
             });
-            let c = ChatConfig {
+            let mut c = ChatConfig {
                 system: SystemPrompt::None,
                 think: r.think == Some(true),
                 tools: r.tools.clone(),
                 ..Default::default()
             };
+            r.configure_effort(&f, &mut c, &super::super::ModelSpec::new("x").unwrap());
             (ms.collect(), c)
         };
         let fixture: Value = serde_json::from_str(include_str!("../../tests/data/deepseek41_image_tokens.json")).unwrap();
@@ -2793,7 +2796,7 @@ mod tests {
     #[test]
     fn deepseek41_content_blocks_match_encoder() {
         let tok = crate::tokenizer::Tokenizer::from_bytes(include_str!("../../tests/data/deepseek41_tokenizer_small.json")).unwrap();
-        assert_eq!(deepseek41_blocks_against_encoder(&tok, "small"), 2898);
+        assert_eq!(deepseek41_blocks_against_encoder(&tok, "small"), 10475);
     }
 
     /// With the checkpoint's own tokenizer: `$OXINFER_DS41_TOKENIZER` is its `tokenizer.json`.

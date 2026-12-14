@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Token ids of DeepSeek V4.1's own encoder (`encoding/encoding.py` of `-1214`:
-`encode_messages` then `tokenize_prompt`) for chat requests with images among their content
-blocks, for the check of the order the server and the engine keep them in
-(`server::openai::tests::deepseek41_content_blocks_match_encoder`).
+`encode_messages` then `tokenize_prompt`) for chat requests as the servers take them: images
+among the content blocks of user messages and of tool results, `latest_reminder` messages, a
+message's `task`, `response_format` and `drop_thinking`. For the check of what the server and
+the engine make of a request (`server::openai::tests::deepseek41_content_blocks_match_encoder`,
+and over HTTP `deepseek41_requests_follow_the_encoder` of `tests/server.rs`).
 
   python3 -I tools/deepseek41_image_tokens.py --encoding DIR/encoding/encoding.py \
       --tokenizer DIR/tokenizer.json --small tests/data/deepseek41_tokenizer_small.json \
@@ -12,8 +14,8 @@ Needs `tokenizers`. `--small` is the cut-down tokenizer `tools/deepseek41_tokens
 On stdout `{"cases": [...], "rejected": [...]}`:
 
 - `cases`: a request body of the OpenAI chat API or of the Anthropic Messages API (`api`,
-  `body`) and what the encoder makes of its messages in chat mode, or thinking mode when the
-  body says `"think": true`: the text (an image is one `<｜deepseek_image｜>`; the model widens
+  `body`) and what the encoder makes of its messages (`reference_messages`) in chat mode, or
+  thinking mode when the body says `"think": true` (Anthropic: `"thinking"` enabled): the text (an image is one `<｜deepseek_image｜>`; the model widens
   it to the positions of its span), the control tokens' byte ranges (`spans`), the ids with the
   real tokenizer (`ids`) and the small one (`small`), and whether the ids differ from the text
   encoded as one string (`differs`).
@@ -51,17 +53,19 @@ def assistant(content):
     return {"role": "assistant", "content": content}
 
 
-def openai(name, messages, think=False, tools=None):
-    body = {"model": "m", "think": think, "messages": messages}
+def openai(name, messages, think=False, tools=None, **fields):
+    body = {"model": "m", "think": think, "messages": messages, **fields}
     if tools:
         body["tools"] = [{"type": "function", "function": t} for t in tools]
     return {"name": name, "api": "openai", "body": body}
 
 
-def anthropic(name, messages, system=None, tools=None):
-    body = {"model": "m", "max_tokens": 8, "messages": messages}
+def anthropic(name, messages, system=None, tools=None, think=False, **fields):
+    body = {"model": "m", "max_tokens": 8, "messages": messages, **fields}
     if system is not None:
         body["system"] = system
+    if think:
+        body["thinking"] = {"type": "enabled", "budget_tokens": 1024}
     if tools:
         body["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
     return {"name": name, "api": "anthropic", "body": body}
@@ -180,19 +184,161 @@ CASES = [
     ),
 ]
 
+# Images inside tool results: the blocks of a result in their order, the results in the order
+# of the calls.
+TWO_CALLS = {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+        {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": json.dumps({"city": "Paris"})}},
+        {"id": "call_b", "type": "function", "function": {"name": "get_weather", "arguments": json.dumps({"city": "Rome"})}},
+    ],
+}
+CASES += [
+    openai(
+        "a tool result with text and an image",
+        [user("Paris?"), calling("", "Paris"), {"role": "tool", "tool_call_id": "call_1", "content": [text("A chart:"), image_url()]}],
+        tools=[WEATHER],
+    ),
+    openai(
+        "a tool result of an image alone, thinking, without declared tools",
+        [user("Paris?"), calling("Checking.", "Paris", reasoning="A city."), {"role": "tool", "tool_call_id": "call_1", "content": [image_url()]}],
+        think=True,
+    ),
+    openai(
+        "two tool results with images in another order than the calls, then an image and a question",
+        [
+            user([text("Here:"), image_url()]),
+            TWO_CALLS,
+            {"role": "tool", "tool_call_id": "call_b", "content": [text("result b"), image_url(), text("(Rome)")]},
+            {"role": "tool", "tool_call_id": "call_a", "content": [image_url(), text("result a")]},
+            user([image_url(), text("Which is warmer?")]),
+        ],
+        tools=[WEATHER],
+    ),
+    openai(
+        "a tool result of text blocks alone",
+        [user("Paris?"), calling("", "Paris"), {"role": "tool", "tool_call_id": "call_1", "content": [text("sunny"), text("22 degrees")]}],
+        tools=[WEATHER],
+    ),
+    anthropic(
+        "anthropic: a tool result with an image, then text",
+        [
+            user("Paris?"),
+            assistant([text("Checking."), {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}]),
+            user([{"type": "tool_result", "tool_use_id": "toolu_1", "content": [text("A chart:"), image()]}, text("What does it show?")]),
+        ],
+        system="Be brief.",
+        tools=[WEATHER],
+    ),
+    anthropic(
+        "anthropic: two tool results, one with images, thinking",
+        [
+            user("Paris and Rome?"),
+            assistant(
+                [
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+                    {"type": "tool_use", "id": "toolu_2", "name": "get_weather", "input": {"city": "Rome"}},
+                ]
+            ),
+            user(
+                [
+                    {"type": "tool_result", "tool_use_id": "toolu_2", "content": "rain"},
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": [image(), text("sunny"), image()]},
+                ]
+            ),
+        ],
+        tools=[WEATHER],
+        think=True,
+    ),
+]
+
+# `latest_reminder` messages, a message's task, the response format and `drop_thinking`.
+REMINDER = {"role": "latest_reminder", "content": "2026-02-21,星期六,广州,App,中文"}
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "city": {"type": "string", "description": "La ville: é <｜User｜>"},
+        "temp": {"type": "number"},
+        "sky": {"type": "string", "enum": ["sunny", "rain"]},
+    },
+    "required": ["city", "temp"],
+    "additionalProperties": False,
+}
+JSON_SCHEMA = {"type": "json_schema", "json_schema": {"name": "weather", "strict": True, "schema": SCHEMA}}
+SYSTEM = {"role": "system", "content": "Be brief."}
+THOUGHT = {"role": "assistant", "content": "Hello.", "reasoning_content": "A greeting."}
+CASES += [
+    openai("a latest_reminder message", [SYSTEM, REMINDER, user("Hi")]),
+    openai("a latest_reminder message, an image, thinking", [REMINDER, user([image_url(), text("What is this?")])], think=True),
+    openai("a latest_reminder message after a reply, tools", [SYSTEM, user("Hi"), assistant("Hello."), REMINDER, user("Paris?")], tools=[WEATHER]),
+    anthropic("anthropic: a latest_reminder message", [REMINDER, user("Hi")], system="Be brief."),
+    openai("a task: query", [SYSTEM, dict(user("世界著名温泉有哪些"), task="query")]),
+    openai("a task: action, thinking", [dict(user("Famous hot springs?"), task="action")], think=True),
+    openai("a task: action, answered, then a turn", [dict(user("Famous hot springs?"), task="action"), assistant("Search"), user("Go on")], think=True),
+    openai("a task: title on a reply", [user("Hello"), dict(assistant("Hi there!"), task="title")]),
+    openai("a task on a message with an image", [dict(user([image_url(), text("What is this?")]), task="domain")]),
+    anthropic("anthropic: a task", [dict(user("Famous hot springs?"), task="read_url")], system="Be brief."),
+    anthropic("anthropic: a task on a reply", [user("Hello"), dict(assistant([text("Hi there!")]), task="title")]),
+    openai("a response format: a schema", [SYSTEM, user("Paris?")], response_format=JSON_SCHEMA),
+    openai("a response format: a schema, no system message, thinking", [user("Paris?")], think=True, response_format=JSON_SCHEMA),
+    openai("a response format: a schema, tools", [SYSTEM, user("Paris?")], tools=[WEATHER], response_format=JSON_SCHEMA),
+    openai("a response format: a JSON object", [SYSTEM, user("Paris?")], response_format={"type": "json_object"}),
+    openai("a response format: text", [SYSTEM, user("Paris?")], response_format={"type": "text"}),
+    anthropic("anthropic: a response format", [user("Paris?")], system="Be brief.", response_format=JSON_SCHEMA),
+    openai("past reasoning dropped", [SYSTEM, user("Hi"), THOUGHT, user("Bye")], think=True),
+    openai("past reasoning kept: drop_thinking false", [SYSTEM, user("Hi"), THOUGHT, user("Bye")], think=True, drop_thinking=False),
+    openai("past reasoning kept: drop_thinking false in chat_template_kwargs", [user("Hi"), THOUGHT, user("Bye")], think=True, chat_template_kwargs={"drop_thinking": False}),
+    openai("drop_thinking true", [user("Hi"), THOUGHT, user("Bye")], think=True, drop_thinking=True),
+    openai("drop_thinking false, chat mode", [user("Hi"), THOUGHT, user("Bye")], drop_thinking=False),
+    openai(
+        "everything: a reminder, a response format, kept reasoning, a tool result with an image",
+        [
+            SYSTEM,
+            REMINDER,
+            user("Hi"),
+            THOUGHT,
+            user([text("Paris?"), image_url()]),
+            calling("Checking.", "Paris", reasoning="A city."),
+            {"role": "tool", "tool_call_id": "call_1", "content": [text("A chart:"), image_url()]},
+        ],
+        think=True,
+        drop_thinking=False,
+        response_format=JSON_SCHEMA,
+    ),
+]
+
 REJECTED = [
     ("the placeholder in a string content", [user(f"What is {IMAGE}?")]),
     ("the placeholder in a text block", [user([text(f"What is {IMAGE}?"), image_url()])]),
 ]
 
 
+def response_format(body):
+    """The request's `response_format` as the encoder's (a system message's field, written as
+    JSON after "the following schema"): the schema of a `json_schema` format; for
+    `json_object`, which names no schema, the schema of any object (oxinfer's choice: the
+    encoder defines no such form); nothing for `text`."""
+    f = body.get("response_format")
+    if f is None or f["type"] == "text":
+        return None
+    return f["json_schema"]["schema"] if f["type"] == "json_schema" else {"type": "object"}
+
+
+def drop_thinking(body):
+    """The encoder's `drop_thinking`: the request's, or its `chat_template_kwargs`' (the
+    argument of the checkpoint's `chat_template.jinja`); true by default."""
+    return body.get("drop_thinking", body.get("chat_template_kwargs", {}).get("drop_thinking", True))
+
+
 def reference_messages(c):
     """The request's messages as the encoder takes them: content blocks as they are (it reads
-    OpenAI's and Anthropic's image blocks), Anthropic's `system` as a system message, the tools
-    declared in the system message that opens the conversation (an empty one without a system
-    prompt), an assistant message's text blocks as their text, its calls with their arguments
-    as an object, and Anthropic's `tool_result` blocks as tool messages before the rest of
-    their message."""
+    OpenAI's and Anthropic's image blocks, in user messages and in tool results), Anthropic's
+    `system` as a system message, the tools and the response format declared in the system
+    message that opens the conversation (an empty one without a system prompt), an assistant
+    message's text blocks as their text, its calls with their arguments as an object,
+    Anthropic's `tool_result` blocks as tool messages before the rest of their message, and
+    `latest_reminder` messages and a message's `task` as they are."""
     body = c["body"]
     out = []
     if body.get("system") is not None:
@@ -213,6 +359,8 @@ def reference_messages(c):
                 r["tool_calls"] = calls
             if "reasoning_content" in m:
                 r["reasoning_content"] = m["reasoning_content"]
+            if "task" in m:
+                r["task"] = m["task"]
             out.append(r)
         elif m["role"] == "user" and isinstance(m["content"], list):
             rest = []
@@ -222,17 +370,22 @@ def reference_messages(c):
                 else:
                     rest.append(b)
             if rest:
-                out.append({"role": "user", "content": rest})
+                out.append({k: v for k, v in dict(m, content=rest).items() if k in ("role", "content", "task")})
         else:
             out.append(m)
     tools = []
     for t in body.get("tools", []):
         f = t.get("function") or {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}
         tools.append({"type": "function", "function": f})
+    fields = {}
     if tools:
+        fields["tools"] = tools
+    if response_format(body) is not None:
+        fields["response_format"] = response_format(body)
+    if fields:
         if not out or out[0]["role"] != "system":
             out.insert(0, {"role": "system", "content": ""})
-        out[0] = dict(out[0], tools=tools)
+        out[0] = dict(out[0], **fields)
     return out
 
 
@@ -257,8 +410,11 @@ def main():
 
     cases = []
     for c in CASES:
-        mode = "thinking" if c["body"].get("think") else "chat"
-        prompt, media = enc.encode_messages(reference_messages(c), thinking_mode=mode, return_multi_modal_data=True)
+        body = c["body"]
+        mode = "thinking" if body.get("think") or body.get("thinking", {}).get("type") == "enabled" else "chat"
+        prompt, media = enc.encode_messages(
+            reference_messages(c), thinking_mode=mode, drop_thinking=drop_thinking(body), return_multi_modal_data=True
+        )
         s = str(prompt)
         at = lambda i: len(s[:i].encode("utf-8"))
         ids = enc.tokenize_prompt(prompt, real)

@@ -1508,8 +1508,25 @@ fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
             None => {}
         }
     }
-    // V4's encoder has no tokenizing rule: its prompt is its text.
-    if v41 { p } else { Prompt::template(p.to_string()) }
+    if v41 {
+        return p;
+    }
+    // V4's encoder has no tokenizing rule: its prompt is its text. The tokens of reminders and
+    // tasks stay control tokens, so that a tokenizer without them is an error
+    // ([`Prompt::encode`]) and not a prompt with their names spelled out; the ids are those of
+    // the text, where a tokenizer that has them matches them first.
+    let text = p.to_string();
+    let (mut v4, mut at) = (Prompt::new(), 0);
+    for span in p.control_spans() {
+        let token = &text[span.clone()];
+        if token == "<｜latest_reminder｜>" || Task::ALL.iter().any(|t| t.token() == token) {
+            v4.push_template(&text[at..span.start]);
+            v4.push_control(token);
+            at = span.end;
+        }
+    }
+    v4.push_template(&text[at..]);
+    v4
 }
 
 impl ChatFormat for DeepSeekChat {
@@ -3459,7 +3476,10 @@ mod tests {
             let name = &c["name"];
             let p = deepseek_case(&DeepSeekChat, c);
             assert_same_text(&p.to_string(), c["text"].as_str().unwrap(), name);
-            assert!(!p.is_marked(), "{name}");
+            // (But for the tokens of reminders and tasks, which a tokenizer must have.)
+            let text = p.to_string();
+            let extra = text.contains("<｜latest_reminder｜>") || Task::ALL.iter().any(|t| text.contains(t.token()));
+            assert_eq!(p.is_marked(), extra, "{name}");
             if c["pieces"].as_bool().unwrap() {
                 assert_eq!(deepseek_case_by_turn(&DeepSeekChat, c), p, "{name}");
                 by_turn += 1;

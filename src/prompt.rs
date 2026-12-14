@@ -255,6 +255,27 @@ impl std::fmt::Display for Prompt {
 mod tests {
     use super::*;
 
+    /// [`Prompt::after`]: the rest of a prompt after a text that ends where a control token
+    /// starts (or where the prompt ends), and nothing after one that ends elsewhere or is not
+    /// the prompt's.
+    #[test]
+    fn the_rest_after_a_text() {
+        let mut p = Prompt::new();
+        p.push_control("<s>");
+        p.push_literal("Hi <e> there");
+        p.push_control("<e>");
+        p.push_template("more");
+        let rest = p.after("<s>Hi <e> there").unwrap();
+        assert_eq!((rest.to_string().as_str(), rest.control_spans()), ("<e>more", vec![0..3]));
+        assert_eq!(p.after("").unwrap(), p);
+        assert!(p.after("<s>Hi <e> there<e>more").unwrap().is_empty());
+        // Inside a part, before text that is no control token, or another text.
+        assert!(p.after("<s>Hi").is_none());
+        assert!(p.after("<s>Hi <e> there<e>").is_none());
+        assert!(p.after("<s>Ho <e> there").is_none());
+        assert!(p.after("<s>Hi <e> there<e>more and more").is_none());
+    }
+
     fn tok() -> Tokenizer {
         Tokenizer::from_bytes(
             r#"{

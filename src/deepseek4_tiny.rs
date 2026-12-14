@@ -830,6 +830,35 @@ pub fn write_chat(dir: &Path, v41: bool, over: Value) -> Result<DeepSeek4Config>
     Ok(c)
 }
 
+/// [`write_chat`]'s model (with `vision`, [`write_chat_vision`]'s: V4.1 with its tower) whose
+/// tokenizer also has the tokens of the encoder's reminders and tasks, after the others:
+/// `<｜latest_reminder｜>` then the token of each of [`crate::chat::Task::ALL`]. The vocabulary
+/// is that many tokens larger, so the weights are not those of [`write_chat`].
+pub fn write_chat_tasks(dir: &Path, v41: bool, vision: bool, over: Value) -> Result<DeepSeek4Config> {
+    let mut special: Vec<&str> = SPECIAL.iter().chain(&MARKED).copied().collect();
+    if vision {
+        special.push(crate::deepseek41_vision::IMAGE_PLACEHOLDER);
+    }
+    special.push("<｜latest_reminder｜>");
+    special.extend(crate::chat::Task::ALL.iter().map(|t| t.token()));
+    let vocab = 256 + special.len();
+    let mut o = json!({"vocab_size": vocab});
+    if v41 {
+        o["engram_token_map"] = json!((0..vocab).map(|i| (i % 20) as i32).collect::<Vec<i32>>());
+    }
+    for (k, v) in over.as_object().into_iter().flatten() {
+        o[k] = v.clone();
+    }
+    let c = if vision {
+        write_chat_vision(dir, o)?
+    } else {
+        write_chat(dir, v41, o)?
+    };
+    let tok = crate::inkling::tiny::byte_tokenizer(&special, SPECIAL_BASE);
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok)?)?;
+    Ok(c)
+}
+
 /// Writes to `path` the header of a Mistral Large 4 style DSpark draft (`dflash` metadata with
 /// dense MLA layers of width `hidden`) that holds its feature projection alone: draft discovery
 /// reads it as that family's draft, and no loader can load it. For the tests of what a model
