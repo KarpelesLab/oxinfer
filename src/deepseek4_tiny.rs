@@ -11,6 +11,9 @@
 //! - V4.1 ([`v41_json`]): six layers with key sources at rates 2 and 1, an index layer on another
 //!   layer's keys, candidate blocks from layer 3 used by layer 4, engram lookups before two
 //!   layers.
+//! - V4.1 with a vision tower ([`write_chat_vision`], [`vision_json`]): a ViT of two layers, 16
+//!   wide, on patches of 2 pixels merged 3 x 3 (one cell per 6 x 6 pixels), at most 40 positions
+//!   an image; [`write_mmproj`] writes the same tower as llama.cpp's `mmproj` file.
 
 use crate::config::DeepSeek4Config;
 use anyhow::{Context, Result};
@@ -29,6 +32,9 @@ pub const SPECIAL: [&str; 7] = [
 ];
 /// The id of the first special token.
 pub const SPECIAL_BASE: u32 = 256;
+/// The id of the image placeholder ([`crate::deepseek41_vision::IMAGE_PLACEHOLDER`]) in
+/// [`write_chat_vision`]'s tokenizer, after [`SPECIAL`].
+pub const IMAGE_TOKEN: u32 = SPECIAL_BASE + SPECIAL.len() as u32;
 /// The vocabulary of [`write_chat`]'s checkpoints: the bytes and [`SPECIAL`].
 pub const CHAT_VOCAB: usize = 256 + SPECIAL.len();
 
@@ -218,7 +224,49 @@ pub fn write_v4(dir: &Path, over: Value) -> Result<DeepSeek4Config> {
 /// Writes the tiny V4.1 model of `v41_json(over)` into `dir` (`config.json`,
 /// `model.safetensors`) and returns its config.
 pub fn write_v41(dir: &Path, over: Value) -> Result<DeepSeek4Config> {
-    let json = v41_json(over);
+    write_v41_json(dir, v41_json(over))
+}
+
+/// The `vision_config` of the tiny V4.1 model with a tower.
+pub fn vision_json() -> Value {
+    json!({
+        "model_type": "deepseek_v41_vision", "num_hidden_layers": 2, "hidden_size": 16, "num_attention_heads": 2,
+        "intermediate_size": 12, "patch_size": 2, "rope_theta": 10000, "downsample_ratio": 3,
+        "max_image_tokens": 40, "min_pixels": 0, "max_wh_ratio": null,
+    })
+}
+
+/// The tower's tensors (`vision.*`, `aligner.*`, the three delimiter embeddings) for a text
+/// model `h` wide.
+fn vision(t: &mut Tensors, v: &crate::config::Ds41VisionConfig, h: usize) {
+    let (vh, inter) = (v.hidden_size, v.intermediate_size);
+    let d = 3 * v.patch_size * v.patch_size;
+    t.add("vision.patch_embed.proj.weight".into(), &[vh, d], mat(d, 1.0), 0.0);
+    t.add("vision.patch_embed.proj.bias".into(), &[vh], 0.1, 0.0);
+    for l in 0..v.num_hidden_layers {
+        let p = format!("vision.blocks.{l}.");
+        t.add(format!("{p}norm1.weight"), &[vh], 0.2, 1.0);
+        t.add(format!("{p}attn.wqkv.weight"), &[3 * vh, vh], mat(vh, 2.0), 0.0);
+        t.add(format!("{p}attn.wqkv.bias"), &[3 * vh], 0.1, 0.0);
+        t.add(format!("{p}attn.wo.weight"), &[vh, vh], mat(vh, 1.0), 0.0);
+        t.add(format!("{p}attn.wo.bias"), &[vh], 0.1, 0.0);
+        t.add(format!("{p}norm2.weight"), &[vh], 0.2, 1.0);
+        t.add(format!("{p}mlp.w1.weight"), &[2 * inter, vh], mat(vh, 2.0), 0.0);
+        t.add(format!("{p}mlp.w2.weight"), &[vh, inter], mat(inter, 1.0), 0.0);
+    }
+    t.add("vision.norm.weight".into(), &[vh], 0.2, 1.0);
+    let md = vh * v.downsample_ratio * v.downsample_ratio;
+    t.add("aligner.w1.weight".into(), &[h, md], mat(md, 2.0), 0.0);
+    t.add("aligner.w1.bias".into(), &[h], 0.1, 0.0);
+    t.add("aligner.w2.weight".into(), &[h, h], mat(h, 2.0), 0.0);
+    t.add("aligner.w2.bias".into(), &[h], 0.1, 0.0);
+    for name in ["image_start", "image_end", "image_newline"] {
+        t.add(name.into(), &[h], 1.0, 0.0);
+    }
+}
+
+/// [`write_v41`] from the whole `config.json` (with a `vision_config`: the tower too).
+fn write_v41_json(dir: &Path, json: Value) -> Result<DeepSeek4Config> {
     let c = DeepSeek4Config::from_json(json.clone())?;
     let (h, hd, ql, hc, ne) = (c.hidden_size, c.head_dim, c.q_lora_rank, c.hc_mult, c.n_routed_experts);
     let (ni, di, ed) = (c.index_n_heads, c.index_head_dim, c.engram_head_dim);
@@ -264,9 +312,154 @@ pub fn write_v41(dir: &Path, over: Value) -> Result<DeepSeek4Config> {
         t.add(format!("{p}ffn.gate.bias_vl"), &[ne], 2.0, 0.0);
         experts(&mut t, &c, &p);
     }
+    if let Some(v) = &c.vision_config {
+        vision(&mut t, v, h);
+    }
     t.write(dir)?;
     std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&json)?)?;
     Ok(c)
+}
+
+/// [`write_chat`]'s V4.1 model with the vision tower of [`vision_json`] and the image
+/// placeholder as token [`IMAGE_TOKEN`] (the keys of `over` replace those of the text config).
+pub fn write_chat_vision(dir: &Path, over: Value) -> Result<DeepSeek4Config> {
+    let vocab = CHAT_VOCAB + 1;
+    let mut o = json!({"vocab_size": vocab, "engram_token_map": (0..vocab).map(|i| (i % 20) as i32).collect::<Vec<i32>>()});
+    for (k, v) in over.as_object().into_iter().flatten() {
+        o[k] = v.clone();
+    }
+    let mut json = v41_json(o);
+    json["image_token_id"] = json!(IMAGE_TOKEN);
+    json["vision_config"] = vision_json();
+    let c = write_v41_json(dir, json)?;
+    let mut special = SPECIAL.to_vec();
+    special.push(crate::deepseek41_vision::IMAGE_PLACEHOLDER);
+    let tok = crate::inkling::tiny::byte_tokenizer(&special, SPECIAL_BASE);
+    std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok)?)?;
+    Ok(c)
+}
+
+/// Writes the vision tower of the checkpoint in `dir` ([`write_chat_vision`]) as llama.cpp's
+/// `deepseek41v` `mmproj` file `path`: its tensor names, the patch embedding as a convolution
+/// kernel, each fused SwiGLU input projection as its gate and up halves, float32.
+pub fn write_mmproj(dir: &Path, path: &Path) -> Result<()> {
+    let c = DeepSeek4Config::load(dir)?;
+    let v = c.vision_config.as_ref().context("no vision_config")?;
+    let files = crate::safetensors::ModelFiles::open(dir, true)?;
+    let (h, vh, inter, p) = (c.hidden_size, v.hidden_size, v.intermediate_size, v.patch_size);
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let put = |t: &mut Vec<(String, Vec<usize>, Vec<f32>)>, to: String, from: &str, shape: Vec<usize>| -> Result<()> {
+        t.push((to, shape, files.f32(from)?));
+        Ok(())
+    };
+    put(
+        &mut tensors,
+        "v.patch_embd.weight".into(),
+        "vision.patch_embed.proj.weight",
+        vec![vh, 3, p, p],
+    )?;
+    put(&mut tensors, "v.patch_embd.bias".into(), "vision.patch_embed.proj.bias", vec![vh])?;
+    put(&mut tensors, "v.post_ln.weight".into(), "vision.norm.weight", vec![vh])?;
+    let md = vh * v.downsample_ratio * v.downsample_ratio;
+    put(&mut tensors, "mm.1.weight".into(), "aligner.w1.weight", vec![h, md])?;
+    put(&mut tensors, "mm.1.bias".into(), "aligner.w1.bias", vec![h])?;
+    put(&mut tensors, "mm.2.weight".into(), "aligner.w2.weight", vec![h, h])?;
+    put(&mut tensors, "mm.2.bias".into(), "aligner.w2.bias", vec![h])?;
+    put(&mut tensors, "v.token_embd.img_start".into(), "image_start", vec![h])?;
+    put(&mut tensors, "v.token_embd.img_end".into(), "image_end", vec![h])?;
+    put(&mut tensors, "v.image_newline".into(), "image_newline", vec![h])?;
+    for l in 0..v.num_hidden_layers {
+        let (to, from) = (format!("v.blk.{l}."), format!("vision.blocks.{l}."));
+        for (a, b, shape) in [
+            ("ln1.weight", "norm1.weight", vec![vh]),
+            ("ln2.weight", "norm2.weight", vec![vh]),
+            ("attn_qkv.weight", "attn.wqkv.weight", vec![3 * vh, vh]),
+            ("attn_qkv.bias", "attn.wqkv.bias", vec![3 * vh]),
+            ("attn_out.weight", "attn.wo.weight", vec![vh, vh]),
+            ("attn_out.bias", "attn.wo.bias", vec![vh]),
+            ("ffn_down.weight", "mlp.w2.weight", vec![vh, inter]),
+        ] {
+            put(&mut tensors, format!("{to}{a}"), &format!("{from}{b}"), shape)?;
+        }
+        let w1 = files.f32(&format!("{from}mlp.w1.weight"))?;
+        tensors.push((format!("{to}ffn_gate.weight"), vec![inter, vh], w1[..inter * vh].to_vec()));
+        tensors.push((format!("{to}ffn_up.weight"), vec![inter, vh], w1[inter * vh..].to_vec()));
+    }
+    let meta: Vec<(&str, Meta)> = vec![
+        ("general.architecture", Meta::Str("clip")),
+        ("clip.projector_type", Meta::Str(crate::deepseek41_vision::PROJECTOR)),
+        ("clip.vision.block_count", Meta::U32(v.num_hidden_layers as u32)),
+        ("clip.vision.embedding_length", Meta::U32(vh as u32)),
+        ("clip.vision.attention.head_count", Meta::U32(v.num_attention_heads as u32)),
+        ("clip.vision.feed_forward_length", Meta::U32(inter as u32)),
+        ("clip.vision.patch_size", Meta::U32(p as u32)),
+        ("clip.vision.projection_dim", Meta::U32(h as u32)),
+        ("clip.vision.projector.scale_factor", Meta::U32(v.downsample_ratio as u32)),
+        ("clip.vision.image_min_pixels", Meta::U32(v.min_pixels as u32)),
+    ];
+    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
+}
+
+/// A GGUF file of float32 tensors: `(name, shape as the loader sees it (the file's dimensions
+/// reversed), values)`.
+fn gguf_bytes(meta: &[(&str, Meta)], tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
+    let put_str = |b: &mut Vec<u8>, s: &str| {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    };
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend((tensors.len() as u64).to_le_bytes());
+    b.extend((meta.len() as u64).to_le_bytes());
+    for (k, v) in meta {
+        put_str(&mut b, k);
+        match v {
+            Meta::U32(x) => {
+                b.extend(4u32.to_le_bytes());
+                b.extend(x.to_le_bytes());
+            }
+            Meta::F32(x) => {
+                b.extend(6u32.to_le_bytes());
+                b.extend(x.to_le_bytes());
+            }
+            Meta::Str(s) => {
+                b.extend(8u32.to_le_bytes());
+                put_str(&mut b, s);
+            }
+            Meta::Bool(x) => {
+                b.extend(7u32.to_le_bytes());
+                b.push(*x as u8);
+            }
+            Meta::U32s(a) => {
+                b.extend(9u32.to_le_bytes());
+                b.extend(4u32.to_le_bytes());
+                b.extend((a.len() as u64).to_le_bytes());
+                for x in a {
+                    b.extend(x.to_le_bytes());
+                }
+            }
+        }
+    }
+    let mut off = 0u64;
+    for (name, shape, _) in tensors {
+        put_str(&mut b, name);
+        b.extend((shape.len() as u32).to_le_bytes());
+        for &d in shape.iter().rev() {
+            b.extend((d as u64).to_le_bytes());
+        }
+        b.extend(0u32.to_le_bytes()); // F32
+        b.extend(off.to_le_bytes());
+        off += (shape.iter().product::<usize>() as u64 * 4).next_multiple_of(32);
+    }
+    b.resize(b.len().next_multiple_of(32), 0);
+    for (_, _, values) in tensors {
+        let start = b.len();
+        for x in values {
+            b.extend(x.to_le_bytes());
+        }
+        b.resize(start + (b.len() - start).next_multiple_of(32), 0);
+    }
+    b
 }
 
 /// Writes a tiny V4 (or with `v41`, V4.1) model the engine loads: the model of [`write_v4`] /
@@ -393,62 +586,13 @@ pub fn write_draft(path: &Path, c: &DeepSeek4Config, mask: u32, seed: u64) -> Re
         }
     }
 
-    let put_str = |b: &mut Vec<u8>, s: &str| {
-        b.extend((s.len() as u64).to_le_bytes());
-        b.extend(s.as_bytes());
-    };
-    let mut b = b"GGUF".to_vec();
-    b.extend(3u32.to_le_bytes());
-    b.extend((tensors.len() as u64).to_le_bytes());
-    b.extend((meta.len() as u64).to_le_bytes());
-    for (k, v) in &meta {
-        put_str(&mut b, k);
-        match v {
-            Meta::U32(x) => {
-                b.extend(4u32.to_le_bytes());
-                b.extend(x.to_le_bytes());
-            }
-            Meta::F32(x) => {
-                b.extend(6u32.to_le_bytes());
-                b.extend(x.to_le_bytes());
-            }
-            Meta::Str(s) => {
-                b.extend(8u32.to_le_bytes());
-                put_str(&mut b, s);
-            }
-            Meta::Bool(x) => {
-                b.extend(7u32.to_le_bytes());
-                b.push(*x as u8);
-            }
-            Meta::U32s(a) => {
-                b.extend(9u32.to_le_bytes());
-                b.extend(4u32.to_le_bytes());
-                b.extend((a.len() as u64).to_le_bytes());
-                for x in a {
-                    b.extend(x.to_le_bytes());
-                }
-            }
-        }
-    }
-    let mut off = 0u64;
-    for (name, shape, _, _) in &tensors {
-        put_str(&mut b, name);
-        b.extend((shape.len() as u32).to_le_bytes());
-        for &d in shape.iter().rev() {
-            b.extend((d as u64).to_le_bytes());
-        }
-        b.extend(0u32.to_le_bytes()); // F32
-        b.extend(off.to_le_bytes());
-        off += (shape.iter().product::<usize>() as u64 * 4).next_multiple_of(32);
-    }
-    b.resize(b.len().next_multiple_of(32), 0);
     let mut rng = Rng(seed ^ 0xd5_9a_4c);
-    for (_, shape, scale, bias) in &tensors {
-        let start = b.len();
-        for _ in 0..shape.iter().product::<usize>() {
-            b.extend((bias + scale * rng.next()).to_le_bytes());
-        }
-        b.resize(start + (b.len() - start).next_multiple_of(32), 0);
-    }
-    std::fs::write(path, b).with_context(|| path.display().to_string())
+    let tensors: Vec<(String, Vec<usize>, Vec<f32>)> = tensors
+        .into_iter()
+        .map(|(name, shape, scale, bias)| {
+            let values = (0..shape.iter().product::<usize>()).map(|_| bias + scale * rng.next()).collect();
+            (name, shape, values)
+        })
+        .collect();
+    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
 }

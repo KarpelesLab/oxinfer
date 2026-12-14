@@ -69,6 +69,7 @@ pub mod cuda;
 pub(crate) mod cuda_vae;
 pub mod decide;
 pub mod deepseek4;
+pub mod deepseek41_vision;
 pub mod demucs;
 pub mod depth_pro;
 pub mod drafter;
