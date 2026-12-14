@@ -417,7 +417,7 @@ pub fn write_mmproj(dir: &Path, path: &Path) -> Result<()> {
 
 /// A GGUF file of float32 tensors: `(name, shape as the loader sees it (the file's dimensions
 /// reversed), values)`.
-fn gguf_bytes(meta: &[(&str, Meta)], tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
+pub(crate) fn gguf_bytes(meta: &[(&str, Meta)], tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
     let put_str = |b: &mut Vec<u8>, s: &str| {
         b.extend((s.len() as u64).to_le_bytes());
         b.extend(s.as_bytes());
@@ -452,6 +452,12 @@ fn gguf_bytes(meta: &[(&str, Meta)], tensors: &[(String, Vec<usize>, Vec<f32>)])
                 for x in a {
                     b.extend(x.to_le_bytes());
                 }
+            }
+            Meta::Bools(a) => {
+                b.extend(9u32.to_le_bytes());
+                b.extend(7u32.to_le_bytes());
+                b.extend((a.len() as u64).to_le_bytes());
+                b.extend(a.iter().map(|x| *x as u8));
             }
         }
     }
@@ -496,13 +502,40 @@ pub fn write_chat(dir: &Path, v41: bool, over: Value) -> Result<DeepSeek4Config>
     Ok(c)
 }
 
+/// Writes to `path` the header of a Mistral Large 4 style DSpark draft (`dflash` metadata with
+/// dense MLA layers of width `hidden`) that holds its feature projection alone: draft discovery
+/// reads it as that family's draft, and no loader can load it. For the tests of what a model
+/// does with an unusable draft beside it.
+pub fn write_mla_draft_stub(path: &Path, hidden: usize) -> Result<()> {
+    let meta: Vec<(&str, Meta)> = vec![
+        ("general.architecture", Meta::Str("dflash")),
+        ("dflash.block_count", Meta::U32(1)),
+        ("dflash.embedding_length", Meta::U32(hidden as u32)),
+        ("dflash.feed_forward_length", Meta::U32(2 * hidden as u32)),
+        ("dflash.attention.head_count", Meta::U32(2)),
+        ("dflash.attention.kv_lora_rank", Meta::U32(8)),
+        ("dflash.attention.key_length_mla", Meta::U32(12)),
+        ("dflash.attention.value_length_mla", Meta::U32(8)),
+        ("dflash.rope.dimension_count", Meta::U32(4)),
+        ("dflash.block_size", Meta::U32(4)),
+        ("dflash.target_layers", Meta::U32s(vec![1, 2])),
+    ];
+    let tensors = vec![(
+        "fc.weight".to_string(),
+        vec![hidden, 2 * hidden],
+        vec![0.01f32; 2 * hidden * hidden],
+    )];
+    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
+}
+
 /// A GGUF metadata value of [`write_draft`].
-enum Meta {
+pub(crate) enum Meta {
     U32(u32),
     F32(f32),
     Str(&'static str),
     U32s(Vec<u32>),
     Bool(bool),
+    Bools(Vec<bool>),
 }
 
 /// Writes a tiny random DeepSeek V4 DSpark draft for the target `c` (a V4 model of [`write_v4`]

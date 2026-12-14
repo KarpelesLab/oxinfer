@@ -1448,6 +1448,23 @@ impl Arena {
 }
 
 impl Arena {
+    /// The arena's extent, for [`Arena::release`].
+    fn mark(&self) -> (usize, usize) {
+        (self.values.len(), self.snapshot_assets.len())
+    }
+
+    /// Frees what was kept since `mark` (a draft that then failed to load).
+    ///
+    /// # Safety
+    /// No reference [`Arena::keep`] handed out since `mark` may be alive.
+    unsafe fn release(&mut self, mark: (usize, usize)) {
+        while self.values.len() > mark.0 {
+            let (p, d) = self.values.pop().unwrap();
+            unsafe { d(p) }
+        }
+        self.snapshot_assets.truncate(mark.1);
+    }
+
     /// The pointer the arena keeps the value behind `r` under (None: not one of its values).
     fn raw_of<T>(&self, r: &T) -> Option<*mut T> {
         let p = r as *const T as *mut ();
@@ -2051,12 +2068,48 @@ fn fingerprint(source: &str, loras: &[crate::lora::Attached], tag: &str) -> Stri
     format!("{:016x}", crate::snapshot::hash64(&[s.as_bytes()]))
 }
 
-/// Opens and loads the DSpark draft at `path` for a target of hidden size `hidden` and
-/// vocabulary `vocab`, kept in `arena`.
-fn load_dspark(arena: &mut Arena, path: &Path, hidden: usize, vocab: usize, quant: Quant) -> Result<&'static Dspark<'static>> {
-    let df = arena.keep_files(path, ModelFiles::open(path, true)?)?;
-    let dr = Dspark::load(path, df, hidden, vocab, quant).with_context(|| format!("DSpark draft {}", path.display()))?;
-    Ok(arena.keep(dr))
+/// The target a DSpark draft is loaded for, and how the draft was chosen.
+struct DraftFor {
+    hidden: usize,
+    vocab: usize,
+    /// Layers whose streams a draft may read ([`Dspark::check_layers`]).
+    layers: usize,
+    /// The format unquantized draft weights take.
+    quant: Quant,
+    /// Read into memory (else mapped).
+    in_memory: bool,
+    /// Asked for (a path, a repository, `auto`, MTP's drafter): a failure is the load's. Else
+    /// the draft was found beside the model or fetched with it by default, and one that does
+    /// not load or fit is left with a note ([`crate::dspark::load_default`]).
+    named: bool,
+}
+
+/// Loads the DSpark draft at `path` for the target `t` (`check`: what else the family asks of
+/// it). None when a draft nobody asked for does not load or fit: the model then decodes
+/// plainly, and the arena keeps nothing of the draft.
+fn load_dspark(
+    arena: &mut Arena,
+    path: &Path,
+    t: &DraftFor,
+    check: &dyn Fn(&Dspark<'static>) -> Result<()>,
+) -> Result<Option<&'static Dspark<'static>>> {
+    let mark = arena.mark();
+    let mut load = || -> Result<&'static Dspark<'static>> {
+        let df = arena.keep_files(path, ModelFiles::open(path, t.in_memory)?)?;
+        let dr = Dspark::load(path, df, t.hidden, t.vocab, t.quant)?;
+        dr.check_layers(t.layers)?;
+        check(&dr)?;
+        Ok(arena.keep(dr))
+    };
+    if t.named {
+        return load().map(Some).with_context(|| format!("DSpark draft {}", path.display()));
+    }
+    let dr = crate::dspark::load_default(path, load);
+    if dr.is_none() {
+        // SAFETY: the failed load dropped everything that borrowed the draft's files.
+        unsafe { arena.release(mark) };
+    }
+    Ok(dr)
 }
 
 /// Serializes forward passes across engines (the thread pool runs one region at a time), and
@@ -2368,6 +2421,16 @@ impl Engine {
             (None, None) if !mtp && crate::dspark::BY_DEFAULT => crate::dspark::default_draft_for(&dir, opts.fast_verify),
             _ => None,
         };
+        // A draft nobody asked for that does not load is left with a note (`load_dspark`).
+        let draft_named = mtp || opts.draft.is_some();
+        let draft_for = |hidden: usize, vocab: usize, layers: usize, quant: Quant, in_memory: bool| DraftFor {
+            hidden,
+            vocab,
+            layers,
+            quant,
+            in_memory,
+            named: draft_named,
+        };
         let dspark_opts = |stop: Vec<u32>, streaming: bool| DsparkOptions {
             draft_tokens: opts.draft_tokens.unwrap_or(usize::MAX),
             stop,
@@ -2485,15 +2548,21 @@ impl Engine {
                     c.vocab_size,
                     model.streamed_bytes(),
                 );
-                let lm = match &dspark {
+                let dr = match &dspark {
                     Some(d) if drafter.is_none() => {
-                        let dr = load_dspark(&mut arena, d, model.cfg.hidden_size, model.cfg.vocab_size, model.quant)?;
+                        let t = draft_for(c.hidden_size, c.vocab_size, c.num_hidden_layers, model.quant, true);
+                        load_dspark(&mut arena, d, &t, &|_| Ok(()))?
+                    }
+                    _ => None,
+                };
+                let lm = match dr {
+                    Some(dr) => {
                         let dopts = dspark_opts(chat::with_turn_end(fmt, &tok, eos.clone()), streamer.is_some());
                         Lm::GemmaDspark {
                             dec: Box::new(DsparkDecoder::new(model, dr, dopts)),
                         }
                     }
-                    _ => Lm::Gemma {
+                    None => Lm::Gemma {
                         model,
                         sess: model.new_session(),
                         drafter,
@@ -2608,9 +2677,16 @@ impl Engine {
                             dec: Box::new(MtpDecoder::new(model, m, mopts)),
                         }
                     }
-                    None => match &dspark {
-                        Some(d) => {
-                            let dr = load_dspark(&mut arena, d, model.cfg.hidden_size, model.cfg.vocab_size, model.quant)?;
+                    None => match dspark
+                        .as_deref()
+                        .map(|d| {
+                            let t = draft_for(c.hidden_size, c.vocab_size, c.num_hidden_layers, model.quant, true);
+                            load_dspark(&mut arena, d, &t, &|_| Ok(()))
+                        })
+                        .transpose()?
+                        .flatten()
+                    {
+                        Some(dr) => {
                             let dopts = dspark_opts(chat::with_turn_end(fmt, &tok, eos.clone()), streamer.is_some());
                             Lm::QwenDspark {
                                 dec: Box::new(DsparkDecoder::new(model, dr, dopts)),
@@ -2650,12 +2726,15 @@ impl Engine {
                     (None, None) if crate::dspark::BY_DEFAULT => crate::dspark::default_draft_for(&dir, opts.fast_verify),
                     _ => None,
                 };
-                let lm = match dspark {
+                let dr = match &dspark {
                     Some(d) => {
-                        let df = arena.keep_files(&d, ModelFiles::open(&d, true)?)?;
-                        let dr = Dspark::load(&d, df, c.hidden_size, c.vocab_size, opts.quant)
-                            .with_context(|| format!("DSpark draft {}", d.display()))?;
-                        let dr: &'static Dspark<'static> = arena.keep(dr);
+                        let t = draft_for(c.hidden_size, c.vocab_size, c.num_hidden_layers, opts.quant, true);
+                        load_dspark(&mut arena, d, &t, &|_| Ok(()))?
+                    }
+                    None => None,
+                };
+                let lm = match dr {
+                    Some(dr) => {
                         let dopts = DsparkOptions {
                             draft_tokens: opts.draft_tokens.unwrap_or(3),
                             stop: chat::with_turn_end(&chat::MistralChat, &tok, eos.clone()),
@@ -2725,13 +2804,16 @@ impl Engine {
                     }
                     _ => None,
                 };
-                let lm = match dspark {
+                let dr = match &dspark {
                     Some(d) => {
                         // Mapped when the target streams: a pass reads few of the draft's experts.
-                        let df = arena.keep_files(&d, ModelFiles::open(&d, streamer.is_none())?)?;
-                        let dr = Dspark::load(&d, df, c.hidden_size, c.vocab_size, opts.quant)
-                            .with_context(|| format!("DSpark draft {}", d.display()))?;
-                        let dr: &'static Dspark<'static> = arena.keep(dr);
+                        let t = draft_for(c.hidden_size, c.vocab_size, c.num_hidden_layers, opts.quant, streamer.is_none());
+                        load_dspark(&mut arena, d, &t, &|_| Ok(()))?
+                    }
+                    None => None,
+                };
+                let lm = match dr {
+                    Some(dr) => {
                         let dopts = DsparkOptions {
                             draft_tokens: opts.draft_tokens.unwrap_or(crate::dspark::DS4_DRAFT_TOKENS),
                             stop: chat::with_turn_end(fmt, &tok, eos.clone()),
@@ -2980,10 +3062,15 @@ impl Engine {
                 // only on a device that captures them.)
                 let asked = mtp || opts.draft.is_some();
                 let draft = draft.filter(|_| model.can_draft() && (asked || model.drafts_by_default()));
-                let lm = match draft {
+                let dr = match &draft {
                     Some(d) => {
-                        let dr = load_dspark(&mut arena, &d, c.hidden_size, c.vocab_size, model.quant)?;
-                        crate::inkling::check_draft(model, dr)?;
+                        let t = draft_for(c.hidden_size, c.vocab_size, c.steps().len() + 1, model.quant, true);
+                        load_dspark(&mut arena, d, &t, &|dr| crate::inkling::check_draft(model, dr))?
+                    }
+                    None => None,
+                };
+                let lm = match dr {
+                    Some(dr) => {
                         dr.set_verify_cap(model.max_draft());
                         let mut dopts = dspark_opts(chat::with_turn_end(&chat::InklingChat, &tok, eos.clone()), streamer.is_some());
                         dopts.draft_tokens = dopts.draft_tokens.min(model.max_draft());
@@ -6809,6 +6896,185 @@ mod tests {
             assert_eq!(auto.tokens, none.tokens, "{file}");
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// A draft file that is not a GGUF at all, one cut short, one whose header reads but lacks
+    /// a tensor, and ones made for another model (its depth; for V4.1 its vocabulary).
+    fn bad_ds4_drafts(dir: &Path, cfg: &crate::config::DeepSeek4Config) -> Vec<(&'static str, Vec<u8>, bool)> {
+        let made = dir.join("made.gguf");
+        let draft_of = |c: &crate::config::DeepSeek4Config| {
+            crate::deepseek4::tiny::write_draft(&made, c, 7, 5).unwrap();
+            let b = std::fs::read(&made).unwrap();
+            std::fs::remove_file(&made).unwrap();
+            b
+        };
+        let good = draft_of(cfg);
+        let mut renamed = good.clone();
+        let name = b"blk.0.attn_norm.weight";
+        let at = renamed.windows(name.len()).position(|w| w == name).unwrap();
+        renamed[at + 4] = b'X';
+        let (mut vocab, mut deep) = (cfg.clone(), cfg.clone());
+        vocab.vocab_size += 8;
+        deep.num_hidden_layers += 4;
+        // (name, bytes, whether discovery still reads it as a draft)
+        let mut bad = vec![
+            ("not a GGUF file", b"not a GGUF file at all".repeat(40), false),
+            ("cut short", good[..good.len() / 2].to_vec(), false),
+            ("a tensor missing", renamed, true),
+            ("a deeper target", draft_of(&deep), true),
+        ];
+        // (V4's draft has no tensor over the vocabulary: V4.1's has its Markov head's.)
+        if cfg.v41 {
+            bad.push(("another vocabulary", draft_of(&vocab), true));
+        }
+        bad
+    }
+
+    /// DeepSeek V4 and V4.1: a draft beside the model that cannot be loaded or was made for
+    /// another model does not break the load when nobody asked for it (the reply is the plain
+    /// one), and is an error when it is named.
+    #[test]
+    fn unusable_default_ds4_drafts_decode_plainly() {
+        for v41 in [false, true] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-ds4-baddraft-{v41}-{}", std::process::id()));
+            let cfg = crate::deepseek4::tiny::write_chat(&dir, v41, serde_json::json!({})).unwrap();
+            let run = |draft: Option<&str>| -> Result<Reply> {
+                let mut o = cpu_options();
+                o.set("draft_device", "cpu")?;
+                o.set("lookup", "0")?;
+                o.set("draft_tokens", "2")?;
+                o.set("draft_p_min", "0")?;
+                if let Some(d) = draft {
+                    o.set("draft", d)?;
+                }
+                let mut e = Engine::load(dir.to_str().unwrap(), &o)?;
+                e.config_mut().max_tokens = 24;
+                e.chat(&[Message::user("Tell me a story.")], &mut quiet)
+            };
+            let plain = run(Some("none")).unwrap();
+            for (i, (what, bytes, found)) in bad_ds4_drafts(&dir, &cfg).into_iter().enumerate() {
+                // (A name of its own: headers are cached by path.)
+                let draft = dir.join(format!("dspark-bad-{i}.gguf"));
+                std::fs::write(&draft, bytes).unwrap();
+                let tag = format!("v41 {v41}, {what}");
+                assert_eq!(crate::dspark::default_draft(&dir).is_some(), found, "{tag}");
+                let r = run(None).unwrap_or_else(|e| panic!("{tag}: the default draft broke the load: {e:#}"));
+                assert_eq!(r.stats.drafted, 0, "{tag}");
+                assert_eq!(r.tokens, plain.tokens, "{tag}");
+                assert!(run(Some(draft.to_str().unwrap())).is_err(), "{tag}: a named draft must load");
+                assert!(run(Some("auto")).is_err(), "{tag}: draft=auto asks for the draft");
+                std::fs::remove_file(&draft).unwrap();
+            }
+            // A good one is still used.
+            crate::deepseek4::tiny::write_draft(&dir.join("dspark-good.gguf"), &cfg, 7, 5).unwrap();
+            let r = run(None).unwrap();
+            assert!(r.stats.drafted > 0, "v41 {v41}");
+            assert_eq!(r.tokens, plain.tokens, "v41 {v41}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A model with a default known draft (Qwen3-4B by its folder's name): a draft folder
+    /// beside it whose weights do not read, or whose config is another model's, is left alone
+    /// unless named.
+    #[test]
+    fn unusable_default_known_draft_decodes_plainly() {
+        let root = std::env::temp_dir().join(format!("oxinfer-q-baddraft-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("Qwen3-4B");
+        crate::qwen::tiny::write(&dir, false, false).unwrap();
+        let run = |draft: Option<&str>| -> Result<Reply> {
+            let mut o = cpu_options();
+            o.set("draft_device", "cpu")?;
+            o.set("lookup", "0")?;
+            if let Some(d) = draft {
+                o.set("draft", d)?;
+            }
+            let mut e = Engine::load(dir.to_str().unwrap(), &o)?;
+            e.config_mut().max_tokens = 16;
+            e.chat(&[Message::user("Tell me a story.")], &mut quiet)
+        };
+        let plain = run(Some("none")).unwrap();
+        for what in ["weights that do not read", "another model's config"] {
+            // (A folder of its own: the config and headers of a path are read once.)
+            let draft = dir.join(format!("dspark-draft-{}", what.len()));
+            crate::qwen::tiny::write_draft(&draft, 11).unwrap();
+            if what.starts_with("weights") {
+                std::fs::write(draft.join("model.safetensors"), b"no safetensors header here".repeat(20)).unwrap();
+            } else {
+                let at = draft.join("config.json");
+                let mut c: serde_json::Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+                c["hidden_size"] = (c["hidden_size"].as_u64().unwrap() * 2).into();
+                std::fs::write(&at, c.to_string()).unwrap();
+            }
+            assert_eq!(crate::dspark::default_draft(&dir).as_deref(), Some(draft.as_path()), "{what}");
+            let r = run(None).unwrap_or_else(|e| panic!("{what}: the default draft broke the load: {e:#}"));
+            assert_eq!(r.stats.drafted, 0, "{what}");
+            assert_eq!(r.tokens, plain.tokens, "{what}");
+            assert!(run(Some(draft.to_str().unwrap())).is_err(), "{what}: a named draft must load");
+            assert!(run(Some("auto")).is_err(), "{what}: draft=auto asks for the draft");
+            std::fs::remove_dir_all(&draft).unwrap();
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Mistral Large 4's draft (dense MLA layers; there is no tiny model of that family, so
+    /// this is the loader the engine and its family share): found beside a model as its
+    /// default, a draft that does not load gives no draft and leaves nothing in the arena when
+    /// nobody asked for it, and is an error when named. So does one that reads streams the
+    /// target does not have.
+    #[test]
+    fn unusable_default_mla_draft_is_left() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-mla-baddraft-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let draft = dir.join("dspark-Mistral-Large-4-stub-Q8_0.gguf");
+        crate::deepseek4::tiny::write_mla_draft_stub(&draft, 32).unwrap();
+        assert_eq!(crate::dspark::default_draft(&dir).as_deref(), Some(draft.as_path()));
+        let mut t = DraftFor {
+            hidden: 32,
+            vocab: 64,
+            layers: 4,
+            quant: Quant::Bf16,
+            in_memory: true,
+            named: false,
+        };
+        let mut arena = Arena::default();
+        assert!(load_dspark(&mut arena, &draft, &t, &|_| Ok(())).unwrap().is_none());
+        assert_eq!(arena.mark(), (0, 0));
+        t.named = true;
+        let e = load_dspark(&mut arena, &draft, &t, &|_| Ok(())).err().unwrap();
+        assert!(format!("{e:#}").contains("missing tensor"), "{e:#}");
+        // The family's own check, and a loader that panics, are failures of the same kind.
+        let none: Option<()> = crate::dspark::load_default(&draft, || bail!("made for another model"));
+        assert!(none.is_none());
+        let none: Option<()> = crate::dspark::load_default(&draft, || panic!("a loader's index out of range"));
+        assert!(none.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Inkling-2: on the CPU the drafter beside the checkpoint is not used unasked, so one that
+    /// does not read costs nothing; asked for (`mtp`), it is an error.
+    #[test]
+    fn unusable_inkling_drafter_beside_the_model() {
+        let dir = tiny_inkling("baddraft");
+        crate::inkling::tiny::write_tiny_mtp(&dir, 9, &[0, 2]).unwrap();
+        let at = dir.join("mtp.safetensors");
+        let whole = std::fs::read(&at).unwrap();
+        std::fs::write(&at, &whole[..whole.len() / 2]).unwrap();
+        let load = |kv: &[(&str, &str)]| {
+            let mut o = cpu_options();
+            o.set("lookup", "0").unwrap();
+            for (k, v) in kv {
+                o.set(k, v).unwrap();
+            }
+            Engine::load(dir.to_str().unwrap(), &o)
+        };
+        let mut e = load(&[]).unwrap();
+        e.config_mut().max_tokens = 8;
+        assert_eq!(e.chat(&[Message::user("Hi")], &mut quiet).unwrap().stats.drafted, 0);
+        assert!(load(&[("mtp", "on")]).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// With a draft, conversations go to the prompt cache and come back from it in another

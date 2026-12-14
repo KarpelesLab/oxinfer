@@ -1241,6 +1241,39 @@ pub(crate) fn default_by_name(repo: &str, model: &Path, draft: &str) -> bool {
     named || known_drafts_named(&model_names_of(model, true)).iter().any(|d| d.1.applies(true))
 }
 
+/// Runs `load`, which loads the draft at `path` that nobody asked for (one found beside the
+/// model or fetched with it, [`default_draft`]): when it fails (a file the loader does not
+/// read, a draft that does not fit the target; an error or a panic), a one-line note says so
+/// and the result is None, for the model to decode without a draft. A draft the user names
+/// is loaded without this, and its failure is the load's.
+pub fn load_default<T>(path: &Path, load: impl FnOnce() -> Result<T>) -> Option<T> {
+    let why = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)) {
+        Ok(Ok(v)) => return Some(v),
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(p) => match (p.downcast_ref::<String>(), p.downcast_ref::<&str>()) {
+            (Some(s), _) => s.clone(),
+            (_, Some(s)) => s.to_string(),
+            _ => "the loader panicked".to_string(),
+        },
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    // (One line, whatever the error's own line breaks.)
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    eprintln!("note: the DSpark draft {name} beside the model was not loaded ({why}); decoding without a draft");
+    None
+}
+
+/// Whether the draft whose GGUF metadata is `h` is one a model uses when none is asked for,
+/// whatever the names: a Mistral Large 4 draft (dense MLA layers) or a DeepSeek V4 / V4.1 one
+/// (their stages), as [`default_draft`] tells them from the whole config of a draft on disk.
+/// The metadata alone decides ([`crate::gguf::parse_meta_prefix`] of the file's first bytes
+/// will do), so a draft not fetched yet can be asked.
+pub fn default_by_header(h: &Header) -> bool {
+    let arch = h.arch();
+    let get = |k: &str| h.get(&format!("{arch}.{k}"));
+    matches!(arch, "dflash" | "dspark") && (get("hyper_connection.count").is_some() || get("attention.kv_lora_rank").is_some())
+}
+
 /// The DSpark draft beside `model` (see `find_draft`), if any: what `draft=auto` uses before
 /// fetching one ([`auto_repo`]).
 pub fn draft_for(model: &Path) -> Option<PathBuf> {
@@ -1693,6 +1726,17 @@ impl<'a> Dspark<'a> {
             gpu_ctx_pf: Default::default(),
             cfg,
         })
+    }
+
+    /// Checks that the draft reads streams a target of `layers` layers has (`layers` itself
+    /// stands for the last layer's output, see [`Target::forward_feats`]): a draft made for
+    /// another model of the same width would otherwise read streams that are not there.
+    pub fn check_layers(&self, layers: usize) -> Result<()> {
+        let tl = &self.cfg.target_layers;
+        if tl.iter().any(|&l| l > layers) {
+            bail!("the draft reads target layers {tl:?}; this model has {layers}");
+        }
+        Ok(())
     }
 
     /// Runs the matmuls of a draft pass and of the injection of a round's committed tokens (the

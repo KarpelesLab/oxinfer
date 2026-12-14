@@ -1846,9 +1846,10 @@ fn main() -> Result<()> {
         // Drama 3's repository: its loader also fetches the codec.
         args.model.clone()
     } else {
-        // (With the repository's own DSpark draft, unless --no-draft, a given draft or MTP.)
+        // (With the repository's own DSpark draft, unless --no-draft, a given draft, MTP or a
+        // run that would not draft.)
         let draft = match args.draft.as_deref().map(|d| d.to_string_lossy()) {
-            _ if args.no_draft => oxinfer::dspark::Fetch::None,
+            _ if args.no_draft || never_drafts(&args, &spec, session) => oxinfer::dspark::Fetch::None,
             d => oxinfer::dspark::Fetch::for_options(d.as_deref(), args.mtp || args.mtp_from.is_some()),
         };
         resolve_model_for(&spec, args.cache_dir.as_deref(), &args.mmproj, draft)?
@@ -3160,7 +3161,7 @@ fn run_qwen(mut args: Args) -> Result<()> {
         && args.draft.is_none()
         && !args.no_draft
         && args.save_quantized.is_none()
-        && !(args.tools || args.dump_logits.is_some() || args.print_prompt || iv_requested(&args.iv))
+        && !plain_only(&args)
         && (oxinfer::qwen_mtp::by_default(&args.model) || (args.stream && model.cfg.num_experts.unwrap_or(0) == 0))
         && oxinfer::qwen_mtp::mtp_prefix(&files).is_some()
     {
@@ -3220,12 +3221,14 @@ fn run_qwen(mut args: Args) -> Result<()> {
     };
     *STREAM.lock().unwrap() = streamer.clone();
     TRACE.store(args.stream_trace, std::sync::atomic::Ordering::Relaxed);
-    let draft_files = match &draft {
-        Some(d) => Some((d, safetensors::ModelFiles::open(d, true)?)),
-        None => None,
-    };
+    let draft_files = open_draft(&args, draft.as_ref(), true)?;
     let draft = match &draft_files {
-        Some((d, f)) => Some(load_dspark(d, f, model.cfg.hidden_size, model.cfg.vocab_size, model.quant)?),
+        Some((d, f)) => {
+            let c = &model.cfg;
+            load_dspark(&args, d, f, c.hidden_size, c.vocab_size, c.num_hidden_layers, model.quant, &|_| {
+                Ok(())
+            })?
+        }
         None => None,
     };
     let r = match (&mtp, &draft) {
@@ -3263,7 +3266,7 @@ fn run_mistral4(mut args: Args) -> Result<()> {
     // default (`dspark::BY_DEFAULT`) unless --no-draft or a mode plain decoding serves (tool
     // calls, logits dumps, prompt printing, interventions).
     let beside = oxinfer::dspark::draft_for(&args.model);
-    let plain_only = args.tools || args.dump_logits.is_some() || args.print_prompt || iv_requested(&args.iv);
+    let plain_only = plain_only(&args);
     let draft = match &args.draft {
         Some(d) if d.as_os_str() == "auto" => Some(resolve_auto_draft(&args.model, args.cache_dir.as_deref())?),
         Some(d) if !oxinfer::dspark::is_draft(d) => bail!("{}: not a DSpark (dflash) draft GGUF", d.display()),
@@ -3332,23 +3335,13 @@ fn run_mistral4(mut args: Args) -> Result<()> {
     } else {
         oxinfer::mm::prepare(&mm_request(&args), &files, model.cfg.hidden_size)?
     };
-    let draft_files = match &draft {
-        Some(d) => Some((d, safetensors::ModelFiles::open(d, true)?)),
-        None => None,
-    };
+    let draft_files = open_draft(&args, draft.as_ref(), true)?;
     let draft = match &draft_files {
         Some((d, f)) => {
-            let t = Instant::now();
-            let dr = oxinfer::dspark::Dspark::load(d, f, model.cfg.hidden_size, model.cfg.vocab_size, args.quant)?;
-            eprintln!(
-                "[DSpark draft {}: {} layers, block {}, {:.2} GB read per draft pass, {:.2}s]",
-                d.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
-                dr.cfg.n_layers,
-                dr.cfg.block_size,
-                dr.pass_bytes() as f64 / 1e9,
-                t.elapsed().as_secs_f64()
-            );
-            Some(dr)
+            let c = &model.cfg;
+            load_dspark(&args, d, f, c.hidden_size, c.vocab_size, c.num_hidden_layers, args.quant, &|_| {
+                Ok(())
+            })?
         }
         None => None,
     };
@@ -3384,7 +3377,7 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
     // DSpark: as for Mistral Large 4, the draft beside a GGUF model by default (not with
     // interventions, which plain decoding serves).
     let beside = oxinfer::dspark::draft_for(&args.model);
-    let plain_only = args.tools || args.dump_logits.is_some() || args.print_prompt || iv_requested(&args.iv);
+    let plain_only = plain_only(&args);
     let draft = match &args.draft {
         Some(d) if d.as_os_str() == "auto" => Some(resolve_auto_draft(&args.model, args.cache_dir.as_deref())?),
         Some(d) if !oxinfer::dspark::is_draft(d) => bail!("{}: not a DSpark (dflash) draft GGUF", d.display()),
@@ -3462,23 +3455,13 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
     };
     // The draft (11 GB, mostly experts of which a pass reads a few) is mapped when the target
     // streams, so that its unused experts take no memory.
-    let draft_files = match &draft {
-        Some(d) => Some((d, safetensors::ModelFiles::open(d, !args.stream)?)),
-        None => None,
-    };
+    let draft_files = open_draft(&args, draft.as_ref(), !args.stream)?;
     let draft = match &draft_files {
         Some((d, f)) => {
-            let t = Instant::now();
-            let dr = oxinfer::dspark::Dspark::load(d, f, model.cfg.hidden_size, model.cfg.vocab_size, args.quant)?;
-            eprintln!(
-                "[DSpark draft {}: {} layers, block {}, {:.2} GB read per draft pass, {:.2}s]",
-                d.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
-                dr.cfg.n_layers,
-                dr.cfg.block_size,
-                dr.pass_bytes() as f64 / 1e9,
-                t.elapsed().as_secs_f64()
-            );
-            Some(dr)
+            let c = &model.cfg;
+            load_dspark(&args, d, f, c.hidden_size, c.vocab_size, c.num_hidden_layers, args.quant, &|_| {
+                Ok(())
+            })?
         }
         None => None,
     };
@@ -3924,18 +3907,22 @@ fn run_inkling(mut args: Args) -> Result<()> {
     };
     *STREAM.lock().unwrap() = streamer.clone();
     TRACE.store(args.stream_trace, std::sync::atomic::Ordering::Relaxed);
-    let draft_files = match &draft {
-        Some(d) => Some(safetensors::ModelFiles::open(d, true)?),
+    let draft_files = open_draft(&args, draft.as_ref(), true)?;
+    let dr = match &draft_files {
+        Some((d, f)) => {
+            let c = &model.cfg;
+            let layers = c.steps().len() + 1;
+            let check = |dr: &oxinfer::dspark::Dspark| oxinfer::inkling::check_draft(&model, dr);
+            load_dspark(&args, d, f, c.hidden_size, c.vocab_size, layers, model.quant, &check)?
+        }
         None => None,
     };
-    let r = match (&draft, &draft_files) {
-        (Some(d), Some(f)) => {
-            let dr = load_dspark(d, f, model.cfg.hidden_size, model.cfg.vocab_size, model.quant)?;
-            oxinfer::inkling::check_draft(&model, &dr)?;
+    let r = match &dr {
+        Some(dr) => {
             dr.set_verify_cap(model.max_draft());
-            run_dspark(&args, &model, &dr, &tok, &eos, fmt, streamer.as_deref(), mm)
+            run_dspark(&args, &model, dr, &tok, &eos, fmt, streamer.as_deref(), mm)
         }
-        _ => run_text(&args, &model, &tok, &eos, fmt, mm),
+        None => run_text(&args, &model, &tok, &eos, fmt, mm),
     };
     if let Some(s) = &streamer
         && let Some(c) = s.cached_bytes()
@@ -4005,7 +3992,7 @@ fn run_nemotron(args: Args) -> Result<()> {
 /// `--draft` that is not a DSpark draft (a Gemma 4 assistant) gives None.
 fn pick_dspark(args: &Args) -> Result<Option<PathBuf>> {
     let beside = oxinfer::dspark::draft_for(&args.model);
-    let plain_only = args.tools || args.dump_logits.is_some() || args.print_prompt || iv_requested(&args.iv);
+    let plain_only = plain_only(args);
     let draft = match &args.draft {
         Some(d) if d.as_os_str() == "auto" => Some(resolve_auto_draft(&args.model, args.cache_dir.as_deref())?),
         Some(d) if oxinfer::dspark::is_draft(d) => Some(d.clone()),
@@ -4030,17 +4017,72 @@ fn pick_dspark(args: &Args) -> Result<Option<PathBuf>> {
     Ok(draft)
 }
 
-/// Loads a DSpark draft for a target of hidden size `hidden` and vocabulary `vocab`.
+/// The modes a family's own runner decodes plainly (tool calls, logits dumps, prompt printing,
+/// interventions): no default draft or MTP layer there.
+fn plain_only(args: &Args) -> bool {
+    args.tools || args.dump_logits.is_some() || args.print_prompt || iv_requested(&args.iv)
+}
+
+/// Whether the run of model `spec` uses no default draft whatever the model, so that none is
+/// fetched with it: `--save-quantized`, or a [`plain_only`] mode in a family's own runner. The
+/// engine's session path (`session`, or ordinary generation without `--prompt-cache off` of the
+/// families that take it) drafts with tool calls and interventions too; Mistral Large 4 (told
+/// by its name here, as its default draft is) always has its own runner.
+fn never_drafts(args: &Args, spec: &str, session: bool) -> bool {
+    if args.save_quantized.is_some() {
+        return true;
+    }
+    let own_runner = !session && (args.prompt_cache.is_some() || validate_session(args).is_err());
+    plain_only(args) && (own_runner || spec.to_ascii_lowercase().contains("mistral-large-4"))
+}
+
+/// Whether the run's draft was asked for (`--draft`, `--mtp`): its failure to load is then the
+/// run's. One found beside the model or fetched with it that does not load or fit is left with
+/// a note, and the run decodes without a draft (`dspark::load_default`).
+fn draft_named(args: &Args) -> bool {
+    args.draft.is_some() || args.mtp
+}
+
+/// Opens the draft at `path` (`in_memory`: read, else mapped); None for a draft nobody asked
+/// for whose files do not open.
+fn open_draft<'p>(args: &Args, path: Option<&'p PathBuf>, in_memory: bool) -> Result<Option<(&'p PathBuf, safetensors::ModelFiles)>> {
+    let Some(d) = path else { return Ok(None) };
+    let open = || safetensors::ModelFiles::open(d, in_memory);
+    if draft_named(args) {
+        return Ok(Some((d, open().with_context(|| format!("DSpark draft {}", d.display()))?)));
+    }
+    Ok(oxinfer::dspark::load_default(d, open).map(|f| (d, f)))
+}
+
+/// Loads a DSpark draft for a target of hidden size `hidden`, vocabulary `vocab` and `layers`
+/// layers (`check`: what else the family asks of it). None for a draft nobody asked for that
+/// does not load or fit ([`draft_named`]).
+#[allow(clippy::too_many_arguments)]
 fn load_dspark<'a>(
+    args: &Args,
     path: &std::path::Path,
     files: &'a safetensors::ModelFiles,
     hidden: usize,
     vocab: usize,
+    layers: usize,
     quant: oxinfer::model::Quant,
-) -> Result<oxinfer::dspark::Dspark<'a>> {
+    check: &dyn Fn(&oxinfer::dspark::Dspark<'a>) -> Result<()>,
+) -> Result<Option<oxinfer::dspark::Dspark<'a>>> {
     let t = Instant::now();
-    let dr =
-        oxinfer::dspark::Dspark::load(path, files, hidden, vocab, quant).with_context(|| format!("DSpark draft {}", path.display()))?;
+    let load = || -> Result<oxinfer::dspark::Dspark<'a>> {
+        let dr = oxinfer::dspark::Dspark::load(path, files, hidden, vocab, quant)?;
+        dr.check_layers(layers)?;
+        check(&dr)?;
+        Ok(dr)
+    };
+    let dr = if draft_named(args) {
+        load().with_context(|| format!("DSpark draft {}", path.display()))?
+    } else {
+        match oxinfer::dspark::load_default(path, load) {
+            Some(dr) => dr,
+            None => return Ok(None),
+        }
+    };
     eprintln!(
         "[DSpark draft {}: {} layers, block {} ({} drafts), {:.2} GB read per draft pass, {:.2}s]",
         path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
@@ -4050,7 +4092,7 @@ fn load_dspark<'a>(
         dr.pass_bytes() as f64 / 1e9,
         t.elapsed().as_secs_f64()
     );
-    Ok(dr)
+    Ok(Some(dr))
 }
 
 static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4749,13 +4791,20 @@ fn run_gemma_loaded(args: &Args, model: &Model, files: &safetensors::ModelFiles,
         Ok(enc.get_ids().to_vec())
     };
 
-    if let Some(d) = pick_dspark(args)? {
-        let f = safetensors::ModelFiles::open(&d, true)?;
-        let dr = load_dspark(&d, &f, model.cfg.hidden_size, model.cfg.vocab_size, model.quant)?;
+    let dspark = pick_dspark(args)?;
+    let dspark_files = open_draft(args, dspark.as_ref(), true)?;
+    let c = &model.cfg;
+    let dspark = match &dspark_files {
+        Some((d, f)) => load_dspark(args, d, f, c.hidden_size, c.vocab_size, c.num_hidden_layers, model.quant, &|_| {
+            Ok(())
+        })?,
+        None => None,
+    };
+    if let Some(dr) = &dspark {
         return run_dspark(
             args,
             model,
-            &dr,
+            dr,
             &tok,
             &eos,
             fmt,
