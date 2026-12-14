@@ -418,19 +418,37 @@ const STEPS: usize = LAYERS + (LOOP.1 - LOOP.0) * 2;
 /// Markov head of rank 8, reading the streams entering layer applications 2, 10 and 18 and the
 /// final-normed output.
 pub fn write_tiny_mtp(dir: &Path, seed: u64, local: &[usize]) -> Result<()> {
+    write_tiny_mtp_with(dir, seed, local, H, (4, 2, 16), (96, 8))
+}
+
+/// [`write_tiny_mtp`] for [`write_tiny_metal`]'s model, in the shapes the Metal drafter takes
+/// (`crate::metal::inkling_draft`: heads of 128 channels, here 2 on 1 key / value head; an MLP
+/// 128 wide and a Markov head of rank 64, widths its matrix-vector kernels take), for
+/// tests of the draft pass on the GPU.
+pub fn write_tiny_mtp_metal(dir: &Path, seed: u64, local: &[usize]) -> Result<()> {
+    write_tiny_mtp_with(dir, seed, local, METAL.h, (2, 1, 128), (128, 64))
+}
+
+/// [`write_tiny_mtp`] for a target `h` wide, with (heads, key / value heads, head size) `attn`
+/// and (MLP width, Markov rank) `widths`.
+fn write_tiny_mtp_with(
+    dir: &Path,
+    seed: u64,
+    local: &[usize],
+    h: usize,
+    attn: (usize, usize, usize),
+    widths: (usize, usize),
+) -> Result<()> {
     const DL: usize = 3;
-    const NH: usize = 4;
-    const NKV: usize = 2;
-    const HD: usize = 16;
-    const DI: usize = 96;
-    const DR: usize = 8;
+    let (nh, nkv, hd) = attn;
+    let (di, dr) = widths;
     let cfg_path = dir.join("config.json");
     let raw = std::fs::read(&cfg_path).with_context(|| cfg_path.display().to_string())?;
     let mut config: Value = serde_json::from_slice(&raw)?;
     let targets = [2, 10, 18, STEPS];
     config["mtp_config"] = json!({
-        "hidden_size": H, "num_hidden_layers": DL, "num_attention_heads": NH, "num_key_value_heads": NKV,
-        "head_dim": HD, "intermediate_size": DI, "sliding_window_size": 8, "local_layer_ids": local,
+        "hidden_size": h, "num_hidden_layers": DL, "num_attention_heads": nh, "num_key_value_heads": nkv,
+        "head_dim": hd, "intermediate_size": di, "sliding_window_size": 8, "local_layer_ids": local,
         "block_size": 4, "target_layer_ids": targets, "markov_head_type": "rnn_hidden", "rope_theta": 10000.0,
         "rms_norm_eps": 1e-6,
     });
@@ -439,33 +457,33 @@ pub fn write_tiny_mtp(dir: &Path, seed: u64, local: &[usize]) -> Result<()> {
         list: Vec::new(),
         rng: Rng(seed ^ 0x0fed_cba9_8765_4321),
     };
-    let (qw, kw) = (NH * HD, NKV * HD);
+    let (qw, kw) = (nh * hd, nkv * hd);
     for l in 0..DL {
         let p = format!("layers.{l}.");
         for n in ["input_layernorm", "post_attention_layernorm", "dflare_norm"] {
-            t.ones(&format!("{p}{n}.weight"), H);
+            t.ones(&format!("{p}{n}.weight"), h);
         }
-        t.mat(&format!("{p}self_attn.q_proj.weight"), &[qw, H], 1.0);
+        t.mat(&format!("{p}self_attn.q_proj.weight"), &[qw, h], 1.0);
         for n in ["k_proj", "v_proj", "k_proj_ctx", "v_proj_ctx"] {
-            t.mat(&format!("{p}self_attn.{n}.weight"), &[kw, H], 1.0);
+            t.mat(&format!("{p}self_attn.{n}.weight"), &[kw, h], 1.0);
         }
-        t.mat(&format!("{p}self_attn.o_proj.weight"), &[H, qw], 0.7);
+        t.mat(&format!("{p}self_attn.o_proj.weight"), &[h, qw], 0.7);
         for n in ["q_norm", "k_norm", "k_norm_ctx"] {
-            t.ones(&format!("{p}self_attn.{n}.weight"), HD);
+            t.ones(&format!("{p}self_attn.{n}.weight"), hd);
         }
-        t.mat(&format!("{p}mlp.gate_proj.weight"), &[DI, H], 1.0);
-        t.mat(&format!("{p}mlp.up_proj.weight"), &[DI, H], 1.0);
-        t.mat(&format!("{p}mlp.down_proj.weight"), &[H, DI], 0.7);
+        t.mat(&format!("{p}mlp.gate_proj.weight"), &[di, h], 1.0);
+        t.mat(&format!("{p}mlp.up_proj.weight"), &[di, h], 1.0);
+        t.mat(&format!("{p}mlp.down_proj.weight"), &[h, di], 0.7);
     }
     t.uni("fuse_weight", &[DL + 1, targets.len()], 1.0, 0.0);
-    t.ones("markov_head.dflare_norm.weight", H);
-    t.ones("norm.weight", H);
-    t.uni("mask_embed", &[H], 1.0, 0.0);
-    t.uni("markov_head.markov_w1.weight", &[VOCAB, DR], 1.0, 0.0);
-    t.mat("markov_head.hidden_out.weight", &[H, DR], 1.0);
-    t.uni("markov_head.hidden_out.bias", &[H], 0.1, 0.0);
-    t.mat("markov_head.rnn_proj.weight", &[3 * DR, 2 * DR + 2 * H], 1.0);
-    t.uni("markov_head.rnn_proj.bias", &[3 * DR], 0.1, 0.0);
+    t.ones("markov_head.dflare_norm.weight", h);
+    t.ones("norm.weight", h);
+    t.uni("mask_embed", &[h], 1.0, 0.0);
+    t.uni("markov_head.markov_w1.weight", &[VOCAB, dr], 1.0, 0.0);
+    t.mat("markov_head.hidden_out.weight", &[h, dr], 1.0);
+    t.uni("markov_head.hidden_out.bias", &[h], 0.1, 0.0);
+    t.mat("markov_head.rnn_proj.weight", &[3 * dr, 2 * dr + 2 * h], 1.0);
+    t.uni("markov_head.rnn_proj.bias", &[3 * dr], 0.1, 0.0);
     // The drafter's tensors have no prefix.
     for e in &mut t.list {
         e.0 = e.0.trim_start_matches("model.llm.").to_string();
