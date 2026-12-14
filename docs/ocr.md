@@ -196,8 +196,9 @@ and encoder features within 8.4e-4 of the previous build's (magnitude 2.9).
   context; nothing longer was run, here or there. The attention reads a bounded number of keys,
   but every position's keys and values are kept (about 130 KB per token over the 12 layers), as
   in the reference's own `infer()`.
-- **Inputs**: PNG files only were compared. JPEG decoding is not Pillow's, so pixels may differ
-  by a rounding step; images with an alpha channel or an EXIF orientation were not compared (the
+- **Inputs**: PNG files only were compared. JPEG files are decoded as libjpeg does, to Pillow's
+  pixels ([measured](deepseek-v4.md#image-input) on 47 files), but none was run through this
+  model's comparison; images with an alpha channel or an EXIF orientation were not compared (the
   reference converts to RGB with Pillow and ignores the orientation).
 - **Speed**: only the encoder's attention was reworked (above). The encoder and the per-token
   attention run on the CPU even with a GPU active (the tiled page: 9.0 s of encoder instead of

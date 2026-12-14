@@ -200,8 +200,9 @@ encoder 2.59-2.69 -> 1.43-1.44 s, the whole run 5.62-6.80 -> 4.42-4.47 s (prompt
   Decoding slows as the reply grows (every token reads all the earlier ones).
 - **Other view sizes**: the model's code can run smaller views and tiles (DeepSeek-OCR's modes);
   the model card uses 2048 pixels without tiles, and that is the only mode here.
-- **Inputs**: PNG files only were compared. JPEG decoding is not Pillow's, so pixels may differ by
-  a rounding step. An EXIF orientation is applied by the model card's script
+- **Inputs**: PNG files only were compared. JPEG files are decoded as libjpeg does, to Pillow's
+  pixels ([measured](deepseek-v4.md#image-input) on 47 files), but none was run through this
+  model's comparison. An EXIF orientation is applied by the model card's script
   (`ImageOps.exif_transpose`) and was not checked here. Transparency is composited onto white
   for image files; frames handed over already decoded (the library's
   `Attachments::image_frames`) have no alpha left to composite.

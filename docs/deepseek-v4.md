@@ -428,10 +428,14 @@ UI. No video or audio.
 - Prompt: an image of `h` x `w` cells is `h (w + 1) + 2` positions, start, each row of cells
   with a newline, end, all carrying the token `<｜deepseek_image｜>` (129264): the cells take
   the aligner's rows, the three delimiters learned embeddings. The text model routes these
-  positions with `bias_vl` and gives them no engram lookup (above). The span goes where
-  DeepSeek's encoder puts an image block in front of a text block: the attachments of a
-  message first, each followed by a blank line, then its text (an image between two pieces
-  of text is not placed there). A span can be cut across prefill passes.
+  positions with `bias_vl` and gives them no engram lookup (above). A message's content is
+  the list of blocks of DeepSeek's encoder, joined by blank lines, and a span goes where its
+  image block is: the content parts of the OpenAI chat API, the content blocks of the
+  Anthropic one and the engine's `Message::user_parts` keep the order given (text, image,
+  text); attachments without an order (`--image`, `Message::user_with`) go first, then the
+  text. Only an attachment's placeholder gets the image token: `<｜deepseek_image｜>` spelled
+  in a message's text is tokenized as text (DeepSeek's encoder refuses such a message). A
+  span can be cut across prefill passes.
 - Where the tower comes from: for a GGUF model, llama.cpp's projector file (`mmproj-*.gguf`,
   projector `deepseek41v`, 0.97 GB as BF16) beside the model or one folder up, which
   `org/repo:QUANT` fetches with the model; `--mmproj FILE` names another, `--mmproj none`
@@ -465,23 +469,59 @@ reference on three pictures (`deepseek41_vision::tests`). The tower took 0.8 to 
 on the CPU (32-core Threadripper 9970X), 9.8 s for the 8400 patches of the 3000x2000 one; with
 its attention on the GPU (RTX 5080) 5.8 s for that one, max abs error 4.1e-5.
 
-On Metal (Mac Studio M3 Ultra, the projector file, the same eight images): the tower's products
-run on the GPU in reduced precision by default: max abs error 2.5e-4
-to 6.3e-3, relative L2 4.6e-4 to 3.5e-3, cosine 0.999994 at least for an image and 0.9979 for
-its worst position; 0.3 to 0.8 s an image, 1.7 s for the 3000x2000 one. With exact products
-(`OXINFER_METAL_MMA=0`): max abs error 1.4e-5 at most, relative L2 9.7e-6, 1.9 s for the
-largest. On its CPU: 8.8e-6 at most, 10.4 s for the largest. The tiny checkpoint with a picture
-file there, default device: prefill 5.1e-3 / 3.2e-7 (300/300), decode 6.3e-5 / 2.8e-11 (16/16).
+On Metal (Mac Studio M3 Ultra, the projector file, the two example pictures and the six
+generated ones of the `-1017` table below): the tower's products run exact on the GPU
+(`gpu::exact_here` around the tower, for the thread that runs it): max abs error 1.5e-6 to
+7.1e-5, relative L2 2.7e-6 to 2.3e-5, a position's cosine 0.99999991 at least; 0.31 to 0.84 s
+an image, 1.88 s for the 3000x2000 one. With the GPU's default products, half-precision
+operands with float32 sums, which the tower used before: max abs error 5.0e-4 to 5.1e-2,
+relative L2 7.8e-4 to 2.1e-2, cosine 0.99978 at least for an image and 0.987 for its worst
+position (the 4000x90 picture; 0.9943 on the 3000x2000 one); 0.28 to 0.75 s, 1.73 s for the
+largest, so exact products cost 9% there and under 0.1 s elsewhere. No single product loses
+it: with the 3000x2000 picture's relative L2 at 4.2e-3, exact query / key / value projections
+alone leave 2.5e-3, exact attention outputs 1.8e-3, exact gate / up projections 3.9e-3, exact
+down projections 3.1e-3, the four together 1.6e-4, and the aligner's two the rest. The
+attention itself (64-wide heads) is float32 either way. The tiny checkpoint with a picture
+file there, default device, before this change: prefill 5.1e-3 / 3.2e-7 (300/300), decode
+6.3e-5 / 2.8e-11 (16/16).
 
 The projector files of `-1017` load too, by their headers (sparse files, no tensor data):
 ggml-org's `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` and `-Q8_0.gguf`, unsloth's
-`mmproj-BF16.gguf` and `mmproj-F16.gguf` (298 tensors each, the same settings). They were not
-run.
+`mmproj-BF16.gguf` and `mmproj-F16.gguf` (298 tensors each, the same settings). Those four
+were not run.
 
-File decoding is oxinfer's own, not Pillow's: its JPEG decoder gives other pixels for the two
-example pictures (by at most 18 and 32 of 255, 0.22 and 0.58 on average), and the embeddings
-of the files as oxinfer decodes them have a cosine of 0.9979 and 0.9922 with the reference's
-(0.906 and 0.826 for the worst position). PNG and BMP files decode exactly.
+The tower of `-1017` is other weights than the one of `-1214` (the same 266 tensors and
+`vision.py`; the bytes differ). Against DeepSeek's code on the official `-1017` tensors, the
+two example pictures and six generated ones (126x84, 3000x2000, 200x1900, 4000x90, 640x480,
+37x41), on the CPU:
+
+| tower | max abs error | relative L2 | cosine: an image, its worst position |
+|---|---|---|---|
+| official safetensors (BF16) | 4.7e-6 to 2.4e-4 | 3.0e-6 to 6.6e-5 | 1.00000000, 0.9999986 |
+| ISTA-DASLab's `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` | 2.4e-6 to 2.8e-4 | 3.0e-6 to 7.8e-5 | 1.00000000, 0.9999980 |
+| ggml-org's `mmproj-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` (162 tensors Q8_0, 136 F32; 0.52 GB) | 6.2e-3 to 6.5e-2 | 1.0e-2 to 7.9e-2 | 0.99688 to 0.99995, 0.925 |
+| the same file against DeepSeek's code on its dequantized weights | 1.3e-6 to 1.9e-4 | 2.8e-6 to 5.6e-5 | 1.00000000, 0.9999991 |
+
+The Q8_0 file's error is its quantization (a tensor is at most 5.7e-3 relative L2 from the
+official one), not the tower's arithmetic: the last row. Its worst picture is the 200x1900
+one (relative L2 7.9e-2); the two photographs are at 1.0e-2. The largest errors of the first
+two rows (2.4e-4, 2.8e-4, on `carrots.jpeg`) are float32 rounding that some positions
+amplify: on `-1214`, PyTorch's own float32 and float64 runs differ by up to 6.5e-5 on a
+generated 3000x2000 picture, where oxinfer is 2.9e-4 from the float32 run and 2.5e-4 from the
+float64 one (relative L2 5.9e-5; 1.8e-5 at most on the other seven pictures).
+
+File decoding is oxinfer's own, not Pillow's. JPEG files are decoded as libjpeg does by
+default (`media.rs`, oxideav-mjpeg's `DecodeOptions::libjpeg_compatible`: the accurate integer
+inverse DCT, triangular chroma upsampling, 16-bit fixed-point YCbCr), which gives Pillow's
+pixels: 0 of 255 away on the two example pictures and on 45 generated files (4:4:4, 4:2:2,
+4:2:0 sampling, baseline and progressive, optimized tables with restart markers, quality 30,
+grayscale, CMYK, RGB without a color transform, sizes of 17x9, 3x33 and 1x1, an EXIF
+orientation, which Pillow does not apply either; Pillow 13.0 with libjpeg-turbo). The embeddings of the two example
+files as oxinfer decodes them are then the table's (max abs error 6.9e-6 and 4.0e-6). With
+oxideav's default decoding (a float inverse DCT, luma-guided chroma) the pixels were up to 18
+and 32 of 255 away (0.22 and 0.58 on average; up to 133 on a generated 4:2:0 file) and the
+embeddings had a cosine of 0.9979 and 0.9922 with the reference's. PNG and BMP files decode
+exactly.
 
 End to end on the tiny checkpoint with a tiny tower (`deepseek41_tiny.py --vision`,
 `ref_deepseek41.py --image-file`): the rows of the table above with a picture file. The same
@@ -489,11 +529,27 @@ checkpoint as GGUF with its tower as a projector file beside it (`deepseek41_ggu
 a span of 98 positions, the budget of 1024 a projector file implies): prefill 2.3e-4 /
 1.1e-10 (300/300), decode 6.8e-5 / 3.4e-11 (16/16). The prompt of a chat with two images, each
 placeholder written once per position, gets the ids of DeepSeek's `encode_case` and
-`prepare_vl_inputs` (143 of 143, the official tokenizer). Through the engine and the server on
+`prepare_vl_inputs` (143 of 143, the official tokenizer). The prompts the server makes of 15
+chat requests, 12 in the OpenAI form and 3 in the Anthropic one, are those of DeepSeek's
+`encode_messages` on the same blocks, with one position an image
+(`tools/deepseek41_image_tokens.py`, `tests/data/deepseek41_image_tokens.json`): images
+before, after and between texts, two images, an image alone, text parts only, a text that
+starts with newlines, two turns, consecutive user messages, a system message, thinking; 337
+tokens with the tests' small tokenizer, 239 with the official one (a test that needs
+`OXINFER_DS41_TOKENIZER`). The one case that differs is a placeholder spelled in the text,
+which the reference refuses. Through the engine and the server on
 a tiny model written in Rust (`deepseek4::tiny::write_chat_vision`): unit and server tests
 hold the rendered prompt, that the reply depends on the picture and not on how the prompt is
 cut into passes, that both chat APIs give the same prompt and reply, and that a next turn
-reuses the cache past the picture.
+reuses the cache past the picture, with the server's default of four sessions. The same tiny
+model as a GGUF in llama.cpp's `deepseek41` layout with its tokenizer in the header
+(`deepseek4::tiny::write_gguf`) and the tower as a projector file beside it: an engine test
+and a command-line test (`--image`) load it and get the checkpoint's prompt ids and reply;
+the image token's id is then the placeholder's place in the GGUF's vocabulary. The web UI's
+chat view sends a picture as a data URL in an `image_url` part before the text, streamed with
+usage and progress events: a server test sends that request and the next turn's (the same
+prompt, reply and token counts as without streaming; the second turn reuses the first's
+cache). The page itself (choosing a file, the request it builds in a browser) was not run.
 
 Not run: an image with the real language model.
 
@@ -1103,7 +1159,7 @@ Not done: a cold step whose reads overlap its GPU work (it would need the expert
 a run ahead; predictions two chunks ahead were too inaccurate to try in time); fewer barriers.
 
 Not done for V4.1: an image run with the real language model (the tower and the prompt are
-verified [above](#image-input)), an image placed between two pieces of a message's text;
+verified [above](#image-input));
 DSpark on the real weights ([the V4.1 draft](#the-v41-draft): tiny models and the real
 header only); the other GGUF builds on their real weights (unsloth's, the Coder and
 AtomicChat builds: headers only); the FP8 / FP4 release. Runtime interventions use V4's hook points and were not measured on this

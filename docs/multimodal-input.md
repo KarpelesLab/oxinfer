@@ -12,7 +12,10 @@ user turn (or of the first turn in `--chat`): images, then videos, then audio. G
 three; Qwen3.5 / 3.6 / 3.8 checkpoints that include the vision tower (`model.visual.*`, as the
 official ones do) take images and videos. Files are decoded with the pure-Rust
 [oxideav](https://crates.io/crates/oxideav-core) crates: PNG, JPEG, WebP, GIF, BMP; WAV, MP3,
-FLAC, AAC/M4A, Ogg Vorbis/Opus, MKV audio (resampled to 16 kHz mono); and video (below).
+FLAC, AAC/M4A, Ogg Vorbis/Opus, MKV audio (resampled to 16 kHz mono); and video (below). A JPEG
+image file is decoded as libjpeg does by default (integer inverse DCT, triangular chroma
+upsampling), so its pixels are those Pillow gives the models' reference preprocessing; video
+frames (Motion JPEG too) keep oxideav's own decoding.
 
 Unlimited-OCR-2 reads page images with its own encoder and prompt: see [Unlimited-OCR-2](ocr.md).
 Unlimited-SVG, on the same encoder, redraws one image as SVG: see [Unlimited-SVG](unlimited-svg.md).

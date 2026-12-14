@@ -210,9 +210,10 @@ The reference draws the order in which a frame's codebooks are revealed from tor
 so the codes are compared with that order fixed on both sides (the tool replaces
 `torch.randperm`; `--speak-json '{"fixed_order": true}'` here) and with the most likely code;
 sampled speech is checked by the word error rate only. The reference needs 16 kHz WAV input for
-the comparison (the tool does not resample). JPEG files decode to slightly different pixels than
-Pillow's decoder gives (the comparison above uses a PNG): on the same picture as a JPEG the
-last-token logits moved by 0.33 and the greedy reply's wording changed after a dozen tokens.
+the comparison (the tool does not resample). The comparison above uses a PNG. JPEG files are
+now decoded as libjpeg does, to Pillow's pixels ([measured](deepseek-v4.md#image-input) on 47
+files); before that, the same picture as a JPEG moved the last-token logits by 0.33 and changed
+the greedy reply's wording after a dozen tokens, which was not measured again.
 
 Not implemented: video input (and a video's soundtrack), speech frames in the prompt (a
 conversation whose earlier turns were spoken; the codec's encoder), the streaming encoder and
