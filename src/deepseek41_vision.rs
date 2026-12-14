@@ -499,7 +499,17 @@ impl<'a> DeepSeek41Vision<'a> {
     }
 
     /// The aligner's rows of one image, `[n_llm_h * n_llm_w, text_hidden]` in reading order.
+    ///
+    /// With exact products on the GPU ([`crate::gpu::exact_here`]): each block's four
+    /// projections with half-precision operands add their rounding to the residual, over 32
+    /// layers up to 5.1e-2 of the embeddings (a position's cosine with the reference down to
+    /// 0.987, Metal on an M3 Ultra) against 7.1e-5 exact, for 8% of the tower's time on its
+    /// largest image. No single projection carries it: any one made exact leaves most of it.
     pub fn encode_grid(&self, img: &DeepSeek41Image) -> Vec<f32> {
+        crate::gpu::exact_here(|| self.grid(img))
+    }
+
+    fn grid(&self, img: &DeepSeek41Image) -> Vec<f32> {
         let c = &self.cfg;
         let (h, nh) = (c.hidden_size, c.num_attention_heads);
         let hd = h / nh;

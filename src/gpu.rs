@@ -615,10 +615,29 @@ pub fn exact_forced() -> Option<bool> {
     }
 }
 
-/// See [`set_exact`].
+/// See [`set_exact`] and [`exact_here`].
 pub fn exact() -> bool {
     static ENV: OnceLock<Option<String>> = OnceLock::new();
-    switch(&EXACT, &ENV, "OXINFER_METAL_MMA", |v| v == "0", false)
+    EXACT_HERE.with(|c| c.get()) || switch(&EXACT, &ENV, "OXINFER_METAL_MMA", |v| v == "0", false)
+}
+
+thread_local! {
+    static EXACT_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`exact`] on for the matmuls this thread dispatches, whatever [`set_exact`]
+/// says and without changing it for other threads (a server's other requests): for a part of
+/// a model that half-precision operands move visibly, such as a vision tower whose every layer
+/// adds their rounding to the residual.
+pub fn exact_here<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXACT_HERE.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(EXACT_HERE.with(|c| c.replace(true)));
+    f()
 }
 
 /// Runs MoE expert matmuls on the GPU when the backend can (prefill). Process-wide; affects
@@ -975,6 +994,25 @@ pub fn pf_reset() {
 mod tests {
     use super::*;
     use crate::platform::{DevicePref, GpuInfo, GpuKind, detect};
+
+    #[test]
+    fn exact_here_is_this_threads_and_ends_with_the_call() {
+        // On a thread of its own: no other test changes this thread's scope.
+        std::thread::spawn(|| {
+            let outside = EXACT_HERE.with(|c| c.get());
+            assert!(!outside);
+            let other = exact_here(|| {
+                assert!(exact() && exact_attention());
+                assert!(exact_here(exact));
+                assert!(exact(), "an inner scope's end keeps the outer one");
+                std::thread::spawn(|| EXACT_HERE.with(|c| c.get())).join().unwrap()
+            });
+            assert!(!other, "another thread is not in the scope");
+            assert!(!EXACT_HERE.with(|c| c.get()));
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn a_device_asked_for_by_name_never_falls_back() {
