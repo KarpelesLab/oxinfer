@@ -75,19 +75,40 @@ pub fn load(dir: &Path) -> Result<Option<(Ds41VisionConfig, u32)>> {
 pub fn load_with(dir: &Path, mmproj: &crate::pixtral::Mmproj) -> Result<Option<(Ds41VisionConfig, u32, Option<PathBuf>)>> {
     use crate::pixtral::{Mmproj, projector_type};
     let ours = |p: &Path| projector_type(p).as_deref() == Some(PROJECTOR);
+    // The placeholder's id: the model's own (its config, or the vocabulary of a GGUF file).
+    let id = || match load(dir) {
+        Ok(Some((_, id))) => id,
+        _ => gguf_image_token(dir).unwrap_or(IMAGE_TOKEN_ID),
+    };
     match mmproj {
         Mmproj::None => return Ok(None),
         Mmproj::File(p) if !ours(p) => return Ok(None),
-        Mmproj::File(p) => return Ok(Some((from_mmproj(p)?, IMAGE_TOKEN_ID, Some(p.clone())))),
+        Mmproj::File(p) => return Ok(Some((from_mmproj(p)?, id(), Some(p.clone())))),
         Mmproj::Auto => {}
     }
     if crate::gguf::is_gguf(dir) {
         return match crate::pixtral::mmproj_for(dir) {
-            Some(p) if ours(&p) => Ok(Some((from_mmproj(&p)?, IMAGE_TOKEN_ID, Some(p)))),
+            Some(p) if ours(&p) => Ok(Some((from_mmproj(&p)?, id(), Some(p)))),
             _ => Ok(None),
         };
     }
     Ok(load(dir)?.map(|(c, id)| (c, id, None)))
+}
+
+/// The id of [`IMAGE_PLACEHOLDER`] in the vocabulary of the GGUF model `path` (a file, or the
+/// folder of one); None when it is not a GGUF model or has no such token.
+fn gguf_image_token(path: &Path) -> Option<u32> {
+    let file = if path.is_dir() {
+        crate::gguf::model_in_dir(path)?
+    } else {
+        path.to_path_buf()
+    };
+    if !crate::gguf::is_gguf(&file) {
+        return None;
+    }
+    let h = crate::gguf::header(&file).ok()?;
+    let tokens = h.get("tokenizer.ggml.tokens")?.as_array()?;
+    tokens.iter().position(|t| t.as_str() == Some(IMAGE_PLACEHOLDER)).map(|i| i as u32)
 }
 
 /// The settings of a llama.cpp `deepseek41v` `mmproj` file (`clip.vision.*`; the image budget

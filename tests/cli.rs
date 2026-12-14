@@ -156,6 +156,90 @@ fn persistence_preserves_inputs() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// DeepSeek V4.1 from a GGUF file with its tokenizer and the projector file beside it, with a
+/// picture: the prompt is the template's tokens around the picture's span (17 positions of the
+/// placeholder for 24 x 16 pixels), a blank line and the text, through the plain decoding loop
+/// and through the engine alike, and as from the checkpoint the file was converted from; with
+/// `--mmproj none` the picture is refused.
+#[test]
+fn deepseek41_gguf_with_mmproj_takes_an_image() {
+    use oxinfer::deepseek4::tiny;
+    let dir = temp("ds41-gguf-image");
+    tiny::write_chat_vision(&dir.join("ckpt"), serde_json::json!({})).unwrap();
+    fs::create_dir_all(dir.join("gguf")).unwrap();
+    tiny::write_gguf(&dir.join("ckpt"), &dir.join("gguf/Tiny-V41-F32.gguf")).unwrap();
+    tiny::write_mmproj(&dir.join("ckpt"), &dir.join("gguf/mmproj-Tiny-V41-F32.gguf")).unwrap();
+    // A 24 x 16 BMP (24 bits a pixel, rows of 72 bytes).
+    let mut bmp = b"BM".to_vec();
+    bmp.extend((54u32 + 72 * 16).to_le_bytes());
+    bmp.extend([0; 4]);
+    bmp.extend(54u32.to_le_bytes());
+    bmp.extend(40u32.to_le_bytes());
+    bmp.extend(24i32.to_le_bytes());
+    bmp.extend(16i32.to_le_bytes());
+    bmp.extend(1u16.to_le_bytes());
+    bmp.extend(24u16.to_le_bytes());
+    bmp.extend([0; 4]);
+    bmp.extend((72u32 * 16).to_le_bytes());
+    bmp.extend([0; 16]);
+    bmp.extend((0..72 * 16).map(|i| (i * 7 % 251) as u8));
+    fs::write(dir.join("pic.bmp"), bmp).unwrap();
+    let ask = |model: &str, options: &[&str], ok: bool| -> String {
+        let mut args = vec![
+            "--model",
+            model,
+            "--device",
+            "cpu",
+            "--threads",
+            "2",
+            "--show-tokens",
+            "--max-tokens",
+            "4",
+            "--no-system",
+            "--image",
+            "pic.bmp",
+            "-p",
+            "What is it?",
+        ];
+        args.extend_from_slice(options);
+        run(&dir, &args, ok)
+    };
+    let prompt_ids = |log: &str| -> Vec<u32> {
+        let line = log
+            .lines()
+            .find(|l| l.starts_with("[prompt ids"))
+            .unwrap_or_else(|| panic!("no prompt ids in {log}"));
+        let list = &line[line.find(": [").unwrap() + 3..line.rfind("]]").unwrap()];
+        list.split(", ").map(|n| n.parse().unwrap()).collect()
+    };
+    let base = tiny::SPECIAL_BASE;
+    let (bos, user, assistant, think_end) = (base, base + 2, base + 3, base + 6);
+    let mut want = vec![bos, user];
+    want.extend([tiny::IMAGE_TOKEN; 17]);
+    want.extend("\n\nWhat is it?".bytes().map(u32::from));
+    want.extend([assistant, think_end]);
+    let reply = |log: &str| -> String {
+        let line = log
+            .lines()
+            .find(|l| l.starts_with("[output ids"))
+            .unwrap_or_else(|| panic!("no output ids in {log}"));
+        line.to_string()
+    };
+    let mut replies = Vec::new();
+    for model in ["gguf/Tiny-V41-F32.gguf", "gguf", "ckpt"] {
+        for cache in ["none", "pc"] {
+            let log = ask(model, &["--prompt-cache", cache], true);
+            assert_eq!(prompt_ids(&log), want, "{model}, prompt cache {cache}");
+            assert!(log.contains("17 positions"), "{log}");
+            replies.push(reply(&log));
+        }
+    }
+    assert!(replies.iter().all(|r| r == &replies[0]), "{replies:?}");
+    let log = ask("gguf/Tiny-V41-F32.gguf", &["--prompt-cache", "none", "--mmproj", "none"], false);
+    assert!(log.contains("mmproj none"), "{log}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// DeepSeek V4.1: a special token spelled in the prompt is text in a chat prompt (the bytes of
 /// `<｜User｜>` between the template's own tokens), through the plain decoding loop and through
 /// the engine (with a prompt cache) alike; a raw prompt is tokenized whole, where it is the token.

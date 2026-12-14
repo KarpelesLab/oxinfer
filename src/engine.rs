@@ -6430,6 +6430,84 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// DeepSeek V4.1 as a GGUF file with its tokenizer and the projector file beside it
+    /// ([`crate::deepseek4::tiny::write_gguf`], `write_mmproj`): the engine loads it, takes
+    /// images, renders the prompt of the checkpoint it was converted from (the placeholder's id
+    /// is the vocabulary's own) and gives its replies; without the projector file, or with
+    /// `mmproj none`, it is text only.
+    #[cfg(feature = "media")]
+    #[test]
+    fn deepseek41_gguf_with_mmproj_takes_images() {
+        use crate::deepseek4::tiny;
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-engine-gguf-{}", std::process::id()));
+        let (ckpt, gguf) = (dir.join("ckpt"), dir.join("gguf"));
+        tiny::write_chat_vision(&ckpt, serde_json::json!({})).unwrap();
+        std::fs::create_dir_all(&gguf).unwrap();
+        let model = gguf.join("Tiny-V41-F32.gguf");
+        tiny::write_gguf(&ckpt, &model).unwrap();
+        let proj = gguf.join("mmproj-Tiny-V41-F32.gguf");
+        tiny::write_mmproj(&ckpt, &proj).unwrap();
+        let pics: Vec<PathBuf> = (0..2u8)
+            .map(|i| {
+                let p = dir.join(format!("pic{i}.bmp"));
+                bmp(&p, 24, 16, 1 + i * 70);
+                p
+            })
+            .collect();
+        let convo = |i: usize| {
+            let media = Attachments {
+                images: vec![pics[i].clone()],
+                ..Default::default()
+            };
+            vec![
+                Message::system("You look at pictures."),
+                Message::user("What is in the picture?").with_media(media),
+            ]
+        };
+        let load = |path: &Path, o: &EngineOptions| {
+            let mut e = Engine::load(path.to_str().unwrap(), o).unwrap();
+            e.config_mut().max_tokens = 8;
+            e
+        };
+        let mut reference = load(&ckpt, &cpu_options());
+        let mut e = load(&model, &cpu_options());
+        assert!(e.accepts_images());
+        let (want, _) = reference.render_prompt(&convo(0)).unwrap();
+        let (p, feats) = e.render_prompt(&convo(0)).unwrap();
+        assert_eq!(p.to_string(), want.to_string());
+        assert_eq!((feats.len(), feats[0].n, feats[0].token_id), (1, 17, tiny::IMAGE_TOKEN));
+        let ids = p.encode(&e.tok).unwrap();
+        assert_eq!(ids, want.encode(&reference.tok).unwrap());
+        assert_eq!(ids.iter().filter(|&&t| t == tiny::IMAGE_TOKEN).count(), 17);
+        let (r0, r1) = (
+            e.chat(&convo(0), &mut quiet).unwrap(),
+            load(&model, &cpu_options()).chat(&convo(1), &mut quiet).unwrap(),
+        );
+        assert_eq!(r0.stats.prompt_tokens, ids.len());
+        assert_ne!(r0.tokens, r1.tokens, "the reply does not depend on the picture");
+        assert_eq!(r0.tokens, reference.chat(&convo(0), &mut quiet).unwrap().tokens);
+        assert_eq!(r1.tokens, load(&ckpt, &cpu_options()).chat(&convo(1), &mut quiet).unwrap().tokens);
+        // The folder of the file loads the same model; text alone works too.
+        assert_eq!(load(&gguf, &cpu_options()).chat(&convo(0), &mut quiet).unwrap().tokens, r0.tokens);
+        let text = [Message::user("Hello")];
+        assert_eq!(
+            e.chat(&text, &mut quiet).unwrap().tokens,
+            reference.chat(&text, &mut quiet).unwrap().tokens
+        );
+        // `mmproj none`, and no projector file: text only.
+        let mut none = cpu_options();
+        none.set("mmproj", "none").unwrap();
+        let mut e = load(&model, &none);
+        assert!(!e.accepts_images());
+        assert!(format!("{:#}", e.chat(&convo(0), &mut quiet).unwrap_err()).contains("mmproj none"));
+        std::fs::remove_file(&proj).unwrap();
+        let mut e = load(&model, &cpu_options());
+        assert!(!e.accepts_images());
+        let err = format!("{:#}", e.chat(&convo(0), &mut quiet).unwrap_err());
+        assert!(err.contains("no vision tower"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// DeepSeek V4 / V4.1: a next turn whose past reply is rendered otherwise than the model
     /// wrote it (its thinking goes; here the tiny model's reply is just other tokens) reuses the
     /// cache up to the previous prompt's checkpoint, also when the reply ran further than the

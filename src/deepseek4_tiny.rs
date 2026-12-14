@@ -16,7 +16,7 @@
 //!   an image; [`write_mmproj`] writes the same tower as llama.cpp's `mmproj` file.
 
 use crate::config::DeepSeek4Config;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -415,6 +415,252 @@ pub fn write_mmproj(dir: &Path, path: &Path) -> Result<()> {
     std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
 }
 
+/// Writes the V4.1 checkpoint of `dir` ([`write_chat`] with `v41`, [`write_chat_vision`]) as
+/// the GGUF file `path`, as llama.cpp converts the release (`deepseek41`; what
+/// `tools/deepseek41_gguf.py` writes in its default layout): llama.cpp's tensor names, a layer's
+/// routed experts stacked, the tables of all engram layers in one `per_layer_token_embd.weight`,
+/// the product of the engram gate's two weights as `blk.N.engram_gate`, the hash inputs in the
+/// header (`ple.*`, `engram.token_map`, the offsets counted over the table of all layers), in
+/// float32. And the tokenizer of the checkpoint as the release's files carry theirs
+/// (`tokenizer.ggml.*`: a byte-level BPE vocabulary with the pre-tokenizer `joyai-llm`, the
+/// special tokens as control tokens, ids not in the tokenizer as unused ones), so that the file
+/// chats. The vision tower is not part of it: [`write_mmproj`] writes the projector file.
+pub fn write_gguf(dir: &Path, path: &Path) -> Result<()> {
+    const A: &str = "deepseek41";
+    let c = DeepSeek4Config::load(dir)?;
+    if !c.v41 {
+        bail!("write_gguf: a V4.1 checkpoint");
+    }
+    // The checkpoint under its own names (a loader's `ModelFiles` renames some).
+    let raw = crate::safetensors::SafeTensors::open(&dir.join("model.safetensors"), true)?;
+    struct Raw(crate::safetensors::SafeTensors);
+    impl Raw {
+        fn f32(&self, name: &str) -> Result<Vec<f32>> {
+            let b = self.0.bytes(name)?;
+            Ok(b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect())
+        }
+    }
+    let files = Raw(raw);
+    let layer = |rest: &str| -> Option<&'static str> {
+        Some(match rest {
+            "attn_norm.weight" => "attn_norm.weight",
+            "ffn_norm.weight" => "ffn_norm.weight",
+            "hc_attn_fn" => "hc_attn_fn.weight",
+            "hc_attn_base" => "hc_attn_base.weight",
+            "hc_attn_scale" => "hc_attn_scale.weight",
+            "hc_ffn_fn" => "hc_ffn_fn.weight",
+            "hc_ffn_base" => "hc_ffn_base.weight",
+            "hc_ffn_scale" => "hc_ffn_scale.weight",
+            "attn.attn_sink" => "attn_sinks.weight",
+            "attn.wq_a.weight" => "attn_q_a.weight",
+            "attn.q_norm.weight" => "attn_q_a_norm.weight",
+            "attn.wq_b.weight" => "attn_q_b.weight",
+            "attn.wkv.weight" => "attn_kv.weight",
+            "attn.kv_norm.weight" => "attn_kv_a_norm.weight",
+            "attn.wo_a.weight" => "attn_output_a.weight",
+            "attn.wo_b.weight" => "attn_output_b.weight",
+            "attn.compressor.wkv.weight" => "attn_compressor_kv.weight",
+            "attn.compressor.wgate.weight" => "attn_compressor_gate.weight",
+            "attn.compressor.norm.weight" => "attn_compressor_norm.weight",
+            "attn.indexer.wq_b.weight" => "indexer.attn_q_b.weight",
+            "attn.indexer.weights_proj.weight" => "indexer.proj.weight",
+            "attn.indexer.wk.weight" => "indexer.attn_k.weight",
+            "attn.indexer.k_norm.weight" => "indexer.k_norm.weight",
+            "ffn.gate.weight" => "ffn_gate_inp.weight",
+            "ffn.gate.bias" => "exp_probs_b.bias",
+            "ffn.gate.bias_vl" => "exp_probs_b_vl.bias",
+            "ffn.shared_experts.w1.weight" => "ffn_gate_shexp.weight",
+            "ffn.shared_experts.w3.weight" => "ffn_up_shexp.weight",
+            "ffn.shared_experts.w2.weight" => "ffn_down_shexp.weight",
+            "engram.wkv.weight" => "engram_kv.weight",
+            _ => return None,
+        })
+    };
+    let shape = |name: &str| {
+        files
+            .0
+            .info(name)
+            .map(|i| i.shape.clone())
+            .with_context(|| format!("missing tensor {name}"))
+    };
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    for (to, from) in [
+        ("token_embd.weight", "embed.weight"),
+        ("output.weight", "head.weight"),
+        ("output_norm.weight", "norm.weight"),
+    ] {
+        tensors.push((to.into(), shape(from)?, files.f32(from)?));
+    }
+    let mut names: Vec<&String> = files.0.names().collect();
+    names.sort();
+    let mut table = (Vec::new(), 0);
+    for l in 0..c.num_hidden_layers {
+        let p = format!("layers.{l}.");
+        for name in names.iter().filter(|n| n.starts_with(&p)) {
+            let rest = &name[p.len()..];
+            if rest.starts_with("ffn.experts.") || matches!(rest, "engram.embed.weight" | "engram.q_weight" | "engram.k_weight") {
+                continue;
+            }
+            let to = layer(rest).with_context(|| format!("write_gguf: no GGUF name for {name}"))?;
+            tensors.push((format!("blk.{l}.{to}"), shape(name)?, files.f32(name)?));
+        }
+        for (w, to) in [("w1", "ffn_gate_exps"), ("w3", "ffn_up_exps"), ("w2", "ffn_down_exps")] {
+            let first = format!("{p}ffn.experts.0.{w}.weight");
+            let mut all = vec![c.n_routed_experts];
+            all.extend(shape(&first)?);
+            let mut values = Vec::new();
+            for e in 0..c.n_routed_experts {
+                values.extend(files.f32(&format!("{p}ffn.experts.{e}.{w}.weight"))?);
+            }
+            tensors.push((format!("blk.{l}.{to}.weight"), all, values));
+        }
+        if c.engram_layer_ids.contains(&l) {
+            let (q, k) = (
+                files.f32(&format!("{p}engram.q_weight"))?,
+                files.f32(&format!("{p}engram.k_weight"))?,
+            );
+            let gate = q.iter().zip(&k).map(|(a, b)| a * b).collect();
+            tensors.push((format!("blk.{l}.engram_gate.weight"), shape(&format!("{p}engram.q_weight"))?, gate));
+            let name = format!("{p}engram.embed.weight");
+            table.0.extend(files.f32(&name)?);
+            table.1 += shape(&name)?[0];
+        }
+    }
+    let u = |x: usize| Meta::U32(x as u32);
+    let us = |x: &[usize]| Meta::U32s(x.iter().map(|&v| v as u32).collect());
+    let n = c.num_hidden_layers;
+    let mut meta: Vec<(String, Meta)> = vec![
+        ("general.architecture".into(), Meta::Str(A)),
+        ("general.name".into(), Meta::Str("tiny DeepSeek V4.1")),
+    ];
+    let mut arch = |k: &str, v: Meta| meta.push((format!("{A}.{k}"), v));
+    arch("block_count", u(n));
+    arch("embedding_length", u(c.hidden_size));
+    arch("attention.head_count", u(c.num_attention_heads));
+    arch("attention.head_count_kv", u(1));
+    arch("rope.freq_base", Meta::F32(c.rope_theta as f32));
+    arch("attention.layer_norm_rms_epsilon", Meta::F32(c.rms_norm_eps as f32));
+    arch("expert_count", u(c.n_routed_experts));
+    arch("expert_used_count", u(c.num_experts_per_tok));
+    arch("expert_gating_func", u(4));
+    arch("attention.key_length", u(c.head_dim));
+    arch("attention.value_length", u(c.head_dim));
+    arch("rope.dimension_count", u(c.qk_rope_head_dim));
+    arch("attention.q_lora_rank", u(c.q_lora_rank));
+    arch("attention.sliding_window", u(c.sliding_window));
+    arch("expert_feed_forward_length", u(c.moe_intermediate_size));
+    arch("expert_shared_count", u(c.n_shared_experts));
+    arch("expert_weights_scale", Meta::F32(c.routed_scaling_factor as f32));
+    arch("expert_weights_norm", Meta::Bool(c.norm_topk_prob));
+    arch("swiglu_clamp_exp", Meta::F32s(vec![c.swiglu_limit as f32; n]));
+    arch("swiglu_clamp_shexp", Meta::F32s(vec![c.swiglu_limit as f32; n]));
+    arch("attention.indexer.head_count", u(c.index_n_heads));
+    arch("attention.indexer.key_length", u(c.index_head_dim));
+    arch("attention.indexer.top_k", u(c.index_topk));
+    arch("attention.output_group_count", u(c.o_groups));
+    arch("attention.output_lora_rank", u(c.o_lora_rank));
+    arch("attention.compress_ratios", us(&c.compress_ratios));
+    arch("attention.compress_rope_freq_base", Meta::F32(c.compress_rope_theta as f32));
+    arch("hyper_connection.count", u(c.hc_mult));
+    arch("hyper_connection.sinkhorn_iterations", u(c.hc_sinkhorn_iters));
+    arch("hyper_connection.epsilon", Meta::F32(c.hc_eps as f32));
+    arch("hash_layer_count", u(0));
+    arch("attention.kv_source_layers", us(&c.kv_source_layer_ids));
+    arch("attention.indexer.source_layers", us(&c.index_source_layer_ids));
+    if let Some(l) = c.candidate_source_layer_id {
+        arch("attention.indexer.candidate_source_layer", Meta::I32(l as i32));
+    }
+    arch("attention.indexer.candidate_top_k_blocks", u(c.candidate_topk_blocks));
+    arch("attention.indexer.candidate_block_size", u(c.candidate_block_size));
+    if !c.engram_layer_ids.is_empty() {
+        let (ngram, heads) = (c.engram_max_ngram_size, c.engram_n_heads);
+        // The bucket counts as the reference draws them: per layer and n-gram size, the next
+        // unused primes above `engram_vocab_size - 1`.
+        let is_prime = |n: u64| n >= 2 && (2..).take_while(|d| d * d <= n).all(|d| n % d != 0);
+        let (mut primes, mut cur) = (Vec::new(), Vec::new());
+        for _ in &c.engram_layer_ids {
+            for _ in 0..ngram - 1 {
+                let mut p = c.engram_vocab_size as u64 - 1;
+                for _ in 0..heads {
+                    p += 1;
+                    while !is_prime(p) || cur.contains(&p) {
+                        p += 1;
+                    }
+                    cur.push(p);
+                    primes.push(p);
+                }
+            }
+        }
+        let offsets: Vec<u64> = primes
+            .iter()
+            .scan(0, |at, p| {
+                *at += p;
+                Some(*at - p)
+            })
+            .collect();
+        if primes.iter().sum::<u64>() != table.1 as u64 {
+            bail!("write_gguf: engram tables of {} rows for {primes:?}", table.1);
+        }
+        let mult = c
+            .engram_multipliers
+            .as_ref()
+            .context("write_gguf: engram_multipliers in the config")?;
+        let map = c.engram_token_map.as_ref().context("write_gguf: engram_token_map in the config")?;
+        arch("ple.layers", us(&c.engram_layer_ids));
+        arch("ple.ngram_size", u(ngram));
+        arch("ple.heads_per_ngram", u(heads));
+        arch("embedding_length_per_layer_input", u(c.engram_head_dim));
+        arch(
+            "ple.layer_multipliers",
+            Meta::U64s(mult.iter().flatten().map(|&m| m as u64).collect()),
+        );
+        arch("ple.head_offsets", Meta::U64s(offsets));
+        arch("ple.head_vocab_sizes", Meta::U64s(primes));
+        arch("engram.vocab_size", u(c.engram_vocab_size));
+        arch("engram.pad_token_id", Meta::U32(c.engram_pad_token_id));
+        arch("engram.token_map", Meta::I32s(map.clone()));
+        tensors.push(("per_layer_token_embd.weight".into(), vec![table.1, c.engram_head_dim], table.0));
+    }
+    // The tokenizer: the model vocabulary by id (the 256 byte symbols), the added tokens as
+    // control tokens.
+    let tok: Value = serde_json::from_slice(&std::fs::read(dir.join("tokenizer.json"))?)?;
+    let mut tokens: Vec<String> = (0..c.vocab_size).map(|i| format!("<unused{i}>")).collect();
+    let mut types = vec![5i32; c.vocab_size];
+    let mut set = |id: &Value, text: &str, ty: i32| -> Result<()> {
+        let id = id.as_u64().context("write_gguf: token id")? as usize;
+        *tokens.get_mut(id).context("write_gguf: a token id past the vocabulary")? = text.to_string();
+        types[id] = ty;
+        Ok(())
+    };
+    for (text, id) in tok["model"]["vocab"].as_object().context("write_gguf: tokenizer vocabulary")? {
+        set(id, text, 1)?;
+    }
+    for t in tok["added_tokens"].as_array().context("write_gguf: added tokens")? {
+        set(&t["id"], t["content"].as_str().unwrap_or_default(), 3)?;
+    }
+    let id = |text: &str| tokens.iter().position(|t| t == text).map(|i| i as u32);
+    let (bos, eos) = (id("<｜begin▁of▁sentence｜>"), id("<｜end▁of▁sentence｜>"));
+    meta.push(("tokenizer.ggml.model".into(), Meta::Str("gpt2")));
+    meta.push(("tokenizer.ggml.pre".into(), Meta::Str("joyai-llm")));
+    meta.push(("tokenizer.ggml.tokens".into(), Meta::Strs(tokens)));
+    meta.push(("tokenizer.ggml.token_type".into(), Meta::I32s(types)));
+    meta.push(("tokenizer.ggml.merges".into(), Meta::Strs(Vec::new())));
+    meta.push((
+        "tokenizer.ggml.bos_token_id".into(),
+        Meta::U32(bos.context("write_gguf: no BOS token")?),
+    ));
+    meta.push((
+        "tokenizer.ggml.eos_token_id".into(),
+        Meta::U32(eos.context("write_gguf: no EOS token")?),
+    ));
+    meta.push(("tokenizer.ggml.add_bos_token".into(), Meta::Bool(false)));
+    let meta: Vec<(&str, Meta)> = meta
+        .iter_mut()
+        .map(|(k, v)| (k.as_str(), std::mem::replace(v, Meta::Bool(false))))
+        .collect();
+    std::fs::write(path, gguf_bytes(&meta, &tensors)).with_context(|| path.display().to_string())
+}
+
 /// A GGUF file of float32 tensors: `(name, shape as the loader sees it (the file's dimensions
 /// reversed), values)`.
 pub(crate) fn gguf_bytes(meta: &[(&str, Meta)], tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
@@ -458,6 +704,42 @@ pub(crate) fn gguf_bytes(meta: &[(&str, Meta)], tensors: &[(String, Vec<usize>, 
                 b.extend(7u32.to_le_bytes());
                 b.extend((a.len() as u64).to_le_bytes());
                 b.extend(a.iter().map(|x| *x as u8));
+            }
+            Meta::I32(x) => {
+                b.extend(5u32.to_le_bytes());
+                b.extend(x.to_le_bytes());
+            }
+            Meta::I32s(a) => {
+                b.extend(9u32.to_le_bytes());
+                b.extend(5u32.to_le_bytes());
+                b.extend((a.len() as u64).to_le_bytes());
+                for x in a {
+                    b.extend(x.to_le_bytes());
+                }
+            }
+            Meta::U64s(a) => {
+                b.extend(9u32.to_le_bytes());
+                b.extend(10u32.to_le_bytes());
+                b.extend((a.len() as u64).to_le_bytes());
+                for x in a {
+                    b.extend(x.to_le_bytes());
+                }
+            }
+            Meta::F32s(a) => {
+                b.extend(9u32.to_le_bytes());
+                b.extend(6u32.to_le_bytes());
+                b.extend((a.len() as u64).to_le_bytes());
+                for x in a {
+                    b.extend(x.to_le_bytes());
+                }
+            }
+            Meta::Strs(a) => {
+                b.extend(9u32.to_le_bytes());
+                b.extend(8u32.to_le_bytes());
+                b.extend((a.len() as u64).to_le_bytes());
+                for x in a {
+                    put_str(&mut b, x);
+                }
             }
         }
     }
@@ -531,9 +813,14 @@ pub fn write_mla_draft_stub(path: &Path, hidden: usize) -> Result<()> {
 /// A GGUF metadata value of [`write_draft`].
 pub(crate) enum Meta {
     U32(u32),
+    I32(i32),
     F32(f32),
     Str(&'static str),
     U32s(Vec<u32>),
+    I32s(Vec<i32>),
+    U64s(Vec<u64>),
+    F32s(Vec<f32>),
+    Strs(Vec<String>),
     Bool(bool),
     Bools(Vec<bool>),
 }
