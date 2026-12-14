@@ -359,7 +359,7 @@ pub mod mistral {
 pub mod deepseek {
     use super::*;
 
-    pub(super) const DSML: &str = "｜DSML｜";
+    pub(crate) const DSML: &str = "｜DSML｜";
 
     /// The names of the DSML tags: the block of calls, a call, a parameter.
     pub(super) struct Tags {
@@ -388,9 +388,54 @@ pub mod deepseek {
     pub(super) fn tool_schemas(tools: &[ToolSpec]) -> String {
         let schemas: Vec<String> = tools
             .iter()
-            .map(|t| qwen::py_json(&json!({ "name": t.name, "description": t.description, "parameters": t.parameters })))
+            .map(|t| to_json(&json!({ "name": t.name, "description": t.description, "parameters": t.parameters })))
             .collect();
         schemas.join("\n")
+    }
+
+    /// JSON as the encoders' `to_json` writes it (Python's `json.dumps(value,
+    /// ensure_ascii=False)`): `", "` and `": "` separators, keys in order, non-ASCII text as it
+    /// is, and numbers as Python prints them (`1e-05`, `1e+16` where serde_json writes `1e-5`
+    /// and `1e16`). What a tool schema and a call's array, object, number, boolean and null
+    /// arguments are written as, in a prompt and by the model.
+    pub fn to_json(v: &Value) -> String {
+        match v {
+            Value::Array(a) => format!("[{}]", a.iter().map(to_json).collect::<Vec<_>>().join(", ")),
+            Value::Object(o) => format!(
+                "{{{}}}",
+                o.iter()
+                    .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), to_json(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Value::Number(n) if n.is_f64() => py_float(n.as_f64().unwrap_or_default()),
+            other => other.to_string(),
+        }
+    }
+
+    /// A float as Python's `repr` writes it: the shortest digits that give the value back, in
+    /// positional notation for exponents from -4 to 15 and else as `d.ddde+XX` (two exponent
+    /// digits at least).
+    fn py_float(f: f64) -> String {
+        // (Rust's `{:e}` has the same shortest digits: `1.2345e30`, `1e-5`.)
+        let e = format!("{:e}", f.abs());
+        let (mantissa, exp) = e.split_once('e').unwrap_or((e.as_str(), "0"));
+        let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
+        let exp: i32 = exp.parse().unwrap_or(0);
+        let (n, point) = (digits.len() as i32, exp + 1);
+        let body = if f == 0.0 {
+            "0.0".to_string()
+        } else if point <= -4 || point > 16 {
+            let frac = if n > 1 { format!(".{}", &digits[1..]) } else { String::new() };
+            format!("{}{frac}e{}{:02}", &digits[..1], if exp < 0 { '-' } else { '+' }, exp.abs())
+        } else if point <= 0 {
+            format!("0.{}{digits}", "0".repeat(-point as usize))
+        } else if point >= n {
+            format!("{digits}{}.0", "0".repeat((point - n) as usize))
+        } else {
+            format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
+        };
+        if f.is_sign_negative() { format!("-{body}") } else { body }
     }
 
     /// The encoder's own text of the tools block, before and after the schemas.
@@ -450,7 +495,7 @@ pub mod deepseek {
     }
 
     /// Calls as the model writes them: one `<｜DSML｜tool_calls>` block (strings as is, other values
-    /// as JSON).
+    /// as JSON, [`to_json`]).
     pub fn calls(calls: &[ToolCall]) -> String {
         calls_with(&V4, calls)
     }
@@ -484,7 +529,7 @@ pub mod deepseek {
             for (k, v) in &c.arguments {
                 let (is_str, text) = match v {
                     Value::String(t) => ("true", t.clone()),
-                    other => ("false", other.to_string()),
+                    other => ("false", to_json(other)),
                 };
                 out(Markup, &format!("<{DSML}{p} name=\""));
                 out(Argument, k);
