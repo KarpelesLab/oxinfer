@@ -728,7 +728,10 @@ mod tests {
         let dir = dump
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join(format!("oxinfer-ds41-vision-ref-{}", std::process::id())));
-        let c = crate::deepseek4::tiny::write_chat_vision(&dir, serde_json::json!({})).unwrap();
+        // The vocabulary the reference values were made with (the weights are drawn in order, so
+        // the embedding's size moves the tower's): 264, before the tiny tokenizer's marked tokens.
+        let over = serde_json::json!({"vocab_size": 264, "engram_token_map": (0..264).map(|i| i % 20).collect::<Vec<i32>>()});
+        let c = crate::deepseek4::tiny::write_chat_vision(&dir, over).unwrap();
         if dump.is_some() {
             for (i, (w, h, seed)) in PICTURES.iter().enumerate() {
                 std::fs::write(dir.join(format!("pic{i}.bmp")), bmp(*w, *h, &picture(*w, *h, *seed))).unwrap();
