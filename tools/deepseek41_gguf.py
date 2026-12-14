@@ -19,10 +19,13 @@
 #     convolution kernel in float32, each fused SwiGLU input projection as its gate and up halves,
 #     the header keys of the released `mmproj-*.gguf`. Name it `mmproj-*.gguf` beside OUT for
 #     oxinfer to find it.
-# Tensors keep their precision (float32 / bf16); no tokenizer is written (the result is for
-# examples/deepseek4_check, not for chatting).
+# Tensors keep their precision (float32 / bf16). The tokenizer of MODEL_DIR (`tokenizer.json`,
+# when there is one) goes in the header as the released files carry theirs (`tokenizer.ggml.*`:
+# the vocabulary by id, the merges, the pre-tokenizer `joyai-llm`, added special tokens as
+# control tokens, ids without a token as unused ones), so the file chats; `--no-tokenizer`
+# leaves it out (a header for examples/deepseek4_check alone).
 # usage: deepseek41_gguf.py MODEL_DIR INFERENCE_DIR OUT.gguf [--style llama|buffers] [--split-engram]
-#            [--mmproj FILE]
+#            [--mmproj FILE] [--no-tokenizer]
 import json, os, re, struct, sys
 
 import numpy as np
@@ -258,6 +261,27 @@ else:
         write(os.path.join(os.path.dirname(out), engram_file),
               [kv("general.name", STR, "tiny DeepSeek V4.1 engram tables")], table)
         table = {}
+
+tokenizer_json = f"{d}/tokenizer.json"
+if "--no-tokenizer" not in sys.argv and os.path.exists(tokenizer_json):
+    tk = json.load(open(tokenizer_json))
+    # llama.cpp's token types: normal, control, user defined, unused.
+    NORMAL, CONTROL, USER_DEFINED, UNUSED = 1, 3, 4, 5
+    size = max(t["vocab_size"], 1 + max([*tk["model"]["vocab"].values(), *(a["id"] for a in tk["added_tokens"])]))
+    tokens, types = [f"<unused{i}>" for i in range(size)], [UNUSED] * size
+    for text, i in tk["model"]["vocab"].items():
+        tokens[i], types[i] = text, NORMAL
+    for a in tk["added_tokens"]:
+        tokens[a["id"]], types[a["id"]] = a["content"], CONTROL if a.get("special") else USER_DEFINED
+    merges = [m if isinstance(m, str) else " ".join(m) for m in tk["model"].get("merges", [])]
+    kvs += [
+        kv("tokenizer.ggml.model", STR, "gpt2"), kv("tokenizer.ggml.pre", STR, "joyai-llm"),
+        kv("tokenizer.ggml.tokens", ARR, tokens, STR), kv("tokenizer.ggml.token_type", ARR, types, I32),
+        kv("tokenizer.ggml.merges", ARR, merges, STR),
+        kv("tokenizer.ggml.bos_token_id", U32, tokens.index("<｜begin▁of▁sentence｜>")),
+        kv("tokenizer.ggml.eos_token_id", U32, tokens.index("<｜end▁of▁sentence｜>")),
+        kv("tokenizer.ggml.add_bos_token", BOOL, False),
+    ]
 
 if split_engram:
     assert style == "llama" and out.endswith("-00001-of-00002.gguf"), "name OUT ...-00001-of-00002.gguf"
