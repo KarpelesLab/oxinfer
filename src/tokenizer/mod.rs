@@ -935,8 +935,9 @@ impl Tokenizer {
     }
 
     /// Splits `p` at the added tokens `m` finds (honoring single_word / lstrip / rstrip).
-    fn split_added(&self, p: Piece, m: &Matcher, out: &mut Vec<Seg>) {
-        if m.is_empty() {
+    /// `literal`: no added token is looked for.
+    fn split_added(&self, p: Piece, m: &Matcher, literal: bool, out: &mut Vec<Seg>) {
+        if literal || m.is_empty() {
             out.push(Seg::Text(p));
             return;
         }
@@ -976,10 +977,11 @@ impl Tokenizer {
         }
     }
 
-    /// The pieces of one text, in order: added tokens and pre-tokenized text.
-    fn splits(&self, text: &str, out: &mut Vec<Seg>) {
+    /// The pieces of one text, in order: added tokens and pre-tokenized text. `literal`: the
+    /// text holds no added token (their spellings are text).
+    fn splits(&self, text: &str, literal: bool, out: &mut Vec<Seg>) {
         let mut raw = Vec::new();
-        self.split_added(Piece::segment(text.to_string(), 0), &self.raw_matcher, &mut raw);
+        self.split_added(Piece::segment(text.to_string(), 0), &self.raw_matcher, literal, &mut raw);
         for seg in raw {
             match seg {
                 Seg::Token(id) => out.push(Seg::Token(id)),
@@ -1001,7 +1003,7 @@ impl Tokenizer {
                     let mut segs = Vec::new();
                     // The reference re-slices the normalized text here, matches or not.
                     let p = if p.s.is_empty() { p } else { p.slice(0, p.s.len()) };
-                    self.split_added(p, &self.norm_matcher, &mut segs);
+                    self.split_added(p, &self.norm_matcher, literal, &mut segs);
                     for seg in segs {
                         match seg {
                             Seg::Token(id) => out.push(Seg::Token(id)),
@@ -1026,7 +1028,7 @@ impl Tokenizer {
     /// reference's early truncation: later pieces are dropped).
     fn tokenize(&self, text: &str, limit: Option<(usize, Direction)>, ids: &mut Vec<u32>) -> Result<()> {
         let mut segs = Vec::new();
-        self.splits(text, &mut segs);
+        self.splits(text, false, &mut segs);
         let Some((max, dir)) = limit else {
             for seg in segs {
                 match seg {
@@ -1064,6 +1066,30 @@ impl Tokenizer {
         }
         ids.extend(parts.into_iter().flatten());
         Ok(())
+    }
+
+    /// The ids of `text` taken as text only: no added token is matched in it (the spelling of a
+    /// special token becomes the ordinary tokens of its characters), and neither the
+    /// post-processor nor truncation or padding applies. What the reference gives with a copy of
+    /// the tokenizer whose `added_tokens` are removed; for text a chat template must not read as
+    /// markup (see [`crate::chat::Prompt`]).
+    pub fn encode_literal(&self, text: &str) -> Result<Vec<u32>> {
+        let mut segs = Vec::new();
+        self.splits(text, true, &mut segs);
+        let mut ids = Vec::with_capacity(text.len() / 3 + 4);
+        for seg in segs {
+            match seg {
+                Seg::Token(id) => ids.push(id),
+                Seg::Text(p) => self.model.tokenize(&p.s, &mut ids)?,
+            }
+        }
+        Ok(ids)
+    }
+
+    /// The id of an added token (`<|im_end|>`, ...) by its content; None for a token of the
+    /// model's vocabulary only and for text that is no token.
+    pub fn added_token_to_id(&self, token: &str) -> Option<u32> {
+        self.added_ids.get(token).copied()
     }
 
     fn encode_sequence(&self, seq: &InputSequence, type_id: u32) -> Result<Encoding> {
