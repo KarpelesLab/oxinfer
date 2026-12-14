@@ -33,6 +33,15 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     /// Tool messages: the name of the tool whose result this is.
     pub name: Option<String>,
+    /// Assistant messages: the reply's reasoning, when the client sends it back (OpenAI's
+    /// `reasoning_content`, Anthropic's thinking blocks). Written by the chat formats that keep
+    /// the reasoning of some past replies (DeepSeek V4 / V4.1: of the replies after the last
+    /// user message, and of all of them when tools are declared); the others leave it out.
+    pub reasoning: Option<String>,
+    /// Tool messages: which call of the assistant message before it this answers (0 for the
+    /// first), when known. DeepSeek V4 / V4.1 write a round's results in the order of the
+    /// calls, as their encoders do.
+    pub call: Option<usize>,
 }
 
 impl Message {
@@ -67,11 +76,17 @@ impl Message {
         self.tool_calls = calls;
         self
     }
+    /// An assistant message with its reasoning ([`Message::reasoning`]).
+    pub fn with_reasoning(mut self, reasoning: impl Into<String>) -> Self {
+        self.reasoning = Some(reasoning.into());
+        self
+    }
 
     /// Parses `{"role": "system" | "user" | "assistant" | "tool", "content": "...", "media": {...}
     /// (the [`Attachments::from_json`] format), "tool_calls": [{"name": ..., "arguments": {...}}],
-    /// "name": "..." (a tool message's tool)}` (every key but `role` optional; the C API's
-    /// format).
+    /// "name": "..." (a tool message's tool), "reasoning_content": "..." (a past reply's
+    /// reasoning), "call": N (a tool message's call, from 0)}` (every key but `role` optional;
+    /// the C API's format).
     pub fn from_json(v: &serde_json::Value) -> Result<Self> {
         let o = v.as_object().context("message: expected a JSON object")?;
         let role = match o.get("role").and_then(|r| r.as_str()) {
@@ -88,6 +103,8 @@ impl Message {
                 "media" => m.media = Attachments::from_json(val)?,
                 "tool_calls" => m.tool_calls = serde_json::from_value(val.clone()).context("message: tool_calls")?,
                 "name" => m.name = val.as_str().map(str::to_string),
+                "reasoning_content" => m.reasoning = val.as_str().map(str::to_string),
+                "call" => m.call = val.as_u64().map(|n| n as usize),
                 _ => bail!("message: unknown key {k:?}"),
             }
         }
@@ -154,6 +171,12 @@ impl Engine {
         self.cached_prompt(&prompt, &feats, Some(messages), on_delta)
     }
 
+    /// The tokens of the prompt [`Engine::chat`] would feed for `messages` (the whole
+    /// conversation as the model's chat format renders it, attachments' soft tokens included).
+    pub fn chat_prompt_ids(&self, messages: &[Message]) -> Result<Vec<u32>> {
+        self.render_prompt(messages)?.0.encode(&self.tok)
+    }
+
     /// Generates a raw continuation as [`Engine::complete`] in a fresh context. The prompt
     /// replaces the current conversation, reusing matching prefixes and snapshots as
     /// [`Engine::chat`] does. Use [`Engine::complete`] to append to the existing context.
@@ -209,7 +232,9 @@ impl Engine {
             }
         };
         let turns = messages.map_or(0, |ms| ms.iter().filter(|m| m.role == Role::User).count().max(1));
-        let think = messages.is_some() && self.config.think;
+        // (DeepSeek's encoders close the thinking of a reply given to continue.)
+        let closed = self.whole_conversations() && messages.is_some_and(|ms| ms.last().is_some_and(|m| m.role == Role::Assistant));
+        let think = messages.is_some() && self.config.think && !closed;
         if self.iv.spec.is_some() {
             // Hooks can depend on the prompt/generation boundary, and inspection needs every
             // position. Keep the whole prompt together for calibration before the first pass.
@@ -477,9 +502,25 @@ impl Engine {
         };
         // (Tokenized as the conversation's prompt is: the ids of a marked prompt are not those
         // of its text.)
-        let head = self
-            .fmt
-            .first_turn_prompt(system.as_deref(), c.think, &c.tools, &chat::Prompt::new());
+        let head = if self.whole_conversations() {
+            // The system messages where they stand, and an empty first message.
+            let first = messages.iter().position(|m| m.role != Role::System).unwrap_or(messages.len());
+            let mut turns: Vec<chat::Turn> = Vec::new();
+            for (i, m) in messages.iter().enumerate() {
+                if i == first {
+                    turns.push(chat::Turn::User(chat::Prompt::new()));
+                } else if m.role == Role::System {
+                    turns.push(chat::Turn::System(&m.content));
+                }
+            }
+            let mut conv = chat::Conversation::new(&turns);
+            conv.system = if sys.is_empty() { system.as_deref() } else { None };
+            (conv.tools, conv.think, conv.effort) = (&c.tools, c.think, c.reasoning_effort);
+            self.fmt.conversation_prompt(&conv).unwrap_or_default()
+        } else {
+            self.fmt
+                .first_turn_prompt(system.as_deref(), c.think, &c.tools, &chat::Prompt::new())
+        };
         let Ok(head) = head.encode(&self.tok) else { return 0 };
         head.iter().zip(ids).take_while(|(a, b)| a == b).count()
     }
@@ -495,6 +536,9 @@ impl Engine {
     /// prompt say is marked as such for the formats that tell it from their own tokens) and the
     /// soft tokens of its attachments, in order.
     pub(crate) fn render_prompt(&self, messages: &[Message]) -> Result<(chat::Prompt, Vec<mm::MmFeature>)> {
+        if self.whole_conversations() {
+            return self.render_conversation(messages);
+        }
         let (fmt, c) = (self.fmt, &self.config);
         let think = c.think;
         let sys: Vec<&str> = messages
@@ -580,6 +624,114 @@ impl Engine {
             bail!("the conversation has no user message");
         }
         Ok((text, feats))
+    }
+
+    /// Whether the chat format renders a conversation as a whole
+    /// ([`ChatFormat::conversation_prompt`]: DeepSeek V4 / V4.1).
+    pub(crate) fn whole_conversations(&self) -> bool {
+        self.fmt.conversation_prompt(&chat::Conversation::default()).is_some()
+    }
+
+    /// [`Engine::render_prompt`] for a format that renders a conversation as a whole: the
+    /// messages as they stand (a system message among the others, a past reply's reasoning, a
+    /// round's results in the order of its calls), for the format to place.
+    fn render_conversation(&self, messages: &[Message]) -> Result<(chat::Prompt, Vec<mm::MmFeature>)> {
+        enum Part {
+            /// A message taken as it is.
+            Message(usize),
+            User(chat::Prompt),
+            Results(Vec<ToolResult>),
+        }
+        let c = &self.config;
+        let (mut parts, mut feats) = (Vec::new(), Vec::new());
+        let mut started = false;
+        let mut i = 0;
+        while i < messages.len() {
+            let m = &messages[i];
+            if m.role != Role::User && !m.media.is_empty() {
+                bail!("attachments go in user messages");
+            }
+            match m.role {
+                Role::System => {
+                    parts.push(Part::Message(i));
+                    i += 1;
+                }
+                Role::User => {
+                    let (mm_text, f) = self.prepare_media(&m.media)?;
+                    feats.extend(f);
+                    parts.push(Part::User(chat::Prompt::user(&mm_text, &m.content)));
+                    started = true;
+                    i += 1;
+                }
+                Role::Assistant => {
+                    if !started {
+                        bail!("the conversation must start with a user message (after the system messages)");
+                    }
+                    parts.push(Part::Message(i));
+                    i += 1;
+                }
+                Role::Tool => {
+                    let prev = messages[..i].iter().rev().find(|p| p.role != Role::System);
+                    let Some(prev) = prev.filter(|p| p.role == Role::Assistant && !p.tool_calls.is_empty()) else {
+                        bail!("tool messages must follow an assistant message with tool calls");
+                    };
+                    let mut round: Vec<&Message> = Vec::new();
+                    while i < messages.len() && messages[i].role == Role::Tool {
+                        round.push(&messages[i]);
+                        i += 1;
+                    }
+                    // Unnamed results answer the calls in order.
+                    let calls = &prev.tool_calls;
+                    let results: Vec<(Option<usize>, ToolResult)> = round
+                        .iter()
+                        .enumerate()
+                        .map(|(k, r)| {
+                            let name = r.name.clone().unwrap_or_else(|| calls[k.min(calls.len() - 1)].name.clone());
+                            (r.call, ToolResult::new(name, r.content.clone()))
+                        })
+                        .collect();
+                    parts.push(Part::Results(chat::results_in_call_order(results)));
+                }
+            }
+        }
+        if !started {
+            bail!("the conversation has no user message");
+        }
+        let turns: Vec<chat::Turn> = parts
+            .iter()
+            .map(|p| match p {
+                Part::User(p) => chat::Turn::User(p.clone()),
+                Part::Results(r) => chat::Turn::ToolResults(r),
+                Part::Message(i) => {
+                    let m = &messages[*i];
+                    match m.role {
+                        Role::System => chat::Turn::System(&m.content),
+                        _ => chat::Turn::Assistant {
+                            content: &m.content,
+                            reasoning: m.reasoning.as_deref(),
+                            calls: &m.tool_calls,
+                        },
+                    }
+                }
+            })
+            .collect();
+        // (System messages in the conversation replace the configured system prompt.)
+        let system = if messages.iter().any(|m| m.role == Role::System) {
+            None
+        } else {
+            match &c.system {
+                SystemPrompt::Default => Some(self.default_system(messages)),
+                SystemPrompt::None => None,
+                SystemPrompt::Text(t) => Some(t.clone()),
+            }
+        };
+        let mut conv = chat::Conversation::new(&turns);
+        (conv.system, conv.tools, conv.think, conv.effort) = (system.as_deref(), &c.tools, c.think, c.reasoning_effort);
+        let prompt = self
+            .fmt
+            .conversation_prompt(&conv)
+            .context("this chat format does not render whole conversations")?;
+        Ok((prompt, feats))
     }
 }
 

@@ -1174,6 +1174,10 @@ pub struct ChatConfig {
     /// n-gram already in the context (the prompt included) cannot come next, as transformers'
     /// `no_repeat_ngram_size` ([`crate::sampler::NoRepeatNgram`]).
     pub no_repeat_ngram: usize,
+    /// How thoroughly the model reasons in thinking mode, for the chat formats that say it in
+    /// the prompt (DeepSeek V4.1: a budget from 1 to 100, 75 when None; DeepSeek V4: `Max`
+    /// only). Shapes the start of a conversation, as `system`, `think` and `tools` do.
+    pub reasoning_effort: Option<chat::ReasoningEffort>,
 }
 
 impl Default for ChatConfig {
@@ -1187,6 +1191,7 @@ impl Default for ChatConfig {
             tool_choice: ToolChoice::Auto,
             logprobs: None,
             no_repeat_ngram: 0,
+            reasoning_effort: None,
         }
     }
 }
@@ -4156,7 +4161,13 @@ impl Engine {
                 SystemPrompt::None => None,
                 SystemPrompt::Text(t) => Some(t.clone()),
             };
-            fmt.first_turn_prompt(system.as_deref(), c.think, &c.tools, content)
+            // (A format that renders whole conversations: a conversation of this one message,
+            // which also takes the reasoning effort.)
+            let turns = [chat::Turn::User(content.clone())];
+            let mut conv = chat::Conversation::new(&turns);
+            (conv.system, conv.tools, conv.think, conv.effort) = (system.as_deref(), &c.tools, c.think, c.reasoning_effort);
+            fmt.conversation_prompt(&conv)
+                .unwrap_or_else(|| fmt.first_turn_prompt(system.as_deref(), c.think, &c.tools, content))
         } else {
             // The previous reply's stop token was sampled but never fed.
             fmt.end_of_model_turn_prompt().with(&fmt.user_turn_prompt(content, c.think))
@@ -6413,6 +6424,153 @@ mod tests {
         }
     }
 
+    /// DeepSeek V4 / V4.1 conversations are rendered as their encoders render them
+    /// ([`ChatFormat::conversation_prompt`]): in thinking mode the turns before the last user
+    /// message are closed and their reasoning dropped, unless tools are declared; V4.1 writes
+    /// the reasoning effort and a system message where it stands; a round's results come in
+    /// the order of its calls. The next turn of a thinking conversation shares the previous
+    /// prompt but its last token, where the cache has a checkpoint.
+    #[test]
+    fn deepseek_conversations_follow_the_encoder() {
+        use crate::tools::{ToolCall, ToolSpec};
+        const EFFORT: &str = "(range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+        let (bos, eos) = ("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>");
+        let (user, assistant, system) = ("<｜User｜>", "<｜Assistant｜>", "<｜System｜>");
+        let call = |city: &str| {
+            ToolCall::new(
+                "weather",
+                serde_json::json!({"city": city, "days": [1, 2]}).as_object().unwrap().clone(),
+            )
+        };
+        for v41 in [false, true] {
+            let dir = tiny_deepseek("conv", v41);
+            let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
+            e.config_mut().max_tokens = 70;
+            e.config_mut().think = true;
+            e.config_mut().system = SystemPrompt::Text("Be brief.".into());
+            let head = |effort: &str| match v41 {
+                true => format!("{bos}{system}Reasoning Effort: {effort} {EFFORT}Be brief."),
+                false => format!("{bos}Be brief."),
+            };
+            let convo = vec![
+                Message::system("Be brief."),
+                Message::user("Hi"),
+                Message::assistant("Hello.").with_reasoning("A greeting."),
+                Message::user("Bye"),
+            ];
+            // Without tools: the first turn is closed, its reasoning gone.
+            let dropped = format!("{}{user}Hi{assistant}</think>Hello.{eos}{user}Bye{assistant}<think>", head("75"));
+            assert_eq!(e.render(&convo).unwrap().0, dropped, "v41 {v41}");
+            // The effort: V4.1's budget; V4 has words for `max` alone.
+            e.config_mut().reasoning_effort = Some(chat::ReasoningEffort::Budget(20));
+            assert_eq!(e.render(&convo).unwrap().0, dropped.replace(": 75 ", ": 20 "), "v41 {v41}");
+            assert_eq!(e.prompt_text("Hi"), format!("{}{user}Hi{assistant}<think>", head("20")));
+            e.config_mut().reasoning_effort = Some(chat::ReasoningEffort::Max);
+            let max = e.render(&convo).unwrap().0;
+            match v41 {
+                true => assert_eq!(max, dropped.replace(": 75 ", ": 100 ")),
+                false => {
+                    assert!(max.starts_with(&format!("{bos}Reasoning Effort: Absolute maximum")) && max.ends_with(&dropped[bos.len()..]))
+                }
+            }
+            e.config_mut().reasoning_effort = None;
+            // In chat mode nothing of this is written.
+            e.config_mut().think = false;
+            let chat_head = if v41 {
+                format!("{bos}{system}Be brief.")
+            } else {
+                format!("{bos}Be brief.")
+            };
+            assert_eq!(
+                e.render(&convo).unwrap().0,
+                format!("{chat_head}{user}Hi{assistant}</think>Hello.{eos}{user}Bye{assistant}</think>")
+            );
+            e.config_mut().think = true;
+            // A reply to continue: its thinking is closed, and so the reply starts as text.
+            let open = e.render(&convo[..3]).unwrap().0;
+            assert_eq!(open, format!("{}{user}Hi{assistant}<think>A greeting.</think>Hello.", head("75")));
+            // A system message among the others: V4.1 writes it where it stands, V4 on top.
+            let mut mid = convo.clone();
+            mid.insert(3, Message::system("Now in French."));
+            let text = e.render(&mid).unwrap().0;
+            match v41 {
+                true => assert_eq!(
+                    text,
+                    format!(
+                        "{}{user}Hi{assistant}</think>Hello.{eos}{system}Now in French.{user}Bye{assistant}<think>",
+                        head("75")
+                    )
+                ),
+                false => assert_eq!(
+                    text,
+                    format!("{bos}Be brief.\n\nNow in French.{user}Hi{assistant}</think>Hello.{eos}{user}Bye{assistant}<think>")
+                ),
+            }
+            let shared = e.render_prompt(&mid).unwrap().0.encode(&e.tok).unwrap();
+            let n = e.shared_prefix_len(&mid, &shared);
+            assert_eq!(
+                e.tok.decode(&shared[..n], false).unwrap(),
+                text[..text.find("Hi").unwrap()],
+                "v41 {v41}"
+            );
+
+            // The next turn reuses the previous prompt but its last token (the generation
+            // prompt's `<think>` became `</think>`), and a regenerated reply the same.
+            let r1 = e.chat(&convo[..2], &mut quiet).unwrap();
+            let len1 = r1.stats.prompt_tokens;
+            let mut next = convo[..2].to_vec();
+            next.push(Message::assistant(format!("{}!", r1.text)).with_reasoning(r1.thinking.clone()));
+            next.push(Message::user("And tomorrow?"));
+            let r2 = e.chat(&next, &mut quiet).unwrap();
+            assert_eq!(r2.stats.cached_tokens, len1 - 1, "v41 {v41}");
+            let r3 = e.chat(&next, &mut quiet).unwrap();
+            assert_eq!(
+                r3.stats.cached_tokens,
+                r2.stats.cached_tokens + r2.stats.prompt_tokens - 1,
+                "v41 {v41}"
+            );
+
+            // With tools every turn keeps its reasoning (empty when none came back), a call's
+            // array is written as the encoder's `to_json` writes it, and the results are in the
+            // order of the calls.
+            e.config_mut().tools = vec![ToolSpec::new("weather", "The weather.", serde_json::json!({"type": "object"}))];
+            let tool = |content: &str, call: usize| {
+                let mut m = Message::tool("weather", content);
+                m.call = Some(call);
+                m
+            };
+            let round = vec![
+                Message::user("Paris and Rome?"),
+                Message::assistant("")
+                    .with_reasoning("Two calls.")
+                    .with_tool_calls(vec![call("Paris"), call("Rome")]),
+                tool("rain", 1),
+                tool("sun", 0),
+                Message::assistant("Sun and rain."),
+                Message::user("Thanks"),
+            ];
+            let text = e.render(&round).unwrap().0;
+            let (tag, sp) = if v41 { ("calls", " ") } else { ("tool_calls", "") };
+            let d = "｜DSML｜";
+            let calls: String = ["Paris", "Rome"]
+                .iter()
+                .map(|c| {
+                    format!(
+                        "<{d}{sp}invoke name=\"weather\">\n<{d}{sp}parameter name=\"city\" string=\"true\">{c}</{d}{sp}parameter>\n<{d}{sp}parameter name=\"days\" string=\"false\">[1, 2]</{d}{sp}parameter>\n</{d}{sp}invoke>\n"
+                    )
+                })
+                .collect();
+            let tail = format!(
+                "{user}Paris and Rome?{assistant}<think>Two calls.</think>\n\n<{d}{sp}{tag}>\n{calls}</{d}{sp}{tag}>{eos}{user}<tool_result>sun</tool_result>\n\n<tool_result>rain</tool_result>{assistant}<think></think>Sun and rain.{eos}{user}Thanks{assistant}<think>"
+            );
+            assert!(text.ends_with(&tail), "v41 {v41}: {text}");
+            // The ids are fed: the tiny tokenizer has the format's tokens.
+            e.config_mut().max_tokens = 4;
+            e.chat(&round, &mut quiet).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     /// DeepSeek V4 / V4.1 conversations go to the prompt cache and come back from it in another
     /// engine, whose greedy reply is the first engine's and that of an engine that computes the
     /// whole prompt.
@@ -6510,7 +6668,11 @@ mod tests {
     fn drafts_reuse_the_previous_prompt() {
         for (name, dir, with) in draft_cases("chat") {
             let turns = |e: &mut Engine| {
-                let mut convo = vec![Message::system("You answer briefly. ".repeat(6)), Message::user("Tell me a story.")];
+                // (A message the three random models answer at length.)
+                let mut convo = vec![
+                    Message::system("You answer briefly. ".repeat(6)),
+                    Message::user("Describe a river."),
+                ];
                 let r1 = e.chat(&convo, &mut quiet).unwrap();
                 convo.push(Message::assistant(format!("{}!", r1.text)));
                 convo.push(Message::user("And tomorrow?"));

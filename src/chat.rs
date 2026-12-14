@@ -54,6 +54,106 @@ pub struct TextMarks {
     pub call: &'static str,
 }
 
+/// How thoroughly a model reasons in thinking mode, for the formats that say it in the prompt
+/// (DeepSeek V4.1: a budget from 1 to 100 in a first line of the system part; DeepSeek V4: an
+/// instruction for [`ReasoningEffort::Max`] only). The names are the encoders' own; other formats
+/// ignore it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReasoningEffort {
+    /// A budget of 50.
+    Low,
+    /// A budget of 75 (what the encoders take when none is given).
+    High,
+    /// A budget of 100.
+    Max,
+    /// A budget from 1 to 100.
+    Budget(u8),
+}
+
+impl ReasoningEffort {
+    /// The budget from 1 to 100 (DeepSeek V4.1's `REASONING_EFFORT_MAPPINGS`).
+    pub fn budget(self) -> u8 {
+        match self {
+            Self::Low => 50,
+            Self::High => 75,
+            Self::Max => 100,
+            Self::Budget(n) => n.clamp(1, 100),
+        }
+    }
+
+    /// Whether this is the name with which OpenAI's `reasoning_effort` turns reasoning off
+    /// (`"none"`; it parses as [`ReasoningEffort::High`], the budget DeepSeek's template gives
+    /// it, and whoever reads the name turns thinking off unless it is asked for).
+    pub fn is_none(name: &str) -> bool {
+        name.trim().eq_ignore_ascii_case("none")
+    }
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = String;
+
+    /// A number from 1 to 100, the encoder's `low`, `high` and `max`, or one of OpenAI's other
+    /// `reasoning_effort` names as DeepSeek V4.1's `chat_template.jinja` maps them: `minimal` is
+    /// `low`, and `none`, `medium` and `xhigh` are `high`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        let t = s.trim().to_ascii_lowercase();
+        Ok(match t.as_str() {
+            "low" | "minimal" => Self::Low,
+            "high" | "medium" | "xhigh" | "none" => Self::High,
+            "max" => Self::Max,
+            n => match n.parse::<u8>() {
+                Ok(n) if (1..=100).contains(&n) => Self::Budget(n),
+                _ => {
+                    return Err(format!(
+                        "reasoning effort {s:?}: expected a number from 1 to 100, low, high or max (or none, minimal, medium, xhigh)"
+                    ));
+                }
+            },
+        })
+    }
+}
+
+/// One message of a [`Conversation`], after the system part that opens it.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Turn<'a> {
+    /// A system message among the others (DeepSeek V4.1 writes it where it stands).
+    System(&'a str),
+    /// What a user says ([`Prompt::user`]).
+    User(Prompt),
+    /// A past reply: its text, its reasoning when it is known (formats that keep the reasoning
+    /// of some past replies write it there) and the calls it ended on. As the last message, a
+    /// reply to continue.
+    Assistant {
+        content: &'a str,
+        reasoning: Option<&'a str>,
+        calls: &'a [ToolCall],
+    },
+    /// The results of a reply's calls.
+    ToolResults(&'a [ToolResult]),
+}
+
+/// A whole conversation for [`ChatFormat::conversation_prompt`]: the system prompt that opens
+/// it, the tools declared, the mode, and the messages in order.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Conversation<'a> {
+    pub system: Option<&'a str>,
+    pub tools: &'a [ToolSpec],
+    /// Thinking mode.
+    pub think: bool,
+    /// None: the format's default.
+    pub effort: Option<ReasoningEffort>,
+    pub turns: &'a [Turn<'a>],
+}
+
+impl<'a> Conversation<'a> {
+    pub fn new(turns: &'a [Turn<'a>]) -> Self {
+        Self { turns, ..Self::default() }
+    }
+}
+
 /// Chat formatting for a model family.
 pub trait ChatFormat {
     fn conversation_start(&self, system: Option<&str>, think: bool) -> String;
@@ -157,6 +257,28 @@ pub trait ChatFormat {
     /// [`ChatFormat::assistant_text_after`].
     fn assistant_prompt_after(&self, content: &str, calls: &[ToolCall], think: bool) -> Prompt {
         Prompt::template(self.assistant_text_after(content, calls, think))
+    }
+
+    /// A whole conversation up to the generation prompt, for the formats whose rendering of a
+    /// message depends on the messages around it and that the methods above, which see one turn
+    /// at a time, cannot give: DeepSeek V4 and V4.1 close the thinking of the turns before the
+    /// last user message, keep or drop a past reply's reasoning, and V4.1 writes a system
+    /// message where it stands and its reasoning effort. None (the default): the conversation
+    /// is the turns of the methods above, one after the other.
+    fn conversation_prompt(&self, conversation: &Conversation) -> Option<Prompt> {
+        let _ = conversation;
+        None
+    }
+    /// For the formats whose tool calls open with text around one token (DeepSeek's
+    /// `\n\n<｜DSML｜ calls>`: [`ChatFormat::tool_call_marker`] is then no single token): that
+    /// token and the text before it that belongs to the calls. The reply's visible text ends
+    /// there.
+    fn tool_call_lead(&self) -> Option<(&'static str, &'static str)> {
+        None
+    }
+    /// Whether the format writes [`ReasoningEffort`] in its prompts.
+    fn takes_reasoning_effort(&self) -> bool {
+        false
     }
 }
 
@@ -1000,6 +1122,8 @@ pub struct DeepSeekChat;
 
 impl DeepSeekChat {
     const EOS: &'static str = "<｜end▁of▁sentence｜>";
+    /// What the encoder writes first in thinking mode for the effort `max`.
+    const EFFORT_MAX: &'static str = "Reasoning Effort: Absolute maximum with no shortcuts permitted.\nYou MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\nExplicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\n";
     fn assistant(think: bool) -> &'static str {
         if think {
             "<｜Assistant｜><think>"
@@ -1007,6 +1131,181 @@ impl DeepSeekChat {
             "<｜Assistant｜></think>"
         }
     }
+}
+
+/// The results of one round of tool calls, each with the index of the call it answers when it
+/// is known, in the order DeepSeek's encoders write them (`sort_tool_results_by_call_order`):
+/// that of the calls when a result names its call (a stable sort; a result of no known call
+/// counts as the first call's), else as given.
+pub(crate) fn results_in_call_order(mut results: Vec<(Option<usize>, ToolResult)>) -> Vec<ToolResult> {
+    if results.len() > 1 && results.iter().any(|r| r.0.is_some()) {
+        results.sort_by_key(|r| r.0.unwrap_or(0));
+    }
+    results.into_iter().map(|r| r.1).collect()
+}
+
+/// Which of DeepSeek's encoders [`deepseek_conversation`] follows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeepSeek {
+    V4,
+    V41,
+}
+
+/// A message of a conversation as DeepSeek's encoders see it (`merge_tool_messages`: tool
+/// results and consecutive user messages are one user message of blocks).
+enum DeepSeekMessage<'a> {
+    System(&'a str),
+    /// The blocks joined by blank lines, and whether one of them is text (a message of tool
+    /// results alone does not start a turn in V4.1).
+    User(Prompt, bool),
+    Assistant {
+        content: &'a str,
+        reasoning: &'a str,
+        calls: &'a [ToolCall],
+    },
+}
+
+/// A conversation as DeepSeek's encoders render it (`encode_messages` of `encoding_dsv4.py` and
+/// of V4.1's `encoding.py`, with `drop_thinking` at its default), in parts marked as V4.1's
+/// encoder marks them for `tokenize_prompt`.
+///
+/// In thinking mode without tools, the turns before the last user message (in V4.1 a system
+/// message among the others counts as one, and a message of tool results alone does not; V4
+/// counts every user message) are closed, `<｜Assistant｜></think>reply`, and the later ones
+/// thought: `<｜Assistant｜><think>` then, for a past reply, its reasoning and `</think>`. With
+/// tools declared no reasoning is dropped: every turn is `<think>reasoning</think>reply` (the
+/// reasoning empty when the message has none). The last message's generation prompt follows
+/// the same rule; a reply that is the last message is left open (no end-of-sentence token).
+fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
+    use DeepSeekMessage as M;
+    let v41 = v == DeepSeek::V41;
+    let grounding: &[&str] = &crate::tools::deepseek41::GROUNDING;
+    let mut msgs: Vec<M> = Vec::new();
+    // Tools are declared in the first system message: an empty one when there is no system
+    // prompt (V4 then writes the tools alone).
+    // The system prompt: the conversation's, else the system message that opens the turns; V4,
+    // which has no token for a system message among the others, takes them all there.
+    let mut turns = c.turns;
+    let joined: String;
+    let mut system = c.system;
+    if v41 {
+        if let (None, Some(Turn::System(s))) = (system, turns.first()) {
+            (system, turns) = (Some(*s), &turns[1..]);
+        }
+    } else if turns.iter().any(|t| matches!(t, Turn::System(_))) {
+        let all = turns.iter().filter_map(|t| match t {
+            Turn::System(s) => Some(*s),
+            _ => None,
+        });
+        joined = system.into_iter().chain(all).collect::<Vec<_>>().join("\n\n");
+        system = Some(&joined);
+    }
+    let head = system.is_some() || !c.tools.is_empty();
+    if head {
+        msgs.push(M::System(system.unwrap_or("")));
+    }
+    let block = |msgs: &mut Vec<M>, p: &Prompt, text: bool| match msgs.last_mut() {
+        Some(M::User(blocks, has_text)) => {
+            blocks.push_literal("\n\n");
+            blocks.append(p);
+            *has_text |= text;
+        }
+        _ => msgs.push(M::User(p.clone(), text)),
+    };
+    for t in turns {
+        match t {
+            Turn::System(_) if !v41 => {}
+            Turn::System(s) => msgs.push(M::System(s)),
+            Turn::User(p) => block(&mut msgs, p, true),
+            Turn::ToolResults(results) => {
+                for r in *results {
+                    block(&mut msgs, &Prompt::literal(crate::tools::deepseek::response(r)), false);
+                }
+            }
+            Turn::Assistant { content, reasoning, calls } => msgs.push(M::Assistant {
+                content,
+                reasoning: reasoning.unwrap_or(""),
+                calls,
+            }),
+            // (A kind of message added later: nothing these encoders render.)
+            #[allow(unreachable_patterns)]
+            _ => {}
+        }
+    }
+    let last_user = msgs.iter().enumerate().rposition(|(i, m)| match m {
+        M::User(_, text) => *text || !v41,
+        M::System(_) => v41 && i > 0,
+        M::Assistant { .. } => false,
+    });
+    // (`idx > last_user` and `idx >= last_user` of the encoder, whose index is -1 without one.)
+    let after = |i: usize| last_user.is_none_or(|l| i > l);
+    let from = |i: usize| last_user.is_none_or(|l| i >= l);
+    let drop = c.tools.is_empty();
+    let mut p = Prompt::new();
+    p.push_control("<｜begin▁of▁sentence｜>");
+    for (i, m) in msgs.iter().enumerate() {
+        if i == 0 {
+            if v41 {
+                if c.think || matches!(m, M::System(_)) {
+                    p.push_control("<｜System｜>");
+                }
+                if c.think {
+                    p.push_literal(&DeepSeek41Chat::effort_line(c.effort));
+                }
+            } else if c.think && c.effort == Some(ReasoningEffort::Max) {
+                p.push_literal(DeepSeekChat::EFFORT_MAX);
+            }
+        }
+        let next_replies = matches!(msgs.get(i + 1), None | Some(M::Assistant { .. }));
+        let mut generation = false;
+        match m {
+            M::System(content) => {
+                if v41 && i > 0 {
+                    p.push_control("<｜System｜>");
+                    generation = next_replies;
+                }
+                p.push_literal(content);
+                if head && i == 0 && !c.tools.is_empty() {
+                    if v41 || system.is_some() {
+                        p.push_literal("\n\n");
+                    }
+                    if v41 {
+                        p.append(&crate::tools::deepseek41::tools_block_prompt(c.tools));
+                    } else {
+                        p.push_literal(&crate::tools::deepseek::tools_block(c.tools));
+                    }
+                }
+            }
+            M::User(blocks, _) => {
+                p.push_control("<｜User｜>");
+                p.append(blocks);
+                generation = next_replies;
+            }
+            M::Assistant { content, reasoning, calls } => {
+                if c.think && (!drop || after(i)) {
+                    p.push_marked(reasoning, grounding);
+                    p.push_control("</think>");
+                }
+                p.push_marked(content, grounding);
+                if !calls.is_empty() {
+                    if v41 {
+                        p.append(&crate::tools::deepseek41::calls_prompt(calls));
+                    } else {
+                        p.push_literal(&crate::tools::deepseek::calls(calls));
+                    }
+                }
+                if i + 1 < msgs.len() {
+                    p.push_control(DeepSeekChat::EOS);
+                }
+            }
+        }
+        if generation {
+            p.push_control("<｜Assistant｜>");
+            p.push_control(if c.think && (!drop || from(i)) { "<think>" } else { "</think>" });
+        }
+    }
+    // V4's encoder has no tokenizing rule: its prompt is its text.
+    if v41 { p } else { Prompt::template(p.to_string()) }
 }
 
 impl ChatFormat for DeepSeekChat {
@@ -1060,7 +1359,21 @@ impl ChatFormat for DeepSeekChat {
         if calls.is_empty() {
             return content.to_string();
         }
-        format!("{}{}", content.trim_end(), crate::tools::deepseek::calls(calls))
+        format!("{content}{}", crate::tools::deepseek::calls(calls))
+    }
+    /// After a generation prompt that opened the thinking, a past reply first closes it (the
+    /// encoder's `<think></think>reply` of a turn kept without its reasoning).
+    fn assistant_text_after(&self, content: &str, calls: &[ToolCall], think: bool) -> String {
+        format!("{}{}", if think { "</think>" } else { "" }, self.assistant_text(content, calls))
+    }
+    fn conversation_prompt(&self, conversation: &Conversation) -> Option<Prompt> {
+        Some(deepseek_conversation(DeepSeek::V4, conversation))
+    }
+    fn tool_call_lead(&self) -> Option<(&'static str, &'static str)> {
+        Some((crate::tools::deepseek::DSML, "\n\n<"))
+    }
+    fn takes_reasoning_effort(&self) -> bool {
+        true
     }
 }
 
@@ -1123,8 +1436,11 @@ impl ChatFormat for ErnieBaseChat {
 pub struct DeepSeek41Chat;
 
 impl DeepSeek41Chat {
-    /// The effort line of thinking mode (`"high"`, the encoder's default).
-    const EFFORT: &'static str = "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+    /// The effort line of thinking mode (None: `"high"`, the encoder's default).
+    fn effort_line(effort: Option<ReasoningEffort>) -> String {
+        let budget = effort.unwrap_or(ReasoningEffort::High).budget();
+        format!("Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n")
+    }
 
     /// `<｜User｜>`, the content, and the generation prompt.
     fn push_user_turn(p: &mut Prompt, content: &Prompt, think: bool) {
@@ -1162,7 +1478,7 @@ impl ChatFormat for DeepSeek41Chat {
             s.push_str("<｜System｜>");
         }
         if think {
-            s.push_str(Self::EFFORT);
+            s.push_str(&Self::effort_line(None));
         }
         s.push_str(system.unwrap_or(""));
         if !tools.is_empty() {
@@ -1187,7 +1503,19 @@ impl ChatFormat for DeepSeek41Chat {
         if calls.is_empty() {
             return content.to_string();
         }
-        format!("{}{}", content.trim_end(), crate::tools::deepseek41::calls(calls))
+        format!("{content}{}", crate::tools::deepseek41::calls(calls))
+    }
+    fn assistant_text_after(&self, content: &str, calls: &[ToolCall], think: bool) -> String {
+        format!("{}{}", if think { "</think>" } else { "" }, self.assistant_text(content, calls))
+    }
+    fn conversation_prompt(&self, conversation: &Conversation) -> Option<Prompt> {
+        Some(deepseek_conversation(DeepSeek::V41, conversation))
+    }
+    fn tool_call_lead(&self) -> Option<(&'static str, &'static str)> {
+        Some((crate::tools::deepseek::DSML, "\n\n<"))
+    }
+    fn takes_reasoning_effort(&self) -> bool {
+        true
     }
     fn first_turn_prompt(&self, system: Option<&str>, think: bool, tools: &[ToolSpec], content: &Prompt) -> Prompt {
         let mut p = Prompt::new();
@@ -1196,7 +1524,7 @@ impl ChatFormat for DeepSeek41Chat {
             p.push_control("<｜System｜>");
         }
         if think {
-            p.push_literal(Self::EFFORT);
+            p.push_literal(&Self::effort_line(None));
         }
         p.push_literal(system.unwrap_or(""));
         if !tools.is_empty() {
@@ -1222,12 +1550,13 @@ impl ChatFormat for DeepSeek41Chat {
         Self::push_user_turn(&mut p, &Prompt::literal(blocks.join("\n\n")), think);
         p
     }
-    fn assistant_prompt_after(&self, content: &str, calls: &[ToolCall], _think: bool) -> Prompt {
+    fn assistant_prompt_after(&self, content: &str, calls: &[ToolCall], think: bool) -> Prompt {
         let mut p = Prompt::new();
-        if calls.is_empty() {
-            p.push_marked(content, &crate::tools::deepseek41::GROUNDING);
-        } else {
-            p.push_marked(content.trim_end(), &crate::tools::deepseek41::GROUNDING);
+        if think {
+            p.push_control("</think>");
+        }
+        p.push_marked(content, &crate::tools::deepseek41::GROUNDING);
+        if !calls.is_empty() {
             p.append(&crate::tools::deepseek41::calls_prompt(calls));
         }
         p
@@ -2631,21 +2960,101 @@ mod tests {
         );
     }
 
-    /// A conversation of `tests/data/deepseek41_tokens.json` rendered as
-    /// [`crate::engine::Engine::chat`] renders one.
-    fn deepseek41_case(c: &serde_json::Value) -> Prompt {
-        let f = DeepSeek41Chat;
-        let think = c["think"].as_bool().unwrap();
-        let tools: Vec<ToolSpec> = c["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
+    /// Fails with the place where two renderings part.
+    #[track_caller]
+    fn assert_same_text(got: &str, want: &str, name: &serde_json::Value) {
+        if got != want {
+            let at = got.bytes().zip(want.bytes()).take_while(|(a, b)| a == b).count();
+            let from = (0..=at.saturating_sub(60)).rev().find(|&i| got.is_char_boundary(i)).unwrap_or(0);
+            let cut = |s: &str| s[from..].chars().take(160).collect::<String>();
+            panic!("{name}: the texts part at byte {at}:\n got: {:?}\nwant: {:?}", cut(got), cut(want));
+        }
+    }
+
+    fn fixture_tools(c: &serde_json::Value) -> Vec<ToolSpec> {
+        let tools = c["tools"].as_array().unwrap().iter();
+        tools
             .map(|t| ToolSpec {
                 name: t["name"].as_str().unwrap().into(),
                 description: t["description"].as_str().unwrap().into(),
                 parameters: t["parameters"].clone(),
             })
+            .collect()
+    }
+
+    fn fixture_effort(c: &serde_json::Value) -> Option<ReasoningEffort> {
+        match &c["effort"] {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s.parse().unwrap()),
+            n => Some(n.to_string().parse().unwrap()),
+        }
+    }
+
+    /// A conversation of `tests/data/deepseek41_tokens.json` rendered as
+    /// [`crate::engine::Engine::chat`] renders one ([`ChatFormat::conversation_prompt`]).
+    fn deepseek_case(f: &dyn ChatFormat, c: &serde_json::Value) -> Prompt {
+        enum Part {
+            System(String),
+            User(String),
+            Assistant(String, Option<String>, Vec<ToolCall>),
+            Results(Vec<ToolResult>),
+        }
+        let tools = fixture_tools(c);
+        let messages = c["messages"].as_array().unwrap();
+        let mut parts = Vec::new();
+        let mut i = 0;
+        while i < messages.len() {
+            let m = &messages[i];
+            let content = m["content"].as_str().unwrap().to_string();
+            i += 1;
+            parts.push(match m["role"].as_str().unwrap() {
+                "system" => Part::System(content),
+                "user" => Part::User(content),
+                "assistant" => Part::Assistant(
+                    content,
+                    m["reasoning"].as_str().map(str::to_string),
+                    serde_json::from_value(m["tool_calls"].clone()).unwrap(),
+                ),
+                "tool" => {
+                    let result = |m: &serde_json::Value| {
+                        let r = ToolResult::new(m["name"].as_str().unwrap(), m["content"].as_str().unwrap());
+                        (m["call"].as_u64().map(|n| n as usize), r)
+                    };
+                    let mut round = vec![result(m)];
+                    while i < messages.len() && messages[i]["role"] == "tool" {
+                        round.push(result(&messages[i]));
+                        i += 1;
+                    }
+                    Part::Results(results_in_call_order(round))
+                }
+                r => panic!("role {r}"),
+            });
+        }
+        let turns: Vec<Turn> = parts
+            .iter()
+            .map(|p| match p {
+                Part::System(t) => Turn::System(t),
+                Part::User(t) => Turn::User(Prompt::user("", t)),
+                Part::Assistant(content, reasoning, calls) => Turn::Assistant {
+                    content,
+                    reasoning: reasoning.as_deref(),
+                    calls,
+                },
+                Part::Results(r) => Turn::ToolResults(r),
+            })
             .collect();
+        let mut conv = Conversation::new(&turns);
+        conv.system = c["system"].as_str();
+        (conv.tools, conv.think, conv.effort) = (&tools, c["think"].as_bool().unwrap(), fixture_effort(c));
+        f.conversation_prompt(&conv).unwrap()
+    }
+
+    /// A conversation of the fixture rendered a turn at a time (`pieces`: the conversations
+    /// for which that gives the encoder's text): the `*_prompt` methods and the methods that
+    /// give text.
+    fn deepseek_case_by_turn(f: &dyn ChatFormat, c: &serde_json::Value) -> Prompt {
+        let think = c["think"].as_bool().unwrap();
+        let tools = fixture_tools(c);
         let messages = c["messages"].as_array().unwrap();
         let (mut p, mut text) = (Prompt::new(), String::new());
         let mut i = 0;
@@ -2707,9 +3116,12 @@ mod tests {
         let (mut cases, mut marked, mut tokens) = (0, 0, 0);
         for c in fixture["cases"].as_array().unwrap() {
             let name = &c["name"];
-            let p = deepseek41_case(c);
+            let p = deepseek_case(&DeepSeek41Chat, c);
             let text = c["text"].as_str().unwrap();
-            assert_eq!(p.to_string(), text, "{name}");
+            assert_same_text(&p.to_string(), text, name);
+            if c["pieces"].as_bool().unwrap() {
+                assert_eq!(deepseek_case_by_turn(&DeepSeek41Chat, c), p, "{name}");
+            }
             assert_eq!(p.control_spans(), spans(&c["spans"]), "{name}");
             let want = ids(&c[key]);
             assert_eq!(p.encode(tok).unwrap(), want, "{name}");
@@ -2741,14 +3153,82 @@ mod tests {
         (cases, marked, tokens)
     }
 
+    /// A DeepSeek reply that ends on tool calls shows its text alone: the DSML block and the
+    /// blank line and `<` that lead to it are not text of the reply (the encoder's
+    /// `parse_message_from_completion_text` cuts at `\n\n<｜DSML｜ calls`), so the content a
+    /// client sends back renders as the model wrote it.
+    #[test]
+    fn deepseek_calls_are_not_reply_text() {
+        let tok = crate::tokenizer::Tokenizer::from_bytes(include_str!("../tests/data/deepseek41_tokenizer_small.json")).unwrap();
+        let call = ToolCall {
+            name: "get_weather".into(),
+            arguments: serde_json::json!({"city": "Paris", "days": [1, 2], "o": {"a": 1.5}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        let stream = |f: &dyn ChatFormat, ids: &[u32], think: bool| {
+            let mut ts = crate::generate::TextStream::new(f, think, &tok);
+            let (mut text, mut thinking) = (String::new(), String::new());
+            for n in 1..=ids.len() {
+                ts.on_token(ids[n - 1]);
+                let d = ts.delta(&tok, &ids[..n], false);
+                if ts.thinking() { thinking.push_str(&d) } else { text.push_str(&d) }
+            }
+            text.push_str(&ts.delta(&tok, ids, true));
+            (text, thinking, ts.called())
+        };
+        let formats: [&dyn ChatFormat; 2] = [&DeepSeekChat, &DeepSeek41Chat];
+        for f in formats {
+            for content in ["Let me check.", "", "a < b\n\n", "x\n\n<"] {
+                let reply = format!(
+                    "Thinking it over.{}",
+                    f.assistant_text_after(content, std::slice::from_ref(&call), true)
+                );
+                let ids = tok.encode(reply.as_str(), false).unwrap().get_ids().to_vec();
+                let (text, thinking, called) = stream(f, &ids, true);
+                assert_eq!((text.as_str(), thinking.as_str(), called), (content, "Thinking it over.", true));
+                // What the model wrote parses to the calls, and they render back to it.
+                assert_eq!(f.parse_tool_calls(&reply), vec![call.clone()]);
+            }
+            // Without calls, text that could lead to some is shown once the reply ends.
+            for content in ["Sunny.\n\n", "a\n\n<b", "1 <", "ok"] {
+                let ids = tok.encode(content, false).unwrap().get_ids().to_vec();
+                assert_eq!(stream(f, &ids, false), (content.to_string(), String::new(), false));
+            }
+        }
+    }
+
     /// With the checkpoint's tokenizer cut down to 600 merges and its added tokens
     /// (`tests/data/deepseek41_tokenizer_small.json`), on which the encoder ran too.
     #[test]
     fn deepseek41_tokens_match_encoder() {
         let tok = crate::tokenizer::Tokenizer::from_bytes(include_str!("../tests/data/deepseek41_tokenizer_small.json")).unwrap();
         let (cases, marked, tokens) = deepseek41_against_encoder(&tok, "small");
-        assert_eq!((cases, marked), (34, 10));
-        assert!(tokens > 15000, "{tokens}");
+        assert_eq!((cases, marked), (75, 12));
+        assert!(tokens > 30000, "{tokens}");
+    }
+
+    /// [`DeepSeekChat`] against DeepSeek V4's encoder (`encoding_dsv4.py`, `encode_messages`;
+    /// the fixture's `v4`): the text of the conversations that encoder takes, past replies in
+    /// thinking mode, kept and dropped reasoning and arguments of every JSON kind among them.
+    /// V4's prompts are their text (no marked parts).
+    #[test]
+    fn deepseek4_text_matches_encoder() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/data/deepseek41_tokens.json")).unwrap();
+        let (mut cases, mut by_turn) = (0, 0);
+        for c in fixture["v4"].as_array().unwrap() {
+            let name = &c["name"];
+            let p = deepseek_case(&DeepSeekChat, c);
+            assert_same_text(&p.to_string(), c["text"].as_str().unwrap(), name);
+            assert!(!p.is_marked(), "{name}");
+            if c["pieces"].as_bool().unwrap() {
+                assert_eq!(deepseek_case_by_turn(&DeepSeekChat, c), p, "{name}");
+                by_turn += 1;
+            }
+            cases += 1;
+        }
+        assert_eq!((cases, by_turn), (38, 18));
     }
 
     /// With the checkpoint's own tokenizer: `$OXINFER_DS41_TOKENIZER` is its `tokenizer.json`.

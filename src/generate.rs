@@ -879,6 +879,9 @@ pub struct TextStream {
     /// Special tokens are part of the text ([`ChatFormat::keeps_special_tokens`]).
     keep_special: bool,
     marks: Option<Marks>,
+    /// The token inside the text that opens the tool calls, the text before it that belongs to
+    /// them ([`ChatFormat::tool_call_lead`]), and whether the token came.
+    lead: Option<(u32, &'static str, bool)>,
 }
 
 /// The state of a format whose blocks are marked in plain text ([`crate::chat::TextMarks`]).
@@ -948,13 +951,16 @@ impl TextStream {
                 flipped: false,
                 skip_nl: false,
             }),
+            lead: fmt
+                .tool_call_lead()
+                .and_then(|(token, before)| Some((tok.token_to_id(token)?, before, false))),
         }
     }
 
     /// Whether the reply has opened its tool calls (formats with tags; the others open them
     /// with one token, [`ChatFormat::tool_call_marker`]).
     pub fn called(&self) -> bool {
-        self.tags.as_ref().is_some_and(|t| t.called) || self.marks.as_ref().is_some_and(|m| m.called)
+        self.tags.as_ref().is_some_and(|t| t.called) || self.marks.as_ref().is_some_and(|m| m.called) || self.lead.is_some_and(|l| l.2)
     }
 
     /// The token ids that open and close a thinking block (`u32::MAX` if none).
@@ -991,6 +997,9 @@ impl TextStream {
             }
             return false;
         }
+        if let Some((token, _, called)) = &mut self.lead {
+            *called |= id == *token;
+        }
         if id == self.soc {
             self.thinking = true;
         } else if id == self.eoc {
@@ -1011,6 +1020,15 @@ impl TextStream {
         let visible = match self.call.and_then(|c| out.iter().position(|&t| t == c)) {
             Some(i) => &out[..i],
             None => out,
+        };
+        // Calls opened by a token inside their text (`\n\n<｜DSML｜`): nothing is shown from that
+        // token on, nor the text that leads to it.
+        let led = self
+            .lead
+            .and_then(|(token, before, _)| Some((visible.iter().position(|&t| t == token)?, before)));
+        let visible = match led {
+            Some((i, _)) => &visible[..i],
+            None => visible,
         };
         let shown: Vec<u32> = match &self.tags {
             // Tags are not text, and nothing is shown from the tag that opens the tool calls.
@@ -1052,7 +1070,27 @@ impl TextStream {
                     .collect()
             }
         };
-        if let Ok(text) = tok.decode(&shown, !self.keep_special) {
+        if let Ok(mut text) = tok.decode(&shown, !self.keep_special) {
+            match (led, self.lead) {
+                // The calls came: the reply's text ends before what leads to them (the whole
+                // of it, or the part the model wrote).
+                (Some((_, before)), _) => {
+                    let cut = (0..before.len())
+                        .find(|&i| before.is_char_boundary(i) && text.ends_with(&before[i..]))
+                        .map_or(0, |i| before.len() - i);
+                    text.truncate(text.len() - cut);
+                }
+                // What could lead to them is held back until the next token tells.
+                (None, Some((_, before, _))) if !final_ => {
+                    let held = if text.ends_with(before) {
+                        before.len()
+                    } else {
+                        partial_suffix(&text, before)
+                    };
+                    text.truncate(text.len() - held);
+                }
+                _ => {}
+            }
             let stable = if !final_ && text.ends_with('\u{FFFD}') {
                 text.len().saturating_sub(3)
             } else {
