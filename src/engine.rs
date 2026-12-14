@@ -1574,7 +1574,7 @@ mod coreml_lm;
 #[path = "engine_chat.rs"]
 mod conversation;
 #[cfg(all(test, feature = "server"))]
-pub(crate) use conversation::user_content;
+pub(crate) use conversation::render_conversation;
 pub use conversation::{Message, Part, Role, conversation_ids};
 
 #[path = "engine_pool.rs"]
@@ -6442,6 +6442,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxinfer-ds41-engine-gguf-{}", std::process::id()));
         let (ckpt, gguf) = (dir.join("ckpt"), dir.join("gguf"));
         tiny::write_chat_vision(&ckpt, serde_json::json!({})).unwrap();
+        // The checkpoint's stop token as the GGUF's header gives it (without one a checkpoint
+        // falls back on other models' ids, which are bytes here).
+        let eos = format!("{{\"eos_token_id\": {}}}", tiny::SPECIAL_BASE + 1);
+        std::fs::write(ckpt.join("generation_config.json"), eos).unwrap();
         std::fs::create_dir_all(&gguf).unwrap();
         let model = gguf.join("Tiny-V41-F32.gguf");
         tiny::write_gguf(&ckpt, &model).unwrap();

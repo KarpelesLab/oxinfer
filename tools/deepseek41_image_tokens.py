@@ -51,15 +51,44 @@ def assistant(content):
     return {"role": "assistant", "content": content}
 
 
-def openai(name, messages, think=False):
-    return {"name": name, "api": "openai", "body": {"model": "m", "think": think, "messages": messages}}
+def openai(name, messages, think=False, tools=None):
+    body = {"model": "m", "think": think, "messages": messages}
+    if tools:
+        body["tools"] = [{"type": "function", "function": t} for t in tools]
+    return {"name": name, "api": "openai", "body": body}
 
 
-def anthropic(name, messages, system=None):
+def anthropic(name, messages, system=None, tools=None):
     body = {"model": "m", "max_tokens": 8, "messages": messages}
     if system is not None:
         body["system"] = system
+    if tools:
+        body["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
     return {"name": name, "api": "anthropic", "body": body}
+
+
+WEATHER = {
+    "name": "get_weather",
+    "description": "Weather of a city.",
+    "parameters": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+        "required": ["city"],
+    },
+}
+
+
+def calling(text, city, call_id="call_1", reasoning=None):
+    """An assistant message of the OpenAI API that calls the weather tool."""
+    call = {"id": call_id, "type": "function", "function": {"name": "get_weather", "arguments": json.dumps({"city": city})}}
+    m = {"role": "assistant", "content": text, "tool_calls": [call]}
+    if reasoning is not None:
+        m["reasoning_content"] = reasoning
+    return m
+
+
+def result(text, call_id="call_1"):
+    return {"role": "tool", "tool_call_id": call_id, "content": text}
 
 
 CASES = [
@@ -94,6 +123,61 @@ CASES = [
         "anthropic: two turns",
         [user([image(), text("What is it?")]), assistant([text("A carrot.")]), user([text("And this?"), image()])],
     ),
+    # Through the whole conversation: tool results and the user message after them are one
+    # message's blocks, a system message stands where it is, past reasoning is kept or dropped.
+    openai(
+        "a tool result, then an image and a question",
+        [user("Paris?"), calling("", "Paris"), result("sunny"), user([image_url(), text("Like this picture?")])],
+        tools=[WEATHER],
+    ),
+    openai(
+        "a tool result, then text, an image and text, thinking",
+        [
+            user([text("Here:"), image_url()]),
+            calling("Let me check.", "Paris", reasoning="A city."),
+            result("sunny"),
+            user([text("Compare with"), image_url(), text("please.")]),
+        ],
+        think=True,
+        tools=[WEATHER],
+    ),
+    openai(
+        "a tool result, then an image, without declared tools",
+        [user("Paris?"), calling("", "Paris"), result("sunny"), user([image_url()])],
+    ),
+    openai(
+        "a system message among the others, then text and an image",
+        [
+            user([image_url(), text("What is it?")]),
+            assistant("A carrot."),
+            {"role": "system", "content": "Be exact."},
+            user([text("And this?"), image_url()]),
+        ],
+    ),
+    openai(
+        "thinking, two turns with images, the reasoning sent back",
+        [
+            {"role": "system", "content": "Be brief."},
+            user([text("First:"), image_url()]),
+            {"role": "assistant", "content": "A carrot.", "reasoning_content": "Orange."},
+            user([image_url(), text("and this one?")]),
+        ],
+        think=True,
+    ),
+    openai(
+        "consecutive user messages around an image, after a reply",
+        [user("Hi"), assistant("Hello."), user("Look."), user([image_url(), text("And")]), user([text("this:"), image_url()])],
+    ),
+    anthropic(
+        "anthropic: a tool result with an image and text in one message",
+        [
+            user("Paris?"),
+            assistant([text("Checking."), {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}]),
+            user([{"type": "tool_result", "tool_use_id": "toolu_1", "content": "sunny"}, image(), text("Like this?")]),
+        ],
+        system="Be brief.",
+        tools=[WEATHER],
+    ),
 ]
 
 REJECTED = [
@@ -104,16 +188,51 @@ REJECTED = [
 
 def reference_messages(c):
     """The request's messages as the encoder takes them: content blocks as they are (it reads
-    OpenAI's and Anthropic's image blocks), Anthropic's `system` as a system message, and an
-    assistant message's text blocks as their text."""
+    OpenAI's and Anthropic's image blocks), Anthropic's `system` as a system message, the tools
+    declared in the system message that opens the conversation (an empty one without a system
+    prompt), an assistant message's text blocks as their text, its calls with their arguments
+    as an object, and Anthropic's `tool_result` blocks as tool messages before the rest of
+    their message."""
     body = c["body"]
     out = []
     if body.get("system") is not None:
         out.append({"role": "system", "content": body["system"]})
     for m in body["messages"]:
-        if m["role"] == "assistant" and isinstance(m["content"], list):
-            m = {"role": "assistant", "content": "".join(b["text"] for b in m["content"])}
-        out.append(m)
+        if m["role"] == "assistant":
+            r = {"role": "assistant", "content": m["content"]}
+            calls = []
+            if isinstance(m["content"], list):
+                r["content"] = "".join(b["text"] for b in m["content"] if b["type"] == "text")
+                for b in m["content"]:
+                    if b["type"] == "tool_use":
+                        calls.append({"id": b["id"], "type": "function", "function": {"name": b["name"], "arguments": b["input"]}})
+            for t in m.get("tool_calls", []):
+                f = t["function"]
+                calls.append({"id": t["id"], "type": "function", "function": {"name": f["name"], "arguments": json.loads(f["arguments"])}})
+            if calls:
+                r["tool_calls"] = calls
+            if "reasoning_content" in m:
+                r["reasoning_content"] = m["reasoning_content"]
+            out.append(r)
+        elif m["role"] == "user" and isinstance(m["content"], list):
+            rest = []
+            for b in m["content"]:
+                if b["type"] == "tool_result":
+                    out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": b["content"]})
+                else:
+                    rest.append(b)
+            if rest:
+                out.append({"role": "user", "content": rest})
+        else:
+            out.append(m)
+    tools = []
+    for t in body.get("tools", []):
+        f = t.get("function") or {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}
+        tools.append({"type": "function", "function": f})
+    if tools:
+        if not out or out[0]["role"] != "system":
+            out.insert(0, {"role": "system", "content": ""})
+        out[0] = dict(out[0], tools=tools)
     return out
 
 

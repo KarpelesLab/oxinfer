@@ -2644,47 +2644,18 @@ mod tests {
     /// (`tests/data/deepseek41_image_tokens.json`, of `tools/deepseek41_image_tokens.py`): the
     /// prompt, and the ids for `tok` (`key`: the fixture's). Returns the tokens compared.
     fn deepseek41_blocks_against_encoder(tok: &crate::tokenizer::Tokenizer, key: &str) -> usize {
-        use crate::chat::{ChatFormat, DeepSeek41Chat, Prompt};
+        use crate::chat::{DeepSeek41Chat, Prompt};
         const IMAGE: &str = crate::deepseek41_vision::IMAGE_PLACEHOLDER;
         let f = DeepSeek41Chat;
         let image = tok.added_token_to_id(IMAGE).unwrap();
-        // The conversation of `messages` as `Engine::chat` renders it: consecutive user messages
-        // are one turn, joined by a blank line; an image is `n` placeholders.
-        let render = |messages: &[Message], think: bool, n: usize| -> Prompt {
-            let system: Vec<&str> = messages
-                .iter()
-                .filter(|m| m.role == Role::System)
-                .map(|m| m.content.as_str())
-                .collect();
-            let system = (!system.is_empty()).then(|| system.join("\n\n"));
-            let rest: Vec<&Message> = messages.iter().filter(|m| m.role != Role::System).collect();
-            let (mut p, mut i) = (Prompt::new(), 0);
-            while i < rest.len() {
-                if rest[i].role == Role::Assistant {
-                    p.append(&f.assistant_prompt_after(&rest[i].content, &[], think));
-                    i += 1;
-                    continue;
-                }
-                let mut content = Prompt::new();
-                while i < rest.len() && rest[i].role == Role::User {
-                    let media = format!("{}\n\n", IMAGE.repeat(n)).repeat(rest[i].media.images.len());
-                    if !content.is_empty() {
-                        content.push_literal("\n\n");
-                    }
-                    content.append(&crate::engine::user_content(&f, rest[i], &media).unwrap());
-                    i += 1;
-                }
-                if p.is_empty() {
-                    p = f.first_turn_prompt(system.as_deref(), think, &[], &content);
-                } else {
-                    p.append(&f.end_of_model_turn_prompt());
-                    p.append(&f.user_turn_prompt(&content, think));
-                }
-            }
-            p
+        // The conversation of the request as `Engine::chat` renders it
+        // (`engine::render_conversation`), an image `n` placeholders.
+        let render = |(messages, c): &(Vec<Message>, ChatConfig), n: usize| -> Prompt {
+            let media = &mut |a: &Attachments| Ok(format!("{}\n\n", IMAGE.repeat(n)).repeat(a.images.len()));
+            crate::engine::render_conversation(&f, c, messages, &String::new, media).unwrap()
         };
-        // The request's messages, an image a file name (nothing is read).
-        let messages = |body: &Value| -> (Vec<Message>, bool) {
+        // The request's messages, an image a file name (nothing is read), and its settings.
+        let messages = |body: &Value| -> (Vec<Message>, ChatConfig) {
             let r = ChatRequest::parse(body).unwrap();
             let ms = r.messages.iter().map(|m| {
                 m.to_message(Attachments {
@@ -2692,7 +2663,13 @@ mod tests {
                     ..Default::default()
                 })
             });
-            (ms.collect(), r.think == Some(true))
+            let c = ChatConfig {
+                system: SystemPrompt::None,
+                think: r.think == Some(true),
+                tools: r.tools.clone(),
+                ..Default::default()
+            };
+            (ms.collect(), c)
         };
         let fixture: Value = serde_json::from_str(include_str!("../../tests/data/deepseek41_image_tokens.json")).unwrap();
         let mut tokens = 0;
@@ -2702,8 +2679,8 @@ mod tests {
                 "anthropic" => anthropic_to_openai(&c["body"], None).unwrap(),
                 _ => c["body"].clone(),
             };
-            let (ms, think) = messages(&body);
-            let p = render(&ms, think, 1);
+            let request = messages(&body);
+            let p = render(&request, 1);
             assert_eq!(p.to_string(), c["text"].as_str().unwrap(), "{name}");
             let spans: Vec<[usize; 2]> = serde_json::from_value(c["spans"].clone()).unwrap();
             assert_eq!(p.control_spans(), spans.iter().map(|s| s[0]..s[1]).collect::<Vec<_>>(), "{name}");
@@ -2711,7 +2688,7 @@ mod tests {
             assert_eq!(p.encode(tok).unwrap(), want, "{name}");
             // An image of 3 positions: the encoder's ids with its placeholder three times.
             let wide: Vec<u32> = want.iter().flat_map(|&t| vec![t; if t == image { 3 } else { 1 }]).collect();
-            assert_eq!(render(&ms, think, 3).encode(tok).unwrap(), wide, "{name}");
+            assert_eq!(render(&request, 3).encode(tok).unwrap(), wide, "{name}");
             tokens += want.len();
         }
         // The placeholder spelled in a message's text is text here (the encoder refuses such
@@ -2719,9 +2696,9 @@ mod tests {
         let rejected = fixture["rejected"].as_array().unwrap();
         assert_eq!(rejected.len(), 2);
         for c in rejected {
-            let (ms, _) = messages(&json!({ "model": "m", "messages": c["messages"] }));
-            let images: usize = ms.iter().map(|m| m.media.images.len()).sum();
-            let p = render(&ms, false, 5);
+            let request = messages(&json!({ "model": "m", "messages": c["messages"] }));
+            let images: usize = request.0.iter().map(|m| m.media.images.len()).sum();
+            let p = render(&request, 5);
             assert_eq!(p.to_string().matches(IMAGE).count(), 5 * images + 1, "{}", c["name"]);
             let ids = p.encode(tok).unwrap();
             assert_eq!(ids.iter().filter(|&&t| t == image).count(), 5 * images, "{}", c["name"]);
@@ -2736,7 +2713,7 @@ mod tests {
     #[test]
     fn deepseek41_content_blocks_match_encoder() {
         let tok = crate::tokenizer::Tokenizer::from_bytes(include_str!("../../tests/data/deepseek41_tokenizer_small.json")).unwrap();
-        assert_eq!(deepseek41_blocks_against_encoder(&tok, "small"), 337);
+        assert_eq!(deepseek41_blocks_against_encoder(&tok, "small"), 2898);
     }
 
     /// With the checkpoint's own tokenizer: `$OXINFER_DS41_TOKENIZER` is its `tokenizer.json`.
