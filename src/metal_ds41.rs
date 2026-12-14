@@ -887,6 +887,15 @@ fn expert_parts(w: &WeightRef) -> Option<ExpertMem> {
     })
 }
 
+/// The format of a routed expert's matrix for the expert kernels: those of the decode matvecs, and
+/// MXFP4 (the experts of DeepSeek's releases), which has expert kernels only (`mvxd_MXFP4`).
+fn expert_fmt(w: &WeightRef) -> Option<MvFmt> {
+    match w {
+        WeightRef::Gguf(g) if g.kind == crate::ggml::GgmlType::MXFP4 => Some(MvFmt::Gguf(g.kind)),
+        w => MvFmt::of(w),
+    }
+}
+
 /// Whether `be` can run this decode at all: it reaches the experts through their addresses, so
 /// it needs the queue's residency set (macOS 15, a device with matrix kernels; the paravirtual
 /// GPU of macOS virtual machines has none). Without, [`Plan::build`] declines and the model
@@ -1021,9 +1030,9 @@ impl Plan {
             // Routed experts: one format per projection.
             let e0 = &ld.experts[0];
             let (Some(fg), Some(fu), Some(fd)) = (
-                MvFmt::of(&e0.gate.as_ref()),
-                MvFmt::of(&e0.up.as_ref()),
-                MvFmt::of(&e0.down.as_ref()),
+                expert_fmt(&e0.gate.as_ref()),
+                expert_fmt(&e0.up.as_ref()),
+                expert_fmt(&e0.down.as_ref()),
             ) else {
                 dbg("expert format");
                 return None;
@@ -3438,10 +3447,14 @@ mod tests {
             (GgmlType::IQ1_M, GgmlType::IQ2_XXS),
             (GgmlType::IQ2_S, GgmlType::IQ2_S),
             (GgmlType::Q4_K, GgmlType::Q4_K),
+            (GgmlType::MXFP4, GgmlType::MXFP4),
+            (GgmlType::MXFP4, GgmlType::IQ1_M),
         ] {
             let mut seed = 17u64;
             let mats = |kind: GgmlType, n_out: usize, n_in: usize, seed: &mut u64| -> Vec<Vec<u8>> {
-                (0..ne).map(|_| random_blocks(kind, n_out * n_in / 256, seed)).collect()
+                (0..ne)
+                    .map(|_| random_blocks(kind, n_out * n_in / kind.block_size(), seed))
+                    .collect()
             };
             let (g, u, d) = (
                 mats(fg, inter, h, &mut seed),

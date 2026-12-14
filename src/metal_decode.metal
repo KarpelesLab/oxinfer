@@ -433,6 +433,25 @@ inline float mdot(MXIQ2_S f, uint row, uint c, thread const X32& x) {
     float d = float(as_type<half>(H[0])) * 0.25f;
     return d * fma(0.5f + float(sc & 15), hsum(a), (0.5f + float(sc >> 4)) * hsum(b));
 }
+// ---- MXFP4 (17-byte blocks of 32: an E8M0 exponent byte, then 16 bytes whose low nibbles are
+// elements 0..15 and high nibbles 16..31, E2M1 codes), the routed experts of DeepSeek's releases
+// (`mvxd_MXFP4`). A byte's two values come from `mxfp4_h` as halves (doubled, as ggml's table: 0,
+// 1, 2, 3, 4, 6, 8, 12 and their negatives; low nibble in the low half), two bytes a multiply-add
+// against x's elements (j, j + 16, j + 1, j + 17); the block's scale (halved) on the sum.
+struct MXMXFP4 { device const uchar* w; ulong rb; };
+inline float mdot(MXMXFP4 f, uint row, uint c, thread const X32& x) {
+    device const uchar* B = f.w + (ulong)row * f.rb + (ulong)c * 17;
+    uint e = B[0];
+    float d = e < 2 ? as_type<float>(0x00200000u << e) : as_type<float>((e - 1) << 23);
+    float4 s = 0.f;
+    for (uint i = 0; i < 4; i++) {
+        uchar4 b = uchar4(*(device const packed_uchar4*)(B + 1 + 4 * i));
+        float4 lo = x.v[i], hi = x.v[4 + i];
+        s = fma(float4(as_type<half4>(uint2(mxfp4_h[b.x], mxfp4_h[b.y]))), float4(lo.x, hi.x, lo.y, hi.y), s);
+        s = fma(float4(as_type<half4>(uint2(mxfp4_h[b.z], mxfp4_h[b.w]))), float4(lo.z, hi.z, lo.w, hi.w), s);
+    }
+    return d * hsum(s);
+}
 // ---- K-quants: 256-value super-blocks, 8 chunks of 32 each. Chunk k of a super-block covers 16
 // bytes of quants: group g = k / 2 (64 values), half h = k % 2; its low nibbles are values
 // 64g + 16h + i (sub-block 2g), the high nibbles 64g + 32 + 16h + i (sub-block 2g + 1).

@@ -482,13 +482,19 @@ pub(crate) fn decode_src() -> String {
         .ok()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_else(|| SRC.to_string());
-    iq1s_half_grid() + &src
+    iq1s_half_grid() + &mxfp4_half_pairs() + &src
 }
 
 /// The decode kernels' source with the matvec instantiations.
 pub(crate) fn shader_src() -> String {
     let mut s = decode_src();
     s.push_str(QSA_SRC);
+    // MXFP4 has the routed-expert kernels only (no decode matvec: it is not in `all_formats`).
+    {
+        let (nrp, nrs) = MXFP4_ROWS;
+        s.push_str("#define MKD_MXFP4(e) MXMXFP4{ (e).q, p.gpr }\n");
+        let _ = writeln!(s, "MVXD(mvxd_MXFP4, MXMXFP4, X32, 32, MKD_MXFP4, {nrp}, {nrs})");
+    }
     for f in all_formats() {
         // MoE experts: `mvx_<fmt>_pair` / `_sum`.
         let (t, x, ch, mk) = f.kernel_types();
@@ -1352,8 +1358,24 @@ fn mvxd_rows(f: MvFmt) -> Option<(usize, usize)> {
     match f {
         MvFmt::Gguf(GgmlType::IQ1_S | GgmlType::IQ1_M) => Some((2, 2)),
         MvFmt::Gguf(GgmlType::IQ2_XXS | GgmlType::IQ2_S) => Some((1, 2)),
+        MvFmt::Gguf(GgmlType::MXFP4) => Some(MXFP4_ROWS),
         _ => None,
     }
+}
+
+/// Rows a SIMD-group of `mvxd_MXFP4_pair` / `_sum`.
+const MXFP4_ROWS: (usize, usize) = (2, 2);
+
+/// `mxfp4_h`: for a byte of an MXFP4 block, its two E2M1 values (ggml's doubled table) as halves,
+/// the low nibble's in the low 16 bits (the `mvxd_MXFP4` kernels' dots).
+fn mxfp4_half_pairs() -> String {
+    let h = |n: usize| half::f16::from_f32(crate::ggml::tables::KVALUES_MXFP4[n] as f32).to_bits() as u32;
+    let mut s = String::from("constant uint mxfp4_h[256] = {");
+    for b in 0..256usize {
+        let _ = write!(s, "{}{:#x}", if b > 0 { "," } else { "" }, h(b & 15) | (h(b >> 4) << 16));
+    }
+    s.push_str("};\n");
+    s
 }
 
 /// `iq1s_grid_h`: the IQ1_S / IQ1_M grid (`IQ1S_GRID`, ternary signed bytes) as halves, 8 to a
