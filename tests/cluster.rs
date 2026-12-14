@@ -422,8 +422,8 @@ fn balancing_and_cancel() {
     let dir = std::env::temp_dir().join(format!("oxinfer-cluster-sd3-{}", std::process::id()));
     oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
     let m = dir.display();
-    let mut b = node(&format!("api_key=link; local_admin=0; model=sd3={m}"));
-    let a = node(&format!("model=sd3={m}; peer={},key=link", b.addr()));
+    let mut b = node(&format!("api_key=link; local_admin=0; model=sd3={m},device=cpu"));
+    let a = node(&format!("model=sd3={m},device=cpu; peer={},key=link", b.addr()));
     let addr = a.addr();
     let slow = |stream: bool| {
         json!({"model": "sd3", "prompt": "a fox", "size": "256x256", "steps": 100000, "seed": 1, "stream": stream}).to_string()
@@ -549,8 +549,8 @@ fn a_request_ended_here_is_not_another_servers() {
     let dir = std::env::temp_dir().join(format!("oxinfer-cluster-sd3-ended-{}", std::process::id()));
     oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
     let m = dir.display();
-    let b = node(&format!("api_key=link; local_admin=0; model=sd3={m}"));
-    let a = node(&format!("model=sd3={m}; peer={},key=link", b.addr()));
+    let b = node(&format!("api_key=link; local_admin=0; model=sd3={m},device=cpu"));
+    let a = node(&format!("model=sd3={m},device=cpu; peer={},key=link", b.addr()));
     let (addr, peer) = (a.addr(), b.addr());
     let slow = json!({"model": "sd3", "prompt": "a fox", "size": "256x256", "steps": 100000, "seed": 1, "stream": false}).to_string();
     let spawn = |to: SocketAddr, headers: Option<String>| {
