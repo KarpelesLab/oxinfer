@@ -1163,7 +1163,8 @@ fn find_draft(model: &Path, fast: bool) -> Option<(PathBuf, bool)> {
     } else {
         return None;
     };
-    let beside = if gguf {
+    // (A folder of GGUF parts, as `AD-MXFP4/` of AtomicChat's repositories: the draft is above it.)
+    let beside = if gguf || crate::gguf::model_in_dir(folder).is_some() {
         vec![Some(folder), folder.parent()]
     } else {
         vec![Some(folder)]

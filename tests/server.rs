@@ -1539,13 +1539,20 @@ fn deepseek41_chat_takes_special_tokens_in_messages_as_text() {
 /// The same on tiny random DeepSeek V4 and V4.1 models, thinking on, with a prompt cache: the
 /// second turn reuses the cache up to the previous prompt (in-memory checkpoints), and
 /// after a restart the conversation comes back from the disk snapshots with the same reply.
+/// V4.1 also with a DSpark draft file beside the model (used without being asked for): the same,
+/// and the replies of the model without it.
 #[test]
 fn deepseek_chat_reuses_the_cache_after_thinking() {
-    for v41 in [false, true] {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-server-{v41}-{}", std::process::id()));
-        let cache = std::env::temp_dir().join(format!("oxinfer-ds4-server-pc-{v41}-{}", std::process::id()));
+    let mut plain = Vec::new();
+    for (v41, draft) in [(false, false), (true, false), (true, true)] {
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-server-{v41}{draft}-{}", std::process::id()));
+        let cache = std::env::temp_dir().join(format!("oxinfer-ds4-server-pc-{v41}{draft}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
-        oxinfer::deepseek4::tiny::write_chat(&dir, v41, json!({})).unwrap();
+        let cfg = oxinfer::deepseek4::tiny::write_chat(&dir, v41, json!({})).unwrap();
+        if draft {
+            oxinfer::deepseek4::tiny::write_draft(&dir.join("Tiny-DSpark.gguf"), &cfg, 7, 5).unwrap();
+        }
+        let mut replies = Vec::new();
         let spec = format!(
             "model=ds={},device=cpu,prompt_cache={},prompt_cache_min_tokens=8",
             dir.display(),
@@ -1579,6 +1586,7 @@ fn deepseek_chat_reuses_the_cache_after_thinking() {
             }
             prompt = usage["prompt_tokens"].as_u64().unwrap() as usize;
             let m = &v["choices"][0]["message"];
+            replies.push(m.clone());
             convo.push(json!({
                 "role": "assistant",
                 "content": m["content"].as_str().unwrap_or_default(),
@@ -1595,6 +1603,11 @@ fn deepseek_chat_reuses_the_cache_after_thinking() {
         let cached = v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0) as usize;
         assert!(cached + 1 >= prompt, "v41 {v41}: {cached} of {prompt} restored: {v}");
         assert_eq!(v["choices"][0]["message"], last["choices"][0]["message"], "v41 {v41}");
+        if draft {
+            assert_eq!(replies, plain, "with the draft");
+        } else {
+            plain = replies;
+        }
         s.stop().unwrap();
         std::fs::remove_dir_all(&cache).ok();
         std::fs::remove_dir_all(&dir).ok();

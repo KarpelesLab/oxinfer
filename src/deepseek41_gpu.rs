@@ -330,7 +330,7 @@ fn to_host(m: &DeepSeek4Model, p: &Plan, st: &mut md::State, sess: &mut DeepSeek
 /// hidden state), the session advanced as a CPU step would. None (nothing changed) when the GPU
 /// cannot take it; the caller then runs the CPU path.
 pub(crate) fn step(m: &DeepSeek4Model, sess: &mut DeepSeek4Session, token: u32, hidden_only: bool) -> Option<Vec<f32>> {
-    pass_on(m, sess, &[token], hidden_only, backend()?)
+    pass_on(m, sess, &[token], hidden_only, None, backend()?)
 }
 
 /// A pass of `tokens` (up to [`md::TMAX`]) on the GPU: per token, the logits (or with
@@ -338,7 +338,21 @@ pub(crate) fn step(m: &DeepSeek4Model, sess: &mut DeepSeek4Session, token: u32, 
 /// the session advanced as a CPU pass would. None (nothing changed) when the GPU cannot take
 /// it.
 pub(crate) fn pass(m: &DeepSeek4Model, sess: &mut DeepSeek4Session, tokens: &[u32], hidden_only: bool) -> Option<Vec<f32>> {
-    pass_on(m, sess, tokens, hidden_only, backend()?)
+    pass_on(m, sess, tokens, hidden_only, None, backend()?)
+}
+
+/// [`pass`] that also writes to `feats` (`[t, layers.len() * hidden]`) the mean of the residual
+/// copies entering each of `layers`, as `forward` captures them (the target features of a DSpark
+/// draft). None (nothing changed) also when the plan cannot capture one of the layers.
+pub(crate) fn pass_capture(
+    m: &DeepSeek4Model,
+    sess: &mut DeepSeek4Session,
+    tokens: &[u32],
+    hidden_only: bool,
+    layers: &[usize],
+    feats: &mut Vec<f32>,
+) -> Option<Vec<f32>> {
+    pass_on(m, sess, tokens, hidden_only, Some((layers, feats)), backend()?)
 }
 
 pub(crate) fn pass_on(
@@ -346,6 +360,7 @@ pub(crate) fn pass_on(
     sess: &mut DeepSeek4Session,
     tokens: &[u32],
     hidden_only: bool,
+    capture: Option<(&[usize], &mut Vec<f32>)>,
     be: &'static MetalBackend,
 ) -> Option<Vec<f32>> {
     let nt = tokens.len();
@@ -354,6 +369,9 @@ pub(crate) fn pass_on(
     }
     let p = plan(m, be)?;
     if nt > 1 && !p.multi() {
+        return None;
+    }
+    if capture.as_ref().is_some_and(|cp| !p.captures(cp.0)) {
         return None;
     }
     let c = &m.cfg;
@@ -393,7 +411,9 @@ pub(crate) fn pass_on(
         cs: &cs,
         eng: &eng,
     };
-    if !p.pass(&mut st, &inp, m.stream.as_ref(), &mut out, hidden_only) {
+    let mut got = vec![0f32; capture.as_ref().map_or(0, |cp| nt * cp.0.len() * h)];
+    let cap = capture.as_ref().map(|cp| (cp.0, &mut got[..]));
+    if !p.pass(&mut st, &inp, m.stream.as_ref(), &mut out, hidden_only, cap) {
         if m.hash.is_some() {
             sess.eng.truncate(pos);
         }
@@ -412,6 +432,9 @@ pub(crate) fn pass_on(
         let hs = forward(m, &mut cpu_sess, tokens, &[], &[], &mut Vec::new());
         let want = if hidden_only { hs } else { m.logits(&hs, nt) };
         crate::gpu::decode::report(pos, &want, &out);
+    }
+    if let Some((_, feats)) = capture {
+        *feats = got;
     }
     Some(out)
 }
@@ -656,7 +679,7 @@ mod tests {
                 // A CPU step on the GPU session: the device copies catch up before the next.
                 m.logits(&forward(&m, &mut gpu, &[tok], &[], &[], &mut Vec::new()), 1)
             } else {
-                pass_on(&m, &mut gpu, &[tok], false, be).expect("the GPU step did not run")
+                pass_on(&m, &mut gpu, &[tok], false, None, be).expect("the GPU step did not run")
             };
             let r = rel(&got, &want);
             worst = worst.max(r);
@@ -670,7 +693,7 @@ mod tests {
         }
         // The hidden state alone.
         let want = forward(&m, &mut cpu, &[tok], &[], &[], &mut Vec::new());
-        let got = pass_on(&m, &mut gpu, &[tok], true, be).unwrap();
+        let got = pass_on(&m, &mut gpu, &[tok], true, None, be).unwrap();
         assert!(rel(&got, &want) < 1e-3);
         eprintln!("worst relative logit difference {worst:.2e}");
     }
@@ -686,7 +709,7 @@ mod tests {
         let nl = m.layers.len();
         let mut s = prefilled(&m);
         for (i, &tok) in [5u32, 9, 2, 17, 4].iter().enumerate() {
-            let want = pass_on(&m, &mut s, &[tok], false, be).unwrap();
+            let want = pass_on(&m, &mut s, &[tok], false, None, be).unwrap();
             let mut st = take_state(p, &mut s).unwrap();
             for from in 1..nl {
                 assert_eq!(
@@ -700,7 +723,7 @@ mod tests {
             let mut a = s.clone();
             a.truncate(a.pos - 1);
             p.set_cold(true);
-            let got = pass_on(&m, &mut a, &[tok], false, be).unwrap();
+            let got = pass_on(&m, &mut a, &[tok], false, None, be).unwrap();
             assert_eq!(bits(&got), bits(&want), "step {i} in chunks");
         }
     }
@@ -721,16 +744,16 @@ mod tests {
             // Some one-token steps first (the device copies already in use).
             let mut tok = 3u32;
             for _ in 0..start {
-                pass_on(&m, &mut a, &[tok], false, be).unwrap();
+                pass_on(&m, &mut a, &[tok], false, None, be).unwrap();
                 tok = (tok * 3 + 1) % v;
             }
             let mut b = a.clone();
             let toks: Vec<u32> = (0..nt as u32).map(|i| (i * 11 + tok) % v).collect();
             let mut want = Vec::new();
             for &t in &toks {
-                want.extend(pass_on(&m, &mut a, &[t], false, be).unwrap());
+                want.extend(pass_on(&m, &mut a, &[t], false, None, be).unwrap());
             }
-            let got = pass_on(&m, &mut b, &toks, false, be).expect("the pass did not run");
+            let got = pass_on(&m, &mut b, &toks, false, None, be).expect("the pass did not run");
             assert_eq!(bits(&got), bits(&want), "{nt} tokens from position {}", a.pos - nt);
             assert_eq!(a.pos, b.pos);
             // A rollback into the pass, then steps: as after one-token steps.
@@ -739,11 +762,67 @@ mod tests {
             b.truncate(b.pos - back);
             for i in 0..3u32 {
                 let t = (i * 13 + 1) % v;
-                let wa = pass_on(&m, &mut a, &[t], false, be).unwrap();
-                let wb = pass_on(&m, &mut b, &[t], false, be).unwrap();
+                let wa = pass_on(&m, &mut a, &[t], false, None, be).unwrap();
+                let wb = pass_on(&m, &mut b, &[t], false, None, be).unwrap();
                 assert_eq!(bits(&wa), bits(&wb), "{nt} tokens, step {i} after the rollback");
             }
         }
+    }
+
+    /// A pass that captures a DSpark draft's target features (the mean of the residual copies
+    /// entering a layer, after its engram lookup): the logits of the same pass without them, bit
+    /// for bit; the CPU path's features of the same tokens; a pass of several tokens the
+    /// features of one-token steps, bit for bit. An engram layer that is not the last one cannot
+    /// be captured: the pass declines and leaves the session as it was.
+    #[test]
+    fn gpu_capture_matches_cpu() {
+        let Some(be) = own_backend() else { return };
+        let files = tiny();
+        let m = DeepSeek4Model::load(super::super::tests::tiny_config(over()), &files, Quant::Bf16).unwrap();
+        let (h, v, nl) = (m.cfg.hidden_size, m.cfg.vocab_size as u32, m.layers.len());
+        assert_eq!(m.cfg.engram_layer_ids, [1, 3], "the tiny model's engram layers");
+        // The last engram layer, two plain layers, the last layer's output.
+        let layers = [3usize, 4, 5, nl];
+        let base = prefilled(&m);
+        let toks: Vec<u32> = (0..5u32).map(|i| (i * 11 + 3) % v).collect();
+        let rel = |a: &[f32], b: &[f32]| {
+            let d = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            d / b.iter().fold(0f32, |m, x| m.max(x.abs()))
+        };
+        // One pass, with and without the capture.
+        let (mut a, mut b, mut c) = (base.clone(), base.clone(), base.clone());
+        let mut feats = Vec::new();
+        let got = pass_on(&m, &mut a, &toks, false, Some((&layers, &mut feats)), be).expect("the pass did not run");
+        let plain = pass_on(&m, &mut b, &toks, false, None, be).unwrap();
+        assert_eq!(bits(&got), bits(&plain));
+        assert_eq!(feats.len(), toks.len() * layers.len() * h);
+        // The CPU's features.
+        let mut want = Vec::new();
+        forward(&m, &mut c, &toks, &[], &layers, &mut want);
+        let r = rel(&feats, &want);
+        assert!(r > 0.0 && r < 1e-3, "features differ from the CPU's by {r} (relative)");
+        for (k, l) in layers.iter().enumerate() {
+            let col = |f: &[f32]| -> Vec<f32> { f.chunks(layers.len() * h).flat_map(|r| r[k * h..(k + 1) * h].to_vec()).collect() };
+            let r = rel(&col(&feats), &col(&want));
+            assert!(r < 1e-3, "layer {l}: features differ by {r}");
+        }
+        // One-token steps: the same features.
+        let mut d = base.clone();
+        let mut steps = Vec::new();
+        for &t in &toks {
+            let mut f = Vec::new();
+            pass_on(&m, &mut d, &[t], true, Some((&layers, &mut f)), be).unwrap();
+            steps.extend(f);
+        }
+        assert_eq!(bits(&steps), bits(&feats));
+        eprintln!("captured features: {r:.2e} from the CPU's (relative)");
+        // Layer 1's engram output is overwritten by layer 3's lookup.
+        let mut e = base.clone();
+        let mut f = vec![1.0f32];
+        assert!(pass_on(&m, &mut e, &toks, false, Some((&[1, 4], &mut f)), be).is_none());
+        assert_eq!((e.pos, f.len()), (base.pos, 1));
+        let after = pass_on(&m, &mut e, &toks, false, None, be).unwrap();
+        assert_eq!(bits(&after), bits(&plain));
     }
 
     /// Greedy passes chained on the device give the tokens (and the session) of one-token steps
@@ -762,7 +841,7 @@ mod tests {
         let mut want = Vec::new();
         let mut t = 5u32;
         for _ in 0..n {
-            t = crate::sampler::argmax(&pass_on(&m, &mut a, &[t], false, be).unwrap());
+            t = crate::sampler::argmax(&pass_on(&m, &mut a, &[t], false, None, be).unwrap());
             want.push(t);
         }
         // Chained.
@@ -783,8 +862,8 @@ mod tests {
         assert_eq!(got, want);
         assert_eq!(a.pos, b.pos);
         // The sessions go on alike.
-        let la = pass_on(&m, &mut a, &[7], false, be).unwrap();
-        let lb = pass_on(&m, &mut b, &[7], false, be).unwrap();
+        let la = pass_on(&m, &mut a, &[7], false, None, be).unwrap();
+        let lb = pass_on(&m, &mut b, &[7], false, None, be).unwrap();
         assert_eq!(bits(&la), bits(&lb));
         // A stop at the fourth token: four passes kept, that token not run; then steps as from
         // one-token steps.
@@ -807,12 +886,12 @@ mod tests {
         let mut d = base.clone();
         let mut t = 5u32;
         for _ in 0..4 {
-            t = crate::sampler::argmax(&pass_on(&m, &mut d, &[t], false, be).unwrap());
+            t = crate::sampler::argmax(&pass_on(&m, &mut d, &[t], false, None, be).unwrap());
         }
         for i in 0..3u32 {
             let tk = if i == 0 { want[3] } else { 2 * i + 1 };
-            let lc = pass_on(&m, &mut c, &[tk], false, be).unwrap();
-            let ld = pass_on(&m, &mut d, &[tk], false, be).unwrap();
+            let lc = pass_on(&m, &mut c, &[tk], false, None, be).unwrap();
+            let ld = pass_on(&m, &mut d, &[tk], false, None, be).unwrap();
             assert_eq!(bits(&lc), bits(&ld), "step {i} after the stop");
         }
         // A "last" at the second token: the third pass (queued) still comes.
@@ -838,7 +917,7 @@ mod tests {
     fn gpu_steps(m: &DeepSeek4Model, s: &mut DeepSeek4Session, mut t: u32, n: usize, be: &'static MetalBackend) -> Vec<f32> {
         let mut out = Vec::new();
         for _ in 0..n {
-            let l = pass_on(m, s, &[t], false, be).expect("the GPU step did not run");
+            let l = pass_on(m, s, &[t], false, None, be).expect("the GPU step did not run");
             t = crate::sampler::argmax(&l);
             out.extend(l);
         }

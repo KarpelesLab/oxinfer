@@ -1281,9 +1281,13 @@ impl<'a> DeepSeek4Model<'a> {
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
             if tokens.len() == 1
                 && mm.is_empty()
-                && layers.is_empty()
                 && v41::gpu::wanted()
-                && let Some(hs) = v41::gpu::step(self, sess, tokens[0], true)
+                && let Some(hs) = if layers.is_empty() {
+                    v41::gpu::step(self, sess, tokens[0], true)
+                } else {
+                    // (With a DSpark draft: its target features from the pass.)
+                    v41::gpu::pass_capture(self, sess, tokens, true, layers, feats)
+                }
             {
                 return hs;
             }
@@ -2476,17 +2480,21 @@ impl crate::dspark::Target for DeepSeek4Model<'_> {
         sess.truncate(len);
     }
     /// V4.1 decoding on Metal verifies a few tokens in one GPU pass whose logits are those of
-    /// one-token steps, bit for bit (`v41::gpu::pass`).
+    /// one-token steps, bit for bit (`v41::gpu::pass`); a DSpark draft's target features come
+    /// from the same pass (`v41::gpu::pass_capture`), whatever its length.
     fn forward_verify(&self, sess: &mut DeepSeek4Session, tokens: &[u32], layers: &[usize], feats: &mut Vec<f32>, fast: bool) -> Vec<f32> {
         #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
-        if self.cfg.v41
-            && layers.is_empty()
-            && tokens.len() > 1
-            && v41::gpu::wanted()
-            && let Some(l) = v41::gpu::pass(self, sess, tokens, false)
-        {
-            feats.clear();
-            return l;
+        if self.cfg.v41 && v41::gpu::wanted() {
+            if layers.is_empty() {
+                if tokens.len() > 1
+                    && let Some(l) = v41::gpu::pass(self, sess, tokens, false)
+                {
+                    feats.clear();
+                    return l;
+                }
+            } else if let Some(l) = v41::gpu::pass_capture(self, sess, tokens, false, layers, feats) {
+                return l;
+            }
         }
         let _ = fast;
         let hs = self.forward_capture(sess, tokens, layers, feats);
@@ -2824,6 +2832,33 @@ mod tests {
         assert!(a.0 != dec(&tokens(40, 2, v)).0);
     }
 
+    /// A release's layout (AtomicChat's V4.1 GGUF): the model's parts in a folder of their own,
+    /// the draft `...-DSpark.gguf` above it. The draft is found from the folder and from its
+    /// first part, and is a default; in a folder with one model file it does not hide the model.
+    #[test]
+    fn v41_draft_found_above_the_parts() {
+        let root = std::env::temp_dir().join(format!("oxinfer-ds41-layout-{}", std::process::id()));
+        let parts = root.join("AD-MXFP4");
+        std::fs::create_dir_all(&parts).unwrap();
+        let first = parts.join("Tiny-AD-MXFP4-00001-of-00002.gguf");
+        for p in [
+            &first,
+            &parts.join("Tiny-AD-MXFP4-00002-of-00002.gguf"),
+            &root.join("Tiny-BF16.gguf"),
+        ] {
+            std::fs::write(p, b"GGUF\x03\0\0\0").unwrap();
+        }
+        let draft = root.join("Tiny-DSpark.gguf");
+        let cfg = DeepSeek4Config::from_json(tiny::v41_json(serde_json::json!({}))).unwrap();
+        tiny::write_draft(&draft, &cfg, 3, 5).unwrap();
+        for model in [&parts, &first] {
+            assert_eq!(crate::dspark::draft_for(model).as_deref(), Some(draft.as_path()));
+            assert_eq!(crate::dspark::default_draft(model).as_deref(), Some(draft.as_path()));
+        }
+        assert_eq!(crate::gguf::model_in_dir(&root), Some(root.join("Tiny-BF16.gguf")));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// Greedy decoding with the tiny V4 / V4.1 draft gives the tokens of plain greedy decoding,
     /// whatever the draft length (the random draft's tokens are rejected: every round rolls the
     /// target and the draft's cache back).
@@ -2842,11 +2877,13 @@ mod tests {
             let mut sp = Sampler::new(0.0, 0, 1.0, 1);
             let plain = generate::decode(&m, &mut ps, lg, &mut sp, &[], 60, &mut |_| Flow::Continue);
             for k in [1, 2, d.cfg.max_draft()] {
-                let mut o = DsparkOptions::default();
-                o.draft_tokens = k;
-                o.cost_aware = false;
-                o.fast_verify = false;
-                o.device = Some(false);
+                let o = DsparkOptions {
+                    draft_tokens: k,
+                    cost_aware: false,
+                    fast_verify: false,
+                    device: Some(false),
+                    ..Default::default()
+                };
                 let mut dec = DsparkDecoder::new(&m, &d, o);
                 let lg = dec.prefill(&ids, 16);
                 let spec = generate::decode_rounds(&mut dec, &lg, &mut sp, &[], 60, &mut |_| Flow::Continue);

@@ -67,6 +67,12 @@ llama.cpp patch (`QwenMtp::attach_sidecar` in the library). With HauhauCS's Qwen
 GGUF, greedy output with the embedded MTP layer or the FastMTP sidecar is token-for-token the
 plain greedy output.
 
+DSpark drafts also serve the large MoE models, from a draft GGUF beside the model:
+[Mistral Large 4](mistral-large-4.md#dspark-speculative-decoding),
+[DeepSeek V4](deepseek-v4.md#dspark-speculative-decoding-for-deepseek-v4) and
+[DeepSeek V4.1](deepseek-v4.md#the-v41-draft) (whose draft has a Markov head and a confidence
+head; on Metal its target features are read from the GPU decode pass).
+
 ### Prompts with a draft
 
 A DSpark draft reads the target's residual stream at a few layers for every position, the prompt's

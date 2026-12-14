@@ -155,6 +155,63 @@ family; prefill only) and the vision variant (`DeepSeek-V4-Flash-Vision-Exp`). D
 (1.6T, 49B active) has the same architecture and config keys and should load as GGUF, but was not
 tried (its smallest GGUFs are far beyond this machine's free disk).
 
+### The V4.1 draft
+
+DeepSeek V4.1's checkpoints carry their draft (`mtp.0..2` of `deepseek-ai/DeepSeek-V4.1-Flash-1214`;
+there is no separate `-DSpark` repository), and llama.cpp's converter writes it as a `dflash` GGUF
+(`DeepseekV41DSparkModel`; AtomicChat's `DeepSeek-V4.1-Flash-1214-DSpark.gguf`, 8.5 GB: 78
+tensors, MXFP4 experts, the rest BF16, no embedding or head of its own). It loads through the
+same code (`deepseek4::Ds4Draft`, flagged by `dflash.hyper_connection.single_pass`), written
+from DeepSeek's `inference/model.py` (`DSparkBlock`, `forward_spec`) and llama.cpp's
+`graph_dsv41`, which agree. What differs from V4's draft:
+
+- Context: the mean of the target's residual copies entering layers 37, 38 and 39 (after the
+  layer's engram lookup), not leaving them.
+- Stages: one-pass hyper-connections as in the V4.1 target (each sublayer reads the mixing
+  weights of the sublayer before it; no `hc_head`: the last FFN's weights collapse the copies),
+  no norm on the query heads, 128 experts with the top 3 renormalized, plain RoPE, norm epsilon
+  1e-20.
+- Markov head: `markov_w1` and `markov_w2` are the stage's own low-rank tables (rank 256).
+- Confidence head: sigmoid of `conf_proj` on the collapsed state before the final norm and the
+  previous token's `markov_w1` row (`--spec-draft-conf-min`). V4's draft read the normed state
+  here; it reads the state before the norm now, as its reference does (confidences equal to 6
+  digits on the tiny draft, logits unchanged).
+
+The file is found by its release name too: `*-DSpark.gguf` (or `dspark*.gguf`) in the model's
+folder or the folder above the folder of its parts, as AtomicChat's repository lays them out, and
+is then used by default; `--draft FILE`, `--draft auto` (the file beside the model; nothing is
+fetched), `--no-draft`, `--spec-draft-n-max` (at most 5), `--spec-draft-p-min`, the engine / C
+options `draft`, `draft_tokens`, `draft_p_min` and the server's model options work as for V4.
+Checkpoints, snapshots and the prompt cache hold the draft's state as for V4
+([sessions](sessions.md)).
+
+Agreement: `tools/ref_dspark_ds41.py` runs DeepSeek's `inference/model.py` whole (the target,
+then `forward_spec`) in float32 on a tiny random checkpoint with draft stages
+(`deepseek41_tiny.py --dspark`, the draft written as GGUF by `tools/dspark_ds4_gguf.py`) and
+compares what `examples/dspark_check.rs` dumps: target features 2.0e-6 relative, the 5 slots'
+logits 1.3e-6 to 1.7e-6 relative (KL under 4e-11), the same 5 drafts, confidences equal to 6
+digits. The loader reads the 78 tensors of AtomicChat's file (`dspark_check MODEL DRAFT --load`,
+headers of the model's ten parts and the draft: 2.04 GB of weights read per draft pass). Greedy
+output with the draft is the plain greedy output on tiny models, on the CPU and through the engine
+and the server (`OXINFER_CHECK_SPEC=1` reports no difference between a verification pass and
+one-token steps).
+
+On Metal the target decodes as a GPU command stream ([below](#deepseek-v41-flash)), and the
+draft's features come from the same pass: the residual buffers of the captured layers are read
+back after it (`metal_ds41::Plan::pass` with a capture, `deepseek41_gpu::pass_capture`), for
+verification passes of up to 16 tokens and for one-token steps; the draft's own stages run on the
+CPU. A draft whose target layers include an engram layer that is not the last one falls back to
+CPU passes (the real draft's layers 37-39 hold no engram layer). On an M3 Ultra, tiny models:
+the captured features are 4.2e-6 relative from the CPU's and bit-identical between a pass of 5
+tokens and one-token steps, a pass with the capture has the logits of the pass without it bit for
+bit (`deepseek41_gpu` `gpu_capture_matches_cpu`), and greedy decoding with the draft gives the
+tokens of plain greedy GPU decoding with 1, 2 and 4 drafts per round, also after a cut back to a
+checkpoint (`tests/deepseek41_dspark_metal.rs`).
+
+Not done: a run on the real weights (acceptance and speed are not measured; the header and the
+tiny models only), the activation-quantization simulations of the release's FP8 / FP4 code (left
+out, as for the target), and a comparison with llama.cpp's drafts.
+
 ## DeepSeek V4.1 Flash
 
 `deepseek-ai/DeepSeek-V4.1-Flash`, `-1017` and `-1214` (`deepseek_v41`; 40 layers of 5120, 384 experts of
@@ -289,7 +346,8 @@ encoder's has spaces), both as before this rule. On the one
 GGUF so far, AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF AD-MXFP4 (433 GB in ten parts, llama.cpp's
 layout with the table as a part of the folder, the release's MXFP4 experts), the loader maps
 all 1043 tensors (headers only, as above); it was not run on the weights. Its DSpark draft
-(`DeepSeek-V4.1-Flash-1214-DSpark.gguf`) is not used: no DSpark for V4.1 yet.
+(`DeepSeek-V4.1-Flash-1214-DSpark.gguf`) loads too ([the V4.1 draft](#the-v41-draft); headers
+only as well).
 
 ```sh
 # every part in one folder (233 GB with the engram tables)
@@ -904,8 +962,7 @@ a run ahead; predictions two chunks ahead were too inaccurate to try in time); f
 
 Not done for V4.1: image input (the ViT with 2D RoPE, the 3x3 aligner and the
 image processor; `mmproj` files are not read; the language model's side is in place and
-verified as above); DSpark (the `mtp.*` stages differ from V4's: 128 experts, a Markov head on the
-target's embedding and head, a confidence head; a `dspark*.gguf` beside the model is ignored and
-`--draft` refused); the other GGUF builds on their real weights (unsloth's, the Coder and
+verified as above); DSpark on the real weights ([the V4.1 draft](#the-v41-draft): tiny models and the real
+header only); the other GGUF builds on their real weights (unsloth's, the Coder and
 AtomicChat builds: headers only); the FP8 / FP4 release. Runtime interventions use V4's hook points and were not measured on this
 architecture.

@@ -150,8 +150,8 @@ authoritative on Metal too (V4.1's GPU decode appends each pass's keys to it); t
 copies of the caches are rebuilt from it at the first pass after a restore or a cut back
 (`deepseek41_gpu.rs`).
 
-**With a draft.** Inkling-2 with its MTP head or DSpark drafter and DeepSeek V4 with its DSpark
-draft keep checkpoints and snapshots too (they used to refuse them: the draft keeps its own
+**With a draft.** Inkling-2 with its MTP head or DSpark drafter and DeepSeek V4 / V4.1 with their DSpark
+drafts keep checkpoints and snapshots too (they used to refuse them: the draft keeps its own
 state). The draft's state is its context cache (per position and draft layer, keys computed from
 that position's target features alone), the features of positions not yet in it, and for
 Inkling-2's drafter its head's context rows. A checkpoint (`DsparkDecoder::checkpoint`, beside the
@@ -185,8 +185,8 @@ fixed draft lengths (`draft_fixed=on`) the second turn drafts and accepts exactl
 as before (with the cost-aware policy the counts follow its timings: 9 of 39 before, 9 of 13
 after). The prompt cache held 2.7 GB (f32 caches: four snapshots of 0.71-0.73 GB). The
 first turn takes its checkpoints as without a draft (its prompt fed in three parts: 4.7-5.7 s
-against 3.5-5.4 s in one, within the machine's noise). No DeepSeek V4 DSpark draft was at hand
-(V4.1's is not supported yet); V4's is covered by the tiny models' tests.
+against 3.5-5.4 s in one, within the machine's noise). No DeepSeek V4 DSpark draft was at hand;
+V4's and V4.1's are covered by the tiny models' tests.
 
 **Qwen3.5 / 3.6 / 3.8: the same checkpoints.** The Gated DeltaNet layers' recurrent and
 convolution states cannot be cut back at all (a speculative round rewinds within its own pass
@@ -269,7 +269,7 @@ or MTP drafts and the Gemma 4 assistant drafter, Inkling-2 (Small and Mini, with
 MTP / DSpark drafter; on
 the CPU and on Metal, whose session buffers are read in place, the KV caches in their own f32 /
 f16 / q8 format: `src/inkling.rs`, `tests` `snapshot_round_trip_*`; not on CUDA yet), DeepSeek
-V4 / V4.1 and ERNIE 5.5 (V4 with or without its DSpark draft; CPU and Metal decode:
+V4 / V4.1 and ERNIE 5.5 (V4 and V4.1 with or without their DSpark draft; CPU and Metal decode:
 `src/deepseek4.rs` tests
 `checkpoint_cut_back_matches_fresh`, `snapshot_round_trip`, `deepseek41_gpu.rs`
 `gpu_checkpoint_cut_back_matches_fresh`, `gpu_snapshot_round_trip`, `tests/server.rs`

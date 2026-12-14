@@ -1604,7 +1604,7 @@ pub fn is_mmproj_name(name: &str) -> bool {
 }
 
 /// The first file of the GGUF model in folder `dir` (a single `.gguf`, or part 1 of a split one;
-/// leaving out vision projectors, n-gram tables and `dspark*` drafts), when the folder holds
+/// leaving out vision projectors, n-gram tables and `dspark*` / `*-DSpark.gguf` drafts), when the folder holds
 /// no other checkpoint.
 pub fn model_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
     if !dir.is_dir() || dir.join("config.json").is_file() {
@@ -1620,6 +1620,7 @@ pub fn model_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
                 && !is_mmproj_name(n)
                 && !is_ngram_name(n)
                 && !n.starts_with("dspark")
+                && !n.to_ascii_lowercase().ends_with("-dspark.gguf")
                 && split_name(n).is_none_or(|s| s.1 == 1)
         })
         .collect();

@@ -1588,11 +1588,15 @@ impl Plan {
         hook: Option<&crate::stream::StreamHook>,
         out: &mut [f32],
         hidden_only: bool,
+        capture: Option<(&[usize], &mut [f32])>,
     ) -> bool {
         let _g = self.lock.lock().unwrap();
         let t0 = Instant::now();
         let (h, n, nt, s0) = (self.h, self.n, inp.nt, inp.t0);
         if nt == 0 || s0 + nt > TMAX || (nt > 1 && !self.multi) || (matches!(inp.src, PassSrc::Tokens(_)) && self.emb.is_none()) {
+            return false;
+        }
+        if capture.as_ref().is_some_and(|c| !self.captures(c.0)) {
             return false;
         }
         // Room for these positions' keys and scores.
@@ -1646,6 +1650,22 @@ impl Plan {
                 out[i * v..(i + 1) * v].copy_from_slice(self.arena_f32(self.off.logits.t(s0 + i), v));
             }
         }
+        // The mean of the residual copies entering each captured layer (a DSpark draft's target
+        // features), from the pass's own buffers.
+        if let Some((layers, feats)) = capture {
+            let nf = layers.len();
+            let w = 1.0 / n as f32;
+            for i in 0..nt {
+                for (k, src) in layers.iter().filter_map(|&l| self.feat_src(l)).enumerate() {
+                    let x = self.arena_f32(src.t(s0 + i), n * h);
+                    let o = &mut feats[(i * nf + k) * h..(i * nf + k + 1) * h];
+                    o.fill(0.0);
+                    for c in 0..n {
+                        crate::kernels::axpy(o, w, &x[c * h..(c + 1) * h]);
+                    }
+                }
+            }
+        }
         if trace() {
             eprintln!(
                 "[ds41 gpu step {}{}: {} distinct experts, {:.2} ms, gpu {:.2} ms, {} pass(es), {} misses, {} predicted ({:.0} MB read ahead), wraps {:.2} ms, expert io {:.2} ms, cache bookkeeping {:.2} ms]",
@@ -1664,6 +1684,23 @@ impl Plan {
             );
         }
         true
+    }
+
+    /// Where a pass leaves the residual copies entering layer `l` (after its engram lookup; the
+    /// layer count: those leaving the last layer), a row per slot. None for an engram layer that
+    /// is not the last one: a later lookup takes its buffer.
+    fn feat_src(&self, l: usize) -> Option<Tb> {
+        let nl = self.layers.len();
+        match self.layers.get(l) {
+            None => (l == nl).then(|| self.off.x[nl]),
+            Some(lp) if lp.eng.is_none() => Some(self.off.x[l]),
+            Some(_) => self.layers[l + 1..].iter().all(|q| q.eng.is_none()).then_some(self.off.xe),
+        }
+    }
+
+    /// Whether [`Plan::pass`] can capture the streams entering `layers`.
+    pub(crate) fn captures(&self, layers: &[usize]) -> bool {
+        layers.iter().all(|&l| self.feat_src(l).is_some())
     }
 
     /// Runs layers `from..` of a pass (and its head) to the end, reading and wrapping the experts
