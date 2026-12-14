@@ -1018,6 +1018,13 @@ pub struct Attachments {
     pub video: crate::video::VideoOptions,
     /// Image token budget, 0 for the model's default (see [`mm::MmRequest::max_soft_tokens`]).
     pub max_soft_tokens: usize,
+    /// What the files hold, when their paths do not tell: a server writes the attachments of
+    /// each request to new temporary files, so the same picture sent again has another path. A
+    /// hash of the content (or of what names it); attachments with the same one and the same
+    /// settings are the same to [`EnginePool`] when it looks for the session that holds a
+    /// conversation. `None`: the paths tell. (What a session reuses of its cache does not
+    /// depend on it: that compares the soft tokens themselves.)
+    pub identity: Option<u64>,
 }
 
 impl Attachments {

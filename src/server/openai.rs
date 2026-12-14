@@ -585,6 +585,22 @@ impl ChatRequest {
                         }
                     }
                 }
+                // The files are new ones for each request: what tells a picture sent again.
+                if !m.media.is_empty() {
+                    let mut key = Vec::new();
+                    for p in &m.media {
+                        let (kind, data, format) = match p {
+                            MediaPart::Image(u) => (b'i', u, None),
+                            MediaPart::Video(u) => (b'v', u, None),
+                            MediaPart::Audio(d, f) => (b'a', d, f.as_deref()),
+                        };
+                        key.push(kind);
+                        key.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                        key.extend_from_slice(data.as_bytes());
+                        key.extend_from_slice(format.unwrap_or_default().as_bytes());
+                    }
+                    a.identity = Some(crate::snapshot::hash_fast(&key));
+                }
                 Ok(m.to_message(a))
             })
             .collect()

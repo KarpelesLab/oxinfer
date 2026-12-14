@@ -1549,7 +1549,7 @@ fn deepseek41_chat_with_images() {
     oxinfer::deepseek4::tiny::write_chat_vision(&dir, json!({})).unwrap();
     oxinfer::deepseek4::tiny::write_chat(&plain, true, json!({})).unwrap();
     let s = serve(&format!(
-        "model=ds={},device=cpu,parallel=1; model=plain={},device=cpu",
+        "model=ds={},device=cpu; model=plain={},device=cpu",
         dir.display(),
         plain.display()
     ));
@@ -1595,8 +1595,9 @@ fn deepseek41_chat_with_images() {
     let input = m["usage"]["input_tokens"].as_u64().unwrap() + m["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
     assert_eq!(input, tokens(&a), "{body}");
     assert_eq!(m["content"][0]["text"], a["choices"][0]["message"]["content"], "{body}");
-    // A second turn: the first prompt, picture included, comes from the cache (one session:
-    // among several, a conversation that starts with a picture is not matched to its own).
+    // A second turn: the first prompt, picture included, comes from the cache of the session
+    // that ran it, among the model's several (the picture is found again by its content: the
+    // file it was written to is another one).
     let reply = a["choices"][0]["message"]["content"].as_str().unwrap_or_default();
     let next = ok(&[
         with(1),

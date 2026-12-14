@@ -300,6 +300,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// conversation takes an empty or the least recently used session instead.
 const MIN_PARTIAL: usize = 256;
 
+/// Whether two sets of attachments are the same: equal, or of the same content under other
+/// paths ([`Attachments::identity`]: a server's temporary files).
+fn same_media(a: &Attachments, b: &Attachments) -> bool {
+    a == b || (a.identity.is_some() && a.identity == b.identity && a.video == b.video && a.max_soft_tokens == b.max_soft_tokens)
+}
+
+/// Whether two messages differ by the paths of their attachments only.
+fn same_but_paths(a: &Message, b: &Message) -> bool {
+    a.content == b.content && a.parts == b.parts && a.tool_calls == b.tool_calls && a.name == b.name && same_media(&a.media, &b.media)
+}
+
 /// How much of `new`'s beginning `old` has: the length of the leading messages they share and of
 /// the common start of the first that differs if at least [`MIN_PARTIAL`] (bytes of content).
 fn shared(old: &[Message], new: &[Message]) -> usize {
@@ -308,11 +319,11 @@ fn shared(old: &[Message], new: &[Message]) -> usize {
         if a.role != b.role {
             break;
         }
-        if a == b {
+        if a == b || same_but_paths(a, b) {
             n += a.content.len() + 1;
             continue;
         }
-        if a.media == b.media {
+        if same_media(&a.media, &b.media) {
             let c = a.content.bytes().zip(b.content.bytes()).take_while(|(x, y)| x == y).count();
             if c >= MIN_PARTIAL {
                 n += c;
@@ -1365,5 +1376,23 @@ mod tests {
         let a = [sys.clone(), Message::user("a")];
         let b = [sys, Message::user("b")];
         assert_eq!(shared(&a, &b), "Be brief.".len() + 1);
+        // A picture sent again is another temporary file: the same message by its identity.
+        let pic = |path: &str, identity: Option<u64>| Attachments {
+            images: vec![path.into()],
+            identity,
+            ..Default::default()
+        };
+        let turn = |path: &str, identity| {
+            [
+                Message::user("What is it?").with_media(pic(path, identity)),
+                Message::assistant("A cat."),
+            ]
+        };
+        let (a, b) = (turn("/tmp/1.png", Some(7)), turn("/tmp/2.png", Some(7)));
+        assert_eq!(shared(&a, &b), "What is it?".len() + 1 + "A cat.".len() + 1);
+        assert_eq!(shared(&a, &a), shared(&a, &b));
+        assert_eq!(shared(&a, &turn("/tmp/2.png", Some(8))), 0);
+        assert_eq!(shared(&a, &turn("/tmp/2.png", None)), 0);
+        assert_eq!(shared(&turn("/tmp/1.png", None), &turn("/tmp/2.png", None)), 0);
     }
 }
