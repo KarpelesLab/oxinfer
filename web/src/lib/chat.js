@@ -125,13 +125,17 @@ export class HttpChat {
     let usageTokens = 0;
     let firstAt = 0;
     let content = '';
+    let reasoning = '';
     let pending = false;
+    // The reply as the server takes it back: with its reasoning, which the formats that keep a
+    // past reply's reasoning (through a round of tool calls, DeepSeek V4.1) write again.
+    const reply = () => ({ role: 'assistant', content, ...(reasoning ? { reasoning_content: reasoning } : {}) });
     const t0 = performance.now();
     try {
       for (let round = 0; !this.stopped; round++) {
         const messages = [...(s.system ? [{ role: 'system', content: s.system }] : []), ...this.messages, ...turn];
         content = '';
-        let reasoning = '';
+        reasoning = '';
         pending = true;
         this.ctl = new AbortController();
         const r = await this.api.chatStream(
@@ -162,7 +166,7 @@ export class HttpChat {
           if (round === 0) promptTokens = r.usage.prompt_tokens;
           usageTokens += r.usage.completion_tokens || 0;
         }
-        const assistant = { role: 'assistant', content };
+        const assistant = reply();
         turn.push(assistant);
         if (!r.toolCalls.length || !s.tools || this.stopped || round >= MAX_TOOL_ROUNDS) break;
         for (const [i, c] of r.toolCalls.entries()) {
@@ -186,7 +190,7 @@ export class HttpChat {
     } catch (e) {
       if (e.name !== 'AbortError') throw e;
       // Stopped: the reply as far as it went.
-      if (pending) turn.push({ role: 'assistant', content });
+      if (pending) turn.push(reply());
     } finally {
       this.ctl = null;
       // What was said stays in the conversation, even when stopped.

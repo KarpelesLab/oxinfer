@@ -248,7 +248,7 @@ defineExpose({ newConversation, send, draft, messages, useTools });
             </template>
             <template v-else>
               <details v-if="m.thinking" class="thought" :open="!m.text">
-                <summary>{{ m.text ? 'Thought' : 'Thinking…' }}</summary>
+                <summary>{{ !m.text && generating && i === messages.length - 1 ? 'Thinking…' : 'Thought' }}</summary>
                 <p>{{ m.thinking }}</p>
               </details>
               <Reply v-if="m.text" :text="m.text" />
