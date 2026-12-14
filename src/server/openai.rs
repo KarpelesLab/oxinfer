@@ -3,10 +3,11 @@
 use super::media::{TempFiles, random_seed, to_file};
 use super::registry::{Kind, Loaded, OnStage, Stage};
 use super::{Api, ApiError, ApiResponse, ApiResult, Output, Sink, now};
-use crate::chat::ReasoningEffort;
+use crate::chat::{ChatFormat, ReasoningEffort};
 use crate::constrain::Vocab;
 use crate::engine::{
-    Attachments, Engine, Flow, Message, Reply, ResponseFormat, Role, SamplingParams, StopReason, SystemPrompt, TokenLogprob, ToolChoice,
+    Attachments, ChatConfig, Engine, Flow, Message, Reply, ResponseFormat, Role, SamplingParams, StopReason, SystemPrompt, TokenLogprob,
+    ToolChoice,
 };
 use crate::tools::{ToolCall, ToolSpec};
 use serde_json::{Map, Value, json};
@@ -542,11 +543,10 @@ impl ChatRequest {
     /// The reasoning effort for a chat format that writes one: the request's, else the model's
     /// `reasoning_effort` option. For such a format `"minimal"` is little reasoning (a budget of
     /// 50, as DeepSeek V4.1's template maps it) where it is none for the others.
-    fn configure_effort(&self, engine: &mut Engine, spec: &super::ModelSpec) {
-        if !engine.chat_format().takes_reasoning_effort() {
+    fn configure_effort(&self, fmt: &dyn ChatFormat, c: &mut ChatConfig, spec: &super::ModelSpec) {
+        if !fmt.takes_reasoning_effort() {
             return;
         }
-        let c = engine.config_mut();
         c.reasoning_effort = self.effort.or_else(|| spec.option("reasoning_effort").and_then(|e| e.parse().ok()));
         if self.minimal {
             c.think = true;
@@ -930,7 +930,7 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
     let spec = lease.spec().clone();
     let engine = &mut *session;
     configure(engine, &spec, req.think, &req.tools, req.params.max_tokens);
-    req.configure_effort(engine, &spec);
+    req.configure_effort(engine.chat_format(), engine.config_mut(), &spec);
     let c = engine.config_mut();
     c.response_format = req.response_format.clone();
     c.tool_choice = req.tool_choice.clone();
@@ -1021,7 +1021,11 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
 
 /// The request's conversation settings over the model's (`system`, `think`, `max_tokens`).
 fn configure(engine: &mut Engine, spec: &super::ModelSpec, think: Option<bool>, tools: &[ToolSpec], max_tokens: Option<usize>) {
-    let c = engine.config_mut();
+    configure_chat(engine.config_mut(), spec, think, tools, max_tokens)
+}
+
+/// [`configure`] on the settings alone.
+fn configure_chat(c: &mut ChatConfig, spec: &super::ModelSpec, think: Option<bool>, tools: &[ToolSpec], max_tokens: Option<usize>) {
     c.system = match spec.option("system") {
         None | Some("") => SystemPrompt::None,
         Some("default") => SystemPrompt::Default,
@@ -1762,9 +1766,10 @@ pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
 /// whose chat format renders a conversation as a whole: with them the text of the messages
 /// joined says little about the prompt (which past reasoning is kept, the reasoning effort's
 /// line, where a system message stands, which spelled special tokens are text). None for the
-/// other models, and for requests with media (their soft tokens need the encoders run).
+/// other models, and for requests with media (their soft tokens need the encoders run) or that
+/// the chat endpoint would refuse (they are still counted, by the estimate). No session of the
+/// model is taken: the count does not wait for a reply being generated.
 fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
-    // (A request the chat endpoint would refuse is still counted, by the estimate.)
     let Ok(mut req) = ChatRequest::parse(oa) else { return Ok(None) };
     if req.messages.iter().any(|m| !m.media.is_empty()) {
         return Ok(None);
@@ -1773,15 +1778,12 @@ fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
     api.models.check(&req.model, Kind::Chat)?;
     let messages = req.messages(api, &mut TempFiles::default())?;
     let lease = api.models.acquire_chat(&req.model, None)?;
-    let mut session = lease.engine(&messages, None, None)?;
-    let engine = &mut *session;
-    if !engine.whole_conversations() {
-        return Ok(None);
-    }
-    let spec = lease.spec().clone();
-    configure(engine, &spec, req.think, &req.tools, req.params.max_tokens);
-    req.configure_effort(engine, &spec);
-    Ok(engine.chat_prompt_ids(&messages).ok().map(|ids| ids.len()))
+    let (fmt, spec) = (lease.pool.chat_format(), lease.spec().clone());
+    let mut c = ChatConfig::default();
+    configure_chat(&mut c, &spec, req.think, &req.tools, req.params.max_tokens);
+    req.configure_effort(fmt, &mut c, &spec);
+    let ids = crate::engine::conversation_ids(fmt, lease.pool.tokenizer(), &c, &messages);
+    Ok(ids.ok().flatten().map(|ids| ids.len()))
 }
 
 // ---- completions ------------------------------------------------------------------------------

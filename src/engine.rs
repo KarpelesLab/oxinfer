@@ -1549,7 +1549,7 @@ mod coreml_lm;
 
 #[path = "engine_chat.rs"]
 mod conversation;
-pub use conversation::{Message, Role};
+pub use conversation::{Message, Role, conversation_ids};
 
 #[path = "engine_pool.rs"]
 mod pool_slots;

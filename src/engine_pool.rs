@@ -179,6 +179,7 @@ const EXCLUSIVE: &str = "\0exclusive";
 pub struct EnginePool {
     slots: Vec<Slot>,
     tok: Tokenizer,
+    fmt: &'static (dyn crate::chat::ChatFormat + Sync),
     group: Arc<Group>,
     /// [`EnginePool::set_cache_budget`] (`u64::MAX`: none).
     budget: AtomicU64,
@@ -341,6 +342,7 @@ impl EnginePool {
         }
         Self {
             tok: engines[0].tok.clone(),
+            fmt: engines[0].chat_format(),
             slots: engines
                 .into_iter()
                 .map(|e| Slot {
@@ -648,6 +650,11 @@ impl EnginePool {
     /// The model's tokenizer.
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tok
+    }
+
+    /// The model's chat format ([`Engine::chat_format`]).
+    pub fn chat_format(&self) -> &'static (dyn crate::chat::ChatFormat + Sync) {
+        self.fmt
     }
 
     /// Sessions in the pool.
