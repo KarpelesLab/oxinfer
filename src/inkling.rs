@@ -4035,6 +4035,56 @@ mod tests {
         }
     }
 
+    /// The drafter as llama.cpp's GGUF conversions hold it, in the pull request's layout and in
+    /// the merged converter's (`crate::inkling_draft`), drafts as the release's
+    /// `mtp.safetensors` does: the same tokens, and logits that differ by the rounding of the
+    /// folded head alone. The prompt is longer than the windowed layers' reach.
+    #[test]
+    fn gguf_drafts_match_the_release_drafter() {
+        use crate::dspark::{Dspark, DsparkDecoder, DsparkOptions};
+        let m = tiny_model("dgguf", KvCache::F32, false);
+        let dir = std::env::temp_dir().join(format!("oxinfer-ink-tiny-dgguf-{}", std::process::id()));
+        tiny::write_tiny_mtp(&dir, 9, &[0, 2]).unwrap();
+        let ids = tokens(40, 5);
+        let draft = |path: &Path| -> (Vec<f32>, Vec<u32>, Vec<usize>) {
+            let df: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(path, true).unwrap()));
+            let d: &'static Dspark = Box::leak(Box::new(
+                Dspark::load(path, df, m.cfg.hidden_size, m.cfg.vocab_size, Quant::Bf16).unwrap(),
+            ));
+            check_draft(m, d).unwrap();
+            let k = d.cfg.max_draft();
+            let opts = DsparkOptions {
+                draft_tokens: k,
+                device: Some(false),
+                fast_verify: false,
+                fast_draft: false,
+                ..Default::default()
+            };
+            let mut dec = DsparkDecoder::new(m, d, opts);
+            let logits = dec.prefill(&ids, 256);
+            let anchor = crate::sampler::argmax(&logits);
+            let (dl, drafts) = d.draft_logits(m, dec.draft_session_mut(), anchor, k);
+            (dl, drafts, d.cfg.windows.clone())
+        };
+        let (want, want_drafts, want_windows) = draft(&dir.join("mtp.safetensors"));
+        assert_eq!(want_windows, [8, 0, 8]);
+        assert_eq!(want_drafts.len(), 3);
+        for merged in [false, true] {
+            let out = dir.join(if merged { "dspark-tiny-merged.gguf" } else { "dspark-tiny-pr.gguf" });
+            tiny::write_tiny_draft_gguf(&dir, &out, merged).unwrap();
+            let (got, drafts, windows) = draft(&out);
+            assert_eq!(windows, want_windows, "merged {merged}");
+            assert_eq!(drafts, want_drafts, "merged {merged}");
+            assert_eq!(got.len(), want.len(), "merged {merged}");
+            let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(
+                worst < if merged { 0.05 } else { 1e-4 },
+                "merged {merged}: logits differ by {worst}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A session that ran past a checkpoint (further than it can go back otherwise), cut back to
     /// it and fed other tokens gives the logits of a fresh session that ran the same passes up
     /// to it, bit for bit; going back a few positions from there works as before.

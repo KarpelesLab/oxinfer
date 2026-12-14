@@ -2,7 +2,17 @@
 //! its llama.cpp conversion `dspark-Inkling-2-Mini-*.gguf` of `unsloth/Inkling-2-Mini-GGUF`,
 //! GGUF architecture `dflash`), run as a DSpark draft ([`crate::dspark`]). As llama.cpp's
 //! `graph_inkling2` (ggml-org/llama.cpp PR 32218, "Inkling 2 DSpark support", `src/models/
-//! dspark.cpp`; transformers does not have it):
+//! dspark.cpp`; transformers does not have it).
+//!
+//! The GGUF conversion comes in two layouts, both read here ([`GgufLayout`]): the pull
+//! request's (unsloth's first upload, now `dspark-Inkling-2-Mini-Q8_0_Old.gguf`), which keeps
+//! the release's tensors (`dspark_fuse`, `dspark_hidden_out`), and the merged converter's
+//! (`conversion/inkling2.py`: unsloth's and AtomicChat's `dspark-Inkling-2-Mini-Q8_0.gguf`),
+//! which stores the softmaxed mix rows per layer (`blk.N.ctx_mix`, `markov_ctx_mix`), the head's
+//! product with the target's unembedding already made (`markov_w2`, over the tokens alone), a
+//! mask row per slot and the window plus one.
+//!
+//! The drafter:
 //!
 //! - **Context.** For every position the target ran, the residual streams entering four of its
 //!   layer applications (`target_layer_ids` 5, 23, 41 of the 48 of a pass, and 48: the
@@ -95,9 +105,11 @@ impl InkDraftConfig {
         c.check()
     }
 
-    /// A llama.cpp `dflash` GGUF of the drafter (its `dspark_fuse` tensor tells it apart).
+    /// A llama.cpp `dflash` GGUF of the drafter (its `dspark_fuse` or `blk.0.ctx_mix` tensor
+    /// tells it apart, [`GgufLayout::of`]).
     pub fn from_header(h: &crate::gguf::Header) -> Result<Self> {
         use crate::gguf::Value;
+        let merged = GgufLayout::of(|n| h.tensors.iter().any(|t| t.name == n)) == Some(GgufLayout::Merged);
         let get = |k: &str| h.get(&format!("dflash.{k}"));
         let u = |k: &str| match get(k) {
             Some(Value::Array(a)) => a.first().and_then(Value::as_u64).map(|v| v as usize),
@@ -105,7 +117,9 @@ impl InkDraftConfig {
         };
         let need = |k: &str| u(k).with_context(|| format!("Inkling-2 draft GGUF has no dflash.{k}"));
         let n_layers = need("block_count")?;
+        // (The merged converter writes llama.cpp's window, which counts the anchor.)
         let window = u("attention.sliding_window").unwrap_or(0);
+        let window = if merged { window.saturating_sub(1) } else { window };
         let pattern: Vec<bool> = get("attention.sliding_window_pattern")
             .and_then(Value::as_array)
             .map(|a| a.iter().map(|v| matches!(v, Value::Bool(true))).collect())
@@ -192,9 +206,32 @@ impl InkDraftConfig {
     }
 }
 
+/// How a GGUF conversion of the drafter lays out the tensors that are not layers' (see the
+/// module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GgufLayout {
+    /// llama.cpp PR 32218: the release's tensors under GGUF names.
+    Pr,
+    /// The merged converter: mix rows softmaxed and split, `markov_w2` folded.
+    Merged,
+}
+
+impl GgufLayout {
+    /// The layout of a GGUF with these tensors (`has`), if it is the drafter's.
+    pub(crate) fn of(has: impl Fn(&str) -> bool) -> Option<Self> {
+        if has("dspark_fuse.weight") {
+            Some(GgufLayout::Pr)
+        } else if has("blk.0.ctx_mix.weight") && has("markov_ctx_mix.weight") {
+            Some(GgufLayout::Merged)
+        } else {
+            None
+        }
+    }
+}
+
 /// Whether `files` hold the drafter (a GGUF or the release's `mtp.safetensors`).
 pub fn is_ink_draft(files_has: impl Fn(&str) -> bool) -> bool {
-    files_has("dspark_fuse.weight") || files_has("fuse_weight")
+    GgufLayout::of(&files_has).is_some() || files_has("fuse_weight")
 }
 
 /// The release's `mtp.safetensors` beside a checkpoint folder, when its `config.json` describes
@@ -250,7 +287,8 @@ pub struct InkDraft<'a> {
     pub(crate) w1: Table<'a>,
     pub(crate) joint: Lin<'a>,
     pub(crate) joint_b: Vec<f32>,
-    /// `hidden_out` as f32 `[H, rank]`, and its bias.
+    /// `hidden_out` as f32 `[H, rank]`, and its bias (empty when the file holds their product
+    /// with the unembedding instead, which is then in `proj` from the start).
     pub(crate) hid_out: Vec<f32>,
     pub(crate) hid_b: Vec<f32>,
     pub(crate) rank: usize,
@@ -263,8 +301,11 @@ pub struct InkDraft<'a> {
     /// The drafter on the accelerator (see [`InkDraftDevice`]), made on the first draft pass
     /// that runs there.
     gpu: std::sync::OnceLock<Option<Box<dyn InkDraftDevice>>>,
-    /// Rows of `markov_w1` (the padded vocabulary, the rows of the target's LM head).
+    /// Rows of `markov_w1` (the padded vocabulary, or the tokens alone).
     pub(crate) w1_rows: usize,
+    /// Rows of the target's LM head (the padded vocabulary): `markov_w1`'s unless the loader of
+    /// the draft says otherwise ([`crate::dspark::Dspark::load`]).
+    pub(crate) head_rows: usize,
 }
 
 /// The drafter on an accelerator (`crate::metal::inkling_draft`): whole draft passes and context
@@ -312,13 +353,15 @@ impl<'a> InkDraft<'a> {
         };
         let top = |g: &str, hf: &str| if gguf { g.to_string() } else { hf.to_string() };
         let ly = |l: usize, g: &str, hf: &str| if gguf { format!("blk.{l}.{g}") } else { format!("layers.{l}.{hf}") };
+        let merged = gguf && GgufLayout::of(|n| files.has(n)) == Some(GgufLayout::Merged);
+        let ctx_norm = if merged { "ctx_norm.weight" } else { "dflare_norm.weight" };
         let mut layers = Vec::with_capacity(c.n_layers);
         for l in 0..c.n_layers {
             let n = |g: &str, hf: &str| ly(l, g, hf);
             layers.push(InkLayer {
                 attn_norm: vecf(&n("attn_norm.weight", "input_layernorm.weight"), h)?,
                 ffn_norm: vecf(&n("ffn_norm.weight", "post_attention_layernorm.weight"), h)?,
-                ctx_norm: vecf(&n("dflare_norm.weight", "dflare_norm.weight"), h)?,
+                ctx_norm: vecf(&n(ctx_norm, "dflare_norm.weight"), h)?,
                 q: lin(&n("attn_q.weight", "self_attn.q_proj.weight"), qw, h)?,
                 k: lin(&n("attn_k.weight", "self_attn.k_proj.weight"), kw, h)?,
                 v: lin(&n("attn_v.weight", "self_attn.v_proj.weight"), kw, h)?,
@@ -334,40 +377,96 @@ impl<'a> InkDraft<'a> {
             });
         }
         let nt = c.target_layers.len();
-        let fname = top("dspark_fuse.weight", "fuse_weight");
-        shape(&fname, &[c.n_layers + 1, nt])?;
-        let mut fuse = files.f32(&fname)?;
-        for row in fuse.chunks_mut(nt) {
-            softmax_inplace(row);
-        }
+        // The mix rows, softmaxed: per layer, then the head's.
+        let fuse = if merged {
+            let mut fuse = Vec::with_capacity((c.n_layers + 1) * nt);
+            for l in 0..c.n_layers {
+                fuse.extend(vecf(&format!("blk.{l}.ctx_mix.weight"), nt)?);
+            }
+            fuse.extend(vecf("markov_ctx_mix.weight", nt)?);
+            fuse
+        } else {
+            let fname = top("dspark_fuse.weight", "fuse_weight");
+            shape(&fname, &[c.n_layers + 1, nt])?;
+            let mut fuse = files.f32(&fname)?;
+            for row in fuse.chunks_mut(nt) {
+                softmax_inplace(row);
+            }
+            fuse
+        };
         let w1n = top("markov_w1.weight", "markov_head.markov_w1.weight");
         let w1i = files.info(&w1n).with_context(|| format!("Inkling-2 draft: missing tensor {w1n}"))?;
         let (vocab_rows, rank) = match w1i.shape[..] {
             [v, r] => (v, r),
             _ => bail!("Inkling-2 draft: {w1n} has shape {:?}", w1i.shape),
         };
-        let hon = top("dspark_hidden_out.weight", "markov_head.hidden_out.weight");
-        shape(&hon, &[h, rank])?;
-        let hid_out = files.f32(&hon)?;
+        // The head's output: `hidden_out`, which goes through the target's LM head on first
+        // use, or that product as the merged converter made it (`[tokens, rank]` and a bias).
+        let proj = std::sync::OnceLock::new();
+        let (hid_out, hid_b) = if merged {
+            let w2i = files
+                .info("markov_w2.weight")
+                .context("Inkling-2 draft: missing tensor markov_w2.weight")?;
+            let tokens = match w2i.shape[..] {
+                [t, r] if r == rank && t > 0 => t,
+                _ => bail!(
+                    "Inkling-2 draft: markov_w2.weight has shape {:?}, expected [tokens, {rank}]",
+                    w2i.shape
+                ),
+            };
+            let w2 = files.f32("markov_w2.weight")?;
+            let mut w = crate::quant::PageVec::<u16>::zeroed(tokens * rank);
+            for (o, &x) in w.iter_mut().zip(&w2) {
+                *o = half::bf16::from_f32(x).to_bits();
+            }
+            let bias = if files.has("markov_w2.bias") {
+                vecf("markov_w2.bias", tokens)?
+            } else {
+                vec![0f32; tokens]
+            };
+            let _ = proj.set((Lin::bf16_owned(w), bias));
+            (Vec::new(), Vec::new())
+        } else {
+            let hon = top("dspark_hidden_out.weight", "markov_head.hidden_out.weight");
+            shape(&hon, &[h, rank])?;
+            (
+                files.f32(&hon)?,
+                vecf(&top("dspark_hidden_out.bias", "markov_head.hidden_out.bias"), h)?,
+            )
+        };
+        // One mask embedding for every slot (the merged converter copies it per slot).
+        let mask = if merged {
+            let mn = "mask_embd.weight";
+            shape(mn, &[c.block_size - 1, h])?;
+            let rows = files.f32(mn)?;
+            if rows.chunks(h).any(|r| r != &rows[..h]) {
+                bail!("Inkling-2 draft: mask_embd.weight has a different embedding per slot (not supported)");
+            }
+            rows[..h].to_vec()
+        } else {
+            vecf(&top("mask_embd.weight", "mask_embed"), h)?
+        };
+        let rnn_norm = if merged { "markov_ctx_norm.weight" } else { "dspark_norm.weight" };
         Ok(Self {
             layers,
             fuse,
-            rnn_norm: vecf(&top("dspark_norm.weight", "markov_head.dflare_norm.weight"), h)?,
+            rnn_norm: vecf(&top(rnn_norm, "markov_head.dflare_norm.weight"), h)?,
             out_norm: vecf(&top("output_norm.weight", "norm.weight"), h)?,
-            mask: vecf(&top("mask_embd.weight", "mask_embed"), h)?,
+            mask,
             w1: Table::load(files, &w1n, vocab_rows, rank, Quant::Bf16)?,
             joint: lin(&top("joint_proj.weight", "markov_head.rnn_proj.weight"), 3 * rank, 2 * rank + 2 * h)?,
             joint_b: vecf(&top("joint_proj.bias", "markov_head.rnn_proj.bias"), 3 * rank)?,
             hid_out,
-            hid_b: vecf(&top("dspark_hidden_out.bias", "markov_head.hidden_out.bias"), h)?,
+            hid_b,
             rank,
             inv_freq: (0..hd / 2)
                 .map(|i| 1.0 / (c.theta as f32).powf((2 * i) as f32 / hd as f32))
                 .collect(),
-            proj: std::sync::OnceLock::new(),
+            proj,
             device: std::sync::atomic::AtomicBool::new(false),
             gpu: std::sync::OnceLock::new(),
             w1_rows: vocab_rows,
+            head_rows: vocab_rows,
             cfg,
         })
     }
@@ -669,7 +768,7 @@ impl<'a> InkDraft<'a> {
                     };
                     let (proj, cvec) = self.projection(target);
                     let t0 = std::time::Instant::now();
-                    let d = crate::metal::inkling_draft::build(self, head, self.w1_rows, proj, cvec);
+                    let d = crate::metal::inkling_draft::build(self, head, self.head_rows, proj, cvec);
                     if dbg {
                         eprintln!(
                             "[inkling draft: on the device: {} ({:.0} ms)]",
@@ -681,7 +780,7 @@ impl<'a> InkDraft<'a> {
                 }
                 #[cfg(not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")))]
                 {
-                    let _ = (target, self.w1_rows);
+                    let _ = (target, self.head_rows);
                     None
                 }
             })

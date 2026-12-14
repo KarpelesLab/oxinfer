@@ -1331,7 +1331,7 @@ pub fn is_draft(path: &Path) -> bool {
 pub fn load_config(path: &Path) -> Result<DsparkConfig> {
     if crate::gguf::is_gguf(path) {
         let h = crate::gguf::header(path)?;
-        if h.tensors.iter().any(|t| t.name == "dspark_fuse.weight") {
+        if crate::inkling_draft::GgufLayout::of(|n| h.tensors.iter().any(|t| t.name == n)).is_some() {
             return Ok(crate::inkling_draft::InkDraftConfig::from_header(&h)?.dspark());
         }
         return DsparkConfig::from_header(&h);
@@ -1394,8 +1394,10 @@ impl<'a> Dspark<'a> {
             if let Some(l) = cfg.target_layers.last_mut() {
                 *l += 1;
             }
-            let ink = crate::inkling_draft::InkDraft::load(files, icfg, gguf, quant)?;
-            let _ = vocab;
+            let mut ink = crate::inkling_draft::InkDraft::load(files, icfg, gguf, quant)?;
+            // (The target's LM head has a row per entry of its padded vocabulary; the draft's
+            // token table may hold the tokens alone.)
+            ink.head_rows = vocab.max(ink.w1_rows);
             return Ok(Self {
                 dense: None,
                 ds4: None,

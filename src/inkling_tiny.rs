@@ -472,3 +472,134 @@ pub fn write_tiny_mtp(dir: &Path, seed: u64, local: &[usize]) -> Result<()> {
     }
     t.write(&dir.join("mtp.safetensors"))
 }
+
+/// Writes the drafter [`write_tiny_mtp`] added to the checkpoint folder `dir` as the GGUF draft
+/// `out`, as llama.cpp converts the release's (`crate::inkling_draft`): in the layout of its
+/// pull request, or with `merged` in the merged converter's (the mix rows softmaxed and split
+/// per layer, the head's output folded into the target's unembedding over the tokens alone, a
+/// mask row per slot, the window plus one, the target's embedding norm).
+pub fn write_tiny_draft_gguf(dir: &Path, out: &Path, merged: bool) -> Result<()> {
+    use crate::deepseek4::tiny::{Meta, gguf_bytes};
+    use crate::safetensors::ModelFiles;
+    let config: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    let m = &config["mtp_config"];
+    let int = |k: &str| m[k].as_u64().with_context(|| format!("mtp_config.{k}")).map(|v| v as usize);
+    let ints = |k: &str| -> Vec<u32> {
+        m[k].as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_u64().map(|v| v as u32))
+            .collect()
+    };
+    let (h, nl, block) = (int("hidden_size")?, int("num_hidden_layers")?, int("block_size")?);
+    let (local, targets) = (ints("local_layer_ids"), ints("target_layer_ids"));
+    let window = int("sliding_window_size")? + usize::from(merged);
+    let meta: Vec<(&str, Meta)> = vec![
+        ("general.architecture", Meta::Str("dflash")),
+        ("dflash.block_count", Meta::U32(nl as u32)),
+        ("dflash.embedding_length", Meta::U32(h as u32)),
+        ("dflash.feed_forward_length", Meta::U32(int("intermediate_size")? as u32)),
+        ("dflash.attention.head_count", Meta::U32(int("num_attention_heads")? as u32)),
+        ("dflash.attention.head_count_kv", Meta::U32(int("num_key_value_heads")? as u32)),
+        ("dflash.attention.key_length", Meta::U32(int("head_dim")? as u32)),
+        (
+            "dflash.attention.layer_norm_rms_epsilon",
+            Meta::F32(m["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32),
+        ),
+        ("dflash.rope.freq_base", Meta::F32(m["rope_theta"].as_f64().unwrap_or(1e6) as f32)),
+        ("dflash.attention.sliding_window", Meta::U32(window as u32)),
+        (
+            "dflash.attention.sliding_window_pattern",
+            Meta::Bools((0..nl as u32).map(|l| local.contains(&l)).collect()),
+        ),
+        ("dflash.block_size", Meta::U32(block as u32)),
+        ("dflash.target_layers", Meta::U32s(targets.clone())),
+        ("dflash.sample_from_anchor", Meta::Bool(false)),
+        ("dflash.has_markov_context", Meta::Bool(true)),
+    ];
+    let mtp = ModelFiles::open(&dir.join("mtp.safetensors"), true)?;
+    let get = |n: &str| -> Result<(Vec<usize>, Vec<f32>)> {
+        let shape = mtp.info(n).with_context(|| format!("mtp.safetensors: no {n}"))?.shape.clone();
+        Ok((shape, mtp.f32(n)?))
+    };
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let mut put = |name: String, t: (Vec<usize>, Vec<f32>)| tensors.push((name, t.0, t.1));
+    for l in 0..nl {
+        for (hf, g) in [
+            ("input_layernorm.weight", "attn_norm.weight"),
+            ("post_attention_layernorm.weight", "ffn_norm.weight"),
+            ("dflare_norm.weight", if merged { "ctx_norm.weight" } else { "dflare_norm.weight" }),
+            ("self_attn.q_proj.weight", "attn_q.weight"),
+            ("self_attn.k_proj.weight", "attn_k.weight"),
+            ("self_attn.v_proj.weight", "attn_v.weight"),
+            ("self_attn.o_proj.weight", "attn_output.weight"),
+            ("self_attn.k_proj_ctx.weight", "attn_k_ctx.weight"),
+            ("self_attn.v_proj_ctx.weight", "attn_v_ctx.weight"),
+            ("self_attn.q_norm.weight", "attn_q_norm.weight"),
+            ("self_attn.k_norm.weight", "attn_k_norm.weight"),
+            ("self_attn.k_norm_ctx.weight", "attn_k_ctx_norm.weight"),
+            ("mlp.gate_proj.weight", "ffn_gate.weight"),
+            ("mlp.up_proj.weight", "ffn_up.weight"),
+            ("mlp.down_proj.weight", "ffn_down.weight"),
+        ] {
+            put(format!("blk.{l}.{g}"), get(&format!("layers.{l}.{hf}"))?);
+        }
+    }
+    put("output_norm.weight".into(), get("norm.weight")?);
+    put("joint_proj.weight".into(), get("markov_head.rnn_proj.weight")?);
+    put("joint_proj.bias".into(), get("markov_head.rnn_proj.bias")?);
+    let (w1s, w1) = get("markov_head.markov_w1.weight")?;
+    let (fs, fuse) = get("fuse_weight")?;
+    let (_, mask) = get("mask_embed")?;
+    let (hs, hid) = get("markov_head.hidden_out.weight")?;
+    let (_, hid_b) = get("markov_head.hidden_out.bias")?;
+    let rnn_norm = get("markov_head.dflare_norm.weight")?;
+    if !merged {
+        put("markov_w1.weight".into(), (w1s, w1));
+        put("dspark_fuse.weight".into(), (fs, fuse));
+        put("mask_embd.weight".into(), (vec![h], mask));
+        put("dspark_hidden_out.weight".into(), (hs, hid));
+        put("dspark_hidden_out.bias".into(), (vec![h], hid_b));
+        put("dspark_norm.weight".into(), rnn_norm);
+    } else {
+        let (rank, nt) = (w1s[1], fs[1]);
+        put("markov_w1.weight".into(), (vec![UNPADDED, rank], w1[..UNPADDED * rank].to_vec()));
+        for (l, row) in fuse.chunks(nt).enumerate() {
+            let top = row.iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x));
+            let e: Vec<f32> = row.iter().map(|x| (x - top).exp()).collect();
+            let sum: f32 = e.iter().sum();
+            let name = if l < nl {
+                format!("blk.{l}.ctx_mix.weight")
+            } else {
+                "markov_ctx_mix.weight".into()
+            };
+            put(name, (vec![nt], e.iter().map(|x| x / sum).collect()));
+        }
+        put("mask_embd.weight".into(), (vec![block - 1, h], mask.repeat(block - 1)));
+        put("markov_ctx_norm.weight".into(), rnn_norm);
+        // markov_w2 = unembed @ hidden_out and its bias, over the tokens.
+        let model = ModelFiles::open(dir, true)?;
+        let find = |sfx: &str| {
+            model
+                .names()
+                .find(|n| n.ends_with(sfx))
+                .cloned()
+                .with_context(|| format!("the model has no {sfx}"))
+        };
+        let unembed = model.f32(&find("unembed.weight")?)?;
+        let (mut w2, mut b2) = (vec![0f32; UNPADDED * rank], vec![0f32; UNPADDED]);
+        for t in 0..UNPADDED {
+            let u = &unembed[t * h..(t + 1) * h];
+            for (i, &ui) in u.iter().enumerate() {
+                b2[t] += ui * hid_b[i];
+                for r in 0..rank {
+                    w2[t * rank + r] += ui * hid[i * rank + r];
+                }
+            }
+        }
+        put("markov_w2.weight".into(), (vec![UNPADDED, rank], w2));
+        put("markov_w2.bias".into(), (vec![UNPADDED], b2));
+        put("token_embd_norm.weight".into(), (vec![h], model.f32(&find("embed_norm.weight")?)?));
+    }
+    std::fs::write(out, gguf_bytes(&meta, &tensors)).with_context(|| out.display().to_string())
+}
