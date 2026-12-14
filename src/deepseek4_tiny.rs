@@ -117,6 +117,36 @@ impl Tensors {
         self.list.push((name, "F32", shape.to_vec(), bytes));
     }
 
+    /// A matrix of MXFP4 values: random E2M1 codes, exponents that put the values' size near
+    /// that of `scale` times uniform noise. `packed`: as compressed-tensors MXFP4
+    /// (`.weight_packed` / `.weight_scale`, the routed experts of DeepSeek's releases); else the
+    /// same values as floats (`.weight`), which no kernel rounds.
+    fn add_mxfp4(&mut self, base: String, n_out: usize, n_in: usize, scale: f32, packed: bool) {
+        const VALUES: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        assert!(n_in.is_multiple_of(32), "MXFP4 rows are whole blocks of 32");
+        let byte = |r: &mut Rng| ((r.next() + 1.0) * 128.0).min(255.0) as u8;
+        let codes: Vec<u8> = (0..n_out * n_in / 2).map(|_| byte(&mut self.rng)).collect();
+        // (The codes' values have a root mean square of 2.9, the noise's is scale / sqrt(3).)
+        let e = 127 + (scale / 5.0).log2().round() as i32;
+        let exps: Vec<u8> = (0..n_out * n_in / 32)
+            .map(|_| (e + byte(&mut self.rng) as i32 % 3 - 1) as u8)
+            .collect();
+        if packed {
+            self.list
+                .push((format!("{base}.weight_packed"), "U8", vec![n_out, n_in / 2], codes));
+            self.list.push((format!("{base}.weight_scale"), "U8", vec![n_out, n_in / 32], exps));
+            return;
+        }
+        let bytes = (0..n_out * n_in)
+            .flat_map(|i| {
+                let c = (codes[i / 2] >> (4 * (i % 2))) & 0xF;
+                let v = VALUES[(c & 7) as usize] * 2f32.powi(exps[i / 32] as i32 - 127);
+                (if c & 8 != 0 { -v } else { v }).to_le_bytes()
+            })
+            .collect();
+        self.list.push((format!("{base}.weight"), "F32", vec![n_out, n_in], bytes));
+    }
+
     fn write(self, dir: &Path) -> Result<()> {
         let mut head = serde_json::Map::new();
         let mut data = Vec::new();
@@ -165,10 +195,18 @@ fn common_layer(t: &mut Tensors, c: &DeepSeek4Config, p: &str) {
     t.add(format!("{p}attn.attn_sink"), &[nh], 1.0, 0.0);
 }
 
-/// The routed and shared experts of a layer.
-fn experts(t: &mut Tensors, c: &DeepSeek4Config, p: &str) {
+/// The routed and shared experts of a layer (`mxfp4`: the routed ones hold MXFP4 values, packed
+/// or as floats, see [`Tensors::add_mxfp4`]).
+fn experts(t: &mut Tensors, c: &DeepSeek4Config, p: &str, mxfp4: Option<bool>) {
     let (h, ne, mi) = (c.hidden_size, c.n_routed_experts, c.moe_intermediate_size);
-    for e in (0..ne).map(|e| format!("experts.{e}")).chain(["shared_experts".to_string()]) {
+    for e in 0..if mxfp4.is_some() { ne } else { 0 } {
+        let packed = mxfp4 == Some(true);
+        t.add_mxfp4(format!("{p}ffn.experts.{e}.w1"), mi, h, mat(h, 2.0), packed);
+        t.add_mxfp4(format!("{p}ffn.experts.{e}.w3"), mi, h, mat(h, 2.0), packed);
+        t.add_mxfp4(format!("{p}ffn.experts.{e}.w2"), h, mi, mat(mi, 1.0), packed);
+    }
+    let routed = (0..if mxfp4.is_some() { 0 } else { ne }).map(|e| format!("experts.{e}"));
+    for e in routed.chain(["shared_experts".to_string()]) {
         t.add(format!("{p}ffn.{e}.w1.weight"), &[mi, h], mat(h, 2.0), 0.0);
         t.add(format!("{p}ffn.{e}.w3.weight"), &[mi, h], mat(h, 2.0), 0.0);
         t.add(format!("{p}ffn.{e}.w2.weight"), &[h, mi], mat(mi, 1.0), 0.0);
@@ -220,7 +258,7 @@ pub fn write_v4(dir: &Path, over: Value) -> Result<DeepSeek4Config> {
         if l >= c.num_hash_layers {
             t.add(format!("{p}ffn.gate.bias"), &[ne], 0.3, 0.0);
         }
-        experts(&mut t, &c, &p);
+        experts(&mut t, &c, &p, None);
     }
     // The hash layers' experts of each token id (distinct).
     for l in 0..c.num_hash_layers {
@@ -238,7 +276,15 @@ pub fn write_v4(dir: &Path, over: Value) -> Result<DeepSeek4Config> {
 /// Writes the tiny V4.1 model of `v41_json(over)` into `dir` (`config.json`,
 /// `model.safetensors`) and returns its config.
 pub fn write_v41(dir: &Path, over: Value) -> Result<DeepSeek4Config> {
-    write_v41_json(dir, v41_json(over))
+    write_v41_json(dir, v41_json(over), None)
+}
+
+/// [`write_v41`] with routed experts of MXFP4 values. `packed`: as compressed-tensors MXFP4
+/// (`weight_packed` / `weight_scale`, which the loader repacks into ggml's MXFP4 blocks); else
+/// the same values as floats, the reference for the packed model. The hidden and expert sizes
+/// must be multiples of 32.
+pub fn write_v41_mxfp4(dir: &Path, over: Value, packed: bool) -> Result<DeepSeek4Config> {
+    write_v41_json(dir, v41_json(over), Some(packed))
 }
 
 /// The `vision_config` of the tiny V4.1 model with a tower.
@@ -280,7 +326,7 @@ fn vision(t: &mut Tensors, v: &crate::config::Ds41VisionConfig, h: usize) {
 }
 
 /// [`write_v41`] from the whole `config.json` (with a `vision_config`: the tower too).
-fn write_v41_json(dir: &Path, json: Value) -> Result<DeepSeek4Config> {
+fn write_v41_json(dir: &Path, json: Value, mxfp4: Option<bool>) -> Result<DeepSeek4Config> {
     let c = DeepSeek4Config::from_json(json.clone())?;
     let (h, hd, ql, hc, ne) = (c.hidden_size, c.head_dim, c.q_lora_rank, c.hc_mult, c.n_routed_experts);
     let (ni, di, ed) = (c.index_n_heads, c.index_head_dim, c.engram_head_dim);
@@ -324,7 +370,7 @@ fn write_v41_json(dir: &Path, json: Value) -> Result<DeepSeek4Config> {
         t.add(format!("{p}ffn.gate.weight"), &[ne, h], mat(h, 3.0), 0.0);
         t.add(format!("{p}ffn.gate.bias"), &[ne], 0.3, 0.0);
         t.add(format!("{p}ffn.gate.bias_vl"), &[ne], 2.0, 0.0);
-        experts(&mut t, &c, &p);
+        experts(&mut t, &c, &p, mxfp4);
     }
     if let Some(v) = &c.vision_config {
         vision(&mut t, v, h);
@@ -345,7 +391,7 @@ pub fn write_chat_vision(dir: &Path, over: Value) -> Result<DeepSeek4Config> {
     let mut json = v41_json(o);
     json["image_token_id"] = json!(IMAGE_TOKEN);
     json["vision_config"] = vision_json();
-    let c = write_v41_json(dir, json)?;
+    let c = write_v41_json(dir, json, None)?;
     let mut special = SPECIAL.to_vec();
     special.extend(MARKED);
     special.push(crate::deepseek41_vision::IMAGE_PLACEHOLDER);

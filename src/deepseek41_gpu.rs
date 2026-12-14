@@ -621,6 +621,20 @@ mod tests {
         files
     }
 
+    /// [`tiny`] with routed experts of MXFP4 values: packed as DeepSeek releases them, or the
+    /// same values as floats.
+    fn tiny_mxfp4(packed: bool) -> ModelFiles {
+        let dir = std::env::temp_dir().join(format!(
+            "oxinfer-ds41-gpu-test-mxfp4-{}-{:?}-{packed}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        super::super::tiny::write_v41_mxfp4(&dir, over(), packed).unwrap();
+        let files = ModelFiles::open(&dir, true).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        files
+    }
+
     fn over() -> serde_json::Value {
         serde_json::json!({
             "hidden_size": 256, "num_attention_heads": 8, "head_dim": 512, "qk_rope_head_dim": 64,
@@ -696,6 +710,59 @@ mod tests {
         let got = pass_on(&m, &mut gpu, &[tok], true, None, be).unwrap();
         assert!(rel(&got, &want) < 1e-3);
         eprintln!("worst relative logit difference {worst:.2e}");
+    }
+
+    /// MXFP4 routed experts (the release's format) decode on the GPU: the plan takes them, and
+    /// its steps give the logits of the CPU path on a model whose experts hold the same values
+    /// as floats (the CPU's MXFP4 kernels round a short pass's activations to int8, so the CPU
+    /// on the packed model is only close); a pass of several tokens gives the steps' logits bit
+    /// for bit.
+    #[test]
+    fn gpu_decode_mxfp4_experts() {
+        let Some(be) = own_backend() else { return };
+        let (files, float_files) = (tiny_mxfp4(true), tiny_mxfp4(false));
+        let cfg = || super::super::tests::tiny_config(over());
+        let m = DeepSeek4Model::load(cfg(), &files, Quant::Bf16).unwrap();
+        let mf = DeepSeek4Model::load(cfg(), &float_files, Quant::Bf16).unwrap();
+        let mxfp4 = |m: &DeepSeek4Model| {
+            let e = m.layers[0].moe.experts.lins();
+            e.iter()
+                .flatten()
+                .all(|w| matches!(&w.w, crate::model::Weight::Gguf(g) if g.kind == crate::ggml::GgmlType::MXFP4))
+        };
+        assert!(mxfp4(&m) && !mxfp4(&mf), "the experts' formats");
+        assert!(plan(&m, be).is_some(), "the plan declined MXFP4 experts");
+        let v = m.cfg.vocab_size;
+        // (Both from the float model's prefill: the packed model's would carry the rounding.)
+        let mut cpu = prefilled(&mf);
+        let mut gpu = cpu.clone();
+        let rel = |a: &[f32], b: &[f32]| {
+            let d = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            d / b.iter().fold(0f32, |m, x| m.max(x.abs()))
+        };
+        let (mut worst, mut worst_q) = (0f32, 0f32);
+        let mut tok = 5u32;
+        for i in 0..16 {
+            let want = mf.logits(&forward(&mf, &mut cpu, &[tok], &[], &[], &mut Vec::new()), 1);
+            // (The CPU on the packed model, from the GPU session's state: a copy, left behind.)
+            let q = m.logits(&forward(&m, &mut gpu.clone(), &[tok], &[], &[], &mut Vec::new()), 1);
+            let got = pass_on(&m, &mut gpu, &[tok], false, None, be).expect("the GPU step did not run");
+            let r = rel(&got, &want);
+            worst = worst.max(r);
+            worst_q = worst_q.max(rel(&q, &want));
+            assert!(r < 1e-3, "step {i}: logits differ by {r} (relative)");
+            tok = (tok * 5 + 11) % v as u32;
+        }
+        eprintln!("MXFP4 experts: worst relative logit difference {worst:.2e} (the CPU's int8 kernels: {worst_q:.2e})");
+        // Three tokens in one pass against the same three as steps.
+        let toks = [3u32, 14, 8];
+        let mut steps = gpu.clone();
+        let mut want = Vec::new();
+        for &t in &toks {
+            want = pass_on(&m, &mut steps, &[t], false, None, be).unwrap();
+        }
+        let got = pass_on(&m, &mut gpu, &toks, false, None, be).unwrap();
+        assert_eq!(bits(&got[got.len() - v..]), bits(&want), "a pass of 3 tokens");
     }
 
     /// A pass run again from a layer (after experts missed) and a pass in chunks of layers (while
