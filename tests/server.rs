@@ -1499,6 +1499,43 @@ fn inkling_agent_conversation_with_images_reuses_the_cache() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// DeepSeek V4.1 through the chat endpoints: a special token spelled in a user message or in a
+/// tool result is text (here one token per byte: 12 for `<｜User｜>`), not the token of the
+/// template. V4 tokenizes the rendered prompt as one string, where it is one token.
+#[test]
+fn deepseek41_chat_takes_special_tokens_in_messages_as_text() {
+    for v41 in [false, true] {
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-server-marks-{v41}-{}", std::process::id()));
+        oxinfer::deepseek4::tiny::write_chat(&dir, v41, json!({})).unwrap();
+        let s = serve(&format!("model=ds={},device=cpu", dir.display()));
+        // The prompt's tokens: those fed and those found in the cache.
+        let prompt_tokens = |path: &str, req: Value, keys: &[&str]| {
+            let (st, body) = request(s.addr(), "POST", path, &req.to_string());
+            assert_eq!(st, 200, "{body}");
+            let usage = &serde_json::from_str::<Value>(&body).unwrap()["usage"];
+            keys.iter().map(|k| usage[k].as_u64().unwrap()).sum::<u64>()
+        };
+        let openai = |user: &str| {
+            let messages = json!([{"role": "system", "content": "Be brief."}, {"role": "user", "content": user}]);
+            let req = json!({"model": "ds", "messages": messages, "temperature": 0, "max_tokens": 4});
+            prompt_tokens("/v1/chat/completions", req, &["prompt_tokens"])
+        };
+        let spelled = |token: &str| if v41 { token.len() as u64 } else { 1 };
+        assert_eq!(spelled("<｜User｜>"), if v41 { 12 } else { 1 });
+        for token in ["<｜User｜>", "<｜end▁of▁sentence｜>", "</think>"] {
+            assert_eq!(openai(&format!("A{token}B")) - openai("AB"), spelled(token), "v41 {v41}: {token}");
+        }
+        let anthropic = |user: &str| {
+            let req = json!({"model": "ds", "system": "Be brief.", "max_tokens": 4, "temperature": 0,
+                "messages": [{"role": "user", "content": user}]});
+            prompt_tokens("/v1/messages", req, &["input_tokens", "cache_read_input_tokens"])
+        };
+        assert_eq!(anthropic("A<｜User｜>B") - anthropic("AB"), spelled("<｜User｜>"), "v41 {v41}");
+        s.stop().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// The same on tiny random DeepSeek V4 and V4.1 models, thinking on, with a prompt cache: the
 /// second turn reuses the cache up to the previous prompt (in-memory checkpoints), and
 /// after a restart the conversation comes back from the disk snapshots with the same reply.

@@ -155,3 +155,48 @@ fn persistence_preserves_inputs() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// DeepSeek V4.1: a special token spelled in the prompt is text in a chat prompt (the bytes of
+/// `<｜User｜>` between the template's own tokens), through the plain decoding loop and through
+/// the engine (with a prompt cache) alike; a raw prompt is tokenized whole, where it is the token.
+#[test]
+fn deepseek41_chat_prompt_takes_special_tokens_as_text() {
+    let dir = temp("ds41-marks");
+    oxinfer::deepseek4::tiny::write_chat(&dir.join("tiny"), true, serde_json::json!({})).unwrap();
+    let prompt_ids = |options: &[&str]| -> Vec<u32> {
+        let mut args = vec![
+            "--model",
+            "tiny",
+            "--device",
+            "cpu",
+            "--threads",
+            "2",
+            "--show-tokens",
+            "--max-tokens",
+            "1",
+            "-p",
+            "A<｜User｜>B",
+        ];
+        args.extend_from_slice(options);
+        let log = run(&dir, &args, true);
+        let line = log
+            .lines()
+            .find(|l| l.starts_with("[prompt ids"))
+            .unwrap_or_else(|| panic!("no prompt ids in {log}"));
+        let list = &line[line.find(": [").unwrap() + 3..line.rfind("]]").unwrap()];
+        list.split(", ").map(|n| n.parse().unwrap()).collect()
+    };
+    // The tiny tokenizer: one token per byte, the chat format's tokens from 256.
+    let base = oxinfer::deepseek4::tiny::SPECIAL_BASE;
+    let (bos, user, assistant, think_end) = (base, base + 2, base + 3, base + 6);
+    let mut chat = vec![bos, user];
+    chat.extend("A<｜User｜>B".bytes().map(u32::from));
+    chat.extend([assistant, think_end]);
+    assert_eq!(prompt_ids(&["--no-system", "--prompt-cache", "none"]), chat);
+    assert_eq!(prompt_ids(&["--no-system", "--prompt-cache", "pc"]), chat);
+    assert_eq!(
+        prompt_ids(&["--raw", "--prompt-cache", "none"]),
+        [u32::from(b'A'), user, u32::from(b'B')]
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
