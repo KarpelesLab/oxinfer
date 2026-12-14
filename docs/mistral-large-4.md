@@ -190,7 +190,9 @@ output token for token; sampling keeps the target's distribution (standard specu
 sampling). The same `dspark::Target` trait serves the DeepSeek V4 draft and the Qwen / Gemma 4
 ones (see [DSpark drafts for Qwen and Gemma 4](qwen.md#dspark-drafts-for-qwen-and-gemma-4)).
 
-A GGUF model uses the `dspark*.gguf` beside it (its folder or the one above) by default:
+A GGUF model uses the `dspark*.gguf` beside it (its folder or the one above) by default, and
+`--model unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-Q2_K_XL` fetches it with the model (not with
+`--no-draft` / `draft=none`):
 
 ```sh
 M=~/.cache/oxinfer/hub/unsloth--Mistral-Large-4-1T-A52B-GGUF

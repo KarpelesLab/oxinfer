@@ -179,8 +179,13 @@ from DeepSeek's `inference/model.py` (`DSparkBlock`, `forward_spec`) and llama.c
 
 The file is found by its release name too: `*-DSpark.gguf` (or `dspark*.gguf`) in the model's
 folder or the folder above the folder of its parts, as AtomicChat's repository lays them out, and
-is then used by default; `--draft FILE`, `--draft auto` (the file beside the model; nothing is
-fetched), `--no-draft`, `--spec-draft-n-max` (at most 5), `--spec-draft-p-min`, the engine / C
+is then used by default. Nothing has to be placed by hand: `--model org/repo:QUANT` fetches the
+repository's draft with the model, to that place in the cache
+(`AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4` takes `DeepSeek-V4.1-Flash-1214-DSpark.gguf`,
+`unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S` takes `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`),
+unless `--no-draft` / `draft=none`, a draft of your own or a draft already beside the model says
+otherwise; a model given as a path fetches nothing. `--draft FILE`, `--draft auto` (the file
+beside the model, fetched the same way), `--no-draft`, `--spec-draft-n-max` (at most 5), `--spec-draft-p-min`, the engine / C
 options `draft`, `draft_tokens`, `draft_p_min` and the server's model options work as for V4.
 Checkpoints, snapshots and the prompt cache hold the draft's state as for V4
 ([sessions](sessions.md)).

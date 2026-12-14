@@ -130,7 +130,7 @@ cluster load take as the name of a model:
 | Form | Example | What it names |
 |---|---|---|
 | `org/name` | `Qwen/Qwen3.5-0.8B` | a repository on the hub. The files its loader reads are fetched into the cache (`~/.cache/oxinfer/hub/org--name`), not the whole repository. |
-| `org/name:QUANT` | `bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M` | one GGUF file of a repository of GGUF files (as llama.cpp's `-hf`), with its split parts and, for a chat model, the repository's vision projector (`mmproj*.gguf`) when it has one. |
+| `org/name:QUANT` | `bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M` | one GGUF file of a repository of GGUF files (as llama.cpp's `-hf`), with its split parts and, for a chat model, the repository's vision projector (`mmproj*.gguf`) when it has one, and the repository's DSpark draft (`dspark*.gguf`, `*-DSpark.gguf`) when the model decodes with it by default. |
 | `org/name/path/file` | `SulphurAI/Sulphur-3/s3.safetensors` | one file of a repository: a single-file checkpoint. LoRA files are named this way too (`org/name/file.safetensors:STRENGTH`). |
 | a path | `~/models/Qwen3.5-9B`, `model.gguf` | a folder or a GGUF file on this machine; nothing is fetched. A request cannot name a path: list it with `--model` or load it in the GUI. |
 | a preset | `kromoss-dmd2` | a catalog model with LoRAs and settings (`oxinfer --presets`). |
@@ -169,7 +169,7 @@ catalog lists, which are written as they are requested.
 ### Catalog ids with a quant
 
 Every catalog id is what a request takes as it stands. The ones that name a GGUF file, with
-what each fetches (the vision projector comes along with chat models; the `mmproj` option set to `none` leaves it):
+what each fetches (the vision projector comes along with chat models; the `mmproj` option set to `none` leaves it. A DSpark draft the model uses by default comes along too; `draft=none`, a draft of your own or `mtp` leaves it):
 
 | Id to request | What it fetches |
 |---|---|
@@ -196,16 +196,16 @@ what each fetches (the vision projector comes along with chat models; the `mmpro
 | `Scantist/GLM-5.3-SLIM-GGUF:UD-IQ2_M-E192` | `GLM-5.3-UD-IQ2_M-E192-00001-of-00006.gguf` and 5 more parts, 179.9 GB |
 | `unsloth/GLM-5.3-GGUF:UD-IQ1_S` | `UD-IQ1_S/GLM-5.3-UD-IQ1_S-00001-of-00006.gguf` and 5 more parts, 216.7 GB |
 | `ggml-org/Inkling-2-Mini-GGUF:Q8_0` | `Inkling-2-Mini-Q8_0.gguf`, 27.8 GB; with `mmproj-Inkling-2-Mini-BF16.gguf` (0.64 GB) |
-| `unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS` | `Inkling-2-Mini-UD-IQ3_XXS.gguf`, 11.7 GB; with `mmproj-BF16.gguf` (0.64 GB) |
-| `unsloth/Inkling-2-Mini-GGUF:UD-IQ2_XXS` | `Inkling-2-Mini-UD-IQ2_XXS.gguf`, 8.5 GB; with `mmproj-BF16.gguf` (0.64 GB) |
+| `unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS` | `Inkling-2-Mini-UD-IQ3_XXS.gguf`, 11.7 GB; with `mmproj-BF16.gguf` (0.64 GB) and `dspark-Inkling-2-Mini-Q8_0.gguf` (0.50 GB) |
+| `unsloth/Inkling-2-Mini-GGUF:UD-IQ2_XXS` | `Inkling-2-Mini-UD-IQ2_XXS.gguf`, 8.5 GB; with `mmproj-BF16.gguf` (0.64 GB) and `dspark-Inkling-2-Mini-Q8_0.gguf` (0.50 GB) |
 | `AtomicChat/Inkling-2-Mini-Uncensored-GGUF:AD-Q4_K` | `Inkling-2-Mini-Uncensored-AD-Q4_K.gguf`, 16.5 GB; with `mmproj-Inkling-2-Mini-Uncensored-BF16.gguf` (0.64 GB) |
 | `AtomicChat/Inkling-2-Mini-GGUF:AD-IQ2_M` | `Inkling-2-Mini-AD-IQ2_M.gguf`, 8.7 GB; with `mmproj-Inkling-2-Mini-BF16.gguf` (0.64 GB) |
-| `unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S` | `UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf` and 4 more parts, 233.0 GB; with `mmproj-BF16.gguf` (0.97 GB) |
+| `unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S` | `UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf` and 4 more parts, 233.0 GB; with `mmproj-BF16.gguf` (0.97 GB) and `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` (7.98 GB) |
 | `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF:IQ1_M` | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00001-of-00006.gguf` and 5 more parts, 231.3 GB; with `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` (0.97 GB) |
 | `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF:IQ2_XXS` | `IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf` and 5 more parts, 182.7 GB; with `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` (0.97 GB) |
-| `AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4` | `AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf` and 9 more parts, 433.0 GB; with `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` (0.97 GB) |
+| `AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4` | `AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf` and 9 more parts, 433.0 GB; with `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` (0.97 GB) and `DeepSeek-V4.1-Flash-1214-DSpark.gguf` (8.51 GB) |
 | `AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF:IQ1_M` | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00001-of-00004.gguf` and 3 more parts, 120.7 GB |
-| `unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-Q2_K_XL` | `UD-Q2_K_XL/Mistral-Large-4-1T-A52B-UD-Q2_K_XL-00001-of-00009.gguf` and 8 more parts, 378.3 GB; with `mmproj-BF16.gguf` (3.44 GB) |
+| `unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-Q2_K_XL` | `UD-Q2_K_XL/Mistral-Large-4-1T-A52B-UD-Q2_K_XL-00001-of-00009.gguf` and 8 more parts, 378.3 GB; with `mmproj-BF16.gguf` (3.44 GB) and `dspark-Mistral-Large-4-1T-A52B-Q8_0.gguf` (2.25 GB) |
 | `midagedev/Kimi-K3.1-Pro-GGUF:IQ1_S` | `Kimi-K3.1-Pro-IQ1_S-00001-of-00031.gguf` and 30 more parts, 580.3 GB |
 | `KarLexAI/Kimi-K3.1-Pro-GGUF:KLX-IQ1_S` | `KLX-IQ1_S/Kimi-K3.1-Pro-KLX-IQ1_S-00001-of-00014.gguf` and 13 more parts, 592.7 GB; with `mmproj-BF16.gguf` (0.90 GB) |
 | `DevQuasar/moonshotai.Kimi-K3.1-Pro-GGUF:MXFP4_MOE` | `MXFP4_MOE/moonshotai.Kimi-K3.1-Pro-MXFP4_MOE-00001-of-00033.gguf` and 32 more parts, 1508.9 GB; with `mmproj-moonshotai.Kimi-K3.1-Pro-BF16.gguf` (0.90 GB) |
