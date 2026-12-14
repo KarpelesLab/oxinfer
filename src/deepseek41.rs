@@ -1,4 +1,4 @@
-//! DeepSeek V4.1 (`deepseek_v41`: DeepSeek-V4.1-Flash and -1017, 40 layers of 5120) on the
+//! DeepSeek V4.1 (`deepseek_v41`: DeepSeek-V4.1-Flash, -1017 and -1214, 40 layers of 5120) on the
 //! DeepSeek V4 model of the parent module, as DeepSeek's own inference code (`inference/model.py`
 //! and `engram.py` of the checkpoint). What changes from V4:
 //!

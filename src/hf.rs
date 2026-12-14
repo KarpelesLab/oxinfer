@@ -2098,6 +2098,17 @@ mod tests {
                 "../DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf".to_string()
             )]
         );
+        // AtomicChat's 1214 builds: every part in the build's folder, the table among them; the
+        // DSpark draft and the projector at the top level are not parts.
+        let pre = "AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4";
+        let mut names: Vec<String> = (1..=10).map(|i| format!("{pre}-{i:05}-of-00010.gguf")).collect();
+        names.push("DeepSeek-V4.1-Flash-1214-DSpark.gguf".into());
+        names.push("mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf".into());
+        let list = listing_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let (name, parts) = gguf_parts("r/x", "AD-MXFP4", &list, None).unwrap();
+        assert_eq!(name, format!("{pre}-00001-of-00010.gguf"));
+        assert_eq!(parts, names[..10]);
+        assert!(shared_part_links(&name, &parts).is_empty());
         // Every part listed: nothing replaced, nothing linked.
         let list = listing_of(&["x-Q4-00001-of-00002.gguf", "x-Q4-00002-of-00002.gguf", "Engram.gguf"]);
         let (name, parts) = gguf_parts("r/x", "Q4", &list, None).unwrap();

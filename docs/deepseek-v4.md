@@ -157,7 +157,7 @@ tried (its smallest GGUFs are far beyond this machine's free disk).
 
 ## DeepSeek V4.1 Flash
 
-`deepseek-ai/DeepSeek-V4.1-Flash` and `-1017` (`deepseek_v41`; 40 layers of 5120, 384 experts of
+`deepseek-ai/DeepSeek-V4.1-Flash`, `-1017` and `-1214` (`deepseek_v41`; 40 layers of 5120, 384 experts of
 which 6 per token, 510 GB as FP8 with FP4 experts, 197 GB of that two engram tables) run on the
 DeepSeek V4 code (`deepseek41.rs`, a submodule of `deepseek4.rs`), as DeepSeek's own
 `inference/model.py` and `engram.py`. Text only: the vision tower is not implemented. It was
@@ -254,11 +254,26 @@ AtomicChat's IQ1_M (with the 518 KB of its hash buffers fetched, which equal the
 header values); the tokenizer rebuilt from the GGUF metadata gives the ids of the official
 `tokenizer.json` on two test texts (special tokens, accents, CJK, code).
 
+`-1214` (14 December 2026) is `-1017` with new weights: the same `config.json`, `inference/`
+code, tokenizer and tensor names (the index lists the vision tower elsewhere), and an encoder
+that renders the same text (its five test conversations are byte-identical). What its encoder
+adds is a tokenization rule, `tokenize_prompt`: the spelling of a special token inside a user
+message or a tool result is encoded as ordinary text, and only the template's own tokens (and
+the eight grounding tags of a past reply) keep their ids. That rule is not applied here: a
+rendered prompt is tokenized whole, as for every other model, so `<｜User｜>` typed in a message
+still becomes the token. Prompts without such spellings get the reference's ids. On the one
+GGUF so far, AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF AD-MXFP4 (433 GB in ten parts, llama.cpp's
+layout with the table as a part of the folder, the release's MXFP4 experts), the loader maps
+all 1043 tensors (headers only, as above); it was not run on the weights. Its DSpark draft
+(`DeepSeek-V4.1-Flash-1214-DSpark.gguf`) is not used: no DSpark for V4.1 yet.
+
 ```sh
 # every part in one folder (233 GB with the engram tables)
 ./target/release/oxinfer --model unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S -p "Why is the sky blue?"
 # ISTA-DASLab: the parts and the engram file (231 GB), as run below
 ./target/release/oxinfer --model ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF:IQ1_M --think -p "..."
+# the 1214 snapshot, with the release's MXFP4 experts (433 GB)
+./target/release/oxinfer --model AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4 -p "Why is the sky blue?"
 # AtomicChat: its parts and ISTA-DASLab's DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf beside them, then
 ./target/release/oxinfer --model DIR/FIRST-PART.gguf -p "..."
 ```

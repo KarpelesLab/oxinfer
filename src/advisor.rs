@@ -756,6 +756,12 @@ pub const CATALOG: &[Model] = &[
     .fixed(Format::GgufLow, "GGUF IQ1_M")
     .moe()
     .note("supported, untested; needs DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf (111 GB) of ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF beside it"),
+    // The 1214 snapshot: 1017's architecture, tensors and tokenizer with new weights. The one
+    // GGUF so far keeps the release's MXFP4 experts (its engram table is a part of the folder).
+    Model::new("AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4", Kind::Chat, 748.0, 433.0, AGENT)
+        .fixed(Format::GgufQ4, "GGUF AD-MXFP4")
+        .moe()
+        .note("supported, untested: the loader maps every tensor (headers only), not run on the weights; MXFP4 experts; text only"),
     Model::new(
         "unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-Q2_K_XL",
         Kind::Chat,
