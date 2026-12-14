@@ -720,8 +720,10 @@ pub const CATALOG: &[Model] = &[
     // agreement with DeepSeek's code is measured on tiny checkpoints). Sizes with the 111 GB of
     // engram tables (IQ4_NL), which every conversion needs. Images where the repository has
     // the vision tower as an mmproj file (0.97 GB, fetched with the model): the tower alone
-    // matches DeepSeek's code on the released 1214 weights, no image was run with a real
-    // language model.
+    // matches DeepSeek's code on the released weights of both snapshots (the mmproj files of
+    // unsloth, ISTA-DASLab, ggml-org and AtomicChat, on the CPU and on CUDA), no image was run
+    // with a real language model. The tokenizer in each build's header gives the official
+    // one's ids (docs/deepseek-v4.md).
     Model::new(
         "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S",
         Kind::Chat,
@@ -731,7 +733,7 @@ pub const CATALOG: &[Model] = &[
     )
     .fixed(Format::GgufLow, "GGUF UD-IQ1_S")
     .moe()
-    .note("supported, untested; 111 GB of it engram tables read a few rows a token; image input from its mmproj file, untested on these weights"),
+    .note("supported, untested; 111 GB of it engram tables read a few rows a token; image input from its mmproj file (the tower alone matches DeepSeek's code), not run on these weights"),
     // The smallest complete V4.1 checkpoint (120.7 GB of backbone + the 110.6 GB engram file,
     // which `org/repo:IQ1_M` fetches as the build's sixth part): run on the real weights.
     Model::new(
@@ -744,7 +746,7 @@ pub const CATALOG: &[Model] = &[
     .fixed(Format::GgufLow, "GGUF IQ1_M")
     .speed(7.18, 40)
     .moe()
-    .note("tested: same greedy tokens and perplexity as llama.cpp on the same file; streamed (5.4 GB resident); image input from its mmproj file, not run on these weights"),
+    .note("tested: same greedy tokens and perplexity as llama.cpp on the same file; streamed (5.4 GB resident); image input from its mmproj file (the tower alone matches DeepSeek's code), not run on these weights"),
     Model::new(
         "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF:IQ2_XXS",
         Kind::Chat,

@@ -72,7 +72,8 @@ fn main() -> Result<()> {
     } else {
         oxinfer::platform::DevicePref::Auto
     };
-    oxinfer::gpu::init(&oxinfer::platform::detect(), dev)?;
+    let gpu = oxinfer::gpu::init(&oxinfer::platform::detect(), dev)?;
+    println!("device: {}", gpu.map_or("cpu", |g| g.name()));
     let t0 = std::time::Instant::now();
     let (cfg, files) = if oxinfer::gguf::is_gguf(&model) {
         (dv::from_mmproj(&model)?, dv::open_mmproj(&model)?)

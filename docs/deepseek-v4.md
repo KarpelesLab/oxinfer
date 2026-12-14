@@ -343,6 +343,29 @@ AtomicChat's IQ1_M (with the 518 KB of its hash buffers fetched, which equal the
 header values); the tokenizer rebuilt from the GGUF metadata gives the ids of the official
 `tokenizer.json` on two test texts (special tokens, accents, CJK, code).
 
+The tokenizer of the `-1017` GGUF builds against the official one, from their headers (the
+5.8 MB first part of a split build, which holds no tensor; the first 24 MB of the other two):
+unsloth's `UD-IQ1_S` and `UD-Q4_K_XL` and its `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`,
+ISTA-DASLab's GSQ-RCO `IQ1_M` and GSQ-RCO-Coder `IQ2_XXS`, AtomicChat's Uncensored `IQ1_M`
+and ggml-org's `Q2_K`. All seven hold the 129280 tokens and the 127741 merges of
+`tokenizer.json` in its order, `gpt2` with the `joyai-llm` split, BOS 0, EOS and padding 1,
+`add_bos_token` and `add_eos_token` false, as `tokenizer_config.json` says. The token types
+are the same in the seven and are not the official flags: 1278 control and 5 user-defined
+tokens (`<think>`, `</think>`, `｜DSML｜`, `<dsml:`, `</dsml:`), where `tokenizer.json` has
+1229 special and 54 other added tokens; the 49 between (`<｜User｜>`, `<｜Assistant｜>`,
+`<｜deepseek_image｜>`, the V3 tool markers, ...) are control tokens in a GGUF. That changes no
+id: a token's type only decides whether a decode that skips special tokens shows it, which
+the engine, the CLI and the servers do not do (the browser build does). With the tokenizer
+rebuilt from each header as the loader rebuilds it, the fixture's 75 prompts give the same
+16332 ids (`deepseek41_tokens_match_encoder_real_tokenizer`), and 5116 other texts (578790
+tokens: the lines of five files of this repository, mixed scripts, and each of the 1283 added
+tokens spelled three times in a sentence) the same ids as `tokenizer.json` whole, as literal
+text and with the post-processor, and the same text back; each of the 129280 ids decodes alike.
+The chat templates differ: ggml-org's is the official one of `-1017` byte for byte, unsloth's
+(17564 characters), ISTA-DASLab's (18401), AtomicChat's (7387) and the one in unsloth's draft
+(18390) are their own. None is read: a V4.1 prompt is `chat::DeepSeek41Chat`'s, checked against
+the checkpoint's encoder (below).
+
 `-1214` (14 December 2026) is `-1017` with new weights: the same `config.json`, `inference/`
 code, tokenizer and tensor names (the index lists the vision tower elsewhere), and an encoder
 that renders the same text (its five test conversations are byte-identical). What its encoder
@@ -488,10 +511,10 @@ attention itself (64-wide heads) is float32 either way. The tiny checkpoint with
 file there, default device, before this change: prefill 5.1e-3 / 3.2e-7 (300/300), decode
 6.3e-5 / 2.8e-11 (16/16).
 
-The projector files of `-1017` load too, by their headers (sparse files, no tensor data):
-ggml-org's `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` and `-Q8_0.gguf`, unsloth's
-`mmproj-BF16.gguf` and `mmproj-F16.gguf` (298 tensors each, the same settings). Those four
-were not run.
+The projector files of `-1017` load too: ggml-org's
+`mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` and `-Q8_0.gguf`, unsloth's `mmproj-BF16.gguf`
+and `mmproj-F16.gguf`, ISTA-DASLab's BF16 one (298 tensors each, the same settings), and run
+against the reference (the two tables below).
 
 The tower of `-1017` is other weights than the one of `-1214` (the same 266 tensors and
 `vision.py`; the bytes differ). Against DeepSeek's code on the official `-1017` tensors, the
@@ -512,6 +535,35 @@ two rows (2.4e-4, 2.8e-4, on `carrots.jpeg`) are float32 rounding that some posi
 amplify: on `-1214`, PyTorch's own float32 and float64 runs differ by up to 6.5e-5 on a
 generated 3000x2000 picture, where oxinfer is 2.9e-4 from the float32 run and 2.5e-4 from the
 float64 one (relative L2 5.9e-5; 1.8e-5 at most on the other seven pictures).
+
+On a DGX Spark (GB10, aarch64 Linux), the CPU and CUDA (`device: cuda (sm_121)`; the tower's
+products exact there too, `gpu::exact_here`), against DeepSeek's code run on that machine
+(PyTorch 2.15 float32 on its CPU, the official tensors of each snapshot fetched by byte
+ranges), the same eight pictures; the patches are the reference's bit for bit in every run:
+
+| tower | device | max abs error | relative L2 | a position's cosine, at least |
+|---|---|---|---|---|
+| `-1017` official safetensors | CPU | 5.5e-6 to 3.2e-4 | 4.0e-6 to 9.0e-5 | 0.9999973 |
+| | CUDA | 4.8e-6 to 3.8e-4 | 4.4e-6 to 1.1e-4 | 0.9999964 |
+| ggml-org's `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` and unsloth's `mmproj-BF16.gguf` (the same errors to the digit) | CPU | 4.2e-6 to 3.7e-4 | 3.8e-6 to 1.0e-4 | 0.9999966 |
+| | CUDA | 6.4e-6 to 3.7e-4 | 4.8e-6 to 1.1e-4 | 0.9999966 |
+| unsloth's `mmproj-F16.gguf` | CPU | 5.1e-6 to 3.6e-4 | 4.0e-6 to 9.9e-5 | 0.9999968 |
+| | CUDA | 3.3e-6 to 3.4e-4 | 4.2e-6 to 1.0e-4 | 0.9999970 |
+| `-1214` official safetensors | CPU | 3.5e-6 to 3.1e-4 | 3.9e-6 to 7.2e-5 | 0.9999984 |
+| | CUDA | 3.5e-6 to 4.4e-4 | 4.2e-6 to 1.0e-4 | 0.9999967 |
+| AtomicChat's `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` | CPU | 3.6e-6 to 3.3e-4 | 3.4e-6 to 7.7e-5 | 0.9999981 |
+| | CUDA | 3.7e-6 to 4.2e-4 | 4.3e-6 to 9.8e-5 | 0.9999970 |
+
+An image's cosine with the reference is 0.99999999 at least in all of them. The largest
+errors are again one picture's (`carrots.jpeg` on `-1017`, the 3000x2000 one on `-1214`); the
+others stay under 1.5e-4. An image took 1.4 to 5.7 s on the CPU's 20 cores (17.7 to 18.9 s
+for the 3000x2000 one) and 0.5 to 4.7 s with CUDA (13.2 to 13.6 s).
+The tiny tower there, against DeepSeek's code on the folder the unit test writes
+(`OXINFER_DS41_VISION_DUMP`, three pictures): max abs error 4.9e-6 to 1.4e-5 (relative L2
+5.4e-7 to 1.5e-6) with the CPU and the same figures with CUDA installed, so products of its
+size (16 wide) gave the CPU's values; the tower's five unit tests pass on that machine, and
+the tiny checkpoint with a picture (`--image`, 34 positions) gives the same 269 prompt ids and
+the same 24 greedy tokens with `--device cpu` and `--device cuda`.
 
 File decoding is oxinfer's own, not Pillow's. JPEG files are decoded as libjpeg does by
 default (`media.rs`, oxideav-mjpeg's `DecodeOptions::libjpeg_compatible`: the accurate integer
@@ -560,7 +612,21 @@ picture (one `-p`, and text, image, text) and without. The web UI's
 chat view sends a picture as a data URL in an `image_url` part before the text, streamed with
 usage and progress events: a server test sends that request and the next turn's (the same
 prompt, reply and token counts as without streaming; the second turn reuses the first's
-cache). The page itself (choosing a file, the request it builds in a browser) was not run.
+cache). The page itself in a browser (headless Chromium 1243 driven with Playwright, a server
+on the tiny checkpoint with its tower, CPU): a message, a message with thinking on, one with
+a PNG chosen in the file input and one with two of them in a new conversation. The four
+requests are the ones described (`image_url` data URLs before the text, `reasoning_effort`
+`none` or `medium`, the tools, `stream_options` with usage and progress), the server decodes
+the pictures (48x32 and 40x40: 30 and 32 positions), each reply renders with the picture's
+thumbnail in the user's message and the reasoning in its folded block, and the page logs no
+error (the stream's request ends as cancelled once `[DONE]` is read). Two things were wrong
+and are fixed: the page sent a past reply back without its `reasoning_content`, which V4.1
+keeps in the prompt after the last user message and everywhere with tools (so the reasoning
+before a tool call was missing from the next request); and a reply
+that ended inside its reasoning kept the label "Thinking…". The tool round was driven with
+mocked streams (reasoning, a `get_datetime` call, then a reply): the second request carries
+the first reply's `reasoning_content` and `tool_calls` and the tool's result, and the server
+takes that request for the tiny checkpoint.
 
 Not run: an image with the real language model.
 
