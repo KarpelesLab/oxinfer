@@ -3,6 +3,7 @@
 use super::media::{TempFiles, random_seed, to_file};
 use super::registry::{Kind, Loaded, OnStage, Stage};
 use super::{Api, ApiError, ApiResponse, ApiResult, Output, Sink, now};
+use crate::chat::ReasoningEffort;
 use crate::constrain::Vocab;
 use crate::engine::{
     Attachments, Engine, Flow, Message, Reply, ResponseFormat, Role, SamplingParams, StopReason, SystemPrompt, TokenLogprob, ToolChoice,
@@ -30,6 +31,11 @@ struct InMessage {
     tool_calls: Vec<(String, ToolCall)>,
     /// Tool messages: the name of the tool, from the call they answer.
     name: Option<String>,
+    /// Assistant messages: the reasoning sent back with the reply (`reasoning_content`).
+    reasoning: Option<String>,
+    /// Tool messages: the index of the call they answer in the assistant message before them
+    /// (by `tool_call_id`).
+    call: Option<usize>,
 }
 
 /// Sampling and length settings a request may set (unset: the model's defaults).
@@ -71,7 +77,41 @@ struct ChatRequest {
     tool_choice: ToolChoice,
     response_format: ResponseFormat,
     think: Option<bool>,
+    /// `reasoning_effort`, for the chat formats that write one (DeepSeek V4 / V4.1).
+    effort: Option<ReasoningEffort>,
+    /// `think` is only the `"minimal"` of `reasoning_effort`: little reasoning for a format
+    /// that writes an effort, none for the others.
+    minimal: bool,
+    /// The declared tools whose namespace came apart from their name (`"namespace"`): calls of
+    /// them are returned the same way.
+    namespaced: Vec<String>,
     params: Gen,
+}
+
+/// A tool's name with its namespace, `NAMESPACE::NAME`, as DeepSeek V4.1's encoder qualifies it
+/// (`_split_tool_name`): the namespace is `namespace` (a string, or an object with a `name`)
+/// or already in the name.
+fn qualified_name(name: &str, namespace: Option<&Value>) -> Result<String, String> {
+    let ns = match namespace {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(o) => Some(o.get("name").and_then(Value::as_str).ok_or("a tool namespace has no name")?),
+    };
+    let (ns, bare) = match name.split_once("::") {
+        Some((prefix, _)) if ns.is_some_and(|n| n != prefix) => {
+            return Err(format!("conflicting tool namespaces: {} and {prefix}", ns.unwrap_or_default()));
+        }
+        Some((prefix, bare)) => (Some(prefix), bare),
+        None => (ns, name),
+    };
+    if bare.contains("::") {
+        return Err(format!("a tool name must not contain \"::\": {bare}"));
+    }
+    match ns {
+        Some(n) if n.contains("::") => Err(format!("a tool namespace must not contain \"::\": {n}")),
+        Some(n) => Ok(format!("{n}::{bare}")),
+        None => Ok(bare.to_string()),
+    }
 }
 
 fn num(v: &Value, k: &'static str) -> ApiResult<Option<f64>> {
@@ -282,9 +322,15 @@ fn content(v: &Value, role: Role) -> ApiResult<(String, Vec<MediaPart>)> {
 
 /// Tool definitions (`[{"type": "function", "function": {...}}]`), as `tool_choice` allows, and
 /// whether a call is forced (the parameter schemas of the tools it may be are then checked).
-fn tools(v: &Value) -> ApiResult<(Vec<ToolSpec>, ToolChoice)> {
+///
+/// A tool may be in a namespace (`"namespace"` beside `"function"` or in it: a string, or
+/// `{"name": ..., "description": ...}`): it is declared as `NAMESPACE::NAME`, the namespace's
+/// description in front of its own, as DeepSeek V4.1's encoder writes it; such names are also
+/// returned (`.2`).
+fn tools(v: &Value) -> ApiResult<(Vec<ToolSpec>, ToolChoice, Vec<String>)> {
     let bad = |m: String| ApiError::bad(m).param("tools");
     let mut out = Vec::new();
+    let mut namespaced = Vec::new();
     if let Some(list) = v.get("tools").filter(|t| !t.is_null()) {
         for t in list.as_array().ok_or_else(|| bad("tools must be an array".into()))? {
             if t.get("type").and_then(Value::as_str).unwrap_or("function") != "function" {
@@ -295,9 +341,22 @@ fn tools(v: &Value) -> ApiResult<(Vec<ToolSpec>, ToolChoice)> {
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("a tool has no name".into()))?;
+            let ns = t.get("namespace").filter(|n| !n.is_null()).or_else(|| f.get("namespace"));
+            let name = qualified_name(name, ns).map_err(&bad)?;
+            let mut description = f.get("description").and_then(Value::as_str).unwrap_or_default().to_string();
+            if let Some(d) = ns
+                .and_then(|n| n.get("description"))
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+            {
+                description = format!("{d}\n{description}");
+            }
+            if ns.is_some_and(|n| !n.is_null()) {
+                namespaced.push(name.clone());
+            }
             out.push(ToolSpec {
-                name: name.to_string(),
-                description: f.get("description").and_then(Value::as_str).unwrap_or_default().to_string(),
+                name,
+                description,
                 parameters: f
                     .get("parameters")
                     .cloned()
@@ -326,7 +385,12 @@ fn tools(v: &Value) -> ApiResult<(Vec<ToolSpec>, ToolChoice)> {
             let name = o.pointer("/function/name").and_then(Value::as_str).ok_or_else(|| {
                 ApiError::bad("tool_choice: expected {\"type\": \"function\", \"function\": {\"name\": ...}}").param("tool_choice")
             })?;
-            out.retain(|t| t.name == name);
+            let ns = o
+                .get("namespace")
+                .filter(|n| !n.is_null())
+                .or_else(|| o.pointer("/function/namespace"));
+            let name = &qualified_name(name, ns).map_err(|e| ApiError::bad(e).param("tool_choice"))?;
+            out.retain(|t| &t.name == name);
             if out.is_empty() {
                 return Err(ApiError::bad(format!("tool_choice names {name:?}, which is not in tools")).param("tool_choice"));
             }
@@ -338,7 +402,8 @@ fn tools(v: &Value) -> ApiResult<(Vec<ToolSpec>, ToolChoice)> {
             crate::constrain::check_tool(t).map_err(|e| ApiError::bad(format!("{e:#}")).param("tools"))?;
         }
     }
-    Ok((out, choice))
+    namespaced.retain(|n| out.iter().any(|t| &t.name == n));
+    Ok((out, choice, namespaced))
 }
 
 impl ChatRequest {
@@ -366,7 +431,9 @@ impl ChatRequest {
                     .ok_or_else(|| ApiError::bad("tool_calls must be an array").param("messages"))?
                 {
                     let f = c.get("function").unwrap_or(c);
-                    let name = f.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let name = f.get("name").and_then(Value::as_str).unwrap_or_default();
+                    let ns = c.get("namespace").filter(|n| !n.is_null()).or_else(|| f.get("namespace"));
+                    let name = qualified_name(name, ns).map_err(|e| ApiError::bad(e).param("messages"))?;
                     let arguments = match f.get("arguments") {
                         Some(Value::String(s)) if s.trim().is_empty() => Map::new(),
                         Some(Value::String(s)) => match serde_json::from_str(s) {
@@ -380,6 +447,21 @@ impl ChatRequest {
                     calls.push((id, ToolCall { name, arguments }));
                 }
             }
+            // The reasoning a client sends back with a reply (`reasoning` is OpenRouter's name).
+            let reasoning = (role == Role::Assistant)
+                .then(|| m.get("reasoning_content").or_else(|| m.get("reasoning")).and_then(Value::as_str))
+                .flatten()
+                .filter(|r| !r.is_empty())
+                .map(str::to_string);
+            // Which call of the round's reply a tool message answers.
+            let call = (role == Role::Tool)
+                .then(|| m.get("tool_call_id").and_then(Value::as_str))
+                .flatten()
+                .filter(|id| !id.is_empty())
+                .and_then(|id| {
+                    let reply = messages.iter().rev().find(|p| p.role == Role::Assistant)?;
+                    reply.tool_calls.iter().position(|(cid, _)| cid == id)
+                });
             let name = if role == Role::Tool {
                 let id = m.get("tool_call_id").and_then(Value::as_str);
                 // The call this answers, by id (else by order in the message's handler).
@@ -401,14 +483,33 @@ impl ChatRequest {
                 media,
                 tool_calls: calls,
                 name,
+                reasoning,
+                call,
             });
         }
-        let effort = string(v, "reasoning_effort")?;
-        let think = boolean(v, "think")?
+        // `reasoning_effort`: OpenAI's names, DeepSeek's (`max`) or a budget from 1 to 100.
+        let budget = match v.get("reasoning_effort") {
+            Some(Value::Number(n)) => Some(
+                n.as_u64()
+                    .filter(|b| (1..=100).contains(b))
+                    .ok_or_else(|| ApiError::bad("reasoning_effort must be a name or a number from 1 to 100").param("reasoning_effort"))?,
+            ),
+            _ => None,
+        };
+        let effort = if budget.is_some() { None } else { string(v, "reasoning_effort")? };
+        let explicit = boolean(v, "think")?
             .or(boolean(v, "enable_thinking")?)
-            .or(v.pointer("/chat_template_kwargs/enable_thinking").and_then(Value::as_bool))
-            .or(effort.map(|e| !matches!(e, "none" | "minimal")));
-        let (tools, tool_choice) = tools(v)?;
+            .or(v.pointer("/chat_template_kwargs/enable_thinking").and_then(Value::as_bool));
+        let think = explicit
+            .or(effort.map(|e| !matches!(e, "none" | "minimal")))
+            .or(budget.map(|_| true));
+        let minimal = explicit.is_none() && effort == Some("minimal");
+        // (A name no format knows is not an error: it only says to reason.)
+        let effort = match budget {
+            Some(b) => Some(ReasoningEffort::Budget(b as u8)),
+            None => effort.and_then(|e| e.parse().ok()),
+        };
+        let (tools, tool_choice, namespaced) = tools(v)?;
         let response_format = match v.get("response_format") {
             None | Some(Value::Null) => ResponseFormat::Text,
             Some(f) => ResponseFormat::from_json(f).map_err(|e| ApiError::bad(format!("{e:#}")).param("response_format"))?,
@@ -423,6 +524,9 @@ impl ChatRequest {
             tool_choice,
             response_format,
             think,
+            effort,
+            minimal,
+            namespaced,
             params: Gen::parse(v, 8)?,
         })
     }
@@ -433,6 +537,20 @@ impl ChatRequest {
         (self.model, self.profile) = super::learn::resolve(api, &self.name)?;
         self.session = super::learn::session_name(session);
         Ok(self)
+    }
+
+    /// The reasoning effort for a chat format that writes one: the request's, else the model's
+    /// `reasoning_effort` option. For such a format `"minimal"` is little reasoning (a budget of
+    /// 50, as DeepSeek V4.1's template maps it) where it is none for the others.
+    fn configure_effort(&self, engine: &mut Engine, spec: &super::ModelSpec) {
+        if !engine.chat_format().takes_reasoning_effort() {
+            return;
+        }
+        let c = engine.config_mut();
+        c.reasoning_effort = self.effort.or_else(|| spec.option("reasoning_effort").and_then(|e| e.parse().ok()));
+        if self.minimal {
+            c.think = true;
+        }
     }
 
     fn messages(&self, api: &Api, temp: &mut TempFiles) -> ApiResult<Vec<Message>> {
@@ -455,6 +573,8 @@ impl ChatRequest {
                 let mut msg = Message::new(m.role, m.text.clone()).with_media(a);
                 msg.tool_calls = m.tool_calls.iter().map(|(_, c)| c.clone()).collect();
                 msg.name = m.name.clone();
+                msg.reasoning = m.reasoning.clone();
+                msg.call = m.call;
                 Ok(msg)
             })
             .collect()
@@ -810,6 +930,7 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
     let spec = lease.spec().clone();
     let engine = &mut *session;
     configure(engine, &spec, req.think, &req.tools, req.params.max_tokens);
+    req.configure_effort(engine, &spec);
     let c = engine.config_mut();
     c.response_format = req.response_format.clone();
     c.tool_choice = req.tool_choice.clone();
@@ -913,17 +1034,23 @@ fn configure(engine: &mut Engine, spec: &super::ModelSpec, think: Option<bool>, 
         .unwrap_or(4096);
 }
 
-fn tool_calls_json(api: &Api, calls: &[ToolCall], indexed: bool) -> Value {
+/// `namespaced`: the names declared with a namespace apart (`NAMESPACE::NAME`), whose calls are
+/// returned as their bare name and a `"namespace"`, as DeepSeek's `tool_calls_to_openai_format`.
+fn tool_calls_json(api: &Api, calls: &[ToolCall], indexed: bool, namespaced: &[String]) -> Value {
     Value::Array(
         calls
             .iter()
             .enumerate()
             .map(|(i, c)| {
+                let split = c.name.split_once("::").filter(|_| namespaced.contains(&c.name));
                 let mut v = json!({
                     "id": api.new_id("call_"),
                     "type": "function",
-                    "function": { "name": c.name, "arguments": Value::Object(c.arguments.clone()).to_string() },
+                    "function": { "name": split.map_or(c.name.as_str(), |s| s.1), "arguments": Value::Object(c.arguments.clone()).to_string() },
                 });
+                if let Some((ns, _)) = split {
+                    v["namespace"] = ns.into();
+                }
                 if indexed {
                     v["index"] = i.into();
                 }
@@ -1024,7 +1151,7 @@ pub(super) fn chat(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRe
                 msg["reasoning_content"] = c.thinking.clone().into();
             }
             if !c.tool_calls.is_empty() {
-                msg["tool_calls"] = tool_calls_json(api, &c.tool_calls, false);
+                msg["tool_calls"] = tool_calls_json(api, &c.tool_calls, false, &req.namespaced);
             }
             json!({ "index": i, "message": msg, "logprobs": c.logprobs.as_deref().map(LogEntry::chat), "finish_reason": c.finish })
         })
@@ -1087,7 +1214,10 @@ fn stream_chat(api: &Api, req: &ChatRequest, id: &str, created: u64, sink: Sink)
             if !c.tool_calls.is_empty() {
                 sse(
                     sink,
-                    &chunk(json!({ "tool_calls": tool_calls_json(api, &c.tool_calls, true) }), Value::Null),
+                    &chunk(
+                        json!({ "tool_calls": tool_calls_json(api, &c.tool_calls, true, &req.namespaced) }),
+                        Value::Null,
+                    ),
                 );
             }
             sse(sink, &chunk(json!({}), c.finish.into()));
@@ -1144,8 +1274,10 @@ fn anthropic_image(b: &Value) -> ApiResult<String> {
 /// in OpenAI's shape. Consecutive messages of one role are one turn, as Anthropic merges them.
 ///
 /// Thinking blocks of earlier replies whose signature `signer` verifies become the assistant
-/// message's `reasoning_content` (the engine does not feed it again: its own record of the
-/// conversation holds the reasoning; `count_tokens` counts it within the current tool loop).
+/// message's `reasoning_content` ([`Message::reasoning`]: the chat formats that keep a past
+/// reply's reasoning write it, DeepSeek V4 / V4.1 for the replies after the last user message
+/// and for all of them with tools; the others leave it out, and `count_tokens` counts it within
+/// the current tool loop).
 /// Blocks that fail (edited, signed by another server or before a restart with a random key, or
 /// no signer) are dropped without an error, as are `redacted_thinking` blocks, Anthropic's server
 /// tool blocks, and the fields that do not change the reply (`cache_control`, `metadata`, ...).
@@ -1569,9 +1701,16 @@ fn stream_messages(api: &Api, req: &ChatRequest, id: &str, sink: Sink) {
 /// `POST /v1/messages/count_tokens`: the tokens of the request's system prompt, messages and tool
 /// definitions with the model's tokenizer (loading the model if needed), plus a few per message
 /// for the template's markers: an estimate within a few tokens of the formatted prompt.
+///
+/// For a model whose chat format renders whole conversations (DeepSeek V4 / V4.1) and a request
+/// without images, the count is exact: the tokens of the prompt `/v1/messages` would feed
+/// ([`exact_count`]).
 pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     let r = (|| -> ApiResult<Value> {
         let oa = anthropic_to_openai(body, Some(&api.signer))?;
+        if let Some(n) = exact_count(api, &oa)? {
+            return Ok(json!({ "input_tokens": n }));
+        }
         let model = oa
             .get("model")
             .and_then(Value::as_str)
@@ -1617,6 +1756,32 @@ pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
         Ok(v) => ApiResponse::json(200, &v),
         Err(e) => ApiResponse::json(e.status, &anthropic_error(&e)),
     }))
+}
+
+/// The tokens of the prompt a chat request (`oa`, in OpenAI's shape) would feed, for the models
+/// whose chat format renders a conversation as a whole: with them the text of the messages
+/// joined says little about the prompt (which past reasoning is kept, the reasoning effort's
+/// line, where a system message stands, which spelled special tokens are text). None for the
+/// other models, and for requests with media (their soft tokens need the encoders run).
+fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
+    // (A request the chat endpoint would refuse is still counted, by the estimate.)
+    let Ok(mut req) = ChatRequest::parse(oa) else { return Ok(None) };
+    if req.messages.iter().any(|m| !m.media.is_empty()) {
+        return Ok(None);
+    }
+    req.model = super::learn::resolve(api, &req.name)?.0;
+    api.models.check(&req.model, Kind::Chat)?;
+    let messages = req.messages(api, &mut TempFiles::default())?;
+    let lease = api.models.acquire_chat(&req.model, None)?;
+    let mut session = lease.engine(&messages, None, None)?;
+    let engine = &mut *session;
+    if !engine.whole_conversations() {
+        return Ok(None);
+    }
+    let spec = lease.spec().clone();
+    configure(engine, &spec, req.think, &req.tools, req.params.max_tokens);
+    req.configure_effort(engine, &spec);
+    Ok(engine.chat_prompt_ids(&messages).ok().map(|ids| ids.len()))
 }
 
 // ---- completions ------------------------------------------------------------------------------
@@ -2156,6 +2321,127 @@ mod tests {
         );
         let none = json!({"model": "m", "messages": [{"role": "user", "content": "x"}], "tools": v["tools"], "tool_choice": "none"});
         assert!(ChatRequest::parse(&none).unwrap().tools.is_empty());
+    }
+
+    /// What DeepSeek's encoders read beyond OpenAI's fields: a reply's reasoning sent back,
+    /// the call each tool message answers, the reasoning effort, tool namespaces.
+    #[test]
+    fn reasoning_effort_and_namespaces_parsing() {
+        let v = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "Look both up"},
+                {"role": "assistant", "content": "", "reasoning_content": "Two calls.", "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "lookup", "arguments": {"q": "x"}}, "namespace": "search"},
+                    {"id": "b", "type": "function", "function": {"name": "search::lookup", "arguments": "{\"q\": [1, 2]}"}}]},
+                {"role": "tool", "tool_call_id": "b", "content": "second"},
+                {"role": "tool", "tool_call_id": "a", "content": "first"},
+                {"role": "tool", "tool_call_id": "zz", "content": "?"},
+                {"role": "assistant", "content": "Done.", "reasoning": "From OpenRouter."},
+            ],
+            "tools": [
+                {"type": "function", "namespace": {"name": "search", "description": "Search tools."},
+                 "function": {"name": "lookup", "description": "Look a value up."}},
+                {"type": "function", "function": {"name": "plain"}},
+                {"type": "function", "function": {"name": "docs::read", "description": "Read."}},
+            ],
+            "reasoning_effort": 40,
+        });
+        let r = ChatRequest::parse(&v).unwrap();
+        let m = &r.messages;
+        assert_eq!(m[1].reasoning.as_deref(), Some("Two calls."));
+        assert_eq!(
+            m[1].tool_calls.iter().map(|c| c.1.name.as_str()).collect::<Vec<_>>(),
+            ["search::lookup", "search::lookup"]
+        );
+        assert_eq!([m[2].call, m[3].call, m[4].call], [Some(1), Some(0), None]);
+        assert_eq!(m[2].name.as_deref(), Some("search::lookup"));
+        assert_eq!(m[5].reasoning.as_deref(), Some("From OpenRouter."));
+        assert_eq!(m[0].reasoning, None);
+        let names: Vec<(&str, &str)> = r.tools.iter().map(|t| (t.name.as_str(), t.description.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                ("search::lookup", "Search tools.\nLook a value up."),
+                ("plain", ""),
+                ("docs::read", "Read.")
+            ]
+        );
+        // Only the tool whose namespace came apart is given back that way.
+        assert_eq!(r.namespaced, ["search::lookup"]);
+        assert_eq!(
+            (r.think, r.effort, r.minimal),
+            (Some(true), Some(ReasoningEffort::Budget(40)), false)
+        );
+        let api = Api::new(ServerOptions::from_pairs("keys_dir=none; update_check=0; log=0").unwrap()).unwrap();
+        let call = |name: &str| ToolCall::new(name, Map::new());
+        let out = tool_calls_json(
+            &api,
+            &[call("search::lookup"), call("docs::read"), call("plain")],
+            false,
+            &r.namespaced,
+        );
+        assert_eq!(
+            (&out[0]["function"]["name"], &out[0]["namespace"]),
+            (&json!("lookup"), &json!("search"))
+        );
+        assert_eq!((&out[1]["function"]["name"], out[1].get("namespace")), (&json!("docs::read"), None));
+        assert_eq!((&out[2]["function"]["name"], out[2].get("namespace")), (&json!("plain"), None));
+
+        let with = |k: &str, x: Value| {
+            let mut v = json!({"model": "m", "messages": [{"role": "user", "content": "x"}], "tools": v["tools"]});
+            v[k] = x;
+            ChatRequest::parse(&v)
+        };
+        let effort = |x: Value| with("reasoning_effort", x).map(|r| (r.think, r.effort, r.minimal));
+        assert_eq!(effort(json!("max")).unwrap(), (Some(true), Some(ReasoningEffort::Max), false));
+        assert_eq!(effort(json!("low")).unwrap(), (Some(true), Some(ReasoningEffort::Low), false));
+        assert_eq!(effort(json!("medium")).unwrap(), (Some(true), Some(ReasoningEffort::High), false));
+        assert_eq!(effort(json!("xhigh")).unwrap(), (Some(true), Some(ReasoningEffort::High), false));
+        assert_eq!(effort(json!("none")).unwrap(), (Some(false), Some(ReasoningEffort::High), false));
+        assert_eq!(effort(json!("minimal")).unwrap(), (Some(false), Some(ReasoningEffort::Low), true));
+        assert_eq!(effort(json!("72")).unwrap(), (Some(true), Some(ReasoningEffort::Budget(72)), false));
+        assert_eq!(effort(json!("verbose")).unwrap(), (Some(true), None, false));
+        assert_eq!(effort(json!(1)).unwrap().1, Some(ReasoningEffort::Budget(1)));
+        for bad in [json!(0), json!(101), json!(1.5), json!(true)] {
+            assert_eq!(effort(bad).err().unwrap().param, Some("reasoning_effort"));
+        }
+        // An explicit switch wins over what the effort says.
+        let mut both = json!({"model": "m", "messages": [{"role": "user", "content": "x"}], "reasoning_effort": "minimal", "think": true});
+        let r = ChatRequest::parse(&both).unwrap();
+        assert_eq!((r.think, r.minimal), (Some(true), false));
+        both["think"] = false.into();
+        both["reasoning_effort"] = 90.into();
+        let r = ChatRequest::parse(&both).unwrap();
+        assert_eq!((r.think, r.effort), (Some(false), Some(ReasoningEffort::Budget(90))));
+
+        // A forced call of a tool in a namespace, by either spelling.
+        let forced = |c: Value| with("tool_choice", c).map(|r| (r.tool_choice, r.tools.len()));
+        let want = (ToolChoice::Function("search::lookup".into()), 1);
+        assert_eq!(
+            forced(json!({"type": "function", "function": {"name": "search::lookup"}})).unwrap(),
+            want
+        );
+        assert_eq!(
+            forced(json!({"type": "function", "namespace": "search", "function": {"name": "lookup"}})).unwrap(),
+            want
+        );
+        assert_eq!(
+            forced(json!({"type": "function", "function": {"name": "lookup"}}))
+                .err()
+                .unwrap()
+                .param,
+            Some("tool_choice")
+        );
+        // The encoder's checks of a name.
+        let tools = |t: Value| with("tools", json!([t])).err().map(|e| (e.param, e.message));
+        let conflict = tools(json!({"type": "function", "namespace": "a", "function": {"name": "b::c"}})).unwrap();
+        assert_eq!(conflict.0, Some("tools"));
+        assert!(conflict.1.contains("conflicting tool namespaces"), "{}", conflict.1);
+        assert!(tools(json!({"type": "function", "function": {"name": "a::b::c"}})).is_some());
+        assert!(tools(json!({"type": "function", "namespace": "a::b", "function": {"name": "c"}})).is_some());
+        assert!(tools(json!({"type": "function", "namespace": {"description": "x"}, "function": {"name": "c"}})).is_some());
+        assert!(tools(json!({"type": "function", "namespace": "a", "function": {"name": "a::c"}})).is_none());
     }
 
     #[test]

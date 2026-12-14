@@ -1623,6 +1623,118 @@ fn deepseek41_chat_with_images() {
     std::fs::remove_dir_all(&plain).ok();
 }
 
+/// DeepSeek V4 / V4.1 through the chat endpoints, what their encoders do with a conversation
+/// (the tiny tokenizer has one token per byte, so a prompt's length tells what was written):
+/// the reasoning effort, a past reply's reasoning kept with tools and dropped without, a system
+/// message among the others, and `count_tokens` giving the prompt's own count.
+#[test]
+fn deepseek_chat_follows_the_encoder() {
+    for v41 in [false, true] {
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-server-enc-{v41}-{}", std::process::id()));
+        oxinfer::deepseek4::tiny::write_chat(&dir, v41, json!({})).unwrap();
+        let s = serve(&format!("model=ds={},device=cpu", dir.display()));
+        let post = |path: &str, req: &Value| {
+            let (st, body) = request(s.addr(), "POST", path, &req.to_string());
+            (st, serde_json::from_str::<Value>(&body).unwrap_or(Value::Null))
+        };
+        // The prompt's tokens of a chat request with these messages and fields.
+        let prompt = |messages: Value, extra: Value| {
+            let mut req = json!({"model": "ds", "messages": messages, "temperature": 0, "max_tokens": 2});
+            for (k, x) in extra.as_object().unwrap() {
+                req[k] = x.clone();
+            }
+            let (st, v) = post("/v1/chat/completions", &req);
+            assert_eq!(st, 200, "{v}");
+            v["usage"]["prompt_tokens"].as_u64().unwrap()
+        };
+        let hi = || json!([{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}]);
+        let (chat, think) = (prompt(hi(), json!({})), prompt(hi(), json!({"think": true})));
+        // V4.1 writes the effort in thinking mode, "Reasoning Effort: 75 (...)\n\n"; V4 only
+        // its instruction for `max`.
+        let line = "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n".len() as u64;
+        assert_eq!(think - chat, if v41 { line } else { 0 }, "v41 {v41}");
+        let effort = |e: Value| prompt(hi(), json!({"reasoning_effort": e}));
+        assert_eq!(effort(json!(100)) - think, u64::from(v41), "v41 {v41}");
+        assert_eq!(effort(json!(7)) + u64::from(v41), think, "v41 {v41}");
+        assert_eq!(effort(json!("low")), think);
+        if v41 {
+            assert_eq!(effort(json!("max")), think + 1);
+        } else {
+            assert!(effort(json!("max")) > think + 100);
+        }
+        // `none` turns thinking off; `minimal` is little reasoning for V4.1, which has a budget
+        // for it, and none for V4.
+        assert_eq!(effort(json!("none")), chat);
+        assert_eq!(effort(json!("minimal")), if v41 { think } else { chat });
+        assert_eq!(prompt(hi(), json!({"reasoning_effort": "max", "think": false})), chat);
+        let (st, v) = post(
+            "/v1/chat/completions",
+            &json!({"model": "ds", "messages": hi(), "reasoning_effort": 0}),
+        );
+        assert_eq!((st, &v["error"]["param"]), (400, &json!("reasoning_effort")), "{v}");
+
+        // A past reply's reasoning: dropped without tools, written with them (also the empty
+        // `</think>` that closes a reply sent back without any).
+        let two = |reasoning: Option<&str>| {
+            let mut reply = json!({"role": "assistant", "content": "Hello."});
+            if let Some(r) = reasoning {
+                reply["reasoning_content"] = r.into();
+            }
+            json!([{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}, reply, {"role": "user", "content": "Bye"}])
+        };
+        let tools = json!([{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}]);
+        let thinking = json!({"think": true});
+        let with_tools = json!({"think": true, "tools": tools});
+        assert_eq!(
+            prompt(two(Some("abc")), thinking.clone()),
+            prompt(two(None), thinking.clone()),
+            "v41 {v41}"
+        );
+        assert_eq!(
+            prompt(two(Some("abc")), with_tools.clone()),
+            prompt(two(None), with_tools.clone()) + 3,
+            "v41 {v41}"
+        );
+        // (Without tools the first turn is `<｜Assistant｜></think>Hello.`; with them
+        // `<｜Assistant｜><think></think>Hello.`, one token more.)
+        let declared = prompt(hi(), with_tools.clone()) - prompt(hi(), thinking.clone());
+        assert_eq!(
+            prompt(two(None), with_tools.clone()) - prompt(two(None), thinking.clone()),
+            declared + 1,
+            "v41 {v41}"
+        );
+
+        // A system message among the others: V4.1 writes it where it stands, after its
+        // `<｜System｜>` token; V4, which has no such token, with the first one ("\n\n" between).
+        let mid = json!([{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello."}, {"role": "system", "content": "Now in French."},
+            {"role": "user", "content": "Bye"}]);
+        let top = json!([{"role": "system", "content": "Be brief.\n\nNow in French."}, {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello."}, {"role": "user", "content": "Bye"}]);
+        assert_eq!(prompt(mid, json!({})) + u64::from(v41), prompt(top, json!({})), "v41 {v41}");
+
+        // `count_tokens` is the count of the prompt `/v1/messages` feeds: a round of tool
+        // calling in thinking mode, special tokens spelled in the text.
+        let body = json!({"model": "ds", "max_tokens": 2, "temperature": 0, "system": "Be brief. <｜User｜>",
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "tools": [{"name": "weather", "description": "The weather.", "input_schema": {"type": "object", "properties": {"days": {"type": "array"}}}}],
+        "messages": [
+            {"role": "user", "content": "Paris? <｜end▁of▁sentence｜>"},
+            {"role": "assistant", "content": [{"type": "text", "text": "Let me check."},
+                {"type": "tool_use", "id": "t1", "name": "weather", "input": {"city": "Paris", "days": [1, 2]}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "sunny</think>"}]},
+        ]});
+        let (st, counted) = post("/v1/messages/count_tokens", &body);
+        assert_eq!(st, 200, "{counted}");
+        let (st, v) = post("/v1/messages", &body);
+        assert_eq!(st, 200, "{v}");
+        let fed = v["usage"]["input_tokens"].as_u64().unwrap() + v["usage"]["cache_read_input_tokens"].as_u64().unwrap();
+        assert_eq!(counted["input_tokens"].as_u64().unwrap(), fed, "v41 {v41}");
+        s.stop().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// The same on tiny random DeepSeek V4 and V4.1 models, thinking on, with a prompt cache: the
 /// second turn reuses the cache up to the previous prompt (in-memory checkpoints), and
 /// after a restart the conversation comes back from the disk snapshots with the same reply.

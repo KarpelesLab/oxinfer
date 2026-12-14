@@ -98,6 +98,9 @@ impl ModelSpec {
     /// - `system`: the system prompt when a request has none (default none; `default` for the
     ///   CLI's prompt with the local date, weekday and time zone);
     /// - `think`: thinking by default (`1` / `0`; requests override it);
+    /// - `reasoning_effort`: how thoroughly a model whose chat format says it reasons (DeepSeek
+    ///   V4.1: a number from 1 to 100, `low`, `high` or `max`; DeepSeek V4: `max`), when a
+    ///   request sets none;
     /// - `max_tokens`: reply length when a request sets none (default 4096);
     /// - `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`: sampling defaults
     ///   (OpenAI's: temperature 1, top-p 1, no top-k, no min-p);
@@ -117,6 +120,7 @@ impl ModelSpec {
         "kind",
         "system",
         "think",
+        "reasoning_effort",
         "max_tokens",
         "temperature",
         "top_p",
