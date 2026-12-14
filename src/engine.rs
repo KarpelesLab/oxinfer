@@ -6315,7 +6315,7 @@ mod tests {
     type DraftCase = (&'static str, PathBuf, Vec<(&'static str, String)>);
 
     /// Speculative decoding's models with checkpoints: the tiny Inkling-2 with its MTP drafter,
-    /// the tiny DeepSeek V4 with a DSpark draft and the tiny Qwen3.5 with a DSpark draft (fixed
+    /// the tiny DeepSeek V4 and V4.1 with their DSpark drafts and the tiny Qwen3.5 with a DSpark draft (fixed
     /// draft lengths: the random draft is never accepted, so the cost-aware policy would not
     /// draft) (each case: the folder, the options with the draft).
     fn draft_cases(tag: &str) -> Vec<DraftCase> {
@@ -6325,6 +6325,10 @@ mod tests {
         let cfg = crate::deepseek4::tiny::write_chat(&ds, false, serde_json::json!({})).unwrap();
         let draft = ds.join("dspark-draft.gguf");
         crate::deepseek4::tiny::write_draft(&draft, &cfg, 7, 5).unwrap();
+        let ds41 = std::env::temp_dir().join(format!("oxinfer-ds41-engine-d{tag}-{}", std::process::id()));
+        let cfg = crate::deepseek4::tiny::write_chat(&ds41, true, serde_json::json!({})).unwrap();
+        let draft41 = ds41.join("dspark-draft.gguf");
+        crate::deepseek4::tiny::write_draft(&draft41, &cfg, 7, 5).unwrap();
         let q = std::env::temp_dir().join(format!("oxinfer-q35-engine-d{tag}-{}", std::process::id()));
         crate::qwen::tiny::write(&q, false, false).unwrap();
         let qdraft = q.join("dspark-draft");
@@ -6332,6 +6336,7 @@ mod tests {
         vec![
             ("Inkling-2 MTP", ink, vec![("mtp", "on".into())]),
             ("DeepSeek V4 DSpark", ds, vec![("draft", draft.display().to_string())]),
+            ("DeepSeek V4.1 DSpark", ds41, vec![("draft", draft41.display().to_string())]),
             (
                 "Qwen3.5 DSpark",
                 q,
@@ -6467,6 +6472,37 @@ mod tests {
         assert_eq!(n, size());
         assert_ne!(first, key(&opts));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// DeepSeek V4.1: a draft file beside the model, named as the releases name theirs
+    /// (`...-DSpark.gguf`, or `dspark*.gguf`), is used without being asked for; `draft=none`
+    /// decodes without it, `draft=auto` takes it, and the greedy reply is the same each way.
+    #[test]
+    fn deepseek41_draft_beside_the_model() {
+        for file in ["Tiny-V4.1-DSpark.gguf", "dspark-tiny.gguf"] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-ds41-beside-{}-{}", file.len(), std::process::id()));
+            let cfg = crate::deepseek4::tiny::write_chat(&dir, true, serde_json::json!({})).unwrap();
+            crate::deepseek4::tiny::write_draft(&dir.join(file), &cfg, 7, 5).unwrap();
+            let run = |draft: Option<&str>| {
+                let mut o = cpu_options();
+                o.set("draft_device", "cpu").unwrap();
+                o.set("draft_tokens", "2").unwrap();
+                o.set("draft_p_min", "0").unwrap();
+                if let Some(d) = draft {
+                    o.set("draft", d).unwrap();
+                }
+                let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                e.config_mut().max_tokens = 40;
+                e.chat(&[Message::user("Tell me a story.")], &mut quiet).unwrap()
+            };
+            let (default, none, auto) = (run(None), run(Some("none")), run(Some("auto")));
+            assert!(default.stats.drafted > 0, "{file}: not used by default");
+            assert!(auto.stats.drafted > 0, "{file}: not used with draft=auto");
+            assert_eq!(none.stats.drafted, 0, "{file}");
+            assert_eq!(default.tokens, none.tokens, "{file}");
+            assert_eq!(auto.tokens, none.tokens, "{file}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// With a draft, conversations go to the prompt cache and come back from it in another
