@@ -359,7 +359,7 @@ pub mod mistral {
 pub mod deepseek {
     use super::*;
 
-    const DSML: &str = "｜DSML｜";
+    pub(super) const DSML: &str = "｜DSML｜";
 
     /// The names of the DSML tags: the block of calls, a call, a parameter.
     pub(super) struct Tags {
@@ -380,14 +380,27 @@ pub mod deepseek {
     }
 
     pub(super) fn tools_block_with(tags: &Tags, tools: &[ToolSpec]) -> String {
-        let (b, i, p) = (tags.block, tags.invoke, tags.parameter);
+        let (head, tail) = tools_block_frame(tags);
+        format!("{head}{}{tail}", tool_schemas(tools))
+    }
+
+    /// The schemas of the tools block: one JSON object per line.
+    pub(super) fn tool_schemas(tools: &[ToolSpec]) -> String {
         let schemas: Vec<String> = tools
             .iter()
             .map(|t| qwen::py_json(&json!({ "name": t.name, "description": t.description, "parameters": t.parameters })))
             .collect();
-        format!(
-            "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<{DSML}{b}>\" block like the following:\n\n<{DSML}{b}>\n<{DSML}{i} name=\"$TOOL_NAME\">\n<{DSML}{p} name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</{DSML}{p}>\n...\n</{DSML}{i}>\n<{DSML}{i} name=\"$TOOL_NAME2\">\n...\n</{DSML}{i}>\n</{DSML}{b}>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
-            schemas.join("\n")
+        schemas.join("\n")
+    }
+
+    /// The encoder's own text of the tools block, before and after the schemas.
+    pub(super) fn tools_block_frame(tags: &Tags) -> (String, &'static str) {
+        let (b, i, p) = (tags.block, tags.invoke, tags.parameter);
+        (
+            format!(
+                "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<{DSML}{b}>\" block like the following:\n\n<{DSML}{b}>\n<{DSML}{i} name=\"$TOOL_NAME\">\n<{DSML}{p} name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</{DSML}{p}>\n...\n</{DSML}{i}>\n<{DSML}{i} name=\"$TOOL_NAME2\">\n...\n</{DSML}{i}>\n</{DSML}{b}>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n"
+            ),
+            "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
         )
     }
 
@@ -443,21 +456,45 @@ pub mod deepseek {
     }
 
     pub(super) fn calls_with(tags: &Tags, calls: &[ToolCall]) -> String {
+        let mut s = String::new();
+        calls_parts(tags, calls, &mut |_, text| s.push_str(text));
+        s
+    }
+
+    /// What a piece of a rendered block of calls is.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum CallPart {
+        /// The format's own text (the DSML tags).
+        Markup,
+        /// A tool's name.
+        Name,
+        /// The name or the value of an argument.
+        Argument,
+    }
+
+    /// The block of calls in pieces, in order, each with what it is.
+    pub(super) fn calls_parts(tags: &Tags, calls: &[ToolCall], out: &mut dyn FnMut(CallPart, &str)) {
+        use CallPart::*;
         let (b, i, p) = (tags.block, tags.invoke, tags.parameter);
-        let mut s = format!("\n\n<{DSML}{b}>\n");
+        out(Markup, &format!("\n\n<{DSML}{b}>\n"));
         for c in calls {
-            s.push_str(&format!("<{DSML}{i} name=\"{}\">\n", c.name));
+            out(Markup, &format!("<{DSML}{i} name=\""));
+            out(Name, &c.name);
+            out(Markup, "\">\n");
             for (k, v) in &c.arguments {
                 let (is_str, text) = match v {
                     Value::String(t) => ("true", t.clone()),
                     other => ("false", other.to_string()),
                 };
-                s.push_str(&format!("<{DSML}{p} name=\"{k}\" string=\"{is_str}\">{text}</{DSML}{p}>\n"));
+                out(Markup, &format!("<{DSML}{p} name=\""));
+                out(Argument, k);
+                out(Markup, &format!("\" string=\"{is_str}\">"));
+                out(Argument, &text);
+                out(Markup, &format!("</{DSML}{p}>\n"));
             }
-            s.push_str(&format!("</{DSML}{i}>\n"));
+            out(Markup, &format!("</{DSML}{i}>\n"));
         }
-        s.push_str(&format!("</{DSML}{b}>"));
-        s
+        out(Markup, &format!("</{DSML}{b}>"));
     }
 
     /// A tool result block (the results of one round are joined with blank lines in a user turn).
@@ -469,8 +506,11 @@ pub mod deepseek {
 /// DeepSeek V4.1 (its `encoding.py`): V4's DSML with tag names that start with a space
 /// (`<｜DSML｜ calls>`, `<｜DSML｜ invoke name="..">`, `<｜DSML｜ parameter ..>`).
 pub mod deepseek41 {
-    use super::deepseek::{Tags, calls_with, parse_calls_with, tools_block_with};
+    use super::deepseek::{
+        CallPart, DSML, Tags, calls_parts, calls_with, parse_calls_with, tool_schemas, tools_block_frame, tools_block_with,
+    };
     use super::*;
+    use crate::prompt::Prompt;
 
     const V41: Tags = Tags {
         block: " calls",
@@ -491,6 +531,44 @@ pub mod deepseek41 {
 
     pub fn calls(calls: &[ToolCall]) -> String {
         calls_with(&V41, calls)
+    }
+
+    /// The markers a reply can hold and be given back with (`_GROUNDING_TOKENS` of the encoder):
+    /// control tokens in a past reply's text and in the names and values of its calls'
+    /// arguments, where every other special token's spelling is text.
+    pub const GROUNDING: [&str; 8] = [
+        "<｜/polygon｜>",
+        "<｜polygon｜>",
+        "<｜/point｜>",
+        "<｜point｜>",
+        "<｜/box｜>",
+        "<｜box｜>",
+        "<｜/ref｜>",
+        "<｜ref｜>",
+    ];
+
+    /// [`tools_block`] with its parts marked as the encoder's `render_tools` marks them: the
+    /// `｜DSML｜`, `<think>` and `</think>` of its own text are control tokens, the schemas text.
+    pub fn tools_block_prompt(tools: &[ToolSpec]) -> Prompt {
+        let (head, tail) = tools_block_frame(&V41);
+        let mut p = Prompt::new();
+        p.push_marked(&head, &[DSML, "<think>", "</think>"]);
+        p.push_literal(&tool_schemas(tools));
+        p.push_marked(tail, &[DSML, "<think>", "</think>"]);
+        p
+    }
+
+    /// [`calls`] with its parts marked as the encoder marks them: the tags' `｜DSML｜` are
+    /// control tokens, a tool's name is text, and so are an argument's name and value but for
+    /// the [`GROUNDING`] markers.
+    pub fn calls_prompt(calls: &[ToolCall]) -> Prompt {
+        let mut p = Prompt::new();
+        calls_parts(&V41, calls, &mut |part, text| match part {
+            CallPart::Markup => p.push_marked(text, &[DSML]),
+            CallPart::Name => p.push_literal(text),
+            CallPart::Argument => p.push_marked(text, &GROUNDING),
+        });
+        p
     }
 }
 
