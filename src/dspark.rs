@@ -1230,7 +1230,8 @@ impl Fetch {
 /// by default, told from the names alone, before any file is there. [`find_draft`] reads the
 /// draft's header for this (a Mistral Large 4 or DeepSeek V4 / V4.1 draft is a default); here
 /// those two families are known by a name saying so (the draft's, the model's or the
-/// repository's), and a model with a default [`KNOWN`] draft as there.
+/// repository's), and a model with a default [`KNOWN`] draft as there. When no name says so the
+/// downloader reads the start of the draft ([`default_by_header`]).
 #[cfg(feature = "hf")]
 pub(crate) fn default_by_name(repo: &str, model: &Path, draft: &str) -> bool {
     let file = model.file_name().and_then(|n| n.to_str()).unwrap_or("");

@@ -412,7 +412,8 @@ fn gguf_mmproj(list: &Listing, name: &str, present: &[String], mmproj: &crate::p
 ///
 /// None with [`Fetch::None`](crate::dspark::Fetch::None); with
 /// [`Fetch::Default`](crate::dspark::Fetch::Default) unless the model uses that draft by default
-/// ([`crate::dspark::default_by_name`]; never when the backend prefers plain decoding); when the
+/// (by the names, [`crate::dspark::default_by_name`], else by the draft's own metadata,
+/// [`draft_default_by_header`]; never when the backend prefers plain decoding); when the
 /// repository has none there (a draft in a folder of its own, as unsloth's `dspark/`, is not
 /// found by the model either); or when the folder holds another draft file already. A listed
 /// one that is there (perhaps partly) is returned, so that it completes.
@@ -454,7 +455,76 @@ fn gguf_draft(repo: &str, list: &Listing, dir: &Path, name: &str, draft: crate::
         let q8 = listed.iter().find(|l| l.to_ascii_uppercase().contains("Q8_0"));
         q8.or(listed.first()).map(|l| Some(l.to_string()))
     })??;
-    (draft == Fetch::Any || crate::dspark::default_by_name(repo, &dir.join(name), &pick)).then_some(pick)
+    let default = || crate::dspark::default_by_name(repo, &dir.join(name), &pick) || draft_default_by_header(repo, list, dir, &pick);
+    (draft == Fetch::Any || default()).then_some(pick)
+}
+
+/// In a repository's cache folder: what the headers of its draft files said
+/// ([`draft_default_by_header`]), a line per file (`size`, `name`, `default` or `other`,
+/// tab-separated). Not a file of the repository ([`cached_listing`] leaves it out).
+const DRAFT_NOTES: &str = ".oxinfer-drafts";
+
+/// How much of a draft file's start is read for its metadata: the keys that tell the draft's
+/// kind come before the tokenizer's tables (5 to 14 MB in the drafts published so far).
+const DRAFT_HEAD: u64 = 1 << 20;
+
+/// Whether the listed draft file `pick` of `repo` (cached in `dir`) is one its model uses by
+/// default, told from the draft's own GGUF metadata ([`crate::dspark::default_by_header`]):
+/// a Mistral Large 4 or DeepSeek V4 / V4.1 draft under any name, as a fine-tune's repository
+/// may give it. The metadata is the file's in the cache when it is whole there; else the
+/// file's first megabyte is asked of the hub once, and the answer kept in the cache folder
+/// ([`DRAFT_NOTES`]) for the later loads. False when it cannot be told (no answer in time, a
+/// file that is not a GGUF draft): the model then loads without it, and `draft=auto` fetches
+/// it whatever its kind.
+fn draft_default_by_header(repo: &str, list: &Listing, dir: &Path, pick: &str) -> bool {
+    let Some((size, src)) = list.get(pick) else { return false };
+    let at = dir.join(pick);
+    if std::fs::metadata(&at).is_ok_and(|m| m.len() > 0 && size.is_none_or(|s| s == m.len())) {
+        return crate::gguf::read_header(&at).is_ok_and(|h| crate::dspark::default_by_header(&h));
+    }
+    let key = format!("{}\t{pick}\t", size.unwrap_or(0));
+    let notes = dir.join(DRAFT_NOTES);
+    let known = std::fs::read_to_string(&notes).unwrap_or_default();
+    if let Some(v) = known.lines().find_map(|l| l.strip_prefix(&key)) {
+        return v == "default";
+    }
+    let head = match src {
+        Source::Inline(b) => b.clone(),
+        Source::Cached => return false,
+        Source::Url(u) => match fetch_head(&format!("{repo}/{pick}"), u, DRAFT_HEAD) {
+            Ok(b) => b,
+            Err(_) => return false,
+        },
+    };
+    let Ok((h, whole)) = crate::gguf::parse_meta_prefix(&head) else {
+        return false;
+    };
+    let default = crate::dspark::default_by_header(&h);
+    // Not told yet: a draft's own keys may lie past what was read (never seen so far).
+    let told = default || whole || !matches!(h.arch(), "dflash" | "dspark") || h.meta.keys().any(|k| k.starts_with("tokenizer."));
+    if told && matches!(src, Source::Url(_)) && std::fs::create_dir_all(dir).is_ok() {
+        let line = format!("{key}{}\n", if default { "default" } else { "other" });
+        let _ = std::fs::write(&notes, known + &line);
+    }
+    default
+}
+
+/// The first `n` bytes of the file at `url` (`what` names it in errors), within the time a
+/// listing has when the cache can serve the load.
+fn fetch_head(what: &str, url: &str, n: u64) -> Result<Vec<u8>> {
+    refuse_cache_only(what)?;
+    let cfg = net::cfg();
+    if cfg.offline {
+        bail!("{what}: offline");
+    }
+    let req = net::request(&cfg, url, cfg.is_hf(url))?.header("Range", &format!("bytes=0-{}", n - 1));
+    let resp = net::send(req, cfg.check).with_context(|| what.to_string())?;
+    match resp.status {
+        206 => Ok(resp.body),
+        // (A file no longer than that, or a server without ranges that sent a short one.)
+        200 if resp.body.len() as u64 <= n => Ok(resp.body),
+        s => bail!("{what}: HTTP {s}"),
+    }
 }
 
 /// The folder of a repository path (empty at the top level).
@@ -1048,7 +1118,7 @@ fn cached_listing(dir: &Path) -> Listing {
             let Ok(md) = std::fs::metadata(e.path()) else { continue };
             if md.is_dir() {
                 walk(&e.path(), &format!("{name}/"), out);
-            } else if md.len() > 0 && !name.ends_with(".rsurlpart") {
+            } else if md.len() > 0 && !name.ends_with(".rsurlpart") && name != DRAFT_NOTES {
                 out.insert(name, (Some(md.len()), Source::Cached));
             }
         }
@@ -2274,6 +2344,57 @@ mod tests {
             draft_of(repo, &names, "UD-IQ3_XXS", Fetch::Default),
             Some("dspark-Inkling-2-Mini-Q8_0.gguf".to_string())
         );
+
+        // AtomicChat's Inkling-2 Mini (its listing of December 2026): the models at the top
+        // level and in `BF16/`, one draft (the merged converter's) at the top level. The
+        // repository's name is the model's.
+        let repo = "AtomicChat/Inkling-2-Mini-GGUF";
+        let names = with(
+            split("BF16/Inkling-2-Mini-BF16", 2),
+            &[
+                "Inkling-2-Mini-AD-IQ1_M.gguf",
+                "Inkling-2-Mini-AD-IQ1_S.gguf",
+                "Inkling-2-Mini-AD-IQ2_M.gguf",
+                "Inkling-2-Mini-AD-IQ2_S.gguf",
+                "Inkling-2-Mini-AD-IQ2_XXS-Q2.gguf",
+                "Inkling-2-Mini-AD-IQ2_XXS.gguf",
+                "Inkling-2-Mini-AD-IQ3_S.gguf",
+                "Inkling-2-Mini-AD-IQ3_XXS.gguf",
+                "Inkling-2-Mini-AD-IQ4_XS.gguf",
+                "Inkling-2-Mini-AD-Q4_K.gguf",
+                "Inkling-2-Mini-AD-Q5_K.gguf",
+                "Inkling-2-Mini-AD-Q6_K.gguf",
+                "Inkling-2-Mini-Atomic-keep-down-tail.gguf",
+                "Inkling-2-Mini-Atomic-outer-rebalance.gguf",
+                "Inkling-2-Mini-Atomic-reasoning-core.gguf",
+                "Inkling-2-Mini-Atomic-reasoning-outer-rebalance.gguf",
+                "Inkling-2-Mini-Q4_K_M.gguf",
+                "Inkling-2-Mini-Q5_K_M.gguf",
+                "Inkling-2-Mini-Q6_K.gguf",
+                "Inkling-2-Mini-Q8_0.gguf",
+                "dspark-Inkling-2-Mini-Q8_0.gguf",
+                "mmproj-Inkling-2-Mini-BF16.gguf",
+                "mmproj-Inkling-2-Mini-F16.gguf",
+                "mmproj-Inkling-2-Mini-Q8_0.gguf",
+            ],
+        );
+        for (q, model) in [
+            ("AD-IQ2_M", "Inkling-2-Mini-AD-IQ2_M.gguf"),
+            ("AD-IQ2_XXS", "Inkling-2-Mini-AD-IQ2_XXS.gguf"),
+            ("AD-IQ2_XXS-Q2", "Inkling-2-Mini-AD-IQ2_XXS-Q2.gguf"),
+            ("Atomic-reasoning-core", "Inkling-2-Mini-Atomic-reasoning-core.gguf"),
+            ("Q8_0", "Inkling-2-Mini-Q8_0.gguf"),
+            ("BF16", "BF16/Inkling-2-Mini-BF16-00001-of-00002.gguf"),
+        ] {
+            let list = listing_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            assert_eq!(gguf_parts(repo, q, &list, None).unwrap().0, model, "{q}");
+            assert_eq!(
+                draft_of(repo, &names, q, Fetch::Default),
+                Some("dspark-Inkling-2-Mini-Q8_0.gguf".to_string()),
+                "{q}"
+            );
+            assert_eq!(draft_of(repo, &names, q, Fetch::None), None, "{q}");
+        }
 
         // unsloth's MiniMax M3.1 Flash: a draft no model uses unless asked (`draft=auto`).
         let repo = "unsloth/MiniMax-M3.1-Flash-GGUF";

@@ -91,6 +91,11 @@ fn cfg(hf: SocketAddr, mirror: SocketAddr, hub: Hub) -> Cfg {
     }
 }
 
+/// [`cfg`] for one server that is not a hub (a file's host).
+fn cfg_of(at: SocketAddr) -> Cfg {
+    cfg(at, at, Hub::HuggingFace)
+}
+
 /// A new cache folder for one test, and the folder of `repo` in it.
 fn cache(test: &str, repo: &str) -> (PathBuf, PathBuf) {
     let root = std::env::temp_dir().join(format!("oxinfer-hf-{test}-{}", std::process::id()));
@@ -104,6 +109,100 @@ fn cache(test: &str, repo: &str) -> (PathBuf, PathBuf) {
 fn cache_model(dir: &Path) {
     std::fs::write(dir.join("config.json"), b"{}").unwrap();
     std::fs::write(dir.join("model.safetensors"), b"weights").unwrap();
+}
+
+/// A repository whose names say nothing of its model's family (a fine-tune's): the draft's
+/// kind is read from the first megabyte of the file, once, and kept in the cache folder. A
+/// DeepSeek V4.1 draft is fetched by default; a draft of another kind, or one whose start the
+/// hub does not give, is not.
+#[test]
+fn renamed_repository_draft_is_told_by_its_header() {
+    use crate::deepseek4::tiny;
+    use crate::dspark::Fetch;
+    let made = std::env::temp_dir().join(format!("oxinfer-hf-head-made-{}.gguf", std::process::id()));
+    let cfg = crate::config::DeepSeek4Config::from_json(tiny::v41_json(serde_json::json!({}))).unwrap();
+    tiny::write_draft(&made, &cfg, 3, 5).unwrap();
+    let ds4 = std::fs::read(&made).unwrap();
+    std::fs::remove_file(&made).unwrap();
+    // A `dflash` draft of another kind: its metadata whole, neither stages nor MLA layers.
+    let mut other = b"GGUF".to_vec();
+    other.extend(3u32.to_le_bytes());
+    other.extend(0u64.to_le_bytes());
+    other.extend(1u64.to_le_bytes());
+    for s in ["general.architecture", "dflash"] {
+        if s == "dflash" {
+            other.extend(8u32.to_le_bytes());
+        }
+        other.extend((s.len() as u64).to_le_bytes());
+        other.extend(s.as_bytes());
+    }
+    let (ds4_len, other_len) = (ds4.len() as u64, other.len() as u64);
+    let ranges = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = ranges.clone();
+    let (at, hits) = serve(move |head, s| {
+        let range = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Range: ").or_else(|| l.strip_prefix("range: ")))
+            .unwrap_or("")
+            .to_string();
+        seen.lock().unwrap().push(format!("{} {range}", path_of(head)));
+        match path_of(head) {
+            // Its first bytes alone, as a hub answers a range: the pairs before the cut are read.
+            "/ds4" => reply(s, "206 Partial Content", "", &ds4[..ds4.len() / 3]),
+            "/other" => reply(s, "200 OK", "", &other),
+            _ => reply(s, "404 Not Found", "", b""),
+        }
+    });
+    let list_of = |draft: &str, size: u64| -> Listing {
+        [
+            (
+                "Q4/Renamed-Q4-00001-of-00002.gguf".to_string(),
+                (Some(8), Source::Inline(Vec::new())),
+            ),
+            (
+                "Q4/Renamed-Q4-00002-of-00002.gguf".to_string(),
+                (Some(8), Source::Inline(Vec::new())),
+            ),
+            (
+                "dspark-renamed.gguf".to_string(),
+                (Some(size), Source::Url(format!("http://{at}/{draft}"))),
+            ),
+        ]
+        .into_iter()
+        .collect()
+    };
+    let repo = "someone/Renamed-GGUF";
+    let model = "Q4/Renamed-Q4-00001-of-00002.gguf";
+    net::with_cfg(cfg_of(at), || {
+        for (draft, size, default) in [("ds4", ds4_len, true), ("other", other_len, false), ("gone", 77, false)] {
+            let (root, dir) = cache(&format!("head-{draft}"), repo);
+            let list = list_of(draft, size);
+            let want = default.then(|| "dspark-renamed.gguf".to_string());
+            let before = hits.load(Ordering::SeqCst);
+            assert_eq!(gguf_draft(repo, &list, &dir, model, Fetch::Default), want, "{draft}");
+            assert_eq!(hits.load(Ordering::SeqCst), before + 1, "{draft}");
+            // The answer is kept; a hub that gave none is asked again.
+            assert_eq!(gguf_draft(repo, &list, &dir, model, Fetch::Default), want, "{draft}");
+            let again = usize::from(draft == "gone");
+            assert_eq!(hits.load(Ordering::SeqCst), before + 1 + again, "{draft}");
+            // The notes are not a file of the repository, and never asked for when the draft
+            // is not wanted or wanted whatever its kind.
+            assert!(cached_listing(&dir).is_empty(), "{draft}");
+            assert_eq!(gguf_draft(repo, &list, &dir, model, Fetch::None), None);
+            assert_eq!(
+                gguf_draft(repo, &list, &dir, model, Fetch::Any),
+                Some("dspark-renamed.gguf".to_string())
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), before + 1 + again, "{draft}");
+            // Another size is another file.
+            let list = list_of(draft, size + 1);
+            gguf_draft(repo, &list, &dir, model, Fetch::Default);
+            assert_eq!(hits.load(Ordering::SeqCst), before + 2 + again, "{draft}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    });
+    let ranges = ranges.lock().unwrap();
+    assert!(ranges.iter().all(|r| r.ends_with(" bytes=0-1048575")), "{ranges:?}");
 }
 
 #[test]

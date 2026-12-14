@@ -261,6 +261,30 @@ pub fn parse_header(r: impl Read, file_len: usize) -> Result<Header> {
     Ok(Header { meta, tensors })
 }
 
+/// The metadata at the start of a GGUF file, from its first bytes `head` alone: the pairs that
+/// are whole in them (llama.cpp writes `general.*` and the architecture's keys before the
+/// tokenizer's tables), without the tensor table, and whether that is all of the file's
+/// metadata. An error when `head` is not the start of a GGUF file.
+pub fn parse_meta_prefix(head: &[u8]) -> Result<(Header, bool)> {
+    let mut r = Reader { r: head, pos: 0 };
+    if &r.bytes::<4>()? != b"GGUF" {
+        bail!("not a GGUF file");
+    }
+    let version = r.u32()?;
+    if !(2..=3).contains(&version) {
+        bail!("GGUF version {version} is not supported");
+    }
+    let (_n_tensors, n_kv) = (r.len()?, r.len()?);
+    let mut meta = BTreeMap::new();
+    for _ in 0..n_kv {
+        let Ok(k) = r.string() else { break };
+        let Ok(v) = r.u32().and_then(|t| r.value(t)) else { break };
+        meta.insert(k, v);
+    }
+    let whole = meta.len() == n_kv;
+    Ok((Header { meta, tensors: Vec::new() }, whole))
+}
+
 /// Reads just the header of `path` (metadata and tensor table, not the weights).
 pub fn read_header(path: &Path) -> Result<Header> {
     let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
