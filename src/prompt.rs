@@ -65,6 +65,44 @@ impl Prompt {
         p
     }
 
+    /// The content of a user message for a format that keeps a message's blocks in the order
+    /// given (DeepSeek V4.1): `blocks` joined by `sep`, a text block (`Some`) literal, an image
+    /// block (`None`) a run of the control token `image`, as many as the next of `runs`. The
+    /// separator is literal text, tokenized with the text around it as the format's own encoder
+    /// does (`".\n\n"` is one token of V4.1's tokenizer where `"."` and `"\n\n"` are two).
+    /// `None` when `blocks` has not one image block per run.
+    pub fn blocks(sep: &str, image: &str, runs: &[usize], blocks: &[Option<&str>]) -> Option<Self> {
+        if blocks.iter().filter(|b| b.is_none()).count() != runs.len() {
+            return None;
+        }
+        let (mut p, mut runs) = (Self::new(), runs.iter());
+        for (i, block) in blocks.iter().enumerate() {
+            if i > 0 {
+                p.push_literal(sep);
+            }
+            match block {
+                Some(text) => p.push_literal(text),
+                None => (0..*runs.next()?).for_each(|_| p.push_control(image)),
+            }
+        }
+        Some(p)
+    }
+
+    /// The images of `media`, the placeholders [`crate::mm`] writes for such a format (a run of
+    /// `image` per image, each followed by `sep`): the length of each run. `None` for other
+    /// text.
+    pub fn image_runs(media: &str, sep: &str, image: &str) -> Option<Vec<usize>> {
+        let mut runs = Vec::new();
+        for run in media.split(sep).filter(|r| !r.is_empty()) {
+            let n = run.matches(image).count();
+            if n * image.len() != run.len() {
+                return None;
+            }
+            runs.push(n);
+        }
+        Some(runs)
+    }
+
     fn push(&mut self, kind: Kind, text: &str) {
         if text.is_empty() {
             return;

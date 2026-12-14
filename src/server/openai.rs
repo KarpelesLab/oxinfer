@@ -6,8 +6,8 @@ use super::{Api, ApiError, ApiResponse, ApiResult, Output, Sink, now};
 use crate::chat::{ChatFormat, ReasoningEffort};
 use crate::constrain::Vocab;
 use crate::engine::{
-    Attachments, ChatConfig, Engine, Flow, Message, Reply, ResponseFormat, Role, SamplingParams, StopReason, SystemPrompt, TokenLogprob,
-    ToolChoice,
+    Attachments, ChatConfig, Engine, Flow, Message, Part, Reply, ResponseFormat, Role, SamplingParams, StopReason, SystemPrompt,
+    TokenLogprob, ToolChoice,
 };
 use crate::tools::{ToolCall, ToolSpec};
 use serde_json::{Map, Value, json};
@@ -29,6 +29,9 @@ struct InMessage {
     role: Role,
     text: String,
     media: Vec<MediaPart>,
+    /// The text and image parts in the order sent ([`Message::parts`]), for a content of
+    /// several parts that are text and images only; else empty.
+    parts: Vec<Part>,
     tool_calls: Vec<(String, ToolCall)>,
     /// Tool messages: the name of the tool, from the call they answer.
     name: Option<String>,
@@ -271,14 +274,15 @@ impl Gen {
     }
 }
 
-/// The text of a message's `content` (a string or text parts) and its media parts.
-fn content(v: &Value, role: Role) -> ApiResult<(String, Vec<MediaPart>)> {
+/// The text of a message's `content` (a string or text parts), its media parts, and the order
+/// of the text and image parts ([`InMessage::parts`]).
+fn content(v: &Value, role: Role) -> ApiResult<(String, Vec<MediaPart>, Vec<Part>)> {
     let bad = |m: &str| ApiError::bad(m.to_string()).param("messages");
     match v {
-        Value::Null => Ok((String::new(), Vec::new())),
-        Value::String(s) => Ok((s.clone(), Vec::new())),
+        Value::Null => Ok((String::new(), Vec::new(), Vec::new())),
+        Value::String(s) => Ok((s.clone(), Vec::new(), Vec::new())),
         Value::Array(parts) => {
-            let (mut text, mut media) = (String::new(), Vec::new());
+            let (mut text, mut media, mut order) = (String::new(), Vec::new(), Vec::new());
             for p in parts {
                 let ty = p.get("type").and_then(Value::as_str).unwrap_or("text");
                 // A URL given as {"url": ...} or as the string itself.
@@ -295,9 +299,14 @@ fn content(v: &Value, role: Role) -> ApiResult<(String, Vec<MediaPart>)> {
                         if !text.is_empty() {
                             text.push('\n');
                         }
-                        text.push_str(p.get("text").and_then(Value::as_str).ok_or_else(|| bad("text part without text"))?);
+                        let t = p.get("text").and_then(Value::as_str).ok_or_else(|| bad("text part without text"))?;
+                        text.push_str(t);
+                        order.push(Part::Text(t.to_string()));
                     }
-                    "image_url" | "input_image" => media.push(MediaPart::Image(url("image_url").or_else(|_| url("image"))?)),
+                    "image_url" | "input_image" => {
+                        media.push(MediaPart::Image(url("image_url").or_else(|_| url("image"))?));
+                        order.push(Part::Image);
+                    }
                     "video_url" | "input_video" => media.push(MediaPart::Video(url("video_url").or_else(|_| url("video"))?)),
                     "input_audio" => {
                         let a = &p["input_audio"];
@@ -315,7 +324,12 @@ fn content(v: &Value, role: Role) -> ApiResult<(String, Vec<MediaPart>)> {
             if !media.is_empty() && role != Role::User {
                 return Err(bad("images, audio and video go in user messages"));
             }
-            Ok((text, media))
+            // One text part is its text; video and audio have no place in the order.
+            let images = order.iter().filter(|p| matches!(p, Part::Image)).count();
+            if role != Role::User || order.len() < 2 && images == 0 || images != media.len() {
+                order.clear();
+            }
+            Ok((text, media, order))
         }
         _ => Err(bad("content must be a string, an array of parts or null")),
     }
@@ -424,7 +438,7 @@ impl ChatRequest {
                 Some("tool" | "function") => Role::Tool,
                 r => return Err(ApiError::bad(format!("unknown message role {r:?}")).param("messages")),
             };
-            let (text, media) = content(m.get("content").unwrap_or(&Value::Null), role)?;
+            let (text, media, parts) = content(m.get("content").unwrap_or(&Value::Null), role)?;
             let mut calls = Vec::new();
             if let Some(tc) = m.get("tool_calls").filter(|t| !t.is_null()) {
                 for c in tc
@@ -482,6 +496,7 @@ impl ChatRequest {
                 role,
                 text,
                 media,
+                parts,
                 tool_calls: calls,
                 name,
                 reasoning,
@@ -570,14 +585,22 @@ impl ChatRequest {
                         }
                     }
                 }
-                let mut msg = Message::new(m.role, m.text.clone()).with_media(a);
-                msg.tool_calls = m.tool_calls.iter().map(|(_, c)| c.clone()).collect();
-                msg.name = m.name.clone();
-                msg.reasoning = m.reasoning.clone();
-                msg.call = m.call;
-                Ok(msg)
+                Ok(m.to_message(a))
             })
             .collect()
+    }
+}
+
+impl InMessage {
+    /// The engine's message, `media` being this one's attachments as files.
+    fn to_message(&self, media: Attachments) -> Message {
+        let mut msg = Message::new(self.role, self.text.clone()).with_media(media);
+        msg.parts = self.parts.clone();
+        msg.tool_calls = self.tool_calls.iter().map(|(_, c)| c.clone()).collect();
+        msg.name = self.name.clone();
+        msg.reasoning = self.reasoning.clone();
+        msg.call = self.call;
+        msg
     }
 }
 
@@ -2598,6 +2621,144 @@ mod tests {
             .unwrap()
             .sampling(&super::super::ModelSpec::new("x").unwrap(), 1);
         assert_eq!((s.temperature, s.top_k, s.top_p), (1.0, 0, 1.0));
+    }
+
+    /// A request with images among its content parts, rendered for DeepSeek V4.1 as the engine
+    /// renders it (`n` placeholders an image), against the encoder of DeepSeek-V4.1-Flash-1214
+    /// (`tests/data/deepseek41_image_tokens.json`, of `tools/deepseek41_image_tokens.py`): the
+    /// prompt, and the ids for `tok` (`key`: the fixture's). Returns the tokens compared.
+    fn deepseek41_blocks_against_encoder(tok: &crate::tokenizer::Tokenizer, key: &str) -> usize {
+        use crate::chat::{ChatFormat, DeepSeek41Chat, Prompt};
+        const IMAGE: &str = crate::deepseek41_vision::IMAGE_PLACEHOLDER;
+        let f = DeepSeek41Chat;
+        let image = tok.added_token_to_id(IMAGE).unwrap();
+        // The conversation of `messages` as `Engine::chat` renders it: consecutive user messages
+        // are one turn, joined by a blank line; an image is `n` placeholders.
+        let render = |messages: &[Message], think: bool, n: usize| -> Prompt {
+            let system: Vec<&str> = messages
+                .iter()
+                .filter(|m| m.role == Role::System)
+                .map(|m| m.content.as_str())
+                .collect();
+            let system = (!system.is_empty()).then(|| system.join("\n\n"));
+            let rest: Vec<&Message> = messages.iter().filter(|m| m.role != Role::System).collect();
+            let (mut p, mut i) = (Prompt::new(), 0);
+            while i < rest.len() {
+                if rest[i].role == Role::Assistant {
+                    p.append(&f.assistant_prompt_after(&rest[i].content, &[], think));
+                    i += 1;
+                    continue;
+                }
+                let mut content = Prompt::new();
+                while i < rest.len() && rest[i].role == Role::User {
+                    let media = format!("{}\n\n", IMAGE.repeat(n)).repeat(rest[i].media.images.len());
+                    if !content.is_empty() {
+                        content.push_literal("\n\n");
+                    }
+                    content.append(&crate::engine::user_content(&f, rest[i], &media).unwrap());
+                    i += 1;
+                }
+                if p.is_empty() {
+                    p = f.first_turn_prompt(system.as_deref(), think, &[], &content);
+                } else {
+                    p.append(&f.end_of_model_turn_prompt());
+                    p.append(&f.user_turn_prompt(&content, think));
+                }
+            }
+            p
+        };
+        // The request's messages, an image a file name (nothing is read).
+        let messages = |body: &Value| -> (Vec<Message>, bool) {
+            let r = ChatRequest::parse(body).unwrap();
+            let ms = r.messages.iter().map(|m| {
+                let mut a = Attachments::default();
+                a.images = m.media.iter().map(|_| "x.png".into()).collect();
+                m.to_message(a)
+            });
+            (ms.collect(), r.think == Some(true))
+        };
+        let fixture: Value = serde_json::from_str(include_str!("../../tests/data/deepseek41_image_tokens.json")).unwrap();
+        let mut tokens = 0;
+        for c in fixture["cases"].as_array().unwrap() {
+            let name = &c["name"];
+            let body = match c["api"].as_str().unwrap() {
+                "anthropic" => anthropic_to_openai(&c["body"], None).unwrap(),
+                _ => c["body"].clone(),
+            };
+            let (ms, think) = messages(&body);
+            let p = render(&ms, think, 1);
+            assert_eq!(p.to_string(), c["text"].as_str().unwrap(), "{name}");
+            let spans: Vec<[usize; 2]> = serde_json::from_value(c["spans"].clone()).unwrap();
+            assert_eq!(p.control_spans(), spans.iter().map(|s| s[0]..s[1]).collect::<Vec<_>>(), "{name}");
+            let want: Vec<u32> = serde_json::from_value(c[key].clone()).unwrap();
+            assert_eq!(p.encode(tok).unwrap(), want, "{name}");
+            // An image of 3 positions: the encoder's ids with its placeholder three times.
+            let wide: Vec<u32> = want.iter().flat_map(|&t| vec![t; if t == image { 3 } else { 1 }]).collect();
+            assert_eq!(render(&ms, think, 3).encode(tok).unwrap(), wide, "{name}");
+            tokens += want.len();
+        }
+        // The placeholder spelled in a message's text is text here (the encoder refuses such
+        // a message): only the images' own placeholders have its id.
+        let rejected = fixture["rejected"].as_array().unwrap();
+        assert_eq!(rejected.len(), 2);
+        for c in rejected {
+            let (ms, _) = messages(&json!({ "model": "m", "messages": c["messages"] }));
+            let images: usize = ms.iter().map(|m| m.media.images.len()).sum();
+            let p = render(&ms, false, 5);
+            assert_eq!(p.to_string().matches(IMAGE).count(), 5 * images + 1, "{}", c["name"]);
+            let ids = p.encode(tok).unwrap();
+            assert_eq!(ids.iter().filter(|&&t| t == image).count(), 5 * images, "{}", c["name"]);
+            // As one string, the spelled one would be an image position too.
+            let whole = tok.encode(p.to_string().as_str(), false).unwrap();
+            assert_eq!(whole.get_ids().iter().filter(|&&t| t == image).count(), 5 * images + 1);
+        }
+        tokens
+    }
+
+    /// With the checkpoint's tokenizer cut down to 600 merges and its added tokens.
+    #[test]
+    fn deepseek41_content_blocks_match_encoder() {
+        let tok = crate::tokenizer::Tokenizer::from_bytes(include_str!("../../tests/data/deepseek41_tokenizer_small.json")).unwrap();
+        assert_eq!(deepseek41_blocks_against_encoder(&tok, "small"), 337);
+    }
+
+    /// With the checkpoint's own tokenizer: `$OXINFER_DS41_TOKENIZER` is its `tokenizer.json`.
+    #[test]
+    #[ignore = "needs DeepSeek-V4.1-Flash's tokenizer.json"]
+    fn deepseek41_content_blocks_match_encoder_real_tokenizer() {
+        let path = std::env::var("OXINFER_DS41_TOKENIZER").expect("OXINFER_DS41_TOKENIZER=tokenizer.json");
+        let tok = crate::tokenizer::Tokenizer::from_file(path).unwrap();
+        eprintln!("{} tokens the same", deepseek41_blocks_against_encoder(&tok, "ids"));
+    }
+
+    /// The order of text and image parts is kept for the formats that render it; a single text
+    /// part, and content with video or audio, have none.
+    #[test]
+    fn content_parts_keep_their_order() {
+        let img = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
+        let parts = |c: Value| {
+            ChatRequest::parse(&json!({"model": "m", "messages": [{"role": "user", "content": c}]}))
+                .unwrap()
+                .messages[0]
+                .clone()
+        };
+        let m = parts(json!([{"type": "text", "text": "a"}, img, {"type": "text", "text": "b"}]));
+        assert_eq!(m.parts, [Part::Text("a".into()), Part::Image, Part::Text("b".into())]);
+        assert_eq!((m.text.as_str(), m.media.len()), ("a\nb", 1));
+        assert_eq!(parts(json!([img])).parts, [Part::Image]);
+        assert!(parts(json!([{"type": "text", "text": "a"}])).parts.is_empty());
+        assert!(parts(json!("a")).parts.is_empty());
+        let audio = json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}});
+        assert!(parts(json!([{"type": "text", "text": "a"}, img, audio])).parts.is_empty());
+        // The engine's JSON form.
+        let m = Message::from_json(
+            &json!({"role": "user", "parts": ["a", {"type": "image"}, {"type": "text", "text": "b"}],
+            "media": {"images": ["x.png"]}}),
+        )
+        .unwrap();
+        assert_eq!(m.parts, [Part::Text("a".into()), Part::Image, Part::Text("b".into())]);
+        assert_eq!(m.content, "a\nb");
+        assert!(Message::from_json(&json!({"role": "assistant", "parts": ["a"]})).is_err());
     }
 
     #[test]

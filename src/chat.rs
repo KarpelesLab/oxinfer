@@ -247,6 +247,29 @@ pub trait ChatFormat {
         None
     }
 
+    /// For a format whose user message is a list of blocks kept in the order given (text and
+    /// images): what joins two blocks, and the token an image is a run of. `None`: a message's
+    /// attachments go in front of its text.
+    fn content_blocks(&self) -> Option<(&'static str, &'static str)> {
+        None
+    }
+
+    /// The content of a user message: the placeholders of its attachments (`media`, as
+    /// [`crate::mm`] writes them), then its text. [`Prompt::user`], or for a format with
+    /// [`ChatFormat::content_blocks`] one block per image and the text (no text block for an
+    /// image without text).
+    fn user_content(&self, media: &str, text: &str) -> Prompt {
+        let blocks = self.content_blocks().and_then(|(sep, image)| {
+            let runs = Prompt::image_runs(media, sep, image)?;
+            let mut blocks = vec![None; runs.len()];
+            if !text.is_empty() || runs.is_empty() {
+                blocks.push(Some(text));
+            }
+            Prompt::blocks(sep, image, &runs, &blocks)
+        });
+        blocks.unwrap_or_else(|| Prompt::user(media, text))
+    }
+
     // The `*_prompt` methods: what the methods above render, as a [`Prompt`], which says which
     // parts are the template's control tokens and which are text to take literally. Code that
     // tokenizes a conversation calls these and [`Prompt::encode`]. By default a prompt is the
@@ -1533,6 +1556,9 @@ impl ChatFormat for DeepSeek41Chat {
     }
     fn takes_reasoning_effort(&self) -> bool {
         true
+    }
+    fn content_blocks(&self) -> Option<(&'static str, &'static str)> {
+        Some(("\n\n", "<｜deepseek_image｜>"))
     }
     fn first_turn_prompt(&self, system: Option<&str>, think: bool, tools: &[ToolSpec], content: &Prompt) -> Prompt {
         let mut p = Prompt::new();

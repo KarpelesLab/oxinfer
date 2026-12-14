@@ -2829,7 +2829,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
             }
             let text = if first {
                 first = false;
-                first_turn_prompt(fmt, args, &tool_specs(args), &chat::Prompt::user(&mm_text, line))
+                first_turn_prompt(fmt, args, &tool_specs(args), &fmt.user_content(&mm_text, line))
             } else {
                 fmt.end_of_model_turn_prompt()
                     .with(&fmt.user_turn_prompt(&chat::Prompt::literal(line), args.think))
@@ -2884,7 +2884,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
     let text = if args.raw {
         chat::Prompt::template(format!("{mm_text}{prompt}"))
     } else {
-        let content = chat::Prompt::user(&mm_text, &prompt);
+        let content = fmt.user_content(&mm_text, &prompt);
         first_turn_prompt(fmt, args, &tool_specs(args), &content)
     };
     if args.print_prompt {
@@ -4465,7 +4465,7 @@ fn run_qwen_mtp(
         let text = if args.raw {
             chat::Prompt::template(format!("{mm_text}{prompt}"))
         } else {
-            first_turn_prompt(fmt, args, &[], &chat::Prompt::user(&mm_text, &prompt))
+            first_turn_prompt(fmt, args, &[], &fmt.user_content(&mm_text, &prompt))
         };
         return turn(&mut dec, &text);
     }
@@ -4483,7 +4483,7 @@ fn run_qwen_mtp(
         }
         let text = if first {
             first = false;
-            first_turn_prompt(fmt, args, &[], &chat::Prompt::user(&mm_text, line))
+            first_turn_prompt(fmt, args, &[], &fmt.user_content(&mm_text, line))
         } else {
             fmt.end_of_model_turn_prompt()
                 .with(&fmt.user_turn_prompt(&chat::Prompt::literal(line), args.think))
@@ -4654,7 +4654,7 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
         let text = if args.raw {
             chat::Prompt::template(format!("{mm_text}{prompt}"))
         } else {
-            let content = chat::Prompt::user(&mm_text, &prompt);
+            let content = fmt.user_content(&mm_text, &prompt);
             first_turn_prompt(fmt, args, &[], &content)
         };
         return turn(&mut dec, &text);
@@ -4673,7 +4673,7 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
         }
         let text = if first {
             first = false;
-            let content = chat::Prompt::user(&mm_text, line);
+            let content = fmt.user_content(&mm_text, line);
             first_turn_prompt(fmt, args, &[], &content)
         } else {
             fmt.end_of_model_turn_prompt()

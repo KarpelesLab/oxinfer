@@ -1609,6 +1609,32 @@ fn deepseek41_chat_with_images() {
         "{cached} cached of the previous prompt's {}: {next}",
         tokens(&a)
     );
+    // A picture between two pieces of text stays there, as DeepSeek's encoder keeps content
+    // blocks in order (joined by blank lines): the prompt of the text with its blank line,
+    // plus the span and one more blank line; the same from an Anthropic request; and another
+    // reply than with the picture in front of the same text.
+    let url = json!({"type": "image_url", "image_url": {"url": format!("data:image/bmp;base64,{}", picture(1))}});
+    let (before, after) = (
+        json!({"type": "text", "text": "Look at this."}),
+        json!({"type": "text", "text": "What is it?"}),
+    );
+    let joined = ok(&[json!({"role": "user", "content": "Look at this.\n\nWhat is it?"})]);
+    let between = ok(&[json!({"role": "user", "content": [before, url, after]})]);
+    assert_eq!(tokens(&between), tokens(&joined) + 17 + 2, "{between}");
+    let first = ok(&[json!({"role": "user", "content": [url, before, after]})]);
+    assert_eq!(tokens(&first), tokens(&between));
+    assert_ne!(
+        first["choices"][0]["message"]["content"], between["choices"][0]["message"]["content"],
+        "the reply does not depend on where the picture is"
+    );
+    let req = json!({"model": "ds", "max_tokens": 8, "temperature": 0, "messages": [{"role": "user", "content": [
+        before,
+        {"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": picture(1)}},
+        after]}]});
+    let (st, body) = request(s.addr(), "POST", "/v1/messages", &req.to_string());
+    assert_eq!(st, 200, "{body}");
+    let m: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(m["content"][0]["text"], between["choices"][0]["message"]["content"], "{body}");
     // No tower: refused, and listed as text only.
     let (st, body) = ask("plain", &[with(1)]);
     assert!((400..500).contains(&st) && body.contains("no vision tower"), "{st} {body}");

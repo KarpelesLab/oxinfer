@@ -28,7 +28,8 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: String,
-    /// User messages: attachments placed before the text (see [`Engine::send_with_media`]).
+    /// User messages: attachments placed before the text (see [`Engine::send_with_media`]; for
+    /// another order, `parts`).
     pub media: Attachments,
     /// Assistant messages: the calls the reply ended on.
     pub tool_calls: Vec<ToolCall>,
@@ -43,6 +44,21 @@ pub struct Message {
     /// first), when known. DeepSeek V4 / V4.1 write a round's results in the order of the
     /// calls, as their encoders do.
     pub call: Option<usize>,
+    /// User messages: the content as the blocks it was given in, when their order is known
+    /// ([`Message::user_parts`]; empty otherwise). A format whose template keeps a message's
+    /// blocks in order (DeepSeek V4.1: text, image, text) renders these; every other format
+    /// renders `media`, then `content`.
+    pub parts: Vec<Part>,
+}
+
+/// One block of a user message's content ([`Message::parts`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Part {
+    Text(String),
+    /// The next image of the message's attachments ([`Attachments::images`], then its decoded
+    /// pictures).
+    Image,
 }
 
 impl Message {
@@ -73,6 +89,24 @@ impl Message {
         self.media = media;
         self
     }
+    /// A user message of blocks in order, `media` holding the images of its [`Part::Image`]
+    /// blocks. `content` is the text blocks joined by a newline, which with `media` is what a
+    /// format that does not keep the order renders.
+    pub fn user_parts(parts: Vec<Part>, media: Attachments) -> Self {
+        let texts: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text(t) => Some(t.as_str()),
+                Part::Image => None,
+            })
+            .collect();
+        Self {
+            content: texts.join("\n"),
+            media,
+            parts,
+            ..Self::new(Role::User, "")
+        }
+    }
     pub fn with_tool_calls(mut self, calls: Vec<ToolCall>) -> Self {
         self.tool_calls = calls;
         self
@@ -86,8 +120,11 @@ impl Message {
     /// Parses `{"role": "system" | "user" | "assistant" | "tool", "content": "...", "media": {...}
     /// (the [`Attachments::from_json`] format), "tool_calls": [{"name": ..., "arguments": {...}}],
     /// "name": "..." (a tool message's tool), "reasoning_content": "..." (a past reply's
-    /// reasoning), "call": N (a tool message's call, from 0)}` (every key but `role` optional;
-    /// the C API's format).
+    /// reasoning), "call": N (a tool message's call, from 0), "parts": ["text", {"type":
+    /// "image"}, ...] (a user message's blocks in order, see [`Message::parts`]: strings or
+    /// `{"type": "text", "text": ...}`, and one `{"type": "image"}` per image of `media`;
+    /// `content` defaults to the text blocks joined by a newline)}` (every key but `role`
+    /// optional; the C API's format).
     pub fn from_json(v: &serde_json::Value) -> Result<Self> {
         let o = v.as_object().context("message: expected a JSON object")?;
         let role = match o.get("role").and_then(|r| r.as_str()) {
@@ -106,7 +143,25 @@ impl Message {
                 "name" => m.name = val.as_str().map(str::to_string),
                 "reasoning_content" => m.reasoning = val.as_str().map(str::to_string),
                 "call" => m.call = val.as_u64().map(|n| n as usize),
+                "parts" => {
+                    for p in val.as_array().context("message: parts: expected an array")? {
+                        m.parts.push(match (p.as_str(), p.get("type").and_then(|t| t.as_str())) {
+                            (Some(t), _) => Part::Text(t.to_string()),
+                            (_, Some("text")) => Part::Text(p["text"].as_str().context("message: a text part without text")?.to_string()),
+                            (_, Some("image")) => Part::Image,
+                            _ => bail!("message: parts are strings, {{\"type\": \"text\", \"text\": ...}} or {{\"type\": \"image\"}}"),
+                        });
+                    }
+                }
                 _ => bail!("message: unknown key {k:?}"),
+            }
+        }
+        if !m.parts.is_empty() {
+            if role != Role::User {
+                bail!("message: parts go in user messages");
+            }
+            if !o.contains_key("content") {
+                m.content = Message::user_parts(m.parts.clone(), Attachments::default()).content;
             }
         }
         Ok(m)
@@ -577,7 +632,7 @@ impl Engine {
                         if !content.is_empty() {
                             content.push_literal("\n\n");
                         }
-                        content.append(&chat::Prompt::user(&mm_text, &rest[i].content));
+                        content.append(&user_content(fmt, rest[i], &mm_text)?);
                         i += 1;
                     }
                     if started {
@@ -682,7 +737,7 @@ pub(crate) fn render_conversation(
             }
             Role::User => {
                 let mm_text = media(&m.media)?;
-                parts.push(Part::User(chat::Prompt::user(&mm_text, &m.content)));
+                parts.push(Part::User(user_content(fmt, m, &mm_text)?));
                 started = true;
                 i += 1;
             }
@@ -768,6 +823,30 @@ pub fn conversation_ids(fmt: &dyn ChatFormat, tok: &Tokenizer, c: &ChatConfig, m
         false => bail!("a conversation with attachments is counted by an engine"),
     })?;
     prompt.encode(tok).map(Some)
+}
+
+/// The content of user message `m` as a prompt, `media` being the placeholders of its
+/// attachments as [`crate::mm`] writes them: [`ChatFormat::user_content`] (the attachments,
+/// then the text), or for a format that keeps a message's blocks in order
+/// ([`ChatFormat::content_blocks`]) and a message that has them, [`Message::parts`] in their
+/// order.
+pub(crate) fn user_content(fmt: &dyn ChatFormat, m: &Message, media: &str) -> Result<chat::Prompt> {
+    let Some((sep, image)) = fmt.content_blocks().filter(|_| !m.parts.is_empty()) else {
+        return Ok(fmt.user_content(media, &m.content));
+    };
+    let runs = chat::Prompt::image_runs(media, sep, image).with_context(|| format!("unexpected media placeholders {media:?}"))?;
+    let blocks: Vec<Option<&str>> = m
+        .parts
+        .iter()
+        .map(|p| match p {
+            Part::Text(t) => Some(t.as_str()),
+            Part::Image => None,
+        })
+        .collect();
+    chat::Prompt::blocks(sep, image, &runs, &blocks).with_context(|| {
+        let images = blocks.iter().filter(|b| b.is_none()).count();
+        format!("a message has {images} image part(s) and {} image(s)", runs.len())
+    })
 }
 
 #[cfg(test)]

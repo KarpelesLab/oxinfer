@@ -1566,7 +1566,9 @@ mod coreml_lm;
 
 #[path = "engine_chat.rs"]
 mod conversation;
-pub use conversation::{Message, Role, conversation_ids};
+#[cfg(all(test, feature = "server"))]
+pub(crate) use conversation::user_content;
+pub use conversation::{Message, Part, Role, conversation_ids};
 
 #[path = "engine_pool.rs"]
 mod pool_slots;
@@ -4288,7 +4290,7 @@ impl Engine {
     /// from GGUF, with its `mmproj` file: see [`EngineOptions::mmproj`]). Not for Core ML models.
     pub fn send_with_media(&mut self, user: &str, media: &Attachments, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         let (mm_text, feats) = self.prepare_media(media)?;
-        let prompt = self.user_prompt(&chat::Prompt::user(&mm_text, user));
+        let prompt = self.user_prompt(&self.fmt.user_content(&mm_text, user));
         let think = self.config.think;
         let reply = self.turn_prompt(&prompt, &feats, think)?.finish(self, on_delta)?;
         self.turns += 1;
@@ -6318,6 +6320,54 @@ mod tests {
         assert_eq!(ids.iter().filter(|&&t| t == crate::deepseek4::tiny::IMAGE_TOKEN).count(), 17);
         let r = e.chat(&convo(0), &mut quiet).unwrap();
         assert_eq!(r.stats.prompt_tokens, ids.len());
+        // Blocks in their order (text, picture, text, picture), as DeepSeek's encoder keeps
+        // them: each picture's span where its block is, the blocks joined by blank lines.
+        let mixed = |a: usize, b: usize| {
+            let parts = vec![
+                Part::Text("Compare this".into()),
+                Part::Image,
+                Part::Text("with this".into()),
+                Part::Image,
+            ];
+            let media = Attachments {
+                images: vec![pics[a].clone(), pics[b].clone()],
+                ..Default::default()
+            };
+            vec![Message::system("You look at pictures."), Message::user_parts(parts, media)]
+        };
+        let (p, feats) = e.render_prompt(&mixed(0, 1)).unwrap();
+        let span = IMAGE_PLACEHOLDER.repeat(17);
+        assert_eq!(
+            p.to_string(),
+            format!(
+                "<｜begin▁of▁sentence｜><｜System｜>You look at pictures.<｜User｜>Compare this\n\n{span}\n\nwith this\n\n{span}<｜Assistant｜></think>"
+            )
+        );
+        assert_eq!(feats.iter().map(|f| f.n).collect::<Vec<_>>(), [17, 17]);
+        let mixed_ids = p.encode(&e.tok).unwrap();
+        let at: Vec<usize> = (0..mixed_ids.len())
+            .filter(|&i| mixed_ids[i] == crate::deepseek4::tiny::IMAGE_TOKEN)
+            .collect();
+        assert_eq!(at.len(), 34);
+        assert!(at[16] + 1 < at[17], "no text between the two pictures");
+        assert_eq!((at[16] - at[0], at[33] - at[17]), (16, 16));
+        let m01 = load(&cpu_options()).chat(&mixed(0, 1), &mut quiet).unwrap();
+        assert_eq!(m01.stats.prompt_tokens, mixed_ids.len());
+        let m10 = load(&cpu_options()).chat(&mixed(1, 0), &mut quiet).unwrap();
+        assert_ne!(m01.tokens, m10.tokens, "the reply does not depend on the pictures' order");
+        // One image part too many for the message's pictures.
+        let mut bad = mixed(0, 1);
+        bad[1].media = pic(0);
+        let err = e.render(&bad).map(|_| ()).unwrap_err();
+        assert!(format!("{err:#}").contains("2 image part(s) and 1 image(s)"), "{err:#}");
+        // The placeholder spelled in the user's text is text: only the picture's 17 positions
+        // have its id (as one string the text would have an 18th).
+        let spelled = vec![Message::user(format!("What is {IMAGE_PLACEHOLDER}?")).with_media(pic(0))];
+        let (p, _) = e.render_prompt(&spelled).unwrap();
+        let count = |ids: &[u32]| ids.iter().filter(|&&t| t == crate::deepseek4::tiny::IMAGE_TOKEN).count();
+        assert_eq!(count(&p.encode(&e.tok).unwrap()), 17);
+        assert_eq!(count(e.tok.encode(p.to_string().as_str(), false).unwrap().get_ids()), 18);
+        load(&cpu_options()).chat(&spelled, &mut quiet).unwrap();
         // Another picture of the same size: the same prompt tokens, another reply.
         let other = load(&cpu_options()).chat(&convo(1), &mut quiet).unwrap();
         assert_eq!(other.stats.prompt_tokens, ids.len());
