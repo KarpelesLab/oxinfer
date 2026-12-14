@@ -405,7 +405,8 @@ fn main() -> Result<()> {
     let draft_path = oxinfer::engine::resolve_model(&draft_spec, None)?;
     let big = oxinfer::mistral4::too_big(oxinfer::safetensors::checkpoint_bytes(&dir));
     let files = ModelFiles::open(&dir, !big)?;
-    let dfiles = ModelFiles::open(&draft_path, true)?;
+    // (Mapped beside a streamed target, as the CLI opens it: a pass reads few of its experts.)
+    let dfiles = ModelFiles::open(&draft_path, !big)?;
     let tok = oxinfer::engine::load_tokenizer(&dir)?;
     let eos = oxinfer::config::load_eos_ids(&dir);
     let encode = |text: String| -> Result<Vec<u32>> { Ok(tok.encode(text, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec()) };

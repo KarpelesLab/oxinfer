@@ -24,7 +24,13 @@
 //! `--ppl TEXT_FILE N_CTX N_CHUNKS` (GGUF) is `llama-perplexity -c N_CTX --chunks N_CHUNKS` on the
 //! same text: the text tokenized (after a BOS if the header adds one), cut into chunks of `N_CTX`
 //! tokens, each run from an empty context (its first token replaced by that BOS), the second half
-//! of each chunk scored; `--ids-out` writes the token ids.
+//! of each chunk scored; `--ids-out` writes the token ids. A chunk runs in passes of `--chunk`
+//! tokens (default 256; the whole chunk when the model is streamed).
+//!
+//! `--layers TEXT|@IDS_FILE OUT.bin` prefills the prompt in one pass and writes the mean of the
+//! residual copies entering every layer and leaving the last one (f32, `[tokens, layers + 1,
+//! hidden]`), then the logits after the prompt: to find where two kernels (`--cpu`,
+//! `OXINFER_PREFILL_GEMM`) part.
 //!
 //! Prints, for the prefill (in chunks of N tokens, default the whole prompt) and for the
 //! token-by-token decode, the largest logit difference, the mean KL divergence and the agreement
@@ -91,7 +97,15 @@ fn report(what: &str, ours: &[f32], refs: &[f32], vocab: usize) {
 }
 
 /// `--ppl`: see the module documentation.
-fn perplexity(m: &DeepSeek4Model, dir: &Path, text: &str, n_ctx: usize, n_chunks: usize, ids_out: Option<&str>) -> Result<()> {
+fn perplexity(
+    m: &DeepSeek4Model,
+    dir: &Path,
+    text: &str,
+    n_ctx: usize,
+    n_chunks: usize,
+    piece: usize,
+    ids_out: Option<&str>,
+) -> Result<()> {
     let hd = oxinfer::gguf::header(dir)?;
     let bos = hd
         .get("tokenizer.ggml.bos_token_id")
@@ -120,7 +134,7 @@ fn perplexity(m: &DeepSeek4Model, dir: &Path, text: &str, n_ctx: usize, n_chunks
         }
         let mut sess = m.new_session();
         let mut hs = Vec::with_capacity(n_ctx * h);
-        for piece in chunk.chunks(256) {
+        for piece in chunk.chunks(piece) {
             hs.extend(m.forward_hidden(&mut sess, piece));
         }
         let logits = m.logits(&hs[first * h..], n_ctx - first);
@@ -145,6 +159,30 @@ fn perplexity(m: &DeepSeek4Model, dir: &Path, text: &str, n_ctx: usize, n_chunks
         (nll / count as f64).exp(),
         nll / count as f64
     );
+    Ok(())
+}
+
+/// `--layers`: see the module documentation.
+fn layers_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, out: &str) -> Result<()> {
+    let ids: Vec<u32> = match prompt.strip_prefix('@') {
+        Some(f) => std::fs::read_to_string(f)?
+            .split_whitespace()
+            .map(|v| v.parse::<u32>())
+            .collect::<Result<_, _>>()?,
+        None => {
+            let tok = oxinfer::gguf::header(dir)?.tokenizer()?;
+            let enc = tok.encode(prompt, false).map_err(|e| anyhow::anyhow!("encode: {e}"))?;
+            enc.get_ids().to_vec()
+        }
+    };
+    let layers: Vec<usize> = (0..=m.cfg.num_hidden_layers).collect();
+    let mut feats = Vec::new();
+    let mut sess = m.new_session();
+    let hs = m.forward_capture(&mut sess, &ids, &layers, &mut feats);
+    let h = m.cfg.hidden_size;
+    feats.extend(m.logits(&hs[hs.len() - h..], 1));
+    std::fs::write(out, feats.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+    println!("{}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
     Ok(())
 }
 
@@ -215,6 +253,12 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let layers = if refp == "--layers" {
+        let g = "--layers TEXT|@IDS_FILE OUT.bin";
+        Some((args.next().context(g)?, args.next().context(g)?))
+    } else {
+        None
+    };
     let (mut no_stream, mut ids_out) = (false, None);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -229,7 +273,7 @@ fn main() -> Result<()> {
             other => anyhow::bail!("unknown argument {other}"),
         }
     }
-    mmap |= refp == "--load" || greedy.is_some() || ppl.is_some();
+    mmap |= refp == "--load" || greedy.is_some() || ppl.is_some() || layers.is_some();
     let dev = if cpu {
         oxinfer::platform::DevicePref::Cpu
     } else {
@@ -240,7 +284,7 @@ fn main() -> Result<()> {
     let cfg = oxinfer::config::DeepSeek4Config::load(&dir)?;
     let files = ModelFiles::open(&dir, !mmap)?;
     let mut m = DeepSeek4Model::load(cfg, &files, oxinfer::model::Quant::Bf16)?;
-    if greedy.is_some() || ppl.is_some() {
+    if greedy.is_some() || ppl.is_some() || layers.is_some() {
         let size = oxinfer::safetensors::checkpoint_bytes(&dir);
         let streamer = if oxinfer::deepseek4::too_big(size) && !no_stream {
             let s = oxinfer::stream::attach_deepseek4(&mut m, &files, oxinfer::deepseek4::default_stream().with_env())?;
@@ -254,9 +298,15 @@ fn main() -> Result<()> {
         } else {
             None
         };
-        let r = match (greedy, ppl) {
-            (Some((prompt, n_gen, out)), _) => greedy_dump(&m, &dir, &prompt, n_gen, &out, ids_out.as_deref()),
-            (_, Some((text, n_ctx, n_chunks))) => perplexity(&m, &dir, &text, n_ctx, n_chunks, ids_out.as_deref()),
+        let r = match (greedy, ppl, layers) {
+            (Some((prompt, n_gen, out)), _, _) => greedy_dump(&m, &dir, &prompt, n_gen, &out, ids_out.as_deref()),
+            (_, Some((text, n_ctx, n_chunks)), _) => {
+                // A streamed model reads most of its experts in every pass of a few hundred
+                // tokens: one pass per chunk then, as the engine prefills it.
+                let piece = chunk.unwrap_or(if streamer.is_some() { n_ctx } else { 256 }).max(1);
+                perplexity(&m, &dir, &text, n_ctx, n_chunks, piece, ids_out.as_deref())
+            }
+            (_, _, Some((prompt, out))) => layers_dump(&m, &dir, &prompt, &out),
             _ => unreachable!(),
         };
         m.set_stream(None);
