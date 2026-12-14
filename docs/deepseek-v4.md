@@ -146,6 +146,13 @@ relative on all 5 slots (KL 1e-11); the real converted draft on the real target'
 same 5 drafts. Greedy output with DSpark is the plain greedy output (128 tokens, checked;
 verification passes are bit-identical to one-token forwards, `OXINFER_CHECK_SPEC=1`).
 
+No repository ships this draft beside a V4 GGUF (`unsloth/DeepSeek-V4-Flash-GGUF` has none in
+its December 2026 listing: the file is one's own conversion of the 10.9 GB of stages), so
+nothing is fetched with a V4 model, and the default-draft path (the draft found beside the
+model, the fallback when it does not load) was checked on the loader alone since it changed:
+no generation was run again, the model's smallest quantization (`UD-IQ1_S`, 82.5 GB; the
+catalog's `UD-Q2_K_XL` is 96.8 GB) being too large for the 96 GB machine that was free for it.
+
 Acceptance and speed (greedy, 128 tokens, `--no-system --threads 12`, three alternated rounds
 each, under the load above; tokens per verification pass and drafts accepted in parentheses):
 

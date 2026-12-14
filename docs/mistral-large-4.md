@@ -196,7 +196,12 @@ A GGUF model uses the `dspark*.gguf` beside it (its folder or the one above) by 
 a discrete CUDA card, where a draft nobody asked for is not used). A default draft that does not load or fit is left with a one-line note and the model
 decodes plainly (see [speculative decoding](speculative-decoding.md)); the loader reads the 41
 tensors of unsloth's Q8_0 file against the headers of the model's six `UD-IQ1_S` parts
-(`dspark_check MODEL DRAFT --load`):
+(`dspark_check MODEL DRAFT --load`). That check is all the default-draft path (the fetch with
+the model, the fallback when the draft does not load) has had on these weights: no generation
+was run with it since, the repository's smallest quantization (`UD-IQ1_S`, 233 GB in the
+December 2026 listing; the draft file is 2.25 GB) being too large for the 96 GB machine that
+was free for it (the agreement and speed figures below are of the draft given by path).
+The commands:
 
 ```sh
 M=~/.cache/oxinfer/hub/unsloth--Mistral-Large-4-1T-A52B-GGUF
