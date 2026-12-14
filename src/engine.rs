@@ -1185,6 +1185,20 @@ pub struct ChatConfig {
     /// the prompt (DeepSeek V4.1: a budget from 1 to 100, 75 when None; DeepSeek V4: `Max`
     /// only). Shapes the start of a conversation, as `system`, `think` and `tools` do.
     pub reasoning_effort: Option<chat::ReasoningEffort>,
+    /// A `latest_reminder` message (the date, the place, the language) for the chat formats
+    /// that have one (DeepSeek V4 / V4.1: `<｜latest_reminder｜>` and this text), written after
+    /// the system messages that open the conversation, before its first other message. A
+    /// conversation that has such a message of its own ([`Role::LatestReminder`]) keeps its
+    /// own. An error for the other formats.
+    pub latest_reminder: Option<String>,
+    /// The task of every user message that has none ([`Message::task`]), for the chat formats
+    /// that have task tokens (DeepSeek V4 / V4.1). An error for the other formats.
+    pub task: Option<chat::Task>,
+    /// Keeps the reasoning of every past reply in the prompt in thinking mode (DeepSeek V4 /
+    /// V4.1: the encoders' `drop_thinking` off). Off, the default, they drop the reasoning of
+    /// the replies before the last user message unless tools are declared, in
+    /// [`Engine::chat`] and in a stateful session ([`Engine::send`]) alike.
+    pub keep_reasoning: bool,
 }
 
 impl Default for ChatConfig {
@@ -1199,6 +1213,9 @@ impl Default for ChatConfig {
             logprobs: None,
             no_repeat_ngram: 0,
             reasoning_effort: None,
+            latest_reminder: None,
+            task: None,
+            keep_reasoning: false,
         }
     }
 }
@@ -1575,7 +1592,7 @@ mod coreml_lm;
 mod conversation;
 #[cfg(all(test, feature = "server"))]
 pub(crate) use conversation::render_conversation;
-pub use conversation::{Message, Part, Role, conversation_ids};
+pub use conversation::{Message, Part, Role, conversation_ids, conversation_ids_with};
 
 #[path = "engine_pool.rs"]
 mod pool_slots;
@@ -2175,6 +2192,11 @@ pub struct Engine {
     /// The tokens in the cache when it holds exactly what [`Engine::chat`] fed and generated
     /// (None after any other turn), for the next call to reuse.
     chat_ids: Option<Vec<u32>>,
+    /// The messages of the conversation the cache holds, for the chat formats that render a
+    /// conversation as a whole ([`Engine::send`] renders it again with each message).
+    session: conversation::SessionMessages,
+    /// Whether the last [`Engine::chat`] reply was generated in thinking mode.
+    thought: bool,
     /// The default system prompts of the latest [`Engine::chat`] conversations, of this engine
     /// and its forks ([`Engine::fork`]), newest last.
     default_systems: Arc<std::sync::Mutex<Vec<conversation::DefaultSystem>>>,
@@ -3283,6 +3305,8 @@ impl Engine {
             turns: 0,
             unfed: None,
             chat_ids: None,
+            session: Default::default(),
+            thought: false,
             default_systems: Default::default(),
             #[cfg(test)]
             clock_override: None,
@@ -3370,6 +3394,8 @@ impl Engine {
             turns: 0,
             unfed: None,
             chat_ids: None,
+            session: Default::default(),
+            thought: false,
             default_systems: Default::default(),
             #[cfg(test)]
             clock_override: None,
@@ -3705,6 +3731,7 @@ impl Engine {
         self.turns = 0;
         self.unfed = None;
         self.chat_ids = None;
+        self.session = Default::default();
         self.pcache_pending = false;
         self.iv.edited = false;
         self.install_iv();
@@ -4236,7 +4263,9 @@ impl Engine {
 
     /// The text [`Engine::send`] would feed for `user` (the chat template applied). The tokens
     /// it feeds are [`Engine::prompt_ids`], which are not always those of this text encoded as
-    /// one string.
+    /// one string. (After the first turn of a format that renders whole conversations, DeepSeek
+    /// V4 / V4.1, this is the turn alone: [`Engine::send`] may also write the turns before it
+    /// again, see there.)
     pub fn prompt_text(&self, user: &str) -> String {
         self.user_prompt(&chat::Prompt::literal(user)).to_string()
     }
@@ -4258,11 +4287,13 @@ impl Engine {
                 SystemPrompt::Text(t) => Some(t.clone()),
             };
             // (A format that renders whole conversations: a conversation of this one message,
-            // which also takes the reasoning effort.)
-            let turns = [chat::Turn::User(content.clone())];
-            let mut conv = chat::Conversation::new(&turns);
-            (conv.system, conv.tools, conv.think, conv.effort) = (system.as_deref(), &c.tools, c.think, c.reasoning_effort);
-            fmt.conversation_prompt(&conv)
+            // which also takes the reasoning effort, the reminder, the task and the response
+            // format.)
+            let mut turns = Vec::new();
+            turns.extend(c.latest_reminder.as_deref().map(chat::Turn::Reminder));
+            turns.push(chat::Turn::User(content.clone()));
+            turns.extend(c.task.map(chat::Turn::Task));
+            fmt.conversation_prompt(&c.conversation(system.as_deref(), &turns))
                 .unwrap_or_else(|| fmt.first_turn_prompt(system.as_deref(), c.think, &c.tools, content))
         } else {
             // The previous reply's stop token was sampled but never fed.
@@ -4271,6 +4302,18 @@ impl Engine {
     }
 
     /// Sends a user message and generates the reply, streaming it to `on_delta`.
+    ///
+    /// For the chat formats that render a conversation as a whole (DeepSeek V4 / V4.1) the
+    /// engine keeps the session's messages and renders the conversation as
+    /// [`Engine::chat`] does, so that a session reads as the encoders write it: in thinking
+    /// mode without tools the turns before the new message are closed and their reasoning is
+    /// gone ([`ChatConfig::keep_reasoning`] keeps it). What the cache holds is reused as far
+    /// as the two agree: all of it when the conversation's text only grows (chat mode, tools,
+    /// `keep_reasoning`: the replies stay as the model wrote them, token for token), else up
+    /// to the end of the previous prompt, where the cache has a checkpoint
+    /// ([`EngineOptions::prompt_checkpoints`]), and the last reply's text is fed again without
+    /// its reasoning. A context that came from elsewhere (a restored snapshot,
+    /// [`Engine::complete`]) is continued as it is: the turn is appended.
     pub fn send(&mut self, user: &str, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.send_with(user, &[], &[], on_delta)
     }
@@ -4296,6 +4339,10 @@ impl Engine {
     /// images and videos for Qwen3.5 / 3.6 / 3.8 checkpoints that include the vision tower (or,
     /// from GGUF, with its `mmproj` file: see [`EngineOptions::mmproj`]). Not for Core ML models.
     pub fn send_with_media(&mut self, user: &str, media: &Attachments, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
+        if self.session_known() {
+            return self.send_session(vec![Message::user(user).with_media(media.clone())], on_delta);
+        }
+        self.check_format_options()?;
         let (mm_text, feats) = self.prepare_media(media)?;
         let prompt = self.user_prompt(&self.fmt.user_content(&mm_text, user));
         let think = self.config.think;
@@ -4463,6 +4510,13 @@ impl Engine {
 
     /// Feeds the results of the calls a reply ended on; the model continues its answer.
     pub fn send_tool_results(&mut self, results: &[ToolResult], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
+        if self.session_known() && self.session.answers_calls() {
+            let results = results.iter().map(|r| Message::tool(r.name.clone(), r.content.clone()));
+            return self.send_session(results.collect(), on_delta);
+        }
+        // (Results of no known calls: appended as they are, and the session's messages are no
+        // longer known.)
+        self.session = Default::default();
         let prompt = self.fmt.tool_results_prompt(results, self.config.think);
         let think = self.config.think;
         self.turn_prompt(&prompt, &[], think)?.finish(self, on_delta)

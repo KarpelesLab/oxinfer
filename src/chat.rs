@@ -114,6 +114,69 @@ impl std::str::FromStr for ReasoningEffort {
     }
 }
 
+/// A task of DeepSeek V4 / V4.1 (the encoders' "quick instruction" tokens, `DS_TASK_SP_TOKENS`):
+/// a control token written after a message in place of the generation prompt, after which the
+/// model gives a short answer of its own kind (a routing decision, search queries, a title)
+/// instead of a reply. See [`Turn::Task`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Task {
+    /// `<｜action｜>`, after the generation prompt (`<｜Assistant｜>` and the think token):
+    /// whether the user's message needs a web search or can be answered directly.
+    Action,
+    /// `<｜query｜>`: search queries for the user's message.
+    Query,
+    /// `<｜authority｜>`: how authoritative the sources of an answer must be.
+    Authority,
+    /// `<｜domain｜>`: the domain of the user's message.
+    Domain,
+    /// `<｜title｜>`, after a reply and its end-of-sentence token: a title for the conversation.
+    Title,
+    /// `<｜read_url｜>`: whether each URL of the user's message is to be fetched and read.
+    ReadUrl,
+}
+
+impl Task {
+    /// Every task, in the encoders' order.
+    pub const ALL: [Task; 6] = [Task::Action, Task::Query, Task::Authority, Task::Domain, Task::Title, Task::ReadUrl];
+
+    /// The encoders' name of the task (a message's `"task"`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Action => "action",
+            Self::Query => "query",
+            Self::Authority => "authority",
+            Self::Domain => "domain",
+            Self::Title => "title",
+            Self::ReadUrl => "read_url",
+        }
+    }
+
+    /// The task's control token.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Action => "<｜action｜>",
+            Self::Query => "<｜query｜>",
+            Self::Authority => "<｜authority｜>",
+            Self::Domain => "<｜domain｜>",
+            Self::Title => "<｜title｜>",
+            Self::ReadUrl => "<｜read_url｜>",
+        }
+    }
+}
+
+impl std::str::FromStr for Task {
+    type Err = String;
+
+    /// One of the encoders' names: `action`, `query`, `authority`, `domain`, `title`, `read_url`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        Self::ALL.into_iter().find(|t| t.name() == s).ok_or_else(|| {
+            let names: Vec<&str> = Self::ALL.iter().map(|t| t.name()).collect();
+            format!("task {s:?}: expected one of {}", names.join(", "))
+        })
+    }
+}
+
 /// One message of a [`Conversation`], after the system part that opens it.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -132,6 +195,18 @@ pub enum Turn<'a> {
     },
     /// The results of a reply's calls.
     ToolResults(&'a [ToolResult]),
+    /// The results of a reply's calls, each as its content in parts ([`Prompt::blocks`]: text
+    /// and images in their order), for a format that takes images in a tool result
+    /// (DeepSeek V4.1).
+    ToolContents(Vec<Prompt>),
+    /// A `latest_reminder` message of DeepSeek V4 / V4.1 (the date, the place, the language:
+    /// `<｜latest_reminder｜>` and the text, where the message stands). It opens no turn.
+    Reminder(&'a str),
+    /// The task of the message before it (a user message or a reply): its token takes the place
+    /// of the generation prompt, and the reply that follows it in a conversation is written
+    /// without reasoning. As the encoders have it, a user message merged into the one before it
+    /// (consecutive user messages, a user message after tool results) loses its task.
+    Task(Task),
 }
 
 /// A whole conversation for [`ChatFormat::conversation_prompt`]: the system prompt that opens
@@ -146,6 +221,14 @@ pub struct Conversation<'a> {
     /// None: the format's default.
     pub effort: Option<ReasoningEffort>,
     pub turns: &'a [Turn<'a>],
+    /// What the reply must adhere to, for the formats that say it in the system part (DeepSeek
+    /// V4 / V4.1: a `## Response Format:` section with this value as JSON, the encoders'
+    /// `response_format` of a system message).
+    pub response_format: Option<&'a serde_json::Value>,
+    /// Keeps the reasoning of every past reply in thinking mode (the encoders' `drop_thinking`
+    /// off). Off, the default, DeepSeek V4 / V4.1 drop the reasoning of the replies before the
+    /// last user message unless tools are declared.
+    pub keep_reasoning: bool,
 }
 
 impl<'a> Conversation<'a> {
@@ -1177,7 +1260,7 @@ impl DeepSeekChat {
 /// is known, in the order DeepSeek's encoders write them (`sort_tool_results_by_call_order`):
 /// that of the calls when a result names its call (a stable sort; a result of no known call
 /// counts as the first call's), else as given.
-pub(crate) fn results_in_call_order(mut results: Vec<(Option<usize>, ToolResult)>) -> Vec<ToolResult> {
+pub(crate) fn results_in_call_order<T>(mut results: Vec<(Option<usize>, T)>) -> Vec<T> {
     if results.len() > 1 && results.iter().any(|r| r.0.is_some()) {
         results.sort_by_key(|r| r.0.unwrap_or(0));
     }
@@ -1195,19 +1278,30 @@ enum DeepSeek {
 /// results and consecutive user messages are one user message of blocks).
 enum DeepSeekMessage<'a> {
     System(&'a str),
-    /// The blocks joined by blank lines, and whether one of them is text (a message of tool
-    /// results alone does not start a turn in V4.1).
-    User(Prompt, bool),
+    /// The blocks joined by blank lines, whether one of them is text or an image (a message
+    /// of tool results alone does not start a turn in V4.1), and the message's task.
+    User(Prompt, bool, Option<Task>),
     Assistant {
         content: &'a str,
         reasoning: &'a str,
         calls: &'a [ToolCall],
+        task: Option<Task>,
     },
+    Reminder(&'a str),
+}
+
+impl DeepSeekMessage<'_> {
+    fn task(&self) -> Option<Task> {
+        match self {
+            Self::User(_, _, task) | Self::Assistant { task, .. } => *task,
+            _ => None,
+        }
+    }
 }
 
 /// A conversation as DeepSeek's encoders render it (`encode_messages` of `encoding_dsv4.py` and
-/// of V4.1's `encoding.py`, with `drop_thinking` at its default), in parts marked as V4.1's
-/// encoder marks them for `tokenize_prompt`.
+/// of V4.1's `encoding.py`), in parts marked as V4.1's encoder marks them for
+/// `tokenize_prompt`.
 ///
 /// In thinking mode without tools, the turns before the last user message (in V4.1 a system
 /// message among the others counts as one, and a message of tool results alone does not; V4
@@ -1216,6 +1310,15 @@ enum DeepSeekMessage<'a> {
 /// tools declared no reasoning is dropped: every turn is `<think>reasoning</think>reply` (the
 /// reasoning empty when the message has none). The last message's generation prompt follows
 /// the same rule; a reply that is the last message is left open (no end-of-sentence token).
+/// [`Conversation::keep_reasoning`] is the encoders' `drop_thinking` off: nothing is dropped,
+/// as with tools.
+///
+/// A `latest_reminder` message is `<｜latest_reminder｜>` and its text where it stands; it opens
+/// no turn, and the message before it is followed by what it would be followed by before a
+/// reply (a user message by the generation prompt). A message's task ([`Turn::Task`]) puts its
+/// token in place of the generation prompt (after it for `action`), and the reply after a
+/// message with a task has no reasoning part. [`Conversation::response_format`] is a section
+/// of the system message that opens the conversation, after the tools.
 fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
     use DeepSeekMessage as M;
     let v41 = v == DeepSeek::V41;
@@ -1240,47 +1343,78 @@ fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
         joined = system.into_iter().chain(all).collect::<Vec<_>>().join("\n\n");
         system = Some(&joined);
     }
-    let head = system.is_some() || !c.tools.is_empty();
+    // (The tools and the response format are fields of the system message that opens the
+    // conversation: an empty one when there is no system prompt.)
+    let head = system.is_some() || !c.tools.is_empty() || c.response_format.is_some();
     if head {
         msgs.push(M::System(system.unwrap_or("")));
     }
+    // (`merge_tool_messages`: a tool result joins the user message before it; a user message
+    // joins one that has no task.)
     let block = |msgs: &mut Vec<M>, p: &Prompt, text: bool| match msgs.last_mut() {
-        Some(M::User(blocks, has_text)) => {
+        Some(M::User(blocks, has_text, task)) if !text || task.is_none() => {
             blocks.push_literal("\n\n");
             blocks.append(p);
             *has_text |= text;
+            false
         }
-        _ => msgs.push(M::User(p.clone(), text)),
+        _ => {
+            msgs.push(M::User(p.clone(), text, None));
+            true
+        }
     };
+    // Whether the message before a `Turn::Task` takes it: a reply, or a user message of its
+    // own (one merged into the message before it loses its task, as in the encoders).
+    let mut takes_task = false;
     for t in turns {
+        let mut own = false;
         match t {
             Turn::System(_) if !v41 => {}
             Turn::System(s) => msgs.push(M::System(s)),
-            Turn::User(p) => block(&mut msgs, p, true),
+            Turn::User(p) => own = block(&mut msgs, p, true),
             Turn::ToolResults(results) => {
                 for r in *results {
                     block(&mut msgs, &Prompt::literal(crate::tools::deepseek::response(r)), false);
                 }
             }
-            Turn::Assistant { content, reasoning, calls } => msgs.push(M::Assistant {
-                content,
-                reasoning: reasoning.unwrap_or(""),
-                calls,
-            }),
+            Turn::ToolContents(results) => {
+                for r in results {
+                    let mut p = Prompt::literal("<tool_result>");
+                    p.append(r);
+                    p.push_literal("</tool_result>");
+                    block(&mut msgs, &p, false);
+                }
+            }
+            Turn::Assistant { content, reasoning, calls } => {
+                msgs.push(M::Assistant {
+                    content,
+                    reasoning: reasoning.unwrap_or(""),
+                    calls,
+                    task: None,
+                });
+                own = true;
+            }
+            Turn::Reminder(s) => msgs.push(M::Reminder(s)),
+            Turn::Task(task) => {
+                if let (true, Some(M::User(_, _, t) | M::Assistant { task: t, .. })) = (takes_task, msgs.last_mut()) {
+                    *t = Some(*task);
+                }
+            }
             // (A kind of message added later: nothing these encoders render.)
             #[allow(unreachable_patterns)]
             _ => {}
         }
+        takes_task = own;
     }
     let last_user = msgs.iter().enumerate().rposition(|(i, m)| match m {
-        M::User(_, text) => *text || !v41,
+        M::User(_, text, _) => *text || !v41,
         M::System(_) => v41 && i > 0,
-        M::Assistant { .. } => false,
+        M::Assistant { .. } | M::Reminder(_) => false,
     });
     // (`idx > last_user` and `idx >= last_user` of the encoder, whose index is -1 without one.)
     let after = |i: usize| last_user.is_none_or(|l| i > l);
     let from = |i: usize| last_user.is_none_or(|l| i >= l);
-    let drop = c.tools.is_empty();
+    let drop = c.tools.is_empty() && !c.keep_reasoning;
     let mut p = Prompt::new();
     p.push_control("<｜begin▁of▁sentence｜>");
     for (i, m) in msgs.iter().enumerate() {
@@ -1296,7 +1430,8 @@ fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
                 p.push_literal(DeepSeekChat::EFFORT_MAX);
             }
         }
-        let next_replies = matches!(msgs.get(i + 1), None | Some(M::Assistant { .. }));
+        // (The encoders' transition: before a reply or a reminder, and after the last message.)
+        let next_replies = matches!(msgs.get(i + 1), None | Some(M::Assistant { .. } | M::Reminder(_)));
         let mut generation = false;
         match m {
             M::System(content) => {
@@ -1315,14 +1450,32 @@ fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
                         p.push_literal(&crate::tools::deepseek::tools_block(c.tools));
                     }
                 }
+                if let (true, 0, Some(format)) = (head, i, c.response_format) {
+                    if v41 || system.is_some() || !c.tools.is_empty() {
+                        p.push_literal("\n\n");
+                    }
+                    p.push_literal("## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+                    p.push_literal(&crate::tools::deepseek::to_json(format));
+                }
             }
-            M::User(blocks, _) => {
+            M::User(blocks, ..) => {
                 p.push_control("<｜User｜>");
                 p.append(blocks);
                 generation = next_replies;
             }
-            M::Assistant { content, reasoning, calls } => {
-                if c.think && (!drop || after(i)) {
+            M::Reminder(content) => {
+                p.push_control("<｜latest_reminder｜>");
+                p.push_literal(content);
+            }
+            M::Assistant {
+                content,
+                reasoning,
+                calls,
+                task,
+            } => {
+                // (The answer to a task has no reasoning part.)
+                let answers_task = i > 0 && msgs[i - 1].task().is_some();
+                if c.think && !answers_task && (!drop || after(i)) {
                     p.push_marked(reasoning, grounding);
                     p.push_control("</think>");
                 }
@@ -1334,14 +1487,25 @@ fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
                         p.push_literal(&crate::tools::deepseek::calls(calls));
                     }
                 }
-                if i + 1 < msgs.len() {
+                // (A reply that is the last message is one to continue, unless a task follows.)
+                if i + 1 < msgs.len() || task.is_some() {
                     p.push_control(DeepSeekChat::EOS);
                 }
             }
         }
-        if generation {
-            p.push_control("<｜Assistant｜>");
-            p.push_control(if c.think && (!drop || from(i)) { "<think>" } else { "</think>" });
+        match m.task().filter(|_| next_replies) {
+            Some(task) => {
+                if task == Task::Action {
+                    p.push_control("<｜Assistant｜>");
+                    p.push_control(if c.think { "<think>" } else { "</think>" });
+                }
+                p.push_control(task.token());
+            }
+            None if generation => {
+                p.push_control("<｜Assistant｜>");
+                p.push_control(if c.think && (!drop || from(i)) { "<think>" } else { "</think>" });
+            }
+            None => {}
         }
     }
     // V4's encoder has no tokenizing rule: its prompt is its text.
@@ -3062,6 +3226,8 @@ mod tests {
             User(String),
             Assistant(String, Option<String>, Vec<ToolCall>),
             Results(Vec<ToolResult>),
+            Reminder(String),
+            Task(Task),
         }
         let tools = fixture_tools(c);
         let messages = c["messages"].as_array().unwrap();
@@ -3072,6 +3238,7 @@ mod tests {
             let content = m["content"].as_str().unwrap().to_string();
             i += 1;
             parts.push(match m["role"].as_str().unwrap() {
+                "latest_reminder" => Part::Reminder(content),
                 "system" => Part::System(content),
                 "user" => Part::User(content),
                 "assistant" => Part::Assistant(
@@ -3093,10 +3260,13 @@ mod tests {
                 }
                 r => panic!("role {r}"),
             });
+            parts.extend(m["task"].as_str().map(|t| Part::Task(t.parse().unwrap())));
         }
         let turns: Vec<Turn> = parts
             .iter()
             .map(|p| match p {
+                Part::Reminder(t) => Turn::Reminder(t),
+                Part::Task(t) => Turn::Task(*t),
                 Part::System(t) => Turn::System(t),
                 Part::User(t) => Turn::User(Prompt::user("", t)),
                 Part::Assistant(content, reasoning, calls) => Turn::Assistant {
@@ -3110,6 +3280,8 @@ mod tests {
         let mut conv = Conversation::new(&turns);
         conv.system = c["system"].as_str();
         (conv.tools, conv.think, conv.effort) = (&tools, c["think"].as_bool().unwrap(), fixture_effort(c));
+        conv.response_format = Some(&c["response_format"]).filter(|f| !f.is_null());
+        conv.keep_reasoning = c["keep_reasoning"].as_bool().unwrap();
         f.conversation_prompt(&conv).unwrap()
     }
 
@@ -3198,8 +3370,8 @@ mod tests {
             marked += differs as usize;
             tokens += want.len();
         }
-        // The encoder's own test conversations (roles and tasks this format does not render):
-        // its text and control tokens, tokenized here.
+        // The encoder's own test conversations (with fields this format does not render: tools
+        // on a system message among the others): its text and control tokens, tokenized here.
         for c in fixture["encoder"].as_array().unwrap() {
             let text = c["text"].as_str().unwrap();
             let (mut p, mut at) = (Prompt::new(), 0);
@@ -3215,7 +3387,7 @@ mod tests {
             cases += 1;
             tokens += want.len();
         }
-        assert_eq!(calls, 25);
+        assert_eq!(calls, 32);
         (cases, marked, tokens)
     }
 
@@ -3271,7 +3443,7 @@ mod tests {
     fn deepseek41_tokens_match_encoder() {
         let tok = crate::tokenizer::Tokenizer::from_bytes(include_str!("../tests/data/deepseek41_tokenizer_small.json")).unwrap();
         let (cases, marked, tokens) = deepseek41_against_encoder(&tok, "small");
-        assert_eq!((cases, marked), (75, 12));
+        assert_eq!((cases, marked), (127, 21));
         assert!(tokens > 30000, "{tokens}");
     }
 
@@ -3295,7 +3467,7 @@ mod tests {
             calls += calls_round_trip(&DeepSeekChat, c);
             cases += 1;
         }
-        assert_eq!((cases, by_turn, calls), (38, 18, 12));
+        assert_eq!((cases, by_turn, calls), (79, 19, 15));
     }
 
     /// With the checkpoint's own tokenizer: `$OXINFER_DS41_TOKENIZER` is its `tokenizer.json`,

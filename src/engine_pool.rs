@@ -45,6 +45,8 @@ impl Engine {
             turns: 0,
             unfed: None,
             chat_ids: None,
+            session: Default::default(),
+            thought: false,
             default_systems: self.default_systems.clone(),
             #[cfg(test)]
             clock_override: self.clock_override,
@@ -180,6 +182,9 @@ pub struct EnginePool {
     slots: Vec<Slot>,
     tok: Tokenizer,
     fmt: &'static (dyn crate::chat::ChatFormat + Sync),
+    /// The model's folder and where its vision tower comes from
+    /// ([`EnginePool::media_placeholders`]).
+    media: (std::path::PathBuf, crate::pixtral::Mmproj),
     group: Arc<Group>,
     /// [`EnginePool::set_cache_budget`] (`u64::MAX`: none).
     budget: AtomicU64,
@@ -354,6 +359,7 @@ impl EnginePool {
         Self {
             tok: engines[0].tok.clone(),
             fmt: engines[0].chat_format(),
+            media: (engines[0].info.path.clone(), engines[0].mmproj.clone()),
             slots: engines
                 .into_iter()
                 .map(|e| Slot {
@@ -666,6 +672,19 @@ impl EnginePool {
     /// The model's chat format ([`Engine::chat_format`]).
     pub fn chat_format(&self) -> &'static (dyn crate::chat::ChatFormat + Sync) {
         self.fmt
+    }
+
+    /// The placeholders of a message's attachments as the engine writes them in the prompt,
+    /// for the models whose soft tokens are counted without their encoder
+    /// ([`crate::mm::deepseek41_placeholders`]: DeepSeek V4.1, whose image spans follow from the
+    /// images' sizes); None for the others. No session is taken. For
+    /// [`crate::engine::conversation_ids_with`].
+    pub fn media_placeholders(&self, media: &Attachments) -> Result<Option<String>> {
+        let mut req = crate::mm::MmRequest::new(&self.media.0, &media.images, &media.audios);
+        req.videos = &media.videos;
+        req.max_soft_tokens = media.max_soft_tokens;
+        req.mmproj = self.media.1.clone();
+        crate::mm::deepseek41_placeholders(&req)
     }
 
     /// Sessions in the pool.

@@ -16,14 +16,16 @@ the added tokens but the placeholders), so that the comparison also runs without
 one. And on stdout `{"cases": [...], "encoder": [...], "v4": [...]}`:
 
 - `cases`: conversations in the form the Rust test renders (`system`, `think`, `effort`,
-  `tools`, `messages`: user, assistant (with `reasoning` and `tool_calls`), tool (with `call`,
-  the index of the call it answers) and system messages), with the encoder's text, the control
-  tokens' byte ranges (`spans`), and the ids with the real tokenizer (`ids`) and the small one
-  (`small`). `pieces`: the conversation is also what the format's methods for one turn at a
-  time render.
-- `encoder`: the encoder's five test conversations (`test_input_N.json`; they use roles and
-  tasks the Rust format does not render), in chat and thinking mode: text, spans and ids, for
-  the tokenizing alone.
+  `tools`, `response_format` (the value the encoder writes in the system message that opens
+  the conversation), `keep_reasoning` (the encoder's `drop_thinking` off), `messages`: user,
+  assistant (with `reasoning` and `tool_calls`), tool (with `call`, the index of the call it
+  answers), system and `latest_reminder` messages, a user or assistant message with its
+  `task`), with the encoder's text, the control tokens' byte ranges (`spans`), and the ids
+  with the real tokenizer (`ids`) and the small one (`small`). `pieces`: the conversation is
+  also what the format's methods for one turn at a time render.
+- `encoder`: the encoder's five test conversations (`test_input_N.json`; they use fields the
+  Rust format does not render: tools on a system message among the others, `mask`), in chat
+  and thinking mode: text, spans and ids, for the tokenizing alone.
 - `v4`: the cases V4's encoder takes (no system message among the others, no tool namespace,
   tools with a system prompt, the efforts it knows), with its text.
 """
@@ -75,13 +77,24 @@ def system(t):
     return {"role": "system", "content": t}
 
 
-def case(name, messages, system=None, think=False, tools=(), effort=None, pieces=False):
+def reminder(t):
+    return {"role": "latest_reminder", "content": t}
+
+
+def task(m, name):
+    """A user or assistant message with a task."""
+    return dict(m, task=name)
+
+
+def case(name, messages, system=None, think=False, tools=(), effort=None, pieces=False, response_format=None, keep_reasoning=False):
     return {
         "name": name,
         "system": system,
         "think": think,
         "effort": effort,
         "tools": list(tools),
+        "response_format": response_format,
+        "keep_reasoning": keep_reasoning,
         "messages": messages,
         "pieces": pieces,
     }
@@ -299,6 +312,75 @@ CASES = PIECES + [
     ),
 ]
 
+# What the encoder also renders: `latest_reminder` messages, task tokens, the response format
+# of the system message, and `drop_thinking` off.
+REMINDER = "2026-02-21,星期六,广州,App,中文"
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "city": {"type": "string", "description": "La ville: <｜User｜> é"},
+        "temp": {"type": "number", "minimum": -90.5, "maximum": 1e2},
+        "tags": {"type": "array", "items": {"type": "string", "enum": ["a", "b c"]}},
+    },
+    "required": ["city", "temp"],
+    "additionalProperties": False,
+}
+CASES += [
+    case("a reminder after the system prompt", [reminder(REMINDER), user("Hi")], system="Be brief."),
+    case("a reminder after the system prompt, thinking", [reminder(REMINDER), user("Hi")], system="Be brief.", think=True),
+    case("a reminder first", [reminder(REMINDER), user("Hi")]),
+    case("a reminder first, thinking", [reminder(REMINDER), user("Hi")], think=True),
+    case("a reminder, tools, thinking", [reminder(REMINDER)] + ROUND_R, system="Be brief.", think=True, tools=[WEATHER]),
+    case("a reminder between a system message and tools-free turns", [system("Be brief."), reminder(REMINDER)] + TWO_R, think=True),
+    case("a reminder after a reply", TWO[:2] + [reminder(REMINDER), user("And 12345 + 678?")], system="Be brief."),
+    case("a reminder after a reply, thinking", TWO_R[:2] + [reminder(REMINDER), user("And 12345 + 678?")], think=True),
+    case("a reminder after a user message", [user("Hi"), reminder(REMINDER), assistant("Hello."), user("Bye")]),
+    case("a reminder after a user message, thinking", [user("Hi"), reminder(REMINDER), assistant("Hello.", reasoning=R1), user("Bye")], think=True),
+    case("a reminder last", [user("Hi"), reminder(REMINDER)], system="Be brief.", think=True),
+    case("a reminder between two user messages", [user("Hello"), reminder(REMINDER), user("Are you there?")]),
+    case("two reminders, special tokens in one", [reminder(REMINDER), reminder(EVIL), user("Hi")], system="Be brief."),
+    case("a reminder after tool results", ROUND_R[:3] + [reminder(REMINDER)], think=True, tools=[WEATHER]),
+    case("a reminder between a system message among the others and a user message", TWO[:2] + [system("Answer in French."), reminder(REMINDER), user("Et 2 + 2 ?")]),
+]
+CASES += [case(f"task {t}", [task(user("世界著名温泉有哪些"), t)], system="Be brief.") for t in ("action", "query", "authority", "domain", "read_url", "title")]
+CASES += [case(f"task {t}, thinking", [task(user("Which hot springs are famous?"), t)], think=True) for t in ("action", "query", "title")]
+CASES += [
+    case("task action, answered, then a turn", TWO[:2] + [task(user("Famous hot springs?"), "action"), assistant("Search"), user("Go on")], system="Be brief."),
+    case(
+        "task action, answered with reasoning sent, then a turn, thinking",
+        TWO_R[:2] + [task(user("Famous hot springs?"), "action"), assistant("Search", reasoning="No reasoning is written here."), user("Go on")],
+        think=True,
+    ),
+    case("task query, answered, thinking, tools", [task(user("Paris?"), "query"), assistant("weather Paris"), user("Thanks")], think=True, tools=[WEATHER]),
+    case("task title on a reply", TWO[:2][:1] + [task(assistant("Hi there! How can I help you?"), "title")], system="Be brief."),
+    case("task title on a reply, thinking", [user("Hello"), task(assistant("Hi there!", reasoning=R1), "title")], think=True),
+    case("task title, answered, then a turn", [user("Hello"), task(assistant("Hi there!"), "title"), assistant("A greeting"), user("Bye")]),
+    case("task title, answered, then a turn, thinking", [user("Hello"), task(assistant("Hi there!", reasoning=R1), "title"), assistant("A greeting", reasoning="None here."), user("Bye")], think=True),
+    case("a task on a message before another user message", [task(user("Hello"), "query"), user("Are you there?")]),
+    case("a task on the second of two user messages", [user("Hello"), task(user("Are you there?"), "query")]),
+    case("a task on a user message after tool results", ROUND[:3] + [task(user("And tomorrow?"), "domain")], tools=[WEATHER]),
+    case("tool results after a user message with a task", [task(user("Paris?"), "query"), assistant("", [("get_weather", {"city": "Paris"})]), tool("get_weather", "sunny")], tools=[WEATHER]),
+    case("a task before a reminder", [task(user("Hi"), "authority"), reminder(REMINDER)], system="Be brief."),
+    case("a task, special tokens in the message", [task(user(EVIL), "read_url")], think=True),
+    # The response format.
+    case("response format", [user("Paris?")], system="Be brief.", response_format=SCHEMA),
+    case("response format, thinking", [user("Paris?")], system="Be brief.", think=True, response_format=SCHEMA),
+    case("response format, no system prompt", [user("Paris?")], response_format=SCHEMA),
+    case("response format, no system prompt, thinking", [user("Paris?")], think=True, response_format=SCHEMA),
+    case("response format, tools", ROUND, system="Be brief.", tools=[WEATHER], response_format=SCHEMA),
+    case("response format, tools, no system prompt, thinking", ROUND_R, think=True, tools=[WEATHER], response_format=SCHEMA),
+    case("response format: an object", TWO, system="Be brief.", response_format={"type": "object"}),
+    case("response format, a system message among the others, a reminder", [reminder(REMINDER)] + TWO[:2] + [system("Now JSON."), user("Paris?")], system="Be brief.", response_format=SCHEMA),
+    # `drop_thinking` off: every past reply keeps its reasoning.
+    case("reasoning kept, two turns", TWO_R, system="Be brief.", think=True, keep_reasoning=True),
+    case("reasoning kept, three turns", TWO_R + [assistant("12345 + 678 = 13023.", reasoning="Add."), user("Thanks")], think=True, keep_reasoning=True),
+    case("reasoning kept, no reasoning sent", TWO, think=True, keep_reasoning=True, pieces=True),
+    case("reasoning kept, chat mode", TWO_R, system="Be brief.", keep_reasoning=True),
+    case("reasoning kept, a round without declared tools, then a turn", ROUND_R, think=True, keep_reasoning=True),
+    case("reasoning kept, a system message among the others", TWO_R[:2] + [system("Answer in French."), user("Et 2 + 2 ?")], think=True, keep_reasoning=True),
+    case("reasoning kept, a task answered", TWO_R[:2] + [task(user("Famous hot springs?"), "action"), assistant("Search"), user("Go on")], think=True, keep_reasoning=True),
+]
+
 
 def split_name(name):
     """A qualified tool name as the encoder is given it: the bare name and its namespace."""
@@ -310,8 +392,10 @@ def reference_messages(c, v4=False):
     """The case as the encoder's messages (tools are declared in a system message: an empty
     one when there is no system prompt). V4's encoder takes a call's arguments as JSON text."""
     out = []
-    if c["system"] is not None or c["tools"]:
+    if c["system"] is not None or c["tools"] or c["response_format"] is not None:
         m = {"role": "system", "content": c["system"] or ""}
+        if c["response_format"] is not None:
+            m["response_format"] = c["response_format"]
         if c["tools"]:
             m["tools"] = []
             for t in c["tools"]:
@@ -335,9 +419,11 @@ def reference_messages(c, v4=False):
             r = {"role": "assistant", "content": m["content"], "tool_calls": calls}
             if "reasoning" in m:
                 r["reasoning_content"] = m["reasoning"]
-            if m is c["messages"][-1]:
+            if m is c["messages"][-1] and "task" not in m:
                 # A reply to continue: the encoder's `wo_eos`.
                 r["wo_eos"] = True
+            if "task" in m:
+                r["task"] = m["task"]
             out.append(r)
         elif m["role"] == "tool":
             r = {"role": "tool", "content": m["content"]}
@@ -345,19 +431,22 @@ def reference_messages(c, v4=False):
                 r["tool_call_id"] = calls[m["call"]]["id"]
             out.append(r)
         else:
-            out.append({"role": m["role"], "content": m["content"]})
+            r = {"role": m["role"], "content": m["content"]}
+            if "task" in m:
+                r["task"] = m["task"]
+            out.append(r)
     return out
 
 
 def v4_case(c):
     """Whether V4's encoder takes the case: no system message among the others (it has no
-    token for one), no namespace, the efforts it knows, and tools declared in a system prompt
-    (without one, where they go is the caller's choice)."""
+    token for one), no namespace, the efforts it knows, and tools and a response format
+    declared in a system prompt (without one, where they go is the caller's choice)."""
     return (
         all(m["role"] != "system" for m in c["messages"])
         and "::" not in json.dumps(c, ensure_ascii=False)
         and c["effort"] in (None, "high", "max")
-        and (c["system"] is not None or not c["tools"])
+        and (c["system"] is not None or not (c["tools"] or c["response_format"] is not None))
     )
 
 
@@ -439,14 +528,18 @@ def main():
     cases = []
     for c in CASES:
         mode = "thinking" if c["think"] else "chat"
-        prompt = enc.encode_messages(reference_messages(c), thinking_mode=mode, reasoning_effort=c["effort"])
+        prompt = enc.encode_messages(
+            reference_messages(c), thinking_mode=mode, reasoning_effort=c["effort"], drop_thinking=not c["keep_reasoning"]
+        )
         cases.append({**c, **record(prompt)})
 
     v4 = []
     for c in CASES:
         if v4_case(c):
             mode = "thinking" if c["think"] else "chat"
-            text = enc_v4.encode_messages(reference_messages(c, v4=True), thinking_mode=mode, reasoning_effort=c["effort"])
+            text = enc_v4.encode_messages(
+                reference_messages(c, v4=True), thinking_mode=mode, reasoning_effort=c["effort"], drop_thinking=not c["keep_reasoning"]
+            )
             v4.append({**c, "text": text})
 
     encoder = []

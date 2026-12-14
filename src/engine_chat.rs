@@ -20,6 +20,9 @@ pub enum Role {
     Assistant,
     /// The result of a tool call of the assistant message before it.
     Tool,
+    /// A `latest_reminder` message of DeepSeek V4 / V4.1 (the date, the place, the language:
+    /// [`chat::Turn::Reminder`]), written where it stands. An error for the other chat formats.
+    LatestReminder,
 }
 
 /// One message of a conversation for [`Engine::chat`].
@@ -47,8 +50,13 @@ pub struct Message {
     /// User messages: the content as the blocks it was given in, when their order is known
     /// ([`Message::user_parts`]; empty otherwise). A format whose template keeps a message's
     /// blocks in order (DeepSeek V4.1: text, image, text) renders these; every other format
-    /// renders `media`, then `content`.
+    /// renders `media`, then `content`. Also for a tool message whose result has images
+    /// (DeepSeek V4.1: `media` holds them; the other formats refuse attachments there).
     pub parts: Vec<Part>,
+    /// User and assistant messages: the task the message is given for (DeepSeek V4 / V4.1:
+    /// [`chat::Turn::Task`]; an error for the other chat formats). As the last message's, the
+    /// model answers the task instead of replying.
+    pub task: Option<chat::Task>,
 }
 
 /// One block of a user message's content ([`Message::parts`]).
@@ -85,8 +93,23 @@ impl Message {
             ..Self::new(Role::Tool, content)
         }
     }
+    /// A `latest_reminder` message ([`Role::LatestReminder`]).
+    pub fn latest_reminder(content: impl Into<String>) -> Self {
+        Self::new(Role::LatestReminder, content)
+    }
     pub fn with_media(mut self, media: Attachments) -> Self {
         self.media = media;
+        self
+    }
+    /// The message with a task ([`Message::task`]).
+    pub fn with_task(mut self, task: chat::Task) -> Self {
+        self.task = Some(task);
+        self
+    }
+    /// The message with its content as blocks in order ([`Message::parts`]): a user message's,
+    /// or a tool result's.
+    pub fn with_parts(mut self, parts: Vec<Part>) -> Self {
+        self.parts = parts;
         self
     }
     /// A user message of blocks in order, `media` holding the images of its [`Part::Image`]
@@ -117,14 +140,15 @@ impl Message {
         self
     }
 
-    /// Parses `{"role": "system" | "user" | "assistant" | "tool", "content": "...", "media": {...}
+    /// Parses `{"role": "system" | "user" | "assistant" | "tool" | "latest_reminder", "content": "...", "media": {...}
     /// (the [`Attachments::from_json`] format), "tool_calls": [{"name": ..., "arguments": {...}}],
     /// "name": "..." (a tool message's tool), "reasoning_content": "..." (a past reply's
     /// reasoning), "call": N (a tool message's call, from 0), "parts": ["text", {"type":
     /// "image"}, ...] (a user message's blocks in order, see [`Message::parts`]: strings or
     /// `{"type": "text", "text": ...}`, and one `{"type": "image"}` per image of `media`;
-    /// `content` defaults to the text blocks joined by a newline)}` (every key but `role`
-    /// optional; the C API's format).
+    /// `content` defaults to the text blocks joined by a newline; also a tool message's, for a
+    /// result with images), "task": "query" (a user or assistant message's task, see
+    /// [`chat::Task`])}` (every key but `role` optional; the C API's format).
     pub fn from_json(v: &serde_json::Value) -> Result<Self> {
         let o = v.as_object().context("message: expected a JSON object")?;
         let role = match o.get("role").and_then(|r| r.as_str()) {
@@ -132,7 +156,8 @@ impl Message {
             Some("user") => Role::User,
             Some("assistant") => Role::Assistant,
             Some("tool") => Role::Tool,
-            r => bail!("message: unknown role {r:?} (system, user, assistant, tool)"),
+            Some("latest_reminder") => Role::LatestReminder,
+            r => bail!("message: unknown role {r:?} (system, user, assistant, tool, latest_reminder)"),
         };
         let mut m = Message::new(role, o.get("content").and_then(|c| c.as_str()).unwrap_or_default());
         for (k, val) in o {
@@ -143,6 +168,10 @@ impl Message {
                 "name" => m.name = val.as_str().map(str::to_string),
                 "reasoning_content" => m.reasoning = val.as_str().map(str::to_string),
                 "call" => m.call = val.as_u64().map(|n| n as usize),
+                "task" => {
+                    let name = val.as_str().context("message: task: expected a name")?;
+                    m.task = Some(name.parse().map_err(|e: String| anyhow!("message: {e}"))?);
+                }
                 "parts" => {
                     for p in val.as_array().context("message: parts: expected an array")? {
                         m.parts.push(match (p.as_str(), p.get("type").and_then(|t| t.as_str())) {
@@ -157,14 +186,53 @@ impl Message {
             }
         }
         if !m.parts.is_empty() {
-            if role != Role::User {
-                bail!("message: parts go in user messages");
+            if !matches!(role, Role::User | Role::Tool) {
+                bail!("message: parts go in user and tool messages");
             }
             if !o.contains_key("content") {
                 m.content = Message::user_parts(m.parts.clone(), Attachments::default()).content;
             }
         }
+        if m.task.is_some() && !matches!(role, Role::User | Role::Assistant) {
+            bail!("message: a task goes on a user or assistant message");
+        }
         Ok(m)
+    }
+}
+
+/// The messages of the conversation the cache holds ([`Engine::send`] for a chat format that
+/// renders whole conversations), and the soft tokens of their attachments.
+#[derive(Default)]
+pub(crate) struct SessionMessages {
+    messages: Vec<Message>,
+    /// For each message with attachments, in order: their placeholders and soft tokens.
+    media: Vec<(String, Vec<mm::MmFeature>)>,
+}
+
+impl SessionMessages {
+    /// Whether the last message is a reply that ended on tool calls (results can follow).
+    pub(crate) fn answers_calls(&self) -> bool {
+        self.messages
+            .last()
+            .is_some_and(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+    }
+}
+
+impl ChatConfig {
+    /// A conversation of `turns` under these settings, for
+    /// [`ChatFormat::conversation_prompt`].
+    pub(crate) fn conversation<'a>(&'a self, system: Option<&'a str>, turns: &'a [chat::Turn<'a>]) -> chat::Conversation<'a> {
+        /// What `{"type": "json_object"}` asks for, as a schema.
+        static OBJECT: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| serde_json::json!({"type": "object"}));
+        let mut conv = chat::Conversation::new(turns);
+        (conv.system, conv.tools, conv.think, conv.effort) = (system, &self.tools, self.think, self.reasoning_effort);
+        conv.keep_reasoning = self.keep_reasoning;
+        conv.response_format = match &self.response_format {
+            ResponseFormat::JsonSchema(schema) => Some(schema),
+            ResponseFormat::JsonObject => Some(&OBJECT),
+            _ => None,
+        };
+        conv
     }
 }
 
@@ -227,7 +295,111 @@ impl Engine {
     pub fn chat(&mut self, messages: &[Message], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.keep_default_system(messages);
         let (prompt, feats) = self.render_prompt(messages)?;
-        self.cached_prompt(&prompt, &feats, Some(messages), on_delta)
+        let reply = self.cached_prompt(&prompt, &feats, Some(messages), on_delta)?;
+        // (What [`Engine::send`] continues, for a format that renders whole conversations.)
+        if self.whole_conversations() {
+            let mut held = messages.to_vec();
+            held.push(self.reply_message(&reply));
+            self.session = SessionMessages {
+                messages: held,
+                media: Vec::new(),
+            };
+        }
+        Ok(reply)
+    }
+
+    /// Whether [`Engine::send`] renders the session's messages again: the chat format renders
+    /// whole conversations, and the context is the one of those messages (an empty one
+    /// included).
+    pub(super) fn session_known(&self) -> bool {
+        self.whole_conversations() && (!self.session.messages.is_empty() || (self.context_len() == 0 && self.unfed.is_none()))
+    }
+
+    /// For the calls that feed one turn with the format's own methods: an error when the
+    /// settings ask for what only a format that renders whole conversations writes.
+    pub(super) fn check_format_options(&self) -> Result<()> {
+        if !self.whole_conversations() {
+            if self.config.latest_reminder.is_some() {
+                bail!("this model's chat format has no latest_reminder message");
+            }
+            if self.config.task.is_some() {
+                bail!("this model's chat format has no task tokens");
+            }
+        }
+        Ok(())
+    }
+
+    /// `reply` as the message a conversation holds it as: its text, its calls, and its
+    /// reasoning when it was generated in thinking mode (not the answer to a task, nor the
+    /// continuation of a reply).
+    fn reply_message(&self, reply: &Reply) -> Message {
+        let mut m = Message::assistant(reply.text.clone()).with_tool_calls(reply.tool_calls.clone());
+        if self.thought {
+            m.reasoning = Some(reply.thinking.clone());
+        }
+        m
+    }
+
+    /// [`Engine::send`] and [`Engine::send_tool_results`] for a format that renders whole
+    /// conversations: `new` joins the session's messages, the conversation is rendered as
+    /// [`Engine::chat`] renders it, and the reply joins them.
+    pub(super) fn send_session(&mut self, new: Vec<Message>, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
+        // (The cache may start over on the way, which forgets the engine's session.)
+        let mut s = std::mem::take(&mut self.session);
+        let (held, held_media) = (s.messages.len(), s.media.len());
+        s.messages.extend(new);
+        let reply = self.run_session(&mut s, on_delta);
+        match &reply {
+            Ok(r) => {
+                s.messages.push(self.reply_message(r));
+            }
+            Err(_) => {
+                s.messages.truncate(held);
+                s.media.truncate(held_media);
+            }
+        }
+        // (A failed first message leaves an empty context, or one that is not this session's.)
+        if !s.messages.is_empty() || self.context_len() == 0 {
+            self.session = s;
+        }
+        reply
+    }
+
+    fn run_session(&mut self, s: &mut SessionMessages, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
+        self.keep_default_system(&s.messages);
+        let (messages, held) = (&s.messages, &mut s.media);
+        let (mut feats, mut k) = (Vec::new(), 0);
+        let prompt = render_conversation(self.fmt, &self.config, messages, &|| self.default_system(messages), &mut |media| {
+            if media.is_empty() {
+                return Ok(String::new());
+            }
+            // (An attachment is encoded once: with the message that brought it.)
+            if k == held.len() {
+                held.push(self.prepare_media(media)?);
+            }
+            let (text, f) = &held[k];
+            k += 1;
+            feats.extend(f.iter().cloned());
+            Ok(text.clone())
+        })?;
+        let ids = self.session_ids(&prompt)?;
+        self.cached_prompt_ids(ids, &feats, Some(messages), on_delta)
+    }
+
+    /// The tokens of the session's conversation `prompt`: when its text is the text the cache
+    /// holds and more, the cache's own tokens (the replies as the model wrote them, which
+    /// their text tokenized again need not be) and those of what follows; else the prompt's.
+    fn session_ids(&self, prompt: &chat::Prompt) -> Result<Vec<u32>> {
+        if let Some(ctx) = self.chat_ids.as_ref().filter(|c| c.len() == self.context_len()) {
+            let mut held = ctx.clone();
+            held.extend(self.unfed);
+            let rest = self.tok.decode(&held, false).ok().and_then(|text| prompt.after(&text));
+            if let Some(rest) = rest {
+                held.extend(rest.encode(&self.tok)?);
+                return Ok(held);
+            }
+        }
+        prompt.encode(&self.tok)
     }
 
     /// The tokens of the prompt [`Engine::chat`] would feed for `messages` (the whole
@@ -292,8 +464,16 @@ impl Engine {
         };
         let turns = messages.map_or(0, |ms| ms.iter().filter(|m| m.role == Role::User).count().max(1));
         // (DeepSeek's encoders close the thinking of a reply given to continue.)
-        let closed = self.whole_conversations() && messages.is_some_and(|ms| ms.last().is_some_and(|m| m.role == Role::Assistant));
-        let think = messages.is_some() && self.config.think && !closed;
+        let whole = messages.is_some() && self.whole_conversations();
+        let closed = whole && messages.is_some_and(|ms| ms.last().is_some_and(|m| m.role == Role::Assistant));
+        // (Nor does the answer to a task have reasoning: the prompt then ends on the task's
+        // token, which no text of a message is tokenized as.)
+        let task = whole
+            && chat::Task::ALL
+                .iter()
+                .any(|t| ids.last().is_some_and(|&l| self.tok.added_token_to_id(t.token()) == Some(l)));
+        let think = messages.is_some() && self.config.think && !closed && !task;
+        self.thought = think;
         if self.iv.spec.is_some() {
             // Hooks can depend on the prompt/generation boundary, and inspection needs every
             // position. Keep the whole prompt together for calibration before the first pass.
@@ -563,18 +743,23 @@ impl Engine {
         // of its text.)
         let head = if self.whole_conversations() {
             // The system messages where they stand, and an empty first message.
-            let first = messages.iter().position(|m| m.role != Role::System).unwrap_or(messages.len());
+            let opens = |m: &Message| matches!(m.role, Role::System | Role::LatestReminder);
+            let first = messages.iter().position(|m| !opens(m)).unwrap_or(messages.len());
+            let own_reminder = messages.iter().any(|m| m.role == Role::LatestReminder);
             let mut turns: Vec<chat::Turn> = Vec::new();
             for (i, m) in messages.iter().enumerate() {
                 if i == first {
+                    if !own_reminder {
+                        turns.extend(c.latest_reminder.as_deref().map(chat::Turn::Reminder));
+                    }
                     turns.push(chat::Turn::User(chat::Prompt::new()));
                 } else if m.role == Role::System {
                     turns.push(chat::Turn::System(&m.content));
+                } else if m.role == Role::LatestReminder && i < first {
+                    turns.push(chat::Turn::Reminder(&m.content));
                 }
             }
-            let mut conv = chat::Conversation::new(&turns);
-            conv.system = if sys.is_empty() { system.as_deref() } else { None };
-            (conv.tools, conv.think, conv.effort) = (&c.tools, c.think, c.reasoning_effort);
+            let conv = c.conversation(if sys.is_empty() { system.as_deref() } else { None }, &turns);
             self.fmt.conversation_prompt(&conv).unwrap_or_default()
         } else {
             self.fmt
@@ -600,6 +785,13 @@ impl Engine {
         }
         let (fmt, c) = (self.fmt, &self.config);
         let think = c.think;
+        self.check_format_options()?;
+        if messages.iter().any(|m| m.role == Role::LatestReminder) {
+            bail!("this model's chat format has no latest_reminder message");
+        }
+        if messages.iter().any(|m| m.task.is_some()) {
+            bail!("this model's chat format has no task tokens");
+        }
         let sys: Vec<&str> = messages
             .iter()
             .filter(|m| m.role == Role::System)
@@ -676,7 +868,7 @@ impl Engine {
                     }
                     text.append(&t);
                 }
-                Role::System => unreachable!(),
+                Role::System | Role::LatestReminder => unreachable!(),
             }
         }
         if !started {
@@ -706,9 +898,13 @@ impl Engine {
 
 /// The prompt of a conversation for a format that renders it as a whole
 /// ([`ChatFormat::conversation_prompt`]): the messages as they stand (a system message among the
-/// others, a past reply's reasoning, a round's results in the order of its calls), for the
-/// format to place. `default_system`: the default system prompt; `media`: the placeholders of a
-/// user message's attachments.
+/// others, a reminder, a past reply's reasoning, a message's task, a round's results in the
+/// order of its calls), for the format to place. `default_system`: the default system prompt;
+/// `media`: the placeholders of a message's attachments (called in the order of the prompt).
+///
+/// [`ChatConfig::latest_reminder`] stands after the system messages that open a conversation
+/// which has no reminder of its own, and [`ChatConfig::task`] is the task of the user messages
+/// that have none.
 pub(crate) fn render_conversation(
     fmt: &dyn ChatFormat,
     c: &ChatConfig,
@@ -721,23 +917,39 @@ pub(crate) fn render_conversation(
         Message(usize),
         User(chat::Prompt),
         Results(Vec<ToolResult>),
+        /// Results with attachments: each one's content in parts.
+        Contents(Vec<chat::Prompt>),
+        Reminder,
+        Task(chat::Task),
     }
     let mut parts = Vec::new();
     let mut started = false;
+    let mut reminder = c.latest_reminder.is_some() && messages.iter().all(|m| m.role != Role::LatestReminder);
     let mut i = 0;
     while i < messages.len() {
         let m = &messages[i];
-        if m.role != Role::User && !m.media.is_empty() {
-            bail!("attachments go in user messages");
+        if !m.media.is_empty() && !(m.role == Role::User || m.role == Role::Tool && fmt.content_blocks().is_some()) {
+            bail!(match m.role {
+                Role::Tool => "this model's chat format takes no attachments in a tool result",
+                _ => "attachments go in user messages (and, for DeepSeek V4.1, in tool results)",
+            });
+        }
+        if m.task.is_some() && !matches!(m.role, Role::User | Role::Assistant) {
+            bail!("a task goes on a user or assistant message");
+        }
+        if reminder && m.role != Role::System {
+            parts.push(Part::Reminder);
+            reminder = false;
         }
         match m.role {
-            Role::System => {
+            Role::System | Role::LatestReminder => {
                 parts.push(Part::Message(i));
                 i += 1;
             }
             Role::User => {
                 let mm_text = media(&m.media)?;
                 parts.push(Part::User(user_content(fmt, m, &mm_text)?));
+                parts.extend(m.task.or(c.task).map(Part::Task));
                 started = true;
                 i += 1;
             }
@@ -746,10 +958,14 @@ pub(crate) fn render_conversation(
                     bail!("the conversation must start with a user message (after the system messages)");
                 }
                 parts.push(Part::Message(i));
+                parts.extend(m.task.map(Part::Task));
                 i += 1;
             }
             Role::Tool => {
-                let prev = messages[..i].iter().rev().find(|p| p.role != Role::System);
+                let prev = messages[..i]
+                    .iter()
+                    .rev()
+                    .find(|p| !matches!(p.role, Role::System | Role::LatestReminder));
                 let Some(prev) = prev.filter(|p| p.role == Role::Assistant && !p.tool_calls.is_empty()) else {
                     bail!("tool messages must follow an assistant message with tool calls");
                 };
@@ -760,15 +976,23 @@ pub(crate) fn render_conversation(
                 }
                 // Unnamed results answer the calls in order.
                 let calls = &prev.tool_calls;
-                let results: Vec<(Option<usize>, ToolResult)> = round
-                    .iter()
-                    .enumerate()
-                    .map(|(k, r)| {
-                        let name = r.name.clone().unwrap_or_else(|| calls[k.min(calls.len() - 1)].name.clone());
-                        (r.call, ToolResult::new(name, r.content.clone()))
-                    })
-                    .collect();
-                parts.push(Part::Results(chat::results_in_call_order(results)));
+                let named = |k: usize, r: &Message| r.name.clone().unwrap_or_else(|| calls[k.min(calls.len() - 1)].name.clone());
+                if round.iter().all(|r| r.media.is_empty() && r.parts.is_empty()) {
+                    let results = round
+                        .iter()
+                        .enumerate()
+                        .map(|(k, r)| (r.call, ToolResult::new(named(k, r), r.content.clone())));
+                    parts.push(Part::Results(chat::results_in_call_order(results.collect())));
+                } else {
+                    // (The attachments in the order of the prompt: that of the calls.)
+                    let ordered = chat::results_in_call_order(round.iter().map(|r| (r.call, *r)).collect());
+                    let mut contents = Vec::new();
+                    for r in ordered {
+                        let mm_text = media(&r.media)?;
+                        contents.push(user_content(fmt, r, &mm_text)?);
+                    }
+                    parts.push(Part::Contents(contents));
+                }
             }
         }
     }
@@ -780,10 +1004,14 @@ pub(crate) fn render_conversation(
         .map(|p| match p {
             Part::User(p) => chat::Turn::User(p.clone()),
             Part::Results(r) => chat::Turn::ToolResults(r),
+            Part::Contents(r) => chat::Turn::ToolContents(r.clone()),
+            Part::Reminder => chat::Turn::Reminder(c.latest_reminder.as_deref().unwrap_or_default()),
+            Part::Task(t) => chat::Turn::Task(*t),
             Part::Message(i) => {
                 let m = &messages[*i];
                 match m.role {
                     Role::System => chat::Turn::System(&m.content),
+                    Role::LatestReminder => chat::Turn::Reminder(&m.content),
                     _ => chat::Turn::Assistant {
                         content: &m.content,
                         reasoning: m.reasoning.as_deref(),
@@ -803,24 +1031,38 @@ pub(crate) fn render_conversation(
             SystemPrompt::Text(t) => Some(t.clone()),
         }
     };
-    let mut conv = chat::Conversation::new(&turns);
-    (conv.system, conv.tools, conv.think, conv.effort) = (system.as_deref(), &c.tools, c.think, c.reasoning_effort);
-    fmt.conversation_prompt(&conv)
+    fmt.conversation_prompt(&c.conversation(system.as_deref(), &turns))
         .context("this chat format does not render whole conversations")
 }
 
 /// The tokens of the prompt [`Engine::chat`] feeds for `messages` under the settings `c`,
 /// without an engine: for the formats that render a conversation as a whole (None for the
-/// others) and messages without attachments (an error with some: their soft tokens need the
-/// encoders run).
+/// others) and messages without attachments (an error with some: see
+/// [`conversation_ids_with`]).
 pub fn conversation_ids(fmt: &dyn ChatFormat, tok: &Tokenizer, c: &ChatConfig, messages: &[Message]) -> Result<Option<Vec<u32>>> {
+    conversation_ids_with(fmt, tok, c, messages, &mut |_| {
+        bail!("a conversation with attachments is counted by an engine")
+    })
+}
+
+/// [`conversation_ids`] for messages with attachments: `media` gives the placeholders of a
+/// message's (as [`crate::mm`] writes them: for DeepSeek V4.1,
+/// [`crate::mm::deepseek41_placeholders`], which follow from the sizes of the images). The ids
+/// are those of the prompt; the embeddings the engine puts at the placeholders are not made.
+pub fn conversation_ids_with(
+    fmt: &dyn ChatFormat,
+    tok: &Tokenizer,
+    c: &ChatConfig,
+    messages: &[Message],
+    media: &mut dyn FnMut(&Attachments) -> Result<String>,
+) -> Result<Option<Vec<u32>>> {
     if fmt.conversation_prompt(&chat::Conversation::default()).is_none() {
         return Ok(None);
     }
     let system = || crate::tools::default_system_prompt(!c.tools.is_empty());
-    let prompt = render_conversation(fmt, c, messages, &system, &mut |media| match media.is_empty() {
+    let prompt = render_conversation(fmt, c, messages, &system, &mut |a| match a.is_empty() {
         true => Ok(String::new()),
-        false => bail!("a conversation with attachments is counted by an engine"),
+        false => media(a),
     })?;
     prompt.encode(tok).map(Some)
 }

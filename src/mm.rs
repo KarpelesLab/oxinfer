@@ -73,6 +73,7 @@ impl MmFrames<'_> {
 }
 
 /// Soft tokens for one attachment: placeholder token id and `[n, hidden]` embeddings.
+#[derive(Clone)]
 pub struct MmFeature {
     /// The placeholder token the embeddings replace.
     pub token_id: u32,
@@ -608,6 +609,30 @@ fn prepare_deepseek41(
         });
     }
     Ok((text, feats))
+}
+
+/// The placeholders [`prepare`] writes for the images of a DeepSeek V4.1 request, without
+/// running the tower: the positions of an image's span follow from its size alone
+/// ([`crate::deepseek41_vision::plan`]: the patch size, the merge ratio and the budget of the
+/// model's vision config, or `max_soft_tokens`), so each file is decoded for its size and
+/// nothing more. None for another model (or a V4.1 checkpoint without a tower).
+pub fn deepseek41_placeholders(req: &MmRequest) -> Result<Option<String>> {
+    use crate::deepseek41_vision as dv;
+    let Some((vc, _, _)) = dv::load_with(req.model, &req.mmproj)? else {
+        return Ok(None);
+    };
+    if !req.videos.is_empty() || !req.audios.is_empty() {
+        bail!("this model takes images only (no video or audio)");
+    }
+    let src = Sources::new(req);
+    let mut text = String::new();
+    for i in 0..src.n_images() {
+        let (_, img) = src.image(i)?;
+        let n = dv::plan(&vc, img.width, img.height, req.max_soft_tokens)?.tokens();
+        text.push_str(&dv::IMAGE_PLACEHOLDER.repeat(n));
+        text.push_str("\n\n");
+    }
+    Ok(Some(text))
 }
 
 fn dump(path: &str, v: &[f32]) -> Result<()> {

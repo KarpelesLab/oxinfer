@@ -179,6 +179,28 @@ impl Prompt {
         spans
     }
 
+    /// What follows `text` in a prompt whose text starts with it, when `text` ends where a
+    /// control token starts or where the prompt ends (the tokens of the rest are then those
+    /// the prompt has there). None otherwise.
+    pub fn after(&self, text: &str) -> Option<Prompt> {
+        let mut at = 0;
+        for (i, (kind, part)) in self.parts.iter().enumerate() {
+            if at == text.len() {
+                if *kind != Kind::Control {
+                    return None;
+                }
+                return Some(Prompt {
+                    parts: self.parts[i..].to_vec(),
+                });
+            }
+            if !text[at..].starts_with(part.as_str()) {
+                return None;
+            }
+            at += part.len();
+        }
+        (at == text.len()).then(Prompt::new)
+    }
+
     /// Whether some part is marked (a control token or literal text): false for a prompt that
     /// is tokenized as one string.
     pub fn is_marked(&self) -> bool {

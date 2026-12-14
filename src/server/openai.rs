@@ -3,7 +3,7 @@
 use super::media::{TempFiles, random_seed, to_file};
 use super::registry::{Kind, Loaded, OnStage, Stage};
 use super::{Api, ApiError, ApiResponse, ApiResult, Output, Sink, now};
-use crate::chat::{ChatFormat, ReasoningEffort};
+use crate::chat::{ChatFormat, ReasoningEffort, Task};
 use crate::constrain::Vocab;
 use crate::engine::{
     Attachments, ChatConfig, Engine, Flow, Message, Part, Reply, ResponseFormat, Role, SamplingParams, StopReason, SystemPrompt,
@@ -40,6 +40,8 @@ struct InMessage {
     /// Tool messages: the index of the call they answer in the assistant message before them
     /// (by `tool_call_id`).
     call: Option<usize>,
+    /// User and assistant messages: `task` (DeepSeek V4 / V4.1's task tokens).
+    task: Option<Task>,
 }
 
 /// Sampling and length settings a request may set (unset: the model's defaults).
@@ -83,6 +85,10 @@ struct ChatRequest {
     think: Option<bool>,
     /// `reasoning_effort`, for the chat formats that write one (DeepSeek V4 / V4.1).
     effort: Option<ReasoningEffort>,
+    /// `drop_thinking: false` (DeepSeek's encoders' and chat template's argument, also under
+    /// `chat_template_kwargs`): the reasoning sent back with every past reply stays in the
+    /// prompt ([`ChatConfig::keep_reasoning`]).
+    keep_reasoning: bool,
     /// `think` is only the `"minimal"` of `reasoning_effort`: little reasoning for a format
     /// that writes an effort, none for the others.
     minimal: bool,
@@ -321,12 +327,14 @@ fn content(v: &Value, role: Role) -> ApiResult<(String, Vec<MediaPart>, Vec<Part
                     other => return Err(bad(&format!("unsupported content part type {other:?}"))),
                 }
             }
-            if !media.is_empty() && role != Role::User {
-                return Err(bad("images, audio and video go in user messages"));
+            // (A tool result may hold images: DeepSeek V4.1 renders them, the other formats
+            // refuse the request when it runs.)
+            let images = order.iter().filter(|p| matches!(p, Part::Image)).count();
+            if !media.is_empty() && role != Role::User && !(role == Role::Tool && images == media.len()) {
+                return Err(bad("images, audio and video go in user messages (images also in tool results)"));
             }
             // One text part is its text; video and audio have no place in the order.
-            let images = order.iter().filter(|p| matches!(p, Part::Image)).count();
-            if role != Role::User || order.len() < 2 && images == 0 || images != media.len() {
+            if !matches!(role, Role::User | Role::Tool) || order.len() < 2 && images == 0 || images != media.len() {
                 order.clear();
             }
             Ok((text, media, order))
@@ -436,7 +444,17 @@ impl ChatRequest {
                 Some("user") => Role::User,
                 Some("assistant") => Role::Assistant,
                 Some("tool" | "function") => Role::Tool,
+                // (DeepSeek's encoders' role: the date, the place, the language.)
+                Some("latest_reminder") => Role::LatestReminder,
                 r => return Err(ApiError::bad(format!("unknown message role {r:?}")).param("messages")),
+            };
+            // A message's task (DeepSeek's encoders' field).
+            let task = match string(m, "task").map_err(|e| e.param("messages"))? {
+                None => None,
+                Some(_) if !matches!(role, Role::User | Role::Assistant) => {
+                    return Err(ApiError::bad("a task goes on a user or assistant message").param("messages"));
+                }
+                Some(t) => Some(t.parse::<Task>().map_err(|e| ApiError::bad(e).param("messages"))?),
             };
             let (text, media, parts) = content(m.get("content").unwrap_or(&Value::Null), role)?;
             let mut calls = Vec::new();
@@ -501,6 +519,7 @@ impl ChatRequest {
                 name,
                 reasoning,
                 call,
+                task,
             });
         }
         // `reasoning_effort`: OpenAI's names, DeepSeek's (`max`) or a budget from 1 to 100.
@@ -525,6 +544,10 @@ impl ChatRequest {
             Some(b) => Some(ReasoningEffort::Budget(b as u8)),
             None => effort.and_then(|e| e.parse().ok()),
         };
+        let keep_reasoning = match boolean(v, "drop_thinking")? {
+            Some(drop) => !drop,
+            None => v.pointer("/chat_template_kwargs/drop_thinking").and_then(Value::as_bool) == Some(false),
+        };
         let (tools, tool_choice, namespaced) = tools(v)?;
         let response_format = match v.get("response_format") {
             None | Some(Value::Null) => ResponseFormat::Text,
@@ -541,6 +564,7 @@ impl ChatRequest {
             response_format,
             think,
             effort,
+            keep_reasoning,
             minimal,
             namespaced,
             params: Gen::parse(v, 8)?,
@@ -555,10 +579,14 @@ impl ChatRequest {
         Ok(self)
     }
 
-    /// The reasoning effort for a chat format that writes one: the request's, else the model's
+    /// What of the request shapes the prompt beyond [`configure_chat`]: the response format
+    /// (DeepSeek V4 / V4.1 also write it in the system message), `drop_thinking`, and the
+    /// reasoning effort for a chat format that writes one: the request's, else the model's
     /// `reasoning_effort` option. For such a format `"minimal"` is little reasoning (a budget of
     /// 50, as DeepSeek V4.1's template maps it) where it is none for the others.
     fn configure_effort(&self, fmt: &dyn ChatFormat, c: &mut ChatConfig, spec: &super::ModelSpec) {
+        c.response_format = self.response_format.clone();
+        c.keep_reasoning = self.keep_reasoning;
         if !fmt.takes_reasoning_effort() {
             return;
         }
@@ -616,6 +644,7 @@ impl InMessage {
         msg.name = self.name.clone();
         msg.reasoning = self.reasoning.clone();
         msg.call = self.call;
+        msg.task = self.task;
         msg
     }
 }
@@ -971,7 +1000,6 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
     configure(engine, &spec, req.think, &req.tools, req.params.max_tokens);
     req.configure_effort(engine.chat_format(), engine.config_mut(), &spec);
     let c = engine.config_mut();
-    c.response_format = req.response_format.clone();
     c.tool_choice = req.tool_choice.clone();
     c.logprobs = req.params.logprobs;
     c.no_repeat_ngram = req.params.no_repeat_ngram(&spec);
@@ -1394,6 +1422,10 @@ fn anthropic_to_openai(v: &Value, signer: Option<&super::sign::ThinkingSigner>) 
                     continue;
                 }
                 let mut msg = json!({ "role": "assistant", "content": text });
+                // (An extension: a message's task, as the chat endpoint takes it.)
+                if let Some(task) = m.get("task").filter(|t| !t.is_null()) {
+                    msg["task"] = task.clone();
+                }
                 if !thinking.is_empty() {
                     msg["reasoning_content"] = thinking.into();
                 }
@@ -1412,11 +1444,36 @@ fn anthropic_to_openai(v: &Value, signer: Option<&super::sign::ThinkingSigner>) 
                         Some("image") => parts.push(json!({ "type": "image_url", "image_url": { "url": anthropic_image(b)? } })),
                         Some("tool_result") => {
                             let c = b.get("content").unwrap_or(&Value::Null);
+                            let failed = b.get("is_error").and_then(Value::as_bool) == Some(true);
+                            let inner = c.as_array().map(Vec::as_slice).unwrap_or_default();
+                            let id = b.get("tool_use_id").cloned().unwrap_or(Value::Null);
+                            // A result with images: its blocks in order (the chat formats that
+                            // take images in a tool result render them, DeepSeek V4.1).
+                            if inner.iter().any(|r| r["type"] == "image") {
+                                let mut content = Vec::new();
+                                if failed {
+                                    content.push(json!({ "type": "text", "text": "Error:" }));
+                                }
+                                for r in inner {
+                                    match r.get("type").and_then(Value::as_str) {
+                                        Some("text") => {
+                                            let text = r.get("text").and_then(Value::as_str).unwrap_or_default();
+                                            content.push(json!({ "type": "text", "text": text }))
+                                        }
+                                        Some("image") => {
+                                            content.push(json!({ "type": "image_url", "image_url": { "url": anthropic_image(r)? } }))
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                msgs.push(json!({ "role": "tool", "tool_call_id": id, "content": content }));
+                                continue;
+                            }
                             let mut t = anthropic_text(c);
-                            if b.get("is_error").and_then(Value::as_bool) == Some(true) {
+                            if failed {
                                 t = format!("Error: {t}");
                             }
-                            msgs.push(json!({ "role": "tool", "tool_call_id": b.get("tool_use_id").cloned().unwrap_or(Value::Null), "content": t }));
+                            msgs.push(json!({ "role": "tool", "tool_call_id": id, "content": t }));
                         }
                         Some("document") => {
                             // A plain-text document: its text.
@@ -1438,6 +1495,9 @@ fn anthropic_to_openai(v: &Value, signer: Option<&super::sign::ThinkingSigner>) 
                     } else {
                         msgs.push(json!({ "role": "user", "content": parts }));
                     }
+                    if let (Some(task), Some(last)) = (m.get("task").filter(|t| !t.is_null()), msgs.last_mut()) {
+                        last["task"] = task.clone();
+                    }
                 }
             }
             // (Some clients put system turns among the messages.)
@@ -1447,6 +1507,8 @@ fn anthropic_to_openai(v: &Value, signer: Option<&super::sign::ThinkingSigner>) 
                     msgs.push(json!({ "role": "system", "content": t }));
                 }
             }
+            // (An extension: DeepSeek's encoders' role, as the chat endpoint takes it.)
+            "latest_reminder" => msgs.push(json!({ "role": "latest_reminder", "content": anthropic_text(content) })),
             r => return Err(bad(&format!("unknown message role {r:?} (user, assistant)"), "messages")),
         }
     }
@@ -1459,6 +1521,9 @@ fn anthropic_to_openai(v: &Value, signer: Option<&super::sign::ThinkingSigner>) 
         ("no_repeat_ngram_size", "no_repeat_ngram_size"),
         ("stop_sequences", "stop"),
         ("stream", "stream"),
+        // (Extensions, as the chat endpoint takes them.)
+        ("drop_thinking", "drop_thinking"),
+        ("response_format", "response_format"),
     ] {
         if let Some(x) = v.get(from).filter(|x| !x.is_null()) {
             out[to] = x.clone();
@@ -1745,9 +1810,9 @@ fn stream_messages(api: &Api, req: &ChatRequest, id: &str, sink: Sink) {
 /// definitions with the model's tokenizer (loading the model if needed), plus a few per message
 /// for the template's markers: an estimate within a few tokens of the formatted prompt.
 ///
-/// For a model whose chat format renders whole conversations (DeepSeek V4 / V4.1) and a request
-/// without images, the count is exact: the tokens of the prompt `/v1/messages` would feed
-/// ([`exact_count`]).
+/// For a model whose chat format renders whole conversations (DeepSeek V4 / V4.1) the count is
+/// exact: the tokens of the prompt `/v1/messages` would feed ([`exact_count`]), the positions
+/// of DeepSeek V4.1's images included.
 pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
     let r = (|| -> ApiResult<Value> {
         let oa = anthropic_to_openai(body, Some(&api.signer))?;
@@ -1805,23 +1870,38 @@ pub(super) fn count_tokens(api: &Arc<Api>, body: &Value) -> ApiResult<Output> {
 /// whose chat format renders a conversation as a whole: with them the text of the messages
 /// joined says little about the prompt (which past reasoning is kept, the reasoning effort's
 /// line, where a system message stands, which spelled special tokens are text). None for the
-/// other models, and for requests with media (their soft tokens need the encoders run) or that
-/// the chat endpoint would refuse (they are still counted, by the estimate). No session of the
-/// model is taken: the count does not wait for a reply being generated.
+/// other models, and for requests that the chat endpoint would refuse (they are still counted,
+/// by the estimate). No session of the model is taken: the count does not wait for a reply
+/// being generated.
+///
+/// With images the count is exact for DeepSeek V4.1: an image takes the positions of its span,
+/// which follow from its size and the tower's geometry (the patch size, the merge ratio, the
+/// budget: [`crate::deepseek41_vision::plan`]), so the images are read for their size and the
+/// tower is not run. Requests with other media, or to a model whose soft tokens need its
+/// encoder, are counted by the estimate.
 fn exact_count(api: &Api, oa: &Value) -> ApiResult<Option<usize>> {
     let Ok(mut req) = ChatRequest::parse(oa) else { return Ok(None) };
-    if req.messages.iter().any(|m| !m.media.is_empty()) {
-        return Ok(None);
-    }
     req.model = super::learn::resolve(api, &req.name)?.0;
     api.models.check(&req.model, Kind::Chat)?;
-    let messages = req.messages(api, &mut TempFiles::default())?;
     let lease = api.models.acquire_chat(&req.model, None)?;
     let (fmt, spec) = (lease.pool.chat_format(), lease.spec().clone());
+    if fmt.conversation_prompt(&crate::chat::Conversation::default()).is_none() {
+        return Ok(None);
+    }
+    // (The images' files live until they are counted.)
+    let mut temp = TempFiles::default();
+    let Ok(messages) = req.messages(api, &mut temp) else {
+        return Ok(None);
+    };
     let mut c = ChatConfig::default();
     configure_chat(&mut c, &spec, req.think, &req.tools, req.params.max_tokens);
     req.configure_effort(fmt, &mut c, &spec);
-    let ids = crate::engine::conversation_ids(fmt, lease.pool.tokenizer(), &c, &messages);
+    let ids = crate::engine::conversation_ids_with(fmt, lease.pool.tokenizer(), &c, &messages, &mut |media| {
+        lease
+            .pool
+            .media_placeholders(media)?
+            .ok_or_else(|| anyhow::anyhow!("this model's attachments are counted by its encoder"))
+    });
     Ok(ids.ok().flatten().map(|ids| ids.len()))
 }
 
