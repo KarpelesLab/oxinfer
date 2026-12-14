@@ -869,6 +869,18 @@ pub fn plain_decode_preferred() -> bool {
     decode_enabled() && active().is_some_and(|b| b.decodes() && b.prefers_plain_decode())
 }
 
+/// Whether a CUDA device prefers plain decoding ([`Backend::prefers_plain_decode`]), by whether
+/// its memory is the host's (`integrated`): a discrete card does, a unified-memory device does
+/// not. `OXINFER_CUDA_PLAIN_DECODE=1` / `0`: preferred / not, whatever the device. Also what
+/// is expected of a device before its backend starts ([`crate::dspark::Decodes::expected`]).
+pub fn cuda_prefers_plain_decode(integrated: bool) -> bool {
+    match std::env::var("OXINFER_CUDA_PLAIN_DECODE").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => !integrated,
+    }
+}
+
 /// Whether MTP drafts run on the device ([`Backend::drafts_mtp_on_device`]; `OXINFER_MTP_GPU=1`
 /// / `0` forces it on / off wherever decode steps run on a device).
 pub fn mtp_on_device() -> bool {
@@ -973,7 +985,7 @@ pub fn init(plat: &crate::platform::Platform, pref: crate::platform::DevicePref)
 pub fn ensure(pref: crate::platform::DevicePref) -> anyhow::Result<Option<&'static dyn Backend>> {
     use crate::platform::DevicePref;
     if !initialized() {
-        return init(&crate::platform::detect(), pref);
+        return init(crate::platform::detected(), pref);
     }
     let b = active();
     let current = b.map_or("cpu", |b| b.name());

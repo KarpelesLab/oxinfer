@@ -189,7 +189,8 @@ fn audit_one(a: &mut Audit, spec: &str, kind: &'static str, catalog_gb: Option<f
         None => {
             let dir = a.dir.join("no-such-cache").join(Audit::key(&repo));
             let mut failed = None;
-            let r = spec_files(&repo, quant, &dir, &list, &mut |name| {
+            let every = crate::dspark::Fetch::DefaultOn(crate::dspark::Decodes::DEVICE);
+            let r = spec_files(&repo, quant, &dir, &list, every, &mut |name| {
                 let r = a.meta(&repo, &list, name);
                 if let Err(e) = &r {
                     failed = Some(format!("{e:#}"));

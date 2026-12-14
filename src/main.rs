@@ -1883,10 +1883,11 @@ fn main() -> Result<()> {
         args.model.clone()
     } else {
         // (With the repository's own DSpark draft, unless --no-draft, a given draft, MTP or a
-        // run that would not draft.)
+        // run that would not draft: a mode that decodes plainly, or a device on which the
+        // model does not use it, `dspark::Decodes`.)
         let draft = match args.draft.as_deref().map(|d| d.to_string_lossy()) {
             _ if args.no_draft || never_drafts(&args, &spec, session) => oxinfer::dspark::Fetch::None,
-            d => oxinfer::dspark::Fetch::for_options(d.as_deref(), args.mtp || args.mtp_from.is_some()),
+            d => oxinfer::dspark::Fetch::for_load(d.as_deref(), args.mtp || args.mtp_from.is_some(), args.device),
         };
         resolve_model_for(&spec, args.cache_dir.as_deref(), &args.mmproj, draft)?
     };
@@ -2403,7 +2404,7 @@ fn run(mut args: Args) -> Result<()> {
             args.model.display()
         );
     }
-    let plat = platform::detect();
+    let plat = platform::detected();
     eprintln!("[platform: {}]", plat.summary());
     // Drama 3 runs on the CPU (it was not tried on a device).
     if oxinfer::fish::is_drama(&args.model) {
@@ -2422,7 +2423,7 @@ fn run(mut args: Args) -> Result<()> {
         }
         args.device = platform::DevicePref::Cpu;
     }
-    let gpu = oxinfer::gpu::init(&plat, args.device)?;
+    let gpu = oxinfer::gpu::init(plat, args.device)?;
     match gpu {
         Some(b) if b.decodes() && oxinfer::gpu::decode_enabled() => eprintln!(
             "[device: {} (prefill matmuls and, where supported, whole decode steps on the GPU)]",
@@ -3314,7 +3315,7 @@ fn run_mistral4(mut args: Args) -> Result<()> {
         Some(d) if d.as_os_str() == "auto" => Some(resolve_auto_draft(&args.model, args.cache_dir.as_deref())?),
         Some(d) if !oxinfer::dspark::is_draft(d) => bail!("{}: not a DSpark (dflash) draft GGUF", d.display()),
         Some(d) => Some(d.clone()),
-        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && !oxinfer::gpu::plain_decode_preferred() => beside.clone(),
+        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && oxinfer::dspark::Decodes::here().drafts() => beside.clone(),
         None => None,
     };
     if draft.is_none()
@@ -3425,7 +3426,7 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
         Some(d) if d.as_os_str() == "auto" => Some(resolve_auto_draft(&args.model, args.cache_dir.as_deref())?),
         Some(d) if !oxinfer::dspark::is_draft(d) => bail!("{}: not a DSpark (dflash) draft GGUF", d.display()),
         Some(d) => Some(d.clone()),
-        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && !oxinfer::gpu::plain_decode_preferred() => beside.clone(),
+        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && oxinfer::dspark::Decodes::here().drafts() => beside.clone(),
         None => None,
     };
     if let oxinfer::pixtral::Mmproj::File(p) = &args.mmproj {
@@ -4040,7 +4041,7 @@ fn pick_dspark(args: &Args) -> Result<Option<PathBuf>> {
         Some(d) if d.as_os_str() == "auto" => Some(resolve_auto_draft(&args.model, args.cache_dir.as_deref())?),
         Some(d) if oxinfer::dspark::is_draft(d) => Some(d.clone()),
         Some(_) => None,
-        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && !oxinfer::gpu::plain_decode_preferred() => {
+        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && oxinfer::dspark::Decodes::here().drafts() => {
             oxinfer::dspark::default_draft_for(&args.model, args.fast_verify)
         }
         None => None,

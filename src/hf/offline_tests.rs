@@ -118,7 +118,8 @@ fn cache_model(dir: &Path) {
 #[test]
 fn renamed_repository_draft_is_told_by_its_header() {
     use crate::deepseek4::tiny;
-    use crate::dspark::Fetch;
+    use crate::dspark::{Decodes, Fetch};
+    const ON_CPU: Fetch = Fetch::DefaultOn(Decodes::CPU);
     let made = std::env::temp_dir().join(format!("oxinfer-hf-head-made-{}.gguf", std::process::id()));
     let cfg = crate::config::DeepSeek4Config::from_json(tiny::v41_json(serde_json::json!({}))).unwrap();
     tiny::write_draft(&made, &cfg, 3, 5).unwrap();
@@ -179,10 +180,10 @@ fn renamed_repository_draft_is_told_by_its_header() {
             let list = list_of(draft, size);
             let want = default.then(|| "dspark-renamed.gguf".to_string());
             let before = hits.load(Ordering::SeqCst);
-            assert_eq!(gguf_draft(repo, &list, &dir, model, Fetch::Default), want, "{draft}");
+            assert_eq!(gguf_draft(repo, &list, &dir, model, ON_CPU), want, "{draft}");
             assert_eq!(hits.load(Ordering::SeqCst), before + 1, "{draft}");
             // The answer is kept; a hub that gave none is asked again.
-            assert_eq!(gguf_draft(repo, &list, &dir, model, Fetch::Default), want, "{draft}");
+            assert_eq!(gguf_draft(repo, &list, &dir, model, ON_CPU), want, "{draft}");
             let again = usize::from(draft == "gone");
             assert_eq!(hits.load(Ordering::SeqCst), before + 1 + again, "{draft}");
             // The notes are not a file of the repository, and never asked for when the draft
@@ -196,7 +197,7 @@ fn renamed_repository_draft_is_told_by_its_header() {
             assert_eq!(hits.load(Ordering::SeqCst), before + 1 + again, "{draft}");
             // Another size is another file.
             let list = list_of(draft, size + 1);
-            gguf_draft(repo, &list, &dir, model, Fetch::Default);
+            gguf_draft(repo, &list, &dir, model, ON_CPU);
             assert_eq!(hits.load(Ordering::SeqCst), before + 2 + again, "{draft}");
             std::fs::remove_dir_all(&root).unwrap();
         }

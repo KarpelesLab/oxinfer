@@ -3428,11 +3428,7 @@ impl Backend for CudaBackend {
     /// plainly, 17 to 31 with its DSpark draft; docs/performance.md).
     /// `OXINFER_CUDA_PLAIN_DECODE=1` / `0`: plain decoding preferred / not, whatever the device.
     fn prefers_plain_decode(&self) -> bool {
-        match std::env::var("OXINFER_CUDA_PLAIN_DECODE").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => !integrated(),
-        }
+        crate::gpu::cuda_prefers_plain_decode(integrated())
     }
 
     /// On a discrete card (an RTX 5080, 300 tokens of Qwen3.5-4B bf16: 59 to 65 tok/s with MTP

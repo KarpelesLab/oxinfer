@@ -411,15 +411,18 @@ fn gguf_mmproj(list: &Listing, name: &str, present: &[String], mmproj: &crate::p
 /// found as none.
 ///
 /// None with [`Fetch::None`](crate::dspark::Fetch::None); with
-/// [`Fetch::Default`](crate::dspark::Fetch::Default) unless the model uses that draft by default
-/// (by the names, [`crate::dspark::default_by_name`], else by the draft's own metadata,
-/// [`draft_default_by_header`]; never when the backend prefers plain decoding); when the
+/// [`Fetch::Default`](crate::dspark::Fetch::Default) or
+/// [`Fetch::DefaultOn`](crate::dspark::Fetch::DefaultOn) unless the load uses that draft by
+/// default where it decodes ([`crate::dspark::Decodes`]: by the names,
+/// [`crate::dspark::default_by_name`], else by the draft's own metadata,
+/// [`draft_default_by_header`]; never where plain decoding is preferred, and Inkling-2's
+/// drafter only where the passes run on a device); when the
 /// repository has none there (a draft in a folder of its own, as unsloth's `dspark/`, is not
 /// found by the model either); or when the folder holds another draft file already. A listed
 /// one that is there (perhaps partly) is returned, so that it completes.
 fn gguf_draft(repo: &str, list: &Listing, dir: &Path, name: &str, draft: crate::dspark::Fetch) -> Option<String> {
     use crate::dspark::Fetch;
-    if draft == Fetch::None || (draft == Fetch::Default && crate::gpu::plain_decode_preferred()) {
+    if draft == Fetch::None {
         return None;
     }
     // (`org/name:DSpark` names the draft itself.)
@@ -455,8 +458,13 @@ fn gguf_draft(repo: &str, list: &Listing, dir: &Path, name: &str, draft: crate::
         let q8 = listed.iter().find(|l| l.to_ascii_uppercase().contains("Q8_0"));
         q8.or(listed.first()).map(|l| Some(l.to_string()))
     })??;
-    let default = || crate::dspark::default_by_name(repo, &dir.join(name), &pick) || draft_default_by_header(repo, list, dir, &pick);
-    (draft == Fetch::Any || default()).then_some(pick)
+    // (Where the load decodes is asked only now, with a draft that could come: it may probe
+    // the platform's devices.)
+    let Some(on) = draft.decodes() else {
+        return Some(pick);
+    };
+    let default = || crate::dspark::default_by_name(repo, &dir.join(name), &pick, on) || draft_default_by_header(repo, list, dir, &pick);
+    (on.drafts() && default()).then_some(pick)
 }
 
 /// In a repository's cache folder: what the headers of its draft files said
@@ -727,7 +735,9 @@ pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
         let names = match &file {
             Some((_, path)) if list.contains_key(path) => vec![path.clone()],
             Some((_, path)) => bail!("{repo}: no file {path}"),
-            None => spec_files(repo, quant, &dir, list, &mut |name| peek_meta(repo, &dir, list, name))?,
+            None => spec_files(repo, quant, &dir, list, crate::dspark::Fetch::Default, &mut |name| {
+                peek_meta(repo, &dir, list, name)
+            })?,
         };
         // A file the cache's own listing lacks is one the cache cannot give.
         if let Some(gone) = names.iter().find(|n| is_cached_listing(list) && !list.contains_key(*n)) {
@@ -751,8 +761,17 @@ pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
 }
 
 /// The files a fetch of `repo` (of its `quant` file for `org/name:QUANT`) into `dir` takes from
-/// `list`: what [`plan`] counts, [`resolve`] fetches and the catalog audit checks.
-fn spec_files(repo: &str, quant: Option<&str>, dir: &Path, list: &Listing, meta: &mut Meta) -> Result<Vec<String>> {
+/// `list`: what [`plan`] counts, [`resolve`] fetches and the catalog audit checks. `draft`: the
+/// draft choice of the load it is for (on this machine for a plan; on a device that uses every
+/// default draft for the audit, which checks the most a fetch takes).
+fn spec_files(
+    repo: &str,
+    quant: Option<&str>,
+    dir: &Path,
+    list: &Listing,
+    draft: crate::dspark::Fetch,
+    meta: &mut Meta,
+) -> Result<Vec<String>> {
     match quant {
         Some(q) => {
             let (name, mut parts) = gguf_parts(repo, q, list, Some(dir))?;
@@ -762,7 +781,7 @@ fn spec_files(repo: &str, quant: Option<&str>, dir: &Path, list: &Listing, meta:
                 &mmprojs_present(dir, &name),
                 &crate::pixtral::Mmproj::Auto,
             ));
-            parts.extend(gguf_draft(repo, list, dir, &name, crate::dspark::Fetch::Default));
+            parts.extend(gguf_draft(repo, list, dir, &name, draft));
             Ok(parts)
         }
         None => repo_files(repo, list, meta, Some(dir)),
@@ -2246,7 +2265,12 @@ mod tests {
     /// repositories have them.
     #[test]
     fn gguf_draft_choice() {
-        use crate::dspark::Fetch;
+        use crate::dspark::{Decodes, Fetch};
+        // (Where the load decodes is given: the machine the tests run on does not decide.)
+        const ON_CPU: Fetch = Fetch::DefaultOn(Decodes::CPU);
+        // Metal or a unified-memory CUDA device; a discrete CUDA card, which decodes plainly.
+        const ON_DEVICE: Fetch = Fetch::DefaultOn(Decodes::DEVICE);
+        const ON_PLAIN: Fetch = Fetch::DefaultOn(Decodes::PLAIN);
         // (A cache folder that does not exist: nothing is there yet.)
         let cache = std::env::temp_dir().join(format!("oxinfer-no-draft-cache-{}", std::process::id()));
         let draft_of = |repo: &str, names: &[String], quant: &str, how: Fetch| -> Option<String> {
@@ -2259,8 +2283,8 @@ mod tests {
                 crate::gguf::is_dspark_name(&name) || parts.iter().all(|p| !crate::gguf::is_dspark_name(p)),
                 "{parts:?}"
             );
-            if how == Fetch::Default {
-                let all = spec_files(repo, Some(quant), &dir, &list, &mut |n| bail!("{n}: not to be read")).unwrap();
+            if matches!(how, Fetch::DefaultOn(_)) {
+                let all = spec_files(repo, Some(quant), &dir, &list, how, &mut |n| bail!("{n}: not to be read")).unwrap();
                 assert_eq!(all[..parts.len()], parts[..]);
                 assert_eq!(
                     all.iter().filter(|f| crate::gguf::is_dspark_name(f)).collect::<Vec<_>>(),
@@ -2287,7 +2311,12 @@ mod tests {
             &["DeepSeek-V4.1-Flash-1214-DSpark.gguf", "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"],
         );
         let draft = Some("DeepSeek-V4.1-Flash-1214-DSpark.gguf".to_string());
-        assert_eq!(draft_of(repo, &names, "AD-MXFP4", Fetch::Default), draft);
+        assert_eq!(draft_of(repo, &names, "AD-MXFP4", ON_CPU), draft);
+        assert_eq!(draft_of(repo, &names, "AD-MXFP4", ON_DEVICE), draft);
+        // A discrete CUDA card decodes plainly: the draft it would not load is not fetched,
+        // unless it is asked for.
+        assert_eq!(draft_of(repo, &names, "AD-MXFP4", ON_PLAIN), None);
+        assert_eq!(draft_of(repo, &names, "AD-MXFP4", Fetch::Any), draft);
         assert_eq!(draft_of(repo, &names, "AD-IQ1_M", Fetch::Any), draft);
         assert_eq!(draft_of(repo, &names, "AD-MXFP4", Fetch::None), None);
         // Named by `:DSpark` the draft is the file asked for, alone.
@@ -2314,15 +2343,18 @@ mod tests {
             );
             for q in ["UD-Q2_K_XL", "Q8_0"] {
                 assert_eq!(
-                    draft_of(repo, &names, q, Fetch::Default),
+                    draft_of(repo, &names, q, ON_CPU),
                     Some(format!("dspark-{m}-Q8_0.gguf")),
                     "{repo}:{q}"
                 );
+                assert_eq!(draft_of(repo, &names, q, ON_PLAIN), None, "{repo}:{q}");
             }
         }
 
         // unsloth's Inkling-2 Mini: models and two drafts at the top level. The model has a
-        // default known draft; one draft is taken (two in a folder are found as none).
+        // known draft that is a default where the passes run on a device; one draft is taken
+        // (two in a folder are found as none). On the CPU (or Vulkan, whose passes are the
+        // CPU's) and on a discrete CUDA card the run does not use it: not fetched unasked.
         let repo = "unsloth/Inkling-2-Mini-GGUF";
         let names: Vec<String> = [
             "Inkling-2-Mini-UD-IQ3_XXS.gguf",
@@ -2338,12 +2370,13 @@ mod tests {
         assert!(
             crate::dspark::KNOWN
                 .iter()
-                .any(|k| k.1 == repo && k.2 == crate::dspark::ByDefault::Yes)
+                .any(|k| k.1 == repo && k.2 == crate::dspark::ByDefault::Device)
         );
-        assert_eq!(
-            draft_of(repo, &names, "UD-IQ3_XXS", Fetch::Default),
-            Some("dspark-Inkling-2-Mini-Q8_0.gguf".to_string())
-        );
+        let draft = Some("dspark-Inkling-2-Mini-Q8_0.gguf".to_string());
+        assert_eq!(draft_of(repo, &names, "UD-IQ3_XXS", ON_DEVICE), draft);
+        assert_eq!(draft_of(repo, &names, "UD-IQ3_XXS", ON_CPU), None);
+        assert_eq!(draft_of(repo, &names, "UD-IQ3_XXS", ON_PLAIN), None);
+        assert_eq!(draft_of(repo, &names, "UD-IQ3_XXS", Fetch::Any), draft);
 
         // AtomicChat's Inkling-2 Mini (its listing of December 2026): the models at the top
         // level and in `BF16/`, one draft (the merged converter's) at the top level. The
@@ -2389,10 +2422,12 @@ mod tests {
             let list = listing_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
             assert_eq!(gguf_parts(repo, q, &list, None).unwrap().0, model, "{q}");
             assert_eq!(
-                draft_of(repo, &names, q, Fetch::Default),
+                draft_of(repo, &names, q, ON_DEVICE),
                 Some("dspark-Inkling-2-Mini-Q8_0.gguf".to_string()),
                 "{q}"
             );
+            assert_eq!(draft_of(repo, &names, q, ON_CPU), None, "{q}");
+            assert_eq!(draft_of(repo, &names, q, ON_PLAIN), None, "{q}");
             assert_eq!(draft_of(repo, &names, q, Fetch::None), None, "{q}");
         }
 
@@ -2402,7 +2437,7 @@ mod tests {
             split("UD-Q2_K_XL/MiniMax-M3.1-Flash-UD-Q2_K_XL", 4),
             &["dspark-MiniMax-M3.1-Flash-Q8_0.gguf", "mmproj-BF16.gguf"],
         );
-        assert_eq!(draft_of(repo, &names, "UD-Q2_K_XL", Fetch::Default), None);
+        assert_eq!(draft_of(repo, &names, "UD-Q2_K_XL", ON_CPU), None);
         assert_eq!(
             draft_of(repo, &names, "UD-Q2_K_XL", Fetch::Any),
             Some("dspark-MiniMax-M3.1-Flash-Q8_0.gguf".to_string())
@@ -2425,7 +2460,7 @@ mod tests {
         // The model's own folder comes before the one above.
         let names = with(names, &["a/dspark-above.gguf", "a/Q4/dspark-beside.gguf"]);
         assert_eq!(
-            draft_of("r/DeepSeek-V4.1-x-GGUF", &names, "Q4", Fetch::Default),
+            draft_of("r/DeepSeek-V4.1-x-GGUF", &names, "Q4", ON_CPU),
             Some("a/Q4/dspark-beside.gguf".to_string())
         );
     }
@@ -2435,7 +2470,9 @@ mod tests {
     #[test]
     fn drafts_on_disk() {
         use crate::deepseek4::tiny;
-        use crate::dspark::Fetch;
+        use crate::dspark::{Decodes, Fetch};
+        // (Where the load decodes is given: the machine the tests run on does not decide.)
+        const ON_CPU: Fetch = Fetch::DefaultOn(Decodes::CPU);
         let root = std::env::temp_dir().join(format!("oxinfer-draft-fetch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -2470,11 +2507,27 @@ mod tests {
         assert_eq!(files(&dir), parts);
         assert_eq!(crate::dspark::draft_for(&m), None);
 
+        // A discrete CUDA card decodes plainly and loads no draft unasked: none comes, and the
+        // rule the fetch followed is the one the load follows (`default_draft_on`).
+        let on = Decodes::PLAIN;
+        let dir = root.join("discrete");
+        let m = fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::DefaultOn(on)).unwrap();
+        assert_eq!(files(&dir), parts);
+        assert_eq!(crate::dspark::default_draft_on(&m, true, on), None);
+        // Asked for (`draft=auto`), it is fetched there too; the load still uses none unasked.
+        fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::Any).unwrap();
+        assert_eq!(files(&dir), [parts[0], parts[1], "Tiny-DSpark.gguf"]);
+        assert_eq!(crate::dspark::default_draft_on(&m, true, on), None);
+        assert_eq!(
+            crate::dspark::default_draft_on(&m, true, Decodes::CPU),
+            Some(dir.join("Tiny-DSpark.gguf"))
+        );
+
         // The default: the draft above the folder of parts, found from the first part and from
         // the folder; fetching again (the file is whole) changes nothing.
         let dir = root.join("org--DeepSeek-V4.1-Tiny-GGUF");
         for _ in 0..2 {
-            let m = fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::Default).unwrap();
+            let m = fetch_gguf(repo, "AD-X", &dir, &list, &none, ON_CPU).unwrap();
             assert_eq!(files(&dir), [parts[0], parts[1], "Tiny-DSpark.gguf"]);
             let at = dir.join("Tiny-DSpark.gguf");
             assert_eq!(std::fs::read(&at).unwrap(), draft);
@@ -2484,23 +2537,20 @@ mod tests {
             assert_eq!(crate::gguf::model_in_dir(m.parent().unwrap()), Some(m.clone()));
         }
         // A model at the top level takes the draft beside it, and the draft is not the model.
-        let m = fetch_gguf(repo, "BF16", &dir, &list, &none, Fetch::Default).unwrap();
+        let m = fetch_gguf(repo, "BF16", &dir, &list, &none, ON_CPU).unwrap();
         assert_eq!(m, dir.join("Tiny-BF16.gguf"));
         assert_eq!(crate::dspark::default_draft(&m), Some(dir.join("Tiny-DSpark.gguf")));
         // A draft of another size than the listing says is fetched again.
         std::fs::write(dir.join("Tiny-DSpark.gguf"), &draft[..draft.len() / 2]).unwrap();
-        assert_eq!(
-            gguf_draft(repo, &list, &dir, parts[0], Fetch::Default).as_deref(),
-            Some("Tiny-DSpark.gguf")
-        );
-        fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::Default).unwrap();
+        assert_eq!(gguf_draft(repo, &list, &dir, parts[0], ON_CPU).as_deref(), Some("Tiny-DSpark.gguf"));
+        fetch_gguf(repo, "AD-X", &dir, &list, &none, ON_CPU).unwrap();
         assert_eq!(std::fs::read(dir.join("Tiny-DSpark.gguf")).unwrap(), draft);
 
         // A draft placed by hand: nothing joins it (two in a folder would be found as none).
         let dir = root.join("own");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::copy(&made, dir.join("dspark-own.gguf")).unwrap();
-        let m = fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::Default).unwrap();
+        let m = fetch_gguf(repo, "AD-X", &dir, &list, &none, ON_CPU).unwrap();
         assert_eq!(files(&dir), [parts[0], parts[1], "dspark-own.gguf"]);
         assert_eq!(crate::dspark::default_draft(&m), Some(dir.join("dspark-own.gguf")));
 
@@ -2510,14 +2560,14 @@ mod tests {
         let cached = cached_listing(&dir);
         assert!(is_cached_listing(&cached));
         assert_eq!(
-            gguf_draft(repo, &cached, &dir, parts[0], Fetch::Default).as_deref(),
+            gguf_draft(repo, &cached, &dir, parts[0], ON_CPU).as_deref(),
             Some("Tiny-DSpark.gguf")
         );
-        fetch_gguf(repo, "AD-X", &dir, &cached, &none, Fetch::Default).unwrap();
+        fetch_gguf(repo, "AD-X", &dir, &cached, &none, ON_CPU).unwrap();
         let dir = root.join("plain");
         let cached = cached_listing(&dir);
-        assert_eq!(gguf_draft(repo, &cached, &dir, parts[0], Fetch::Default), None);
-        fetch_gguf(repo, "AD-X", &dir, &cached, &none, Fetch::Default).unwrap();
+        assert_eq!(gguf_draft(repo, &cached, &dir, parts[0], ON_CPU), None);
+        fetch_gguf(repo, "AD-X", &dir, &cached, &none, ON_CPU).unwrap();
         assert_eq!(files(&dir), parts);
         std::fs::remove_dir_all(&root).unwrap();
     }

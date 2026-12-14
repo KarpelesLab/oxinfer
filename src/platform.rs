@@ -326,6 +326,13 @@ pub fn process_available_memory() -> Option<u64> {
     None
 }
 
+/// [`detect`], once per process: the devices do not change, and probing them again costs a
+/// driver's start.
+pub fn detected() -> &'static Platform {
+    static PLATFORM: std::sync::OnceLock<Platform> = std::sync::OnceLock::new();
+    PLATFORM.get_or_init(detect)
+}
+
 pub fn detect() -> Platform {
     let cpu = CpuInfo {
         arch: std::env::consts::ARCH,

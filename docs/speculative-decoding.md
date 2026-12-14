@@ -95,9 +95,17 @@ fails if it does not fit. Nothing is fetched when the run cannot draft: `--no-dr
 `draft=none`, `--mtp`, a draft of your own, `--print-prompt`, `--dump-logits`,
 `--save-quantized`, and the CLI modes that decode in a family's own plain loop (`--tools` or
 an intervention with Mistral Large 4, and with the other families when `--prompt-cache off`
-keeps them out of the engine's sessions, which draft with tools too). The Inkling-2 Mini draft
-(0.5 GB) comes with the model on every device, though it is used unasked only where the passes
-run on Metal.
+keeps them out of the engine's sessions, which draft with tools too).
+
+The device decides too, by the rule the load itself follows (`dspark::Decodes`, one function for
+the fetch and for the load: `dspark::default_draft_on`, `Fetch::DefaultOn`). A draft nobody asked
+for is neither used nor fetched where plain decoding is preferred (a discrete CUDA card;
+`OXINFER_CUDA_PLAIN_DECODE=0` / `1` says otherwise), and the Inkling-2 Mini draft (0.5 GB) only
+where the model's passes run on a device (Metal, CUDA): not with `--device cpu` or
+`--gpu-decode off`, nor on Vulkan. The fetch comes before the backend starts, so it goes by the
+device the platform lists first for `--device` / `device=`; should that one fail to start, the
+run falls back to another device without the draft, and a later load fetches it. `--draft auto`
+/ `draft=auto` fetches and uses the draft on any device.
 
 ### Prompts with a draft
 

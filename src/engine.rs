@@ -2246,7 +2246,7 @@ impl Engine {
             None => opts,
         };
         // (With the repository's own DSpark draft when this load would use it.)
-        let fetch_draft = crate::dspark::Fetch::for_options(opts.draft.as_deref(), opts.mtp || opts.mtp_from.is_some());
+        let fetch_draft = crate::dspark::Fetch::for_load(opts.draft.as_deref(), opts.mtp || opts.mtp_from.is_some(), opts.device);
         let dir = resolve_model_for(model, opts.cache_dir.as_deref(), &opts.mmproj, fetch_draft)?;
         let no_mmproj = crate::pixtral::Mmproj::None;
         let no_draft = crate::dspark::Fetch::None;

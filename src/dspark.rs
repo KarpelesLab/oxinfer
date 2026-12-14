@@ -1014,16 +1014,103 @@ pub enum ByDefault {
     /// With fast verification ([`DsparkOptions::fast_verify`], the default) only: with exact
     /// verification it measured slower than plain decoding.
     Fast,
+    /// Only where the model's whole passes run on a device ([`Decodes::passes`]): Inkling-2,
+    /// whose verification pass on the CPU costs nearly its tokens in one-token steps.
+    Device,
 }
 
 impl ByDefault {
-    /// Whether the draft is a default with fast verification on (`fast`) or off.
+    /// Whether the draft is a default with fast verification on (`fast`) or off, where this
+    /// process decodes ([`Decodes::here`]).
     pub fn applies(self, fast: bool) -> bool {
-        match self {
-            ByDefault::No => false,
-            ByDefault::Yes => true,
-            ByDefault::Fast => fast,
+        self.applies_on(fast, Decodes::here())
+    }
+
+    /// [`Self::applies`] for a run that decodes as `on` says: never where plain decoding is
+    /// preferred.
+    pub fn applies_on(self, fast: bool, on: Decodes) -> bool {
+        on.drafts()
+            && match self {
+                ByDefault::No => false,
+                ByDefault::Yes => true,
+                ByDefault::Fast => fast,
+                ByDefault::Device => on.passes,
+            }
+    }
+}
+
+/// Where a run decodes, as far as a draft nobody asked for goes: what decides, with the model
+/// and the draft themselves, whether such a draft is used ([`default_draft_on`]) and therefore
+/// whether a download brings it ([`Fetch::DefaultOn`]). A draft that is asked for is used and
+/// fetched whatever this says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Decodes {
+    /// Plain decoding outruns speculative decoding there
+    /// ([`crate::gpu::plain_decode_preferred`]: a discrete CUDA card): no draft is a default.
+    pub plain: bool,
+    /// Whole decode passes run on the device (Metal, CUDA; not Vulkan, not the CPU): what a
+    /// [`ByDefault::Device`] draft asks for.
+    pub passes: bool,
+}
+
+impl Decodes {
+    /// On the CPU (or a device that runs matmuls only): drafts are used, but not those that
+    /// ask for a device's passes.
+    pub const CPU: Decodes = Decodes {
+        plain: false,
+        passes: false,
+    };
+
+    /// On a device that runs the model's passes and does not prefer plain decoding (Metal, a
+    /// unified-memory CUDA device): every default draft is used.
+    pub const DEVICE: Decodes = Decodes {
+        plain: false,
+        passes: true,
+    };
+
+    /// On a device that prefers plain decoding (a discrete CUDA card): no draft is a default.
+    pub const PLAIN: Decodes = Decodes { plain: true, passes: true };
+
+    /// On a device of this kind (None: the CPU) whose memory is the host's or not (`unified`),
+    /// with whole decode steps on it (`--gpu-decode`, the default) or not.
+    pub fn on(kind: Option<crate::platform::GpuKind>, unified: bool, decode: bool) -> Decodes {
+        use crate::platform::GpuKind;
+        match kind {
+            Some(GpuKind::Metal) if decode => Decodes::DEVICE,
+            Some(GpuKind::Cuda) if decode && crate::gpu::cuda_prefers_plain_decode(unified) => Decodes::PLAIN,
+            Some(GpuKind::Cuda) if decode => Decodes::DEVICE,
+            _ => Decodes::CPU,
         }
+    }
+
+    /// Where this process decodes: by its backend ([`crate::gpu::active`]; the CPU when none
+    /// is installed).
+    pub fn here() -> Decodes {
+        let passes = crate::gpu::decode_enabled() && crate::gpu::active().is_some_and(|b| b.decodes());
+        Decodes {
+            plain: crate::gpu::plain_decode_preferred(),
+            passes,
+        }
+    }
+
+    /// Where a run asking for device `pref` will decode: [`Self::here`] once the process has
+    /// its backend, else what the platform's devices say ([`crate::platform::detected`], the
+    /// one [`crate::gpu::init`] tries first; should that one fail to start the run falls back
+    /// to another, and a draft it then uses is one a later load fetches).
+    pub fn expected(pref: crate::platform::DevicePref) -> Decodes {
+        if crate::gpu::initialized() {
+            return Decodes::here();
+        }
+        match crate::platform::detected().pick(pref) {
+            Some(g) => Decodes::on(Some(g.kind), g.unified_memory, crate::gpu::decode_enabled()),
+            None => Decodes::CPU,
+        }
+    }
+
+    /// Whether drafts nobody asked for are used there at all.
+    pub fn drafts(self) -> bool {
+        !self.plain
     }
 }
 
@@ -1054,7 +1141,8 @@ pub const KNOWN: &[(&str, &str, ByDefault)] = &[
     ),
     ("google/gemma-4-31B-it", "Hikari07jp/DSpark-Gemma-4-31B-draft", ByDefault::No),
     // Inkling-2-Mini's own drafter (`mtp.safetensors` of the release) as unsloth converted it.
-    ("thinkingmachines/Inkling-2-Mini", "unsloth/Inkling-2-Mini-GGUF", ByDefault::Yes),
+    // A default where the passes run on a device (`ByDefault::Device`).
+    ("thinkingmachines/Inkling-2-Mini", "unsloth/Inkling-2-Mini-GGUF", ByDefault::Device),
 ];
 
 /// Whether a `-`-separated part of a GGUF file name is its quantization (`Q8_0`, `IQ4_XS`,
@@ -1146,9 +1234,13 @@ pub fn draft_in(path: &Path) -> Option<PathBuf> {
 ///   folder: by default for the Mistral Large 4 and DeepSeek V4 / V4.1 drafts, and for a model
 ///   with a default [`KNOWN`] draft;
 /// - else a [`KNOWN`] draft of this model in the download cache (the folder holding the model's
-///   folder), default or not as the table says (`fast`: with fast verification).
-fn find_draft(model: &Path, fast: bool) -> Option<(PathBuf, bool)> {
-    let known: Vec<(&str, bool)> = known_drafts_by(model).into_iter().map(|(d, b)| (d, b.applies(fast))).collect();
+///   folder), default or not as the table says (`fast`: with fast verification; `on`: where
+///   the run decodes).
+fn find_draft(model: &Path, fast: bool, on: Decodes) -> Option<(PathBuf, bool)> {
+    let known: Vec<(&str, bool)> = known_drafts_by(model)
+        .into_iter()
+        .map(|(d, b)| (d, b.applies_on(fast, on)))
+        .collect();
     let pick = |d: &Path| -> Option<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(d)
             .ok()?
@@ -1163,7 +1255,8 @@ fn find_draft(model: &Path, fast: bool) -> Option<(PathBuf, bool)> {
         v.sort();
         if v.len() == 1 { v.pop() } else { None }
     };
-    let beside_default = |p: &Path| load_config(p).is_ok_and(|c| !matches!(c.backbone, Backbone::Gqa(_))) || known.iter().any(|d| d.1);
+    let beside_default =
+        |p: &Path| on.drafts() && (load_config(p).is_ok_and(|c| !matches!(c.backbone, Backbone::Gqa(_))) || known.iter().any(|d| d.1));
     let gguf = crate::gguf::is_gguf(model);
     let folder = if gguf {
         model.parent()?
@@ -1204,11 +1297,16 @@ pub enum Fetch {
     /// to generate with).
     None,
     /// The draft the model then uses when none is asked for ([`default_draft`]), if the
-    /// repository has it.
+    /// repository has it, on the device the process runs on or would pick by itself
+    /// ([`Decodes::expected`] of [`DevicePref::Auto`](crate::platform::DevicePref::Auto)).
     #[default]
     Default,
     /// The repository's draft beside the model whether it is a default or not (`draft=auto`).
     Any,
+    /// As [`Fetch::Default`] for a run that decodes as this says ([`default_draft_on`]): none
+    /// where the run would not use it (a discrete CUDA card that decodes plainly, Inkling-2's
+    /// drafter off a device).
+    DefaultOn(Decodes),
 }
 
 impl Fetch {
@@ -1223,6 +1321,26 @@ impl Fetch {
             Some(_) => Fetch::None,
         }
     }
+
+    /// [`Self::for_options`] for a load asking for device `device`
+    /// ([`crate::engine::EngineOptions::device`], `--device`): the default draft only where
+    /// that load uses it ([`Decodes::expected`], asked of the platform only when it decides).
+    pub fn for_load(draft: Option<&str>, mtp: bool, device: crate::platform::DevicePref) -> Fetch {
+        match Fetch::for_options(draft, mtp) {
+            Fetch::Default => Fetch::DefaultOn(Decodes::expected(device)),
+            f => f,
+        }
+    }
+
+    /// Where the load this fetch is for decodes, when that decides what comes along: None for
+    /// [`Fetch::None`] and [`Fetch::Any`].
+    pub fn decodes(self) -> Option<Decodes> {
+        match self {
+            Fetch::Default => Some(Decodes::expected(crate::platform::DevicePref::Auto)),
+            Fetch::DefaultOn(d) => Some(d),
+            Fetch::None | Fetch::Any => None,
+        }
+    }
 }
 
 /// Whether the draft file `draft` of GGUF repository `repo` is one its model `model` (the path
@@ -1230,16 +1348,21 @@ impl Fetch {
 /// by default, told from the names alone, before any file is there. [`find_draft`] reads the
 /// draft's header for this (a Mistral Large 4 or DeepSeek V4 / V4.1 draft is a default); here
 /// those two families are known by a name saying so (the draft's, the model's or the
-/// repository's), and a model with a default [`KNOWN`] draft as there. When no name says so the
-/// downloader reads the start of the draft ([`default_by_header`]).
+/// repository's), and a model with a default [`KNOWN`] draft as there (for a run that decodes
+/// as `on` says). When no name says so the downloader reads the start of the draft
+/// ([`default_by_header`]). Never where no draft is a default ([`Decodes::drafts`]).
 #[cfg(feature = "hf")]
-pub(crate) fn default_by_name(repo: &str, model: &Path, draft: &str) -> bool {
+pub(crate) fn default_by_name(repo: &str, model: &Path, draft: &str, on: Decodes) -> bool {
     let file = model.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let named = [repo, file, draft].iter().any(|n| {
         let n = n.to_ascii_lowercase();
         n.contains("mistral-large-4") || n.contains("deepseek-v4")
     });
-    named || known_drafts_named(&model_names_of(model, true)).iter().any(|d| d.1.applies(true))
+    on.drafts()
+        && (named
+            || known_drafts_named(&model_names_of(model, true))
+                .iter()
+                .any(|d| d.1.applies_on(true, on)))
 }
 
 /// Runs `load`, which loads the draft at `path` that nobody asked for (one found beside the
@@ -1278,7 +1401,7 @@ pub fn default_by_header(h: &Header) -> bool {
 /// The DSpark draft beside `model` (see `find_draft`), if any: what `draft=auto` uses before
 /// fetching one ([`auto_repo`]).
 pub fn draft_for(model: &Path) -> Option<PathBuf> {
-    find_draft(model, true).map(|d| d.0)
+    find_draft(model, true, Decodes::here()).map(|d| d.0)
 }
 
 /// The draft used when none is asked for, with fast verification (the default): one beside the
@@ -1289,10 +1412,17 @@ pub fn default_draft(model: &Path) -> Option<PathBuf> {
 
 /// [`default_draft`] for fast (`fast`) or exact verification ([`DsparkOptions::fast_verify`]).
 pub fn default_draft_for(model: &Path, fast: bool) -> Option<PathBuf> {
-    if crate::gpu::plain_decode_preferred() {
+    default_draft_on(model, fast, Decodes::here())
+}
+
+/// [`default_draft_for`] for a run that decodes as `on` says: the one rule for the draft a run
+/// uses unasked, which a download follows too ([`Fetch::DefaultOn`]). None where plain
+/// decoding is preferred; a [`ByDefault::Device`] draft only where the passes run on a device.
+pub fn default_draft_on(model: &Path, fast: bool, on: Decodes) -> Option<PathBuf> {
+    if !on.drafts() {
         return None;
     }
-    find_draft(model, fast).filter(|d| d.1).map(|d| d.0)
+    find_draft(model, fast, on).filter(|d| d.1).map(|d| d.0)
 }
 
 /// The repository `draft=auto` fetches when no draft is beside `model`: its default [`KNOWN`]
@@ -1768,6 +1898,13 @@ impl<'a> Dspark<'a> {
     /// Sets [`Dspark::verify_cap`] (Inkling-2's drafter: `Inkling2Model::max_draft`).
     pub fn set_verify_cap(&self, n: usize) {
         self.verify_cap.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether Inkling-2's drafter has its whole draft pass on the accelerator
+    /// (`crate::inkling_draft`; made by its first draft pass): false before that pass, for
+    /// other drafts, with the draft kept on the CPU, and when the kernels do not take it.
+    pub fn ink_on_device(&self) -> bool {
+        self.ink.as_ref().is_some_and(|d| d.device_ready().is_some())
     }
 
     /// Whether the draft runs its matmuls on the accelerator (see [`Dspark::set_device`]).
@@ -4542,6 +4679,50 @@ pub(crate) mod checks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where a run decodes decides which drafts it uses unasked: none on a discrete CUDA card
+    /// (plain decoding preferred), Inkling-2's only where the passes run on a device.
+    #[test]
+    fn decodes_decide_default_drafts() {
+        use crate::platform::GpuKind;
+        // (A unified-memory CUDA device unless the environment says otherwise.)
+        let env = std::env::var("OXINFER_CUDA_PLAIN_DECODE").ok();
+        let (spark, card) = match env.as_deref() {
+            Some("1") => (Decodes::PLAIN, Decodes::PLAIN),
+            Some("0") => (Decodes::DEVICE, Decodes::DEVICE),
+            _ => (Decodes::DEVICE, Decodes::PLAIN),
+        };
+        assert_eq!(Decodes::on(None, false, true), Decodes::CPU);
+        assert_eq!(Decodes::on(Some(GpuKind::Vulkan), false, true), Decodes::CPU);
+        assert_eq!(Decodes::on(Some(GpuKind::Metal), true, true), Decodes::DEVICE);
+        assert_eq!(Decodes::on(Some(GpuKind::Cuda), true, true), spark);
+        assert_eq!(Decodes::on(Some(GpuKind::Cuda), false, true), card);
+        // `--gpu-decode off`: the device runs matmuls only.
+        for k in [GpuKind::Metal, GpuKind::Cuda, GpuKind::Vulkan] {
+            assert_eq!(Decodes::on(Some(k), false, false), Decodes::CPU);
+        }
+        assert!(Decodes::CPU.drafts() && Decodes::DEVICE.drafts() && !Decodes::PLAIN.drafts());
+        for (by, cpu, device) in [
+            (ByDefault::No, false, false),
+            (ByDefault::Yes, true, true),
+            (ByDefault::Fast, true, true),
+            (ByDefault::Device, false, true),
+        ] {
+            assert_eq!(by.applies_on(true, Decodes::CPU), cpu, "{by:?}");
+            assert_eq!(by.applies_on(true, Decodes::DEVICE), device, "{by:?}");
+            assert!(!by.applies_on(true, Decodes::PLAIN), "{by:?}");
+        }
+        assert!(!ByDefault::Fast.applies_on(false, Decodes::DEVICE));
+        // A fetch that follows the run's device carries it; one that is asked for does not.
+        assert_eq!(Fetch::DefaultOn(Decodes::PLAIN).decodes(), Some(Decodes::PLAIN));
+        assert_eq!(Fetch::Any.decodes(), None);
+        assert_eq!(Fetch::None.decodes(), None);
+        let cpu = crate::platform::DevicePref::Cpu;
+        assert_eq!(Fetch::for_load(Some("auto"), false, cpu), Fetch::Any);
+        assert_eq!(Fetch::for_load(Some("org/draft"), false, cpu), Fetch::None);
+        assert_eq!(Fetch::for_load(None, true, cpu), Fetch::None);
+        assert!(matches!(Fetch::for_load(None, false, cpu), Fetch::DefaultOn(_)));
+    }
     use crate::generate::Flow;
 
     const V: usize = 64;

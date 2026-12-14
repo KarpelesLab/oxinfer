@@ -169,7 +169,7 @@ catalog lists, which are written as they are requested.
 ### Catalog ids with a quant
 
 Every catalog id is what a request takes as it stands. The ones that name a GGUF file, with
-what each fetches (the vision projector comes along with chat models; the `mmproj` option set to `none` leaves it. A DSpark draft the model uses by default comes along too; `draft=none`, a draft of your own or `mtp` leaves it):
+what each fetches (the vision projector comes along with chat models; the `mmproj` option set to `none` leaves it. A DSpark draft the model uses by default on the device it loads on comes along too; `draft=none`, a draft of your own or `mtp` leaves it, and so does a device that would not use it, see [speculative decoding](speculative-decoding.md)):
 
 | Id to request | What it fetches |
 |---|---|
