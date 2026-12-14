@@ -12662,7 +12662,9 @@ mod tests {
         let ne: usize = env("OXINFER_XB_NE", "48").parse().unwrap();
         let mut seed = 5u64;
         for fname in env("OXINFER_XB_FMTS", "IQ1_S,IQ1_M,IQ2_XXS,IQ2_S").split(',') {
-            let kind = GGUF_GPU_TYPES.iter().copied().find(|t| t.name() == fname).unwrap();
+            // (MXFP4 has `expert_pipe`'s kernels only.)
+            let kinds = GGUF_GPU_TYPES.iter().chain(&[GgmlType::MXFP4]);
+            let kind = kinds.copied().find(|t| t.name() == fname).unwrap();
             let fmt = MvFmt::Gguf(kind);
             let (gb, db) = (kind.row_bytes(h) * inter, kind.row_bytes(inter) * h);
             let sizes = [gb, gb, db];
