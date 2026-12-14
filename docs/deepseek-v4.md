@@ -208,7 +208,10 @@ then `forward_spec`) in float32 on a tiny random checkpoint with draft stages
 compares what `examples/dspark_check.rs` dumps: target features 2.0e-6 relative, the 5 slots'
 logits 1.3e-6 to 1.7e-6 relative (KL under 4e-11), the same 5 drafts, confidences equal to 6
 digits. The loader reads the 78 tensors of AtomicChat's file (`dspark_check MODEL DRAFT --load`,
-headers of the model's ten parts and the draft: 2.04 GB of weights read per draft pass). Greedy
+headers of the model's ten parts and the draft: 2.04 GB of weights read per draft pass), and
+the 78 of unsloth's `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` against the five `UD-IQ1_S`
+parts (1.51 GB per draft pass); a default draft that does not load or fit is left with a note
+and the model decodes plainly (see [speculative decoding](speculative-decoding.md)). Greedy
 output with the draft is the plain greedy output on tiny models, on the CPU and through the engine
 and the server (`OXINFER_CHECK_SPEC=1` reports no difference between a verification pass and
 one-token steps).

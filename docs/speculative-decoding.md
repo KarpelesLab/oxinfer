@@ -74,6 +74,31 @@ DSpark drafts also serve the large MoE models, from a draft GGUF beside the mode
 [DeepSeek V4.1](deepseek-v4.md#the-v41-draft) (whose draft has a Markov head and a confidence
 head; on Metal its target features are read from the GPU decode pass).
 
+A draft that was not asked for never stops a model from loading. When the draft found beside the
+model (or fetched with it) cannot be read or does not fit the model (a file cut short, another
+architecture, a tensor of another name or size, a target layer the model does not have), the
+load prints one line, `note: the DSpark draft FILE beside the model was not loaded (REASON);
+decoding without a draft`, and the model decodes plainly; this holds for every family, in the
+CLI, the engine and the server. A draft that was named (`--draft FILE`, `draft=FILE`,
+`--draft auto`, `--mtp`) fails the load with the reason instead.
+
+Which repository draft comes with `org/repo:QUANT`: the one of the model's own stem, when the
+model uses it by default. That is told from names first (the repository's, the folder's and the
+file's: DeepSeek V4 / V4.1, Mistral Large 4 and the models of the table of known drafts). When
+the names say nothing (a fine-tune under another name), the first megabyte of the draft is read
+with a range request and its GGUF metadata decides: a `dflash` / `dspark` draft with
+hyper-connections (DeepSeek V4 / V4.1) or MLA layers (Mistral Large 4) is one its model uses by
+default, any other is not. The answer is kept in the repository's cache folder
+(`.oxinfer-drafts`, one line per draft file and size), so it costs one request per draft, not one
+per load. `--draft auto` / `draft=auto` fetches the repository's draft whatever its kind and
+fails if it does not fit. Nothing is fetched when the run cannot draft: `--no-draft` /
+`draft=none`, `--mtp`, a draft of your own, `--print-prompt`, `--dump-logits`,
+`--save-quantized`, and the CLI modes that decode in a family's own plain loop (`--tools` or
+an intervention with Mistral Large 4, and with the other families when `--prompt-cache off`
+keeps them out of the engine's sessions, which draft with tools too). The Inkling-2 Mini draft
+(0.5 GB) comes with the model on every device, though it is used unasked only where the passes
+run on Metal.
+
 ### Prompts with a draft
 
 A DSpark draft reads the target's residual stream at a few layers for every position, the prompt's

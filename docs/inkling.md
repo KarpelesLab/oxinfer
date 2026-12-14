@@ -1351,7 +1351,24 @@ keep 64 positions more), so a rejected draft is undone exactly. Three drafters:
   context]`) whose correction also goes through the target's LM head (run here as one product with
   `head * hidden_out`, `[vocab, 256]`, made once from the target's head). The GGUF and the
   safetensors tensors were checked to be the same values (the fuse weights, norms and mask
-  byte for byte after the upcast).
+  byte for byte after the upcast). That GGUF is the conversion of llama.cpp's pull request,
+  which unsloth now keeps as `dspark-Inkling-2-Mini-Q8_0_Old.gguf` (402 MB, 54 tensors). The
+  `dspark-Inkling-2-Mini-Q8_0.gguf` of unsloth (504 MB) and of
+  `AtomicChat/Inkling-2-Mini-GGUF` since December 2026 is the merged converter's
+  (`conversion/inkling2.py`, 58 tensors), read too: the mix rows already softmaxed, one tensor
+  per layer (`blk.N.ctx_mix`, `markov_ctx_mix`); `markov_w2` `[200058, 256]` and its bias, the
+  product with the target's unembedding already made over the tokens alone (used as it is, so
+  nothing is made from the target's head); `markov_w1` over the tokens alone; the mask row
+  copied per slot (`[7, 2304]`); the window written as 1025 (llama.cpp's count includes the
+  anchor); and the target's embedding norm (`token_embd_norm`, not read: the target has it).
+  Checked on `unsloth/Inkling-2-Mini-GGUF:UD-IQ2_XXS` (8.5 GB, CPU, a code prompt, 96 tokens,
+  greedy, `--no-lookup`): unsloth's new file, its `_Old` file and AtomicChat's file each give
+  the plain greedy text, and the same drafts (55 of 119 accepted with 3 fixed drafts, 61 of 195
+  with 6, 2.40 and 2.82 tokens per forward, for all three). Speed on that CPU (64 cores, shared
+  with other jobs): 13.4-14.7 tok/s plain, 12.8-17.2 with the cost-aware default rounds,
+  10.6-13.6 with 3 fixed drafts, so no gain there, as above. A tiny random drafter written in
+  both layouts drafts as its `mtp.safetensors` does
+  (`inkling::tests::gguf_drafts_match_the_release_drafter`).
 - **Prompt lookup** (`--lookup`, `lookup=1`, on by default as for the other families).
 
 On the CPU a round verifies at most 6 drafts (`inkling::MAX_DRAFT`): a pass of up to 7 tokens
