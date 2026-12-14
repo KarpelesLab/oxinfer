@@ -217,7 +217,7 @@ out, as for the target), and a comparison with llama.cpp's drafts.
 `deepseek-ai/DeepSeek-V4.1-Flash`, `-1017` and `-1214` (`deepseek_v41`; 40 layers of 5120, 384 experts of
 which 6 per token, 510 GB as FP8 with FP4 experts, 197 GB of that two engram tables) run on the
 DeepSeek V4 code (`deepseek41.rs`, a submodule of `deepseek4.rs`), as DeepSeek's own
-`inference/model.py` and `engram.py`. Text only: the vision tower is not implemented. It was
+`inference/model.py` and `engram.py`. Images go through its vision tower ([below](#image-input)). It was
 checked against DeepSeek's code on tiny random checkpoints, and against llama.cpp on the real
 weights (ISTA-DASLab's IQ1_M build, 231 GB: [below](#on-the-real-weights)). What differs from V4:
 
@@ -296,6 +296,7 @@ ids; a 16-token window; YaRN; clamped experts), compared by `examples/deepseek4_
 | 300 tokens in passes of 1, 7, 64 | 7.6e-5, 7.6e-5, 8.8e-5 (300/300) | 5.2e-5, 5.2e-5, 5.4e-5 (16/16) |
 | 300 tokens, the reference itself prefilling 7 or 64 tokens then stepping | 9.0e-5, 8.3e-5 (300/300) | 4.8e-5, 4.6e-5 (16/16) |
 | 300 tokens with an image span of 10 positions (the reference's vision tower embeds a 126x84 picture; oxinfer is given those embeddings) | 1.3e-4 / 5.4e-11 (300/300) | 4.7e-5 / 2.8e-11 (16/16) |
+| 300 tokens with the span of a picture file, preprocessed and embedded by oxinfer's own tower (`--image-file`: `corn.jpeg`, 450x308, then `carrots.jpeg`, 1024x701; 62 positions each) | 2.3e-4 / 8.0e-11, 1.6e-4 / 7.9e-11 (300/300) | 5.1e-5 / 2.4e-11, 7.1e-5 / 3.4e-11 (16/16) |
 | the same checkpoint as GGUF in each released layout (`tools/deepseek41_gguf.py`: llama.cpp's, AtomicChat's, ISTA's unnamed table part) | 8.8e-5 (300/300), all three | 5.4e-5 (16/16) |
 
 The same top token at every step means the greedy continuations are identical. A unit test
@@ -358,6 +359,101 @@ only as well).
 ./target/release/oxinfer --model AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4 -p "Why is the sky blue?"
 # AtomicChat: its parts and ISTA-DASLab's DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf beside them, then
 ./target/release/oxinfer --model DIR/FIRST-PART.gguf -p "..."
+```
+
+### Image input
+
+V4.1 takes images (`deepseek41_vision.rs`, as DeepSeek's `inference/vision.py` and
+`image_processor.py`): `--image FILE` on the command line, attachments in the engine API,
+`image_url` / `image` parts in the server's OpenAI and Anthropic chat APIs, pictures in the web
+UI. No video or audio.
+
+- Preprocessing: an image under `min_pixels` (295936, 544 x 544) is scaled up to it; each side
+  is rounded up to whole patches of 14 pixels; an image whose span would pass 1024 positions
+  gets the largest size of the same aspect ratio that fits. The picture is fitted into that
+  size with Pillow's bicubic resize and centered on gray (127), as `ImageOps.pad`; the pixels
+  are `(x / 255 - 0.5) / 0.5`, rounded to bf16 as the reference stores them.
+  `--max-soft-tokens N` lowers the 1024 (16 at least).
+- Tower: a ViT of 32 layers of 1024 over the patches of one image (16 heads, RMS norms, a fused
+  query / key / value projection, SwiGLU MLPs of 2816, bidirectional) with 2D rotary
+  positions: of the 32 pairs of a head, 16 turn with the patch's row and 16 with its column.
+  The aligner concatenates each 3 x 3 block of patches (zeros past the grid) and maps it
+  through a two-layer GELU MLP to the text width.
+- Prompt: an image of `h` x `w` cells is `h (w + 1) + 2` positions, start, each row of cells
+  with a newline, end, all carrying the token `<｜deepseek_image｜>` (129264): the cells take
+  the aligner's rows, the three delimiters learned embeddings. The text model routes these
+  positions with `bias_vl` and gives them no engram lookup (above). The span goes where
+  DeepSeek's encoder puts an image block in front of a text block: the attachments of a
+  message first, each followed by a blank line, then its text (an image between two pieces
+  of text is not placed there). A span can be cut across prefill passes.
+- Where the tower comes from: for a GGUF model, llama.cpp's projector file (`mmproj-*.gguf`,
+  projector `deepseek41v`, 0.97 GB as BF16) beside the model or one folder up, which
+  `org/repo:QUANT` fetches with the model; `--mmproj FILE` names another, `--mmproj none`
+  turns images off. For a checkpoint in DeepSeek's naming, its own `vision.*`, `aligner.*`,
+  `image_start`, `image_end` and `image_newline` tensors. A repository without a projector
+  file (AtomicChat's 1017 Uncensored build has none) is text only.
+
+Against DeepSeek's code on the released tower of `-1214` (`tools/ref_deepseek41_vision.py`,
+float32 on the CPU; `examples/deepseek41_vision_check.rs`), from both sources: the 266 tensors
+of the official safetensors (BF16, 0.97 GB, fetched by byte ranges from the 34 shards that
+hold them) and AtomicChat's `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` (298 tensors). The two
+example pictures of the release as Pillow decodes them, and generated pictures of sizes that
+take each branch of the resize plan:
+
+| image (pixels) | patches, cells, positions | safetensors: max abs error / relative L2 | mmproj: max abs error / relative L2 |
+|---|---|---|---|
+| `carrots.jpeg`, 1024x701 | 74x51, 25x17, 444 | 3.9e-6 / 5.5e-6 | 6.9e-6 / 6.1e-6 |
+| `corn.jpeg`, 450x308 | 47x33, 16x11, 189 | 4.5e-6 / 4.9e-6 | 4.0e-6 / 4.5e-6 |
+| 126x84 (scaled up) | 48x32, 16x11, 189 | 1.0e-6 / 2.3e-6 | 1.9e-6 / 2.9e-6 |
+| 3000x2000 (over the budget) | 112x75, 38x25, 977 | 7.7e-6 / 3.5e-6 | 8.8e-6 / 3.8e-6 |
+| 200x1900 | 15x136, 5x46, 278 | 4.8e-6 / 3.7e-6 | 6.6e-6 / 5.3e-6 |
+| 4000x90 | 286x7, 96x3, 293 | 2.0e-6 / 3.3e-6 | 2.7e-6 / 3.5e-6 |
+| 640x480 | 46x35, 16x12, 206 | 1.3e-6 / 2.4e-6 | 1.3e-6 / 2.4e-6 |
+| 37x41 (scaled up) | 37x41, 13x14, 198 | 4.6e-6 / 3.7e-6 | 2.2e-6 / 3.4e-6 |
+
+The embeddings' largest value is 0.71 to 0.78; the cosine with the reference is 1 to eight
+digits for every image and for every position of each. The preprocessed patches are the
+reference's bit for bit (0 of 0.9M to 4.9M values differ), and the grids and span lengths are
+its own. A unit test holds `plan_image_grid` on 23 sizes, and the tiny tower against the
+reference on three pictures (`deepseek41_vision::tests`). The tower took 0.8 to 2.8 s an image
+on the CPU (32-core Threadripper 9970X), 9.8 s for the 8400 patches of the 3000x2000 one; with
+its attention on the GPU (RTX 5080) 5.8 s for that one, max abs error 4.1e-5.
+
+On Metal (Mac Studio M3 Ultra, the projector file, the same eight images): the tower's products
+run on the GPU in reduced precision by default: max abs error 2.5e-4
+to 6.3e-3, relative L2 4.6e-4 to 3.5e-3, cosine 0.999994 at least for an image and 0.9979 for
+its worst position; 0.3 to 0.8 s an image, 1.7 s for the 3000x2000 one. With exact products
+(`OXINFER_METAL_MMA=0`): max abs error 1.4e-5 at most, relative L2 9.7e-6, 1.9 s for the
+largest. On its CPU: 8.8e-6 at most, 10.4 s for the largest. The tiny checkpoint with a picture
+file there, default device: prefill 5.1e-3 / 3.2e-7 (300/300), decode 6.3e-5 / 2.8e-11 (16/16).
+
+The projector files of `-1017` load too, by their headers (sparse files, no tensor data):
+ggml-org's `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` and `-Q8_0.gguf`, unsloth's
+`mmproj-BF16.gguf` and `mmproj-F16.gguf` (298 tensors each, the same settings). They were not
+run.
+
+File decoding is oxinfer's own, not Pillow's: its JPEG decoder gives other pixels for the two
+example pictures (by at most 18 and 32 of 255, 0.22 and 0.58 on average), and the embeddings
+of the files as oxinfer decodes them have a cosine of 0.9979 and 0.9922 with the reference's
+(0.906 and 0.826 for the worst position). PNG and BMP files decode exactly.
+
+End to end on the tiny checkpoint with a tiny tower (`deepseek41_tiny.py --vision`,
+`ref_deepseek41.py --image-file`): the rows of the table above with a picture file. The same
+checkpoint as GGUF with its tower as a projector file beside it (`deepseek41_gguf.py --mmproj`;
+a span of 98 positions, the budget of 1024 a projector file implies): prefill 2.3e-4 /
+1.1e-10 (300/300), decode 6.8e-5 / 3.4e-11 (16/16). The prompt of a chat with two images, each
+placeholder written once per position, gets the ids of DeepSeek's `encode_case` and
+`prepare_vl_inputs` (143 of 143, the official tokenizer). Through the engine and the server on
+a tiny model written in Rust (`deepseek4::tiny::write_chat_vision`): unit and server tests
+hold the rendered prompt, that the reply depends on the picture and not on how the prompt is
+cut into passes, that both chat APIs give the same prompt and reply, and that a next turn
+reuses the cache past the picture.
+
+Not run: an image with the real language model.
+
+```sh
+./target/release/oxinfer --model AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4 \
+    --image photo.jpg -p "What is in the picture?"
 ```
 
 ### On the real weights
@@ -960,9 +1056,9 @@ SIMD-group splits of the one-token kernel (1, 2, 4 a row) are within 5% or slowe
 Not done: a cold step whose reads overlap its GPU work (it would need the experts of a run known
 a run ahead; predictions two chunks ahead were too inaccurate to try in time); fewer barriers.
 
-Not done for V4.1: image input (the ViT with 2D RoPE, the 3x3 aligner and the
-image processor; `mmproj` files are not read; the language model's side is in place and
-verified as above); DSpark on the real weights ([the V4.1 draft](#the-v41-draft): tiny models and the real
+Not done for V4.1: an image run with the real language model (the tower and the prompt are
+verified [above](#image-input)), an image placed between two pieces of a message's text;
+DSpark on the real weights ([the V4.1 draft](#the-v41-draft): tiny models and the real
 header only); the other GGUF builds on their real weights (unsloth's, the Coder and
 AtomicChat builds: headers only); the FP8 / FP4 release. Runtime interventions use V4's hook points and were not measured on this
 architecture.

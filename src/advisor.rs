@@ -716,13 +716,22 @@ pub const CATALOG: &[Model] = &[
     Model::new("baidu/Unlimited-SVG", Kind::Chat, 3.3, 6.7, &[Text, ImageInput])
         .moe()
         .note("an image redrawn as SVG markup; not a chat model"),
-    // DeepSeek V4.1 Flash: text only here (no vision tower), never run on the real weights (the
+    // DeepSeek V4.1 Flash: never run on the real weights (the
     // agreement with DeepSeek's code is measured on tiny checkpoints). Sizes with the 111 GB of
-    // engram tables (IQ4_NL), which every conversion needs.
-    Model::new("unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S", Kind::Chat, 748.0, 233.0, AGENT)
-        .fixed(Format::GgufLow, "GGUF UD-IQ1_S")
-        .moe()
-        .note("supported, untested; 111 GB of it engram tables read a few rows a token; text only"),
+    // engram tables (IQ4_NL), which every conversion needs. Images where the repository has
+    // the vision tower as an mmproj file (0.97 GB, fetched with the model): the tower alone
+    // matches DeepSeek's code on the released 1214 weights, no image was run with a real
+    // language model.
+    Model::new(
+        "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S",
+        Kind::Chat,
+        748.0,
+        233.0,
+        &[Text, ImageInput, Thinking, Tools],
+    )
+    .fixed(Format::GgufLow, "GGUF UD-IQ1_S")
+    .moe()
+    .note("supported, untested; 111 GB of it engram tables read a few rows a token; image input from its mmproj file, untested on these weights"),
     // The smallest complete V4.1 checkpoint (120.7 GB of backbone + the 110.6 GB engram file,
     // which `org/repo:IQ1_M` fetches as the build's sixth part): run on the real weights.
     Model::new(
@@ -730,18 +739,18 @@ pub const CATALOG: &[Model] = &[
         Kind::Chat,
         748.0,
         231.3,
-        AGENT,
+        &[Text, ImageInput, Thinking, Tools],
     )
     .fixed(Format::GgufLow, "GGUF IQ1_M")
     .speed(7.18, 40)
     .moe()
-    .note("tested: same greedy tokens and perplexity as llama.cpp on the same file; streamed (5.4 GB resident); text only"),
+    .note("tested: same greedy tokens and perplexity as llama.cpp on the same file; streamed (5.4 GB resident); image input from its mmproj file, not run on these weights"),
     Model::new(
         "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF:IQ2_XXS",
         Kind::Chat,
         748.0,
         183.0,
-        AGENT,
+        &[Text, ImageInput, Thinking, Tools],
     )
     .fixed(Format::GgufLow, "GGUF IQ2_XXS")
     .moe()
@@ -755,13 +764,19 @@ pub const CATALOG: &[Model] = &[
     )
     .fixed(Format::GgufLow, "GGUF IQ1_M")
     .moe()
-    .note("supported, untested; needs DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf (111 GB) of ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF beside it"),
+    .note("supported, untested; needs DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf (111 GB) of ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF beside it; text only (no mmproj file in the repository)"),
     // The 1214 snapshot: 1017's architecture, tensors and tokenizer with new weights. The one
     // GGUF so far keeps the release's MXFP4 experts (its engram table is a part of the folder).
-    Model::new("AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4", Kind::Chat, 748.0, 433.0, AGENT)
-        .fixed(Format::GgufQ4, "GGUF AD-MXFP4")
-        .moe()
-        .note("supported, untested: the loader maps every tensor (headers only), not run on the weights; MXFP4 experts; text only"),
+    Model::new(
+        "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4",
+        Kind::Chat,
+        748.0,
+        433.0,
+        &[Text, ImageInput, Thinking, Tools],
+    )
+    .fixed(Format::GgufQ4, "GGUF AD-MXFP4")
+    .moe()
+    .note("supported, untested: the loader maps every tensor (headers only), not run on the weights; MXFP4 experts; image input from its mmproj file (the tower alone matches DeepSeek's code on the released weights)"),
     Model::new(
         "unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-Q2_K_XL",
         Kind::Chat,
