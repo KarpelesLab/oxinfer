@@ -61,6 +61,41 @@ fn over(rgba: &[u8], bg: [u8; 3]) -> Vec<u8> {
     out
 }
 
+/// A JPEG as libjpeg decodes it by default, which is what Pillow, and so the reference
+/// preprocessing of the vision models, sees: the accurate integer inverse DCT, triangular
+/// ("fancy") chroma upsampling and the 16-bit fixed-point YCbCr conversion (oxideav-mjpeg's
+/// `DecodeOptions::libjpeg_compatible`), where oxideav's own defaults are a float inverse DCT,
+/// luma-guided chroma and exact conversion arithmetic, better pictures but other pixels (by up
+/// to 32 of 255 on a 4:2:0 photograph). Grayscale and CMYK / YCCK come out as Pillow's
+/// `convert("RGB")` gives them; the EXIF orientation is not applied, as Pillow does not.
+/// `None` for bytes that are not a JPEG, or one this path does not decode (the caller's general
+/// path then reports it).
+fn jpeg_as_libjpeg(bytes: &[u8]) -> Option<RgbImage> {
+    if !oxideav_mjpeg::probe(bytes) {
+        return None;
+    }
+    let img = oxideav_mjpeg::decode_rgb8_with(bytes, &oxideav_mjpeg::DecodeOptions::libjpeg_compatible()).ok()?;
+    let (width, height) = (img.width as usize, img.height as usize);
+    Some(RgbImage {
+        width,
+        height,
+        data: img.into_raw(),
+    })
+}
+
+/// [`jpeg_as_libjpeg`] of a file: `None` unless it starts as a JPEG does.
+fn jpeg_file(path: &Path) -> Result<Option<RgbImage>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut head = [0u8; 3];
+    if file.read_exact(&mut head).is_err() || head != [0xff, 0xd8, 0xff] {
+        return Ok(None);
+    }
+    let mut bytes = head.to_vec();
+    file.read_to_end(&mut bytes).with_context(|| format!("read {}", path.display()))?;
+    Ok(jpeg_as_libjpeg(&bytes))
+}
+
 impl Media {
     pub fn new() -> Self {
         let mut ctx = RuntimeContext::new();
@@ -74,6 +109,9 @@ impl Media {
     }
 
     pub fn load_image(&self, path: &Path) -> Result<RgbImage> {
+        if let Some(img) = jpeg_file(path)? {
+            return Ok(img);
+        }
         let file = oxideav_image::open(&self.ctx, path).map_err(|e| anyhow!("decode image {}: {e}", path.display()))?;
         let img = file.primary();
         let data = img.to_rgb8().map_err(|e| anyhow!("convert image to RGB: {e}"))?;
@@ -88,6 +126,9 @@ impl Media {
     /// transparency: as it is), as Pillow's `Image.paste` with the alpha channel as its mask
     /// does: `(bg * (255 - a) + c * a) / 255`, rounded.
     pub fn load_image_over(&self, path: &Path, bg: [u8; 3]) -> Result<RgbImage> {
+        if let Some(img) = jpeg_file(path)? {
+            return Ok(img);
+        }
         let file = oxideav_image::open(&self.ctx, path).map_err(|e| anyhow!("decode image {}: {e}", path.display()))?;
         let img = file.primary();
         let data = if img.has_alpha() {
@@ -105,6 +146,9 @@ impl Media {
 
     /// [`Media::load_image`] for an encoded image in memory (PNG, JPEG, WebP, GIF, BMP).
     pub fn decode_image(&self, bytes: &[u8]) -> Result<RgbImage> {
+        if let Some(img) = jpeg_as_libjpeg(bytes) {
+            return Ok(img);
+        }
         let file = oxideav_image::decode_bytes(&self.ctx, bytes).map_err(|e| anyhow!("decode image: {e}"))?;
         let img = file.primary();
         let data = img.to_rgb8().map_err(|e| anyhow!("convert image to RGB: {e}"))?;
@@ -240,7 +284,29 @@ impl AdtsHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::over;
+    use super::{Media, over};
+
+    /// JPEG files decode to the pixels Pillow 13 (libjpeg-turbo) gives, exactly: a 23x19 4:2:0
+    /// baseline file and a 4:2:2 progressive one with strong colour edges (the files and their
+    /// `Image.open(f).convert("RGB").tobytes()` are in `tests/data`). oxideav's default
+    /// reconstruction differs by up to 96 and 61 of 255 on these two.
+    #[test]
+    fn jpeg_decodes_as_pillow() {
+        let media = Media::new();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        for name in ["jpeg_420", "jpeg_422_progressive"] {
+            let want = std::fs::read(dir.join(format!("{name}.rgb"))).unwrap();
+            let path = dir.join(format!("{name}.jpg"));
+            for (how, img) in [
+                ("file", media.load_image(&path).unwrap()),
+                ("file over", media.load_image_over(&path, [255; 3]).unwrap()),
+                ("bytes", media.decode_image(&std::fs::read(&path).unwrap()).unwrap()),
+            ] {
+                assert_eq!((img.width, img.height), (23, 19), "{name} {how}");
+                assert!(img.data == want, "{name} {how}: pixels differ from Pillow's");
+            }
+        }
+    }
 
     /// Pillow 13's `Image.paste(rgba, mask=alpha)` onto white and onto gray for the same pixels.
     #[test]
