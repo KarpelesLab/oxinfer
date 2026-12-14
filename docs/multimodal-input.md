@@ -8,7 +8,11 @@
 ```
 
 `--image`, `--video` and `--audio` can be repeated; attachments are placed before the text of the
-user turn (or of the first turn in `--chat`): images, then videos, then audio. Gemma 4 takes all
+user turn (or of the first turn in `--chat`): images, then videos, then audio. `-p` can be
+repeated too: its texts are one message, joined by a newline, and for a model whose template
+keeps a message's blocks in order (DeepSeek V4.1) they and the `--image` files stand in the
+order given, `-p "Look at this." --image a.png -p "What is it?"` (images only: not with
+`--video` or `--audio`). Gemma 4 takes all
 three; Qwen3.5 / 3.6 / 3.8 checkpoints that include the vision tower (`model.visual.*`, as the
 official ones do) take images and videos. Files are decoded with the pure-Rust
 [oxideav](https://crates.io/crates/oxideav-core) crates: PNG, JPEG, WebP, GIF, BMP; WAV, MP3,

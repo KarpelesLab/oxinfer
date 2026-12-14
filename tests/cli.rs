@@ -166,6 +166,10 @@ fn deepseek41_gguf_with_mmproj_takes_an_image() {
     use oxinfer::deepseek4::tiny;
     let dir = temp("ds41-gguf-image");
     tiny::write_chat_vision(&dir.join("ckpt"), serde_json::json!({})).unwrap();
+    // The checkpoint's stop token as the GGUF's header gives it (without one a checkpoint falls
+    // back on other models' ids, which are bytes here).
+    let eos = format!("{{\"eos_token_id\": {}}}", tiny::SPECIAL_BASE + 1);
+    fs::write(dir.join("ckpt/generation_config.json"), eos).unwrap();
     fs::create_dir_all(dir.join("gguf")).unwrap();
     tiny::write_gguf(&dir.join("ckpt"), &dir.join("gguf/Tiny-V41-F32.gguf")).unwrap();
     tiny::write_mmproj(&dir.join("ckpt"), &dir.join("gguf/mmproj-Tiny-V41-F32.gguf")).unwrap();
@@ -235,6 +239,39 @@ fn deepseek41_gguf_with_mmproj_takes_an_image() {
         }
     }
     assert!(replies.iter().all(|r| r == &replies[0]), "{replies:?}");
+    // Several `-p`: the texts and the picture in the order given, joined by blank lines.
+    let mut ordered = vec![bos, user];
+    ordered.extend("Look.\n\n".bytes().map(u32::from));
+    ordered.extend([tiny::IMAGE_TOKEN; 17]);
+    ordered.extend("\n\nWhat is it?".bytes().map(u32::from));
+    ordered.extend([assistant, think_end]);
+    for model in ["gguf/Tiny-V41-F32.gguf", "ckpt"] {
+        for cache in ["none", "pc"] {
+            let mut args = vec![
+                "--model",
+                model,
+                "--device",
+                "cpu",
+                "--threads",
+                "2",
+                "--show-tokens",
+                "--max-tokens",
+                "4",
+            ];
+            args.extend([
+                "--no-system",
+                "-p",
+                "Look.",
+                "--image",
+                "pic.bmp",
+                "-p",
+                "What is it?",
+                "--prompt-cache",
+                cache,
+            ]);
+            assert_eq!(prompt_ids(&run(&dir, &args, true)), ordered, "{model}, prompt cache {cache}");
+        }
+    }
     let log = ask("gguf/Tiny-V41-F32.gguf", &["--prompt-cache", "none", "--mmproj", "none"], false);
     assert!(log.contains("mmproj none"), "{log}");
     fs::remove_dir_all(dir).unwrap();

@@ -145,6 +145,8 @@ struct Args {
     expert_predict: bool,
     cold_start: bool,
     images: Vec<PathBuf>,
+    /// `-p` texts (`Some`) and `--image` files (`None`) in the order given.
+    blocks: Vec<Option<String>>,
     audios: Vec<PathBuf>,
     videos: Vec<PathBuf>,
     video: oxinfer::video::VideoOptions,
@@ -890,6 +892,7 @@ fn parse_args() -> Result<Args> {
         expert_predict: false,
         cold_start: false,
         images: Vec::new(),
+        blocks: Vec::new(),
         audios: Vec::new(),
         videos: Vec::new(),
         video: Default::default(),
@@ -1015,7 +1018,16 @@ fn parse_args() -> Result<Args> {
         let mut val = || it.next().with_context(|| format!("{k} needs a value"));
         match k.as_str() {
             "--model" | "-m" => a.model = PathBuf::from(val()?),
-            "--prompt" | "-p" => a.prompt = Some(val()?),
+            "--prompt" | "-p" => {
+                // Several: the text blocks of one message, in order with the images for the
+                // formats that keep it ([`ordered_content`]), joined by a newline for the others.
+                let v = val()?;
+                a.prompt = Some(match a.prompt.take() {
+                    Some(before) => format!("{before}\n{v}"),
+                    None => v.clone(),
+                });
+                a.blocks.push(Some(v));
+            }
             "--system" => a.system = Some(val()?),
             "--no-system" => a.no_system = true,
             "--tools" => a.tools = true,
@@ -1160,7 +1172,10 @@ fn parse_args() -> Result<Args> {
             "--expert-cache-mb" => a.expert_cache_mb = Some(val()?.parse()?),
             "--expert-predict" => a.expert_predict = true,
             "--cold-start" => a.cold_start = true,
-            "--image" => a.images.push(PathBuf::from(val()?)),
+            "--image" => {
+                a.images.push(PathBuf::from(val()?));
+                a.blocks.push(None);
+            }
             "--audio" => a.audios.push(PathBuf::from(val()?)),
             "--video" => a.videos.push(PathBuf::from(val()?)),
             "--video-fps" => a.video.fps = Some(val()?.parse()?),
@@ -1403,6 +1418,26 @@ fn parse_args() -> Result<Args> {
 /// The start of a conversation through its first user message and the generation prompt
 /// ([`ChatFormat::first_turn_prompt`]), with `--reasoning-effort` for the formats that write
 /// one (they render the conversation of that one message).
+/// Whether the command line gives a message's blocks in order: `-p` more than once, among the
+/// `--image` files (`-p "Look at this." --image a.png -p "What is it?"`). With one `-p` the
+/// images come first wherever they stand, as before.
+fn ordered_blocks(args: &Args) -> bool {
+    args.blocks.iter().flatten().count() > 1
+}
+
+/// The content of the command line's message (`text`, its `-p` texts): for a format that keeps
+/// a message's blocks in order (DeepSeek V4.1) and [`ordered_blocks`], the texts and images in
+/// the order given; else the attachments, then the text ([`ChatFormat::user_content`]).
+fn ordered_content(fmt: &dyn ChatFormat, args: &Args, mm_text: &str, text: &str) -> Result<chat::Prompt> {
+    let Some((sep, image)) = fmt.content_blocks().filter(|_| ordered_blocks(args) && !args.images.is_empty()) else {
+        return Ok(fmt.user_content(mm_text, text));
+    };
+    let blocks: Vec<Option<&str>> = args.blocks.iter().map(|b| b.as_deref()).collect();
+    chat::Prompt::image_runs(mm_text, sep, image)
+        .and_then(|runs| chat::Prompt::blocks(sep, image, &runs, &blocks))
+        .context("several -p place the --image files among them: not with other attachments")
+}
+
 fn first_turn_prompt(fmt: &dyn ChatFormat, args: &Args, tools: &[oxinfer::tools::ToolSpec], content: &chat::Prompt) -> chat::Prompt {
     let system = system_prompt(args);
     let turns = [chat::Turn::User(content.clone())];
@@ -1986,7 +2021,7 @@ fn validate_session(args: &Args) -> Result<()> {
 /// Text generation with session persistence. A fresh prompt can restore a cached prefix.
 /// An explicitly loaded session instead continues from its last token.
 fn run_session(args: &Args) -> Result<()> {
-    use oxinfer::engine::{Attachments, ChatConfig, Engine, EngineOptions, Message, SamplingParams, StreamMode, SystemPrompt};
+    use oxinfer::engine::{Attachments, ChatConfig, Engine, EngineOptions, Message, Part, SamplingParams, StreamMode, SystemPrompt};
     let mut opts = EngineOptions::default();
     opts.kv_cache = args.kv_cache;
     opts.mmproj = args.mmproj.clone();
@@ -2127,7 +2162,14 @@ fn run_session(args: &Args) -> Result<()> {
             (true, false) => e.complete_cached(text, &mut print)?,
             (false, true) => e.send_with_media(text, &media, &mut print)?,
             (false, false) => {
-                messages.push(Message::user(text).with_media(media));
+                // (The first message, with the command line's blocks in their order.)
+                let ordered = ordered_blocks(args) && !media.images.is_empty() && args.prompt.as_deref() == Some(text);
+                messages.push(if ordered {
+                    let parts = args.blocks.iter().map(|b| b.clone().map_or(Part::Image, Part::Text));
+                    Message::user_parts(parts.collect(), media)
+                } else {
+                    Message::user(text).with_media(media)
+                });
                 e.chat(&messages, &mut print)?
             }
         };
@@ -2884,7 +2926,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
     let text = if args.raw {
         chat::Prompt::template(format!("{mm_text}{prompt}"))
     } else {
-        let content = fmt.user_content(&mm_text, &prompt);
+        let content = ordered_content(fmt, args, &mm_text, &prompt)?;
         first_turn_prompt(fmt, args, &tool_specs(args), &content)
     };
     if args.print_prompt {
@@ -4465,7 +4507,7 @@ fn run_qwen_mtp(
         let text = if args.raw {
             chat::Prompt::template(format!("{mm_text}{prompt}"))
         } else {
-            first_turn_prompt(fmt, args, &[], &fmt.user_content(&mm_text, &prompt))
+            first_turn_prompt(fmt, args, &[], &ordered_content(fmt, args, &mm_text, &prompt)?)
         };
         return turn(&mut dec, &text);
     }
@@ -4654,7 +4696,7 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
         let text = if args.raw {
             chat::Prompt::template(format!("{mm_text}{prompt}"))
         } else {
-            let content = fmt.user_content(&mm_text, &prompt);
+            let content = ordered_content(fmt, args, &mm_text, &prompt)?;
             first_turn_prompt(fmt, args, &[], &content)
         };
         return turn(&mut dec, &text);
