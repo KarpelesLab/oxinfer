@@ -576,7 +576,7 @@ pub fn write_gguf(dir: &Path, path: &Path) -> Result<()> {
         let (ngram, heads) = (c.engram_max_ngram_size, c.engram_n_heads);
         // The bucket counts as the reference draws them: per layer and n-gram size, the next
         // unused primes above `engram_vocab_size - 1`.
-        let is_prime = |n: u64| n >= 2 && (2..).take_while(|d| d * d <= n).all(|d| n % d != 0);
+        let is_prime = |n: u64| n >= 2 && (2..).take_while(|d| d * d <= n).all(|d| !n.is_multiple_of(d));
         let (mut primes, mut cur) = (Vec::new(), Vec::new());
         for _ in &c.engram_layer_ids {
             for _ in 0..ngram - 1 {

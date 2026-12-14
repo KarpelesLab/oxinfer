@@ -2687,9 +2687,10 @@ mod tests {
         let messages = |body: &Value| -> (Vec<Message>, bool) {
             let r = ChatRequest::parse(body).unwrap();
             let ms = r.messages.iter().map(|m| {
-                let mut a = Attachments::default();
-                a.images = m.media.iter().map(|_| "x.png".into()).collect();
-                m.to_message(a)
+                m.to_message(Attachments {
+                    images: m.media.iter().map(|_| "x.png".into()).collect(),
+                    ..Default::default()
+                })
             });
             (ms.collect(), r.think == Some(true))
         };
