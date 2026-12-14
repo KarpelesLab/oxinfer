@@ -7,12 +7,14 @@
 //! ```text
 //! dspark_check MODEL DRAFT PROMPT OUT_DIR [--k N] [--cpu] [--raw] [--gen N] [--draft-device cpu|gpu] [--bench N]
 //!     [--quant Q] [--think] [--fast] [--drift]
-//! dspark_check MODEL DRAFT --load
+//! dspark_check MODEL DRAFT --load [--dump]
 //! ```
 //!
 //! `--load` only opens the draft for the target `MODEL` (both mapped, the target's header
 //! alone read), to try the loader on a real file, even one whose tensor data was not downloaded,
-//! and prints the draft's shape and the tensors the loader did not read (DeepSeek V4 / V4.1).
+//! and prints where each GGUF header ends, the draft's shape and the tensors the loader did not
+//! read (any family with DSpark drafts); `--dump` first prints the draft's GGUF metadata and
+//! tensor table.
 //!
 //! Runs the chat-formatted `PROMPT` (as is with `--raw`; `--think` turns thinking on for Qwen
 //! and Gemma 4) through the target, takes its greedy next token as the anchor, and writes to
@@ -259,32 +261,100 @@ fn check<M: Target<Sess: Clone>>(m: &M, d: &Dspark, tok: &Tokenizer, ids: &[u32]
     Ok(())
 }
 
-/// `--load`: opens the draft at `draft_spec` for the DeepSeek V4 / V4.1 target `model` (its
-/// config alone), and says what the loader read.
-fn load_only(model: &str, draft_spec: &str) -> Result<()> {
+/// Where the header of GGUF file `p` ends (the first byte of tensor data) and its size: a copy
+/// of a file's first bytes holds the whole header and tensor table when it reaches this far.
+fn header_end(p: &Path) -> Result<(usize, u64)> {
+    let h = oxinfer::gguf::read_header(p)?;
+    let end = h.tensors.iter().map(|t| t.start).min().unwrap_or(0);
+    Ok((end, std::fs::metadata(p)?.len()))
+}
+
+/// `--load`: opens the draft at `draft_spec` for the target `model` (its config alone: DeepSeek
+/// V4 / V4.1, Mistral Large 4, Inkling-2, Qwen or Gemma 4), and says what the loader read.
+fn load_only(model: &str, draft_spec: &str, dump: bool) -> Result<()> {
     let dir = oxinfer::engine::resolve_model(model, None)?;
     let draft_path = oxinfer::engine::resolve_model(draft_spec, None)?;
-    let cfg = oxinfer::config::DeepSeek4Config::load(&dir)?;
+    if dump && oxinfer::gguf::is_gguf(&draft_path) {
+        let h = oxinfer::gguf::read_header(&draft_path)?;
+        for (k, v) in &h.meta {
+            match v {
+                oxinfer::gguf::Value::Array(a) if a.len() > 16 => println!("meta: {k} = [{} values]", a.len()),
+                v => println!("meta: {k} = {}", format!("{v:?}").chars().take(200).collect::<String>()),
+            }
+        }
+        for t in &h.tensors {
+            println!("tensor: {} {:?} type {}", t.name, t.ne, t.ggml_type);
+        }
+    }
+    let mut ggufs = Vec::new();
+    if oxinfer::gguf::is_gguf(&dir) {
+        ggufs.extend(oxinfer::gguf::split_files(&dir)?);
+    }
+    if oxinfer::gguf::is_gguf(&draft_path) {
+        ggufs.push(draft_path.clone());
+    }
+    for p in &ggufs {
+        let (end, len) = header_end(p)?;
+        println!(
+            "header: {} ends at byte {end} of {len}",
+            p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+        );
+    }
+    // What the downloader reads to tell a draft its model uses by default when no name says
+    // so (`hf::gguf_draft`): the metadata in the file's first megabyte.
+    if oxinfer::gguf::is_gguf(&draft_path) {
+        use std::io::Read;
+        let mut head = Vec::new();
+        std::fs::File::open(&draft_path)?.take(1 << 20).read_to_end(&mut head)?;
+        let (h, whole) = oxinfer::gguf::parse_meta_prefix(&head)?;
+        println!(
+            "first MiB: {} metadata pairs ({}), a draft used by default by its header: {}",
+            h.meta.len(),
+            if whole { "all" } else { "the first ones" },
+            oxinfer::dspark::default_by_header(&h)
+        );
+    }
+    let mt = oxinfer::config::model_type(&dir)?;
+    // (hidden size, vocabulary, layers whose streams a draft may read)
+    let (hidden, vocab, layers) = if mt == "deepseek_v4" || mt == "deepseek_v41" {
+        let c = oxinfer::config::DeepSeek4Config::load(&dir)?;
+        (c.hidden_size, c.vocab_size, c.num_hidden_layers)
+    } else if mt.starts_with("mistral_large4") {
+        let c = oxinfer::config::Mistral4Config::load(&dir)?;
+        (c.hidden_size, c.vocab_size, c.num_hidden_layers)
+    } else if oxinfer::inkling::is_model_type(&mt) {
+        let c = oxinfer::inkling::Inkling2Config::load(&dir)?;
+        (c.hidden_size, c.vocab_size, c.steps().len() + 1)
+    } else if mt.starts_with("gemma") {
+        let c = oxinfer::config::TextConfig::load(&dir)?;
+        (c.hidden_size, c.vocab_size, c.num_hidden_layers)
+    } else {
+        let c = oxinfer::config::QwenConfig::load(&dir)?;
+        (c.hidden_size, c.vocab_size, c.num_hidden_layers)
+    };
+    println!("target: {mt}, hidden {hidden}, vocabulary {vocab}, {layers} layers");
     let dfiles = ModelFiles::open(&draft_path, false)?;
-    let d = Dspark::load(&draft_path, &dfiles, cfg.hidden_size, cfg.vocab_size, Quant::Bf16)?;
+    let d = Dspark::load(&draft_path, &dfiles, hidden, vocab, Quant::Bf16)?;
+    d.check_layers(layers)?;
     let c = &d.cfg;
     let stages = match &c.backbone {
         Backbone::Ds4(ds) => format!(
             "{} experts (top {}), one-pass hyper-connections: {}, norm epsilon {:e}",
             ds.n_routed_experts, ds.num_experts_per_tok, ds.v41, ds.rms_norm_eps
         ),
-        _ => "not DeepSeek stages".to_string(),
+        Backbone::Mla { lat, dn, dr, vd } => format!("MLA attention (latent {lat}, key {dn}+{dr}, value {vd})"),
+        Backbone::Gqa(g) => format!("grouped-query attention ({} key heads of {})", g.n_kv, g.head_dim),
+        _ => "another backbone".to_string(),
     };
     let unread = dfiles.unread();
     println!(
-        "loaded: {} stages of {}, {stages}, window {:?}, block {} ({} drafts), target layers {:?} of {}, mask {:?}, {:.2} GB read per draft pass, {} tensors of {} read, {:.1} GB",
+        "loaded: {} stages of {}, {stages}, window {:?}, block {} ({} drafts), target layers {:?} of {layers}, mask {:?}, {:.2} GB read per draft pass, {} tensors of {} read, {:.1} GB",
         c.n_layers,
         c.hidden,
         c.windows.first(),
         c.block_size,
         c.max_draft(),
         c.target_layers,
-        cfg.num_hidden_layers,
         c.mask,
         d.pass_bytes() as f64 / 1e9,
         dfiles.names().count() - unread.len(),
@@ -305,7 +375,7 @@ fn main() -> Result<()> {
     let draft_spec = args.next().context(usage)?;
     let prompt = args.next().context(usage)?;
     if prompt == "--load" {
-        return load_only(&model, &draft_spec);
+        return load_only(&model, &draft_spec, args.next().as_deref() == Some("--dump"));
     }
     let out = PathBuf::from(args.next().context(usage)?);
     let (mut k, mut cpu, mut raw, mut gen_n, mut device, mut bench) = (None, false, false, 0usize, None, 0usize);
