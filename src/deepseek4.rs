@@ -1163,6 +1163,16 @@ impl<'a> DeepSeek4Model<'a> {
         v
     }
 
+    /// Whether decode steps run whole on the accelerator (V4.1 on Metal, `v41::gpu`; the plan may
+    /// still decline a model it cannot run).
+    pub fn gpu_decode(&self) -> bool {
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        if self.cfg.v41 && v41::gpu::wanted() {
+            return true;
+        }
+        false
+    }
+
     /// Weight bytes read per decoded token (the routed experts at top-k).
     pub fn streamed_bytes(&self) -> usize {
         let mut n = self.head.bytes();

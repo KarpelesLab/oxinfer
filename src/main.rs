@@ -3803,6 +3803,20 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
     };
     *STREAM.lock().unwrap() = streamer.clone();
     TRACE.store(args.stream_trace, std::sync::atomic::Ordering::Relaxed);
+    // A draft nobody asked for is left where most of the experts come from storage and decoding
+    // runs on the GPU (a verification pass then costs a plain step per token:
+    // `dspark::ds4_default_draft_pays`).
+    let plan = streamer.as_ref().map(|s| s.plan());
+    let draft = match draft {
+        Some(_) if args.draft.is_none() && !oxinfer::dspark::ds4_default_draft_pays(plan, model.gpu_decode()) => {
+            eprintln!(
+                "[DSpark draft not used: the part cache holds {:.0}% of the routed experts, so on the GPU drafts read more from storage than they save (--draft auto to draft anyway)]",
+                100.0 * plan.map_or(1.0, |p| p.part_cache_share())
+            );
+            None
+        }
+        d => d,
+    };
     let r = match &draft {
         Some(d) => run_dspark(&args, &model, d, &tok, &eos, fmt, streamer.as_deref(), mm),
         // (DeepSeek V4 / V4.1, whose encoders render a conversation as a whole.)

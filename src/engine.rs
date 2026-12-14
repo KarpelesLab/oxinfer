@@ -2834,7 +2834,13 @@ impl Engine {
                     }
                     (Some("auto"), _) => Some(resolve_auto_draft(&dir, opts.cache_dir.as_deref())?),
                     (_, Some(d)) => Some(d.clone()),
-                    (None, None) if crate::dspark::BY_DEFAULT && c.ernie.is_none() => {
+                    // (Not where most of the streamed experts come from storage and decoding
+                    // runs on the GPU: there a verification pass costs a plain step per token.)
+                    (None, None)
+                        if crate::dspark::BY_DEFAULT
+                            && c.ernie.is_none()
+                            && crate::dspark::ds4_default_draft_pays(streamer.as_ref().map(|s| s.plan()), model.gpu_decode()) =>
+                    {
                         crate::dspark::default_draft_for(&dir, opts.fast_verify)
                     }
                     _ => None,

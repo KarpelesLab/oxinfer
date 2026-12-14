@@ -1003,6 +1003,25 @@ pub const STREAM_P_MIN: f32 = 0.85;
 /// Default drafts per round with a DeepSeek V4 draft (its block holds 5): see the README.
 pub const DS4_DRAFT_TOKENS: usize = 3;
 
+/// The least share of a streamed DeepSeek V4.1 target's routed experts its part cache must hold
+/// for a draft nobody asked for to be used when decoding runs on the GPU
+/// ([`ds4_default_draft_pays`]).
+pub const DS4_DRAFT_MIN_CACHED: f64 = 0.5;
+
+/// Whether the draft beside a DeepSeek V4 / V4.1 model is worth using when nobody asked for it:
+/// not where the target streams most of its routed experts from storage (`plan`: its streaming
+/// plan, None in memory) and decodes on the GPU (`gpu_decode`,
+/// [`crate::deepseek4::DeepSeek4Model::gpu_decode`]). Every token of a verification pass reads
+/// the experts of its own that the part cache misses, so where storage bounds a step a pass of
+/// `n` tokens costs about `n` plain steps and a rejected draft is a step lost; the CPU path
+/// still saves on the dense weights, which it reads once per pass, the GPU path does not.
+/// DeepSeek-V4.1-Flash-1214 AD-MXFP4 on a 96 GB M3 Ultra (22% of the experts cached, 0.57 GB
+/// read per token; docs/deepseek-v4.md): Metal 5.5-6.3 tok/s plain and 4.7-4.8 with the
+/// draft, CPU 5.5-5.6 and 5.8.
+pub fn ds4_default_draft_pays(plan: Option<&crate::stream::StreamPlan>, gpu_decode: bool) -> bool {
+    !gpu_decode || plan.is_none_or(|p| p.part_cache_share() >= DS4_DRAFT_MIN_CACHED)
+}
+
 /// Whether a [`KNOWN`] draft is used when none is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -4160,6 +4179,19 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
         } else if self.opts.cost_aware {
             self.k_cur = self.adapt.choose(self.opts.draft_tokens);
         }
+        if std::env::var_os("OXINFER_DEBUG_DRAFT").is_some() {
+            let a = &self.adapt;
+            eprintln!(
+                "[draft policy: next {} drafts; plain run {}, verify ms {:?}, draft rounds {:.2} tokens in {:.1} ms ({} of them), draft pass {:.1} ms]",
+                self.k_cur,
+                a.plain_run,
+                a.verify.iter().map(|v| (v.0 * 1e3).round()).collect::<Vec<_>>(),
+                a.gain.0,
+                a.gain.1 * 1e3,
+                a.gain.2,
+                a.draft.0 * 1e3
+            );
+        }
         out
     }
 }
@@ -5808,6 +5840,29 @@ mod tests {
 
     /// Finding a draft: names of cached and GGUF models, the known drafts in the download cache,
     /// GGUF draft repositories.
+    /// A default DeepSeek V4 draft is for a target in memory or one whose streamed experts are
+    /// mostly cached.
+    #[test]
+    fn ds4_default_draft_follows_the_part_cache() {
+        use crate::stream::StreamPlan;
+        assert!(ds4_default_draft_pays(None, true));
+        let plan = |part_bytes: u64, part_cache_bytes: u64| StreamPlan {
+            part_bytes,
+            part_cache_bytes,
+            ..StreamPlan::default()
+        };
+        // No on-demand parts (dense units only): nothing a draft's verification reads more of.
+        assert!(ds4_default_draft_pays(Some(&plan(0, 0)), true));
+        // DeepSeek-V4.1-Flash-1214 AD-MXFP4 with a 72 GB budget: 22% of the experts.
+        let p = plan(289_530_000_000, 63_350_000_000);
+        assert!((p.part_cache_share() - 0.2188).abs() < 1e-3);
+        assert!(!ds4_default_draft_pays(Some(&p), true));
+        assert!(ds4_default_draft_pays(Some(&p), false));
+        assert!(ds4_default_draft_pays(Some(&plan(100, 50)), true));
+        assert!(ds4_default_draft_pays(Some(&plan(100, 400)), true));
+        assert_eq!(plan(100, 400).part_cache_share(), 1.0);
+    }
+
     #[test]
     fn draft_discovery() {
         assert!(["Q8_0", "q4_k_m", "IQ4_XS", "BF16", "UD"].iter().all(|t| is_quant_tag(t)));

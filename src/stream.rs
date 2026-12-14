@@ -351,6 +351,39 @@ pub struct StreamPlan {
     pub warm_part_bytes: u64,
 }
 
+/// Debug (`OXINFER_STREAM_PART_TRACE=FILE`): appends a line per request for on-demand parts, the
+/// unit and the parts asked for, in order (to try cache policies on a recorded run).
+fn part_trace(u: usize, ids: &[usize]) {
+    use std::io::Write;
+    static F: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    let f = F.get_or_init(|| {
+        let p = std::env::var_os("OXINFER_STREAM_PART_TRACE")?;
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(p).ok()?;
+        Some(std::sync::Mutex::new(std::io::BufWriter::new(f)))
+    });
+    if let Some(f) = f {
+        let mut f = f.lock().unwrap();
+        let _ = write!(f, "{u}");
+        for p in ids {
+            let _ = write!(f, " {p}");
+        }
+        let _ = writeln!(f);
+        let _ = f.flush();
+    }
+}
+
+impl StreamPlan {
+    /// The share of the on-demand parts (MoE experts) the part cache can hold: 1 when there are
+    /// none.
+    pub fn part_cache_share(&self) -> f64 {
+        if self.part_bytes == 0 {
+            1.0
+        } else {
+            (self.part_cache_bytes as f64 / self.part_bytes as f64).min(1.0)
+        }
+    }
+}
+
 /// A page-aligned piece of a unit: its address, length and place in a file.
 #[derive(Clone, Copy, Debug)]
 struct Span {
@@ -986,6 +1019,7 @@ impl Streamer {
     fn need_parts(&self, u: usize, ids: &[usize]) {
         let inner = &self.inner;
         let Some(unit) = inner.units.get(u) else { return };
+        part_trace(u, ids);
         let mut spans = Vec::new();
         {
             // A part the reader is fetching on a prediction is waited for, not read twice.
