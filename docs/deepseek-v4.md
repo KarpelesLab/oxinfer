@@ -259,9 +259,33 @@ code, tokenizer and tensor names (the index lists the vision tower elsewhere), a
 that renders the same text (its five test conversations are byte-identical). What its encoder
 adds is a tokenization rule, `tokenize_prompt`: the spelling of a special token inside a user
 message or a tool result is encoded as ordinary text, and only the template's own tokens (and
-the eight grounding tags of a past reply) keep their ids. That rule is not applied here: a
-rendered prompt is tokenized whole, as for every other model, so `<｜User｜>` typed in a message
-still becomes the token. Prompts without such spellings get the reference's ids. On the one
+the eight grounding tags of a past reply) keep their ids. That rule is applied here, to every
+V4.1 snapshot (nothing in a checkpoint tells `-1017` from `-1214`): `chat::DeepSeek41Chat` gives
+its prompts in parts (`chat::Prompt`: the template's control tokens, and literal text encoded
+between them with no added token matched), and everything that tokenizes a V4.1 chat prompt
+encodes those parts: the CLI, `Engine::send`, `chat` and `send_tool_results` (so the servers'
+OpenAI and Anthropic chat endpoints and the C API), the prefix measured for the prompt cache and
+the checkpoints, the browser build, activation capture and Heretic. `<｜User｜>` or
+`<｜end▁of▁sentence｜>` typed in a message, a system prompt, a tool description or a tool result
+is text; so is any special token in a past reply but the eight grounding tags. Raw prompts
+(`--raw`, `Engine::complete`, `/v1/completions`) are tokenized whole, special tokens included,
+as before, and so are the prompts of every other model. Checked against `tokenize_prompt` with
+the checkpoint's `tokenizer.json` (`tools/deepseek41_tokens.py` writes the fixture): the same
+ids for 34 prompts, 7956 tokens. 24 are conversations rendered here, whose text and control-token
+ranges are the encoder's too: chat and thinking mode, tools with and without a system prompt,
+rounds of tool calling, and special tokens spelled in the user message, the system prompt, a tool
+description, tool results, a past reply and its call's name and arguments (10 of the 24 have
+other ids than their text tokenized whole; the other 14 have the same). 10 are the encoder's
+five test conversations in both modes, which use roles this format does not render: its text
+and spans, tokenized here. A unit test holds this with the tokenizer cut down to 600 merges
+(`deepseek41_tokens_match_encoder`), and with the real one when
+`OXINFER_DS41_TOKENIZER=tokenizer.json` is set (`deepseek41_tokens_match_encoder_real_tokenizer`,
+ignored otherwise); on the tiny checkpoint, engine and server tests check that a spelled token
+is fed as its bytes and that the next turn still reuses the previous prompt but its last token.
+Not covered: the text of a past reply in thinking mode (the encoder closes the old turn's
+thinking, `<｜Assistant｜></think>` or `<think></think>` with tools; here the reply follows
+`<think>` directly) and call arguments that are arrays or objects (written as compact JSON, the
+encoder's has spaces), both as before this rule. On the one
 GGUF so far, AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF AD-MXFP4 (433 GB in ten parts, llama.cpp's
 layout with the table as a part of the folder, the release's MXFP4 experts), the loader maps
 all 1043 tensors (headers only, as above); it was not run on the weights. Its DSpark draft

@@ -104,6 +104,19 @@ engine.set_token_hook(Some(Box::new(move |reply: &[u32]| {
 On Inkling-2-Mini Q8_0 the replies are byte-identical on CPU and CUDA, with prompt lookup on.
 It also passes on Qwen3-0.6B (CPU, CUDA, CUDA with lookup).
 
+A chat prompt is not always its text tokenized as one string. `oxinfer::chat::ChatFormat` has,
+beside the methods that render text (`first_turn`, `user_turn`, `tool_results`, ...), `*_prompt`
+methods that return a `chat::Prompt`: the text in parts, each a control token of the template,
+literal text in which the spelling of a special token is ordinary text, or text tokenized as
+before. `Prompt::encode(&tokenizer)` gives the ids and `to_string()` the text. DeepSeek V4.1
+marks its parts (see [DeepSeek V4.1 Flash](deepseek-v4.md#deepseek-v41-flash)); every other
+format returns its rendered text as one part, with the ids it always had. Code that tokenizes
+`ChatFormat` output itself should call the `*_prompt` methods. On the engine,
+`Engine::prompt_text` is still the text `send` would feed and `Engine::prompt_ids` the tokens;
+`Engine::capture_ids` and `Engine::next_logits_ids` take such ids.
+`Tokenizer::encode_literal` encodes text with no added token matched, and
+`Tokenizer::added_token_to_id` looks one up.
+
 Tokenization is in the crate too: `oxinfer::tokenizer::Tokenizer` reads HuggingFace
 `tokenizer.json` files (BPE, Unigram, WordPiece and WordLevel models with every normalizer,
 pre-tokenizer, post-processor and decoder of the format, BPE dropout, script splitting,
