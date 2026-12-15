@@ -6789,29 +6789,46 @@ generator writes the checkpoint).
 **December 16: the planes on CUDA, Qwen4.** The CUDA plans rounded a row to one int8 plane
 (decode matvecs, prompt GEMMs) and ran a prompt's attention on f16 operands, which left
 Qwen4-35B-A3B's texts the CPU's in one of seven prompts. A graph can now ask for planes
-(`Graph::act_planes`; the Qwen4 graph asks for the model's three): `dq8_p` rounds a row to
-them, the int8 matvecs take the planes of a row against one unpacking of each block of the
-weights, a prompt plan's dense matmuls go on the exact GEMM and its grouped experts on the
-int8 one once per plane, and the tensor-core attention takes each operand as two f16 halves.
-DGX Spark, UD-Q4_K_M, seven prompts of 200 greedy tokens, `parity_bench` best of 3 in three
-rounds (load 3 to 9):
+(`Graph::act_planes`; the Qwen4 graph asks for the model's three, the generic graph for its
+model's, which is Gemma 4 26B-A4B's three): `dq8_p` rounds a row to them and the int8
+matvecs of the steps take the planes of a row against one unpacking of each block of the
+weights. That is the default. The prompt keeps its fast kernels by default; with
+`--prefill-gemm exact` (`prefill_gemm`, `OXINFER_PREFILL_GEMM`: the setting of the CPU's
+prompt kernels) a prompt plan of such a graph runs its dense matmuls and its grouped experts
+on the exact GEMM (`gemmi_K`, `gemmix_K`) and its tensor-core attention with each operand as
+two f16 halves. DGX Spark, UD-Q4_K_M, seven prompts of 200 greedy tokens, `parity_bench` best
+of 3 in three rounds (load 2 to 6):
 
 | CUDA | texts that are the CPU's | mean KL of a step from the CPU's float pass | pp512 | pp4096 | tg128 |
 |---|---|---|---:|---:|---:|
-| one plane, f16 attention (before; `OXINFER_CUDA_ACT_PLANES=1`) | 1 of 7 | 8e-4 to 2.6e-2 | 1938 to 1981 | 2305 to 2350 | 61.1 to 61.5 |
-| three planes in the steps only (`OXINFER_CUDA_PREFILL_PLANES=1`) | 3 of 7 | 8.3e-4 to 1.6e-2 on five | 1958 to 1965 | 2334 to 2346 | 58.9 to 59.1 |
-| two planes | 3 of 7 | 1.1e-8 to 3.7e-3 | | 1369 | |
-| **three planes (default)** | **7 of 7** | **the CPU's (3.0e-10 to 1.0e-9; 2.5e-4, 1.5e-3)** | 854 to 859 | 1132 to 1144 | 58.9 to 59.1 |
+| one plane, f16 attention (before; `OXINFER_CUDA_ACT_PLANES=1`) | 1 of 7 | 8.2e-4 to 2.6e-2 | 1943 to 1964 | 2322 to 2343 | 60.6 to 60.7 |
+| **default: three planes in the steps, the fast prompt** | 3 of 7 | 5.2e-10, 2.5e-4; 8.3e-4 to 1.2e-2 on five | 1944 to 1973 | 2307 to 2351 | 58.4 |
+| **`--prefill-gemm exact`: the precise prompt too** | **7 of 7** | **the CPU's (3.1e-10 to 1.0e-9; 2.5e-4, 1.5e-3)** | 1143 to 1149 | 1426 to 1429 | 58.4 to 58.5 |
+| `--prefill-gemm int8x3` (the int8 GEMMs once per plane) | 7 of 7 | the CPU's | 816 | 994 | |
+| `--prefill-gemm int8x2` | 4 of 7 | 2.1e-9 to 5.7e-3 | 1139 | 1359 | |
 | every product exact (`OXINFER_METAL_MMA=0`) | 7 of 7 | the CPU's | 356 | 337 | 51.4 |
 
-The steps lose 4% (12% with MTP: 88.1 -> 77.3) and the prompt 51 to 56% (the grouped
-experts' GEMMs run three times, the dense matmuls on the exact GEMM cost 2.4 times the int8
-one); the planes in the steps alone do not give the CPU's text, so both are the default for
-this model
-([qwen4.md](qwen4.md#cuda-in-the-cpus-planes-december-16) has the attribution and the
-switches). Graphs without planes are unchanged: Qwen3.8-27B UD-Q4_K_M gives master's logits
-bit for bit, Inkling-2-Mini AD-Q4_K master's figures against the CPU.
+The steps lose 4% (10% with MTP: 87.5 -> 78.7). The precise prompt costs 39 to 41% of the
+prompt speed, and no part of it is enough alone (the dense matmuls, the experts or the
+attention back on the fast kernels, or planes in a part of the layers only: 3 to 6 of 7), so
+it is a setting and not the default
+([qwen4.md](qwen4.md#cuda-in-the-cpus-planes-december-16) has the attribution, part by part,
+and the switches). Graphs without planes are unchanged: Qwen3.8-27B UD-Q4_K_M gives
+master's logits bit for bit, Inkling-2-Mini AD-Q4_K master's figures against the CPU.
 
+Gemma 4 26B-A4B (ggml-org's Q4_0, the same machine and prompts; its CPU side has three planes
+since December) takes the same setting through the generic graph. Q4_0 has no int8 matvecs on
+CUDA, so its steps were float products already and the planes change nothing there; its
+prompt was the difference:
+
+| CUDA, Gemma 4 26B-A4B Q4_0 | texts that are the CPU's (parting at step) | pp512 | pp4096 | tg128 |
+|---|---|---:|---:|---:|
+| before (`OXINFER_CUDA_ACT_PLANES=1`) | 4 of 7 (111, 3, 69, 1) | 1912 to 1948 | 894 to 898 | 66.9 to 67.4 |
+| **default** (the same kernels) | 4 of 7 (111, 3, 69, 1) | 1914 to 1934 | 890 to 904 | 67.6 to 67.9 |
+| **`--prefill-gemm exact`** | 6 of 7 (111) | 1390 to 1393 | 777 | 67.6 to 67.7 |
+
+The precise prompt costs 28% at 512 tokens and 14% at 4096, so it stays a setting here too
+([gemma-4-26b.md](gemma-4-26b.md#cuda-the-precise-prompt-december-16)).
 
 #### Earlier comparisons (llama-server, op-by-op Metal prefill)
 

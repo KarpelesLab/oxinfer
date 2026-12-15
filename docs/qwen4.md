@@ -1079,109 +1079,117 @@ into other experts. One DGX Spark (GB10, UD-Q4_K_M, the `ci` profile, load 1 to 
 jobs), `examples/qwen_greedy_dump`: seven prompts (code, prose, a question, Rust, a story,
 JSON: 20 to 49 tokens; a long one, 523), 200 greedy tokens, and for each run the CPU's float
 pass over its prompt and text as the reference of its 201 steps (`--kl`: KL and the largest
-logit difference per step).
-
-| CUDA, 7 texts of 200 tokens | texts that are the CPU's (parting at step) | mean KL of a step from the float pass | logits from it, mean over the steps |
-|---|---|---|---|
-| the CPU itself (three planes, the routed prompt kernels) | | 3.0e-10 to 9.9e-10; 2.5e-4 and 1.5e-3 on two | 0.0003 to 0.0014; 0.20 and 0.63 |
-| before: one int8 plane, f16 prompt attention | 1 (24, 11, 78, 9, 49, 11) | 8e-4 to 2.6e-2 | 0.9 to 1.8 (8.7 at most) |
-| `OXINFER_CUDA_MVQ=0`: f32 steps, f16 prompt GEMMs | 3 (86, 13, 52, 11) | 3.7e-4 to 8.8e-3 on the four | |
-| `OXINFER_METAL_MMA=0`: every product exact | 7 | the CPU's, to three digits | the CPU's |
-| three planes in the steps, the prompt as before (`OXINFER_CUDA_PREFILL_PLANES=1`) | 3, two of them prompts too short for a prompt plan (78, 13, 52, 11) | 8.3e-4 to 1.6e-2 on the five | 1.1 to 1.5 |
-| three planes in the prompt, one in the steps | 1 (24, 11, 86, 8, 45, 11) | 6.0e-4 to 1.6e-2 | 0.9 to 1.4 |
-| two planes everywhere (`OXINFER_CUDA_ACT_PLANES=2`) | 3 (40, 86, 186, 11) | 1.1e-8 to 3.7e-3 | 0.002 to 0.91 |
-| **now: three planes everywhere, the prompt's attention in two f16 halves** | **7** | **the CPU's: 3.0e-10 to 1.0e-9; 2.5e-4 and 1.5e-3** | **0.0003 to 0.0014; 0.20 and 0.63** |
-
-(The two texts the CPU itself has 2.5e-4 and 1.5e-3 from the float pass are near ties in the
-float pass's own routing: the exact CUDA run and the new default land on the CPU's side of
-them, to the same three digits of KL. The f16 KV cache changes nothing: `OXINFER_GPU_KV=f32`
-gave the same numbers.)
-
-The three roundings, found with the switches (the exact run above, then one product back at a
-time on four prompts):
+logit difference per step). The three roundings, found with the switches (every product exact,
+`OXINFER_METAL_MMA=0`, gives the CPU's text in all seven and the CPU's own distances; then one
+product back at a time):
 
 - the decode plans' int8 matvecs (`mvq_K`, `mvxq_K`: a row rounded to one int8 plane per block
   of 32, as the CPU did before December 15);
 - the prompt plans' int8 GEMMs, the routed experts' included (`gemmq_K`, `gemmqx_K`: the same
   one plane);
 - the prompt plans' tensor-core attention (`dfattn_D`, `dfattns_D`: f16 queries, keys, values
-  and probabilities). With the GEMMs exact, the f32 attention (`OXINFER_CUDA_QSA_FA=0`) takes
-  the four prompts to the float pass (6.2e-10, 3.0e-10, 7.7e-10 and the CPU's 1.5e-3) where the
-  f16 one left one of them parting at step 17. The fast delta rule
-  (`OXINFER_CUDA_GDN_SPLIT=exact`) and the grouped experts (`OXINFER_CUDA_MOE_GEMM=0`) change
-  nothing.
+  and probabilities).
 
-What CUDA does now for a graph with planes (`Graph::act_planes`, which the Qwen4 graph sets
-from `QwenModel::act_planes`: three for the routed models, so `OXINFER_QWEN_ACT_PLANES=1` is
-one plane on both sides; the other families' graphs leave it at 0 and run as before):
+The f16 KV cache (`OXINFER_GPU_KV=f32`), the fast delta rule (`OXINFER_CUDA_GDN_SPLIT=exact`)
+and the grouping of the experts (`OXINFER_CUDA_MOE_GEMM=0`) change nothing.
 
-- decode steps and multi-token passes: `dq8_p` rounds a row to three planes (each the int8
-  rounding of what the planes before left) and the int8 matvecs unpack a block of the weights
-  once for the three (`mvqs_K`, `mvqps_K`, `mvq3s_K`, the experts' `mvxqp_K`, `mvxsqp_K`); a
-  pass sweeps the weights once for up to 8 of its tokens (`mvqst_K`, `mvqpst_K`, `mvq3st_K`),
-  each token bit for bit its one-token step. The fast multi-token plan (GEMMs over one plane)
-  is declined.
-- prompt plans: the dense matmuls on the exact GEMM (`gemmi_K`: the stored integers against a
-  row's two f16 halves; faster than the int8 GEMM three times, 576 ms against 3 x 235 for a
-  2048-token step: `OXINFER_CUDA_PLANES_DENSE=int8` is the other), the grouped experts on
-  `gemmqx_K` once per plane (inputs and activations in three planes; a format without it, the
-  IQ2 and IQ1 ones and Q2_K, keeps its experts token by token on the steps' kernels, since
-  the f16 grouped GEMM is one plane's rounding), and the attention on the
-  tensor cores with each operand as two f16 halves and three products where there was one
-  (`dfattnx_D`, `dfattnxs_D`: 2e-6 from the definition in `cuda::tests`, where the f16 kernel
-  is held to 1e-3; `OXINFER_CUDA_PLANES_ATTN=f16` or `f32` for the other two).
+**What is the default now, and what is a switch away.** A graph carries its planes
+(`Graph::act_planes`, which the Qwen4 graph sets from `QwenModel::act_planes`: three for the
+routed models; `OXINFER_QWEN_ACT_PLANES=1` is one plane on both sides, and the graphs of the
+other Qwen models leave it at 0 and run as before).
 
-Speed, `parity_bench ... device=cuda lookup=0 draft=none mtp=0`, best of 3 runs, three rounds
-in turn (load 3 to 9 from other jobs), tok/s as the range of the rounds; the rows below the
-first three are one round each, and the f32-matvec row three, on the build before the sweeps
-(the same steps):
+- Decode steps and multi-token passes take the planes, by default: `dq8_p` rounds a row to
+  three planes (each the int8 rounding of what the planes before left) and the int8 matvecs
+  unpack a block of the weights once for the three (`mvqs_K`, `mvqps_K`, `mvq3s_K`, the
+  experts' `mvxqp_K`, `mvxsqp_K`); a pass sweeps the weights once for up to 8 of its tokens
+  (`mvqst_K`, `mvqpst_K`, `mvq3st_K`), each token bit for bit its one-token step. The fast
+  multi-token plan (GEMMs over one plane) is declined. This costs 4% of the decode speed.
+- The prompt keeps the fast kernels by default (one int8 plane, f16 attention): the precise
+  prompt costs 39 to 41% of the prompt speed, and no part of it alone is enough (below).
+- **The precise prompt is `--prefill-gemm exact`** (the engine's and the server's
+  `prefill_gemm`, `OXINFER_PREFILL_GEMM=exact`; `f32` is the same here), the setting that
+  selects the CPU's prompt kernels: a prefill plan of a graph with planes then runs its dense
+  matmuls on the exact GEMM (`gemmi_K`: the stored integers against a row's two f16 halves),
+  its routed experts on the same products grouped by expert (`gemmix_K`: `gemmi_K` over the
+  tiles `gemmhx_K` takes, every quantized format), and its attention on the tensor cores with
+  each operand as two f16 halves and three products where there was one (`dfattnx_D`,
+  `dfattnxs_D`: 2e-6 from the definition in `cuda::tests`, where the f16 kernel is held to
+  1e-3). `int8x3` and `int8x2` run every matmul on the int8 GEMMs once per plane instead
+  (three planes: the same texts, slower; two: not enough); `fast`, `int8` and no setting are
+  the fast prompt. With the precise prompt CUDA gives the CPU's text in all seven.
 
-| | pp512 | pp4096 | tg128 | tg128, `mtp=1` |
-|---|---:|---:|---:|---:|
-| before (`OXINFER_CUDA_ACT_PLANES=1` now) | 1938 to 1981 | 2305 to 2350 | 61.1 to 61.5 | 88.1 |
-| **three planes (default)** | 854 to 859 | 1132 to 1144 | 58.9 to 59.1 | 77.3 |
-| three planes, the prompt as before (`OXINFER_CUDA_PREFILL_PLANES=1`) | 1958 to 1965 | 2334 to 2346 | 58.9 to 59.1 | |
-| three planes, f32 matvecs in the steps (`OXINFER_CUDA_PLANES_MV=f32`) | 859 to 866 | 1149 to 1151 | 51.6 to 51.8 | |
-| three planes, dense prompt matmuls on int8 x 3 (`OXINFER_CUDA_PLANES_DENSE=int8`) | 805 | 980 | | |
-| three planes, f32 prompt attention (`OXINFER_CUDA_PLANES_ATTN=f32`) | 823 | 916 | | |
-| every product exact (`OXINFER_METAL_MMA=0`) | 356 | 337 | 51.4 | |
+| CUDA, 7 texts of 200 tokens | texts that are the CPU's (parting at step) | mean KL of a step from the float pass | logits from it, mean over the steps | pp512 | pp4096 | tg128 |
+|---|---|---|---|---:|---:|---:|
+| the CPU itself (three planes, the routed prompt kernels) | | 3.0e-10 to 1.0e-9; 2.5e-4 and 1.5e-3 on two | 0.0003 to 0.0014; 0.20 and 0.63 | | | |
+| before: one plane everywhere (`OXINFER_CUDA_ACT_PLANES=1` now) | 1 (24, 11, 78, 9, 49, 11) | 8.2e-4 to 2.6e-2 | 0.9 to 1.8 | 1943 to 1964 | 2322 to 2343 | 60.6 to 60.7 |
+| **default: three planes in the steps, the fast prompt** | 3 (78, 13, 52, 11), two of them prompts too short for a prefill plan | 5.2e-10, 2.5e-4; 8.3e-4 to 1.2e-2 on five | 0.0003, 0.20; 1.1 to 1.5 | 1944 to 1973 | 2307 to 2351 | 58.4 |
+| **`--prefill-gemm exact`: the precise prompt** | **7** | **the CPU's: 3.1e-10 to 1.0e-9; 2.5e-4 and 1.5e-3** | **0.0003 to 0.0014; 0.20 and 0.63** | 1143 to 1149 | 1426 to 1429 | 58.4 to 58.5 |
+| `--prefill-gemm int8x3` | 7 | the CPU's | the CPU's | 816 | 994 | |
+| `--prefill-gemm int8x2` | 4 (76, 45, 11) | 2.1e-9 to 5.7e-3 | 0.0004 to 0.92 | 1139 | 1359 | |
+| every product exact (`OXINFER_METAL_MMA=0`) | 7 | the CPU's | the CPU's | 356 | 337 | 51.4 |
 
-A decode step costs 4% (the three planes share a block's unpacking, and the matvecs are bound
-by reading the weights), where the f32 matvecs cost 15%. MTP's rounds cost 12%: a
+(`parity_bench ... device=cuda lookup=0 draft=none mtp=0`, best of 3 runs; the first three
+rows three rounds in turn at load 2 to 6, as ranges, the others one round. The two texts the
+CPU itself has 2.5e-4 and 1.5e-3 from the float pass are near ties in the float pass's own
+routing: the precise prompt lands on the CPU's side of them, to the same three digits of KL.)
+
+The precise prompt, part by part (`--prefill-gemm exact` with one part back on the fast
+kernels through the switch named, the steps in three planes throughout; one round):
+
+| a prefill plan with | texts that are the CPU's | mean KL of a step, the long prompt's text | pp512 | pp4096 |
+|---|---|---|---:|---:|
+| everything precise (`exact`) | 7 | 1.5e-3 (the CPU's) | 1158 | 1432 |
+| the dense matmuls on one int8 plane (`OXINFER_CUDA_PLANES_DENSE=fast`) | 3 (86, 9, 52, 22) | 1.3e-2 | 1016 | 1357 |
+| the experts on one int8 plane (`OXINFER_CUDA_PLANES_EXPERTS=1`) | 3 (78, 9, 52, 17) | 1.1e-2 | 1408 | 1611 |
+| the attention on f16 (`OXINFER_CUDA_PLANES_ATTN=f16`) | 6 (17) | 7.5e-3 | 857 | 1154 |
+| the experts on two int8 planes (`OXINFER_CUDA_PLANES_EXPERTS=2`) | 6 (11) | 2.1e-4 | 1063 | 1329 |
+| only the attention precise, every matmul fast | 3 (86, 9, 52, 11) | | 1884 | 2112 |
+| precise in the first half of the plan's ops only (`OXINFER_CUDA_PLANES_OPS=0-50`) | 3 (86, 76, 145, 11) | 1.6e-3 | 1178 | 1476 |
+| precise in the second half only (`50-100`) | 3 (86, 9, 52, 11) | | 1164 | 1468 |
+| precise in the last 15% only (`85-100`) | 3 (86, 9, 52, 11) | | 1560 | 1848 |
+| precise in the first 15% only (`0-15`) | 3 (86, 8, 52, 11) | | 1605 | 1882 |
+
+(The rows with a part on int8 planes or f16 attention ran with the experts on the int8 GEMM
+three times, before `gemmix_K`: their speeds are against 861 and 1144, not 1158 and 1432.)
+Every part is needed: one plane in the dense matmuls or in the experts gives the texts of the
+fast prompt, f16 attention or two planes in the experts lose the long prompt, and no half or
+end of the layers carries it. So there is no cheap configuration, and what the precise prompt
+costs is its arithmetic: a 2048-token step goes from 820 to 1358 ms, the dense matmuls 236 to
+573 (two f16 products per stored integer where the int8 GEMM has one int8 product), the
+grouped experts 244 to 427 (785 on the int8 GEMM three times, which is what `gemmix_K`
+replaced: the step was 1713 ms, pp4096 1144), the attention 13 to 25. What could still lower
+it: `gemmi_K` splits each row into its halves again for every tile of outputs and unpacks the
+weights once per 64 rows (the int8 GEMM's tiles are 256 rows); neither would bring the cost
+under a quarter.
+
+Decode: 4% for the planes (61 -> 58.4 tok/s: the three planes share a block's unpacking, and
+the matvecs are bound by reading the weights), where f32 matvecs cost 15%
+(`OXINFER_CUDA_PLANES_MV=f32`: 51.7). MTP's rounds cost 10% (87.5 -> 78.7 with `mtp=1`): a
 verification pass still reads the dense weights once, and its experts token by token as
-before (with a grid row per token instead of the sweep, the pass was a step per token and MTP
-gained nothing: 58.2). The prompt costs
-51 to 56%: a 2048-token step goes from 818 to 1713 ms, the grouped experts 243 to 785 (three
-GEMMs over the same weights), the dense matmuls 235 to 576, the attention 13 to 25 (a first step). The steps'
-planes alone do not bring the CPU's text back where a prompt plan read the prompt (three of
-seven, two of them prompts too short for one), so both are the default, as the CPU's routed
-prompt kernels are at 39% of its prompt speed: a prompt is still read at 1.1k tok/s.
-`OXINFER_CUDA_PREFILL_PLANES=1` is the prompt of before (near ties then fall as they did), and
-`OXINFER_CUDA_ACT_PLANES=1` all of it.
+before.
 
-ISTA-DASLab's GSQ-RCO `:IQ2_S` (four of the prompts, 200 tokens): CUDA's text was the CPU's
-in none of the four (parting at 128, 151, 16 and 15), and is in three now; the fourth parts
-at step 170 with every product exact too. Its experts are IQ2_S, which has the int8 matvecs
-and no int8 GEMM (`cuda_gemmq.cu` takes nine formats): decode steps take the planes (tg128
-77.8 -> 73.6), and the prompt's experts leave the f16 grouped GEMM for the kernels of the
-steps, token by token: pp512 1672 -> 635, pp4096 2085 -> 629 (with the f16 GEMM kept, 1213
-and 1462, the text was the CPU's in one of the four). `gemmqx_K` for the IQ2 formats (their
-grid's values are int8 with a scale per 16) would bring most of that back, and an exact GEMM
-grouped by expert would lower the 785 ms of the main file's experts: `gemmi_K` has the tiles
-for it in the Inkling engine's prompt path, and the decode plans do not use them yet.
+ISTA-DASLab's GSQ-RCO `:IQ2_S` (four of the prompts, 200 tokens; its experts are IQ2_S, which
+has the int8 matvecs and no int8 GEMM, so its grouped experts run on the f16 GEMM in the fast
+prompt and on `gemmix_K` in the precise one; a first version ran them token by token on the
+plane matvecs, 635 and 629 tok/s, which is why `gemmix_K` covers every quantized format):
 
-`tests/cuda_qwen4.rs` (`OXINFER_TEST_QWEN4`: the GGUF's path) holds the device's logits over a
-prompt and 44 steps to the CPU's: 0.0003 apart on the median step here (1.17 with one plane).
-Not done: llama.cpp as a second reference (the CPU's float pass was the reference throughout),
-a per-layer count of the routes that differ (the switches gave the attribution), Gemma 4
-26B-A4B (not on the machine; its CUDA plans keep one plane, as Inkling-2's do, whose graphs
-could ask for planes the same way).
+| CUDA, GSQ-RCO IQ2_S, 4 texts | texts that are the CPU's (parting at step) | pp512 | pp4096 | tg64 |
+|---|---|---:|---:|---:|
+| one plane everywhere (before) | 0 (128, 151, 16, 15) | 1718 | 2120 | 77.7 |
+| default: three planes in the steps, the fast prompt | 0 (128, 69, 16, 15) | 1716 | 2121 | 74.0 |
+| `--prefill-gemm exact` | 3 (170; every product exact parts there too) | 1113 | 1374 | 73.5 |
 
-Other files on the same build, against master built on the machine: Qwen3.8-27B UD-Q4_K_M
-(dense: three prompts, 100 greedy tokens) gives the same logits bit for bit, and Inkling-2-Mini
-AD-Q4_K (`inkling2_cuda_check`, 600 prompt tokens and 100 steps against the CPU's) the same
-figures (prompt 4.2e-11 in mean KL, steps 1.9e-10, 600 / 600 and 100 / 100 top tokens): their
-graphs have no planes and their kernels' one-plane paths are the bits of before.
+`tests/cuda_qwen4.rs` (`OXINFER_TEST_QWEN4`: the GGUF's path) holds the device's logits to the
+CPU's with the precise prompt selected: over a 17-token prompt and 44 steps 0.0003 apart on
+the median step (1.17 with one plane), and after a 136-token prompt, which takes a prefill
+plan, 0.0003.
+
+Graphs without planes are unchanged. On the same build, against master built on the machine:
+Qwen3.8-27B UD-Q4_K_M gives master's logits bit for bit
+(three prompts of 100 tokens), Inkling-2-Mini AD-Q4_K master's figures against the CPU (`inkling2_cuda_check`: prefill mean KL 4.2e-11, decode 1.9e-10, the same top token at 600 of 600 and 100 of 100 positions).
+
+Not done: llama.cpp as a second reference (the CPU's float pass was the reference throughout)
+and a per-layer count of the routes that differ (the switches gave the attribution).
 
 ## Images, server
 
