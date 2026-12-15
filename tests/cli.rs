@@ -482,6 +482,13 @@ fn deepseek_reminder_and_task_flags() {
 /// prints them (the engine: the conversation's prompt; the plain decoding loop: the tokens it
 /// appends), each reply's ids, and the standard output.
 fn chat_turns(root: &Path, args: &[&str], lines: &str) -> (Vec<Vec<u32>>, Vec<Vec<u32>>, String) {
+    let (prompts, outputs, _) = chat_turns_logged(root, args, lines);
+    (prompts, outputs.0, outputs.1)
+}
+
+/// [`chat_turns`] (the prompts; the replies' ids and the standard output), and the log.
+#[allow(clippy::type_complexity)]
+fn chat_turns_logged(root: &Path, args: &[&str], lines: &str) -> (Vec<Vec<u32>>, (Vec<Vec<u32>>, String), String) {
     use std::io::Write;
     let mut child = Command::new(env!("CARGO_BIN_EXE_oxinfer"))
         .current_dir(root)
@@ -515,19 +522,17 @@ fn chat_turns(root: &Path, args: &[&str], lines: &str) -> (Vec<Vec<u32>>, Vec<Ve
             })
             .collect()
     };
-    (
-        ids("[prompt ids"),
-        ids("[output ids"),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-    )
+    let (prompts, outputs) = (ids("[prompt ids"), ids("[output ids"));
+    (prompts, (outputs, String::from_utf8_lossy(&out.stdout).to_string()), log)
 }
 
 /// `--chat` on DeepSeek V4 / V4.1 keeps a past reply's reasoning where their encoder keeps it
 /// (tools declared, or `--keep-reasoning`: `<think>reasoning</think>reply`) and drops it where
 /// the encoder drops it (thinking mode without tools: `</think>reply`), without a flag. The
 /// expected ids are the encoder's form of the conversation, written from the first prompt and
-/// the reply the first turn printed. The plain decoding loop appends each turn to its context,
-/// where the reply stands as the model wrote it.
+/// the reply the first turn printed. The plain decoding loop (`--prompt-cache none`) renders
+/// the conversation again each turn and feeds the same ids, its session cut back to what it
+/// shares with them.
 #[test]
 fn deepseek_chat_keeps_reasoning_as_the_encoder() {
     let dir = temp("ds4-chat-reasoning");
@@ -548,48 +553,85 @@ fn deepseek_chat_keeps_reasoning_as_the_encoder() {
             .concat();
             chat_turns(&dir, &args, lines)
         };
+        // (With the log.)
+        let run_logged = |cache: &str, options: &[&str], lines: &str| {
+            let args = [
+                &["--model", model, "--chat", "--system", "Be brief.", "--max-tokens", "6"][..],
+                &["--prompt-cache", cache],
+                options,
+            ]
+            .concat();
+            chat_turns_logged(&dir, &args, lines)
+        };
         // The second turn's prompt after the first turn's `first` and its reply.
         let next = |first: &[u32], reply: &[u32], open: u32| [first, reply, &[eos, user], &bytes("Bye"), &[assistant, open]].concat();
+        // What a loop printed of a reply, without the styling of the plain loop's reasoning.
+        let printed = |shown: &str| shown.replace("\x1b[2m", "").replace("\x1b[0m", "");
         // A first turn whose reply (of a random model) has no token of the chat format among
         // its 6, so that the reply is the text it prints: the message, the prompt's ids and
-        // that text.
-        let first_turn = |options: &[&str]| {
+        // that text. (Each loop has its own: their passes over a prompt differ, so a reply
+        // of one need not be the other's.)
+        let first_turn = |cache: &str, options: &[&str]| {
             ["Hi", "Hello", "Hey", "Yes", "No", "One", "Two", "Six"]
                 .into_iter()
                 .find_map(|line| {
-                    let (p, o, shown) = run("pc", options, &format!("{line}\n"));
-                    let text = shown.strip_suffix('\n').unwrap().to_string();
+                    let (p, o, shown) = run(cache, options, &format!("{line}\n"));
+                    let text = printed(&shown).strip_suffix('\n').unwrap().to_string();
                     (o[0].iter().all(|&t| t < base) && !text.is_empty()).then(|| (line, p[0].clone(), text))
                 })
-                .unwrap_or_else(|| panic!("{model} {options:?}: every reply has a token of the chat format"))
+                .unwrap_or_else(|| panic!("{model} {cache} {options:?}: every reply has a token of the chat format"))
         };
+        let common = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
         for (options, kept) in [
             (&["--think", "--tools"][..], true),
             (&["--think"], false),
             (&["--think", "--keep-reasoning"], true),
         ] {
-            // (In thinking mode all of these tokens are reasoning.)
-            let (line, first, reasoning) = first_turn(options);
-            let lines = format!("{line}\nBye\n");
-            let (p, _, _) = run("pc", options, &lines);
-            assert_eq!(p[0], first, "{model} {options:?}");
-            let want = if kept {
-                // `<think>reasoning</think>` and an empty reply.
-                next(&first, &[bytes(&reasoning), vec![think_end]].concat(), think)
-            } else {
-                // `</think>` in place of the first turn's `<think>`, and an empty reply.
-                next(&first[..first.len() - 1], &[think_end], think)
-            };
-            assert_eq!(p[1], want, "{model} {options:?}");
-            // The plain decoding loop: the turn appended to the context.
-            let (plain, _, _) = run("none", options, &lines);
-            assert_eq!(plain[0], first, "{model} {options:?}");
-            assert_eq!(plain[1], next(&[], &[], think), "{model} {options:?}");
+            // The engine's loop, then the plain decoding loop (`--prompt-cache none`), which
+            // renders the conversation again each turn: the same form of the second prompt.
+            for cache in ["pc", "none"] {
+                // (In thinking mode all of these tokens are reasoning.)
+                let (line, first, reasoning) = first_turn(cache, options);
+                let (p, (o, _), log) = run_logged(cache, options, &format!("{line}\nBye\nBye\n"));
+                assert_eq!(p[0], first, "{model} {cache} {options:?}");
+                let want = if kept {
+                    // `<think>reasoning</think>` and an empty reply.
+                    next(&first, &[bytes(&reasoning), vec![think_end]].concat(), think)
+                } else {
+                    // `</think>` in place of the first turn's `<think>`, and an empty reply.
+                    next(&first[..first.len() - 1], &[think_end], think)
+                };
+                assert_eq!(p[1], want, "{model} {cache} {options:?}");
+                // A third turn, when the second reply is reasoning alone too: the first two
+                // as the second prompt has them, the second reply as the first one was.
+                if o[1].iter().all(|&t| t < base) && !kept {
+                    assert_eq!(p[2], next(&want[..want.len() - 1], &[think_end], think), "{model} {cache}");
+                }
+                if cache == "none" {
+                    // The plain loop's session goes back to what it shares with the prompt:
+                    // the first prompt but its last token where the reasoning is dropped (the
+                    // second prompt has `</think>` in place of that `<think>`); where it is
+                    // kept, the first prompt and the reply as far as its text gives the
+                    // tokens the model wrote (a byte that is no character does not).
+                    let reused = common(&[&first[..], &o[0]].concat(), &want);
+                    if kept {
+                        assert!(reused >= first.len(), "{model} {options:?}: {reused}");
+                    } else {
+                        assert_eq!(reused, first.len() - 1, "{model} {options:?}");
+                    }
+                    assert!(
+                        log.contains(&format!("[{reused} prompt tokens reused]")),
+                        "{model} {options:?}: {log}"
+                    );
+                }
+            }
         }
         // Chat mode with tools: the reply's text, nothing to keep or drop.
-        let (line, first, text) = first_turn(&["--tools"]);
-        let (p, _, _) = run("pc", &["--tools"], &format!("{line}\nBye\n"));
-        assert_eq!(p[1], next(&first, &bytes(&text), think_end), "{model}");
+        for cache in ["pc", "none"] {
+            let (line, first, text) = first_turn(cache, &["--tools"]);
+            let (p, _, _) = run(cache, &["--tools"], &format!("{line}\nBye\n"));
+            assert_eq!(p[1], next(&first, &bytes(&text), think_end), "{model} {cache}");
+        }
         // `--task` in the turns after the first, in both loops.
         let (p, _, _) = run("pc", &["--task", "query"], "Hi\nBye\n");
         assert_eq!(
@@ -597,8 +639,32 @@ fn deepseek_chat_keeps_reasoning_as_the_encoder() {
             [&[eos, user][..], &bytes("Bye"), &[query]].concat()[..],
             "{model}"
         );
-        let (p, _, _) = run("none", &["--task", "query"], "Hi\nBye\n");
-        assert_eq!(p[1], [&[eos, user][..], &bytes("Bye"), &[query]].concat(), "{model}");
+        let (plain, _, _) = run("none", &["--task", "query"], "Hi\nBye\n");
+        assert!(plain[1].starts_with(&plain[0]), "{model}");
+        assert_eq!(
+            plain[1][plain[1].len() - 6..],
+            [&[eos, user][..], &bytes("Bye"), &[query]].concat()[..],
+            "{model}"
+        );
+        // The answer to a task is not split into reasoning and text: under `--think` it is
+        // not printed as reasoning (dimmed), which a reply in thinking mode starts as. In the
+        // plain loop, for a prompt and in a conversation.
+        let dim = "\x1b[2m";
+        for chat in [&["--chat"][..], &["-p", "Hi"]] {
+            let printed = |options: &[&str]| {
+                let args = [
+                    &["--model", model, "--prompt-cache", "none", "--max-tokens", "6"][..],
+                    chat,
+                    options,
+                ]
+                .concat();
+                chat_turns(&dir, &args, "Hi\nBye\n").2
+            };
+            assert!(printed(&["--think"]).starts_with(dim), "{model} {chat:?}");
+            // (A random model may still write `<think>` itself, further on.)
+            let task = printed(&["--think", "--task", "query"]);
+            assert!(!task.starts_with(dim), "{model} {chat:?}: {task:?}");
+        }
         // A restored session: the turn is appended, with the reminder and the task (after
         // the reply's last token when the model has not run it).
         let session = ["--model", model, "--device", "cpu", "--threads", "2", "--max-tokens", "4"];

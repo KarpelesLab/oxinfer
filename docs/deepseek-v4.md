@@ -381,9 +381,13 @@ with the texts V4.1's encoder gives for `encode_messages(messages, context=...)`
 The command line's `--chat` gives each reply back with its reasoning, so the conversation is
 the encoder's without a flag: reasoning kept with `--tools` (or `--keep-reasoning`), dropped
 otherwise (`tests/cli.rs`, `deepseek_chat_keeps_reasoning_as_the_encoder`: the second turn's
-ids for both models). With `--prompt-cache none` the decoding loop does not render the
-conversation again: it appends each turn (with `--task`) to its context, where the replies
-stay as the model wrote them, so past reasoning is kept there in every case.
+ids for both models). With `--prompt-cache none` the plain decoding loop does the same without
+the engine: it renders the conversation again each turn (`engine::conversation_ids_with`), goes
+back to what its session shares with the new prompt (within the session's rollback of 64
+positions, else to the checkpoint it takes at the end of each prompt) and feeds the rest, so
+the prompt's ids are the encoder's there too (the same test). With a DSpark draft
+(`--draft`) that loop still appends each turn to its context, where the replies stay as the
+model wrote them, reasoning included.
 `--latest-reminder` and `--task` are an error for a model of another chat format, in every
 loop.
 

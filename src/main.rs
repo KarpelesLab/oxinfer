@@ -1506,6 +1506,13 @@ fn next_turn_prompt(fmt: &dyn ChatFormat, args: &Args, tools: &[oxinfer::tools::
     fmt.end_of_model_turn_prompt().with(&turn)
 }
 
+/// Whether the reply to the command line's prompt starts with reasoning: `--think`, but for
+/// the answer to a task (`--task`), which is not split into reasoning and text (its prompt
+/// ends with the task's token, not with `<think>`).
+fn reply_thinks(args: &Args) -> bool {
+    args.think && args.task.is_none()
+}
+
 fn default_threads() -> usize {
     pool::default_threads()
 }
@@ -1534,6 +1541,15 @@ fn mm_request(args: &Args) -> oxinfer::mm::MmRequest<'_> {
 /// Incremental stdout printer: prints the stable decoded prefix of the token list.
 struct Printer {
     stream: TextStream,
+    /// What was printed: the reasoning and the reply's text (as the engine splits a reply).
+    said: Said,
+}
+
+/// A reply as printed: its reasoning and its text.
+#[derive(Default)]
+struct Said {
+    thinking: String,
+    text: String,
 }
 
 impl Printer {
@@ -1545,6 +1561,7 @@ impl Printer {
         }
         Self {
             stream: TextStream::new(fmt, think, tok),
+            said: Said::default(),
         }
     }
 
@@ -1558,6 +1575,11 @@ impl Printer {
 
     fn flush_text(&mut self, tok: &Tokenizer, out: &[u32], final_: bool) {
         let text = self.stream.delta(tok, out, final_);
+        if self.stream.thinking() {
+            self.said.thinking.push_str(&text);
+        } else {
+            self.said.text.push_str(&text);
+        }
         let mut lock = std::io::stdout().lock();
         if !text.is_empty() {
             let _ = lock.write_all(text.as_bytes());
@@ -1625,6 +1647,24 @@ fn generate<M: oxinfer::dspark::Target>(
     think: bool,
     fed: &[u32],
 ) -> (Vec<u32>, usize, f64) {
+    let (out, n, secs, _) = generate_reply(model, sess, tok, logits, sampler, eos, max_tokens, fmt, think, fed);
+    (out, n, secs)
+}
+
+/// [`generate`], with the reply as it was printed (its reasoning and its text).
+#[allow(clippy::too_many_arguments)]
+fn generate_reply<M: oxinfer::dspark::Target>(
+    model: &M,
+    sess: &mut M::Sess,
+    tok: &Tokenizer,
+    logits: Vec<f32>,
+    sampler: &mut Sampler,
+    eos: &[u32],
+    max_tokens: usize,
+    fmt: &dyn ChatFormat,
+    think: bool,
+    fed: &[u32],
+) -> (Vec<u32>, usize, f64, Said) {
     let mut printer = Printer::new(fmt, think, tok);
     ngram_begin(sampler, fed);
     let stream = STREAM.lock().unwrap().clone();
@@ -1684,7 +1724,7 @@ fn generate<M: oxinfer::dspark::Target>(
     }
     // Tokens generated (plain decoding: one forward each; with prompt lookup, fewer forwards).
     let n = d.tokens.len() - usize::from(d.reason == generate::StopReason::Stop);
-    (d.tokens, if lookup_on { n } else { d.forwards }, d.secs)
+    (d.tokens, if lookup_on { n } else { d.forwards }, d.secs, printer.said)
 }
 
 fn report(prefill_tokens: usize, prefill_secs: f64, decode_tokens: usize, decode_secs: f64) {
@@ -2081,7 +2121,7 @@ fn validate_session(args: &Args) -> Result<()> {
 /// Text generation with session persistence. A fresh prompt can restore a cached prefix.
 /// An explicitly loaded session instead continues from its last token.
 fn run_session(args: &Args) -> Result<()> {
-    use oxinfer::engine::{Attachments, ChatConfig, Engine, EngineOptions, Message, Part, SamplingParams, StreamMode, SystemPrompt};
+    use oxinfer::engine::{Engine, EngineOptions, Message, Part, SamplingParams, StreamMode};
     let mut opts = EngineOptions::default();
     opts.kv_cache = args.kv_cache;
     opts.mmproj = args.mmproj.clone();
@@ -2171,20 +2211,7 @@ fn run_session(args: &Args) -> Result<()> {
     if e.chat_format().conversation_prompt(&chat::Conversation::default()).is_none() && !args.raw {
         deepseek_flags_only(args)?;
     }
-    let c: &mut ChatConfig = e.config_mut();
-    c.system = match (&args.system, args.no_system) {
-        (_, true) => SystemPrompt::None,
-        (Some(s), _) => SystemPrompt::Text(s.clone()),
-        _ => SystemPrompt::Default,
-    };
-    c.tools = tool_specs(args);
-    c.think = args.think;
-    c.reasoning_effort = args.reasoning_effort;
-    c.latest_reminder = args.latest_reminder.clone();
-    c.task = args.task;
-    c.keep_reasoning = args.keep_reasoning;
-    c.max_tokens = args.max_tokens;
-    c.no_repeat_ngram = args.no_repeat_ngram;
+    chat_config(args, e.config_mut());
     e.set_sampling({
         let mut v = SamplingParams::default();
         v.temperature = args.temperature;
@@ -2205,12 +2232,7 @@ fn run_session(args: &Args) -> Result<()> {
         None => false,
     };
     let mut messages: Vec<Message> = Vec::new();
-    let mut media = Attachments::default();
-    media.images = args.images.clone();
-    media.audios = args.audios.clone();
-    media.videos = args.videos.clone();
-    media.video = args.video.clone();
-    media.max_soft_tokens = args.max_soft_tokens;
+    let mut media = attachments(args);
     let mut turn = |e: &mut Engine, text: &str| -> Result<()> {
         let mut out = std::io::stdout();
         let mut print = |d: &oxinfer::engine::Delta| {
@@ -2975,7 +2997,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
                 eos,
                 args.max_tokens,
                 fmt,
-                args.think,
+                reply_thinks(args),
                 &ids,
             );
             if args.show_tokens {
@@ -3056,7 +3078,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
         eos,
         args.max_tokens,
         fmt,
-        args.think,
+        reply_thinks(args),
         &ids,
     );
     if args.show_tokens {
@@ -3073,6 +3095,199 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
     }
     continue_with_tools(args, model, &mut sess, tok, eos, fmt, &mut sampler, out)?;
     Ok(())
+}
+
+/// `--chat` in the plain decoding loop (`--prompt-cache none`, no draft) for a chat format that
+/// renders a conversation as a whole (DeepSeek V4 / V4.1): each turn the conversation is
+/// rendered again as the format's encoder writes it ([`oxinfer::engine::conversation_ids_with`],
+/// what the engine feeds), so a past reply's reasoning is where the encoder keeps it (tools
+/// declared, `--keep-reasoning`) and gone where it drops it. The session goes back to what it
+/// shares with the new prompt (within its rollback, else to the checkpoint taken at the end of
+/// the previous prompt) and the rest is fed.
+fn run_chat_rendered<M: oxinfer::dspark::CheckpointTarget + oxinfer::intervene::Host>(
+    args: &Args,
+    model: &M,
+    tok: &Tokenizer,
+    eos: &[u32],
+    fmt: &dyn ChatFormat,
+    mm: Mm,
+) -> Result<()> {
+    use oxinfer::engine::{ChatConfig, Message, SystemPrompt};
+    let chunk = args.prefill_chunk.unwrap_or(256);
+    if intervene_cli::run_capture(
+        &args.iv,
+        model,
+        tok,
+        fmt,
+        args.raw,
+        args.think,
+        args.prompt.as_deref(),
+        args.output.as_deref(),
+        chunk,
+    )? {
+        return Ok(());
+    }
+    let (mm_text, mm_feats) = mm;
+    let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
+        .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
+        .with_min_p(args.min_p);
+    let mut sess = model.new_session();
+    let h = model.hidden_size();
+    let mut cfg = ChatConfig::default();
+    chat_config(args, &mut cfg);
+    // (The default system prompt tells the date: the first turn's stays.)
+    cfg.system = system_prompt(args).map_or(SystemPrompt::None, SystemPrompt::Text);
+    let mut messages: Vec<Message> = Vec::new();
+    // The tokens the session holds.
+    let mut held: Vec<u32> = Vec::new();
+    let stdin = std::io::stdin();
+    loop {
+        eprint!("> ");
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim_end_matches(['\n', '\r']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        // The attachments belong to the first turn.
+        messages.push(if messages.is_empty() && !mm_feats.is_empty() {
+            Message::user(line).with_media(attachments(args))
+        } else {
+            Message::user(line)
+        });
+        // A reply, then for up to 5 rounds the tools it calls and the reply to their results.
+        for round in 0..=5 {
+            let ids = oxinfer::engine::conversation_ids_with(fmt, tok, &cfg, &messages, &mut |_| Ok(mm_text.clone()))?
+                .context("this chat format does not render whole conversations")?;
+            if args.show_tokens {
+                eprintln!("[prompt ids ({}): {ids:?}]", ids.len());
+            }
+            // What the session keeps: the tokens it shares with the prompt (one at least is
+            // left to feed), as far back as it can go.
+            let n = model.session_len(&sess);
+            let common = held.iter().zip(&ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
+            let keep = if common >= n { n } else { model.reachable(&sess, common) };
+            if keep < n {
+                if keep == 0 {
+                    sess = model.new_session();
+                } else {
+                    model.cut_to(&mut sess, keep)?;
+                }
+                held.truncate(keep);
+                context_cut(&held);
+            }
+            if keep > 0 {
+                eprintln!("[{keep} prompt tokens reused]");
+            }
+            if model.session_len(&sess) == 0
+                && let Some(st) = model.iv_state(&mut sess)
+            {
+                intervene_cli::install(&args.iv, args.cache_dir.as_deref(), model, tok, st, &ids, chunk)?;
+            }
+            let overrides = oxinfer::mm::overrides(&ids, &mm_feats, h)?;
+            let over = |from: usize, to: usize| -> Vec<(usize, Vec<f32>)> {
+                let part = overrides.iter().filter(|o| o.0 >= from && o.0 < to);
+                part.map(|(p, e)| (p - from, e.clone())).collect()
+            };
+            // The prompt but its last token, where the next turn comes back to when the
+            // encoder writes this reply another way (a checkpoint: the session's own rollback
+            // is shorter than most replies), then that token.
+            let last = ids.len() - 1;
+            let t = Instant::now();
+            if keep < last {
+                prefill_logged(model, &mut sess, &ids[keep..last], chunk, &over(keep, last));
+            }
+            model.checkpoint(&mut sess, 2);
+            let hs = prefill_logged(model, &mut sess, &ids[last..], chunk, &over(last, ids.len()));
+            let logits = model.logits(&hs[hs.len() - h..], 1);
+            let prefill_secs = t.elapsed().as_secs_f64();
+            prof::reset();
+            let thinks = reply_thinks(args);
+            let (out, n, decode_secs, said) = generate_reply(
+                model,
+                &mut sess,
+                tok,
+                logits,
+                &mut sampler,
+                eos,
+                args.max_tokens,
+                fmt,
+                thinks,
+                &ids[keep..],
+            );
+            if args.show_tokens {
+                eprintln!("[output ids: {out:?}]");
+            }
+            report(ids.len() - keep, prefill_secs, n, decode_secs);
+            if args.profile {
+                prof::report(decode_secs, n);
+            }
+            // (The reply's tokens the model has run: all but the one it stopped on, at least.)
+            let ran = model.session_len(&sess).saturating_sub(ids.len()).min(out.len());
+            held = ids;
+            held.extend_from_slice(&out[..ran]);
+            let calls = if args.tools {
+                let raw = tok.decode(&out, false).map_err(|e| anyhow::anyhow!("decode: {e}"))?;
+                fmt.parse_tool_calls(&raw)
+            } else {
+                Vec::new()
+            };
+            // (The reply as the engine holds one: with its reasoning in thinking mode.)
+            let mut m = Message::assistant(said.text).with_tool_calls(calls.clone());
+            if thinks {
+                m = m.with_reasoning(said.thinking);
+            }
+            messages.push(m);
+            if calls.is_empty() || round == 5 {
+                break;
+            }
+            messages.extend(run_tools(&calls).into_iter().map(|r| Message::tool(r.name, r.content)));
+        }
+    }
+    Ok(())
+}
+
+/// The session went back to the tokens `held`: so do the prompt-lookup drafter's context and
+/// the one of `--no-repeat-ngram`.
+fn context_cut(held: &[u32]) {
+    if let Some(lk) = LOOKUP.lock().unwrap().as_mut() {
+        lk.set_tokens(held);
+    }
+    let mut g = NGRAM.lock().unwrap();
+    if g.0 > 0 {
+        g.1 = held.to_vec();
+    }
+}
+
+/// The command line's chat settings (`--system`, `--tools`, `--think`, ...).
+fn chat_config(args: &Args, c: &mut oxinfer::engine::ChatConfig) {
+    use oxinfer::engine::SystemPrompt;
+    c.system = match (&args.system, args.no_system) {
+        (_, true) => SystemPrompt::None,
+        (Some(s), _) => SystemPrompt::Text(s.clone()),
+        _ => SystemPrompt::Default,
+    };
+    c.tools = tool_specs(args);
+    c.think = args.think;
+    c.reasoning_effort = args.reasoning_effort;
+    c.latest_reminder = args.latest_reminder.clone();
+    c.task = args.task;
+    c.keep_reasoning = args.keep_reasoning;
+    c.max_tokens = args.max_tokens;
+    c.no_repeat_ngram = args.no_repeat_ngram;
+}
+
+/// The command line's attachments, as a message has them.
+fn attachments(args: &Args) -> oxinfer::engine::Attachments {
+    let mut media = oxinfer::engine::Attachments::default();
+    media.images = args.images.clone();
+    media.audios = args.audios.clone();
+    media.videos = args.videos.clone();
+    media.video = args.video.clone();
+    media.max_soft_tokens = args.max_soft_tokens;
+    media
 }
 
 /// Embeddings for the prompt or each stdin line.
@@ -3590,6 +3805,10 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
     TRACE.store(args.stream_trace, std::sync::atomic::Ordering::Relaxed);
     let r = match &draft {
         Some(d) => run_dspark(&args, &model, d, &tok, &eos, fmt, streamer.as_deref(), mm),
+        // (DeepSeek V4 / V4.1, whose encoders render a conversation as a whole.)
+        None if args.chat && fmt.conversation_prompt(&chat::Conversation::default()).is_some() => {
+            run_chat_rendered(&args, &model, &tok, &eos, fmt, mm)
+        }
         None => run_text(&args, &model, &tok, &eos, fmt, mm),
     };
     // (`mincore` over V4.1's 231 GB of files takes seconds: only when tracing.)
@@ -4705,7 +4924,7 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
         prof::reset();
         let before = dec.stats.clone();
         let s0 = stream.map(|s| s.stats());
-        let mut printer = Printer::new(fmt, args.think, tok);
+        let mut printer = Printer::new(fmt, reply_thinks(args), tok);
         ngram_begin(&mut sampler, &ids);
         let d = generate::decode_rounds(dec, &logits, &mut sampler, eos, args.max_tokens, &mut |out| printer.print(tok, out));
         unfed = d.unfed;
