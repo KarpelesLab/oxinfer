@@ -143,7 +143,7 @@ folder it is used by default, as for Mistral Large 4. The draft (`dspark.rs` wit
 Agreement: `tools/ref_dspark_ds4.py` runs the stages of DeepSeek's DSpark `inference/model.py`
 in float32 (FP8 / FP4 weights dequantized as used) on the target features oxinfer dumps
 (`examples/dspark_check.rs`, which takes DeepSeek V4 too). A tiny random draft
-(`deepseek4_tiny.py --dspark`, written as GGUF by `tools/dspark_ds4_gguf.py`) matches to 8e-7
+(`deepseek4_tiny.py --dspark --bf16`, written as GGUF by `tools/dspark_ds4_gguf.py`) matches to 8e-7
 relative on all 5 slots (KL 1e-11); the real converted draft on the real target's features to
 6-10e-3 relative (Q8_0 requantization of the FP8 weights, int8 activations), KL under 2e-3, the
 same 5 drafts. Greedy output with DSpark is the plain greedy output (128 tokens, checked;
@@ -151,10 +151,12 @@ verification passes are bit-identical to one-token forwards, `OXINFER_CHECK_SPEC
 
 No repository ships this draft beside a V4 GGUF (`unsloth/DeepSeek-V4-Flash-GGUF` has none in
 its December 2026 listing: the file is one's own conversion of the 10.9 GB of stages), so
-nothing is fetched with a V4 model, and the default-draft path (the draft found beside the
-model, the fallback when it does not load) was checked on the loader alone since it changed:
-no generation was run again, the model's smallest quantization (`UD-IQ1_S`, 82.5 GB; the
-catalog's `UD-Q2_K_XL` is 96.8 GB) being too large for the 96 GB machine that was free for it.
+nothing is fetched with a V4 model. `sakamakismile/DeepSeek-V4-Flash-DSpark-support-ds4-GGUF`
+(5.99 GB) is not such a file: its header is the ds4 engine's own layout
+(`general.architecture = deepseek4-dspark`, tensors named `mtp.N.*`, five `dspark.*` keys and
+none of the stages' settings, the experts requantized to IQ2_XXS and Q2_K), which the loader
+does not read (the header alone was fetched). The default-draft path with the real weights is
+measured [on a DGX Spark](#on-a-dgx-spark-the-real-draft-with-ud-iq1_s) below.
 
 Acceptance and speed (greedy, 128 tokens, `--no-system --threads 12`, three alternated rounds
 each, under the load above; tokens per verification pass and drafts accepted in parentheses):
@@ -170,6 +172,84 @@ experts, and with this quant's experts only partly in the page cache (25-30% of 
 waiting on storage) those reads dominate, as on Mistral Large 4. Full blocks of 5 accept more per
 pass but lose. `--spec-draft-n-max` (at most 5), `--spec-draft-p-min`, `--no-draft` and the engine /
 C options `draft`, `draft_tokens`, `draft_p_min` work as for Mistral Large 4.
+
+### On a DGX Spark, the real draft with UD-IQ1_S
+
+A DGX Spark (GB10, 20 cores, 121 GB of unified memory, aarch64 Linux) holds unsloth's
+`UD-IQ1_S` (82.5 GB in three parts, checksums as listed) in its page cache. The draft was
+converted there: shards 46-48 of `deepseek-ai/DeepSeek-V4-Flash-DSpark` (checksums as
+listed), llama.cpp's converter at 94f3af3, 81 tensors in 10,896,058,592 bytes (9 MXFP4, 25
+Q8_0, 6 BF16, 41 F32), all read by the loader (1.74 GB of weights per draft pass). The file
+is over 60% of the memory, so it streams by default, which sets the 0.85 cutoff; decoding is
+on the CPU with either device (CUDA takes prompt GEMMs only).
+
+Against DeepSeek's stages (`tools/ref_dspark_ds4.py` with the release's `inference/model.py`,
+the target's embeddings and head dequantized from the GGUF part by gguf-py), run on that
+machine:
+
+- The tiny draft: logits 7.9e-7 to 1.1e-6 relative on the 5 slots (KL under 2e-11),
+  confidences equal to 6 digits, the same figures with CUDA installed and with `--cpu`.
+- The real draft on the real target's features, two prompts (10 and 24 tokens): the same 5
+  drafts as the reference in every run. With float activations everywhere (a build with a
+  switch for it): 1.7e-3 to 3.8e-3 relative, KL under 1.4e-4, confidences within 2.5e-3 of
+  the reference's (0.9749, 0.6666, 0.7589, 0.6861, 0.6144 against 0.9748, 0.6659, 0.7585,
+  0.6855, 0.6153 on the first prompt). This is the first check of the confidence head on real
+  weights since it reads the state before the final norm: read from the normed state, the
+  reference's own code gives 0.982, 0.871, 0.926, 0.868, 0.749 there.
+- As it runs by default: 3.4e-2 to 1.0e-1 relative, KL up to 5.3e-2, confidences up to 0.07
+  away. The features of a prompt of 8 tokens or more go through the prompt GEMM, which rounds
+  activations to int8 on this CPU (`PrefillGemm::Auto` inside a language model's prompt
+  processing), and the context projection reads the raw residual of three layers. With
+  `OXINFER_PREFILL_GEMM=f32`: 4.2e-3 to 9.9e-3, KL under 5e-4 (the figures of the earlier
+  measurement, which the decode kernels' own int8 rounding leaves). The rounding moved no
+  draft: 128 greedy tokens with full blocks of 5 accepted 88 of 187 and 101 of 126 drafts as
+  shipped, 88 of 187 and 101 of 125 with a float context (`dspark_check --gen 128`,
+  `DSPARK_FIXED=1`), so the context stays on the prompt GEMM.
+
+Generation (`--temp 0`, 128 tokens, `--no-system --no-lookup`, the draft given by `--draft`;
+two alternated rounds each; tok/s, then tokens per verification pass and drafts accepted).
+Prompts: "Why is the sky blue?", a Python function, a short story, a JSON list of the
+planets, a Rust function with a test, and a sentence to repeat twice (its reply ends after 48
+tokens):
+
+| prompt | plain | 3 drafts, cutoff 0.85 (default) | 3 drafts, no cutoff | 5 drafts, no cutoff |
+|---|---|---|---|---|
+| sky | 10.1-10.4 | 15.6-16.1 (2.42, 96%) | 14.4-15.2 (2.98, 67%) | 15.3-15.6 (3.88, 57%) |
+| Python | 10.6-10.8 | 17.5-17.7 (2.98, 95%) | 17.5-17.9 (3.46, 83%) | 19.6-19.7 (4.92, 80%) |
+| story | 9.9-10.4 | 12.5-12.7 (1.71, 87%) | 10.3-11.2 (2.21, 41%) | 8.5-9.2 (2.25, 25%) |
+| JSON | 10.1-10.5 | 17.1-19.9 (4.00, 100%) | 17.4-19.9 (4.00, 100%) | 19.5-20.9 (5.82, 99%) |
+| Rust | 10.3-10.6 | 15.9 (2.46, 93%) | 15.6-16.0 (3.05, 69%) | 12.4-12.5 (3.12, 42%) |
+| repeat | 10.4-10.7 | 17.4-18.7 (3.69, 100%) | 18.0-18.6 (3.69, 92%) | 20.4-21.1 (5.33, 89%) |
+
+That is with `--device cuda` (the default there). `--device cpu`, the same runs: plain 9.9
+to 10.7, the default 13.0 (story) to 19.8 (JSON), 5 drafts without a cutoff 9.3 to 22.6, the
+same tokens per pass and acceptance on five prompts of six (the prompt GEMMs differ between
+the devices). So the default draft is the faster choice on this machine on every prompt, by
+1.2 to 1.9 times, and the cutoff is what keeps it ahead where few drafts hold (the story:
+full blocks fall below plain decoding). A round that commits 4 tokens takes 0.20 s here,
+its draft pass included (the JSON prompt: 32 rounds in 6.4 s), against 0.10 s for a plain
+step; a draft pass takes 19 ms (`dspark_check --gen`).
+
+Exactness: in all 96 runs with a draft the text is that of the plain run of the same device
+and round, and the 24 runs with `OXINFER_CHECK_SPEC=1` (both devices, the six prompts, the
+default and 5 drafts without a cutoff) report no difference between a verification pass and
+one-token steps. After a 1683-token prompt (96 tokens): plain 10.2 tok/s and 14.5 with the
+default draft (2.18 tokens per pass, 91%) with CUDA, 10.4 and 13.1 on the CPU, the same text
+with and without the draft on each device; the prompt itself took 52 to 56 s with CUDA (30 to
+33 tok/s) and 48 s on the CPU (35 tok/s), so CUDA does not help this family's prompt there.
+
+The default path, with the draft as `dspark-DeepSeek-V4-Flash.gguf` beside the `UD-IQ1_S`
+folder in the cache and `--model unsloth/DeepSeek-V4-Flash-GGUF:UD-IQ1_S` (nothing is
+fetched: the repository has no draft): the draft is used with CUDA (16.1 tok/s on the sky
+prompt) and with `--device cpu` (14.7), not with `--no-draft` (10.0), and the text is the
+plain one each time. A draft that does not fit the target beside the model instead (the tiny
+one, 256 wide) leaves its one-line note and the model decodes plainly; a file cut short
+after its header is not taken for a draft at all (no note, plain decoding). With
+`OXINFER_CUDA_PLAIN_DECODE=1`, which gives this machine the rule of a discrete card, the
+draft is left out as that rule says, and the run is the plain one (10.6 tok/s against 16.1):
+the rule was measured on models whose steps run on the card, and this family's steps run on
+the CPU whatever the card, so on a discrete card it gives up what the draft gains here (not
+measured on one).
 
 Not done: the official FP8 / FP4 safetensors (above), the model's own MTP layer
 (`num_nextn_predict_layers`; DSpark replaces it), GPU decoding (no whole-pass Metal graph for this
