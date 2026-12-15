@@ -989,6 +989,60 @@ against `gemmi_K` 32 of 32; `:IQ2_S` 8 of 32 either way (the text splits at the 
 KL 5.3e-4 after, 4.1e-4 master), after against master 32 of 32. Decoding is unchanged (53.8-54.6
 tok/s alternated with master).
 
+### The CPU's activations in int8 planes (December 15)
+
+The CPU's decode kernels round a matrix's input to int8 as llama.cpp's do, and Qwen4-35B-A3B
+routes its tokens: at a near tie that rounding picks other experts, and what follows is
+another text. The activations can go in two or three int8 planes
+([performance.md](performance.md#cpu-decode-activations-in-int8-planes-december-2026)), and a
+prompt on the float GEMM instead of the int8 one. Measured on one DGX Spark (20 threads,
+UD-Q4_K_M, the files in the page cache, nothing else of weight on the machine: load 14 to 20,
+this job's own threads) with `examples/planes_check`: seven prompts (code, prose, a question,
+Rust, a story, JSON: 24 to 73 tokens; a long one, 430), each read by the float prompt
+kernels, then 200 greedy tokens with one, two and three planes, and the float pass of the
+prompt and each text as the reference of its steps.
+
+| 200 greedy steps after a float prompt | 1 plane | 2 planes | 3 planes |
+|---|---|---|---|
+| mean KL of a step from the float pass, the seven texts | 1.8e-3 to 2.9e-2 | 7.5e-6 to 3.7e-3 | 1.6e-10 to 5.8e-5 |
+| steps of the 1400 more than 1e-4 away | 846 | 373 | 14 |
+| steps with another top token | 41 | 11 | 0 |
+| texts that part from the float pass's (at step) | 6 of 7 (157, 22, 23, 9, 55, 10) | 4 of 7 (44, 12, 55, 87) | 0 of 7 |
+| tok/s (two rounds in turn) | 26.4 to 27.4 | 24.5 to 25.6 | 23.1 to 24.2 |
+
+So the routed Qwen4 models take **three planes** by default on the CPU (two for the output
+head), for 12% of the decode speed there: `qwen::ROUTED_DECODE_PLANES`,
+`QwenModel::act_planes` per model, `OXINFER_QWEN_ACT_PLANES=1` for the rounding before (one
+digit, or five: attention and dense projections, the experts' gate / up, their down, a dense
+MLP's down, the head). The family's other models keep one plane (a model without a router
+loses 5e-4 to 2e-3 in KL to it and nothing discrete). Not measured: any x86-64 CPU with the
+real file (Inkling-2 Mini was, on a loaded Threadripper 9970X: [inkling.md](inkling.md#verification)),
+and the texts against CUDA's.
+
+The prompt, by the kernel that computes its matmuls (`OXINFER_PREFILL_GEMM`; distance of each
+position's next-token distribution from the float GEMM's, and the prompt's speed, two rounds):
+
+| prompt GEMM | mean KL, the six short prompts | the long prompt: mean KL, same top token of 430 | tok/s: short prompts, the long one |
+|---|---|---|---|
+| `fast` (int8, one plane; the engine's default) | 5.3e-3 to 4.3e-2 | 2.0e-2, 401 | 98 to 153, 170 |
+| `int8x2` (two planes) | 7.6e-9 to 1.8e-2 | 1.2e-3, 421 | 78 to 110, 110 |
+| `f32` (the exact kernels here) | 0 | 0, 430 | 52 to 79, 104 to 105 |
+
+Three-plane steps after a prompt on `fast` part from the float pass's text in 5 of the 7
+(steps 22, 23, 8, 74, 13; mean KL 1.9e-3 to 3.0e-2, the first token another once), so the
+planes of the steps buy nothing while the prompt is rounded once. The routed Qwen4 models
+read their prompts with the **exact kernels** on the CPU (`qwen::ROUTED_PROMPT_GEMM`,
+`QwenModel::prompt_gemm`; `OXINFER_PREFILL_GEMM=fast` or `int8x2` is the choice before, a
+choice made with `--prefill-gemm` or the server's setting is kept): 39% of a long prompt's
+speed on this machine, about half of a short one's. On an Apple CPU with SME the exact kernels
+are the SME ones; not measured there.
+
+A pass of several tokens on the decode kernels (speculative rounds, MTP's verification; the
+prompt fed seven tokens at a time here) pays each plane in full: 60 to 63 tok/s with one
+plane, 40 to 42 with two, 26.5 to 27.4 with three (21 rows, a token's three at a time, where
+the multi-token kernels take 16), the same order as the steps' 23 to 24. MTP is not a
+default on the CPU; with three planes its passes were not timed.
+
 ## Images, server
 
 The vision tower is Qwen3.5's, as in [Qwen3.8-Flash-Next](qwen-flash-next.md) (`mmproj-BF16.gguf`

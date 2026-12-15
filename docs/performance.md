@@ -6550,8 +6550,8 @@ What a plane costs, a 2304 x 2304 matvec over a ring of matrices larger than the
 The x86-64 kernels are bound by their arithmetic at these sizes (36 to 65 GB/s where the
 machine streams 75 to 82), so a plane is 12 to 27% of a block-of-32 matvec and 5 to 8% of a
 Q4_K one; a DGX Spark's decoding is bound by the weights' bytes (5.4 GB a token at 100 GB/s
-over 20 threads) and three planes cost a token 5 to 10% there (Inkling-2-Mini, the only
-model that takes them by default: [inkling.md](inkling.md#verification), with what they buy,
+over 20 threads) and three planes cost a token 5 to 10% there (Inkling-2-Mini, the first
+model that took them by default: [inkling.md](inkling.md#verification), with what they buy,
 a decode step 4e-11 in KL from the float pass where it was 1e-3, and no token routed to
 another expert). Passes of several tokens pay each plane in full on both.
 
@@ -6575,9 +6575,81 @@ A model without a router loses 5e-4 to 2e-3 to one plane and nothing discrete; Q
 routes its tokens as Inkling-2 does and is 2e-2 away with one plane (a median of 1.6e-2: most
 positions, not a few), still 9e-5 to 6e-4 with two (a median of 1e-7 and a few positions of
 1e-3 to 1e-2) and the float pass with three, for 4 to 7% and 9 to 12% of its decode speed
-there. It was
-left at one plane (its speed on other CPUs was not measured), and is the next model to give
-them to: one scope in its forward pass.
+there.
+
+**December 15: real weights on x86-64, Qwen4, the prompt, passes.** Decoded with
+`examples/planes_check` (a prompt on the float kernels, 200 greedy tokens with each number of
+planes, the float pass of the prompt and the text as the reference; seven prompts, six of 24
+to 73 tokens and one of 430 to 460). DGX Spark: 20 threads, load 14 to 20 from the job itself.
+Threadripper 9970X: 16 threads on cores 0 to 15, other sessions' jobs at load 50 to 175
+throughout, so the best of its rounds and ratios only.
+
+| 1 / 2 / 3 planes | mean KL of a step, the texts | texts parting from the float pass's | tok/s |
+|---|---|---|---|
+| Inkling-2-Mini AD-Q4_K, Spark, 7 texts | 3.0e-4 to 4.0e-3 / 3.3e-10 to 1.1e-4 / 8.2e-12 to 1.5e-4 | 3 / 0 / 2 | 21.3-22.2 / 20.0-20.9 / 19.0-20.0 |
+| Inkling-2-Mini AD-Q4_K, 9970X, 7 texts | 5.9e-4 to 5.2e-3 / 1.4e-9 to 1.3e-4 / 1.7e-11 to 1.5e-4 | 5 / 1 / 1 | 8.5 / 7.8 / 7.1 and 7.8 / 6.7 / 6.1 (two prompts, best of 3 rounds) |
+| Qwen4-35B-A3B UD-Q4_K_M, Spark, 7 texts | 1.8e-3 to 2.9e-2 / 7.5e-6 to 3.7e-3 / 1.6e-10 to 5.8e-5 | 6 / 4 / 0 | 26.4-27.4 / 24.5-25.6 / 23.1-24.2 |
+
+(The text that parts with two and three planes on the 9970X does so at the step where one
+of the Spark's two three-plane texts does, which points at a tie rather than the rounding.)
+Two planes still move
+routes on both CPUs and both models (Inkling-2: a step of 3e-4 to 1e-2 in four of the seven
+texts on the Spark, 8 steps of 200 in the story and 39 of 460 positions of a prompt fed
+through the decode kernels on the 9970X, none with three), and a third costs the 9970X about what the second does (6 to
+14% then 10 to 21% of the decode speed, where the Spark pays 5 to 7% and 9 to 11%). The
+defaults since: **three planes for Inkling-2 on every CPU** and **for Qwen4's routed models**
+(two for the output head; `OXINFER_INKLING_ACT_PLANES`, `OXINFER_QWEN_ACT_PLANES`, a field of
+each model). Qwen4 was not decoded on x86-64.
+
+The prompt's matmuls round their activations to int8 once under the engine's default
+(`fast`), which is one plane: each position's next-token distribution against the float
+GEMM's, and what the steps after it are worth (Spark; three-plane steps, 200 tokens):
+
+| prompt GEMM | Inkling-2: mean KL (short prompts; the long one, same top token of 460) | texts parting, of 7 | tok/s, the long prompt | Qwen4: mean KL (short; long, same top of 430) | texts parting | tok/s, long |
+|---|---|---|---|---|---|---|
+| `fast` | 1.3e-3 to 5.2e-3; 3.9e-3, 446 | 6 | 132 to 133 | 5.3e-3 to 4.3e-2; 2.0e-2, 401 | 5 | 170 |
+| `int8x2` | 1.4e-9 to 5.8e-4; 2.5e-5, 458 | 3 | 91 | 7.6e-9 to 1.8e-2; 1.2e-3, 421 | not run | 110 |
+| `f32` | 0 | 2 | 72 to 73 | 0 | 0 | 104 to 105 |
+
+Both read their prompts with the exact kernels on the CPU now (`inkling::PROMPT_GEMM`,
+`qwen::ROUTED_PROMPT_GEMM`, a `prompt_gemm` field of each model, applied where no GEMM was
+chosen: `OXINFER_PREFILL_GEMM=fast` is the choice before): 45% and 39% of a long prompt's
+speed on the Spark, 43% for Inkling-2 on the 9970X (68 to 72 -> 39 to 41 tok/s, where
+`int8x2` is the float GEMM). Every other model's prompt is as it was.
+
+A pass of several tokens has its tokens times the planes for rows, and beyond the 16 of the
+multi-token kernels it ran a token's rows at a time. Runs of whole tokens through the
+multi-token kernels are possible now (`decode_rows`, `quant::QAct::row_groups`,
+`OXINFER_PLANE_GROUP_ROWS`; the same bits in every arrangement:
+`ggml::tests::activation_planes_are_nearly_exact`) and were slower in every measurement, so
+the default is what it was (Inkling-2-Mini AD-Q4_K on the Spark, a 7-token pass with three
+planes: 221 to 228 ms a token at a time, 259 to 262 in runs of 12 + 9 rows, 274 to 294 in
+runs of 9, 6 or 3; two planes, 14 rows at once 176 to 177, a token at a time 187 to 190; one
+plane 112 to 113; the table is in [inkling.md](inkling.md#verification)).
+
+Other families, on tiny random checkpoints only (Spark; three random prompts of 48 tokens, 64
+greedy steps each with the matrices as Q8_0; mean KL of a step from the float pass, and
+steps with the float pass's top token of 64):
+
+| tiny checkpoint | 1 plane | 2 planes | 3 planes |
+|---|---|---|---|
+| Inkling-2 (`inkling::tiny`) | 2.4e-1 to 3.8e-1, 5 to 13 | 6.9e-8 to 1.9e-2, 56 to 64 | 2.2e-10, 64 |
+| Qwen4 routed (`qwen::tiny::write_qwen4`) | 2.8e-6 to 2.9e-6, 63 to 64 | 5.1e-11 to 5.3e-11, 64 | 1.6e-11 to 1.7e-11, 64 |
+| Qwen routed (`qwen::tiny`) | 5.0e-5 to 6.3e-5, 61 to 62 | 7.2e-10 to 4.2e-7, 63 to 64 | 1.1e-11 to 1.2e-11, 64 |
+| Qwen dense (`qwen::tiny`) | 4.5e-5 to 9.8e-5, 60 to 63 | 6.2e-10 to 8.4e-10, 64 | 1.2e-11, 64 |
+| MiniCPM (`minicpm::tiny`) | 8.6e-3 to 1.6e-2, 58 | 6.8e-9 to 7.4e-9, 64 | 2.1e-10 to 2.2e-10, 64 |
+| GLM-5.3-Flash (`tools/glm5_tiny.py --flash`) | 8.0e-4 to 2.3e-3, 55 to 58 | 1.4e-10 to 1.5e-10, 64 | 1.0e-13 to 1.3e-13, 64 |
+| Gemma MoE (`tools/moe_lora_tiny.py`, the model alone) | 3.3e-2 to 4.3e-2, 43 to 48 | 6.2e-8 to 1.2e-7, 64 | 1.1e-11 to 1.4e-11, 64 |
+
+A tiny random model does not tell the families apart: the dense one loses as much to one
+plane as the routed one beside it, the tiny Qwen4 a thousandth of what the real file does, and
+the tiny Inkling-2 a hundred times more. So these say that two and three planes work in each
+family's kernels (their lib tests pass with one, two and three as well) and nothing about
+its default: GLM-5.3-Flash and the Gemma MoE keep one plane until a real file of theirs is
+decoded this way. Not surveyed: Mistral Large 4 (its tiny generator needs a converter the
+machine's `transformers` does not have), ERNIE and DeepSeek V4 (their tiny checkpoints have
+widths that are not multiples of 32, so their matrices do not quantize at load; DeepSeek's
+planes are another change's).
 
 
 #### Earlier comparisons (llama-server, op-by-op Metal prefill)
