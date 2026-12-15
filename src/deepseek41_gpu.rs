@@ -1052,6 +1052,126 @@ mod tests {
         assert_eq!(e.pos, base.pos + 3);
     }
 
+    /// Rewrites the tiny checkpoint in `dir` with its routed experts as bf16, which a model loaded
+    /// with `Quant::Bf16` from the mapped file reads in place (float32 tensors are converted
+    /// into memory of the model's own, which a streamer has nothing to read for).
+    fn experts_in_place(dir: &std::path::Path) {
+        let p = dir.join("model.safetensors");
+        let b = std::fs::read(&p).unwrap();
+        let n = u64::from_le_bytes(b[..8].try_into().unwrap()) as usize;
+        let head: serde_json::Value = serde_json::from_slice(&b[8..8 + n]).unwrap();
+        let data = &b[8 + n..];
+        let (mut out, mut map) = (Vec::new(), serde_json::Map::new());
+        for (name, t) in head.as_object().unwrap() {
+            if name == "__metadata__" {
+                continue;
+            }
+            let at = |i: usize| t["data_offsets"][i].as_u64().unwrap() as usize;
+            let src = &data[at(0)..at(1)];
+            let start = out.len();
+            let mut dtype = t["dtype"].clone();
+            if name.contains(".ffn.experts.") && dtype == "F32" {
+                for c in src.as_chunks::<4>().0 {
+                    out.extend(((f32::from_le_bytes(*c).to_bits() >> 16) as u16).to_le_bytes());
+                }
+                dtype = "BF16".into();
+            } else {
+                out.extend_from_slice(src);
+            }
+            out.resize(out.len().next_multiple_of(8), 0);
+            let end = start + if dtype == "BF16" { src.len() / 2 } else { src.len() };
+            map.insert(
+                name.clone(),
+                serde_json::json!({ "dtype": dtype, "shape": t["shape"], "data_offsets": [start, end] }),
+            );
+        }
+        let mut head = serde_json::Value::Object(map).to_string();
+        while !head.len().is_multiple_of(8) {
+            head.push(' ');
+        }
+        let mut file = (head.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(head.as_bytes());
+        file.extend(out);
+        std::fs::write(&p, file).unwrap();
+    }
+
+    /// A streamed model whose part cache holds fewer experts than two steps route to: its GPU
+    /// passes miss experts, go on over the layers after a miss while the missed ones are read
+    /// (the sweep) and run again from the first miss; one-token steps, a pass of several tokens
+    /// and chained greedy passes give the logits and tokens of the same model in memory, bit
+    /// for bit.
+    #[test]
+    fn gpu_streamed_misses_are_exact() {
+        let Some(be) = own_backend() else { return };
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-gpu-test-stream-{}", std::process::id()));
+        super::super::tests::tiny_checkpoint_with(&dir, over());
+        experts_in_place(&dir);
+        let cfg = || super::super::tests::tiny_config(over());
+        let mem = ModelFiles::open(&dir, true).unwrap();
+        let files = ModelFiles::open(&dir, false).unwrap();
+        let m0 = DeepSeek4Model::load(cfg(), &mem, Quant::Bf16).unwrap();
+        let mut m = DeepSeek4Model::load(cfg(), &files, Quant::Bf16).unwrap();
+        let nl = m.layers.len();
+        let per_step = nl * m.cfg.num_experts_per_tok;
+        // (The part cache is sized below, once the plan says what an expert takes.)
+        let mut opts = crate::stream::StreamOptions {
+            resident_bytes: Some(1 << 30),
+            cold_start: true,
+            part_cache_bytes: Some(0),
+            ..Default::default()
+        };
+        let probe = crate::stream::attach_deepseek4(&mut m, &files, opts.clone()).unwrap();
+        let plan_bytes = probe.plan().part_bytes;
+        assert_eq!(probe.plan().unmapped_bytes, 0, "the experts are read in place");
+        m.set_stream(None);
+        drop(probe);
+        let expert = plan_bytes / (nl * m.cfg.n_routed_experts) as u64;
+        opts.part_cache_bytes = Some(expert * (per_step as u64 + 2));
+        let s = crate::stream::attach_deepseek4(&mut m, &files, opts).unwrap();
+        let v = m.cfg.vocab_size as u32;
+        let mut a = prefilled(&m0);
+        let mut b = a.clone();
+        let mut tok = 5u32;
+        for i in 0..16 {
+            let want = pass_on(&m0, &mut a, &[tok], false, None, be).expect("the GPU step did not run");
+            let got = pass_on(&m, &mut b, &[tok], false, None, be).expect("the streamed GPU step did not run");
+            assert_eq!(bits(&got), bits(&want), "step {i}");
+            tok = (tok * 5 + 11) % v;
+        }
+        let toks = [3u32, 11, 6];
+        let want = pass_on(&m0, &mut a, &toks, false, None, be).unwrap();
+        let got = pass_on(&m, &mut b, &toks, false, None, be).expect("the streamed GPU pass did not run");
+        assert_eq!(bits(&got), bits(&want), "a pass of three tokens");
+        let chain = |m: &DeepSeek4Model, s: &mut DeepSeek4Session| {
+            let mut got = Vec::new();
+            let kept = decode_greedy_on(
+                m,
+                s,
+                5,
+                12,
+                &mut |t| {
+                    got.push(t);
+                    Ch::Go
+                },
+                be,
+            );
+            assert_eq!(kept, Some(12));
+            got
+        };
+        assert_eq!(chain(&m, &mut b), chain(&m0, &mut a));
+        let la = pass_on(&m0, &mut a, &[7], false, None, be).unwrap();
+        let lb = pass_on(&m, &mut b, &[7], false, None, be).unwrap();
+        assert_eq!(bits(&la), bits(&lb), "after the chain");
+        let st = s.stats();
+        assert!(st.parts_cached < st.parts && st.bytes_read > 0, "nothing missed: {st:?}");
+        m.set_stream(None);
+        drop(m);
+        s.shutdown();
+        drop(s);
+        drop(files);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Greedy one-token GPU steps from `t`: the logits of each.
     fn gpu_steps(m: &DeepSeek4Model, s: &mut DeepSeek4Session, mut t: u32, n: usize, be: &'static MetalBackend) -> Vec<f32> {
         let mut out = Vec::new();

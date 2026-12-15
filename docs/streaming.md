@@ -116,7 +116,12 @@ leaves (`StreamOptions::part_cache_bytes`). A pass that used at least half of a 
 (a prefill chunk, which routes to nearly every expert of every layer and does so again at the
 next chunk) only fills free room: with more experts than the cache holds, read in a cycle,
 least-recently-used would evict each one just before its next use (DeepSeek V4.1, a 32k-token
-prompt: 82% of the needed experts cached instead of 51%, 79.4 tok/s instead of 74.6). Zawen in oxinfer Q4 (19.5 GB), 6 GB budget at
+prompt: 82% of the needed experts cached instead of 51%, 79.4 tok/s instead of 74.6). Such a
+pass can name the parts to keep all the same (`StreamHook::keep_parts`, the most wanted first,
+up to two thirds of the cache spread over the units): they enter as the most recently used
+parts do. DeepSeek V4.1 names the experts of the last 24 tokens of a prompt, which the first
+decode steps route to: 40 experts missed a step of 240 over the first 10 tokens instead of 86
+on a 96 GB M3 Ultra ([the runs](deepseek-v4.md#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights)). Zawen in oxinfer Q4 (19.5 GB), 6 GB budget at
 2 GB/s, 3 threads, plain greedy: 0.13 -> 7.3 tok/s (14.2 -> 0.12 GB read per token: the dense
 part, 1.1 GB, is resident and 78% of the requested experts come from the 4.1 GB part cache),
 same tokens as without streaming. Guessing the next layer's experts from the residual stream
@@ -197,7 +202,8 @@ DeepSeek V4.1 goes further: a whole token is one stream of command buffers with 
 back. Every expert the part cache holds stays wrapped, its GPU addresses in per-layer tables the
 expert kernels index with the GPU router's choice; the wrapped (wired) memory is the part cache,
 90 GB on the 128 GB Mac. A chosen expert the cache does not hold is a miss, read after the pass,
-and the token runs again from the first layer that missed (see
+and the token runs again from the first layer that missed; with a full part cache the pass
+first goes on over the later layers to list their misses while the first ones are read (see
 [DeepSeek V4.1 decode on the GPU](deepseek-v4.md#decode-on-the-gpu-a-whole-token-per-command-stream)).
 Wired, the part cache is memory the system cannot take back. A prefill pass that routes to most
 experts of every layer reads several times the part cache and keeps none of it there (above), so

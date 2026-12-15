@@ -113,6 +113,23 @@ fn pred_wait() -> bool {
     *ON.get_or_init(|| std::env::var_os("OXINFER_DS41_PREDICT_WAIT").is_none_or(|v| v != "0"))
 }
 
+/// `OXINFER_DS41_SWEEP=0`: a pass that misses experts stops at the miss, as before the sweep
+/// ([`SWEEP_RATE`]).
+fn sweep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OXINFER_DS41_SWEEP").is_none_or(|v| v != "0"))
+}
+
+/// The storage speed a sweep assumes, bytes a second: a pass that misses experts requests their
+/// reads and runs the layers after them meanwhile, on the miss's zero expert, for as long as
+/// the bytes requested take at this speed. Those layers list the experts they miss in turn
+/// (most of them the ones the true pass routes to: one expert of six is wrong in a layer that
+/// missed), whose reads are requested as they are listed; the pass then runs again from the
+/// first miss, in chunks, each waiting for its own experts only. So the reads of a step
+/// overlap its GPU time instead of sitting between its chunks. An M3 Ultra's SSD reads 6.8
+/// GB/s (16 streams of 6 MB spans or one: the same), an M5 Max's 12.
+const SWEEP_RATE: f64 = 6.0e9;
+
 /// `OXINFER_DS41_TRACE=1`: one line per step (host and GPU time, misses).
 fn trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1779,7 +1796,13 @@ impl Plan {
         sx: &mut Stats,
     ) -> bool {
         let nl = self.layers.len();
-        let chunk = if self.cold.load(std::sync::atomic::Ordering::Relaxed) {
+        // With a full part cache (no predictions): a pass that misses goes on to the layers after
+        // the miss while the missed experts are read, to list the experts those layers miss,
+        // and then runs again from the first miss ([`SWEEP_RATE`]).
+        let sweep = hook.filter(|hk| sweep_on() && cold_chunk() < nl && !self.predicts(hk));
+        // (A chained pass that missed ran every layer: its list is a sweep's.)
+        let swept = sweep.is_some() && !miss.is_empty();
+        let mut chunk = if swept || self.cold.load(std::sync::atomic::Ordering::Relaxed) {
             cold_chunk()
         } else {
             nl
@@ -1803,117 +1826,263 @@ impl Plan {
         // Predicted experts of the layers after the next run's: read while it runs.
         let mut ahead: Vec<Vec<usize>> = vec![Vec::new(); nl];
         let mut read_ahead = false;
-        loop {
-            if std::mem::take(&mut read_ahead)
-                && let Some(hk) = hook
-                && !self.sync_wraps(wraps, Some(hk), &[])
-            {
-                return false;
+        // Experts a sweep listed, their reads requested: wrapped before the run of their layer.
+        let mut known: Vec<Vec<usize>> = vec![Vec::new(); nl];
+        // The sweep's read requests, made by a thread of their own: a request waits while the
+        // storage has many reads queued (2 ms an expert then, measured), and the GPU goes on
+        // meanwhile. (Queued, bytes requested.)
+        let asked = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU64::new(0));
+        let ord = std::sync::atomic::Ordering::Relaxed;
+        let done = std::thread::scope(|sc| -> bool {
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<usize>)>();
+            if let Some(hk) = sweep {
+                let asked = &asked;
+                sc.spawn(move || {
+                    for (l, ids) in rx {
+                        asked.1.fetch_add(hk.advise_parts(l, &ids), ord);
+                        asked.0.fetch_sub(1, ord);
+                    }
+                });
             }
-            let pred = self.take_list(self.off.pred.t(g.s0), nl * PRED_MAX * self.k * TMAX);
-            let mut need = split(&miss, &|_, _| true);
-            if !miss.is_empty() {
-                sx.missed += miss.len();
-                if hook.is_none() || sx.passes > 4 * nl {
-                    // (Every expert is wrapped without a streamer: a miss is a failed wrap.)
+            let ask = |l: usize, ids: Vec<usize>| {
+                asked.0.fetch_add(1, ord);
+                tx.send((l, ids)).ok();
+            };
+            if let Some(hk) = sweep.filter(|_| chunk < nl) {
+                let mut first = None::<usize>;
+                if swept {
+                    self.note_misses(&ask, wraps, &miss, &mut known, sx, &mut first, chunk);
+                    if first.is_some() {
+                        miss.clear();
+                    }
+                } else if miss.is_empty() && from < nl {
+                    let (mut a, mut t_req) = (from, None::<Instant>);
+                    while a < nl {
+                        let b = (a + chunk).min(nl);
+                        let (ok, gpu) = self.run(st, g, a, b, want, &mut || {
+                            if a == from {
+                                let ti = Instant::now();
+                                for (l, ids) in std::mem::take(&mut *self.pending.lock().unwrap()) {
+                                    hk.begin(l);
+                                    hk.need_parts(l, &ids);
+                                    hk.leave(l);
+                                }
+                                sx.tbk += ti.elapsed().as_secs_f64();
+                            }
+                        });
+                        sx.gpu += gpu;
+                        sx.passes += 1;
+                        if !ok {
+                            return false;
+                        }
+                        a = b;
+                        let m = self.misses(g.s0, true);
+                        if !m.is_empty() {
+                            self.note_misses(&ask, wraps, &m, &mut known, sx, &mut first, chunk);
+                            t_req.get_or_insert_with(Instant::now);
+                        }
+                        // Until the reads asked for are likely there.
+                        if t_req
+                            .is_some_and(|t| asked.0.load(ord) == 0 && t.elapsed().as_secs_f64() >= asked.1.load(ord) as f64 / SWEEP_RATE)
+                        {
+                            break;
+                        }
+                    }
+                    if first.is_none() {
+                        self.cold.store(false, std::sync::atomic::Ordering::Relaxed);
+                        self.pred_on.store(false, std::sync::atomic::Ordering::Relaxed);
+                        return true;
+                    }
+                }
+                if let Some(f) = first {
+                    from = f;
+                    upto = (f + chunk).min(nl);
+                }
+            }
+            loop {
+                if std::mem::take(&mut read_ahead)
+                    && let Some(hk) = hook
+                    && !self.sync_wraps(wraps, Some(hk), &[])
+                {
                     return false;
                 }
-                from = need.iter().position(|v| !v.is_empty()).unwrap_or(0).min(from);
-            }
-            if let Some(hk) = hook
-                && (!miss.is_empty() || !pred.is_empty())
-            {
-                let ti = Instant::now();
-                // Experts the layers run predicted for the layers after them: read with the
-                // misses (and waited for) for the layers the next run takes, so that they do not
-                // miss; read ahead (not waited for) for the layers after.
-                let pred = split(&pred, &|l, e| l >= from && !wraps.map.contains_key(&(l, e)));
-                for (l, ids) in pred.into_iter().enumerate() {
-                    for e in ids {
-                        if need[l].contains(&e) {
-                            continue;
-                        }
-                        sx.pred += 1;
-                        if l < upto && pred_wait() {
+                let pred = self.take_list(self.off.pred.t(g.s0), nl * PRED_MAX * self.k * TMAX);
+                let mut need = split(&miss, &|_, _| true);
+                if !miss.is_empty() {
+                    sx.missed += miss.len();
+                    if hook.is_none() || sx.passes > 4 * nl {
+                        // (Every expert is wrapped without a streamer: a miss is a failed wrap.)
+                        return false;
+                    }
+                    from = need.iter().position(|v| !v.is_empty()).unwrap_or(0).min(from);
+                }
+                // (What the sweep listed has its read requested already.)
+                let mut fresh = need.clone();
+                for l in from..upto {
+                    for e in std::mem::take(&mut known[l]) {
+                        if !need[l].contains(&e) && !wraps.map.contains_key(&(l, e)) {
                             need[l].push(e);
-                        } else {
-                            sx.pred_bytes += hk.advise_parts(l, &[e]);
-                            if !ahead[l].contains(&e) {
-                                ahead[l].push(e);
+                        }
+                    }
+                }
+                if let Some(hk) = hook
+                    && (need.iter().any(|v| !v.is_empty()) || !pred.is_empty())
+                {
+                    let ti = Instant::now();
+                    // Experts the layers run predicted for the layers after them: read with the
+                    // misses (and waited for) for the layers the next run takes, so that they do not
+                    // miss; read ahead (not waited for) for the layers after.
+                    let pred = split(&pred, &|l, e| l >= from && !wraps.map.contains_key(&(l, e)));
+                    for (l, ids) in pred.into_iter().enumerate() {
+                        for e in ids {
+                            if need[l].contains(&e) {
+                                continue;
+                            }
+                            sx.pred += 1;
+                            if l < upto && pred_wait() {
+                                need[l].push(e);
+                                fresh[l].push(e);
+                            } else {
+                                sx.pred_bytes += hk.advise_parts(l, &[e]);
+                                if !ahead[l].contains(&e) {
+                                    ahead[l].push(e);
+                                }
                             }
                         }
                     }
-                }
-                // Every read requested before any is waited for.
-                for (l, ids) in need.iter().enumerate() {
-                    if !ids.is_empty() {
-                        hk.advise_parts(l, ids);
-                    }
-                }
-                let mut extra = Vec::new();
-                for (l, ids) in need.iter().enumerate() {
-                    if ids.is_empty() {
-                        continue;
-                    }
-                    hk.begin(l);
-                    hk.need_parts(l, ids);
-                    extra.extend(ids.iter().map(|&e| (l, e)));
-                    // Wrapped while in use (the part cache takes them when the unit is left).
-                    if !self.sync_wraps(wraps, Some(hk), &extra) {
-                        hk.leave(l);
-                        return false;
-                    }
-                    hk.leave(l);
-                }
-                // (Parts the cache would not keep, being full of parts in use, are dropped by the
-                // next sync, after this pass.)
-                sx.tio += ti.elapsed().as_secs_f64();
-            }
-            // While the GPU runs: the part cache's bookkeeping of the last step's experts, and the
-            // reads of the experts predicted for the layers after this run (into the part cache:
-            // the next sync wraps them, before the run that uses them).
-            let (ok, gpu) = self.run(st, g, from, upto, want, &mut || {
-                if let Some(hk) = hook {
-                    let ti = Instant::now();
-                    for (l, ids) in std::mem::take(&mut *self.pending.lock().unwrap()) {
-                        hk.begin(l);
-                        hk.need_parts(l, &ids);
-                        hk.leave(l);
-                    }
-                    sx.tbk += ti.elapsed().as_secs_f64();
-                    let ti = Instant::now();
-                    for (l, ids) in ahead.iter_mut().enumerate() {
-                        if l >= upto && !ids.is_empty() {
-                            hk.begin(l);
-                            hk.need_parts(l, ids);
-                            hk.leave(l);
-                            read_ahead = true;
+                    // Every read requested before any is waited for.
+                    let ta = Instant::now();
+                    for (l, ids) in fresh.iter().enumerate() {
+                        if !ids.is_empty() {
+                            hk.advise_parts(l, ids);
                         }
-                        ids.clear();
                     }
-                    sx.tahead += ti.elapsed().as_secs_f64();
+                    sx.tadv += ta.elapsed().as_secs_f64();
+                    let ta = Instant::now();
+                    let mut extra = Vec::new();
+                    for (l, ids) in need.iter().enumerate() {
+                        if ids.is_empty() {
+                            continue;
+                        }
+                        hk.begin(l);
+                        hk.need_parts(l, ids);
+                        extra.extend(ids.iter().map(|&e| (l, e)));
+                        // Wrapped while in use (the part cache takes them when the unit is left):
+                        // a wrap is wired as it joins the residency set, which waits for the
+                        // pages still being read.
+                        if !self.sync_wraps(wraps, Some(hk), &extra) {
+                            hk.leave(l);
+                            return false;
+                        }
+                        hk.leave(l);
+                    }
+                    sx.twrap += ta.elapsed().as_secs_f64();
+                    // (Parts the cache would not keep, being full of parts in use, are dropped by the
+                    // next sync, after this pass.)
+                    sx.tio += ti.elapsed().as_secs_f64();
                 }
-            });
-            sx.gpu += gpu;
-            sx.passes += 1;
-            if !ok {
-                return false;
-            }
-            miss = self.misses(g.s0, true);
-            if miss.is_empty() {
-                if upto == nl {
-                    break;
+                // While the GPU runs: the part cache's bookkeeping of the last step's experts, and the
+                // reads of the experts predicted for the layers after this run (into the part cache:
+                // the next sync wraps them, before the run that uses them).
+                let (ok, gpu) = self.run(st, g, from, upto, want, &mut || {
+                    if let Some(hk) = hook {
+                        let ti = Instant::now();
+                        for (l, ids) in std::mem::take(&mut *self.pending.lock().unwrap()) {
+                            hk.begin(l);
+                            hk.need_parts(l, &ids);
+                            hk.leave(l);
+                        }
+                        sx.tbk += ti.elapsed().as_secs_f64();
+                        let ti = Instant::now();
+                        for (l, ids) in ahead.iter_mut().enumerate() {
+                            if l >= upto && !ids.is_empty() {
+                                hk.begin(l);
+                                hk.need_parts(l, ids);
+                                hk.leave(l);
+                                read_ahead = true;
+                            }
+                            ids.clear();
+                        }
+                        sx.tahead += ti.elapsed().as_secs_f64();
+                    }
+                });
+                sx.gpu += gpu;
+                sx.passes += 1;
+                if !ok {
+                    return false;
                 }
-                from = upto;
-                upto = (upto + chunk).min(nl);
-            } else {
-                // Rerun from the first missed layer (below).
-                from = upto;
+                miss = self.misses(g.s0, true);
+                if miss.is_empty() {
+                    if upto == nl {
+                        break;
+                    }
+                    from = upto;
+                    upto = (upto + chunk).min(nl);
+                } else if sweep.is_some() && chunk == nl && upto == nl {
+                    // A whole pass (a warm one) that missed: its list is a sweep's, and the pass
+                    // goes on in chunks from the first miss.
+                    let mut first = None;
+                    self.note_misses(&ask, wraps, &miss, &mut known, sx, &mut first, cold_chunk());
+                    match first {
+                        Some(f) => {
+                            chunk = cold_chunk();
+                            miss.clear();
+                            from = f;
+                            upto = (f + chunk).min(nl);
+                        }
+                        None => from = upto,
+                    }
+                } else {
+                    // Rerun from the first missed layer (below).
+                    from = upto;
+                }
             }
+            true
+        });
+        sx.pred_bytes += asked.1.load(ord);
+        if !done {
+            return false;
         }
         self.cold.store(sx.missed > 0, std::sync::atomic::Ordering::Relaxed);
         self.pred_on.store(false, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// A sweep's misses (`list`: layer << 16 | expert): those not wrapped or noted yet go to
+    /// `ask` (which requests their reads) and join `known`, per layer; `first` gets the first
+    /// layer with one.
+    #[allow(clippy::too_many_arguments)]
+    fn note_misses(
+        &self,
+        ask: &dyn Fn(usize, Vec<usize>),
+        wraps: &Wraps,
+        list: &[u32],
+        known: &mut [Vec<usize>],
+        sx: &mut Stats,
+        first: &mut Option<usize>,
+        chunk: usize,
+    ) {
+        let nl = self.layers.len();
+        let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(); nl];
+        for &m in list {
+            let (l, e) = ((m >> 16) as usize, (m & 0xffff) as usize);
+            if l < nl && e < self.n_exp && !by_layer[l].contains(&e) && !known[l].contains(&e) && !wraps.map.contains_key(&(l, e)) {
+                by_layer[l].push(e);
+            }
+        }
+        for (l, ids) in by_layer.into_iter().enumerate() {
+            if ids.is_empty() {
+                continue;
+            }
+            // (Counted as predicted: the misses of layers run on an earlier miss's zero expert.)
+            if first.is_some_and(|f| l >= f + chunk) {
+                sx.pred += ids.len();
+            }
+            sx.missed += ids.len();
+            first.get_or_insert(l);
+            known[l].extend(ids.iter().copied());
+            ask(l, ids);
+        }
     }
 
     /// Encodes and runs layers `from..upto` of a pass (and its head when `upto` is the last
@@ -2872,6 +3041,9 @@ struct Stats {
     tahead: f64,
     gpu: f64,
     tio: f64,
+    /// Of `tio`: requesting the reads, and wrapping what is read (which waits for it).
+    tadv: f64,
+    twrap: f64,
     tbk: f64,
 }
 
@@ -3027,7 +3199,7 @@ impl Chain<'_> {
         let ok = p.drive(st, g, from, upto, missed, Want::Token, hook, &mut self.wraps, &mut sx);
         if trace() {
             eprintln!(
-                "[ds41 gpu chain step {pos}{}: {:.2} ms, gpu {:.2} ms, {} pass(es), {} misses, {} predicted ({:.0} MB read ahead), expert io {:.2} ms, reads {:.2} ms while the GPU ran]",
+                "[ds41 gpu chain step {pos}{}: {:.2} ms, gpu {:.2} ms, {} pass(es), {} misses, {} predicted ({:.0} MB read ahead), expert io {:.2} ms (requests {:.2}, wraps and their reads {:.2}), reads {:.2} ms while the GPU ran]",
                 if rerun { " (again)" } else { "" },
                 t0.elapsed().as_secs_f64() * 1e3,
                 sx.gpu * 1e3,
@@ -3036,6 +3208,8 @@ impl Chain<'_> {
                 sx.pred,
                 sx.pred_bytes as f64 / 1e6,
                 sx.tio * 1e3,
+                sx.tadv * 1e3,
+                sx.twrap * 1e3,
                 sx.tahead * 1e3
             );
         }

@@ -1077,13 +1077,58 @@ page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
   compiling on the machine during the second, the first was not explained. A pass of 1,789
   tokens uses nearly every expert, so the wired
   ones were hits and holding them cost nothing.)
-- The first tokens after such a prompt are slow on both paths, the part cache holding another
-  subject's experts: a step misses 45-83 of its 240 experts instead of about 30 and takes
+- The first tokens after such a prompt were slow on both paths, the part cache holding another
+  subject's experts: a step missed 45-83 of its 240 experts instead of about 30 and took
   200-320 ms on Metal, 130-240 ms of it expert reads (6 GB/s) and 50-75 ms GPU time in 20-27
   passes (`OXINFER_DS41_TRACE=1`). The 96 tokens after the 521-token prompt: 19.2 s on Metal
   (5.0 tok/s; the 3,360 experts wrapped in 0.8 s at the first step) and 19.9 s on the CPU path
   (4.8 tok/s), the same tokens. Over the first 48 tokens the runs above gave 14.9 and 20.1 s
   on Metal (19.2 and 41.2 s with the wraps held through the prefill) and 12.0 s on the CPU.
+- What bounds a step, and what was done about it. Storage: this SSD reads 6.75-7.0 GB/s of
+  uncached expert spans however it is asked (90 spans of 6 MB with `F_RDADVISE` and a touch
+  or `pread`, on 1 to 32 threads: 81-84 ms; page faults alone 2.9 GB/s, `madvise(WILLNEED)`
+  2.7-2.8 GB/s), and a steady step reads 0.48-0.57 GB (26-31 of its 240 experts), 70-85 ms of
+  SSD time; the GPU work of a step is 45-60 ms in chunks, 22-25 ms as one pass. Per missed
+  expert a Metal step spent 2.85 ms in expert I/O (6.6 GB/s), nearly all of it waiting in the
+  wrap for the pages being read; reading with 16 threads moved the wait and changed nothing.
+  So more parallel reads do not help, and two things did:
+  - Reads and GPU work in sequence on Metal (a chunk of layers, its misses read, the next
+    chunk): a step took the sum, 143 ms steady. A [sweep](#decode-on-the-gpu-a-whole-token-per-command-stream)
+    now finds the later layers' misses while the first ones are read.
+  - The part cache after a prefill held the experts of the text decoded before: a pass of
+    hundreds of tokens only fills free room. The prompt's last tokens are the best guide to
+    the first steps' experts, so a pass of more than 24 tokens now has the part cache keep
+    the experts of its last 24 tokens as its most recent ones, within two thirds of the
+    cache (`StreamHook::keep_parts`; `OXINFER_DS4_KEEP_TAIL=0` for comparisons). Replaying
+    the recorded routes of two prompts and their replies against a cache of 3,360 experts,
+    the first 10 steps miss 67 and 74 experts a step keeping nothing, 48 and 56 keeping the
+    last 8 tokens' experts, 39 and 51 with 16, 29 and 48 with 24, 30 and 50 with 32
+    (frequency-based choices were no better). A prompt of 620-640 tokens routes to 9,965
+    experts (249 a layer of 384), three times the cache.
+
+  Measured: two prompts on unrelated subjects (642 tokens on volcanoes, 624 on databases,
+  with the system prompt), alternating, so each run follows the other subject's; 200 greedy
+  tokens, no draft, no lookup; the build before and this one interleaved, three rounds each
+  (the three runs of a cell within 2%; load average 2-5 for Metal, 9-15 from other jobs
+  during the CPU rounds). Tok/s over tokens 1-10 / 11-50 / 51-200, and the experts missed a
+  step over the first 10:
+
+  | | volcanoes | misses | databases | misses |
+  |---|---|---|---|---|
+  | Metal before | 2.6-2.7 / 5.7-5.8 / 7.0 | 74-79 | 2.8 / 4.8 / 6.4 | 70 |
+  | Metal, sweep only | 2.9 / 6.8-6.9 / 9.0-9.1 | 86 | 2.7 / 5.1-5.2 / 7.7-8.0 | 92 |
+  | Metal now | 4.6 / 7.3 / 9.1 | 40 | 3.6 / 5.6 / 7.8-7.9 | 61 |
+  | CPU before | 3.6-3.8 / 5.6-5.7 / 6.9 | 65-68 | 3.6 / 4.8-4.9 / 6.0-6.1 | 69 |
+  | CPU now | 5.7-5.8 / 5.8 / 6.8-6.9 | 32 | 4.4 / 4.7-4.8 / 6.0-6.1 | 50 |
+
+  All 200 tokens: Metal 6.2-6.3 -> 8.3 and 5.6-5.7 -> 6.8-6.9 tok/s, CPU 6.3-6.4 -> 6.5-6.6
+  and 5.5-5.6 -> 5.6-5.7; the same text from every build and device. The prefill is
+  unchanged (31-33 s for either prompt on both paths, 130-133 GB read). After the 20-token
+  lighthouse prompt (72 tokens with the system prompt, 128 tokens): Metal 2.4 / 5.0 / 6.5-6.6 ->
+  2.5-2.6 / 5.6 / 8.0-8.1 tok/s. What is left is the SSD: a Metal step of 56 misses (1.05 GB,
+  154 ms at 6.85 GB/s) takes 176 ms, one of 9 misses 59 ms. The CPU path reads a layer's
+  experts when its router has run and waits for them 51-58% of a steady step; nothing was
+  changed there but the kept experts.
 - Long prompts, the passphrase test above, Metal. 7,067 tokens: prefill 37.4 tok/s (189 s,
   641.5 GB read from storage, 3.4 GB/s), the passphrase found, peak footprint 7.0 GB; the 14
   tokens of the answer at 2.9 tok/s with prompt-lookup drafting (the prefill leaves other
@@ -1283,6 +1328,19 @@ goes to a fixed place, so a rerun is exact. Warm, a step misses nothing. While a
 experts, the next ones run in chunks of 4 layers, each waited for (`OXINFER_DS41_CHUNK`): a miss is
 read before the layers after it run on a wrong guess and miss experts of their own, at ~0.3 ms
 per chunk of round trip; a step that misses nothing goes back to one stream.
+
+Once the part cache is full (a model with more experts than it holds, where the router's
+predictions are off), a pass that misses does go on over the layers after the miss, on the
+zero expert, while the missed experts are read: a sweep. Those layers list the experts they
+miss in turn, whose reads a thread of its own requests as they are listed (a request waits
+while storage has many reads queued, 2 ms an expert on an M3 Ultra), until the bytes requested
+would have arrived at 6 GB/s; then the pass runs again from the first miss, in chunks, each
+waiting only for its own experts. The reads of a step so overlap its GPU time instead of
+sitting between its chunks; the price is the experts a wrong guess asks for (34 misses a step
+instead of 30 on the 1214 model below). `OXINFER_DS41_SWEEP=0` turns it off;
+`gpu_streamed_misses_are_exact` holds steps, a pass of several tokens and chained greedy
+passes of a streamed tiny model whose part cache is smaller than two steps' experts against
+the same model in memory, bit for bit.
 
 Measured (same setup as above: 128 greedy tokens after the lighthouse prompt, no lookup drafting,
 interleaved under the bench lock, load 4-10 from other jobs; "warm" after a 1,933-token prefill
