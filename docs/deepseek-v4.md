@@ -244,12 +244,16 @@ fetched: the repository has no draft): the draft is used with CUDA (16.1 tok/s o
 prompt) and with `--device cpu` (14.7), not with `--no-draft` (10.0), and the text is the
 plain one each time. A draft that does not fit the target beside the model instead (the tiny
 one, 256 wide) leaves its one-line note and the model decodes plainly; a file cut short
-after its header is not taken for a draft at all (no note, plain decoding). With
+after its header is not taken for a draft at all (no note, plain decoding).
+
+A discrete CUDA card prefers plain decoding and uses no draft unasked
+([speculative decoding](speculative-decoding.md)); that rule is about decode steps that run
+on the card, and V4's run on the CPU with any backend, so V4 does not follow it
+(`deepseek4::draft_decodes`; V4.1, which has device passes, does). It did at first: with
 `OXINFER_CUDA_PLAIN_DECODE=1`, which gives this machine the rule of a discrete card, the
-draft is left out as that rule says, and the run is the plain one (10.6 tok/s against 16.1):
-the rule was measured on models whose steps run on the card, and this family's steps run on
-the CPU whatever the card, so on a discrete card it gives up what the draft gains here (not
-measured on one).
+draft beside the model was left out and the sky prompt ran at 10.6 tok/s against 16.1; it now
+runs at 15.9 with that setting, drafts and text as without it (10.5 with `--no-draft`). This
+was measured on the Spark alone, not on a discrete card.
 
 Not done: the official FP8 / FP4 safetensors (above), the model's own MTP layer
 (`num_nextn_predict_layers`; DSpark replaces it), GPU decoding (no whole-pass Metal graph for this

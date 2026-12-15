@@ -105,7 +105,9 @@ keeps them out of the engine's sessions, which draft with tools too).
 The device decides too, by the rule the load itself follows (`dspark::Decodes`, one function for
 the fetch and for the load: `dspark::default_draft_on`, `Fetch::DefaultOn`). A draft nobody asked
 for is neither used nor fetched where plain decoding is preferred (a discrete CUDA card;
-`OXINFER_CUDA_PLAIN_DECODE=0` / `1` says otherwise), and the Inkling-2 Mini draft (0.5 GB) only
+`OXINFER_CUDA_PLAIN_DECODE=0` / `1` says otherwise; not DeepSeek V4, whose steps run on the
+CPU with any device, see [its page](deepseek-v4.md#on-a-dgx-spark-the-real-draft-with-ud-iq1_s)),
+and the Inkling-2 Mini draft (0.5 GB) only
 where the model's passes run on a device that verifies a pass of several tokens
 for much less than as many steps (Metal on an M4 / M5 class GPU): not with `--device cpu` or
 `--gpu-decode off`, nor on Vulkan, nor on an M1 to M3 class Apple GPU or a CUDA device

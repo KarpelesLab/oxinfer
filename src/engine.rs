@@ -2868,7 +2868,9 @@ impl Engine {
                     // (Not where most of the streamed experts come from storage and decoding
                     // runs on the GPU: there a verification pass costs a plain step per token.)
                     (None, None) if crate::dspark::BY_DEFAULT && c.ernie.is_none() => {
-                        let found = crate::dspark::default_draft_for(&dir, opts.fast_verify);
+                        // (V4 decodes on the CPU whatever the device: `deepseek4::draft_decodes`.)
+                        let on = crate::deepseek4::draft_decodes(c, crate::dspark::Decodes::here());
+                        let found = crate::dspark::default_draft_on(&dir, opts.fast_verify, on);
                         let (pays, share) = ds4_default_draft_pays(model, streamer.as_deref());
                         if found.is_some() && !pays {
                             eprintln!(

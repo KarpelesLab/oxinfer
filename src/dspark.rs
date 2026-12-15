@@ -1174,6 +1174,14 @@ impl Decodes {
     pub fn drafts(self) -> bool {
         !self.plain
     }
+
+    /// Where a model decodes whose steps run on the CPU whatever the device (`cpu_only`: a
+    /// family without whole decode passes on a device, as DeepSeek V4,
+    /// [`crate::deepseek4::draft_decodes`]): on the CPU, so a device's preference for plain
+    /// decoding, which is about steps that run on it, does not take its default draft away.
+    pub fn of(self, cpu_only: bool) -> Decodes {
+        if cpu_only { Decodes::CPU } else { self }
+    }
 }
 
 /// Published DSpark drafts and their targets (Hugging Face repo ids), and whether that pair is
@@ -4781,6 +4789,13 @@ mod tests {
             assert_eq!(Decodes::on(Some(k), false, false), Decodes::CPU);
         }
         assert!(Decodes::CPU.drafts() && Decodes::DEVICE.drafts() && Decodes::STEPS.drafts() && !Decodes::PLAIN.drafts());
+        // A family that decodes on the CPU whatever the device keeps its default draft on a
+        // device that prefers plain decoding.
+        for on in [Decodes::CPU, Decodes::DEVICE, Decodes::PLAIN] {
+            assert_eq!(on.of(true), Decodes::CPU);
+            assert_eq!(on.of(false), on);
+            assert!(on.of(true).drafts());
+        }
         for (by, cpu, device, steps) in [
             (ByDefault::No, false, false, false),
             (ByDefault::Yes, true, true, true),

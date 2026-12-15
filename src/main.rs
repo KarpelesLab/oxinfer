@@ -3787,17 +3787,19 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
     // interventions, which plain decoding serves).
     let beside = oxinfer::dspark::draft_for(&args.model);
     let plain_only = plain_only(&args);
+    let cfg = config::DeepSeek4Config::load(&args.model)?;
+    // (V4 decodes on the CPU whatever the device: `deepseek4::draft_decodes`.)
+    let on = oxinfer::deepseek4::draft_decodes(&cfg, oxinfer::dspark::Decodes::here());
     let draft = match &args.draft {
         Some(d) if d.as_os_str() == "auto" => Some(resolve_auto_draft(&args.model, args.cache_dir.as_deref())?),
         Some(d) if !oxinfer::dspark::is_draft(d) => bail!("{}: not a DSpark (dflash) draft GGUF", d.display()),
         Some(d) => Some(d.clone()),
-        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && oxinfer::dspark::Decodes::here().drafts() => beside.clone(),
+        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && on.drafts() => beside.clone(),
         None => None,
     };
     if let oxinfer::pixtral::Mmproj::File(p) = &args.mmproj {
         args.mmproj = oxinfer::pixtral::Mmproj::File(resolve_file(&p.to_string_lossy(), args.cache_dir.as_deref())?);
     }
-    let cfg = config::DeepSeek4Config::load(&args.model)?;
     let draft = match draft {
         Some(_) if cfg.ernie.is_some() && args.draft.is_some() => bail!("DSpark drafts are not supported for ERNIE 5.5"),
         Some(_) if cfg.ernie.is_some() => None,

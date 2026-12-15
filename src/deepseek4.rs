@@ -178,6 +178,18 @@ pub fn default_stream() -> crate::stream::StreamOptions {
 /// V4.1, an 8k-token prompt: 2048 as fast as 8192 with 6.6 GB of peak memory instead of 17.
 pub const STREAM_PREFILL_CHUNK: usize = 2048;
 
+/// Where a model of this configuration decodes, as far as its default draft goes
+/// ([`crate::dspark::default_draft_on`]), in a process that decodes as `on` says: DeepSeek V4
+/// (and ERNIE 5.5) has no whole decode pass on a device, its steps and its draft's stages run
+/// on the CPU with any backend, so `on`'s preference for plain decoding (a discrete CUDA card)
+/// is not about it and it is [`Decodes::CPU`](crate::dspark::Decodes::CPU); V4.1, which has
+/// device passes, follows `on`. Measured on a DGX Spark with that preference forced
+/// (`OXINFER_CUDA_PLAIN_DECODE=1`): 16.1 tok/s with the draft, 10.6 without
+/// (docs/deepseek-v4.md); not measured on a discrete card.
+pub fn draft_decodes(cfg: &DeepSeek4Config, on: crate::dspark::Decodes) -> crate::dspark::Decodes {
+    on.of(!cfg.v41)
+}
+
 /// Whether a checkpoint of `bytes` is too big to hold in memory (over 60% of RAM).
 pub fn too_big(bytes: u64) -> bool {
     crate::mistral4::too_big(bytes)
@@ -2770,6 +2782,28 @@ mod tests {
     /// Writes the tiny random V4 checkpoint ([`tiny::write_v4`]) and returns its config.
     fn tiny_checkpoint(dir: &std::path::Path) -> DeepSeek4Config {
         tiny::write_v4(dir, serde_json::json!({})).unwrap()
+    }
+
+    /// V4's default draft does not follow a device's preference for plain decoding (its
+    /// steps run on the CPU with any backend); V4.1's does.
+    #[test]
+    fn v4_default_draft_decodes_on_the_cpu() {
+        use crate::dspark::Decodes;
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-decodes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = tiny_checkpoint(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!cfg.v41);
+        for on in [Decodes::CPU, Decodes::DEVICE, Decodes::PLAIN] {
+            assert_eq!(draft_decodes(&cfg, on), Decodes::CPU);
+            assert!(draft_decodes(&cfg, on).drafts());
+        }
+        cfg.v41 = true;
+        for on in [Decodes::CPU, Decodes::DEVICE, Decodes::PLAIN] {
+            assert_eq!(draft_decodes(&cfg, on), on);
+        }
+        assert!(!draft_decodes(&cfg, Decodes::PLAIN).drafts());
     }
 
     /// Runtime interventions on a tiny random model, without a reference: every kind of hook
