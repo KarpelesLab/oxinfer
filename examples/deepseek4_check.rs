@@ -35,6 +35,10 @@
 //! hidden]`), then the logits after the prompt: to find where two kernels (`--cpu`,
 //! `OXINFER_PREFILL_GEMM`) part.
 //!
+//! `--split K` (with `--greedy` or `--layers`) runs the first K tokens of the prompt as the
+//! prefill and the rest one token at a time, as decoding would have run them: the same prefix
+//! through passes and steps, to compare the two paths.
+//!
 //! Prints, for the prefill (in chunks of N tokens, default the whole prompt) and for the
 //! token-by-token decode, the largest logit difference, the mean KL divergence and the agreement
 //! of the top token. With an MTP layer (ERNIE 5.5), `--mtp N` then decodes N tokens greedily with
@@ -180,7 +184,7 @@ fn perplexity(m: &DeepSeek4Model, dir: &Path, text: &str, o: Ppl, ids_out: Optio
 }
 
 /// `--layers`: see the module documentation.
-fn layers_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, out: &str) -> Result<()> {
+fn layers_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, out: &str, split: Option<usize>) -> Result<()> {
     let ids: Vec<u32> = match prompt.strip_prefix('@') {
         Some(f) => std::fs::read_to_string(f)?
             .split_whitespace()
@@ -196,7 +200,14 @@ fn layers_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, out: &str) -> Resul
     let mut feats = Vec::new();
     let mut sess = m.new_session();
     // (As a prompt is prefilled: the default prefill GEMM is the language models' one.)
-    let hs = oxinfer::kernels::lm_prefill(|| m.forward_capture(&mut sess, &ids, &layers, &mut feats));
+    let k = split.unwrap_or(ids.len()).clamp(1, ids.len());
+    let mut hs = oxinfer::kernels::lm_prefill(|| m.forward_capture(&mut sess, &ids[..k], &layers, &mut feats));
+    // (`--split`: the rest one token at a time, as decoding runs them.)
+    for &id in &ids[k..] {
+        let mut f = Vec::new();
+        hs = m.forward_capture(&mut sess, &[id], &layers, &mut f);
+        feats.extend(f);
+    }
     let h = m.cfg.hidden_size;
     feats.extend(m.logits(&hs[hs.len() - h..], 1));
     std::fs::write(out, feats.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
@@ -205,7 +216,7 @@ fn layers_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, out: &str) -> Resul
 }
 
 /// `--greedy`: see the module documentation.
-fn greedy_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, n_gen: usize, out: &str, ids_out: Option<&str>) -> Result<()> {
+fn greedy_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, n_gen: usize, out: &str, ids_out: Option<&str>, split: Option<usize>) -> Result<()> {
     let ids: Vec<u32> = match prompt.strip_prefix('@') {
         Some(f) => std::fs::read_to_string(f)?
             .split_whitespace()
@@ -223,7 +234,12 @@ fn greedy_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, n_gen: usize, out: 
     let h = m.cfg.hidden_size;
     let mut sess = m.new_session();
     let t0 = std::time::Instant::now();
-    let hs = oxinfer::generate::prefill(m, &mut sess, &ids, 256, &[]);
+    let k = split.unwrap_or(ids.len()).clamp(1, ids.len());
+    let mut hs = oxinfer::generate::prefill(m, &mut sess, &ids[..k], 256, &[]);
+    // (`--split`: the rest of the prompt one token at a time, as decoding runs them.)
+    for &id in &ids[k..] {
+        hs = m.forward_hidden(&mut sess, &[id]);
+    }
     let mut logits = m.logits(&hs[hs.len() - h..], 1);
     eprintln!("[prefill {} tokens: {:.2}s]", ids.len(), t0.elapsed().as_secs_f64());
     let mut bytes = Vec::new();
@@ -279,10 +295,12 @@ fn main() -> Result<()> {
     };
     let (mut no_stream, mut ids_out) = (false, None);
     let (mut force_bos, mut skip) = (false, 0usize);
+    let mut split = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--no-stream" => no_stream = true,
             "--bos" => force_bos = true,
+            "--split" => split = Some(args.next().context("--split K")?.parse::<usize>()?),
             "--skip" => skip = args.next().context("--skip N")?.parse()?,
             "--ids-out" => ids_out = Some(args.next().context("--ids-out FILE")?),
             "--chunk" => chunk = Some(args.next().context("--chunk N")?.parse::<usize>()?),
@@ -320,7 +338,7 @@ fn main() -> Result<()> {
             None
         };
         let r = match (greedy, ppl, layers) {
-            (Some((prompt, n_gen, out)), _, _) => greedy_dump(&m, &dir, &prompt, n_gen, &out, ids_out.as_deref()),
+            (Some((prompt, n_gen, out)), _, _) => greedy_dump(&m, &dir, &prompt, n_gen, &out, ids_out.as_deref(), split),
             (_, Some((text, n_ctx, n_chunks)), _) => {
                 // A streamed model reads most of its experts in every pass of a few hundred
                 // tokens: one pass per chunk then, as the engine prefills it.
@@ -334,7 +352,7 @@ fn main() -> Result<()> {
                 };
                 perplexity(&m, &dir, &text, o, ids_out.as_deref())
             }
-            (_, _, Some((prompt, out))) => layers_dump(&m, &dir, &prompt, &out),
+            (_, _, Some((prompt, out))) => layers_dump(&m, &dir, &prompt, &out, split),
             _ => unreachable!(),
         };
         m.set_stream(None);
