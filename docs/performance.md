@@ -6555,7 +6555,9 @@ model that takes them by default: [inkling.md](inkling.md#verification), with wh
 a decode step 4e-11 in KL from the float pass where it was 1e-3, and no token routed to
 another expert). Passes of several tokens pay each plane in full on both.
 
-Other models keep one plane; `OXINFER_ACT_PLANES=2` or `3` gives them to every model's decode
+Other models keep one plane (DeepSeek V4 / V4.1 take two since, for their steps and on aarch64
+for their prompts' passes: [what one plane did there](deepseek-v4.md#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights));
+`OXINFER_ACT_PLANES=2` or `3` gives them to every model's decode
 products (four digits: dense matrices, the experts' gate / up, their down, a dense MLP's
 down). Their tiny checkpoints pass their tests with one, two and three planes (the whole
 library suite, x86-64). On the Spark (`examples/decode_kl MODEL TEXT 256`: 256 tokens decoded

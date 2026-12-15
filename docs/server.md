@@ -314,7 +314,8 @@ model runs up to `--parallel` requests at once (default 4, see [Concurrent
 requests](#concurrent-requests)); other models run one request at a time, the others waiting for
 it. When a model to load would not fit in the
 memory budget (`--memory-gb`, default 80% of RAM; each model counts the size of its weight files,
-scaled for `quant`, or its `memory_gb` option) next to the loaded ones, the least recently used
+scaled for `quant`, or its `memory_gb` option; a streamed GGUF in parts what it keeps in
+memory) next to the loaded ones, the least recently used
 idle models are unloaded first; so are those that took GPU memory when a chat model to load
 would not fit in the GPU's free memory, and any idle model while the system has less memory
 available than its reserve (20% of RAM, at most 2 GB; other programs' demand counts). Models
@@ -1603,6 +1604,19 @@ so the same passes give the same bits (`deepseek41_seeded_replies_repeat` compar
 of three such requests and of a model without prompt lookup). Where two prompts must give two
 replies the tests compare the log probabilities of the first steps, which differ when
 anything the model read does, and not the tokens, which a random model may well repeat.
+
+On a quantized model the two shapes differ by more than float rounding, because the CPU
+kernels round activations to int8: one plane of 7 bits in a prompt pass, the decode kernels'
+in a step. DeepSeek-V4.1-Flash-1214 AD-MXFP4 (streamed, Metal, temperature 0, a 15-token
+prompt): the server wrote "from the sun" where the command line, which feeds one message as
+one pass, wrote "from the Sun", the two tokens 0.14 apart in logit; a new server process with
+`prompt_checkpoints=0` and `--prompt-cache none` (the prompt in one pass) gave the command
+line's token, and its repeat of the request (14 tokens cached, the last one a step) the
+server's. That family now rounds its passes and steps to two int8 planes, which are the float
+products to 1e-4, and gives "Sun" in every one of those cases
+([the measurements](deepseek-v4.md#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights));
+Inkling-2 does the same for its steps. Other quantized models keep one plane
+(`OXINFER_ACT_PLANES`, `--prefill-gemm int8x2` or `exact` for a prompt's passes).
 
 Not supported: schema keywords outside the table above, several forced calls in one reply
 (`tool_choice: "required"` gives exactly one), audio

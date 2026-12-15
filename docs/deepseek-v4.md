@@ -884,8 +884,18 @@ elsewhere, Metal), one request at a time:
   same but for one letter, "from the Sun" where the server wrote "from the sun" (twice
   each, and the command line on Metal, on the CPU, with and without the draft and from the
   build before): there the two tokens are near even, 51.905 against 51.765 on Metal steps and
-  51.435 against 51.398 on the CPU's (p 0.53 and 0.47, 0.51 and 0.49). Which rounding of the
-  server's path turns it was not looked for.
+  51.435 against 51.398 on the CPU's (p 0.53 and 0.47, 0.51 and 0.49). What turned it is how
+  the prompt was cut into passes: the command line feeds a single message whole (one pass of
+  15 tokens), the server feeds a prompt up to its last token and takes a checkpoint there
+  (`prompt_checkpoints`, to come back to when the request is sent again), then the last token
+  as a step, and the two shapes rounded their activations differently. With the kernels of
+  then (`OXINFER_DS4_ACT_PLANES=1 OXINFER_DS4_EXACT_PREFILL=0`): "sun" from the server as it
+  starts by default, twice; "Sun", the command line's token, from a new server process with
+  `prompt_checkpoints=0` and `--prompt-cache none`, and "sun" again from that process when the
+  request is repeated (14 of its 15 tokens cached, the last one a step). Since the passes of
+  this family [round to two planes](#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights),
+  the cut makes no difference: "Sun" from the server in both settings, first request and
+  repeat, and from the command line on both devices.
 - A second turn (the reply sent back, a new question): 72 prompt tokens, 58 of them
   `cached_tokens`, in 9.1 s.
 - Streamed with `"reasoning_effort": "medium"` (17 sheep, 5 bought, 9 sold): 47 events, the
@@ -905,7 +915,52 @@ elsewhere, Metal), one request at a time:
   log says so with the command line's note; the engine made that choice without a word
   before.
 
-Not run: the web UI on these weights, and requests in parallel.
+Requests in parallel, the same instance (Metal, `--parallel` at its default of 4, a new
+process without the prompt cache for each row, temperature 0, 96 tokens at most): three text
+prompts and a drawn picture (384x384, 184 positions, 196 prompt tokens).
+
+| | each request | all |
+|---|---|---|
+| one after the other | 8.5 s (15 + 43 tokens), 13.2 s (19 + 59), 21.8 s (21 + 96), 25.5 s (196 + 41, the picture) | 69.0 s |
+| the first two at once | 23.5 s and 25.3 s | 25.3 s: 102 tokens at 4.0 tok/s, against 21.7 s alone |
+| the four at once | 66.0, 71.5, 76.5 and 65.8 s | 76.5 s: 239 tokens at 3.1 tok/s |
+
+Every reply is the reply the request gets alone, the picture's too ("a solid red circle on the
+left and a solid blue square on the right ... A solid green horizontal band runs across the
+entire bottom edge"). Nothing is gained by running them together here: each conversation runs
+its own passes, and they read their experts through the one part cache. The process's own
+memory (peak footprint) was 2.1-2.9 GB, its resident set 12-34 GB, and swap did not move. A
+streamed reply whose client hangs up (after 10 deltas, 8.1 s in, of 400 tokens asked for)
+stops: the same server answered the next request 3 s later in 9.9 s, with the reply it gives
+alone.
+
+The server's log now says what it loads: `[loading ds (chat, 433.0 GB of weights)]`, then
+`[loaded ds in 0.2s: streamed, 8.0 GB resident, 289.5 GB of experts read on demand through a
+63.3 GB cache]` (it said `~0.0 GB`: the size of a split GGUF's first file, which holds the
+header). The loaded model counts in the memory budget for what it keeps, 8.0 GB (`memory` in
+`/api/web/status`; the page said "Loaded, 6 MB of memory").
+
+The web page on that instance, driven by a headless Chromium (on another machine, through a
+forwarded port; temperature 0, 160 tokens at most, 400 for the tool round): a question (the
+page's system prompt makes it 607 prompt tokens; a two-sentence answer of 73 tokens), the
+drawn picture attached to a new conversation (793 prompt tokens; "The picture shows a red
+circle on the left and a blue square on the right, both on a white background with a green
+horizontal band along the bottom."), "Let the model think first" (the folded Thought block
+holds "Simple: 17 + 5 - 9 = 13.", the reply "17 + 5 = 22, then 22 − 9 = **13 sheep** left.")
+and "Let the model use tools" (the model called `run_javascript` with `return (123456789n *
+987654321n).toString();`, the page ran it and showed the call and its result, and the second
+request answered 121,932,631,112,635,269: two requests, 62 s). The page showed 11-15 prompt
+tokens a second for a prompt read whole and 5.6-6.2 reply tokens a second (figures taken
+where the browser's machine, under other load, kept up with the stream). No page error and
+no console error in that run; the browser reports two of the five streams as aborted, which is
+the page closing a stream at its `[DONE]`. In an earlier run of the same steps one poll of
+`/api/web/status` ended in a connection reset (a console error); 300 requests of it on the
+machine and 300 through the forwarded port, during a generation, did not show it again. The
+page's system prompt carries the time the page was opened, so a question asked again from a
+page opened anew is another prompt: at temperature 0 the first question's second sentence
+ended differently in two such runs, and so did the thinking reply. Within one page the
+conversations share that prompt, and the picture's conversation, coming after the first
+question's, had its first token after 20 s (58 s when the question had not come first).
 
 ```sh
 ./target/release/oxinfer --model AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4 \
@@ -1062,8 +1117,9 @@ page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
   planes): the BOS row carries activations of norm up to 6.5e5 that the later positions attend
   to, and without it the first layers amplify the rounding instead (the error is spread over
   the hidden dimensions, 2-4% of it in the blocks with the largest values).
-- The default stays one plane; two were tried as the default of a streamed V4.1 model and
-  taken out again. What two planes buy, chunk by chunk against float activations
+- One plane stayed the default at first (two are the default of this family since: the
+  [parting](#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights) below, which perplexity does
+  not see). What two planes buy, chunk by chunk against float activations
   (`OXINFER_PREFILL_GEMM=f32`), wikitext-2, 512 tokens, CPU: with a BOS they are off by +0.7%
   / -1.1% / 0.0% / 0.0% of the chunk's perplexity where one plane is off by +2.0% / -3.6% /
   -0.6% / -0.1% (four chunks: 2.0301 and 2.0196 against 2.0321; llama.cpp 2.0247, Metal
@@ -1075,8 +1131,7 @@ page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
   34.7 and 34.5 s against 32.5 and 32.6 s, a 1,789-token one 64.3 and 61.4 s against 52.8 and
   52.9 s (its matmuls 13.4-14.2 ms a token instead of 9.6): the reads bound a pass of a few
   hundred tokens, but not all of a long one. 6% to 19% of the prefill for less noise in a
-  number that is right on average was not taken; `OXINFER_PREFILL_GEMM=int8x2` (or `f32`) is
-  there for raw prompts without a BOS and for measurements.
+  number that is right on average was not taken then.
 - Sampled text (`--seed 7`, the default temperature, the lighthouse prompt, 48 tokens) is the
   same from run to run and differs between decode paths, as it must where two tokens are near
   even: the build before the MXFP4 expert kernels (`fffe2c1d`) and this one give the same 73
@@ -1104,11 +1159,11 @@ page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
   floats 1.8601, Metal 1.8488, llama.cpp 1.8444). A chunk takes 32-34 s on Metal and 28-32 s
   on the CPU, 129-133 s with llama.cpp; the 180-216 s of an earlier run here were two passes
   of 256 tokens a chunk, each reading most experts, under the wired wraps described below.
-- Where CPU and Metal greedy texts part, "why is the sky blue" without the system prompt (9
+- Where CPU and Metal greedy texts parted, "why is the sky blue" without the system prompt (9
   prompt tokens): the same 26 tokens, then "colors of light" on the CPU and "colors." on
   Metal. The logits of the two candidates (9709 on Metal, 294 on the CPU) after those 35
   tokens, and the KL divergence from llama.cpp's distribution (`tools/llama_logits_dump.cpp`
-  on the same ids, CPU, `LGDUMP_NO_REPACK=1`):
+  on the same ids, CPU, `LGDUMP_NO_REPACK=1`), as the paths were then:
 
   | path | logit of 9709 | of 294 | gap | KL to llama.cpp |
   |---|---|---|---|---|
@@ -1119,24 +1174,95 @@ page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
   | CPU, one pass (the default int8 GEMM) | 36.129 | 35.438 | +0.69 | 0.002 |
   | CPU, 9 tokens then one-token steps | 34.795 | 35.262 | -0.47 | 0.24 |
 
-  So this is no near-tie of the two tokens that any rounding would turn: every path but the
-  CPU's steps has 9709 ahead by 0.5-0.8 (p 0.54-0.58 against 0.26-0.32). The CPU steps'
-  result depends on where the pass ends and the steps begin, with no trend: the last 1, 2, 3,
-  4, 5, 7, 9, 11, 13 and 26 of the 35 tokens as steps give gaps of +0.53, +0.74, +0.49, +0.46,
-  +0.25, -0.40, +0.60, +0.76, -0.57 and -0.47 (KL to the float pass 0.004-0.012, and 0.09,
-  0.13 and 0.23 for the three negative ones). What turns is inside the model: the routers'
-  choices. Of the 1,400 choices of 6 experts (35 positions, 40 layers) in the float pass,
-  105 have a margin under 0.001 between the last expert taken and the first left out (18
-  under 0.0001; in units of the selection score), and every run with 8-bit activations, a
-  pass or steps, takes 132 to 151 of the 1,400 differently from the float pass
-  (`OXINFER_DS4_ROUTE_TRACE=FILE` writes each choice and its margin). Which ones depends on
-  the rounding of each pass, so on how the tokens were split, and the output moves by up to a
-  logit with them; no choice is common to the three runs with a negative gap and absent from
-  the others, and no op gives a wrong result (one step after a pass of 34 tokens is at KL
-  0.006 from the float pass; `OXINFER_Q8K=0` and `OXINFER_DECODE_GLU=0` change nothing). The
-  Metal steps stay with llama.cpp here. The same prompt with a
-  capital and a question mark gives the same 129 tokens on both (mean KL 0.0017, the largest
-  0.13 at a step where the second candidate has p 0.10-0.28).
+  So this is no near-tie of the two tokens: every path but the CPU's steps had 9709 ahead by
+  0.5-0.8 (p 0.54-0.58 against 0.26-0.32). What turns is inside the model, the routers'
+  choices: of the 1,400 choices of 6 experts (35 positions, 40 layers) in the float pass, 105
+  have a margin under 0.001 between the last expert taken and the first left out (18 under
+  0.0001; in units of the selection score), and every run with 8-bit activations took 132 to
+  151 of the 1,400 differently from the float pass (`OXINFER_DS4_ROUTE_TRACE=FILE` writes each
+  choice and its margin). (The same prompt with a capital and a question mark gave the same
+  129 tokens on both then: mean KL 0.0017, the largest 0.13 at a step where the second
+  candidate has p 0.10-0.28.)
+
+  The cause is the rounding of activations to one int8 plane (7 bits a value, what llama.cpp
+  does too), in whichever pass takes it, and it is no property of the CPU's steps: their
+  caches do not drift and no kernel of theirs is off. The same 35 tokens as a pass of the
+  first tokens and one-token steps for the rest (`deepseek4_check --greedy @IDS 0 OUT --split
+  K`), cut at ten places (the last 1, 2, 3, 4, 5, 7, 9, 11, 13 and 26 tokens as steps), KL of
+  the next-token distribution from the float pass of all 35:
+
+  | the pass | the steps | KL from the float pass over the ten cuts |
+  |---|---|---|
+  | float (`OXINFER_PREFILL_GEMM=f32`) | CPU, one plane | 0.0003-0.044; 0.08 with 4 steps and 0.18 with 13, where token 294 leads |
+  | one plane (the prefill GEMM's default) | CPU, three planes | 0.002-0.019; 0.18 with 13 steps and 0.21 with 26 (294 leads) |
+  | one plane | CPU, one plane (what ran) | 0.004-0.011; 0.10, 0.13 and 0.23 with 7, 13 and 26 steps (294 leads) |
+  | one plane, of 9 / 12 / 16 / 22 / 28 / 31 tokens | Metal | 0.005 / 0.005 / 0.002 / 0.20 / 0.19 / 0.17 (294 leads in the last three) |
+  | float, or two planes (`int8x2`) | CPU, two planes or three | 1.1e-5 to 1.5e-5 at every cut |
+  | float, of 9 and 22 tokens | Metal | 5e-7 and 1.1e-5 |
+
+  So steps on exact arithmetic after an exact pass give the pass's distribution wherever the
+  prompt is cut: the caches a step reads and writes (window keys, compressed and index keys,
+  the compressors' pending rows, the engram history) are the pass's. And one plane anywhere,
+  in the steps or in the prompt's pass alone, on the CPU or under Metal's steps (a Metal
+  prefill leaves its small matmuls to the CPU kernels), puts about two cuts in ten 0.1-0.2
+  away, with the other token on top: a residual stream moved by 1e-2 turns the routers'
+  near-even choices, each of which moves the stream by 3-10% at its layer
+  (`deepseek4_check --layers ... --split K` against the float pass), and the output with
+  them. The Metal steps that "stayed with llama.cpp" above did so by the luck of a 9-token
+  prefill; with 22 tokens in the prefill they were where the CPU's steps were. llama.cpp
+  itself is one draw of that rounding: 0.011 from the float pass.
+
+  DeepSeek V4 / V4.1 now take neither rounding. The CPU's decode kernels (passes of up to 7
+  tokens) round this family's activations to two int8 planes, a value and the rounding of
+  what it left (`DeepSeek4Model::act_planes`, the shared kernels' `quant::ActPlanes`;
+  `OXINFER_DS4_ACT_PLANES=1` is the rounding before, `3` a third plane), and on aarch64 a
+  prompt's longer passes run on the two-plane GEMM (`DeepSeek4Model::exact_prefill`:
+  `PrefillGemm::Hybrid` for these passes while the process's choice is the default;
+  `OXINFER_DS4_EXACT_PREFILL=0`, or any `--prefill-gemm`, leaves it; x86-64 was not measured
+  and keeps the process's default). Measured with the defaults: the ten cuts on the CPU, the
+  one pass on the CPU and under Metal, and Metal steps after a prefill of 9, 12, 16, 22, 28
+  and 31 tokens are all within 1.7e-5 of the float pass (gap +0.52 to +0.53 everywhere), and
+  0.0116-0.0119 from llama.cpp, the float pass's own distance. The command line gives the same
+  128 tokens on the CPU and on Metal for this prompt ("colors." on both), and the same 43 for
+  "Why is the sky blue? Answer in two sentences.", which the server gives too however it cuts
+  the prompt ([above](#image-input)). `deepseek4::v41::tests::steps_reach_the_float_pass_cpu`
+  holds a tiny model with int8 matrices to it: steps after a pass cut at eleven places are
+  6e-5 of the logits' scale from the float pass on x86-64 and 7e-5 on the M3 Ultra, and 0.26
+  with one plane; there the eleven runs (hidden 256, 40 tokens) take 0.26 / 0.27 / 0.26 s with
+  two planes and 0.24 s three times with one.
+
+  What it costs here, where storage bounds both: CPU decode, 96 tokens after the 20-token
+  lighthouse prompt, no draft, three rounds in turn: 6.7 / 6.5 / 6.5 tok/s with one plane, 6.3
+  / 6.3 / 6.3 with two, 6.1 / 6.0 / 6.1 with three; with the DSpark draft (the CPU's default
+  here) 5.5 / 6.4 / 6.5 with one plane and 6.4 / 6.3 / 6.5 with two, and with two the draft
+  run, the plain run and Metal write the same 96 tokens (`OXINFER_CHECK_SPEC=1` finds no
+  position where a verification pass and one-token steps differ). Prefill, two prompts with and
+  without the two-plane GEMM in turn, two rounds: on the CPU 682 tokens in 36.3 / 35.6 s
+  against 32.8 / 32.8 s and 1,578 tokens in 53.0 / 51.7 s against 45.5 / 45.5 s (9-11% and
+  14-17%); on Metal, whose large matmuls are the GPU's, 31.3 / 31.3 s against 31.1 / 31.0 s
+  and 39.4 / 39.3 s against 39.0 / 39.0 s. The 24 tokens after each prompt are the same on
+  the CPU and on Metal with the two planes, both prompts and both rounds; with one plane the
+  two devices part at the 8th token of the first prompt's reply and at the 4th of the
+  second's.
+
+  What is left between the CPU and Metal is the GPU's own rounding in a prompt's pass.
+  "Explain in a few sentences how a sailing boat can move against the wind." with the system
+  prompt (72 prompt tokens) parts at the 24th token of the reply ("close-hauled" on the CPU,
+  "beating" on Metal), where the two candidates are 0.026 apart in the float pass (34.631 and
+  34.604). The CPU's pass of those 95 tokens, its steps after a prefill of 72 and of 92, and
+  three planes are within 9e-4 of the float pass's logits (KL under 2e-9); a Metal pass of the
+  95 is 0.11 away (KL 2.0e-4; 0.42 and 2.4e-3 with `OXINFER_DS4_EXACT_PREFILL=0`) and has the
+  other token ahead by 0.002. That is the half-precision operands of the GPU's matrix units:
+  with `OXINFER_METAL_MMA=0` the Metal pass is 7e-4 from the float pass (KL 1.9e-8), and the
+  prefill of the two prompts above takes 33.4 / 33.6 s and 45.2 / 45.4 s instead of 31.7 s and
+  39.5 / 39.2 s (their 24 tokens are the same either way). Left as it is: 6% and 15% of a
+  prefill for choices between tokens a few hundredths of a logit apart.
+
+  From the command line after the change (64 tokens, temperature 0, no prompt cache): that
+  prompt on Metal and on the CPU (with its draft: 28 of 36 drafts accepted), and the drawn
+  picture on Metal, on the CPU and with `--draft auto` on each: "A red circle and a blue
+  square sit on a white background above a green horizontal band." and the same 19 tokens
+  four times (11 of 12 drafts accepted in the three runs that drafted).
 - CPU decode against Metal decode, the same six prompts: the same tokens at all 33 steps on four
   (mean KL 0.0002-0.008), and on two of the three short raw prompts without a BOS a parting at
   steps 0 and 2 (the instability above; with the BOS, 33 of 33 twice, mean KL 0.0001-0.0009,
@@ -1766,8 +1892,8 @@ SIMD-group splits of the one-token kernel (1, 2, 4 a row) are within 5% or slowe
 Not done: a cold step whose reads overlap its GPU work (it would need the experts of a run known
 a run ahead; predictions two chunks ahead were too inaccurate to try in time); fewer barriers.
 
-Not done for V4.1: photographs and the server with the real language model (drawn pictures
-were run from the command line, [above](#image-input)); the other GGUF builds on their real
+Not done for V4.1: photographs (drawn pictures were run, from the command line and through
+the server, [above](#image-input)); the other GGUF builds on their real
 weights (unsloth's, the Coder and
 AtomicChat builds: headers only); the FP8 / FP4 release. Runtime interventions use V4's hook points and were not measured on this
 architecture.
