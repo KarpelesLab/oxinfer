@@ -896,6 +896,9 @@ struct GgKernels {
     /// `gemmhx_K`: the routed experts of a prefill step grouped by expert, a launch for all of
     /// them over the tiles `dmoe_group` lists (null when absent).
     pub(crate) gemmhx: *mut c_void,
+    /// `gemmix_K`: the same on the exact GEMM (`gemmi_K`'s products: the stored integers against
+    /// the rows' two f16 halves), for the plans of a graph with planes; 64 x 64 tiles.
+    pub(crate) gemmix: *mut c_void,
     /// `gemmqx_K`: `gemmhx_K` on int8 (`cuda_gemmq.cu`: rows rounded by `dq8_t`, the formats with
     /// the int8 GEMM; null for the others), [`GEMMQX_SHMEM`] bytes of dynamic shared memory.
     pub(crate) gemmqx: *mut c_void,
@@ -1900,6 +1903,7 @@ impl CudaBackend {
                     #[cfg(test)]
                     mq_dump: get(format!("mq_dump_{id}")).unwrap_or(std::ptr::null_mut()),
                     gemmhx: get(format!("gemmhx_{id}")).unwrap_or(std::ptr::null_mut()),
+                    gemmix: get(format!("gemmix_{id}")).unwrap_or(std::ptr::null_mut()),
                     gemmqx: get(format!("gemmqx_{id}"))
                         .filter(|&f| {
                             // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
@@ -6079,7 +6083,21 @@ mod tests {
                 g.act_planes = 3;
                 let one = decode::with_pf_exact(false, || be.build_plan(&g, 1)).expect("single-token plan, planes");
                 let multi = decode::with_pf_exact(false, || be.build_plan(&g, 8)).expect("multi-token plan, planes");
-                let fast = decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048)).expect("fast prefill plan, planes");
+                // A prefill plan keeps one plane unless asked (`pf_planes`): then on the exact
+                // GEMM grouped by expert (`gemmix_K`), or on the int8 one once per plane.
+                let pfp = |int8: bool| {
+                    decode::with_pf_planes(3, int8, || decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048)))
+                        .expect("fast prefill plan, planes")
+                };
+                let (fast, fast_i8) = (pfp(false), pfp(true));
+                let one_plane = decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048)).expect("fast prefill plan");
+                assert!(
+                    run(&one_plane, &[21, 40])
+                        .iter()
+                        .zip(&run(&fast, &[21, 40]))
+                        .any(|(a, b)| a.to_bits() != b.to_bits()),
+                    "{kg} / {kd}: a prefill plan with planes gave the default plan's bits"
+                );
                 assert!(
                     decode::with_pf_exact(false, || be.build_plan_fast(&g, 8)).is_none(),
                     "a fast multi-token plan with planes"
@@ -6089,11 +6107,10 @@ mod tests {
                     p1.iter().zip(&r1).any(|(a, b)| a.to_bits() != b.to_bits()),
                     "{kg} / {kd}: three planes gave one plane's bits"
                 );
-                // (The formats without the int8 GEMM keep the f16 grouped GEMMs in a prefill plan.)
-                let gq = [kg, kd].iter().all(|&f| be.gg_kernels(f).is_some_and(|k| !k.gemmqx.is_null()));
                 for (what, got, tol) in [
                     ("single-token", &p1, 1e-4f32),
-                    ("fast prefill", &run(&fast, &[21, 40]), if gq { 1e-4 } else { 2e-3 }),
+                    ("prefill, exact GEMMs", &run(&fast, &[21, 40]), 2e-5),
+                    ("prefill, int8 GEMMs", &run(&fast_i8, &[21, 40]), 1e-4),
                 ] {
                     let worst = want.iter().zip(got.iter()).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
                     assert!(

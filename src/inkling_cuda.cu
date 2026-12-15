@@ -1609,8 +1609,15 @@ __device__ __forceinline__ float2 dqs(const u8* row, u32 b, u32 half) {
     }
 }
 
-template <int K>
-__device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p) {
+//
+// LX (`gemmix_K`: the routed experts of a prefill step grouped by expert, as `gemmhx_K` takes
+// them, for the plans of a graph with planes): block (n tile, tile) multiplies expert e's matrix
+// (`xtab[e]`) by the rows of its entries (`xlist[i] / adiv`: the token's row for the gate / up,
+// the entry's for the down) into the entries' output rows; `xtiles` holds the tiles' count then
+// (expert, first entry, entries) per tile of at most GBM entries.
+template <int K, bool LX = false>
+__device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p, const W* xtab = nullptr, const u32* xlist = nullptr,
+                                           const u32* xtiles = nullptr, u32 adiv = 1) {
     // The activations' halves, the weights' values, per 16-wide step the scales and minima of the
     // weight rows and the activations' sums; the 64 x 65 outputs of the act epilogue after.
     __shared__ u32 smem[GBM * 65 > 3 * GBM * GLD + 6 * 64 ? GBM * 65 : 3 * GBM * GLD + 6 * 64];
@@ -1622,7 +1629,16 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p) {
     float* Xsm = Smn + 128;                      // [2][64]
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     u32 e = 0, r0, nr;
-    if (p.tiles) {
+    const u32* lst = nullptr;
+    const W* wsel = &w_arg;
+    if constexpr (LX) {
+        if (blockIdx.y >= xtiles[0]) return;
+        const u32* d = xtiles + 1 + 3 * blockIdx.y;
+        wsel = xtab + d[0];
+        lst = xlist + d[1];
+        r0 = 0;
+        nr = d[2];
+    } else if (p.tiles) {
         if (blockIdx.y >= *p.ntiles) return;
         Tile tl = p.tiles[blockIdx.y];
         e = tl.e;
@@ -1633,7 +1649,7 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p) {
         if (r0 >= p.rows) return;
         nr = min(GBM, p.rows - r0);
     }
-    const W w = wglob(p.wtab ? p.wtab[e] : w_arg);
+    const W w = wglob(p.wtab ? p.wtab[e] : *wsel);
     const u8* base = w.q + (u64)e * w.es;
     const float* sbase = w.s ? w.s + (u64)e * w.ss : w.s;
     float f = w.f * (w.ef ? w.ef[e] : 1.f);
@@ -1644,6 +1660,7 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p) {
     if (lr < nr) {
         u32 gr = r0 + lr;
         u32 src = p.gidx ? (u32)p.gidx[gr] : gr;
+        if constexpr (LX) src = lst[lr] / adiv;
         xrow = p.x + (u64)src * p.xs;
         if (p.xh) {
             xhr = p.xh + (u64)src * (p.n_in / 2);
@@ -1796,7 +1813,9 @@ __device__ __forceinline__ void gemmi_body(const W& w_arg, const GemmP& p) {
                 u32 rr = wm + 16 * mt + g + 8 * (q >> 1), cc = n0 + wn + 8 * nt + 2 * c4 + (q & 1);
                 if (rr < nr && cc < p.n_out) {
                     float v = acc[mt][nt][q] * f;
-                    float* o = p.y + (u64)(r0 + rr) * p.ys + cc;
+                    u32 orow = r0 + rr;
+                    if constexpr (LX) orow = lst[rr];
+                    float* o = p.y + (u64)orow * p.ys + cc;
                     if (p.mode == 1) v += *o;
                     if (p.mode == 3) v *= p.wrow[r0 + rr];
                     *o = v;
@@ -3213,6 +3232,11 @@ __device__ __forceinline__ void gemmi_any(const W& w, const GemmP& p) {
     else
         gemm_body<K, true>(w, p);
 }
+// (The formats with integers only: the plans take the others' experts token by token.)
+template <int K>
+__device__ __forceinline__ void gemmix_any(const W* tab, const GemmP& p, const u32* list, const u32* tiles, u32 adiv) {
+    if constexpr (int_ok<K>()) gemmi_body<K, true>(tab[0], p, tab, list, tiles, adiv);
+}
 
 // `GGML_ONLY` (the language models' decode and prefill plans, `cuda_decode.rs`): only the matvec
 // and the GEMMs of the kinds asked for.
@@ -3226,6 +3250,9 @@ __device__ __forceinline__ void gemmi_any(const W& w, const GemmP& p) {
     }                                                                                                                                      \
     extern "C" __global__ void __launch_bounds__(128) gemm_##K(W w, GemmP p) { gemm_body<K, false>(w, p); }                  \
     extern "C" __global__ void __launch_bounds__(128) gemmi_##K(W w, GemmP p) { gemmi_any<K>(w, p); }                         \
+    extern "C" __global__ void __launch_bounds__(128) gemmix_##K(const W* tab, GemmP p, const u32* list, const u32* tiles, u32 adiv) { \
+        gemmix_any<K>(tab, p, list, tiles, adiv);                                                                              \
+    }                                                                                                                          \
     extern "C" __global__ void __launch_bounds__(256, 2) gemmh_##K(W w, GemmH p) { gemmh_body<K, 128, 128>(w, p); }                 \
     extern "C" __global__ void __launch_bounds__(256, 3) gemmhm_##K(W w, GemmH p) { gemmh_body<K, 64, 128>(w, p); }                 \
     extern "C" __global__ void __launch_bounds__(256, 3) gemmhx_##K(const W* tab, GemmH p, const u32* list, const u32* tiles, u32 adiv) { \

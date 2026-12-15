@@ -377,6 +377,9 @@ fn qwen4_gguf_multi_token_passes_and_rewinds() {
         eprintln!("no CUDA device: skipped");
         return;
     };
+    // (The precise prompt on the device, for the comparison with the CPU at the end: a routed
+    // model's prefill plans follow the process's prefill GEMM.)
+    oxinfer::kernels::set_prefill_gemm(oxinfer::kernels::PrefillGemm::Exact);
     let dir = oxinfer::engine::resolve_model(path.to_str().unwrap(), None).unwrap();
     let dir = std::path::Path::new(&dir);
     let prompt: Vec<u32> = oxinfer::engine::load_tokenizer(dir)
@@ -451,4 +454,34 @@ fn qwen4_gguf_multi_token_passes_and_rewinds() {
     let (median, worst) = (d[d.len() / 2], d[d.len() - 1]);
     eprintln!("GGUF: logits from the CPU's: median {median:.4}, largest {worst:.4}");
     assert!(median < 0.1, "the device's logits are {median} from the CPU's on the median step");
+
+    // A prompt long enough for a prefill plan, on the precise prompt kernels (asked for above:
+    // the device's default prompt keeps one plane and f16 attention, which is 1 or more from
+    // the CPU here): the logits after it and after 12 steps, against the CPU's.
+    let long: Vec<u32> = prompt.iter().cycle().take(8 * prompt.len()).copied().collect();
+    let run = |m: &QwenModel| {
+        let mut s = m.new_session();
+        let mut ls = vec![m.forward(&mut s, &long)];
+        for &t in &toks[..12] {
+            ls.push(m.forward(&mut s, &[t]));
+        }
+        ls
+    };
+    let (cpu, dev) = (oxinfer::gpu::on_cpu(|| run(&m)), run(&m));
+    let mut d: Vec<f32> = dev
+        .iter()
+        .zip(&cpu)
+        .map(|(a, b)| a.iter().zip(b).fold(0f32, |m, (p, q)| m.max((p - q).abs())))
+        .collect();
+    let after = d[0];
+    d.sort_by(f32::total_cmp);
+    let median = d[d.len() / 2];
+    eprintln!(
+        "GGUF, {} prompt tokens: logits from the CPU's: after the prompt {after:.4}, median {median:.4}",
+        long.len()
+    );
+    assert!(
+        median < 0.1,
+        "after a long prompt the device's logits are {median} from the CPU's on the median step"
+    );
 }
