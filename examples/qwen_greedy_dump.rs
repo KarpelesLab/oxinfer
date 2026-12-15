@@ -2,8 +2,9 @@
 //! `tools/llama_logits_dump.cpp` (same output format, so the two can be compared):
 //!
 //! ```text
-//! qwen_greedy_dump MODEL TEXT|@IDS_FILE N_GEN OUT.bin [--cpu] [--quant q8|q4] [--chunk N] [--ids-out FILE]
+//! qwen_greedy_dump MODEL TEXT|@IDS_FILE N_GEN OUT.bin [--cpu] [--quant q8|q4] [--chunk N] [--ids-out FILE] [--all] [--exact] [--forward]
 //! qwen_greedy_dump --compare A.bin B.bin VOCAB
+//! qwen_greedy_dump --kl REF.bin RUN.bin VOCAB [REF_SKIP [RUN_SKIP]]
 //! ```
 //!
 //! Feeds the prompt (raw text, tokenized without a template, or `@file` of whitespace-separated
@@ -13,6 +14,13 @@
 //! prints the chosen ids; `--ids-out` writes the prompt's token ids (the other tool's
 //! `IDS_FILE`). `--compare` reports, per step, both top tokens and the largest log-probability
 //! difference over the first file's top 10.
+//!
+//! `--all` writes a row for every prompt position (not only the last), `--exact` runs the
+//! accelerator's exact kernels (`oxinfer::gpu::set_exact`). `--kl` compares two files row by row
+//! after skipping `REF_SKIP` / `RUN_SKIP` rows (a run's rows against a float pass over the
+//! prompt and the run's own tokens, written with `--all`): per row the KL divergence of the
+//! run's distribution from the reference's, the largest logit difference, and whether the top
+//! token is the same; then the mean, the median and the largest of each.
 
 use anyhow::{Context, Result};
 use oxinfer::qwen::QwenModel;
@@ -65,12 +73,69 @@ fn compare(a: &str, b: &str, vocab: usize) -> Result<()> {
     Ok(())
 }
 
+/// `--kl`: see the module docs.
+fn kl(a: &[String]) -> Result<()> {
+    let (x, y, vocab) = (read(&a[1])?, read(&a[2])?, a[3].parse::<usize>()?);
+    let skip = |i: usize| a.get(i).map_or(Ok(0), |v| v.parse::<usize>());
+    let (sx, sy) = (skip(4)?, skip(5)?);
+    let lsm = |v: &[f32]| {
+        let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let l = m + v.iter().map(|&t| (t as f64 - m).exp()).sum::<f64>().ln();
+        v.iter().map(|&t| t as f64 - l).collect::<Vec<f64>>()
+    };
+    let (mut kls, mut diffs, mut same) = (Vec::new(), Vec::new(), 0);
+    for (i, (p, q)) in x.chunks_exact(vocab).skip(sx).zip(y.chunks_exact(vocab).skip(sy)).enumerate() {
+        let (lp, lq) = (lsm(p), lsm(q));
+        let k: f64 = lp.iter().zip(&lq).map(|(a, b)| a.exp() * (a - b)).sum();
+        let d = p.iter().zip(q).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let (tp, tq) = (argmax(p), argmax(q));
+        // The reference's margin: its top token over its second.
+        let second = lp
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != tp)
+            .map(|(_, &v)| v)
+            .fold(f64::NEG_INFINITY, f64::max);
+        println!(
+            "{i:4} kl {k:9.3e} dlogit {d:7.4} ref {tp:6} run {tq:6} ref_margin {:7.4}{}",
+            lp[tp] - second,
+            if tp == tq { "" } else { "  TOP DIFFERS" }
+        );
+        same += (tp == tq) as usize;
+        kls.push(k);
+        diffs.push(d as f64);
+    }
+    let stat = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let n = v.len().max(1);
+        (
+            v.iter().sum::<f64>() / n as f64,
+            v.get(n / 2).copied().unwrap_or(0.0),
+            v.last().copied().unwrap_or(0.0),
+        )
+    };
+    let n = kls.len();
+    let over = kls.iter().filter(|&&k| k > 1e-4).count();
+    let ((km, kmed, kmax), (dm, dmed, dmax)) = (stat(&mut kls), stat(&mut diffs));
+    println!(
+        "rows {n} same_top {same} kl_over_1e-4 {over} kl mean {km:.3e} median {kmed:.3e} max {kmax:.3e} dlogit mean {dm:.4} median {dmed:.4} max {dmax:.4}"
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     if a.first().map(String::as_str) == Some("--compare") {
         return compare(&a[1], &a[2], a[3].parse()?);
     }
-    let usage = "usage: qwen_greedy_dump MODEL TEXT|@IDS_FILE N_GEN OUT.bin [--cpu] [--quant q8|q4] [--chunk N] [--ids-out FILE]";
+    if a.first().map(String::as_str) == Some("--kl") {
+        return kl(&a);
+    }
+    if a.iter().any(|x| x == "--exact") {
+        oxinfer::gpu::set_exact(true);
+    }
+    let all = a.iter().any(|x| x == "--all");
+    let usage = "usage: qwen_greedy_dump MODEL TEXT|@IDS_FILE N_GEN OUT.bin [--cpu] [--quant q8|q4] [--chunk N] [--ids-out FILE] [--all] [--exact] [--forward]";
     let (model, text, n_gen, out) = (
         a.first().context(usage)?,
         a.get(1).context(usage)?,
@@ -118,7 +183,21 @@ fn main() -> Result<()> {
         .position(|x| x == "--chunk")
         .and_then(|i| a.get(i + 1))
         .map_or(Ok(usize::MAX), |v| v.parse())?;
+    // `--forward`: the steps through `QwenModel::forward` (the engine's step: on an accelerator
+    // the output head is the device's too).
+    let forward = a.iter().any(|x| x == "--forward");
     for step in 0..=n_gen {
+        if forward && step > 0 {
+            let l = m.forward(&mut sess, &next);
+            rows.extend(l.iter().flat_map(|v| v.to_le_bytes()));
+            if step == n_gen {
+                break;
+            }
+            let t = argmax(&l) as u32;
+            chosen.push(t);
+            next = vec![t];
+            continue;
+        }
         let mut hs = Vec::new();
         for c in next.chunks(chunk.max(1)) {
             // (The prompt as the engine reads it: with the prompt's kernels.)
@@ -127,6 +206,10 @@ fn main() -> Result<()> {
             } else {
                 m.forward_hidden_mm(&mut sess, c, &[])
             };
+        }
+        if all && step == 0 && chunk == usize::MAX && hs.len() > h {
+            let before = m.logits(&hs[..hs.len() - h], hs.len() / h - 1);
+            rows.extend(before.iter().flat_map(|v| v.to_le_bytes()));
         }
         let l = m.logits(&hs[hs.len() - h..], 1);
         rows.extend(l.iter().flat_map(|v| v.to_le_bytes()));
