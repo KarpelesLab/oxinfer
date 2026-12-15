@@ -42,6 +42,9 @@ pub(super) struct Cfg {
     pub backoff: Duration,
     /// How long a hub that did not answer is not asked again when the cache can serve.
     pub down_for: Duration,
+    /// How far apart a part file that may be another program's download in progress is looked at
+    /// twice ([`super::integrity::settle`]).
+    pub settle: Duration,
     pub resolver: Arc<Eyeballs>,
 }
 
@@ -81,6 +84,7 @@ impl Cfg {
             retries: 3,
             backoff: Duration::from_millis(500),
             down_for: Duration::from_secs(60),
+            settle: Duration::from_millis(1500),
             resolver: Arc::new(Eyeballs::system(Duration::from_secs(5), connect, Duration::from_millis(250))),
         }
     }
@@ -550,6 +554,7 @@ mod tests {
             retries: 0,
             backoff: Duration::ZERO,
             down_for: far,
+            settle: far,
             resolver: Arc::new(Eyeballs::system(far, far, far)),
         };
         let t = Instant::now();

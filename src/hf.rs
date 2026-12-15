@@ -5,9 +5,11 @@
 //! are missing or incomplete. Downloads are resumable. Gated repos need `HF_TOKEN`.
 //!
 //! A file under its final name is a finished download: a download in progress lives in
-//! `<name>.rsurlpart`, is checked against the listed size and (for the files whose SHA-256 the
-//! hub lists) content, and is then renamed into place. One process and one thread at a time
-//! download a given file (the `lock` submodule); the others wait and find it whole.
+//! `<name>.rsurlpart`, is checked against the listed size and (for the files a hub lists a sum
+//! of) content, and is then renamed into place. One process and one thread at a time
+//! download a given file (the `lock` submodule); the others wait and find it whole. What was
+//! checked is written down in the repository's folder, and [`verify()`] checks the files that are
+//! there against the hub's sums (the `integrity` submodule).
 //!
 //! Files come from the ATOnline mirror when it carries the repo (`AI/Model:get`, which lists
 //! every file with a download URL), otherwise from huggingface.co; `OXINFER_HUB` overrides.
@@ -26,11 +28,15 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod audit;
+mod integrity;
 mod lock;
 mod net;
 #[cfg(test)]
 mod offline_tests;
 mod token;
+
+pub use integrity::damage_hint;
+use integrity::{Check, Sum};
 
 /// `$OXINFER_CACHE`, else `~/.cache/oxinfer/hub` (on iOS, where `HOME` is the app's sandbox:
 /// `Library/Application Support/oxinfer/hub` in it, which the system does not purge).
@@ -733,6 +739,29 @@ impl Plan {
 /// downloading anything (the few small files that decide which weights are needed, such as a
 /// weight index, are read into memory). Errors for a local path.
 pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
+    with_planned(spec, cache_dir, &|repo, dir, list, names| {
+        Ok(Plan {
+            repo: repo.to_string(),
+            dir: dir.to_path_buf(),
+            files: names
+                .into_iter()
+                .map(|name| {
+                    let size = list.get(&name).and_then(|(s, _)| *s);
+                    let have = std::fs::metadata(dir.join(&name)).map(|m| m.len()).unwrap_or(0);
+                    let have = size.map_or(have, |s| have.min(s));
+                    PlanFile { name, size, have }
+                })
+                .collect(),
+        })
+    })
+}
+
+/// What [`with_planned`] runs: `f(repository, its cache folder, its listing, names)`.
+type Planned<'a, T> = dyn Fn(&str, &Path, &Listing, Vec<String>) -> Result<T> + 'a;
+
+/// Runs `f(repository, its cache folder, its listing, names)` on the files a [`resolve`] of
+/// `spec` would fetch (see [`plan`]); as [`with_listing`], it may run `f` twice.
+fn with_planned<T>(spec: &str, cache_dir: Option<&Path>, f: &Planned<T>) -> Result<T> {
     if Path::new(spec).exists() {
         bail!("{spec}: a local path, nothing to fetch");
     }
@@ -748,7 +777,7 @@ pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
     }
     let repo = crate::ltx::fetch_repo(repo);
     let dir = repo_dir(repo, cache_dir);
-    let files = with_listing(repo, &dir, &|list| {
+    with_listing(repo, &dir, &|list| {
         let names = match &file {
             Some((_, path)) if list.contains_key(path) => vec![path.clone()],
             Some((_, path)) => bail!("{repo}: no file {path}"),
@@ -760,21 +789,225 @@ pub fn plan(spec: &str, cache_dir: Option<&Path>) -> Result<Plan> {
         if let Some(gone) = names.iter().find(|n| is_cached_listing(list) && !list.contains_key(*n)) {
             bail!("{repo}: {gone} is not in the cache");
         }
-        Ok(names
-            .into_iter()
-            .map(|name| {
-                let size = list.get(&name).and_then(|(s, _)| *s);
-                let have = std::fs::metadata(dir.join(&name)).map(|m| m.len()).unwrap_or(0);
-                let have = size.map_or(have, |s| have.min(s));
-                PlanFile { name, size, have }
-            })
-            .collect())
-    })?;
-    Ok(Plan {
-        repo: repo.to_string(),
-        dir,
-        files,
+        f(repo, &dir, list, names)
     })
+}
+
+/// What [`verify()`] found of one file of the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Checked {
+    /// Read and hashed now: it has the sum the hub lists.
+    Ok,
+    /// Verified before (when it was downloaded, or by an earlier check) and not changed since:
+    /// not read again.
+    Recorded,
+    /// It was wrong, was fetched again and is now verified (only with `refetch`).
+    Refetched,
+    /// Not the file the hub lists: another size, or another sum.
+    Wrong,
+    /// No hub gives a sum to check it against (and it has no record): its size is all that is
+    /// known.
+    NoHash,
+    /// Not in the cache: a load fetches it.
+    Missing,
+}
+
+/// One file of a [`Verification`].
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct VerifiedFile {
+    /// The path in the repository.
+    pub name: String,
+    /// Its size in the cache (None when it is not there).
+    pub size: Option<u64>,
+    pub state: Checked,
+    /// What was compared, in words (the line [`verify()`] printed for it).
+    pub note: String,
+}
+
+/// What [`verify()`] found.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Verification {
+    /// The repository (`org/name`).
+    pub repo: String,
+    /// Its folder in the cache.
+    pub dir: PathBuf,
+    /// The files a load would use, in order.
+    pub files: Vec<VerifiedFile>,
+}
+
+impl Verification {
+    /// How many files are in `state`.
+    pub fn count(&self, state: Checked) -> usize {
+        self.files.iter().filter(|f| f.state == state).count()
+    }
+}
+
+/// Checks the files of the cache that a [`resolve`] of `spec` would use (`org/name`,
+/// `org/name:QUANT` or one file, `org/name/path/file`: those of [`plan`]) against the sums the
+/// hub lists, and says of each what it found, on the standard error and in what it returns.
+///
+/// A file with a record of an earlier verification that has not changed since (same size and
+/// modification time) is not read again; any other is read and hashed (SHA-256 for a file kept
+/// in LFS, the git blob id for the others; a file of the mirror against huggingface.co's
+/// listing), with a progress line, and written down when it is right. Nothing is downloaded
+/// and nothing removed unless `refetch` is set: a wrong file is then removed and fetched again,
+/// which also verifies it. A file that is not in the cache is reported and left to the next
+/// load. Offline, or when no hub answers, the records are all there is to go by.
+///
+/// The error is of the listing or of reading a file; wrong files are in the result
+/// ([`Verification::count`] of [`Checked::Wrong`]), not an error.
+pub fn verify(spec: &str, cache_dir: Option<&Path>, refetch: bool) -> Result<Verification> {
+    with_planned(spec, cache_dir, &|repo, dir, list, names| {
+        let cfg = net::cfg();
+        eprintln!(
+            "[verifying {} file{} of {repo} in {}]",
+            names.len(),
+            if names.len() == 1 { "" } else { "s" },
+            dir.display()
+        );
+        let mut files = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            let (listed, src) = list.get(name).with_context(|| format!("{repo}: {name} is not in the listing"))?;
+            let mut f = verify_file(&cfg, repo, dir, name, *listed, src, (i + 1, names.len()))?;
+            if f.state == Checked::Wrong && refetch {
+                if matches!(src, Source::Cached) {
+                    f.note += "; not fetched again: no hub was asked";
+                } else {
+                    eprintln!("  WRONG     {name}: {}; removing it and fetching it again", f.note);
+                    integrity::forget(dir, name);
+                    std::fs::remove_file(dir.join(name)).with_context(|| format!("remove {}", dir.join(name).display()))?;
+                    fetch_file(repo, dir, name, *listed, src, i + 1, names.len())?;
+                    f.size = std::fs::metadata(dir.join(name)).ok().map(|m| m.len());
+                    f.state = Checked::Refetched;
+                    f.note = match integrity::recorded(dir, name) {
+                        Some(s) => format!("fetched again, {} checked", s.kind()),
+                        None => "fetched again, checked by size only".to_string(),
+                    };
+                }
+            }
+            let tag = match f.state {
+                Checked::Ok | Checked::Recorded => "ok",
+                Checked::Refetched => "refetched",
+                Checked::Wrong => "WRONG",
+                Checked::NoHash => "no hash",
+                Checked::Missing => "missing",
+            };
+            eprintln!("  {tag:<9} {name}: {}", f.note);
+            files.push(f);
+        }
+        Ok(Verification {
+            repo: repo.to_string(),
+            dir: dir.to_path_buf(),
+            files,
+        })
+    })
+}
+
+/// [`verify()`] of one file: `listed` and `src` are the listing's, `nth` its place among the files.
+fn verify_file(
+    cfg: &net::Cfg,
+    repo: &str,
+    dir: &Path,
+    name: &str,
+    listed: Option<u64>,
+    src: &Source,
+    nth: (usize, usize),
+) -> Result<VerifiedFile> {
+    use std::io::IsTerminal;
+    let path = dir.join(name);
+    let size = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len());
+    let found = |state, note: String| {
+        Ok(VerifiedFile {
+            name: name.to_string(),
+            size,
+            state,
+            note,
+        })
+    };
+    let Some(have) = size else {
+        return found(Checked::Missing, "not in the cache; a load fetches it".to_string());
+    };
+    if let Some(l) = listed.filter(|l| *l != have) {
+        return found(Checked::Wrong, format!("{have} bytes, the hub lists {l}"));
+    }
+    let (sum, _) = integrity::check_of(cfg, repo, name, Some(have), src);
+    let was = integrity::recorded(dir, name);
+    let sum = match (was, sum) {
+        (Some(w), Some(s)) if w == s => return found(Checked::Recorded, format!("{}, {} verified earlier", human_gb(have), s.kind())),
+        (Some(w), Some(s)) if w.kind() == s.kind() => {
+            return found(
+                Checked::Wrong,
+                format!(
+                    "its {} is {}, the hub now lists {} (another revision of the file)",
+                    s.kind(),
+                    w.hex(),
+                    s.hex()
+                ),
+            );
+        }
+        (Some(w), None) => {
+            return found(
+                Checked::Recorded,
+                format!("{}, {} verified earlier; no hub lists a hash now", human_gb(have), w.kind()),
+            );
+        }
+        (None, None) => {
+            let why = match src {
+                Source::Cached => "no hub was asked",
+                _ => "no hub lists a hash for it",
+            };
+            return found(Checked::NoHash, format!("{}, {why}: only its size is known", human_gb(have)));
+        }
+        (_, Some(s)) => s,
+    };
+    let (t0, tty) = (Instant::now(), std::io::stderr().is_terminal());
+    let label = format!("[{}/{}] {name}", nth.0, nth.1);
+    let mut last = Instant::now();
+    let got = integrity::sum_of_file(&path, &sum, &mut |done, total| {
+        report(&Progress {
+            repo,
+            file: name,
+            index: nth.0,
+            count: nth.1,
+            done,
+            total: Some(total),
+        });
+        // A terminal has a progress line; a log one line every 30 s of a long file.
+        if last.elapsed() >= if tty { Duration::from_millis(200) } else { Duration::from_secs(30) } {
+            last = Instant::now();
+            let line = progress_line(&label, done, Some(total), t0.elapsed().as_secs_f64());
+            if tty {
+                eprint!("\r\x1b[K{line}");
+            } else {
+                eprintln!("{line}");
+            }
+        }
+    })
+    .with_context(|| format!("read {}", path.display()))?;
+    if tty {
+        eprint!("\r\x1b[K");
+    }
+    if got != sum {
+        return found(
+            Checked::Wrong,
+            format!("its {} is {}, the hub lists {}", sum.kind(), got.hex(), sum.hex()),
+        );
+    }
+    // (Not written down in a cache that cannot be written to: it is hashed again next time.)
+    let _ = integrity::record(dir, name, &sum);
+    let secs = t0.elapsed().as_secs_f64().max(1e-3);
+    found(
+        Checked::Ok,
+        format!(
+            "{}, {} checked in {secs:.0}s ({:.0} MB/s)",
+            human_gb(have),
+            sum.kind(),
+            have as f64 / secs / 1e6
+        ),
+    )
 }
 
 /// The files a fetch of `repo` (of its `quant` file for `org/name:QUANT`) into `dir` takes from
@@ -919,6 +1152,7 @@ pub(crate) fn with_test_hubs<T>(hf: std::net::SocketAddr, mirror: std::net::Sock
         retries: 1,
         backoff: Duration::from_millis(10),
         down_for: Duration::from_secs(600),
+        settle: Duration::from_millis(40),
         resolver: std::sync::Arc::new(net::Eyeballs::system(long, long, Duration::from_millis(50))),
     };
     net::with_cfg(cfg, f)
@@ -961,6 +1195,10 @@ struct Sibling {
     /// What the hub knows of a file kept in LFS (the weights).
     #[serde(default)]
     lfs: Option<Lfs>,
+    /// The id of the file as a git blob (asked for with `blobs=true`): of its content for a
+    /// file kept in git, of the LFS pointer for a file kept in LFS.
+    #[serde(default, rename = "blobId")]
+    blob_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -972,15 +1210,18 @@ struct Lfs {
 
 /// The 32 bytes of a SHA-256 given as 64 hex digits; None for anything else.
 fn sha256_of_hex(hex: &str) -> Option<[u8; 32]> {
-    let hex = hex.as_bytes();
-    if hex.len() != 64 || !hex.iter().all(u8::is_ascii_hexdigit) {
-        return None;
+    integrity::unhex(hex)
+}
+
+impl Sibling {
+    /// What the listing says of the file's content: the SHA-256 of a file kept in LFS, the git
+    /// blob id of any other.
+    fn sum(&self) -> Option<Sum> {
+        match &self.lfs {
+            Some(l) => sha256_of_hex(&l.sha256).map(Sum::Sha256),
+            None => self.blob_id.as_deref().and_then(integrity::unhex).map(Sum::GitSha1),
+        }
     }
-    let mut out = [0u8; 32];
-    for (o, pair) in out.iter_mut().zip(hex.chunks(2)) {
-        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
 }
 
 #[derive(Deserialize)]
@@ -1003,9 +1244,10 @@ const SMALL_FILES: [&str; 9] = [
 
 /// Where a repository file comes from.
 enum Source {
-    /// A URL, with the SHA-256 of the content when the hub's listing gives it (huggingface.co
-    /// does for the files it keeps in LFS): a download is checked against it.
-    Url(String, Option<[u8; 32]>),
+    /// A URL, with what the content is checked against, when anything: the sum huggingface.co's
+    /// listing gives (the SHA-256 of a file kept in LFS, the git blob id of any other), or for
+    /// a file of the mirror, whose listing has none, that listing looked up ([`Check::Hub`]).
+    Url(String, Option<Check>),
     /// Small files the mirror inlines as `data:` URLs.
     Inline(Vec<u8>),
     /// A file of the cache's own listing ([`cached_listing`]): on disk, with nowhere to fetch it
@@ -1069,7 +1311,7 @@ fn list_mirror(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Option<Lis
                     .with_context(|| format!("{}: unsupported data URL", f.filename))?;
                 Source::Inline(crate::b64::decode(b64).with_context(|| format!("{}: bad base64", f.filename))?)
             }
-            None => Source::Url(f.url, None),
+            None => Source::Url(f.url, Some(Check::Hub)),
         };
         out.insert(f.filename, (f.size.parse().ok(), src));
     }
@@ -1095,8 +1337,8 @@ fn list_hf(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Listing> {
         .into_iter()
         .map(|s| {
             let url = format!("{hf}/{repo}/resolve/main/{}", url_path(&s.rfilename));
-            let sha = s.lfs.as_ref().and_then(|l| sha256_of_hex(&l.sha256));
-            (s.rfilename, (s.size, Source::Url(url, sha)))
+            let sum = s.sum().map(Check::Sum);
+            (s.rfilename, (s.size, Source::Url(url, sum)))
         })
         .collect())
 }
@@ -1182,7 +1424,7 @@ fn cached_listing(dir: &Path) -> Listing {
                 if name != lock::DIR {
                     walk(&e.path(), &format!("{name}/"), out);
                 }
-            } else if md.len() > 0 && !name.ends_with(".rsurlpart") && name != DRAFT_NOTES {
+            } else if md.len() > 0 && !name.ends_with(".rsurlpart") && name != DRAFT_NOTES && name != integrity::RECORDS {
                 out.insert(name, (Some(md.len()), Source::Cached));
             }
         }
@@ -1682,13 +1924,16 @@ fn progress_line(label: &str, done: u64, total: Option<u64>, secs: f64) -> Strin
 /// Fetches file `name` of `repo` into the cache folder `dir`, unless it is there already.
 ///
 /// A file under its final name with the listed size (any size when the listing gives none) is
-/// taken as whole: nothing but a finished download or an atomic write puts one there. Otherwise
-/// this takes the file's lock ([`lock::hold`]), so that one process and one thread at a time
-/// download it: whoever comes second waits, says so once, and finds the file whole when the
-/// first is done (or carries on from the first one's `.rsurlpart` if that one failed or was
-/// killed). The download itself is rsurl's: a single stream into `<name>.rsurlpart`, resumed
-/// from the state kept at the end of that file, checked against the size and, when the listing
-/// gives one, the SHA-256, and only then renamed to the final name.
+/// taken as whole: nothing but a finished download or an atomic write puts one there. One that
+/// has no record of its content is looked at first ([`integrity::accept`]: a file of zeros is an
+/// error). Otherwise this takes the file's lock ([`lock::hold`]), so that one process and one
+/// thread at a time download it: whoever comes second waits, says so once, and finds the file
+/// whole when the first is done (or carries on from the first one's `.rsurlpart` if that one
+/// failed or was killed). The download itself is rsurl's: a single stream into
+/// `<name>.rsurlpart`, resumed from the state kept at the end of that file, checked against the
+/// size and, when a hub lists one, the sum of the content ([`integrity::check_of`]), and only then
+/// renamed to the final name; a file that was checked is written down as verified
+/// ([`integrity::record`]).
 fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &Source, index: usize, count: usize) -> Result<()> {
     use std::io::IsTerminal;
     let path = dir.join(name);
@@ -1711,9 +1956,13 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
             .map(|md| md.len())
             .filter(|&n| n > 0 && expected.is_none_or(|s| s == n))
     };
-    if let Some(n) = whole() {
+    let there = |n: u64| -> Result<()> {
+        integrity::accept(repo, dir, name)?;
         progress(n, Some(n));
-        return Ok(());
+        Ok(())
+    };
+    if let Some(n) = whole() {
+        return there(n);
     }
     match src {
         Source::Cached => bail!("{repo}/{name}: not whole in the cache"),
@@ -1729,24 +1978,53 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
     })?;
     // Whoever held the lock may have fetched it.
     if let Some(n) = whole() {
-        progress(n, Some(n));
-        return Ok(());
+        return there(n);
     }
-    let (url, sha256) = match src {
-        Source::Inline(b) => {
-            lock::write_atomic(dir, name, b)?;
-            progress(b.len() as u64, Some(b.len() as u64));
-            return Ok(());
-        }
-        Source::Cached => bail!("{repo}/{name}: not whole in the cache"),
-        Source::Url(u, sha) => (u.as_str(), *sha),
-    };
     let cfg = net::cfg();
+    if matches!(src, Source::Url(..)) {
+        // A part file that grows while this holds the lock: a program without the lock.
+        integrity::settle(&part_file(&path), cfg.settle, &mut |first| {
+            if first {
+                eprintln!(
+                    "[waiting for another program that downloads {repo}/{name} without the lock (an older oxinfer?): its part file is being written]"
+                );
+            }
+            progress(0, expected);
+        });
+        if let Some(n) = whole() {
+            return there(n);
+        }
+    }
+    let (sum, at_hub) = integrity::check_of(&cfg, repo, name, expected, src);
+    // The file is replaced: what was known of the old one is not known of the new.
+    integrity::forget(dir, name);
+    let url = match src {
+        Source::Inline(b) => match sum {
+            Some(s) if integrity::sum_of_bytes(b, &s) != s => {
+                eprintln!(
+                    "note: {repo}/{name} as the mirror sends it does not have the {} that {} lists; fetching it there",
+                    s.kind(),
+                    cfg.hf
+                );
+                at_hub.as_deref().with_context(|| format!("{repo}/{name}: no URL on {}", cfg.hf))?
+            }
+            _ => {
+                lock::write_atomic(dir, name, b)?;
+                if let Some(s) = sum {
+                    let _ = integrity::record(dir, name, &s);
+                }
+                progress(b.len() as u64, Some(b.len() as u64));
+                return Ok(());
+            }
+        },
+        Source::Cached => bail!("{repo}/{name}: not whole in the cache"),
+        Source::Url(u, _) => u.as_str(),
+    };
     progress(0, expected);
     let t0 = Instant::now();
     let label = format!("[{index}/{count}] {name}");
     let tty = std::io::stderr().is_terminal();
-    let options = || {
+    let options = |sha256: Option<[u8; 32]>| {
         let (prepo, pname, plabel) = (repo.to_string(), name.to_string(), label.clone());
         let t0 = Instant::now();
         let mut last = Instant::now();
@@ -1808,31 +2086,66 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
         "[fetching {repo}/{name}{}]",
         expected.map(|s| format!(" ({})", human_gb(s))).unwrap_or_default()
     );
-    let request = net::request(&cfg, url, cfg.is_hf(url))?;
-    let download = || request.clone().download_resumable(&path, options()).map_err(anyhow::Error::new);
-    let mut out = download();
+    // One download from `url`, checked: an error that is `not_the_content` when what came does
+    // not have the sum, and nothing of it is then kept.
+    let download = |url: &str| -> Result<rsurl::DownloadOutcome> {
+        let request = net::request(&cfg, url, cfg.is_hf(url))?;
+        match sum {
+            // rsurl checks a SHA-256 itself; any other sum is checked here, on a download made
+            // beside the lock file (the one place of this folder that is not the repository's)
+            // and given its final name after.
+            Some(s @ Sum::GitSha1(_)) => {
+                let stage = lock::stage(dir, name);
+                let out = request.download_resumable(&stage, options(None))?;
+                let got = integrity::sum_of_file(&stage, &s, &mut |_, _| {}).with_context(|| format!("read {}", stage.display()))?;
+                if got != s {
+                    let _ = std::fs::remove_file(&stage);
+                    return Err(anyhow::Error::new(OtherContent));
+                }
+                std::fs::rename(&stage, &path).with_context(|| format!("write {}", path.display()))?;
+                // (What an interrupted download left under the final name's part file.)
+                let _ = std::fs::remove_file(part_file(&path));
+                Ok(out)
+            }
+            Some(Sum::Sha256(h)) => Ok(request.download_resumable(&path, options(Some(h)))?),
+            None => Ok(request.download_resumable(&path, options(None))?),
+        }
+    };
+    let mut from = url;
+    let mut out = download(from);
     if out.as_ref().is_err_and(not_the_content) {
         // What was on disk is gone: a part file from an earlier run that held something else
         // (two downloads at once before they were locked, a damaged disk) is the usual cause,
-        // and a download from the first byte the cure. A second mismatch is the hub's.
+        // and a download from the first byte the cure. A file of the mirror may also be another
+        // revision than the one huggingface.co lists: it is fetched there. A second mismatch is
+        // the hub's.
         if tty {
             eprint!("\r\x1b[K");
         }
-        eprintln!("note: {repo}/{name} did not have the sha256 the hub lists; removed, fetching it again from the start");
-        out = download();
+        let what = sum.map_or("sum", |s| s.kind());
+        match &at_hub {
+            Some(hub) if hub.as_str() != from => {
+                eprintln!(
+                    "note: {repo}/{name} did not have the {what} that {} lists; removed, fetching it there",
+                    cfg.hf
+                );
+                from = hub.as_str();
+            }
+            _ => eprintln!("note: {repo}/{name} did not have the {what} the hub lists; removed, fetching it again from the start"),
+        }
+        out = download(from);
     }
     let out = out.map_err(|e| match e.downcast_ref::<rsurl::Error>() {
         // The hub lists a gated repository to anyone and refuses its files.
         Some(rsurl::Error::Status {
             code: code @ (401 | 403), ..
-        }) if cfg.is_hf(url) => {
+        }) if cfg.is_hf(from) => {
             anyhow!("download {}", token::denied(&format!("{repo}/{name}"), *code))
         }
         _ if not_the_content(&e) => anyhow!(
-            "download {repo}/{name}: twice the content did not have the sha256 the hub lists for it ({}); nothing was kept",
-            sha256
-                .map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>())
-                .unwrap_or_default()
+            "download {repo}/{name}: twice the content did not have the {} the hub lists for it ({}); nothing was kept",
+            sum.map_or("sum", |s| s.kind()),
+            sum.map(|s| s.hex()).unwrap_or_default()
         ),
         _ => anyhow!("download {repo}/{name}: {e:#}"),
     })?;
@@ -1850,24 +2163,55 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
         } else {
             String::new()
         },
-        if sha256.is_some() { ", sha256 checked" } else { "" }
+        sum.map(|s| format!(", {} checked", s.kind())).unwrap_or_default()
     );
     if let (Some(exp), Ok(md)) = (expected, std::fs::metadata(&path))
         && md.len() != exp
     {
         bail!("{}: size {} after download, expected {exp}", path.display(), md.len());
     }
+    if let Some(s) = sum {
+        // (A cache that cannot be written to any more keeps the file and has no record.)
+        let _ = integrity::record(dir, name, &s);
+    }
     Ok(())
+}
+
+/// The file a download of `path` is written to until it is whole (rsurl's name for it).
+fn part_file(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_os_string();
+    p.push(".rsurlpart");
+    PathBuf::from(p)
 }
 
 /// From this size on, the check of a download's SHA-256 is announced (it reads the file back:
 /// seconds per gigabyte).
 const VERIFY_NOTE: u64 = 256 << 20;
 
-/// Whether a download failed because the finished file did not have the expected SHA-256
-/// (rsurl then removes the part file).
+/// The error of a download whose content did not have the sum it was checked against here (a
+/// git blob id; see [`not_the_content`]).
+#[derive(Debug)]
+struct OtherContent;
+
+impl std::fmt::Display for OtherContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the downloaded file does not have the listed sum")
+    }
+}
+
+impl std::error::Error for OtherContent {}
+
+/// Whether a download failed because the finished file did not have the expected sum (nothing
+/// of it is then left).
+///
+/// rsurl (0.1.20 to 0.1.23, the latest) has no error of its own for a SHA-256 that does not
+/// match: it is `Error::BadResponse` with this text, which is all there is to tell it by. The
+/// test `a_download_with_other_content_is_not_kept` fails when an update of rsurl changes the
+/// text (the second fetch it counts is not made); a variant of its own in rsurl would replace
+/// the comparison.
 fn not_the_content(e: &anyhow::Error) -> bool {
-    matches!(e.downcast_ref::<rsurl::Error>(), Some(rsurl::Error::BadResponse(m)) if m.contains("SHA-256 verification"))
+    e.is::<OtherContent>()
+        || matches!(e.downcast_ref::<rsurl::Error>(), Some(rsurl::Error::BadResponse(m)) if m.contains("SHA-256 verification"))
 }
 
 #[cfg(test)]

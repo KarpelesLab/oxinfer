@@ -87,6 +87,7 @@ fn cfg(hf: SocketAddr, mirror: SocketAddr, hub: Hub) -> Cfg {
         retries: 2,
         backoff: Duration::from_millis(10),
         down_for: Duration::from_secs(600),
+        settle: Duration::from_millis(40),
         resolver: Arc::new(Eyeballs::system(STALL, STALL, Duration::from_millis(50))),
     }
 }
@@ -785,3 +786,5 @@ fn sha256_of_a_listing() {
         assert_eq!(sha256_of_hex(bad), None, "{bad}");
     }
 }
+
+mod integrity_tests;

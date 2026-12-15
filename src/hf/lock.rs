@@ -59,6 +59,13 @@ pub(super) fn path(dir: &Path, name: &str) -> PathBuf {
     dir.join(DIR).join(format!("{}.lock", flat(name)))
 }
 
+/// Where a download of `name` that is checked before it gets its final name is made: a file of
+/// the folder of the locks (the same file system), one per name, so that an interrupted one is
+/// carried on from. Whoever writes it holds the lock of `name`.
+pub(super) fn stage(dir: &Path, name: &str) -> PathBuf {
+    dir.join(DIR).join(format!("{}.fetch", flat(name)))
+}
+
 /// Takes the lock of file `name` of the cache folder `dir`, waiting for whoever holds it.
 /// `wait(first)` is called when the wait starts (`first`) and then every [`POLL`]; it may
 /// unwind to give up. A file system without locks (some network mounts) is said once and
