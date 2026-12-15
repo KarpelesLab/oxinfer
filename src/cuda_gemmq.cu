@@ -698,3 +698,34 @@ extern "C" __global__ void __launch_bounds__(256) dq8_t(const float* x, u32 n, u
         if (top >= 0x7f800000u) *flag = 1u;
     }
 }
+
+// `dq8_t` in `np` planes (the CPU's `ActPlanes`: plane 0 the rounding above, each further one the
+// residual x - d q of the planes before it rounded the same way, with scales of its own; three
+// planes carry a float's bits). Plane p's bytes are `qs` bytes after plane p - 1's and its
+// blocks' (d, d sum q) `ds` pairs after: every plane is a set of rows as `dq8_t` writes them, so
+// the int8 GEMMs and matvecs take a plane as they take x, and the planes' products add up to
+// the product with x. `flag` may be null (the matvecs' rows: nothing declines a step there).
+extern "C" __global__ void __launch_bounds__(256) dq8_p(const float* x, u32 n, u32 xs, u8* xq, float2* xd, u32* flag, u32 np, u64 qs,
+                                                        u64 ds) {
+    const float* r = x + (u64)blockIdx.y * xs;
+    u32 lane = threadIdx.x & 31, nb = n / 32;
+    u32 b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b >= nb) return;
+    float v = r[32 * b + lane];
+    u32 top = __reduce_max_sync(0xffffffffu, __float_as_uint(v) & 0x7fffffffu);
+    if (flag && lane == 0 && top >= 0x7f800000u) *flag = 1u;
+    for (u32 p = 0; p < np; p++) {
+        float amax = warp_max(fabsf(v));
+        float inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+        int q = (int)roundf(__fmul_rn(v, inv));
+        int s = __reduce_add_sync(0xffffffffu, q);
+        u32 by = (u32)(q & 255) << (8 * (lane & 3));
+        by |= __shfl_xor_sync(0xffffffffu, by, 1);
+        by |= __shfl_xor_sync(0xffffffffu, by, 2);
+        if ((lane & 3) == 0) ((u32*)(xq + p * qs + (u64)blockIdx.y * n + 32 * b))[lane >> 2] = by;
+        float d = __fdiv_rn(amax, 127.f);
+        if (lane == 0) xd[p * ds + (u64)blockIdx.y * nb + b] = make_float2(d, __fmul_rn(d, (float)s));
+        // (Not fused: the residual of the value the plane stands for, d q rounded to f32.)
+        v = __fsub_rn(v, __fmul_rn(d, (float)q));
+    }
+}

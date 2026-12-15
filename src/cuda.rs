@@ -141,6 +141,13 @@ pub(crate) fn gemm_i8() -> bool {
     use crate::kernels::PrefillGemm::*;
     gemm_i8_env().unwrap_or_else(|| !matches!(crate::kernels::prefill_gemm(), Exact | F32 | Sme))
 }
+/// [`gemm_i8`] for a plan whose int8 rows have `planes` planes (`cuda_decode.rs`): with more
+/// than one the int8 GEMM is the plan's near-exact one (the f16 GEMM rounds the weights'
+/// values too), so it stays whatever the CPU's prompt GEMM is; `OXINFER_CUDA_GEMM_I8=0` still
+/// turns it off.
+pub(crate) fn gemm_i8_planes(planes: usize) -> bool {
+    if planes > 1 { gemm_i8_env().unwrap_or(true) } else { gemm_i8() }
+}
 fn gemm_i8_env() -> Option<bool> {
     static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_GEMM_I8").ok().map(|v| v != "0"))
@@ -852,6 +859,24 @@ struct GgKernels {
     /// `dq8_t`: `dq8_x` that also sets a flag when a value is not finite (the int8 GEMM's
     /// input; null with `gemmq`).
     pub(crate) dq8_t: *mut c_void,
+    /// `dq8_p`: `dq8_t` in several planes (plane 0 its rows, each further one the residual of
+    /// those before it, rounded the same way); null with `gemmq`.
+    pub(crate) dq8_p: *mut c_void,
+    /// `mvqs_K`, `mvqps_K`, `mvq3s_K`: `mvq_K`, `mvqp_K` and `mvq3_K` over rows rounded in
+    /// several planes (`dq8_p`), a block of the weights unpacked once for a row's planes and
+    /// a block's products over the planes added; a grid row per token. Null where `mvq` is.
+    pub(crate) mvqs: *mut c_void,
+    pub(crate) mvqps: *mut c_void,
+    pub(crate) mvq3s: *mut c_void,
+    /// `mvqst_K`, `mvqpst_K`, `mvq3st_K`: the same over up to `MVQT` tokens in one sweep of the
+    /// weights (as `mvqt_K` beside `mvq_K`), each token its `mvqs_K` bits.
+    pub(crate) mvqst: *mut c_void,
+    pub(crate) mvqpst: *mut c_void,
+    pub(crate) mvq3st: *mut c_void,
+    /// `mvxqp_K` / `mvxsqp_K`: `mvxq_K` / `mvxsq_K` over rows in several planes. Null where
+    /// they are.
+    pub(crate) mvxqp: *mut c_void,
+    pub(crate) mvxsqp: *mut c_void,
     /// `mvx_K` / `mvxs_K`: the routed experts of a decode plan over a table of the experts'
     /// matrices (the gate / up pair with its activation, the weighted down sum; null when the
     /// module has none).
@@ -1846,6 +1871,21 @@ impl CudaBackend {
                     mvq3t: q8.then(|| get(format!("mvq3t_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     dq8_x: get("dq8_x".to_string())?,
                     dq8_t: get("dq8_t".to_string()).unwrap_or(std::ptr::null_mut()),
+                    dq8_p: get("dq8_p".to_string()).unwrap_or(std::ptr::null_mut()),
+                    mvqs: q8.then(|| get(format!("mvqs_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    mvqps: q8.then(|| get(format!("mvqps_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    mvq3s: q8.then(|| get(format!("mvq3s_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    mvqst: q8.then(|| get(format!("mvqst_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    mvqpst: q8.then(|| get(format!("mvqpst_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    mvq3st: q8.then(|| get(format!("mvq3st_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    mvxqp: mvxq_kind(id)
+                        .then(|| get(format!("mvxqp_{id}")))
+                        .flatten()
+                        .unwrap_or(std::ptr::null_mut()),
+                    mvxsqp: mvxq_kind(id)
+                        .then(|| get(format!("mvxsqp_{id}")))
+                        .flatten()
+                        .unwrap_or(std::ptr::null_mut()),
                     mvx: get(format!("mvx_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvxs: get(format!("mvxs_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvxg: get(format!("mvxg_{id}")).unwrap_or(std::ptr::null_mut()),
@@ -4841,7 +4881,7 @@ mod tests {
             let (mut dout, mut dmsk) = (0u64, 0u64);
             assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dout, t * nh * d * 4) }, 0);
             assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dmsk, t * mw as usize * 4) }, 0);
-            let (fm, f) = (be.func("dqsa_mask_t").unwrap(), be.func(&format!("dfattns_{d}")).unwrap());
+            let fm = be.func("dqsa_mask_t").unwrap();
             let scale = 1.0 / (d as f32).sqrt();
             let p = Dap {
                 nh: nh as u32,
@@ -4865,57 +4905,62 @@ mod tests {
                 &mw as *const _ as *mut c_void,
             ];
             assert!(be.launch(fm, (tt, 1), 256, &mut margs));
-            let mut args = [
-                &dq as *const _ as *mut c_void,
-                &dk as *const _ as *mut c_void,
-                &dv as *const _ as *mut c_void,
-                &dout as *const _ as *mut c_void,
-                &dg as *const _ as *mut c_void,
-                &dsp as *const _ as *mut c_void,
-                &p as *const _ as *mut c_void,
-                &tt as *const _ as *mut c_void,
-                &qsu as *const _ as *mut c_void,
-                &os as *const _ as *mut c_void,
-                &gsu as *const _ as *mut c_void,
-                &dmsk as *const _ as *mut c_void,
-                &mw as *const _ as *mut c_void,
-                &rsh as *const _ as *mut c_void,
-            ];
-            assert!(be.launch(f, (tt.div_ceil(64), nh as u32), 128, &mut args));
-            let mut out = vec![0f32; t * nh * d];
-            assert_eq!(
-                unsafe { be.cu.cuMemcpyDtoH_v2(out.as_mut_ptr() as *mut c_void, dout, out.len() * 4) },
-                0
-            );
-            let mut worst = 0f64;
-            for (j, keys) in seen.iter().enumerate() {
-                for h in 0..nh {
-                    let kvh = h / (nh / nkv);
-                    let qr = &q[j * qs + h * d..j * qs + (h + 1) * d];
-                    let sc: Vec<f64> = keys
-                        .iter()
-                        .map(|&kp| {
-                            let kr = &k[(kp * nkv + kvh) * d..(kp * nkv + kvh + 1) * d];
-                            qr.iter().zip(kr).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() * scale as f64
-                        })
-                        .collect();
-                    let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                    let e: Vec<f64> = sc.iter().map(|s| (s - m).exp()).collect();
-                    let l: f64 = e.iter().sum();
-                    for i in 0..d {
-                        let mut r: f64 = keys
+            // f16 operands, as `prefill_flash_attention_matches_definition`; then the split
+            // kernel (two f16 halves an operand: the plans of a graph with planes), which is
+            // held to f32's rounding.
+            for (name, tol) in [("dfattns", 1e-3), ("dfattnxs", 2e-6)] {
+                let f = be.func(&format!("{name}_{d}")).unwrap();
+                let mut args = [
+                    &dq as *const _ as *mut c_void,
+                    &dk as *const _ as *mut c_void,
+                    &dv as *const _ as *mut c_void,
+                    &dout as *const _ as *mut c_void,
+                    &dg as *const _ as *mut c_void,
+                    &dsp as *const _ as *mut c_void,
+                    &p as *const _ as *mut c_void,
+                    &tt as *const _ as *mut c_void,
+                    &qsu as *const _ as *mut c_void,
+                    &os as *const _ as *mut c_void,
+                    &gsu as *const _ as *mut c_void,
+                    &dmsk as *const _ as *mut c_void,
+                    &mw as *const _ as *mut c_void,
+                    &rsh as *const _ as *mut c_void,
+                ];
+                assert!(be.launch(f, (tt.div_ceil(64), nh as u32), 128, &mut args));
+                let mut out = vec![0f32; t * nh * d];
+                assert_eq!(
+                    unsafe { be.cu.cuMemcpyDtoH_v2(out.as_mut_ptr() as *mut c_void, dout, out.len() * 4) },
+                    0
+                );
+                let mut worst = 0f64;
+                for (j, keys) in seen.iter().enumerate() {
+                    for h in 0..nh {
+                        let kvh = h / (nh / nkv);
+                        let qr = &q[j * qs + h * d..j * qs + (h + 1) * d];
+                        let sc: Vec<f64> = keys
                             .iter()
-                            .zip(&e)
-                            .map(|(&kp, w)| w * v[(kp * nkv + kvh) * d + i] as f64)
-                            .sum::<f64>()
-                            / l;
-                        r /= 1.0 + (-(gate[j * gs + h * d + i] as f64)).exp();
-                        worst = worst.max((out[j * nh * d + h * d + i] as f64 - r).abs());
+                            .map(|&kp| {
+                                let kr = &k[(kp * nkv + kvh) * d..(kp * nkv + kvh + 1) * d];
+                                qr.iter().zip(kr).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() * scale as f64
+                            })
+                            .collect();
+                        let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                        let e: Vec<f64> = sc.iter().map(|s| (s - m).exp()).collect();
+                        let l: f64 = e.iter().sum();
+                        for i in 0..d {
+                            let mut r: f64 = keys
+                                .iter()
+                                .zip(&e)
+                                .map(|(&kp, w)| w * v[(kp * nkv + kvh) * d + i] as f64)
+                                .sum::<f64>()
+                                / l;
+                            r /= 1.0 + (-(gate[j * gs + h * d + i] as f64)).exp();
+                            worst = worst.max((out[j * nh * d + h * d + i] as f64 - r).abs());
+                        }
                     }
                 }
+                assert!(worst < tol, "{name}_{d} heads {nh}/{nkv}: error {worst:.2e}");
             }
-            // f16 operands, as `prefill_flash_attention_matches_definition`.
-            assert!(worst < 1e-3, "dfattns_{d} heads {nh}/{nkv}: error {worst:.2e}");
             for ptr in [dk, dv, dq, dg, dsp, dsel, dout, dmsk] {
                 unsafe { be.cu.cuMemFree_v2(ptr) };
             }
@@ -5216,6 +5261,73 @@ mod tests {
                             ps = ps.max(o.abs());
                         }
                         assert!(worst <= 2e-5 * ps, "{what} (pair, gelu {gelu}): {worst:e} of {ps:e}");
+                    }
+                }
+                // In three planes (`dq8_p`, a GEMM per plane, the first storing and the others
+                // adding: the plans of a graph with `act_planes`): the product with x itself,
+                // against the definition in f64.
+                {
+                    let np = 3u32;
+                    let (mut xq3, mut xd3) = (0u64, 0u64);
+                    assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xq3, np as usize * t * n_in) }, 0);
+                    assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xd3, np as usize * t * nb * 8) }, 0);
+                    let (qs, ds) = ((t * n_in) as u64, (t * nb) as u64);
+                    let mut a = [
+                        &dx as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &xq3 as *const _ as *mut c_void,
+                        &xd3 as *const _ as *mut c_void,
+                        &stw as *const _ as *mut c_void,
+                        &np as *const _ as *mut c_void,
+                        &qs as *const _ as *mut c_void,
+                        &ds as *const _ as *mut c_void,
+                    ];
+                    assert!(be.launch(k.dq8_p, ((ni / 32).div_ceil(8), tt), 256, &mut a));
+                    let mut wf = vec![0f32; n_out * n_in];
+                    m.dequantize_rows(0, n_out, &mut wf);
+                    let def: Vec<f64> = (0..t * n_out)
+                        .map(|i| {
+                            let (r, o) = (i / n_out, i % n_out);
+                            (0..n_in).map(|c| x[r * n_in + c] as f64 * wf[o * n_in + c] as f64).sum()
+                        })
+                        .collect();
+                    let scale = def.iter().fold(0f64, |m, v| m.max(v.abs()));
+                    for tile in 0..GEMMQ_TILES.len() {
+                        let (f, g, threads, shm) = gemmq_launch_on(&k, false, tile, no, tt, ni).unwrap();
+                        for pl in 0..np {
+                            let pq = GemmQ {
+                                xq: xq3 + pl as u64 * qs,
+                                xd: xd3 + 8 * pl as u64 * ds,
+                                y: dy,
+                                st: stw + 4,
+                                flag: stw,
+                                n_in: ni,
+                                n_out: no,
+                                rows: tt,
+                                ys: no,
+                                mode: (pl > 0) as u32,
+                                seq: gemmq_seq(),
+                            };
+                            let mut a = [
+                                &w as *const _ as *mut c_void,
+                                &pq as *const _ as *mut c_void,
+                                &fix as *const _ as *mut c_void,
+                            ];
+                            assert!(be.launch_shm(f, (g, 1, 1), threads, shm, &mut a));
+                        }
+                        sync();
+                        let mut y = vec![0f32; t * n_out];
+                        assert!(be.dtoh(&mut y, dy));
+                        let worst = def.iter().zip(&y).fold(0f64, |m, (a, &b)| m.max((a - b as f64).abs()));
+                        assert!(
+                            worst <= 2e-6 * scale,
+                            "{kind} {n_out} x {n_in} over {t} rows, three planes, tile {tile}: {worst:e} of {scale:e}"
+                        );
+                    }
+                    unsafe {
+                        be.cu.cuMemFree_v2(xq3);
+                        be.cu.cuMemFree_v2(xd3);
                     }
                 }
                 let mut flag = [0f32; 1];
@@ -5959,6 +6071,42 @@ mod tests {
                 r1.iter().zip(&rm).all(|(a, b)| a.to_bits() == b.to_bits()),
                 "{kg} / {kd}: the multi-token plan's steps are not the single-token steps' bits"
             );
+            if i8 {
+                // A graph with three planes (`Graph::act_planes`): the int8 kernels over x and
+                // the activations in planes (`mvxqp_K`, `mvxsqp_K`, `mvqs_K`; the prefill plan's
+                // grouped GEMMs once per plane) give the definition as the f32 kernels do.
+                drop((one, multi, pf, fast));
+                g.act_planes = 3;
+                let one = decode::with_pf_exact(false, || be.build_plan(&g, 1)).expect("single-token plan, planes");
+                let multi = decode::with_pf_exact(false, || be.build_plan(&g, 8)).expect("multi-token plan, planes");
+                let fast = decode::with_pf_exact(false, || be.build_plan_pf(&g, 2048)).expect("fast prefill plan, planes");
+                assert!(
+                    decode::with_pf_exact(false, || be.build_plan_fast(&g, 8)).is_none(),
+                    "a fast multi-token plan with planes"
+                );
+                let p1 = run(&one, &vec![1; n]);
+                assert!(
+                    p1.iter().zip(&r1).any(|(a, b)| a.to_bits() != b.to_bits()),
+                    "{kg} / {kd}: three planes gave one plane's bits"
+                );
+                // (The formats without the int8 GEMM keep the f16 grouped GEMMs in a prefill plan.)
+                let gq = [kg, kd].iter().all(|&f| be.gg_kernels(f).is_some_and(|k| !k.gemmqx.is_null()));
+                for (what, got, tol) in [
+                    ("single-token", &p1, 1e-4f32),
+                    ("fast prefill", &run(&fast, &[21, 40]), if gq { 1e-4 } else { 2e-3 }),
+                ] {
+                    let worst = want.iter().zip(got.iter()).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+                    assert!(
+                        worst <= tol * scale,
+                        "{kg} / {kd} (fused {fused}), three planes: {what} plan differs from the definition by {worst:.2e} (largest {scale:.2e})"
+                    );
+                }
+                let pm = run(&multi, &[8, 8, 5, 8, 8, 8, 8, 8]);
+                assert!(
+                    p1.iter().zip(&pm).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{kg} / {kd}: with planes the multi-token plan's steps are not the single-token steps' bits"
+                );
+            }
         }
     }
 

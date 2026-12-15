@@ -1634,6 +1634,10 @@ impl<'a> QwenModel<'a> {
             lora_after(g, l, x, y, mode)
         };
         let mut g = Graph::new();
+        // (A routed model's planes: its routers turn one plane's rounding into other experts.)
+        g.act_planes = self
+            .act_planes
+            .map_or(0, |(p, _)| p.dense.max(p.expert_in).max(p.expert_down).max(p.mlp_down));
         if let Some(s) = &self.stream {
             g.gate = Some(std::sync::Arc::new(s.clone()));
         }

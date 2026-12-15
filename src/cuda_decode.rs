@@ -417,6 +417,8 @@ enum COp {
         /// rounded by `dq8`), or null.
         gq: (F, F),
         dq8t: F,
+        /// `dq8_p`: the rounding in several planes (null without the int8 GEMM).
+        dq8p: F,
         n_exp: u32,
     },
     /// `Op::PleGate`: a block per stream (`dple_gate`).
@@ -750,6 +752,16 @@ pub(super) struct CudaPlan<'b> {
     /// `tokens` rows of x rounded to int8 (as wide as the widest matvec input) and their blocks'
     /// scales; 0 when off.
     q8x: (u64, u64),
+    /// Whether the matvecs over those rows are on (`mvq_K`, `mvxq_K`; with planes `mvqs_K`,
+    /// `mvxqp_K`: [`CudaPlan::mvq_on`]). Off for `OXINFER_CUDA_PLANES_MV=f32`, which leaves the
+    /// rows of a plan with planes to a prefill plan's int8 GEMMs.
+    q8m: bool,
+    /// The planes of the int8 rows ([`act_planes`]), and how far apart the planes of x's rows
+    /// are: bytes, and pairs of scales (`dq8_p`).
+    planes: u32,
+    q8p: (u64, u64),
+    /// The same for the planes of the expert matvecs' activations (`q8a`).
+    q8ap: (u64, u64),
     /// The int8 expert matvecs' activations rounded (`COp::GExperts::qsum`): `tokens` rows of
     /// k inter bytes and their blocks' scales, apart from `q8x` so that x's rows stay for the
     /// shared expert's matvecs after (Qwen's, over the same x).
@@ -1033,6 +1045,74 @@ fn mvxq_sub(n_in: u32) -> u32 {
 fn moe_q8_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MOE_I8").map_or(true, |v| v != "0"))
+}
+
+/// The int8 planes of the plans of `g` ([`Graph::act_planes`]; `OXINFER_CUDA_ACT_PLANES=N`, 1 to
+/// 3, for every graph). With more than one the int8 matvecs take a row in that many planes
+/// (`dq8_p`) against one unpacking of each block of the weights (`mvqs_K`, `mvxqp_K`; `mvqst_K`
+/// over a pass's tokens, each its one-token step's bits), and a prefill plan runs its dense
+/// matmuls on the exact GEMM ([`planes_dense_exact`]), its routed experts' grouped int8 GEMMs
+/// once per plane (token by token where a format has none: the f16 ones are one plane's
+/// rounding) and its attention over two f16 halves of each operand ([`planes_attn`]). A fast
+/// multi-token plan is declined (its GEMMs have no planes: the exact multi-token plan runs).
+///
+/// Why: a routed model turns one plane's rounding, or f16's, into other experts at near ties
+/// (Qwen4-35B-A3B UD-Q4_K_M on a DGX Spark: one text in seven the CPU's with one plane, seven
+/// with three, for 4% of the decode speed and half the prompt's; docs/qwen4.md).
+fn act_planes(g: &Graph) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("OXINFER_CUDA_ACT_PLANES").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or(g.act_planes)
+        .clamp(1, MAX_PLANES)
+}
+
+/// The planes of a prefill plan of `g`: [`act_planes`], or `OXINFER_CUDA_PREFILL_PLANES=N` (1:
+/// the prompt on the fast kernels, one plane and f16 attention, under decode steps with planes).
+fn pf_planes(g: &Graph) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("OXINFER_CUDA_PREFILL_PLANES").ok().and_then(|v| v.parse().ok()))
+        .map_or_else(|| act_planes(g), |n| n.clamp(1, MAX_PLANES))
+}
+
+/// Most planes of [`act_planes`] (a float's bits).
+const MAX_PLANES: usize = 3;
+
+/// A prefill plan with planes runs its dense matmuls on the exact GEMM (`gemmi_K`: the stored
+/// integers against the rows' two f16 halves) rather than on the int8 GEMM once per plane
+/// (`OXINFER_CUDA_PLANES_DENSE=int8`), which is slower at three planes (DGX Spark, Qwen4-35B-A3B
+/// UD-Q4_K_M, a 2048-token step's dense matmuls: 576 ms against 3 x 235; docs/qwen4.md).
+fn planes_dense_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_PLANES_DENSE").map_or(true, |v| v != "int8"))
+}
+
+/// `OXINFER_CUDA_PLANES_ATTN`: `f16`, a prefill plan with planes keeps the fast tensor-core
+/// attention (f16 queries, keys, values and probabilities); `f32`, it takes the f32 kernels;
+/// unset (empty here), the tensor-core kernels over two f16 halves of each operand.
+fn planes_attn() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        std::env::var("OXINFER_CUDA_PLANES_ATTN")
+            .ok()
+            .filter(|v| v == "f16" || v == "f32")
+            .unwrap_or_default()
+    })
+}
+
+/// Keys per tile of the split tensor-core attention (`DFATTNX` in `cuda_decode.cu`).
+fn fax_kt(hd: usize) -> usize {
+    match hd {
+        64 => 64,
+        128 => 32,
+        _ => 16,
+    }
+}
+
+/// `OXINFER_CUDA_PLANES_MV=f32`: a plan with planes takes the f32 matvecs (the weights' values
+/// decoded lane by lane) instead of the int8 matvecs over the planes.
+fn planes_mv_f32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_PLANES_MV").is_ok_and(|v| v == "f32"))
 }
 
 fn moe_group_on() -> bool {
@@ -1443,7 +1523,7 @@ impl CudaBackend {
     /// or a graph none of whose matmuls takes the GEMMs (the caller then builds the exact
     /// plan).
     pub(super) fn build_plan_fast(&self, g: &Graph, tokens: usize) -> Option<CudaPlan<'_>> {
-        if tokens < 2 || PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact) {
+        if tokens < 2 || PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact) || act_planes(g) > 1 {
             return None;
         }
         self.build_plan_kind(g, tokens, false, true)
@@ -1466,11 +1546,20 @@ impl CudaBackend {
         // Prefill plans: the fast GEMM (f16 operands) and attention on the tensor cores unless
         // exact (`gpu::exact`; the attention also with `gpu::exact_attention`).
         let fast_gemm = gemm && !PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact);
-        let fast_attn = pf && fast_gemm && !crate::gpu::exact_attention();
+        let planes = if pf { pf_planes(g) } else { act_planes(g) };
+        // (With planes the tensor-core attention takes its operands as two f16 halves,
+        // `dfattnx_D`: f16 queries, keys and values move a routed model's outputs as one plane
+        // does. `OXINFER_CUDA_PLANES_ATTN=f16` keeps the fast kernels, `f32` takes the f32 ones.)
+        let attn_env = planes_attn();
+        let fast_attn = pf && fast_gemm && !crate::gpu::exact_attention() && (planes == 1 || attn_env == "f16");
+        let split_attn = pf && fast_gemm && !crate::gpu::exact_attention() && planes > 1 && attn_env.is_empty();
+        let fa_name = if split_attn { "dfattnx" } else { "dfattn" };
         // The int8 matvecs, and with them the fast prefill plans' int8 GEMM.
-        let q8 =
-            !PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact) && std::env::var("OXINFER_CUDA_MVQ").map_or(true, |v| v != "0");
-        let gemm_i8 = fast_gemm && q8 && PF_I8.with(|c| c.get()).unwrap_or_else(super::gemm_i8);
+        // (With planes and the f32 matvecs: the rows of a prefill plan's int8 GEMMs only.)
+        let q8 = !PF_EXACT.with(|c| c.get()).unwrap_or_else(crate::gpu::exact)
+            && std::env::var("OXINFER_CUDA_MVQ").map_or(true, |v| v != "0")
+            && (planes == 1 || pf || !planes_mv_f32());
+        let gemm_i8 = fast_gemm && q8 && PF_I8.with(|c| c.get()).unwrap_or_else(|| super::gemm_i8_planes(planes));
         // The arena: every buffer 256-byte aligned; in a multi-token plan, `tokens` rows of `tsz`
         // floats (256-byte aligned too).
         let tsz: Vec<usize> = g.bufs.iter().map(|&n| if mt { n.next_multiple_of(64) } else { n }).collect();
@@ -1803,7 +1892,7 @@ impl CudaBackend {
                                     let (k2, wg2) = as_gg(w2, &d2.downcast_ref::<CudaWeightBox>()?.0)??;
                                     // One format: one launch for both and the activation (a
                                     // prefill plan's int8 GEMM over the pair, `gemmqp_K`).
-                                    if k.mvp == k2.mvp && (!gemm_k(&k) || (gemm_i8 && super::gemm_pair() && k.i8())) {
+                                    if k.mvp == k2.mvp && (!gemm_k(&k) || (gemm_i8 && super::gemm_pair() && k.i8() && planes == 1)) {
                                         if gemm {
                                             gemm_in_max = gemm_in_max.max(n_in);
                                         }
@@ -2064,8 +2153,8 @@ impl CudaBackend {
                             } else {
                                 std::ptr::null_mut()
                             },
-                            fa: if fast_attn && matches!(hd, 64 | 128 | 256) {
-                                self.func(&format!("dfattn_{hd}"))?
+                            fa: if (fast_attn || split_attn) && matches!(hd, 64 | 128 | 256) {
+                                self.func(&format!("{fa_name}_{hd}"))?
                             } else {
                                 std::ptr::null_mut()
                             },
@@ -2145,8 +2234,14 @@ impl CudaBackend {
                             .unwrap_or(1);
                         // The tensor-core kernels: blocks of a power of two of positions, at
                         // most a key tile and at least 1/32 of it ([`qsa_fa_on`]).
-                        let kt = if hd == 256 { 32 } else { 64 };
-                        let sel_fast = fast_attn
+                        let kt = if split_attn {
+                            fax_kt(hd)
+                        } else if hd == 256 {
+                            32
+                        } else {
+                            64
+                        };
+                        let sel_fast = (fast_attn || split_attn)
                             && qsa_fa_on()
                             && matches!(hd, 64 | 128 | 256)
                             && ratio.is_power_of_two()
@@ -2161,14 +2256,14 @@ impl CudaBackend {
                             },
                             fr: std::ptr::null_mut(),
                             fa: if sel_fast {
-                                self.func(&format!("dfattn_{hd}"))?
+                                self.func(&format!("{fa_name}_{hd}"))?
                             } else {
                                 std::ptr::null_mut()
                             },
                             fa2: std::ptr::null_mut(),
                             fa2_from: usize::MAX,
                             fs: if sel_fast {
-                                self.func(&format!("dfattns_{hd}"))?
+                                self.func(&format!("{fa_name}s_{hd}"))?
                             } else {
                                 std::ptr::null_mut()
                             },
@@ -2601,6 +2696,7 @@ impl CudaBackend {
                                 gx: (kb.gemmhx, kb.gemmhx),
                                 gq: (std::ptr::null_mut(), std::ptr::null_mut()),
                                 dq8t: std::ptr::null_mut(),
+                                dq8p: std::ptr::null_mut(),
                                 n_exp: n as u32,
                             });
                             continue;
@@ -2642,9 +2738,16 @@ impl CudaBackend {
                             }
                             // The int8 expert matvecs: x rounded in the plan's int8 rows
                             // (`q8x`), the activations in rows of their own (`q8a`).
+                            let (qpair, qsum, dq8) = if planes > 1 {
+                                (kgk.mvxqp, kdk.mvxsqp, kgk.dq8_p)
+                            } else {
+                                (kgk.mvxq, kdk.mvxsq, kgk.dq8_x)
+                            };
                             let q8e = q8
-                                && !kgk.mvxq.is_null()
-                                && !kdk.mvxsq.is_null()
+                                && (planes == 1 || !planes_mv_f32())
+                                && !qpair.is_null()
+                                && !qsum.is_null()
+                                && !dq8.is_null()
                                 && ex.h % 32 == 0
                                 && ex.inter % 32 == 0
                                 && ex.k <= MVXQ_SLOTS;
@@ -2670,11 +2773,20 @@ impl CudaBackend {
                                 add: ex.add as u32,
                                 // (The ballots of `mvxg_K` take at most 16 experts a token.)
                                 gpair: if ex.k <= 16 { kgk.mvxg } else { std::ptr::null_mut() },
-                                qpair: if q8e { kgk.mvxq } else { std::ptr::null_mut() },
-                                qsum: if q8e { kdk.mvxsq } else { std::ptr::null_mut() },
-                                dq8: if q8e { kgk.dq8_x } else { std::ptr::null_mut() },
+                                qpair: if q8e { qpair } else { std::ptr::null_mut() },
+                                qsum: if q8e { qsum } else { std::ptr::null_mut() },
+                                dq8: if q8e { dq8 } else { std::ptr::null_mut() },
                                 lora,
-                                gx: if fast_gemm && pf && !kgk.gemmhx.is_null() && !kdk.gemmhx.is_null() && n <= 1024 {
+                                // (With planes only beside the int8 GEMMs below, which take the
+                                // planes: on its own the f16 GEMM is one plane's rounding, and
+                                // a format without `gemmqx_K` keeps its experts token by token.)
+                                gx: if fast_gemm
+                                    && pf
+                                    && !kgk.gemmhx.is_null()
+                                    && !kdk.gemmhx.is_null()
+                                    && n <= 1024
+                                    && (planes == 1 || (gemm_i8 && moe_q8_on() && !kgk.gemmqx.is_null() && !kdk.gemmqx.is_null()))
+                                {
                                     moe_need = (
                                         moe_need.0.max(ex.k),
                                         moe_need.1.max(ex.inter),
@@ -2692,6 +2804,7 @@ impl CudaBackend {
                                     (std::ptr::null_mut(), std::ptr::null_mut())
                                 },
                                 dq8t: kgk.dq8_t,
+                                dq8p: kgk.dq8_p,
                                 n_exp: n as u32,
                             });
                             continue;
@@ -2818,10 +2931,10 @@ impl CudaBackend {
         } else {
             4
         });
-        let q8x_off = region(if q8 { gemm_in_max * tokens } else { 4 });
-        let q8d_off = region(if q8 { gemm_in_max / 32 * 8 * tokens } else { 4 });
-        let q8a_off = region((q8a_need * tokens).max(4));
-        let q8ad_off = region((q8a_need / 32 * 8 * tokens).max(4));
+        let q8x_off = region(if q8 { gemm_in_max * tokens * planes } else { 4 });
+        let q8d_off = region(if q8 { gemm_in_max / 32 * 8 * tokens * planes } else { 4 });
+        let q8a_off = region((q8a_need * tokens * planes).max(4));
+        let q8ad_off = region((q8a_need / 32 * 8 * tokens * planes).max(4));
         let part_off = region(part_floats.max(1) * 4);
         let pair_off = region(pair_floats.max(1) * tokens * 4);
         let gdn_floats = gdn_floats.next_multiple_of(16);
@@ -2836,7 +2949,8 @@ impl CudaBackend {
                 region(ment * 4),
                 region(moe_tiles * 4),
                 region(ment * 2 * mi * 4),
-                region(ment * mi * 2),
+                // (f16 rows, or the int8 rows of every plane and their blocks' scales after them.)
+                region(ment * mi * if planes > 1 { planes * 5 / 4 + 1 } else { 2 }),
                 region(ment * mh * 4),
             )
         });
@@ -2983,6 +3097,10 @@ impl CudaBackend {
             } else {
                 (0, 0)
             },
+            q8m: q8 && (planes == 1 || !planes_mv_f32()),
+            planes: planes as u32,
+            q8p: ((gemm_in_max * tokens) as u64, (gemm_in_max / 32 * tokens) as u64),
+            q8ap: ((q8a_need * tokens) as u64, (q8a_need / 32 * tokens) as u64),
             q8a: (arena + q8a_off as u64, arena + q8ad_off as u64),
             q8_last: Default::default(),
             xh_last: Default::default(),
@@ -3317,7 +3435,7 @@ impl CudaPlan<'_> {
                 w2,
             } => {
                 let (x, y, one) = (x.at(j), y.at(j), 0u32);
-                if self.q8x.0 != 0 && !k.mvq.is_null() {
+                if self.mvq_on(&k) {
                     return self.launch_mvq(&k, w, w2, x, 1, y, 0, n_in, n_out, mode, 1);
                 }
                 match w2 {
@@ -3653,7 +3771,7 @@ impl CudaPlan<'_> {
             Some((l, _)) => (l.raw.at(j0), st(l.raw), 2u32),
             None => (aa, as_, gelu),
         };
-        let q8 = !qpair.is_null() && self.q8x.0 != 0;
+        let q8 = !qpair.is_null() && self.q8m;
         let ((xq, xd), (aq, ad)) = (self.q8x, self.q8a);
         // x's rounded rows stay for the matvecs after over the same x (`q8_last`: the shared
         // expert's), unless the op writes over that x (`before_op` leaves `q8_last` to this).
@@ -3665,7 +3783,23 @@ impl CudaPlan<'_> {
         let clear = |(a, b): (u64, u64)| b <= x0 || x1 <= a;
         let keep = q8 && lora.is_none() && clear(span(ya, ys, h)) && clear(span(aa, as_, k * inter));
         // 4 warps a block, a row each (int8: `32 / sub` rows each).
-        let paired = if q8 {
+        let (np, (xqs, xds), (aqs, ads), no_flag) = (self.planes, self.q8p, self.q8ap, 0u64);
+        let paired = if q8 && np > 1 {
+            let sub = mvxq_sub(h);
+            (kept == key
+                || be.launch(
+                    dq8,
+                    ((h / 32).div_ceil(8), n),
+                    256,
+                    &mut args![xa, h, xs, xq, xd, no_flag, np, xqs, xds],
+                ))
+                && be.launch3(
+                    qpair,
+                    (inter.div_ceil(4 * 32 / sub), k, n),
+                    128,
+                    &mut args![tab_g, tab_u, xq, xd, pa, inter, h, r2off, pgelu, sa, pas, ss, sub, np, xqs, xds],
+                )
+        } else if q8 {
             let sub = mvxq_sub(h);
             (kept == key || be.launch(dq8, ((h / 32).div_ceil(8), n), 256, &mut args![xa, h, xs, xq, xd]))
                 && be.launch3(
@@ -3707,7 +3841,20 @@ impl CudaPlan<'_> {
             }
         }
         // A block per row, a warp per slot (`mvxs_K`); int8: per `32 / sub` rows.
-        let summed = if q8 {
+        let summed = if q8 && np > 1 {
+            let (sub, ki) = (mvxq_sub(inter), k * inter);
+            be.launch(
+                dq8,
+                ((ki / 32).div_ceil(8), n),
+                256,
+                &mut args![aa, ki, as_, aq, ad, no_flag, np, aqs, ads],
+            ) && be.launch3(
+                qsum,
+                (h.div_ceil(32 / sub), 1, n),
+                32 * k.next_power_of_two().clamp(1, 8),
+                &mut args![tab_d, aq, ad, ya, h, inter, k, add, sa, ys, ss, sub, np, aqs, ads],
+            )
+        } else if q8 {
             let (sub, ki) = (mvxq_sub(inter), k * inter);
             be.launch(dq8, ((ki / 32).div_ceil(8), n), 256, &mut args![aa, ki, as_, aq, ad])
                 && be.launch3(
@@ -3766,6 +3913,7 @@ impl CudaPlan<'_> {
             gx: (gxg, gxd),
             gq: (gqg, gqd),
             dq8t,
+            dq8p,
             n_exp,
             act,
             ref lora,
@@ -3832,8 +3980,16 @@ impl CudaPlan<'_> {
             // x's rows and the activations' (one per entry, in the f16 rows' room: int8 values
             // then their blocks' scales) rounded to int8, the GEMMs over them.
             let ((xq, xd), (aq, nent)) = (self.q8x, (acth, tt * k));
-            let ad = aq + (nent * inter) as u64;
-            let q = |xq: u64, xd: u64, y: u64, n_in: u32, n_out: u32, ys: u32| super::GemmQ {
+            // With planes (`act_planes`): each GEMM once per plane of its rows, the first
+            // storing and the others adding. x's planes lie as the dense GEMMs' do, the
+            // activations' one after the other, then their scales.
+            let (np, (xqs, xds)) = (self.planes, self.q8p);
+            let (aqs, ads) = ((nent * inter) as u64, (nent * (inter / 32)) as u64);
+            let ad = aq + np as u64 * aqs;
+            if np > 1 && dq8p.is_null() {
+                return None;
+            }
+            let q = |xq: u64, xd: u64, y: u64, n_in: u32, n_out: u32, ys: u32, pl: u32| super::GemmQ {
                 xq,
                 xd,
                 y,
@@ -3843,31 +3999,38 @@ impl CudaPlan<'_> {
                 n_out,
                 rows: 0,
                 ys,
-                mode: 0,
+                mode: (pl > 0) as u32,
                 seq: 0,
             };
             let shm = super::GEMMQX_SHMEM;
             let gu = |tab: u64, y: u64, n_out: u32| {
-                let p = q(xq, xd, y, h, n_out, 2 * inter);
-                be.launch_shm(gqg, (n_out.div_ceil(128), maxt, 1), 256, shm, &mut args![tab, p, list, tiles, k])
+                (0..np).all(|pl| {
+                    let p = q(xq + pl as u64 * xqs, xd + 8 * pl as u64 * xds, y, h, n_out, 2 * inter, pl);
+                    be.launch_shm(gqg, (n_out.div_ceil(128), maxt, 1), 256, shm, &mut args![tab, p, list, tiles, k])
+                })
             };
-            let pd = q(aq, ad, d, inter, h, h);
+            let round = |x: u64, n: u32, xs: u32, rows: u32, q: u64, d: u64, qs: u64, ds: u64| {
+                let grid = ((n / 32).div_ceil(8), rows);
+                if np > 1 {
+                    be.launch(dq8p, grid, 256, &mut args![x, n, xs, q, d, flag, np, qs, ds])
+                } else {
+                    be.launch(dq8t, grid, 256, &mut args![x, n, xs, q, d, flag])
+                }
+            };
             return Some(
                 be.launch(m.group, (1, 1), 1024, &mut args![sa, ss, tt, k, n_exp, bm, list, tiles])
-                    && be.launch(dq8t, ((h / 32).div_ceil(8), tt), 256, &mut args![xa, h, xs, xq, xd, flag])
+                    && round(xa, h, xs, tt, xq, xd, xqs, xds)
                     && if tab_u == tab_g {
                         gu(tab_g, raw, 2 * inter)
                     } else {
                         gu(tab_g, raw, inter) && gu(tab_u, raw + 4 * inter as u64, inter)
                     }
                     && be.launch(m.glu_f, (inter.div_ceil(256), nent), 256, &mut args![raw, actf, inter, gelu])
-                    && be.launch(
-                        dq8t,
-                        ((inter / 32).div_ceil(8), nent),
-                        256,
-                        &mut args![actf, inter, inter, aq, ad, flag],
-                    )
-                    && be.launch_shm(gqd, (h.div_ceil(128), maxt, 1), 256, shm, &mut args![tab_d, pd, list, tiles, one])
+                    && round(actf, inter, inter, nent, aq, ad, aqs, ads)
+                    && (0..np).all(|pl| {
+                        let pd = q(aq + pl as u64 * aqs, ad + 8 * pl as u64 * ads, d, inter, h, h, pl);
+                        be.launch_shm(gqd, (h.div_ceil(128), maxt, 1), 256, shm, &mut args![tab_d, pd, list, tiles, one])
+                    })
                     && be.launch(m.comb, (h.div_ceil(256), tt), 256, &mut args![d, sa, ya, h, k, add, ss, ys, one_f])
                     && dn.is_none_or(|(l, (a, bt, sc, r))| {
                         let (ua, us, sp, as_) = (l.u.a, st(l.u), l.str.a, k * inter);
@@ -3952,9 +4115,11 @@ impl CudaPlan<'_> {
         let key = (xa, xs, n_in, tt);
         let fresh = self.q8_last.get() == key;
         self.q8_last.set(key);
-        let p = super::GemmQ {
-            xq,
-            xd,
+        let (np, (qs, ds)) = (self.planes, self.q8p);
+        // Plane `pl` of the rows: the first stores (or adds, as `mode` says), the others add.
+        let p = |pl: u32| super::GemmQ {
+            xq: xq + pl as u64 * qs,
+            xd: xd + 8 * pl as u64 * ds,
             y: y.a,
             st: pf.qst,
             flag,
@@ -3962,11 +4127,26 @@ impl CudaPlan<'_> {
             n_out,
             rows: tt,
             ys: (y.ts / 4) as u32,
-            mode,
+            mode: if pl == 0 { mode } else { 1 },
             seq: super::gemmq_seq(),
         };
+        let grid = ((n_in / 32).div_ceil(8), tt);
+        if np > 1 {
+            // (A pair's activation takes the planes' sum: the plans build none with planes.)
+            if w2.is_some() || k.dq8_p.is_null() {
+                return None;
+            }
+            return Some(
+                (fresh || be.launch(k.dq8_p, grid, 256, &mut args![xa, n_in, xs, xq, xd, flag, np, qs, ds]))
+                    && (0..np).all(|pl| {
+                        let p = p(pl);
+                        be.launch_shm(f, (g, 1, 1), threads, shm, &mut args![w, p, fix])
+                    }),
+            );
+        }
+        let p = p(0);
         Some(
-            (fresh || be.launch(k.dq8_t, ((n_in / 32).div_ceil(8), tt), 256, &mut args![xa, n_in, xs, xq, xd, flag]))
+            (fresh || be.launch(k.dq8_t, grid, 256, &mut args![xa, n_in, xs, xq, xd, flag]))
                 && match w2 {
                     Some(w2) => be.launch_shm(f, (g, 1, 1), threads, shm, &mut args![w, w2, p, fix]),
                     None => be.launch_shm(f, (g, 1, 1), threads, shm, &mut args![w, p, fix]),
@@ -4006,11 +4186,14 @@ impl CudaPlan<'_> {
                 let (xa, xs, flag) = (x.a, st(x), pf.flag);
                 if pf.qst != 0
                     && k.i8()
+                    && !(self.planes > 1 && planes_dense_exact())
                     && let Some(ok) = self.launch_gemmq(pf, &k, w, None, x, y, n_out, n_in, mode, tt)
                 {
                     return Some(ok);
                 }
-                if !pf.half.is_null() {
+                // (With planes a format without the int8 GEMM takes the exact one below: the
+                // f16 GEMM rounds the weights' values as well as the rows.)
+                if !pf.half.is_null() && self.planes == 1 {
                     // The fast GEMM: the rows as f16 once (times the input's scale, which the
                     // outputs undo), then 128 x 128 tiles.
                     let xh = pf.xh;
@@ -4448,7 +4631,7 @@ impl CudaPlan<'_> {
         t: u32,
     ) -> bool {
         let be = self.be;
-        if self.q8x.0 == 0 {
+        if !self.mvq_on(k) || (self.planes > 1 && k.mvq3s.is_null()) {
             return (0..3).filter(|&i| n[i] > 0).all(|i| {
                 let (wi, yi, ni, ysi) = (w[i], y[i], n[i], ys[i]);
                 be.launch(
@@ -4466,6 +4649,39 @@ impl CudaPlan<'_> {
         self.q8_last.set(key);
         let blocks: u32 = n.iter().map(|&m| m.div_ceil(rows)).sum();
         let ([w0, w1, w2], [y0, y1, y2], [n0, n1, n2], [s0, s1, s2]) = (w, y, n, ys);
+        if self.planes > 1 {
+            let (np, (qs, ds), no_flag) = (self.planes, self.q8p, 0u64);
+            return (fresh
+                || be.launch(
+                    k.dq8_p,
+                    ((n_in / 32).div_ceil(8), t),
+                    256,
+                    &mut args![x, n_in, xs, xq, xd, no_flag, np, qs, ds],
+                ))
+                && if t > 1 && !k.mvq3st.is_null() && mvqt_on() {
+                    // One sweep of the weights for up to `MVQT` tokens, as below.
+                    (0..t).step_by(super::MVQT as usize).all(|j0| {
+                        let nt = (t - j0).min(super::MVQT);
+                        let (xq, xd) = (xq + (j0 * n_in) as u64, xd + (j0 * (n_in / 32) * 8) as u64);
+                        let at = |y: u64, s: u32| y + 4 * (j0 * s) as u64;
+                        let (y0, y1, y2) = (at(y0, s0), at(y1, s1), at(y2, s2));
+                        be.launch(
+                            k.mvq3st,
+                            (blocks, 1),
+                            k.mv_threads,
+                            &mut args![w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, s0, s1, s2, np, qs, ds, nt],
+                        )
+                    })
+                } else {
+                    let nt = 1u32;
+                    be.launch(
+                        k.mvq3s,
+                        (blocks, t),
+                        k.mv_threads,
+                        &mut args![w0, w1, w2, xq, xd, y0, y1, y2, n_in, n0, n1, n2, s0, s1, s2, np, qs, ds, nt],
+                    )
+                };
+        }
         if !(fresh || be.launch(k.dq8_x, ((n_in / 32).div_ceil(8), t), 256, &mut args![x, n_in, xs, xq, xd])) {
             return false;
         }
@@ -4492,6 +4708,12 @@ impl CudaPlan<'_> {
         )
     }
 
+    /// Whether a matvec of format `k` runs on the int8 kernels here: the plan's int8 rows on,
+    /// and with planes the format's kernels over them.
+    fn mvq_on(&self, k: &super::GgKernels) -> bool {
+        self.q8m && !k.mvq.is_null() && (self.planes == 1 || !(k.mvqs.is_null() || k.mvqps.is_null() || k.dq8_p.is_null()))
+    }
+
     /// The int8 matvec (or gate / up pair) over `t` rows of x (`xs` floats apart): x rounded to
     /// int8 into the plan's rows (`dq8_x`), then `mvq_K` / `mvqp_K` with a grid row per token.
     #[allow(clippy::too_many_arguments)]
@@ -4515,6 +4737,44 @@ impl CudaPlan<'_> {
         let key = (x, xs, n_in, t);
         let fresh = self.q8_last.get() == key;
         self.q8_last.set(key);
+        if self.planes > 1 {
+            // The rows in planes: one sweep of the weights for up to `MVQT` tokens, or a grid
+            // row per token for a few rows over a prefill step's many (as below), the same bits.
+            let (np, (qs, ds), no_flag) = (self.planes, self.q8p, 0u64);
+            let few = n_out <= PF_MV_MAX_OUT && t > 8 * super::MVQT;
+            let sweep = t > 1 && !few && mvqt_on() && !k.mvqst.is_null() && !k.mvqpst.is_null();
+            let (step, gy) = if sweep { (super::MVQT, 1) } else { (t, t) };
+            let (fp, f1) = if sweep { (k.mvqpst, k.mvqst) } else { (k.mvqps, k.mvqs) };
+            return (fresh
+                || be.launch(
+                    k.dq8_p,
+                    ((n_in / 32).div_ceil(8), t),
+                    256,
+                    &mut args![x, n_in, xs, xq, xd, no_flag, np, qs, ds],
+                ))
+                && (0..t).step_by(step as usize).all(|j0| {
+                    let nt = if sweep { (t - j0).min(step) } else { 1u32 };
+                    let (xq, xd, y) = (
+                        xq + (j0 * n_in) as u64,
+                        xd + (j0 * (n_in / 32) * 8) as u64,
+                        y + 4 * (j0 * ys) as u64,
+                    );
+                    match w2 {
+                        Some(w2) => be.launch(
+                            fp,
+                            (n_out.div_ceil(rows), gy),
+                            k.mv_threads,
+                            &mut args![w, w2, xq, xd, y, n_in, n_out, ys, mode, np, qs, ds, nt],
+                        ),
+                        None => be.launch(
+                            f1,
+                            (n_out.div_ceil(rows), gy),
+                            k.mv_threads,
+                            &mut args![w, xq, xd, y, n_in, n_out, ys, mode, np, qs, ds, nt],
+                        ),
+                    }
+                });
+        }
         if !(fresh || be.launch(k.dq8_x, ((n_in / 32).div_ceil(8), t), 256, &mut args![x, n_in, xs, xq, xd])) {
             return false;
         }
@@ -4654,7 +4914,7 @@ impl CudaPlan<'_> {
             } if t > 1 => {
                 // A grid row per token: each token's sums are the single-token launch's.
                 let (xa, ya, xs, ys) = (x.a, y.a, (x.ts / 4) as u32, (y.ts / 4) as u32);
-                if self.q8x.0 != 0 && !k.mvq.is_null() {
+                if self.mvq_on(&k) {
                     return self.launch_mvq(&k, w, w2, xa, xs, ya, ys, n_in, n_out, mode, t as u32);
                 }
                 return match w2 {

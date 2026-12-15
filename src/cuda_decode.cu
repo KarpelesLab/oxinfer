@@ -2033,13 +2033,28 @@ __device__ __forceinline__ void fa_ldsm4t(unsigned int* r, const void* p) {
 // of r = 1 << rsh positions whose bits are set in its mw words at msk + j * mw (`dqsa_mask_t`), up
 // to its own position; a tile no row of the block sees is skipped. r <= KT, both powers of two, so
 // a tile's blocks are KT >> rsh bits of one word.
-template <int D, int KT, bool SEL = false>
+//
+// SPLIT (`dfattnx_D`, `dfattnxs_D`: the plans of a graph with planes, whose routers turn f16's
+// rounding into other experts): every operand as two f16 halves, the value rounded and what the
+// rounding left (hi + lo carries 22 bits), and each product as hi hi + lo hi + hi lo (the lo lo
+// term is below f32's own rounding): three MMAs where the fast kernel has one, and the tiles'
+// shared memory twice (so half the keys a tile).
+__device__ __forceinline__ float fa_lo(float a) {
+    unsigned short h;
+    float r;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(a));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(r) : "h"(h));
+    return a - r;
+}
+template <int D, int KT, bool SEL = false, bool SPLIT = false>
 __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, const float* vc, float* out, const float* gate,
                                             const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, unsigned int gs,
                                             const unsigned int* msk = nullptr, unsigned int mw = 0, unsigned int rsh = 0) {
     constexpr unsigned int LD = D + 8; // halves per shared row (ldmatrix rows on distinct banks)
-    __shared__ __align__(16) unsigned short Ks[KT * LD];
-    __shared__ __align__(16) unsigned short Vs[KT * LD];
+    constexpr int NP = SPLIT ? 2 : 1;  // the halves of an operand
+    constexpr unsigned int LO = KT * LD; // where the lo halves of a tile start
+    __shared__ __align__(16) unsigned short Ks[NP * KT * LD];
+    __shared__ __align__(16) unsigned short Vs[NP * KT * LD];
     unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c4 = lane & 3;
     unsigned int h = blockIdx.y, kvh = h / (p.nh / p.nkv);
     unsigned int j0 = blockIdx.x * FA_Q;
@@ -2047,7 +2062,7 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
     unsigned int pos0 = sp[0];
     size_t rs = (size_t)p.nkv * D;
     // This warp's 16 queries as A fragments (D / 16 steps), scaled: rows g and g + 8.
-    unsigned int qa[D / 16][4];
+    unsigned int qa[D / 16][4], ql[SPLIT ? D / 16 : 1][4];
     unsigned int qr0 = j0 + 16 * warp + g, qr1 = qr0 + 8;
     {
         const float* q0 = q + (size_t)min(qr0, t - 1) * qs + h * D;
@@ -2059,6 +2074,12 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
             qa[kk][1] = fa_pack(q1[c] * p.scale, q1[c + 1] * p.scale);
             qa[kk][2] = fa_pack(q0[c + 8] * p.scale, q0[c + 9] * p.scale);
             qa[kk][3] = fa_pack(q1[c + 8] * p.scale, q1[c + 9] * p.scale);
+            if constexpr (SPLIT) {
+                ql[kk][0] = fa_pack(fa_lo(q0[c] * p.scale), fa_lo(q0[c + 1] * p.scale));
+                ql[kk][1] = fa_pack(fa_lo(q1[c] * p.scale), fa_lo(q1[c + 1] * p.scale));
+                ql[kk][2] = fa_pack(fa_lo(q0[c + 8] * p.scale), fa_lo(q0[c + 9] * p.scale));
+                ql[kk][3] = fa_pack(fa_lo(q1[c + 8] * p.scale), fa_lo(q1[c + 9] * p.scale));
+            }
         }
     }
     // Key positions this warp's rows see: [lo, pos] per row.
@@ -2097,6 +2118,12 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
             }
             *(uint2*)&Ks[r * LD + c] = make_uint2(fa_pack(kv.x, kv.y), fa_pack(kv.z, kv.w));
             *(uint2*)&Vs[r * LD + c] = make_uint2(fa_pack(vv.x, vv.y), fa_pack(vv.z, vv.w));
+            if constexpr (SPLIT) {
+                *(uint2*)&Ks[LO + r * LD + c] =
+                    make_uint2(fa_pack(fa_lo(kv.x), fa_lo(kv.y)), fa_pack(fa_lo(kv.z), fa_lo(kv.w)));
+                *(uint2*)&Vs[LO + r * LD + c] =
+                    make_uint2(fa_pack(fa_lo(vv.x), fa_lo(vv.y)), fa_pack(fa_lo(vv.z), fa_lo(vv.w)));
+            }
         }
         __syncthreads();
         // Scores of the warp's 16 queries against the tile's KT keys, 8 at a time.
@@ -2112,6 +2139,13 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
                 fa_ldsm4(b4, &Ks[r * LD + c]);
                 fa_mma(s[2 * np], qa[kk], b4);
                 fa_mma(s[2 * np + 1], qa[kk], b4 + 2);
+                if constexpr (SPLIT) {
+                    fa_mma(s[2 * np], ql[kk], b4);
+                    fa_mma(s[2 * np + 1], ql[kk], b4 + 2);
+                    fa_ldsm4(b4, &Ks[LO + r * LD + c]);
+                    fa_mma(s[2 * np], qa[kk], b4);
+                    fa_mma(s[2 * np + 1], qa[kk], b4 + 2);
+                }
             }
         // Masks, then the online softmax (rows g: s[..][0..1], g + 8: s[..][2..3]).
         float mx0 = m0, mx1 = m1;
@@ -2132,7 +2166,7 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
         // A row with no key yet (all masked) keeps m = -inf: its factors are taken as 0.
         float a0 = mx0 == NEG ? 1.f : expf(m0 - mx0), a1 = mx1 == NEG ? 1.f : expf(m1 - mx1);
         float rs0 = 0.f, rs1 = 0.f;
-        unsigned int pa[KT / 16][4];
+        unsigned int pa[KT / 16][4], pl[SPLIT ? KT / 16 : 1][4];
 #pragma unroll
         for (int nt = 0; nt < KT / 8; nt++) {
             float e0 = mx0 == NEG ? 0.f : expf(s[nt][0] - mx0), e1 = mx0 == NEG ? 0.f : expf(s[nt][1] - mx0);
@@ -2146,6 +2180,10 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
             } else {
                 pa[kk][2] = fa_pack(e0, e1);
                 pa[kk][3] = fa_pack(e2, e3);
+            }
+            if constexpr (SPLIT) {
+                pl[kk][nt & 1 ? 2 : 0] = fa_pack(fa_lo(e0), fa_lo(e1));
+                pl[kk][nt & 1 ? 3 : 1] = fa_pack(fa_lo(e2), fa_lo(e3));
             }
         }
         rs0 += __shfl_xor_sync(0xffffffffu, rs0, 1);
@@ -2173,6 +2211,13 @@ __device__ __forceinline__ void dfattn_body(const float* q, const float* kc, con
                 fa_ldsm4t(b4, &Vs[r * LD + c]);
                 fa_mma(o[2 * dp], pa[kk], b4);
                 fa_mma(o[2 * dp + 1], pa[kk], b4 + 2);
+                if constexpr (SPLIT) {
+                    fa_mma(o[2 * dp], pl[kk], b4);
+                    fa_mma(o[2 * dp + 1], pl[kk], b4 + 2);
+                    fa_ldsm4t(b4, &Vs[LO + r * LD + c]);
+                    fa_mma(o[2 * dp], pa[kk], b4);
+                    fa_mma(o[2 * dp + 1], pa[kk], b4 + 2);
+                }
             }
     }
     float il0 = l0 > 0.f ? 1.f / l0 : 0.f, il1 = l1 > 0.f ? 1.f / l1 : 0.f;
@@ -2198,6 +2243,12 @@ extern "C" __global__ void __launch_bounds__(128) dfattn_##D(const float* q, con
                                                              const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
                                                              unsigned int gs) { dfattn_body<D, KT>(q, kc, vc, out, gate, sp, p, t, qs, os, gs); }
 DFATTN(64, 64) DFATTN(128, 64) DFATTN(256, 32)
+// (`fax_kt` in `cuda_decode.rs`: the split kernels' key tiles.)
+#define DFATTNX(D, KT) \
+extern "C" __global__ void __launch_bounds__(128) dfattnx_##D(const float* q, const float* kc, const float* vc, float* out, const float* gate, \
+                                                              const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
+                                                              unsigned int gs) { dfattn_body<D, KT, false, true>(q, kc, vc, out, gate, sp, p, t, qs, os, gs); }
+DFATTNX(64, 64) DFATTNX(128, 32) DFATTNX(256, 16)
 // QSA's sparse attention over a step's tokens on the tensor cores (`Op::AttendSel`, fast prefill
 // plans): `dfattn_D` with each row's blocks from `dqsa_mask_t`.
 #define DFATTNS(D, KT) \
@@ -2206,6 +2257,12 @@ extern "C" __global__ void __launch_bounds__(128) dfattns_##D(const float* q, co
                                                               unsigned int gs, const unsigned int* msk, unsigned int mw, unsigned int rsh) { \
     dfattn_body<D, KT, true>(q, kc, vc, out, gate, sp, p, t, qs, os, gs, msk, mw, rsh); }
 DFATTNS(64, 64) DFATTNS(128, 64) DFATTNS(256, 32)
+#define DFATTNXS(D, KT) \
+extern "C" __global__ void __launch_bounds__(128) dfattnxs_##D(const float* q, const float* kc, const float* vc, float* out, const float* gate, \
+                                                               const unsigned int* sp, DAP p, unsigned int t, unsigned int qs, unsigned int os, \
+                                                               unsigned int gs, const unsigned int* msk, unsigned int mw, unsigned int rsh) { \
+    dfattn_body<D, KT, true, true>(q, kc, vc, out, gate, sp, p, t, qs, os, gs, msk, mw, rsh); }
+DFATTNXS(64, 64) DFATTNXS(128, 32) DFATTNXS(256, 16)
 // The blocks (of r = 1 << rsh positions) each token of a step attends under QSA, as bits: block j of
 // the grid takes token j (position sp[4 j], its list `dqsa_topk_t` wrote at sel + j * sels), its
 // mw words at msk + j * mw. Every block up to its own while at most `top` are complete (the

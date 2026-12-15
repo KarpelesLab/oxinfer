@@ -567,6 +567,12 @@ pub struct Graph<'a> {
     /// graphs with the same caches, states and key share them. None: the graph's first weight
     /// (graphs of part of a model's layers set the model's key).
     pub layout_key: Option<usize>,
+    /// The int8 planes a backend's int8 kernels round the activations of this model's matmuls
+    /// to ([`crate::quant::ActPlanes`]: three carry a float's bits), for a model whose routers
+    /// turn the rounding of one plane into other experts; 0 or 1: the backend's default (one
+    /// plane). CUDA's plans take it (`cuda_decode.rs`); the other backends' kernels round
+    /// nothing to int8.
+    pub act_planes: usize,
 }
 
 /// The weight streamer as a decode plan sees it (see [`Graph::units`]).
@@ -672,6 +678,7 @@ impl<'a> Graph<'a> {
             embed: None,
             embed2: None,
             layout_key: None,
+            act_planes: 0,
         }
     }
 
