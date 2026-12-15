@@ -4053,7 +4053,9 @@ impl InkMetal {
         let (h, b) = (self.h, c.b);
         let ld = &self.layers[self.plan[si].layer];
         match &self.pfp {
-            Some(pp) if t > MAX_T && !f32_mv(self.ne, t) => {
+            // (Tiles of 32 experts and 8 columns: other counts take the matvec below, as a
+            // matrix of the gates does, `Dw::f32g`.)
+            Some(pp) if t > MAX_T && !f32_mv(self.ne, t) && self.ne.is_multiple_of(32) && h.is_multiple_of(8) => {
                 // (32 x 32 tiles; the rows are padded to 32.)
                 e.pipe(pp.gemm_f32);
                 e.buf(self.consts, 0, 0);
