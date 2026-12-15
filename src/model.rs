@@ -1632,7 +1632,55 @@ pub struct Model<'a> {
     gpu_plans: crate::gpu::decode::PlanCache,
     /// Streamed with on-demand experts: GPU or CPU decoding, measured (see `DeviceChoice`).
     stream_choice: crate::gpu::decode::DeviceChoice,
+    /// The int8 planes the CPU's decode kernels round this model's activations to
+    /// ([`crate::quant::ActPlanes`]) and those of the output head's input; `None` leaves the
+    /// process's (`OXINFER_ACT_PLANES`, one plane by default). [`default_act_planes`] at load:
+    /// three for a model with routed experts (Gemma 4 26B-A4B).
+    pub act_planes: Option<(crate::quant::ActPlanes, usize)>,
+    /// The CPU's prompt GEMM where none is selected (`OXINFER_PREFILL_GEMM`,
+    /// [`crate::kernels::set_prefill_gemm`]); `None`: the engine's default
+    /// ([`crate::kernels::PrefillGemm::Fast`]). [`default_prompt_gemm`] at load.
+    pub prompt_gemm: Option<crate::kernels::PrefillGemm>,
 }
+
+/// The int8 planes of a model's CPU decode activations at load ([`Model::act_planes`]):
+/// `OXINFER_GEMMA_ACT_PLANES` for every model of this loader (one digit for all products, or
+/// five: attention and dense projections, the experts' gate / up, their down, a dense MLP's
+/// down, the output head), else [`MOE_DECODE_PLANES`] (the head [`HEAD_PLANES`] at most) for
+/// a model with routed experts, else none (the process's, `OXINFER_ACT_PLANES`).
+pub fn default_act_planes(cfg: &TextConfig) -> Option<(crate::quant::ActPlanes, usize)> {
+    static E: std::sync::OnceLock<Option<(crate::quant::ActPlanes, usize)>> = std::sync::OnceLock::new();
+    let env = *E.get_or_init(|| {
+        let v = std::env::var("OXINFER_GEMMA_ACT_PLANES").ok();
+        let (p, more) = v.as_deref().and_then(crate::quant::ActPlanes::parse)?;
+        Some((p, more.first().copied().unwrap_or(p.dense)))
+    });
+    env.or(cfg
+        .moe()
+        .is_some()
+        .then(|| (crate::quant::ActPlanes::all(MOE_DECODE_PLANES), MOE_DECODE_PLANES.min(HEAD_PLANES))))
+}
+
+/// The CPU prompt GEMM of a model where none is selected ([`Model::prompt_gemm`]):
+/// [`crate::kernels::routed_prompt_gemm`] for a model with routed experts, else none (the
+/// engine's default). `OXINFER_PREFILL_GEMM=fast` (or `f32`, `int8x2`) selects another.
+pub fn default_prompt_gemm(cfg: &TextConfig) -> Option<crate::kernels::PrefillGemm> {
+    cfg.moe().is_some().then(crate::kernels::routed_prompt_gemm)
+}
+
+/// The planes of [`default_act_planes`] for a model with routed experts, without the
+/// environment's. Gemma 4 26B-A4B's routers turn the rounding of one plane into other experts,
+/// more than Inkling-2's and Qwen4's do: on a DGX Spark (Q4_0, seven prompts, 200 greedy
+/// tokens each after a float prompt pass) a step is 4.0e-3 to 1.2e-1 in mean KL from the float
+/// pass with one plane and five of the seven texts part from the float pass's; with two,
+/// 3.2e-6 to 2.2e-2 and one parts; with three, 2.7e-11 to 6.1e-5 and none does, at 36.0 to
+/// 38.1, 34.7 to 35.9 and 31.9 to 34.1 tok/s (docs/gemma-4-26b.md). A prompt on the engine's
+/// default GEMM (one plane) is 0.5 to 2.6 from the float pass at its positions, and six of
+/// the seven texts decoded after it part: [`default_prompt_gemm`].
+pub const MOE_DECODE_PLANES: usize = 3;
+
+/// Most planes of the output head's input by default (it feeds nothing back).
+pub const HEAD_PLANES: usize = 2;
 
 /// `dst.extend_from_slice(src)` with the copy spread over the thread pool.
 /// Asks for the spare capacity of `b` on transparent huge pages (Linux; a hint, ignored where
@@ -2281,6 +2329,7 @@ impl<'a> Model<'a> {
             inv_freq_full = base.iter().zip(&ff).map(|(b, f)| if *f > 1e6 { 0.0 } else { b / f }).collect();
         }
 
+        let (act_planes, prompt_gemm) = (default_act_planes(&cfg), default_prompt_gemm(&cfg));
         Ok(Self {
             cfg,
             quant,
@@ -2294,6 +2343,8 @@ impl<'a> Model<'a> {
             stream: None,
             gpu_plans: Default::default(),
             stream_choice: Default::default(),
+            act_planes,
+            prompt_gemm,
         })
     }
 
@@ -2449,6 +2500,9 @@ impl<'a> Model<'a> {
     pub fn logits_raw(&self, hidden: &[f32], t: usize) -> Vec<f32> {
         let cfg = &self.cfg;
         let _timer = prof::start(Cat::Head);
+        let _planes = self
+            .act_planes
+            .map(|p| crate::quant::act_planes_scope(crate::quant::ActPlanes::all(p.1)));
         let mut logits = crate::kernels::zeros_from(t * cfg.vocab_size, 1 << 16);
         let _unit = crate::stream::enter(&self.stream, self.layer_unit(self.layers.len()));
         linear(&self.head, cfg.vocab_size, cfg.hidden_size, hidden, t, &mut logits);
@@ -2597,6 +2651,8 @@ impl<'a> Model<'a> {
     fn forward_hidden_cpu(&self, sess: &mut Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
+        let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope(p.0));
+        let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
         if t > 1 {
             let _ = self.gpu_plan();
         }
@@ -3696,6 +3752,27 @@ impl SendPtr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model with routed experts loads with three planes (two for the head) and the routed
+    /// models' prompt GEMM; one without keeps the process's planes and the engine's GEMM.
+    #[test]
+    fn routed_experts_take_the_planes() {
+        let cfg = |moe: bool| -> TextConfig {
+            serde_json::from_value(serde_json::json!({
+                "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "enable_moe_block": moe,
+                "num_experts": 4, "top_k_experts": 2, "moe_intermediate_size": 32,
+            }))
+            .unwrap()
+        };
+        if std::env::var_os("OXINFER_GEMMA_ACT_PLANES").is_none() {
+            let want = (crate::quant::ActPlanes::all(MOE_DECODE_PLANES), MOE_DECODE_PLANES.min(HEAD_PLANES));
+            assert!(default_act_planes(&cfg(true)) == Some(want));
+            assert!(default_act_planes(&cfg(false)).is_none());
+        }
+        assert_eq!(default_prompt_gemm(&cfg(true)), Some(crate::kernels::routed_prompt_gemm()));
+        assert_eq!(default_prompt_gemm(&cfg(false)), None);
+    }
 
     /// The prefill attention (GEMMs over shared key / value copies) against the per-head loop,
     /// for a chunk after earlier positions, with and without a window, and short blocks.

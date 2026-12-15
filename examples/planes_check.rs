@@ -105,12 +105,29 @@ impl Lm for oxinfer::deepseek4::DeepSeek4Model<'_> {
         self.act_planes = (ActPlanes::all(n), n.min(oxinfer::deepseek4::HEAD_PLANES));
     }
 }
-lm_global!(
-    oxinfer::model::Model<'_>,
-    oxinfer::model::Session,
-    forward_hidden,
-    |m: &oxinfer::model::Model| m.cfg.vocab_size
-);
+impl Lm for oxinfer::model::Model<'_> {
+    type Sess = oxinfer::model::Session;
+    fn session(&self) -> Self::Sess {
+        self.new_session()
+    }
+    fn pass(&self, s: &mut Self::Sess, ids: &[u32], chunk: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        for c in ids.chunks(chunk) {
+            let hs = self.forward_hidden(s, c);
+            out.extend(self.logits(&hs, c.len()));
+        }
+        out
+    }
+    fn step(&self, s: &mut Self::Sess, id: u32) -> Vec<f32> {
+        self.forward(s, &[id])
+    }
+    fn vocab(&self) -> usize {
+        self.cfg.vocab_size
+    }
+    fn planes(&mut self, n: usize) {
+        self.act_planes = Some((ActPlanes::all(n), n.min(oxinfer::model::HEAD_PLANES)));
+    }
+}
 
 impl Lm for oxinfer::mistral4::Mistral4Model<'_> {
     type Sess = oxinfer::mistral4::Mistral4Session;

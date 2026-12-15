@@ -141,3 +141,46 @@ amplifies rounding through its routing, and this prompt position amplifies it mo
   at near-ties after 80, 137 and 34 tokens; llama.cpp's CPU backend leaves its Metal one after 5
   and 122 tokens (and agrees for all 200 on the second prompt). `OXINFER_GPU_DECODE_CHECK=1` puts single GPU and CPU decode steps (same caches) at
   a KL of about 1e-3, up to 0.09 at a routing near-tie.
+
+### The CPU's int8 activations: three planes (December 2026)
+
+The CPU's decode kernels and its prompt GEMM round activations to int8 per block of 32, and
+this model's routers turn that into other experts
+([performance.md](performance.md#cpu-decode-activations-in-int8-planes-december-2026)).
+Measured with `examples/planes_check` on a DGX Spark (20 threads, load 0 to 20 from the job
+itself; `ggml-org/gemma-4-26B-A4B-it-GGUF:Q4_0`; seven raw prompts: code, prose, a question,
+Rust, a story, JSON of 16 to 85 tokens, and a long one of 456), each prompt read by the float
+kernels, then 200 greedy tokens with one, two and three int8 planes, against the float pass of
+the prompt and the text:
+
+| 200 greedy steps after a float prompt | 1 plane | 2 planes | 3 planes |
+|---|---|---|---|
+| mean KL of a step from the float pass, the seven texts | 4.0e-3 to 1.2e-1 | 3.2e-6 to 2.2e-2 | 2.7e-11 to 6.1e-5 |
+| steps of the 1400 more than 1e-4 away | 1146 | 438 | 7 |
+| steps with another top token | 12 | 1 | 0 |
+| texts that part from the float pass's (at step) | 5 of 7 (2, 1, 2, 0, 80) | 1 of 7 (75) | 0 of 7 |
+| tok/s: the short prompts, the long one (two rounds in turn) | 36.0 to 38.1, 30.6 to 31.7 | 34.7 to 35.9, 30.1 to 30.2 | 31.9 to 34.1, 27.5 to 28.9 |
+
+and the prompt by the kernel of its matmuls (each position's next-token distribution against
+the float GEMM's; the steps after it with three planes):
+
+| prompt GEMM | mean KL of a position, the six short prompts | the long prompt: mean KL, same top token of 456 | texts parting after it, of 7 (three-plane steps) | tok/s: short prompts, the long one |
+|---|---|---|---|---|
+| `fast` (one plane; the engine's default) | 4.6e-1 to 2.6 | 5.1e-1, 275 | 6 (four from their first token) | 133 to 219, 178 to 181 |
+| `int8x2` | 1.1e-3 to 1.9e-1 | 3.1e-2, 414 | 4 (two from their first token) | 93 to 134, 135 to 138 |
+| `int8x3` | 1.8e-9 to 7.1e-4 | 1.5e-9, 456 | 0 | 72 to 100, 106 to 107 |
+| `f32` | 0 | 0, 456 | 0 | 33 to 70, 98 to 100 |
+
+With one plane everywhere (what ran before) a prompt's positions are 0.5 to 2.6 from the
+float pass, the top token another at 181 of the long prompt's 456 positions, and four of the
+seven texts start with another token than the float pass's; the decode kernels with one
+plane give the same distance on a prompt fed seven tokens at a time (2.3 and 1.4 on two of
+the prompts), so it is the rounding and not one kernel. The model now loads with **three
+planes** (two for the output head) and reads its prompts with the routed models' GEMM
+(`int8x3` on an aarch64 CPU without SME, the exact kernels elsewhere):
+`OXINFER_GEMMA_ACT_PLANES=1` and `OXINFER_PREFILL_GEMM=fast` give what ran before, and a GEMM
+chosen with `--prefill-gemm` or by the server is kept. With the defaults on the Spark the
+seven texts are the float pass's, at 32.2 to 33.8 tok/s on the short prompts and 27.0 to 27.9
+on the long one (10 to 12% under one plane), and a prompt is read at 72 to 100 and 106 to 107
+tok/s (133 to 219 and 178 to 181 before). Not measured: x86-64 (the exact kernels there) and
+an Apple CPU with SME. The GPU plans are not changed by this.
