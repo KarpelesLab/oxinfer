@@ -121,7 +121,12 @@ fn main() -> Result<()> {
     for step in 0..=n_gen {
         let mut hs = Vec::new();
         for c in next.chunks(chunk.max(1)) {
-            hs = m.forward_hidden_mm(&mut sess, c, &[]);
+            // (The prompt as the engine reads it: with the prompt's kernels.)
+            hs = if step == 0 {
+                oxinfer::kernels::lm_prefill(|| m.forward_hidden_mm(&mut sess, c, &[]))
+            } else {
+                m.forward_hidden_mm(&mut sess, c, &[])
+            };
         }
         let l = m.logits(&hs[hs.len() - h..], 1);
         rows.extend(l.iter().flat_map(|v| v.to_le_bytes()));
