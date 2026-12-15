@@ -1564,6 +1564,10 @@ pub struct Inkling2Model<'a> {
     pub gpu_budget: Option<u64>,
     /// The checkpoint's size (what a GPU engine maps).
     weight_bytes: u64,
+    /// The int8 planes the CPU's decode kernels round activations to (passes of up to
+    /// [`crate::kernels::decode_max_tokens`] tokens over quantized matrices), and those of the
+    /// output head's input: [`default_act_planes`] at load.
+    pub act_planes: (crate::quant::ActPlanes, usize),
 }
 
 struct Loader<'a, 'c> {
@@ -1910,6 +1914,39 @@ impl<'a> Loader<'a, '_> {
     }
 }
 
+/// The int8 planes a model's CPU decode kernels round activations to
+/// ([`crate::quant::ActPlanes`]), and those of the output head's input (a dense product of its
+/// own): [`DECODE_PLANES`] for every product and [`HEAD_PLANES`] at most for the head, or
+/// `OXINFER_INKLING_ACT_PLANES`: one digit for all (`1`: one plane, the kernels' rounding
+/// before) or five (attention and gate projections, the experts' gate / up, their down, a dense
+/// MLP's down, the head: `13311`).
+pub fn default_act_planes() -> (crate::quant::ActPlanes, usize) {
+    static M: std::sync::OnceLock<(crate::quant::ActPlanes, usize)> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        let v = std::env::var("OXINFER_INKLING_ACT_PLANES").ok();
+        match v.as_deref().and_then(crate::quant::ActPlanes::parse) {
+            Some((p, more)) => (p, more.first().copied().unwrap_or(p.dense)),
+            None => (crate::quant::ActPlanes::all(DECODE_PLANES), DECODE_PLANES.min(HEAD_PLANES)),
+        }
+    })
+}
+
+/// The planes of [`default_act_planes`] without the environment's. One plane (the int8 rounding
+/// of llama.cpp's activations) leaves a decode step 1e-3 in KL from the float pass and routes
+/// tokens to other experts at near ties: prompts fed through the decode kernels keep the top
+/// token at 348 to 355 of 394 positions. Two planes are 1e-8 away but still move a route now
+/// and then (2 of 500 positions on the release, 13 of 394 top tokens on a 4-bit file); three
+/// are the float pass (4e-11, as the device's passes are). A plane more costs a dot product per
+/// weight block: on a DGX Spark, whose decoding is bound by memory, three planes cost 5 to 10%
+/// of the decode speed and no more than two; on x86-64 the kernels are bound by arithmetic and
+/// each plane adds 13 to 26% to a matvec (docs/inkling.md).
+pub const DECODE_PLANES: usize = if cfg!(target_arch = "aarch64") { 3 } else { 2 };
+
+/// Most planes of the output head's input by default: its rounding moves the logits and nothing
+/// after them (0.2 with one plane, 8e-4 with two, 1e-4 with three, where the float paths are
+/// 1e-4 from each other), and its matrix is the largest a token reads.
+pub const HEAD_PLANES: usize = 2;
+
 #[inline]
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -2057,6 +2094,7 @@ impl<'a> Inkling2Model<'a> {
             retired: Vec::new(),
             gpu_budget: None,
             weight_bytes: files.total_bytes(),
+            act_planes: default_act_planes(),
         };
         // Routed experts that cannot all stay in memory are read through the page cache as they
         // are routed: no accelerator mapping may pin them.
@@ -2561,6 +2599,7 @@ impl<'a> Inkling2Model<'a> {
         let mut logits = vec![0f32; t * v];
         {
             let _unit = crate::stream::enter(&self.stream, self.layers.len());
+            let _planes = crate::quant::act_planes_scope(crate::quant::ActPlanes::all(self.act_planes.1));
             linear(&self.lm_head, v, c.hidden_size, hidden, t, &mut logits);
         }
         if u < v {
@@ -2856,6 +2895,7 @@ impl<'a> Inkling2Model<'a> {
         // page by the threads that write them first, which on 32 cores cost more than the
         // kernels (a decode step's are too small to be kept).
         let _scratch = crate::kernels::ScratchScope::open();
+        let _planes = crate::quant::act_planes_scope(self.act_planes.0);
         let mut x = self.embed_rows(tokens, mm);
         let iv = sess.iv.active().then(|| sess.iv.clone());
         let point = |p: usize, x: &mut [f32]| {
@@ -4275,6 +4315,70 @@ mod tests {
         eprintln!(
             "[Inkling-2 on the CPU: passes of 16 to 72 tokens within {worst:.1e} of the one-token steps' logits on their experts; of {routed} routes the passes' own differ at near ties (prompt, pass, position, application, gap): {moved:?}]"
         );
+    }
+
+    /// The CPU's decode kernels over int8 matrices with their activations in one, two and three
+    /// int8 planes ([`Inkling2Model::act_planes`]): passes of up to 7 tokens have the one-token
+    /// steps' bits whatever the planes, and with three planes the steps are the float pass (the
+    /// prompt in one pass on the f32 kernels) as closely as a float pass cut otherwise is,
+    /// where one plane is a hundred times further. On the experts of the three-plane steps
+    /// ([`route_tape`]), as in [`long_passes_match_one_token_steps_cpu`].
+    #[test]
+    fn decode_planes_reach_the_float_pass_cpu() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-ink-tiny-planes-{}", std::process::id()));
+        tiny::write_tiny_metal_wide(&dir, 7).unwrap();
+        let files = ModelFiles::open(&dir, true).unwrap();
+        let load = |planes: usize| {
+            let mut m = Inkling2Model::load(Inkling2Config::load(&dir).unwrap(), &files, Quant::Q8).unwrap();
+            let _ = m.device.set(None);
+            m.act_planes = (crate::quant::ActPlanes::all(planes), planes);
+            m
+        };
+        let u = load(1).cfg.unpadded_vocab_size;
+        let prompt = tokens(40, 3);
+        let far = |x: &[f32], y: &[f32]| {
+            x.chunks(u).zip(y.chunks(u)).fold(0f32, |w, (x, y)| {
+                let scale = y.iter().fold(0f32, |w, v| w.max(v.abs()));
+                w.max(x.iter().zip(y).fold(0f32, |w, (p, q)| w.max((p - q).abs())) / scale)
+            })
+        };
+        let m3 = load(3);
+        let (three, tape) = run_taped(&m3, &prompt, 1, route_tape::Tape::default());
+        let tape = route_tape::Tape { replay: true, ..tape };
+        let (float, mut tape) = run_taped(&m3, &prompt, prompt.len(), tape);
+        let mut dist = vec![far(&three, &float)];
+        for planes in [2, 1] {
+            let m = load(planes);
+            let one;
+            (one, tape) = run_taped(&m, &prompt, 1, tape);
+            let seven;
+            (seven, tape) = run_taped(&m, &prompt, 7, tape);
+            assert_eq!(bits(&seven), bits(&one), "passes of 7 with {planes} planes");
+            dist.push(far(&one, &float));
+        }
+        let (seven, _) = run_taped(&m3, &prompt, 7, tape);
+        assert_eq!(bits(&seven), bits(&three), "passes of 7 with three planes");
+        eprintln!(
+            "[Inkling-2 on the CPU, int8 matrices: decode steps with 3 / 2 / 1 activation planes are {:.1e} / {:.1e} / {:.1e} of the logits' scale from the float pass]",
+            dist[0], dist[1], dist[2]
+        );
+        assert!(
+            dist[0] < 1e-3,
+            "three planes: {:.1e} of the logits' scale from the float pass",
+            dist[0]
+        );
+        assert!(
+            dist[1] < 1e-2,
+            "two planes: {:.1e} of the logits' scale from the float pass",
+            dist[1]
+        );
+        assert!(
+            dist[2] > 10.0 * dist[0],
+            "one plane ({:.1e}) no further than three ({:.1e})",
+            dist[2],
+            dist[0]
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

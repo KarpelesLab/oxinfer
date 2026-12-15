@@ -4,7 +4,7 @@
 //! feeding each of them one at a time; `vocab` is the unpadded vocabulary):
 //!
 //! ```text
-//! inkling2_check MODEL REF.safetensors [--chunk N] [--image FILE] [--dump FILE] [--cpu] [--mmap] [--stream]
+//! inkling2_check MODEL REF.safetensors [--chunk N] [--image FILE] [--dump FILE] [--cpu] [--mmap] [--stream] [--self]
 //! ```
 //!
 //! Prints, for the prefill (in chunks of N tokens, default the whole prompt) and for the
@@ -19,6 +19,10 @@
 //! `inkling2_loop` unrolled) and the last output, `[n, steps + 1, hidden]` f32.
 //! `--prompt-text FILE` also checks that the model's tokenizer gives the reference's ids on the
 //! text of its prompt.
+//! `--self` compares with the model's own float pass instead of the reference's logits: the
+//! reference's prompt and greedy tokens in one pass (the f32 prompt kernels, or the device's),
+//! which is what the weights of a requantized file say; then `--chunk 7` and the decode steps
+//! show the rounding of the CPU's decode kernels alone (`OXINFER_INKLING_ACT_PLANES`).
 //! `--dump` writes the logits compared (prefill rows, then decode rows; f32). `--stream` reads
 //! the weights through the streamer (see docs/streaming.md), as an oversized checkpoint is.
 
@@ -84,6 +88,7 @@ fn main() -> Result<()> {
     let model = args.next().context(usage)?;
     let refp = args.next().context(usage)?;
     let (mut chunk, mut cpu, mut mmap, mut stream, mut vision_only) = (None, false, false, false, false);
+    let mut own = false;
     let mut dump: Option<String> = None;
     let mut feats_out: Option<String> = None;
     let mut prompt_text: Option<String> = None;
@@ -96,6 +101,7 @@ fn main() -> Result<()> {
             "--mmap" => mmap = true,
             "--stream" => stream = true,
             "--vision-only" => vision_only = true,
+            "--self" => own = true,
             "--dump" => dump = Some(args.next().context("--dump FILE")?),
             "--feats" => feats_out = Some(args.next().context("--feats FILE")?),
             "--prompt-text" => prompt_text = Some(args.next().context("--prompt-text FILE")?),
@@ -146,7 +152,7 @@ fn main() -> Result<()> {
     };
     let st = SafeTensors::open(Path::new(&refp), true)?;
     let ids = i64s(&st, "ids")?;
-    let refs = f32s(&st, "logits")?;
+    let mut refs = f32s(&st, "logits")?;
     let vocab = m.cfg.unpadded_vocab_size;
     if let Some(path) = &prompt_text {
         // The model's tokenizer (a GGUF file's is rebuilt from its vocabulary) on the
@@ -227,6 +233,18 @@ fn main() -> Result<()> {
         let bytes: Vec<u8> = f.iter().flat_map(|x| x.to_le_bytes()).collect();
         std::fs::write(path, bytes).with_context(|| format!("write {path}"))?;
     }
+    // `--self`: the prompt and the reference's greedy tokens in one float pass of this model.
+    let mut own_decode = None;
+    if own {
+        let mut all = ids.clone();
+        if st.info("gen").is_some() {
+            all.extend(i64s(&st, "gen")?);
+        }
+        let hs = m.forward_capture(&mut m.new_session(), &all, &overrides(0, all.len()), &[], &mut Vec::new());
+        let mut l = m.logits(&hs, all.len());
+        own_decode = Some(l.split_off(ids.len() * vocab));
+        refs = l;
+    }
     let mut sess = m.new_session();
     let mut ours = Vec::with_capacity(refs.len());
     let t0 = std::time::Instant::now();
@@ -243,7 +261,10 @@ fn main() -> Result<()> {
 
     if st.info("gen").is_some() {
         let gen_ids = i64s(&st, "gen")?;
-        let dref = f32s(&st, "decode_logits")?;
+        let dref = match own_decode {
+            Some(d) => d,
+            None => f32s(&st, "decode_logits")?,
+        };
         let mut got = Vec::with_capacity(dref.len());
         let mut back = Vec::with_capacity(dref.len());
         let mut sess2 = sess.clone();
