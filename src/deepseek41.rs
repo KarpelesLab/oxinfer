@@ -400,6 +400,13 @@ struct Shared {
     cand: Vec<Option<Vec<u32>>>,
 }
 
+/// `OXINFER_DS4_KEEP_TAIL=0`: a prefill pass of a streamed model does not ask the part cache to
+/// keep the experts of its last tokens ([`STREAM_KEEP_TAIL`]), for comparisons.
+fn keep_tail() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OXINFER_DS4_KEEP_TAIL").is_none_or(|v| v != "0"))
+}
+
 /// The blocks (sorted) kept for a query with scores `s` over its visible compressed positions:
 /// the `topk` blocks of `bs` positions with the best position, the newest block always among
 /// them. None when every block is kept.
@@ -562,9 +569,15 @@ pub(super) fn forward(
             }
         };
         let need: NeedExperts = m.stream.as_ref().map(|_| &need as &dyn Fn(&[usize]));
+        let keep = |ids: &[usize]| {
+            if let Some(s) = &m.stream {
+                s.keep_parts(l, ids)
+            }
+        };
+        let keep: NeedExperts = m.stream.as_ref().filter(|_| keep_tail()).map(|_| &keep as &dyn Fn(&[usize]));
         let hook = iv.as_ref().and_then(|s| s.hook(l, start));
         let im: &[bool] = if any_image { &image } else { &[] };
-        moe_forward(c, &layer.moe, &xf, tokens, im, t, &mut o, need, hook.as_ref());
+        moe_forward(c, &layer.moe, &xf, tokens, im, t, &mut o, need, keep, hook.as_ref());
         let ph = prof::phase(1, "hc mix");
         hc_post(c, &mut x, &o, &post, &comb, t);
         drop(ph);

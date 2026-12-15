@@ -1415,7 +1415,7 @@ impl<'a> DeepSeek4Model<'a> {
         need: NeedExperts,
         hook: Option<&NeuronHook>,
     ) {
-        moe_forward(&self.cfg, m, x, tokens, &[], t, y, need, hook)
+        moe_forward(&self.cfg, m, x, tokens, &[], t, y, need, None, hook)
     }
 
     /// One layer's attention over `xa` (`[t, H]`, the normed block input) into `out`.
@@ -2078,9 +2078,22 @@ fn route(c: &DeepSeek4Config, m: &Moe, logits: &[f32], token: u32, image: bool) 
     idx.into_iter().zip(w).map(|(i, v)| (i, v * rs)).collect()
 }
 
+/// The last tokens of a pass of more than that many whose routed experts a streamed V4.1 model
+/// asks its part cache to keep ([`crate::stream::StreamHook::keep_parts`]): the first decode
+/// steps after a prompt route to them more than to what the cache holds of the text before, of
+/// another subject or the same. DeepSeek-V4.1-Flash-1214 AD-MXFP4 (40 layers of 384 experts, a
+/// part cache of 3,360 of them), the routes of two 620-640-token prompts and their 200-token
+/// replies replayed against the cache the other's reply left: the first 10 steps miss 67 and 74
+/// experts a step of 240 keeping nothing, 48 and 56 keeping the last 8 tokens' experts, 39 and
+/// 51 the last 16, 29 and 48 the last 24, 30 and 50 the last 32. Measured on the model
+/// (docs/deepseek-v4.md): 40 and 61 against 86 and 92.
+pub(crate) const STREAM_KEEP_TAIL: usize = 24;
+
 /// The MoE block of the target or of a DSpark stage (`hook`: neuron edits of the shared expert
 /// and of the routed ones, on the input of their down projection). `image`: the tokens inside an
-/// image span (V4.1's own selection bias; empty: none).
+/// image span (V4.1's own selection bias; empty: none). `keep`: called before `need` in a pass
+/// of more than [`STREAM_KEEP_TAIL`] tokens with the experts of its last tokens, the last
+/// token's first.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_forward(
     c: &DeepSeek4Config,
@@ -2091,6 +2104,7 @@ pub(crate) fn moe_forward(
     t: usize,
     y: &mut [f32],
     need: NeedExperts,
+    keep: NeedExperts,
     hook: Option<&NeuronHook>,
 ) {
     let h = c.hidden_size;
@@ -2135,6 +2149,17 @@ pub(crate) fn moe_forward(
         .map(|(i, (lg, &tk))| route(c, m, lg, tk, image.get(i).copied().unwrap_or(false)))
         .collect();
     drop(ph);
+    if let Some(keep) = keep.filter(|_| t > STREAM_KEEP_TAIL) {
+        let mut ids: Vec<usize> = Vec::new();
+        for r in routes.iter().rev().take(STREAM_KEEP_TAIL) {
+            for e in r {
+                if !ids.contains(&e.0) {
+                    ids.push(e.0);
+                }
+            }
+        }
+        keep(&ids);
+    }
     let _p = prof::phase(10, "experts");
     m.experts.forward(x, t, h, &routes, y, need, hook, Some(&shared));
 }
@@ -2267,7 +2292,7 @@ impl<'a> Ds4Draft<'a> {
                 let (fpre, post, comb) = v41::mixes(c, &layer.hc_ffn, &x, nb);
                 let xf = v41::collapse(c, &apre, &x, Some(&layer.ffn_norm), nb);
                 o.fill(0.0);
-                moe_forward(c, &layer.moe, &xf, &tokens, &[], nb, &mut o, None, None);
+                moe_forward(c, &layer.moe, &xf, &tokens, &[], nb, &mut o, None, None, None);
                 hc_post(c, &mut x, &o, &post, &comb, nb);
                 pre = fpre;
                 continue;
@@ -2277,7 +2302,7 @@ impl<'a> Ds4Draft<'a> {
             hc_post(c, &mut x, &o, &post, &comb, nb);
             let (xf, post, comb) = hc_pre(c, &layer.hc_ffn, &layer.ffn_norm, &x, nb);
             o.fill(0.0);
-            moe_forward(c, &layer.moe, &xf, &tokens, &[], nb, &mut o, None, None);
+            moe_forward(c, &layer.moe, &xf, &tokens, &[], nb, &mut o, None, None, None);
             hc_post(c, &mut x, &o, &post, &comb, nb);
         }
         let raw = match &self.hc_head {

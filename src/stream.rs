@@ -384,6 +384,13 @@ impl StreamPlan {
     }
 }
 
+/// Whether a pass that used `used` of a unit's `parts` on-demand parts is a scan: half of them or
+/// more, 16 at least (a prefill chunk of a MoE: nearly every expert of every layer, again at
+/// the next chunk).
+fn scan_pass(used: usize, parts: usize) -> bool {
+    used >= 16 && 2 * used >= parts
+}
+
 /// A page-aligned piece of a unit: its address, length and place in a file.
 #[derive(Clone, Copy, Debug)]
 struct Span {
@@ -429,6 +436,9 @@ struct PartCache {
     /// With an accelerator mapping the cached parts (`StreamHook::track_parts`): the parts let in
     /// (true) and out (false) since it last looked.
     log: Option<Vec<((usize, usize), bool)>>,
+    /// Parts a pass over most of their unit's parts wants kept after it, the most wanted first
+    /// (`StreamHook::keep_parts`).
+    keep: Vec<(usize, usize)>,
 }
 
 impl PartCache {
@@ -480,6 +490,31 @@ impl PartCache {
         }
         for (stamp, v) in skipped {
             self.by_use.insert(stamp, v);
+        }
+        out
+    }
+
+    /// The parts a unit's pass `used` (no longer in use) go to the cache; returns the parts to
+    /// evict. A `scan` (a pass over most of the unit's parts) only fills free room with them,
+    /// except those of `keep` (the most wanted first), which enter as the most recently used
+    /// parts do.
+    fn settle(
+        &mut self,
+        used: &[(usize, usize)],
+        keep: &[(usize, usize)],
+        scan: bool,
+        bytes: &dyn Fn((usize, usize)) -> u64,
+    ) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let kept = |k: &(usize, usize)| scan && keep.contains(k);
+        for &k in used.iter().filter(|k| !kept(k)) {
+            out.extend(self.admit(k, bytes(k), scan));
+        }
+        // The most wanted last, so that it is the most recent.
+        for &k in keep.iter().rev().filter(|k| scan && used.contains(k)) {
+            if !self.touch(k) {
+                out.extend(self.admit(k, bytes(k), false));
+            }
         }
         out
     }
@@ -618,6 +653,15 @@ impl StreamHook {
     /// cache. Returns the bytes requested (counted as read from storage).
     pub fn advise_parts(&self, i: usize, ids: &[usize]) -> u64 {
         self.s.advise_parts(self.base + i, ids)
+    }
+    /// Before [`Self::need_parts`] of a pass that uses most parts of the model's unit `i` (a
+    /// prefill pass over a MoE layer, which the part cache otherwise only fills free room
+    /// with): the parts `ids` of them, the most wanted first, are kept after the pass as the
+    /// most recently used parts are, in place of the ones used longest ago, as far as two
+    /// thirds of the part cache go (each unit its share). For the experts of a prompt's last
+    /// tokens, which the first decode steps route to more than to another subject's.
+    pub fn keep_parts(&self, i: usize, ids: &[usize]) {
+        self.s.keep_parts(self.base + i, ids);
     }
     /// The streamer's settings.
     pub fn options(&self) -> &StreamOptions {
@@ -1041,6 +1085,10 @@ impl Streamer {
             drop(st);
             let mut pc = inner.parts.lock().unwrap();
             pc.pending.retain(|k| !(k.0 == u && ids.contains(&k.1)));
+            // A pass over most of the unit's parts (`release_parts`) leaves the order of the
+            // cached ones as the passes before it left it: what it wants kept, it says
+            // (`keep_parts`).
+            let scan = scan_pass(ids.len(), unit.parts.len());
             for &p in ids {
                 let Some(part) = unit.parts.get(p) else { continue };
                 if pc.in_use.contains(&(u, p)) {
@@ -1052,7 +1100,7 @@ impl Streamer {
                     pc.ready.swap_remove(i);
                     inner.c.parts_prefetch_used.fetch_add(1, Relaxed);
                 }
-                if pc.touch((u, p)) {
+                if if scan { pc.entries.contains_key(&(u, p)) } else { pc.touch((u, p)) } {
                     inner.c.parts_cached.fetch_add(1, Relaxed);
                 }
                 // Cached parts are probed too (the OS may have dropped some of their pages).
@@ -1158,10 +1206,28 @@ impl Streamer {
         inner.cv.notify_all();
     }
 
+    fn keep_parts(&self, u: usize, ids: &[usize]) {
+        let inner = &self.inner;
+        let Some(unit) = inner.units.get(u) else { return };
+        let mut pc = inner.parts.lock().unwrap();
+        pc.keep.retain(|k| k.0 != u);
+        // Two thirds of the part cache, a unit's share of it.
+        let units = inner.units.iter().filter(|x| !x.parts.is_empty()).count().max(1) as u64;
+        let mut room = pc.cap / 3 * 2 / units;
+        for &p in ids {
+            let Some(part) = unit.parts.get(p) else { continue };
+            if part.bytes > room {
+                break;
+            }
+            room -= part.bytes;
+            pc.keep.push((u, p));
+        }
+    }
+
     /// After unit `u`: its parts go to the part cache, or out of the page cache when that is full.
     fn release_parts(&self, u: usize) {
         let inner = &self.inner;
-        let mut out = Vec::new();
+        let out;
         {
             let mut pc = inner.parts.lock().unwrap();
             // Predictions for this unit that no pass asked for are dropped (or cached) too.
@@ -1185,10 +1251,10 @@ impl Streamer {
             // prompt: 82% of the experts it needed were cached instead of 51%, 300 GB read
             // instead of 717, 79.4 tok/s instead of 74.6).
             // (Units of a few parts keep least-recently-used.)
-            let scan = used.len() >= 16 && 2 * used.len() >= inner.units[u].parts.len();
-            for k in used {
-                out.extend(pc.admit(k, inner.units[k.0].parts[k.1].bytes, scan));
-            }
+            let scan = scan_pass(used.len(), inner.units[u].parts.len());
+            let keep: Vec<(usize, usize)> = pc.keep.iter().copied().filter(|k| k.0 == u).collect();
+            pc.keep.retain(|k| k.0 != u);
+            out = pc.settle(&used, &keep, scan, &|k| inner.units[k.0].parts[k.1].bytes);
         }
         inner.queue_evictions(out.into_iter().map(|(u, p)| Evict::Part(u, p)));
     }
@@ -2386,6 +2452,36 @@ mod tests {
         assert_eq!(pc.admit((3, 0), 10, true), vec![(3, 0)]);
         assert!(pc.entries.contains_key(&(1, 0)) && !pc.entries.contains_key(&(3, 0)));
         assert_eq!(pc.used, 30);
+    }
+
+    /// After a scan the parts it asked to keep are the most recent ones, the most wanted last
+    /// to go; the others it used only fill free room.
+    #[test]
+    fn scan_keeps_the_parts_asked_for() {
+        let mut pc = PartCache {
+            cap: 40,
+            ..Default::default()
+        };
+        for p in 0..4 {
+            assert!(pc.admit((0, p), 10, false).is_empty());
+        }
+        // A scan of unit 1 used parts 0..6 and wants 5, then 4, kept; 0..4 find no room.
+        let used: Vec<(usize, usize)> = (0..6).map(|p| (1, p)).collect();
+        let mut out = pc.settle(&used, &[(1, 5), (1, 4)], true, &|_| 10);
+        out.sort_unstable();
+        assert_eq!(out, vec![(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 3)]);
+        assert_eq!(pc.used, 40);
+        // The oldest are now unit 0's two, then (1, 4), then (1, 5).
+        assert_eq!(pc.admit((2, 0), 10, false), vec![(0, 2)]);
+        assert_eq!(pc.admit((2, 1), 10, false), vec![(0, 3)]);
+        assert_eq!(pc.admit((2, 2), 10, false), vec![(1, 4)]);
+        assert!(pc.entries.contains_key(&(1, 5)));
+        // A kept part already cached is made recent; without a scan nothing is special.
+        let mut out = pc.settle(&[(2, 0), (3, 0)], &[(2, 0)], true, &|_| 10);
+        out.sort_unstable();
+        assert_eq!(out, vec![(3, 0)]);
+        assert_eq!(pc.admit((3, 1), 10, false), vec![(1, 5)]);
+        assert_eq!(pc.settle(&[(4, 0)], &[(4, 0)], false, &|_| 10), vec![(2, 1)]);
     }
 
     /// A unit whose tensors are on-demand parts (MoE experts): the parts read back intact, are
