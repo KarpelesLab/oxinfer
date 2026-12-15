@@ -196,11 +196,9 @@ A GGUF model uses the `dspark*.gguf` beside it (its folder or the one above) by 
 a discrete CUDA card, where a draft nobody asked for is not used). A default draft that does not load or fit is left with a one-line note and the model
 decodes plainly (see [speculative decoding](speculative-decoding.md)); the loader reads the 41
 tensors of unsloth's Q8_0 file against the headers of the model's six `UD-IQ1_S` parts
-(`dspark_check MODEL DRAFT --load`). That check is all the default-draft path (the fetch with
-the model, the fallback when the draft does not load) has had on these weights: no generation
-was run with it since, the repository's smallest quantization (`UD-IQ1_S`, 233 GB in the
-December 2026 listing; the draft file is 2.25 GB) being too large for the 96 GB machine that
-was free for it (the agreement and speed figures below are of the draft given by path).
+(`dspark_check MODEL DRAFT --load`), and the default-draft path (the fetch with the model, the
+draft used unasked) is run on these weights [on a DGX Spark](#on-a-dgx-spark-ud-iq1_s) below
+(the other agreement and speed figures of this section are of the draft given by path).
 The commands:
 
 ```sh
@@ -273,3 +271,50 @@ always accepted (98% of those the draft gives at least 0.95, 75% at 0.7-0.95, 40
 which brings the storage reads per token back to the plain level. With the model in memory the
 verification is bound by compute and memory bandwidth and full blocks should pay off more (not
 measurable on a 128 GB machine).
+
+### On a DGX Spark, UD-IQ1_S
+
+A DGX Spark (GB10, 20 cores, 121 GB of unified memory, aarch64 Linux, CUDA) runs the
+repository's smallest quantization, `UD-IQ1_S` (233.0 GB in six parts), by streaming: the
+checkpoint is 1.9 times the memory, so the load says `streaming it (--stream
+--cache-budget-gb 91)`, keeps 17.7 GB of dense weights resident and reads the 214 GB of
+routed experts on demand. `--model unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-IQ1_S` with
+nothing else fetched 8 files there, the six parts, `mmproj-BF16.gguf` (3.44 GB) and
+`dspark-Mistral-Large-4-1T-A52B-Q8_0.gguf` (2.25 GB), the last two each with its note, and
+the run that followed used the draft (3 draft tokens, the 0.85 cutoff of a streamed model).
+
+Generation (`--temp 0`, 128 tokens, `--no-system --no-lookup`; tok/s, then tokens per
+verification pass and drafts accepted; one run each, while another session's download wrote
+to the same disk; a run with the draft counts 127 tokens, its first one coming with the
+prompt):
+
+| prompt, device | plain | default (3 drafts, cutoff 0.85) | 3 drafts, no cutoff |
+|---|---|---|---|
+| sky, CUDA | 0.595 | 0.626 (2.49, 93%) | 0.523 (2.89, 64%) |
+| Python function, CUDA | 0.565 | 0.559 (2.27, 92%) | 0.472 (2.95, 66%) |
+| short story, CUDA | 0.619 | 0.623 (2.08, 88%) | 0.518 (2.70, 57%) |
+| JSON list, CUDA | 0.628 | 0.666 (2.65, 99%) | 0.618 (3.53, 84%) |
+| sky, `--device cpu` | 0.607 | 0.635 (2.49, 93%) | 0.524 (2.89, 64%) |
+| Python function, `--device cpu` | 0.560 | 0.586 (2.65, 94%) | 0.524 (3.26, 77%) |
+| short story, `--device cpu` | 0.624 | 0.635 (2.02, 90%) | 0.499 (2.59, 55%) |
+| JSON list, `--device cpu` | 0.625 | 0.663 (2.59, 99%) | 0.596 (3.53, 84%) |
+
+Decoding there waits on storage: 83 to 89% of the time stalled on reads in the sky runs,
+218 GB read for the 128 plain tokens (1.70 GB a token), 221 GB with the default draft and
+272 GB without the cutoff (4.3 and 6.2 GB per verification pass). So the default draft is
+worth 0.99 to 1.06 times plain decoding, full blocks cost 2 to 20%, as on the M5 Max above,
+and the device changes nothing (the steps run on the CPU). The prompt itself took 25 to 67 s
+(21 to 39 tokens).
+
+Exactness: the 16 runs with a draft give the text of the plain run of the same device, and
+8 more with `OXINFER_CHECK_SPEC=1` (sky and Python, both devices, with and without the
+cutoff) again, with no difference reported between a verification pass and one-token steps.
+
+Against `tools/ref_dspark.py` on that machine (the real Q8_0 draft on the real target's
+features, the sky and Python prompts, 21 and 35 tokens): the same 3 drafts in every run;
+7.5e-3 to 3.5e-2 relative on the logits (KL up to 9.7e-4) as it runs by default, with CUDA
+or `--cpu` and with `--draft-device` cpu or gpu, and 2.5e-3 to 7.1e-3 (KL up to 2.3e-5) with
+`OXINFER_PREFILL_GEMM=f32`. The difference is the prompt GEMM, which rounds activations to
+int8 on this CPU under the context projection of the prompt's positions (the same finding as
+for [DeepSeek V4's draft](deepseek-v4.md#on-a-dgx-spark-the-real-draft-with-ud-iq1_s), where
+it moved no draft).
