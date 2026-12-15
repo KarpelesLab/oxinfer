@@ -2051,11 +2051,13 @@ fn ds4_default_draft_pays(model: &DeepSeek4Model, streamer: Option<&crate::strea
     #[cfg(test)]
     let (gpu, faked) = {
         let (g, parts) = tests::DS4_GATE.with(|c| c.get());
-        let faked = plan.zip(parts).map(|(_, (part_bytes, part_cache_bytes))| crate::stream::StreamPlan {
-            part_bytes,
-            part_cache_bytes,
-            ..Default::default()
-        });
+        let faked = plan
+            .zip(parts)
+            .map(|(_, (part_bytes, part_cache_bytes))| crate::stream::StreamPlan {
+                part_bytes,
+                part_cache_bytes,
+                ..Default::default()
+            });
         (g.unwrap_or(gpu), faked)
     };
     #[cfg(test)]
@@ -7599,8 +7601,11 @@ mod tests {
         /// the model's: whether decode steps run on the GPU (None: the model's answer), and a
         /// streamed model's `(bytes of routed experts, bytes its part cache holds)` (None: its
         /// plan's).
-        pub(super) static DS4_GATE: std::cell::Cell<(Option<bool>, Option<(u64, u64)>)> = const { std::cell::Cell::new((None, None)) };
+        pub(super) static DS4_GATE: std::cell::Cell<Ds4Gate> = const { std::cell::Cell::new((None, None)) };
     }
+
+    /// [`DS4_GATE`]'s value: GPU decoding, and the experts' bytes with those the part cache holds.
+    pub(super) type Ds4Gate = (Option<bool>, Option<(u64, u64)>);
 
     /// The default draft of a streamed DeepSeek V4.1 model follows the part cache where decoding
     /// runs on the GPU (`dspark::ds4_default_draft_pays`, the function of the CLI's load, in

@@ -825,10 +825,16 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-seeded-{}", std::process::id()));
             super::write_qwen4(&dir, false).unwrap();
             let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
-            let m: &'static QwenModel<'static> = Box::leak(Box::new(QwenModel::load(QwenConfig::load(&dir).unwrap(), files, Quant::Bf16).unwrap()));
+            let m: &'static QwenModel<'static> = Box::leak(Box::new(
+                QwenModel::load(QwenConfig::load(&dir).unwrap(), files, Quant::Bf16).unwrap(),
+            ));
             (m, files)
         };
-        let models = [("dense", load("seeded-d", false, true)), ("moe", load("seeded-m", true, true)), ("qwen4", q4)];
+        let models = [
+            ("dense", load("seeded-d", false, true)),
+            ("moe", load("seeded-m", true, true)),
+            ("qwen4", q4),
+        ];
         let samplers: [&dyn Fn(u64) -> Sampler; 3] = [
             &|seed| Sampler::new(0.6, 0, 1.0, seed),
             &|seed| Sampler::new(1.0, 12, 0.9, seed),

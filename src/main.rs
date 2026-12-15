@@ -5170,7 +5170,18 @@ fn run_dspark_rendered<M: oxinfer::dspark::CheckpointTarget<Sess: Clone>>(
         let logits = dec.prefill_mm(&ids[last..], chunk, &over(last, ids.len()));
         let prefill_secs = t.elapsed().as_secs_f64();
         prefill_trace_end(ps0, ids.len() - keep, prefill_secs);
-        let (d, said) = dspark_reply(args, &mut dec, tok, eos, fmt, stream, &mut sampler, &logits, &ids[keep..], prefill_secs);
+        let (d, said) = dspark_reply(
+            args,
+            &mut dec,
+            tok,
+            eos,
+            fmt,
+            stream,
+            &mut sampler,
+            &logits,
+            &ids[keep..],
+            prefill_secs,
+        );
         // (The reply's tokens the target has run: all but the last one, which a round commits
         // without running it.)
         let ran = model.session_len(&dec.sess).saturating_sub(ids.len()).min(d.tokens.len());

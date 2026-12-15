@@ -5703,7 +5703,13 @@ mod tests {
                     let lg = toy.logits(&hs[hs.len() - H..], 1);
                     let want = crate::generate::decode(&toy, &mut ps, lg, &mut sampler(seed), &[], 60, &mut |_| Flow::Continue).tokens;
                     // Draft lengths: fixed ones, then cost-aware rounds (0: the whole block).
-                    for (k, cost_aware, lookup) in [(1, false, false), (2, false, false), (3, false, true), (0, true, false), (0, true, true)] {
+                    for (k, cost_aware, lookup) in [
+                        (1, false, false),
+                        (2, false, false),
+                        (3, false, true),
+                        (0, true, false),
+                        (0, true, true),
+                    ] {
                         let mut dec = DsparkDecoder::new(
                             &toy,
                             d,
