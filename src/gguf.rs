@@ -996,7 +996,8 @@ impl Header {
             // 1 normal, 2 unknown, 3 control, 4 user-defined, 5 unused, 6 byte.
             match types.and_then(|ty| ty.get(id)).and_then(Value::as_u64).unwrap_or(1) {
                 3 | 4 => {
-                    let special = types.and_then(|ty| ty[id].as_u64()) == Some(3);
+                    let special = types.and_then(|ty| ty[id].as_u64()) == Some(3)
+                        && !(pre == "joyai-llm" && deepseek41_plain_added(id, tokens.len()));
                     added.push(json!({"id": id, "content": s, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special}));
                     // Tekken numbers its specials first (0..1000), DeepSeek's BOS / EOS / pad are
                     // 0..3 (MiniCPM5: 0..21): the model vocabulary must hold them too, or the tokenizer renumbers
@@ -1121,6 +1122,20 @@ impl Header {
         let j = serde_json::to_vec(&self.tokenizer_json()?)?;
         crate::tokenizer::Tokenizer::from_bytes(j).map_err(|e| anyhow::anyhow!("GGUF tokenizer: {e}"))
     }
+}
+
+/// Whether token `id` of DeepSeek V4.1's vocabulary (`vocab` tokens: the release's 129280) is
+/// an added token that its `tokenizer.json` does not mark special: the chat format's own
+/// (`<｜System｜>` 128799 through `<｜read_url｜>` 128845: `<｜User｜>`, `<｜Assistant｜>`, the
+/// reminder and task tokens, ...) and the image placeholder with the six tokens after it
+/// (129264 through 129270). llama.cpp's converter writes those that look like special tokens
+/// (`<｜...｜>`, `<|...|>`: 49 of the 54) as control tokens, which a tokenizer rebuilt from the
+/// header would then drop from a decode that skips special tokens, where the official
+/// tokenizer keeps them (and DeepSeek's `generate.py` decodes a reply with every token).
+/// Their ids and their encoding do not depend on this. A vocabulary of another size (a test
+/// model's) is taken as its header says.
+pub(crate) fn deepseek41_plain_added(id: usize, vocab: usize) -> bool {
+    vocab == 129280 && matches!(id, 128799..=128845 | 129264..=129270)
 }
 
 /// The Hugging Face name and shape of GGUF tensor `t` (None for tensors the loaders do not use).
@@ -1681,6 +1696,49 @@ pub fn scalar_metadata(h: &Header) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The added tokens of DeepSeek V4.1 that its `tokenizer.json` does not mark special, by
+    /// their ids in the release's vocabulary.
+    #[test]
+    fn deepseek41_plain_added_tokens() {
+        let plain: Vec<usize> = (0..129280).filter(|&id| deepseek41_plain_added(id, 129280)).collect();
+        assert_eq!(plain.len(), 54);
+        assert_eq!((plain[0], plain[46], plain[47], plain[53]), (128799, 128845, 129264, 129270));
+        // (A test model's vocabulary: as its header says.)
+        assert!(!(0..300).any(|id| deepseek41_plain_added(id, 300)));
+        assert!(!deepseek41_plain_added(128803, 129281));
+    }
+
+    /// A tokenizer rebuilt from a GGUF header of DeepSeek V4.1 (`$OXINFER_DS41_GGUF`: a file of
+    /// the model, its header is enough) decodes every token as the official `tokenizer.json`
+    /// (`$OXINFER_DS41_TOKENIZER`) does, special tokens skipped or not, and marks the same
+    /// tokens special.
+    #[test]
+    #[ignore = "needs DeepSeek-V4.1-Flash's tokenizer.json and a GGUF file of it"]
+    fn deepseek41_gguf_tokenizer_decodes_as_the_official_one() {
+        let gguf = std::env::var("OXINFER_DS41_GGUF").expect("OXINFER_DS41_GGUF=MODEL.gguf");
+        let json = std::env::var("OXINFER_DS41_TOKENIZER").expect("OXINFER_DS41_TOKENIZER=tokenizer.json");
+        let from_header = header(std::path::Path::new(&gguf)).unwrap().tokenizer().unwrap();
+        let official = crate::tokenizer::Tokenizer::from_file(json).unwrap();
+        let (mut same, mut kept) = (0, 0);
+        for id in 0..129280u32 {
+            for skip in [false, true] {
+                // (Ids the vocabulary does not use decode to nothing in both.)
+                assert_eq!(
+                    from_header.decode(&[id], skip).unwrap(),
+                    official.decode(&[id], skip).unwrap(),
+                    "token {id}, special tokens skipped: {skip}"
+                );
+            }
+            same += 1;
+            let added = official.decode(&[id], true).unwrap();
+            kept += usize::from(deepseek41_plain_added(id as usize, 129280) && !added.is_empty());
+        }
+        // A reply with the chat format's tokens in it, as the browser build shows one.
+        let reply = [128804, 128821, 72, 128822, 128803, 1];
+        assert_eq!(from_header.decode(&reply, true).unwrap(), official.decode(&reply, true).unwrap());
+        eprintln!("{same} tokens decode the same; {kept} added tokens that are not special are kept");
+    }
 
     #[test]
     fn mmproj_names() {

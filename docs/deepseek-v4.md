@@ -442,7 +442,15 @@ tokens (`<think>`, `</think>`, `｜DSML｜`, `<dsml:`, `</dsml:`), where `tokeni
 1229 special and 54 other added tokens; the 49 between (`<｜User｜>`, `<｜Assistant｜>`,
 `<｜deepseek_image｜>`, the V3 tool markers, ...) are control tokens in a GGUF. That changes no
 id: a token's type only decides whether a decode that skips special tokens shows it, which
-the engine, the CLI and the servers do not do (the browser build does). With the tokenizer
+the engine, the CLI and the servers do not do (the browser build does). The tokenizer rebuilt
+from a header takes the official flags for them (`gguf::deepseek41_plain_added`: ids 128799
+to 128845 and 129264 to 129270 of the 129280-token vocabulary are added tokens that are not
+special), so such a decode gives the same text from either source: the text with these
+tokens in it, which is also what DeepSeek's `generate.py` gives (it decodes a reply with every
+token, `tokenizer.decode(completion_tokens[0])`). Each of the 129280 ids decodes alike with
+special tokens skipped and not, from the header of AtomicChat's AD-MXFP4 first part and from
+the `tokenizer.json` of `-1214` (`gguf::tests::deepseek41_gguf_tokenizer_decodes_as_the_official_one`,
+ignored without the two files; before this the 49 decoded to nothing from the header). With the tokenizer
 rebuilt from each header as the loader rebuilds it, the fixture's 75 prompts give the same
 16332 ids (`deepseek41_tokens_match_encoder_real_tokenizer`), and 5116 other texts (578790
 tokens: the lines of five files of this repository, mixed scripts, and each of the 1283 added
@@ -494,8 +502,8 @@ render (tools on a system message among the others): its text and spans, tokeniz
 (`deepseek41_tokens_match_encoder_real_tokenizer`, ignored otherwise): run with the
 `tokenizer.json` of `-1214` and with the tokenizer rebuilt from the header of AtomicChat's
 AD-MXFP4 GGUF as the loader rebuilds it, the same 16332 ids with both for the 75 prompts the
-fixture had then; with the `tokenizer.json` of `-1214` again for the 127 it has now, the same
-21565 ids (the GGUF's tokenizer was not run again). On the tiny checkpoint,
+fixture had then; and for the 127 it has now the same 21565 ids with both, the
+`tokenizer.json` of `-1214` and the tokenizer rebuilt from that GGUF's header. On the tiny checkpoint,
 engine and server tests check that a spelled token is fed as its bytes, that the next turn of
 a thinking conversation reuses the previous prompt but its last token (the generation prompt's
 `<think>`, which a closed turn replaces with `</think>`), and that `/v1/messages/count_tokens`
@@ -689,8 +697,9 @@ results (text and image blocks in both orders, an image alone, two results sent 
 order than their calls, Anthropic `tool_result` blocks with images), and reminders, tasks,
 a response format and `drop_thinking`
 ([above](#reminders-tasks-response-format-and-kept-reasoning)); 10475 tokens with the
-tests' small tokenizer, 4931 with the official one (a test that needs
-`OXINFER_DS41_TOKENIZER`). Two more requests spell the placeholder in a message's text: the
+tests' small tokenizer, 4931 with the official one and with the one rebuilt from the header of
+AtomicChat's AD-MXFP4 GGUF (a test that needs `OXINFER_DS41_TOKENIZER`, a `tokenizer.json` or
+a GGUF file). Two more requests spell the placeholder in a message's text: the
 encoder refuses them, and here the spelled one is text. Through the engine and the server on
 a tiny model written in Rust (`deepseek4::tiny::write_chat_vision`): unit and server tests
 hold the rendered prompt, that the reply depends on the picture and not on how the prompt is
