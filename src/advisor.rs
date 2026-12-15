@@ -626,7 +626,7 @@ pub const CATALOG: &[Model] = &[
     .fixed(Format::GgufQ8, "GGUF Q8_0")
     .speed(5.11, 48)
     .moe()
-    .note("images with the mmproj beside it; Metal: ~59 tok/s decode, ~1600 tok/s prefill (M5 Max; llama.cpp 38 / 1000); --draft auto with unsloth's drafter"),
+    .note("images with the mmproj beside it; Metal: ~59 tok/s decode, ~1600 tok/s prefill (M5 Max; llama.cpp 38 / 1000); --draft auto with unsloth's drafter (used unasked on M4 / M5 class Metal only: slower than plain decoding on an M3 Ultra)"),
     Model::new(
         "unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS",
         Kind::Chat,
@@ -637,7 +637,7 @@ pub const CATALOG: &[Model] = &[
     .fixed(Format::GgufLow, "GGUF UD-IQ3_XXS")
     .speed(2.92, 48)
     .moe()
-    .note("unsloth's own layout (the root files); --kv-cache q8 for long contexts on 16-24 GB; Metal: ~66 tok/s decode"),
+    .note("unsloth's own layout (the root files); --kv-cache q8 for long contexts on 16-24 GB; Metal: ~66 tok/s decode; the drafter beside it is fetched and used unasked on M4 / M5 class Metal only (--draft auto elsewhere)"),
     Model::new(
         "unsloth/Inkling-2-Mini-GGUF:UD-IQ2_XXS",
         Kind::Chat,

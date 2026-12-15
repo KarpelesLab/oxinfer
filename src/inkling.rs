@@ -2306,11 +2306,20 @@ impl<'a> Inkling2Model<'a> {
         self.can_rollback() && self.device().is_none_or(|d| d.captures())
     }
 
-    /// Whether a draft model found beside the checkpoint is used when none is asked for: where
-    /// the passes run on a device that captures their streams (Metal; on the CPU a verification
-    /// pass costs nearly its tokens in one-token steps, so drafts are only probed at a loss).
-    pub fn drafts_by_default(&self) -> bool {
+    /// Whether a draft model's passes run on a device here: one whose sessions go back and that
+    /// captures the streams a draft reads (Metal).
+    pub fn drafts_on_device(&self) -> bool {
         self.can_rollback() && self.device().is_some_and(|d| d.captures())
+    }
+
+    /// Whether a draft model found beside the checkpoint is used when none is asked for: where
+    /// the passes run on a device that captures their streams ([`Self::drafts_on_device`]) and
+    /// runs a verification pass for much less than its tokens in one-token steps
+    /// ([`crate::dspark::ByDefault::Device`], the rule a download follows too: not the CPU, where
+    /// a pass costs nearly its tokens in steps, nor an M1 to M3 class Apple GPU, where it costs
+    /// most of them; drafts are only probed at a loss there).
+    pub fn drafts_by_default(&self) -> bool {
+        self.drafts_on_device() && crate::dspark::ByDefault::Device.applies(true)
     }
 
     /// Runs `tokens` on the device when it can (`want` as [`DevWant`]); false otherwise (the

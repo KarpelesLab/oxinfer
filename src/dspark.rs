@@ -1014,8 +1014,10 @@ pub enum ByDefault {
     /// With fast verification ([`DsparkOptions::fast_verify`], the default) only: with exact
     /// verification it measured slower than plain decoding.
     Fast,
-    /// Only where the model's whole passes run on a device ([`Decodes::passes`]): Inkling-2,
-    /// whose verification pass on the CPU costs nearly its tokens in one-token steps.
+    /// Only where the model's whole passes run on a device ([`Decodes::passes`]) that runs a
+    /// pass of several tokens for much less than as many steps (not [`Decodes::steps`]):
+    /// Inkling-2, whose verification pass costs nearly its tokens in one-token steps on the CPU
+    /// and most of them on an M1 to M3 class Apple GPU (every token reads 8 experts of its own).
     Device,
 }
 
@@ -1034,7 +1036,7 @@ impl ByDefault {
                 ByDefault::No => false,
                 ByDefault::Yes => true,
                 ByDefault::Fast => fast,
-                ByDefault::Device => on.passes,
+                ByDefault::Device => on.passes && !on.steps,
             }
     }
 }
@@ -1052,6 +1054,11 @@ pub struct Decodes {
     /// Whole decode passes run on the device (Metal, CUDA; not Vulkan, not the CPU): what a
     /// [`ByDefault::Device`] draft asks for.
     pub passes: bool,
+    /// A pass of several tokens costs there most of its tokens in one-token steps
+    /// ([`crate::gpu::passes_cost_steps`]: an M1 to M3 class Apple GPU, where Inkling-2-Mini's
+    /// drafter measured slower than plain decoding): a [`ByDefault::Device`] draft is not a
+    /// default there.
+    pub steps: bool,
 }
 
 impl Decodes {
@@ -1060,20 +1067,36 @@ impl Decodes {
     pub const CPU: Decodes = Decodes {
         plain: false,
         passes: false,
+        steps: false,
     };
 
-    /// On a device that runs the model's passes and does not prefer plain decoding (Metal, a
-    /// unified-memory CUDA device): every default draft is used.
+    /// On a device that runs the model's passes and does not prefer plain decoding (Metal on
+    /// an M4 / M5 class GPU, a unified-memory CUDA device): every default draft is used.
     pub const DEVICE: Decodes = Decodes {
         plain: false,
         passes: true,
+        steps: false,
     };
 
     /// On a device that prefers plain decoding (a discrete CUDA card): no draft is a default.
-    pub const PLAIN: Decodes = Decodes { plain: true, passes: true };
+    pub const PLAIN: Decodes = Decodes {
+        plain: true,
+        passes: true,
+        steps: false,
+    };
+
+    /// On a device that runs the model's passes, where a pass of several tokens costs most of
+    /// its tokens in steps (Metal on an M1 to M3 class GPU): the default drafts but those that
+    /// ask for cheap passes ([`ByDefault::Device`]).
+    pub const STEPS: Decodes = Decodes {
+        plain: false,
+        passes: true,
+        steps: true,
+    };
 
     /// On a device of this kind (None: the CPU) whose memory is the host's or not (`unified`),
-    /// with whole decode steps on it (`--gpu-decode`, the default) or not.
+    /// with whole decode steps on it (`--gpu-decode`, the default) or not. A Metal device is
+    /// taken for one with cheap passes: [`Self::on_gpu`] tells by its name.
     pub fn on(kind: Option<crate::platform::GpuKind>, unified: bool, decode: bool) -> Decodes {
         use crate::platform::GpuKind;
         match kind {
@@ -1084,6 +1107,14 @@ impl Decodes {
         }
     }
 
+    /// [`Self::on`] for the device `g` as the platform lists it: a Metal device whose passes
+    /// cost steps ([`crate::gpu::metal_passes_cost_steps`] of its name) is [`Self::STEPS`].
+    pub fn on_gpu(g: &crate::platform::GpuInfo, decode: bool) -> Decodes {
+        let on = Decodes::on(Some(g.kind), g.unified_memory, decode);
+        let steps = on.passes && g.kind == crate::platform::GpuKind::Metal && crate::gpu::metal_passes_cost_steps(&g.name);
+        Decodes { steps, ..on }
+    }
+
     /// Where this process decodes: by its backend ([`crate::gpu::active`]; the CPU when none
     /// is installed).
     pub fn here() -> Decodes {
@@ -1091,6 +1122,7 @@ impl Decodes {
         Decodes {
             plain: crate::gpu::plain_decode_preferred(),
             passes,
+            steps: crate::gpu::passes_cost_steps(),
         }
     }
 
@@ -1103,7 +1135,7 @@ impl Decodes {
             return Decodes::here();
         }
         match crate::platform::detected().pick(pref) {
-            Some(g) => Decodes::on(Some(g.kind), g.unified_memory, crate::gpu::decode_enabled()),
+            Some(g) => Decodes::on_gpu(g, crate::gpu::decode_enabled()),
             None => Decodes::CPU,
         }
     }
@@ -1141,7 +1173,8 @@ pub const KNOWN: &[(&str, &str, ByDefault)] = &[
     ),
     ("google/gemma-4-31B-it", "Hikari07jp/DSpark-Gemma-4-31B-draft", ByDefault::No),
     // Inkling-2-Mini's own drafter (`mtp.safetensors` of the release) as unsloth converted it.
-    // A default where the passes run on a device (`ByDefault::Device`).
+    // A default where the passes run on a device that verifies cheaply (`ByDefault::Device`:
+    // not the CPU, not an M1 to M3 class Apple GPU).
     ("thinkingmachines/Inkling-2-Mini", "unsloth/Inkling-2-Mini-GGUF", ByDefault::Device),
 ];
 
@@ -1305,7 +1338,7 @@ pub enum Fetch {
     Any,
     /// As [`Fetch::Default`] for a run that decodes as this says ([`default_draft_on`]): none
     /// where the run would not use it (a discrete CUDA card that decodes plainly, Inkling-2's
-    /// drafter off a device).
+    /// drafter off a device or on an M1 to M3 class Apple GPU).
     DefaultOn(Decodes),
 }
 
@@ -1429,7 +1462,8 @@ pub fn default_draft_for(model: &Path, fast: bool) -> Option<PathBuf> {
 
 /// [`default_draft_for`] for a run that decodes as `on` says: the one rule for the draft a run
 /// uses unasked, which a download follows too ([`Fetch::DefaultOn`]). None where plain
-/// decoding is preferred; a [`ByDefault::Device`] draft only where the passes run on a device.
+/// decoding is preferred; a [`ByDefault::Device`] draft only where the passes run on a device
+/// that verifies cheaply.
 pub fn default_draft_on(model: &Path, fast: bool, on: Decodes) -> Option<PathBuf> {
     if !on.drafts() {
         return None;
@@ -4693,7 +4727,8 @@ mod tests {
     use super::*;
 
     /// Where a run decodes decides which drafts it uses unasked: none on a discrete CUDA card
-    /// (plain decoding preferred), Inkling-2's only where the passes run on a device.
+    /// (plain decoding preferred), Inkling-2's only where the passes run on a device that
+    /// verifies cheaply.
     #[test]
     fn decodes_decide_default_drafts() {
         use crate::platform::GpuKind;
@@ -4713,16 +4748,46 @@ mod tests {
         for k in [GpuKind::Metal, GpuKind::Cuda, GpuKind::Vulkan] {
             assert_eq!(Decodes::on(Some(k), false, false), Decodes::CPU);
         }
-        assert!(Decodes::CPU.drafts() && Decodes::DEVICE.drafts() && !Decodes::PLAIN.drafts());
-        for (by, cpu, device) in [
-            (ByDefault::No, false, false),
-            (ByDefault::Yes, true, true),
-            (ByDefault::Fast, true, true),
-            (ByDefault::Device, false, true),
+        assert!(Decodes::CPU.drafts() && Decodes::DEVICE.drafts() && Decodes::STEPS.drafts() && !Decodes::PLAIN.drafts());
+        for (by, cpu, device, steps) in [
+            (ByDefault::No, false, false, false),
+            (ByDefault::Yes, true, true, true),
+            (ByDefault::Fast, true, true, true),
+            (ByDefault::Device, false, true, false),
         ] {
             assert_eq!(by.applies_on(true, Decodes::CPU), cpu, "{by:?}");
             assert_eq!(by.applies_on(true, Decodes::DEVICE), device, "{by:?}");
+            assert_eq!(by.applies_on(true, Decodes::STEPS), steps, "{by:?}");
             assert!(!by.applies_on(true, Decodes::PLAIN), "{by:?}");
+        }
+        // A Metal device by its name: the first generations' passes cost steps (unless
+        // `OXINFER_METAL_TUNE` says which class it is).
+        if std::env::var_os("OXINFER_METAL_TUNE").is_none() {
+            let metal = |name: &str| crate::platform::GpuInfo {
+                kind: GpuKind::Metal,
+                index: 0,
+                name: name.to_string(),
+                memory_bytes: None,
+                driver: String::new(),
+                unified_memory: true,
+            };
+            for (name, on) in [
+                ("Apple M1", Decodes::STEPS),
+                ("Apple M3 Ultra", Decodes::STEPS),
+                ("Apple A17 Pro GPU", Decodes::STEPS),
+                ("Apple M4 Max", Decodes::DEVICE),
+                ("Apple M5 Max", Decodes::DEVICE),
+                ("Apple A19 Pro GPU", Decodes::DEVICE),
+                ("Apple Paravirtual device", Decodes::DEVICE),
+            ] {
+                assert_eq!(Decodes::on_gpu(&metal(name), true), on, "{name}");
+                assert_eq!(Decodes::on_gpu(&metal(name), false), Decodes::CPU, "{name}, --gpu-decode off");
+            }
+            let cuda = crate::platform::GpuInfo {
+                kind: GpuKind::Cuda,
+                ..metal("Apple M3 Ultra")
+            };
+            assert_eq!(Decodes::on_gpu(&cuda, true), spark);
         }
         assert!(!ByDefault::Fast.applies_on(false, Decodes::DEVICE));
         // A fetch that follows the run's device carries it; one that is asked for does not.

@@ -416,7 +416,7 @@ fn gguf_mmproj(list: &Listing, name: &str, present: &[String], mmproj: &crate::p
 /// default where it decodes ([`crate::dspark::Decodes`]: by the names,
 /// [`crate::dspark::default_by_name`], else by the draft's own metadata,
 /// [`draft_default_by_header`]; never where plain decoding is preferred, and Inkling-2's
-/// drafter only where the passes run on a device); when the
+/// drafter only where the passes run on a device that verifies cheaply); when the
 /// repository has none there (a draft in a folder of its own, as unsloth's `dspark/`, is not
 /// found by the model either); or when the folder holds another draft file already. A listed
 /// one that is there (perhaps partly) is returned, so that it completes.
@@ -2271,6 +2271,8 @@ mod tests {
         // Metal or a unified-memory CUDA device; a discrete CUDA card, which decodes plainly.
         const ON_DEVICE: Fetch = Fetch::DefaultOn(Decodes::DEVICE);
         const ON_PLAIN: Fetch = Fetch::DefaultOn(Decodes::PLAIN);
+        // Metal on an M1 to M3 class GPU.
+        const ON_STEPS: Fetch = Fetch::DefaultOn(Decodes::STEPS);
         // (A cache folder that does not exist: nothing is there yet.)
         let cache = std::env::temp_dir().join(format!("oxinfer-no-draft-cache-{}", std::process::id()));
         let draft_of = |repo: &str, names: &[String], quant: &str, how: Fetch| -> Option<String> {
@@ -2354,7 +2356,8 @@ mod tests {
         // unsloth's Inkling-2 Mini: models and two drafts at the top level. The model has a
         // known draft that is a default where the passes run on a device; one draft is taken
         // (two in a folder are found as none). On the CPU (or Vulkan, whose passes are the
-        // CPU's) and on a discrete CUDA card the run does not use it: not fetched unasked.
+        // CPU's), on a discrete CUDA card and on an M1 to M3 class Apple GPU (whose passes cost
+        // most of their tokens in steps) the run does not use it: not fetched unasked.
         let repo = "unsloth/Inkling-2-Mini-GGUF";
         let names: Vec<String> = [
             "Inkling-2-Mini-UD-IQ3_XXS.gguf",
@@ -2376,6 +2379,7 @@ mod tests {
         assert_eq!(draft_of(repo, &names, "UD-IQ3_XXS", ON_DEVICE), draft);
         assert_eq!(draft_of(repo, &names, "UD-IQ3_XXS", ON_CPU), None);
         assert_eq!(draft_of(repo, &names, "UD-IQ3_XXS", ON_PLAIN), None);
+        assert_eq!(draft_of(repo, &names, "UD-IQ3_XXS", ON_STEPS), None);
         assert_eq!(draft_of(repo, &names, "UD-IQ3_XXS", Fetch::Any), draft);
 
         // AtomicChat's Inkling-2 Mini (its listing of December 2026): the models at the top
@@ -2428,6 +2432,7 @@ mod tests {
             );
             assert_eq!(draft_of(repo, &names, q, ON_CPU), None, "{q}");
             assert_eq!(draft_of(repo, &names, q, ON_PLAIN), None, "{q}");
+            assert_eq!(draft_of(repo, &names, q, ON_STEPS), None, "{q}");
             assert_eq!(draft_of(repo, &names, q, Fetch::None), None, "{q}");
         }
 

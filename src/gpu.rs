@@ -473,6 +473,14 @@ pub trait Backend: Send + Sync {
     fn prefers_plain_decode(&self) -> bool {
         false
     }
+    /// Whether a pass of several tokens costs this device most of its tokens in one-token steps
+    /// for a model whose tokens share little of a pass (routed experts): a draft model that is a
+    /// default only where verification passes are cheap ([`crate::dspark::ByDefault::Device`],
+    /// Inkling-2's drafter) is then not one; asking for it still uses it. See
+    /// [`metal_passes_cost_steps`].
+    fn passes_cost_steps(&self) -> bool {
+        false
+    }
     /// Whether a Qwen3.5 / 3.8 MTP layer drafts on the device (its layer and the shared LM head
     /// as a one-token decode plan, `crate::qwen_mtp`) rather than on the CPU: where it was
     /// measured faster. The MTP default then holds even where [`Self::prefers_plain_decode`].
@@ -879,6 +887,44 @@ pub fn cuda_prefers_plain_decode(integrated: bool) -> bool {
         Ok("0") => false,
         _ => !integrated,
     }
+}
+
+/// True when the active backend decodes on the device and its passes of several tokens cost
+/// most of their tokens in steps ([`Backend::passes_cost_steps`]).
+pub fn passes_cost_steps() -> bool {
+    decode_enabled() && active().is_some_and(|b| b.decodes() && b.passes_cost_steps())
+}
+
+/// Whether an Apple GPU of this Metal name (`Apple M3 Ultra`, `Apple A17 Pro GPU`) is of the
+/// first generations (M1 to M3, A14 to A17), the class some decode kernels are tuned for apart
+/// from the M4 / M5 and later ones (and any GPU not recognized). `OXINFER_METAL_TUNE=m3` / `m5`
+/// says otherwise.
+pub fn metal_early_gpu(name: &str) -> bool {
+    match std::env::var("OXINFER_METAL_TUNE").as_deref() {
+        Ok("m3") => return true,
+        Ok("m5") => return false,
+        _ => {}
+    }
+    // The chip's generation: the number after "M" (M1-M3) or "A" (A14-A17) in the name.
+    let generation = |p: char| {
+        name.split_whitespace().find_map(|w| {
+            let n = w.strip_prefix(p)?;
+            let d: String = n.chars().take_while(|c| c.is_ascii_digit()).collect();
+            d.parse::<u32>().ok().filter(|_| d.len() == n.len())
+        })
+    };
+    matches!((generation('M'), generation('A')), (Some(1..=3), _) | (_, Some(14..=17)))
+}
+
+/// Whether a Metal device of this name has [`Backend::passes_cost_steps`], told before its
+/// backend starts ([`crate::dspark::Decodes::expected`]): the GPUs of M1 to M3 and A14 to A17
+/// ([`metal_early_gpu`]). Measured on an M3 Ultra with Inkling-2-Mini at 4 bits
+/// (`AtomicChat/Inkling-2-Mini-GGUF:AD-Q4_K`): a one-token step takes 11.3 ms and a verification
+/// pass of 4 tokens 32 ms, so 3 drafts a round decode at 49-57 tok/s against 87-89 plain and
+/// the cost-aware rounds at 82-87; on an M5 Max a 4-token pass costs 1.6 to 2 steps and the
+/// drafter gains on code (docs/inkling.md).
+pub fn metal_passes_cost_steps(name: &str) -> bool {
+    metal_early_gpu(name)
 }
 
 /// Whether MTP drafts run on the device ([`Backend::drafts_mtp_on_device`]; `OXINFER_MTP_GPU=1`

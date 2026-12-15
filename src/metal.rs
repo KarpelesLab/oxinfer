@@ -2767,17 +2767,11 @@ fn gpu_class_of(name: &str, apple10: bool) -> GpuClass {
     if apple10 {
         return GpuClass::M5;
     }
-    // The chip's generation: the number after "M" (M1-M3) or "A" (A14-A17) in the name.
-    let generation = |p: char| {
-        name.split_whitespace().find_map(|w| {
-            let n = w.strip_prefix(p)?;
-            let d: String = n.chars().take_while(|c| c.is_ascii_digit()).collect();
-            d.parse::<u32>().ok().filter(|_| d.len() == n.len())
-        })
-    };
-    match (generation('M'), generation('A')) {
-        (Some(1..=3), _) | (_, Some(14..=17)) => GpuClass::M3,
-        _ => GpuClass::M5,
+    // (By the chip's generation in the name, as a run is told before its backend starts.)
+    if crate::gpu::metal_early_gpu(name) {
+        GpuClass::M3
+    } else {
+        GpuClass::M5
     }
 }
 
@@ -5020,6 +5014,10 @@ impl Backend for MetalBackend {
 
     fn decodes(&self) -> bool {
         true
+    }
+
+    fn passes_cost_steps(&self) -> bool {
+        gpu_class() == GpuClass::M3
     }
 
     fn working_set(&self) -> Option<u64> {
