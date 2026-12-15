@@ -1734,7 +1734,7 @@ pub fn run_builtin(call: &ToolCall) -> String {
 
 /// A small arithmetic evaluator for the `calculate` tool. Integers are exact: an integer
 /// literal and the sum, difference, product, remainder, whole power and exact quotient of
-/// integers are computed in 128 bits ([`evaluate`]); anything else (a fraction, a function, an
+/// integers are computed in 128 bits (`evaluate`); anything else (a fraction, a function, an
 /// inexact division, a result past 128 bits) is an `f64`.
 pub mod calc {
     pub fn format(v: f64) -> String {
@@ -1752,7 +1752,7 @@ pub mod calc {
     }
 
     /// The value of the expression as text: every digit of an integer result, else
-    /// [`format`] of the `f64`.
+    /// [`format()`] of the `f64`.
     pub fn evaluate(s: &str) -> Result<String, String> {
         Ok(match value(s)? {
             V::Int(i) => i.to_string(),
