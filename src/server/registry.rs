@@ -1618,7 +1618,7 @@ impl Registry {
                 "[loaded {} in {:.1}s{}]",
                 spec.id,
                 t0.elapsed().as_secs_f64(),
-                streamer.map_or(String::new(), |s| streamed_text(&s.plan()))
+                streamer.map_or(String::new(), |s| streamed_text(s.plan()))
             );
         }
         Ok(loaded)
