@@ -1609,11 +1609,19 @@ impl Registry {
             *lock(&e.caps) = Some(engine.capabilities());
         }
         crate::model_cache::touch(src, self.cache_dir.as_deref());
+        let streamer = lock(&e.details)
+            .as_ref()
+            .and_then(|d| d.streamer.as_ref())
+            .and_then(|w| w.upgrade());
+        // A streamed GGUF in parts: the estimate is its first file's (the header alone, a few
+        // MB), under what the model keeps in memory. It counts what it keeps.
+        if let (Some(s), None, None) = (&streamer, spec.option("memory_gb"), &split) {
+            let resident = s.plan().resident_bytes;
+            if resident > est {
+                e.bytes.store(resident.clamp(1, budget), Ordering::Relaxed);
+            }
+        }
         if self.log {
-            let streamer = lock(&e.details)
-                .as_ref()
-                .and_then(|d| d.streamer.as_ref())
-                .and_then(|w| w.upgrade());
             eprintln!(
                 "[loaded {} in {:.1}s{}]",
                 spec.id,
