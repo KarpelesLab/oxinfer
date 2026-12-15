@@ -301,10 +301,12 @@ pub fn default_act_planes(cfg: &QwenConfig, exp: bool) -> Option<(crate::quant::
 }
 
 /// The CPU prompt GEMM of a model where none is selected ([`QwenModel::prompt_gemm`]):
-/// [`ROUTED_PROMPT_GEMM`] for Qwen4's routed models, else none (the engine's default).
-/// `OXINFER_PREFILL_GEMM=fast` (or `int8x2`) selects another.
+/// for Qwen4's routed models [`crate::kernels::routed_prompt_gemm`], which is
+/// [`ROUTED_PROMPT_GEMM`] or, on an aarch64 CPU without SME, the three-plane int8 GEMM (as
+/// near the float pass as makes no text part, and somewhat faster); else none (the engine's
+/// default). `OXINFER_PREFILL_GEMM=fast` (or `f32`, `int8x2`) selects another.
 pub fn default_prompt_gemm(cfg: &QwenConfig, exp: bool) -> Option<crate::kernels::PrefillGemm> {
-    routed_qwen4(cfg, exp).then_some(ROUTED_PROMPT_GEMM)
+    routed_qwen4(cfg, exp).then(crate::kernels::routed_prompt_gemm)
 }
 
 /// A Qwen4 model with routed experts (Qwen4-35B-A3B).

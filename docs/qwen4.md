@@ -1016,8 +1016,8 @@ head), for 12% of the decode speed there: `qwen::ROUTED_DECODE_PLANES`,
 digit, or five: attention and dense projections, the experts' gate / up, their down, a dense
 MLP's down, the head). The family's other models keep one plane (a model without a router
 loses 5e-4 to 2e-3 in KL to it and nothing discrete). Not measured: any x86-64 CPU with the
-real file (Inkling-2 Mini was, on a loaded Threadripper 9970X: [inkling.md](inkling.md#verification)),
-and the texts against CUDA's.
+real file (Inkling-2 Mini was, on a loaded Threadripper 9970X: [inkling.md](inkling.md#verification)).
+The texts against CUDA's are below.
 
 The prompt, by the kernel that computes its matmuls (`OXINFER_PREFILL_GEMM`; distance of each
 position's next-token distribution from the float GEMM's, and the prompt's speed, two rounds):
@@ -1036,6 +1036,34 @@ read their prompts with the **exact kernels** on the CPU (`qwen::ROUTED_PROMPT_G
 choice made with `--prefill-gemm` or the server's setting is kept): 39% of a long prompt's
 speed on this machine, about half of a short one's. On an Apple CPU with SME the exact kernels
 are the SME ones; not measured there.
+
+Since, the int8 GEMM has a third plane (`int8x3`), measured the same way on the same machine
+(another seven prompts: six of 16 to 83 tokens, one of 457; load 14 to 18 from the job):
+
+| prompt GEMM | mean KL, the six short prompts | the long prompt: mean KL, same top token of 457 | texts parting after it, of 7 (three-plane steps) | tok/s: short prompts, the long one |
+|---|---|---|---|---|
+| `fast` | 4.1e-3 to 3.1e-2 | 3.8e-2, 424 | 6 | 77 to 139, 165 to 166 |
+| `int8x2` | 5.0e-9 to 2.8e-4 | 3.1e-3, 451 | 3 | 66 to 104, 122 to 123 |
+| `int8x3` | 3.3e-11 to 5.4e-11 | 6.7e-11, 457 | 2 | 55 to 83, 99 |
+| `f32` | 0 | 0, 457 | 2 | 41 to 76, 93 to 94 |
+
+(With these prompts two texts part from the float pass's after a float prompt, at steps 103
+and 44, where the steps' own three planes are 6e-4 and 5e-4 in mean KL; after `int8x3` the
+same two part at the same steps.) Three planes read a prompt as the float GEMM does and 1.07
+to 1.34 times as fast on the short prompts, 1.06 times on the long one, so on an **aarch64
+CPU without SME** the routed Qwen4 models' prompts run on `int8x3`
+(`kernels::routed_prompt_gemm`, which `qwen::default_prompt_gemm` returns); on x86-64 they
+stay on the exact kernels, where the three-plane GEMM is slower than the float one
+([performance.md](performance.md#cpu-decode-activations-in-int8-planes-december-2026)).
+
+Against CUDA on the same machine (`examples/qwen_greedy_dump`, the seven prompts, 200 greedy
+tokens, load 2 to 11): the CPU's texts with these defaults are those of the CPU with a float
+prompt in all seven, and CUDA's are the CPU's in one. The six others part after 11, 25, 19,
+1, 18 and 13 tokens, at steps where the CPU has its token ahead by 0.02 to 0.47 and CUDA
+the other one by 0.003 to 0.47, with logits 1.3 to 2.9 apart over the steps before; with
+CUDA's prompt on its f16 GEMM (`OXINFER_PREFILL_GEMM=exact`) after 11, 46, 55, 17, 18 and
+13. The CPU is near its float pass now and CUDA is where its f16 operands and its decode
+plans' int8 rows put it: the CUDA side was not changed.
 
 A pass of several tokens on the decode kernels (speculative rounds, MTP's verification; the
 prompt fed seven tokens at a time here) pays each plane in full: 60 to 63 tok/s with one

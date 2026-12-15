@@ -1936,10 +1936,12 @@ pub fn default_act_planes() -> (crate::quant::ActPlanes, usize) {
 }
 
 /// The CPU prompt GEMM of an Inkling-2 model where none is selected
-/// ([`Inkling2Model::prompt_gemm`]): [`PROMPT_GEMM`]. `OXINFER_PREFILL_GEMM=fast` (or `int8x2`)
-/// selects another.
+/// ([`Inkling2Model::prompt_gemm`]): [`crate::kernels::routed_prompt_gemm`], which is
+/// [`PROMPT_GEMM`] or, on an aarch64 CPU without SME, the three-plane int8 GEMM (as near the
+/// float pass as makes no text part, and no slower). `OXINFER_PREFILL_GEMM=fast` (or `f32`,
+/// `int8x2`) selects another.
 pub fn default_prompt_gemm() -> Option<crate::kernels::PrefillGemm> {
-    PROMPT_GEMM
+    PROMPT_GEMM.map(|_| crate::kernels::routed_prompt_gemm())
 }
 
 /// The exact prompt kernels (float activations). The engine's default for a prompt

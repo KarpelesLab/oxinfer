@@ -991,12 +991,13 @@ mod tests {
         super::write_qwen4(&dir, false).unwrap();
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
         let mut m = QwenModel::load(QwenConfig::load(&dir).unwrap(), files, Quant::Q8).unwrap();
-        // What a routed Qwen4 model loads with: three planes (two for the head), exact prompts.
+        // What a routed Qwen4 model loads with: three planes (two for the head), and the prompt
+        // GEMM of the routed models.
         if std::env::var_os("OXINFER_QWEN_ACT_PLANES").is_none() {
             let p = crate::qwen::ROUTED_DECODE_PLANES;
             assert!(m.act_planes == Some((crate::quant::ActPlanes::all(p), p.min(crate::qwen::HEAD_PLANES))));
         }
-        assert_eq!(m.prompt_gemm, Some(crate::qwen::ROUTED_PROMPT_GEMM));
+        assert_eq!(m.prompt_gemm, Some(crate::kernels::routed_prompt_gemm()));
         let (v, prompt) = (m.cfg.vocab_size, toks(42, 9));
         let run = |m: &QwenModel, chunk: usize| -> Vec<f32> {
             let mut s = m.new_session();

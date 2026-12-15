@@ -578,6 +578,19 @@ Spark and 43% on the 9970X (a 73-token prompt there: 28 to 35 -> 21 to 26 tok/s)
 `--prefill-gemm` or by the server is kept. On an Apple CPU with SME the exact kernels are the
 SME ones: not measured there.
 
+Since, the int8 GEMM has a third plane (`int8x3`, aarch64 and x86-64 with AVX-512 VNNI). On
+the Spark (another seven prompts: six of 16 to 86 tokens, one of 471; 20 threads, load 5 to
+19 from the job) its positions are 1.3e-11 to 9.3e-7 in mean KL from the float GEMM's (471 of
+471 top tokens on the long prompt; `int8x2` 2.0e-4 and 469, `fast` 6.1e-3 and 450), and none
+of the seven texts of 200 three-plane steps after it parts from the float pass's, as none
+does after the float prompt (one after `int8x2`, five after `fast`). It reads the short
+prompts at 30 to 49 tok/s where the float GEMM reads them at 24 to 46 (1.04 to 1.23 times,
+prompt by prompt) and the long one at 74 tok/s, as the float GEMM does (`int8x2` 92, `fast`
+127). So on an **aarch64 CPU without SME** an Inkling-2 prompt runs on `int8x3`
+(`kernels::routed_prompt_gemm`); on x86-64 it stays on the exact kernels, where the
+three-plane GEMM has 0.43 to 0.93 of the float GEMM's throughput at every length measured
+([performance.md](performance.md#cpu-decode-activations-in-int8-planes-december-2026)).
+
 Passes of several tokens (speculative rounds). A pass's rows are its tokens times the planes,
 and the multi-token kernels take 16 rows, so a 7-token pass with three planes (21 rows) ran a
 token's three rows at a time. Running the 21 rows through the multi-token kernels in runs of

@@ -1021,7 +1021,7 @@ pub mod simd {
     }
 
     /// Prefill GEMM micro-kernel: 8 weight rows (row-major, starting at `w`) times TN=8 tokens
-    /// from a packed panel `xt` ([n_in][8]). Weights are loaded 4 at a time and broadcast by lane
+    /// from a packed panel `xt` (`[n_in][8]`). Weights are loaded 4 at a time and broadcast by lane
     /// (the last `n_in % 4` one at a time); accumulators are vectors over tokens. Stores rows
     /// `rb..rb+8` for tokens `c0..c0+c_valid`.
     #[inline(never)]
@@ -2796,6 +2796,26 @@ pub fn prefill_kernel() -> PrefillGemm {
         PrefillGemm::Int8x3 if int8 => PrefillGemm::Int8x3,
         PrefillGemm::Fast | PrefillGemm::Int8 if int8 => PrefillGemm::Int8,
         _ => PrefillGemm::F32,
+    }
+}
+
+/// The prompt GEMM of the models whose routers turn the int8 rounding of a prompt into other
+/// experts (Inkling-2, Qwen4's routed models, Gemma 4 26B-A4B) where none is selected: the
+/// three-plane int8 GEMM on an aarch64 CPU without SME, the exact kernels elsewhere. On a DGX
+/// Spark the three planes leave a prompt's positions 1e-11 to 9e-7 in mean KL from the float
+/// GEMM's on Inkling-2 Mini and Qwen4-35B-A3B (2e-9 to 7e-4 on Gemma 4 26B-A4B), the greedy
+/// texts decoded after them part from the float pass's where those after a float prompt do
+/// (none of seven on Inkling-2 Mini and on Gemma, the same two of seven on Qwen4; one, four
+/// and three after two planes; five, six and six after one), and a prompt of 16 to 86 tokens
+/// is read 1.04 to 1.34 times as fast as on the float GEMM (1.4 to 2.2 times on Gemma), one of
+/// 456 to 471 tokens 1.00 to 1.07 times. On x86-64 the three-plane GEMM alone is slower than
+/// the float one (0.43 to 0.86 of it on a Threadripper 9970X, no real file read), and with
+/// SME the exact kernels are the SME ones, where it was not measured (docs/performance.md).
+pub fn routed_prompt_gemm() -> PrefillGemm {
+    if cfg!(target_arch = "aarch64") && !sme_available() {
+        PrefillGemm::Int8x3
+    } else {
+        PrefillGemm::Exact
     }
 }
 
