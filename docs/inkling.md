@@ -519,7 +519,10 @@ resident on the device:
   in place from f32 or f16 caches, or 64 dequantized from q8 rows into threadgroup memory; the
   relative bias on the keys within its extent, the sink and the output gate in the same kernel),
   rather than a threadgroup per token walking every key (`OXINFER_INKLING_FA=0`: the splits
-  of before).
+  of before). A prefill pass computes the logits of its last rows only, up to 16 (the arena's
+  rows; a prompt reads one): more rows (`forward_verify` of more than 16 tokens) are the head's
+  own passes after it. These passes are not the one-token passes bit for bit: see
+  [speculative decoding](#speculative-decoding) for how far they are.
 - **Greedy decoding chained on the device** (greedy decoding: `--temp 0`, no repetition
   penalty, no grammar; with prompt lookup, the stretches without a draft worth verifying): a pass ends with the argmax of its soft-capped logits
   (the host's rule: the first index of the largest) written to a token slot of the arena, and the
@@ -1510,8 +1513,69 @@ and of 2, 4 and 8 on Q8_0 and UD-IQ3_XXS, nor does a value of the streams enteri
 applications 1 and 48 (`--exact-layers 1,48`). A tiny checkpoint shows it only when a lane of that kernel sums more than
 one block of a row (`tests/inkling_exact_metal.rs`: 8 heads, int8 matrices; 969 of 1000 logits
 of a 2-token pass differ with the kernel as it was), which is why the tiny tests below, with 4
-heads, did not. (Passes of more than 16 tokens are prefill's and are not held to this:
-verification passes take at most 16.)
+heads, did not.
+
+Passes of more than 16 tokens are prefill's (verification passes take at most 16): their dense
+products take half-precision operands, so they are the one-token passes' within that rounding,
+not bit for bit. `--exact 17` and up reported logits 6 to 24 apart on this file all the same,
+before and after `ink_row_acc`, and that was not rounding: the engine's arenas hold 16 rows of
+logits (a prompt reads its last row's), and a pass of more tokens asked for every row's (only
+`forward_verify` asks, so `inkling2_bench --exact` and tests: a verification round stays within
+16) ran the head and its cap over all of them at once: the 17th row's logits landed where the
+first rows' capped logits are written, and the capped rows past the 16th beyond them. With 17
+tokens the worst row was the 17th (6.1 and 13.2
+apart after 64 and 200 tokens), with 24 to 64 tokens a later one (19.5 to 24.4 apart, mean KL
+0.64 to 2.5; of 64 rows, 39 and 30 kept the one-token passes' top token). What the pass
+computed before its head, the caches it wrote and a prompt's own logits were not involved.
+Such a pass now leaves its logits to passes of the head alone, 16 rows at a time. AD-Q4_K
+after 64 / 200 random tokens (`--exact` also prints the mean KL, the rows that keep their top
+token and the worst row):
+
+| Tokens | Metal: max logit diff | mean KL | same top token | CPU (`--cpu`): max logit diff | mean KL | same top token |
+|---|---|---|---|---|---|---|
+| 16 (Metal), 7 (CPU) | 0 / 0 | 0 / 0 | all | 0 / 0 | 0 / 0 | all |
+| 17 | 0.44 / 7.1e-3 | 3.1e-4 / 1.4e-7 | 17 / 17 of 17 | 0.95 / 0.94 | 1.6e-3 / 2.5e-3 | 17 / 17 of 17 |
+| 24 | 0.30 / 0.36 | 1.3e-4 / 1.5e-4 | 24 / 24 of 24 | 1.34 / 0.76 | 3.9e-3 / 1.6e-3 | 23 / 23 of 24 |
+| 32 | 0.66 / 0.17 | 5.8e-4 / 1.7e-5 | 32 / 32 of 32 | 1.37 / 1.38 | 3.1e-3 / 3.1e-3 | 30 / 31 of 32 |
+| 64 | 0.84 / 0.95 | 3.1e-4 / 3.8e-4 | 64 / 64 of 64 | 1.08 / 1.54 | 1.9e-3 / 1.8e-3 | 64 / 63 of 64 |
+
+On the CPU a pass is its one-token steps bit for bit up to 7 tokens
+(`kernels::decode_max_tokens`, which a speculative decoder raises to its round, 15 at most);
+a longer one takes the f32 GEMM, and the decode steps it is compared with round their
+activations to int8: the CPU's column is that rounding (the CUDA engine's decode steps are
+6.4e-4 from the CPU's on this file for the same reason, in its agreement table above). On
+Metal the streams of a 24- or 64-token pass leave the one-token passes' by 2.0e-3 to 2.9e-3
+after the first layer application and 4.2e-3 to 6.9e-3 after two (`--exact-layers`; 1.1e-2 to
+1.4e-2 after four in three of four runs), and then by 0.2 to 2.6 on some token, from an
+application that depends on the tokens (first seen entering the 4th, the 8th and, twice, the
+32nd): where two of a router's scores nearly tie, the rounding routes the token to another
+expert. A tiny random checkpoint (8 experts, 2 a token) shows both: after the first application
+every token of passes of 17 to 48 tokens is within 5.7e-4 (bf16 matrices) and 8.7e-4 (int8) of
+the streams' scale, and of 8 prompts of 40 tokens 3 tokens left their stream by more than 0.1
+at one of the first four applications, taking later tokens with them, where the tokens that
+stayed were within 4.9e-4.
+
+That tiny checkpoint found a second fault, which no released file meets: a prefill pass
+computes the router's logits on an f32 GEMM of 32-expert tiles, dispatched for the whole tiles
+only, so with 8 experts for none, and the tokens were routed by what the arena held (a stream
+0.66 from the CPU's after the first application, of values up to 0.51; 1.9e-4 now). Mini has
+128 experts. A count that is not a multiple of 32 takes the router's matvec now, and
+`tests/inkling_exact_metal.rs` runs passes of 17 to 48 tokens: each token's stream after the
+first application against its one-token pass's (a token in four may be routed otherwise), and
+every row's logits against the CPU's head of that row's final stream (8.9e-7 of the logits'
+scale). Without the router's change every token fails it, and with the head as it was 8 of 24,
+33 of 33 and 33 of 48 tokens do: the capped rows past the 16th land on the streams the pass
+captured. (The Metal tests feed their prompts in passes of 16, from the time a longer pass ran on
+the CPU on a GPU without matrix units: nothing ran a tiny checkpoint's prefill pass on the
+device.)
+
+On the CPU, the tiny checkpoint's prompts in passes of 8 to 72 tokens give every position the
+logits of one-token steps within 2.4e-5 of their scale (float32 caches; 6 prompts of 72 tokens
+on the M3 Ultra's CPU; bit for bit in passes of 7), across its sliding window of 16 and the
+blocked attention's 32 queries; `long_passes_match_one_token_steps_cpu` holds passes of 16, 17,
+33 and 72 tokens to 1e-3 on two of three prompts at least. With f16 caches up to 1.7e-3, and 2
+of the 6 prompts part from their steps near their end (positions 62 and 70, by a logit's whole
+scale): a key that moved in its last bit is cached as another half.
 
 On the CPU of that machine (`--device cpu`, 32 threads, the same file and prompts) every run
 with the drafter gave the CPU's plain greedy text, and `OXINFER_CHECK_SPEC=1` found every
@@ -1520,7 +1584,14 @@ differ; on Metal the same check reports every position of this file: up to 1.5e-
 once, on a rejected draft's row). Prose / chat: 38.6 / 39.0 tok/s plain, 25.2 / 29.4 with 3 fixed
 drafts (32% / 42% accepted), 34.5 / 34.1 with the cost-aware rounds; unasked, the CPU does not
 draft (38.3 / 38.9). The CPU's and Metal's plain greedy texts part after 110 to 316 characters
-of these replies (the two paths round differently).
+of these replies (the two paths round differently). `inkling2_bench --part FILE,..` decodes both
+from the same prompt and tells the step: of three raw-text prompts (prose, 42 tokens; code, 53;
+a question, 19; 200 greedy tokens each) the code's continuation was the same 200 tokens (407
+characters), the prose parted after 104 tokens (447 characters; Metal had its token 0.060 over
+the CPU's, the CPU its own 0.050 over Metal's, logits of 24.1) and the question after 93 (427
+characters; 0.136 and 0.022, logits of 25.6): the two paths disagree by 0.11 and 0.16 on the
+difference of two logits, where the CPU's own decode steps are up to 0.95 to 1.5 from its f32
+prompt kernels (above).
 
 Tiny random checkpoints in the shapes the Metal kernels take run the drafter on the device
 too (`tests/inkling_draft_metal.rs`, an M3 Ultra): the release's `mtp.safetensors` and both GGUF
