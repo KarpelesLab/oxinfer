@@ -477,3 +477,196 @@ fn deepseek_reminder_and_task_flags() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// `--chat` with `lines` on standard input: the ids of each turn's prompt as `--show-tokens`
+/// prints them (the engine: the conversation's prompt; the plain decoding loop: the tokens it
+/// appends), each reply's ids, and the standard output.
+fn chat_turns(root: &Path, args: &[&str], lines: &str) -> (Vec<Vec<u32>>, Vec<Vec<u32>>, String) {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxinfer"))
+        .current_dir(root)
+        .env("OXINFER_PROMPT_CACHE", root.join("default-cache"))
+        .args([
+            "--offline",
+            "--cache-dir",
+            "cache",
+            "--device",
+            "cpu",
+            "--threads",
+            "2",
+            "--show-tokens",
+        ])
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(lines.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "{args:?}: {log}");
+    let ids = |mark: &str| -> Vec<Vec<u32>> {
+        log.lines()
+            .filter_map(|l| l.find(mark).map(|at| &l[at..]))
+            .map(|l| {
+                let list = &l[l.find(": [").unwrap() + 3..l.rfind("]]").unwrap()];
+                list.split(", ").filter(|n| !n.is_empty()).map(|n| n.parse().unwrap()).collect()
+            })
+            .collect()
+    };
+    (
+        ids("[prompt ids"),
+        ids("[output ids"),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+    )
+}
+
+/// `--chat` on DeepSeek V4 / V4.1 keeps a past reply's reasoning where their encoder keeps it
+/// (tools declared, or `--keep-reasoning`: `<think>reasoning</think>reply`) and drops it where
+/// the encoder drops it (thinking mode without tools: `</think>reply`), without a flag. The
+/// expected ids are the encoder's form of the conversation, written from the first prompt and
+/// the reply the first turn printed. The plain decoding loop appends each turn to its context,
+/// where the reply stands as the model wrote it.
+#[test]
+fn deepseek_chat_keeps_reasoning_as_the_encoder() {
+    let dir = temp("ds4-chat-reasoning");
+    oxinfer::deepseek4::tiny::write_chat_tasks(&dir.join("v4"), false, false, serde_json::json!({})).unwrap();
+    oxinfer::deepseek4::tiny::write_chat_tasks(&dir.join("v41"), true, false, serde_json::json!({})).unwrap();
+    let base = oxinfer::deepseek4::tiny::SPECIAL_BASE;
+    let (eos, user, assistant, think, think_end) = (base + 1, base + 2, base + 3, base + 5, base + 6);
+    let query = base + 18;
+    let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<u32>>();
+    let run_cli = run;
+    for model in ["v4", "v41"] {
+        let run = |cache: &str, options: &[&str], lines: &str| {
+            let args = [
+                &["--model", model, "--chat", "--system", "Be brief.", "--max-tokens", "6"][..],
+                &["--prompt-cache", cache],
+                options,
+            ]
+            .concat();
+            chat_turns(&dir, &args, lines)
+        };
+        // The second turn's prompt after the first turn's `first` and its reply.
+        let next = |first: &[u32], reply: &[u32], open: u32| [first, reply, &[eos, user], &bytes("Bye"), &[assistant, open]].concat();
+        // A first turn whose reply (of a random model) has no token of the chat format among
+        // its 6, so that the reply is the text it prints: the message, the prompt's ids and
+        // that text.
+        let first_turn = |options: &[&str]| {
+            ["Hi", "Hello", "Hey", "Yes", "No", "One", "Two", "Six"]
+                .into_iter()
+                .find_map(|line| {
+                    let (p, o, shown) = run("pc", options, &format!("{line}\n"));
+                    let text = shown.strip_suffix('\n').unwrap().to_string();
+                    (o[0].iter().all(|&t| t < base) && !text.is_empty()).then(|| (line, p[0].clone(), text))
+                })
+                .unwrap_or_else(|| panic!("{model} {options:?}: every reply has a token of the chat format"))
+        };
+        for (options, kept) in [
+            (&["--think", "--tools"][..], true),
+            (&["--think"], false),
+            (&["--think", "--keep-reasoning"], true),
+        ] {
+            // (In thinking mode all of these tokens are reasoning.)
+            let (line, first, reasoning) = first_turn(options);
+            let lines = format!("{line}\nBye\n");
+            let (p, _, _) = run("pc", options, &lines);
+            assert_eq!(p[0], first, "{model} {options:?}");
+            let want = if kept {
+                // `<think>reasoning</think>` and an empty reply.
+                next(&first, &[bytes(&reasoning), vec![think_end]].concat(), think)
+            } else {
+                // `</think>` in place of the first turn's `<think>`, and an empty reply.
+                next(&first[..first.len() - 1], &[think_end], think)
+            };
+            assert_eq!(p[1], want, "{model} {options:?}");
+            // The plain decoding loop: the turn appended to the context.
+            let (plain, _, _) = run("none", options, &lines);
+            assert_eq!(plain[0], first, "{model} {options:?}");
+            assert_eq!(plain[1], next(&[], &[], think), "{model} {options:?}");
+        }
+        // Chat mode with tools: the reply's text, nothing to keep or drop.
+        let (line, first, text) = first_turn(&["--tools"]);
+        let (p, _, _) = run("pc", &["--tools"], &format!("{line}\nBye\n"));
+        assert_eq!(p[1], next(&first, &bytes(&text), think_end), "{model}");
+        // `--task` in the turns after the first, in both loops.
+        let (p, _, _) = run("pc", &["--task", "query"], "Hi\nBye\n");
+        assert_eq!(
+            p[1][p[1].len() - 6..],
+            [&[eos, user][..], &bytes("Bye"), &[query]].concat()[..],
+            "{model}"
+        );
+        let (p, _, _) = run("none", &["--task", "query"], "Hi\nBye\n");
+        assert_eq!(p[1], [&[eos, user][..], &bytes("Bye"), &[query]].concat(), "{model}");
+        // A restored session: the turn is appended, with the reminder and the task (after
+        // the reply's last token when the model has not run it).
+        let session = ["--model", model, "--device", "cpu", "--threads", "2", "--max-tokens", "4"];
+        run_cli(
+            &dir,
+            &[&session[..], &["--system", "Be brief.", "-p", "Hi", "--save-session", "s.oxsnap"]].concat(),
+            true,
+        );
+        let log = run_cli(
+            &dir,
+            &[
+                &session[..],
+                &["-p", "Bye", "--load-session", "s.oxsnap", "--show-tokens"],
+                &["--latest-reminder", "Sat", "--task", "query"],
+            ]
+            .concat(),
+            true,
+        );
+        let want = [&[eos, base + 16][..], &bytes("Sat"), &[user], &bytes("Bye"), &[query]].concat();
+        let want = format!("{want:?}");
+        let line = log.lines().find(|l| l.starts_with("[prompt ids")).unwrap();
+        assert!(line.ends_with(&format!("{}]", &want[1..])), "{model}: {line}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// `--latest-reminder` and `--task` with a model whose chat format has neither: an error that
+/// names the flag, in the plain decoding loop and through the engine alike.
+#[test]
+fn reminder_and_task_flags_need_a_format_that_has_them() {
+    let dir = temp("no-tasks");
+    oxinfer::qwen::tiny::write_dense(&dir.join("tiny"), false).unwrap();
+    for cache in ["none", "pc"] {
+        for (flag, value) in [("--latest-reminder", "Saturday"), ("--task", "query")] {
+            let log = run(
+                &dir,
+                &[
+                    "--model",
+                    "tiny",
+                    "--device",
+                    "cpu",
+                    "-p",
+                    "Hi",
+                    "--prompt-cache",
+                    cache,
+                    flag,
+                    value,
+                ],
+                false,
+            );
+            assert!(log.contains(flag), "{cache} {flag}: {log}");
+        }
+    }
+    run(
+        &dir,
+        &[
+            "--model",
+            "tiny",
+            "--device",
+            "cpu",
+            "-p",
+            "Hi",
+            "--max-tokens",
+            "1",
+            "--prompt-cache",
+            "none",
+        ],
+        true,
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

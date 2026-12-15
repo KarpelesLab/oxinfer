@@ -367,8 +367,25 @@ its reasoning (`engine::tests::deepseek_sessions_follow_the_encoder`: the second
 is `Engine::chat`'s for the same messages, with all of the first prompt but its last token
 reused). The two conflict only there, and the encoder's form wins. A context that came from
 elsewhere (a restored session snapshot, so `--chat` after `--load-session`;
-`Engine::complete`) is continued as before: the turn is appended to it as the model's reply
-left it, and `ChatConfig::latest_reminder` / `task` are not written in such appended turns.
+`Engine::complete`) is continued as it is: the turn is appended to it as the encoder writes a
+message after a `context` (`Conversation::continues`: no start of text, no system part), with
+`ChatConfig::task` on the message and `ChatConfig::latest_reminder` before the first message
+appended to such a context (`<｜end▁of▁sentence｜><｜latest_reminder｜>Saturday<｜User｜>Bye<｜query｜>`;
+the later ones bring no reminder, and `Engine::reset` starts a conversation that opens with
+it). Past reasoning stays in such a context as the model wrote it.
+`Engine::prompt_text` / `prompt_ids` give the prompt `send` would feed in both cases: the
+whole conversation of a session the engine holds, else the appended turn
+(`engine::tests::deepseek_appended_turns_carry_reminder_and_task`, `chat::tests::deepseek_turns_after_a_context`
+with the texts V4.1's encoder gives for `encode_messages(messages, context=...)`).
+
+The command line's `--chat` gives each reply back with its reasoning, so the conversation is
+the encoder's without a flag: reasoning kept with `--tools` (or `--keep-reasoning`), dropped
+otherwise (`tests/cli.rs`, `deepseek_chat_keeps_reasoning_as_the_encoder`: the second turn's
+ids for both models). With `--prompt-cache none` the decoding loop does not render the
+conversation again: it appends each turn (with `--task`) to its context, where the replies
+stay as the model wrote them, so past reasoning is kept there in every case.
+`--latest-reminder` and `--task` are an error for a model of another chat format, in every
+loop.
 
 Checked against the encoders (`tools/deepseek41_tokens.py`, both encoders run with
 `drop_thinking` as the case says): 52 conversations with reminders (17), tasks (23), a

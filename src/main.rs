@@ -1432,9 +1432,6 @@ fn parse_args() -> Result<Args> {
     Ok(a)
 }
 
-/// The start of a conversation through its first user message and the generation prompt
-/// ([`ChatFormat::first_turn_prompt`]), with `--reasoning-effort` for the formats that write
-/// one (they render the conversation of that one message).
 /// Whether the command line gives a message's blocks in order: `-p` more than once, among the
 /// `--image` files (`-p "Look at this." --image a.png -p "What is it?"`). With one `-p` the
 /// images come first wherever they stand, as before.
@@ -1455,17 +1452,58 @@ fn ordered_content(fmt: &dyn ChatFormat, args: &Args, mm_text: &str, text: &str)
         .context("several -p place the --image files among them: not with other attachments")
 }
 
-fn first_turn_prompt(fmt: &dyn ChatFormat, args: &Args, tools: &[oxinfer::tools::ToolSpec], content: &chat::Prompt) -> chat::Prompt {
+/// The start of a conversation through its first user message and the generation prompt
+/// ([`ChatFormat::first_turn_prompt`]). The formats that render whole conversations (DeepSeek
+/// V4 / V4.1) render the conversation of that one message, with `--reasoning-effort`,
+/// `--latest-reminder` and `--task`; for another format these two flags are an error.
+fn first_turn_prompt(
+    fmt: &dyn ChatFormat,
+    args: &Args,
+    tools: &[oxinfer::tools::ToolSpec],
+    content: &chat::Prompt,
+) -> Result<chat::Prompt> {
     let system = system_prompt(args);
-    // (`--latest-reminder` and `--task`, for the formats that have them.)
     let mut turns = Vec::new();
     turns.extend(args.latest_reminder.as_deref().map(chat::Turn::Reminder));
     turns.push(chat::Turn::User(content.clone()));
     turns.extend(args.task.map(chat::Turn::Task));
     let mut conv = chat::Conversation::new(&turns);
     (conv.system, conv.tools, conv.think, conv.effort) = (system.as_deref(), tools, args.think, args.reasoning_effort);
-    fmt.conversation_prompt(&conv)
-        .unwrap_or_else(|| fmt.first_turn_prompt(system.as_deref(), args.think, tools, content))
+    match fmt.conversation_prompt(&conv) {
+        Some(p) => Ok(p),
+        None => {
+            deepseek_flags_only(args)?;
+            Ok(fmt.first_turn_prompt(system.as_deref(), args.think, tools, content))
+        }
+    }
+}
+
+/// An error for `--latest-reminder` and `--task` with a chat format that has neither (what
+/// the engine says of [`oxinfer::engine::ChatConfig::latest_reminder`] and `task`).
+fn deepseek_flags_only(args: &Args) -> Result<()> {
+    if args.latest_reminder.is_some() {
+        bail!("--latest-reminder: this model's chat format has no latest_reminder message (DeepSeek V4 / V4.1 have one)");
+    }
+    if args.task.is_some() {
+        bail!("--task: this model's chat format has no task tokens (DeepSeek V4 / V4.1 have them)");
+    }
+    Ok(())
+}
+
+/// A later user message of `--chat` in the decoding loops that append each turn to the
+/// context: the end of the reply before it (its stop token was sampled, not fed), then the
+/// message and the generation prompt. DeepSeek V4 / V4.1: as their encoders write a message
+/// after a context, with `--task` (the reminder opened the conversation).
+fn next_turn_prompt(fmt: &dyn ChatFormat, args: &Args, tools: &[oxinfer::tools::ToolSpec], line: &str) -> chat::Prompt {
+    let content = chat::Prompt::literal(line);
+    let mut turns = vec![chat::Turn::User(content.clone())];
+    turns.extend(args.task.map(chat::Turn::Task));
+    let mut conv = chat::Conversation::new(&turns);
+    (conv.tools, conv.think, conv.effort, conv.continues) = (tools, args.think, args.reasoning_effort, true);
+    let turn = fmt
+        .conversation_prompt(&conv)
+        .unwrap_or_else(|| fmt.user_turn_prompt(&content, args.think));
+    fmt.end_of_model_turn_prompt().with(&turn)
 }
 
 fn default_threads() -> usize {
@@ -2129,6 +2167,10 @@ fn run_session(args: &Args) -> Result<()> {
     if let Some((dir, n, bytes)) = e.prompt_cache_info() {
         eprintln!("[prompt cache {}: {n} snapshots, {:.2} GB]", dir.display(), bytes as f64 / 1e9);
     }
+    // (`--latest-reminder` and `--task`: an error that names the flag, as in the other loops.)
+    if e.chat_format().conversation_prompt(&chat::Conversation::default()).is_none() && !args.raw {
+        deepseek_flags_only(args)?;
+    }
     let c: &mut ChatConfig = e.config_mut();
     c.system = match (&args.system, args.no_system) {
         (_, true) => SystemPrompt::None,
@@ -2232,8 +2274,11 @@ fn run_session(args: &Args) -> Result<()> {
             }
             if !loaded && !args.raw {
                 let mut m = Message::assistant(reply.text).with_tool_calls(reply.tool_calls.clone());
-                // (`--keep-reasoning`: the reply goes back with its reasoning.)
-                if args.keep_reasoning && !reply.thinking.is_empty() {
+                // (The reply goes back with its reasoning, for the chat formats whose encoder
+                // keeps that of some past replies: DeepSeek V4 / V4.1 write it when tools are
+                // declared or with `--keep-reasoning`, and drop it otherwise. The others
+                // render a past reply without it.)
+                if !reply.thinking.is_empty() {
                     m = m.with_reasoning(reply.thinking);
                 }
                 messages.push(m);
@@ -2901,10 +2946,9 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
             }
             let text = if first {
                 first = false;
-                first_turn_prompt(fmt, args, &tool_specs(args), &fmt.user_content(&mm_text, line))
+                first_turn_prompt(fmt, args, &tool_specs(args), &fmt.user_content(&mm_text, line))?
             } else {
-                fmt.end_of_model_turn_prompt()
-                    .with(&fmt.user_turn_prompt(&chat::Prompt::literal(line), args.think))
+                next_turn_prompt(fmt, args, &tool_specs(args), line)
             };
             let ids = text.encode(tok)?;
             if args.show_tokens {
@@ -2957,7 +3001,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
         chat::Prompt::template(format!("{mm_text}{prompt}"))
     } else {
         let content = ordered_content(fmt, args, &mm_text, &prompt)?;
-        first_turn_prompt(fmt, args, &tool_specs(args), &content)
+        first_turn_prompt(fmt, args, &tool_specs(args), &content)?
     };
     if args.print_prompt {
         print!("{text}");
@@ -4537,7 +4581,7 @@ fn run_qwen_mtp(
         let text = if args.raw {
             chat::Prompt::template(format!("{mm_text}{prompt}"))
         } else {
-            first_turn_prompt(fmt, args, &[], &ordered_content(fmt, args, &mm_text, &prompt)?)
+            first_turn_prompt(fmt, args, &[], &ordered_content(fmt, args, &mm_text, &prompt)?)?
         };
         return turn(&mut dec, &text);
     }
@@ -4555,10 +4599,9 @@ fn run_qwen_mtp(
         }
         let text = if first {
             first = false;
-            first_turn_prompt(fmt, args, &[], &fmt.user_content(&mm_text, line))
+            first_turn_prompt(fmt, args, &[], &fmt.user_content(&mm_text, line))?
         } else {
-            fmt.end_of_model_turn_prompt()
-                .with(&fmt.user_turn_prompt(&chat::Prompt::literal(line), args.think))
+            next_turn_prompt(fmt, args, &[], line)
         };
         turn(&mut dec, &text)?;
     }
@@ -4727,7 +4770,7 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
             chat::Prompt::template(format!("{mm_text}{prompt}"))
         } else {
             let content = ordered_content(fmt, args, &mm_text, &prompt)?;
-            first_turn_prompt(fmt, args, &[], &content)
+            first_turn_prompt(fmt, args, &[], &content)?
         };
         return turn(&mut dec, &text);
     }
@@ -4746,10 +4789,9 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
         let text = if first {
             first = false;
             let content = fmt.user_content(&mm_text, line);
-            first_turn_prompt(fmt, args, &[], &content)
+            first_turn_prompt(fmt, args, &[], &content)?
         } else {
-            fmt.end_of_model_turn_prompt()
-                .with(&fmt.user_turn_prompt(&chat::Prompt::literal(line), args.think))
+            next_turn_prompt(fmt, args, &[], line)
         };
         turn(&mut dec, &text)?;
     }

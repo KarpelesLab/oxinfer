@@ -88,6 +88,9 @@ pub fn run(args: &Args) -> Result<()> {
     let meta = Meta::load(&args.model)?;
     let tok = meta.tokenizer()?;
     let fmt = meta.chat_format()?;
+    if !args.raw {
+        crate::deepseek_flags_only(args)?;
+    }
     // (Prompts in parts: a format that marks its control tokens is tokenized as it says.)
     let encode = |prompt: &Prompt| prompt.encode(&tok);
     let first_prompt = |prompt: &str| {
