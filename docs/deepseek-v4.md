@@ -274,7 +274,8 @@ also reads the dense weights once per pass, which the GPU stream does not.
 So the draft nobody asked for is left out when the target streams, its part cache holds less
 than half of its routed experts and decoding runs on the GPU (`dspark::ds4_default_draft_pays`;
 the CLI says so in a note): the Metal default is then the plain 5.5-6.3 tok/s. `--draft auto`
-(engine `draft=auto`) still drafts, and the CPU path keeps the draft. Not measured: a machine
+(engine `draft=auto`) still drafts, and the CPU path (`--device cpu`, `--stream-gpu off`) keeps
+the draft; checked on each of the four. Not measured: a machine
 whose part cache holds most of the experts (there the rule keeps the draft).
 
 Other cache policies would not change this: on the part requests of a 600-token Metal decode

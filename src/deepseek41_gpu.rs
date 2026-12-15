@@ -22,6 +22,12 @@ pub(crate) fn wanted() -> bool {
     crate::gpu::decode_enabled() && crate::gpu::stream_decode_forced() != Some(false)
 }
 
+/// Whether `m`'s decode steps run on the GPU: [`wanted`], with a Metal device in use (not with
+/// `--device cpu`) and no plan that declined the model.
+pub(crate) fn decodes(m: &DeepSeek4Model) -> bool {
+    wanted() && backend().is_some() && !matches!(m.gpu_plan.get(), Some(None))
+}
+
 /// `OXINFER_DS41_CHAIN=0`: greedy decoding one step at a time instead of chained on the device
 /// (for measurements).
 fn chain_on() -> bool {
@@ -771,6 +777,11 @@ mod tests {
         plan(&m, be).unwrap().unwrap_all();
         plan(&m, be).unwrap().unwrap_all();
         assert!(!bulk_pass(&m, 1000), "a model that is not streamed has no bulk pass");
+        // (This backend is the test's own: without a device in use by the process, as with
+        // `--device cpu`, the model does not count as decoding on the GPU.)
+        if backend().is_none() {
+            assert!(!m.gpu_decode());
+        }
     }
 
     /// MXFP4 routed experts (the release's format) decode on the GPU: the plan takes them, and

@@ -1163,11 +1163,12 @@ impl<'a> DeepSeek4Model<'a> {
         v
     }
 
-    /// Whether decode steps run whole on the accelerator (V4.1 on Metal, `v41::gpu`; the plan may
-    /// still decline a model it cannot run).
+    /// Whether decode steps run whole on the accelerator (V4.1 on Metal, `v41::gpu`): the device
+    /// is in use, GPU decoding is not turned off and the plan, if it was built already, took the
+    /// model.
     pub fn gpu_decode(&self) -> bool {
         #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
-        if self.cfg.v41 && v41::gpu::wanted() {
+        if self.cfg.v41 && v41::gpu::decodes(self) {
             return true;
         }
         false
