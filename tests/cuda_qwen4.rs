@@ -425,4 +425,30 @@ fn qwen4_gguf_multi_token_passes_and_rewinds() {
     }
     let (mut s, _) = start(&m);
     rewinds(&m, &mut s, &toks, &one, "GGUF");
+    drop(s);
+
+    // The device's rounding is the CPU's (the activations in the same int8 planes, the prompt's
+    // attention with its operands as two f16 halves): the logits of the prompt and of the steps
+    // over the same tokens stay near the CPU's. With one plane and f16 attention, as before,
+    // they are 0.9 to 1.8 apart on the median step and the routers pick other experts
+    // (docs/qwen4.md). The median, since a router's near tie may still fall the other way on a
+    // step or two.
+    let cpu = oxinfer::gpu::on_cpu(|| {
+        let mut s = m.new_session();
+        let mut ls = vec![m.forward(&mut s, &prompt)];
+        for &t in &toks {
+            ls.push(m.forward(&mut s, &[t]));
+        }
+        ls
+    });
+    let (_, first) = start(&m);
+    let mut d: Vec<f32> = std::iter::once(&first)
+        .chain(&one)
+        .zip(&cpu)
+        .map(|(a, b)| a.iter().zip(b).fold(0f32, |m, (p, q)| m.max((p - q).abs())))
+        .collect();
+    d.sort_by(f32::total_cmp);
+    let (median, worst) = (d[d.len() / 2], d[d.len() - 1]);
+    eprintln!("GGUF: logits from the CPU's: median {median:.4}, largest {worst:.4}");
+    assert!(median < 0.1, "the device's logits are {median} from the CPU's on the median step");
 }
