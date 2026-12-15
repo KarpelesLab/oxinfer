@@ -3440,6 +3440,14 @@ impl Backend for CudaBackend {
         true
     }
 
+    /// Measured on a DGX Spark's GB10 with Inkling-2-Mini at 4 bits
+    /// (`AtomicChat/Inkling-2-Mini-GGUF:AD-Q4_K`, its drafter on the CPU): a one-token step takes
+    /// 24 ms and a verification pass of 4 tokens 58 ms, so 3 drafts a round decode at 25 to 36
+    /// tok/s against 42 to 43 plainly, and the cost-aware rounds at 38 to 39 (docs/inkling.md).
+    fn passes_cost_steps(&self) -> bool {
+        true
+    }
+
     fn prefers_mapped_weights(&self) -> bool {
         integrated() && std::env::var("OXINFER_CUDA_MAP").map_or(true, |v| v != "0")
     }

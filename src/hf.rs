@@ -2268,10 +2268,10 @@ mod tests {
         use crate::dspark::{Decodes, Fetch};
         // (Where the load decodes is given: the machine the tests run on does not decide.)
         const ON_CPU: Fetch = Fetch::DefaultOn(Decodes::CPU);
-        // Metal or a unified-memory CUDA device; a discrete CUDA card, which decodes plainly.
+        // Metal on an M4 / M5 class GPU; a discrete CUDA card, which decodes plainly.
         const ON_DEVICE: Fetch = Fetch::DefaultOn(Decodes::DEVICE);
         const ON_PLAIN: Fetch = Fetch::DefaultOn(Decodes::PLAIN);
-        // Metal on an M1 to M3 class GPU.
+        // Metal on an M1 to M3 class GPU, a unified-memory CUDA device.
         const ON_STEPS: Fetch = Fetch::DefaultOn(Decodes::STEPS);
         // (A cache folder that does not exist: nothing is there yet.)
         let cache = std::env::temp_dir().join(format!("oxinfer-no-draft-cache-{}", std::process::id()));
@@ -2356,8 +2356,9 @@ mod tests {
         // unsloth's Inkling-2 Mini: models and two drafts at the top level. The model has a
         // known draft that is a default where the passes run on a device; one draft is taken
         // (two in a folder are found as none). On the CPU (or Vulkan, whose passes are the
-        // CPU's), on a discrete CUDA card and on an M1 to M3 class Apple GPU (whose passes cost
-        // most of their tokens in steps) the run does not use it: not fetched unasked.
+        // CPU's), on a discrete CUDA card, and on an M1 to M3 class Apple GPU or a unified-memory
+        // CUDA device (whose passes cost most of their tokens in steps) the run does not use
+        // it: not fetched unasked.
         let repo = "unsloth/Inkling-2-Mini-GGUF";
         let names: Vec<String> = [
             "Inkling-2-Mini-UD-IQ3_XXS.gguf",

@@ -106,11 +106,12 @@ The device decides too, by the rule the load itself follows (`dspark::Decodes`, 
 the fetch and for the load: `dspark::default_draft_on`, `Fetch::DefaultOn`). A draft nobody asked
 for is neither used nor fetched where plain decoding is preferred (a discrete CUDA card;
 `OXINFER_CUDA_PLAIN_DECODE=0` / `1` says otherwise), and the Inkling-2 Mini draft (0.5 GB) only
-where the model's passes run on a device (Metal, CUDA) that verifies a pass of several tokens
-for much less than as many steps: not with `--device cpu` or `--gpu-decode off`, nor on Vulkan,
-nor on an M1 to M3 class Apple GPU (`Decodes::STEPS`, by the GPU's name: on an M3 Ultra a
-4-token pass of Inkling-2 Mini costs 2.8 steps and the drafter measured slower than plain
-decoding). The fetch comes before the backend starts, so it goes by the
+where the model's passes run on a device that verifies a pass of several tokens
+for much less than as many steps (Metal on an M4 / M5 class GPU): not with `--device cpu` or
+`--gpu-decode off`, nor on Vulkan, nor on an M1 to M3 class Apple GPU or a CUDA device
+(`Decodes::STEPS`, the Apple GPU by its name: on an M3 Ultra a 4-token pass of Inkling-2 Mini
+costs 2.8 steps, on a DGX Spark's GB10 2.4, and the drafter measured slower than plain
+decoding on both). The fetch comes before the backend starts, so it goes by the
 device the platform lists first for `--device` / `device=` (the server too: a model's
 `device=cpu` on a machine with a GPU fetches what the CPU run uses, also when the model is
 probed or downloaded before its first load). Should that device fail to start and the run fall
@@ -174,9 +175,14 @@ draft, and probes with short blocks, so it stays within a few percent of prompt 
 where drafting does not pay and gains on code and code edits. On an M1 to M3 class GPU it is
 not a default (`--draft auto` uses it): on an M3 Ultra a plain step takes 11 ms and a 4-token
 verification 2.8 steps, and the default rounds decoded 2-10% slower than plain steps on the
-three files tried (Q8_0, AD-Q4_K, UD-IQ3_XXS). Verification passes on Metal give one-token
-passes' logits bit for bit (`tests/inkling_exact_metal.rs`), so greedy text with the drafter or
-prompt lookup is the plain greedy text there too. Numbers:
+three files tried (Q8_0, AD-Q4_K, UD-IQ3_XXS). Nor on CUDA, where the drafter runs on the CPU
+beside the target: on a DGX Spark (AD-Q4_K) a plain step takes 24 ms and a 4-token
+verification 58, and the default rounds with prompt lookup decoded 6-12% slower than plain
+steps over 128 tokens and up to 6% slower over 382-450, where prompt lookup alone was level
+or up to 6% faster. Verification
+passes of up to 16 tokens on Metal and on CUDA give one-token passes' logits bit for bit
+(`tests/inkling_exact_metal.rs`, `tests/cuda_inkling_exact.rs`), so greedy text with the
+drafter or prompt lookup is the plain greedy text there too. Numbers:
 [Inkling-2 Mini](inkling.md#speculative-decoding).
 
 ### Seeds with a drafter

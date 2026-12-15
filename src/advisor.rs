@@ -626,7 +626,7 @@ pub const CATALOG: &[Model] = &[
     .fixed(Format::GgufQ8, "GGUF Q8_0")
     .speed(5.11, 48)
     .moe()
-    .note("images with the mmproj beside it; Metal: ~59 tok/s decode, ~1600 tok/s prefill (M5 Max; llama.cpp 38 / 1000); --draft auto with unsloth's drafter (used unasked on M4 / M5 class Metal only: slower than plain decoding on an M3 Ultra)"),
+    .note("images with the mmproj beside it; Metal: ~59 tok/s decode, ~1600 tok/s prefill (M5 Max; llama.cpp 38 / 1000); --draft auto with unsloth's drafter (used unasked on M4 / M5 class Metal only: slower than plain decoding on an M3 Ultra and on CUDA, measured on a DGX Spark)"),
     Model::new(
         "unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS",
         Kind::Chat,

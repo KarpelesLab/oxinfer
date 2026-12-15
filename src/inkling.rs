@@ -2290,8 +2290,8 @@ impl<'a> Inkling2Model<'a> {
     }
 
     /// Most draft tokens a speculative round verifies: [`DEVICE_MAX_DRAFT`] when the passes run
-    /// on the accelerator (within its passes of one-token results: 3 on CUDA), else
-    /// [`MAX_DRAFT`]; within what a session can go back ([`Self::rollback_limit`]).
+    /// on the accelerator (within its passes of one-token results: 16 tokens on Metal and on
+    /// CUDA), else [`MAX_DRAFT`]; within what a session can go back ([`Self::rollback_limit`]).
     pub fn max_draft(&self) -> usize {
         let lim = self.rollback_limit().saturating_sub(1);
         match self.device() {
@@ -2301,13 +2301,13 @@ impl<'a> Inkling2Model<'a> {
     }
 
     /// Whether draft models can run (sessions go back, and the device takes the passes that
-    /// capture their streams: not on CUDA, where prompt lookup still runs).
+    /// capture their streams: Metal and CUDA do).
     pub fn can_draft(&self) -> bool {
         self.can_rollback() && self.device().is_none_or(|d| d.captures())
     }
 
-    /// Whether a draft model's passes run on a device here: one whose sessions go back and that
-    /// captures the streams a draft reads (Metal).
+    /// Whether a draft model's target passes run on a device here: one whose sessions go back
+    /// and that captures the streams a draft reads (Metal, CUDA).
     pub fn drafts_on_device(&self) -> bool {
         self.can_rollback() && self.device().is_some_and(|d| d.captures())
     }
@@ -2316,8 +2316,8 @@ impl<'a> Inkling2Model<'a> {
     /// the passes run on a device that captures their streams ([`Self::drafts_on_device`]) and
     /// runs a verification pass for much less than its tokens in one-token steps
     /// ([`crate::dspark::ByDefault::Device`], the rule a download follows too: not the CPU, where
-    /// a pass costs nearly its tokens in steps, nor an M1 to M3 class Apple GPU, where it costs
-    /// most of them; drafts are only probed at a loss there).
+    /// a pass costs nearly its tokens in steps, nor an M1 to M3 class Apple GPU or a CUDA
+    /// device, where it costs most of them; drafts are only probed at a loss there).
     pub fn drafts_by_default(&self) -> bool {
         self.drafts_on_device() && crate::dspark::ByDefault::Device.applies(true)
     }
