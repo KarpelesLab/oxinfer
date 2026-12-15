@@ -6783,7 +6783,9 @@ mod tests {
         };
         let load = || {
             let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
-            e.config_mut().max_tokens = 8;
+            // (Long enough that two prompts' replies part on every machine: on CI's processors
+            // the first 8 tokens were the same for two pictures.)
+            e.config_mut().max_tokens = 48;
             e
         };
         let convo = |parts: Vec<Part>| {
