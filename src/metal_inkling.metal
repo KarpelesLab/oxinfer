@@ -1885,8 +1885,13 @@ inline float ink_lsum(float v, uint lpr) {
     for (uint m = 1; m < lpr; m <<= 1) v += simd_shuffle_xor(v, m);
     return v;
 }
+// (Each chunk's dot product rounded, then added, as `mv_acc` adds them: left to the compiler, a
+// dot product that ends in a product by its block's scale (Q8_0, Q8, the K-quants) was fused with
+// the running sum in the one-token `ink_mvc_*` on an M3 Ultra, and the passes of several tokens,
+// whose output projections run on `mvk_*`, then gave other last bits than one-token passes.)
 template <typename F, typename X, uint CH>
 inline float ink_row_acc(F f, uint row, device const float* x, uint nch, uint jj, uint lpr) {
+#pragma clang fp contract(off)
     float a = 0.f;
     for (uint c = jj; c < nch; c += lpr) {
         X xr;

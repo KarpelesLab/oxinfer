@@ -86,14 +86,28 @@ impl Tensors {
         self.uni(name, &[n], 0.2, 1.0);
     }
     fn write(self, path: &Path) -> Result<()> {
+        self.write_as(path, false)
+    }
+    /// [`Self::write`]; with `bf16`, the matrices (two dimensions and more) as bf16, which the
+    /// loader quantizes when asked to (it keeps float32 tensors as they are).
+    fn write_as(self, path: &Path, bf16: bool) -> Result<()> {
         let mut head = serde_json::Map::new();
         let mut data = Vec::new();
         for (name, shape, v) in &self.list {
             let n = data.len();
-            data.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+            let half = bf16 && shape.len() >= 2;
+            if half {
+                // (Rounded to nearest, ties to even.)
+                data.extend(v.iter().flat_map(|x| {
+                    let b = x.to_bits();
+                    (((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16).to_le_bytes()
+                }));
+            } else {
+                data.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+            }
             head.insert(
                 name.clone(),
-                json!({"dtype": "F32", "shape": shape, "data_offsets": [n, data.len()]}),
+                json!({"dtype": if half { "BF16" } else { "F32" }, "shape": shape, "data_offsets": [n, data.len()]}),
             );
         }
         let mut head = Value::Object(head).to_string();
@@ -243,6 +257,22 @@ const METAL: Dims = Dims {
     inter: 128,
     experts: 8,
     rank: 64,
+    bf16: false,
+};
+
+/// [`write_tiny_metal`] with 8 heads of 128 channels a layer and its matrices in bf16, which a
+/// load quantizes when asked to (`Quant::Q8`; float32 tensors stay as they are): output
+/// projections of rows of 1024 values, more than a block per lane of the one-row matvec kernels
+/// (64 blocks of 16 for int8 rows), so that how a kernel adds a row's blocks shows in its results.
+pub fn write_tiny_metal_wide(dir: &Path, seed: u64) -> Result<()> {
+    write_tiny_with(dir, seed, false, &METAL_WIDE)
+}
+
+const METAL_WIDE: Dims = Dims {
+    full: (8, 2, 128),
+    swa: (8, 2, 128),
+    bf16: true,
+    ..METAL
 };
 
 /// The text model's widths: hidden size, (heads, key / value heads, head size) of the full and
@@ -256,6 +286,8 @@ struct Dims {
     inter: usize,
     experts: usize,
     rank: usize,
+    /// The matrices stored as bf16 (else everything float32).
+    bf16: bool,
 }
 
 const TINY: Dims = Dims {
@@ -267,6 +299,7 @@ const TINY: Dims = Dims {
     inter: INTER,
     experts: EXPERTS,
     rank: RANK,
+    bf16: false,
 };
 
 /// [`write_tiny`] with a vision tower (`model.visual.*`: a ViT of one layer, 32 wide, on native
@@ -405,7 +438,7 @@ fn write_tiny_with(dir: &Path, seed: u64, vision: bool, d: &Dims) -> Result<()> 
         t.raw(&format!("{v}proj_in.weight"), &[proj, m2], (3.0 / m2 as f32).sqrt(), 0.0);
         t.raw(&format!("{v}proj_out.weight"), &[hs, proj], (3.0 / proj as f32).sqrt(), 0.0);
     }
-    t.write(&dir.join("model.safetensors"))
+    t.write_as(&dir.join("model.safetensors"), d.bf16)
 }
 
 /// Layer applications of a pass of the tiny model (the looped layers run three times).
