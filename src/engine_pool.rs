@@ -132,6 +132,28 @@ struct Slot {
     bytes: AtomicU64,
     /// The adapter of the last conversation it ran ([`EnginePool::acquire_with`]; empty: none).
     adapter: Mutex<String>,
+    /// A request holds `engine` (a [`PoolGuard`]): set and cleared under the lock. Whoever
+    /// else holds it only looks at the session or tidies it (the idle caches measured, a
+    /// pending snapshot written, an arrival comparing the sessions) and lets go by itself.
+    running: AtomicBool,
+}
+
+impl Slot {
+    /// The session unless a request runs on it. A holder that is not a request is waited for:
+    /// were it taken for one, a snapshot due would stay unwritten and the next turn of the
+    /// conversation would go to another session, whose cache has none of it, whenever the two
+    /// meet (a response's upkeep starts as its client reads it, so they do).
+    fn idle(&self) -> Option<MutexGuard<'_, Engine>> {
+        loop {
+            match self.engine.try_lock() {
+                Ok(g) => return Some(g),
+                Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) if self.running.load(Ordering::Acquire) => return None,
+                // (Not a request, or one that took the lock this instant and says so next.)
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_micros(200)),
+            }
+        }
+    }
 }
 
 /// An adapter attached to a pool's model while it is loaded ([`EnginePool::attach_adapter`]).
@@ -286,6 +308,8 @@ impl Drop for PoolGuard<'_> {
         let s = &self.admission.pool.slots[self.index];
         s.used.store(CLOCK.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         s.bytes.store(self.engine.cache_bytes().unwrap_or(0), Ordering::Relaxed);
+        // (Still under the lock, which the guard's fields let go of after this.)
+        s.running.store(false, Ordering::Release);
         // A client disconnecting late can still hold its cancellation handle. A later
         // request reusing this session must have a private stop flag.
         if Arc::get_mut(&mut self.engine.cancel).is_none() {
@@ -369,6 +393,7 @@ impl EnginePool {
                     used: AtomicU64::new(0),
                     bytes: AtomicU64::new(0),
                     adapter: Mutex::new(String::new()),
+                    running: AtomicBool::new(false),
                 })
                 .collect(),
             group,
@@ -704,7 +729,7 @@ impl EnginePool {
 
     /// Sessions running a request now.
     pub fn busy(&self) -> usize {
-        self.slots.iter().filter(|s| s.engine.try_lock().is_err()).count()
+        self.slots.iter().filter(|s| s.running.load(Ordering::Acquire)).count()
     }
 
     /// The idle session best for a conversation of `messages` (None: all are busy): the one whose
@@ -725,26 +750,39 @@ impl EnginePool {
     fn take(&self, messages: &[Message], adapter: Option<&str>) -> Option<(usize, MutexGuard<'_, Engine>, Option<PoolAdapter>)> {
         let adapter = adapter.and_then(|n| self.adapter(n));
         let tag = adapter.as_ref().map(PoolAdapter::tag).unwrap_or_default();
-        let mut best: Option<(usize, u64, usize, MutexGuard<'_, Engine>)> = None;
-        for (i, s) in self.slots.iter().enumerate() {
-            let g = match s.engine.try_lock() {
-                Ok(g) => g,
-                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => continue,
-            };
-            // (A session that ran another adapter starts over: it shares nothing.)
-            let score = if *lock(&s.adapter) == tag {
-                1 + shared(&s.last.lock().unwrap_or_else(|p| p.into_inner()), messages)
+        // More shared first; among equals the least recently used.
+        let mut order: Vec<(usize, u64, usize)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                // (A session that ran another adapter starts over: it shares nothing.)
+                let score = if *lock(&s.adapter) == tag {
+                    1 + shared(&s.last.lock().unwrap_or_else(|p| p.into_inner()), messages)
+                } else {
+                    0
+                };
+                (score, s.used.load(Ordering::Relaxed), i)
+            })
+            .collect();
+        order.sort_unstable_by_key(|&(score, used, i)| (std::cmp::Reverse(score), used, i));
+        let (index, mut engine) = order.into_iter().find_map(|(score, _, i)| {
+            let s = &self.slots[i];
+            // A session holding part of this conversation is waited for while something
+            // other than a request has it ([`Slot::idle`]); one that shares nothing is taken
+            // if free now.
+            let g = if score > 1 {
+                s.idle()?
             } else {
-                0
+                match s.engine.try_lock() {
+                    Ok(g) => g,
+                    Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return None,
+                }
             };
-            let used = s.used.load(Ordering::Relaxed);
-            // More shared first; among equals the least recently used.
-            if best.as_ref().is_none_or(|b| score > b.0 || (score == b.0 && used < b.1)) {
-                best = Some((score, used, i, g));
-            }
-        }
-        let (_, _, index, mut engine) = best?;
+            s.running.store(true, Ordering::Release);
+            Some((i, g))
+        })?;
         if let Err(e) = engine.set_adapter_tag(&tag) {
             eprintln!("[prompt cache: {e:#}]");
         }
@@ -797,6 +835,7 @@ impl EnginePool {
     pub fn slot(&self, i: usize) -> PoolGuard<'_> {
         let admission = self.enter(None, Some((std::time::Duration::from_secs(1), &mut || true))).unwrap();
         let mut engine = self.slots[i].engine.lock().unwrap_or_else(|p| p.into_inner());
+        self.slots[i].running.store(true, Ordering::Release);
         if let Err(e) = engine.set_adapter_tag("") {
             eprintln!("[prompt cache: {e:#}]");
         }
@@ -808,12 +847,12 @@ impl EnginePool {
         }
     }
 
-    /// `f` on each idle session (never waits).
+    /// `f` on each idle session: never waits for a request, whose session is left out.
     pub fn each_idle<R>(&self, mut f: impl FnMut(&mut Engine) -> R) -> Vec<R> {
         self.slots
             .iter()
             .filter_map(|s| {
-                let mut e = s.engine.try_lock().ok()?;
+                let mut e = s.idle()?;
                 let result = f(&mut e);
                 drop(e);
                 self.notify_free();
@@ -891,6 +930,72 @@ mod tests {
         pool.set_cache_budget(None);
         turn(&b);
         assert_eq!(pool.idle_caches().len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A session something other than a request holds for a moment (a pending snapshot being
+    /// written, the upkeep measuring the idle caches) is not a busy one: the next turn of its
+    /// conversation waits for it instead of starting over on a free session, and another pass
+    /// over the idle sessions sees it. A session a request holds is left out without a wait.
+    /// (A response's upkeep starts as the client reads the response, so the two meet: the
+    /// server's tests lost their cache, or a snapshot, once in a few hundred requests.)
+    #[test]
+    fn a_session_held_without_a_request_is_waited_for() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-pool-tended-{}", std::process::id()));
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let mut opts = EngineOptions::default();
+        opts.set("device", "cpu").unwrap();
+        opts.prompt_cache = None;
+        let mut engine = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+        engine.config_mut().max_tokens = 3;
+        let pool = EnginePool::new(engine, 2, BatchOptions::default());
+        assert_eq!(pool.len(), 2);
+        let mut m = vec![Message::system("Be brief."), Message::user("Hello.")];
+        let first = {
+            let mut g = pool.try_acquire(&m).unwrap();
+            let r = g.chat(&m, &mut quiet).unwrap();
+            g.remember(&m);
+            m.push(Message::assistant(r.text));
+            m.push(Message::user("And then?"));
+            g.index()
+        };
+        // Holds the conversation's session (the first one the pass comes to) for a while, as
+        // the upkeep does, and tells when it has it.
+        let tend = |pool: &EnginePool, held: &AtomicBool| {
+            let mut n = 0;
+            pool.each_idle(|_| {
+                n += 1;
+                if n == 1 {
+                    held.store(true, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            });
+        };
+        assert_eq!(first, 0);
+        for request in [false, true] {
+            let held = AtomicBool::new(false);
+            std::thread::scope(|sc| {
+                sc.spawn(|| tend(&pool, &held));
+                while !held.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                if request {
+                    // The conversation's next turn: on its session, with its cache.
+                    let mut g = pool.try_acquire(&m).unwrap();
+                    assert_eq!(g.index(), first);
+                    assert_eq!(pool.busy(), 1);
+                    // (Held by a request now: a pass leaves it out, and does not wait.)
+                    assert_eq!(pool.each_idle(|_| ()).len(), 1);
+                    let r = g.chat(&m, &mut quiet).unwrap();
+                    assert!(r.stats.cached_tokens > 0, "{:?}", r.stats);
+                } else {
+                    // Another pass: both sessions.
+                    assert_eq!(pool.each_idle(|_| ()).len(), 2);
+                }
+            });
+        }
+        assert_eq!(pool.busy(), 0);
+        assert_eq!(pool.each_idle(|_| ()).len(), 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 

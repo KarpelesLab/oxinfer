@@ -1326,16 +1326,20 @@ fn raw_cache_across_restarts() {
         let (st, body) = request(s.addr(), "POST", "/v1/completions", &req.to_string());
         assert_eq!(st, 200, "{body}");
         let result = json_of(&body);
-        for _ in 0..200 {
-            if std::fs::read_dir(&dir)
+        // The conversation is stored after the response, on another thread.
+        let stored = || {
+            std::fs::read_dir(&dir)
                 .unwrap()
                 .flatten()
                 .any(|e| e.path().extension().is_some_and(|x| x == "oxsnap"))
-            {
+        };
+        for _ in 0..1200 {
+            if stored() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
+        assert!(stored(), "no snapshot stored");
         s.stop().unwrap();
         result
     };
