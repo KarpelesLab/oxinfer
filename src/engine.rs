@@ -6085,6 +6085,19 @@ mod tests {
         Flow::Continue
     }
 
+    /// The first step of the reply to `messages`: its 8 most likely tokens and the bits of
+    /// their log-probabilities. What two prompts must not share when the model reads them
+    /// differently (another picture at the same positions, say). The replies' tokens can be
+    /// the same: a random tiny model's most likely token often survives a change of its
+    /// input, on one processor and not on another (their kernels round differently).
+    fn first_step(e: &mut Engine, messages: &[Message]) -> Vec<(u32, u32)> {
+        e.config_mut().logprobs = Some(8);
+        e.config_mut().max_tokens = 1;
+        let r = e.chat(messages, &mut quiet).unwrap();
+        assert_eq!(r.logprobs.len(), 1);
+        r.logprobs[0].top.iter().map(|&(t, p)| (t, p.to_bits())).collect()
+    }
+
     /// On the CPU (other tests of this process ask for it; the device's checkpoints are
     /// `inkling`'s tests).
     fn cpu_options() -> EngineOptions {
@@ -6475,8 +6488,11 @@ mod tests {
         assert_eq!((at[16] - at[0], at[33] - at[17]), (16, 16));
         let m01 = load(&cpu_options()).chat(&mixed(0, 1), &mut quiet).unwrap();
         assert_eq!(m01.stats.prompt_tokens, mixed_ids.len());
-        let m10 = load(&cpu_options()).chat(&mixed(1, 0), &mut quiet).unwrap();
-        assert_ne!(m01.tokens, m10.tokens, "the reply does not depend on the pictures' order");
+        assert_ne!(
+            first_step(&mut load(&cpu_options()), &mixed(0, 1)),
+            first_step(&mut load(&cpu_options()), &mixed(1, 0)),
+            "the reply does not depend on the pictures' order"
+        );
         // One image part too many for the message's pictures.
         let mut bad = mixed(0, 1);
         bad[1].media = pic(0);
@@ -6490,10 +6506,15 @@ mod tests {
         assert_eq!(count(&p.encode(&e.tok).unwrap()), 17);
         assert_eq!(count(e.tok.encode(p.to_string().as_str(), false).unwrap().get_ids()), 18);
         load(&cpu_options()).chat(&spelled, &mut quiet).unwrap();
-        // Another picture of the same size: the same prompt tokens, another reply.
+        // Another picture of the same size: the same prompt tokens, another reply (from its
+        // first step on: `first_step`).
         let other = load(&cpu_options()).chat(&convo(1), &mut quiet).unwrap();
         assert_eq!(other.stats.prompt_tokens, ids.len());
-        assert_ne!(other.tokens, r.tokens, "the reply does not depend on the picture");
+        assert_ne!(
+            first_step(&mut load(&cpu_options()), &convo(1)),
+            first_step(&mut load(&cpu_options()), &convo(0)),
+            "the reply does not depend on the picture"
+        );
         // The prompt in passes of 5 tokens (the span cut in four): the same reply.
         let mut chunked = cpu_options();
         chunked.set("prefill_chunk", "5").unwrap();
@@ -6603,7 +6624,11 @@ mod tests {
             load(&model, &cpu_options()).chat(&convo(1), &mut quiet).unwrap(),
         );
         assert_eq!(r0.stats.prompt_tokens, ids.len());
-        assert_ne!(r0.tokens, r1.tokens, "the reply does not depend on the picture");
+        assert_ne!(
+            first_step(&mut load(&model, &cpu_options()), &convo(0)),
+            first_step(&mut load(&model, &cpu_options()), &convo(1)),
+            "the reply does not depend on the picture"
+        );
         assert_eq!(r0.tokens, reference.chat(&convo(0), &mut quiet).unwrap().tokens);
         assert_eq!(r1.tokens, load(&ckpt, &cpu_options()).chat(&convo(1), &mut quiet).unwrap().tokens);
         // The folder of the file loads the same model; text alone works too.
@@ -6783,9 +6808,7 @@ mod tests {
         };
         let load = || {
             let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
-            // (Long enough that two prompts' replies part on every machine: on CI's processors
-            // the first 8 tokens were the same for two pictures.)
-            e.config_mut().max_tokens = 48;
+            e.config_mut().max_tokens = 8;
             e
         };
         let convo = |parts: Vec<Part>| {
@@ -6827,11 +6850,19 @@ mod tests {
         swapped[2].media.images = vec![other];
         let b = reply(&mut load(), &swapped);
         assert_eq!(b.stats.prompt_tokens, a.stats.prompt_tokens);
-        assert_ne!(a.tokens, b.tokens, "the reply does not depend on the picture");
+        // (The replies' first steps: on CI's processors the first 8 tokens were the same for
+        // the two pictures.)
+        let first = first_step(&mut load(), &convo(vec![Part::Text("A chart:".into()), Part::Image]));
+        assert_ne!(first, first_step(&mut load(), &swapped), "the reply does not depend on the picture");
         // The picture before the text: another prompt, another reply.
-        let c = reply(&mut load(), &convo(vec![Part::Image, Part::Text("A chart:".into())]));
+        let moved = convo(vec![Part::Image, Part::Text("A chart:".into())]);
+        let c = reply(&mut load(), &moved);
         assert_eq!(c.stats.prompt_tokens, a.stats.prompt_tokens);
-        assert_ne!(a.tokens, c.tokens, "the reply does not depend on where the picture is");
+        assert_ne!(
+            first,
+            first_step(&mut load(), &moved),
+            "the reply does not depend on where the picture is"
+        );
         // The stateful calls take text results alone; V4 no attachment in a result.
         let v4 = tiny_deepseek("toolimg", false);
         let e4 = Engine::load(v4.to_str().unwrap(), &cpu_options()).unwrap();

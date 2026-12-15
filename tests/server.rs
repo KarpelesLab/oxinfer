@@ -1579,10 +1579,21 @@ fn deepseek41_chat_with_images() {
     assert_eq!(tokens(&a), tokens(&text_only) + 17 + 2, "{a}");
     let b = ok(&[with(141)]);
     assert_eq!(tokens(&b), tokens(&a));
-    assert_ne!(
-        b["choices"][0]["message"]["content"], a["choices"][0]["message"]["content"],
-        "the reply does not depend on the picture"
-    );
+    // What two prompts the model reads differently cannot share: the log-probabilities of
+    // their replies' tokens (each with its 5 most likely tokens). The replies' text can be the
+    // same: a random tiny model's most likely token often survives a change of its input, on
+    // one processor and not on another.
+    let steps = |messages: &[Value]| {
+        let req = json!({"model": "ds", "messages": messages, "temperature": 0, "max_tokens": 8,
+            "logprobs": true, "top_logprobs": 5});
+        let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+        assert_eq!(st, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let steps = v["choices"][0]["logprobs"]["content"].clone();
+        assert!(steps.as_array().is_some_and(|l| !l.is_empty()), "{v}");
+        steps
+    };
+    assert_ne!(steps(&[with(141)]), steps(&[with(1)]), "the reply does not depend on the picture");
     // Listed with image input now that it is loaded.
     let (st, body) = request(s.addr(), "GET", "/v1/models", "");
     assert_eq!(st, 200, "{body}");
@@ -1629,7 +1640,8 @@ fn deepseek41_chat_with_images() {
     let first = ok(&[json!({"role": "user", "content": [url, before, after]})]);
     assert_eq!(tokens(&first), tokens(&between));
     assert_ne!(
-        first["choices"][0]["message"]["content"], between["choices"][0]["message"]["content"],
+        steps(&[json!({"role": "user", "content": [url, before, after]})]),
+        steps(&[json!({"role": "user", "content": [before, url, after]})]),
         "the reply does not depend on where the picture is"
     );
     let req = json!({"model": "ds", "max_tokens": 8, "temperature": 0, "messages": [{"role": "user", "content": [
