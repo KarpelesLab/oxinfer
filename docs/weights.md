@@ -109,6 +109,51 @@ never answers (plain HTTP, a stalled TLS handshake, and a port that drops connec
 alike), and 3 ms with `--offline`. The address race was not run against a real dead IPv6 route,
 and `HF_ENDPOINT` was run against a local server only.
 
+## Downloads that run together, and what a finished file is
+
+A file goes from nothing to complete in these steps:
+
+1. The download is a single stream written to `NAME.rsurlpart` beside the final name. The
+   resume state (how many bytes are there, the URL, the server's `ETag` and `Last-Modified`)
+   is kept at the end of that same file, rewritten about once a second.
+2. An interrupted download carries on from that state with a `Range` request and `If-Range`:
+   a file that changed on the server is fetched from the start instead of spliced.
+3. When the last byte is in, the size is checked and, for a file whose SHA-256 the hub lists,
+   the content: huggingface.co lists it for every file it keeps in LFS (the weights), and the
+   part file is read back and hashed (about 2 GB/s on a CPU with SHA instructions, so a few
+   seconds per 10 GB; the line that ends a download says `sha256 checked`). Content that does
+   not match is removed and fetched once more from the first byte; if it is wrong again the
+   load fails and says so, and nothing of it stays in the cache.
+4. Only then is the part file renamed to the final name, in one step. Small files that the
+   mirror sends inside its listing are written to a temporary file and renamed the same way.
+
+So a file under its final name is one that a download finished, and its size is all that later
+loads look at: a file is "already there" when it has the listed size (any size, when no hub
+answers). Its content is not hashed again on every load. The files of the mirror and the small
+files that huggingface.co keeps in git have no listed SHA-256 and are checked by size only.
+
+One process, and one thread of it, downloads a given file of a cache folder at a time. Whoever
+comes second (`oxinfer` started twice with the same model, two requests of a server that load
+it, a benchmark beside a chat) prints
+
+```
+[waiting for another download of org/name/model.safetensors]
+```
+
+once, waits, and then finds the file complete without asking the hub for it; if the first
+download failed or was killed, the second carries on from its part file. What keeps them apart
+is an advisory lock of the operating system (`flock`, `LockFileEx` on Windows) on an empty file
+in the repository's `.oxinfer-locks/` folder, one per file: the system drops the lock when the
+process that holds it ends, however it ends, so a lock file that stays behind blocks nobody
+(they are never removed, and are not counted as files of the repository). Different files, and
+the same file in different cache folders, download at the same time as before.
+
+Two things this does not cover: a file system without locks (some network mounts; one `note:`
+says so, and only the threads of one process are then kept apart), and an `oxinfer` older than
+this lock running beside a newer one. Before the lock, two downloads of one file at once could
+leave a file of the right size filled with zeros, which no later load noticed; if a model or a
+draft in the cache does not load and may date from such a run, delete that file and load again.
+
 ## GGUF files
 
 `--model` also takes llama.cpp GGUF files, as a path or as `org/repo:QUANT` (the one file of a
