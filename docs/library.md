@@ -125,13 +125,17 @@ answers, `ChatConfig::reasoning_effort` (`chat::ReasoningEffort`) the reasoning 
 `drop_thinking` off), `ChatConfig::response_format` (also written in the system message), and
 a tool result with images, `Message::tool(..).with_parts(..).with_media(..)` (V4.1); in a
 conversation they are `chat::Turn::Reminder`, `Turn::Task`, `Turn::ToolContents`,
-`Conversation::response_format` and `Conversation::keep_reasoning`. `Engine::send` and
+`Conversation::response_format` and `Conversation::keep_reasoning`
+(`Conversation::continues` renders messages after a context, the encoders' `context`).
+`Engine::send` and
 `send_tool_results` render the session's messages the same way for these two formats (see
 [DeepSeek V4.1](deepseek-v4.md#reminders-tasks-response-format-and-kept-reasoning) for what
 that means for cache reuse), and `EnginePool::media_placeholders` gives the placeholders of a
 message's images from their sizes, without running the vision tower (V4.1; `None` for the
 models whose count needs their encoder). On the engine,
-`Engine::prompt_text` is still the text `send` would feed and `Engine::prompt_ids` the tokens;
+`Engine::prompt_text` is the text of the prompt `send` would feed and `Engine::prompt_ids` its
+tokens: for these two formats the whole conversation of a session the engine holds (of which
+the cache already has a part), else the first turn or the turn appended to the context;
 `Engine::capture_ids` and `Engine::next_logits_ids` take such ids.
 `Tokenizer::encode_literal` encodes text with no added token matched, and
 `Tokenizer::added_token_to_id` looks one up.

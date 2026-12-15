@@ -47,6 +47,7 @@ impl Engine {
             chat_ids: None,
             session: Default::default(),
             thought: false,
+            reminded: false,
             default_systems: self.default_systems.clone(),
             #[cfg(test)]
             clock_override: self.clock_override,

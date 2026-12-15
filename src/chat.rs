@@ -229,6 +229,12 @@ pub struct Conversation<'a> {
     /// off). Off, the default, DeepSeek V4 / V4.1 drop the reasoning of the replies before the
     /// last user message unless tools are declared.
     pub keep_reasoning: bool,
+    /// The turns continue a context that already holds the conversation up to them (the
+    /// encoders' `context`): no start-of-text token and no system part ([`Conversation::system`],
+    /// the tools' schemas and the response format were written when the conversation opened;
+    /// the tools still decide what reasoning is kept), and a system message among the turns
+    /// is one among the others. The reply the context ends on is not closed here.
+    pub continues: bool,
 }
 
 impl<'a> Conversation<'a> {
@@ -1331,7 +1337,9 @@ fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
     let mut turns = c.turns;
     let joined: String;
     let mut system = c.system;
-    if v41 {
+    if c.continues {
+        system = None;
+    } else if v41 {
         if let (None, Some(Turn::System(s))) = (system, turns.first()) {
             (system, turns) = (Some(*s), &turns[1..]);
         }
@@ -1345,7 +1353,7 @@ fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
     }
     // (The tools and the response format are fields of the system message that opens the
     // conversation: an empty one when there is no system prompt.)
-    let head = system.is_some() || !c.tools.is_empty() || c.response_format.is_some();
+    let head = !c.continues && (system.is_some() || !c.tools.is_empty() || c.response_format.is_some());
     if head {
         msgs.push(M::System(system.unwrap_or("")));
     }
@@ -1408,7 +1416,7 @@ fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
     }
     let last_user = msgs.iter().enumerate().rposition(|(i, m)| match m {
         M::User(_, text, _) => *text || !v41,
-        M::System(_) => v41 && i > 0,
+        M::System(_) => v41 && i + usize::from(c.continues) > 0,
         M::Assistant { .. } | M::Reminder(_) => false,
     });
     // (`idx > last_user` and `idx >= last_user` of the encoder, whose index is -1 without one.)
@@ -1416,9 +1424,13 @@ fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
     let from = |i: usize| last_user.is_none_or(|l| i >= l);
     let drop = c.tools.is_empty() && !c.keep_reasoning;
     let mut p = Prompt::new();
-    p.push_control("<｜begin▁of▁sentence｜>");
+    if !c.continues {
+        p.push_control("<｜begin▁of▁sentence｜>");
+    }
+    // (A context's messages come first: these are then messages among the others.)
+    let at = usize::from(c.continues);
     for (i, m) in msgs.iter().enumerate() {
-        if i == 0 {
+        if i + at == 0 {
             if v41 {
                 if c.think || matches!(m, M::System(_)) {
                     p.push_control("<｜System｜>");
@@ -1435,7 +1447,7 @@ fn deepseek_conversation(v: DeepSeek, c: &Conversation) -> Prompt {
         let mut generation = false;
         match m {
             M::System(content) => {
-                if v41 && i > 0 {
+                if v41 && i + at > 0 {
                     p.push_control("<｜System｜>");
                     generation = next_replies;
                 }
@@ -3504,6 +3516,50 @@ mod tests {
         };
         let (cases, marked, tokens) = deepseek41_against_encoder(&tok, "ids");
         eprintln!("{cases} prompts ({marked} with special tokens spelled in their text), {tokens} tokens the same");
+    }
+
+    /// [`Conversation::continues`]: messages after a context, as V4.1's encoder writes them
+    /// given a `context` (these texts are `encode_messages(messages, context=...)` of
+    /// `-1214`'s `encoding.py`, whose text for such messages does not depend on the context
+    /// but for the reasoning kept, which tools or `drop_thinking` decide), and V4 alike.
+    #[test]
+    fn deepseek_turns_after_a_context() {
+        let tool: ToolSpec = serde_json::from_value(serde_json::json!({
+            "name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}
+        }))
+        .unwrap();
+        let tools = [tool];
+        let formats: [&dyn ChatFormat; 2] = [&DeepSeekChat, &DeepSeek41Chat];
+        for f in formats {
+            let render = |turns: &[Turn], think: bool, tools: &[ToolSpec]| {
+                let mut c = Conversation::new(turns);
+                (c.system, c.tools, c.think, c.continues) = (Some("Be brief."), tools, think, true);
+                c.response_format = Some(&serde_json::Value::Null);
+                f.conversation_prompt(&c).unwrap().to_string()
+            };
+            let user = || Turn::User(Prompt::literal("Bye"));
+            for (think, open) in [(true, "<think>"), (false, "</think>")] {
+                assert_eq!(
+                    render(&[Turn::Reminder("Saturday"), user()], think, &[]),
+                    format!("<｜latest_reminder｜>Saturday<｜User｜>Bye<｜Assistant｜>{open}")
+                );
+                assert_eq!(render(&[user()], think, &[]), format!("<｜User｜>Bye<｜Assistant｜>{open}"));
+                assert_eq!(render(&[user()], think, &tools), format!("<｜User｜>Bye<｜Assistant｜>{open}"));
+                assert_eq!(render(&[user(), Turn::Task(Task::Query)], think, &[]), "<｜User｜>Bye<｜query｜>");
+                assert_eq!(
+                    render(&[user(), Turn::Task(Task::Action)], think, &[]),
+                    format!("<｜User｜>Bye<｜Assistant｜>{open}<｜action｜>")
+                );
+            }
+        }
+        // A system message there is one among the others (V4.1 alone has a token for it).
+        let turns = [Turn::System("Now in French."), Turn::User(Prompt::literal("Bye"))];
+        let mut c = Conversation::new(&turns);
+        c.continues = true;
+        assert_eq!(
+            DeepSeek41Chat.conversation_prompt(&c).unwrap().to_string(),
+            "<｜System｜>Now in French.<｜User｜>Bye<｜Assistant｜></think>"
+        );
     }
 
     /// The runners that tokenize rendered text (the Gemma runner, LFM3-Omni, Nemotron ASR) have

@@ -2197,6 +2197,9 @@ pub struct Engine {
     session: conversation::SessionMessages,
     /// Whether the last [`Engine::chat`] reply was generated in thinking mode.
     thought: bool,
+    /// Whether the context holds a `latest_reminder` message the engine wrote (the configured
+    /// one or a conversation's own): a turn appended to it brings none.
+    reminded: bool,
     /// The default system prompts of the latest [`Engine::chat`] conversations, of this engine
     /// and its forks ([`Engine::fork`]), newest last.
     default_systems: Arc<std::sync::Mutex<Vec<conversation::DefaultSystem>>>,
@@ -3307,6 +3310,7 @@ impl Engine {
             chat_ids: None,
             session: Default::default(),
             thought: false,
+            reminded: false,
             default_systems: Default::default(),
             #[cfg(test)]
             clock_override: None,
@@ -3396,6 +3400,7 @@ impl Engine {
             chat_ids: None,
             session: Default::default(),
             thought: false,
+            reminded: false,
             default_systems: Default::default(),
             #[cfg(test)]
             clock_override: None,
@@ -3729,6 +3734,7 @@ impl Engine {
         self.history.clear();
         self.history_media.clear();
         self.turns = 0;
+        self.reminded = false;
         self.unfed = None;
         self.chat_ids = None;
         self.session = Default::default();
@@ -4261,20 +4267,29 @@ impl Engine {
         Ok(())
     }
 
-    /// The text [`Engine::send`] would feed for `user` (the chat template applied). The tokens
-    /// it feeds are [`Engine::prompt_ids`], which are not always those of this text encoded as
-    /// one string. (After the first turn of a format that renders whole conversations, DeepSeek
-    /// V4 / V4.1, this is the turn alone: [`Engine::send`] may also write the turns before it
-    /// again, see there.)
+    /// The text of the prompt [`Engine::send`] would feed for `user` (the chat template
+    /// applied). The tokens are [`Engine::prompt_ids`], which are not always those of this
+    /// text encoded as one string. For a format that renders whole conversations (DeepSeek
+    /// V4 / V4.1) in a session whose messages the engine holds, this is the whole conversation
+    /// with `user` at its end, as [`Engine::send`] renders it (the cache holds the part of it
+    /// that it shares: [`Stats::cached_tokens`]); else the first turn, or after it the turn
+    /// appended to the context.
     pub fn prompt_text(&self, user: &str) -> String {
-        self.user_prompt(&chat::Prompt::literal(user)).to_string()
+        match self.session_prompt(user) {
+            Some(Ok(p)) => p.to_string(),
+            _ => self.user_prompt(&chat::Prompt::literal(user)).to_string(),
+        }
     }
 
-    /// The tokens [`Engine::send`] would feed for `user` (the chat template applied). For a chat
-    /// format that marks its control tokens (DeepSeek V4.1), a special token spelled in `user`
-    /// or in the system prompt is ordinary text ([`chat::Prompt`]).
+    /// The tokens of [`Engine::prompt_text`]: what [`Engine::send`] would feed for `user`
+    /// (after the tokens the cache already holds, for a conversation rendered whole). For a
+    /// chat format that marks its control tokens (DeepSeek V4.1), a special token spelled in
+    /// `user` or in the system prompt is ordinary text ([`chat::Prompt`]).
     pub fn prompt_ids(&self, user: &str) -> Result<Vec<u32>> {
-        self.user_prompt(&chat::Prompt::literal(user)).encode(&self.tok)
+        match self.session_prompt(user) {
+            Some(p) => self.session_ids(&p?),
+            None => self.user_prompt(&chat::Prompt::literal(user)).encode(&self.tok),
+        }
     }
 
     /// The prompt of the next user turn, `content` being the message ([`chat::Prompt::user`]).
@@ -4297,7 +4312,20 @@ impl Engine {
                 .unwrap_or_else(|| fmt.first_turn_prompt(system.as_deref(), c.think, &c.tools, content))
         } else {
             // The previous reply's stop token was sampled but never fed.
-            fmt.end_of_model_turn_prompt().with(&fmt.user_turn_prompt(content, c.think))
+            let end = fmt.end_of_model_turn_prompt();
+            // (A format that renders whole conversations: the turn as its encoder writes a
+            // message after a context, with the configured task, and the configured reminder
+            // when this context has none of the engine's.)
+            let mut turns = Vec::new();
+            turns.extend(c.latest_reminder.as_deref().filter(|_| !self.reminded).map(chat::Turn::Reminder));
+            turns.push(chat::Turn::User(content.clone()));
+            turns.extend(c.task.map(chat::Turn::Task));
+            let mut conv = c.conversation(None, &turns);
+            conv.continues = true;
+            match fmt.conversation_prompt(&conv) {
+                Some(turn) => end.with(&turn),
+                None => end.with(&fmt.user_turn_prompt(content, c.think)),
+            }
         }
     }
 
@@ -4313,7 +4341,9 @@ impl Engine {
     /// to the end of the previous prompt, where the cache has a checkpoint
     /// ([`EngineOptions::prompt_checkpoints`]), and the last reply's text is fed again without
     /// its reasoning. A context that came from elsewhere (a restored snapshot,
-    /// [`Engine::complete`]) is continued as it is: the turn is appended.
+    /// [`Engine::complete`]) is continued as it is: the turn is appended to it as the encoders
+    /// write a message after a context, with [`ChatConfig::task`], and with
+    /// [`ChatConfig::latest_reminder`] before the first message appended to such a context.
     pub fn send(&mut self, user: &str, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.send_with(user, &[], &[], on_delta)
     }
@@ -4345,9 +4375,11 @@ impl Engine {
         self.check_format_options()?;
         let (mm_text, feats) = self.prepare_media(media)?;
         let prompt = self.user_prompt(&self.fmt.user_content(&mm_text, user));
-        let think = self.config.think;
+        // (The answer to a task is not reasoning: the prompt ends on the task's token.)
+        let think = self.config.think && !(self.whole_conversations() && self.config.task.is_some());
         let reply = self.turn_prompt(&prompt, &feats, think)?.finish(self, on_delta)?;
         self.turns += 1;
+        self.reminded |= self.config.latest_reminder.is_some();
         Ok(reply)
     }
 
@@ -6928,6 +6960,104 @@ mod tests {
             assert!(format!("{err:#}").contains("latest_reminder"), "{err:#}");
             std::fs::remove_dir_all(&dir).ok();
             std::fs::remove_dir_all(&plain).ok();
+        }
+    }
+
+    /// A turn appended to a context whose messages the engine does not hold (a restored
+    /// snapshot) is written as DeepSeek's encoders write a message after a `context`: the
+    /// configured reminder before the first such message, the configured task in place of the
+    /// generation prompt. [`Engine::prompt_text`] / [`Engine::prompt_ids`] give what
+    /// [`Engine::send`] feeds, in a session the engine holds too (the whole conversation).
+    #[test]
+    fn deepseek_appended_turns_carry_reminder_and_task() {
+        let (eos, user, assistant) = ("<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>");
+        for v41 in [false, true] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-ds4-engine-appended-{v41}-{}", std::process::id()));
+            crate::deepseek4::tiny::write_chat_tasks(&dir, v41, false, serde_json::json!({})).unwrap();
+            let load = || {
+                let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
+                e.config_mut().max_tokens = 12;
+                e.config_mut().think = true;
+                e.config_mut().system = SystemPrompt::Text("Be brief.".into());
+                e
+            };
+            let snap = dir.join("first.oxsnap");
+            let mut e = load();
+            let r1 = e.send("Hi", &mut quiet).unwrap();
+            e.save_session(&snap).unwrap();
+
+            // A session the engine holds: the whole conversation, as `send` then feeds it.
+            let text = e.prompt_text("Bye");
+            let ids = e.prompt_ids("Bye").unwrap();
+            let convo = [
+                Message::user("Hi"),
+                Message::assistant(r1.text.clone()).with_reasoning(r1.thinking.clone()),
+                Message::user("Bye"),
+            ];
+            assert_eq!(text, e.render(&convo).unwrap().0, "v41 {v41}");
+            assert!(text.ends_with(&format!("{eos}{user}Bye{assistant}<think>")), "v41 {v41}: {text}");
+            let r = e.send("Bye", &mut quiet).unwrap();
+            assert_eq!(r.stats.cached_tokens + r.stats.prompt_tokens, ids.len(), "v41 {v41}");
+            assert_eq!(e.history[..ids.len()], ids[..], "v41 {v41}");
+
+            // The snapshot in another engine: its messages are not known, the turn is appended.
+            let mut a = load();
+            a.config_mut().latest_reminder = Some("Saturday".into());
+            a.load_session(&snap).unwrap();
+            let base = a.history.len();
+            let id = |t: &str| a.tok.added_token_to_id(t).unwrap();
+            let (eos_id, user_id, assistant_id, think_id) = (id(eos), id(user), id(assistant), id("<think>"));
+            let (reminder_id, query_id, action_id) = (id("<｜latest_reminder｜>"), id("<｜query｜>"), id("<｜action｜>"));
+            let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<u32>>();
+            assert_eq!(
+                a.prompt_text("Bye"),
+                format!("{eos}<｜latest_reminder｜>Saturday{user}Bye{assistant}<think>"),
+                "v41 {v41}"
+            );
+            let want = [
+                vec![eos_id, reminder_id],
+                bytes("Saturday"),
+                vec![user_id],
+                bytes("Bye"),
+                vec![assistant_id, think_id],
+            ]
+            .concat();
+            assert_eq!(a.prompt_ids("Bye").unwrap(), want, "v41 {v41}");
+            let unfed = usize::from(a.unfed.is_some());
+            let r = a.send("Bye", &mut quiet).unwrap();
+            assert_eq!(a.history[base + unfed..base + unfed + want.len()], want[..], "v41 {v41}");
+            assert_eq!(r.stats.prompt_tokens, unfed + want.len(), "v41 {v41}");
+            // The context has its reminder: the next turn brings none. Then a task.
+            assert_eq!(a.prompt_text("Again"), format!("{eos}{user}Again{assistant}<think>"), "v41 {v41}");
+            a.config_mut().task = Some(chat::Task::Action);
+            assert_eq!(
+                a.prompt_text("Again"),
+                format!("{eos}{user}Again{assistant}<think><｜action｜>"),
+                "v41 {v41}"
+            );
+            assert_eq!(a.prompt_ids("Again").unwrap().last(), Some(&action_id));
+            a.config_mut().task = Some(chat::Task::Query);
+            assert_eq!(a.prompt_text("Again"), format!("{eos}{user}Again<｜query｜>"), "v41 {v41}");
+            let want = [vec![eos_id, user_id], bytes("Again"), vec![query_id]].concat();
+            assert_eq!(a.prompt_ids("Again").unwrap(), want, "v41 {v41}");
+            let (base, unfed) = (a.history.len(), usize::from(a.unfed.is_some()));
+            let q = a.send("Again", &mut quiet).unwrap();
+            assert_eq!(a.history[base + unfed..base + unfed + want.len()], want[..], "v41 {v41}");
+            // (The answer to a task is text, not reasoning.)
+            assert!(
+                q.thinking.is_empty() && !q.text.is_empty(),
+                "v41 {v41}: {:?} {:?}",
+                q.thinking,
+                q.text
+            );
+            // A new conversation opens with the reminder again.
+            a.reset();
+            a.config_mut().task = None;
+            assert!(
+                a.prompt_text("Hi")
+                    .ends_with(&format!("Be brief.<｜latest_reminder｜>Saturday{user}Hi{assistant}<think>"))
+            );
+            std::fs::remove_dir_all(&dir).ok();
         }
     }
 

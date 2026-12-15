@@ -386,10 +386,36 @@ impl Engine {
         self.cached_prompt_ids(ids, &feats, Some(messages), on_delta)
     }
 
+    /// The conversation [`Engine::send`] would render for the message `user` (no attachments)
+    /// after the session's messages; None when it appends a turn instead (another chat format,
+    /// a context whose messages the engine does not hold).
+    pub(super) fn session_prompt(&self, user: &str) -> Option<Result<chat::Prompt>> {
+        if !self.session_known() {
+            return None;
+        }
+        let mut messages = self.session.messages.clone();
+        messages.push(Message::user(user));
+        // (The placeholders of the attachments the session's messages brought.)
+        let mut held = self.session.media.iter();
+        Some(render_conversation(
+            self.fmt,
+            &self.config,
+            &messages,
+            &|| self.default_system(&messages),
+            &mut |media| {
+                Ok(if media.is_empty() {
+                    String::new()
+                } else {
+                    held.next().map(|m| m.0.clone()).unwrap_or_default()
+                })
+            },
+        ))
+    }
+
     /// The tokens of the session's conversation `prompt`: when its text is the text the cache
     /// holds and more, the cache's own tokens (the replies as the model wrote them, which
     /// their text tokenized again need not be) and those of what follows; else the prompt's.
-    fn session_ids(&self, prompt: &chat::Prompt) -> Result<Vec<u32>> {
+    pub(super) fn session_ids(&self, prompt: &chat::Prompt) -> Result<Vec<u32>> {
         if let Some(ctx) = self.chat_ids.as_ref().filter(|c| c.len() == self.context_len()) {
             let mut held = ctx.clone();
             held.extend(self.unfed);
@@ -474,12 +500,16 @@ impl Engine {
                 .any(|t| ids.last().is_some_and(|&l| self.tok.added_token_to_id(t.token()) == Some(l)));
         let think = messages.is_some() && self.config.think && !closed && !task;
         self.thought = think;
+        // (Set once the prompt is fed: the cache may start over on the way.)
+        let reminded = whole
+            && (self.config.latest_reminder.is_some() || messages.is_some_and(|ms| ms.iter().any(|m| m.role == Role::LatestReminder)));
         if self.iv.spec.is_some() {
             // Hooks can depend on the prompt/generation boundary, and inspection needs every
             // position. Keep the whole prompt together for calibration before the first pass.
             self.reset();
             let reply = self.turn_prepared(ids, media, think)?.finish(self, on_delta)?;
             self.turns = turns;
+            self.reminded = reminded;
             return Ok(reply);
         }
         // Attachments' soft tokens are reused where the cache holds the same ones (their
@@ -661,6 +691,7 @@ impl Engine {
             fed
         });
         self.turns = turns;
+        self.reminded = reminded;
         Ok(reply)
     }
 
