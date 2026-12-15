@@ -249,11 +249,40 @@ after its header is not taken for a draft at all (no note, plain decoding).
 A discrete CUDA card prefers plain decoding and uses no draft unasked
 ([speculative decoding](speculative-decoding.md)); that rule is about decode steps that run
 on the card, and V4's run on the CPU with any backend, so V4 does not follow it
-(`deepseek4::draft_decodes`; V4.1, which has device passes, does). It did at first: with
+(`dspark::Steps`, the table of the families whose steps do, Mistral Large 4 among them; V4.1,
+which has device passes, follows the device). It did at first: with
 `OXINFER_CUDA_PLAIN_DECODE=1`, which gives this machine the rule of a discrete card, the
 draft beside the model was left out and the sky prompt ran at 10.6 tok/s against 16.1; it now
 runs at 15.9 with that setting, drafts and text as without it (10.5 with `--no-draft`). This
-was measured on the Spark alone, not on a discrete card.
+was measured on the Spark alone, not on a discrete card. The download reads the same table
+(by the names, else by the draft's metadata), so a repository that ships a V4 draft beside
+its model would bring it on such a card too; the first fix covered the load alone, and a V4
+draft would have been used there only if it was on disk already
+(`hf::tests::cpu_families_fetch_their_draft_on_a_plain_device`; no repository ships one, so
+nothing was fetched on real files).
+
+The command line has two decoding loops for this family: the engine's (the default, with
+the prompt cache) and its own (`--prompt-cache off`, `--dump-logits`, `--stream-trace`).
+On this machine the two gave different greedy texts for one prompt, each equal to its own
+run without the draft. They fed the same ids (`--show-tokens`) in different passes: the
+engine cuts a prompt after the head its conversations share and before its last token, where
+it takes its [checkpoints](sessions.md), and the own loop fed a single message
+whole. A pass of up to 7 tokens runs on the decode kernels and a longer one on the prompt
+GEMM, both on two int8 planes here, close (under 5e-5 in KL on V4.1's 35-token check below)
+and not equal, so the last prompt token as a step and as the end of a pass give logits a
+little apart, enough for two greedy texts to part at a near-tie. That is the difference the
+code and the tiny models show; the token where the two real texts parted was not traced.
+Both loops now take the cuts from one function
+(`generate::prompt_cuts`; the head from `engine::shared_prefix_len`, the chunk from
+`generate::default_prefill_chunk`), the engine also with `prompt_checkpoints=0` and without
+a prompt cache, and so do the own loops of the other families whose sessions keep
+checkpoints (Inkling-2, Qwen and GLM-5 models with recurrent layers). On the tiny V4 and
+V4.1 (`tests/cli.rs`, `deepseek_own_loop_feeds_the_engines_passes`): the ids of the four
+paths (each loop with and without a draft) are equal, and the own loop's logits after the
+prompt are, bit for bit, those of the engine without a cache, without checkpoints, storing
+the prompt, restoring it and with a draft; before, they differed in the last bits of most
+entries (float weights: the tiny models have no int8 passes). The real-weights runs were not
+repeated after the change.
 
 Not done: the official FP8 / FP4 safetensors (above), the model's own MTP layer
 (`num_nextn_predict_layers`; DSpark replaces it), GPU decoding (no whole-pass Metal graph for this
@@ -1048,7 +1077,9 @@ elsewhere, Metal), one request at a time:
   request is repeated (14 of its 15 tokens cached, the last one a step). Since the passes of
   this family [round to two planes](#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights),
   the cut makes no difference: "Sun" from the server in both settings, first request and
-  repeat, and from the command line on both devices.
+  repeat, and from the command line on both devices. (On that prompt: two planes bring the
+  two shapes close, not to the same bits, and the command line's own loop now cuts a prompt
+  where the engine does, see [the V4 runs](#on-a-dgx-spark-the-real-draft-with-ud-iq1_s).)
 - A second turn (the reply sent back, a new question): 72 prompt tokens, 58 of them
   `cached_tokens`, in 9.1 s.
 - Streamed with `"reasoning_effort": "medium"` (17 sheep, 5 bought, 9 sold): 47 events, the

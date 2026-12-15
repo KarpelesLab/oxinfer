@@ -105,9 +105,18 @@ keeps them out of the engine's sessions, which draft with tools too).
 The device decides too, by the rule the load itself follows (`dspark::Decodes`, one function for
 the fetch and for the load: `dspark::default_draft_on`, `Fetch::DefaultOn`). A draft nobody asked
 for is neither used nor fetched where plain decoding is preferred (a discrete CUDA card;
-`OXINFER_CUDA_PLAIN_DECODE=0` / `1` says otherwise; not DeepSeek V4, whose steps run on the
-CPU with any device, see [its page](deepseek-v4.md#on-a-dgx-spark-the-real-draft-with-ud-iq1_s)),
-and the Inkling-2 Mini draft (0.5 GB) only
+`OXINFER_CUDA_PLAIN_DECODE=0` / `1` says otherwise). That preference is about decode steps
+that run on the card, so it leaves out the families whose steps run on the CPU with any
+backend, Mistral Large 4 and DeepSeek V4 (and ERNIE 5.5): they use and fetch their default
+draft on such a card too. Which families those are is one table (`dspark::Steps`, by a model's
+type), and the download reads the same one by the repository's names or, under other names,
+by the draft's metadata (`.oxinfer-drafts` keeps `cpu` or `device` with the answer), so a
+draft a load uses unasked is one its download brought. DeepSeek V4.1, which has whole decode
+steps on Metal, follows the device: on a discrete CUDA card it drops its default draft,
+though its steps run on the CPU there as well, which was not measured either way. See
+[DeepSeek V4](deepseek-v4.md#on-a-dgx-spark-the-real-draft-with-ud-iq1_s) and
+[Mistral Large 4](mistral-large-4.md#on-a-dgx-spark-ud-iq1_s) for what was measured, on a
+DGX Spark with the setting and not on a discrete card. The Inkling-2 Mini draft (0.5 GB) only
 where the model's passes run on a device that verifies a pass of several tokens
 for much less than as many steps (Metal on an M4 / M5 class GPU): not with `--device cpu` or
 `--gpu-decode off`, nor on Vulkan, nor on an M1 to M3 class Apple GPU or a CUDA device

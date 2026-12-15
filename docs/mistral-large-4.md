@@ -306,6 +306,35 @@ worth 0.99 to 1.06 times plain decoding, full blocks cost 2 to 20%, as on the M5
 and the device changes nothing (the steps run on the CPU). The prompt itself took 25 to 67 s
 (21 to 39 tokens).
 
+Should a streamed, storage-bound Mistral Large 4 take its default draft at all? DeepSeek V4.1
+has a gate for that case ([its page](deepseek-v4.md#the-v41-draft): no draft unasked when the
+target streams, under half of its routed experts are in the part cache and decoding runs on
+the GPU, where the draft measured 4.7-4.8 tok/s against 5.5-6.3). The table above does not
+ask for one here. The default against plain decoding, run by run: 1.05, 0.99, 1.01 and 1.06
+times with CUDA, 1.05, 1.05, 1.02 and 1.06 on the CPU, and 1.06 to 1.10 on the M5 Max above
+(four runs). The one run below plain (the Python function with CUDA, 0.559 against 0.565,
+each measured once beside a download writing to the same disk) is 1%, less than the same
+prompt's two default runs differ between the devices (0.559 and 0.586). The reads say why
+it holds: the 0.85 cutoff a streamed target gets by default keeps the drafts that are nearly
+always accepted, so the default reads 221 GB for the 128 tokens against 218 GB plain (1.73
+and 1.70 GB a token), where full blocks read 272 GB and lose 2 to 20%. And unlike V4.1 on a
+GPU, a verification pass here still reads the dense weights once for its tokens. So the
+default draft stays on for a streamed Mistral Large 4, with no gate: it is worth nothing to
+6% where storage bounds the run, and what keeps it from losing is the cutoff, not the device.
+
+The device does not decide for this family either. A draft nobody asked for is left out
+where plain decoding is preferred, a discrete CUDA card ([speculative
+decoding](speculative-decoding.md)); that rule is about decode steps that run on the card,
+and Mistral Large 4's run on the CPU with any backend (a device takes the prompt's matmuls
+and, with `--draft-device gpu`, the draft's pass), as the two device columns above show. So,
+as DeepSeek V4, it keeps and fetches its default draft there (`dspark::Steps::Cpu`: one
+table of where a family's steps run, read by the load and by the download, so a draft a
+load uses unasked is one its download brings). It did not at first: with
+`OXINFER_CUDA_PLAIN_DECODE=1`, which gives a machine the rule of a discrete card, the draft
+beside the model was neither used nor fetched. This is the rule as the tests hold it
+(`dspark::tests::steps_of_the_families`, `hf::tests::cpu_families_fetch_their_draft_on_a_plain_device`);
+it was not measured on a discrete card, nor again on the Spark with that setting.
+
 Exactness: the 16 runs with a draft give the text of the plain run of the same device, and
 8 more with `OXINFER_CHECK_SPEC=1` (sky and Python, both devices, with and without the
 cutoff) again, with no difference reported between a verification pass and one-token steps.
