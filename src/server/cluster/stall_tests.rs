@@ -759,11 +759,14 @@ fn reverse_links_do_not_flap() {
     );
     let addr = b.addr();
     let asked = std::thread::spawn(move || stream(addr, "/v1/chat/completions", "m"));
+    // (Each turn by the clock, not by a count of pauses: a busy machine makes a pause longer,
+    // and the port must not stay open for as long as the links are held after it answered.)
     let mut dropped = 0;
     for _ in 0..3 {
         for (open, ms) in [(true, 400), (false, 1200)] {
             a.api.cluster.deaf.store(!open, Ordering::Relaxed);
-            for _ in 0..ms / 50 {
+            let turn = Instant::now();
+            while turn.elapsed() < Duration::from_millis(ms) {
                 std::thread::sleep(Duration::from_millis(50));
                 dropped += !keeps() as usize;
             }
@@ -777,5 +780,5 @@ fn reverse_links_do_not_flap() {
     // The port stays open: b uses the address, and the links are let go after the hold.
     a.api.cluster.deaf.store(false, Ordering::Relaxed);
     wait_for("the links are let go", || !keeps());
-    assert!(up(&b, &a));
+    wait_for("b reaches a at its address", || up(&b, &a));
 }

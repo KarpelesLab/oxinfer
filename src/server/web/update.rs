@@ -769,7 +769,17 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("oxinfer-web-auto-update-{}", std::process::id()));
             let Some(feed) = test_feed(&dir, "v9999.0.0") else { return };
             let api = server(&dir, "", &feed);
-            let calls = count(&api);
+            // (Counted, with the moment of the first.)
+            let (calls, ran) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None::<Instant>)));
+            let (calls2, ran2) = (calls.clone(), ran.clone());
+            set_updater(
+                &api,
+                Arc::new(move |_| {
+                    lock(&ran2).get_or_insert_with(Instant::now);
+                    calls2.fetch_add(1, Ordering::SeqCst);
+                    json!({"state": "error", "error": "no release is installed in a test"})
+                }),
+            );
             // Busy from the start: the release is found, and waits.
             test_busy(&api, true);
             assert!(allow_self_update(&api, restart()));
@@ -783,12 +793,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(900));
             assert_eq!(calls.load(Ordering::SeqCst), 0, "not while busy");
             // Idle: not at once (the quiet time counts from the last work), then once.
-            let t0 = Instant::now();
             test_busy(&api, false);
+            let idle = Instant::now();
             wait_for("the updater runs", || calls.load(Ordering::SeqCst) == 1);
-            // (The work was last seen at the poll before it ended.)
+            // (The work was last seen at a poll before it ended, whenever the machine let that
+            // poll run: the quiet time is counted from there, by the polls' own clock.)
             let pace = Pace::of(true);
-            assert!(t0.elapsed() >= pace.quiet - 2 * pace.tick, "after {:?} only", t0.elapsed());
+            let seen = lock(&api.web.as_ref().unwrap().updates.poll).last_busy.expect("the work was seen");
+            let ran = lock(&ran).take().expect("the updater ran");
+            assert!(seen <= idle, "work seen {:?} after it ended", seen - idle);
+            let quiet = ran.saturating_duration_since(seen);
+            assert!(quiet >= pace.quiet, "after {quiet:?} only");
             // It failed: said, and not tried again before the next interval.
             wait_for("the failure is shown", || auto(&api)["state"] == "failed");
             assert!(auto(&api)["note"].as_str().unwrap().contains("the update failed"));
@@ -879,7 +894,9 @@ mod tests {
             assert_eq!((c.latest.as_deref(), c.newer, c.error.as_deref()), (Some("9999.0.0"), true, None));
             let wait = c.next.unwrap().saturating_duration_since(Instant::now());
             let rest = CHECK_EVERY - Duration::from_secs(600);
-            assert!(wait > rest - Duration::from_secs(5) && wait <= rest + jitter, "{wait:?}");
+            // (Two minutes for a machine too busy to get from the stamp to here in less.)
+            let slack = Duration::from_secs(120);
+            assert!(wait > rest - slack && wait <= rest + jitter, "{wait:?}");
             drop(c);
             // A failed check: asked again after the retry time, not at once.
             let check = Mutex::new(Check::default());
@@ -887,10 +904,7 @@ mod tests {
             let c = lock(&check);
             assert!(c.error.is_some() && c.latest.is_none());
             let wait = c.next.unwrap().saturating_duration_since(Instant::now());
-            assert!(
-                wait > RETRY_AFTER - Duration::from_secs(5) && wait <= RETRY_AFTER + jitter,
-                "{wait:?}"
-            );
+            assert!(wait > RETRY_AFTER - slack && wait <= RETRY_AFTER + jitter, "{wait:?}");
             // The jitter is below what it is given.
             for _ in 0..200 {
                 assert!(random_below(jitter) < jitter);

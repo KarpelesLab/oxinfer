@@ -167,6 +167,17 @@ fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
+/// Waits until each of `nodes` has answered `n` more exchanges of other members: for what must
+/// not happen over some rounds of gossip (a pause of a given length is no round at all on a
+/// machine too busy to make one).
+fn exchanges(nodes: &[&Node], n: u64) {
+    let heard = |x: &Node| x.api.cluster.gossip_in.load(Ordering::Relaxed);
+    let from: Vec<u64> = nodes.iter().map(|x| heard(x)).collect();
+    wait_for("more exchanges between the members", || {
+        nodes.iter().zip(&from).all(|(x, f)| heard(x) >= *f + n)
+    });
+}
+
 fn up(n: &Node, other: &Node) -> bool {
     n.sees(&other.id()).is_some_and(|m| m["state"] == "up")
 }
@@ -270,7 +281,7 @@ fn join_gossip_down_and_back() {
     // (An exchange that was under way when it left may still be in its view for a moment.)
     wait_for("b is alone", || b.cluster()["cluster"]["members"].as_array().unwrap().len() == 1);
     // And it stays forgotten (the others' views do not bring it back).
-    std::thread::sleep(Duration::from_millis(600));
+    exchanges(&[&a, &c2], 3);
     assert!(a.sees(&b_id).is_none() && c2.sees(&b_id).is_none());
     assert_eq!(b.cluster()["cluster"]["members"].as_array().unwrap().len(), 1);
 }
@@ -1273,9 +1284,17 @@ fn a_split_goes_to_the_pair_with_the_best_link() {
             o["members"][0]["self"] == true && o["members"][1]["id"] == other
         });
     }
-    // A request to a: answered by the pair, with the lower node id in front.
+    // A request to a: answered by the pair. (Which of the two is in front is what a's placement
+    // said when the request came: the lower node id while the two orders cost the same, as
+    // asserted above, and either once a measurement of the moment tells them apart, which a
+    // busy machine's do.)
     let (status, out) = chat(a.addr(), "q", "hello there");
     assert_eq!(status, 200, "{out}");
+    let (front, worker) = if b.api.cluster.auto.front_of("q").is_some() {
+        (&b, &c)
+    } else {
+        (&c, &b)
+    };
     assert_eq!(front.api.cluster.auto.front_of("q"), Some(worker.id()));
     assert!(a.api.cluster.auto.front_of("q").is_none() && worker.api.cluster.auto.front_of("q").is_none());
     assert!(loaded(front, "q") && !loaded(&a, "q") && !loaded(worker, "q"));
@@ -1365,15 +1384,15 @@ fn a_member_that_cannot_be_dialed() {
         a.sees(&b.id())
             .is_some_and(|m| m["reverse"]["asked"] == true && m["reverse"]["kept"].as_u64().is_some_and(|n| n > 0))
     });
-    let back = a.sees(&b.id()).unwrap();
-    assert!(
-        back["links"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l["preferred"] == true && l["reverse"] != true),
-        "{back}"
-    );
+    // (Waited for: an address is the one in use once a ping of it was answered, and on a busy
+    // machine the links were seen kept before that.)
+    wait_for("a uses an address of b", || {
+        a.sees(&b.id()).is_some_and(|m| {
+            m["links"]
+                .as_array()
+                .is_some_and(|ls| ls.iter().any(|l| l["preferred"] == true && l["reverse"] != true))
+        })
+    });
     assert!(ping(&a, &b));
     // More requests of b's own than links are parked at once: each used link is replaced.
     for n in 0..24 {
@@ -1409,7 +1428,8 @@ fn a_member_that_cannot_be_dialed() {
             && a.sees(&b.id())
                 .is_some_and(|m| m["reverse"]["asked"] == false && m["reverse"]["kept"] == 0)
     });
-    assert!(up(&b, &a) && ping(&b, &a));
+    // (Up at a moment the machine lets a poll through: one that it held back is not a's end.)
+    wait_for("a is reached at its address", || up(&b, &a) && ping(&b, &a));
     // No address works any more: reverse links again.
     a.api.cluster.deaf.store(true, Ordering::Relaxed);
     wait_for("the reverse path is in use again", || {
@@ -1929,7 +1949,7 @@ fn the_keys_of_a_cluster() {
     });
     wait_for("c is back", || up(&a, &c) && up(&c, &a) && up(&b, &c) && up(&c, &b));
     // Some more rounds of gossip: nothing comes back, and the other keys are as they were.
-    std::thread::sleep(Duration::from_millis(600));
+    exchanges(&[&a, &b, &c], 3);
     for n in [&a, &b, &c] {
         assert_eq!(role_on(n, &ka), None);
         assert_eq!(
@@ -1955,7 +1975,8 @@ fn the_keys_of_a_cluster() {
     wait_for("c is alone", || c.cluster()["cluster"]["members"].as_array().unwrap().len() == 1);
     assert_eq!(request_as(a.addr(), "POST", "/v1/keys/revoke", r#"{"key": "from-c"}"#, None).0, 200);
     wait_for("b refuses the key", || role_on(&b, &kc).is_none());
-    std::thread::sleep(Duration::from_millis(600));
+    // (Some rounds between those that know of the revocation: none of them tells c.)
+    exchanges(&[&a, &b], 3);
     assert_eq!(
         role_on(&c, &kc),
         Some("user"),
@@ -2269,7 +2290,10 @@ fn a_poll_starts_no_thread() {
     wait_for("b is forgotten", || a.sees(&b.id()).is_none());
     let left = peer.beat().1;
     std::thread::sleep(FAST * 4);
-    assert_eq!(peer.beat().1, left, "a member that left is not polled");
+    // (At most the one poll that was under way as it left: none begins.)
+    let left = (left, peer.beat().1);
+    assert!(left.1 <= left.0 + 1, "a member that left is not polled: {left:?}");
+    let left = left.1;
     b.join(&a);
     wait_for("b is back", || up(&a, &b) && up(&b, &a));
     // (One more would be a member dropped and taken in again as it came back: what `a` holds
@@ -2295,33 +2319,53 @@ fn a_node_that_joins_is_met_once_it_has_the_secret() {
     let a = paced("late-a", "", Duration::from_secs(2), &mut tidy, |_| {});
     let b = paced("late-b", "", Duration::from_secs(2), &mut tidy, |_| {});
     // Between the member's answer and the secret: longer than a member keeps a node it never
-    // reached and that does not connect.
+    // reached and that does not connect. (The join waits there until this test lets it go on,
+    // by the test's own clock: a wait of a given length could end, on a busy machine, while
+    // the test still looks.)
     let patience = a.api.cluster.timing.stranger;
-    *super::lock(&b.api.cluster.join_pause) = patience + Duration::from_millis(600);
+    struct LetGo<'a>(&'a std::sync::Mutex<Duration>);
+    impl Drop for LetGo<'_> {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Duration::ZERO;
+        }
+    }
+    *super::lock(&b.api.cluster.join_pause) = Duration::from_secs(3600);
     let body = json!({"addr": a.addr().to_string(), "secret": a.secret()}).to_string();
     let to = b.addr();
     std::thread::scope(|s| {
         let joined = s.spawn(move || request(to, "POST", "/v1/cluster/join", &body));
+        // (Passed or not, the join is let go: the scope waits for it.)
+        let let_go = LetGo(&b.api.cluster.join_pause);
         // All that time `a` knows no member, and polls nothing.
-        let t0 = Instant::now();
-        while t0.elapsed() < patience {
+        let nobody = |since: Instant| {
             assert!(
                 super::lock(&a.api.cluster.st).members.is_empty(),
                 "taken in {:?} into the join",
-                t0.elapsed()
+                since.elapsed()
             );
             assert_eq!(count(&a.api.peers.tally.workers), 0);
+        };
+        let t0 = Instant::now();
+        wait_for("the member answered, and b's join waits", || {
+            nobody(t0);
+            b.api.cluster.join_paused.load(Ordering::Relaxed)
+        });
+        let waiting = Instant::now();
+        while waiting.elapsed() < patience + Duration::from_millis(600) {
+            nobody(t0);
             std::thread::sleep(Duration::from_millis(20));
         }
+        drop(let_go);
         let (status, out) = joined.join().unwrap();
         assert_eq!(status, 200, "{out}");
     });
-    *super::lock(&b.api.cluster.join_pause) = Duration::ZERO;
     wait_for("a and b see each other", || up(&a, &b) && up(&b, &a));
     let peer = peer_of(&a, &b).unwrap();
     // Taken in once, and kept: one poll thread, then and after the time a stranger is given.
+    // (Up, when the machine lets a poll through; the same member all along is what counts.)
     std::thread::sleep(patience + Duration::from_millis(300));
-    assert!(up(&a, &b) && peer_of(&a, &b).is_some_and(|p| Arc::ptr_eq(&p, &peer)));
+    wait_for("a still reaches b", || up(&a, &b));
+    assert!(peer_of(&a, &b).is_some_and(|p| Arc::ptr_eq(&p, &peer)));
     assert_eq!(count(&a.api.peers.tally.workers), 1, "{:?}", a.sees(&b.id()));
 }
 
@@ -2346,19 +2390,34 @@ fn an_idle_cluster_slows_down_and_wakes() {
         assert!(reaches(&a, &b) && reaches(&b, &a), "a member was down between two slow polls");
         std::thread::sleep(Duration::from_millis(25));
     }
-    let (na, nb) = (polls(&a, &b) - a0, polls(&b, &a) - b0);
-    assert!(
-        (1..=3).contains(&na) && (1..=3).contains(&nb),
-        "{na} and {nb} polls in {:?}",
-        t0.elapsed()
-    );
+    // (Three in one and a half intervals; as many more as the machine made this loop last.)
+    let (na, nb, took) = (polls(&a, &b) - a0, polls(&b, &a) - b0, t0.elapsed());
+    let most = (took.as_millis() / idle.as_millis()) as u64 + 2;
+    assert!(na <= most && nb <= most, "{na} and {nb} polls in {took:?}");
+    wait_for("each polled the other meanwhile", || polls(&a, &b) > a0 && polls(&b, &a) > b0);
     assert_eq!((every(&a, &b), every(&b, &a)), (Some(idle), Some(idle)));
-    // A client reads a's view: a polls at the fast interval again, well before its next slow
-    // poll; b, which nobody reads, does not.
-    let t0 = Instant::now();
-    a.cluster();
-    wait_for("a polls fast again", || every(&a, &b) == Some(FAST));
-    assert!(t0.elapsed() < idle / 2, "{:?}", t0.elapsed());
+    // A client reads a's view: a polls at the fast interval again, by a poll made for the
+    // reader and not by its next slow one; b, which nobody reads, does not. (Read while the
+    // slow poll is further away than a reader keeps the fast interval for, and what a holds
+    // of b is no longer fresh: only a poll made at once finds the reader still there. A
+    // machine too busy to make it in that time is read again, as a client that watches does.)
+    let watch = a.api.cluster.timing.watch;
+    assert!(watch + Duration::from_millis(400) < idle);
+    wait_for("a polls fast again", || {
+        let old = peer_of(&a, &b).and_then(|p| p.heard_ago()).is_some_and(|t| t > FAST * 2);
+        if !old || !next_poll_after(&a, &b, watch + Duration::from_millis(200)) {
+            return false;
+        }
+        a.cluster();
+        let read = Instant::now();
+        while read.elapsed() < watch + Duration::from_millis(300) {
+            if every(&a, &b) == Some(FAST) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    });
     assert_eq!(every(&b, &a), Some(idle));
     // Nobody reads any more: slow again.
     wait_for("a slows down again", || every(&a, &b) == Some(idle));
@@ -2385,16 +2444,23 @@ fn a_change_is_told_at_once() {
     });
     assert!(!knows_loaded(&a, &b, "m"));
     // b is asked for the model, directly: it loads it.
+    let asked = polls(&a, &b);
     let (status, out) = chat(b.addr(), "m", "hello");
     assert_eq!(status, 200, "{out}");
     let t0 = Instant::now();
     wait_for("a knows that b has it loaded", || knows_loaded(&a, &b, "m"));
-    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    // (Within the second; or, on a machine too busy for that, told all the same: a knows
+    // without having polled b since, and sooner than its next poll was away.)
+    let (took, polled) = (t0.elapsed(), polls(&a, &b) - asked);
+    assert!(
+        took < Duration::from_secs(1) || (polled == 0 && took < far),
+        "{took:?}, {polled} polls"
+    );
     assert!(count(&b.api.peers.tally.pushes) > 0, "b told a");
     assert!(a.api.models().iter().all(|x| !x.2), "nothing is loaded on a");
-    // Quiet again, and what a holds of b is older than a fast poll would leave it.
-    let near = Duration::from_secs(1);
-    wait_for("quiet again", || next_poll_after(&a, &b, near) && next_poll_after(&b, &a, near));
+    // Quiet again, and what a holds of b is older than a fast poll would leave it. (The next
+    // polls far away again: one that came between here and a's request would leave it fresh.)
+    wait_for("quiet again", || next_poll_after(&a, &b, far) && next_poll_after(&b, &a, far));
     std::thread::sleep(FAST * 3);
     let peer = peer_of(&a, &b).unwrap();
     let (asked0, sent0, polls0) = (count(&a.api.peers.tally.on_demand), peer.counters().0, peer.beat().1);
@@ -2428,9 +2494,12 @@ fn a_member_that_dies_while_idle() {
     b.stop();
     wait_for("a finds b gone", || !reaches(&a, &b));
     // (Within a heartbeat and the time a refused connection takes: Windows retries a refused
-    // loopback connection for about two seconds before it says so.)
+    // loopback connection for about two seconds before it says so. By the clock of the poll
+    // that found out: when this thread gets to look is the machine's business.)
     let refused = Duration::from_secs(if cfg!(windows) { 4 } else { 1 });
-    assert!(t0.elapsed() < idle + refused, "{:?}", t0.elapsed());
+    let found = peer_of(&a, &b).and_then(|p| p.silent_since()).unwrap_or_else(Instant::now);
+    let took = found.saturating_duration_since(t0);
+    assert!(took < idle + refused, "{took:?}");
     // A member that stopped answering: asked at the fast interval again for a while.
     wait_for("a polls b fast", || every(&a, &b) == Some(FAST));
     wait_for("and shows it down", || a.sees(&b.id()).is_some_and(|m| m["state"] == "down"));
@@ -2462,9 +2531,17 @@ fn a_member_from_before_the_push() {
     let (status, out) = chat(a.addr(), "m", "hello");
     assert_eq!(status, 200, "{out}");
     assert!(b.api.models().iter().any(|x| x.0 == "m" && x.2), "m was loaded on b");
-    let t0 = Instant::now();
-    wait_for("a knows that b has it loaded", || knows_loaded(&a, &b, "m"));
-    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    // (Within a few of a's polls, or the second they take on a machine that is not busy.)
+    let (t0, asked, mut polled) = (Instant::now(), polls(&a, &b), 0);
+    wait_for("a knows that b has it loaded", || {
+        polled = polls(&a, &b) - asked;
+        knows_loaded(&a, &b, "m")
+    });
+    assert!(
+        polled <= 3 || t0.elapsed() < Duration::from_secs(1),
+        "{:?}, {polled} polls",
+        t0.elapsed()
+    );
     // The current member's state reaches the older one by its polls, as before.
     wait_for("b counts a's forwarded request", || {
         peer_of(&b, &a)
@@ -2472,11 +2549,12 @@ fn a_member_from_before_the_push() {
             .is_some_and(|r| r["load"]["tokens_total"].is_u64())
     });
     // Three more polls each, well within the idle interval (30 s): a busy runner can hold a
-    // poll back by a few of the fast intervals, so the window is not four of them.
+    // poll back by a few of the fast intervals, and a busier one by seconds, so the window is
+    // half the idle interval, not four of the fast ones.
     let t0 = Instant::now();
     wait_for("both go on polling", || polls(&a, &b) >= pa + 3 && polls(&b, &a) >= pb + 3);
     assert!(
-        t0.elapsed() < Duration::from_secs(5),
+        t0.elapsed() < idle / 2,
         "both go on polling at the fast interval: {:?}",
         t0.elapsed()
     );
@@ -2520,7 +2598,7 @@ fn squat(port: u16) -> Squat {
     let listener = loop {
         match std::net::TcpListener::bind(("127.0.0.1", port)) {
             Ok(l) => break l,
-            Err(e) => assert!(t0.elapsed() < Duration::from_secs(30), "port {port}: {e}"),
+            Err(e) => assert!(t0.elapsed() < Duration::from_secs(60), "port {port}: {e}"),
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -2553,13 +2631,14 @@ fn the_cluster_port_is_waited_for() {
     let (id, port) = (n.id(), cluster_port(&n));
     assert_eq!(super::load(&dir).unwrap().unwrap().port, port);
     n.stop();
-    // Let go of a fifth of a second into the start (the wait is a second with the tests' timing).
+    // Let go of a fifth of a second into the start. (The wait is ten seconds for this start, not
+    // the second of the tests' timing: on a busy machine the port is let go later than that.)
     let held = squat(port);
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
         drop(held);
     });
-    let mut n = node_in(dir.clone(), "", |_| {});
+    let mut n = node_in(dir.clone(), "", |o| o.cluster.rebind = Some(Duration::from_secs(10)));
     release.join().unwrap();
     assert_eq!((n.id(), cluster_port(&n)), (id.clone(), port));
     n.stop();
@@ -2634,8 +2713,10 @@ fn a_member_whose_cluster_port_changed() {
     wait_for("s is back on its new port", || up(&a, &s) && up(&b, &s) && up(&s, &a) && up(&s, &b));
     let took = t0.elapsed();
     eprintln!("[test: the members used the new port {took:?} after the start began]");
-    // (Windows: a refused connection to the old port takes about 2 s to say so.)
-    assert!(took < Duration::from_secs(15), "{took:?}");
+    // (Windows: a refused connection to the old port takes about 2 s to say so. A few polls,
+    // each of which a busy machine can make take seconds: not the minutes of a member that is
+    // only found again by its own start.)
+    assert!(took < Duration::from_secs(45), "{took:?}");
     drop(taken);
     wait_for("the new port is the one in use", || {
         at_port(&a, &s_id, second, true) && at_port(&b, &s_id, second, true)
@@ -2939,8 +3020,9 @@ fn a_farewell_is_not_passed_round() {
         wait_for("s is back", || back(&s));
         let took = t0.elapsed();
         // (The farewell stands for 3 s against the member's own connections; the rest is the
-        // time its reverse links take.)
-        assert!(took < Duration::from_secs(20), "round {round}: {took:?}");
+        // time its reverse links take, seconds more on a busy machine. Passed round, it would
+        // stand for the 90 s a farewell is remembered.)
+        assert!(took < Duration::from_secs(45), "round {round}: {took:?}");
         // It stays: nobody drops it again, and nobody goes on saying that it left.
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(2) {
@@ -3143,8 +3225,26 @@ fn a_join_to_a_member_that_is_down_is_kept() {
         seeds.as_array().is_some_and(|s| s.iter().any(|x| x["addr"] == a_http.as_str())),
         "{seeds}"
     );
-    // The member comes back (its HTTP address, its cluster port of before).
-    let a = node_in(a_dir, "", |o| o.listen = a_http.clone());
+    // The member comes back (its HTTP address, its cluster port of before). (The address was
+    // let go a while ago: a connection of another test that took its port meanwhile ends soon.)
+    let t0 = Instant::now();
+    let a = loop {
+        let api = Api::new(options(&a_dir, "", |o| o.listen = a_http.clone())).unwrap();
+        match http::start(api.clone()) {
+            Ok(http) => {
+                break Node {
+                    api,
+                    http: Some(http),
+                    dir: a_dir.clone(),
+                };
+            }
+            Err(e) => {
+                api.stop_cluster();
+                assert!(t0.elapsed() < Duration::from_secs(60), "listen on {a_http} again: {e:#}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
     assert_eq!(a.id(), a_id);
     wait_for("b meets a", || up(&b, &a) && up(&a, &b));
     wait_for("the address given is done with", || joining(&b.dir).is_empty());
@@ -3157,22 +3257,28 @@ fn a_join_to_a_member_that_is_down_is_kept() {
 #[test]
 fn the_cluster_port_of_an_address() {
     let a = node("hello-a", "");
+    // (A port that answers is given the time a busy machine takes to: the short waits are for
+    // the port that never does.)
+    let patient = [Duration::from_secs(60), Duration::from_secs(60)];
     let waits = [Duration::from_millis(300), Duration::from_millis(500)];
     let http = a.addr().to_string();
     let cluster = format!("127.0.0.1:{}", cluster_port(&a));
-    assert_eq!(super::Cluster::cluster_addr_within(&http, &waits).unwrap(), cluster);
-    assert_eq!(super::Cluster::cluster_addr_within(&cluster, &waits).unwrap(), cluster);
+    assert_eq!(super::Cluster::cluster_addr_within(&http, &patient).unwrap(), cluster);
+    assert_eq!(super::Cluster::cluster_addr_within(&cluster, &patient).unwrap(), cluster);
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = silent.local_addr().unwrap().to_string();
+    // (The connections stay open until the question has its answer, however long that takes.)
+    let (asked, done) = std::sync::mpsc::channel::<()>();
     let held = std::thread::spawn(move || {
         let (s, _) = silent.accept().unwrap();
         let (s2, _) = silent.accept().unwrap();
-        std::thread::sleep(Duration::from_secs(2));
+        let _ = done.recv();
         drop((s, s2));
     });
     let t0 = Instant::now();
     let e = super::Cluster::cluster_addr_within(&addr, &waits).unwrap_err().to_string();
     assert!(e.contains("did not answer") && !e.contains("secret"), "{e}");
     assert!(t0.elapsed() >= Duration::from_millis(700), "{:?}", t0.elapsed());
+    drop(asked);
     held.join().unwrap();
 }

@@ -144,6 +144,9 @@ pub struct ClusterOptions {
     pub idle: Option<Duration>,
     #[doc(hidden)]
     pub settle: Option<Duration>,
+    /// For tests: how long the cluster port used before is waited for at start.
+    #[doc(hidden)]
+    pub rebind: Option<Duration>,
 }
 
 /// The intervals of the background work.
@@ -598,9 +601,12 @@ pub(crate) struct Cluster {
     /// The cluster port takes no connection ([`ClusterOptions::deaf`]).
     deaf: AtomicBool,
     /// For tests: how long [`Cluster::join`] waits between the member's answer and taking its
-    /// secret (what telling the members of the cluster it leaves can take).
+    /// secret (what telling the members of the cluster it leaves can take; a test may shorten
+    /// it while the join waits), and whether a join got that far.
     #[cfg(test)]
     join_pause: Mutex<Duration>,
+    #[cfg(test)]
+    join_paused: AtomicBool,
     api: OnceLock<Weak<Api>>,
     name: Option<String>,
     platform: OnceLock<crate::platform::Platform>,
@@ -798,6 +804,7 @@ impl Cluster {
         let mut timing = Timing::of(opts.fast);
         timing.idle = opts.idle.unwrap_or(timing.idle).max(timing.poll);
         timing.settle = opts.settle.unwrap_or(timing.settle);
+        timing.rebind = opts.rebind.unwrap_or(timing.rebind);
         let c = Arc::new(Cluster {
             dir,
             version: opts.version.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
@@ -829,6 +836,8 @@ impl Cluster {
             deaf: AtomicBool::new(opts.deaf),
             #[cfg(test)]
             join_pause: Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            join_paused: AtomicBool::new(false),
             api: OnceLock::new(),
             name: super::web::hostname(),
             platform: OnceLock::new(),
@@ -2734,7 +2743,17 @@ impl Cluster {
             Err(e) => eprintln!("[cluster: {target} does not answer yet ({e}); it is joined when it does]"),
         }
         #[cfg(test)]
-        std::thread::sleep(*lock(&self.join_pause));
+        {
+            self.join_paused.store(true, Ordering::Relaxed);
+            let since = Instant::now();
+            loop {
+                let pause = *lock(&self.join_pause);
+                if since.elapsed() >= pause {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         if !same {
             // The old cluster's members are told, then forgotten with its secret.
             self.farewell();

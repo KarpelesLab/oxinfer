@@ -1269,6 +1269,18 @@ impl Peer {
         (p.every, p.polls, p.thread)
     }
 
+    /// Since when it does not answer, by the clock of the poll that found out (None: it answers).
+    #[cfg(test)]
+    pub(crate) fn silent_since(&self) -> Option<Instant> {
+        lock(&self.st).silent_since
+    }
+
+    /// How long ago its state was last heard, in a poll's answer or with a poll of its own.
+    #[cfg(test)]
+    pub(crate) fn heard_ago(&self) -> Option<Duration> {
+        lock(&self.st).seen.map(|t| t.elapsed())
+    }
+
     /// How long until the next poll by the clock (None before the first one is done).
     #[cfg(test)]
     pub(crate) fn due_in(&self) -> Option<Duration> {

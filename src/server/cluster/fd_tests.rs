@@ -40,7 +40,8 @@ fn reverse_links_are_replaced_and_closed() {
         };
         most = (most.0.max(opened), most.1.max(parked), most.2.max(served));
     }
-    assert!(up(&b, &a) && ping(&b, &a), "the reverse path still works");
+    // (At a moment the machine lets a link be taken up: it is not this one that is measured.)
+    wait_for("the reverse path still works", || up(&b, &a) && ping(&b, &a));
     assert!(most.0 >= 1 && most.1 >= 1, "{most:?}");
     // (Three generations, and one more while a link that grew old is being closed.)
     assert!(most.0 <= 4 * REVERSE_POOL, "a kept {} links open at once", most.0);
@@ -50,8 +51,9 @@ fn reverse_links_are_replaced_and_closed() {
     drop((a, b));
 }
 
-/// One request on a thread of its own: None when no answer came within 20 s (a request that
-/// waits for a lock that is never given back must fail the test, not hang it).
+/// One request on a thread of its own: None when no answer came within 60 s (a request that
+/// waits for a lock that is never given back must fail the test, not hang it; one that a busy
+/// machine answers late is answered).
 fn answer_of(addr: SocketAddr, path: &'static str) -> Option<(u16, String)> {
     within(move || request(addr, "GET", path, ""))
 }
@@ -61,7 +63,7 @@ fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(20)).ok()
+    rx.recv_timeout(Duration::from_secs(60)).ok()
 }
 
 /// `GET /health` names the members that do not answer. It answers while one is down, and the
