@@ -1305,11 +1305,19 @@ page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
   DeepSeek V4 / V4.1 now take neither rounding. The CPU's decode kernels (passes of up to 7
   tokens) round this family's activations to two int8 planes, a value and the rounding of
   what it left (`DeepSeek4Model::act_planes`, the shared kernels' `quant::ActPlanes`;
-  `OXINFER_DS4_ACT_PLANES=1` is the rounding before, `3` a third plane), and on aarch64 a
+  `OXINFER_DS4_ACT_PLANES=1` is the rounding before, `3` a third plane), and a
   prompt's longer passes run on the two-plane GEMM (`DeepSeek4Model::exact_prefill`:
   `PrefillGemm::Hybrid` for these passes while the process's choice is the default;
-  `OXINFER_DS4_EXACT_PREFILL=0`, or any `--prefill-gemm`, leaves it; x86-64 was not measured
-  and keeps the process's default). Measured with the defaults: the ten cuts on the CPU, the
+  `OXINFER_DS4_EXACT_PREFILL=0`, or any `--prefill-gemm`, leaves it). On x86-64 too since the
+  int8 GEMM there (AVX-512 VNNI) has the same two planes (a CPU without VNNI runs the float
+  GEMM, as it did): the tiny model's prompts of 8 to 64 tokens in one pass are 1.1e-4 of the
+  logits' scale from the float pass on a Threadripper 9970X, and 0.31 with one plane; the
+  real files were not run on x86-64 (82.5 GB over a shared link to a machine at load 100 and
+  more), so what the two planes cost a V4 prompt there is the GEMM's own measure only: 1.4 to
+  1.6 times the float GEMM's throughput on Q8_0, Q4_K and Q4_0 matrices where one plane has
+  2.6 to 3.1 times, and 0.92 on Q6_K
+  ([performance.md](performance.md#cpu-decode-activations-in-int8-planes-december-2026)).
+  Measured with the defaults: the ten cuts on the CPU, the
   one pass on the CPU and under Metal, and Metal steps after a prefill of 9, 12, 16, 22, 28
   and 31 tokens are all within 1.7e-5 of the float pass (gap +0.52 to +0.53 everywhere), and
   0.0116-0.0119 from llama.cpp, the float pass's own distance. The command line gives the same

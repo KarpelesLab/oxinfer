@@ -2708,12 +2708,15 @@ kernel with the engine option `prefill_gemm` (`--prefill-gemm`, `OXINFER_PREFILL
   interleaved by four values, with their scales per 32 (integer scales per 16, mins per 32); an
   `SDOT` by element multiplies four activation bytes of one token against four rows. The
   activations are an int8 value plus an int8 rounding residual per block of 32 (about 16-bit).
+- `int8x3`: the same with a third plane, the rounding of what the second left (each plane's
+  step is 1/254 of the one before; December 2026).
 - `int8`: the same with the value plane only (the decode kernels' rounding, and llama.cpp's for
   its repacked formats). On aarch64 Linux it is cache-blocked by columns and runs on `SMMLA`
   where the CPU has i8mm, with the same bits (see
   [DGX Spark CPU](#dgx-spark-cpu-november-2026)). Also on x86-64 with AVX-512 VNNI (`vpdpbusd`; see
-  [x86-64 CPU prefill](#x86-64-cpu-prefill-november-2026)); `hybrid` and `int8x2` are the f32
-  GEMM there.
+  [x86-64 CPU prefill](#x86-64-cpu-prefill-november-2026)), where `int8x2` and `int8x3` are
+  the same kernel with two and three planes since December 2026 (`hybrid` is `int8x2` there;
+  all of them are the f32 GEMM on a CPU without VNNI).
 - `f32`: dequantized weights times f32 activations on the NEON / AVX2 FMA GEMM (the previous
   path).
 
@@ -6615,7 +6618,7 @@ Both read their prompts with the exact kernels on the CPU now (`inkling::PROMPT_
 `qwen::ROUTED_PROMPT_GEMM`, a `prompt_gemm` field of each model, applied where no GEMM was
 chosen: `OXINFER_PREFILL_GEMM=fast` is the choice before): 45% and 39% of a long prompt's
 speed on the Spark, 43% for Inkling-2 on the 9970X (68 to 72 -> 39 to 41 tok/s, where
-`int8x2` is the float GEMM). Every other model's prompt is as it was.
+`int8x2` was the float GEMM then). Every other model's prompt is as it was.
 
 A pass of several tokens has its tokens times the planes for rows, and beyond the 16 of the
 multi-token kernels it ran a token's rows at a time. Runs of whole tokens through the
@@ -6650,6 +6653,138 @@ decoded this way. Not surveyed: Mistral Large 4 (its tiny generator needs a conv
 machine's `transformers` does not have), ERNIE and DeepSeek V4 (their tiny checkpoints have
 widths that are not multiples of 32, so their matrices do not quantize at load; DeepSeek's
 planes are another change's).
+
+**December 15, later: the prompt GEMM's planes on x86-64, a third plane, the other
+families.** The int8 prompt GEMM of x86-64 (AVX-512 VNNI, `vpdpbusd`) takes one to three
+activation planes as the aarch64 one does, with the same planes (a plane's step is 1/254 of
+the one before; each kernel is held to the scalar form of the planes by a test, and to the
+float product: 1e-4 of the output's scale with two planes, 3e-6 with three). `int8x3` is a
+kernel of its own on both (`--prefill-gemm int8x3`). The GEMM alone
+(`examples/gemm_bench`, 4096 x 4096, 512 tokens, GOP/s, best of 7 interleaved rounds, two
+runs; 9970X: 16 threads on cores 16 to 31 beside other sessions' jobs at load 107 to 118;
+Spark: 20 threads, load 5 to 6):
+
+| | 9970X `f32` | `int8` | `int8x2` | `int8x3` | Spark `f32` | `int8` | `int8x2` | `int8x3` |
+|---|---|---|---|---|---|---|---|---|
+| Q8_0 | 2492-2760 | 6586-7544 | 3531-4047 | 1852-2100 | 1398-1407 | 4604-4608 | 2047-2087 | 1387-1404 |
+| Q4_K | 2607-2659 | 6998-7343 | 4249-4307 | 2253-2296 | 1601-1609 | 4106 | 1938-1940 | 1327-1333 |
+| Q6_K | 2655-2673 | 6388-6525 | 2433-2450 | 1143-1157 | 1405-1408 | 3877-3966 | 1702-1713 | 1178-1181 |
+| Q4_0 | 2432-2652 | 7436-7597 | 3909-4031 | 2043-2047 | 1603-1612 | 4759-4770 | 2099-2122 | 1393-1398 |
+
+Two planes are 1.4 to 1.6 times the float GEMM on the 9970X (0.92 on Q6_K, the format with a
+scale per 16 values) and 1.2 to 1.5 on the Spark; three are 0.74 to 0.86 of it on the 9970X
+(0.43 on Q6_K) and 0.83 to 1.0 on the Spark. At 16 to 128 tokens on the 9970X (same cores, load
+82 to 84, one run) `int8x2` is 1.2 to 1.7 times `f32` on Q8_0 and Q4_K and 0.88 to 1.02 on Q6_K,
+and `int8x3` 0.44 to 0.93 of it: never the faster one there. One thread, 2048 x 2048 x 256,
+Q8_0: 247 / 696 / 332 / 166.
+
+DeepSeek V4 / V4.1 take the two-plane GEMM for a prompt's passes on x86-64 as on aarch64
+since (`DeepSeek4Model::exact_prefill`): the tiny V4.1 with int8 matrices reads prompts of 8
+to 64 tokens within 1.1e-4 of the float pass's logits (0.31 with one plane), a 40-token
+prefill within 6.6e-5 (0.32), and its steps after a pass cut at eleven places are 6.4e-5
+away (0.26 with one plane): `deepseek4::v41::tests::steps_reach_the_float_pass_cpu`. The
+real files were not run on x86-64: 82.5 GB over a link shared at 9 MB/s to a machine at
+load 100.
+
+Inkling-2 and Qwen4 again, with the third plane as a prompt GEMM (Spark, 20 threads, the
+load the job's own: 5 to 19; another set of seven prompts than above, six of 16 to 86 tokens
+and one of 471 (Inkling-2) or 457 (Qwen4); the steps are three-plane steps, 200 greedy
+tokens, and what is counted is the texts that part from the float pass's):
+
+| prompt GEMM | Inkling-2-Mini AD-Q4_K: mean KL of a position (short prompts; the long one, same top token of 471) | texts parting, of 7 | tok/s: short, long | Qwen4-35B-A3B UD-Q4_K_M: mean KL (short; long, same top of 457) | texts parting | tok/s: short, long |
+|---|---|---|---|---|---|---|
+| `fast` (one plane) | 5.3e-4 to 3.7e-3; 6.1e-3, 450 | 5 (steps 177, 3, 15, 191, 54) | 45 to 87; 127 to 128 | 4.1e-3 to 3.1e-2; 3.8e-2, 424 | 6 (41, 4, 18, 0, 17, 21) | 77 to 139; 165 to 166 |
+| `int8x2` | 8.7e-10 to 4.6e-5; 2.0e-4, 469 | 1 (58, the long one) | 35 to 60; 92 | 5.0e-9 to 2.8e-4; 3.1e-3, 451 | 3 (103, 19, 30) | 66 to 104; 122 to 123 |
+| `int8x3` | 1.3e-11 to 9.3e-7; 1.4e-11, 471 | 0 | 30 to 49; 74 | 3.3e-11 to 5.4e-11; 6.7e-11, 457 | 2 (103, 44) | 55 to 83; 99 |
+| `f32` | 0 | 0 | 24 to 46; 74 | 0 | 2 (103, 44) | 41 to 76; 93 to 94 |
+
+Three planes give the float prompt's texts on both models (the two Qwen4 texts that part after a
+float prompt part at the same steps after three planes, with the same mean KL of their steps to
+three digits: the three-plane steps' own distance, not the prompt's), and two planes still do
+not. Prompt by prompt the three-plane GEMM is 1.04 to 1.23 times the float one on Inkling-2's
+short prompts and 1.07 to 1.34 times on Qwen4's, as fast on Inkling-2's long prompt and 1.06
+times on Qwen4's (more than the GEMM alone at 512 tokens says: the models' matrices and prompts
+are not the benchmark's). So the routed models' prompt GEMM is **`int8x3` on an aarch64 CPU
+without SME** and the exact kernels elsewhere (`kernels::routed_prompt_gemm`, which
+`inkling::default_prompt_gemm` and `qwen::default_prompt_gemm` return): on x86-64 the three
+planes are slower than the float GEMM at every length of the GEMM alone (no real file was read
+there this time), and with SME the exact kernels are the SME ones, where three planes were not
+measured.
+
+Qwen4-35B-A3B on the CPU against CUDA (the same Spark, UD-Q4_K_M, the seven prompts, 200
+greedy tokens with `examples/qwen_greedy_dump`, which reads the prompt with the prompt's
+kernels now; load 2 to 11): the CPU with its defaults (three planes, the prompt on `int8x3`)
+writes the same 200 tokens as with the prompt on the float GEMM in all seven (logits within
+3e-4 in six; 2.1 at one step of the seventh, without another token). CUDA writes the CPU's
+text in one of the seven and parts in six, after 11, 25, 19, 1, 18 and 13 tokens, where the
+CPU has its token ahead by 0.02 to 0.47 and CUDA the other by 0.003 to 0.47; over the steps
+before they part the two devices' logits are 1.3 to 2.9 apart. With CUDA's prompt on its f16 GEMM
+(`OXINFER_PREFILL_GEMM=exact`) the six part after 11, 46, 55, 17, 18 and 13 tokens, 1.3 to
+3.7 apart before. So what is between the two devices is CUDA's own rounding (f16 operands,
+int8 rows in its decode plans), not the CPU's: nothing was changed on the CUDA side here.
+
+The other routed families, by `planes_check` (steps with one, two and three planes after a
+float prompt, the same after a `fast` prompt, and the prompt GEMMs):
+
+**Gemma 4 26B-A4B** (`ggml-org/gemma-4-26B-A4B-it-GGUF:Q4_0`, 14.6 GB; Spark, 20 threads,
+load 0 to 20, the job's own; the seven prompts, 16 to 85 tokens and 456):
+
+| 200 greedy steps after a float prompt | 1 plane | 2 planes | 3 planes |
+|---|---|---|---|
+| mean KL of a step from the float pass, the seven texts | 4.0e-3 to 1.2e-1 | 3.2e-6 to 2.2e-2 | 2.7e-11 to 6.1e-5 |
+| steps of the 1400 more than 1e-4 away | 1146 | 438 | 7 |
+| steps with another top token | 12 | 1 | 0 |
+| texts that part from the float pass's (at step) | 5 of 7 (2, 1, 2, 0, 80) | 1 of 7 (75) | 0 of 7 |
+| tok/s: the short prompts, the long one (two rounds in turn) | 36.0 to 38.1, 30.6 to 31.7 | 34.7 to 35.9, 30.1 to 30.2 | 31.9 to 34.1, 27.5 to 28.9 |
+
+| prompt GEMM | mean KL of a position, the six short prompts | the long prompt: mean KL, same top token of 456 | texts parting after it, of 7 (three-plane steps) | tok/s: short prompts, the long one |
+|---|---|---|---|---|
+| `fast` (one plane; the engine's default) | 4.6e-1 to 2.6 | 5.1e-1, 275 | 6 (four from their first token) | 133 to 219, 178 to 181 |
+| `int8x2` | 1.1e-3 to 1.9e-1 | 3.1e-2, 414 | 4 (two from their first token) | 93 to 134, 135 to 138 |
+| `int8x3` | 1.8e-9 to 7.1e-4 | 1.5e-9, 456 | 0 | 72 to 100, 106 to 107 |
+| `f32` | 0 | 0, 456 | 0 | 33 to 70, 98 to 100 |
+
+One plane costs this model more than the two above: a prompt's positions are 0.5 to 2.6 in
+mean KL from the float pass, with another top token at 181 of the long prompt's 456 positions
+and at 17 of a short one's 27 (the decode kernels with one plane give the same on a prompt
+fed seven tokens at a time, 2.3 and 1.4 on two prompts: it is the rounding, not the GEMM),
+and four of the seven texts start with another token. Two planes leave one text in seven
+parting in the steps and four after the prompt; three give the float pass's text in all
+seven, after a float prompt and after `int8x3`. So the Gemma models with routed experts take
+**three planes** (two for the output head) and the routed models' prompt GEMM by default
+(`model::MOE_DECODE_PLANES`, `model::default_prompt_gemm`, the `act_planes` and
+`prompt_gemm` fields of `Model`; `OXINFER_GEMMA_ACT_PLANES=1` and
+`OXINFER_PREFILL_GEMM=fast` are what was before). With these defaults on the Spark: 32.2 to
+33.8 tok/s on the short prompts and 27.0 to 27.9 on the long one (10 to 12% under one
+plane), and a prompt at 72 to 100 and 106 to 107 tok/s where `fast` read it at 133 to 219
+and 178 to 181 (the float GEMM: 33 to 70 and 98 to 100, so three planes are 1.4 to 2.2 times
+it on the short prompts and 1.07 times on the long one). Not measured on x86-64, where this
+model's prompt takes the exact kernels as the two others' do (the file is 14.6 GB behind a
+link of 4.6 MB/s to that machine), nor with SME. The dense Gemma models are as they were.
+
+Not run on real files: GLM-5.3-Flash (its smallest GGUF is 109 GB), DeepSeek V4 (82.5 GB,
+no longer on the Sparks) and Mistral Large 4.
+
+Tiny random checkpoints of the three families that had none that quantized (Spark, 20
+threads, load 2; three random prompts of 48 tokens, 64 greedy steps, matrices as Q8_0; mean
+KL from the float pass, and steps or positions with the float pass's top token):
+
+| tiny checkpoint | steps: 1 plane | 2 planes | 3 planes | prompt: `fast` | `int8x2` | `int8x3` |
+|---|---|---|---|---|---|---|
+| ERNIE 5.5 (`tools/ernie55_tiny.py --wide`) | 9.0e-1 to 1.2, 17 to 23 of 64 | 2.5e-6 to 1.4e-2, 63 to 64 | 2.0e-9 to 2.1e-9, 64 | 6.5e-1 to 9.9e-1, 11 to 20 of 48 | 3.6e-6 to 4.5e-6, 48 | 6.1e-10 to 8.0e-10, 48 |
+| Mistral Large 4 (`tools/mistral4_tiny.py`) | 2.4 to 4.4, 5 to 11 | 6.9e-7 to 1.4e-6, 64 | 3.0e-10 to 4.3e-10, 64 | 8.6e-1 to 1.3, 16 to 24 | 1.4e-6 to 3.5e-2, 47 to 48 | 2.4e-10 to 4.8e-10, 48 |
+| DeepSeek V4 (`deepseek4::tiny`, hidden 256) | 1.2e-2 to 2.9e-2, 62 | 6.9e-9 to 7.6e-9, 64 | 8.8e-12 to 1.2e-11, 64 | 7.2e-3 to 1.7e-2, 44 to 47 | 8.3e-9 to 1.3e-8, 48 | 4.5e-12 to 6.4e-12, 48 |
+| DeepSeek V4.1 (`deepseek4::v41::tiny`, hidden 256) | 4.3e-2 to 1.6e-1, 55 to 60 | 1.1e-8 to 1.4e-8, 64 | 2.6e-11 to 3.4e-11, 64 | 1.2e-2 to 2.3e-1, 42 to 47 | 1.2e-8 to 1.5e-8, 48 | 1.1e-11 to 1.4e-11, 48 |
+
+With one plane every text of the twelve parts from the float pass's (steps 0 to 29), as
+every text does after a `fast` prompt whatever the steps' planes; with two planes one of the
+twelve parts (ERNIE, step 47), with three none. The tiny DeepSeek models give the same on
+the 9970X (two planes 6.7e-9 to 1.3e-8 and 64 of 64, the two-plane prompt 8.6e-9 to 1.5e-8).
+As above, these say that the planes work in each family's kernels and not what a real file
+loses: ERNIE and Mistral Large 4 keep one plane (the ERNIE generator's low ranks are 64 with
+`--wide`, so that its matrices quantize; Mistral's needs the converter of `transformers`'
+main branch, which no release up to 5.24.0 ships: loaded from that file by path, the
+generator writes the checkpoint).
 
 
 #### Earlier comparisons (llama-server, op-by-op Metal prefill)
