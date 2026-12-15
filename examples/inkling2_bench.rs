@@ -8,16 +8,21 @@
 //! the engine (`prefill_gemm`'s default there: int8 activations).
 //!
 //! ```text
-//! inkling2_bench MODEL [-p 512,2048] [-n 128] [-r 3] [--kv f32|f16|q8] [--cpu] [--threads N] [--chunk N] [-v 2,4,8] [-b 2,4,8] [--chain] [--exact 2,4,8] [--exact-layers 1,2,48]
+//! inkling2_bench MODEL [-p 512,2048] [-n 128] [-r 3] [--kv f32|f16|q8] [--cpu] [--threads N] [--chunk N] [-v 2,4,8] [-b 2,4,8] [--chain] [--exact 2,4,8] [--exact-layers 1,2,48] [--part FILE,..]
 //! ```
 //!
 //! `--chain`: `tg N` as greedy decoding with the passes chained on the device
 //! (`Inkling2Model::decode_greedy`, as the CLI decodes greedily) rather than a host loop of
 //! `forward` and argmax. `--exact N,..`: after prompts of 64 and of 200 random tokens, N tokens as
-//! one verification pass against the same N one at a time: the largest logit difference and how
-//! many logits differ (speculative decoding gives the plain greedy text when there are none).
+//! one verification pass against the same N one at a time: the largest logit difference, how
+//! many logits differ (speculative decoding gives the plain greedy text when there are none), the
+//! mean KL divergence and how many tokens keep their top token (a pass longer than the exact ones
+//! takes the prompt kernels, whose rounding is another).
 //! `--exact-layers L,..` (at most 8): also the streams entering those layer applications (from 0),
 //! to find the application where the two part.
+//! `--part FILE,..`: each file's text as a prompt (tokenized as it is), then `-n` greedy tokens on
+//! the device and on the CPU (a second load of the model), each on its own tokens: where the two
+//! texts part, and both candidates' logits on either side at that step (a near tie, or a gap).
 //! `-b N,..`: batched decode steps (the server's concurrent requests: `forward_rows`) of N
 //! sessions after prompts of 64 random tokens each, ms per step.
 
@@ -32,12 +37,13 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: inkling2_bench MODEL [-p 512,2048] [-n 128] [-r 3] [--kv f32|f16|q8] [--cpu] [--threads N] [--chunk N] [-v 2,4,8] [-b 2,4,8] [--chain] [--exact 2,4,8] [--exact-layers 1,2,48]";
+    let usage = "usage: inkling2_bench MODEL [-p 512,2048] [-n 128] [-r 3] [--kv f32|f16|q8] [--cpu] [--threads N] [--chunk N] [-v 2,4,8] [-b 2,4,8] [--chain] [--exact 2,4,8] [--exact-layers 1,2,48] [--part FILE,..]";
     let model = args.next().context(usage)?;
     let mut verify: Vec<usize> = Vec::new();
     let mut rows: Vec<usize> = Vec::new();
     let mut exact: Vec<usize> = Vec::new();
     let mut exact_layers: Vec<usize> = Vec::new();
+    let mut part: Vec<String> = Vec::new();
     let mut chain = false;
     let (mut pp, mut tg, mut reps, mut kv, mut cpu, mut chunk) = (vec![512usize], 128usize, 3usize, KvCache::F32, false, 2048usize);
     while let Some(a) = args.next() {
@@ -76,6 +82,7 @@ fn main() -> Result<()> {
                     .map(|s| s.parse())
                     .collect::<Result<_, _>>()?
             }
+            "--part" => part = args.next().context("--part FILE,..")?.split(',').map(str::to_string).collect(),
             "-b" => {
                 rows = args
                     .next()
@@ -138,8 +145,8 @@ fn main() -> Result<()> {
         let t = median(times);
         println!("pp{n}: {:.1} tok/s ({:.3} s)", n as f64 / t, t);
     }
+    let am = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0 as u32;
     if tg > 0 {
-        let am = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0 as u32;
         let mut times = Vec::new();
         // (`INKLING2_BENCH_SUM`: the greedy tokens of the last run and a digest of its logits'
         // bits, to see whether two builds or settings compute the same steps.)
@@ -224,6 +231,60 @@ fn main() -> Result<()> {
         let t = median(times);
         println!("rows{n}: {:.2} ms per step ({:.1} tok/s)", t * 1e3, n as f64 / t);
     }
+    // Greedy decoding on the device against the CPU's.
+    if !part.is_empty() {
+        anyhow::ensure!(!cpu, "--part compares the device with the CPU: not with --cpu");
+        let tk = oxinfer::engine::load_tokenizer(&dir)?;
+        // (The CPU's model never sees the backend: its device is decided at its first pass.)
+        let mc = Inkling2Model::load(Inkling2Config::load(&dir)?, &files, oxinfer::model::Quant::Bf16)?;
+        for path in &part {
+            let text = std::fs::read_to_string(path).with_context(|| path.clone())?;
+            let ids = tk
+                .encode(text.as_str(), false)
+                .map_err(|e| anyhow::anyhow!("encode: {e}"))?
+                .get_ids()
+                .to_vec();
+            let (mut sd, mut sc) = (m.new_session(), mc.new_session());
+            let (mut ld, mut lc) = (Vec::new(), Vec::new());
+            for c in ids.chunks(chunk) {
+                ld = m.forward(&mut sd, c);
+                lc = oxinfer::gpu::on_cpu(|| mc.forward(&mut sc, c));
+            }
+            anyhow::ensure!(sd.on_device() && !sc.on_device(), "--part: no device engine for this model here");
+            let mut same = Vec::new();
+            let mut parted = false;
+            for step in 0..tg.max(1) {
+                let (a, b) = (am(&ld), am(&lc));
+                if a != b {
+                    let chars = tk.decode(&same, false).map_or(0, |s| s.chars().count());
+                    let (a, b) = (a as usize, b as usize);
+                    println!(
+                        "part {path} ({} prompt tokens): after {step} tokens ({chars} characters); device {a} {:.4} over {b} {:.4} (gap {:.4}), CPU {b} {:.4} over {a} {:.4} (gap {:.4})",
+                        ids.len(),
+                        ld[a],
+                        ld[b],
+                        ld[a] - ld[b],
+                        lc[b],
+                        lc[a],
+                        lc[b] - lc[a]
+                    );
+                    parted = true;
+                    break;
+                }
+                same.push(a);
+                ld = m.forward(&mut sd, &[a]);
+                lc = oxinfer::gpu::on_cpu(|| mc.forward(&mut sc, &[a]));
+            }
+            if !parted {
+                let chars = tk.decode(&same, false).map_or(0, |s| s.chars().count());
+                println!(
+                    "part {path} ({} prompt tokens): the same {} tokens ({chars} characters)",
+                    ids.len(),
+                    same.len()
+                );
+            }
+        }
+    }
     // A verification pass against one-token passes.
     for &n in &exact {
         for plen in [64, 200] {
@@ -276,9 +337,36 @@ fn main() -> Result<()> {
             }
             let diff = all.iter().zip(&one).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
             let nd = all.iter().zip(&one).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            // Per token: the one-token pass's distribution against the pass's (a pass past the
+            // device's or the CPU's exact tokens takes the prompt kernels, which round
+            // otherwise: every logit then differs, by little).
+            let u = all.len() / n;
+            let (mut kl, mut same, mut worst) = (0f64, 0usize, (0f32, 0usize));
+            for (ti, (a, b)) in all.chunks(u).zip(one.chunks(u)).enumerate() {
+                let d = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                if d > worst.0 {
+                    worst = (d, ti);
+                }
+                let lse = |v: &[f32]| {
+                    let m = v.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
+                    f64::from(m) + v.iter().map(|&x| f64::from(x - m).exp()).sum::<f64>().ln()
+                };
+                let (la, lb) = (lse(a), lse(b));
+                kl += a
+                    .iter()
+                    .zip(b)
+                    .map(|(&x, &y)| {
+                        let lp = f64::from(y) - lb;
+                        lp.exp() * (lp - (f64::from(x) - la))
+                    })
+                    .sum::<f64>();
+                same += (am(a) == am(b)) as usize;
+            }
             println!(
-                "exact{n} after {plen}: max logit diff {diff:.3e}, {nd} of {} logits differ",
-                all.len()
+                "exact{n} after {plen}: max logit diff {diff:.3e} (token {}), {nd} of {} logits differ, mean KL {:.2e}, same top token {same}/{n}",
+                worst.1,
+                all.len(),
+                kl / n as f64
             );
         }
     }
