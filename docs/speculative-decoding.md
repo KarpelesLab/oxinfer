@@ -103,9 +103,14 @@ for is neither used nor fetched where plain decoding is preferred (a discrete CU
 `OXINFER_CUDA_PLAIN_DECODE=0` / `1` says otherwise), and the Inkling-2 Mini draft (0.5 GB) only
 where the model's passes run on a device (Metal, CUDA): not with `--device cpu` or
 `--gpu-decode off`, nor on Vulkan. The fetch comes before the backend starts, so it goes by the
-device the platform lists first for `--device` / `device=`; should that one fail to start, the
-run falls back to another device without the draft, and a later load fetches it. `--draft auto`
-/ `draft=auto` fetches and uses the draft on any device.
+device the platform lists first for `--device` / `device=` (the server too: a model's
+`device=cpu` on a machine with a GPU fetches what the CPU run uses, also when the model is
+probed or downloaded before its first load). Should that device fail to start and the run fall
+back to another, the load fetches once more for where it then decodes
+(`Fetch::after_start`), so a draft that run uses is there for it; a `[note: ...]` line says that
+it came, or that it could not (the run then decodes without it). `--draft auto` / `draft=auto`
+fetches and uses the draft on any device. (The second fetch is tested on a fake listing,
+`hf::tests::drafts_on_disk`; a backend that fails to start was not provoked on a real machine.)
 
 ### Prompts with a draft
 

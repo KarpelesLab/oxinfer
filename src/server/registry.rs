@@ -1611,11 +1611,17 @@ fn spec_mmproj(spec: &ModelSpec) -> crate::pixtral::Mmproj {
     spec.option("mmproj").map(crate::pixtral::Mmproj::parse).unwrap_or_default()
 }
 
-/// The draft a model's options ask for (what fetching a GGUF repository brings beside the model).
+/// The draft a model's options ask for (what fetching a GGUF repository brings beside the
+/// model), on the device they ask for ([`crate::dspark::Fetch::for_load`]: `device=cpu` on a
+/// machine with a GPU fetches what the CPU run uses, not what the GPU would).
 fn spec_draft(spec: &ModelSpec) -> crate::dspark::Fetch {
     let set = |k: &str| spec.option(k).filter(|v| !v.is_empty());
     let mtp = set("mtp").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
-    crate::dspark::Fetch::for_options(set("draft"), mtp || set("mtp_from").is_some())
+    // (A device the load will refuse: nothing to predict, the load says so.)
+    let device = set("device")
+        .and_then(crate::platform::DevicePref::parse)
+        .unwrap_or(crate::platform::DevicePref::Auto);
+    crate::dspark::Fetch::for_load(set("draft"), mtp || set("mtp_from").is_some(), device)
 }
 
 fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>, cache: Option<&str>) -> Result<ImageModel> {
@@ -2069,6 +2075,29 @@ fn disk_bytes(path: &Path, depth: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The draft a model's download brings is the one of the device its options ask for
+    /// (`device=cpu` on a machine with a GPU: what the CPU run uses), not of the device the
+    /// process would pick by itself.
+    #[test]
+    fn a_models_draft_follows_its_device() {
+        use crate::dspark::{Decodes, Fetch};
+        let draft = |s: &str| spec_draft(&ModelSpec::parse(s).unwrap());
+        // (Before a backend is installed the CPU decides nothing of the platform's; once one
+        // is, the tests' is the CPU.)
+        assert_eq!(draft("m=org/repo-GGUF:Q4,device=cpu"), Fetch::DefaultOn(Decodes::CPU));
+        let auto = Fetch::for_load(None, false, crate::platform::DevicePref::Auto);
+        assert_eq!(draft("m=org/repo-GGUF:Q4"), auto);
+        assert_eq!(draft("m=org/repo-GGUF:Q4,device=auto"), auto);
+        assert!(matches!(auto, Fetch::DefaultOn(_)));
+        // A device no load takes: nothing to predict.
+        assert_eq!(draft("m=org/repo-GGUF:Q4,device=tpu"), auto);
+        // A draft that is asked for or refused does not depend on the device.
+        assert_eq!(draft("m=org/repo-GGUF:Q4,device=cpu,draft=auto"), Fetch::Any);
+        assert_eq!(draft("m=org/repo-GGUF:Q4,device=cpu,draft=none"), Fetch::None);
+        assert_eq!(draft("m=org/repo-GGUF:Q4,device=cpu,mtp=1"), Fetch::None);
+        assert_eq!(draft("m=org/repo-GGUF:Q4,device=cpu,mtp_from=org/side"), Fetch::None);
+    }
 
     #[test]
     fn kinds() {

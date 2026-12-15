@@ -2514,6 +2514,20 @@ mod tests {
         let m = fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::DefaultOn(on)).unwrap();
         assert_eq!(files(&dir), parts);
         assert_eq!(crate::dspark::default_draft_on(&m, true, on), None);
+        // That card failing to start, the run falls back to the CPU, which uses the draft:
+        // the load fetches again for where it decodes ([`Fetch::after_start`]), and the draft
+        // the first fetch left out is there for that run.
+        let fell_back = root.join("fell-back");
+        let m2 = fetch_gguf(repo, "AD-X", &fell_back, &list, &none, Fetch::DefaultOn(on)).unwrap();
+        assert_eq!(Fetch::DefaultOn(on).after_start(on), None);
+        let again = Fetch::DefaultOn(on).after_start(Decodes::CPU).unwrap();
+        assert_eq!(crate::dspark::default_draft_on(&m2, true, Decodes::CPU), None);
+        assert_eq!(fetch_gguf(repo, "AD-X", &fell_back, &list, &none, again).unwrap(), m2);
+        assert_eq!(files(&fell_back), [parts[0], parts[1], "Tiny-DSpark.gguf"]);
+        assert_eq!(
+            crate::dspark::default_draft_on(&m2, true, Decodes::CPU),
+            Some(fell_back.join("Tiny-DSpark.gguf"))
+        );
         // Asked for (`draft=auto`), it is fetched there too; the load still uses none unasked.
         fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::Any).unwrap();
         assert_eq!(files(&dir), [parts[0], parts[1], "Tiny-DSpark.gguf"]);

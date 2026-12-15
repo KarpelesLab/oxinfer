@@ -2343,6 +2343,7 @@ impl Engine {
             crate::gpu::set_stream_predict(Some(n));
         }
         let gpu = crate::gpu::ensure(opts.device)?;
+        refetch_draft(model, &dir, opts, fetch_draft);
         if crate::sd::is_diffusers(&dir) {
             bail!("{}: a diffusion pipeline; use oxinfer::sd::Pipeline", dir.display());
         }
@@ -5655,6 +5656,34 @@ pub fn resolve_model(spec: &str, cache_dir: Option<&Path>) -> Result<PathBuf> {
 /// along ([`resolve_model_for`] with [`crate::dspark::Fetch::Default`]).
 pub fn resolve_model_with(spec: &str, cache_dir: Option<&Path>, mmproj: &crate::pixtral::Mmproj) -> Result<PathBuf> {
     resolve_model_for(spec, cache_dir, mmproj, crate::dspark::Fetch::Default)
+}
+
+/// Once the backend has started, for a load that fetched `model` with `fetched`: when the run
+/// does not decode where the fetch expected (the expected device failed to start and the run
+/// fell back to another), fetches again for where it does
+/// ([`crate::dspark::Fetch::after_start`]), so that a draft this run uses by default and the
+/// first fetch left out is there for it. A note says what came, or that it could not come
+/// (the run then decodes without it; the load does not fail for a draft nobody asked for).
+fn refetch_draft(model: &str, dir: &Path, opts: &EngineOptions, fetched: crate::dspark::Fetch) {
+    let here = crate::dspark::Decodes::here();
+    let Some(fetch) = fetched.after_start(here) else { return };
+    let found = || crate::dspark::default_draft_on(dir, opts.fast_verify, here);
+    if found().is_some() {
+        return;
+    }
+    match resolve_model_for(model, opts.cache_dir.as_deref(), &opts.mmproj, fetch) {
+        Ok(_) => {
+            if let Some(d) = found() {
+                eprintln!(
+                    "[note: this run does not decode on the device the download expected; fetched its draft {}]",
+                    d.display()
+                );
+            }
+        }
+        Err(e) => eprintln!(
+            "[note: this run does not decode on the device the download expected, and its draft could not be fetched ({e:#}); decoding without it]"
+        ),
+    }
 }
 
 /// [`resolve_model_with`] with the model's draft choice too ([`crate::dspark::Fetch`], from

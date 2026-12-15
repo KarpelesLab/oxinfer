@@ -1332,6 +1332,18 @@ impl Fetch {
         }
     }
 
+    /// For a load that fetched with `self` and whose backend has started since, decoding as
+    /// `here` says ([`Decodes::here`]): the fetch to make again when that is not where
+    /// [`Fetch::DefaultOn`] expected it to decode (the expected device failed to start and the
+    /// run fell back to another, which may use a draft the first fetch left out). None when
+    /// the fetch stands: the expectation held, or the device decided nothing.
+    pub fn after_start(self, here: Decodes) -> Option<Fetch> {
+        match self {
+            Fetch::DefaultOn(expected) if expected != here => Some(Fetch::DefaultOn(here)),
+            _ => None,
+        }
+    }
+
     /// Where the load this fetch is for decodes, when that decides what comes along: None for
     /// [`Fetch::None`] and [`Fetch::Any`].
     pub fn decodes(self) -> Option<Decodes> {
@@ -4716,6 +4728,15 @@ mod tests {
         // A fetch that follows the run's device carries it; one that is asked for does not.
         assert_eq!(Fetch::DefaultOn(Decodes::PLAIN).decodes(), Some(Decodes::PLAIN));
         assert_eq!(Fetch::Any.decodes(), None);
+        // A load whose device is not the expected one fetches again for the one that runs.
+        assert_eq!(
+            Fetch::DefaultOn(Decodes::PLAIN).after_start(Decodes::CPU),
+            Some(Fetch::DefaultOn(Decodes::CPU))
+        );
+        assert_eq!(Fetch::DefaultOn(Decodes::CPU).after_start(Decodes::CPU), None);
+        for f in [Fetch::None, Fetch::Any, Fetch::Default] {
+            assert_eq!(f.after_start(Decodes::CPU), None);
+        }
         assert_eq!(Fetch::None.decodes(), None);
         let cpu = crate::platform::DevicePref::Cpu;
         assert_eq!(Fetch::for_load(Some("auto"), false, cpu), Fetch::Any);
