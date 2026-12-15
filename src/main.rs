@@ -158,6 +158,10 @@ struct Args {
     max_soft_tokens: usize,
     cache_dir: Option<PathBuf>,
     download_only: bool,
+    /// `--verify`: check the model's cached files against the hub's hashes and exit.
+    verify: bool,
+    /// `--refetch`: `--verify`, and fetch the wrong files again.
+    refetch: bool,
     save_quantized: Option<PathBuf>,
     // Image generation (diffusers folders).
     output: Option<PathBuf>,
@@ -489,6 +493,10 @@ fn usage() -> ! {
          \x20 --offline            with any command: ask no hub, repo ids load from the cache or fail\n\
          \x20                      (also HF_HUB_OFFLINE=1)\n\
          \x20 --download-only      fetch the model (and drafter) and exit\n\
+         \x20 --verify             check the cached files of --model (org/repo, org/repo:QUANT or\n\
+         \x20                      org/repo/FILE) against the hub's hashes and exit; fails when one\n\
+         \x20                      is wrong, downloads and removes nothing\n\
+         \x20 --refetch            --verify, and fetch the wrong files again\n\
          \x20 --save-quantized DIR write a checkpoint with the weights already quantized to --quant (loads\n\
          \x20                      zero-copy with no quantization pass; for browsers, mmap); Qwen keeps\n\
          \x20                      its vision tower (bf16), Gemma's towers are left out\n\
@@ -914,6 +922,8 @@ fn parse_args() -> Result<Args> {
         max_soft_tokens: 0,
         cache_dir: None,
         download_only: false,
+        verify: false,
+        refetch: false,
         save_quantized: None,
         output: None,
         steps: None,
@@ -1202,6 +1212,8 @@ fn parse_args() -> Result<Args> {
             "--max-soft-tokens" => a.max_soft_tokens = val()?.parse()?,
             "--cache-dir" => a.cache_dir = Some(PathBuf::from(val()?)),
             "--download-only" => a.download_only = true,
+            "--verify" => a.verify = true,
+            "--refetch" => a.refetch = true,
             "--save-quantized" => {
                 a.save_quantized = Some(PathBuf::from(val()?));
                 a.mmap = true;
@@ -1825,6 +1837,63 @@ fn is_global_flag(arg: &str) -> bool {
 }
 
 fn main() -> Result<()> {
+    let done = cli();
+    // A load that failed on a cached file whose content was never checked: how to check it.
+    #[cfg(feature = "hf")]
+    if let Err(e) = &done
+        && let Some(hint) = oxinfer::hf::damage_hint(&format!("{e:#}"))
+    {
+        eprintln!("note: {hint}");
+    }
+    done
+}
+
+/// `--verify` / `--refetch`: the model's files in the cache against the hub's hashes
+/// ([`oxinfer::hf::verify`]). Fails when a file is not the one the hub lists.
+fn run_verify(args: &Args) -> Result<()> {
+    let spec = args.model.to_string_lossy();
+    if spec.is_empty() {
+        bail!("--verify needs --model org/repo, org/repo:QUANT or org/repo/FILE");
+    }
+    #[cfg(not(feature = "hf"))]
+    bail!("--verify needs a build with the hf feature");
+    #[cfg(feature = "hf")]
+    {
+        use oxinfer::hf::Checked;
+        let v = oxinfer::hf::verify(&spec, args.cache_dir.as_deref(), args.refetch)?;
+        let n = |s| v.count(s);
+        let mut parts = vec![format!(
+            "{} verified",
+            n(Checked::Ok) + n(Checked::Recorded) + n(Checked::Refetched)
+        )];
+        for (count, what) in [
+            (n(Checked::Refetched), "of them fetched again"),
+            (n(Checked::NoHash), "without a hash to check against"),
+            (n(Checked::Missing), "not in the cache"),
+            (n(Checked::Wrong), "WRONG"),
+        ] {
+            if count > 0 {
+                parts.push(format!("{count} {what}"));
+            }
+        }
+        eprintln!("[{spec}: {} files, {}]", v.files.len(), parts.join(", "));
+        if n(Checked::Wrong) > 0 {
+            bail!(
+                "{} of the cached files of {spec} {} not what the hub lists{}",
+                n(Checked::Wrong),
+                if n(Checked::Wrong) == 1 { "is" } else { "are" },
+                if args.refetch {
+                    ""
+                } else {
+                    "; --refetch in place of --verify fetches them again"
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
+fn cli() -> Result<()> {
     // What an earlier update could not delete (Windows: the program was running).
     #[cfg(feature = "update")]
     oxinfer::update::remove_previous();
@@ -1930,6 +1999,9 @@ fn main() -> Result<()> {
     }
     if args.check_update || args.update {
         return run_update(&args);
+    }
+    if args.verify || args.refetch {
+        return run_verify(&args);
     }
     // Only explicitly requested persistence imposes session-mode restrictions. Keep an
     // explicit opt-out through dispatch so ordinary generation cannot turn it back on.

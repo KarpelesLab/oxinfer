@@ -947,6 +947,11 @@ mod concurrent_downloads {
         /// read to the end on a thread, which sends each line that contains `mark` and, at the
         /// end, the whole log.
         fn download(&self, root: &Path, mark: &'static str) -> (Child, mpsc::Receiver<String>) {
+            self.oxinfer(root, &["--download-only", "--model", "org/pair"], mark)
+        }
+
+        /// `oxinfer ARGS` against this hub with the cache in `root`, as [`Hub::download`].
+        fn oxinfer(&self, root: &Path, args: &[&str], mark: &'static str) -> (Child, mpsc::Receiver<String>) {
             let mut child = Command::new(env!("CARGO_BIN_EXE_oxinfer"))
                 .current_dir(root)
                 .env("HF_ENDPOINT", format!("http://{}", self.at))
@@ -958,7 +963,8 @@ mod concurrent_downloads {
                 .env_remove("HF_HUB_OFFLINE")
                 .env_remove("OXINFER_OFFLINE")
                 .env_remove("OXINFER_CACHE")
-                .args(["--download-only", "--model", "org/pair", "--cache-dir", "cache"])
+                .args(args)
+                .args(["--cache-dir", "cache"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -1014,6 +1020,54 @@ mod concurrent_downloads {
         let at = root.join("cache").join("org--pair");
         assert!(std::fs::read(at.join("model.safetensors")).unwrap() == *hub.weights);
         assert!(!at.join("model.safetensors.rsurlpart").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `--verify` on what a download left: verified already. On a file of the right size that
+    /// holds zeros, as two downloads at once used to leave: it fails and touches nothing, a load
+    /// refuses the file and names the command, and `--refetch` puts the right file there.
+    #[test]
+    fn verify_and_refetch_a_file_of_zeros() {
+        let root = temp("verify");
+        let hub = Hub::start();
+        hub.open();
+        let run = |args: &[&str], success: bool| {
+            let (mut p, log) = hub.oxinfer(&root, args, WAITING);
+            let log = whole(log);
+            assert_eq!(p.wait().unwrap().success(), success, "{args:?}: {log}");
+            log
+        };
+        run(&["--download-only", "--model", "org/pair"], true);
+        let log = run(&["--verify", "--model", "org/pair"], true);
+        assert!(
+            log.contains("model.safetensors") && log.contains("sha256 verified earlier"),
+            "{log}"
+        );
+        assert!(log.contains("2 files, 1 verified, 1 without a hash to check against"), "{log}");
+        let at = root.join("cache").join("org--pair").join("model.safetensors");
+        std::fs::write(&at, vec![0u8; hub.weights.len()]).unwrap();
+        // (Two writes within a tick of the clock leave one modification time.)
+        let f = std::fs::File::options().write(true).open(&at).unwrap();
+        f.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000))
+            .unwrap();
+        drop(f);
+        let log = run(&["--download-only", "--model", "org/pair"], false);
+        assert!(
+            log.contains("zeros") && log.contains("--model org/pair/model.safetensors --verify"),
+            "{log}"
+        );
+        let log = run(&["--verify", "--model", "org/pair"], false);
+        assert!(log.contains("WRONG") && log.contains("--refetch"), "{log}");
+        assert!(std::fs::read(&at).unwrap().iter().all(|b| *b == 0));
+        assert_eq!(hub.gets(), 1);
+        let log = run(&["--refetch", "--model", "org/pair/model.safetensors"], true);
+        assert!(log.contains("refetched") && log.contains("1 of them fetched again"), "{log}");
+        assert!(std::fs::read(&at).unwrap() == *hub.weights);
+        assert_eq!(hub.gets(), 2);
+        run(&["--verify", "--model", "org/pair"], true);
+        run(&["--download-only", "--model", "org/pair"], true);
+        assert_eq!(hub.gets(), 2);
+        assert!(!run(&["--verify"], false).contains("panicked"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
