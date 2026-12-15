@@ -3156,6 +3156,37 @@ impl InkMetal {
         e.dispatch((ch.div_ceil(256), t), 256);
     }
 
+    /// The LM head and its cap over the `rows` final-normed rows at arena offset `x` (at most
+    /// [`MAX_T`]: what the arenas' logit rows hold), into the arena's capped logits from its first
+    /// row; with `amax` the partial results its pick reads.
+    fn enc_head(&self, e: &Pe, c: &Cx, x: usize, rows: usize, amax: Option<Pick>) {
+        let b = c.b;
+        assert!(rows <= MAX_T, "the head of {rows} rows");
+        if !self.skip(SK_HEAD) {
+            self.mv(e, c, &self.lm_head, x, b.logits, rows, MvMode::Store);
+        }
+        e.barrier();
+        let samp = amax.and_then(|a| a.samp);
+        let pen = samp.map_or(1.0, |s| s.pen);
+        let seen = if pen != 1.0 { b.seen as u32 } else { u32::MAX };
+        let p = CapP {
+            v: self.vocab as u32,
+            u: self.unpadded as u32,
+            x: b.logits as u32,
+            out: b.capped as u32,
+            cap: self.caps.2,
+            am: amax.map_or(0, |_| b.amp as u32),
+            inv_t: samp.map_or(0.0, |s| s.inv_t),
+            seen,
+            pen: if pen != 1.0 { pen } else { 0.0 },
+            ..Default::default()
+        };
+        e.pipe(self.p.softcap);
+        e.buf(c.a, 0, 0);
+        e.bytes(&p, 1);
+        e.dispatch((self.unpadded.div_ceil(256), rows), 256);
+    }
+
     /// The final mix, and the LM head with its cap over the last `head_rows` tokens; with `amax`
     /// (one row), the argmax of the capped logits into the token slot there.
     fn enc_final(&self, e: &Pe, c: &Cx, t: usize, capture: &[usize], head_rows: usize, amax: Option<Pick>) {
@@ -3178,37 +3209,13 @@ impl InkMetal {
         }
         if head_rows > 0 {
             e.barrier();
-            if !self.skip(SK_HEAD) {
-                self.mv(
-                    e,
-                    c,
-                    &self.lm_head,
-                    b.hidden + (t - head_rows) * h,
-                    b.logits,
-                    head_rows,
-                    MvMode::Store,
-                );
-            }
-            e.barrier();
+            self.enc_head(e, c, b.hidden + (t - head_rows) * h, head_rows, amax);
             let samp = amax.and_then(|a| a.samp);
-            let pen = samp.map_or(1.0, |s| s.pen);
-            let seen = if pen != 1.0 { b.seen as u32 } else { u32::MAX };
-            let p = CapP {
-                v: self.vocab as u32,
-                u: self.unpadded as u32,
-                x: b.logits as u32,
-                out: b.capped as u32,
-                cap: self.caps.2,
-                am: amax.map_or(0, |_| b.amp as u32),
-                inv_t: samp.map_or(0.0, |s| s.inv_t),
-                seen,
-                pen: if pen != 1.0 { pen } else { 0.0 },
-                ..Default::default()
+            let seen = if samp.is_some_and(|s| s.pen != 1.0) {
+                b.seen as u32
+            } else {
+                u32::MAX
             };
-            e.pipe(self.p.softcap);
-            e.buf(c.a, 0, 0);
-            e.bytes(&p, 1);
-            e.dispatch((self.unpadded.div_ceil(256), head_rows), 256);
             if let Some(pk) = amax {
                 e.barrier();
                 let n = self.unpadded.div_ceil(256) as u32;
@@ -4927,13 +4934,21 @@ impl DevEngine for InkMetal {
             f.resize(t * nf * h, 0.0);
         }
         let head = want.logits.as_ref().map_or(0, |l| l.1.min(t));
+        if let Some((l, _)) = &mut want.logits {
+            l.clear();
+        }
+        let indirect = if self.be.residency.is_some() { &[][..] } else { &self.indirect[..] };
         // Pieces of at most the arena's tokens.
         let mut t0 = 0;
         while t0 < t {
             let n = (t - t0).min(arena.b.tm);
             let pos = pos0 + t0;
-            let last = t0 + n == t;
-            let head_rows = if last { head.min(n) } else { 0 };
+            // The piece's rows among the pass's last `head`. Its own pass computes the logits of
+            // up to `MAX_T` rows (the arena's logit rows: a prompt wants its last token's, a
+            // verification pass of the decode kernels all of them); a longer pass leaves more to
+            // passes of the head alone, after.
+            let rows = (t0 + n).saturating_sub(t0.max(t - head));
+            let head_rows = if rows > MAX_T { 0 } else { rows };
             unsafe { std::ptr::copy_nonoverlapping(x[t0 * h..].as_ptr(), base.add(c.b.x), n * h) };
             let ok = if n > MAX_T {
                 self.run_prefill(&c, n, pos, dev, capture, head_rows)
@@ -4944,7 +4959,6 @@ impl DevEngine for InkMetal {
                 let parts: Vec<std::ops::Range<usize>> = std::iter::once(0..2.min(steps))
                     .chain((2..steps).step_by(8).map(|s| s..(s + 8).min(steps)))
                     .collect();
-                let indirect = if self.be.residency.is_some() { &[][..] } else { &self.indirect[..] };
                 if profile_every() > 0 {
                     self.run_profiled(&c, n, pos, dev, capture, head_rows, indirect)
                 } else {
@@ -4974,9 +4988,25 @@ impl DevEngine for InkMetal {
                     let src = std::slice::from_raw_parts(base.add(c.b.cap), n * nf * h);
                     f[t0 * nf * h..(t0 + n) * nf * h].copy_from_slice(src);
                 }
-                if last && let Some((l, _)) = &mut want.logits {
-                    l.clear();
+                if let Some((l, _)) = &mut want.logits {
                     l.extend_from_slice(std::slice::from_raw_parts(base.add(c.b.capped), head_rows * self.unpadded));
+                }
+            }
+            if rows > head_rows
+                && let Some((l, _)) = &mut want.logits
+            {
+                for r0 in (n - rows..n).step_by(MAX_T) {
+                    let nr = (n - r0).min(MAX_T);
+                    let (ok, _) = run_concurrent(self.be, &self.f, std::slice::from_ref(&(0..1)), |e, _| {
+                        let e = &Pe::new(e, None);
+                        e.use_resources(indirect);
+                        self.enc_head(e, &c, c.b.hidden + r0 * h, nr, None);
+                    });
+                    if !ok {
+                        panic!("Metal: an Inkling-2 pass failed (OXINFER_GPU_PLAN_DEBUG=1 says why)");
+                    }
+                    // SAFETY: the head's pass has completed; the arena holds `MAX_T` capped rows.
+                    l.extend_from_slice(unsafe { std::slice::from_raw_parts(base.add(c.b.capped), nr * self.unpadded) });
                 }
             }
             t0 += n;
