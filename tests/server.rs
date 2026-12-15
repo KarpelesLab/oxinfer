@@ -1918,16 +1918,48 @@ fn deepseek41_tool_results_with_images() {
     assert_eq!(with, text + 2 + 17);
     let (alone, _) = tokens(openai("ds", json!([url(24, 16)])));
     assert_eq!(alone, with - "A chart:".len() as u64 - 2);
-    // The order of the blocks is the prompt's: another reply with the image first.
-    let (first, _) = tokens(openai("ds", json!([url(24, 16), {"type": "text", "text": "A chart:"}])));
-    assert_eq!(first, with);
-    let long = json!({"type": "text", "text": "A chart, as asked:"});
-    assert_ne!(
-        tokens(openai("ds", json!([url(24, 16), long]))).1,
-        tokens(openai("ds", json!([long, url(24, 16)]))).1,
-        "the reply does not depend on where the picture is"
-    );
-    // The Anthropic API: the same prompt and reply.
+    // The order of the blocks is the prompt's (`return_token_ids`: the tokens that were fed).
+    // The result is `<tool_result>` and its blocks joined by a blank line: the text's bytes
+    // and the image's span, the placeholder at its 17 positions.
+    let image = oxinfer::deepseek4::tiny::IMAGE_TOKEN as u64;
+    let bytes = |s: &str| s.bytes().map(u64::from).collect::<Vec<u64>>();
+    let span = vec![image; 17];
+    let result = |blocks: &[&[u64]]| {
+        [
+            &bytes("<tool_result>")[..],
+            &blocks.join(&bytes("\n\n")[..]),
+            &bytes("</tool_result>"),
+        ]
+        .concat()
+    };
+    let text_first = result(&[&bytes("A chart:"), &span]);
+    let image_first = result(&[&span, &bytes("A chart:")]);
+    let has = |ids: &[u64], part: &[u64]| ids.windows(part.len()).any(|w| w == part);
+    let prompt_ids = |v: &Value| -> Vec<u64> {
+        let ids = v["prompt_token_ids"].as_array().unwrap_or_else(|| panic!("no prompt ids in {v}"));
+        ids.iter().map(|t| t.as_u64().unwrap()).collect()
+    };
+    let openai_ids = |result: Value| {
+        let messages = json!([{"role": "user", "content": "Chart?"}, call, {"role": "tool", "tool_call_id": "c1", "content": result}]);
+        let (st, v) = post(
+            "/v1/chat/completions",
+            &json!({"model": "ds", "messages": messages, "tools": tools, "temperature": 0, "max_tokens": 2, "return_token_ids": true}),
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["choices"][0]["token_ids"].as_array().map(Vec::len), Some(2), "{v}");
+        let ids = prompt_ids(&v);
+        assert_eq!(ids.len() as u64, v["usage"]["prompt_tokens"].as_u64().unwrap());
+        ids
+    };
+    let a = openai_ids(json!([{"type": "text", "text": "A chart:"}, url(24, 16)]));
+    assert_eq!(a.len() as u64, with);
+    assert!(has(&a, &text_first) && !has(&a, &image_first), "{a:?}");
+    let b = openai_ids(json!([url(24, 16), {"type": "text", "text": "A chart:"}]));
+    assert_eq!(b.len() as u64, with);
+    assert!(has(&b, &image_first) && !has(&b, &text_first), "{b:?}");
+    // (Without the field the response has no ids.)
+    assert!(openai("ds", json!("A chart:")).1.get("prompt_token_ids").is_none());
+    // The Anthropic API: the same prompt and reply, and the same ids in either order.
     let block = |w: usize, h: usize| json!({"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": b64_encode(&bmp(w, h, 3))}});
     let body = |model: &str, result: Value| {
         json!({"model": model, "max_tokens": 12, "temperature": 0,
@@ -1950,6 +1982,16 @@ fn deepseek41_tool_results_with_images() {
         reply["content"].as_str().unwrap_or_default(),
         "{m}"
     );
+    let anthropic_ids = |result: Value| {
+        let mut req = body("ds", result);
+        req["return_token_ids"] = json!(true);
+        let (st, m) = post("/v1/messages", &req);
+        assert_eq!(st, 200, "{m}");
+        assert_eq!(m["token_ids"].as_array().map(Vec::len), Some(12), "{m}");
+        prompt_ids(&m)
+    };
+    assert_eq!(anthropic_ids(json!([{"type": "text", "text": "A chart:"}, block(24, 16)])), a);
+    assert_eq!(anthropic_ids(json!([block(24, 16), {"type": "text", "text": "A chart:"}])), b);
 
     // `count_tokens`: the prompt's own count, for images of several sizes, in a user message
     // and in a tool result (counted from their sizes: the tower is not run).

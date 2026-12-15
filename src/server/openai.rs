@@ -89,6 +89,11 @@ struct ChatRequest {
     /// `chat_template_kwargs`): the reasoning sent back with every past reply stays in the
     /// prompt ([`ChatConfig::keep_reasoning`]).
     keep_reasoning: bool,
+    /// `return_token_ids` (an extension, vLLM's name): a response that is not streamed also
+    /// carries the tokens of the prompt the model was fed (`prompt_token_ids`: the rendered
+    /// conversation, an attachment's positions as its placeholder token) and of the reply
+    /// (`token_ids`).
+    return_token_ids: bool,
     /// `think` is only the `"minimal"` of `reasoning_effort`: little reasoning for a format
     /// that writes an effort, none for the others.
     minimal: bool,
@@ -565,6 +570,7 @@ impl ChatRequest {
             think,
             effort,
             keep_reasoning,
+            return_token_ids: boolean(v, "return_token_ids")?.unwrap_or(false),
             minimal,
             namespaced,
             params: Gen::parse(v, 8)?,
@@ -795,6 +801,9 @@ struct Choice {
     completion_tokens: usize,
     /// Characters of `text` that were generated (completions: the rest is the echoed prompt).
     generated_chars: usize,
+    /// With `return_token_ids`: the tokens of the prompt that was fed (what the cache held of
+    /// it included) and of the reply.
+    token_ids: Option<(Vec<u32>, Vec<u32>)>,
 }
 
 fn finish_reason(r: &Reply, stopped: bool) -> &'static str {
@@ -1080,6 +1089,10 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
             cached_tokens: reply.stats.cached_tokens,
             completion_tokens: reply.stats.generated_tokens,
             generated_chars: 0,
+            token_ids: req.return_token_ids.then(|| {
+                let n = reply.stats.prompt_tokens + reply.stats.cached_tokens;
+                (engine.session_tokens().get(..n).unwrap_or_default().to_vec(), reply.tokens.clone())
+            }),
         });
     }
     session.remember(&messages);
@@ -1224,21 +1237,27 @@ pub(super) fn chat(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRe
             if !c.tool_calls.is_empty() {
                 msg["tool_calls"] = tool_calls_json(api, &c.tool_calls, false, &req.namespaced);
             }
-            json!({ "index": i, "message": msg, "logprobs": c.logprobs.as_deref().map(LogEntry::chat), "finish_reason": c.finish })
+            let mut choice =
+                json!({ "index": i, "message": msg, "logprobs": c.logprobs.as_deref().map(LogEntry::chat), "finish_reason": c.finish });
+            if let Some((_, reply)) = &c.token_ids {
+                choice["token_ids"] = json!(reply);
+            }
+            choice
         })
         .collect();
-    Ok(Output::Full(ApiResponse::json(
-        200,
-        &json!({
-            "id": id,
-            "object": "chat.completion",
-            "created": created,
-            "model": req.name,
-            "choices": list,
-            "usage": usage(&choices),
-            "system_fingerprint": null,
-        }),
-    )))
+    let mut body = json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": created,
+        "model": req.name,
+        "choices": list,
+        "usage": usage(&choices),
+        "system_fingerprint": null,
+    });
+    if let Some((prompt, _)) = choices.first().and_then(|c| c.token_ids.as_ref()) {
+        body["prompt_token_ids"] = json!(prompt);
+    }
+    Ok(Output::Full(ApiResponse::json(200, &body)))
 }
 
 fn sse(sink: Sink, v: &Value) -> bool {
@@ -1524,6 +1543,7 @@ fn anthropic_to_openai(v: &Value, signer: Option<&super::sign::ThinkingSigner>) 
         // (Extensions, as the chat endpoint takes them.)
         ("drop_thinking", "drop_thinking"),
         ("response_format", "response_format"),
+        ("return_token_ids", "return_token_ids"),
     ] {
         if let Some(x) = v.get(from).filter(|x| !x.is_null()) {
             out[to] = x.clone();
@@ -1668,24 +1688,25 @@ fn messages_inner(api: &Arc<Api>, body: &Value, session: Option<&str>) -> ApiRes
         content
             .push(json!({ "type": "tool_use", "id": anthropic_tool_id(api), "name": t.name, "input": Value::Object(t.arguments.clone()) }));
     }
-    Ok(Output::Full(ApiResponse::json(
-        200,
-        &json!({
-            "id": id,
-            "type": "message",
-            "role": "assistant",
-            "model": req.name,
-            "content": content,
-            "stop_reason": anthropic_stop(c),
-            "stop_sequence": c.stop_sequence,
-            "usage": {
-                "input_tokens": c.prompt_tokens - c.cached_tokens,
-                "cache_read_input_tokens": c.cached_tokens,
-                "cache_creation_input_tokens": 0,
-                "output_tokens": c.completion_tokens,
-            },
-        }),
-    )))
+    let mut body = json!({
+        "id": id,
+        "type": "message",
+        "role": "assistant",
+        "model": req.name,
+        "content": content,
+        "stop_reason": anthropic_stop(c),
+        "stop_sequence": c.stop_sequence,
+        "usage": {
+            "input_tokens": c.prompt_tokens - c.cached_tokens,
+            "cache_read_input_tokens": c.cached_tokens,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": c.completion_tokens,
+        },
+    });
+    if let Some((prompt, reply)) = &c.token_ids {
+        (body["prompt_token_ids"], body["token_ids"]) = (json!(prompt), json!(reply));
+    }
+    Ok(Output::Full(ApiResponse::json(200, &body)))
 }
 
 fn event(sink: Sink, name: &str, v: &Value) -> bool {
@@ -2157,6 +2178,7 @@ impl Completion {
                     prompt_tokens: reply.stats.prompt_tokens + reply.stats.cached_tokens,
                     cached_tokens: reply.stats.cached_tokens,
                     completion_tokens: reply.stats.generated_tokens,
+                    token_ids: None,
                 });
             }
         }
@@ -2892,6 +2914,7 @@ mod tests {
             cached_tokens: 0,
             completion_tokens: 0,
             generated_chars: 0,
+            token_ids: None,
         };
         assert_eq!(anthropic_stop(&choice("tool_calls", None)), "tool_use");
         assert_eq!(anthropic_stop(&choice("length", None)), "max_tokens");

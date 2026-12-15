@@ -224,7 +224,7 @@ thinking on, `disabled`: off, absent: the model's default); `max_tokens` (requir
 Anthropic), `temperature`, `top_p`, `top_k`, `stop_sequences`. Consecutive messages of one role
 are one turn, as with Anthropic. Extensions for DeepSeek V4 / V4.1, passed on to the chat
 request as they are: messages of role `latest_reminder`, a message's `task`, `drop_thinking`
-and `response_format` (see the chat endpoint above). `cache_control` marks (on any block, the system prompt or the
+and `response_format` (see the chat endpoint above), and `return_token_ids` (below). `cache_control` marks (on any block, the system prompt or the
 tools), `metadata`, the `anthropic-beta` and `anthropic-version` headers and the `?beta=true`
 query are accepted and ignored (the server's own cache reuse applies). The reply has
 `thinking`, `text` and `tool_use` content blocks, `stop_reason` `end_turn`, `max_tokens`,
@@ -236,6 +236,14 @@ closing `signature_delta`, `text_delta`, and `input_json_delta` with a tool call
 reads the prompt. Errors have Anthropic's shape (`{"type": "error", "error": {"type",
 "message"}}`), a missing key or a malformed body included. The key may come as `x-api-key` as
 well as `Authorization: Bearer`.
+
+`"return_token_ids": true` (an extension of both chat APIs, vLLM's name) adds to a response
+that is not streamed the tokens the model was fed and wrote: `prompt_token_ids`, the rendered
+conversation as the model read it (the part the cache held included, so as many as
+`prompt_tokens`; an image's positions hold its placeholder token), and the reply's `token_ids`
+(in each choice of `/v1/chat/completions`, at the top level of `/v1/messages`). It shows what a
+request became: `tests/server.rs` (`deepseek41_tool_results_with_images`) reads there that a
+tool result's text and image stand in the order they were sent, through both APIs.
 
 Thinking blocks carry a `signature`: an HMAC-SHA256 of the thinking text under the server's key
 (`--thinking-key KEY`, key `thinking_key`; by default a random key per start). Clients such as
