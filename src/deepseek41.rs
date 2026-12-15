@@ -1062,5 +1062,17 @@ pub(super) mod tests {
         assert_eq!(eng[67], -1);
         assert!(eng[66] >= 0 && eng[68] >= 0);
         assert!(diff(&img, &base[..v]) > 20.0 * tol);
+        // The pass a DSpark draft's prefill runs takes the image rows too (it dropped them: a
+        // picture was plain image tokens to a model with a draft).
+        let mut sess = m.new_session();
+        let mut feats = Vec::new();
+        let layers = [m.cfg.num_hidden_layers];
+        let hs = crate::dspark::Target::forward_feats(&m, &mut sess, &ids, &[(67, &row)], &layers, &mut feats);
+        assert_eq!(feats.len(), ids.len() * h);
+        assert_eq!(
+            diff(&m.logits(&hs[hs.len() - h..], 1), &img),
+            0.0,
+            "the draft's prefill pass with an image"
+        );
     }
 }
