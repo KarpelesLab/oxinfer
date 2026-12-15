@@ -2149,6 +2149,7 @@ pub(crate) fn moe_forward(
         .map(|(i, (lg, &tk))| route(c, m, lg, tk, image.get(i).copied().unwrap_or(false)))
         .collect();
     drop(ph);
+    route_trace(c, m, &logits, &routes);
     if let Some(keep) = keep.filter(|_| t > STREAM_KEEP_TAIL) {
         let mut ids: Vec<usize> = Vec::new();
         for r in routes.iter().rev().take(STREAM_KEEP_TAIL) {
@@ -2162,6 +2163,46 @@ pub(crate) fn moe_forward(
     }
     let _p = prof::phase(10, "experts");
     m.experts.forward(x, t, h, &routes, y, need, hook, Some(&shared));
+}
+
+/// Debug (`OXINFER_DS4_ROUTE_TRACE=FILE`): appends a line per MoE block run on the CPU, for each
+/// token of the pass (separated by `|`) its experts and the margin of the choice, the selection
+/// score of the last expert taken less that of the best one left out (V4.1's scoring, text
+/// positions). To replay a run against an expert cache policy, and to find where two runs of
+/// the same tokens route differently: a choice with a margin near 0 turns on the rounding of
+/// the pass, and the token's output with it.
+fn route_trace(c: &DeepSeek4Config, m: &Moe, logits: &[f32], routes: &[Vec<(usize, f32)>]) {
+    use std::io::Write;
+    static F: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    let f = F.get_or_init(|| {
+        let p = std::env::var_os("OXINFER_DS4_ROUTE_TRACE")?;
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(p).ok()?;
+        Some(std::sync::Mutex::new(std::io::BufWriter::new(f)))
+    });
+    let Some(f) = f else { return };
+    let ne = c.n_routed_experts;
+    let bias = match &m.pick {
+        Pick::Score(b) => b.as_deref(),
+        Pick::Hash(_) => None,
+    };
+    let mut f = f.lock().unwrap();
+    for (i, r) in routes.iter().enumerate() {
+        let _ = write!(f, "{}", if i > 0 { " |" } else { "" });
+        for e in r {
+            let _ = write!(f, " {}", e.0);
+        }
+        let mut sel: Vec<f32> = logits[i * ne..(i + 1) * ne]
+            .iter()
+            .enumerate()
+            .map(|(e, &v)| if v > 20.0 { v } else { v.exp().ln_1p() }.sqrt() + bias.map_or(0.0, |b| b[e]))
+            .collect();
+        sel.sort_by(|a, b| b.total_cmp(a));
+        if let (Some(a), Some(b)) = (sel.get(r.len().wrapping_sub(1)), sel.get(r.len())) {
+            let _ = write!(f, " m{:.5}", a - b);
+        }
+    }
+    let _ = writeln!(f);
+    let _ = f.flush();
 }
 
 /// The DSpark draft of DeepSeek V4 (the `mtp.*` stages of deepseek-ai/DeepSeek-V4-Flash-DSpark)

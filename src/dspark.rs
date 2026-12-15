@@ -1018,7 +1018,12 @@ pub const DS4_DRAFT_MIN_CACHED: f64 = 0.5;
 /// still saves on the dense weights, which it reads once per pass, the GPU path does not.
 /// DeepSeek-V4.1-Flash-1214 AD-MXFP4 on a 96 GB M3 Ultra (22% of the experts cached, 0.57 GB
 /// read per token; docs/deepseek-v4.md): Metal 5.5-6.3 tok/s plain and 4.7-4.8 with the
-/// draft, CPU 5.5-5.6 and 5.8.
+/// draft, CPU 5.5-5.6 and 5.8. The share is the plan's, known at load, and not the share of a
+/// step's experts found in the cache while decoding: on that machine the draft gains only where
+/// nothing is read (43.4-43.7 against 38.8-38.9 tok/s on text that repeats one word, every
+/// expert found), ties at 97% found (16.8 and 16.6-16.9) and loses at the 83-90% of ordinary
+/// text (7.2-7.3 against 7.5-7.6, 6.3-6.8 against 7.6-7.8 over a long reply), which a part
+/// cache of 22% does not leave.
 pub fn ds4_default_draft_pays(plan: Option<&crate::stream::StreamPlan>, gpu_decode: bool) -> bool {
     !gpu_decode || plan.is_none_or(|p| p.part_cache_share() >= DS4_DRAFT_MIN_CACHED)
 }

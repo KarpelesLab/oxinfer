@@ -274,16 +274,43 @@ also reads the dense weights once per pass, which the GPU stream does not.
 So the draft nobody asked for is left out when the target streams, its part cache holds less
 than half of its routed experts and decoding runs on the GPU (`dspark::ds4_default_draft_pays`;
 the CLI says so in a note, and so does the engine's load, the server's and the C API's, on
-standard error): the Metal default is then the plain 5.5-6.3 tok/s. `--draft auto`
+standard error): the Metal default is then the plain 5.5-6.3 tok/s (7.5-7.6 since the steps read while
+they run, below). `--draft auto`
 (engine `draft=auto`) still drafts, and the CPU path (`--device cpu`, `--stream-gpu off`) keeps
-the draft; checked on each of the four. Not measured: a machine
-whose part cache holds most of the experts (there the rule keeps the draft). The engine's load
+the draft; checked on each of the four. The engine's load
 is tested on a tiny V4.1 model with a draft beside it
 (`engine::tests::deepseek41_default_draft_follows_the_part_cache`: left at 22% and 49% cached,
 used at 50% and above, with `draft=auto`, in memory and on the CPU), the gate's two inputs given
 by a test hook: the library's tests load on the CPU, and a tiny checkpoint's weights are copies
 in memory, so its streamer has no expert to read on demand. The server has no field that tells
 whether a model drafts (`ModelInfo::speculative` is the library's), so nothing is tested there.
+
+The other side of the rule, on the same machine after the Metal steps learned to read while
+they run (which raised the plain speed): what the draft gives as the share of a step's experts
+found in the part cache rises. That share cannot be set here (the part cache holds 22% of the
+experts whatever the text), so the text was chosen: 128 greedy tokens without the system
+prompt, plain and `--draft auto` interleaved after a warm-up run, three rounds (two for the
+long reply), the same text from both every time. The first drafted run of each set also loads
+the draft (4.6, 15.5 and 31.5 tok/s in the three sets where that showed).
+
+| prompt | experts found in the part cache, plain / drafted | drafts accepted | plain, tok/s | with the draft, tok/s |
+|---|---|---|---|---|
+| "Write the word hello 120 times ..." | 100% / 100% | 94 of 94 | 34.0 / 38.9 / 38.8 | 43.4 / 43.7 |
+| "Count from 1 to 60, one number per line ..." | 96.6-96.8% / 93.4-93.6% | 90 of 90 | 16.9 / 16.6 / 16.8 | 16.8 / 16.8 |
+| "Why is the sky blue?", 48 tokens | 87.0-87.6% / 84.6% | 24 of 29 | 8.5 / 8.8 / 8.6 | 8.5 / 8.6 |
+| the same, 128 tokens | 85.7% / 82.6% | 65 of 75 | 7.5 / 7.5 / 7.6 | 7.2 / 7.3 / 7.2 |
+| the same, to its end (314 tokens) | 86.9% / 82.8% | 168 of 204 | 7.6 / 7.8 | 6.3 / 6.8 |
+
+So the draft pays where no step waits for storage (+12% with every expert cached and every
+draft accepted), breaks even near 97% found with every draft accepted, and loses below, more
+the longer the reply. A verification pass finds a smaller share of its experts than plain
+steps do (its tokens' experts are asked for at once, before any of them refreshed the cache).
+Ordinary text on this machine runs at 83-90% found, on the losing side, and only text that
+repeats itself reaches the other: the rule's condition (a part cache holding less than half
+of the experts) keeps deciding, at load time. Deciding from the share found while decoding
+instead would gain those 12% on repeated text and nothing else here, and was not built. Still
+not measured: a machine whose part cache holds between 22% and all of the experts (where the
+half stands unverified), and a draft's value on the first tokens after a new subject.
 
 Other cache policies would not change this: on the part requests of a 600-token Metal decode
 (163,795 requests for 8,770 distinct experts, a cache of 3,360), least-recently-used misses
@@ -821,8 +848,64 @@ then a yellow triangle with "STOP": both described, in order); and the ordered f
 the system prompt (217 tokens) Metal took 48-75 s and takes 21 s since the decode plan lets go
 of its wired experts for the pass (see prefill under
 [the model's runs](#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights)). The expert reads
-bound it. Not run: photographs, pictures of other sizes, the server and the web UI on these
-weights.
+bound it.
+
+Photographs, the same model and machine: four public-domain pictures from Wikimedia Commons,
+"Describe this picture in two or three sentences." (for the plaque: "Read the text in this
+picture and say what the object is."), `--temp 0`, with the system prompt:
+
+| picture | size, format | preprocessed to, cells, positions | prompt tokens | the reply |
+|---|---|---|---|---|
+| Earthrise (Apollo 8) | 2400x2400 JPEG | 1302x1302, 31x31, 994 | 1061 | "the iconic "Earthrise" photograph, showing the blue-and-white Earth suspended in the blackness of space above the gray, cratered surface of the Moon" |
+| the Apollo 11 lunar plaque | 873x822 JPEG | 882x826, 21x20, 442 | 513 | the four lines of the inscription word for word, the three astronauts' names and Nixon's |
+| an American bison | 2700x1761 JPEG | 1596x1050, 38x25, 977 | 1044 | "A large American bison stands in a grassy field, facing toward the camera with its head slightly lowered", its dark head and lighter hindquarters, the dry weeds around it |
+| a portrait of Lincoln | 1086x1400 PNG | 1092x1400, 26x34, 920 | 987 | "a black-and-white portrait photograph of Abraham Lincoln", his beard without a mustache, dark coat and bow tie |
+
+Right on Metal (the tower 0.9-2.3 s an image, prefill 28-33 s, the reply at 5.7-8.1 tok/s) and
+on the CPU (the tower 3.3-11.2 s, prefill 24-30 s). On the CPU they were wrong at first: every
+reply said that no picture was attached ("only a long string of repeated text"). The prefill
+pass of a model with a DSpark draft dropped the image rows, so the image positions were plain
+image tokens; the CPU path takes the draft beside the model by default, and `--draft auto` on
+Metal did the same. Fixed (`Target::forward_feats` of the model passes the rows on;
+`deepseek41::tests::tiny_model` holds the draft's prefill pass against the plain one), and
+with the draft the CPU gives the four descriptions above (drafts accepted 29 of 30, 67 of 82,
+40 of 41, 39 of 41) and Metal with `--draft auto` the plaque's and the bison's. The drawn
+pictures above were run before the CPU path took the draft by default.
+
+The server on these weights, an instance of its own on the same machine (`oxinfer serve
+--listen 127.0.0.1:PORT --no-cluster --model ds=<the AD-MXFP4 folder>`, its state directories
+elsewhere, Metal), one request at a time:
+
+- `/v1/chat/completions`, "Why is the sky blue? Answer in two sentences." at temperature 0:
+  two right sentences, 15 prompt tokens and 43 of the reply in 10.1 s. With
+  `"return_token_ids": true` the 15 `prompt_token_ids` are the ids the command line prints for
+  the same message without a system prompt (`--no-system --show-tokens`), and the reply's
+  `token_ids` are its text's, the end-of-sentence token last. The command line's reply is the
+  same but for one letter, "from the Sun" where the server wrote "from the sun" (twice
+  each, and the command line on Metal, on the CPU, with and without the draft and from the
+  build before): there the two tokens are near even, 51.905 against 51.765 on Metal steps and
+  51.435 against 51.398 on the CPU's (p 0.53 and 0.47, 0.51 and 0.49). Which rounding of the
+  server's path turns it was not looked for.
+- A second turn (the reply sent back, a new question): 72 prompt tokens, 58 of them
+  `cached_tokens`, in 9.1 s.
+- Streamed with `"reasoning_effort": "medium"` (17 sheep, 5 bought, 9 sold): 47 events, the
+  thinking in `reasoning_content` deltas ("17+5=22, -9=13"), then "13 sheep are left." as
+  content, a `stop`, and the usage chunk (53 + 45 tokens).
+- A tool round: one `get_weather` function, "What is the weather in Paris and in Tokyo right
+  now? Call the tool once for each city.": `finish_reason` `tool_calls` with two calls,
+  `{"city":"Paris"}` and `{"city":"Tokyo"}` (286 + 67 tokens, 40.8 s); with both results
+  sent back as `tool` messages the reply gives both (406 prompt tokens, 353 cached, 12.2 s).
+- Pictures: the plaque as an OpenAI `image_url` data URL (456 prompt tokens, 442 of them the
+  picture's positions as on the command line; the inscription read word for word), the bison
+  as an Anthropic `image` block (base64 JPEG; described rightly).
+- `/v1/messages/count_tokens` gives 989 for the bison request and `/v1/messages` 987
+  `input_tokens` with 2 `cache_read_input_tokens`, the same prompt; 15 and 15 for the text
+  request.
+- The draft beside the model is not used (Metal, 22% of the experts cached), and the server's
+  log says so with the command line's note; the engine made that choice without a word
+  before.
+
+Not run: the web UI on these weights, and requests in parallel.
 
 ```sh
 ./target/release/oxinfer --model AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4 \
@@ -1021,6 +1104,39 @@ page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
   floats 1.8601, Metal 1.8488, llama.cpp 1.8444). A chunk takes 32-34 s on Metal and 28-32 s
   on the CPU, 129-133 s with llama.cpp; the 180-216 s of an earlier run here were two passes
   of 256 tokens a chunk, each reading most experts, under the wired wraps described below.
+- Where CPU and Metal greedy texts part, "why is the sky blue" without the system prompt (9
+  prompt tokens): the same 26 tokens, then "colors of light" on the CPU and "colors." on
+  Metal. The logits of the two candidates (9709 on Metal, 294 on the CPU) after those 35
+  tokens, and the KL divergence from llama.cpp's distribution (`tools/llama_logits_dump.cpp`
+  on the same ids, CPU, `LGDUMP_NO_REPACK=1`):
+
+  | path | logit of 9709 | of 294 | gap | KL to llama.cpp |
+  |---|---|---|---|---|
+  | llama.cpp | 35.718 | 34.895 | +0.82 | |
+  | Metal, 9 tokens then one-token steps | 35.748 | 35.039 | +0.71 | 0.004 |
+  | CPU, the 35 tokens as one pass, float activations (`OXINFER_PREFILL_GEMM=f32`) | 35.655 | 35.119 | +0.54 | 0.011 |
+  | CPU, one pass, two int8 planes | 35.649 | 35.119 | +0.53 | 0.012 |
+  | CPU, one pass (the default int8 GEMM) | 36.129 | 35.438 | +0.69 | 0.002 |
+  | CPU, 9 tokens then one-token steps | 34.795 | 35.262 | -0.47 | 0.24 |
+
+  So this is no near-tie of the two tokens that any rounding would turn: every path but the
+  CPU's steps has 9709 ahead by 0.5-0.8 (p 0.54-0.58 against 0.26-0.32). The CPU steps'
+  result depends on where the pass ends and the steps begin, with no trend: the last 1, 2, 3,
+  4, 5, 7, 9, 11, 13 and 26 of the 35 tokens as steps give gaps of +0.53, +0.74, +0.49, +0.46,
+  +0.25, -0.40, +0.60, +0.76, -0.57 and -0.47 (KL to the float pass 0.004-0.012, and 0.09,
+  0.13 and 0.23 for the three negative ones). What turns is inside the model: the routers'
+  choices. Of the 1,400 choices of 6 experts (35 positions, 40 layers) in the float pass,
+  105 have a margin under 0.001 between the last expert taken and the first left out (18
+  under 0.0001; in units of the selection score), and every run with 8-bit activations, a
+  pass or steps, takes 132 to 151 of the 1,400 differently from the float pass
+  (`OXINFER_DS4_ROUTE_TRACE=FILE` writes each choice and its margin). Which ones depends on
+  the rounding of each pass, so on how the tokens were split, and the output moves by up to a
+  logit with them; no choice is common to the three runs with a negative gap and absent from
+  the others, and no op gives a wrong result (one step after a pass of 34 tokens is at KL
+  0.006 from the float pass; `OXINFER_Q8K=0` and `OXINFER_DECODE_GLU=0` change nothing). The
+  Metal steps stay with llama.cpp here. The same prompt with a
+  capital and a question mark gives the same 129 tokens on both (mean KL 0.0017, the largest
+  0.13 at a step where the second candidate has p 0.10-0.28).
 - CPU decode against Metal decode, the same six prompts: the same tokens at all 33 steps on four
   (mean KL 0.0002-0.008), and on two of the three short raw prompts without a BOS a parting at
   steps 0 and 2 (the instability above; with the BOS, 33 of 33 twice, mean KL 0.0001-0.0009,
