@@ -823,3 +823,221 @@ fn reminder_and_task_flags_need_a_format_that_has_them() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// Two `oxinfer` processes that download one file into one cache, against a local hub.
+#[cfg(feature = "hf")]
+mod concurrent_downloads {
+    use super::temp;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::Duration;
+
+    /// Far longer than any step takes; a step that never comes fails the test instead of
+    /// hanging it.
+    const LONG: Duration = Duration::from_secs(120);
+
+    /// A hub with one repository, `org/pair` (`config.json`, and `model.safetensors` in LFS).
+    /// The first answer with the weights stops half way, says so on `started`, and goes on
+    /// when `open` is called.
+    struct Hub {
+        at: SocketAddr,
+        weights: Arc<Vec<u8>>,
+        /// Requests for the weights.
+        gets: Arc<AtomicUsize>,
+        started: mpsc::Receiver<()>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Hub {
+        fn start() -> Hub {
+            use purecrypto::hash::{Digest, Sha256};
+            let weights: Arc<Vec<u8>> = Arc::new((0..300_000u32).map(|i| (i % 251) as u8 + 1).collect());
+            let sha: String = Sha256::digest(&weights).iter().map(|b| format!("{b:02x}")).collect();
+            let n = weights.len();
+            let listing = format!(
+                r#"{{"siblings":[{{"rfilename":"config.json","size":2}},{{"rfilename":"model.safetensors","size":{n},"lfs":{{"sha256":"{sha}","size":{n}}}}}]}}"#
+            );
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = l.local_addr().unwrap();
+            let gets = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let (tx, started) = mpsc::channel();
+            let (data, count, wait) = (weights.clone(), gets.clone(), gate.clone());
+            std::thread::spawn(move || {
+                for mut s in l.incoming().flatten() {
+                    let (data, count, wait, tx, listing) = (data.clone(), count.clone(), wait.clone(), tx.clone(), listing.clone());
+                    std::thread::spawn(move || {
+                        let mut head = Vec::new();
+                        let mut b = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            match s.read(&mut b) {
+                                Ok(1) => head.push(b[0]),
+                                _ => return,
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&head).to_string();
+                        let path = head.split_whitespace().nth(1).unwrap_or("");
+                        let small = |s: &mut std::net::TcpStream, body: &[u8]| {
+                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let _ = s.write_all(body);
+                        };
+                        if path.starts_with("/api/models/org/pair") {
+                            return small(&mut s, listing.as_bytes());
+                        }
+                        if path.ends_with("/config.json") {
+                            return small(&mut s, b"{}");
+                        }
+                        let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                        let from: usize = head
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(str::to_string))
+                            .and_then(|r| r.trim().trim_end_matches('-').parse().ok())
+                            .unwrap_or(0);
+                        let n = data.len();
+                        let _ = if from == 0 {
+                            write!(
+                                s,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                            )
+                        } else {
+                            write!(
+                                s,
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{n}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                                n - from,
+                                n - 1
+                            )
+                        };
+                        let half = from + (n - from) / 2;
+                        let _ = s.write_all(&data[from..half]);
+                        let _ = s.flush();
+                        if first {
+                            let _ = tx.send(());
+                            let mut open = wait.0.lock().unwrap();
+                            while !*open {
+                                open = wait.1.wait(open).unwrap();
+                            }
+                        }
+                        let _ = s.write_all(&data[half..]);
+                    });
+                }
+            });
+            Hub {
+                at,
+                weights,
+                gets,
+                started,
+                gate,
+            }
+        }
+
+        fn open(&self) {
+            *self.gate.0.lock().unwrap() = true;
+            self.gate.1.notify_all();
+        }
+
+        fn gets(&self) -> usize {
+            self.gets.load(Ordering::SeqCst)
+        }
+
+        /// `oxinfer --download-only --model org/pair` with the cache in `root`. Its stderr is
+        /// read to the end on a thread, which sends each line that contains `mark` and, at the
+        /// end, the whole log.
+        fn download(&self, root: &Path, mark: &'static str) -> (Child, mpsc::Receiver<String>) {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_oxinfer"))
+                .current_dir(root)
+                .env("HF_ENDPOINT", format!("http://{}", self.at))
+                .env("OXINFER_HUB", "hf")
+                .env("HF_HUB_DOWNLOAD_TIMEOUT", "120")
+                .env("HOME", root)
+                .env("OXINFER_PROMPT_CACHE", root.join("default-cache"))
+                .env_remove("HF_TOKEN")
+                .env_remove("HF_HUB_OFFLINE")
+                .env_remove("OXINFER_OFFLINE")
+                .env_remove("OXINFER_CACHE")
+                .args(["--download-only", "--model", "org/pair", "--cache-dir", "cache"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let err = child.stderr.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut log = String::new();
+                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                    if line.contains(mark) {
+                        let _ = tx.send(line.clone());
+                    }
+                    log += &line;
+                    log.push('\n');
+                }
+                let _ = tx.send(log);
+            });
+            (child, rx)
+        }
+    }
+
+    /// The whole log of a process that [`Hub::download`] started, once it has ended.
+    fn whole(log: mpsc::Receiver<String>) -> String {
+        log.iter().last().unwrap_or_default()
+    }
+
+    const WAITING: &str = "waiting for another download of org/pair/model.safetensors";
+
+    /// The second process waits for the first one's download (one note), then finds the file
+    /// whole: both succeed, the weights were asked for once and are what the hub has.
+    #[test]
+    fn two_processes_download_a_file_once() {
+        let root = temp("pair");
+        let hub = Hub::start();
+        let (mut a, a_log) = hub.download(&root, WAITING);
+        hub.started.recv_timeout(LONG).expect("the first download starts");
+        let (mut b, b_log) = hub.download(&root, WAITING);
+        let note = b_log.recv_timeout(LONG).expect("the second download says that it waits");
+        assert!(note.contains(WAITING), "{note}");
+        assert_eq!(hub.gets(), 1);
+        hub.open();
+        let (a_log, b_log) = (whole(a_log), whole(b_log));
+        assert!(a.wait().unwrap().success(), "{a_log}");
+        assert!(b.wait().unwrap().success(), "{b_log}");
+        assert!(!a_log.contains(WAITING), "{a_log}");
+        assert!(a_log.contains("sha256 checked"), "{a_log}");
+        assert!(
+            b_log.contains("[model at") && !b_log.contains("fetching org/pair/model.safetensors"),
+            "{b_log}"
+        );
+        assert_eq!(hub.gets(), 1);
+        let at = root.join("cache").join("org--pair");
+        assert!(std::fs::read(at.join("model.safetensors")).unwrap() == *hub.weights);
+        assert!(!at.join("model.safetensors.rsurlpart").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A process killed in the middle of a download leaves its lock file and its part file:
+    /// neither holds up the next process, which downloads the file.
+    #[test]
+    fn a_killed_download_blocks_nobody() {
+        let root = temp("killed");
+        let hub = Hub::start();
+        let (mut a, _a_log) = hub.download(&root, WAITING);
+        hub.started.recv_timeout(LONG).expect("the first download starts");
+        a.kill().unwrap();
+        a.wait().unwrap();
+        hub.open();
+        let at = root.join("cache").join("org--pair");
+        assert!(at.join(".oxinfer-locks").join("model.safetensors.lock").exists());
+        assert!(!at.join("model.safetensors").exists());
+        let (mut b, b_log) = hub.download(&root, WAITING);
+        let b_log = whole(b_log);
+        assert!(b.wait().unwrap().success(), "{b_log}");
+        assert!(!b_log.contains(WAITING), "{b_log}");
+        assert_eq!(hub.gets(), 2);
+        assert!(std::fs::read(at.join("model.safetensors")).unwrap() == *hub.weights);
+        assert!(!at.join("model.safetensors.rsurlpart").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
