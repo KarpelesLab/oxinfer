@@ -22,7 +22,9 @@
 //! to find the application where the two part.
 //! `--part FILE,..`: each file's text as a prompt (tokenized as it is), then `-n` greedy tokens on
 //! the device and on the CPU (a second load of the model), each on its own tokens: where the two
-//! texts part, and both candidates' logits on either side at that step (a near tie, or a gap).
+//! texts part, and both candidates' logits on either side at that step (a near tie, or a gap);
+//! then the same position as one prompt pass of each (float32 kernels on both sides, where the
+//! CPU's steps round activations to int8): which path's steps left its own prompt pass.
 //! `-b N,..`: batched decode steps (the server's concurrent requests: `forward_rows`) of N
 //! sessions after prompts of 64 random tokens each, ms per step.
 
@@ -267,6 +269,32 @@ fn main() -> Result<()> {
                         lc[b],
                         lc[a],
                         lc[b] - lc[a]
+                    );
+                    // The same position in one prompt pass of each (the prompt and the tokens
+                    // so far, fresh sessions): the device's and the CPU's float32 kernels,
+                    // where the CPU's steps above round their activations to int8. Whether a
+                    // path's steps left its own prompt pass, and which the other sides with.
+                    let seq: Vec<u32> = ids.iter().copied().chain(same.iter().copied()).collect();
+                    let (mut pd, mut pc) = (Vec::new(), Vec::new());
+                    let (mut fd, mut fc) = (m.new_session(), mc.new_session());
+                    for c in seq.chunks(chunk) {
+                        pd = m.forward(&mut fd, c);
+                        pc = oxinfer::gpu::on_cpu(|| mc.forward(&mut fc, c));
+                    }
+                    let far = |x: &[f32], y: &[f32]| x.iter().zip(y).fold(0f32, |w, (p, q)| w.max((p - q).abs()));
+                    println!(
+                        "  as one pass of {} tokens: device {a} {:.4}, {b} {:.4} (top {}), CPU {a} {:.4}, {b} {:.4} (top {}); largest logit difference: device steps / device pass {:.3e}, CPU steps / CPU pass {:.3e}, device pass / CPU pass {:.3e}, device steps / CPU pass {:.3e}",
+                        seq.len(),
+                        pd[a],
+                        pd[b],
+                        am(&pd),
+                        pc[a],
+                        pc[b],
+                        am(&pc),
+                        far(&ld, &pd),
+                        far(&lc, &pc),
+                        far(&pd, &pc),
+                        far(&ld, &pc)
                     );
                     parted = true;
                     break;
