@@ -6090,6 +6090,7 @@ mod tests {
     /// differently (another picture at the same positions, say). The replies' tokens can be
     /// the same: a random tiny model's most likely token often survives a change of its
     /// input, on one processor and not on another (their kernels round differently).
+    #[cfg(feature = "media")]
     fn first_step(e: &mut Engine, messages: &[Message]) -> Vec<(u32, u32)> {
         e.config_mut().logprobs = Some(8);
         e.config_mut().max_tokens = 1;
