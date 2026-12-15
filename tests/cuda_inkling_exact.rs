@@ -20,7 +20,7 @@ use oxinfer::model::Quant;
 use oxinfer::safetensors::ModelFiles;
 
 /// The most a token's stream after the first layer application of a prompt pass is from its
-/// one-token pass's, over the streams' largest value, unless the
+/// one-token pass's, over the streams' largest value (5.4e-7 measured on a GB10), unless the
 /// rounding routed it otherwise.
 const STREAM_TOL: f32 = 5e-3;
 /// The most a row's logits are from the CPU's head of the row's final stream, over the row's
@@ -46,7 +46,8 @@ fn inkling_verification_passes_are_one_token_passes_bit_for_bit() {
         let load = || Inkling2Model::load(Inkling2Config::load(&dir).unwrap(), files, quant).unwrap();
         // (The CPU's model never sees the backend: its device is decided at its first pass.)
         let (m, cpu) = (load(), load());
-        // The prompt as one prefill pass, and in passes of 16 (the decode kernels).
+        // The prompt as one prefill pass, and in passes of 16 (the decode kernels). How far the
+        // two are is only told: a near tie of this random router may route a token otherwise.
         let mut s = m.new_session();
         let whole = m.forward(&mut s, &toks(48, 1));
         if !s.on_device() {

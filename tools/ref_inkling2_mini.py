@@ -2,7 +2,7 @@
 computed in float32 on the weights exactly as stored.
 
 usage: ref_inkling2_mini.py MODEL_DIR OUT.safetensors [--chat CONVERSATION.json | --text TEXT]
-                            [--gen N] [--think] [--hidden HIDDEN.safetensors]
+                            [--gen N] [--think] [--hidden HIDDEN.safetensors] [--prompt-out FILE]
 
 transformers dequantizes the release's NVFP4 / MXFP8 experts on load into the model's dtype. Here
 they are kept in bfloat16 without their per-expert factor (`amax / outer_scale_denominator`):
@@ -12,7 +12,8 @@ parameter is float32: the reference is the stored model in float32 (about 56 GB 
 
 Writes `ids` (I64), `logits` [len, vocab] (one uncached forward), `gen` (I64, greedy tokens) and
 `decode_logits` [gen, vocab] (after feeding each through the cache), the format
-`examples/inkling2_check.rs` reads.
+`examples/inkling2_check.rs` reads. `--prompt-out` writes the rendered prompt's text (the
+checker's `--prompt-text`, which compares the tokenizers).
 """
 import json, os, sys
 import torch
@@ -26,7 +27,7 @@ from transformers.models.inkling2_loop import modeling_inkling2_loop as mod
 
 model_dir, out = sys.argv[1], sys.argv[2]
 a = sys.argv[3:]
-chat, text, gen, think, hidden = None, None, 16, False, None
+chat, text, gen, think, hidden, prompt_out = None, None, 16, False, None, None
 for i, x in enumerate(a):
     if x == "--chat":
         chat = a[i + 1]
@@ -38,6 +39,8 @@ for i, x in enumerate(a):
         think = True
     if x == "--hidden":
         hidden = a[i + 1]
+    if x == "--prompt-out":
+        prompt_out = a[i + 1]
 
 orig = cml.Inkling2LoopDequantizeExperts.convert
 
@@ -124,6 +127,9 @@ else:
     prompt = tk.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, reasoning_effort=0.9 if think else 0.0)
 ids = torch.tensor([tk(prompt, add_special_tokens=False)["input_ids"]])
 print(repr(prompt))
+if prompt_out:
+    with open(prompt_out, "w", encoding="utf-8") as f:
+        f.write(prompt)
 L = "logits"
 with torch.no_grad():
     o = m(ids, use_cache=False, output_hidden_states=hidden is not None)
