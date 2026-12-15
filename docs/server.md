@@ -425,6 +425,20 @@ seeded ones at temperature 0.8 too with `OXINFER_DEVICE_SAMPLING=0`, `draft=none
 differs from the host sampler's that batched rows take: the same distribution, not always the
 same tokens from a seed.)
 
+DeepSeek V4.1 on Metal batches its decode steps the same way (`Plan::pass_each` of
+`src/metal_ds41.rs`, up to 16 rows): the matvecs over all the rows on the exact multi-token
+kernels, everything that touches a session's state (its window, its compressed entries, its
+indexer's scores, its engram rows) for each row on that session's own device caches at its own
+position, and the experts the rows miss read together. A row is its session's one-token step
+bit for bit (`deepseek4::v41::gpu::tests::gpu_batch_matches_steps`: four sessions at different
+positions, a changing set of them, a rollback and a CPU step in between;
+`tests/deepseek41_dspark_metal.rs`: four conversations at once through `oxinfer::batch`). On the
+CPU (and on CUDA, where V4.1 has no decode plan) the sessions' steps still run one after the
+other. `OXINFER_DS41_BATCH=0` runs them one after the other on Metal too. On the 433 GB 1214
+checkpoint, streamed, the gain is small, because a step there waits for the experts it reads
+from storage and each conversation routes to its own:
+[the measurements](deepseek-v4.md#image-input) ("Requests in parallel").
+
 **A seed gives the same tokens with any drafter.** Every speculative round (prompt lookup, a
 DSpark draft, an MTP head) commits at each position the token the sampler draws from the
 target's logits there, with the generator's next uniform, and accepts a draft when it is that

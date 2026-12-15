@@ -872,6 +872,49 @@ with the draft the CPU gives the four descriptions above (drafts accepted 29 of 
 40 of 41, 39 of 41) and Metal with `--draft auto` the plaque's and the bison's. The drawn
 pictures above were run before the CPU path took the draft by default.
 
+The four again on the build with the batched steps and the exact short passes (the Lincoln
+portrait this time a 1248x1522 PNG of the same sitting, 1055 prompt tokens), 120 tokens at
+most, on Metal and on the CPU, each with the default settings and with `--draft auto`
+(sixteen runs; the CPU's default is already the draft, 30 of 31, 73 of 84, 45 of 47 and 39 of
+42 drafts accepted; Metal with `--draft auto` 30 of 32, 74 of 83, 34 of 38 and 38 of 43):
+
+- Earthrise: "This is the iconic "Earthrise" photograph, showing the blue-and-white Earth
+  suspended in the blackness of space above the gray, cratered surface of the Moon. ..." The
+  same text four times.
+- The plaque: "HERE MEN FROM THE PLANET EARTH / FIRST SET FOOT UPON THE MOON / JULY 1969, A. D.
+  / WE CAME IN PEACE FOR ALL MANKIND", then the astronauts' names with "Astronaut" under each.
+  The same text four times.
+- Lincoln: "This sepia-toned, oval-framed portrait shows Abraham Lincoln from the chest up,
+  turned slightly to his left with a solemn expression. He has dark hair, a full chin-curtain
+  beard without a mustache, and wears a dark suit jacket over a white shirt with a dark bow
+  tie. ..." The same text four times.
+- The bison: "A large American bison stands in a grassy field, facing toward the camera with
+  its head slightly lowered. It has a massive, shaggy dark brown head and shoulders that
+  contrast with its smoother, lighter brown hindquarters, and short curved horns", and there
+  the devices part: Metal (with and without the draft) ends the sentence, the CPU (both runs)
+  goes on "are visible on either side of its head." before the same closing sentence about
+  the meadow. Both are right. At that token the
+  two candidates are 0.055 apart on Metal ("." at log-probability -1.200, " are" at -1.254,
+  " visible" at -1.537: the same request to the server with the command line's system prompt
+  and `logprobs`, which gives the command line's Metal text); the 1,044-token prompt is read
+  with the half-precision products, being longer than 256. Without the system prompt (991
+  prompt tokens) Metal, the CPU and the server give one text.
+
+Prefill of the 1,044 to 1,061 tokens took 31.6-33.9 s on Metal and 38.9-40.8 s on the CPU, of
+the plaque's 513 tokens 28.2-28.8 s and 30.9-31.0 s; the replies came at 7.3-8.0 tok/s on Metal
+(5.6 the plaque's), 6.0-7.0 with the draft there, and 5.2-6.5 tok/s on the CPU.
+
+Through the server (the same instance as below, Metal, no system prompt, so other prompts than
+the command line's: 1008, 460, 991 and 1002 prompt tokens), each photograph as an OpenAI
+`image_url` data URL to `/v1/chat/completions` and as an Anthropic `image` block to
+`/v1/messages`: the two shapes give the same text for each of the four (the second request
+found all but its last token cached: 3.8-20 s against 43-51 s), and the four are right: "This
+iconic photograph, known as "Earthrise," ...", the plaque's four lines word for word, "A large
+American bison stands in a grassy field, facing forward with a thick, dark, curly mane
+covering its head and shoulders. ..." and "This sepia-toned, oval-framed historical portrait
+depicts Abraham Lincoln from the chest up ...". The process's peak footprint was 7.2 GB, and
+swap did not move.
+
 The server on these weights, an instance of its own on the same machine (`oxinfer serve
 --listen 127.0.0.1:PORT --no-cluster --model ds=<the AD-MXFP4 folder>`, its state directories
 elsewhere, Metal), one request at a time:
@@ -934,6 +977,34 @@ streamed reply whose client hangs up (after 10 deltas, 8.1 s in, of 400 tokens a
 stops: the same server answered the next request 3 s later in 9.9 s, with the reply it gives
 alone.
 
+**With batched steps** (`Plan::pass_each`: the next tokens of the conversations decoding at a
+moment as one pass on Metal, each row its conversation's one-token step bit for bit), the same
+four requests, three rounds of each row, a new process each, the machine's load average 4 to
+12 from its other work; "off" is `OXINFER_DS41_BATCH=0`, the steps one after the other as
+before:
+
+| | wall, three rounds | tokens a second in all | what each request saw |
+|---|---|---|---|
+| one after the other | 66.5 / 67.4 / 67.0 s | 3.5 (236 tokens) | 12.2-12.5 s, 12.4-12.5 s, 15.6-16.9 s, 25.7-26.0 s; decoding at 6.3, 8.1-8.3, 8.7-8.9 and 5.6-5.8 tok/s |
+| two at once, off | 23.5 / 22.6 / 22.7 s | 4.56 / 4.72 / 4.71 (107 tokens) | decoding at 6.9-7.3 tok/s together |
+| two at once, batched | 21.8 / 21.2 / 21.9 s | 4.90 / 5.04 / 4.87 | 7.7-7.9 tok/s together |
+| four at once, off | 69.3 / 68.7 / 68.2 s | 3.40 / 3.44 / 3.46 (236 tokens) | first tokens after 5.3-8.9, 5.7-9.1, 12.4-13.1 and 31.5-33.0 s |
+| four at once, batched | 67.8 / 69.5 / 69.9 s | 3.48 / 3.40 / 3.37 | first tokens after 9.2, 5.8-5.9, 12.9-13.2 and 34.1-37.4 s |
+
+Every reply of the twelve runs at once is the reply its request gets alone, the picture's
+too. Two conversations gain 6% (4.7 to 4.9 tok/s in all); four gain nothing, and four at once
+are no faster than one after the other. What bounds
+it is the experts read from storage, which a batch does not spare: each conversation routes
+to its own, and the 63 GB cache holds 22% of them. A traced run of the four
+(`OXINFER_DS41_TRACE=1`): one after the other, a step takes 177 ms (61 ms of GPU, 94 ms reading
+49 missing experts of the 240 it routes to); batched, a step of four takes 673 ms, 168 ms a
+token (200 ms of GPU, 50 a token; 440 ms reading 220 missing experts of 863), a step of two 242
+ms, 121 a token. The GPU's share falls as it should and the reads take its place, at about 2
+ms an expert either way. The process's peak footprint was 2.2 GB with
+two requests and 3.4-3.9 GB with four or one after the other, its resident set 12.8-39 GB
+(58-82 GB at its largest, the mapped weights), and swap did not move (3,142 MB used
+throughout).
+
 The server's log now says what it loads: `[loading ds (chat, 433.0 GB of weights)]`, then
 `[loaded ds in 0.2s: streamed, 8.0 GB resident, 289.5 GB of experts read on demand through a
 63.3 GB cache]` (it said `~0.0 GB`: the size of a split GGUF's first file, which holds the
@@ -956,11 +1027,30 @@ no console error in that run; the browser reports two of the five streams as abo
 the page closing a stream at its `[DONE]`. In an earlier run of the same steps one poll of
 `/api/web/status` ended in a connection reset (a console error); 300 requests of it on the
 machine and 300 through the forwarded port, during a generation, did not show it again. The
-page's system prompt carries the time the page was opened, so a question asked again from a
-page opened anew is another prompt: at temperature 0 the first question's second sentence
+page's system prompt carried the time the page was opened, so a question asked again from a
+page opened anew was another prompt: at temperature 0 the first question's second sentence
 ended differently in two such runs, and so did the thinking reply. Within one page the
 conversations share that prompt, and the picture's conversation, coming after the first
 question's, had its first token after 20 s (58 s when the question had not come first).
+
+The page's prompt now ends with the date and carries no time of day (`dateLine` of
+`web/src/lib/tools.js`; `get_datetime` gives the time). The time stood in the third line of
+the environment list, before the tools note and the tool declarations. Measured with the
+page's request rebuilt by a script (its system prompt for this machine, its two tools, "Why
+is the sky blue? Answer in two sentences.", temperature 0, 48 tokens, one server process per
+style):
+
+| the prompt | request | prompt tokens, cached | first token | reply |
+|---|---|---|---|---|
+| with the time | the page opened at 10:00:00 | 580, 0 | 37.1 s | "The sky is blue because air molecules scatter sunlight much more strongly at short wavelengths ..." |
+| | opened again at 10:07:31, the same question | 580, 0 | 38.1 s | "Sunlight is a mix of all colors, and when it enters the atmosphere ...": another reply |
+| | the same page, another question | 582, 567 | 4.2 s | |
+| with the date | the page opened | 572, 0 | 36.4 s | "The sky is blue because air molecules scatter sunlight ..." |
+| | opened again the same day, the same question | 572, 571 | under 0.1 s (1.3 s in all) | the same reply |
+| | another question | 574, 559 | 4.6 s | |
+
+So a page opened anew read its whole prompt again (nothing of it was cached) and could answer differently; it
+now costs what a new question in an open page costs, until the date changes.
 
 ```sh
 ./target/release/oxinfer --model AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4 \
