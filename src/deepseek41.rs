@@ -1068,6 +1068,44 @@ pub(super) mod tests {
             dist(&m)
         );
         assert!(exact < 2e-3, "exact_prefill: {exact:.1e} of the logits' scale from the float pass");
+        // Prompts of 8 to 64 tokens, each as one prefill pass, every position's logits against
+        // the float pass of the same tokens: with `exact_prefill` (two int8 planes where the
+        // CPU has an int8 GEMM, aarch64 and x86-64 with AVX-512 VNNI; the float GEMM elsewhere)
+        // and without (one plane there), which is far enough for the routers.
+        let long: Vec<u32> = (0..64).map(|i| (i * 11 + 5) % v as u32).collect();
+        let pass = |m: &DeepSeek4Model, n: usize, prefill: bool| -> Vec<f32> {
+            let mut sess = m.new_session();
+            let hs = if prefill {
+                crate::kernels::lm_prefill(|| m.forward_hidden(&mut sess, &long[..n]))
+            } else {
+                m.forward_hidden(&mut sess, &long[..n])
+            };
+            m.logits(&hs, n)
+        };
+        let (mut exact, mut one) = (0f32, 0f32);
+        for n in [8, 9, 15, 16, 17, 24, 32, 33, 48, 64] {
+            let float = pass(&m, n, false);
+            let scale = float.iter().fold(0f32, |a, b| a.max(b.abs()));
+            let far = |l: &[f32]| l.iter().zip(&float).fold(0f32, |w, (a, b)| w.max((a - b).abs())) / scale;
+            m.exact_prefill = true;
+            exact = exact.max(far(&pass(&m, n, true)));
+            m.exact_prefill = false;
+            one = one.max(far(&pass(&m, n, true)));
+        }
+        let kernel = crate::kernels::lm_prefill(crate::kernels::prefill_kernel);
+        eprintln!(
+            "[prompts of 8 to 64 tokens as one prefill pass: {exact:.1e} of the logits' scale from the float pass with exact_prefill, {one:.1e} without ({kernel:?})]"
+        );
+        assert!(
+            exact < 2e-3,
+            "exact_prefill, 8 to 64 tokens: {exact:.1e} of the logits' scale from the float pass"
+        );
+        if kernel == crate::kernels::PrefillGemm::Int8 {
+            assert!(
+                one > 10.0 * exact,
+                "one plane ({one:.1e}) no further than exact_prefill ({exact:.1e})"
+            );
+        }
     }
 
     /// A tiny random V4.1 model, without a reference (tools/ref_deepseek41.py measures the

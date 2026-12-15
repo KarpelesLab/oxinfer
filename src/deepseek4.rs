@@ -700,15 +700,16 @@ pub const DECODE_PLANES: usize = 2;
 pub const HEAD_PLANES: usize = 2;
 
 /// Whether a DeepSeek V4 / V4.1 model takes its prompt passes on the two-plane int8 GEMM by
-/// default ([`DeepSeek4Model::exact_prefill`]): on aarch64, where that GEMM is (elsewhere the
-/// process's default stays; not measured there); not with `OXINFER_DS4_EXACT_PREFILL=0`. The
+/// default ([`DeepSeek4Model::exact_prefill`]): on every CPU (aarch64 and x86-64 with AVX-512
+/// VNNI have that GEMM, the others run the float one for it, which is their default too); not
+/// with `OXINFER_DS4_EXACT_PREFILL=0`. The
 /// one-plane GEMM does to a prompt what one plane does to a step: on the 35 tokens of
 /// [`DECODE_PLANES`], a prefill of 9 to 34 of them on it and exact steps after it are 0.002 to
 /// 0.21 in KL from the float pass (two of ten cuts at 0.18 and 0.21), the Metal steps after a
 /// prefill of 22, 28 and 31 tokens 0.17 to 0.20, and under 5e-5 everywhere on two planes.
 pub fn default_exact_prefill() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(target_arch = "aarch64") && *ON.get_or_init(|| std::env::var_os("OXINFER_DS4_EXACT_PREFILL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("OXINFER_DS4_EXACT_PREFILL").is_none_or(|v| v != "0"))
 }
 
 /// Loads tensors in DeepSeek's naming with shape checks.
