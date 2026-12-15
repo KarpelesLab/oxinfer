@@ -25,7 +25,10 @@
 //! same text: the text tokenized (after a BOS if the header adds one), cut into chunks of `N_CTX`
 //! tokens, each run from an empty context (its first token replaced by that BOS), the second half
 //! of each chunk scored; `--ids-out` writes the token ids. A chunk runs in passes of `--chunk`
-//! tokens (default 256; the whole chunk when the model is streamed).
+//! tokens (default 256; the whole chunk when the model is streamed), with the prefill kernels of
+//! a prompt (`OXINFER_PREFILL_GEMM` picks others). `--bos` puts the BOS in whatever the header
+//! says (llama-perplexity: `--override-kv tokenizer.ggml.add_bos_token=bool:true`), `--skip N`
+//! starts at chunk N + 1. Each line: the chunk, the perplexity so far, the chunk's own.
 //!
 //! `--layers TEXT|@IDS_FILE OUT.bin` prefills the prompt in one pass and writes the mean of the
 //! residual copies entering every layer and leaving the last one (f32, `[tokens, layers + 1,
@@ -97,22 +100,30 @@ fn report(what: &str, ours: &[f32], refs: &[f32], vocab: usize) {
 }
 
 /// `--ppl`: see the module documentation.
-fn perplexity(
-    m: &DeepSeek4Model,
-    dir: &Path,
-    text: &str,
+/// `--ppl`'s numbers: the chunk size, the chunks, the tokens a pass, `--bos`, `--skip`.
+struct Ppl {
     n_ctx: usize,
     n_chunks: usize,
     piece: usize,
-    ids_out: Option<&str>,
-) -> Result<()> {
+    force_bos: bool,
+    skip: usize,
+}
+
+fn perplexity(m: &DeepSeek4Model, dir: &Path, text: &str, o: Ppl, ids_out: Option<&str>) -> Result<()> {
+    let Ppl {
+        n_ctx,
+        n_chunks,
+        piece,
+        force_bos,
+        skip,
+    } = o;
     let hd = oxinfer::gguf::header(dir)?;
     let bos = hd
         .get("tokenizer.ggml.bos_token_id")
         .and_then(oxinfer::gguf::Value::as_u64)
         .context("no BOS token id in the GGUF header")? as u32;
     // As llama-perplexity: a BOS only where the header says one is added.
-    let add_bos = !matches!(hd.get("tokenizer.ggml.add_bos_token"), Some(oxinfer::gguf::Value::Bool(false)));
+    let add_bos = force_bos || !matches!(hd.get("tokenizer.ggml.add_bos_token"), Some(oxinfer::gguf::Value::Bool(false)));
     let tok = hd.tokenizer()?;
     let enc = tok
         .encode(std::fs::read_to_string(text)?.as_str(), false)
@@ -127,16 +138,20 @@ fn perplexity(
     let first = n_ctx / 2;
     let (mut nll, mut count) = (0f64, 0usize);
     let t0 = std::time::Instant::now();
-    for ci in 0..n_chunks {
+    for ci in skip.min(n_chunks)..n_chunks {
+        let (nll0, count0) = (nll, count);
         let mut chunk = ids[ci * n_ctx..(ci + 1) * n_ctx].to_vec();
         if add_bos {
             chunk[0] = bos;
         }
         let mut sess = m.new_session();
         let mut hs = Vec::with_capacity(n_ctx * h);
-        for piece in chunk.chunks(piece) {
-            hs.extend(m.forward_hidden(&mut sess, piece));
-        }
+        // The kernels of a prompt's prefill, as the engine runs it.
+        oxinfer::kernels::lm_prefill(|| {
+            for piece in chunk.chunks(piece) {
+                hs.extend(m.forward_hidden(&mut sess, piece));
+            }
+        });
         let logits = m.logits(&hs[first * h..], n_ctx - first);
         for j in first..n_ctx - 1 {
             let row = &logits[(j - first) * vocab..(j - first + 1) * vocab];
@@ -146,15 +161,17 @@ fn perplexity(
             count += 1;
         }
         println!(
-            "[{}] {:.4}  ({:.1}s)",
+            "[{}] {:.4}  chunk {:.4}  ({:.1}s)",
             ci + 1,
             (nll / count as f64).exp(),
+            ((nll - nll0) / (count - count0) as f64).exp(),
             t0.elapsed().as_secs_f64()
         );
     }
     println!(
-        "perplexity over {n_chunks} chunks of {n_ctx} ({} of {} tokens): {:.4} (mean NLL {:.4})",
-        n_chunks * n_ctx,
+        "perplexity over {} chunks of {n_ctx} ({} of {} tokens): {:.4} (mean NLL {:.4})",
+        n_chunks - skip.min(n_chunks),
+        (n_chunks - skip.min(n_chunks)) * n_ctx,
         ids.len(),
         (nll / count as f64).exp(),
         nll / count as f64
@@ -178,7 +195,8 @@ fn layers_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, out: &str) -> Resul
     let layers: Vec<usize> = (0..=m.cfg.num_hidden_layers).collect();
     let mut feats = Vec::new();
     let mut sess = m.new_session();
-    let hs = m.forward_capture(&mut sess, &ids, &layers, &mut feats);
+    // (As a prompt is prefilled: the default prefill GEMM is the language models' one.)
+    let hs = oxinfer::kernels::lm_prefill(|| m.forward_capture(&mut sess, &ids, &layers, &mut feats));
     let h = m.cfg.hidden_size;
     feats.extend(m.logits(&hs[hs.len() - h..], 1));
     std::fs::write(out, feats.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
@@ -260,9 +278,12 @@ fn main() -> Result<()> {
         None
     };
     let (mut no_stream, mut ids_out) = (false, None);
+    let (mut force_bos, mut skip) = (false, 0usize);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--no-stream" => no_stream = true,
+            "--bos" => force_bos = true,
+            "--skip" => skip = args.next().context("--skip N")?.parse()?,
             "--ids-out" => ids_out = Some(args.next().context("--ids-out FILE")?),
             "--chunk" => chunk = Some(args.next().context("--chunk N")?.parse::<usize>()?),
             "--cpu" => cpu = true,
@@ -304,7 +325,14 @@ fn main() -> Result<()> {
                 // A streamed model reads most of its experts in every pass of a few hundred
                 // tokens: one pass per chunk then, as the engine prefills it.
                 let piece = chunk.unwrap_or(if streamer.is_some() { n_ctx } else { 256 }).max(1);
-                perplexity(&m, &dir, &text, n_ctx, n_chunks, piece, ids_out.as_deref())
+                let o = Ppl {
+                    n_ctx,
+                    n_chunks,
+                    piece,
+                    force_bos,
+                    skip,
+                };
+                perplexity(&m, &dir, &text, o, ids_out.as_deref())
             }
             (_, _, Some((prompt, out))) => layers_dump(&m, &dir, &prompt, &out),
             _ => unreachable!(),
