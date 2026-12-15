@@ -2210,7 +2210,9 @@ pub(crate) fn moe_forward(
         });
     } else if t >= 64 {
         // Prefill chunks: one f32 GEMM (a 2048-token chunk spent 37 ms per layer in dot products).
-        logits = gpu_exact(32, || crate::sd::ops::matmul_f32(&m.router.f32(), ne, h, x, t));
+        logits = gpu_exact(if c.v41 { 32 } else { 0 }, t, || {
+            crate::sd::ops::matmul_f32(&m.router.f32(), ne, h, x, t)
+        });
     } else {
         // (Short passes keep the one-token arithmetic: speculative verification reproduces
         // plain decoding.)
@@ -2240,7 +2242,9 @@ pub(crate) fn moe_forward(
         keep(&ids);
     }
     let _p = prof::phase(10, "experts");
-    gpu_exact(64, || m.experts.forward(x, t, h, &routes, y, need, hook, Some(&shared)));
+    gpu_exact(if c.v41 { 64 } else { 0 }, t, || {
+        m.experts.forward(x, t, h, &routes, y, need, hook, Some(&shared))
+    });
 }
 
 /// Debug (`OXINFER_DS4_ROUTE_TRACE=FILE`): appends a line per MoE block run on the CPU, for each
@@ -2283,27 +2287,37 @@ fn route_trace(c: &DeepSeek4Config, m: &Moe, logits: &[f32], routes: &[Vec<(usiz
     let _ = f.flush();
 }
 
-/// The products of a prompt's pass that run with exact operands on the GPU
-/// ([`crate::gpu::exact_here`]), as a mask: 1 the attention's input projections, 2 `wq_b`,
-/// 4 the indexer's projections, 8 attention itself, 16 the output projection, 32 the router's
-/// GEMM, 64 the experts, 128 the engram projection. `OXINFER_DS4_GPU_EXACT` (a number) says
-/// which; the default is [`GPU_EXACT`].
-pub(crate) fn gpu_exact_mask() -> u32 {
-    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *M.get_or_init(|| {
-        std::env::var("OXINFER_DS4_GPU_EXACT")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(GPU_EXACT)
-    })
+/// The products of a pass of `t` tokens that run with exact operands on the GPU
+/// ([`crate::gpu::exact_here`]) where its matrix products otherwise round their operands to
+/// half precision, as a mask: 1 the attention's input projections, 2 `wq_b`, 4 the indexer's
+/// projections, 8 attention itself, 16 the output projection, 32 the router's GEMM, 64 the
+/// experts, 128 the engram projection (V4.1 only: V4's passes are as they were).
+/// `OXINFER_DS4_GPU_EXACT` (a number) says which for every
+/// pass; by default [`GPU_EXACT`] for the passes of up to [`GPU_EXACT_ROWS`] tokens and none
+/// for the longer ones.
+pub(crate) fn gpu_exact_mask(t: usize) -> u32 {
+    static M: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let set = *M.get_or_init(|| std::env::var("OXINFER_DS4_GPU_EXACT").ok().and_then(|v| v.trim().parse().ok()));
+    set.unwrap_or(if t <= GPU_EXACT_ROWS { GPU_EXACT } else { 0 })
 }
 
-/// The default of [`gpu_exact_mask`].
-pub(crate) const GPU_EXACT: u32 = 0;
+/// The exact products of a short pass ([`gpu_exact_mask`]): the experts, the attention's input
+/// and output projections and `wq_b`. On the 1214 checkpoint's 95-token prompt of
+/// docs/deepseek-v4.md they bring a Metal pass from 0.11 to 6e-4 of the float pass's logits
+/// (KL 2.0e-4 to 1.2e-10); the experts alone or the projections alone do not (KL 5.9e-4 and
+/// 6.0e-4: their errors partly cancel).
+pub(crate) const GPU_EXACT: u32 = 1 | 2 | 16 | 64;
 
-/// Runs `f`, with exact GPU products when `bit` is in [`gpu_exact_mask`].
-pub(crate) fn gpu_exact<R>(bit: u32, f: impl FnOnce() -> R) -> R {
-    if gpu_exact_mask() & bit != 0 {
+/// The longest pass whose products are exact by default. What they cost on an M3 Ultra, the
+/// 1214 checkpoint streamed, the same prompt read in turn with and without them, three rounds:
+/// nothing measurable at 95 tokens (20.1-20.5 s either way), 2% at 217 (27.1 s against 26.5 s),
+/// 7% at 521 (26.9 s against 25.1 s) and 9% at 682 (30.4 s against 27.9 s).
+pub(crate) const GPU_EXACT_ROWS: usize = 256;
+
+/// Runs `f`, a product of a pass of `t` tokens, with exact GPU operands when `bit` is in
+/// [`gpu_exact_mask`].
+pub(crate) fn gpu_exact<R>(bit: u32, t: usize, f: impl FnOnce() -> R) -> R {
+    if gpu_exact_mask(t) & bit != 0 {
         crate::gpu::exact_here(f)
     } else {
         f()

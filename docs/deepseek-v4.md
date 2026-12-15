@@ -1255,8 +1255,50 @@ page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
   other token ahead by 0.002. That is the half-precision operands of the GPU's matrix units:
   with `OXINFER_METAL_MMA=0` the Metal pass is 7e-4 from the float pass (KL 1.9e-8), and the
   prefill of the two prompts above takes 33.4 / 33.6 s and 45.2 / 45.4 s instead of 31.7 s and
-  39.5 / 39.2 s (their 24 tokens are the same either way). Left as it is: 6% and 15% of a
-  prefill for choices between tokens a few hundredths of a logit apart.
+  39.5 / 39.2 s (their 24 tokens are the same either way). That was left as
+  it was then (6% and 15% of a prefill for choices between tokens a few hundredths of a logit
+  apart), and is now settled by the length of the pass:
+
+  **Short passes are exact on the GPU.** Which products need their operands whole was measured
+  on that 95-token pass (`OXINFER_DS4_GPU_EXACT`, a mask: 1 the attention's input projections,
+  2 `wq_b`, 4 the indexer's projections, 8 attention itself, 16 the output projection, 32 the
+  router's GEMM, 64 the experts, 128 the engram projection), against the CPU's float pass:
+
+  | exact products | largest logit difference | KL | the two candidates |
+  |---|---|---|---|
+  | none (as before) | 0.106 | 2.0e-4 | the other one ahead by 0.002 |
+  | the router (32), attention (8), the indexer (4) | 0.106 | 2.0e-4 | the same logits as none |
+  | the experts (64) | 0.223 | 5.9e-4 | +0.030 |
+  | the input projections (1) | 0.222 | 6.0e-4 | +0.028 |
+  | `wq_b` (2), the output projection (16), the engram (128), each alone | 0.019-0.020 | 6.0e-6 to 7.6e-6 | +0.023 to +0.025 |
+  | all but the experts (191) | 0.106 | 1.2e-4 | +0.005 |
+  | the experts and the input projections (65) | 0.019 | 5.3e-6 | +0.024 |
+  | the experts, the input and output projections, `wq_b` (83) | 0.0006 | 1.2e-10 | +0.026, as the float pass |
+  | all (255, the same logits as `OXINFER_METAL_MMA=0`) | 0.0007 | 1.9e-8 | +0.026 |
+
+  No part of the pass carries the error alone (the experts exact, or the projections exact,
+  leave it larger than neither: the roundings partly cancel), so nothing short of the four
+  products of mask 83 is as good as the float pass, and the experts are what costs. The cost,
+  the same prompt read in turn with and without them (each run a new process, three rounds,
+  load averages 2.5 to 12 from the machine's other work): 95 tokens 20.1-20.5 s either way; 217
+  tokens 27.08 / 26.96 / 27.10 s against 26.03 / 26.72 / 26.53 s (2%); 521 tokens 26.87 / 27.20
+  / 26.84 s against 25.04 / 25.25 / 25.11 s (7%); 682 tokens 32.07 / 30.42 / 30.44 s against
+  27.64 / 27.92 / 28.00 s (9%); with every product exact, each prompt read after another
+  document's, 1,578 tokens 45.76 / 45.38 / 45.72 s against 40.41 / 39.69 / 39.77 s (15%) and
+  1,789 tokens 48.41 / 48.41 / 48.35 s against 41.89 / 41.84 / 41.75 s (16%). (Read after another
+  prompt, a prompt's pass takes up to 8 s longer than read again, whatever the setting: its
+  experts are not in memory. Only runs in the same position compare.) So a pass of up to 256
+  tokens runs those four products exact by default (`deepseek4::GPU_EXACT_ROWS`), and a longer
+  one runs as before: there the half-precision pass is 0.27 to 2.2 from the exact one in its
+  largest logit and KL 2.0e-7 to 1.6e-3 on the five prompts above, with the same first token
+  each time (the two candidates 0.14 to 13.8 apart). `OXINFER_DS4_GPU_EXACT=83` makes every
+  pass exact at the cost above, `=0` none. V4's passes are unchanged (not measured).
+
+  With that default, three prompts from the command line (the system prompt, 68 to 73 prompt
+  tokens, 64 tokens at temperature 0, default settings) give the same text on Metal and on
+  the CPU: the sailing prompt ("... called "close-hauled"—by using the sails as airfoils ...",
+  which parted at its 24th token before), "Why is the sky blue? Answer in two sentences." and
+  "Write a short story about a lighthouse keeper who finds a message in a bottle.".
 
   From the command line after the change (64 tokens, temperature 0, no prompt cache): that
   prompt on Metal and on the CPU (with its draft: 28 of 36 drafts accepted), and the drawn
