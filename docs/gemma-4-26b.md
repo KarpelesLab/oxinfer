@@ -184,3 +184,38 @@ seven texts are the float pass's, at 32.2 to 33.8 tok/s on the short prompts and
 on the long one (10 to 12% under one plane), and a prompt is read at 72 to 100 and 106 to 107
 tok/s (133 to 219 and 178 to 181 before). Not measured: x86-64 (the exact kernels there) and
 an Apple CPU with SME. The GPU plans are not changed by this.
+
+### CUDA: the precise prompt (December 16)
+
+The CUDA graph of this model carries the CPU's planes now (`Graph::act_planes`, set from
+`Model::act_planes` by the generic graph, as the Qwen4 graph does:
+[qwen4.md](qwen4.md#cuda-in-the-cpus-planes-december-16)). What that selects on CUDA:
+
+- decode steps: the int8 matvecs in three planes, for the formats that have int8 matvecs
+  there (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS). Q4_0 has none, so the file measured here ran its
+  steps on float products before and does now: same texts, same speed;
+- the prompt: the fast kernels by default (one int8 plane or f16 GEMMs, f16 attention), and
+  with `--prefill-gemm exact` (`prefill_gemm`, `OXINFER_PREFILL_GEMM=exact`) the exact GEMMs
+  for the dense matmuls and the grouped experts and the split-halves attention.
+
+One DGX Spark, ggml-org's Q4_0 (14.6 GB), `examples/pf_check` (`n=200 top=0 lookup=0
+draft=none`): the seven raw prompts of the Qwen4 measurement (51 to 53 tokens for the short
+ones, 544 for the long one), 200 greedy tokens, CUDA's text against the CPU's (three planes,
+its default prompt GEMM); `parity_bench` best of 3, two rounds at load 2 to 5:
+
+| CUDA | texts that are the CPU's (parting at step) | pp512 | pp4096 | tg128 |
+|---|---|---:|---:|---:|
+| before (`OXINFER_CUDA_ACT_PLANES=1`) | 4 of 7 (111, 3, 69, 1) | 1912 to 1948 | 894 to 898 | 66.9 to 67.4 |
+| default: the planes, the fast prompt | 4 of 7 (111, 3, 69, 1) | 1914 to 1934 | 890 to 904 | 67.6 to 67.9 |
+| `--prefill-gemm exact` | 6 of 7 (111) | 1390 to 1393 | 777 | 67.6 to 67.7 |
+
+The precise prompt costs 28% of the prompt speed at 512 tokens and 14% at 4096 (where the
+time goes at 4096 was not attributed), which is too much for a default at the common
+lengths: the prompt stays fast unless asked. The seventh text (the Rust prompt) parts at step 111 with every
+product exact on the device too (`OXINFER_METAL_MMA=0`: the same 200 tokens as with the
+precise prompt), and the CPU with its f32 prompt GEMM gives the CPU's text: it is the steps,
+the CPU's three int8 planes against the device's float matvecs, at a step where the CPU has
+its token at a log-probability of -0.97 over -1.86 and the device the other at -1.32 over
+-1.85. Not measured: a file whose formats have the int8 matvecs on CUDA (unsloth's Q4_K_M),
+where the steps take the planes (4% of the decode speed on Qwen4), and a CPU float pass as
+the reference of both.
