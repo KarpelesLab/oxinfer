@@ -596,10 +596,14 @@ pub fn private_dir(dir: &Path) -> Result<()> {
 /// directory, renamed into place.
 pub fn write_atomic(path: &Path, write: impl FnOnce(&mut std::io::BufWriter<File>) -> Result<()>) -> Result<u64> {
     let dir = path.parent().context("snapshot path has no directory")?;
+    // A name of this call's own: the process, and a count for two threads of it writing the
+    // same snapshot at once (each renames a whole file; the later one stays).
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = dir.join(format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{}.tmp",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("snapshot"),
-        std::process::id()
+        std::process::id(),
+        CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -617,6 +621,10 @@ pub fn write_atomic(path: &Path, write: impl FnOnce(&mut std::io::BufWriter<File
     });
     match r {
         Ok(n) => {
+            // One rename at a time in the process: Windows refuses a rename onto a file another
+            // rename is replacing.
+            static RENAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = RENAME.lock().unwrap_or_else(|e| e.into_inner());
             std::fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
             Ok(n)
         }
@@ -906,6 +914,38 @@ impl PromptCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two threads writing one snapshot path at once: each write is whole, both succeed, no
+    /// temporary file stays.
+    #[test]
+    fn write_atomic_from_two_threads() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-snapshot-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.bin");
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|sc| {
+            for byte in [1u8, 2] {
+                let (path, gate) = (&path, &gate);
+                sc.spawn(move || {
+                    for _ in 0..50 {
+                        write_atomic(path, |w| {
+                            use std::io::Write;
+                            w.write_all(&[byte; 4096])?;
+                            gate.wait();
+                            w.write_all(&[byte; 4096])?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let got = std::fs::read(&path).unwrap();
+        assert_eq!(got.len(), 8192);
+        assert!(got.iter().all(|&b| b == got[0]), "a torn snapshot");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "a temporary file stayed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("oxinfer-snap-{name}-{}", std::process::id()));
