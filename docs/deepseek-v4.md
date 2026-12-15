@@ -1052,8 +1052,9 @@ page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
   | 1,789 tokens | 46.2 / 80.4 / 67.4 s | 48.4 / 47.3 / 142.1 s | 59 s |
   | 9 tokens (not a bulk pass) | 5.2 / 5.1 / 5.2 s | 5.3 / 5.2 / 5.3 s | 2.7-2.8 s |
 
-  (The 79.9 s and 142.1 s runs read at 1.9-2.4 GB/s while another job on the machine built
-  and read from the same disk; a pass of 1,789 tokens uses nearly every expert, so the wired
+  (The 79.9 s and 142.1 s runs read at 1.9-2.4 GB/s instead of 4-5: another job was
+  compiling on the machine during the second, the first was not explained. A pass of 1,789
+  tokens uses nearly every expert, so the wired
   ones were hits and holding them cost nothing.)
 - The first tokens after such a prompt are slow on both paths, the part cache holding another
   subject's experts: a step misses 45-83 of its 240 experts instead of about 30 and takes
