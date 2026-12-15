@@ -1125,8 +1125,8 @@ one plane on both sides; the other families' graphs leave it at 0 and run as bef
   row's two f16 halves; faster than the int8 GEMM three times, 576 ms against 3 x 235 for a
   2048-token step: `OXINFER_CUDA_PLANES_DENSE=int8` is the other), the grouped experts on
   `gemmqx_K` once per plane (inputs and activations in three planes; a format without it, the
-  IQ2 and IQ1 ones and Q2_K, keeps its experts token by token on the exact kernels, since the
-  f16 grouped GEMM is one plane's rounding), and the attention on the
+  IQ2 and IQ1 ones and Q2_K, keeps its experts token by token on the steps' kernels, since
+  the f16 grouped GEMM is one plane's rounding), and the attention on the
   tensor cores with each operand as two f16 halves and three products where there was one
   (`dfattnx_D`, `dfattnxs_D`: 2e-6 from the definition in `cuda::tests`, where the f16 kernel
   is held to 1e-3; `OXINFER_CUDA_PLANES_ATTN=f16` or `f32` for the other two).
@@ -1161,14 +1161,14 @@ prompt kernels are at 39% of its prompt speed: a prompt is still read at 1.1k to
 
 ISTA-DASLab's GSQ-RCO `:IQ2_S` (four of the prompts, 200 tokens): CUDA's text was the CPU's
 in none of the four (parting at 128, 151, 16 and 15), and is in three now; the fourth parts
-at step 170 with every product exact too. Its experts are IQ2_S, which has no int8 kernels:
-decode steps were and are on the f32 ones (tg128 77.8 -> 73.6, the dense matrices' planes),
-and the prompt's experts leave the f16 grouped GEMM for the exact kernels token by token:
-pp512 1672 -> 635, pp4096 2085 -> 629 (with the f16 GEMM kept, 1213 and 1462, the text was
-the CPU's in one of the four). An exact GEMM grouped by expert for those formats would bring
-most of that back, as it would lower the 785 ms of the main file's experts: `gemmi_K` has
-the tiles for it in the Inkling engine's prompt path, and the decode plans do not use them
-yet.
+at step 170 with every product exact too. Its experts are IQ2_S, which has the int8 matvecs
+and no int8 GEMM (`cuda_gemmq.cu` takes nine formats): decode steps take the planes (tg128
+77.8 -> 73.6), and the prompt's experts leave the f16 grouped GEMM for the kernels of the
+steps, token by token: pp512 1672 -> 635, pp4096 2085 -> 629 (with the f16 GEMM kept, 1213
+and 1462, the text was the CPU's in one of the four). `gemmqx_K` for the IQ2 formats (their
+grid's values are int8 with a scale per 16) would bring most of that back, and an exact GEMM
+grouped by expert would lower the 785 ms of the main file's experts: `gemmi_K` has the tiles
+for it in the Inkling engine's prompt path, and the decode plans do not use them yet.
 
 `tests/cuda_qwen4.rs` (`OXINFER_TEST_QWEN4`: the GGUF's path) holds the device's logits over a
 prompt and 44 steps to the CPU's: 0.0003 apart on the median step here (1.17 with one plane).
