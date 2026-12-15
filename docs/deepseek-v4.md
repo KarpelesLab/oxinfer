@@ -570,19 +570,28 @@ gives the token count of the prompt `/v1/messages` feeds. A control token the to
 not define is an error that names it, as in `tokenize_prompt` (it used to be encoded as text);
 the tiny test tokenizer has `｜DSML｜` and the grounding tags for that. A reply that ends on
 tool calls has the text before `\n\n<｜DSML｜` as its text (the DSML block used to be part of
-it). On the one
-GGUF so far, AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF AD-MXFP4 (433 GB in ten parts, llama.cpp's
+it). On the GGUF run
+so far, AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF AD-MXFP4 (433 GB in ten parts, llama.cpp's
 layout with the table as a part of the folder, the release's MXFP4 experts), the loader maps
 all 1043 tensors, and the model runs on the weights, streamed, on the CPU and on the Metal
 decode stream ([below](#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights)). Its DSpark draft
 (`DeepSeek-V4.1-Flash-1214-DSpark.gguf`) runs on the weights too
 ([measured](#the-v41-draft-on-the-real-weights)).
 
+unsloth/DeepSeek-V4.1-Flash-1214-GGUF has the 1214 snapshot in the layout of its `-1017`
+repository: eleven builds from `UD-IQ1_S` (233.0 GB) to `BF16` (698.9 GB), each with the engram
+file as its last part, `dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` (7.98 GB) as the draft and
+`mmproj-BF16.gguf` for images. Checked on the real headers of the five `UD-IQ1_S` parts (the
+weights were not downloaded or run): the loader maps all 1043 tensors, and the tokenizer in the
+first part gives the encoder fixture's ids.
+
 ```sh
 # every part in one folder (233 GB with the engram tables)
 ./target/release/oxinfer --model unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S -p "Why is the sky blue?"
 # ISTA-DASLab: the parts and the engram file (231 GB), as run below
 ./target/release/oxinfer --model ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF:IQ1_M --think -p "..."
+# the 1214 snapshot in unsloth's builds (233 GB; `:UD-Q2_K_XL`, `:Q8_0`, ... for the larger ones)
+./target/release/oxinfer --model unsloth/DeepSeek-V4.1-Flash-1214-GGUF:UD-IQ1_S -p "Why is the sky blue?"
 # the 1214 snapshot, with the release's MXFP4 experts (433 GB)
 ./target/release/oxinfer --model AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4 -p "Why is the sky blue?"
 # AtomicChat: its parts and ISTA-DASLab's DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf beside them, then

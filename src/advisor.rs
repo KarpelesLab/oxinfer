@@ -734,6 +734,19 @@ pub const CATALOG: &[Model] = &[
     .fixed(Format::GgufLow, "GGUF UD-IQ1_S")
     .moe()
     .note("supported, untested; 111 GB of it engram tables read a few rows a token; image input from its mmproj file (the tower alone matches DeepSeek's code), not run on these weights"),
+    // The 1214 snapshot in unsloth's layout (as its 1017 repository: each quantization's last
+    // part is the engram file, a Q8_0 draft at the top level, the tower as mmproj files). The
+    // loader maps every tensor of the real UD-IQ1_S headers; the weights were not run.
+    Model::new(
+        "unsloth/DeepSeek-V4.1-Flash-1214-GGUF:UD-IQ1_S",
+        Kind::Chat,
+        748.0,
+        233.0,
+        &[Text, ImageInput, Thinking, Tools],
+    )
+    .fixed(Format::GgufLow, "GGUF UD-IQ1_S")
+    .moe()
+    .note("supported, untested on these weights (the loader maps the real headers, the tokenizer gives the encoder's ids); 111 GB of it engram tables read a few rows a token; larger builds up to BF16 (699 GB) as `:UD-Q2_K_XL`, `:Q8_0`, ...; the 1214 snapshot was run as AtomicChat's AD-MXFP4"),
     // The smallest complete V4.1 checkpoint (120.7 GB of backbone + the 110.6 GB engram file,
     // which `org/repo:IQ1_M` fetches as the build's sixth part): run on the real weights.
     Model::new(

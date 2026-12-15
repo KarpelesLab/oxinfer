@@ -2444,12 +2444,13 @@ mod tests {
         let (name, parts) = gguf_parts(repo, "DSpark", &list, None).unwrap();
         assert_eq!((name.as_str(), parts.len()), ("DeepSeek-V4.1-Flash-1214-DSpark.gguf", 1));
 
-        // unsloth's Mistral Large 4 and DeepSeek V4.1 1017: a Q8_0 draft at the top level, a
+        // unsloth's Mistral Large 4 and DeepSeek V4.1 1017 and 1214: a Q8_0 draft at the top level, a
         // BF16 one in `dspark/` (where no model looks). A model quantization named as the draft
         // (`Q8_0`) is the model.
         for (repo, m) in [
             ("unsloth/Mistral-Large-4-1T-A52B-GGUF", "Mistral-Large-4-1T-A52B"),
             ("unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "DeepSeek-V4.1-Flash-1017"),
+            ("unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "DeepSeek-V4.1-Flash-1214"),
         ] {
             let names = with(
                 [split(&format!("UD-Q2_K_XL/{m}-UD-Q2_K_XL"), 9), split(&format!("Q8_0/{m}-Q8_0"), 3)].concat(),
