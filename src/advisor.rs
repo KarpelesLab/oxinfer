@@ -716,13 +716,13 @@ pub const CATALOG: &[Model] = &[
     Model::new("baidu/Unlimited-SVG", Kind::Chat, 3.3, 6.7, &[Text, ImageInput])
         .moe()
         .note("an image redrawn as SVG markup; not a chat model"),
-    // DeepSeek V4.1 Flash: never run on the real weights (the
+    // DeepSeek V4.1 Flash: this conversion was never run on the real weights (the
     // agreement with DeepSeek's code is measured on tiny checkpoints). Sizes with the 111 GB of
     // engram tables (IQ4_NL), which every conversion needs. Images where the repository has
     // the vision tower as an mmproj file (0.97 GB, fetched with the model): the tower alone
     // matches DeepSeek's code on the released weights of both snapshots (the mmproj files of
-    // unsloth, ISTA-DASLab, ggml-org and AtomicChat, on the CPU and on CUDA), no image was run
-    // with a real language model. The tokenizer in each build's header gives the official
+    // unsloth, ISTA-DASLab, ggml-org and AtomicChat, on the CPU and on CUDA), and images were run
+    // with the 1214 language model only. The tokenizer in each build's header gives the official
     // one's ids (docs/deepseek-v4.md).
     Model::new(
         "unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S",
@@ -779,7 +779,7 @@ pub const CATALOG: &[Model] = &[
     .fixed(Format::GgufQ4, "GGUF AD-MXFP4")
     .speed(12.5, 40)
     .moe()
-    .note("tested: runs streamed (8.0 GB resident) on the CPU and on Metal, greedy tokens as llama.cpp's on chat prompts, 5-6 tok/s on an M3 Ultra with 96 GB (bound by storage: 290 GB of MXFP4 experts); image input from its mmproj file (the tower alone matches DeepSeek's code on the released weights); its DSpark draft (8.5 GB) is fetched with it"),
+    .note("tested: runs streamed (8.0 GB resident) on the CPU and on Metal, greedy tokens as llama.cpp's on chat prompts, 5-6 tok/s on an M3 Ultra with 96 GB (bound by storage: 290 GB of MXFP4 experts); image input from its mmproj file, run on these weights (drawn PNG and JPEG pictures described, one and two a prompt); its DSpark draft (8.5 GB) is fetched with it and used on the CPU path (5.8 against 5.5 tok/s), not by default on Metal there (4.8-6.1 against 5.5-6.3)"),
     Model::new(
         "unsloth/Mistral-Large-4-1T-A52B-GGUF:UD-Q2_K_XL",
         Kind::Chat,

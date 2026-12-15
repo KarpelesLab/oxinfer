@@ -199,6 +199,15 @@ expert kernels index with the GPU router's choice; the wrapped (wired) memory is
 90 GB on the 128 GB Mac. A chosen expert the cache does not hold is a miss, read after the pass,
 and the token runs again from the first layer that missed (see
 [DeepSeek V4.1 decode on the GPU](deepseek-v4.md#decode-on-the-gpu-a-whole-token-per-command-stream)).
+Wired, the part cache is memory the system cannot take back. A prefill pass that routes to most
+experts of every layer reads several times the part cache and keeps none of it there (above), so
+the plan lets go of every wrap before such a pass (one that could choose half of a layer's
+experts: 32 tokens for 384 experts and 6 a token) and wraps the part cache again at the first
+decode step, after the cache has dropped the parts whose pages the system took meanwhile
+(`StreamHook::prune_parts`: the first, middle and last page of each span are probed). DeepSeek
+V4.1 Flash 1214 AD-MXFP4 on a 96 GB M3 Ultra, 63 GB of part cache, a 217-token prompt after
+another prompt's run: 48-75 s with the wraps held, 21 s without
+([the runs](deepseek-v4.md#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights)).
 
 Darwin / Metal facts this rests on (M5 Max, measured with small Swift programs): creating a no-copy
 buffer touches nothing; the first command buffer that uses it wires the whole buffer (about 20 ms

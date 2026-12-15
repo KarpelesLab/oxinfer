@@ -72,7 +72,11 @@ DSpark drafts also serve the large MoE models, from a draft GGUF beside the mode
 [Mistral Large 4](mistral-large-4.md#dspark-speculative-decoding),
 [DeepSeek V4](deepseek-v4.md#dspark-speculative-decoding-for-deepseek-v4) and
 [DeepSeek V4.1](deepseek-v4.md#the-v41-draft) (whose draft has a Markov head and a confidence
-head; on Metal its target features are read from the GPU decode pass).
+head; on Metal its target features are read from the GPU decode pass). A streamed DeepSeek V4 /
+V4.1 target that decodes on the GPU with less than half of its routed experts in the part cache
+leaves a draft that was not asked for: there a verification pass costs a plain step per token
+([measured on the 1214 weights](deepseek-v4.md#the-v41-draft-on-the-real-weights)); `--draft auto`
+drafts anyway.
 
 A draft that was not asked for never stops a model from loading. When the draft found beside the
 model (or fetched with it) cannot be read or does not fit the model (a file cut short, another

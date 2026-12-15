@@ -201,7 +201,8 @@ from DeepSeek's `inference/model.py` (`DSparkBlock`, `forward_spec`) and llama.c
 
 The file is found by its release name too: `*-DSpark.gguf` (or `dspark*.gguf`) in the model's
 folder or the folder above the folder of its parts, as AtomicChat's repository lays them out, and
-is then used by default. Nothing has to be placed by hand: `--model org/repo:QUANT` fetches the
+is then used by default, except where decoding runs on the GPU and is bound by storage
+([below](#the-v41-draft-on-the-real-weights)). Nothing has to be placed by hand: `--model org/repo:QUANT` fetches the
 repository's draft with the model, to that place in the cache
 (`AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4` takes `DeepSeek-V4.1-Flash-1214-DSpark.gguf`,
 `unsloth/DeepSeek-V4.1-Flash-1017-GGUF:UD-IQ1_S` takes `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`),
@@ -239,9 +240,50 @@ bit (`deepseek41_gpu` `gpu_capture_matches_cpu`), and greedy decoding with the d
 tokens of plain greedy GPU decoding with 1, 2 and 4 drafts per round, also after a cut back to a
 checkpoint (`tests/deepseek41_dspark_metal.rs`).
 
-Not done: a run on the real weights (acceptance and speed are not measured; the header and the
-tiny models only), the activation-quantization simulations of the release's FP8 / FP4 code (left
-out, as for the target), and a comparison with llama.cpp's drafts.
+#### The V4.1 draft on the real weights
+
+DeepSeek-V4.1-Flash-1214 AD-MXFP4 with `DeepSeek-V4.1-Flash-1214-DSpark.gguf`, streamed on an M3
+Ultra with 96 GB ([the model's runs](#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights): the
+part cache holds 22% of the routed experts and decoding is bound by storage). "Why is the sky
+blue", no system prompt, 128 greedy tokens, three interleaved rounds (tok/s):
+
+| | drafts accepted | tokens a target pass | Metal | CPU |
+|---|---|---|---|---|
+| no draft | | 1 | 5.5 / 6.3 / 6.3 | 5.5 / 5.6 / 5.5 |
+| 3 drafts a round, confidence cutoff 0.85 (what a streamed target takes) | 64 of 82 (78%); CPU 62 of 82 | 2.02; CPU 1.95 | 4.8 / 6.1 / 6.1 | 5.8 / 5.8 / 5.8 |
+| 3 drafts, no cutoff (`--spec-draft-p-min 0`) | 76 of 150 (51%) | 2.49 | 4.7 / 4.7 / 4.7 | 5.0 / 5.0 / 5.1 |
+| 5 drafts, no cutoff (`--spec-draft-n-max 5`) | 82 of 220 (37%) | 2.82 | 4.0 / 4.0 / 4.1 | 4.3 |
+
+(Earlier rounds under more load: Metal 5.6-6.3 without the draft, 4.7 and 4.8 with it; 3.9 and
+4.9 with the cost-aware policy, `--mtp-cost`, which drafted in 3 rounds of 122.) Every drafted
+run gave the tokens of the plain greedy run, and `OXINFER_CHECK_SPEC=1` reported no difference
+between a verification pass and one-token steps, on Metal and on the CPU.
+`examples/dspark_check ... --k 5 --gen 128` on the same prompt: 82 of 220 drafts accepted on
+Metal (per position 11, 12, 9, 5, 3, 5 rounds with 0 to 5 accepted of 45), 81 of 218 on the CPU,
+the same tokens as plain decoding.
+
+Why the draft does not pay here. A draft pass is cheap once the draft's 8.5 GB are in memory
+(20-30 ms; the first one reads them: 4.5-5 s, and 79 s in one run under memory pressure). The
+verification pass is not: each of its tokens routes to its own 240 experts, the part cache
+misses about as many of them as for a plain step, and those reads are the step. On Metal a pass
+of 1 / 2 / 3 / 4 tokens took 141 / 267 / 369 / 555 ms (medians of one run), so a round that
+checks 3 drafts costs four plain steps and has to yield four tokens to break even; at 78%
+accepted it yields 2. The CPU path gains a little (5.8 against 5.5 tok/s) because its plain step
+also reads the dense weights once per pass, which the GPU stream does not.
+
+So the draft nobody asked for is left out when the target streams, its part cache holds less
+than half of its routed experts and decoding runs on the GPU (`dspark::ds4_default_draft_pays`;
+the CLI says so in a note): the Metal default is then the plain 5.5-6.3 tok/s. `--draft auto`
+(engine `draft=auto`) still drafts, and the CPU path keeps the draft. Not measured: a machine
+whose part cache holds most of the experts (there the rule keeps the draft).
+
+Other cache policies would not change this: on the part requests of a 600-token Metal decode
+(163,795 requests for 8,770 distinct experts, a cache of 3,360), least-recently-used misses
+10.1% after warm-up, segmented LRU 10.0%, decayed frequency 9.7%, and the clairvoyant policy
+(evict the part needed last) 4.3% (`OXINFER_STREAM_PART_TRACE=FILE` records the requests).
+
+Not done: the activation-quantization simulations of the release's FP8 / FP4 code (left out, as
+for the target), and a comparison with llama.cpp's drafts.
 
 ## DeepSeek V4.1 Flash
 
@@ -520,8 +562,8 @@ GGUF so far, AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF AD-MXFP4 (433 GB in ten pa
 layout with the table as a part of the folder, the release's MXFP4 experts), the loader maps
 all 1043 tensors, and the model runs on the weights, streamed, on the CPU and on the Metal
 decode stream ([below](#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights)). Its DSpark draft
-(`DeepSeek-V4.1-Flash-1214-DSpark.gguf`) loads too ([the V4.1 draft](#the-v41-draft); headers
-only as well).
+(`DeepSeek-V4.1-Flash-1214-DSpark.gguf`) runs on the weights too
+([measured](#the-v41-draft-on-the-real-weights)).
 
 ```sh
 # every part in one folder (233 GB with the engram tables)
@@ -745,7 +787,20 @@ and the second prompt (`return_token_ids`) is the first one, then
 `<｜end▁of▁sentence｜><｜User｜><tool_result>...</tool_result>` and the generation prompt,
 with the first prompt reused from the cache; in chat mode the same without the reasoning.
 
-Not run: an image with the real language model.
+With the real language model (DeepSeek-V4.1-Flash-1214 AD-MXFP4 and its `mmproj` file, M3 Ultra
+with 96 GB, `--model AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4 --temp 0`, Metal and
+`--device cpu`, eight runs): the replies describe the pictures. Drawn test pictures of 448 x 448:
+a red circle, a blue square and the text "HELLO 42" as PNG ("a red circle on the left, a blue
+square on the right, and the text HELLO 42 below them"); a house under a sun as JPEG (sky, sun,
+grass, a brown house with a red roof, door and window); two pictures in one prompt (the house,
+then a yellow triangle with "STOP": both described, in order); and the ordered form
+(`-p "Look at this." --image shapes.jpg -p "What is it?"`). An image is 256 prompt tokens; the
+270-token prompt prefilled in 27 s on the CPU and in 46-137 s on Metal in these runs; without
+the system prompt (217 tokens) Metal took 48-75 s and takes 21 s since the decode plan lets go
+of its wired experts for the pass (see prefill under
+[the model's runs](#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights)). The expert reads
+bound it. Not run: photographs, pictures of other sizes, the server and the web UI on these
+weights.
 
 ```sh
 ./target/release/oxinfer --model AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4 \
@@ -862,7 +917,7 @@ Ultra with 96 GB of memory, against llama.cpp `a10292098` (CPU, mmap) on the sam
 machine ran other jobs (load average 3-17 through the runs). `--model
 AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF:AD-MXFP4` fetched the ten parts and the `mmproj` file
 and nothing else of the repository; the draft file was fetched by hand (the build that
-downloaded predates the default draft; a later build finds it there and drafts with it).
+downloaded predates the default draft).
 
 Streamed with the default budget (72 GB): 8.0 GB resident, 12.5 GB read per token, the experts
 read on demand through a 63.4 GB part cache, 22% of them. The process's own memory (peak
@@ -888,11 +943,62 @@ page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
   front, 0.0004 to the int8 GEMM, 0.0004 to Metal and 0.0014 to llama.cpp. So on the three
   short raw prompts the greedy tokens part from llama.cpp's at steps 0 to 19, and on the
   562-token wikitext excerpt at step 8 (mean KL 0.014-0.015 until then).
-- Perplexity, wikitext-2 test, 4 chunks of 512 (no BOS, as above), Metal prefill: 2.0994 against
-  llama.cpp's 2.0854; chunk by chunk 2.377 / 4.320 / 1.299 / 1.457 against 2.254 / 4.393 /
-  1.308 / 1.461 (+5.5%, -1.7%, -0.7%, -0.3%). Four chunks do not tell a bias from that
-  instability; more were not run (3.3 minutes a chunk here, 2.0 with llama.cpp: see prefill
-  below).
+- Where that difference arises (`deepseek4_check --layers`: the residual stream entering every
+  layer, here on a 15-token code prompt, against the CPU path with float activations). It is
+  the 8-bit activation rounding of the CPU prefill GEMM, from the first layers on, and no
+  Metal kernel: one int8 plane is 8e-2 off (relative, per position) by layer 2 and 0.2-0.7 at
+  the last layer (KL of the next-token distribution 6.1e-3 on this prompt), two planes
+  (`OXINFER_PREFILL_GEMM=int8x2`) stay within 5e-4 (KL 6.5e-8). The Metal prefill is 0.2-0.5
+  off (KL 3.6e-3) because a prompt this short leaves most matmuls to those CPU kernels (Metal
+  takes passes of 16 tokens and more): with all of them on the CPU it gives the CPU's numbers
+  exactly, with `OXINFER_PREFILL_GEMM=f32` it is within 4e-3 of the float CPU path (KL
+  2.1e-7), and the device attention makes no difference (`OXINFER_DS4_GPU_ATTN=0`). With the
+  BOS in front the same rounding leaves KL 5.9e-7 (one plane), 8.9e-7 (Metal) and 5e-10 (two
+  planes): the BOS row carries activations of norm up to 6.5e5 that the later positions attend
+  to, and without it the first layers amplify the rounding instead (the error is spread over
+  the hidden dimensions, 2-4% of it in the blocks with the largest values).
+- The default stays one plane; two were tried as the default of a streamed V4.1 model and
+  taken out again. What two planes buy, chunk by chunk against float activations
+  (`OXINFER_PREFILL_GEMM=f32`), wikitext-2, 512 tokens, CPU: with a BOS they are off by +0.7%
+  / -1.1% / 0.0% / 0.0% of the chunk's perplexity where one plane is off by +2.0% / -3.6% /
+  -0.6% / -0.1% (four chunks: 2.0301 and 2.0196 against 2.0321; llama.cpp 2.0247, Metal
+  2.0328); without a BOS, -1.3% / -0.2% / -0.1% / 0.0% / 0.0% / 0.0% against -2.4% / -0.5% /
+  -0.3% / -0.5% / +2.4% / -0.7% (six chunks: 1.8550 and 1.8537 against 1.8601). So one plane
+  is noisier by the chunk, as noisy as llama.cpp's rounding and as the Metal prefill (+2.5% /
+  -1.3% / -0.8% / -0.3% from the float CPU path with a BOS), and not biased. What they cost
+  on the CPU, each run after the same other prompt's run, interleaved: a 521-token prefill
+  34.7 and 34.5 s against 32.5 and 32.6 s, a 1,789-token one 64.3 and 61.4 s against 52.8 and
+  52.9 s (its matmuls 13.4-14.2 ms a token instead of 9.6): the reads bound a pass of a few
+  hundred tokens, but not all of a long one. 6% to 19% of the prefill for less noise in a
+  number that is right on average was not taken; `OXINFER_PREFILL_GEMM=int8x2` (or `f32`) is
+  there for raw prompts without a BOS and for measurements.
+- Sampled text (`--seed 7`, the default temperature, the lighthouse prompt, 48 tokens) is the
+  same from run to run and differs between decode paths, as it must where two tokens are near
+  even: the build before the MXFP4 expert kernels (`fffe2c1d`) and this one give the same 73
+  prompt tokens and the same 48 tokens on the CPU, with and without the draft and with and
+  without the system prompt. On Metal the old build gives another 48 from the 19th token on,
+  twice; this build gives those too with `--stream-gpu off` (Metal prefill, steps on the CPU,
+  which is what the old build ran: its GPU decode plan declined MXFP4 experts), and with its
+  default, GPU decode steps, the tokens of the CPU run, with and without the draft. So the
+  text of a seed changed on Metal with the commit that made the GPU decode take MXFP4
+  experts (`24b105e7`), by the change of path, not by tokenization, chat rendering or
+  sampling; that commit alone was not built to confirm it.
+- Perplexity, wikitext-2 test, chunks of 512 tokens, one pass a chunk, against llama.cpp on the
+  same token ids (the first 14,050 ids of the text are the same in both, `llama-tokenize`).
+  Without a BOS (what the file's `add_bos_token` gives), 32 chunks, Metal prefill: **2.5357
+  against llama.cpp's 2.5499**; the chunks' own perplexities differ by -3.5% to +4.1%
+  (standard deviation 1.7%), so the mean difference is -0.56% with a standard error of 0.30%,
+  ours the lower one on 22 of 32. With a BOS as each chunk's first token (`deepseek4_check
+  --ppl ... --bos`, llama-perplexity with `--override-kv
+  tokenizer.ggml.add_bos_token=bool:true`), 16 chunks: **2.1366 against 2.1364** (+0.01%,
+  standard error 0.46%; chunks -3.1% to +4.5%). So there is no bias, with or without the BOS,
+  and the differences by chunk are this model's sensitivity to rounding at 512 tokens of
+  context, of which the BOS is not the cause: float activations on the CPU are +6.8% from
+  llama.cpp on the first chunk without a BOS and +1.8% with one, and the paths differ among
+  themselves as much (first six chunks without a BOS: CPU 1.8537, two int8 planes 1.8550,
+  floats 1.8601, Metal 1.8488, llama.cpp 1.8444). A chunk takes 32-34 s on Metal and 28-32 s
+  on the CPU, 129-133 s with llama.cpp; the 180-216 s of an earlier run here were two passes
+  of 256 tokens a chunk, each reading most experts, under the wired wraps described below.
 - CPU decode against Metal decode, the same six prompts: the same tokens at all 33 steps on four
   (mean KL 0.0002-0.008), and on two of the three short raw prompts without a BOS a parting at
   steps 0 and 2 (the instability above; with the BOS, 33 of 33 twice, mean KL 0.0001-0.0009,
@@ -916,20 +1022,52 @@ page cache included, 72-76 GB on the CPU path and 9-37 GB on Metal.
 - Expert prediction into a full part cache cost speed here: 4.3-4.7 tok/s with it (33 experts
   read ahead a step for 25 misses instead of 29) against 6.0-6.3 without, so the default now
   predicts only while the part cache has room (`--stream-predict 2` forced: 4.6 tok/s).
-- With the DSpark draft, which is the default once its file is there, one run of the same
-  prompt (with the default system prompt): 4.5 tok/s, 79% of 43 drafts accepted, 1.57 tokens a
-  forward.
+- With the DSpark draft: slower than without on Metal, slightly faster on the CPU, so Metal
+  does not take it by default on this machine
+  ([measurements](#the-v41-draft-on-the-real-weights)).
 - Prefill is bound by storage too: a pass of a few hundred tokens routes to most experts of
-  every layer, and the part cache holds 22% of them. 562 tokens of wikitext: 25-116 s on Metal
-  and 33-44 s on the CPU, by what the runs before left in the page cache (25 s is 22.6 tok/s);
-  chat prompts with the tool descriptions (450-489 tokens): 37-93 s; 512-token chunks back to
-  back (the perplexity run): 180-216 s each, where llama.cpp took 117 s (not looked into). The
-  20-token prompt: 4.3-4.4 s on the CPU path, 7.3-12 s on Metal (3360 expert buffers are
-  wrapped first, 1.2-6.9 s).
-- A long prompt, the passphrase test above at 7,067 tokens, Metal: prefill 37.4 tok/s (189 s,
+  every layer (217 of 384 a layer for a 217-token pass, 304 for 1,789 tokens), the part cache
+  holds 22% of them, and a pass reads 100-175 GB at up to 5.7 GB/s. On the CPU: 521 tokens of
+  wikitext in 32.9-33.3 s (three runs, each after another prompt's run; 26-28 s when the run
+  before was the same prompt), a 217-token pass (a prompt with a picture) in 27-28.5 s, 1,789
+  tokens in 59 s. The 9-token prompt: 2.7-2.8 s on the CPU path, 5.1-5.9 s on Metal (the
+  expert buffers are wrapped first).
+- Metal prefill was two to five times slower than that for prompts of a few hundred tokens,
+  and it was memory, not the GPU. The decode plan wraps the experts of the part cache while
+  the prompt is processed, and wrapped experts are wired: 63 GB that the system cannot take
+  back, on top of the 8 GB resident, while the pass reads its own experts through what is left
+  of 96 GB. The experts wired were another prompt's (what the run before left in memory), so
+  few of them were of use, the reads stalled and the GPU waited for pages (25-76 s of "GPU
+  time" for 250-400 small submissions). A bulk pass, one of 32 tokens or more here (enough
+  for half of a layer's experts to be chosen), now lets the wraps go first and the plan wraps
+  again at the first decode step, after the part cache has forgotten the experts the system
+  dropped meanwhile (`deepseek41::gpu::before_bulk_pass`, `StreamHook::prune_parts`). Each
+  run after another prompt's run, old build and new interleaved:
+
+  | prompt | wraps held | let go | CPU |
+  |---|---|---|---|
+  | 217 tokens (picture) | 48.3 / 58.2 / 61.3 s (74.8 and 74.9 in an earlier pair) | 21.2 / 21.2 / 20.8 s | 27-28.5 s |
+  | 521 tokens | 87.7 / 98.8 / 190.0 s | 40.2 / 79.9 / 33.6 s | 32.9 / 33.3 / 33.3 s |
+  | 1,789 tokens | 46.2 / 80.4 / 67.4 s | 48.4 / 47.3 / 142.1 s | 59 s |
+  | 9 tokens (not a bulk pass) | 5.2 / 5.1 / 5.2 s | 5.3 / 5.2 / 5.3 s | 2.7-2.8 s |
+
+  (The 79.9 s and 142.1 s runs read at 1.9-2.4 GB/s while another job on the machine built
+  and read from the same disk; a pass of 1,789 tokens uses nearly every expert, so the wired
+  ones were hits and holding them cost nothing.)
+- The first tokens after such a prompt are slow on both paths, the part cache holding another
+  subject's experts: a step misses 45-83 of its 240 experts instead of about 30 and takes
+  200-320 ms on Metal, 130-240 ms of it expert reads (6 GB/s) and 50-75 ms GPU time in 20-27
+  passes (`OXINFER_DS41_TRACE=1`). The 96 tokens after the 521-token prompt: 19.2 s on Metal
+  (5.0 tok/s; the 3,360 experts wrapped in 0.8 s at the first step) and 19.9 s on the CPU path
+  (4.8 tok/s), the same tokens. Over the first 48 tokens the runs above gave 14.9 and 20.1 s
+  on Metal (19.2 and 41.2 s with the wraps held through the prefill) and 12.0 s on the CPU.
+- Long prompts, the passphrase test above, Metal. 7,067 tokens: prefill 37.4 tok/s (189 s,
   641.5 GB read from storage, 3.4 GB/s), the passphrase found, peak footprint 7.0 GB; the 14
   tokens of the answer at 2.9 tok/s with prompt-lookup drafting (the prefill leaves other
-  experts in the part cache than decoding uses). Longer prompts were not run.
+  experts in the part cache than decoding uses). 16,052 tokens (72 kB of wikitext, the
+  passphrase 2% in): prefill 35.2 tok/s (456 s, 1,349.5 GB read from storage, 3.0 GB/s, the
+  reads 65% of the time), the passphrase found, the 13 tokens of the answer at 2.4 tok/s.
+  Longer prompts were not run.
 
 #### Decode and prefill against llama.cpp
 
@@ -1431,9 +1569,8 @@ SIMD-group splits of the one-token kernel (1, 2, 4 a row) are within 5% or slowe
 Not done: a cold step whose reads overlap its GPU work (it would need the experts of a run known
 a run ahead; predictions two chunks ahead were too inaccurate to try in time); fewer barriers.
 
-Not done for V4.1: an image run with the real language model (the tower and the prompt are
-verified [above](#image-input));
-DSpark on the real weights ([the V4.1 draft](#the-v41-draft): tiny models and the real
-header only); the other GGUF builds on their real weights (unsloth's, the Coder and
+Not done for V4.1: photographs and the server with the real language model (drawn pictures
+were run from the command line, [above](#image-input)); the other GGUF builds on their real
+weights (unsloth's, the Coder and
 AtomicChat builds: headers only); the FP8 / FP4 release. Runtime interventions use V4's hook points and were not measured on this
 architecture.
