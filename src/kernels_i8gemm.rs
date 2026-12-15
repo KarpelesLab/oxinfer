@@ -158,11 +158,13 @@ struct Xs {
 }
 
 /// Activations `[t, n_in]` for the GEMM: per block of 32, int8 values `q1` with scale
-/// `s1 = amax / 127`, and with `two` planes also the rounding residual in int8 at a step of
-/// `s1 / 254`: `x ~ s1 / 254 * (254 q1 + q2)` (errors below `amax / 64516`, about 16-bit
-/// precision; one plane gives the decode kernels' `amax / 254`). A token's row holds, per block
-/// and half of 16, `q1` (then `q2`) vectors. `s` is the scale of the integer sums (`s1`, or
-/// `s1 / 254` with two planes); `f` the exact f32 block sums.
+/// `s1 = amax / 127`, and with two planes (`np`) also the rounding residual in int8 at a step
+/// of `s1 / 254`: `x ~ s1 / 254 * (254 q1 + q2)` (errors below `amax / 64516`, about 16-bit
+/// precision; one plane gives the decode kernels' `amax / 254`). With three, what the two
+/// leave, at a step of `s1 / 254 / 254` (a float32's own precision). A token's row holds, per
+/// block and half of 16, `q1` (then `q2`, then `q3`) vectors. `s` is the scale of the integer
+/// sums (`s1`, or `s1 / 254` with two planes and three: the third's sums take a 254th of it);
+/// `f` the exact f32 block sums.
 ///
 /// The residual is needed in every matrix: on Llama 3.2 1B, two planes for only the blocks with
 /// the largest steps (95% of the squared rounding error) or for only the down projections left
@@ -178,21 +180,22 @@ pub(crate) struct I8Act {
     f: Vec<f32>,
     t: usize,
     n_in: usize,
-    two: bool,
+    np: usize,
     pairs: bool,
 }
 
 impl I8Act {
     /// The activations in the layout of the GEMM that [`gemm_rows`] runs on this CPU.
-    pub(crate) fn new(x: &[f32], t: usize, n_in: usize, two: bool) -> Self {
-        Self::with_layout(x, t, n_in, two, !two && mmla())
+    /// `np` planes: 1 to [`crate::kernels::I8_MAX_PLANES`].
+    pub(crate) fn new(x: &[f32], t: usize, n_in: usize, np: usize) -> Self {
+        Self::with_layout(x, t, n_in, np, np == 1 && mmla())
     }
 
-    fn with_layout(x: &[f32], t: usize, n_in: usize, two: bool, pairs: bool) -> Self {
+    fn with_layout(x: &[f32], t: usize, n_in: usize, planes: usize, pairs: bool) -> Self {
         assert_eq!(x.len(), t * n_in);
-        assert!(n_in.is_multiple_of(QBLOCK) && !(two && pairs));
+        assert!(n_in.is_multiple_of(QBLOCK) && (1..=crate::kernels::I8_MAX_PLANES).contains(&planes) && !(planes > 1 && pairs));
         let nb = n_in / QBLOCK;
-        let planes = if two { 2 } else { 1 };
+        let two = planes > 1;
         let np = t.div_ceil(2);
         let mut a = Self {
             q: vec![0; if pairs { np * 2 * n_in } else { t * n_in * planes }],
@@ -200,7 +203,7 @@ impl I8Act {
             f: vec![0.0; if pairs { np * nb * 4 } else { t * nb }],
             t,
             n_in,
-            two,
+            np: planes,
             pairs,
         };
         struct P(*mut i8, *mut f32, *mut f32);
@@ -220,6 +223,8 @@ impl I8Act {
                 let amax = vmaxnmvq_f32(m);
                 let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
                 let s1 = amax / 127.0;
+                let (s2, _) = crate::kernels::i8_plane_step(s1, inv, 1);
+                let (_, i3) = crate::kernels::i8_plane_step(s1, inv, 2);
                 let o = p.0.add((c * n_in + 32 * b) * planes);
                 // Pair layout: this token's 8 bytes of each 16 of its pair.
                 let (pr, k) = (c / 2, c % 2);
@@ -227,12 +232,19 @@ impl I8Act {
                 for h in 0..2 {
                     let mut q1 = [vdupq_n_s32(0); 4];
                     let mut q2 = [vdupq_n_s32(0); 4];
+                    let mut q3 = [vdupq_n_s32(0); 4];
                     for i in 0..4 {
                         let xv = v[4 * h + i];
                         q1[i] = vcvtaq_s32_f32(vmulq_n_f32(xv, inv));
                         if two {
                             let e = vfmsq_n_f32(xv, vcvtq_f32_s32(q1[i]), s1);
                             q2[i] = vcvtaq_s32_f32(vmulq_n_f32(e, inv * 254.0));
+                            if planes > 2 {
+                                // (The stored `q2`: an int8.)
+                                let k = vmaxq_s32(vminq_s32(q2[i], vdupq_n_s32(127)), vdupq_n_s32(-128));
+                                let e = vfmsq_n_f32(e, vcvtq_f32_s32(k), s2);
+                                q3[i] = vcvtaq_s32_f32(vmulq_n_f32(e, i3));
+                            }
                         }
                     }
                     let n8 = |q: &[int32x4_t; 4]| {
@@ -249,7 +261,10 @@ impl I8Act {
                     }
                     vst1q_s8(o.add(16 * planes * h), n8(&q1));
                     if two {
-                        vst1q_s8(o.add(32 * h + 16), n8(&q2));
+                        vst1q_s8(o.add(16 * planes * h + 16), n8(&q2));
+                    }
+                    if planes > 2 {
+                        vst1q_s8(o.add(16 * planes * h + 32), n8(&q3));
                     }
                 }
                 if pairs {
@@ -277,7 +292,7 @@ impl I8Act {
         let nb = self.n_in / QBLOCK;
         debug_assert!(!self.pairs);
         Xs {
-            q: unsafe { self.q.as_ptr().add(c * self.n_in * if self.two { 2 } else { 1 }) },
+            q: unsafe { self.q.as_ptr().add(c * self.n_in * self.np) },
             s: unsafe { self.s.as_ptr().add(c * nb) },
             f: unsafe { self.f.as_ptr().add(c * nb) },
             n_in: self.n_in,
@@ -474,10 +489,10 @@ unsafe fn mkern<const RP: usize, const TP: usize, const SC16: bool, const MIN: b
     }
 }
 
-/// One block `b` of [`kern`] added into `f`: `PL` planes in the activation layout, `P2` whether
-/// this block multiplies the residual one.
+/// One block `b` of [`kern`] added into `f`: `PL` planes of activations (the first two as one
+/// integer sum, `254 q1 + q2`; the third's sum scaled and added after it).
 #[inline(always)]
-unsafe fn block<const G: usize, const T: usize, const SC16: bool, const MIN: bool, const PL: usize, const P2: bool>(
+unsafe fn block<const G: usize, const T: usize, const SC16: bool, const MIN: bool, const PL: usize>(
     tiles: &[&Tile; G],
     x: &Xs,
     b: usize,
@@ -485,10 +500,10 @@ unsafe fn block<const G: usize, const T: usize, const SC16: bool, const MIN: boo
 ) {
     let n_in = x.n_in;
     let nb = n_in / QBLOCK;
-    let np = if P2 { 2 } else { 1 };
+    let np = PL;
     let zero = vdupq_n_s32(0);
     // [plane][half (SC16) or 0][g][t]
-    let mut a = [[[[zero; T]; G]; 2]; 2];
+    let mut a = [[[[zero; T]; G]; 2]; 3];
     for h in 0..2 {
         let w: [[int8x16_t; 4]; G] =
             std::array::from_fn(|g| std::array::from_fn(|j| vld1q_s8(tiles[g].q.as_ptr().add(b * 128 + 64 * h + 16 * j))));
@@ -528,7 +543,7 @@ unsafe fn block<const G: usize, const T: usize, const SC16: bool, const MIN: boo
                     a[p][0][g][t]
                 }
             };
-            let iv = if !P2 {
+            let iv = if PL == 1 {
                 vcvtq_f32_s32(sum(0))
             } else if SC16 {
                 vfmaq_n_f32(vcvtq_f32_s32(sum(1)), vcvtq_f32_s32(sum(0)), 254.0)
@@ -537,6 +552,9 @@ unsafe fn block<const G: usize, const T: usize, const SC16: bool, const MIN: boo
             };
             let xs = *x.s.add(t * nb + b);
             let mut v = vfmaq_f32(f[g][t], iv, vmulq_n_f32(ds, xs));
+            if PL == 3 {
+                v = vfmaq_f32(v, vcvtq_f32_s32(sum(2)), vmulq_n_f32(ds, xs * (1.0 / 254.0)));
+            }
             if MIN {
                 v = vfmsq_f32(v, mn, vdupq_n_f32(*x.f.add(t * nb + b)));
             }
@@ -545,21 +563,17 @@ unsafe fn block<const G: usize, const T: usize, const SC16: bool, const MIN: boo
     }
 }
 
-/// `G` tiles (4 rows each) against `T` tokens over all of `n_in`: `out[g][t]` = 4 rows. `TWO`:
-/// activations with a residual plane (see [`I8Act`]).
+/// `G` tiles (4 rows each) against `T` tokens over all of `n_in`: `out[g][t]` = 4 rows. `PL`:
+/// the activations' planes (see [`I8Act`]).
 #[inline(always)]
-unsafe fn kern<const G: usize, const T: usize, const SC16: bool, const MIN: bool, const TWO: bool>(
+unsafe fn kern<const G: usize, const T: usize, const SC16: bool, const MIN: bool, const PL: usize>(
     tiles: [&Tile; G],
     x: Xs,
 ) -> [[float32x4_t; T]; G] {
     let nb = x.n_in / QBLOCK;
     let mut f = [[vdupq_n_f32(0.0); T]; G];
     for b in 0..nb {
-        if TWO {
-            block::<G, T, SC16, MIN, 2, true>(&tiles, &x, b, &mut f);
-        } else {
-            block::<G, T, SC16, MIN, 1, false>(&tiles, &x, b, &mut f);
-        }
+        block::<G, T, SC16, MIN, PL>(&tiles, &x, b, &mut f);
     }
     f
 }
@@ -568,7 +582,7 @@ unsafe fn kern<const G: usize, const T: usize, const SC16: bool, const MIN: bool
 /// partial sums at `f[g]` (`T` vectors of 4 rows). A row's sum over all blocks, taken in order
 /// from zero through any split into ranges, is the same chain of f32 operations as [`kern`]'s.
 #[inline(always)]
-unsafe fn kern_range<const G: usize, const T: usize, const SC16: bool, const MIN: bool, const TWO: bool>(
+unsafe fn kern_range<const G: usize, const T: usize, const SC16: bool, const MIN: bool, const PL: usize>(
     tiles: [&Tile; G],
     x: Xs,
     b0: usize,
@@ -577,11 +591,7 @@ unsafe fn kern_range<const G: usize, const T: usize, const SC16: bool, const MIN
 ) {
     let mut v: [[float32x4_t; T]; G] = std::array::from_fn(|g| std::array::from_fn(|t| vld1q_f32(f[g].add(4 * t))));
     for b in b0..b1 {
-        if TWO {
-            block::<G, T, SC16, MIN, 2, true>(&tiles, &x, b, &mut v);
-        } else {
-            block::<G, T, SC16, MIN, 1, false>(&tiles, &x, b, &mut v);
-        }
+        block::<G, T, SC16, MIN, PL>(&tiles, &x, b, &mut v);
     }
     for g in 0..G {
         for (t, s) in v[g].iter().enumerate() {
@@ -652,10 +662,10 @@ pub(crate) fn job_rows() -> Option<usize> {
     Some(tuning().2).filter(|&r| r > 0)
 }
 
-/// Tokens per micro-kernel call: 4 with one activation plane, 2 with two (more spill, and the
-/// per-16 scale formats spill earlier: Q6_K at 4 tokens with two planes ran at 0.65x).
-fn tokens_per_call(two: bool) -> usize {
-    if two { 2 } else { 4 }
+/// Tokens per micro-kernel call: 4 with one activation plane, 2 with two or three (more spill,
+/// and the per-16 scale formats spill earlier: Q6_K at 4 tokens with two planes ran at 0.65x).
+fn tokens_per_call(np: usize) -> usize {
+    if np > 1 { 2 } else { 4 }
 }
 
 /// Per-thread unpacking buffers.
@@ -722,12 +732,12 @@ unsafe fn gemm_rows_blocked<M: QMat + ?Sized>(
     }
     let nb = n_in / QBLOCK;
     let kbb = (kb / QBLOCK).max(1);
-    let tmax = tokens_per_call(xa.two);
+    let tmax = tokens_per_call(xa.np);
     let ntg = (c1 - c0).div_ceil(tmax);
     // Two tiles per call, 8 chains of SDOTs instead of 4, where their sums fit the registers
     // (one activation plane, one integer sum per block of 32): +10% on a Cortex-X925, +4% on
     // an A725 (Q4_K, Q8_0); with a sum per 16 inputs (Q6_K, Q3_K) it spills, at 0.65x.
-    let pair = pair && !xa.two && !lay.sc16;
+    let pair = pair && xa.np == 1 && !lay.sc16;
     scratch::SCRATCH.with(|sc| {
         let mut sc = sc.borrow_mut();
         let Scratch { rows, group, acc, .. } = &mut *sc;
@@ -754,15 +764,19 @@ unsafe fn gemm_rows_blocked<M: QMat + ?Sized>(
                     let fp = |i: usize| ap.add((i * ntg + tg) * 16);
                     macro_rules! go {
                         ($G:literal, $T:literal, $tiles:expr, $f:expr) => {
-                            match (lay.sc16, lay.min32, xa.two) {
-                                (false, false, false) => kern_range::<$G, $T, false, false, false>($tiles, x, b0, b1, $f),
-                                (false, true, false) => kern_range::<$G, $T, false, true, false>($tiles, x, b0, b1, $f),
-                                (true, false, false) => kern_range::<$G, $T, true, false, false>($tiles, x, b0, b1, $f),
-                                (true, true, false) => kern_range::<$G, $T, true, true, false>($tiles, x, b0, b1, $f),
-                                (false, false, true) => kern_range::<$G, $T, false, false, true>($tiles, x, b0, b1, $f),
-                                (false, true, true) => kern_range::<$G, $T, false, true, true>($tiles, x, b0, b1, $f),
-                                (true, false, true) => kern_range::<$G, $T, true, false, true>($tiles, x, b0, b1, $f),
-                                (true, true, true) => kern_range::<$G, $T, true, true, true>($tiles, x, b0, b1, $f),
+                            match (lay.sc16, lay.min32, xa.np) {
+                                (false, false, 1) => kern_range::<$G, $T, false, false, 1>($tiles, x, b0, b1, $f),
+                                (false, true, 1) => kern_range::<$G, $T, false, true, 1>($tiles, x, b0, b1, $f),
+                                (true, false, 1) => kern_range::<$G, $T, true, false, 1>($tiles, x, b0, b1, $f),
+                                (true, true, 1) => kern_range::<$G, $T, true, true, 1>($tiles, x, b0, b1, $f),
+                                (false, false, 2) => kern_range::<$G, $T, false, false, 2>($tiles, x, b0, b1, $f),
+                                (false, true, 2) => kern_range::<$G, $T, false, true, 2>($tiles, x, b0, b1, $f),
+                                (true, false, 2) => kern_range::<$G, $T, true, false, 2>($tiles, x, b0, b1, $f),
+                                (true, true, 2) => kern_range::<$G, $T, true, true, 2>($tiles, x, b0, b1, $f),
+                                (false, false, _) => kern_range::<$G, $T, false, false, 3>($tiles, x, b0, b1, $f),
+                                (false, true, _) => kern_range::<$G, $T, false, true, 3>($tiles, x, b0, b1, $f),
+                                (true, false, _) => kern_range::<$G, $T, true, false, 3>($tiles, x, b0, b1, $f),
+                                (true, true, _) => kern_range::<$G, $T, true, true, 3>($tiles, x, b0, b1, $f),
                             }
                         };
                     }
@@ -928,7 +942,7 @@ unsafe fn gemm_rows_whole<M: QMat + ?Sized>(m: &M, xa: &I8Act, c0: usize, c1: us
     scratch::SCRATCH.with(|sc| {
         let mut sc = sc.borrow_mut();
         let Scratch { tiles: tl, rows, .. } = &mut *sc;
-        let tmax = tokens_per_call(xa.two);
+        let tmax = tokens_per_call(xa.np);
         let mut r = r0;
         while r < r1 {
             let groups = (r1 - r).div_ceil(4).min(G);
@@ -954,15 +968,19 @@ unsafe fn gemm_rows_whole<M: QMat + ?Sized>(m: &M, xa: &I8Act, c0: usize, c1: us
                 macro_rules! go {
                     ($G:literal, $T:literal) => {{
                         let tiles: [&Tile; $G] = std::array::from_fn(|g| &tl[g]);
-                        let f = match (lay.sc16, lay.min32, xa.two) {
-                            (false, false, false) => kern::<$G, $T, false, false, false>(tiles, x),
-                            (false, true, false) => kern::<$G, $T, false, true, false>(tiles, x),
-                            (true, false, false) => kern::<$G, $T, true, false, false>(tiles, x),
-                            (true, true, false) => kern::<$G, $T, true, true, false>(tiles, x),
-                            (false, false, true) => kern::<$G, $T, false, false, true>(tiles, x),
-                            (false, true, true) => kern::<$G, $T, false, true, true>(tiles, x),
-                            (true, false, true) => kern::<$G, $T, true, false, true>(tiles, x),
-                            (true, true, true) => kern::<$G, $T, true, true, true>(tiles, x),
+                        let f = match (lay.sc16, lay.min32, xa.np) {
+                            (false, false, 1) => kern::<$G, $T, false, false, 1>(tiles, x),
+                            (false, true, 1) => kern::<$G, $T, false, true, 1>(tiles, x),
+                            (true, false, 1) => kern::<$G, $T, true, false, 1>(tiles, x),
+                            (true, true, 1) => kern::<$G, $T, true, true, 1>(tiles, x),
+                            (false, false, 2) => kern::<$G, $T, false, false, 2>(tiles, x),
+                            (false, true, 2) => kern::<$G, $T, false, true, 2>(tiles, x),
+                            (true, false, 2) => kern::<$G, $T, true, false, 2>(tiles, x),
+                            (true, true, 2) => kern::<$G, $T, true, true, 2>(tiles, x),
+                            (false, false, _) => kern::<$G, $T, false, false, 3>(tiles, x),
+                            (false, true, _) => kern::<$G, $T, false, true, 3>(tiles, x),
+                            (true, false, _) => kern::<$G, $T, true, false, 3>(tiles, x),
+                            (true, true, _) => kern::<$G, $T, true, true, 3>(tiles, x),
                         };
                         for (g, fg) in f.iter().enumerate() {
                             for (t, v) in fg.iter().enumerate() {
@@ -992,7 +1010,7 @@ mod tests {
 
     /// The GEMM over row and token counts that leave partial tiles: with one plane against the
     /// one-token decode kernels (same int8 activations; only the f32 summation order differs),
-    /// with two against the dequantized weights times the f32 activations.
+    /// with two and three against the dequantized weights times the f32 activations.
     fn check<M: QMat>(m: &M, name: &str) {
         m.i8_layout().expect("layout");
         let (n_out, n_in, t) = (m.n_out(), m.n_in(), 11);
@@ -1013,8 +1031,9 @@ mod tests {
                 (0..n_in).map(|k| w[r * n_in + k] as f64 * x[c * n_in + k] as f64).sum::<f64>() as f32
             })
             .collect();
-        for (two, want, tol) in [(false, &dec, 2e-5), (true, &exact, 1e-4)] {
-            let ga = I8Act::with_layout(&x, t, n_in, two, false);
+        for (np, want, tol) in [(1, &dec, 2e-5), (2, &exact, 1e-4), (3, &exact, 3e-6)] {
+            let two = np > 1;
+            let ga = I8Act::with_layout(&x, t, n_in, np, false);
             let mut got = vec![f32::NAN; t * n_out];
             // Rows 0..8 for tokens 0..5 then 5..11, the other rows in one call (row starts are
             // multiples of 4).
@@ -1026,7 +1045,7 @@ mod tests {
             // The SMMLA GEMM gives the SDOT GEMM's bits, whatever its blocks and tiles and
             // through token ranges that cut pairs.
             if !two && crate::kernels::cpu_has_i8mm() {
-                let gp = I8Act::with_layout(&x, t, n_in, false, true);
+                let gp = I8Act::with_layout(&x, t, n_in, 1, true);
                 for (kb, rg, rp, tp) in [(0, 8, 4, 2), (32, 8, 2, 1), (96, 16, 4, 4), (1024, 32, 2, 3), (64, 24, 4, 3)] {
                     let mut mm = vec![f32::NAN; t * n_out];
                     unsafe {
@@ -1050,16 +1069,43 @@ mod tests {
                     gemm_rows_whole(m, &ga, 0, t, 0, n_out, whole.as_mut_ptr());
                 }
                 let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                assert_eq!(bits(&blocked), bits(&whole), "{name} two={two} kb={kb} rg={rg} pair={pair}");
+                assert_eq!(bits(&blocked), bits(&whole), "{name} planes={np} kb={kb} rg={rg} pair={pair}");
             }
             let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
             for (i, (a, b)) in got.iter().zip(want.iter()).enumerate() {
                 assert!(
                     (a - b).abs() <= tol * scale,
-                    "{name} two={two} [{}, {}]: {a} vs {b} (scale {scale})",
+                    "{name} planes={np} [{}, {}]: {a} vs {b} (scale {scale})",
                     i / n_out,
                     i % n_out
                 );
+            }
+        }
+    }
+
+    /// The planes are those of every CPU's int8 GEMM (`kernels::i8_planes_ref`).
+    #[test]
+    fn planes_match_the_scalar_form() {
+        let (t, n_in) = (5, 96);
+        let mut x: Vec<f32> = (0..t * n_in)
+            .map(|i| (((i * 7919) % 2001) as f32 / 1000.0 - 1.0) * if i % 61 == 0 { 9.0 } else { 1.0 })
+            .collect();
+        x[..32].copy_from_slice(&std::array::from_fn::<f32, 32, _>(|i| (i as f32 - 16.0) / 2.0));
+        x[32..64].fill(0.0);
+        for np in 1..=crate::kernels::I8_MAX_PLANES {
+            let got = I8Act::with_layout(&x, t, n_in, np, false);
+            for c in 0..t {
+                for b in 0..n_in / 32 {
+                    let want = crate::kernels::i8_planes_ref(x[c * n_in + 32 * b..][..32].try_into().unwrap(), np);
+                    for (p, (_, q)) in want.iter().enumerate() {
+                        for (i, &q) in q.iter().enumerate() {
+                            let at = np * (c * n_in + 32 * b + 16 * (i / 16)) + 16 * p + i % 16;
+                            assert_eq!(got.q[at], q, "{np} planes: plane {p} token {c} input {}", 32 * b + i);
+                        }
+                    }
+                    let s = if np > 1 { want[1].0 } else { want[0].0 };
+                    assert_eq!(got.s[c * (n_in / 32) + b], s);
+                }
             }
         }
     }

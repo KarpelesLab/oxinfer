@@ -636,7 +636,7 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
         } else {
             Vec::new()
         };
-        let xa = int8.then(|| i8gemm::I8Act::new(x, rows, n_in, selected == PrefillGemm::Hybrid));
+        let xa = int8.then(|| i8gemm::I8Act::new(x, rows, n_in, if selected == PrefillGemm::Hybrid { 2 } else { 1 }));
         // The int8 blocks skip a segment's trailing zero rows (its padding: their outputs are
         // zero whatever the weights) and store zeros there.
         let ends: Vec<usize> = segs
@@ -675,11 +675,11 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
         }
         return;
     }
-    // x86-64 with AVX-512 VNNI, `fast`: each segment's tokens in int8 groups of 16 of their own
+    // x86-64 with AVX-512 VNNI, the int8 GEMMs: each segment's tokens in int8 groups of 16 of their own
     // (segments start on any multiple of TN), jobs of the int8 GEMM's rows and tokens within a
     // segment; a segment's trailing zero rows (its padding) are skipped and get zeros.
     #[cfg(target_arch = "x86_64")]
-    if i8_planes() == Some(false) && n_in.is_multiple_of(crate::quant::QBLOCK) && ms.iter().all(|m| m.i8_layout().is_some()) {
+    if let Some(np) = i8_planes().filter(|_| n_in.is_multiple_of(crate::quant::QBLOCK) && ms.iter().all(|m| m.i8_layout().is_some())) {
         let live: Vec<(usize, usize)> = segs
             .iter()
             .map(|&(s, len)| {
@@ -690,7 +690,7 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
                 (s, e - s)
             })
             .collect();
-        let (xa, base) = i8gemm::I8Act::segments(x, n_in, &live);
+        let (xa, base) = i8gemm::I8Act::segments(x, n_in, &live, np);
         let (jr, jt, _, _) = i8gemm::tuning();
         let starts = line_aligned_rows(y.as_ptr(), n_out, jr);
         let mut jobs: Vec<(u32, u32, u32, u32)> = Vec::new();
@@ -717,8 +717,8 @@ pub fn matmul_quant_grouped<M: QMat>(ms: &[&M], segs: &[(usize, usize)], x: &[f3
     }
     let blocks = grouped_blocks(segs, n_out, (ms[0].bytes() / n_out).max(1), 16);
     #[cfg(target_arch = "aarch64")]
-    if let Some(two) = i8_planes().filter(|_| ms.iter().all(|m| m.i8_layout().is_some())) {
-        let xa = i8gemm::I8Act::new(x, rows, n_in, two);
+    if let Some(np) = i8_planes().filter(|_| ms.iter().all(|m| m.i8_layout().is_some())) {
+        let xa = i8gemm::I8Act::new(x, rows, n_in, np);
         let yp = SendPtr(y.as_mut_ptr());
         pool::run(blocks.len(), &|b| {
             let (j, r0, r1, c0, c1) = blocks[b];
@@ -2624,15 +2624,20 @@ pub enum PrefillGemm {
     Sme,
     /// The SME GEMM on part of the row blocks (7/16, `OXINFER_SME_SHARE`) and `Int8x2` on the
     /// cores' NEON units for the rest, at the same time (~10-20% faster than `Sme` alone); which
-    /// kernel computes a block does not depend on timing. `Int8x2` without SME.
+    /// kernel computes a block does not depend on timing. `Int8x2` without SME (`F32` where
+    /// there is no int8 GEMM either).
     Hybrid,
     /// `Hybrid` with `Int8` on the NEON units (5/16 of the blocks on SME): the fastest, with
     /// llama.cpp's activation rounding on most rows (KL ~1e-4..1e-3 against `F32`). `Int8`
     /// without SME, also on x86-64 with AVX-512 VNNI.
     Fast,
-    /// The int8 SDOT GEMM (aarch64) with the activations as two int8 planes per block of 32 (a
-    /// value and its rounding residual: about 16-bit precision); `F32` elsewhere.
+    /// The int8 GEMM (aarch64 `SDOT`, x86-64 with AVX-512 VNNI) with the activations as two
+    /// int8 planes per block of 32 (a value and its rounding residual: about 16-bit precision);
+    /// `F32` elsewhere.
     Int8x2,
+    /// `Int8x2` with a third plane, the residual of the first two: an activation to a float32's
+    /// own precision, at three times `Int8`'s integer products; `F32` elsewhere.
+    Int8x3,
     /// The int8 GEMM with one int8 plane, the decode kernels' rounding: faster than `Int8x2`,
     /// less precise (KL ~1e-3 against `F32` after a 2.5k-token prompt). aarch64 (`SDOT`) and
     /// x86-64 with AVX-512 VNNI (`vpdpbusd`); `F32` elsewhere.
@@ -2651,9 +2656,10 @@ impl std::str::FromStr for PrefillGemm {
             "hybrid" => Self::Hybrid,
             "fast" => Self::Fast,
             "int8x2" => Self::Int8x2,
+            "int8x3" => Self::Int8x3,
             "int8" => Self::Int8,
             "f32" | "float" | "fma" | "off" | "0" => Self::F32,
-            _ => anyhow::bail!("prefill GEMM must be auto, exact, sme, hybrid, fast, int8x2, int8 or f32, not {s:?}"),
+            _ => anyhow::bail!("prefill GEMM must be auto, exact, sme, hybrid, fast, int8x2, int8x3, int8 or f32, not {s:?}"),
         })
     }
 }
@@ -2661,7 +2667,7 @@ impl std::str::FromStr for PrefillGemm {
 static PREFILL_GEMM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Selects the CPU prefill GEMM (default `Auto`, i.e. `Fast`; also
-/// `OXINFER_PREFILL_GEMM=auto|exact|sme|hybrid|fast|int8x2|int8|f32`). Decoding (up to [`decode_max_tokens`]
+/// `OXINFER_PREFILL_GEMM=auto|exact|sme|hybrid|fast|int8x2|int8x3|int8|f32`). Decoding (up to [`decode_max_tokens`]
 /// tokens) is not affected.
 pub fn set_prefill_gemm(g: PrefillGemm) {
     PREFILL_GEMM.store(gemm_code(g), std::sync::atomic::Ordering::Relaxed);
@@ -2678,6 +2684,7 @@ fn gemm_code(g: PrefillGemm) -> u8 {
         PrefillGemm::Int8 => 6,
         PrefillGemm::F32 => 7,
         PrefillGemm::Exact => 8,
+        PrefillGemm::Int8x3 => 9,
     }
 }
 
@@ -2691,6 +2698,7 @@ fn gemm_of(v: u8) -> PrefillGemm {
         5 => PrefillGemm::Int8x2,
         6 => PrefillGemm::Int8,
         8 => PrefillGemm::Exact,
+        9 => PrefillGemm::Int8x3,
         _ => PrefillGemm::F32,
     }
 }
@@ -2773,22 +2781,20 @@ fn prefill_effective() -> PrefillGemm {
 }
 
 /// The CPU prefill GEMM that runs on this machine for the selected [`prefill_gemm`]: `Sme`
-/// (also for `Hybrid` and `Fast` with SME), `Int8x2` (aarch64), `Int8` (aarch64, x86-64 with
+/// (also for `Hybrid` and `Fast` with SME), `Int8x3`, `Int8x2` or `Int8` (aarch64, x86-64 with
 /// AVX-512 VNNI) or `F32`.
 pub fn prefill_kernel() -> PrefillGemm {
     let sme = sme_available();
-    let arm = cfg!(target_arch = "aarch64");
-    // One int8 plane: aarch64, and x86-64 with AVX-512 VNNI.
+    // The int8 GEMMs (one to three planes): aarch64, and x86-64 with AVX-512 VNNI.
     #[cfg(target_arch = "x86_64")]
     let int8 = i8gemm::available();
     #[cfg(not(target_arch = "x86_64"))]
-    let int8 = arm;
+    let int8 = cfg!(target_arch = "aarch64");
     match prefill_effective() {
         PrefillGemm::Sme | PrefillGemm::Hybrid | PrefillGemm::Fast if sme => PrefillGemm::Sme,
-        PrefillGemm::Hybrid if arm => PrefillGemm::Int8x2,
-        PrefillGemm::Fast if int8 => PrefillGemm::Int8,
-        PrefillGemm::Int8x2 if arm => PrefillGemm::Int8x2,
-        PrefillGemm::Int8 if int8 => PrefillGemm::Int8,
+        PrefillGemm::Hybrid | PrefillGemm::Int8x2 if int8 => PrefillGemm::Int8x2,
+        PrefillGemm::Int8x3 if int8 => PrefillGemm::Int8x3,
+        PrefillGemm::Fast | PrefillGemm::Int8 if int8 => PrefillGemm::Int8,
         _ => PrefillGemm::F32,
     }
 }
@@ -2805,13 +2811,51 @@ pub fn sme_available() -> bool {
     }
 }
 
-/// Whether this pass's int8 GEMM takes two activation planes (None: not the int8 GEMM).
-fn i8_planes() -> Option<bool> {
+/// The activation planes of this pass's int8 GEMM (None: not the int8 GEMM).
+fn i8_planes() -> Option<usize> {
     match prefill_kernel() {
-        PrefillGemm::Int8x2 => Some(true),
-        PrefillGemm::Int8 => Some(false),
+        PrefillGemm::Int8x3 => Some(3),
+        PrefillGemm::Int8x2 => Some(2),
+        PrefillGemm::Int8 => Some(1),
         _ => None,
     }
+}
+
+/// Most activation planes of the int8 prefill GEMMs.
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const I8_MAX_PLANES: usize = 3;
+
+/// The step of plane `p` (from 0) of a block of activations in the int8 prefill GEMMs, where
+/// the first plane's is `s1 = amax / 127`, and what the plane's residuals are multiplied by
+/// before rounding (`inv = 127 / amax`): each plane's step is the 254th of the one before (a
+/// residual is within half a step, so within 127 of the next plane's).
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
+#[inline(always)]
+pub(crate) fn i8_plane_step(s1: f32, inv: f32, p: usize) -> (f32, f32) {
+    match p {
+        0 => (s1, inv),
+        1 => (s1 / 254.0, inv * 254.0),
+        _ => (s1 / 254.0 * (1.0 / 254.0), inv * 64516.0),
+    }
+}
+
+/// The planes of one block of 32 activations as the int8 prefill GEMMs of every CPU round them
+/// (their scalar form, for the tests): each plane's step and int8 values.
+#[cfg(test)]
+pub(crate) fn i8_planes_ref(x: &[f32; 32], np: usize) -> Vec<(f32, [i8; 32])> {
+    let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let (s1, inv) = (amax / 127.0, if amax > 0.0 { 127.0 / amax } else { 0.0 });
+    let mut e = *x;
+    (0..np)
+        .map(|p| {
+            let (sp, ip) = i8_plane_step(s1, inv, p);
+            let q: [i8; 32] = std::array::from_fn(|i| (e[i] * ip).round().clamp(-128.0, 127.0) as i8);
+            for (e, &q) in e.iter_mut().zip(&q) {
+                *e = (-(q as f32)).mul_add(sp, *e);
+            }
+            (sp, q)
+        })
+        .collect()
 }
 
 static MOE_UNBATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2970,7 +3014,7 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
     // The int8 GEMM of x86-64 (when any matrix takes it): its own rows and tokens per job (each
     // row is unpacked once per job, so a job takes as many tokens as its cache blocks allow).
     #[cfg(target_arch = "x86_64")]
-    let i8_job = (gemm && i8_planes() == Some(false) && refs.iter().any(|j| j.m.i8_layout().is_some())).then(i8gemm::tuning);
+    let i8_job = (gemm && i8_planes().is_some() && refs.iter().any(|j| j.m.i8_layout().is_some())).then(i8gemm::tuning);
     #[cfg(not(target_arch = "x86_64"))]
     let i8_job: Option<(usize, usize, usize, usize)> = None;
     let rows_per_block = i8_job.map_or(rows_per_block, |(rows, ..)| rows);
@@ -3000,7 +3044,7 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
     let planes = if !gemm {
         None
     } else if hybrid {
-        Some(selected == PrefillGemm::Hybrid)
+        Some(if selected == PrefillGemm::Hybrid { 2 } else { 1 })
     } else {
         i8_planes()
     };

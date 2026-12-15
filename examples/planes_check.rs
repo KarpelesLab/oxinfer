@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! planes_check MODEL PROMPT.txt.. [--family inkling|qwen|glm|mistral|deepseek|text] [--quant q8|bf16]
-//!     [-n 200] [--planes 1,2,3] [--rounds 2] [--threads N] [--random LEN,SEEDS] [--sevens] [--prof] [--after G] [--gemm fast,int8x2,int8,f32]
+//!     [-n 200] [--planes 1,2,3] [--rounds 2] [--threads N] [--random LEN,SEEDS] [--sevens] [--prof] [--after G] [--gemm fast,int8x2,int8x3,int8,f32]
 //! ```
 //!
 //! `MODEL` may be `tiny:KIND`: a tiny random checkpoint written by the library (`inkling`,
@@ -82,12 +82,29 @@ lm_global!(
     forward_hidden,
     |m: &oxinfer::glm5::Glm5Model| m.cfg.vocab_size
 );
-lm_global!(
-    oxinfer::deepseek4::DeepSeek4Model<'_>,
-    oxinfer::deepseek4::DeepSeek4Session,
-    forward_hidden,
-    |m: &oxinfer::deepseek4::DeepSeek4Model| m.cfg.vocab_size
-);
+impl Lm for oxinfer::deepseek4::DeepSeek4Model<'_> {
+    type Sess = oxinfer::deepseek4::DeepSeek4Session;
+    fn session(&self) -> Self::Sess {
+        self.new_session()
+    }
+    fn pass(&self, s: &mut Self::Sess, ids: &[u32], chunk: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        for c in ids.chunks(chunk) {
+            let hs = self.forward_hidden(s, c);
+            out.extend(self.logits(&hs, c.len()));
+        }
+        out
+    }
+    fn step(&self, s: &mut Self::Sess, id: u32) -> Vec<f32> {
+        self.forward(s, &[id])
+    }
+    fn vocab(&self) -> usize {
+        self.cfg.vocab_size
+    }
+    fn planes(&mut self, n: usize) {
+        self.act_planes = (ActPlanes::all(n), n.min(oxinfer::deepseek4::HEAD_PLANES));
+    }
+}
 lm_global!(
     oxinfer::model::Model<'_>,
     oxinfer::model::Session,
@@ -336,7 +353,7 @@ fn run<M: Lm>(m: &mut M, prompts: &[(String, Vec<u32>)], o: &Opts) {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "usage: planes_check MODEL PROMPT.txt.. [--family F] [--quant q8|bf16] [-n 200] [--planes 1,2,3] [--rounds 2] [--threads N] [--random LEN,SEEDS] [--sevens] [--gemm fast,int8x2,f32]";
+    let usage = "usage: planes_check MODEL PROMPT.txt.. [--family F] [--quant q8|bf16] [-n 200] [--planes 1,2,3] [--rounds 2] [--threads N] [--random LEN,SEEDS] [--sevens] [--gemm fast,int8x2,int8x3,f32]";
     let model = args.next().context(usage)?;
     let mut o = Opts {
         n: 200,
@@ -397,8 +414,24 @@ fn main() -> Result<()> {
             "qwen-moe" => oxinfer::qwen::tiny::write(d, true, false)?,
             "qwen-dense" => oxinfer::qwen::tiny::write(d, false, false)?,
             "qwen4" => oxinfer::qwen::tiny::write_qwen4(d, false)?,
-            "deepseek4" => drop(oxinfer::deepseek4::tiny::write_v4(d, serde_json::json!({}))?),
-            "deepseek41" => drop(oxinfer::deepseek4::tiny::write_v41(d, serde_json::json!({}))?),
+            // (Widths of multiples of 32, so that the matrices are quantized at load.)
+            "deepseek4" => drop(oxinfer::deepseek4::tiny::write_v4(
+                d,
+                serde_json::json!({
+                    "hidden_size": 256, "num_attention_heads": 8, "head_dim": 512, "qk_rope_head_dim": 64,
+                    "q_lora_rank": 64, "o_lora_rank": 64, "n_routed_experts": 16, "num_experts_per_tok": 4,
+                    "moe_intermediate_size": 64, "index_n_heads": 32, "index_head_dim": 128, "sliding_window": 4,
+                }),
+            )?),
+            "deepseek41" => drop(oxinfer::deepseek4::tiny::write_v41(
+                d,
+                serde_json::json!({
+                    "hidden_size": 256, "num_attention_heads": 8, "head_dim": 512, "qk_rope_head_dim": 64,
+                    "q_lora_rank": 64, "o_lora_rank": 64, "n_routed_experts": 16, "num_experts_per_tok": 4,
+                    "moe_intermediate_size": 64, "index_n_heads": 32, "index_head_dim": 128,
+                    "engram_head_dim": 16, "sliding_window": 4,
+                }),
+            )?),
             "minicpm" => oxinfer::minicpm::tiny::write(d)?,
             k => bail!("tiny:{k}: inkling, qwen-moe, qwen-dense, qwen4, deepseek4, deepseek41 or minicpm"),
         }

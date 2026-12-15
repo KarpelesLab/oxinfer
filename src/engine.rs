@@ -233,7 +233,8 @@ pub struct EngineOptions {
     /// else `f32`, the same results as the f32 GEMM), `sme` (the f32 GEMM on the SME tiles),
     /// `hybrid` (SME and `int8x2` on the NEON units at once: faster, KL ~1e-5 against f32),
     /// `fast` (SME and `int8` at once: fastest, KL ~1e-4..1e-3),
-    /// `int8x2` (int8 SDOT GEMM with a residual activation plane), `int8` (one plane: KL ~1e-3
+    /// `int8x2` (the int8 GEMM with a residual activation plane; aarch64, and x86-64 with AVX-512
+    /// VNNI), `int8x3` (two residual planes: f32's precision), `int8` (one plane: KL ~1e-3
     /// against f32), `f32` (dequantized weights times f32 activations on the NEON / AVX2 FMA
     /// GEMM). On CUDA a GGUF model's prompt takes an int8 GEMM with the same activation rounding
     /// unless this is `exact`, `sme` or `f32`, which keep f16 operands there. Process-wide,
@@ -854,10 +855,9 @@ impl EngineOptions {
             "prefill_gemm" => {
                 self.prefill_gemm = match value {
                     "" => None,
-                    v => Some(
-                        v.parse()
-                            .with_context(|| format!("{key}: expected auto, exact, sme, hybrid, fast, int8x2, int8 or f32, got {v:?}"))?,
-                    ),
+                    v => Some(v.parse().with_context(|| {
+                        format!("{key}: expected auto, exact, sme, hybrid, fast, int8x2, int8x3, int8 or f32, got {v:?}")
+                    })?),
                 }
             }
             "gpu_moe" => self.gpu_moe = Some(parse_bool(key, value)?),

@@ -397,7 +397,8 @@ fn usage() -> ! {
          \x20                      results as f32: sme with SME, else f32), sme (f32 on the SME\n\
          \x20                      tiles), hybrid (SME + int8x2\n\
          \x20                      at once), fast (SME + int8 at once: fastest, least precise), int8x2\n\
-         \x20                      (int8 GEMM with a residual activation plane, close to f32), int8\n\
+         \x20                      (int8 GEMM with a residual activation plane, close to f32),\n\
+         \x20                      int8x3 (two residual planes: f32's precision), int8\n\
          \x20                      or f32 (NEON / AVX2 FMA GEMM); env OXINFER_PREFILL_GEMM\n\
          \x20 --cpu-repack M       on (default) | off: on aarch64 without a GPU backend, interleave a\n\
          \x20                      GGUF model's Q8_0 / Q4_0 / Q4_K / Q6_K matrices four rows at a time\n\
