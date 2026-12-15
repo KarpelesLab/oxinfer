@@ -487,6 +487,8 @@ it; its API is the management API's (see [docs/web.md](web.md#management-api) fo
 ```sh
 curl -s localhost:8080/api/web/activity | jq '.requests'      # running and queued requests
 curl -s -X POST -H 'Content-Type: application/json' localhost:8080/api/web/requests/req-12/cancel
+curl -s -X POST -H 'Content-Type: application/json' -d '{"model": "qwen"}' localhost:8080/api/web/models/load
+curl -s localhost:8080/api/web/models | jq '.data[] | {id, state, load}'
 curl -s -X POST -H 'Content-Type: application/json' -d '{"id": "qwen", "cancel": true}' localhost:8080/api/web/models/unload
 curl -s -X POST -H 'Content-Type: application/json' -d '{"model": "qwen"}' localhost:8080/api/web/prompt-cache/clear
 curl -s -X POST -H 'Content-Type: application/json' -d '{}' localhost:8080/api/web/caches/free
@@ -497,6 +499,7 @@ curl -s -X POST -H 'Content-Type: application/json' -d '{}' localhost:8080/api/w
 | `GET /api/web/activity` | uptime and version, the requests in flight and the last 20 finished, the models with their memory, GPU memory, device and streaming caches, the process (CPU use, memory), the machine (memory, pressure), the GPU, the prompt caches |
 | `GET /api/web/requests` | the requests in flight: `id`, `kind`, `model`, `stage` (`queued` while another request uses the model), `elapsed`, `tokens`, `tokens_per_sec`, `step`, `client` |
 | `POST /api/web/requests/{id}/cancel` | cancels one (also a `video_...` job) |
+| `POST /api/web/models/load` | `{"model"}` with a listed model's id loads that model as it is listed (with `"options"`, under those instead). `{"model": SOURCE, "id": NAME, "options"}` lists a model (a repository, `org/name:QUANT`, a path) under `NAME` and loads it; a listed `NAME` with another source or other options is replaced. The answer is `{"id", "load": {"state"}}` at once, the load runs in the background: `queued` until its thread starts, `loading` while the files are looked for and read, `waiting` while a request holds the model, `downloading` (with `file`, `done`, `total`), then `ready` (with `kind`, `seconds`) or `error` (with `error`). `GET /api/web/models` gives the same `state` and `load` per model |
 | `POST /api/web/models/unload` | `{"id"}`; `"cancel": true` cancels its requests first |
 | `GET /api/web/prompt-cache`, `POST /api/web/prompt-cache/clear` | the snapshots per directory and model; `{"model"}`, `{"fingerprint"}` or `{}` removes them |
 | `POST /api/web/caches/free` | the streamed models let go of their cached experts |

@@ -16,7 +16,7 @@
 //! | `GET /api/web/downloads/{id}` | one job; `/events` streams it as server-sent events until it ends |
 //! | `POST /api/web/downloads/{id}/cancel` | cancels it (the partial file stays, a later download resumes it) |
 //! | `GET /api/web/models` | the models clients can use (`/v1/models`), with their load state |
-//! | `POST /api/web/models/load` | `{"model", "id", "options"}`: adds the model and loads it in the background |
+//! | `POST /api/web/models/load` | `{"model", "id", "options"}`: adds the model and loads it in the background; `{"model"}` naming a listed model's id loads that one |
 //! | `POST /api/web/models/unload` | `{"id"}`: unloads it (it stays listed and loads again on use); with `"cancel": true` its requests are cancelled first |
 //! | `GET /api/web/activity` | the status page: uptime, requests in flight and recent ones, models with memory and device, process, machine and GPU, prompt caches ([`Api::status`]) |
 //! | `GET /api/web/requests` | the requests in flight (running and queued) and the running video jobs |
@@ -846,7 +846,8 @@ fn start_download(api: &Api, spec: &str) -> ApiResult<Arc<Job>> {
     }
 }
 
-/// `options` of a load: an object of values, or `KEY=VALUE,...`.
+/// `options` of a load: an object of values, `KEY=VALUE,...`, or a list of `KEY=VALUE` (what
+/// `GET /api/web/models` gives, in the model's order).
 fn load_options(v: Option<&Value>) -> ApiResult<Vec<(String, String)>> {
     let bad = |m: String| ApiError::bad(m).param("options");
     Ok(match v {
@@ -873,7 +874,16 @@ fn load_options(v: Option<&Value>) -> ApiResult<Vec<(String, String)>> {
                 (k.clone(), v)
             })
             .collect(),
-        Some(_) => return Err(bad("options: expected an object or KEY=VALUE,...".into())),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|kv| {
+                kv.as_str()
+                    .and_then(|kv| kv.split_once('='))
+                    .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                    .ok_or_else(|| bad(format!("option {kv} is not \"KEY=VALUE\"")))
+            })
+            .collect::<ApiResult<_>>()?,
+        Some(_) => return Err(bad("options: expected an object, a list of KEY=VALUE or KEY=VALUE,...".into())),
     })
 }
 
@@ -897,9 +907,42 @@ pub(crate) fn load_spec(b: &Value) -> ApiResult<ModelSpec> {
     Ok(spec)
 }
 
+/// A load's body with a listed model's id as its `"model"` (and no `"id"`) made that model's:
+/// its source, its id and, when the body sets none, its options. `{"model": "ds"}` for a model
+/// listed as `ds=org/name:QUANT` so loads that model; read as a source, `ds` would replace the
+/// listed entry by a repository of that name, which the load then looks for on the hub. A path
+/// that exists is a source whatever is listed under its name.
+pub(crate) fn listed_body(api: &Api, b: &Value) -> Value {
+    let named = str_field(b, &["model", "spec", "source"]);
+    let Some(name) = named.filter(|n| str_field(b, &["id"]).is_none() && !Path::new(n).exists()) else {
+        return b.clone();
+    };
+    let Some(spec) = api.models.status().into_iter().map(|s| s.spec).find(|s| s.id == name) else {
+        return b.clone();
+    };
+    let mut out = b.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.remove("spec");
+        o.remove("source");
+        o.insert("model".into(), json!(spec.source));
+        o.insert("id".into(), json!(spec.id));
+        if o.get("options").is_none_or(Value::is_null) {
+            // (As a list: the model's order, which an object would not keep.)
+            o.insert(
+                "options".into(),
+                spec.options.iter().map(|(k, v)| json!(format!("{k}={v}"))).collect(),
+            );
+        }
+    }
+    out
+}
+
 /// `POST /api/web/models/load` (and a member's, over a cluster link): lists the model on this
-/// server and loads it in the background.
+/// server and loads it in the background. The answer's state is `queued` until the load's
+/// thread runs (at once), then `loading` while the model's files are looked for and read
+/// (`waiting` while a request holds the model, `downloading` with the file and its bytes).
 pub(crate) fn load_here(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
+    let b = &listed_body(api, b);
     let spec = load_spec(b)?;
     let id = spec.id.clone();
     api.models.add(spec)?;
@@ -947,6 +990,8 @@ pub(crate) fn load_here(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
                 };
                 // In a cluster, a model that fits no member whole is split between two, as a
                 // request for it would have it (a chat request that names it, to that end).
+                // (Looking for the files comes first, and may ask the hub: not "queued".)
+                *lock(&j.st) = json!({"state": "loading"});
                 let naming = ApiRequest::post_json("/v1/chat/completions", &json!({"model": j.id}).to_string());
                 let r = super::cluster::auto::split_for(&api2, &naming, "/v1/chat/completions", true)
                     .and_then(|()| api2.models.load_now(&j.id, &mut on));

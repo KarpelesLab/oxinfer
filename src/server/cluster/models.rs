@@ -824,6 +824,7 @@ fn load(api: &Arc<Api>, b: &Value) -> ApiResult<Value> {
     // (Where it goes is decided on what the members say now: their memory, their files.)
     api.peers.freshen(api);
     let seats = seats(api);
+    let b = &web::listed_body(api, b);
     let ranked = query_places(api, &seats, b)?;
     let named = text(b, "member").filter(|m| !m.is_empty());
     let at = match named {
@@ -1061,7 +1062,7 @@ pub(crate) fn route(api: &Arc<Api>, req: &ApiRequest, path: &str) -> Option<ApiR
         }
         "models/place" if post => {
             operator(true)?;
-            let b = body()?;
+            let b = web::listed_body(api, &body()?);
             let spec = web::load_spec(&b)?;
             api.peers.freshen(api);
             let seats = seats(api);

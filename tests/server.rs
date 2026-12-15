@@ -3652,6 +3652,78 @@ fn web_page_system_prompt_is_the_same_all_day() {
     std::fs::remove_dir_all(cache.parent().unwrap()).ok();
 }
 
+/// A load by hand that names a listed model by its id loads that model, as its listing has it:
+/// read as a source, the id replaced the entry by a repository of that name (which the load
+/// then looked for on the hub while the answer said "queued").
+#[test]
+fn web_load_names_a_listed_model() {
+    let model = TinyChat::new("webload");
+    let (cache, _) = temp_cache("webload");
+    let source = model.0.display().to_string();
+    let s = serve(&format!(
+        "web=1; cache_dir={}; model=ds={source},device=cpu,max_tokens=7",
+        cache.display()
+    ));
+    let a = s.addr();
+    let local = ["Host: localhost", "Content-Type: application/json"];
+    let listed = || {
+        let (st, body) = request_with(a, "GET", "/api/web/models", &local, "");
+        assert_eq!(st, 200, "{body}");
+        let v = json_of(&body);
+        let data = v["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1, "{v}");
+        data[0].clone()
+    };
+    let before = listed();
+    assert_eq!((&before["id"], &before["state"]), (&json!("ds"), &json!("unloaded")), "{before}");
+    let wait = |want: &str| {
+        let t0 = std::time::Instant::now();
+        loop {
+            let m = listed();
+            if m["state"] == want {
+                return m;
+            }
+            assert!(m["state"] != "error" && t0.elapsed().as_secs() < 120, "waiting for {want}: {m}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let (st, body) = request_with(a, "POST", "/api/web/models/load", &local, &json!({"model": "ds"}).to_string());
+    assert_eq!(st, 200, "{body}");
+    let v = json_of(&body);
+    assert_eq!(v["id"], "ds", "{v}");
+    assert!(
+        ["queued", "loading", "ready"].contains(&v["load"]["state"].as_str().unwrap()),
+        "{v}"
+    );
+    let m = wait("ready");
+    assert_eq!((&m["source"], &m["options"]), (&before["source"], &before["options"]), "{m}");
+    assert_eq!(m["load"]["kind"], "chat", "{m}");
+    // Loaded: the same call answers "ready" and changes nothing.
+    let (st, body) = request_with(a, "POST", "/api/web/models/load", &local, &json!({"model": "ds"}).to_string());
+    assert_eq!((st, &json_of(&body)["load"]["state"]), (200, &json!("ready")), "{body}");
+    assert_eq!(listed()["source"], before["source"]);
+    // With options: the listed source under them (the model is replaced, and loads again).
+    let opts = json!({"model": "ds", "options": ["device=cpu", "max_tokens=5"]});
+    let (st, body) = request_with(a, "POST", "/api/web/models/load", &local, &opts.to_string());
+    assert_eq!(st, 200, "{body}");
+    let m = wait("ready");
+    assert_eq!(
+        (&m["source"], &m["options"]),
+        (&before["source"], &json!(["device=cpu", "max_tokens=5"])),
+        "{m}"
+    );
+    // What the page sends (source, id and options) is the same model.
+    let page = json!({"model": source, "id": "ds", "options": {"device": "cpu", "max_tokens": 5}});
+    let (st, body) = request_with(a, "POST", "/api/web/models/load", &local, &page.to_string());
+    assert_eq!((st, &json_of(&body)["load"]["state"]), (200, &json!("ready")), "{body}");
+    // A list entry that is no KEY=VALUE is refused.
+    let bad = json!({"model": "ds", "options": ["device"]});
+    let (st, body) = request_with(a, "POST", "/api/web/models/load", &local, &bad.to_string());
+    assert_eq!(st, 400, "{body}");
+    s.stop().unwrap();
+    std::fs::remove_dir_all(cache.parent().unwrap()).ok();
+}
+
 /// Replaces `dir/adapter` with a new PEFT folder the way a trainer does: written beside it, then
 /// renamed into place.
 fn put_adapter(profile: &std::path::Path, seed: u64) {
