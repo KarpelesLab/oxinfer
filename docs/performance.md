@@ -6786,6 +6786,32 @@ loses: ERNIE and Mistral Large 4 keep one plane (the ERNIE generator's low ranks
 main branch, which no release up to 5.24.0 ships: loaded from that file by path, the
 generator writes the checkpoint).
 
+**December 16: the planes on CUDA, Qwen4.** The CUDA plans rounded a row to one int8 plane
+(decode matvecs, prompt GEMMs) and ran a prompt's attention on f16 operands, which left
+Qwen4-35B-A3B's texts the CPU's in one of seven prompts. A graph can now ask for planes
+(`Graph::act_planes`; the Qwen4 graph asks for the model's three): `dq8_p` rounds a row to
+them, the int8 matvecs take the planes of a row against one unpacking of each block of the
+weights, a prompt plan's dense matmuls go on the exact GEMM and its grouped experts on the
+int8 one once per plane, and the tensor-core attention takes each operand as two f16 halves.
+DGX Spark, UD-Q4_K_M, seven prompts of 200 greedy tokens, `parity_bench` best of 3 in three
+rounds (load 3 to 9):
+
+| CUDA | texts that are the CPU's | mean KL of a step from the CPU's float pass | pp512 | pp4096 | tg128 |
+|---|---|---|---:|---:|---:|
+| one plane, f16 attention (before; `OXINFER_CUDA_ACT_PLANES=1`) | 1 of 7 | 8e-4 to 2.6e-2 | 1938 to 1981 | 2305 to 2350 | 61.1 to 61.5 |
+| three planes in the steps only (`OXINFER_CUDA_PREFILL_PLANES=1`) | 3 of 7 | 8.3e-4 to 1.6e-2 on five | 1958 to 1965 | 2334 to 2346 | 58.9 to 59.1 |
+| two planes | 3 of 7 | 1.1e-8 to 3.7e-3 | | 1369 | |
+| **three planes (default)** | **7 of 7** | **the CPU's (3.0e-10 to 1.0e-9; 2.5e-4, 1.5e-3)** | 854 to 859 | 1132 to 1144 | 58.9 to 59.1 |
+| every product exact (`OXINFER_METAL_MMA=0`) | 7 of 7 | the CPU's | 356 | 337 | 51.4 |
+
+The steps lose 4% (12% with MTP: 88.1 -> 77.3) and the prompt 51 to 56% (the grouped
+experts' GEMMs run three times, the dense matmuls on the exact GEMM cost 2.4 times the int8
+one); the planes in the steps alone do not give the CPU's text, so both are the default for
+this model
+([qwen4.md](qwen4.md#cuda-in-the-cpus-planes-december-16) has the attribution and the
+switches). Graphs without planes are unchanged: Qwen3.8-27B UD-Q4_K_M gives master's logits
+bit for bit, Inkling-2-Mini AD-Q4_K master's figures against the CPU.
+
 
 #### Earlier comparisons (llama-server, op-by-op Metal prefill)
 
