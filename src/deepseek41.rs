@@ -1040,11 +1040,15 @@ pub(super) mod tests {
                 w.max(d / scale)
             })
         };
+        let t0 = std::time::Instant::now();
         let own = far(&m);
+        let t_own = t0.elapsed().as_secs_f64();
         m.act_planes = (crate::quant::ActPlanes::ONE, 1);
+        let t0 = std::time::Instant::now();
         let one = far(&m);
+        let t_one = t0.elapsed().as_secs_f64();
         eprintln!(
-            "[DeepSeek V4.1 on the CPU, int8 matrices: steps after a pass cut at {} places are {own:.1e} of the logits' scale from the float pass with the default planes, {one:.1e} with one]",
+            "[DeepSeek V4.1 on the CPU, int8 matrices: steps after a pass cut at {} places are {own:.1e} of the logits' scale from the float pass with the default planes ({t_own:.2}s), {one:.1e} with one ({t_one:.2}s)]",
             cuts.len()
         );
         assert!(own < 2e-3, "the default planes: {own:.1e} of the logits' scale from the float pass");
