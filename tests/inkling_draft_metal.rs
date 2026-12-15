@@ -48,7 +48,13 @@ fn inkling_tiny_drafter_on_the_gpu() {
     let load = || Inkling2Model::load(Inkling2Config::load(&dir).unwrap(), files, Quant::Bf16).unwrap();
     // The CPU's reference: a model that only ever runs without the backend.
     let (m, mc) = (load(), oxinfer::gpu::on_cpu(load));
-    assert!(m.drafts_by_default(), "the tiny model's passes do not run on the device");
+    if !m.drafts_by_default() {
+        // No device engine for the model here (the paravirtual GPU of CI's macOS virtual
+        // machines has no matrix units): as `metal_split_attention` does.
+        eprintln!("[no Inkling-2 device engine here: skipped]");
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    }
     let (h, v) = (m.cfg.hidden_size, m.cfg.vocab_size);
     let ids = toks(40, 2);
     let n = 80;
