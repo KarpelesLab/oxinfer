@@ -549,12 +549,31 @@ unsafe fn dot_row<const TC: usize>(kind: GgmlType, row: &[u8], x: &Act) -> [f32;
 /// The CPU has AVX2, FMA and F16C (`simd::avx2()`); `x` and `y` cover TC activation rows and the outputs written.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn rows<const TC: usize>(m: &GgufMatrix, x: &Act, y: *mut f32, ys: usize, r0: usize, r1: usize) {
-    for r in r0..r1 {
+    let mut r = r0;
+    // Up to three tokens (a token's activation planes, see `quant::ActPlanes`): four rows at a
+    // time as one token's ([`rows4`]), each unpacked once for all of them.
+    if t1x4_on() && TC <= rows4_tokens() && r + 4 <= r1 {
+        let mut u = LaneRow::four();
+        let mut st = [0f32; (LANE_CHUNK / 16 + 16) * 4];
+        let mut mt = [0f32; (LANE_CHUNK / 16 + 16) * 4];
+        while r + 4 <= r1 {
+            rows4::<TC>(m, x, y, ys, r, &mut u, &mut st, &mut mt);
+            r += 4;
+        }
+    }
+    for r in r..r1 {
         let o = dot_row::<TC>(m.kind, m.row(r), x);
         for c in 0..TC {
             *y.add(c * ys + r) = o[c];
         }
     }
+}
+
+/// Most tokens [`rows`] takes four rows at a time (3; `OXINFER_ROWS4_TOKENS`, to compare: more
+/// tokens go a row at a time, or side by side in [`rows_lanes`]).
+fn rows4_tokens() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("OXINFER_ROWS4_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }
 
 /// Whether one-token rows go four at a time ([`rows_t1`]; `OXINFER_T1X4=0` keeps a row at a
@@ -585,7 +604,7 @@ pub(super) unsafe fn rows_t1(m: &GgufMatrix, x: &Act, y: *mut f32, r0: usize, r1
         let mut st = [0f32; (LANE_CHUNK / 16 + 16) * 4];
         let mut mt = [0f32; (LANE_CHUNK / 16 + 16) * 4];
         while r + 4 <= r1 {
-            rows4_t1(m, x, y, r, &mut u, &mut st, &mut mt);
+            rows4::<1>(m, x, y, 0, r, &mut u, &mut st, &mut mt);
             r += 4;
         }
     }
@@ -605,14 +624,25 @@ unsafe fn transpose4(rows: [*const f32; 4], out: *mut f32) {
     }
 }
 
-/// Rows `r..r + 4` of [`rows_t1`].
+/// Rows `r..r + 4` of [`rows_t1`], against TC activation rows (into `y[c * ys + r]`): each
+/// token's sums are one token's, in the same order.
 #[inline(always)]
-unsafe fn rows4_t1(m: &GgufMatrix, x: &Act, y: *mut f32, r: usize, u: &mut [LaneRow; 4], st: &mut [f32], mt: &mut [f32]) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn rows4<const TC: usize>(
+    m: &GgufMatrix,
+    x: &Act,
+    y: *mut f32,
+    ys: usize,
+    r: usize,
+    u: &mut [LaneRow; 4],
+    st: &mut [f32],
+    mt: &mut [f32],
+) {
     let kind = m.kind;
     let (bs, ts) = (kind.block_size(), kind.type_size());
     let n = m.n_in;
     let rows: [&[u8]; 4] = std::array::from_fn(|k| m.row(r + k));
-    let mut acc = _mm_setzero_ps();
+    let mut acc = [_mm_setzero_ps(); TC];
     let mut e0 = 0;
     while e0 < n {
         let nb = (n - e0).min(LANE_CHUNK) / bs;
@@ -633,34 +663,39 @@ unsafe fn rows4_t1(m: &GgufMatrix, x: &Act, y: *mut f32, r: usize, u: &mut [Lane
         }
         let ones = _mm256_set1_epi16(1);
         for b in 0..nb {
-            let mut sum = _mm_setzero_ps();
-            for j in 0..bs / 32 {
-                let o = b * bs + 32 * j;
-                let e = e0 + o;
-                let xv = _mm256_loadu_si256(x.q.add(e) as *const __m256i);
-                // [`dot32`] of each row: 8 partial sums, 4 per 16 weights.
-                let v: [__m256i; 4] = std::array::from_fn(|k| {
-                    let wv = _mm256_load_si256(u[k].q.as_ptr().add(o) as *const __m256i);
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv)), ones)
-                });
-                // [the four rows' sums of the first 16 | of the second 16]
-                let t = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
-                let sx = _mm256_mul_ps(_mm256_loadu_ps(st.as_ptr().add(o / 4)), _mm256_set1_ps(*x.s.add(e / QBLOCK)));
-                let p = _mm256_mul_ps(sx, _mm256_cvtepi32_ps(t));
-                sum = _mm_add_ps(sum, _mm256_castps256_ps128(p));
-                sum = _mm_add_ps(sum, _mm256_extractf128_ps::<1>(p));
-            }
-            if has_min {
-                for g in b * bs / 16..(b + 1) * bs / 16 {
-                    let xh = _mm_set1_ps(*x.h.add(e0 / 16 + g));
-                    sum = _mm_add_ps(sum, _mm_mul_ps(_mm_loadu_ps(mt.as_ptr().add(4 * g)), xh));
+            for (c, acc) in acc.iter_mut().enumerate() {
+                let (xq, xs, xhs) = (x.q.add(c * n), x.s.add(c * n / QBLOCK), x.h.add(c * n / 16));
+                let mut sum = _mm_setzero_ps();
+                for j in 0..bs / 32 {
+                    let o = b * bs + 32 * j;
+                    let e = e0 + o;
+                    let xv = _mm256_loadu_si256(xq.add(e) as *const __m256i);
+                    // [`dot32`] of each row: 8 partial sums, 4 per 16 weights.
+                    let v: [__m256i; 4] = std::array::from_fn(|k| {
+                        let wv = _mm256_load_si256(u[k].q.as_ptr().add(o) as *const __m256i);
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv)), ones)
+                    });
+                    // [the four rows' sums of the first 16 | of the second 16]
+                    let t = _mm256_hadd_epi32(_mm256_hadd_epi32(v[0], v[1]), _mm256_hadd_epi32(v[2], v[3]));
+                    let sx = _mm256_mul_ps(_mm256_loadu_ps(st.as_ptr().add(o / 4)), _mm256_set1_ps(*xs.add(e / QBLOCK)));
+                    let p = _mm256_mul_ps(sx, _mm256_cvtepi32_ps(t));
+                    sum = _mm_add_ps(sum, _mm256_castps256_ps128(p));
+                    sum = _mm_add_ps(sum, _mm256_extractf128_ps::<1>(p));
                 }
+                if has_min {
+                    for g in b * bs / 16..(b + 1) * bs / 16 {
+                        let xh = _mm_set1_ps(*xhs.add(e0 / 16 + g));
+                        sum = _mm_add_ps(sum, _mm_mul_ps(_mm_loadu_ps(mt.as_ptr().add(4 * g)), xh));
+                    }
+                }
+                *acc = _mm_add_ps(*acc, sum);
             }
-            acc = _mm_add_ps(acc, sum);
         }
         e0 += nb * bs;
     }
-    _mm_storeu_ps(y.add(r), acc);
+    for (c, acc) in acc.iter().enumerate() {
+        _mm_storeu_ps(y.add(c * ys + r), *acc);
+    }
 }
 
 // ---- Q4_K and Q5_K on activations quantized per 256 (`quant::Q8K`) ----------------------------
