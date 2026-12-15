@@ -276,7 +276,9 @@ Both loops now take the cuts from one function
 (`generate::prompt_cuts`; the head from `engine::shared_prefix_len`, the chunk from
 `generate::default_prefill_chunk`), the engine also with `prompt_checkpoints=0` and without
 a prompt cache, and so do the own loops of the other families whose sessions keep
-checkpoints (Inkling-2, Qwen and GLM-5 models with recurrent layers). On the tiny V4 and
+checkpoints (Inkling-2, Qwen and GLM-5 models with recurrent layers; the tiny Inkling-2 and
+Qwen3.5 are held the same way, `checkpointed_own_loops_feed_the_engines_passes`, where 380
+of Inkling-2's 500 log-probabilities differed before). On the tiny V4 and
 V4.1 (`tests/cli.rs`, `deepseek_own_loop_feeds_the_engines_passes`): the ids of the four
 paths (each loop with and without a draft) are equal, and the own loop's logits after the
 prompt are, bit for bit, those of the engine without a cache, without checkpoints, storing
