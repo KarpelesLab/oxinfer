@@ -618,7 +618,20 @@ fn automatic_split() {
     let t0 = Instant::now();
     let body = json!({"model": "q", "messages": [{"role": "user", "content": "are you there"}], "max_tokens": 8, "temperature": 0});
     let (status, out) = request(a.addr(), "POST", "/v1/chat/completions", &body.to_string());
-    assert!(status >= 400, "{status} {out}");
+    if status == 200 {
+        // A busy machine: a saw that b was gone before the request was sent (stopping b took
+        // longer than a poll), the split had ended, and a, the one member left that lists the
+        // model, loaded it whole and answered. Seen in two runs of four beside a hundred
+        // spinning jobs, and every time when the request waits for the split's end.
+        assert!(
+            a.api.cluster.auto.front_of("q").is_none() && loaded(&a, "q"),
+            "an answer, and not a's own: {out}; {:?}",
+            a.api.models()
+        );
+        wait_for("a unloads its own copy", || a.api.unload("q").is_ok());
+    } else {
+        assert!(status >= 400, "{status} {out}");
+    }
     assert!(t0.elapsed() < Duration::from_secs(60), "the error took {:?}", t0.elapsed());
     wait_for("the split is torn down", || {
         a.api.models().iter().all(|x| !x.2) && a.api.cluster.auto.front_of("q").is_none()

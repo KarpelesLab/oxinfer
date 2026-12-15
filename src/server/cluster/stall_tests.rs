@@ -6,21 +6,38 @@
 //! loaded than the member may hold; a member whose reverse links are asked for and let go by
 //! turns.
 //!
-//! The limits are a second or two here (the cluster's fast timing polls every 150 ms); a
+//! The limits are a few seconds here (the cluster's fast timing polls every 150 ms); a
 //! generation is made to stop by a hook of the tests ([`Hang`]), at a point and for a time.
+//! Those limits are counted on the tests' clock ([`stall_node`]): a request is without progress
+//! for as long as it waits in that hook, and for no time while the machine computes, so that
+//! a busy machine (a tiny model's token was seen to take seconds beside a hundred other jobs)
+//! passes no limit that a test did not make it pass.
 
 use super::super::super::activity::Stage;
 use super::super::super::watch::{Hang, Point};
 use super::super::lock;
 use super::*;
 
-/// Short limits: 3 s without a first token or between two, 2 s for a request that is never
+/// Short limits: 3 s without a first token or between two, 8 s for a request that is never
 /// listed, a load may say nothing for 30 s; a member that made no progress is avoided for 15 s
 /// (longer than the other member takes to load the model and answer, on a slow machine: what
 /// is asserted after the answer is that the member is still avoided).
 /// (Seconds, not fractions of one: a tiny model's first token takes milliseconds, and was seen
 /// to take more than 1.5 s while every test of this file ran at once beside the others.)
-const LIMITS: &str = "stall_accept=2; stall_first=3; stall_token=3; stall_load=30; suspect=15; failover=2";
+/// The time for a request to be listed is the clock's, whatever the node (the request has no
+/// thread yet that could say it waits in a hook): eight seconds, four times what it was when a
+/// busy machine was seen to pass it.
+const LIMITS: &str = "stall_accept=8; stall_first=3; stall_token=3; stall_load=30; suspect=15; failover=2";
+
+/// A node whose limits are counted on the tests' clock
+/// ([`super::super::super::watch::WatchOptions::hook_clock`]): the time a request waits in a
+/// [`Hang`], and none of what the machine takes to load, read a prompt or compute a token.
+fn stall_node(dir: PathBuf, opts: &str, tune: impl FnOnce(&mut ServerOptions)) -> Node {
+    node_in(dir, opts, |o| {
+        o.watch.hook_clock = true;
+        tune(o)
+    })
+}
 
 /// One of these tests at a time: each makes a generation wait on purpose, and what one
 /// measures is not to be another's wait.
@@ -96,7 +113,7 @@ fn three(tag: &str, tidy: &mut Tidy) -> (Node, Node, Node) {
     let mut make = |name: &str, opts: String| {
         let d = state_dir(&format!("{tag}-{name}"));
         tidy.0.push(d.clone());
-        node_in(d, &opts, |_| {})
+        stall_node(d, &opts, |_| {})
     };
     // (Avoided for ten minutes here, not fifteen seconds: what these tests assert after the
     // other member's answer is that the member is still avoided, and on a loaded Windows
@@ -243,12 +260,15 @@ fn an_answer_that_stops_ends_with_an_error() {
         v["error"]["message"].as_str().is_some_and(|m| m.contains("stopped producing")),
         "{v}"
     );
-    assert!(!loaded(&c, "m"));
+    assert!(!loaded(&c, "m"), "{}", seen_by(&[&a, &b, &c], &b));
     hang(&b, None);
 }
 
 /// What is slow and moves is not cut: tokens that come every 500 ms for longer than any
-/// limit, and a load that says it loads for longer than the limits of a generation.
+/// limit, and a load that says it loads for longer than the limits of a generation. (On the
+/// tests' clock, as every limit of this file: each token's 500 ms of waiting count, and the
+/// time a busy machine takes to compute it does not, so that no token is three seconds after
+/// the one before at any speed.)
 #[test]
 fn a_slow_answer_and_a_long_load_are_not_cut() {
     let _serial = serial();
@@ -306,7 +326,7 @@ fn a_request_that_is_stuck_here() {
     let mut make = |name: &str| {
         let d = state_dir(&format!("here-{name}"));
         tidy.0.push(d.clone());
-        node_in(d, &format!("{LIMITS}; model=m={m},device=cpu"), |_| {})
+        stall_node(d, &format!("{LIMITS}; model=m={m},device=cpu"), |_| {})
     };
     let a = make("a");
     // Alone: nobody to hand it to. It is marked, listed, and goes on when the engine does.
@@ -484,6 +504,12 @@ fn waiting_requests_go_to_a_new_copy() {
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(forwarded_to(&a, &b), 0);
     // b loads a copy of m (two sessions): both go there, and are answered.
+    // (b's answers wait until both are there: a weighs each request that waits against what
+    // the copy was seen to do, and once the copy has answered the first one, a tiny model's
+    // thousands of tokens a second there say that the request `first` holds the session for
+    // ends in a moment, so that the second one stays behind it. On a busy machine the two
+    // were seen to be weighed that far apart, and the second waited for good.)
+    hang(&b, stop_at(Point::Generate, 0, false));
     let (status, out) = post(
         b.addr(),
         "/v1/cluster/models/load",
@@ -491,6 +517,10 @@ fn waiting_requests_go_to_a_new_copy() {
     );
     assert_eq!(status, 200, "{out}");
     wait_loaded(&b, "m");
+    wait_for("both went to b", || {
+        a.api.requests().iter().filter(|r| r.peer.is_some()).count() == 2
+    });
+    hang(&b, None);
     for w in waiting {
         let (status, out) = w.join().unwrap();
         assert_eq!(status, 200, "{out}");
@@ -734,7 +764,7 @@ fn reverse_links_do_not_flap() {
     let mut make = |name: &str, opts: String, deaf: bool| {
         let d = state_dir(&format!("flap-{name}"));
         tidy.0.push(d.clone());
-        node_in(d, &opts, |o| o.cluster.deaf = deaf)
+        stall_node(d, &opts, |o| o.cluster.deaf = deaf)
     };
     let a = make("nat", format!("{LIMITS}; model=m={},device=cpu", dir.display()), true);
     let b = make("b", LIMITS.to_string(), false);

@@ -83,12 +83,29 @@ struct TaskState {
     note: &'static str,
     /// Since when it is taken as stuck (None: it is not).
     stalled: Option<Instant>,
+    /// The tests' clock ([`hook_clock`]): only the time the request waits in a hook of theirs
+    /// counts as time without progress.
+    #[cfg(test)]
+    hook_clock: bool,
+    /// Since when it waits in a hook of the tests ([`hooked`]).
+    #[cfg(test)]
+    hooked: Option<Instant>,
 }
 
 impl TaskState {
     fn moved(&mut self) {
         self.progress = Instant::now();
         self.seq += 1;
+    }
+
+    /// Seconds without progress.
+    fn idle(&self) -> f64 {
+        // (The tests' clock: what a machine takes to compute is no wait, however busy it is.)
+        #[cfg(test)]
+        if self.hook_clock {
+            return self.hooked.map_or(0.0, |t| t.max(self.progress).elapsed().as_secs_f64());
+        }
+        self.progress.elapsed().as_secs_f64()
     }
 }
 
@@ -162,6 +179,10 @@ impl Task {
         (s.prompt, s.step, s.download, s.peer) = (None, None, None, None);
         (s.tokens, s.first_token, s.last_token) = (0, None, None);
         (s.stalled, s.note) = (None, "");
+        #[cfg(test)]
+        {
+            s.hooked = None;
+        }
         s.moved();
     }
 
@@ -202,7 +223,7 @@ impl Task {
             download: s.download,
             peer: s.peer.clone(),
             origin: s.origin.clone(),
-            idle: s.progress.elapsed().as_secs_f64(),
+            idle: s.idle(),
             seq: s.seq,
             note: s.note,
             stalled: s.stalled.map(|t| t.elapsed().as_secs_f64()),
@@ -417,6 +438,10 @@ impl Activity {
                 seq: 0,
                 note: "",
                 stalled: None,
+                #[cfg(test)]
+                hook_clock: false,
+                #[cfg(test)]
+                hooked: None,
             }),
             hooks: Mutex::new(Vec::new()),
             total: self.tokens.clone(),
@@ -598,6 +623,20 @@ pub(crate) fn set_stage(stage: Stage) {
             s.moved();
         }
     });
+}
+
+/// This thread's request counts its time without progress on the tests' clock from now on:
+/// the time it waits in a hook of theirs ([`hooked`]), and none of what it computes
+/// ([`super::watch::WatchOptions::hook_clock`]).
+#[cfg(test)]
+pub(crate) fn hook_clock() {
+    with_current(|t| t.state().hook_clock = true);
+}
+
+/// This thread's request waits in a hook of the tests from now on (`on`), or no longer.
+#[cfg(test)]
+pub(crate) fn hooked(on: bool) {
+    with_current(|t| t.state().hooked = on.then(Instant::now));
 }
 
 /// What this thread's request waits on now, in a few words (shown with a request that makes no

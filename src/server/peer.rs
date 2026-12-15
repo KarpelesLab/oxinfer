@@ -1762,6 +1762,10 @@ impl Peer {
             }
         }
         let age = seen.elapsed().as_secs_f64();
+        // (The tests' clock: what the peer says it waited in a hook of theirs, and nothing for
+        // the time since it said so, which is the machine's.)
+        #[cfg(test)]
+        let age = if o.hook_clock { 0.0 } else { age };
         let mut out = Vec::new();
         for f in flown {
             if f.ended().is_some() {

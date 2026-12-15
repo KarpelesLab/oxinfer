@@ -94,6 +94,12 @@ pub struct WatchOptions {
     /// How long a machine that made no progress is avoided while another can take the request
     /// (key `suspect`, seconds; default 60, doubled each time in a row up to sixteen times).
     pub suspect: Duration,
+    /// For the tests whose limits are a few seconds: a request's time without progress is the
+    /// time it waits in a hook of theirs ([`hook`]), not the time on the clock. A tiny model's
+    /// token takes milliseconds, and seconds on a machine that is busy enough: with this, a
+    /// limit is passed where a test makes a request wait and nowhere else, at any speed.
+    #[cfg(test)]
+    pub(crate) hook_clock: bool,
 }
 
 impl Default for WatchOptions {
@@ -106,6 +112,8 @@ impl Default for WatchOptions {
             load: s(1800),
             failover: 2,
             suspect: Duration::from_secs(60),
+            #[cfg(test)]
+            hook_clock: false,
         }
     }
 }
@@ -519,6 +527,9 @@ pub(crate) struct Hang {
 
 #[cfg(test)]
 pub(crate) fn hook(api: &Api, at: Point, tokens: u64) {
+    if api.opts.watch.hook_clock {
+        activity::hook_clock();
+    }
     let Some(h) = *lock(&api.hang) else { return };
     if h.at != at || (at == Point::Token && tokens < h.after) {
         return;
@@ -528,9 +539,11 @@ pub(crate) fn hook(api: &Api, at: Point, tokens: u64) {
     if at == Point::Load {
         activity::set_stage(activity::Stage::Loading);
     }
+    activity::hooked(true);
     let t0 = Instant::now();
     loop {
         if h.wait.is_some_and(|w| t0.elapsed() >= w) || lock(&api.hang).is_none() || (!h.deaf && activity::cancelled()) {
+            activity::hooked(false);
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
