@@ -4287,3 +4287,51 @@ fn deepseek41_tool_round_with_reasoning_sent_back() {
     s.stop().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A request sent again gives the same tokens: at temperature 0, and sampled with a seed.
+/// Whatever the cache holds (nothing for the first one, then the prompt but its last token)
+/// and whatever prompt lookup drafts (on by default; the lengths it verifies follow measured
+/// times): the tokens are those of a model loaded with `lookup=off`. The reply is a forced
+/// tool call, whose arguments repeat the prompt's schema, so that drafts are found. (Sampled
+/// replies used to differ from run to run: the speculative test took draws of its own.)
+#[test]
+fn deepseek41_seeded_replies_repeat() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-seeded-{}", std::process::id()));
+    oxinfer::deepseek4::tiny::write_chat(&dir, true, json!({})).unwrap();
+    let s = serve(&format!(
+        "model=ds={0},device=cpu; model=plain={0},device=cpu,lookup=off",
+        dir.display()
+    ));
+    let params = json!({"type": "object", "properties": {"city": {"type": "string", "enum": ["Paris", "Lisbon"]}}, "required": ["city"], "additionalProperties": false});
+    let tools =
+        json!([{"type": "function", "function": {"name": "get_weather", "description": "Weather of a city.", "parameters": params}}]);
+    for think in [false, true] {
+        for (temperature, seed) in [(0, 0u64), (1, 0), (1, 5)] {
+            let ask = |model: &str| {
+                let req = json!({"model": model, "messages": [{"role": "user", "content": "Weather?"}], "tools": tools,
+                    "tool_choice": "required", "think": think, "temperature": temperature, "seed": seed, "max_tokens": 150,
+                    "return_token_ids": true});
+                let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+                assert_eq!(st, 200, "{body}");
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let cached = v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+                let fresh = v["usage"]["prompt_tokens"].as_u64().unwrap() - cached;
+                (v["choices"][0]["token_ids"].clone(), fresh)
+            };
+            let case = format!("think {think} temperature {temperature} seed {seed}");
+            let (want, _) = ask("plain");
+            assert!(want.as_array().is_some_and(|t| t.len() > 20), "{case}: {want}");
+            for again in 0..3 {
+                let (got, fresh) = ask("ds");
+                assert_eq!(got, want, "{case}, request {again}");
+                // (Sent again, the prompt comes from the session that ran it: all but the
+                // token its logits are read from.)
+                if again > 0 {
+                    assert_eq!(fresh, 1, "{case}, request {again}");
+                }
+            }
+        }
+    }
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}

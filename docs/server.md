@@ -420,9 +420,13 @@ of its reply's start (one more than `prompt_checkpoints`), which its next turn g
 for the draft to read the reply. Checked on Inkling-2-Mini UD-IQ3_XXS: 4 and 8 concurrent
 greedy requests give the replies each gets alone on a fresh server (the drafter on), and 4
 seeded ones at temperature 0.8 too with `OXINFER_DEVICE_SAMPLING=0`, `draft=none,lookup=0`.
-(With the defaults a sampled request alone draws its tokens on the device and in speculative
-rounds, whose draws differ from the host sampler's that batched rows take: the same
-distribution, not always the same tokens from a seed.)
+(With the defaults a sampled request alone draws its tokens on the device and in the DSpark
+or MTP drafter's rounds, whose draws differ from the host sampler's that batched rows take: the
+same distribution, not always the same tokens from a seed. Prompt-lookup rounds do take the
+host sampler's draws, one per token whatever was drafted, so a model decoded plainly or with
+prompt lookup alone gives the same tokens from a seed, request after request:
+`lookup::tests::sampled_lookup_matches_plain_decoding`, `tests/server.rs`
+`deepseek41_seeded_replies_repeat`.)
 DeepSeek V4, streamed models and sessions with
 interventions run their decode steps one after the other, in turns (still interleaved with the
 other requests' prompts).
@@ -1567,6 +1571,22 @@ log probabilities up to 0.42 apart, where the logits of the two pass shapes them
 up to 0.63 (KL 1.3e-4, `examples/prefill_kl` with `--chunk 15` against one pass; 2.4e-5 and KL
 2.6e-12 on the bf16 Qwen3.5-0.8B). Qwen3.5's recurrent layers cannot keep a prefix of a repeated
 prompt, so there a repeat recomputes it and gives identical values.
+
+The same holds for a conversation continued from the cache against the same conversation fed
+whole to a newly loaded model: the passes over the prompt are cut elsewhere (the cache's end
+instead of the shared prefix), and passes of 32 tokens or more run on the block kernels where
+shorter ones take the decode kernels' arithmetic (`GEMM_MIN` in `src/deepseek4.rs`; the prefill
+kernels of [internals.md](internals.md)). On the tests' tiny random models, bf16, CPU (AVX-512),
+a second turn's top-5 log probabilities over 12 tokens: DeepSeek V4.1 with tools (1409 prompt
+tokens, 1201 cached) up to 1.4e-6 apart, without tools (394 tokens, 184 cached) identical;
+Qwen3 up to 9.5e-7 (422 tokens, 215 cached) and 7.2e-7 (1450 tokens, 1243 cached); the same
+tokens in the four cases. What does not move is a request sent again to a model that goes
+back to checkpoints (DeepSeek V4 / V4.1, Inkling-2, Qwen3.5 / 3.6 / 3.8): its first prompt is
+fed up to its last token, then that token, and the repeat comes back to the checkpoint there,
+so the same passes give the same bits (`deepseek41_seeded_replies_repeat` compares the tokens
+of three such requests and of a model without prompt lookup). Where two prompts must give two
+replies the tests compare the log probabilities of the first steps, which differ when
+anything the model read does, and not the tokens, which a random model may well repeat.
 
 Not supported: schema keywords outside the table above, several forced calls in one reply
 (`tool_choice: "required"` gives exactly one), audio
