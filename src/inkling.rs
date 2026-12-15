@@ -1568,6 +1568,10 @@ pub struct Inkling2Model<'a> {
     /// [`crate::kernels::decode_max_tokens`] tokens over quantized matrices), and those of the
     /// output head's input: [`default_act_planes`] at load.
     pub act_planes: (crate::quant::ActPlanes, usize),
+    /// The CPU's prompt GEMM where none is selected (`OXINFER_PREFILL_GEMM`,
+    /// [`crate::kernels::set_prefill_gemm`]); `None`: the engine's default
+    /// ([`crate::kernels::PrefillGemm::Fast`]). [`default_prompt_gemm`] at load.
+    pub prompt_gemm: Option<crate::kernels::PrefillGemm>,
 }
 
 struct Loader<'a, 'c> {
@@ -1931,16 +1935,33 @@ pub fn default_act_planes() -> (crate::quant::ActPlanes, usize) {
     })
 }
 
+/// The CPU prompt GEMM of an Inkling-2 model where none is selected
+/// ([`Inkling2Model::prompt_gemm`]): [`PROMPT_GEMM`]. `OXINFER_PREFILL_GEMM=fast` (or `int8x2`)
+/// selects another.
+pub fn default_prompt_gemm() -> Option<crate::kernels::PrefillGemm> {
+    PROMPT_GEMM
+}
+
+/// The exact prompt kernels (float activations). The engine's default for a prompt
+/// ([`crate::kernels::PrefillGemm::Fast`]) rounds its activations to int8 once, as one plane of
+/// the decode kernels does, and the routers turn that into the same distance: on a DGX Spark a
+/// prompt's positions are 1.3e-3 to 5.2e-3 in mean KL from the float pass (14 of 460 top
+/// tokens moved on a long prompt), and of seven greedy texts of 200 tokens decoded after it
+/// with three planes six part from the float pass's text, where two do after a float prompt
+/// and three after `int8x2`. It costs the CPU's prompt 45% of its speed there (132 -> 72 tok/s
+/// at 460 tokens; `int8x2` 91) and 43% on a Threadripper 9970X (docs/inkling.md).
+pub const PROMPT_GEMM: Option<crate::kernels::PrefillGemm> = Some(crate::kernels::PrefillGemm::Exact);
+
 /// The planes of [`default_act_planes`] without the environment's. One plane (the int8 rounding
-/// of llama.cpp's activations) leaves a decode step 1e-3 in KL from the float pass and routes
-/// tokens to other experts at near ties: prompts fed through the decode kernels keep the top
-/// token at 348 to 355 of 394 positions. Two planes are 1e-8 away but still move a route now
-/// and then (2 of 500 positions on the release, 13 of 394 top tokens on a 4-bit file); three
-/// are the float pass (4e-11, as the device's passes are). A plane more costs a dot product per
-/// weight block: on a DGX Spark, whose decoding is bound by memory, three planes cost 5 to 10%
-/// of the decode speed and no more than two; on x86-64 the kernels are bound by arithmetic and
-/// each plane adds 13 to 26% to a matvec (docs/inkling.md).
-pub const DECODE_PLANES: usize = if cfg!(target_arch = "aarch64") { 3 } else { 2 };
+/// of llama.cpp's activations) leaves a decode step 3e-4 to 4e-3 in KL from the float pass and
+/// routes tokens to other experts at near ties (three of seven greedy texts of 200 tokens part
+/// from the float pass's). Two planes are 1e-8 away but still move a route now and then (a
+/// step of 3e-4 to 1e-2 in four of the seven texts); three are the float pass but for a route
+/// in hundreds of steps (two of the seven texts have one). A plane more costs a dot product
+/// per weight block: on a DGX Spark, whose decoding is bound by memory, three planes cost 9
+/// to 11% of the decode speed (two 5 to 7%); on a Threadripper 9970X (16 threads, AD-Q4_K, a
+/// loaded machine, the best of its rounds) 10 to 21% (two 6 to 14%) (docs/inkling.md).
+pub const DECODE_PLANES: usize = 3;
 
 /// Most planes of the output head's input by default: its rounding moves the logits and nothing
 /// after them (0.2 with one plane, 8e-4 with two, 1e-4 with three, where the float paths are
@@ -2095,6 +2116,7 @@ impl<'a> Inkling2Model<'a> {
             gpu_budget: None,
             weight_bytes: files.total_bytes(),
             act_planes: default_act_planes(),
+            prompt_gemm: default_prompt_gemm(),
         };
         // Routed experts that cannot all stay in memory are read through the page cache as they
         // are routed: no accelerator mapping may pin them.
@@ -2896,6 +2918,7 @@ impl<'a> Inkling2Model<'a> {
         // kernels (a decode step's are too small to be kept).
         let _scratch = crate::kernels::ScratchScope::open();
         let _planes = crate::quant::act_planes_scope(self.act_planes.0);
+        let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
         let mut x = self.embed_rows(tokens, mm);
         let iv = sess.iv.active().then(|| sess.iv.clone());
         let point = |p: usize, x: &mut [f32]| {
