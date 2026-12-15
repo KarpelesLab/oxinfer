@@ -2732,6 +2732,31 @@ pub fn lm_prefill<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Puts the calling thread's previous setting back when dropped ([`prompt_gemm_scope`]).
+#[must_use]
+pub(crate) struct PromptGemmScope(bool);
+
+impl Drop for PromptGemmScope {
+    fn drop(&mut self) {
+        if self.0 {
+            PREFILL_GEMM_HERE.with(|c| c.set(0));
+        }
+    }
+}
+
+/// A model's own prompt GEMM: until the guard drops, the passes this thread runs as a language
+/// model's prompt ([`lm_prefill`]) take `g` where the selection is left to the default
+/// ([`PrefillGemm::Auto`]: nothing set by [`set_prefill_gemm`], `OXINFER_PREFILL_GEMM` or a
+/// pass run for another machine). Passes outside a prompt keep `Exact`.
+pub(crate) fn prompt_gemm_scope(g: Option<PrefillGemm>) -> PromptGemmScope {
+    let Some(g) = g else { return PromptGemmScope(false) };
+    let own = in_lm_prefill() && PREFILL_GEMM_HERE.with(|c| c.get()) == 0 && prefill_gemm() == PrefillGemm::Auto;
+    if own {
+        PREFILL_GEMM_HERE.with(|c| c.set(gemm_code(g)));
+    }
+    PromptGemmScope(own)
+}
+
 /// Whether this thread is inside [`lm_prefill`].
 pub(crate) fn in_lm_prefill() -> bool {
     LM_PREFILL.with(|c| c.get())
@@ -3168,9 +3193,21 @@ unsafe fn decode_rows<M: QMat>(m: &M, xa: &QAct, pairs: Option<&PairAct>, multi:
     // All the rows at once on the multi-token kernels (several tokens whose rows they take),
     // else a token's rows at a time. Where the outputs are too wide for a buffer of every row
     // (a vocabulary's, several tokens): a token's rows at a time, gathered, or a row at a time.
-    let per_token = (t == 1 || !multi) && (2..=4).contains(&np);
     let cap = PLANES_TMP_MAX.load(std::sync::atomic::Ordering::Relaxed);
     let whole = w.t * n_out <= cap;
+    // A pass's rows ([`plane_runs`]): all at once on the multi-token kernels, in runs of whole
+    // tokens that fit them ([`QAct::row_groups`], each over a tile of weight rows while it is
+    // in the cache), or a token's rows at a time on the kernels of a few activation rows. A
+    // row's sums are those of its one-token kernel whichever it is.
+    let mode = multi_token_kernels();
+    let runs = if t == 1 || !multi_wanted(mode) || m.dense() {
+        None
+    } else {
+        plane_runs(w.t)
+    };
+    let most = runs.unwrap_or(MULTI_MAX);
+    let grouped = whole && runs.is_some() && w.t > most;
+    let per_token = !grouped && (t == 1 || !multi || runs.is_none()) && (2..=4).contains(&np);
     let gathered = !whole && (2..=4).contains(&np) && np * n_out <= cap;
     PLANES_TMP.with(|tmp| {
         let mut tmp = tmp.borrow_mut();
@@ -3186,7 +3223,21 @@ unsafe fn decode_rows<M: QMat>(m: &M, xa: &QAct, pairs: Option<&PairAct>, multi:
         // SAFETY: this call owns rows `r0..r1` of every token's outputs; the kernels write
         // `p[c * n_out + r]` for the rows `c` of `w` (`p[r]` for one row at a time).
         unsafe {
-            if whole && !per_token {
+            if grouped {
+                let groups = w.row_groups(np, most);
+                let row_bytes = (m.bytes() / n_out.max(1)).max(1);
+                let tile = (COLS_TILE_BYTES / row_bytes).max(16) / 16 * 16;
+                let i8mm = mode == MultiTokenKernels::Auto && cpu_has_i8mm();
+                let mut ta = r0;
+                while ta < r1 {
+                    let tb = (ta + tile).min(r1);
+                    for g in groups {
+                        let gp = (i8mm && m.multi(g.xa.t) == Some(true)).then(|| g.pairs.get_or_init(|| PairAct::new(&g.xa)));
+                        decode_rows_plane(m, &g.xa, gp, true, p.add(g.c0 * n_out), ta, tb);
+                    }
+                    ta = tb;
+                }
+            } else if whole && !per_token {
                 decode_rows_plane(m, w, pairs, multi, p, r0, r1);
             }
             for c in 0..t {
@@ -3223,6 +3274,39 @@ unsafe fn decode_rows<M: QMat>(m: &M, xa: &QAct, pairs: Option<&PairAct>, multi:
         }
     });
 }
+
+/// Whether passes of several tokens take the multi-token kernels at all.
+fn multi_wanted(mode: MultiTokenKernels) -> bool {
+    mode != MultiTokenKernels::Pairs
+}
+
+/// How [`decode_rows`] runs the `rows` rows of a pass of several tokens in planes: `None` a
+/// token's rows at a time, else the most rows of a run on the multi-token kernels (all the rows
+/// at once when they are no more). By default all at once up to [`MULTI_MAX`] rows and a token
+/// at a time beyond, the fastest of what was measured on Inkling-2-Mini's passes of 4 and 7
+/// tokens: on a DGX Spark (AD-Q4_K, three planes, 7 tokens, 21 rows) a token at a time 222 ms,
+/// runs of 12 + 9 rows 259 to 262, of 6 or 3 rows 274 to 294; two planes (14 rows) at once 176
+/// to 181, runs of 8 + 6 214 to 217, a token at a time 187 to 190; on a Threadripper 9970X the
+/// 21 rows a token at a time 7 to 10 tok/s of prompt, in runs 4 to 7.
+/// `OXINFER_PLANE_GROUP_ROWS` sets it for a measurement (0: a token at a time, else the rows of
+/// a run, 2 to [`MULTI_MAX`]); the results are the same bits.
+fn plane_runs(rows: usize) -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *N.get_or_init(|| std::env::var("OXINFER_PLANE_GROUP_ROWS").ok().and_then(|v| v.parse::<usize>().ok()));
+    let set = match PLANE_RUNS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => env,
+        n => Some(n - 1),
+    };
+    match set {
+        Some(0) => None,
+        Some(n) => Some(n.clamp(2, MULTI_MAX)),
+        None => (rows <= MULTI_MAX).then_some(MULTI_MAX),
+    }
+}
+
+/// [`plane_runs`]' setting plus one, over the environment's (0: none). Set by tests, which run
+/// the other arrangements: the results are the same bits.
+pub(crate) static PLANE_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Most elements of [`PLANES_TMP`] (the outputs of every row of a product with several planes
 /// run whole). Lowered by tests, which run the narrower buffers' paths: the results are the same

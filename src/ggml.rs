@@ -2572,6 +2572,14 @@ mod tests {
                     // The same bits with a buffer for one token's rows, and for one row.
                     if np > 1 && t > 1 {
                         let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                        // And with the rows a token at a time, and in runs of 16 and of 6.
+                        for runs in [0usize, 16, 6] {
+                            let before = crate::kernels::PLANE_RUNS.swap(runs + 1, std::sync::atomic::Ordering::Relaxed);
+                            let mut yn = vec![0f32; t * n_out];
+                            matmul_quant_multi(&mut [(&m, &mut yn[..])], &x, t);
+                            crate::kernels::PLANE_RUNS.store(before, std::sync::atomic::Ordering::Relaxed);
+                            assert_eq!(bits(&yn), bits(&y), "{kind} t={t}, {np} planes, runs of {runs}");
+                        }
                         for cap in [np * n_out, n_out] {
                             let before = crate::kernels::PLANES_TMP_MAX.swap(cap, std::sync::atomic::Ordering::Relaxed);
                             let mut yn = vec![0f32; t * n_out];

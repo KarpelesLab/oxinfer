@@ -413,12 +413,25 @@ pub(crate) fn set_act_planes_here(v: u16) {
     ACT_PLANES_HERE.with(|c| c.set(v));
 }
 
+/// The process's planes over the environment's (0: none set), see [`set_act_planes`].
+static ACT_PLANES_ALL: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// For benchmarks: the planes of every model that has none of its own, over
+/// `OXINFER_ACT_PLANES` (`None`: the environment's again).
+#[doc(hidden)]
+pub fn set_act_planes(p: Option<ActPlanes>) {
+    ACT_PLANES_ALL.store(p.map_or(0, ActPlanes::code), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The planes of the activations of a product `what` now: the thread's ([`act_planes_scope`]),
 /// else `OXINFER_ACT_PLANES` ([`ActPlanes::parse`]; one plane by default).
 pub(crate) fn act_planes(what: ActUse) -> usize {
     let here = ACT_PLANES_HERE.with(|c| c.get());
+    let all = ACT_PLANES_ALL.load(std::sync::atomic::Ordering::Relaxed);
     let code = if here & ACT_PLANES_SET != 0 {
         here
+    } else if all & ACT_PLANES_SET != 0 {
+        all
     } else {
         static ENV: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
         *ENV.get_or_init(|| {
@@ -459,6 +472,9 @@ pub struct QAct {
     /// rows before, quantized as a row of their own. The decode drivers then run a token's rows
     /// as `p` tokens of the kernels (each weight block unpacked once) and add their products.
     pub(crate) planes: Option<Box<QAct>>,
+    /// These rows in runs the multi-token kernels take ([`QAct::row_groups`]), made on first
+    /// use.
+    pub(crate) groups: std::sync::OnceLock<Vec<RowGroup>>,
     /// The per-32 form with the tokens side by side ([`LaneAct`]), made on first use.
     #[cfg(target_arch = "x86_64")]
     pub(crate) lanes: std::sync::OnceLock<LaneAct>,
@@ -1106,6 +1122,7 @@ impl QAct {
                 per32: true,
                 k: None,
                 planes: None,
+                groups: std::sync::OnceLock::new(),
                 #[cfg(target_arch = "x86_64")]
                 lanes: std::sync::OnceLock::new(),
             }
@@ -1166,6 +1183,7 @@ impl Drop for QAct {
                 per32: true,
                 k: self.k.take(),
                 planes: None,
+                groups: std::sync::OnceLock::new(),
                 #[cfg(target_arch = "x86_64")]
                 lanes: std::sync::OnceLock::new(),
             };
@@ -1356,9 +1374,42 @@ impl QAct {
                 let all: Vec<usize> = rows.iter().flat_map(|&r| p * r..p * (r + 1)).collect();
                 Box::new(w.gather(&all))
             }),
+            groups: std::sync::OnceLock::new(),
             #[cfg(target_arch = "x86_64")]
             lanes: std::sync::OnceLock::new(),
         }
+    }
+}
+
+/// Rows `c0..c0 + xa.t` of a [`QAct`] as activations of their own ([`QAct::row_groups`]).
+pub(crate) struct RowGroup {
+    pub c0: usize,
+    pub xa: QAct,
+    /// The group's pairs (the SMMLA kernels'), made on first use.
+    pub pairs: std::sync::OnceLock<PairAct>,
+}
+
+impl QAct {
+    /// These rows, `per` of them a token (its planes), in as few and as even runs of whole
+    /// tokens as have `max` rows at most each: more rows than the multi-token kernels take at
+    /// once go through them a run at a time. Made once (every call must pass the same `per`
+    /// and `max`).
+    pub(crate) fn row_groups(&self, per: usize, max: usize) -> &[RowGroup] {
+        self.groups.get_or_init(|| {
+            let tokens = self.t / per;
+            let n = tokens.div_ceil((max / per).max(1));
+            (0..n)
+                .map(|g| {
+                    let (a, b) = (per * (g * tokens / n), per * ((g + 1) * tokens / n));
+                    let rows: Vec<usize> = (a..b).collect();
+                    RowGroup {
+                        c0: a,
+                        xa: self.gather(&rows),
+                        pairs: std::sync::OnceLock::new(),
+                    }
+                })
+                .collect()
+        })
     }
 }
 
