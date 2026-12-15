@@ -2590,6 +2590,9 @@ impl crate::generate::TextLm for DeepSeek4Model<'_> {
     fn session_len(&self, sess: &DeepSeek4Session) -> usize {
         sess.pos
     }
+    fn cuts_prompts(&self, _sess: &DeepSeek4Session) -> bool {
+        true
+    }
     /// Streamed, a prefill chunk reads (nearly) every routed expert from storage again: at least
     /// [`STREAM_PREFILL_CHUNK`] tokens per chunk.
     fn prefill_chunk(&self, chunk: usize) -> usize {

@@ -526,6 +526,112 @@ fn chat_turns_logged(root: &Path, args: &[&str], lines: &str) -> (Vec<Vec<u32>>,
     (prompts, (outputs, String::from_utf8_lossy(&out.stdout).to_string()), log)
 }
 
+/// A family's own decoding loop (`--prompt-cache off`) reads a prompt as the engine's loop (the
+/// default) does: the same ids, fed in the same passes (`generate::prompt_cuts`: a session
+/// with checkpoints is cut after the head its conversations share and before the last token),
+/// so the logits after the prompt are the same bits. They were not: the own loop fed a prompt
+/// whole, and a pass's kernels follow from its length (on real weights the CPU rounds the
+/// activations of a pass of up to 7 tokens otherwise than a longer one's), so the two greedy
+/// texts could part at a near-tie. On the tiny DeepSeek V4 and V4.1, in chat and thinking mode:
+/// the ids of the own loop, with and without a draft, are the engine loop's, and the own
+/// loop's logits (`--dump-logits`) are those of an engine without a prompt cache, of one that
+/// takes no checkpoints, of one that stores the prompt and of one that restores it.
+#[test]
+fn deepseek_own_loop_feeds_the_engines_passes() {
+    use oxinfer::engine::{Engine, EngineOptions, Flow, Message, SystemPrompt, TokenLogprob};
+    let dir = temp("ds4-passes");
+    let system = "You answer briefly. ".repeat(3);
+    let prompt = "Name a famous library, please.";
+    for (name, v41) in [("v4", false), ("v41", true)] {
+        let cfg = oxinfer::deepseek4::tiny::write_chat(&dir.join(name), v41, serde_json::json!({})).unwrap();
+        let draft = dir.join(format!("{name}-dspark.gguf"));
+        oxinfer::deepseek4::tiny::write_draft(&draft, &cfg, 7, 5).unwrap();
+        let draft = draft.to_str().unwrap();
+        for think in [false, true] {
+            let what = format!("{name} think {think}");
+            let args = |more: &[&str]| -> Vec<String> {
+                let base = [
+                    "--model",
+                    name,
+                    "--system",
+                    &system,
+                    "-p",
+                    prompt,
+                    "--max-tokens",
+                    "1",
+                    "--temp",
+                    "0",
+                ];
+                let think = if think { &["--think"][..] } else { &[] };
+                [&base[..], think, more].concat().into_iter().map(String::from).collect()
+            };
+            let ids = |more: &[&str]| -> Vec<u32> {
+                let a = args(more);
+                let (p, ..) = chat_turns_logged(&dir, &a.iter().map(String::as_str).collect::<Vec<_>>(), "");
+                assert_eq!(p.len(), 1, "{what} {more:?}");
+                p[0].clone()
+            };
+            // The ids: the engine's loop, the own loop, the own loop with a draft.
+            let fed = ids(&["--no-draft"]);
+            assert_eq!(ids(&["--no-draft", "--prompt-cache", "off"]), fed, "{what}");
+            assert_eq!(ids(&["--draft", draft, "--prompt-cache", "off"]), fed, "{what}: with a draft");
+            assert_eq!(ids(&["--draft", draft]), fed, "{what}: the engine with a draft");
+            // The own loop's logits after the prompt.
+            let dump = dir.join(format!("{name}-{think}.logits"));
+            let a = args(&["--prompt-cache", "off", "--dump-logits", dump.to_str().unwrap(), "--device", "cpu"]);
+            run(&dir, &a.iter().map(String::as_str).collect::<Vec<_>>(), true);
+            let own: Vec<f32> = fs::read(&dump)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            assert_eq!(own.len(), cfg.vocab_size, "{what}");
+            let own = TokenLogprob::of(&own, 0, own.len()).top;
+            // The engine's first step, as its options have it.
+            let cache = dir.join(format!("pc-{name}-{think}"));
+            let first = |options: &[(&str, &str)]| -> (Vec<(u32, f32)>, usize) {
+                let mut o = EngineOptions::default();
+                o.set("device", "cpu").unwrap();
+                o.set("prompt_cache", "off").unwrap();
+                o.set("draft", "none").unwrap();
+                for (k, v) in options {
+                    o.set(k, v).unwrap();
+                }
+                let mut e = Engine::load(dir.join(name).to_str().unwrap(), &o).unwrap();
+                let c = e.config_mut();
+                (c.system, c.think) = (SystemPrompt::Text(system.clone()), think);
+                (c.max_tokens, c.logprobs) = (1, Some(cfg.vocab_size));
+                let r = e.chat(&[Message::user(prompt)], &mut |_| Flow::Continue).unwrap();
+                e.flush_prompt_cache().unwrap();
+                assert_eq!(r.stats.cached_tokens + r.stats.prompt_tokens, fed.len(), "{what} {options:?}");
+                (r.logprobs[0].top.clone(), r.stats.restored_tokens)
+            };
+            let bits = |v: &[(u32, f32)]| v.iter().map(|&(t, p)| (t, p.to_bits())).collect::<Vec<_>>();
+            let pc = cache.to_str().unwrap();
+            for (options, restored) in [
+                (&[][..], false),
+                (&[("prompt_checkpoints", "0")], false),
+                (&[("prompt_cache", pc), ("prompt_cache_min_tokens", "8")], false),
+                (&[("prompt_cache", pc), ("prompt_cache_min_tokens", "8")], true),
+                (&[("draft", draft), ("lookup", "off")], false),
+            ] {
+                let (top, n) = first(options);
+                assert_eq!(n > 0, restored, "{what} {options:?}: {n} tokens restored");
+                // (Not `assert_eq`: a failure would print two vocabularies.)
+                let differ = bits(&top).iter().zip(bits(&own)).filter(|(a, b)| *a != b).count();
+                assert!(
+                    top.len() == own.len() && differ == 0,
+                    "{what} {options:?}: {differ} of the engine's {} first-step log-probabilities are not the own loop's",
+                    top.len()
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `--chat` on DeepSeek V4 / V4.1 keeps a past reply's reasoning where their encoder keeps it
 /// (tools declared, or `--keep-reasoning`: `<think>reasoning</think>reply`) and drops it where
 /// the encoder drops it (thinking mode without tools: `</think>reply`), without a flag. The
@@ -569,8 +675,7 @@ fn deepseek_chat_keeps_reasoning_as_the_encoder() {
         let printed = |shown: &str| shown.replace("\x1b[2m", "").replace("\x1b[0m", "");
         // A first turn whose reply (of a random model) has no token of the chat format among
         // its 6, so that the reply is the text it prints: the message, the prompt's ids and
-        // that text. (Each loop has its own: their passes over a prompt differ, so a reply
-        // of one need not be the other's.)
+        // that text. (Each loop finds its own: the engine's also drafts by prompt lookup.)
         let first_turn = |cache: &str, options: &[&str]| {
             ["Hi", "Hello", "Hey", "Yes", "No", "One", "Two", "Six"]
                 .into_iter()

@@ -615,14 +615,17 @@ impl Engine {
         // the first time each is computed (one stored already is marked as used, so that the
         // shared prefix outlives the conversations' larger snapshots). Inkling-2, DeepSeek V4 and
         // Qwen3.5 also keep checkpoints of them in memory, to go back to the next time.
+        //
+        // A session that keeps checkpoints is fed its prompt in these parts whether or not a
+        // checkpoint or a snapshot is taken (`prompt_checkpoints=0`, no prompt cache), as the
+        // command line's own loops feed it (`generate::prompt_cuts`, one function for both):
+        // a pass's kernels follow from its length, so the passes are part of the result.
         let (cached, mut pre_secs) = (skip, 0.0);
-        let checkpoints = self.checkpoints > 0 && self.lm.checkpoints();
-        if (self.pcache.is_some() && !truncatable) || checkpoints {
+        let cuts = self.lm.checkpoints();
+        let checkpoints = self.checkpoints > 0 && cuts;
+        if (self.pcache.is_some() && !truncatable) || cuts {
             let shared = messages.map_or(0, |ms| self.shared_prefix_len(ms, &ids));
-            for b in [shared, ids.len() - 1] {
-                if b == 0 || b < skip || b >= ids.len() || (spans && b > first_soft) {
-                    continue;
-                }
+            for b in generate::prompt_cuts(shared, skip, ids.len(), spans.then_some(first_soft)) {
                 let covering = match &self.pcache {
                     Some(pc) if !truncatable => pc
                         .covering(&self.fingerprint, &ids[..b], marks_before(b), false)
@@ -634,7 +637,7 @@ impl Engine {
                 }
                 let store = self.pcache.is_some() && !truncatable && b > skip && b >= self.pcache_min && covering.is_none();
                 let checkpoint = checkpoints && !self.lm.has_checkpoint(b);
-                if !store && !checkpoint {
+                if !store && !checkpoint && !cuts {
                     continue;
                 }
                 let _run = run_lock();
@@ -755,49 +758,7 @@ impl Engine {
     /// The length of the prompt prefix that every conversation with the same system prompt and
     /// tools shares: `ids`' common prefix with the first turn rendered with an empty message.
     pub(super) fn shared_prefix_len(&self, messages: &[Message], ids: &[u32]) -> usize {
-        let c = &self.config;
-        let sys: Vec<&str> = messages
-            .iter()
-            .filter(|m| m.role == Role::System)
-            .map(|m| m.content.as_str())
-            .collect();
-        let system = if sys.is_empty() {
-            match &c.system {
-                SystemPrompt::Default => Some(self.default_system(messages)),
-                SystemPrompt::None => None,
-                SystemPrompt::Text(t) => Some(t.clone()),
-            }
-        } else {
-            Some(sys.join("\n\n"))
-        };
-        // (Tokenized as the conversation's prompt is: the ids of a marked prompt are not those
-        // of its text.)
-        let head = if self.whole_conversations() {
-            // The system messages where they stand, and an empty first message.
-            let opens = |m: &Message| matches!(m.role, Role::System | Role::LatestReminder);
-            let first = messages.iter().position(|m| !opens(m)).unwrap_or(messages.len());
-            let own_reminder = messages.iter().any(|m| m.role == Role::LatestReminder);
-            let mut turns: Vec<chat::Turn> = Vec::new();
-            for (i, m) in messages.iter().enumerate() {
-                if i == first {
-                    if !own_reminder {
-                        turns.extend(c.latest_reminder.as_deref().map(chat::Turn::Reminder));
-                    }
-                    turns.push(chat::Turn::User(chat::Prompt::new()));
-                } else if m.role == Role::System {
-                    turns.push(chat::Turn::System(&m.content));
-                } else if m.role == Role::LatestReminder && i < first {
-                    turns.push(chat::Turn::Reminder(&m.content));
-                }
-            }
-            let conv = c.conversation(if sys.is_empty() { system.as_deref() } else { None }, &turns);
-            self.fmt.conversation_prompt(&conv).unwrap_or_default()
-        } else {
-            self.fmt
-                .first_turn_prompt(system.as_deref(), c.think, &c.tools, &chat::Prompt::new())
-        };
-        let Ok(head) = head.encode(&self.tok) else { return 0 };
-        head.iter().zip(ids).take_while(|(a, b)| a == b).count()
+        shared_prefix_len(self.fmt, &self.tok, &self.config, messages, &|| self.default_system(messages), ids)
     }
 
     /// The conversation's prompt text and the soft tokens of its attachments, in order.
@@ -1074,6 +1035,63 @@ pub fn conversation_ids(fmt: &dyn ChatFormat, tok: &Tokenizer, c: &ChatConfig, m
     conversation_ids_with(fmt, tok, c, messages, &mut |_| {
         bail!("a conversation with attachments is counted by an engine")
     })
+}
+
+/// How many of the prompt's tokens `ids` every conversation with the system prompt and tools
+/// of `messages` and `c` starts with (`default_system`: the default system prompt's text, asked
+/// when it is the one in effect): the first cut of a prompt ([`crate::generate::prompt_cuts`]),
+/// where the engine and the command line's own loops both end the first pass over a prompt
+/// they feed to a session that keeps checkpoints. The head is tokenized as the conversation's
+/// prompt is (the ids of a marked prompt are not those of its text).
+pub fn shared_prefix_len(
+    fmt: &dyn ChatFormat,
+    tok: &Tokenizer,
+    c: &ChatConfig,
+    messages: &[Message],
+    default_system: &dyn Fn() -> String,
+    ids: &[u32],
+) -> usize {
+    let sys: Vec<&str> = messages
+        .iter()
+        .filter(|m| m.role == Role::System)
+        .map(|m| m.content.as_str())
+        .collect();
+    let system = if sys.is_empty() {
+        match &c.system {
+            SystemPrompt::Default => Some(default_system()),
+            SystemPrompt::None => None,
+            SystemPrompt::Text(t) => Some(t.clone()),
+        }
+    } else {
+        Some(sys.join("\n\n"))
+    };
+    // (Tokenized as the conversation's prompt is: the ids of a marked prompt are not those
+    // of its text.)
+    let head = if fmt.conversation_prompt(&chat::Conversation::default()).is_some() {
+        // The system messages where they stand, and an empty first message.
+        let opens = |m: &Message| matches!(m.role, Role::System | Role::LatestReminder);
+        let first = messages.iter().position(|m| !opens(m)).unwrap_or(messages.len());
+        let own_reminder = messages.iter().any(|m| m.role == Role::LatestReminder);
+        let mut turns: Vec<chat::Turn> = Vec::new();
+        for (i, m) in messages.iter().enumerate() {
+            if i == first {
+                if !own_reminder {
+                    turns.extend(c.latest_reminder.as_deref().map(chat::Turn::Reminder));
+                }
+                turns.push(chat::Turn::User(chat::Prompt::new()));
+            } else if m.role == Role::System {
+                turns.push(chat::Turn::System(&m.content));
+            } else if m.role == Role::LatestReminder && i < first {
+                turns.push(chat::Turn::Reminder(&m.content));
+            }
+        }
+        let conv = c.conversation(if sys.is_empty() { system.as_deref() } else { None }, &turns);
+        fmt.conversation_prompt(&conv).unwrap_or_default()
+    } else {
+        fmt.first_turn_prompt(system.as_deref(), c.think, &c.tools, &chat::Prompt::new())
+    };
+    let Ok(head) = head.encode(tok) else { return 0 };
+    head.iter().zip(ids).take_while(|(a, b)| a == b).count()
 }
 
 /// [`conversation_ids`] for messages with attachments: `media` gives the placeholders of a

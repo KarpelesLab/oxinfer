@@ -60,6 +60,14 @@ pub trait TextLm: Sync {
     fn prefill_chunk(&self, chunk: usize) -> usize {
         chunk
     }
+    /// Whether a prompt is fed to this session in the parts of [`prompt_cuts`]: the session has
+    /// state it cannot cut back (recurrent layers, windows, compressors) and goes back to
+    /// checkpoints taken between those parts. Every loop that feeds such a session a prompt
+    /// (the engine, the command line's own) cuts it there, so that all run the same passes: a
+    /// pass's kernels, and so its rounding, follow from its length.
+    fn cuts_prompts(&self, _sess: &Self::Sess) -> bool {
+        false
+    }
     /// Runs `tokens` and returns the logits after the last one.
     fn forward(&self, sess: &mut Self::Sess, tokens: &[u32]) -> Vec<f32> {
         let h = self.hidden_size();
@@ -247,6 +255,9 @@ impl TextLm for QwenModel<'_> {
     fn prefill_chunk(&self, chunk: usize) -> usize {
         QwenModel::prefill_chunk(self, chunk)
     }
+    fn cuts_prompts(&self, sess: &QwenSession) -> bool {
+        sess.checkpointable()
+    }
     fn prefill_hidden(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])], last: bool) -> Vec<f32> {
         QwenModel::prefill_hidden_last(self, sess, tokens, mm, last)
     }
@@ -258,6 +269,39 @@ impl TextLm for QwenModel<'_> {
     }
     fn forward_batch(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Vec<Vec<f32>> {
         QwenModel::forward_batch(self, sess, tokens)
+    }
+}
+
+/// Where a prompt of `len` tokens is cut into separate passes for a session that keeps
+/// checkpoints of its prompts ([`TextLm::cuts_prompts`]) and holds the first `skip` of them:
+/// after the `shared` tokens every conversation with its system prompt and tools starts with,
+/// and before the last token (where a request sent again, a regenerated reply and the next
+/// turn come back to), in order. A cut is a position from `skip` (a cut there feeds nothing:
+/// the place is one to take a checkpoint of) to `len - 1`, never 0 and never past `limit`
+/// (the first soft token of a prompt whose images take position tables of the session's).
+///
+/// The engine and the command line's own loops both feed `ids[skip..]` as the parts between
+/// these cuts, each part in chunks of the same size ([`default_prefill_chunk`]), so the passes
+/// over a prompt, and the logits after it, are the same in both.
+pub fn prompt_cuts(shared: usize, skip: usize, len: usize, limit: Option<usize>) -> impl Iterator<Item = usize> {
+    let last = len.saturating_sub(1);
+    let ok = move |b: usize| b != 0 && b >= skip && b < len && limit.is_none_or(|l| b <= l);
+    [Some(shared), Some(last).filter(|&l| l != shared)]
+        .into_iter()
+        .flatten()
+        .filter(move |&b| ok(b))
+}
+
+/// Tokens per prefill chunk when none is asked for, of the engine and of the command line:
+/// `inkling` (Inkling-2, whose 128 experts want big chunks) [`crate::inkling::default_prefill_chunk`],
+/// at most 512 where the app's memory is limited (`limited`: a chunk of 2048 holds about 3 GB);
+/// with a GPU backend (`gpu`) 1024, which keeps the device busier; else [`CPU_PREFILL_CHUNK`].
+pub fn default_prefill_chunk(inkling: bool, gpu: bool, limited: bool) -> usize {
+    match (inkling, gpu) {
+        (true, _) if limited => crate::inkling::default_prefill_chunk().min(512),
+        (true, _) => crate::inkling::default_prefill_chunk(),
+        (false, true) => 1024,
+        (false, false) => CPU_PREFILL_CHUNK,
     }
 }
 

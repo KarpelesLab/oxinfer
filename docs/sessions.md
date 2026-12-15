@@ -133,7 +133,8 @@ prompt but its last token (the convolutions' last inputs and the sliding windows
 positions; the full-attention caches keep everything anyway), with or without a prompt cache,
 and the next conversation goes back to the latest one within its common prefix with the cache:
 a next turn reuses the whole previous prompt, a regenerated reply all of its prompt but the
-last token. `prompt_checkpoints` (engine / C API / per-model server key; default 2, 0 off)
+last token. `prompt_checkpoints` (engine / C API / per-model server key; default 2, 0 off:
+none is kept, the prompt is still fed in the same parts, so the reply does not change)
 caps them (each about 650 MB for Inkling-2-Mini with f32 caches, 180 MB with q8; see
 [inkling.md](inkling.md)). Qwen3.5 / 3.6 / 3.8 take them too (below).
 

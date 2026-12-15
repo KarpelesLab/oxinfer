@@ -1932,6 +1932,9 @@ impl crate::generate::TextLm for Glm5Model<'_> {
     fn session_len(&self, sess: &Glm5Session) -> usize {
         sess.pos
     }
+    fn cuts_prompts(&self, sess: &Glm5Session) -> bool {
+        sess.checkpointable()
+    }
     fn forward_hidden_mm(&self, sess: &mut Glm5Session, tokens: &[u32], _mm: &[(usize, &[f32])]) -> Vec<f32> {
         Glm5Model::forward_hidden(self, sess, tokens)
     }

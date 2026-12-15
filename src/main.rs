@@ -2615,13 +2615,12 @@ fn run(mut args: Args) -> Result<()> {
     // on the CPU `generate::CPU_PREFILL_CHUNK`.
     // (Inkling-2: big chunks for its 128 experts, see `oxinfer::inkling::default_prefill_chunk`.)
     let inkling = config::model_type(&args.model).is_ok_and(|m| oxinfer::inkling::is_model_type(&m));
-    args.prefill_chunk = Some(args.prefill_chunk.unwrap_or(if inkling {
-        oxinfer::inkling::default_prefill_chunk()
-    } else if gpu.is_some() {
-        1024
-    } else {
-        oxinfer::generate::CPU_PREFILL_CHUNK
-    }));
+    // (One rule with the engine, `generate::default_prefill_chunk`: the passes over a prompt
+    // are then the same in the engine's loop and in a family's own.)
+    args.prefill_chunk = Some(
+        args.prefill_chunk
+            .unwrap_or_else(|| oxinfer::generate::default_prefill_chunk(inkling, gpu.is_some(), device_memory(&args).limits_app())),
+    );
     if oxinfer::omnigen2::is_omnigen2(&args.model) {
         if !omnigen2_cli::is_understanding(&args) {
             return omnigen2_cli::run(&args);
@@ -2849,7 +2848,7 @@ fn continue_with_tools<M: oxinfer::dspark::Target>(
         let results = run_tools(&calls);
         let ids = fmt.tool_results_prompt(&results, args.think).encode(tok)?;
         let t0 = Instant::now();
-        let hs = generate::prefill(model, sess, &ids, args.prefill_chunk.unwrap_or(256), &[]);
+        let hs = prefill_parts(args, model, sess, &ids, 0, args.prefill_chunk.unwrap_or(256), &[], &[])?;
         let h = model.hidden_size();
         let logits = model.logits(&hs[hs.len() - h..], 1);
         let prefill_secs = t0.elapsed().as_secs_f64();
@@ -3039,6 +3038,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
             if line.trim().is_empty() {
                 continue;
             }
+            let opens = first;
             let text = if first {
                 first = false;
                 first_turn_prompt(fmt, args, &tool_specs(args), &fmt.user_content(&mm_text, line))?
@@ -3049,15 +3049,21 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
             if args.show_tokens {
                 eprintln!("[prompt ids: {ids:?}]");
             }
+            let shared = if opens {
+                shared_head(args, fmt, tok, &tool_specs(args), &ids)
+            } else {
+                0
+            };
             if model.session_len(&sess) == 0
                 && let Some(st) = model.iv_state(&mut sess)
             {
                 intervene_cli::install(&args.iv, args.cache_dir.as_deref(), model, tok, st, &ids, chunk)?;
             }
             // The attachments belong to the first turn.
-            let overrides = oxinfer::mm::bind(model, &mut sess, &ids, &std::mem::take(&mut mm_feats))?;
+            let feats = std::mem::take(&mut mm_feats);
+            let overrides = oxinfer::mm::bind(model, &mut sess, &ids, &feats)?;
             let t = Instant::now();
-            let hs = prefill_logged(model, &mut sess, &ids, args.prefill_chunk.unwrap_or(256), &overrides);
+            let hs = prefill_parts(args, model, &mut sess, &ids, shared, chunk, &feats, &overrides)?;
             let logits = model.logits(&hs[hs.len() - h..], 1);
             let prefill_secs = t.elapsed().as_secs_f64();
             prof::reset();
@@ -3114,9 +3120,10 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
         None => None,
     };
     let overrides = oxinfer::mm::bind(model, &mut sess, &ids, &mm_feats)?;
+    let shared = shared_head(args, fmt, tok, &tool_specs(args), &ids);
     let t = Instant::now();
     let s0 = prefill_trace_start();
-    let hs = prefill_logged(model, &mut sess, &ids, args.prefill_chunk.unwrap_or(256), &overrides);
+    let hs = prefill_parts(args, model, &mut sess, &ids, shared, chunk, &mm_feats, &overrides)?;
     let logits = model.logits(&hs[hs.len() - h..], 1);
     let prefill_secs = t.elapsed().as_secs_f64();
     prefill_trace_end(s0, ids.len(), prefill_secs);
@@ -3260,20 +3267,21 @@ fn run_chat_rendered<M: oxinfer::dspark::CheckpointTarget + oxinfer::intervene::
                 intervene_cli::install(&args.iv, args.cache_dir.as_deref(), model, tok, st, &ids, chunk)?;
             }
             let overrides = oxinfer::mm::overrides(&ids, &mm_feats, h)?;
-            let over = |from: usize, to: usize| -> Vec<(usize, Vec<f32>)> {
-                let part = overrides.iter().filter(|o| o.0 >= from && o.0 < to);
-                part.map(|(p, e)| (p - from, e.clone())).collect()
-            };
-            // The prompt but its last token, where the next turn comes back to when the
-            // encoder writes this reply another way (a checkpoint: the session's own rollback
-            // is shorter than most replies), then that token.
-            let last = ids.len() - 1;
+            // The engine's parts (`prompt_parts`): the head every conversation with this
+            // system prompt shares, the prompt but its last token, where the next turn comes
+            // back to when the encoder writes this reply another way (a checkpoint after
+            // each: the session's own rollback is shorter than most replies), then that token.
+            let shared = oxinfer::engine::shared_prefix_len(fmt, tok, &cfg, &messages, &String::new, &ids);
             let t = Instant::now();
-            if keep < last {
-                prefill_logged(model, &mut sess, &ids[keep..last], chunk, &over(keep, last));
+            let mut hs = Vec::new();
+            for p in prompt_parts(args, model, &sess, &ids, (shared, keep), &mm_feats, &overrides)? {
+                if !p.ids.is_empty() {
+                    hs = prefill_logged(model, &mut sess, &ids[p.ids], chunk, &p.over);
+                }
+                if p.cut {
+                    model.checkpoint(&mut sess, 2);
+                }
             }
-            model.checkpoint(&mut sess, 2);
-            let hs = prefill_logged(model, &mut sess, &ids[last..], chunk, &over(last, ids.len()));
             let logits = model.logits(&hs[hs.len() - h..], 1);
             let prefill_secs = t.elapsed().as_secs_f64();
             prof::reset();
@@ -4660,6 +4668,101 @@ fn start_stream(
     Ok(s)
 }
 
+/// A part of a prompt fed as passes of its own: the positions in the prompt's ids, the soft
+/// tokens among them (at positions in the part), and whether a cut follows it (the place of a
+/// checkpoint, for the loops that take them).
+struct PromptPart {
+    ids: std::ops::Range<usize>,
+    over: Vec<(usize, Vec<f32>)>,
+    cut: bool,
+}
+
+/// The parts the prompt `ids`, whose first `skip` tokens the session holds, is fed in: what the
+/// engine feeds a prompt in, so that this loop runs the engine's passes and gives its logits
+/// (the kernels of a pass, and so its rounding, follow from its length). A session that keeps
+/// checkpoints (`TextLm::cuts_prompts`: DeepSeek V4 / V4.1, Inkling-2, a Qwen or GLM-5 model
+/// with recurrent layers) is cut at `generate::prompt_cuts`: after the `shared` tokens
+/// every conversation with this system prompt starts with ([`shared_head`]; 0 past the first
+/// turn) and before the last token. Another session, and any with interventions (which the
+/// engine also feeds a whole prompt), takes one part. `overrides` are the soft tokens at
+/// positions in `ids`, of the attachments `feats`.
+fn prompt_parts<M: generate::TextLm + ?Sized>(
+    args: &Args,
+    model: &M,
+    sess: &M::Sess,
+    ids: &[u32],
+    (shared, skip): (usize, usize),
+    feats: &[oxinfer::mm::MmFeature],
+    overrides: &[(usize, Vec<f32>)],
+) -> Result<Vec<PromptPart>> {
+    let cuts: Vec<usize> = if model.cuts_prompts(sess) && !iv_requested(&args.iv) {
+        // (Images with position tables of the session's, Qwen's: no cut past the first.)
+        let spans = !feats.is_empty() && !oxinfer::mm::vision_spans(ids, feats)?.is_empty();
+        let limit = overrides.first().map(|o| o.0).filter(|_| spans);
+        generate::prompt_cuts(shared, skip, ids.len(), limit).collect()
+    } else {
+        Vec::new()
+    };
+    let over = |from: usize, to: usize| -> Vec<(usize, Vec<f32>)> {
+        let part = overrides.iter().filter(|o| o.0 >= from && o.0 < to);
+        part.map(|(p, e)| (p - from, e.clone())).collect()
+    };
+    let mut parts = Vec::new();
+    let mut from = skip;
+    for b in cuts {
+        parts.push(PromptPart {
+            ids: from..b,
+            over: over(from, b),
+            cut: true,
+        });
+        from = b;
+    }
+    parts.push(PromptPart {
+        ids: from..ids.len(),
+        over: over(from, ids.len()),
+        cut: false,
+    });
+    Ok(parts)
+}
+
+/// How many tokens of the first prompt `ids` every conversation with the command line's system
+/// prompt and tools starts with (`engine::shared_prefix_len`, the engine's own count): the
+/// first cut of [`prompt_parts`]. 0 for a raw prompt, which the engine feeds as a completion.
+fn shared_head(args: &Args, fmt: &dyn ChatFormat, tok: &Tokenizer, tools: &[oxinfer::tools::ToolSpec], ids: &[u32]) -> usize {
+    use oxinfer::engine::{ChatConfig, Message, SystemPrompt};
+    if args.raw {
+        return 0;
+    }
+    let mut cfg = ChatConfig::default();
+    chat_config(args, &mut cfg);
+    cfg.tools = tools.to_vec();
+    cfg.system = system_prompt(args).map_or(SystemPrompt::None, SystemPrompt::Text);
+    oxinfer::engine::shared_prefix_len(fmt, tok, &cfg, &[Message::user("")], &String::new, ids)
+}
+
+/// [`prefill_logged`] of a whole prompt in the parts of [`prompt_parts`] (`shared`:
+/// [`shared_head`] of a conversation's first prompt, 0 for a later turn's); the hidden states
+/// of the last part.
+#[allow(clippy::too_many_arguments)]
+fn prefill_parts<M: generate::TextLm + ?Sized>(
+    args: &Args,
+    model: &M,
+    sess: &mut M::Sess,
+    ids: &[u32],
+    shared: usize,
+    chunk: usize,
+    feats: &[oxinfer::mm::MmFeature],
+    overrides: &[(usize, Vec<f32>)],
+) -> Result<Vec<f32>> {
+    let mut hs = Vec::new();
+    for p in prompt_parts(args, model, sess, ids, (shared, 0), feats, overrides)? {
+        if !p.ids.is_empty() {
+            hs = prefill_logged(model, sess, &ids[p.ids], chunk, &p.over);
+        }
+    }
+    Ok(hs)
+}
+
 /// [`generate::prefill`] that, for a prompt of 16k tokens or more, prints a line after each chunk
 /// (tokens done, time so far, the rate of that chunk): a long prompt on a streamed checkpoint
 /// takes hours, and the rate falls as the context grows.
@@ -4802,12 +4905,23 @@ fn run_qwen_mtp(
         if dec.sess.pos == 0 {
             intervene_cli::install(&args.iv, args.cache_dir.as_deref(), model, tok, &mut dec.sess.iv, &ids, chunk)?;
         }
+        // (A conversation's first prompt: its shared head is the first cut of `prompt_parts`.)
+        let shared = match dec.sess.pos {
+            0 => shared_head(args, fmt, tok, &[], &ids),
+            _ => 0,
+        };
         dec.sess.iv.gen_from = dec.sess.pos + ids.len() - 1;
         // The attachments belong to the first turn.
-        let overrides = oxinfer::mm::bind(model, &mut dec.sess, &ids, &std::mem::take(&mut mm_feats))?;
+        let feats = std::mem::take(&mut mm_feats);
+        let overrides = oxinfer::mm::bind(model, &mut dec.sess, &ids, &feats)?;
         let t = Instant::now();
         let ps0 = prefill_trace_start();
-        let logits = dec.prefill_mm(&ids, chunk, &overrides);
+        let mut logits = Vec::new();
+        for p in prompt_parts(args, model, &dec.sess, &ids, (shared, 0), &feats, &overrides)? {
+            if !p.ids.is_empty() {
+                logits = dec.prefill_mm(&ids[p.ids], chunk, &p.over);
+            }
+        }
         let prefill_secs = t.elapsed().as_secs_f64();
         prefill_trace_end(ps0, ids.len(), prefill_secs);
         prof::reset();
@@ -5090,6 +5204,11 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
         if ids.is_empty() {
             bail!("empty prompt");
         }
+        // (A conversation's first prompt: its shared head is the first cut.)
+        let shared = match model.session_len(&dec.sess) {
+            0 => shared_head(args, fmt, tok, &[], &ids),
+            _ => 0,
+        };
         // A reply cut short left its last token unprocessed: it goes first.
         if let Some(t) = unfed.take() {
             ids.insert(0, t);
@@ -5098,10 +5217,17 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
             eprintln!("[prompt ids ({}): {ids:?}]", ids.len());
         }
         // The attachments belong to the first turn.
-        let overrides = oxinfer::mm::bind(model, &mut dec.sess, &ids, &std::mem::take(&mut mm_feats))?;
+        let feats = std::mem::take(&mut mm_feats);
+        let overrides = oxinfer::mm::bind(model, &mut dec.sess, &ids, &feats)?;
         let t = Instant::now();
         let ps0 = prefill_trace_start();
-        let logits = dec.prefill_mm(&ids, chunk, &overrides);
+        // (In the engine's parts, `prompt_parts`.)
+        let mut logits = Vec::new();
+        for p in prompt_parts(args, model, &dec.sess, &ids, (shared, 0), &feats, &overrides)? {
+            if !p.ids.is_empty() {
+                logits = dec.prefill_mm(&ids[p.ids], chunk, &p.over);
+            }
+        }
         let prefill_secs = t.elapsed().as_secs_f64();
         prefill_trace_end(ps0, ids.len(), prefill_secs);
         let (d, _) = dspark_reply(args, dec, tok, eos, fmt, stream, &mut sampler, &logits, &ids, prefill_secs);
@@ -5228,21 +5354,23 @@ fn run_dspark_rendered<M: oxinfer::dspark::CheckpointTarget<Sess: Clone>>(
             eprintln!("[{keep} prompt tokens reused]");
         }
         let overrides = oxinfer::mm::overrides(&ids, &mm_feats, h)?;
-        let over = |from: usize, to: usize| -> Vec<(usize, Vec<f32>)> {
-            let part = overrides.iter().filter(|o| o.0 >= from && o.0 < to);
-            part.map(|(p, e)| (p - from, e.clone())).collect()
-        };
-        // The prompt but its last token, where the next turn comes back to when the encoder
-        // writes this reply another way (a checkpoint of the target and of the draft), then
-        // that token. (A prefill also moves the lookup drafter's context to the session's.)
-        let last = ids.len() - 1;
+        // The engine's parts (`prompt_parts`): the head every conversation with this system
+        // prompt shares, the prompt but its last token, where the next turn comes back to when
+        // the encoder writes this reply another way (a checkpoint of the target and of the
+        // draft after each), then that token. (A prefill also moves the lookup drafter's
+        // context to the session's.)
+        let shared = oxinfer::engine::shared_prefix_len(fmt, tok, &cfg, &messages, &String::new, &ids);
         let t = Instant::now();
         let ps0 = prefill_trace_start();
-        if keep < last {
-            dec.prefill_mm(&ids[keep..last], chunk, &over(keep, last));
+        let mut logits = Vec::new();
+        for p in prompt_parts(args, model, &dec.sess, &ids, (shared, keep), &mm_feats, &overrides)? {
+            if !p.ids.is_empty() {
+                logits = dec.prefill_mm(&ids[p.ids], chunk, &p.over);
+            }
+            if p.cut {
+                dec.checkpoint(2);
+            }
         }
-        dec.checkpoint(2);
-        let logits = dec.prefill_mm(&ids[last..], chunk, &over(last, ids.len()));
         let prefill_secs = t.elapsed().as_secs_f64();
         prefill_trace_end(ps0, ids.len() - keep, prefill_secs);
         let (d, said) = dspark_reply(

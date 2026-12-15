@@ -400,7 +400,9 @@ pub struct EngineOptions {
     /// states (Qwen3.5-4B: about 50 MB, Qwen3.8-27B 150 MB); a draft's state beside it: a
     /// few MB, see [`crate::dspark::DsparkDecoder::checkpoint`]. Past
     /// the cap the lowest one and the newest stay. Default [`DEFAULT_PROMPT_CHECKPOINTS`], 0
-    /// turns them off. Key `prompt_checkpoints`.
+    /// turns them off: none is kept, and the prompt is still fed in the parts between them
+    /// ([`crate::generate::prompt_cuts`]), so the setting does not change a reply. Key
+    /// `prompt_checkpoints`.
     pub prompt_checkpoints: Option<usize>,
     /// Qwen4 models: a loop adapter (recurrent depth, see [`crate::qwen4_loop`]): its canonical
     /// checkpoint (`ckpt_best.safetensors` with `ckpt_best.json` beside it), a folder holding it
@@ -1594,7 +1596,7 @@ mod coreml_lm;
 mod conversation;
 #[cfg(all(test, feature = "server"))]
 pub(crate) use conversation::render_conversation;
-pub use conversation::{Message, Part, Role, conversation_ids, conversation_ids_with};
+pub use conversation::{Message, Part, Role, conversation_ids, conversation_ids_with, shared_prefix_len};
 
 #[path = "engine_pool.rs"]
 mod pool_slots;
@@ -1652,12 +1654,17 @@ impl Lm {
     /// drafts, whose state goes back with them; Qwen3.5 / 3.6 / 3.8 and the other models with
     /// Gated DeltaNet layers, with or without MTP, whose recurrent states cannot at all).
     fn checkpoints(&self) -> bool {
+        // (The family's own answer, which the command line's loops ask too.)
+        use generate::TextLm;
         match self {
-            Lm::Inkling2 { .. } | Lm::DeepSeek4 { .. } | Lm::Inkling2Dspark { .. } | Lm::DeepSeek4Dspark { .. } => true,
-            Lm::Qwen { sess, .. } => sess.checkpointable(),
-            Lm::QwenMtp { dec } => dec.sess.checkpointable(),
-            Lm::QwenDspark { dec } => dec.sess.checkpointable(),
-            Lm::Glm5 { sess, .. } => sess.checkpointable(),
+            Lm::Inkling2 { model, sess } => model.cuts_prompts(sess),
+            Lm::DeepSeek4 { model, sess } => model.cuts_prompts(sess),
+            Lm::Inkling2Dspark { dec } => dec.model().cuts_prompts(&dec.sess),
+            Lm::DeepSeek4Dspark { dec } => dec.model().cuts_prompts(&dec.sess),
+            Lm::Qwen { model, sess } => model.cuts_prompts(sess),
+            Lm::QwenMtp { dec } => dec.model().cuts_prompts(&dec.sess),
+            Lm::QwenDspark { dec } => dec.model().cuts_prompts(&dec.sess),
+            Lm::Glm5 { model, sess } => model.cuts_prompts(sess),
             _ => false,
         }
     }
@@ -3336,16 +3343,8 @@ impl Engine {
             files,
             // Bigger prefill chunks keep the GPU busier (CPU: `generate::CPU_PREFILL_CHUNK`).
             // (Inkling-2: big chunks for its 128 experts, see `inkling::default_prefill_chunk`.)
-            prefill_chunk: opts.prefill_chunk.unwrap_or(if family == Family::Inkling2 {
-                // (512 where the app's memory is limited: a chunk of 2048 holds about 3 GB.)
-                match device_mem.limits_app() {
-                    true => crate::inkling::default_prefill_chunk().min(512),
-                    false => crate::inkling::default_prefill_chunk(),
-                }
-            } else if gpu.is_some() {
-                1024
-            } else {
-                crate::generate::CPU_PREFILL_CHUNK
+            prefill_chunk: opts.prefill_chunk.unwrap_or_else(|| {
+                crate::generate::default_prefill_chunk(family == Family::Inkling2, gpu.is_some(), device_mem.limits_app())
             }),
             max_context: opts.max_context,
             memory_limit: opts.memory_limit,
@@ -7347,7 +7346,8 @@ mod tests {
             let again = e.chat(&convo, &mut quiet).unwrap();
             assert_eq!(again.stats.restored_tokens, first.stats.prompt_tokens - 1, "v41 {v41}");
             assert_eq!(again.tokens, first.tokens, "v41 {v41}");
-            // The whole prompt computed in one pass.
+            // The whole prompt computed, without a checkpoint (in the same passes:
+            // `generate::prompt_cuts`).
             let mut o = cpu_options();
             o.set("prompt_checkpoints", "0").unwrap();
             let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();

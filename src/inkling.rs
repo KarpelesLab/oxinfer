@@ -3622,6 +3622,9 @@ impl crate::generate::TextLm for Inkling2Model<'_> {
     fn session_len(&self, sess: &Inkling2Session) -> usize {
         sess.pos
     }
+    fn cuts_prompts(&self, _sess: &Inkling2Session) -> bool {
+        true
+    }
     fn forward_hidden_mm(&self, sess: &mut Inkling2Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         self.forward_capture(sess, tokens, mm, &[], &mut Vec::new())
     }
