@@ -4,6 +4,11 @@
 //! `~/.cache/oxinfer/hub`), downloading the config, tokenizer, template and safetensors files that
 //! are missing or incomplete. Downloads are resumable. Gated repos need `HF_TOKEN`.
 //!
+//! A file under its final name is a finished download: a download in progress lives in
+//! `<name>.rsurlpart`, is checked against the listed size and (for the files whose SHA-256 the
+//! hub lists) content, and is then renamed into place. One process and one thread at a time
+//! download a given file (the `lock` submodule); the others wait and find it whole.
+//!
 //! Files come from the ATOnline mirror when it carries the repo (`AI/Model:get`, which lists
 //! every file with a download URL), otherwise from huggingface.co; `OXINFER_HUB` overrides.
 //!
@@ -21,6 +26,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod audit;
+mod lock;
 mod net;
 #[cfg(test)]
 mod offline_tests;
@@ -340,7 +346,11 @@ fn fetch_gguf(
     #[cfg(any(unix, target_os = "fullrust"))]
     for (link, target) in shared_part_links(&name, &parts) {
         let at = dir.join(&link);
-        if !at.exists() && std::os::unix::fs::symlink(&target, &at).is_err() {
+        if !at.exists()
+            && let Err(e) = std::os::unix::fs::symlink(&target, &at)
+            // (Another load of the same model made it meanwhile.)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
             eprintln!("note: could not link {link} to {target}");
         }
     }
@@ -499,7 +509,7 @@ fn draft_default_by_header(repo: &str, list: &Listing, dir: &Path, pick: &str) -
     let head = match src {
         Source::Inline(b) => b.clone(),
         Source::Cached => return false,
-        Source::Url(u) => match fetch_head(&format!("{repo}/{pick}"), u, DRAFT_HEAD) {
+        Source::Url(u, _) => match fetch_head(&format!("{repo}/{pick}"), u, DRAFT_HEAD) {
             Ok(b) => b,
             Err(_) => return false,
         },
@@ -510,9 +520,16 @@ fn draft_default_by_header(repo: &str, list: &Listing, dir: &Path, pick: &str) -
     let default = crate::dspark::default_by_header(&h);
     // Not told yet: a draft's own keys may lie past what was read (never seen so far).
     let told = default || whole || !matches!(h.arch(), "dflash" | "dspark") || h.meta.keys().any(|k| k.starts_with("tokenizer."));
-    if told && matches!(src, Source::Url(_)) && std::fs::create_dir_all(dir).is_ok() {
-        let line = format!("{key}{}\n", if default { "default" } else { "other" });
-        let _ = std::fs::write(&notes, known + &line);
+    if told && matches!(src, Source::Url(..)) && std::fs::create_dir_all(dir).is_ok() {
+        // Another load may be adding its own line: one at a time, each on what the file holds
+        // then, and the file replaced whole (a reader never sees part of a line).
+        if let Ok(_held) = lock::hold(dir, DRAFT_NOTES, &mut |_| {}) {
+            let known = std::fs::read_to_string(&notes).unwrap_or_default();
+            if !known.lines().any(|l| l.starts_with(&key)) {
+                let line = format!("{key}{}\n", if default { "default" } else { "other" });
+                let _ = lock::write_atomic(dir, DRAFT_NOTES, (known + &line).as_bytes());
+            }
+        }
     }
     default
 }
@@ -844,7 +861,7 @@ pub fn fetch_url(label: &str, dir: &Path, name: &str, url: &str) -> Result<PathB
     if offline() {
         bail!("{label}/{name}: not in the cache ({}) and the client is offline", dir.display());
     }
-    fetch_file(label, dir, name, None, &Source::Url(url.to_string()), 1, 1)?;
+    fetch_file(label, dir, name, None, &Source::Url(url.to_string(), None), 1, 1)?;
     Ok(path)
 }
 
@@ -941,6 +958,29 @@ struct Sibling {
     rfilename: String,
     #[serde(default)]
     size: Option<u64>,
+    /// What the hub knows of a file kept in LFS (the weights).
+    #[serde(default)]
+    lfs: Option<Lfs>,
+}
+
+#[derive(Deserialize)]
+struct Lfs {
+    /// The SHA-256 of the file's content, in hex.
+    #[serde(default)]
+    sha256: String,
+}
+
+/// The 32 bytes of a SHA-256 given as 64 hex digits; None for anything else.
+fn sha256_of_hex(hex: &str) -> Option<[u8; 32]> {
+    let hex = hex.as_bytes();
+    if hex.len() != 64 || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (o, pair) in out.iter_mut().zip(hex.chunks(2)) {
+        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
 }
 
 #[derive(Deserialize)]
@@ -963,7 +1003,9 @@ const SMALL_FILES: [&str; 9] = [
 
 /// Where a repository file comes from.
 enum Source {
-    Url(String),
+    /// A URL, with the SHA-256 of the content when the hub's listing gives it (huggingface.co
+    /// does for the files it keeps in LFS): a download is checked against it.
+    Url(String, Option<[u8; 32]>),
     /// Small files the mirror inlines as `data:` URLs.
     Inline(Vec<u8>),
     /// A file of the cache's own listing ([`cached_listing`]): on disk, with nowhere to fetch it
@@ -1027,7 +1069,7 @@ fn list_mirror(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Option<Lis
                     .with_context(|| format!("{}: unsupported data URL", f.filename))?;
                 Source::Inline(crate::b64::decode(b64).with_context(|| format!("{}: bad base64", f.filename))?)
             }
-            None => Source::Url(f.url),
+            None => Source::Url(f.url, None),
         };
         out.insert(f.filename, (f.size.parse().ok(), src));
     }
@@ -1053,7 +1095,8 @@ fn list_hf(cfg: &net::Cfg, repo: &str, total: Duration) -> Result<Listing> {
         .into_iter()
         .map(|s| {
             let url = format!("{hf}/{repo}/resolve/main/{}", url_path(&s.rfilename));
-            (s.rfilename, (s.size, Source::Url(url)))
+            let sha = s.lfs.as_ref().and_then(|l| sha256_of_hex(&l.sha256));
+            (s.rfilename, (s.size, Source::Url(url, sha)))
         })
         .collect())
 }
@@ -1136,7 +1179,9 @@ fn cached_listing(dir: &Path) -> Listing {
             // stands for.
             let Ok(md) = std::fs::metadata(e.path()) else { continue };
             if md.is_dir() {
-                walk(&e.path(), &format!("{name}/"), out);
+                if name != lock::DIR {
+                    walk(&e.path(), &format!("{name}/"), out);
+                }
             } else if md.len() > 0 && !name.ends_with(".rsurlpart") && name != DRAFT_NOTES {
                 out.insert(name, (Some(md.len()), Source::Cached));
             }
@@ -1272,7 +1317,7 @@ fn peek_meta(repo: &str, dir: &Path, list: &Listing, name: &str) -> Result<Vec<u
     match src {
         Source::Inline(b) => Ok(b.clone()),
         Source::Cached => bail!("{repo}/{name}: not whole in the cache"),
-        Source::Url(u) => {
+        Source::Url(u, _) => {
             refuse_cache_only(&format!("{repo}/{name}"))?;
             let cfg = net::cfg();
             let resp = net::send(net::request(&cfg, u, cfg.is_hf(u))?, cfg.meta).with_context(|| format!("{repo}/{name}"))?;
@@ -1634,6 +1679,16 @@ fn progress_line(label: &str, done: u64, total: Option<u64>, secs: f64) -> Strin
     }
 }
 
+/// Fetches file `name` of `repo` into the cache folder `dir`, unless it is there already.
+///
+/// A file under its final name with the listed size (any size when the listing gives none) is
+/// taken as whole: nothing but a finished download or an atomic write puts one there. Otherwise
+/// this takes the file's lock ([`lock::hold`]), so that one process and one thread at a time
+/// download it: whoever comes second waits, says so once, and finds the file whole when the
+/// first is done (or carries on from the first one's `.rsurlpart` if that one failed or was
+/// killed). The download itself is rsurl's: a single stream into `<name>.rsurlpart`, resumed
+/// from the state kept at the end of that file, checked against the size and, when the listing
+/// gives one, the SHA-256, and only then renamed to the final name.
 fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &Source, index: usize, count: usize) -> Result<()> {
     use std::io::IsTerminal;
     let path = dir.join(name);
@@ -1650,92 +1705,143 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
             total,
         })
     };
-    if let Ok(md) = std::fs::metadata(&path)
-        && md.len() > 0
-        && expected.is_none_or(|s| s == md.len())
-    {
-        progress(md.len(), Some(md.len()));
+    let whole = || {
+        std::fs::metadata(&path)
+            .ok()
+            .map(|md| md.len())
+            .filter(|&n| n > 0 && expected.is_none_or(|s| s == n))
+    };
+    if let Some(n) = whole() {
+        progress(n, Some(n));
         return Ok(());
     }
-    let url = match src {
+    match src {
+        Source::Cached => bail!("{repo}/{name}: not whole in the cache"),
+        Source::Url(..) => refuse_cache_only(&format!("{repo}/{name}"))?,
+        Source::Inline(_) => {}
+    }
+    let _held = lock::hold(dir, name, &mut |first| {
+        if first {
+            eprintln!("[waiting for another download of {repo}/{name}]");
+        }
+        // (Lets a progress hook cancel the wait.)
+        progress(0, expected);
+    })?;
+    // Whoever held the lock may have fetched it.
+    if let Some(n) = whole() {
+        progress(n, Some(n));
+        return Ok(());
+    }
+    let (url, sha256) = match src {
         Source::Inline(b) => {
-            std::fs::write(&path, b).with_context(|| format!("write {}", path.display()))?;
+            lock::write_atomic(dir, name, b)?;
             progress(b.len() as u64, Some(b.len() as u64));
             return Ok(());
         }
         Source::Cached => bail!("{repo}/{name}: not whole in the cache"),
-        Source::Url(u) => u.as_str(),
+        Source::Url(u, sha) => (u.as_str(), *sha),
     };
-    refuse_cache_only(&format!("{repo}/{name}"))?;
     let cfg = net::cfg();
     progress(0, expected);
-    let (prepo, pname) = (repo.to_string(), name.to_string());
     let t0 = Instant::now();
     let label = format!("[{index}/{count}] {name}");
     let tty = std::io::stderr().is_terminal();
-    let mut last = Instant::now();
-    let mut last_pct = -1i64;
-    let plabel = label.clone();
-    let opts = DownloadOptions {
-        progress: Some(Box::new(move |done: u64, total: Option<u64>| {
-            report(&Progress {
-                repo: &prepo,
-                file: &pname,
-                index,
-                count,
-                done,
-                total,
-            });
-            let secs = t0.elapsed().as_secs_f64();
-            if tty {
-                if last.elapsed().as_millis() >= 200 {
-                    last = Instant::now();
-                    eprint!("\r\x1b[K{}", progress_line(&plabel, done, total, secs));
+    let options = || {
+        let (prepo, pname, plabel) = (repo.to_string(), name.to_string(), label.clone());
+        let t0 = Instant::now();
+        let mut last = Instant::now();
+        let mut last_pct = -1i64;
+        let mut checking = false;
+        DownloadOptions {
+            progress: Some(Box::new(move |done: u64, total: Option<u64>| {
+                report(&Progress {
+                    repo: &prepo,
+                    file: &pname,
+                    index,
+                    count,
+                    done,
+                    total,
+                });
+                let secs = t0.elapsed().as_secs_f64();
+                if tty {
+                    if last.elapsed().as_millis() >= 200 {
+                        last = Instant::now();
+                        eprint!("\r\x1b[K{}", progress_line(&plabel, done, total, secs));
+                    }
+                } else {
+                    // Not a terminal: one log line per 5% (or every 30 s when the size is unknown).
+                    let pct = total.filter(|&t| t > 0).map(|t| (done * 100 / t) as i64 / 5 * 5);
+                    let due = match pct {
+                        Some(p) => p != last_pct,
+                        None => last.elapsed().as_secs() >= 30,
+                    };
+                    if due {
+                        last = Instant::now();
+                        last_pct = pct.unwrap_or(-1);
+                        eprintln!("{}", progress_line(&plabel, done, total, secs));
+                    }
                 }
-            } else {
-                // Not a terminal: one log line per 5% (or every 30 s when the size is unknown).
-                let pct = total.filter(|&t| t > 0).map(|t| (done * 100 / t) as i64 / 5 * 5);
-                let due = match pct {
-                    Some(p) => p != last_pct,
-                    None => last.elapsed().as_secs() >= 30,
-                };
-                if due {
-                    last = Instant::now();
-                    last_pct = pct.unwrap_or(-1);
-                    eprintln!("{}", progress_line(&plabel, done, total, secs));
+                // The last bytes are in: what follows, silently, is the reading back of a large
+                // file for its SHA-256.
+                if sha256.is_some() && total == Some(done) && done >= VERIFY_NOTE && !checking {
+                    checking = true;
+                    if tty {
+                        eprint!("\r\x1b[K");
+                    }
+                    eprintln!("  {plabel}: checking the sha256 of {}", human_gb(done));
                 }
-            }
-        })),
-        // A connection that says nothing for `stall` is dropped (the request's read timeout)
-        // and the download resumes on a new one from the bytes it has, a few times over: the
-        // count starts again whenever an attempt adds bytes, so only a download that cannot
-        // advance at all gives up.
-        max_retries: cfg.retries,
-        initial_backoff: cfg.backoff,
-        max_backoff: cfg.backoff * 16,
-        ..Default::default()
+            })),
+            // A connection that says nothing for `stall` is dropped (the request's read timeout)
+            // and the download resumes on a new one from the bytes it has, a few times over: the
+            // count starts again whenever an attempt adds bytes, so only a download that cannot
+            // advance at all gives up.
+            max_retries: cfg.retries,
+            initial_backoff: cfg.backoff,
+            max_backoff: cfg.backoff * 16,
+            // Checked on the part file, before it gets its final name; a file that does not
+            // match is removed.
+            expected_sha256: sha256,
+            ..Default::default()
+        }
     };
     eprintln!(
         "[fetching {repo}/{name}{}]",
         expected.map(|s| format!(" ({})", human_gb(s))).unwrap_or_default()
     );
-    let out = net::request(&cfg, url, cfg.is_hf(url))?
-        .download_resumable(&path, opts)
-        .map_err(|e| match e {
-            // The hub lists a gated repository to anyone and refuses its files.
-            rsurl::Error::Status {
-                code: code @ (401 | 403), ..
-            } if cfg.is_hf(url) => {
-                anyhow!("download {}", token::denied(&format!("{repo}/{name}"), code))
-            }
-            e => anyhow!("download {repo}/{name}: {e}"),
-        })?;
+    let request = net::request(&cfg, url, cfg.is_hf(url))?;
+    let download = || request.clone().download_resumable(&path, options()).map_err(anyhow::Error::new);
+    let mut out = download();
+    if out.as_ref().is_err_and(not_the_content) {
+        // What was on disk is gone: a part file from an earlier run that held something else
+        // (two downloads at once before they were locked, a damaged disk) is the usual cause,
+        // and a download from the first byte the cure. A second mismatch is the hub's.
+        if tty {
+            eprint!("\r\x1b[K");
+        }
+        eprintln!("note: {repo}/{name} did not have the sha256 the hub lists; removed, fetching it again from the start");
+        out = download();
+    }
+    let out = out.map_err(|e| match e.downcast_ref::<rsurl::Error>() {
+        // The hub lists a gated repository to anyone and refuses its files.
+        Some(rsurl::Error::Status {
+            code: code @ (401 | 403), ..
+        }) if cfg.is_hf(url) => {
+            anyhow!("download {}", token::denied(&format!("{repo}/{name}"), *code))
+        }
+        _ if not_the_content(&e) => anyhow!(
+            "download {repo}/{name}: twice the content did not have the sha256 the hub lists for it ({}); nothing was kept",
+            sha256
+                .map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                .unwrap_or_default()
+        ),
+        _ => anyhow!("download {repo}/{name}: {e:#}"),
+    })?;
     let secs = t0.elapsed().as_secs_f64().max(1e-3);
     if tty {
         eprint!("\r\x1b[K");
     }
     eprintln!(
-        "  {label}: done, {} in {:.0}s ({:.0} MB/s){}",
+        "  {label}: done, {} in {:.0}s ({:.0} MB/s){}{}",
         human_gb(out.bytes_written + out.resumed_from),
         secs,
         out.bytes_written as f64 / secs / 1e6,
@@ -1743,7 +1849,8 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
             format!(", resumed from {}", human_gb(out.resumed_from))
         } else {
             String::new()
-        }
+        },
+        if sha256.is_some() { ", sha256 checked" } else { "" }
     );
     if let (Some(exp), Ok(md)) = (expected, std::fs::metadata(&path))
         && md.len() != exp
@@ -1751,6 +1858,16 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
         bail!("{}: size {} after download, expected {exp}", path.display(), md.len());
     }
     Ok(())
+}
+
+/// From this size on, the check of a download's SHA-256 is announced (it reads the file back:
+/// seconds per gigabyte).
+const VERIFY_NOTE: u64 = 256 << 20;
+
+/// Whether a download failed because the finished file did not have the expected SHA-256
+/// (rsurl then removes the part file).
+fn not_the_content(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<rsurl::Error>(), Some(rsurl::Error::BadResponse(m)) if m.contains("SHA-256 verification"))
 }
 
 #[cfg(test)]

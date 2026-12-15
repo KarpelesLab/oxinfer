@@ -31,7 +31,7 @@ fn listing_to_json(list: &Listing) -> serde_json::Value {
         .iter()
         .map(|(name, (size, src))| {
             let v = match src {
-                Source::Url(u) => serde_json::json!({"size": size, "url": u}),
+                Source::Url(u, _) => serde_json::json!({"size": size, "url": u}),
                 Source::Inline(b) => serde_json::json!({"size": size, "inline": crate::b64::encode(b)}),
                 Source::Cached => serde_json::json!({"size": size}),
             };
@@ -45,7 +45,7 @@ fn listing_from_json(v: &serde_json::Value) -> Option<Listing> {
     let mut out = Listing::new();
     for (name, f) in v["files"].as_object()? {
         let src = match (f["url"].as_str(), f["inline"].as_str()) {
-            (Some(u), _) => Source::Url(u.to_string()),
+            (Some(u), _) => Source::Url(u.to_string(), None),
             (None, Some(b)) => Source::Inline(crate::b64::decode(b)?),
             (None, None) => return None,
         };
@@ -311,7 +311,7 @@ fn catalog_listing_audit() {
 #[test]
 fn listing_json_round_trip() {
     let mut l = Listing::new();
-    l.insert("a/b.safetensors".into(), (Some(7), Source::Url("https://x/y".into())));
+    l.insert("a/b.safetensors".into(), (Some(7), Source::Url("https://x/y".into(), None)));
     l.insert("config.json".into(), (None, Source::Inline(b"{}".to_vec())));
     let back = listing_from_json(&listing_to_json(&l)).unwrap();
     assert_eq!(back.len(), 2);

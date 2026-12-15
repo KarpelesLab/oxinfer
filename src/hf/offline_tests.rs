@@ -166,7 +166,7 @@ fn renamed_repository_draft_is_told_by_its_header() {
             ),
             (
                 "dspark-renamed.gguf".to_string(),
-                (Some(size), Source::Url(format!("http://{at}/{draft}"))),
+                (Some(size), Source::Url(format!("http://{at}/{draft}"), None)),
             ),
         ]
         .into_iter()
@@ -607,4 +607,181 @@ fn the_token_goes_to_the_endpoint_only() {
     assert!(!c.is_hf("http://127.0.0.1:80801/org/x/resolve/main/config.json"));
     assert!(!c.is_hf("http://127.0.0.1:8080.example.com/x"));
     assert!(!c.is_hf("https://example.com/x"));
+}
+
+/// Opened once, by the test; a server's answer waits at it.
+#[derive(Default)]
+struct Gate(std::sync::Mutex<bool>, std::sync::Condvar);
+
+impl Gate {
+    fn open(&self) {
+        *self.0.lock().unwrap() = true;
+        self.1.notify_all();
+    }
+
+    fn pass(&self) {
+        let mut open = self.0.lock().unwrap();
+        while !*open {
+            open = self.1.wait(open).unwrap();
+        }
+    }
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    use purecrypto::hash::{Digest, Sha256};
+    Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// huggingface.co's listing of a repository with a `config.json` and a `model.safetensors` kept
+/// in LFS, whose content is `weights`.
+fn lfs_listing(weights: &[u8]) -> Vec<u8> {
+    serde_json::json!({ "siblings": [
+        {"rfilename": "config.json", "size": 2},
+        {"rfilename": "model.safetensors", "size": weights.len(), "lfs": {"sha256": sha256_hex(weights), "size": weights.len()}},
+    ]})
+    .to_string()
+    .into_bytes()
+}
+
+/// Where a `Range: bytes=N-` request starts.
+fn range_from(head: &str) -> Option<usize> {
+    head.lines()
+        .find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(str::to_string))
+        .and_then(|r| r.trim().trim_end_matches('-').parse().ok())
+}
+
+/// Two loads of one repository at once, as two requests of a server make them: the second
+/// waits for the first one's download of the weights instead of writing the same part file
+/// (which left a file of the right size and of zeros), and then finds them whole. The weights
+/// are asked of the hub once.
+#[test]
+fn two_fetches_of_one_file_download_it_once() {
+    use std::sync::mpsc;
+    let body: Arc<Vec<u8>> = Arc::new((0..300_000u32).map(|i| (i % 251) as u8 + 1).collect());
+    let (gets, gate) = (Arc::new(AtomicUsize::new(0)), Arc::new(Gate::default()));
+    let (started, first_started) = mpsc::channel::<()>();
+    let (data, count, wait, started) = (body.clone(), gets.clone(), gate.clone(), std::sync::Mutex::new(started));
+    let (hub, _) = serve(move |head, s| {
+        let n = data.len();
+        match path_of(head) {
+            p if p.starts_with("/api/models/") => reply(s, "200 OK", "", &lfs_listing(&data)),
+            p if p.ends_with("/config.json") => reply(s, "200 OK", "", b"{}"),
+            _ => {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                let from = range_from(head).unwrap_or(0);
+                let _ = if from == 0 {
+                    write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\n\r\n"
+                    )
+                } else {
+                    write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{n}\r\nETag: \"v1\"\r\n\r\n",
+                        n - from,
+                        n - 1
+                    )
+                };
+                let half = from + (n - from) / 2;
+                let _ = s.write_all(&data[from..half]);
+                let _ = s.flush();
+                // The first download stays half done until the test has seen the second wait.
+                if first {
+                    started.lock().unwrap().send(()).unwrap();
+                    wait.pass();
+                }
+                let _ = s.write_all(&data[half..]);
+            }
+        }
+    });
+    let (root, dir) = cache("twice", "org/twice");
+    let mut c = cfg(hub, hub, Hub::HuggingFace);
+    // (The held answer is not a stalled one.)
+    c.stall = STALL;
+    let load = |waits: Option<mpsc::Sender<()>>| {
+        let (c, root) = (c.clone(), root.clone());
+        std::thread::spawn(move || {
+            net::with_cfg(c, || {
+                let mut hook = |p: &Progress| {
+                    if let Some(w) = &waits
+                        && p.file == "model.safetensors"
+                    {
+                        let _ = w.send(());
+                    }
+                    true
+                };
+                with_progress(&mut hook, || resolve("org/twice", Some(&root)))
+            })
+        })
+    };
+    let a = load(None);
+    first_started.recv_timeout(STALL).unwrap();
+    // The second load reports on the weights for the first time when it waits for them.
+    let (waits, waiting) = mpsc::channel();
+    let b = load(Some(waits));
+    waiting.recv_timeout(STALL).unwrap();
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+    assert!(!dir.join("model.safetensors").exists());
+    gate.open();
+    assert_eq!(a.join().unwrap().unwrap(), dir);
+    assert_eq!(b.join().unwrap().unwrap(), dir);
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+    assert!(std::fs::read(dir.join("model.safetensors")).unwrap() == *body);
+    assert!(!dir.join("model.safetensors.rsurlpart").exists());
+    // The lock files are not files of the repository.
+    assert!(lock::path(&dir, "model.safetensors").exists());
+    let mut cached: Vec<String> = cached_listing(&dir).into_keys().collect();
+    cached.sort();
+    assert_eq!(cached, ["config.json", "model.safetensors"]);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The hub's listing gives the SHA-256 of a file kept in LFS: a download of the right size
+/// and other content is not given its final name. It is fetched once more from the first
+/// byte; content that is wrong again fails the load, and nothing of it stays in the cache.
+#[test]
+fn a_download_with_other_content_is_not_kept() {
+    let body: Arc<Vec<u8>> = Arc::new((0..100_000u32).map(|i| (i % 251) as u8 + 1).collect());
+    // How many of the answers have zeros for content.
+    for bad in [1, 2] {
+        let gets = Arc::new(AtomicUsize::new(0));
+        let (data, count) = (body.clone(), gets.clone());
+        let (hub, _) = serve(move |head, s| match path_of(head) {
+            p if p.starts_with("/api/models/") => reply(s, "200 OK", "", &lfs_listing(&data)),
+            p if p.ends_with("/config.json") => reply(s, "200 OK", "", b"{}"),
+            _ => {
+                assert_eq!(range_from(head), None, "a fetch from the start");
+                if count.fetch_add(1, Ordering::SeqCst) < bad {
+                    reply(s, "200 OK", "Accept-Ranges: bytes\r\n", &vec![0; data.len()])
+                } else {
+                    reply(s, "200 OK", "Accept-Ranges: bytes\r\n", &data)
+                }
+            }
+        });
+        let (root, dir) = cache(&format!("content-{bad}"), "org/content");
+        let at = dir.join("model.safetensors");
+        net::with_cfg(cfg(hub, hub, Hub::HuggingFace), || {
+            let r = resolve("org/content", Some(&root));
+            if bad == 1 {
+                assert_eq!(r.unwrap(), dir);
+                assert!(std::fs::read(&at).unwrap() == *body);
+            } else {
+                let e = format!("{:#}", r.unwrap_err());
+                assert!(e.contains("org/content/model.safetensors") && e.contains(&sha256_hex(&body)), "{e}");
+                assert!(!at.exists());
+            }
+        });
+        assert_eq!(gets.load(Ordering::SeqCst), 2);
+        assert!(!dir.join("model.safetensors.rsurlpart").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn sha256_of_a_listing() {
+    let h = sha256_of_hex(&sha256_hex(b"abc")).unwrap();
+    assert_eq!((h[0], h[31]), (0xba, 0xad));
+    for bad in ["", "ba78", &"g".repeat(64), &format!("+{}", "a".repeat(63)), &"a".repeat(66)] {
+        assert_eq!(sha256_of_hex(bad), None, "{bad}");
+    }
 }
