@@ -400,6 +400,8 @@ fn usage() -> ! {
          \x20                      (int8 GEMM with a residual activation plane, close to f32),\n\
          \x20                      int8x3 (two residual planes: f32's precision), int8\n\
          \x20                      or f32 (NEON / AVX2 FMA GEMM); env OXINFER_PREFILL_GEMM\n\
+         \x20                      (on CUDA, exact / f32 / int8x3 / int8x2 also select the precise\n\
+         \x20                      prompt of routed Qwen4 and Gemma 4: see docs/qwen4.md)\n\
          \x20 --cpu-repack M       on (default) | off: on aarch64 without a GPU backend, interleave a\n\
          \x20                      GGUF model's Q8_0 / Q4_0 / Q4_K / Q6_K matrices four rows at a time\n\
          \x20                      in place at load (faster CPU decoding, same memory and results);\n\
