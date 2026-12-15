@@ -1141,14 +1141,15 @@ impl MtpStats {
     }
 }
 
-/// Speculative generation with the MTP layer. Exactly the plain decoding distribution: greedy
+/// Speculative generation with the MTP layer. Exactly the tokens of plain decoding: greedy
 /// produces the plain greedy tokens (bit for bit: the verification forward computes the same
-/// logits as one-token forwards), sampling draws every token from the same
-/// temperature / top-k / top-p distribution `Sampler::sample` would (standard speculative
-/// sampling: accept a draft `d` with probability `min(1, p(d) / q(d))`, else draw from the
-/// normalized `max(0, p - q)`; the draft distribution `q` is the MTP logits under the same
-/// sampler settings). Sampled output is not the same token sequence as plain sampling with the
-/// same seed, since the random draws are used differently.
+/// logits as one-token forwards), and sampling draws every token as `Sampler::sample` does in
+/// plain decoding, from the target's logits with the generator's next uniform, a draft being
+/// accepted when it is that token ([`crate::lookup::accept`]). So a seed gives the token
+/// sequence of plain sampling, whatever the rounds drafted (their lengths follow measured
+/// times). The drafts are drawn from the MTP logits under the same sampler settings with the
+/// uniforms the target's draws will take ([`Sampler::peek_uniform`]), which makes a draft the
+/// target's token wherever the two distributions agree.
 ///
 /// Usage: `prefill` the prompt, choose the first token from the returned logits and `push` it,
 /// then call `step` until a stop token or the length limit; `prefill` again for a later turn.
@@ -1408,7 +1409,6 @@ impl<'m> MtpDecoder<'m> {
         // Rows of the plain rounds before this one the MTP layer catches up on, and their time.
         let mut catch_up = 0.0;
         let mut drafts = Vec::with_capacity(k);
-        let mut qs: Vec<Vec<(u32, f32)>> = Vec::with_capacity(k);
         // A long prompt-lookup match that promises more than this round's MTP drafts (or plain
         // step) replaces them; the MTP layer's pending rows then wait, as in a round without
         // drafts.
@@ -1419,7 +1419,6 @@ impl<'m> MtpDecoder<'m> {
         });
         let lookup_class = looked.as_ref().map(|l| l.1.clone()).unwrap_or_default();
         if let Some((tokens, _)) = looked {
-            qs = tokens.iter().map(|&t| vec![(t, 1.0)]).collect();
             drafts = tokens;
         } else if k > 0 {
             // On the layer's device plan when it has one, each step with its head's logits.
@@ -1438,10 +1437,16 @@ impl<'m> MtpDecoder<'m> {
                     Some(l) => sampler.draft_distribution(&l),
                     None => mtp.draft_distribution(model, &g, sampler),
                 };
-                let d = if sampler.greedy() { q[0].0 } else { sampler.sample_from(&q) };
+                // Above temperature 0 a draft is drawn with the uniform the generator will give
+                // the target's draw at its position (not taken here): where the layer's
+                // distribution is the target's, the draft is the token that draw gives.
+                let d = if sampler.greedy() {
+                    q[0].0
+                } else {
+                    Sampler::draw_from(&q, sampler.peek_uniform(j))
+                };
                 sampler.draft_commit(d);
                 drafts.push(d);
-                qs.push(q);
                 if j + 1 < k {
                     let t = crate::clock::Instant::now();
                     match mtp.gpu_row(model, &mut self.msess, &g, d, true) {
@@ -1500,32 +1505,10 @@ impl<'m> MtpDecoder<'m> {
             }
         }
 
-        let mut out = Vec::with_capacity(k + 1);
-        let mut accepted = 0;
-        for (j, (&d, q)) in drafts.iter().zip(&qs).enumerate() {
-            let p = sampler.distribution(&logits[j * v..(j + 1) * v]);
-            match speculative_accept(sampler, &p, q, d) {
-                None => {
-                    sampler.commit(d);
-                    out.push(d);
-                    accepted += 1;
-                    if self.opts.stop.contains(&d) {
-                        break;
-                    }
-                }
-                Some(t) => {
-                    sampler.commit(t);
-                    out.push(t);
-                    break;
-                }
-            }
-        }
-        if accepted == drafts.len() && !out.last().is_some_and(|t| self.opts.stop.contains(t)) {
-            out.push(sampler.sample(&logits[k * v..(k + 1) * v]));
-        }
-        if let Some(i) = out.iter().position(|t| self.opts.stop.contains(t)) {
-            out.truncate(i + 1);
-        }
+        // Each position's token is the one plain decoding draws there, and a draft is accepted
+        // when it is that token ([`crate::lookup::accept`]): one draw of the generator per
+        // token, whatever was drafted.
+        let (out, accepted) = crate::lookup::accept(sampler, &logits, v, &drafts, &self.opts.stop);
 
         // Commit: the main model keeps [next, out[..c-1]]; out[c-1] is the new `next`.
         let t_acc = t_round.elapsed().as_secs_f64();
@@ -1702,6 +1685,8 @@ impl MtpDecoder<'_> {
     }
 }
 
+/// (Not what the decoders of this crate run: they accept a draft when it is the token plain
+/// decoding draws, [`crate::lookup::accept`], which keeps a seed's tokens.)
 /// The speculative sampling test for a draft `d` drawn from `q`, against the target `p` (both as
 /// `Sampler::distribution` returns them): `None` accepts `d` (probability `min(1, p(d) / q(d))`),
 /// `Some(t)` rejects it in favour of `t` drawn from the normalized `max(0, p - q)`. Either way the

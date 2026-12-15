@@ -813,6 +813,80 @@ mod tests {
         }
     }
 
+    /// Sampled MTP decoding gives the tokens plain decoding samples with the same seed, whatever
+    /// the rounds drafted (fixed lengths, lengths that grow and shrink, cost-aware ones that
+    /// follow measured times; prompt lookup in the rounds): every token takes the one draw of
+    /// the generator that plain decoding takes there, and the drafts' uniforms are peeked.
+    /// Qwen3.5 dense and MoE (Gated DeltaNet rewinds) and Qwen4-Exp.
+    #[test]
+    fn sampled_mtp_matches_plain_decoding() {
+        use crate::generate::{self, Flow, TextLm};
+        let q4 = {
+            let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-seeded-{}", std::process::id()));
+            super::write_qwen4(&dir, false).unwrap();
+            let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+            let m: &'static QwenModel<'static> = Box::leak(Box::new(QwenModel::load(QwenConfig::load(&dir).unwrap(), files, Quant::Bf16).unwrap()));
+            (m, files)
+        };
+        let models = [("dense", load("seeded-d", false, true)), ("moe", load("seeded-m", true, true)), ("qwen4", q4)];
+        let samplers: [&dyn Fn(u64) -> Sampler; 3] = [
+            &|seed| Sampler::new(0.6, 0, 1.0, seed),
+            &|seed| Sampler::new(1.0, 12, 0.9, seed),
+            &|seed| Sampler::new(0.6, 0, 1.0, seed).with_repetition_penalty(1.1),
+        ];
+        // (A prompt that repeats itself, so that prompt lookup drafts too.)
+        let prompt: Vec<u32> = toks(12, 3).into_iter().cycle().take(40).collect();
+        const N: usize = 32;
+        for (mi, (name, (m, files))) in models.into_iter().enumerate() {
+            let mtp = Box::leak(Box::new(m.load_mtp(files).unwrap()));
+            let mut drafted = 0;
+            // (Every sampler on the dense model, the cut one on the others: debug builds are slow.)
+            for (i, sampler) in samplers.iter().enumerate().filter(|s| mi == 0 || s.0 == 1) {
+                for seed in [1u64, 2] {
+                    let want = {
+                        let mut s = m.new_session();
+                        let hs = generate::prefill(m, &mut s, &prompt, 512, &[]);
+                        let lg = TextLm::logits(m, &hs[hs.len() - m.cfg.hidden_size..], 1);
+                        generate::decode(m, &mut s, lg, &mut sampler(seed), &[], N, &mut |_| Flow::Continue).tokens
+                    };
+                    // (draft tokens, adaptive, cost-aware, prompt lookup)
+                    for (k, adaptive, cost_aware, lookup) in [
+                        (1, false, false, false),
+                        (3, false, false, false),
+                        (3, true, false, true),
+                        (3, false, true, false),
+                        (3, false, true, true),
+                    ] {
+                        let mut d = MtpDecoder::new(
+                            m,
+                            mtp,
+                            MtpOptions {
+                                draft_tokens: k,
+                                adaptive,
+                                cost_aware,
+                                stop: Vec::new(),
+                                ..MtpOptions::default()
+                            },
+                        );
+                        if lookup {
+                            d.lookup = Some(crate::lookup::Lookup::new(Default::default()));
+                        }
+                        let lg = d.prefill(&prompt, 512);
+                        let got = generate::decode_mtp(&mut d, &lg, &mut sampler(seed), &[], N, &mut |_| Flow::Continue).tokens;
+                        assert_eq!(
+                            got, want,
+                            "{name}, sampler {i}, seed {seed}, k {k}, adaptive {adaptive}, cost-aware {cost_aware}, lookup {lookup}"
+                        );
+                        if !cost_aware {
+                            drafted += d.stats.drafted;
+                        }
+                    }
+                }
+            }
+            assert!(drafted > 0, "{name}: no drafts verified");
+        }
+    }
+
     /// The release layout of Qwen4 (`super::write_qwen4`: `qwen4_moe`, `model.language_model.`,
     /// the n-gram table in row shards with int64 hash constants, the fused QSA projection, MTP
     /// with `fc_embedding` / `fc_hidden`) loads as Qwen4-Exp. A prompt past the QSA budget (so

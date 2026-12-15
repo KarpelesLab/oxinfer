@@ -422,6 +422,20 @@ impl Sampler {
         }
     }
 
+    /// The uniform the generator gives at its `j`-th draw from now (0: the next one), without
+    /// taking it. [`Sampler::sample`] takes one draw a token above temperature 0, so this is
+    /// the uniform the token `j` positions ahead will be drawn with: a draft model draws its
+    /// drafts with them ([`Sampler::draw_dist`]), and a draft whose distribution is close to
+    /// the target's is then the very token the target's draw gives.
+    pub fn peek_uniform(&self, j: usize) -> f32 {
+        let mut ahead = Sampler::new(0.0, 0, 1.0, 1);
+        ahead.rng = self.rng;
+        for _ in 0..j {
+            ahead.next_f32();
+        }
+        ahead.next_f32()
+    }
+
     /// Whether `sample` is greedy (argmax).
     pub fn greedy(&self) -> bool {
         self.temperature <= 0.0
@@ -510,11 +524,19 @@ impl Sampler {
 
     /// Draws from a [`Dist`] (dense ones in token order, as [`sample_full`]).
     pub fn sample_dist(&mut self, dist: &Dist) -> u32 {
+        let u = self.next_f32();
+        Self::draw_dist(dist, u)
+    }
+
+    /// The token of `dist` at the uniform `u` in [0, 1), as [`Sampler::sample_dist`] draws it
+    /// (the generator untouched): the inverse of the distribution's CDF in the order
+    /// [`Sampler::sample`] draws in, so the token `sample` gives for the same uniform when the
+    /// logits it reads have this distribution.
+    pub fn draw_dist(dist: &Dist, u: f32) -> u32 {
         match dist {
-            Dist::Pairs(p) => self.sample_from(p),
+            Dist::Pairs(p) => Self::draw_from(p, u),
             Dist::Dense(p) => {
                 let total = p.iter().map(|&x| x as f64).sum::<f64>();
-                let u = self.next_f32();
                 draw_weights(p, total, u)
             }
         }
@@ -522,8 +544,15 @@ impl Sampler {
 
     /// Draws from a distribution such as `distribution` returns.
     pub fn sample_from(&mut self, dist: &[(u32, f32)]) -> u32 {
+        let u = self.next_f32();
+        Self::draw_from(dist, u)
+    }
+
+    /// The token of `dist` (pairs such as `distribution` returns) at the uniform `u` in [0, 1),
+    /// as [`Sampler::sample_from`] draws it (the generator untouched).
+    pub fn draw_from(dist: &[(u32, f32)], u: f32) -> u32 {
         let total: f32 = dist.iter().map(|d| d.1).sum();
-        let mut r = self.next_f32() * total;
+        let mut r = u * total;
         for &(i, p) in dist {
             r -= p;
             if r <= 0.0 {

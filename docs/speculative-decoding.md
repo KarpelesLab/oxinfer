@@ -32,9 +32,10 @@ off). Both
 greedy and sampled decoding are supported: greedy output is identical to plain greedy (the
 decode kernels give bit-identical rows for up to 7 tokens per pass, so the verification logits
 equal one-token logits; checked on long outputs with and without `--think`, bf16 / Q8 / Q4,
-dense and MoE), and sampling uses the standard speculative-sampling acceptance rule, so every
-token is drawn from exactly the distribution `--temp` / `--top-k` / `--top-p` define (the
-random stream differs from plain sampling, so the same seed gives a different text). Rejected
+dense and MoE), and sampled output is plain sampling's for the same seed: each position's
+token is the one the sampler draws from the verification logits with the generator's next
+uniform, and a draft is kept when it is that token (see
+[Seeds with a drafter](#seeds-with-a-drafter)). Rejected
 drafts are undone exactly: the verification forward keeps the Gated DeltaNet states from
 before the pass plus each token's delta-rule inputs, and a rewind replays the rule up to the
 last accepted token (the same arithmetic, so bit-identical; one state copy instead of one per
@@ -178,6 +179,45 @@ passes' logits bit for bit (`tests/inkling_exact_metal.rs`), so greedy text with
 prompt lookup is the plain greedy text there too. Numbers:
 [Inkling-2 Mini](inkling.md#speculative-decoding).
 
+### Seeds with a drafter
+
+Sampled decoding with any drafter (prompt lookup, a DSpark draft, an MTP head; the Inkling-2
+drafter is a DSpark draft) gives the tokens plain decoding gives for the same seed and prompt.
+A round verifies `[next, drafts..]` in one pass and then, position by position, lets the sampler
+draw the token from the target's logits exactly as plain decoding does (temperature, top-k,
+top-p, min-p, the repetition penalty, a grammar's mask: one uniform of the generator per token)
+and keeps a draft when it is the token drawn; the first position whose draw is another token
+ends the round with that token (`lookup::accept`). The committed tokens are always the
+sampler's, never the drafts', so the reply depends neither on what was drafted nor on how many
+drafts a round verified, which cost-aware rounds choose from measured times. Before December
+2026 the DSpark and MTP rounds used the speculative-sampling test (accept with probability
+`min(1, p/q)`, else draw from `max(0, p - q)`), which keeps the distribution but takes a number
+of draws that depends on the drafts: a seed gave another text than plain sampling, and with
+cost-aware rounds not the same text twice.
+
+For a draft to be accepted it has to be the token the target's draw will give. A lookup draft
+is one token, accepted with the target's probability of it, as before. A draft model draws
+each draft from its own distribution (the sampler's settings over the draft's logits) with the
+uniform the generator will give the target's draw at that position, peeked and not taken
+(`Sampler::peek_uniform`): both draws invert their distribution's CDF in the same token order,
+so where the draft's distribution is the target's the draft is accepted, and they part where
+the two CDFs put the uniform in different tokens. The acceptance rate of sampled rounds is
+therefore not the speculative-sampling one (the overlap of the two distributions); it was not
+measured on real weights here (greedy rounds are unchanged). Checked on toy and tiny random
+models on the CPU, where verification logits are those of one-token steps bit for bit: with
+fixed and cost-aware rounds, top-k / top-p cuts and a repetition penalty, with and without
+prompt lookup in the rounds, the tokens equal those of plain decoding
+(`dspark::tests::sampled_dspark_matches_plain_decoding`,
+`qwen::tiny::tests::sampled_mtp_matches_plain_decoding`,
+`engine::tests::drafts_keep_a_seeds_tokens`, `lookup::tests::sampled_lookup_matches_plain_decoding`).
+With fast verification on a GPU the verification logits round differently from one-token
+steps', and tokens drawn on the device (`OXINFER_DEVICE_SAMPLING`) from the host's: the same
+distribution, not always the same tokens.
+
+The greedy-only loops do not sample: the Gemma 4 assistant drafter (`--draft` with an assistant
+model; the CLI notes that `--temp` is ignored, the engine and the server decode a sampled or
+penalized request plainly) and the library's `deepseek4::ErnieMtpDecoder`.
+
 ## Multi-token passes and MoE experts on the CPU
 
 Speculative verification (and prompts shorter than 8 tokens) runs on the CPU's decode kernels,
@@ -258,9 +298,9 @@ on free prose there is rarely a match and the round is a plain one-token step.
   feeds the same measurements.
 - Exact like the other drafts: greedy output is the plain greedy output (bit for bit with
   `--exact-verify`; with fast verification the logits may differ in rounding, as for DSpark and
-  MTP), and sampling uses speculative sampling with a one-token draft distribution (accept with
-  the model's probability of the draft, else draw from the rest), which keeps the model's
-  distribution; a repetition penalty sees the accepted tokens as one-token decoding would.
+  MTP), and sampled output is plain sampling's for the same seed
+  ([Seeds with a drafter](#seeds-with-a-drafter)); a repetition penalty sees the accepted
+  tokens as one-token decoding would.
 - With DSpark or MTP, a long lookup match (8 tokens or more: on shorter ones the draft models
   did better) replaces the draft model's round when its expected tokens per second (calibrated
   chances over the measured verification time) beat the recent rate of that decoder's rounds (or

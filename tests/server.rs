@@ -4335,3 +4335,48 @@ fn deepseek41_seeded_replies_repeat() {
     s.stop().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// As `deepseek41_seeded_replies_repeat`, with a DSpark draft beside the model (used by
+/// default, and prompt lookup in its rounds): a sampled request gives the tokens of the model
+/// loaded with `draft=none`, `lookup=off`, the first time and sent again, for a free reply and
+/// for a forced tool call (whose drafts are drawn under the constraint's mask). The draft's
+/// rounds take the draws of plain decoding, one per token whatever they drafted.
+#[test]
+fn deepseek41_seeded_replies_repeat_with_a_draft() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-seeded-draft-{}", std::process::id()));
+    let cfg = oxinfer::deepseek4::tiny::write_chat(&dir, true, json!({})).unwrap();
+    oxinfer::deepseek4::tiny::write_draft(&dir.join("dspark-tiny.gguf"), &cfg, 7, 5).unwrap();
+    let s = serve(&format!(
+        "model=ds={0},device=cpu; model=two={0},device=cpu,draft_tokens=2,lookup=off; model=plain={0},device=cpu,draft=none,lookup=off",
+        dir.display()
+    ));
+    let params = json!({"type": "object", "properties": {"city": {"type": "string", "enum": ["Paris", "Lisbon"]}}, "required": ["city"], "additionalProperties": false});
+    let tools =
+        json!([{"type": "function", "function": {"name": "get_weather", "description": "Weather of a city.", "parameters": params}}]);
+    for forced in [false, true] {
+        for (think, temperature, seed) in [(false, 1.0, 0u64), (true, 1.0, 5), (true, 0.7, 3), (false, 0.0, 0)] {
+            let ask = |model: &str| {
+                let mut req = json!({"model": model, "messages": [{"role": "user", "content": "Weather?"}], "think": think,
+                    "temperature": temperature, "seed": seed, "max_tokens": 60, "return_token_ids": true});
+                if forced {
+                    req["tools"] = tools.clone();
+                    req["tool_choice"] = "required".into();
+                }
+                let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+                assert_eq!(st, 200, "{body}");
+                let v: Value = serde_json::from_str(&body).unwrap();
+                v["choices"][0]["token_ids"].clone()
+            };
+            let case = format!("forced {forced} think {think} temperature {temperature} seed {seed}");
+            let want = ask("plain");
+            assert!(want.as_array().is_some_and(|t| !t.is_empty()), "{case}: {want}");
+            for model in ["ds", "two"] {
+                for again in 0..2 {
+                    assert_eq!(ask(model), want, "{case}, model {model}, request {again}");
+                }
+            }
+        }
+    }
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}

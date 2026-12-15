@@ -35,15 +35,16 @@
 //! DSpine drafts (Tencent, `DFlashDraftModel` with `dflash_config.selected_prefix_code_bridge`)
 //! are a causal DFlash backbone with a "code bridge" in place of the Markov head, see `Bridge`.
 //!
-//! The target verifies `[anchor, drafts..]` in one pass (standard speculative sampling, as
-//! [`crate::qwen_mtp`]); the features of the committed positions then join the draft's cache.
+//! The target verifies `[anchor, drafts..]` in one pass and keeps the drafts that are the tokens
+//! it chooses itself (greedy or sampled: [`crate::lookup::accept`], as [`crate::qwen_mtp`]); the
+//! features of the committed positions then join the draft's cache.
 //! The target side is the [`Target`] trait.
 
 use crate::generate::TextLm;
 use crate::gguf::{Header, Value};
 use crate::kernels::*;
 use crate::model::{LayerCache, Lin, Quant, Table, linear, linear_multi, linear_rows_device, load_lin};
-use crate::qwen_mtp::{MtpStats, speculative_accept_dist};
+use crate::qwen_mtp::MtpStats;
 use crate::safetensors::ModelFiles;
 use crate::sampler::{Dist, Sampler};
 use anyhow::{Context, Result, bail};
@@ -2608,6 +2609,12 @@ impl<'a> Dspark<'a> {
     /// first draft whose probability under the draft's own softmax is below `p_min`, or whose
     /// confidence (the confidence head's estimate that it is accepted) is below `conf_min` (0:
     /// never), which leaves the output distribution unchanged.
+    ///
+    /// Above temperature 0 each draft is drawn from the draft's distribution with the uniform
+    /// the sampler's generator will give the target's draw at that position
+    /// ([`Sampler::peek_uniform`]; the generator is not advanced): where the draft's distribution
+    /// is the target's, the draft is the token the target's draw gives, which is the test of
+    /// [`DsparkDecoder::step`].
     #[allow(clippy::too_many_arguments)]
     pub fn propose<M: Target + ?Sized>(
         &self,
@@ -2626,7 +2633,11 @@ impl<'a> Dspark<'a> {
                 return None;
             }
             let q = sampler.dist_of(logits, true);
-            let d = if sampler.greedy() { q.first() } else { sampler.sample_dist(&q) };
+            let d = if sampler.greedy() {
+                q.first()
+            } else {
+                Sampler::draw_dist(&q, sampler.peek_uniform(p.dists.len()))
+            };
             let pd = softmax_at(logits, d);
             if pd < p_min {
                 return None;
@@ -3456,10 +3467,11 @@ impl Default for DsparkOptions {
     }
 }
 
-/// Speculative generation with a DSpark draft: the plain decoding distribution exactly (greedy
-/// gives the plain greedy tokens: the verification computes the same logits as one-token
-/// forwards; sampling uses standard speculative sampling, see
-/// [`crate::qwen_mtp::speculative_accept`]).
+/// Speculative generation with a DSpark draft: the tokens of plain decoding, greedy or sampled
+/// (the verification computes the same logits as one-token forwards, and each position's token
+/// is the one the sampler draws from them, a draft being accepted when it is that token:
+/// [`crate::lookup::accept`]). A seed gives the tokens it gives without the draft, whatever
+/// the rounds drafted; with fast verification on a GPU the logits may round differently.
 ///
 /// Usage: `prefill` the prompt, choose the first token from the returned logits and `push` it,
 /// then call `step` until a stop token or the length limit; `prefill` again for a later turn.
@@ -4072,7 +4084,7 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
             prop.tokens.truncate(m);
             prop.dists.truncate(m);
         }
-        let (drafts, qs) = (&prop.tokens, &prop.dists);
+        let drafts = &prop.tokens;
         let kd = drafts.len();
 
         let mut seq = Vec::with_capacity(kd + 1);
@@ -4094,32 +4106,10 @@ impl<'m, M: Target> DsparkDecoder<'m, M> {
             }
         }
 
-        let mut out = Vec::with_capacity(kd + 1);
-        let mut accepted = 0;
-        for (j, (&d, q)) in drafts.iter().zip(qs).enumerate() {
-            let p = sampler.dist_of(&logits[j * v..(j + 1) * v], false);
-            match speculative_accept_dist(sampler, &p, q, d) {
-                None => {
-                    sampler.commit(d);
-                    out.push(d);
-                    accepted += 1;
-                    if self.opts.stop.contains(&d) {
-                        break;
-                    }
-                }
-                Some(t) => {
-                    sampler.commit(t);
-                    out.push(t);
-                    break;
-                }
-            }
-        }
-        if accepted == drafts.len() && !out.last().is_some_and(|t| self.opts.stop.contains(t)) {
-            out.push(sampler.sample(&logits[kd * v..(kd + 1) * v]));
-        }
-        if let Some(i) = out.iter().position(|t| self.opts.stop.contains(t)) {
-            out.truncate(i + 1);
-        }
+        // Each position's token is the one plain decoding draws there, and a draft is accepted
+        // when it is that token ([`crate::lookup::accept`]): one draw of the generator per
+        // token, whatever was drafted and however many drafts were verified.
+        let (out, accepted) = crate::lookup::accept(sampler, &logits, v, drafts, &self.opts.stop);
 
         // Commit: the target keeps [next, out[..c-1]] (positions n..n+c), whose features join
         // the draft's context; out[c-1] is the new `next`.
@@ -5675,6 +5665,73 @@ mod tests {
             let b = *hist_spec.get(k).unwrap_or(&0) as f64 / n as f64;
             assert!((a - b).abs() < 0.035, "token {k:?}: plain {a} vs DSpark {b} ({c})");
         }
+    }
+
+    /// Sampled DSpark decoding gives the tokens plain decoding samples with the same seed,
+    /// whatever the rounds drafted: fixed lengths and cost-aware ones (which follow measured
+    /// times), a Markov-head draft and a DSpine one, with and without prompt lookup in the
+    /// rounds, with top-k / top-p cuts and a repetition penalty. Every token takes one draw of
+    /// the generator, the one plain decoding takes there; the drafts are drawn with uniforms
+    /// that are peeked, not taken.
+    #[test]
+    fn sampled_dspark_matches_plain_decoding() {
+        let toy = Toy;
+        let tmp = |tag: &str| std::env::temp_dir().join(format!("oxinfer-dspark-seeded-{tag}-{}", std::process::id()));
+        let dir = tmp("hf");
+        toy_hf_draft(&dir, serde_json::json!({}), None);
+        let hf_files = ModelFiles::open(&dir, true).unwrap();
+        let hf = Dspark::load(&dir, &hf_files, H, V, Quant::Bf16).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let (spine_files, _) = dspine("seeded", serde_json::json!({})).unwrap();
+        let dir = tmp("spine");
+        toy_dspine_draft(&dir, serde_json::json!({}), 9);
+        let spine = Dspark::load(&dir, &spine_files, H, V, Quant::Bf16).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        // (A prompt that repeats itself, so that prompt lookup drafts too.)
+        let prompt: Vec<u32> = [5u32, 9, 13, 2, 7, 11].into_iter().cycle().take(15).collect();
+        let samplers: [&dyn Fn(u64) -> Sampler; 3] = [
+            &|seed| Sampler::new(0.4, 0, 1.0, seed),
+            &|seed| Sampler::new(0.7, 8, 0.9, seed),
+            &|seed| Sampler::new(0.4, 0, 1.0, seed).with_repetition_penalty(1.1),
+        ];
+        let (mut drafted, mut accepted) = (0, 0);
+        for (name, d) in [("markov", &hf), ("dspine", &spine)] {
+            for (i, sampler) in samplers.iter().enumerate() {
+                for seed in 1..5 {
+                    let mut ps = toy.new_session();
+                    let hs = crate::generate::prefill(&toy, &mut ps, &prompt, 4, &[]);
+                    let lg = toy.logits(&hs[hs.len() - H..], 1);
+                    let want = crate::generate::decode(&toy, &mut ps, lg, &mut sampler(seed), &[], 60, &mut |_| Flow::Continue).tokens;
+                    // Draft lengths: fixed ones, then cost-aware rounds (0: the whole block).
+                    for (k, cost_aware, lookup) in [(1, false, false), (2, false, false), (3, false, true), (0, true, false), (0, true, true)] {
+                        let mut dec = DsparkDecoder::new(
+                            &toy,
+                            d,
+                            DsparkOptions {
+                                draft_tokens: if k == 0 { usize::MAX } else { k },
+                                cost_aware,
+                                ..Default::default()
+                            },
+                        );
+                        if lookup {
+                            dec.lookup = Some(crate::lookup::Lookup::new(Default::default()));
+                        }
+                        let lg = dec.prefill(&prompt, 4);
+                        let mut s = sampler(seed);
+                        let got = crate::generate::decode_rounds(&mut dec, &lg, &mut s, &[], 60, &mut |_| Flow::Continue);
+                        let case = format!("{name}, sampler {i}, seed {seed}, k {k}, cost-aware {cost_aware}, lookup {lookup}");
+                        assert_eq!(got.tokens, want, "{case}");
+                        // (The generator is where plain decoding left it: the next draw too.)
+                        if !cost_aware && !lookup {
+                            drafted += dec.stats.drafted;
+                            accepted += dec.stats.accepted;
+                        }
+                    }
+                }
+            }
+        }
+        // (The test would pass trivially without drafts, or with none rejected.)
+        assert!(accepted > 0 && accepted < drafted, "{accepted} accepted of {drafted}");
     }
 
     /// The cost-aware policy: drafts the measured rates favour, plain steps (with ever rarer

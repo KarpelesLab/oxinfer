@@ -25,11 +25,10 @@
 //! Verification is exact: greedy decoding gives the plain greedy tokens (bit for bit with
 //! [`LookupOptions::fast_verify`] off; with it, the GPU's batched kernels may round differently,
 //! as for DSpark and MTP), and sampling is speculative sampling with a draft distribution of
-//! one token, which keeps the model's distribution. [`LookupRounds`] makes that test with the
-//! draws of plain decoding ([`accept`]): a seed gives the tokens it gives without the drafter,
-//! whatever lengths the measured times chose. (Inside the DSpark and MTP decoders the test is
-//! [`crate::qwen_mtp::speculative_accept`], whose draws depend on the drafts: the same
-//! distribution, not the same tokens per seed.)
+//! one token, which keeps the model's distribution. The test is made with the draws of plain
+//! decoding ([`accept`]): a seed gives the tokens it gives without the drafter, whatever lengths
+//! the measured times chose. The DSpark and MTP decoders make the same test, for their own
+//! drafts and for the lookup drafts their rounds take.
 //!
 //! The drafter runs on its own over any [`crate::dspark::Target`] ([`LookupRounds`]), or inside
 //! the DSpark and MTP decoders, where a long context match supplies a round's drafts in place of
@@ -628,7 +627,8 @@ pub fn exact_up_to(t: usize) {
     }
 }
 
-/// The speculative test of `drafts` (each proposed with probability 1) against the target's
+/// The speculative test of `drafts` (prompt lookup's, each proposed with probability 1, or a
+/// draft model's) against the target's
 /// `logits` (`[drafts + 1, vocab]`): the committed tokens (ending at the first stop token, if any)
 /// and the number of drafts accepted. With a repetition penalty, the accepted tokens count as
 /// seen for the next positions, as one-token decoding would have it.
@@ -639,7 +639,10 @@ pub fn exact_up_to(t: usize) {
 /// a token of the rest of its distribution), with the draws of plain decoding: one per token,
 /// whatever was drafted. So a reply does not depend on which drafts were verified (their
 /// lengths follow measured times, [`LookupOptions::cost_aware`]): the same seed gives the
-/// tokens of plain decoding.
+/// tokens of plain decoding. The same holds for a draft model's drafts, however they were chosen
+/// (the committed tokens are the sampler's, never the drafts'): the DSpark and MTP decoders draw
+/// theirs with the uniforms these draws will take ([`Sampler::peek_uniform`]), so that a draft
+/// is the token drawn here wherever the draft's distribution is the target's.
 pub fn accept(sampler: &mut Sampler, logits: &[f32], v: usize, drafts: &[u32], stop: &[u32]) -> (Vec<u32>, usize) {
     let mut out = Vec::with_capacity(drafts.len() + 1);
     let mut accepted = 0;

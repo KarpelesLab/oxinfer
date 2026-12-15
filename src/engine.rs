@@ -120,7 +120,7 @@ pub struct EngineOptions {
     /// or `f16` (see [`crate::qwen::QwenModel::set_kv_half`]).
     pub kv_cache: Option<crate::inkling::KvCache>,
     /// Qwen3.5/3.8: speculative decoding with the checkpoint's multi-token prediction layer
-    /// (greedy and sampled; same output distribution). Also on, unless `draft` is set
+    /// (greedy and sampled; the tokens of plain decoding, also from a seed). Also on, unless `draft` is set
     /// (`none`: plain decoding), for the models of [`crate::qwen_mtp::BY_DEFAULT`]. Key `mtp`.
     pub mtp: bool,
     /// Implies `mtp`: take the MTP weights (and a draft head, if any) from this checkpoint
@@ -139,9 +139,11 @@ pub struct EngineOptions {
     /// default true); false: grow the length after a fully accepted round and shrink it after a
     /// fully rejected one, between 1 and `draft_tokens`. Key `mtp_cost`.
     pub mtp_cost: bool,
-    /// Gemma 4: speculative decoding (greedy) with this assistant model (path or repo id).
+    /// Gemma 4: speculative decoding (greedy) with this assistant model (path or repo id); a
+    /// request that samples (a temperature above 0), has a repetition penalty or is guided
+    /// decodes plainly.
     /// Mistral Large 4, DeepSeek V4, Qwen3, Qwen3.5 / 3.8, Gemma 4: speculative decoding (greedy
-    /// and sampled; same output distribution) with this DSpark draft ([`crate::dspark`]: a
+    /// and sampled; the tokens of plain decoding, also from a seed) with this DSpark draft ([`crate::dspark`]: a
     /// `dflash` / `dspark` GGUF, a Hugging Face draft folder, or a path or repo id holding one),
     /// `auto` for the one beside the model or in the download cache
     /// ([`crate::dspark::draft_for`]: a `dspark*.gguf` beside a GGUF model, a `dspark*` draft
@@ -5214,8 +5216,10 @@ impl PendingTurn {
                 let max = limit(sess.pos);
                 match *drafter {
                     _ if max == 0 => empty(0.0),
-                    // The drafter's loop is greedy and does not sample: guided replies decode plainly.
-                    Some(dr) if !guided => {
+                    // The drafter's loop is greedy and does not go through the sampler: guided
+                    // replies decode plainly, and so do sampled ones and those with a repetition
+                    // penalty (they got the greedy reply, whatever the temperature and the seed).
+                    Some(dr) if !guided && sampler.plain_greedy() => {
                         let base = sess.pos;
                         let (d, ss) = generate::decode_speculative(model, dr, sess, last, *draft_tokens, *draft_fixed, stop, max, &mut cb);
                         // Keep the reply in the cache up to (not including) its last token.
@@ -7402,6 +7406,77 @@ mod tests {
                 assert_eq!(s.stats.cached_tokens, p.stats.cached_tokens, "{name}: turn {i}");
                 assert_eq!(s.tokens, p.tokens, "{name}: turn {i}");
             }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A seed gives the same sampled reply with a drafter as without: the tiny Inkling-2 with its
+    /// drafter, DeepSeek V4 and V4.1 and Qwen3.5 with DSpark drafts, Qwen3.5 with its MTP
+    /// layer, each with rounds of a fixed length and with the lengths the engine chooses
+    /// (cost-aware ones follow measured times), with and without prompt lookup in the rounds.
+    /// The tokens are those of the engine loaded with `draft=none`, `lookup=off`, a second turn's
+    /// too (the generator goes on from where the first reply left it).
+    #[test]
+    fn drafts_keep_a_seeds_tokens() {
+        let mut cases = draft_cases("seed");
+        let qm = std::env::temp_dir().join(format!("oxinfer-q35-engine-mtp-seed-{}", std::process::id()));
+        crate::qwen::tiny::write(&qm, false, true).unwrap();
+        cases.push(("Qwen3.5 MTP", qm, vec![("mtp", "on".into())]));
+        // (Top-k and top-p cuts; the whole vocabulary with a repetition penalty.)
+        let samplings = [(0.8f32, 64usize, 0.95f32, 1.0f32, 1u64), (1.0, 0, 1.0, 1.1, 7)];
+        for (name, dir, with) in cases {
+            let mut drafted = 0;
+            for (si, &(temperature, top_k, top_p, repetition_penalty, seed)) in samplings.iter().enumerate() {
+                {
+                    let turns = |kv: &[(&str, String)]| {
+                        let mut e = draft_engine(&dir, kv);
+                        e.config_mut().max_tokens = 40;
+                        e.set_sampling(SamplingParams {
+                            temperature,
+                            top_k,
+                            top_p,
+                            seed,
+                            repetition_penalty,
+                            ..SamplingParams::default()
+                        });
+                        let mut convo = vec![
+                            Message::system("You answer briefly. ".repeat(6)),
+                            Message::user("Describe a river."),
+                        ];
+                        let r1 = e.chat(&convo, &mut quiet).unwrap();
+                        convo.push(Message::assistant(r1.text.clone()));
+                        convo.push(Message::user("And tomorrow?"));
+                        let r2 = e.chat(&convo, &mut quiet).unwrap();
+                        (r1.tokens.clone(), r2.tokens.clone(), r1.stats.drafted + r2.stats.drafted)
+                    };
+                    let off = |k: &'static str| (k, "off".to_string());
+                    let on = |k: &'static str| (k, "on".to_string());
+                    let plain = turns(&[off("lookup")]);
+                    assert_eq!(plain.2, 0, "{name}: drafts without a drafter");
+                    for (vi, extra) in [
+                        vec![off("lookup")],
+                        vec![off("lookup"), on("draft_fixed")],
+                        vec![off("lookup"), on("mtp_cost")],
+                        vec![on("lookup")],
+                        vec![on("lookup"), on("draft_fixed")],
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let kv: Vec<(&str, String)> = with.iter().cloned().chain(extra).collect();
+                        let spec = turns(&kv);
+                        let case = format!("{name}, sampling {si}, seed {seed}, options {kv:?}");
+                        assert_eq!(spec.0, plain.0, "{case}: first reply");
+                        assert_eq!(spec.1, plain.1, "{case}: second reply");
+                        if vi == 1 {
+                            drafted += spec.2;
+                        }
+                    }
+                }
+            }
+            // (Rounds of a fixed length draft whenever a reply goes on past its first token: one
+            // of the four replies at least.)
+            assert!(drafted > 0, "{name}: no drafts");
             std::fs::remove_dir_all(&dir).ok();
         }
     }

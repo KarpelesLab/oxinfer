@@ -420,13 +420,29 @@ of its reply's start (one more than `prompt_checkpoints`), which its next turn g
 for the draft to read the reply. Checked on Inkling-2-Mini UD-IQ3_XXS: 4 and 8 concurrent
 greedy requests give the replies each gets alone on a fresh server (the drafter on), and 4
 seeded ones at temperature 0.8 too with `OXINFER_DEVICE_SAMPLING=0`, `draft=none,lookup=0`.
-(With the defaults a sampled request alone draws its tokens on the device and in the DSpark
-or MTP drafter's rounds, whose draws differ from the host sampler's that batched rows take: the
-same distribution, not always the same tokens from a seed. Prompt-lookup rounds do take the
-host sampler's draws, one per token whatever was drafted, so a model decoded plainly or with
-prompt lookup alone gives the same tokens from a seed, request after request:
-`lookup::tests::sampled_lookup_matches_plain_decoding`, `tests/server.rs`
-`deepseek41_seeded_replies_repeat`.)
+(With the defaults a sampled request alone draws its tokens on the device, whose rounding
+differs from the host sampler's that batched rows take: the same distribution, not always the
+same tokens from a seed.)
+
+**A seed gives the same tokens with any drafter.** Every speculative round (prompt lookup, a
+DSpark draft, an MTP head) commits at each position the token the sampler draws from the
+target's logits there, with the generator's next uniform, and accepts a draft when it is that
+token (`lookup::accept`): one draw per token, as plain decoding, whatever was drafted and
+however many drafts a round verified (cost-aware rounds choose their lengths from measured
+times). So for a seed and a prompt the reply is the one of `draft=none,lookup=off`, request
+after request and turn after turn: `lookup::tests::sampled_lookup_matches_plain_decoding`,
+`dspark::tests::sampled_dspark_matches_plain_decoding`,
+`qwen::tiny::tests::sampled_mtp_matches_plain_decoding`,
+`engine::tests::drafts_keep_a_seeds_tokens` (the tiny Inkling-2 with its drafter, DeepSeek V4
+and V4.1 and Qwen3.5 with DSpark drafts, Qwen3.5 with MTP; fixed and cost-aware rounds), and
+through the server `deepseek41_seeded_replies_repeat` and
+`deepseek41_seeded_replies_repeat_with_a_draft` (`tests/server.rs`). A draft model draws its
+drafts with the uniforms the target's draws will take (peeked, not taken), so a draft is the
+target's token wherever the two distributions agree. This holds where the verification pass
+gives the logits of one-token steps bit for bit (the CPU, the exact Metal kernels); fast
+verification on a GPU and tokens drawn on the device round differently, as above. The Gemma 4
+assistant drafter's loop is greedy: a request that samples or has a repetition penalty decodes
+plainly instead (it used to get the greedy reply).
 DeepSeek V4, streamed models and sessions with
 interventions run their decode steps one after the other, in turns (still interleaved with the
 other requests' prompts).
