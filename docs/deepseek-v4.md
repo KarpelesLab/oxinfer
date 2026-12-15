@@ -752,6 +752,32 @@ An image's cosine with the reference is 0.99999999 at least in all of them. The 
 errors are again one picture's (`carrots.jpeg` on `-1017`, the 3000x2000 one on `-1214`); the
 others stay under 1.5e-4. An image took 1.4 to 5.7 s on the CPU's 20 cores (17.7 to 18.9 s
 for the 3000x2000 one) and 0.5 to 4.7 s with CUDA (13.2 to 13.6 s).
+
+CUDA has no other products to choose for the tower: `gpu::exact_here` changes nothing there.
+The CUDA backend has one GEMM per weight format and does not read the setting for it (it
+selects among the matrix-vector kernels of decode steps only), so the eight pictures'
+embeddings are the same bits with the wrapper and with it taken out (ggml-org's BF16
+projector, a build with a switch for this; max abs error 5.5e-6 to 3.9e-4 either way), and
+take the same time (0.51 to 2.96 s, 13.15 to 13.27 s for the 3000x2000 one, two runs each).
+The half-precision operands that the wrapper keeps away from the tower are Metal's.
+
+ggml-org's `mmproj-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` on the same machine, a second run of
+the reference there on that file's weights dequantized by gguf-py (162 tensors; a tensor at
+most 5.7e-3 relative L2 from the official one, as above):
+
+| reference | device | max abs error | relative L2 | cosine: an image, its worst position |
+|---|---|---|---|---|
+| the official tensors | CPU | 6.2e-3 to 6.5e-2 | 1.0e-2 to 7.9e-2 | 0.99688, 0.92536 |
+| | CUDA | 6.2e-3 to 6.5e-2 | 1.0e-2 to 7.9e-2 | 0.99688, 0.92535 |
+| the file's dequantized weights | CPU | 3.6e-6 to 5.2e-4 | 3.1e-6 to 1.5e-4 | 0.99999999, 0.9999931 |
+| | CUDA | 3.7e-6 to 1.0e-3 | 3.1e-6 to 3.0e-4 | 0.99999996, 0.9999725 |
+
+So CUDA runs the quantized file as the CPU does: the error against the official tower is the
+quantization's on both (the same figures to three digits, picture by picture), and against
+the file's own weights the largest errors are `carrots.jpeg`'s on both (the others: max abs
+2.7e-5 and relative L2 1.4e-5 at most with CUDA, 1.8e-5 and 9.2e-6 on the CPU). An image took
+1.5 to 5.3 s on the CPU (18.2 s for the 3000x2000 one) and 0.5 to 2.8 s with CUDA (12.7 to
+13.0 s).
 The tiny tower there, against DeepSeek's code on the folder the unit test writes
 (`OXINFER_DS41_VISION_DUMP`, three pictures): max abs error 4.9e-6 to 1.4e-5 (relative L2
 5.4e-7 to 1.5e-6) with the CPU and the same figures with CUDA installed, so products of its

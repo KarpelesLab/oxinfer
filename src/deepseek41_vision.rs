@@ -505,6 +505,8 @@ impl<'a> DeepSeek41Vision<'a> {
     /// layers up to 5.1e-2 of the embeddings (a position's cosine with the reference down to
     /// 0.987, Metal on an M3 Ultra) against 7.1e-5 exact, for 8% of the tower's time on its
     /// largest image. No single projection carries it: any one made exact leaves most of it.
+    /// CUDA has one GEMM per weight format whatever this says: the same bits and the same time
+    /// with and without it there (a DGX Spark, docs/deepseek-v4.md).
     pub fn encode_grid(&self, img: &DeepSeek41Image) -> Vec<f32> {
         crate::gpu::exact_here(|| self.grid(img))
     }
