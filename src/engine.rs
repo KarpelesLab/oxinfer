@@ -2039,6 +2039,33 @@ fn reset_lookup(lk: Option<crate::lookup::Lookup>) -> Option<crate::lookup::Look
     })
 }
 
+/// Whether the draft beside a DeepSeek V4 / V4.1 model is worth using when nobody asked for it
+/// ([`crate::dspark::ds4_default_draft_pays`] of the model's streaming plan and of whether its
+/// decode steps run on the GPU, [`DeepSeek4Model::gpu_decode`]), and the share of the routed
+/// experts the part cache holds (1 in memory). The library's tests, which load tiny checkpoints
+/// on the CPU, can answer for a GPU that decodes and for a streamed model's part cache
+/// (`tests::DS4_GATE`, this thread's loads only).
+fn ds4_default_draft_pays(model: &DeepSeek4Model, streamer: Option<&crate::stream::Streamer>) -> (bool, f64) {
+    let plan = streamer.map(|s| s.plan());
+    let gpu = model.gpu_decode();
+    #[cfg(test)]
+    let (gpu, faked) = {
+        let (g, parts) = tests::DS4_GATE.with(|c| c.get());
+        let faked = plan.zip(parts).map(|(_, (part_bytes, part_cache_bytes))| crate::stream::StreamPlan {
+            part_bytes,
+            part_cache_bytes,
+            ..Default::default()
+        });
+        (g.unwrap_or(gpu), faked)
+    };
+    #[cfg(test)]
+    let plan = faked.as_ref().or(plan);
+    (
+        crate::dspark::ds4_default_draft_pays(plan, gpu),
+        plan.map_or(1.0, |p| p.part_cache_share()),
+    )
+}
+
 /// What the fingerprint of a loaded model for snapshots covers besides its LoRA adapters: the
 /// checkpoint, its precision and format, the device and the speculative decoding (whose caches
 /// are part of the state).
@@ -2838,12 +2865,18 @@ impl Engine {
                     (_, Some(d)) => Some(d.clone()),
                     // (Not where most of the streamed experts come from storage and decoding
                     // runs on the GPU: there a verification pass costs a plain step per token.)
-                    (None, None)
-                        if crate::dspark::BY_DEFAULT
-                            && c.ernie.is_none()
-                            && crate::dspark::ds4_default_draft_pays(streamer.as_ref().map(|s| s.plan()), model.gpu_decode()) =>
-                    {
-                        crate::dspark::default_draft_for(&dir, opts.fast_verify)
+                    (None, None) if crate::dspark::BY_DEFAULT && c.ernie.is_none() => {
+                        let found = crate::dspark::default_draft_for(&dir, opts.fast_verify);
+                        let (pays, share) = ds4_default_draft_pays(model, streamer.as_deref());
+                        if found.is_some() && !pays {
+                            eprintln!(
+                                "[note: DSpark draft not used: the part cache holds {:.0}% of the routed experts, so on the GPU drafts read more from storage than they save (draft=auto to draft anyway)]",
+                                100.0 * share
+                            );
+                            None
+                        } else {
+                            found
+                        }
                     }
                     _ => None,
                 };
@@ -7558,6 +7591,87 @@ mod tests {
         crate::qwen::tiny::write_draft(&draft, 22).unwrap();
         assert_eq!(n, size());
         assert_ne!(first, key(&opts));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    thread_local! {
+        /// The inputs of [`super::ds4_default_draft_pays`] this thread's loads see in place of
+        /// the model's: whether decode steps run on the GPU (None: the model's answer), and a
+        /// streamed model's `(bytes of routed experts, bytes its part cache holds)` (None: its
+        /// plan's).
+        pub(super) static DS4_GATE: std::cell::Cell<(Option<bool>, Option<(u64, u64)>)> = const { std::cell::Cell::new((None, None)) };
+    }
+
+    /// The default draft of a streamed DeepSeek V4.1 model follows the part cache where decoding
+    /// runs on the GPU (`dspark::ds4_default_draft_pays`, the function of the CLI's load, in
+    /// `Engine::load`): with less than half of the routed experts cached the draft beside the
+    /// model is left, with half of them it is used; `draft=auto` drafts anyway, `draft=none`
+    /// never does, a model in memory keeps its default draft, and so does the CPU
+    /// (`device=cpu`: the model's own answer) whatever the cache. The gate's two inputs come
+    /// from the test's hook: lib tests load on the CPU, and a tiny checkpoint's weights are
+    /// copies in memory, so its streamer has no experts to read on demand. Greedy replies are
+    /// the same each way.
+    #[test]
+    fn deepseek41_default_draft_follows_the_part_cache() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-gate-{}", std::process::id()));
+        let cfg = crate::deepseek4::tiny::write_chat(&dir, true, serde_json::json!({})).unwrap();
+        crate::deepseek4::tiny::write_draft(&dir.join("dspark-tiny.gguf"), &cfg, 7, 5).unwrap();
+        // (GPU decoding: the hook's answer or the model's own; the experts' bytes and those the
+        // part cache holds, or a model in memory; the draft option) -> (a draft is used, the
+        // reply).
+        let run = |gpu: Option<bool>, parts: Option<(u64, u64)>, draft: Option<&str>| {
+            let mut o = cpu_options();
+            if parts.is_some() {
+                o.set("stream", "on").unwrap();
+            }
+            o.set("draft_device", "cpu").unwrap();
+            o.set("draft_tokens", "2").unwrap();
+            // (Streaming's default cutoff would leave a random draft nothing to propose.)
+            o.set("draft_p_min", "0").unwrap();
+            o.set("lookup", "off").unwrap();
+            if let Some(d) = draft {
+                o.set("draft", d).unwrap();
+            }
+            DS4_GATE.with(|c| c.set((gpu, parts)));
+            let loaded = Engine::load(dir.to_str().unwrap(), &o);
+            DS4_GATE.with(|c| c.set((None, None)));
+            let mut e = loaded.unwrap();
+            assert_eq!(e.streamer().is_some(), parts.is_some(), "streamed as asked");
+            e.config_mut().max_tokens = 24;
+            let r = e.chat(&[Message::user("Tell me a story.")], &mut quiet).unwrap();
+            let drafting = e.info().speculative == Speculative::Dspark;
+            assert_eq!(drafting, r.stats.drafted > 0, "drafts with a draft only");
+            (drafting, r.tokens)
+        };
+        let on_gpu = Some(true);
+        // (DeepSeek-V4.1-Flash-1214 AD-MXFP4 with a 72 GB budget: 22% of the experts.)
+        let few = Some((289_530_000_000, 63_350_000_000));
+        // Few of the experts cached, GPU decoding: the default draft is left.
+        let (drafting, plain) = run(on_gpu, few, None);
+        assert!(!drafting, "a default draft with 22% of the experts cached");
+        // Half of them cached, or all: used.
+        for parts in [(100, 50), (100, 400), (0, 0)] {
+            let (drafting, tokens) = run(on_gpu, Some(parts), None);
+            assert!(drafting, "no default draft with {parts:?} cached");
+            assert_eq!(tokens, plain, "{parts:?}");
+        }
+        assert!(!run(on_gpu, Some((100, 49)), None).0, "a default draft with 49% cached");
+        // Asked for: used whatever the cache. Refused: never.
+        let (drafting, tokens) = run(on_gpu, few, Some("auto"));
+        assert!(drafting, "draft=auto");
+        assert_eq!(tokens, plain);
+        assert!(!run(on_gpu, Some((100, 400)), Some("none")).0, "draft=none");
+        // On the CPU (the model's own answer with `device=cpu`, then the hook's): the default
+        // draft stays.
+        for gpu in [None, Some(false)] {
+            let (drafting, tokens) = run(gpu, few, None);
+            assert!(drafting, "device=cpu left its default draft ({gpu:?})");
+            assert_eq!(tokens, plain);
+        }
+        // In memory (no streaming plan): used on the GPU too.
+        let (drafting, tokens) = run(on_gpu, None, None);
+        assert!(drafting, "a model in memory left its default draft");
+        assert_eq!(tokens, plain);
         std::fs::remove_dir_all(&dir).ok();
     }
 

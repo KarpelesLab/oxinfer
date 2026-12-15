@@ -273,10 +273,17 @@ also reads the dense weights once per pass, which the GPU stream does not.
 
 So the draft nobody asked for is left out when the target streams, its part cache holds less
 than half of its routed experts and decoding runs on the GPU (`dspark::ds4_default_draft_pays`;
-the CLI says so in a note): the Metal default is then the plain 5.5-6.3 tok/s. `--draft auto`
+the CLI says so in a note, and so does the engine's load, the server's and the C API's, on
+standard error): the Metal default is then the plain 5.5-6.3 tok/s. `--draft auto`
 (engine `draft=auto`) still drafts, and the CPU path (`--device cpu`, `--stream-gpu off`) keeps
 the draft; checked on each of the four. Not measured: a machine
-whose part cache holds most of the experts (there the rule keeps the draft).
+whose part cache holds most of the experts (there the rule keeps the draft). The engine's load
+is tested on a tiny V4.1 model with a draft beside it
+(`engine::tests::deepseek41_default_draft_follows_the_part_cache`: left at 22% and 49% cached,
+used at 50% and above, with `draft=auto`, in memory and on the CPU), the gate's two inputs given
+by a test hook: the library's tests load on the CPU, and a tiny checkpoint's weights are copies
+in memory, so its streamer has no expert to read on demand. The server has no field that tells
+whether a model drafts (`ModelInfo::speculative` is the library's), so nothing is tested there.
 
 Other cache policies would not change this: on the part requests of a 600-token Metal decode
 (163,795 requests for 8,770 distinct experts, a cache of 3,360), least-recently-used misses
