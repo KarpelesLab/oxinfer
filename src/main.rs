@@ -3684,11 +3684,14 @@ fn run_mistral4(mut args: Args) -> Result<()> {
     // calls, logits dumps, prompt printing, interventions).
     let beside = oxinfer::dspark::draft_for(&args.model);
     let plain_only = plain_only(&args);
+    // (The steps run on the CPU whatever the device, so a device that prefers plain decoding
+    // does not take the draft away: `dspark::Steps`, the table the download reads too.)
+    let on = oxinfer::dspark::Decodes::here().for_model(&args.model);
     let draft = match &args.draft {
         Some(d) if d.as_os_str() == "auto" => Some(resolve_auto_draft(&args.model, args.cache_dir.as_deref())?),
         Some(d) if !oxinfer::dspark::is_draft(d) => bail!("{}: not a DSpark (dflash) draft GGUF", d.display()),
         Some(d) => Some(d.clone()),
-        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && oxinfer::dspark::Decodes::here().drafts() => beside.clone(),
+        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && on.drafts() => beside.clone(),
         None => None,
     };
     if draft.is_none()
@@ -3796,8 +3799,8 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
     let beside = oxinfer::dspark::draft_for(&args.model);
     let plain_only = plain_only(&args);
     let cfg = config::DeepSeek4Config::load(&args.model)?;
-    // (V4 decodes on the CPU whatever the device: `deepseek4::draft_decodes`.)
-    let on = oxinfer::deepseek4::draft_decodes(&cfg, oxinfer::dspark::Decodes::here());
+    // (V4 decodes on the CPU whatever the device, V4.1 follows it: `dspark::Steps`.)
+    let on = oxinfer::dspark::Decodes::here().for_model(&args.model);
     let draft = match &args.draft {
         Some(d) if d.as_os_str() == "auto" => Some(resolve_auto_draft(&args.model, args.cache_dir.as_deref())?),
         Some(d) if !oxinfer::dspark::is_draft(d) => bail!("{}: not a DSpark (dflash) draft GGUF", d.display()),
@@ -4434,7 +4437,8 @@ fn pick_dspark(args: &Args) -> Result<Option<PathBuf>> {
         Some(d) if d.as_os_str() == "auto" => Some(resolve_auto_draft(&args.model, args.cache_dir.as_deref())?),
         Some(d) if oxinfer::dspark::is_draft(d) => Some(d.clone()),
         Some(_) => None,
-        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only && oxinfer::dspark::Decodes::here().drafts() => {
+        // (One rule, the load's and the download's: `dspark::default_draft_on`.)
+        None if oxinfer::dspark::BY_DEFAULT && !args.no_draft && !plain_only => {
             oxinfer::dspark::default_draft_for(&args.model, args.fast_verify)
         }
         None => None,

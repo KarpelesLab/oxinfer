@@ -1175,12 +1175,112 @@ impl Decodes {
         !self.plain
     }
 
-    /// Where a model decodes whose steps run on the CPU whatever the device (`cpu_only`: a
-    /// family without whole decode passes on a device, as DeepSeek V4,
-    /// [`crate::deepseek4::draft_decodes`]): on the CPU, so a device's preference for plain
-    /// decoding, which is about steps that run on it, does not take its default draft away.
-    pub fn of(self, cpu_only: bool) -> Decodes {
-        if cpu_only { Decodes::CPU } else { self }
+    /// Where a model decodes whose steps run as `steps` says in a process that decodes as
+    /// `self` says: on the CPU for a family whose steps run there with any backend
+    /// ([`Steps::Cpu`]), so that a device's preference for plain decoding, which is about steps
+    /// that run on it, does not take such a model's default draft away; else `self`.
+    pub fn at(self, steps: Steps) -> Decodes {
+        match steps {
+            Steps::Cpu => Decodes::CPU,
+            Steps::Device => self,
+        }
+    }
+
+    /// [`Self::at`] for the model at `model` ([`Steps::of_model`]; a model whose type cannot be
+    /// read follows the device).
+    pub fn for_model(self, model: &Path) -> Decodes {
+        self.at(Steps::of_model(model).unwrap_or(Steps::Device))
+    }
+}
+
+/// Where the decode steps of a model family run, as far as a draft nobody asked for goes: the
+/// one table of it ([`Steps::of_model_type`]), which the load ([`default_draft_on`], through
+/// [`Decodes::at`]) and the download (`crate::hf`, by the names or by the draft's metadata)
+/// both read, so that a draft a load uses unasked is one its download brings, and the
+/// reverse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Steps {
+    /// On the CPU with any backend: the family has no whole decode pass on a device, which
+    /// takes its prompt's matmuls (and its draft's pass) only. Mistral Large 4, DeepSeek V4,
+    /// ERNIE 5.5. Where a run decodes ([`Decodes`]) decides nothing for these.
+    Cpu,
+    /// Where the process decodes ([`Decodes::here`]): every other family (the Qwen and Gemma
+    /// models, Inkling-2, and DeepSeek V4.1, which has whole decode steps on Metal).
+    Device,
+}
+
+impl Steps {
+    /// Of a model of this `model_type` ([`crate::config::model_type`]): the table.
+    pub fn of_model_type(model_type: &str) -> Steps {
+        match model_type {
+            "mistral_large4" | "mistral_large4_text" | "deepseek_v4" | "ernie5_5_moe" => Steps::Cpu,
+            _ => Steps::Device,
+        }
+    }
+
+    /// Of the model at `model` (a folder, a GGUF file or a folder of GGUF parts); None when
+    /// its type cannot be read.
+    pub fn of_model(model: &Path) -> Option<Steps> {
+        let gguf = if model.is_dir() && !model.join("config.json").is_file() {
+            crate::gguf::model_in_dir(model)
+        } else {
+            None
+        };
+        let t = crate::config::model_type(gguf.as_deref().unwrap_or(model)).ok()?;
+        Some(Steps::of_model_type(&t))
+    }
+
+    /// Of the model a name tells (a repository's, a model file's or a draft file's), before
+    /// any file is there: None when the name says none of the families whose draft is a
+    /// default by its kind (Mistral Large 4, DeepSeek V4 / V4.1).
+    pub fn of_name(name: &str) -> Option<Steps> {
+        let n = name.to_ascii_lowercase();
+        let t = if n.contains("mistral-large-4") {
+            "mistral_large4"
+        } else if n.contains("deepseek-v4.1") || n.contains("deepseek-v4_1") {
+            "deepseek_v41"
+        } else if n.contains("deepseek-v4") {
+            "deepseek_v4"
+        } else {
+            return None;
+        };
+        Some(Steps::of_model_type(t))
+    }
+
+    /// Of the target of the draft whose GGUF metadata is `h`, whatever the names: None when
+    /// it is not a draft a model uses unasked by its kind ([`default_by_header`]): a Mistral
+    /// Large 4 draft (dense MLA layers), a DeepSeek V4 one (its stages) or a V4.1 one (stages
+    /// with one-pass hyper-connections). The metadata alone decides, so a draft not fetched
+    /// yet can be asked ([`crate::gguf::parse_meta_prefix`] of the file's first bytes).
+    pub fn of_draft(h: &Header) -> Option<Steps> {
+        let arch = h.arch();
+        if !matches!(arch, "dflash" | "dspark") {
+            return None;
+        }
+        let get = |k: &str| h.get(&format!("{arch}.{k}"));
+        let t = if get("hyper_connection.count").is_some() {
+            match get("hyper_connection.single_pass") {
+                Some(Value::Bool(true)) => "deepseek_v41",
+                _ => "deepseek_v4",
+            }
+        } else if get("attention.kv_lora_rank").is_some() {
+            "mistral_large4"
+        } else {
+            return None;
+        };
+        Some(Steps::of_model_type(t))
+    }
+
+    /// [`Self::of_draft`] of a draft's whole config ([`load_config`]: a draft on disk).
+    fn of_draft_config(c: &DsparkConfig) -> Option<Steps> {
+        let t = match &c.backbone {
+            Backbone::Mla { .. } => "mistral_large4",
+            Backbone::Ds4(d) if d.v41 => "deepseek_v41",
+            Backbone::Ds4(_) => "deepseek_v4",
+            Backbone::Gqa(_) => return None,
+        };
+        Some(Steps::of_model_type(t))
     }
 }
 
@@ -1326,8 +1426,13 @@ fn find_draft(model: &Path, fast: bool, on: Decodes) -> Option<(PathBuf, bool)> 
         v.sort();
         if v.len() == 1 { v.pop() } else { None }
     };
-    let beside_default =
-        |p: &Path| on.drafts() && (load_config(p).is_ok_and(|c| !matches!(c.backbone, Backbone::Gqa(_))) || known.iter().any(|d| d.1));
+    // (Where the model's steps run decides with `on`: by the model's type, else, for a model
+    // whose type cannot be read, by the kind of the draft.)
+    let beside_default = |p: &Path| {
+        let kind = load_config(p).ok().and_then(|c| Steps::of_draft_config(&c));
+        let steps = Steps::of_model(model).or(kind).unwrap_or(Steps::Device);
+        on.at(steps).drafts() && (kind.is_some() || known.iter().any(|d| d.1))
+    };
     let gguf = crate::gguf::is_gguf(model);
     let folder = if gguf {
         model.parent()?
@@ -1431,21 +1536,19 @@ impl Fetch {
 /// by default, told from the names alone, before any file is there. [`find_draft`] reads the
 /// draft's header for this (a Mistral Large 4 or DeepSeek V4 / V4.1 draft is a default); here
 /// those two families are known by a name saying so (the draft's, the model's or the
-/// repository's), and a model with a default [`KNOWN`] draft as there (for a run that decodes
-/// as `on` says). When no name says so the downloader reads the start of the draft
-/// ([`default_by_header`]). Never where no draft is a default ([`Decodes::drafts`]).
+/// repository's: [`Steps::of_name`], which also says where the family's steps run), and a
+/// model with a default [`KNOWN`] draft as there (for a run that decodes as `on` says). When
+/// no name says so the downloader reads the start of the draft ([`Steps::of_draft`]). Never
+/// where the model uses no draft unasked ([`Decodes::drafts`] of [`Decodes::at`]).
 #[cfg(feature = "hf")]
 pub(crate) fn default_by_name(repo: &str, model: &Path, draft: &str, on: Decodes) -> bool {
     let file = model.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let named = [repo, file, draft].iter().any(|n| {
-        let n = n.to_ascii_lowercase();
-        n.contains("mistral-large-4") || n.contains("deepseek-v4")
-    });
-    on.drafts()
-        && (named
-            || known_drafts_named(&model_names_of(model, true))
-                .iter()
-                .any(|d| d.1.applies_on(true, on)))
+    match [repo, file, draft].iter().find_map(|n| Steps::of_name(n)) {
+        Some(steps) => on.at(steps).drafts(),
+        None => known_drafts_named(&model_names_of(model, true))
+            .iter()
+            .any(|d| d.1.applies_on(true, on)),
+    }
 }
 
 /// Runs `load`, which loads the draft at `path` that nobody asked for (one found beside the
@@ -1476,9 +1579,7 @@ pub fn load_default<T>(path: &Path, load: impl FnOnce() -> Result<T>) -> Option<
 /// The metadata alone decides ([`crate::gguf::parse_meta_prefix`] of the file's first bytes
 /// will do), so a draft not fetched yet can be asked.
 pub fn default_by_header(h: &Header) -> bool {
-    let arch = h.arch();
-    let get = |k: &str| h.get(&format!("{arch}.{k}"));
-    matches!(arch, "dflash" | "dspark") && (get("hyper_connection.count").is_some() || get("attention.kv_lora_rank").is_some())
+    Steps::of_draft(h).is_some()
 }
 
 /// The DSpark draft beside `model` (see `find_draft`), if any: what `draft=auto` uses before
@@ -1500,12 +1601,10 @@ pub fn default_draft_for(model: &Path, fast: bool) -> Option<PathBuf> {
 
 /// [`default_draft_for`] for a run that decodes as `on` says: the one rule for the draft a run
 /// uses unasked, which a download follows too ([`Fetch::DefaultOn`]). None where plain
-/// decoding is preferred; a [`ByDefault::Device`] draft only where the passes run on a device
-/// that verifies cheaply.
+/// decoding is preferred, unless the model's steps run on the CPU with any backend
+/// ([`Steps::Cpu`]: `on` then decides nothing); a [`ByDefault::Device`] draft only where the
+/// passes run on a device that verifies cheaply.
 pub fn default_draft_on(model: &Path, fast: bool, on: Decodes) -> Option<PathBuf> {
-    if !on.drafts() {
-        return None;
-    }
     find_draft(model, fast, on).filter(|d| d.1).map(|d| d.0)
 }
 
@@ -4766,6 +4865,95 @@ pub(crate) mod checks {
 mod tests {
     use super::*;
 
+    /// Where each family's decode steps run ([`Steps`]), by the three things that can tell: a
+    /// model's type, the names of a repository's files, and a draft's own metadata. They
+    /// agree, so the download (names, else the draft's first bytes) and the load (the model's
+    /// type, else the draft's config) decide alike: Mistral Large 4 and DeepSeek V4 (and
+    /// ERNIE 5.5) keep their default draft on a device that prefers plain decoding, DeepSeek
+    /// V4.1 and every other family follow the device.
+    #[test]
+    fn steps_of_the_families() {
+        use crate::deepseek4::tiny;
+        use Steps::{Cpu, Device};
+        // The table, by model type (the types the loaders dispatch on).
+        for (t, steps) in [
+            ("mistral_large4", Cpu),
+            ("mistral_large4_text", Cpu),
+            ("deepseek_v4", Cpu),
+            ("ernie5_5_moe", Cpu),
+            ("deepseek_v41", Device),
+            ("qwen3", Device),
+            ("qwen3_5_moe", Device),
+            ("gemma4", Device),
+            ("inkling2", Device),
+            ("glm5", Device),
+            ("kimi_k3", Device),
+            ("llama", Device),
+        ] {
+            assert_eq!(Steps::of_model_type(t), steps, "{t}");
+            assert_eq!(Decodes::PLAIN.at(steps).drafts(), steps == Cpu, "{t}");
+            assert!(Decodes::CPU.at(steps).drafts() && Decodes::STEPS.at(steps).drafts(), "{t}");
+        }
+        // By the names of the repositories and of their files.
+        for (name, steps) in [
+            ("unsloth/Mistral-Large-4-1T-A52B-GGUF", Some(Cpu)),
+            ("dspark-Mistral-Large-4-1T-A52B-Q8_0.gguf", Some(Cpu)),
+            ("unsloth/DeepSeek-V4-Flash-GGUF", Some(Cpu)),
+            ("dspark-DeepSeek-V4-Flash.gguf", Some(Cpu)),
+            ("DeepSeek-V4-Pro-UD-Q2_K_XL-00001-of-00009.gguf", Some(Cpu)),
+            ("AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF", Some(Device)),
+            ("DeepSeek-V4.1-Flash-1214-DSpark.gguf", Some(Device)),
+            ("unsloth/deepseek-v4.1-flash-1017-gguf", Some(Device)),
+            ("unsloth/Inkling-2-Mini-GGUF", None),
+            ("unsloth/Qwen4-35B-A3B-GGUF", None),
+            ("dspark-x.gguf", None),
+        ] {
+            assert_eq!(Steps::of_name(name), steps, "{name}");
+        }
+        // By a draft's metadata and by its config, and by the model on disk.
+        let dir = std::env::temp_dir().join(format!("oxinfer-dspark-steps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (v41, steps) in [(false, Cpu), (true, Device)] {
+            let model = dir.join(format!("m{v41}"));
+            let cfg = match v41 {
+                true => tiny::write_v41(&model, serde_json::json!({})).unwrap(),
+                false => tiny::write_v4(&model, serde_json::json!({})).unwrap(),
+            };
+            assert_eq!(Steps::of_model(&model), Some(steps), "v41 {v41}");
+            assert_eq!(Decodes::PLAIN.for_model(&model).drafts(), steps == Cpu, "v41 {v41}");
+            let draft = model.join("dspark-draft.gguf");
+            tiny::write_draft(&draft, &cfg, 3, 5).unwrap();
+            let h = crate::gguf::header(&draft).unwrap();
+            assert_eq!(Steps::of_draft(&h), Some(steps), "v41 {v41}");
+            assert_eq!(Steps::of_draft_config(&load_config(&draft).unwrap()), Some(steps), "v41 {v41}");
+            assert!(default_by_header(&h));
+            // The load: the draft beside the model, where plain decoding is preferred too
+            // for V4, and the same answer when the model's type cannot be read (the draft's
+            // kind then says).
+            for on in [Decodes::CPU, Decodes::DEVICE, Decodes::STEPS, Decodes::PLAIN] {
+                let want = (on.drafts() || steps == Cpu).then(|| draft.clone());
+                assert_eq!(default_draft_on(&model, true, on), want, "v41 {v41} {on:?}");
+                let config = model.join("config.json");
+                let held = std::fs::read(&config).unwrap();
+                std::fs::write(&config, b"{}").unwrap();
+                assert_eq!(Steps::of_model(&model), None);
+                assert_eq!(default_draft_on(&model, true, on), want, "v41 {v41} {on:?}: by the draft");
+                std::fs::write(&config, held).unwrap();
+            }
+        }
+        // Mistral Large 4's draft (dense MLA layers).
+        let mla = dir.join("dspark-mla.gguf");
+        tiny::write_mla_draft_stub(&mla, 16).unwrap();
+        let h = crate::gguf::header(&mla).unwrap();
+        assert_eq!(Steps::of_draft(&h), Some(Cpu));
+        assert_eq!(Steps::of_draft_config(&load_config(&mla).unwrap()), Some(Cpu));
+        // A model that cannot be read, and a file that is no draft.
+        assert_eq!(Steps::of_model(&dir.join("none")), None);
+        assert_eq!(Decodes::PLAIN.for_model(&dir.join("none")), Decodes::PLAIN);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Where a run decodes decides which drafts it uses unasked: none on a discrete CUDA card
     /// (plain decoding preferred), Inkling-2's only where the passes run on a device that
     /// verifies cheaply (not a unified-memory CUDA device either).
@@ -4791,10 +4979,10 @@ mod tests {
         assert!(Decodes::CPU.drafts() && Decodes::DEVICE.drafts() && Decodes::STEPS.drafts() && !Decodes::PLAIN.drafts());
         // A family that decodes on the CPU whatever the device keeps its default draft on a
         // device that prefers plain decoding.
-        for on in [Decodes::CPU, Decodes::DEVICE, Decodes::PLAIN] {
-            assert_eq!(on.of(true), Decodes::CPU);
-            assert_eq!(on.of(false), on);
-            assert!(on.of(true).drafts());
+        for on in [Decodes::CPU, Decodes::DEVICE, Decodes::STEPS, Decodes::PLAIN] {
+            assert_eq!(on.at(Steps::Cpu), Decodes::CPU);
+            assert_eq!(on.at(Steps::Device), on);
+            assert!(on.at(Steps::Cpu).drafts());
         }
         for (by, cpu, device, steps) in [
             (ByDefault::No, false, false, false),

@@ -2792,7 +2792,8 @@ impl Engine {
                     model.streamed_bytes(),
                 );
                 // DSpark: the given draft, `auto` for the one beside a GGUF model (also the
-                // default when `dspark::BY_DEFAULT`), `none` for none.
+                // default when `dspark::BY_DEFAULT`, on any device: the steps run on the CPU,
+                // `dspark::Steps`), `none` for none.
                 let dspark = match (opts.draft.as_deref(), &draft_dir) {
                     (Some("auto"), _) => Some(resolve_auto_draft(&dir, opts.cache_dir.as_deref())?),
                     (_, Some(d)) => Some(d.clone()),
@@ -2875,9 +2876,8 @@ impl Engine {
                     // (Not where most of the streamed experts come from storage and decoding
                     // runs on the GPU: there a verification pass costs a plain step per token.)
                     (None, None) if crate::dspark::BY_DEFAULT && c.ernie.is_none() => {
-                        // (V4 decodes on the CPU whatever the device: `deepseek4::draft_decodes`.)
-                        let on = crate::deepseek4::draft_decodes(c, crate::dspark::Decodes::here());
-                        let found = crate::dspark::default_draft_on(&dir, opts.fast_verify, on);
+                        // (V4 decodes on the CPU whatever the device: `dspark::Steps`.)
+                        let found = crate::dspark::default_draft_for(&dir, opts.fast_verify);
                         let (pays, share) = ds4_default_draft_pays(model, streamer.as_deref());
                         if found.is_some() && !pays {
                             eprintln!(

@@ -431,7 +431,8 @@ fn gguf_mmproj(list: &Listing, name: &str, present: &[String], mmproj: &crate::p
 /// [`Fetch::DefaultOn`](crate::dspark::Fetch::DefaultOn) unless the load uses that draft by
 /// default where it decodes ([`crate::dspark::Decodes`]: by the names,
 /// [`crate::dspark::default_by_name`], else by the draft's own metadata,
-/// [`draft_default_by_header`]; never where plain decoding is preferred, and Inkling-2's
+/// [`draft_steps_by_header`]; not where plain decoding is preferred, unless the model's
+/// steps run on the CPU with any backend ([`crate::dspark::Steps`]), and Inkling-2's
 /// drafter only where the passes run on a device that verifies cheaply); when the
 /// repository has none there (a draft in a folder of its own, as unsloth's `dspark/`, is not
 /// found by the model either); or when the folder holds another draft file already. A listed
@@ -479,13 +480,20 @@ fn gguf_draft(repo: &str, list: &Listing, dir: &Path, name: &str, draft: crate::
     let Some(on) = draft.decodes() else {
         return Some(pick);
     };
-    let default = || crate::dspark::default_by_name(repo, &dir.join(name), &pick, on) || draft_default_by_header(repo, list, dir, &pick);
-    (on.drafts() && default()).then_some(pick)
+    // (Where the model's steps run decides with it, `dspark::Steps`, the load's own table: by
+    // the names, else by the draft's metadata. A family whose steps run on the CPU with any
+    // backend brings its draft where plain decoding is preferred too.)
+    let default = crate::dspark::default_by_name(repo, &dir.join(name), &pick, on)
+        || draft_steps_by_header(repo, list, dir, &pick).is_some_and(|steps| on.at(steps).drafts());
+    default.then_some(pick)
 }
 
 /// In a repository's cache folder: what the headers of its draft files said
-/// ([`draft_default_by_header`]), a line per file (`size`, `name`, `default` or `other`,
-/// tab-separated). Not a file of the repository ([`cached_listing`] leaves it out).
+/// ([`draft_steps_by_header`]), a line per file (`size`, `name`, then `cpu` or `device` for a
+/// draft its model uses by default, by where that model's steps run, or `other`;
+/// tab-separated). Not a file of the repository ([`cached_listing`] leaves it out). (A line
+/// saying `default` is of a version that did not tell the two apart: the header is read
+/// again and the line replaced.)
 const DRAFT_NOTES: &str = ".oxinfer-drafts";
 
 /// How much of a draft file's start is read for its metadata: the keys that tell the draft's
@@ -493,37 +501,37 @@ const DRAFT_NOTES: &str = ".oxinfer-drafts";
 const DRAFT_HEAD: u64 = 1 << 20;
 
 /// Whether the listed draft file `pick` of `repo` (cached in `dir`) is one its model uses by
-/// default, told from the draft's own GGUF metadata ([`crate::dspark::default_by_header`]):
-/// a Mistral Large 4 or DeepSeek V4 / V4.1 draft under any name, as a fine-tune's repository
-/// may give it. The metadata is the file's in the cache when it is whole there; else the
-/// file's first megabyte is asked of the hub once, and the answer kept in the cache folder
-/// ([`DRAFT_NOTES`]) for the later loads. False when it cannot be told (no answer in time, a
-/// file that is not a GGUF draft): the model then loads without it, and `draft=auto` fetches
-/// it whatever its kind.
-fn draft_default_by_header(repo: &str, list: &Listing, dir: &Path, pick: &str) -> bool {
-    let Some((size, src)) = list.get(pick) else { return false };
+/// default, told from the draft's own GGUF metadata, and then where that model's decode steps
+/// run ([`crate::dspark::Steps::of_draft`]): a Mistral Large 4 or DeepSeek V4 / V4.1 draft
+/// under any name, as a fine-tune's repository may give it. The metadata is the file's in the
+/// cache when it is whole there; else the file's first megabyte is asked of the hub once, and
+/// the answer kept in the cache folder ([`DRAFT_NOTES`]) for the later loads. None when it is
+/// no such draft or cannot be told (no answer in time, a file that is not a GGUF draft): the
+/// model then loads without it, and `draft=auto` fetches it whatever its kind.
+fn draft_steps_by_header(repo: &str, list: &Listing, dir: &Path, pick: &str) -> Option<crate::dspark::Steps> {
+    use crate::dspark::Steps;
+    let (size, src) = list.get(pick)?;
     let at = dir.join(pick);
     if std::fs::metadata(&at).is_ok_and(|m| m.len() > 0 && size.is_none_or(|s| s == m.len())) {
-        return crate::gguf::read_header(&at).is_ok_and(|h| crate::dspark::default_by_header(&h));
+        return crate::gguf::read_header(&at).ok().and_then(|h| Steps::of_draft(&h));
     }
     let key = format!("{}\t{pick}\t", size.unwrap_or(0));
     let notes = dir.join(DRAFT_NOTES);
     let known = std::fs::read_to_string(&notes).unwrap_or_default();
-    if let Some(v) = known.lines().find_map(|l| l.strip_prefix(&key)) {
-        return v == "default";
+    match known.lines().find_map(|l| l.strip_prefix(&key)) {
+        Some("cpu") => return Some(Steps::Cpu),
+        Some("device") => return Some(Steps::Device),
+        Some("other") => return None,
+        _ => {}
     }
     let head = match src {
         Source::Inline(b) => b.clone(),
-        Source::Cached => return false,
-        Source::Url(u, _) => match fetch_head(&format!("{repo}/{pick}"), u, DRAFT_HEAD) {
-            Ok(b) => b,
-            Err(_) => return false,
-        },
+        Source::Cached => return None,
+        Source::Url(u, _) => fetch_head(&format!("{repo}/{pick}"), u, DRAFT_HEAD).ok()?,
     };
-    let Ok((h, whole)) = crate::gguf::parse_meta_prefix(&head) else {
-        return false;
-    };
-    let default = crate::dspark::default_by_header(&h);
+    let (h, whole) = crate::gguf::parse_meta_prefix(&head).ok()?;
+    let steps = Steps::of_draft(&h);
+    let default = steps.is_some();
     // Not told yet: a draft's own keys may lie past what was read (never seen so far).
     let told = default || whole || !matches!(h.arch(), "dflash" | "dspark") || h.meta.keys().any(|k| k.starts_with("tokenizer."));
     if told && matches!(src, Source::Url(..)) && std::fs::create_dir_all(dir).is_ok() {
@@ -531,13 +539,22 @@ fn draft_default_by_header(repo: &str, list: &Listing, dir: &Path, pick: &str) -
         // then, and the file replaced whole (a reader never sees part of a line).
         if let Ok(_held) = lock::hold(dir, DRAFT_NOTES, &mut |_| {}) {
             let known = std::fs::read_to_string(&notes).unwrap_or_default();
-            if !known.lines().any(|l| l.starts_with(&key)) {
-                let line = format!("{key}{}\n", if default { "default" } else { "other" });
-                let _ = lock::write_atomic(dir, DRAFT_NOTES, (known + &line).as_bytes());
+            let said = |l: &str| l.strip_prefix(&key).is_some_and(|v| v != "default");
+            if !known.lines().any(said) {
+                let mut kept: String = known.lines().filter(|l| !l.starts_with(&key)).map(|l| format!("{l}\n")).collect();
+                kept += &format!(
+                    "{key}{}\n",
+                    match steps {
+                        Some(Steps::Cpu) => "cpu",
+                        Some(Steps::Device) => "device",
+                        None => "other",
+                    }
+                );
+                let _ = lock::write_atomic(dir, DRAFT_NOTES, kept.as_bytes());
             }
         }
     }
-    default
+    steps
 }
 
 /// The first `n` bytes of the file at `url` (`what` names it in errors), within the time a
@@ -2811,8 +2828,21 @@ mod tests {
                     Some(format!("dspark-{m}-Q8_0.gguf")),
                     "{repo}:{q}"
                 );
-                assert_eq!(draft_of(repo, &names, q, ON_PLAIN), None, "{repo}:{q}");
+                // Where plain decoding is preferred: Mistral Large 4's steps run on the CPU
+                // with any backend, so its draft comes there too; V4.1 follows the device.
+                let plain = repo.contains("Mistral").then(|| format!("dspark-{m}-Q8_0.gguf"));
+                assert_eq!(draft_of(repo, &names, q, ON_PLAIN), plain, "{repo}:{q}");
             }
+        }
+        // A DeepSeek V4 repository with its draft at the top level (none publishes one yet):
+        // as Mistral Large 4.
+        let names = with(split("UD-IQ1_S/DeepSeek-V4-Flash-UD-IQ1_S", 3), &["dspark-DeepSeek-V4-Flash.gguf"]);
+        for on in [ON_CPU, ON_DEVICE, ON_STEPS, ON_PLAIN] {
+            assert_eq!(
+                draft_of("unsloth/DeepSeek-V4-Flash-GGUF", &names, "UD-IQ1_S", on),
+                Some("dspark-DeepSeek-V4-Flash.gguf".to_string()),
+                "{on:?}"
+            );
         }
 
         // unsloth's Inkling-2 Mini: models and two drafts at the top level. The model has a
@@ -3051,6 +3081,81 @@ mod tests {
         assert_eq!(gguf_draft(repo, &cached, &dir, parts[0], ON_CPU), None);
         fetch_gguf(repo, "AD-X", &dir, &cached, &none, ON_CPU).unwrap();
         assert_eq!(files(&dir), parts);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A family whose decode steps run on the CPU with any backend ([`crate::dspark::Steps`]:
+    /// Mistral Large 4, DeepSeek V4) brings its default draft where plain decoding is
+    /// preferred too (a discrete CUDA card), told by the repository's name or, under names
+    /// that say nothing, by the draft's own metadata; DeepSeek V4.1 follows the device. And
+    /// what each fetch brought is what the load then uses there
+    /// ([`crate::dspark::default_draft_on`]): the two read one table, so neither a draft that
+    /// is fetched and left unused nor one that is used only when it happens to be on disk.
+    #[test]
+    fn cpu_families_fetch_their_draft_on_a_plain_device() {
+        use crate::deepseek4::tiny;
+        use crate::dspark::{Decodes, Fetch};
+        let root = std::env::temp_dir().join(format!("oxinfer-draft-steps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let made = |name: &str, write: &dyn Fn(&Path)| -> Vec<u8> {
+            let p = root.join(name);
+            write(&p);
+            std::fs::read(&p).unwrap()
+        };
+        let v4 = crate::config::DeepSeek4Config::from_json(tiny::v4_json(serde_json::json!({}))).unwrap();
+        let v41 = crate::config::DeepSeek4Config::from_json(tiny::v41_json(serde_json::json!({}))).unwrap();
+        let v4 = made("v4.gguf", &|p| tiny::write_draft(p, &v4, 3, 5).unwrap());
+        let v41 = made("v41.gguf", &|p| tiny::write_draft(p, &v41, 3, 5).unwrap());
+        let mla = made("mla.gguf", &|p| tiny::write_mla_draft_stub(p, 16).unwrap());
+        let file = |b: &[u8]| (Some(b.len() as u64), Source::Inline(b.to_vec()));
+        let model = b"GGUF\x03\0\0\0";
+        let none = crate::pixtral::Mmproj::None;
+        let draft = "dspark-Tiny-Q8_0.gguf";
+        for (repo, bytes, cpu) in [
+            // By the repository's name.
+            ("org/DeepSeek-V4-Tiny-GGUF", &v4, true),
+            ("org/Mistral-Large-4-Tiny-GGUF", &mla, true),
+            ("org/DeepSeek-V4.1-Tiny-GGUF", &v41, false),
+            // A fine-tune under another name: by the draft's metadata.
+            ("org/Fine-Tune-A-GGUF", &v4, true),
+            ("org/Fine-Tune-B-GGUF", &mla, true),
+            ("org/Fine-Tune-C-GGUF", &v41, false),
+        ] {
+            let list: Listing = [
+                ("Q4/Tiny-Q4-00001-of-00002.gguf", file(model)),
+                ("Q4/Tiny-Q4-00002-of-00002.gguf", file(model)),
+                (draft, file(bytes)),
+            ]
+            .into_iter()
+            .map(|(n, f)| (n.to_string(), f))
+            .collect();
+            for (tag, on) in [
+                ("cpu", Decodes::CPU),
+                ("device", Decodes::DEVICE),
+                ("steps", Decodes::STEPS),
+                ("plain", Decodes::PLAIN),
+            ] {
+                let what = format!("{repo} on {tag}");
+                let dir = root.join(format!("{}-{tag}", repo.replace('/', "--")));
+                let m = fetch_gguf(repo, "Q4", &dir, &list, &none, Fetch::DefaultOn(on)).unwrap();
+                let want = on.drafts() || cpu;
+                assert_eq!(dir.join(draft).is_file(), want, "{what}: fetched");
+                assert_eq!(
+                    crate::dspark::default_draft_on(&m, true, on),
+                    want.then(|| dir.join(draft)),
+                    "{what}: used"
+                );
+                // Asked for, it comes anywhere; the load's own rule does not move.
+                fetch_gguf(repo, "Q4", &dir, &list, &none, Fetch::Any).unwrap();
+                assert!(dir.join(draft).is_file(), "{what}");
+                assert_eq!(
+                    crate::dspark::default_draft_on(&m, true, on).is_some(),
+                    want,
+                    "{what}: used once there"
+                );
+            }
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
