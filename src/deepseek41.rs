@@ -441,7 +441,7 @@ fn engram(m: &DeepSeek4Model, e: &Engram, hist: &[i32], start: usize, t: usize, 
     drop(ph);
     let mut kv = vec![0f32; t * (n + 1) * h];
     let ph = prof::phase(11, "engram proj");
-    linear(&e.wkv, (n + 1) * h, cols * ed, &emb, t, &mut kv);
+    gpu_exact(128, || linear(&e.wkv, (n + 1) * h, cols * ed, &emb, t, &mut kv));
     drop(ph);
     let eps = c.rms_norm_eps as f32;
     for_chunks(x, n * h, t > 1, |ti, xr| {
@@ -633,12 +633,12 @@ fn attn(
             jobs.push((&ix.proj, ni, &mut iw[..]));
         }
         let _p = prof::phase(2, "attn in-proj");
-        linear_multi(&mut jobs, h, xa, t);
+        gpu_exact(1, || linear_multi(&mut jobs, h, xa, t));
     }
     rmsnorm_f32w_rows_inplace(&mut qa, ql, &a.q_norm, eps);
     let mut q = vec![0f32; t * nh * hd];
     let ph = prof::phase(3, "wq_b");
-    linear(&a.wq_b, nh * hd, ql, &qa, t, &mut q);
+    gpu_exact(2, || linear(&a.wq_b, nh * hd, ql, &qa, t, &mut q));
     drop(ph);
     let half = cos.len() / t;
     for_chunks(&mut q, hd, t * nh > 64, |i, qh| {
@@ -693,7 +693,7 @@ fn attn(
                 && let Some(wk) = &ix.wk
             {
                 let mut ik = vec![0f32; g * di];
-                linear(wk, di, hd, &lat, g, &mut ik);
+                gpu_exact(4, || linear(wk, di, hd, &lat, g, &mut ik));
                 norm_rope_rows(&mut ik, di, Some(&ix.k_norm), eps, &gc, &gs);
                 let is = st.idx.as_mut().unwrap();
                 is.keys.extend_from_slice(&ik);
@@ -724,7 +724,7 @@ fn attn(
         if choose {
             let is = states[src].idx.as_ref().unwrap();
             let mut iq = vec![0f32; t * ni * di];
-            linear(&ix.wq, ni * di, ql, &qa, t, &mut iq);
+            gpu_exact(4, || linear(&ix.wq, ni * di, ql, &qa, t, &mut iq));
             for_chunks(&mut iq, di, t * ni > 64, |i, qh| {
                 let ti = i / ni;
                 rope_tail(qh, &cos[ti * half..(ti + 1) * half], &sin[ti * half..(ti + 1) * half], false);
@@ -765,7 +765,7 @@ fn attn(
     };
     drop(ph);
     let ph = prof::phase(6, "attend");
-    attend(c, &a.sink, &q, &states[l], comp, sel, r, t, start, &mut att);
+    gpu_exact(8, || attend(c, &a.sink, &q, &states[l], comp, sel, r, t, start, &mut att));
     drop(ph);
     // Undo the rotation of the values' tails at each query's position.
     for_chunks(&mut att, hd, t * nh > 64, |i, oh| {
@@ -773,7 +773,7 @@ fn attn(
         rope_tail(oh, &cos[ti * half..(ti + 1) * half], &sin[ti * half..(ti + 1) * half], true);
     });
     let _p = prof::phase(7, "attn out-proj");
-    grouped_out(c, a, &att, t, None, out);
+    gpu_exact(16, || grouped_out(c, a, &att, t, None, out));
 }
 
 /// The DeepSeek-naming name and PyTorch-order shape of a `deepseek41` GGUF tensor (`ne`: ggml's

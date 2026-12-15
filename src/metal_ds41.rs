@@ -1664,8 +1664,7 @@ impl Plan {
         capture: Option<(&[usize], &mut [f32])>,
     ) -> bool {
         let _g = self.lock.lock().unwrap();
-        let t0 = Instant::now();
-        let (h, n, nt, s0) = (self.h, self.n, inp.nt, inp.t0);
+        let (nt, s0) = (inp.nt, inp.t0);
         if nt == 0 || s0 + nt > TMAX || (nt > 1 && !self.multi) || (matches!(inp.src, PassSrc::Tokens(_)) && self.emb.is_none()) {
             return false;
         }
@@ -1676,6 +1675,61 @@ impl Plan {
         if st.reserve(inp.pos + nt).is_none() {
             return false;
         }
+        self.pass_locked(st, None, inp, hook, out, hidden_only, capture)
+    }
+
+    /// A batched step: one token of each of `sts.len()` sessions as one pass, slot `i` the
+    /// token `i` of `inp` (whose `nt` is their count, `t0` 0 and `pos` unused) at position
+    /// `pos[i]` on the device state `sts[i]`. The matvecs read the weights once for all of
+    /// them (the exact multi-token kernels), everything else runs per token on the one-token
+    /// kernels with its own session's caches, and the experts the tokens miss are read
+    /// together: each row is its session's one-token step, bit for bit. Writes to `out` the
+    /// logits (or the hidden state) per token. False when the device failed, or cannot take it.
+    pub(crate) fn pass_each(
+        &self,
+        sts: &mut [&mut State],
+        pos: &[usize],
+        inp: &PassIn,
+        hook: Option<&crate::stream::StreamHook>,
+        out: &mut [f32],
+        hidden_only: bool,
+    ) -> bool {
+        let _g = self.lock.lock().unwrap();
+        let nt = inp.nt;
+        if nt == 0
+            || nt != sts.len()
+            || nt != pos.len()
+            || inp.t0 != 0
+            || nt > TMAX
+            || (nt > 1 && !self.multi)
+            || (matches!(inp.src, PassSrc::Tokens(_)) && self.emb.is_none())
+        {
+            return false;
+        }
+        for (st, &p) in sts.iter_mut().zip(pos) {
+            if st.reserve(p + 1).is_none() {
+                return false;
+            }
+        }
+        let rows: Vec<(&State, usize)> = sts.iter().map(|s| &**s).zip(pos.iter().copied()).collect();
+        self.pass_locked(rows[0].0, Some(&rows), inp, hook, out, hidden_only, None)
+    }
+
+    /// [`Self::pass`] and [`Self::pass_each`] (`each`: its sessions) with the step lock held
+    /// and the states grown.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_locked(
+        &self,
+        st: &State,
+        each: Option<&[(&State, usize)]>,
+        inp: &PassIn,
+        hook: Option<&crate::stream::StreamHook>,
+        out: &mut [f32],
+        hidden_only: bool,
+        capture: Option<(&[usize], &mut [f32])>,
+    ) -> bool {
+        let t0 = Instant::now();
+        let (h, n, nt, s0) = (self.h, self.n, inp.nt, inp.t0);
         let mut wraps = self.wraps.lock().unwrap();
         if !self.sync_wraps(&mut wraps, hook, &[]) {
             return false;
@@ -1698,10 +1752,11 @@ impl Plan {
             self.write_inputs(j, &inp.cs[i * six..(i + 1) * six], (ne > 0).then(|| &inp.eng[i * ne..(i + 1) * ne]));
         }
         let g = Geo {
-            pos: inp.pos,
+            pos: each.map_or(inp.pos, |rows| rows[0].1),
             nt,
             s0,
             src: matches!(inp.src, PassSrc::Tokens(_)).then_some(s0),
+            each,
         };
         let want = if hidden_only { Want::Hidden } else { Want::Logits };
         let mut sx = Stats::default();
@@ -1742,8 +1797,12 @@ impl Plan {
         if trace() {
             eprintln!(
                 "[ds41 gpu step {}{}: {} distinct experts, {:.2} ms, gpu {:.2} ms, {} pass(es), {} misses, {} predicted ({:.0} MB read ahead), wraps {:.2} ms, expert io {:.2} ms, cache bookkeeping {:.2} ms]",
-                inp.pos,
-                if nt > 1 { format!(" (+{} tokens)", nt - 1) } else { String::new() },
+                g.pos,
+                match (each, nt) {
+                    (Some(_), _) => format!(" ({nt} sessions)"),
+                    (None, 1) => String::new(),
+                    (None, _) => format!(" (+{} tokens)", nt - 1),
+                },
                 self.used(s0, nt).iter().map(|(_, v)| v.len()).sum::<usize>(),
                 t0.elapsed().as_secs_f64() * 1e3,
                 sx.gpu * 1e3,
@@ -1786,7 +1845,7 @@ impl Plan {
     fn drive(
         &self,
         st: &State,
-        g: Geo,
+        g: Geo<'_>,
         mut from: usize,
         upto: Option<usize>,
         mut miss: Vec<u32>,
@@ -2087,7 +2146,7 @@ impl Plan {
 
     /// Encodes and runs layers `from..upto` of a pass (and its head when `upto` is the last
     /// layer). Returns (ok, GPU seconds).
-    fn run(&self, st: &State, g: Geo, from: usize, upto: usize, want: Want, while_busy: &mut dyn FnMut()) -> (bool, f64) {
+    fn run(&self, st: &State, g: Geo<'_>, from: usize, upto: usize, want: Want, while_busy: &mut dyn FnMut()) -> (bool, f64) {
         let be = self.be;
         let prof = profile();
         let pool = unsafe { (be.sels.pool_push)() };
@@ -2155,7 +2214,7 @@ impl Plan {
     /// input rows embedded first when `from` is 0 and the pass takes token ids). With `cuts`, a
     /// few command buffers (the GPU starts on the first ones while the rest is encoded).
     #[allow(clippy::too_many_arguments)]
-    fn encode(&self, rec: &mut Rec, st: &State, g: Geo, from: usize, upto: usize, want: Want, cuts: bool) {
+    fn encode(&self, rec: &mut Rec, st: &State, g: Geo<'_>, from: usize, upto: usize, want: Want, cuts: bool) {
         let nl = self.layers.len();
         if from == 0
             && let (Some(src), Some(em)) = (g.src, self.emb)
@@ -2318,15 +2377,16 @@ impl Plan {
         self.d(e, P_NR, (rows, 1), 256);
     }
 
-    fn encode_layer(&self, r: &mut Rec, st: &State, l: usize, g: Geo) {
+    fn encode_layer(&self, r: &mut Rec, st: &State, l: usize, g: Geo<'_>) {
         let lp = &self.layers[l];
         let (a, c) = (self.arena, self.consts);
         let (h, n, nh, k) = (self.h, self.n, self.nh, self.k);
         let o = &self.off;
         let nt = g.nt;
         let toks = g.s0..g.s0 + nt;
-        // Position of slot j.
-        let ps = |j: usize| g.pos + j - g.s0;
+        // Position of slot j, and its device state.
+        let ps = |j: usize| g.at(j);
+        let sj = |j: usize| g.st(st, j);
         // Rotary tables of slot j: 0 main at its position, 1 compressed at it, 2 compressed at
         // the position before.
         let cs = |j: usize, table: usize| o.cs.t(j) + table * 2 * self.half * 4;
@@ -2380,13 +2440,14 @@ impl Plan {
             self.mvn(&e, &lp.wq_a, None, None, nt, xa, self.rows(o.qa, g.s0), MvMode::Store, (a, 0));
             self.mvn(&e, &lp.wkv, None, None, nt, xa, self.rows(o.kvr, g.s0), MvMode::Store, (a, 0));
             if let Some(s) = src {
-                // The rows into the pooling slots (runs of consecutive slots).
-                let pend = st.pend[s];
+                // The rows into the pooling slots (runs of consecutive slots; a session each
+                // in a batched step, on the one-token kernels).
                 let slots = pend_slots(rate);
                 let mut j = g.s0;
                 while j < g.s0 + nt {
+                    let pend = sj(j).pend[s];
                     let q = ps(j) % slots;
-                    let run = (slots - q).min(g.s0 + nt - j);
+                    let run = if g.each.is_some() { 1 } else { (slots - q).min(g.s0 + nt - j) };
                     let xj = (a, o.xa.t(j), o.xa.n);
                     if let Some(w) = &lp.comp_wkv {
                         self.mvn(&e, w, None, None, run, xj, (pend, q * HD * 4, HD), MvMode::Store, (a, 0));
@@ -2411,7 +2472,7 @@ impl Plan {
                 self.norm_rope(
                     &e,
                     (a, o.kvr.t(j)),
-                    (st.ring, ring_row),
+                    (sj(j).ring, ring_row),
                     HD,
                     1,
                     true,
@@ -2422,8 +2483,8 @@ impl Plan {
                     let s = src.unwrap();
                     let slots = pend_slots(rate);
                     let first = (ps(j) + 1 - rate) % slots;
-                    e.buf(st.pend[s], first * HD * 4, 0);
-                    e.buf(st.pend[s], (slots + first) * HD * 4, 1);
+                    e.buf(sj(j).pend[s], first * HD * 4, 0);
+                    e.buf(sj(j).pend[s], (slots + first) * HD * 4, 1);
                     e.buf(c, lp.c_comp_norm, 2);
                     e.buf(a, o.lat.t(j), 3);
                     e.bytes(
@@ -2466,7 +2527,7 @@ impl Plan {
                 self.norm_rope(
                     &e,
                     (a, o.lat.t(j)),
-                    (st.comp[s].0, row * HD * 4),
+                    (sj(j).comp[s].0, row * HD * 4),
                     HD,
                     1,
                     false,
@@ -2499,7 +2560,7 @@ impl Plan {
                 self.norm_rope(
                     &e,
                     (a, o.ik.t(j)),
-                    (st.comp[s].1, row * DI * 4),
+                    (sj(j).comp[s].1, row * DI * 4),
                     DI,
                     1,
                     true,
@@ -2515,7 +2576,7 @@ impl Plan {
         if !choosers.is_empty() {
             let ks = self.layers[lp.kv_src.unwrap()].src.unwrap();
             let isrc = lp.isrc.unwrap();
-            let cap4 = st.cap * 4;
+            let cap4 = |j: usize| sj(j).cap * 4;
             let nv = |j: usize| (ps(j) + 1) / rate;
             let cand = |j: usize| self.cand.filter(|&(cl, tb, bs)| cl < l && nv(j).div_ceil(bs) > tb);
             let makes = |j: usize| self.cand.filter(|&(cl, tb, bs)| cl == l && nv(j).div_ceil(bs) > tb);
@@ -2524,10 +2585,10 @@ impl Plan {
             for &j in &choosers {
                 e.buf(a, o.iq.t(j), 0);
                 e.buf(a, o.iw.t(j), 1);
-                e.buf(st.comp[ks].1, 0, 2);
+                e.buf(sj(j).comp[ks].1, 0, 2);
                 e.buf(a, cs(j, tq), 3);
-                e.buf(st.mask, j * cap4, 4);
-                e.buf(st.scores, j * cap4, 5);
+                e.buf(sj(j).mask, j * cap4(j), 4);
+                e.buf(sj(j).scores, j * cap4(j), 5);
                 e.bytes(
                     &IdxP {
                         nv: nv(j) as u32,
@@ -2544,7 +2605,7 @@ impl Plan {
             r.barrier("indexer");
             let e = r.e();
             for &j in &choosers {
-                e.buf(st.scores, j * cap4, 0);
+                e.buf(sj(j).scores, j * cap4(j), 0);
                 e.buf(a, o.isel.t(j) + isrc * self.topk * 4, 1);
                 e.bytes(
                     &TopkP {
@@ -2557,8 +2618,8 @@ impl Plan {
                 self.d(&e, P_TOPK, (1, 1), 1024);
                 if let Some((_, _, bs)) = makes(j) {
                     let nb = nv(j).div_ceil(bs);
-                    e.buf(st.scores, j * cap4, 0);
-                    e.buf(st.blk, j * cap4, 1);
+                    e.buf(sj(j).scores, j * cap4(j), 0);
+                    e.buf(sj(j).blk, j * cap4(j), 1);
                     e.bytes(
                         &BlkP {
                             nv: nv(j) as u32,
@@ -2576,7 +2637,7 @@ impl Plan {
                 let e = r.e();
                 for &j in choosers.iter().filter(|&&j| makes(j).is_some()) {
                     let (_, tb, bs) = makes(j).unwrap();
-                    e.buf(st.blk, j * cap4, 0);
+                    e.buf(sj(j).blk, j * cap4(j), 0);
                     e.buf(a, o.cand.t(j), 1);
                     e.bytes(
                         &TopkP {
@@ -2593,7 +2654,7 @@ impl Plan {
                 for &j in choosers.iter().filter(|&&j| makes(j).is_some()) {
                     let (_, tb, bs) = makes(j).unwrap();
                     e.buf(a, o.cand.t(j), 0);
-                    e.buf(st.mask, j * cap4, 1);
+                    e.buf(sj(j).mask, j * cap4(j), 1);
                     e.bytes(
                         &MaskP {
                             nb: nv(j).div_ceil(bs) as u32,
@@ -2619,11 +2680,11 @@ impl Plan {
                     let nvis = (p + 1) / srate;
                     // The choice of the last index source, when it chose.
                     match lp.sel_from.filter(|_| nvis > self.topk) {
-                        Some(is) => (st.comp[s].0, self.topk, 1u32, o.isel.t(j) + is * self.topk * 4),
-                        None => (st.comp[s].0, nvis, 0, o.isel.t(j)),
+                        Some(is) => (sj(j).comp[s].0, self.topk, 1u32, o.isel.t(j) + is * self.topk * 4),
+                        None => (sj(j).comp[s].0, nvis, 0, o.isel.t(j)),
                     }
                 }
-                None => (st.ring, 0, 0, o.isel.t(j)),
+                None => (sj(j).ring, 0, 0, o.isel.t(j)),
             };
             let splits = (nw + nc).div_ceil(CHUNK);
             let ap = AttnP {
@@ -2646,7 +2707,7 @@ impl Plan {
             for j in toks.clone() {
                 let (comp_buf, sel_off, ap) = attn(j);
                 e.buf(a, o.q.t(j), 0);
-                e.buf(st.ring, l * ring_r * HD * 4, 1);
+                e.buf(sj(j).ring, l * ring_r * HD * 4, 1);
                 e.buf(comp_buf, 0, 2);
                 e.buf(a, sel_off, 3);
                 e.buf(a, cs(j, tq), 4);
@@ -2814,7 +2875,7 @@ impl Plan {
     }
 
     /// The routed experts of layer `l`, token by token on the one-token kernels.
-    fn encode_experts(&self, r: &mut Rec, l: usize, g: Geo) {
+    fn encode_experts(&self, r: &mut Rec, l: usize, g: Geo<'_>) {
         let lp = &self.layers[l];
         let (a, o, h, k) = (self.arena, &self.off, self.h, self.k);
         let toks = g.s0..g.s0 + g.nt;
@@ -2886,7 +2947,7 @@ impl Plan {
         self.d(e, P_POST, (self.h.div_ceil(256), 1), 256);
     }
 
-    fn encode_head(&self, r: &mut Rec, g: Geo, want: Want) {
+    fn encode_head(&self, r: &mut Rec, g: Geo<'_>, want: Want) {
         let (a, o) = (self.arena, &self.off);
         let nl = self.layers.len();
         let toks = g.s0..g.s0 + g.nt;
@@ -2976,6 +3037,7 @@ impl Plan {
             nt: 1,
             s0: 0,
             src: self.emb.map(|_| 0),
+            each: None,
         };
         let (ok, _) = self.run(st, g, from, self.layers.len(), Want::Logits, &mut || {});
         assert!(ok);
@@ -3011,13 +3073,37 @@ pub(crate) struct PassIn<'s> {
 }
 
 /// The tokens a pass runs: their first position, count, first slot, and the slot of the first
-/// token id the device embeds (None: the host wrote the input rows).
+/// token id the device embeds (None: the host wrote the input rows). With `each`, the slots
+/// are one token of a session each (a batched step, [`Plan::pass_each`]): slot `s0 + i` runs
+/// at position `each[i].1` on the device state `each[i].0`, and `pos` is the first's.
 #[derive(Clone, Copy)]
-struct Geo {
+struct Geo<'a> {
     pos: usize,
     nt: usize,
     s0: usize,
     src: Option<usize>,
+    each: Option<&'a [(&'a State, usize)]>,
+}
+
+impl<'a> Geo<'a> {
+    /// The position of slot `j`.
+    fn at(&self, j: usize) -> usize {
+        match self.each {
+            Some(rows) => rows[j - self.s0].1,
+            None => self.pos + j - self.s0,
+        }
+    }
+
+    /// The device state of slot `j` (`one`: the pass's, when its slots are one session's).
+    fn st<'s>(&self, one: &'s State, j: usize) -> &'s State
+    where
+        'a: 's,
+    {
+        match self.each {
+            Some(rows) => rows[j - self.s0].0,
+            None => one,
+        }
+    }
 }
 
 /// What a pass ends with: the final-normed hidden states, the logits, or (greedy) the logits and
@@ -3103,6 +3189,7 @@ impl Chain<'_> {
             nt: 1,
             s0: j,
             src: Some(1 - j),
+            each: None,
         };
         p.misses(j, true);
         let pool = unsafe { (p.be.sels.pool_push)() };
@@ -3189,6 +3276,7 @@ impl Chain<'_> {
             nt: 1,
             s0: j,
             src: Some(1 - j),
+            each: None,
         };
         let mut sx = Stats::default();
         let t0 = Instant::now();

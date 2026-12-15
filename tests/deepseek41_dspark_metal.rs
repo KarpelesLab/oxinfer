@@ -3,7 +3,8 @@
 //! target features come from the GPU pass that verifies a round, so greedy decoding with the
 //! draft gives the tokens of plain greedy decoding on the device (chained passes); a verification
 //! pass has the logits of one-token steps bit for bit and the CPU's features; a decoder cut back
-//! to a checkpoint decodes as a fresh one.
+//! to a checkpoint decodes as a fresh one. And several sessions decoding at once (their steps
+//! batched on the device) each get the tokens they get alone.
 //!
 //! Its own test binary: it installs the process-wide GPU backend.
 
@@ -145,4 +146,66 @@ fn deepseek41_tiny_dspark_on_the_gpu() {
     let mut b = DsparkDecoder::new(&m, &d, options(3));
     drop(b.prefill(&ids[..c], 16));
     assert_eq!(run(&mut a, &next, 40), run(&mut b, &next, 40), "after the checkpoint");
+}
+
+/// Four conversations decoding at once on one model: their plain decode steps run as batched
+/// steps (`oxinfer::batch`, one pass on the device with a row a session), and each gets the
+/// tokens it gets alone (greedy passes chained on the device), prompts of different lengths.
+/// Where the decode plan declines, the steps run on the CPU one after the other and the same
+/// holds.
+#[test]
+fn deepseek41_tiny_concurrent_sessions_on_the_gpu() {
+    let plat = oxinfer::platform::detect();
+    let Ok(Some(_)) = oxinfer::gpu::init(&plat, oxinfer::platform::DevicePref::Auto) else {
+        eprintln!("[no GPU backend: skipped]");
+        return;
+    };
+    let over = serde_json::json!({
+        "hidden_size": 256, "num_attention_heads": 8, "head_dim": 512, "qk_rope_head_dim": 64,
+        "q_lora_rank": 64, "o_lora_rank": 64, "n_routed_experts": 8,
+        "moe_intermediate_size": 64, "index_n_heads": 32, "index_head_dim": 128,
+        "engram_head_dim": 16, "sliding_window": 4,
+    });
+    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-batch-metal-{}", std::process::id()));
+    let cfg = oxinfer::deepseek4::tiny::write_v41(&dir, over).unwrap();
+    let files = ModelFiles::open(&dir, true).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let (h, v) = (cfg.hidden_size, cfg.vocab_size);
+    let m = DeepSeek4Model::load(cfg, &files, Quant::Bf16).unwrap();
+    let n = 48;
+    let prompts: Vec<Vec<u32>> = (0..4).map(|k| toks(17 + 9 * k, k + 1, v)).collect();
+    let run = |ids: &[u32]| {
+        let mut s = m.new_session();
+        let hs = generate::prefill(&m, &mut s, ids, 16, &[]);
+        let first = m.logits(&hs[hs.len() - h..], 1);
+        let mut sp = Sampler::new(0.0, 0, 1.0, 1);
+        generate::decode(&m, &mut s, first, &mut sp, &[], n, &mut |_| Flow::Continue).tokens
+    };
+    let alone: Vec<Vec<u32>> = prompts.iter().map(|p| run(p)).collect();
+    let group = oxinfer::batch::Group::new(oxinfer::batch::BatchOptions::default());
+    let start = std::sync::Barrier::new(prompts.len());
+    let together: Vec<Vec<u32>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = prompts
+            .iter()
+            .map(|p| {
+                let (group, start, run) = (&group, &start, &run);
+                sc.spawn(move || {
+                    start.wait();
+                    let _member = oxinfer::batch::enter(group);
+                    run(p)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (k, (a, b)) in alone.iter().zip(&together).enumerate() {
+        assert_eq!(a.len(), n);
+        assert_eq!(a, b, "conversation {k}");
+    }
+    let st = group.stats();
+    eprintln!(
+        "[DeepSeek V4.1 tiny, 4 conversations at once: {} batched steps of {:.1} rows, each conversation's own tokens]",
+        st.batches,
+        st.rows as f64 / st.batches.max(1) as f64
+    );
 }

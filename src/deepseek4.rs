@@ -2210,7 +2210,7 @@ pub(crate) fn moe_forward(
         });
     } else if t >= 64 {
         // Prefill chunks: one f32 GEMM (a 2048-token chunk spent 37 ms per layer in dot products).
-        logits = crate::sd::ops::matmul_f32(&m.router.f32(), ne, h, x, t);
+        logits = gpu_exact(32, || crate::sd::ops::matmul_f32(&m.router.f32(), ne, h, x, t));
     } else {
         // (Short passes keep the one-token arithmetic: speculative verification reproduces
         // plain decoding.)
@@ -2240,7 +2240,7 @@ pub(crate) fn moe_forward(
         keep(&ids);
     }
     let _p = prof::phase(10, "experts");
-    m.experts.forward(x, t, h, &routes, y, need, hook, Some(&shared));
+    gpu_exact(64, || m.experts.forward(x, t, h, &routes, y, need, hook, Some(&shared)));
 }
 
 /// Debug (`OXINFER_DS4_ROUTE_TRACE=FILE`): appends a line per MoE block run on the CPU, for each
@@ -2281,6 +2281,33 @@ fn route_trace(c: &DeepSeek4Config, m: &Moe, logits: &[f32], routes: &[Vec<(usiz
     }
     let _ = writeln!(f);
     let _ = f.flush();
+}
+
+/// The products of a prompt's pass that run with exact operands on the GPU
+/// ([`crate::gpu::exact_here`]), as a mask: 1 the attention's input projections, 2 `wq_b`,
+/// 4 the indexer's projections, 8 attention itself, 16 the output projection, 32 the router's
+/// GEMM, 64 the experts, 128 the engram projection. `OXINFER_DS4_GPU_EXACT` (a number) says
+/// which; the default is [`GPU_EXACT`].
+pub(crate) fn gpu_exact_mask() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("OXINFER_DS4_GPU_EXACT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(GPU_EXACT)
+    })
+}
+
+/// The default of [`gpu_exact_mask`].
+pub(crate) const GPU_EXACT: u32 = 0;
+
+/// Runs `f`, with exact GPU products when `bit` is in [`gpu_exact_mask`].
+pub(crate) fn gpu_exact<R>(bit: u32, f: impl FnOnce() -> R) -> R {
+    if gpu_exact_mask() & bit != 0 {
+        crate::gpu::exact_here(f)
+    } else {
+        f()
+    }
 }
 
 /// The DSpark draft of DeepSeek V4 (the `mtp.*` stages of deepseek-ai/DeepSeek-V4-Flash-DSpark)
@@ -2569,6 +2596,31 @@ impl crate::generate::TextLm for DeepSeek4Model<'_> {
         let _ = (sess, first, max, on);
         None
     }
+    /// V4.1 on Metal runs the sessions' tokens as one pass, each row its session's one-token
+    /// step bit for bit (`v41::gpu::batch`); elsewhere, and for more sessions than the pass
+    /// takes, one after the other.
+    fn forward_batch(&self, sess: &mut [&mut DeepSeek4Session], tokens: &[u32]) -> Vec<Vec<f32>> {
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        if self.cfg.v41
+            && v41::gpu::wanted()
+            && batch_rows()
+            && let Some(rows) = v41::gpu::batch(self, sess, tokens)
+        {
+            return rows;
+        }
+        sess.iter_mut()
+            .zip(tokens)
+            .map(|(s, &t)| DeepSeek4Model::forward(self, s, &[t]))
+            .collect()
+    }
+}
+
+/// Whether concurrent sessions' decode steps run as one pass where the device has one
+/// (`OXINFER_DS41_BATCH=0`: one after the other, for comparisons).
+#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+fn batch_rows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_DS41_BATCH").map_or(true, |v| v != "0"))
 }
 
 /// Runtime interventions (`crate::intervene`): the residual points around every layer on the

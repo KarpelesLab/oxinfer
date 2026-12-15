@@ -478,6 +478,98 @@ pub(crate) fn pass_on(
     Some(out)
 }
 
+/// A batched step on the GPU (see [`crate::generate::TextLm::forward_batch`]): `tokens[i]`
+/// appended to `sess[i]`, the logits after each, every row its session's one-token [`step`] bit
+/// for bit ([`md::Plan::pass_each`]). The dense weights are read once for all rows, and the
+/// experts the rows miss are read together. None (nothing changed) when the GPU cannot take
+/// it (more than [`md::TMAX`] sessions, an intervention, a plan without the multi-token
+/// kernels); the caller then runs the sessions one after the other.
+pub(crate) fn batch(m: &DeepSeek4Model, sess: &mut [&mut DeepSeek4Session], tokens: &[u32]) -> Option<Vec<Vec<f32>>> {
+    batch_on(m, sess, tokens, backend()?)
+}
+
+pub(crate) fn batch_on(
+    m: &DeepSeek4Model,
+    sess: &mut [&mut DeepSeek4Session],
+    tokens: &[u32],
+    be: &'static MetalBackend,
+) -> Option<Vec<Vec<f32>>> {
+    let nt = tokens.len();
+    if !m.cfg.v41 || nt < 2 || nt != sess.len() || nt > md::TMAX || sess.iter().any(|s| s.iv.active()) {
+        return None;
+    }
+    let p = plan(m, be)?;
+    if !p.multi() || !p.embeds() {
+        return None;
+    }
+    // (With the check on, one-token steps: each is compared with the CPU path there.)
+    if crate::gpu::decode::check() {
+        return None;
+    }
+    // Every session's device state, brought up to its position.
+    let mut sts: Vec<md::State> = Vec::with_capacity(nt);
+    let mut ok = true;
+    for s in sess.iter_mut() {
+        match take_state(p, s) {
+            Some(mut st) => {
+                ok &= sync(m, p, &mut st, s).is_some();
+                sts.push(st);
+            }
+            None => ok = false,
+        }
+        if !ok {
+            break;
+        }
+    }
+    let put_back = |sess: &mut [&mut DeepSeek4Session], sts: Vec<md::State>| {
+        for (s, st) in sess.iter_mut().zip(sts) {
+            s.gpu.0 = Some(Box::new(st));
+        }
+    };
+    if !ok {
+        put_back(sess, sts);
+        return None;
+    }
+    let pos: Vec<usize> = sess.iter().map(|s| s.pos).collect();
+    let (mut eng, mut cs) = (Vec::new(), Vec::new());
+    for (s, &t) in sess.iter_mut().zip(tokens) {
+        engram_rows(m, s, t, &mut eng);
+        angles(m, s.pos, &mut cs);
+    }
+    let v = m.cfg.vocab_size;
+    let mut out = vec![0f32; nt * v];
+    let inp = md::PassIn {
+        pos: pos[0],
+        nt,
+        t0: 0,
+        src: md::PassSrc::Tokens(tokens),
+        cs: &cs,
+        eng: &eng,
+    };
+    let done = {
+        let mut refs: Vec<&mut md::State> = sts.iter_mut().collect();
+        p.pass_each(&mut refs, &pos, &inp, m.stream.as_ref(), &mut out, false)
+    };
+    if !done {
+        if m.hash.is_some() {
+            for (s, &at) in sess.iter_mut().zip(&pos) {
+                s.eng.truncate(at);
+            }
+        }
+        put_back(sess, sts);
+        return None;
+    }
+    for ((s, mut st), &at) in sess.iter_mut().zip(sts).zip(&pos) {
+        to_host(m, p, &mut st, s, at)?;
+        s.pos += 1;
+        s.trim();
+        st.dev_pos = s.pos;
+        s.gpu_kept = s.pos;
+        s.gpu.0 = Some(Box::new(st));
+    }
+    Some(out.chunks(v).map(<[f32]>::to_vec).collect())
+}
+
 /// Greedy decoding chained on the device (see [`crate::generate::TextLm::decode_greedy`]): runs
 /// `first` and the argmax tokens after it, at most `max` passes, `on` getting each pass's token
 /// in order. A pass takes its input row from the argmax of the pass before on the device, its
@@ -908,6 +1000,83 @@ mod tests {
         }
     }
 
+    /// A batched step (one token of each of several sessions as one pass) gives every session
+    /// the logits of its own one-token step, bit for bit, and leaves it as that step would:
+    /// sessions at different positions (groups pooling at different phases, the indexer
+    /// choosing for some and not for others), a changing set of sessions, a rollback and a
+    /// CPU step of one of them in between.
+    #[test]
+    fn gpu_batch_matches_steps() {
+        let Some(be) = own_backend() else { return };
+        let files = tiny();
+        let m = DeepSeek4Model::load(super::super::tests::tiny_config(over()), &files, Quant::Bf16).unwrap();
+        assert!(plan(&m, be).unwrap().multi(), "the tiny model's matrices have multi-token kernels");
+        let v = m.cfg.vocab_size as u32;
+        let base = prefilled(&m);
+        // Four sessions, 0, 3, 6 and 9 steps in (and one of them from a longer prefill).
+        let mut alone: Vec<DeepSeek4Session> = (0..4u32)
+            .map(|k| {
+                let mut s = base.clone();
+                if k == 2 {
+                    m.forward(&mut s, &[1, 2, 3]);
+                }
+                let mut tok = k + 2;
+                for _ in 0..3 * k {
+                    pass_on(&m, &mut s, &[tok], false, None, be).unwrap();
+                    tok = (tok * 3 + 1) % v;
+                }
+                s
+            })
+            .collect();
+        let mut together = alone.clone();
+        assert!(batch_on(&m, &mut [], &[], be).is_none() && batch_on(&m, &mut [&mut base.clone()], &[1], be).is_none());
+        for round in 0..14u32 {
+            // Who decodes in this round: all four, or two or three of them.
+            let who: Vec<usize> = match round % 4 {
+                1 => vec![0, 2],
+                3 => vec![3, 1, 0],
+                _ => vec![0, 1, 2, 3],
+            };
+            let toks: Vec<u32> = who.iter().map(|&k| (round * 7 + k as u32 * 13 + 1) % v).collect();
+            let want: Vec<Vec<f32>> = who
+                .iter()
+                .zip(&toks)
+                .map(|(&k, &t)| pass_on(&m, &mut alone[k], &[t], false, None, be).unwrap())
+                .collect();
+            // (The sessions of this round, taken out in `who`'s order and put back.)
+            let mut taken: Vec<DeepSeek4Session> = who.iter().map(|&k| std::mem::replace(&mut together[k], m.new_session())).collect();
+            let got = {
+                let mut refs: Vec<&mut DeepSeek4Session> = taken.iter_mut().collect();
+                batch_on(&m, &mut refs, &toks, be).expect("the batched step did not run")
+            };
+            for (&k, s) in who.iter().zip(taken) {
+                together[k] = s;
+            }
+            for (i, &k) in who.iter().enumerate() {
+                assert_eq!(bits(&got[i]), bits(&want[i]), "round {round}, session {k}");
+                assert_eq!(together[k].pos, alone[k].pos);
+            }
+            if round == 5 {
+                // A rollback of two positions of one session.
+                for s in [&mut alone[1], &mut together[1]] {
+                    s.truncate(s.pos - 2);
+                }
+            }
+            if round == 8 {
+                // A CPU step of another: its device copies catch up before the next batch.
+                for s in [&mut alone[3], &mut together[3]] {
+                    forward(&m, s, &[9], &[], &[], &mut Vec::new());
+                }
+            }
+        }
+        // After the batches, each session goes on alone as the one that never was in one.
+        for k in 0..4 {
+            let a = pass_on(&m, &mut alone[k], &[4], false, None, be).unwrap();
+            let b = pass_on(&m, &mut together[k], &[4], false, None, be).unwrap();
+            assert_eq!(bits(&a), bits(&b), "session {k} after the batches");
+        }
+    }
+
     /// A pass that captures a DSpark draft's target features (the mean of the residual copies
     /// entering a layer, after its engram lookup): the logits of the same pass without them, bit
     /// for bit; the CPU path's features of the same tokens; a pass of several tokens the
@@ -1162,6 +1331,24 @@ mod tests {
         let la = pass_on(&m0, &mut a, &[7], false, None, be).unwrap();
         let lb = pass_on(&m, &mut b, &[7], false, None, be).unwrap();
         assert_eq!(bits(&la), bits(&lb), "after the chain");
+        // Batched steps of three sessions of the streamed model (their experts missing
+        // together) against the same sessions' steps in memory.
+        let mut alone = vec![a.clone(), prefilled(&m0), a.clone()];
+        pass_on(&m0, &mut alone[2], &[2], false, None, be).unwrap();
+        let mut together = alone.clone();
+        for round in 0..6u32 {
+            let toks: Vec<u32> = (0..3).map(|k| (round * 5 + k * 9 + 2) % v).collect();
+            let want: Vec<Vec<f32>> = alone
+                .iter_mut()
+                .zip(&toks)
+                .map(|(s, &t)| pass_on(&m0, s, &[t], false, None, be).unwrap())
+                .collect();
+            let mut refs: Vec<&mut DeepSeek4Session> = together.iter_mut().collect();
+            let got = batch_on(&m, &mut refs, &toks, be).expect("the streamed batched step did not run");
+            for k in 0..3 {
+                assert_eq!(bits(&got[k]), bits(&want[k]), "batched round {round}, session {k}");
+            }
+        }
         let st = s.stats();
         assert!(st.parts_cached < st.parts && st.bytes_read > 0, "nothing missed: {st:?}");
         m.set_stream(None);

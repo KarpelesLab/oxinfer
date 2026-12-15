@@ -3724,6 +3724,61 @@ fn web_load_names_a_listed_model() {
     std::fs::remove_dir_all(cache.parent().unwrap()).ok();
 }
 
+/// DeepSeek V4.1: four requests at once (their decode steps batched, `parallel=4`) each get the
+/// reply they get alone (`parallel=1`, one after the other), at temperature 0, with prompts of
+/// different lengths and prompt lookup on (its default) and off.
+#[test]
+fn deepseek41_concurrent_chats_match_alone() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-parallel-{}", std::process::id()));
+    oxinfer::deepseek4::tiny::write_chat(&dir, true, json!({})).unwrap();
+    let prompts: Vec<String> = (0..4)
+        .map(|i| format!("Request {i}. {} Tell me about it.", "The river and the lantern. ".repeat(6 * i + 1)))
+        .collect();
+    let replies = |s: &http::Running, model: &str, at_once: bool| -> Vec<Value> {
+        let addr = s.addr();
+        let model = model.to_string();
+        let ask = move |p: String| {
+            let req = json!({"model": model, "messages": [{"role": "user", "content": p}], "temperature": 0, "max_tokens": 40,
+                "return_token_ids": true});
+            let (st, body) = request(addr, "POST", "/v1/chat/completions", &req.to_string());
+            assert_eq!(st, 200, "{body}");
+            json_of(&body)["choices"][0]["token_ids"].clone()
+        };
+        if at_once {
+            let hs: Vec<_> = prompts
+                .iter()
+                .cloned()
+                .map(|p| {
+                    let ask = ask.clone();
+                    std::thread::spawn(move || ask(p))
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        } else {
+            prompts.iter().cloned().map(ask).collect()
+        }
+    };
+    let models = |parallel: usize| {
+        format!(
+            "model=ds={0},device=cpu,parallel={parallel}; model=plain={0},device=cpu,lookup=off,parallel={parallel}",
+            dir.display()
+        )
+    };
+    let s = serve(&models(4));
+    let together = [replies(&s, "ds", true), replies(&s, "plain", true)];
+    s.stop().unwrap();
+    let s = serve(&models(1));
+    let alone = [replies(&s, "ds", false), replies(&s, "plain", false)];
+    s.stop().unwrap();
+    for (which, (t, a)) in together.iter().zip(&alone).enumerate() {
+        for (i, (t, a)) in t.iter().zip(a).enumerate() {
+            assert!(a.as_array().is_some_and(|x| !x.is_empty()), "model {which}, request {i}: {a}");
+            assert_eq!(t, a, "model {which}, request {i}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Replaces `dir/adapter` with a new PEFT folder the way a trainer does: written beside it, then
 /// renamed into place.
 fn put_adapter(profile: &std::path::Path, seed: u64) {
