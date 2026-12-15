@@ -4207,6 +4207,14 @@ fn deepseek41_tool_round_with_reasoning_sent_back() {
         };
         // The forced call. In thinking mode the call comes after the reasoning, which a random
         // model closes when it happens to write `</think>`: the first seed with which it does.
+        // A seed gives the same reply every time on a machine (the rounds of prompt lookup
+        // take plain decoding's draws), and which seed closes first may differ on another one
+        // (its kernels round otherwise); the search does not hang on it: on the CPU this was
+        // written on 24 of the seeds 0 to 39 closed within the 600 tokens (the first one seed
+        // 5), a stop token cannot end the reasoning (the constraint masks them there), so all
+        // 64 failing takes 0.4^64. Without thinking the constraint decides every token: the
+        // same 123 tokens for each of 40 seeds. (Nothing in a request bounds the reasoning: a
+        // budget of reasoning tokens would make this one request.)
         let r1 = (0..64)
             .map(ask)
             .find(|r| r["choices"][0]["finish_reason"] == "tool_calls")
