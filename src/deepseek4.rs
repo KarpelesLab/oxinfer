@@ -658,6 +658,57 @@ pub struct DeepSeek4Model<'a> {
         allow(dead_code)
     )]
     gpu_plan: std::sync::OnceLock<Option<Box<dyn std::any::Any + Send + Sync>>>,
+    /// The int8 planes the CPU's decode kernels round activations to (passes of up to
+    /// [`crate::kernels::decode_max_tokens`] tokens over quantized matrices), and those of the
+    /// output head's input: [`default_act_planes`] at load.
+    pub act_planes: (crate::quant::ActPlanes, usize),
+    /// Longer passes of a prompt on the CPU's two-plane int8 GEMM
+    /// ([`crate::kernels::PrefillGemm::Hybrid`]) where the process's choice is the default
+    /// ([`crate::kernels::PrefillGemm::Auto`], one plane): [`default_exact_prefill`] at load.
+    pub exact_prefill: bool,
+}
+
+/// The int8 planes a DeepSeek V4 / V4.1 model's CPU decode kernels round activations to
+/// ([`crate::quant::ActPlanes`]), and those of the output head's input: [`DECODE_PLANES`] for
+/// every product and [`HEAD_PLANES`] at most for the head, or `OXINFER_DS4_ACT_PLANES`: one
+/// digit for all (`1`: one plane, the kernels' rounding before) or five (attention and engram
+/// projections, the experts' gate / up, their down, a dense MLP's down, the head: `23321`).
+pub fn default_act_planes() -> (crate::quant::ActPlanes, usize) {
+    static M: std::sync::OnceLock<(crate::quant::ActPlanes, usize)> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        let v = std::env::var("OXINFER_DS4_ACT_PLANES").ok();
+        match v.as_deref().and_then(crate::quant::ActPlanes::parse) {
+            Some((p, more)) => (p, more.first().copied().unwrap_or(p.dense)),
+            None => (crate::quant::ActPlanes::all(DECODE_PLANES), DECODE_PLANES.min(HEAD_PLANES)),
+        }
+    })
+}
+
+/// The planes of [`default_act_planes`] without the environment's. One plane (7 bits a value,
+/// llama.cpp's rounding of activations) moves a decode step's residual stream by 1e-2, and the
+/// routers after it choose other experts where two are near even: of the 1,400 choices of 35
+/// tokens of DeepSeek-V4.1-Flash-1214 AD-MXFP4, 105 have a margin under 0.001. The same 35
+/// tokens as a float pass and then one-token steps, cut at ten places, against the float pass
+/// of all 35: KL 3e-4 to 0.18 with one plane (two of the ten cuts at 0.08 and 0.18, another
+/// top token), under 5e-5 at every cut with two and with three. Two planes cost 4% of the
+/// decode speed on a Mac Studio M3 Ultra, where storage bounds it (6.5-6.7 tok/s with one, 6.3
+/// with two, 6.0-6.1 with three; docs/deepseek-v4.md).
+pub const DECODE_PLANES: usize = 2;
+
+/// Most planes of the output head's input by default (its rounding moves the logits and
+/// nothing after them).
+pub const HEAD_PLANES: usize = 2;
+
+/// Whether a DeepSeek V4 / V4.1 model takes its prompt passes on the two-plane int8 GEMM by
+/// default ([`DeepSeek4Model::exact_prefill`]): on aarch64, where that GEMM is (elsewhere the
+/// process's default stays; not measured there); not with `OXINFER_DS4_EXACT_PREFILL=0`. The
+/// one-plane GEMM does to a prompt what one plane does to a step: on the 35 tokens of
+/// [`DECODE_PLANES`], a prefill of 9 to 34 of them on it and exact steps after it are 0.002 to
+/// 0.21 in KL from the float pass (two of ten cuts at 0.18 and 0.21), the Metal steps after a
+/// prefill of 22, 28 and 31 tokens 0.17 to 0.20, and under 5e-5 everywhere on two planes.
+pub fn default_exact_prefill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_arch = "aarch64") && *ON.get_or_init(|| std::env::var_os("OXINFER_DS4_EXACT_PREFILL").is_none_or(|v| v != "0"))
 }
 
 /// Loads tensors in DeepSeek's naming with shape checks.
@@ -1085,6 +1136,8 @@ impl<'a> DeepSeek4Model<'a> {
             ern,
             stream: None,
             gpu_plan: Default::default(),
+            act_planes: default_act_planes(),
+            exact_prefill: default_exact_prefill(),
         };
         // Routed experts that cannot all stay in memory are read through the page cache as they
         // are routed: no accelerator mapping may pin them.
@@ -1237,6 +1290,7 @@ impl<'a> DeepSeek4Model<'a> {
         let _timer = prof::start(Cat::Head);
         let mut logits = vec![0f32; t * c.vocab_size];
         let _unit = crate::stream::enter(&self.stream, self.layers.len());
+        let _planes = crate::quant::act_planes_scope(crate::quant::ActPlanes::all(self.act_planes.1));
         linear(&self.head, c.vocab_size, c.hidden_size, hidden, t, &mut logits);
         if let Some(e) = &self.ern {
             e.multimax(&mut logits);
@@ -1284,6 +1338,30 @@ impl<'a> DeepSeek4Model<'a> {
     /// [`Self::forward_capture`] with the input embeddings of some tokens replaced (`mm`: index
     /// in `tokens`, row): the image positions of DeepSeek V4.1.
     pub fn forward_capture_mm(
+        &self,
+        sess: &mut DeepSeek4Session,
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        layers: &[usize],
+        feats: &mut Vec<f32>,
+    ) -> Vec<f32> {
+        // The CPU kernels of this pass: the model's activation planes on the decode kernels,
+        // and a prompt's longer passes on the two-plane GEMM unless the process chose one.
+        use crate::kernels::{PassKernels, PrefillGemm};
+        let _planes = crate::quant::act_planes_scope(self.act_planes.0);
+        if self.exact_prefill
+            && tokens.len() > crate::kernels::decode_max_tokens()
+            && crate::kernels::in_lm_prefill()
+            && crate::kernels::prefill_gemm() == PrefillGemm::Auto
+        {
+            let k = PassKernels::current().with_prefill(PrefillGemm::Hybrid);
+            return k.run(|| self.forward_pass(sess, tokens, mm, layers, feats));
+        }
+        self.forward_pass(sess, tokens, mm, layers, feats)
+    }
+
+    /// [`Self::forward_capture_mm`] on the calling thread's kernels.
+    fn forward_pass(
         &self,
         sess: &mut DeepSeek4Session,
         tokens: &[u32],

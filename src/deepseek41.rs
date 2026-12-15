@@ -998,6 +998,74 @@ pub(super) mod tests {
         super::tiny::write_v41(dir, over).unwrap();
     }
 
+    /// One-token steps on the CPU's decode kernels (int8 matrices, so activations rounded to
+    /// int8 planes: [`DeepSeek4Model::act_planes`]) against the same tokens in one pass on the
+    /// f32 GEMM, the prompt cut into a pass and steps at many places: with the model's default
+    /// planes every cut gives the float pass's logits, where one plane (the kernels' rounding
+    /// before) is a hundred times further, far enough for the routers to choose other experts.
+    /// That is what parted the CPU's text from the other paths' on DeepSeek-V4.1-Flash-1214
+    /// (docs/deepseek-v4.md): which experts a token got depended on where the steps began.
+    #[test]
+    fn steps_reach_the_float_pass_cpu() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-planes-{}", std::process::id()));
+        let over = serde_json::json!({
+            "hidden_size": 256, "num_attention_heads": 8, "head_dim": 512, "qk_rope_head_dim": 64,
+            "q_lora_rank": 64, "o_lora_rank": 64, "n_routed_experts": 16, "num_experts_per_tok": 4,
+            "moe_intermediate_size": 64, "index_n_heads": 32, "index_head_dim": 128,
+            "engram_head_dim": 16, "sliding_window": 4,
+        });
+        tiny_checkpoint_with(&dir, over.clone());
+        let files = ModelFiles::open(&dir, true).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let mut m = DeepSeek4Model::load(tiny_config(over), &files, Quant::Q8).unwrap();
+        let (h, v) = (m.cfg.hidden_size, m.cfg.vocab_size);
+        let ids: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % v as u32).collect();
+        // The logits after the prompt: its first `k` tokens as one pass (more than the decode
+        // kernels take: the f32 GEMM, as every multi-token pass outside a prompt's prefill),
+        // the others one at a time.
+        let run = |m: &DeepSeek4Model, k: usize| -> Vec<f32> {
+            let mut sess = m.new_session();
+            let mut hs = m.forward_hidden(&mut sess, &ids[..k]);
+            for &t in &ids[k..] {
+                hs = m.forward_hidden(&mut sess, &[t]);
+            }
+            m.logits(&hs[hs.len() - h..], 1)
+        };
+        let float = run(&m, ids.len());
+        let scale = float.iter().fold(0f32, |a, b| a.max(b.abs()));
+        let cuts = [39, 38, 36, 33, 30, 27, 24, 20, 16, 12, 8];
+        let far = |m: &DeepSeek4Model| {
+            cuts.iter().fold(0f32, |w, &k| {
+                let d = run(m, k).iter().zip(&float).fold(0f32, |w, (a, b)| w.max((a - b).abs()));
+                w.max(d / scale)
+            })
+        };
+        let own = far(&m);
+        m.act_planes = (crate::quant::ActPlanes::ONE, 1);
+        let one = far(&m);
+        eprintln!(
+            "[DeepSeek V4.1 on the CPU, int8 matrices: steps after a pass cut at {} places are {own:.1e} of the logits' scale from the float pass with the default planes, {one:.1e} with one]",
+            cuts.len()
+        );
+        assert!(own < 2e-3, "the default planes: {own:.1e} of the logits' scale from the float pass");
+        assert!(one > 10.0 * own, "one plane ({one:.1e}) no further than the default ({own:.1e})");
+        // The prompt as a prefill runs it (one pass on the language models' prompt kernels):
+        // the float pass too with `exact_prefill`, on every CPU; without it, one int8 plane
+        // where the CPU has that GEMM.
+        let dist = |m: &DeepSeek4Model| {
+            let l = crate::kernels::lm_prefill(|| run(m, ids.len()));
+            l.iter().zip(&float).fold(0f32, |w, (a, b)| w.max((a - b).abs())) / scale
+        };
+        m.exact_prefill = true;
+        let exact = dist(&m);
+        m.exact_prefill = false;
+        eprintln!(
+            "[the prompt as one prefill pass: {exact:.1e} from the float pass with exact_prefill, {:.1e} without]",
+            dist(&m)
+        );
+        assert!(exact < 2e-3, "exact_prefill: {exact:.1e} of the logits' scale from the float pass");
+    }
+
     /// A tiny random V4.1 model, without a reference (tools/ref_deepseek41.py measures the
     /// agreement with DeepSeek's code): the logits do not depend on how the tokens are split into
     /// passes (prefill blocks, short passes, one-token steps), a rollback leaves no trace, and

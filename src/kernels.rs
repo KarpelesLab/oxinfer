@@ -2491,6 +2491,18 @@ impl PassKernels {
         }
     }
 
+    /// These with the prefill GEMM `g` (`Auto` and `Exact` resolved as [`prefill_effective`]
+    /// resolves them here): a model that takes its prompt passes on other kernels than the
+    /// process's default runs them under it ([`PassKernels::run`]).
+    pub(crate) fn with_prefill(self, g: PrefillGemm) -> Self {
+        let prefill = match g {
+            PrefillGemm::Auto if self.lm_prefill => PrefillGemm::Fast,
+            PrefillGemm::Auto | PrefillGemm::Exact => PrefillGemm::Sme,
+            g => g,
+        };
+        PassKernels { prefill, ..self }
+    }
+
     /// As nine bits: the flag, the GEMM ([`gemm_code`]) and the limit.
     pub(crate) fn bits(self) -> u32 {
         self.lm_prefill as u32 | (gemm_code(self.prefill) as u32) << 1 | (self.decode_max as u32) << 5
