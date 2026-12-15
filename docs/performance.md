@@ -6515,6 +6515,69 @@ Where oxinfer is still behind or bound on this machine:
   Gemma (whose prompt attention was `attention_prefill` already and still is), and anything
   with the machine to itself.
 
+#### CPU decode: activations in int8 planes (December 2026)
+
+The decode kernels multiply quantized weights with activations rounded to int8, one scale per
+block of 32 (per 256 for the K-quants): 7 bits a value, 1e-2 of a product. They can now take
+an input as several planes (`quant::ActPlanes`, `quant::QAct::planes`): the usual rounding,
+then the rounding of what it left with a scale of its own, 127 times smaller, and again; two
+planes are 7e-5 of a product's scale from the float product and three 4e-7 (every quantized
+weight type: `ggml::tests::activation_planes_are_nearly_exact`). A token's planes are rows of
+the same kernels' activations (`decode_rows`: P times the tokens, each weight block unpacked
+once for all of them, the outputs added in the planes' order), so nothing was written per
+weight format, each token of a pass keeps the bits of its one-token step, and one plane is
+the code as it was. On x86-64 a token's planes take the kernel of four rows at a time, which
+was written for one token and now takes up to three (`kernels_ggml_x86::rows4`; the
+one-row kernel it replaces there took 1.6 to 2.9 times as long for two planes of a
+block-of-32 format, 141 against 88 us for NVFP4 and 234 to 244 against 120 to 127 for Q8_0,
+and it also serves ordinary passes of 2 and 3 tokens on CPUs without AVX-512 VNNI, to the
+same bits; `OXINFER_ROWS4_TOKENS=1` is the one-row kernel).
+
+What a plane costs, a 2304 x 2304 matvec over a ring of matrices larger than the caches
+(`examples/matvec_bench TYPE THREADS 2304x2304`, `OXINFER_ACT_PLANES=1/2/3`; two rounds, us):
+
+| | 1 plane | 2 | 3 |
+|---|---:|---:|---:|
+| Threadripper 9970X, 8 threads: NVFP4 | 68 / 74 | 88 / 87 | 111 / 110 |
+| Q8_0 | 111 / 109 | 126 / 121 | 139 / 154 |
+| Q4_K (activations per 256) | 53 / 58 | 57 / 58 | 60 / 62 |
+| Q6_K | 85 / 85 | 96 / 95 | 120 / 120 |
+| 32 threads: NVFP4 | 72 / 73 | 85 / 89 | 98 / 102 |
+| Q8_0 | 88 / 84 | 99 / 99 | 113 / 119 |
+| DGX Spark, 20 threads: NVFP4 | 34 | 37 | 42 |
+| NVFP4, 2304 x 1152 | 23 | 30 | 38 |
+
+The x86-64 kernels are bound by their arithmetic at these sizes (36 to 65 GB/s where the
+machine streams 75 to 82), so a plane is 12 to 27% of a block-of-32 matvec and 5 to 8% of a
+Q4_K one; a DGX Spark's decoding is bound by the weights' bytes (5.4 GB a token at 100 GB/s
+over 20 threads) and three planes cost a token 5 to 10% there (Inkling-2-Mini, the only
+model that takes them by default: [inkling.md](inkling.md#verification), with what they buy,
+a decode step 4e-11 in KL from the float pass where it was 1e-3, and no token routed to
+another expert). Passes of several tokens pay each plane in full on both.
+
+Other models keep one plane; `OXINFER_ACT_PLANES=2` or `3` gives them to every model's decode
+products (four digits: dense matrices, the experts' gate / up, their down, a dense MLP's
+down). Their tiny checkpoints pass their tests with one, two and three planes (the whole
+library suite, x86-64). On the Spark (`examples/decode_kl MODEL TEXT 256`: 256 tokens decoded
+one at a time against the same tokens on the f32 prompt GEMM, the next-token distribution
+every 8 tokens; two rounds in turn):
+
+| CPU decode, 1 / 2 / 3 planes | mean KL from the float pass | same top token of 32 | tok/s |
+|---|---|---|---|
+| Llama-3.2-1B Q4_K_M | 5.1e-4 / 9.0e-9 / 2.5e-11 | 32 / 32 / 32 | 126-128 / 121-122 / 111-113 |
+| Llama-3.2-1B Q8_0 | 6.5e-4 / 8.4e-9 / 1.6e-11 | 30 / 32 / 32 | 82 / 81 / 80 |
+| Qwen3.5-0.8B (int8 from the release) | 1.6e-3 / 1.1e-8 / 1.0e-11 | 32 / 32 / 32 | 105-114 / 102-113 / 99-108 |
+| Qwen4-35B-A3B UD-Q4_K_M | 2.2e-2 / 5.6e-4 / 9.4e-12 | 29 / 32 / 32 | 27.0 / 25.1-25.8 / 23.8-24.6 |
+
+A model without a router loses 5e-4 to 2e-3 to one plane and nothing discrete; Qwen4-35B-A3B
+routes its tokens as Inkling-2 does and is 2e-2 away with one plane (a median of 1.6e-2: most
+positions, not a few), still 9e-5 to 6e-4 with two (a median of 1e-7 and a few positions of
+1e-3 to 1e-2) and the float pass with three, for 4 to 7% and 9 to 12% of its decode speed
+there. It was
+left at one plane (its speed on other CPUs was not measured), and is the next model to give
+them to: one scope in its forward pass.
+
+
 #### Earlier comparisons (llama-server, op-by-op Metal prefill)
 
 Same GGUF file in both engines, same prompt tokens (llama.cpp gets the text oxinfer's chat

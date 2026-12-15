@@ -438,6 +438,83 @@ reference's own tokens is still the reference's at 14 or 15 of 16 steps: one tok
 otherwise, and another continuation from there. CUDA and the CPU follow the reference for the
 same number of tokens on all twelve file and prompt pairs.
 
+**The CPU's decode kernels in int8 planes** (December 2026). What the two CPU rows above are
+away by is the int8 rounding of the activations in the decode kernels (one scale per block of
+32, as llama.cpp rounds them), and where it enters was measured on the release, whose only
+rounded products are the experts' (its dense matrices are bf16 and take float activations,
+its router is float32): rounding the gate / up input alone to more bits leaves a prompt's
+mean KL at 1.2e-2 to 5.2e-2, the down input alone at 7.9e-3 to 8.7e-2, against 1.8e-2 to
+2.3e-2 with neither. Neither product dominates and no block has outliers to clip or rescale:
+it is the noise of 7 bits over every value, about 1e-2 of each product, and what makes it a
+logit of 2 to 25 is the router of a later application, which sends the token to another
+expert where two scores are that close. The kernels now take a token's activations
+as several int8 **planes** (`quant::ActPlanes`): the usual rounding, then the rounding of
+what it left (a block's residual with a scale of its own, 127 times smaller), and again. A
+token's planes run as so many tokens of the same kernels (a weight block is unpacked once
+for all of them) and their outputs are added in order, so a pass of up to 7 tokens is still
+its one-token steps bit for bit, and a speculative round is still exact.
+
+On a DGX Spark's CPU, prompts fed in passes of 7 (the decode kernels) and 16 to 32 steps
+after them, four prompts (code, prose, a question: 41, 36 and 27 tokens; a request of 394
+tokens), against the transformers reference for the release and against each GGUF file's
+own float pass (`inkling2_check --self`: the same tokens in one pass on the f32 kernels, so
+that the file's requantized weights do not count):
+
+| Checkpoint, planes | Prompt (498 positions): max logit diff, mean KL, same top token | Decode (80 steps): max logit diff, mean KL, same top token |
+|---|---|---|
+| release, 1 (before) | 3.1 to 24.8, 1.8e-2 to 1.1e-1, 443 | 2.1 to 6.3, 4.5e-4 to 1.7e-3, 80 |
+| release, 2 | 1.4e-3 to 2.6, 2.1e-9 to 4.8e-3, 498 | 1.2e-3 to 2.3, 1.5e-10 to 1.2e-4, 80 |
+| **release, 3** | 1.2e-4 to 2.5e-4, 3.7e-11 to 4.7e-11, 498 | 6.8e-5 to 1.4e-4, 5.3e-13 to 9.2e-12, 80 |
+| ggml-org Q8_0, 1 (before) | 3.5 to 19.2, 1.7e-2 to 1.8e-1, 453 | 2.2 to 4.9, 4.0e-4 to 2.7e-3, 77 |
+| Q8_0, 2 | 2.4e-3 to 5.8, 9.9e-9 to 4.4e-3, 494 | 1.7e-3 to 6.1, 5.4e-10 to 5.9e-5, 80 |
+| **Q8_0, 3** | 9.2e-5 to 3.7e-3, 2.8e-11 to 3.0e-10, 498 | 7.3e-5 to 3.8e-4, 9.8e-13 to 8.8e-12, 80 |
+| AtomicChat AD-Q4_K, 1 (before) | 5.1 to 20.2, 4.0e-2 to 1.2e-1, 445 | 2.5 to 4.4, 1.8e-4 to 2.0e-3, 78 |
+| AD-Q4_K, 2 | 2.2e-3 to 14.8, 2.2e-8 to 2.6e-2, 485 | 1.9e-3 to 0.81, 6.3e-10 to 5.4e-5, 80 |
+| **AD-Q4_K, 3** | 1.0e-4 to 4.4e-4, 2.0e-11 to 4.8e-11, 498 | 7.7e-5 to 2.4e-4, 2.9e-12 to 1.2e-11, 80 |
+
+With two planes a position is 1e-3 from the float pass, and the upper ends of its ranges are
+tokens routed otherwise: one position of the code prompt and one of the long prompt on the
+release (2 of 498), 4 and 13 top tokens of the long prompt on the two files, whose attention
+and gate projections round as well. With three planes no route moved in the 578 positions of
+any of the three checkpoints, and the CPU's decode steps are the reference as its prompt pass and the
+CUDA engine are. (On a GGUF file every rounded product needs its planes: the experts' alone
+leave Q8_0 at 1.2e-2 to 2.2e-1.) The output head's input feeds nothing back: one plane there
+moves a logit by 0.2 (KL 5e-5 to 9e-5, 2 of 394 top tokens), two by 8e-4 (1e-9 to 3e-9),
+three by 1e-4, so the head takes two at most.
+
+The cost is a dot product more per plane and weight block. Decoding on the Spark is bound by
+the weights' bytes (5.4 GB a token at 100 GB/s), so three planes cost it little more than
+two; a pass of several tokens is bound by arithmetic and pays for each plane; and so are the
+x86-64 kernels at 8 to 32 threads (a 2304 x 2304 matvec, `examples/matvec_bench`, on the
+Threadripper 9970X: NVFP4 70 -> 87 -> 100 to 111 us for one, two and three planes, Q8_0 86
+to 110 -> 99 to 126 -> 113 to 140, Q4_K on its per-256 kernels 53 -> 57 -> 60). The same
+build with `OXINFER_INKLING_ACT_PLANES` 1, 2 and 3 on the Spark (20 threads, four rounds
+in turn, the median):
+
+| `inkling2_bench --cpu -n 96 -v 4,7` | tg96 tok/s: 1 / 2 / 3 planes | 4-token pass, ms | 7-token pass, ms |
+|---|---:|---:|---:|
+| release | 15.7 / 14.6 / 14.9 | 132 / 150 / 168 | 185 / 226 / 268 |
+| ggml-org Q8_0 | 18.8 / 18.0 / 17.4 | 110 / 145 / 166 | 143 / 205 / 248 |
+| AtomicChat AD-Q4_K | 22.5 / 21.1 / 20.3 | 92 / 133 / 160 | 118 / 193 / 243 |
+
+So the default is **three planes on aarch64** (two for the head) and **two on x86-64 and
+elsewhere**, where a third would cost a matvec as much again as the second (each 5 to 8% of a
+Q4_K matvec, 12 to 14% of a Q8_0 one, 15 to 27% of an NVFP4 one) for the routes two planes
+still move; `OXINFER_INKLING_ACT_PLANES=1` is the rounding before,
+`3` three planes anywhere, five digits one product each (attention and gate projections, the
+experts' gate / up, their down, a dense MLP's down, the head: `13311`), and
+`Inkling2Model::act_planes` the same per model. Master before this (`633464e`) against the
+default after it on the Spark, four rounds in turn (tg96 tok/s; a 4-token pass, ms): the
+release 15.0 to 15.9 -> 14.8 to 14.9 (129 to 141 -> 167 to 173), Q8_0 18.6 to 18.9 -> 17.3 to
+17.7 (108 to 111 -> 148 to 150), AD-Q4_K 22.3 to 22.7 -> 20.0 to 20.5 (91 to 93 -> 143 to
+182): 2 to 6%, 6% and 10% of the decode speed, and a third to a half more for a pass of
+several tokens (speculative rounds; the drafter is not a default on the CPU). A tiny random
+checkpoint with int8 matrices shows the same on both CPUs
+(`decode_planes_reach_the_float_pass_cpu`: steps with one, two and three planes are 1.5e-1,
+8.6e-4 and 1.3e-5 of the logits' scale from the float pass on x86-64, 1.7e-1, 6.8e-4 and
+1.1e-5 on aarch64, each on the experts of the three-plane steps, and passes of 7 tokens have
+the steps' bits with any of them).
+
 **Tiny random checkpoints** (`tools/inkling2_tiny.py --loop`: blocks of 3, layers 3-8 looped
 three times, a full layer in each looped block, rank-8 gates). A looped tiny model is far more
 sensitive to rounding than the plain ones: transformers' own float32 differs from its float64 by
@@ -1714,6 +1791,14 @@ from the CPU's own prompt pass: what parts is the int8 rounding of the CPU's dec
 by 1.9 to 6.7 at three positions of the code prompt where no logit is above 3.7 (a flat
 distribution: the largest logits elsewhere are 19 to 28).
 
+With the activations in planes (above), the same comparison on three checkpoints (the
+release, ggml-org Q8_0, AtomicChat AD-Q4_K) and three prompts of 27 to 41 tokens, 200 greedy
+tokens each: with one plane 8 of the 9 pairs part, after 23 to 199 tokens (the two top
+logits 0.02 to 0.27 apart on the device, the CPU's steps 0.03 to 0.6 from them); with two
+planes one does (Q8_0 on the code prompt, after 28 tokens, at a tie of 0.001 on the CPU);
+with three, the Spark's default, none: the CPU and the CUDA engine write the same 200 tokens
+on all nine.
+
 **Tree verification** (several candidates per slot, verified in one pass) is not worth it on
 this model: every node of a tree is a token of the verification pass and reads its own 8
 experts, 3.1-3.6 ms each (a fifth of a step), and a sibling only helps when the first choice
@@ -1904,6 +1989,13 @@ served model takes adapters after its load too, with or without its MTP head dra
   token: 194 parallel regions of 1.2 MB each on GEMM tiles of 16 tokens holding one; a one-token
   kernel with the same summation order would want those matrices by columns), and a prompt's
   attention (1.0 ms of 3.9 a token at pp2048, next to 1.6 for all the matmuls).
+- The activation planes of the CPU's decode kernels ([above](#verification)): a third plane
+  by default on x86-64 (each plane is a dot product per weight block there, 12 to 27% of a
+  Q8_0 or NVFP4 matvec, and decoding a real checkpoint with them was not timed on an x86-64
+  machine: only the kernels were); a pass of several tokens without paying each plane in
+  full (a 4-token pass takes 30 to 57% longer by default on the Spark; a 7-token one, 21
+  rows where the multi-token kernels take 16, 45 to 106% with three planes everywhere); and the prompt GEMMs, whose
+  `fast` setting (the engine's default) still rounds a prompt's activations to int8 once.
 - On CUDA: the 1290 launches of a decoded token were not fused or run as parallel branches of the
   graph (measured only, on the RTX 5080: the routed experts and the dense matvecs are half of
   the kernel time, kernels of 4-11 us the other half).
