@@ -24,17 +24,20 @@
 //!
 //! Verification is exact: greedy decoding gives the plain greedy tokens (bit for bit with
 //! [`LookupOptions::fast_verify`] off; with it, the GPU's batched kernels may round differently,
-//! as for DSpark and MTP), and sampling uses standard speculative sampling with a draft
-//! distribution of one token ([`crate::qwen_mtp::speculative_accept`]), which keeps the model's
-//! distribution.
+//! as for DSpark and MTP), and sampling is speculative sampling with a draft distribution of
+//! one token, which keeps the model's distribution. [`LookupRounds`] makes that test with the
+//! draws of plain decoding ([`accept`]): a seed gives the tokens it gives without the drafter,
+//! whatever lengths the measured times chose. (Inside the DSpark and MTP decoders the test is
+//! [`crate::qwen_mtp::speculative_accept`], whose draws depend on the drafts: the same
+//! distribution, not the same tokens per seed.)
 //!
 //! The drafter runs on its own over any [`crate::dspark::Target`] ([`LookupRounds`]), or inside
 //! the DSpark and MTP decoders, where a long context match supplies a round's drafts in place of
 //! the draft model's when it promises more accepted tokens.
 
 use crate::dspark::Target;
-use crate::qwen_mtp::{MtpStats, speculative_accept_dist};
-use crate::sampler::{Dist, Sampler};
+use crate::qwen_mtp::MtpStats;
+use crate::sampler::Sampler;
 use std::collections::HashMap;
 
 /// Prompt-lookup settings.
@@ -629,13 +632,19 @@ pub fn exact_up_to(t: usize) {
 /// `logits` (`[drafts + 1, vocab]`): the committed tokens (ending at the first stop token, if any)
 /// and the number of drafts accepted. With a repetition penalty, the accepted tokens count as
 /// seen for the next positions, as one-token decoding would have it.
+///
+/// Each position's token is the one [`Sampler::sample`] draws from the target's logits there,
+/// and a draft is accepted when it is that token. For a draft proposed with probability 1 this
+/// is the speculative sampling test (accepted with the target's probability of the draft, else
+/// a token of the rest of its distribution), with the draws of plain decoding: one per token,
+/// whatever was drafted. So a reply does not depend on which drafts were verified (their
+/// lengths follow measured times, [`LookupOptions::cost_aware`]): the same seed gives the
+/// tokens of plain decoding.
 pub fn accept(sampler: &mut Sampler, logits: &[f32], v: usize, drafts: &[u32], stop: &[u32]) -> (Vec<u32>, usize) {
     let mut out = Vec::with_capacity(drafts.len() + 1);
     let mut accepted = 0;
     for (j, &d) in drafts.iter().enumerate() {
-        let p = sampler.dist_of(&logits[j * v..(j + 1) * v], false);
-        let t = speculative_accept_dist(sampler, &p, &Dist::point(d), d).unwrap_or(d);
-        sampler.commit(t);
+        let t = sampler.sample(&logits[j * v..(j + 1) * v]);
         out.push(t);
         if t != d {
             break;
@@ -968,6 +977,48 @@ mod tests {
                 assert!(st.accepted < st.drafted, "some drafts rejected: {st:?}");
             }
         }
+    }
+
+    /// Sampled prompt-lookup decoding gives the tokens plain decoding samples with the same
+    /// seed, whatever was drafted (cost-aware lengths follow measured times; drafts are
+    /// accepted and rejected along the way): every token takes one draw of the generator, the
+    /// one plain decoding takes there. With top-k / top-p cuts and a repetition penalty too.
+    #[test]
+    fn sampled_lookup_matches_plain_decoding() {
+        let prompt: Vec<u32> = (0..12).chain(0..12).chain([3, 4, 5]).collect();
+        let samplers: [&dyn Fn(u64) -> Sampler; 3] = [
+            &|seed| Sampler::new(0.3, 0, 1.0, seed),
+            &|seed| Sampler::new(0.5, 8, 0.9, seed),
+            &|seed| Sampler::new(0.3, 0, 1.0, seed).with_repetition_penalty(1.1),
+        ];
+        let (mut drafted, mut accepted) = (0, 0);
+        for (i, sampler) in samplers.iter().enumerate() {
+            for seed in 1..6 {
+                let want = plain(&prompt, &mut sampler(seed), 120);
+                for (cost_aware, memory) in [(false, false), (false, true), (true, true)] {
+                    let toy = Toy;
+                    let mut sess = toy.new_session();
+                    let mut lk = Lookup::new(LookupOptions {
+                        cost_aware,
+                        memory,
+                        ..Default::default()
+                    });
+                    let hs = crate::generate::prefill(&toy, &mut sess, &prompt, 3, &[]);
+                    lk.extend(&prompt);
+                    let lg = toy.logits(&hs[hs.len() - H..], 1);
+                    let mut s = sampler(seed);
+                    let mut dec = LookupRounds::new(&toy, &mut sess, &mut lk);
+                    let d = crate::generate::decode_rounds(&mut dec, &lg, &mut s, &[], 120, &mut |_| Flow::Continue);
+                    assert_eq!(d.tokens, want, "sampler {i} seed {seed} cost_aware {cost_aware} memory {memory}");
+                    if !cost_aware {
+                        drafted += dec.stats.drafted;
+                        accepted += dec.stats.accepted;
+                    }
+                }
+            }
+        }
+        // (The test would pass trivially without drafts, or with none rejected.)
+        assert!(accepted > 0 && accepted < drafted, "{accepted} accepted of {drafted}");
     }
 
     /// A filter whose mask depends on the token before: forbids the tokens whose sum with it is
