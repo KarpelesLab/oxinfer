@@ -5623,6 +5623,19 @@ temperature 1, two rounds alternated, the machine at load 4): code 84.5 / 82.6 t
 83.9 / 85.6 with `--no-draft` (before: `--mtp` 77.0 / 86.8), chat 82.2 / 79.9 against
 74.6 / 79.9 (`--mtp` 78.6 / 78.9): level.
 
+**Not on an M1 to M3 class GPU** (December 2026). On an M3 Ultra a plain step of Inkling-2 Mini
+takes 11 ms and a verification pass of 4 tokens 2.8 of them, so the drafter loses whatever the
+file: over code, prose and chat prompts (128 tokens, `--temp 0`, CLI) the default rounds decoded
+at 82-87 tok/s against 87-89 plain on AD-Q4_K, 80-88 against 90-92 on Q8_0, 88-89 against 96-99
+on UD-IQ3_XXS, and at 81-88 beside prompt lookup against 88-93 with prompt lookup alone; 3 fixed
+drafts at 49-68. The drafter is therefore a default only on the M4 / M5 class
+(`dspark::Decodes::STEPS`, by the GPU's name: neither used nor fetched unasked on the first
+generations; `--draft auto` uses it). The same work made Metal's verification passes give
+one-token passes' logits on that GPU (the attention's output projection added a row's blocks
+with a fused product in the one-token kernel only): greedy replies with the drafter or prompt
+lookup had left the plain text in 11 of 18 runs of 426-512 tokens, and do in none now
+([Inkling-2](inkling.md#speculative-decoding)).
+
 #### RTX 5080, CUDA (November 2026)
 
 Chat models on a discrete card: an RTX 5080 (16 GB, 84 SMs) in a Threadripper 9970X, the machine

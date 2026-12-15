@@ -101,8 +101,11 @@ The device decides too, by the rule the load itself follows (`dspark::Decodes`, 
 the fetch and for the load: `dspark::default_draft_on`, `Fetch::DefaultOn`). A draft nobody asked
 for is neither used nor fetched where plain decoding is preferred (a discrete CUDA card;
 `OXINFER_CUDA_PLAIN_DECODE=0` / `1` says otherwise), and the Inkling-2 Mini draft (0.5 GB) only
-where the model's passes run on a device (Metal, CUDA): not with `--device cpu` or
-`--gpu-decode off`, nor on Vulkan. The fetch comes before the backend starts, so it goes by the
+where the model's passes run on a device (Metal, CUDA) that verifies a pass of several tokens
+for much less than as many steps: not with `--device cpu` or `--gpu-decode off`, nor on Vulkan,
+nor on an M1 to M3 class Apple GPU (`Decodes::STEPS`, by the GPU's name: on an M3 Ultra a
+4-token pass of Inkling-2 Mini costs 2.8 steps and the drafter measured slower than plain
+decoding). The fetch comes before the backend starts, so it goes by the
 device the platform lists first for `--device` / `device=` (the server too: a model's
 `device=cpu` on a machine with a GPU fetches what the CPU run uses, also when the model is
 probed or downloaded before its first load). Should that device fail to start and the run fall
@@ -160,10 +163,16 @@ token reads its own 8 experts), so the cost-aware rounds fall back to plain step
 GPU the draft pass is one Metal submission (3-4 ms for 3 slots) and a 4-token verification costs
 1.6-2 steps: drafts gain 45-65% on code (Q8_0, 58 -> 80-95 tok/s), are about even on prose and
 chat, and the cost-aware rounds (which also choose how many to draft) stay near plain speed where
-drafting does not pay. On Metal the drafter found beside a checkpoint is used by default: its
-decoder also takes prompt lookup's drafts in the rounds it does not draft, and probes with short
-blocks, so it stays within a few percent of prompt lookup alone where drafting does not pay and
-gains on code and code edits. Numbers: [Inkling-2 Mini](inkling.md#speculative-decoding).
+drafting does not pay. On Metal with an M4 / M5 class GPU the drafter found beside a checkpoint
+is used by default: its decoder also takes prompt lookup's drafts in the rounds it does not
+draft, and probes with short blocks, so it stays within a few percent of prompt lookup alone
+where drafting does not pay and gains on code and code edits. On an M1 to M3 class GPU it is
+not a default (`--draft auto` uses it): on an M3 Ultra a plain step takes 11 ms and a 4-token
+verification 2.8 steps, and the default rounds decoded 2-10% slower than plain steps on the
+three files tried (Q8_0, AD-Q4_K, UD-IQ3_XXS). Verification passes on Metal give one-token
+passes' logits bit for bit (`tests/inkling_exact_metal.rs`), so greedy text with the drafter or
+prompt lookup is the plain greedy text there too. Numbers:
+[Inkling-2 Mini](inkling.md#speculative-decoding).
 
 ## Multi-token passes and MoE experts on the CPU
 

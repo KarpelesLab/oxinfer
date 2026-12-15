@@ -1462,40 +1462,56 @@ At 4 bits (UD-IQ3_XXS) a verification pass of 4 tokens costs two steps (32 again
 experts the tokens do not share), so even code loses with fixed drafts; the cost-aware rounds
 keep plain speed there.
 
-**On an M3 Ultra** (Mac Studio, 96 GB, 80 GPU cores; `AtomicChat/Inkling-2-Mini-GGUF:AD-Q4_K`,
-16.5 GB, with the repository's merged-layout `dspark-Inkling-2-Mini-Q8_0.gguf`, 504 MB, fetched
-with the model; December 2026, other jobs on the machine; the same three prompts with
-`--no-system --temp 0 --no-lookup`, 128 tokens, two runs each) the drafter does not pay: a plain
-step takes 11.3 ms there, a verification pass of 4 tokens 32 ms and a draft pass of 3 slots
-8 ms.
+**On an M3 Ultra** (Mac Studio, 96 GB, 80 GPU cores; December 2026, other jobs on the machine;
+three prompts of 30 to 42 tokens, code, prose and chat, with `--no-system --temp 0
+--prompt-cache none`, 128 tokens, two or three runs each) the drafter does not pay, on any of
+three files: a plain step is fast there (11 ms) and a pass of several tokens costs most of its
+tokens in steps (`AD-Q4_K`: a verification pass of 4 tokens 32 ms, 2.8 steps, and a draft pass
+of 3 slots 8 ms, where an M5 Max verifies 4 tokens in 1.6 to 2 steps). Decode tok/s, the
+drafter the merged-layout `dspark-Inkling-2-Mini-Q8_0.gguf` (504 MB) on the GPU, "3 drafts"
+`--mtp-fixed --draft-tokens 3`, "auto" the cost-aware rounds, both with `--no-lookup`:
 
-| | plain | 3 drafts | 3 drafts, drafter on the CPU | 7 drafts | auto (default) |
-|---|---:|---:|---:|---:|---:|
-| code | 88.0 / 88.9 | 57.2 / 58.0 (44% of 162 accepted, 2.31 tokens a forward) | 41.5 | 37.8 (23% of 337) | 83.6 / 83.9 |
-| prose | 88.2 / 88.2 | 39.1 / 48.7 (33% of 190, 1.95) | 38.1 | 31.2 (16% of 408) | 85.1 / 82.6 |
-| chat | 88.7 / 88.7 | 55.9 / 55.3 (41% of 169, 2.19) | 48.7 | 34.6 (20% of 368) | 84.3 / 85.0 |
+| | | plain | 3 drafts | auto | prompt lookup alone | lookup and auto |
+|---|---|---:|---:|---:|---:|---:|
+| `AtomicChat/Inkling-2-Mini-GGUF:AD-Q4_K` (16.5 GB) | code | 88.9-89.4 | 54.3-55.7 (40% of 171 accepted, 2.19 tokens a forward) | 81.9-85.7 | 90.5-91.1 | 81.1-82.6 |
+| | prose | 87.3-89.5 | 49.2-49.3 (33% of 189, 1.95) | 84.6-86.7 | 89.2-89.6 | 84.7-87.4 |
+| | chat | 84.3-89.3 | 55.6-56.7 (42% of 168, 2.23) | 78.2-85.0 | 88.0-90.2 | 70.2-81.3 |
+| `ggml-org/Inkling-2-Mini-GGUF:Q8_0` (27.8 GB) | code | 89.7-90.3 | 67.8-67.9 (50% of 153, 2.49) | 83.5-88.5 | 92.2-93.2 | 88.2-88.6 |
+| | prose | 91.4-91.8 | 58.2-59.7 (40% of 171, 2.15) | 80.4-86.5 | 92.7-92.9 | 85.9-86.3 |
+| | chat | 91.8-92.0 | 60.5-62.4 (43% of 166, 2.27) | 86.3-87.1 | 92.4 | 86.7-88.0 |
+| `unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS` (11.7 GB) | code | 96.1-98.7 | 56.6-58.4 (38% of 177, 2.12) | 88.0-88.9 | 97.5-98.9 | |
 
-The whole draft pass ran on Metal (`[inkling draft: on the device: true]` with `OXINFER_DEBUG`);
-kept on the CPU (`--draft-device cpu`) it made the same drafts (the same counts accepted). The
-default cost-aware rounds draft little (4 to 11 drafts accepted of 9 to 22 in 127 tokens) and
-stay 3-7% under plain decoding; over replies of 367 to 493 tokens (`-n 512`, two runs each)
-85.5-87.4 tok/s against 87.3-89.2 plain, and 83.0-87.1 with prompt lookup beside the drafter
-(the CLI's default) against 87.3-89.3 with prompt lookup alone. All 33 runs of 128 tokens gave
-the plain greedy text of their prompt, with every drafter setting.
+The whole draft pass ran on Metal (`[inkling draft: on the device: true]` with `OXINFER_DEBUG`).
+The cost-aware rounds draft little and stay 2-10% under plain decoding, and under prompt lookup
+alone by as much when both are on; over replies of 426 to 512 tokens (`-n 512`, AD-Q4_K, two
+runs each) 84.7-87.0 tok/s against 87.5-88.8 plain, and 84.1-87.0 with prompt lookup beside
+the drafter against 87.5-89.2 with prompt lookup alone. So the drafter is not a default on this
+class of GPU (**By default on the GPU**, below).
 
-Not so every longer one, on this file: of the 512-token runs, one of 6 with the drafter alone,
-3 of 6 with the drafter and prompt lookup, and 2 of 6 with prompt lookup alone (both prose
-runs) left the plain greedy text part of the way. Through the engine's sessions (the CLI
-without `--prompt-cache off`, whose prefill differs) the code prompt's 128-token reply with the
-drafter, with prompt lookup, and with both was one text, which parts from the plain reply
-(`--no-draft --no-lookup`) at character 331. The cause is the target's, not the drafter's: on these
-weights a pass of several tokens does not give the logits of one-token passes (`inkling2_bench
-MODEL --exact 2,4,8`: 44-68% of the logits differ, by at most 8.6e-6; the stream already
-differs after the first layer application, by 1.4e-6; 0 differ on the files listed under
-[On the GPU](#on-the-gpu)), so a verified token can differ from the chained plain pass's at a near
-tie, and the rows a rejected round wrote before it shift what follows. The chained plain
-passes themselves are their one-token passes bit for bit (200 pairs of passes). Which kernel
-of the multi-token pass rounds differently for this file's GGUF types was not found.
+Every one of these runs gave the plain greedy text of its prompt (65 at 128 tokens over the
+three files, 18 at 426 to 512 tokens on AD-Q4_K: the drafter alone, prompt lookup alone, and
+both), and so did the 9 through the engine's sessions (the CLI with a prompt cache, whose
+prefill differs: 128 tokens with the drafter, with prompt lookup, and with both, against
+`--no-draft --no-lookup`). Before `ink_row_acc` added a row's blocks as the decode library's
+matvecs do, they did not on this GPU: 11 of the same 18 long runs left the plain text part of
+the way (with the shader as it was, the same build otherwise), and through the engine's sessions
+the code reply with the drafter, with prompt lookup, and with both parted from the plain reply
+at character 331. A pass of several tokens did not give the logits of one-token passes
+(`inkling2_bench MODEL --exact 2,4,8` on AD-Q4_K: 44-68% of the logits differed, by at most
+8.6e-6; the stream entering the second layer application already, in 8285 of 9216 values of a
+4-token pass, `--exact-layers 1`), so a verified token could differ from the chained plain
+pass's at a near tie. The attention's output projection was the cause: one-token passes run it
+in `ink_mvc_*` with the convolution after it, passes of several tokens on the decode library's
+`mvk_*`, and a Q8_0 block's dot product (this file's attention matrices) ends in a product by
+the block's scale, which the M3 Ultra's compiler fused with the row's running sum in the first
+and which the second adds rounded (contraction off, `mv_acc`). Both add the rounded product
+now: 0 logits differ for passes of 2, 4, 8 and 16 tokens after 64 and 200 tokens, on AD-Q4_K,
+and of 2, 4 and 8 on Q8_0 and UD-IQ3_XXS, nor does a value of the streams entering layer
+applications 1 and 48 (`--exact-layers 1,48`). A tiny checkpoint shows it only when a lane of that kernel sums more than
+one block of a row (`tests/inkling_exact_metal.rs`: 8 heads, int8 matrices; 969 of 1000 logits
+of a 2-token pass differ with the kernel as it was), which is why the tiny tests below, with 4
+heads, did not. (Passes of more than 16 tokens are prefill's and are not held to this:
+verification passes take at most 16.)
 
 On the CPU of that machine (`--device cpu`, 32 threads, the same file and prompts) every run
 with the drafter gave the CPU's plain greedy text, and `OXINFER_CHECK_SPEC=1` found every
@@ -1522,12 +1538,17 @@ own draft pass. Shorter chains chosen per round (above) are the better use of th
 
 **By default on the GPU.** A drafter found beside the checkpoint (unsloth's `dspark-*.gguf`
 beside its GGUFs, the release's `mtp.safetensors`, or unsloth's draft in the download cache for
-the release and ggml-org's files) is used unasked where the passes run on a device
-(`--no-draft`, `draft=none` opt out; on the CPU it is used only when asked for). The same rule
-decides whether `--model org/repo:QUANT` fetches the repository's drafter with the model
-(`dspark::Decodes`): on the M3 Ultra `AtomicChat/Inkling-2-Mini-GGUF:AD-Q4_K --download-only`
-took the 504 MB `dspark-Inkling-2-Mini-Q8_0.gguf`, with `--device cpu` it took none
-(`--draft auto` takes and uses it there). The decoder then chooses each
+the release and ggml-org's files) is used unasked where the passes run on a device that runs a
+verification pass for much less than its tokens in steps: Metal on an M4 / M5 class GPU
+(`--no-draft`, `draft=none` opt out). On the CPU, and on an M1 to M3 class Apple GPU (told by
+the device's name, as the decode kernels' tuning class; `OXINFER_METAL_TUNE=m3` / `m5` says
+otherwise), where it measured slower than plain decoding on every file tried (the M3 Ultra's
+table above), it is used only when asked for (`--draft PATH`, `--draft auto`, `--mtp`). The
+same rule decides whether `--model org/repo:QUANT` fetches the repository's drafter with the
+model (`dspark::Decodes`, `dspark::ByDefault::Device`): on the M3 Ultra
+`AtomicChat/Inkling-2-Mini-GGUF:AD-Q4_K --download-only` takes the model alone, as with
+`--device cpu` (`--draft auto` takes the 504 MB `dspark-Inkling-2-Mini-Q8_0.gguf` and uses it).
+Where it is a default, the decoder chooses each
 round between a plain step, a prompt-lookup draft and a draft pass, so that it does not lose to
 prompt lookup where the drafter does not pay:
 
@@ -1676,13 +1697,12 @@ served model takes adapters after its load too, with or without its MTP head dra
   share. The multi-token matvecs of the rest (2.2 ms more for 4 tokens than for 1) could shrink
   with kernels of their own (the decode library's reload each token's input per row pair).
 - A CUDA drafter (the DSpark / MTP block runs on the CPU there: no gain over plain decoding).
-- Exact multi-token passes on Metal for AtomicChat's AD-Q4_K (measured on an M3 Ultra:
-  `inkling2_bench MODEL --exact 2,4,8` finds logits up to 8.6e-6 from the one-token passes',
-  where the other files give none): greedy replies with a drafter or prompt lookup can leave
-  the plain greedy text there (6 of 18 runs of 367 to 493 tokens did). The kernel that rounds
-  differently was not found; the difference is there after the first layer application.
-- The drafter does not pay on an M3 Ultra with AD-Q4_K (above): the default cost-aware rounds
-  cost 1-7% there. Whether the default should depend on the GPU was not decided.
+- A drafter that pays on an M1 to M3 class Apple GPU: on an M3 Ultra a plain step takes 11 ms
+  and a verification pass of 4 tokens 2.8 of them (the experts each token reads for itself,
+  above), so 3 drafts a round would need nearly all of them accepted; the drafter is not a
+  default there. The class is told by the GPU's name and was measured on the M3 Ultra alone
+  (not on an M1, M2 or M4), and on an M5 Max the low-bit files (UD-IQ3_XXS) were about even
+  with the default rounds, not faster: the default there does not look at the file.
 - On CUDA, LoRA updates of the routed experts (AtomicChat's adapter has them): a request with
   such an adapter switched on runs on the CPU. The decode kernels read the chosen experts' rows
   in place and the prefill groups rows by expert: both would need the per-expert factors beside
