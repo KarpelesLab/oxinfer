@@ -3622,6 +3622,36 @@ fn concurrent_chats_match_alone() {
     }
 }
 
+/// The page's system prompt has the date and no time of day (as the command line's): the same
+/// text all day, so that a conversation started from a page opened anew finds the prompt cache
+/// of the earlier ones, and its reply at temperature 0 repeats. Read from the bundle the
+/// server serves, which is built from `web/src/lib/tools.js`.
+#[test]
+fn web_page_system_prompt_is_the_same_all_day() {
+    if !oxinfer::server::web::has_gui() {
+        return;
+    }
+    let (cache, _) = temp_cache("pageprompt");
+    let s = serve(&format!("web=1; cache_dir={}", cache.display()));
+    let a = s.addr();
+    let (st, page) = request_with(a, "GET", "/", &["Host: localhost"], "");
+    assert_eq!(st, 200);
+    let at = page.find("assets/index-").expect("the page's script");
+    let end = at + page[at..].find(".js").expect("a .js asset") + 3;
+    assert!(!page[at..end].contains('"'), "{}", &page[at..end]);
+    let (st, js) = request_with(a, "GET", &format!("/{}", &page[at..end]), &["Host: localhost"], "");
+    assert_eq!(st, 200);
+    assert!(
+        js.contains("Local date when this conversation started: "),
+        "the bundle is not built from web/src"
+    );
+    for gone in ["date and time when this conversation started", "the time above may be stale"] {
+        assert!(!js.contains(gone), "{gone:?} is still in the bundle");
+    }
+    s.stop().unwrap();
+    std::fs::remove_dir_all(cache.parent().unwrap()).ok();
+}
+
 /// Replaces `dir/adapter` with a new PEFT folder the way a trainer does: written beside it, then
 /// renamed into place.
 fn put_adapter(profile: &std::path::Path, seed: u64) {

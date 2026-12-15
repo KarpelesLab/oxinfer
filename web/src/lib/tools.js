@@ -100,16 +100,27 @@ export async function runTool(call) {
   }
 }
 
+/// The local date as the system prompt states it: weekday, date and time zone, no time of day.
+/// The prompt is then the same text for a whole day, so that a server's prompt cache holds
+/// across page loads and a reply at temperature 0 repeats (the time of day changed every
+/// token after it at each load; `get_datetime` gives it when it matters).
+export function dateLine(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const weekday = d.toLocaleDateString('en-US', { weekday: 'long' });
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'unknown';
+  return `Local date when this conversation started: ${weekday} ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} (time zone: ${zone}).`;
+}
+
 /// A system prompt describing where the model runs: this browser tab (wasm), or with `native`
-/// (the backend's platform summary) the computer that serves the page.
+/// (the backend's platform summary) the computer that serves the page. The date is its last
+/// line: what changes from one day to the next comes after everything that does not.
 export function systemPrompt({ tools, gpuName, modelName, native }) {
   const n = navigator;
-  const now = datetimeNow();
   if (native) {
-    const env = [`computer: ${native}`, `time zone: ${now.zone}`, `local date and time when this conversation started: ${now.weekday} ${now.local}`, `language: ${n.language}`];
+    const env = [`computer: ${native}`, `language: ${n.language}`];
     let s = `You are ${modelName ? `${modelName}, ` : ''}a helpful assistant running locally on the user's own computer with oxinfer. Nothing the user types leaves their machine, and you have no internet access.\n\nEnvironment:\n- ${env.join('\n- ')}`;
     if (tools) s += TOOLS_NOTE;
-    return s;
+    return `${s}\n\n${dateLine()}`;
   }
   const brand = n.userAgentData?.brands?.filter((b) => !/not.a.brand/i.test(b.brand)).map((b) => `${b.brand} ${b.version}`).join(', ');
   const platform = n.userAgentData?.platform || n.platform || 'unknown';
@@ -117,16 +128,14 @@ export function systemPrompt({ tools, gpuName, modelName, native }) {
     `browser: ${brand || n.userAgent}`,
     `operating system: ${platform}`,
     `language: ${n.language}`,
-    `time zone: ${now.zone}`,
-    `local date and time when this conversation started: ${now.weekday} ${now.local}`,
     `screen: ${screen.width}x${screen.height}`,
     `${n.hardwareConcurrency || '?'} logical CPU cores`,
     gpuName ? `GPU (WebGPU): ${gpuName}` : 'no WebGPU, running on the CPU',
   ];
   let s = `You are ${modelName ? `${modelName}, ` : ''}a helpful assistant running entirely inside the user's web browser, in this tab, with oxinfer (WebAssembly${gpuName ? ' and WebGPU' : ''}). Nothing the user types leaves their device, and you have no internet access.\n\nEnvironment:\n- ${env.join('\n- ')}`;
   if (tools) s += TOOLS_NOTE;
-  return s;
+  return `${s}\n\n${dateLine()}`;
 }
 
 const TOOLS_NOTE =
-  '\n\nYou can call tools. Use get_datetime when the current time matters (the time above may be stale), and run_javascript for exact calculations, dates or data processing instead of guessing. Answer directly when no tool is needed.';
+  '\n\nYou can call tools. Use get_datetime when the current time matters (only the date is given below, and it may be stale), and run_javascript for exact calculations, dates or data processing instead of guessing. Answer directly when no tool is needed.';
