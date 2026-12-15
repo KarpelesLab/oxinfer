@@ -267,7 +267,70 @@ pub struct QwenModel<'a> {
     /// A LookAtMyQuant pack's output head (row buckets of different formats), which computes the
     /// logits in place of `lm_head` (then empty; see [`crate::lamq`]).
     pub(crate) lamq_head: Option<crate::lamq::Head<'a>>,
+    /// The int8 planes the CPU's decode kernels round this model's activations to
+    /// ([`crate::quant::ActPlanes`]) and those of the output head's input; `None` leaves the
+    /// process's (`OXINFER_ACT_PLANES`, one plane by default). [`default_act_planes`] at load:
+    /// three for Qwen4's routed models.
+    pub act_planes: Option<(crate::quant::ActPlanes, usize)>,
+    /// The CPU's prompt GEMM where none is selected (`OXINFER_PREFILL_GEMM`,
+    /// [`crate::kernels::set_prefill_gemm`]); `None`: the engine's default
+    /// ([`crate::kernels::PrefillGemm::Fast`]). [`default_prompt_gemm`] at load: the exact
+    /// kernels for Qwen4's routed models.
+    pub prompt_gemm: Option<crate::kernels::PrefillGemm>,
 }
+
+/// The int8 planes of a model's CPU decode activations at load ([`QwenModel::act_planes`]):
+/// `OXINFER_QWEN_ACT_PLANES` for every model of the family (one digit for all products, or
+/// five: attention and dense projections, the experts' gate / up, their down, a dense MLP's
+/// down, the output head), else [`ROUTED_DECODE_PLANES`] (the head [`HEAD_PLANES`] at most)
+/// for Qwen4's routed models (`exp`: the Qwen4 architecture), else none (the process's,
+/// `OXINFER_ACT_PLANES`).
+pub fn default_act_planes(cfg: &QwenConfig, exp: bool) -> Option<(crate::quant::ActPlanes, usize)> {
+    static E: std::sync::OnceLock<Option<(crate::quant::ActPlanes, usize)>> = std::sync::OnceLock::new();
+    let env = *E.get_or_init(|| {
+        let v = std::env::var("OXINFER_QWEN_ACT_PLANES").ok();
+        let (p, more) = v.as_deref().and_then(crate::quant::ActPlanes::parse)?;
+        Some((p, more.first().copied().unwrap_or(p.dense)))
+    });
+    env.or(routed_qwen4(cfg, exp).then(|| {
+        (
+            crate::quant::ActPlanes::all(ROUTED_DECODE_PLANES),
+            ROUTED_DECODE_PLANES.min(HEAD_PLANES),
+        )
+    }))
+}
+
+/// The CPU prompt GEMM of a model where none is selected ([`QwenModel::prompt_gemm`]):
+/// [`ROUTED_PROMPT_GEMM`] for Qwen4's routed models, else none (the engine's default).
+/// `OXINFER_PREFILL_GEMM=fast` (or `int8x2`) selects another.
+pub fn default_prompt_gemm(cfg: &QwenConfig, exp: bool) -> Option<crate::kernels::PrefillGemm> {
+    routed_qwen4(cfg, exp).then_some(ROUTED_PROMPT_GEMM)
+}
+
+/// A Qwen4 model with routed experts (Qwen4-35B-A3B).
+fn routed_qwen4(cfg: &QwenConfig, exp: bool) -> bool {
+    exp && cfg.num_experts.is_some()
+}
+
+/// The planes of [`default_act_planes`] for a routed Qwen4 model without the environment's.
+/// Its routers turn the int8 rounding of one plane into other experts at near ties, as
+/// Inkling-2's do: on a DGX Spark (Qwen4-35B-A3B UD-Q4_K_M, seven prompts, 200 greedy tokens
+/// each after a float prompt pass) a step is 1.8e-3 to 2.9e-2 in mean KL from the float pass
+/// with one plane and six of the seven texts part from the float pass's; with two, 7.5e-6 to
+/// 3.7e-3 and four part; with three, 1.6e-10 to 5.8e-5 and none does, at 26.4 to 27.4, 24.5 to
+/// 25.6 and 23.1 to 24.2 tok/s (docs/qwen4.md).
+pub const ROUTED_DECODE_PLANES: usize = 3;
+
+/// Most planes of the output head's input by default (it feeds nothing back).
+pub const HEAD_PLANES: usize = 2;
+
+/// The exact prompt kernels for a routed Qwen4 model: the engine's default
+/// ([`crate::kernels::PrefillGemm::Fast`]) leaves a prompt's positions 5e-3 to 4e-2 in mean KL
+/// from the float pass (29 of 430 top tokens moved on a long prompt) and five of seven greedy
+/// texts decoded after it part from the float pass's, whatever the steps' planes; the exact
+/// kernels cost the CPU's prompt 39% of its speed on a DGX Spark at 430 tokens (171 -> 104
+/// tok/s; `int8x2` 110, and 1.2e-3 away) (docs/qwen4.md).
+pub const ROUTED_PROMPT_GEMM: crate::kernels::PrefillGemm = crate::kernels::PrefillGemm::Exact;
 
 /// The gated query projection from its two halves stored apart (llama.cpp's MiniCPM5 GGUF: `q`
 /// the `[nh * hd, h]` queries, `g` their gates, both in one ggml format): each head's query rows
@@ -1367,6 +1430,8 @@ impl<'a> QwenModel<'a> {
             }
             cfg.num_hidden_layers = range.len();
         }
+        let act_planes = default_act_planes(&cfg, exp.is_some());
+        let prompt_gemm = default_prompt_gemm(&cfg, exp.is_some());
         Ok(Self {
             cfg,
             quant,
@@ -1384,6 +1449,8 @@ impl<'a> QwenModel<'a> {
             part,
             kv_half: false,
             lamq_head,
+            act_planes,
+            prompt_gemm,
         })
     }
 
@@ -2784,6 +2851,9 @@ impl<'a> QwenModel<'a> {
         }
         let _unit = crate::stream::enter(&self.stream, self.layers.len());
         let _timer = prof::start(Cat::Head);
+        let _planes = self
+            .act_planes
+            .map(|p| crate::quant::act_planes_scope(crate::quant::ActPlanes::all(p.1)));
         let mut logits = crate::kernels::zeros_from(t * self.cfg.vocab_size, 1 << 16);
         match &self.lamq_head {
             Some(hd) => hd.logits(hidden, t, &mut logits),
@@ -2885,6 +2955,8 @@ impl<'a> QwenModel<'a> {
     pub(crate) fn forward_impl(&self, sess: &mut QwenSession, tokens: &[u32], mm: &[(usize, &[f32])], record: bool, gpu: bool) -> Vec<f32> {
         let t = tokens.len();
         assert!(t > 0);
+        let _planes = self.act_planes.map(|p| crate::quant::act_planes_scope(p.0));
+        let _gemm = crate::kernels::prompt_gemm_scope(self.prompt_gemm);
         // (The pass's snapshot buffers stay for the next one.)
         if let Some(r) = sess.gpu_rec.take() {
             sess.gpu_snap = SnapSpare(r.states);

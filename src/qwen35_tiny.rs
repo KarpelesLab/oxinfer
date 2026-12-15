@@ -980,6 +980,61 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A model's own int8 planes for the CPU's decode kernels ([`QwenModel::act_planes`]) on
+    /// int8 matrices: passes of 7 tokens have the one-token steps' bits whatever the planes,
+    /// and the steps with three planes are nearer the float pass (the prompt in one pass on
+    /// the f32 kernels) than those with one. (A random tiny model routes at near ties, so no
+    /// bound on the distance itself: `examples/planes_check` measures it.)
+    #[test]
+    fn qwen4_decode_planes_cpu() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-planes-{}", std::process::id()));
+        super::write_qwen4(&dir, false).unwrap();
+        let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+        let mut m = QwenModel::load(QwenConfig::load(&dir).unwrap(), files, Quant::Q8).unwrap();
+        // What a routed Qwen4 model loads with: three planes (two for the head), exact prompts.
+        if std::env::var_os("OXINFER_QWEN_ACT_PLANES").is_none() {
+            let p = crate::qwen::ROUTED_DECODE_PLANES;
+            assert!(m.act_planes == Some((crate::quant::ActPlanes::all(p), p.min(crate::qwen::HEAD_PLANES))));
+        }
+        assert_eq!(m.prompt_gemm, Some(crate::qwen::ROUTED_PROMPT_GEMM));
+        let (v, prompt) = (m.cfg.vocab_size, toks(42, 9));
+        let run = |m: &QwenModel, chunk: usize| -> Vec<f32> {
+            let mut s = m.new_session();
+            prompt
+                .chunks(chunk)
+                .flat_map(|c| {
+                    let hs = m.forward_impl(&mut s, c, &[], false, false);
+                    m.logits(&hs, c.len())
+                })
+                .collect()
+        };
+        let float = run(&m, prompt.len());
+        let far = |x: &[f32]| {
+            x.chunks(v).zip(float.chunks(v)).fold(0f32, |w, (x, y)| {
+                let scale = y.iter().fold(0f32, |w, v| w.max(v.abs()));
+                w.max(x.iter().zip(y).fold(0f32, |w, (p, q)| w.max((p - q).abs())) / scale)
+            })
+        };
+        let mut dist = Vec::new();
+        for planes in [1usize, 2, 3] {
+            m.act_planes = Some((crate::quant::ActPlanes::all(planes), planes.min(crate::qwen::HEAD_PLANES)));
+            let one = run(&m, 1);
+            assert_eq!(bits(&run(&m, 7)), bits(&one), "passes of 7 with {planes} planes");
+            dist.push(far(&one));
+        }
+        eprintln!(
+            "[Qwen4 on the CPU, int8 matrices: decode steps with 1 / 2 / 3 activation planes are {:.1e} / {:.1e} / {:.1e} of the logits' scale from the float pass]",
+            dist[0], dist[1], dist[2]
+        );
+        assert!(
+            dist[2] < dist[0],
+            "three planes ({:.1e}) no nearer than one ({:.1e})",
+            dist[2],
+            dist[0]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The n-gram table as FP8 rows with one scale (Qwen/Qwen4-35B-A3B-FP8's layout) gives the
     /// logits of the same table in bf16, bit for bit, over a prompt that reads many of its rows.
     #[test]
