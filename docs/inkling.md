@@ -399,6 +399,45 @@ logits (KL 5.6e-3) on the prompt above; that is how this was found.
 The GGUF vocabulary (`tokenizer.ggml.pre` = `inkling2`: the GPT-4o split, merges ignored for
 whole words) gives the `tokenizers` library's ids.
 
+**Again on a DGX Spark** (December 2026: the released transformers 5.27.1 with torch 2.15 on
+the CPU, `tools/ref_inkling2_mini.py` unchanged but for `--prompt-out`; a reference run takes
+2 to 2.6 minutes and 84 to 90 GB), three chat prompts (code, prose and a question: 68, 49 and
+38 tokens, thinking effort 0) and 16 greedy steps each, `examples/inkling2_check` on the CUDA
+engine and on the CPU (aarch64). The release:
+
+| Path | Prompt (155 positions): max logit diff, mean KL, same top token | Decode (48 steps): max logit diff, mean KL, same top token | Greedy |
+|---|---|---|---:|
+| CUDA, each prompt as one pass (the prefill GEMMs) | 1.1e-4 to 1.4e-4, 2.8e-11 to 3.8e-11, 155 | 7.0e-5 to 8.9e-5, 1.1e-12 to 4.9e-12, 48 | 48/48 |
+| CUDA, prompts in passes of 7 (the decode kernels) | 1.1e-4 to 1.4e-4, 2.5e-11 to 4.0e-11, 155 | 7.3e-5 to 9.0e-5, 1.1e-12 to 6.4e-12, 48 | 48/48 |
+| CPU, each prompt as one pass (the f32 GEMM), steps on the decode kernels | 1.1e-4 to 1.4e-4, 2.2e-11 to 3.7e-11, 155 | 1.9 to 5.8, 2.1e-4 to 9.2e-4, 48 | 48/48 |
+| CPU, prompts in passes of 7 (the decode kernels) | 10.6 to 14.0, 1.2e-2 to 7.6e-2, 145 | 4.3 to 8.1, 2.4e-4 to 2.2e-3, 48 | 48/48 |
+
+The GGUF files against the same reference outputs (the CUDA engine, each prompt as one pass;
+the CPU's f32 prompt pass gives the same figures to three digits, and the tokenizer of each
+file the reference's ids on the three prompts):
+
+| File | Prompt (155 positions): max logit diff, mean KL, same top token | Decode (48 steps): max logit diff, mean KL, same top token | Greedy |
+|---|---|---|---:|
+| ggml-org Q8_0 | 3.7 to 16.6, 2.3e-2 to 1.1e-1, 145 | 2.6 to 8.6, 1.9e-4 to 1.2e-3, 48 | 48/48 |
+| AtomicChat AD-Q4_K | 11.2 to 18.4, 6.9e-2 to 1.4e-1, 138 | 4.0 to 6.3, 9.9e-4 to 1.3e-2, 47 | 36/48 (code: 4 of 16) |
+| unsloth UD-IQ3_XXS | 18.2 to 24.7, 1.8e-1 to 3.9e-1, 124 | 10.3 to 16.9, 1.4e-2 to 1.9e-2, 46 | 24/48 (code and prose: 4 of 16) |
+
+So the engine's float paths are the reference on both devices (1.4e-4 at most, as on the
+24-token prompt above), and what is further away is rounding: of the CPU decode kernels'
+int8 activations, and of the files' requantized weights. Position by position
+(`inkling2_check --dump` against the reference's logits, code and question prompts), that
+distance sits at a few positions inside the prompt, where the model predicts the user's text:
+on the code prompt Q8_0 has a median KL of 1.4e-3 over the prompt's positions and a mean of
+1.1e-1, 3.9 of it at one position where the reference's top token has probability 0.49 (12.3
+in one logit, of the reference's rank 1351), and the release through the CPU decode kernels
+has 3.8 at that same position on the same logit; UD-IQ3_XXS has a median of 5.4e-2 there. Over
+the 16 steps of the reply the medians are 3.3e-5 (Q8_0), 1.6e-3 (UD-IQ3_XXS) and 2.0e-5 (the
+release on the CPU decode kernels). Where a file's greedy tokens leave the reference's (after
+4 tokens, AD-Q4_K on the code prompt, UD-IQ3_XXS on code and prose), its top token on the
+reference's own tokens is still the reference's at 14 or 15 of 16 steps: one token chosen
+otherwise, and another continuation from there. CUDA and the CPU follow the reference for the
+same number of tokens on all twelve file and prompt pairs.
+
 **Tiny random checkpoints** (`tools/inkling2_tiny.py --loop`: blocks of 3, layers 3-8 looped
 three times, a full layer in each looped block, rank-8 gates). A looped tiny model is far more
 sensitive to rounding than the plain ones: transformers' own float32 differs from its float64 by
@@ -1599,6 +1638,82 @@ layouts propose the CPU drafter's tokens (the draft logits 5.8e-7 relative apart
 decoding with 1 and 3 drafts a round gives the plain greedy tokens (80 tokens) with the draft
 pass on the GPU, with the drafter on the CPU beside the GPU target, and on the CPU alone.
 
+**On a DGX Spark** (GB10, CUDA, the drafter on the CPU beside the target; December 2026,
+another session's download running on the machine) the same was measured on
+`AtomicChat/Inkling-2-Mini-GGUF:AD-Q4_K` with the merged-layout drafter: three chat prompts
+(code, prose and a question, 38 to 68 tokens with the template), `--no-system --temp 0
+--prompt-cache none`. Decode tok/s, three runs of 128 tokens and two of 450 (the question's
+reply ends after 382), "3 drafts" `--draft auto --mtp-fixed --draft-tokens 3 --no-lookup`,
+"auto" `--draft auto --no-lookup`:
+
+| | | plain | 3 drafts | auto | prompt lookup alone | lookup and auto |
+|---|---|---:|---:|---:|---:|---:|
+| 128 tokens | code | 41.7-42.8 | 35.1-36.1 (60% of 136 accepted, 2.76 tokens a forward) | 37.9-39.2 | 42.6-45.1 | 37.9-38.3 |
+| | prose | 41.7-42.7 | 26.4-27.3 (36% of 182, 2.05) | 38.6-38.9 | 42.6-42.9 | 37.8-38.7 |
+| | chat | 41.8-42.8 | 25.4-26.1 (33% of 189, 1.98) | 39.1-39.5 | 42.6-43.3 | 39.0-39.3 |
+| 450 tokens | code | 41.3-42.1 | 36.6-36.7 (61% of 477, 2.81) | 41.7-42.1 | 41.8-42.6 | 40.3-41.8 |
+| | prose | 41.3-42.2 | 25.5-25.6 (32% of 688, 1.94) | 40.0-40.1 | 42.1 | 39.7-40.0 |
+| | chat (382) | 41.1-42.3 | 24.0-24.3 (28% of 621, 1.85) | 40.2-40.3 | 42.0-42.1 | 39.6-39.9 |
+
+A one-token step takes 24 ms there, a verification pass of 4 tokens 58 ms (2.4 steps) and a
+draft pass of 3 slots on the CPU 19 to 21 ms, so three drafts a round lose even at 60%
+accepted. The cost-aware rounds with prompt lookup, which were the default on a unified-memory
+CUDA device, decoded 6 to 12% slower than plain steps over 128 tokens and up to 6% slower over
+382 to 450 (one run of six 1% faster); prompt lookup alone was level with plain decoding or
+up to 6% faster. The other two files, two runs of 128 tokens (the same drafter): ggml-org's Q8_0
+decodes 32.5-32.6 tok/s plainly, 17.8-25.7 with 3 fixed drafts (28 to 55% accepted), 29.6-30.7
+in the cost-aware rounds, 32.4-32.8 with prompt lookup alone and 28.9-30.5 with both; unsloth's
+UD-IQ3_XXS 44.7-45.0 plainly, 40.0-41.1 in the cost-aware rounds, 43.9-46.7 with prompt lookup
+alone and 39.9-43.8 with both, and with 3 fixed drafts 24.4-30.4 on prose and the question (24
+and 37% accepted) and, on code, where 83% of 109 drafts are accepted (3.43 tokens a forward),
+48.6 in one run and 17.6 in the other. All 48 of these runs gave their file's plain greedy
+text. So the drafter is not a default on CUDA either (**By default on the GPU**,
+below): `Decodes::STEPS`, as an M1 to M3 class Apple GPU. A discrete card already decoded
+plainly by default (and the RTX PRO 6000 of [On the GPU](#on-the-gpu) measured 103-105 tok/s
+with the drafter against 120.7 plain).
+
+Every one of these runs gave the plain greedy text of its prompt (36 at 128 tokens, 24 at 382
+to 450: 3 fixed drafts, the cost-aware rounds, prompt lookup alone, and both), and with
+`OXINFER_CHECK_SPEC=1` (every verified position forwarded again alone, the top tokens
+compared) nothing was reported in a further 12 runs of 128 tokens. Through the engine's
+sessions (the CLI with a prompt cache, whose prompt is fed in parts for its checkpoints) 12
+more runs of 128 tokens gave the plain text of a session of that kind.
+
+`inkling2_bench MODEL --exact 2,4,8,16,17,24,32,64` on that machine (after 64 and 200 random
+tokens; the CPU with `--cpu` and 7 added). A CUDA pass of up to 16 tokens is its one-token
+passes bit for bit on the three files, and a longer one, which takes the prefill GEMMs (exact
+operands, f32 sums), is within 2.6e-5 in the logits, where Metal's half-precision operands
+are within 0.95 (the table above). Its logits come from head passes of 16 rows as on Metal
+(`Engine::logits`): nothing of the arena fault above.
+
+| File | CUDA, 2 to 16 tokens | CUDA, 17 to 64: max logit diff, mean KL, same top token | CPU, 2 to 7 | CPU, 8 to 64: max logit diff, mean KL, same top token |
+|---|---|---|---|---|
+| AtomicChat AD-Q4_K | 0 logits differ | 1.1e-5 to 2.4e-5, below 1e-10, 274 of 274 | 0 logits differ | 0.53 to 1.62, 1.0e-3 to 4.2e-3, 320 of 322 |
+| ggml-org Q8_0 | 0 logits differ | 1.1e-5 to 1.9e-5, below 1e-10, 274 of 274 | 0 logits differ | 0.78 to 1.69, 8.0e-4 to 4.1e-3, 320 of 322 |
+| unsloth UD-IQ3_XXS | 0 logits differ | 1.1e-5 to 2.6e-5, below 1e-10, 274 of 274 | 0 logits differ | 0.84 to 1.95, 1.5e-3 to 4.8e-3, 317 of 322 |
+
+(The CPU's column from 8 tokens is the distance between its float32 prompt kernels and its
+decode steps, which round activations to int8, as above.) Tiny random checkpoints hold the
+same on the device (`tests/cuda_inkling_exact.rs`: 22500 logits of passes of 2 to 16 tokens
+equal, bf16 and int8 matrices; passes of 17 to 48 tokens within 5.4e-7 of the one-token
+streams after the first layer application, none of 122 tokens routed otherwise with 8
+experts, and every row's logits within 8.9e-7 of the head of its own final stream), and the
+drafter beside a device target gives the plain greedy tokens (`tests/cuda_inkling_draft.rs`:
+three drafter layouts, 1 and 3 fixed drafts, prompt lookup beside them and in the cost-aware
+rounds). The three faults found on Metal (a fused sum in one kernel, logits past the arena's
+16 rows, a prefill router of other expert counts) have no counterpart in the CUDA engine: no
+change was needed there.
+
+CUDA against the CPU, greedy (`inkling2_bench MODEL -n 200 --part` on the three prompts'
+raw text, 26 to 56 tokens): of nine pairs of 200-token continuations two are the same and
+seven part, after 8 to 124 tokens. `--part` now also runs the parting position as one prompt
+pass on each side (float32 kernels on both), and in all seven the device's steps are its own
+prompt pass (1.1e-5 to 3.5e-5 apart in the logits), the CPU's prompt pass has the device's
+top token (0.10 to 0.19 from the device's logits), and the CPU's decode steps are 0.30 to 6.7
+from the CPU's own prompt pass: what parts is the int8 rounding of the CPU's decode kernels,
+by 1.9 to 6.7 at three positions of the code prompt where no logit is above 3.7 (a flat
+distribution: the largest logits elsewhere are 19 to 28).
+
 **Tree verification** (several candidates per slot, verified in one pass) is not worth it on
 this model: every node of a tree is a token of the verification pass and reads its own 8
 experts, 3.1-3.6 ms each (a fifth of a step), and a sibling only helps when the first choice
@@ -1611,12 +1726,13 @@ own draft pass. Shorter chains chosen per round (above) are the better use of th
 beside its GGUFs, the release's `mtp.safetensors`, or unsloth's draft in the download cache for
 the release and ggml-org's files) is used unasked where the passes run on a device that runs a
 verification pass for much less than its tokens in steps: Metal on an M4 / M5 class GPU
-(`--no-draft`, `draft=none` opt out). On the CPU, and on an M1 to M3 class Apple GPU (told by
+(`--no-draft`, `draft=none` opt out). On the CPU, on an M1 to M3 class Apple GPU (told by
 the device's name, as the decode kernels' tuning class; `OXINFER_METAL_TUNE=m3` / `m5` says
-otherwise), where it measured slower than plain decoding on every file tried (the M3 Ultra's
-table above), it is used only when asked for (`--draft PATH`, `--draft auto`, `--mtp`). The
+otherwise) and on CUDA, where it measured slower than plain decoding (the M3 Ultra's and the
+DGX Spark's tables above; an RTX PRO 6000 under [On the GPU](#on-the-gpu)), it is used only
+when asked for (`--draft PATH`, `--draft auto`, `--mtp`). The
 same rule decides whether `--model org/repo:QUANT` fetches the repository's drafter with the
-model (`dspark::Decodes`, `dspark::ByDefault::Device`): on the M3 Ultra
+model (`dspark::Decodes`, `dspark::ByDefault::Device`): on the M3 Ultra and on the DGX Spark
 `AtomicChat/Inkling-2-Mini-GGUF:AD-Q4_K --download-only` takes the model alone, as with
 `--device cpu` (`--draft auto` takes the 504 MB `dspark-Inkling-2-Mini-Q8_0.gguf` and uses it).
 Where it is a default, the decoder chooses each
@@ -1768,10 +1884,10 @@ served model takes adapters after its load too, with or without its MTP head dra
   share. The multi-token matvecs of the rest (2.2 ms more for 4 tokens than for 1) could shrink
   with kernels of their own (the decode library's reload each token's input per row pair).
 - A CUDA drafter (the DSpark / MTP block runs on the CPU there: no gain over plain decoding).
-- A drafter that pays on an M1 to M3 class Apple GPU: on an M3 Ultra a plain step takes 11 ms
-  and a verification pass of 4 tokens 2.8 of them (the experts each token reads for itself,
-  above), so 3 drafts a round would need nearly all of them accepted; the drafter is not a
-  default there. The class is told by the GPU's name and was measured on the M3 Ultra alone
+- A drafter that pays on an M1 to M3 class Apple GPU or on CUDA: on an M3 Ultra a plain step
+  takes 11 ms and a verification pass of 4 tokens 2.8 of them, on a DGX Spark 24 ms and 2.4
+  of them (the experts each token reads for itself, above), so 3 drafts a round would need
+  nearly all of them accepted; the drafter is not a default there. The class is told by the GPU's name and was measured on the M3 Ultra alone
   (not on an M1, M2 or M4), and on an M5 Max the low-bit files (UD-IQ3_XXS) were about even
   with the default rounds, not faster: the default there does not look at the file.
 - On CUDA, LoRA updates of the routed experts (AtomicChat's adapter has them): a request with
