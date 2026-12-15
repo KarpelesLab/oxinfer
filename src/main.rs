@@ -3255,6 +3255,11 @@ fn context_cut(held: &[u32]) {
     if let Some(lk) = LOOKUP.lock().unwrap().as_mut() {
         lk.set_tokens(held);
     }
+    ngram_cut(held);
+}
+
+/// The context of `--no-repeat-ngram` is the tokens `held`.
+fn ngram_cut(held: &[u32]) {
     let mut g = NGRAM.lock().unwrap();
     if g.0 > 0 {
         g.1 = held.to_vec();
@@ -3817,12 +3822,12 @@ fn run_deepseek4(mut args: Args) -> Result<()> {
         }
         d => d,
     };
+    // (DeepSeek V4 / V4.1, whose encoders render a conversation as a whole.)
+    let rendered = args.chat && fmt.conversation_prompt(&chat::Conversation::default()).is_some();
     let r = match &draft {
+        Some(d) if rendered => run_dspark_rendered(&args, &model, d, &tok, &eos, fmt, streamer.as_deref(), mm),
         Some(d) => run_dspark(&args, &model, d, &tok, &eos, fmt, streamer.as_deref(), mm),
-        // (DeepSeek V4 / V4.1, whose encoders render a conversation as a whole.)
-        None if args.chat && fmt.conversation_prompt(&chat::Conversation::default()).is_some() => {
-            run_chat_rendered(&args, &model, &tok, &eos, fmt, mm)
-        }
+        None if rendered => run_chat_rendered(&args, &model, &tok, &eos, fmt, mm),
         None => run_text(&args, &model, &tok, &eos, fmt, mm),
     };
     // (`mincore` over V4.1's 231 GB of files takes seconds: only when tracing.)
@@ -4853,24 +4858,15 @@ fn iv_requested(iv: &intervene_cli::IvArgs) -> bool {
         || iv.capture.is_some()
 }
 
-/// Generation with a DSpark draft (Mistral Large 4, DeepSeek V4, Qwen, Gemma 4), single prompt or
-/// chat.
-#[allow(clippy::too_many_arguments)]
-fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
+/// The decoder of `--draft` with a DSpark draft, as the options set it, with its prompt-lookup
+/// drafter.
+fn dspark_decoder<'m, M: oxinfer::dspark::Target<Sess: Clone>>(
     args: &Args,
-    model: &M,
-    draft: &oxinfer::dspark::Dspark,
-    tok: &Tokenizer,
+    model: &'m M,
+    draft: &'m oxinfer::dspark::Dspark<'m>,
     eos: &[u32],
-    fmt: &dyn ChatFormat,
-    stream: Option<&oxinfer::stream::Streamer>,
-    mm: Mm,
-) -> Result<()> {
+) -> oxinfer::dspark::DsparkDecoder<'m, M> {
     use oxinfer::dspark::{DsparkDecoder, DsparkOptions};
-    let (mm_text, mut mm_feats) = mm;
-    if args.tools || args.dump_logits.is_some() || args.print_prompt || iv_requested(&args.iv) {
-        bail!("DSpark decoding does not combine with --tools, --dump-logits, --print-prompt or interventions");
-    }
     // Qwen / Gemma 4 drafts: the whole block, cost-aware (a draft or a plain step per round, the
     // verified length) unless fixed or streaming (where the cutoff p_min decides, see the
     // README). Mistral Large 4 / DeepSeek V4: 3 drafts.
@@ -4893,9 +4889,6 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
         v.fast_draft = args.fast_draft;
         v
     };
-    let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
-        .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
-        .with_min_p(args.min_p);
     let mut opts = opts;
     opts.draft_tokens = opts.draft_tokens.min(draft.verify_cap().unwrap_or(usize::MAX));
     let mut dec = DsparkDecoder::new(model, draft, opts);
@@ -4903,6 +4896,11 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
     if let (Some(lk), Some(cap)) = (dec.lookup.as_mut(), draft.verify_cap()) {
         lk.opts.max_draft = lk.opts.max_draft.min(cap);
     }
+    dec
+}
+
+/// The line that says how a DSpark decoder decodes.
+fn dspark_note<M: oxinfer::dspark::Target>(args: &Args, dec: &oxinfer::dspark::DsparkDecoder<M>) {
     eprintln!(
         "[DSpark speculative decoding: {} draft tokens{}, {}{}]",
         dec.opts.draft_tokens,
@@ -4914,6 +4912,102 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
             ", exact verification"
         }
     );
+}
+
+/// A reply decoded in DSpark rounds from the `logits` of a prompt of which `fed` was just
+/// prefilled (in `prefill_secs`), printed as it comes, with the run's report lines: the
+/// decoding's result and the reply as printed.
+#[allow(clippy::too_many_arguments)]
+fn dspark_reply<M: oxinfer::dspark::Target<Sess: Clone>>(
+    args: &Args,
+    dec: &mut oxinfer::dspark::DsparkDecoder<M>,
+    tok: &Tokenizer,
+    eos: &[u32],
+    fmt: &dyn ChatFormat,
+    stream: Option<&oxinfer::stream::Streamer>,
+    sampler: &mut Sampler,
+    logits: &[f32],
+    fed: &[u32],
+    prefill_secs: f64,
+) -> (generate::Decoded, Said) {
+    prof::reset();
+    let before = dec.stats.clone();
+    let s0 = stream.map(|s| s.stats());
+    let mut printer = Printer::new(fmt, reply_thinks(args), tok);
+    ngram_begin(sampler, fed);
+    let d = generate::decode_rounds(dec, logits, sampler, eos, args.max_tokens, &mut |out| printer.print(tok, out));
+    let out = &d.tokens;
+    ngram_end(sampler, out);
+    printer.finish(tok, out, eos);
+    if args.show_tokens {
+        eprintln!("[output ids: {out:?}]");
+    }
+    let st = &dec.stats;
+    let (rounds, drafted, accepted) = (
+        st.rounds - before.rounds,
+        st.drafted - before.drafted,
+        st.accepted - before.accepted,
+    );
+    let n = out.len().saturating_sub(1);
+    report(fed.len(), prefill_secs, n, d.secs);
+    eprintln!(
+        "[DSpark: {rounds} target forwards for {n} tokens = {:.2} tok/forward; drafts accepted {accepted}/{drafted} = {:.0}%; \
+         per-round histogram {:?}; drafting {:.2}s, verification {:.2}s ({:.0} ms per forward)]",
+        n as f64 / rounds.max(1) as f64,
+        100.0 * accepted as f64 / drafted.max(1) as f64,
+        st.per_round,
+        st.draft_secs - before.draft_secs,
+        st.verify_secs - before.verify_secs,
+        1e3 * (st.verify_secs - before.verify_secs) / rounds.max(1) as f64
+    );
+    if let Some(lk) = &dec.lookup {
+        let l = &lk.stats;
+        eprintln!(
+            "[lookup (since start): {} rounds verified lookup drafts, accepted {}/{} = {:.0}%, {} vetoed]",
+            l.rounds,
+            l.accepted,
+            l.drafted,
+            100.0 * l.accepted as f64 / l.drafted.max(1) as f64,
+            l.vetoed
+        );
+    }
+    if let (Some(s), Some(s0)) = (stream, s0) {
+        let sd = s.stats() - s0;
+        eprintln!(
+            "[stream: {}; {:.2} GB read per forward]",
+            stream_line(&sd, n, d.secs),
+            sd.bytes_read as f64 / 1e9 / rounds.max(1) as f64
+        );
+    }
+    if args.profile {
+        prof::report(d.secs, out.len());
+    }
+    (d, printer.said)
+}
+
+/// Generation with a DSpark draft (Mistral Large 4, DeepSeek V4, Qwen, Gemma 4), single prompt or
+/// chat.
+#[allow(clippy::too_many_arguments)]
+fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
+    args: &Args,
+    model: &M,
+    draft: &oxinfer::dspark::Dspark,
+    tok: &Tokenizer,
+    eos: &[u32],
+    fmt: &dyn ChatFormat,
+    stream: Option<&oxinfer::stream::Streamer>,
+    mm: Mm,
+) -> Result<()> {
+    use oxinfer::dspark::DsparkDecoder;
+    let (mm_text, mut mm_feats) = mm;
+    if args.tools || args.dump_logits.is_some() || args.print_prompt || iv_requested(&args.iv) {
+        bail!("DSpark decoding does not combine with --tools, --dump-logits, --print-prompt or interventions");
+    }
+    let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
+        .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
+        .with_min_p(args.min_p);
+    let mut dec = dspark_decoder(args, model, draft, eos);
+    dspark_note(args, &dec);
     let chunk = args.prefill_chunk.unwrap_or(256);
     let mut unfed: Option<u32> = None;
     let mut turn = |dec: &mut DsparkDecoder<M>, text: &chat::Prompt| -> Result<()> {
@@ -4935,59 +5029,8 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
         let logits = dec.prefill_mm(&ids, chunk, &overrides);
         let prefill_secs = t.elapsed().as_secs_f64();
         prefill_trace_end(ps0, ids.len(), prefill_secs);
-        prof::reset();
-        let before = dec.stats.clone();
-        let s0 = stream.map(|s| s.stats());
-        let mut printer = Printer::new(fmt, reply_thinks(args), tok);
-        ngram_begin(&mut sampler, &ids);
-        let d = generate::decode_rounds(dec, &logits, &mut sampler, eos, args.max_tokens, &mut |out| printer.print(tok, out));
+        let (d, _) = dspark_reply(args, dec, tok, eos, fmt, stream, &mut sampler, &logits, &ids, prefill_secs);
         unfed = d.unfed;
-        let out = d.tokens;
-        ngram_end(&mut sampler, &out);
-        printer.finish(tok, &out, eos);
-        if args.show_tokens {
-            eprintln!("[output ids: {out:?}]");
-        }
-        let st = &dec.stats;
-        let (rounds, drafted, accepted) = (
-            st.rounds - before.rounds,
-            st.drafted - before.drafted,
-            st.accepted - before.accepted,
-        );
-        let n = out.len().saturating_sub(1);
-        report(ids.len(), prefill_secs, n, d.secs);
-        eprintln!(
-            "[DSpark: {rounds} target forwards for {n} tokens = {:.2} tok/forward; drafts accepted {accepted}/{drafted} = {:.0}%; \
-             per-round histogram {:?}; drafting {:.2}s, verification {:.2}s ({:.0} ms per forward)]",
-            n as f64 / rounds.max(1) as f64,
-            100.0 * accepted as f64 / drafted.max(1) as f64,
-            st.per_round,
-            st.draft_secs - before.draft_secs,
-            st.verify_secs - before.verify_secs,
-            1e3 * (st.verify_secs - before.verify_secs) / rounds.max(1) as f64
-        );
-        if let Some(lk) = &dec.lookup {
-            let l = &lk.stats;
-            eprintln!(
-                "[lookup (since start): {} rounds verified lookup drafts, accepted {}/{} = {:.0}%, {} vetoed]",
-                l.rounds,
-                l.accepted,
-                l.drafted,
-                100.0 * l.accepted as f64 / l.drafted.max(1) as f64,
-                l.vetoed
-            );
-        }
-        if let (Some(s), Some(s0)) = (stream, s0) {
-            let sd = s.stats() - s0;
-            eprintln!(
-                "[stream: {}; {:.2} GB read per forward]",
-                stream_line(&sd, n, d.secs),
-                sd.bytes_read as f64 / 1e9 / rounds.max(1) as f64
-            );
-        }
-        if args.profile {
-            prof::report(d.secs, out.len());
-        }
         Ok(())
     };
     if !args.chat {
@@ -5027,6 +5070,118 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
             next_turn_prompt(fmt, args, &[], line)
         };
         turn(&mut dec, &text)?;
+    }
+    Ok(())
+}
+
+/// `--chat` with a DSpark draft for a chat format that renders a conversation as a whole
+/// (DeepSeek V4 / V4.1), as [`run_chat_rendered`] does it without a draft: each turn the
+/// conversation is rendered again as the format's encoder writes it, so a past reply's
+/// reasoning is where the encoder keeps it (`--keep-reasoning`) and gone where it drops it. The
+/// decoder goes back to what its session shares with the new prompt, the target and the draft's
+/// context together ([`oxinfer::dspark::DsparkDecoder::cut_to`]: within the session's rollback,
+/// else to the checkpoint taken at the end of the previous prompt), and the rest is fed to both.
+#[allow(clippy::too_many_arguments)]
+fn run_dspark_rendered<M: oxinfer::dspark::CheckpointTarget<Sess: Clone>>(
+    args: &Args,
+    model: &M,
+    draft: &oxinfer::dspark::Dspark,
+    tok: &Tokenizer,
+    eos: &[u32],
+    fmt: &dyn ChatFormat,
+    stream: Option<&oxinfer::stream::Streamer>,
+    mm: Mm,
+) -> Result<()> {
+    use oxinfer::engine::{ChatConfig, Message, SystemPrompt};
+    let (mm_text, mm_feats) = mm;
+    if args.tools || args.dump_logits.is_some() || args.print_prompt || iv_requested(&args.iv) {
+        bail!("DSpark decoding does not combine with --tools, --dump-logits, --print-prompt or interventions");
+    }
+    let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
+        .with_repetition_penalty(args.repetition_penalty.unwrap_or(1.0))
+        .with_min_p(args.min_p);
+    let mut dec = dspark_decoder(args, model, draft, eos);
+    dspark_note(args, &dec);
+    let chunk = args.prefill_chunk.unwrap_or(256);
+    let h = model.hidden_size();
+    let mut cfg = ChatConfig::default();
+    chat_config(args, &mut cfg);
+    // (The default system prompt tells the date: the first turn's stays.)
+    cfg.system = system_prompt(args).map_or(SystemPrompt::None, SystemPrompt::Text);
+    let mut messages: Vec<Message> = Vec::new();
+    // The tokens the target's session holds (the draft's context is the same positions).
+    let mut held: Vec<u32> = Vec::new();
+    let stdin = std::io::stdin();
+    loop {
+        eprint!("> ");
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim_end_matches(['\n', '\r']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        // The attachments belong to the first turn.
+        messages.push(if messages.is_empty() && !mm_feats.is_empty() {
+            Message::user(line).with_media(attachments(args))
+        } else {
+            Message::user(line)
+        });
+        let ids = oxinfer::engine::conversation_ids_with(fmt, tok, &cfg, &messages, &mut |_| Ok(mm_text.clone()))?
+            .context("this chat format does not render whole conversations")?;
+        if args.show_tokens {
+            eprintln!("[prompt ids ({}): {ids:?}]", ids.len());
+        }
+        // What the decoder keeps: the tokens its session shares with the prompt (one at least
+        // is left to feed), as far back as the target and the draft can both go. A reply's last
+        // token that was committed but never run is not in the session: the prompt brings it.
+        let n = model.session_len(&dec.sess);
+        let common = held.iter().zip(&ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
+        let keep = if common >= n { n } else { dec.reachable(common) };
+        if keep < n {
+            if keep == 0 {
+                // (A new decoder: nothing of the session or of the draft's context is kept.)
+                dec = dspark_decoder(args, model, draft, eos);
+            } else {
+                dec.cut_to(keep)?;
+            }
+        }
+        held.truncate(keep);
+        ngram_cut(&held);
+        if keep > 0 {
+            eprintln!("[{keep} prompt tokens reused]");
+        }
+        let overrides = oxinfer::mm::overrides(&ids, &mm_feats, h)?;
+        let over = |from: usize, to: usize| -> Vec<(usize, Vec<f32>)> {
+            let part = overrides.iter().filter(|o| o.0 >= from && o.0 < to);
+            part.map(|(p, e)| (p - from, e.clone())).collect()
+        };
+        // The prompt but its last token, where the next turn comes back to when the encoder
+        // writes this reply another way (a checkpoint of the target and of the draft), then
+        // that token. (A prefill also moves the lookup drafter's context to the session's.)
+        let last = ids.len() - 1;
+        let t = Instant::now();
+        let ps0 = prefill_trace_start();
+        if keep < last {
+            dec.prefill_mm(&ids[keep..last], chunk, &over(keep, last));
+        }
+        dec.checkpoint(2);
+        let logits = dec.prefill_mm(&ids[last..], chunk, &over(last, ids.len()));
+        let prefill_secs = t.elapsed().as_secs_f64();
+        prefill_trace_end(ps0, ids.len() - keep, prefill_secs);
+        let (d, said) = dspark_reply(args, &mut dec, tok, eos, fmt, stream, &mut sampler, &logits, &ids[keep..], prefill_secs);
+        // (The reply's tokens the target has run: all but the last one, which a round commits
+        // without running it.)
+        let ran = model.session_len(&dec.sess).saturating_sub(ids.len()).min(d.tokens.len());
+        held = ids;
+        held.extend_from_slice(&d.tokens[..ran]);
+        // (The reply as the engine holds one: with its reasoning in thinking mode.)
+        let mut m = Message::assistant(said.text);
+        if reply_thinks(args) {
+            m = m.with_reasoning(said.thinking);
+        }
+        messages.push(m);
     }
     Ok(())
 }

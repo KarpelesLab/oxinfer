@@ -691,6 +691,93 @@ fn deepseek_chat_keeps_reasoning_as_the_encoder() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// The `--draft` chat loop (`--prompt-cache none`, a DSpark draft) on DeepSeek V4 / V4.1 feeds
+/// what the encoder writes, as the plain loop does: the conversation is rendered again each
+/// turn, so a past reply's reasoning is gone where the encoder drops it (thinking mode) and
+/// stays with `--keep-reasoning`. The decoder (the target's session and the draft's context)
+/// goes back to what it shares with the new prompt and the rest is fed; its greedy replies are
+/// those of the plain loop without a draft, turn after turn.
+#[test]
+fn deepseek_draft_chat_keeps_reasoning_as_the_encoder() {
+    let dir = temp("ds4-draft-chat-reasoning");
+    let base = oxinfer::deepseek4::tiny::SPECIAL_BASE;
+    let (eos, user, assistant, think, think_end) = (base + 1, base + 2, base + 3, base + 5, base + 6);
+    let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<u32>>();
+    for (model, v41) in [("v4", false), ("v41", true)] {
+        let cfg = oxinfer::deepseek4::tiny::write_chat_tasks(&dir.join(model), v41, false, serde_json::json!({})).unwrap();
+        // (Not beside the model: only the runs that name it draft.)
+        let draft = format!("{model}-draft.gguf");
+        oxinfer::deepseek4::tiny::write_draft(&dir.join(&draft), &cfg, 7, 5).unwrap();
+        let run = |with_draft: bool, options: &[&str], lines: &str| {
+            let drafting = ["--draft", &draft];
+            let args = [
+                &["--model", model, "--chat", "--system", "Be brief.", "--max-tokens", "6"][..],
+                &["--prompt-cache", "none"],
+                if with_draft { &drafting[..] } else { &[] },
+                options,
+            ]
+            .concat();
+            chat_turns_logged(&dir, &args, lines)
+        };
+        let next = |first: &[u32], reply: &[u32], open: u32| [first, reply, &[eos, user], &bytes("Bye"), &[assistant, open]].concat();
+        let printed = |shown: &str| shown.replace("\x1b[2m", "").replace("\x1b[0m", "");
+        let common = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        // (thinking mode, the reasoning kept, the token the reply's prompt ends with)
+        for (options, kept, open) in [
+            (&["--think"][..], false, think),
+            (&["--think", "--keep-reasoning"], true, think),
+            (&[], false, think_end),
+        ] {
+            let thinks = options.contains(&"--think");
+            // A first turn whose reply (of a random model) has no token of the chat format
+            // among its 6, so that the reply is the text it prints.
+            let (line, first, said) = ["Hi", "Hello", "Hey", "Yes", "No", "One", "Two", "Six"]
+                .into_iter()
+                .find_map(|line| {
+                    let (p, (o, shown), _) = run(true, options, &format!("{line}\n"));
+                    let text = printed(&shown).strip_suffix('\n').unwrap().to_string();
+                    (o[0].iter().all(|&t| t < base) && !text.is_empty()).then(|| (line, p[0].clone(), text))
+                })
+                .unwrap_or_else(|| panic!("{model} {options:?}: every reply has a token of the chat format"));
+            let lines = format!("{line}\nBye\nBye\n");
+            let (p, (o, _), log) = run(true, options, &lines);
+            assert_eq!(p[0], first, "{model} {options:?}");
+            let want = match (thinks, kept) {
+                // `<think>reasoning</think>` and an empty reply.
+                (true, true) => next(&first, &[bytes(&said), vec![think_end]].concat(), open),
+                // `</think>` in place of the first turn's `<think>`, and an empty reply.
+                (true, false) => next(&first[..first.len() - 1], &[think_end], open),
+                // The reply's text.
+                (false, _) => next(&first, &bytes(&said), open),
+            };
+            assert_eq!(p[1], want, "{model} {options:?}");
+            if thinks && !kept && o[1].iter().all(|&t| t < base) {
+                assert_eq!(p[2], next(&want[..want.len() - 1], &[think_end], think), "{model} {options:?}");
+            }
+            // The decoder goes back to what it shares with the prompt: the first prompt but its
+            // last token where the reasoning is dropped, the first prompt and the reply's
+            // tokens it ran otherwise.
+            let reused = common(&[&first[..], &o[0][..o[0].len() - 1]].concat(), &want);
+            if thinks && !kept {
+                assert_eq!(reused, first.len() - 1, "{model} {options:?}");
+            } else {
+                assert!(reused >= first.len(), "{model} {options:?}: {reused}");
+            }
+            assert!(
+                log.contains(&format!("[{reused} prompt tokens reused]")),
+                "{model} {options:?}: {reused} not reused: {log}"
+            );
+            assert_eq!(log.matches("[DSpark: ").count(), 3, "{model} {options:?}: {log}");
+            // The plain loop without a draft: the same prompts and the same greedy replies
+            // (the draft's rounds verify on the kernels of one-token steps).
+            let (pp, (po, _), _) = run(false, options, &lines);
+            assert_eq!(p, pp, "{model} {options:?}: prompts");
+            assert_eq!(o, po, "{model} {options:?}: replies");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// `--latest-reminder` and `--task` with a model whose chat format has neither: an error that
 /// names the flag, in the plain decoding loop and through the engine alike.
 #[test]

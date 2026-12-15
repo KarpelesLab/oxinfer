@@ -429,8 +429,13 @@ the engine: it renders the conversation again each turn (`engine::conversation_i
 back to what its session shares with the new prompt (within the session's rollback of 64
 positions, else to the checkpoint it takes at the end of each prompt) and feeds the rest, so
 the prompt's ids are the encoder's there too (the same test). With a DSpark draft
-(`--draft`) that loop still appends each turn to its context, where the replies stay as the
-model wrote them, reasoning included.
+(`--draft`) that loop does the same with its decoder: the target's session and the draft's
+context go back together to what they share with the new prompt (`DsparkDecoder::reachable` /
+`cut_to`, as the engine does it; a checkpoint of both at the end of each prompt) and the rest
+is fed to both, the prompt lookup's context with them
+(`deepseek_draft_chat_keeps_reasoning_as_the_encoder`: the second and third turns' ids for
+both models, with the reasoning dropped, kept, and without thinking; the greedy replies are
+those of the loop without a draft).
 `--latest-reminder` and `--task` are an error for a model of another chat format, in every
 loop.
 
