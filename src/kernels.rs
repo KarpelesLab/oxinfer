@@ -2423,6 +2423,7 @@ pub(crate) struct ThreadSettings {
     decode_max: usize,
     moe_batched: u8,
     prefill_gemm: u8,
+    act_planes: u16,
 }
 
 impl ThreadSettings {
@@ -2433,6 +2434,7 @@ impl ThreadSettings {
             decode_max: DECODE_MAX_HERE.with(|c| c.get()),
             moe_batched: MOE_BATCHED_HERE.with(|c| c.get()),
             prefill_gemm: PREFILL_GEMM_HERE.with(|c| c.get()),
+            act_planes: crate::quant::act_planes_here(),
         }
     }
 
@@ -2459,6 +2461,7 @@ impl ThreadSettings {
         DECODE_MAX_HERE.with(|c| c.set(self.decode_max));
         MOE_BATCHED_HERE.with(|c| c.set(self.moe_batched));
         PREFILL_GEMM_HERE.with(|c| c.set(self.prefill_gemm));
+        crate::quant::set_act_planes_here(self.act_planes);
     }
 }
 
@@ -3007,13 +3010,16 @@ pub(crate) fn matmul_quant_multi_post_at<M: QMat>(
     let mode = multi_token_kernels();
     // Two tokens: the pair kernels already unpack each block once, and keep both accumulators in
     // registers.
-    let multi = !gemm && (3..=MULTI_MAX).contains(&t) && mode != MultiTokenKernels::Pairs;
+    // (The rows the kernels read: as many times the tokens as the activations have planes.)
+    let ka = xa.as_ref().map(|xa| xa.kern());
+    let kt = ka.map_or(t, |ka| ka.t);
+    let multi = !gemm && (3..=MULTI_MAX).contains(&kt) && mode != MultiTokenKernels::Pairs;
     let pairs =
-        (multi && mode == MultiTokenKernels::Auto && cpu_has_i8mm() && refs.iter().any(|j| !j.m.dense() && j.m.multi(t) == Some(true)))
-            .then(|| PairAct::new(xa.as_ref().unwrap()));
+        (multi && mode == MultiTokenKernels::Auto && cpu_has_i8mm() && refs.iter().any(|j| !j.m.dense() && j.m.multi(kt) == Some(true)))
+            .then(|| PairAct::new(ka.unwrap()));
     #[cfg(target_arch = "x86_64")]
-    if let Some(xa) = xa.as_ref().filter(|xa| lanes_wanted(xa, mode) && refs.iter().any(|j| j.m.lanes(t))) {
-        xa.lanes();
+    if let Some(ka) = ka.filter(|ka| lanes_wanted(ka, mode) && refs.iter().any(|j| j.m.lanes(kt))) {
+        ka.lanes();
     }
     let run = |b: usize| {
         let (j, r0, r1) = blocks[b / tchunks];
@@ -3126,7 +3132,8 @@ fn decode_act<'a, M: QMat + 'a>(ms: impl Iterator<Item = &'a M> + Clone, x: &[f3
     let mut q = ms.filter(|m| !m.dense());
     let k = crate::quant::want_q8k(n_in) && q.clone().any(|m| m.q8k());
     let per32 = !k || q.any(|m| !m.q8k());
-    crate::quant::quantize_act_with(x, t, n_in, per32, k)
+    let np = crate::quant::act_planes(crate::quant::ActUse::Dense);
+    crate::quant::quantize_act_planes(x, t, n_in, per32, k, np)
 }
 
 /// Whether a decode pass over `xa` may read it with the tokens side by side ([`QMat::lanes`]).
@@ -3138,6 +3145,87 @@ fn lanes_wanted(xa: &QAct, mode: MultiTokenKernels) -> bool {
 /// Decode kernels: rows `r0..r1` of `m` against all `xa.t` activation rows into `y[c*n_out + r]`,
 /// with the multi-token kernels when `multi` (and the matrix has them), else token pairs.
 unsafe fn decode_rows<M: QMat>(m: &M, xa: &QAct, pairs: Option<&PairAct>, multi: bool, y: *mut f32, r0: usize, r1: usize) {
+    let Some(w) = xa.planes.as_deref() else {
+        return unsafe { decode_rows_plane(m, xa, pairs, multi, y, r0, r1) };
+    };
+    // Several planes ([`QAct::planes`]): each token's rows as so many tokens of the kernels
+    // (which unpack a weight block once for all of them), into this thread's buffer, and their
+    // sum in the planes' order.
+    let (t, n_out, n) = (xa.t, m.n_out(), r1 - r0);
+    let np = w.t / t;
+    // All the rows at once on the multi-token kernels (several tokens whose rows they take),
+    // else a token's rows at a time. Where the outputs are too wide for a buffer of every row
+    // (a vocabulary's, several tokens): a token's rows at a time, gathered, or a row at a time.
+    let per_token = (t == 1 || !multi) && (2..=4).contains(&np);
+    let cap = PLANES_TMP_MAX.load(std::sync::atomic::Ordering::Relaxed);
+    let whole = w.t * n_out <= cap;
+    let gathered = !whole && (2..=4).contains(&np) && np * n_out <= cap;
+    PLANES_TMP.with(|tmp| {
+        let mut tmp = tmp.borrow_mut();
+        let need = if whole {
+            w.t * n_out
+        } else {
+            n_out * if gathered { np } else { 1 }
+        };
+        if tmp.len() < need {
+            tmp.resize(need, 0.0);
+        }
+        let p = tmp.as_mut_ptr();
+        // SAFETY: this call owns rows `r0..r1` of every token's outputs; the kernels write
+        // `p[c * n_out + r]` for the rows `c` of `w` (`p[r]` for one row at a time).
+        unsafe {
+            if whole && !per_token {
+                decode_rows_plane(m, w, pairs, multi, p, r0, r1);
+            }
+            for c in 0..t {
+                let yr = std::slice::from_raw_parts_mut(y.add(c * n_out + r0), n);
+                let row = |k: usize| std::slice::from_raw_parts(p.add(k * n_out + r0), n);
+                if whole {
+                    if per_token {
+                        m.rows_tc(w, np * c, np, p, r0, r1);
+                    }
+                    yr.copy_from_slice(row(np * c));
+                } else if gathered {
+                    let rows: Vec<usize> = (np * c..np * (c + 1)).collect();
+                    m.rows_tc(&w.gather(&rows), 0, np, p, r0, r1);
+                    yr.copy_from_slice(row(0));
+                } else {
+                    m.rows_t1(w, np * c, y.add(c * n_out), r0, r1);
+                }
+                for k in 1..np {
+                    if !whole && !gathered {
+                        m.rows_t1(w, np * c + k, p, r0, r1);
+                    }
+                    let at = if whole {
+                        np * c + k
+                    } else if gathered {
+                        k
+                    } else {
+                        0
+                    };
+                    for (o, l) in yr.iter_mut().zip(row(at)) {
+                        *o += *l;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Most elements of [`PLANES_TMP`] (the outputs of every row of a product with several planes
+/// run whole). Lowered by tests, which run the narrower buffers' paths: the results are the same
+/// bits.
+pub(crate) static PLANES_TMP_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 20);
+
+thread_local! {
+    /// The outputs of the planes' rows in [`decode_rows`], before they are added.
+    // Already const; clippy (1.100) still flags it on Android's thread-local implementation.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static PLANES_TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`decode_rows`] of one plane of the activations.
+unsafe fn decode_rows_plane<M: QMat>(m: &M, xa: &QAct, pairs: Option<&PairAct>, multi: bool, y: *mut f32, r0: usize, r1: usize) {
     let t = xa.t;
     // (Two tokens: on the multi-token kernels only where the matrix has them side by side.)
     #[cfg(target_arch = "x86_64")]
@@ -3217,20 +3305,32 @@ pub fn matmul_quant_batch<M: QMat>(xs: &[QAct], jobs: &mut [(&M, usize, &mut [f3
         .iter()
         .enumerate()
         .map(|(i, xa)| {
-            (i8mm && multi(xa.t) && refs.iter().any(|(j, ji)| *ji == i && j.m.multi(xa.t) == Some(true))).then(|| PairAct::new(xa))
+            let ka = xa.kern();
+            (i8mm && multi(ka.t) && refs.iter().any(|(j, ji)| *ji == i && j.m.multi(ka.t) == Some(true))).then(|| PairAct::new(ka))
         })
         .collect();
     #[cfg(target_arch = "x86_64")]
     for (i, xa) in xs.iter().enumerate() {
-        if lanes_wanted(xa, mode) && refs.iter().any(|(j, ji)| *ji == i && j.m.lanes(xa.t)) {
-            xa.lanes();
+        let ka = xa.kern();
+        if lanes_wanted(ka, mode) && refs.iter().any(|(j, ji)| *ji == i && j.m.lanes(ka.t)) {
+            ka.lanes();
         }
     }
     pool::run(blocks.len(), &|b| {
         let (j, r0, r1) = blocks[b];
         let (job, i) = refs[j as usize];
         let xa = &xs[i];
-        unsafe { decode_rows(job.m, xa, pairs[i].as_ref(), multi(xa.t), job.y.get(), r0 as usize, r1 as usize) }
+        unsafe {
+            decode_rows(
+                job.m,
+                xa,
+                pairs[i].as_ref(),
+                multi(xa.kern().t),
+                job.y.get(),
+                r0 as usize,
+                r1 as usize,
+            )
+        }
     });
 }
 
@@ -3253,12 +3353,15 @@ pub(crate) fn matmul_quant_glu<M: QMat>(gate: &M, up: &M, x: &[f32], t: usize, a
     prof::add_bytes(total);
     let xa = decode_act([gate, up].into_iter(), x, t, n_in);
     let mode = multi_token_kernels();
-    let multi = (3..=MULTI_MAX).contains(&t) && mode != MultiTokenKernels::Pairs;
-    let pairs = (multi && mode == MultiTokenKernels::Auto && cpu_has_i8mm() && (gate.multi(t) == Some(true) || up.multi(t) == Some(true)))
-        .then(|| PairAct::new(&xa));
+    let ka = xa.kern();
+    let kt = ka.t;
+    let multi = (3..=MULTI_MAX).contains(&kt) && mode != MultiTokenKernels::Pairs;
+    let pairs =
+        (multi && mode == MultiTokenKernels::Auto && cpu_has_i8mm() && (gate.multi(kt) == Some(true) || up.multi(kt) == Some(true)))
+            .then(|| PairAct::new(ka));
     #[cfg(target_arch = "x86_64")]
-    if lanes_wanted(&xa, mode) && (gate.lanes(t) || up.lanes(t)) {
-        xa.lanes();
+    if lanes_wanted(ka, mode) && (gate.lanes(kt) || up.lanes(kt)) {
+        ka.lanes();
     }
     // Blocks as `matmul_quant_multi` sizes them for the two matrices together, in whole blocks
     // of 32 rows of each.
@@ -3267,7 +3370,7 @@ pub(crate) fn matmul_quant_glu<M: QMat>(gate: &M, up: &M, x: &[f32], t: usize, a
     let mut g = scratch_local(t * inter);
     let mut u = scratch_local(t * inter);
     let (gp, up_) = (SendPtr(g.as_mut_ptr()), SendPtr(u.as_mut_ptr()));
-    let fill = crate::quant::QActFill::new(t, inter);
+    let fill = crate::quant::QActFill::new(t, inter, crate::quant::act_planes(crate::quant::ActUse::MlpDown));
     // The per-256 form: the task that completes a block of 256 activations (counted in rows done)
     // quantizes it.
     use crate::quant::QK8K;
@@ -3391,7 +3494,7 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
             (gp, if u.is_empty() { gp } else { SendPtr(u.as_mut_ptr()) })
         })
         .collect();
-    let fill = crate::quant::QActFill::new(rows, inter);
+    let fill = crate::quant::QActFill::new(rows, inter, crate::quant::act_planes(crate::quant::ActUse::ExpertDown));
     use crate::quant::QK8K;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let done: Vec<AtomicUsize> = (0..if fill.has_k() { rows * inter / QK8K } else { 0 })
@@ -3436,20 +3539,22 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
         .iter()
         .enumerate()
         .map(|(i, xa)| {
+            let ka = xa.kern();
             let wants = glu
                 .iter()
                 .filter(|j| j.x == i)
-                .any(|j| j.gate.multi(xa.t) == Some(true) || j.up.multi(xa.t) == Some(true))
-                || prefs.iter().any(|(j, ji)| *ji == i && j.m.multi(xa.t) == Some(true));
-            (i8mm && multi(xa.t) && wants).then(|| PairAct::new(xa))
+                .any(|j| j.gate.multi(ka.t) == Some(true) || j.up.multi(ka.t) == Some(true))
+                || prefs.iter().any(|(j, ji)| *ji == i && j.m.multi(ka.t) == Some(true));
+            (i8mm && multi(ka.t) && wants).then(|| PairAct::new(ka))
         })
         .collect();
     #[cfg(target_arch = "x86_64")]
     for (i, xa) in xs.iter().enumerate() {
-        let wants = glu.iter().filter(|j| j.x == i).any(|j| j.gate.lanes(xa.t) || j.up.lanes(xa.t))
-            || prefs.iter().any(|(j, ji)| *ji == i && j.m.lanes(xa.t));
-        if lanes_wanted(xa, mode) && wants {
-            xa.lanes();
+        let ka = xa.kern();
+        let wants = glu.iter().filter(|j| j.x == i).any(|j| j.gate.lanes(ka.t) || j.up.lanes(ka.t))
+            || prefs.iter().any(|(j, ji)| *ji == i && j.m.lanes(ka.t));
+        if lanes_wanted(ka, mode) && wants {
+            ka.lanes();
         }
     }
     let ns = side.map_or(0, |s| s.0);
@@ -3462,7 +3567,7 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
         if j >= ng {
             let (job, i) = prefs[j - ng];
             let xa = &xs[i];
-            unsafe { decode_rows(job.m, xa, pairs[i].as_ref(), multi(xa.t), job.y.get(), r0, r1) };
+            unsafe { decode_rows(job.m, xa, pairs[i].as_ref(), multi(xa.kern().t), job.y.get(), r0, r1) };
             return;
         }
         let job = &glu[j];
@@ -3475,8 +3580,9 @@ pub(crate) fn matmul_quant_glu_batch<M: QMat>(
         // `matmul_quant_glu`).
         unsafe {
             let p = pairs[job.x].as_ref();
-            decode_rows(job.gate, xa, p, multi(xa.t), gp.get(), job.g0 + r0, job.g0 + r1);
-            decode_rows(job.up, xa, p, multi(xa.t), up_.get(), job.u0 + r0, job.u0 + r1);
+            let multi = multi(xa.kern().t);
+            decode_rows(job.gate, xa, p, multi, gp.get(), job.g0 + r0, job.g0 + r1);
+            decode_rows(job.up, xa, p, multi, up_.get(), job.u0 + r0, job.u0 + r1);
             for c in 0..xa.t {
                 let gs = std::slice::from_raw_parts_mut(gp.get().add(c * gn + job.g0 + r0), r1 - r0);
                 let us = std::slice::from_raw_parts_mut(up_.get().add(c * un + job.u0 + r0), r1 - r0);
@@ -4812,6 +4918,8 @@ mod tests {
 
     #[test]
     fn quantized_kernels_match_reference() {
+        // (The kernels' own rounding, whatever `OXINFER_ACT_PLANES` says.)
+        let _one = crate::quant::act_planes_scope(crate::quant::ActPlanes::ONE);
         crate::pool::init(2);
         let (n_out, n_in) = (37usize, 4096 + 32); // odd rows, blocks not a multiple of 4
         let mut seed = 42u64;

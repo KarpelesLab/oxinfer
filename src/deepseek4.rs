@@ -1535,7 +1535,7 @@ fn grouped_out(c: &DeepSeek4Config, a: &Attn, att: &[f32], t: usize, gate: Optio
                 for ti in 0..t {
                     xi[ti * gd..(ti + 1) * gd].copy_from_slice(&att[ti * nh * hd + gi * gd..ti * nh * hd + (gi + 1) * gd]);
                 }
-                crate::quant::quantize_act(&xi, t, gd)
+                crate::quant::quantize_act_n(&xi, t, gd, crate::quant::act_planes(crate::quant::ActUse::Dense))
             })
             .collect();
         let mut ys = vec![vec![0f32; t * r]; g];

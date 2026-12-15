@@ -2815,7 +2815,7 @@ impl<'a> Model<'a> {
             let lp = crate::moe::LogitsOut(logits.as_mut_ptr());
             // SAFETY: task `i` writes chunk `i` of `logits` alone.
             let side = |i: usize| unsafe { crate::moe::router_chunk(&m.router, &xn, h, ne, i, lp) };
-            let xq = crate::quant::quantize_act(&hn, t, h);
+            let xq = crate::quant::quantize_act_n(&hn, t, h, crate::quant::act_planes(crate::quant::ActUse::Dense));
             let jobs = [(&layer.gate, 0, &layer.up, 0, 0)];
             match linear_glu_batch_q(
                 std::slice::from_ref(&xq),

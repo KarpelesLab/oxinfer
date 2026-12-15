@@ -300,6 +300,135 @@ fn quantize_q8_from<T: QSrc>(w: &[T], n_out: usize, n_in: usize) -> QMatrix {
     }
 }
 
+/// How many int8 planes the activations of each kind of product of a decode pass are rounded
+/// to (1 to [`MAX_PLANES`]): a plane holds the values to 7 bits and a sign per block of 32, each
+/// further one the rounding residuals of the planes before it, quantized the same way (two
+/// planes: about 16 bits, three: float32's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActPlanes {
+    /// Matmuls over a shared input ([`crate::kernels::matmul_quant_multi`]: attention
+    /// projections, a dense MLP's gate and up, an output head).
+    pub dense: usize,
+    /// A mixture of experts' gate and up projections.
+    pub expert_in: usize,
+    /// A mixture of experts' down projections (their input is the gated activation).
+    pub expert_down: usize,
+    /// A dense MLP's down projection after its fused gate / up.
+    pub mlp_down: usize,
+}
+
+/// Most planes of [`ActPlanes`].
+pub const MAX_PLANES: usize = 3;
+
+/// A product of [`ActPlanes`].
+#[derive(Clone, Copy)]
+pub(crate) enum ActUse {
+    Dense,
+    ExpertIn,
+    ExpertDown,
+    MlpDown,
+}
+
+impl ActPlanes {
+    /// One plane everywhere (the decode kernels' own rounding).
+    pub const ONE: ActPlanes = ActPlanes::all(1);
+
+    /// `n` planes for every product.
+    pub const fn all(n: usize) -> Self {
+        ActPlanes {
+            dense: n,
+            expert_in: n,
+            expert_down: n,
+            mlp_down: n,
+        }
+    }
+
+    /// `"N"` (every product) or one digit per product in the fields' order (`"1221"`); further
+    /// digits are the caller's (returned as they are, 0 where missing).
+    pub fn parse(v: &str) -> Option<(Self, Vec<usize>)> {
+        let d: Vec<usize> = v
+            .trim()
+            .chars()
+            .map(|c| c.to_digit(10).map(|d| d as usize))
+            .collect::<Option<_>>()?;
+        if d.is_empty() || d.iter().any(|n| !(1..=MAX_PLANES).contains(n)) {
+            return None;
+        }
+        Some(match d[..] {
+            [n] => (Self::all(n), Vec::new()),
+            [a, b, c, e, ..] => (
+                ActPlanes {
+                    dense: a,
+                    expert_in: b,
+                    expert_down: c,
+                    mlp_down: e,
+                },
+                d[4..].to_vec(),
+            ),
+            _ => return None,
+        })
+    }
+
+    /// Two bits a product, and [`ACT_PLANES_SET`].
+    fn code(self) -> u16 {
+        let f = |n: usize, at: u32| (n.clamp(1, MAX_PLANES) as u16 - 1) << at;
+        ACT_PLANES_SET | f(self.dense, 0) | f(self.expert_in, 2) | f(self.expert_down, 4) | f(self.mlp_down, 6)
+    }
+}
+
+/// Set in a thread's own [`ActPlanes::code`] ([`act_planes_scope`]).
+const ACT_PLANES_SET: u16 = 0x8000;
+
+thread_local! {
+    /// This thread's [`ActPlanes`] over the process-wide ones (0: none set), see
+    /// [`act_planes_scope`].
+    // Already const; clippy (1.100) still flags it on Android's thread-local implementation.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static ACT_PLANES_HERE: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+/// Restores the calling thread's previous planes when dropped ([`act_planes_scope`]).
+#[must_use]
+pub(crate) struct ActPlanesScope(u16);
+
+impl Drop for ActPlanesScope {
+    fn drop(&mut self) {
+        ACT_PLANES_HERE.with(|c| c.set(self.0));
+    }
+}
+
+/// Until the guard drops, the decode passes this thread runs (and the pool jobs it runs) round
+/// their activations to these planes.
+pub(crate) fn act_planes_scope(p: ActPlanes) -> ActPlanesScope {
+    ActPlanesScope(ACT_PLANES_HERE.with(|c| c.replace(p.code())))
+}
+
+/// The calling thread's raw setting (for [`crate::kernels::ThreadSettings`]).
+pub(crate) fn act_planes_here() -> u16 {
+    ACT_PLANES_HERE.with(|c| c.get())
+}
+
+/// Sets what [`act_planes_here`] returned on another thread.
+pub(crate) fn set_act_planes_here(v: u16) {
+    ACT_PLANES_HERE.with(|c| c.set(v));
+}
+
+/// The planes of the activations of a product `what` now: the thread's ([`act_planes_scope`]),
+/// else `OXINFER_ACT_PLANES` ([`ActPlanes::parse`]; one plane by default).
+pub(crate) fn act_planes(what: ActUse) -> usize {
+    let here = ACT_PLANES_HERE.with(|c| c.get());
+    let code = if here & ACT_PLANES_SET != 0 {
+        here
+    } else {
+        static ENV: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+        *ENV.get_or_init(|| {
+            let p = std::env::var("OXINFER_ACT_PLANES").ok().and_then(|v| ActPlanes::parse(&v));
+            p.map_or(ActPlanes::ONE, |p| p.0).code()
+        })
+    };
+    1 + ((code >> (2 * what as u32)) & 3) as usize
+}
+
 /// Quantized activations `[t, n_in]`: int8 values and one scale per block.
 #[allow(dead_code)]
 #[non_exhaustive]
@@ -325,6 +454,11 @@ pub struct QAct {
     /// The same activations quantized per 256 for the K-quant decode kernels (see [`Q8K`]),
     /// when [`act_q8k`] is on and `n_in` is a multiple of 256.
     pub k: Option<Q8K>,
+    /// The activations in `p` planes ([`ActPlanes`], `p` from 2), in the same forms: `p t`
+    /// rows, row `p c` being row `c` here and each row after it the rounding residuals of the
+    /// rows before, quantized as a row of their own. The decode drivers then run a token's rows
+    /// as `p` tokens of the kernels (each weight block unpacked once) and add their products.
+    pub(crate) planes: Option<Box<QAct>>,
     /// The per-32 form with the tokens side by side ([`LaneAct`]), made on first use.
     #[cfg(target_arch = "x86_64")]
     pub(crate) lanes: std::sync::OnceLock<LaneAct>,
@@ -834,6 +968,87 @@ impl QActPtrs {
         }
     }
 
+    /// The per-32 form of the `np` planes in `w` of the blocks `b0..` here (counted over all
+    /// rows), whose values `src` were quantized: plane `p`'s blocks are `bw + p * step..`
+    /// there. The first is a copy of these blocks; each further one the residuals
+    /// `src - scale * q` of the planes before it, quantized as blocks of their own. The
+    /// residuals' float sums are zero: the first plane's already are the exact sums of the
+    /// values.
+    ///
+    /// # Safety
+    /// All in bounds, these blocks written, and no other call covers them.
+    unsafe fn planes(&self, w: &QActPtrs, np: usize, b0: usize, bw: usize, step: usize, src: &[f32]) {
+        let nb = src.len() / QBLOCK;
+        // SAFETY: the caller's contract.
+        unsafe {
+            let (h, o) = (self.out(b0, nb), w.out(bw, nb));
+            o.q.copy_from_slice(h.q);
+            o.scales.copy_from_slice(h.scales);
+            o.sums.copy_from_slice(h.sums);
+            o.fsums.copy_from_slice(h.fsums);
+            o.hsums.copy_from_slice(h.hsums);
+            o.neg8.copy_from_slice(h.neg8);
+            o.neg32h.copy_from_slice(h.neg32h);
+            for (i, blk) in src.as_chunks::<QBLOCK>().0.iter().enumerate() {
+                let mut r = *blk;
+                let (mut s, mut q) = (h.scales[i], &h.q[i * QBLOCK..(i + 1) * QBLOCK]);
+                for p in 1..np {
+                    for (r, &q) in r.iter_mut().zip(q) {
+                        *r -= s * q as f32;
+                    }
+                    let o = w.out(bw + p * step + i, 1);
+                    let (amax, [s0, s1]) = quantize_block(&r, o.q);
+                    o.scales[0] = amax / 127.0;
+                    o.sums[0] = s0 + s1;
+                    o.neg8[0] = -8 * (s0 + s1);
+                    o.neg32h[0] = -32 * s0;
+                    o.neg32h[1] = -32 * s1;
+                    o.fsums[0] = 0.0;
+                    o.hsums[0] = 0.0;
+                    o.hsums[1] = 0.0;
+                    (s, q) = (o.scales[0], std::slice::from_raw_parts(o.q.as_ptr(), QBLOCK));
+                }
+            }
+        }
+    }
+
+    /// The [`Q8K`] form of the `np` planes in `w` of the values `e0..e0 + src.len()` here (whole
+    /// blocks of 256): plane `p`'s values are `ew + p * step..` there. A copy, then the
+    /// residuals of the per-256 values, plane after plane.
+    ///
+    /// # Safety
+    /// As [`QActPtrs::fill_k`] for each, with these blocks written.
+    unsafe fn planes_k(&self, w: &QActPtrs, np: usize, e0: usize, ew: usize, step: usize, src: &[f32]) {
+        let n = src.len();
+        // SAFETY: the caller's contract.
+        unsafe {
+            let wp = (w.k.get(), w.kd.get(), w.ks.get(), w.kbs.get());
+            let h = Q8K::out((self.k.get(), self.kd.get(), self.ks.get(), self.kbs.get()), e0, n);
+            let o = Q8K::out(wp, ew, n);
+            o.q.copy_from_slice(h.q);
+            o.d.copy_from_slice(h.d);
+            o.s.copy_from_slice(h.s);
+            o.bs.copy_from_slice(h.bs);
+            for (i, blk) in src.as_chunks::<QK8K>().0.iter().enumerate() {
+                let mut r = *blk;
+                let (mut d, mut ss, mut q) = (h.d[i], &h.s[8 * i..8 * i + 8], &h.q[i * QK8K..(i + 1) * QK8K]);
+                for p in 1..np {
+                    for (j, (r, &q)) in r.iter_mut().zip(q).enumerate() {
+                        *r -= d * ss[j / 32] as f32 * q as f32;
+                    }
+                    let at = ew + p * step + i * QK8K;
+                    w.fill_k(at, &r);
+                    let o = Q8K::out(wp, at, QK8K);
+                    (d, ss, q) = (
+                        o.d[0],
+                        std::slice::from_raw_parts(o.s.as_ptr(), 8),
+                        std::slice::from_raw_parts(o.q.as_ptr(), QK8K),
+                    );
+                }
+            }
+        }
+    }
+
     /// The [`Q8K`] form of `src`, values `e0..e0 + src.len()` counted over all rows (whole blocks
     /// of 256).
     ///
@@ -890,6 +1105,7 @@ impl QAct {
                 n_in,
                 per32: true,
                 k: None,
+                planes: None,
                 #[cfg(target_arch = "x86_64")]
                 lanes: std::sync::OnceLock::new(),
             }
@@ -949,6 +1165,7 @@ impl Drop for QAct {
                 n_in: 0,
                 per32: true,
                 k: self.k.take(),
+                planes: None,
                 #[cfg(target_arch = "x86_64")]
                 lanes: std::sync::OnceLock::new(),
             };
@@ -968,14 +1185,26 @@ impl Drop for QAct {
 pub(crate) struct QActFill {
     xa: QAct,
     p: QActPtrs,
+    /// The arrays of the planes (`xa.planes`) and their number, when the activations have
+    /// several.
+    planes: Option<(QActPtrs, usize)>,
 }
 
 impl QActFill {
-    pub(crate) fn new(t: usize, n_in: usize) -> Self {
-        let mut xa = QAct::zeroed(t, n_in, want_q8k(n_in));
+    /// For `t` rows of `n_in`, in `np` planes ([`QAct::planes`] from 2).
+    pub(crate) fn new(t: usize, n_in: usize, np: usize) -> Self {
+        let k = want_q8k(n_in);
+        let mut xa = QAct::zeroed(t, n_in, k);
+        let planes = (np > 1).then(|| {
+            let mut w = Box::new(QAct::zeroed(np * t, n_in, k));
+            let p = QActPtrs::new(&mut w);
+            xa.planes = Some(w);
+            (p, np)
+        });
         Self {
             p: QActPtrs::new(&mut xa),
             xa,
+            planes,
         }
     }
 
@@ -994,7 +1223,12 @@ impl QActFill {
         assert!(self.has_k() && ti < self.xa.t && e0.is_multiple_of(QK8K) && src.len().is_multiple_of(QK8K) && e0 + src.len() <= n_in);
         // SAFETY: in bounds (checked above); disjoint from other calls' blocks (the caller's
         // contract).
-        unsafe { self.p.fill_k(ti * n_in + e0, src) }
+        unsafe {
+            self.p.fill_k(ti * n_in + e0, src);
+            if let Some((w, np)) = &self.planes {
+                self.p.planes_k(w, *np, ti * n_in + e0, np * ti * n_in + e0, n_in, src);
+            }
+        }
     }
 
     /// Quantizes `src`, elements `e0..e0 + src.len()` of row `ti` (whole blocks of 32), in the
@@ -1008,7 +1242,13 @@ impl QActFill {
         let (b0, nb) = ((ti * n_in + e0) / QBLOCK, src.len() / QBLOCK);
         // SAFETY: in bounds (checked above); disjoint from other calls' blocks (the caller's
         // contract).
-        unsafe { quantize_row(src, self.p.out(b0, nb)) }
+        unsafe {
+            quantize_row(src, self.p.out(b0, nb));
+            if let Some((w, np)) = &self.planes {
+                let bpr = n_in / QBLOCK;
+                self.p.planes(w, *np, b0, b0 + (np - 1) * ti * bpr, bpr, src);
+            }
+        }
     }
 
     /// The activations (every block filled).
@@ -1023,14 +1263,30 @@ pub fn quantize_act(x: &[f32], t: usize, n_in: usize) -> QAct {
     quantize_act_with(x, t, n_in, true, want_q8k(n_in))
 }
 
+/// [`quantize_act`] in `np` planes ([`QAct::planes`] from 2).
+pub(crate) fn quantize_act_n(x: &[f32], t: usize, n_in: usize, np: usize) -> QAct {
+    quantize_act_planes(x, t, n_in, true, want_q8k(n_in), np)
+}
+
 /// [`quantize_act`] with the per-32 form only if `per32` (else its arrays are left as they were:
 /// [`QAct::per32`] off) and the [`Q8K`] form only if `k` (`n_in` a multiple of 256). Each row's
 /// values in a form are the same whichever forms are made.
 pub(crate) fn quantize_act_with(x: &[f32], t: usize, n_in: usize, per32: bool, k: bool) -> QAct {
+    quantize_act_planes(x, t, n_in, per32, k, 1)
+}
+
+/// [`quantize_act_with`] in `np` planes ([`QAct::planes`] from 2, in the same forms).
+pub(crate) fn quantize_act_planes(x: &[f32], t: usize, n_in: usize, per32: bool, k: bool, np: usize) -> QAct {
     assert_eq!(x.len(), t * n_in);
     assert!(per32 || k, "activations quantized in no form");
     let mut xa = QAct::zeroed(t, n_in, k);
     xa.per32 = per32;
+    let mut planes = (np > 1).then(|| {
+        let mut w = Box::new(QAct::zeroed(np * t, n_in, k));
+        w.per32 = per32;
+        w
+    });
+    let wp = planes.as_mut().map(|w| QActPtrs::new(w));
     let bpr = n_in / QBLOCK;
     let p = QActPtrs::new(&mut xa);
     // SAFETY: each call takes its own row.
@@ -1038,9 +1294,15 @@ pub(crate) fn quantize_act_with(x: &[f32], t: usize, n_in: usize, per32: bool, k
         let xr = &x[ti * n_in..(ti + 1) * n_in];
         if per32 {
             quantize_row(xr, p.out(ti * bpr, bpr));
+            if let Some(wp) = &wp {
+                p.planes(wp, np, ti * bpr, np * ti * bpr, bpr, xr);
+            }
         }
         if k {
             p.fill_k(ti * n_in, xr);
+            if let Some(wp) = &wp {
+                p.planes_k(wp, np, ti * n_in, np * ti * n_in, n_in, xr);
+            }
         }
     };
     if t == 1 {
@@ -1049,10 +1311,17 @@ pub(crate) fn quantize_act_with(x: &[f32], t: usize, n_in: usize, per32: bool, k
         // Rows in parallel (several tokens: speculative verification, prefill).
         crate::pool::run(t, &row);
     }
+    xa.planes = planes;
     xa
 }
 
 impl QAct {
+    /// What the decode kernels read: the planes when the activations have several
+    /// ([`QAct::planes`]: as many times the rows), else these.
+    pub(crate) fn kern(&self) -> &QAct {
+        self.planes.as_deref().unwrap_or(self)
+    }
+
     /// Rows `rows` (in that order) as their own `QAct`: the same values as quantizing those rows
     /// of the input alone, since every row is quantized on its own.
     pub fn gather(&self, rows: &[usize]) -> QAct {
@@ -1081,6 +1350,11 @@ impl QAct {
                 d: pick(&k.d, n / QK8K, rows),
                 s: pick(&k.s, n / 32, rows),
                 bs: pick(&k.bs, n / 16, rows),
+            }),
+            planes: self.planes.as_ref().map(|w| {
+                let p = w.t / self.t.max(1);
+                let all: Vec<usize> = rows.iter().flat_map(|&r| p * r..p * (r + 1)).collect();
+                Box::new(w.gather(&all))
             }),
             #[cfg(target_arch = "x86_64")]
             lanes: std::sync::OnceLock::new(),
@@ -1502,7 +1776,7 @@ mod q8k_tests {
             check(&xa.gather(&[0, 1, 2]));
         }
         if want_q8k(n) {
-            let fill = QActFill::new(t, n);
+            let fill = QActFill::new(t, n, 1);
             assert!(fill.has_k());
             for ti in 0..t {
                 for e in (0..n).step_by(QK8K) {
@@ -1513,6 +1787,98 @@ mod q8k_tests {
                 }
             }
             check(&fill.finish());
+        }
+    }
+}
+
+#[cfg(test)]
+mod plane_tests {
+    use super::*;
+
+    /// Activations in two and three planes: plane 0 is the one-plane rounding, the planes'
+    /// values add up to the input 127 times closer with each plane, the float sums of the later
+    /// planes are zero, and a block-by-block fill ([`QActFill`]) and a gather of rows make the
+    /// arrays that quantizing does.
+    #[test]
+    fn planes_add_up_to_the_input() {
+        // (Rows with and without the per-256 form.)
+        for n in [2 * QK8K + 64, 2 * QK8K] {
+            planes_of(3, n);
+        }
+    }
+
+    fn planes_of(t: usize, n: usize) {
+        let mut seed = 11u64;
+        let x: Vec<f32> = (0..t * n)
+            .map(|i| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let v = ((seed >> 33) % 2001) as f32 / 1000.0 - 1.0;
+                if i % 17 == 0 { 30.0 * v } else { v }
+            })
+            .collect();
+        let same = |a: &QAct, b: &QAct, what: &str| {
+            assert_eq!((a.t, a.n_in), (b.t, b.n_in), "{what}");
+            assert_eq!(a.q, b.q, "{what}");
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&a.scales), bits(&b.scales), "{what}");
+            assert_eq!(bits(&a.fsums), bits(&b.fsums), "{what}");
+            assert_eq!(bits(&a.hsums), bits(&b.hsums), "{what}");
+            assert_eq!((&a.sums, &a.neg8, &a.neg32h), (&b.sums, &b.neg8, &b.neg32h), "{what}");
+        };
+        let one = quantize_act(&x, t, n);
+        assert!(one.planes.is_none());
+        for np in 2..=MAX_PLANES {
+            let xa = quantize_act_n(&x, t, n, np);
+            same(&xa, &one, "the rows beside the planes");
+            let w = xa.planes.as_deref().unwrap();
+            assert_eq!((w.t, w.n_in), (np * t, n));
+            same(&w.gather(&(0..t).map(|c| np * c).collect::<Vec<_>>()), &one, "plane 0");
+            let bpr = n / QBLOCK;
+            for c in 0..t {
+                for b in 0..bpr {
+                    let amax = x[c * n + b * QBLOCK..][..QBLOCK].iter().fold(0f32, |m, v| m.max(v.abs()));
+                    for i in 0..QBLOCK {
+                        let e = b * QBLOCK + i;
+                        let got: f32 = (0..np)
+                            .map(|p| w.scales[(np * c + p) * bpr + b] * w.q[(np * c + p) * n + e] as f32)
+                            .sum();
+                        let step = amax / 127f32.powi(np as i32);
+                        assert!(
+                            (got - x[c * n + e]).abs() <= 0.51 * step + 1e-6 * amax,
+                            "{np} planes: {got} for {}",
+                            x[c * n + e]
+                        );
+                    }
+                    for p in 1..np {
+                        assert_eq!(w.fsums[(np * c + p) * bpr + b], 0.0);
+                        assert_eq!(w.hsums[2 * ((np * c + p) * bpr + b)], 0.0);
+                    }
+                }
+            }
+            // Rows gathered: the planes of those rows.
+            let g = xa.gather(&[2, 0]);
+            let alone: Vec<f32> = [&x[2 * n..3 * n], &x[..n]].concat();
+            let ga = quantize_act_n(&alone, 2, n, np);
+            same(&g, &ga, "gathered rows");
+            same(g.planes.as_deref().unwrap(), ga.planes.as_deref().unwrap(), "gathered planes");
+            // Filled block by block.
+            let fill = QActFill::new(t, n, np);
+            for ti in 0..t {
+                for e in (0..n).step_by(QBLOCK) {
+                    unsafe { fill.fill(ti, e, &x[ti * n + e..ti * n + e + QBLOCK]) };
+                }
+                if fill.has_k() {
+                    for e in (0..n / QK8K * QK8K).step_by(QK8K) {
+                        unsafe { fill.fill_k(ti, e, &x[ti * n + e..ti * n + e + QK8K]) };
+                    }
+                }
+            }
+            let f = fill.finish();
+            same(&f, &xa, "filled rows");
+            same(f.planes.as_deref().unwrap(), w, "filled planes");
+            if let (Some(a), Some(b)) = (&f.planes.as_deref().unwrap().k, &w.k) {
+                assert_eq!((&a.q, &a.s, &a.bs), (&b.q, &b.s, &b.bs), "filled per-256 planes");
+            }
         }
     }
 }

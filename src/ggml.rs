@@ -2342,6 +2342,8 @@ mod tests {
     /// bit-identical to a one-token pass.
     #[test]
     fn nvfp4_int8_kernels() {
+        // (The kernels' own rounding, whatever `OXINFER_ACT_PLANES` says.)
+        let _one = crate::quant::act_planes_scope(crate::quant::ActPlanes::ONE);
         crate::pool::init(3);
         assert_eq!(GgmlType::from_id(40), Some(GgmlType::NVFP4));
         let (n_out, n_in) = (19usize, 5 * 64);
@@ -2389,6 +2391,28 @@ mod tests {
                     let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
                     assert_eq!(bits(&y), bits(&y1), "t={t} factor={factor:?}");
                 }
+                // Two and three activation planes: each token's one-token bits, and the
+                // dequantized product.
+                for (np, tol) in [(2usize, 2e-4f32), (3, 2e-5)] {
+                    let _planes = crate::quant::act_planes_scope(crate::quant::ActPlanes::all(np));
+                    let mut y = vec![0f32; t * n_out];
+                    crate::kernels::matmul_quant_multi_at(&mut [(&m, &mut y[..])], &x, t, 15);
+                    for c in 0..t {
+                        let mut yc = vec![0f32; n_out];
+                        crate::kernels::matmul_quant_multi_at(&mut [(&m, &mut yc[..])], &x[c * n_in..(c + 1) * n_in], 1, 15);
+                        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                        assert_eq!(bits(&y[c * n_out..(c + 1) * n_out]), bits(&yc), "t={t} token {c}, {np} planes");
+                        for r in 0..n_out {
+                            let exact: f32 = (0..n_in).map(|i| w[r * n_in + i] * x[c * n_in + i]).sum();
+                            let mag: f32 = (0..n_in).map(|i| (w[r * n_in + i] * x[c * n_in + i]).abs()).sum();
+                            let got = yc[r];
+                            assert!(
+                                (got - exact).abs() <= tol * mag + 1e-4,
+                                "{np} planes, row {r}: {got} vs {exact} (of {mag})"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -2419,6 +2443,8 @@ mod tests {
     /// and grouped matmuls against references, for every type.
     #[test]
     fn gguf_matmuls_match_reference() {
+        // (The kernels' own rounding, whatever `OXINFER_ACT_PLANES` says.)
+        let _one = crate::quant::act_planes_scope(crate::quant::ActPlanes::ONE);
         crate::pool::init(3);
         let n_out = 21usize;
         for kind in GgmlType::ALL {
@@ -2462,6 +2488,8 @@ mod tests {
     /// unpack at once).
     #[test]
     fn decode_tokens_have_one_token_bits() {
+        // (The kernels' own rounding, whatever `OXINFER_ACT_PLANES` says.)
+        let _one = crate::quant::act_planes_scope(crate::quant::ActPlanes::ONE);
         crate::pool::init(3);
         crate::kernels::set_decode_max_tokens(15);
         let n_out = 23usize;
@@ -2502,6 +2530,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Activations in two and three int8 planes ([`crate::quant::ActPlanes`]): every quantized
+    /// type's decode products are then the float products of what the weights dequantize to (to
+    /// 1e-4 of the outputs' scale and to float rounding; one plane is 2e-3 to 3e-2 away), and a
+    /// pass of 2 to 15 tokens still gives every token the bits of its one-token pass.
+    #[test]
+    fn activation_planes_are_nearly_exact() {
+        crate::pool::init(3);
+        crate::kernels::set_decode_max_tokens(15);
+        let n_out = 23usize;
+        let mut worst = [0f32; 4];
+        for kind in GgmlType::ALL {
+            if kind.is_float() {
+                continue;
+            }
+            let n_in = if kind.block_size() != 32 { 3 * QK_K } else { 3 * QK_K + 96 };
+            let mut seed = 4321 + kind.id() as u64;
+            let raw = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
+            let m = GgufMatrix::from_bytes(kind, &raw, n_out, n_in).unwrap();
+            let mut wf = vec![0f32; n_out * n_in];
+            m.dequantize_rows(0, n_out, &mut wf);
+            for t in [1usize, 2, 3, 7, 8, 9, 15] {
+                // (Heavy tails: a few values far larger than their block's others.)
+                let x: Vec<f32> = (0..t * n_in)
+                    .map(|i| {
+                        let v = (lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0;
+                        if i % 13 == 0 { 9.0 * v } else { v * v * v }
+                    })
+                    .collect();
+                let yr = f32_reference(&wf, n_out, n_in, &x, t);
+                let far = |y: &[f32]| {
+                    let scale = yr.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-3);
+                    y.iter().zip(&yr).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / scale
+                };
+                for (np, tol) in [(1, 1e-1), (2, 2e-4), (3, 2e-5)] {
+                    let _planes = crate::quant::act_planes_scope(crate::quant::ActPlanes::all(np));
+                    let mut y = vec![0f32; t * n_out];
+                    matmul_quant_multi(&mut [(&m, &mut y[..])], &x, t);
+                    // The same bits with a buffer for one token's rows, and for one row.
+                    if np > 1 && t > 1 {
+                        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                        for cap in [np * n_out, n_out] {
+                            let before = crate::kernels::PLANES_TMP_MAX.swap(cap, std::sync::atomic::Ordering::Relaxed);
+                            let mut yn = vec![0f32; t * n_out];
+                            matmul_quant_multi(&mut [(&m, &mut yn[..])], &x, t);
+                            crate::kernels::PLANES_TMP_MAX.store(before, std::sync::atomic::Ordering::Relaxed);
+                            assert_eq!(bits(&yn), bits(&y), "{kind} t={t}, {np} planes, a buffer of {cap}");
+                        }
+                    }
+                    for c in 0..t {
+                        let mut yc = vec![0f32; n_out];
+                        matmul_quant_multi(&mut [(&m, &mut yc[..])], &x[c * n_in..(c + 1) * n_in], 1);
+                        let got: Vec<u32> = y[c * n_out..(c + 1) * n_out].iter().map(|v| v.to_bits()).collect();
+                        let want: Vec<u32> = yc.iter().map(|v| v.to_bits()).collect();
+                        assert_eq!(got, want, "{kind}, token {c} of {t}, {np} planes");
+                    }
+                    assert!(far(&y) < tol, "{kind} t={t}: {np} planes {:.1e} from the float product", far(&y));
+                    worst[np] = worst[np].max(far(&y));
+                }
+            }
+        }
+        eprintln!(
+            "[int8 activation planes, of the float products' scale: one {:.1e}, two {:.1e}, three {:.1e}]",
+            worst[1], worst[2], worst[3]
+        );
     }
 
     /// Interleaved matrices ([`repack`]) give every output bit-identical to the plain matrix's:

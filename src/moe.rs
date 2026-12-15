@@ -539,7 +539,7 @@ impl<'a> Experts<'a> {
             return false;
         }
         // Inputs: all of x (experts that every token uses), then each other expert's rows.
-        let xa = crate::quant::quantize_act(x, t, h);
+        let xa = crate::quant::quantize_act_n(x, t, h, crate::quant::act_planes(crate::quant::ActUse::ExpertIn));
         let mut xs = vec![];
         let input: Vec<usize> = toks
             .iter()
@@ -697,7 +697,8 @@ impl<'a> Experts<'a> {
         if same {
             a.extend_from_slice(&sgu);
         }
-        let aq = crate::quant::quantize_act(&a, a.len() / mi, mi);
+        let np = crate::quant::act_planes(crate::quant::ActUse::ExpertDown);
+        let aq = crate::quant::quantize_act_n(&a, a.len() / mi, mi, np);
         let mut row = 0;
         let mut xs: Vec<crate::quant::QAct> = toks
             .iter()
@@ -711,7 +712,7 @@ impl<'a> Experts<'a> {
             xs.push(if same {
                 aq.gather(&(total..total + t).collect::<Vec<_>>())
             } else {
-                crate::quant::quantize_act(&sgu, t, s.inter)
+                crate::quant::quantize_act_n(&sgu, t, s.inter, np)
             });
         }
         let mut outs: Vec<Vec<f32>> = toks.iter().map(|tk| vec![0f32; tk.len() * h]).collect();

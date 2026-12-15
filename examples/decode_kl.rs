@@ -112,7 +112,15 @@ fn main() -> anyhow::Result<()> {
     // One token at a time: the logits after every STEP-th.
     let mut decode = |q8k: bool| -> Vec<Vec<f32>> {
         oxinfer::quant::set_act_q8k(Some(q8k));
-        run(ids, 1).into_iter().skip(STEP - 1).step_by(STEP).collect()
+        let t0 = std::time::Instant::now();
+        let out = run(ids, 1);
+        // (`OXINFER_ACT_PLANES=2` or `3` rounds the activations to as many int8 planes.)
+        eprintln!(
+            "decode per {}: {:.1} tok/s",
+            if q8k { 256 } else { 32 },
+            ids.len() as f64 / t0.elapsed().as_secs_f64()
+        );
+        out.into_iter().skip(STEP - 1).step_by(STEP).collect()
     };
     let (q32, q8k) = (decode(false), decode(true));
     let report = |name: &str, a: &[Vec<f32>], b: &[Vec<f32>]| {
