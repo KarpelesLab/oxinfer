@@ -3044,10 +3044,13 @@ impl<'a> Inkling2Model<'a> {
         let ne = c.n_routed_experts;
         let mut logits = vec![0f32; t * ne];
         crate::moe::router_logits(&layer.router, x, h, t, &mut logits);
-        let routes: Vec<_> = logits
+        #[allow(unused_mut)]
+        let mut routes: Vec<_> = logits
             .chunks(ne)
             .map(|lg| route_sigmoid(lg, &layer.bias, c.num_experts_per_tok, c.route_scale as f32))
             .collect();
+        #[cfg(test)]
+        route_tape::apply(&logits, &layer.bias, c.route_scale as f32, &mut routes);
         layer.experts.forward(x, t, h, &routes, y, need, hook, None);
     }
 
@@ -3749,6 +3752,74 @@ impl crate::dspark::Target for Inkling2Model<'_> {
     }
 }
 
+/// Tests only: the experts each token of the CPU's passes is routed to, written down by one
+/// run and given to another. The top k of a router's scores is the one step of the model that
+/// rounding can move by more than its own size (two scores nearly tied: another expert, and
+/// another stream from there on), so two runs that round differently are compared with the
+/// second on the first's experts, and every choice the second would have made otherwise is
+/// kept with the gap between the scores it swapped.
+#[cfg(test)]
+pub(crate) mod route_tape {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    pub(crate) struct Tape {
+        /// The second run: the routes of the first are used.
+        pub replay: bool,
+        /// The position of the pass's first token and its routed layer applications so far
+        /// (set before each pass).
+        pub pos: usize,
+        pub app: usize,
+        /// By (position, layer application): the chosen experts, best first.
+        pub routes: HashMap<(usize, usize), Vec<usize>>,
+        /// Routes replayed.
+        pub replayed: usize,
+        /// (position, layer application, gap): the second run chose other experts than the
+        /// first; the largest gap between the choice scores of an expert it took instead and of
+        /// one it left out.
+        pub moved: Vec<(usize, usize, f32)>,
+    }
+
+    thread_local! {
+        pub(crate) static TAPE: RefCell<Option<Tape>> = const { RefCell::new(None) };
+    }
+
+    /// One routed layer application of a pass: `logits` `[t, experts]`, `routes` as
+    /// `route_sigmoid` made them.
+    pub(crate) fn apply(logits: &[f32], bias: &[f32], scale: f32, routes: &mut [Vec<(usize, f32)>]) {
+        TAPE.with_borrow_mut(|tape| {
+            let Some(tape) = tape.as_mut() else { return };
+            let ne = bias.len();
+            for (ti, route) in routes.iter_mut().enumerate() {
+                let key = (tape.pos + ti, tape.app);
+                let own: Vec<usize> = route.iter().map(|r| r.0).collect();
+                if !tape.replay {
+                    tape.routes.insert(key, own);
+                    continue;
+                }
+                let want = tape.routes.get(&key).unwrap_or_else(|| panic!("no route written down for {key:?}"));
+                tape.replayed += 1;
+                let s: Vec<f32> = logits[ti * ne..(ti + 1) * ne].iter().map(|&l| 1.0 / (1.0 + (-l).exp())).collect();
+                let gap = want
+                    .iter()
+                    .filter(|i| !own.contains(i))
+                    .flat_map(|&i| own.iter().filter(|j| !want.contains(j)).map(move |&j| (i, j)))
+                    .fold(None, |g: Option<f32>, (i, j)| {
+                        let d = ((s[j] + bias[j]) - (s[i] + bias[i])).abs();
+                        Some(g.map_or(d, |g| g.max(d)))
+                    });
+                if let Some(gap) = gap {
+                    tape.moved.push((key.0, key.1, gap));
+                }
+                let sum: f32 = want.iter().map(|&i| s[i]).sum();
+                *route = want.iter().map(|&i| (i, s[i] / sum * scale)).collect();
+            }
+            tape.app += 1;
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4125,6 +4196,20 @@ mod tests {
         assert_eq!(bits(&got), bits(&want), "going back after a restore (passes of {pass})");
     }
 
+    /// [`run`] with the routes of every pass written to, or taken from, `tape`.
+    fn run_taped(m: &Inkling2Model, toks: &[u32], pass: usize, mut tape: route_tape::Tape) -> (Vec<f32>, route_tape::Tape) {
+        let mut sess = m.new_session();
+        let mut out = Vec::new();
+        for c in toks.chunks(pass) {
+            (tape.pos, tape.app) = (sess.pos, 0);
+            route_tape::TAPE.set(Some(tape));
+            let hs = m.forward_hidden(&mut sess, c);
+            tape = route_tape::TAPE.take().unwrap();
+            out.extend(m.logits(&hs, c.len()));
+        }
+        (out, tape)
+    }
+
     /// A prompt gives every position the logits of one-token steps however it is cut into
     /// passes: bit for bit in passes of up to 7 tokens (the decode kernels'), and within the
     /// rounding of the prompt kernels in longer ones (the GEMMs from 8 tokens, the blocked
@@ -4132,43 +4217,64 @@ mod tests {
     /// half-precision cache rounds a key that moved in its last bit to another half, a thousand
     /// times further (1e-3 of the logits' scale measured, against 2e-5).
     ///
-    /// The rounding may still route a token of this random checkpoint to another expert where
-    /// two of its router's scores nearly tie, which moves every later position: one of the three
-    /// prompts may part from its steps, a pass that computed something else would part on all.
+    /// That rounding may route a token of this random checkpoint to another expert where two of
+    /// its router's scores nearly tie, which moves every later position by a logit's whole
+    /// scale, on one CPU and not on another. So the long passes run on the experts the
+    /// one-token steps chose ([`route_tape`]): every position of every prompt is then held to
+    /// the tolerance, and wherever a pass's own router would have chosen otherwise, the scores
+    /// it swapped must be nearly tied (a router that read something else swaps scores far
+    /// apart, and its weights, which stay the pass's own, move the logits).
     #[test]
     fn long_passes_match_one_token_steps_cpu() {
+        // Of the logits' scale (2.4e-5 measured), and between two choice scores (sigmoids plus
+        // a bias; the rounding moves them by 1e-6).
+        const TOL: f32 = 1e-3;
+        const TIE: f32 = 1e-3;
         let m = tiny_model("long", KvCache::F32, false);
         let u = m.cfg.unpadded_vocab_size;
-        let mut parted = Vec::new();
-        let mut worst = 0f32;
+        let (mut worst, mut moved, mut routed) = (0f32, Vec::new(), 0);
         for seed in 0..3 {
             let prompt = tokens(72, seed);
-            let one = run(m, &mut m.new_session(), &prompt, 1);
+            let (one, tape) = run_taped(m, &prompt, 1, route_tape::Tape::default());
+            assert!(
+                tape.routes.len() >= prompt.len() * m.cfg.steps().len(),
+                "routes written down: {}",
+                tape.routes.len()
+            );
             assert_eq!(
                 bits(&run(m, &mut m.new_session(), &prompt, 7)),
                 bits(&one),
                 "passes of 7 (prompt {seed})"
             );
-            let mut far = 0f32;
+            let mut tape = route_tape::Tape { replay: true, ..tape };
             for pass in [16, 17, 33, 72] {
-                let all = run(m, &mut m.new_session(), &prompt, pass);
+                tape.replayed = 0;
+                let all;
+                (all, tape) = run_taped(m, &prompt, pass, tape);
+                assert_eq!(tape.replayed, tape.routes.len(), "routes replayed in passes of {pass}");
                 assert_eq!(all.len(), one.len());
-                for (x, y) in all.chunks(u).zip(one.chunks(u)) {
+                for (p, (x, y)) in all.chunks(u).zip(one.chunks(u)).enumerate() {
                     let scale = y.iter().fold(0f32, |w, v| w.max(v.abs()));
-                    far = far.max(x.iter().zip(y).fold(0f32, |w, (p, q)| w.max((p - q).abs())) / scale);
+                    let far = x.iter().zip(y).fold(0f32, |w, (p, q)| w.max((p - q).abs())) / scale;
+                    assert!(
+                        far < TOL,
+                        "prompt {seed}, passes of {pass}: position {p} is {far:.1e} of the logits' scale from its one-token step"
+                    );
+                    worst = worst.max(far);
                 }
-            }
-            if far < 1e-3 {
-                worst = worst.max(far);
-            } else {
-                parted.push((seed, far));
+                for (p, app, gap) in tape.moved.drain(..) {
+                    assert!(
+                        gap < TIE,
+                        "prompt {seed}, passes of {pass}: position {p}, routed application {app}: the pass chose other experts than the one-token step, {gap:.1e} apart in score"
+                    );
+                    moved.push((seed, pass, p, app, gap));
+                }
+                routed += tape.replayed;
             }
         }
-        assert!(
-            parted.len() < 2,
-            "prompts (and how far, of the logits' scale) whose passes of 16 to 72 tokens are not their one-token steps: {parted:?}"
+        eprintln!(
+            "[Inkling-2 on the CPU: passes of 16 to 72 tokens within {worst:.1e} of the one-token steps' logits on their experts; of {routed} routes the passes' own differ at near ties (prompt, pass, position, application, gap): {moved:?}]"
         );
-        eprintln!("[Inkling-2 on the CPU: passes of 16 to 72 tokens within {worst:.1e} of the one-token steps' logits; parted {parted:?}]");
     }
 
     #[test]
