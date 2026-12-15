@@ -4157,3 +4157,117 @@ fn cohere_transcribe_on_the_transcription_route() {
     s.stop().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A whole round of tool calling on DeepSeek V4.1 through the chat endpoint, as the web page
+/// runs one: a forced call (constrained decoding makes a random model write a real one, in the
+/// format's DSML), then the reply sent back with its `reasoning_content` and its calls, and
+/// the tool's result. The second prompt is the first and more: the reasoning stays where the
+/// encoder keeps it (tools are declared), followed by the call and the result.
+#[test]
+fn deepseek41_tool_round_with_reasoning_sent_back() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-round-{}", std::process::id()));
+    oxinfer::deepseek4::tiny::write_chat(&dir, true, json!({})).unwrap();
+    let s = serve(&format!("model=ds={},device=cpu", dir.display()));
+    let post = |req: &Value| {
+        let (st, body) = request(s.addr(), "POST", "/v1/chat/completions", &req.to_string());
+        let v = serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body));
+        assert_eq!(st, 200, "{v}");
+        v
+    };
+    let params = json!({"type": "object", "properties": {"city": {"type": "string", "enum": ["Paris", "Lisbon"]}}, "required": ["city"], "additionalProperties": false});
+    let tools =
+        json!([{"type": "function", "function": {"name": "get_weather", "description": "Weather of a city.", "parameters": params}}]);
+    let base = oxinfer::deepseek4::tiny::SPECIAL_BASE as u64;
+    let (eos, user_id, assistant, think_open, think_end) = (base + 1, base + 2, base + 3, base + 5, base + 6);
+    let bytes = |s: &str| s.bytes().map(u64::from).collect::<Vec<u64>>();
+    let ids = |v: &Value| -> Vec<u64> { v.as_array().unwrap().iter().map(|t| t.as_u64().unwrap()).collect() };
+    for think in [false, true] {
+        let user = json!({"role": "user", "content": "Weather?"});
+        let ask = |seed: u64| {
+            post(
+                &json!({"model": "ds", "messages": [user], "tools": tools, "tool_choice": "required", "think": think,
+                "temperature": 1, "seed": seed, "max_tokens": 600, "return_token_ids": true}),
+            )
+        };
+        // The forced call. In thinking mode the call comes after the reasoning, which a random
+        // model closes when it happens to write `</think>`: the first seed with which it does.
+        let r1 = (0..64)
+            .map(ask)
+            .find(|r| r["choices"][0]["finish_reason"] == "tool_calls")
+            .unwrap_or_else(|| panic!("think {think}: no reply closed its reasoning"));
+        let (choice, m1) = (&r1["choices"][0], &r1["choices"][0]["message"]);
+        let calls = m1["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{m1}");
+        assert_eq!(calls[0]["function"]["name"], "get_weather", "{m1}");
+        let args: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert!(args == json!({"city": "Paris"}) || args == json!({"city": "Lisbon"}), "{args}");
+        let reasoning = m1["reasoning_content"].as_str().unwrap_or_default();
+        assert_eq!(!reasoning.is_empty(), think, "{m1}");
+        let (p1, out) = (ids(&r1["prompt_token_ids"]), ids(&choice["token_ids"]));
+        assert_eq!(p1[p1.len() - 2..], [assistant, if think { think_open } else { think_end }]);
+        // The reply's tokens: the reasoning and `</think>`, then text if the model wrote any,
+        // the call in DSML and the token the model stopped on.
+        assert_eq!(out.contains(&think_end), think, "{out:?}");
+        let dsml = base + 7;
+        let opening = [
+            &bytes("\n\n<")[..],
+            &[dsml],
+            &bytes(" calls>\n<"),
+            &[dsml],
+            &bytes(" invoke name=\"get_weather\">"),
+        ]
+        .concat();
+        let at = out
+            .windows(opening.len())
+            .rposition(|w| w == opening)
+            .unwrap_or_else(|| panic!("no call in {out:?}"));
+        let call_ids = &out[at..out.len() - 1];
+        let tok = oxinfer::tokenizer::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        // (As the model's tokenizer encodes a text: the tiny one normalizes it.)
+        let text_ids = |t: &str| tok.encode_literal(t).unwrap().into_iter().map(u64::from).collect::<Vec<u64>>();
+
+        // The round sent back as the web page sends it: the reply with its reasoning and its
+        // calls, then the tool's result.
+        let mut reply = json!({"role": "assistant", "content": m1["content"], "tool_calls": m1["tool_calls"]});
+        if think {
+            reply["reasoning_content"] = reasoning.into();
+        }
+        let result = json!({"role": "tool", "tool_call_id": calls[0]["id"], "content": "22 C, sunny"});
+        let r2 = post(
+            &json!({"model": "ds", "messages": [user, reply, result], "tools": tools, "think": think,
+            "temperature": 0, "max_tokens": 8, "return_token_ids": true}),
+        );
+        let p2 = ids(&r2["prompt_token_ids"]);
+        // The encoder's form of the conversation: with tools declared the reasoning stays,
+        // `<think>reasoning</think>`, then the reply's text, the call as the model wrote it,
+        // the result in a user message and the generation prompt.
+        let mut want = p1.clone();
+        if think {
+            want.extend(text_ids(reasoning));
+            want.push(think_end);
+        }
+        want.extend(text_ids(m1["content"].as_str().unwrap_or_default()));
+        want.extend_from_slice(call_ids);
+        want.extend([eos, user_id]);
+        want.extend(bytes("<tool_result>22 C, sunny</tool_result>"));
+        want.extend([assistant, if think { think_open } else { think_end }]);
+        let same = p2.iter().zip(&want).take_while(|(a, b)| a == b).count();
+        assert!(
+            p2 == want,
+            "think {think}: the prompts differ at {same} of {} / {}: {:?} / {:?}",
+            p2.len(),
+            want.len(),
+            &p2[same.saturating_sub(4)..p2.len().min(same + 12)],
+            &want[same.saturating_sub(4)..want.len().min(same + 12)]
+        );
+        assert_eq!(r2["usage"]["prompt_tokens"].as_u64().unwrap(), want.len() as u64);
+        // (The first prompt is in the cache: at least that much is not fed again.)
+        let cached = r2["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+        assert!(cached + 1 >= p1.len() as u64, "think {think}: {cached} cached of {}", p1.len());
+        // (And the model answers: up to 8 tokens.)
+        let answer = ids(&r2["choices"][0]["token_ids"]);
+        assert!((1..=8).contains(&answer.len()), "think {think}: {answer:?}");
+    }
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}

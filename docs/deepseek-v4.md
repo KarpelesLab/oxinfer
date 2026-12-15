@@ -730,7 +730,16 @@ before a tool call was missing from the next request); and a reply
 that ended inside its reasoning kept the label "Thinking…". The tool round was driven with
 mocked streams (reasoning, a `get_datetime` call, then a reply): the second request carries
 the first reply's `reasoning_content` and `tool_calls` and the tool's result, and the server
-takes that request for the tiny checkpoint.
+takes that request for the tiny checkpoint. The same round with a call the model writes itself
+runs through the server without the page (`tests/server.rs`,
+`deepseek41_tool_round_with_reasoning_sent_back`): `tool_choice: "required"` holds the tiny
+random model to a DSML call of the declared tool (in thinking mode after its reasoning, which
+such a model closes by chance: the test takes the first seed with which it does), the reply
+goes back with its `reasoning_content` and `tool_calls` and the result in a `tool` message,
+and the second prompt (`return_token_ids`) is the first one, then
+`reasoning</think>`, the reply's text, the call as the model wrote it,
+`<｜end▁of▁sentence｜><｜User｜><tool_result>...</tool_result>` and the generation prompt,
+with the first prompt reused from the cache; in chat mode the same without the reasoning.
 
 Not run: an image with the real language model.
 
