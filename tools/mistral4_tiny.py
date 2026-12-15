@@ -3,9 +3,14 @@
 # consolidated.safetensors with Mistral-native names, config.json with transformers_weights),
 # with every architectural feature of the real model, and checks transformers loads it back.
 #
-# usage: mistral4_tiny.py OUT_DIR REAL_REPO_DIR
+# usage: mistral4_tiny.py OUT_DIR REAL_REPO_DIR [CONVERT_PY]
 #   REAL_REPO_DIR holds tekken.json, tokenizer.json, chat_template.jinja, tokenizer_config.json and
-#   generation_config.json of mistralai/Mistral-Large-4-1T-A52B (small files).
+#   generation_config.json of mistralai/Mistral-Large-4-1T-A52B (small files). They are copied
+#   last: without them the tool ends in an error with the checkpoint written, which is enough
+#   for `examples/planes_check OUT_DIR --family mistral --random 48,3`.
+#   CONVERT_PY: transformers' src/transformers/models/mistral_large4/convert_mistral_large4_to_hf.py
+#   as a file. The wheels up to 5.24.0 do not ship it (it is on the main branch): with the
+#   file of main beside a 5.24.0 wheel the checkpoint is written.
 # Then: ref_mistral4.py OUT_DIR ref.safetensors 300 16, and
 #   cargo run --release --example mistral4_check -- OUT_DIR ref.safetensors [--chunk N]
 # llama.cpp's `convert_hf_to_gguf.py --mistral-format OUT_DIR` gives the GGUF to check the same way.
@@ -15,7 +20,19 @@ import torch
 from safetensors.torch import save_file
 
 from transformers import MistralLarge4Config, MistralLarge4ForConditionalGeneration
-from transformers.models.mistral_large4.convert_mistral_large4_to_hf import convert_config
+
+if len(sys.argv) > 3:
+    # The converter from a file, under the name the release will give it.
+    import importlib.util
+
+    _name = "transformers.models.mistral_large4.convert_mistral_large4_to_hf"
+    _spec = importlib.util.spec_from_file_location(_name, sys.argv[3])
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules[_name] = _mod
+    _spec.loader.exec_module(_mod)
+    convert_config = _mod.convert_config
+else:
+    from transformers.models.mistral_large4.convert_mistral_large4_to_hf import convert_config
 
 out = sys.argv[1]
 hf = sys.argv[2]  # folder with tekken.json / tokenizer.json / chat_template.jinja of the real repo

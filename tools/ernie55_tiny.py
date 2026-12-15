@@ -7,10 +7,12 @@
 # most queries are sparse, hyper-connections, one dense SiTU layer then latent MoE layers with two
 # routers and per-expert scales, YaRN on the HCA layers, the MultiMax head, and the MTP layer.
 #
-# usage: ernie55_tiny.py OUT_DIR REAL_REPO_DIR [--f32] [--fp8] [--ratio R]
+# usage: ernie55_tiny.py OUT_DIR REAL_REPO_DIR [--f32] [--fp8] [--ratio R] [--wide]
 #   REAL_REPO_DIR holds tokenizer.json / tokenizer_config.json of baidu/ERNIE-5.5-Flash-Base.
 #   Matrices are stored in bf16 (--f32: float32). --ratio: the HCA compression rate (default 8;
-#   the release has 128).
+#   the release has 128). --wide: the low ranks (48 and 40 by default) are 64, so that every
+#   matrix has a multiple of 32 inputs and oxinfer quantizes it at load (the int8 kernels and
+#   their activation planes: examples/planes_check).
 # Then: ref_ernie55.py OUT_DIR MODEL_PY ref.safetensors 300 16, and
 #   cargo run --release --example deepseek4_check -- OUT_DIR ref.safetensors [--chunk N]
 import json, math, os, shutil, sys
@@ -54,6 +56,9 @@ cfg = {
     "n_group": 1, "topk_group": 1, "routed_scaling_factor": 3.0, "routed_scaling_factor_learnable": True,
     "multimax": "lm_head", "mtp_shared_last_layer": True, "tie_word_embeddings": False,
 }
+if "--wide" in sys.argv:
+    for k in ("q_lora_rank", "kv_lora_rank", "hybrid_mla_q_lora_rank", "hybrid_mla_kv_lora_rank"):
+        cfg[k] = 64
 if fp8:
     cfg["quantization_config"] = {"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8",
                                   "scale_fmt": "ue8m0", "weight_block_size": [128, 128]}
