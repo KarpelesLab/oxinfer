@@ -4125,6 +4125,52 @@ mod tests {
         assert_eq!(bits(&got), bits(&want), "going back after a restore (passes of {pass})");
     }
 
+    /// A prompt gives every position the logits of one-token steps however it is cut into
+    /// passes: bit for bit in passes of up to 7 tokens (the decode kernels'), and within the
+    /// rounding of the prompt kernels in longer ones (the GEMMs from 8 tokens, the blocked
+    /// attention from 32), across the sliding window (16) and in one pass. Float32 caches: a
+    /// half-precision cache rounds a key that moved in its last bit to another half, a thousand
+    /// times further (1e-3 of the logits' scale measured, against 2e-5).
+    ///
+    /// The rounding may still route a token of this random checkpoint to another expert where
+    /// two of its router's scores nearly tie, which moves every later position: one of the three
+    /// prompts may part from its steps, a pass that computed something else would part on all.
+    #[test]
+    fn long_passes_match_one_token_steps_cpu() {
+        let m = tiny_model("long", KvCache::F32, false);
+        let u = m.cfg.unpadded_vocab_size;
+        let mut parted = Vec::new();
+        let mut worst = 0f32;
+        for seed in 0..3 {
+            let prompt = tokens(72, seed);
+            let one = run(m, &mut m.new_session(), &prompt, 1);
+            assert_eq!(
+                bits(&run(m, &mut m.new_session(), &prompt, 7)),
+                bits(&one),
+                "passes of 7 (prompt {seed})"
+            );
+            let mut far = 0f32;
+            for pass in [16, 17, 33, 72] {
+                let all = run(m, &mut m.new_session(), &prompt, pass);
+                assert_eq!(all.len(), one.len());
+                for (x, y) in all.chunks(u).zip(one.chunks(u)) {
+                    let scale = y.iter().fold(0f32, |w, v| w.max(v.abs()));
+                    far = far.max(x.iter().zip(y).fold(0f32, |w, (p, q)| w.max((p - q).abs())) / scale);
+                }
+            }
+            if far < 1e-3 {
+                worst = worst.max(far);
+            } else {
+                parted.push((seed, far));
+            }
+        }
+        assert!(
+            parted.len() < 2,
+            "prompts (and how far, of the logits' scale) whose passes of 16 to 72 tokens are not their one-token steps: {parted:?}"
+        );
+        eprintln!("[Inkling-2 on the CPU: passes of 16 to 72 tokens within {worst:.1e} of the one-token steps' logits; parted {parted:?}]");
+    }
+
     #[test]
     fn checkpoint_cut_back_matches_fresh_cpu() {
         for kv in [KvCache::F32, KvCache::F16] {
