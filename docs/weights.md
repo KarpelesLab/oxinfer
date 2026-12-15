@@ -118,19 +118,74 @@ A file goes from nothing to complete in these steps:
    is kept at the end of that same file, rewritten about once a second.
 2. An interrupted download carries on from that state with a `Range` request and `If-Range`:
    a file that changed on the server is fetched from the start instead of spliced.
-3. When the last byte is in, the size is checked and, for a file whose SHA-256 the hub lists,
-   the content: huggingface.co lists it for every file it keeps in LFS (the weights), and the
-   part file is read back and hashed (about 2 GB/s on a CPU with SHA instructions, so a few
-   seconds per 10 GB; the line that ends a download says `sha256 checked`). Content that does
-   not match is removed and fetched once more from the first byte; if it is wrong again the
-   load fails and says so, and nothing of it stays in the cache.
-4. Only then is the part file renamed to the final name, in one step. Small files that the
-   mirror sends inside its listing are written to a temporary file and renamed the same way.
+3. When the last byte is in, the size is checked and, for a file a hub lists a hash of, the
+   content (see the table below). A large file is read back and hashed (about 2 GB/s on a CPU
+   with SHA instructions, so a few seconds per 10 GB; the line that ends a download says
+   `sha256 checked` or `git sha1 checked`). Content that does not match is removed and fetched
+   once more from the first byte; if it is wrong again the load fails and says so, and nothing
+   of it stays in the cache.
+4. Only then is the file given its final name, in one step. Small files that the mirror sends
+   inside its listing are written to a temporary file and renamed the same way.
+5. A file whose content was checked is written down in `.oxinfer-verified`, a small JSON file
+   in the repository's cache folder: its name, size, modification time and hash.
 
-So a file under its final name is one that a download finished, and its size is all that later
-loads look at: a file is "already there" when it has the listed size (any size, when no hub
-answers). Its content is not hashed again on every load. The files of the mirror and the small
-files that huggingface.co keeps in git have no listed SHA-256 and are checked by size only.
+What a download is checked against depends on where the file is listed:
+
+| The file | Checked against | |
+|---|---|---|
+| on huggingface.co, kept in LFS (the weights) | the SHA-256 in the listing (`lfs.sha256`) | before it gets its final name |
+| on huggingface.co, kept in git (configurations, tokenizers, templates) | its git blob id in the listing (`blobId`: the SHA-1 of `blob <length>\0` and the content) | before it gets its final name |
+| from the mirror (the default first source) | huggingface.co's listing of the same repository, for a file of the same name and size: one small request per repository, kept for a minute, 5 s at most | before it gets its final name; a file the mirror has in another state is fetched from huggingface.co instead |
+| from the mirror, when huggingface.co does not answer or refuses the repository without a token | the size only | one `note:` says so |
+| from the mirror, when huggingface.co lists another size for it, or no such file | the size only | the line that ends the download lacks `checked` |
+| with `OXINFER_HUB=mirror` | the size only | huggingface.co is not asked |
+| a URL of no hub (`oxinfer separate`'s Demucs checkpoints) | the size; Demucs also the sha256 digits in the file's name | |
+
+The mirror's own listing (`AI/Model:get`) has no hashes: its entries are a name, a size and a
+URL. A hub at `HF_ENDPOINT` is checked as huggingface.co is, when its listing has the same
+fields.
+
+So a file under its final name is one that a download finished. Later loads do not hash it
+again; what they do depends on the record:
+
+- A file with a record that still has the recorded size and modification time is known to be
+  verified, and is used as it is.
+- A file without one (a cache made by an older `oxinfer`, a file copied in by hand, a file no
+  hub lists a hash of) is used when it has the listed size, after a look at it if it is a GGUF or
+  safetensors file: its first 4096 bytes and 32 blocks of 4096 bytes spread over the rest, the
+  end of the file among them (about 130 KB read, once per process). A file whose start is zeros,
+  or whose every block looked at is zeros, is refused, with the command that checks it; a file
+  that ends in zeros gets a `note:` and loads. This catches what the downloads that ran together
+  left (a file of the right size filled with zeros) and what a file system leaves of blocks it
+  never wrote; it does not catch other damage, which is what `--verify` is for.
+- When a load then fails on such a file (a header that does not parse), a `note:` after the
+  error names the file, says that its content was never checked, and gives the command.
+
+`oxinfer --model org/repo:QUANT --verify` (also `org/repo`, or one file as `org/repo/FILE`)
+checks the files a load of that model would use against the hub's hashes and exits:
+
+```
+[verifying 3 files of org/repo in /home/me/.cache/oxinfer/hub/org--repo]
+  ok        model-00001-of-00002.gguf: 4.21 GB, sha256 verified earlier
+  ok        model-00002-of-00002.gguf: 3.87 GB, sha256 checked in …
+  WRONG     dspark-Q8_0.gguf: its sha256 is 5f70…, the hub lists 9a3c…
+[org/repo:QUANT: 3 files, 2 verified, 1 WRONG]
+```
+
+A file with a valid record is not read again; the others are read and hashed, with a progress
+line, and written down when they are right. The other lines are `no hash` (no hub lists one,
+or none was asked: with `--offline` the records are all there is to go by) and `missing` (not
+in the cache: a load fetches it). It exits with an error when a file is wrong, which includes a
+file of another size than the hub lists, and downloads and removes nothing. `--refetch` in
+place of `--verify` also removes each wrong file and fetches it again, checked like any
+download: a file that is not the one the hub lists cannot load correctly, so nothing is lost
+but the download; it is a separate flag because that download may be hundreds of gigabytes.
+A wrong file may also be an older revision of a repository that changed since: fetching it again
+is what a load of a file whose size changed does by itself. To hash everything again whatever
+the records say (after disk trouble, which leaves sizes and times alone), delete
+`.oxinfer-verified` from the repository's folder first. The files that a model's loader fetches
+on its own beyond its repository's layout (another repository's codec, say) are not in the
+list; verify that repository by its own name.
 
 One process, and one thread of it, downloads a given file of a cache folder at a time. Whoever
 comes second (`oxinfer` started twice with the same model, two requests of a server that load
@@ -148,11 +203,21 @@ process that holds it ends, however it ends, so a lock file that stays behind bl
 (they are never removed, and are not counted as files of the repository). Different files, and
 the same file in different cache folders, download at the same time as before.
 
-Two things this does not cover: a file system without locks (some network mounts; one `note:`
-says so, and only the threads of one process are then kept apart), and an `oxinfer` older than
-this lock running beside a newer one. Before the lock, two downloads of one file at once could
-leave a file of the right size filled with zeros, which no later load noticed; if a model or a
-draft in the cache does not load and may date from such a run, delete that file and load again.
+What this does not cover:
+
+- A file system without locks (some network mounts): one `note:` says so, and only the threads
+  of one process are then kept apart.
+- An `oxinfer` older than the lock (0.0.39 or earlier) running beside a newer one: it takes no
+  lock. The newer one looks for it: before it writes to a part file that was last written less
+  than a minute ago, it looks at the file's size and modification time twice, 1.5 s apart, and
+  while they keep changing it waits, with one line (`[waiting for another program that
+  downloads … without the lock …]`). A part file left by an interrupted download does not change
+  and is carried on from, after that one look if it is recent, at once if it is older. This does
+  not help when the older program starts second (it does not look), or when its download is
+  stalled at that moment; what such a pair leaves is caught by the hash of the download that
+  finishes last, or later by the look at the file and by `--verify`.
+- The lock and its tests ran on Linux, macOS and Windows runners (the lock of another handle,
+  as another process holds it, in one test process; two real processes in `tests/cli.rs`).
 
 ## GGUF files
 
