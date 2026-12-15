@@ -1408,7 +1408,17 @@ impl Registry {
         activity::note("reading the model into memory");
         let vram_before = device_memory();
         if self.log {
-            eprintln!("[loading {} ({}, ~{:.1} GB)]", spec.id, kind.as_str(), est as f64 / 1e9);
+            // A GGUF in parts: the estimate is its first file's, which may hold the header
+            // alone; the weights are the parts' sum (and may be streamed: the line after the
+            // load says what stays in memory).
+            let parts = local_path(&spec.source, self.cache_dir.as_deref())
+                .filter(|p| crate::gguf::is_gguf(p))
+                .map_or(0, |p| crate::safetensors::checkpoint_bytes(&p));
+            if parts > est && spec.option("memory_gb").is_none() && split.is_none() {
+                eprintln!("[loading {} ({}, {:.1} GB of weights)]", spec.id, kind.as_str(), parts as f64 / 1e9);
+            } else {
+                eprintln!("[loading {} ({}, ~{:.1} GB)]", spec.id, kind.as_str(), est as f64 / 1e9);
+            }
         }
         let t0 = std::time::Instant::now();
         let opts: Vec<(&str, &str)> = spec
@@ -1600,10 +1610,38 @@ impl Registry {
         }
         crate::model_cache::touch(src, self.cache_dir.as_deref());
         if self.log {
-            eprintln!("[loaded {} in {:.1}s]", spec.id, t0.elapsed().as_secs_f64());
+            let streamer = lock(&e.details)
+                .as_ref()
+                .and_then(|d| d.streamer.as_ref())
+                .and_then(|w| w.upgrade());
+            eprintln!(
+                "[loaded {} in {:.1}s{}]",
+                spec.id,
+                t0.elapsed().as_secs_f64(),
+                streamer.map_or(String::new(), |s| streamed_text(&s.plan()))
+            );
         }
         Ok(loaded)
     }
+}
+
+/// What a streamed model's load line says after the time: the weights kept in memory and those
+/// read from storage as they are used (whole layers a pass, and routed experts on demand
+/// through a cache of the recently used ones).
+fn streamed_text(p: &crate::stream::StreamPlan) -> String {
+    let gb = |b: u64| b as f64 / 1e9;
+    let mut t = format!(": streamed, {:.1} GB resident", gb(p.resident_bytes));
+    if p.streamed_bytes > 0 {
+        t += &format!(", {:.1} GB read every pass", gb(p.streamed_bytes));
+    }
+    if p.part_bytes > 0 {
+        t += &format!(
+            ", {:.1} GB of experts read on demand through a {:.1} GB cache",
+            gb(p.part_bytes),
+            gb(p.part_cache_bytes)
+        );
+    }
+    t
 }
 
 /// The `mmproj` option of a model (what fetching a GGUF repository brings beside the model).

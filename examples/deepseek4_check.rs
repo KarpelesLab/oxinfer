@@ -216,7 +216,15 @@ fn layers_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, out: &str, split: O
 }
 
 /// `--greedy`: see the module documentation.
-fn greedy_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, n_gen: usize, out: &str, ids_out: Option<&str>, split: Option<usize>) -> Result<()> {
+fn greedy_dump(
+    m: &DeepSeek4Model,
+    dir: &Path,
+    prompt: &str,
+    n_gen: usize,
+    out: &str,
+    ids_out: Option<&str>,
+    split: Option<usize>,
+) -> Result<()> {
     let ids: Vec<u32> = match prompt.strip_prefix('@') {
         Some(f) => std::fs::read_to_string(f)?
             .split_whitespace()
