@@ -761,7 +761,7 @@ mod tests {
         let v = m.cfg.vocab_size as u32;
         let mut a = prefilled(&m);
         let mut b = a.clone();
-        let mut run = |s: &mut DeepSeek4Session| {
+        let run = |s: &mut DeepSeek4Session| {
             let (mut tok, mut out) = (5u32, Vec::new());
             for _ in 0..4 {
                 out = pass_on(&m, s, &[tok], false, None, be).expect("the GPU step did not run");

@@ -1168,10 +1168,13 @@ impl<'a> DeepSeek4Model<'a> {
     /// model.
     pub fn gpu_decode(&self) -> bool {
         #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
-        if self.cfg.v41 && v41::gpu::decodes(self) {
-            return true;
+        {
+            self.cfg.v41 && v41::gpu::decodes(self)
         }
-        false
+        #[cfg(not(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64")))]
+        {
+            false
+        }
     }
 
     /// Weight bytes read per decoded token (the routed experts at top-k).
