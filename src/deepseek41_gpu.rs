@@ -179,13 +179,46 @@ fn plan<'p>(m: &'p DeepSeek4Model<'_>, be: &'static MetalBackend) -> Option<&'p 
         .and_then(|b| b.downcast_ref::<Plan>())
 }
 
-/// Builds the plan and wraps the experts in memory (on a thread of its own while a prefill runs,
-/// so that the first decode step does not wait for them).
-pub(crate) fn prepare(m: &DeepSeek4Model) {
+/// Builds the plan and, with `wrap`, wraps the experts in memory (on a thread of its own while a
+/// prefill runs, so that the first decode step does not wait for them).
+pub(crate) fn prepare(m: &DeepSeek4Model, wrap: bool) {
     if let Some(be) = backend()
         && let Some(p) = plan(m, be)
+        && wrap
     {
         p.prewrap(m.stream.as_ref());
+    }
+}
+
+/// Whether a pass of `t` tokens on the CPU / prefill path is a bulk pass of a streamed model:
+/// one that routes to most experts of every layer (at least half of them could be chosen),
+/// which the part cache then does not take ([`crate::stream`]) and which reads them from
+/// storage, several times the part cache for one pass.
+pub(crate) fn bulk_pass(m: &DeepSeek4Model, t: usize) -> bool {
+    m.stream.is_some() && 2 * t * m.cfg.num_experts_per_tok >= m.cfg.n_routed_experts.max(1)
+}
+
+/// Before a [`bulk_pass`]: the decode plan lets go of its wrapped experts, which the first
+/// decode step after the pass wraps again. Wrapped, the part cache is wired memory (63 GB of a
+/// 96 GB M3 Ultra with DeepSeek-V4.1-Flash-1214 AD-MXFP4); the experts the pass reads then
+/// have what is left, and the pass waits for memory instead of storage (a 270-token prompt
+/// with a picture after another prompt: 75 s with the wraps held, 34 s of them GPU time,
+/// against 22 s; docs/deepseek-v4.md).
+pub(crate) fn before_bulk_pass(m: &DeepSeek4Model) {
+    if let Some(p) = m.gpu_plan.get().and_then(|b| b.as_ref()).and_then(|b| b.downcast_ref::<Plan>()) {
+        p.unwrap_all();
+    }
+}
+
+/// After a [`bulk_pass`]: the part cache forgets the experts the system dropped from memory
+/// meanwhile (it holds the ones used longest ago, which go first under the pass's reads), so
+/// that the first decode step wraps what is in memory and does not read the rest back.
+pub(crate) fn after_bulk_pass(m: &DeepSeek4Model) {
+    if let Some(s) = &m.stream {
+        let n = s.prune_parts();
+        if n > 0 && std::env::var_os("OXINFER_DEBUG").is_some() {
+            eprintln!("[deepseek v4.1: {n} cached experts were dropped from memory during the pass]");
+        }
     }
 }
 
@@ -710,6 +743,34 @@ mod tests {
         let got = pass_on(&m, &mut gpu, &[tok], true, None, be).unwrap();
         assert!(rel(&got, &want) < 1e-3);
         eprintln!("worst relative logit difference {worst:.2e}");
+    }
+
+    /// Letting go of the wrapped experts (what a bulk prefill pass of a streamed model does
+    /// first) costs the next step only their wrapping: the same logits bit for bit.
+    #[test]
+    fn gpu_unwrap_all_then_steps() {
+        let Some(be) = own_backend() else { return };
+        let files = tiny();
+        let m = DeepSeek4Model::load(super::super::tests::tiny_config(over()), &files, Quant::Bf16).unwrap();
+        let v = m.cfg.vocab_size as u32;
+        let mut a = prefilled(&m);
+        let mut b = a.clone();
+        let mut run = |s: &mut DeepSeek4Session| {
+            let (mut tok, mut out) = (5u32, Vec::new());
+            for _ in 0..4 {
+                out = pass_on(&m, s, &[tok], false, None, be).expect("the GPU step did not run");
+                tok = (tok * 5 + 11) % v;
+            }
+            out
+        };
+        let want = run(&mut a);
+        plan(&m, be).unwrap().unwrap_all();
+        let got = run(&mut b);
+        assert_eq!(bits(&got), bits(&want));
+        // (Twice in a row, and with nothing wrapped, it does nothing.)
+        plan(&m, be).unwrap().unwrap_all();
+        plan(&m, be).unwrap().unwrap_all();
+        assert!(!bulk_pass(&m, 1000), "a model that is not streamed has no bulk pass");
     }
 
     /// MXFP4 routed experts (the release's format) decode on the GPU: the plan takes them, and

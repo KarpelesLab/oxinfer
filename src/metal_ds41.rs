@@ -1343,6 +1343,29 @@ impl Plan {
         self.sync_wraps(&mut w, hook, &[]);
     }
 
+    /// Lets go of every wrapped expert of a streamed model (the next pass wraps the part cache
+    /// again): wrapped experts are wired memory, which the system cannot take back while a
+    /// pass on another path reads experts by the hundred GB (see
+    /// `deepseek41::gpu::before_bulk_pass`).
+    pub(crate) fn unwrap_all(&self) {
+        let mut w = self.wraps.lock().unwrap();
+        if !w.tracking || w.map.is_empty() {
+            return;
+        }
+        let mut gone: Vec<Id> = Vec::new();
+        for (k, v) in std::mem::take(&mut w.map) {
+            self.unwrap_expert(k.0, k.1);
+            gone.extend(v);
+        }
+        w.tracking = false;
+        if let Some(resid) = self.be.residency.as_ref() {
+            resid.update(&gone, false);
+        }
+        for id in gone {
+            release(self.be, id);
+        }
+    }
+
     /// A fresh device state for a session.
     pub(crate) fn new_state(&self) -> Option<State> {
         let cap = 4096;
@@ -1436,6 +1459,8 @@ impl Plan {
             Some(hk) => {
                 if !w.tracking {
                     w.tracking = true;
+                    // (After `unwrap_all`: the changes logged since are in the list.)
+                    hk.part_changes();
                     add = hk
                         .track_parts()
                         .into_iter()

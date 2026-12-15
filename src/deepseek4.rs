@@ -1302,12 +1302,26 @@ impl<'a> DeepSeek4Model<'a> {
                 return hs;
             }
             // A prefill before GPU decoding: the plan and the expert wraps are made meanwhile.
+            // Not the wraps when the pass reads most experts of a streamed model: those it
+            // wrapped before are let go for the pass (`v41::gpu::before_bulk_pass`).
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
-            if tokens.len() > 1 && v41::gpu::wanted() && self.gpu_plan.get().is_none() {
-                return std::thread::scope(|sc| {
-                    sc.spawn(|| v41::gpu::prepare(self));
+            if tokens.len() > 1 && v41::gpu::wanted() {
+                let bulk = v41::gpu::bulk_pass(self, tokens.len());
+                if bulk {
+                    v41::gpu::before_bulk_pass(self);
+                }
+                let hs = if self.gpu_plan.get().is_none() {
+                    std::thread::scope(|sc| {
+                        sc.spawn(|| v41::gpu::prepare(self, !bulk));
+                        v41::forward(self, sess, tokens, mm, layers, feats)
+                    })
+                } else {
                     v41::forward(self, sess, tokens, mm, layers, feats)
-                });
+                };
+                if bulk {
+                    v41::gpu::after_bulk_pass(self);
+                }
+                return hs;
             }
             return v41::forward(self, sess, tokens, mm, layers, feats);
         }

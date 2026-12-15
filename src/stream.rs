@@ -668,6 +668,12 @@ impl StreamHook {
         let pc = self.s.inner.parts.lock().unwrap();
         pc.in_use.contains(&k) || pc.entries.contains_key(&k)
     }
+    /// Takes out of the part cache the parts the system no longer holds in memory (their first,
+    /// middle or last page is gone); returns how many. For an accelerator about to map every
+    /// cached part after a pass that read far more than the cache: mapping a part reads it.
+    pub fn prune_parts(&self) -> usize {
+        self.s.inner.prune_parts()
+    }
     /// Starts recording which parts enter and leave the part cache (see [`Self::part_changes`])
     /// and returns the parts of this model cached now (`(unit, part)`, the model's unit indices).
     pub fn track_parts(&self) -> Vec<(usize, usize)> {
@@ -1337,19 +1343,13 @@ impl Inner {
         if self.opts.cold_start || !self.opts.evict {
             return 0;
         }
-        let page = self.page;
-        let cached = |s: &Span| {
-            [s.addr, s.addr + ((s.len / 2) & !(page - 1)), s.addr + s.len - page]
-                .iter()
-                .all(|&a| sys::resident_bytes(a, page, page) == Some(page as u64))
-        };
         let mut out = Vec::new();
         let mut kept = 0;
         {
             let mut pc = self.parts.lock().unwrap();
             for (u, unit) in self.units.iter().enumerate() {
                 for (p, part) in unit.parts.iter().enumerate() {
-                    if part.spans.is_empty() || !part.spans.iter().all(cached) {
+                    if part.spans.is_empty() || !part.spans.iter().all(|s| self.span_cached(s)) {
                         continue;
                     }
                     let ev = pc.admit((u, p), part.bytes, true);
@@ -1362,6 +1362,47 @@ impl Inner {
         }
         self.queue_evictions(out.into_iter().map(|(u, p)| Evict::Part(u, p)));
         kept
+    }
+
+    /// Whether `s` looks cached: its first, middle and last page are in memory.
+    fn span_cached(&self, s: &Span) -> bool {
+        let page = self.page;
+        [s.addr, s.addr + ((s.len / 2) & !(page - 1)), s.addr + s.len - page]
+            .iter()
+            .all(|&a| sys::resident_bytes(a, page, page) == Some(page as u64))
+    }
+
+    /// Takes out of the part cache the parts whose pages the system took back
+    /// ([`Self::span_cached`] fails for one of their spans), except those in use; returns how
+    /// many. The part cache only accounts for pages it expects the page cache to hold: under
+    /// memory pressure (a prefill pass reading several times the cache) the system drops them
+    /// first, the cached parts being the pages used longest ago.
+    fn prune_parts(&self) -> usize {
+        if !self.opts.evict {
+            return 0;
+        }
+        let gone: Vec<(usize, usize)> = {
+            let mut pc = self.parts.lock().unwrap();
+            let gone: Vec<(usize, usize)> = pc
+                .entries
+                .keys()
+                .copied()
+                .filter(|k| !pc.in_use.contains(k) && !self.units[k.0].parts[k.1].spans.iter().all(|s| self.span_cached(s)))
+                .collect();
+            for k in &gone {
+                let (stamp, bytes) = pc.entries.remove(k).unwrap();
+                pc.by_use.remove(&stamp);
+                pc.used -= bytes;
+                if let Some(l) = &mut pc.log {
+                    l.push((*k, false));
+                }
+            }
+            gone
+        };
+        let n = gone.len();
+        // (What is left of them in memory goes too.)
+        self.queue_evictions(gone.into_iter().map(|(u, p)| Evict::Part(u, p)));
+        n
     }
 
     fn queue_evictions(&self, items: impl IntoIterator<Item = Evict>) {
@@ -2497,6 +2538,19 @@ mod tests {
             }
             let st = s.stats();
             assert_eq!((st.parts, st.parts_cached), (2, 2), "{st:?}");
+            // Pruning keeps what is in memory, and forgets a part whose pages are gone (where
+            // the system lets a just-written file's pages go).
+            assert_eq!(hook.prune_parts(), 0);
+            assert!(hook.part_cached(0, 0) && hook.part_cached(0, 1));
+            let before = s.part_cache_usage().0;
+            if s.inner.evict_part(0, 1) {
+                assert_eq!(hook.track_parts().len(), 2);
+                assert_eq!(hook.prune_parts(), 1);
+                assert!(hook.part_cached(0, 0) && !hook.part_cached(0, 1));
+                assert_eq!(hook.part_changes(), vec![(0, 1, false)]);
+                let left = s.part_cache_usage().0;
+                assert!(left >= SZ as u64 && left + SZ as u64 <= before, "{left} of {before}");
+            }
             drop(hook);
         }
         s.shutdown();
