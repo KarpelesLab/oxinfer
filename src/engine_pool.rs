@@ -232,7 +232,7 @@ const EXCLUSIVE: &str = "\0exclusive";
 /// conversation shares the longest beginning with its own ([`EnginePool::acquire`]), so that each
 /// client's conversation keeps its cache; when all are busy it waits for one.
 pub struct EnginePool {
-    slots: Vec<Slot>,
+    slots: Arc<Vec<Slot>>,
     tok: Tokenizer,
     fmt: &'static (dyn crate::chat::ChatFormat + Sync),
     /// The model's folder and where its vision tower comes from
@@ -396,6 +396,28 @@ fn shared(old: &[Message], new: &[Message]) -> usize {
     n
 }
 
+/// The least recently used session that nothing holds and whose state is in a device's own
+/// memory moves it to the host ([`Engine::release_device`]; `keep`: not that one). False when
+/// there is none. A session a request runs on is held, and so is the caller's.
+fn release_idle(slots: &[Slot], keep: Option<usize>) -> bool {
+    let mut order: Vec<(u64, usize)> = slots
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| Some(i) != keep)
+        .map(|(i, s)| (s.used.load(Ordering::Relaxed), i))
+        .collect();
+    order.sort_unstable();
+    order.into_iter().any(|(_, i)| {
+        let s = &slots[i];
+        let Ok(mut e) = s.engine.try_lock() else { return false };
+        let held = e.release_device();
+        if held {
+            s.bytes.store(e.cache_bytes().unwrap_or(0), Ordering::Relaxed);
+        }
+        held
+    })
+}
+
 impl EnginePool {
     /// A pool of `slots` sessions: `engine` and `slots - 1` forks of it ([`Engine::fork`]; fewer
     /// when the engine cannot fork, which [`EnginePool::len`] tells), their requests scheduled with
@@ -413,11 +435,10 @@ impl EnginePool {
                 }
             }
         }
-        Self {
-            tok: engines[0].tok.clone(),
-            fmt: engines[0].chat_format(),
-            media: (engines[0].info.path.clone(), engines[0].mmproj.clone()),
-            slots: engines
+        let (tok, fmt) = (engines[0].tok.clone(), engines[0].chat_format());
+        let media = (engines[0].info.path.clone(), engines[0].mmproj.clone());
+        let slots: Arc<Vec<Slot>> = Arc::new(
+            engines
                 .into_iter()
                 .map(|e| Slot {
                     engine: Mutex::new(e),
@@ -429,6 +450,18 @@ impl EnginePool {
                     claiming: AtomicBool::new(false),
                 })
                 .collect(),
+        );
+        // A pass short of device memory for its session (a long prompt growing its caches)
+        // has an idle session's state moved to the host ([`release_idle`]).
+        let idle = Arc::downgrade(&slots);
+        lock(&slots[0].engine)
+            .lm
+            .set_room_hook(Box::new(move || idle.upgrade().is_some_and(|s| release_idle(&s, None))));
+        Self {
+            tok,
+            fmt,
+            media,
+            slots,
             group,
             budget: AtomicU64::new(u64::MAX),
             adapters: Mutex::new(Vec::new()),
@@ -514,7 +547,7 @@ impl EnginePool {
             ._arena
             .pooled_adapters
             .store(!lock(&self.adapters).is_empty(), Ordering::Release);
-        for s in &self.slots {
+        for s in self.slots.iter() {
             lock(&s.last).clear();
             lock(&s.adapter).clear();
             s.bytes.store(0, Ordering::Relaxed);
@@ -858,22 +891,7 @@ impl EnginePool {
     /// ([`Engine::release_device`]), the least recently used first, until `engine`'s session
     /// has its place on the device ([`Engine::claim_device`]); false when it still has none.
     fn make_room(&self, keep: usize, engine: &mut Engine) -> bool {
-        let mut order: Vec<(u64, usize)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != keep)
-            .map(|(i, s)| (s.used.load(Ordering::Relaxed), i))
-            .collect();
-        order.sort_unstable();
-        for (_, i) in order {
-            let s = &self.slots[i];
-            let Ok(mut e) = s.engine.try_lock() else { continue };
-            if !e.release_device() {
-                continue;
-            }
-            s.bytes.store(e.cache_bytes().unwrap_or(0), Ordering::Relaxed);
-            drop(e);
+        while release_idle(&self.slots, Some(keep)) {
             if engine.claim_device() != Some(false) {
                 return true;
             }

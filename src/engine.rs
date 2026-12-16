@@ -1839,6 +1839,14 @@ impl Lm {
             _ => return None,
         })
     }
+    /// [`crate::inkling::Inkling2Model::set_room_hook`] (the families without one take none).
+    fn set_room_hook(&self, hook: crate::inkling::RoomHook) {
+        match self {
+            Lm::Inkling2 { model, .. } => model.set_room_hook(hook),
+            Lm::Inkling2Dspark { dec } => dec.model().set_room_hook(hook),
+            _ => {}
+        }
+    }
     /// [`Engine::on_device`].
     fn on_device(&self) -> bool {
         match self {

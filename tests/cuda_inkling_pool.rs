@@ -6,6 +6,8 @@
 //! - A request whose session has no place on the device takes the place of an idle session,
 //!   whose conversation moves to the host and comes back to the device at its next turn with
 //!   the reply it gets when nothing moved.
+//! - A pass short of device memory for its session (a prompt growing its caches) has an idle
+//!   session's state moved to the host too (`Inkling2Model::set_room_hook`).
 //! - With every place held by a running request, the next one waits for one of them instead of
 //!   running on the CPU (where it stayed for good, and every batched step with it).
 //!
@@ -90,8 +92,21 @@ fn sessions_share_the_places_a_device_has() {
     }
     // (The places are two: the other two conversations are on the host.)
     assert_eq!(pool.each_idle(|e| e.on_device()).into_iter().filter(|&d| d).count(), 2);
-    // Two requests hold the two places: a third waits, and has one when either is done.
+    // A pass that finds no memory for its session on the device (here one that did not come
+    // through `acquire`; on a card, a prompt growing its caches) has an idle session's moved
+    // to the host, and runs on the device.
     let third = vec![Message::system("Another one."), Message::user("A conversation nobody had yet.")];
+    let third_alone = load().chat(&third, &mut quiet).unwrap().tokens;
+    {
+        let host = (0..4).find(|&i| !pool.slot(i).on_device()).unwrap();
+        let mut g = pool.slot(host);
+        assert_eq!(g.chat(&third, &mut quiet).unwrap().tokens, third_alone);
+        assert!(g.on_device(), "the pass ran on the CPU beside idle sessions on the device");
+        g.remember(&third);
+    }
+    assert_eq!(pool.each_idle(|e| e.on_device()).into_iter().filter(|&d| d).count(), 2);
+    // Two requests hold the two places: a third waits, and has one when either is done.
+    let third = vec![Message::system("Yet another."), Message::user("A conversation nobody had yet.")];
     let a = pool.acquire(&second(0, &alone[0].0), every, &mut || true).unwrap();
     let b = pool.acquire(&second(1, &alone[1].0), every, &mut || true).unwrap();
     assert!(

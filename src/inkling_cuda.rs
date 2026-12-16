@@ -3251,7 +3251,11 @@ impl Engine {
     }
 
     /// Grows the full layers' caches of `s` to hold `need` positions (copying what they hold), by
-    /// a quarter at least; false (nothing changed) when the device cannot hold them.
+    /// a quarter at least; false when the device cannot hold them (the slots grown until then
+    /// stay grown: each has its own capacity). One slot at a time, its old buffers freed before
+    /// the next slot's new ones are made: the device holds one slot twice at most, where making
+    /// every new buffer first took the whole cache twice (a prompt of 19k tokens beside another
+    /// session on a 16 GB card: 1.6 GB more than the two hold, which it did not have).
     fn grow(&self, m: &Inkling2Model, s: &mut DevSess, need: usize) -> bool {
         let el = [4usize, 2, 1][s.fmt as usize];
         let c = &m.cfg;
@@ -3259,24 +3263,17 @@ impl Engine {
         for st in c.steps() {
             slot_layer[st.slot] = st.layer;
         }
-        // The new buffers first: (slot, cap, [k, v, ks, vs]).
-        let mut new: Vec<(usize, usize, [u64; 4])> = Vec::new();
-        let free_all = |new: &[(usize, usize, [u64; 4])]| {
-            for (_, _, b) in new {
-                for &p in b {
-                    if p != 0 {
-                        unsafe { self.x.cuMemFree_v2(p) };
-                    }
-                }
-            }
-        };
-        for (i, (sl, &li)) in s.slots.iter().zip(&slot_layer).enumerate() {
+        let mut grown = false;
+        let mut ok = true;
+        for (i, &li) in slot_layer.iter().enumerate() {
             let l = &self.layers[li];
+            let sl = &s.slots[i];
             if !l.full || sl.cap >= need {
                 continue;
             }
             let cap = need.max(sl.cap + sl.cap / 4).next_multiple_of(1024);
             let n = cap * sl.kw;
+            let n_old = sl.cap * sl.kw;
             let mut b = [0u64; 4];
             let sizes = [
                 n * el,
@@ -3289,22 +3286,22 @@ impl Engine {
                     match self.try_alloc(bytes) {
                         Some(d) => *p = d,
                         None => {
-                            new.push((i, cap, b));
-                            free_all(&new);
-                            debug(&format!("no device memory for {need} positions of context"));
-                            return false;
+                            ok = false;
+                            break;
                         }
                     }
                 }
             }
-            new.push((i, cap, b));
-        }
-        if new.is_empty() {
-            return true;
-        }
-        for (i, cap, b) in new {
+            if !ok {
+                for p in b {
+                    if p != 0 {
+                        unsafe { self.x.cuMemFree_v2(p) };
+                    }
+                }
+                debug(&format!("no device memory for {need} positions of context"));
+                break;
+            }
             let sl = &mut s.slots[i];
-            let n_old = sl.cap * sl.kw;
             for (old, (d, bytes)) in [&mut sl.k, &mut sl.v, &mut sl.ks, &mut sl.vs].into_iter().zip(b.into_iter().zip([
                 n_old * el,
                 n_old * el,
@@ -3321,10 +3318,13 @@ impl Engine {
                 }
             }
             sl.cap = cap;
+            grown = true;
         }
-        s.fresh = false;
-        s.drop_graph();
-        true
+        if grown {
+            s.fresh = false;
+            s.drop_graph();
+        }
+        ok
     }
 
     /// Copies the host caches and histories of `sess` into a new device session with room for
@@ -3461,15 +3461,24 @@ impl Engine {
         }
         let h = self.h;
         assert!(unsafe { self.x.cuCtxSetCurrent(self.ctx) } == 0, "inkling cuda: context");
+        // (Without device memory for it: the idle sessions' buffers first, `make_room`.)
         if sess.dev.is_none() {
-            let ds = self.upload_sess(m, sess, t.max(CHUNK))?;
+            let ds = loop {
+                match self.upload_sess(m, sess, t.max(CHUNK)) {
+                    Some(ds) => break ds,
+                    None if m.make_room() => {}
+                    None => return None,
+                }
+            };
             sess.dev = Some(DevBox(Box::new(ds)));
         }
         // Room for the whole call before any of it runs.
         {
             let ds: &mut DevSess = sess.dev.as_mut().unwrap().0.as_any().downcast_mut::<DevSess>().unwrap();
-            if !self.grow(m, ds, sess.pos + t) {
-                return None;
+            while !self.grow(m, ds, sess.pos + t) {
+                if !m.make_room() {
+                    return None;
+                }
             }
         }
         let ar = self.arena.lock().unwrap();
@@ -3563,14 +3572,25 @@ impl Engine {
         let me = self as *const Engine as usize;
         for s in sess.iter_mut() {
             if s.dev.is_none() {
-                let ds = self.upload_sess(m, s, CHUNK)?;
+                let ds = loop {
+                    match self.upload_sess(m, s, CHUNK) {
+                        Some(ds) => break ds,
+                        None if m.make_room() => {}
+                        None => return None,
+                    }
+                };
                 s.dev = Some(DevBox(Box::new(ds)));
             }
             let pos = s.pos;
             let ds: &mut DevSess = s.dev.as_mut().unwrap().0.as_any().downcast_mut::<DevSess>().unwrap();
             // (A session of an engine an adapter's attach replaced: its own pass sees to it.)
-            if ds.engine != me || !self.grow(m, ds, pos + 1) {
+            if ds.engine != me {
                 return None;
+            }
+            while !self.grow(m, ds, pos + 1) {
+                if !m.make_room() {
+                    return None;
+                }
             }
         }
         let ar = self.arena.lock().unwrap();

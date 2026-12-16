@@ -1325,6 +1325,9 @@ impl Checkpoint {
     }
 }
 
+/// [`Inkling2Model::set_room_hook`].
+pub type RoomHook = Box<dyn Fn() -> bool + Send + Sync>;
+
 /// Counts the device sessions dropped (their memory is the device's again): a session kept on
 /// the host for want of device memory ([`Inkling2Session::dev_off`]) tries the device again
 /// once it has changed.
@@ -1590,6 +1593,8 @@ pub struct Inkling2Model<'a> {
     device: std::sync::OnceLock<Option<Box<dyn DevEngine>>>,
     /// Engines replaced since ([`Self::reset_device`]).
     retired: Vec<Box<dyn DevEngine>>,
+    /// [`Self::set_room_hook`].
+    room: std::sync::OnceLock<RoomHook>,
     /// Bytes of weights a GPU engine may keep mapped (None: no limit): above it the passes stay
     /// on the CPU (a phone's GPU working set or app limit, `crate::stream::DeviceMemory`).
     pub gpu_budget: Option<u64>,
@@ -2146,6 +2151,7 @@ impl<'a> Inkling2Model<'a> {
             stream: None,
             device: std::sync::OnceLock::new(),
             retired: Vec::new(),
+            room: std::sync::OnceLock::new(),
             gpu_budget: None,
             weight_bytes: files.total_bytes(),
             act_planes: default_act_planes(),
@@ -2493,6 +2499,21 @@ impl<'a> Inkling2Model<'a> {
     }
 
     /// Brings the state of `sess` back to the host caches when it is on the device.
+    /// What a pass calls when the device has no memory for its session's buffers (a prompt
+    /// that grows them, a session coming back from the host): `hook` frees some held for
+    /// another session that is not running (its state moved to the host,
+    /// [`Self::release_device`]) and returns true, or returns false when there is none; the
+    /// pass tries again after each true. Set once, by what owns the model's sessions (an
+    /// [`crate::engine::EnginePool`]); without it, or after false, the session runs on the CPU.
+    pub fn set_room_hook(&self, hook: RoomHook) {
+        let _ = self.room.set(hook);
+    }
+
+    /// [`Self::set_room_hook`]'s hook, from a pass.
+    pub(crate) fn make_room(&self) -> bool {
+        self.room.get().is_some_and(|f| f())
+    }
+
     /// Whether [`Self::claim_device`] may have anything to do for `sess`: it has no state on a
     /// device, and the model's device gives sessions buffers of their own in its memory
     /// ([`DevEngine::places`]) or is not built yet (nothing is built here).
