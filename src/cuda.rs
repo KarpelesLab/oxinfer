@@ -2278,9 +2278,11 @@ impl CudaBackend {
         // at most `l * l`), since those rows never pass through the host to be checked.
         let gguf = |ws: &[WeightRef]| ws.iter().all(|w| matches!(w, WeightRef::Gguf(_)));
         let all_gguf = gguf(gate_up) && gguf(down) && up.is_none_or(gguf);
-        // Only as the copies of one pass, for a streamed checkpoint and a resident one alike
-        // (`moe_transient_min_rows`: the caller asks for nothing else): copies kept here would
-        // hold a resident checkpoint's experts a second time in a unified memory.
+        // Only as the copies of one pass of a streamed checkpoint. A resident one keeps its
+        // experts on the CPU: copies kept here would hold them a second time in a unified
+        // memory, and as the copies of each pass they were slower than the CPU's experts
+        // (DeepSeek V4.1 UD-IQ1_S mapped with `--no-stream` on a DGX Spark, a warm 2,042-token
+        // prompt: 60.5 to 60.7 s against 58.2 to 58.3 s; docs/deepseek-v4.md).
         if all_gguf && (resident || !matches!(act, crate::gpu::MoeAct::SiluClamp(l) if l > 0.0 && l * l < HALVES_MAX)) {
             return None;
         }

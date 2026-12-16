@@ -1344,7 +1344,9 @@ files. Other jobs ran on the machine (load average 8-17 through the runs).
   until one router picks another expert, at layer 25 on the CPU and at layer 4 with CUDA
   (7e-2 to 9e-2 from there on at the positions it touches); with float activations CUDA
   stays within 4e-5 through the 40 layers. On the four short prompts below the two give the
-  same 34 tokens.
+  same 34 tokens. (Which choices turn, on what margins, and what the exact prompt gives:
+  [CUDA against the CPU](#cuda-against-the-cpu-two-int8-planes-and-the-routers-ties-december-16),
+  below.)
 - Greedy decoding against llama.cpp, 33 steps a prompt, the same ids fed to both (the chat
   template's, which starts with the BOS; raw text with a BOS in front). Code: 34 of 34 steps
   the same token (mean KL 1.8e-4). French: 24, then llama.cpp's two candidates are 0.028
@@ -1397,9 +1399,10 @@ came out of these runs:
   tokens (8 rows an expert) the copies cost 30% and the experts stay on the CPU.
 
 What a warm 2,044-token CUDA pass spends is still mostly the experts (17 of 45 ms a token),
-the attention's output projection (10) and attention (9); the driver copies the dense
-products' results back at about 1 GB/s (9.4 s of the 92), which is why CUDA with the experts
-on the CPU is no faster than the CPU alone (94 s against 95-96 s).
+the attention's output projection (10) and attention (9); the dense products' results came
+back at about 1 GB/s (9.4 s of the 92), which is why CUDA with the experts on the CPU was no
+faster than the CPU alone (94 s against 95-96 s). That was not the driver's copy
+([the prompt's page faults](#the-prompts-page-faults-huge-pages-december-16), below).
 
 The draft (`dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf`, used by default: the steps run on the
 CPU). 128 greedy tokens without the system prompt or prompt-lookup drafting, three
@@ -1429,8 +1432,171 @@ steps on either device (40 and 65 rounds), and `dspark_check --k 5 --gen 128` gi
 tokens with 79 of 231 drafts accepted at five drafts a round without the cutoff (6.7 against
 8.8 tok/s: the default's three drafts with the 0.85 cutoff are the better setting).
 
-Not run: the larger builds, a discrete CUDA card (its rule was emulated), and a resident
-GGUF checkpoint's experts on CUDA (they stay on the CPU).
+Not run: the larger builds, a discrete CUDA card (its rule was emulated), and a GGUF
+checkpoint small enough to be resident (its experts stay on the CPU with CUDA: the mapped
+run below).
+
+##### The prompt's page faults: huge pages (December 16)
+
+The copy-back timed apart (`dtoh` in `cuda.rs`, a 463-token prompt, the 3.0 GB of results of
+its dense products): 1.29 to 1.33 s writing the destination's pages before the copy (the
+driver fills pages that are not in the page table yet slowly, so they are written first) and
+0.19 s copying. Every result is a buffer the allocator just mapped, and its first write
+faults 4 kB at a time. This machine gives transparent huge pages to the memory that asks
+(`/sys/kernel/mm/transparent_hugepage/enabled`: `madvise`; kernel 6.17, glibc 2.39): with
+`madvise(MADV_HUGEPAGE)` on the destination the same writes take 0.14 s (the copy-back
+1.57 to 1.74 s -> 0.38 s, the prompt 23.8 to 24.0 s -> 22.2 s). The copy-back is one buffer
+of many, on the CPU too: with glibc's switch for all of them
+(`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`) a 2,496-token prompt went from 127 s to 89 s on the
+CPU and from 103 s to 73 s with CUDA (one round each; the attention's output projection 9.2
+-> 3.0 ms a token, attention 10.4 -> 7.7).
+
+So the CLI's allocator asks for huge pages itself (`oxinfer::huge_alloc::HugeAlloc`: the
+system allocator with that `madvise` on allocations of 4 MB or more; Linux;
+`OXINFER_HUGE_PAGES=0` turns it off), and CUDA's copy-back destinations take the hint
+whatever the allocator. One prompt, one new token, `--no-system --no-draft --no-lookup
+--prompt-cache none`, the part cache warm (a 7,079-token pass first), three rounds in turn,
+load 10 to 19 from the job itself, seconds for the prompt:
+
+| prompt | CPU before | CUDA before | CPU now | CUDA now |
+|---|---|---|---|---|
+| 519 tokens | 27.5 to 27.6 | 26.6 to 26.8 | 20.5 to 20.7 | 18.6 to 18.7 (27.8 tok/s) |
+| 2,042 tokens | 97.1 to 97.7 | 84.9 to 85.3 | 68.2 to 68.4 | 55.0 to 55.4 (36.9 to 37.2 tok/s) |
+| 7,078 tokens | 410 to 415 | 370 to 380 | 291 to 297 | 243 to 247 (28.7 to 29.1 tok/s) |
+
+Both lose a quarter to a third of their time, and CUDA is now 9%, 19% and 17% under the CPU
+alone (3%, 12% and 9% before). Other families keep their results and speed: on the other
+Spark the logits of 48 greedy steps are byte-identical before and after on Qwen4-35B-A3B
+UD-Q4_K_M, Qwen3.5-0.8B and Qwen3.8-27B UD-Q4_K_M, on the CPU and on CUDA, and
+`parity_bench` on Qwen4-35B-A3B UD-Q4_K_M (resident, device plans; best of 3, three rounds,
+load 6 to 20) gives pp512 1968 to 1991 -> 1976 to 1994, pp4096 2341 to 2357 -> 2344 to 2365
+and tg128 59.3 to 59.5 -> 59.4 on CUDA, pp512 139.5 to 144.0 -> 144.5 to 144.9, pp4096 96.0
+to 103.1 -> 102.1 to 104.7 and tg128 23.0 to 23.3 -> 22.7 to 23.6 on the CPU.
+
+##### CUDA against the CPU: two int8 planes and the routers' ties (December 16)
+
+Eleven prompts through the chat template (the sky, a Python function, a story, French, two
+with `--think`, three with `--tools`, and the 519- and 2,042-token texts above), 200 greedy
+tokens each (`deepseek4_check --greedy --all`), run four ways: on the CPU and with CUDA, each
+with the default prompt kernels and with `OXINFER_PREFILL_GEMM=exact`. Every run against the
+CPU's float pass (`OXINFER_PREFILL_GEMM=f32`) over the prompt and the run's own tokens: the
+mean KL over the prompt's positions, and the step at which the text leaves the CPU's exact
+one. Same Spark, one job at a time, load 15 to 19 from the job.
+
+| prompt (tokens) | CPU | CPU exact | CUDA | CUDA exact | text against the CPU's exact: CPU, CUDA, CUDA exact |
+|---|---|---|---|---|---|
+| sky (63) | 1.9e-2 | 1.3e-10 | 1.3e-8 | 1.9e-2 | 28, same, 28 |
+| code (75) | 2.5e-6 | 0 | 2.0e-2 | 2.0e-10 | same, 86, same |
+| story (73) | 2.5e-6 | 0 | 1.7e-2 | 1.9e-10 | same, 178, same |
+| French (72) | 3.1e-7 | 0 | 2.8e-2 | 1.8e-10 | same, 129, same |
+| thinking (90) | 7.2e-8 | 0 | 4.9e-8 | 4.7e-10 | same, same, same |
+| thinking (104) | 6.3e-8 | 0 | 4.3e-8 | 2.1e-10 | same, same, same |
+| tools (439) | 4.1e-2 | 0 | 6.4e-2 | 2.3e-10 | same, 47, same |
+| tools (444) | 4.0e-2 | 0 | 6.4e-2 | 3.0e-10 | 55, 57, same |
+| tools (445) | 4.0e-2 | 0 | 6.4e-2 | 3.3e-10 | 46, 46, 91 |
+| 519-token text (572) | 1.8e-1 | 0 | 1.2e-1 | 6.6e-10 | 74, 71, 77 |
+| 2,042-token text (2,095) | 1.1e-1 | 4.4e-8 | 5.8e-2 | 3.1e-4 | 0, 0, same |
+
+A prompt of up to 572 tokens is either within 3e-6 of the float pass or 1.7e-2 and more from
+it, with another top token at 2 to 97 of its positions (float margins of 0.03 to 0.37 at the
+first of them): one router's choice between two experts whose scores are equal to the fifth
+decimal, and every choice after it. `OXINFER_DS4_ROUTE_TRACE` on the prompts of 75, 439 and
+63 tokens, each run's routes against the float pass's (3,080, 17,640 and 2,600 choices; 232,
+1,103 and 207 of them with a margin under 0.001):
+
+| | 75 tokens | 439 | 63 |
+|---|---|---|---|
+| CPU, two planes (the default) | 3 choices other than the float pass's | 3,441 | 343 |
+| CPU, three planes (`int8x3`) | 0 | 0 | 0 |
+| CPU, `exact` | 0 | 0 | 0 |
+| CUDA, default | 410 | 5,305 | 0 |
+| CUDA, three planes | 0 | 0 | 0 |
+| CUDA, `exact` | 0 | 0 | 343 |
+| CUDA, `OXINFER_DS4_GPU_EXACT=255`, and `OXINFER_METAL_MMA=0` | 410 | 5,305 | 0 |
+
+The first choice to turn is at layer 3, position 16 (CUDA at 75 and 439 tokens, the CPU and
+the exact CUDA pass at 63: it is in the default system prompt, so in every prompt with it),
+at layer 1, position 210 of the tools' prompt (both) and at layer 24, position 51 (the CPU at
+75 tokens): each prints a margin of 0.00000 in the float pass (under 5e-6; the next ones
+0.0007 to 0.003, after the residual has moved). A run is the same when repeated. So CUDA's
+products are exact here (its precision switches change no choice), and what parts CUDA from
+the CPU is the CPU's two int8 planes on the products a CUDA pass leaves to it (the
+attention's output projection, the experts of a pass that gives them under 24 rows each),
+which round other operands than a pass on the CPU alone and turn another of the ties.
+`--prefill-gemm exact` reaches them: the CUDA prompt is then 2e-10 to 7e-10 from the float
+pass (3e-4 at 2,095 tokens, 6 positions of 2,094 with another top token), and its text is the
+CPU's exact one on 8 of the 11 prompts (3 by default) and the CPU's default one on 7 (2 by
+default). The three that still part: the sky's 63 tokens, where the exact CUDA pass and the
+CPU's default take one side of the layer-3 tie and the two others the other (the one pass
+here under 64 tokens, which take the routers' logits as row dot products instead of one
+GEMM); a tools prompt at step 91, where the float pass's two candidates are 0.009 apart in
+logit; and the 519-token text at step 77, where they are 0.0000 apart. Near ties, then, in a
+router or in the logits. The default CUDA prompt's eight follow from a tie turned in the
+prompt: the float pass over each text has 0.015 to 0.78 between its two candidates at the
+step where the text first takes the other.
+
+Three planes (`--prefill-gemm int8x3`) over the same eleven: the prompts of up to 572 tokens
+are 2e-10 to 1.5e-9 from the float pass on the CPU and with CUDA, the 2,095-token one 1.2e-3
+and 1.3e-2 (21 and 58 positions with another top token, 6 on CUDA's exact kernels), and the
+text is the CPU's exact one on 10 of the 11 either way (the CPU's parts on the 519-token text
+at step 74, CUDA's on a tools prompt at step 176).
+
+What the kernels cost, the prompt's seconds, three rounds in turn (one new token, as above):
+
+| | 519 tokens, CUDA | 519, CPU | 2,042, CUDA | 2,042, CPU |
+|---|---|---|---|---|
+| default (two planes) | 18.9 to 19.1 | 20.6 | 55.5 to 55.8 | 68.5 to 69.1 |
+| `int8x3` | 22.3 to 22.4 | 25.8 | 56.3 to 57.0 | 86.1 to 86.3 |
+| `exact` | 23.9 to 24.0 | 27.4 to 27.5 | 55.6 to 55.8 | 87.5 to 87.6 |
+
+The exact kernels take 21% of the prompt speed at 519 tokens with CUDA and three planes 15%
+(18% at 439 tokens and 20% at 75 in one run of the check tool each, where the exact ones take
+24% and 38%; on the CPU 25% and 20% at 519 tokens, 22% and 20% at 2,042), so both stay a
+choice there (`--prefill-gemm exact` or `int8x3`). At 2,042 tokens with CUDA they cost
+nothing: the pass's experts run on the device (32 rows each), and the CPU keeps only products
+whose exact kernels are as fast. So a prompt with such a pass takes the exact kernels by
+default, from that pass to its end (`DeepSeek4Model::device_experts`: the passes of 1,536
+tokens and more with CUDA and GGUF experts, and the shorter last pass of the same prompt,
+which would otherwise turn ties of its own: 23 choices of the 47 tokens after the first 2,048
+here). The 2,095-token prompt's default pass then routes as the one under `--prefill-gemm
+exact` (0 of 83,840 choices apart; 22,352 of them were not the CPU's exact pass's before, 177
+now, the first at layer 22), is 3.1e-4 from the float pass and gives the CPU's exact text.
+The prompt's seconds, before and now, three rounds in turn (two at 7,078 tokens):
+
+| prompt | passes | before | now | `--prefill-gemm exact` before |
+|---|---|---|---|---|
+| 519 tokens | 519 | 18.7 | 18.6 (unchanged: two planes) | 23.9 to 24.0 |
+| 2,042 | 2,042 | 55.1 to 56.0 | 55.3 to 55.8 | 55.6 to 55.8 |
+| 3,138 | 2,048, 1,090 | 97.0 to 98.4 | 99.1 to 101.2 | 99.4 to 100.7 |
+| 4,716 | 2,048, 2,048, 620 | 150.5 to 155.1 | 155.8 to 157.5 | 155.1 to 157.5 |
+| 7,078 | 2,048, 2,048, 2,048, 934 | 242.5 to 246.2 | 246.7 to 248.9 | |
+
+The last pass of a long prompt, whose experts are the CPU's, is what the default now pays:
+1% to 3% of the prompt. On the CPU alone nothing changed (68.3 s at 2,042 tokens, the same
+text as before), and neither did a CUDA prompt whose passes are all under 1,536 tokens:
+those keep the two planes, and seven of the ten such prompts above still leave the CPU's
+exact text by default (the 519-token one and the Python function were run again: the same
+tokens as before).
+
+A resident GGUF checkpoint's experts on CUDA: no build of this model fits in memory (and no
+routed DeepSeek or Mistral GGUF file was at hand that does), so the same file was mapped
+instead of streamed (`--no-stream`: 233 GB of page cache behind 121 GB of memory, what the
+pass touches warm), with the experts wired as copies of the pass the way the streamed ones
+are. Two rounds in turn, the prompt's seconds:
+
+| | 2,042 tokens | 519 |
+|---|---|---|
+| CUDA, the experts as copies on the device | 60.5 to 60.7 | 16.1 to 16.2 (the CPU's: 8 rows each) |
+| CUDA, the experts on the CPU (`OXINFER_METAL_MOE=0`) | 58.2 to 58.3 | 16.2 |
+| CPU alone | 76.4 to 76.5 | 17.9 to 18.2 |
+
+The copies lose 4% where the streamed model gains, so resident GGUF experts stay on the CPU
+with CUDA, and the wiring was not kept. A model whose experts are truly resident would have
+them uploaded once instead (`Backend::upload_moe`, which CUDA refuses for GGUF experts: a
+unified memory would hold them twice): not measured, for want of a file. The streamed model's
+experts, device against CPU with CUDA after the huge pages, three rounds (two at 7,078
+tokens): 55.0 to 56.1 s against 57.3 to 57.7 s at 2,042 tokens, 241 to 243 s against 259 to
+264 s at 7,078.
 
 #### DeepSeek-V4.1-Flash-1214 AD-MXFP4 on the real weights
 

@@ -6995,6 +6995,27 @@ The scan went from about 200 to 37 ms of GPU time per 2,048-token chunk
 ([Nemotron](nemotron.md#on-metal)). The CLI's one-shot prompt (3,056 tokens, 1,690-1,810 tok/s)
 also builds the plans, 1.1-1.5 s of it the routed experts' tiled copies.
 
+## Large buffers on transparent huge pages (Linux)
+
+A pass allocates its large buffers anew (a layer's activations, attention operands, the
+results a device copies back), each a mapping of its own from the allocator, whose first
+write faults one 4 kB page at a time. The CLI's allocator (`huge_alloc::HugeAlloc`) asks for
+transparent huge pages on allocations of 4 MB or more, which a system with
+`/sys/kernel/mm/transparent_hugepage/enabled` at `madvise` or `always` then gives 2 MB at a
+fault; `OXINFER_HUGE_PAGES=0` turns the hint off. A library user installs it with
+`#[global_allocator]` (the measuring examples do).
+
+What it changes depends on how much a pass allocates. A streamed routed model whose prompt
+passes run mostly on the host path gains a quarter to a third of the prompt's time
+(DeepSeek V4.1 Flash 1214 UD-IQ1_S on a DGX Spark, 2,042 tokens: 97 s -> 68 s on the CPU,
+85 s -> 55 s with CUDA; [the runs](deepseek-v4.md#the-prompts-page-faults-huge-pages-december-16)).
+A resident model on device plans, whose buffers live for the session, does not change
+(Qwen4-35B-A3B UD-Q4_K_M on a DGX Spark, CUDA: pp512 1968 to 1991 -> 1976 to 1994 tok/s,
+pp4096 2341 to 2357 -> 2344 to 2365, tg128 59.3 to 59.5 -> 59.4; the CPU: pp512 139.5 to
+144.0 -> 144.5 to 144.9, tg128 23.0 to 23.3 -> 22.7 to 23.6). Results are the same bits
+(the logits of 48 greedy steps of three Qwen models, CPU and CUDA). Not measured: x86-64,
+a discrete card, macOS (the allocator is the system's there).
+
 ## Image generation against stable-diffusion.cpp and mflux
 
 November 2026, M5 Max, same files where the engines read them (GGUF transformers, the same
