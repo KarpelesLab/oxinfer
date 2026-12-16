@@ -1401,7 +1401,11 @@ real weights `ROWS_CHECK=1 rows_bench`: 0 of 364 tokens differ at 2, 4 and 8 row
 2 and 8 rows with sessions of 3000 tokens.
 
 Left: an exact step on the tensor cores (an int8 GEMM whose per-block integer sums and float
-order are the one-token kernel's) is what would take a row's cost under the arithmetic floor;
+order are the one-token kernel's) is what would take a row's cost under the arithmetic floor
+(looked at again on December 17 and not built: it could take back the dense sweeps' 7.6 ms
+and part of the expert pairs' 8.6 of an 8-row step, a fifth of it at most, since one plane's
+dp4a sweep already costs the read of the weights:
+[performance](performance.md#dgx-spark-cuda-exact-rows-december-17));
 the looped model and `:IQ2_S` were not measured again; a discrete card was not run.
 
 ## Images, server

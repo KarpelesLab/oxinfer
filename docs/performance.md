@@ -693,6 +693,12 @@ time, the 19.4k-token prompt ended on the CPU beside the reply, for want of 1.6 
 the growth: 5.5 and 5.3 tok/s for the two from then on.) Short turns on long conversations
 with the device's checkpoints on and off: [inkling.md](inkling.md#checkpoints-on-the-cuda-device).
 
+**Since December 17 the 27B's rows are exact and faster than the fast rows were**
+([the round](#dgx-spark-cuda-exact-rows-december-17)): 13.8 / 25.4 / 45.4 / 78.7 tok/s in all
+at 1 / 2 / 4 / 8 requests of UD-Q4_K_M over 300 tokens (13.6 / 21.0 / 37.7 / 63.9 on the fast
+rows that day), every reply the one its request gets alone; UD-Q3_K_XL 16.0 / 29.8 / 51.8 /
+88.1 (15.5 / 19.0 / 34.3 / 59.3).
+
 ## Comparison with llama.cpp
 
 (Speculative decoding with DSpark drafts against llama.cpp master: see
@@ -6220,6 +6226,9 @@ than one request's rate: 148 ms for a step of 2 rows, 496 ms for 8.
   `OXINFER_CUDA_MULTI_FAST=0` gives the exact plans back (`1`: the fast ones on a discrete
   card, where they were not measured), `OXINFER_CUDA_MULTI_GEMM=all` takes the GEMM for every
   GGUF format, and `gpu_exact=1` / `--exact-verify` keep the one-token kernels as before.
+  (Since [December 17](#dgx-spark-cuda-exact-rows-december-17) the exact plans read each
+  weight once too and are the default again; the GEMM plans only with
+  `OXINFER_CUDA_MULTI_FAST=1`.)
 - *Batched rows take them by default* from 2 rows on such a device
   (`Backend::fast_rows_from`, `batch::fast_for`); the server's `batch_fast=0` keeps the exact
   rows. A row then differs from its one-token step by the GEMMs' rounding (below), so a reply
@@ -6382,7 +6391,9 @@ nothing (below).
   tokens (`mvqt`, `OXINFER_CUDA_MVQT_MORE=1`) the 27B's 2- and 4-row steps were faster (82.0 /
   94.1 ms against 91.0 / 100.8) but its 8-row steps slower (125.6 against 120.6), and with
   DSpark's 8-token verifications on it the cost-aware policy stopped drafting (code prompt 29.7
-  -> 20.3 tok/s, 211 forwards for 399 tokens where it took 90).
+  -> 20.3 tok/s, 211 forwards for 399 tokens where it took 90). (What made those steps slow
+  was the file's other formats, read once per token beside the sweep; with their own sweeps
+  the exact step is the faster one: [December 17](#dgx-spark-cuda-exact-rows-december-17).)
 - *Recurrent states where the host has them.* The GB10 reads and writes the host's pageable
   memory through the host's page tables (ATS, `CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES`):
   a kernel streaming a 149 MB `std::vector` read and wrote it in 1.45 to 1.50 ms, a device
@@ -6493,6 +6504,256 @@ Q5_K's f32 matvec 194-206 / 177-183 -> 185-194 / 179-183, IQ4_XS level (mixed, n
 **Not run:** a discrete card (every change is for a unified-memory device or an ATS one only, and
 a discrete card compiles and runs what it did), Qwen3-8B (its file was not on the machine), the
 server end to end, long contexts.
+
+#### DGX Spark, CUDA: exact rows (December 17)
+
+A round on the multi-token decode steps of GGUF dense models on one DGX Spark (GB10, 121 GiB
+shared with the CPU), December 17: batched rows (the server's concurrent requests) and
+speculative verification (prompt lookup, a DSpark draft, an MTP head). "Before" is `ff71837`,
+"after" this round on top of it, both `--profile ci` and built on the machine, which was a
+member of a running cluster whose server held no model; one job ran at a time. Commands as in
+[the round of December 2](#dgx-spark-cuda-multi-token-steps-december-2026), and through the
+server the harness of [server.md](server.md#concurrent-requests-on-cuda-the-families-on-a-dgx-spark)
+with 300 tokens a reply.
+
+**What was wrong.** On such a device a multi-token step of every GGUF format but Q4_K, Q6_K
+and Q8_0 ran on the prompt's GEMMs (`build_plan_fast`, the default there since December 2),
+because the exact step read those formats' weights once per token. Qwen3.8-27B UD-Q4_K_M's 8
+requests ran at 58 to 64 tok/s in all, but no reply was the one its request gets alone (0 of
+2, 4 and 8 over 300 tokens, parting after 82 to 1120 characters), and with `batch_fast=0`
+they were 20 tok/s. A lone request was not the plain greedy reply either: its prompt-lookup
+rounds were verified on the same GEMM plans.
+
+**What a one-token step computes, and why a fast row was not it.** A matvec of a GGUF matrix
+on this device is one of two kernels (`inkling_cuda.cu`):
+
+- *int8* (`mvq_K`; Q4_K, Q6_K, Q8_0, and since December 4 Q5_K and IQ4_XS): the step's x is
+  rounded to int8 per block of 32 (`dq8_x`: q = round(127 x / max|x|), as the CPU's decode
+  kernels and llama.cpp round it); a block's sum of products is an integer (dp4a, exact in
+  any order); the block's float is `xd d s0 acc - m s1 xd'` (Q4_K, Q5_K), `xd d acc` (Q8_0) or
+  `xd d (s0 a0 + s1 a1)` with two scales per block; a lane adds the blocks b = lane, lane +
+  32, ... in order, the 32 lanes are added as a tree (offsets 16, 8, 4, 2, 1), and the row's
+  sum is multiplied by the matrix's factor.
+- *f32* (`mv_K`; every other format then): the weights dequantized to floats, 32 float
+  products a block added in a fixed order, lanes and tree as above.
+
+The fast rows ran Q5_K and IQ4_XS (67% of UD-Q4_K_M's weights) on the int8 GEMM (`gemmq`):
+the same integers per block, but the floats are scaled and added one after the other along
+the row with fused multiply-adds, in the GEMM's split of the row: the same value to rounding,
+other bits. And they ran IQ4_NL, Q3_K and IQ3_S (4.2% of that file, 54% of UD-Q3_K_XL with
+IQ3_XXS, IQ2_S, IQ2_XS, Q2_K and IQ2_XXS) on that GEMM too, where their one-token step was
+the f32 matvec: there the difference is x's rounding to int8.
+`ROWS_CHECK=1 rows_bench` on the build of before, 12 steps: UD-Q4_K_M's fast rows differ from
+their one-token steps by a mean KL of 2.1e-4 at 2 rows and 2.3e-4 at 8 (the largest
+difference of a logit 0.89, another top token on 2 of 112 rows); with Q5_K and IQ4_XS on
+their exact sweep and only the 4.2% on the GEMM (`OXINFER_CUDA_MVQT_MORE=1`) 1.5e-4 and
+2.0e-4 (1.47, 1 of 112), so most of it came from the few matrices whose one-token step was
+in floats. UD-Q3_K_XL: 1.5e-4 and 7.3e-4 (the largest 16.1, 3 of 112), and 1.7e-4 and 5.6e-4
+(14.7, 2 of 112) with only the float formats on the GEMM.
+
+**What changed.**
+
+- *The int8 sweep for Q5_K and IQ4_XS* (`mvqt_K`, which they had since December 4 behind
+  `OXINFER_CUDA_MVQT_MORE=1`) is their multi-token step: 8 tokens in one read of the weights,
+  each token the bits of its one-token launch (the same loads, the same order of sums per
+  token). It was left off on December 4 because an 8-row step of the 27B was slower with it
+  than on the GEMMs (125.6 ms against 120.6); the rest of that step was the formats below,
+  read once per token.
+- *Int8 matvecs for the other formats `MQ` reads* (`mvq_rest`: IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS,
+  IQ2_S, IQ1_S, IQ1_M, whose int8 blocks the routed experts already used, and IQ4_NL, Q4_0,
+  Q3_K and Q2_K, new: IQ4_NL's table by byte permutes, Q4_0's nibbles less 8, Q3_K's two bits
+  and high bit less 4 with its two 6-bit scales a block, Q2_K's two bits with the two scales
+  and two minima of a block, the minima over x's own sums per 16). This changes those formats' one-token
+  step on this device, from float products to the int8 products the CPU's decode kernels and
+  llama.cpp take, as December 4 did for Q5_K and IQ4_XS; it costs a one-token step nothing
+  (table below) and gives the format the sweep. On a unified-memory device only
+  (`OXINFER_CUDA_MVQ_REST=0` keeps the f32 matvecs; `1`: on a discrete card too, not
+  measured).
+- *A sweep for the f32 matvecs* (`mvft_K`, `mvpft_K` for a gate / up pair): 8 tokens in one
+  read, each token's 32 products a block added as its one-token launch adds them. Taken for
+  the formats where it is faster than a grid row per token (`mvft_kind`: F32, F16, BF16,
+  Q4_1, Q5_0, Q5_1, and Q8_0, Q5_K, IQ1_S, IQ1_M when they are on the f32 matvecs,
+  `gpu_exact`); `OXINFER_CUDA_MVFT=0` / `1`: none / every format.
+- *What a matvec stores is written out* (`MVF_OUT`: the row's sum times the factor, rounded,
+  then added to what is there, rounded). The compiler had fused the product and the sum in
+  the sweep and not in the one-token kernel: the same source, other bits, on a matrix with a
+  factor added to a residual. Found by `ggml_plans_rows_match_in_other_formats`, not by the
+  kernels' own test, whose matrices had no factor (they have now).
+- *The exact plans are the default again* for batched rows and verification
+  (`Backend::fast_rows_from` is None, `decode_plan_multi_fast` the exact plan);
+  `OXINFER_CUDA_MULTI_FAST=1` gives the GEMM plans back, and `batch_fast=1` alone no longer
+  does on CUDA. The policies price a verification on such a device from a table of its own as
+  before (`Backend::steps_bound_by_reads`, `spec_cost::VerifyBackend::CudaFast`), measured
+  again (below).
+
+**The kernels.** `cuda::tests::ggml_sweep_bench` (`BENCH_KINDS`), us for 17408 x 5120 / 5120 x
+17408, one token and 8 tokens:
+
+| | f32, one token | f32, 8 tokens: a grid row each | f32 sweep | int8, one token | int8 sweep of 8 |
+|---|---:|---:|---:|---:|---:|
+| IQ4_NL | 198 / 244 | 1562 / 1692 | 1560 / 1626 | 194 / 192 | 204 / 200 |
+| Q4_0 | 193 / 191 | 1513 / 1432 | 1528 / 1596 | 193 / 190 | 200 / 201 |
+| Q3_K | 192 / 200 | 1429 / 1417 | 1671 / 1877 | 149 / 147 | 194 / 207 |
+| IQ3_S | 156 / 155 | 1239 / 1177 | 1555 / 1611 | 147 / 137 | 190 / 191 |
+| IQ3_XXS | 142 / 144 | 1085 / 1063 | 1552 / 1605 | 124 / 112 | 181 / 182 |
+| IQ2_XXS | 87 / 99 | 605 / 606 | 1619 / 1821 | 52 / 56 | 155 / 181 |
+| IQ2_XS | 96 / 110 | 659 / 673 | 1624 / 1829 | 62 / 60 | 161 / 180 |
+| IQ2_S | 107 / 119 | 721 / 744 | 1631 / 1832 | 83 / 75 | 173 / 183 |
+| IQ1_S | 153 / 165 | 1137 / 1141 | 462 / 487 | 48 / 50 | 149 / 167 |
+| IQ1_M | 194 / 206 | 1464 / 1496 | 418 / 456 | 52 / 58 | 154 / 164 |
+| IQ4_XS | 189 / 207 | 1476 / 1521 | 1554 / 1635 | 186 / 188 | 208 / 269 |
+| Q5_K | 244 / 258 | 1929 / 1876 | 1567 / 1617 | 239 / 235 | 249 / 317 |
+| Q4_K | 193 / 203 | 1498 / 1495 | 1574 / 1639 | 191 / 192 | 213 / 221 |
+| Q6_K | 312 / 307 | 2461 / 2375 | 1945 / 3254 | 303 / 301 | 317 / 446 |
+| Q8_0 | 381 / 376 | 3012 / 3008 | 1629 / 1901 | 381 / 377 | 389 / 616 |
+| Q2_K | 117 / 121 | 877 / 875 | 1549 / 1605 | 90 / 81 | 214 / 265 |
+| F32 | 1493 / 1464 | 11832 / 11647 | 2363 / 2457 | | |
+| F16 | 729 / 719 | 5779 / 5595 | 957 / 1918 | | |
+| Q5_0 | 305 / 302 | 2396 / 2312 | 472 / 822 | | |
+
+A one-token launch is the read of the weights in either kernel (190 to 260 GB/s). Eight
+tokens on the int8 sweep cost 1.0 to 1.6 of one token: the integer products of 8 tokens fit
+in the time of the read. The f32 sweep of a format with a lane per block of 32 does not: a
+lane loads the 32 floats of each of the 8 tokens for its 18 bytes of weights (1 KB of x a
+block), 1.5 to 1.9 ms whatever the format, no better than the read per token it replaces.
+So the answer for those formats is the int8 kernel, and the f32 sweep is kept for the formats
+on the matvec of four values a lane (floats, Q4_1, Q5_0, Q5_1: the only ones left without an
+int8 matvec) and for `gpu_exact`.
+
+**Results.** `rows_bench`, ms a step at 1 / 2 / 4 / 8 rows (tok/s of the 8 rows together):
+
+| | before, fast rows (the default) | before, `batch_fast=0` | after |
+|---|---|---|---|
+| Qwen3.8-27B UD-Q4_K_M | 71.6 / 92.1 / 100.2 / 120.1 (66.6) | 71.7 / 116.6 / 209.3 / 392.6 (20.4) | 71.7 / 75.7 / 81.6 / **92.8 (86.2)** |
+| Qwen3.8-27B UD-Q3_K_XL | 62.2 / 101.1 / 121.1 / 130.9 (61.1) | 62.3 / 109.0 / 205.1 / 391.9 (20.4) | 60.9 / 64.1 / 70.9 / **83.8 (95.4)** |
+| Llama-3.2-1B Q4_K_M (Q4_K and Q6_K: exact before) | 4.06 / 4.19 / 4.47 / 5.58 | 4.07 / 4.20 / 4.50 / 5.57 | 4.04 / 4.20 / 4.45 / 5.43 |
+| Qwen4-35B-A3B UD-Q4_K_M (planes: exact before) | 21.0 / 24.7 / 35.9 / 56.1 | 18.2 / 23.4 / 32.7 / 54.2 | 20.0 / 24.0 / 34.6 / 54.0 |
+| Qwen4-35B-A3B GSQ-RCO IQ2_S (exact before) | 14.3 / 18.8 / 27.4 / 49.3 | 14.2 / 18.3 / 35.8 / 44.2 | 13.8 / 18.2 / 26.4 / 44.1 |
+
+(Qwen4's two columns of before are the same plans: the spread between them is what two runs
+differ by on that model.) `OXINFER_CUDA_MULTI_FAST=1` after the round changes nothing on
+these files: the GEMMs are for the formats without an int8 sweep, and they have none left
+(UD-Q3_K_XL 61.0 / 64.0 / 69.7 / 83.1). With UD-Q3_K_XL's Q2_K matrices (0.7% of its
+weights) still on the f32 matvec, read once per token, its exact steps were 60.6 / 65.4 /
+73.4 / 86.3, and 61.0 / 70.8 / 80.2 / 101.1 with those matrices on the GEMM.
+
+Through the server (`draft=none`, 300 tokens a reply; tok/s of a request / of all the
+requests, and how many replies are the text the request gets alone):
+
+| | 1 | 2: each / all | 4 | 8 | alone |
+|---|---:|---:|---:|---:|---|
+| Qwen3.8-27B UD-Q4_K_M, before | 13.6 | 10.6 / 21.0 | 9.7 / 37.7 | 8.2 / 63.9 | 0/2, 0/4, 0/8 |
+| after | 13.8 | 12.9 / **25.4** | 11.8 / **45.4** | 10.3 / **78.7** | 2/2, 4/4, 8/8 |
+| Qwen3.8-27B UD-Q3_K_XL, before | 15.5 | 9.6 / 19.0 | 8.8 / 34.3 | 7.7 / 59.3 | 1/2, 1/4, 0/8 |
+| after | 16.0 | 15.1 / **29.8** | 13.5 / **51.8** | 11.5 / **88.1** | 2/2, 4/4, 8/8 |
+| Qwen4-35B-A3B UD-Q4_K_M (200 tokens), before, two servers | 55.2, 52.2 | 80.1, 72.2 all | 108.8 all | 127.9, 124.1 all | 2/2, 4/4, 8/8 |
+| after, two servers | 52.5, 55.6 | 73.1, 80.6 all | 108.4 all | 125.7, 129.3 all | 2/2, 4/4, 8/8 |
+| Inkling-2-Mini UD-IQ3_XXS (100 tokens), before | 44.9 | 31.5 / 62.3 | 17.3 / 49.5 | 11.1 / 74.0 | 2/2, 4/4, 8/8 |
+| after | 41.7 | 31.9 / 63.2 | 17.3 / 50.1 | 11.0 / 79.0 | 2/2, 4/4, 8/8 |
+| Llama-3.2-1B Q4_K_M, before | 257.1 | 220.0 / 436.7 | 192.4 / 753.1 | 144.6 / 1129.4 | 2/2, 4/4, 0/8 (8/8 with 16 sessions) |
+| after | 257.5 | 210.9 / 418.7 | 192.8 / 753.9 | 145.9 / 1135.8 | 2/2, 4/4, 0/8 (8/8 with 16 sessions) |
+
+The 27B's eight requests are 23% and 49% faster in all than on the fast rows, and four times
+the exact rows of before. Qwen4, Inkling-2 and Llama ran the same plans before and after
+(Qwen4's two servers of each build show what a server differs from the next by).
+
+Llama's 0 of 8 is not its rows (`ROWS_CHECK=1` with sessions of 80 tokens: 0 of 2416 rows
+differ at 8 rows over 300 steps, 0 of 1510 at 5): it is the prompt. The harness reads N
+warm-up requests before the N it times, and a server of 8 sessions then has no unused session
+left at N = 8, so each timed request keeps the 31 prompt tokens it shares with the warm-up
+request that had its session (the chat template's start) and reads the other 47, where
+alone it read all 78 in one pass; the two readings round differently. With `--parallel 16`
+the 8 requests find unused sessions and 8 of 8 replies are the request's alone, before and
+after (1080 and 1072 tok/s in all). The count of replies
+that are the request's alone is the count of sessions never used: 3 of 5, 2 of 6, 1 of 7 and
+0 of 8 at 5, 6, 7 and 8 requests, the same replies with `max_batch=4`, `lookup=0`,
+`gpu_chain=0`, `OXINFER_CUDA_ROWS_GRAPH=0` and `OXINFER_CUDA_MVQT=0`, each request parting at
+the same character in every run. Qwen3.8's sessions have recurrent states and keep no such
+prefix, which is why the 27B's 8 of 8 hold with the same harness.
+
+**One stream and prompts** (`parity_bench`, the median of 3, tok/s at pp64 / pp512 / pp2048 /
+tg128, before -> after): Qwen3.8-27B UD-Q4_K_M 471 / 831 / 843 / 13.7 -> 461 / 823 / 836 /
+13.8, and run again after / before / after 462 / 826 / 839, 463 / 820 / 830, 464 / 819 / 831
+(the prompts did not change: a run differs from the next by 1%); UD-Q3_K_XL 437 / 832 / 844 /
+16.0 -> 441 / 835 / 849 / 16.3; Llama-3.2-1B Q4_K_M 6494 / 15942 / 17579 / 248.8 -> 6455 /
+16189 / 17542 / 249.7; Qwen4-35B-A3B UD-Q4_K_M 543 / 1916 / 2220 / 55.1 -> 545 / 1934 / 2205 /
+57.1; Inkling-2-Mini UD-IQ3_XXS (pp64 / pp512 / tg128, two runs each) 199-204 / 763-766 / 44.7
+-> 197-199 / 757-760 / 44.6-44.7 (its decode steps are kernels of its own: 44.7 with
+`OXINFER_CUDA_MVQ_REST=0` too).
+
+**A request alone.** A verification of k drafts of the 27B UD-Q4_K_M with its DSpark draft
+(`--draft DIR --spec-draft-fixed --draft-tokens k --no-lookup --prompt-cache none`, 120 tokens
+of the prose prompt, `OXINFER_DEBUG_DRAFT=1`: the median verification pass and the mean of
+what a round rewinds): 76.8 + 0.9, 78.4 + 1.7, 80.0 + 2.7, 81.4 + 3.4, 82.8 + 3.7, 84.3 + 3.9
+and 86.5 + 4.1 ms at k = 1 to 7 against 72.5 for a plain step (17.2, 21.9, 23.3, 24.2, 23.7,
+23.7 and 23.7 tok/s); before, on the GEMM plans, 95.5 + 2.9, 95.4 + 5.7, 96.0 + 8.6, 96.6 + 11.0, 98.1 +
+12.0, 98.7 + 12.4 and 99.6 + 12.9 ms (14.3, 18.0, 19.3, 20.0, 19.5, 19.8 and 20.0 tok/s): the
+exact plans also keep the recurrent states where the host has them, which the GEMM plans
+copied. `spec_cost`'s table for such a device is now 1.07
+to 1.25 of a plain step at 2 to 8 tokens (1.13 to 1.26 on the GEMMs, against a step of 88.4
+ms then). Replies of 400 tokens, decode tok/s, prose / code, `--prompt-cache none`, one run
+each:
+
+| | plain (`--no-draft --no-lookup`) | `--no-draft` (prompt lookup) | no option (its draft in the cache) | no option, `--temp 0.7 --seed 7` |
+|---|---|---|---|---|
+| before | 13.7 / 13.7 | 13.7 / 14.0 | 21.1 / 31.5 | 20.2 / 32.5 |
+| after | 13.8 / 13.8 | 14.4 / 15.1 | **25.4 / 38.5** | 23.3 / 36.4 |
+
+After, the greedy reply with prompt lookup and the one with the draft are the plain greedy
+reply byte for byte on both prompts. Before, the code prompt gave three replies (parting at
+characters 301 to 367 of 1530) and the prose prompt two. Through the server with the draft
+(no `draft=none`; 300 tokens): 15.4 -> 19.0 tok/s alone, 21.3 / 64.2 -> 25.4 / 75.3 in all at
+2 / 8 requests, and 0 of 2 and 1 of 8 replies the request's alone -> 2 of 2 and 8 of 8.
+
+The plain greedy reply itself is not the build of before's on a file with the formats that
+moved to int8: UD-Q4_K_M's part at character 1529 of 1700 (prose) and 341 of 1535 (code).
+
+**Agreement.** `ROWS_CHECK=1 rows_bench`, 12 steps at 2, 4 and 8 rows: 0 of 196 rows differ
+from their one-token steps and the largest difference of a logit is 0, on Qwen3.8-27B
+UD-Q4_K_M and UD-Q3_K_XL, Llama-3.2-1B Q4_K_M and Qwen4-35B-A3B UD-Q4_K_M (8 steps on
+GSQ-RCO IQ2_S: 0 of 140). Tests, on the machine: `cuda::tests::ggml_matvec_and_gemm_match_definition`
+compares every format's f32 sweep and pair sweep with its grid rows bit for bit (two modes,
+with and without a factor, this device's rows per warp and 0, 1 and 3) and the new formats'
+int8 matvecs with the definition over the rounded x; `ggml_int8_blocks_match_dequantization`
+reads IQ4_NL, Q4_0 and Q3_K's int8 blocks against their dequantization (Q2_K's, with minima,
+through the matvec's check);
+`ggml_plans_match_single_token_steps` (Q4_K, Q8_0, IQ4_XS, Q6_K, IQ3_S, Q5_K, Q3_K, Q4_0) and
+the new `ggml_plans_rows_match_in_other_formats` (IQ4_NL, IQ2_XS, IQ3_XXS, IQ1_S, IQ2_S,
+IQ1_M, IQ2_XXS, Q2_K, Q4_1) run a graph with attention and Gated DeltaNet layers in steps of
+8 tokens and as batched rows of eight sequences against one-token steps, bit for bit, on the
+f32 and on the int8 matvecs.
+Against the CPU path (`OXINFER_GPU_DECODE_CHECK=1`, 48 steps of the prose prompt): the 27B
+UD-Q4_K_M's logits differ from the CPU's by a mean KL of 1.4e-4, and 1.3e-4 with
+`OXINFER_CUDA_MVQ_REST=0` (the f32 matvecs of before); UD-Q3_K_XL's by 1.5e-4 and 1.1e-4; the
+same top token on 48 of 48 steps and the same mean of a step's largest logit difference
+(0.170 and 0.178) either way. The means are a few steps' (the largest step 2.4e-3 and 1.1e-3
+on UD-Q4_K_M): the int8 matvecs are neither closer to the CPU's kernels than the f32 ones nor
+measurably farther. `cargo test --lib cuda::` (48 tests) and the seven `tests/cuda_*.rs` (11
+tests: the Inkling-2 rows, drafts and exact passes, MiniCPM, MTP, plain turns, Qwen4) pass on
+the machine.
+
+**Left.**
+
+- *Qwen4-35B-A3B's rows* are what they were (18 to 20 / 24 / 34 / 54 ms a step): its formats
+  had their sweeps already, and its added row is arithmetic spread over the step
+  ([qwen4.md](qwen4.md#a-batched-step-per-op-and-as-a-graph-december-16-later): at 8 rows the
+  dense sweeps over its three planes 25.4 ms against 17.8 for one row, the routed experts
+  17.5 against 5.2, the Gated DeltaNet rules, attention and norms 13 more). An exact
+  tensor-core sweep (per-block integers by `mma`, the floats added in the one-token order)
+  was designed and not built: for one plane the dp4a sweep is already the read, so it could
+  only take back the dense sweeps' 7.6 ms and part of the expert pairs' 8.6 at 8 rows, at most
+  a fifth of that step.
+- *Routed experts* in Q2_K, Q3_K, IQ4_NL or Q4_0 keep the f32 expert matvecs (`mvxq_kind`;
+  the loader reads them now), not measured: no file on the machine has such experts.
+- *With `gpu_exact`* (every matvec in floats) the formats with a lane per block of 32 are
+  read once per token as before: their f32 sweep is no faster.
+- *A prompt's prefix kept in a session* gives another reply than the whole prompt read at
+  once (Llama-3.2-1B above; the prompt's passes round by what they read together). Not the
+  rows, and not looked into further.
+- *Not run:* a discrete card (the int8 matvecs of the new formats, the f32 sweeps and the
+  exact default are for unified memory; a discrete card's plans are as before but for the
+  written-out store), Gemma 4 26B-A4B and Qwen3-8B (not on the machine), sessions of
+  thousands of tokens, more than 8 requests.
 
 #### DGX Spark CPU (November 2026)
 

@@ -454,14 +454,18 @@ prompt (prefill kernels) where alone it would have been verified tokens, so late
 round differently, as a restored snapshot does (Qwen4-35B-A3B UD-Q4_K_M with `mtp=1` on CUDA:
 the next turn of 6 conversations of 6 differed from the one alone, from the 30th to the 362nd
 character on; Qwen3.5-9B bf16 with `mtp=1`: 6 of 6 the same). Nor a device whose batched rows
-or verification passes round differently from its chained one-token steps: Qwen3.8-27B
-UD-Q4_K_M on a DGX Spark (CUDA) without a draft gave 1 reply of 2, 4 and 8 at once equal to
-the one alone over 300 tokens (the others part after 170 to 1100 characters; the rows are
-the same whether 2, 4 or 8 run), and with its DSpark draft a request sent again alone
-repeated 0 times of 1. With the draft, the replies at once are those rows': 2 of 2, 4 of 4
-and 6 of 8 the replies of the server without a draft, and 6 of 8 in three more runs of 8 on
-a new server (the other two: the request that arrived first, which starts in rounds, and
-one request, the same every time from the same character on, whose cause was not found). `batch_fast=1` runs batched steps of 5 rows or more on the
+or verification passes round differently from its chained one-token steps. CUDA on a
+unified-memory device (a DGX Spark) was one until December 17, with the GGUF formats beyond
+Q4_K, Q6_K and Q8_0: its rows and verification passes were the prompt's GEMMs, and
+Qwen3.8-27B UD-Q4_K_M without a draft gave 0 to 1 reply of 2, 4 and 8 at once equal to the one
+alone over 300 tokens. They are the exact sweeps now, at a higher rate than the GEMMs
+([below](#concurrent-requests-on-cuda-the-families-on-a-dgx-spark)): 2 of 2, 4 of 4 and 8 of
+8, also with its DSpark draft (2 of 2 and 8 of 8, where the draft's replies were 0 of 2 and
+1 of 8). Nor a request whose session keeps a prefix of its prompt from the request before
+(the chat template's start is enough) on a device whose prompt passes round by what they
+read together: Llama-3.2-1B Q4_K_M on that device gave 8 other replies of 8 when every
+session had served a request, and the replies alone when unused sessions were left
+([the measurements](performance.md#dgx-spark-cuda-exact-rows-december-17)). `batch_fast=1` runs batched steps of 5 rows or more on the
 fast-verification kernels (as `fast_verify` does for speculative rounds: logits within ~1e-4 of
 one-token steps, so a reply may then depend on the requests decoded with it): Qwen3-8B Q8_0 at 8
 rows 21 ms a step against 34 ms exact (Q4_K_M 39) (see [performance](performance.md#concurrent-requests-the-server)
@@ -546,8 +550,10 @@ none took turns and no step was declined.
 | the same, [looped](looped-qwen4.md) at depth 3 | 31.1 | 24.2 / 47.6 | 16.6 / 64.5 | 9.7 / 74.4 | 0.18 to 1.73 s | 2/2, 4/4, 8/8 |
 | Inkling-2-Mini, the release | 33.7 | 25.8 / 51.0 | 17.5 / 67.0 | 10.9 / 78.7 | 0.97 to 3.62 s | 2/2, 4/4, 8/8 |
 | Inkling-2-Mini UD-IQ3_XXS | 44.2 | 30.6 / 60.9 | 19.0 / 73.0 | 10.3 / 75.1 | 0.63 to 3.26 s | 2/2, 4/4, 8/8 |
-| Qwen3.8-27B UD-Q4_K_M, `draft=none` (100 tokens) | 13.4 | 10.8 / 21.1 | 9.6 / 36.2 | 8.0 / 58.5 | 0.25 to 2.12 s | 1/2, 2/4, 4/8 |
-| the same with `batch_fast=0` | 14.0 | 8.6 / 16.9 | 4.9 / 18.9 | 2.6 / 19.7 | 0.20 to 2.83 s | 1/2, 2/4, 5/8 |
+| Qwen3.8-27B UD-Q4_K_M, `draft=none` (December 17, 300 tokens) | 13.8 | 12.9 / 25.4 | 11.8 / 45.4 | 10.3 / 78.7 | 0.26 to 2.38 s | 2/2, 4/4, 8/8 |
+| the same the day before (fast rows) | 13.6 | 10.6 / 21.0 | 9.7 / 37.7 | 8.2 / 63.9 | 0.27 to 2.20 s | 0/2, 0/4, 0/8 |
+| the same the day before with `batch_fast=0` (100 tokens) | 14.0 | 8.6 / 16.9 | 4.9 / 18.9 | 2.6 / 19.7 | 0.20 to 2.83 s | 1/2, 2/4, 5/8 |
+| Qwen3.8-27B UD-Q3_K_XL, `draft=none` (December 17, 300 tokens) | 16.0 | 15.1 / 29.8 | 13.5 / 51.8 | 11.5 / 88.1 | 0.25 to 2.12 s | 2/2, 4/4, 8/8 |
 
 What a request added to a step costs differs by family. The small dense models keep 50 to
 70% of a request's rate at 8 (a step of 8 rows costs 1.5 to 1.8 steps of one). The mixtures
@@ -558,23 +564,25 @@ products a millisecond at 8 rows, in the dense sweeps as in the experts; one row
 bound by reading the weights), so each added row costs its own products
 ([qwen4.md](qwen4.md#a-batched-step-per-op-and-as-a-graph-december-16-later),
 [inkling.md](inkling.md#where-a-pass-of-rows-spent-its-time-and-what-changed-december-16)).
-Qwen3.8-27B's default rows are the fast GEMMs' (`batch_fast`, on by default on such a
-device): 8 requests at 58 tok/s in all against 20 on the exact rows.
+Qwen3.8-27B is the exception: its rows read each weight once for the step and cost little
+more than the read (a step of 8 rows 93 ms against 72 alone), so 8 requests keep three
+quarters of a request's rate.
 
-**Qwen3.8-27B's replies beside others are not the ones it gives alone**, with the fast rows
-and with the exact ones. A fast row differs from its one-token step by the GEMMs' rounding
-(`ROWS_CHECK=1 rows_bench`, UD-Q4_K_M: the largest logit difference 2.0 at 2 rows and 2.4 to
-9.8 at 8, the mean KL 1e-4 to 4e-4, another top token on 2 of 336 tokens; with
-`OXINFER_BATCH_FAST=0` 0 of 420 tokens differ and the difference is 0, at 118 and 390 ms a
-step for 2 and 8 rows against 91 and 119). But the exact rows part from the alone replies as
-often, so the request alone is the other half: with `draft=none` it still runs prompt-lookup rounds,
-whose multi-token verification is the fast plan's there too. With `lookup=0,batch_fast=0`
-(with or without `gpu_chain=0`) 2 of 2 and 8 of 8 replies are the request's alone, at 17.1
-and 19.9 tok/s in all; with `lookup=0,gpu_chain=0` and the default fast rows, 0 of 2 and 3 of
-8. So on such a device a reply of a GGUF dense model is the plain greedy one only with both
-`lookup=0` and `batch_fast=0`, and the exact rows cost 8 requests two
-thirds of their rate: an exact row costs the 27 G weight products of its token (about 41 ms;
-a step alone is 71 ms, bound by reading the weights).
+**Qwen3.8-27B's replies beside others were not the ones it gives alone** until December 17,
+with the fast rows that were the default on such a device and with `batch_fast=0`. A fast
+row differed from its one-token step by the GEMMs' rounding (`ROWS_CHECK=1 rows_bench`,
+UD-Q4_K_M: the largest logit difference 2.0 at 2 rows and 2.4 to 9.8 at 8, the mean KL 1e-4
+to 4e-4, another top token on 2 of 336 tokens), and the request alone was the other half:
+with `draft=none` it still runs prompt-lookup rounds, whose multi-token verification was the
+fast plan's too. The exact rows of then read two thirds of the file's weights once per row
+(8 requests at 19.7 tok/s in all). Now every GGUF format of a dense model has a multi-token
+step that reads its weights once and gives each token its one-token step's bits
+([performance](performance.md#dgx-spark-cuda-exact-rows-december-17)), the rows and the
+verification passes take it, and it is faster than the GEMMs were: UD-Q4_K_M 25.4 / 45.4 /
+78.7 tok/s in all at 2 / 4 / 8 requests against 21.0 / 37.7 / 63.9, every reply the request's
+alone with the default options (prompt lookup on), UD-Q3_K_XL 29.8 / 51.8 / 88.1 likewise
+(19.0 / 34.3 / 59.3 the day before).
+`OXINFER_CUDA_MULTI_FAST=1` gives the GEMM plans back.
 
 Not run: Qwen3 MoE (a GGUF of Qwen3-30B-A3B does not load: `GGUF
 architecture "qwen3moe" is not supported`, and its safetensors were not fetched); a dense
@@ -712,7 +720,7 @@ other families' sessions are let go of only under memory pressure). The Status v
 |---|---|---|
 | `parallel` | `--parallel`, server option, model option | sessions of each chat model (default 4) |
 | `max_batch` | model option | most rows of a batched step (default 8) |
-| `batch_fast` | model option | batched steps of 5+ rows on the fast kernels (default off; with CUDA on a unified-memory device, a DGX Spark, on by default and from 2 rows, `batch_fast=0` for the exact kernels: [performance](performance.md#dgx-spark-cuda-multi-token-steps-december-2026)) |
+| `batch_fast` | model option | batched steps of 5+ rows on the fast kernels (default off; Metal has such kernels; CUDA's rows are exact, each weight read once for the step, unless `OXINFER_CUDA_MULTI_FAST=1`, then from 2 rows: [performance](performance.md#dgx-spark-cuda-exact-rows-december-17)) |
 | `decode_chunk` | model option | most prompt tokens a chunk reads while others decode (default 0: the model's chunk) |
 | `decode_share` | model option | percent of the model's time the decoding requests have while a long prompt is read (default 90; 0: one step between two chunks; at most 95) |
 | `session_cache_gb` | `--session-cache-gb`, server option | memory of all sessions' caches (default `auto`) |

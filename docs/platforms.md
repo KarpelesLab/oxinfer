@@ -368,7 +368,11 @@ IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS and MXFP4. Three things run on the
   weights once for up to 8 tokens (`mvqt_K`, `mvqpt_K`, `mvq3t_K`: a lane's block of a weight row
   loaded and unpacked once, then `mvq_K`'s dot with each token's block of x in turn), each
   token's sums its own launch's bit for bit (`cuda::tests`; `OXINFER_CUDA_MVQT=0`: a grid row
-  per token as before).
+  per token as before). On a unified-memory device (a DGX Spark) every GGUF format the int8
+  loader reads has these matvecs and the sweep (all but Q4_1, Q5_0, Q5_1 and the float
+  formats, which have an f32 sweep), so a multi-token step of a dense GGUF
+  model reads its weights once and is its one-token steps bit for bit
+  ([the round](performance.md#dgx-spark-cuda-exact-rows-december-17)).
 - **Prompts, whole pass** (`decode_plan_prefill`, steps of up to 512 tokens,
   `OXINFER_CUDA_PREFILL_TOKENS`; `OXINFER_PREFILL_GPU=0` keeps the op-by-op path): the matmuls as
   tensor-core GEMMs. By default (`gemmh_*`) the activations go in as f16 rows (converted once per
