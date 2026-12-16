@@ -725,8 +725,13 @@ pub struct QwenSession {
 /// See [`QwenSession::checkpoint`].
 pub(crate) struct Checkpoint {
     pos: usize,
-    /// The recurrent states, in the order of [`QwenSession::recurrent_states`].
-    states: Vec<Vec<f32>>,
+    /// The recurrent states, in the order of [`QwenSession::recurrent_states`], one after the
+    /// other in one allocation (which goes back to the system when the checkpoint is dropped:
+    /// as a vector per state, about 2 MB each for Qwen4-35B-A3B, the allocator kept the freed
+    /// ones, 1.8 GB of them after 21 requests on 8 sessions).
+    states: Vec<f32>,
+    /// The length of each state.
+    lens: Vec<usize>,
 }
 
 /// The attention lists of a session's next pass (see [`QwenSession::attend`]).
@@ -893,17 +898,39 @@ impl QwenSession {
     /// lowest goes. Each holds the recurrent layers' states and Qwen4-Exp's n-gram conv state,
     /// read from the host's buffers, which GPU decoding (one step or a chain of them) leaves up
     /// to date after every call (a batched step's, kept on the device, are brought down):
-    /// Qwen3.5-4B about 50 MB, Qwen3.8-27B about 150 MB. Qwen4-Exp's
+    /// Qwen3.5-4B about 50 MB, Qwen3.8-27B about 150 MB, Qwen4-35B-A3B 66 MB. Qwen4-Exp's
     /// n-gram contexts and indexer keys keep every position and are cut back, as the KV caches.
     pub fn checkpoint(&mut self, max: usize) {
         let pos = self.pos;
         if max == 0 || pos == 0 || !self.checkpointable() || self.has_checkpoint(pos) {
             return;
         }
-        let states: Vec<Vec<f32>> = self.recurrent_states().into_iter().map(|s| s.to_vec()).collect();
+        // (Copied in parallel, a state a job: the copy is new memory, whose pages the threads
+        // then fault in together. One after the other, two checkpoints of 66 MB took 17 to
+        // 46 ms of a Qwen4-35B-A3B prompt on a DGX Spark; so, under 10.)
+        let srcs = self.recurrent_states();
+        let lens: Vec<usize> = srcs.iter().map(|s| s.len()).collect();
+        let total: usize = lens.iter().sum();
+        let mut states: Vec<f32> = Vec::with_capacity(total);
+        let base = states.as_mut_ptr() as usize;
+        let jobs: Vec<(usize, usize, usize)> = srcs
+            .iter()
+            .scan(0, |at, s| {
+                let job = (s.as_ptr() as usize, base + *at * std::mem::size_of::<f32>(), s.len());
+                *at += s.len();
+                Some(job)
+            })
+            .collect();
+        crate::pool::run(jobs.len(), &|i| {
+            let (s, d, n) = jobs[i];
+            // SAFETY: each job fills its own part of the allocation, of its state's length.
+            unsafe { std::ptr::copy_nonoverlapping(s as *const f32, d as *mut f32, n) };
+        });
+        drop(srcs);
+        // SAFETY: the jobs wrote the `total` floats of the allocation.
+        unsafe { states.set_len(total) };
         if std::env::var_os("OXINFER_DEBUG").is_some() {
-            let floats: usize = states.iter().map(Vec::len).sum();
-            eprintln!("[Qwen: checkpoint of position {pos}, {:.1} MB]", floats as f64 * 4e-6);
+            eprintln!("[Qwen: checkpoint of position {pos}, {:.1} MB]", total as f64 * 4e-6);
         }
         // The other half of a split model takes its own, of the same position.
         if let Some(sp) = &self.split
@@ -912,7 +939,7 @@ impl QwenSession {
             panic!("split: the worker failed to take a checkpoint: {e:#}");
         }
         let at = self.checkpoints.partition_point(|c| c.pos < pos);
-        self.checkpoints.insert(at, std::sync::Arc::new(Checkpoint { pos, states }));
+        self.checkpoints.insert(at, std::sync::Arc::new(Checkpoint { pos, states, lens }));
         while self.checkpoints.len() > max {
             self.checkpoints.remove(if max > 1 { 1 } else { 0 });
         }
@@ -957,11 +984,14 @@ impl QwenSession {
             bail!("Qwen: no checkpoint of position {len} to go back to (at {})", self.pos);
         };
         let mut states = self.recurrent_states();
-        if states.len() != cp.states.len() || states.iter().zip(&cp.states).any(|(a, b)| a.len() != b.len()) {
+        if states.len() != cp.lens.len() || states.iter().zip(&cp.lens).any(|(a, &n)| a.len() != n) {
             bail!("Qwen: the checkpoint of position {len} holds other states");
         }
-        for (d, s) in states.iter_mut().zip(&cp.states) {
+        let mut from = &cp.states[..];
+        for d in states.iter_mut() {
+            let (s, rest) = from.split_at(d.len());
             d.copy_from_slice(s);
+            from = rest;
         }
         drop(states);
         for c in self.kv.iter_mut().flatten() {
