@@ -82,13 +82,15 @@ const METAL_FAST: [f64; 16] = [
 const CUDA: [f64; 16] = [
     1.0, 1.39, 1.55, 1.73, 1.86, 2.04, 2.2, 2.38, 2.55, 2.72, 2.89, 3.06, 3.23, 3.4, 3.57, 3.74,
 ];
-/// The fast multi-token plans on a unified-memory device (the GEMMs read each weight once for
-/// the step, which is most of a one-token step there). Measured up to 8 tokens on a DGX Spark
-/// (Qwen3.8-27B UD-Q4_K_M with its DSpark draft, `--spec-draft-fixed --draft-tokens 1..7`: 100,
-/// 101, 103, 105, 107, 109 and 111 ms a verification with what it commits and rewinds, against
-/// 88.4 for a plain step; docs/performance.md), extended at 0.03 a token beyond.
+/// Multi-token steps on a unified-memory device, where a step of several tokens reads each
+/// weight once, which is most of a one-token step there. Measured up to 8 tokens on a DGX
+/// Spark on the exact sweeps (Qwen3.8-27B UD-Q4_K_M with its DSpark draft, `--spec-draft-fixed
+/// --draft-tokens 1..7`, the median verification of 120 tokens with the mean of what a round
+/// rewinds: 77.7, 80.1, 82.7, 84.8, 86.5, 88.2 and 90.6 ms against 72.5 for a plain step;
+/// docs/performance.md), extended at 0.03 a token beyond. (On the prompt's GEMMs, which
+/// those steps took before: 100 to 111 ms against 88.4, 1.13 to 1.26.)
 const CUDA_FAST: [f64; 16] = [
-    1.0, 1.13, 1.14, 1.17, 1.19, 1.21, 1.23, 1.26, 1.29, 1.32, 1.35, 1.38, 1.41, 1.44, 1.47, 1.5,
+    1.0, 1.07, 1.1, 1.14, 1.17, 1.19, 1.22, 1.25, 1.28, 1.31, 1.34, 1.37, 1.4, 1.43, 1.46, 1.49,
 ];
 /// The CPU's batch-invariant decode kernels (8 threads, Q4_K_M and Q8_0 as above).
 const CPU: [f64; 16] = [
