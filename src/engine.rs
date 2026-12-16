@@ -8498,24 +8498,34 @@ mod tests {
     /// for the families off the Qwen path that are read in parts since: Mistral, LongCat,
     /// Ripple, Amazon Ergo), a tiny Qwen3.5 (recurrent layers: checkpoints) and a tiny Qwen4
     /// (recurrent layers, the n-gram conv state and contexts, the indexer's keys:
-    /// checkpoints), plain and with its MTP layer.
+    /// checkpoints), plain, with its MTP layer and with a loop adapter (six layers, three of
+    /// them run three times on caches of their own).
     #[test]
     fn a_reply_does_not_depend_on_what_its_session_held() {
-        for name in ["qwen3", "llama", "qwen35", "ripple", "qwen4", "qwen4-mtp"] {
+        for name in ["qwen3", "llama", "qwen35", "ripple", "qwen4", "qwen4-mtp", "qwen4-loop"] {
             let dir = std::env::temp_dir().join(format!("oxinfer-reuse-{name}-{}", std::process::id()));
+            let adapter = dir.join("loop").join(crate::qwen4_loop::CKPT);
             match name {
                 "ripple" => crate::ripple::tests::write_engine_model(&dir),
                 "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
                 "qwen4" | "qwen4-mtp" => crate::qwen::tiny::write_qwen4(&dir, false).unwrap(),
+                "qwen4-loop" => {
+                    let (lin, full) = ("linear_attention", "full_attention");
+                    crate::qwen::tiny::write_qwen4_layers(&dir, false, &[lin, lin, full, lin, full, lin]).unwrap();
+                    crate::qwen::tiny::write_qwen4_loop(&adapter, (2, 5), &[2, 4], 0.3).unwrap();
+                }
                 _ => crate::qwen::tiny::write_dense(&dir, name == "llama").unwrap(),
             }
-            let checkpoints = matches!(name, "qwen35" | "qwen4" | "qwen4-mtp");
+            let checkpoints = name == "qwen35" || name.starts_with("qwen4");
             let load = |reuse: &str| {
                 let mut o = cpu_options();
                 o.set("prefill_chunk", "8").unwrap();
                 o.set("prompt_reuse", reuse).unwrap();
                 o.set("lookup", "0").unwrap();
                 o.set("mtp", if name == "qwen4-mtp" { "1" } else { "0" }).unwrap();
+                if name == "qwen4-loop" {
+                    o.set("loop", adapter.to_str().unwrap()).unwrap();
+                }
                 let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
                 e.config_mut().max_tokens = 12;
                 e.config_mut().logprobs = Some(64);

@@ -1,17 +1,17 @@
-//! What a Qwen4 session keeps of an earlier request on CUDA (`prompt_reuse=exact`, the default),
-//! on the tiny random checkpoint (`qwen::tiny::write_qwen4`), plain and with its MTP layer: the
-//! session goes back to a checkpoint of a pass end (the recurrent layers' states and the n-gram
-//! conv state as the device left them; the KV caches, the indexer's keys and the n-gram
-//! contexts cut back, their device copies with them), and the reply after it has the bits of
-//! the reply of a session that held nothing: the same request again, another question after
-//! the same system prompt, a next turn (on its own session, after another conversation, after
-//! a third turn), and next turns of conversations whose first replies were decoded together
-//! (batched steps, which keep the states on a discrete card). Skipped without an NVIDIA GPU
-//! unless OXINFER_REQUIRE_CUDA=1.
+//! What a Qwen4 session keeps of an earlier request on a GPU (CUDA; Metal on a Mac), with
+//! `prompt_reuse=exact`, the default, on the tiny random checkpoint (`qwen::tiny::write_qwen4`),
+//! plain and with its MTP layer: the session goes back to a checkpoint of a pass end (the
+//! recurrent layers' states and the n-gram conv state as the device left them; the KV caches,
+//! the indexer's keys and the n-gram contexts cut back, their device copies with them), and the
+//! reply after it has the bits of the reply of a session that held nothing: the same request
+//! again, another question after the same system prompt, a next turn (on its own session,
+//! after another conversation, after a third turn), and next turns of conversations whose
+//! first replies were decoded together (batched steps, which keep the states on a discrete
+//! card). Skipped without a GPU unless OXINFER_REQUIRE_CUDA=1.
 //!
 //! Its own test binary: it installs the process-wide GPU backend.
 
-#![cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+#![cfg(all(feature = "gpu", not(any(target_os = "ios", target_arch = "wasm32"))))]
 
 use oxinfer::batch::BatchOptions;
 use oxinfer::engine::{Delta, Engine, EngineOptions, EnginePool, Message, Reply};
@@ -34,13 +34,16 @@ fn steps(r: &Reply) -> Vec<(u32, Vec<(u32, u32)>)> {
 
 #[test]
 fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
-    let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
-    let Ok(Some(_)) = oxinfer::gpu::init(&oxinfer::platform::detect(), pref) else {
-        assert!(std::env::var_os("OXINFER_REQUIRE_CUDA").is_none(), "no CUDA device");
-        eprintln!("no CUDA device: skipped");
+    let (kind, device) = match cfg!(target_os = "macos") {
+        true => (oxinfer::platform::GpuKind::Metal, "metal"),
+        false => (oxinfer::platform::GpuKind::Cuda, "cuda"),
+    };
+    let Ok(Some(_)) = oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Gpu(kind)) else {
+        assert!(std::env::var_os("OXINFER_REQUIRE_CUDA").is_none(), "no {device} device");
+        eprintln!("no {device} device: skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-qwen4-reuse-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("oxinfer-gpu-qwen4-reuse-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
     // (The tiny model's tokens are bytes: the prompts' passes are long enough for the device's
@@ -49,7 +52,7 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
         let name = &format!("Qwen4{}, chunks of {chunk}", if mtp { " with MTP" } else { "" });
         let load = || {
             let mut o = EngineOptions::default();
-            o.set("device", "cuda").unwrap();
+            o.set("device", device).unwrap();
             o.set("prefill_chunk", chunk).unwrap();
             o.set("lookup", "0").unwrap();
             o.set("mtp", if mtp { "1" } else { "0" }).unwrap();

@@ -3626,20 +3626,38 @@ fn concurrent_chats_match_alone() {
 /// model with eight sessions that each served another request before (so every request keeps
 /// what its session shares with it: the chat template's start and the system prompt) give the
 /// replies of a server that serves each of them first, and so do the same eight sent again one
-/// by one (each then finds a session that holds a prompt: its own, or another's).
+/// by one (each then finds a session that holds a prompt: its own, or another's), and the next
+/// turns of the first two (their sessions hold the conversation and its reply, which is read
+/// again) against servers that read each conversation first.
 #[test]
 fn chats_on_used_sessions_match_alone() {
     let model = TinyChat::new("used");
-    let chat = model.source();
+    used_sessions_match_alone(&model.source());
+}
+
+/// [`chats_on_used_sessions_match_alone`] on the tiny Qwen4, whose sessions go back to
+/// checkpoints (recurrent layers, n-gram conv state, indexer keys): plain, and with its MTP
+/// layer (rounds alone, plain batched steps beside other requests).
+#[test]
+fn qwen4_chats_on_used_sessions_match_alone() {
+    let dir = std::env::temp_dir().join(format!("oxinfer-server-used-qwen4-{}", std::process::id()));
+    oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
+    for mtp in [0, 1] {
+        used_sessions_match_alone(&format!("{},device=cpu,mtp={mtp},lookup=0", dir.display()));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn used_sessions_match_alone(chat: &str) {
+    const SYSTEM: &str = "You tell short stories in plain words.";
     let prompt = |i: usize, what: &str| {
         format!(
             "{what} {i}. {} Write a short story about it.",
             "The river and the lantern. ".repeat(3 * i + 2)
         )
     };
-    let ask = |addr: std::net::SocketAddr, p: String| -> String {
-        let req = json!({"model": "chat", "messages": [{"role": "system", "content": "You tell short stories in plain words."},
-            {"role": "user", "content": p}], "temperature": 0, "max_tokens": 32, "stream": true});
+    fn send(addr: std::net::SocketAddr, messages: Value) -> String {
+        let req = json!({"model": "chat", "messages": messages, "temperature": 0, "max_tokens": 32, "stream": true});
         let (st, body) = request(addr, "POST", "/v1/chat/completions", &req.to_string());
         assert_eq!(st, 200, "{body}");
         body.lines()
@@ -3647,6 +3665,16 @@ fn chats_on_used_sessions_match_alone() {
             .filter_map(|d| serde_json::from_str::<Value>(d).ok())
             .filter_map(|c| c["choices"][0]["delta"]["content"].as_str().map(str::to_string))
             .collect::<String>()
+    }
+    let ask = |addr: std::net::SocketAddr, p: String| -> String {
+        send(addr, json!([{"role": "system", "content": SYSTEM}, {"role": "user", "content": p}]))
+    };
+    let next = |addr: std::net::SocketAddr, i: usize, reply: &str| -> String {
+        send(
+            addr,
+            json!([{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt(i, "Request")},
+                {"role": "assistant", "content": reply}, {"role": "user", "content": "And then what happened?"}]),
+        )
     };
     let at_once = |addr: std::net::SocketAddr, what: &'static str| -> Vec<String> {
         let hs: Vec<_> = (0..8)
@@ -3664,15 +3692,27 @@ fn chats_on_used_sessions_match_alone() {
             r
         })
         .collect();
+    let next_alone: Vec<String> = (0..2)
+        .map(|i| {
+            let s = serve(&format!("model=chat={chat},parallel=1"));
+            let r = next(s.addr(), i, &alone[i]);
+            s.stop().unwrap();
+            r
+        })
+        .collect();
     let s = serve(&format!("model=chat={chat},parallel=8"));
     at_once(s.addr(), "Another");
     let together = at_once(s.addr(), "Request");
     let again: Vec<String> = (0..8).map(|i| ask(s.addr(), prompt(i, "Request"))).collect();
+    let next_turns: Vec<String> = (0..2).map(|i| next(s.addr(), i, &alone[i])).collect();
     s.stop().unwrap();
     for i in 0..8 {
         assert!(!alone[i].is_empty(), "request {i}: empty reply");
         assert_eq!(together[i], alone[i], "request {i} on a used session");
         assert_eq!(again[i], alone[i], "request {i} sent again");
+    }
+    for i in 0..2 {
+        assert_eq!(next_turns[i], next_alone[i], "request {i}'s next turn");
     }
 }
 
