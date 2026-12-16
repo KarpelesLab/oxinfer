@@ -1,5 +1,7 @@
 //! Batched decode steps (`TextLm::forward_batch`, the server's concurrent requests) against
-//! one-token steps: milliseconds a step for 1, 2, 4 and 8 sessions of a Qwen3 / Llama model.
+//! one-token steps: milliseconds a step for 1, 2, 4 and 8 sessions of a Qwen3 / Llama model (or
+//! Qwen3.5 / 3.8, Qwen4). A line says so when the device ran batched steps one session after
+//! the other instead of as the rows of one step.
 //!
 //! `cargo run --release --example rows_bench -- MODEL.gguf [steps] [rows,...]`
 //! (`OXINFER_BATCH_FAST=1`: the fast kernels for 5+ rows, or from the backend's own count;
@@ -60,6 +62,7 @@ fn main() {
         let mut diff = (0usize, 0f32, 0f64, 0usize);
         let profile = std::env::var_os("OXINFER_ROWS_PROFILE").is_some();
         let mut faults0 = None;
+        let rows0 = oxinfer::qwen::QwenModel::gpu_row_steps();
         for step in 0..steps + 2 {
             if profile && step == 2 {
                 oxinfer::prof::reset();
@@ -96,6 +99,13 @@ fn main() {
                 diff.2 += pa.iter().zip(&pb).map(|(x, y)| x.exp() * (x - y)).sum::<f64>();
                 diff.3 += 1;
             }
+        }
+        let as_rows = oxinfer::qwen::QwenModel::gpu_row_steps() - rows0;
+        if b > 1 && std::env::var_os("OXINFER_ROWS_CPU").is_none() && as_rows < steps as u64 + 2 {
+            println!(
+                "{b} rows: {as_rows} of {} steps ran as rows of one device step, the others one session after the other",
+                steps + 2
+            );
         }
         if diff.3 > 0 {
             println!(
