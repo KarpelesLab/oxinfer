@@ -47,10 +47,11 @@ fn explain(e: &TlsError, client: bool) -> String {
 }
 
 impl Link {
-    fn handshake(tcp: TcpStream, mut conn: Connection, client: bool) -> std::io::Result<Link> {
+    /// `limit`: how long the other side is given for each of its answers.
+    fn handshake(tcp: TcpStream, mut conn: Connection, client: bool, limit: Duration) -> std::io::Result<Link> {
         tcp.set_nodelay(true)?;
-        tcp.set_read_timeout(Some(HANDSHAKE))?;
-        tcp.set_write_timeout(Some(HANDSHAKE))?;
+        tcp.set_read_timeout(Some(limit))?;
+        tcp.set_write_timeout(Some(limit))?;
         let mut s = &tcp;
         let mut buf = vec![0u8; 16 << 10];
         let fail = |conn: &mut Connection, s: &mut &TcpStream, e: TlsError| {
@@ -75,7 +76,7 @@ impl Link {
                             std::io::ErrorKind::TimedOut,
                             format!(
                                 "no answer to the cluster handshake within {} s{}",
-                                HANDSHAKE.as_secs(),
+                                limit.as_secs(),
                                 if client {
                                     " (something else listens there, or a server that is ending)"
                                 } else {
@@ -125,9 +126,15 @@ impl Link {
 
     /// Connects to a member's cluster port within `timeout` and authenticates both ways.
     pub fn connect(id: &Identity, addr: &SocketAddr, timeout: Duration) -> std::io::Result<Link> {
+        Self::connect_within(id, addr, timeout, HANDSHAKE)
+    }
+
+    /// [`Link::connect`] with `limit` for each answer of the handshake, not the usual 8 s: for
+    /// a port of this machine, whose server answers at once if it is one.
+    pub fn connect_within(id: &Identity, addr: &SocketAddr, timeout: Duration, limit: Duration) -> std::io::Result<Link> {
         let tcp = TcpStream::connect_timeout(addr, timeout)?;
         let conn = Connection::client(&id.client).map_err(|e| other(format!("TLS: {e}")))?;
-        Self::handshake(tcp, conn, true)
+        Self::handshake(tcp, conn, true, limit)
     }
 
     /// The server's side of a connection just accepted.
@@ -141,7 +148,7 @@ impl Link {
             return Err(other("not a TLS handshake (a plain request to the cluster port)"));
         }
         let conn = Connection::server(&id.server).map_err(|e| other(format!("TLS: {e}")))?;
-        Self::handshake(tcp, conn, false)
+        Self::handshake(tcp, conn, false, HANDSHAKE)
     }
 
     /// The socket underneath: for its addresses, its timeouts, and to end the link from another

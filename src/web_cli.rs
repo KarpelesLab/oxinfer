@@ -112,6 +112,12 @@ options:\n\
 \x20 --cluster             take part in a cluster: open the cluster port (the HTTP port plus\n\
 \x20                       one, or --cluster-listen ADDR:PORT) for the members' encrypted,\n\
 \x20                       mutually authenticated links; see docs/cluster.md and oxinfer cluster\n\
+\x20 --no-cluster          take no part, and do not look at the state directory. Without\n\
+\x20                       either flag a server is a member again when the state directory\n\
+\x20                       says it was, unless another running server is that directory's\n\
+\x20                       member: then it serves by itself, writes nothing there and says\n\
+\x20                       so (with --cluster or --join it does not start). One member per\n\
+\x20                       directory: a second one on a machine takes its own --cluster-dir\n\
 \x20 --join HOST:PORT      join the cluster of the member at HOST:PORT (its HTTP or cluster\n\
 \x20                       port), with --cluster-secret SECRET, --cluster-secret @FILE or\n\
 \x20                       $OXINFER_CLUSTER_SECRET; given once: the membership is kept in\n\

@@ -1537,7 +1537,11 @@ macOS and Windows: compiled (`cargo clippy --target aarch64-apple-darwin` and
 `--cluster` makes the server a member of a cluster, `--join HOST:PORT` (with the cluster's secret
 in `$OXINFER_CLUSTER_SECRET` or `--cluster-secret @FILE`) joins the cluster of another member;
 `oxinfer cluster status | secret | join | leave | enable | forget` does the same on a running
-server. Members authenticate each other from the secret (which is never sent), talk over
+server. The membership is kept in a state directory, so later starts need no flag, and a server
+started beside a running member on the same state directory (another `oxinfer serve` on the
+machine, for a test) takes no part, writes nothing there and says so; with `--cluster` or
+`--join` it does not start. `--no-cluster` skips the look, `--cluster-dir DIR` makes it a
+member of its own ([One member per state directory](cluster.md#a-cluster)). Members authenticate each other from the secret (which is never sent), talk over
 mutual TLS on a port of their own (the HTTP port plus one), find each other's addresses,
 measure them, list each other's models, and send each request to the member that should run it:
 where the model is loaded, else where it fits and its files are, the newest version first. A

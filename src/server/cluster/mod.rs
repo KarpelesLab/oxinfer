@@ -23,6 +23,7 @@
 pub(crate) mod auto;
 pub(crate) mod ident;
 pub(crate) mod link;
+mod member;
 pub(crate) mod models;
 pub(crate) mod net;
 pub(crate) mod place;
@@ -596,6 +597,13 @@ pub(crate) struct Cluster {
     log: bool,
     pub(crate) timing: Timing,
     st: Mutex<Inner>,
+    /// This process as the member of the state directory ([`member`]): held from before the
+    /// state is read as this node's until the cluster's part of the server ends. Nothing is
+    /// written to the directory without it.
+    member: Mutex<Option<member::Claim>>,
+    /// Why this server stays out of the cluster its state directory says it is in: another
+    /// running server is that directory's member ([`Cluster::stay_out`]).
+    out: Mutex<Option<String>>,
     /// Signalled when a member parks a reverse link.
     parked: Condvar,
     /// The cluster port takes no connection ([`ClusterOptions::deaf`]).
@@ -784,6 +792,31 @@ fn with_port(a: &str, default_port: u16) -> String {
     }
 }
 
+/// Another running server is the member of this state directory: what [`Cluster::start`]
+/// fails with then (a server that only resumes takes no part instead, [`Cluster::stay_out`]).
+#[derive(Debug)]
+struct InUse(String);
+
+impl std::fmt::Display for InUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InUse {}
+
+impl InUse {
+    /// `how`: what shows that the directory has its member.
+    fn new(dir: &std::path::Path, how: &str) -> InUse {
+        InUse(format!(
+            "the cluster state directory {} is that of another oxinfer server running on this machine ({how}): \
+             one directory is one member. A member of its own takes a state directory of its own: --cluster-dir DIR \
+             (with --cluster, or --join HOST:PORT and the cluster's secret)",
+            dir.display()
+        ))
+    }
+}
+
 impl Cluster {
     /// The cluster of a server with these options: its state read from disk, nothing started
     /// ([`Cluster::attach`] does that once the server exists).
@@ -794,17 +827,39 @@ impl Cluster {
         let dir = opts.dir.clone().unwrap_or_else(default_dir);
         // A server that takes no part does not touch the state directory.
         let read = opts.enabled || opts.join.is_some() || opts.resume;
-        let saved = if read { load(&dir)? } else { None };
-        let enabled = opts.enabled || opts.join.is_some() || saved.as_ref().is_some_and(|s| s.enabled);
+        let mut saved = if read { load(&dir)? } else { None };
+        let asked = opts.enabled || opts.join.is_some();
+        let mut enabled = asked || saved.as_ref().is_some_and(|s| s.enabled);
+        let mut timing = Timing::of(opts.fast);
+        timing.idle = opts.idle.unwrap_or(timing.idle).max(timing.poll);
+        timing.settle = opts.settle.unwrap_or(timing.settle);
+        timing.rebind = opts.rebind.unwrap_or(timing.rebind);
+        // The member of a state directory is one process ([`member`]): this one, from here on,
+        // or it takes no part. Asked to (`cluster`, `join`), it does not start as anything else;
+        // when only the state says so, another server was started beside the member, and
+        // serves by itself with nothing of that state.
+        let (mut claim, mut out) = (None, None);
+        if enabled {
+            match member::claim(&dir, timing.rebind) {
+                // (The state as the member before this one left it.)
+                Some(c) => (claim, saved) = (Some(c), load(&dir)?),
+                None => {
+                    let e = InUse::new(&dir, &Self::lock_held(&dir));
+                    if asked {
+                        return Err(e.into());
+                    }
+                    Self::say_out(&e);
+                    (enabled, saved, out) = (false, None, Some(e.0));
+                }
+            }
+        }
+        // (A server that stays out reads the state when it is made the member after all.)
+        let read = read && out.is_none();
         let (secret, node_seed, port, moved, members, join) = match saved {
             Some(s) => (s.secret, s.node_seed, s.port, s.moved, s.members, s.join),
             None => (Secret::generate(), random_seed(), 0, false, Vec::new(), Vec::new()),
         };
         let ident = Arc::new(Identity::derive(&secret, &node_seed)?);
-        let mut timing = Timing::of(opts.fast);
-        timing.idle = opts.idle.unwrap_or(timing.idle).max(timing.poll);
-        timing.settle = opts.settle.unwrap_or(timing.settle);
-        timing.rebind = opts.rebind.unwrap_or(timing.rebind);
         let c = Arc::new(Cluster {
             dir,
             version: opts.version.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
@@ -832,6 +887,8 @@ impl Cluster {
                 next_conn: 0,
                 epoch: 0,
             }),
+            member: Mutex::new(claim),
+            out: Mutex::new(out),
             parked: Condvar::new(),
             deaf: AtomicBool::new(opts.deaf),
             #[cfg(test)]
@@ -875,7 +932,18 @@ impl Cluster {
         if !lock(&self.st).enabled {
             return Ok(());
         }
-        self.start()?;
+        if let Err(e) = self.start() {
+            // Not asked to be a member, only so by the state: of a directory whose member runs
+            // (found out at the cluster port: a member from before there was a lock).
+            return match e.downcast::<InUse>() {
+                Ok(u) if !self.opts.enabled && self.opts.join.is_none() => {
+                    Self::say_out(&u);
+                    Ok(())
+                }
+                Ok(u) => Err(u.into()),
+                Err(e) => Err(e),
+            };
+        }
         if let Some(addr) = self.opts.join.clone() {
             let secret = self
                 .opts
@@ -1088,6 +1156,10 @@ impl Cluster {
     }
 
     fn save(&self, st: &Inner) {
+        // Only the member of the state directory writes there.
+        if lock(&self.member).is_none() {
+            return;
+        }
         let v = json!({
             "version": 1,
             "secret": st.secret.to_text(),
@@ -1129,8 +1201,29 @@ impl Cluster {
         }
     }
 
-    /// Opens the cluster port and starts the background work (once).
-    fn start(self: &Arc<Self>) -> Result<()> {
+    /// What shows that another server holds the lock of `dir`.
+    fn lock_held(dir: &std::path::Path) -> String {
+        format!("it holds the lock on {}", dir.join(member::FILE).display())
+    }
+
+    /// The one line of a server that takes no part in the cluster its state directory names.
+    fn say_out(why: &InUse) {
+        eprintln!(
+            "[cluster: {why}. This server takes no part in that cluster and writes nothing to the directory; \
+             --no-cluster: without a look at it]"
+        );
+    }
+
+    /// Makes this process the member of its state directory ([`member`]), and what the
+    /// directory holds from before this node's: before anything of the cluster is started, or
+    /// its secret and key used. Fails ([`InUse`]) while another server is the member.
+    fn enter(&self) -> Result<()> {
+        {
+            let mut m = lock(&self.member);
+            if m.is_none() {
+                *m = Some(member::claim(&self.dir, self.timing.rebind).ok_or_else(|| InUse::new(&self.dir, &Self::lock_held(&self.dir)))?);
+            }
+        }
         let mut st = lock(&self.st);
         // Turned on while running: what the state directory holds from before is this node's.
         if !st.state_read {
@@ -1141,22 +1234,59 @@ impl Cluster {
                 st.remember(s.members, s.join);
             }
         }
-        st.enabled = true;
-        // (The GPU models run on here, told from another by its backend, name and memory; its
-        // bandwidth measured while no request runs.)
-        let gpu = self.backend().1.map(|g| {
-            let key = format!("{}|{}|{}", g.kind.as_str(), g.name, g.memory_bytes.unwrap_or(0) >> 30);
-            (g.kind, key)
-        });
-        let me = Arc::downgrade(self);
-        let idle = Box::new(move || {
-            me.upgrade()
-                .and_then(|c| c.api())
-                .is_some_and(|api| api.activity.requests().is_empty())
-        });
-        place::measure_in_background(&self.dir, self.opts.fast, gpu, idle);
+        Ok(())
+    }
+
+    /// Gives the state directory up again: this server is not its member, and holds nothing
+    /// of it (a secret and a key of its own, as with no state; the directory's are read again
+    /// if it is made the member later).
+    fn stay_out(&self, st: &mut Inner) -> Result<()> {
+        Self::clear(st);
+        st.enabled = false;
+        st.state_read = false;
+        (st.secret, st.node_seed, st.port) = (Secret::generate(), random_seed(), 0);
+        st.ident = Arc::new(Identity::derive(&st.secret, &st.node_seed)?);
+        *lock(&self.member) = None;
+        Ok(())
+    }
+
+    /// Opens the cluster port and starts the background work (once).
+    fn start(self: &Arc<Self>) -> Result<()> {
+        let r = self.enter().and_then(|()| self.start_entered());
+        if let Err(e) = &r {
+            self.back_out(e)?;
+        }
+        r
+    }
+
+    /// After a start or a join that failed: a server that is not a member for it does not
+    /// keep the state directory from the one that is to be, and shows why it is none when
+    /// the directory has its member.
+    fn back_out(&self, why: &anyhow::Error) -> Result<()> {
+        let mut st = lock(&self.st);
+        if st.listening.is_none() {
+            self.stay_out(&mut st)?;
+            if let Some(u) = why.downcast_ref::<InUse>() {
+                *lock(&self.out) = Some(u.0.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn start_entered(self: &Arc<Self>) -> Result<()> {
+        let mut st = lock(&self.st);
         if st.listening.is_none() {
             let before = st.port;
+            // What answers at the cluster port of the state with this node's own key is the
+            // member of this directory, running without the lock (an oxinfer from before
+            // there was one). Two processes are not one node.
+            if let Some(at) = self.answers_as_me(&st.ident, before) {
+                let e = InUse::new(
+                    &self.dir,
+                    &format!("it answers as this directory's node {} at {at}", &st.ident.node_id[..8]),
+                );
+                return Err(e.into());
+            }
             let (listener, explicit, taken) = self.bind(before)?;
             let addr = listener.local_addr()?;
             st.port = addr.port();
@@ -1214,6 +1344,21 @@ impl Cluster {
                 );
             }
         }
+        st.enabled = true;
+        *lock(&self.out) = None;
+        // (The GPU models run on here, told from another by its backend, name and memory; its
+        // bandwidth measured while no request runs.)
+        let gpu = self.backend().1.map(|g| {
+            let key = format!("{}|{}|{}", g.kind.as_str(), g.name, g.memory_bytes.unwrap_or(0) >> 30);
+            (g.kind, key)
+        });
+        let me = Arc::downgrade(self);
+        let idle = Box::new(move || {
+            me.upgrade()
+                .and_then(|c| c.api())
+                .is_some_and(|api| api.activity.requests().is_empty())
+        });
+        place::measure_in_background(&self.dir, self.opts.fast, gpu, idle);
         self.save(&st);
         if !st.ticking {
             st.ticking = true;
@@ -1290,6 +1435,8 @@ impl Cluster {
         }
         drop(st);
         self.parked.notify_all();
+        // The state directory is free for the server that runs next on it.
+        *lock(&self.member) = None;
     }
 
     fn stop_listening(&self) {
@@ -1319,6 +1466,34 @@ impl Cluster {
                 }
                 r => return r,
             }
+        }
+    }
+
+    /// Where on this machine the cluster port used before (`last`) is answered with this
+    /// node's own key, if it is: by another process, since this one does not listen yet. Looked
+    /// at before the port is bound (where a listener on one address does not keep another
+    /// from binding the same port on every address, or the reverse, both would listen), and
+    /// again for up to [`Timing::rebind`] while it is so: the server this one replaces ends.
+    /// Not for a port given with `cluster_listen`, which is this server's or an error.
+    fn answers_as_me(&self, ident: &Identity, last: u16) -> Option<SocketAddr> {
+        if last == 0 || self.opts.listen.is_some() {
+            return None;
+        }
+        let at = match self.http_listen.to_socket_addrs().ok()?.next()?.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
+            IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::from([0u16, 0, 0, 0, 0, 0, 0, 1]),
+            ip => ip,
+        };
+        let at = SocketAddr::new(at, last);
+        let until = Instant::now() + self.timing.rebind;
+        loop {
+            if !Link::connect_within(ident, &at, CONNECT, CONNECT).is_ok_and(|l| l.peer == ident.node_id) {
+                return None;
+            }
+            if Instant::now() >= until {
+                return Some(at);
+            }
+            std::thread::sleep((self.timing.rebind / 20).max(Duration::from_millis(10)));
         }
     }
 
@@ -2711,6 +2886,14 @@ impl Cluster {
     /// `verify`, the member must answer now with that secret, or nothing changes; without, it
     /// is met when it is up.
     pub fn join(self: &Arc<Self>, addr: &str, secret: &str, verify: bool) -> Result<Value> {
+        let r = self.join_as_member(addr, secret, verify);
+        if let Err(e) = &r {
+            self.back_out(e)?;
+        }
+        r
+    }
+
+    fn join_as_member(self: &Arc<Self>, addr: &str, secret: &str, verify: bool) -> Result<Value> {
         let secret = Secret::parse(secret)?;
         // (The member's HTTP address is only asked for its cluster port, in plain HTTP; the
         // link itself is the cluster's own TLS.)
@@ -2723,6 +2906,8 @@ impl Cluster {
             bail!("expected HOST:PORT of a member");
         }
         let target = Self::cluster_addr(addr)?;
+        // (The key this node joins with is its state directory's: as that directory's member.)
+        self.enter()?;
         let (seed, same) = {
             let st = lock(&self.st);
             (st.node_seed, st.secret == secret)
@@ -3280,6 +3465,8 @@ impl Cluster {
             "id": my_id,
             "protocol": self.protocol.1,
             "dir": self.dir.display().to_string(),
+            // Why this server takes no part in the cluster its state directory names.
+            "in_use": lock(&self.out).clone(),
             "seeds": seeds,
             "members": members,
             "traffic": {

@@ -23,6 +23,8 @@ commands:\n\
 \x20                      for a member the others do not lead to (another network)\n\
 \x20 leave                leave the cluster (this machine takes a new secret of its own)\n\
 \x20 enable               open the cluster port of a server started without --cluster\n\
+\x20                      (an error while another running server is the member of its state\n\
+\x20                      directory, as for join and secret: one member per directory)\n\
 \x20 forget ID            drop a member that is gone for good from the map (its node id)\n\
 \x20 place MODEL          where MODEL (an id of the cluster's list, a repo id or a path) would be\n\
 \x20                      loaded now, and why: every placement with the speed and the time to be\n\
@@ -60,7 +62,11 @@ fn ago(secs: u64) -> String {
 fn print_status(v: &Value) {
     let c = &v["cluster"];
     if c["enabled"] != true {
-        println!("this server takes no part in a cluster (start it with --cluster, or: oxinfer cluster enable)");
+        match c["in_use"].as_str() {
+            // (Its state directory names a cluster, whose member is another server.)
+            Some(why) => println!("this server takes no part in a cluster: {why}"),
+            None => println!("this server takes no part in a cluster (start it with --cluster, or: oxinfer cluster enable)"),
+        }
         return;
     }
     println!(

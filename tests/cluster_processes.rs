@@ -498,3 +498,190 @@ fn a_forwarded_request_moves_on_between_processes() {
     a.wait("a counts all as sent to b", || a.forwarded_to(&b) == N as u64);
     eprintln!("{moved} of {N} requests moved on from b to c");
 }
+
+/// An `oxinfer serve` process on the state directory `state`, on a free loopback port, with
+/// its log in `dir`: `flags` say whether it is asked to be a member.
+struct Plain {
+    child: Child,
+    http: SocketAddr,
+    log: PathBuf,
+}
+
+impl Plain {
+    fn start(dir: &Path, name: &str, state: &Path, flags: &[&str]) -> Plain {
+        let http = free_port();
+        let path = dir.join(format!("{name}.log"));
+        let log = std::fs::File::create(&path).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_oxinfer"))
+            .arg("serve")
+            .args(["--host", "127.0.0.1", "--port", &http.to_string()])
+            .args(["--cluster-dir", &state.display().to_string()])
+            .args(["--keys-dir", "none", "--learn-dir", "none", "--tls-dir", "none"])
+            .args(["--no-update-check", "--no-auto-update"])
+            .args(flags)
+            .env("OXINFER_CLUSTER_FAST", "1")
+            .env("OXINFER_DECODE_THREADS", "1")
+            .env("OXINFER_CACHE", dir.join("hub"))
+            .env("HF_HOME", dir.join("hf"))
+            .env_remove("HF_TOKEN")
+            .env_remove("OXINFER_CLUSTER_SECRET")
+            .env_remove("OXINFER_API_KEY")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        Plain {
+            child,
+            http: SocketAddr::from(([127, 0, 0, 1], http)),
+            log: path,
+        }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// Waits for `ok`, at most two minutes; then fails with the log.
+    fn wait(&mut self, what: &str, mut ok: impl FnMut(&mut Plain) -> bool) {
+        let t0 = Instant::now();
+        while !ok(self) {
+            if t0.elapsed() > Duration::from_secs(120) {
+                panic!("{what}: not after 120 s\n{}", self.log());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn up(mut self) -> Plain {
+        self.wait("its HTTP port answers", |p| {
+            assert!(p.child.try_wait().unwrap().is_none(), "the server ended\n{}", p.log());
+            request(p.http, "GET", "/v1/cluster/hello", "").0 == 200
+        });
+        self
+    }
+
+    fn cluster(&self) -> Value {
+        let (status, body) = request(self.http, "GET", "/v1/cluster", "");
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["cluster"].clone()
+    }
+}
+
+impl Drop for Plain {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            eprintln!("---- {} ----\n{}", self.log.display(), self.log());
+        }
+    }
+}
+
+/// The files of a directory: their names and bytes.
+fn files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+        .collect()
+}
+
+/// A second `oxinfer serve` on the machine of a running member, on the member's state
+/// directory and with no cluster flag (a test server started beside the real one): it takes
+/// no part in the cluster, says so in one line, answers its requests, and the state
+/// directory's files stay what they were, to the byte. With `--cluster` it does not start.
+/// When the member has ended, a server started the same way is that member again.
+#[test]
+fn a_second_process_on_a_state_directory_stays_out() {
+    let _serial = one_at_a_time();
+    let tmp = Scratch::new("member");
+    let model = tmp.0.join("model");
+    oxinfer::inkling::tiny::write_tiny(&model, 5).unwrap();
+    let spec = format!("m={},device=cpu,parallel=1", model.display());
+    let state = tmp.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("speed.json"),
+        json!({"key": "test", "cpu_gbps": vec![1.0; 7]}).to_string(),
+    )
+    .unwrap();
+    // The member, and another on a directory of its own that joins it.
+    let first = Plain::start(&tmp.0, "first", &state, &["--cluster"]).up();
+    let mut other = Plain::start(&tmp.0, "other", &tmp.0.join("other-state"), &["--cluster"]).up();
+    let (status, body) = request(first.http, "POST", "/v1/cluster/secret", "{}");
+    assert_eq!(status, 200, "{body}");
+    let secret = serde_json::from_str::<Value>(&body).unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) = request(
+        other.http,
+        "POST",
+        "/v1/cluster/join",
+        &json!({"addr": first.http.to_string(), "secret": secret}).to_string(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let id = first.cluster()["id"].as_str().unwrap().to_string();
+    let two_up = |p: &Plain| {
+        let c = p.cluster();
+        c["members"]
+            .as_array()
+            .is_some_and(|m| m.len() == 2 && m.iter().all(|m| m["state"] == "up"))
+    };
+    other.wait("the two see each other", |o| two_up(o) && two_up(&first));
+    let other_id = other.cluster()["id"].as_str().unwrap().to_string();
+    other.wait("the member's state file names the other", |_| {
+        std::fs::read_to_string(state.join("state.json")).is_ok_and(|s| s.contains(&other_id))
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    let before = files(&state);
+    assert_eq!(
+        before.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["member.lock", "speed.json", "state.json"]
+    );
+
+    // A server beside it, as a test of something else starts one: no cluster flag.
+    let second = Plain::start(&tmp.0, "second", &state, &["--model", &spec]).up();
+    let c = second.cluster();
+    assert_eq!(c["enabled"], false, "{c}");
+    assert!(c["listen"].is_null(), "{c}");
+    assert_ne!(c["id"], id.as_str(), "{c}");
+    assert!(c["in_use"].as_str().is_some_and(|w| w.contains("member.lock")), "{c}");
+    let log = second.log();
+    assert_eq!(log.matches("takes no part in that cluster").count(), 1, "{log}");
+    assert!(log.contains("--cluster-dir") && !log.contains("[cluster: node"), "{log}");
+    let (status, out) = chat(second.http, "m", "hello");
+    assert_eq!(status, 200, "{out}");
+    assert!(
+        serde_json::from_str::<Value>(&out).unwrap()["choices"][0]["message"]["content"].is_string(),
+        "{out}"
+    );
+    // Nor does `oxinfer cluster enable` (or the GUI) make it one while the member runs.
+    let (status, out) = request(second.http, "POST", "/v1/cluster/enable", "{}");
+    assert!(status >= 400 && out.contains("--cluster-dir"), "{status} {out}");
+    // With --cluster it is an error, and no server.
+    let mut third = Plain::start(&tmp.0, "third", &state, &["--cluster"]);
+    third.wait("it ends", |p| p.child.try_wait().unwrap().is_some());
+    assert!(!third.child.try_wait().unwrap().unwrap().success());
+    assert!(
+        third.log().contains("member.lock") && third.log().contains("--cluster-dir"),
+        "{}",
+        third.log()
+    );
+    // The cluster is the two it was, and the directory as it was.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(two_up(&first) && two_up(&other), "{} {}", first.cluster(), other.cluster());
+    assert!(files(&state) == before, "the state directory is as it was");
+    drop(second);
+    drop(third);
+
+    // The member ends (killed: the lock goes with the process): the next server on its
+    // directory, started with no flag, is the member.
+    drop(first);
+    let again = Plain::start(&tmp.0, "again", &state, &[]).up();
+    let c = again.cluster();
+    assert_eq!((c["enabled"].as_bool(), c["id"].as_str()), (Some(true), Some(id.as_str())), "{c}");
+    assert!(c["in_use"].is_null(), "{c}");
+    other.wait("the two see each other again", |o| two_up(o) && two_up(&again));
+}

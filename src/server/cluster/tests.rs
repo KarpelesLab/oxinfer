@@ -7,6 +7,8 @@
 mod fd;
 #[path = "hf_token_tests.rs"]
 mod hf_token;
+#[path = "member_tests.rs"]
+mod member;
 #[path = "stall_tests.rs"]
 mod stall;
 

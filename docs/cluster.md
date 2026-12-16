@@ -84,6 +84,55 @@ is a member of it. The state directory (private to the user: mode 0700, the file
 the secret, this node's own key, the cluster port, and the members' addresses. One server per
 state directory: a second server on the same machine needs its own `--cluster-dir`.
 
+**One member per state directory.** Because later starts need no flag, any `oxinfer serve` or
+`oxinfer web` started on a machine reads the state directory, and one started beside the
+machine's member (a test of something else, on another port) would be a member too: the same
+node a second time, at a second cluster port, writing the state file the first reads. So the
+server that is the member holds a lock on `member.lock` of the directory for as long as it is:
+an advisory lock of the operating system (`flock`; `LockFileEx` on Windows), which ends with
+the process however that ends, so a file left behind keeps nobody out (it is never removed).
+A server that finds the lock held asks again for 5 s (the server it replaces may be on its way
+out: after an update the new one takes over, on Unix in the same process, whose lock ends with
+the `exec`), and then:
+
+- started with no cluster flag, a member only by the state, it **takes no part**: it serves by
+  itself as a server without a cluster does, with a key and a secret of its own in memory,
+  opens no cluster port, connects to nobody, and writes nothing to the directory (`state.json`,
+  `speed.json`). It says so once:
+
+  ```text
+  [cluster: the cluster state directory /home/u/.cache/oxinfer/cluster is that of another oxinfer server running on this machine (it holds the lock on /home/u/.cache/oxinfer/cluster/member.lock): one directory is one member. A member of its own takes a state directory of its own: --cluster-dir DIR (with --cluster, or --join HOST:PORT and the cluster's secret). This server takes no part in that cluster and writes nothing to the directory; --no-cluster: without a look at it]
+  ```
+
+  `GET /v1/cluster` has the reason as `cluster.in_use` (`enabled` false), and `oxinfer cluster
+  status` prints it. `oxinfer cluster enable`, `join` and `secret` (asked of that server; the
+  GUI's Cluster page) are errors with the same text while the member runs, and make it the
+  member, with the directory's key, once the member has ended;
+- started with `--cluster` or `--join`, it **does not start**: the same text is the error. (A
+  server that was asked to be a member and silently was not would be found out later; under a
+  service manager the start is tried again.)
+
+`--no-cluster` starts a server that does not look at the state directory at all (and does not
+wait those 5 s); a second member on one machine, on purpose, is `--cluster-dir DIR` with
+`--cluster` or `--join`.
+
+A member from before there was a lock (oxinfer 0.0.39 and earlier) holds
+none. So a server that got the lock still dials the cluster port of the state file on its own
+machine, with the directory's key, before it binds it: what answers with that same key is the
+member, running (asked again for 5 s, as it may be ending), and the server stays out (or does
+not start) as above, having written nothing but the empty `member.lock`. Nothing listening
+there costs nothing, and something else that listens there and says nothing 2 s. This finds a
+member that listens on the same address as the new server, or on every address, or where the
+new one listens on every address; the lock does not depend on addresses.
+
+What neither sees: a state directory whose member is not running. A server started on it is
+that member (that is what a restart is). So a directory left from an earlier membership still
+brings the server that reads it into the cluster, as a node of its own, beside the machine's
+member on another directory: the default directory is `cluster` beside the prompt cache, which
+follows `$HOME`, `$OXINFER_CACHE` (its parent's `cluster`) and `$OXINFER_PROMPT_CACHE`, so a
+start with another environment reads another directory. `oxinfer cluster leave` asked of such
+a server, or removing the directory, ends that.
+
 **The cluster port.** Members talk on a port of their own, not on the HTTP listener: by default
 the HTTP listener's address with its port plus one (`8081` beside `8080`; the next free one when
 that is taken; the same one again at the next start). The reasons: the HTTP listener speaks
@@ -99,7 +148,8 @@ HTTPS listener is not asked: give the cluster port then.
 start takes it again. When it is in use at that moment (the server this one replaces has not
 ended yet), the start waits for it, up to 5 s, before it does anything else; a port given with
 `--cluster-listen` is waited for as long, and is then an error. Past the wait the server listens
-on the next free port and says so once:
+on the next free port and says so once (unless what holds the port is the member of the state
+directory itself: "One member per state directory" above):
 
 ```text
 [WARNING: cluster: port 18501, the cluster port used before, is still taken after 5.0 s (Address already in use (os error 98)): listening on port 18502 instead, from now on; the members are told as this node connects to them]
@@ -513,7 +563,7 @@ for static peers below. Members ignore fields they do not know.
 | `cache` | `free`, `total`: the disk of the cache (null where the system does not say) |
 | `downloads[]` | the downloads that run or ended in the last ten minutes, as `GET /api/web/downloads/{id}` without `files` and `path` |
 | `tails[]` | last layers held for a front: `front`, `model`, `from`, `bytes`, `connections`, `loading` |
-| `cluster.enabled`, `.listen`, `.id`, `.protocol`, `.dir`, `.seeds[]` | this member's part; `seeds`: addresses it was given whose member it has not met yet (`addr`, `ok`, `error`, and `id` for a member of the state file not met since the start) |
+| `cluster.enabled`, `.listen`, `.id`, `.protocol`, `.dir`, `.in_use`, `.seeds[]` | this member's part; `in_use`: why it takes no part although its state directory names a cluster (another running server is that directory's member; null otherwise); `seeds`: addresses it was given whose member it has not met yet (`addr`, `ok`, `error`, and `id` for a member of the state file not met since the start) |
 | `cluster.members[]` | this member first (`self`), then the others: `id`, `name`, `state` (`up`, `down`, `unreachable`: it connects to this member, which has no link to it; `draining`, `upgrading`, `incompatible`), `error`, `version`, `protocol`, `seen_secs` (since its state was last heard), `poll_ms` (the interval it is polled at now), `addrs`, `device`, `memory`, `load`, `upgrade`, `models[]` (the loaded ones), `tails[]`, `forwarded`, `inflight`, `suspect` (`why`, `secs_left`, `strikes` while requests avoid it for having made no progress; null otherwise), `reverse` (`parked`: the reverse links it keeps open to this member; `kept`: those this member keeps open to it; `asked`: it said it cannot dial this member), and `links[]` |
 | `cluster.members[].links[]` | per address: `addr`, `ok`, `preferred`, `rtt_us`, `bytes_per_sec` (the best burst of the last hour), `bytes_per_sec_last`, `bursts` (how many that is the best of), `burst_secs` (how old the best one is), `mtu`, `link_mbps`, `iface` (this machine's interface), `cost_us`, `error` (why the last try failed), `ok_secs` (seconds since it last answered; null: not since this server started), `tried_secs` (since it was last tried), `fails` (tries that failed in a row); and, while the member keeps reverse links open to this one, one more with the same fields for that path: `reverse: true`, `addr: "reverse"`, `parked` |
 | `cluster.traffic` | since the start: `polls` (of the other members and peers), `pushes` (those made at once to tell of a change here), `on_demand` (those made at once before a decision), `gossip_in` (the members' polls answered), `poll_threads` and `work_threads` (threads started for the polls, and for probes, connections and reverse links), `work_jobs` (what ran on the latter) |
@@ -1853,6 +1903,22 @@ checkpoints on the CPU, intervals shortened):
   members' own endpoints refuse clients; a member that stops is shown down and, started again
   on its state directory, is the same node and up again; a member that leaves is forgotten and
   stays so; a wrong secret changes nothing; a server that takes no part writes no state;
+- one member per state directory (`a_second_server_on_a_state_directory_stays_out`, and
+  `a_second_process_on_a_state_directory_stays_out` of `tests/cluster_processes.rs` with
+  `oxinfer serve` processes): beside a member of a cluster of two, a server started on its
+  state directory with no cluster flag waits for the lock, takes no part (a node id of its own,
+  no cluster port, `in_use`, one line in its log), answers a chat request, is not made a member
+  by `enable`, `secret` or `join`, and the directory's files are the same bytes afterwards; with
+  `cluster` or `join` it does not start; the two members see only each other throughout. Once
+  the member has ended (stopped; killed, for the process), the server that stayed out is made
+  the member by `enable`, and a server started with no flag is the member, the same node, and
+  seen up again. A member that holds no lock, as an older release
+  (`a_member_without_the_lock_is_found_at_its_port`), is found by its answer at the cluster port
+  of the state file: the same outcomes, and the state file as it was. The lock itself
+  (`one_claim_of_a_directory`): held, waited for as long as said, free when the holder's handle
+  closes, and a lock file left behind holds nobody. Not tried: Windows and macOS (the lock is
+  the standard library's, as for the downloads), an update that restarts a real member, and a
+  file system without locks (the server then says so and runs as before);
 - a server that holds a cluster's secret and has met nobody is told a member's address
   (`connect_to_an_address`): it names the member that answered, the two see each other up, and
   the address is in its state file; an address nothing answers at, a server with another
