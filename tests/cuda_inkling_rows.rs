@@ -64,13 +64,15 @@ fn batched_rows_are_one_token_passes_bit_for_bit() {
     ] {
         let m = load(&dir, files, quant, kv);
         // Prompts shorter and longer than the sliding window, one past the first growth of the
-        // full layers' caches (4096 positions) on the way.
-        let lens = [2usize, 7, 19, 45, 130, 1030, 4090];
+        // full layers' caches (4096 positions) on the way; the last one the third's prompt
+        // again, so two rows of a pass choose the same experts with the same input (a routed
+        // expert is read once for the rows of a pass that chose it).
+        let lens = [2usize, 7, 19, 45, 130, 1030, 4090, 19];
         let mut alone = Vec::new();
         let mut next = Vec::new();
         for (i, &n) in lens.iter().enumerate() {
             let mut s = m.new_session();
-            let l = m.forward(&mut s, &toks(n, i));
+            let l = m.forward(&mut s, &toks(n, i % 7));
             if !s.on_device() {
                 eprintln!("[no Inkling-2 device engine here: skipped]");
                 std::fs::remove_dir_all(&dir).ok();
