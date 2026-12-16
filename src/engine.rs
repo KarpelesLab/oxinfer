@@ -2038,8 +2038,9 @@ fn mtp_then_plain(
     d.then(rest)
 }
 
-/// [`dspark_then_plain`] for a target that cannot cut back to the plain turn's start (Inkling-2):
-/// a checkpoint there first (keeping at most `max`), which the next prefill goes back to.
+/// [`dspark_then_plain`] for a target that cannot cut back to the plain turn's start (Inkling-2;
+/// Qwen3.5 / 3.6 / 3.8's recurrent layers): a checkpoint there first (keeping at most `max`),
+/// which the next prefill goes back to.
 #[allow(clippy::too_many_arguments)]
 fn dspark_then_plain_cp<M: crate::dspark::CheckpointTarget>(
     dec: &mut DsparkDecoder<'_, M>,
@@ -5376,24 +5377,29 @@ impl PendingTurn {
                 let logits = dec.prefill_mm(&ids, chunk, &overrides);
                 st.prefill_secs = t0.elapsed().as_secs_f64();
                 let max = limit(dec.sess.pos);
+                // The next prompt goes back to a plain turn's start for the draft's features:
+                // by cutting the session back, or (recurrent layers: Qwen3.5 / 3.6 / 3.8)
+                // through a checkpoint taken there, one more than the prompt's. A session that
+                // does neither (Qwen4-Exp's) keeps its rounds.
+                let cps = *checkpoints + 1;
+                let plain_ok = crate::snapshot::SessionState::truncatable(&dec.sess) || dec.sess.checkpointable();
                 if max == 0 {
                     empty(0.0)
-                } else if crate::batch::contended() && crate::snapshot::SessionState::truncatable(&dec.sess) {
+                } else if plain_ok && crate::batch::contended() {
                     // Other requests decoding on the model: plain steps, batched with theirs.
-                    let at = dec.plain_turn();
+                    let at = dec.plain_turn_checkpointed(cps);
                     let d = generate::decode(dec.model(), &mut dec.sess, logits, sampler, stop, max, &mut cb);
                     let fed = dec.sess.pos - at;
                     dec.end_plain_turn(at, &d.tokens[..fed]);
                     d
                 } else {
                     let before = dec.stats.clone();
-                    let plain_ok = crate::snapshot::SessionState::truncatable(&dec.sess);
                     let (d, yielded) = generate::decode_rounds_until(&mut **dec, &logits, sampler, stop, max, &mut cb, &|| {
                         plain_ok && crate::batch::contended()
                     });
                     st.drafted = dec.stats.drafted - before.drafted;
                     st.accepted = dec.stats.accepted - before.accepted;
-                    dspark_then_plain(dec, d, yielded, sampler, stop, max, &mut cb)
+                    dspark_then_plain_cp(dec, d, yielded, cps, sampler, stop, max, &mut cb)
                 }
             }
             Lm::GemmaDspark { dec } => {

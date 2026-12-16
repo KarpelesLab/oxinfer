@@ -813,6 +813,112 @@ mod tests {
         }
     }
 
+    /// A reply decoded with plain steps on a DSpark decoder over a session with recurrent
+    /// layers ([`DsparkDecoder::plain_turn_checkpointed`]: what a request does beside others on
+    /// the server, from its prompt or between two rounds) gives the plain tokens, and so does
+    /// the next turn, which drafts again: the next prompt goes back to the checkpoint of the
+    /// plain turn's start and runs its tokens again, so the draft's context is the one of a
+    /// decoder that read the reply as a prompt (the same draft logits, bit for bit) and the
+    /// session is where plain decoding is. Dense and MoE.
+    ///
+    /// [`DsparkDecoder::plain_turn_checkpointed`]: crate::dspark::DsparkDecoder::plain_turn_checkpointed
+    #[test]
+    fn dspark_plain_turns_keep_the_plain_tokens() {
+        use crate::dspark::{Dspark, DsparkDecoder, DsparkOptions};
+        use crate::generate::{self, Flow, Start, TextLm};
+        const N: usize = 12;
+        let greedy = || Sampler::new(0.0, 0, 1.0, 1);
+        let (a, b) = (toks(40, 4), toks(17, 5));
+        for (name, moe) in [("dense", false), ("moe", true)] {
+            let (m, _) = load(&format!("dplain-{name}"), moe, false);
+            let dir = std::env::temp_dir().join(format!("oxinfer-q35-tiny-dplain-{name}-draft-{}", std::process::id()));
+            super::write_draft(&dir, 11).unwrap();
+            let df: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+            let draft = Dspark::load(&dir, df, m.cfg.hidden_size, m.cfg.vocab_size, Quant::Bf16).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+            let opts = || DsparkOptions {
+                draft_tokens: 3,
+                cost_aware: false,
+                fast_verify: false,
+                device: Some(false),
+                ..Default::default()
+            };
+            let last = |hs: &[f32]| TextLm::logits(m, &hs[hs.len() - m.cfg.hidden_size..], 1);
+            // Plain decoding, two turns.
+            let mut s = m.new_session();
+            assert!(s.checkpointable(), "{name}: no recurrent layers");
+            let lg = last(&generate::prefill(m, &mut s, &a, 512, &[]));
+            let want1 = generate::decode(m, &mut s, lg, &mut greedy(), &[], N, &mut |_| Flow::Continue).tokens;
+            let lg = last(&generate::prefill(m, &mut s, &b, 512, &[]));
+            let pos2 = s.pos;
+            let want2 = generate::decode(m, &mut s, lg, &mut greedy(), &[], N, &mut |_| Flow::Continue).tokens;
+            for rounds_first in [false, true] {
+                let what = format!("{name}, rounds first {rounds_first}");
+                let mut d = DsparkDecoder::new(m, &draft, opts());
+                let lg = d.prefill(&a, 512);
+                let (got, at, fed) = if rounds_first {
+                    // Two rounds, then the others arrive.
+                    let asked = std::cell::Cell::new(0);
+                    let (r, yielded) = generate::decode_rounds_until(&mut d, &lg, &mut greedy(), &[], N, &mut |_| Flow::Continue, &|| {
+                        asked.set(asked.get() + 1);
+                        asked.get() > 2
+                    });
+                    assert!(yielded && r.tokens.len() < N, "{what}: {} tokens in two rounds", r.tokens.len());
+                    let (n, run) = (r.tokens.len(), *r.tokens.last().unwrap());
+                    let at = d.plain_turn_checkpointed(3);
+                    let rest = generate::decode_from(m, &mut d.sess, r.tokens, Start::Run(run), &mut greedy(), &[], N, &mut |_| {
+                        Flow::Continue
+                    });
+                    let fed = rest.tokens[n - 1..][..d.sess.pos - at].to_vec();
+                    (rest.tokens, at, fed)
+                } else {
+                    let at = d.plain_turn_checkpointed(3);
+                    let r = generate::decode(m, &mut d.sess, lg, &mut greedy(), &[], N, &mut |_| Flow::Continue);
+                    let fed = r.tokens[..d.sess.pos - at].to_vec();
+                    (r.tokens, at, fed)
+                };
+                assert!(d.has_checkpoint(at), "{what}: no checkpoint of the plain turn's start");
+                d.end_plain_turn(at, &fed);
+                assert_eq!(got, want1, "{what}: the plain turn");
+                // No checkpoint over the plain tokens, which the draft has not seen.
+                let pos = d.sess.pos;
+                d.checkpoint(3);
+                assert!(!d.has_checkpoint(pos), "{what}");
+                let lg = d.prefill(&b, 512);
+                assert_eq!(d.sess.pos, pos2, "{what}: the position after the second prompt");
+                // A decoder that ran the same passes with the reply as a prompt.
+                let mut f = DsparkDecoder::new(m, &draft, opts());
+                if rounds_first {
+                    let lg = f.prefill(&a, 512);
+                    let asked = std::cell::Cell::new(0);
+                    generate::decode_rounds_until(&mut f, &lg, &mut greedy(), &[], N, &mut |_| Flow::Continue, &|| {
+                        asked.set(asked.get() + 1);
+                        asked.get() > 2
+                    });
+                    assert_eq!(f.sess.pos, at, "{what}");
+                } else {
+                    f.prefill(&a, 512);
+                }
+                let again: Vec<u32> = fed.iter().chain(&b).copied().collect();
+                assert_eq!(
+                    bits(&lg),
+                    bits(&f.prefill(&again, 512)),
+                    "{what}: the logits after the second prompt"
+                );
+                let drafts = |d: &mut DsparkDecoder<QwenModel>| {
+                    let dr = d.draft();
+                    let (lg, toks) = dr.draft_logits(m, d.draft_session_mut(), 7, 3);
+                    (bits(&lg), toks)
+                };
+                assert!(drafts(&mut d) == drafts(&mut f), "{what}: the drafts after the plain turn");
+                let before = d.stats.drafted;
+                let got = generate::decode_rounds(&mut d, &lg, &mut greedy(), &[], N, &mut |_| Flow::Continue).tokens;
+                assert!(d.stats.drafted > before, "{what}: no drafts after the plain turn");
+                assert_eq!(got, want2, "{what}: the turn after it");
+            }
+        }
+    }
+
     /// A reply decoded with plain steps on an MTP decoder ([`MtpDecoder::plain_turn`]: what a
     /// request does beside others on the server, from its prompt or between two rounds) gives
     /// the plain tokens, and so does the next turn: with the layer again where the session

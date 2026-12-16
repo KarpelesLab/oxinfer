@@ -3841,6 +3841,13 @@ impl crate::dspark::CheckpointTarget for QwenModel<'_> {
 impl crate::snapshot::SessionState for QwenSession {
     fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
         if self.exp.is_some() || self.positions.is_some() {
+    /// To a plain turn's start: the checkpoint taken there for a session with recurrent layers
+    /// ([`QwenSession::cut_to`]; any position without them).
+    fn cut_back(&self, sess: &mut QwenSession, len: usize) {
+        if let Err(e) = sess.cut_to(len) {
+            panic!("{e}");
+        }
+    }
             bail!("session snapshots are not supported for Qwen4-Exp models or explicit positions");
         }
         if self.split.is_some() {

@@ -4471,6 +4471,11 @@ fn cut_stale(stale: &mut Option<(usize, Vec<u32>)>, len: usize) -> bool {
 impl<M: CheckpointTarget> DsparkDecoder<'_, M> {
     /// Takes a checkpoint of the current position (target and draft), keeping at most `max`.
     pub fn checkpoint(&mut self, max: usize) {
+        // (Not over a plain turn's tokens, which the draft has not seen: its state is the one of
+        // the turn's start, and a mark of it here would bring that back at another position.)
+        if self.stale.is_some() {
+            return;
+        }
         let pos = self.model.session_len(&self.sess);
         self.model.checkpoint(&mut self.sess, max);
         if self.model.has_checkpoint(&self.sess, pos) && !self.marks.iter().any(|m| m.pos == pos) {
@@ -4514,9 +4519,12 @@ impl<M: CheckpointTarget> DsparkDecoder<'_, M> {
         self.marks.retain(|m| model.has_checkpoint(sess, m.pos));
     }
 
-    /// [`Self::plain_turn`] for a target that cannot cut back to the turn's start (Inkling-2):
-    /// a checkpoint of it first (keeping at most `max`, at least 1), which the next prefill goes
-    /// back to ([`Target::cut_back`]) to run the turn's tokens again with the draft's features.
+    /// [`Self::plain_turn`] for a target that cannot cut back to the turn's start (Inkling-2;
+    /// Qwen3.5 / 3.6 / 3.8, whose recurrent layers' states do not go back): a checkpoint of it
+    /// first (keeping at most `max`, at least 1), which the next prefill goes back to
+    /// ([`Target::cut_back`]) to run the turn's tokens again with the draft's features. A
+    /// target that takes no checkpoint of the position (a Qwen session without recurrent
+    /// layers) is cut back as by [`Self::plain_turn`].
     pub fn plain_turn_checkpointed(&mut self, max: usize) -> usize {
         self.checkpoint(max.max(1));
         self.plain_turn()
