@@ -1979,15 +1979,34 @@ impl Lm {
             _ => false,
         }
     }
-    /// [`Engine::claim_device`].
-    fn claim_device(&mut self) -> Option<bool> {
+    /// [`Engine::places_device`].
+    fn places_device(&self) -> bool {
         match self {
-            Lm::Inkling2 { model, sess } => model.claim_device(sess),
+            Lm::Inkling2 { model, sess } => model.places_device(sess),
+            Lm::Inkling2Dspark { dec } => dec.model().places_device(&dec.sess),
+            _ => false,
+        }
+    }
+    /// [`Engine::claim_device_for`].
+    fn claim_device(&mut self, room: usize, keeps: bool) -> Option<bool> {
+        match self {
+            Lm::Inkling2 { model, sess } => model.claim_device_for(sess, room, keeps),
             Lm::Inkling2Dspark { dec } => {
                 let m = dec.model();
-                m.claim_device(&mut dec.sess)
+                m.claim_device_for(&mut dec.sess, room, keeps)
             }
             _ => None,
+        }
+    }
+    /// [`Engine::settle_device`].
+    fn settle_device(&mut self) {
+        match self {
+            Lm::Inkling2 { model, sess } => model.settle_device(sess),
+            Lm::Inkling2Dspark { dec } => {
+                let m = dec.model();
+                m.settle_device(&mut dec.sess)
+            }
+            _ => {}
         }
     }
     /// Moves the session's device state to the host (the conversation is kept and goes back to

@@ -502,7 +502,45 @@ pub(super) struct DevSess {
     fresh: bool,
     /// The stream of the engine that made it (its passes' stream).
     stream: F,
+    /// Its entry of [`HELD`].
+    id: u64,
 }
+
+/// What a live device session holds and what its request was promised ([`HELD`]).
+struct Held {
+    id: u64,
+    /// The engine it belongs to.
+    engine: usize,
+    /// The bytes of its buffers now.
+    cur: usize,
+    /// The bytes its buffers may grow to while its request runs (`DevEngine::claim` with the
+    /// tokens the request may still take; 0: nothing promised, no request runs on it).
+    target: usize,
+}
+
+/// Every live device session, with the room promised to the ones requests run on: a place is
+/// given to a session only where the device holds it at the size its request may bring it to,
+/// beside what the running ones may still grow by ([`Engine::promised`]). Sessions start small
+/// and grow with their conversations, and a place given by what was free at that moment let
+/// eight long replies start together on a 16 GB card and outgrow it together: the ones that
+/// found no memory finished on the CPU, and every step batched with one went at its pace
+/// (8 replies of 1500 tokens of Inkling-2 Mini: 9.1 tok/s each for 167 s; docs/inkling.md).
+static HELD: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
+static SESS_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// The bytes of a session's buffers as it starts ([`sess_min`] positions; 0: none made yet).
+static FRESH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether places are given by the room a request may take ([`HELD`]);
+/// `OXINFER_INKLING_ROOM=0`: by what the device has free when the request comes, as before.
+fn promises_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_INKLING_ROOM").map_or(true, |v| v != "0"))
+}
+
+fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
+    HELD.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// A captured pass of rows ([`Engine::run_rows`]): the device buffers and capacities of its
 /// sessions' slots in row order (what the graph's launches hold), and the graph.
 struct RowGraph {
@@ -548,6 +586,33 @@ impl DevSess {
         };
         (2.0 * per * (s.cap * s.kw) as f64) as usize
     }
+    /// The bytes of every buffer of the session: the caches and the convolutions' rings.
+    fn held_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|s| self.bytes_of(s) + s.hist_len.iter().sum::<usize>() * 4)
+            .sum()
+    }
+    /// Writes what the session holds now into [`HELD`] (its entry made when it has none).
+    fn note_held(&self) {
+        let cur = self.held_bytes();
+        let mut h = held();
+        match h.iter_mut().find(|e| e.id == self.id) {
+            Some(e) => e.cur = cur,
+            None => h.push(Held {
+                id: self.id,
+                engine: self.engine,
+                cur,
+                target: 0,
+            }),
+        }
+    }
+    /// The room its request was promised ([`Held::target`]; 0: none any more).
+    fn promise(&self, target: usize) {
+        if let Some(e) = held().iter_mut().find(|e| e.id == self.id) {
+            e.target = target;
+        }
+    }
 }
 
 /// The positions a session's caches start with room for (`OXINFER_INKLING_SESS_MIN=N`, 512
@@ -571,6 +636,7 @@ impl Drop for DevSess {
         // (Sessions kept on the host for want of device memory may try the device again.)
         crate::inkling::DEV_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        held().retain(|e| e.id != self.id);
         if !self.bind() {
             return;
         }
@@ -621,7 +687,7 @@ impl DevSession for DevSess {
             .collect();
         unsafe { self.x.cuStreamSynchronize(std::ptr::null_mut()) };
         LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Box::new(DevSess {
+        let copy = DevSess {
             x: self.x.clone(),
             ctx: self.ctx,
             slots,
@@ -630,7 +696,10 @@ impl DevSession for DevSess {
             engine: self.engine,
             fresh: self.fresh,
             stream: self.stream,
-        })
+            id: SESS_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+        copy.note_held();
+        Box::new(copy)
     }
     /// The buffers zeroed, as [`Engine::new_sess`] leaves them (the caches and the rings are by
     /// position, so the captured passes stay good).
@@ -3233,6 +3302,94 @@ impl Engine {
             .sum()
     }
 
+    /// The bytes a session's buffers may reach by position `pos`: every slot at the capacity
+    /// its growth may leave it with (a quarter past what the positions take, in steps of 256
+    /// rows; a sliding slot's at most its ring), and the convolutions' rings.
+    fn grown_bytes(&self, m: &Inkling2Model, pos: usize) -> usize {
+        let el = match m.kv {
+            KvCache::F32 => 4.0,
+            KvCache::F16 => 2.0,
+            KvCache::Q8 => 1.125,
+        };
+        let c = &m.cfg;
+        let rows = (pos.max(sess_min()) + pos / 4).next_multiple_of(256);
+        let rings = (c.conv_kernel_size - 1 + ROLLBACK) * 4;
+        let mut slot_layer = vec![0usize; c.n_slots()];
+        for s in c.steps() {
+            slot_layer[s.slot] = s.layer;
+        }
+        slot_layer
+            .iter()
+            .map(|&li| {
+                let l = &self.layers[li];
+                let kw = l.nkv * 128;
+                let rows = if l.full { rows } else { rows.min(self.ring()) };
+                (2.0 * el * (rows * kw) as f64) as usize + rings * 2 * (kw + self.h)
+            })
+            .sum()
+    }
+
+    /// `OXINFER_INKLING_SESS_BUDGET=BYTES` (tests): a card with that much for its sessions'
+    /// buffers in all; `Nx`: N times what a session starts with ([`FRESH`]; no limit until
+    /// one was made).
+    fn budget() -> Option<usize> {
+        static BUDGET: std::sync::OnceLock<Option<(f64, bool)>> = std::sync::OnceLock::new();
+        let (n, fresh) = (*BUDGET.get_or_init(|| {
+            let v = std::env::var("OXINFER_INKLING_SESS_BUDGET").ok()?;
+            match v.strip_suffix('x') {
+                Some(f) => Some((f.parse().ok()?, true)),
+                None => Some((v.parse().ok()?, false)),
+            }
+        }))?;
+        if !fresh {
+            return Some(n as usize);
+        }
+        match FRESH.load(Ordering::Relaxed) {
+            0 => None,
+            f => Some((n * f as f64) as usize),
+        }
+    }
+
+    /// What the device can still give its sessions (its free memory less [`SESS_RESERVE`]; of
+    /// [`Self::budget`], what the live sessions do not hold), and what the sessions requests
+    /// run on were promised and have not grown into yet ([`HELD`]), `but` for session `but`'s
+    /// own promise.
+    fn promised_free(&self, but: Option<u64>) -> (usize, usize) {
+        let me = self as *const Engine as usize;
+        let h = held();
+        let free = match Self::budget() {
+            Some(b) => b.saturating_sub(h.iter().filter(|e| e.engine == me).map(|e| e.cur).sum()),
+            None => {
+                let (mut free, mut tot) = (0usize, 0usize);
+                unsafe { self.x.cuMemGetInfo_v2(&mut free, &mut tot) };
+                crate::cuda::usable_free(free, tot).saturating_sub(SESS_RESERVE)
+            }
+        };
+        let owed: usize = h
+            .iter()
+            .filter(|e| e.engine == me && Some(e.id) != but)
+            .map(|e| e.target.saturating_sub(e.cur))
+            .sum();
+        (free, owed)
+    }
+
+    /// Whether session `id`, holding `cur` bytes, may take `extra` more: inside what its
+    /// request was promised, whatever is free; beyond it (or with nothing promised), only
+    /// what the other sessions' promises leave.
+    fn may_take(&self, id: u64, cur: usize, extra: usize) -> bool {
+        if !promises_on() {
+            return true;
+        }
+        let target = held().iter().find(|e| e.id == id).map_or(0, |e| e.target);
+        let (free, owed) = self.promised_free(Some(id));
+        if cur + extra <= target {
+            // (The device says whether it has them, `try_alloc`; a budget is asked here.)
+            Self::budget().is_none() || free >= extra
+        } else {
+            free.saturating_sub(owed) >= extra
+        }
+    }
+
     /// A fresh device session for `m` able to hold `pos` positions.
     fn new_sess(&self, m: &Inkling2Model, pos: usize) -> Option<DevSess> {
         let c = &m.cfg;
@@ -3256,6 +3413,32 @@ impl Engine {
         {
             return None;
         }
+        // Not into the room the running requests' sessions were promised.
+        {
+            let rows = back + ROLLBACK;
+            let bytes: usize = slot_layer
+                .iter()
+                .map(|&li| {
+                    let l = &self.layers[li];
+                    let kw = l.nkv * 128;
+                    let per = [4.0, 2.0, 1.125][fmt as usize];
+                    (2.0 * per * (self.cap_for(l, pos) * kw) as f64) as usize + rows * 8 * (kw + self.h)
+                })
+                .sum();
+            if pos <= sess_min() {
+                FRESH.store(bytes, Ordering::Relaxed);
+            }
+            let (free, owed) = self.promised_free(None);
+            if promises_on() && free.saturating_sub(owed) < bytes {
+                debug(&format!(
+                    "no place for a session of {pos} positions ({:.0} MB): {:.0} MB free, {:.0} MB promised",
+                    bytes as f64 / 1e6,
+                    free as f64 / 1e6,
+                    owed as f64 / 1e6
+                ));
+                return None;
+            }
+        }
         LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut sess = DevSess {
             x: self.x.clone(),
@@ -3266,6 +3449,7 @@ impl Engine {
             engine: self as *const Engine as usize,
             fresh: pos <= sess_min(),
             stream: self.stream,
+            id: SESS_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         for &li in &slot_layer {
             let l = &self.layers[li];
@@ -3319,6 +3503,7 @@ impl Engine {
                 rings as f64 / 1e6
             ));
         }
+        sess.note_held();
         Some(sess)
     }
 
@@ -3356,6 +3541,16 @@ impl Engine {
                 if sl.ks != 0 { n / 32 * 4 } else { 0 },
                 if sl.vs != 0 { n / 32 * 4 } else { 0 },
             ];
+            // Past what its request was promised, only what the other requests' promises
+            // leave: the session that outgrows its room is the one that makes do.
+            let extra = sizes.iter().sum::<usize>() - (2 * n_old * el + if sl.ks != 0 { n_old / 32 * 8 } else { 0 });
+            if !self.may_take(s.id, s.held_bytes(), extra) {
+                ok = false;
+                debug(&format!(
+                    "no room left for {need} positions of context beside the running requests'"
+                ));
+                break;
+            }
             for (p, &bytes) in b.iter_mut().zip(&sizes) {
                 if bytes > 0 {
                     match self.try_alloc(bytes) {
@@ -3396,6 +3591,7 @@ impl Engine {
             grown = true;
         }
         if grown {
+            s.note_held();
             s.fresh = false;
             s.drop_graph();
             debug(&format!(
@@ -3549,6 +3745,8 @@ impl Engine {
                     None => return None,
                 }
             };
+            // (What its request was promised is this session's now.)
+            ds.promise(sess.dev_room);
             sess.dev = Some(DevBox(Box::new(ds)));
         }
         // Room for the whole call before any of it runs.
@@ -3658,6 +3856,7 @@ impl Engine {
                         None => return None,
                     }
                 };
+                ds.promise(s.dev_room);
                 s.dev = Some(DevBox(Box::new(ds)));
             }
             let pos = s.pos;
@@ -4010,28 +4209,83 @@ impl DevEngine for Engine {
     fn places(&self) -> bool {
         true
     }
-    fn claim(&self, m: &Inkling2Model, sess: &mut Inkling2Session) -> Option<bool> {
-        if sess.dev.is_some() {
-            return Some(true);
-        }
+    fn claim(&self, m: &Inkling2Model, sess: &mut Inkling2Session, reach: usize) -> Option<bool> {
         if unsafe { self.x.cuCtxSetCurrent(self.ctx) } != 0 {
             return None;
         }
-        // A place is given while the device could still hold a session of 4096 positions (1 GB
-        // at most): sessions start small, and the ones running grow into what is free, so a
-        // request that comes when little is left waits for a place (or has an idle session
-        // make room) instead of taking the room the running ones grow into.
-        let (mut free, mut tot) = (0usize, 0usize);
-        unsafe { self.x.cuMemGetInfo_v2(&mut free, &mut tot) };
-        if crate::cuda::usable_free(free, tot) < SESS_RESERVE + self.sess_bytes(m, 4096).min(1 << 30) {
+        // A place is given where the device holds the session at the size its request may
+        // bring it to, beside what the sessions of the running requests may still grow by: a
+        // request that does not fit waits for a place, or has an idle session make room,
+        // instead of taking the room the running ones grow into and sending one of them to
+        // the CPU in the middle of its reply.
+        if !promises_on() {
+            // As before: a place while the device could still hold a session of 4096
+            // positions, whatever the running ones may grow by.
+            if sess.dev.is_some() {
+                return Some(true);
+            }
+            let (mut free, mut tot) = (0usize, 0usize);
+            unsafe { self.x.cuMemGetInfo_v2(&mut free, &mut tot) };
+            if crate::cuda::usable_free(free, tot) < SESS_RESERVE + self.sess_bytes(m, 4096).min(1 << 30) {
+                return Some(false);
+            }
+            let Some(ds) = self.upload_sess(m, sess, 1) else {
+                return Some(false);
+            };
+            sess.dev = Some(DevBox(Box::new(ds)));
+            sess.dev_off = false;
+            return Some(true);
+        }
+        let target = self.grown_bytes(m, reach);
+        if let Some(d) = sess.dev.as_mut() {
+            let ds = d.0.as_any().downcast_mut::<DevSess>().unwrap();
+            let (free, owed) = self.promised_free(Some(ds.id));
+            if free.saturating_sub(owed) < target.saturating_sub(ds.held_bytes()) {
+                debug(&format!(
+                    "no place for {reach} positions ({:.0} MB, {:.0} held): {:.0} MB free, {:.0} promised",
+                    target as f64 / 1e6,
+                    ds.held_bytes() as f64 / 1e6,
+                    free as f64 / 1e6,
+                    owed as f64 / 1e6
+                ));
+                // (It keeps its buffers while it waits: an idle session's, which make room
+                // for another request like any other's.)
+                ds.promise(0);
+                sess.dev_room = 0;
+                return Some(false);
+            }
+            ds.promise(target);
+            sess.dev_room = target;
+            return Some(true);
+        }
+        let (free, owed) = self.promised_free(None);
+        if free.saturating_sub(owed) < target {
+            debug(&format!(
+                "no place for {reach} positions ({:.0} MB): {:.0} MB free, {:.0} promised",
+                target as f64 / 1e6,
+                free as f64 / 1e6,
+                owed as f64 / 1e6
+            ));
             return Some(false);
         }
         let Some(ds) = self.upload_sess(m, sess, 1) else {
             return Some(false);
         };
+        debug(&format!(
+            "a place for {reach} positions: {:.0} MB promised, {:.0} held",
+            target as f64 / 1e6,
+            ds.held_bytes() as f64 / 1e6
+        ));
+        ds.promise(target);
+        sess.dev_room = target;
         sess.dev = Some(DevBox(Box::new(ds)));
         sess.dev_off = false;
         Some(true)
+    }
+    fn settle(&self, sess: &mut Inkling2Session) {
+        if let Some(d) = sess.dev.as_mut() {
+            d.0.as_any().downcast_mut::<DevSess>().unwrap().promise(0);
+        }
     }
 }
 

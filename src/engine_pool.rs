@@ -99,7 +99,23 @@ impl Engine {
     /// `Some(false)` when the device has no room for it, None for the families and devices
     /// that keep nothing to reserve. In a turn of the model's group ([`crate::batch::enter`]).
     pub fn claim_device(&mut self) -> Option<bool> {
-        self.lm.claim_device()
+        self.claim_device_for(crate::inkling::CLAIM_ROOM, true)
+    }
+
+    /// [`Engine::claim_device`] for a request whose reply may take `room` tokens (its
+    /// `max_tokens`), on a conversation this session holds the start of (`keeps`) or one it
+    /// starts over for: the place is given where the device holds the session grown by them,
+    /// beside what the other running requests' sessions were promised, so that a reply does
+    /// not find the device full half-way and finish on the CPU. [`Engine::settle_device`]
+    /// ends the promise when the request is done.
+    pub fn claim_device_for(&mut self, room: usize, keeps: bool) -> Option<bool> {
+        self.lm.claim_device(room, keeps)
+    }
+
+    /// The request [`Engine::claim_device_for`] took a place for is done: the room promised
+    /// to it and not taken is the other requests' again (the session keeps what it holds).
+    pub fn settle_device(&mut self) {
+        self.lm.settle_device()
     }
 
     /// Whether the conversation's state is in a device's own memory now
@@ -113,6 +129,13 @@ impl Engine {
     /// device is still to be set up, which the claim does).
     pub fn claims_device(&self) -> bool {
         self.lm.claims_device()
+    }
+
+    /// Whether the model's sessions have buffers of their own in a device's memory, where a
+    /// request takes a place ([`Engine::claim_device_for`]): this conversation's state is
+    /// there or may go there.
+    pub fn places_device(&self) -> bool {
+        self.lm.places_device()
     }
 
     /// Moves the conversation's state from such a device to the host, where it is kept: its
@@ -346,6 +369,8 @@ impl Drop for PoolGuard<'_> {
         let s = &self.admission.pool.slots[self.index];
         s.used.store(CLOCK.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         s.bytes.store(self.engine.cache_bytes().unwrap_or(0), Ordering::Relaxed);
+        // (The room on the device this request was promised and did not take.)
+        self.engine.settle_device();
         // (Still under the lock, which the guard's fields let go of after this.)
         s.running.store(false, Ordering::Release);
         // A client disconnecting late can still hold its cancellation handle. A later
@@ -809,7 +834,7 @@ impl EnginePool {
     /// last conversation shares the most of its beginning, else the least recently used.
     pub fn try_acquire(&self, messages: &[Message]) -> Option<PoolGuard<'_>> {
         let admission = self.enter(None, None)?;
-        let (index, engine, adapter) = self.take(messages, None)?;
+        let (index, engine, adapter) = self.take(messages, None, None)?;
         Some(PoolGuard {
             index,
             engine,
@@ -820,7 +845,15 @@ impl EnginePool {
 
     /// The idle session best for `messages` run with `adapter`, the gate entered: the sessions
     /// whose last conversation ran with the same adapter first.
-    fn take(&self, messages: &[Message], adapter: Option<&str>) -> Option<(usize, MutexGuard<'_, Engine>, Option<PoolAdapter>)> {
+    ///
+    /// `room`: the tokens the reply may take ([`EnginePool::acquire_for`]; None: the default
+    /// of [`Engine::claim_device`]).
+    fn take(
+        &self,
+        messages: &[Message],
+        adapter: Option<&str>,
+        room: Option<usize>,
+    ) -> Option<(usize, MutexGuard<'_, Engine>, Option<PoolAdapter>)> {
         let adapter = adapter.and_then(|n| self.adapter(n));
         let tag = adapter.as_ref().map(PoolAdapter::tag).unwrap_or_default();
         // More shared first; among equals the least recently used.
@@ -839,7 +872,7 @@ impl EnginePool {
             })
             .collect();
         order.sort_unstable_by_key(|&(score, used, i)| (std::cmp::Reverse(score), used, i));
-        let (index, mut engine) = order.into_iter().find_map(|(score, _, i)| {
+        let (index, mut engine, keeps) = order.into_iter().find_map(|(score, _, i)| {
             let s = &self.slots[i];
             // A session holding part of this conversation is waited for while something
             // other than a request has it ([`Slot::idle`]); one that shares nothing is taken
@@ -854,7 +887,8 @@ impl EnginePool {
                 }
             };
             s.running.store(true, Ordering::Release);
-            Some((i, g))
+            // (A session that shares nothing with the conversation starts over.)
+            Some((i, g, score > 1))
         })?;
         // A session whose state lives in a device's own memory takes its place there now
         // ([`Engine::claim_device`]). When the device has no room, the idle sessions' states
@@ -866,14 +900,21 @@ impl EnginePool {
         // The device's work for it (buffers made, an idle session's copied down) is a job of
         // the model like a request's: in a turn of the group, which a reply decoding alone in
         // chained passes gives up when another request comes.
-        if engine.claims_device() {
+        // The place is one the session can grow in to the end of the reply (`room` tokens;
+        // [`Engine::claim_device_for`]): sessions start small and grow, and eight replies of
+        // 1500 tokens given places by what was free when they came outgrew a 16 GB card
+        // together, the ones without memory finishing on the CPU at 9 tok/s with every step
+        // batched with them. So a session already on the device asks too: its request's room
+        // is promised or it waits like the others.
+        let room = room.unwrap_or(crate::inkling::CLAIM_ROOM);
+        if engine.places_device() {
             let slot = &self.slots[index];
             slot.claiming.store(true, Ordering::Release);
             let wait = {
                 let _one = lock(&self.claims);
                 let _turn = crate::batch::enter(&self.group);
-                engine.claim_device() == Some(false)
-                    && !self.make_room(index, &mut engine)
+                engine.claim_device_for(room, keeps) == Some(false)
+                    && !self.make_room(index, &mut engine, room, keeps)
                     && self
                         .slots
                         .iter()
@@ -896,9 +937,9 @@ impl EnginePool {
     /// Idle sessions other than `keep` move their device state to the host
     /// ([`Engine::release_device`]), the least recently used first, until `engine`'s session
     /// has its place on the device ([`Engine::claim_device`]); false when it still has none.
-    fn make_room(&self, keep: usize, engine: &mut Engine) -> bool {
+    fn make_room(&self, keep: usize, engine: &mut Engine, room: usize, keeps: bool) -> bool {
         while release_idle(&self.slots, Some(keep)) {
-            if engine.claim_device() != Some(false) {
+            if engine.claim_device_for(room, keeps) != Some(false) {
                 return true;
             }
         }
@@ -924,12 +965,29 @@ impl EnginePool {
         every: std::time::Duration,
         wait: &mut dyn FnMut() -> bool,
     ) -> Option<PoolGuard<'_>> {
+        self.acquire_for(messages, adapter, None, every, wait)
+    }
+
+    /// [`EnginePool::acquire_with`] for a request whose reply may take `room` tokens (its
+    /// `max_tokens`; None: 4096): where the model's sessions have buffers of their own in a
+    /// device's memory that grow with the conversation (Inkling-2 on CUDA), the request gets a
+    /// session once the device holds it to the end of such a reply beside the running
+    /// requests' ([`Engine::claim_device_for`]), and waits until then; a small `room` lets
+    /// more requests run together. Elsewhere `room` changes nothing.
+    pub fn acquire_for(
+        &self,
+        messages: &[Message],
+        adapter: Option<&str>,
+        room: Option<usize>,
+        every: std::time::Duration,
+        wait: &mut dyn FnMut() -> bool,
+    ) -> Option<PoolGuard<'_>> {
         // (An adapter detached since counts as none from here on.)
         let adapter = adapter.filter(|n| self.adapter(n).is_some());
         let admission = self.enter(adapter, Some((every, &mut *wait)))?;
         loop {
             let released = lock(&self.gate.0).released;
-            if let Some((index, engine, adapter)) = self.take(messages, adapter) {
+            if let Some((index, engine, adapter)) = self.take(messages, adapter, room) {
                 return Some(PoolGuard {
                     index,
                     engine,

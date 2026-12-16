@@ -1137,11 +1137,14 @@ pub(crate) trait DevEngine: Send + Sync {
         false
     }
     /// Puts the state of `sess` on the device now, where sessions have buffers of their own in
-    /// the device's memory (CUDA): `Some(true)` when it is there, `Some(false)` when the device
+    /// the device's memory (CUDA), for a request that may bring it to `reach` positions:
+    /// `Some(true)` when it is there with that room promised, `Some(false)` when the device
     /// has no room for it; None where a session reserves nothing.
-    fn claim(&self, _m: &Inkling2Model, _sess: &mut Inkling2Session) -> Option<bool> {
+    fn claim(&self, _m: &Inkling2Model, _sess: &mut Inkling2Session, _reach: usize) -> Option<bool> {
         None
     }
+    /// The request of `sess` ended: the room [`Self::claim`] promised it is free again.
+    fn settle(&self, _sess: &mut Inkling2Session) {}
     /// The set of adapters attached to the model's weights changed (attached, replaced or
     /// retired; no pass is running): true when the engine reads them again from the model at its
     /// next pass and stays the model's, false when it has to be built again for them.
@@ -1325,6 +1328,15 @@ impl Checkpoint {
     }
 }
 
+/// The tokens of reply [`Inkling2Model::claim_device`] takes a place for when the request does
+/// not say ([`Inkling2Model::claim_device_for`]): the server's default `max_tokens`.
+pub const CLAIM_ROOM: usize = 4096;
+
+/// The prompt tokens a place on the device is given for beyond what the session holds
+/// ([`Inkling2Model::claim_device_for`]: the request's messages are not tokens yet when its
+/// session takes its place).
+pub const CLAIM_PROMPT: usize = 256;
+
 /// [`Inkling2Model::set_room_hook`].
 pub type RoomHook = Box<dyn Fn() -> bool + Send + Sync>;
 
@@ -1405,6 +1417,10 @@ pub struct Inkling2Session {
     /// has left the device since ([`DEV_FREED`] is no longer `dev_off_at`).
     pub(crate) dev_off: bool,
     pub(crate) dev_off_at: u64,
+    /// The bytes its device buffers may grow to while its request runs, as
+    /// [`Inkling2Model::claim_device_for`] promised (0: nothing; a device session made for it
+    /// meanwhile takes the promise over).
+    pub(crate) dev_room: usize,
     /// Checkpoints of earlier positions, lowest first ([`Inkling2Model::checkpoint`]; shared by
     /// the session's copies).
     pub(crate) checkpoints: Vec<std::sync::Arc<Checkpoint>>,
@@ -2267,6 +2283,7 @@ impl<'a> Inkling2Model<'a> {
             dev: None,
             dev_off: false,
             dev_off_at: 0,
+            dev_room: 0,
             checkpoints: Vec::new(),
             floor: 0,
         }
@@ -2533,14 +2550,44 @@ impl<'a> Inkling2Model<'a> {
             }
     }
 
+    /// Whether a request on `sess` takes a place on the model's device
+    /// ([`Self::claim_device_for`]): [`Self::claims_device`], or its state is in such a
+    /// device's own memory already (the room for its reply is still to be promised).
+    pub fn places_device(&self, sess: &Inkling2Session) -> bool {
+        self.claims_device(sess)
+            || (sess.dev.is_some() && !sess.iv.active() && self.device.get().is_some_and(|d| d.as_deref().is_some_and(|d| d.places())))
+    }
+
     /// `DevEngine::claim` on the model's device, built now when no pass has yet (in a turn of
     /// the model, as a pass builds it); None without one and for a session with interventions,
     /// whose passes are the host's.
     pub fn claim_device(&self, sess: &mut Inkling2Session) -> Option<bool> {
+        self.claim_device_for(sess, CLAIM_ROOM, true)
+    }
+
+    /// [`Self::claim_device`] for a request whose reply may take `room` tokens (its
+    /// `max_tokens`) on a session that keeps what it holds (`keeps`) or starts over: the place
+    /// is given where the device holds the session grown by the request's prompt
+    /// ([`CLAIM_PROMPT`] tokens beyond what the session holds) and those tokens, beside what
+    /// the sessions of the running requests were promised, so that none of them finds the
+    /// device full in the middle of its reply. [`Self::settle_device`] ends the promise.
+    pub fn claim_device_for(&self, sess: &mut Inkling2Session, room: usize, keeps: bool) -> Option<bool> {
         if sess.iv.active() {
             return None;
         }
-        self.device()?.claim(self, sess)
+        let from = if keeps { sess.pos } else { 0 };
+        self.device()?.claim(self, sess, from + CLAIM_PROMPT + room)
+    }
+
+    /// The request [`Self::claim_device_for`] gave a place to ended: the room it was promised
+    /// and did not take is other requests' again (its session keeps what it holds).
+    pub fn settle_device(&self, sess: &mut Inkling2Session) {
+        sess.dev_room = 0;
+        if sess.dev.is_some()
+            && let Some(d) = self.device.get().and_then(|d| d.as_deref())
+        {
+            d.settle(sess);
+        }
     }
 
     /// Moves the session's device state, if any, back into its host caches: the conversation

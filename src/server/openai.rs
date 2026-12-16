@@ -978,7 +978,13 @@ fn run_chat(api: &Api, req: &ChatRequest, id: &str, emit: Emit, on: Option<OnSta
         .profile
         .as_deref()
         .and_then(|p| api.learn.sync_adapter(&lease, &req.model, p, api.opts.log));
-    let mut session = lease.engine(&messages, adapter.as_deref(), on.as_deref_mut())?;
+    // (The tokens the reply may take, as `configure` sets them: a session whose device
+    // buffers grow with the conversation takes a place it can finish the reply in.)
+    let room = req
+        .params
+        .max_tokens
+        .or_else(|| lease.spec().option("max_tokens").and_then(|v| v.parse().ok()));
+    let mut session = lease.engine_for(&messages, adapter.as_deref(), room, on.as_deref_mut())?;
     #[cfg(test)]
     super::watch::hook(api, super::watch::Point::Generate, 0);
     // A request cancelled while it waited for its model or its turn generates nothing: its

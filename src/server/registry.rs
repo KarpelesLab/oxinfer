@@ -453,7 +453,19 @@ impl ChatLease<'_> {
     ///
     /// `adapter`: the adapter of the pool the request runs with
     /// ([`EnginePool::acquire_with`]: requests with another one, or none, end first).
-    pub fn engine(&self, messages: &[Message], adapter: Option<&str>, mut on: Option<OnStage<'_, '_>>) -> ApiResult<PoolGuard<'_>> {
+    pub fn engine(&self, messages: &[Message], adapter: Option<&str>, on: Option<OnStage<'_, '_>>) -> ApiResult<PoolGuard<'_>> {
+        self.engine_for(messages, adapter, None, on)
+    }
+
+    /// [`ChatLease::engine`] for a request whose reply may take `room` tokens
+    /// ([`EnginePool::acquire_for`]).
+    pub fn engine_for(
+        &self,
+        messages: &[Message],
+        adapter: Option<&str>,
+        room: Option<usize>,
+        mut on: Option<OnStage<'_, '_>>,
+    ) -> ApiResult<PoolGuard<'_>> {
         let mut gone = false;
         let mut first = true;
         let mut wait = || {
@@ -475,7 +487,7 @@ impl ChatLease<'_> {
         };
         let Some(engine) = self
             .pool
-            .acquire_with(messages, adapter, std::time::Duration::from_secs(2), &mut wait)
+            .acquire_for(messages, adapter, room, std::time::Duration::from_secs(2), &mut wait)
         else {
             return Err(if gone {
                 ApiError::new(499, "the client closed the request")
