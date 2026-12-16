@@ -419,11 +419,11 @@ pub struct EngineOptions {
     /// model wrote it) and leaves a reply to depend on its session's past in rounding. For the
     /// families the engine feeds a prompt in parts (Gemma, Qwen, Llama and the other models on
     /// the Qwen path, Inkling-2, DeepSeek V4 / V4.1, GLM-5, Mistral, LongCat, Ripple, Amazon
-    /// Ergo) and a session that goes back to any position or to checkpoints; the others (Kimi
-    /// and Raon, whose recurrent states go back only inside their last pass; Nemotron, whose
-    /// Mamba states do not go back; Qwen4's sessions with n-gram and indexer state, an MTP
-    /// head's without recurrent layers) keep what they kept before: nothing of another
-    /// prompt, all of their own conversation going on.
+    /// Ergo) and a session that goes back to any position or to checkpoints (Qwen4's, with
+    /// n-gram and indexer state, among them); the others (Kimi and Raon, whose recurrent states
+    /// go back only inside their last pass; Nemotron, whose Mamba states do not go back; an MTP
+    /// head's on a model without recurrent layers) keep what they kept before: nothing of
+    /// another prompt, all of their own conversation going on.
     /// Key `prompt_reuse` (`exact` or `any`).
     pub prompt_reuse_exact: Option<bool>,
     /// Qwen4 models: a loop adapter (recurrent depth, see [`crate::qwen4_loop`]): its canonical
@@ -1689,8 +1689,8 @@ impl Lm {
     /// Whether the cache can go back to positions it took a checkpoint of (Inkling-2, whose
     /// convolutions and sliding windows cannot be cut back further than a few positions;
     /// DeepSeek V4 / V4.1, whose sliding windows and compressors' rows cannot either; with their
-    /// drafts, whose state goes back with them; Qwen3.5 / 3.6 / 3.8 and the other models with
-    /// Gated DeltaNet layers, with or without MTP, whose recurrent states cannot at all).
+    /// drafts, whose state goes back with them; Qwen3.5 / 3.6 / 3.8, Qwen4 and the other models
+    /// with Gated DeltaNet layers, with or without MTP, whose recurrent states cannot at all).
     fn checkpoints(&self) -> bool {
         // (The family's own answer, which the command line's loops ask too.)
         use generate::TextLm;
@@ -8496,21 +8496,26 @@ mod tests {
     /// for a next turn (the reply is read again: it was computed by the decoding kernels). On a
     /// tiny dense Qwen3, a tiny Llama, a tiny Ripple (states cut back to any position; Ripple
     /// for the families off the Qwen path that are read in parts since: Mistral, LongCat,
-    /// Ripple, Amazon Ergo) and a tiny Qwen3.5 (recurrent layers: checkpoints).
+    /// Ripple, Amazon Ergo), a tiny Qwen3.5 (recurrent layers: checkpoints) and a tiny Qwen4
+    /// (recurrent layers, the n-gram conv state and contexts, the indexer's keys:
+    /// checkpoints), plain and with its MTP layer.
     #[test]
     fn a_reply_does_not_depend_on_what_its_session_held() {
-        for name in ["qwen3", "llama", "qwen35", "ripple"] {
+        for name in ["qwen3", "llama", "qwen35", "ripple", "qwen4", "qwen4-mtp"] {
             let dir = std::env::temp_dir().join(format!("oxinfer-reuse-{name}-{}", std::process::id()));
             match name {
                 "ripple" => crate::ripple::tests::write_engine_model(&dir),
                 "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
+                "qwen4" | "qwen4-mtp" => crate::qwen::tiny::write_qwen4(&dir, false).unwrap(),
                 _ => crate::qwen::tiny::write_dense(&dir, name == "llama").unwrap(),
             }
+            let checkpoints = matches!(name, "qwen35" | "qwen4" | "qwen4-mtp");
             let load = |reuse: &str| {
                 let mut o = cpu_options();
                 o.set("prefill_chunk", "8").unwrap();
                 o.set("prompt_reuse", reuse).unwrap();
                 o.set("lookup", "0").unwrap();
+                o.set("mtp", if name == "qwen4-mtp" { "1" } else { "0" }).unwrap();
                 let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
                 e.config_mut().max_tokens = 12;
                 e.config_mut().logprobs = Some(64);
@@ -8567,8 +8572,8 @@ mod tests {
                     e.chat(b, &mut quiet).unwrap();
                 }
                 let r = e.chat(&request, &mut quiet).unwrap();
-                let kept = match name {
-                    "qwen35" => *kept,
+                let kept = match checkpoints {
+                    true => *kept,
                     _ => chunks(before.last().unwrap()).max(*kept),
                 };
                 assert_eq!(r.stats.cached_tokens, kept, "{name}, after {what}");
@@ -8587,7 +8592,7 @@ mod tests {
                 own.extend(crate::generate::pass_ends(shared, len - 1, 8, &[]));
                 let alike = raw.iter().zip(&own).take_while(|(a, b)| a == b).last().map_or(0, |p| *p.0);
                 // (A session with checkpoints goes back to the raw prompt's own cut.)
-                let kept = if name == "qwen35" && alike != k - 1 { 0 } else { alike };
+                let kept = if checkpoints && alike != k - 1 { 0 } else { alike };
                 assert_eq!(r.stats.cached_tokens, kept, "{name}, after its first {k} tokens");
                 assert!(
                     steps(&r) == alone,
@@ -8633,7 +8638,7 @@ mod tests {
             // is a cut of both.)
             let again = e.chat(&convo, &mut quiet).unwrap();
             // (A session with checkpoints kept the head's and the last prompt's.)
-            let least = if name == "qwen35" { shared } else { len - 1 };
+            let least = if checkpoints { shared } else { len - 1 };
             assert!(again.stats.cached_tokens >= least, "{name}: {}", again.stats.cached_tokens);
             assert!(steps(&again) == fresh, "{name}: the second turn after the third");
             let mut e = load("exact");
@@ -8646,7 +8651,7 @@ mod tests {
             let mut e = load("any");
             e.chat(&nearly, &mut quiet).unwrap();
             let r = e.chat(&request, &mut quiet).unwrap();
-            if name != "qwen35" {
+            if !checkpoints {
                 assert!(r.stats.cached_tokens > shared + 16, "{name}: {}", r.stats.cached_tokens);
             }
             std::fs::remove_dir_all(&dir).ok();

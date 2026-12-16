@@ -4,7 +4,7 @@
 //! Qwen3.5 and Qwen4: everything on the host that reads or writes a session's states gets them
 //! as one-token steps leave them. Sessions stepped together, with between the steps
 //!
-//! - a checkpoint taken and gone back to (`QwenSession::checkpoint_turn`, `cut_to`),
+//! - a checkpoint taken and gone back to (`QwenSession::checkpoint`, `cut_to`),
 //! - a clone that decodes on (a snapshot of the session),
 //! - a step on the CPU (`gpu::set_decode(Some(false))`),
 //! - a one-token step on the device (another plan takes the session),
@@ -85,7 +85,7 @@ fn run(m: &QwenModel, together: bool) -> (Vec<Vec<Vec<u32>>>, usize) {
         match host {
             Host::Nothing => {}
             Host::Checkpoint => {
-                sess[0].checkpoint_turn(4);
+                sess[0].checkpoint(4);
                 marked = Some(sess[0].pos);
                 since.clear();
             }

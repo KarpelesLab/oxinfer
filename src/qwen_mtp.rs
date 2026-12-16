@@ -1257,10 +1257,8 @@ impl<'m> MtpDecoder<'m> {
             return at;
         }
         let back = self.sess.truncatable() || {
-            // (A Qwen4-Exp session goes back to no other checkpoint than its last turn's.)
-            let max = if self.sess.checkpointable() { max_cps } else { max_cps.min(1) };
-            if max > 0 {
-                self.checkpoint_as(max, true);
+            if max_cps > 0 {
+                self.checkpoint(max_cps);
             }
             self.has_checkpoint(at)
         };
@@ -1661,23 +1659,13 @@ impl<'m> MtpDecoder<'m> {
 impl MtpDecoder<'_> {
     /// Takes a checkpoint of the current position, keeping at most `max`.
     pub fn checkpoint(&mut self, max: usize) {
-        self.checkpoint_as(max, false)
-    }
-
-    /// [`Self::checkpoint`]; `turn`: of a plain turn's start, which a Qwen4-Exp session takes
-    /// too ([`QwenSession::checkpoint_turn`]).
-    fn checkpoint_as(&mut self, max: usize, turn: bool) {
         // (Not over a plain turn's tokens, which the layer has not seen, nor once it is off: no
         // mark, so no way back to here but a new cache.)
         if self.stale.is_some() || self.off {
             return;
         }
         let pos = self.sess.pos;
-        if turn {
-            self.sess.checkpoint_turn(max);
-        } else {
-            self.sess.checkpoint(max);
-        }
+        self.sess.checkpoint(max);
         if self.sess.has_checkpoint(pos) && !self.marks.iter().any(|m| m.pos == pos) {
             let pend_t = if self.next.is_some() {
                 &self.pend_t[..self.pend_t.len().saturating_sub(1)]

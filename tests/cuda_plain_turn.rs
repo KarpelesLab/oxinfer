@@ -193,7 +193,7 @@ fn plain_turns_go_back_to_their_checkpoint_on_the_device() {
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
     let m = QwenModel::load(oxinfer::config::QwenConfig::load(&dir).unwrap(), &files, Quant::Bf16).unwrap();
-    assert!(!m.new_session().checkpointable() && m.new_session().checkpoints_turns());
+    assert!(m.new_session().checkpointable());
     mtp(&m, &files, "Qwen4");
     std::fs::remove_dir_all(&tmp).unwrap();
 }

@@ -876,10 +876,10 @@ impl QwenSession {
 
 impl QwenSession {
     /// Whether the session takes [checkpoints](QwenSession::checkpoint): it has recurrent layers
-    /// (whose state cannot be cut back otherwise), and is not Qwen4-Exp's (n-gram and indexer
-    /// state) nor fed explicit positions.
+    /// or Qwen4-Exp's n-gram and indexer state (which cannot be cut back otherwise), and is not
+    /// fed explicit positions.
     pub fn checkpointable(&self) -> bool {
-        self.exp.is_none() && self.positions.is_none() && (self.gdn.iter().any(Option::is_some) || self.split_recurrent())
+        self.positions.is_none() && (self.exp.is_some() || self.gdn.iter().any(Option::is_some) || self.split_recurrent())
     }
 
     /// The model is split and some layer of its other half keeps a recurrent state.
@@ -890,31 +890,14 @@ impl QwenSession {
     /// Takes a `Checkpoint` of the current position (none when there is one already, `max` is
     /// 0 or the session is not [checkpointable](QwenSession::checkpointable)), keeping at most
     /// `max`: past that the lowest one (a shared prefix, say) and the newest stay, the second
-    /// lowest goes. Each holds the recurrent layers' states, read from the host's buffers, which
-    /// GPU decoding (one step or a chain of them) leaves up to date after every call: Qwen3.5-4B
-    /// about 50 MB, Qwen3.8-27B about 150 MB.
+    /// lowest goes. Each holds the recurrent layers' states and Qwen4-Exp's n-gram conv state,
+    /// read from the host's buffers, which GPU decoding (one step or a chain of them) leaves up
+    /// to date after every call (a batched step's, kept on the device, are brought down):
+    /// Qwen3.5-4B about 50 MB, Qwen3.8-27B about 150 MB. Qwen4-Exp's
+    /// n-gram contexts and indexer keys keep every position and are cut back, as the KV caches.
     pub fn checkpoint(&mut self, max: usize) {
-        if self.checkpointable() {
-            self.checkpoint_turn(max);
-        }
-    }
-
-    /// Whether the session takes a checkpoint of a reply's start
-    /// ([`QwenSession::checkpoint_turn`]): the [checkpointable](QwenSession::checkpointable)
-    /// ones and Qwen4-Exp's.
-    pub fn checkpoints_turns(&self) -> bool {
-        self.positions.is_none() && (self.exp.is_some() || self.gdn.iter().any(Option::is_some) || self.split_recurrent())
-    }
-
-    /// [`QwenSession::checkpoint`] for the start of a reply decoded with plain steps on a
-    /// speculative decoder, which its next prompt goes back to
-    /// ([`crate::qwen_mtp::MtpDecoder::plain_turn`]): also on a Qwen4-Exp session
-    /// ([`QwenSession::checkpoints_turns`]), whose prompts are not cut at checkpoints. Its
-    /// n-gram conv state is kept with the layers' states; its n-gram contexts and indexer keys
-    /// keep every position and are cut back.
-    pub fn checkpoint_turn(&mut self, max: usize) {
         let pos = self.pos;
-        if max == 0 || pos == 0 || !self.checkpoints_turns() || self.has_checkpoint(pos) {
+        if max == 0 || pos == 0 || !self.checkpointable() || self.has_checkpoint(pos) {
             return;
         }
         let states: Vec<Vec<f32>> = self.recurrent_states().into_iter().map(|s| s.to_vec()).collect();

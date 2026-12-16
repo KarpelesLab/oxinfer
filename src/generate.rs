@@ -61,7 +61,7 @@ pub trait TextLm: Sync {
         chunk
     }
     /// Whether a prompt is fed to this session in the parts of [`prompt_cuts`]: the session has
-    /// state it cannot cut back (recurrent layers, windows, compressors) and goes back to
+    /// state it cannot cut back (recurrent layers, Qwen4's n-gram conv, windows, compressors) and goes back to
     /// checkpoints taken between those parts. Every loop that feeds such a session a prompt
     /// (the engine, the command line's own) cuts it there, so that all run the same passes: a
     /// pass's kernels, and so its rounding, follow from its length.
