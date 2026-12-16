@@ -482,8 +482,9 @@ convolutions after the attention and the experts) run for each row on its own ca
 at its own position, encoded as its one-token pass encodes them
 (`tests/gpu_chain.rs::inkling_batched_rows_match_one_token_passes`, on CUDA
 `tests/cuda_inkling_rows.rs`: the logits bit for bit; CUDA on a DGX Spark, the release at 8
-requests 33 -> 45 tok/s in all, UD-IQ3_XXS 44 -> 72:
-[inkling.md](inkling.md#several-conversations-in-one-pass-on-cuda)). A
+requests 33 -> 45 tok/s in all, UD-IQ3_XXS 44 -> 72, and 79 and 75 since a pass of rows reads
+each matrix once, runs the rows' state ops in one launch and reads an expert once for the
+rows that chose it: [inkling.md](inkling.md#several-conversations-in-one-pass-on-cuda)). A
 request with the DSpark drafter (the default) decodes plainly beside others, from a checkpoint
 of its reply's start (one more than `prompt_checkpoints`), which its next turn goes back to
 for the draft to read the reply. Checked on Inkling-2-Mini UD-IQ3_XXS: 4 and 8 concurrent
@@ -521,6 +522,64 @@ on Metal (its `step_rows` declines a plan with QSA's ops) and on the CPU, LookAt
 default for Qwen4) nothing is batched, before or after: the requests of its MTP decoder take
 turns (no batched step in `OXINFER_BATCH_TRACE`; 62 to 70 tok/s in all at 2, 4 and 8 requests,
 a late request's first token after 8 to 19 s).
+
+#### Concurrent requests on CUDA: the families on a DGX Spark
+
+Every family below through `oxinfer serve` on one DGX Spark (GB10, December 16; `serve
+--parallel 8 --prompt-cache none --learn-dir none --preload --model m=FILE,device=cuda`, a
+fresh server per count; eight chat prompts, greedy, 200 tokens each, streamed, started
+together; before a count is timed the server reads the count's worth of requests at once and
+ten other prompts). "Each" is a stream's rate from its first token to its last (the mean),
+"all" the tokens after the first ones over the time from the first of them to the last
+token; the one-request column is the eight prompts one after the other; "alone" is how many
+replies are the text the request gets alone. `OXINFER_BATCH_TRACE=1` on every server: every
+family ran its decode steps as rows (about 200 steps of N rows for N requests of 200 tokens),
+none took turns and no step was declined.
+
+| | 1 | 2: each / all | 4 | 8 | first tokens at 8 | alone |
+|---|---:|---:|---:|---:|---|---|
+| Gemma 3 1B (bf16 safetensors) | 102.6 | 94.2 / 186.7 | 83.5 / 324.3 | 68.2 / 526.7 | 0.02 to 0.19 s | 2/2, 4/4, 8/8 |
+| Qwen3.5-0.8B (bf16) | 137.1 | 121.9 / 240.0 | 92.0 / 358.1 | 75.1 / 570.3 | 0.03 to 0.28 s | 2/2, 4/4, 8/8 |
+| Gemma 4 26B-A4B Q4_0 | 64.0 | 45.7 / 90.2 | 26.5 / 103.4 | 16.0 / 124.6 | 0.07 to 0.67 s | 2/2, 4/4, 8/8 |
+| Qwen3.6-35B-A3B (`quant=q4` of the bf16 release) | 82.2 | 58.3 / 107.6 | 34.9 / 121.5 | 19.0 / 140.9 | 0.51 to 2.10 s | 2/2, 4/4, 8/8 |
+| Qwen4-35B-A3B UD-Q4_K_M | 55.2 | 40.6 / 80.0 | 28.1 / 108.9 | 16.2 / 123.4 | 0.12 to 1.14 s | 2/2, 4/4, 8/8 |
+| the same, [looped](looped-qwen4.md) at depth 3 | 31.1 | 24.2 / 47.6 | 16.6 / 64.5 | 9.7 / 74.4 | 0.18 to 1.73 s | 2/2, 4/4, 8/8 |
+| Inkling-2-Mini, the release | 33.7 | 25.8 / 51.0 | 17.5 / 67.0 | 10.9 / 78.7 | 0.97 to 3.62 s | 2/2, 4/4, 8/8 |
+| Inkling-2-Mini UD-IQ3_XXS | 44.2 | 30.6 / 60.9 | 19.0 / 73.0 | 10.3 / 75.1 | 0.63 to 3.26 s | 2/2, 4/4, 8/8 |
+| Qwen3.8-27B UD-Q4_K_M, `draft=none` (100 tokens) | 13.4 | 10.8 / 21.1 | 9.6 / 36.2 | 8.0 / 58.5 | 0.25 to 2.12 s | 1/2, 2/4, 4/8 |
+| the same with `batch_fast=0` | 14.0 | 8.6 / 16.9 | 4.9 / 18.9 | 2.6 / 19.7 | 0.20 to 2.83 s | 1/2, 2/4, 5/8 |
+
+What a request added to a step costs differs by family. The small dense models keep 50 to
+70% of a request's rate at 8 (a step of 8 rows costs 1.5 to 1.8 steps of one). The mixtures
+of experts keep a quarter to a third: Gemma 4 26B-A4B 62 ms for a step of 8 against 15.6
+alone, Qwen3.6-35B-A3B 53 against 12.2, Qwen4 59 against 18, Inkling-2 92 against 30. On this
+device the rows' exact kernels run at the rate of their arithmetic (Qwen4: 0.6 to 0.7 G weight
+products a millisecond at 8 rows, in the dense sweeps as in the experts; one row alone is
+bound by reading the weights), so each added row costs its own products
+([qwen4.md](qwen4.md#a-batched-step-per-op-and-as-a-graph-december-16-later),
+[inkling.md](inkling.md#where-a-pass-of-rows-spent-its-time-and-what-changed-december-16)).
+Qwen3.8-27B's default rows are the fast GEMMs' (`batch_fast`, on by default on such a
+device): 8 requests at 58 tok/s in all against 20 on the exact rows.
+
+**Qwen3.8-27B's replies beside others are not the ones it gives alone**, with the fast rows
+and with the exact ones. A fast row differs from its one-token step by the GEMMs' rounding
+(`ROWS_CHECK=1 rows_bench`, UD-Q4_K_M: the largest logit difference 2.0 at 2 rows and 2.4 to
+9.8 at 8, the mean KL 1e-4 to 4e-4, another top token on 2 of 336 tokens; with
+`OXINFER_BATCH_FAST=0` 0 of 420 tokens differ and the difference is 0, at 118 and 390 ms a
+step for 2 and 8 rows against 91 and 119). But the exact rows part from the alone replies as
+often, so the request alone is the other half: with `draft=none` it still runs prompt-lookup rounds,
+whose multi-token verification is the fast plan's there too. With `lookup=0,batch_fast=0`
+(with or without `gpu_chain=0`) 2 of 2 and 8 of 8 replies are the request's alone, at 17.1
+and 19.9 tok/s in all; with `lookup=0,gpu_chain=0` and the default fast rows, 0 of 2 and 3 of
+8. So on such a device a reply of a GGUF dense model is the plain greedy one only with both
+`lookup=0` (or `exact_verify`) and `batch_fast=0`, and the exact rows cost 8 requests two
+thirds of their rate: an exact row costs the 27 G weight products of its token (about 41 ms;
+a step alone is 71 ms, bound by reading the weights).
+
+Not run: a discrete card; Qwen3 MoE (a GGUF of Qwen3-30B-A3B does not load: `GGUF
+architecture "qwen3moe" is not supported`, and its safetensors were not fetched); a dense
+Gemma 4 (E4B was not fetched in time); GLM-5.3-Flash (its Q4_K file is 181 GB, more than the
+machine's 121 GB); more than 8 requests.
 
 DeepSeek V4.1 on Metal batches its decode steps the same way (`Plan::pass_each` of
 `src/metal_ds41.rs`, up to 16 rows): the matvecs over all the rows on the exact multi-token

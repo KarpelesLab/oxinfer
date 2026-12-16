@@ -623,6 +623,33 @@ prompt's passes round differently from decode steps on this model). Qwen3.5-9B w
 measured again with these changes: 27.4 tok/s in all at two, 50.3 at four, every reply and
 every next turn the one alone (7 of 7 and 7 of 7).
 
+### CUDA on a DGX Spark: the families at 1, 2, 4 and 8 requests (December 16)
+
+Through the server, tok/s of all requests together at 1 / 2 / 4 / 8 greedy requests at once
+(the table with each request's rate, first tokens and whether a reply is the request's alone:
+[server.md](server.md#concurrent-requests-on-cuda-the-families-on-a-dgx-spark)):
+
+| | 1 | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| Gemma 3 1B (bf16) | 102.6 | 186.7 | 324.3 | 526.7 |
+| Qwen3.5-0.8B (bf16) | 137.1 | 240.0 | 358.1 | 570.3 |
+| Gemma 4 26B-A4B Q4_0 | 64.0 | 90.2 | 103.4 | 124.6 |
+| Qwen3.6-35B-A3B `quant=q4` | 82.2 | 107.6 | 121.5 | 140.9 |
+| Qwen4-35B-A3B UD-Q4_K_M (51.6 / 69.6 / 96.1 / 114.4 before its steps were graphs) | 55.2 | 80.0 | 108.9 | 123.4 |
+| the same, looped at depth 3 | 31.1 | 47.6 | 64.5 | 74.4 |
+| Inkling-2-Mini, the release (34.0 / 41.1 / 42.2 / 42.0 before) | 33.7 | 51.0 | 67.0 | 78.7 |
+| Inkling-2-Mini UD-IQ3_XXS (44.7 / 60.6 / 65.7 / 65.5 before) | 44.2 | 60.9 | 73.0 | 75.1 |
+| Qwen3.8-27B UD-Q4_K_M, `draft=none` (fast rows, the default there) | 13.4 | 21.1 | 36.2 | 58.5 |
+| the same, `batch_fast=0` (exact rows) | 14.0 | 16.9 | 18.9 | 19.7 |
+
+Every family ran its steps as rows (`OXINFER_BATCH_TRACE=1`: none declined). What changed in
+the kernels that day: [inkling.md](inkling.md#where-a-pass-of-rows-spent-its-time-and-what-changed-december-16)
+(a pass of rows reads a matrix once, its state ops are one launch, an expert is read once for
+the rows that chose it: 178.7 -> 76.2 ms for a step of 8 rows on the release) and
+[qwen4.md](qwen4.md#a-batched-step-per-op-and-as-a-graph-december-16-later) (a decode plan's
+batched step is a CUDA graph and its Gated DeltaNet ops one launch: 60.1 -> 53.4 ms at 8
+rows, 27.0 -> 23.0 at 2). Not run: a discrete card, Qwen3 MoE, a dense Gemma 4, GLM.
+
 ## Comparison with llama.cpp
 
 (Speculative decoding with DSpark drafts against llama.cpp master: see

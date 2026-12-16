@@ -1292,12 +1292,11 @@ chained on the device); plain (`mtp=0,lookup=0,draft=none,gpu_chain=0`) 56.6 (56
   rows, but each row reads its own 8 experts of 256 per layer, one row after the other's in
   the int8 planes' kernels (a grid row per token, which is what keeps a row's bits). Rows
   choosing the same expert still read it once each: grouping them by expert, as the prompt's
-  `gemmix_K` does, is not done for the steps (not measured per op here: the rows' trace gives
-  a step's total only).
-- A batched step is not a CUDA graph: its launches go one by one, which costs a one-token
-  step 2.8 ms (20.6 against 17.8, above) and a step of rows at least that. Not done: a graph
-  would be keyed by the set and order of the rows' sessions, which changes as requests come
-  and go, and recording one costs about a step.
+  `gemmix_K` does, was not done for the steps (measured per op and tried since: it does not
+  pay, [below](#a-batched-step-per-op-and-as-a-graph-december-16-later)).
+- A batched step was not a CUDA graph: its launches went one by one, which costs a one-token
+  step 2.8 ms (20.6 against 17.8, above) and a step of rows at least that. Done since
+  ([below](#a-batched-step-per-op-and-as-a-graph-december-16-later)).
 - With `mtp=1` (not the default) nothing is batched, before or after: the MTP decoder's
   requests take turns, 62 to 70 tok/s in all at 2, 4 and 8 requests with first tokens up to
   19 s late (the trace shows no batched step). That is the server's scheduling of MTP
@@ -1313,6 +1312,93 @@ multi-token plan, without the Spark's in-place recurrent states), Metal, the bf1
 releases, Qwen4-Exp's own checkpoint, images in concurrent requests (a row takes its
 session's image positions as its one-token step does; not exercised), more than 8 requests
 (`max_batch` is 8: a ninth row is a second step).
+
+### A batched step per op, and as a graph (December 16, later)
+
+`OXINFER_CUDA_DECODE_TRACE=2` (`3`: per matvec shape) now times a batched step's ops per kind
+from CUDA events, as it does a one-token step's. UD-Q4_K_M on the same Spark, `rows_bench`,
+the ops of one step in ms (traced steps launch op by op and wait for each):
+
+| | 1 row | 2 | 8 |
+|---|---:|---:|---:|
+| dense matvecs (353 launches) | 17.8 | 14.3 | 25.4 |
+| routed experts (40) | 5.2 | 6.5 | 17.5 |
+| Gated DeltaNet delta rules (30) | 0.8 | 1.0 | 5.1 |
+| attention (10) | 0.5 | 0.6 | 2.3 |
+| norms (336), elementwise (289), GDN convolutions (31), the rest | | | 6.9 |
+
+At 8 rows the dense matvecs by shape: the Gated DeltaNet layers' joined projections (8192 +
+4096 + 32 rows of 2048, 30 launches) 5.9 ms, the routers' and gates' 4.2, the layers' outputs
+(8192 x 256, 81) 4.0, the head 3.6, 2048 x 4096 (40) 3.3. Of the experts' 17.5 ms the gate /
+up pairs with their int8 rows are 8.6 ms and the down sums 5.8 (each measured with the other
+left out).
+
+**What an added row costs is arithmetic, not memory.** A token is 3.2 G weight products (2.2
+G dense, 1.0 G in its 320 experts). One row alone is bound by reading the weights (17.6 ms);
+eight rows run at 0.6 to 0.7 G weight-products a millisecond, the same in the dense sweeps
+(which read the weights once for the rows) and in the experts. So reading a shared expert
+once does not help here. It was tried: `mvxqg_K`, the int8 pairs grouped by expert across the
+rows as `mvxg_K` groups the float ones, each token's bits unchanged. With `rows_bench`'s
+sessions (59% as many distinct experts as slots at 8 rows) the pairs took 9.7 ms against 8.6
+ungrouped; and eight chat requests through the server chose 78% as many experts as they had
+slots (two: 95%), so even a free read would save a fifth of the experts' reads. Not kept.
+
+**What changed.**
+
+- *The step is a CUDA graph* (`CudaPlan::step_rows_impl`, `OXINFER_CUDA_ROWS_GRAPH=0`: its
+  launches one by one): recorded the second time the same rows come on the same device
+  buffers, replayed after. What its launches read of a row is in the plan's arena (the inputs,
+  the positions, the tables of the rows' caches and states, written before the launch) or one
+  of the row's device buffers, which the graph's key holds. The server hands a step its rows
+  in the order the requests asked, which changes from step to step, so the rows go to the
+  step in the order of their sessions' slots and their results back in the caller's: before
+  that no step of 8 requests replayed a graph. Not on the fast GEMM plans (a check may
+  decline their step).
+- *The Gated DeltaNet convolutions and delta rules take all the rows in one launch*
+  (`dgdn_conv_r`, `dgdn_rule_r`: the one-token kernels' bodies over a table of the rows'
+  states; `OXINFER_CUDA_ROWS_FUSED=0`: a launch per row). The delta rules of an 8-row step:
+  5.1 -> 3.8 ms.
+
+`rows_bench`, ms a step (tok/s of all rows):
+
+| | 1 row | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| UD-Q4_K_M, before (both switches off: 27.2 / 37.8 / 59.1) | 17.9 | 27.0 (74.2) | 40.1 (99.9) | 60.1 (133.2) |
+| UD-Q4_K_M, after | 17.6 | **23.0 (87.1)** | **33.8 (118.4)** | **53.4 (149.9)** |
+| sessions of 3000 tokens, after | 18.2 | 24.7 | 36.0 | 67.2 (the best step 59.1) |
+
+A row past the first now costs 5.1 ms, 29% of a step alone (5.7 before): the floor above. The
+3000-token sessions' 8-row mean was 64.7 before the change; why it is not better there was not
+looked into.
+
+Through the server (the harness of [server.md](server.md#concurrent-requests-on-cuda-the-families-on-a-dgx-spark):
+eight prompts, 200 tokens, greedy; tok/s each / in all):
+
+| requests at once | before | after |
+|---:|---:|---:|
+| 1 | 51.6 | 55.2 |
+| 2 | 35.3 / 69.6 | **40.6 / 80.0** |
+| 4 | 24.7 / 96.1 | **28.1 / 108.9** |
+| 8 | 15.1 / 114.4 | **16.2 / 123.4** |
+
+Every reply is the one its request gets alone, before and after. The server's steps (the
+median of `OXINFER_BATCH_TRACE=1`): 24.0 ms at 2 rows, 34.3 at 4, 58.8 at 8 (61.2 before). At
+8 requests the server's step stays 5 ms over `rows_bench`'s: chat requests share fewer
+experts than its sessions, which is no cost in these kernels, so the difference is not
+explained.
+
+**Each row is still its one-token step, bit for bit.** `qwen4_batched_rows_match_one_token_steps`
+now also runs the same four sessions for five steps (their graph recorded at the second,
+replayed after), another set, one-token steps of two of the four, the four again, and every
+other step with the rows in the opposite order: 21 batched steps, 30 graphs recorded over its
+six models. `cuda::tests::ggml_plans_match_single_token_steps` (eight sequences with
+recurrent states for 17 batched steps) passes on the graphs and the fused kernels. On the
+real weights `ROWS_CHECK=1 rows_bench`: 0 of 364 tokens differ at 2, 4 and 8 rows, 0 of 140 at
+2 and 8 rows with sessions of 3000 tokens.
+
+Left: an exact step on the tensor cores (an int8 GEMM whose per-block integer sums and float
+order are the one-token kernel's) is what would take a row's cost under the arithmetic floor;
+the looped model and `:IQ2_S` were not measured again; a discrete card was not run.
 
 ## Images, server
 

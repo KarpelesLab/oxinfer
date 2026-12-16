@@ -954,7 +954,8 @@ the device does not hold, runs the rows one after the other as before, and so do
 as on Metal ([server.md](server.md#concurrent-requests)).
 
 Through `oxinfer serve` on a DGX Spark (GB10; greedy, 200 tokens, streaming clients started
-together, `parallel=8`), tok/s for each request and in all, and a step's time:
+together, `parallel=8`), tok/s for each request and in all, and a step's time, when the rows
+first ran as one pass:
 
 | | 1 | 2 | 4 | 8 |
 | --- | --- | --- | --- | --- |
@@ -966,12 +967,96 @@ together, `parallel=8`), tok/s for each request and in all, and a step's time:
 | its steps, before -> after | 24 ms | 45 -> 34 ms | 90 -> 59 ms | 182 -> 112 ms |
 
 Each of the 8 greedy replies, and of 4 sampled ones (temperature 0.8, their own seeds), is
-the reply its request gets alone, with the rows batched and not. A row added to a pass costs
-21 ms on the release and 13 ms on UD-IQ3_XXS where a pass of one costs 30 and 24: what the
-rows share is the dense projections, and each row still reads its own routed experts, which
-is most of a token's memory traffic on this device (where the rest of a row's time goes was
-not profiled: `OXINFER_INKLING_PROFILE=1` prints at a clean exit of the process, which
-`oxinfer serve` under a signal is not).
+the reply its request gets alone, with the rows batched and not. A row added to a pass cost
+21 ms on the release and 13 ms on UD-IQ3_XXS where a pass of one costs 30 and 24.
+
+##### Where a pass of rows spent its time, and what changed (December 16)
+
+`OXINFER_INKLING_PROFILE=1 inkling2_bench MODEL -b 8` (CUDA events around every launch; the
+release, 8 rows, 179 ms a step) gave, per step:
+
+| | ms |
+| --- | ---: |
+| the layers' projections (`mvm_30`, 104 launches) | 52 |
+| the output projections and the head (`mv_30`) | 38 |
+| the experts' gate / up (`moe_gu_40` 35, `moe_gu_202` 6.5) | 41.5 |
+| the experts' down (`moe_dn_40` 28, `moe_dn_202` 2.9) | 31 |
+| the convolutions (`sconv`, 1152 launches: one per row and ring) | 12.2 |
+| keys and values stored, attention, their vectors (a launch per row each) | 10.4 |
+| mixes, gates, routers, norms | 8.5 |
+
+So half of a step was dense matvecs that ran a grid row per token and read each matrix once
+per token (a pass of several tokens is a prompt's `gemmi_K` from 9 tokens on, and was these
+matvecs below that), 40% the routed experts, and 12% launches per row.
+
+- *Matvecs that read a matrix once for a pass's tokens* (`mvt_K`, `mvmt_K`: windows of 8
+  tokens; a block's values are unpacked once and each token keeps its own lane sums, added
+  in the one-token kernel's order). The projections of an 8-row step: 52 -> 9.8 ms, the
+  output projections and the head 38 -> 8.2.
+- *The ops on a session's state in one launch for all the rows* (`sconv_r`, `kv_store_r`,
+  `attnr_*`: the one-token kernels' bodies over a table of the rows' caches and rings;
+  `OXINFER_INKLING_ROW_TABLES=0`: a launch per row). 22.6 -> 3.4 ms.
+- *A routed expert read once for the tokens of a pass that chose it* (`moe_gut_K`,
+  `moe_dnt_K` over windows of 8 tokens, then `moe_dsum`; `OXINFER_INKLING_EXPERT_GROUPS=0`: a
+  token's experts read for it). For a row to stay its one-token pass, the one-token down
+  kernel now makes the sum the grouped one can make: a dot product per expert, then weight
+  times dot added in slot order with one multiply-add each (it summed the weighted products
+  lane by lane across the experts before). Eight chat requests chose 60% as many experts as
+  their tokens had slots (two requests: 85%).
+
+`inkling2_bench -b 2,4,8` on the same Spark (sessions after 64 random tokens), ms a step:
+
+| | 1 row | 2 | 4 | 8 |
+| --- | ---: | ---: | ---: | ---: |
+| the release, before | 31.1 | 49.5 | 89.9 | 178.7 |
+| shared matvecs | | 36.8 | 55.9 | 94.8 |
+| and the state ops in one launch | | 36.6 | 54.7 | 89.3 |
+| and the experts grouped | 30.0 | **37.1** | **49.8** | **76.2** |
+| UD-IQ3_XXS, shared matvecs only | 23.5 | 31.4 | 51.5 | 98.0 |
+| UD-IQ3_XXS, all three | 23.5 | **31.7** | **47.5** | **83.6** |
+
+Through the server (eight prompts, 200 tokens, greedy, a fresh server per count; tok/s each
+and in all; first-token times after ten other prompts had been read, since the first prompts
+after a load are slow: the first eight took 1.2 to 1.5 s to their first token here, the
+following ones 0.65 s):
+
+| | 1 | 2 | 4 | 8 |
+| --- | --- | --- | --- | --- |
+| the release, before | 34.0 | 20.7 each, 41.1 | 10.9 each, 42.2 | 5.6 each, 42.0 |
+| the release, after | 33.7 | **25.8 each, 51.0** | **17.5 each, 67.0** | **10.9 each, 78.7** |
+| its first tokens, after | 0.45 s | 1.03 to 1.07 s | 1.03 to 1.70 s | 0.97 to 3.62 s |
+| UD-IQ3_XXS, before | 44.7 | 30.4 each, 60.6 | 17.0 each, 65.7 | 8.7 each, 65.5 |
+| UD-IQ3_XXS, after | 44.2 | 30.6 each, 60.9 | **19.0 each, 73.0** | **10.3 each, 75.1** |
+| its first tokens, after | 0.31 s | 0.45 to 0.48 s | 0.97 to 1.62 s | 0.63 to 3.26 s |
+
+All 2, 4 and 8 replies are those each request gets alone, before and after, on both files.
+The first tokens of 4 and 8 requests are late because the prompts are read one after the
+other (a prompt chunk each) before the rows start; that is the server's order, as before.
+
+**Bit for bit.** `INKLING2_BENCH_CHECK=1 inkling2_bench MODEL -b 2,4,8 --exact 2,4,8` (each
+row against a one-token step of a clone of its session; the `--exact` passes against the
+same tokens one at a time): 0 of 42, 84 and 168 rows differ and 0 logits of the passes, on
+the release and on UD-IQ3_XXS; with `OXINFER_INKLING_LANES=0` (the kernels a discrete card
+takes) 0 of 42 and of 168 rows at 2 and 8 rows on both. `inkling::cuda::tests::several_tokens_are_one_token_passes_bit_for_bit` holds
+`mvt_K`, `mvmt_K` and the grouped experts to one token at a time in all 28 weight kinds with
+0, 2 and 4 lane blocks; `tests/cuda_inkling_rows.rs` has two of its eight sessions on the same
+prompt (the same experts with the same input).
+
+**What a row still costs.** 6.5 ms of the release's step at 8 rows and 8.6 of UD-IQ3_XXS's,
+where a pass of one costs 30 and 23.5: a fifth and a third of a step alone, not the small
+fraction a dense model's row costs. Of the release's 76 ms at 8 rows the dense matvecs are
+18 ms (once for the rows), the state ops 3.4, mixes, gates and norms 5 to 6, and the routed
+experts the rest, about 46 ms: 6.1 for the F8 ones (`moe_gut_202` 3.3, `moe_dnt_202` 2.8) and
+the NVFP4 ones what is left (their lines were cut from the profile kept). A row reads the
+experts no other row of its window chose, 60% of its 384 at 8 rows, and those are most of a
+token's bytes (1.7 GB of 5.3). UD-IQ3_XXS gains less from the groups than the release: its
+8-row step is 61.9 ms with `OXINFER_INKLING_LANES=0` against 83.6 with the default 2 lane
+blocks (the release: 72.8 against 76.2), so the lanes that make its one-token step faster
+cost a pass of rows; a session cannot change lanes between passes without changing its
+bits, and this was not taken further.
+
+Not run: a discrete card (`OXINFER_INKLING_LANES=0` on the Spark runs its kernels, not its
+memory), more than 8 requests through the server, LoRA updates beside rows.
 
 #### With LoRA adapters
 
