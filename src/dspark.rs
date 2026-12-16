@@ -4483,8 +4483,18 @@ impl<M: CheckpointTarget> DsparkDecoder<'_, M> {
             } else {
                 d.start.max(dlen.saturating_sub(d.keep + d.slack))
             };
+            // (None to keep, `lo == dlen`: nothing is read, also from the empty rows of a draft
+            // whose keys and values are in `kv`, the GPU plans' caches, which panicked here.)
             let rows = |v: &[Vec<f32>], w: usize| -> Vec<Vec<f32>> {
-                v.iter().map(|c| c[(lo - d.start) * w..(dlen - d.start) * w].to_vec()).collect()
+                v.iter()
+                    .map(|c| {
+                        if lo < dlen {
+                            c[(lo - d.start) * w..(dlen - d.start) * w].to_vec()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect()
             };
             let mark = DraftMark {
                 pos,
