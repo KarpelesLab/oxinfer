@@ -2544,7 +2544,6 @@ impl Engine {
     /// The convolution over a layer's output `x` (`[t, hidden]`) with ring `ring` of the
     /// session's slot, or of each row's in a pass of rows (`slots` as [`Self::attention`]'s).
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn sconv_rows(&self, ar: &Arena, x: u64, slots: &[(&Slot, u32)], rt: Option<u64>, ring: usize, taps: u64, t: usize, norm: f32) {
         let h = self.h;
         if let [(s, _)] = slots {
@@ -4239,7 +4238,7 @@ mod tests {
                         "kind {kind}, lanes {lanes}, interleaved {inter}: the experts of {t} tokens differ from one token at a time"
                     );
                     // (The case the groups are for: experts chosen by several tokens.)
-                    let mut chosen: Vec<i32> = ids.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+                    let mut chosen: Vec<i32> = ids.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect();
                     chosen.sort_unstable();
                     chosen.dedup();
                     assert!(chosen.len() < tk, "no expert shared by two tokens");
