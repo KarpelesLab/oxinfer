@@ -595,9 +595,11 @@ together: UD-Q4_K_M 54 / 55 / 47 / 45 before, 57 / 67 / 93 / 112 after; `:IQ2_S`
 after ([the measurements](qwen4.md#concurrent-requests-on-cuda-december-16)). Not batched: Qwen4
 on Metal (its `step_rows` declines a plan with QSA's ops) and on the CPU, LookAtMyQuant packs
 (one-token plans of their own) and sessions past 262144 positions. With `mtp=1` (not the
-default for Qwen4) nothing is batched, before or after: the requests of its MTP decoder take
-turns (no batched step in `OXINFER_BATCH_TRACE`; 62 to 70 tok/s in all at 2, 4 and 8 requests,
-a late request's first token after 8 to 19 s).
+default for Qwen4) the requests of its MTP decoder took turns (no batched step in
+`OXINFER_BATCH_TRACE`; 62 to 70 tok/s in all at 2, 4 and 8 requests, a late request's first
+token after 8 to 19 s); since its rounds hand over to plain batched steps beside other
+requests, 8 requests get 128 to 130 tok/s in all
+([the measurements](performance.md#qwen4-sessions-go-back-to-checkpoints-december-17)).
 
 #### Concurrent requests on CUDA: the families on a DGX Spark
 
