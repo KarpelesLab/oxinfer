@@ -419,10 +419,11 @@ __device__ __forceinline__ float2 rowdot2(const W& w, const u8* ra, const u8* rb
 // tokens, `nt` of them in all): a row of the weights is loaded and unpacked once for the
 // window's tokens, where a grid row per token read the matrix once per token. Each token's sums
 // are made as the one-token kernels make them (the same loops per token, the same values bit for
-// bit: `rowdot`'s here, `blockdots`' in `blockdots_t`).
+// bit: `rowdot`'s here, `blockdots`' in `blockdots_t`). The tokens of a window: those with bit g
+// of `on` set, token g's input at `xp[g]`.
 #define MVT 8
 template <int K>
-__device__ __forceinline__ void rowdot_t(const W& w, const u8* row, const float* s, u32 r, const float* x, u32 xs, u32 nt, u32 nb, u32 lane,
+__device__ __forceinline__ void rowdot_t(const W& w, const u8* row, const float* s, u32 r, const float* const* xp, u32 on, u32 nb, u32 lane,
                                          float* acc) {
 #pragma unroll
     for (int g = 0; g < MVT; g++) acc[g] = 0.f;
@@ -433,8 +434,8 @@ __device__ __forceinline__ void rowdot_t(const W& w, const u8* row, const float*
         for (int i = 0; i < 4; i++) v[i] = dq<K>(row, b + 4 * i, j);
 #pragma unroll
         for (int g = 0; g < MVT; g++) {
-            if ((u32)g < nt) {
-                const float* xt = x + (u64)g * xs;
+            if ((on >> g) & 1u) {
+                const float* xt = xp[g];
                 float4 xv[4];
 #pragma unroll
                 for (int i = 0; i < 4; i++) xv[i] = *(const float4*)(xt + 32 * (b + 4 * i) + 4 * j);
@@ -451,8 +452,8 @@ __device__ __forceinline__ void rowdot_t(const W& w, const u8* row, const float*
         float4 v = dq<K>(row, b, j);
 #pragma unroll
         for (int g = 0; g < MVT; g++) {
-            if ((u32)g < nt) {
-                float4 xv = *(const float4*)(x + (u64)g * xs + 32 * b + 4 * j);
+            if ((on >> g) & 1u) {
+                float4 xv = *(const float4*)(xp[g] + 32 * b + 4 * j);
                 float p = v.x * xv.x + v.y * xv.y + v.z * xv.z + v.w * xv.w;
                 if constexpr (BLOCK_SCALED(K)) p *= BSC(s, (r / w.sr) * w.ncb + (32 * b) / w.sc);
                 acc[g] += p;
@@ -461,13 +462,12 @@ __device__ __forceinline__ void rowdot_t(const W& w, const u8* row, const float*
     }
 #pragma unroll
     for (int g = 0; g < MVT; g++)
-        if ((u32)g < nt) acc[g] = warp_sum(acc[g]);
+        if ((on >> g) & 1u) acc[g] = warp_sum(acc[g]);
 }
 
-// `rowdot2` over the window's tokens: a1[g], a2[g] for token g (x rows `xs` apart), the tokens
-// with `on` bit g set.
+// `rowdot2` over the window's tokens: a1[g], a2[g] for token g.
 template <int K>
-__device__ __forceinline__ void rowdot2_t(const W& w, const u8* ra, const u8* rb2, const float* s, u32 r1, u32 r2, const float* x, u32 xs, u32 on,
+__device__ __forceinline__ void rowdot2_t(const W& w, const u8* ra, const u8* rb2, const float* s, u32 r1, u32 r2, const float* const* xp, u32 on,
                                           u32 nb, u32 lane, float* a1, float* a2) {
 #pragma unroll
     for (int g = 0; g < MVT; g++) a1[g] = a2[g] = 0.f;
@@ -482,7 +482,7 @@ __device__ __forceinline__ void rowdot2_t(const W& w, const u8* ra, const u8* rb
 #pragma unroll
         for (int g = 0; g < MVT; g++) {
             if ((on >> g) & 1u) {
-                const float* xt = x + (u64)g * xs;
+                const float* xt = xp[g];
                 float4 xv[2];
 #pragma unroll
                 for (int i = 0; i < 2; i++) xv[i] = *(const float4*)(xt + 32 * (b + 4 * i) + 4 * j);
@@ -505,7 +505,7 @@ __device__ __forceinline__ void rowdot2_t(const W& w, const u8* ra, const u8* rb
 #pragma unroll
         for (int g = 0; g < MVT; g++) {
             if ((on >> g) & 1u) {
-                float4 xv = *(const float4*)(x + (u64)g * xs + 32 * b + 4 * j);
+                float4 xv = *(const float4*)(xp[g] + 32 * b + 4 * j);
                 float p1 = v1.x * xv.x + v1.y * xv.y + v1.z * xv.z + v1.w * xv.w;
                 float p2 = v2.x * xv.x + v2.y * xv.y + v2.z * xv.z + v2.w * xv.w;
                 if constexpr (BLOCK_SCALED(K)) {
@@ -617,10 +617,10 @@ __device__ __forceinline__ void mv_lanes(const W& w, const float* x, float* y, u
         }
     }
 }
-// `blockdots` over a window's tokens (those with `on` bit g set; x rows `xs` apart): each block of
-// the N rows is unpacked once, then summed against each token's block as `blockdots` sums it.
+// `blockdots` over a window's tokens: each block of the N rows is unpacked once, then summed
+// against each token's block as `blockdots` sums it.
 template <int K, int N>
-__device__ __forceinline__ void blockdots_t(const W& w, const u8* const* rows, const float* s, const u32* ri, const float* x, u32 xs, u32 on, u32 nb,
+__device__ __forceinline__ void blockdots_t(const W& w, const u8* const* rows, const float* s, const u32* ri, const float* const* xp, u32 on, u32 nb,
                                             u32 lane, u32 rot, float (*acc)[N]) {
     for (u32 b = (lane + 32u - rot) & 31u; b < nb; b += 32) {
         float4 v[N][8];
@@ -635,7 +635,7 @@ __device__ __forceinline__ void blockdots_t(const W& w, const u8* const* rows, c
 #pragma unroll
         for (int g = 0; g < MVT; g++) {
             if ((on >> g) & 1u) {
-                const float* xt = x + (u64)g * xs;
+                const float* xt = xp[g];
                 float4 xv[8];
 #pragma unroll
                 for (int j = 0; j < 8; j++) xv[j] = *(const float4*)(xt + 32 * b + 4 * j);
@@ -669,6 +669,9 @@ template <int K>
 __device__ __forceinline__ void mv_lanes_t(const W& w, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 nt, u32 mode, u32 r0,
                                            u32 lane) {
     u32 nb = n_in / 32, G = lb_groups(nb), extra = nb & 31u, on = (1u << nt) - 1u;
+    const float* xp[MVT];
+#pragma unroll
+    for (int tk = 0; tk < MVT; tk++) xp[tk] = x + (u64)tk * xs;
     for (u32 g = 0; g < G; g++) {
         u32 rg = r0 + g * LANE_BLOCKS;
         if (rg >= n_out) return;
@@ -682,7 +685,7 @@ __device__ __forceinline__ void mv_lanes_t(const W& w, const float* x, float* y,
 #pragma unroll
             for (int tk = 0; tk < MVT; tk++) acc[tk][i] = 0.f;
         }
-        blockdots_t<K, LANE_BLOCKS>(w, rows, w.s, ri, x, xs, on, nb, lane, (g * extra) & 31u, acc);
+        blockdots_t<K, LANE_BLOCKS>(w, rows, w.s, ri, xp, on, nb, lane, (g * extra) & 31u, acc);
 #pragma unroll
         for (int tk = 0; tk < MVT; tk++) {
             if ((u32)tk < nt) {
@@ -956,7 +959,10 @@ __device__ __forceinline__ void mvt_body(const W& w, const float* x, float* y, u
     u32 r = blockIdx.x * (blockDim.x >> 5) + warp;
     if (r >= n_out) return;
     float acc[MVT];
-    rowdot_t<K>(w, w.q + (u64)r * w.rb, w.s, r, x, xs, n, n_in / 32, lane, acc);
+    const float* xp[MVT];
+#pragma unroll
+    for (int g = 0; g < MVT; g++) xp[g] = x + (u64)g * xs;
+    rowdot_t<K>(w, w.q + (u64)r * w.rb, w.s, r, xp, (1u << n) - 1u, n_in / 32, lane, acc);
     if (lane == 0) {
 #pragma unroll
         for (int g = 0; g < MVT; g++) {
@@ -1186,7 +1192,10 @@ __device__ __forceinline__ void mvmt_body(const MvJobs& p, u32 nt) {
     u32 r = (blockIdx.x - J.b0) * 8 + warp;
     if (r >= J.n_out) return;
     float acc[MVT];
-    rowdot_t<K>(J.w, J.w.q + (u64)r * J.w.rb, J.w.s, r, x, p.xs, n, p.n_in / 32, lane, acc);
+    const float* xp[MVT];
+#pragma unroll
+    for (int g = 0; g < MVT; g++) xp[g] = x + (u64)g * p.xs;
+    rowdot_t<K>(J.w, J.w.q + (u64)r * J.w.rb, J.w.s, r, xp, (1u << n) - 1u, p.n_in / 32, lane, acc);
     if (lane == 0) {
 #pragma unroll
         for (int g = 0; g < MVT; g++)
@@ -1258,8 +1267,18 @@ __device__ __forceinline__ void moe_gu_body(const W& w, const int* ids, const fl
     if (lane == 0) mid[(u64)slot * mi + jr] = situ(gu.x * f, gu.y * f, beta, lbeta);
 }
 
+// The weight of a chosen expert's down rows in its token's sum: the routing weight times the
+// matrix's factors.
+__device__ __forceinline__ float dn_wf(const W& w, const float* wts, u32 slot, u32 e) {
+    return __fmul_rn(__fmul_rn(wts[slot], w.f), w.ef ? w.ef[e] : 1.f);
+}
+// Most experts a token (`moe_dn_K`'s shared sums).
+#define MOE_K_MAX 32
 // MoE down for the chosen experts, summed with their weights: grid (h / 2, tokens); a block's
-// 8 warps take 2 rows, 4 warps per row each with every 4th expert, summed in a fixed order.
+// 8 warps take 2 rows, 4 warps per row each with every 4th expert. A row's sum: each expert's
+// dot product (a warp's sum), then weight times dot added in slot order, one multiply-add each
+// (`__fmaf_rn`: the order and the rounding `moe_dsum` reproduces for a pass's rows grouped by
+// expert, whatever the compiler does with the rest).
 template <int K>
 __device__ __forceinline__ void moe_dn_body(const W& w, const int* ids, const float* wts, const float* mid, float* y, u32 h, u32 mi, u32 k, u32 ys) {
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1282,7 +1301,7 @@ __device__ __forceinline__ void moe_dn_body(const W& w, const int* ids, const fl
         for (u32 sl = 0; sl < k; sl++) {
             u32 slot = tok * k + sl, e = ids[slot];
             const float* s = w.s ? w.s + (u64)e * w.ss : w.s;
-            float f = wts[slot] * w.f * (w.ef ? w.ef[e] : 1.f);
+            float f = dn_wf(w, wts, slot, e);
             float acc[LANE_BLOCKS];
 #pragma unroll
             for (int i = 0; i < LANE_BLOCKS; i++) {
@@ -1291,35 +1310,190 @@ __device__ __forceinline__ void moe_dn_body(const W& w, const int* ids, const fl
             }
             blockdots<K, LANE_BLOCKS>(w, rows, s, ri, mid + (u64)slot * mi, nb, lane, (sl * extra) & 31u, acc);
 #pragma unroll
-            for (int i = 0; i < LANE_BLOCKS; i++) tot[i] += f * acc[i];
+            for (int i = 0; i < LANE_BLOCKS; i++) tot[i] = __fmaf_rn(f, warp_sum(acc[i]), tot[i]);
         }
 #pragma unroll
         for (int i = 0; i < LANE_BLOCKS; i++) {
-            float v = warp_sum(tot[i]);
-            if (lane == 0 && r0 + i < h) y[(u64)tok * ys + r0 + i] = v;
+            if (lane == 0 && r0 + i < h) y[(u64)tok * ys + r0 + i] = tot[i];
         }
         return;
     }
 #endif
-    __shared__ float part[8];
+    __shared__ float part[2][MOE_K_MAX];
     u32 r = blockIdx.x * 2 + (warp >> 2), q = warp & 3;
-    float acc = 0.f;
     if (r < h) {
         for (u32 sl = q; sl < k; sl += 4) {
             u32 slot = tok * k + sl, e = ids[slot];
             const float* s = w.s ? w.s + (u64)e * w.ss : w.s;
-            float f = w.f * (w.ef ? w.ef[e] : 1.f);
-            acc += wts[slot] * f * rowdot<K>(w, w.q + (u64)e * w.es + (u64)r * w.rb, s, r, mid + (u64)slot * mi, mi / 32, lane);
+            float d = rowdot<K>(w, w.q + (u64)e * w.es + (u64)r * w.rb, s, r, mid + (u64)slot * mi, mi / 32, lane);
+            if (lane == 0) part[warp >> 2][sl] = d;
         }
     }
-    if (lane == 0) part[warp] = acc;
     __syncthreads();
     if (threadIdx.x < 2) {
         u32 rr = blockIdx.x * 2 + threadIdx.x;
         if (rr < h) {
-            const float* pp = part + 4 * threadIdx.x;
-            y[(u64)tok * ys + rr] = (pp[0] + pp[1]) + (pp[2] + pp[3]);
+            float tot = 0.f;
+            for (u32 sl = 0; sl < k; sl++) tot = __fmaf_rn(dn_wf(w, wts, tok * k + sl, ids[tok * k + sl]), part[threadIdx.x][sl], tot);
+            y[(u64)tok * ys + rr] = tot;
         }
+    }
+}
+
+// ---- The routed experts of a pass of several tokens grouped by expert (`moe_gut_K`, `moe_dnt_K`
+// and `moe_dsum`; grids as `moe_gu_K`'s and (rows, tokens * k)): the tokens in windows of MVT; in a
+// window the first token that chose an expert reads each of its rows once for every token of the
+// window that chose it, and the others' blocks return. Each token's values are made as
+// `moe_gu_K` and `moe_dn_K` make them, bit for bit.
+// Most experts a token here (the ballots below take MVT of them).
+#define MOE_GK 16
+// The window's choices of expert e, found by the warp at once: false when a token of the window
+// before `tok` chose it (that token's block takes this one's rows), else `on`, the window's
+// tokens that chose it, and for each its slot of e.
+__device__ __forceinline__ bool moe_group(const int* ids, u32 k, u32 e, u32 w0, u32 tok, u32 w1, u32 lane, u32* slot, u32* on) {
+    u32 n = (w1 - w0) * k, bits[4];
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+        u32 idx = 32 * q + lane;
+        bool m = idx < n && (u32)ids[(u64)w0 * k + idx] == e;
+        bits[q] = __ballot_sync(0xffffffffu, m);
+    }
+    // The bits of window entries [a, a + k).
+    auto at = [&](u32 a) -> u32 {
+        u32 q = a >> 5, o = a & 31;
+        u64 v = (u64)bits[q & 3] | (q + 1 < 4 ? (u64)bits[(q + 1) & 3] << 32 : 0ull);
+        return (u32)(v >> o) & ((1u << k) - 1u);
+    };
+    for (u32 g = 0; g < tok - w0; g++)
+        if (at(g * k)) return false;
+    u32 mask = 0;
+#pragma unroll
+    for (int g = 0; g < MVT; g++) {
+        u32 m = (w0 + g >= tok && w0 + g < w1) ? at(g * k) : 0u;
+        slot[g] = m ? __ffs(m) - 1 : 0u;
+        if (m) mask |= 1u << g;
+    }
+    *on = mask;
+    return true;
+}
+template <int K>
+__device__ __forceinline__ void moe_gut_body(const W& w, const int* ids, const float* x, float* mid, u32 n_in, u32 mi, u32 k, u32 xs, u32 inter,
+                                             float beta, float lbeta, u32 nt) {
+    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    u32 slot = blockIdx.y, tok = slot / k;
+    u32 w0 = tok - tok % MVT, w1 = min(w0 + (u32)MVT, nt);
+    u32 e = ids[slot];
+    u32 sl[MVT], on;
+    if (!moe_group(ids, k, e, w0, tok, w1, lane, sl, &on)) return;
+    const u8* base = w.q + (u64)e * w.es;
+    const float* s = w.s ? w.s + (u64)e * w.ss : w.s;
+    float f = w.f * (w.ef ? w.ef[e] : 1.f);
+    const float* xp[MVT];
+#pragma unroll
+    for (int g = 0; g < MVT; g++) xp[g] = x + (u64)(w0 + g) * xs;
+#ifdef LANE_BLOCKS
+    if constexpr (lb_ok<K>()) {
+        const int P = LANE_BLOCKS / 2 > 0 ? LANE_BLOCKS / 2 : 1;
+        u32 nb = n_in / 32, G = lb_groups(nb), extra = nb & 31u;
+        u32 j0 = (blockIdx.x * 8 + warp) * G * P;
+        for (u32 g = 0; g < G; g++) {
+            u32 jg = j0 + g * P;
+            if (jg >= mi) return;
+            const u8* rows[2 * P];
+            u32 ri[2 * P];
+            float acc[MVT][2 * P];
+#pragma unroll
+            for (int i = 0; i < P; i++) {
+                u32 jr = min(jg + i, mi - 1);
+                ri[2 * i] = inter ? 2 * jr : jr;
+                ri[2 * i + 1] = inter ? 2 * jr + 1 : mi + jr;
+                rows[2 * i] = base + (u64)ri[2 * i] * w.rb;
+                rows[2 * i + 1] = base + (u64)ri[2 * i + 1] * w.rb;
+#pragma unroll
+                for (int tk = 0; tk < MVT; tk++) acc[tk][2 * i] = acc[tk][2 * i + 1] = 0.f;
+            }
+            blockdots_t<K, 2 * P>(w, rows, s, ri, xp, on, nb, lane, (g * extra) & 31u, acc);
+#pragma unroll
+            for (int tk = 0; tk < MVT; tk++) {
+                if ((on >> tk) & 1u) {
+#pragma unroll
+                    for (int i = 0; i < P; i++) {
+                        float gs = warp_sum(acc[tk][2 * i]) * f, us = warp_sum(acc[tk][2 * i + 1]) * f;
+                        if (lane == 0 && jg + i < mi) mid[(u64)((w0 + tk) * k + sl[tk]) * mi + jg + i] = situ(gs, us, beta, lbeta);
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
+    u32 jr = blockIdx.x * 8 + warp;
+    if (jr >= mi) return;
+    u32 rg = inter ? 2 * jr : jr, ru = inter ? 2 * jr + 1 : mi + jr;
+    float a1[MVT], a2[MVT];
+    rowdot2_t<K>(w, base + (u64)rg * w.rb, base + (u64)ru * w.rb, s, rg, ru, xp, on, n_in / 32, lane, a1, a2);
+    if (lane == 0) {
+#pragma unroll
+        for (int tk = 0; tk < MVT; tk++)
+            if ((on >> tk) & 1u) mid[(u64)((w0 + tk) * k + sl[tk]) * mi + jr] = situ(a1[tk] * f, a2[tk] * f, beta, lbeta);
+    }
+}
+// The down rows' dot products: d[slot][r] = down_e[r] . mid[slot], what `moe_dn_K` sums for
+// the slot's token (`moe_dsum` sums them). Grid (h / (8 x the rows a warp takes), tokens * k).
+template <int K>
+__device__ __forceinline__ void moe_dnt_body(const W& w, const int* ids, const float* mid, float* d, u32 h, u32 mi, u32 k, u32 nt) {
+    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    u32 slot = blockIdx.y, tok = slot / k;
+    u32 w0 = tok - tok % MVT, w1 = min(w0 + (u32)MVT, nt);
+    u32 e = ids[slot];
+    u32 sl[MVT], on;
+    if (!moe_group(ids, k, e, w0, tok, w1, lane, sl, &on)) return;
+    const float* s = w.s ? w.s + (u64)e * w.ss : w.s;
+    const float* xp[MVT];
+#pragma unroll
+    for (int g = 0; g < MVT; g++) xp[g] = mid + (u64)((w0 + g) * k + sl[g]) * mi;
+#ifdef LANE_BLOCKS
+    if constexpr (lb_ok<K>()) {
+        // `moe_dn_K` starts the lanes of a token's slot `sl` (sl nb) mod 32 blocks round: the
+        // lanes here walk the blocks of this block's slot, and another token's sums, made
+        // (its start - this start) lanes away, are turned to its own lanes before they are added.
+        u32 nb = mi / 32, extra = nb & 31u;
+        u32 r0 = (blockIdx.x * 8 + warp) * LANE_BLOCKS;
+        if (r0 >= h) return;
+        const u8* rows[LANE_BLOCKS];
+        u32 ri[LANE_BLOCKS];
+        float acc[MVT][LANE_BLOCKS];
+        u32 rot = ((slot % k) * extra) & 31u;
+#pragma unroll
+        for (int i = 0; i < LANE_BLOCKS; i++) {
+            ri[i] = min(r0 + i, h - 1);
+            rows[i] = w.q + (u64)e * w.es + (u64)ri[i] * w.rb;
+#pragma unroll
+            for (int tk = 0; tk < MVT; tk++) acc[tk][i] = 0.f;
+        }
+        blockdots_t<K, LANE_BLOCKS>(w, rows, s, ri, xp, on, nb, lane, rot, acc);
+#pragma unroll
+        for (int tk = 0; tk < MVT; tk++) {
+            if ((on >> tk) & 1u) {
+                u32 delta = ((sl[tk] * extra) - rot) & 31u;
+#pragma unroll
+                for (int i = 0; i < LANE_BLOCKS; i++) {
+                    float v = warp_sum(__shfl_sync(0xffffffffu, acc[tk][i], (lane - delta) & 31u));
+                    if (lane == 0 && r0 + i < h) d[(u64)((w0 + tk) * k + sl[tk]) * h + r0 + i] = v;
+                }
+            }
+        }
+        return;
+    }
+#endif
+    u32 r = blockIdx.x * 8 + warp;
+    if (r >= h) return;
+    float acc[MVT];
+    rowdot_t<K>(w, w.q + (u64)e * w.es + (u64)r * w.rb, s, r, xp, on, mi / 32, lane, acc);
+    if (lane == 0) {
+#pragma unroll
+        for (int tk = 0; tk < MVT; tk++)
+            if ((on >> tk) & 1u) d[(u64)((w0 + tk) * k + sl[tk]) * h + r] = acc[tk];
     }
 }
 
@@ -3653,6 +3827,14 @@ extern "C" __global__ void __launch_bounds__(256) gemmhk_fix(GemmH p, const floa
         mvt_body<K>(w, x, y, n_in, n_out, xs, ys, mode, nt);                                                                               \
     }                                                                                                                                      \
     extern "C" __global__ void __launch_bounds__(256) mvmt_##K(MvJobs p, u32 nt) { mvmt_body<K>(p, nt); }                                 \
+    extern "C" __global__ void __launch_bounds__(256) moe_gut_##K(W w, const int* ids, const float* x, float* mid, u32 n_in, u32 mi, u32 k, \
+                                                                  u32 xs, u32 inter, float beta, float lbeta, u32 nt) {                    \
+        moe_gut_body<K>(w, ids, x, mid, n_in, mi, k, xs, inter, beta, lbeta, nt);                                                          \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256)                                                                                      \
+        moe_dnt_##K(W w, const int* ids, const float* mid, float* d, u32 h, u32 mi, u32 k, u32 nt) {                                       \
+        moe_dnt_body<K>(w, ids, mid, d, h, mi, k, nt);                                                                                     \
+    }                                                                                                                                      \
     extern "C" __global__ void __launch_bounds__(256)                                                                                      \
         gate_down_##K(W w, const float* x, const float* m, float* d, u32 h, u32 r, float eps) {                                            \
         gate_down_body<K>(w, x, m, d, h, r, eps);                                                                                          \
@@ -4574,6 +4756,20 @@ extern "C" __global__ void moe_combine(const float* d, const int* inv, float* y,
 }
 
 // logits[tok][0..u] = cap tanh(l / cap), compacted from rows of v.
+// A pass's rows after `moe_dnt_K`: y[tok][r] = the sum over the token's slots, in their order,
+// of weight times d[slot][r], as `moe_dn_K` adds them.
+extern "C" __global__ void moe_dsum(W w, const int* ids, const float* wts, const float* d, float* y, u32 h, u32 k, u32 t, u32 ys) {
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= t * h) return;
+    u32 tok = i / h, r = i % h;
+    float tot = 0.f;
+    for (u32 sl = 0; sl < k; sl++) {
+        u32 slot = tok * k + sl;
+        tot = __fmaf_rn(dn_wf(w, wts, slot, ids[slot]), d[(u64)slot * h + r], tot);
+    }
+    y[(u64)tok * ys + r] = tot;
+}
+
 extern "C" __global__ void softcap_k(const float* l, float* out, u32 v, u32 u, u32 t, float cap) {
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (u64)t * u) return;

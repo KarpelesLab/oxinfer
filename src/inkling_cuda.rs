@@ -133,6 +133,10 @@ const MV_T: usize = 16;
 /// Tokens a launch of the matvec kernels over several tokens takes in one sweep of a matrix
 /// (`MVT` in `inkling_cuda.cu`).
 const MVT: usize = 8;
+/// Most experts a token for the kernels that group a pass's tokens by expert (`MOE_GK`), and
+/// for the one-token down kernel (`MOE_K_MAX`).
+const MOE_GK: usize = 16;
+const MOE_K_MAX: usize = 32;
 /// Most tokens of one device pass (longer calls run in chunks).
 const CHUNK: usize = 1024;
 /// Key splits of a decode step's attention: full and sliding layers.
@@ -191,10 +195,14 @@ struct Dw {
     /// 8 of them (`mvt_*`, `mvmt_*`).
     mvt: F,
     mvmt: F,
+    /// `gu` and `dn` over a pass of 2 to [`MV_T`] tokens grouped by expert (`moe_gut_*`,
+    /// `moe_dnt_*`).
+    gut: F,
+    dnt: F,
 }
 
 /// Kernels per weight kind ([`Dw`]'s).
-const NKF: usize = 11;
+const NKF: usize = 13;
 
 impl Dw {
     /// The prefill GEMM: by default the activations split into pairs of halves and the weights'
@@ -1141,7 +1149,8 @@ fn lb_groups(nb: usize) -> usize {
     }
 }
 
-const FIXED: [&str; 55] = [
+const FIXED: [&str; 56] = [
+    "moe_dsum",
     "sconv_r",
     "kv_store_r",
     "attnr_f32_1",
@@ -1276,6 +1285,10 @@ impl Engine {
                 return None;
             }
         }
+        if c.num_experts_per_tok > MOE_K_MAX {
+            debug("more experts a token than the kernels take");
+            return None;
+        }
         for l in &lins {
             let Some(hw) = host_w(l, 1) else {
                 debug("a weight kind without a kernel or a folded weight");
@@ -1402,6 +1415,8 @@ impl Engine {
                     get(&format!("gate_down_t_{k}"))?,
                     get(&format!("mvt_{k}"))?,
                     get(&format!("mvmt_{k}"))?,
+                    get(&format!("moe_gut_{k}"))?,
+                    get(&format!("moe_dnt_{k}"))?,
                 ],
             );
         }
@@ -1443,6 +1458,8 @@ impl Engine {
                 gemmi: null,
                 mvt: null,
                 mvmt: null,
+                gut: null,
+                dnt: null,
             },
             final_norm: 0,
             final_query: 0,
@@ -1835,6 +1852,8 @@ impl Engine {
             gdown_t: f[8],
             mvt: f[9],
             mvmt: f[10],
+            gut: f[11],
+            dnt: f[12],
         })
     }
 
@@ -1865,6 +1884,8 @@ impl Engine {
             gdown_t: f[8],
             mvt: f[9],
             mvmt: f[10],
+            gut: f[11],
+            dnt: f[12],
         })
     }
 
@@ -2119,7 +2140,9 @@ impl Engine {
                             "gemmi",
                             "gate_down_t",
                             "mvt",
-                            "mvmt"
+                            "mvmt",
+                            "moe_gut",
+                            "moe_dnt"
                         ][i]
                     );
                 }
@@ -2815,6 +2838,47 @@ impl Engine {
                 0 => 2,
                 n => 8 * n,
             };
+            if t > 1 && k <= MOE_GK && expert_groups() {
+                // A pass of several tokens: the tokens that chose an expert read it once
+                // (`moe_gut_K`, `moe_dnt_K`), then each token's sum over its slots.
+                self.go(
+                    gu.gut,
+                    (ceil(mi, gu_rows), (t * k) as u32, 1),
+                    256,
+                    &mut args![
+                        gu.a,
+                        ar.ids,
+                        x,
+                        ar.mid,
+                        h as u32,
+                        mi as u32,
+                        k as u32,
+                        h as u32,
+                        inter as u32,
+                        self.beta,
+                        self.lbeta,
+                        t as u32
+                    ],
+                );
+                let dnt_rows = match self.lanes_of(dn.kind) {
+                    0 => 8,
+                    n => 8 * n,
+                };
+                self.go(
+                    dn.dnt,
+                    (ceil(h, dnt_rows), (t * k) as u32, 1),
+                    256,
+                    &mut args![dn.a, ar.ids, ar.mid, ar.dmoe, h as u32, mi as u32, k as u32, t as u32],
+                );
+                let tot = (t * h) as u32;
+                self.go(
+                    self.f("moe_dsum"),
+                    (tot.div_ceil(256), 1, 1),
+                    256,
+                    &mut args![dn.a, ar.ids, ar.wts, ar.dmoe, y, h as u32, k as u32, t as u32, h as u32],
+                );
+                return;
+            }
             self.go(
                 gu.gu,
                 (ceil(mi, gu_rows), (t * k) as u32, 1),
@@ -3698,6 +3762,13 @@ fn rows_on() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_INKLING_ROWS").map_or(true, |v| v != "0"))
 }
 
+/// The routed experts of a pass of several tokens grouped by expert, each read once for the
+/// tokens that chose it (`OXINFER_INKLING_EXPERT_GROUPS=0`: once per token, as before).
+fn expert_groups() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_INKLING_EXPERT_GROUPS").map_or(true, |v| v != "0"))
+}
+
 /// The ops on the sessions' state of a pass of rows as one launch for all the rows, their
 /// buffers from a table (`OXINFER_INKLING_ROW_TABLES=0`: a launch per row, as before).
 fn row_tables() -> bool {
@@ -4069,6 +4140,109 @@ mod tests {
                             "{name}, {n_in} values, {t} rows, row {r} token {tok}: {got} against {s} (magnitude {mag})"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// A pass of several tokens on the decode kernels computes each token as a pass of its own,
+    /// bit for bit (what keeps a batched row its session's one-token step, and a speculative
+    /// verification exact): the matvecs that read a matrix once for a window of 8 tokens
+    /// (`mvt_K`, `mvmt_K`) and the routed experts grouped by expert (`moe_gut_K`, `moe_dnt_K`,
+    /// `moe_dsum`), in every weight kind, with a lane per 4 values and per block. 11 tokens (two
+    /// windows); for the experts 12 experts and 4 a token, so that most are chosen by several
+    /// tokens at different slots, and two tokens with the same input.
+    #[test]
+    fn several_tokens_are_one_token_passes_bit_for_bit() {
+        let Some(be) = backend() else { return };
+        let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        let t = 11usize;
+        for (lanes, n_in, h, mi) in [(0usize, 512usize, 256usize, 256usize), (2, 2304, 256, 1280), (4, 1152, 1280, 256)] {
+            let mut e = Engine::bare_with(be, &KINDS, lanes).unwrap();
+            let kf = e.kfuncs.clone();
+            let mut seed = 5u64;
+            // The matvecs.
+            for &k in &KINDS {
+                let n_in = GgmlType::from_id(k).map_or(n_in, |g| n_in.next_multiple_of(g.block_size()));
+                let (n0, n1) = (70usize, 37usize);
+                let (l0, l1) = (random_lin(k, n0, n_in, &mut seed), random_lin(k, n1, n_in, &mut seed));
+                let (d0, d1) = (e.up_lins(&[&l0], n0, n_in, &kf).unwrap(), e.up_lins(&[&l1], n1, n_in, &kf).unwrap());
+                let x = rnds(t * n_in, &mut seed, 1.0);
+                let y0 = rnds(t * n0, &mut seed, 1.0);
+                let px = e.upf(&x).unwrap();
+                let at = |p: u64, tok: usize, stride: usize| p + (tok * stride * 4) as u64;
+                for add in [false, true] {
+                    let (pa, pb) = (e.upf(&y0).unwrap(), e.upf(&y0).unwrap());
+                    e.lin(&d0, px, pa, t, n_in, n0, add);
+                    for tok in 0..t {
+                        e.lin(&d0, at(px, tok, n_in), at(pb, tok, n0), 1, n_in, n0, add);
+                    }
+                    assert!(
+                        bits(&down(&e, pa, t * n0)) == bits(&down(&e, pb, t * n0)),
+                        "kind {k}, lanes {lanes}, add {add}: a matvec over {t} tokens differs from one token at a time"
+                    );
+                }
+                let (pa0, pa1, pb0, pb1) = (zeros(&e, t * n0), zeros(&e, t * n1), zeros(&e, t * n0), zeros(&e, t * n1));
+                e.lin_many(&[(&d0, pa0, n0), (&d1, pa1, n1)], px, n_in, t);
+                for tok in 0..t {
+                    e.lin_many(
+                        &[(&d0, at(pb0, tok, n0), n0), (&d1, at(pb1, tok, n1), n1)],
+                        at(px, tok, n_in),
+                        n_in,
+                        1,
+                    );
+                }
+                assert!(
+                    bits(&down(&e, pa0, t * n0)) == bits(&down(&e, pb0, t * n0))
+                        && bits(&down(&e, pa1, t * n1)) == bits(&down(&e, pb1, t * n1)),
+                    "kind {k}, lanes {lanes}: matvecs of one launch over {t} tokens differ from one token at a time"
+                );
+            }
+            // The routed experts.
+            let (ne, k) = (12usize, 4usize);
+            (e.h, e.mi, e.ne, e.k_top, e.route_scale, e.beta, e.lbeta) = (h, mi, ne, k, 2.5, 0.8, 1.5);
+            let mut ar = Engine::empty_arena();
+            let tk = t * k;
+            ar.logits = zeros(&e, t * ne);
+            ar.ids = zeros(&e, tk);
+            ar.wts = zeros(&e, tk);
+            ar.mid = zeros(&e, tk * mi);
+            ar.dmoe = zeros(&e, tk * h);
+            let router = rnds(ne * h, &mut seed, 0.2);
+            let bias = rnds(ne, &mut seed, 0.05);
+            let r_dw = e.up_f32(&router, ne, h, &kf).unwrap();
+            let b_dev = e.upf(&bias).unwrap();
+            let mut x = rnds(t * h, &mut seed, 1.0);
+            x.copy_within(0..h, 3 * h);
+            let px = e.upf(&x).unwrap();
+            for &kind in &KINDS {
+                let gus: Vec<Lin> = (0..ne).map(|_| random_lin(kind, 2 * mi, h, &mut seed)).collect();
+                let mut dns: Vec<Lin> = (0..ne).map(|_| random_lin(kind, h, mi, &mut seed)).collect();
+                // (A factor per expert where the format takes one.)
+                for (i, l) in dns.iter_mut().enumerate() {
+                    if let Weight::Gguf(m) = &mut l.w {
+                        let _ = m.set_factor(0.5 + 0.1 * i as f32);
+                    }
+                }
+                let gu_dw = e.up_lins(&gus.iter().collect::<Vec<_>>(), 2 * mi, h, &kf).unwrap();
+                let dn_dw = e.up_lins(&dns.iter().collect::<Vec<_>>(), h, mi, &kf).unwrap();
+                for inter in [false, true] {
+                    let (pa, pb) = (zeros(&e, t * h), zeros(&e, t * h));
+                    e.experts(&ar, &r_dw, b_dev, &gu_dw, &dn_dw, inter, px, pa, t);
+                    let ids = down_bytes(&e, ar.ids, tk * 4);
+                    for tok in 0..t {
+                        let o = (tok * h * 4) as u64;
+                        e.experts(&ar, &r_dw, b_dev, &gu_dw, &dn_dw, inter, px + o, pb + o, 1);
+                    }
+                    assert!(
+                        bits(&down(&e, pa, t * h)) == bits(&down(&e, pb, t * h)),
+                        "kind {kind}, lanes {lanes}, interleaved {inter}: the experts of {t} tokens differ from one token at a time"
+                    );
+                    // (The case the groups are for: experts chosen by several tokens.)
+                    let mut chosen: Vec<i32> = ids.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+                    chosen.sort_unstable();
+                    chosen.dedup();
+                    assert!(chosen.len() < tk, "no expert shared by two tokens");
                 }
             }
         }
