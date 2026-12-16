@@ -1133,17 +1133,6 @@ impl<'a> PromptCuts<'a> {
             let mut texts = e.media_texts.lock().unwrap_or_else(|e| e.into_inner());
             (texts.0, texts.2) = (false, None);
         }
-        if std::env::var_os("OXINFER_DEBUG_CUTS").is_some() {
-            let ids2 = prompt.as_ref().ok().and_then(|(p, _)| p.encode(&e.tok).ok());
-            eprintln!(
-                "[cuts: turn of {j} messages: {:?} tokens, common {:?}, shared {}, len {}, err {:?}]",
-                ids2.as_ref().map(|p| p.len()),
-                ids2.as_ref().map(|p| p.iter().zip(ids).take_while(|(a, b)| a == b).count()),
-                self.shared,
-                self.len,
-                prompt.as_ref().err().map(|e| e.to_string())
-            );
-        }
         let prompt = prompt.ok().and_then(|(p, _)| p.encode(&e.tok).ok());
         // Where that turn's prompt ended, less its last token (which the conversation renders
         // otherwise once the reply follows: an opened thought), as far as the prompt has it.
