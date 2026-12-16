@@ -2984,6 +2984,7 @@ __device__ __forceinline__ constexpr bool has_mvq() {
 template <int K>
 __device__ __forceinline__ constexpr bool has_mq() {
     return K == K_Q4_K || K == K_Q6_K || K == K_Q8_0 || K == K_Q5_K || K == K_IQ4_XS || K == K_IQ4_NL || K == K_Q4_0 || K == K_Q3_K ||
+           K == K_Q2_K ||
            K == K_IQ2_XXS || K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ3_XXS || K == K_IQ3_S || K == K_IQ1_S ||
            K == K_IQ1_M;
 }
@@ -3034,6 +3035,8 @@ struct MQ {
     int w[8];
     float d, m;
     int s0, s1;
+    // (Q2_K: the minima of the block's two 16s.)
+    int m0, m1;
     __device__ __forceinline__ void load(const u8* rp, u32 b) {
         if constexpr (K == K_Q4_K || K == K_Q5_K) {
             // Q5_K as Q4_K, the fifth bit of value j bit `sub` of byte j of the 32 high-bit bytes.
@@ -3143,6 +3146,24 @@ struct MQ {
             s0 = (int)((aux >> (8 * (k & 3))) & 255u) - 32;
             s1 = (int)((aux >> (8 * (k & 3) + 8)) & 255u) - 32;
             d = h2f(rd16(B + 108));
+        } else if constexpr (K == K_Q2_K) {
+            // Superblocks of 84 bytes: sixteen bytes of a 4-bit scale (low) and a 4-bit minimum
+            // (high) per 16 values, two bits a value (64 bytes, laid out as Q3_K's), d, dmin. A
+            // value is d s q - dmin m, q its two bits.
+            const u8* B = rp + 84 * (b >> 3);
+            u32 sub = b & 7, n = sub >> 2, jj = sub & 3;
+            u32 qw[8];
+            ld32x8_h(B + 16 + 32 * n, qw);
+#pragma unroll
+            for (int j = 0; j < 8; j++) w[j] = (int)((qw[j] >> (2 * jj)) & 0x03030303u);
+            u32 k = 8 * n + 2 * jj;
+            u32 sw = rd32h(B + 4 * (k >> 2)) >> (8 * (k & 3));
+            s0 = (int)(sw & 15u);
+            m0 = (int)((sw >> 4) & 15u);
+            s1 = (int)((sw >> 8) & 15u);
+            m1 = (int)((sw >> 12) & 15u);
+            d = h2f(rd16(B + 80));
+            m = h2f(rd16(B + 82));
         } else if constexpr (K == K_IQ2_XXS) {
             // Per block of 32: four grid indices (8 values each), then four 7-bit sign indices
             // and the 4-bit scale; values d (0.5 + ls) / 4 grid = d / 8 (2 ls + 1) grid.
@@ -3259,7 +3280,18 @@ struct MQ {
     }
     // (Integer sums: their order does not change them.)
     __device__ __forceinline__ float dot(const int* xq, float2 xd) const {
-        if constexpr (mq16<K>()) {
+        if constexpr (K == K_Q2_K) {
+            // (The sums of x's integers over each 16 for the minima: `xd.y` is over the 32.)
+            int a0 = 0, a1 = 0, x0 = 0, x1 = 0;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                a0 = __dp4a(w[j], xq[j], a0);
+                a1 = __dp4a(w[j + 4], xq[j + 4], a1);
+                x0 = __dp4a(0x01010101, xq[j], x0);
+                x1 = __dp4a(0x01010101, xq[j + 4], x1);
+            }
+            return xd.x * d * (float)(s0 * a0 + s1 * a1) - xd.x * m * (float)(m0 * x0 + m1 * x1);
+        } else if constexpr (mq16<K>()) {
             int a0 = 0, a1 = 0;
 #pragma unroll
             for (int j = 0; j < 4; j++) {
@@ -3729,7 +3761,7 @@ __device__ __forceinline__ void mvxsq_body(const W* tab, const u8* aq, const flo
 template <int K>
 __device__ __forceinline__ void mq_dump_body(const u8* rp, u32 nb, int* q, float* sc) {
     for (u32 b = threadIdx.x; b < nb; b += 32) {
-        if constexpr (has_mq<K>() && K != K_Q4_K && K != K_Q5_K) {
+        if constexpr (has_mq<K>() && K != K_Q4_K && K != K_Q5_K && K != K_Q2_K) {
             MQ<K> m;
             m.load(rp, b);
 #pragma unroll

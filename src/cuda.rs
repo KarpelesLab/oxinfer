@@ -994,7 +994,7 @@ pub(crate) fn mvq_rest(kind: crate::ggml::GgmlType, unified: bool) -> bool {
         .unwrap_or(unified)
         && matches!(
             kind,
-            IQ4_NL | Q4_0 | Q3_K | IQ3_S | IQ3_XXS | IQ2_XXS | IQ2_XS | IQ2_S | IQ1_S | IQ1_M
+            IQ4_NL | Q4_0 | Q3_K | Q2_K | IQ3_S | IQ3_XXS | IQ2_XXS | IQ2_XS | IQ2_S | IQ1_S | IQ1_M
         )
 }
 
@@ -1009,8 +1009,8 @@ pub(crate) fn mvq_rest(kind: crate::ggml::GgmlType, unified: bool) -> bool {
 /// and Q8_0 3012 / 3008 -> 1629 / 1901, Q5_K 1929 / 1876 -> 1567 / 1617. The other formats
 /// with a lane per block of 32 were level or behind (each lane loads 8 tokens' 32 floats, 1
 /// KB of x for 18 bytes of weights: IQ3_S 1239 / 1177 -> 1555 / 1611, IQ2_S 721 / 744 -> 1631 /
-/// 1832, Q2_K 877 / 877 -> 1533 / 1589); on such a device they are on the int8 matvecs but for
-/// Q2_K ([`mvq_rest`]), whose sweep of 8 tokens costs a one-token step (IQ3_S 147 -> 190 us).
+/// 1832, Q2_K 877 / 877 -> 1533 / 1589); on such a device they are on the int8 matvecs
+/// ([`mvq_rest`]), whose sweep of 8 tokens costs a one-token step (IQ3_S 147 -> 190 us).
 /// Not measured on a discrete card. `OXINFER_CUDA_MVFT=0` / `1`: no format / every format, on
 /// any device.
 pub(crate) fn mvft_kind(kind: crate::ggml::GgmlType, unified: bool) -> bool {
@@ -1024,9 +1024,10 @@ pub(crate) fn mvft_kind(kind: crate::ggml::GgmlType, unified: bool) -> bool {
 
 /// Whether Q5_K and IQ4_XS with the int8 matvecs ([`mvq_more`]) also take their multi-token
 /// sweep (`mvqt_K`: each token its one-token step's bits), as Q4_K, Q6_K and Q8_0 do. On a DGX
-/// Spark, Qwen3.8-27B UD-Q4_K_M's exact steps of 2 / 4 / 8 rows take 79 / 88 / 110 ms with it
+/// Spark, Qwen3.8-27B UD-Q4_K_M's exact steps of 2 / 4 / 8 rows took 79 / 88 / 110 ms with it
 /// against 117 / 209 / 393 without (a read of those weights per token) and 92 / 100 / 120 on the
-/// fast plans' GEMMs (docs/performance.md). `OXINFER_CUDA_MVQT_MORE=0` reads them once per
+/// fast plans' GEMMs, before [`mvq_rest`] gave the file's other formats their sweep (76 / 82 /
+/// 93; docs/performance.md). `OXINFER_CUDA_MVQT_MORE=0` reads them once per
 /// token again (and gives them to the GEMMs of a fast plan, [`multi_fast`]).
 pub(crate) fn mvqt_more() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3609,7 +3610,7 @@ impl Backend for CudaBackend {
     /// With the fast plans asked for (`multi_fast`, `OXINFER_CUDA_MULTI_FAST=1`), from two
     /// rows on. Not by default: the exact sweeps read each weight once for a step's rows too
     /// and run faster than the GEMMs on a DGX Spark (Qwen3.8-27B UD-Q4_K_M, 2 / 4 / 8 rows:
-    /// 78 / 86 / 104 ms against 92 / 100 / 120; docs/performance.md).
+    /// 76 / 82 / 93 ms against 92 / 100 / 120; docs/performance.md).
     fn fast_rows_from(&self) -> Option<usize> {
         (multi_fast() && !crate::gpu::exact()).then_some(2)
     }
