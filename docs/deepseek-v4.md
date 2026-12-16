@@ -250,7 +250,8 @@ A discrete CUDA card prefers plain decoding and uses no draft unasked
 ([speculative decoding](speculative-decoding.md)); that rule is about decode steps that run
 on the card, and V4's run on the CPU with any backend, so V4 does not follow it
 (`dspark::Steps`, the table of the families whose steps do, Mistral Large 4 among them; V4.1,
-which has device passes, follows the device). It did at first: with
+whose whole steps run on a device with Metal only, keeps its draft there too since
+December 16). It did at first: with
 `OXINFER_CUDA_PLAIN_DECODE=1`, which gives this machine the rule of a discrete card, the
 draft beside the model was left out and the sky prompt ran at 10.6 tok/s against 16.1; it now
 runs at 15.9 with that setting, drafts and text as without it (10.5 with `--no-draft`). This
@@ -1417,8 +1418,10 @@ interleaved rounds, the same text from every run of a prompt (21 of 21), tok/s w
 
 So the default is the faster choice on two of the three texts (+17% and +40%) and even on
 prose, where a verification pass yields 1.43 tokens and costs 1.6 plain steps. A device that
-prefers plain decoding loses those 17% and 40% by dropping the draft, since V4.1's steps run
-on the CPU there too. With the part cache holding 20% of the experts (`--cache-budget-gb 30`,
+prefers plain decoding lost those 17% and 40% by dropping the draft, since V4.1's steps run
+on the CPU there too; so V4.1 now keeps its default draft on such a device, and fetches it
+(`dspark::Steps::Metal`: the device's rule with Metal, the CPU's elsewhere; the table's row
+above with `OXINFER_CUDA_PLAIN_DECODE=1` is from before that change). With the part cache holding 20% of the experts (`--cache-budget-gb 30`,
 23 GB of 115) plain decoding gives 3.8-3.9 tok/s and the draft 4.9 (sky) and 6.2 (Python),
 two rounds, the same text: on CPU steps the draft also pays when storage bounds the step.
 `OXINFER_CHECK_SPEC=1` reported no difference between a verification pass and one-token

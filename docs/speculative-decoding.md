@@ -110,10 +110,11 @@ that run on the card, so it leaves out the families whose steps run on the CPU w
 backend, Mistral Large 4 and DeepSeek V4 (and ERNIE 5.5): they use and fetch their default
 draft on such a card too. Which families those are is one table (`dspark::Steps`, by a model's
 type), and the download reads the same one by the repository's names or, under other names,
-by the draft's metadata (`.oxinfer-drafts` keeps `cpu` or `device` with the answer), so a
-draft a load uses unasked is one its download brought. DeepSeek V4.1, which has whole decode
-steps on Metal, follows the device: on a discrete CUDA card it drops its default draft,
-though its steps run on the CPU there as well, which was not measured either way. See
+by the draft's metadata (`.oxinfer-drafts` keeps `cpu`, `metal` or `device` with the answer),
+so a draft a load uses unasked is one its download brought. DeepSeek V4.1 has whole decode
+steps on Metal only, so on a CUDA card that prefers plain decoding its steps are the CPU's
+and it keeps its default draft as well (`Steps::Metal`; on a DGX Spark given that rule,
+8.7 to 8.9 tok/s without the draft against 10.3, 12.3 and 8.6 with it on three texts). See
 [DeepSeek V4](deepseek-v4.md#on-a-dgx-spark-the-real-draft-with-ud-iq1_s) and
 [Mistral Large 4](mistral-large-4.md#on-a-dgx-spark-ud-iq1_s) for what was measured, on a
 DGX Spark with the setting and not on a discrete card. The Inkling-2 Mini draft (0.5 GB) only

@@ -521,6 +521,7 @@ fn draft_steps_by_header(repo: &str, list: &Listing, dir: &Path, pick: &str) -> 
     match known.lines().find_map(|l| l.strip_prefix(&key)) {
         Some("cpu") => return Some(Steps::Cpu),
         Some("device") => return Some(Steps::Device),
+        Some("metal") => return Some(Steps::Metal),
         Some("other") => return None,
         _ => {}
     }
@@ -547,6 +548,7 @@ fn draft_steps_by_header(repo: &str, list: &Listing, dir: &Path, pick: &str) -> 
                     match steps {
                         Some(Steps::Cpu) => "cpu",
                         Some(Steps::Device) => "device",
+                        Some(Steps::Metal) => "metal",
                         None => "other",
                     }
                 );
@@ -2793,9 +2795,9 @@ mod tests {
         let draft = Some("DeepSeek-V4.1-Flash-1214-DSpark.gguf".to_string());
         assert_eq!(draft_of(repo, &names, "AD-MXFP4", ON_CPU), draft);
         assert_eq!(draft_of(repo, &names, "AD-MXFP4", ON_DEVICE), draft);
-        // A discrete CUDA card decodes plainly: the draft it would not load is not fetched,
-        // unless it is asked for.
-        assert_eq!(draft_of(repo, &names, "AD-MXFP4", ON_PLAIN), None);
+        // A discrete CUDA card decodes plainly, but V4.1's steps are the CPU's there (they run
+        // on a device with Metal only): its draft comes there too.
+        assert_eq!(draft_of(repo, &names, "AD-MXFP4", ON_PLAIN), draft);
         assert_eq!(draft_of(repo, &names, "AD-MXFP4", Fetch::Any), draft);
         assert_eq!(draft_of(repo, &names, "AD-IQ1_M", Fetch::Any), draft);
         assert_eq!(draft_of(repo, &names, "AD-MXFP4", Fetch::None), None);
@@ -2829,9 +2831,12 @@ mod tests {
                     "{repo}:{q}"
                 );
                 // Where plain decoding is preferred: Mistral Large 4's steps run on the CPU
-                // with any backend, so its draft comes there too; V4.1 follows the device.
-                let plain = repo.contains("Mistral").then(|| format!("dspark-{m}-Q8_0.gguf"));
-                assert_eq!(draft_of(repo, &names, q, ON_PLAIN), plain, "{repo}:{q}");
+                // with any backend and V4.1's off Metal, so their drafts come there too.
+                assert_eq!(
+                    draft_of(repo, &names, q, ON_PLAIN),
+                    Some(format!("dspark-{m}-Q8_0.gguf")),
+                    "{repo}:{q}"
+                );
             }
         }
         // A DeepSeek V4 repository with its draft at the top level (none publishes one yet):
@@ -3005,34 +3010,36 @@ mod tests {
         assert_eq!(files(&dir), parts);
         assert_eq!(crate::dspark::draft_for(&m), None);
 
-        // A discrete CUDA card decodes plainly and loads no draft unasked: none comes, and the
-        // rule the fetch followed is the one the load follows (`default_draft_on`).
+        // A discrete CUDA card decodes plainly, but V4.1's steps are the CPU's there: the draft
+        // comes, and the rule the fetch followed is the one the load follows
+        // (`default_draft_on`).
         let on = Decodes::PLAIN;
         let dir = root.join("discrete");
         let m = fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::DefaultOn(on)).unwrap();
-        assert_eq!(files(&dir), parts);
-        assert_eq!(crate::dspark::default_draft_on(&m, true, on), None);
-        // That card failing to start, the run falls back to the CPU, which uses the draft:
-        // the load fetches again for where it decodes ([`Fetch::after_start`]), and the draft
-        // the first fetch left out is there for that run.
-        let fell_back = root.join("fell-back");
-        let m2 = fetch_gguf(repo, "AD-X", &fell_back, &list, &none, Fetch::DefaultOn(on)).unwrap();
-        assert_eq!(Fetch::DefaultOn(on).after_start(on), None);
-        let again = Fetch::DefaultOn(on).after_start(Decodes::CPU).unwrap();
-        assert_eq!(crate::dspark::default_draft_on(&m2, true, Decodes::CPU), None);
-        assert_eq!(fetch_gguf(repo, "AD-X", &fell_back, &list, &none, again).unwrap(), m2);
-        assert_eq!(files(&fell_back), [parts[0], parts[1], "Tiny-DSpark.gguf"]);
-        assert_eq!(
-            crate::dspark::default_draft_on(&m2, true, Decodes::CPU),
-            Some(fell_back.join("Tiny-DSpark.gguf"))
-        );
-        // Asked for (`draft=auto`), it is fetched there too; the load still uses none unasked.
-        fetch_gguf(repo, "AD-X", &dir, &list, &none, Fetch::Any).unwrap();
         assert_eq!(files(&dir), [parts[0], parts[1], "Tiny-DSpark.gguf"]);
-        assert_eq!(crate::dspark::default_draft_on(&m, true, on), None);
+        assert_eq!(crate::dspark::default_draft_on(&m, true, on), Some(dir.join("Tiny-DSpark.gguf")));
+        // A device failing to start, the run falls back to another: the load fetches again for
+        // where it decodes ([`Fetch::after_start`]), and a draft the first fetch left out is
+        // there for that run. Inkling-2 Mini's draft is one a device's passes decide: left out
+        // for the CPU, brought for a device that verifies cheaply.
+        let ink = "unsloth/Inkling-2-Mini-GGUF";
+        let ink_list: Listing = [
+            ("Inkling-2-Mini-UD-IQ3_XXS.gguf", file(model)),
+            ("dspark-Inkling-2-Mini-Q8_0.gguf", file(model)),
+        ]
+        .into_iter()
+        .map(|(n, f)| (n.to_string(), f))
+        .collect();
+        let fell_back = root.join("fell-back");
+        let first = Fetch::DefaultOn(Decodes::CPU);
+        let m2 = fetch_gguf(ink, "UD-IQ3_XXS", &fell_back, &ink_list, &none, first).unwrap();
+        assert_eq!(files(&fell_back), ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]);
+        assert!(first.after_start(Decodes::CPU).is_none());
+        let again = first.after_start(Decodes::DEVICE).unwrap();
+        assert_eq!(fetch_gguf(ink, "UD-IQ3_XXS", &fell_back, &ink_list, &none, again).unwrap(), m2);
         assert_eq!(
-            crate::dspark::default_draft_on(&m, true, Decodes::CPU),
-            Some(dir.join("Tiny-DSpark.gguf"))
+            files(&fell_back),
+            ["Inkling-2-Mini-UD-IQ3_XXS.gguf", "dspark-Inkling-2-Mini-Q8_0.gguf"]
         );
 
         // The default: the draft above the folder of parts, found from the first part and from
@@ -3087,7 +3094,8 @@ mod tests {
     /// A family whose decode steps run on the CPU with any backend ([`crate::dspark::Steps`]:
     /// Mistral Large 4, DeepSeek V4) brings its default draft where plain decoding is
     /// preferred too (a discrete CUDA card), told by the repository's name or, under names
-    /// that say nothing, by the draft's own metadata; DeepSeek V4.1 follows the device. And
+    /// that say nothing, by the draft's own metadata; DeepSeek V4.1, whose steps run on a device
+    /// with Metal only, likewise. And
     /// what each fetch brought is what the load then uses there
     /// ([`crate::dspark::default_draft_on`]): the two read one table, so neither a draft that
     /// is fetched and left unused nor one that is used only when it happens to be on disk.
@@ -3116,11 +3124,11 @@ mod tests {
             // By the repository's name.
             ("org/DeepSeek-V4-Tiny-GGUF", &v4, true),
             ("org/Mistral-Large-4-Tiny-GGUF", &mla, true),
-            ("org/DeepSeek-V4.1-Tiny-GGUF", &v41, false),
+            ("org/DeepSeek-V4.1-Tiny-GGUF", &v41, true),
             // A fine-tune under another name: by the draft's metadata.
             ("org/Fine-Tune-A-GGUF", &v4, true),
             ("org/Fine-Tune-B-GGUF", &mla, true),
-            ("org/Fine-Tune-C-GGUF", &v41, false),
+            ("org/Fine-Tune-C-GGUF", &v41, true),
         ] {
             let list: Listing = [
                 ("Q4/Tiny-Q4-00001-of-00002.gguf", file(model)),

@@ -1183,6 +1183,10 @@ impl Decodes {
         match steps {
             Steps::Cpu => Decodes::CPU,
             Steps::Device => self,
+            // (Plain decoding is preferred on CUDA devices only, where these steps are the
+            // CPU's.)
+            Steps::Metal if self.plain => Decodes::CPU,
+            Steps::Metal => self,
         }
     }
 
@@ -1206,8 +1210,15 @@ pub enum Steps {
     /// ERNIE 5.5. Where a run decodes ([`Decodes`]) decides nothing for these.
     Cpu,
     /// Where the process decodes ([`Decodes::here`]): every other family (the Qwen and Gemma
-    /// models, Inkling-2, and DeepSeek V4.1, which has whole decode steps on Metal).
+    /// models, Inkling-2).
     Device,
+    /// On the device with Metal only, on the CPU with any other backend: DeepSeek V4.1, whose
+    /// whole decode steps exist on Metal alone. Where plain decoding is preferred (a discrete
+    /// CUDA card) its steps are the CPU's, so its default draft stays: on a DGX Spark made to
+    /// prefer plain decoding (`OXINFER_CUDA_PLAIN_DECODE=1`), unsloth's 1214 UD-IQ1_S decoded
+    /// at 8.7 to 8.9 tok/s without its draft and 10.3, 12.3 and 8.6 with it on three texts
+    /// (docs/deepseek-v4.md); not measured on a discrete card.
+    Metal,
 }
 
 impl Steps {
@@ -1215,6 +1226,7 @@ impl Steps {
     pub fn of_model_type(model_type: &str) -> Steps {
         match model_type {
             "mistral_large4" | "mistral_large4_text" | "deepseek_v4" | "ernie5_5_moe" => Steps::Cpu,
+            "deepseek_v41" => Steps::Metal,
             _ => Steps::Device,
         }
     }
@@ -4870,18 +4882,19 @@ mod tests {
     /// agree, so the download (names, else the draft's first bytes) and the load (the model's
     /// type, else the draft's config) decide alike: Mistral Large 4 and DeepSeek V4 (and
     /// ERNIE 5.5) keep their default draft on a device that prefers plain decoding, DeepSeek
-    /// V4.1 and every other family follow the device.
+    /// V4.1 too (its steps run on a device with Metal only); every other family follows the
+    /// device.
     #[test]
     fn steps_of_the_families() {
         use crate::deepseek4::tiny;
-        use Steps::{Cpu, Device};
+        use Steps::{Cpu, Device, Metal};
         // The table, by model type (the types the loaders dispatch on).
         for (t, steps) in [
             ("mistral_large4", Cpu),
             ("mistral_large4_text", Cpu),
             ("deepseek_v4", Cpu),
             ("ernie5_5_moe", Cpu),
-            ("deepseek_v41", Device),
+            ("deepseek_v41", Metal),
             ("qwen3", Device),
             ("qwen3_5_moe", Device),
             ("gemma4", Device),
@@ -4891,7 +4904,7 @@ mod tests {
             ("llama", Device),
         ] {
             assert_eq!(Steps::of_model_type(t), steps, "{t}");
-            assert_eq!(Decodes::PLAIN.at(steps).drafts(), steps == Cpu, "{t}");
+            assert_eq!(Decodes::PLAIN.at(steps).drafts(), steps != Device, "{t}");
             assert!(Decodes::CPU.at(steps).drafts() && Decodes::STEPS.at(steps).drafts(), "{t}");
         }
         // By the names of the repositories and of their files.
@@ -4901,9 +4914,9 @@ mod tests {
             ("unsloth/DeepSeek-V4-Flash-GGUF", Some(Cpu)),
             ("dspark-DeepSeek-V4-Flash.gguf", Some(Cpu)),
             ("DeepSeek-V4-Pro-UD-Q2_K_XL-00001-of-00009.gguf", Some(Cpu)),
-            ("AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF", Some(Device)),
-            ("DeepSeek-V4.1-Flash-1214-DSpark.gguf", Some(Device)),
-            ("unsloth/deepseek-v4.1-flash-1017-gguf", Some(Device)),
+            ("AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF", Some(Metal)),
+            ("DeepSeek-V4.1-Flash-1214-DSpark.gguf", Some(Metal)),
+            ("unsloth/deepseek-v4.1-flash-1017-gguf", Some(Metal)),
             ("unsloth/Inkling-2-Mini-GGUF", None),
             ("unsloth/Qwen4-35B-A3B-GGUF", None),
             ("dspark-x.gguf", None),
@@ -4914,14 +4927,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxinfer-dspark-steps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for (v41, steps) in [(false, Cpu), (true, Device)] {
+        for (v41, steps) in [(false, Cpu), (true, Metal)] {
             let model = dir.join(format!("m{v41}"));
             let cfg = match v41 {
                 true => tiny::write_v41(&model, serde_json::json!({})).unwrap(),
                 false => tiny::write_v4(&model, serde_json::json!({})).unwrap(),
             };
             assert_eq!(Steps::of_model(&model), Some(steps), "v41 {v41}");
-            assert_eq!(Decodes::PLAIN.for_model(&model).drafts(), steps == Cpu, "v41 {v41}");
+            assert!(Decodes::PLAIN.for_model(&model).drafts(), "v41 {v41}");
+            assert_eq!(
+                Decodes::DEVICE.for_model(&model),
+                if v41 { Decodes::DEVICE } else { Decodes::CPU },
+                "v41 {v41}"
+            );
             let draft = model.join("dspark-draft.gguf");
             tiny::write_draft(&draft, &cfg, 3, 5).unwrap();
             let h = crate::gguf::header(&draft).unwrap();
@@ -4932,7 +4950,7 @@ mod tests {
             // for V4, and the same answer when the model's type cannot be read (the draft's
             // kind then says).
             for on in [Decodes::CPU, Decodes::DEVICE, Decodes::STEPS, Decodes::PLAIN] {
-                let want = (on.drafts() || steps == Cpu).then(|| draft.clone());
+                let want = Some(draft.clone());
                 assert_eq!(default_draft_on(&model, true, on), want, "v41 {v41} {on:?}");
                 let config = model.join("config.json");
                 let held = std::fs::read(&config).unwrap();
@@ -4983,6 +5001,8 @@ mod tests {
             assert_eq!(on.at(Steps::Cpu), Decodes::CPU);
             assert_eq!(on.at(Steps::Device), on);
             assert!(on.at(Steps::Cpu).drafts());
+            // V4.1: the device's with Metal, the CPU's where plain decoding is preferred.
+            assert_eq!(on.at(Steps::Metal), if on == Decodes::PLAIN { Decodes::CPU } else { on });
         }
         for (by, cpu, device, steps) in [
             (ByDefault::No, false, false, false),
