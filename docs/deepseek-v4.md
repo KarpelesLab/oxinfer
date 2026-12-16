@@ -723,9 +723,12 @@ decode stream ([below](#deepseek-v41-flash-1214-ad-mxfp4-on-the-real-weights)). 
 unsloth/DeepSeek-V4.1-Flash-1214-GGUF has the 1214 snapshot in the layout of its `-1017`
 repository: eleven builds from `UD-IQ1_S` (233.0 GB) to `BF16` (698.9 GB), each with the engram
 file as its last part, `dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` (7.98 GB) as the draft and
-`mmproj-BF16.gguf` for images. Checked on the real headers of the five `UD-IQ1_S` parts (the
-weights were not downloaded or run): the loader maps all 1043 tensors, and the tokenizer in the
-first part gives the encoder fixture's ids.
+`mmproj-BF16.gguf` for images. The loader maps all 1043 tensors of the five `UD-IQ1_S` parts,
+the tokenizer in the first part gives the encoder fixture's ids, and `UD-IQ1_S` runs on the
+weights with its draft and its projector, on a DGX Spark
+([below](#deepseek-v41-flash-1214-ud-iq1_s-on-the-real-weights-a-dgx-spark)). The larger builds
+were not run (`UD-Q2_K_XL`, 335 GB in seven parts, was not fetched: that machine's link gave
+5.5 MB/s, 17 hours).
 
 ```sh
 # every part in one folder (233 GB with the engram tables)
@@ -862,6 +865,10 @@ ranges), the same eight pictures; the patches are the reference's bit for bit in
 | | CUDA | 3.5e-6 to 4.4e-4 | 4.2e-6 to 1.0e-4 | 0.9999967 |
 | AtomicChat's `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` | CPU | 3.6e-6 to 3.3e-4 | 3.4e-6 to 7.7e-5 | 0.9999981 |
 | | CUDA | 3.7e-6 to 4.2e-4 | 4.3e-6 to 9.8e-5 | 0.9999970 |
+| unsloth's 1214 `mmproj-BF16.gguf` (another run of the reference: the official tensors gave 3.7e-6 to 3.2e-4 / 0.9999983 on the CPU there) | CPU | 3.2e-6 to 3.4e-4 | 3.7e-6 to 8.0e-5 | 0.9999980 |
+| | CUDA | 3.5e-6 to 4.3e-4 | 3.9e-6 to 1.0e-4 | 0.9999969 |
+| unsloth's 1214 `mmproj-F16.gguf` | CPU | 3.9e-6 to 3.0e-4 | 3.9e-6 to 6.9e-5 | 0.9999985 |
+| | CUDA | 3.8e-6 to 2.1e-4 | 4.3e-6 to 5.6e-5 | 0.9999992 |
 
 An image's cosine with the reference is 0.99999999 at least in all of them. The largest
 errors are again one picture's (`carrots.jpeg` on `-1017`, the 3000x2000 one on `-1214`); the
@@ -1301,6 +1308,126 @@ during a big pass (8k: 82.9 tok/s against 86.6; 32k: 76.4 against 73.4, but 1840
 SSD instead of 717: the read-ahead defeats the page cache); 8192-token chunks (75.7 tok/s against
 73.4, 441 GB read instead of 717, but 21.6 GB of peak memory instead of 8.2 and a colder cache
 after the prefill).
+
+#### DeepSeek-V4.1-Flash-1214 UD-IQ1_S on the real weights, a DGX Spark
+
+unsloth/DeepSeek-V4.1-Flash-1214-GGUF `UD-IQ1_S` (233.0 GB in five parts: 115.4 GB of routed
+experts, the 110.6 GB engram file as the last part) on a DGX Spark (GB10, 20 cores, 124 GB of
+unified memory, aarch64 Linux, an NVMe disk that reads 8.5 GB/s), on the CPU (`--device cpu`)
+and with CUDA, against llama.cpp `a10292098` (CPU build, mmap, `--no-repack`) on the same
+files. Other jobs ran on the machine (load average 8-17 through the runs).
+
+- `--model unsloth/DeepSeek-V4.1-Flash-1214-GGUF:UD-IQ1_S --download-only` fetched seven files
+  and nothing else of the repository: the five parts, `mmproj-BF16.gguf` (0.97 GB) and
+  `dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` (7.98 GB), each with its SHA-256 checked before
+  it takes its name (the 49.1 GB part: 31 s of `sha256sum` from the page cache, the hub's
+  digest). `mmproj-F16.gguf` is not fetched by the spec. A second `--download-only` started
+  beside the first waited for each file ("waiting for another download of ...") and wrote
+  nothing of its own. The link gave 6-10 MB/s (29,000 s for the whole).
+- Streamed with the default budget (91 GB): 6.1 GB resident, 7.93 GB read per token, the
+  experts read on demand through an 84.5 GB part cache (73% of them). The process's own memory
+  (anonymous) is 0.6-1.3 GB on chat prompts, 1.8 GB with two images and 2.8-3.0 GB on the 7k
+  and 16k prompts; its resident set with the mapped page cache 47-95 GB. With CUDA a pass of
+  2,044 tokens holds 7.5 GB more of the unified memory while it runs (the experts' copies).
+- Chat with the default settings, each on the CPU and with CUDA: plain, `--think` (17 x 23 =
+  391 after its reasoning), `--tools` (one `calculate` call, 1234 x 5678 = 7,006,652), two
+  calls in one reply (`calculate` with `get_current_datetime`; two `calculate` calls with
+  `--think`), both run and both results in the next turn; `--image` with a PNG and a JPEG
+  photograph (corn, carrots), the two in one prompt (each described, in order), and a drawn
+  JPEG after a first `-p` (a red circle, a blue square, the text "HELLO 42" read). The
+  passphrase is found in a 7,079-token and in a 16,052-token prompt.
+- CPU and CUDA give the same text on six of the eleven prompts (thinking, the three tool
+  prompts, the PNG, both long prompts) and texts that part within the reply on five. No
+  product is less precise on either: the residual stream of a 68-token prompt stays within
+  1e-4 of the float pass's (`OXINFER_PREFILL_GEMM=f32`, `deepseek4_check --layers`) on both
+  until one router picks another expert, at layer 25 on the CPU and at layer 4 with CUDA
+  (7e-2 to 9e-2 from there on at the positions it touches); with float activations CUDA
+  stays within 4e-5 through the 40 layers. On the four short prompts below the two give the
+  same 34 tokens.
+- Greedy decoding against llama.cpp, 33 steps a prompt, the same ids fed to both (the chat
+  template's, which starts with the BOS; raw text with a BOS in front). Code: 34 of 34 steps
+  the same token (mean KL 1.8e-4). French: 24, then llama.cpp's two candidates are 0.028
+  apart in logit (mean KL 1.4e-2 until there). Chat: 21, parting at a margin of 0.011 (mean
+  KL 2.3e-3). Thinking: 17, at a margin of 0.012 (4e-3). The distance is the rounding of
+  activations to one int8 plane, which llama.cpp does and this family's CPU path no longer
+  does: the default path is within 3e-9 (mean KL) of float activations
+  (`OXINFER_DS4_ACT_PLANES=3 OXINFER_PREFILL_GEMM=f32`) on the French and the chat prompt, and
+  one plane (`OXINFER_DS4_ACT_PLANES=1 OXINFER_DS4_EXACT_PREFILL=0`) is 9.4e-3 and 2.8e-2 from
+  them, as far as llama.cpp is (1.4e-2 and 2.3e-3). llama.cpp decodes these at 1.4-2.9 tok/s.
+- Perplexity, wikitext-2 test, chunks of 512 with a BOS as each chunk's first token
+  (`deepseek4_check --ppl ... --bos`; llama-perplexity with `--override-kv
+  tokenizer.ggml.add_bos_token=bool:true`; the first 14,045 ids of the text are the same in
+  both, `llama-tokenize`), 32 chunks: **3.1371 against llama.cpp's 3.1582** (-0.67%, standard
+  error 0.38%; the chunks differ by -5.6% to +3.0%, ours the lower one on 20 of 32). CPU
+  against CUDA, 16 chunks: 2.7786 and 2.7781 (chunks within 0.6%). The 32 chunks take 796 s
+  here and 1,065 s with llama.cpp.
+- The server (`oxinfer serve` on a loopback port with its own state directories): a chat
+  completion and its second turn (25 of 39 prompt tokens from the cache), streamed thinking
+  (`reasoning_content` deltas, then the content), a tool round with two calls in one reply and
+  their results used (349 of 407 tokens cached), `count_tokens` equal to `/v1/messages`'
+  `input_tokens` (15), two images in one request and a second turn (691 of 702 cached).
+
+Speed, the final build (tok/s; the prompt's tokens include the system prompt):
+
+| prompt | CPU prefill | CUDA prefill | decode, CPU / CUDA |
+|---|---|---|---|
+| 68 tokens (after another prompt: 0.6-4.9 GB read) | 13.0 | 11.4 | 7.0 / 6.6 with the draft |
+| 443-479 tokens (three tool prompts, 11-14 GB read) | 18.1-18.5 | 19.1-19.4 | 6.7-7.7 / 6.8-7.5 without (`--tools`) |
+| 253-702 tokens with one or two images (6-15 GB read) | 14.9-20.6 | 16.3-21.9 | 7.2-9.2 / 7.6-8.5 with the draft |
+| 7,079 tokens (70-73 GB read) | 17.7 (401 s) | 19.4 (366 s) | |
+| 16,052 tokens (140-143 GB read) | 15.6 (1,030 s) | 17.8 (900 s) | |
+| 128 tokens after a 10- to 24-token prompt, warm, no draft | | | 8.7-8.9 / 8.7-8.9 |
+
+Decode steps run on the CPU with either device (116 ms a warm step: the experts 52, the
+attention's output projection 29, `wq_b` 12; 240 experts a token, 1.8 GB of them), so the two
+columns agree; llama.cpp on the CPU gives 1.4-2.9 tok/s. With CUDA the dense products of a
+prompt pass and, from 24 rows an expert on, the routed experts run on the device. Two changes
+came out of these runs:
+
+- The parts a pass waits for are read by up to 16 threads off Apple (two before, each a
+  `pread` filling the page cache at about 1 GB/s whatever the disk gives): a 519-token prompt
+  on a cold cache (`--cold-start`, 70 GB read) 94.9 s -> 38.6 s (stalled 68.5 s -> 12.2 s; 8
+  readers 47.6 s, `--stream-io advise` 94.5 s); on the CPU the 7,079-token prompt 456 s ->
+  401 s and the 16,052-token one 1,147 s -> 1,030 s (with CUDA and the experts on the CPU,
+  476 s -> 389 s).
+- GGUF experts had no GEMM on CUDA (a prompt's experts ran on the CPU). They take the exact
+  ggml GEMM as the copies of one pass (2.9 GB a layer here) when the pass gives each routed
+  expert 24 rows or more: 2,044 tokens 94-99 s -> 84-85 s, 7,079 tokens 389 s -> 361 s; at 519
+  tokens (8 rows an expert) the copies cost 30% and the experts stay on the CPU.
+
+What a warm 2,044-token CUDA pass spends is still mostly the experts (17 of 45 ms a token),
+the attention's output projection (10) and attention (9); the driver copies the dense
+products' results back at about 1 GB/s (9.4 s of the 92), which is why CUDA with the experts
+on the CPU is no faster than the CPU alone (94 s against 95-96 s).
+
+The draft (`dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf`, used by default: the steps run on the
+CPU). 128 greedy tokens without the system prompt or prompt-lookup drafting, three
+interleaved rounds, the same text from every run of a prompt (21 of 21), tok/s warm (rounds
+2 and 3; the first run after another prompt reads 7.3-7.7 GB of experts and gives 6.9-7.0):
+
+| | "Why is the sky blue?" | a Python function | a short story |
+|---|---|---|---|
+| drafts accepted; tokens a target pass | 62 of 69 (90%); 1.95 | 87 of 91 (96%); 3.17 | 38 of 49 (78%); 1.43 |
+| CUDA, `--no-draft` | 8.7-8.8 | 8.8 | 8.8-8.9 |
+| CUDA, default (the draft) | 9.9-10.7 | 12.2-12.7 | 8.3-8.9 |
+| CUDA, `OXINFER_CUDA_PLAIN_DECODE=1` (a discrete card's rule: no draft) | 8.7-8.8 | 8.8 | 8.8-8.9 |
+| CUDA, `OXINFER_CUDA_PLAIN_DECODE=1 --draft auto` | 10.3-10.4 | 12.2-12.4 | 8.6-8.7 |
+| CPU, `--no-draft` | 8.8 | 8.8 | 8.8-8.9 |
+| CPU, default (the draft) | 10.3 | 12.3-12.5 | 8.7 |
+
+So the default is the faster choice on two of the three texts (+17% and +40%) and even on
+prose, where a verification pass yields 1.43 tokens and costs 1.6 plain steps. A device that
+prefers plain decoding loses those 17% and 40% by dropping the draft, since V4.1's steps run
+on the CPU there too. With the part cache holding 20% of the experts (`--cache-budget-gb 30`,
+23 GB of 115) plain decoding gives 3.8-3.9 tok/s and the draft 4.9 (sky) and 6.2 (Python),
+two rounds, the same text: on CPU steps the draft also pays when storage bounds the step.
+`OXINFER_CHECK_SPEC=1` reported no difference between a verification pass and one-token
+steps on either device (40 and 65 rounds), and `dspark_check --k 5 --gen 128` gives the plain
+tokens with 79 of 231 drafts accepted at five drafts a round without the cutoff (6.7 against
+8.8 tok/s: the default's three drafts with the 0.85 cutoff are the better setting).
+
+Not run: the larger builds, a discrete CUDA card (its rule was emulated), and a resident
+GGUF checkpoint's experts on CUDA (they stay on the CPU).
 
 #### DeepSeek-V4.1-Flash-1214 AD-MXFP4 on the real weights
 

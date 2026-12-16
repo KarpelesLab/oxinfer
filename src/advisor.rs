@@ -735,8 +735,8 @@ pub const CATALOG: &[Model] = &[
     .moe()
     .note("supported, untested; 111 GB of it engram tables read a few rows a token; image input from its mmproj file (the tower alone matches DeepSeek's code), not run on these weights"),
     // The 1214 snapshot in unsloth's layout (as its 1017 repository: each quantization's last
-    // part is the engram file, a Q8_0 draft at the top level, the tower as mmproj files). The
-    // loader maps every tensor of the real UD-IQ1_S headers; the weights were not run.
+    // part is the engram file, a Q8_0 draft at the top level, the tower as mmproj files). Run
+    // on the real UD-IQ1_S weights on a DGX Spark, CPU and CUDA (docs/deepseek-v4.md).
     Model::new(
         "unsloth/DeepSeek-V4.1-Flash-1214-GGUF:UD-IQ1_S",
         Kind::Chat,
@@ -745,8 +745,9 @@ pub const CATALOG: &[Model] = &[
         &[Text, ImageInput, Thinking, Tools],
     )
     .fixed(Format::GgufLow, "GGUF UD-IQ1_S")
+    .speed(7.93, 40)
     .moe()
-    .note("supported, untested on these weights (the loader maps the real headers, the tokenizer gives the encoder's ids); 111 GB of it engram tables read a few rows a token; larger builds up to BF16 (699 GB) as `:UD-Q2_K_XL`, `:Q8_0`, ...; the 1214 snapshot was run as AtomicChat's AD-MXFP4"),
+    .note("tested on a DGX Spark (streamed, 6.1 GB resident): chat, thinking, tool calls, images from its mmproj file, a 16k-token prompt; perplexity 3.137 against llama.cpp's 3.158, the same greedy tokens until two are near even; decode 8.7-8.9 tok/s plain, 8.3-12.7 with its draft (fetched and used by default), prefill 15-22 tok/s; 111 GB of it engram tables read a few rows a token; larger builds up to BF16 (699 GB) as `:UD-Q2_K_XL`, `:Q8_0`, ... were not run"),
     // The smallest complete V4.1 checkpoint (120.7 GB of backbone + the 110.6 GB engram file,
     // which `org/repo:IQ1_M` fetches as the build's sixth part): run on the real weights.
     Model::new(
