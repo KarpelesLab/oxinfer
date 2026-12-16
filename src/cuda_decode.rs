@@ -5482,7 +5482,15 @@ impl CudaPlan<'_> {
     /// the ops that touch a KV cache (the attention inputs and the attention) or a recurrent
     /// state, which run per row with the one-token kernels on the row's own device copies at its
     /// own position, as a one-token step of its session would.
-    fn step_rows_impl(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {
+    ///
+    /// `capture`: the rows' captured values too (`[rows, n]`, [`DecodePlan::step_rows_capture`]).
+    fn step_rows_impl(
+        &self,
+        rows: &mut [crate::gpu::decode::Row],
+        hidden: &mut [f32],
+        logits: Option<&mut [f32]>,
+        capture: Option<&mut [f32]>,
+    ) -> bool {
         let be = self.be;
         let b = rows.len();
         let halves: usize = self.rope_halves.iter().sum();
@@ -5493,6 +5501,7 @@ impl CudaPlan<'_> {
             || self.rows.is_none()
             || hidden.len() < b * self.hidden.1
             || logits.as_ref().is_some_and(|l| self.logits.is_none_or(|(_, n, _)| l.len() < b * n))
+            || capture.as_ref().is_some_and(|c| self.capture.is_none_or(|(_, n, _)| c.len() < b * n))
             || rows.iter().any(|r| {
                 r.kv.len() != self.kv.len()
                     || r.rope_cs.len() != 2 * halves
@@ -5741,6 +5750,11 @@ impl CudaPlan<'_> {
         if let (Some(l), Some(lg)) = (logits, self.logits)
             && want_logits
             && !down(l, lg)
+        {
+            return false;
+        }
+        if let (Some(c), Some(cap)) = (capture, self.capture)
+            && !down(c, cap)
         {
             return false;
         }
@@ -6326,13 +6340,16 @@ impl CudaPlan<'_> {
     }
 }
 
-impl DecodePlan for CudaPlan<'_> {
-    fn tokens(&self) -> usize {
-        self.tokens
-    }
-
-    fn step_rows(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {
-        let ok = self.step_rows_impl(rows, hidden, logits);
+impl CudaPlan<'_> {
+    /// [`Self::step_rows_impl`], then the rows' slots left as a one-token step leaves them.
+    fn step_rows_done(
+        &self,
+        rows: &mut [crate::gpu::decode::Row],
+        hidden: &mut [f32],
+        logits: Option<&mut [f32]>,
+        capture: Option<&mut [f32]>,
+    ) -> bool {
+        let ok = self.step_rows_impl(rows, hidden, logits, capture);
         for r in rows.iter_mut() {
             if let Some(ms) = r.slot.0.as_mut().and_then(|b| b.downcast_mut::<CudaSlot>())
                 && !ms.host_at.is_empty()
@@ -6347,6 +6364,26 @@ impl DecodePlan for CudaPlan<'_> {
             }
         }
         ok
+    }
+}
+
+impl DecodePlan for CudaPlan<'_> {
+    fn tokens(&self) -> usize {
+        self.tokens
+    }
+
+    fn step_rows(&self, rows: &mut [crate::gpu::decode::Row], hidden: &mut [f32], logits: Option<&mut [f32]>) -> bool {
+        self.step_rows_done(rows, hidden, logits, None)
+    }
+
+    fn step_rows_capture(
+        &self,
+        rows: &mut [crate::gpu::decode::Row],
+        hidden: &mut [f32],
+        logits: Option<&mut [f32]>,
+        capture: &mut [f32],
+    ) -> bool {
+        self.step_rows_done(rows, hidden, logits, Some(capture))
     }
 
     fn step(&self, slot: &mut Slot, mut s: Step) -> bool {

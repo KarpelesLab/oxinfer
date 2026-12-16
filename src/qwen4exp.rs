@@ -2298,6 +2298,107 @@ impl<'a> QwenModel<'a> {
         Some((hidden, logits))
     }
 
+    /// One decode step of several sessions, `tokens[i]` appended to `sess[i]`, as rows of one
+    /// step of the multi-token GPU plan ([`crate::gpu::decode::DecodePlan::step_rows_capture`]):
+    /// the logits of each. Every session is advanced as [`Self::exp_gpu_step`] advances it (its
+    /// n-gram context, its indexer's pooled keys, the residual streams its MTP head reads). None
+    /// (nothing changed) when unavailable.
+    pub(crate) fn exp_gpu_step_rows(
+        &self,
+        ex: &Exp<'a>,
+        sess: &mut [&mut QwenSession],
+        tokens: &[u32],
+        fast: bool,
+    ) -> Option<Vec<Vec<f32>>> {
+        let cfg = &self.cfg;
+        let b = tokens.len();
+        if qsa_check() || sess.iter().any(|s| s.exp.is_none() || s.pos + 1 > QSA_GPU_MAX_POS) {
+            return None;
+        }
+        // (The plan of a verification pass of up to 8 tokens.)
+        let plan = self.gpu_multi_plan_pub(b, fast)?;
+        let (h, v, w) = (cfg.hidden_size, cfg.vocab_size, cfg.hc_count * cfg.hidden_size);
+        let mut x = vec![0f32; b * h];
+        for (j, &tok) in tokens.iter().enumerate() {
+            self.embed.row(tok as usize, &mut x[j * h..(j + 1) * h]);
+        }
+        // Each session's inputs as its one-token step's: the RoPE rows of its position, its
+        // n-gram rows, its indexer's keys pooled up to its position.
+        let (mut cs, mut x2) = (Vec::with_capacity(b), Vec::with_capacity(b));
+        for (s, &tok) in sess.iter_mut().zip(tokens) {
+            let pos = s.pos;
+            cs.push(self.exp_rope_rows(s, pos, 1));
+            let es = s.exp.as_mut()?;
+            es.toks.truncate(pos);
+            es.toks.push(tok);
+            x2.push(self.ngram_rows(ex, &es.toks, 1));
+            self.exp_gpu_pool(ex, s, pos);
+        }
+        let mut hidden = vec![0f32; b * h];
+        let mut logits = vec![0f32; b * v];
+        let mut cap = vec![0f32; b * w];
+        let ok = {
+            let _timer = crate::prof::start(crate::prof::Cat::Matmul);
+            type Part<'s> = (&'s mut crate::gpu::decode::Slot, StepRefs<'s>, usize, bool);
+            let mut parts: Vec<Part> = sess
+                .iter_mut()
+                .map(|s| {
+                    let QwenSession {
+                        kv,
+                        gpu,
+                        gdn,
+                        exp,
+                        pos,
+                        gpu_states_kept,
+                        ..
+                    } = &mut **s;
+                    (gpu, exp_step_refs(gdn, kv, exp.as_deref_mut()), *pos, *gpu_states_kept)
+                })
+                .collect();
+            let mut rows: Vec<crate::gpu::decode::Row> = parts
+                .iter_mut()
+                .zip(cs.iter().zip(&x2))
+                .zip(x.chunks(h))
+                .map(|(((slot, (kv, states), pos, kept), (cs, x2)), x)| crate::gpu::decode::Row {
+                    slot,
+                    pos: *pos,
+                    rope_cs: cs,
+                    x,
+                    x2,
+                    kv: &mut kv[..],
+                    states: &mut states[..],
+                    states_kept: *kept,
+                })
+                .collect();
+            plan.step_rows_capture(&mut rows, &mut hidden, Some(&mut logits), &mut cap)
+        };
+        if !ok {
+            if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+                eprintln!("[gpu decode step of {b} rows failed]");
+            }
+            for s in sess.iter_mut() {
+                let pos = s.pos;
+                if let Some(es) = s.exp.as_mut() {
+                    es.toks.truncate(pos);
+                }
+            }
+            return None;
+        }
+        for (j, s) in sess.iter_mut().enumerate() {
+            let pos = s.pos;
+            s.gpu_states_kept = true;
+            if let Some(es) = s.exp.as_mut() {
+                es.last_wide.clear();
+                es.last_wide.extend_from_slice(&cap[j * w..(j + 1) * w]);
+            }
+            self.exp_gpu_repool(ex, s, pos, 1);
+            s.gpu_rec = None;
+            s.rec_span = None;
+            s.pos += 1;
+        }
+        Some(logits.chunks(v).map(<[f32]>::to_vec).collect())
+    }
+
     /// The RoPE rows of a GPU step of `t` tokens at `pos` (see [`Self::exp_gpu_graph`]): per token
     /// cos then sin of its position, then of the first position of the block it ends.
     fn exp_rope_rows(&self, sess: &QwenSession, pos: usize, t: usize) -> Vec<f32> {

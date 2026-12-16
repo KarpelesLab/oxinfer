@@ -965,6 +965,12 @@ pub trait DecodePlan: Send + Sync {
     fn step_rows(&self, _rows: &mut [Row], _hidden: &mut [f32], _logits: Option<&mut [f32]>) -> bool {
         false
     }
+    /// [`Self::step_rows`] of a graph with captured values ([`Graph::capture`]), which come back
+    /// too: `[rows, n]` in `capture`, each row's as a one-token step's [`Step::capture`] (Qwen4's
+    /// residual streams, which its MTP head reads). False (nothing changed) when the plan cannot.
+    fn step_rows_capture(&self, _rows: &mut [Row], _hidden: &mut [f32], _logits: Option<&mut [f32]>, _capture: &mut [f32]) -> bool {
+        false
+    }
 }
 
 /// Per-session device state of a plan (the KV cache copies). Cloning a session starts its copy

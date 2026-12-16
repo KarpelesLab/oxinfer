@@ -157,8 +157,11 @@ impl QwenModel<'_> {
     /// tokens ([`crate::gpu::decode::DecodePlan::step_rows`]: the exact multi-token kernels,
     /// each session's attention on its own cache); on the CPU, [`Self::forward_hidden_batch`]
     /// (bit for bit the one-token steps) and the head over all rows. Sessions the batched paths
-    /// do not take (interventions, captures, Qwen4-Exp, streamed weights, lightning attention)
-    /// run one after the other. Gated DeltaNet layers run on each row's own recurrent states.
+    /// do not take (interventions, captures, streamed weights, lightning attention; Qwen4 on the
+    /// CPU and on a device whose plans have no [`crate::gpu::decode::DecodePlan::step_rows_capture`])
+    /// run one after the other. Gated DeltaNet layers run on each row's own recurrent states;
+    /// Qwen4's rows also take their own n-gram rows, indexer keys and selections
+    /// ([`Self::exp_gpu_step_rows`]).
     pub fn forward_batch(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Vec<Vec<f32>> {
         let b = tokens.len();
         assert!(b > 0 && sess.len() == b, "one token per session");
@@ -193,23 +196,42 @@ impl QwenModel<'_> {
             .collect()
     }
 
-    /// The GPU side of [`Self::forward_batch`] (None, nothing changed, when it cannot).
+    /// The GPU side of [`Self::forward_batch`] (None, nothing changed, when it cannot;
+    /// `OXINFER_BATCH_TRACE=1` says why).
     fn gpu_step_rows(&self, sess: &mut [&mut QwenSession], tokens: &[u32]) -> Option<Vec<Vec<f32>>> {
         let b = tokens.len();
-        if !(2..=8).contains(&b)
-            || self.exp.is_some()
-            || self.stream.is_some()
-            || crate::gpu::decode::check()
-            || sess.iter().any(|s| {
-                s.iv.active()
-                    || !s.capture.is_empty()
-                    || s.positions.is_some()
-                    || s.deepstack.is_some()
-            })
-            // (Lightning attention and LFM3 convs have no batched device step.)
-            || self.layers.iter().any(|l| matches!(l.mixer, Mixer::Lightning(_) | Mixer::Conv(_)))
+        // (Lightning attention and LFM3 convs have no batched device step.)
+        let why = if !(2..=8).contains(&b) {
+            Some("more rows than a plan's")
+        } else if self.stream.is_some() {
+            Some("streamed weights")
+        } else if crate::gpu::decode::check() {
+            Some("OXINFER_GPU_DECODE_CHECK")
+        } else if sess.iter().any(|s| s.iv.active() || !s.capture.is_empty()) {
+            Some("a session with interventions or captures")
+        } else if sess
+            .iter()
+            .any(|s| s.deepstack.is_some() || (s.positions.is_some() && self.exp.is_none()))
         {
+            Some("a session with image positions")
+        } else if self.layers.iter().any(|l| matches!(l.mixer, Mixer::Lightning(_) | Mixer::Conv(_))) {
+            Some("lightning attention or convolution layers")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            if crate::batch::trace() {
+                eprintln!("batch: {b} rows one after the other ({why})");
+            }
             return None;
+        }
+        // Qwen4: its own inputs and session state (`qwen4exp.rs`), the same plan step.
+        if let Some(ex) = &self.exp {
+            let l = self.exp_gpu_step_rows(ex, sess, tokens, crate::batch::fast_for(b));
+            if l.is_none() && crate::batch::trace() {
+                eprintln!("batch: the Qwen4 device plan did not take {b} rows: one after the other");
+            }
+            return l;
         }
         let plan = self.gpu_multi_plan(&[], 8, crate::batch::fast_for(b))?;
         let _timer = prof::start(Cat::Matmul);
