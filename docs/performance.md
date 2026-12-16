@@ -6908,17 +6908,110 @@ too: nothing changed for it (a routed model whose sessions keep checkpoints).
   with its MTP head and with `mtp=0`. After: the same counts and times (8 of 8, 8 of 8, 0.14 s,
 0 of 2): nothing changed for it. The same for the families the
   engine does not feed in parts, and for `Engine::send`.
-- A raw completion that grows (a text read again with more at its end) keeps nothing now,
-  where it kept the shared prefix: its only cut is before its last token. Cuts at fixed
-  multiples of the chunk would give such prompts places to keep; not done.
-- A prompt of more than 512 tokens read while other requests decode is read in chunks of
-  512 (`decode_chunk`), alone in chunks of 1024 or of the plan's size: other passes, so on
-  CUDA other rounding. Not measured here (the requests above are shorter).
+- A raw completion that grows (a text read again with more at its end) kept nothing, where
+  it had kept the shared prefix: its only cut was before its last token. Done since: its
+  passes end every prefill chunk, and it keeps the chunks ([the second
+  round](#the-second-round-chunks-other-requests-other-families-december-17)).
+- A prompt read while other requests decode was said here to be read in chunks of 512: it is
+  only with `decode_chunk=512`, which is not the default (0: the model's chunk, beside other
+  requests as alone). With it the passes did differ, and so did the replies; they no longer
+  do (the second round).
 - The kernels themselves were not changed: CUDA's int8 prompt GEMM still rounds by the rows
   of a step, the last position of a prompt and a short pass are still other kernels than a
   long pass. The engine no longer compares the two.
 - Metal and a discrete CUDA card were not run: the rule is the engine's (the passes follow
   from the prompt and nothing else is kept), and the tiny models' tests ran on the CPU.
+
+##### The second round: chunks, other requests, other families (December 17)
+
+What the first round left open, on the same DGX Spark (`device=cuda` unless said; master
+`57ec2445` is "before").
+
+**A prompt beside other requests.** `contend.py`-style check: a server with `parallel=2`, six
+prompts of 577 to 2813 tokens, each sent alone and then while another request decodes a long
+reply; the reply's text and the first step's log-probabilities compared.
+
+| | before: text, log-probabilities | after |
+|---|---|---|
+| Llama-3.2-1B Q4_K_M, CUDA, default | 6 of 6, 6 of 6 | 6 of 6, 6 of 6 |
+| Llama-3.2-1B Q4_K_M, CUDA, `decode_chunk=512` | 3 of 6, 0 of 6 (up to 0.16) | 6 of 6, 6 of 6 |
+| Qwen3.5-0.8B, CUDA, `decode_chunk=512` | 6 of 6, 0 of 6 (2e-3 to 5e-3) | 6 of 6, 6 of 6 |
+| Llama-3.2-1B Q4_K_M, CPU, default and `decode_chunk=512` | 6 of 6, 6 of 6 | not run again |
+
+So by default a prompt was already read in the same passes beside other requests as alone
+(`decode_chunk` is 0: the text above that said 512 was wrong). With `decode_chunk=N` it was
+not: the cap applied only while another request decoded. It now applies always
+(`batch::Group::prompt_chunk`), so the passes are the prompt's and the option's alone; the
+cost is that a server with `decode_chunk` set reads a prompt in those smaller chunks when it
+is alone too, and nothing for the others. (The CPU's replies were the same before: its prompt
+kernels give a row the same bits in a pass of 512 as in a longer one.) Test
+`engine::pool_slots::tests::a_reply_does_not_depend_on_the_other_requests` (a pool of two, a
+tiny model, a prompt past the cap read while the other slot counts as decoding) fails on the
+rule of before.
+
+**One rule for the passes.** A pass ends at a message cut or `prefill_chunk` tokens after the
+last cut (`generate::pass_ends`; a run of an image's soft tokens is not split where the model
+needs it whole). The same list is what a session records, what a snapshot's footer holds,
+and what a new prompt is compared with: every pass end up to the place kept, not the last two
+(a snapshot read with another chunk had its last ends right and an earlier one wrong: test
+`a_snapshot_read_in_other_passes_is_not_kept`).
+
+**A raw completion that grows** keeps the chunks it shares with its session
+(`a_raw_prompt_that_grows_keeps_its_chunks`: every reply bit for bit the fresh engine's).
+
+Llama-3.2-1B Q4_K_M on CUDA (chunks of 2048 there), `/v1/completions`, one text sent seven
+times, each time longer, 32 tokens of reply each; the same seven prompts each on a server
+just started for the comparison:
+
+| prompt | before: kept, time | after: kept, time | a fresh server |
+|---|---|---|---|
+| 350 tokens | 0, 0.14 s | 0, 0.12 s | 0.13 s |
+| 1050 | 0, 0.16 s | 0, 0.15 s | 0.15 s |
+| 2284 | 0, 0.23 s | 0, 0.22 s | 0.22 s |
+| 2783 | 0, 0.26 s | 2048, 0.14 s | 0.25 s |
+| 3784 | 0, 0.33 s | 2048, 0.20 s | 0.32 s |
+| 3785 | 0, 0.32 s | 2048, 0.20 s | 0.32 s |
+| 4909 | 0, 0.40 s | 2048, 0.35 s | 0.40 s |
+
+7 of 7 replies the fresh server's, before and after. A prompt under one chunk keeps nothing,
+and a session that was never read past a chunk's end has only the ends before it (the 4909
+tokens keep 2048: the session before held 3785, no 4096).
+
+**A next turn finds its cuts without rendering each turn.** A session and a snapshot keep, for
+each cut, a hash of what was rendered to find it (`pass_keys`); a next turn whose earlier
+messages hash the same takes the positions (`a_next_turn_does_not_render_the_turns_before`).
+
+**Other families.** Mistral, LongCat, Ripple and Amazon Ergo sessions go back to any position
+and follow the rule (Ripple in the engine test on its tiny fixture; LongCat, Ergo and Ripple
+module tests compare a cut-back session bit for bit with one that never held the rest;
+Mistral has no tiny fixture and was not run). `Engine::send` on DeepSeek's format, which
+renders the conversation whole, follows it too. Kimi and Raon keep a recurrent state per
+layer that goes back only inside the last pass, Nemotron's Mamba states do not go back: they
+keep nothing of another prompt and all of their own conversation, as before.
+
+**What a next turn costs on a larger model.** Qwen3.8-27B (UD-Q4_K_M GGUF), CUDA on the
+Spark, `think=0`, one request at a time, no prompt cache on disk; a first turn whose reply is
+cut at 300 or 2000 tokens, then the next turn (a short user message, a reply of 300 tokens).
+Two runs each, both given.
+
+| reply before | `prompt_reuse` | next turn keeps | first token | whole next turn |
+|---|---|---|---|---|
+| 300 tokens | `exact` | 70 of 397 | 0.63 s, 0.62 s | 5.03 s, 5.04 s |
+| 300 tokens | `any` | 370 of 397 | 0.24 s, 0.21 s | 4.67 s, 4.68 s |
+| 2000 tokens | `exact` | 71 of 2098 | 2.56 s, 2.53 s | 25.03 s, 24.53 s |
+| 2000 tokens | `any` | 2071 of 2098 | 0.24 s, 0.23 s | 21.65 s, 21.75 s |
+
+The last reply is read again as a prompt: 0.4 s after 300 tokens (the next turn 8% longer),
+2.3 s after 2000 (13% and 16% longer in the two runs, 14% over both; the turn that wrote
+those 2000 tokens took 138 s, against which it is under 2%). It is paid once per reply: the
+same next turn sent again keeps all but its last token under both settings (0.08 to 0.09 s
+to the first token). Against a next turn with a short reply the share is larger: the 2.3 s
+do not depend on it. `prompt_reuse=any` on the model gives the time back and the dependence
+on the session with it.
+
+Left: `Engine::send` on the formats that append a turn to the context; a session with
+checkpoints keeps no chunk end of a raw prompt; the discrete card and Metal were not run for
+this round.
 
 #### DGX Spark CPU (November 2026)
 

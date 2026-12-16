@@ -142,15 +142,25 @@ caps them (each about 650 MB for Inkling-2-Mini with f32 caches, 180 MB with q8;
 session's cache, a checkpoint and a snapshot of the prompt cache are kept only up to a place
 the new prompt is cut at too, and that they were read to in the prompt's own passes: after the
 head the conversations share, after each earlier turn's prompt less its last token, before
-the last token (`generate::prompt_cuts_at`; a snapshot's footer has the ends of its passes,
-`passes`, and one written before has none and is not kept). A pass's kernels follow from its
+the last token (`generate::prompt_cuts_at`), and every prefill chunk between two of those
+(`generate::pass_ends`; a raw prompt, which no message cuts, every chunk from its start). A
+snapshot's footer has the ends of its passes, `passes` (one written before December 17 has
+none and is not kept), and every end up to the place kept must be the prompt's own: a
+snapshot stored with another `prefill_chunk`, or under a `decode_chunk` cap, is not kept past
+where the two chunkings part. The footer's `pass_keys` name the renderings behind the ends
+(a hash of the chat settings, the system prompt and the messages up to a turn), so a next
+turn knows where its earlier turns cut it without rendering each of them again. A pass's kernels follow from its
 length and a reply's tokens are computed by the decoding kernels, so the longest shared
 prefix, which Gemma, Qwen3 and Llama sessions kept until then, held entries a session reading
 the prompt from its start does not compute, and a reply depended on what its session had
 served ([server.md](server.md#concurrent-requests),
 [the measurements](performance.md#what-a-prompt-keeps-of-its-session-december-17)). A next
 turn therefore reads its last reply again. `prompt_reuse=any` (engine / C API / per-model
-server key) keeps the longest prefix as before; `Engine::send` always does.
+server key) keeps the longest prefix as before. `Engine::send` follows the rule on the formats
+that render a conversation whole (DeepSeek V4 / V4.1); on the others it appends the turn to
+the context and goes on after the reply as the model computed it. Mistral, LongCat, Ripple
+and Amazon Ergo sessions go back to any position and follow the rule; Kimi, Raon (recurrent
+states) and Nemotron (Mamba states) do not go back and keep what they kept.
 
 **DeepSeek V4 / V4.1: the same checkpoints.** Every layer keeps a sliding window of raw keys and
 the compressors keep the rows of the windows still pooling, both trimmed as the session goes on

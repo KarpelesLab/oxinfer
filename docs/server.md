@@ -483,8 +483,10 @@ again; on the CPU a request sent again had other bits at every step (another tex
 `--prefill-gemm exact`), and one two tokens short of its session's cache another text.
 Now a prompt is read in the passes its own messages give: after the head its conversations
 share, after each earlier turn's prompt less its last token, and before its last token, which
-is a one-token step; a session (or a snapshot of the prompt cache) is kept up to a place it
-was read to in those same passes, and no further. The reply is then the reply of a session
+is a one-token step, and between two of those places every prefill chunk (`prefill_chunk`: 512 tokens on the
+CPU, the model's on a GPU, 2048 for Llama-3.2-1B on CUDA); a session (or a snapshot of
+the prompt cache) is kept up to the last place it was read to in those same passes, every
+pass before it compared, and no further. The reply is then the reply of a session
 that held nothing, by construction and on every device, for the families the engine feeds in
 parts (Gemma, Llama and the other models on the Qwen path, Inkling-2, DeepSeek V4 / V4.1,
 GLM-5): Llama's 0 of 8 are 8 of 8 on that device, at once on used sessions and sent again one
@@ -498,16 +500,35 @@ took to write: 26 to 28 ms to the first token against 9 to 10 after a reply of 3
 that model). The sessions with checkpoints (Qwen3.5 / 3.6 /
 3.8, Inkling-2, DeepSeek) read their prompts in these passes already; they too read a reply
 again now where they kept it when it came back as the model wrote it. `prompt_reuse=any` (per-model key)
-keeps the longest prefix as before. Not covered: `Engine::send` (the engine's own conversation going on),
-the other families (Mistral, Kimi, Nemotron, LongCat, Ripple, Raon), Qwen4's models with
-n-gram and indexer state (Qwen4-35B-A3B) and a Qwen model with an MTP head and no recurrent
-layers, whose sessions go back to no earlier position: they keep nothing of another request
-and the whole cache of their own conversation, as before (Qwen4-35B-A3B's next turns: 0 of 2
-the replies alone); a raw completion keeps a
-session's cache only when it is the same prompt (it has no cut but the one before its last
-token). [The measurements](performance.md#what-a-prompt-keeps-of-its-session-december-17);
+keeps the longest prefix as before. A raw completion (`/v1/completions`) has no message to cut
+it: its passes end every prefill chunk and before its last token, so a text sent again with
+more at its end keeps the chunks the two share (Llama-3.2-1B on CUDA: a prompt of 2783 tokens that grew from 2284
+keeps 2048 and takes 0.14 s where a fresh server takes 0.25 s; one under a chunk keeps nothing), and a conversation
+that parts from its session inside a long message keeps the chunks before. Mistral, LongCat,
+Ripple and Amazon Ergo sessions go back to any position and follow the same rule since (they
+kept nothing of another request and the whole cache of their own conversation), and so does
+`Engine::send` on the formats that render a conversation whole (DeepSeek V4 / V4.1: the
+session's conversation is a prompt as any other, its second and third replies have the bits
+of the conversation sent whole to an engine that held nothing). The passes do not depend on
+the model's other requests either: `decode_chunk=N`, which caps the prompt chunks, now caps
+them whether or not another request is decoding (it did only then, and a prompt read beside
+a reply ran other passes than alone: with `decode_chunk=512` on a DGX Spark, 0 of 6 replies
+had the first step's log-probabilities of the reply alone, 3 of 6 the text; without it, the
+default, 6 of 6 before and after). Not covered: Kimi and Raon (recurrent attention states
+that go back only inside their last pass) and Nemotron (Mamba states that do not go back at
+all), which keep nothing of another request and the whole cache of their own conversation,
+as before; Qwen4's models with n-gram and indexer state and a Qwen model with an MTP head and
+no recurrent layers, the same; `Engine::send` on the formats that append a turn to the
+context (the command line's chat: every format but DeepSeek's), which goes on after the
+reply as the model computed it; a session with checkpoints (Qwen3.5 / 3.6 / 3.8, Inkling-2,
+DeepSeek), which goes back to its prompts' cuts and not to a chunk's end, so a raw prompt
+that grows keeps nothing there unless a chunk ended at the last prompt's cut.
+[The measurements](performance.md#what-a-prompt-keeps-of-its-session-december-17);
 tests `engine::tests::a_reply_does_not_depend_on_what_its_session_held`,
-`a_reply_does_not_depend_on_the_snapshot_it_starts_from` and `tests/server.rs`
+`a_reply_does_not_depend_on_the_snapshot_it_starts_from`,
+`a_raw_prompt_that_grows_keeps_its_chunks`, `a_snapshot_read_in_other_passes_is_not_kept`,
+`a_next_turn_does_not_render_the_turns_before`, `deepseek_sessions_follow_the_encoder`,
+`engine::pool_slots::tests::a_reply_does_not_depend_on_the_other_requests` and `tests/server.rs`
 `chats_on_used_sessions_match_alone`.
 
 Batched on the GPU: dense models (Qwen3, Llama, Gemma 3 / 4 dense, and Qwen3.5 / 3.6 / 3.8,
@@ -868,7 +889,7 @@ other families' sessions are let go of only under memory pressure). The Status v
 | `parallel` | `--parallel`, server option, model option | sessions of each chat model (default 4) |
 | `max_batch` | model option | most rows of a batched step (default 8) |
 | `batch_fast` | model option | batched steps of 5+ rows on the fast kernels (default off; Metal has such kernels; CUDA's rows are exact, each weight read once for the step, unless `OXINFER_CUDA_MULTI_FAST=1`, then from 2 rows: [performance](performance.md#dgx-spark-cuda-exact-rows-december-17)) |
-| `decode_chunk` | model option | most prompt tokens a chunk reads while others decode (default 0: the model's chunk) |
+| `decode_chunk` | model option | most prompt tokens a chunk reads, alone or beside other requests (default 0: the model's chunk) |
 | `decode_share` | model option | percent of the model's time the decoding requests have while a long prompt is read (default 90; 0: one step between two chunks; at most 95) |
 | `session_cache_gb` | `--session-cache-gb`, server option | memory of all sessions' caches (default `auto`) |
 
