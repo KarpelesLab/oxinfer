@@ -578,12 +578,21 @@ impl Drop for Plain {
     }
 }
 
-/// The files of a directory: their names and bytes.
+/// The files of a directory: their names and bytes. The lock file is listed by name only:
+/// Windows refuses to read a file another process holds a lock on, and it is empty anyway.
 fn files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap())
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let bytes = if name == "member.lock" {
+                Vec::new()
+            } else {
+                std::fs::read(e.path()).unwrap()
+            };
+            (name, bytes)
+        })
         .collect()
 }
 
