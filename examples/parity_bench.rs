@@ -13,6 +13,12 @@
 use anyhow::{Context, ensure};
 use oxinfer::engine::{Engine, EngineOptions, Family, Flow};
 
+/// The CLI's allocator (large buffers on transparent huge pages, Linux), so the tool measures
+/// what the CLI runs.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOC: oxinfer::huge_alloc::HugeAlloc = oxinfer::huge_alloc::HugeAlloc;
+
 fn prompt_length(pps: &[usize], depths: &[usize], pp_depths: &[usize]) -> anyhow::Result<usize> {
     ensure!(
         !pps.iter().chain(depths).chain(pp_depths).any(|&n| n == 0),

@@ -27,6 +27,12 @@ use oxinfer::qwen::QwenModel;
 use oxinfer::safetensors::ModelFiles;
 use std::path::Path;
 
+/// The CLI's allocator (large buffers on transparent huge pages, Linux), so the tool measures
+/// what the CLI runs.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOC: oxinfer::huge_alloc::HugeAlloc = oxinfer::huge_alloc::HugeAlloc;
+
 fn read(p: &str) -> Result<Vec<f32>> {
     Ok(std::fs::read(p)?
         .as_chunks::<4>()

@@ -4,6 +4,7 @@
 //! ```text
 //! planes_check MODEL PROMPT.txt.. [--family inkling|qwen|glm|mistral|deepseek|text] [--quant q8|bf16]
 //!     [-n 200] [--planes 1,2,3] [--rounds 2] [--threads N] [--random LEN,SEEDS] [--sevens] [--prof] [--after G] [--gemm fast,int8x2,int8x3,int8,f32]
+//!     [--device auto|exact --dump DIR [--name NAME] [--split K]] [--check DIR [--at STEP] [--list KL]]
 //! ```
 //!
 //! `MODEL` may be `tiny:KIND`: a tiny random checkpoint written by the library (`inkling`,
@@ -25,6 +26,19 @@
 //!   reference's (what a rounded prompt leaves in the caches, against the float text);
 //! * `--gemm G,..`: the prompt in one pass on each prompt GEMM (`OXINFER_PREFILL_GEMM`'s
 //!   values) against the reference, and its tok/s.
+//!
+//! `--device G --dump DIR` instead runs each prompt as the engine does on the accelerator, with
+//! the prompt GEMM `G` (`auto`: the default prompt; `exact`: the precise one; one a process: a
+//! plan is built once): the prompt in the engine's chunks, then `-n` greedy steps, the tokens
+//! and their logits written to `DIR` as run `NAME` (`--name`, default `G`; `--split K`: the
+//! prompt's first K tokens as the prompt and the others as steps, to find the position where
+//! the prompt's kernels and the steps' part). `--check DIR`, in
+//! a process of its own (on the CPU), runs each prompt the same way on the CPU and then, for
+//! the CPU's run and every run in `DIR`, the prompt and the run's own text in one float pass as
+//! its reference: the steps' KL from that pass, where the text parts from the float text and
+//! from the CPU's, and that step's candidates (`--at STEP`: another step's too; `--list KL`: the steps further
+//! than `KL` from the float pass), which says
+//! whether the CPU or the device is nearer the float pass where they part.
 
 use anyhow::{Context, Result, bail};
 use oxinfer::kernels::{PrefillGemm, set_prefill_gemm};
@@ -32,6 +46,12 @@ use oxinfer::model::Quant;
 use oxinfer::quant::ActPlanes;
 use oxinfer::safetensors::ModelFiles;
 use std::time::Instant;
+
+/// The CLI's allocator (large buffers on transparent huge pages, Linux), so the tool measures
+/// what the CLI runs.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOC: oxinfer::huge_alloc::HugeAlloc = oxinfer::huge_alloc::HugeAlloc;
 
 /// A language model as this tool runs it.
 trait Lm {
@@ -44,6 +64,19 @@ trait Lm {
     fn vocab(&self) -> usize;
     /// `n` planes for the decode products (the output head two at most).
     fn planes(&mut self, n: usize);
+    /// A prompt as the engine reads it (its chunks, the prompt's kernels and plans): the
+    /// logits after its last token.
+    fn prompt(&self, s: &mut Self::Sess, ids: &[u32], chunk: usize) -> Vec<f32> {
+        let rows = oxinfer::kernels::lm_prefill(|| self.pass(s, ids, chunk));
+        rows[rows.len() - self.vocab()..].to_vec()
+    }
+}
+
+/// [`Lm::prompt`] of the engine's own prefill.
+fn engine_prompt<M: oxinfer::generate::TextLm>(m: &M, s: &mut M::Sess, ids: &[u32], chunk: usize) -> Vec<f32> {
+    let hs = oxinfer::generate::prefill(m, s, ids, chunk, &[]);
+    let h = m.hidden_size();
+    m.logits(&hs[hs.len() - h..], 1)
 }
 
 /// The model types whose planes are the process's (`oxinfer::quant::set_act_planes`).
@@ -127,6 +160,9 @@ impl Lm for oxinfer::model::Model<'_> {
     fn planes(&mut self, n: usize) {
         self.act_planes = Some((ActPlanes::all(n), n.min(oxinfer::model::HEAD_PLANES)));
     }
+    fn prompt(&self, s: &mut Self::Sess, ids: &[u32], chunk: usize) -> Vec<f32> {
+        engine_prompt(self, s, ids, chunk)
+    }
 }
 
 impl Lm for oxinfer::mistral4::Mistral4Model<'_> {
@@ -175,6 +211,9 @@ impl Lm for oxinfer::qwen::QwenModel<'_> {
     fn planes(&mut self, n: usize) {
         self.act_planes = Some((ActPlanes::all(n), n.min(oxinfer::qwen::HEAD_PLANES)));
     }
+    fn prompt(&self, s: &mut Self::Sess, ids: &[u32], chunk: usize) -> Vec<f32> {
+        engine_prompt(self, s, ids, chunk)
+    }
 }
 
 impl Lm for oxinfer::inkling::Inkling2Model<'_> {
@@ -209,6 +248,17 @@ struct Opts {
     prof: bool,
     gemm: Vec<(String, PrefillGemm)>,
     after: Option<(String, PrefillGemm)>,
+    /// `--device` / `--name`: the name of the accelerator's run in `--dump`'s folder.
+    device: Option<String>,
+    dump: Option<String>,
+    /// `--check`: the folder of the runs to compare with the CPU's float pass.
+    check: Option<String>,
+    /// `--split K` (with `--dump`): the prompt's first K tokens as the prompt, the others as steps.
+    split: Option<usize>,
+    /// `--list KL`: the steps of each run further than this from the float pass.
+    list: Option<f64>,
+    /// `--at`: the step whose candidates the device mode prints.
+    at: Option<usize>,
 }
 
 fn argmax(v: &[f32]) -> u32 {
@@ -264,7 +314,143 @@ fn load_avg() -> String {
         .unwrap_or_default()
 }
 
+/// The two best tokens of a row: `id logprob, id logprob`.
+fn top_two(row: &[f32]) -> String {
+    let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let lse = m + row
+        .iter()
+        .filter(|t| t.is_finite())
+        .map(|&t| (t as f64 - m).exp())
+        .sum::<f64>()
+        .ln();
+    let a = argmax(row) as usize;
+    let b = (0..row.len())
+        .filter(|&i| i != a)
+        .max_by(|&i, &j| row[i].total_cmp(&row[j]))
+        .unwrap();
+    format!("{a} {:.3}, {b} {:.3}", row[a] as f64 - lse, row[b] as f64 - lse)
+}
+
+/// One run of `--device`: the prompt as the engine reads it, then `n` greedy steps. The tokens
+/// (the prompt's next token first), the rows (`[n + 1, vocab]`) and the prompt's and the
+/// steps' tok/s.
+fn engine_run<M: Lm>(m: &M, ids: &[u32], n: usize, chunk: usize, split: Option<usize>) -> (Vec<u32>, Vec<f32>, f64, f64) {
+    let mut s = m.session();
+    let t0 = Instant::now();
+    // (`--split K`: the prompt's tokens after the first K as steps.)
+    let k = split.map_or(ids.len(), |k| k.clamp(1, ids.len()));
+    let mut first = m.prompt(&mut s, &ids[..k], chunk);
+    for &id in &ids[k..] {
+        first = m.step(&mut s, id);
+    }
+    let pp = ids.len() as f64 / t0.elapsed().as_secs_f64();
+    let (mut toks, mut rows) = (vec![argmax(&first)], first);
+    let t0 = Instant::now();
+    for i in 0..n {
+        let l = m.step(&mut s, toks[i]);
+        toks.push(argmax(&l));
+        rows.extend(l);
+    }
+    (toks, rows, pp, n as f64 / t0.elapsed().as_secs_f64())
+}
+
+fn le_bytes<T: Copy, const N: usize>(v: &[T], f: impl Fn(T) -> [u8; N]) -> Vec<u8> {
+    v.iter().flat_map(|&x| f(x)).collect()
+}
+
+/// `--device G --dump DIR`: the accelerator's run of each prompt, written to `DIR` for `--check`
+/// (a process with an accelerator has no float pass of the CPU to compare with: the pool's
+/// threads dispatch to the device whatever the calling thread asks).
+fn dump_device<M: Lm>(m: &M, prompts: &[(String, Vec<u32>)], o: &Opts, dir: &str) -> Result<()> {
+    anyhow::ensure!(oxinfer::gpu::active().is_some(), "--device: no accelerator");
+    std::fs::create_dir_all(dir)?;
+    let run = o.device.as_deref().unwrap_or("auto");
+    for (name, ids) in prompts {
+        let chunk = oxinfer::generate::default_prefill_chunk(false, true, false);
+        let (toks, rows, pp, tg) = engine_run(m, ids, o.n, chunk, o.split);
+        std::fs::write(format!("{dir}/{name}.{run}.ids"), le_bytes(&toks, u32::to_le_bytes))?;
+        std::fs::write(format!("{dir}/{name}.{run}.rows"), le_bytes(&rows, f32::to_le_bytes))?;
+        println!(
+            "{name}, device, {run}: {} tokens, prompt {pp:.1} tok/s, steps {tg:.2} tok/s (load {})",
+            ids.len(),
+            load_avg()
+        );
+    }
+    Ok(())
+}
+
+/// `--check DIR`: see the module documentation.
+fn check_device<M: Lm>(m: &M, prompts: &[(String, Vec<u32>)], o: &Opts, dir: &str) -> Result<()> {
+    let vocab = m.vocab();
+    for (name, ids) in prompts {
+        println!("## {name}: {} tokens (load {})", ids.len(), load_avg());
+        set_prefill_gemm(PrefillGemm::Auto);
+        let (toks, rows, pp, tg) = engine_run(m, ids, o.n, oxinfer::generate::default_prefill_chunk(false, false, false), None);
+        println!("cpu: prompt {pp:.1} tok/s, steps {tg:.2} tok/s");
+        let mut runs = vec![("cpu".to_string(), toks, rows)];
+        let mut found: Vec<String> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter_map(|f| Some(f.strip_prefix(&format!("{name}."))?.strip_suffix(".ids")?.to_string()))
+            .collect();
+        found.sort();
+        for g in found {
+            let read = |ext: &str| std::fs::read(format!("{dir}/{name}.{g}.{ext}"));
+            let toks: Vec<u32> = read("ids")?.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            let rows: Vec<f32> = read("rows")?.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            anyhow::ensure!(
+                toks.len() == o.n + 1 && rows.len() == (o.n + 1) * vocab,
+                "{name}.{g}: not a run of {} steps",
+                o.n
+            );
+            runs.push((format!("device, {g}"), toks, rows));
+        }
+        set_prefill_gemm(PrefillGemm::Exact);
+        for (run, toks, rows) in &runs {
+            // The prompt and this run's text in one float pass: row `i` of `float` is the
+            // distribution `rows`' row `i` rounds (after the prompt, after each token).
+            let mut all = ids.clone();
+            all.extend(&toks[..o.n]);
+            let float = m.pass(&mut m.session(), &all, all.len());
+            let float = &float[(ids.len() - 1) * vocab..];
+            let part = (0..=o.n).find(|&i| argmax(&float[i * vocab..(i + 1) * vocab]) != toks[i]);
+            let from_cpu = (0..=o.n).find(|&i| runs[0].1[i] != toks[i]);
+            println!(
+                "{run}: {}; parts from the float text at {}, from the CPU's at {}",
+                compare(float, rows, vocab),
+                part.map_or("-".to_string(), |i| format!("step {i}")),
+                from_cpu.map_or("-".to_string(), |i| format!("step {i}")),
+            );
+            if let Some(over) = o.list {
+                let kls: Vec<String> = (0..=o.n)
+                    .map(|i| (i, kl(&float[i * vocab..(i + 1) * vocab], &rows[i * vocab..(i + 1) * vocab])))
+                    .filter(|&(_, k)| k > over)
+                    .map(|(i, k)| format!("{i}: {k:.1e}"))
+                    .collect();
+                println!("  steps over {over:.0e}: {}", kls.join(", "));
+            }
+            let mut at: Vec<usize> = o.at.iter().copied().chain(part).chain(from_cpu).filter(|&i| i <= o.n).collect();
+            at.sort_unstable();
+            at.dedup();
+            for at in at {
+                let (f, r) = (&float[at * vocab..(at + 1) * vocab], &rows[at * vocab..(at + 1) * vocab]);
+                println!(
+                    "  step {at}: KL {:.2e}; float pass {}; this run {}",
+                    kl(f, r),
+                    top_two(f),
+                    top_two(r)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run<M: Lm>(m: &mut M, prompts: &[(String, Vec<u32>)], o: &Opts) {
+    match (&o.dump, &o.check) {
+        (Some(d), _) => return dump_device(m, prompts, o, d).expect("--dump"),
+        (_, Some(d)) => return check_device(m, prompts, o, d).expect("--check"),
+        _ => {}
+    }
     let vocab = m.vocab();
     for (name, ids) in prompts {
         println!("## {name}: {} tokens (load {})", ids.len(), load_avg());
@@ -380,6 +566,12 @@ fn main() -> Result<()> {
         prof: false,
         gemm: Vec::new(),
         after: None,
+        device: None,
+        dump: None,
+        check: None,
+        list: None,
+        split: None,
+        at: None,
     };
     let (mut family, mut quant, mut threads, mut random, mut files_in) = (None, Quant::Q8, None, None, Vec::new());
     while let Some(a) = args.next() {
@@ -413,10 +605,28 @@ fn main() -> Result<()> {
                     o.gemm.push((g.to_string(), g.parse()?));
                 }
             }
+            "--device" => {
+                // (Before the model loads and its plans are built: both keep the choice.)
+                let g = val()?;
+                set_prefill_gemm(g.parse()?);
+                o.device.get_or_insert(g);
+            }
+            "--name" => o.device = Some(val()?),
+            "--dump" => o.dump = Some(val()?),
+            "--check" => o.check = Some(val()?),
+            "--list" => o.list = Some(val()?.parse()?),
+            "--split" => o.split = Some(val()?.parse()?),
+            "--at" => o.at = Some(val()?.parse()?),
             _ => files_in.push(a),
         }
     }
-    oxinfer::gpu::init(&oxinfer::platform::detect(), oxinfer::platform::DevicePref::Cpu)?;
+    anyhow::ensure!(o.device.is_some() == o.dump.is_some(), "--device G goes with --dump DIR");
+    let pref = if o.dump.is_none() {
+        oxinfer::platform::DevicePref::Cpu
+    } else {
+        oxinfer::platform::DevicePref::Auto
+    };
+    oxinfer::gpu::init(&oxinfer::platform::detect(), pref)?;
     oxinfer::pool::init(threads.unwrap_or_else(oxinfer::pool::default_threads));
     // `tiny:KIND`: a tiny random checkpoint of the library's own, written to a temporary folder.
     let tiny = model.strip_prefix("tiny:").map(|k| {

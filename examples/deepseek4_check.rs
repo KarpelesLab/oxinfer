@@ -12,14 +12,17 @@
 //! ```text
 //! deepseek4_check MODEL REF.safetensors [--chunk N] [--cpu] [--mmap]
 //! deepseek4_check MODEL --load [TEXT...]
-//! deepseek4_check MODEL --greedy TEXT|@IDS_FILE N_GEN OUT.bin [--cpu] [--no-stream] [--ids-out FILE]
+//! deepseek4_check MODEL --greedy TEXT|@IDS_FILE N_GEN OUT.bin [--cpu] [--no-stream] [--ids-out FILE] [--all]
 //! ```
 //!
 //! `--greedy` is the counterpart of `tools/llama_logits_dump.cpp` on a real checkpoint (same
 //! output, compared by `qwen_greedy_dump --compare`): the prompt (raw text, tokenized without a
 //! template, or `@file` of whitespace-separated ids) prefilled as the CLI does, then `N_GEN`
 //! greedy tokens one at a time, writing the f32 logits after the prompt and after each of them.
-//! A checkpoint larger than most of RAM is streamed as the CLI streams it.
+//! A checkpoint larger than most of RAM is streamed as the CLI streams it. `--all` writes a row
+//! for every position of the prompt's last prefill chunk (the whole prompt of a streamed model up
+//! to 2048 tokens), not only the last: with `qwen_greedy_dump --kl`, a run's steps against a
+//! float pass (`--cpu`, `OXINFER_PREFILL_GEMM=f32`) over its prompt and its own tokens.
 //!
 //! `--ppl TEXT_FILE N_CTX N_CHUNKS` (GGUF) is `llama-perplexity -c N_CTX --chunks N_CHUNKS` on the
 //! same text: the text tokenized (after a BOS if the header adds one), cut into chunks of `N_CTX`
@@ -48,6 +51,12 @@ use anyhow::{Context, Result};
 use oxinfer::deepseek4::DeepSeek4Model;
 use oxinfer::safetensors::{ModelFiles, SafeTensors};
 use std::path::Path;
+
+/// The CLI's allocator (large buffers on transparent huge pages, Linux), so the tool measures
+/// what the CLI runs.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOC: oxinfer::huge_alloc::HugeAlloc = oxinfer::huge_alloc::HugeAlloc;
 
 fn i64s(st: &SafeTensors, name: &str) -> Result<Vec<u32>> {
     Ok(st
@@ -216,6 +225,7 @@ fn layers_dump(m: &DeepSeek4Model, dir: &Path, prompt: &str, out: &str, split: O
 }
 
 /// `--greedy`: see the module documentation.
+#[allow(clippy::too_many_arguments)]
 fn greedy_dump(
     m: &DeepSeek4Model,
     dir: &Path,
@@ -224,6 +234,7 @@ fn greedy_dump(
     out: &str,
     ids_out: Option<&str>,
     split: Option<usize>,
+    all: bool,
 ) -> Result<()> {
     let ids: Vec<u32> = match prompt.strip_prefix('@') {
         Some(f) => std::fs::read_to_string(f)?
@@ -251,6 +262,11 @@ fn greedy_dump(
     let mut logits = m.logits(&hs[hs.len() - h..], 1);
     eprintln!("[prefill {} tokens: {:.2}s]", ids.len(), t0.elapsed().as_secs_f64());
     let mut bytes = Vec::new();
+    if all && hs.len() > h {
+        // (The positions before the last, whose row the loop below writes.)
+        let rows = hs.len() / h - 1;
+        bytes.extend(m.logits(&hs[..rows * h], rows).iter().flat_map(|v| v.to_le_bytes()));
+    }
     let mut chosen = Vec::new();
     let t1 = std::time::Instant::now();
     for step in 0..=n_gen {
@@ -304,8 +320,10 @@ fn main() -> Result<()> {
     let (mut no_stream, mut ids_out) = (false, None);
     let (mut force_bos, mut skip) = (false, 0usize);
     let mut split = None;
+    let mut all = false;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--all" => all = true,
             "--no-stream" => no_stream = true,
             "--bos" => force_bos = true,
             "--split" => split = Some(args.next().context("--split K")?.parse::<usize>()?),
@@ -346,7 +364,7 @@ fn main() -> Result<()> {
             None
         };
         let r = match (greedy, ppl, layers) {
-            (Some((prompt, n_gen, out)), _, _) => greedy_dump(&m, &dir, &prompt, n_gen, &out, ids_out.as_deref(), split),
+            (Some((prompt, n_gen, out)), _, _) => greedy_dump(&m, &dir, &prompt, n_gen, &out, ids_out.as_deref(), split, all),
             (_, Some((text, n_ctx, n_chunks)), _) => {
                 // A streamed model reads most of its experts in every pass of a few hundred
                 // tokens: one pass per chunk then, as the engine prefills it.
