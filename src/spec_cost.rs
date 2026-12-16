@@ -11,8 +11,8 @@
 //! step measured to price every length, and its first measurement of a length replaces the
 //! guess. The tables are measured on an M5 Max (Qwen3-8B Q4_K_M and Q8_0 verification passes,
 //! the mean of the two formats; see docs/performance.md, `OXINFER_SPEC_SWEEP`), the CUDA ones
-//! on an RTX PRO 6000 and a DGX Spark (one model each): online measurements correct them within
-//! a few rounds of each length.
+//! on an RTX 5080 (Qwen3-8B, two formats) and a DGX Spark (one model): online measurements
+//! correct them within a few rounds of each length.
 
 /// Where verification passes run, for [`CostPrior::detect`].
 ///
@@ -70,17 +70,22 @@ const METAL_EXACT: [f64; 16] = [
 const METAL_FAST: [f64; 16] = [
     1.0, 1.59, 1.61, 1.62, 1.63, 1.64, 1.66, 1.68, 1.9, 1.97, 2.04, 2.11, 2.18, 2.25, 2.32, 2.4,
 ];
-/// CUDA decode plans on a discrete card, measured up to 8 tokens on an RTX PRO 6000
-/// (Qwen4-35B-A3B UD-Q4_K_M with its MTP layer, `--mtp-fixed --draft-tokens 1..7`, the median
-/// verification of each length in 128 tokens of a code reply, two runs each: 6.56, 7.32, 8.14,
-/// 8.75, 9.59, 10.38 and 11.19 ms against 4.71 for a one-token round, `--draft-tokens 0`), with
-/// every step a CUDA graph (one-token steps included, the recurrent states' copies down in the
-/// graph); before the graphs 6.79, 7.49, 8.26, 8.99, 9.74, 10.51 and 11.33 against 4.89. Extended
-/// at the last growth per token beyond. (The table before, 1.23 to 2.42 up to 8 tokens, was
-/// measured on the tree of December 8, whose one-token round took 6.65 ms: the one-token steps
-/// have gained more since than the passes.)
+/// CUDA decode plans on a discrete card: the exact multi-token sweeps, which read each weight
+/// once for a step's tokens. Measured up to 8 tokens on an RTX 5080 (Qwen3-8B with its DSpark
+/// draft, `--spec-draft-fixed --draft-tokens 1..7`, the median verification of 120 tokens of
+/// a prose reply, two runs each; nothing to rewind, the model has no recurrent state): Q4_K_M
+/// 7.5 to 7.6, 7.9 to 8.4, 8.6, 9.3 to 9.7, 10.4 to 10.8, 11.7 to 12.3 and 13.3 ms against
+/// 7.2 for a plain step (137 to 139 tok/s), Q5_K_M 8.3 to 8.4, 8.8 to 9.7, 9.4 to 10.3, 10.2,
+/// 10.7 to 11.8, 11.8 to 12.0 and 12.8 to 13.5 against 7.8 (125 to 130 tok/s); the table is
+/// the mean of the two files' ratios, extended at 0.15 a token beyond (docs/performance.md).
+/// A model of routed experts pays each token's own experts and costs more: the table before
+/// was Qwen4-35B-A3B UD-Q4_K_M with its MTP layer on an RTX PRO 6000 (`--mtp-fixed
+/// --draft-tokens 1..7`: 6.56, 7.32, 8.14, 8.75, 9.59, 10.38 and 11.19 ms against 4.71 for a
+/// one-token round, 1.39 to 2.38), which a dense model's passes were 24% to 30% under. A
+/// prior that is too low is put right by the first round of each length; one that is too
+/// high keeps a policy from trying the length at all.
 const CUDA: [f64; 16] = [
-    1.0, 1.39, 1.55, 1.73, 1.86, 2.04, 2.2, 2.38, 2.55, 2.72, 2.89, 3.06, 3.23, 3.4, 3.57, 3.74,
+    1.0, 1.06, 1.15, 1.22, 1.31, 1.45, 1.59, 1.76, 1.91, 2.06, 2.21, 2.36, 2.51, 2.66, 2.81, 2.96,
 ];
 /// Multi-token steps on a unified-memory device, where a step of several tokens reads each
 /// weight once, which is most of a one-token step there. Measured up to 8 tokens on a DGX

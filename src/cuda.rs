@@ -1004,8 +1004,12 @@ pub(crate) fn mvq_more() -> bool {
 /// is rounded to int8 per block of 32 as for the other int8 matvecs, the CPU's decode kernels
 /// and the routed experts. On a discrete card too (an RTX 5080, ms a step of 1 / 8 rows:
 /// Llama-3.2-1B Q4_0 1.90 / 9.42 -> 1.45 / 3.29, Q3_K_L 2.15 / 11.30 -> 1.36 / 3.05, IQ3_M
-/// 1.88 / 9.05 -> 1.31 / 2.93; Qwen3.5-4B Q3_K_M 5.69 / 27.14 -> 3.98 / 8.98; the other
-/// formats of the list were not measured there).
+/// 1.88 / 9.05 -> 1.31 / 2.93; Qwen3.5-4B Q3_K_M 5.69 / 27.14 -> 3.98 / 8.98; and every other
+/// format of the list on Llama-3.2-1B files of mostly that format: IQ4_NL 1.87 / 9.72 -> 1.32 /
+/// 2.65, Q2_K 1.82 / 8.92 -> 1.14 / 2.63, IQ3_S 1.90 / 9.42 -> 1.25 / 2.76, IQ3_XXS 1.88 /
+/// 11.55 -> 1.14 / 2.66, IQ2_S 1.87 / 11.44 -> 1.10 / 2.56, IQ2_XS 1.83 / 11.07 -> 1.06 /
+/// 2.64, IQ2_XXS 1.76 / 10.85 -> 1.00 / 2.47, IQ1_M 1.90 / 11.42 -> 1.05 / 2.76, IQ1_S 1.85 /
+/// 11.04 -> 1.01 / 2.63; rows the bits of one-token steps in each; docs/performance.md).
 pub(crate) fn mvq_rest(kind: crate::ggml::GgmlType) -> bool {
     use crate::ggml::GgmlType::*;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
