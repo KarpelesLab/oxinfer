@@ -138,6 +138,20 @@ none is kept, the prompt is still fed in the same parts, so the reply does not c
 caps them (each about 650 MB for Inkling-2-Mini with f32 caches, 180 MB with q8; see
 [inkling.md](inkling.md)). Qwen3.5 / 3.6 / 3.8 take them too (below).
 
+**What is kept is what a fresh session computes (`prompt_reuse`).** Since December 17 a
+session's cache, a checkpoint and a snapshot of the prompt cache are kept only up to a place
+the new prompt is cut at too, and that they were read to in the prompt's own passes: after the
+head the conversations share, after each earlier turn's prompt less its last token, before
+the last token (`generate::prompt_cuts_at`; a snapshot's footer has the ends of its passes,
+`passes`, and one written before has none and is not kept). A pass's kernels follow from its
+length and a reply's tokens are computed by the decoding kernels, so the longest shared
+prefix, which Gemma, Qwen3 and Llama sessions kept until then, held entries a session reading
+the prompt from its start does not compute, and a reply depended on what its session had
+served ([server.md](server.md#concurrent-requests),
+[the measurements](performance.md#what-a-prompt-keeps-of-its-session-december-17)). A next
+turn therefore reads its last reply again. `prompt_reuse=any` (engine / C API / per-model
+server key) keeps the longest prefix as before; `Engine::send` always does.
+
 **DeepSeek V4 / V4.1: the same checkpoints.** Every layer keeps a sliding window of raw keys and
 the compressors keep the rows of the windows still pooling, both trimmed as the session goes on
 (64 positions of slack, so speculative rounds can roll back); the compressed keys and the engram

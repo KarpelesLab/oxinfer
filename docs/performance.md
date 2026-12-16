@@ -5957,7 +5957,9 @@ replies of 256 tokens were the same text alone and in a batch of 8 on Llama-3.2-
 runs) and Qwen3.5-0.8B (one), with `OXINFER_PREFILL_GPU=0`: with the fast prompts a request
 that finds its prompt in a session's cache reads the prompt's last token again on the decode
 kernels, and its first step then differs from a fresh prompt's by the GEMMs' rounding, whatever
-the batching (from 3 to 8 of 8 replies the same over eight such runs). Of the bf16 prefill plans only Qwen3.5-0.8B was run: the other families build the
+the batching (from 3 to 8 of 8 replies the same over eight such runs). (Since December 17 a
+prompt's last token is a one-token step in every session, and such a request gets the fresh
+prompt's reply: [what a prompt keeps of its session](#what-a-prompt-keeps-of-its-session-december-17).) Of the bf16 prefill plans only Qwen3.5-0.8B was run: the other families build the
 graphs their GGUF files build.
 
 **Measured and not kept.** Steps of 1024 / 2048 tokens for the prefill plans
@@ -6664,7 +6666,7 @@ left at N = 8, so each timed request keeps the 31 prompt tokens it shares with t
 request that had its session (the chat template's start) and reads the other 47, where
 alone it read all 78 in one pass; the two readings round differently. With `--parallel 16`
 the 8 requests find unused sessions and 8 of 8 replies are the request's alone, before and
-after (1080 and 1072 tok/s in all). The count of replies
+after (1080 and 1072 tok/s in all). (Fixed the same day, [below](#what-a-prompt-keeps-of-its-session-december-17).) The count of replies
 that are the request's alone is the count of sessions never used: 3 of 5, 2 of 6, 1 of 7 and
 0 of 8 at 5, 6, 7 and 8 requests, the same replies with `max_batch=4`, `lookup=0`,
 `gpu_chain=0`, `OXINFER_CUDA_ROWS_GRAPH=0` and `OXINFER_CUDA_MVQT=0`, each request parting at
@@ -6754,6 +6756,141 @@ the machine.
   exact default are for unified memory; a discrete card's plans are as before but for the
   written-out store), Gemma 4 26B-A4B and Qwen3-8B (not on the machine), sessions of
   thousands of tokens, more than 8 requests.
+
+#### What a prompt keeps of its session (December 17)
+
+The 0 of 8 of Llama-3.2-1B above, taken apart on the same machine. `examples/prefix_check`
+feeds one prompt to a session that held nothing, to the session that then holds it (the
+request sent again), and to sessions that read its first K tokens followed by others, and
+compares 64 greedy tokens and the bits of each step's 20 largest log-probabilities.
+Llama-3.2-1B Q4_K_M, 78 tokens of prose, before:
+
+| the session held | CUDA (GB10): kept, tokens the same, largest difference at the first step | CPU (the Spark's) |
+|---|---|---|
+| the prompt (its last token read again) | 77, 64 of 64, 0.16 | 77, 64 of 64, 0.13 |
+| its first 1 or 8 tokens | 1 / 8, the same bits | the same bits |
+| its first 31 | 31, 20 of 64, 0.21 | the same bits |
+| 32, 33, 39, 45 | 64, 64, 16 and 64 of 64, 0.15 to 0.19 | the same bits |
+| 76 (two tokens read) | 76, 16 of 64, 0.08 | 76, 17 of 64, 0.14 |
+
+(No step has the fresh session's bits where a difference is given. At 600 tokens on CUDA every
+session that kept something differs: 16 of 64 tokens after the first 1 or 598, the others the
+same tokens with other bits.) Three things differ, none of them the batching:
+
+- **The last token read again.** A session that holds the whole prompt reads its last token
+  once more for the logits, as a one-token step: the decoding kernels (int8 activations per
+  block of 32 against the stored weights, one token), where the prompt's pass computed that
+  position with the prompt's GEMM. On every device: 0.13 on the CPU with the default prompt
+  GEMM and 0.08 with `--prefill-gemm exact`, 0.16 on CUDA, 0.09 with
+  `OXINFER_CUDA_GEMM_I8=0`, and 6.7e-6 with `gpu_exact=1` (the exact prompt plan against the
+  one-token step: other bits still).
+- **A short pass.** On the CPU a pass of fewer than 8 tokens runs on the decoding kernels (the
+  two tokens after the first 76, and the 0.14); passes of 33 to 77 tokens have the bits of the
+  whole prompt's pass at the same positions.
+- **CUDA's int8 prompt GEMM by the rows of a step.** `gemmq_K` takes its tile from the step's
+  rows (64 x 128 over groups of 8 steps up to 64 rows, 128 x 128 or 256 x 128 past that) and
+  shares the tiles' steps among the blocks by stream-K, the parts of a tile added in the
+  blocks' order: the same sums in another association. With one tile forced
+  (`OXINFER_CUDA_GEMMQ_TILE=128x128` or `256x128`) every pass of the 78-token prompt has the
+  whole pass's bits, down to two rows; with `64x128g` none has; with the f16 GEMM
+  (`OXINFER_CUDA_GEMM_I8=0`, `--prefill-gemm exact`) or the exact plan (`gpu_exact=1`) all
+  have at this length. So a suffix of 47 tokens read alone (the timed requests above) is not
+  the 47 last rows of a pass of 78.
+- **A reply's tokens** are the decoding kernels' too: a next turn that kept its conversation's
+  cache kept entries a session reading the conversation as a prompt does not compute. (What
+  [server.md](server.md#concurrent-requests) listed for a model with a draft
+  or an MTP head holds for every model.)
+
+**What changed** (`prompt_reuse=exact`, the default; engine / per-model server key, `any`
+gives the behaviour of before). Rather than make every kernel of every backend give a row the
+same bits in every pass (the grouped GEMMs of the routed models take their tiles from the
+tokens each expert gets), the passes over a prompt follow from the prompt alone, and a session
+keeps only what such passes computed:
+
+- A prompt is cut (`generate::prompt_cuts_at`) after the head its conversations share (the
+  chat template's start, the system prompt and the tools), after each earlier turn's prompt
+  less its last token (found by rendering the conversation up to each reply: the latest two
+  for a next turn, all of them when a conversation is read from its start), and before its own
+  last token, which is always a one-token step. Sessions with checkpoints (Inkling-2,
+  DeepSeek V4 / V4.1, Qwen3.5 / 3.6 / 3.8) were cut at the first and the last already; now
+  every session of the families the engine feeds in parts is (Gemma, Llama and the other
+  models on the Qwen path), and the command line's own loops with them.
+- A session remembers where the passes behind its entries ended (`Engine::passes`), and so
+  does a snapshot of the prompt cache (its footer's `passes`). A prompt keeps a session's or a
+  snapshot's entries up to the last of those ends that is one of its own cuts, after the same
+  cut as in the prompt. Entries a reply's steps computed are never kept: the next turn reads
+  the reply again, as a prompt.
+- Not changed: `Engine::send` (the engine's own conversation going on) still feeds what
+  follows after the whole cache; the families the engine does not feed in parts (Mistral,
+  Kimi, Nemotron, LongCat, Ripple, Raon) and the Qwen sessions that go back neither to any
+  position nor to a checkpoint (Qwen4's with n-gram and indexer state, an MTP head's without
+  recurrent layers) keep what they kept before.
+
+**After.** `prefix_check` on the same machine: every line has the fresh session's bits (64
+of 64 steps, the 20 largest log-probabilities of each), on CUDA at 78, 600 and 2500 tokens
+and on the CPU at 78 and 600. A raw prompt keeps a session's cache only when it is the same
+prompt, so the sessions that read its first K tokens keep nothing there; a conversation
+keeps up to its cuts (tests `engine::tests::a_reply_does_not_depend_on_what_its_session_held`:
+on a tiny Qwen3, a tiny Llama and a tiny Qwen3.5, the bits of the 64 largest
+log-probabilities of 12 steps after the same request, another question, a question that
+starts as this one, another system prompt, a raw prompt of its first 5 to all but 2 tokens,
+and of a second and a third turn against the conversation read from its start;
+`a_reply_does_not_depend_on_the_snapshot_it_starts_from`: the same from the prompt cache;
+`tests/server.rs` `chats_on_used_sessions_match_alone`).
+
+Through the server on the Spark (`serve --parallel 8 --prompt-cache none --learn-dir none
+--preload`, `device=cuda`, greedy, streamed; a system prompt and eight questions of 74 to 100
+prompt tokens). "Alone" is each request first on a server of its own. Then one server reads
+eight other questions at once (every session has served a request), the eight at once, the
+eight again one by one, a next turn of the first two (the reply sent back, 32 tokens asked)
+and three new questions. Replies equal to the ones alone, the tokens kept, and the time to
+the first token (the machine was building at the same time: the times of a row differ by a
+few ms from run to run):
+
+| | 8 at once on used sessions | the 8 again | a next turn (2) | a new question on a used session |
+|---|---|---|---|---|
+| Llama-3.2-1B Q4_K_M, before | 0 of 8 (46 kept), 1180 tok/s in all | 0 of 8 (all but the last token), 5.5 ms | 1 of 2 (374 of 392, 314 of 331 kept), 9.2 to 9.7 ms | 46 of 82 to 89 kept, 9.1 to 9.2 ms |
+| after | **8 of 8** (44 kept), 1178 tok/s | **8 of 8**, 5.3 ms | **2 of 2** (74 of 361, 85 of 403), 26 to 28 ms | 44 kept, 12.5 to 12.9 ms |
+| Qwen3.5-0.8B bf16 (checkpoints), before | 8 of 8 (22 kept), 606 tok/s | 8 of 8, 10.1 ms | 2 of 2 (356 of 378, 367 of 389: the whole cache), 28 to 32 ms | 22 of 65 to 72 kept, 28 to 40 ms |
+| after | 8 of 8 (22 kept), 599 tok/s | 8 of 8, 10.3 ms | 2 of 2 (56 of 378, 67 of 389), 44 to 48 ms | 22 kept, 31 to 44 ms |
+| Inkling-2-Mini UD-IQ3_XXS (checkpoints; 100 tokens), before | 8 of 8 (29 kept) | 8 of 8, 73 ms | 2 of 2 (55 of 168, 67 of 180), 1.08 to 1.16 s | 29 of 64 to 71 kept, 0.29 to 0.87 s |
+| after | 8 of 8 (29 kept) | 8 of 8, 74 ms | 2 of 2 (55 of 168, 67 of 180), 1.01 to 1.07 s | 29 kept, 0.29 to 0.83 s |
+
+Llama's 0 of 8 are 8 of 8, at once and one by one, at the same rate in all. What it costs is
+on the prompt's side. A new conversation on a used session reads from the head it shares (44
+tokens: the template's start and the system prompt, two fewer than the tokens the two prompts
+happened to share) and ends on a one-token step: 3.5 ms more on Llama-3.2-1B (a step is 4 ms;
+`prefix_check`, raw prompts on a fresh session: 78 tokens in 14.7 ms against 11.5, 600 in 40.9
+against 37.5, so 28% of a short prompt's time and 9% at 600 tokens). A next turn reads the
+last reply again, 300 tokens here: 17 ms more on Llama-3.2-1B and on Qwen3.5-0.8B, where the
+reply took 1.2 s and 2.2 s to write. Qwen3.5's sessions read their prompts in these passes
+before; what changed for them is the next turn, which kept the whole cache when the reply
+came back as the model wrote it (and 2 of 2 were the replies alone here all the same). Inkling-2's
+replies lose their thinking when they come back, so its next turns read them again before
+too: nothing changed for it (a routed model whose sessions keep checkpoints).
+
+**Not covered, and what is left.**
+
+- Qwen4-35B-A3B and the other Qwen4 models with n-gram and indexer state, and a Qwen model
+  with an MTP head and no recurrent layers: such a session goes back neither to any position
+  nor to a checkpoint, keeps nothing of another request (so its 8 of 8) and the whole cache
+  of its own conversation going on, as before. Qwen4-35B-A3B UD-Q4_K_M with the same harness
+  (200 tokens), before this change: 8 of 8 and 8 of 8 with nothing kept (0.14 s to the first
+  token of each), and 0 of 2 next turns the replies alone (267 of 287 and 278 of 298 kept),
+  with its MTP head and with `mtp=0`. After: the same counts and times (8 of 8, 8 of 8, 0.14 s,
+0 of 2): nothing changed for it. The same for the families the
+  engine does not feed in parts, and for `Engine::send`.
+- A raw completion that grows (a text read again with more at its end) keeps nothing now,
+  where it kept the shared prefix: its only cut is before its last token. Cuts at fixed
+  multiples of the chunk would give such prompts places to keep; not done.
+- A prompt of more than 512 tokens read while other requests decode is read in chunks of
+  512 (`decode_chunk`), alone in chunks of 1024 or of the plan's size: other passes, so on
+  CUDA other rounding. Not measured here (the requests above are shorter).
+- The kernels themselves were not changed: CUDA's int8 prompt GEMM still rounds by the rows
+  of a step, the last position of a prompt and a short pass are still other kernels than a
+  long pass. The engine no longer compares the two.
+- Metal and a discrete CUDA card were not run: the rule is the engine's (the passes follow
+  from the prompt and nothing else is kept), and the tiny models' tests ran on the CPU.
 
 #### DGX Spark CPU (November 2026)
 

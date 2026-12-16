@@ -439,7 +439,8 @@ The requests of a model share its device in turns (`src/batch.rs`):
   requests: 23.0 -> 51.8 tok/s in all, [the numbers](performance.md#a-long-prompt-beside-replies-december-2026).)
 
 **Each reply equals the reply its request would get alone** (greedy, or with its own seed): a
-batched row computes exactly what a one-token step of its session would. On the CPU and with the
+batched row computes exactly what a one-token step of its session would, and what a request
+keeps of the session it lands on is what a session that held nothing computes (below). On the CPU and with the
 exact multi-token Metal kernels (the default) the logits are bit for bit those of one-token steps
 (`qwen_batch::tests::forward_batch_logits_match_one_token_steps`, `tests/gpu_chain.rs`). Gemma 4
 26B-A4B Q4_0 once gave 3 of 4 replies equal to their chained ones alone (4 of 4 with
@@ -461,15 +462,53 @@ Qwen3.8-27B UD-Q4_K_M without a draft gave 0 to 1 reply of 2, 4 and 8 at once eq
 alone over 300 tokens. They are the exact sweeps now, at a higher rate than the GEMMs
 ([below](#concurrent-requests-on-cuda-the-families-on-a-dgx-spark)): 2 of 2, 4 of 4 and 8 of
 8, also with its DSpark draft (2 of 2 and 8 of 8, where the draft's replies were 0 of 2 and
-1 of 8). Nor a request whose session keeps a prefix of its prompt from the request before
-(the chat template's start is enough) on a device whose prompt passes round by what they
-read together: Llama-3.2-1B Q4_K_M on that device gave 8 other replies of 8 when every
-session had served a request, and the replies alone when unused sessions were left
-([the measurements](performance.md#dgx-spark-cuda-exact-rows-december-17)). `batch_fast=1` runs batched steps of 5 rows or more on the
+1 of 8). `batch_fast=1` runs batched steps of 5 rows or more on the
 fast-verification kernels (as `fast_verify` does for speculative rounds: logits within ~1e-4 of
 one-token steps, so a reply may then depend on the requests decoded with it): Qwen3-8B Q8_0 at 8
 rows 21 ms a step against 34 ms exact (Q4_K_M 39) (see [performance](performance.md#concurrent-requests-the-server)
 for why exact steps stop scaling there).
+
+**Whatever its session held** (`prompt_reuse=exact`, the default since December 17). A
+session keeps the cache of the request it served, and the next request on it reads only what
+the cache lacks. Until then it kept the longest prefix the two prompts shared, whatever had
+computed it, and the reply depended on the session: a prompt pass's kernels follow from its
+length (on the CPU a pass of fewer than 8 tokens runs on the decoding kernels; CUDA's int8
+prompt GEMM picks its tiles and their shares by the rows of the step), a prompt found whole in
+the cache had its last token read again by a one-token step where the prompt's pass had
+computed it, and a reply's tokens are the decoding kernels' where a session that reads the
+conversation computes them as a prompt. Llama-3.2-1B Q4_K_M on a DGX Spark gave 8 other
+replies of 8 when every session had served a request (each kept the 46 tokens of the chat
+template's start and the system prompt), and 8 other replies of 8 for the same requests sent
+again; on the CPU a request sent again had other bits at every step (another text with
+`--prefill-gemm exact`), and one two tokens short of its session's cache another text.
+Now a prompt is read in the passes its own messages give: after the head its conversations
+share, after each earlier turn's prompt less its last token, and before its last token, which
+is a one-token step; a session (or a snapshot of the prompt cache) is kept up to a place it
+was read to in those same passes, and no further. The reply is then the reply of a session
+that held nothing, by construction and on every device, for the families the engine feeds in
+parts (Gemma, Llama and the other models on the Qwen path, Inkling-2, DeepSeek V4 / V4.1,
+GLM-5): Llama's 0 of 8 are 8 of 8 on that device, at once on used sessions and sent again one
+by one, at the same rate in all (1178 tok/s against 1180), and its next turns 2 of 2 the
+replies of a server that reads the conversation first (1 of 2 before). What it costs: a prompt's last token is a
+step of its own (4 ms on that model: 12.7 ms against 9.2 to the first token of a new
+conversation on a used session), a new conversation is read from the head it shares (not from the middle of a
+message it happens to share with the session's), and a next turn reads the last reply again
+(a reply's entries are never kept; reading it takes a fortieth to a sixtieth of the time it
+took to write: 26 to 28 ms to the first token against 9 to 10 after a reply of 300 tokens on
+that model). The sessions with checkpoints (Qwen3.5 / 3.6 /
+3.8, Inkling-2, DeepSeek) read their prompts in these passes already; they too read a reply
+again now where they kept it when it came back as the model wrote it. `prompt_reuse=any` (per-model key)
+keeps the longest prefix as before. Not covered: `Engine::send` (the engine's own conversation going on),
+the other families (Mistral, Kimi, Nemotron, LongCat, Ripple, Raon), Qwen4's models with
+n-gram and indexer state (Qwen4-35B-A3B) and a Qwen model with an MTP head and no recurrent
+layers, whose sessions go back to no earlier position: they keep nothing of another request
+and the whole cache of their own conversation, as before (Qwen4-35B-A3B's next turns: 0 of 2
+the replies alone); a raw completion keeps a
+session's cache only when it is the same prompt (it has no cut but the one before its last
+token). [The measurements](performance.md#what-a-prompt-keeps-of-its-session-december-17);
+tests `engine::tests::a_reply_does_not_depend_on_what_its_session_held`,
+`a_reply_does_not_depend_on_the_snapshot_it_starts_from` and `tests/server.rs`
+`chats_on_used_sessions_match_alone`.
 
 Batched on the GPU: dense models (Qwen3, Llama, Gemma 3 / 4 dense, and Qwen3.5 / 3.6 / 3.8,
 whose Gated DeltaNet layers run each row's one-token conv and delta-rule kernels on that
