@@ -683,6 +683,11 @@ pub fn decode_rounds_until<D: RoundDecoder + ?Sized>(
     let mut yielded = false;
     let t0 = Instant::now();
     let rounds0 = dec.rounds();
+    // The prompt is read: among the requests waiting for the model the fewest prompt tokens
+    // left go first, and a count left from the prompt (the decoders' own prefills do not end
+    // with it) gave every round to the request with the shortest prompt, the others standing
+    // still until its reply ended.
+    crate::batch::set_remaining(0);
     let first = sampler.sample(logits);
     let mut out = vec![first];
     dec.push(first);

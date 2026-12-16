@@ -12,12 +12,14 @@
 //!   ([`decode_step`]: [`crate::generate::TextLm::forward_batch`]), the weights read once for all
 //!   of them, as soon as every decoding request has its next token (or after
 //!   [`BatchOptions::gather_us`]); a request samples and streams its token outside the turn;
-//! - when both wait, batched steps and other jobs share the device's time: after another job
-//!   (a prompt chunk, say) the decoding requests have the model for as long as that job took
-//!   ([`BatchOptions::decode_share`]), then the next job goes (first come, first served among
-//!   the other jobs, the shortest prompt left first). One step between two chunks would leave
-//!   the replies a token per chunk: a chunk of 2048 tokens of a mixture of experts takes
-//!   seconds.
+//! - **the jobs waiting for the turn** are of two kinds. Short ones (a speculative round, a
+//!   job of a request with at most 256 prompt tokens left to read) go in the order they came,
+//!   a batched step between two of them: replies decoded in rounds take the rounds in turn.
+//!   A long prompt's chunks go the shortest prompt left first, and share the device's time
+//!   with the replies: after a chunk the batched steps and the short jobs have the model for
+//!   [`BatchOptions::decode_share`] of the time, then the next chunk goes. One step between
+//!   two chunks would leave the replies a token per chunk: a chunk of 2048 tokens of a
+//!   mixture of experts takes seconds.
 //!
 //! A request alone on its model takes none of this: its steps run as they would without a group
 //! (speculative decoding, greedy passes chained on the device), so single-request latency is
@@ -117,10 +119,11 @@ impl Default for BatchOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TurnWait {
-    /// The requests decoding on the model, this many: they have it for their share of its time
+    /// The requests replying on the model, this many (decoding in batched steps or in
+    /// speculative rounds): they have it for their share of its time
     /// ([`BatchOptions::decode_share`]) before this request's next job (a prompt chunk).
     Decoding(usize),
-    /// Another request's job (a chunk of its prompt).
+    /// Another request's job (a chunk of its prompt, a round of its reply).
     Job,
 }
 
@@ -172,8 +175,12 @@ struct St {
     done: Vec<(u64, Option<Vec<f32>>)>,
     /// The last job was a batched step.
     last_batch: bool,
-    /// When the turn held now was taken.
+    /// When the turn held now was taken, and whether by a long prompt's job (more than
+    /// [`SHORT_PROMPT`] tokens left to read).
     turn_from: Option<Instant>,
+    turn_long: bool,
+    /// The last job other than a batched step was a long prompt's.
+    last_long: bool,
     /// The decoding requests' share after another job: from when, and for how long, the
     /// batched steps go before the next job waiting for the turn.
     share: Option<(Instant, Duration)>,
@@ -250,39 +257,68 @@ impl Group {
         let ready = !st.pending.is_empty()
             && (st.pending.len() >= st.decoding.min(self.opts.max_batch)
                 || self.gathered(st) >= Duration::from_micros(self.opts.gather_us));
-        // The shortest prompt left first (the first come among equals): short requests get their
-        // first token without waiting for long prompts.
-        let next = st.queue.iter().enumerate().min_by_key(|(i, q)| (q.1, *i)).map(|(_, q)| *q);
+        // Two kinds of jobs wait for the turn. Short ones (rounds of a speculative reply, the
+        // jobs of a request with little left to read, the head of a prompt's last token) go
+        // in the order they came: replies decoded in rounds take them in turn. Long prompts'
+        // chunks go the shortest prompt left first, and wait while the replies have their
+        // share of the time (`shared`); without a share, one short job between two chunks.
+        let short = st.queue.iter().find(|q| q.1 <= SHORT_PROMPT).copied();
+        let long = st
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| q.1 > SHORT_PROMPT)
+            .min_by_key(|(i, q)| (q.1, *i))
+            .map(|(_, q)| *q);
+        let next = match (short, long) {
+            (Some(s), Some(_)) if st.last_long || self.shared(st).is_some() => Some(s),
+            (_, Some(l)) => self.shared(st).is_none().then_some(l),
+            (s, None) => s,
+        };
         match next {
-            // (After another job the decoding requests' steps go first, for their share of the
-            // time: see `shared`. It holds long prompts back, not the short jobs: a request
-            // with little left to read, a round, the head of a prompt's last token.)
-            Some((id, left)) if (!ready || st.last_batch) && (left <= SHORT_PROMPT || self.shared(st).is_none()) => Grant::Solo(id),
+            Some((id, _)) if !ready || st.last_batch => Grant::Solo(id),
             _ if ready => Grant::Batch,
             _ => Grant::Wait,
         }
     }
 
-    /// What is left of the decoding requests' share of the device after another job
+    /// The requests that take the replies' share of the time: those decoding in batched steps
+    /// and those whose short jobs (rounds) wait for the turn or hold it.
+    fn replying(&self, st: &St) -> usize {
+        st.decoding
+            + st.queue.iter().filter(|q| q.1 <= SHORT_PROMPT).count()
+            + usize::from(matches!(st.holder, Some(h) if h != BATCH) && !st.turn_long)
+    }
+
+    /// What is left of the replies' share of the device after a long prompt's chunk
     /// ([`BatchOptions::decode_share`]): wall time, so that a reply whose client reads slowly
-    /// does not hold the prompts back; nothing once nobody decodes. Then the next job goes.
-    /// Without it a decoding request got one step between two prompt chunks: Inkling-2 Mini
-    /// on a DGX Spark, 0.4 tokens a second beside a prompt read in chunks of 2 to 3 seconds.
+    /// does not hold the prompts back; nothing once no reply is there to take it. Then the
+    /// next chunk goes. Without it a decoding request got one step between two prompt chunks:
+    /// Inkling-2 Mini on a DGX Spark, 0.4 tokens a second beside a prompt read in chunks of 2
+    /// to 3 seconds.
     fn shared(&self, st: &St) -> Option<Duration> {
         let (from, len) = st.share?;
-        if st.decoding == 0 {
+        if self.replying(st) == 0 {
             return None;
         }
         Some(len.saturating_sub(from.elapsed())).filter(|d| !d.is_zero())
     }
 
-    /// The turn of a job other than a batched step ended: the decoding requests' share starts.
-    fn end_turn(st: &mut St, share: u32) {
+    /// The turn of a job other than a batched step ended; after a long prompt's, the replies'
+    /// share starts.
+    fn end_turn(&self, st: &mut St) {
         st.holder = None;
         let now = Instant::now();
         st.freed = Some(now);
-        st.share = match st.turn_from.take() {
-            Some(t) if st.decoding > 0 && share > 0 => Some((now, now.duration_since(t) * share / (100 - share))),
+        let from = st.turn_from.take();
+        st.last_long = st.turn_long;
+        if !st.turn_long {
+            return;
+        }
+        st.turn_long = false;
+        let share = self.opts.decode_share;
+        st.share = match from {
+            Some(t) if share > 0 && self.replying(st) > 0 => Some((now, now.duration_since(t) * share / (100 - share))),
             _ => None,
         };
     }
@@ -317,9 +353,15 @@ impl Group {
         }
     }
 
-    /// Takes the turn for member `id` (first come, first served, batched steps in between).
-    fn acquire(&self, id: u64, remaining: usize) {
+    /// Takes the turn for member `id` (see [`Group::grant`] for the order), after giving it up
+    /// if `release` (a request between two of its jobs: it is in the queue again before anyone
+    /// sees the turn free, so the replies' share does not end in between).
+    fn acquire(&self, id: u64, remaining: usize, release: bool) {
         let mut st = self.lock();
+        if release {
+            self.end_turn(&mut st);
+            self.cv.notify_all();
+        }
         if !st.queue.iter().any(|q| q.0 == id) {
             st.queue.push_back((id, remaining));
         }
@@ -331,6 +373,7 @@ impl Group {
                     st.queue.retain(|q| q.0 != id);
                     st.holder = Some(id);
                     st.turn_from = Some(Instant::now());
+                    st.turn_long = remaining > SHORT_PROMPT;
                     st.last_batch = false;
                     st.stats.turns += 1;
                     drop(st);
@@ -344,9 +387,15 @@ impl Group {
                 // (A batch runs on one of its rows' threads: this one may be inside a prompt,
                 // whose thread settings are not a decode step's.)
                 _ => {
-                    let why = match st.holder {
-                        Some(h) if h != BATCH => TurnWait::Job,
-                        _ => TurnWait::Decoding(st.decoding),
+                    // (A long prompt behind the replies' share, or any job behind another's.)
+                    let job = matches!(st.holder, Some(h) if h != BATCH);
+                    let replies = self.replying(&st);
+                    let why = if remaining > SHORT_PROMPT && replies > 0 && !(job && st.turn_long) {
+                        TurnWait::Decoding(replies)
+                    } else if job {
+                        TurnWait::Job
+                    } else {
+                        TurnWait::Decoding(st.decoding)
                     };
                     if told != Some(why)
                         && let Some(hook) = WAIT_HOOK.get()
@@ -365,7 +414,7 @@ impl Group {
 
     fn release(&self) {
         let mut st = self.lock();
-        Self::end_turn(&mut st, self.opts.decode_share);
+        self.end_turn(&mut st);
         drop(st);
         self.cv.notify_all();
     }
@@ -380,6 +429,7 @@ impl Group {
         let idle = st.freed.map(|f| f.elapsed());
         st.holder = Some(BATCH);
         st.last_batch = true;
+        st.last_long = false;
         st.stats.batches += 1;
         st.stats.rows += n as u64;
         drop(st);
@@ -469,7 +519,7 @@ impl Drop for Member {
         }
         st.queue.retain(|q| q.0 != c.id);
         if c.holding {
-            Group::end_turn(&mut st, c.group.opts.decode_share);
+            c.group.end_turn(&mut st);
         }
         drop(st);
         drop(c.run);
@@ -524,7 +574,7 @@ pub fn ensure_turn() {
     }) else {
         return;
     };
-    g.acquire(id, rem);
+    g.acquire(id, rem, false);
     let run = crate::engine::run_lock_static();
     CURRENT.with(|c| {
         if let Some(c) = c.borrow_mut().as_mut() {
@@ -583,10 +633,26 @@ pub fn yield_now() {
         let st = g.lock();
         !st.queue.is_empty() || !st.pending.is_empty()
     };
-    if waiting {
-        give_up();
-        ensure_turn();
+    if !waiting {
+        return;
     }
+    let Some((id, rem, run)) = CURRENT.with(|c| {
+        let mut b = c.borrow_mut();
+        let c = b.as_mut().filter(|c| c.holding)?;
+        c.holding = false;
+        Some((c.id, c.remaining, c.run.take()))
+    }) else {
+        return;
+    };
+    drop(run);
+    g.acquire(id, rem, true);
+    let run = crate::engine::run_lock_static();
+    CURRENT.with(|c| {
+        if let Some(c) = c.borrow_mut().as_mut() {
+            c.holding = true;
+            c.run = Some(run);
+        }
+    });
 }
 
 /// Whether other requests share this thread's group now (greedy chains on the device stop
@@ -785,7 +851,7 @@ mod tests {
 
     /// A request decoding beside a prompt read in `chunks` chunks of `chunk` each, with
     /// `decode_share`: the steps it ran while the prompt was read, and how long that took.
-    fn beside_a_prompt(decode_share: u32, chunks: usize, chunk: Duration) -> (usize, Duration) {
+    fn beside_a_prompt(decode_share: u32, chunks: usize, chunk: Duration, rounds: bool) -> (usize, Duration) {
         let toy = Arc::new(Toy {
             steps: AtomicUsize::new(0),
             widest: AtomicUsize::new(0),
@@ -800,14 +866,22 @@ mod tests {
         let decoder = {
             let (toy, g, reading, done) = (toy.clone(), g.clone(), reading.clone(), done.clone());
             std::thread::spawn(move || {
-                let _m = enter(&g);
-                let _d = decoding();
+                // (`rounds`: a reply decoded in speculative rounds, each a job of its own between
+                // two `yield_now`; else in plain steps, batched.)
+                let _m = enter_with(&g, 40);
+                set_remaining(0);
+                let _d = (!rounds).then(decoding);
                 let mut s = 0usize;
                 // (Steps while the prompt is read: counted from its first chunk to its last.)
                 let mut during = 0usize;
                 while !done.load(Ordering::SeqCst) {
                     let was = reading.load(Ordering::SeqCst);
-                    decode_step(&*toy, &mut s, 7);
+                    if rounds {
+                        yield_now();
+                        std::thread::sleep(Duration::from_micros(300));
+                    } else {
+                        decode_step(&*toy, &mut s, 7);
+                    }
                     if was && !done.load(Ordering::SeqCst) {
                         during += 1;
                     }
@@ -816,7 +890,7 @@ mod tests {
             })
         };
         // The decoder is in the group, decoding, before the prompt starts.
-        while g.lock().decoding == 0 {
+        while g.lock().decoding == 0 && (!rounds || g.lock().members == 0) {
             std::thread::sleep(Duration::from_millis(1));
         }
         let prompt = {
@@ -854,25 +928,93 @@ mod tests {
         // (A batched step takes the process's run lock, which another test of this binary may
         // hold for seconds: an attempt it stalled says nothing, so the best of a few counts.
         // One step between two chunks fails them all.)
-        let best = |share: u32, steps: usize, within: u32| {
+        let best = |share: u32, steps: usize, within: u32, rounds: bool| {
             let mut seen = Vec::new();
             for _ in 0..20 {
-                let (during, took) = beside_a_prompt(share, chunks, chunk);
+                let (during, took) = beside_a_prompt(share, chunks, chunk, rounds);
                 if during >= steps && took < chunk * within {
                     return;
                 }
                 seen.push((during, took));
             }
-            panic!("decode_share={share}: (steps beside a prompt of {chunks} chunks, its time) {seen:?}");
+            panic!("decode_share={share}, rounds {rounds}: (steps beside a prompt of {chunks} chunks, its time) {seen:?}");
         };
         // Seven gaps of a chunk's time each, a step 0.3 ms and its wait: tens of steps a gap,
         // and the prompt in about twice its time alone.
-        best(50, 5 * chunks, 4 * chunks as u32);
+        best(50, 5 * chunks, 4 * chunks as u32, false);
         // Four times the chunk's time: more steps, and the prompt still ends (5 times its time).
-        best(80, 10 * chunks, 10 * chunks as u32);
+        best(80, 10 * chunks, 10 * chunks as u32, false);
+        // A reply decoded in rounds has the same share (it used to take every turn: the prompt
+        // stood still until the reply ended).
+        best(50, 5 * chunks, 4 * chunks as u32, true);
         // `decode_share=0`, what it was: a step between two chunks.
-        let (one, took) = beside_a_prompt(0, chunks, chunk);
-        assert!(one <= 3 * chunks, "{one} steps beside a prompt of {chunks} chunks ({took:?})");
+        for rounds in [false, true] {
+            let (one, took) = beside_a_prompt(0, chunks, chunk, rounds);
+            assert!(
+                one <= 3 * chunks,
+                "rounds {rounds}: {one} steps beside a prompt of {chunks} chunks ({took:?})"
+            );
+        }
+    }
+
+    /// Replies decoded in speculative rounds beside each other take the rounds in turn, whatever
+    /// their prompts' lengths (the count of prompt tokens left, which orders the prompts, stayed
+    /// at the prompt's length through the reply: the shortest prompt's request took every round
+    /// and the others stood still until it ended).
+    #[test]
+    fn rounds_take_turns() {
+        use crate::generate::{Flow, RoundDecoder, decode_rounds_until};
+        use crate::sampler::Sampler;
+        struct Rounds(usize);
+        impl RoundDecoder for Rounds {
+            fn push(&mut self, _: u32) {}
+            fn step(&mut self, _: &mut Sampler, _: usize) -> Vec<u32> {
+                std::thread::sleep(Duration::from_millis(2));
+                self.0 += 1;
+                vec![1]
+            }
+            fn rounds(&self) -> usize {
+                self.0
+            }
+        }
+        const N: usize = 40;
+        let g = Group::new(BatchOptions::default());
+        let done = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        // What the other request had when each one ended.
+        let seen = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let th: Vec<_> = [47usize, 44]
+            .into_iter()
+            .enumerate()
+            .map(|(i, prompt)| {
+                let (g, done, seen, start) = (g.clone(), done.clone(), seen.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    // (A prompt of one chunk: the count of its tokens is never updated.)
+                    let _m = enter_with(&g, prompt);
+                    std::thread::sleep(Duration::from_millis(20));
+                    let d = decode_rounds_until(
+                        &mut Rounds(0),
+                        &[0.0, 1.0],
+                        &mut Sampler::new(0.0, 0, 1.0, 1),
+                        &[],
+                        N,
+                        &mut |t| {
+                            done[i].store(t.len(), Ordering::SeqCst);
+                            Flow::Continue
+                        },
+                        &|| false,
+                    );
+                    seen[i].store(done[1 - i].load(Ordering::SeqCst), Ordering::SeqCst);
+                    assert_eq!(d.0.tokens.len(), N);
+                })
+            })
+            .collect();
+        for t in th {
+            t.join().unwrap();
+        }
+        let first = seen[0].load(Ordering::SeqCst).min(seen[1].load(Ordering::SeqCst));
+        assert!(first >= N / 2, "one reply had {first} of {N} tokens when the other ended");
     }
 
     /// Nobody decoding: jobs follow each other without a share in between.
@@ -882,7 +1024,8 @@ mod tests {
             decode_share: 50,
             ..Default::default()
         });
-        let _m = enter(&g);
+        // (A request with a long prompt left: the share follows its jobs.)
+        let _m = enter_with(&g, 5000);
         std::thread::sleep(Duration::from_millis(5));
         give_up();
         assert!(g.shared(&g.lock()).is_none());
@@ -901,8 +1044,17 @@ mod tests {
             assert_eq!(g.grant(&st), Grant::Solo(78));
             st.queue.clear();
         }
+        // A reply in rounds waiting for the turn takes the share as a decoding request does.
         g.lock().decoding -= 1;
         assert!(g.shared(&g.lock()).is_none());
+        {
+            let mut st = g.lock();
+            st.queue.push_back((79, 0));
+            assert!(g.shared(&st).is_some());
+            st.queue.push_back((77, 5000));
+            assert_eq!(g.grant(&st), Grant::Solo(79));
+            st.queue.clear();
+        }
         ensure_turn();
         drop(_m);
         // `decode_share=0`: a step between two jobs, as before.
@@ -910,11 +1062,21 @@ mod tests {
             decode_share: 0,
             ..Default::default()
         });
-        let _m = enter(&g);
+        let _m = enter_with(&g, 5000);
         g.lock().decoding += 1;
         std::thread::sleep(Duration::from_millis(2));
         give_up();
         assert!(g.shared(&g.lock()).is_none());
+        {
+            // One short job after a chunk, then the next chunk.
+            let mut st = g.lock();
+            st.queue.push_back((77, 5000));
+            st.queue.push_back((79, 0));
+            assert_eq!(g.grant(&st), Grant::Solo(79));
+            st.last_long = false;
+            assert_eq!(g.grant(&st), Grant::Solo(77));
+            st.queue.clear();
+        }
         g.lock().decoding -= 1;
         ensure_turn();
     }

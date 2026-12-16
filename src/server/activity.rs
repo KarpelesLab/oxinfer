@@ -309,7 +309,7 @@ impl RequestInfo {
             "waiting_on": (!self.note.is_empty()).then_some(self.note),
             "turn": self.turn.map(|t| match t {
                 crate::batch::TurnWait::Decoding(n) => json!({"waiting_for": "decoding", "requests": n}),
-                _ => json!({"waiting_for": "prompt"}),
+                _ => json!({"waiting_for": "job"}),
             }),
             "stalled": self.stalled.map(|s| s.round()),
         })
@@ -965,7 +965,7 @@ mod tests {
         assert_eq!(j["stage"], "prompt");
         assert!(a.requests()[0].seq > seq, "a wait that begins is a sign of progress");
         turn_wait(Some(TurnWait::Job));
-        assert_eq!(a.requests()[0].to_json()["turn"], json!({"waiting_for": "prompt"}));
+        assert_eq!(a.requests()[0].to_json()["turn"], json!({"waiting_for": "job"}));
         turn_wait(None);
         assert_eq!(a.requests()[0].turn, None);
     }

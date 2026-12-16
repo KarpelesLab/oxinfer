@@ -511,16 +511,21 @@ batched in these runs (one step per reply in turn: N replies share the 32 tok/s)
 
 One reply, then the prompt:
 
-| | reply, tok/s | reply's first token | prompt's first token |
-| --- | --- | --- | --- |
-| `decode_share=0` (before) | 0.19 while the prompt was read (16 tokens: one per chunk) | 13.6 s (the machine was busy) | 83.6 s (chunks of 4.5 to 12 s: the machine was busy) |
-| `decode_share=50` | 15.6 | 1.8 s | 87.4 s |
-| `decode_share=80` | 26.1 | 1.3 s | 85.7 s |
-| `decode_share=90` (default) | 30.2 | 1.1 s | 87.0 s |
-| `parallel=1` | 32.0 | 0.4 s | 83.9 s |
+| | reply, tok/s over its 1400 tokens | reply's first token | prompt's first token | both done |
+| --- | --- | --- | --- | --- |
+| `decode_share=0` (before) | 9.6: 0.45 while the prompt was read (20 tokens in 44.8 s, one per chunk), then 13.8 beside the other reply | 1.4 s | 44.8 s | 148 s |
+| `decode_share=50` | 15.6 | 1.8 s | 87.4 s | 146 s |
+| `decode_share=80` | 26.1 | 1.3 s | 85.7 s | 125 s |
+| `decode_share=90` (default) | 30.2 | 1.1 s | 87.0 s | 152 s |
+| `parallel=1` | 32.0 | 0.4 s | 83.9 s | 141 s |
 
-The prompt ends at the same time whatever the share (the reply ends first, then the prompt has
-the model: the work is the same); only the reply's speed differs.
+The work is the same in every row and both replies are done at about the same time; what
+changes is who waits. Before, the reply that was streaming stood still for the 45 s of the
+prompt (an earlier run of that row on a busy machine: 16 tokens in 83.6 s, 0.19 tok/s). With a
+share the prompt's first token comes after the first reply's 1400 tokens instead (40 s later
+here, less for a shorter reply), as it does when the requests run one at a time, and the
+prompt's request says that it waits. (The second reply's own 1400 tokens, 29k tokens into its
+context, decode at 25 tok/s alone and 13.8 beside the first.)
 
 Four replies (started 0.5 s apart), then the prompt:
 
@@ -542,6 +547,16 @@ waits is a prompt nobody is reading yet, with a tenth of the time so that replie
 each other cannot hold it for ever. These runs predate the rule that a short request's jobs do
 not wait for the share (the 11 to 24 s first tokens of the share-90 row are three short jobs
 each followed by the decoders' share).
+
+**Replies in speculative rounds.** A reply decoded in rounds that cannot hand over to plain
+steps (a DSpark draft on Qwen3.5 / 3.6 / 3.8) takes the turn for each round. The turn went to
+the job with the fewest prompt tokens left, and a reply kept its prompt's count: of two
+replies the one with the shorter prompt took every round. Qwen3.8-27B UD-Q4_K_M with its
+default DSpark draft, CUDA on the Spark, 300 tokens (alone 12.8 to 14.4 tok/s): two requests
+at once had their first tokens after 0.5 and 22.2 s; four after 0.5, 22.7 and 45.3 s, the
+fourth (the longest prompt, 49 tokens against 45 to 47) with its first token at 0.2 s and
+its 300th 87 s later, shown as generating all along. Rounds now go in the order they came
+(`batch::tests::rounds_take_turns`), and have the replies' share beside a long prompt.
 
 ## Comparison with llama.cpp
 

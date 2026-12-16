@@ -63,7 +63,7 @@ function turnLine(r) {
     const n = r.turn.requests || 0;
     return `Waiting: ${n} ${n === 1 ? 'request' : 'requests'} generating${at}`;
   }
-  return `Waiting for another request's prompt${at}`;
+  return `Waiting for another request's turn${at}`;
 }
 
 function stageLine(r) {

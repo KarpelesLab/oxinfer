@@ -393,11 +393,20 @@ The requests of a model share its device in turns (`src/batch.rs`):
   request at a time in arrival order. The share is wall time, so a reply whose client reads
   slowly does not hold a prompt back, and with nobody decoding the chunks follow each other.
   Short jobs do not wait for the share: a request with 256 prompt tokens or fewer left gets
-  its first token as before, between two batched steps. Several prompts still take the
-  chunks in turn, the shortest left first. A request waiting for its turn says so: its entry
+  its first token as before, between two batched steps, and the rounds of a reply decoded
+  speculatively beside others (a DSpark draft on Qwen3.5 / 3.6 / 3.8, which cannot hand over
+  to plain steps) take the share as batched steps do. Short jobs go in the order they came:
+  replies in rounds take the rounds in turn. (The order used to be the fewest prompt tokens
+  left first for every job, with a count that stayed at the prompt's length through the
+  reply: of two such replies the one with the shorter prompt took every round, and the other
+  stood still, shown as generating, until it ended. Qwen3.8-27B UD-Q4_K_M with its DSpark
+  draft on a DGX Spark, four requests at once: first tokens after 0.5, 22.7 and 45.3 s, and
+  one reply with its first token at 0.2 s and its last 87 s later.) Several long prompts
+  still take the chunks in turn, the shortest left first. A request waiting for its turn says so: its entry
   in `GET /api/web/requests` and `/api/web/activity` has `turn`,
   `{"waiting_for": "decoding", "requests": N}` behind the N requests generating or
-  `{"waiting_for": "prompt"}` behind another prompt's chunk, the Status view's "Doing" column
+  `{"waiting_for": "job"}` behind another request's job (a prompt's chunk, a round), the
+  Status view's "Doing" column
   reads "Waiting: N requests generating (prompt: X of Y tokens)", and it is not taken as
   stuck while it waits (the requests it is behind are the ones watched).
 - **Alone on its model a request runs as before**: speculative decoding (DSpark, MTP, prompt
