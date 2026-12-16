@@ -659,17 +659,18 @@ mod tests {
 
     #[test]
     fn threads_say_what_they_do() {
-        let outer = at("GET /v1/models");
+        // (A label of this test's own: another test's thread may be at a real route.)
+        let outer = at("GET /v1/threads-test");
         {
             let _inner = at("waiting for member spark");
             let mine = spots_json()
                 .into_iter()
-                .find(|v| v["doing"][0] == "GET /v1/models")
+                .find(|v| v["doing"][0] == "GET /v1/threads-test")
                 .expect("this thread is listed");
-            assert_eq!(mine["doing"], json!(["GET /v1/models", "waiting for member spark"]));
+            assert_eq!(mine["doing"], json!(["GET /v1/threads-test", "waiting for member spark"]));
         }
-        assert!(spots_json().iter().any(|v| v["doing"] == json!(["GET /v1/models"])));
+        assert!(spots_json().iter().any(|v| v["doing"] == json!(["GET /v1/threads-test"])));
         drop(outer);
-        assert!(!spots_json().iter().any(|v| v["doing"][0] == "GET /v1/models"));
+        assert!(!spots_json().iter().any(|v| v["doing"][0] == "GET /v1/threads-test"));
     }
 }
