@@ -971,27 +971,31 @@ pub(crate) fn mvxq_kind(id: u32) -> bool {
 }
 
 /// Whether Q5_K and IQ4_XS get the int8 matvecs (`mvq_K` and the rest, as Q4_K, Q6_K and Q8_0
-/// have): on a unified-memory device, where the f32 matvecs of those formats are bound by their
-/// arithmetic (docs/performance.md, "DGX Spark, CUDA: decode kernels"); `OXINFER_CUDA_MVQ_MORE=0`
-/// keeps them on the f32 matvec, `=1` gives them the int8 ones on a discrete card too.
-pub(crate) fn mvq_more(unified: bool) -> bool {
-    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQ_MORE").ok().map(|v| v != "0"))
-        .unwrap_or(unified)
+/// have). First on a unified-memory device, where the f32 matvecs of those formats are bound by
+/// their arithmetic (docs/performance.md, "DGX Spark, CUDA: decode kernels"); on a discrete card
+/// too since they were measured there (an RTX 5080, Llama-3.2-1B, ms a step of 1 / 8 rows:
+/// Q5_K_M 1.85 / 8.75 -> 1.53 / 3.18, IQ4_XS 2.13 / 10.81 -> 1.48 / 2.92: the f32 matvec read
+/// the weights once per row, the int8 sweep once). `OXINFER_CUDA_MVQ_MORE=0` keeps them on the
+/// f32 matvec.
+pub(crate) fn mvq_more() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQ_MORE").map_or(true, |v| v != "0"))
 }
 
-/// Whether `kind` is one of the other formats `MQ` reads as int8 and gets the int8 matvecs too
-/// on a unified-memory device, as [`mvq_more`]'s two (`OXINFER_CUDA_MVQ_REST=0` / `1`: none /
-/// on any device). A step of several tokens then reads their weights once on the int8 sweep
-/// (`mvqt_K`), each token its one-token step's bits, where the f32 matvec's sweep costs as
-/// much as a read per token (DGX Spark, 17408 x 5120 at 8 tokens: IQ3_S 1165 us a grid row
-/// per token, 1555 on the f32 sweep; docs/performance.md). x is rounded to int8 per block of
-/// 32 as for the other int8 matvecs, the CPU's decode kernels and the routed experts.
-pub(crate) fn mvq_rest(kind: crate::ggml::GgmlType, unified: bool) -> bool {
+/// Whether `kind` is one of the other formats `MQ` reads as int8 and gets the int8 matvecs too,
+/// as [`mvq_more`]'s two (`OXINFER_CUDA_MVQ_REST=0`: none). A step of several tokens then reads
+/// their weights once on the int8 sweep (`mvqt_K`), each token its one-token step's bits, where
+/// the f32 matvec's sweep costs as much as a read per token (DGX Spark, 17408 x 5120 at 8
+/// tokens: IQ3_S 1165 us a grid row per token, 1555 on the f32 sweep; docs/performance.md). x
+/// is rounded to int8 per block of 32 as for the other int8 matvecs, the CPU's decode kernels
+/// and the routed experts. On a discrete card too (an RTX 5080, ms a step of 1 / 8 rows:
+/// Llama-3.2-1B Q4_0 1.90 / 9.42 -> 1.45 / 3.29, Q3_K_L 2.15 / 11.30 -> 1.36 / 3.05, IQ3_M
+/// 1.88 / 9.05 -> 1.31 / 2.93; Qwen3.5-4B Q3_K_M 5.69 / 27.14 -> 3.98 / 8.98; the other
+/// formats of the list were not measured there).
+pub(crate) fn mvq_rest(kind: crate::ggml::GgmlType) -> bool {
     use crate::ggml::GgmlType::*;
-    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQ_REST").ok().map(|v| v != "0"))
-        .unwrap_or(unified)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQ_REST").map_or(true, |v| v != "0"))
         && matches!(
             kind,
             IQ4_NL | Q4_0 | Q3_K | Q2_K | IQ3_S | IQ3_XXS | IQ2_XXS | IQ2_XS | IQ2_S | IQ1_S | IQ1_M
@@ -1011,8 +1015,10 @@ pub(crate) fn mvq_rest(kind: crate::ggml::GgmlType, unified: bool) -> bool {
 /// KB of x for 18 bytes of weights: IQ3_S 1239 / 1177 -> 1555 / 1611, IQ2_S 721 / 744 -> 1631 /
 /// 1832, Q2_K 877 / 877 -> 1533 / 1589); on such a device they are on the int8 matvecs
 /// ([`mvq_rest`]), whose sweep of 8 tokens costs a one-token step (IQ3_S 147 -> 190 us).
-/// Not measured on a discrete card. `OXINFER_CUDA_MVFT=0` / `1`: no format / every format, on
-/// any device.
+/// Not on a discrete card: an RTX 5080 gained nothing from it (Qwen3.5-0.8B and 4B in bf16
+/// level, 6.84 / 6.88 and 19.9 / 19.8 ms a step of 8 rows; Llama-3.2-1B IQ3_M on the f32
+/// matvecs 9.05 -> 11.14). `OXINFER_CUDA_MVFT=0` / `1`: no format / every format, on any
+/// device.
 pub(crate) fn mvft_kind(kind: crate::ggml::GgmlType, unified: bool) -> bool {
     use crate::ggml::GgmlType::*;
     static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
@@ -1819,7 +1825,7 @@ impl CudaBackend {
     fn gg_compile(&self, kind: crate::ggml::GgmlType, rows: u32) -> Option<GgKernels> {
         let q8 = {
             use crate::ggml::GgmlType::*;
-            matches!(kind, Q4_K | Q6_K | Q8_0) || (matches!(kind, Q5_K | IQ4_XS) && mvq_more(integrated())) || mvq_rest(kind, integrated())
+            matches!(kind, Q4_K | Q6_K | Q8_0) || (matches!(kind, Q5_K | IQ4_XS) && mvq_more()) || mvq_rest(kind)
         };
         let defs = if mv_stage(kind, integrated()) { "#define MV_STAGE 1\n" } else { "" };
         let mut k = self.gg_compile_id(kind.id(), &kind.to_string(), rows, q8, defs)?;

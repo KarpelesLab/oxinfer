@@ -83,9 +83,8 @@ const PF_ATTN: usize = 32;
 /// GEMM reads them once for all the tokens (DGX Spark, Qwen3.8-27B UD-Q4_K_M: 4 tokens in 250 ms
 /// on the matvecs, 8 in 119 on the GEMMs; docs/performance.md). `OXINFER_CUDA_GEMM_MIN=N` sets it.
 /// Whether a fast multi-token plan runs a matmul over this format as a GEMM: the formats
-/// without an int8 matvec over several tokens in one sweep of the weights (`mvqt_K`: on a
-/// unified-memory device only Q4_1, Q5_0, Q5_1 and the float formats are left without one,
-/// `super::mvq_rest`). On a DGX Spark the `mvqt_K` formats are faster on their matvec at
+/// without an int8 matvec over several tokens in one sweep of the weights (`mvqt_K`: only
+/// Q4_1, Q5_0, Q5_1 and the float formats are left without one, `super::mvq_rest`). On a DGX Spark the `mvqt_K` formats are faster on their matvec at
 /// these sizes (Llama-3.2-1B Q4_K_M, all Q4_K and Q6_K: 8 rows in 6.9 ms against 8.8 on the
 /// GEMMs, 2 in 5.3 against 8.0; Qwen3.8-27B UD-Q3_K_XL with every format on its sweep: 8 rows
 /// in 84 ms against 131 with all but its Q4_K and Q6_K matrices on the GEMMs;
