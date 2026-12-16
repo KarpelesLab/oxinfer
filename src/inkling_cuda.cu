@@ -817,8 +817,9 @@ __device__ __forceinline__ void mvp_body(const W& w, const W& w2, const float* x
         if (lane == 0 && r0 + i < n_out) {
             float act;
             if (gelu) {
+                // (g sigmoid(2 t), not 0.5 g (1 + tanhf t): `dgelu` in `cuda_decode.cu`.)
                 float t = 0.7978845608f * (g + 0.044715f * g * g * g);
-                act = 0.5f * g * (1.0f + tanhf(t));
+                act = g / (1.0f + expf(-2.0f * t));
             } else {
                 act = g / (1.0f + expf(-g));
             }
@@ -2680,7 +2681,7 @@ __device__ __forceinline__ void mvq_body(const W& w, const W& w2, const u8* xq, 
                     float act;
                     if (mode) {
                         float t = 0.7978845608f * (g + 0.044715f * g * g * g);
-                        act = 0.5f * g * (1.0f + tanhf(t));
+                        act = g / (1.0f + expf(-2.0f * t));
                     } else {
                         act = g / (1.0f + expf(-g));
                     }
@@ -2840,7 +2841,7 @@ __device__ __forceinline__ void mvqt_body(const W& w, const W& w2, const u8* xq,
                         float act;
                         if (mode) {
                             float tt = 0.7978845608f * (g + 0.044715f * g * g * g);
-                            act = 0.5f * g * (1.0f + tanhf(tt));
+                            act = g / (1.0f + expf(-2.0f * tt));
                         } else {
                             act = g / (1.0f + expf(-g));
                         }
@@ -2909,7 +2910,7 @@ __device__ __forceinline__ void mvx_body(const W* tab, const W* tab2, const floa
         float a;
         if (gelu) {
             float c = 0.7978845608f * (g + 0.044715f * g * g * g);
-            a = 0.5f * g * (1.0f + tanhf(c));
+            a = g / (1.0f + expf(-2.0f * c));
         } else {
             a = g / (1.0f + expf(-g));
         }
@@ -3031,7 +3032,7 @@ __device__ __forceinline__ void mvxq_body(const W* tab, const W* tab2, const u8*
         float a;
         if (gelu) {
             float c = 0.7978845608f * (g + 0.044715f * g * g * g);
-            a = 0.5f * g * (1.0f + tanhf(c));
+            a = g / (1.0f + expf(-2.0f * c));
         } else {
             a = g / (1.0f + expf(-g));
         }
@@ -3194,7 +3195,7 @@ __device__ __forceinline__ void mvxg_body(const W* tab, const W* tab2, const flo
             float a;
             if (gelu) {
                 float c = 0.7978845608f * (gg + 0.044715f * gg * gg * gg);
-                a = 0.5f * gg * (1.0f + tanhf(c));
+                a = gg / (1.0f + expf(-2.0f * c));
             } else {
                 a = gg / (1.0f + expf(-gg));
             }

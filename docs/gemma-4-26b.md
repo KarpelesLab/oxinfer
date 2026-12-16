@@ -218,4 +218,70 @@ the CPU's three int8 planes against the device's float matvecs, at a step where 
 its token at a log-probability of -0.97 over -1.86 and the device the other at -1.32 over
 -1.85. Not measured: a file whose formats have the int8 matvecs on CUDA (unsloth's Q4_K_M),
 where the steps take the planes (4% of the decode speed on Qwen4), and a CPU float pass as
-the reference of both.
+the reference of both (the next section has it).
+
+### CUDA against the CPU's float pass: the GELU (December 16)
+
+Which of the two is nearer the float pass, the CPU's three planes or the device's float
+products: `examples/planes_check --device G --dump DIR` runs each prompt as the engine does on
+the device and `--check DIR`, a CPU process, compares the CPU's run and the device's with a
+float pass (the CPU's exact prompt GEMM over the prompt and the run's own 200 tokens). The
+seven prompts of the measurement above are gone; these are seven of the same kinds (code,
+prose, a question, Rust, a story, JSON of 44 to 59 tokens, a long one of 642) and 24 more of
+16 to 60 tokens (code in five languages, SQL, YAML, a shell script, prose in four languages,
+a proof, a recipe, a dialogue, an e-mail). One DGX Spark, the same Q4_0 file, load 3 to 17
+from the job.
+
+The device was the one off. Over the 31 prompts with the precise prompt
+(`--prefill-gemm exact`), 201 distributions each:
+
+| 31 texts of 200 greedy tokens, against the float pass | CPU (three planes) | CUDA before | CUDA now |
+|---|---|---|---|
+| mean KL of a step, by text | 1.2e-11 to 5.3e-4 | 6.6e-11 to 4.3e-3 | 2.6e-12 to 5.3e-4 |
+| texts with a mean KL over 1e-6 | 8 | 22 | 10 |
+| steps of the 6231 more than 1e-4 away | 53 | 565 | 57 |
+| texts that part from the float pass's (at step) | 0 | 1 (1) | 0 |
+| texts that are the CPU's | | 30 | 31 |
+
+and it was so with every product exact on the device too (`OXINFER_METAL_MMA=0`: the same
+figures, 566 steps), and with the prompt's tokens after the first fed as steps
+(`--split 1`): not the prompt's kernels, not the float matvecs. With the prompt read on the
+host path and the steps on the device (`OXINFER_PREFILL_GPU=0`) four of the worst texts came
+to 6e-10 to 1e-4 in mean KL over 60 steps (the CPU's: 2e-10 to 1e-4; with the device's prompt
+7e-4 to 1.4e-2), and a device step compared with the CPU's step from the same caches
+(`OXINFER_GPU_DECODE_CHECK=1`) is within 1e-8 in KL at every position: each step is right to
+that, and what it leaves in the caches is not. The keys and values a prompt's steps wrote,
+against a float pass's, by layer (the SQL prompt, 41 tokens; the keys' largest difference over
+the layer's largest key):
+
+| layer | 0 | 1 | 5 | 10 | 11 | 13 to 29 |
+|---|---|---|---|---|---|---|
+| CPU steps | 3e-7 | 6e-7 | 3e-6 | 8e-6 | 5e-6 | 9e-6 to 5e-5 |
+| CUDA steps before | 3e-7 | 6e-6 | 8e-6 | 1.4e-4 | 1.7e-2 | 0.11 to 0.32 |
+| CUDA steps now | 3e-7 | 9e-7 | 3e-6 | 1.2e-5 | 1.6e-5 | 1.3e-5 to 6.7e-5 |
+
+Layer 0's keys and values (a norm and a matvec) agree; what comes after its MLP does not.
+The cause is the GELU of the gate / up pairs and of the experts: the CUDA kernels took it as
+`0.5 g (1 + tanhf(t))`, which cancels for negative gates, with a `tanhf` that
+`--use_fast_math` (the kernels' build) makes the hardware's approximation. They take
+`g / (1 + exp(-2t))` now, the same function in the CPU's form (`kernels::gelu_tanh`), and the
+logits' soft cap a tanh from `expf`. Sums in double in the float matvecs changed nothing
+(tried, not kept). The SQL prompt's first distribution was 0.52 in KL from the float pass
+before and its 201 are within 6e-9 now; the YAML prompt's text parted at its second token (the float pass
+has its token at a log-probability of -0.82 over -1.50, the device had the other at -1.26
+over -1.27: not a near tie) and is the CPU's now.
+
+Speed, `parity_bench` best of 3, three rounds in turn at load 2 to 6: pp512 1918 to 1963 ->
+1929 to 1956, pp4096 894 to 907 -> 898 to 904, tg128 68.7 to 69.2 -> 68.8 to 69.0 tok/s:
+no cost, so it is not an option.
+
+The default prompt (the fast kernels) is as before: 6 of the 31 texts are the CPU's (1.2e-4
+to 2.5e-1 in mean KL from the float pass, 25 parting, eleven of them at their first or
+second token), and `--prefill-gemm exact` gives 31 of 31 for a quarter of the prompt speed
+(the 642-token prompt: 1820 to 1911 against 1392 to 1398 tok/s, two runs each; 28% at 512
+tokens in the table above), over the 15% a default may cost.
+The change reaches every model whose graph has a tanh GELU on CUDA (the Gemma families'
+language models); the SiLU models compute what they did (the logits of 48 greedy
+steps of Qwen4-35B-A3B UD-Q4_K_M and Qwen3.5-0.8B on CUDA are byte-identical before and after). Not changed: the same form in the FLUX kernels
+(`cuda_flux.cu`) and in Metal's (`metal.rs`, whose `precise::tanh` is not the fast one), not
+measured here.

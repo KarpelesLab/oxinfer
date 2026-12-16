@@ -403,7 +403,7 @@ __device__ __forceinline__ void gq_finish(const W& w, const W& w2, const GemmQ& 
                     float* o = p.y + (u64)(map ? map[rr] : rr) * p.ys + cc;
                     if constexpr (PAIR) {
                         // dglu's: SiLU, or the tanh GELU (mode 1).
-                        float act = p.mode ? 0.5f * v * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v))) : v / (1.0f + expf(-v));
+                        float act = p.mode ? v / (1.0f + expf(-2.0f * (0.7978845608f * (v + 0.044715f * v * v * v)))) : v / (1.0f + expf(-v));
                         *o = act * (acc[mt][nt + NT / 2][q] * w2.f);
                     } else {
                         *o = p.mode ? *o + v : v;

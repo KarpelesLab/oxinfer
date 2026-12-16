@@ -3,9 +3,21 @@
 // `sp` points at the step's parameters on the device: sp[0] = the token's position.
 
 __device__ __forceinline__ float dsig(float v) { return 1.0f / (1.0f + expf(-v)); }
+// GELU (tanh form) as a g sigmoid(2 t), which is 0.5 g (1 + tanh t) without its cancellation for
+// negative g, and without tanhf, which `--use_fast_math` makes the hardware's approximation
+// (about 5e-4): the CPU's form (`kernels::gelu_tanh`). With 0.5 g (1 + tanhf t), the keys and
+// values of Gemma 4 26B-A4B's steps were 6e-6 of their largest from the CPU's after one layer
+// (9e-7 with this form, the CPU's 6e-7) and a distribution up to 0.5 in KL (docs/gemma-4-26b.md).
 __device__ __forceinline__ float dgelu(float a) {
     float t = 0.7978845608f * (a + 0.044715f * a * a * a);
-    return 0.5f * a * (1.0f + tanhf(t));
+    return a / (1.0f + expf(-2.0f * t));
+}
+// tanh to a few 1e-7 (tanhf under `--use_fast_math` is the hardware's approximation).
+__device__ __forceinline__ float dtanh(float x) {
+    float a = fabsf(x);
+    if (a < 0.02f) return x * (1.f - x * x * (1.f / 3.f));
+    float e = expf(-2.f * a);
+    return copysignf((1.f - e) / (1.f + e), x);
 }
 // Sum over the block (every thread calls it; blockDim a multiple of 32, at most 1024).
 __device__ __forceinline__ float dblock_sum(float v, float* red) {
@@ -1278,7 +1290,7 @@ __device__ __forceinline__ void dew_one(const float* a, const float* b, float* o
     }
     float v = a[i];
     if (kind == 0) out[i] = v * p0;
-    else if (kind == 1) out[i] = tanhf(v / p0) * p0;
+    else if (kind == 1) out[i] = dtanh(v / p0) * p0;
     else if (kind == 2) out[i] = (v * p0 + b[i] * p1) * p2;
     else { float u = v * p0; out[i] = u / (1.0f + expf(-u)); }
 }
