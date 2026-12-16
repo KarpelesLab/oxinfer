@@ -174,6 +174,8 @@ pub mod split;
 pub mod step1x;
 pub mod step_cache;
 pub mod stream;
+#[doc(hidden)]
+pub mod testdir;
 pub mod token_hook;
 pub mod tokenizer;
 pub mod tools;

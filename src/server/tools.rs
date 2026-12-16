@@ -322,11 +322,8 @@ pub(super) fn depth_video(api: &Arc<Api>, req: &ApiRequest) -> ApiResult<Output>
             .filter(|e| crate::depth_pro::VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
             .unwrap_or("mp4")
             .to_string();
-        let tmp = std::env::temp_dir().join(format!(
-            "oxinfer-depth-{}-{:x}.{ext}",
-            std::process::id(),
-            crate::clock::unix_time().as_nanos()
-        ));
+        let tmp = crate::testdir::runtime(&format!("depth-{:x}.{ext}", crate::clock::unix_time().as_nanos()))
+            .map_err(|e| ApiError::new(500, format!("temporary directory: {e}")))?;
         std::fs::write(&tmp, &file.data).map_err(|e| ApiError::new(500, format!("temporary file: {e}")))?;
         let clip = crate::depth_pro::load_video(&tmp, None);
         let _ = std::fs::remove_file(&tmp);

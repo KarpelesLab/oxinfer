@@ -28,10 +28,8 @@ impl TempFiles {
     /// Writes `bytes` to a new temporary file with extension `ext`.
     pub fn write(&mut self, bytes: &[u8], ext: &str) -> ApiResult<PathBuf> {
         static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join("oxinfer-server");
-        std::fs::create_dir_all(&dir).map_err(|e| ApiError::new(500, format!("create {}: {e}", dir.display())))?;
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let p = dir.join(format!("{}-{n}.{ext}", std::process::id()));
+        let p = crate::testdir::runtime(&format!("{n}.{ext}")).map_err(|e| ApiError::new(500, format!("temporary directory: {e}")))?;
         std::fs::write(&p, bytes).map_err(|e| ApiError::new(500, format!("write {}: {e}", p.display())))?;
         self.0.push(p.clone());
         Ok(p)

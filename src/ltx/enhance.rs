@@ -62,7 +62,7 @@ pub fn enhance(enhancer: &str, prompt: &str, image: Option<&Image>, cache_dir: O
     let messages = match image {
         None => vec![Message::system(T2V_SYSTEM_PROMPT), Message::user(format!("user prompt: {prompt}"))],
         Some(img) => {
-            let f = std::env::temp_dir().join(format!("oxinfer-ltx-enhance-{}.png", std::process::id()));
+            let f = crate::testdir::runtime("ltx-enhance.png")?;
             std::fs::write(&f, crate::png::encode_rgb(img.width, img.height, &img.rgb))?;
             tmp = Some(f.clone());
             let media = crate::engine::Attachments {
