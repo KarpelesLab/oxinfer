@@ -1333,6 +1333,9 @@ pub type RoomHook = Box<dyn Fn() -> bool + Send + Sync>;
 /// once it has changed.
 pub(crate) static DEV_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Passes that ran several sessions' tokens as rows on the device ([`Inkling2Model::row_passes`]).
+static ROW_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// See [`DevSession`]: authoritative while set (the host caches are then stale).
 pub(crate) struct DevBox(pub(crate) Box<dyn DevSession>);
 
@@ -2914,8 +2917,56 @@ impl<'a> Inkling2Model<'a> {
         let d = self.device()?;
         let x = self.embed_rows(tokens, &[]);
         let l = d.run_rows(self, sess, &x)?;
+        ROW_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let u = self.cfg.unpadded_vocab_size;
         Some(l.chunks_exact(u).map(<[f32]>::to_vec).collect())
+    }
+
+    /// How many passes of this process ran several sessions' tokens as rows on the device
+    /// ([`Self::forward_rows`]; tests and benchmarks).
+    pub fn row_passes() -> u64 {
+        ROW_PASSES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// [`crate::generate::TextLm::forward_batch`]: one pass of rows on the device where it takes
+    /// them all ([`Self::forward_rows`]). With sessions the device does not take (kept on the
+    /// host for want of device memory, or with interventions) beside two or more it does, the
+    /// latter are still one pass of rows and each of the former runs its own pass where it is:
+    /// one session on the host no longer makes every other one step alone (on a 16 GB card with
+    /// four places, three requests beside one on the CPU ran three passes a step, not one).
+    /// Otherwise one pass after the other.
+    pub fn forward_each_or_rows(&self, sess: &mut [&mut Inkling2Session], tokens: &[u32]) -> Vec<Vec<f32>> {
+        if let Some(l) = self.forward_rows(sess, tokens) {
+            return l;
+        }
+        let n = tokens.len();
+        let dev: Vec<bool> = sess.iter().map(|s| !(s.iv.active() || s.dev_off)).collect();
+        let on = dev.iter().filter(|&&d| d).count();
+        let mut out: Vec<Vec<f32>> = vec![Vec::new(); n];
+        // (`OXINFER_INKLING_HOST_SPLIT=0`: every session its own pass, as before.)
+        static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let split = *SPLIT.get_or_init(|| std::env::var("OXINFER_INKLING_HOST_SPLIT").map_or(true, |v| v != "0"));
+        if split && (2..n).contains(&on) && sess.len() == n {
+            let mut refs: Vec<&mut Inkling2Session> = Vec::with_capacity(on);
+            let mut ts = Vec::with_capacity(on);
+            for ((s, &d), &t) in sess.iter_mut().zip(&dev).zip(tokens) {
+                if d {
+                    refs.push(&mut **s);
+                    ts.push(t);
+                }
+            }
+            if let Some(l) = self.forward_rows(&mut refs, &ts) {
+                for (o, l) in out.iter_mut().zip(&dev).filter(|(_, d)| **d).map(|(o, _)| o).zip(l) {
+                    *o = l;
+                }
+            }
+        }
+        for ((s, &t), o) in sess.iter_mut().zip(tokens).zip(out.iter_mut()) {
+            if o.is_empty() {
+                *o = self.forward(s, &[t]);
+            }
+        }
+        out
     }
 
     /// Runs `tokens` and returns the logits after the last one.
@@ -3727,13 +3778,7 @@ impl crate::generate::TextLm for Inkling2Model<'_> {
         Inkling2Model::forward(self, sess, tokens)
     }
     fn forward_batch(&self, sess: &mut [&mut Inkling2Session], tokens: &[u32]) -> Vec<Vec<f32>> {
-        if let Some(l) = self.forward_rows(sess, tokens) {
-            return l;
-        }
-        sess.iter_mut()
-            .zip(tokens)
-            .map(|(s, &t)| Inkling2Model::forward(self, s, &[t]))
-            .collect()
+        self.forward_each_or_rows(sess, tokens)
     }
     fn decode_greedy(
         &self,
