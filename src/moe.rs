@@ -433,6 +433,29 @@ impl<'a> Experts<'a> {
             .collect()
     }
 
+    /// The length of pass from which an accelerator that copies a pass's experts to itself
+    /// takes them in every block (`Backend::moe_transient_min_rows` rows for each expert of the
+    /// set, which is the most a pass routes to): None without such an accelerator, with the
+    /// offload off, and for experts it keeps resident or leaves to the CPU. An estimate, for the
+    /// kernels of what stays on the CPU in such a pass: the backend may still refuse the copies.
+    pub(crate) fn device_copies_from(&self) -> Option<usize> {
+        let be = crate::gpu::active()?;
+        if !crate::gpu::moe_offload() || !self.act.on_device() || self.lora_active() || self.interleaved {
+            return None;
+        }
+        let transient = self.wrap_per_pass.load(std::sync::atomic::Ordering::Relaxed)
+            || self.down.iter().any(|l| l.is_transient())
+            || self.gate_up.iter().any(|g| match g {
+                GateUp::Fused(l) => l.is_transient(),
+                GateUp::Split(a, b) => a.is_transient() || b.is_transient(),
+            });
+        let w = match self.gate_up.first()? {
+            GateUp::Fused(l) | GateUp::Split(l, _) => l.as_ref(),
+        };
+        let rows = be.moe_transient_min_rows(&w);
+        (transient && rows > 0 && self.top_k > 0).then(|| (rows * self.n_experts()).div_ceil(self.top_k))
+    }
+
     /// The routed experts on the active accelerator (`Backend::moe`), if it takes them: fused
     /// or split gate/up weights that are not streamed, and a prefill-sized pass.
     fn forward_device(&self, x: &[f32], t: usize, h: usize, routes: &[Vec<(usize, f32)>], y: &mut [f32]) -> bool {
@@ -1093,6 +1116,16 @@ mod tests {
 
     /// Serializes the tests that switch the batched kernels off (a process-wide setting).
     static BATCHED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Resident experts are no accelerator's copies of a pass, with one or without: the kernels
+    /// of what a pass leaves to the CPU are chosen as for a pass on the CPU.
+    #[test]
+    fn resident_experts_are_no_pass_copies() {
+        let (mi, h) = (32usize, 64usize);
+        let lin = |n_out: usize, n_in: usize| Lin::q8(crate::quant::quantize_f32(&vec![0.01f32; n_out * n_in], n_out, n_in));
+        let ex = Experts::fused(vec![lin(2 * mi, h), lin(2 * mi, h)], vec![lin(h, mi), lin(h, mi)], 1, mi, Act::Silu);
+        assert_eq!(ex.device_copies_from(), None);
+    }
 
     /// Fused gate/up weights whose rows alternate (Inkling-2's `w13_weight`) give what gate rows
     /// then up rows give, on bf16 and on Q8 weights: decode, short passes and grouped prefill.

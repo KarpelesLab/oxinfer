@@ -372,6 +372,10 @@ pub struct DeepSeek4Session {
     )]
     gpu: crate::gpu::decode::Slot,
     gpu_kept: usize,
+    /// Where the prompt ends one of whose passes gave its experts to an accelerator
+    /// (`DeepSeek4Model::device_experts`): its later passes take the CPU's exact kernels as
+    /// that one did, whatever their length.
+    exact_to: usize,
     /// Checkpoints of earlier positions, lowest first ([`DeepSeek4Session::checkpoint`]; shared
     /// by the session's copies).
     checkpoints: Vec<std::sync::Arc<Checkpoint>>,
@@ -447,6 +451,7 @@ impl DeepSeek4Session {
         self.eng.truncate(pos);
         self.pos = pos;
         self.gpu_kept = self.gpu_kept.min(pos);
+        self.exact_to = self.exact_to.min(pos);
     }
 
     /// Takes a `Checkpoint` of the current position (none when there is one already or `max`
@@ -540,6 +545,7 @@ impl DeepSeek4Session {
         self.eng.truncate(len);
         self.pos = len;
         self.gpu_kept = self.gpu_kept.min(len);
+        self.exact_to = self.exact_to.min(len);
         self.checkpoints.retain(|c| c.pos <= len);
         Ok(())
     }
@@ -624,6 +630,7 @@ impl crate::snapshot::SessionState for DeepSeek4Session {
         self.pos = pos;
         self.gpu = Default::default();
         self.gpu_kept = 0;
+        self.exact_to = 0;
         self.checkpoints.clear();
         Ok(())
     }
@@ -1188,6 +1195,7 @@ impl<'a> DeepSeek4Model<'a> {
             iv: Default::default(),
             gpu: Default::default(),
             gpu_kept: 0,
+            exact_to: 0,
             checkpoints: Vec::new(),
         }
     }
@@ -1355,10 +1363,44 @@ impl<'a> DeepSeek4Model<'a> {
             && crate::kernels::in_lm_prefill()
             && crate::kernels::prefill_gemm() == PrefillGemm::Auto
         {
-            let k = PassKernels::current().with_prefill(PrefillGemm::Hybrid);
+            // (A prompt with such a pass: all of it from there, a short last pass too.)
+            if self.device_experts(tokens.len()) {
+                sess.exact_to = sess.pos + tokens.len() + crate::generate::prompt_ahead();
+            }
+            let g = if sess.pos < sess.exact_to {
+                PrefillGemm::Exact
+            } else {
+                PrefillGemm::Hybrid
+            };
+            let k = PassKernels::current().with_prefill(g);
             return k.run(|| self.forward_pass(sess, tokens, mm, layers, feats));
         }
         self.forward_pass(sess, tokens, mm, layers, feats)
+    }
+
+    /// Whether a pass of `t` tokens of a V4.1 model gives its routed experts to an accelerator
+    /// as copies of the pass ([`crate::moe::Experts::device_copies_from`]: CUDA with GGUF
+    /// experts, from 24 rows an expert, 1,536 tokens here). What a prompt leaves to the CPU
+    /// from such a pass on (`DeepSeek4Session::exact_to`) takes the exact kernels instead of
+    /// the two int8 planes: the accelerator's products are exact, so the CPU's rounding is all
+    /// that moves the pass, and it turns the routers' closest choices (one of 3,080 with a
+    /// margin under 5e-6 is enough, and every choice after it follows).
+    /// DeepSeek-V4.1-Flash-1214 UD-IQ1_S on a DGX Spark, a 2,095-token prompt: 22,352 of its
+    /// 83,840 choices were not the CPU's exact pass's and its positions 5.8e-2 in mean KL from
+    /// the float pass; 177 and 3.1e-4 now, which is the pass under `--prefill-gemm exact`, and
+    /// the 200 greedy tokens after it are those after the CPU's exact prompt (they parted at
+    /// the first). The prompt takes 55.1 to 56.0 s before and 55.3 to 55.8 s now at 2,042
+    /// tokens, 150.5 to 155.1 s and 155.8 to 157.5 s at 4,716, 242.5 to 246.2 s and 246.7 to
+    /// 248.9 s at 7,078 (docs/deepseek-v4.md). A prompt whose every pass is shorter keeps the
+    /// two planes: the exact kernels take 21% of its speed at 519 tokens, where the experts
+    /// are the CPU's (`--prefill-gemm exact` or `int8x3` for those).
+    fn device_experts(&self, t: usize) -> bool {
+        self.cfg.v41
+            && self
+                .layers
+                .first()
+                .and_then(|l| l.moe.experts.device_copies_from())
+                .is_some_and(|n| t >= n)
     }
 
     /// [`Self::forward_capture_mm`] on the calling thread's kernels.
