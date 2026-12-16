@@ -6401,6 +6401,9 @@ mod tests {
         g.rope_halves = vec![hd / 2];
         g.kv = vec![(nkv, hd)];
         g.states = vec![nv * hdk * hdv, (kc - 1) * conv_dim];
+        // (Captured: the attention's output, which nothing writes after it; the batched rows
+        // below read it back, `step_rows_capture`.)
+        g.capture = Some((att, nh * hd));
         let lin = |i: usize, x, y, mode| Op::Linear {
             w: WeightRef::Gguf(&ms[i]),
             dev: &devs[i],
@@ -6751,9 +6754,9 @@ mod tests {
         }
         // Batched rows (`step_rows`, the server's concurrent requests): eight sequences at
         // different positions, a token of each per step, give each sequence's one-token steps'
-        // bits (hidden states, keys, values, recurrent states), with the f32 and int8 matvecs;
-        // on the fast multi-token plans (the rows in one GEMM) they are within the GEMMs'
-        // rounding of them.
+        // bits (hidden states, keys, values, recurrent states, and every other step the captured
+        // values, `step_rows_capture`), with the f32 and int8 matvecs; on the fast multi-token
+        // plans (the rows in one GEMM) they are within the GEMMs' rounding of them.
         for (what, one, multi, exact) in [
             ("f32", &one, &multi, true),
             ("int8", &one_q, &multi_q, true),
@@ -6772,16 +6775,22 @@ mod tests {
                 s0: Vec<f32>,
                 s1: Vec<f32>,
                 hs: Vec<f32>,
+                caps: Vec<f32>,
             }
+            let nc = nh * hd;
+            // Whether batched step `st` reads the captured values back.
+            let captured = |st: usize| st % 2 == 1 && st + 2 < steps;
             let fresh = || Seq {
                 slot: Slot(None),
                 cache: LayerCache::new(nkv, hd),
                 s0: vec![0f32; nv * hdk * hdv],
                 s1: vec![0f32; (kc - 1) * conv_dim],
                 hs: Vec::new(),
+                caps: Vec::new(),
             };
             let single = |q: &mut Seq, j: usize, i: usize, kept: bool| {
                 let mut hid = vec![0f32; h];
+                let mut cap = vec![0f32; nc];
                 let mut kv = [&mut q.cache];
                 let mut states: [&mut [f32]; 2] = [&mut q.s0, &mut q.s1];
                 let r = tok(j, i);
@@ -6798,12 +6807,15 @@ mod tests {
                         hidden: &mut hid,
                         logits: None,
                         params: None,
-                        capture: None,
+                        capture: Some(&mut cap),
                         scratch: false,
                         states_kept: kept,
                     },
                 ));
                 q.hs.extend_from_slice(&hid);
+                if i >= starts[j] && captured(i - starts[j]) {
+                    q.caps.extend_from_slice(&cap);
+                }
             };
             let mut alone: Vec<Seq> = (0..nseq).map(|_| fresh()).collect();
             let mut batch: Vec<Seq> = (0..nseq).map(|_| fresh()).collect();
@@ -6846,11 +6858,22 @@ mod tests {
                         }
                     })
                     .collect();
-                assert!(multi.step_rows(&mut rows, &mut hid, None), "{what}: step_rows declined");
+                let mut cap = vec![0f32; nseq * nc];
+                if captured(st) {
+                    assert!(
+                        multi.step_rows_capture(&mut rows, &mut hid, None, &mut cap),
+                        "{what}: step_rows_capture declined"
+                    );
+                } else {
+                    assert!(multi.step_rows(&mut rows, &mut hid, None), "{what}: step_rows declined");
+                }
                 drop(rows);
                 drop(parts);
                 for (j, q) in batch.iter_mut().enumerate() {
                     q.hs.extend_from_slice(&hid[j * h..(j + 1) * h]);
+                    if captured(st) {
+                        q.caps.extend_from_slice(&cap[j * nc..(j + 1) * nc]);
+                    }
                 }
             }
             for (j, (a, b)) in alone.iter().zip(&batch).enumerate() {
@@ -6867,6 +6890,8 @@ mod tests {
                 };
                 assert_eq!(b.cache.len, starts[j] + steps);
                 assert!(same(&a.hs, &b.hs), "{what} rows: sequence {j}'s hidden states differ");
+                assert_eq!(a.caps.len(), (steps - 2) / 2 * nc);
+                assert!(same(&a.caps, &b.caps), "{what} rows: sequence {j}'s captured values differ");
                 assert!(same(a.cache.data().0, b.cache.data().0), "{what} rows: sequence {j}'s keys differ");
                 assert!(
                     same(a.cache.data().1, b.cache.data().1),
