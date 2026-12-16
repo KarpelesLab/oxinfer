@@ -404,6 +404,21 @@ pub struct EngineOptions {
     /// ([`crate::generate::prompt_cuts`]), so the setting does not change a reply. Key
     /// `prompt_checkpoints`.
     pub prompt_checkpoints: Option<usize>,
+    /// What a prompt may keep of what its session holds from earlier calls
+    /// ([`Engine::chat`], [`Engine::complete_cached`]). `Some(true)` or None (the default): the
+    /// prompt is read in the passes its own messages give ([`crate::generate::prompt_cuts_at`]:
+    /// after the head its conversations share, after each earlier turn's prompt but its last
+    /// token, and before its own last token), and a session's or a stored snapshot's entries are
+    /// kept up to a cut they were read to in those same passes, so a reply is the one a
+    /// session that never held anything gives (a pass's kernels follow from its length, and a
+    /// reply's tokens are computed by the decoding kernels: both are read again). `Some(false)`:
+    /// as before, the longest prefix the session or a snapshot shares with the prompt, whatever
+    /// computed it, which reads fewer tokens (none of a reply the next turn sends back as the
+    /// model wrote it) and leaves a reply to depend on its session's past in rounding. For the
+    /// families the engine feeds a prompt in parts (Gemma, Qwen, Llama and the other models on
+    /// the Qwen path, Inkling-2, DeepSeek V4 / V4.1, GLM-5); the others keep the longest prefix.
+    /// Key `prompt_reuse` (`exact` or `any`).
+    pub prompt_reuse_exact: Option<bool>,
     /// Qwen4 models: a loop adapter (recurrent depth, see [`crate::qwen4_loop`]): its canonical
     /// checkpoint (`ckpt_best.safetensors` with `ckpt_best.json` beside it), a folder holding it
     /// or a repo id (`sliderforthewin/Looped-Qwen4-35B-A3B`). The model reference of that
@@ -424,6 +439,11 @@ pub struct EngineOptions {
     /// in MB (default 256). Key `cold_cache_mb`.
     pub cold_cache_mb: Option<usize>,
 }
+
+/// What the renderings of a conversation's earlier turns take from the conversation's own
+/// (`Engine::media_texts`): whether they do (`.0`), the attachments' placeholder texts by the
+/// address of each message's attachments, and the default system prompt.
+type EarlierTurns = (bool, Vec<(usize, String)>, Option<String>);
 
 /// Default of [`EngineOptions::prompt_checkpoints`].
 pub const DEFAULT_PROMPT_CHECKPOINTS: usize = 2;
@@ -607,6 +627,7 @@ impl Default for EngineOptions {
             prompt_cache_gb: None,
             prompt_cache_min_tokens: None,
             prompt_checkpoints: None,
+            prompt_reuse_exact: None,
             loop_adapter: None,
             loop_depth: None,
             loop_cd: None,
@@ -743,6 +764,7 @@ impl EngineOptions {
         "prompt_cache_gb",
         "prompt_cache_min_tokens",
         "prompt_checkpoints",
+        "prompt_reuse",
         "split",
         "split_key",
         "loop",
@@ -965,6 +987,15 @@ impl EngineOptions {
                 self.loop_cd = match value.trim() {
                     "" => None,
                     v => Some(v.parse().with_context(|| format!("{key}: expected a number, got {v:?}"))?),
+                }
+            }
+            "prompt_reuse" => {
+                self.prompt_reuse_exact = match value.trim() {
+                    "" | "auto" => None,
+                    "exact" => Some(true),
+                    "any" | "0" => Some(false),
+                    "1" => Some(true),
+                    v => bail!("{key}: expected exact or any, got {v:?}"),
                 }
             }
             "prompt_checkpoints" => {
@@ -1761,6 +1792,23 @@ impl Lm {
             _ => {}
         }
     }
+    /// Whether [`Lm::prefill_only`] feeds this family: the engine can then read a prompt in
+    /// the parts between its cuts.
+    fn feeds_parts(&self) -> bool {
+        matches!(
+            self,
+            Lm::Gemma { .. }
+                | Lm::Qwen { .. }
+                | Lm::QwenMtp { .. }
+                | Lm::QwenDspark { .. }
+                | Lm::GemmaDspark { .. }
+                | Lm::Inkling2 { .. }
+                | Lm::DeepSeek4 { .. }
+                | Lm::Glm5 { .. }
+                | Lm::Inkling2Dspark { .. }
+                | Lm::DeepSeek4Dspark { .. }
+        )
+    }
     /// Runs `ids` into the cache without generating, the soft tokens `over` (positions in
     /// `ids`) in place of their placeholders.
     fn prefill_only(&mut self, ids: &[u32], chunk: usize, over: &[(usize, Vec<f32>)]) -> Result<()> {
@@ -2349,6 +2397,19 @@ pub struct Engine {
     pcache_pending: bool,
     /// Prompt checkpoints kept ([`EngineOptions::prompt_checkpoints`]).
     checkpoints: usize,
+    /// [`EngineOptions::prompt_reuse_exact`].
+    exact_reuse: bool,
+    /// The placeholder texts of the attachments of the conversation being read, by the address
+    /// of each message's attachments, and whether they are given back instead of prepared
+    /// again: while the conversation's earlier turns are rendered for their cuts
+    /// (`conversation::PromptCuts`), whose soft tokens nothing reads. With them then, the
+    /// conversation's default system prompt (an earlier turn alone would take today's).
+    media_texts: std::sync::Mutex<EarlierTurns>,
+    /// Where the prompt passes behind the cache's first entries ended, ascending: the entries
+    /// before the last of them are what a session that held nothing computes for a prompt cut
+    /// at these places; those after it (a reply's, a prompt's last token's) are the decoding
+    /// kernels'. Kept with `history`.
+    passes: Vec<usize>,
     /// Identifies the model and the settings its state depends on, for snapshots.
     fingerprint: String,
     /// What [`fingerprint`] hashes besides the LoRA adapters.
@@ -3456,6 +3517,9 @@ impl Engine {
             pcache_min: opts.prompt_cache_min_tokens.unwrap_or(64),
             pcache_pending: false,
             checkpoints: opts.prompt_checkpoints.unwrap_or(DEFAULT_PROMPT_CHECKPOINTS),
+            exact_reuse: opts.prompt_reuse_exact.unwrap_or(true),
+            media_texts: Default::default(),
+            passes: Vec::new(),
             omni_voice: None,
             fingerprint: String::new(),
             fingerprint_source: String::new(),
@@ -3543,6 +3607,9 @@ impl Engine {
             pcache_min: 0,
             pcache_pending: false,
             checkpoints: 0,
+            exact_reuse: false,
+            media_texts: Default::default(),
+            passes: Vec::new(),
             omni_voice: None,
             fingerprint: String::new(),
             fingerprint_source: String::new(),
@@ -3667,6 +3734,7 @@ impl Engine {
     /// Keeps the first `n` tokens of the history (and their soft tokens).
     fn truncate_history(&mut self, n: usize) {
         self.history.truncate(n);
+        self.passes.retain(|&p| p <= n);
         let keep = self.history_media.partition_point(|m| m.0 < n);
         self.history_media.truncate(keep);
     }
@@ -3777,6 +3845,8 @@ impl Engine {
             "tokens": toks.len(),
             "media": crate::snapshot::media_meta(self.session_media()),
             "turns": self.turns,
+            // Where the prompt passes behind the entries ended (`Engine::passes`).
+            "passes": self.passes,
             // The last reply's final token when the model has not run it: the next turn feeds it
             // first (see `Engine::unfed`).
             "unfed": self.unfed,
@@ -3809,6 +3879,7 @@ impl Engine {
             .filter(|&t| (t as usize) < self.info.vocab_size);
         let mut media = crate::snapshot::media_from_meta(r.meta());
         media.retain(|m| m.0 < n);
+        let passes = crate::snapshot::passes_from_meta(r.meta(), n);
         self.reset();
         let res = (|| -> Result<Vec<u32>> {
             let toks = r.u32s("tokens", n)?;
@@ -3831,6 +3902,7 @@ impl Engine {
                     l.set_tokens(&toks);
                 }
                 self.history = toks.clone();
+                self.passes = passes;
                 self.history_media = media;
                 self.chat_ids = Some(toks);
                 self.turns = turns;
@@ -3858,6 +3930,7 @@ impl Engine {
         }
         self.history.clear();
         self.history_media.clear();
+        self.passes.clear();
         self.turns = 0;
         self.reminded = false;
         self.unfed = None;
@@ -4645,6 +4718,31 @@ impl Engine {
         Ok(if media.is_empty() {
             (String::new(), Vec::new())
         } else {
+            let key = std::ptr::from_ref(media) as usize;
+            {
+                let texts = self.media_texts.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, text)) = texts.1.iter().find(|t| texts.0 && t.0 == key) {
+                    return Ok((text.clone(), Vec::new()));
+                }
+            }
+            let prepared = self.prepare_media_towers(media)?;
+            self.note_media_text(media, &prepared.0);
+            prepared
+        })
+    }
+
+    /// Keeps the placeholder text of a message's attachments for the renderings of the
+    /// conversation's earlier turns ([`Engine::media_texts`]).
+    fn note_media_text(&self, media: &Attachments, text: &str) {
+        let key = std::ptr::from_ref(media) as usize;
+        let mut texts = self.media_texts.lock().unwrap_or_else(|e| e.into_inner());
+        texts.1.retain(|t| t.0 != key);
+        texts.1.push((key, text.to_string()));
+    }
+
+    /// [`Engine::prepare_media`] of attachments there are: their towers run.
+    fn prepare_media_towers(&self, media: &Attachments) -> Result<(String, Vec<mm::MmFeature>)> {
+        Ok({
             self.check_media()?;
             let req = mm::MmRequest {
                 model: &self.info.path,
@@ -8223,5 +8321,227 @@ mod tests {
             assert_eq!(r2.stats.cached_tokens, 0, "{tag}");
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// Every step of a reply: its token and the bits of its 64 most likely tokens'
+    /// log-probabilities.
+    fn steps(r: &Reply) -> Vec<(u32, Vec<(u32, u32)>)> {
+        assert_eq!(r.logprobs.len(), r.tokens.len());
+        r.tokens
+            .iter()
+            .zip(&r.logprobs)
+            .map(|(&t, l)| (t, l.top.iter().map(|&(k, p)| (k, p.to_bits())).collect()))
+            .collect()
+    }
+
+    /// A reply does not depend on what its session held (`prompt_reuse=exact`, the default): on
+    /// a session that served other requests before (the same one, another question after the
+    /// same system prompt, one that starts as this one for most of its text, another system
+    /// prompt, a raw prompt, several of them; prompts cut in chunks of 8, so what is kept ends
+    /// inside chunks and at their ends) the reply's steps have the bits of the steps of a
+    /// session that held nothing, and so has a next turn against its conversation read from
+    /// its start, on its own session and on one that served another conversation in between.
+    /// What is kept: the prompt but its last token for a request sent again, the head the
+    /// conversations share for another question, the previous turn's prompt but its last token
+    /// for a next turn (the reply is read again: it was computed by the decoding kernels). On a
+    /// tiny dense Qwen3, a tiny Llama (states cut back to any position) and a tiny Qwen3.5
+    /// (recurrent layers: checkpoints).
+    #[test]
+    fn a_reply_does_not_depend_on_what_its_session_held() {
+        for name in ["qwen3", "llama", "qwen35"] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-reuse-{name}-{}", std::process::id()));
+            match name {
+                "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
+                _ => crate::qwen::tiny::write_dense(&dir, name == "llama").unwrap(),
+            }
+            let load = |reuse: &str| {
+                let mut o = cpu_options();
+                o.set("prefill_chunk", "8").unwrap();
+                o.set("prompt_reuse", reuse).unwrap();
+                o.set("lookup", "0").unwrap();
+                let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                e.config_mut().max_tokens = 12;
+                e.config_mut().logprobs = Some(64);
+                e
+            };
+            let system = "You answer briefly. ".repeat(3);
+            let ask = |q: &str| vec![Message::system(system.clone()), Message::user(q)];
+            let question = "Name a famous library, and say in a few words why it is famous, please.";
+            let request = ask(question);
+            let (alone, len, shared) = {
+                let mut e = load("exact");
+                let r = e.chat(&request, &mut quiet).unwrap();
+                assert_eq!(r.stats.cached_tokens, 0);
+                let ids = ids_of(&e, &request);
+                (steps(&r), r.stats.prompt_tokens, e.shared_prefix_len(&request, &ids))
+            };
+            assert!(shared > 8 && shared + 16 < len, "{name}: {shared} of {len}");
+            // What the session served before, and what the request keeps of it.
+            let other = ask("What is the weather like in the north today?");
+            let nearly = ask(&question.replace("please", "today"));
+            let short = ask("Name");
+            let elsewhere = vec![Message::system("Another system prompt."), Message::user(question)];
+            let held: Vec<(&str, Vec<&[Message]>, usize)> = vec![
+                ("the same request", vec![&request], len - 1),
+                ("another question", vec![&other], shared),
+                ("one that starts as it", vec![&nearly], shared),
+                ("a short one", vec![&short], shared),
+                ("another system prompt", vec![&elsewhere], 0),
+                ("three requests", vec![&other, &request, &nearly], shared),
+                ("the request twice", vec![&nearly, &request, &request], len - 1),
+            ];
+            for (what, before, kept) in &held {
+                let mut e = load("exact");
+                for b in before {
+                    e.chat(b, &mut quiet).unwrap();
+                }
+                let r = e.chat(&request, &mut quiet).unwrap();
+                assert_eq!(r.stats.cached_tokens, *kept, "{name}, after {what}");
+                assert!(steps(&r) == alone, "{name}: the reply after {what} is not the one alone");
+            }
+            // After a raw prompt of the request's first tokens: nothing of it is a cut of the
+            // request.
+            let ids = ids_of(&load("exact"), &request);
+            for k in [5, shared, shared + 9, len - 2] {
+                let mut e = load("exact");
+                e.complete_ids_cached(&ids[..k], &mut quiet).unwrap();
+                let r = e.chat(&request, &mut quiet).unwrap();
+                assert_eq!(r.stats.cached_tokens, 0, "{name}, after its first {k} tokens");
+                assert!(
+                    steps(&r) == alone,
+                    "{name}: the reply after its first {k} tokens is not the one alone"
+                );
+            }
+            // A next turn: on its conversation's session, on a session that held nothing, and
+            // on one that served another conversation after the first turn.
+            let mut e = load("exact");
+            let r1 = e.chat(&request, &mut quiet).unwrap();
+            assert!(steps(&r1) == alone, "{name}");
+            let mut convo = request.clone();
+            convo.push(Message::assistant(format!("{}!", r1.text)));
+            convo.push(Message::user("And another one, further south?"));
+            let fresh = {
+                let mut f = load("exact");
+                let r = f.chat(&convo, &mut quiet).unwrap();
+                assert_eq!(r.stats.cached_tokens, 0);
+                steps(&r)
+            };
+            let r2 = e.chat(&convo, &mut quiet).unwrap();
+            assert_eq!(
+                r2.stats.cached_tokens,
+                len - 1,
+                "{name}: a next turn keeps the turn before's prompt"
+            );
+            assert!(
+                steps(&r2) == fresh,
+                "{name}: the next turn is not the one of a session that held nothing"
+            );
+            let mut third = convo.clone();
+            third.push(Message::assistant(format!("{}?", r2.text)));
+            third.push(Message::user("Thanks."));
+            let fresh3 = steps(&load("exact").chat(&third, &mut quiet).unwrap());
+            let r3 = e.chat(&third, &mut quiet).unwrap();
+            assert_eq!(
+                r3.stats.cached_tokens,
+                r2.stats.cached_tokens + r2.stats.prompt_tokens - 1,
+                "{name}"
+            );
+            assert!(steps(&r3) == fresh3, "{name}: the third turn");
+            // (The second turn again, on the session that went on to the third: what it keeps
+            // is a cut of both.)
+            let again = e.chat(&convo, &mut quiet).unwrap();
+            // (A session with checkpoints kept the head's and the last prompt's.)
+            let least = if name == "qwen35" { shared } else { len - 1 };
+            assert!(again.stats.cached_tokens >= least, "{name}: {}", again.stats.cached_tokens);
+            assert!(steps(&again) == fresh, "{name}: the second turn after the third");
+            let mut e = load("exact");
+            e.chat(&request, &mut quiet).unwrap();
+            e.chat(&other, &mut quiet).unwrap();
+            let r = e.chat(&convo, &mut quiet).unwrap();
+            assert_eq!(r.stats.cached_tokens, shared, "{name}: after another conversation");
+            assert!(steps(&r) == fresh, "{name}: the next turn after another conversation");
+            // `prompt_reuse=any` keeps the longest prefix, as before.
+            let mut e = load("any");
+            e.chat(&nearly, &mut quiet).unwrap();
+            let r = e.chat(&request, &mut quiet).unwrap();
+            if name != "qwen35" {
+                assert!(r.stats.cached_tokens > shared + 16, "{name}: {}", r.stats.cached_tokens);
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// The prompt cache on disk under `prompt_reuse=exact`: a snapshot is kept up to a cut of
+    /// the prompt it was read to in the prompt's passes (its footer's `passes`), and the reply
+    /// after it has the bits of the reply of an engine without a cache: the same request, a
+    /// next turn (the stored conversation holds the reply, which is read again) and another
+    /// question after the same system prompt.
+    #[test]
+    fn a_reply_does_not_depend_on_the_snapshot_it_starts_from() {
+        for name in ["qwen3", "qwen35"] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-reuse-pc-{name}-{}", std::process::id()));
+            match name {
+                "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
+                _ => crate::qwen::tiny::write_dense(&dir, false).unwrap(),
+            }
+            let cache = dir.join("cache");
+            let load = |cached: bool| {
+                let mut o = cpu_options();
+                o.set("prefill_chunk", "8").unwrap();
+                o.set("lookup", "0").unwrap();
+                if cached {
+                    o.set("prompt_cache", cache.to_str().unwrap()).unwrap();
+                    o.set("prompt_cache_min_tokens", "8").unwrap();
+                }
+                let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                e.config_mut().max_tokens = 12;
+                e.config_mut().logprobs = Some(64);
+                e
+            };
+            let system = "You answer briefly. ".repeat(3);
+            let ask = |q: &str| vec![Message::system(system.clone()), Message::user(q)];
+            let request = ask("Name a famous library, and say in a few words why it is famous, please.");
+            let other = ask("What is the weather like in the north today?");
+            let (first, len) = {
+                let mut e = load(true);
+                let r = e.chat(&request, &mut quiet).unwrap();
+                e.flush_prompt_cache().unwrap();
+                assert!(e.prompt_cache_info().unwrap().1 > 0, "{name}: nothing stored");
+                (r, ids_of(&e, &request).len())
+            };
+            let alone = |ms: &[Message]| steps(&load(false).chat(ms, &mut quiet).unwrap());
+            assert!(steps(&first) == alone(&request), "{name}");
+            let mut convo = request.clone();
+            convo.push(Message::assistant(format!("{}!", first.text)));
+            convo.push(Message::user("And another one, further south?"));
+            for (what, ms, least) in [
+                ("the request", &request, len - 1),
+                ("a next turn", &convo, len - 1),
+                ("another question", &other, 9),
+            ] {
+                let mut e = load(true);
+                let r = e.chat(ms, &mut quiet).unwrap();
+                assert!(
+                    r.stats.restored_tokens >= least,
+                    "{name}, {what}: {} restored",
+                    r.stats.restored_tokens
+                );
+                assert!(
+                    r.stats.restored_tokens < len,
+                    "{name}, {what}: {} restored",
+                    r.stats.restored_tokens
+                );
+                assert!(
+                    steps(&r) == alone(ms),
+                    "{name}: {what} from a snapshot is not the reply without one"
+                );
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// The tokens of the prompt of `messages`.
+    fn ids_of(e: &Engine, messages: &[Message]) -> Vec<u32> {
+        e.render_prompt(messages).unwrap().0.encode(&e.tok).unwrap()
     }
 }

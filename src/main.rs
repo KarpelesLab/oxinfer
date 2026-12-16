@@ -4696,7 +4696,8 @@ struct PromptPart {
 /// engine feeds a prompt in, so that this loop runs the engine's passes and gives its logits
 /// (the kernels of a pass, and so its rounding, follow from its length). A session that keeps
 /// checkpoints (`TextLm::cuts_prompts`: DeepSeek V4 / V4.1, Inkling-2, a Qwen or GLM-5 model
-/// with recurrent layers) is cut at `generate::prompt_cuts`: after the `shared` tokens
+/// with recurrent layers), and any session of Gemma or of a model on the Qwen path
+/// (`TextLm::reads_in_parts`), is cut at `generate::prompt_cuts`: after the `shared` tokens
 /// every conversation with this system prompt starts with ([`shared_head`]; 0 past the first
 /// turn) and before the last token. Another session, and any with interventions (which the
 /// engine also feeds a whole prompt), takes one part. `overrides` are the soft tokens at
@@ -4710,7 +4711,7 @@ fn prompt_parts<M: generate::TextLm + ?Sized>(
     feats: &[oxinfer::mm::MmFeature],
     overrides: &[(usize, Vec<f32>)],
 ) -> Result<Vec<PromptPart>> {
-    let cuts: Vec<usize> = if model.cuts_prompts(sess) && !iv_requested(&args.iv) {
+    let cuts: Vec<usize> = if (model.cuts_prompts(sess) || model.reads_in_parts()) && !iv_requested(&args.iv) {
         // (Images with position tables of the session's, Qwen's: no cut past the first.)
         let spans = !feats.is_empty() && !oxinfer::mm::vision_spans(ids, feats)?.is_empty();
         let limit = overrides.first().map(|o| o.0).filter(|_| spans);

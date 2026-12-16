@@ -68,6 +68,14 @@ pub trait TextLm: Sync {
     fn cuts_prompts(&self, _sess: &Self::Sess) -> bool {
         false
     }
+    /// Whether the engine feeds this family's prompts in the parts of [`prompt_cuts`] whatever
+    /// the session (Gemma, and the models on the Qwen path: so that what a session keeps of a
+    /// prompt is what any session computes for it,
+    /// [`crate::engine::EngineOptions::prompt_reuse_exact`]); the command line's own loops then
+    /// do too, as for [`TextLm::cuts_prompts`].
+    fn reads_in_parts(&self) -> bool {
+        false
+    }
     /// Runs `tokens` and returns the logits after the last one.
     fn forward(&self, sess: &mut Self::Sess, tokens: &[u32]) -> Vec<f32> {
         let h = self.hidden_size();
@@ -203,6 +211,9 @@ impl TextLm for Model<'_> {
     fn forward_hidden_mm(&self, sess: &mut Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         Model::forward_hidden_mm(self, sess, tokens, mm)
     }
+    fn reads_in_parts(&self) -> bool {
+        true
+    }
     fn prefill_hidden(&self, sess: &mut Session, tokens: &[u32], mm: &[(usize, &[f32])], last: bool) -> Vec<f32> {
         Model::prefill_hidden(self, sess, tokens, mm, last)
     }
@@ -255,6 +266,9 @@ impl TextLm for QwenModel<'_> {
     fn prefill_chunk(&self, chunk: usize) -> usize {
         QwenModel::prefill_chunk(self, chunk)
     }
+    fn reads_in_parts(&self) -> bool {
+        true
+    }
     fn cuts_prompts(&self, sess: &QwenSession) -> bool {
         sess.checkpointable()
     }
@@ -290,6 +304,24 @@ pub fn prompt_cuts(shared: usize, skip: usize, len: usize, limit: Option<usize>)
         .into_iter()
         .flatten()
         .filter(move |&b| ok(b))
+}
+
+/// [`prompt_cuts`] with the cuts of a conversation's earlier turns (`turns`: where each earlier
+/// turn's prompt ended, less its last token; those after `shared` and before the last token
+/// count), ascending: the passes over a prompt that follow from the prompt alone, whatever the
+/// session holds. A session, or a stored snapshot, whose entries were read to one of these
+/// cuts in these same passes holds there what a session that held nothing computes
+/// ([`crate::engine::EngineOptions::prompt_reuse_exact`]).
+pub fn prompt_cuts_at(shared: usize, turns: &[usize], skip: usize, len: usize, limit: Option<usize>) -> Vec<usize> {
+    let last = len.saturating_sub(1);
+    let mut cuts: Vec<usize> = std::iter::once(shared)
+        .chain(turns.iter().copied().filter(|&t| t > shared && t < last))
+        .chain(std::iter::once(last))
+        .filter(|&b| b != 0 && b >= skip && b < len && limit.is_none_or(|l| b <= l))
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
 }
 
 /// Tokens per prefill chunk when none is asked for, of the engine and of the command line:

@@ -294,8 +294,12 @@ impl Engine {
     /// With [`Engine::set_interventions`] active, the full prompt runs on every call.
     pub fn chat(&mut self, messages: &[Message], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.keep_default_system(messages);
+        // (The attachments' placeholder texts of this rendering, for the earlier turns'.)
+        *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let (prompt, feats) = self.render_prompt(messages)?;
-        let reply = self.cached_prompt(&prompt, &feats, Some(messages), on_delta)?;
+        let reply = self.cached_prompt(&prompt, &feats, Some(messages), on_delta);
+        *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        let reply = reply?;
         // (What [`Engine::send`] continues, for a format that renders whole conversations.)
         if self.whole_conversations() {
             let mut held = messages.to_vec();
@@ -367,6 +371,7 @@ impl Engine {
 
     fn run_session(&mut self, s: &mut SessionMessages, on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.keep_default_system(&s.messages);
+        *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         let (messages, held) = (&s.messages, &mut s.media);
         let (mut feats, mut k) = (Vec::new(), 0);
         let prompt = render_conversation(self.fmt, &self.config, messages, &|| self.default_system(messages), &mut |media| {
@@ -380,10 +385,13 @@ impl Engine {
             let (text, f) = &held[k];
             k += 1;
             feats.extend(f.iter().cloned());
+            self.note_media_text(media, text);
             Ok(text.clone())
         })?;
         let ids = self.session_ids(&prompt)?;
-        self.cached_prompt_ids(ids, &feats, Some(messages), on_delta)
+        let reply = self.cached_prompt_ids(ids, &feats, Some(messages), true, on_delta);
+        *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        reply
     }
 
     /// The conversation [`Engine::send`] would render for the message `user` (no attachments)
@@ -446,7 +454,7 @@ impl Engine {
     /// token in `ids`, as with [`Engine::complete_ids`].
     pub fn complete_ids_cached(&mut self, ids: &[u32], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.tok.validate_ids(ids, self.info.vocab_size)?;
-        self.cached_prompt_ids(ids.to_vec(), &[], None, on_delta)
+        self.cached_prompt_ids(ids.to_vec(), &[], None, false, on_delta)
     }
 
     fn cached_prompt(
@@ -457,14 +465,17 @@ impl Engine {
         on_delta: &mut dyn FnMut(&Delta) -> Flow,
     ) -> Result<Reply> {
         let ids = prompt.encode(&self.tok)?;
-        self.cached_prompt_ids(ids, feats, messages, on_delta)
+        self.cached_prompt_ids(ids, feats, messages, false, on_delta)
     }
 
+    /// `session`: the conversation is the engine's own, going on ([`Engine::send`]): what
+    /// follows the whole cache is fed after it, the cache's replies as the model computed them.
     fn cached_prompt_ids(
         &mut self,
         ids: Vec<u32>,
         feats: &[mm::MmFeature],
         messages: Option<&[Message]>,
+        session: bool,
         on_delta: &mut dyn FnMut(&Delta) -> Flow,
     ) -> Result<Reply> {
         if ids.is_empty() {
@@ -523,10 +534,26 @@ impl Engine {
         // What the cache in memory saves: all of it when the conversation extends it, else the
         // common prefix as far as the cache can be cut back (models without recurrent state: all
         // of it; Inkling-2, DeepSeek V4, Qwen3.5: to a checkpoint, see `prompt_checkpoints`).
+        //
+        // With `prompt_reuse=exact` (the default) only up to a place the prompt is cut at
+        // (`PromptCuts`) that the cache's entries were read to in the prompt's own passes
+        // (`Engine::passes`): what is kept is then what a session that held nothing computes.
+        // (A family the engine feeds in parts is cut at them either way; one whose state goes
+        // back neither to any position nor to a checkpoint keeps what it kept before.)
+        let parts = self.exact_reuse && self.lm.feeds_parts();
+        let exact = parts && (truncatable || self.lm.checkpoints());
+        let cut = parts || self.lm.checkpoints() || (self.pcache.is_some() && !truncatable);
+        let shared = messages.filter(|_| cut).map_or(0, |ms| self.shared_prefix_len(ms, &ids));
+        let mut cuts = PromptCuts::new(shared, ids.len(), spans.then_some(first_soft), messages.filter(|_| exact));
         let mut skip = match self.chat_ids.take() {
             Some(c) if self.context_len() == c.len() => {
                 let n = crate::snapshot::media_agree(self.session_media(), &media.marks, common(&c));
-                if n == c.len() && n < ids.len() {
+                if exact && !(session && n == c.len() && n < ids.len()) {
+                    let passes = std::mem::take(&mut self.passes);
+                    let at = cuts.kept(self, &ids, &passes, n.min(ids.len() - 1), &|p| self.lm.reachable(p) == p);
+                    self.passes = passes;
+                    at
+                } else if n == c.len() && n < ids.len() {
                     n
                 } else {
                     self.lm.reachable(n.min(ids.len() - 1))
@@ -540,8 +567,9 @@ impl Engine {
         // A stored snapshot that saves more (when another cache of the directory removed the
         // one found since this one indexed it: from the directory read again).
         let mut stored = None;
+        let mut pcache = self.pcache.take();
         for again in [false, true] {
-            let Some(pc) = self.pcache.as_mut() else { break };
+            let Some(pc) = pcache.as_mut() else { break };
             // Reading a whole snapshot for a few shared template tokens can cost
             // much more than feeding them. Apply the automatic cache's minimum
             // to the extra work saved over the in-memory prefix too.
@@ -558,10 +586,18 @@ impl Engine {
             } else {
                 pc.refresh();
             }
-            match pc
-                .best(&self.fingerprint, &ids, &media.marks, truncatable)
-                .filter(|(_, n)| n.saturating_sub(skip) >= min_gain && !(spans && *n > first_soft))
-            {
+            // (`exact`: up to a cut of the prompt the snapshot was read to in the prompt's
+            // passes; a state that cannot be cut back, all of it or nothing.)
+            let best = if exact {
+                pc.best_by(&self.fingerprint, |e| {
+                    let n = crate::snapshot::media_agree(&e.media, &media.marks, common(&e.tokens));
+                    let whole = |p: usize| truncatable || p == e.tokens.len();
+                    cuts.kept(self, &ids, &e.passes, n.min(ids.len() - 1), &whole)
+                })
+            } else {
+                pc.best(&self.fingerprint, &ids, &media.marks, truncatable)
+            };
+            match best.filter(|(_, n)| n.saturating_sub(skip) >= min_gain && !(spans && *n > first_soft)) {
                 Some((e, n)) if e.path.is_file() => {
                     stored = Some((e.path.clone(), n));
                     break;
@@ -570,6 +606,7 @@ impl Engine {
                 None => break,
             }
         }
+        self.pcache = pcache;
         let mut restored = 0;
         if let Some((path, n)) = stored {
             self.flush_prompt_cache_logged();
@@ -607,6 +644,11 @@ impl Engine {
             self.flush_prompt_cache_logged();
             self.reset();
         }
+        // (The cuts from where the cache ends: its last pass ended there, or it is empty.)
+        // (A session's conversation going on after its replies: its passes from here on are not
+        // a prompt's own, and are not kept as such.)
+        let mut cuts_of = exact.then(|| cuts.from(self, &ids, skip));
+        let own = exact && (skip == 0 || self.passes.last() == Some(&skip));
         let restore_secs = if restored > 0 { self.stats.restore_secs } else { 0.0 };
         // Models with recurrent state cannot cut a snapshot back: store the prefix that every
         // conversation with this system prompt and tools shares, and the whole prompt but its
@@ -620,12 +662,20 @@ impl Engine {
         // checkpoint or a snapshot is taken (`prompt_checkpoints=0`, no prompt cache), as the
         // command line's own loops feed it (`generate::prompt_cuts`, one function for both):
         // a pass's kernels follow from its length, so the passes are part of the result.
+        //
+        // With `prompt_reuse=exact` every session of a family the engine feeds in parts is: the
+        // prompt's passes are then the prompt's own (`PromptCuts::from`), and what the next
+        // prompt keeps of them is what it would compute.
         let (cached, mut pre_secs) = (skip, 0.0);
-        let cuts = self.lm.checkpoints();
-        let checkpoints = self.checkpoints > 0 && cuts;
+        let cut = self.lm.checkpoints();
+        let checkpoints = self.checkpoints > 0 && cut;
+        let cuts = parts || cut;
         if (self.pcache.is_some() && !truncatable) || cuts {
-            let shared = messages.map_or(0, |ms| self.shared_prefix_len(ms, &ids));
-            for b in generate::prompt_cuts(shared, skip, ids.len(), spans.then_some(first_soft)) {
+            let parts = match exact {
+                true => cuts_of.take().unwrap_or_default(),
+                false => generate::prompt_cuts(shared, skip, ids.len(), spans.then_some(first_soft)).collect(),
+            };
+            for b in parts {
                 let covering = match &self.pcache {
                     Some(pc) if !truncatable => pc
                         .covering(&self.fingerprint, &ids[..b], marks_before(b), false)
@@ -655,6 +705,9 @@ impl Engine {
                     self.history_media.extend(media.marks.iter().filter(|m| m.0 >= skip && m.0 < b));
                     skip = b;
                     self.chat_ids = None;
+                    if own {
+                        self.passes.push(b);
+                    }
                 }
                 if checkpoint {
                     self.lm.checkpoint(self.checkpoints);
@@ -718,6 +771,10 @@ impl Engine {
     /// The default system prompt of `messages`: the one [`Engine::keep_default_system`] kept for
     /// their conversation when they are past its first turn, else today's.
     fn default_system(&self, messages: &[Message]) -> String {
+        // (An earlier turn rendered for its cut: its conversation's.)
+        if let Some(text) = &self.media_texts.lock().unwrap_or_else(|e| e.into_inner()).2 {
+            return text.clone();
+        }
         let tools = !self.config.tools.is_empty();
         let (opening, continued) = DefaultSystem::opening(messages);
         let kept = self.default_systems.lock().unwrap();
@@ -1025,6 +1082,132 @@ pub(crate) fn render_conversation(
     };
     fmt.conversation_prompt(&c.conversation(system.as_deref(), &turns))
         .context("this chat format does not render whole conversations")
+}
+
+/// The places a prompt is cut at ([`generate::prompt_cuts_at`]): after the head its
+/// conversations share, after each earlier turn's prompt less its last token, and before its
+/// own last token. They follow from the request alone. The earlier turns' cuts are found by
+/// rendering the conversation up to each reply, the latest first and only as far down as
+/// asked: a next turn renders its conversation's last two turns, a conversation read from its
+/// start all of them.
+struct PromptCuts<'a> {
+    shared: usize,
+    len: usize,
+    /// No cut past it (the first soft token of a prompt with position tables of the session's).
+    limit: Option<usize>,
+    messages: &'a [Message],
+    /// The earlier turns not rendered yet: how many messages each one's prompt had, ascending.
+    pending: Vec<usize>,
+    /// The cuts of those rendered, descending.
+    turns: Vec<usize>,
+}
+
+impl<'a> PromptCuts<'a> {
+    /// `messages`: the conversation, for the cuts of its earlier turns (None: a completion, or
+    /// a prompt that is not kept by its cuts).
+    fn new(shared: usize, len: usize, limit: Option<usize>, messages: Option<&'a [Message]>) -> Self {
+        let messages = messages.unwrap_or(&[]);
+        let pending = (1..messages.len()).filter(|&j| messages[j].role == Role::Assistant).collect();
+        PromptCuts {
+            shared,
+            len,
+            limit,
+            messages,
+            pending,
+            turns: Vec::new(),
+        }
+    }
+
+    /// Renders the latest earlier turn left; false when none is.
+    fn step(&mut self, e: &Engine, ids: &[u32]) -> bool {
+        let Some(j) = self.pending.pop() else { return false };
+        // (The attachments' placeholders as the conversation's rendering had them: their
+        // towers do not run again, `Engine::media_texts`. And the conversation's default system
+        // prompt, where a first turn alone would take today's.)
+        let system = e.default_system(self.messages);
+        {
+            let mut texts = e.media_texts.lock().unwrap_or_else(|e| e.into_inner());
+            (texts.0, texts.2) = (true, Some(system));
+        }
+        let prompt = e.render_prompt(&self.messages[..j]);
+        {
+            let mut texts = e.media_texts.lock().unwrap_or_else(|e| e.into_inner());
+            (texts.0, texts.2) = (false, None);
+        }
+        if std::env::var_os("OXINFER_DEBUG_CUTS").is_some() {
+            let ids2 = prompt.as_ref().ok().and_then(|(p, _)| p.encode(&e.tok).ok());
+            eprintln!(
+                "[cuts: turn of {j} messages: {:?} tokens, common {:?}, shared {}, len {}, err {:?}]",
+                ids2.as_ref().map(|p| p.len()),
+                ids2.as_ref().map(|p| p.iter().zip(ids).take_while(|(a, b)| a == b).count()),
+                self.shared,
+                self.len,
+                prompt.as_ref().err().map(|e| e.to_string())
+            );
+        }
+        let prompt = prompt.ok().and_then(|(p, _)| p.encode(&e.tok).ok());
+        // Where that turn's prompt ended, less its last token (which the conversation renders
+        // otherwise once the reply follows: an opened thought), as far as the prompt has it.
+        let at = prompt.map_or(0, |p| {
+            p.iter().zip(ids).take_while(|(a, b)| a == b).count().min(p.len().saturating_sub(1))
+        });
+        if at <= self.shared {
+            // (Nor is any turn before it past the head.)
+            self.pending.clear();
+        } else if at + 1 < self.len && self.turns.last().is_none_or(|&t| at < t) {
+            self.turns.push(at);
+        }
+        true
+    }
+
+    fn is_cut(&mut self, e: &Engine, ids: &[u32], p: usize) -> bool {
+        if p == 0 || p >= self.len || self.limit.is_some_and(|l| p > l) {
+            return false;
+        }
+        if p == self.shared || p + 1 == self.len {
+            return true;
+        }
+        while self.turns.last().is_none_or(|&t| t > p) && self.step(e, ids) {}
+        self.turns.contains(&p)
+    }
+
+    /// The cut before `p` (0: none).
+    fn below(&mut self, e: &Engine, ids: &[u32], p: usize) -> usize {
+        loop {
+            if let Some(&t) = self.turns.iter().find(|&&t| t < p) {
+                return t;
+            }
+            if !self.step(e, ids) {
+                return if self.shared < p { self.shared } else { 0 };
+            }
+        }
+    }
+
+    /// How much of entries read in the passes that ended at `passes` (ascending; a session's,
+    /// a snapshot's) the prompt keeps, of the `limit` first positions it shares with them: up
+    /// to the last of those ends that is a cut of the prompt, follows the same cut as in the
+    /// prompt, and that the state can go back to (`ok`). The entries before it are then the
+    /// ones a session that held nothing computes for this prompt: the ends before the two
+    /// compared are taken to be the prompt's cuts too (they are when the tokens before them
+    /// are one conversation's, which is what two prompts that share them are).
+    fn kept(&mut self, e: &Engine, ids: &[u32], passes: &[usize], limit: usize, ok: &dyn Fn(usize) -> bool) -> usize {
+        for (i, &p) in passes.iter().enumerate().rev() {
+            if p > limit || !ok(p) {
+                continue;
+            }
+            let before = if i > 0 { passes[i - 1] } else { 0 };
+            if self.is_cut(e, ids, p) && self.below(e, ids, p) == before {
+                return p;
+            }
+        }
+        0
+    }
+
+    /// The cuts from `skip` on, ascending.
+    fn from(&mut self, e: &Engine, ids: &[u32], skip: usize) -> Vec<usize> {
+        while self.turns.last().is_none_or(|&t| t > skip) && self.step(e, ids) {}
+        generate::prompt_cuts_at(self.shared, &self.turns, skip, self.len, self.limit)
+    }
 }
 
 /// The tokens of the prompt [`Engine::chat`] feeds for `messages` under the settings `c`,

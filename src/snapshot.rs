@@ -117,6 +117,18 @@ pub fn hash_fast(bytes: &[u8]) -> u64 {
 /// alone are the same for every image.
 pub type MediaMarks = Vec<(usize, u64)>;
 
+/// Where the prompt passes behind a snapshot's first entries ended, from its footer's `passes`
+/// (ascending positions up to its `n` tokens; empty when the footer has none or they are not
+/// that): the engine keeps a snapshot's entries only up to a place its prompt is cut at too
+/// ([`crate::engine::EngineOptions::prompt_reuse_exact`]).
+pub fn passes_from_meta(meta: &Value, n: usize) -> Vec<usize> {
+    let Some(a) = meta["passes"].as_array() else { return Vec::new() };
+    let v: Vec<usize> = a.iter().filter_map(|p| p.as_u64().map(|p| p as usize)).collect();
+    let ok =
+        v.len() == a.len() && v.windows(2).all(|w| w[0] < w[1]) && v.first().is_none_or(|&p| p > 0) && v.last().is_none_or(|&p| p <= n);
+    if ok { v } else { Vec::new() }
+}
+
 /// How much of the first `n` positions two token sequences that are equal there (a cache's and
 /// a prompt's) share once their soft tokens are compared too: `n`, or the first position where
 /// one has a soft token the other has not, or another one.
@@ -648,6 +660,9 @@ pub struct CacheEntry {
     pub bytes: u64,
     /// Last use (file modification time).
     pub used: std::time::SystemTime,
+    /// Where the prompt passes behind its first entries ended, ascending (the footer's
+    /// `passes`, see [`passes_from_meta`]; none in older snapshots).
+    pub passes: Vec<usize>,
 }
 
 /// A directory of session snapshots keyed by model and token prefix, least recently used ones
@@ -756,11 +771,13 @@ impl PromptCache {
             bail!("token count mismatch");
         }
         let media = media_from_meta(r.meta());
+        let passes = passes_from_meta(r.meta(), n);
         Ok(CacheEntry {
             path: p.to_path_buf(),
             model,
             tokens,
             media,
+            passes,
             bytes: md.len(),
             used: md.modified().unwrap_or(std::time::UNIX_EPOCH),
         })
@@ -796,6 +813,20 @@ impl PromptCache {
             };
             if usable > 0 && best.is_none_or(|b| usable > b.1 || (usable == b.1 && e.tokens.len() < b.0.tokens.len())) {
                 best = Some((e, usable));
+            }
+        }
+        best
+    }
+
+    /// [`PromptCache::best`] with the caller's count of the tokens of a snapshot that are
+    /// usable (`usable`; 0: none): the snapshot of `model` that saves the most, the shortest of
+    /// those that save as much.
+    pub fn best_by(&self, model: &str, mut usable: impl FnMut(&CacheEntry) -> usize) -> Option<(&CacheEntry, usize)> {
+        let mut best: Option<(&CacheEntry, usize)> = None;
+        for e in self.entries.iter().filter(|e| e.model == model) {
+            let n = usable(e);
+            if n > 0 && best.is_none_or(|b| n > b.1 || (n == b.1 && e.tokens.len() < b.0.tokens.len())) {
+                best = Some((e, n));
             }
         }
         best
@@ -844,6 +875,8 @@ impl PromptCache {
     ) -> Result<PathBuf> {
         let path = self.path_for(model, tokens, media);
         let bytes = write_atomic(&path, write)?;
+        // (As the index reads them: what the writer put in the footer.)
+        let passes = SnapReader::open(&path).map_or_else(|_| Vec::new(), |r| passes_from_meta(r.meta(), tokens.len()));
         // (What others wrote since: the cap is the directory's.)
         self.scan_except(Some(&path));
         if truncatable {
@@ -860,6 +893,7 @@ impl PromptCache {
             model: model.to_string(),
             tokens: tokens.to_vec(),
             media: media.to_vec(),
+            passes,
             bytes,
             used: std::fs::metadata(&path)
                 .and_then(|md| md.modified())
