@@ -236,6 +236,65 @@ The greedy-only loops do not sample: the Gemma 4 assistant drafter (`--draft` wi
 model; the CLI notes that `--temp` is ignored, the engine and the server decode a sampled or
 penalized request plainly) and the library's `deepseek4::ErnieMtpDecoder`.
 
+### Drafts beside other requests
+
+The server runs several requests on one model at once and batches their plain decode steps
+([server.md](server.md#concurrent-requests)). Rounds are not batched: a round is one request's
+verification pass, and the requests in rounds take the model in turns, so together they have
+the speed of one request with its draft. Where plain steps are batched, N requests in plain
+steps have several times that, so a reply decoded in rounds hands over to plain steps when
+another request decodes on its model, and a turn that starts beside others is plain from its
+first token:
+
+| decoder | beside other requests | how the next prompt gets the draft's context back |
+|---|---|---|
+| prompt lookup | plain steps | the drafter's context is set from the history |
+| DSpark draft, Gemma 4 and Qwen3 (no recurrent layers) | plain steps | the cache is cut back to the reply's start and the reply read again |
+| DSpark draft, Qwen3.5 / 3.6 / 3.8 | plain steps (since December 16) | a checkpoint of the reply's start (the Gated DeltaNet states), the reply read again |
+| Inkling-2's drafter | plain steps | a checkpoint of the reply's start, the reply read again |
+| MTP head (`mtp=1`), Qwen3.5 / 3.6 / 3.8 | plain steps | a checkpoint of the reply's start, the reply read again |
+| MTP head, Qwen4 | plain steps | the same (since December 16; before, plain steps for the rest of the cache's life) |
+| DSpark draft, Mistral Large 4 and DeepSeek V4 / V4.1 | rounds, in turns | nothing to get back |
+| DSpark draft on a Qwen4 session | rounds, in turns | nothing to get back |
+
+The draft and the MTP layer read the main model's states of every position (the residual
+streams entering some layers; the final hidden state), which a plain step does not keep, so
+the reply's tokens run again as a prompt, in prefill passes, before the next prompt's own:
+after a reply of 300 tokens the next first token came after 0.6 to 0.9 s instead of 0.2 to
+0.3 s on Qwen3.8-27B (CUDA, DGX Spark). The
+draft's own context is untouched by the plain steps and continues from the reply's start.
+`DsparkDecoder::plain_turn_checkpointed` / `end_plain_turn`, `MtpDecoder::plain_turn`,
+`Target::cut_back`; a decoder takes no prompt checkpoint over a plain reply's tokens, and no
+snapshot until the next prompt has read them. Measured on a DGX Spark, Qwen3.8-27B UD-Q4_K_M
+with its DSpark draft: 14 tok/s in all at 2, 4 and 8 requests before, 21, 38 and 62 after
+([the table](performance.md#a-long-prompt-beside-replies-december-2026)).
+
+**Mistral Large 4 and DeepSeek V4 / V4.1 keep their rounds.** Their plain steps are not
+batched: `TextLm::forward_batch` runs the rows one after the other for Mistral Large 4 on
+every device and for DeepSeek V4 / V4.1 everywhere but V4.1 on Metal, so N requests in plain
+steps have the speed of one request without a draft, where N requests in rounds have the
+speed of one request with it. Handing over would trade the second for the first, and the
+draft is only used where the second is the larger:
+
+| model, device | one request with the draft, tok/s | without | N requests after a hand-over would have |
+|---|---|---|---|
+| DeepSeek-V4-Flash UD-IQ1_S, DGX Spark (steps on the CPU with CUDA too) | 16.1 (CUDA), 14.7 (`--device cpu`) | 10.0 to 10.6 | 32 to 38% less in all |
+| DeepSeek-V4.1-Flash, DGX Spark, streamed with 20% of the experts cached (CPU steps) | 4.9 and 6.2 | 3.8 to 3.9 | 20 to 39% less |
+| Mistral Large 4, M5 Max, streamed (steps on the CPU) | 1.34 to 1.36 | 1.26 | 6 to 7% less |
+
+(The single-request figures are those of [deepseek-v4.md](deepseek-v4.md) and
+[mistral-large-4.md](mistral-large-4.md); several requests at once were not run on these
+models for this, their weights being 200 GB and more.) Fairness does not ask for it either:
+every request of such a model decodes in rounds, and rounds go in the order the requests came
+(`batch::tests::rounds_take_turns`), with the replies' share beside a long prompt. V4.1 on
+Metal is the one place of these families with batched rows. Streamed from storage, where it
+was measured (22% of the experts cached), its draft is not used unasked (4.7 to 4.8 tok/s
+against 5.5 to 6.3 plain), so its requests are plain and batched already, and the batch
+gave 6% at two requests and nothing at four, the step being bound by the experts read. With
+every expert in memory the draft gives 12% alone (43.4 to 43.7 against 38.8 to 38.9 tok/s)
+and a hand-over would pay if two batched rows gave more than that; batched rows were not
+measured in memory, so the rounds stay there too.
+
 ## Multi-token passes and MoE experts on the CPU
 
 Speculative verification (and prompts shorter than 8 tokens) runs on the CPU's decode kernels,

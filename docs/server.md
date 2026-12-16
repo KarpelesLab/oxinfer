@@ -394,14 +394,16 @@ The requests of a model share its device in turns (`src/batch.rs`):
   slowly does not hold a prompt back, and with nobody decoding the chunks follow each other.
   Short jobs do not wait for the share: a request with 256 prompt tokens or fewer left gets
   its first token as before, between two batched steps, and the rounds of a reply decoded
-  speculatively beside others (a DSpark draft on Qwen3.5 / 3.6 / 3.8, which cannot hand over
-  to plain steps) take the share as batched steps do. Short jobs go in the order they came:
+  speculatively beside others (the DSpark drafts of Mistral Large 4 and DeepSeek V4 / V4.1,
+  which keep their rounds: [why](speculative-decoding.md#drafts-beside-other-requests)) take
+  the share as batched steps do. Short jobs go in the order they came:
   replies in rounds take the rounds in turn. (The order used to be the fewest prompt tokens
   left first for every job, with a count that stayed at the prompt's length through the
   reply: of two such replies the one with the shorter prompt took every round, and the other
   stood still, shown as generating, until it ended. Qwen3.8-27B UD-Q4_K_M with its DSpark
-  draft on a DGX Spark, four requests at once: first tokens after 0.5, 22.7 and 45.3 s, and
-  one reply with its first token at 0.2 s and its last 87 s later.) Several long prompts
+  draft on a DGX Spark, whose rounds did not hand over then, four requests at once: first
+  tokens after 0.5, 22.7 and 45.3 s, and one reply with its first token at 0.2 s and its last
+  87 s later.) Several long prompts
   still take the chunks in turn, the shortest left first. A request waiting for its turn says so: its entry
   in `GET /api/web/requests` and `/api/web/activity` has `turn`,
   `{"waiting_for": "decoding", "requests": N}` behind the N requests generating or
@@ -413,12 +415,25 @@ The requests of a model share its device in turns (`src/batch.rs`):
   lookup), greedy passes chained on the device. A chain stops queuing passes when another
   request arrives; a turn that starts while others are decoding decodes plainly (DSpark: the
   draft catches up on those tokens at the next turn's prompt), and so do the rounds of a
-  DSpark draft or an MTP head (`mtp=1`) once another request decodes: plain steps from the
-  next round on, batched with the others'. An MTP head needs the main model's hidden state
-  of every position, so the next prompt of that conversation first runs the plain reply's
-  tokens again from a checkpoint taken where it started (Qwen3.5 / 3.6 / 3.8); a Qwen4
-  session cannot go back, so its conversation is decoded with plain steps from then on, until
-  its cache starts over. (MTP rounds used to go on beside other requests, one request's round
+  DSpark draft (Qwen, Gemma 4, Inkling-2) or an MTP head (`mtp=1`) once another request
+  decodes: plain steps from the next round on, batched with the others'. A draft and an MTP
+  head need the main model's states of every position, which plain steps do not keep, so
+  the next prompt of that conversation first runs the plain reply's tokens again from where
+  it started: the cache cut back there, or, for the sessions that cannot be cut back
+  (Inkling-2; the Gated DeltaNet layers of Qwen3.5 / 3.6 / 3.8; Qwen4), from a checkpoint
+  taken there (the recurrent states: about 150 MB for Qwen3.8-27B, kept until the
+  conversation's cache goes back further). With a reply of 300 tokens to read again, the
+  next turn's first token came after 0.6 to 0.9 s on Qwen3.8-27B (0.2 to 0.3 s after a reply
+  decoded in rounds). (The rounds of a DSpark draft on
+  Qwen3.5 / 3.6 / 3.8 used to go on beside other requests, one request's round after the
+  other's, at one request's speed in all: Qwen3.8-27B UD-Q4_K_M with its draft on a DGX
+  Spark, 14.3 -> 21.3 tok/s in all at two requests, 14.9 -> 38.1 at four, 14.8 -> 61.6 at
+  eight, [the numbers](performance.md#a-long-prompt-beside-replies-december-2026). A Qwen4
+  conversation with `mtp=1` used to be decoded with plain steps from its first plain reply
+  on, until its cache started over.) The DSpark rounds of Mistral Large 4 and DeepSeek V4 /
+  V4.1 are kept beside other requests, in turns: their plain steps are not batched, and a
+  round gives more tokens than a step in the same turn
+  ([speculative decoding](speculative-decoding.md#drafts-beside-other-requests)). (MTP rounds used to go on beside other requests, one request's round
   after the other's: Qwen4-35B-A3B with `mtp=1` on a DGX Spark, 62 to 70 tok/s in all at 2, 4
   and 8 requests, with first tokens 8 to 19 s late; Qwen3.5-9B with `mtp=1` there, four
   requests: 23.0 -> 51.8 tok/s in all, [the numbers](performance.md#a-long-prompt-beside-replies-december-2026).)
@@ -434,9 +449,19 @@ gave the tokens of its one-token steps on the four prompts of `concurrent_chats_
 (`examples/dec_ab ... chain steps:chain=0`, with and without prompt lookup), and the test passed
 5 times out of 5 on it (also with the MoE layers in the order of before,
 `OXINFER_DEC_MOE_ORDER=0 OXINFER_DEC_TOPK=0`), so the cause was not found (with its MoE rows batched, 4 of 4 and 8 of 8 concurrent requests, once 7 of 8: the same request also with `max_batch=1`, 8 of 8 with `OXINFER_GPU_CHAIN=0 lookup=0`). Not covered: after
-a plain turn of a DSpark model, the next turn reads that reply as prompt (prefill
-kernels) where alone it would have been verified tokens, so later turns may round differently,
-as a restored snapshot does. `batch_fast=1` runs batched steps of 5 rows or more on the
+a plain turn of a model with a DSpark draft or an MTP head, the next turn reads that reply as
+prompt (prefill kernels) where alone it would have been verified tokens, so later turns may
+round differently, as a restored snapshot does (Qwen4-35B-A3B UD-Q4_K_M with `mtp=1` on CUDA:
+the next turn of 6 conversations of 6 differed from the one alone, from the 30th to the 362nd
+character on; Qwen3.5-9B bf16 with `mtp=1`: 6 of 6 the same). Nor a device whose batched rows
+or verification passes round differently from its chained one-token steps: Qwen3.8-27B
+UD-Q4_K_M on a DGX Spark (CUDA) without a draft gave 1 reply of 2, 4 and 8 at once equal to
+the one alone over 300 tokens (the others part after 170 to 1100 characters; the rows are
+the same whether 2, 4 or 8 run), and with its DSpark draft a request sent again alone
+repeated 0 times of 1. With the draft, the replies at once are those rows': 2 of 2, 4 of 4
+and 6 of 8 the replies of the server without a draft, and 6 of 8 in three more runs of 8 on
+a new server (the other two: the request that arrived first, which starts in rounds, and
+one request, the same every time from the same character on, whose cause was not found). `batch_fast=1` runs batched steps of 5 rows or more on the
 fast-verification kernels (as `fast_verify` does for speculative rounds: logits within ~1e-4 of
 one-token steps, so a reply may then depend on the requests decoded with it): Qwen3-8B Q8_0 at 8
 rows 21 ms a step against 34 ms exact (Q4_K_M 39) (see [performance](performance.md#concurrent-requests-the-server)

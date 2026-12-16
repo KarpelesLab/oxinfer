@@ -553,8 +553,9 @@ build): one reply 30.2 tok/s, first token 1.7 s, the prompt's 83.4 s; four repli
 179.9 s, all done after 238 s; and a short request sent 10 s into the prompt's reading has
 its first token after 0.57 s.
 
-**Replies in speculative rounds.** A reply decoded in rounds that cannot hand over to plain
-steps (a DSpark draft on Qwen3.5 / 3.6 / 3.8) takes the turn for each round. The turn went to
+**Replies in speculative rounds.** A reply decoded in rounds that do not hand over to plain
+steps (a DSpark draft on Qwen3.5 / 3.6 / 3.8 when this was measured; Mistral Large 4 and
+DeepSeek V4 / V4.1 still) takes the turn for each round. The turn went to
 the job with the fewest prompt tokens left, and a reply kept its prompt's count: of two
 replies the one with the shorter prompt took every round. Qwen3.8-27B UD-Q4_K_M with its
 default DSpark draft, CUDA on the Spark, 300 tokens (alone 12.8 to 14.4 tok/s): two requests
@@ -564,15 +565,63 @@ its 300th 87 s later, shown as generating all along. Rounds now go in the order 
 (`batch::tests::rounds_take_turns`), and have the replies' share beside a long prompt.
 After: two at once 7.4 and 7.2 tok/s with first tokens after 1.0 and 0.5 s, four at once
 3.6 to 4.2 tok/s each with first tokens after 0.3 to 1.0 s, and a reply beside a prompt of
-2.8k tokens 11.5 tok/s (the prompt's first token after 25.3 s, the reply done). The total stays
+2.8k tokens 11.5 tok/s (the prompt's first token after 25.3 s, the reply done). The total stayed
 one request's (14 tok/s): rounds are not batched, and these sessions (Gated DeltaNet states)
-do not hand over to plain batched steps as the truncatable ones do.
+did not hand over to plain batched steps as the truncatable ones do.
+
+**DSpark rounds on Qwen3.5 / 3.6 / 3.8 hand over** (later on December 16). The reply takes a
+checkpoint of the session where its plain steps start (the recurrent layers' states, 150 MB
+for Qwen3.8-27B), and the conversation's next prompt goes back to it and reads the reply
+again for the draft's features, as Inkling-2's does
+([server.md](server.md#concurrent-requests)). The same model, draft, device and requests
+(`oxinfer serve`, `parallel=8`, no prompt cache, N streamed chat requests at once, greedy,
+300 tokens each, prompts of 56 to 60 tokens; each request alone first, then 1, 2, 4 and 8 at
+once; tok/s from a reply's first token to its last, the total from the requests' start to the
+last token):
+
+| requests at once | before: in all | each | first tokens | after: in all | each | first tokens | without a draft, in all |
+|---|---|---|---|---|---|---|---|
+| 1 | 13.1 | 13.2 (alone: 13.3 to 15.6) | 0.3 s | 15.1 | 15.3 (alone: 13.5 to 17.1) | 0.2 s | 14.0 (alone: 13.6 to 13.8) |
+| 2 | 14.3 | 7.8, 7.2 | 0.2, 0.5 s | 21.3 | 10.9, 10.8 | 0.3, 0.7 s | 21.5 |
+| 4 | 14.9 | 3.7 to 5.1 | 0.2 to 1.1 s | 38.1 | 9.6 to 9.9 | 0.2 to 1.4 s | 38.9 |
+| 8 | 14.8 | 1.9 to 2.1 | 0.3 to 2.4 s | 61.6 | 7.8 to 8.2 | 0.2 to 2.7 s | 64.2 |
+
+Beside others a request now has the speed it has on the server without a draft (the last
+column: `draft=none`, the same batched rows), and three more runs of 8 on a new server gave
+59.2, 65.1 and 65.0 tok/s in all. The next turn of each conversation, sent alone, drafts
+again: 13.8 to 23.8 tok/s after a reply decoded beside others (13.6 to 22.2 after one decoded
+alone), its first token after 0.6 to 0.9 s (once 1.4 s) instead of 0.2 to 0.3 s, the 300
+tokens of the reply being read again. The replies: on this device a reply is not the same
+from one run to the next with the draft's fast verification passes (the request sent again
+alone gave another text, before and after), and without a draft a batched row parts from the
+chained one-token steps of a request alone at some point of 300 tokens for 7 requests of 8
+(after 170 to 1100 characters; the rows themselves are the same at 2, 4 and 8). With the
+draft, the replies at once are the rows of the server without one: 2 of 2, 4 of 4 and 6 of 8,
+and 6 of 8 in each of the three runs on a new server, the two others being the request that
+arrived first (a few rounds before the others came) and one request that parts from its row
+at the same character every time, for a reason not found. On the CPU and on the device with
+tiny models the tokens are plain decoding's and the draft's state after the next prompt is
+that of a decoder that read the reply as a prompt, bit for bit
+(`qwen::tiny::tests::dspark_plain_turns_keep_the_plain_tokens`, `tests/cuda_plain_turn.rs`,
+`qwen_drafts_concurrent_chats_match_alone` through the server).
 
 **An MTP head** (`mtp=1`) kept its rounds beside other requests; they now hand over to plain
 batched steps ([server.md](server.md#concurrent-requests)). Qwen3.5-9B (safetensors) with
 `mtp=1`, CUDA on the Spark, 300 greedy tokens, 22.3 tok/s alone: two at once 11.2 and 11.7
 tok/s -> 13.8 each (22.9 -> 27.5 in all), four at once 5.6 to 6.1 -> 12.9 to 13.0 each (23.0
 -> 51.8 in all); the four replies are the ones each request gets alone, before and after.
+A Qwen4 session could not go back to a plain reply's start, so its conversation was decoded
+with plain steps from then on; it now takes a checkpoint there too (its recurrent states and
+n-gram conv state). Qwen4-35B-A3B UD-Q4_K_M with `mtp=1`, CUDA on the Spark, 300 greedy
+tokens, alone 55.5 to 67.2 tok/s: the next turn of a conversation whose first reply ran
+beside 1 or 3 others, sent alone, 55.3 to 55.9 tok/s (plain steps) -> 57.1 to 71.5, its first
+token after 0.29 to 0.35 s -> 0.23 to 0.26 s; the requests at once are as before (68.4 ->
+67.9 tok/s in all at two, 96.9 -> 96.8 at four, every reply the one its request gets alone).
+That next turn reads the reply as a prompt, and its own reply, which was the one alone
+before (6 of 6), is another now (6 of 6, from the 30th to the 362nd character on: the
+prompt's passes round differently from decode steps on this model). Qwen3.5-9B with `mtp=1`
+measured again with these changes: 27.4 tok/s in all at two, 50.3 at four, every reply and
+every next turn the one alone (7 of 7 and 7 of 7).
 
 ## Comparison with llama.cpp
 
