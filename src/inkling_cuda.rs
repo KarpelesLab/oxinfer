@@ -130,6 +130,9 @@ macro_rules! args {
 /// every token of such a pass is computed as in a pass of its own (speculative verification
 /// stays exact).
 const MV_T: usize = 16;
+/// Tokens a launch of the matvec kernels over several tokens takes in one sweep of a matrix
+/// (`MVT` in `inkling_cuda.cu`).
+const MVT: usize = 8;
 /// Most tokens of one device pass (longer calls run in chunks).
 const CHUNK: usize = 1024;
 /// Key splits of a decode step's attention: full and sliding layers.
@@ -184,7 +187,14 @@ struct Dw {
     gdown_t: F,
     /// The split GEMM with the weights' exact values and per-16 scales (`gemmi_*`).
     gemmi: F,
+    /// `mv` and `mvm` over a pass of 2 to [`MV_T`] tokens, the matrix read once for a window of
+    /// 8 of them (`mvt_*`, `mvmt_*`).
+    mvt: F,
+    mvmt: F,
 }
+
+/// Kernels per weight kind ([`Dw`]'s).
+const NKF: usize = 11;
 
 impl Dw {
     /// The prefill GEMM: by default the activations split into pairs of halves and the weights'
@@ -980,7 +990,7 @@ pub(super) struct Engine {
     module: F,
     stream: F,
     funcs: HashMap<&'static str, F>,
-    kfuncs: HashMap<u32, [F; 9]>,
+    kfuncs: HashMap<u32, [F; NKF]>,
     /// [`default_lanes`]: the kernels the module was built with.
     lanes: usize,
     /// `OXINFER_INKLING_PROFILE=1`: time per kernel (calls, seconds), launches synchronized.
@@ -1342,7 +1352,7 @@ impl Engine {
         for n in FIXED {
             funcs.insert(n, get(n)?);
         }
-        let mut kfuncs: HashMap<u32, [F; 9]> = HashMap::new();
+        let mut kfuncs: HashMap<u32, [F; NKF]> = HashMap::new();
         for &k in kinds {
             kfuncs.insert(
                 k,
@@ -1356,6 +1366,8 @@ impl Engine {
                     get(&format!("gate_out_{k}"))?,
                     get(&format!("gemmi_{k}"))?,
                     get(&format!("gate_down_t_{k}"))?,
+                    get(&format!("mvt_{k}"))?,
+                    get(&format!("mvmt_{k}"))?,
                 ],
             );
         }
@@ -1395,6 +1407,8 @@ impl Engine {
                 gout: null,
                 gdown_t: null,
                 gemmi: null,
+                mvt: null,
+                mvmt: null,
             },
             final_norm: 0,
             final_query: 0,
@@ -1712,7 +1726,7 @@ impl Engine {
     }
 
     /// One matrix, or (several) experts stacked at a common stride.
-    fn up_lins(&self, ls: &[&Lin], n_out: usize, n_in: usize, kf: &HashMap<u32, [F; 9]>) -> Result<Dw> {
+    fn up_lins(&self, ls: &[&Lin], n_out: usize, n_in: usize, kf: &HashMap<u32, [F; NKF]>) -> Result<Dw> {
         let hs: Vec<HostW> = ls
             .iter()
             .map(|l| host_w(l, n_in).ok_or_else(|| anyhow!("unsupported weight")))
@@ -1784,11 +1798,13 @@ impl Engine {
             gout: f[6],
             gemmi: f[7],
             gdown_t: f[8],
+            mvt: f[9],
+            mvmt: f[10],
         })
     }
 
     /// A float32 matrix from host values.
-    fn up_f32(&self, w: &[f32], n_out: usize, n_in: usize, kf: &HashMap<u32, [F; 9]>) -> Result<Dw> {
+    fn up_f32(&self, w: &[f32], n_out: usize, n_in: usize, kf: &HashMap<u32, [F; NKF]>) -> Result<Dw> {
         let f = kf[&0];
         Ok(Dw {
             a: WArg {
@@ -1812,10 +1828,12 @@ impl Engine {
             gout: f[6],
             gemmi: f[7],
             gdown_t: f[8],
+            mvt: f[9],
+            mvmt: f[10],
         })
     }
 
-    fn upload_model(&mut self, m: &Inkling2Model, kf: &HashMap<u32, [F; 9]>) -> Result<()> {
+    fn upload_model(&mut self, m: &Inkling2Model, kf: &HashMap<u32, [F; NKF]>) -> Result<()> {
         let c = &m.cfg;
         let (h, kn) = (c.hidden_size, c.conv_kernel_size);
         self.head = self.up_lins(&[&m.lm_head], c.vocab_size, h, kf)?;
@@ -2063,7 +2081,9 @@ impl Engine {
                             "gate_down",
                             "gate_out",
                             "gemmi",
-                            "gate_down_t"
+                            "gate_down_t",
+                            "mvt",
+                            "mvmt"
                         ][i]
                     );
                 }
@@ -2133,17 +2153,31 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn lin(&self, w: &Dw, x: u64, y: u64, t: usize, xs: usize, ys: usize, add: bool) {
         let (n_in, n_out) = (w.n_in as u32, w.n_out as u32);
-        if t <= MV_T {
+        if t == 1 {
             self.go(
                 w.mv,
-                (ceil(w.n_out, 4 * self.warp_rows(w.kind, w.n_in)), t as u32, 1),
+                (ceil(w.n_out, 4 * self.warp_rows(w.kind, w.n_in)), 1, 1),
                 128,
                 &mut args![w.a, x, y, n_in, n_out, xs as u32, ys as u32, add as u32],
             );
+        } else if t <= MV_T {
+            self.mvt(w, x, y, t, xs, ys, add);
         } else {
             let sp = self.split(x, xs, t, w.n_in);
             self.gemm(w, x, y, t, xs, ys, add, sp);
         }
+    }
+
+    /// [`Self::lin`] over 2 or more tokens on the matvec kernel: the matrix read once for each
+    /// window of 8 tokens, every token's row as its one-token launch computes it.
+    #[allow(clippy::too_many_arguments)]
+    fn mvt(&self, w: &Dw, x: u64, y: u64, t: usize, xs: usize, ys: usize, add: bool) {
+        self.go(
+            w.mvt,
+            (ceil(w.n_out, 4 * self.warp_rows(w.kind, w.n_in)), ceil(t, MVT), 1),
+            128,
+            &mut args![w.a, x, y, w.n_in as u32, w.n_out as u32, xs as u32, ys as u32, add as u32, t as u32],
+        );
     }
 
     /// The split halves of `rows` rows of `k` values (for the split GEMMs), in the engine's
@@ -2222,7 +2256,11 @@ impl Engine {
                 p.n += 1;
                 i += 1;
             }
-            self.go(w0.mvm, (blocks, t as u32, 1), 256, &mut args![p]);
+            if t == 1 {
+                self.go(w0.mvm, (blocks, 1, 1), 256, &mut args![p]);
+            } else {
+                self.go(w0.mvmt, (blocks, ceil(t, MVT), 1), 256, &mut args![p, t as u32]);
+            }
         }
     }
 
@@ -2615,12 +2653,16 @@ impl Engine {
     fn experts(&self, ar: &Arena, router: &Dw, bias: u64, gu: &Dw, dn: &Dw, inter: bool, x: u64, y: u64, t: usize) {
         let (h, ne, k, mi) = (self.h, self.ne, self.k_top, self.mi);
         // The router in f32 on the matvec kernel whatever t (the choice of experts is sensitive).
-        self.go(
-            router.mv,
-            (ceil(ne, 4 * self.warp_rows(router.kind, h)), t as u32, 1),
-            128,
-            &mut args![router.a, x, ar.logits, h as u32, ne as u32, h as u32, ne as u32, 0u32],
-        );
+        if t == 1 {
+            self.go(
+                router.mv,
+                (ceil(ne, 4 * self.warp_rows(router.kind, h)), 1, 1),
+                128,
+                &mut args![router.a, x, ar.logits, h as u32, ne as u32, h as u32, ne as u32, 0u32],
+            );
+        } else {
+            self.mvt(router, x, ar.logits, t, h, ne, false);
+        }
         self.go(
             self.f("route_k"),
             (ceil(t, 4), 1, 1),

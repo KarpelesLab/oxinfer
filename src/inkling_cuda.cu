@@ -415,6 +415,116 @@ __device__ __forceinline__ float2 rowdot2(const W& w, const u8* ra, const u8* rb
     return make_float2(warp_sum(a1), warp_sum(a2));
 }
 
+// ---- The matvecs over a pass of several tokens (`mvt_K`, `mvmt_K`: grid y a window of MVT
+// tokens, `nt` of them in all): a row of the weights is loaded and unpacked once for the
+// window's tokens, where a grid row per token read the matrix once per token. Each token's sums
+// are made as the one-token kernels make them (the same loops per token, the same values bit for
+// bit: `rowdot`'s here, `blockdots`' in `blockdots_t`).
+#define MVT 8
+template <int K>
+__device__ __forceinline__ void rowdot_t(const W& w, const u8* row, const float* s, u32 r, const float* x, u32 xs, u32 nt, u32 nb, u32 lane,
+                                         float* acc) {
+#pragma unroll
+    for (int g = 0; g < MVT; g++) acc[g] = 0.f;
+    u32 j = lane & 7, b = lane >> 3;
+    for (; b + 12 < nb; b += 16) {
+        float4 v[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) v[i] = dq<K>(row, b + 4 * i, j);
+#pragma unroll
+        for (int g = 0; g < MVT; g++) {
+            if ((u32)g < nt) {
+                const float* xt = x + (u64)g * xs;
+                float4 xv[4];
+#pragma unroll
+                for (int i = 0; i < 4; i++) xv[i] = *(const float4*)(xt + 32 * (b + 4 * i) + 4 * j);
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    float p = v[i].x * xv[i].x + v[i].y * xv[i].y + v[i].z * xv[i].z + v[i].w * xv[i].w;
+                    if constexpr (BLOCK_SCALED(K)) p *= BSC(s, (r / w.sr) * w.ncb + (32 * (b + 4 * i)) / w.sc);
+                    acc[g] += p;
+                }
+            }
+        }
+    }
+    for (; b < nb; b += 4) {
+        float4 v = dq<K>(row, b, j);
+#pragma unroll
+        for (int g = 0; g < MVT; g++) {
+            if ((u32)g < nt) {
+                float4 xv = *(const float4*)(x + (u64)g * xs + 32 * b + 4 * j);
+                float p = v.x * xv.x + v.y * xv.y + v.z * xv.z + v.w * xv.w;
+                if constexpr (BLOCK_SCALED(K)) p *= BSC(s, (r / w.sr) * w.ncb + (32 * b) / w.sc);
+                acc[g] += p;
+            }
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < MVT; g++)
+        if ((u32)g < nt) acc[g] = warp_sum(acc[g]);
+}
+
+// `rowdot2` over the window's tokens: a1[g], a2[g] for token g (x rows `xs` apart), the tokens
+// with `on` bit g set.
+template <int K>
+__device__ __forceinline__ void rowdot2_t(const W& w, const u8* ra, const u8* rb2, const float* s, u32 r1, u32 r2, const float* x, u32 xs, u32 on,
+                                          u32 nb, u32 lane, float* a1, float* a2) {
+#pragma unroll
+    for (int g = 0; g < MVT; g++) a1[g] = a2[g] = 0.f;
+    u32 j = lane & 7, b = lane >> 3;
+    for (; b + 4 < nb; b += 8) {
+        float4 v[4];
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            v[2 * i] = dq<K>(ra, b + 4 * i, j);
+            v[2 * i + 1] = dq<K>(rb2, b + 4 * i, j);
+        }
+#pragma unroll
+        for (int g = 0; g < MVT; g++) {
+            if ((on >> g) & 1u) {
+                const float* xt = x + (u64)g * xs;
+                float4 xv[2];
+#pragma unroll
+                for (int i = 0; i < 2; i++) xv[i] = *(const float4*)(xt + 32 * (b + 4 * i) + 4 * j);
+#pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    float p1 = v[2 * i].x * xv[i].x + v[2 * i].y * xv[i].y + v[2 * i].z * xv[i].z + v[2 * i].w * xv[i].w;
+                    float p2 = v[2 * i + 1].x * xv[i].x + v[2 * i + 1].y * xv[i].y + v[2 * i + 1].z * xv[i].z + v[2 * i + 1].w * xv[i].w;
+                    if constexpr (BLOCK_SCALED(K)) {
+                        p1 *= BSC(s, (r1 / w.sr) * w.ncb + (32 * (b + 4 * i)) / w.sc);
+                        p2 *= BSC(s, (r2 / w.sr) * w.ncb + (32 * (b + 4 * i)) / w.sc);
+                    }
+                    a1[g] += p1;
+                    a2[g] += p2;
+                }
+            }
+        }
+    }
+    for (; b < nb; b += 4) {
+        float4 v1 = dq<K>(ra, b, j), v2 = dq<K>(rb2, b, j);
+#pragma unroll
+        for (int g = 0; g < MVT; g++) {
+            if ((on >> g) & 1u) {
+                float4 xv = *(const float4*)(x + (u64)g * xs + 32 * b + 4 * j);
+                float p1 = v1.x * xv.x + v1.y * xv.y + v1.z * xv.z + v1.w * xv.w;
+                float p2 = v2.x * xv.x + v2.y * xv.y + v2.z * xv.z + v2.w * xv.w;
+                if constexpr (BLOCK_SCALED(K)) {
+                    p1 *= BSC(s, (r1 / w.sr) * w.ncb + (32 * b) / w.sc);
+                    p2 *= BSC(s, (r2 / w.sr) * w.ncb + (32 * b) / w.sc);
+                }
+                a1[g] += p1;
+                a2[g] += p2;
+            }
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < MVT; g++)
+        if ((on >> g) & 1u) {
+            a1[g] = warp_sum(a1[g]);
+            a2[g] = warp_sum(a2[g]);
+        }
+}
+
 #ifdef LANE_BLOCKS
 // ---- `LANE_BLOCKS` (N, the rows that share a block of the input): the matvecs and the routed
 // experts with a lane taking whole blocks of 32 values, for devices whose matvecs are bound by
@@ -503,6 +613,87 @@ __device__ __forceinline__ void mv_lanes(const W& w, const float* x, float* y, u
             if (lane == 0 && rg + i < n_out) {
                 float* o = y + rg + i;
                 *o = mode ? *o + v : v;
+            }
+        }
+    }
+}
+// `blockdots` over a window's tokens (those with `on` bit g set; x rows `xs` apart): each block of
+// the N rows is unpacked once, then summed against each token's block as `blockdots` sums it.
+template <int K, int N>
+__device__ __forceinline__ void blockdots_t(const W& w, const u8* const* rows, const float* s, const u32* ri, const float* x, u32 xs, u32 on, u32 nb,
+                                            u32 lane, u32 rot, float (*acc)[N]) {
+    for (u32 b = (lane + 32u - rot) & 31u; b < nb; b += 32) {
+        float4 v[N][8];
+        float2 sm[N][2];
+#pragma unroll
+        for (int i = 0; i < N; i++) {
+#pragma unroll
+            for (int j = 0; j < 8; j++) v[i][j] = dqi<K>(rows[i], b, j);
+            sm[i][0] = dqs<K>(rows[i], b, 0);
+            sm[i][1] = dqs<K>(rows[i], b, 1);
+        }
+#pragma unroll
+        for (int g = 0; g < MVT; g++) {
+            if ((on >> g) & 1u) {
+                const float* xt = x + (u64)g * xs;
+                float4 xv[8];
+#pragma unroll
+                for (int j = 0; j < 8; j++) xv[j] = *(const float4*)(xt + 32 * b + 4 * j);
+                float sx[2] = {0.f, 0.f};
+                if constexpr (has_min<K>()) {
+#pragma unroll
+                    for (int j = 0; j < 8; j++) sx[j >> 2] += (xv[j].x + xv[j].y) + (xv[j].z + xv[j].w);
+                }
+#pragma unroll
+                for (int i = 0; i < N; i++) {
+                    float p = 0.f;
+#pragma unroll
+                    for (int hf = 0; hf < 2; hf++) {
+                        float q = 0.f;
+#pragma unroll
+                        for (int j = 4 * hf; j < 4 * hf + 4; j++)
+                            q += v[i][j].x * xv[j].x + v[i][j].y * xv[j].y + v[i][j].z * xv[j].z + v[i][j].w * xv[j].w;
+                        p += sm[i][hf].x * q;
+                        if constexpr (has_min<K>()) p += sm[i][hf].y * sx[hf];
+                    }
+                    if constexpr (BLOCK_SCALED(K)) p *= BSC(s, (ri[i] / w.sr) * w.ncb + (32 * b) / w.sc);
+                    acc[g][i] += p;
+                }
+            }
+        }
+    }
+}
+
+// `mv_lanes` over a window of `nt` tokens (x and y rows `xs` and `ys` apart).
+template <int K>
+__device__ __forceinline__ void mv_lanes_t(const W& w, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 nt, u32 mode, u32 r0,
+                                           u32 lane) {
+    u32 nb = n_in / 32, G = lb_groups(nb), extra = nb & 31u, on = (1u << nt) - 1u;
+    for (u32 g = 0; g < G; g++) {
+        u32 rg = r0 + g * LANE_BLOCKS;
+        if (rg >= n_out) return;
+        const u8* rows[LANE_BLOCKS];
+        u32 ri[LANE_BLOCKS];
+        float acc[MVT][LANE_BLOCKS];
+#pragma unroll
+        for (int i = 0; i < LANE_BLOCKS; i++) {
+            ri[i] = min(rg + i, n_out - 1);
+            rows[i] = w.q + (u64)ri[i] * w.rb;
+#pragma unroll
+            for (int tk = 0; tk < MVT; tk++) acc[tk][i] = 0.f;
+        }
+        blockdots_t<K, LANE_BLOCKS>(w, rows, w.s, ri, x, xs, on, nb, lane, (g * extra) & 31u, acc);
+#pragma unroll
+        for (int tk = 0; tk < MVT; tk++) {
+            if ((u32)tk < nt) {
+#pragma unroll
+                for (int i = 0; i < LANE_BLOCKS; i++) {
+                    float v = warp_sum(acc[tk][i]) * w.f;
+                    if (lane == 0 && rg + i < n_out) {
+                        float* o = y + (u64)tk * ys + rg + i;
+                        *o = mode ? *o + v : v;
+                    }
+                }
             }
         }
     }
@@ -749,6 +940,35 @@ __device__ __forceinline__ void mv_body(const W& w, const float* x, float* y, u3
     }
 }
 
+// `mv_body` over the tokens of grid row y's window (`nt` tokens in all).
+template <int K>
+__device__ __forceinline__ void mvt_body(const W& w, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 mode, u32 nt) {
+    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    u32 t0 = blockIdx.y * MVT, n = min((u32)MVT, nt - t0);
+    x += (u64)t0 * xs;
+    y += (u64)t0 * ys;
+#ifdef LANE_BLOCKS
+    if constexpr (lb_ok<K>()) {
+        mv_lanes_t<K>(w, x, y, n_in, n_out, xs, ys, n, mode, (blockIdx.x * (blockDim.x >> 5) + warp) * lb_groups(n_in / 32) * LANE_BLOCKS, lane);
+        return;
+    }
+#endif
+    u32 r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= n_out) return;
+    float acc[MVT];
+    rowdot_t<K>(w, w.q + (u64)r * w.rb, w.s, r, x, xs, n, n_in / 32, lane, acc);
+    if (lane == 0) {
+#pragma unroll
+        for (int g = 0; g < MVT; g++) {
+            if ((u32)g < n) {
+                float v = acc[g] * w.f;
+                float* o = y + (u64)g * ys + r;
+                *o = mode ? *o + v : v;
+            }
+        }
+    }
+}
+
 // A gate / up pair (the language models' plans): y[tok][r] = act(W[r] . x) * (W2[r] . x), act SiLU
 // (gelu 0) or tanh GELU (1), the two matrices in the same format. As `mv_body` with `MV_ROWS`
 // (a lane per block of 32), the warp taking MVP_ROWS rows of both: each block of x is loaded once
@@ -944,6 +1164,34 @@ __device__ __forceinline__ void mvm_body(const MvJobs& p) {
     const float* xr = p.x + (u64)blockIdx.y * p.xs;
     float acc = rowdot<K>(J.w, J.w.q + (u64)r * J.w.rb, J.w.s, r, xr, p.n_in / 32, lane) * J.w.f;
     if (lane == 0) J.y[(u64)blockIdx.y * J.ys + r] = acc;
+}
+
+// `mvm_body` over the tokens of grid row y's window (`nt` tokens in all).
+template <int K>
+__device__ __forceinline__ void mvmt_body(const MvJobs& p, u32 nt) {
+    u32 jb = 0;
+    for (u32 i = 1; i < p.n; i++)
+        if (blockIdx.x >= p.j[i].b0) jb = i;
+    const MvJob& J = p.j[jb];
+    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    u32 t0 = blockIdx.y * MVT, n = min((u32)MVT, nt - t0);
+    const float* x = p.x + (u64)t0 * p.xs;
+    float* y = J.y + (u64)t0 * J.ys;
+#ifdef LANE_BLOCKS
+    if constexpr (lb_ok<K>()) {
+        mv_lanes_t<K>(J.w, x, y, p.n_in, J.n_out, p.xs, J.ys, n, 0, ((blockIdx.x - J.b0) * 8 + warp) * lb_groups(p.n_in / 32) * LANE_BLOCKS, lane);
+        return;
+    }
+#endif
+    u32 r = (blockIdx.x - J.b0) * 8 + warp;
+    if (r >= J.n_out) return;
+    float acc[MVT];
+    rowdot_t<K>(J.w, J.w.q + (u64)r * J.w.rb, J.w.s, r, x, p.xs, n, p.n_in / 32, lane, acc);
+    if (lane == 0) {
+#pragma unroll
+        for (int g = 0; g < MVT; g++)
+            if ((u32)g < n) y[(u64)g * J.ys + r] = acc[g] * J.w.f;
+    }
 }
 
 // tanh to a few 1e-7 (with --use_fast_math, tanhf is the hardware approximation, ~5e-4).
@@ -3400,6 +3648,11 @@ extern "C" __global__ void __launch_bounds__(256) gemmhk_fix(GemmH p, const floa
     extern "C" __global__ void __launch_bounds__(128) gemm_##K(W w, GemmP p) { gemm_body<K, false>(w, p); }                  \
     extern "C" __global__ void __launch_bounds__(128) gemmi_##K(W w, GemmP p) { gemmi_any<K>(w, p); }                         \
     extern "C" __global__ void __launch_bounds__(256) mvm_##K(MvJobs p) { mvm_body<K>(p); }                                  \
+    extern "C" __global__ void __launch_bounds__(128)                                                                                      \
+        mvt_##K(W w, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 mode, u32 nt) {                                    \
+        mvt_body<K>(w, x, y, n_in, n_out, xs, ys, mode, nt);                                                                               \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) mvmt_##K(MvJobs p, u32 nt) { mvmt_body<K>(p, nt); }                                 \
     extern "C" __global__ void __launch_bounds__(256)                                                                                      \
         gate_down_##K(W w, const float* x, const float* m, float* d, u32 h, u32 r, float eps) {                                            \
         gate_down_body<K>(w, x, m, d, h, r, eps);                                                                                          \

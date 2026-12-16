@@ -221,17 +221,32 @@ fn main() -> Result<()> {
             })
             .collect();
         let mut times = Vec::new();
+        // (`INKLING2_BENCH_CHECK`: each row against a one-token step of a copy of its session.)
+        let check = std::env::var_os("INKLING2_BENCH_CHECK").is_some();
+        let (mut differ, mut rows_checked) = (0usize, 0usize);
         for rep in 0..=reps.max(5) * 4 {
             let toks: Vec<u32> = (0..n).map(|_| rnd()).collect();
+            let alone: Vec<Vec<f32>> = if check {
+                sess.iter().zip(&toks).map(|(s, &t)| m.forward(&mut s.clone(), &[t])).collect()
+            } else {
+                Vec::new()
+            };
             let mut refs: Vec<&mut _> = sess.iter_mut().collect();
             let t0 = std::time::Instant::now();
-            m.forward_rows(&mut refs, &toks).context("-b: no batched passes on this device")?;
+            let got = m.forward_rows(&mut refs, &toks).context("-b: no batched passes on this device")?;
             if rep > 0 {
                 times.push(t0.elapsed().as_secs_f64());
+            }
+            for (a, g) in alone.iter().zip(&got) {
+                rows_checked += 1;
+                differ += usize::from(a.iter().zip(g).any(|(x, y)| x.to_bits() != y.to_bits()));
             }
         }
         let t = median(times);
         println!("rows{n}: {:.2} ms per step ({:.1} tok/s)", t * 1e3, n as f64 / t);
+        if check {
+            println!("rows{n}: {differ} of {rows_checked} rows differ from their one-token steps (bits of the logits)");
+        }
     }
     // Greedy decoding on the device against the CPU's.
     if !part.is_empty() {
