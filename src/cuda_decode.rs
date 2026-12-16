@@ -6519,7 +6519,55 @@ impl CudaPlan<'_> {
         logits: Option<&mut [f32]>,
         capture: Option<&mut [f32]>,
     ) -> bool {
-        let ok = self.step_rows_impl(rows, hidden, logits, capture);
+        // The rows in the order of their sessions' slots: the server gathers them in the order
+        // their requests asked for a step, which changes from step to step, and a step's graph
+        // is recorded for an order of the rows. (A row's results do not depend on its place.)
+        let b = rows.len();
+        let mut order: Vec<usize> = (0..b).collect();
+        order.sort_by_key(|&i| &*rows[i].slot as *const Slot as usize);
+        let moved = order.iter().enumerate().any(|(i, &o)| i != o) && self.pf.is_none() && rows_graph_on();
+        // `v[j] = v[at[j]]` for every j, in place.
+        fn place<T>(v: &mut [T], at: &[usize]) {
+            for i in 0..v.len() {
+                let mut j = at[i];
+                while j < i {
+                    j = at[j];
+                }
+                v.swap(i, j);
+            }
+        }
+        let mut logits = logits;
+        let mut capture = capture;
+        let ok = if moved {
+            place(rows, &order);
+            let ok = self.step_rows_impl(rows, hidden, logits.as_deref_mut(), capture.as_deref_mut());
+            let mut back = vec![0usize; b];
+            for (j, &o) in order.iter().enumerate() {
+                back[o] = j;
+            }
+            place(rows, &back);
+            // Row j of the step is row `order[j]` of the caller's.
+            let unsort = |buf: &mut [f32], w: usize| {
+                if w > 0 && buf.len() >= b * w {
+                    let was = buf[..b * w].to_vec();
+                    for (j, &o) in order.iter().enumerate() {
+                        buf[o * w..(o + 1) * w].copy_from_slice(&was[j * w..(j + 1) * w]);
+                    }
+                }
+            };
+            if ok {
+                unsort(hidden, self.hidden.1);
+                if let (Some(l), Some((_, n, _))) = (logits.as_deref_mut(), self.logits) {
+                    unsort(l, n);
+                }
+                if let (Some(c), Some((_, n, _))) = (capture.as_deref_mut(), self.capture) {
+                    unsort(c, n);
+                }
+            }
+            ok
+        } else {
+            self.step_rows_impl(rows, hidden, logits, capture)
+        };
         for r in rows.iter_mut() {
             if let Some(ms) = r.slot.0.as_mut().and_then(|b| b.downcast_mut::<CudaSlot>())
                 && !ms.host_at.is_empty()

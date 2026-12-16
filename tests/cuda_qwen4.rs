@@ -560,7 +560,17 @@ fn qwen4_batched_rows_match_one_token_steps() {
                         .filter(|(j, _)| live.contains(j))
                         .map(|(_, s)| s)
                         .collect();
-                    m.forward_batch(&mut refs, &ts)
+                    // (Every other step with the rows the other way round, as the server's
+                    // come in the order their requests asked: the same sessions' graph.)
+                    if step % 2 == 1 {
+                        refs.reverse();
+                        let ts: Vec<u32> = ts.iter().rev().copied().collect();
+                        let mut got = m.forward_batch(&mut refs, &ts);
+                        got.reverse();
+                        got
+                    } else {
+                        m.forward_batch(&mut refs, &ts)
+                    }
                 } else {
                     // A session goes from rows back to its own steps.
                     live.iter().map(|&j| m.forward(&mut batch[j], &[toks[j]])).collect()
