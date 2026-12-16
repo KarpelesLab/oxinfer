@@ -675,6 +675,30 @@ them; requests now share the places the card has (idle sessions' states move to 
 and a request waits for a place when running ones hold them all, so 8 requests run four at a
 time). Qwen4 was not run (no file fits 16 GB).
 
+A second round the same day (the machine at load averages of 13 to 30, "before" the same
+build with the change switched off, in the same hour; the ranges are runs):
+
+| | 1 | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| Qwen3.5-0.8B (bf16), the states kept on the card | 333 to 360 | 495 to 549 | 706 to 814 | 864.0 to 877.5 |
+| before (`OXINFER_CUDA_STATES_KEPT=0`) | 331 to 375 | 501 to 566 | 704 to 712 | 803.8 to 823.6 |
+| Inkling-2-Mini UD-IQ2_XXS, sessions that start small | 96.5 to 97.1 | 134.5 to 135.2 | 155.2 to 163.8 | 185.2 to 197.3 |
+| before (`OXINFER_INKLING_SESS_MIN=4096`) | | 134.9 | 146.5 | 146.3 |
+| Qwen3.5-4B Q3_K_M (GGUF), int8 matvecs and sweeps | 232.7 | 369.0 | 542.3 | 401.5 to 443.3 |
+| before (`OXINFER_CUDA_MVQ_REST=0 OXINFER_CUDA_MVQ_MORE=0`) | 164.2 | 204.8 | 240.8 | 192.4 to 240.8 |
+
+The recurrent states of a batched step now stay in the sessions' device buffers and come
+down when the host reads them (a step of 8 rows of Qwen3.5-0.8B 8.5 -> 7.1 to 8.0 ms;
+Qwen3.5-4B, bound by its kernels, unchanged: 226.7 to 260.5 tok/s in all at 8 against 234.1
+to 245.9). An Inkling-2 session's buffers start at 288 MB instead of 1025 and grow with the
+conversation, so eight requests run together and sixteen at 180.1 tok/s in all for 150.1. And
+the formats that were on the f32 matvecs here (Q5_K, IQ4_XS, IQ4_NL, Q4_0, Q3_K, Q2_K, IQ3,
+IQ2, IQ1) take the int8 matvecs and their multi-token sweeps as on unified memory: a step
+of 8 rows of Qwen3.5-4B Q3_K_M 26.2 to 27.1 -> 8.7 to 9.0 ms, one token 5.7 -> 4.0, rows the
+bits of one-token steps either way. The f32 sweep (`mvft`) gained nothing here and stays for
+unified memory. Each of these, its table of formats and what it gives up:
+[server.md](server.md#concurrent-requests-on-cuda-a-discrete-card-rtx-5080-16-gb).
+
 One reply of 1400 tokens, then a long prompt a second later
 ([above](#a-long-prompt-beside-replies-december-2026)), on this card:
 
@@ -6388,8 +6412,9 @@ nothing (below).
   it), Q5_K's fifth bits and IQ4_XS's table (by byte permutes) into dp4a. IQ4_XS 217-218 /
   185-201 on the f32 matvec -> 218-220 / 216-219; Q5_K 225-226 / 211-212 (rows staged) ->
   227-231 / 226-229. Unstaged, the int8 Q5_K was behind its f32 matvec (183-185 / 179-182
-  against 192-194 / 177-182). On a unified-memory device only (`OXINFER_CUDA_MVQ_MORE=0` keeps
-  the f32 matvec). Their multi-token steps keep the GEMM: with the int8 sweep over several
+  against 192-194 / 177-182). On a unified-memory device only then, on a discrete card too
+  since [December 17](#cuda-on-a-discrete-card-1-2-4-and-8-requests-on-an-rtx-5080-december-17)
+  (`OXINFER_CUDA_MVQ_MORE=0` keeps the f32 matvec). Their multi-token steps keep the GEMM: with the int8 sweep over several
   tokens (`mvqt`, `OXINFER_CUDA_MVQT_MORE=1`) the 27B's 2- and 4-row steps were faster (82.0 /
   94.1 ms against 91.0 / 100.8) but its 8-row steps slower (125.6 against 120.6), and with
   DSpark's 8-token verifications on it the cost-aware policy stopped drafting (code prompt 29.7
@@ -6568,14 +6593,16 @@ in floats. UD-Q3_K_XL: 1.5e-4 and 7.3e-4 (the largest 16.1, 3 of 112), and 1.7e-
   and two minima of a block, the minima over x's own sums per 16). This changes those formats' one-token
   step on this device, from float products to the int8 products the CPU's decode kernels and
   llama.cpp take, as December 4 did for Q5_K and IQ4_XS; it costs a one-token step nothing
-  (table below) and gives the format the sweep. On a unified-memory device only
-  (`OXINFER_CUDA_MVQ_REST=0` keeps the f32 matvecs; `1`: on a discrete card too, not
-  measured).
+  (table below) and gives the format the sweep. On a unified-memory device only at first;
+  on a discrete card too once measured there, where one token is faster as well
+  ([the RTX 5080's rows](#cuda-on-a-discrete-card-1-2-4-and-8-requests-on-an-rtx-5080-december-17);
+  `OXINFER_CUDA_MVQ_REST=0` keeps the f32 matvecs).
 - *A sweep for the f32 matvecs* (`mvft_K`, `mvpft_K` for a gate / up pair): 8 tokens in one
   read, each token's 32 products a block added as its one-token launch adds them. Taken for
   the formats where it is faster than a grid row per token (`mvft_kind`: F32, F16, BF16,
   Q4_1, Q5_0, Q5_1, and Q8_0, Q5_K, IQ1_S, IQ1_M when they are on the f32 matvecs,
-  `gpu_exact`); `OXINFER_CUDA_MVFT=0` / `1`: none / every format.
+  `gpu_exact`); `OXINFER_CUDA_MVFT=0` / `1`: none / every format. Not on a discrete card,
+  which gained nothing from it.
 - *What a matvec stores is written out* (`MVF_OUT`: the row's sum times the factor, rounded,
   then added to what is there, rounded). The compiler had fused the product and the sum in
   the sweep and not in the one-token kernel: the same source, other bits, on a matrix with a
@@ -6752,9 +6779,10 @@ the machine.
 - *A prompt's prefix kept in a session* gives another reply than the whole prompt read at
   once (Llama-3.2-1B above; the prompt's passes round by what they read together). Not the
   rows, and not looked into further.
-- *Not run:* a discrete card (the int8 matvecs of the new formats, the f32 sweeps and the
-  exact default are for unified memory; a discrete card's plans are as before but for the
-  written-out store), Gemma 4 26B-A4B and Qwen3-8B (not on the machine), sessions of
+- *Not run:* a discrete card in that round (it was measured later the same day, and takes the
+  int8 matvecs and their sweeps too:
+  [the RTX 5080's rows](#cuda-on-a-discrete-card-1-2-4-and-8-requests-on-an-rtx-5080-december-17)),
+  Gemma 4 26B-A4B and Qwen3-8B (not on the machine), sessions of
   thousands of tokens, more than 8 requests.
 
 #### What a prompt keeps of its session (December 17)

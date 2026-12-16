@@ -1081,12 +1081,34 @@ bits, and this was not taken further.
 December 17, the table and what changed in
 [server.md](server.md#concurrent-requests-on-cuda-a-discrete-card-rtx-5080-16-gb)): 101.6
 tok/s alone, 143.9 / 158 to 178 in all at 2 and 4 requests, steps of 14.0 and 21 to 23 ms (a pass
-alone 9.9), every reply the one alone. At 8 requests four run at a time (159 to 174 tok/s in all): a
-session's buffers are about 1 GB of the card (the sliding layers' rings of the window plus
-1024 positions and the full layers' first 4096, f32), four fit, and a request whose session
-finds no room has an idle session's state moved to the host or waits for a place; before
-that it ran on the CPU for good and the steps batched with it at its pace (2.5 tok/s each at
-8). The switches there, two and four requests in all: `OXINFER_INKLING_ROWS=0` 100.5 and
+alone 9.9), every reply the one alone. At 8 requests four ran at a time then (159 to 174
+tok/s in all): a session's buffers were about 1 GB of the card whatever its length (1025 MB:
+671 for the 40 sliding slots' rings whole, 2048 rows each, the window and 1024 more; 268 for
+the 8 full slots' first 4096 positions; 86 for the convolutions' rings; f32), four fit, and a
+request whose session finds no room has an idle session's state moved to the host or waits
+for a place; before that it ran on the CPU for good and the steps batched with it at its
+pace (2.5 tok/s each at 8).
+
+A session now starts with room for 512 positions in every slot (288 MB: 168 + 34 + 86) and
+its caches grow with the conversation (`Engine::cap_for`, `Engine::grow`: a quarter at
+least, a slot at a time; a sliding slot's ring grows like a full slot's cache until it is
+whole, since a ring that has not wrapped holds position p in row p as the whole one does):
+389 MB with 768 rows, 490 MB with 1024, 591 MB with 1280. Eight requests run together, 185 to 197 tok/s in all
+in steps of 8 rows of 39 ms, the last first token after 0.8 s (146 tok/s and 6.2 s with the
+buffers of before, `OXINFER_INKLING_SESS_MIN=4096`, in the same hour); sixteen
+(`--parallel 16`, 150 tokens each) 180.1 tok/s in all against 150.1, the median first token
+after 1.6 s against 7.8, with fourteen sessions on the card. A reply of 1500 tokens is 111.3
+tok/s through four growths against 111.1, and the replies are the ones of before (8/8 the
+request's alone at every count). A place is given while the card could still hold a session
+of 4096 positions (`DevEngine::claim`), so that running sessions keep room to grow; a
+session that still finds none while it grows, with no idle one to move, runs the rest of its
+reply on the CPU, and the other sessions of its steps stay one pass of rows
+(`Inkling2Model::forward_each_or_rows`, `tests/cuda_inkling_host_row.rs`; before, every
+session of such a step ran a pass of its own). `kv_cache=f16` halves the caches again (a
+fresh session 187 MB) and is no slower (34.3 ms a step of 8 rows, 215.5 tok/s in all), but
+3 of 8 replies of 200 tokens are the f32 ones: f32 stays the default there.
+
+The switches there, two and four requests in all: `OXINFER_INKLING_ROWS=0` 100.5 and
 96.1 tok/s (19.9 and 40.0 ms a step), `OXINFER_INKLING_ROW_TABLES=0` 118.4 and 145.1 (16.7
 and 26.2 ms). The expert groups cost at 2 and 3 rows there (`inkling2_bench -b 2,3,4`, two
 runs: 14.4 to 14.6 / 17.2 to 17.5 / 19.5 to 20.0 ms grouped, 13.5 to 13.6 / 16.4 to 16.5 /
@@ -1094,8 +1116,9 @@ runs: 14.4 to 14.6 / 17.2 to 17.5 / 19.5 to 20.0 ms grouped, 13.5 to 13.6 / 16.4
 the check at 4 needs eight sessions and does not fit), so on a discrete card a pass groups
 its experts from 4 tokens (`OXINFER_INKLING_EXPERT_GROUPS=1`: from 2, `=0`: never).
 
-Not run: more than 8 requests through the server, LoRA updates beside rows; on the discrete
-card the release (18.3 GB) and UD-IQ3_XXS, and more than four sessions at once.
+Not run: more than 16 requests through the server, LoRA updates beside rows; on the discrete
+card the release (18.3 GB) and UD-IQ3_XXS, and conversations long enough to fill the card
+while they grow.
 
 #### With LoRA adapters
 

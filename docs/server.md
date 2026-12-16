@@ -698,10 +698,118 @@ What differs from the Spark:
   gain as on the Spark. The expert groups did not at 2 and 3 rows and now start at 4 on a
   discrete card ([inkling.md](inkling.md#several-conversations-in-one-pass-on-cuda)).
 
-Left on a discrete card: the recurrent states could stay on the device between steps and
-come down only when the host reads them, which would take the link out of a step; Inkling-2
-sessions could start with smaller buffers, so that more than four fit 16 GB; a batched pass
-with one session on the host still runs all its rows one after the other.
+**A second round the same day** closed what the first left (the machine at load averages of
+13 to 30 now, so its lines are a little above the table's; "before" is the same build with
+the switch named, run in the same hour):
+
+| | 1 | 2: each / all | 4 | 8 | first tokens at 8 | alone |
+|---|---:|---:|---:|---:|---|---|
+| Qwen3.5-0.8B (bf16), the states kept on the card | 333 to 360 | 250 to 279 / 495 to 549 | 184 to 211 / 706 to 814 | 112.2 to 116.5 / 864.0 to 877.5 | 0.02 to 0.20 s | 2/2, 4/4, 8/8 |
+| the same with `OXINFER_CUDA_STATES_KEPT=0` | 331 to 375 | 255 to 286 / 501 to 566 | 182 to 184 / 704 to 712 | 104.6 to 107.5 / 803.8 to 823.6 | 0.02 to 0.16 s | 2/2, 4/4, 8/8 |
+| Qwen3.5-4B (bf16), `mtp=1`, the states kept | 110.7 to 126.0 | 67.0 to 77.0 / 127.9 to 145.8 | 62.5 to 63.1 / 219.2 to 222.8 | 33.9 to 39.0 / 226.7 to 260.5 | 0.24 to 2.46 s | 2/2, 4/4, 8/8 |
+| the same with `OXINFER_CUDA_STATES_KEPT=0` | | 66.4 to 74.9 / 126.5 to 142.2 | 53.8 to 59.7 / 193.1 to 211.1 | 34.5 to 37.0 / 234.1 to 245.9 | 0.26 to 2.15 s | 2/2, 4/4, 8/8 |
+| Inkling-2-Mini UD-IQ2_XXS, sessions that start small | 96.5 to 97.1 | 67.6 to 68.0 / 134.5 to 135.2 | 40.0 to 42.4 / 155.2 to 163.8 | 24.7 to 25.4 / 185.2 to 197.3 (all eight together) | 0.17 to 0.84 s | 2/2, 4/4, 8/8 |
+| the same with `OXINFER_INKLING_SESS_MIN=4096` (as before) | | 67.7 / 134.9 | 38.6 / 146.5 | 39.1 / 146.3 (four at a time) | 0.27 to 6.23 s | 2/2, 4/4, 8/8 |
+| the same with `kv_cache=f16` | 99.9 | 71.1 / 141.3 | 41.6 / 163.1 | 28.8 / 215.5 | 0.16 to 0.74 s | 2/2, 4/4, 8/8 (of its own replies alone) |
+| Qwen3.5-4B Q3_K_M (GGUF), the int8 matvecs and sweeps | 232.7 | 188.2 / 369.0 | 142.7 / 542.3 | 53.7 to 58.2 / 401.5 to 443.3 | 0.04 to 0.80 s | 2/2, 4/4, 8/8 |
+| the same with `OXINFER_CUDA_MVQ_REST=0 OXINFER_CUDA_MVQ_MORE=0` (as before) | 164.2 | 103.6 / 204.8 | 62.0 / 240.8 | 24.6 to 31.0 / 192.4 to 240.8 | 0.03 to 0.67 s | 2/2, 4/4, 8/8 |
+
+The rows at 8 requests are the least steady: in most of these runs a few of the 200 steps
+took 50 to 650 ms, with either setting of every switch and for every model (another
+process was using the card and the machine's cores), so their totals move by a tenth from
+run to run and the medians of a step, below, say more.
+
+- **The recurrent states stay on the card.** A batched step no longer sends its rows' states
+  down at all: they stay in each session's device buffers, where the next step's kernels
+  read them, and come down when the host reads or writes them, which a session's page-locked
+  state buffers do by themselves (`PageVec`: every access but the one a batched step makes
+  first takes back what the device kept of that session; so does a clone, and a buffer
+  being freed drops it). So a checkpoint, a snapshot, a step on the CPU, a one-token step
+  (another plan's) and a session leaving the device all see the states of one-token steps;
+  `tests/cuda_states_kept.rs` runs those between batched steps on the tiny Qwen3.5 and Qwen4
+  and compares logits bit for bit, and the `cuda::` plan test does the same on the plan.
+  `OXINFER_CUDA_STATES_KEPT=0`: down under the later layers every step, as in the first
+  round. Qwen3.5-0.8B's step of 8 rows: 8.4 to 8.7 -> 7.1 to 8.0 ms through the server
+  (the median of its 200 steps; the fastest tenth from 8.0 -> 6.8), `rows_bench` 8.49 -> 6.84
+  to 7.55 ms (2.7 to 3.0 a token alone), that is 2.5 lone steps where it was 3; steps of 2 and
+  4 rows did not change (3.3 to 3.5 and 4.4 to 4.9 ms either way: their copies fitted under
+  the kernels). Qwen3.5-4B, whose step is its kernels: 18.4 to 20.6 ms for 8 rows against 18.8 to 21.5, 12.1 to 13.6 for 2 against 12.6 to 13.8, inside what its runs differ by (`rows_bench`: 12.2 / 13.7 / 15.7 / 20.0 ms either way). What is left of a step of 8 rows is its kernels (4.7 ms of
+  the 0.8B's 7) and the logits' way down (8 rows of 248k: 0.8 ms), not the states. A step
+  alone still sends its states down under its later layers, where they cost nothing that
+  shows (the trace's "states down" after the kernels: 0 to 2 us).
+- **An Inkling-2 session starts small.** A session's buffers were 1025 MB of the card for
+  Mini with f32 caches, whatever the conversation's length: 671 MB of the 40 sliding slots'
+  rings (2048 rows each: the window and 1024 more), 268 MB of the 8 full slots' first 4096
+  positions and 86 MB of the convolutions' rings. They now start with room for 512 positions
+  in every slot (288 MB: 168 + 34 + 86) and grow with the conversation, by a quarter at
+  least and a slot at a time, a sliding slot up to its ring (a ring that has not wrapped
+  holds position p in row p, as the whole one does, so growing it is a copy of what it
+  holds): 389 MB with 768 rows, 490 MB with 1024, 591 MB with 1280. A reply of 1500 tokens decodes at 111.3
+  tok/s through its growths against 111.1 on the buffers of before, and every reply of the
+  runs above is the one its request gets alone. Eight requests now run together (185 to 197
+  tok/s in all against 146 four at a time; the last first token after 0.8 s against 6.2),
+  and with `--parallel 16`, sixteen requests of 150 tokens: 180.1 tok/s in all against
+  150.1, the median first token after 1.6 s against 7.8 (fourteen sessions on the card, the
+  process at 13.0 GB; before, four). A request gets a place on the card only while the card
+  could still hold a session of 4096 positions (1 GB at most), so that the running sessions
+  keep room to grow; past that it has an idle session make room or waits, as before. What
+  this gives up: more requests than before run at once, so long conversations can meet a
+  full card while they grow, which then moves idle sessions to the host and, when none is
+  idle, leaves the growing session on the CPU for the rest of its reply (before, the fifth
+  request waited instead). `OXINFER_INKLING_SESS_MIN=N` sets the positions a session starts
+  with (4096: the buffers of before, rings whole).
+- **`kv_cache=f16` is not the same replies.** It halves the caches (a fresh session 187 MB
+  for 288; the process with eight sessions 10.65 GB for 11.32) and its steps are not slower
+  (34.3 ms for 8 rows against 39.1; 215.5 tok/s in all at 8 against 185 to 197), but only 3
+  of the 8 replies of 200 tokens are the f32 ones (the others part ways after 37 to 653
+  characters), so f32 stays the default on CUDA.
+- **A session on the host no longer undoes the pass of the others.** When the device takes
+  some of a step's sessions and not others (one kept on the host for want of memory, or one
+  with interventions), the ones it takes are still one pass of rows and each other one runs
+  its own pass (`Inkling2Model::forward_each_or_rows`; `OXINFER_INKLING_HOST_SPLIT=0`: every
+  session its own pass, as before). `tests/cuda_inkling_host_row.rs`: three sessions on the
+  device and one on the host, every row its one-token pass bit for bit.
+  Through the server, a card made to hold three sessions (`OXINFER_INKLING_SESS_LIMIT`), a
+  request with a prompt of 814 tokens that finds no room beside three short ones that
+  decode: a step of the four takes 107 to 109 ms where it took 121 to 125 (the three on
+  the card 9.0 to 9.5 tok/s each for 8.0 to 8.4, the one on the CPU 10.0 to 10.3 for 9.4 to
+  9.8), the four replies the same either way. The step is still the CPU row's: the device
+  rows wait for it, they do not run ahead.
+- **The int8 matvecs and their sweeps for every format that has them**, as on unified
+  memory since earlier that day (`cuda::mvq_more`, `cuda::mvq_rest`; they were for the Spark
+  only, not having been measured here): Q5_K, IQ4_XS, IQ4_NL, Q4_0, Q3_K, Q2_K and the
+  IQ3, IQ2 and IQ1 formats join Q4_K, Q6_K and Q8_0. On their f32 matvecs a step of several
+  rows read the weights once a row, so a row cost most of a lone step; and one token is
+  faster on the int8 products too. `rows_bench`, ms a step at 1 / 2 / 4 / 8 rows, each row
+  the bits of its one-token steps before and after (`ROWS_CHECK`: 0 tokens differ):
+
+  | | f32 matvecs (before) | int8 matvecs and sweeps |
+  |---|---|---|
+  | Qwen3.5-4B Q3_K_M | 5.7 / 8.6 / 14.4 / 26.2 to 27.1 | 4.0 / 4.5 to 4.7 / 5.7 to 6.0 / 8.7 to 9.0 |
+  | Llama-3.2-1B Q3_K_L | 2.15 / 3.50 / 6.1 to 6.3 / 11.1 to 11.3 | 1.36 / 1.6 / 2.0 to 2.1 / 3.05 to 3.14 |
+  | Llama-3.2-1B IQ3_M | 1.88 / 3.0 / 5.0 / 9.1 | 1.31 / 1.58 / 1.95 to 2.06 / 2.9 to 3.0 |
+  | Llama-3.2-1B Q4_0 | 1.90 / 3.1 / 5.1 to 5.3 / 9.3 to 9.4 | 1.45 to 1.50 / 1.71 to 1.76 / 2.1 to 2.2 / 3.15 to 3.29 |
+  | Llama-3.2-1B Q5_K_M | 1.85 to 1.90 / 2.9 to 3.8 / 4.8 to 5.3 / 8.8 to 9.8 | 1.52 to 1.71 / 1.74 to 2.07 / 2.1 to 2.35 / 3.14 to 3.46 |
+  | Llama-3.2-1B IQ4_XS | 2.09 to 2.13 / 3.5 to 3.6 / 6.0 to 6.1 / 10.3 to 10.8 | 1.32 to 1.48 / 1.55 to 1.78 / 1.9 to 2.1 / 2.8 to 2.9 |
+  | Llama-3.2-1B Q4_K_M (its formats had theirs) | 1.41 / 1.65 / 2.0 to 2.2 / 2.95 to 3.14 | the same |
+
+  Through the server Qwen3.5-4B Q3_K_M decodes one request at 232.7 tok/s for 164.2 and
+  four at 542.3 in all for 240.8 (steps of 4 rows 6.2 ms for 15.7, of 8 rows 9.9 for 27.0).
+  This changes those formats' one-token step on a discrete card from float products to the
+  int8 products the CPU's kernels take, as it did on unified memory
+  ([performance.md](performance.md)): replies can differ from the ones of before, and are
+  again the same alone and beside others. The sweep of the f32 matvecs (`mvft`, for the
+  float formats and the few without an int8 matvec) stays for unified memory: here it
+  changed nothing for Qwen3.5-0.8B and 4B in bf16 (6.9 to 7.2 ms a step of 8 rows against
+  6.8 to 7.3; 19.5 to 19.8 against 19.9 to 20.2) and was slower where a format was on it
+  (IQ3_M 9.1 -> 11.1 ms). `OXINFER_CUDA_MVQ_REST=0`, `OXINFER_CUDA_MVQ_MORE=0`: the f32
+  matvecs of before.
+
+Left on a discrete card: the verification prior of speculative decoding was not measured
+again with the sweeps (8 rows now cost 2.0 to 2.3 plain steps where they cost 4.6 to 5.3
+for these formats, and a discrete card still decodes plainly by default);
+the logits of a batched step come down through pageable memory; a session that outgrows
+the card mid-reply goes to the CPU rather than have another one wait.
 
 DeepSeek V4.1 on Metal batches its decode steps the same way (`Plan::pass_each` of
 `src/metal_ds41.rs`, up to 16 rows): the matvecs over all the rows on the exact multi-token
