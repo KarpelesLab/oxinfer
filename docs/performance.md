@@ -562,6 +562,17 @@ at once had their first tokens after 0.5 and 22.2 s; four after 0.5, 22.7 and 45
 fourth (the longest prompt, 49 tokens against 45 to 47) with its first token at 0.2 s and
 its 300th 87 s later, shown as generating all along. Rounds now go in the order they came
 (`batch::tests::rounds_take_turns`), and have the replies' share beside a long prompt.
+After: two at once 7.4 and 7.2 tok/s with first tokens after 1.0 and 0.5 s, four at once
+3.6 to 4.2 tok/s each with first tokens after 0.3 to 1.0 s, and a reply beside a prompt of
+2.8k tokens 11.5 tok/s (the prompt's first token after 25.3 s, the reply done). The total stays
+one request's (14 tok/s): rounds are not batched, and these sessions (Gated DeltaNet states)
+do not hand over to plain batched steps as the truncatable ones do.
+
+**An MTP head** (`mtp=1`) kept its rounds beside other requests; they now hand over to plain
+batched steps ([server.md](server.md#concurrent-requests)). Qwen3.5-9B (safetensors) with
+`mtp=1`, CUDA on the Spark, 300 greedy tokens, 22.3 tok/s alone: two at once 11.2 and 11.7
+tok/s -> 13.8 each (22.9 -> 27.5 in all), four at once 5.6 to 6.1 -> 12.9 to 13.0 each (23.0
+-> 51.8 in all); the four replies are the ones each request gets alone, before and after.
 
 ## Comparison with llama.cpp
 

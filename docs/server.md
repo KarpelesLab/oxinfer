@@ -420,7 +420,8 @@ The requests of a model share its device in turns (`src/batch.rs`):
   session cannot go back, so its conversation is decoded with plain steps from then on, until
   its cache starts over. (MTP rounds used to go on beside other requests, one request's round
   after the other's: Qwen4-35B-A3B with `mtp=1` on a DGX Spark, 62 to 70 tok/s in all at 2, 4
-  and 8 requests, with first tokens 8 to 19 s late.)
+  and 8 requests, with first tokens 8 to 19 s late; Qwen3.5-9B with `mtp=1` there, four
+  requests: 23.0 -> 51.8 tok/s in all, [the numbers](performance.md#a-long-prompt-beside-replies-december-2026).)
 
 **Each reply equals the reply its request would get alone** (greedy, or with its own seed): a
 batched row computes exactly what a one-token step of its session would. On the CPU and with the
