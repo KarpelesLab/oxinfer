@@ -177,7 +177,7 @@ seven texts start with another token than the float pass's; the decode kernels w
 plane give the same distance on a prompt fed seven tokens at a time (2.3 and 1.4 on two of
 the prompts), so it is the rounding and not one kernel. The model now loads with **three
 planes** (two for the output head) and reads its prompts with the routed models' GEMM
-(`int8x3` on an aarch64 CPU without SME, the exact kernels elsewhere):
+(`int8x3` on an aarch64 CPU without SME other than Apple's, the exact kernels elsewhere):
 `OXINFER_GEMMA_ACT_PLANES=1` and `OXINFER_PREFILL_GEMM=fast` give what ran before, and a GEMM
 chosen with `--prefill-gemm` or by the server is kept. With the defaults on the Spark the
 seven texts are the float pass's, at 32.2 to 33.8 tok/s on the short prompts and 27.0 to 27.9

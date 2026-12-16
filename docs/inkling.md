@@ -588,7 +588,9 @@ does after the float prompt (one after `int8x2`, five after `fast`). It reads th
 prompts at 30 to 49 tok/s where the float GEMM reads them at 24 to 46 (1.04 to 1.23 times,
 prompt by prompt) and the long one at 74 tok/s, as the float GEMM does (`int8x2` 92, `fast`
 127). So on an **aarch64 CPU without SME** an Inkling-2 prompt runs on `int8x3`
-(`kernels::routed_prompt_gemm`); on x86-64 it stays on the exact kernels, where the
+(`kernels::routed_prompt_gemm`), except on Apple's CPUs, where the float GEMM is as fast (an
+M3 Ultra reads these prompts 1.00 to 1.08 times as fast on three planes, and a long one 0.98
+times) and the prompt stays on the exact kernels; on x86-64 it stays on them too, where the
 three-plane GEMM has 0.43 to 0.93 of the float GEMM's throughput at every length measured
 ([performance.md](performance.md#cpu-decode-activations-in-int8-planes-december-2026)).
 

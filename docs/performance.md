@@ -7781,11 +7781,49 @@ not. Prompt by prompt the three-plane GEMM is 1.04 to 1.23 times the float one o
 short prompts and 1.07 to 1.34 times on Qwen4's, as fast on Inkling-2's long prompt and 1.06
 times on Qwen4's (more than the GEMM alone at 512 tokens says: the models' matrices and prompts
 are not the benchmark's). So the routed models' prompt GEMM is **`int8x3` on an aarch64 CPU
-without SME** and the exact kernels elsewhere (`kernels::routed_prompt_gemm`, which
+without SME** (other than Apple's, below) and the exact kernels elsewhere (`kernels::routed_prompt_gemm`, which
 `inkling::default_prompt_gemm` and `qwen::default_prompt_gemm` return): on x86-64 the three
 planes are slower than the float GEMM at every length of the GEMM alone (no real file was read
 there this time), and with SME the exact kernels are the SME ones, where three planes were not
-measured.
+measured. (Not on Apple's CPUs either, since the next paragraph.)
+
+**An Apple CPU: the M3 Ultra, December 16.** The same check on a Mac Studio (M3 Ultra, 24
+performance and 8 efficiency cores, no SME; `--device cpu`, 32 threads, the machine's live
+server idle beside it; Inkling-2-Mini AD-Q4_K; another set of seven prompts, six of 21 to 48
+tokens and one of 542; `examples/planes_check`, 200 greedy three-plane steps, two rounds of
+each prompt GEMM in turn, which agree within 9%):
+
+| prompt GEMM | mean KL of a position: the six short prompts; the long one, same top token of 542 | texts parting from the float text, of 7 (at step) | prompt tok/s: short, long |
+|---|---|---|---|
+| `fast` (one plane) | 7.1e-4 to 3.5e-3; 4.6e-3, 528 | 6 (144, 8, 8, 9, 53, 172) | 73 to 100; 209 to 211 |
+| `int8x2` | 1.1e-9 to 1.7e-9 on five and 1.4e-4 on one; 4.1e-5, 542 | 1 (47) | 59 to 80; 164 |
+| `int8x3` | 1.3e-11 to 2.1e-11 on five and 1.4e-4 on the same one; 1.5e-11, 542 | 2 (47, 175) | 50 to 66; 131 to 132 |
+| `f32` | 0 | 1 (175) | 48 to 65; 134 |
+
+The steps after a prompt run at 27.6 to 28.3 tok/s after the short prompts and 24.2 to 24.4
+after the long one, whatever read the prompt. The text that parts at step 175 after the float
+prompt is the three-plane steps' own (6.7e-4 in mean KL over its 200 steps, 1e-10 on the
+other six), and it parts at the same step after `int8x3`. The one at step 47 is another
+matter: that prompt (26 tokens) is 1.4e-4 from the float pass with two planes and with three
+alike, the same figure to three digits (1.9e-2 of the logits' scale, where a third plane
+leaves 2e-6 on the other prompts), so it is not a plane's rounding; it reads as one position
+whose experts both int8 GEMMs choose otherwise than the float one (not looked into further,
+and these prompts were not run on the Spark). What decides here is the speed: prompt by
+prompt the three planes are 1.00 to 1.08 times the float GEMM on the short prompts and 0.98
+times on the long one, where the Spark had 1.04 to 1.23 and 1.00. On this CPU the float GEMM
+is as fast as three int8 planes, so there is nothing to take a rounded prompt for:
+`kernels::routed_prompt_gemm` returns the exact kernels on Apple's CPUs (`target_vendor =
+"apple"`) since, with or without SME, for Inkling-2, the routed Qwen4 models and Gemma 4
+26B-A4B alike (only Inkling-2 Mini was read; Qwen4-35B-A3B and Gemma 4 26B-A4B take the
+same GEMM by the same rule, on the Spark's figures for their accuracy and this machine's for
+the two GEMMs' speeds). `--prefill-gemm int8x3` or `fast` selects the others as before. The
+lib tests of the families (`inkling`, `qwen`, `gemma`, `deepseek4`, `kernels`, `quant`,
+`ggml`: 206 tests) pass there with `OXINFER_ACT_PLANES` unset, 2 and 3 (in one run of eight
+with it unset, `inkling::train::tests::gradient_window` found two gradients it holds equal
+1e-7 apart; it passed in the seven others and six times alone, and why is not known), and so
+do the macOS-only integration tests (`deepseek41_dspark_metal`, `gemma_moe_gpu`, `gpu_chain`,
+`inkling_draft_metal`, `inkling_exact_metal`, `metal_split_attention`, `qwen4_metal`: 15
+tests), `gemma_moe_gpu` with Gemma's three CPU planes.
 
 Qwen4-35B-A3B on the CPU against CUDA (the same Spark, UD-Q4_K_M, the seven prompts, 200
 greedy tokens with `examples/qwen_greedy_dump`, which reads the prompt with the prompt's

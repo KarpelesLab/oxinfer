@@ -1056,8 +1056,10 @@ and 44, where the steps' own three planes are 6e-4 and 5e-4 in mean KL; after `i
 same two part at the same steps.) Three planes read a prompt as the float GEMM does and 1.07
 to 1.34 times as fast on the short prompts, 1.06 times on the long one, so on an **aarch64
 CPU without SME** the routed Qwen4 models' prompts run on `int8x3`
-(`kernels::routed_prompt_gemm`, which `qwen::default_prompt_gemm` returns); on x86-64 they
-stay on the exact kernels, where the three-plane GEMM is slower than the float one
+(`kernels::routed_prompt_gemm`, which `qwen::default_prompt_gemm` returns); on Apple's CPUs
+they stay on the exact kernels (the float GEMM of an M3 Ultra is as fast as the three planes,
+measured on Inkling-2 Mini), and on x86-64 too, where the three-plane GEMM is slower than the
+float one
 ([performance.md](performance.md#cpu-decode-activations-in-int8-planes-december-2026)).
 
 Against CUDA on the same machine (`examples/qwen_greedy_dump`, the seven prompts, 200 greedy
