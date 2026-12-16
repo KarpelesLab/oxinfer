@@ -2510,13 +2510,17 @@ impl<'a> Inkling2Model<'a> {
     }
 
     /// [`Self::set_room_hook`]'s hook, from a pass.
+    #[cfg_attr(
+        not(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))),
+        allow(dead_code)
+    )]
     pub(crate) fn make_room(&self) -> bool {
         self.room.get().is_some_and(|f| f())
     }
 
     /// Whether [`Self::claim_device`] may have anything to do for `sess`: it has no state on a
     /// device, and the model's device gives sessions buffers of their own in its memory
-    /// ([`DevEngine::places`]) or is not built yet (nothing is built here).
+    /// (`DevEngine::places`) or is not built yet (nothing is built here).
     pub fn claims_device(&self, sess: &Inkling2Session) -> bool {
         sess.dev.is_none()
             && !sess.iv.active()
@@ -2526,7 +2530,7 @@ impl<'a> Inkling2Model<'a> {
             }
     }
 
-    /// [`DevEngine::claim`] on the model's device, built now when no pass has yet (in a turn of
+    /// `DevEngine::claim` on the model's device, built now when no pass has yet (in a turn of
     /// the model, as a pass builds it); None without one and for a session with interventions,
     /// whose passes are the host's.
     pub fn claim_device(&self, sess: &mut Inkling2Session) -> Option<bool> {
