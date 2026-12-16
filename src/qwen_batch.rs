@@ -151,7 +151,17 @@ impl QwenModel<'_> {
     }
 }
 
+/// Batched steps a device ran as rows of one plan step ([`QwenModel::gpu_row_steps`]).
+static GPU_ROW_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl QwenModel<'_> {
+    /// How many batched steps ([`Self::forward_batch`]) of this process a device ran as the rows
+    /// of one plan step, rather than one step per session (tests and benchmarks: whether a
+    /// model's concurrent requests are batched on the device).
+    pub fn gpu_row_steps() -> u64 {
+        GPU_ROW_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// [`crate::generate::TextLm::forward_batch`]: one decode step of several sessions, the
     /// logits after each. On the GPU, one multi-token plan step whose rows are the sessions'
     /// tokens ([`crate::gpu::decode::DecodePlan::step_rows`]: the exact multi-token kernels,
@@ -177,7 +187,10 @@ impl QwenModel<'_> {
         // (`device=cpu`) the steps are the CPU kernels' whatever the GPU decoding switch says.
         if self.gpu_decode_on() && crate::gpu::active().is_some() {
             return match self.gpu_step_rows(sess, tokens) {
-                Some(l) => l,
+                Some(l) => {
+                    GPU_ROW_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    l
+                }
                 None => one_by_one(sess),
             };
         }

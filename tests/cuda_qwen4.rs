@@ -485,3 +485,96 @@ fn qwen4_gguf_multi_token_passes_and_rewinds() {
         "after a long prompt the device's logits are {median} from the CPU's on the median step"
     );
 }
+
+/// The server's concurrent requests (`QwenModel::forward_batch`, the multi-token plan's
+/// `step_rows_capture`): one token of each of several sessions as rows of one device step
+/// against each session's own one-token device steps. Six sessions at different positions (two
+/// short of the indexer's budget, the others attending sparsely; one across an EOS, where the
+/// n-grams restart), a set of them that changes from step to step, then one-token steps again
+/// on the sessions the rows advanced; the base model and the looped one (its passes' own
+/// caches), bf16, Q8 and Q4 weights. The logits and the residual streams the MTP head reads
+/// are bit for bit the one-token steps', and the device took every batched step.
+#[test]
+fn qwen4_batched_rows_match_one_token_steps() {
+    let plat = oxinfer::platform::detect();
+    let pref = oxinfer::platform::DevicePref::Gpu(oxinfer::platform::GpuKind::Cuda);
+    let Ok(Some(_)) = oxinfer::gpu::init(&plat, pref) else {
+        eprintln!("no CUDA device: skipped");
+        return;
+    };
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    let (g, a) = ("linear_attention", "full_attention");
+    for (what, layers, looped) in [
+        ("base", oxinfer::qwen::tiny::QWEN4_LAYERS.to_vec(), false),
+        ("looped", vec![g, g, a, g, a, g], true),
+    ] {
+        let dir = std::env::temp_dir().join(format!("oxinfer-cuda-qwen4-rows-{what}-{}", std::process::id()));
+        oxinfer::qwen::tiny::write_qwen4_layers(&dir, false, &layers).unwrap();
+        let ck = dir.join("loop").join(oxinfer::qwen4_loop::CKPT);
+        if looped {
+            oxinfer::qwen::tiny::write_qwen4_loop(&ck, (2, 5), &[2, 4], 0.15).unwrap();
+        }
+        let files = ModelFiles::open(&dir, true).unwrap();
+        for quant in [Quant::Bf16, Quant::Q8, Quant::Q4] {
+            let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
+            let mut m = QwenModel::load(cfg, &files, quant).unwrap();
+            if looped {
+                m.attach_loop(&ck, &Default::default()).unwrap();
+            }
+            let lens = [3usize, 6, 17, 37, 61, 130];
+            let mut alone = Vec::new();
+            let mut toks: Vec<u32> = Vec::new();
+            for (i, &n) in lens.iter().enumerate() {
+                let mut prompt: Vec<u32> = (0..n as u32).map(|j| (j * 97 + 13 * i as u32 + 5) % 256).collect();
+                if i == 3 {
+                    prompt[30] = oxinfer::qwen::tiny::SPECIAL_BASE;
+                }
+                let mut s = m.new_session();
+                let l = m.forward(&mut s, &prompt);
+                toks.push(argmax(&l));
+                alone.push(s);
+            }
+            let mut batch = alone.clone();
+            let (steps, rows_until) = (16usize, 13usize);
+            let before = QwenModel::gpu_row_steps();
+            for step in 0..steps {
+                // Three or four of the sessions a step, all six once, two once.
+                let live: Vec<usize> = match step {
+                    5 => (0..lens.len()).collect(),
+                    9 => vec![1, 4],
+                    _ => (0..lens.len()).filter(|j| (step * 5 + j * 3) % 7 < 4).collect(),
+                };
+                let ts: Vec<u32> = live.iter().map(|&j| toks[j]).collect();
+                let want: Vec<Vec<f32>> = live.iter().map(|&j| m.forward(&mut alone[j], &[toks[j]])).collect();
+                let got: Vec<Vec<f32>> = if step < rows_until {
+                    let mut refs: Vec<_> = batch
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(j, _)| live.contains(j))
+                        .map(|(_, s)| s)
+                        .collect();
+                    m.forward_batch(&mut refs, &ts)
+                } else {
+                    // A session goes from rows back to its own steps.
+                    live.iter().map(|&j| m.forward(&mut batch[j], &[toks[j]])).collect()
+                };
+                for (k, &j) in live.iter().enumerate() {
+                    assert_eq!(bits(&got[k]), bits(&want[k]), "{what} {quant:?}, step {step}, session {j}: logits");
+                    assert_eq!(
+                        bits(m.mtp_hidden(&batch[j], &[])),
+                        bits(m.mtp_hidden(&alone[j], &[])),
+                        "{what} {quant:?}, step {step}, session {j}: the residual streams"
+                    );
+                    assert!(!m.mtp_hidden(&batch[j], &[]).is_empty());
+                    toks[j] = argmax(&want[k]);
+                }
+            }
+            assert_eq!(
+                QwenModel::gpu_row_steps() - before,
+                rows_until as u64,
+                "{what} {quant:?}: batched steps the device took as rows"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
