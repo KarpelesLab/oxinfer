@@ -902,6 +902,11 @@ pub struct Row<'s, 'c> {
     pub states: &'s mut [&'c mut [f32]],
     /// As [`Step::states_kept`], for this row's slot.
     pub states_kept: bool,
+    /// The plan may leave this row's states on the device and `states` stale: they are
+    /// page-locked `PageVec`s taken with `PageVec::device_mut`, whose every other access brings
+    /// them down first (a discrete CUDA card: 19 MB a row of Qwen3.5-0.8B stay off the link each
+    /// step). Otherwise `states` hold them when the step returns.
+    pub states_lazy: bool,
 }
 
 /// Greedy decoding chained on the device ([`DecodePlan::greedy`]).

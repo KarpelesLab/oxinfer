@@ -312,6 +312,20 @@ pub(crate) fn is_pinned(cu: &Cu, p: *const c_void) -> bool {
     rc == Some(0)
 }
 
+/// How many sessions have their recurrent states on the device only just now: a batched decode
+/// step left them there (`gpu::decode::Row::states_lazy`, a discrete card) and the host has not
+/// read them since (tests and benchmarks).
+pub fn states_on_device() -> usize {
+    decode::states_kept_count()
+}
+
+/// Whether batched decode steps leave their sessions' recurrent states on the device: a device
+/// with memory of its own (on unified memory the kernels work on the host's in place), unless
+/// `OXINFER_CUDA_STATES_KEPT=0`.
+pub fn keeps_states() -> bool {
+    !integrated() && decode::states_kept_on()
+}
+
 pub(crate) fn integrated() -> bool {
     INTEGRATED.load(Ordering::Relaxed)
 }
@@ -1624,7 +1638,7 @@ impl CudaBackend {
                 alloc: pinned_alloc,
                 free: pinned_free,
             });
-            let _ = crate::quant::PINNED_SETTLE.set(decode::settle_host);
+            let _ = crate::quant::PINNED_SETTLE.set(decode::settle_host_at);
         }
         Ok(Self {
             cu,
@@ -6757,8 +6771,12 @@ mod tests {
         // bits (hidden states, keys, values, recurrent states, and every other step the captured
         // values, `step_rows_capture`), with the f32 and int8 matvecs; on the fast multi-token
         // plans (the rows in one GEMM) they are within the GEMMs' rounding of them.
-        let rows_case = |what: &str, one: &dyn DecodePlan, multi: &dyn DecodePlan, exact: bool| {
+        // `lazy`: the batch's states in page-locked buffers that the rows may leave on the
+        // device (`Row::states_lazy`), with host reads, a host write, a slot dropped and a
+        // buffer freed between the steps.
+        let rows_case = |what: &str, one: &dyn DecodePlan, multi: &dyn DecodePlan, exact: bool, lazy: bool| {
             use crate::gpu::decode::Row;
+            use crate::quant::PageVec;
             // (Starts past 256 positions: attention split over chunks of keys.)
             let (starts, steps) = ([0usize, 5, 11, 40, 130, 255, 300, 517], 19usize);
             let nseq = starts.len();
@@ -6767,19 +6785,20 @@ mod tests {
             struct Seq {
                 slot: Slot,
                 cache: LayerCache,
-                s0: Vec<f32>,
-                s1: Vec<f32>,
+                s0: PageVec<f32>,
+                s1: PageVec<f32>,
                 hs: Vec<f32>,
                 caps: Vec<f32>,
             }
+            let state = |n: usize| if lazy { PageVec::zeroed_pinned(n) } else { PageVec::zeroed(n) };
             let nc = nh * hd;
             // Whether batched step `st` reads the captured values back.
             let captured = |st: usize| st % 2 == 1 && st + 2 < steps;
             let fresh = || Seq {
                 slot: Slot(None),
                 cache: LayerCache::new(nkv, hd),
-                s0: vec![0f32; nv * hdk * hdv],
-                s1: vec![0f32; (kc - 1) * conv_dim],
+                s0: state(nv * hdk * hdv),
+                s1: state((kc - 1) * conv_dim),
                 hs: Vec::new(),
                 caps: Vec::new(),
             };
@@ -6787,7 +6806,7 @@ mod tests {
                 let mut hid = vec![0f32; h];
                 let mut cap = vec![0f32; nc];
                 let mut kv = [&mut q.cache];
-                let mut states: [&mut [f32]; 2] = [&mut q.s0, &mut q.s1];
+                let mut states: [&mut [f32]; 2] = [&mut q.s0[..], &mut q.s1[..]];
                 let r = tok(j, i);
                 assert!(one.step(
                     &mut q.slot,
@@ -6831,10 +6850,50 @@ mod tests {
                     continue;
                 }
                 let mut hid = vec![0f32; nseq * h];
+                // What the host does to a session between two steps, per sequence: the states
+                // read (a checkpoint), written (the same values put back: the next step takes
+                // them from the host), the device state dropped (a session that leaves the
+                // device), a state's buffer replaced by a copy.
+                let mut wrote = vec![false; nseq];
+                if lazy && st > 0 && st % 3 == 0 {
+                    let kept0 = super::states_on_device();
+                    // (On a card with page-locked states the rows kept them: not a test that
+                    // passes because nothing was kept.)
+                    let locked = super::is_pinned(&be.cu, batch[4].s0.device_mut().as_ptr() as *const c_void);
+                    assert!(
+                        kept0 > 0 || !(locked && super::keeps_states()),
+                        "{what}: no session's states stayed on the device"
+                    );
+                    let was = alone[0].s0.len();
+                    assert_eq!(batch[0].s0.to_vec().len(), was);
+                    let v = batch[1].s0.to_vec();
+                    batch[1].s0.copy_from_slice(&v);
+                    wrote[1] = true;
+                    batch[2].slot = Slot(None);
+                    // (A clone is ordinary memory: that row's states go down every step from
+                    // here on, beside rows that keep theirs.)
+                    if st == 3 {
+                        batch[3].s1 = batch[3].s1.clone();
+                        wrote[3] = true;
+                    }
+                    let _ = batch[3].s0.to_vec();
+                    if kept0 > 0 {
+                        let all = if st == 3 { nseq } else { nseq - 1 };
+                        assert_eq!(kept0, all, "{what}: the sessions' states were on the device");
+                        assert_eq!(super::states_on_device(), nseq - 4, "{what}: four sessions' states came down");
+                    }
+                }
                 #[allow(clippy::type_complexity)]
                 let mut parts: Vec<(&mut Slot, [&mut LayerCache; 1], [&mut [f32]; 2])> = batch
                     .iter_mut()
-                    .map(|q| (&mut q.slot, [&mut q.cache], [&mut q.s0[..], &mut q.s1[..]]))
+                    .map(|q| {
+                        let st: [&mut [f32]; 2] = if lazy {
+                            [q.s0.device_mut(), q.s1.device_mut()]
+                        } else {
+                            [&mut q.s0[..], &mut q.s1[..]]
+                        };
+                        (&mut q.slot, [&mut q.cache], st)
+                    })
                     .collect();
                 let mut rows: Vec<Row> = parts
                     .iter_mut()
@@ -6849,7 +6908,8 @@ mod tests {
                             x2: &[],
                             kv: &mut kv[..],
                             states: &mut states[..],
-                            states_kept: st > 0,
+                            states_kept: st > 0 && !wrote[j],
+                            states_lazy: lazy,
                         }
                     })
                     .collect();
@@ -6899,8 +6959,9 @@ mod tests {
             }
         };
         if alt {
-            rows_case("f32", &one, &multi, true);
-            rows_case("int8", &one_q, &multi_q, true);
+            rows_case("f32", &one, &multi, true, false);
+            rows_case("int8", &one_q, &multi_q, true, false);
+            rows_case("f32, states kept", &one, &multi, true, true);
             return;
         }
         // Prefill steps: 40 tokens, then 67 on top of them (GEMMs from 8 tokens on).
@@ -7070,7 +7131,7 @@ mod tests {
             ("fast f16", &one, &fast_h, false),
             ("fast int8", &one_q, &fast_q, false),
         ] {
-            rows_case(what, one, multi, exact);
+            rows_case(what, one, multi, exact, false);
         }
         // An input the GEMMs cannot take (here not a number) declines the step and leaves the
         // host's caches and states alone.

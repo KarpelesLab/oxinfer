@@ -2352,7 +2352,7 @@ impl<'a> QwenModel<'a> {
                         gpu_states_kept,
                         ..
                     } = &mut **s;
-                    (gpu, exp_step_refs(gdn, kv, exp.as_deref_mut()), *pos, *gpu_states_kept)
+                    (gpu, exp_step_refs_of(gdn, kv, exp.as_deref_mut(), true), *pos, *gpu_states_kept)
                 })
                 .collect();
             let mut rows: Vec<crate::gpu::decode::Row> = parts
@@ -2368,6 +2368,7 @@ impl<'a> QwenModel<'a> {
                     kv: &mut kv[..],
                     states: &mut states[..],
                     states_kept: *kept,
+                    states_lazy: true,
                 })
                 .collect();
             plan.step_rows_capture(&mut rows, &mut hidden, Some(&mut logits), &mut cap)
@@ -2658,12 +2659,27 @@ fn exp_step_refs<'s>(
     kv: &'s mut [Option<LayerCache>],
     exp: Option<&'s mut ExpSession>,
 ) -> StepRefs<'s> {
+    exp_step_refs_of(gdn, kv, exp, false)
+}
+
+/// [`exp_step_refs`]; `dev`: the states as a batched device step takes them
+/// (`PageVec::device_mut`: not brought down from the device first, for a row with
+/// [`crate::gpu::decode::Row::states_lazy`]).
+fn exp_step_refs_of<'s>(
+    gdn: &'s mut [Option<crate::qwen::GdnState>],
+    kv: &'s mut [Option<LayerCache>],
+    exp: Option<&'s mut ExpSession>,
+    dev: bool,
+) -> StepRefs<'s> {
+    fn of(v: &mut crate::quant::PageVec<f32>, dev: bool) -> &mut [f32] {
+        if dev { v.device_mut() } else { &mut v[..] }
+    }
     let (ple, mut ple_conv, idx) = match exp {
         Some(e) => {
             let ExpSession {
                 ple_layer, ple_conv, idx, ..
             } = e;
-            (*ple_layer, ple_layer.is_some().then_some(&mut ple_conv[..]), Some(idx))
+            (*ple_layer, ple_layer.is_some().then(|| of(ple_conv, dev)), Some(idx))
         }
         None => (None, None, None),
     };
@@ -2675,8 +2691,8 @@ fn exp_step_refs<'s>(
             v.push(p);
         }
         if let Some(g) = g {
-            v.push(&mut g.s[..]);
-            v.push(&mut g.conv[..]);
+            v.push(of(&mut g.s, dev));
+            v.push(of(&mut g.conv, dev));
         }
     }
     let mut ix = idx.into_iter().flat_map(|i| i.iter_mut().flatten().map(|c| &mut c.kv));

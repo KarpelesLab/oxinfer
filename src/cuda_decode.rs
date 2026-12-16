@@ -1229,23 +1229,117 @@ fn lazy_rewind_on() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_CUDA_LAZY_REWIND").map_or(true, |v| v != "0"))
 }
 
-/// The device-to-host copies of recurrent states still in flight after rewinds
-/// ([`CudaPlan::replay_at`]): per slot, its context and the event after its last copy.
-#[allow(clippy::type_complexity)]
-static LAZY: Mutex<Vec<(Arc<Cu>, usize, usize)>> = Mutex::new(Vec::new());
+/// A session's recurrent states left on the device by a step ([`states_kept_on`]): the host's
+/// page-locked copies are stale until [`settle_host`] brings them down.
+struct Kept {
+    /// The slot's [`CudaSlot::generation`].
+    slot: u64,
+    cu: Arc<Cu>,
+    ctx: usize,
+    /// Per state: the host's address, the device's, bytes.
+    items: Vec<(usize, u64, usize)>,
+}
 
-/// Waits for the copies of [`LAZY`] (the page-locked host states call it before they are read
-/// or written: `crate::quant::PINNED_SETTLE`).
-pub(super) fn settle_host() {
+impl Kept {
+    /// Copies the states down to the host (the caller holds [`LAZY`]).
+    fn down(&self) {
+        // SAFETY: the slot's device buffers (it takes its entry back before it frees them) into
+        // the host's page-locked states (which take theirs back before they are freed).
+        let ok = unsafe { self.cu.cuCtxSetCurrent(self.ctx as *mut c_void) } == 0
+            && self
+                .items
+                .iter()
+                .all(|&(h, d, n)| unsafe { self.cu.cuMemcpyDtoH_v2(h as *mut c_void, d, n) } == 0);
+        // The states exist on the device only: without them the session is another one.
+        assert!(ok, "CUDA: recurrent states kept on the device could not be read back");
+    }
+}
+
+/// What the host's page-locked states still wait for: the device-to-host copies in flight after
+/// rewinds ([`CudaPlan::replay_at`]; per slot, its context and the event after its last copy),
+/// and the states kept on the device.
+#[derive(Default)]
+struct Lazy {
+    #[allow(clippy::type_complexity)]
+    events: Vec<(Arc<Cu>, usize, usize)>,
+    kept: Vec<Kept>,
+}
+
+impl Lazy {
+    fn flag(&self) {
+        crate::quant::PINNED_PENDING.store(!self.events.is_empty() || !self.kept.is_empty(), Ordering::Release);
+    }
+}
+
+static LAZY: Mutex<Lazy> = Mutex::new(Lazy {
+    events: Vec::new(),
+    kept: Vec::new(),
+});
+
+/// Sessions whose states a batched step left on the device and the host has not read since.
+pub(super) fn states_kept_count() -> usize {
+    LAZY.lock().unwrap_or_else(|p| p.into_inner()).kept.len()
+}
+
+/// A decode step leaves the recurrent states of its sessions on the device where the caller
+/// allows it ([`crate::gpu::decode::Row::states_lazy`]) on a device with memory of its own: they
+/// come down when the host reads or writes them (`crate::quant::PageVec`'s accesses), when
+/// another plan takes the session or when its device state is dropped
+/// (`OXINFER_CUDA_STATES_KEPT=0`: down to the host under every step's later layers, as before;
+/// on an RTX 5080 that was 19 MB a row and step for Qwen3.5-0.8B).
+pub(super) fn states_kept_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_STATES_KEPT").map_or(true, |v| v != "0"))
+}
+
+/// Waits for the copies of [`LAZY`] and brings down the states the device kept of the session
+/// whose page-locked state is at `host` (the page-locked host states call it before they are
+/// read or written: `crate::quant::PINNED_SETTLE`); `gone`: that state is being freed and is
+/// forgotten instead.
+pub(super) fn settle_host_at(host: *const u8, gone: bool) {
     let mut v = LAZY.lock().unwrap_or_else(|p| p.into_inner());
-    for (cu, ctx, ev) in v.drain(..) {
+    for (cu, ctx, ev) in v.events.drain(..) {
         // SAFETY: the event belongs to the slot that queued it, which settles before it frees it.
         unsafe {
             cu.cuCtxSetCurrent(ctx as *mut c_void);
             cu.cuEventSynchronize(ev as *mut c_void);
         }
     }
-    crate::quant::PINNED_PENDING.store(false, Ordering::Release);
+    let at = host as usize;
+    if let Some(i) = v.kept.iter().position(|k| k.items.iter().any(|it| it.0 == at)) {
+        if gone {
+            v.kept[i].items.retain(|it| it.0 != at);
+            if v.kept[i].items.is_empty() {
+                v.kept.swap_remove(i);
+            }
+        } else {
+            // (Under the lock: another reader of the same state waits for the copy.)
+            v.kept.swap_remove(i).down();
+        }
+    }
+    v.flag();
+}
+
+/// [`settle_host_at`] for the copies in flight only.
+pub(super) fn settle_host() {
+    settle_host_at(std::ptr::null(), false);
+}
+
+/// Brings down the states the device kept of slot `id`, if any (before the host's are read by
+/// a step, and before the slot's buffers go).
+fn kept_down(id: u64) {
+    let mut v = LAZY.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(i) = v.kept.iter().position(|k| k.slot == id) {
+        v.kept.swap_remove(i).down();
+    }
+    v.flag();
+}
+
+/// The host's states of slot `id` are the device's again (a step copied them down).
+fn kept_forget(id: u64) {
+    let mut v = LAZY.lock().unwrap_or_else(|p| p.into_inner());
+    v.kept.retain(|k| k.slot != id);
+    v.flag();
 }
 
 impl CudaPlan<'_> {
@@ -1412,6 +1506,8 @@ impl Drop for CudaSlot {
         if !self.pend.is_empty() {
             settle_host();
         }
+        // States only the device has go to their session before the buffers are freed.
+        kept_down(self.generation);
         unsafe {
             if self.cu.cuCtxSetCurrent(self.ctx) != 0 {
                 return;
@@ -5606,6 +5702,9 @@ impl CudaPlan<'_> {
             if in_place {
                 ms_ref.host_at = r.states.iter_mut().map(|st| st.as_mut_ptr() as u64).collect();
             } else if !(r.states_kept && ms_ref.states_valid) {
+                // (What the device kept of them from an earlier step comes down first: the
+                // host's are what goes up.)
+                kept_down(ms_ref.generation);
                 for (&(p, _), st) in ms_ref.states.iter().zip(r.states.iter()) {
                     if !be.htod(p, st) {
                         return false;
@@ -5723,7 +5822,16 @@ impl CudaPlan<'_> {
         // step they are a transfer of every session's states that nothing runs beside. Once
         // the plan has run a step (an op that cannot launch shows at the first), and not on
         // prefill plans, which may decline a step after its kernels.
+        // A row whose caller allows it keeps them on the device instead ([`states_kept_on`]):
+        // nothing of them crosses the link in the step.
+        let lazy = !host && !self.states.is_empty() && self.pf.is_none() && states_kept_on();
+        let pins: Vec<Option<Vec<usize>>> = rows
+            .iter()
+            .map(|r| (lazy && r.states_lazy).then(|| self.pinned_states(r.states)).flatten())
+            .collect();
+        let keep = pins.iter().any(Option::is_some);
         let directs: Option<Vec<Vec<usize>>> = (!host
+            && !keep
             && !self.states.is_empty()
             && self.pf.is_none()
             && !per_row
@@ -6043,10 +6151,27 @@ impl CudaPlan<'_> {
             for (j, r) in rows.iter_mut().enumerate() {
                 // SAFETY: as above.
                 let ms = unsafe { &mut *mss[j] };
+                if let Some(pin) = &pins[j] {
+                    // The states stay where the kernels left them: the host's are stale until
+                    // it reads them.
+                    let mut v = LAZY.lock().unwrap_or_else(|p| p.into_inner());
+                    v.kept.retain(|k| k.slot != ms.generation);
+                    v.kept.push(Kept {
+                        slot: ms.generation,
+                        cu: be.cu.clone(),
+                        ctx: be.ctx as usize,
+                        items: pin.iter().zip(&ms.states).map(|(&h, &(d, n))| (h, d, n * 4)).collect(),
+                    });
+                    v.flag();
+                    ms.states_valid = true;
+                    continue;
+                }
                 let direct = states_queued || self.pinned_states(r.states).is_some();
                 if !self.states_down(&ms.states, r.states, states_queued, direct) {
                     return false;
                 }
+                // (The host's are the device's again.)
+                kept_forget(ms.generation);
                 ms.states_valid = true;
             }
         }
@@ -6135,6 +6260,8 @@ impl CudaPlan<'_> {
         if in_place {
             ms.host_at = s.states.iter_mut().map(|st| st.as_mut_ptr() as u64).collect();
         } else if !(s.states_kept && ms.states_valid) {
+            // (What a batched step left on the device only comes down first.)
+            kept_down(ms.generation);
             for (&(p, _), st) in ms.states.iter().zip(s.states.iter()) {
                 if !be.htod(p, st) {
                     return false;
@@ -6531,6 +6658,8 @@ impl CudaPlan<'_> {
         if !in_place && !self.states_down(&ms.states, s.states, queued, direct.is_some()) {
             return false;
         }
+        // (The host's states are the device's again.)
+        kept_forget(ms.generation);
         if tr {
             // The host's time between the last step's end and this one's start.
             static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -6775,6 +6904,7 @@ impl CudaPlan<'_> {
         if keep == 0 || ms.last.0 != self.id || keep > ms.last.1 {
             return false;
         }
+        kept_down(ms.generation);
         ms.states_valid = false;
         let in_place = self.in_place();
         if ms.pend_on {
@@ -6934,8 +7064,9 @@ impl CudaPlan<'_> {
                 }
                 let last = *ms.pend.last().unwrap_or(&std::ptr::null_mut());
                 let mut v = LAZY.lock().unwrap_or_else(|p| p.into_inner());
-                v.push((be.cu.clone(), be.ctx as usize, last as usize));
-                crate::quant::PINNED_PENDING.store(true, Ordering::Release);
+                v.events.push((be.cu.clone(), be.ctx as usize, last as usize));
+                v.flag();
+                drop(v);
                 ms.pend_on = true;
                 ms.states_valid = true;
                 return true;

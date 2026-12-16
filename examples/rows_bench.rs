@@ -107,6 +107,14 @@ fn main() {
                 steps + 2
             );
         }
+        // (A discrete CUDA card: the sessions whose recurrent states the steps left on it.)
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
+        if b > 1 && oxinfer::cuda::states_on_device() > 0 {
+            println!(
+                "{b} rows: {} sessions' recurrent states stayed on the device",
+                oxinfer::cuda::states_on_device()
+            );
+        }
         if diff.3 > 0 {
             println!(
                 "{b} rows against one-token steps: {} of {} tokens differ, largest logit difference {:.3e}, mean KL {:.3e}",

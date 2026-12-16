@@ -1658,6 +1658,7 @@ impl NemotronModel<'_> {
                 kv,
                 states: st,
                 states_kept: false,
+                states_lazy: false,
             })
             .collect();
         let ok = plan.step_rows(&mut brows, &mut hidden, logits.as_deref_mut());

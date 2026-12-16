@@ -285,7 +285,12 @@ impl QwenModel<'_> {
                     ..
                 } = &mut **s;
                 // The recurrent states in the plan's order, as a one-token step passes them.
-                let states = gdn.iter_mut().flatten().flat_map(|g| [&mut g.s[..], &mut g.conv[..]]).collect();
+                // (As the device takes them: a card that kept them from the last step has them.)
+                let states = gdn
+                    .iter_mut()
+                    .flatten()
+                    .flat_map(|g| [g.s.device_mut(), g.conv.device_mut()])
+                    .collect();
                 (gpu, kv.iter_mut().flatten().collect(), states, *pos, *gpu_states_kept)
             })
             .collect();
@@ -302,6 +307,7 @@ impl QwenModel<'_> {
                 kv: &mut kv[..],
                 states: &mut states[..],
                 states_kept: *kept,
+                states_lazy: true,
             })
             .collect();
         let ok = plan.step_rows(&mut rows, &mut hidden, Some(&mut logits));

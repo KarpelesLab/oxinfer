@@ -34,8 +34,11 @@ static PINNED: std::sync::OnceLock<PinnedAlloc> = std::sync::OnceLock::new();
 /// recurrent states the backend sends down behind the host's back after a rewind); reading or
 /// writing one first waits for it through [`PINNED_SETTLE`].
 pub(crate) static PINNED_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// What waits for the copies of [`PINNED_PENDING`] (registered by the backend that queues them).
-pub(crate) static PINNED_SETTLE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+/// What waits for the copies of [`PINNED_PENDING`] (registered by the backend that queues them),
+/// and brings down what the device kept of the buffer at the given address: recurrent states a
+/// step left on the device ([`PageVec::device_mut`]). With `true` the buffer is going away:
+/// what the device kept of it is dropped instead.
+pub(crate) static PINNED_SETTLE: std::sync::OnceLock<fn(*const u8, bool)> = std::sync::OnceLock::new();
 
 /// Registers the page-locked allocator [`PageVec::zeroed_pinned`] uses (the first one stays).
 pub fn set_pinned_alloc(a: PinnedAlloc) {
@@ -106,7 +109,7 @@ impl<T: Copy> Clone for PageVec<T> {
 impl<T: Copy> Drop for PageVec<T> {
     fn drop(&mut self) {
         if self.pinned {
-            self.settle();
+            self.settle(true);
             if let Some(a) = PINNED.get() {
                 (a.free)(self.ptr as *mut u8);
             }
@@ -117,28 +120,37 @@ impl<T: Copy> Drop for PageVec<T> {
     }
 }
 impl<T: Copy> PageVec<T> {
-    /// A page-locked buffer waits for the device copies that may still be landing in it
-    /// ([`PINNED_PENDING`]).
+    /// A page-locked buffer waits for the device copies that may still be landing in it, and
+    /// takes back what a device kept of it ([`PINNED_PENDING`]); `gone`: it is being freed.
     #[inline]
-    fn settle(&self) {
+    fn settle(&self, gone: bool) {
         if self.pinned
             && PINNED_PENDING.load(std::sync::atomic::Ordering::Acquire)
             && let Some(f) = PINNED_SETTLE.get()
         {
-            f();
+            f(self.ptr as *const u8, gone);
         }
+    }
+    /// The buffer as a device step takes it, without bringing it up to date first: a backend
+    /// that keeps a session's recurrent states on the device between steps
+    /// (`crate::gpu::decode::Row::states_lazy`) leaves this memory stale and registers what it
+    /// kept, and every other access (the `Deref`s, a clone) takes it back first. Only for the
+    /// slices handed to such a step: the values read through them may be old.
+    pub(crate) fn device_mut(&mut self) -> &mut [T] {
+        // SAFETY: as `deref_mut`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
 impl<T: Copy> Deref for PageVec<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        self.settle();
+        self.settle(false);
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 impl<T: Copy> DerefMut for PageVec<T> {
     fn deref_mut(&mut self) -> &mut [T] {
-        self.settle();
+        self.settle(false);
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
