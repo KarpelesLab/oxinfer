@@ -309,6 +309,38 @@ batched rows and chains against one-token steps), `tests/gpu_chain.rs` (tiny Qwe
 `metal::tests::tiled_experts_match` (several rows' expert sums against a dispatch per row, every
 format and tile geometry) print bit-identical here.
 
+**Qwen4 on CUDA** (Qwen4-35B-A3B; December 16). Its decode steps were the last of the Qwen
+family's to run in turns, on every backend: `forward_batch` declined the `qwen4exp` graph's
+session state, though the CUDA plan's rows already ran its ops. They are rows of one step of
+the multi-token plan now (each row its own n-gram rows, indexer keys and selections, recurrent
+states and sparse attention; the matvecs in the routed model's three int8 planes read once),
+bit for bit their one-token steps (`tests/cuda_qwen4.rs`; `ROWS_CHECK=1 rows_bench`: 0 of 364
+tokens differ, the largest logit difference 0). One DGX Spark (GB10), the `ci` profile, a
+server of our own with `--parallel 8`, short chat prompts, 160 greedy tokens each, a fresh
+server per line; tok/s of all the requests together (per stream), and `rows_bench`'s ms a step:
+
+| model | N | before (in turns) | batched (exact) | a step, before / after |
+|---|---|---|---|---|
+| Qwen4-35B-A3B UD-Q4_K_M | 1 | 54.0 | 57.3 | 17.4 / 17.8 ms |
+| | 2 | 54.7 (27.8) | 66.9 (34.0) | 34.0 / 26.5 |
+| | 4 | 47.2 (12.1) | 92.9 (24.4) | 82.1 / 36.9 |
+| | 8 | 45.5 (5.9) | 112.2 (15.1) | 167.9 / 57.9 |
+| GSQ-RCO `:IQ2_S` | 1 | 66.0 | 70.9 | 14.2 / 14.2 |
+| | 2 | 68.0 (34.7) | 80.1 (41.0) | 28.3 / 21.9 |
+| | 4 | 57.2 (14.7) | 108.8 (28.5) | 67.3 / 31.5 |
+| | 8 | 54.3 (7.1) | 129.1 (17.3) | 141.8 / 50.7 |
+| UD-Q4_K_M, looped at depth 3 | 1 | 32.6 | 32.4 | |
+| | 2 | 31.1 (15.8) | 38.5 (19.6) | |
+| | 4 | 26.8 (6.8) | 53.3 (14.0) | |
+| | 8 | 25.7 (3.3) | 63.5 (8.5) | |
+
+Every reply is the one its request gets alone, before and after (2 of 2, 4 of 4, 8 of 8 on
+each line). A row past the first costs 5.2 to 5.7 ms, about one token's routed experts: each
+row reads its own, and they are what a step of 8 rows is made of. Not on Metal (its
+`step_rows` declines QSA's ops) nor on the CPU, not run on a discrete card, and with `mtp=1`
+the MTP decoder's requests still take turns:
+[Qwen4](qwen4.md#concurrent-requests-on-cuda-december-16).
+
 Before, the decode-bound runs gave the single-stream rate in aggregate with the TTFT growing by
 a reply per queued request (Gemma 4 26B-A4B: 127.9 tok/s at N=8, TTFT p50 8.06 s against 0.40).
 On the CPU (Qwen3-8B Q4_K_M, `device=cpu`, 64 tokens): 4 requests 34.6 tok/s, TTFT p50 1.71 s

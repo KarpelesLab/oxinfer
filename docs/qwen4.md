@@ -1191,6 +1191,129 @@ Qwen3.8-27B UD-Q4_K_M gives master's logits bit for bit
 Not done: llama.cpp as a second reference (the CPU's float pass was the reference throughout)
 and a per-layer count of the routes that differ (the switches gave the attribution).
 
+### Concurrent requests on CUDA (December 16)
+
+The server batches the next tokens of the requests decoding at once into one pass
+([server](server.md#concurrent-requests)). Qwen4 was left out of it on every backend:
+`QwenModel::forward_batch` sent every model with Qwen4's session state (the `qwen4exp` graph:
+Qwen4-35B-A3B in every packaging, the looped model, Qwen4-Exp) to one step per session, on a
+device and on the CPU, although the CUDA plan's batched rows (`DecodePlan::step_rows`) already
+ran every op of the graph. Shown by running it on one DGX Spark (GB10, the `ci` profile,
+`examples/rows_bench`, sessions of 137 tokens, ms a step and tok/s of all the rows together):
+
+| | 1 row | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| UD-Q4_K_M, before | 17.4 (57.3) | 34.0 (58.9) | 82.1 (48.7) | 167.9 (47.7) |
+| UD-Q4_K_M, after | 17.8 (56.2) | **26.5 (75.5)** | **36.9 (108.5)** | **57.9 (138.1)** |
+| GSQ-RCO `:IQ2_S`, before | 14.2 (70.3) | 28.3 (70.7) | 67.3 (59.4) | 141.8 (56.4) |
+| GSQ-RCO `:IQ2_S`, after | 14.2 (70.6) | **21.9 (91.5)** | **31.5 (127.0)** | **50.7 (157.7)** |
+
+(A second round of UD-Q4_K_M: 17.7 / 34.1 / 80.1 / 159.8 before, 17.8 / 26.7 / 37.5 / 58.0
+after.) Before, two sessions cost two steps, and four or more cost more than that: the
+one-token plan keeps two CUDA graphs (a graph is recorded for one session's device buffers),
+so with more sessions in turn the steps launched their ops one by one, 20.6 ms instead of
+17.8 (`OXINFER_CUDA_GRAPH=0` on one session gives the 20.6).
+
+**What a batched step is.** One step of the multi-token plan (the one a speculative
+verification of up to 8 tokens runs on, exact, in the routed model's three int8 planes: a
+fast plan is declined for a graph with planes) whose rows are the sessions' tokens
+(`QwenModel::exp_gpu_step_rows`, `CudaPlan::step_rows_impl`):
+
+- a row's inputs are its one-token step's: its token's embedding, its n-gram rows (looked up
+  on the host from its own session's tokens), the RoPE rows of its position and of the first
+  position of the block it ends, its indexer's keys pooled up to its position;
+- the matvecs sweep the weights once for all the rows (`mvqst_K` and the like), each row's
+  routed experts run as its one-token launch runs them, and the norms, mixes, routers and the
+  n-gram gate take all the rows in one launch, each row's arithmetic its one-token launch's;
+- the ops on a session's state run for each row on that session's device copies, at its own
+  position, with the one-token kernels: the n-gram block's convolution, the Gated DeltaNet
+  convolutions and delta rules (on the host's states in place here), QSA's key into the
+  indexer's cache, the block scores and their selection, the sparse attention over the blocks
+  selected;
+- each row's residual streams come back too (`DecodePlan::step_rows_capture`): a session
+  is left as its own step leaves it, the streams an MTP head would read next included (the
+  server does not yet mix MTP rounds and rows, below; the test holds them to the one-token
+  step's), and each session's pooled keys are made again on the host, as after its own step.
+
+**Each row is its session's one-token step, bit for bit.** `tests/cuda_qwen4.rs`,
+`qwen4_batched_rows_match_one_token_steps`: the tiny Qwen4 and its looped form (six layers,
+three of them three times, LoopCD-Hidden on), bf16, Q8 and Q4 weights, six sessions of 3 to
+130 tokens (two short of the indexer's budget, four attending sparsely, one across an EOS), 13
+batched steps of two to six of them, then one-token steps on the sessions the rows advanced:
+the logits and the residual streams equal the one-token device steps' bits at every step, and
+the device took all 13 steps as rows (`QwenModel::gpu_row_steps`). On the real weights,
+`ROWS_CHECK=1 rows_bench` (every batched row against a one-token step of a clone of its
+session, 26 steps): UD-Q4_K_M and `:IQ2_S` at 2, 4 and 8 rows, 0 of 364 tokens differ each,
+the largest logit difference 0, the mean KL 0; and with sessions of 3000 tokens, where the
+attention reads the blocks QSA selects, 0 of 28 and of 112 tokens at 2 and 8 rows, difference 0
+(steps of 18.4 / 28.4 / 40.4 / 64.7 ms at 1, 2, 4 and 8 rows there, 18.4 / 36.8 / 85.9 / 172.3
+before).
+
+**Through the server** (`oxinfer serve --parallel 8 --prompt-cache none --preload --model
+m=FILE,device=cuda`, a server of our own on the machine; eight chat prompts of 34 to 41
+tokens, reasoning off, greedy, 160 tokens each, streamed; a fresh server for each line; "each"
+is a stream's rate from its first token to its last, the mean over the streams, "all" every
+token after the requests' first ones over the time from the first of them to the last token;
+the one-request line is the eight prompts one after the other):
+
+| | requests at once | before: each / all | after: each / all | replies that are the request's alone, before / after |
+|---|---:|---:|---:|---|
+| UD-Q4_K_M | 1 | 54.0 | 57.3 | |
+| | 2 | 27.8 / 54.7 | **34.0 / 66.9** | 2 of 2 / 2 of 2 |
+| | 4 | 12.1 / 47.2 | **24.4 / 92.9** | 4 of 4 / 4 of 4 |
+| | 8 | 5.9 / 45.5 | **15.1 / 112.2** | 8 of 8 / 8 of 8 |
+| GSQ-RCO `:IQ2_S` | 1 | 66.0 | 70.9 | |
+| | 2 | 34.7 / 68.0 | **41.0 / 80.1** | 2 of 2 / 2 of 2 |
+| | 4 | 14.7 / 57.2 | **28.5 / 108.8** | 4 of 4 / 4 of 4 |
+| | 8 | 7.1 / 54.3 | **17.3 / 129.1** | 8 of 8 / 8 of 8 |
+| UD-Q4_K_M, [looped](looped-qwen4.md) at depth 3 | 1 | 32.6 | 32.4 | |
+| | 2 | 15.8 / 31.1 | **19.6 / 38.5** | 2 of 2 / 2 of 2 |
+| | 4 | 6.8 / 26.8 | **14.0 / 53.3** | 4 of 4 / 4 of 4 |
+| | 8 | 3.3 / 25.7 | **8.5 / 63.5** | 8 of 8 / 8 of 8 |
+
+(The one-request lines run the same code before and after: the machine's load, 1 to 4 from
+another session's jobs, is their difference. The looped model is the release's adapter,
+`loop=ckpt_best.safetensors`, over the same file.)
+`OXINFER_BATCH_TRACE=1` on the "after" servers: no step declined; a step of 8 rows ran in
+63.2 ms (the median of 153; `:IQ2_S` 53.8), against 57.9 and 50.7 in `rows_bench`. A request
+that others join and leave keeps its reply: one of 320 tokens with two of 40 tokens starting
+1 s and 2 s after it gave the 320 tokens it gets alone.
+
+**A request alone** (the eight prompts, 160 tokens, the "after" build; the same texts in all
+three, and the "before" build's): with the defaults 57.3 tok/s (54.2 to 66.0; Qwen4 has no
+draft by default and its MTP layer is not on by default: prompt lookup and greedy passes
+chained on the device); plain (`mtp=0,lookup=0,draft=none,gpu_chain=0`) 56.6 (56.3 to 56.8);
+`mtp=1` 64.2 (54.1 to 80.5).
+
+**Where a batched step's time goes, and what is left.**
+
+- A row past the first costs 5.7 ms of UD-Q4_K_M's step (5.2 of `:IQ2_S`'s), about what a
+  token's routed experts take alone (5.4 ms, above): the dense weights are read once for the
+  rows, but each row reads its own 8 experts of 256 per layer, one row after the other's in
+  the int8 planes' kernels (a grid row per token, which is what keeps a row's bits). Rows
+  choosing the same expert still read it once each: grouping them by expert, as the prompt's
+  `gemmix_K` does, is not done for the steps (not measured per op here: the rows' trace gives
+  a step's total only).
+- A batched step is not a CUDA graph: its launches go one by one, which costs a one-token
+  step 2.8 ms (20.6 against 17.8, above) and a step of rows at least that. Not done: a graph
+  would be keyed by the set and order of the rows' sessions, which changes as requests come
+  and go, and recording one costs about a step.
+- With `mtp=1` (not the default) nothing is batched, before or after: the MTP decoder's
+  requests take turns, 62 to 70 tok/s in all at 2, 4 and 8 requests with first tokens up to
+  19 s late (the trace shows no batched step). That is the server's scheduling of MTP
+  decoders, not a kernel's.
+- Metal: its `step_rows` declines a plan with QSA's ops (`MOp::QsaKey`, the scores, the
+  top-k, the selected attention), so Qwen4's requests take turns there as before; the CPU's
+  batched pass (`forward_hidden_batch`) does not take Qwen4 either. Neither was run here.
+- LookAtMyQuant packs (one-token plans of their own, experts read from storage) and streamed
+  weights take turns, as before.
+
+Not run: a discrete card (the RTX PRO 6000 is a live server: the code path is the same
+multi-token plan, without the Spark's in-place recurrent states), Metal, the bf16 and FP8
+releases, Qwen4-Exp's own checkpoint, images in concurrent requests (a row takes its
+session's image positions as its one-token step does; not exercised), more than 8 requests
+(`max_batch` is 8: a ninth row is a second step).
+
 ## Images, server
 
 The vision tower is Qwen3.5's, as in [Qwen3.8-Flash-Next](qwen-flash-next.md) (`mmproj-BF16.gguf`

@@ -372,8 +372,8 @@ The requests of a model share its device in turns (`src/batch.rs`):
   chunks the other requests run, so a long prompt does not stall the replies being decoded; when
   several prompts wait they take chunks in turn, first come first served.
 - **Plain decode steps are batched**: the next tokens of every request decoding at that moment run
-  as one pass (`TextLm::forward_batch`; on Metal one multi-token plan step whose rows are the
-  sessions' tokens, each attending over its own caches at its own position; on the CPU
+  as one pass (`TextLm::forward_batch`; on Metal and CUDA one multi-token plan step whose rows
+  are the sessions' tokens, each attending over its own caches at its own position; on the CPU
   `QwenModel::forward_hidden_batch`), the weights read once for all of them. A step waits for
   every decoding request's token (each samples and streams its own outside the turn), at most 3
   ms. Batched steps and prompt chunks alternate when both wait. Up to `max_batch=N` rows a step
@@ -425,6 +425,35 @@ seeded ones at temperature 0.8 too with `OXINFER_DEVICE_SAMPLING=0`, `draft=none
 differs from the host sampler's that batched rows take: the same distribution, not always the
 same tokens from a seed.)
 
+Qwen4 (Qwen4-35B-A3B and its GSQ-RCO builds, the [looped](looped-qwen4.md) model, anything
+on the `qwen4exp` graph) batches its decode steps on CUDA: up to 8 rows of one step of the
+multi-token plan (`QwenModel::exp_gpu_step_rows`, `DecodePlan::step_rows_capture`). Until
+December 16 `forward_batch` declined every model with Qwen4's session state, on every backend,
+and its concurrent requests ran one step per session in turns: N requests shared one request's
+rate, less from 4 on. A row brings its own n-gram rows (looked up on the host from its
+session's tokens) and the RoPE rows of its position and of the block it ends; the matvecs (in
+the routed model's three int8 planes) and each row's routed experts run over all the rows with
+the one-token kernels' arithmetic; and everything on a session's state runs for each row on
+that session's device copies at its own position with the one-token kernels: the n-gram
+block's convolution, the Gated DeltaNet convolutions and delta rules, QSA's keys, block scores
+and selection, the sparse attention over the blocks selected. Each row's residual streams
+come back with it: the session is left as its own step leaves it. A row is
+its session's one-token step bit for bit: `tests/cuda_qwen4.rs`
+(`qwen4_batched_rows_match_one_token_steps`: a tiny Qwen4 and its looped form, six sessions at
+different positions, two to six of them a step, bf16, Q8 and Q4, the logits and the residual
+streams), and on the real weights `ROWS_CHECK=1 rows_bench` (UD-Q4_K_M and GSQ-RCO `:IQ2_S`,
+26 steps at 2, 4 and 8 rows: 0 of 364 tokens differ, the largest logit difference 0). On a
+DGX Spark, 1 / 2 / 4 / 8 streaming greedy requests of 160 tokens at once, tok/s of all
+together: UD-Q4_K_M 54 / 55 / 47 / 45 before, 57 / 67 / 93 / 112 after; `:IQ2_S` 66 / 68 / 57 /
+54 before, 71 / 80 / 109 / 129 after; the looped model at depth 3, 33 / 31 / 27 / 26 before,
+32 / 39 / 53 / 64 after; every reply the one its request gets alone, before and
+after ([the measurements](qwen4.md#concurrent-requests-on-cuda-december-16)). Not batched: Qwen4
+on Metal (its `step_rows` declines a plan with QSA's ops) and on the CPU, LookAtMyQuant packs
+(one-token plans of their own) and sessions past 262144 positions. With `mtp=1` (not the
+default for Qwen4) nothing is batched, before or after: the requests of its MTP decoder take
+turns (no batched step in `OXINFER_BATCH_TRACE`; 62 to 70 tok/s in all at 2, 4 and 8 requests,
+a late request's first token after 8 to 19 s).
+
 DeepSeek V4.1 on Metal batches its decode steps the same way (`Plan::pass_each` of
 `src/metal_ds41.rs`, up to 16 rows): the matvecs over all the rows on the exact multi-token
 kernels, everything that touches a session's state (its window, its compressed entries, its
@@ -458,9 +487,10 @@ gives the logits of one-token steps bit for bit (the CPU, the exact Metal kernel
 verification on a GPU and tokens drawn on the device round differently, as above. The Gemma 4
 assistant drafter's loop is greedy: a request that samples or has a repetition penalty decodes
 plainly instead (it used to get the greedy reply).
-DeepSeek V4, streamed models and sessions with
+DeepSeek V4, Qwen4 on Metal and on the CPU, streamed models and sessions with
 interventions run their decode steps one after the other, in turns (still interleaved with the
-other requests' prompts).
+other requests' prompts). `OXINFER_BATCH_TRACE=1` says why a Qwen model's rows were not taken
+(`batch: N rows one after the other (...)`).
 
 **The sessions' memory.** Each session's caches grow with its conversation (Inkling-2-Mini at 128k
 tokens: about 4 GB each), and an idle session keeps them for the next turn of its client. The

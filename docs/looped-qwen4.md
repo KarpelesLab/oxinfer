@@ -192,6 +192,13 @@ Metal's prefill plan read its first 4096 tokens at 421, 373 and 338. The extra p
 are those of 16 more layers per pass: at `T = 3`, 8 more KV caches (and indexer keys) and 24
 more Gated DeltaNet states than the base's 10 and 30. The adapter takes about 0.1 GB of memory.
 
+Concurrent requests on CUDA (December 16): the server's batched decode steps take the looped
+model as they take the base ([Qwen4](qwen4.md#concurrent-requests-on-cuda-december-16)), each
+row its one-token step bit for bit (the tiny looped model in `tests/cuda_qwen4.rs`). One DGX
+Spark, UD-Q4_K_M, depth 3, 160 greedy tokens a request, the `ci` profile: 32.4 tok/s alone and
+38.5 / 53.3 / 63.5 in all with 2, 4 and 8 requests at once, against 31.1 / 26.8 / 25.7 when
+they took turns, every reply its request's alone.
+
 ## Not done
 
 - The authors' whole model as a reference (transformers' `qwen4_moe` and the bf16 base); the
