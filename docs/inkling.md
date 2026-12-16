@@ -102,8 +102,9 @@ every position. The next turn goes back to the latest checkpoint within the comm
 (`Inkling2Model::cut_to`: the full slots cut, the windows and the convolution inputs written
 back) and feeds the conversation from there: the previous prompt is reused and only the
 reply's visible text and the new message are fed. A session cut back so gives the logits of a
-session that ran the same passes up to there, bit for bit (CPU and Metal; on a device that has
-no checkpoint support, CUDA for now, the session moves to the host for them). After a restore
+session that ran the same passes up to there, bit for bit (CPU, Metal and CUDA: a device
+session's checkpoint is read from its buffers and written back into them, and the session
+stays on the device; [on CUDA since December 2026](#checkpoints-on-the-cuda-device)). After a restore
 the session goes back up to 64 positions as before, but not before the restored position.
 
 Each checkpoint costs the sliding applications' window: about 650 MB for Mini with f32 caches,
@@ -904,6 +905,36 @@ last 64 positions are at 2e-8 with three such spikes. `cargo test --lib cuda::` 
 kernel against an f64 definition (every weight format through the matvec and both GEMMs, the
 experts on both paths, attention in the three cache formats with windows, rings and splits, the
 routing with ties and NaNs, the convolutions, mixes, clips and gates against the CPU's functions).
+
+#### Checkpoints on the CUDA device
+
+A [prompt checkpoint](#checkpoints) of a session on the CUDA device is read from the device's
+buffers (the sliding slots' rows of the window and the convolution rings' inputs, 650 MB for
+Mini with f32 caches) and written back into them by a cut back; the session stays where it
+is (`tests/cuda_inkling_rows.rs::checkpoints_stay_on_the_device`: a session cut back to a
+checkpoint 1300 positions earlier gives the logits of a fresh session's same passes, bit for
+bit, with f32, f16 and q8 caches). Until December 2026 the CUDA engine had no checkpoints of
+its own: each one moved the whole session to the host and the next pass moved it back, twice
+per request with the default `prompt_checkpoints=2`, while the other requests of the model
+waited for the turn. With `OXINFER_GPU_PLAN_DEBUG=1` on a DGX Spark, a conversation of 22k
+tokens: "a session of 22173 positions back on the host: 1810 MB of caches in 1.77-2.06 s",
+each time. `OXINFER_INKLING_DEV_CKPT=0` is that round trip again.
+
+Through the server on the Spark (Inkling-2 Mini as released, CUDA; `parallel=5`): a request A
+decoding 600 tokens while agents send short turns (18 new prompt tokens, 24 of reply, one
+second apart) on conversations of 22k tokens.
+
+| | before | after |
+| --- | --- | --- |
+| one agent: a turn's first token | 2.5 to 2.8 s | 0.5 to 1.7 s |
+| one agent: A over its reply | 21.2 tok/s, longest gap 2.67 s | 26.3 tok/s, longest gap 0.89 s |
+| three agents: a turn's first token, whole turn | 2.6 to 7.4 s, 5.1 to 14.6 s | 0.6 to 1.7 s, 3.0 to 5.0 s |
+| three agents: A over its reply | 11.3 tok/s, 27.7 s of its 52.9 s in gaps over 0.5 s | 18.3 tok/s, 4.4 s of its 32.7 s |
+| sessions moved to the host and back | 30 | 0 |
+
+(A alone decodes at 33 tok/s; in the second during which the three agents' turns ran it got
+0 to 3 tokens before and 5 to 9 after. On a discrete card the round trip crosses PCIe in
+both directions instead of copying within the unified memory: not measured here.)
 
 #### With LoRA adapters
 

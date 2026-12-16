@@ -33,7 +33,8 @@
 //! (`OXINFER_GPU_PLAN_DEBUG=1` says why; `OXINFER_INKLING_GPU=0` keeps the CPU path).
 
 use super::{
-    DevBox, DevEngine, DevSession, Gate, InNorm, Inkling2Model, Inkling2Session, KvCache, KvConv, KvRows, LayerState, MIX_EPS, ROLLBACK,
+    Checkpoint, DevBox, DevEngine, DevSession, Gate, InNorm, Inkling2Model, Inkling2Session, KvCache, KvConv, KvRows, LayerState, MIX_EPS,
+    ROLLBACK, SlotCheckpoint,
 };
 use crate::cuda::{Cu, CudaBackend};
 use crate::ggml::GgmlType;
@@ -565,6 +566,180 @@ impl DevSession for DevSess {
     fn truncate(&mut self, pos: usize, len: usize) -> bool {
         pos - len <= ROLLBACK
     }
+    /// Read from the device buffers in place (nothing runs between two passes: each ends with
+    /// its stream synchronized): the sliding slots' last window of rows and the convolution
+    /// rings' rows before `pos`. The session stays on the device.
+    fn checkpoint(&self, pos: usize, shape: &[LayerState], keep: &[usize]) -> Option<Vec<SlotCheckpoint>> {
+        if !device_checkpoints() || shape.len() != self.slots.len() || keep.len() != self.slots.len() || !self.bind() {
+            return None;
+        }
+        let mode = [KvCache::F32, KvCache::F16, KvCache::Q8][self.fmt as usize];
+        let el = [4usize, 2, 1][self.fmt as usize];
+        let null = std::ptr::null_mut();
+        let mut rc = 0;
+        let mut out = Vec::with_capacity(self.slots.len());
+        for ((s, st), &k) in self.slots.iter().zip(shape).zip(keep) {
+            let lo = if k > 0 { pos.saturating_sub(k) } else { pos };
+            let (kw, n) = (s.kw, pos - lo);
+            if n > s.cap || st.hist.iter().zip(&s.hist_len).any(|(hr, &len)| hr.rows.len() != len) {
+                return None;
+            }
+            let mut read = |dev: u64, devs: u64| -> KvRows {
+                let mut kr = KvRows::new(mode);
+                let dst: *mut u8 = match mode {
+                    KvCache::F32 => {
+                        kr.f = vec![0f32; n * kw];
+                        crate::cuda::touch_before_download(&mut kr.f);
+                        kr.f.as_mut_ptr() as *mut u8
+                    }
+                    KvCache::F16 => {
+                        kr.h = vec![0u16; n * kw];
+                        crate::cuda::touch_before_download(&mut kr.h);
+                        kr.h.as_mut_ptr() as *mut u8
+                    }
+                    KvCache::Q8 => {
+                        kr.q = vec![0i8; n * kw];
+                        kr.s = vec![0f32; n * kw / 32];
+                        crate::cuda::touch_before_download(&mut kr.q);
+                        kr.q.as_mut_ptr() as *mut u8
+                    }
+                };
+                for (p0, p1) in runs(lo, pos, s.cap) {
+                    let (r, at, c) = (p0 - lo, p0 % s.cap, p1 - p0);
+                    // SAFETY: `c` rows from row `r` of the `n` rows just allocated, read from
+                    // rows `at..at + c` of the slot's `cap` rows.
+                    unsafe {
+                        rc |= self.x.cuMemcpyDtoHAsync_v2(
+                            dst.add(r * kw * el) as *mut c_void,
+                            dev + (at * kw * el) as u64,
+                            c * kw * el,
+                            null,
+                        );
+                        if mode == KvCache::Q8 {
+                            let g = kw / 32;
+                            rc |= self.x.cuMemcpyDtoHAsync_v2(
+                                kr.s[r * g..].as_mut_ptr() as *mut c_void,
+                                devs + (at * g * 4) as u64,
+                                c * g * 4,
+                                null,
+                            );
+                        }
+                    }
+                }
+                kr
+            };
+            let (kr, vr) = (read(s.k, s.ks), read(s.v, s.vs));
+            let mut conv: [Vec<f32>; 4] = Default::default();
+            for ((c, hr), &hp) in conv.iter_mut().zip(&st.hist).zip(&s.hist) {
+                let (back, ch) = (hr.back, hr.ch);
+                c.resize(back * ch, 0.0);
+                for j in 0..back {
+                    let slot = hr.slot(pos as isize - (back - j) as isize);
+                    // SAFETY: row `j` of the `back` rows of `c`, from row `slot` of the ring.
+                    unsafe {
+                        rc |=
+                            self.x
+                                .cuMemcpyDtoHAsync_v2(c[j * ch..].as_mut_ptr() as *mut c_void, hp + (slot * ch * 4) as u64, ch * 4, null);
+                    }
+                }
+            }
+            out.push(SlotCheckpoint {
+                first: lo,
+                k: kr,
+                v: vr,
+                conv,
+            });
+        }
+        rc |= unsafe { self.x.cuStreamSynchronize(null) };
+        (rc == 0).then_some(out)
+    }
+    /// Written into the device buffers in place: the sliding slots' rows of the checkpoint and
+    /// the convolution rings' rows before its position (the full slots hold every row by
+    /// position). Everything is checked before anything is written.
+    fn restore(&mut self, cp: &Checkpoint, shape: &[LayerState]) -> bool {
+        let pos = cp.pos;
+        if !device_checkpoints() || cp.slots.len() != self.slots.len() || shape.len() != self.slots.len() || !self.bind() {
+            return false;
+        }
+        let mode = [KvCache::F32, KvCache::F16, KvCache::Q8][self.fmt as usize];
+        let el = [4usize, 2, 1][self.fmt as usize];
+        for ((s, c), st) in self.slots.iter().zip(&cp.slots).zip(shape) {
+            if c.first > pos {
+                return false;
+            }
+            let n = (pos - c.first) * s.kw;
+            let held = |r: &KvRows| {
+                n == 0
+                    || r.mode == mode
+                        && match mode {
+                            KvCache::F32 => r.f.len() == n,
+                            KvCache::F16 => r.h.len() == n,
+                            KvCache::Q8 => r.q.len() == n && r.s.len() == n / 32,
+                        }
+            };
+            let conv_ok = c
+                .conv
+                .iter()
+                .zip(&st.hist)
+                .zip(&s.hist_len)
+                .all(|((v, hr), &len)| hr.rows.len() == len && v.len() == hr.back * hr.ch);
+            if pos - c.first > s.cap || !held(&c.k) || !held(&c.v) || !conv_ok {
+                return false;
+            }
+        }
+        let null = std::ptr::null_mut();
+        let mut rc = 0;
+        for ((s, c), st) in self.slots.iter().zip(&cp.slots).zip(shape) {
+            let kw = s.kw;
+            for (rows, dev, devs) in [(&c.k, s.k, s.ks), (&c.v, s.v, s.vs)] {
+                for (p0, p1) in runs(c.first, pos, s.cap) {
+                    let (r, at, n) = (p0 - c.first, p0 % s.cap, p1 - p0);
+                    let src: *const c_void = match mode {
+                        KvCache::F32 => rows.f[r * kw..].as_ptr() as *const c_void,
+                        KvCache::F16 => rows.h[r * kw..].as_ptr() as *const c_void,
+                        KvCache::Q8 => rows.q[r * kw..].as_ptr() as *const c_void,
+                    };
+                    // SAFETY: `n` rows from row `r` of the checkpoint's (their count checked
+                    // above), into rows `at..at + n` of the slot's `cap` rows.
+                    unsafe {
+                        rc |= self.x.cuMemcpyHtoDAsync_v2(dev + (at * kw * el) as u64, src, n * kw * el, null);
+                        if mode == KvCache::Q8 {
+                            let g = kw / 32;
+                            rc |= self.x.cuMemcpyHtoDAsync_v2(
+                                devs + (at * g * 4) as u64,
+                                rows.s[r * g..].as_ptr() as *const c_void,
+                                n * g * 4,
+                                null,
+                            );
+                        }
+                    }
+                }
+            }
+            for ((v, hr), &hp) in c.conv.iter().zip(&st.hist).zip(&s.hist) {
+                let (back, ch) = (hr.back, hr.ch);
+                for j in 0..back {
+                    let slot = hr.slot(pos as isize - (back - j) as isize);
+                    // SAFETY: row `j` of the checkpoint's `back` rows into row `slot` of the ring.
+                    unsafe {
+                        rc |= self
+                            .x
+                            .cuMemcpyHtoDAsync_v2(hp + (slot * ch * 4) as u64, v[j * ch..].as_ptr() as *const c_void, ch * 4, null);
+                    }
+                }
+            }
+        }
+        // (The copies went to the default stream, which the engine's own does not wait for.)
+        rc |= unsafe { self.x.cuStreamSynchronize(null) };
+        assert!(rc == 0, "inkling cuda: restoring a checkpoint failed ({rc})");
+        true
+    }
+}
+
+/// Checkpoints taken from and restored into the device session (`OXINFER_INKLING_DEV_CKPT=0`:
+/// the session moves to the host for them, as before, for comparisons).
+fn device_checkpoints() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_INKLING_DEV_CKPT").map_or(true, |v| v != "0"))
 }
 
 /// A LoRA update of a launch (`LoraJob` in the kernels).
