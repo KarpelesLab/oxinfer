@@ -932,7 +932,10 @@ mod tests {
             let mut seen = Vec::new();
             for _ in 0..20 {
                 let (during, took) = beside_a_prompt(share, chunks, chunk, rounds);
-                if during >= steps && took < chunk * within {
+                // (The bound on the prompt's time is four times the expected one: on a loaded
+                // runner, macOS in CI, sleeps and steps overshoot and it took 0.7 to 1.5 s where
+                // 0.24 s is expected. A prompt that stands still never ends the run at all.)
+                if during >= steps && took < chunk * within * 4 {
                     return;
                 }
                 seen.push((during, took));
