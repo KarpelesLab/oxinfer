@@ -61,7 +61,7 @@ fn opencode_endpoints() {
     )
     .unwrap();
 
-    let mut o = ServerOptions::from_pairs(&format!("web=1; log=0; model=c={}", model.display())).unwrap();
+    let mut o = ServerOptions::from_pairs(&format!("web=1; log=0; prompt_cache=none; model=c={}", model.display())).unwrap();
     o.set("listen", "127.0.0.1:0").unwrap();
     let s = http::start(Api::new(o).unwrap()).unwrap();
     let a = s.addr();
@@ -149,7 +149,11 @@ fn opencode_endpoints() {
 
     // A non-loopback listener without a key: read-only, nothing offered (no socket is bound).
     let before = std::fs::read_to_string(&file).unwrap();
-    let o = ServerOptions::from_pairs(&format!("web=1; log=0; listen=0.0.0.0:0; model=c={}", model.display())).unwrap();
+    let o = ServerOptions::from_pairs(&format!(
+        "web=1; log=0; prompt_cache=none; listen=0.0.0.0:0; model=c={}",
+        model.display()
+    ))
+    .unwrap();
     let api = Api::new(o).unwrap();
     let r = api
         .handle(&ApiRequest::post_json("/api/web/opencode/add", r#"{"model": "c"}"#))
@@ -161,7 +165,7 @@ fn opencode_endpoints() {
     assert_eq!((v["available"].clone(), v["detected"].clone()), (json!(false), json!(false)));
     // With a key: only a client on this machine.
     let o = ServerOptions::from_pairs(&format!(
-        "web=1; log=0; api_key=k; local_admin=0; listen=0.0.0.0:0; model=c={}",
+        "web=1; log=0; prompt_cache=none; api_key=k; local_admin=0; listen=0.0.0.0:0; model=c={}",
         model.display()
     ))
     .unwrap();
@@ -201,7 +205,11 @@ fn context_cap_profiles_and_plugin(base: &std::path::Path, dir: &std::path::Path
     .unwrap();
     let api = |extra: &str| {
         let learn = base.join("learn");
-        let spec = format!("web=1; log=0; learn_dir={}; model=big={}{extra}", learn.display(), big.display());
+        let spec = format!(
+            "web=1; log=0; prompt_cache=none; learn_dir={}; model=big={}{extra}",
+            learn.display(),
+            big.display()
+        );
         Api::new(ServerOptions::from_pairs(&spec).unwrap()).unwrap()
     };
     let call = |api: &std::sync::Arc<Api>, path: &str, body: Option<Value>| -> (u16, Value) {
@@ -311,7 +319,14 @@ fn context_cap_profiles_and_plugin(base: &std::path::Path, dir: &std::path::Path
     assert_eq!(v["changed"], true, "{v}");
     assert!(!plugin.exists());
     // A server that does not serve profiles does not write one.
-    let off = Api::new(ServerOptions::from_pairs(&format!("web=1; log=0; learn_dir=none; model=big={}", big.display())).unwrap()).unwrap();
+    let off = Api::new(
+        ServerOptions::from_pairs(&format!(
+            "web=1; log=0; prompt_cache=none; learn_dir=none; model=big={}",
+            big.display()
+        ))
+        .unwrap(),
+    )
+    .unwrap();
     let (st, v) = call(&off, "/api/web/opencode/add", Some(json!({"model": "big", "profile": "repo"})));
     assert_eq!((st, v["error"]["code"].as_str()), (409, Some("profiles_off")), "{v}");
     assert_eq!(limit(&off).2["profiles"], false);

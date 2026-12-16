@@ -2755,6 +2755,10 @@ impl CudaBackend {
         let dir = match std::env::var("OXINFER_KERNEL_CACHE") {
             Ok(v) if v == "0" => None,
             Ok(v) => Some(std::path::PathBuf::from(v)),
+            // (The library's own tests: a directory of theirs, not the user's.)
+            #[cfg(test)]
+            Err(_) => Some(crate::snapshot::test_kernel_dir()),
+            #[cfg(not(test))]
             Err(_) => std::env::var("HOME")
                 .ok()
                 .map(|h| std::path::Path::new(&h).join(".cache").join("oxinfer").join("kernels")),

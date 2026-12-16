@@ -52,6 +52,7 @@ fn serve(tune: impl FnOnce(&mut ServerOptions)) -> http::Running {
     o.set("listen", "127.0.0.1:0").unwrap();
     o.set("log", "0").unwrap();
     o.set("learn_dir", "none").unwrap();
+    o.set("prompt_cache", "none").unwrap();
     o.set("update_check", "0").unwrap();
     tune(&mut o);
     http::start(Api::new(o).unwrap()).unwrap()

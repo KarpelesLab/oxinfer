@@ -44,6 +44,10 @@ fn node_at(listen: &str, opts: &str) -> Node {
     if !opts.contains("learn_dir") {
         o.set("learn_dir", "none").unwrap();
     }
+    // (No snapshots in the user's prompt cache.)
+    if !opts.contains("prompt_cache") {
+        o.set("prompt_cache", "none").unwrap();
+    }
     let api = Api::new(o).unwrap();
     let http = http::start(api.clone()).unwrap();
     Node { api, http: Some(http) }

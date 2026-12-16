@@ -140,6 +140,7 @@ fn speculative_greedy_is_plain_greedy() {
     let n = 64;
     let mut plain = EngineOptions::default();
     plain.set("device", "cuda").unwrap();
+    plain.set("prompt_cache", "none").unwrap();
     plain.set("draft", "none").unwrap();
     plain.set("lookup", "0").unwrap();
     let want = greedy(&plain, prompt, n);

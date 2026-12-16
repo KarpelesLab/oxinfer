@@ -565,8 +565,21 @@ pub(crate) fn read_kv(r: &mut SnapReader, name: &str, c: &mut crate::model::Laye
 
 /// The default prompt-cache directory: `prompt-cache` beside the download cache
 /// (`~/.cache/oxinfer/prompt-cache`, or the `$OXINFER_CACHE` directory's parent; on iOS in the
-/// app's Library/Caches).
+/// app's Library/Caches). In the library's own tests a directory of the test process
+/// ([`test_dir`]): they never write to the user's.
 pub fn default_dir() -> PathBuf {
+    user_dir()
+}
+
+/// [`default_dir`] in the library's tests.
+#[cfg(test)]
+fn user_dir() -> PathBuf {
+    test_dir().join("prompt-cache")
+}
+
+/// [`default_dir`] outside the library's tests.
+#[cfg(not(test))]
+fn user_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("OXINFER_PROMPT_CACHE") {
         return PathBuf::from(p);
     }
@@ -583,6 +596,40 @@ pub fn default_dir() -> PathBuf {
         return home.join("Library").join("Caches").join("oxinfer").join("prompt-cache");
     }
     home.join(".cache").join("oxinfer").join("prompt-cache")
+}
+
+/// Where the library's tests keep what an engine or a server stores by default: a directory
+/// of the test process under the temporary directory (`$TMPDIR`), removed when the process
+/// exits. The prompt cache is `prompt-cache` in it, and the directories found beside the
+/// prompt cache (keys, certificates, the cluster's state) are beside it there too; the
+/// compiled kernels are not (see `test_kernel_dir`).
+#[cfg(test)]
+pub(crate) fn test_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("oxinfer-test-{}", std::process::id()));
+        #[cfg(unix)]
+        {
+            extern "C" fn remove() {
+                let _ = std::fs::remove_dir_all(test_dir());
+            }
+            unsafe extern "C" {
+                fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+            }
+            // SAFETY: `remove` is a plain function that lives as long as the process.
+            unsafe { atexit(remove) };
+        }
+        dir
+    })
+    .clone()
+}
+
+/// Where the library's tests keep the kernel modules a device compiles (`cuda`'s
+/// `cached_module`): `oxinfer-test-kernels` under the temporary directory, kept from one run
+/// to the next (a module takes seconds to compile) and never the user's.
+#[cfg(test)]
+pub(crate) fn test_kernel_dir() -> PathBuf {
+    std::env::temp_dir().join("oxinfer-test-kernels")
 }
 
 /// Native chat engines use disk snapshots by default. A browser has no native cache directory.

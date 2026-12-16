@@ -42,6 +42,7 @@ fn sessions_share_the_places_a_device_has() {
     tiny::write_tiny_metal_wide(&dir, 6).unwrap();
     let mut o = EngineOptions::default();
     o.set("device", "cuda").unwrap();
+    o.set("prompt_cache", "none").unwrap();
     let load = || {
         let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
         e.config_mut().max_tokens = 12;
