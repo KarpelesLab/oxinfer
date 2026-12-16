@@ -3968,16 +3968,9 @@ __device__ __forceinline__ u64 ring_row(int p, u32 k, u32 ring) { return (u64)((
 
 // Decode (a few tokens): a thread per channel walking the tokens, the last k - 1 inputs in
 // registers.
-extern "C" __global__ void sconv(ConvJobs P) {
-    const ConvJob& J = P.j[blockIdx.y];
-    float* x = J.x;
-    float* hist = J.hist;
-    const float* taps = J.taps;
-    const float* dyn = J.dyn;
-    u32 ch = P.ch, k = P.k, t = P.t, groups = P.groups;
-    int pos = P.info[0];
+__device__ __forceinline__ void sconv_one(const ConvJobs& P, float* x, float* hist, const float* taps, const float* dyn, u32 t, int pos, u32 c) {
+    u32 ch = P.ch, k = P.k, groups = P.groups;
     float norm = P.norm;
-    u32 c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
     float win[8];
     for (u32 i = 0; i + 1 < k; i++) win[i] = hist[ring_row(pos - (int)(k - 1) + (int)i, k, P.ring) * ch + c];
@@ -3994,6 +3987,33 @@ extern "C" __global__ void sconv(ConvJobs P) {
         for (u32 i = 0; i + 2 < k; i++) win[i] = win[i + 1];
         if (k > 1) win[k - 2] = cur;
     }
+}
+extern "C" __global__ void sconv(ConvJobs P) {
+    const ConvJob& J = P.j[blockIdx.y];
+    sconv_one(P, J.x, J.hist, J.taps, J.dyn, P.t, P.info[0], blockIdx.x * blockDim.x + threadIdx.x);
+}
+
+// A session's state for one layer application, as the launches of a pass of rows (one token of
+// each of several sessions) find it: entry [row] of a table, where the one-token launches take
+// the session's buffers as arguments. `sconv_r`, `kv_store_r` and `attnr_*` take every row's
+// state in one launch, each row computed as its one-token launch computes it; a row's position
+// is `info[4 row]`.
+struct RowSt {
+    void* kc;
+    void* vc;
+    float* ks;
+    float* vs;
+    float* hist[4];
+    u32 cap, _p;
+};
+// `sconv` of one token for each row (grid z): job j's `hist` holds the index of its ring in a
+// row's state, its `x` and `dyn` the first row's (rows `xs` and `ds` floats apart).
+extern "C" __global__ void sconv_r(ConvJobs P, const RowSt* tab, u32 xs0, u32 xs1, u32 ds0, u32 ds1) {
+    u32 jb = blockIdx.y, row = blockIdx.z;
+    const ConvJob& J = P.j[jb];
+    u32 xs = jb ? xs1 : xs0, ds = jb ? ds1 : ds0;
+    sconv_one(P, J.x + (u64)row * xs, tab[row].hist[(u64)J.hist], J.taps, J.dyn ? J.dyn + (u64)row * ds : nullptr, 1, P.info[4 * row],
+              blockIdx.x * blockDim.x + threadIdx.x);
 }
 
 // Prefill convolutions, a thread per (channel, token), out of place into y; `sconv_hist` then
@@ -4046,6 +4066,8 @@ struct VecJobs {
     double floor_;
     float eps;
     u32 n;
+    // 1: the tokens are rows of a pass of rows, token i at position info[4 i].
+    u32 rows, _p;
 };
 extern "C" __global__ void vec_post(VecJobs P) {
     u32 jb = 0;
@@ -4070,7 +4092,7 @@ extern "C" __global__ void vec_post(VecJobs P) {
         f = J.clip / (sqrtf(ss) + 1e-6f);
         if (f >= 1.f) f = 1.f;
         if (J.alpha > 0.0) {
-            double nn = (double)(P.info[0] + tok + 1) / P.floor_;
+            double nn = (double)(P.rows ? (u32)P.info[4 * tok] + 1 : P.info[0] + tok + 1) / P.floor_;
             if (nn < 1.0) nn = 1.0;
             f *= (float)(1.0 + J.alpha * log(nn));
         }
@@ -4083,21 +4105,14 @@ extern "C" __global__ void vec_post(VecJobs P) {
 
 // Appends t rows of keys and values ([t][kw]) to a cache at rows (pos % cap). Formats: 0 f32,
 // 1 f16, 2 int8 with an f32 scale per 32 (amax / 127, rounded half away from zero).
-extern "C" __global__ void kv_store(const float* k, const float* v, void* kc, void* vc, float* ksc, float* vsc, u32 kw, u32 t, u32 cap, u32 fmt,
-                                    const int* info) {
-    u32 i = blockIdx.x * blockDim.x + threadIdx.x; // a group of 32 values
+__device__ __forceinline__ void kv_put(const float* src, void* c, float* sc, u64 row, u32 kw, u32 gi, u32 fmt) {
     u32 groups = kw / 32;
-    if (i >= 2 * t * groups) return;
-    u32 which = i / (t * groups), rem = i % (t * groups);
-    u32 tok = rem / groups, gi = rem % groups;
-    const float* src = (which ? v : k) + (u64)tok * kw + 32 * gi;
-    u64 row = (u64)((info[0] + tok) % cap);
     u64 at = row * kw + 32 * gi;
     if (fmt == 0) {
-        float* d = (float*)(which ? vc : kc) + at;
+        float* d = (float*)c + at;
         for (int j = 0; j < 32; j++) d[j] = src[j];
     } else if (fmt == 1) {
-        u16* d = (u16*)(which ? vc : kc) + at;
+        u16* d = (u16*)c + at;
         for (int j = 0; j < 32; j++) {
             u16 hb;
             asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hb) : "f"(src[j]));
@@ -4107,10 +4122,33 @@ extern "C" __global__ void kv_store(const float* k, const float* v, void* kc, vo
         float amax = 0.f;
         for (int j = 0; j < 32; j++) amax = fmaxf(amax, fabsf(src[j]));
         float dd = amax / 127.f, inv = dd > 0.f ? 1.f / dd : 0.f;
-        signed char* d = (signed char*)(which ? vc : kc) + at;
+        signed char* d = (signed char*)c + at;
         for (int j = 0; j < 32; j++) d[j] = (signed char)roundf(src[j] * inv);
-        (which ? vsc : ksc)[row * groups + gi] = dd;
+        sc[row * groups + gi] = dd;
     }
+}
+extern "C" __global__ void kv_store(const float* k, const float* v, void* kc, void* vc, float* ksc, float* vsc, u32 kw, u32 t, u32 cap, u32 fmt,
+                                    const int* info) {
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x; // a group of 32 values
+    u32 groups = kw / 32;
+    if (i >= 2 * t * groups) return;
+    u32 which = i / (t * groups), rem = i % (t * groups);
+    u32 tok = rem / groups, gi = rem % groups;
+    const float* src = (which ? v : k) + (u64)tok * kw + 32 * gi;
+    u64 row = (u64)((info[0] + tok) % cap);
+    kv_put(src, which ? vc : kc, which ? vsc : ksc, row, kw, gi, fmt);
+}
+// `kv_store` of one token for each of `t` rows, each into its own session's caches.
+extern "C" __global__ void kv_store_r(const float* k, const float* v, const RowSt* tab, u32 kw, u32 t, u32 fmt, const int* info) {
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 groups = kw / 32;
+    if (i >= 2 * t * groups) return;
+    u32 which = i / (t * groups), rem = i % (t * groups);
+    u32 tok = rem / groups, gi = rem % groups;
+    const float* src = (which ? v : k) + (u64)tok * kw + 32 * gi;
+    const RowSt& R = tab[tok];
+    u64 row = (u64)((u32)info[4 * tok] % R.cap);
+    kv_put(src, which ? R.vc : R.kc, which ? R.vs : R.ks, row, kw, gi, fmt);
 }
 
 template <int F>
@@ -4145,13 +4183,13 @@ struct AttP {
     float scaling;
 };
 
+// (`kc`, `vc`, `ks`, `vs`, `cap`: the caches of the token's session; `pos`: its position.)
 template <int F, int G>
-__device__ __forceinline__ void attn_body(const AttP& p) {
+__device__ __forceinline__ void attn_core(const AttP& p, const void* kc, const void* vc, const float* ks, const float* vs, u32 cap, u32 pos) {
     __shared__ float sm[G][4][130];
     u32 g = blockIdx.x, tok = blockIdx.y, sp = blockIdx.z;
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     u32 kw = p.nkv * 128;
-    u32 pos = (u32)p.info[0] + tok;
     u32 lo = p.window && pos + 1 > p.window ? pos + 1 - p.window : 0, hi = pos + 1;
     u32 n = hi - lo;
     u32 j0 = lo + (u32)((u64)n * sp / p.ns), j1 = lo + (u32)((u64)n * (sp + 1) / p.ns);
@@ -4172,9 +4210,9 @@ __device__ __forceinline__ void attn_body(const AttP& p) {
         acc[h] = make_float4(0.f, 0.f, 0.f, 0.f);
     }
     for (u32 j = j0 + warp; j < j1; j += 4) {
-        u64 row = j % p.cap;
-        float4 kv = kv_load<F>(p.kc, p.ks, row, kw, g * 128 + 4 * lane);
-        float4 vv = kv_load<F>(p.vc, p.vs, row, kw, g * 128 + 4 * lane);
+        u64 row = j % cap;
+        float4 kv = kv_load<F>(kc, ks, row, kw, g * 128 + 4 * lane);
+        float4 vv = kv_load<F>(vc, vs, row, kw, g * 128 + 4 * lane);
         u32 dist = pos - j;
         float rel = lane < p.dr && dist < p.extent ? p.rel[(u64)lane * p.extent + dist] : 0.f;
         float sc[G];
@@ -4238,10 +4276,23 @@ __device__ __forceinline__ void attn_body(const AttP& p) {
         }
     }
 }
+template <int F, int G>
+__device__ __forceinline__ void attn_body(const AttP& p) {
+    attn_core<F, G>(p, p.kc, p.vc, p.ks, p.vs, p.cap, (u32)p.info[0] + blockIdx.y);
+}
+// A pass of rows: grid y the row, its session's caches from `tab`.
+template <int F, int G>
+__device__ __forceinline__ void attnr_body(const AttP& p, const RowSt* tab) {
+    const RowSt& R = tab[blockIdx.y];
+    attn_core<F, G>(p, R.kc, R.vc, R.ks, R.vs, R.cap, (u32)p.info[4 * blockIdx.y]);
+}
 #define ATTN(G)                                                                                     \
     extern "C" __global__ void __launch_bounds__(128) attn_f32_##G(AttP p) { attn_body<0, G>(p); } \
     extern "C" __global__ void __launch_bounds__(128) attn_f16_##G(AttP p) { attn_body<1, G>(p); } \
-    extern "C" __global__ void __launch_bounds__(128) attn_q8_##G(AttP p) { attn_body<2, G>(p); }
+    extern "C" __global__ void __launch_bounds__(128) attn_q8_##G(AttP p) { attn_body<2, G>(p); }  \
+    extern "C" __global__ void __launch_bounds__(128) attnr_f32_##G(AttP p, const RowSt* tab) { attnr_body<0, G>(p, tab); } \
+    extern "C" __global__ void __launch_bounds__(128) attnr_f16_##G(AttP p, const RowSt* tab) { attnr_body<1, G>(p, tab); } \
+    extern "C" __global__ void __launch_bounds__(128) attnr_q8_##G(AttP p, const RowSt* tab) { attnr_body<2, G>(p, tab); }
 ATTN(1)
 ATTN(2)
 ATTN(3)

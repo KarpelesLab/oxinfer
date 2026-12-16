@@ -265,6 +265,9 @@ struct VecJobs {
     floor: f64,
     eps: f32,
     n: u32,
+    /// 1: the tokens are the rows of a pass of rows, token i at position `info[4 i]`.
+    rows: u32,
+    _p: u32,
 }
 
 #[repr(C)]
@@ -287,6 +290,20 @@ struct ConvJobs {
     groups: u32,
     ring: u32,
     norm: f32,
+}
+
+/// A session's state for one layer application as the launches of a pass of rows read it
+/// (`RowSt` in `inkling_cuda.cu`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RowSt {
+    kc: u64,
+    vc: u64,
+    ks: u64,
+    vs: u64,
+    hist: [u64; 4],
+    cap: u32,
+    _p: u32,
 }
 
 #[repr(C)]
@@ -937,6 +954,9 @@ struct Arena {
     info: u64,
     /// The positions of a pass of rows ([`Engine::run_rows`]): an `info` per row.
     infos: u64,
+    /// The sessions' state of a pass of rows, `[slot][MV_T]` [`RowSt`] (the row's session's
+    /// buffers for that layer application), written before the pass.
+    rowtab: u64,
     x: u64,
     pre_x: u64,
     bank_x: u64,
@@ -1121,7 +1141,21 @@ fn lb_groups(nb: usize) -> usize {
     }
 }
 
-const FIXED: [&str; 41] = [
+const FIXED: [&str; 55] = [
+    "sconv_r",
+    "kv_store_r",
+    "attnr_f32_1",
+    "attnr_f16_1",
+    "attnr_q8_1",
+    "attnr_f32_2",
+    "attnr_f16_2",
+    "attnr_q8_2",
+    "attnr_f32_3",
+    "attnr_f16_3",
+    "attnr_q8_3",
+    "attnr_f32_4",
+    "attnr_f16_4",
+    "attnr_q8_4",
     "attnt_f32_1",
     "attnt_f16_1",
     "attnt_q8_1",
@@ -1639,6 +1673,7 @@ impl Engine {
         Arena {
             info: 0,
             infos: 0,
+            rowtab: 0,
             x: 0,
             pre_x: 0,
             bank_x: 0,
@@ -1945,6 +1980,7 @@ impl Engine {
         Some(Arena {
             info: f(4)?,
             infos: f(4 * MV_T)?,
+            rowtab: f(m.cfg.steps().len() * MV_T * std::mem::size_of::<RowSt>() / 4)?,
             x: f(t * h)?,
             pre_x: f(t * h)?,
             bank_x: f(t * h)?,
@@ -2404,6 +2440,40 @@ impl Engine {
         }
     }
 
+    /// One or two convolutions of one token for each of the `t` rows of a pass of rows in one
+    /// launch (`sconv_r`): jobs of (the first row's x, the ring's index in a row's state, taps,
+    /// the first row's per-token taps or 0, the rows' strides of x and of those in floats),
+    /// `tab` the rows' state, `infos` their positions.
+    #[allow(clippy::too_many_arguments)]
+    fn sconvs_r(&self, jobs: &[(u64, usize, u64, u64, usize, usize)], tab: u64, ch: usize, groups: usize, t: usize, norm: f32, infos: u64) {
+        let mut p = ConvJobs {
+            info: infos,
+            ch: ch as u32,
+            k: self.conv_k as u32,
+            t: 1,
+            groups: groups as u32,
+            ring: (self.conv_k - 1 + ROLLBACK) as u32,
+            norm,
+            ..Default::default()
+        };
+        let mut st = [0u32; 4];
+        for (i, &(x, ring, taps, dyn_, xs, ds)) in jobs.iter().enumerate() {
+            p.j[i] = ConvJob {
+                x,
+                hist: ring as u64,
+                taps,
+                dyn_,
+            };
+            (st[i], st[2 + i]) = (xs as u32, ds as u32);
+        }
+        self.go(
+            self.f("sconv_r"),
+            (ceil(ch, 128), jobs.len() as u32, t as u32),
+            128,
+            &mut args![p, tab, st[0], st[1], st[2], st[3]],
+        );
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn vec_post(&self, x: u64, scale: u64, n: usize, nv: usize, stride: usize, t: usize, mode: u32, clip: f32, alpha: f64, info: u64) {
@@ -2413,11 +2483,18 @@ impl Engine {
     /// Up to 4 [`Self::vec_post`]s (x, scale, n, nv, stride, mode, clip, alpha) in one launch.
     #[allow(clippy::type_complexity)]
     fn vec_posts(&self, jobs: &[(u64, u64, usize, usize, usize, u32, f32, f64)], t: usize, info: u64) {
+        self.vec_posts_at(jobs, t, info, false)
+    }
+
+    /// `rows`: the tokens are the rows of a pass of rows (`info`: a position per row).
+    #[allow(clippy::type_complexity)]
+    fn vec_posts_at(&self, jobs: &[(u64, u64, usize, usize, usize, u32, f32, f64)], t: usize, info: u64, rows: bool) {
         let mut p = VecJobs {
             info,
             floor: self.n_floor,
             eps: self.eps,
             n: jobs.len() as u32,
+            rows: rows as u32,
             ..Default::default()
         };
         let mut blocks = 0u32;
@@ -2444,10 +2521,15 @@ impl Engine {
     /// The convolution over a layer's output `x` (`[t, hidden]`) with ring `ring` of the
     /// session's slot, or of each row's in a pass of rows (`slots` as [`Self::attention`]'s).
     #[allow(clippy::too_many_arguments)]
-    fn sconv_rows(&self, ar: &Arena, x: u64, slots: &[(&Slot, u32)], ring: usize, taps: u64, t: usize, norm: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn sconv_rows(&self, ar: &Arena, x: u64, slots: &[(&Slot, u32)], rt: Option<u64>, ring: usize, taps: u64, t: usize, norm: f32) {
         let h = self.h;
         if let [(s, _)] = slots {
             self.sconv(x, s.hist[ring], taps, 0, h, 1, t, norm, ar.info);
+            return;
+        }
+        if let Some(tab) = rt {
+            self.sconvs_r(&[(x, ring, taps, 0, h, 0)], tab, h, 1, t, norm, ar.infos);
             return;
         }
         for (j, (s, _)) in slots.iter().enumerate() {
@@ -2476,6 +2558,7 @@ impl Engine {
         xk: u64,
         xv: u64,
         slots: &[(&Slot, u32)],
+        rt: Option<u64>,
         t: usize,
         lo: &LoraPass,
         ll: &[Vec<DLora>],
@@ -2594,10 +2677,62 @@ impl Engine {
         };
         if slots.len() > 1 {
             // A pass of rows: each row's state ops and attention on its own session, as its
-            // one-token pass launches them; the partial results side by side for one merge.
-            for (j, &(s, fmt)) in slots.iter().enumerate() {
-                let p = state(j, 1, s, fmt, ar.infos + (16 * j) as u64);
-                self.go(self.attn_f(fmt, nh / nkv), (nkv as u32, 1, ns as u32), 128, &mut args![p]);
+            // one-token pass computes them; the partial results side by side for one merge.
+            if let Some(tab) = rt {
+                // Every row's in one launch per op, the rows' state from the table.
+                let fmt = slots[0].1;
+                self.sconvs_r(
+                    &[(ar.k, 0, l.k_taps, dyn_k, kw, nkv * kn), (ar.v, 1, l.v_taps, dyn_v, kw, nkv * kn)],
+                    tab,
+                    kw,
+                    nkv,
+                    t,
+                    norm,
+                    ar.infos,
+                );
+                self.vec_posts_at(
+                    &[
+                        (ar.q, l.q_scale, d, nh, w, 0, self.clip_qk, alpha),
+                        (ar.r, l.r_scale, dr, nh, nh * dr, 0, self.clip_rel, alpha),
+                        (ar.k, 0, d, nkv, kw, 0, self.clip_qk, 0.0),
+                        (ar.v, 0, d, nkv, kw, 1, 0.0, 0.0),
+                    ],
+                    t,
+                    ar.infos,
+                    true,
+                );
+                let groups = (2 * t * kw / 32) as u32;
+                self.go(
+                    self.f("kv_store_r"),
+                    (groups.div_ceil(128), 1, 1),
+                    128,
+                    &mut args![ar.k, ar.v, tab, kw as u32, t as u32, fmt, ar.infos],
+                );
+                let p = AttP {
+                    q: ar.q,
+                    r: ar.r,
+                    rel: l.rel,
+                    part: ar.part,
+                    info: ar.infos,
+                    nh: nh as u32,
+                    nkv: nkv as u32,
+                    dr: dr as u32,
+                    extent: l.extent as u32,
+                    window: l.window as u32,
+                    ns: ns as u32,
+                    qs: w as u32,
+                    rs: (nh * dr) as u32,
+                    scaling: (d as f32).powf(-0.5),
+                    ..Default::default()
+                };
+                let name = format!("attnr_{}_{}", ["f32", "f16", "q8"][fmt as usize], nh / nkv);
+                let f = *self.funcs.iter().find(|(k, _)| **k == name).unwrap().1;
+                self.go(f, (nkv as u32, t as u32, ns as u32), 128, &mut args![p, tab]);
+            } else {
+                for (j, &(s, fmt)) in slots.iter().enumerate() {
+                    let p = state(j, 1, s, fmt, ar.infos + (16 * j) as u64);
+                    self.go(self.attn_f(fmt, nh / nkv), (nkv as u32, 1, ns as u32), 128, &mut args![p]);
+                }
             }
             self.go(
                 self.f("attn_merge"),
@@ -2799,6 +2934,10 @@ impl Engine {
         for (si, step) in steps.iter().enumerate() {
             let l = &self.layers[step.layer];
             let slots: Vec<(&Slot, u32)> = ss.iter().map(|s| (&s.slots[step.slot], s.fmt)).collect();
+            // A pass of rows whose sessions keep their caches in one format: the rows' state
+            // from the table, one launch per op for all of them.
+            let rt = (ss.len() > 1 && row_tables() && ss.iter().all(|s| s.fmt == ss[0].fmt))
+                .then(|| ar.rowtab + (step.slot * MV_T * std::mem::size_of::<RowSt>()) as u64);
             // (A looped layer's updates are those of its weights: the same in every pass.)
             let ll: &[Vec<DLora>] = ls.layers.get(step.layer).map_or(&[], |v| &v[..]);
             let gl = |i: usize| -> &[Vec<DLora>] { ll.get(L_GATES + 3 * i..L_GATES + 3 * i + 3).unwrap_or(&[]) };
@@ -2868,8 +3007,8 @@ impl Engine {
                     ar.xn
                 }
             };
-            self.attention(ar, l, xs[0], xs[1], xs[2], &slots, t, lo, ll);
-            self.sconv_rows(ar, ar.a, &slots, 2, l.attn_taps, t, conv_norm);
+            self.attention(ar, l, xs[0], xs[1], xs[2], &slots, rt, t, lo, ll);
+            self.sconv_rows(ar, ar.a, &slots, rt, 2, l.attn_taps, t, conv_norm);
             if l.boundary {
                 let st = free.pop().expect("inkling cuda: block states");
                 self.rms(ar.x, st, 0, h, MIX_EPS, t);
@@ -2896,7 +3035,7 @@ impl Engine {
                 }
             };
             self.moe(ar, l, hn, ar.o, t);
-            self.sconv_rows(ar, ar.o, &slots, 3, l.mlp_taps, t, conv_norm);
+            self.sconv_rows(ar, ar.o, &slots, rt, 3, l.mlp_taps, t, conv_norm);
             self.go(
                 self.f("add_k"),
                 ((n as u32).div_ceil(256), 1, 1),
@@ -3353,23 +3492,57 @@ impl Engine {
             info[4 * j] = pos as i32;
             xr[j * h..(j + 1) * h].copy_from_slice(&x[i * h..(i + 1) * h]);
         }
+        // The rows' state for the launches that take every row's at once.
+        let n_slots = ss[0].slots.len();
+        debug_assert!(n_slots <= m.cfg.steps().len());
+        let tabled = row_tables() && ss.iter().all(|s| s.fmt == ss[0].fmt);
+        let mut tab = vec![RowSt::default(); if tabled { n_slots * MV_T } else { 0 }];
+        if tabled {
+            for (j, d) in ss.iter().enumerate() {
+                for (si, s) in d.slots.iter().enumerate() {
+                    tab[si * MV_T + j] = RowSt {
+                        kc: s.k,
+                        vc: s.v,
+                        ks: s.ks,
+                        vs: s.vs,
+                        hist: s.hist,
+                        cap: s.cap as u32,
+                        _p: 0,
+                    };
+                }
+            }
+        }
         unsafe {
             self.x
                 .cuMemcpyHtoDAsync_v2(ar.infos, info.as_ptr() as *const c_void, 16 * b, self.stream);
             self.x
                 .cuMemcpyHtoDAsync_v2(ar.x, xr.as_ptr() as *const c_void, b * h * 4, self.stream);
+            if tabled {
+                self.x.cuMemcpyHtoDAsync_v2(
+                    ar.rowtab,
+                    tab.as_ptr() as *const c_void,
+                    std::mem::size_of_val(&tab[..]),
+                    self.stream,
+                );
+            }
         }
         let exec = if graphs() && self.prof.is_none() {
-            let key: Vec<u64> = ss
-                .iter()
-                .flat_map(|d| {
-                    d.slots
-                        .iter()
-                        .flat_map(|s| [s.k, s.v, s.ks, s.vs, s.hist[0], s.hist[1], s.hist[2], s.hist[3], s.cap as u64])
-                        .chain([d.fmt as u64, u64::MAX])
-                })
-                .chain([lo.sig])
-                .collect();
+            // A graph's launches hold what they were recorded with: with the table, the number
+            // of rows and their cache format (any sessions then use it); without, the sessions'
+            // buffers.
+            let key: Vec<u64> = if tabled {
+                vec![b as u64, ss[0].fmt as u64, lo.sig]
+            } else {
+                ss.iter()
+                    .flat_map(|d| {
+                        d.slots
+                            .iter()
+                            .flat_map(|s| [s.k, s.v, s.ks, s.vs, s.hist[0], s.hist[1], s.hist[2], s.hist[3], s.cap as u64])
+                            .chain([d.fmt as u64, u64::MAX])
+                    })
+                    .chain([lo.sig])
+                    .collect()
+            };
             let mut gs = self.row_graphs.lock().unwrap();
             match gs.iter().position(|g| g.key == key) {
                 Some(i) => {
@@ -3523,6 +3696,13 @@ fn runs(a: usize, b: usize, cap: usize) -> Vec<(usize, usize)> {
 fn rows_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_INKLING_ROWS").map_or(true, |v| v != "0"))
+}
+
+/// The ops on the sessions' state of a pass of rows as one launch for all the rows, their
+/// buffers from a table (`OXINFER_INKLING_ROW_TABLES=0`: a launch per row, as before).
+fn row_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_INKLING_ROW_TABLES").map_or(true, |v| v != "0"))
 }
 
 /// Decode steps as CUDA graphs (`OXINFER_INKLING_GRAPH=0`: launched op by op).
