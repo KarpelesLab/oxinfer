@@ -389,7 +389,7 @@ impl Engine {
             Ok(text.clone())
         })?;
         let ids = self.session_ids(&prompt)?;
-        let reply = self.cached_prompt_ids(ids, &feats, Some(messages), true, on_delta);
+        let reply = self.cached_prompt_ids(ids, &feats, Some(messages), on_delta);
         *self.media_texts.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         reply
     }
@@ -454,7 +454,7 @@ impl Engine {
     /// token in `ids`, as with [`Engine::complete_ids`].
     pub fn complete_ids_cached(&mut self, ids: &[u32], on_delta: &mut dyn FnMut(&Delta) -> Flow) -> Result<Reply> {
         self.tok.validate_ids(ids, self.info.vocab_size)?;
-        self.cached_prompt_ids(ids.to_vec(), &[], None, false, on_delta)
+        self.cached_prompt_ids(ids.to_vec(), &[], None, on_delta)
     }
 
     fn cached_prompt(
@@ -465,17 +465,17 @@ impl Engine {
         on_delta: &mut dyn FnMut(&Delta) -> Flow,
     ) -> Result<Reply> {
         let ids = prompt.encode(&self.tok)?;
-        self.cached_prompt_ids(ids, feats, messages, false, on_delta)
+        self.cached_prompt_ids(ids, feats, messages, on_delta)
     }
 
-    /// `session`: the conversation is the engine's own, going on ([`Engine::send`]): what
-    /// follows the whole cache is fed after it, the cache's replies as the model computed them.
+    /// The engine's own conversation going on ([`Engine::send`] with a format that renders
+    /// whole conversations) is a prompt as any other: with `prompt_reuse=exact` it keeps the
+    /// cache up to the previous prompt's cut and reads the last reply again.
     fn cached_prompt_ids(
         &mut self,
         ids: Vec<u32>,
         feats: &[mm::MmFeature],
         messages: Option<&[Message]>,
-        session: bool,
         on_delta: &mut dyn FnMut(&Delta) -> Flow,
     ) -> Result<Reply> {
         if ids.is_empty() {
@@ -561,7 +561,7 @@ impl Engine {
         let mut skip = match self.chat_ids.take() {
             Some(c) if self.context_len() == c.len() => {
                 let n = crate::snapshot::media_agree(self.session_media(), &media.marks, common(&c));
-                if exact && !(session && n == c.len() && n < ids.len()) {
+                if exact {
                     let (passes, keys) = (std::mem::take(&mut self.passes), std::mem::take(&mut self.pass_keys));
                     let at = cuts.kept(self, &ids, &passes, &keys, (n.min(ids.len() - 1), n), &|p| {
                         self.lm.reachable(p) == p

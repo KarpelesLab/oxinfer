@@ -408,17 +408,22 @@ pub struct EngineOptions {
     /// ([`Engine::chat`], [`Engine::complete_cached`]). `Some(true)` or None (the default): the
     /// prompt is read in the passes its own messages give ([`crate::generate::prompt_cuts_at`]:
     /// after the head its conversations share, after each earlier turn's prompt but its last
-    /// token, and before its own last token), and a session's or a stored snapshot's entries are
-    /// kept up to a cut they were read to in those same passes, so a reply is the one a
+    /// token, and before its own last token; between two of those, and all along a raw prompt,
+    /// every prefill chunk, [`crate::generate::pass_ends`]), and a session's or a stored
+    /// snapshot's entries are kept up to the last place they were read to in those same
+    /// passes, every pass before it included, so a reply is the one a
     /// session that never held anything gives (a pass's kernels follow from its length, and a
     /// reply's tokens are computed by the decoding kernels: both are read again). `Some(false)`:
     /// as before, the longest prefix the session or a snapshot shares with the prompt, whatever
     /// computed it, which reads fewer tokens (none of a reply the next turn sends back as the
     /// model wrote it) and leaves a reply to depend on its session's past in rounding. For the
     /// families the engine feeds a prompt in parts (Gemma, Qwen, Llama and the other models on
-    /// the Qwen path, Inkling-2, DeepSeek V4 / V4.1, GLM-5) and a session that goes back to any
-    /// position or to checkpoints; the others (Qwen4's sessions with n-gram and indexer state,
-    /// an MTP head's without recurrent layers) keep what they kept before.
+    /// the Qwen path, Inkling-2, DeepSeek V4 / V4.1, GLM-5, Mistral, LongCat, Ripple, Amazon
+    /// Ergo) and a session that goes back to any position or to checkpoints; the others (Kimi
+    /// and Raon, whose recurrent states go back only inside their last pass; Nemotron, whose
+    /// Mamba states do not go back; Qwen4's sessions with n-gram and indexer state, an MTP
+    /// head's without recurrent layers) keep what they kept before: nothing of another
+    /// prompt, all of their own conversation going on.
     /// Key `prompt_reuse` (`exact` or `any`).
     pub prompt_reuse_exact: Option<bool>,
     /// Qwen4 models: a loop adapter (recurrent depth, see [`crate::qwen4_loop`]): its canonical
@@ -1774,11 +1779,15 @@ impl Lm {
         self.truncate_to(len);
         true
     }
-    /// Whether the cache can be cut back to any earlier position (no recurrent state).
+    /// Whether the cache can be cut back to any earlier position (no recurrent state: Gemma,
+    /// the models on the Qwen path without recurrent layers, Mistral, LongCat, Ripple, Amazon
+    /// Ergo, whose caches are keys and values by position, an indexer's keys and LongCat's
+    /// token history with them).
     fn truncatable(&self) -> bool {
         use crate::snapshot::SessionState;
         match self {
             Lm::Gemma { .. } | Lm::GemmaDspark { .. } => true,
+            Lm::Mistral4 { .. } | Lm::Mistral4Dspark { .. } | Lm::Longcat { .. } | Lm::Ripple { .. } | Lm::Ergo { .. } => true,
             Lm::Qwen { sess, .. } => sess.truncatable(),
             Lm::QwenDspark { dec } => dec.sess.truncatable(),
             _ => false,
@@ -1791,6 +1800,11 @@ impl Lm {
             Lm::Qwen { model, sess } => crate::dspark::Target::truncate(*model, sess, len),
             Lm::QwenDspark { dec } => dec.truncate_to(len),
             Lm::GemmaDspark { dec } => dec.truncate_to(len),
+            Lm::Mistral4 { sess, .. } => sess.truncate(len),
+            Lm::Mistral4Dspark { dec } => dec.truncate_to(len),
+            Lm::Longcat { model, sess } => model.truncate(sess, len),
+            Lm::Ripple { model, sess } => model.truncate(sess, len),
+            Lm::Ergo { model, sess } => model.truncate(sess, len),
             _ => {}
         }
     }
@@ -1809,6 +1823,11 @@ impl Lm {
                 | Lm::Glm5 { .. }
                 | Lm::Inkling2Dspark { .. }
                 | Lm::DeepSeek4Dspark { .. }
+                | Lm::Mistral4 { .. }
+                | Lm::Mistral4Dspark { .. }
+                | Lm::Longcat { .. }
+                | Lm::Ripple { .. }
+                | Lm::Ergo { .. }
         )
     }
     /// The tokens a pass of [`Lm::prefill_only`] reads at most when asked for chunks of
@@ -1827,6 +1846,11 @@ impl Lm {
             Lm::DeepSeek4 { model, .. } => TextLm::prefill_chunk(*model, chunk),
             Lm::DeepSeek4Dspark { dec } => TextLm::prefill_chunk(dec.model(), chunk),
             Lm::Glm5 { model, .. } => TextLm::prefill_chunk(*model, chunk),
+            Lm::Mistral4 { model, .. } => TextLm::prefill_chunk(*model, chunk),
+            Lm::Mistral4Dspark { dec } => TextLm::prefill_chunk(dec.model(), chunk),
+            Lm::Longcat { model, .. } => TextLm::prefill_chunk(*model, chunk),
+            Lm::Ripple { model, .. } => TextLm::prefill_chunk(*model, chunk),
+            Lm::Ergo { model, .. } => TextLm::prefill_chunk(*model, chunk),
             _ => chunk,
         }
     }
@@ -1841,6 +1865,10 @@ impl Lm {
             Lm::Inkling2 { model, .. } => model.mm_runs_whole(),
             Lm::DeepSeek4 { model, .. } => model.mm_runs_whole(),
             Lm::Glm5 { model, .. } => model.mm_runs_whole(),
+            Lm::Mistral4 { model, .. } => model.mm_runs_whole(),
+            Lm::Longcat { model, .. } => model.mm_runs_whole(),
+            Lm::Ripple { model, .. } => model.mm_runs_whole(),
+            Lm::Ergo { model, .. } => model.mm_runs_whole(),
             _ => false,
         }
     }
@@ -1858,6 +1886,11 @@ impl Lm {
             Lm::Glm5 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             Lm::Inkling2Dspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
             Lm::DeepSeek4Dspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
+            Lm::Mistral4 { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
+            Lm::Mistral4Dspark { dec } => drop(dec.prefill_mm(ids, chunk, over)),
+            Lm::Longcat { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
+            Lm::Ripple { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
+            Lm::Ergo { model, sess } => drop(generate::prefill(*model, sess, ids, chunk, over)),
             _ => bail!("not supported for this model family"),
         }
         Ok(())
@@ -4595,12 +4628,13 @@ impl Engine {
     /// engine keeps the session's messages and renders the conversation as
     /// [`Engine::chat`] does, so that a session reads as the encoders write it: in thinking
     /// mode without tools the turns before the new message are closed and their reasoning is
-    /// gone ([`ChatConfig::keep_reasoning`] keeps it). What the cache holds is reused as far
-    /// as the two agree: all of it when the conversation's text only grows (chat mode, tools,
-    /// `keep_reasoning`: the replies stay as the model wrote them, token for token), else up
-    /// to the end of the previous prompt, where the cache has a checkpoint
-    /// ([`EngineOptions::prompt_checkpoints`]), and the last reply's text is fed again without
-    /// its reasoning. A context that came from elsewhere (a restored snapshot,
+    /// gone ([`ChatConfig::keep_reasoning`] keeps it). What the cache holds is reused as a
+    /// prompt of [`Engine::chat`] reuses it: up to the end of the previous prompt, where the
+    /// cache has a checkpoint ([`EngineOptions::prompt_checkpoints`]), and the last reply is
+    /// read again (as the model wrote it when the conversation's text only grows: chat mode,
+    /// tools, `keep_reasoning`; else its text without its reasoning), so the reply is the one
+    /// of an engine that reads the conversation first. With `prompt_reuse=any` all of the
+    /// cache is kept when the conversation's text only grows. A context that came from elsewhere (a restored snapshot,
     /// [`Engine::complete`]) is continued as it is: the turn is appended to it as the encoders
     /// write a message after a context, with [`ChatConfig::task`], and with
     /// [`ChatConfig::latest_reminder`] before the first message appended to such a context.
@@ -7256,22 +7290,57 @@ mod tests {
             assert!(k2.stats.cached_tokens + 1 >= first.len(), "v41 {v41}");
 
             // Chat mode with a reply held to a schema (so that its text is its tokens): the
-            // conversation is the cache's and more, and nothing of it is fed again.
-            let mut c = load(false);
-            c.config_mut().response_format = crate::constrain::ResponseFormat::JsonSchema(
+            // conversation is the cache's and more. It is kept up to the first prompt's cut and
+            // the reply is read again (`prompt_reuse=exact`: a session's own conversation is a
+            // prompt as any other), so the second reply has the bits of the conversation sent
+            // whole to an engine that held nothing; with `prompt_reuse=any` nothing of the
+            // cache is fed again.
+            let schema = crate::constrain::ResponseFormat::JsonSchema(
                 serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}),
             );
+            let chat_mode = |reuse: &str| {
+                let mut o = cpu_options();
+                o.set("prompt_reuse", reuse).unwrap();
+                let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                e.config_mut().max_tokens = 12;
+                e.config_mut().think = false;
+                e.config_mut().system = SystemPrompt::Text("Be brief.".into());
+                e.config_mut().logprobs = Some(32);
+                e.config_mut().response_format = schema.clone();
+                e
+            };
+            let mut a = chat_mode("any");
+            a.send("Hi", &mut quiet).unwrap();
+            let held = a.context_len();
+            let a2 = a.send("Bye", &mut quiet).unwrap();
+            assert!(
+                a2.stats.cached_tokens >= held,
+                "v41 {v41}: {} cached of the {held} tokens in the cache",
+                a2.stats.cached_tokens
+            );
+            let mut c = chat_mode("exact");
             let p1 = c.prompt_ids("Hi").unwrap();
             let c1 = c.send("Hi", &mut quiet).unwrap();
             assert!(c1.text.is_ascii() && c1.text.starts_with('{'), "{:?}", c1.text);
             let held = c.context_len();
             assert!(held >= p1.len() + c1.tokens.len() - 1);
             let c2 = c.send("Bye", &mut quiet).unwrap();
+            assert_eq!(c2.stats.cached_tokens, p1.len() - 1, "v41 {v41}: of the {held} tokens in the cache");
+            let sent = vec![Message::user("Hi"), Message::assistant(c1.text.clone()), Message::user("Bye")];
+            let alone = chat_mode("exact").chat(&sent, &mut quiet).unwrap();
+            assert_eq!(alone.stats.cached_tokens, 0);
             assert!(
-                c2.stats.cached_tokens >= held,
-                "v41 {v41}: {} cached of the {held} tokens in the cache",
-                c2.stats.cached_tokens
+                steps(&c2) == steps(&alone),
+                "v41 {v41}: the session's second reply is not the conversation's alone"
             );
+            let c3 = c.send("Again", &mut quiet).unwrap();
+            let mut sent3 = sent.clone();
+            sent3.extend([Message::assistant(c2.text.clone()), Message::user("Again")]);
+            let alone3 = chat_mode("exact").chat(&sent3, &mut quiet).unwrap();
+            assert!(steps(&c3) == steps(&alone3), "v41 {v41}: the session's third reply");
+            let mut c = chat_mode("exact");
+            c.send("Hi", &mut quiet).unwrap();
+            c.send("Bye", &mut quiet).unwrap();
             assert_eq!(c.history[..p1.len()], p1[..]);
             assert_eq!(c.history[p1.len()..p1.len() + c1.tokens.len()], c1.tokens[..], "v41 {v41}");
             let whole = vec![Message::user("Hi"), Message::assistant(c1.text.clone()), Message::user("Bye")];
@@ -8406,13 +8475,15 @@ mod tests {
     /// What is kept: the prompt but its last token for a request sent again, the head the
     /// conversations share for another question, the previous turn's prompt but its last token
     /// for a next turn (the reply is read again: it was computed by the decoding kernels). On a
-    /// tiny dense Qwen3, a tiny Llama (states cut back to any position) and a tiny Qwen3.5
-    /// (recurrent layers: checkpoints).
+    /// tiny dense Qwen3, a tiny Llama, a tiny Ripple (states cut back to any position; Ripple
+    /// for the families off the Qwen path that are read in parts since: Mistral, LongCat,
+    /// Ripple, Amazon Ergo) and a tiny Qwen3.5 (recurrent layers: checkpoints).
     #[test]
     fn a_reply_does_not_depend_on_what_its_session_held() {
-        for name in ["qwen3", "llama", "qwen35"] {
+        for name in ["qwen3", "llama", "qwen35", "ripple"] {
             let dir = std::env::temp_dir().join(format!("oxinfer-reuse-{name}-{}", std::process::id()));
             match name {
+                "ripple" => crate::ripple::tests::write_engine_model(&dir),
                 "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
                 _ => crate::qwen::tiny::write_dense(&dir, name == "llama").unwrap(),
             }

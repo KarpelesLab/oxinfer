@@ -13,8 +13,10 @@
 //! log-probabilities, the largest difference of a log-probability at the first step, and the
 //! prompt's time. Exits with an error when a reply is not the fresh one.
 //!
-//! With the default `prompt_reuse=exact` a raw prompt keeps a session's cache only when it is
-//! the same prompt (all but its last token), and every line has the fresh session's bits;
+//! With the default `prompt_reuse=exact` a raw prompt keeps a session's cache up to the last
+//! prefill chunk the two prompts share from their start (all but its last token when it is the
+//! same prompt; nothing under a chunk: `prefill_chunk=N` sets one), and every line has the
+//! fresh session's bits;
 //! `prompt_reuse=any` keeps the longest shared prefix, as the engine did before, and shows
 //! what the kernels of a device make of a pass of another length (docs/performance.md, "What
 //! a prompt keeps of its session").

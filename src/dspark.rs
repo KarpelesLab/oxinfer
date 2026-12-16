@@ -4399,7 +4399,9 @@ where
         self.marks.clear();
         Ok(())
     }
+}
 
+impl<M: Target> DsparkDecoder<'_, M> {
     /// Cuts the state back to `len` positions (a target without recurrent state).
     pub fn truncate_to(&mut self, len: usize) {
         let n = self.model.session_len(&self.sess);
@@ -4423,9 +4425,7 @@ where
         }
         self.next = None;
     }
-}
 
-impl<M: Target> DsparkDecoder<'_, M> {
     /// Starts a turn decoded without the draft (plain steps on [`Self::sess`] by the caller,
     /// right after [`Self::prefill`]; the server's concurrent requests decode so, in batched
     /// steps, see [`crate::batch`]); [`Self::end_plain_turn`] gives the tokens it ran. The

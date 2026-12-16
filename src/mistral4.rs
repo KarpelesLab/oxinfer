@@ -1311,6 +1311,11 @@ impl SendPtrV {
 
 impl crate::generate::TextLm for Mistral4Model<'_> {
     type Sess = Mistral4Session;
+    /// The session goes back to any position: the engine and the command line's own loop
+    /// read its prompts in the parts between their cuts.
+    fn reads_in_parts(&self, _sess: &Mistral4Session) -> bool {
+        true
+    }
     fn new_session(&self) -> Mistral4Session {
         Mistral4Model::new_session(self)
     }

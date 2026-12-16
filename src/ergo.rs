@@ -747,6 +747,11 @@ impl<'a> ErgoModel<'a> {
 
 impl crate::generate::TextLm for ErgoModel<'_> {
     type Sess = ErgoSession;
+    /// The session goes back to any position: the engine and the command line's own loop
+    /// read its prompts in the parts between their cuts.
+    fn reads_in_parts(&self, _sess: &ErgoSession) -> bool {
+        true
+    }
     fn new_session(&self) -> ErgoSession {
         ErgoModel::new_session(self)
     }
@@ -1143,6 +1148,12 @@ mod tests {
         let again: Vec<f32> = more.iter().flat_map(|&t| m.forward(&mut sess, &[t])).collect();
         let d = diff(&again, &base[v..]);
         assert!(d <= tol, "after a rollback the logits differ by {d}");
+        // (And bit for bit the logits of a session that never ran them: what the engine's
+        // prompt reuse rests on, `prompt_reuse=exact`.)
+        let mut fresh = m.new_session();
+        m.forward(&mut fresh, &ids);
+        let alone: Vec<f32> = more.iter().flat_map(|&t| m.forward(&mut fresh, &[t])).collect();
+        assert!(again == alone, "a session cut back is not a session that never held the rest");
         // The stream entering a layer, as speculative decoding's drafts would read it.
         use crate::dspark::Target as _;
         let (mut sess, mut feats) = (m.new_session(), Vec::new());

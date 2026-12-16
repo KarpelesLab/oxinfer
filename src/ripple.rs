@@ -526,6 +526,11 @@ impl<'a> RippleModel<'a> {
 
 impl crate::generate::TextLm for RippleModel<'_> {
     type Sess = RippleSession;
+    /// The session goes back to any position: the engine and the command line's own loop
+    /// read its prompts in the parts between their cuts.
+    fn reads_in_parts(&self, _sess: &RippleSession) -> bool {
+        true
+    }
     fn new_session(&self) -> RippleSession {
         RippleModel::new_session(self)
     }
@@ -609,7 +614,7 @@ impl crate::intervene::Host for RippleModel<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -648,6 +653,10 @@ mod tests {
 
     /// The config of the tiny model: every feature on, a window short enough to bind.
     fn tiny_config(over: serde_json::Value) -> RippleConfig {
+        RippleConfig::from_json(tiny_json(over)).unwrap()
+    }
+
+    fn tiny_json(over: serde_json::Value) -> serde_json::Value {
         let mut c = serde_json::json!({
             "vocab_size": 48, "hidden_size": 32, "intermediate_size": 96, "num_hidden_layers": 5,
             "num_attention_heads": 6, "num_key_value_heads": 2, "head_dim": 8, "rms_norm_eps": 1e-6,
@@ -657,12 +666,27 @@ mod tests {
         for (k, v) in over.as_object().unwrap() {
             c[k] = v.clone();
         }
-        RippleConfig::from_json(c).unwrap()
+        c
     }
 
     /// Writes a tiny random checkpoint of [`tiny_config`] in Ricursive's naming (float32).
     fn tiny_checkpoint(dir: &std::path::Path) {
-        let c = tiny_config(serde_json::json!({}));
+        tiny_checkpoint_with(dir, serde_json::json!({}))
+    }
+
+    /// The tiny model as a folder the engine loads: its checkpoint with the vocabulary of a
+    /// byte tokenizer (`qwen::tiny`'s), `config.json` and `tokenizer.json`.
+    pub(crate) fn write_engine_model(dir: &std::path::Path) {
+        let over = serde_json::json!({"vocab_size": crate::qwen::tiny::VOCAB, "model_type": "ricursive"});
+        tiny_checkpoint_with(dir, over.clone());
+        std::fs::write(dir.join("config.json"), tiny_json(over).to_string()).unwrap();
+        let tok = crate::inkling::tiny::byte_tokenizer(&crate::qwen::tiny::SPECIAL, crate::qwen::tiny::SPECIAL_BASE);
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+    }
+
+    /// [`tiny_checkpoint`] of the config with `over`.
+    fn tiny_checkpoint_with(dir: &std::path::Path, over: serde_json::Value) {
+        let c = tiny_config(over);
         let (h, v, nh, nkv, hd, inter) = (
             c.hidden_size,
             c.vocab_size,
@@ -771,6 +795,12 @@ mod tests {
         let again: Vec<f32> = more.iter().flat_map(|&t| m.forward(&mut sess, &[t])).collect();
         let d = diff(&again, &base[v..]);
         assert!(d <= tol, "after a rollback the logits differ by {d}");
+        // (And bit for bit the logits of a session that never ran them: what the engine's
+        // prompt reuse rests on, `prompt_reuse=exact`.)
+        let mut fresh = m.new_session();
+        m.forward(&mut fresh, &ids);
+        let alone: Vec<f32> = more.iter().flat_map(|&t| m.forward(&mut fresh, &[t])).collect();
+        assert!(again == alone, "a session cut back is not a session that never held the rest");
         // Each mechanism matters.
         let all_full = serde_json::json!(vec!["full_attention"; 5]);
         for (what, over) in [
