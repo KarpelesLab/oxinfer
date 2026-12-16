@@ -566,7 +566,7 @@ pub(crate) fn read_kv(r: &mut SnapReader, name: &str, c: &mut crate::model::Laye
 /// The default prompt-cache directory: `prompt-cache` beside the download cache
 /// (`~/.cache/oxinfer/prompt-cache`, or the `$OXINFER_CACHE` directory's parent; on iOS in the
 /// app's Library/Caches). In the library's own tests a directory of the test process
-/// ([`test_dir`]): they never write to the user's.
+/// (`test_dir`): they never write to the user's.
 pub fn default_dir() -> PathBuf {
     user_dir()
 }
@@ -627,7 +627,7 @@ pub(crate) fn test_dir() -> PathBuf {
 /// Where the library's tests keep the kernel modules a device compiles (`cuda`'s
 /// `cached_module`): `oxinfer-test-kernels` under the temporary directory, kept from one run
 /// to the next (a module takes seconds to compile) and never the user's.
-#[cfg(test)]
+#[cfg(all(test, feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
 pub(crate) fn test_kernel_dir() -> PathBuf {
     std::env::temp_dir().join("oxinfer-test-kernels")
 }

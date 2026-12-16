@@ -8738,7 +8738,7 @@ mod tests {
                 // (Of the prompt before: the chunks that end before its last token.)
                 // (A session with checkpoints: its prompt's last cut, when a chunk ends there.)
                 let kept = match name {
-                    "qwen35" if held == 0 || (held - 1) % 8 != 0 => 0,
+                    "qwen35" if held == 0 || !(held - 1).is_multiple_of(8) => 0,
                     "qwen35" => held - 1,
                     _ => held.saturating_sub(1) / 8 * 8,
                 };
