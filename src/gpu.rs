@@ -410,6 +410,12 @@ pub trait Backend: Send + Sync {
     ) -> Option<DeviceWeight> {
         None
     }
+    /// The rows per routed expert from which [`Backend::upload_moe_transient`] pays for experts
+    /// stored as `w`: a backend that copies each expert of a pass to the device asks for enough
+    /// rows to cover the copy (0: any pass).
+    fn moe_transient_min_rows(&self, _w: &WeightRef) -> usize {
+        0
+    }
     /// Makes the weights of `groups` (the routed experts of MoE layers) resident ahead of the
     /// [`Backend::upload_moe`] calls that will take them, so the copy runs while the caller
     /// builds the rest (a backend that keeps shared weights; nothing elsewhere).

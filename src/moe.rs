@@ -480,6 +480,9 @@ impl<'a> Experts<'a> {
             let Some((gu, up, down)) = refs(&mut used.iter().copied()) else {
                 return false;
             };
+            if t * self.top_k < be.moe_transient_min_rows(&gu[0]) * used.len() {
+                return false;
+            }
             let Some(dev) = be.upload_moe_transient(&gu, (!up.is_empty()).then_some(&up[..]), &down, h, mi, act) else {
                 return false;
             };

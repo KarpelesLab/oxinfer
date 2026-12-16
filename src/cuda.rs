@@ -1112,6 +1112,13 @@ pub(crate) struct GemmQ {
     pub(crate) seq: u32,
 }
 
+/// Rows per routed expert from which a pass's GGUF experts go to the device
+/// (`Backend::moe_transient_min_rows`).
+const GGUF_MOE_MIN_ROWS: usize = 24;
+
+/// The bound of [`fits_halves`] as a float.
+const HALVES_MAX: f32 = 32768.0;
+
 /// Whether every value is finite and below 32768 in magnitude: what the ggml GEMMs' split into
 /// f16 halves holds (`split_h2` in `inkling_cuda.cu`). Checked across the thread pool.
 fn fits_halves(x: &[f32]) -> bool {
@@ -2259,8 +2266,23 @@ impl CudaBackend {
         if !g_rows.is_multiple_of(TILE) || !h.is_multiple_of(TILE) || !h.is_multiple_of(32) || !mi.is_multiple_of(32) {
             return None;
         }
+        // GGUF experts (a streamed DeepSeek V4 / V4.1 prompt) take the exact ggml GEMM
+        // (`gemm_gg`), which reads its rows as pairs of f16 halves: every projection in a ggml
+        // format, and an activation that bounds the down projection's input (the clamped SiLU:
+        // at most `l * l`), since those rows never pass through the host to be checked.
+        let gguf = |ws: &[WeightRef]| ws.iter().all(|w| matches!(w, WeightRef::Gguf(_)));
+        let all_gguf = gguf(gate_up) && gguf(down) && up.is_none_or(gguf);
+        // Only as the copies of one pass (a streamed checkpoint), which is what was measured: a
+        // resident GGUF model keeps its experts on the CPU.
+        if all_gguf && (resident || !matches!(act, crate::gpu::MoeAct::SiluClamp(l) if l > 0.0 && l * l < HALVES_MAX)) {
+            return None;
+        }
         // One kernel per projection: every expert in the same format.
         let func = |ws: &[WeightRef]| -> Option<*mut c_void> {
+            if all_gguf {
+                // (The kernels are the weights' own, by format: `Wg::of`.)
+                return Some(std::ptr::null_mut());
+            }
             let f = self.gemm_func(&ws[0])?;
             ws.iter().all(|w| self.gemm_func(w) == Some(f)).then_some(f)
         };
@@ -2330,6 +2352,15 @@ impl CudaBackend {
             }
         }
         let split = md.up.is_some();
+        // ggml experts: the rows as pairs of f16 halves (see `moe_state`).
+        if md.gu.iter().any(|w| w.gg.is_some()) && !fits_halves(&x[..t * h]) {
+            return false;
+        }
+        // A projection of one expert over its segment: the weight's ggml GEMM, else `func`.
+        let gemm = |func: *mut c_void, cw: &CudaWeight, x: u64, y: u64, n_out: usize, n_in: usize, len: usize| match Wg::of(cw) {
+            Some((k, w)) => self.gemm_gg(k, w, x, n_in, y, n_out, len, 0),
+            None => self.gemm(func, cw, x, y, n_out, n_in, len),
+        };
         let mut st = self.staging.lock().unwrap();
         let st = &mut *st;
         let ok = self.grow(&mut st.mx, t * h * 4)
@@ -2374,10 +2405,10 @@ impl CudaBackend {
             let xs = st.mxs.0 + (r0 * h * 4) as u64;
             let ok = match &md.up {
                 Some(up) => {
-                    self.gemm(md.funcs[0], &md.gu[e], xs, st.mgu.0 + (r0 * mi * 4) as u64, mi, h, len)
-                        && self.gemm(md.funcs[1], &up[e], xs, st.mgu.0 + ((rows + r0) * mi * 4) as u64, mi, h, len)
+                    gemm(md.funcs[0], &md.gu[e], xs, st.mgu.0 + (r0 * mi * 4) as u64, mi, h, len)
+                        && gemm(md.funcs[1], &up[e], xs, st.mgu.0 + ((rows + r0) * mi * 4) as u64, mi, h, len)
                 }
-                None => self.gemm(md.funcs[0], &md.gu[e], xs, st.mgu.0 + (r0 * 2 * mi * 4) as u64, 2 * mi, h, len),
+                None => gemm(md.funcs[0], &md.gu[e], xs, st.mgu.0 + (r0 * 2 * mi * 4) as u64, 2 * mi, h, len),
             };
             if !ok {
                 return false;
@@ -2413,7 +2444,7 @@ impl CudaBackend {
                 continue;
             }
             let r0 = segs[e];
-            if !self.gemm(
+            if !gemm(
                 md.funcs[2],
                 &md.down[e],
                 st.ma.0 + (r0 * mi * 4) as u64,
@@ -3566,6 +3597,13 @@ impl Backend for CudaBackend {
         self.moe_state(gate_up, up, down, h, mi, act, false)
     }
 
+    /// GGUF experts of a streamed checkpoint are copied to the device for each pass, every expert
+    /// the pass routes to whole: DeepSeek V4.1 UD-IQ1_S on a DGX Spark, 2.9 GB a layer, loses 30%
+    /// of a 519-token prompt (8 rows an expert) and gains 10% of a 2044-token one (32).
+    fn moe_transient_min_rows(&self, w: &WeightRef) -> usize {
+        if matches!(w, WeightRef::Gguf(_)) { GGUF_MOE_MIN_ROWS } else { 0 }
+    }
+
     fn moe(&self, x: &[f32], t: usize, h: usize, mi: usize, routes: &[Vec<(usize, f32)>], dev: &DeviceWeight, y: &mut [f32]) -> bool {
         self.moe_run(x, t, h, mi, routes, dev, y)
     }
@@ -4294,6 +4332,110 @@ mod tests {
             assert!(be.moe(&x, t, h, mi, &routes, &tdev, &mut y2), "moe declined (transient)");
             assert!(y2 == y, "{act:?}: transient experts differ");
             drop(tdev);
+        }
+    }
+
+    /// Routed experts stored as GGUF blocks (a streamed DeepSeek V4 / V4.1 prompt), fused and
+    /// split gate / up, against the definition in f64 over the dequantized rows; an activation
+    /// that does not bound the down projection's input is declined.
+    #[test]
+    fn moe_gguf_experts_match_definition() {
+        use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+        use crate::gpu::MoeAct;
+        let Some(be) = backend() else { return };
+        let (n_exp, h, mi, k, lim) = (5usize, 256usize, 256usize, 2usize, 10f32);
+        let mut seed = 23;
+        for (kind, split) in [
+            (GgmlType::IQ1_S, false),
+            (GgmlType::Q2_K, true),
+            (GgmlType::IQ2_XXS, true),
+            (GgmlType::Q4_K, false),
+        ] {
+            if !gg_supported(kind) {
+                continue;
+            }
+            let mut mat = |n_out: usize, n_in: usize| {
+                let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
+                let m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
+                let mut d = vec![0f32; n_out * n_in];
+                m.dequantize_rows(0, n_out, &mut d);
+                (m, d)
+            };
+            let g_rows = if split { mi } else { 2 * mi };
+            let gs: Vec<_> = (0..n_exp).map(|_| mat(g_rows, h)).collect();
+            let us: Vec<_> = (0..if split { n_exp } else { 0 }).map(|_| mat(mi, h)).collect();
+            let ds: Vec<_> = (0..n_exp).map(|_| mat(h, mi)).collect();
+            let gate_up: Vec<WeightRef> = gs.iter().map(|(m, _)| WeightRef::Gguf(m)).collect();
+            let up: Vec<WeightRef> = us.iter().map(|(m, _)| WeightRef::Gguf(m)).collect();
+            let down: Vec<WeightRef> = ds.iter().map(|(m, _)| WeightRef::Gguf(m)).collect();
+            let upo = split.then_some(&up[..]);
+            assert!(
+                be.upload_moe_transient(&gate_up, upo, &down, h, mi, MoeAct::Silu).is_none(),
+                "{kind}: an unbounded activation was taken"
+            );
+            assert!(
+                be.upload_moe(&gate_up, upo, &down, h, mi, MoeAct::SiluClamp(lim)).is_none(),
+                "{kind}: resident experts were taken"
+            );
+            let Some(dev) = be.upload_moe_transient(&gate_up, upo, &down, h, mi, MoeAct::SiluClamp(lim)) else {
+                // (A format without device kernels on this card.)
+                continue;
+            };
+            // Expert 3 gets no tokens; expert 0 more than one tile.
+            let t = 100;
+            let routes: Vec<Vec<(usize, f32)>> = (0..t)
+                .map(|i| {
+                    let a = if i < 70 { 0 } else { [1, 2, 4][i % 3] };
+                    let b = [1, 2, 4][(i / 3) % 3];
+                    let b = if a == b { [2, 4, 1][(i / 3) % 3] } else { b };
+                    vec![(a, 0.25 + rnd(&mut seed).abs()), (b, 0.1 + rnd(&mut seed).abs())]
+                })
+                .collect();
+            assert_eq!(routes[0].len(), k);
+            // Inputs large enough for the clamp to act on some rows.
+            let x: Vec<f32> = f32s(t * h, &mut seed).iter().map(|v| v * 8.0).collect();
+            let y0 = f32s(t * h, &mut seed);
+            let mut y = y0.clone();
+            assert!(be.moe(&x, t, h, mi, &routes, &dev, &mut y), "{kind}: moe declined");
+            let dot = |m: &[f32], row: usize, n: usize, v: &[f64]| -> f64 { (0..n).map(|c| m[row * n + c] as f64 * v[c]).sum() };
+            let (mut r, mut clamped) = (vec![0f32; t * h], 0usize);
+            for ti in 0..t {
+                let xv: Vec<f64> = x[ti * h..(ti + 1) * h].iter().map(|&v| v as f64).collect();
+                let mut acc: Vec<f64> = y0[ti * h..(ti + 1) * h].iter().map(|&v| v as f64).collect();
+                for &(e, w) in &routes[ti] {
+                    let a: Vec<f64> = (0..mi)
+                        .map(|j| {
+                            let (g, u) = if split {
+                                (dot(&gs[e].1, j, h, &xv), dot(&us[e].1, j, h, &xv))
+                            } else {
+                                (dot(&gs[e].1, j, h, &xv), dot(&gs[e].1, mi + j, h, &xv))
+                            };
+                            let l = lim as f64;
+                            clamped += (g > l || u.abs() > l) as usize;
+                            let g = g.min(l);
+                            g / (1.0 + (-g).exp()) * u.clamp(-l, l)
+                        })
+                        .collect();
+                    for (c, o) in acc.iter_mut().enumerate() {
+                        *o += w as f64 * dot(&ds[e].1, c, mi, &a);
+                    }
+                }
+                for (c, o) in acc.iter().enumerate() {
+                    r[ti * h + c] = *o as f32;
+                }
+            }
+            let e = row_err(&y, &r, h);
+            eprintln!("{kind} split={split}: error {e:.2e}, {clamped} clamped");
+            assert!(e < 1e-3, "{kind}: error {e}");
+            // A row past what the f16 halves hold is declined, with nothing written.
+            let mut big = x.clone();
+            big[5] = 40000.0;
+            let mut y2 = y0.clone();
+            assert!(
+                !be.moe(&big, t, h, mi, &routes, &dev, &mut y2),
+                "{kind}: a row past the halves was taken"
+            );
+            assert!(y2 == y0);
         }
     }
 
