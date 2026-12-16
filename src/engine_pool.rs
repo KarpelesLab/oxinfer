@@ -88,6 +88,33 @@ impl Engine {
         self.lm.cache_bytes().map(|b| b as u64)
     }
 
+    /// Puts the conversation's state on the model's device now, where sessions have buffers of
+    /// their own in a device's memory (Inkling-2 on CUDA): `Some(true)` when it is there,
+    /// `Some(false)` when the device has no room for it, None for the families and devices
+    /// that keep nothing to reserve. In a turn of the model's group ([`crate::batch::enter`]).
+    pub fn claim_device(&mut self) -> Option<bool> {
+        self.lm.claim_device()
+    }
+
+    /// Whether the conversation's state is in a device's own memory now
+    /// ([`Engine::claim_device`]).
+    pub fn on_device(&self) -> bool {
+        self.lm.on_device()
+    }
+
+    /// Whether [`Engine::claim_device`] may have anything to do: this conversation's state is
+    /// not on a device and the model's sessions have buffers in a device's own memory (or its
+    /// device is still to be set up, which the claim does).
+    pub fn claims_device(&self) -> bool {
+        self.lm.claims_device()
+    }
+
+    /// Moves the conversation's state from such a device to the host, where it is kept: its
+    /// next pass copies it to the device again. True when it held any.
+    pub fn release_device(&mut self) -> bool {
+        self.lm.release_device()
+    }
+
     /// Lets go of the conversation's caches (as [`Engine::reset`]) to free their memory, after
     /// storing the conversation in the prompt cache ([`EngineOptions::prompt_cache`]) when one
     /// is set and it is not there yet, so that the next request continuing it restores it from
@@ -136,6 +163,9 @@ struct Slot {
     /// else holds it only looks at the session or tidies it (the idle caches measured, a
     /// pending snapshot written, an arrival comparing the sessions) and lets go by itself.
     running: AtomicBool,
+    /// An arriving request holds `engine` and is finding it a place on the device
+    /// ([`EnginePool::take`]): not yet a request that runs.
+    claiming: AtomicBool,
 }
 
 impl Slot {
@@ -214,6 +244,8 @@ pub struct EnginePool {
     /// The adapters attached since the load, by name.
     adapters: Mutex<Vec<PoolAdapter>>,
     gate: (Mutex<Gate>, Condvar),
+    /// Held while an arrival claims its session's place on the device.
+    claims: Mutex<()>,
 }
 
 /// An idle session's cache ([`EnginePool::idle_caches`]).
@@ -394,12 +426,14 @@ impl EnginePool {
                     bytes: AtomicU64::new(0),
                     adapter: Mutex::new(String::new()),
                     running: AtomicBool::new(false),
+                    claiming: AtomicBool::new(false),
                 })
                 .collect(),
             group,
             budget: AtomicU64::new(u64::MAX),
             adapters: Mutex::new(Vec::new()),
             gate: (Mutex::new(Gate::default()), Condvar::new()),
+            claims: Mutex::new(()),
         }
     }
 
@@ -783,10 +817,68 @@ impl EnginePool {
             s.running.store(true, Ordering::Release);
             Some((i, g))
         })?;
+        // A session whose state lives in a device's own memory takes its place there now
+        // ([`Engine::claim_device`]). When the device has no room, the idle sessions' states
+        // leave it for the host, the least recently used first; and when that is not enough
+        // while other requests run, this one waits for one of them, as it does when every
+        // session is busy. (Without that the session ran on the CPU, for good, and every step
+        // batched with it went at its pace: 8 requests of Inkling-2 Mini on a 16 GB card, 2.5
+        // tok/s each.) One arrival at a time, so that two of them do not wait for each other.
+        // The device's work for it (buffers made, an idle session's copied down) is a job of
+        // the model like a request's: in a turn of the group, which a reply decoding alone in
+        // chained passes gives up when another request comes.
+        if engine.claims_device() {
+            let slot = &self.slots[index];
+            slot.claiming.store(true, Ordering::Release);
+            let wait = {
+                let _one = lock(&self.claims);
+                let _turn = crate::batch::enter(&self.group);
+                engine.claim_device() == Some(false)
+                    && !self.make_room(index, &mut engine)
+                    && self
+                        .slots
+                        .iter()
+                        .any(|s| s.running.load(Ordering::Acquire) && !s.claiming.load(Ordering::Acquire))
+            };
+            if wait {
+                slot.running.store(false, Ordering::Release);
+            }
+            slot.claiming.store(false, Ordering::Release);
+            if wait {
+                return None;
+            }
+        }
         if let Err(e) = engine.set_adapter_tag(&tag) {
             eprintln!("[prompt cache: {e:#}]");
         }
         Some((index, engine, adapter))
+    }
+
+    /// Idle sessions other than `keep` move their device state to the host
+    /// ([`Engine::release_device`]), the least recently used first, until `engine`'s session
+    /// has its place on the device ([`Engine::claim_device`]); false when it still has none.
+    fn make_room(&self, keep: usize, engine: &mut Engine) -> bool {
+        let mut order: Vec<(u64, usize)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != keep)
+            .map(|(i, s)| (s.used.load(Ordering::Relaxed), i))
+            .collect();
+        order.sort_unstable();
+        for (_, i) in order {
+            let s = &self.slots[i];
+            let Ok(mut e) = s.engine.try_lock() else { continue };
+            if !e.release_device() {
+                continue;
+            }
+            s.bytes.store(e.cache_bytes().unwrap_or(0), Ordering::Relaxed);
+            drop(e);
+            if engine.claim_device() != Some(false) {
+                return true;
+            }
+        }
+        false
     }
 
     /// [`EnginePool::try_acquire`], waiting for a session to be free; `wait` is called about

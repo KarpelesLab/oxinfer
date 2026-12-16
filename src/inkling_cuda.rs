@@ -495,6 +495,10 @@ pub(super) struct DevSess {
     graphs: Vec<PassGraph>,
     /// The engine whose buffers a graph uses.
     engine: usize,
+    /// Its buffers are the size a session starts with ([`Engine::new_sess`] at position 0).
+    fresh: bool,
+    /// The stream of the engine that made it (its passes' stream).
+    stream: F,
 }
 /// A captured pass of rows ([`Engine::run_rows`]): the device buffers and capacities of its
 /// sessions' slots in row order (what the graph's launches hold), and the graph.
@@ -543,8 +547,14 @@ impl DevSess {
     }
 }
 
+/// The device sessions alive (`OXINFER_INKLING_SESS_MAX`).
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for DevSess {
     fn drop(&mut self) {
+        // (Sessions kept on the host for want of device memory may try the device again.)
+        crate::inkling::DEV_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         if !self.bind() {
             return;
         }
@@ -593,6 +603,7 @@ impl DevSession for DevSess {
             })
             .collect();
         unsafe { self.x.cuStreamSynchronize(std::ptr::null_mut()) };
+        LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::new(DevSess {
             x: self.x.clone(),
             ctx: self.ctx,
@@ -600,7 +611,34 @@ impl DevSession for DevSess {
             fmt: self.fmt,
             graphs: Vec::new(),
             engine: self.engine,
+            fresh: self.fresh,
+            stream: self.stream,
         })
+    }
+    /// The buffers zeroed, as [`Engine::new_sess`] leaves them (the caches and the rings are by
+    /// position, so the captured passes stay good).
+    fn reset(&mut self) -> bool {
+        if !self.fresh || !self.bind() {
+            return false;
+        }
+        let el = match self.fmt {
+            0 => 4,
+            1 => 2,
+            _ => 1,
+        };
+        // On the passes' stream, before the session's next pass there: nothing is waited for
+        // (another request's passes may be queued on it).
+        let mut rc = 0;
+        for s in &self.slots {
+            let n = s.cap * s.kw;
+            let bufs = [(s.k, n * el), (s.v, n * el), (s.ks, n / 32 * 4), (s.vs, n / 32 * 4)];
+            for (p, bytes) in bufs.into_iter().chain((0..4).map(|i| (s.hist[i], s.hist_len[i] * 4))) {
+                if p != 0 {
+                    rc |= unsafe { self.x.cuMemsetD8Async(p, 0, bytes.max(256), self.stream) };
+                }
+            }
+        }
+        rc == 0
     }
     fn bytes(&self) -> usize {
         self.slots.iter().map(|s| self.bytes_of(s)).sum()
@@ -3154,6 +3192,16 @@ impl Engine {
         for s in c.steps() {
             slot_layer[s.slot] = s.layer;
         }
+        // Tests: `OXINFER_INKLING_SESS_MAX=N`, at most N sessions on the device at a time (a
+        // card with room for N).
+        static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if MAX
+            .get_or_init(|| std::env::var("OXINFER_INKLING_SESS_MAX").ok().and_then(|v| v.parse().ok()))
+            .is_some_and(|n| LIVE.load(std::sync::atomic::Ordering::Relaxed) >= n)
+        {
+            return None;
+        }
+        LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut sess = DevSess {
             x: self.x.clone(),
             ctx: self.ctx,
@@ -3161,6 +3209,8 @@ impl Engine {
             fmt,
             graphs: Vec::new(),
             engine: self as *const Engine as usize,
+            fresh: pos <= 4096,
+            stream: self.stream,
         };
         for &li in &slot_layer {
             let l = &self.layers[li];
@@ -3272,6 +3322,7 @@ impl Engine {
             }
             sl.cap = cap;
         }
+        s.fresh = false;
         s.drop_graph();
         true
     }
@@ -3803,8 +3854,10 @@ impl DevEngine for Engine {
             return false;
         }
         let Some(hs) = self.run_pass(m, sess, x, t, capture, feats) else {
-            // The device cannot hold this session: it stays on the host from now on.
+            // The device cannot hold this session: it stays on the host until a session
+            // leaves the device ([`crate::inkling::DEV_FREED`]).
             sess.dev_off = true;
+            sess.dev_off_at = crate::inkling::DEV_FREED.load(std::sync::atomic::Ordering::Relaxed);
             return false;
         };
         if let Some((l, rows)) = want.logits {
@@ -3844,6 +3897,23 @@ impl DevEngine for Engine {
         assert!(unsafe { self.x.cuCtxSetCurrent(self.ctx) } == 0, "inkling cuda: context");
         let ds = d.0.as_any().downcast_mut::<DevSess>().unwrap();
         self.download_sess(m, ds, sess);
+    }
+    fn places(&self) -> bool {
+        true
+    }
+    fn claim(&self, m: &Inkling2Model, sess: &mut Inkling2Session) -> Option<bool> {
+        if sess.dev.is_some() {
+            return Some(true);
+        }
+        if unsafe { self.x.cuCtxSetCurrent(self.ctx) } != 0 {
+            return None;
+        }
+        let Some(ds) = self.upload_sess(m, sess, CHUNK) else {
+            return Some(false);
+        };
+        sess.dev = Some(DevBox(Box::new(ds)));
+        sess.dev_off = false;
+        Some(true)
     }
 }
 

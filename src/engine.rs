@@ -1839,6 +1839,45 @@ impl Lm {
             _ => return None,
         })
     }
+    /// [`Engine::on_device`].
+    fn on_device(&self) -> bool {
+        match self {
+            Lm::Inkling2 { sess, .. } => sess.on_device(),
+            Lm::Inkling2Dspark { dec } => dec.sess.on_device(),
+            _ => false,
+        }
+    }
+    /// [`Engine::claims_device`].
+    fn claims_device(&self) -> bool {
+        match self {
+            Lm::Inkling2 { model, sess } => model.claims_device(sess),
+            Lm::Inkling2Dspark { dec } => dec.model().claims_device(&dec.sess),
+            _ => false,
+        }
+    }
+    /// [`Engine::claim_device`].
+    fn claim_device(&mut self) -> Option<bool> {
+        match self {
+            Lm::Inkling2 { model, sess } => model.claim_device(sess),
+            Lm::Inkling2Dspark { dec } => {
+                let m = dec.model();
+                m.claim_device(&mut dec.sess)
+            }
+            _ => None,
+        }
+    }
+    /// Moves the session's device state to the host (the conversation is kept and goes back to
+    /// the device at its next pass); true when it held any.
+    fn release_device(&mut self) -> bool {
+        match self {
+            Lm::Inkling2 { model, sess } => model.release_device(sess),
+            Lm::Inkling2Dspark { dec } => {
+                let m = dec.model();
+                m.release_device(&mut dec.sess)
+            }
+            _ => false,
+        }
+    }
     fn reset(&mut self) {
         match self {
             Lm::Gemma { model, sess, .. } => *sess = model.new_session(),
@@ -1862,7 +1901,12 @@ impl Lm {
             Lm::Kimi { model, sess } => *sess = model.new_session(),
             Lm::Ergo { model, sess } => *sess = model.new_session(),
             Lm::Nemotron { model, sess } => *sess = model.new_session(),
-            Lm::Inkling2 { model, sess } => *sess = model.new_session(),
+            Lm::Inkling2 { model, sess } => {
+                // (Its place on the device stays its own: `EnginePool::take`.)
+                let dev = sess.fresh_device();
+                *sess = model.new_session();
+                sess.dev = dev;
+            }
             Lm::UnlimitedOcr { sess, .. } => sess.clear(),
             Lm::Ripple { model, sess } => *sess = model.new_session(),
             Lm::Raon { model, sess } => *sess = model.new_session(),
@@ -1875,8 +1919,10 @@ impl Lm {
             Lm::Inkling2Dspark { dec } => {
                 let opts = dec.opts.clone();
                 let lk = reset_lookup(dec.lookup.take());
+                let dev = dec.sess.fresh_device();
                 **dec = DsparkDecoder::new(dec.model(), dec.draft(), opts);
                 dec.lookup = lk;
+                dec.sess.dev = dev;
             }
             Lm::QwenDspark { dec } => {
                 let opts = dec.opts.clone();

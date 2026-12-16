@@ -1132,6 +1132,16 @@ pub(crate) trait DevEngine: Send + Sync {
     fn head(&self, m: &Inkling2Model, hidden: &[f32], t: usize, cap: bool) -> Option<Vec<f32>>;
     /// Moves the device state of `sess`, if any, back into its host caches.
     fn to_host(&self, m: &Inkling2Model, sess: &mut Inkling2Session);
+    /// Whether sessions have buffers of their own in the device's memory ([`Self::claim`]).
+    fn places(&self) -> bool {
+        false
+    }
+    /// Puts the state of `sess` on the device now, where sessions have buffers of their own in
+    /// the device's memory (CUDA): `Some(true)` when it is there, `Some(false)` when the device
+    /// has no room for it; None where a session reserves nothing.
+    fn claim(&self, _m: &Inkling2Model, _sess: &mut Inkling2Session) -> Option<bool> {
+        None
+    }
     /// The set of adapters attached to the model's weights changed (attached, replaced or
     /// retired; no pass is running): true when the engine reads them again from the model at its
     /// next pass and stays the model's, false when it has to be built again for them.
@@ -1242,6 +1252,11 @@ pub(crate) type ChainEnd = (usize, usize, Option<(u32, bool)>);
 /// A session's state on a device ([`DevEngine`]).
 pub(crate) trait DevSession: Send + Sync {
     fn clone_box(&self) -> Box<dyn DevSession>;
+    /// Makes it the state of a session that has just started, in the buffers it has (true), where
+    /// they are a device's own memory and a new session's size; false: it is to be dropped.
+    fn reset(&mut self) -> bool {
+        false
+    }
     /// Bytes of its attention caches.
     fn bytes(&self) -> usize;
     #[cfg_attr(
@@ -1310,6 +1325,11 @@ impl Checkpoint {
     }
 }
 
+/// Counts the device sessions dropped (their memory is the device's again): a session kept on
+/// the host for want of device memory ([`Inkling2Session::dev_off`]) tries the device again
+/// once it has changed.
+pub(crate) static DEV_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// See [`DevSession`]: authoritative while set (the host caches are then stale).
 pub(crate) struct DevBox(pub(crate) Box<dyn DevSession>);
 
@@ -1375,8 +1395,10 @@ pub struct Inkling2Session {
     pub iv: crate::intervene::State,
     /// The state on the device, when the model runs there.
     pub(crate) dev: Option<DevBox>,
-    /// The device could not hold this session's caches: it runs on the host from then on.
+    /// The device could not hold this session's caches: it runs on the host until a session
+    /// has left the device since ([`DEV_FREED`] is no longer `dev_off_at`).
     pub(crate) dev_off: bool,
+    pub(crate) dev_off_at: u64,
     /// Checkpoints of earlier positions, lowest first ([`Inkling2Model::checkpoint`]; shared by
     /// the session's copies).
     pub(crate) checkpoints: Vec<std::sync::Arc<Checkpoint>>,
@@ -1397,6 +1419,15 @@ pub(crate) struct DevWant<'w> {
 }
 
 impl Inkling2Session {
+    /// For a session that starts over ([`Inkling2Model::new_session`] in its place): its device
+    /// state as a new session's, in the same buffers ([`DevSession::reset`]), so that the place
+    /// it has in the device's memory is not another session's between the two; None when it
+    /// has none or the device makes them anew.
+    pub(crate) fn fresh_device(&mut self) -> Option<DevBox> {
+        let mut d = self.dev.take()?;
+        d.0.reset().then_some(d)
+    }
+
     /// Whether the session's state is on the accelerator: its last pass ran there.
     pub fn on_device(&self) -> bool {
         self.dev.is_some()
@@ -2226,6 +2257,7 @@ impl<'a> Inkling2Model<'a> {
             iv: Default::default(),
             dev: None,
             dev_off: false,
+            dev_off_at: 0,
             checkpoints: Vec::new(),
             floor: 0,
         }
@@ -2388,6 +2420,11 @@ impl<'a> Inkling2Model<'a> {
     /// session then has its state on the host).
     fn run_device(&self, sess: &mut Inkling2Session, tokens: &[u32], mm: &[(usize, &[f32])], want: DevWant) -> bool {
         let t = tokens.len();
+        // A session the device could not hold tries again at a prompt once another session has
+        // left the device (not between a reply's tokens: its steps stay where they started).
+        if sess.dev_off && t > 1 && sess.dev_off_at != DEV_FREED.load(std::sync::atomic::Ordering::Relaxed) {
+            sess.dev_off = false;
+        }
         if sess.iv.active() || t == 0 || sess.dev_off {
             self.to_host(sess);
             return false;
@@ -2456,6 +2493,36 @@ impl<'a> Inkling2Model<'a> {
     }
 
     /// Brings the state of `sess` back to the host caches when it is on the device.
+    /// Whether [`Self::claim_device`] may have anything to do for `sess`: it has no state on a
+    /// device, and the model's device gives sessions buffers of their own in its memory
+    /// ([`DevEngine::places`]) or is not built yet (nothing is built here).
+    pub fn claims_device(&self, sess: &Inkling2Session) -> bool {
+        sess.dev.is_none()
+            && !sess.iv.active()
+            && match self.device.get() {
+                Some(d) => d.as_deref().is_some_and(|d| d.places()),
+                None => self.stream.is_none() && crate::gpu::decode_enabled(),
+            }
+    }
+
+    /// [`DevEngine::claim`] on the model's device, built now when no pass has yet (in a turn of
+    /// the model, as a pass builds it); None without one and for a session with interventions,
+    /// whose passes are the host's.
+    pub fn claim_device(&self, sess: &mut Inkling2Session) -> Option<bool> {
+        if sess.iv.active() {
+            return None;
+        }
+        self.device()?.claim(self, sess)
+    }
+
+    /// Moves the session's device state, if any, back into its host caches: the conversation
+    /// is kept, its next pass copies it to the device again. True when it held any.
+    pub fn release_device(&self, sess: &mut Inkling2Session) -> bool {
+        let held = sess.dev.is_some();
+        self.to_host(sess);
+        held
+    }
+
     pub(crate) fn to_host(&self, sess: &mut Inkling2Session) {
         if sess.dev.is_some() {
             // (The engine now, else the one an adapter's attach replaced: see `attach_lora`.)
