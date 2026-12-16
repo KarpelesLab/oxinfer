@@ -479,6 +479,9 @@ struct Slot {
     ks: u64,
     vs: u64,
     cap: usize,
+    /// The rows its cache grows to and stops at: a sliding layer's ring (`usize::MAX` for a
+    /// full layer). Below it the cache has not wrapped: row `p` is position `p`.
+    ring: usize,
     kw: usize,
     hist: [u64; 4],
     hist_len: [usize; 4],
@@ -547,6 +550,19 @@ impl DevSess {
     }
 }
 
+/// The positions a session's caches start with room for (`OXINFER_INKLING_SESS_MIN=N`, 512
+/// unless set; from 4096 the sliding layers' rings are whole from the start too, which is what
+/// every session started with).
+fn sess_min() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("OXINFER_INKLING_SESS_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(512, |n: usize| n.clamp(256, 1 << 20))
+    })
+}
+
 /// The device sessions alive (`OXINFER_INKLING_SESS_MAX`).
 static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -596,6 +612,7 @@ impl DevSession for DevSess {
                     ks: copy(s.ks, n / 32 * 4),
                     vs: copy(s.vs, n / 32 * 4),
                     cap: s.cap,
+                    ring: s.ring,
                     kw: s.kw,
                     hist: std::array::from_fn(|i| copy(s.hist[i], s.hist_len[i] * 4)),
                     hist_len: s.hist_len,
@@ -749,7 +766,8 @@ impl DevSession for DevSess {
         let mode = [KvCache::F32, KvCache::F16, KvCache::Q8][self.fmt as usize];
         let el = [4usize, 2, 1][self.fmt as usize];
         for ((s, c), st) in self.slots.iter().zip(&cp.slots).zip(shape) {
-            if c.first > pos {
+            // (A cache still growing holds its rows by position, unwrapped: none past its end.)
+            if c.first > pos || (s.cap < s.ring && pos > s.cap) {
                 return false;
             }
             let n = (pos - c.first) * s.kw;
@@ -3148,12 +3166,26 @@ impl Engine {
         self.mix(&states, ar.x, self.final_query, 1, &[ar.out], &[self.final_norm], t);
     }
 
-    /// The cache capacity a slot needs for `pos` positions (sliding layers: a fixed ring).
+    /// The rows a sliding layer's cache stops growing at: its ring.
+    fn ring(&self) -> usize {
+        (self.window + CHUNK).next_multiple_of(256)
+    }
+
+    /// The cache capacity a slot starts with for `pos` positions: what they take, [`sess_min`]
+    /// at least, in steps of 256 rows; a sliding layer's at most its ring. A session's buffers
+    /// are then what its conversation takes (Mini, f32: 0.13 GB for one of up to 512 tokens)
+    /// and grow with it ([`Self::grow`]), where every session started with the rings whole and
+    /// 4096 positions of the full layers (1.0 GB, whatever its length: four sessions beside
+    /// 8.2 GB of weights on a 16 GB card).
     fn cap_for(&self, l: &DLayer, pos: usize) -> usize {
+        let cap = pos.max(sess_min()).next_multiple_of(256);
         if l.full {
-            pos.max(4096).next_multiple_of(1024)
+            cap
+        } else if sess_min() >= 4096 {
+            // (As before: the ring whole from the start.)
+            self.ring()
         } else {
-            (self.window + CHUNK).next_multiple_of(256)
+            cap.min(self.ring())
         }
     }
 
@@ -3176,6 +3208,29 @@ impl Engine {
         let p = DevSess::alloc(&self.x, n)?;
         unsafe { self.x.cuMemsetD8Async(p, 0, n.max(256), self.stream) };
         Some(p)
+    }
+
+    /// The bytes of a session's caches with room for `pos` positions (the sliding layers'
+    /// rings whole).
+    fn sess_bytes(&self, m: &Inkling2Model, pos: usize) -> usize {
+        let el = match m.kv {
+            KvCache::F32 => 4.0,
+            KvCache::F16 => 2.0,
+            KvCache::Q8 => 1.125,
+        };
+        let c = &m.cfg;
+        let mut slot_layer = vec![0usize; c.n_slots()];
+        for s in c.steps() {
+            slot_layer[s.slot] = s.layer;
+        }
+        slot_layer
+            .iter()
+            .map(|&li| {
+                let l = &self.layers[li];
+                let rows = if l.full { pos } else { self.ring() };
+                (2.0 * el * (rows * l.nkv * 128) as f64) as usize
+            })
+            .sum()
     }
 
     /// A fresh device session for `m` able to hold `pos` positions.
@@ -3209,7 +3264,7 @@ impl Engine {
             fmt,
             graphs: Vec::new(),
             engine: self as *const Engine as usize,
-            fresh: pos <= 4096,
+            fresh: pos <= sess_min(),
             stream: self.stream,
         };
         for &li in &slot_layer {
@@ -3226,6 +3281,7 @@ impl Engine {
                 ks: 0,
                 vs: 0,
                 cap,
+                ring: if l.full { usize::MAX } else { self.ring() },
                 kw,
                 hist: [0; 4],
                 hist_len,
@@ -3247,6 +3303,22 @@ impl Engine {
             ok?;
         }
         unsafe { self.x.cuStreamSynchronize(self.stream) };
+        if std::env::var("OXINFER_GPU_PLAN_DEBUG").is_ok_and(|v| v != "0") {
+            let rings: usize = sess.slots.iter().map(|s| s.hist_len.iter().sum::<usize>() * 4).sum();
+            let (full, sliding): (Vec<&Slot>, Vec<&Slot>) = sess.slots.iter().partition(|s| s.ring == usize::MAX);
+            let mb = |v: &[&Slot]| v.iter().map(|s| sess.bytes_of(s)).sum::<usize>() as f64 / 1e6;
+            debug(&format!(
+                "a session for {pos} positions: {:.0} MB of caches in {} full slots ({} rows), {:.0} MB in {} sliding ones ({} rows of {}), {:.0} MB of convolution rings",
+                mb(&full),
+                full.len(),
+                full.first().map_or(0, |s| s.cap),
+                mb(&sliding),
+                sliding.len(),
+                sliding.first().map_or(0, |s| s.cap),
+                self.ring(),
+                rings as f64 / 1e6
+            ));
+        }
         Some(sess)
     }
 
@@ -3268,10 +3340,13 @@ impl Engine {
         for (i, &li) in slot_layer.iter().enumerate() {
             let l = &self.layers[li];
             let sl = &s.slots[i];
-            if !l.full || sl.cap >= need {
+            // (A sliding layer's ring grows as a full layer's cache does until it is whole: up
+            // to there it has not wrapped, and its rows are where the larger one has them.)
+            if sl.cap >= need.min(sl.ring) {
                 continue;
             }
-            let cap = need.max(sl.cap + sl.cap / 4).next_multiple_of(1024);
+            debug_assert!(l.full == (sl.ring == usize::MAX));
+            let cap = need.max(sl.cap + sl.cap / 4).next_multiple_of(256).min(sl.ring);
             let n = cap * sl.kw;
             let n_old = sl.cap * sl.kw;
             let mut b = [0u64; 4];
@@ -3323,6 +3398,10 @@ impl Engine {
         if grown {
             s.fresh = false;
             s.drop_graph();
+            debug(&format!(
+                "a session's caches grown for {need} positions: {:.0} MB",
+                s.slots.iter().map(|sl| s.bytes_of(sl)).sum::<usize>() as f64 / 1e6
+            ));
         }
         ok
     }
@@ -3464,7 +3543,7 @@ impl Engine {
         // (Without device memory for it: the idle sessions' buffers first, `make_room`.)
         if sess.dev.is_none() {
             let ds = loop {
-                match self.upload_sess(m, sess, t.max(CHUNK)) {
+                match self.upload_sess(m, sess, t) {
                     Some(ds) => break ds,
                     None if m.make_room() => {}
                     None => return None,
@@ -3573,7 +3652,7 @@ impl Engine {
         for s in sess.iter_mut() {
             if s.dev.is_none() {
                 let ds = loop {
-                    match self.upload_sess(m, s, CHUNK) {
+                    match self.upload_sess(m, s, 1) {
                         Some(ds) => break ds,
                         None if m.make_room() => {}
                         None => return None,
@@ -3938,7 +4017,16 @@ impl DevEngine for Engine {
         if unsafe { self.x.cuCtxSetCurrent(self.ctx) } != 0 {
             return None;
         }
-        let Some(ds) = self.upload_sess(m, sess, CHUNK) else {
+        // A place is given while the device could still hold a session of 4096 positions (1 GB
+        // at most): sessions start small, and the ones running grow into what is free, so a
+        // request that comes when little is left waits for a place (or has an idle session
+        // make room) instead of taking the room the running ones grow into.
+        let (mut free, mut tot) = (0usize, 0usize);
+        unsafe { self.x.cuMemGetInfo_v2(&mut free, &mut tot) };
+        if crate::cuda::usable_free(free, tot) < SESS_RESERVE + self.sess_bytes(m, 4096).min(1 << 30) {
+            return Some(false);
+        }
+        let Some(ds) = self.upload_sess(m, sess, 1) else {
             return Some(false);
         };
         sess.dev = Some(DevBox(Box::new(ds)));

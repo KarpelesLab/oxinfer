@@ -1,7 +1,8 @@
 //! Inkling-2 sessions of one pool on a CUDA device with room for fewer of them than the pool
-//! has (`EnginePool::take`, `Engine::claim_device`): a 16 GB card holds Inkling-2 Mini and three
-//! or four sessions' buffers (about 1 GB each, whatever the conversation's length), and the
-//! server's default is four sessions a model.
+//! has (`EnginePool::take`, `Engine::claim_device`): a 16 GB card holds Inkling-2 Mini and a
+//! number of sessions' buffers (0.3 GB each for short conversations, growing with them; about
+//! 1 GB each whatever the length when this was written, so three or four), and the server's
+//! default is four sessions a model.
 //!
 //! - A request whose session has no place on the device takes the place of an idle session,
 //!   whose conversation moves to the host and comes back to the device at its next turn with
