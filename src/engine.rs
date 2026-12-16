@@ -416,7 +416,9 @@ pub struct EngineOptions {
     /// computed it, which reads fewer tokens (none of a reply the next turn sends back as the
     /// model wrote it) and leaves a reply to depend on its session's past in rounding. For the
     /// families the engine feeds a prompt in parts (Gemma, Qwen, Llama and the other models on
-    /// the Qwen path, Inkling-2, DeepSeek V4 / V4.1, GLM-5); the others keep the longest prefix.
+    /// the Qwen path, Inkling-2, DeepSeek V4 / V4.1, GLM-5) and a session that goes back to any
+    /// position or to checkpoints; the others (Qwen4's sessions with n-gram and indexer state,
+    /// an MTP head's without recurrent layers) keep what they kept before.
     /// Key `prompt_reuse` (`exact` or `any`).
     pub prompt_reuse_exact: Option<bool>,
     /// Qwen4 models: a loop adapter (recurrent depth, see [`crate::qwen4_loop`]): its canonical

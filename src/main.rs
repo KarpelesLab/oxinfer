@@ -3284,7 +3284,7 @@ fn run_chat_rendered<M: oxinfer::dspark::CheckpointTarget + oxinfer::intervene::
             let shared = oxinfer::engine::shared_prefix_len(fmt, tok, &cfg, &messages, &String::new, &ids);
             let t = Instant::now();
             let mut hs = Vec::new();
-            for p in prompt_parts(args, model, &sess, &ids, (shared, keep), &mm_feats, &overrides)? {
+            for p in prompt_parts(args, model, &sess, &ids, (shared, keep, true), &mm_feats, &overrides)? {
                 if !p.ids.is_empty() {
                     hs = prefill_logged(model, &mut sess, &ids[p.ids], chunk, &p.over);
                 }
@@ -4696,8 +4696,9 @@ struct PromptPart {
 /// engine feeds a prompt in, so that this loop runs the engine's passes and gives its logits
 /// (the kernels of a pass, and so its rounding, follow from its length). A session that keeps
 /// checkpoints (`TextLm::cuts_prompts`: DeepSeek V4 / V4.1, Inkling-2, a Qwen or GLM-5 model
-/// with recurrent layers), and any session of Gemma or of a model on the Qwen path
-/// (`TextLm::reads_in_parts`), is cut at `generate::prompt_cuts`: after the `shared` tokens
+/// with recurrent layers), and one whose state is cut back to any position (`plain`: not an
+/// MTP head's; `TextLm::reads_in_parts`: Gemma, a model on the Qwen path without recurrent
+/// layers), is cut at `generate::prompt_cuts`: after the `shared` tokens
 /// every conversation with this system prompt starts with ([`shared_head`]; 0 past the first
 /// turn) and before the last token. Another session, and any with interventions (which the
 /// engine also feeds a whole prompt), takes one part. `overrides` are the soft tokens at
@@ -4707,11 +4708,12 @@ fn prompt_parts<M: generate::TextLm + ?Sized>(
     model: &M,
     sess: &M::Sess,
     ids: &[u32],
-    (shared, skip): (usize, usize),
+    (shared, skip, plain): (usize, usize, bool),
     feats: &[oxinfer::mm::MmFeature],
     overrides: &[(usize, Vec<f32>)],
 ) -> Result<Vec<PromptPart>> {
-    let cuts: Vec<usize> = if (model.cuts_prompts(sess) || model.reads_in_parts()) && !iv_requested(&args.iv) {
+    let parts = model.cuts_prompts(sess) || (plain && model.reads_in_parts(sess));
+    let cuts: Vec<usize> = if parts && !iv_requested(&args.iv) {
         // (Images with position tables of the session's, Qwen's: no cut past the first.)
         let spans = !feats.is_empty() && !oxinfer::mm::vision_spans(ids, feats)?.is_empty();
         let limit = overrides.first().map(|o| o.0).filter(|_| spans);
@@ -4771,7 +4773,7 @@ fn prefill_parts<M: generate::TextLm + ?Sized>(
     overrides: &[(usize, Vec<f32>)],
 ) -> Result<Vec<f32>> {
     let mut hs = Vec::new();
-    for p in prompt_parts(args, model, sess, ids, (shared, 0), feats, overrides)? {
+    for p in prompt_parts(args, model, sess, ids, (shared, 0, true), feats, overrides)? {
         if !p.ids.is_empty() {
             hs = prefill_logged(model, sess, &ids[p.ids], chunk, &p.over);
         }
@@ -4933,7 +4935,7 @@ fn run_qwen_mtp(
         let t = Instant::now();
         let ps0 = prefill_trace_start();
         let mut logits = Vec::new();
-        for p in prompt_parts(args, model, &dec.sess, &ids, (shared, 0), &feats, &overrides)? {
+        for p in prompt_parts(args, model, &dec.sess, &ids, (shared, 0, false), &feats, &overrides)? {
             if !p.ids.is_empty() {
                 logits = dec.prefill_mm(&ids[p.ids], chunk, &p.over);
             }
@@ -5239,7 +5241,7 @@ fn run_dspark<M: oxinfer::dspark::Target<Sess: Clone>>(
         let ps0 = prefill_trace_start();
         // (In the engine's parts, `prompt_parts`.)
         let mut logits = Vec::new();
-        for p in prompt_parts(args, model, &dec.sess, &ids, (shared, 0), &feats, &overrides)? {
+        for p in prompt_parts(args, model, &dec.sess, &ids, (shared, 0, true), &feats, &overrides)? {
             if !p.ids.is_empty() {
                 logits = dec.prefill_mm(&ids[p.ids], chunk, &p.over);
             }
@@ -5379,7 +5381,7 @@ fn run_dspark_rendered<M: oxinfer::dspark::CheckpointTarget<Sess: Clone>>(
         let t = Instant::now();
         let ps0 = prefill_trace_start();
         let mut logits = Vec::new();
-        for p in prompt_parts(args, model, &dec.sess, &ids, (shared, keep), &mm_feats, &overrides)? {
+        for p in prompt_parts(args, model, &dec.sess, &ids, (shared, keep, true), &mm_feats, &overrides)? {
             if !p.ids.is_empty() {
                 logits = dec.prefill_mm(&ids[p.ids], chunk, &p.over);
             }

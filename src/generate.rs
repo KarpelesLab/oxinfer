@@ -68,12 +68,14 @@ pub trait TextLm: Sync {
     fn cuts_prompts(&self, _sess: &Self::Sess) -> bool {
         false
     }
-    /// Whether the engine feeds this family's prompts in the parts of [`prompt_cuts`] whatever
-    /// the session (Gemma, and the models on the Qwen path: so that what a session keeps of a
-    /// prompt is what any session computes for it,
-    /// [`crate::engine::EngineOptions::prompt_reuse_exact`]); the command line's own loops then
-    /// do too, as for [`TextLm::cuts_prompts`].
-    fn reads_in_parts(&self) -> bool {
+    /// Whether the engine feeds this session's prompts in the parts of [`prompt_cuts`] though
+    /// it keeps no checkpoints: a session whose state is cut back to any position (Gemma, the
+    /// models on the Qwen path without recurrent layers), so that what it keeps of a prompt is
+    /// what any session computes for it
+    /// ([`crate::engine::EngineOptions::prompt_reuse_exact`]). The command line's own loops
+    /// then do too, as for [`TextLm::cuts_prompts`] (not the loop of an MTP head, whose
+    /// session the engine does not cut back).
+    fn reads_in_parts(&self, _sess: &Self::Sess) -> bool {
         false
     }
     /// Runs `tokens` and returns the logits after the last one.
@@ -211,7 +213,7 @@ impl TextLm for Model<'_> {
     fn forward_hidden_mm(&self, sess: &mut Session, tokens: &[u32], mm: &[(usize, &[f32])]) -> Vec<f32> {
         Model::forward_hidden_mm(self, sess, tokens, mm)
     }
-    fn reads_in_parts(&self) -> bool {
+    fn reads_in_parts(&self, _sess: &Session) -> bool {
         true
     }
     fn prefill_hidden(&self, sess: &mut Session, tokens: &[u32], mm: &[(usize, &[f32])], last: bool) -> Vec<f32> {
@@ -266,8 +268,8 @@ impl TextLm for QwenModel<'_> {
     fn prefill_chunk(&self, chunk: usize) -> usize {
         QwenModel::prefill_chunk(self, chunk)
     }
-    fn reads_in_parts(&self) -> bool {
-        true
+    fn reads_in_parts(&self, sess: &QwenSession) -> bool {
+        crate::snapshot::SessionState::truncatable(sess)
     }
     fn cuts_prompts(&self, sess: &QwenSession) -> bool {
         sess.checkpointable()

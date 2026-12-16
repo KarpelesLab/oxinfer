@@ -538,11 +538,10 @@ impl Engine {
         // With `prompt_reuse=exact` (the default) only up to a place the prompt is cut at
         // (`PromptCuts`) that the cache's entries were read to in the prompt's own passes
         // (`Engine::passes`): what is kept is then what a session that held nothing computes.
-        // (A family the engine feeds in parts is cut at them either way; one whose state goes
-        // back neither to any position nor to a checkpoint keeps what it kept before.)
-        let parts = self.exact_reuse && self.lm.feeds_parts();
-        let exact = parts && (truncatable || self.lm.checkpoints());
-        let cut = parts || self.lm.checkpoints() || (self.pcache.is_some() && !truncatable);
+        // (A session whose state goes back neither to any position nor to a checkpoint, a
+        // Qwen model's with an MTP head and no recurrent layers, keeps what it kept before.)
+        let exact = self.exact_reuse && self.lm.feeds_parts() && (truncatable || self.lm.checkpoints());
+        let cut = exact || self.lm.checkpoints() || (self.pcache.is_some() && !truncatable);
         let shared = messages.filter(|_| cut).map_or(0, |ms| self.shared_prefix_len(ms, &ids));
         let mut cuts = PromptCuts::new(shared, ids.len(), spans.then_some(first_soft), messages.filter(|_| exact));
         let mut skip = match self.chat_ids.take() {
@@ -669,7 +668,7 @@ impl Engine {
         let (cached, mut pre_secs) = (skip, 0.0);
         let cut = self.lm.checkpoints();
         let checkpoints = self.checkpoints > 0 && cut;
-        let cuts = parts || cut;
+        let cuts = exact || cut;
         if (self.pcache.is_some() && !truncatable) || cuts {
             let parts = match exact {
                 true => cuts_of.take().unwrap_or_default(),
