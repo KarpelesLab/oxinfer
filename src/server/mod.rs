@@ -115,7 +115,9 @@ impl ModelSpec {
     /// - `batch_fast`: chat models, batched steps on the fast-verification kernels (`1`; see
     ///   [`crate::batch::BatchOptions::fast`]);
     /// - `decode_chunk`: chat models, the most prompt tokens a chunk reads while other requests
-    ///   decode ([`crate::batch::BatchOptions::decode_chunk`]).
+    ///   decode ([`crate::batch::BatchOptions::decode_chunk`]);
+    /// - `decode_share`: chat models, the percentage of the model's time the decoding requests
+    ///   have while a long prompt is read ([`crate::batch::BatchOptions::decode_share`], default 90).
     pub const KEYS: &'static [&'static str] = &[
         "kind",
         "system",
@@ -134,6 +136,7 @@ impl ModelSpec {
         "max_batch",
         "batch_fast",
         "decode_chunk",
+        "decode_share",
     ];
 
     /// Parses `[ID=]SOURCE[,KEY=VALUE...]`.

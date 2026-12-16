@@ -1452,6 +1452,8 @@ impl Registry {
                     None => self.parallel,
                 };
                 let mut b = crate::batch::BatchOptions::default();
+                // A request waiting for its turn on the model says so (`GET /v1/requests`...).
+                crate::batch::set_wait_hook(activity::turn_wait);
                 if let Some(v) = spec.option("batch_fast") {
                     b.fast = matches!(v, "1" | "true" | "yes" | "on");
                     if !b.fast {
@@ -1463,6 +1465,13 @@ impl Registry {
                     b.decode_chunk = v
                         .parse()
                         .map_err(|_| anyhow::anyhow!("decode_chunk: expected a count, got {v:?}"))?;
+                }
+                if let Some(v) = spec.option("decode_share") {
+                    b.decode_share = v
+                        .parse()
+                        .ok()
+                        .filter(|&p: &u32| p <= 95)
+                        .ok_or_else(|| anyhow::anyhow!("decode_share: expected a percentage from 0 to 95, got {v:?}"))?;
                 }
                 if let Some(v) = spec.option("max_batch") {
                     b.max_batch = v.parse().map_err(|_| anyhow::anyhow!("max_batch: expected a count, got {v:?}"))?;

@@ -81,6 +81,8 @@ struct TaskState {
     seq: u64,
     /// What it waits on, in a few words (the warning of a stuck request, the thread dump).
     note: &'static str,
+    /// Waiting for its model's turn behind other requests ([`turn_wait`]).
+    turn: Option<crate::batch::TurnWait>,
     /// Since when it is taken as stuck (None: it is not).
     stalled: Option<Instant>,
     /// The tests' clock ([`hook_clock`]): only the time the request waits in a hook of theirs
@@ -178,7 +180,7 @@ impl Task {
         s.stage = Stage::Starting;
         (s.prompt, s.step, s.download, s.peer) = (None, None, None, None);
         (s.tokens, s.first_token, s.last_token) = (0, None, None);
-        (s.stalled, s.note) = (None, "");
+        (s.stalled, s.note, s.turn) = (None, "", None);
         #[cfg(test)]
         {
             s.hooked = None;
@@ -226,6 +228,7 @@ impl Task {
             idle: s.idle(),
             seq: s.seq,
             note: s.note,
+            turn: s.turn,
             stalled: s.stalled.map(|t| t.elapsed().as_secs_f64()),
             client: self.client.clone(),
             user_agent: self.user_agent.clone(),
@@ -274,6 +277,9 @@ pub struct RequestInfo {
     pub seq: u64,
     /// What it waits on, in a few words (empty: nothing said).
     pub note: &'static str,
+    /// Waiting for its model's turn behind other requests of the model (None: it has the
+    /// model, or its steps run with theirs).
+    pub turn: Option<crate::batch::TurnWait>,
     /// Taken as stuck (it made no progress for longer than the server's limits), for how many
     /// seconds.
     pub stalled: Option<f64>,
@@ -301,6 +307,10 @@ impl RequestInfo {
             "peer": self.peer,
             "idle": (self.idle * 10.0).round() / 10.0,
             "waiting_on": (!self.note.is_empty()).then_some(self.note),
+            "turn": self.turn.map(|t| match t {
+                crate::batch::TurnWait::Decoding(n) => json!({"waiting_for": "decoding", "requests": n}),
+                _ => json!({"waiting_for": "prompt"}),
+            }),
             "stalled": self.stalled.map(|s| s.round()),
         })
     }
@@ -437,6 +447,7 @@ impl Activity {
                 progress: Instant::now(),
                 seq: 0,
                 note: "",
+                turn: None,
                 stalled: None,
                 #[cfg(test)]
                 hook_clock: false,
@@ -643,6 +654,20 @@ pub(crate) fn hooked(on: bool) {
 /// progress, and in `GET /v1/debug/threads`).
 pub(crate) fn note(what: &'static str) {
     with_current(|t| t.state().note = what);
+}
+
+/// This thread's request waits for its model's turn behind other requests (`Some`: the
+/// requests generating on it, or another one's prompt), or has it again (`None`):
+/// [`crate::batch::set_wait_hook`]. A wait that begins or ends is a sign of progress: the
+/// request is not stuck, it is behind requests that run.
+pub(crate) fn turn_wait(w: Option<crate::batch::TurnWait>) {
+    with_current(|t| {
+        let mut s = t.state();
+        if s.turn.is_some() != w.is_some() {
+            s.moved();
+        }
+        s.turn = w;
+    });
 }
 
 pub(crate) fn set_model(model: &str) {
@@ -923,6 +948,27 @@ pub(crate) fn gpu_json() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request waiting for its model's turn says so, and what for.
+    #[test]
+    fn a_turn_wait_is_reported() {
+        use crate::batch::TurnWait;
+        let a = Arc::new(Activity::new());
+        let r = a.start("chat", "/v1/chat/completions", Some("m".into()), None, None, None);
+        let _s = enter(&r.task);
+        prompt(1024, 4096);
+        assert_eq!(a.requests()[0].to_json()["turn"], Value::Null);
+        let seq = a.requests()[0].seq;
+        turn_wait(Some(TurnWait::Decoding(3)));
+        let j = a.requests()[0].to_json();
+        assert_eq!(j["turn"], json!({"waiting_for": "decoding", "requests": 3}));
+        assert_eq!(j["stage"], "prompt");
+        assert!(a.requests()[0].seq > seq, "a wait that begins is a sign of progress");
+        turn_wait(Some(TurnWait::Job));
+        assert_eq!(a.requests()[0].to_json()["turn"], json!({"waiting_for": "prompt"}));
+        turn_wait(None);
+        assert_eq!(a.requests()[0].turn, None);
+    }
 
     #[test]
     fn tasks_report_and_cancel() {

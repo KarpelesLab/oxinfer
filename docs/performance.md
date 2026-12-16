@@ -491,6 +491,58 @@ On CUDA the batched steps and their numbers (an RTX 5080, Llama-3.2-1B Q4_K_M: 5
 tok/s at 8 requests, llama-server 2951) are under [RTX 5080,
 CUDA](#rtx-5080-cuda-november-2026).
 
+### A long prompt beside replies (December 2026)
+
+A reply being decoded while another request's long prompt was read fell to a fraction of a
+token a second, on every model and device: the scheduler gave the decoding requests one batched
+step between two prompt chunks, and a chunk of 2048 tokens of a mixture of experts takes
+seconds (Inkling-2 Mini on a DGX Spark: 2.1 s at the start of a prompt, 3.4 s 28k tokens in,
+more further on), so a reply got one token per chunk. Now the decoding requests have the model
+for a share of the time while a long prompt waits (`decode_share`, default 90:
+[server.md](server.md#concurrent-requests)).
+
+Measured through `oxinfer serve` on a DGX Spark (GB10, CUDA; the machine shared with one other
+job), Inkling-2 Mini as released (NVFP4 safetensors, 18.3 GB on the device), greedy, streaming
+clients (`parallel=5`): replies of 1400 tokens started first, then a prompt of 29.0k tokens
+2 s later. Alone the reply decodes at 32.0 tok/s and the prompt's first token comes after
+42.8 s. The candidates are one build with `decode_share` 0 (the old rule), 50, 80, 90, and
+`parallel=1` (one request at a time, in arrival order); the rows of several replies were not
+batched in these runs (one step per reply in turn: N replies share the 32 tok/s).
+
+One reply, then the prompt:
+
+| | reply, tok/s | reply's first token | prompt's first token |
+| --- | --- | --- | --- |
+| `decode_share=0` (before) | 0.19 while the prompt was read (16 tokens: one per chunk) | 13.6 s (the machine was busy) | 83.6 s (chunks of 4.5 to 12 s: the machine was busy) |
+| `decode_share=50` | 15.6 | 1.8 s | 87.4 s |
+| `decode_share=80` | 26.1 | 1.3 s | 85.7 s |
+| `decode_share=90` (default) | 30.2 | 1.1 s | 87.0 s |
+| `parallel=1` | 32.0 | 0.4 s | 83.9 s |
+
+The prompt ends at the same time whatever the share (the reply ends first, then the prompt has
+the model: the work is the same); only the reply's speed differs.
+
+Four replies (started 0.5 s apart), then the prompt:
+
+| | each reply while the prompt was read, tok/s | each reply over its 1400 tokens, tok/s | replies' first tokens | prompt's first token | all done |
+| --- | --- | --- | --- | --- | --- |
+| `decode_share=0` (before) | 0.37 | 5.0 to 5.2 | 1.3 to 7.8 s | 48.3 s | 280 s |
+| `decode_share=50` | 4.0 | 5.3 to 5.4 | 0.4 to 6.1 s | 94.7 s | 283 s |
+| `decode_share=80` | 6.2 | 6.7 to 7.1 | 1.1 to 10.3 s | 220.6 s | 280 s |
+| `decode_share=90` | 6.1 | 7.8 to 8.8 | 1.3 to 23.8 s | 225.9 s | 284 s |
+| `parallel=1` | 32 for the one running, the others wait | 32.1 to 32.2 | 2.9, 46.5, 90.1 and 133.8 s | 218.5 s | 276 s |
+
+With the old rule the four replies stood still for the 48 s of the prompt (18 tokens each),
+then shared the model five ways. With a share of 90 they keep the speed they have without the
+prompt (8 tok/s each, a quarter of 32: the limit without batched rows) and the prompt, which
+says it waits, has its first token when they are done, as it does when the requests run one
+at a time; one at a time, the fourth reply's first token comes after 134 s instead of a few
+seconds. So the default is 90: the requests that run keep their speed, and the one that
+waits is a prompt nobody is reading yet, with a tenth of the time so that replies following
+each other cannot hold it for ever. These runs predate the rule that a short request's jobs do
+not wait for the share (the 11 to 24 s first tokens of the share-90 row are three short jobs
+each followed by the decoders' share).
+
 ## Comparison with llama.cpp
 
 (Speculative decoding with DSpark drafts against llama.cpp master: see

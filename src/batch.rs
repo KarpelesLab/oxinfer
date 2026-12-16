@@ -12,8 +12,12 @@
 //!   ([`decode_step`]: [`crate::generate::TextLm::forward_batch`]), the weights read once for all
 //!   of them, as soon as every decoding request has its next token (or after
 //!   [`BatchOptions::gather_us`]); a request samples and streams its token outside the turn;
-//! - when both wait, batched steps and other jobs alternate (first come, first served among
-//!   the other jobs).
+//! - when both wait, batched steps and other jobs share the device's time: after another job
+//!   (a prompt chunk, say) the decoding requests have the model for as long as that job took
+//!   ([`BatchOptions::decode_share`]), then the next job goes (first come, first served among
+//!   the other jobs, the shortest prompt left first). One step between two chunks would leave
+//!   the replies a token per chunk: a chunk of 2048 tokens of a mixture of experts takes
+//!   seconds.
 //!
 //! A request alone on its model takes none of this: its steps run as they would without a group
 //! (speculative decoding, greedy passes chained on the device), so single-request latency is
@@ -54,6 +58,17 @@ pub struct BatchOptions {
     /// smaller one lets them run more often, at the cost of prompt speed where a model reads
     /// big chunks faster (mixtures of experts).
     pub decode_chunk: usize,
+    /// The share of the model's time, in percent, the decoding requests have while a long
+    /// prompt waits to be read: after one of its chunks their batched steps go for
+    /// `decode_share / (100 - decode_share)` of the time the chunk took, then the next chunk
+    /// goes. Default 90: nine times the chunk's time, so a reply beside a long prompt keeps
+    /// nine tenths of its speed and the prompt, which waits for the replies, is still read at
+    /// a tenth of its speed or better however many of them follow each other (a reply ends
+    /// long before a long prompt does: with one reply beside it the prompt was done at the
+    /// same time with any share, see docs/performance.md). 0: one batched step between two
+    /// jobs (a token per prompt chunk); at most 95. Requests with 256 prompt tokens or fewer
+    /// left to read, and jobs that are not prompts, do not wait for the share.
+    pub decode_share: u32,
 }
 
 /// 0: not set (the backend's preference), 1: on, 2: off.
@@ -93,8 +108,30 @@ impl Default for BatchOptions {
             gather_us: 3000,
             fast: false,
             decode_chunk: 0,
+            decode_share: 90,
         }
     }
+}
+
+/// What a request waiting for its model's turn waits for ([`set_wait_hook`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TurnWait {
+    /// The requests decoding on the model, this many: they have it for their share of its time
+    /// ([`BatchOptions::decode_share`]) before this request's next job (a prompt chunk).
+    Decoding(usize),
+    /// Another request's job (a chunk of its prompt).
+    Job,
+}
+
+static WAIT_HOOK: std::sync::OnceLock<fn(Option<TurnWait>)> = std::sync::OnceLock::new();
+
+/// Sets what is told when a request's thread starts waiting for its model's turn behind other
+/// requests (`Some`) and when it has the turn again (`None`), on that thread: a server shows it
+/// with the request, so that one that waits is not taken for one that is stuck. The first call
+/// sets it for the process.
+pub fn set_wait_hook(hook: fn(Option<TurnWait>)) {
+    let _ = WAIT_HOOK.set(hook);
 }
 
 /// Runs the batched step of the sessions `sess` (type-erased `&M`, `&mut M::Sess`), one token
@@ -135,6 +172,11 @@ struct St {
     done: Vec<(u64, Option<Vec<f32>>)>,
     /// The last job was a batched step.
     last_batch: bool,
+    /// When the turn held now was taken.
+    turn_from: Option<Instant>,
+    /// The decoding requests' share after another job: from when, and for how long, the
+    /// batched steps go before the next job waiting for the turn.
+    share: Option<(Instant, Duration)>,
     /// When the last job ended: rows submitted while it ran wait for the others from then on
     /// (they are sampling their token from that very job).
     freed: Option<Instant>,
@@ -155,6 +197,12 @@ pub struct GroupStats {
 
 const BATCH: u64 = u64::MAX;
 
+/// A job of a request with at most this many prompt tokens left to read does not wait for the
+/// decoding requests' share ([`BatchOptions::decode_share`]): a new short request gets its
+/// first token as before (one batched step between its jobs), and only long prompts are held
+/// back. (Their own jobs are short too: the share after each is short.)
+const SHORT_PROMPT: usize = 256;
+
 /// The scheduler of a model's concurrent sessions (see the module docs).
 pub struct Group {
     st: Mutex<St>,
@@ -172,6 +220,7 @@ impl Group {
             cv: Condvar::new(),
             opts: BatchOptions {
                 max_batch: opts.max_batch.max(1),
+                decode_share: opts.decode_share.min(95),
                 ..opts
             },
         })
@@ -203,12 +252,39 @@ impl Group {
                 || self.gathered(st) >= Duration::from_micros(self.opts.gather_us));
         // The shortest prompt left first (the first come among equals): short requests get their
         // first token without waiting for long prompts.
-        let next = st.queue.iter().enumerate().min_by_key(|(i, q)| (q.1, *i)).map(|(_, q)| q.0);
+        let next = st.queue.iter().enumerate().min_by_key(|(i, q)| (q.1, *i)).map(|(_, q)| *q);
         match next {
-            Some(id) if !ready || st.last_batch => Grant::Solo(id),
+            // (After another job the decoding requests' steps go first, for their share of the
+            // time: see `shared`. It holds long prompts back, not the short jobs: a request
+            // with little left to read, a round, the head of a prompt's last token.)
+            Some((id, left)) if (!ready || st.last_batch) && (left <= SHORT_PROMPT || self.shared(st).is_none()) => Grant::Solo(id),
             _ if ready => Grant::Batch,
             _ => Grant::Wait,
         }
+    }
+
+    /// What is left of the decoding requests' share of the device after another job
+    /// ([`BatchOptions::decode_share`]): wall time, so that a reply whose client reads slowly
+    /// does not hold the prompts back; nothing once nobody decodes. Then the next job goes.
+    /// Without it a decoding request got one step between two prompt chunks: Inkling-2 Mini
+    /// on a DGX Spark, 0.4 tokens a second beside a prompt read in chunks of 2 to 3 seconds.
+    fn shared(&self, st: &St) -> Option<Duration> {
+        let (from, len) = st.share?;
+        if st.decoding == 0 {
+            return None;
+        }
+        Some(len.saturating_sub(from.elapsed())).filter(|d| !d.is_zero())
+    }
+
+    /// The turn of a job other than a batched step ended: the decoding requests' share starts.
+    fn end_turn(st: &mut St, share: u32) {
+        st.holder = None;
+        let now = Instant::now();
+        st.freed = Some(now);
+        st.share = match st.turn_from.take() {
+            Some(t) if st.decoding > 0 && share > 0 => Some((now, now.duration_since(t) * share / (100 - share))),
+            _ => None,
+        };
     }
 
     /// How long the oldest pending row has waited for the others: since it came, or since the
@@ -224,11 +300,17 @@ impl Group {
     /// Waits on the condition variable, waking up by the gather deadline when a batch waits for
     /// its rows.
     fn wait<'a>(&self, st: MutexGuard<'a, St>) -> MutexGuard<'a, St> {
-        let timeout = st.pending.first().map(|_| {
+        let gather = st.pending.first().map(|_| {
             Duration::from_micros(self.opts.gather_us)
                 .saturating_sub(self.gathered(&st))
                 .max(Duration::from_micros(100))
         });
+        // (A job waiting for the turn goes when the decoding requests' share ends.)
+        let share = self.shared(&st).filter(|_| !st.queue.is_empty());
+        let timeout = match (gather, share) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         match timeout {
             Some(t) => self.cv.wait_timeout(st, t).unwrap_or_else(|p| p.into_inner()).0,
             None => self.cv.wait(st).unwrap_or_else(|p| p.into_inner()),
@@ -241,26 +323,49 @@ impl Group {
         if !st.queue.iter().any(|q| q.0 == id) {
             st.queue.push_back((id, remaining));
         }
+        // What this thread was last said to wait for (`WAIT_HOOK`).
+        let mut told = None;
         loop {
             match self.grant(&st) {
                 Grant::Solo(g) if g == id => {
                     st.queue.retain(|q| q.0 != id);
                     st.holder = Some(id);
+                    st.turn_from = Some(Instant::now());
                     st.last_batch = false;
                     st.stats.turns += 1;
+                    drop(st);
+                    if told.is_some()
+                        && let Some(hook) = WAIT_HOOK.get()
+                    {
+                        hook(None);
+                    }
                     return;
                 }
                 // (A batch runs on one of its rows' threads: this one may be inside a prompt,
                 // whose thread settings are not a decode step's.)
-                _ => st = self.wait(st),
+                _ => {
+                    let why = match st.holder {
+                        Some(h) if h != BATCH => TurnWait::Job,
+                        _ => TurnWait::Decoding(st.decoding),
+                    };
+                    if told != Some(why)
+                        && let Some(hook) = WAIT_HOOK.get()
+                    {
+                        told = Some(why);
+                        drop(st);
+                        hook(Some(why));
+                        st = self.lock();
+                        continue;
+                    }
+                    st = self.wait(st)
+                }
             }
         }
     }
 
     fn release(&self) {
         let mut st = self.lock();
-        st.holder = None;
-        st.freed = Some(Instant::now());
+        Self::end_turn(&mut st, self.opts.decode_share);
         drop(st);
         self.cv.notify_all();
     }
@@ -364,7 +469,7 @@ impl Drop for Member {
         }
         st.queue.retain(|q| q.0 != c.id);
         if c.holding {
-            st.holder = None;
+            Group::end_turn(&mut st, c.group.opts.decode_share);
         }
         drop(st);
         drop(c.run);
@@ -676,6 +781,142 @@ mod tests {
 
     fn toy_rows(_t: &Toy, st: &GroupStats) -> usize {
         st.rows as usize
+    }
+
+    /// A request decoding beside a prompt read in `chunks` chunks of `chunk` each, with
+    /// `decode_share`: the steps it ran while the prompt was read, and how long that took.
+    fn beside_a_prompt(decode_share: u32, chunks: usize, chunk: Duration) -> (usize, Duration) {
+        let toy = Arc::new(Toy {
+            steps: AtomicUsize::new(0),
+            widest: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
+        });
+        let g = Group::new(BatchOptions {
+            decode_share,
+            ..Default::default()
+        });
+        let reading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let decoder = {
+            let (toy, g, reading, done) = (toy.clone(), g.clone(), reading.clone(), done.clone());
+            std::thread::spawn(move || {
+                let _m = enter(&g);
+                let _d = decoding();
+                let mut s = 0usize;
+                // (Steps while the prompt is read: counted from its first chunk to its last.)
+                let mut during = 0usize;
+                while !done.load(Ordering::SeqCst) {
+                    let was = reading.load(Ordering::SeqCst);
+                    decode_step(&*toy, &mut s, 7);
+                    if was && !done.load(Ordering::SeqCst) {
+                        during += 1;
+                    }
+                }
+                during
+            })
+        };
+        // The decoder is in the group, decoding, before the prompt starts.
+        while g.lock().decoding == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let prompt = {
+            let (toy, g) = (toy.clone(), g.clone());
+            std::thread::spawn(move || {
+                // (Chunks of 2048 tokens: a long prompt, which the share holds back.)
+                let _m = enter_with(&g, chunks * 2048);
+                reading.store(true, Ordering::SeqCst);
+                let t0 = Instant::now();
+                for i in 0..chunks {
+                    if i > 0 {
+                        set_remaining((chunks - i) * 2048);
+                        yield_now();
+                    }
+                    assert_eq!(toy.running.fetch_add(1, Ordering::SeqCst), 0, "two jobs at once");
+                    std::thread::sleep(chunk);
+                    toy.running.fetch_sub(1, Ordering::SeqCst);
+                }
+                done.store(true, Ordering::SeqCst);
+                t0.elapsed()
+            })
+        };
+        let took = prompt.join().unwrap();
+        let during = decoder.join().unwrap();
+        assert_eq!(g.members(), 0);
+        (during, took)
+    }
+
+    /// A request decoding beside a prompt read in long chunks has the model between two chunks
+    /// for its share of the time, not for one step (which left it a token per chunk), and the
+    /// prompt is not held longer than that share.
+    #[test]
+    fn decoders_share_the_model_with_a_long_prompt() {
+        let (chunks, chunk) = (8usize, Duration::from_millis(15));
+        // (A batched step takes the process's run lock, which another test of this binary may
+        // hold for seconds: an attempt it stalled says nothing, so the best of a few counts.
+        // One step between two chunks fails them all.)
+        let best = |share: u32, steps: usize, within: u32| {
+            let mut seen = Vec::new();
+            for _ in 0..20 {
+                let (during, took) = beside_a_prompt(share, chunks, chunk);
+                if during >= steps && took < chunk * within {
+                    return;
+                }
+                seen.push((during, took));
+            }
+            panic!("decode_share={share}: (steps beside a prompt of {chunks} chunks, its time) {seen:?}");
+        };
+        // Seven gaps of a chunk's time each, a step 0.3 ms and its wait: tens of steps a gap,
+        // and the prompt in about twice its time alone.
+        best(50, 5 * chunks, 4 * chunks as u32);
+        // Four times the chunk's time: more steps, and the prompt still ends (5 times its time).
+        best(80, 10 * chunks, 10 * chunks as u32);
+        // `decode_share=0`, what it was: a step between two chunks.
+        let (one, took) = beside_a_prompt(0, chunks, chunk);
+        assert!(one <= 3 * chunks, "{one} steps beside a prompt of {chunks} chunks ({took:?})");
+    }
+
+    /// Nobody decoding: jobs follow each other without a share in between.
+    #[test]
+    fn no_share_without_decoders() {
+        let g = Group::new(BatchOptions {
+            decode_share: 50,
+            ..Default::default()
+        });
+        let _m = enter(&g);
+        std::thread::sleep(Duration::from_millis(5));
+        give_up();
+        assert!(g.shared(&g.lock()).is_none());
+        ensure_turn();
+        g.lock().decoding += 1;
+        std::thread::sleep(Duration::from_millis(5));
+        give_up();
+        let left = g.shared(&g.lock()).expect("a share for the decoding request");
+        assert!(left <= Duration::from_millis(500), "{left:?}");
+        // It holds a long prompt's next chunk back, not a short request's job.
+        {
+            let mut st = g.lock();
+            st.queue.push_back((77, 5000));
+            assert_eq!(g.grant(&st), Grant::Wait);
+            st.queue.push_back((78, 12));
+            assert_eq!(g.grant(&st), Grant::Solo(78));
+            st.queue.clear();
+        }
+        g.lock().decoding -= 1;
+        assert!(g.shared(&g.lock()).is_none());
+        ensure_turn();
+        drop(_m);
+        // `decode_share=0`: a step between two jobs, as before.
+        let g = Group::new(BatchOptions {
+            decode_share: 0,
+            ..Default::default()
+        });
+        let _m = enter(&g);
+        g.lock().decoding += 1;
+        std::thread::sleep(Duration::from_millis(2));
+        give_up();
+        assert!(g.shared(&g.lock()).is_none());
+        g.lock().decoding -= 1;
+        ensure_turn();
     }
 
     #[test]

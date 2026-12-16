@@ -376,8 +376,30 @@ The requests of a model share its device in turns (`src/batch.rs`):
   are the sessions' tokens, each attending over its own caches at its own position; on the CPU
   `QwenModel::forward_hidden_batch`), the weights read once for all of them. A step waits for
   every decoding request's token (each samples and streams its own outside the turn), at most 3
-  ms. Batched steps and prompt chunks alternate when both wait. Up to `max_batch=N` rows a step
-  (default 8).
+  ms. Up to `max_batch=N` rows a step (default 8).
+- **Replies go before a long prompt, which keeps a share of the model's time** (every model,
+  every device). While requests are decoding, a prompt with more than 256 tokens left to read
+  waits for them: after each of its chunks the decoding requests have the model for
+  `decode_share / (100 - decode_share)` of the time the chunk took (`decode_share=PERCENT`,
+  model option, default 90: nine times the chunk's time), then its next chunk goes. So a reply
+  beside a long prompt keeps about nine tenths of its speed, and the prompt is read at a tenth
+  of its speed or better however many replies follow each other. It used to be one batched
+  step between two chunks, so a reply beside a long prompt got one token per chunk: a chunk
+  of 2048 tokens of a mixture of experts far into a long context takes seconds, and the reply
+  fell to a fraction of a token a second until the prompt ended (0.19 tok/s measured, 30 with
+  the share; the prompt was done at the same time, since the reply ends first:
+  [the measurements](performance.md#a-long-prompt-beside-replies-december-2026)).
+  `decode_share=0` is that old rule, `50` splits the time evenly, and `parallel=1` runs one
+  request at a time in arrival order. The share is wall time, so a reply whose client reads
+  slowly does not hold a prompt back, and with nobody decoding the chunks follow each other.
+  Short jobs do not wait for the share: a request with 256 prompt tokens or fewer left gets
+  its first token as before, between two batched steps. Several prompts still take the
+  chunks in turn, the shortest left first. A request waiting for its turn says so: its entry
+  in `GET /api/web/requests` and `/api/web/activity` has `turn`,
+  `{"waiting_for": "decoding", "requests": N}` behind the N requests generating or
+  `{"waiting_for": "prompt"}` behind another prompt's chunk, the Status view's "Doing" column
+  reads "Waiting: N requests generating (prompt: X of Y tokens)", and it is not taken as
+  stuck while it waits (the requests it is behind are the ones watched).
 - **Alone on its model a request runs as before**: speculative decoding (DSpark, MTP, prompt
   lookup), greedy passes chained on the device. A chain stops queuing passes when another
   request arrives; a turn that starts while others are decoding decodes plainly (DSpark: the
@@ -512,6 +534,7 @@ other families' sessions are let go of only under memory pressure). The Status v
 | `max_batch` | model option | most rows of a batched step (default 8) |
 | `batch_fast` | model option | batched steps of 5+ rows on the fast kernels (default off; with CUDA on a unified-memory device, a DGX Spark, on by default and from 2 rows, `batch_fast=0` for the exact kernels: [performance](performance.md#dgx-spark-cuda-multi-token-steps-december-2026)) |
 | `decode_chunk` | model option | most prompt tokens a chunk reads while others decode (default 0: the model's chunk) |
+| `decode_share` | model option | percent of the model's time the decoding requests have while a long prompt is read (default 90; 0: one step between two chunks; at most 95) |
 | `session_cache_gb` | `--session-cache-gb`, server option | memory of all sessions' caches (default `auto`) |
 
 The library has them as `ServerOptions::parallel` / `ServerOptions::session_cache` and
@@ -519,7 +542,7 @@ The library has them as `ServerOptions::parallel` / `ServerOptions::session_cach
 engine; `EnginePool::set_cache_budget` bounds a pool's sessions the same way, `trim`, `evict` and
 `idle_caches` act on them directly, `Engine::cache_bytes` / `Engine::evict_cache` on one); the C
 API through `oxi_server_new`'s options (`parallel=N`, `session_cache_gb=F`, model options
-`parallel=`, `max_batch=`, `batch_fast=`, `decode_chunk=`). `OXINFER_BATCH_TRACE=1` prints a line per batched step
+`parallel=`, `max_batch=`, `batch_fast=`, `decode_chunk=`, `decode_share=`). `OXINFER_BATCH_TRACE=1` prints a line per batched step
 (rows, gather and run times) and per prompt chunk (tokens, position, the wait for the turn, run
 time).
 

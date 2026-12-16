@@ -56,7 +56,18 @@ const pressure = computed(() => {
   return null;
 });
 
+// A request waiting for its model's turn behind others (`turn`): it is not stuck.
+function turnLine(r) {
+  const at = r.prompt ? ` (prompt: ${r.prompt.done} of ${r.prompt.total} tokens)` : '';
+  if (r.turn.waiting_for === 'decoding') {
+    const n = r.turn.requests || 0;
+    return `Waiting: ${n} ${n === 1 ? 'request' : 'requests'} generating${at}`;
+  }
+  return `Waiting for another request's prompt${at}`;
+}
+
 function stageLine(r) {
+  if (r.turn && r.stage !== 'queued') return turnLine(r);
   switch (r.stage) {
     case 'starting':
       return 'Starting';

@@ -310,7 +310,9 @@ fn local(api: &Api) {
         if r.peer.is_some() || !reports(r.kind) {
             continue;
         }
-        let stuck = o.limit(r.stage.as_str(), r.tokens).is_some_and(|l| idle > l.as_secs_f64());
+        // (One waiting for its model's turn is behind requests that run: those are the ones
+        // looked at.)
+        let stuck = r.turn.is_none() && o.limit(r.stage.as_str(), r.tokens).is_some_and(|l| idle > l.as_secs_f64());
         if !task.set_stalled(stuck) {
             continue;
         }
