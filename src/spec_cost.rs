@@ -28,8 +28,10 @@ pub enum VerifyBackend {
     Cuda,
     /// The CPU kernels (also any other backend without decode plans).
     Cpu,
-    /// CUDA decode plans whose multi-token steps run on the prefill GEMMs (`fast_verify` on a
-    /// unified-memory device: [`crate::gpu::Backend::fast_rows_from`]).
+    /// CUDA decode plans on a unified-memory device, where a one-token step is bound by the
+    /// read of the weights and a multi-token step reads them once
+    /// ([`crate::gpu::Backend::steps_bound_by_reads`]): the exact sweeps, or the prefill GEMMs
+    /// when those are asked for ([`crate::gpu::Backend::fast_rows_from`]).
     CudaFast,
 }
 
@@ -42,7 +44,7 @@ impl VerifyBackend {
                 if b.name() == "metal" {
                     if fast { Self::MetalFast } else { Self::MetalExact }
                 } else if b.name().starts_with("cuda") {
-                    if fast && b.fast_rows_from().is_some() {
+                    if b.steps_bound_by_reads() || (fast && b.fast_rows_from().is_some()) {
                         Self::CudaFast
                     } else {
                         Self::Cuda

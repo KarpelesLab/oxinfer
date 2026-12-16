@@ -344,6 +344,12 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
+// What a matvec stores for a row's sum `sm`: sm f, added to what is there in mode 1, the product
+// and the sum each rounded (written out so that every kernel of a format stores the same bits: a
+// one-token launch and a sweep of several tokens are different code, and the compiler fused the
+// two in one and not in the other).
+#define MVF_OUT(sm, f, o, mode) ((mode) ? __fadd_rn((o), __fmul_rn((sm), (f))) : __fmul_rn((sm), (f)))
+
 // One row's dot product with `x` by a warp (8 lanes per block of 32, 4 values per lane), summed
 // over the warp (every lane gets it). `s`: this matrix's (or expert's) block scales.
 template <int K>
@@ -918,10 +924,10 @@ __device__ __forceinline__ void mv_body(const W& w, const float* x, float* y, u3
     }
 #pragma unroll
     for (int i = 0; i < MV_ROWS; i++) {
-        float v = warp_sum(a[i]) * w.f;
+        float sm = warp_sum(a[i]);
         if (lane == 0 && r0 + i < n_out) {
             float* o = y + (u64)blockIdx.y * ys + r0 + i;
-            *o = mode ? *o + v : v;
+            *o = MVF_OUT(sm, w.f, *o, mode);
         }
     }
     return;
@@ -936,10 +942,10 @@ __device__ __forceinline__ void mv_body(const W& w, const float* x, float* y, u3
     u32 r = blockIdx.x * (blockDim.x >> 5) + warp;
     if (r >= n_out) return;
     const float* xr = x + (u64)blockIdx.y * xs;
-    float acc = rowdot<K>(w, w.q + (u64)r * w.rb, w.s, r, xr, n_in / 32, lane) * w.f;
+    float acc = rowdot<K>(w, w.q + (u64)r * w.rb, w.s, r, xr, n_in / 32, lane);
     if (lane == 0) {
         float* o = y + (u64)blockIdx.y * ys + r;
-        *o = mode ? *o + acc : acc;
+        *o = MVF_OUT(acc, w.f, *o, mode);
     }
 }
 
@@ -973,6 +979,129 @@ __device__ __forceinline__ void mvt_body(const W& w, const float* x, float* y, u
             }
         }
     }
+}
+
+// ---- `mv_K` / `mvp_K` over up to MVT tokens in one sweep of the weights (`mvft_K`, `mvpft_K`:
+// the steps of several tokens and the batched rows of the language models' plans, for the formats
+// on the f32 matvecs; grid row 0 only, the tokens' rows of x / y one after the other, `xs` / `ys`
+// floats apart). A lane's block of a weight row is loaded and unpacked once and multiplied with
+// each token's block of x; every token's sums are taken as `mv_body` / `mvp_body` take them
+// (the same products of a block in the same order, the blocks of a lane in the same order, the
+// same sum over the warp), so each token gets its one-token launch's bits.
+//
+// One block of 32 values of a row, unpacked once (`load`), against any number of tokens' blocks
+// of x (`dot`: `blockdot`'s sum).
+template <int K>
+struct BlockF {
+    float4 v[8];
+    const u8* rp;
+    u32 b;
+    __device__ __forceinline__ void load(const u8* rp_, u32 b_) {
+        rp = rp_;
+        b = b_;
+        if constexpr (K != K_Q4_K && K != K_Q6_K) {
+#pragma unroll
+            for (int j = 0; j < 8; j++) v[j] = dq<K>(rp, b, j);
+        }
+    }
+    __device__ __forceinline__ float dot(const float4* xv) const {
+        if constexpr (K == K_Q4_K || K == K_Q6_K) {
+            // (Their own sums over the stored integers: taken again per token.)
+            return blockdot<K>(rp, b, xv, blocksum<K>(xv));
+        } else {
+            float p = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; j++) p += v[j].x * xv[j].x + v[j].y * xv[j].y + v[j].z * xv[j].z + v[j].w * xv[j].w;
+            return p;
+        }
+    }
+};
+// Tokens a launch of the sweeps takes at most: fewer where a warp takes many rows (their sums
+// are a register each).
+#ifndef MVFT
+#define MVFT 8
+#endif
+// Block `wb` of the NM rows `rp` against block `xb` of the nt tokens' rows of x: a[m][t] += the
+// dot. `ws` / `ri`: the matrices and rows of the block scales (`BLOCK_SCALED`).
+template <int K, int NM>
+__device__ __forceinline__ void blockdots_ft(const u8* const* rp, u32 wb, const float* x, u32 xs, u32 xb, u32 nt, float (&a)[NM][MVFT],
+                                             const W* const* ws, const u32* ri) {
+#pragma unroll
+    for (int m = 0; m < NM; m++) {
+        BlockF<K> q;
+        q.load(rp[m], wb);
+#pragma unroll
+        for (int t = 0; t < MVFT; t++) {
+            if ((u32)t < nt) {
+                const float* xt = x + (u64)t * xs + 32 * xb;
+                float4 xv[8];
+#pragma unroll
+                for (int j = 0; j < 8; j++) xv[j] = *(const float4*)(xt + 4 * j);
+                float p = q.dot(xv);
+                if constexpr (BLOCK_SCALED(K)) p *= BSC(ws[m]->s, (ri[m] / ws[m]->sr) * ws[m]->ncb + (32 * xb) / ws[m]->sc);
+                a[m][t] += p;
+            }
+        }
+    }
+}
+template <int K>
+__device__ __forceinline__ void mvft_body(const W& w, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 mode, u32 nt) {
+    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#ifdef MV_ROWS
+    u32 r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * MV_ROWS;
+    if (r0 >= n_out) return;
+    float a[MV_ROWS][MVFT];
+    const u8* rps[MV_ROWS];
+    const W* ws[MV_ROWS];
+    u32 ri[MV_ROWS];
+#pragma unroll
+    for (int i = 0; i < MV_ROWS; i++) {
+#pragma unroll
+        for (int t = 0; t < MVFT; t++) a[i][t] = 0.f;
+        ri[i] = min(r0 + i, n_out - 1);
+        rps[i] = w.q + (u64)ri[i] * w.rb;
+        ws[i] = &w;
+    }
+    u32 b = lane;
+#if MV_STAGE
+    if constexpr (!BLOCK_SCALED(K)) {
+        if (mv_staged<K, MV_ROWS>(rps, n_in / 32, lane, warp,
+                                  [&](const u8* const* sm, u32 bb) { blockdots_ft<K, MV_ROWS>(sm, lane, x, xs, bb, nt, a, ws, ri); }))
+            b = n_in / 32;
+    }
+#endif
+    for (; b < n_in / 32; b += 32) blockdots_ft<K, MV_ROWS>(rps, b, x, xs, b, nt, a, ws, ri);
+#pragma unroll
+    for (int t = 0; t < MVFT; t++) {
+        if ((u32)t >= nt) break;
+#pragma unroll
+        for (int i = 0; i < MV_ROWS; i++) {
+            float sm = warp_sum(a[i][t]);
+            if (lane == 0 && r0 + i < n_out) {
+                float* o = y + (u64)t * ys + r0 + i;
+                *o = MVF_OUT(sm, w.f, *o, mode);
+            }
+        }
+    }
+#else
+    // (A warp per row, four values a lane: `rowdot`'s sums, as `mvt_body` takes them.)
+    u32 r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= n_out) return;
+    float acc[MVT];
+    const float* xp[MVT];
+#pragma unroll
+    for (int g = 0; g < MVT; g++) xp[g] = x + (u64)g * xs;
+    rowdot_t<K>(w, w.q + (u64)r * w.rb, w.s, r, xp, (1u << nt) - 1u, n_in / 32, lane, acc);
+    if (lane == 0) {
+#pragma unroll
+        for (int g = 0; g < MVT; g++) {
+            if ((u32)g < nt) {
+                float* o = y + (u64)g * ys + r;
+                *o = MVF_OUT(acc[g], w.f, *o, mode);
+            }
+        }
+    }
+#endif
 }
 
 // A gate / up pair (the language models' plans): y[tok][r] = act(W[r] . x) * (W2[r] . x), act SiLU
@@ -1050,6 +1179,59 @@ __device__ __forceinline__ void mvp_body(const W& w, const W& w2, const float* x
                 act = g / (1.0f + expf(-g));
             }
             y[(u64)blockIdx.y * ys + r0 + i] = act * u;
+        }
+    }
+}
+
+// `mvp_body` over up to MVFT tokens in one sweep of both matrices (`mvpft_K`), each token its
+// one-token launch's bits (as `mvft_body`).
+template <int K>
+__device__ __forceinline__ void mvpft_body(const W& w, const W& w2, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 gelu,
+                                           u32 nt) {
+    u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    u32 r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * MVP_ROWS;
+    if (r0 >= n_out) return;
+    float a[2 * MVP_ROWS][MVFT];
+    const u8* rps[2 * MVP_ROWS];
+    const W* ws[2 * MVP_ROWS];
+    u32 ri[2 * MVP_ROWS];
+#pragma unroll
+    for (int i = 0; i < MVP_ROWS; i++) {
+#pragma unroll
+        for (int t = 0; t < MVFT; t++) a[i][t] = a[MVP_ROWS + i][t] = 0.f;
+        u32 row = min(r0 + i, n_out - 1);
+        ri[i] = ri[MVP_ROWS + i] = row;
+        rps[i] = w.q + (u64)row * w.rb;
+        rps[MVP_ROWS + i] = w2.q + (u64)row * w2.rb;
+        ws[i] = &w;
+        ws[MVP_ROWS + i] = &w2;
+    }
+    u32 b = lane;
+#if MV_STAGE
+    if constexpr (!BLOCK_SCALED(K)) {
+        if (mv_staged<K, 2 * MVP_ROWS>(rps, n_in / 32, lane, warp, [&](const u8* const* sm, u32 bb) {
+                blockdots_ft<K, 2 * MVP_ROWS>(sm, lane, x, xs, bb, nt, a, ws, ri);
+            }))
+            b = n_in / 32;
+    }
+#endif
+    for (; b < n_in / 32; b += 32) blockdots_ft<K, 2 * MVP_ROWS>(rps, b, x, xs, b, nt, a, ws, ri);
+#pragma unroll
+    for (int t = 0; t < MVFT; t++) {
+        if ((u32)t >= nt) break;
+#pragma unroll
+        for (int i = 0; i < MVP_ROWS; i++) {
+            float g = warp_sum(a[i][t]) * w.f, u = warp_sum(a[MVP_ROWS + i][t]) * w2.f;
+            if (lane == 0 && r0 + i < n_out) {
+                float act;
+                if (gelu) {
+                    float tt = 0.7978845608f * (g + 0.044715f * g * g * g);
+                    act = g / (1.0f + expf(-2.0f * tt));
+                } else {
+                    act = g / (1.0f + expf(-g));
+                }
+                y[(u64)t * ys + r0 + i] = act * u;
+            }
         }
     }
 }
@@ -2790,8 +2972,10 @@ __device__ __forceinline__ void gemmhk_body(const W& w, const GemmH& p, float* f
 // against x's with dp4a and each block's sums scaled in f32. PAIR: a gate / up pair, y = act(W
 // x) (W2 x) (mode 0 SiLU, 1 tanh GELU); else mode 1 adds to y.
 template <int K>
+__device__ __forceinline__ constexpr bool has_mq();
+template <int K>
 __device__ __forceinline__ constexpr bool has_mvq() {
-    return K == K_Q4_K || K == K_Q6_K || K == K_Q8_0 || K == K_Q5_K || K == K_IQ4_XS;
+    return has_mq<K>();
 }
 // The formats `MQ` reads as int8 (also the routed experts' int8 matvecs, `mvxq_K`): those of the
 // int8 matvecs and the i-quants whose values are small integers on a grid, with signs, times a
@@ -2799,13 +2983,14 @@ __device__ __forceinline__ constexpr bool has_mvq() {
 // one, and the scale over 8).
 template <int K>
 __device__ __forceinline__ constexpr bool has_mq() {
-    return has_mvq<K>() || K == K_IQ2_XXS || K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ3_XXS || K == K_IQ3_S || K == K_IQ1_S ||
+    return K == K_Q4_K || K == K_Q6_K || K == K_Q8_0 || K == K_Q5_K || K == K_IQ4_XS || K == K_IQ4_NL || K == K_Q4_0 || K == K_Q3_K ||
+           K == K_IQ2_XXS || K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ3_XXS || K == K_IQ3_S || K == K_IQ1_S ||
            K == K_IQ1_M;
 }
 // Whether `MQ<K>` has a scale per 16 values (`s0` for the first 16 of a block, `s1` for the rest).
 template <int K>
 __device__ __forceinline__ constexpr bool mq16() {
-    return K == K_Q6_K || K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ1_M;
+    return K == K_Q6_K || K == K_Q3_K || K == K_IQ2_XS || K == K_IQ2_S || K == K_IQ1_M;
 }
 // The four bytes of `g` as int8, negated where bits 0..3 of `s` are set.
 __device__ __forceinline__ int sgn4(u32 g, u32 s) {
@@ -2910,6 +3095,54 @@ struct MQ {
 #pragma unroll
             for (int j = 0; j < 4; j++) iq4_vals(qs[j], t, w[j], w[j + 4]);
             d = h2f(h.x & 0xffff);
+        } else if constexpr (K == K_IQ4_NL || K == K_Q4_0) {
+            // Blocks of 18 bytes (2-byte aligned): d, then 16 bytes, byte i's low half value i
+            // and its high half value 16 + i: IQ4's table values, or Q4_0's nibble less 8.
+            const u8* B = rp + 18 * b;
+            u32 odd = (u32)(u64)(B + 2) & 2, fs = 8 * odd;
+            const u32* a = (const u32*)((u64)(B + 2) & ~(u64)3);
+            u32 r[5];
+#pragma unroll
+            for (int j = 0; j < 4; j++) r[j] = a[j];
+            // (Nothing past the block's last byte is read, as `ld32x8_h`.)
+            r[4] = *(const u16*)((const u8*)(a + 4) - (2 - odd));
+            const u32 t[4] = {kvalues_iq4nl_w[0], kvalues_iq4nl_w[1], kvalues_iq4nl_w[2], kvalues_iq4nl_w[3]};
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                u32 q = __funnelshift_r(r[j], r[j + 1], fs);
+                if constexpr (K == K_IQ4_NL) {
+                    iq4_vals(q, t, w[j], w[j + 4]);
+                } else {
+                    w[j] = (int)__vsub4(q & 0x0f0f0f0fu, 0x08080808u);
+                    w[j + 4] = (int)__vsub4((q >> 4) & 0x0f0f0f0fu, 0x08080808u);
+                }
+            }
+            d = h2f(rd16(B));
+        } else if constexpr (K == K_Q3_K) {
+            // Superblocks of 110 bytes: a bit a value (32 bytes), two bits a value (64), the
+            // sixteen 6-bit scales (12), d. A value is its two bits and its bit less 4, the
+            // scale of its 16 the 6 bits less 32.
+            const u8* B = rp + 110 * (b >> 3);
+            u32 sub = b & 7, n = sub >> 2, jj = sub & 3;
+            u32 qw[8], hw[8];
+            ld32x8_h(B + 32 + 32 * n, qw);
+            ld32x8_h(B, hw);
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                w[j] = (int)__vsub4(((qw[j] >> (2 * jj)) & 0x03030303u) | (((hw[j] >> (4 * n + jj)) & 0x01010101u) << 2), 0x04040404u);
+            u32 k = 8 * n + 2 * jj;
+            u32 a0 = rd32h(B + 96), a1 = rd32h(B + 100), tmp = rd32h(B + 104);
+            const u32 m1 = 0x03030303u, m2 = 0x0f0f0f0fu;
+            u32 aux;
+            switch (k >> 2) {
+                case 0: aux = (a0 & m2) | ((tmp & m1) << 4); break;
+                case 1: aux = (a1 & m2) | (((tmp >> 2) & m1) << 4); break;
+                case 2: aux = ((a0 >> 4) & m2) | (((tmp >> 4) & m1) << 4); break;
+                default: aux = ((a1 >> 4) & m2) | (((tmp >> 6) & m1) << 4); break;
+            }
+            s0 = (int)((aux >> (8 * (k & 3))) & 255u) - 32;
+            s1 = (int)((aux >> (8 * (k & 3) + 8)) & 255u) - 32;
+            d = h2f(rd16(B + 108));
         } else if constexpr (K == K_IQ2_XXS) {
             // Per block of 32: four grid indices (8 values each), then four 7-bit sign indices
             // and the 4-bit scale; values d (0.5 + ls) / 4 grid = d / 8 (2 ls + 1) grid.
@@ -3039,7 +3272,7 @@ struct MQ {
 #pragma unroll
             for (int j = 0; j < 8; j++) acc = __dp4a(w[j], xq[j], acc);
             if constexpr (K == K_Q4_K || K == K_Q5_K) return xd.x * d * (float)s0 * (float)acc - m * (float)s1 * xd.y;
-            else if constexpr (K == K_Q8_0) return xd.x * d * (float)acc;
+            else if constexpr (K == K_Q8_0 || K == K_IQ4_NL || K == K_Q4_0) return xd.x * d * (float)acc;
             else return xd.x * d * (float)(s0 * acc);
         }
     }
@@ -3503,7 +3736,7 @@ __device__ __forceinline__ void mq_dump_body(const u8* rp, u32 nb, int* q, float
             for (int j = 0; j < 8; j++)
 #pragma unroll
                 for (int i = 0; i < 4; i++) q[32 * b + 4 * j + i] = (int)(signed char)(u8)((u32)m.w[j] >> (8 * i));
-            float s0 = K == K_Q8_0 ? m.d : m.d * (float)m.s0;
+            float s0 = K == K_Q8_0 || K == K_IQ4_NL || K == K_Q4_0 ? m.d : m.d * (float)m.s0;
             sc[2 * b] = s0;
             sc[2 * b + 1] = mq16<K>() ? m.d * (float)m.s1 : s0;
         } else {
@@ -3670,6 +3903,14 @@ __device__ __forceinline__ void gemmix_any(const W* tab, const GemmP& p, const u
     }                                                                                                                                      \
     extern "C" __global__ void __launch_bounds__(256) mvp_##K(W w, W w2, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 gelu) { \
         mvp_body<K>(w, w2, x, y, n_in, n_out, xs, ys, gelu);                                                                               \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256)                                                                                      \
+        mvft_##K(W w, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 mode, u32 nt) {                                   \
+        mvft_body<K>(w, x, y, n_in, n_out, xs, ys, mode, nt);                                                                              \
+    }                                                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256)                                                                                      \
+        mvpft_##K(W w, W w2, const float* x, float* y, u32 n_in, u32 n_out, u32 xs, u32 ys, u32 gelu, u32 nt) {                            \
+        mvpft_body<K>(w, w2, x, y, n_in, n_out, xs, ys, gelu, nt);                                                                         \
     }                                                                                                                                      \
     extern "C" __global__ void __launch_bounds__(128) gemm_##K(W w, GemmP p) { gemm_body<K, false>(w, p); }                  \
     extern "C" __global__ void __launch_bounds__(128) gemmi_##K(W w, GemmP p) { gemmi_any<K>(w, p); }                         \

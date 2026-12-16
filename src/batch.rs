@@ -51,9 +51,10 @@ pub struct BatchOptions {
     /// `crate::gpu::Backend::decode_plan_multi_fast`) instead of the exact multi-token ones: a
     /// row's logits then differ from its one-token step's by rounding (~1e-4), so a reply may
     /// depend on the requests decoded with it. Default off (process-wide, see [`set_fast`]),
-    /// but on a backend that prefers them ([`crate::gpu::Backend::fast_rows_from`]: CUDA on a
-    /// unified-memory device), where only `set_fast(false)` (the server's `batch_fast=0`)
-    /// keeps the exact kernels.
+    /// but on a backend that prefers them ([`crate::gpu::Backend::fast_rows_from`]: none by
+    /// default; CUDA with `OXINFER_CUDA_MULTI_FAST=1`), where only `set_fast(false)` (the
+    /// server's `batch_fast=0`) keeps the exact kernels. CUDA has such kernels only with that
+    /// variable: its exact rows read each weight once for the step.
     pub fast: bool,
     /// The most prompt tokens a chunk reads while other requests of the model are decoding (0:
     /// the model's own prefill chunk; see [`chunk_for`]). Their steps wait for each chunk: a

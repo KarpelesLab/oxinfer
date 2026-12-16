@@ -261,15 +261,14 @@ pub(crate) fn sms() -> u32 {
 
 /// Whether the device in use shares the system's memory ([`INTEGRATED`]).
 /// Whether multi-token decode steps (speculative verification, batched rows) take the fast
-/// plans (`CudaBackend::build_plan_fast`): by default on a unified-memory device, where they
-/// were measured; `OXINFER_CUDA_MULTI_FAST=0` / `1`: never / on any device.
+/// plans (`CudaBackend::build_plan_fast`: the GEMMs for the formats without an int8 sweep,
+/// whose rows are not their one-token steps). Off: every format's multi-token step reads its
+/// weights once on the exact sweeps (`mvqt_K`, `mvft_K`), which on a DGX Spark are also the
+/// faster ones (docs/performance.md, "DGX Spark, CUDA: exact rows"). `OXINFER_CUDA_MULTI_FAST=1`
+/// takes the fast plans on any device.
 pub(crate) fn multi_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("OXINFER_CUDA_MULTI_FAST").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => integrated(),
-    })
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MULTI_FAST").is_ok_and(|v| v == "1"))
 }
 
 /// The driver and context [`pinned_alloc`] allocates with (a discrete card's).
@@ -850,6 +849,13 @@ struct GgKernels {
     pub(crate) mvqp: *mut c_void,
     /// `mvq3_K`: two or three int8 matvecs over one x in one launch (decode plans' q / k / v).
     pub(crate) mvq3: *mut c_void,
+    /// `mvft_K` / `mvpft_K`: `mv` and `mvp` over up to [`MVQT`] tokens in one sweep of the
+    /// weights, each token its one-token launch's bits (the multi-token steps of the formats on
+    /// the f32 matvecs).
+    pub(crate) mvft: *mut c_void,
+    pub(crate) mvpft: *mut c_void,
+    /// Whether the plans take `mvft` / `mvpft` for this format ([`mvft_kind`]).
+    pub(crate) mvft_on: bool,
     /// `mvqt_K`, `mvqpt_K`, `mvq3t_K`: the three over up to [`MVQT`] tokens in one sweep of the
     /// weights (null with `mvq`).
     pub(crate) mvqt: *mut c_void,
@@ -974,15 +980,57 @@ pub(crate) fn mvq_more(unified: bool) -> bool {
         .unwrap_or(unified)
 }
 
+/// Whether `kind` is one of the other formats `MQ` reads as int8 and gets the int8 matvecs too
+/// on a unified-memory device, as [`mvq_more`]'s two (`OXINFER_CUDA_MVQ_REST=0` / `1`: none /
+/// on any device). A step of several tokens then reads their weights once on the int8 sweep
+/// (`mvqt_K`), each token its one-token step's bits, where the f32 matvec's sweep costs as
+/// much as a read per token (DGX Spark, 17408 x 5120 at 8 tokens: IQ3_S 1165 us a grid row
+/// per token, 1555 on the f32 sweep; docs/performance.md). x is rounded to int8 per block of
+/// 32 as for the other int8 matvecs, the CPU's decode kernels and the routed experts.
+pub(crate) fn mvq_rest(kind: crate::ggml::GgmlType, unified: bool) -> bool {
+    use crate::ggml::GgmlType::*;
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQ_REST").ok().map(|v| v != "0"))
+        .unwrap_or(unified)
+        && matches!(
+            kind,
+            IQ4_NL | Q4_0 | Q3_K | IQ3_S | IQ3_XXS | IQ2_XXS | IQ2_XS | IQ2_S | IQ1_S | IQ1_M
+        )
+}
+
+/// Whether a step of several tokens runs the f32 matvecs of `kind` as one sweep of the weights
+/// (`mvft_K` / `mvpft_K`, each token its one-token step's bits) instead of a grid row per token
+/// (a read of the weights per token): on a unified-memory device, for the formats where the
+/// sweep measured faster there (a DGX Spark, 8 tokens over 17408 x 5120 / 5120 x 17408, us a
+/// grid row per token -> the sweep). Those on the matvec with a warp per row and four values a
+/// lane ([`mv_rows`] 0): F32 11832 / 11647 -> 2363 / 2457, F16 5779 / 5595 -> 957 / 1918, BF16
+/// 5774 / 5569 -> 920 / 1918, Q5_0 2396 / 2312 -> 472 / 822, Q4_1 2254 / 2137 -> 450 / 878, Q5_1
+/// 2622 / 2586 -> 453 / 1071, IQ1_S 1137 / 1141 -> 462 / 487, IQ1_M 1464 / 1496 -> 418 / 456;
+/// and Q8_0 3012 / 3008 -> 1629 / 1901, Q5_K 1929 / 1876 -> 1567 / 1617. The other formats
+/// with a lane per block of 32 were level or behind (each lane loads 8 tokens' 32 floats, 1
+/// KB of x for 18 bytes of weights: IQ3_S 1239 / 1177 -> 1555 / 1611, IQ2_S 721 / 744 -> 1631 /
+/// 1832, Q2_K 877 / 877 -> 1533 / 1589); on such a device they are on the int8 matvecs but for
+/// Q2_K ([`mvq_rest`]), whose sweep of 8 tokens costs a one-token step (IQ3_S 147 -> 190 us).
+/// Not measured on a discrete card. `OXINFER_CUDA_MVFT=0` / `1`: no format / every format, on
+/// any device.
+pub(crate) fn mvft_kind(kind: crate::ggml::GgmlType, unified: bool) -> bool {
+    use crate::ggml::GgmlType::*;
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVFT").ok().map(|v| v != "0")) {
+        Some(on) => on,
+        None => unified && (mv_rows(kind, unified) == 0 || matches!(kind, Q8_0 | Q5_K)),
+    }
+}
+
 /// Whether Q5_K and IQ4_XS with the int8 matvecs ([`mvq_more`]) also take their multi-token
-/// sweep (`mvqt_K`), which a fast multi-token plan then takes instead of the GEMM. Not by
-/// default: on a DGX Spark, Qwen3.8-27B UD-Q4_K_M's 8-token steps took 125.6 ms on it against
-/// 120.6 on the GEMMs, and its DSpark drafting (7 drafts a round) fell from 29.7 to 20.3 tok/s on
-/// the code prompt (docs/performance.md), though 2- and 4-row steps were faster (82.0 / 94.1 ms
-/// against 91.0 / 100.8). `OXINFER_CUDA_MVQT_MORE=1` takes it.
+/// sweep (`mvqt_K`: each token its one-token step's bits), as Q4_K, Q6_K and Q8_0 do. On a DGX
+/// Spark, Qwen3.8-27B UD-Q4_K_M's exact steps of 2 / 4 / 8 rows take 79 / 88 / 110 ms with it
+/// against 117 / 209 / 393 without (a read of those weights per token) and 92 / 100 / 120 on the
+/// fast plans' GEMMs (docs/performance.md). `OXINFER_CUDA_MVQT_MORE=0` reads them once per
+/// token again (and gives them to the GEMMs of a fast plan, [`multi_fast`]).
 pub(crate) fn mvqt_more() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQT_MORE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_MVQT_MORE").map_or(true, |v| v != "0"))
 }
 
 /// Whether the matvecs of `kind` read their rows through shared memory (`MV_STAGE` in
@@ -1770,10 +1818,11 @@ impl CudaBackend {
     fn gg_compile(&self, kind: crate::ggml::GgmlType, rows: u32) -> Option<GgKernels> {
         let q8 = {
             use crate::ggml::GgmlType::*;
-            matches!(kind, Q4_K | Q6_K | Q8_0) || (matches!(kind, Q5_K | IQ4_XS) && mvq_more(integrated()))
+            matches!(kind, Q4_K | Q6_K | Q8_0) || (matches!(kind, Q5_K | IQ4_XS) && mvq_more(integrated())) || mvq_rest(kind, integrated())
         };
         let defs = if mv_stage(kind, integrated()) { "#define MV_STAGE 1\n" } else { "" };
         let mut k = self.gg_compile_id(kind.id(), &kind.to_string(), rows, q8, defs)?;
+        k.mvft_on = mvft_kind(kind, integrated());
         if matches!(kind, crate::ggml::GgmlType::Q5_K | crate::ggml::GgmlType::IQ4_XS) && !mvqt_more() {
             // Their multi-token steps keep the GEMM ([`mvqt_more`]).
             (k.mvqt, k.mvqpt, k.mvq3t) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
@@ -1882,6 +1931,9 @@ impl CudaBackend {
                     mvq: q8.then(|| get(format!("mvq_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvqp: q8.then(|| get(format!("mvqp_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3: q8.then(|| get(format!("mvq3_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
+                    mvft: get(format!("mvft_{id}")).unwrap_or(std::ptr::null_mut()),
+                    mvft_on: false,
+                    mvpft: get(format!("mvpft_{id}")).unwrap_or(std::ptr::null_mut()),
                     mvqt: q8.then(|| get(format!("mvqt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvqpt: q8.then(|| get(format!("mvqpt_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
                     mvq3t: q8.then(|| get(format!("mvq3t_{id}"))).flatten().unwrap_or(std::ptr::null_mut()),
@@ -3550,17 +3602,21 @@ impl Backend for CudaBackend {
             .map(|p| Box::new(p) as Box<dyn crate::gpu::decode::DecodePlan + 's>)
     }
 
-    /// On a unified-memory device a step of two rows already runs faster on the GEMMs (DGX
-    /// Spark, Qwen3.8-27B UD-Q4_K_M: 146 ms on the exact matvecs, 87 ms a one-token step;
-    /// docs/performance.md).
+    fn steps_bound_by_reads(&self) -> bool {
+        integrated()
+    }
+
+    /// With the fast plans asked for (`multi_fast`, `OXINFER_CUDA_MULTI_FAST=1`), from two
+    /// rows on. Not by default: the exact sweeps read each weight once for a step's rows too
+    /// and run faster than the GEMMs on a DGX Spark (Qwen3.8-27B UD-Q4_K_M, 2 / 4 / 8 rows:
+    /// 78 / 86 / 104 ms against 92 / 100 / 120; docs/performance.md).
     fn fast_rows_from(&self) -> Option<usize> {
         (multi_fast() && !crate::gpu::exact()).then_some(2)
     }
 
     /// The matmuls of the multi-token steps as the prefill plans' GEMMs
-    /// (`CudaBackend::build_plan_fast`) where that measured faster, a unified-memory device
-    /// (`OXINFER_CUDA_MULTI_FAST=0` / `1`: never / on any device); else, and for a graph those
-    /// GEMMs do not take, the exact plan.
+    /// (`CudaBackend::build_plan_fast`) when asked for (`OXINFER_CUDA_MULTI_FAST=1`); else, and
+    /// for a graph those GEMMs do not take, the exact plan.
     fn decode_plan_multi_fast<'s>(
         &'s self,
         g: &crate::gpu::decode::Graph,
@@ -5566,6 +5622,15 @@ mod tests {
             let mut dense2 = vec![0f32; n_out * n_in];
             m2.dequantize_rows(0, n_out, &mut dense2);
             let cw2 = be.upload_weight(&WeightRef::Gguf(&m2)).unwrap();
+            // The two with a factor on their sums (`W::f`), for the sweeps' comparison: a
+            // product and a sum the compiler may fuse in one kernel and not in the other.
+            let scaled_m = [(&bytes, 0.37f32), (&bytes2, 1.9)].map(|(b, f)| {
+                let mut m = GgufMatrix::from_bytes(kind, b, n_out, n_in).unwrap();
+                m.set_factor(f).is_ok().then_some(m)
+            });
+            let scaled_cw = scaled_m
+                .each_ref()
+                .map(|m| m.as_ref().and_then(|m| be.upload_weight(&WeightRef::Gguf(m))));
             for mode in 0u32..2 {
                 let mut r = vec![0f32; t * n_out];
                 let mut mag = vec![0f64; t * n_out];
@@ -5604,6 +5669,65 @@ mod tests {
                 ];
                 assert!(be.launch(k.mv, (no.div_ceil(k.mv_block), t as u32), k.mv_threads, &mut args));
                 check("matvec", 2e-6);
+                // One sweep of the weights for the tokens (`mvft` / `mvpft`, up to `MVQT` a
+                // launch): each token's bits are its own grid row's (`mv` / `mvp`), with this
+                // device's rows per warp and with the others.
+                let (_, wg2s) = Wg::of(&cw2).unwrap();
+                let mut sets = vec![(w, wg2s, "")];
+                if let [Some(a), Some(b)] = &scaled_cw {
+                    sets.push((Wg::of(a).unwrap().1, Wg::of(b).unwrap().1, ", scaled"));
+                }
+                let sweeps_same = |kk: &GgKernels, what: &str| {
+                    for &(w, wg2s, scaled) in &sets {
+                        let run = |pair: bool, sweep: bool| -> Vec<u32> {
+                            assert!(be.htod(dy, &y0));
+                            let (f, block) = match (pair, sweep) {
+                                (false, false) => (kk.mv, kk.mv_block),
+                                (false, true) => (kk.mvft, kk.mv_block),
+                                (true, false) => (kk.mvp, kk.mvp_block),
+                                (true, true) => (kk.mvpft, kk.mvp_block),
+                            };
+                            for j0 in (0..t).step_by(if sweep { MVQT as usize } else { t }) {
+                                let nt = (t - j0).min(MVQT as usize) as u32;
+                                let (dx, dy) = (dx + (j0 * xs * 4) as u64, dy + (j0 * n_out * 4) as u64);
+                                let mut a = vec![&w as *const _ as *mut c_void];
+                                if pair {
+                                    a.push(&wg2s as *const _ as *mut c_void);
+                                }
+                                a.extend([
+                                    &dx as *const _ as *mut c_void,
+                                    &dy as *const _ as *mut c_void,
+                                    &ni as *const _ as *mut c_void,
+                                    &no as *const _ as *mut c_void,
+                                    &xsu as *const _ as *mut c_void,
+                                    &ysu as *const _ as *mut c_void,
+                                    &mode as *const _ as *mut c_void,
+                                ]);
+                                if sweep {
+                                    a.push(&nt as *const _ as *mut c_void);
+                                }
+                                let grid = (no.div_ceil(block), if sweep { 1 } else { t as u32 });
+                                assert!(be.launch(f, grid, kk.mv_threads, &mut a));
+                            }
+                            let mut y = vec![0f32; t * n_out];
+                            assert!(be.dtoh(&mut y, dy));
+                            y.iter().map(|v| v.to_bits()).collect()
+                        };
+                        for pair in [false, true] {
+                            if (if pair { kk.mvpft } else { kk.mvft }).is_null() {
+                                continue;
+                            }
+                            let (a, b) = (run(pair, false), run(pair, true));
+                            let n = a.iter().zip(&b).filter(|(a, b)| a != b).count();
+                            assert!(
+                                n == 0,
+                                "{kind} {what}{scaled} mode {mode}, pair {pair}: {n} of {} values of the sweep differ from the grid rows'",
+                                a.len()
+                            );
+                        }
+                    }
+                };
+                sweeps_same(&k, "sweep");
                 // The int8 matvec (`mvq`): x rounded by `dq8_x` (the CPU's `quantize_act` bytes and
                 // scales), then against the definition over those values; and its gate / up pair.
                 if !k.mvq.is_null() {
@@ -5869,6 +5993,7 @@ mod tests {
                     assert!(be.htod(dy, &y0));
                     assert!(be.launch(kr.mv, (no.div_ceil(kr.mv_block), t as u32), kr.mv_threads, &mut args));
                     check(&format!("matvec, {rows} rows per warp"), 2e-6);
+                    sweeps_same(&kr, &format!("sweep, {rows} rows per warp"));
                 }
                 // The gate / up pair (`mvp`) with this matrix as the gate and `m2` as the up:
                 // act(g) * u, SiLU (mode 0) or GELU (mode 1), against the f64 definition, to
@@ -6289,7 +6414,9 @@ mod tests {
         assert!(be.bind());
         let n_in = 256 * 16;
         let mut seed = 11u64;
-        for kind in [Q8_0, Q6_K, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M] {
+        for kind in [
+            Q8_0, Q6_K, IQ4_XS, IQ4_NL, Q4_0, Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M,
+        ] {
             let k = be.gg_kernels(kind).expect("kernels");
             assert!(!k.mq_dump.is_null(), "{kind}: no mq_dump");
             let bytes = random_blocks(kind, n_in / kind.block_size(), &mut seed);
@@ -6339,6 +6466,20 @@ mod tests {
     /// the keys and values and the recurrent states.
     #[test]
     fn ggml_plans_match_single_token_steps() {
+        ggml_plans_case(false);
+    }
+
+    /// The exact parts of [`ggml_plans_match_single_token_steps`] over other formats (IQ4_NL,
+    /// IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS, IQ1_S, IQ1_M, Q2_K, Q4_1 in the places of that graph's): multi-token
+    /// steps and batched rows give the single-token steps' bits, on the f32 matvecs' sweeps
+    /// (`mvft_K`, `mvpft_K`) and on the int8 ones where a format has them.
+    #[test]
+    fn ggml_plans_rows_match_in_other_formats() {
+        ggml_plans_case(true);
+    }
+
+    /// `alt`: the other formats, and only the comparisons that are bit for bit.
+    fn ggml_plans_case(alt: bool) {
         use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
         use crate::gpu::decode::{DecodePlan, GdnRule, Graph, LinMode, Op, Slot, Step};
         use crate::model::LayerCache;
@@ -6365,6 +6506,18 @@ mod tests {
             (Q8_0, nv, h, 0.05),
             (Q4_0, h, value_dim, 0.05),
         ];
+        let specs = if alt {
+            let kinds = [
+                IQ4_NL, IQ2_XS, IQ3_XXS, IQ1_S, IQ2_S, IQ2_S, IQ1_M, IQ2_XXS, IQ4_NL, F32, Q2_K, Q4_1,
+            ];
+            let mut s = specs;
+            for (spec, k) in s.iter_mut().zip(kinds) {
+                spec.0 = k;
+            }
+            s
+        } else {
+            specs
+        };
         let ms: Vec<GgufMatrix> = specs
             .iter()
             .map(|&(kind, n_out, n_in, f)| {
@@ -6586,10 +6739,162 @@ mod tests {
             );
             let scale = a.iter().fold(0f32, |m, v| m.max(v.abs()));
             let worst = a.iter().zip(b).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+            // (The other formats' coarser grids: not bounded here.)
             assert!(
-                worst <= 3e-2 * scale,
+                alt || worst <= 3e-2 * scale,
                 "int8 plan: {what} differ by {worst:.2e} (largest value {scale:.2e})"
             );
+        }
+        // Batched rows (`step_rows`, the server's concurrent requests): eight sequences at
+        // different positions, a token of each per step, give each sequence's one-token steps'
+        // bits (hidden states, keys, values, recurrent states, and every other step the captured
+        // values, `step_rows_capture`), with the f32 and int8 matvecs; on the fast multi-token
+        // plans (the rows in one GEMM) they are within the GEMMs' rounding of them.
+        let rows_case = |what: &str, one: &dyn DecodePlan, multi: &dyn DecodePlan, exact: bool| {
+            use crate::gpu::decode::Row;
+            // (Starts past 256 positions: attention split over chunks of keys.)
+            let (starts, steps) = ([0usize, 5, 11, 40, 130, 255, 300, 517], 19usize);
+            let nseq = starts.len();
+            // Sequence j's token i: input row (3 i + j) % n at position i.
+            let tok = |j: usize, i: usize| (3 * i + j) % n;
+            struct Seq {
+                slot: Slot,
+                cache: LayerCache,
+                s0: Vec<f32>,
+                s1: Vec<f32>,
+                hs: Vec<f32>,
+                caps: Vec<f32>,
+            }
+            let nc = nh * hd;
+            // Whether batched step `st` reads the captured values back.
+            let captured = |st: usize| st % 2 == 1 && st + 2 < steps;
+            let fresh = || Seq {
+                slot: Slot(None),
+                cache: LayerCache::new(nkv, hd),
+                s0: vec![0f32; nv * hdk * hdv],
+                s1: vec![0f32; (kc - 1) * conv_dim],
+                hs: Vec::new(),
+                caps: Vec::new(),
+            };
+            let single = |q: &mut Seq, j: usize, i: usize, kept: bool| {
+                let mut hid = vec![0f32; h];
+                let mut cap = vec![0f32; nc];
+                let mut kv = [&mut q.cache];
+                let mut states: [&mut [f32]; 2] = [&mut q.s0, &mut q.s1];
+                let r = tok(j, i);
+                assert!(one.step(
+                    &mut q.slot,
+                    Step {
+                        pos: i,
+                        t: 1,
+                        rope_cs: &cs[(i % n) * hd..(i % n + 1) * hd],
+                        x: &xin[r * h..(r + 1) * h],
+                        x2: &[],
+                        kv: &mut kv,
+                        states: &mut states,
+                        hidden: &mut hid,
+                        logits: None,
+                        params: None,
+                        capture: Some(&mut cap),
+                        scratch: false,
+                        states_kept: kept,
+                    },
+                ));
+                q.hs.extend_from_slice(&hid);
+                if i >= starts[j] && captured(i - starts[j]) {
+                    q.caps.extend_from_slice(&cap);
+                }
+            };
+            let mut alone: Vec<Seq> = (0..nseq).map(|_| fresh()).collect();
+            let mut batch: Vec<Seq> = (0..nseq).map(|_| fresh()).collect();
+            for j in 0..nseq {
+                for i in 0..starts[j] + steps {
+                    single(&mut alone[j], j, i, i > 0);
+                }
+                for i in 0..starts[j] {
+                    single(&mut batch[j], j, i, i > 0);
+                }
+            }
+            for st in 0..steps {
+                // The last steps as one-token steps again: a slot goes from rows back to steps.
+                if st + 2 >= steps {
+                    for (j, q) in batch.iter_mut().enumerate() {
+                        single(q, j, starts[j] + st, true);
+                    }
+                    continue;
+                }
+                let mut hid = vec![0f32; nseq * h];
+                #[allow(clippy::type_complexity)]
+                let mut parts: Vec<(&mut Slot, [&mut LayerCache; 1], [&mut [f32]; 2])> = batch
+                    .iter_mut()
+                    .map(|q| (&mut q.slot, [&mut q.cache], [&mut q.s0[..], &mut q.s1[..]]))
+                    .collect();
+                let mut rows: Vec<Row> = parts
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(j, (slot, kv, states))| {
+                        let (i, r) = (starts[j] + st, tok(j, starts[j] + st));
+                        Row {
+                            slot,
+                            pos: i,
+                            rope_cs: &cs[(i % n) * hd..(i % n + 1) * hd],
+                            x: &xin[r * h..(r + 1) * h],
+                            x2: &[],
+                            kv: &mut kv[..],
+                            states: &mut states[..],
+                            states_kept: st > 0,
+                        }
+                    })
+                    .collect();
+                let mut cap = vec![0f32; nseq * nc];
+                if captured(st) {
+                    assert!(
+                        multi.step_rows_capture(&mut rows, &mut hid, None, &mut cap),
+                        "{what}: step_rows_capture declined"
+                    );
+                } else {
+                    assert!(multi.step_rows(&mut rows, &mut hid, None), "{what}: step_rows declined");
+                }
+                drop(rows);
+                drop(parts);
+                for (j, q) in batch.iter_mut().enumerate() {
+                    q.hs.extend_from_slice(&hid[j * h..(j + 1) * h]);
+                    if captured(st) {
+                        q.caps.extend_from_slice(&cap[j * nc..(j + 1) * nc]);
+                    }
+                }
+            }
+            for (j, (a, b)) in alone.iter().zip(&batch).enumerate() {
+                let same = |x: &[f32], y: &[f32]| {
+                    let scale = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    x.len() == y.len()
+                        && x.iter().zip(y).all(|(p, q)| {
+                            if exact {
+                                p.to_bits() == q.to_bits()
+                            } else {
+                                (p - q).abs() <= 5e-2 * scale
+                            }
+                        })
+                };
+                assert_eq!(b.cache.len, starts[j] + steps);
+                assert!(same(&a.hs, &b.hs), "{what} rows: sequence {j}'s hidden states differ");
+                assert_eq!(a.caps.len(), (steps - 2) / 2 * nc);
+                assert!(same(&a.caps, &b.caps), "{what} rows: sequence {j}'s captured values differ");
+                assert!(same(a.cache.data().0, b.cache.data().0), "{what} rows: sequence {j}'s keys differ");
+                assert!(
+                    same(a.cache.data().1, b.cache.data().1),
+                    "{what} rows: sequence {j}'s values differ"
+                );
+                assert!(
+                    same(&a.s0, &b.s0) && same(&a.s1, &b.s1),
+                    "{what} rows: sequence {j}'s states differ"
+                );
+            }
+        };
+        if alt {
+            rows_case("f32", &one, &multi, true);
+            rows_case("int8", &one_q, &multi_q, true);
+            return;
         }
         // Prefill steps: 40 tokens, then 67 on top of them (GEMMs from 8 tokens on).
         let rp = run(&pf, &[40, 67]);
@@ -6752,156 +7057,13 @@ mod tests {
                 );
             }
         }
-        // Batched rows (`step_rows`, the server's concurrent requests): eight sequences at
-        // different positions, a token of each per step, give each sequence's one-token steps'
-        // bits (hidden states, keys, values, recurrent states, and every other step the captured
-        // values, `step_rows_capture`), with the f32 and int8 matvecs; on the fast multi-token
-        // plans (the rows in one GEMM) they are within the GEMMs' rounding of them.
         for (what, one, multi, exact) in [
             ("f32", &one, &multi, true),
             ("int8", &one_q, &multi_q, true),
             ("fast f16", &one, &fast_h, false),
             ("fast int8", &one_q, &fast_q, false),
         ] {
-            use crate::gpu::decode::Row;
-            // (Starts past 256 positions: attention split over chunks of keys.)
-            let (starts, steps) = ([0usize, 5, 11, 40, 130, 255, 300, 517], 19usize);
-            let nseq = starts.len();
-            // Sequence j's token i: input row (3 i + j) % n at position i.
-            let tok = |j: usize, i: usize| (3 * i + j) % n;
-            struct Seq {
-                slot: Slot,
-                cache: LayerCache,
-                s0: Vec<f32>,
-                s1: Vec<f32>,
-                hs: Vec<f32>,
-                caps: Vec<f32>,
-            }
-            let nc = nh * hd;
-            // Whether batched step `st` reads the captured values back.
-            let captured = |st: usize| st % 2 == 1 && st + 2 < steps;
-            let fresh = || Seq {
-                slot: Slot(None),
-                cache: LayerCache::new(nkv, hd),
-                s0: vec![0f32; nv * hdk * hdv],
-                s1: vec![0f32; (kc - 1) * conv_dim],
-                hs: Vec::new(),
-                caps: Vec::new(),
-            };
-            let single = |q: &mut Seq, j: usize, i: usize, kept: bool| {
-                let mut hid = vec![0f32; h];
-                let mut cap = vec![0f32; nc];
-                let mut kv = [&mut q.cache];
-                let mut states: [&mut [f32]; 2] = [&mut q.s0, &mut q.s1];
-                let r = tok(j, i);
-                assert!(one.step(
-                    &mut q.slot,
-                    Step {
-                        pos: i,
-                        t: 1,
-                        rope_cs: &cs[(i % n) * hd..(i % n + 1) * hd],
-                        x: &xin[r * h..(r + 1) * h],
-                        x2: &[],
-                        kv: &mut kv,
-                        states: &mut states,
-                        hidden: &mut hid,
-                        logits: None,
-                        params: None,
-                        capture: Some(&mut cap),
-                        scratch: false,
-                        states_kept: kept,
-                    },
-                ));
-                q.hs.extend_from_slice(&hid);
-                if i >= starts[j] && captured(i - starts[j]) {
-                    q.caps.extend_from_slice(&cap);
-                }
-            };
-            let mut alone: Vec<Seq> = (0..nseq).map(|_| fresh()).collect();
-            let mut batch: Vec<Seq> = (0..nseq).map(|_| fresh()).collect();
-            for j in 0..nseq {
-                for i in 0..starts[j] + steps {
-                    single(&mut alone[j], j, i, i > 0);
-                }
-                for i in 0..starts[j] {
-                    single(&mut batch[j], j, i, i > 0);
-                }
-            }
-            for st in 0..steps {
-                // The last steps as one-token steps again: a slot goes from rows back to steps.
-                if st + 2 >= steps {
-                    for (j, q) in batch.iter_mut().enumerate() {
-                        single(q, j, starts[j] + st, true);
-                    }
-                    continue;
-                }
-                let mut hid = vec![0f32; nseq * h];
-                #[allow(clippy::type_complexity)]
-                let mut parts: Vec<(&mut Slot, [&mut LayerCache; 1], [&mut [f32]; 2])> = batch
-                    .iter_mut()
-                    .map(|q| (&mut q.slot, [&mut q.cache], [&mut q.s0[..], &mut q.s1[..]]))
-                    .collect();
-                let mut rows: Vec<Row> = parts
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(j, (slot, kv, states))| {
-                        let (i, r) = (starts[j] + st, tok(j, starts[j] + st));
-                        Row {
-                            slot,
-                            pos: i,
-                            rope_cs: &cs[(i % n) * hd..(i % n + 1) * hd],
-                            x: &xin[r * h..(r + 1) * h],
-                            x2: &[],
-                            kv: &mut kv[..],
-                            states: &mut states[..],
-                            states_kept: st > 0,
-                        }
-                    })
-                    .collect();
-                let mut cap = vec![0f32; nseq * nc];
-                if captured(st) {
-                    assert!(
-                        multi.step_rows_capture(&mut rows, &mut hid, None, &mut cap),
-                        "{what}: step_rows_capture declined"
-                    );
-                } else {
-                    assert!(multi.step_rows(&mut rows, &mut hid, None), "{what}: step_rows declined");
-                }
-                drop(rows);
-                drop(parts);
-                for (j, q) in batch.iter_mut().enumerate() {
-                    q.hs.extend_from_slice(&hid[j * h..(j + 1) * h]);
-                    if captured(st) {
-                        q.caps.extend_from_slice(&cap[j * nc..(j + 1) * nc]);
-                    }
-                }
-            }
-            for (j, (a, b)) in alone.iter().zip(&batch).enumerate() {
-                let same = |x: &[f32], y: &[f32]| {
-                    let scale = x.iter().fold(0f32, |m, v| m.max(v.abs()));
-                    x.len() == y.len()
-                        && x.iter().zip(y).all(|(p, q)| {
-                            if exact {
-                                p.to_bits() == q.to_bits()
-                            } else {
-                                (p - q).abs() <= 5e-2 * scale
-                            }
-                        })
-                };
-                assert_eq!(b.cache.len, starts[j] + steps);
-                assert!(same(&a.hs, &b.hs), "{what} rows: sequence {j}'s hidden states differ");
-                assert_eq!(a.caps.len(), (steps - 2) / 2 * nc);
-                assert!(same(&a.caps, &b.caps), "{what} rows: sequence {j}'s captured values differ");
-                assert!(same(a.cache.data().0, b.cache.data().0), "{what} rows: sequence {j}'s keys differ");
-                assert!(
-                    same(a.cache.data().1, b.cache.data().1),
-                    "{what} rows: sequence {j}'s values differ"
-                );
-                assert!(
-                    same(&a.s0, &b.s0) && same(&a.s1, &b.s1),
-                    "{what} rows: sequence {j}'s states differ"
-                );
-            }
+            rows_case(what, one, multi, exact);
         }
         // An input the GEMMs cannot take (here not a number) declines the step and leaves the
         // host's caches and states alone.
@@ -7260,6 +7422,121 @@ mod tests {
             outs[0].iter().zip(&outs[1]).all(|(p, q)| p.to_bits() == q.to_bits()),
             "the reloaded model's results differ"
         );
+    }
+
+    /// Times the matvecs of a step of `BENCH_T` tokens (default 8) per format (`BENCH_KINDS`,
+    /// ggml type ids): one token, a grid row per token, and one sweep of the weights for the
+    /// tokens (`mvft`; `mvqt` on the int8 rows), in microseconds (best of rounds).
+    /// `cargo test --profile ci --lib ggml_sweep_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn ggml_sweep_bench() {
+        use crate::ggml::{GgmlType, GgufMatrix, random_blocks};
+        let Some(be) = backend() else { return };
+        assert!(be.bind());
+        let kinds: Vec<u32> = std::env::var("BENCH_KINDS")
+            .map(|v| v.split(',').map(|k| k.parse().unwrap()).collect())
+            .unwrap_or_else(|_| vec![20, 21, 18, 11, 22, 23, 13]);
+        let t: usize = std::env::var("BENCH_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let mut seed = 5;
+        let sync = || assert_eq!(unsafe { be.cu.cuCtxSynchronize() }, 0);
+        let timed = |f: &dyn Fn()| {
+            let mut best = f64::MAX;
+            for _ in 0..7 {
+                sync();
+                let t0 = Instant::now();
+                for _ in 0..5 {
+                    f();
+                }
+                sync();
+                best = best.min(t0.elapsed().as_secs_f64() / 5.0);
+            }
+            best * 1e6
+        };
+        for id in kinds {
+            let kind = GgmlType::from_id(id).unwrap();
+            for (n_out, n_in) in [(17408usize, 5120usize), (5120, 17408)] {
+                let bytes = random_blocks(kind, n_out * n_in / kind.block_size(), &mut seed);
+                let m = GgufMatrix::from_bytes(kind, &bytes, n_out, n_in).unwrap();
+                let cw = be.upload_weight(&WeightRef::Gguf(&m)).unwrap();
+                let (k, w) = Wg::of(&cw).unwrap();
+                let x: Vec<f32> = (0..t * n_in).map(|_| rnd(&mut seed)).collect();
+                let dx = be.upload_bytes(x.as_ptr() as *const u8, x.len() * 4).unwrap();
+                let (mut dy, mut xq, mut xd) = (0u64, 0u64, 0u64);
+                assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut dy, t * n_out * 4) }, 0);
+                assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xq, t * n_in) }, 0);
+                assert_eq!(unsafe { be.cu.cuMemAlloc_v2(&mut xd, t * n_in / 32 * 8) }, 0);
+                let (ni, no, zero, nt) = (n_in as u32, n_out as u32, 0u32, t.min(MVQT as usize) as u32);
+                let mv = |f: *mut c_void, gy: u32, sweep: bool| {
+                    let mut a = vec![
+                        &w as *const _ as *mut c_void,
+                        &dx as *const _ as *mut c_void,
+                        &dy as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &no as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &no as *const _ as *mut c_void,
+                        &zero as *const _ as *mut c_void,
+                    ];
+                    if sweep {
+                        a.push(&nt as *const _ as *mut c_void);
+                    }
+                    assert!(be.launch(f, (no.div_ceil(k.mv_block), gy), k.mv_threads, &mut a));
+                };
+                let mvq = |f: *mut c_void, gy: u32, sweep: bool| {
+                    let mut a = vec![
+                        &w as *const _ as *mut c_void,
+                        &xq as *const _ as *mut c_void,
+                        &xd as *const _ as *mut c_void,
+                        &dy as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &no as *const _ as *mut c_void,
+                        &no as *const _ as *mut c_void,
+                        &zero as *const _ as *mut c_void,
+                    ];
+                    if sweep {
+                        a.push(&nt as *const _ as *mut c_void);
+                    }
+                    assert!(be.launch(f, (no.div_ceil(k.mv_threads / 32), gy), k.mv_threads, &mut a));
+                };
+                let gb = bytes.len() as f64 / 1e9;
+                let mut line = format!("{kind} {n_out} x {n_in}, {nt} tokens:");
+                let one = timed(&|| mv(k.mv, 1, false));
+                line += &format!(
+                    " f32 one {one:.0} us ({:.0} GB/s), grid {:.0}",
+                    gb / one * 1e6,
+                    timed(&|| mv(k.mv, nt, false))
+                );
+                if !k.mvft.is_null() {
+                    line += &format!(", sweep {:.0}", timed(&|| mv(k.mvft, 1, true)));
+                }
+                if !k.mvq.is_null() {
+                    let mut a = [
+                        &dx as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &ni as *const _ as *mut c_void,
+                        &xq as *const _ as *mut c_void,
+                        &xd as *const _ as *mut c_void,
+                    ];
+                    assert!(be.launch(k.dq8_x, ((ni / 32).div_ceil(8), t as u32), 256, &mut a));
+                    line += &format!(
+                        "; int8 one {:.0} us, grid {:.0}",
+                        timed(&|| mvq(k.mvq, 1, false)),
+                        timed(&|| mvq(k.mvq, nt, false))
+                    );
+                    if !k.mvqt.is_null() {
+                        line += &format!(", sweep {:.0}", timed(&|| mvq(k.mvqt, 1, true)));
+                    }
+                }
+                eprintln!("{line}");
+                be.free_weight(&cw);
+                unsafe {
+                    for b in [dx, dy, xq, xd] {
+                        be.cu.cuMemFree_v2(b);
+                    }
+                }
+            }
+        }
     }
 
     /// `cargo test --profile ci --lib ggml_bench -- --ignored --nocapture`: the ggml matvec (GB/s

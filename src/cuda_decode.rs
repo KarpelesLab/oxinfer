@@ -83,10 +83,12 @@ const PF_ATTN: usize = 32;
 /// GEMM reads them once for all the tokens (DGX Spark, Qwen3.8-27B UD-Q4_K_M: 4 tokens in 250 ms
 /// on the matvecs, 8 in 119 on the GEMMs; docs/performance.md). `OXINFER_CUDA_GEMM_MIN=N` sets it.
 /// Whether a fast multi-token plan runs a matmul over this format as a GEMM: the formats
-/// without a matvec over several tokens in one sweep of the weights (`mvqt_K`), which a
-/// multi-token step otherwise reads once per token. On a DGX Spark the `mvqt_K` formats are
-/// faster on their matvec at these sizes (Llama-3.2-1B Q4_K_M, all Q4_K and Q6_K: 8 rows in 6.9
-/// ms against 8.8 on the GEMMs, 2 in 5.3 against 8.0; docs/performance.md).
+/// without an int8 matvec over several tokens in one sweep of the weights (`mvqt_K`: on a
+/// unified-memory device only Q2_K, the Q4_1 / Q5_0 / Q5_1 and float formats are left without
+/// one, `super::mvq_rest`). On a DGX Spark the `mvqt_K` formats are faster on their matvec at
+/// these sizes (Llama-3.2-1B Q4_K_M, all Q4_K and Q6_K: 8 rows in 6.9 ms against 8.8 on the
+/// GEMMs, 2 in 5.3 against 8.0; Qwen3.8-27B UD-Q3_K_XL with every format on its sweep: 8 rows
+/// in 84 ms against 101 with its IQ3 and Q3_K matrices on the GEMMs; docs/performance.md).
 /// `OXINFER_CUDA_MULTI_GEMM=all`: the GEMM for every GGUF format.
 fn gemm_format(k: &super::GgKernels) -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1614,8 +1616,8 @@ impl CudaBackend {
     /// Compiles `g` as a fast multi-token plan (`Backend::decode_plan_multi_fast`: speculative
     /// verification, batched rows): a multi-token plan (the recurrent ops' inputs kept for a
     /// rewind, the rows' kernels) whose matmuls over the GGUF formats without a multi-token
-    /// matvec ([`gemm_format`]: every format but Q4_K, Q6_K and Q8_0, whose `mvqt_K` already
-    /// reads a weight once for 8 tokens) run as the prefill plans' GEMMs, one read of each
+    /// int8 matvec ([`gemm_format`]; the others' `mvqt_K` already reads a weight once for 8
+    /// tokens) run as the prefill plans' GEMMs, one read of each
     /// weight for all the step's tokens on the tensor cores, from [`gemm_min`] tokens on. The
     /// other matmuls keep the exact plan's kernels. A token's results differ from its one-token
     /// step's in rounding (the GEMMs' int8 or f16 operands). None for `gpu::exact`, one token,
@@ -4816,6 +4818,19 @@ impl CudaPlan<'_> {
         if !self.mvq_on(k) || (self.planes > 1 && k.mvq3s.is_null()) {
             return (0..3).filter(|&i| n[i] > 0).all(|i| {
                 let (wi, yi, ni, ysi) = (w[i], y[i], n[i], ys[i]);
+                if t > 1 && k.mvft_on && !k.mvft.is_null() && mvqt_on() {
+                    // One sweep of the weights for up to `MVQT` tokens, the same bits.
+                    return (0..t).step_by(super::MVQT as usize).all(|j0| {
+                        let nt = (t - j0).min(super::MVQT);
+                        let (x, yi, mode) = (x + 4 * (j0 * xs) as u64, yi + 4 * (j0 * ysi) as u64, 0u32);
+                        be.launch(
+                            k.mvft,
+                            (ni.div_ceil(k.mv_block), 1),
+                            k.mv_threads,
+                            &mut args![wi, x, yi, n_in, ni, xs, ysi, mode, nt],
+                        )
+                    });
+                }
                 be.launch(
                     k.mv,
                     (ni.div_ceil(k.mv_block), t),
@@ -5118,6 +5133,31 @@ impl CudaPlan<'_> {
                 let (xa, ya, xs, ys) = (x.a, y.a, (x.ts / 4) as u32, (y.ts / 4) as u32);
                 if self.mvq_on(&k) {
                     return self.launch_mvq(&k, w, w2, xa, xs, ya, ys, n_in, n_out, mode, t as u32);
+                }
+                // One sweep of the weights for up to `MVQT` tokens (`mvft_K` / `mvpft_K`), each
+                // token's sums the same bits. (Not for a few rows over a prefill step's many
+                // tokens, as `launch_mvq`.)
+                let few = n_out <= PF_MV_MAX_OUT && t > 8 * super::MVQT as usize;
+                let sweep = if w2.is_some() { k.mvpft } else { k.mvft };
+                if !few && k.mvft_on && !sweep.is_null() && mvqt_on() {
+                    return (0..t as u32).step_by(super::MVQT as usize).all(|j0| {
+                        let nt = (t as u32 - j0).min(super::MVQT);
+                        let (xa, ya) = (xa + 4 * (j0 * xs) as u64, ya + 4 * (j0 * ys) as u64);
+                        match w2 {
+                            Some(w2) => be.launch(
+                                sweep,
+                                (n_out.div_ceil(k.mvp_block), 1),
+                                k.mv_threads,
+                                &mut args![w, w2, xa, ya, n_in, n_out, xs, ys, mode, nt],
+                            ),
+                            None => be.launch(
+                                sweep,
+                                (n_out.div_ceil(k.mv_block), 1),
+                                k.mv_threads,
+                                &mut args![w, xa, ya, n_in, n_out, xs, ys, mode, nt],
+                            ),
+                        }
+                    });
                 }
                 return match w2 {
                     Some(w2) => be.launch(

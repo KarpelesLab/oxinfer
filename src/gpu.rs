@@ -479,6 +479,12 @@ pub trait Backend: Send + Sync {
     fn prefers_plain_decode(&self) -> bool {
         false
     }
+    /// Whether a one-token step here is bound by the read of the weights, which a multi-token
+    /// step reads once for its tokens (CUDA on a unified-memory device): speculative
+    /// verification is then priced with a table of its own ([`crate::spec_cost`]).
+    fn steps_bound_by_reads(&self) -> bool {
+        false
+    }
     /// Whether a pass of several tokens costs this device most of its tokens in one-token steps
     /// for a model whose tokens share little of a pass (routed experts): a draft model that is a
     /// default only where verification passes are cheap ([`crate::dspark::ByDefault::Device`],
@@ -514,7 +520,8 @@ pub trait Backend: Send + Sync {
     /// ([`Backend::decode_plan_multi_fast`]) outrun the exact ones by enough to be the default
     /// for batched rows ([`crate::batch::fast_for`]: no `batch_fast` needed) and to price
     /// speculative verification with a table of their own ([`crate::spec_cost`]). None: no such
-    /// preference (batched rows are exact unless asked otherwise).
+    /// preference (batched rows are exact unless asked otherwise), which is every backend's
+    /// default.
     fn fast_rows_from(&self) -> Option<usize> {
         None
     }
