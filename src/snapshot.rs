@@ -129,6 +129,26 @@ pub fn passes_from_meta(meta: &Value, n: usize) -> Vec<usize> {
     if ok { v } else { Vec::new() }
 }
 
+/// The footer's `pass_keys` for the keys of some of a snapshot's pass ends (`(end, key)`,
+/// see `Engine::pass_keys`): pairs of the end and the key in hexadecimal (a JSON number does
+/// not hold 64 bits).
+pub fn pass_keys_meta(keys: &[(usize, u64)]) -> Value {
+    Value::Array(keys.iter().map(|&(p, k)| serde_json::json!([p, format!("{k:016x}")])).collect())
+}
+
+/// The keys of a snapshot's pass ends from its footer's `pass_keys` ([`pass_keys_meta`]):
+/// those of ends among `passes`; none in older snapshots.
+pub fn pass_keys_from_meta(meta: &Value, passes: &[usize]) -> Vec<(usize, u64)> {
+    let Some(a) = meta["pass_keys"].as_array() else { return Vec::new() };
+    a.iter()
+        .filter_map(|e| {
+            let p = e[0].as_u64()? as usize;
+            let k = u64::from_str_radix(e[1].as_str()?, 16).ok()?;
+            (k != 0 && passes.binary_search(&p).is_ok()).then_some((p, k))
+        })
+        .collect()
+}
+
 /// How much of the first `n` positions two token sequences that are equal there (a cache's and
 /// a prompt's) share once their soft tokens are compared too: `n`, or the first position where
 /// one has a soft token the other has not, or another one.
@@ -663,6 +683,8 @@ pub struct CacheEntry {
     /// Where the prompt passes behind its first entries ended, ascending (the footer's
     /// `passes`, see [`passes_from_meta`]; none in older snapshots).
     pub passes: Vec<usize>,
+    /// The keys of some of those ends (the footer's `pass_keys`, see [`pass_keys_from_meta`]).
+    pub pass_keys: Vec<(usize, u64)>,
 }
 
 /// A directory of session snapshots keyed by model and token prefix, least recently used ones
@@ -772,12 +794,14 @@ impl PromptCache {
         }
         let media = media_from_meta(r.meta());
         let passes = passes_from_meta(r.meta(), n);
+        let pass_keys = pass_keys_from_meta(r.meta(), &passes);
         Ok(CacheEntry {
             path: p.to_path_buf(),
             model,
             tokens,
             media,
             passes,
+            pass_keys,
             bytes: md.len(),
             used: md.modified().unwrap_or(std::time::UNIX_EPOCH),
         })
@@ -876,7 +900,14 @@ impl PromptCache {
         let path = self.path_for(model, tokens, media);
         let bytes = write_atomic(&path, write)?;
         // (As the index reads them: what the writer put in the footer.)
-        let passes = SnapReader::open(&path).map_or_else(|_| Vec::new(), |r| passes_from_meta(r.meta(), tokens.len()));
+        let (passes, pass_keys) = SnapReader::open(&path).map_or_else(
+            |_| Default::default(),
+            |r| {
+                let passes = passes_from_meta(r.meta(), tokens.len());
+                let keys = pass_keys_from_meta(r.meta(), &passes);
+                (passes, keys)
+            },
+        );
         // (What others wrote since: the cap is the directory's.)
         self.scan_except(Some(&path));
         if truncatable {
@@ -894,6 +925,7 @@ impl PromptCache {
             tokens: tokens.to_vec(),
             media: media.to_vec(),
             passes,
+            pass_keys,
             bytes,
             used: std::fs::metadata(&path)
                 .and_then(|md| md.modified())

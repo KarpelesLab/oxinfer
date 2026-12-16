@@ -70,6 +70,9 @@ impl Engine {
             exact_reuse: self.exact_reuse,
             media_texts: Default::default(),
             passes: Vec::new(),
+            pass_keys: Vec::new(),
+            #[cfg(test)]
+            cut_renders: 0,
             omni_voice: None,
             fingerprint: self.fingerprint.clone(),
             fingerprint_source: self.fingerprint_source.clone(),
@@ -1137,6 +1140,61 @@ mod tests {
         let result = turn(&mut next, &old);
         assert_ne!(result.finish, StopReason::Cancelled);
         assert!(result.tokens.len() > 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A reply does not depend on what the model's other sessions do while its prompt is
+    /// read: with a cap on the prompt chunks (`decode_chunk`) the passes over a prompt end
+    /// where they end alone, and the reply's steps have the same bits, also while another
+    /// request is decoding. (The cap held only then: beside a reply a prompt was read in
+    /// chunks of 24 here, alone in chunks of 64, and a pass of fewer than 8 tokens runs on
+    /// other kernels.)
+    #[test]
+    fn a_reply_does_not_depend_on_the_other_requests() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-pool-beside-{}", std::process::id()));
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let mut opts = EngineOptions::default();
+        opts.set("device", "cpu").unwrap();
+        opts.set("prefill_chunk", "64").unwrap();
+        opts.set("lookup", "0").unwrap();
+        opts.prompt_cache = None;
+        let pool = || {
+            let mut engine = Engine::load(dir.to_str().unwrap(), &opts).unwrap();
+            engine.config_mut().max_tokens = 10;
+            engine.config_mut().logprobs = Some(64);
+            let batch = BatchOptions {
+                decode_chunk: 24,
+                ..Default::default()
+            };
+            EnginePool::new(engine, 2, batch)
+        };
+        let steps = |r: &Reply| -> Vec<(u32, Vec<(u32, u32)>)> {
+            r.tokens
+                .iter()
+                .zip(&r.logprobs)
+                .map(|(&t, l)| (t, l.top.iter().map(|&(k, p)| (k, p.to_bits())).collect()))
+                .collect()
+        };
+        for words in [9, 14, 20, 27, 33, 41] {
+            let request = vec![
+                Message::system("You answer briefly and in plain words. ".repeat(words)),
+                Message::user("Name a famous library. ".repeat(words / 2)),
+            ];
+            let (alone, passes) = {
+                let p = pool();
+                let mut s = p.slot(0);
+                let r = s.chat(&request, &mut quiet).unwrap();
+                (steps(&r), s.passes.clone())
+            };
+            assert!(passes.len() > 2, "{passes:?}");
+            let p = pool();
+            p.group().count_decoding(true);
+            let mut s = p.slot(1);
+            let r = s.chat(&request, &mut quiet).unwrap();
+            p.group().count_decoding(false);
+            assert_eq!(s.passes, passes, "{words}: other passes beside a reply");
+            assert!(steps(&r) == alone, "{words}: the reply beside another is not the reply alone");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

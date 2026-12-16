@@ -326,6 +326,34 @@ pub fn prompt_cuts_at(shared: usize, turns: &[usize], skip: usize, len: usize, l
     cuts
 }
 
+/// Where the pass that starts at `start` of a prompt part ending at `to` ends: `chunk` tokens
+/// on, or at `to`; inside a run of the soft tokens `soft` (ascending positions, those of a
+/// model that reads an image's tokens in one pass, [`TextLm::mm_runs_whole`]; none for the
+/// others) at the run's end. The one rule of every loop that reads a prompt in chunks
+/// ([`prefill`]), so that where a prompt's passes end follows from the prompt, the places it
+/// is cut at and the chunk alone ([`pass_ends`]).
+pub fn pass_end(start: usize, to: usize, chunk: usize, soft: &[usize]) -> usize {
+    let mut end = start.saturating_add(chunk.max(1)).min(to);
+    let is = |p: usize| soft.binary_search(&p).is_ok();
+    while end < to && !soft.is_empty() && is(end - 1) && is(end) {
+        end += 1;
+    }
+    end
+}
+
+/// Where the passes over the positions `from..to` of a prompt end when they are read as one
+/// part in chunks of `chunk` tokens ([`pass_end`]), ascending, `to` last (none when the part
+/// is empty).
+pub fn pass_ends(from: usize, to: usize, chunk: usize, soft: &[usize]) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut at = from;
+    while at < to {
+        at = pass_end(at, to, chunk, soft);
+        ends.push(at);
+    }
+    ends
+}
+
 /// Tokens per prefill chunk when none is asked for, of the engine and of the command line:
 /// `inkling` (Inkling-2, whose 128 experts want big chunks) [`crate::inkling::default_prefill_chunk`],
 /// at most 512 where the app's memory is limited (`limited`: a chunk of 2048 holds about 3 GB);
@@ -417,7 +445,6 @@ fn prefill_inner<M: TextLm + ?Sized>(
         Vec::new()
     };
     mm_pos.sort_unstable();
-    let is_mm = |p: usize| mm_pos.binary_search(&p).is_ok();
     let report = ids.len() > 1;
     if report {
         report_prefill(0, ids.len());
@@ -431,12 +458,7 @@ fn prefill_inner<M: TextLm + ?Sized>(
             crate::batch::yield_now();
         }
         let waited = tw.elapsed();
-        let mut end = (start + crate::batch::chunk_for(chunk).max(1)).min(ids.len());
-        if whole {
-            while end < ids.len() && is_mm(end - 1) && is_mm(end) {
-                end += 1;
-            }
-        }
+        let end = pass_end(start, ids.len(), crate::batch::chunk_for(chunk), &mm_pos);
         let c = &ids[start..end];
         let local: Vec<(usize, &[f32])> = overrides
             .iter()

@@ -56,10 +56,13 @@ pub struct BatchOptions {
     /// server's `batch_fast=0`) keeps the exact kernels. CUDA has such kernels only with that
     /// variable: its exact rows read each weight once for the step.
     pub fast: bool,
-    /// The most prompt tokens a chunk reads while other requests of the model are decoding (0:
-    /// the model's own prefill chunk; see [`chunk_for`]). Their steps wait for each chunk: a
-    /// smaller one lets them run more often, at the cost of prompt speed where a model reads
-    /// big chunks faster (mixtures of experts).
+    /// The most prompt tokens a chunk reads on the group's sessions (0: the model's own prefill
+    /// chunk; see [`chunk_for`]). The decoding requests' steps wait for each chunk: a smaller
+    /// one lets them run more often, at the cost of prompt speed where a model reads big
+    /// chunks faster (mixtures of experts). It holds whether or not another request is
+    /// decoding: where a prompt's passes end is part of its reply (a pass's kernels follow
+    /// from its length), and a reply must not depend on what else the model was doing. (Until
+    /// December 2026 it held only while others decoded.)
     pub decode_chunk: usize,
     /// The share of the model's time, in percent, the decoding requests have while a long
     /// prompt waits to be read: after one of its chunks their batched steps go for
@@ -236,6 +239,22 @@ impl Group {
 
     pub fn options(&self) -> &BatchOptions {
         &self.opts
+    }
+
+    /// The size of the prompt chunks of the group's sessions for a model that reads chunks of
+    /// `chunk` tokens: at most [`BatchOptions::decode_chunk`], whatever the other requests do.
+    pub fn prompt_chunk(&self, chunk: usize) -> usize {
+        match self.opts.decode_chunk {
+            0 => chunk,
+            dc => chunk.min(dc),
+        }
+    }
+
+    /// Counts one more (or one fewer) request as decoding, as a reply beside the caller would.
+    #[cfg(test)]
+    pub(crate) fn count_decoding(&self, more: bool) {
+        let mut st = self.lock();
+        st.decoding = if more { st.decoding + 1 } else { st.decoding - 1 };
     }
 
     /// Requests in a turn right now.
@@ -595,19 +614,10 @@ pub fn set_remaining(n: usize) {
     });
 }
 
-/// The size of the next prompt chunk of this thread's request: `chunk`, or at most
-/// [`BatchOptions::decode_chunk`] tokens while other requests of its group are decoding.
+/// The size of a prompt chunk of this thread's request: `chunk`, or at most
+/// [`BatchOptions::decode_chunk`] tokens in a group that sets one ([`Group::prompt_chunk`]).
 pub fn chunk_for(chunk: usize) -> usize {
-    CURRENT.with(|c| {
-        let b = c.borrow();
-        let Some(c) = b.as_ref() else { return chunk };
-        let dc = c.group.opts.decode_chunk;
-        if dc > 0 && c.group.lock().decoding > 0 {
-            chunk.min(dc)
-        } else {
-            chunk
-        }
-    })
+    CURRENT.with(|c| c.borrow().as_ref().map_or(chunk, |c| c.group.prompt_chunk(chunk)))
 }
 
 /// Gives up the turn (keeping the membership).
@@ -1085,19 +1095,23 @@ mod tests {
         ensure_turn();
     }
 
+    /// A group's prompt chunk does not depend on who is decoding: the passes over a prompt
+    /// are the same alone and beside other requests.
     #[test]
-    fn prompt_chunks_shrink_while_others_decode() {
+    fn prompt_chunks_do_not_depend_on_the_other_requests() {
         let g = Group::new(BatchOptions {
             decode_chunk: 512,
             ..Default::default()
         });
         assert_eq!(chunk_for(2048), 2048, "outside a group");
         let _m = enter(&g);
-        assert_eq!(chunk_for(2048), 2048, "nobody decoding");
+        assert_eq!(chunk_for(2048), 512, "nobody decoding");
         g.lock().decoding += 1;
         assert_eq!(chunk_for(2048), 512);
         assert_eq!(chunk_for(256), 256);
         g.lock().decoding -= 1;
+        let g = Group::new(BatchOptions::default());
+        assert_eq!(g.prompt_chunk(2048), 2048, "no decode_chunk");
     }
 
     #[test]

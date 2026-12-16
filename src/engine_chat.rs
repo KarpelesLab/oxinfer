@@ -543,14 +543,30 @@ impl Engine {
         let exact = self.exact_reuse && self.lm.feeds_parts() && (truncatable || self.lm.checkpoints());
         let cut = exact || self.lm.checkpoints() || (self.pcache.is_some() && !truncatable);
         let shared = messages.filter(|_| cut).map_or(0, |ms| self.shared_prefix_len(ms, &ids));
-        let mut cuts = PromptCuts::new(shared, ids.len(), spans.then_some(first_soft), messages.filter(|_| exact));
+        // (The soft tokens a pass holds whole runs of: Gemma's images.)
+        let mut soft: Vec<usize> = match exact && self.lm.soft_runs_whole() {
+            true => media.overrides.iter().map(|o| o.0).collect(),
+            false => Vec::new(),
+        };
+        soft.sort_unstable();
+        let chunk = self.pass_chunk();
+        let mut cuts = PromptCuts::new(
+            shared,
+            ids.len(),
+            spans.then_some(first_soft),
+            messages.filter(|_| exact),
+            chunk,
+            soft.clone(),
+        );
         let mut skip = match self.chat_ids.take() {
             Some(c) if self.context_len() == c.len() => {
                 let n = crate::snapshot::media_agree(self.session_media(), &media.marks, common(&c));
                 if exact && !(session && n == c.len() && n < ids.len()) {
-                    let passes = std::mem::take(&mut self.passes);
-                    let at = cuts.kept(self, &ids, &passes, n.min(ids.len() - 1), &|p| self.lm.reachable(p) == p);
-                    self.passes = passes;
+                    let (passes, keys) = (std::mem::take(&mut self.passes), std::mem::take(&mut self.pass_keys));
+                    let at = cuts.kept(self, &ids, &passes, &keys, (n.min(ids.len() - 1), n), &|p| {
+                        self.lm.reachable(p) == p
+                    });
+                    (self.passes, self.pass_keys) = (passes, keys);
                     at
                 } else if n == c.len() && n < ids.len() {
                     n
@@ -591,7 +607,7 @@ impl Engine {
                 pc.best_by(&self.fingerprint, |e| {
                     let n = crate::snapshot::media_agree(&e.media, &media.marks, common(&e.tokens));
                     let whole = |p: usize| truncatable || p == e.tokens.len();
-                    cuts.kept(self, &ids, &e.passes, n.min(ids.len() - 1), &whole)
+                    cuts.kept(self, &ids, &e.passes, &e.pass_keys, (n.min(ids.len() - 1), n), &whole)
                 })
             } else {
                 pc.best(&self.fingerprint, &ids, &media.marks, truncatable)
@@ -647,6 +663,9 @@ impl Engine {
         // (A session's conversation going on after its replies: its passes from here on are not
         // a prompt's own, and are not kept as such.)
         let mut cuts_of = exact.then(|| cuts.from(self, &ids, skip));
+        // (What names the renderings behind those cuts: the next prompt with one of them
+        // knows its cut without rendering the turn again.)
+        let cut_keys: Vec<(usize, u64)> = cuts_of.iter().flatten().map(|&b| (b, cuts.key_at(self, b))).collect();
         let own = exact && (skip == 0 || self.passes.last() == Some(&skip));
         let restore_secs = if restored > 0 { self.stats.restore_secs } else { 0.0 };
         // Models with recurrent state cannot cut a snapshot back: store the prefix that every
@@ -668,8 +687,8 @@ impl Engine {
         let (cached, mut pre_secs) = (skip, 0.0);
         let cut = self.lm.checkpoints();
         let checkpoints = self.checkpoints > 0 && cut;
-        let cuts = exact || cut;
-        if (self.pcache.is_some() && !truncatable) || cuts {
+        let in_parts = exact || cut;
+        if (self.pcache.is_some() && !truncatable) || in_parts {
             let parts = match exact {
                 true => cuts_of.take().unwrap_or_default(),
                 false => generate::prompt_cuts(shared, skip, ids.len(), spans.then_some(first_soft)).collect(),
@@ -686,7 +705,7 @@ impl Engine {
                 }
                 let store = self.pcache.is_some() && !truncatable && b > skip && b >= self.pcache_min && covering.is_none();
                 let checkpoint = checkpoints && !self.lm.has_checkpoint(b);
-                if !store && !checkpoint && !cuts {
+                if !store && !checkpoint && !in_parts {
                     continue;
                 }
                 let _run = run_lock();
@@ -702,10 +721,17 @@ impl Engine {
                     pre_secs += t.elapsed().as_secs_f64();
                     self.history.extend_from_slice(&ids[skip..b]);
                     self.history_media.extend(media.marks.iter().filter(|m| m.0 >= skip && m.0 < b));
+                    if own {
+                        // (Where the part's passes ended: `generate::prefill` cuts it there.)
+                        self.passes.extend(generate::pass_ends(skip, b, chunk, &soft));
+                    }
                     skip = b;
                     self.chat_ids = None;
                     if own {
-                        self.passes.push(b);
+                        match cut_keys.iter().find(|k| k.0 == b) {
+                            Some(&k) if k.1 != 0 => self.pass_keys.push(k),
+                            _ => {}
+                        }
                     }
                 }
                 if checkpoint {
@@ -715,6 +741,10 @@ impl Engine {
                     eprintln!("[prompt cache: {e:#}]");
                 }
             }
+        }
+        #[cfg(test)]
+        {
+            self.cut_renders = cuts.rendered;
         }
         // The cache ends where the conversation's tokens are fed from: the token the last reply
         // stopped on, if any, is among them.
@@ -1083,118 +1113,221 @@ pub(crate) fn render_conversation(
         .context("this chat format does not render whole conversations")
 }
 
-/// The places a prompt is cut at ([`generate::prompt_cuts_at`]): after the head its
-/// conversations share, after each earlier turn's prompt less its last token, and before its
-/// own last token. They follow from the request alone. The earlier turns' cuts are found by
-/// rendering the conversation up to each reply, the latest first and only as far down as
-/// asked: a next turn renders its conversation's last two turns, a conversation read from its
-/// start all of them.
+/// Where the passes over a prompt end: at the places its messages cut it at
+/// ([`generate::prompt_cuts_at`]: after the head its conversations share, after each earlier
+/// turn's prompt less its last token, and before its own last token), and between two of
+/// those every `chunk` tokens ([`generate::pass_ends`]). They follow from the request and the
+/// engine's chunk alone.
+///
+/// The earlier turns' cuts are found by rendering the conversation up to each reply, and only
+/// those asked for: the earliest first up to a position ([`PromptCuts::kept`]), the latest
+/// first down to one ([`PromptCuts::from`]). A turn whose rendering a session or a snapshot
+/// already named ([`Engine::pass_keys`]) is not rendered again.
 struct PromptCuts<'a> {
     shared: usize,
     len: usize,
     /// No cut past it (the first soft token of a prompt with position tables of the session's).
     limit: Option<usize>,
     messages: &'a [Message],
-    /// The earlier turns not rendered yet: how many messages each one's prompt had, ascending.
-    pending: Vec<usize>,
-    /// The cuts of those rendered, descending.
+    /// The tokens of a pass ([`Engine::pass_chunk`]).
+    chunk: usize,
+    /// The soft tokens whose runs a pass holds whole, ascending ([`generate::pass_end`]).
+    soft: Vec<usize>,
+    /// The earlier turns: how many messages each one's prompt had, ascending.
     turns: Vec<usize>,
+    /// Where each one's prompt ended less its last token, as far as the prompt has it (None:
+    /// not rendered yet). `turns[..lo]` and `turns[hi..]` are rendered; the positions grow
+    /// with the turns, so those between lie between `at[lo - 1]` and `at[hi]`.
+    at: Vec<Option<usize>>,
+    lo: usize,
+    hi: usize,
+    /// What names each earlier turn's rendering, and after them the whole prompt's
+    /// ([`PromptCuts::keys`]; 0: nothing does).
+    keys: Option<Vec<u64>>,
+    /// The conversation's default system prompt (an earlier turn alone would take today's).
+    system: Option<String>,
+    /// Turns rendered (the others' cuts were known by their keys).
+    #[cfg(test)]
+    rendered: usize,
 }
 
 impl<'a> PromptCuts<'a> {
     /// `messages`: the conversation, for the cuts of its earlier turns (None: a completion, or
-    /// a prompt that is not kept by its cuts).
-    fn new(shared: usize, len: usize, limit: Option<usize>, messages: Option<&'a [Message]>) -> Self {
+    /// a prompt that is not kept by its cuts). `chunk` and `soft`: see the fields.
+    fn new(shared: usize, len: usize, limit: Option<usize>, messages: Option<&'a [Message]>, chunk: usize, soft: Vec<usize>) -> Self {
         let messages = messages.unwrap_or(&[]);
-        let pending = (1..messages.len()).filter(|&j| messages[j].role == Role::Assistant).collect();
+        let turns: Vec<usize> = (1..messages.len()).filter(|&j| messages[j].role == Role::Assistant).collect();
         PromptCuts {
             shared,
             len,
             limit,
             messages,
-            pending,
-            turns: Vec::new(),
+            chunk,
+            soft,
+            at: vec![None; turns.len()],
+            lo: 0,
+            hi: turns.len(),
+            turns,
+            keys: None,
+            system: None,
+            #[cfg(test)]
+            rendered: 0,
         }
     }
 
-    /// Renders the latest earlier turn left; false when none is.
-    fn step(&mut self, e: &Engine, ids: &[u32]) -> bool {
-        let Some(j) = self.pending.pop() else { return false };
+    fn system(&mut self, e: &Engine) -> &str {
+        self.system.get_or_insert_with(|| e.default_system(self.messages))
+    }
+
+    /// What names the rendering of each earlier turn's prompt (`keys()[i]` for `turns[i]`),
+    /// and last of the whole prompt: a hash of everything a rendering is made from (the chat
+    /// settings, the default system prompt in effect and the messages), so that two prompts
+    /// with the same key for a turn have the same tokens for it, and its cut is where it was
+    /// (see [`PromptCuts::render`]). 0 from the first message with attachments on: their
+    /// placeholders follow from the files, which are not hashed.
+    fn keys(&mut self, e: &Engine) -> &[u64] {
+        if self.keys.is_none() {
+            let base = format!("{:?}\u{0}{}", e.config, self.system(e));
+            let mut h = crate::snapshot::hash_fast(base.as_bytes());
+            let mut keys = Vec::with_capacity(self.turns.len() + 1);
+            let (mut from, mut plain) = (0, !self.messages.is_empty());
+            for &j in self.turns.iter().chain(std::iter::once(&self.messages.len())) {
+                for m in &self.messages[from..j] {
+                    plain &= m.media.is_empty() && m.parts.is_empty();
+                    let text = format!("{h:016x}\u{0}{m:?}");
+                    h = crate::snapshot::hash_fast(text.as_bytes());
+                }
+                from = j;
+                keys.push(if plain { h.max(1) } else { 0 });
+            }
+            self.keys = Some(keys);
+        }
+        self.keys.as_deref().unwrap_or_default()
+    }
+
+    /// The key of the cut at `p` (0: none): an earlier turn's, or the whole prompt's for the
+    /// cut before its last token.
+    fn key_at(&mut self, e: &Engine, p: usize) -> u64 {
+        if p + 1 == self.len {
+            return self.keys(e).last().copied().unwrap_or(0);
+        }
+        match (0..self.turns.len()).find(|&i| self.at[i] == Some(p)) {
+            Some(i) => self.keys(e)[i],
+            None => 0,
+        }
+    }
+
+    /// Finds where turn `i`'s prompt ended, less its last token (which the conversation
+    /// renders otherwise once the reply follows: an opened thought), as far as the prompt has
+    /// it. `known`: the keys of cuts a session or a snapshot was read to and the positions
+    /// they were at, and how many tokens the prompt shares with it (`common`): a turn with
+    /// one of those keys has the tokens it had there, so where they agree with the prompt's
+    /// past its cut, the cut is the same and nothing is rendered.
+    fn render(&mut self, e: &Engine, ids: &[u32], i: usize, known: &[(usize, u64)], common: usize) {
+        let key = self.keys(e)[i];
+        if key != 0
+            && let Some(&(p, _)) = known.iter().find(|k| k.1 == key && k.0 < common)
+        {
+            self.at[i] = Some(p);
+            return;
+        }
         // (The attachments' placeholders as the conversation's rendering had them: their
         // towers do not run again, `Engine::media_texts`. And the conversation's default system
         // prompt, where a first turn alone would take today's.)
-        let system = e.default_system(self.messages);
+        let system = self.system(e).to_string();
         {
             let mut texts = e.media_texts.lock().unwrap_or_else(|e| e.into_inner());
             (texts.0, texts.2) = (true, Some(system));
         }
-        let prompt = e.render_prompt(&self.messages[..j]);
+        let prompt = e.render_prompt(&self.messages[..self.turns[i]]);
         {
             let mut texts = e.media_texts.lock().unwrap_or_else(|e| e.into_inner());
             (texts.0, texts.2) = (false, None);
         }
+        #[cfg(test)]
+        {
+            self.rendered += 1;
+        }
         let prompt = prompt.ok().and_then(|(p, _)| p.encode(&e.tok).ok());
-        // Where that turn's prompt ended, less its last token (which the conversation renders
-        // otherwise once the reply follows: an opened thought), as far as the prompt has it.
-        let at = prompt.map_or(0, |p| {
+        self.at[i] = Some(prompt.map_or(0, |p| {
             p.iter().zip(ids).take_while(|(a, b)| a == b).count().min(p.len().saturating_sub(1))
-        });
-        if at <= self.shared {
-            // (Nor is any turn before it past the head.)
-            self.pending.clear();
-        } else if at + 1 < self.len && self.turns.last().is_none_or(|&t| at < t) {
-            self.turns.push(at);
-        }
-        true
+        }));
     }
 
-    fn is_cut(&mut self, e: &Engine, ids: &[u32], p: usize) -> bool {
-        if p == 0 || p >= self.len || self.limit.is_some_and(|l| p > l) {
-            return false;
+    /// The cuts of the turns rendered so far, ascending: past the head and before the last
+    /// token, each further than the turn before's.
+    fn turn_cuts(&self) -> Vec<usize> {
+        let mut cuts: Vec<usize> = Vec::new();
+        for at in self.at.iter().flatten() {
+            if *at > self.shared && at + 1 < self.len && cuts.last().is_none_or(|&c| c < *at) {
+                cuts.push(*at);
+            }
         }
-        if p == self.shared || p + 1 == self.len {
-            return true;
-        }
-        while self.turns.last().is_none_or(|&t| t > p) && self.step(e, ids) {}
-        self.turns.contains(&p)
+        cuts
     }
 
-    /// The cut before `p` (0: none).
-    fn below(&mut self, e: &Engine, ids: &[u32], p: usize) -> usize {
-        loop {
-            if let Some(&t) = self.turns.iter().find(|&&t| t < p) {
-                return t;
-            }
-            if !self.step(e, ids) {
-                return if self.shared < p { self.shared } else { 0 };
+    /// Where the prompt's passes end up to `limit`, ascending, and the first end past it if
+    /// any: every earlier turn that could cut the prompt before `limit` is rendered, the
+    /// earliest first, until one ends at or past it.
+    fn ends_to(&mut self, e: &Engine, ids: &[u32], limit: usize, known: &[(usize, u64)], common: usize) -> Vec<usize> {
+        while self.lo < self.hi && (self.lo == 0 || self.at[self.lo - 1].is_none_or(|a| a < limit)) {
+            self.render(e, ids, self.lo, known, common);
+            self.lo += 1;
+        }
+        let cuts = generate::prompt_cuts_at(self.shared, &self.turn_cuts(), 0, self.len, self.limit);
+        let (mut ends, mut from) = (Vec::new(), 0);
+        for c in cuts {
+            ends.extend(generate::pass_ends(from, c, self.chunk, &self.soft));
+            from = c;
+            if c >= limit {
+                break;
             }
         }
+        ends
     }
 
     /// How much of entries read in the passes that ended at `passes` (ascending; a session's,
-    /// a snapshot's) the prompt keeps, of the `limit` first positions it shares with them: up
-    /// to the last of those ends that is a cut of the prompt, follows the same cut as in the
-    /// prompt, and that the state can go back to (`ok`). The entries before it are then the
-    /// ones a session that held nothing computes for this prompt: the ends before the two
-    /// compared are taken to be the prompt's cuts too (they are when the tokens before them
-    /// are one conversation's, which is what two prompts that share them are).
-    fn kept(&mut self, e: &Engine, ids: &[u32], passes: &[usize], limit: usize, ok: &dyn Fn(usize) -> bool) -> usize {
-        for (i, &p) in passes.iter().enumerate().rev() {
-            if p > limit || !ok(p) {
-                continue;
+    /// a snapshot's) the prompt keeps, of the `limit` first positions it shares with them
+    /// (`common` tokens in all): up to the last of those ends the state can go back to (`ok`)
+    /// such that every pass up to it ended where the prompt's own passes end. The entries
+    /// before it are then the ones a session that held nothing computes for this prompt.
+    /// Every end is compared, not the last two: two prompts can share their tokens and be cut
+    /// otherwise below (a snapshot of an engine with another chunk; a message whose text
+    /// reads as the template's own turns).
+    fn kept(
+        &mut self,
+        e: &Engine,
+        ids: &[u32],
+        passes: &[usize],
+        known: &[(usize, u64)],
+        (limit, common): (usize, usize),
+        ok: &dyn Fn(usize) -> bool,
+    ) -> usize {
+        if passes.first().is_none_or(|&p| p > limit) {
+            return 0;
+        }
+        let ends = self.ends_to(e, ids, limit, known, common);
+        let mut at = 0;
+        for (i, &p) in passes.iter().enumerate() {
+            if p > limit || ends.get(i) != Some(&p) {
+                break;
             }
-            let before = if i > 0 { passes[i - 1] } else { 0 };
-            if self.is_cut(e, ids, p) && self.below(e, ids, p) == before {
-                return p;
+            if ok(p) {
+                at = p;
             }
         }
-        0
+        at
     }
 
-    /// The cuts from `skip` on, ascending.
+    /// The cuts from `skip` on, ascending: the turns that could cut the prompt after `skip`
+    /// are rendered, the latest first, until one ends at or before it (or in the head).
     fn from(&mut self, e: &Engine, ids: &[u32], skip: usize) -> Vec<usize> {
-        while self.turns.last().is_none_or(|&t| t > skip) && self.step(e, ids) {}
-        generate::prompt_cuts_at(self.shared, &self.turns, skip, self.len, self.limit)
+        let floor = skip.max(self.shared);
+        while self.lo < self.hi && (self.hi == self.turns.len() || self.at[self.hi].is_none_or(|a| a > floor)) {
+            self.hi -= 1;
+            self.render(e, ids, self.hi, &[], 0);
+        }
+        generate::prompt_cuts_at(self.shared, &self.turn_cuts(), skip, self.len, self.limit)
     }
 }
 

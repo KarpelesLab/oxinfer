@@ -1811,6 +1811,39 @@ impl Lm {
                 | Lm::DeepSeek4Dspark { .. }
         )
     }
+    /// The tokens a pass of [`Lm::prefill_only`] reads at most when asked for chunks of
+    /// `chunk` (the family's own preference, [`generate::TextLm::prefill_chunk`]), outside a
+    /// group's cap ([`crate::batch::Group::prompt_chunk`]).
+    fn prefill_chunk(&self, chunk: usize) -> usize {
+        use generate::TextLm;
+        match self {
+            Lm::Gemma { model, .. } => model.prefill_chunk(chunk),
+            Lm::GemmaDspark { dec } => dec.model().prefill_chunk(chunk),
+            Lm::Qwen { model, .. } => model.prefill_chunk(chunk),
+            Lm::QwenMtp { dec } => dec.model().prefill_chunk(chunk),
+            Lm::QwenDspark { dec } => dec.model().prefill_chunk(chunk),
+            Lm::Inkling2 { model, .. } => TextLm::prefill_chunk(*model, chunk),
+            Lm::Inkling2Dspark { dec } => TextLm::prefill_chunk(dec.model(), chunk),
+            Lm::DeepSeek4 { model, .. } => TextLm::prefill_chunk(*model, chunk),
+            Lm::DeepSeek4Dspark { dec } => TextLm::prefill_chunk(dec.model(), chunk),
+            Lm::Glm5 { model, .. } => TextLm::prefill_chunk(*model, chunk),
+            _ => chunk,
+        }
+    }
+    /// Whether a pass of [`Lm::prefill_only`] holds a whole run of an image's soft tokens
+    /// ([`generate::TextLm::mm_runs_whole`]; the speculative decoders' loops cut them as any
+    /// other token).
+    fn soft_runs_whole(&self) -> bool {
+        use generate::TextLm;
+        match self {
+            Lm::Gemma { model, .. } => model.mm_runs_whole(),
+            Lm::Qwen { model, .. } => model.mm_runs_whole(),
+            Lm::Inkling2 { model, .. } => model.mm_runs_whole(),
+            Lm::DeepSeek4 { model, .. } => model.mm_runs_whole(),
+            Lm::Glm5 { model, .. } => model.mm_runs_whole(),
+            _ => false,
+        }
+    }
     /// Runs `ids` into the cache without generating, the soft tokens `over` (positions in
     /// `ids`) in place of their placeholders.
     fn prefill_only(&mut self, ids: &[u32], chunk: usize, over: &[(usize, Vec<f32>)]) -> Result<()> {
@@ -2412,6 +2445,13 @@ pub struct Engine {
     /// at these places; those after it (a reply's, a prompt's last token's) are the decoding
     /// kernels'. Kept with `history`.
     passes: Vec<usize>,
+    /// What names the renderings that cut the prompt at some of those ends (`(end, key)`,
+    /// ascending; `conversation::PromptCuts::keys`): a prompt whose earlier turn has such a
+    /// key is cut there too, and does not render the turn to find out.
+    pass_keys: Vec<(usize, u64)>,
+    /// Earlier turns the last prompt rendered to find its cuts.
+    #[cfg(test)]
+    cut_renders: usize,
     /// Identifies the model and the settings its state depends on, for snapshots.
     fingerprint: String,
     /// What [`fingerprint`] hashes besides the LoRA adapters.
@@ -3522,6 +3562,9 @@ impl Engine {
             exact_reuse: opts.prompt_reuse_exact.unwrap_or(true),
             media_texts: Default::default(),
             passes: Vec::new(),
+            pass_keys: Vec::new(),
+            #[cfg(test)]
+            cut_renders: 0,
             omni_voice: None,
             fingerprint: String::new(),
             fingerprint_source: String::new(),
@@ -3612,6 +3655,9 @@ impl Engine {
             exact_reuse: false,
             media_texts: Default::default(),
             passes: Vec::new(),
+            pass_keys: Vec::new(),
+            #[cfg(test)]
+            cut_renders: 0,
             omni_voice: None,
             fingerprint: String::new(),
             fingerprint_source: String::new(),
@@ -3737,6 +3783,7 @@ impl Engine {
     fn truncate_history(&mut self, n: usize) {
         self.history.truncate(n);
         self.passes.retain(|&p| p <= n);
+        self.pass_keys.retain(|k| k.0 <= n);
         let keep = self.history_media.partition_point(|m| m.0 < n);
         self.history_media.truncate(keep);
     }
@@ -3849,6 +3896,7 @@ impl Engine {
             "turns": self.turns,
             // Where the prompt passes behind the entries ended (`Engine::passes`).
             "passes": self.passes,
+            "pass_keys": crate::snapshot::pass_keys_meta(&self.pass_keys),
             // The last reply's final token when the model has not run it: the next turn feeds it
             // first (see `Engine::unfed`).
             "unfed": self.unfed,
@@ -3882,6 +3930,7 @@ impl Engine {
         let mut media = crate::snapshot::media_from_meta(r.meta());
         media.retain(|m| m.0 < n);
         let passes = crate::snapshot::passes_from_meta(r.meta(), n);
+        let pass_keys = crate::snapshot::pass_keys_from_meta(r.meta(), &passes);
         self.reset();
         let res = (|| -> Result<Vec<u32>> {
             let toks = r.u32s("tokens", n)?;
@@ -3905,6 +3954,7 @@ impl Engine {
                 }
                 self.history = toks.clone();
                 self.passes = passes;
+                self.pass_keys = pass_keys;
                 self.history_media = media;
                 self.chat_ids = Some(toks);
                 self.turns = turns;
@@ -3917,6 +3967,15 @@ impl Engine {
                 Err(e.context(format!("restore {}", path.display())))
             }
         }
+    }
+
+    /// The tokens a pass over a prompt reads at most on this session: the family's chunk for
+    /// the engine's ([`EngineOptions::prefill_chunk`]), under the cap of the model's group
+    /// ([`crate::batch::BatchOptions::decode_chunk`]). Where a prompt's passes end follows
+    /// from it and the prompt's cuts (`conversation::PromptCuts`).
+    fn pass_chunk(&self) -> usize {
+        let chunk = self.lm.prefill_chunk(self.prefill_chunk);
+        self.group.as_ref().map_or(chunk, |g| g.prompt_chunk(chunk)).max(1)
     }
 
     /// Tokens in the conversation so far.
@@ -3933,6 +3992,7 @@ impl Engine {
         self.history.clear();
         self.history_media.clear();
         self.passes.clear();
+        self.pass_keys.clear();
         self.turns = 0;
         self.reminded = false;
         self.unfed = None;
@@ -8392,23 +8452,53 @@ mod tests {
                 ("three requests", vec![&other, &request, &nearly], shared),
                 ("the request twice", vec![&nearly, &request, &request], len - 1),
             ];
+            // (A session that goes back to any position keeps up to the last pass that ended
+            // alike in the two prompts, from the first on, before where they part: their
+            // passes end every 8 tokens, at the head's end and before the last token.)
+            let ids = ids_of(&load("exact"), &request);
+            let ends_of = |ms: &[Message]| {
+                let e = load("exact");
+                let ids = ids_of(&e, ms);
+                let head = e.shared_prefix_len(ms, &ids);
+                let mut ends = crate::generate::pass_ends(0, head, 8, &[]);
+                ends.extend(crate::generate::pass_ends(head, ids.len() - 1, 8, &[]));
+                (ids, ends)
+            };
+            let own = ends_of(&request).1;
+            let chunks = |before: &[Message]| {
+                let (other, ends) = ends_of(before);
+                let same = other.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+                let alike = ends.iter().zip(&own).take_while(|(a, b)| a == b && **a <= same);
+                alike.last().map_or(0, |p| *p.0)
+            };
             for (what, before, kept) in &held {
                 let mut e = load("exact");
                 for b in before {
                     e.chat(b, &mut quiet).unwrap();
                 }
                 let r = e.chat(&request, &mut quiet).unwrap();
-                assert_eq!(r.stats.cached_tokens, *kept, "{name}, after {what}");
+                let kept = match name {
+                    "qwen35" => *kept,
+                    _ => chunks(before.last().unwrap()).max(*kept),
+                };
+                assert_eq!(r.stats.cached_tokens, kept, "{name}, after {what}");
                 assert!(steps(&r) == alone, "{name}: the reply after {what} is not the one alone");
             }
-            // After a raw prompt of the request's first tokens: nothing of it is a cut of the
-            // request.
-            let ids = ids_of(&load("exact"), &request);
+            // After a raw prompt of the request's first tokens: what is kept is where the
+            // passes of the two ended alike from the start (a raw prompt's every 8 tokens and
+            // before its last token; the request's every 8 tokens up to the head's end, and
+            // on from there), on a session that goes back to any position.
             for k in [5, shared, shared + 9, len - 2] {
                 let mut e = load("exact");
                 e.complete_ids_cached(&ids[..k], &mut quiet).unwrap();
                 let r = e.chat(&request, &mut quiet).unwrap();
-                assert_eq!(r.stats.cached_tokens, 0, "{name}, after its first {k} tokens");
+                let raw = crate::generate::pass_ends(0, k - 1, 8, &[]);
+                let mut own = crate::generate::pass_ends(0, shared, 8, &[]);
+                own.extend(crate::generate::pass_ends(shared, len - 1, 8, &[]));
+                let alike = raw.iter().zip(&own).take_while(|(a, b)| a == b).last().map_or(0, |p| *p.0);
+                // (A session with checkpoints goes back to the raw prompt's own cut.)
+                let kept = if name == "qwen35" && alike != k - 1 { 0 } else { alike };
+                assert_eq!(r.stats.cached_tokens, kept, "{name}, after its first {k} tokens");
                 assert!(
                     steps(&r) == alone,
                     "{name}: the reply after its first {k} tokens is not the one alone"
@@ -8540,6 +8630,153 @@ mod tests {
             }
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// A raw prompt that grows (a text read again with more at its end) keeps its session up
+    /// to the last end of a chunk the two prompts share (their passes end every
+    /// `prefill_chunk` tokens and before the last token), and the reply after it has the bits
+    /// of a session that held nothing; so has a prompt that turns away from the session's
+    /// inside a chunk. A session with checkpoints (a tiny Qwen3.5) goes back to a prompt's
+    /// last cut only: it keeps a prompt that grew when a chunk ended there, else nothing.
+    #[test]
+    fn a_raw_prompt_that_grows_keeps_its_chunks() {
+        for name in ["qwen3", "llama", "qwen35"] {
+            let dir = std::env::temp_dir().join(format!("oxinfer-reuse-raw-{name}-{}", std::process::id()));
+            match name {
+                "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
+                _ => crate::qwen::tiny::write_dense(&dir, name == "llama").unwrap(),
+            }
+            let load = || {
+                let mut o = cpu_options();
+                o.set("prefill_chunk", "8").unwrap();
+                o.set("lookup", "0").unwrap();
+                let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+                e.config_mut().max_tokens = 10;
+                e.config_mut().logprobs = Some(64);
+                e
+            };
+            let text =
+                "The river ran past the old mill and the lantern in its window, and nobody in the village could say who lit it. ".repeat(3);
+            let ids = load().tokenizer().encode(text.as_str(), false).unwrap().get_ids().to_vec();
+            assert!(ids.len() > 60, "{name}: {}", ids.len());
+            let fresh = |n: usize| steps(&load().complete_ids_cached(&ids[..n], &mut quiet).unwrap());
+            let mut e = load();
+            let mut held = 0usize;
+            for n in [21, 22, 39, 40, 41, 60] {
+                let r = e.complete_ids_cached(&ids[..n], &mut quiet).unwrap();
+                // (Of the prompt before: the chunks that end before its last token.)
+                // (A session with checkpoints: its prompt's last cut, when a chunk ends there.)
+                let kept = match name {
+                    "qwen35" if held == 0 || (held - 1) % 8 != 0 => 0,
+                    "qwen35" => held - 1,
+                    _ => held.saturating_sub(1) / 8 * 8,
+                };
+                assert_eq!(r.stats.cached_tokens, kept, "{name}: {n} tokens after {held}");
+                assert!(steps(&r) == fresh(n), "{name}: {n} tokens after {held} are not the reply alone");
+                held = n;
+            }
+            // The same prompt again: all but its last token. A shorter one: its own chunks.
+            let r = e.complete_ids_cached(&ids[..60], &mut quiet).unwrap();
+            assert_eq!(r.stats.cached_tokens, 59, "{name}");
+            assert!(steps(&r) == fresh(60), "{name}: sent again");
+            let r = e.complete_ids_cached(&ids[..30], &mut quiet).unwrap();
+            assert_eq!(
+                r.stats.cached_tokens,
+                if name == "qwen35" { 0 } else { 24 },
+                "{name}: a shorter prompt"
+            );
+            assert!(steps(&r) == fresh(30), "{name}: a shorter prompt");
+            // One that turns away inside the fourth chunk.
+            let mut other = ids[..29].to_vec();
+            other.extend(ids[..25].iter().rev());
+            let r = e.complete_ids_cached(&other, &mut quiet).unwrap();
+            assert_eq!(r.stats.cached_tokens, if name == "qwen35" { 0 } else { 24 }, "{name}: another end");
+            let alone = steps(&load().complete_ids_cached(&other, &mut quiet).unwrap());
+            assert!(steps(&r) == alone, "{name}: another end");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// Every pass end below what a prompt keeps is checked against the prompt's own, not the
+    /// last two: a snapshot stored by an engine that read the prompt in chunks of 8 is not
+    /// kept by one that reads chunks of 12 (its passes ended elsewhere from the first on,
+    /// though both end at the head's end and before the last token), and the reply is the one
+    /// without a cache; an engine with the same chunk keeps it.
+    #[test]
+    fn a_snapshot_read_in_other_passes_is_not_kept() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-reuse-chunks-{}", std::process::id()));
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let cache = dir.join("cache");
+        let load = |chunk: &str, cached: bool| {
+            let mut o = cpu_options();
+            o.set("prefill_chunk", chunk).unwrap();
+            o.set("lookup", "0").unwrap();
+            if cached {
+                o.set("prompt_cache", cache.to_str().unwrap()).unwrap();
+                o.set("prompt_cache_min_tokens", "8").unwrap();
+            }
+            let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+            e.config_mut().max_tokens = 10;
+            e.config_mut().logprobs = Some(64);
+            e
+        };
+        let request = vec![
+            Message::system("You answer briefly. ".repeat(4)),
+            Message::user("Name a famous library, and say in a few words why it is famous, please."),
+        ];
+        let len = {
+            let mut e = load("8", true);
+            e.chat(&request, &mut quiet).unwrap();
+            e.flush_prompt_cache().unwrap();
+            assert!(e.prompt_cache_info().unwrap().1 > 0, "nothing stored");
+            ids_of(&e, &request).len()
+        };
+        let same = load("8", true).chat(&request, &mut quiet).unwrap();
+        assert_eq!(same.stats.restored_tokens, len - 1);
+        assert!(steps(&same) == steps(&load("8", false).chat(&request, &mut quiet).unwrap()));
+        let other = load("12", true).chat(&request, &mut quiet).unwrap();
+        assert_eq!(other.stats.restored_tokens, 0, "kept entries of other passes");
+        assert!(steps(&other) == steps(&load("12", false).chat(&request, &mut quiet).unwrap()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A conversation going on does not render its earlier turns again to find where they cut
+    /// the prompt: the session's passes name the renderings behind their ends
+    /// (`Engine::pass_keys`). A session that held nothing renders every earlier turn, and both
+    /// give the same reply.
+    #[test]
+    fn a_next_turn_does_not_render_the_turns_before() {
+        let dir = std::env::temp_dir().join(format!("oxinfer-reuse-keys-{}", std::process::id()));
+        crate::qwen::tiny::write_dense(&dir, false).unwrap();
+        let load = || {
+            let mut o = cpu_options();
+            o.set("prefill_chunk", "8").unwrap();
+            o.set("lookup", "0").unwrap();
+            let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
+            e.config_mut().max_tokens = 8;
+            e.config_mut().logprobs = Some(64);
+            e
+        };
+        let mut e = load();
+        let mut convo = vec![Message::system("You answer briefly."), Message::user("Name a famous library.")];
+        for turn in 0..5 {
+            let r = e.chat(&convo, &mut quiet).unwrap();
+            assert_eq!(e.cut_renders, 0, "turn {turn}");
+            let mut f = load();
+            let alone = f.chat(&convo, &mut quiet).unwrap();
+            assert_eq!(f.cut_renders, turn, "turn {turn} on a session that held nothing");
+            assert!(steps(&r) == steps(&alone), "turn {turn}");
+            if turn > 0 {
+                assert!(r.stats.cached_tokens > 0, "turn {turn}");
+            }
+            convo.push(Message::assistant(format!("{} ({turn})", r.text)));
+            convo.push(Message::user(format!("And another one, number {turn}?")));
+        }
+        // The conversation with another second message: the turns from there on are rendered.
+        convo[1] = Message::user("Name a famous bridge.");
+        e.chat(&convo, &mut quiet).unwrap();
+        assert_eq!(e.cut_renders, 5);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The tokens of the prompt of `messages`.

@@ -1431,7 +1431,8 @@ impl<'m> MtpDecoder<'m> {
         let (h, w) = (self.model.cfg.hidden_size, self.model.mtp_width());
         let mut last = Vec::new();
         let mut start = 0;
-        for c in tokens.chunks(self.model.prefill_chunk(chunk).max(1)) {
+        // (Chunks under the group's cap as every loop's: `generate::pass_end`.)
+        for c in tokens.chunks(crate::batch::chunk_for(self.model.prefill_chunk(chunk)).max(1)) {
             // Other requests on the model ([`crate::batch`]) go between the chunks.
             if start > 0 {
                 crate::batch::set_remaining(tokens.len() - start);
