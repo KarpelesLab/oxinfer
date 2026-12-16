@@ -699,6 +699,22 @@ bits of one-token steps either way. The f32 sweep (`mvft`) gained nothing here a
 unified memory. Each of these, its table of formats and what it gives up:
 [server.md](server.md#concurrent-requests-on-cuda-a-discrete-card-rtx-5080-16-gb).
 
+A third round the same day ([server.md](server.md#a-third-round-what-the-second-left)): the
+formats not measured in the second (IQ4_NL, Q2_K, IQ3_S / XS / XXS, IQ2_M / S / XS / XXS,
+IQ1_M / S; Llama-3.2-1B files) step in 1.00 to 1.32 ms alone and 2.47 to 2.78 ms at 8 rows
+on the int8 matvecs against 1.76 to 1.90 and 8.92 to 11.55 on the f32 ones, 0 of 196
+tokens differing in each. The steps of 50 to 650 ms at 8 requests were the server's
+allocator asking for huge pages for each step's logits (7.9 MB at 8 rows of Qwen3.5),
+which waited for memory compaction: 49 of 3,214 steps of 20 ms or more before, 0 of 6,421
+now, 951 to 1032 tok/s in all for 780 to 959 (Qwen3.5-0.8B, 8 requests of 1000 tokens).
+The verification prior of speculative decoding on a discrete card is measured again
+(Qwen3-8B Q4_K_M and Q5_K_M with its DSpark draft): 1.06 to 1.76 plain steps for 2 to 8
+tokens where the table said 1.39 to 2.38. And an Inkling-2 request takes a place on the
+card only where its session can grow to the reply it may write: 16 conversations with
+replies of 1500 tokens, two turns, are done in 300 s (157.5 tok/s in all, 32.2 to 59.6
+each) where they took 975 s (22 replies finished on the CPU, the first turn at 1.9 tok/s
+each).
+
 One reply of 1400 tokens, then a long prompt a second later
 ([above](#a-long-prompt-beside-replies-december-2026)), on this card:
 

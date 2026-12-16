@@ -1116,9 +1116,23 @@ runs: 14.4 to 14.6 / 17.2 to 17.5 / 19.5 to 20.0 ms grouped, 13.5 to 13.6 / 16.4
 the check at 4 needs eight sessions and does not fit), so on a discrete card a pass groups
 its experts from 4 tokens (`OXINFER_INKLING_EXPERT_GROUPS=1`: from 2, `=0`: never).
 
+Conversations long enough to fill the discrete card while they grow (8 and 16 of them,
+replies of 1500 tokens, several turns): no crash, and every reply compared is the one the
+conversation gets alone, but with places given by what the card had free when a request
+came, 7 of 24 and 22 of 32 replies outgrew the card mid-way and finished on the CPU, every
+step batched with them at their pace (9.1 and 1.9 tok/s each in the first turn). A request
+now takes a place only where the device holds its session grown to the reply it may write
+(`max_tokens`, 4096 tokens when none is named, 256 for a prompt not seen yet;
+`Inkling2Model::claim_device_for`, `EnginePool::acquire_for`), beside what the running
+requests were promised, and waits otherwise: 151.3 tok/s in all for 99.7 at 8 (233 s for
+353), 157.5 for 48.5 at 16 (300 s for 975), no reply leaving the card mid-way, and 8
+requests of 200 tokens as before (166.7 and 166.2 tok/s). `OXINFER_INKLING_ROOM=0` is the
+rule of before; `OXINFER_INKLING_SESS_BUDGET=BYTES` (or `Nx`, N fresh sessions) stands for
+the card's free memory in tests (`tests/cuda_inkling_room.rs`). The table and what this
+gives up: [server.md](server.md#a-third-round-what-the-second-left).
+
 Not run: more than 16 requests through the server, LoRA updates beside rows; on the discrete
-card the release (18.3 GB) and UD-IQ3_XXS, and conversations long enough to fill the card
-while they grow.
+card the release (18.3 GB) and UD-IQ3_XXS.
 
 #### With LoRA adapters
 

@@ -711,8 +711,11 @@ What differs from the Spark:
 - **`batch_fast=1`** (off by default on a discrete card) changes nothing for these models:
   Llama 2020.8 tok/s in all at 8 (3.6 ms a step), Qwen3.5-0.8B 534 against 552 before the
   states' change. `max_batch=1` (the requests in turns) is Llama's 605.6 tok/s at 8 against
-  2015.6. `OXINFER_HUGE_PAGES=0` changes nothing either (the weights are on the card): Llama
-  641.4 alone and 2051.7 at 8, Qwen3.5-4B 108.7 and 263.4.
+  2015.6. `OXINFER_HUGE_PAGES=0` changed nothing in these totals (the weights are on the
+  card): Llama 641.4 alone and 2051.7 at 8, Qwen3.5-4B 108.7 and 263.4. (Llama's buffers are
+  under the hint's 4 MB; Qwen3.5's logits at 8 rows are not, and the hint was what made
+  some of its steps take tens of milliseconds:
+  [the third round](#a-third-round-what-the-second-left).)
 - Inkling-2's row mechanisms, two and four requests in all: one pass of rows
   (`OXINFER_INKLING_ROWS=0`: 100.5 and 96.1 tok/s, 19.9 and 40.0 ms a step) and the rows'
   state ops as one launch (`OXINFER_INKLING_ROW_TABLES=0`: 118.4 and 145.1, 16.7 and 26.2 ms)
@@ -736,9 +739,11 @@ the switch named, run in the same hour):
 | the same with `OXINFER_CUDA_MVQ_REST=0 OXINFER_CUDA_MVQ_MORE=0` (as before) | 164.2 | 103.6 / 204.8 | 62.0 / 240.8 | 24.6 to 31.0 / 192.4 to 240.8 | 0.03 to 0.67 s | 2/2, 4/4, 8/8 |
 
 The rows at 8 requests are the least steady: in most of these runs a few of the 200 steps
-took 50 to 650 ms, with either setting of every switch and for every model (another
-process was using the card and the machine's cores), so their totals move by a tenth from
-run to run and the medians of a step, below, say more.
+took 50 to 650 ms, with either setting of every switch and for every model, so their
+totals move by a tenth from run to run and the medians of a step, below, say more. (Put
+down then to another process on the card and the cores; it was the server's own allocator
+asking for huge pages for each step's logits, found and fixed in
+[the third round](#a-third-round-what-the-second-left).)
 
 - **The recurrent states stay on the card.** A batched step no longer sends its rows' states
   down at all: they stay in each session's device buffers, where the next step's kernels
@@ -773,7 +778,9 @@ run to run and the medians of a step, below, say more.
   150.1, the median first token after 1.6 s against 7.8 (fourteen sessions on the card, the
   process at 13.0 GB; before, four). A request gets a place on the card only while the card
   could still hold a session of 4096 positions (1 GB at most), so that the running sessions
-  keep room to grow; past that it has an idle session make room or waits, as before. What
+  keep room to grow; past that it has an idle session make room or waits, as before. (Since
+  [the third round](#a-third-round-what-the-second-left) the place is counted for the
+  reply the request may write, beside the running ones' promises.) What
   this gives up: more requests than before run at once, so long conversations can meet a
   full card while they grow, which then moves idle sessions to the host and, when none is
   idle, leaves the growing session on the CPU for the rest of its reply (before, the fifth
@@ -826,11 +833,120 @@ run to run and the medians of a step, below, say more.
   (IQ3_M 9.1 -> 11.1 ms). `OXINFER_CUDA_MVQ_REST=0`, `OXINFER_CUDA_MVQ_MORE=0`: the f32
   matvecs of before.
 
-Left on a discrete card: the verification prior of speculative decoding was not measured
-again with the sweeps (8 rows now cost 2.0 to 2.3 plain steps where they cost 4.6 to 5.3
-for these formats, and a discrete card still decodes plainly by default);
-the logits of a batched step come down through pageable memory; a session that outgrows
-the card mid-reply goes to the CPU rather than have another one wait.
+##### A third round: what the second left
+
+The same card and day, the machine at load averages of 14 to 33 and 8 to 22 of its 125 GB
+free.
+
+- **The formats the second round did not measure** take the int8 matvecs and sweeps too,
+  each faster at every count and each row the bits of its one-token step. `rows_bench` on
+  Llama-3.2-1B files of mostly that format, the best step of 64 in ms at 1 / 2 / 4 / 8 rows
+  (the faster of two runs), and `ROWS_CHECK` over 12 steps at 2, 4 and 8 rows with either
+  setting (0 of 196 tokens differ, the largest difference of a logit 0, in all 22 runs):
+
+  | file (its formats beside Q4_K / Q5_K / Q6_K) | f32 matvecs (`OXINFER_CUDA_MVQ_REST=0 OXINFER_CUDA_MVQ_MORE=0`) | int8 matvecs and sweeps (default) |
+  |---|---|---|
+  | IQ4_NL | 1.87 / 3.11 / 5.27 / 9.72 | 1.32 / 1.53 / 1.83 / 2.65 |
+  | Q2_K (Q2_K, Q3_K) | 1.82 / 2.89 / 4.96 / 8.92 | 1.14 / 1.39 / 1.75 / 2.63 |
+  | i1-IQ3_S | 1.90 / 3.08 / 5.19 / 9.42 | 1.25 / 1.52 / 1.89 / 2.76 |
+  | i1-IQ3_XS (IQ3_S, IQ3_XXS) | 1.81 / 3.01 / 5.03 / 9.27 | 1.21 / 1.49 / 1.94 / 2.78 |
+  | i1-IQ3_XXS (IQ3_XXS, IQ2_S, IQ3_S) | 1.88 / 3.43 / 6.06 / 11.55 | 1.14 / 1.40 / 1.73 / 2.66 |
+  | i1-IQ2_M (IQ2_S, IQ3_S) | 1.87 / 3.40 / 6.04 / 11.44 | 1.10 / 1.35 / 1.69 / 2.56 |
+  | i1-IQ2_S (IQ2_XS, IQ3_S) | 1.83 / 3.31 / 5.90 / 11.07 | 1.06 / 1.33 / 1.77 / 2.64 |
+  | i1-IQ2_XS (IQ2_XS, Q2_K) | 1.81 / 3.28 / 5.77 / 10.97 | 1.04 / 1.31 / 1.77 / 2.55 |
+  | i1-IQ2_XXS (IQ2_XXS, Q2_K) | 1.76 / 3.24 / 5.70 / 10.85 | 1.00 / 1.26 / 1.60 / 2.47 |
+  | i1-IQ1_M (IQ1_M, IQ2_XXS, Q2_K) | 1.90 / 3.37 / 6.10 / 11.42 | 1.05 / 1.35 / 1.71 / 2.76 |
+  | i1-IQ1_S (IQ1_S, IQ2_XXS, Q2_K) | 1.85 / 3.38 / 5.90 / 11.04 | 1.01 / 1.33 / 1.77 / 2.63 |
+
+  No format is slower or other than its one-token steps with the default, so it stays on
+  for all of them.
+- **The verification prior of speculative decoding** on a discrete card
+  (`spec_cost::CUDA`), measured as the unified-memory one was: Qwen3-8B with its DSpark
+  draft (`--draft DIR --spec-draft-fixed --draft-tokens k --no-lookup --prompt-cache none`,
+  120 tokens of a prose reply, `OXINFER_DEBUG_DRAFT=1`, the median verification of each
+  length, two runs each; the model has no recurrent state, so a round rewinds nothing).
+  Q4_K_M: 7.5 to 7.6, 7.9 to 8.4, 8.6, 9.3 to 9.7, 10.4 to 10.8, 11.7 to 12.3 and 13.3 ms at
+  k = 1 to 7 against 7.2 for a plain step (137.1 to 139.4 tok/s plain; 126.7 to 130.6,
+  140.9 to 147.9, 148.8 to 159.9, 145.7 to 149.8, 135.9 to 147.0, 136.9 to 138.4 and 132.9
+  to 133.0 with k drafts). Q5_K_M, on the int8 sweeps since the second round: 8.3 to 8.4,
+  8.8 to 9.7, 9.4 to 10.3, 10.2, 10.7 to 11.8, 11.8 to 12.0 and 12.8 to 13.5 ms against 7.8
+  (124.8 to 130.4 tok/s plain; 153.5 to 163.5 with three drafts); on its f32 matvecs of
+  before 15.7 to 16.8, 21.6 to 22.7, 27.6 to 27.7, 33.7 to 33.8, 40.1, 46.3 to 46.5 and
+  52.4 to 54.6 ms against 9.6 to 10.1 (99.0 to 104.6 tok/s plain, 74.8 to 76.8 with three
+  drafts: drafting lost there). The table is now the mean of the two files' ratios, 1.06,
+  1.15, 1.22, 1.31, 1.45, 1.59 and 1.76 of a plain step at 2 to 8 tokens; it said 1.39 to
+  2.38, measured on Qwen4-35B-A3B on an RTX PRO 6000 (routed experts, which every token of
+  a pass pays for itself), 24% to 30% over what a dense model's passes cost here. A policy's
+  own measurements replace the prior within a few rounds of each length either way.
+- **The steps of 50 to 650 ms were the server's own.** `oxinfer`'s allocator asks for
+  transparent huge pages for every allocation of 4 MB or more
+  (`huge_alloc`, [for a prompt's buffers](deepseek-v4.md#the-prompts-page-faults-huge-pages-december-16)),
+  and a batched step's logits are one: 8 rows over Qwen3.5's vocabulary of 248,320 are 7.9
+  MB, made anew every step (Llama's 128,256 make 4.1 MB at 8 rows, under the 4 MiB; 4 rows
+  of Qwen3.5 too, which is why it was the rows at 8 that were unsteady). Where the system
+  has no huge page free, the first write to such a buffer waits for memory to be compacted
+  (`transparent_hugepage/defrag` at `madvise`). Qwen3.5-0.8B (bf16), 8 requests of 1000
+  tokens, three runs a server, `OXINFER_BATCH_TRACE=1`:
+
+  | | steps of 20 ms or more (the slowest) | `compact_stall` of `/proc/vmstat` over the runs | tok/s in all |
+  |---|---|---|---|
+  | before (two servers) | 38 of 4,012 and 49 of 3,214 (348 and 249 ms) | +2,772 (the second) | 708 to 993, 780 to 959 |
+  | `OXINFER_HUGE_PAGES=0` | 0 of 3,212 (18.0 ms) | +0 | 927 to 977 |
+  | now (two servers) | 0 of 3,209 and 0 of 3,212 (18.2 and 18.6 ms) | +0 | 995 to 1032, 951 to 980 |
+  | Llama-3.2-1B IQ4_NL, before | 1 of 9,016 (24.8 ms; 3.4 ms the median) | | 1903 to 1986 |
+
+  In a slow step the device's work took what it always takes (4.7 ms of ops and 0.7 of
+  results in a step of 92.6 ms); the time went where the step's buffers are made and first
+  written (10 to 197 ms zeroing the logits' buffer, 20 to 150 ms before the launches). The
+  hint is no longer given inside a decode step (`huge_alloc::hinted`: not in a
+  `pool::decode_scope`, which the steps of a decoding loop run in, a batched step on the
+  thread of one of its rows). A prompt's buffers keep it. Not covered: the rounds of a
+  speculative reply, which are not in that scope (a verification of 8 tokens over that
+  vocabulary is as large). `rows_bench` now says how many of its steps took four times the
+  median or more, and the slowest; it never had these (an example does not install the
+  allocator: 2 of 3,000 steps of Qwen3.5-0.8B, the slowest 63 ms).
+- **The lone step's states**: with the slow steps explained, nothing measured says the
+  states a lone step still sends down under its later layers matter (one request alone is
+  333 to 360 tok/s on Qwen3.5-0.8B either way); left as it is.
+- **Conversations that fill the card while they grow** (Inkling-2 Mini UD-IQ2_XXS, replies
+  of 1500 tokens, each turn sent when the one before ended; `--parallel` at the count). No
+  crash and no wrong text with either rule: every reply compared is the one the same
+  conversation gets alone (8 conversations in turn on a fresh server, 100 to 144 tok/s
+  each: 24 of 24 replies of the runs of 8, and the 16 replies of the eight conversations
+  the runs of 16 share with it). But a place was given by what the card had free when the
+  request came, sessions start at 288 MB and reach 0.8 GB by 1500 tokens, and the ones
+  that found no memory mid-reply went on on the CPU, every step batched with them at their
+  pace:
+
+  | | replies that left the card mid-way | tok/s each | tok/s in all | all done after | first token, median / longest |
+  |---|---|---|---|---|---|
+  | 8 conversations of 3 turns, before | 7 | 9.1 to 9.2 in the first turn (167 s), 9.1 to 86.1 over the run | 99.7 | 353 s | 6.3 / 145.9 s |
+  | now | 0 | 34.8 to 64.7 | 151.3 | 233 s | 12.6 / 118.1 s |
+  | 16 conversations of 2 turns, before (`OXINFER_INKLING_ROOM=0`) | 22 | 1.9 in the first turn (812 s, a token every 0.56 s), 30.3 to 48.9 in the second | 48.5 | 975 s | 5.1 / 145.1 s |
+  | now | 0 | 32.2 to 59.6 | 157.5 | 300 s | 61.1 / 188.6 s |
+  | 8 requests of 200 tokens, before / now | 0 / 0 | 23.9 to 29.7 / 23.8 to 29.7 | 166.2 / 166.7 | 9.6 / 9.6 s | 2.1 / 2.0 s |
+
+  So a request now takes a place it can finish its reply in: the device must hold its
+  session grown to the prompt and the reply it may write (`max_tokens`; 4096 tokens when
+  the request names none, 256 for a prompt not seen yet), beside what the sessions of the
+  running requests were promised and have not grown into. One that does not fit has idle
+  sessions make room, then waits, as when every place is taken (five of these replies run
+  at a time on this card, 8 of the short ones; the others' first token waits for a place,
+  which is what the last column shows). A session that grows past its promise (a prompt
+  longer than was known) takes only what the others' promises leave, and goes to the CPU
+  otherwise as before. The sessions that returned to the host in the runs of now (13 and
+  24, each at the 1548 to 1550 positions of a finished turn) were idle ones making room. What this gives up: a client that names no `max_tokens`
+  is counted for 4096 tokens (1.0 GB here), so fewer of those run at once than before
+  (about four on this card, which had some 5 GB for sessions) even when their replies turn out
+  short; `OXINFER_INKLING_ROOM=0` is the rule of before.
+  `tests/cuda_inkling_room.rs` holds it on a card of eight fresh sessions
+  (`OXINFER_INKLING_SESS_BUDGET=8x`): a second long reply waits for the first, a short one
+  runs beside it, a session already on the card waits too, each reply is the one alone;
+  it fails with `OXINFER_INKLING_ROOM=0`.
+
+Not run in this round: the MoE prior again on this card (Qwen4 does not fit beside the
+other jobs), the release of Inkling-2 (18.3 GB), more than 16 conversations, and a prompt
+far longer than 256 tokens arriving beside a full set of promises.
 
 DeepSeek V4.1 on Metal batches its decode steps the same way (`Plan::pass_each` of
 `src/metal_ds41.rs`, up to 16 rows): the matvecs over all the rows on the exact multi-token

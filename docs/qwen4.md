@@ -885,6 +885,10 @@ prompts above.
   203.8-204.5 (58-63 us).
 - **The CUDA prior** (`spec_cost::CUDA`) is the table above over its 1-token round: 1.39, 1.55,
   1.73, 1.86, 2.04, 2.20, 2.38 up to 8 tokens (it was 1.23 to 2.42 over 6.65 ms).
+  Since December 17 `spec_cost::CUDA` holds a dense model's passes on an RTX 5080 instead
+  (Qwen3-8B: 1.06 to 1.76, [server.md](server.md#a-third-round-what-the-second-left));
+  these figures, of this model's routed experts, are what its policy measures for itself
+  within a few rounds of each length. Not measured again with the new table.
 
 `--mtp` (cost-aware) and plain decoding, three runs each, before / after, tok/s:
 
