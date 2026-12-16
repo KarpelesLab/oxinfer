@@ -572,7 +572,7 @@ whose multi-token verification is the fast plan's there too. With `lookup=0,batc
 (with or without `gpu_chain=0`) 2 of 2 and 8 of 8 replies are the request's alone, at 17.1
 and 19.9 tok/s in all; with `lookup=0,gpu_chain=0` and the default fast rows, 0 of 2 and 3 of
 8. So on such a device a reply of a GGUF dense model is the plain greedy one only with both
-`lookup=0` (or `exact_verify`) and `batch_fast=0`, and the exact rows cost 8 requests two
+`lookup=0` and `batch_fast=0`, and the exact rows cost 8 requests two
 thirds of their rate: an exact row costs the 27 G weight products of its token (about 41 ms;
 a step alone is 71 ms, bound by reading the weights).
 
