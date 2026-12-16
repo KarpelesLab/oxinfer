@@ -229,8 +229,15 @@ there, a cut back copies them back into the same buffers (and tells the plans th
 `gpu_states_kept`), and the KV caches' device copies sync from the cut back length at the next
 pass. With MTP (`MtpDecoder::checkpoint`) a checkpoint also holds the MTP layer's cache length
 (cut back) and pending rows. Dense, MoE and the VL checkpoints (prompts with images in the
-reused part start over, as for the other models), on the CPU and on Metal; not Qwen4-Exp
-(Qwen3.8-Flash-Next). With a DSpark draft too, as above (`DsparkDecoder::checkpoint` over the
+reused part start over, as for the other models), on the CPU, on Metal and on CUDA. Qwen4
+(Qwen4-35B-A3B and the other models on the `qwen4exp` graph) takes them too since December
+17: a checkpoint also holds the n-gram block's convolution state, and the n-gram contexts and
+the indexer's keys, which keep every position, are cut back with the KV caches (66 MB each
+for Qwen4-35B-A3B, in one allocation that goes back to the system when the checkpoint
+goes; a prompt's two cost it under 10 ms on a DGX Spark; `engine` `a_reply_does_not_depend_on_what_its_session_held` on the tiny
+Qwen4, plain, with its MTP layer and with a loop adapter, `tests/gpu_qwen4_reuse.rs` on CUDA
+and on Metal; [the measurements](performance.md#what-a-prompt-keeps-of-its-session-december-17)).
+With a DSpark draft too, as above (`DsparkDecoder::checkpoint` over the
 session's own; `engine` `drafts_reuse_the_previous_prompt`'s "Qwen3.5 DSpark" case, on a tiny
 random draft from `qwen::tiny::write_draft`). `Engine::chat` takes them as for Inkling-2
 (`prompt_checkpoints`, default 2, 0 off). Tests on a tiny random Qwen3.5

@@ -499,7 +499,19 @@ message it happens to share with the session's), and a next turn reads the last 
 took to write: 26 to 28 ms to the first token against 9 to 10 after a reply of 300 tokens on
 that model). The sessions with checkpoints (Qwen3.5 / 3.6 /
 3.8, Inkling-2, DeepSeek) read their prompts in these passes already; they too read a reply
-again now where they kept it when it came back as the model wrote it. `prompt_reuse=any` (per-model key)
+again now where they kept it when it came back as the model wrote it. Qwen4's sessions
+(Qwen4-35B-A3B: recurrent layers, n-gram and indexer state) went back to no earlier position
+and kept nothing of another request; they take checkpoints of their prompts now (66 MB each,
+two a session: 0.95 GB more for 8 sessions) and are covered: Qwen4-35B-A3B UD-Q4_K_M on the
+Spark, 8 of 8 at once on used sessions and 8 of 8 sent again as before (the 8 again after 24
+to 36 ms each, 142 to 156 before; 131 tok/s in all at once, 130 before), next turns 2 of 2
+the replies alone (1 of 2 before) and 6 of 6 with `mtp=1` (1 of 6), their first token after
+184 ms (392 ms and 1.28 s before, when the few new tokens of a next turn were read on the
+host), a question after a system prompt of 3663 tokens another conversation read after
+134 ms (1.62 s). The first prompt of a conversation whose system prompt the session does
+not hold takes two prompt passes and a step for one pass: 211 to 237 ms to the first token
+against 135 to 147 for 82 to 85 tokens.
+`prompt_reuse=any` (per-model key)
 keeps the longest prefix as before. A raw completion (`/v1/completions`) has no message to cut
 it: its passes end every prefill chunk and before its last token, so a text sent again with
 more at its end keeps the chunks the two share (Llama-3.2-1B on CUDA: a prompt of 2783 tokens that grew from 2284
@@ -517,8 +529,7 @@ had the first step's log-probabilities of the reply alone, 3 of 6 the text; with
 default, 6 of 6 before and after). Not covered: Kimi and Raon (recurrent attention states
 that go back only inside their last pass) and Nemotron (Mamba states that do not go back at
 all), which keep nothing of another request and the whole cache of their own conversation,
-as before; Qwen4's models with n-gram and indexer state and a Qwen model with an MTP head and
-no recurrent layers, the same; `Engine::send` on the formats that append a turn to the
+as before; a Qwen model with an MTP head and no recurrent layers, the same; `Engine::send` on the formats that append a turn to the
 context (the command line's chat: every format but DeepSeek's), which goes on after the
 reply as the model computed it; a session with checkpoints (Qwen3.5 / 3.6 / 3.8, Inkling-2,
 DeepSeek), which goes back to its prompts' cuts and not to a chunk's end, so a raw prompt
@@ -529,7 +540,8 @@ tests `engine::tests::a_reply_does_not_depend_on_what_its_session_held`,
 `a_raw_prompt_that_grows_keeps_its_chunks`, `a_snapshot_read_in_other_passes_is_not_kept`,
 `a_next_turn_does_not_render_the_turns_before`, `deepseek_sessions_follow_the_encoder`,
 `engine::pool_slots::tests::a_reply_does_not_depend_on_the_other_requests` and `tests/server.rs`
-`chats_on_used_sessions_match_alone`.
+`chats_on_used_sessions_match_alone` and `qwen4_chats_on_used_sessions_match_alone`, and
+`tests/gpu_qwen4_reuse.rs` on CUDA and on Metal.
 
 Batched on the GPU: dense models (Qwen3, Llama, Gemma 3 / 4 dense, and Qwen3.5 / 3.6 / 3.8,
 whose Gated DeltaNet layers run each row's one-token conv and delta-rule kernels on that

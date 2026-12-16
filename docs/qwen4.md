@@ -1428,6 +1428,18 @@ then answered 25 primes below 100, and `--tools` ran its calculator (48271 x 913
 product). Not compared with a reference tower (no
 transformers here).
 
+On the server a session goes back to checkpoints of its prompts (since December 17: the
+recurrent layers' states and the n-gram conv state, 66 MB each for Qwen4-35B-A3B, two a
+session by default, `prompt_checkpoints`; the KV caches, the indexer's keys and the n-gram
+contexts are cut back). A request keeps the system prompt another conversation read, a
+request sent again all but its last token, a next turn its conversation up to the last
+prompt, and each reply is the one a server that held nothing gives (CUDA on a DGX Spark,
+UD-Q4_K_M: next turns 2 of 2, and 6 of 6 with `mtp=1`, after 184 to 242 ms; a question after
+a system prompt of 3663 tokens after 134 ms, 1.62 s before):
+[the measurements](performance.md#qwen4-sessions-go-back-to-checkpoints-december-17).
+Session snapshots on disk (`--prompt-cache`, `--save-session`) are still not written for
+Qwen4.
+
 Not done: CUDA on a card the weights do not
 fit (16 GB: the plans are declined, decoding stays on the CPU; not run), the MLX layout, the
 release's token-level anti-injection (message text tokenized with special tokens off), reasoning

@@ -620,7 +620,10 @@ token after 0.29 to 0.35 s -> 0.23 to 0.26 s; the requests at once are as before
 67.9 tok/s in all at two, 96.9 -> 96.8 at four, every reply the one its request gets alone).
 That next turn reads the reply as a prompt, and its own reply, which was the one alone
 before (6 of 6), is another now (6 of 6, from the 30th to the 362nd character on: the
-prompt's passes round differently from decode steps on this model). Qwen3.5-9B with `mtp=1`
+prompt's passes round differently from decode steps on this model). (Since Qwen4's sessions
+take checkpoints of their prompts, December 17, that next turn is the one of a server that
+reads the conversation first, 6 of 6:
+[below](#qwen4-sessions-go-back-to-checkpoints-december-17).) Qwen3.5-9B with `mtp=1`
 measured again with these changes: 27.4 tok/s in all at two, 50.3 at four, every reply and
 every next turn the one alone (7 of 7 and 7 of 7).
 
@@ -6858,7 +6861,8 @@ keeps only what such passes computed:
   last token, which is always a one-token step. Sessions with checkpoints (Inkling-2,
   DeepSeek V4 / V4.1, Qwen3.5 / 3.6 / 3.8) were cut at the first and the last already; now
   every session of the families the engine feeds in parts is (Gemma, Llama and the other
-  models on the Qwen path), and the command line's own loops with them.
+  models on the Qwen path, Qwen4 among them: its sessions take checkpoints too, below), and
+  the command line's own loops with them.
 - A session remembers where the passes behind its entries ended (`Engine::passes`), and so
   does a snapshot of the prompt cache (its footer's `passes`). A prompt keeps a session's or a
   snapshot's entries up to the last of those ends that is one of its own cuts, after the same
@@ -6867,15 +6871,15 @@ keeps only what such passes computed:
 - Not changed: `Engine::send` (the engine's own conversation going on) still feeds what
   follows after the whole cache; the families the engine does not feed in parts (Mistral,
   Kimi, Nemotron, LongCat, Ripple, Raon) and the Qwen sessions that go back neither to any
-  position nor to a checkpoint (Qwen4's with n-gram and indexer state, an MTP head's without
-  recurrent layers) keep what they kept before.
+  position nor to a checkpoint (an MTP head's on a model without recurrent layers) keep what
+  they kept before.
 
 **After.** `prefix_check` on the same machine: every line has the fresh session's bits (64
 of 64 steps, the 20 largest log-probabilities of each), on CUDA at 78, 600 and 2500 tokens
 and on the CPU at 78 and 600. A raw prompt keeps a session's cache only when it is the same
 prompt, so the sessions that read its first K tokens keep nothing there; a conversation
 keeps up to its cuts (tests `engine::tests::a_reply_does_not_depend_on_what_its_session_held`:
-on a tiny Qwen3, a tiny Llama and a tiny Qwen3.5, the bits of the 64 largest
+on a tiny Qwen3, a tiny Llama, a tiny Qwen3.5 and a tiny Qwen4, the bits of the 64 largest
 log-probabilities of 12 steps after the same request, another question, a question that
 starts as this one, another system prompt, a raw prompt of its first 5 to all but 2 tokens,
 and of a second and a third turn against the conversation read from its start;
@@ -6899,6 +6903,8 @@ few ms from run to run):
 | after | 8 of 8 (22 kept), 599 tok/s | 8 of 8, 10.3 ms | 2 of 2 (56 of 378, 67 of 389), 44 to 48 ms | 22 kept, 31 to 44 ms |
 | Inkling-2-Mini UD-IQ3_XXS (checkpoints; 100 tokens), before | 8 of 8 (29 kept) | 8 of 8, 73 ms | 2 of 2 (55 of 168, 67 of 180), 1.08 to 1.16 s | 29 of 64 to 71 kept, 0.29 to 0.87 s |
 | after | 8 of 8 (29 kept) | 8 of 8, 74 ms | 2 of 2 (55 of 168, 67 of 180), 1.01 to 1.07 s | 29 kept, 0.29 to 0.83 s |
+| Qwen4-35B-A3B UD-Q4_K_M (`mtp=0`; 200 tokens, 92 to 96 prompt tokens; [below](#qwen4-sessions-go-back-to-checkpoints-december-17)), before | 8 of 8 (0 kept), 129.8 tok/s | 8 of 8 (0 kept), 142 to 156 ms | 1 of 2 (293 of 323, 292 of 322: the whole cache), 392 ms and 1.28 s | 0 of 90 to 92 kept, 139 to 143 ms |
+| after | 8 of 8 (45 kept), 131.2 tok/s | 8 of 8 (all but the last token), 24 to 36 ms | **2 of 2** (93 of 323, 92 of 322), 184 to 185 ms | 45 kept, 118 to 123 ms |
 
 Llama's 0 of 8 are 8 of 8, at once and one by one, at the same rate in all. What it costs is
 on the prompt's side. A new conversation on a used session reads from the head it shares (44
@@ -6915,15 +6921,11 @@ too: nothing changed for it (a routed model whose sessions keep checkpoints).
 
 **Not covered, and what is left.**
 
-- Qwen4-35B-A3B and the other Qwen4 models with n-gram and indexer state, and a Qwen model
-  with an MTP head and no recurrent layers: such a session goes back neither to any position
-  nor to a checkpoint, keeps nothing of another request (so its 8 of 8) and the whole cache
-  of its own conversation going on, as before. Qwen4-35B-A3B UD-Q4_K_M with the same harness
-  (200 tokens), before this change: 8 of 8 and 8 of 8 with nothing kept (0.14 s to the first
-  token of each), and 0 of 2 next turns the replies alone (267 of 287 and 278 of 298 kept),
-  with its MTP head and with `mtp=0`. After: the same counts and times (8 of 8, 8 of 8, 0.14 s,
-0 of 2): nothing changed for it. The same for the families the
-  engine does not feed in parts, and for `Engine::send`.
+- A Qwen model with an MTP head and no recurrent layers: its session goes back neither to
+  any position nor to a checkpoint, keeps nothing of another request and the whole cache of
+  its own conversation going on, as before. The same for the families the engine does not
+  feed in parts, and for `Engine::send`. (Qwen4's sessions were in this list until they took
+  checkpoints: [below](#qwen4-sessions-go-back-to-checkpoints-december-17).)
 - A raw completion that grows (a text read again with more at its end) kept nothing, where
   it had kept the shared prefix: its only cut was before its last token. Done since: its
   passes end every prefill chunk, and it keeps the chunks ([the second
@@ -6936,7 +6938,96 @@ too: nothing changed for it (a routed model whose sessions keep checkpoints).
   of a step, the last position of a prompt and a short pass are still other kernels than a
   long pass. The engine no longer compares the two.
 - Metal and a discrete CUDA card were not run: the rule is the engine's (the passes follow
-  from the prompt and nothing else is kept), and the tiny models' tests ran on the CPU.
+  from the prompt and nothing else is kept), and the tiny models' tests ran on the CPU
+  (the tiny Qwen4's also on CUDA and on Metal, below).
+
+#### Qwen4 sessions go back to checkpoints (December 17)
+
+A Qwen4 session (Qwen4-35B-A3B and the other models on the `qwen4exp` graph) has state that
+is not cut back: the Gated DeltaNet layers' recurrent and convolution states and the n-gram
+block's convolution state. It took a checkpoint only where a reply decoded beside other
+requests started, its prompts were read in one pass, and `prompt_reuse=exact` left it out: a
+request kept nothing of another one (not the system prompt, however long) and a conversation
+kept its whole cache, reply included. Its sessions now take the checkpoints Qwen3.5's take
+(`QwenSession::checkpoint`: the recurrent states and the n-gram conv state, 66.2 MB for
+Qwen4-35B-A3B; the KV caches, the indexer's keys and the n-gram contexts keep every position
+and are cut back), its prompts are read in the passes above, and what a prompt keeps of a
+session is what a session that held nothing computes.
+
+Qwen4-35B-A3B UD-Q4_K_M, CUDA on a DGX Spark, through the server as above (`serve --parallel
+8 --prompt-cache none --learn-dir none --preload`, `device=cuda`, greedy, streamed; a system
+prompt and eight questions of 92 to 96 prompt tokens, 200 tokens each; "alone" is each
+request, and each next turn's conversation, first on a server of its own). Replies equal to
+the ones alone, the tokens kept and the time to the first token:
+
+| | before | after |
+|---|---|---|
+| 8 at once on sessions that served 8 other questions | 8 of 8 (0 kept), 129.8 tok/s in all | 8 of 8 (45 kept: the template's start and the system prompt), 131.2 tok/s |
+| the 8 again, one by one | 8 of 8 (0 kept), 142 to 156 ms | 8 of 8 (all but the last token kept), 24 to 36 ms |
+| a next turn (2; the reply sent back, 32 tokens asked) | 1 of 2 (293 of 323, 292 of 322 kept), 392 ms and 1.28 s | **2 of 2** (93 of 323, 92 of 322), 184 to 185 ms |
+| the same right after the 8 were decoded at once on a new server | 1 of 2, 386 and 406 ms | **2 of 2**, 181 and 185 ms |
+| a new question after the same system prompt | 0 of 90 to 92 kept, 139 to 143 ms | 45 kept, 118 to 123 ms |
+| another question after a system prompt of 3663 tokens | 0 of 3709 kept, 1.62 s | 3663 kept, 134 ms |
+| that system prompt read for the first time | 1.72 s | 1.74 s |
+| a new conversation with a system prompt of its own (9; 82 to 85 tokens, nothing to keep) | 135 to 147 ms | 211 to 237 ms |
+| turns 2, 3 and 4 of one conversation (each reply sent back as the model wrote it) | 293 of 323, 366 of 395, 443 of 472 kept, 398 to 407 ms | 93 of 323, 322 of 413, 412 of 497 kept, 184, 139 and 135 ms |
+| with `mtp=1`: 8 at once on used sessions | 8 of 8, 110.1 tok/s (one run) | 8 of 8, 129.7 tok/s (127.6 to 129.9 in three runs) |
+| with `mtp=1`: a next turn (6) | 1 of 6, 400 to 435 ms | **6 of 6**, 215 to 242 ms |
+| with `mtp=1`: the same right after the 8 were decoded at once | 2 of 6, 196 to 225 ms | **6 of 6**, 219 to 250 ms |
+
+The next turns are the replies of a server that reads the conversation first, with and
+without the MTP head, after a reply decoded alone and after one decoded beside seven others
+(with `mtp=1` that reply is decoded with plain batched steps from a checkpoint of its start,
+and the next prompt used to run its tokens again from there for the layer's rows: a prompt
+pass over the reply alone, which no session reading the conversation runs; now the session
+goes back to the turn's prompt less its last token and reads the reply with the new message,
+as a session that held nothing does). They are also faster than before, though they read
+the reply again: before, a next turn read the 29 or 30 new tokens after the whole cache, a
+pass under the 32 tokens the device's prompt plan takes, so on the host (13 ms a token); now
+it reads 230 tokens on the device. `prompt_reuse=any` keeps the whole cache as before and
+that short pass with it: turns 2 to 4 after 434, 397 and 397 ms.
+
+What it costs is the first prompt of a conversation whose head the session does not hold:
+two prompt passes (the head, then the rest) and a one-token step where one pass read the
+whole prompt, 211 to 237 ms against 135 to 147 for 82 to 85 tokens. A short prompt pass of
+this model costs nearly what a longer one does (a pass of 38 tokens takes 92 ms, of 83
+tokens 109, of 231 tokens 170: `prefix_check` on the build before; of the 90 ms of a
+46-token pass on the device the routed experts take 42 and the other matvecs 38), so the
+head's pass comes on top of the prompt's. With the head on the session (every
+conversation after the first with a system prompt) a new question is read sooner than before
+(118 to 123 ms against 139 to 143), and a long head is read once instead of every time
+(134 ms against 1.62 s after 3663 tokens). Raw prompts on a fresh session (`prefix_check`,
+one pass before, a pass and the last token's step now): 78 tokens 106 -> 127 ms, 600 tokens
+300 -> 318 ms, 2500 tokens 1.14 -> 1.17 s; the same prompt again 21 to 23 ms (the whole
+prompt read again before). Every line of `prefix_check` has the fresh session's bits (64
+of 64 steps, the 20 largest log-probabilities of each) at 78, 600 and 2500 tokens, and at
+600 with `mtp=1`.
+
+**Memory.** A checkpoint is 66.2 MB (the 30 Gated DeltaNet layers' states and the n-gram
+conv state), a session keeps two (`prompt_checkpoints`; the head's and the last prompt's),
+and three while a reply is decoded beside others with `mtp=1`. The server's anonymous memory
+after the same 21 requests on 8 sessions: 2.76 GB before, 3.71 GB after, 2.76 GB with
+`prompt_checkpoints=0` (which keeps nothing of a session: turns 2 to 4 are then read from
+the start, 385 to 595 ms). A checkpoint is one allocation: as a vector per state (2 MB
+each) the allocator kept the freed ones and the same requests left 4.76 GB. Its states are
+copied in parallel: a prompt's two checkpoints cost it 17 to 46 ms copied one state after
+the other (228 to 281 ms for the new conversation above), under 10 ms now.
+
+**Tests.** `engine::tests::a_reply_does_not_depend_on_what_its_session_held` runs the tiny
+Qwen4 plain, with its MTP layer and with a loop adapter on the CPU;
+`tests/gpu_qwen4_reuse.rs` the same requests on CUDA (the Spark) and on Metal (an M3 Ultra),
+prompts read in chunks of 48 and of 1024, plain and with MTP, and four conversations decoded
+together whose next turns follow one by one: the bits of the 64 largest log-probabilities of
+12 steps are those of a session that held nothing; `tests/server.rs`
+`qwen4_chats_on_used_sessions_match_alone` through the server with `mtp=0` and `mtp=1`.
+
+**Left.** The cut after the head costs a conversation's first prompt a pass on this model
+when the head is short (about 85 ms here): a head not worth a pass of its own could stay with the
+rest, which would change the cuts of every family; not done. A prompt pass under 32 tokens
+runs on the host for Qwen4 (0.4 s for 29 tokens): a short message after a short reply still
+takes that path. A discrete CUDA card was not run with the real model (the tiny model's
+batched steps keep their states on the card in `tests/cuda_states_kept.rs`; that test ran on
+the Spark, whose memory is unified).
 
 ##### The second round: chunks, other requests, other families (December 17)
 
