@@ -1898,6 +1898,49 @@ fn human_gb(b: u64) -> String {
     }
 }
 
+/// When a download whose progress goes to a log (stderr is not a terminal) writes a line: the
+/// last one of the file always, and before it one per tenth of the file that takes
+/// [`LogPace::EVERY`] seconds or more (a file that is there in less writes its last line only;
+/// a slow one a line every [`LogPace::AT_LEAST`] seconds whatever it advanced). So a file
+/// writes eleven lines at most, and one more per ten minutes it takes. A download of unknown
+/// size writes one per [`LogPace::EVERY`] seconds.
+#[derive(Default)]
+struct LogPace {
+    /// Seconds into the download of the last line (0 before the first).
+    last: f64,
+    /// The tenth of the file the last line was in.
+    tenth: u64,
+    /// The file's last line is written (a download that starts over reports its end again).
+    ended: bool,
+}
+
+impl LogPace {
+    const EVERY: f64 = 30.0;
+    const AT_LEAST: f64 = 600.0;
+
+    /// Whether the report of `done` bytes of `total`, `secs` seconds into the download, is a
+    /// line of the log.
+    fn due(&mut self, done: u64, total: Option<u64>, secs: f64) -> bool {
+        let since = secs - self.last;
+        let due = match total.filter(|&t| t > 0) {
+            Some(t) if done >= t => !std::mem::replace(&mut self.ended, true),
+            Some(t) => {
+                let tenth = (done as u128 * 10 / t as u128) as u64;
+                let stepped = tenth != self.tenth && since >= Self::EVERY;
+                if stepped {
+                    self.tenth = tenth;
+                }
+                stepped || since >= Self::AT_LEAST
+            }
+            None => since >= Self::EVERY,
+        };
+        if due {
+            self.last = secs;
+        }
+        due
+    }
+}
+
 /// Renders a progress line: `[=====>     ]  42.0%  3.21/7.64 GB  31 MB/s  eta 2m10s`.
 fn progress_line(label: &str, done: u64, total: Option<u64>, secs: f64) -> String {
     let rate = done as f64 / secs.max(1e-3);
@@ -2047,7 +2090,7 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
         let (prepo, pname, plabel) = (repo.to_string(), name.to_string(), label.clone());
         let t0 = Instant::now();
         let mut last = Instant::now();
-        let mut last_pct = -1i64;
+        let mut pace = LogPace::default();
         let mut checking = false;
         DownloadOptions {
             progress: Some(Box::new(move |done: u64, total: Option<u64>| {
@@ -2065,18 +2108,8 @@ fn fetch_file(repo: &str, dir: &Path, name: &str, expected: Option<u64>, src: &S
                         last = Instant::now();
                         eprint!("\r\x1b[K{}", progress_line(&plabel, done, total, secs));
                     }
-                } else {
-                    // Not a terminal: one log line per 5% (or every 30 s when the size is unknown).
-                    let pct = total.filter(|&t| t > 0).map(|t| (done * 100 / t) as i64 / 5 * 5);
-                    let due = match pct {
-                        Some(p) => p != last_pct,
-                        None => last.elapsed().as_secs() >= 30,
-                    };
-                    if due {
-                        last = Instant::now();
-                        last_pct = pct.unwrap_or(-1);
-                        eprintln!("{}", progress_line(&plabel, done, total, secs));
-                    }
+                } else if pace.due(done, total, secs) {
+                    eprintln!("{}", progress_line(&plabel, done, total, secs));
                 }
                 // The last bytes are in: what follows, silently, is the reading back of a large
                 // file for its SHA-256.
@@ -2236,6 +2269,53 @@ fn not_the_content(e: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lines a download of `total` bytes at `rate` bytes a second logs, reported every
+    /// `tick` seconds and at its end: (the count, whether the last report was one).
+    fn log_lines(total: u64, rate: f64, tick: f64) -> (usize, bool) {
+        let (mut pace, mut lines, mut secs) = (LogPace::default(), 0, 0.0);
+        loop {
+            secs += tick;
+            let done = ((rate * secs) as u64).min(total);
+            let due = pace.due(done, Some(total), secs);
+            lines += due as usize;
+            if done == total {
+                // (A download that starts over reports its end again: no second last line.)
+                assert!(!pace.due(done, Some(total), secs + 1.0));
+                return (lines, due);
+            }
+        }
+    }
+
+    #[test]
+    fn a_logged_download_writes_few_lines() {
+        // 5.8 MB at 6 MB/s, reported every 16 kB: the last line only (twenty lines before).
+        assert_eq!(log_lines(5_800_000, 6e6, 16384.0 / 6e6), (1, true));
+        // Anything under 30 s: the same.
+        assert_eq!(log_lines(170_000_000, 6e6, 0.01), (1, true));
+        // 970 MB at 6 MB/s (162 s): a line per 30 s as tenths go by, and the last.
+        assert_eq!(log_lines(970_000_000, 6e6, 0.05), (6, true));
+        // 49.1 GB at 6 MB/s (2 h 16 min, 13.6 min a tenth): a line per tenth, one ten minutes
+        // after each, and the last.
+        assert_eq!(log_lines(49_100_000_000, 6e6, 0.5), (20, true));
+        // Whatever the speed and the size: eleven lines and one per ten minutes at most.
+        for (total, rate) in [
+            (1u64, 1.0),
+            (1000, 1e9),
+            (233_000_000_000, 5.5e6),
+            (233_000_000_000, 8.5e9),
+            (7_980_000_000, 1e5),
+        ] {
+            let secs = total as f64 / rate;
+            let (n, last) = log_lines(total, rate, (secs / 20_000.0).max(1e-6));
+            assert!(last && n <= 11 + (secs / LogPace::AT_LEAST) as usize, "{total} at {rate}: {n}");
+            assert!(n > (secs / LogPace::AT_LEAST / 2.0) as usize, "{total} at {rate}: {n}");
+        }
+        // A size nobody gave: a line per 30 s.
+        let mut pace = LogPace::default();
+        let n = (1..=1000).filter(|&i| pace.due(i * 1000, None, i as f64 * 0.1)).count();
+        assert_eq!(n, 3);
+    }
 
     fn listing_of(names: &[&str]) -> Listing {
         names
