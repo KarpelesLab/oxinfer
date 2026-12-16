@@ -974,6 +974,11 @@ struct RowFuncs {
     qk: F,
     combine: F,
     kvt: u64,
+    /// `dgdn_conv_r`, `dgdn_rule_r`, and the table of the rows' recurrent states (per state,
+    /// `tokens` addresses).
+    conv: F,
+    rule: F,
+    stt: u64,
     /// A multi-token step of one session: the ops without a matmul over all its tokens in one
     /// launch, each token's arithmetic its one-token launch's ([`CudaPlan::launch_batched`]).
     tok: TokFuncs,
@@ -1029,6 +1034,13 @@ const GRAPHS: usize = 2;
 /// Most tokens of a step recorded as a graph ([`CudaPlan::graph`]; more, a prompt's, launch op
 /// by op: each step a graph of its own would be recorded for one use).
 const GRAPH_MAX_T: usize = 16;
+
+/// Whether the batched steps of a decode plan run as graphs, one per set of rows
+/// (`OXINFER_CUDA_ROWS_GRAPH=0`: their launches one by one).
+fn rows_graph_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_ROWS_GRAPH").map_or(true, |v| v != "0"))
+}
 
 /// Whether multi-token steps run as graphs too (`OXINFER_CUDA_MT_GRAPH=0`: one-token steps only).
 fn mt_graph_on() -> bool {
@@ -3041,6 +3053,7 @@ impl CudaBackend {
         let gdn_off = region(gdn_floats.max(1) * tokens * 4);
         // Batched rows: per cache and token, the addresses of the row's keys and values.
         let kvt_off = region(g.kv.len().max(1) * tokens * 16);
+        let stt_off = region(g.states.len().max(1) * tokens * 8);
         let (mk, mi, mh, mn) = moe_need;
         let ment = tokens * mk;
         let moe_tiles = 1 + 3 * (ment.div_ceil(MOE_BM as usize) + mn + 1);
@@ -3248,6 +3261,9 @@ impl CudaBackend {
                     qk: self.func("dqk_rope_r")?,
                     combine: self.func("dattn_combine_t")?,
                     kvt: arena + kvt_off as u64,
+                    conv: self.func("dgdn_conv_r")?,
+                    rule: self.func("dgdn_rule_r")?,
+                    stt: arena + stt_off as u64,
                     tok: TokFuncs {
                         on: std::env::var("OXINFER_CUDA_MT_BATCH").map_or(true, |v| v != "0"),
                         qk: self.func("dqk_rope_t")?,
@@ -5605,6 +5621,17 @@ impl CudaPlan<'_> {
         if !kvt.is_empty() && !be.htod(rf.kvt, &kvt) {
             return false;
         }
+        // Per recurrent state, the rows' own (the host's pages where the device reads them).
+        let mut stt = vec![0u64; self.states.len() * self.tokens];
+        for (j, &ms) in mss.iter().enumerate() {
+            for i in 0..self.states.len() {
+                // SAFETY: as above.
+                stt[i * self.tokens + j] = unsafe { &*ms }.state(i);
+            }
+        }
+        if !stt.is_empty() && !be.htod(rf.stt, &stt) {
+            return false;
+        }
         // (`OXINFER_CUDA_ROWS_FUSED=0`: a launch per row of every such op, as the rows' first form.)
         let per_row = std::env::var("OXINFER_CUDA_ROWS_FUSED").is_ok_and(|v| v == "0");
         let bb = b as u32;
@@ -5612,6 +5639,23 @@ impl CudaPlan<'_> {
         let want_logits = logits.is_some() && self.logits.is_some();
         let end = if want_logits { self.ops.len() } else { self.head_from };
         let tr = trace();
+        // (`OXINFER_CUDA_DECODE_TRACE=2`: the device time of the step's ops summed per kind of
+        // op, from an event after each; `3`: per kind and matvec shape. As a one-token step's.)
+        let trace_level = std::env::var("OXINFER_CUDA_DECODE_TRACE").ok();
+        let per_op = tr && matches!(trace_level.as_deref(), Some("2" | "3"));
+        let by_shape = per_op && trace_level.as_deref() == Some("3");
+        let mut events: Vec<(*mut c_void, String)> = Vec::new();
+        let mark = |events: &mut Vec<(*mut c_void, String)>, kind: String| {
+            let mut e = std::ptr::null_mut();
+            // SAFETY: an event of the current context, recorded on the default stream.
+            if unsafe { be.cu.cuEventCreate(&mut e, 0) } == 0 {
+                unsafe { be.cu.cuEventRecord(e, std::ptr::null_mut()) };
+                events.push((e, kind));
+            }
+        };
+        if per_op {
+            mark(&mut events, String::new());
+        }
         let t0 = std::time::Instant::now();
         self.q8_last.set(Default::default());
         self.xh_last.set(Default::default());
@@ -5619,7 +5663,57 @@ impl CudaPlan<'_> {
             // SAFETY: as above.
             unsafe { &mut *ms }.host_touched = in_place;
         }
+        // The step as a graph, as a one-token step's ([`Self::graph`]): what its launches read
+        // of a row is in the arena (the inputs, the positions, the tables of the rows' caches
+        // and states, written above) or one of the row's device buffers, so a graph serves the
+        // steps of the same rows in the same order, on the same buffers. Recorded the second
+        // time its rows come; not on prefill plans, whose check may decline a step.
+        let graph_key = (self.pf.is_none() && !per_op && !per_row && rows_graph_on() && !self.graph_off.get()).then(|| {
+            let mut k = vec![u64::MAX, end as u64, b as u64];
+            for &ms in &mss {
+                // SAFETY: as above.
+                let m = unsafe { &*ms };
+                k.push(m.generation);
+                k.extend(m.kv.iter().flat_map(|c| [c.k, c.v]));
+                k.extend((0..m.states.len()).map(|i| m.state(i)));
+            }
+            k
+        });
+        let replay = graph_key
+            .as_ref()
+            .and_then(|k| self.graph.borrow().iter().find(|(gk, _)| gk == k).map(|g| g.1));
+        if let Some(exec) = replay
+            && !be.graph_launch(exec)
+        {
+            return false;
+        }
+        let replayed = replay.is_some();
+        let second = !replayed
+            && graph_key.as_ref().is_some_and(|k| {
+                let mut seen = self.graph_seen.borrow_mut();
+                if let Some(i) = seen.iter().position(|s| s == k) {
+                    seen.remove(i);
+                    true
+                } else {
+                    if seen.len() >= self.graphs_kept() {
+                        seen.remove(0);
+                    }
+                    seen.push(k.clone());
+                    false
+                }
+            });
+        let recording = second && be.graph_begin();
+        // (A recording that ends early: not as graphs from now on.)
+        let give_up = || {
+            if let Some(exec) = be.graph_end() {
+                be.graph_free(exec);
+            }
+            self.graph_off.set(true);
+        };
         for (i, op) in self.ops[..end].iter().enumerate() {
+            if replayed {
+                break;
+            }
             self.before_op(i, end);
             let ok = match *op {
                 // One launch for every row where a kernel takes a row per token (the one-token
@@ -5694,6 +5788,36 @@ impl CudaPlan<'_> {
                         &mut args![qa, kvt, oa, ga, part, sp, p, qs, os, gs],
                     ) && be.launch(rf.combine, (p.nh, bb), 256, &mut args![part, oa, ga, sp, p, hd, os, gs])
                 }
+                // The recurrent ops: a grid row per row of the step, each on its session's state.
+                COp::GdnConv {
+                    x, out, state, w, dim, kc, ..
+                } if !per_row && x.a != 0 && out.a != 0 => {
+                    let stt = rf.stt + (state * self.tokens * 8) as u64;
+                    let (xa, oa, wa, xs, os) = (x.a, out.a, w.a, st(x), st(out));
+                    be.launch(rf.conv, (dim.div_ceil(256), bb), 256, &mut args![xa, oa, stt, wa, dim, kc, xs, os])
+                }
+                COp::GdnRule {
+                    c,
+                    z,
+                    b: gb,
+                    a,
+                    out,
+                    state,
+                    cst,
+                    p,
+                    threads,
+                    ..
+                } if !per_row && [c.a, z.a, gb.a, a.a, out.a].iter().all(|&v| v != 0) => {
+                    let stt = rf.stt + (state * self.tokens * 8) as u64;
+                    let (ca, za, ba, aa, oa, ka) = (c.a, z.a, gb.a, a.a, out.a, cst.a);
+                    let (cs, zs, bs, as_, os) = (st(c), st(z), st(gb), st(a), st(out));
+                    be.launch(
+                        rf.rule,
+                        (p.nv, bb),
+                        threads,
+                        &mut args![ca, za, ba, aa, oa, stt, ka, p, cs, zs, bs, as_, os],
+                    )
+                }
                 COp::QkRope { .. }
                 | COp::Attn { .. }
                 | COp::GdnConv { .. }
@@ -5707,9 +5831,55 @@ impl CudaPlan<'_> {
             };
             if !ok {
                 debug(&format!("step of {b} row(s): op {i} of {} did not launch", self.ops.len()));
+                if recording {
+                    give_up();
+                }
                 return false;
             }
             self.after_op(op, b);
+            if per_op {
+                mark(&mut events, if by_shape { op.describe() } else { op.kind().to_string() });
+            }
+        }
+        if recording {
+            let Some(exec) = be.graph_end() else {
+                self.graph_off.set(true);
+                return false;
+            };
+            let mut gs = self.graph.borrow_mut();
+            if gs.len() >= self.graphs_kept() {
+                be.graph_free(gs.remove(0).1);
+            }
+            gs.push((graph_key.unwrap_or_default(), exec));
+            debug(&format!(
+                "plan of {} token(s): a step of {b} rows recorded as a graph ({} kept)",
+                self.tokens,
+                gs.len()
+            ));
+            drop(gs);
+            if !be.graph_launch(exec) {
+                return false;
+            }
+        }
+        if per_op {
+            let mut kinds: std::collections::BTreeMap<String, (usize, f64)> = Default::default();
+            unsafe { be.cu.cuCtxSynchronize() };
+            for w in events.windows(2) {
+                let mut ms = 0f32;
+                // SAFETY: two recorded events of this context.
+                if unsafe { be.cu.cuEventElapsedTime(&mut ms, w[0].0, w[1].0) } == Some(0) {
+                    let e = kinds.entry(w[1].1.clone()).or_default();
+                    e.0 += 1;
+                    e.1 += f64::from(ms) * 1e3;
+                }
+            }
+            for (e, _) in events.drain(..) {
+                unsafe { be.cu.cuEventDestroy_v2(e) };
+            }
+            eprintln!(
+                "[cuda decode ops of {b} rows: {:?}]",
+                kinds.iter().map(|(k, (n, us))| format!("{k} {n}x {us:.0}us")).collect::<Vec<_>>()
+            );
         }
         // A GEMM input out of the f16 halves' range (fast plans): nothing of the step is kept.
         if let Some(pf) = &self.pf {

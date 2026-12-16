@@ -1181,7 +1181,7 @@ extern "C" __global__ void dattn_combine(const float* part, float* out, const fl
 
 // ---- Gated DeltaNet: causal depthwise conv (kernel kc) with SiLU, a thread per channel; the state
 // [kc - 1][dim] holds the earlier inputs (oldest first) and shifts in this one.
-extern "C" __global__ void dgdn_conv(const float* x, float* out, float* st, const float* w, unsigned int dim, unsigned int kc) {
+__device__ __forceinline__ void dgdn_conv_body(const float* x, float* out, float* st, const float* w, unsigned int dim, unsigned int kc) {
     unsigned int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= dim) return;
     float xv = x[ch];
@@ -1191,6 +1191,16 @@ extern "C" __global__ void dgdn_conv(const float* x, float* out, float* st, cons
     out[ch] = s / (1.0f + expf(-s));
     for (unsigned int j = 0; j + 2 < kc; j++) st[j * dim + ch] = st[(j + 1) * dim + ch];
     st[(kc - 2) * dim + ch] = xv;
+}
+extern "C" __global__ void dgdn_conv(const float* x, float* out, float* st, const float* w, unsigned int dim, unsigned int kc) {
+    dgdn_conv_body(x, out, st, w, dim, kc);
+}
+// `dgdn_conv` for the rows of a batched step (grid (blocks, rows)): row t's x and out `xs`, `os`
+// floats apart, on its own session's state `stt[t]`.
+extern "C" __global__ void dgdn_conv_r(const float* x, float* out, float* const* stt, const float* w, unsigned int dim, unsigned int kc,
+                                       unsigned int xs, unsigned int os) {
+    size_t t = blockIdx.y;
+    dgdn_conv_body(x + t * xs, out + t * os, stt[t], w, dim, kc);
 }
 // The gated delta rule for one token, a block per value head; thread (part, j) keeps rows 32 part ..
 // 32 part + 31 of column j of the head's [hdk, hdv] state in registers. Then the gated RMSNorm.
@@ -1206,8 +1216,8 @@ __device__ __forceinline__ float dtg_sum(float v, unsigned int n, float* red) {
     __syncthreads();
     return t;
 }
-extern "C" __global__ void dgdn_rule(const float* c, const float* z, const float* b, const float* a, float* out, float* state,
-                                     const float* cst, DGR p) {
+__device__ __forceinline__ void dgdn_rule_body(const float* c, const float* z, const float* b, const float* a, float* out, float* state,
+                                               const float* cst, DGR p) {
     __shared__ float qs[256], ks[256], red[1024], red2[32];
     unsigned int hv = blockIdx.x, tid = threadIdx.x;
     unsigned int hdk = p.hdk, hdv = p.hdv, np = hdk / 32;
@@ -1255,6 +1265,18 @@ extern "C" __global__ void dgdn_rule(const float* c, const float* z, const float
         float zz = z[hv * hdv + j];
         out[hv * hdv + j] = ov * r * cst[2 * p.nv + j] * ((p.flags & 2u) ? dsig(zz) : zz / (1.0f + expf(-zz)));
     }
+}
+extern "C" __global__ void dgdn_rule(const float* c, const float* z, const float* b, const float* a, float* out, float* state,
+                                     const float* cst, DGR p) {
+    dgdn_rule_body(c, z, b, a, out, state, cst, p);
+}
+// `dgdn_rule` for the rows of a batched step (grid (value heads, rows)): row t's operands `cs`,
+// `zs`, `bs`, `as`, `os` floats apart, on its own session's state `stt[t]`.
+extern "C" __global__ void dgdn_rule_r(const float* c, const float* z, const float* b, const float* a, float* out, float* const* stt,
+                                       const float* cst, DGR p, unsigned int cs, unsigned int zs, unsigned int bs, unsigned int as,
+                                       unsigned int os) {
+    size_t t = blockIdx.y;
+    dgdn_rule_body(c + t * cs, z + t * zs, b + t * bs, a + t * as, out + t * os, stt[t], cst, p);
 }
 
 // ---- out = act(g) * u (SiLU, or tanh GELU).
