@@ -1035,6 +1035,15 @@ const GRAPHS: usize = 2;
 /// by op: each step a graph of its own would be recorded for one use).
 const GRAPH_MAX_T: usize = 16;
 
+/// A batched step's recurrent states go down to their sessions under the later layers' kernels,
+/// as a one-token step's do, on a device with memory of its own (`OXINFER_CUDA_ROWS_STATES=0`:
+/// after the step, one session after the other, as before: on an RTX 5080 the 8 sessions'
+/// 152 MB of Qwen3.5-0.8B took 6.8 ms a step after its 4.9 ms of kernels).
+fn rows_states_async_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_CUDA_ROWS_STATES").map_or(true, |v| v != "0"))
+}
+
 /// Whether the batched steps of a decode plan run as graphs, one per set of rows
 /// (`OXINFER_CUDA_ROWS_GRAPH=0`: their launches one by one).
 fn rows_graph_on() -> bool {
@@ -5668,6 +5677,21 @@ impl CudaPlan<'_> {
         // and states, written above) or one of the row's device buffers, so a graph serves the
         // steps of the same rows in the same order, on the same buffers. Recorded the second
         // time its rows come; not on prefill plans, whose check may decline a step.
+        // On a device with memory of its own, every row's states go down to its session's
+        // page-locked ones as their last writer is done, under the later layers' kernels (on
+        // the copy stream, or as copy nodes of the graph), as a one-token step's: after the
+        // step they are a transfer of every session's states that nothing runs beside. Once
+        // the plan has run a step (an op that cannot launch shows at the first), and not on
+        // prefill plans, which may decline a step after its kernels.
+        let directs: Option<Vec<Vec<usize>>> = (!host
+            && !self.states.is_empty()
+            && self.pf.is_none()
+            && !per_row
+            && self.async_states()
+            && self.ran.load(Ordering::Relaxed)
+            && rows_states_async_on())
+        .then(|| rows.iter().map(|r| self.pinned_states(r.states)).collect())
+        .flatten();
         let graph_key = (self.pf.is_none() && !per_op && !per_row && rows_graph_on() && !self.graph_off.get()).then(|| {
             let mut k = vec![u64::MAX, end as u64, b as u64];
             for &ms in &mss {
@@ -5677,6 +5701,8 @@ impl CudaPlan<'_> {
                 k.extend(m.kv.iter().flat_map(|c| [c.k, c.v]));
                 k.extend((0..m.states.len()).map(|i| m.state(i)));
             }
+            // (The copy nodes' destinations.)
+            k.extend(directs.iter().flatten().flatten().map(|&p| p as u64));
             k
         });
         let replay = graph_key
@@ -5710,6 +5736,7 @@ impl CudaPlan<'_> {
             }
             self.graph_off.set(true);
         };
+        let mut states_queued = 0;
         for (i, op) in self.ops[..end].iter().enumerate() {
             if replayed {
                 break;
@@ -5840,7 +5867,35 @@ impl CudaPlan<'_> {
             if per_op {
                 mark(&mut events, if by_shape { op.describe() } else { op.kind().to_string() });
             }
+            if let Some(d) = &directs {
+                for &st in &self.last_writer[i] {
+                    let ok = mss.iter().zip(d).all(|(&ms, d)| {
+                        // SAFETY: as above; the slots are only read here.
+                        let dev = &unsafe { &*ms }.states;
+                        if recording {
+                            self.record_state(dev, st, Some(d))
+                        } else {
+                            self.queue_state(dev, st, Some(d))
+                        }
+                    });
+                    if !ok {
+                        if recording {
+                            give_up();
+                        }
+                        // (Copies queued so far land before anything else is done with the states.)
+                        unsafe { be.cu.cuStreamSynchronize(self.copy_stream) };
+                        return false;
+                    }
+                    states_queued += 1;
+                }
+            }
         }
+        if replayed && directs.is_some() {
+            // (The graph's copy nodes, recorded as above.)
+            states_queued = self.last_writer[..end].iter().map(|w| w.len()).sum();
+        }
+        // States no op wrote (none in practice) go down after everything.
+        let states_queued = directs.is_some() && states_queued == self.states.len();
         if recording {
             let Some(exec) = be.graph_end() else {
                 self.graph_off.set(true);
@@ -5948,13 +6003,14 @@ impl CudaPlan<'_> {
             for (j, r) in rows.iter_mut().enumerate() {
                 // SAFETY: as above.
                 let ms = unsafe { &mut *mss[j] };
-                let direct = self.pinned_states(r.states).is_some();
-                if !self.states_down(&ms.states, r.states, false, direct) {
+                let direct = states_queued || self.pinned_states(r.states).is_some();
+                if !self.states_down(&ms.states, r.states, states_queued, direct) {
                     return false;
                 }
                 ms.states_valid = true;
             }
         }
+        self.ran.store(true, Ordering::Relaxed);
         let mut kvo = vec![0f32; self.kvout.1];
         if !kvo.is_empty() && !dtoh(&mut kvo, self.kvout.0) {
             return false;
