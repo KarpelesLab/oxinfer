@@ -58,6 +58,8 @@ fn main() {
         let mut toks: Vec<u32> = (0..b as u32).map(|i| 100 + i).collect();
         let mut best = f64::MAX;
         let mut total = 0.0;
+        // (Every timed step: the slow ones are counted at the end.)
+        let mut times: Vec<f64> = Vec::with_capacity(steps);
         // (tokens that differ, largest logit difference, sum of KL, rows compared)
         let mut diff = (0usize, 0f32, 0f64, 0usize);
         let profile = std::env::var_os("OXINFER_ROWS_PROFILE").is_some();
@@ -85,6 +87,7 @@ fn main() {
             if step >= 2 {
                 best = best.min(dt);
                 total += dt;
+                times.push(dt);
             }
             toks = ls.iter().map(|l| oxinfer::sampler::argmax(l)).collect();
             for (l, a) in ls.iter().zip(alone.drain(..)) {
@@ -135,6 +138,17 @@ fn main() {
             total / steps as f64,
             b as f64 * 1e3 * steps as f64 / total
         );
+        // Steps far from the others (another process on the device or the cores, a buffer
+        // made in a step): how many took four times the median or more, and the slowest.
+        times.sort_by(f64::total_cmp);
+        let median = times[times.len() / 2];
+        let slow = times.iter().filter(|&&t| t >= 4.0 * median).count();
+        if slow > 0 {
+            println!(
+                "{b} rows: {slow} of {steps} steps took 4 times the median ({median:.2} ms) or more, the slowest {:.1} ms",
+                times[times.len() - 1]
+            );
+        }
     }
 }
 
