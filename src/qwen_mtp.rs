@@ -1173,6 +1173,12 @@ pub struct MtpDecoder<'m> {
     pub lookup: Option<crate::lookup::Lookup>,
     /// The MTP layer's side of the main session's checkpoints ([`MtpDecoder::checkpoint`]).
     marks: Vec<MtpMark>,
+    /// A reply decoded with plain steps ([`MtpDecoder::plain_turn`]): where it started and the
+    /// tokens it ran, which the next prefill runs again for the layer's rows.
+    stale: Option<(usize, Vec<u32>)>,
+    /// A plain turn on a session that cannot go back to its start: the layer has no rows of
+    /// it, and this cache is decoded with plain steps from then on.
+    off: bool,
 }
 
 /// What the MTP layer had at a checkpoint of the main session: its cache's length (the cache
@@ -1222,6 +1228,59 @@ impl<'m> MtpDecoder<'m> {
             },
             lookup: None,
             marks: Vec::new(),
+            stale: None,
+            off: false,
+        }
+    }
+
+    /// Whether the decoder still drafts: false after a [plain turn](Self::plain_turn) it could
+    /// not go back over, when the replies of this cache are decoded with plain steps.
+    pub fn drafting(&self) -> bool {
+        !self.off
+    }
+
+    /// Starts a reply decoded without the layer, right after a prefill or between two rounds
+    /// (plain steps on [`Self::sess`] by the caller: what the server's concurrent requests run,
+    /// batched, see [`crate::batch`]); [`Self::end_plain_turn`] gives the tokens it ran. The
+    /// position it starts at.
+    ///
+    /// The layer needs the main model's hidden state of every position, which plain steps do
+    /// not give: the next prefill goes back to this position and runs the reply's tokens
+    /// again (a session that can be cut back; one with recurrent layers through a checkpoint
+    /// taken here, at most `max_cps` kept). A session that can do neither (Qwen4-Exp's;
+    /// `max_cps` 0) keeps its cache and stops drafting ([`Self::drafting`]).
+    pub fn plain_turn(&mut self, max_cps: usize) -> usize {
+        use crate::snapshot::SessionState;
+        let at = self.sess.pos;
+        if self.off {
+            return at;
+        }
+        let back = self.sess.truncatable() || {
+            if self.sess.checkpointable() && max_cps > 0 {
+                self.checkpoint(max_cps);
+            }
+            self.has_checkpoint(at)
+        };
+        if self.next.take().is_some() {
+            self.pend_t.pop();
+        }
+        if !back {
+            self.off = true;
+            self.pend_h = Vec::new();
+            self.pend_t = Vec::new();
+            self.marks.clear();
+            self.lookup = None;
+        }
+        if let Some(e) = self.sess.exp.as_mut() {
+            e.want_wide = false;
+        }
+        at
+    }
+
+    /// Ends a plain turn started at `at` that ran `fed` on the main model.
+    pub fn end_plain_turn(&mut self, at: usize, fed: &[u32]) {
+        if !self.off && !fed.is_empty() {
+            self.stale = Some((at, fed.to_vec()));
         }
     }
 
@@ -1321,6 +1380,22 @@ impl<'m> MtpDecoder<'m> {
 
     fn prefill_mm_inner(&mut self, tokens: &[u32], chunk: usize, overrides: &[(usize, Vec<f32>)]) -> Vec<f32> {
         assert!(!tokens.is_empty());
+        if self.off {
+            return self.prefill_chunks(tokens, chunk, overrides);
+        }
+        // After a plain turn: its tokens again, from where it started, for the layer's rows.
+        if let Some((at, mut again)) = self.stale.take() {
+            use crate::snapshot::SessionState;
+            if self.sess.truncatable() {
+                crate::dspark::Target::truncate(self.model, &mut self.sess, at);
+            } else {
+                self.cut_to(at).expect("the checkpoint a plain turn starts with");
+            }
+            let shift = again.len();
+            again.extend_from_slice(tokens);
+            let over: Vec<(usize, Vec<f32>)> = overrides.iter().map(|(p, e)| (p + shift, e.clone())).collect();
+            return self.prefill_mm_inner(&again, chunk, &over);
+        }
         if self.next.take().is_some() {
             self.pend_t.pop();
         }
@@ -1359,7 +1434,7 @@ impl<'m> MtpDecoder<'m> {
                 crate::batch::set_remaining(tokens.len() - start);
                 crate::batch::yield_now();
             }
-            if self.pend_h.len() > self.pend_t.len() * w {
+            if !self.off && self.pend_h.len() > self.pend_t.len() * w {
                 self.pend_t.push(c[0]);
             }
             let end = start + c.len();
@@ -1371,12 +1446,14 @@ impl<'m> MtpDecoder<'m> {
             start = end;
             // (Qwen4-Exp: the residual streams of every position, which the layer reads.)
             if let Some(e) = self.sess.exp.as_mut() {
-                e.want_wide = true;
+                e.want_wide = !self.off;
             }
             let hs = self.model.forward_hidden_mm(&mut self.sess, c, &local);
-            self.pend_h.extend_from_slice(self.model.mtp_hidden(&self.sess, &hs));
-            self.pend_t.extend_from_slice(&c[1..]);
-            self.flush();
+            if !self.off {
+                self.pend_h.extend_from_slice(self.model.mtp_hidden(&self.sess, &hs));
+                self.pend_t.extend_from_slice(&c[1..]);
+                self.flush();
+            }
             last = hs[hs.len() - h..].to_vec();
         }
         self.model.logits(&last, 1)
@@ -1580,6 +1657,11 @@ impl<'m> MtpDecoder<'m> {
 impl MtpDecoder<'_> {
     /// Takes a checkpoint of the current position, keeping at most `max`.
     pub fn checkpoint(&mut self, max: usize) {
+        // (Not over a plain turn's tokens, which the layer has not seen, nor once it is off: no
+        // mark, so no way back to here but a new cache.)
+        if self.stale.is_some() || self.off {
+            return;
+        }
         let pos = self.sess.pos;
         self.sess.checkpoint(max);
         if self.sess.has_checkpoint(pos) && !self.marks.iter().any(|m| m.pos == pos) {
@@ -1637,6 +1719,8 @@ impl MtpDecoder<'_> {
         self.pend_t.clone_from(&m.pend_t);
         self.next = None;
         self.marks.retain(|m| m.pos <= len);
+        // (A plain turn starts at a mark or after the last one: its tokens are gone.)
+        self.stale = None;
         Ok(())
     }
 }
@@ -1648,6 +1732,9 @@ impl MtpDecoder<'_> {
         use crate::snapshot::SessionState;
         if self.msess.idx.is_some() {
             bail!("session snapshots are not supported for Qwen4-Exp models");
+        }
+        if self.stale.is_some() || self.off {
+            bail!("Qwen MTP: no snapshot right after a plain turn (the layer has not seen its tokens)");
         }
         self.sess.write_state(w)?;
         w.u64s("mtp.len", &[self.msess.len() as u64])?;

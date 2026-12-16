@@ -403,7 +403,15 @@ The requests of a model share its device in turns (`src/batch.rs`):
 - **Alone on its model a request runs as before**: speculative decoding (DSpark, MTP, prompt
   lookup), greedy passes chained on the device. A chain stops queuing passes when another
   request arrives; a turn that starts while others are decoding decodes plainly (DSpark: the
-  draft catches up on those tokens at the next turn's prompt).
+  draft catches up on those tokens at the next turn's prompt), and so do the rounds of a
+  DSpark draft or an MTP head (`mtp=1`) once another request decodes: plain steps from the
+  next round on, batched with the others'. An MTP head needs the main model's hidden state
+  of every position, so the next prompt of that conversation first runs the plain reply's
+  tokens again from a checkpoint taken where it started (Qwen3.5 / 3.6 / 3.8); a Qwen4
+  session cannot go back, so its conversation is decoded with plain steps from then on, until
+  its cache starts over. (MTP rounds used to go on beside other requests, one request's round
+  after the other's: Qwen4-35B-A3B with `mtp=1` on a DGX Spark, 62 to 70 tok/s in all at 2, 4
+  and 8 requests, with first tokens 8 to 19 s late.)
 
 **Each reply equals the reply its request would get alone** (greedy, or with its own seed): a
 batched row computes exactly what a one-token step of its session would. On the CPU and with the

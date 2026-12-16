@@ -813,6 +813,96 @@ mod tests {
         }
     }
 
+    /// A reply decoded with plain steps on an MTP decoder ([`MtpDecoder::plain_turn`]: what a
+    /// request does beside others on the server, from its prompt or between two rounds) gives
+    /// the plain tokens, and so does the next turn: with the layer again where the session
+    /// goes back to the plain turn's start (Qwen3.5's checkpoints: the turn's tokens run again
+    /// for the layer's rows), with plain steps where it cannot (Qwen4-Exp).
+    #[test]
+    fn mtp_plain_turns_keep_the_plain_tokens() {
+        use crate::generate::{self, Flow, Start, TextLm};
+        let q4 = {
+            let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-plain-{}", std::process::id()));
+            super::write_qwen4(&dir, false).unwrap();
+            let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
+            let m: &'static QwenModel<'static> = Box::leak(Box::new(
+                QwenModel::load(QwenConfig::load(&dir).unwrap(), files, Quant::Bf16).unwrap(),
+            ));
+            (m, files)
+        };
+        let models = [
+            ("dense", load("plain-d", false, true)),
+            ("moe", load("plain-m", true, true)),
+            ("qwen4", q4),
+        ];
+        const N: usize = 12;
+        let greedy = || Sampler::new(0.0, 0, 1.0, 1);
+        let (a, b) = (toks(40, 4), toks(17, 5));
+        for (name, (m, files)) in models {
+            let mtp = Box::leak(Box::new(m.load_mtp(files).unwrap()));
+            let last = |hs: &[f32]| TextLm::logits(m, &hs[hs.len() - m.cfg.hidden_size..], 1);
+            // Plain decoding, two turns.
+            let mut s = m.new_session();
+            let lg = last(&generate::prefill(m, &mut s, &a, 512, &[]));
+            let want1 = generate::decode(m, &mut s, lg, &mut greedy(), &[], N, &mut |_| Flow::Continue).tokens;
+            let lg = last(&generate::prefill(m, &mut s, &b, 512, &[]));
+            let pos2 = s.pos;
+            let want2 = generate::decode(m, &mut s, lg, &mut greedy(), &[], N, &mut |_| Flow::Continue).tokens;
+            for rounds_first in [false, true] {
+                let what = format!("{name}, rounds first {rounds_first}");
+                let opts = MtpOptions {
+                    draft_tokens: 3,
+                    stop: Vec::new(),
+                    ..MtpOptions::default()
+                };
+                let mut d = MtpDecoder::new(m, mtp, opts);
+                let lg = d.prefill(&a, 512);
+                let got = if rounds_first {
+                    // Two rounds, then the others arrive.
+                    let asked = std::cell::Cell::new(0);
+                    let (r, yielded) = generate::decode_rounds_until(&mut d, &lg, &mut greedy(), &[], N, &mut |_| Flow::Continue, &|| {
+                        asked.set(asked.get() + 1);
+                        asked.get() > 2
+                    });
+                    assert!(yielded && r.tokens.len() < N, "{what}: {} tokens in two rounds", r.tokens.len());
+                    let (n, run) = (r.tokens.len(), *r.tokens.last().unwrap());
+                    let at = d.plain_turn(3);
+                    let rest = generate::decode_from(m, &mut d.sess, r.tokens, Start::Run(run), &mut greedy(), &[], N, &mut |_| {
+                        Flow::Continue
+                    });
+                    let fed = d.sess.pos - at;
+                    d.end_plain_turn(at, &rest.tokens[n - 1..][..fed]);
+                    rest.tokens
+                } else {
+                    let at = d.plain_turn(3);
+                    let r = generate::decode(m, &mut d.sess, lg, &mut greedy(), &[], N, &mut |_| Flow::Continue);
+                    let fed = d.sess.pos - at;
+                    d.end_plain_turn(at, &r.tokens[..fed]);
+                    r.tokens
+                };
+                assert_eq!(got, want1, "{what}: the plain turn");
+                assert_eq!(d.drafting(), name != "qwen4", "{what}");
+                // No checkpoint over the plain tokens, which the layer has not seen.
+                let pos = d.sess.pos;
+                d.checkpoint(3);
+                assert!(!d.has_checkpoint(pos), "{what}");
+                let lg = d.prefill(&b, 512);
+                assert_eq!(d.sess.pos, pos2, "{what}: the position after the second prompt");
+                let got = if d.drafting() {
+                    let before = d.stats.drafted;
+                    let r = generate::decode_mtp(&mut d, &lg, &mut greedy(), &[], N, &mut |_| Flow::Continue).tokens;
+                    assert!(d.stats.drafted > before, "{what}: no drafts after the plain turn");
+                    r
+                } else {
+                    let at = d.plain_turn(3);
+                    assert_eq!(at, d.sess.pos);
+                    generate::decode(m, &mut d.sess, lg, &mut greedy(), &[], N, &mut |_| Flow::Continue).tokens
+                };
+                assert_eq!(got, want2, "{what}: the turn after it");
+            }
+        }
+    }
+
     /// Sampled MTP decoding gives the tokens plain decoding samples with the same seed, whatever
     /// the rounds drafted (fixed lengths, lengths that grow and shrink, cost-aware ones that
     /// follow measured times; prompt lookup in the rounds): every token takes the one draw of
