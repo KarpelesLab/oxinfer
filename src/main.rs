@@ -23,6 +23,13 @@ use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// Large buffers on transparent huge pages where the system gives them to memory that asks
+/// (Linux; `OXINFER_HUGE_PAGES=0` for off): a prompt pass allocates gigabytes anew at every
+/// layer, and their first write was a fault per 4 kB.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOC: oxinfer::huge_alloc::HugeAlloc = oxinfer::huge_alloc::HugeAlloc;
+
 #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
 mod anemll_cli;
 mod arktts_cli;

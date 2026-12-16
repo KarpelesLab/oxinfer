@@ -1256,6 +1256,7 @@ pub(crate) fn touch_all_before_upload(srcs: &[&[u8]]) {
 fn touch_pages_mut(dst: &mut [f32]) {
     const PIECE: usize = 1 << 20;
     let (base, n) = (dst.as_mut_ptr() as usize, dst.len());
+    crate::huge_alloc::advise(base as *mut u8, 4 * n);
     crate::pool::run(n.div_ceil(PIECE), &|i| {
         for k in (i * PIECE..((i + 1) * PIECE).min(n)).step_by(1024) {
             let p = (base + 4 * k) as *mut f32;
@@ -1274,6 +1275,7 @@ pub(crate) fn touch_before_download<T: Copy>(dst: &mut [T]) {
     if !integrated() || bytes < (1 << 20) {
         return;
     }
+    crate::huge_alloc::advise(dst.as_mut_ptr() as *mut u8, bytes);
     const PIECE: usize = 4 << 20;
     let base = dst.as_mut_ptr() as usize;
     crate::pool::run(bytes.div_ceil(PIECE), &|i| {
@@ -1716,7 +1718,11 @@ impl CudaBackend {
 
     /// Copies device memory into `dst`. On a unified-memory device the pages of `dst` are
     /// written first: the driver fills pages that are not in the page table yet (a buffer just
-    /// allocated, as the callers' outputs are) many times slower ([`touch_pages`]).
+    /// allocated, as the callers' outputs are) many times slower ([`touch_pages`]). That first
+    /// write was most of a copy: a fault per 4 kB page of the allocator's new mapping, 2.4 GB/s
+    /// over the pool's threads on a DGX Spark (3.0 GB of a 463-token DeepSeek V4.1 prompt's
+    /// results: 1.29 to 1.33 s written first, 0.19 s copied). The buffers ask for huge pages
+    /// ([`crate::huge_alloc::advise`]): 0.14 s, and 0.70 s for the 20 GB of a 2,496-token prompt.
     fn dtoh(&self, dst: &mut [f32], src: u64) -> bool {
         if integrated() && dst.len() >= (1 << 16) {
             touch_pages_mut(dst);
@@ -2272,8 +2278,9 @@ impl CudaBackend {
         // at most `l * l`), since those rows never pass through the host to be checked.
         let gguf = |ws: &[WeightRef]| ws.iter().all(|w| matches!(w, WeightRef::Gguf(_)));
         let all_gguf = gguf(gate_up) && gguf(down) && up.is_none_or(gguf);
-        // Only as the copies of one pass (a streamed checkpoint), which is what was measured: a
-        // resident GGUF model keeps its experts on the CPU.
+        // Only as the copies of one pass, for a streamed checkpoint and a resident one alike
+        // (`moe_transient_min_rows`: the caller asks for nothing else): copies kept here would
+        // hold a resident checkpoint's experts a second time in a unified memory.
         if all_gguf && (resident || !matches!(act, crate::gpu::MoeAct::SiluClamp(l) if l > 0.0 && l * l < HALVES_MAX)) {
             return None;
         }

@@ -1,0 +1,139 @@
+//! Transparent huge pages for large allocations (Linux): [`HugeAlloc`], a global allocator a
+//! binary may install, and [`advise`], the hint itself.
+//!
+//! A prompt pass allocates its buffers anew at every layer (activations, attention operands,
+//! the results a device copies back), each the allocator's own mapping, and the first write to
+//! each of its 4 kB pages is a page fault. On a system that gives huge pages to the memory
+//! that asks for them (`/sys/kernel/mm/transparent_hugepage/enabled` at `madvise`, the default
+//! of most distributions) the hint makes that one fault per 2 MB. DeepSeek V4.1 Flash 1214
+//! UD-IQ1_S streamed on a DGX Spark, a warm 2,042-token prompt, three rounds: 97.1 to 97.7 s
+//! -> 68.2 to 68.4 s on the CPU and 84.9 to 85.3 s -> 55.0 to 55.4 s with CUDA
+//! (docs/deepseek-v4.md); Qwen4-35B-A3B UD-Q4_K_M, which is resident there, is unchanged.
+//!
+//! ```no_run
+//! #[global_allocator]
+//! static ALLOC: oxinfer::huge_alloc::HugeAlloc = oxinfer::huge_alloc::HugeAlloc;
+//! ```
+
+use std::alloc::{GlobalAlloc, Layout, System};
+
+/// The smallest allocation [`HugeAlloc`] hints (two huge pages of 2 MB: one whole page inside
+/// it at least, wherever it starts).
+pub const MIN_BYTES: usize = 4 << 20;
+
+/// The system allocator, with [`advise`] on every allocation of [`MIN_BYTES`] or more. Results
+/// are the system allocator's; elsewhere than Linux it is the system allocator.
+/// `OXINFER_HUGE_PAGES=0` in the environment turns the hint off.
+pub struct HugeAlloc;
+
+/// Asks for `[p, p + bytes)` on transparent huge pages: `madvise(MADV_HUGEPAGE)` on the whole
+/// 2 MB pages inside the range. A hint: nothing where the system has no such pages, for a
+/// range that holds none, elsewhere than Linux, or with `OXINFER_HUGE_PAGES=0`. It allocates
+/// nothing (the allocator calls it) and does not change the memory's contents.
+pub fn advise(p: *mut u8, bytes: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::{c_char, c_void};
+        use std::sync::atomic::{AtomicU8, Ordering};
+        const HUGE: usize = 2 << 20;
+        const MADV_HUGEPAGE: i32 = 14;
+        unsafe extern "C" {
+            fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+            fn getenv(name: *const c_char) -> *const c_char;
+        }
+        // 0: not read yet, 1: on, 2: off. (`std::env` allocates; this is called while allocating.)
+        static STATE: AtomicU8 = AtomicU8::new(0);
+        let on = match STATE.load(Ordering::Relaxed) {
+            0 => {
+                // SAFETY: a NUL-terminated name; the value is read at once, before any call
+                // that could change the environment.
+                let off = unsafe {
+                    let v = getenv(c"OXINFER_HUGE_PAGES".as_ptr());
+                    !v.is_null() && *v == b'0' as c_char && *v.add(1) == 0
+                };
+                STATE.store(if off { 2 } else { 1 }, Ordering::Relaxed);
+                !off
+            }
+            s => s == 1,
+        };
+        let base = p as usize;
+        let (a, z) = (base.next_multiple_of(HUGE), (base + bytes) / HUGE * HUGE);
+        if on && z > a {
+            // SAFETY: advice on whole pages inside the caller's range; contents are unchanged.
+            unsafe { madvise(a as *mut c_void, z - a, MADV_HUGEPAGE) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (p, bytes);
+}
+
+// SAFETY: every call is the system allocator's, whose contract this keeps; `advise` changes
+// neither the block nor its contents.
+unsafe impl GlobalAlloc for HugeAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let p = unsafe { System.alloc(layout) };
+        if layout.size() >= MIN_BYTES && !p.is_null() {
+            advise(p, layout.size());
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if layout.size() >= MIN_BYTES && !p.is_null() {
+            advise(p, layout.size());
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { System.dealloc(p, layout) }
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let q = unsafe { System.realloc(p, layout, new_size) };
+        if new_size >= MIN_BYTES && !q.is_null() {
+            advise(q, new_size);
+        }
+        q
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The allocator gives the system allocator's memory, zeroed where asked, and keeps the
+    /// contents through a growth past [`MIN_BYTES`]; the hint takes any range.
+    #[test]
+    fn huge_alloc_is_the_system_allocator() {
+        for size in [1usize, 4096, MIN_BYTES - 1, MIN_BYTES, MIN_BYTES + 12345, 3 * MIN_BYTES] {
+            let layout = Layout::from_size_align(size, 64).unwrap();
+            // SAFETY: a layout of nonzero size; the block is freed with the layout it has.
+            unsafe {
+                let p = HugeAlloc.alloc_zeroed(layout);
+                assert!(!p.is_null() && (p as usize).is_multiple_of(64));
+                let s = std::slice::from_raw_parts_mut(p, size);
+                assert!(s.iter().all(|&b| b == 0), "{size}");
+                s.iter_mut().enumerate().for_each(|(i, b)| *b = i as u8);
+                let q = HugeAlloc.realloc(p, layout, 2 * size + MIN_BYTES);
+                assert!(!q.is_null());
+                let s = std::slice::from_raw_parts(q, size);
+                assert!(s.iter().enumerate().all(|(i, &b)| b == i as u8), "{size}");
+                HugeAlloc.dealloc(q, Layout::from_size_align(2 * size + MIN_BYTES, 64).unwrap());
+                let p = HugeAlloc.alloc(layout);
+                assert!(!p.is_null());
+                HugeAlloc.dealloc(p, layout);
+            }
+        }
+        let mut v = vec![7u8; 3 * MIN_BYTES];
+        advise(v.as_mut_ptr(), v.len());
+        advise(v[5..].as_mut_ptr(), 100);
+        advise(v.as_mut_ptr(), 0);
+        assert!(v.iter().all(|&b| b == 7));
+    }
+}
