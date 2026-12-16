@@ -922,8 +922,9 @@ mod tests {
     /// A reply decoded with plain steps on an MTP decoder ([`MtpDecoder::plain_turn`]: what a
     /// request does beside others on the server, from its prompt or between two rounds) gives
     /// the plain tokens, and so does the next turn: with the layer again where the session
-    /// goes back to the plain turn's start (Qwen3.5's checkpoints: the turn's tokens run again
-    /// for the layer's rows), with plain steps where it cannot (Qwen4-Exp).
+    /// goes back to the plain turn's start (a checkpoint of it, Qwen3.5's and Qwen4-Exp's: the
+    /// turn's tokens run again for the layer's rows), with plain steps where it cannot (no
+    /// checkpoint allowed).
     #[test]
     fn mtp_plain_turns_keep_the_plain_tokens() {
         use crate::generate::{self, Flow, Start, TextLm};
@@ -954,16 +955,16 @@ mod tests {
             let lg = last(&generate::prefill(m, &mut s, &b, 512, &[]));
             let pos2 = s.pos;
             let want2 = generate::decode(m, &mut s, lg, &mut greedy(), &[], N, &mut |_| Flow::Continue).tokens;
-            for rounds_first in [false, true] {
-                let what = format!("{name}, rounds first {rounds_first}");
+            for (rounds_first, cps) in [(false, 3), (true, 3), (false, 0), (true, 0), (true, 1)] {
+                let what = format!("{name}, rounds first {rounds_first}, {cps} checkpoints");
                 let opts = MtpOptions {
                     draft_tokens: 3,
                     stop: Vec::new(),
                     ..MtpOptions::default()
                 };
-                let mut d = MtpDecoder::new(m, mtp, opts);
+                let mut d = MtpDecoder::new(m, mtp, opts.clone());
                 let lg = d.prefill(&a, 512);
-                let got = if rounds_first {
+                let (got, fed) = if rounds_first {
                     // Two rounds, then the others arrive.
                     let asked = std::cell::Cell::new(0);
                     let (r, yielded) = generate::decode_rounds_until(&mut d, &lg, &mut greedy(), &[], N, &mut |_| Flow::Continue, &|| {
@@ -972,28 +973,39 @@ mod tests {
                     });
                     assert!(yielded && r.tokens.len() < N, "{what}: {} tokens in two rounds", r.tokens.len());
                     let (n, run) = (r.tokens.len(), *r.tokens.last().unwrap());
-                    let at = d.plain_turn(3);
+                    let at = d.plain_turn(cps);
                     let rest = generate::decode_from(m, &mut d.sess, r.tokens, Start::Run(run), &mut greedy(), &[], N, &mut |_| {
                         Flow::Continue
                     });
-                    let fed = d.sess.pos - at;
-                    d.end_plain_turn(at, &rest.tokens[n - 1..][..fed]);
-                    rest.tokens
+                    let fed = rest.tokens[n - 1..][..d.sess.pos - at].to_vec();
+                    d.end_plain_turn(at, &fed);
+                    (rest.tokens, fed)
                 } else {
-                    let at = d.plain_turn(3);
+                    let at = d.plain_turn(cps);
                     let r = generate::decode(m, &mut d.sess, lg, &mut greedy(), &[], N, &mut |_| Flow::Continue);
-                    let fed = d.sess.pos - at;
-                    d.end_plain_turn(at, &r.tokens[..fed]);
-                    r.tokens
+                    let fed = r.tokens[..d.sess.pos - at].to_vec();
+                    d.end_plain_turn(at, &fed);
+                    (r.tokens, fed)
                 };
                 assert_eq!(got, want1, "{what}: the plain turn");
-                assert_eq!(d.drafting(), name != "qwen4", "{what}");
+                assert_eq!(d.drafting(), cps > 0, "{what}");
                 // No checkpoint over the plain tokens, which the layer has not seen.
                 let pos = d.sess.pos;
                 d.checkpoint(3);
                 assert!(!d.has_checkpoint(pos), "{what}");
                 let lg = d.prefill(&b, 512);
                 assert_eq!(d.sess.pos, pos2, "{what}: the position after the second prompt");
+                if d.drafting() && !rounds_first {
+                    // The session went back to the reply's start and read it as a prompt.
+                    let mut f = MtpDecoder::new(m, mtp, opts);
+                    f.prefill(&a, 512);
+                    let again: Vec<u32> = fed.iter().chain(&b).copied().collect();
+                    assert_eq!(
+                        bits(&lg),
+                        bits(&f.prefill(&again, 512)),
+                        "{what}: the logits after the second prompt"
+                    );
+                }
                 let got = if d.drafting() {
                     let before = d.stats.drafted;
                     let r = generate::decode_mtp(&mut d, &lg, &mut greedy(), &[], N, &mut |_| Flow::Continue).tokens;

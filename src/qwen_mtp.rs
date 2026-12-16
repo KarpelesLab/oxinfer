@@ -1246,9 +1246,10 @@ impl<'m> MtpDecoder<'m> {
     ///
     /// The layer needs the main model's hidden state of every position, which plain steps do
     /// not give: the next prefill goes back to this position and runs the reply's tokens
-    /// again (a session that can be cut back; one with recurrent layers through a checkpoint
-    /// taken here, at most `max_cps` kept). A session that can do neither (Qwen4-Exp's;
-    /// `max_cps` 0) keeps its cache and stops drafting ([`Self::drafting`]).
+    /// again (a session that can be cut back; one with recurrent layers or Qwen4-Exp's state
+    /// through a checkpoint taken here, at most `max_cps` kept). A session that can do neither
+    /// (explicit positions; `max_cps` 0) keeps its cache and stops drafting
+    /// ([`Self::drafting`]).
     pub fn plain_turn(&mut self, max_cps: usize) -> usize {
         use crate::snapshot::SessionState;
         let at = self.sess.pos;
@@ -1256,8 +1257,10 @@ impl<'m> MtpDecoder<'m> {
             return at;
         }
         let back = self.sess.truncatable() || {
-            if self.sess.checkpointable() && max_cps > 0 {
-                self.checkpoint(max_cps);
+            // (A Qwen4-Exp session goes back to no other checkpoint than its last turn's.)
+            let max = if self.sess.checkpointable() { max_cps } else { max_cps.min(1) };
+            if max > 0 {
+                self.checkpoint_as(max, true);
             }
             self.has_checkpoint(at)
         };
@@ -1657,13 +1660,23 @@ impl<'m> MtpDecoder<'m> {
 impl MtpDecoder<'_> {
     /// Takes a checkpoint of the current position, keeping at most `max`.
     pub fn checkpoint(&mut self, max: usize) {
+        self.checkpoint_as(max, false)
+    }
+
+    /// [`Self::checkpoint`]; `turn`: of a plain turn's start, which a Qwen4-Exp session takes
+    /// too ([`QwenSession::checkpoint_turn`]).
+    fn checkpoint_as(&mut self, max: usize, turn: bool) {
         // (Not over a plain turn's tokens, which the layer has not seen, nor once it is off: no
         // mark, so no way back to here but a new cache.)
         if self.stale.is_some() || self.off {
             return;
         }
         let pos = self.sess.pos;
-        self.sess.checkpoint(max);
+        if turn {
+            self.sess.checkpoint_turn(max);
+        } else {
+            self.sess.checkpoint(max);
+        }
         if self.sess.has_checkpoint(pos) && !self.marks.iter().any(|m| m.pos == pos) {
             let pend_t = if self.next.is_some() {
                 &self.pend_t[..self.pend_t.len().saturating_sub(1)]

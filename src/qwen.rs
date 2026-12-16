@@ -720,12 +720,13 @@ pub struct QwenSession {
 
 /// What a session with recurrent layers cannot rebuild of an earlier position once it has gone
 /// further: every Gated DeltaNet (or conv, lightning) layer's recurrent and convolution states
-/// as they were there. The attention layers' KV caches keep every position, so they are cut
-/// back. See [`QwenSession::checkpoint`].
+/// as they were there, and Qwen4-Exp's n-gram conv state. The attention layers' KV caches (and
+/// Qwen4-Exp's indexer keys and n-gram contexts) keep every position, so they are cut back.
+/// See [`QwenSession::checkpoint`].
 pub(crate) struct Checkpoint {
     pos: usize,
-    /// `(recurrent, conv)` of each recurrent layer, in layer order.
-    states: Vec<(Vec<f32>, Vec<f32>)>,
+    /// The recurrent states, in the order of [`QwenSession::recurrent_states`].
+    states: Vec<Vec<f32>>,
 }
 
 /// The attention lists of a session's next pass (see [`QwenSession::attend`]).
@@ -893,13 +894,32 @@ impl QwenSession {
     /// GPU decoding (one step or a chain of them) leaves up to date after every call: Qwen3.5-4B
     /// about 50 MB, Qwen3.8-27B about 150 MB.
     pub fn checkpoint(&mut self, max: usize) {
+        if self.checkpointable() {
+            self.checkpoint_turn(max);
+        }
+    }
+
+    /// Whether the session takes a checkpoint of a reply's start
+    /// ([`QwenSession::checkpoint_turn`]): the [checkpointable](QwenSession::checkpointable)
+    /// ones and Qwen4-Exp's.
+    pub fn checkpoints_turns(&self) -> bool {
+        self.positions.is_none() && (self.exp.is_some() || self.gdn.iter().any(Option::is_some) || self.split_recurrent())
+    }
+
+    /// [`QwenSession::checkpoint`] for the start of a reply decoded with plain steps on a
+    /// speculative decoder, which its next prompt goes back to
+    /// ([`crate::qwen_mtp::MtpDecoder::plain_turn`]): also on a Qwen4-Exp session
+    /// ([`QwenSession::checkpoints_turns`]), whose prompts are not cut at checkpoints. Its
+    /// n-gram conv state is kept with the layers' states; its n-gram contexts and indexer keys
+    /// keep every position and are cut back.
+    pub fn checkpoint_turn(&mut self, max: usize) {
         let pos = self.pos;
-        if max == 0 || pos == 0 || !self.checkpointable() || self.has_checkpoint(pos) {
+        if max == 0 || pos == 0 || !self.checkpoints_turns() || self.has_checkpoint(pos) {
             return;
         }
-        let states: Vec<(Vec<f32>, Vec<f32>)> = self.gdn.iter().flatten().map(|g| (g.s.to_vec(), g.conv.to_vec())).collect();
+        let states: Vec<Vec<f32>> = self.recurrent_states().into_iter().map(|s| s.to_vec()).collect();
         if std::env::var_os("OXINFER_DEBUG").is_some() {
-            let floats: usize = states.iter().map(|(s, c)| s.len() + c.len()).sum();
+            let floats: usize = states.iter().map(Vec::len).sum();
             eprintln!("[Qwen: checkpoint of position {pos}, {:.1} MB]", floats as f64 * 4e-6);
         }
         // The other half of a split model takes its own, of the same position.
@@ -953,12 +973,19 @@ impl QwenSession {
         let Some(cp) = self.checkpoints.iter().find(|c| c.pos == len).cloned() else {
             bail!("Qwen: no checkpoint of position {len} to go back to (at {})", self.pos);
         };
-        for (g, (s, conv)) in self.gdn.iter_mut().flatten().zip(&cp.states) {
-            g.s.copy_from_slice(s);
-            g.conv.copy_from_slice(conv);
+        let mut states = self.recurrent_states();
+        if states.len() != cp.states.len() || states.iter().zip(&cp.states).any(|(a, b)| a.len() != b.len()) {
+            bail!("Qwen: the checkpoint of position {len} holds other states");
         }
+        for (d, s) in states.iter_mut().zip(&cp.states) {
+            d.copy_from_slice(s);
+        }
+        drop(states);
         for c in self.kv.iter_mut().flatten() {
             c.truncate(len);
+        }
+        if let Some(e) = &mut self.exp {
+            e.rewind_keys(len);
         }
         self.spans.retain(|s| s.start < len);
         self.pos = len;
@@ -3814,6 +3841,13 @@ impl crate::dspark::Target for QwenModel<'_> {
     fn truncate(&self, sess: &mut QwenSession, len: usize) {
         sess.rewind(len).expect("DSpark rollback within the verification pass");
     }
+    /// To a plain turn's start: the checkpoint taken there for a session with recurrent layers
+    /// ([`QwenSession::cut_to`]; any position without them).
+    fn cut_back(&self, sess: &mut QwenSession, len: usize) {
+        if let Err(e) = sess.cut_to(len) {
+            panic!("{e}");
+        }
+    }
 }
 
 /// A speculative decoder's checkpoints ([`crate::dspark::DsparkDecoder::checkpoint`]): the
@@ -3841,13 +3875,6 @@ impl crate::dspark::CheckpointTarget for QwenModel<'_> {
 impl crate::snapshot::SessionState for QwenSession {
     fn write_state<W: std::io::Write>(&self, w: &mut crate::snapshot::SnapWriter<W>) -> Result<()> {
         if self.exp.is_some() || self.positions.is_some() {
-    /// To a plain turn's start: the checkpoint taken there for a session with recurrent layers
-    /// ([`QwenSession::cut_to`]; any position without them).
-    fn cut_back(&self, sess: &mut QwenSession, len: usize) {
-        if let Err(e) = sess.cut_to(len) {
-            panic!("{e}");
-        }
-    }
             bail!("session snapshots are not supported for Qwen4-Exp models or explicit positions");
         }
         if self.split.is_some() {
