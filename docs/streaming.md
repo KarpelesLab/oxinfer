@@ -33,7 +33,7 @@ before the lookup (with priority over the read-ahead) rather than faulting in pa
 | `--prefetch-mb N` | read-ahead window (default 768) |
 | `--resident-mode M` | `cache` (clean file pages, default), `lock` (`mlock`), `copy` (anonymous memory over the same addresses) |
 | `--flash-mbps N` / `OXINFER_FLASH_MBPS` | emulate storage that reads N MB/s (the reader sleeps per uncached byte) |
-| `--stream-io M`, `--stream-threads N` | `advise` (default on Apple), `pread` or `touch`; reader threads (default 2) |
+| `--stream-io M`, `--stream-threads N` | `advise` (default on Apple), `pread` or `touch`; reader threads (default 2; off Apple the parts a pass waits for are read by up to 16) |
 | `--stream-trace` | one line per token / speculative round, and one per prefill: bytes read vs cache hits, stall time |
 | `--stream-gpu M` | `auto` (default: dense models decode on the GPU, MoE models measure both on their first tokens and keep the faster), `on`, `off` (Qwen3.5 / 3.8, Gemma 4 / 3; engine / C API / server key `stream_gpu`) |
 | `--stream-predict N` | DeepSeek V4.1 GPU decoding: while experts miss, the experts the next N layers' routers predict are read with the misses (0 off, at most 4; default 2 while the part cache has room for a step's experts, none once it is full; engine / C API / server key `stream_predict`, `gpu::set_stream_predict`; `OXINFER_DS41_PREDICT` overrides) |

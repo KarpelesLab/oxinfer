@@ -447,7 +447,8 @@ fn usage() -> ! {
          \x20 --flash-mbps N       with --stream, emulate storage reading N MB/s (or $OXINFER_FLASH_MBPS)\n\
          \x20 --stream-io M        advise (default on Apple) | pread | touch\n\
          \x20 --stream-trace       with --stream, one line of IO statistics per decoding step and per prefill\n\
-         \x20 --stream-threads N   with --stream, reader threads (default 2)\n\
+         \x20 --stream-threads N   with --stream, reader threads (default 2; off Apple up to 16\n\
+         \x20                      for the parts a pass waits for)\n\
          \x20 --stream-gpu on|off|auto  with --stream, decode on the GPU: resident layers stay wrapped,\n\
          \x20                      the others are wrapped per pass as they arrive (auto, the default: dense\n\
          \x20                      models on the GPU, MoE models measure both and keep the faster;\n\
@@ -4614,6 +4615,7 @@ fn stream_options(args: &Args) -> oxinfer::stream::StreamOptions {
     opts.cold_start = args.cold_start;
     if let Some(n) = args.stream_threads {
         opts.io_threads = n;
+        opts.demand_threads = n;
     }
     opts
 }

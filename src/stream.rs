@@ -86,6 +86,11 @@ pub struct StreamOptions {
     pub chunk_bytes: usize,
     /// Reader threads (requests in flight).
     pub io_threads: usize,
+    /// Reader threads of an on-demand read (the routed experts a pass waits for), when more than
+    /// `io_threads`: the compute threads are idle then, and a `pread` thread fills the page
+    /// cache at about 1 GB/s whatever the storage gives. `advise` on Apple requests every
+    /// missing chunk at once instead, and keeps its own count.
+    pub demand_threads: usize,
     /// Page-cache bytes kept for on-demand unit parts (MoE experts) between uses, least recently
     /// used out first. None: what the budget leaves after the resident set and the read-ahead
     /// window (0 without a budget).
@@ -114,6 +119,11 @@ impl Default for StreamOptions {
             },
             chunk_bytes: 8 << 20,
             io_threads: 2,
+            demand_threads: if cfg!(any(target_os = "macos", target_os = "ios")) {
+                2
+            } else {
+                std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 16)
+            },
             part_cache_bytes: None,
             predict_experts: false,
         }
@@ -1720,7 +1730,14 @@ impl Inner {
             }
             return total;
         }
-        let n = self.opts.io_threads.clamp(1, chunks.len().max(1));
+        // On demand the pass waits: as many readers as there are chunks to read, up to
+        // `demand_threads` (a chunk the probe found is skipped by whoever takes it).
+        let n = if demand {
+            let missing = chunks.iter().filter(|c| !probe(c)).count();
+            self.opts.io_threads.max(self.opts.demand_threads).clamp(1, missing.max(1))
+        } else {
+            self.opts.io_threads.clamp(1, chunks.len().max(1))
+        };
         if n == 1 {
             work();
         } else {
