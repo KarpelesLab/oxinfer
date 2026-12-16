@@ -461,6 +461,12 @@ pub fn decode_scope() -> DecodeScope {
     DecodeScope(DECODE.with(|d| d.replace(n)))
 }
 
+/// Whether this thread is inside a [`decode_scope`]: the steps of a decoding loop. (Read by
+/// the allocator, `crate::huge_alloc`: it allocates nothing.)
+pub fn in_decode_scope() -> bool {
+    DECODE.try_with(|d| d.get() != 0).unwrap_or(false)
+}
+
 /// See [`decode_scope`].
 pub struct DecodeScope(usize);
 

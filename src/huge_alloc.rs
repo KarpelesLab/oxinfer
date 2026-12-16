@@ -21,10 +21,27 @@ use std::alloc::{GlobalAlloc, Layout, System};
 /// it at least, wherever it starts).
 pub const MIN_BYTES: usize = 4 << 20;
 
-/// The system allocator, with [`advise`] on every allocation of [`MIN_BYTES`] or more. Results
-/// are the system allocator's; elsewhere than Linux it is the system allocator.
-/// `OXINFER_HUGE_PAGES=0` in the environment turns the hint off.
+/// The system allocator, with [`advise`] on every allocation of [`MIN_BYTES`] or more that is
+/// not a decode step's ([`hinted`]). Results are the system allocator's; elsewhere than Linux
+/// it is the system allocator. `OXINFER_HUGE_PAGES=0` in the environment turns the hint off.
 pub struct HugeAlloc;
+
+/// Whether [`HugeAlloc`] hints an allocation of `bytes` made on this thread now: one of
+/// [`MIN_BYTES`] or more, outside the steps of a decoding loop
+/// ([`crate::pool::decode_scope`]).
+///
+/// A decode step's buffers are made anew every few milliseconds (the logits of a batched
+/// step: 8 rows over a vocabulary of 248k are 7.9 MB), and where the system finds no free
+/// huge page a hinted buffer's first write waits for memory to be compacted
+/// (`/sys/kernel/mm/transparent_hugepage/defrag` at `madvise`, the default): on a machine with
+/// 125 GB, 8 to 14 of them free, a step of 8 rows of Qwen3.5-0.8B on an RTX 5080 (7.4 ms)
+/// took 20 to 250 ms 49 times in 3,214, while `compact_stall` of `/proc/vmstat` rose by
+/// 2,772; without the hint none took 20 ms and the count did not move
+/// (docs/performance.md). A prompt pass's buffers are larger, live for the pass and are
+/// written once each, which is what the hint is for.
+pub fn hinted(bytes: usize) -> bool {
+    bytes >= MIN_BYTES && !crate::pool::in_decode_scope()
+}
 
 /// Asks for `[p, p + bytes)` on transparent huge pages: `madvise(MADV_HUGEPAGE)` on the whole
 /// 2 MB pages inside the range. A hint: nothing where the system has no such pages, for a
@@ -73,7 +90,7 @@ unsafe impl GlobalAlloc for HugeAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let p = unsafe { System.alloc(layout) };
-        if layout.size() >= MIN_BYTES && !p.is_null() {
+        if !p.is_null() && hinted(layout.size()) {
             advise(p, layout.size());
         }
         p
@@ -82,7 +99,7 @@ unsafe impl GlobalAlloc for HugeAlloc {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let p = unsafe { System.alloc_zeroed(layout) };
-        if layout.size() >= MIN_BYTES && !p.is_null() {
+        if !p.is_null() && hinted(layout.size()) {
             advise(p, layout.size());
         }
         p
@@ -96,7 +113,7 @@ unsafe impl GlobalAlloc for HugeAlloc {
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let q = unsafe { System.realloc(p, layout, new_size) };
-        if new_size >= MIN_BYTES && !q.is_null() {
+        if !q.is_null() && hinted(new_size) {
             advise(q, new_size);
         }
         q
@@ -130,6 +147,23 @@ mod tests {
                 HugeAlloc.dealloc(p, layout);
             }
         }
+        // A decode step's buffers are not hinted, whatever their size; the allocator still
+        // gives them.
+        assert!(hinted(MIN_BYTES) && !hinted(MIN_BYTES - 1));
+        {
+            let _decode = crate::pool::decode_scope();
+            assert!(!hinted(MIN_BYTES) && !hinted(64 * MIN_BYTES));
+            let layout = Layout::from_size_align(2 * MIN_BYTES, 64).unwrap();
+            // SAFETY: as above.
+            unsafe {
+                let p = HugeAlloc.alloc_zeroed(layout);
+                assert!(!p.is_null() && std::slice::from_raw_parts(p, 2 * MIN_BYTES).iter().all(|&b| b == 0));
+                HugeAlloc.dealloc(p, layout);
+            }
+            // (Another thread is not in this one's scope.)
+            assert!(std::thread::spawn(|| hinted(MIN_BYTES)).join().unwrap());
+        }
+        assert!(hinted(MIN_BYTES));
         let mut v = vec![7u8; 3 * MIN_BYTES];
         advise(v.as_mut_ptr(), v.len());
         advise(v[5..].as_mut_ptr(), 100);
