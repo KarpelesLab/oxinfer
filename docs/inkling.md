@@ -936,6 +936,43 @@ second apart) on conversations of 22k tokens.
 0 to 3 tokens before and 5 to 9 after. On a discrete card the round trip crosses PCIe in
 both directions instead of copying within the unified memory: not measured here.)
 
+#### Several conversations in one pass on CUDA
+
+The decode steps of the server's concurrent requests run as one pass of up to 16 rows
+(`Inkling2Model::forward_rows`, what `TextLm::forward_batch` runs; December 2026, as on
+Metal): the matvecs, the expert groups (rows choosing the same expert read it once) and the
+mixes over all the rows with the kernels a pass of several tokens uses, and the ops on a
+session's state (its queries, keys and values into its caches, the attention over them, the
+convolutions' rings) for each row on its own session at its own position. A row's logits are
+those of its session's own one-token pass, bit for bit
+(`tests/cuda_inkling_rows.rs::batched_rows_are_one_token_passes_bit_for_bit`: sessions of 2 to
+4090 positions, whose windows have wrapped or not, in changing subsets and orders; bf16 and
+int8 matrices, f32, f16 and q8 caches). The pass is captured as a CUDA graph per set of
+sessions (16 kept); a pass with a LoRA update of the routed experts switched on, or a session
+the device does not hold, runs the rows one after the other as before, and so does
+`OXINFER_INKLING_ROWS=0`. A request with the DSpark drafter decodes plainly beside others,
+as on Metal ([server.md](server.md#concurrent-requests)).
+
+Through `oxinfer serve` on a DGX Spark (GB10; greedy, 200 tokens, streaming clients started
+together, `parallel=8`), tok/s for each request and in all, and a step's time:
+
+| | 1 | 2 | 4 | 8 |
+| --- | --- | --- | --- | --- |
+| the release (NVFP4), before | 33.7 | 16.8 each, 33.6 | 8.4 each, 33.6 | 4.2 each, 33.3 |
+| the release, after | 33.7 | 19.7 each, 39.3 | 10.8 each, 43.1 | 5.7 each, 45.2 |
+| its steps, before -> after | 30 ms | 60 -> 51 ms | 120 -> 93 ms | 242 -> 179 ms |
+| UD-IQ3_XXS, before | 44.9 | 22.2 each, 44.4 | 11.2 each, 44.6 | 5.5 each, 44.2 |
+| UD-IQ3_XXS, after | 43.2 | 29.9 each, 59.7 | 17.1 each, 68.4 | 8.9 each, 71.7 |
+| its steps, before -> after | 24 ms | 45 -> 34 ms | 90 -> 59 ms | 182 -> 112 ms |
+
+Each of the 8 greedy replies, and of 4 sampled ones (temperature 0.8, their own seeds), is
+the reply its request gets alone, with the rows batched and not. A row added to a pass costs
+21 ms on the release and 13 ms on UD-IQ3_XXS where a pass of one costs 30 and 24: what the
+rows share is the dense projections, and each row still reads its own routed experts, which
+is most of a token's memory traffic on this device (where the rest of a row's time goes was
+not profiled: `OXINFER_INKLING_PROFILE=1` prints at a clean exit of the process, which
+`oxinfer serve` under a signal is not).
+
 #### With LoRA adapters
 
 `examples/inkling2_cuda_check MODEL --lora DIR [--lora-off]` attaches an adapter as the server

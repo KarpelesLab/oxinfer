@@ -461,6 +461,18 @@ pub(super) struct DevSess {
     /// The engine whose buffers a graph uses.
     engine: usize,
 }
+/// A captured pass of rows ([`Engine::run_rows`]): the device buffers and capacities of its
+/// sessions' slots in row order (what the graph's launches hold), and the graph.
+struct RowGraph {
+    key: Vec<u64>,
+    exec: F,
+    graph: F,
+}
+
+/// Captured passes of rows an engine keeps (a set of sessions decoding together uses one; the
+/// sets change as requests come and go, and when a session's caches grow).
+const ROW_GRAPHS: usize = 16;
+
 /// A captured pass: (tokens, captured steps, the cache capacities it was captured with,
 /// executable, graph, the LoRA updates it launches as [`LoraPass::sig`]).
 type PassGraph = (usize, Vec<usize>, Vec<usize>, F, F, u64);
@@ -913,6 +925,8 @@ struct DLayer {
 /// The activation buffers of a pass of up to [`CHUNK`] tokens (one pass at a time).
 struct Arena {
     info: u64,
+    /// The positions of a pass of rows ([`Engine::run_rows`]): an `info` per row.
+    infos: u64,
     x: u64,
     pre_x: u64,
     bank_x: u64,
@@ -1008,6 +1022,8 @@ pub(super) struct Engine {
     lora: Mutex<LoraSet>,
     /// The adapters attached to the model changed since `lora` was built.
     lora_stale: AtomicBool,
+    /// Captured passes of rows ([`Engine::run_rows`]), the most recently used last.
+    row_graphs: Mutex<Vec<RowGraph>>,
 }
 // SAFETY: as DevSess; one pass at a time (the arena's lock).
 unsafe impl Send for Engine {}
@@ -1035,6 +1051,10 @@ impl Drop for Engine {
         }
         unsafe {
             self.x.cuStreamSynchronize(self.stream);
+            for g in self.row_graphs.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+                self.x.cuGraphExecDestroy(g.exec);
+                self.x.cuGraphDestroy(g.graph);
+            }
             for &p in self.owned.lock().unwrap().iter() {
                 self.x.cuMemFree_v2(p);
             }
@@ -1402,6 +1422,7 @@ impl Engine {
             rank: 0,
             lora: Mutex::new(LoraSet::default()),
             lora_stale: AtomicBool::new(true),
+            row_graphs: Mutex::new(Vec::new()),
         })
     }
 
@@ -1603,6 +1624,7 @@ impl Engine {
     fn empty_arena() -> Arena {
         Arena {
             info: 0,
+            infos: 0,
             x: 0,
             pre_x: 0,
             bank_x: 0,
@@ -1904,6 +1926,7 @@ impl Engine {
         let n_states = (c.num_hidden_layers / c.n_layers_per_attn_res_block + 3).min(MAX_STATES + 2);
         Some(Arena {
             info: f(4)?,
+            infos: f(4 * MV_T)?,
             x: f(t * h)?,
             pre_x: f(t * h)?,
             bank_x: f(t * h)?,
@@ -2380,9 +2403,45 @@ impl Engine {
         self.go(self.f("vec_post"), (blocks, 1, 1), 256, &mut args![p]);
     }
 
+    /// The convolution over a layer's output `x` (`[t, hidden]`) with ring `ring` of the
+    /// session's slot, or of each row's in a pass of rows (`slots` as [`Self::attention`]'s).
+    #[allow(clippy::too_many_arguments)]
+    fn sconv_rows(&self, ar: &Arena, x: u64, slots: &[(&Slot, u32)], ring: usize, taps: u64, t: usize, norm: f32) {
+        let h = self.h;
+        if let [(s, _)] = slots {
+            self.sconv(x, s.hist[ring], taps, 0, h, 1, t, norm, ar.info);
+            return;
+        }
+        for (j, (s, _)) in slots.iter().enumerate() {
+            self.sconv(
+                x + (j * h * 4) as u64,
+                s.hist[ring],
+                taps,
+                0,
+                h,
+                1,
+                1,
+                norm,
+                ar.infos + (16 * j) as u64,
+            );
+        }
+    }
+
     /// The attention of layer `l` over the normed inputs into `ar.a`, appending to slot `s`.
     #[allow(clippy::too_many_arguments)]
-    fn attention(&self, ar: &Arena, l: &DLayer, xq: u64, xk: u64, xv: u64, s: &Slot, fmt: u32, t: usize, lo: &LoraPass, ll: &[Vec<DLora>]) {
+    /// (`slots`: the session's slot and cache format, or one per row of a pass of rows.)
+    fn attention(
+        &self,
+        ar: &Arena,
+        l: &DLayer,
+        xq: u64,
+        xk: u64,
+        xv: u64,
+        slots: &[(&Slot, u32)],
+        t: usize,
+        lo: &LoraPass,
+        ll: &[Vec<DLora>],
+    ) {
         let (nh, nkv, d, dr, kn) = (l.nh, l.nkv, 128usize, self.d_rel, self.conv_k);
         let (w, kw, h) = (nh * d, nkv * d, self.h);
         let mut jq: Vec<(&Dw, u64, usize)> = vec![(&l.q, ar.q, w), (&l.r, ar.r, nh * dr), (&l.gate, ar.g, w), (&l.sink, ar.sink, nh)];
@@ -2424,72 +2483,96 @@ impl Engine {
             (Some(_), Some(_)) => (ar.kd, ar.vd, 1.0 / ((2 * kn + 1) as f32).sqrt()),
             _ => (0, 0, 1.0 / ((kn + 1) as f32).sqrt()),
         };
-        self.sconvs(
-            &[
-                ConvJob {
-                    x: ar.k,
-                    hist: s.hist[0],
-                    taps: l.k_taps,
-                    dyn_: dyn_k,
-                },
-                ConvJob {
-                    x: ar.v,
-                    hist: s.hist[1],
-                    taps: l.v_taps,
-                    dyn_: dyn_v,
-                },
-            ],
-            kw,
-            nkv,
-            t,
-            norm,
-            ar.info,
-        );
-        let alpha = if l.full { self.alpha } else { 0.0 };
-        self.vec_posts(
-            &[
-                (ar.q, l.q_scale, d, nh, w, 0, self.clip_qk, alpha),
-                (ar.r, l.r_scale, dr, nh, nh * dr, 0, self.clip_rel, alpha),
-                (ar.k, 0, d, nkv, kw, 0, self.clip_qk, 0.0),
-                (ar.v, 0, d, nkv, kw, 1, 0.0, 0.0),
-            ],
-            t,
-            ar.info,
-        );
-        let groups = (2 * t * kw / 32) as u32;
-        self.go(
-            self.f("kv_store"),
-            (groups.div_ceil(128), 1, 1),
-            128,
-            &mut args![ar.k, ar.v, s.k, s.v, s.ks, s.vs, kw as u32, t as u32, s.cap as u32, fmt, ar.info],
-        );
         // Up to MV_T tokens: each token's keys split as in a pass of its own.
         let ns = if t <= MV_T {
             if l.full { SPLITS_FULL } else { SPLITS_SLIDING }
         } else {
             (256 / (t * nkv)).clamp(1, if l.full { SPLITS_FULL } else { SPLITS_SLIDING })
         };
-        let p = AttP {
-            q: ar.q,
-            r: ar.r,
-            kc: s.k,
-            vc: s.v,
-            ks: s.ks,
-            vs: s.vs,
-            rel: l.rel,
-            part: ar.part,
-            info: ar.info,
-            nh: nh as u32,
-            nkv: nkv as u32,
-            dr: dr as u32,
-            extent: l.extent as u32,
-            window: l.window as u32,
-            cap: s.cap as u32,
-            ns: ns as u32,
-            qs: w as u32,
-            rs: (nh * dr) as u32,
-            scaling: (d as f32).powf(-0.5),
+        let alpha = if l.full { self.alpha } else { 0.0 };
+        // The ops on a session's state, for the `n` tokens from row `j` at the position in `info`.
+        let state = |j: usize, n: usize, s: &Slot, fmt: u32, info: u64| -> AttP {
+            let at = |p: u64, stride: usize| if p == 0 { 0 } else { p + (j * stride * 4) as u64 };
+            let (k, v) = (at(ar.k, kw), at(ar.v, kw));
+            self.sconvs(
+                &[
+                    ConvJob {
+                        x: k,
+                        hist: s.hist[0],
+                        taps: l.k_taps,
+                        dyn_: at(dyn_k, nkv * kn),
+                    },
+                    ConvJob {
+                        x: v,
+                        hist: s.hist[1],
+                        taps: l.v_taps,
+                        dyn_: at(dyn_v, nkv * kn),
+                    },
+                ],
+                kw,
+                nkv,
+                n,
+                norm,
+                info,
+            );
+            self.vec_posts(
+                &[
+                    (at(ar.q, w), l.q_scale, d, nh, w, 0, self.clip_qk, alpha),
+                    (at(ar.r, nh * dr), l.r_scale, dr, nh, nh * dr, 0, self.clip_rel, alpha),
+                    (k, 0, d, nkv, kw, 0, self.clip_qk, 0.0),
+                    (v, 0, d, nkv, kw, 1, 0.0, 0.0),
+                ],
+                n,
+                info,
+            );
+            let groups = (2 * n * kw / 32) as u32;
+            self.go(
+                self.f("kv_store"),
+                (groups.div_ceil(128), 1, 1),
+                128,
+                &mut args![k, v, s.k, s.v, s.ks, s.vs, kw as u32, n as u32, s.cap as u32, fmt, info],
+            );
+            AttP {
+                q: at(ar.q, w),
+                r: at(ar.r, nh * dr),
+                kc: s.k,
+                vc: s.v,
+                ks: s.ks,
+                vs: s.vs,
+                rel: l.rel,
+                part: at(ar.part, nh * ns * 130),
+                info,
+                nh: nh as u32,
+                nkv: nkv as u32,
+                dr: dr as u32,
+                extent: l.extent as u32,
+                window: l.window as u32,
+                cap: s.cap as u32,
+                ns: ns as u32,
+                qs: w as u32,
+                rs: (nh * dr) as u32,
+                scaling: (d as f32).powf(-0.5),
+            }
         };
+        if slots.len() > 1 {
+            // A pass of rows: each row's state ops and attention on its own session, as its
+            // one-token pass launches them; the partial results side by side for one merge.
+            for (j, &(s, fmt)) in slots.iter().enumerate() {
+                let p = state(j, 1, s, fmt, ar.infos + (16 * j) as u64);
+                self.go(self.attn_f(fmt, nh / nkv), (nkv as u32, 1, ns as u32), 128, &mut args![p]);
+            }
+            self.go(
+                self.f("attn_merge"),
+                (nh as u32, t as u32, 1),
+                128,
+                &mut args![ar.part, ar.sink, ar.g, ar.att, nh as u32, ns as u32, nh as u32, w as u32],
+            );
+            self.lin(&l.o, ar.att, ar.a, t, w, h, false);
+            self.lora(lo, &[(site(ll, L_O), ar.att, ar.a, w, h)], t);
+            return;
+        }
+        let (s, fmt) = slots[0];
+        let p = state(0, t, s, fmt, ar.info);
         if t > MV_T && nh / nkv <= 3 {
             // Prefill: query tiles of 8 sharing their keys and values (`attnt_*`); splits of the
             // keys when the tiles alone do not fill the device.
@@ -2648,8 +2731,15 @@ impl Engine {
     /// `ar.out` (final-normed hidden states), as `Inkling2Model::forward_capture`.
     /// `capture`: the steps whose entering stream goes to `ar.cap` (`[capture.len()][t][hidden]`;
     /// `steps().len()` the last layer's output).
+    ///
+    /// The tokens are `t` of the session `ss[0]`, or (several sessions, `t` of them) of one
+    /// token of each: row `j` is then the token of `ss[j]` at the position in `ar.infos[j]`, the
+    /// ops on a session's state (its convolutions' rings, its caches, its attention) launched
+    /// for each row as its one-token pass launches them, everything else over the `t` rows on
+    /// the decode kernels, which compute each row as alone.
     #[allow(clippy::too_many_arguments)]
-    fn pass(&self, m: &Inkling2Model, ar: &Arena, s: &DevSess, t: usize, capture: &[usize], ls: &LoraSet, lo: &LoraPass) {
+    fn pass(&self, m: &Inkling2Model, ar: &Arena, ss: &[&DevSess], t: usize, capture: &[usize], ls: &LoraSet, lo: &LoraPass) {
+        debug_assert!(ss.len() == 1 || (ss.len() == t && t <= MV_T));
         let c = &m.cfg;
         let h = self.h;
         let n = t * h;
@@ -2666,7 +2756,7 @@ impl Engine {
         };
         for (si, step) in steps.iter().enumerate() {
             let l = &self.layers[step.layer];
-            let slot = &s.slots[step.slot];
+            let slots: Vec<(&Slot, u32)> = ss.iter().map(|s| (&s.slots[step.slot], s.fmt)).collect();
             // (A looped layer's updates are those of its weights: the same in every pass.)
             let ll: &[Vec<DLora>] = ls.layers.get(step.layer).map_or(&[], |v| &v[..]);
             let gl = |i: usize| -> &[Vec<DLora>] { ll.get(L_GATES + 3 * i..L_GATES + 3 * i + 3).unwrap_or(&[]) };
@@ -2736,8 +2826,8 @@ impl Engine {
                     ar.xn
                 }
             };
-            self.attention(ar, l, xs[0], xs[1], xs[2], slot, s.fmt, t, lo, ll);
-            self.sconv(ar.a, slot.hist[2], l.attn_taps, 0, h, 1, t, conv_norm, ar.info);
+            self.attention(ar, l, xs[0], xs[1], xs[2], &slots, t, lo, ll);
+            self.sconv_rows(ar, ar.a, &slots, 2, l.attn_taps, t, conv_norm);
             if l.boundary {
                 let st = free.pop().expect("inkling cuda: block states");
                 self.rms(ar.x, st, 0, h, MIX_EPS, t);
@@ -2764,7 +2854,7 @@ impl Engine {
                 }
             };
             self.moe(ar, l, hn, ar.o, t);
-            self.sconv(ar.o, slot.hist[3], l.mlp_taps, 0, h, 1, t, conv_norm, ar.info);
+            self.sconv_rows(ar, ar.o, &slots, 3, l.mlp_taps, t, conv_norm);
             self.go(
                 self.f("add_k"),
                 ((n as u32).div_ceil(256), 1, 1),
@@ -3126,16 +3216,16 @@ impl Engine {
                     ds.drop_graph();
                 }
                 if !ds.graphs.iter().any(|g| g.0 == n && g.1 == capture)
-                    && let Some((e, g)) = self.capture(m, &ar, ds, n, capture, &ls, &lo)
+                    && let Some((e, g)) = self.capture(m, &ar, &[&*ds], n, capture, &ls, &lo)
                 {
                     ds.graphs.push((n, capture.to_vec(), caps, e, g, lo.sig));
                 }
                 match ds.graphs.iter().find(|g| g.0 == n && g.1 == capture) {
                     Some(g) => assert!(unsafe { self.x.cuGraphLaunch(g.3, self.stream) } == 0, "inkling cuda: graph launch"),
-                    None => self.pass(m, &ar, ds, n, capture, &ls, &lo),
+                    None => self.pass(m, &ar, &[&*ds], n, capture, &ls, &lo),
                 }
             } else {
-                self.pass(m, &ar, ds, n, capture, &ls, &lo);
+                self.pass(m, &ar, &[&*ds], n, capture, &ls, &lo);
             }
             let mut cap = vec![0f32; if feats.is_some() { nf * n * h } else { 0 }];
             crate::cuda::touch_before_download(&mut cap);
@@ -3164,6 +3254,131 @@ impl Engine {
         Some(out)
     }
 
+    /// One token for each session of `sess` in one pass (`x`: `[rows, hidden]`), advancing them:
+    /// the final-normed hidden states of the rows. None, the sessions' state as it was (one that
+    /// was on the host may be on the device now), when the device does not take them: a session
+    /// it cannot hold, an adapter without a kernel on, more rows than the decode kernels take.
+    fn run_rows(&self, m: &Inkling2Model, sess: &mut [&mut Inkling2Session], x: &[f32]) -> Option<Vec<f32>> {
+        let (b, h) = (sess.len(), self.h);
+        if !(2..=MV_T).contains(&b) || !rows_on() || x.len() != b * h {
+            return None;
+        }
+        assert!(unsafe { self.x.cuCtxSetCurrent(self.ctx) } == 0, "inkling cuda: context");
+        // Every session on the device, with room for its token, before anything runs.
+        let me = self as *const Engine as usize;
+        for s in sess.iter_mut() {
+            if s.dev.is_none() {
+                let ds = self.upload_sess(m, s, CHUNK)?;
+                s.dev = Some(DevBox(Box::new(ds)));
+            }
+            let pos = s.pos;
+            let ds: &mut DevSess = s.dev.as_mut().unwrap().0.as_any().downcast_mut::<DevSess>().unwrap();
+            // (A session of an engine an adapter's attach replaced: its own pass sees to it.)
+            if ds.engine != me || !self.grow(m, ds, pos + 1) {
+                return None;
+            }
+        }
+        let ar = self.arena.lock().unwrap();
+        // The requests running at one time use the same adapter (the pool's gate), so the
+        // updates of this pass are every row's; one without a kernel leaves the pass to the CPU.
+        let ls = self.lora_set(m);
+        if ls.is_blocked() {
+            return None;
+        }
+        let lo = ls.pass();
+        if lo.sig != 0 {
+            unsafe {
+                self.x
+                    .cuMemcpyHtoDAsync_v2(lo.st_dev, lo.st.as_ptr() as *const c_void, lo.st.len() * 4, self.stream);
+            }
+        }
+        // Rows in the order of the sessions' device state, whatever order their tokens came in:
+        // the same sessions decoding together use one captured graph.
+        let mut dss: Vec<(usize, &DevSess, usize)> = sess
+            .iter_mut()
+            .enumerate()
+            .map(|(i, s)| {
+                let pos = s.pos;
+                let ds: &DevSess = s.dev.as_mut().unwrap().0.as_any().downcast_mut::<DevSess>().unwrap();
+                (i, ds, pos)
+            })
+            .collect();
+        dss.sort_by_key(|d| d.1 as *const DevSess as usize);
+        let ss: Vec<&DevSess> = dss.iter().map(|d| d.1).collect();
+        let mut info = vec![0i32; 4 * b];
+        let mut xr = vec![0f32; b * h];
+        for (j, &(i, _, pos)) in dss.iter().enumerate() {
+            info[4 * j] = pos as i32;
+            xr[j * h..(j + 1) * h].copy_from_slice(&x[i * h..(i + 1) * h]);
+        }
+        unsafe {
+            self.x
+                .cuMemcpyHtoDAsync_v2(ar.infos, info.as_ptr() as *const c_void, 16 * b, self.stream);
+            self.x
+                .cuMemcpyHtoDAsync_v2(ar.x, xr.as_ptr() as *const c_void, b * h * 4, self.stream);
+        }
+        let exec = if graphs() && self.prof.is_none() {
+            let key: Vec<u64> = ss
+                .iter()
+                .flat_map(|d| {
+                    d.slots
+                        .iter()
+                        .flat_map(|s| [s.k, s.v, s.ks, s.vs, s.hist[0], s.hist[1], s.hist[2], s.hist[3], s.cap as u64])
+                        .chain([d.fmt as u64, u64::MAX])
+                })
+                .chain([lo.sig])
+                .collect();
+            let mut gs = self.row_graphs.lock().unwrap();
+            match gs.iter().position(|g| g.key == key) {
+                Some(i) => {
+                    let g = gs.remove(i);
+                    gs.push(g);
+                }
+                None => {
+                    if let Some((exec, graph)) = self.capture(m, &ar, &ss, b, &[], &ls, &lo) {
+                        if gs.len() >= ROW_GRAPHS {
+                            let old = gs.remove(0);
+                            unsafe {
+                                self.x.cuGraphExecDestroy(old.exec);
+                                self.x.cuGraphDestroy(old.graph);
+                            }
+                        }
+                        gs.push(RowGraph {
+                            key: key.clone(),
+                            exec,
+                            graph,
+                        });
+                    }
+                }
+            }
+            gs.last().filter(|g| g.key == key).map(|g| g.exec)
+        } else {
+            None
+        };
+        match exec {
+            Some(e) => assert!(unsafe { self.x.cuGraphLaunch(e, self.stream) } == 0, "inkling cuda: graph launch"),
+            None => self.pass(m, &ar, &ss, b, &[], &ls, &lo),
+        }
+        let mut out = vec![0f32; b * h];
+        unsafe {
+            self.x
+                .cuMemcpyDtoHAsync_v2(out.as_mut_ptr() as *mut c_void, ar.out, b * h * 4, self.stream);
+            let rc = self.x.cuStreamSynchronize(self.stream);
+            assert!(rc == 0, "inkling cuda: a pass of rows failed ({rc})");
+        }
+        self.prof_collect();
+        // Back in the callers' order.
+        let mut hs = vec![0f32; b * h];
+        for (j, &(i, ..)) in dss.iter().enumerate() {
+            hs[i * h..(i + 1) * h].copy_from_slice(&out[j * h..(j + 1) * h]);
+        }
+        drop((dss, ss, ls, ar));
+        for s in sess.iter_mut() {
+            s.pos += 1;
+        }
+        Some(hs)
+    }
+
     /// Records a pass of `t` tokens as a graph: its launches and copies added as nodes one after
     /// the other, not captured from the stream. A stream capture fails when another thread
     /// synchronizes the context meanwhile (`cuCtxSynchronize`, which the backend's matmuls and
@@ -3176,7 +3391,7 @@ impl Engine {
         &self,
         m: &Inkling2Model,
         ar: &Arena,
-        ds: &DevSess,
+        ss: &[&DevSess],
         t: usize,
         capture: &[usize],
         ls: &LoraSet,
@@ -3187,7 +3402,7 @@ impl Engine {
             return None;
         }
         REC.set(Some((g, std::ptr::null_mut(), true)));
-        self.pass(m, ar, ds, t, capture, ls, lo);
+        self.pass(m, ar, ss, t, capture, ls, lo);
         let (_, last, ok) = REC.take().expect("inkling cuda: recording");
         if !ok || last.is_null() {
             unsafe { self.x.cuGraphDestroy(g) };
@@ -3261,6 +3476,13 @@ fn runs(a: usize, b: usize, cap: usize) -> Vec<(usize, usize)> {
     v
 }
 
+/// The decode steps of several sessions as one pass (`OXINFER_INKLING_ROWS=0`: one after the
+/// other, as before, for comparisons).
+fn rows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OXINFER_INKLING_ROWS").map_or(true, |v| v != "0"))
+}
+
 /// Decode steps as CUDA graphs (`OXINFER_INKLING_GRAPH=0`: launched op by op).
 fn graphs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3301,6 +3523,13 @@ impl DevEngine for Engine {
             *hv = hs;
         }
         true
+    }
+    /// One pass for the rows ([`Engine::run_rows`]) and the head over them, as a one-token
+    /// pass's ([`Engine::logits`], whose rows are each as alone).
+    fn run_rows(&self, m: &Inkling2Model, sess: &mut [&mut Inkling2Session], x: &[f32]) -> Option<Vec<f32>> {
+        let b = sess.len();
+        let hs = Engine::run_rows(self, m, sess, x)?;
+        Some(self.logits(m, &hs, b, true))
     }
     fn forward(&self, m: &Inkling2Model, sess: &mut Inkling2Session, x: &[f32], t: usize) -> Vec<f32> {
         self.run_pass(m, sess, x, t, &[], None)

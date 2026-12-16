@@ -1,5 +1,8 @@
 //! Inkling-2 on CUDA with several conversations at once (`src/inkling_cuda.rs`):
 //!
+//! - the decode steps of several sessions as one pass (`Inkling2Model::forward_rows`, what
+//!   `TextLm::forward_batch` runs for the server's concurrent requests): every row's logits are
+//!   those of its session's own one-token pass, bit for bit, the sessions where theirs are;
 //! - prompt checkpoints taken from and restored into the device session: a session cut back to
 //!   one gives the logits of a session that ran the same passes up to there, bit for bit, and
 //!   never leaves the device (it used to move to the host and back for each checkpoint, its
@@ -47,6 +50,73 @@ fn load(dir: &std::path::Path, files: &'static ModelFiles, quant: Quant, kv: KvC
     let mut m = Inkling2Model::load(Inkling2Config::load(dir).unwrap(), files, quant).unwrap();
     m.kv = kv;
     m
+}
+
+#[test]
+fn batched_rows_are_one_token_passes_bit_for_bit() {
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+    let Some((files, dir)) = files("rows") else { return };
+    for (quant, kv) in [
+        (Quant::Bf16, KvCache::F32),
+        (Quant::Q8, KvCache::F32),
+        (Quant::Bf16, KvCache::F16),
+        (Quant::Bf16, KvCache::Q8),
+    ] {
+        let m = load(&dir, files, quant, kv);
+        // Prompts shorter and longer than the sliding window, one past the first growth of the
+        // full layers' caches (4096 positions) on the way.
+        let lens = [2usize, 7, 19, 45, 130, 1030, 4090];
+        let mut alone = Vec::new();
+        let mut next = Vec::new();
+        for (i, &n) in lens.iter().enumerate() {
+            let mut s = m.new_session();
+            let l = m.forward(&mut s, &toks(n, i));
+            if !s.on_device() {
+                eprintln!("[no Inkling-2 device engine here: skipped]");
+                std::fs::remove_dir_all(&dir).ok();
+                return;
+            }
+            next.push(oxinfer::sampler::argmax(&l));
+            alone.push(s);
+        }
+        let mut batch = alone.clone();
+        let mut rows = 0;
+        for step in 0..14 {
+            let want: Vec<Vec<f32>> = alone.iter_mut().zip(&next).map(|(s, &t)| m.forward(s, &[t])).collect();
+            // Rows of 2 to all the sessions, a changing set in a changing order (the others
+            // step alone).
+            let k = 2 + step % (lens.len() - 1);
+            let mut order: Vec<usize> = (0..lens.len()).collect();
+            order.rotate_left(step % lens.len());
+            if step % 3 == 1 {
+                order.reverse();
+            }
+            let (ins, outs) = order.split_at(k);
+            let t: Vec<u32> = ins.iter().map(|&j| next[j]).collect();
+            // (In `ins` order: the rows' tokens are.)
+            let mut each: Vec<Option<&mut _>> = batch.iter_mut().map(Some).collect();
+            let mut refs: Vec<&mut _> = ins.iter().map(|&j| each[j].take().unwrap()).collect();
+            let got = m.forward_rows(&mut refs, &t).expect("the CUDA engine takes a pass of rows");
+            for &j in outs {
+                assert!(bits(&m.forward(&mut batch[j], &[next[j]])) == bits(&want[j]));
+            }
+            for (g, &j) in got.iter().zip(ins) {
+                assert_eq!(g.len(), want[j].len());
+                assert!(
+                    bits(g) == bits(&want[j]),
+                    "{quant:?} {kv:?} step {step}: the row of session {j} (of {k} rows) differs from its one-token pass"
+                );
+                rows += 1;
+            }
+            for (a, b) in alone.iter().zip(&batch) {
+                assert_eq!(a.pos, b.pos);
+                assert!(b.on_device());
+            }
+            next = want.iter().map(|l| oxinfer::sampler::argmax(l)).collect();
+        }
+        eprintln!("[{quant:?} {kv:?}: {rows} batched rows equal their one-token passes]");
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

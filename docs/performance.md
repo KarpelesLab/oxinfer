@@ -546,7 +546,12 @@ seconds. So the default is 90: the requests that run keep their speed, and the o
 waits is a prompt nobody is reading yet, with a tenth of the time so that replies following
 each other cannot hold it for ever. These runs predate the rule that a short request's jobs do
 not wait for the share (the 11 to 24 s first tokens of the share-90 row are three short jobs
-each followed by the decoders' share).
+each followed by the decoders' share). With it, device checkpoints and the batched rows of
+[Inkling-2 on CUDA](inkling.md#several-conversations-in-one-pass-on-cuda) (the default
+build): one reply 30.2 tok/s, first token 1.7 s, the prompt's 83.4 s; four replies 9.1 to
+9.3 tok/s each (7.75 while the prompt was read), first tokens 1.7 to 4.5 s, the prompt's
+179.9 s, all done after 238 s; and a short request sent 10 s into the prompt's reading has
+its first token after 0.57 s.
 
 **Replies in speculative rounds.** A reply decoded in rounds that cannot hand over to plain
 steps (a DSpark draft on Qwen3.5 / 3.6 / 3.8) takes the turn for each round. The turn went to

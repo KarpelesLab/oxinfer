@@ -449,12 +449,15 @@ rows' gate / up pairs side by side, every row's weighted down sums in one dispat
 (`mvx*_bsum`; `OXINFER_XB=0`: a dispatch per row, the same bits), so that the experts the rows
 share come from memory once (Gemma 4 26B-A4B Q4_0, 8 rows: 26 ms a step, one row 6.3 ms; see
 [docs/performance.md](performance.md#concurrent-requests-the-server)).
-Inkling-2 on Metal batches its decode steps exactly: one pass of up to 16 rows whose matvecs,
+Inkling-2 on Metal and on CUDA batches its decode steps exactly: one pass of up to 16 rows whose matvecs,
 expert groups (tokens choosing the same expert read it once) and mixes run over all the rows,
 and whose ops on a session's state (queries, keys and values into its caches, attention, the
 convolutions after the attention and the experts) run for each row on its own caches and rings
 at its own position, encoded as its one-token pass encodes them
-(`tests/gpu_chain.rs::inkling_batched_rows_match_one_token_passes`: the logits bit for bit). A
+(`tests/gpu_chain.rs::inkling_batched_rows_match_one_token_passes`, on CUDA
+`tests/cuda_inkling_rows.rs`: the logits bit for bit; CUDA on a DGX Spark, the release at 8
+requests 33 -> 45 tok/s in all, UD-IQ3_XXS 44 -> 72:
+[inkling.md](inkling.md#several-conversations-in-one-pass-on-cuda)). A
 request with the DSpark drafter (the default) decodes plainly beside others, from a checkpoint
 of its reply's start (one more than `prompt_checkpoints`), which its next turn goes back to
 for the draft to read the reply. Checked on Inkling-2-Mini UD-IQ3_XXS: 4 and 8 concurrent
