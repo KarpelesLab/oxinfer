@@ -337,8 +337,9 @@ server per line; tok/s of all the requests together (per stream), and `rows_benc
 Every reply is the one its request gets alone, before and after (2 of 2, 4 of 4, 8 of 8 on
 each line). A row past the first costs 5.2 to 5.7 ms, about one token's routed experts: each
 row reads its own, and they are what a step of 8 rows is made of. Not on Metal (its
-`step_rows` declines QSA's ops) nor on the CPU, not run on a discrete card, and with `mtp=1`
-the MTP decoder's requests still take turns:
+`step_rows` declines QSA's ops) nor on the CPU, not run on a discrete card (no Qwen4 file
+fits the 16 GB one: [server.md](server.md#concurrent-requests-on-cuda-a-discrete-card-rtx-5080-16-gb)),
+and with `mtp=1` the MTP decoder's requests still take turns:
 [Qwen4](qwen4.md#concurrent-requests-on-cuda-december-16).
 
 Before, the decode-bound runs gave the single-stream rate in aggregate with the TTFT growing by
@@ -648,7 +649,49 @@ the kernels that day: [inkling.md](inkling.md#where-a-pass-of-rows-spent-its-tim
 the rows that chose it: 178.7 -> 76.2 ms for a step of 8 rows on the release) and
 [qwen4.md](qwen4.md#a-batched-step-per-op-and-as-a-graph-december-16-later) (a decode plan's
 batched step is a CUDA graph and its Gated DeltaNet ops one launch: 60.1 -> 53.4 ms at 8
-rows, 27.0 -> 23.0 at 2). Not run: a discrete card, Qwen3 MoE, a dense Gemma 4, GLM.
+rows, 27.0 -> 23.0 at 2). Not run: Qwen3 MoE, a dense Gemma 4, GLM.
+
+### CUDA on a discrete card: 1, 2, 4 and 8 requests on an RTX 5080 (December 17)
+
+The same through the server on an RTX 5080 (16 GB; Threadripper 9970X, shared and loaded:
+load averages 100 to 150), with the models that fit, tok/s of all requests together (each
+request's rate, first tokens, the switches and what is left:
+[server.md](server.md#concurrent-requests-on-cuda-a-discrete-card-rtx-5080-16-gb)):
+
+| | 1 | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| Llama-3.2-1B Q4_K_M | 635.9 | 1014.8 | 1471.8 | 2015.6 |
+| Qwen3.5-0.8B (bf16) (300 / 366 / 477 / 552 to 588 before) | 340.9 | 503.8 | 718.5 | 790.2 |
+| Qwen3.5-4B (bf16), `mtp=1` (- / 107.7 / 148.4 / 162.0 before) | 109.2 | 135.2 | 205.5 | 268.3 |
+| Inkling-2-Mini UD-IQ2_XXS (11.8 to 104.6 / 11.7 / 35.4 / 19.7 before) | 101.6 | 143.9 | 164.3 | 159.3 |
+
+Every reply is the one its request gets alone, before and after. Two things were wrong there
+that the Spark's unified memory hides. A batched step of a model with Gated DeltaNet layers
+copied every row's recurrent states to the host after its kernels, with the device idle (6.8
+of 13.4 ms at 8 rows of Qwen3.5-0.8B); the copies now run under the step's later layers
+(`OXINFER_CUDA_ROWS_STATES=0`: as before). And an Inkling-2 session keeps about 1 GB of the
+card: past the fourth, sessions ran on the CPU for good and dragged every step batched with
+them; requests now share the places the card has (idle sessions' states move to the host,
+and a request waits for a place when running ones hold them all, so 8 requests run four at a
+time). Qwen4 was not run (no file fits 16 GB).
+
+One reply of 1400 tokens, then a long prompt a second later
+([above](#a-long-prompt-beside-replies-december-2026)), on this card:
+
+| | reply, tok/s | prompt's first token | both done |
+| --- | --- | --- | --- |
+| Inkling-2 Mini UD-IQ2_XXS, prompt of 19.4k tokens: `decode_share=0` | 36.1: 1.04 while the prompt was read (14 tokens in 13.4 s), then beside the other reply | 13.4 s | 40.1 s |
+| `decode_share=90` (default) | 88.2 (its reply ended at 1068 tokens, before the prompt was read) | 23.4 s | 41.6 s |
+| alone | 95.0 | 13.5 to 18.7 s | |
+| Qwen3.5-4B (bf16, `mtp=1`), prompt of 15.3k tokens: `decode_share=0` | 29.5: 0.56 while the prompt was read (14 tokens in 25.1 s) | 25.1 s | 49.1 s |
+| `decode_share=90` (default) | 73.0 | 36.9 s | 55.8 s |
+| alone | 99.8 | 18.7 to 21.5 s | |
+
+The rule does on the card what it does on the Spark: the reply keeps 73 to 93% of its rate
+and the prompt's first token comes 10 to 12 s later. (Before the caches grew a layer at a
+time, the 19.4k-token prompt ended on the CPU beside the reply, for want of 1.6 GB during
+the growth: 5.5 and 5.3 tok/s for the two from then on.) Short turns on long conversations
+with the device's checkpoints on and off: [inkling.md](inkling.md#checkpoints-on-the-cuda-device).
 
 ## Comparison with llama.cpp
 

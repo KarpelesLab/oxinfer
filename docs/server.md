@@ -576,10 +576,85 @@ and 19.9 tok/s in all; with `lookup=0,gpu_chain=0` and the default fast rows, 0 
 thirds of their rate: an exact row costs the 27 G weight products of its token (about 41 ms;
 a step alone is 71 ms, bound by reading the weights).
 
-Not run: a discrete card; Qwen3 MoE (a GGUF of Qwen3-30B-A3B does not load: `GGUF
+Not run: Qwen3 MoE (a GGUF of Qwen3-30B-A3B does not load: `GGUF
 architecture "qwen3moe" is not supported`, and its safetensors were not fetched); a dense
 Gemma 4 (E4B was not fetched in time); GLM-5.3-Flash (its Q4_K file is 181 GB, more than the
-machine's 121 GB); more than 8 requests.
+machine's 121 GB); more than 8 requests. A discrete card: the next section, with the models
+that fit 16 GB.
+
+#### Concurrent requests on CUDA: a discrete card (RTX 5080, 16 GB)
+
+The same runs on an RTX 5080 (16 GB, 2 to 2.8 GB of them held by other processes; Threadripper
+9970X, December 17; the same `serve` line and clients as on the Spark, a fresh server per
+count). The machine was shared and loaded (load averages 100 to 150), so the host's side of
+every number is noisy: ranges are several runs. Qwen4 was not run: no file of it fits (the
+smallest, GSQ-RCO `:IQ2_S`, is 13.4 GB of weights for 13.5 GB free), nor Gemma 4 26B-A4B,
+Qwen3.6-35B-A3B or Qwen3.8-27B.
+
+| | 1 | 2: each / all | 4 | 8 | first tokens at 8 | alone |
+|---|---:|---:|---:|---:|---|---|
+| Llama-3.2-1B Q4_K_M | 635.9 | 514.1 / 1014.8 | 378.0 / 1471.8 | 261.3 / 2015.6 | 0.01 to 0.05 s | 2/2, 4/4, 8/8 |
+| Qwen3.5-0.8B (bf16) | 340.9 | 255.0 / 503.8 | 185.0 / 718.5 | 103.0 / 790.2 | 0.02 to 0.16 s | 2/2, 4/4, 8/8 |
+| the same before the states' copies moved (`OXINFER_CUDA_ROWS_STATES=0`), in all | 300 | 366 | 477 | 552 to 588 | | 2/2, 4/4, 8/8 |
+| Qwen3.5-4B (bf16), `mtp=1` | 109.2 | 70.8 / 135.2 | 57.4 / 205.5 | 39.8 / 268.3 | 0.24 to 1.94 s | 2/2, 4/4, 8/8 |
+| the same with `OXINFER_CUDA_ROWS_STATES=0` | | 55.9 / 107.7 | 40.3 / 148.4 | 22.5 / 162.0 | 0.25 to 1.99 s | 2/2, 4/4, 8/8 |
+| the same with `mtp=0` | 109.1 | 69.0 / 131.9 | 57.0 / 203.4 | 28.9 / 201.7 | 0.27 to 2.13 s | 2/2, 4/4, 8/8 |
+| Inkling-2-Mini UD-IQ2_XXS | 101.6 | 72.4 / 143.9 | 43.1 / 164.3 | 42.4 / 159.3 (four at a time) | 0.16 to 5.6 s | 2/2, 4/4, 8/8 |
+| the same before requests shared the card's places | 11.8 to 104.6 | 5.9 / 11.7 | 9.0 / 35.4 | 2.5 / 19.7 | 3.2 to 12 s | 2/2, 4/4, 8/8 |
+
+Every family ran its decode steps as rows and no step was declined. A token alone and a step
+of 2 / 4 / 8 rows: Llama 1.6 and 1.9 / 2.5 / 3.6 ms, Qwen3.5-0.8B 2.9 and 3.8 / 4.9 / 9.0,
+Qwen3.5-4B 9.2 and 13.6 / 15.7 / 20.9 (the median of its 8-row steps is 20.3 ms with `mtp=1`
+and 20.6 with `mtp=0`, the slowest tenth from 24 and from 31 ms: the two lines differ at 8 by
+the host's load, not by the head), Inkling-2 9.9 and 14.0 / 21 to 23. With `mtp=1` Qwen3.5-4B's requests
+hand over to batched steps when a second one comes, as on the Spark, and every reply is the
+one alone.
+
+What differs from the Spark:
+
+- **Recurrent states cross PCIe.** A Qwen3.5 / Qwen4 decode step leaves each Gated DeltaNet
+  layer's state on the host (19 MB a row for Qwen3.5-0.8B, 152 MB for a step of 8 rows). On
+  unified memory that is in place. On a card a batched step copied every row's states down
+  after its kernels, one row after the other, with the device idle: 6.8 of the 13.4 ms of
+  Qwen3.5-0.8B's 8-row step. The copies are now queued behind the layer that wrote each
+  state and run under the layers after it (in the step's graph, as a step alone already did;
+  `OXINFER_CUDA_ROWS_STATES=0`: after the kernels, as before): 13.4 -> 9.0 ms at 8 rows for
+  Qwen3.5-0.8B, 39.7 -> 20.9 ms for Qwen3.5-4B. What is left of the cost is the link (about
+  22 GB/s): the 0.8B model's step of 8 rows is still 3 steps of one, where the Spark's is
+  1.8 and Llama's, which has no such state, 2.3.
+- **A session's device memory is a place.** An Inkling-2 session on CUDA holds about 1 GB of
+  the card for Mini with f32 caches, whatever its conversation's length, and an idle session
+  kept it. With 8.2 GB of weights three or four sessions fit beside what else used the card;
+  the next one ran on the CPU for good, and every batched step with it went one row after
+  the other at the CPU's pace (the "before" line). Now a request takes its session's place
+  on the device when it takes the session: idle sessions' states move to the host to make
+  room, the least recently used first (25 to 91 MB in 0.01 to 0.06 s for these short
+  conversations; they come back at their next turn), and when running requests hold every
+  place the request waits for one, as it does when every session is busy. So at 8 requests
+  four run and four wait: 159 to 174 tok/s in all, the late four's first tokens after 3 to 6 s. A
+  pass that grows a session's caches (a long prompt) makes room the same way, and the caches
+  grow one layer at a time (they needed the whole cache twice on the device before).
+  `kv_cache=f16` halves a session's attention caches. A dense model's sessions are on the
+  host and are not counted.
+- **The steps' CUDA graph** (`OXINFER_CUDA_ROWS_GRAPH=0`: launches) gains nothing on the
+  small models: Llama 1.9 and 3.5 ms a step at 2 and 8 rows either way, Qwen3.5-0.8B 8.7 to
+  8.8 ms without against 9.0 to 10.3 with at 8 rows (its state copies are graph nodes),
+  Qwen3.5-4B 24.9 ms without against 20.9 with at 8 rows and 13.8 against 13.6 at 2.
+- **`batch_fast=1`** (off by default on a discrete card) changes nothing for these models:
+  Llama 2020.8 tok/s in all at 8 (3.6 ms a step), Qwen3.5-0.8B 534 against 552 before the
+  states' change. `max_batch=1` (the requests in turns) is Llama's 605.6 tok/s at 8 against
+  2015.6. `OXINFER_HUGE_PAGES=0` changes nothing either (the weights are on the card): Llama
+  641.4 alone and 2051.7 at 8, Qwen3.5-4B 108.7 and 263.4.
+- Inkling-2's row mechanisms, two and four requests in all: one pass of rows
+  (`OXINFER_INKLING_ROWS=0`: 100.5 and 96.1 tok/s, 19.9 and 40.0 ms a step) and the rows'
+  state ops as one launch (`OXINFER_INKLING_ROW_TABLES=0`: 118.4 and 145.1, 16.7 and 26.2 ms)
+  gain as on the Spark. The expert groups did not at 2 and 3 rows and now start at 4 on a
+  discrete card ([inkling.md](inkling.md#several-conversations-in-one-pass-on-cuda)).
+
+Left on a discrete card: the recurrent states could stay on the device between steps and
+come down only when the host reads them, which would take the link out of a step; Inkling-2
+sessions could start with smaller buffers, so that more than four fit 16 GB; a batched pass
+with one session on the host still runs all its rows one after the other.
 
 DeepSeek V4.1 on Metal batches its decode steps the same way (`Plan::pass_each` of
 `src/metal_ds41.rs`, up to 16 rows): the matvecs over all the rows on the exact multi-token

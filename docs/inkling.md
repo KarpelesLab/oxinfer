@@ -933,8 +933,30 @@ second apart) on conversations of 22k tokens.
 | sessions moved to the host and back | 30 | 0 |
 
 (A alone decodes at 33 tok/s; in the second during which the three agents' turns ran it got
-0 to 3 tokens before and 5 to 9 after. On a discrete card the round trip crosses PCIe in
-both directions instead of copying within the unified memory: not measured here.)
+0 to 3 tokens before and 5 to 9 after.)
+
+On a discrete card the round trip crosses PCIe in both directions instead of copying within
+the unified memory. RTX 5080 (16 GB; Threadripper 9970X, the machine loaded by other jobs),
+Mini UD-IQ2_XXS, the same clients, `OXINFER_INKLING_DEV_CKPT=0` against the default
+(December 17): one agent on a conversation of 15.2k tokens, and three agents on conversations
+of 2.5k tokens (four sessions are what the card holds beside 8.2 GB of weights).
+
+| | `OXINFER_INKLING_DEV_CKPT=0` | default |
+| --- | --- | --- |
+| one agent: a turn's first token, whole turn | 2.1 to 5.5 s, 2.5 to 5.9 s | 0.18 to 0.64 s, 0.58 to 1.07 s |
+| one agent: A over its reply | 25.5 tok/s, longest gap 5.42 s, 16.6 s of its 23.5 s in gaps over 0.5 s | 68.1 tok/s, longest gap 0.60 s, 1.1 s of its 8.8 s |
+| three agents: a turn's first token, whole turn | 0.33 to 3.4 s, 1.1 to 5.4 s | 0.17 to 1.7 s, 0.70 to 2.8 s |
+| three agents: A over its reply | 36.4 tok/s, 7.4 s of its 16.5 s in gaps over 0.5 s | 50.9 tok/s, 3.7 s of its 11.8 s |
+| sessions moved to the host | 11 and 23 | 0 and 1 |
+
+(A alone decodes at 95 to 101 tok/s.) With `OXINFER_GPU_PLAN_DEBUG=1`: "a session of 15339
+positions back on the host: 1362 MB of caches in 1.56-2.21 s", each time, and the next pass
+sends them up again: 0.6 to 0.9 GB/s, far under the link's rate (the copies come down into
+pageable memory that is allocated and touched as they come, on a loaded host; a session of
+19456 positions took 5.78 s for 1632 MB once). So the round trip costs a turn on a long
+conversation 2 to 5 s on this card, as much as on the Spark and more, and the device's
+checkpoints take it away as they do there. The one session moved with the default is an idle
+one that made room for another ([server.md](server.md#concurrent-requests-on-cuda-a-discrete-card-rtx-5080-16-gb)).
 
 #### Several conversations in one pass on CUDA
 
@@ -1055,8 +1077,25 @@ blocks (the release: 72.8 against 76.2), so the lanes that make its one-token st
 cost a pass of rows; a session cannot change lanes between passes without changing its
 bits, and this was not taken further.
 
-Not run: a discrete card (`OXINFER_INKLING_LANES=0` on the Spark runs its kernels, not its
-memory), more than 8 requests through the server, LoRA updates beside rows.
+**On a discrete card** (RTX 5080, 16 GB, Mini UD-IQ2_XXS: 8.2 GB of weights, no lanes;
+December 17, the table and what changed in
+[server.md](server.md#concurrent-requests-on-cuda-a-discrete-card-rtx-5080-16-gb)): 101.6
+tok/s alone, 143.9 / 158 to 178 in all at 2 and 4 requests, steps of 14.0 and 21 to 23 ms (a pass
+alone 9.9), every reply the one alone. At 8 requests four run at a time (159 to 174 tok/s in all): a
+session's buffers are about 1 GB of the card (the sliding layers' rings of the window plus
+1024 positions and the full layers' first 4096, f32), four fit, and a request whose session
+finds no room has an idle session's state moved to the host or waits for a place; before
+that it ran on the CPU for good and the steps batched with it at its pace (2.5 tok/s each at
+8). The switches there, two and four requests in all: `OXINFER_INKLING_ROWS=0` 100.5 and
+96.1 tok/s (19.9 and 40.0 ms a step), `OXINFER_INKLING_ROW_TABLES=0` 118.4 and 145.1 (16.7
+and 26.2 ms). The expert groups cost at 2 and 3 rows there (`inkling2_bench -b 2,3,4`, two
+runs: 14.4 to 14.6 / 17.2 to 17.5 / 19.5 to 20.0 ms grouped, 13.5 to 13.6 / 16.4 to 16.5 /
+20.3 to 20.6 not; `INKLING2_BENCH_CHECK=1`: 0 of 42 and of 63 rows differ at 2 and 3 rows,
+the check at 4 needs eight sessions and does not fit), so on a discrete card a pass groups
+its experts from 4 tokens (`OXINFER_INKLING_EXPERT_GROUPS=1`: from 2, `=0`: never).
+
+Not run: more than 8 requests through the server, LoRA updates beside rows; on the discrete
+card the release (18.3 GB) and UD-IQ3_XXS, and more than four sessions at once.
 
 #### With LoRA adapters
 

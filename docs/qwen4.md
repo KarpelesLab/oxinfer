@@ -1307,8 +1307,12 @@ chained on the device); plain (`mtp=0,lookup=0,draft=none,gpu_chain=0`) 56.6 (56
 - LookAtMyQuant packs (one-token plans of their own, experts read from storage) and streamed
   weights take turns, as before.
 
-Not run: a discrete card (the RTX PRO 6000 is a live server: the code path is the same
-multi-token plan, without the Spark's in-place recurrent states), Metal, the bf16 and FP8
+Not run: a discrete card (the RTX PRO 6000 is a live server, and no Qwen4 file fits the 16
+GB RTX 5080: GSQ-RCO `:IQ2_S` is 13.4 GB of weights for 13.5 GB free. The code path is the
+same multi-token plan, without the Spark's in-place recurrent states: Qwen3.5 ran it on that
+card on December 17, where a batched step's copies of the states to the host were half of
+it and now run under the step's later layers,
+[server.md](server.md#concurrent-requests-on-cuda-a-discrete-card-rtx-5080-16-gb)), Metal, the bf16 and FP8
 releases, Qwen4-Exp's own checkpoint, images in concurrent requests (a row takes its
 session's image positions as its one-token step does; not exercised), more than 8 requests
 (`max_batch` is 8: a ninth row is a second step).
