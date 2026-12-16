@@ -1661,13 +1661,23 @@ fn spec_mmproj(spec: &ModelSpec) -> crate::pixtral::Mmproj {
 /// model), on the device they ask for ([`crate::dspark::Fetch::for_load`]: `device=cpu` on a
 /// machine with a GPU fetches what the CPU run uses, not what the GPU would).
 fn spec_draft(spec: &ModelSpec) -> crate::dspark::Fetch {
+    spec_draft_on(spec, crate::dspark::Decodes::expected)
+}
+
+/// [`spec_draft`] with `expected` saying where a load asking for a device decodes
+/// ([`crate::dspark::Decodes::expected`], which reads the process's backend once it has one).
+fn spec_draft_on(spec: &ModelSpec, expected: impl FnOnce(crate::platform::DevicePref) -> crate::dspark::Decodes) -> crate::dspark::Fetch {
+    use crate::dspark::Fetch;
     let set = |k: &str| spec.option(k).filter(|v| !v.is_empty());
     let mtp = set("mtp").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     // (A device the load will refuse: nothing to predict, the load says so.)
     let device = set("device")
         .and_then(crate::platform::DevicePref::parse)
         .unwrap_or(crate::platform::DevicePref::Auto);
-    crate::dspark::Fetch::for_load(set("draft"), mtp || set("mtp_from").is_some(), device)
+    match Fetch::for_options(set("draft"), mtp || set("mtp_from").is_some()) {
+        Fetch::Default => Fetch::DefaultOn(expected(device)),
+        f => f,
+    }
 }
 
 fn load_image(ik: ImageKind, src: &str, opts: &[(&str, &str)], cache_dir: Option<&Path>, cache: Option<&str>) -> Result<ImageModel> {
@@ -2128,21 +2138,30 @@ mod tests {
     #[test]
     fn a_models_draft_follows_its_device() {
         use crate::dspark::{Decodes, Fetch};
-        let draft = |s: &str| spec_draft(&ModelSpec::parse(s).unwrap());
-        // (Before a backend is installed the CPU decides nothing of the platform's; once one
-        // is, the tests' is the CPU.)
+        use crate::platform::DevicePref;
+        // Where a load decodes is the process's backend's once it has one, and the platform's
+        // devices' before (`Decodes::expected`): a backend another test installs meanwhile
+        // would change the answer between two lines of this one, so the test says it itself,
+        // as a machine whose device runs the passes.
+        let expected = |d: DevicePref| if d == DevicePref::Cpu { Decodes::CPU } else { Decodes::STEPS };
+        let draft = |s: &str| spec_draft_on(&ModelSpec::parse(s).unwrap(), expected);
         assert_eq!(draft("m=org/repo-GGUF:Q4,device=cpu"), Fetch::DefaultOn(Decodes::CPU));
-        let auto = Fetch::for_load(None, false, crate::platform::DevicePref::Auto);
+        let auto = Fetch::DefaultOn(Decodes::STEPS);
         assert_eq!(draft("m=org/repo-GGUF:Q4"), auto);
         assert_eq!(draft("m=org/repo-GGUF:Q4,device=auto"), auto);
-        assert!(matches!(auto, Fetch::DefaultOn(_)));
+        assert_eq!(draft("m=org/repo-GGUF:Q4,device="), auto);
         // A device no load takes: nothing to predict.
         assert_eq!(draft("m=org/repo-GGUF:Q4,device=tpu"), auto);
         // A draft that is asked for or refused does not depend on the device.
+        let unasked = |_: DevicePref| -> Decodes { panic!("the device decides nothing here") };
+        let draft = |s: &str| spec_draft_on(&ModelSpec::parse(s).unwrap(), unasked);
         assert_eq!(draft("m=org/repo-GGUF:Q4,device=cpu,draft=auto"), Fetch::Any);
         assert_eq!(draft("m=org/repo-GGUF:Q4,device=cpu,draft=none"), Fetch::None);
         assert_eq!(draft("m=org/repo-GGUF:Q4,device=cpu,mtp=1"), Fetch::None);
         assert_eq!(draft("m=org/repo-GGUF:Q4,device=cpu,mtp_from=org/side"), Fetch::None);
+        // The process's own answer is one of the two for any device it is asked about.
+        let here = spec_draft(&ModelSpec::parse("m=org/repo-GGUF:Q4,device=cpu").unwrap());
+        assert!(matches!(here, Fetch::DefaultOn(_)));
     }
 
     #[test]
