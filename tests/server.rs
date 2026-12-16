@@ -3622,6 +3622,60 @@ fn concurrent_chats_match_alone() {
     }
 }
 
+/// A reply does not depend on the session its request lands on: eight requests at once on a
+/// model with eight sessions that each served another request before (so every request keeps
+/// what its session shares with it: the chat template's start and the system prompt) give the
+/// replies of a server that serves each of them first, and so do the same eight sent again one
+/// by one (each then finds a session that holds a prompt: its own, or another's).
+#[test]
+fn chats_on_used_sessions_match_alone() {
+    let model = TinyChat::new("used");
+    let chat = model.source();
+    let prompt = |i: usize, what: &str| {
+        format!(
+            "{what} {i}. {} Write a short story about it.",
+            "The river and the lantern. ".repeat(3 * i + 2)
+        )
+    };
+    let ask = |addr: std::net::SocketAddr, p: String| -> String {
+        let req = json!({"model": "chat", "messages": [{"role": "system", "content": "You tell short stories in plain words."},
+            {"role": "user", "content": p}], "temperature": 0, "max_tokens": 32, "stream": true});
+        let (st, body) = request(addr, "POST", "/v1/chat/completions", &req.to_string());
+        assert_eq!(st, 200, "{body}");
+        body.lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str().map(str::to_string))
+            .collect::<String>()
+    };
+    let at_once = |addr: std::net::SocketAddr, what: &'static str| -> Vec<String> {
+        let hs: Vec<_> = (0..8)
+            .map(|i| (ask, prompt(i, what)))
+            .map(|(ask, p)| std::thread::spawn(move || ask(addr, p)))
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    };
+    // Each request first on a server of its own.
+    let alone: Vec<String> = (0..8)
+        .map(|i| {
+            let s = serve(&format!("model=chat={chat},parallel=1"));
+            let r = ask(s.addr(), prompt(i, "Request"));
+            s.stop().unwrap();
+            r
+        })
+        .collect();
+    let s = serve(&format!("model=chat={chat},parallel=8"));
+    at_once(s.addr(), "Another");
+    let together = at_once(s.addr(), "Request");
+    let again: Vec<String> = (0..8).map(|i| ask(s.addr(), prompt(i, "Request"))).collect();
+    s.stop().unwrap();
+    for i in 0..8 {
+        assert!(!alone[i].is_empty(), "request {i}: empty reply");
+        assert_eq!(together[i], alone[i], "request {i} on a used session");
+        assert_eq!(again[i], alone[i], "request {i} sent again");
+    }
+}
+
 /// The page's system prompt has the date and no time of day (as the command line's): the same
 /// text all day, so that a conversation started from a page opened anew finds the prompt cache
 /// of the earlier ones, and its reply at temperature 0 repeats. Read from the bundle the
