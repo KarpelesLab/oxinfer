@@ -2875,7 +2875,7 @@ impl Engine {
                 0 => 2,
                 n => 8 * n,
             };
-            if t > 1 && k <= MOE_GK && expert_groups() {
+            if k <= MOE_GK && expert_groups(t) {
                 // A pass of several tokens: the tokens that chose an expert read it once
                 // (`moe_gut_K`, `moe_dnt_K`), then each token's sum over its slots.
                 self.go(
@@ -3832,11 +3832,21 @@ fn rows_on() -> bool {
     *ON.get_or_init(|| std::env::var("OXINFER_INKLING_ROWS").map_or(true, |v| v != "0"))
 }
 
-/// The routed experts of a pass of several tokens grouped by expert, each read once for the
-/// tokens that chose it (`OXINFER_INKLING_EXPERT_GROUPS=0`: once per token, as before).
-fn expert_groups() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("OXINFER_INKLING_EXPERT_GROUPS").map_or(true, |v| v != "0"))
+/// Whether a pass of `t` tokens groups its routed experts by expert, each read once for the
+/// tokens that chose it (the same bits as once per token). From 2 tokens where the device's
+/// memory is the host's, whose passes are bound by reading the weights; from 4 on a discrete
+/// card, where two or three tokens seldom choose the same expert and the groups' third launch
+/// costs more than the reads saved (RTX 5080, Mini UD-IQ2_XXS, a step of 2 / 3 / 4 rows:
+/// 14.5 / 17.4 / 19.7 ms grouped, 13.5 / 16.4 / 20.5 not). `OXINFER_INKLING_EXPERT_GROUPS=0`:
+/// never (once per token, as before), `=1`: from 2 tokens whatever the device.
+fn expert_groups(t: usize) -> bool {
+    static FROM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    t >= *FROM.get_or_init(|| match std::env::var("OXINFER_INKLING_EXPERT_GROUPS").as_deref() {
+        Ok("0") => usize::MAX,
+        Ok("1") => 2,
+        _ if crate::cuda::integrated() => 2,
+        _ => 4,
+    })
 }
 
 /// The ops on the sessions' state of a pass of rows as one launch for all the rows, their
