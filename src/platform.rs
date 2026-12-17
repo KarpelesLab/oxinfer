@@ -231,8 +231,21 @@ pub fn free_memory() -> Option<u64> {
     None
 }
 
-/// Physical memory in bytes, when the platform reports it.
+/// Physical memory in bytes, when the platform reports it. `OXINFER_EMULATE_MEM_GB=N` (read
+/// once) answers N GiB instead: the loading decisions of a smaller machine tried on a larger one
+/// (which weights are wrapped per pass, streamed, copied: see docs/platforms.md).
 pub fn total_memory() -> Option<u64> {
+    static EMULATED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(m) = *EMULATED.get_or_init(|| {
+        let gb = std::env::var("OXINFER_EMULATE_MEM_GB").ok()?.parse::<f64>().ok()?;
+        (gb > 0.0).then_some((gb * (1u64 << 30) as f64) as u64)
+    }) {
+        return Some(m);
+    }
+    physical_memory()
+}
+
+pub fn physical_memory() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     {
         let s = std::fs::read_to_string("/proc/meminfo").ok()?;
