@@ -421,5 +421,39 @@ runs both kernels at 512 against the f64 definition (windows, gates, grouped hea
 last tile). `OXINFER_CUDA_FATTN_512=0` keeps the float kernel. On an RTX 5080 the kernel
 alone (`cuda::tests::fattn_bench`, 2,048 queries of 8 heads over 2 KV heads of 512):
 `dfattnx_512` 4.0 ms after no position and 26.4 ms after 6,144, `dfattn_512` 1.8 and 12.0
-ms. Not run: the whole model on a discrete card (14.6 GB of weights on a 16 GB card with
-another process on it), and Metal, whose kernels are other ones.
+ms.
+
+**The whole model on that card (December 18).** unsloth's UD-IQ2_XXS (9.9 GB: the Q4_0 does
+not fit 16 GB beside the 1.9 GB another program holds), `parity_bench`, best of 3, two rounds
+in turn with `OXINFER_CUDA_FATTN_512=0` (before) and without (after), tok/s:
+
+| prompt tokens | before | after |
+|---:|---:|---:|
+| 500 | 4,848 to 4,976 | 5,917 to 6,193 |
+| 2,000 | 3,484 to 3,568 | 5,995 to 7,990 |
+| 4,000 | 1,305 to 1,462 | 1,521 to 1,648 |
+| 8,000 | 152 | 144 |
+
+Decoding 184 to 189 tok/s either way. The kernel is 19% to 28% faster at 500 tokens and 68%
+to 124% at 2,000. Past one pass of the prefill plan (2,048 tokens) the card's part is no
+longer what a prompt costs: the two passes of 4,000 tokens take 260 and 275 ms on the device
+(`OXINFER_CUDA_DECODE_TRACE=1`) and the prompt 2.5 s, the rest on the host between and after
+them (0.3 to 0.6 s and 1.7 to 1.9 s; not attributed further, most likely the 1.8 GB of the
+session's caches coming down from the card, which a unified-memory device does not copy). At
+8,000 tokens the session's copy of its caches (3.7 GB at 8,192 positions) no longer fits beside
+the weights: "no VRAM for the KV caches" under `OXINFER_GPU_PLAN_DEBUG`, nothing without it,
+and the prompt is read on the host at 106 to 152 tok/s; the card was at 15,392 MiB at 4,000.
+
+Against the CPU (`pf_check`, 48 greedy tokens after the first N tokens of `docs/server.md`), on
+this 2-bit file, whose distributions are flatter than the Q4_0's:
+
+| tokens | before: tokens that are the CPU's, KL at the first step | after | after, `--prefill-gemm exact` |
+|---:|---|---|---|
+| 700 | 4 of 48, 1.9e-4 | 21 of 48, 2.1e-4 | 48 of 48, 1.9e-10 |
+| 2,000 | 16 of 48, 2.5e-2 | 48 of 48, 1.1e-2 | 48 of 48, 1.9e-7 |
+| 3,000 | 0 of 48, 4.0e-2 | 0 of 48, 8.1e-2 | 48 of 48, 6.3e-6 |
+
+With the exact products the new attention gives the CPU's 48 tokens at every length, so the
+kernel is right on this card too; what parts the fast prompt from the CPU is its int8 plane
+and f16 products, as on the Spark, and more so at 2 bits (the CPU's own first choice is then
+often one of several near ties). Not run: Metal, whose kernels are other ones.

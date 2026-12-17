@@ -3119,7 +3119,7 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
             if let Some(bos) = tok.token_to_id("<bos>") {
                 ids.insert(0, bos);
             }
-            oxinfer::devcheck::load_rows(model, &ids, chunk)
+            oxinfer::devcheck::load_rows(model, &ids, chunk, &args.model, args.stream)
         })
     {
         eprintln!("[device: cpu (the GPU failed its self-check)]");
@@ -5713,7 +5713,7 @@ fn run_gemma_loaded(args: &Args, model: &Model, files: &safetensors::ModelFiles,
             if let Some(bos) = tok.token_to_id("<bos>") {
                 ids.insert(0, bos);
             }
-            oxinfer::devcheck::load_rows(model, &ids, chunk)
+            oxinfer::devcheck::load_rows(model, &ids, chunk, &args.model, args.stream)
         })
     {
         eprintln!("[device: cpu (the GPU failed its self-check)]");

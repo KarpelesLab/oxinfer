@@ -210,8 +210,9 @@ asked for.
 | `warn` | on; a disagreement is recorded as a warning and the device stays in use |
 | `0` | off |
 
-`OXINFER_GPU_CHECK_TRACE=1` prints its time and the largest divergence found, or why the check
-was left out. Limits: the check is three positions of one short prompt. It does not run the
+`OXINFER_GPU_CHECK_TRACE=1` prints its time and the largest divergence found. A check that is
+left out on CUDA, or that compared nothing, says so and why in one line on stderr without it
+(below). Limits: the check is three positions of one short prompt. It does not run the
 prefill kernels of long prompts (256 tokens and more: `oxinfer doctor` does), it does not run
 when the model has no logits to read (Amazon Ergo, Unlimited-OCR, Core ML), and a fault that
 only shows under memory pressure or after minutes of use passes it.
@@ -271,6 +272,50 @@ are entitled to, and cannot blame a device for something else:
 - the device ran none of the check's steps (no decode plan for this model, a layer kind
   without a kernel, `--gpu-decode off`): nothing is compared and the CPU is not run a second
   time for nothing.
+
+Each of these is said once at the load, on stderr (the server's log), since the model's
+passes on the device are then unchecked:
+
+```
+[device self-check: left out, 0.9 GiB free on the device where its steps may take 3.9]
+[device self-check: nothing compared, the device ran none of this model's steps (no decode plan for it, or no room for one now)]
+```
+
+`GET /health` stays `ok` in both cases: nothing is wrong with the device.
+
+**On a full card (December 18).** The RTX 5080 (16 GB, 1.9 to 2.4 GB of it another
+program's), Qwen3.5-4B Q4_K_M (2.7 GB of weights, 3.1 GB of the card once a request has run),
+`oxinfer serve --preload`, and Gemma 4 26B-A4B UD-IQ2_XXS (9.9 GB) from the command line:
+
+| the card at the load | the check | the load | the card after the load | first request (96 tokens) |
+|---|---|---|---|---|
+| free (14 GiB) | 3 positions, 0.37 to 0.40 s, 0.00057 nats | 1.6 s (1.1 s with the check off) | 5,443 MiB (2,657 with the check off; 5,763 to 5,775 after a request either way) | 0.47 s (0.65 with the check off) |
+| another server holds 3 such models (4.5 GiB free) | 3 positions, 0.35 s, 0.00057 | 1.4 s (1.1 s off) | 14,633 MiB (11,821 off; 14,939 to 14,951 after a request either way) | 0.48 s (0.63 to 0.66 off), 202 tok/s over the request |
+| another server holds 4 (0.9 GiB free) | left out, with the line above | 1.0 s (1.0 s off) | 14,941 MiB either way | 19.2 s either way: it waits 15 s for room (`--plan-room-wait`), then decodes on the host |
+| Gemma 4 26B-A4B, the card free | 3 positions, 0.71 to 0.72 s, 0.00000 nats (26.3 with `OXINFER_CUDA_WRONG=1`: caught, the reply the CPU's) | whole run 4.75 to 5.20 s (4.29 to 4.31 off) | | prompt of 81 tokens in 0.25 s (0.75 to 0.77 off) |
+| Gemma 4 26B-A4B, another server holds 2 Qwen (7.0 GiB free, less than the weights) | left out, with the line above | whole run 4.83 to 5.16 s (4.86 to 5.74 off) | peak 13,123 to 14,831 MiB (13,521 to 13,909 off) | the plan finds no room: prompt and steps on the host, 24 tok/s, as without the check |
+
+- No sound device failed: `GET /health` answered `"degraded": false` with no warning in
+  every run (about thirty checked loads, up to nine in one server).
+- The check takes nothing a request does not take: what it puts on the card at the load
+  (the weights, the plan's buffers) is what the model's first request would have put there,
+  and the card holds the same afterwards with the check and without. It moves 0.3 s from
+  the first request to the load (0.17 s of them come back at the first request).
+- It also makes the server's own bookkeeping true. Six copies of the 4B preloaded with the
+  check off stay loaded with 2,499 MiB of the card in use, because a load without the check
+  puts 0.3 GB on the card and leaves the weights for the first request; after requests to
+  four of them the card is full (14,917 MiB) and a request for a fifth waits 15 s for room
+  and decodes on the host (19.2 s for 96 tokens), with four idle models of the same server
+  holding the card. With the check each load holds its weights, so the load that finds the
+  card short unloads the least recently used model ("unloaded m1 (2.7 GB) to make room on the
+  GPU"), and a request for an unloaded model loads it again in 1.2 s and runs on the card:
+  1.8 s for the same 96 tokens. Left as found: a request of a model whose weights are not
+  on the card yet, beside idle models of the same server that fill it, still waits and goes
+  to the host when the check was off or left out.
+- A command-line run did not ask for room before its check (`devcheck::load_rows`; the
+  engine's load did): beside the two Qwen models, Gemma's check built what it could of the
+  plan (the card's peak 15,085 MiB against 14,823), compared nothing and took 0.49 s. It
+  asks now (`devcheck::weights_on_disk` for the bytes), and says so.
 
 A session's copies on a discrete card are freed when the check ends (the card's memory in use
 was 1,930 MiB before and after a checked load on the RTX 5080). `OXINFER_CUDA_WRONG=1` is the

@@ -124,7 +124,23 @@ fn a_wrong_cuda_device_is_caught_at_load() {
     assert!(report.1 && report.0.contains("ran none of this model's passes"), "{}", report.0);
     assert_eq!(passes(), before, "a pass ran on a device without room");
     assert_eq!(e.next_logits_ids(std::slice::from_ref(&ids)).unwrap().len(), want.len());
+    // A command-line run holds its model directly and checks it with `devcheck::load_rows`:
+    // without room it runs nothing either, on the device or on the CPU. (It asked for no
+    // room until December 2026: beside a card another process held, the check of Gemma 4
+    // 26B-A4B on an RTX 5080 built what it could of the plan and compared nothing.)
+    let files = oxinfer::safetensors::ModelFiles::open(&dir, false).unwrap();
+    let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
+    let held = oxinfer::qwen::QwenModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
+    assert!(oxinfer::devcheck::weights_on_disk(&dir) > 0);
+    assert_eq!(oxinfer::devcheck::weights_on_disk(&dir.join("not-there")), 0);
+    assert!(oxinfer::devcheck::load_rows(&held, &ids[..8], 256, &dir, false).is_none());
+    assert_eq!(passes(), before, "a command-line check ran a pass on a device without room");
     oxinfer::cuda::set_plan_room(true);
     oxinfer::gpu::inject_wrong(false);
+    // With room it compares its steps, and a streamed model's is left out.
+    let rows = oxinfer::devcheck::load_rows(&held, &ids[..8], 256, &dir, false).expect("rows with room");
+    assert!(!rows.is_empty() && rows.iter().all(oxinfer::devcheck::Diff::ok), "{rows:?}");
+    assert!(oxinfer::devcheck::load_rows(&held, &ids[..8], 256, &dir, true).is_none());
+    drop(held);
     std::fs::remove_dir_all(&dir).ok();
 }

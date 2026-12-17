@@ -232,7 +232,8 @@ pub fn mode(backend: &str) -> Mode {
 /// disagree beyond rounding the device goes out of use for the process
 /// ([`crate::gpu::distrust`]; under `OXINFER_GPU_CHECK=warn` it is only said). False: the
 /// device went out of use. `what` names the model in the message. With
-/// `OXINFER_GPU_CHECK_TRACE` the check's time and largest divergence are printed.
+/// `OXINFER_GPU_CHECK_TRACE` the check's time and largest divergence are printed; a check
+/// that compared nothing (the device ran none of the steps) says so without it.
 pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     let Some(b) = crate::gpu::active() else { return true };
     let mode = mode(b.name());
@@ -241,6 +242,18 @@ pub fn at_load(what: &str, run: impl FnOnce() -> Option<Vec<Diff>>) -> bool {
     }
     let t = std::time::Instant::now();
     let Some(diffs) = run() else { return true };
+    if diffs.is_empty() {
+        // (As a check left out for want of room, [`room_at_load`]: said, since the model's
+        // passes on the device, if it has any later, are unchecked.)
+        // (CUDA, where a check without room is said too; Metal's loads are as they were.)
+        if b.name().starts_with("cuda") {
+            eprintln!(
+                "[device self-check: nothing compared, the device ran none of this model's steps (no decode plan for \
+                 it, or no room for one now)]"
+            );
+        }
+        return true;
+    }
     if std::env::var_os("OXINFER_GPU_CHECK_TRACE").is_some() {
         eprintln!(
             "[device self-check: {} positions in {:.3} s, at most {:.5} nats from the CPU]",
@@ -468,16 +481,13 @@ pub fn load_steps(backend: &str) -> Option<usize> {
 /// they always did, unchecked). Plainly free: the weights and an eighth more and 1 GiB on a
 /// card with its own memory, 2 GiB on unified memory. A streamed checkpoint is left out too:
 /// its steps read their experts from storage, on a model too large to have been measured
-/// here. `OXINFER_GPU_CHECK_TRACE` says when a check is left out.
+/// here. A check left out is said on stderr with its reason (one line a load): the model's
+/// passes on the device are then unchecked.
 pub fn room_at_load(b: &dyn crate::gpu::Backend, weights: u64, streamed: bool) -> bool {
     if !b.name().starts_with("cuda") {
         return true;
     }
-    let trace = |why: String| {
-        if std::env::var_os("OXINFER_GPU_CHECK_TRACE").is_some() {
-            eprintln!("[device self-check: left out, {why}]");
-        }
-    };
+    let trace = |why: String| eprintln!("[device self-check: left out, {why}]");
     #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))))]
     if crate::cuda::plan_room_denied() {
         trace("the device has no room (set_plan_room)".into());
@@ -504,14 +514,45 @@ pub fn room_at_load(b: &dyn crate::gpu::Backend, weights: u64, streamed: bool) -
     true
 }
 
-/// A load's rows for [`at_load`] on a model held directly (the CLI's): `ids` are [`PROMPT`]'s
-/// (None under four tokens), compared as the active backend's loads compare them
-/// ([`load_steps`]).
-pub fn load_rows<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize) -> Option<Vec<Diff>> {
+/// The bytes of the weights of the model at `path` as its files have them: a file (every part
+/// of a split GGUF), or the weight files of a folder (`.safetensors`, `.gguf`, `.bin`). 0 for
+/// a path that is not there. What a command-line run gives [`room_at_load`].
+pub fn weights_on_disk(path: &std::path::Path) -> u64 {
+    let len = |p: &std::path::Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    if path.is_dir() {
+        let Ok(dir) = std::fs::read_dir(path) else { return 0 };
+        return dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| matches!(x, "safetensors" | "gguf" | "bin"))
+            })
+            .map(|p| len(&p))
+            .sum();
+    }
+    match crate::gguf::split_files(path) {
+        Ok(parts) => parts.iter().map(|p| len(p)).sum(),
+        Err(_) => len(path),
+    }
+}
+
+/// A load's rows for [`at_load`] on a model held directly (the CLI's), read from `path`
+/// (`streamed`: from storage as it is used): `ids` are [`PROMPT`]'s (None under four
+/// tokens), compared as the active backend's loads compare them ([`load_steps`]). None, and
+/// nothing run, where the device has no plain room for the model's steps
+/// ([`room_at_load`]), as an engine's load. (Until December 2026 a command-line run asked
+/// for no room: beside a card another process held, Gemma 4 26B-A4B's check built what it
+/// could of the plan, 260 MiB more on the card, compared nothing and took 0.49 s.)
+pub fn load_rows<M: TextLm + ?Sized>(model: &M, ids: &[u32], chunk: usize, path: &std::path::Path, streamed: bool) -> Option<Vec<Diff>> {
     if ids.len() < 4 {
         return None;
     }
     let b = crate::gpu::active()?;
+    if !room_at_load(b, weights_on_disk(path), streamed) {
+        return None;
+    }
     Some(match load_steps(b.name()) {
         Some(n) => compare_steps(model, &ids[..n.clamp(1, ids.len())], STEPS_BUDGET),
         None => compare(model, ids, chunk, 2),
