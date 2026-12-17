@@ -256,6 +256,7 @@ const METAL: Dims = Dims {
     extent: 24,
     inter: 128,
     experts: 8,
+    topk: 2,
     rank: 64,
     bf16: false,
 };
@@ -275,6 +276,24 @@ const METAL_WIDE: Dims = Dims {
     ..METAL
 };
 
+/// [`write_tiny_metal_wide`] with every expert chosen for every token (8 of 8): the router then
+/// only weighs the experts, and nothing in a pass is a choice between two of them. The model is
+/// the same function of its inputs but for that choice, which is the one place where rounding
+/// of 1e-4 becomes another stream (two scores of a random router nearly tie for a token in some
+/// hundreds), so what a device's rounding alone does to a reply shows on any prompt
+/// (`tests/inkling_prompt_metal.rs`).
+pub fn write_tiny_metal_unrouted(dir: &Path, seed: u64) -> Result<()> {
+    write_tiny_with(
+        dir,
+        seed,
+        false,
+        &Dims {
+            topk: METAL_WIDE.experts,
+            ..METAL_WIDE
+        },
+    )
+}
+
 /// The text model's widths: hidden size, (heads, key / value heads, head size) of the full and
 /// of the sliding layers, relative bias rank and extent, expert width and count.
 struct Dims {
@@ -285,6 +304,8 @@ struct Dims {
     extent: usize,
     inter: usize,
     experts: usize,
+    /// Experts per token.
+    topk: usize,
     rank: usize,
     /// The matrices stored as bf16 (else everything float32).
     bf16: bool,
@@ -298,6 +319,7 @@ const TINY: Dims = Dims {
     extent: EXTENT,
     inter: INTER,
     experts: EXPERTS,
+    topk: 2,
     rank: RANK,
     bf16: false,
 };
@@ -329,7 +351,7 @@ fn write_tiny_with(dir: &Path, seed: u64, vision: bool, d: &Dims) -> Result<()> 
             "swa_num_attention_heads": swa.0, "swa_num_key_value_heads": swa.1, "swa_head_dim": swa.2,
             "sliding_window_size": WINDOW, "d_rel": d_rel, "rel_extent": extent_full,
             "log_scaling_n_floor": 32, "log_scaling_alpha": 0.3, "conv_kernel_size": KERNEL,
-            "moe_intermediate_size": inter, "n_routed_experts": experts, "num_experts_per_tok": 2,
+            "moe_intermediate_size": inter, "n_routed_experts": experts, "num_experts_per_tok": d.topk,
             "route_scale": 2.0, "qk_l2_clip_threshold": 4.0, "rel_l2_clip_threshold": 4.0,
             "n_layers_per_attn_res_block": BLOCK, "mlp_gate_softcap": 0.8, "mlp_up_softcap": 1.5,
             "final_logit_softcapping": 10.0, "rms_norm_eps": 1e-6, "eos_token_id": end_turn,

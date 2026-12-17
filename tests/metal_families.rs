@@ -180,6 +180,80 @@ fn question(i: usize) -> Vec<Message> {
     ]
 }
 
+/// The conversations decoded together in the rows' runs.
+const ROWS: usize = 3;
+/// Set for the process that only prints the clean replies' bits.
+const BITS_ONLY: &str = "OXINFER_METAL_FAMILIES_BITS";
+
+/// `ROWS` conversations decoded together, one after the other in the result (each closed by a
+/// step without a token); the first failure is the run's.
+fn rows_of(pool: &EnginePool, prompt: &(dyn Fn(usize) -> Vec<u32> + Sync)) -> anyhow::Result<Steps> {
+    let every = std::time::Duration::from_millis(20);
+    if std::env::var_os("OXINFER_METAL_FAMILIES_ALONE").is_some() {
+        let mut all = Vec::new();
+        for i in 0..ROWS {
+            let mut g = pool.acquire(&question(i), every, &mut || true).unwrap();
+            g.reset();
+            all.extend(probe::steps(&g.complete_ids(&prompt(i), &mut probe::quiet)?));
+            all.push((u32::MAX, Vec::new()));
+        }
+        return Ok(all);
+    }
+    let start = std::sync::Barrier::new(ROWS);
+    let got: Vec<std::thread::Result<anyhow::Result<Steps>>> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..ROWS)
+            .map(|i| {
+                let start = &start;
+                s.spawn(move || {
+                    start.wait();
+                    let mut g = pool.acquire(&question(i), every, &mut || true).unwrap();
+                    g.reset();
+                    Ok(probe::steps(&g.complete_ids(&prompt(i), &mut probe::quiet)?))
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join()).collect()
+    });
+    let mut all = Vec::new();
+    for g in got {
+        match g {
+            Ok(r) => all.extend(r?),
+            Err(p) => std::panic::resume_unwind(p),
+        }
+        all.push((u32::MAX, Vec::new()));
+    }
+    Ok(all)
+}
+
+/// A device that computes something else: caught by the load's check in every kind of pass
+/// the family has, and out of use the family computes what a load on the CPU computes.
+/// False when the device ran none of the load's passes.
+fn wrong(f: &Family, below: u32) -> bool {
+    let name = f.name;
+    let Some(w) = probe::wrong_device(name, &|| load(f), &toks(48, 9, below)) else {
+        return false;
+    };
+    for k in f.kinds {
+        assert!(
+            w.kinds.iter().any(|x| x.0 == *k && x.1),
+            "{name}: the comparison has no rows of the {k} passes: {w:?}"
+        );
+        assert!(
+            w.load.iter().any(|x| x.0 == *k && x.1 > 0),
+            "{name}: the load's check ran no {k} pass on the device: {w:?}"
+        );
+    }
+    for (k, has, caught, _) in &w.kinds {
+        assert!(!has || *caught, "{name}: a fault in the {k} passes alone is not caught: {w:?}");
+    }
+    assert!(w.kinds[0].1 && w.kinds[1].1, "{name}: {w:?}");
+
+    // (Out of use, every family computes what a load on the CPU computes, bit for bit:
+    // Inkling-2's new sessions take float32 caches then, as that load's.)
+    assert!(w.exact, "{name}: out of use, its logits are not a CPU load's bit for bit");
+    true
+}
+
 #[test]
 fn every_family_on_a_wrong_device_and_on_one_that_fails() {
     let plat = oxinfer::platform::detect();
@@ -191,6 +265,19 @@ fn every_family_on_a_wrong_device_and_on_one_that_fails() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let only = std::env::var("OXINFER_METAL_FAMILY").ok();
+    let inexact: std::cell::RefCell<Vec<String>> = Default::default();
+    // The clean replies' bits, per family with recurrent states, and whether this process
+    // is the one that only prints them (see the end of the test).
+    let bits_only = std::env::var_os(BITS_ONLY).is_some();
+    let mut bits: Vec<String> = Vec::new();
+    let hash = |s: &Steps| -> u64 {
+        s.iter().fold(0xcbf29ce484222325u64, |h, (t, lps)| {
+            let h = (h ^ *t as u64).wrapping_mul(0x100000001b3);
+            lps.iter().fold(h, |h, (t, lp)| {
+                (h ^ ((*t as u64) << 32 | lp.to_bits() as u64)).wrapping_mul(0x100000001b3)
+            })
+        })
+    };
     let pic = base.join("pic.bmp");
     bmp(&pic, 32, 24, 60);
     for f in families(&base) {
@@ -199,37 +286,26 @@ fn every_family_on_a_wrong_device_and_on_one_that_fails() {
         }
         let name = f.name;
         let below = load(&f).info().vocab_size.min(200) as u32;
-        // A device that computes something else.
-        let Some(w) = probe::wrong_device(name, &|| load(&f), &toks(48, 9, below)) else {
+        let recurrent = matches!(name, "qwen35" | "qwen35moe" | "nemotron");
+        if bits_only && !recurrent {
             continue;
-        };
-        for k in f.kinds {
-            assert!(
-                w.kinds.iter().any(|x| x.0 == *k && x.1),
-                "{name}: the comparison has no rows of the {k} passes: {w:?}"
-            );
-            assert!(
-                w.load.iter().any(|x| x.0 == *k && x.1 > 0),
-                "{name}: the load's check ran no {k} pass on the device: {w:?}"
-            );
         }
-        for (k, has, caught, _) in &w.kinds {
-            assert!(!has || *caught, "{name}: a fault in the {k} passes alone is not caught: {w:?}");
+        if !bits_only && !wrong(&f, below) {
+            continue;
         }
-        assert!(w.kinds[0].1 && w.kinds[1].1, "{name}: {w:?}");
-
         // A device that fails command buffers: one conversation (a prompt of 70 tokens, 12
-        // tokens of reply; then of 40), then three decoded together (batched rows).
-        let prompts: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new(Vec::new());
-        // Inkling-2 with its caches in f32: on Metal they are in half precision by default,
-        // which the CPU's passes keep, and the tiny model's CPU with half-precision caches is
-        // 0.05 nats from its CPU with f32 ones (and from its device with either): a pass run
-        // again on the CPU then changes the reply's tokens, and nothing here would tell such
-        // a reply from a wrong one. (Inkling-2-Mini AD-Q4_K on the CPU gives the same 80
-        // tokens with both.)
-        let more: &[(&str, &str)] = if name.starts_with("inkling") { &[("kv_cache", "f32")] } else { &[] };
-        let load = |f: &Family| load_with(f, more);
+        // tokens of reply; then of 40), then three decoded together (batched rows). Any
+        // prompts: none is chosen for how the tiny model reads it.
+        let prompts: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new((0..3).map(|i| toks(70, 20 + i, below)).collect());
         let prompt = |i: usize| prompts.lock().unwrap()[i].clone();
+        // The families whose failed pass runs again on the device and is then the pass that
+        // did not fail, or ends the request: every run is the clean run bit for bit or the
+        // named error, and nothing is compared with the CPU (Inkling-2's prompt kernels
+        // round activations to half precision, and its tiny random router then sends a token
+        // in some hundreds to another expert than the CPU does: `tests/inkling_prompt_metal.rs`).
+        // (Not with a DSpark draft, whose rounds are verified on the fast kernels on Metal:
+        // a round without its draft then rounds otherwise.)
+        let exact = name.starts_with("inkling") || matches!(name, "qwen35" | "qwen35+mtp" | "qwen35moe" | "nemotron");
         // How far a reply's log-probabilities are from the CPU's of the same tokens (the
         // conversations of a run, each closed by a step without a token).
         let cpu = std::cell::RefCell::new(oxinfer::gpu::on_cpu(|| load(&f)));
@@ -253,31 +329,24 @@ fn every_family_on_a_wrong_device_and_on_one_that_fails() {
             }
             far
         };
-        let mut e = load(&f);
-        // Three prompts of `n` tokens whose clean replies on the device are within 0.05 of
-        // the CPU's log-probabilities of their tokens: a tiny random model with experts
-        // routes some prompts otherwise on the device than on the CPU (Inkling-2's prompt
-        // kernels: a reply then 0.5 to 2.3 away, which says nothing of a failed pass).
-        let mut choose = |n: usize| {
-            let mut found = Vec::new();
-            for seed in 20..120u32 {
-                if found.len() == 3 || f.picture {
-                    break;
-                }
-                let ids = toks(n, seed, below);
-                e.reset();
-                let mut s = probe::steps(&e.complete_ids(&ids, &mut probe::quiet).unwrap());
-                s.push((u32::MAX, Vec::new()));
-                *prompts.lock().unwrap() = vec![ids.clone()];
-                if valid(&s) < 0.05 {
-                    found.push(ids);
-                }
+        let held = |got: &probe::Failed, what: &str| {
+            if exact && got.recovered + got.other > 0 {
+                inexact.borrow_mut().push(format!(
+                    "{name}, {what}: a reply that is neither the clean run's bit for bit nor the named error: {got:?}"
+                ));
             }
-            assert!(found.len() == 3 || f.picture, "{name}: {} prompts of {n} tokens", found.len());
-            *prompts.lock().unwrap() = found;
         };
-        choose(70);
         let mut e = load(&f);
+        if recurrent {
+            // (40 tokens without log-probabilities: chained passes where the family has
+            // them, each from the states the one before it wrote.)
+            e.config_mut().max_tokens = 40;
+            e.config_mut().logprobs = None;
+            let r = e.complete_ids(&prompt(1), &mut probe::quiet).unwrap();
+            bits.push(format!("[bits {name} chained {:016x}]", hash(&probe::steps(&r))));
+            e.config_mut().max_tokens = 12;
+            e.config_mut().logprobs = Some(4);
+        }
         let mut media = Attachments::default();
         media.images.push(pic.clone());
         let mut one = || -> anyhow::Result<Steps> {
@@ -291,53 +360,85 @@ fn every_family_on_a_wrong_device_and_on_one_that_fails() {
             s.push((u32::MAX, Vec::new()));
             Ok(s)
         };
-        let check: Option<&dyn Fn(&Steps) -> f32> = if f.picture { None } else { Some(&valid) };
+        let check: Option<&dyn Fn(&Steps) -> f32> = if f.picture || exact { None } else { Some(&valid) };
+        if recurrent {
+            bits.push(format!("[bits {name} one {:016x}]", hash(&one().unwrap())));
+        }
+        if bits_only {
+            let pool = EnginePool::new(load(&f), ROWS, BatchOptions::default());
+            bits.push(format!("[bits {name} rows {:016x}]", hash(&rows_of(&pool, &prompt).unwrap())));
+            continue;
+        }
         let got = probe::failed_passes(name, &mut one, 40, check);
         assert!(got.buffers > 0, "{name}: {got:?}");
+        held(&got, "one conversation");
         if !f.picture {
             // (A prompt of 40 tokens: one pass of Inkling-2's prompt kernels that a session
             // goes back on, and of the others' short-prompt path.)
             let long = prompts.lock().unwrap().clone();
             *prompts.lock().unwrap() = vec![toks(40, 20, below)];
-            probe::failed_passes(&format!("{name}, a prompt of 40 tokens"), &mut one, 12, check);
+            let got = probe::failed_passes(&format!("{name}, a prompt of 40 tokens"), &mut one, 12, check);
+            held(&got, "a prompt of 40 tokens");
             *prompts.lock().unwrap() = long;
+        }
+        drop(one);
+        if exact && !f.picture {
+            // A second turn in the conversation the session holds: 40 tokens (a prompt pass
+            // the session goes back on), then 70 (it does not: the named error).
+            for n in [40usize, 70] {
+                let mut two = || -> anyhow::Result<Steps> {
+                    e.reset();
+                    let mut s = probe::steps(&e.complete_ids(&prompt(0), &mut probe::quiet)?);
+                    s.extend(probe::steps(&e.complete_ids(&toks(n, 31, below), &mut probe::quiet)?));
+                    Ok(s)
+                };
+                let got = probe::failed_passes(&format!("{name}, then a turn of {n} tokens"), &mut two, 24, None);
+                held(&got, "a second turn");
+            }
         }
         if f.picture || !f.kinds.contains(&"rows") {
             continue;
         }
-        const ROWS: usize = 3;
         let pool = EnginePool::new(load(&f), ROWS, BatchOptions::default());
-        let every = std::time::Duration::from_millis(20);
-        let mut rows = || -> anyhow::Result<Steps> {
-            let start = std::sync::Barrier::new(ROWS);
-            let got: Vec<std::thread::Result<anyhow::Result<Steps>>> = std::thread::scope(|s| {
-                let hs: Vec<_> = (0..ROWS)
-                    .map(|i| {
-                        let (pool, start, prompt) = (&pool, &start, &prompt);
-                        s.spawn(move || {
-                            start.wait();
-                            let mut g = pool.acquire(&question(i), every, &mut || true).unwrap();
-                            g.reset();
-                            Ok(probe::steps(&g.complete_ids(&prompt(i), &mut probe::quiet)?))
-                        })
-                    })
-                    .collect();
-                hs.into_iter().map(|h| h.join()).collect()
-            });
-            // (All three, one after the other; the first failure is the run's.)
-            let mut all = Vec::new();
-            for g in got {
-                match g {
-                    Ok(r) => all.extend(r?),
-                    Err(p) => std::panic::resume_unwind(p),
-                }
-                all.push((u32::MAX, Vec::new()));
-            }
-            Ok(all)
-        };
-        probe::failed_passes(&format!("{name}, {ROWS} conversations together"), &mut rows, 24, Some(&valid));
+        let mut rows = || rows_of(&pool, &prompt);
+        if recurrent {
+            bits.push(format!("[bits {name} rows {:016x}]", hash(&rows().unwrap())));
+        }
+        let got = probe::failed_passes(&format!("{name}, {ROWS} conversations together"), &mut rows, 24, check);
+        held(&got, "conversations together");
+    }
+    if bits_only {
+        for b in &bits {
+            println!("{b}");
+        }
+        return;
     }
     assert!(!oxinfer::gpu::distrusted());
+    assert!(inexact.borrow().is_empty(), "{}", inexact.borrow().join("\n"));
+    // The recurrent states written beside the old ones (the default) and in place
+    // (`OXINFER_METAL_STATES_ASIDE=0`, read once a process: this test again in a process of
+    // its own) are the same computation: the same replies, bit for bit.
+    if !bits.is_empty() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "every_family_on_a_wrong_device_and_on_one_that_fails", "--nocapture"])
+            .env(BITS_ONLY, "1")
+            .env("OXINFER_METAL_STATES_ASIDE", "0")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let theirs: Vec<&str> = text.lines().filter(|l| l.starts_with("[bits ")).collect();
+        assert!(
+            out.status.success() && !theirs.is_empty(),
+            "the process with the states in place: {text}"
+        );
+        for b in &bits {
+            assert!(theirs.contains(&b.as_str()), "states aside {b}, in place {theirs:?}");
+        }
+        eprintln!(
+            "[states beside the old ones and in place: {} replies the same bit for bit]",
+            bits.len()
+        );
+    }
     if only.is_none() {
         generic_attention();
     }

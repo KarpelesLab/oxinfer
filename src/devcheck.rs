@@ -1118,7 +1118,8 @@ pub mod probe {
             return out;
         }
         let base = valid.map(|v| v(&clean));
-        // (A prompt the device routes as the CPU does: the caller chooses them so.)
+        // (`valid` is for the families whose devices compute as the CPU within rounding on
+        // any prompt of their tiny models.)
         assert!(base.is_none_or(|b| b < 0.1), "{name}: the clean reply is {base:?} from the CPU's");
         let stride = n.div_ceil(most.max(1));
         let mut cases: Vec<Vec<usize>> = (1..=n).step_by(stride).map(|k| vec![k]).collect();
@@ -1149,6 +1150,7 @@ pub mod probe {
                         .flat_map(|(g, c)| g.1.iter().zip(&c.1).map(|(a, b)| (a.1 - b.1).abs()))
                         .fold(0f32, f32::max);
                     if toks(&got) == toks(&clean) && far < 0.02 {
+                        eprintln!("[{name}: buffers {case:?} failed: the clean reply's tokens, log-probabilities {far:.1e} away]");
                         out.worst = out.worst.max(far);
                         out.recovered += 1;
                     } else {
