@@ -697,9 +697,12 @@ after ([the measurements](qwen4.md#concurrent-requests-on-cuda-december-16)). On
 (since December 17: `MetalPlan::step_rows` takes the plan with QSA's ops) an M3 Ultra gives
 UD-Q4_K_M 105 / 104 / 104 / 104 tok/s in all at 1 / 2 / 4 / 8 requests before and 105 / 160
 to 163 / 197 to 198 / 228 after, every reply the one its request gets alone; on the CPU
-(`exp_forward_rows`, at most 7 rows a pass) the same machine gives 25 / 40 / 38 to 40 / 36
+(`exp_forward_rows`) the same machine gives 25 / 40 / 38 to 40 / 36
 before and 25 / 43 to 44 / 46 to 47 / 47 to 48 after
 ([the measurements](qwen4.md#concurrent-requests-on-metal-and-on-the-cpu-december-17)).
+Those 8 ran as two passes of 4; they are one pass of 8 since the experts keep the decode
+kernels to 15 rows (a DGX Spark's CPU: 26.6 tok/s in all before, 28.0 after:
+[qwen4.md](qwen4.md#eight-cpu-rows-in-one-pass-december-17-later)).
 Inkling-2's sessions on the CPU run as rows of CPU passes too (AD-Q4_K: 31 / 32 / 28 to 31
 tok/s in all at 2 / 4 / 8 requests before, 34 / 37 / 37 after:
 [inkling.md](inkling.md#several-conversations-in-one-pass-on-metal-and-on-the-cpu-december-17)).
@@ -1624,8 +1627,28 @@ Adding writes the model under an `oxinfer` provider, created when missing:
 - `reasoning`: its chat format has a thinking block; `tool_call`: it has tool calls (before the
   first load: the catalog, or the chat template).
 - `limit.context`: the model's `max_context` option when it has one; else its trained context
-  (1,048,576 tokens for Inkling-2; 32768 when the context is not known);
-  `limit.output` a quarter of it, from 1024 to 32768 tokens. `limit.context` is the size
+  (1,048,576 tokens for Inkling-2 and Qwen4; 32768 when the context is not known);
+  `limit.output` a quarter of it, from 1024 to 32768 tokens. Before the model's first load
+  the context is read from its file on disk (a GGUF's `<architecture>.context_length`, a
+  checkpoint's `config.json`), no weights; a model not downloaded yet, and one whose files
+  do not state a context, get 32768 until then. Until December 17 a GGUF in parts or in a
+  folder of its repository (`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`:
+  `UD-Q4_K_M/...-00001-of-00002.gguf`) was not found on disk by the model list, which looked
+  for one file at the top of the folder: its entry said 32768 and 8192 before the first load
+  and 1,048,576 and 32768 after it (so an entry written before a load showed **Update**
+  after it), and the model was listed as not downloaded. The list now asks for the file a
+  load would open (`hf::cached_gguf`). Checked on a DGX Spark before any load: Qwen4-35B-A3B
+  UD-Q4_K_M 32768 / 8192 before the fix and 1,048,576 / 32768 after, the GSQ-RCO pack
+  (`:IQ2_S`) and Inkling-2 Mini (one file, right before too) 1,048,576 / 32768; in
+  `tests/opencode_server.rs` twelve GGUF headers without weights (`qwen4exp`, `qwen35moe`,
+  `qwen3`, `llama`, `gemma4`, `mistral-large4`, `deepseek41`, `glm5-next`, `kimi-k31`,
+  `nemotron_h_moe`, `inkling2`, `minicpm5_moe`; in turn in parts in a folder, in parts at
+  the top, one file) carry their header's context before a load; and for twelve tiny
+  checkpoints (Qwen3, Llama, Qwen3.5, Ripple, Mistral, Kimi, Raon, Nemotron-H, Qwen4,
+  DeepSeek V4 and V4.1, Inkling-2) what is read before a load is what the loaded engine
+  reports, as written (most state no context: none before, none after) and with a
+  `max_position_embeddings` written into their `config.json`
+  (`engine::tests::the_context_is_the_same_before_and_after_a_load`). `limit.context` is the size
   opencode takes the model's context to be (what it compacts a conversation against; opencode's
   side of this was not tested here). `--opencode-context N` (`opencode_context`) caps what is
   written for a model without `max_context`, for a machine that cannot hold the trained

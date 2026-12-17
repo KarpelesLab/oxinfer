@@ -1524,9 +1524,10 @@ command buffers), the hyper-connections' writes and norms 0.7, the attention 0.3
 the rows are the columns of the layers' matmuls (the hyper-connections' mixes, the Gated
 DeltaNet and attention projections, the routers and the experts), and each row's n-gram
 block, Gated DeltaNet convolution and rule, indexer key and selection and attention run on
-its own session as its one-token pass runs them. At most 7 rows a pass (8 run as two passes
-of 4: as 8 columns of one pass the UD-Q4_K_M logits were 2.2e-4 off their one-token steps',
-0 of 112 tokens; which matrix does not keep its bits past 7 columns was not looked for).
+its own session as its one-token pass runs them. Up to 15 rows a pass on quantized weights
+(7 on bf16, whose kernels keep a one-token pass's bits to there); until December 17, later,
+at most 7, 8 running as two passes of 4
+([what was off at 8](#eight-cpu-rows-in-one-pass-december-17-later)).
 Bit for bit: lib test `qwen4_batched_rows_match_one_token_steps_cpu` (the tiny Qwen4 and
 its looped form, bf16, Q8 and Q4, nine sessions of 3 to 130 positions, one across an EOS)
 and `OXINFER_ROWS_CPU=1 ROWS_CHECK=1 rows_bench` on UD-Q4_K_M: 0 of 28 / 42 / 56 / 98 / 112
@@ -1550,14 +1551,53 @@ together, before (the steps one after the other within a turn) and after:
 | 8 | 35.7 to 35.8 | 46.7 to 47.6 | 8 of 8 |
 
 The server's gain at 4 is 14 to 24%, less than the benchmark's: in the release build a turn
-of two one-token steps ran in 48.3 to 48.9 ms, 24 ms a step, where a request alone gets 39
-ms a token (25.5 tok/s; why a lone request's token costs that much more than a step was not
-looked into). Streamed weights, LookAtMyQuant packs and sessions with interventions or image
+of two one-token steps ran in 48.3 to 48.9 ms, 24 ms a step, where a request alone got 39
+ms a token (25.5 tok/s). That was two things of ours, both removed since: a lone request
+now gets 24.6 to 25.3 ms a token
+([performance.md](performance.md#a-lone-cpu-request-through-the-server-december-17)).
+Streamed weights, LookAtMyQuant packs and sessions with interventions or image
 rows take turns as before.
 
 Not run: the GSQ-RCO builds and the looped model's release through the server on Metal (the
 looped form is in the tests), an M5 (the `m5` kernels ran on the M3 Ultra in the test), more
 than 8 requests.
+
+#### Eight CPU rows in one pass (December 17, later)
+
+As 8 columns of one pass the UD-Q4_K_M logits were 2.2e-4 off their one-token steps', and
+8 requests ran as two passes of 4. The matrices that did not keep their bits were the routed
+experts'. A batched step widens the decode kernels, which compute every column as a
+one-token pass does, to 15 columns for its own duration (`kernels::decode_max_scope`), and
+the dense matrices follow that limit; `Experts::forward` and `forward_extra` (`src/moe.rs`)
+compared the number of rows with the GEMM tile instead (8), so from 8 rows on the gate / up
+and down matrices of the experts ran on the prompt's grouped GEMM, whose sums are in another
+order. Nothing else was off: with the experts on `decode_rows` (the decode kernels' own
+limit) 8 to 15 rows have the bits of their one-token steps, and Qwen4's CPU rows now take
+the wider scope (`batch_scope`) as the other Qwen models' do. The same fault was in the
+Qwen3.5 / 3.8 models with experts on the CPU (`forward_hidden_batch` at 8 rows and more: a
+tiny one in Q8 had other bits than its one-token steps').
+
+Checked: lib test `expert_rows_past_seven_match_one_token_steps` (the tiny Qwen3.5 with
+experts and the tiny Qwen4; Q8, Q4 and bf16; 5, 8, 9, 12 and 15 rows; it fails with the old
+comparison, as the 9-row step of `qwen4_batched_rows_match_one_token_steps_cpu` then does),
+and on UD-Q4_K_M on a DGX Spark `OXINFER_ROWS_CPU=1 ROWS_CHECK=1 rows_bench`: 0 of 98 / 128
+/ 144 / 192 / 240 tokens differ at 7 / 8 / 9 / 12 / 15 rows, the largest logit difference
+0.
+
+Through `oxinfer serve --parallel 8` with `device=cpu` on the DGX Spark (20 cores, the
+machine's cluster server idle; streaming greedy requests of 120 tokens, the first round
+after the load left out), tok/s of all together:
+
+| requests | before (8 as 4 + 4) | after (8 as one pass) |
+|---|---|---|
+| 4 | 26.4 | 26.9 |
+| 7 | 27.3 | 27.6 |
+| 8 | 26.6, 26.6 | 28.0, 28.1 |
+
+5% at 8 requests, and 8 are no longer slower than 7. `rows_bench` on the CPU after the
+change: 4 / 7 / 8 / 12 / 15 rows 132 / 243 / 234 / 373 / 423 ms a step (best 121 / 204 /
+230 / 327 / 398), 30 / 29 / 34 / 32 / 35 tok/s in all. Not run: the M3 Ultra, more than 8
+requests through the server, the Qwen3.5 / 3.8 models with experts on real weights.
 
 ### A batched step per op, and as a graph (December 16, later)
 

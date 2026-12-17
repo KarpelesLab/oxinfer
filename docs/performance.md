@@ -7600,6 +7600,65 @@ bits (the test fails with `OXINFER_PREFILL_GPU_SMALL=0`), are within 2e-3 of the
 session that went back computes the bits of one that did not; the requests of the round
 before also with chunks of 20, plain and with MTP. The same test on Metal (an M3 Ultra).
 
+##### Nemotron-H's short passes on Metal, and the other families (December 17)
+
+The same question for the other families: which of them read a prompt pass of 2 to 31
+tokens on the host though their device's prompt path takes one.
+
+**Nemotron-H on Metal: one did.** Its prompt plan (`NemotronModel::gpu_prefill`) was asked
+from 32 tokens, and its step takes any number. Passes of 2 to 31 tokens now take it
+(`OXINFER_PREFILL_GPU_SMALL=0`: the host, as before). Nemotron 3.5 Lightning 30B-A3B Q4_0
+(ggml-org's GGUF) on an M3 Ultra through `oxinfer serve`, the machine's cluster server
+idle: a first turn, then the conversation sent back with a next message, the time to the
+next turn's first token, three conversations each, each run twice:
+
+| the next turn reads | before | after |
+|---|---|---|
+| 18 tokens (42 kept) | 137 to 144 ms | 60 to 64 ms |
+| 28 tokens (42 kept) | 163 to 176 ms | 65 to 71 ms |
+
+And the replies: the next turn's 12 tokens with their 5 log-probabilities each are those of
+a server that held nothing and read the whole conversation (60 and 70 tokens, on the plan)
+in 6 of 6 conversations after, in 0 of 6 before: the host's pass rounded the end of the
+prompt otherwise than the plan had rounded its start, so until now a next turn of this
+model on Metal depended on what its session held.
+
+Test: `tests/gpu_nemotron_short.rs`, the tiny Nemotron-H (`nemotron::tiny`, 128 wide with
+heads of 64 and stored in bf16, the sizes and formats the plan takes) on Metal: passes of 2
+to 31 tokens at a session's start, after a long pass, after a short one and after going
+back to a checkpoint do not have the host's bits (the test fails with
+`OXINFER_PREFILL_GPU_SMALL=0`), are within 5e-3 of them, and a session that went back
+computes the bits of one that did not; through the engine with chunks of 20, 48 and 1024,
+a request after the same one, after another question, after a short one and after three
+have the reply of a session that held nothing, and so have two next turns. Run on the M3
+Ultra, also with `OXINFER_METAL_TUNE=m5`. On CUDA the test says that there is no plan and
+stops.
+
+**The others have no device prompt path to take.** A prompt plan exists for the Qwen models
+(`qwen.rs`, Qwen4 included: [above](#qwen4-prompt-passes-under-32-tokens-december-17)), for
+Gemma (`model.rs`, short passes since the same change), for DSpark drafts, for Inkling-2
+(its own passes) and for Nemotron-H on Metal. The families asked about here read a prompt pass of any length on the host, giving the
+backend the matrix products it wants one by one (`Backend::wants`: from 32 tokens on CUDA,
+16 on Metal, and from a size on):
+
+| family | CUDA | Metal |
+|---|---|---|
+| Nemotron-H | no plan (the CUDA plans do not take Mamba-2 blocks) | fixed, measured above |
+| DeepSeek V4 | host passes, products offloaded | the same |
+| DeepSeek V4.1 | host passes, products offloaded | the same; its device pass is the verification of up to 16 drafted tokens, not a prompt path |
+| GLM-5 | host passes, products offloaded | the same |
+| Mistral | host passes, products offloaded | the same |
+| Kimi | host passes, products offloaded | the same |
+| Raon | host passes, products offloaded | the same |
+| LongCat | host passes, products offloaded | the same |
+
+For these a pass of 2 to 31 tokens is the host's because every product of it is under the
+backends' own sizes, not because a plan was not asked; whether single products of so few
+tokens would pay for their dispatch was not measured (it is the kernels' choice, not the
+plan's, and was left alone). Nothing was run on real weights of these seven for this: none
+was downloaded, and DeepSeek V4.1 (217 GB on the Spark that has it, 121 GB of memory) could
+not be loaded beside the machine's server.
+
 ##### A minimum before a prompt's first cut (December 17)
 
 What `prompt_reuse=exact` costs the first prompt of a conversation whose head no session
@@ -9471,3 +9530,58 @@ Metal for a DSpark draft stays the fast kernels. Qwen3.5-4B with its MTP layer: 
 drafting is far ahead of plain decoding (the table above: 24 tok/s against 13.6 to 14.0
 with the MTP layer, 22.5 to 24.0 against 13.3 to 13.7 with the DSpark draft) and the same
 policy code runs.
+
+## A lone CPU request through the server (December 17)
+
+On an M3 Ultra a request alone on the CPU got 39 to 42 ms a token from the server where a
+one-token step of the same model takes 24 ms (Qwen4-35B-A3B UD-Q4_K_M) and 31 (Inkling-2
+Mini). Two causes, both in how the reply's steps reach the thread pool, none in the HTTP
+path (a sample of the server during a reply: the request's thread is in the model's
+forward pass all the time, nothing in sampling or in writing the stream).
+
+**The request thread's QoS.** The thread that starts a parallel region runs a share of it,
+and the region ends when its slowest share does. The pool's threads run at the
+user-interactive class, and so does the thread that made the pool (the command line's main
+thread). A server's request thread is made later and kept the default class: macOS
+scheduled its share behind the others'. `Pool::run` now gives the thread that starts a
+region the pool's class the first time it does (`pool::join_qos`; Apple only, nothing
+elsewhere). This was the whole difference between the server and `oxinfer run`: 38.7 to
+41.5 ms a token against 31 before, 31.7 to 32.4 against 31 with it.
+
+**Rounds without a draft on every thread.** Prompt lookup is on by default, and a reply
+with nothing to copy from its prompt is decoded as rounds without a draft: one-token steps,
+but not on the threads of one. Plain decoding's steps stop at the performance cores
+(`pool::decode_scope`: 24 of the M3 Ultra's 32 threads,
+[above](#cpu-decode-threads-on-the-m3-ultra-december-2026)); a round kept all 32, and each
+region of its step waited for the shares on the efficiency cores: 31 ms where the plain
+step takes 24.7, on the command line as on the server (`--no-lookup` gave 40.4 tok/s where
+the default gave 31.0). A round without a draft now takes the decode scope
+(`lookup::LookupRounds`, and the DSpark and MTP decoders' rounds without a draft); rounds
+that verify drafts keep every thread, as before.
+
+M3 Ultra, the machine's cluster server idle, a 36-token prompt and 200 greedy tokens,
+three requests each (two runs for the command line), `device=cpu`:
+
+| | before | the QoS alone | both |
+|---|---|---|---|
+| Qwen4-35B-A3B UD-Q4_K_M, server, ms a token | 38.7 to 41.5 | 31.7 to 32.4 | 24.6 to 25.3 |
+| the same, `oxinfer run`, tok/s | 31.6 to 32.3 | 31.0 | 40.2 to 40.4 |
+| Inkling-2 Mini AD-Q4_K, server, ms a token | 45.2 to 45.8 | | 29.3 to 29.6 |
+| the same, `oxinfer run`, tok/s | 27.2 to 27.7 | | 32.8 to 33.5 |
+
+The server and the command line now agree with each other and with the one-token step
+(Qwen4: 24.6 to 25.3 ms a token for 24.8; Inkling-2 Mini: 29.3 to 29.6 for 30.2). The
+replies are the same tokens: the number of threads does not change a step's bits.
+
+Where there was no gap, nothing changed. Metal on the same machine (Qwen4 UD-Q4_K_M, 300
+tokens): the server 9.6 ms a token before and after, the command line 101.8 to 103.3 tok/s
+(9.7 to 9.8 ms). A DGX Spark (20 cores, none slower by enough for the decode scope to leave
+them out; Linux has no QoS class): the CPU server 42.2 to 42.5 ms a token before and 42.2
+after (single runs of 47 to 52 on both, the machine being shared), the command line 22.2 to
+23.1 tok/s before and 23.3 to 23.4 after; on CUDA the server 17.4 to 19.3 ms a token and
+the command line 54.8 to 57.3 tok/s (17.5 to 18.2 ms) before, 16.9 to 19.3 ms and 56.8 to
+57.2 tok/s after.
+
+Test: `pool::tests::a_thread_that_starts_a_region_has_the_pools_qos` (Apple). Not run: an
+M5, DSpark and MTP rounds without a draft on the CPU (the same scope, not timed), the
+efficiency cores of other machines.

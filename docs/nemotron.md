@@ -69,7 +69,10 @@ are off too. CUDA runs Nemotron-H on the CPU (its plans decline the Mamba-2 ops)
 
 One-token steps run as a whole on Metal (the decode plan of
 [Nemotron-Labs-Image](nemotron-image.md#speed): Mamba-2, sigmoid routing and squared-ReLU
-experts in one submission), and prompts of 32 tokens and more on its prefill plan (chunks of
+experts in one submission), and prompt passes of 2 tokens and more on its prefill plan (until
+December 17 from 32 tokens, shorter ones on the host:
+[the measurements](performance.md#nemotron-hs-short-passes-on-metal-and-the-other-families-december-17);
+`OXINFER_PREFILL_GPU_SMALL=0` for that; chunks of
 2048 tokens, `OXINFER_PREFILL_TOKENS`, with the activations on the device for the whole chunk:
 matrix-unit GEMMs, the routed experts as grouped GEMMs over each expert's tokens, Mamba-2's scan
 chunked as matrix products (below), the convolution's tokens in parallel). `--gpu-decode off`
