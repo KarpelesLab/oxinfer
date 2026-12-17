@@ -7027,8 +7027,9 @@ together whose next turns follow one by one: the bits of the 64 largest log-prob
 **Left.** The cut after the head costs a conversation's first prompt a pass on this model
 when the head is short (about 85 ms here): a head not worth a pass of its own could stay with the
 rest, which would change the cuts of every family; not done. A prompt pass under 32 tokens
-runs on the host for Qwen4 (0.4 s for 29 tokens): a short message after a short reply still
-takes that path. A discrete CUDA card was not run with the real model (the tiny model's
+ran on the host for Qwen4 (0.4 s for 29 tokens), and a short message after a short reply
+took that path: on the device since ([below](#qwen4-prompt-passes-under-32-tokens-december-17)).
+A discrete CUDA card was not run with the real model (the tiny model's
 batched steps keep their states on the card in `tests/cuda_states_kept.rs`; that test ran on
 the Spark, whose memory is unified).
 
@@ -7247,6 +7248,83 @@ before, 0 and 0 after; the real directories 135 and 106 files before and after.
 Left: an MTP head's sessions on a model without recurrent layers (Qwen4's take checkpoints
 since: [above](#qwen4-sessions-go-back-to-checkpoints-december-17)); the released Kimi, Raon, Nemotron and
 Mistral models, a GPU for those families, the discrete card and Metal were not run.
+
+##### Qwen4 prompt passes under 32 tokens (December 17)
+
+A Qwen4 prompt pass of 2 to 31 tokens ran on the host: the device's prompt plan was asked
+only from 32 tokens (`PREFILL_GPU_MIN`), though a step of the plan takes any number of
+tokens (the last chunk of a long prompt always did). With sessions that go back to
+checkpoints such passes are common: a short message after a short reply, a question after a
+system prompt the session holds, the end of a prompt after a cut. They now take the plan, as
+the other families' short passes do (`OXINFER_PREFILL_GPU_SMALL=0`: on the host, as
+before).
+
+Qwen4-35B-A3B UD-Q4_K_M, CUDA on a DGX Spark (the machine's cluster server idle), the model's
+own calls (`prefill_hidden`), a session back at a checkpoint after 300 tokens, best of 5,
+ms: the pass on the host as before, on the plan now, and as one-token steps on the device
+(what the batched one-token rows cost a session alone):
+
+| tokens | 2 | 3 | 4 | 5 | 8 | 15 | 24 | 29 | 31 | 32 | 40 | 64 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| host (before) | 58.6 | 79.6 | 101 | 126 | 178 | 261 | 346 | 404 | 416 | | | |
+| the prompt plan | 37.0 | 39.1 | 40.6 | 42.8 | 47.3 | 59.7 | 67.6 | 73.2 | 74.2 | 75.4 | 81.3 | 97.9 |
+| one-token steps | 29.3 | 43.9 | 58.6 | 73.3 | 117 | | | | | | | |
+
+A pass of the plan costs about 35 ms and 1.3 ms a token up to 32, a one-token step 14.6 ms:
+the plan is ahead from 3 tokens, and at 2 tokens 8 ms behind, for which no second path was
+made (a pass of one token was a device step already).
+
+Through the engine (`Engine::chat`, greedy, `mtp=0`, the time to the first token, three
+conversations each; the tokens read are the reply, the template's and the new message, the
+last of them as a one-token step), each reply compared with the one of a session that held
+nothing (the 20 largest log-probabilities of 12 steps, bit for bit):
+
+| | before | after |
+|---|---|---|
+| a next turn, 16 tokens read (71 kept) | 253 to 272 ms | 94 to 97 ms |
+| 18 read | 282 to 296 ms | 99 to 101 ms |
+| 22 read | 321 to 335 ms | 105 to 107 ms |
+| 27 read | 365 to 379 ms | 110 to 112 ms |
+| 35 read (the plan before too) | 117 to 120 ms | 114 to 116 ms |
+| 39 read | 119 to 123 ms | 119 to 122 ms |
+| 56 read | 134 to 139 ms | 134 to 137 ms |
+| a question after the system prompt the session holds, 9 read (52 kept) | 199 to 206 ms | 85 to 88 ms |
+| 12 read | 217 to 230 ms | 87 to 94 ms |
+| 18 read | 271 to 293 ms | 99 to 102 ms |
+| 30 read | 372 to 387 ms | 106 to 110 ms |
+| 41 read | 114 to 116 ms | 113 to 116 ms |
+| a new conversation with a system prompt of its own and a short question (6; 86 to 88 tokens, nothing kept) | 355 to 364 ms | 214 to 218 ms |
+| the same, 90 to 95 tokens (12) | 359 to 369 ms | 217 to 223 ms |
+| the same, 115 to 118 tokens (6) | 364 to 377 ms | 223 to 228 ms |
+
+Every reply of both columns has the fresh session's bits (14 kinds of requests, 3 or 6
+conversations each), and with `mtp=1` after the change as well (next turns of 16 to 27
+tokens read after 107 to 125 ms, the new conversations after 238 to 264 ms). A chat prompt
+reads 9 tokens at least after a head the session holds (the template's and one word), so a
+pass under 8 tokens is the table above's alone. The new conversations of the first round
+(211 to 237 ms) had questions of 32 tokens and more after the head; with a short question
+the rest of the prompt was a pass on the host, 355 ms and more. `prefix_check` (raw prompts)
+with `prefill_chunk=16` and `=24`, every pass under 32 tokens: 78 tokens 64 of 64 steps with
+the fresh session's bits on each line, 600 tokens the same, and with `mtp=1`; such chunks
+cost what the passes cost (78 tokens in passes of 16: 326 ms, in one pass 126 ms).
+
+**One pass or two.** What a pass costs on this machine now, a session that holds nothing,
+best of 5, the pass alone (the last token's step, 17 ms with its logits, comes after it):
+
+| tokens | 2 | 5 | 15 | 29 | 31 | 32 | 38 | 40 | 83 | 231 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ms | 43.4 | 48.8 | 65.6 | 82.0 | 84.0 | 85.8 | 89.0 | 89.9 | 104 | 165 |
+
+(38, 83 and 231 tokens: 92, 109 and 170 ms on the build before, the same passes.) A pass
+is 40 ms and more whatever it reads, and 0.4 to 0.5 ms a token past 32: a head of 52 tokens
+and a rest of 35 as two passes cost about 90 + 87 ms where one pass over the 87 costs 105,
+which is the 214 to 218 ms above against about 130. The cuts were not changed.
+
+**Tests.** `tests/gpu_qwen4_reuse.rs` (the tiny Qwen4 on CUDA): passes of 2 to 31 tokens at
+a session's start, after a pass and after going back to a checkpoint do not have the host's
+bits (the test fails with `OXINFER_PREFILL_GPU_SMALL=0`), are within 2e-3 of them, and a
+session that went back computes the bits of one that did not; the requests of the round
+before also with chunks of 20, plain and with MTP.
 
 #### DGX Spark CPU (November 2026)
 

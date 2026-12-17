@@ -1437,6 +1437,11 @@ prompt, and each reply is the one a server that held nothing gives (CUDA on a DG
 UD-Q4_K_M: next turns 2 of 2, and 6 of 6 with `mtp=1`, after 184 to 242 ms; a question after
 a system prompt of 3663 tokens after 134 ms, 1.62 s before):
 [the measurements](performance.md#qwen4-sessions-go-back-to-checkpoints-december-17).
+A prompt pass of 2 to 31 tokens (a short message after a short reply, a question after a
+system prompt the session holds) runs on the device's prompt plan as a longer one does, where
+it ran on the host: 73 ms for 29 tokens against 404, a next turn of 16 to 27 tokens read
+after 94 to 112 ms against 253 to 379
+([the measurements](performance.md#qwen4-prompt-passes-under-32-tokens-december-17)).
 Session snapshots on disk (`--prompt-cache`, `--save-session`) are still not written for
 Qwen4.
 
