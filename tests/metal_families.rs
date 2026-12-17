@@ -12,7 +12,12 @@
 //!   `OXINFER_METAL_FAIL_AT`), at any buffer of it (the prompt pass, a step, a chained pass,
 //!   batched rows, a draft's verification, the picture's encoder), ends with the clean run's
 //!   reply or with the error "gpu: a pass failed on the device part of the way": never with
-//!   a reply computed from what the failed pass left.
+//!   a reply computed from what the failed pass left. For Inkling-2, Qwen3.5 / 3.8 and
+//!   Nemotron-H, whose failed passes run again on the device, the reply is the clean run's
+//!   bit for bit or the error, on any prompt and also for a second turn in the conversation
+//!   the session holds;
+//! - Qwen3.5 / 3.8 and Nemotron-H give the same bits with their recurrent states written
+//!   beside the old ones (the default) and in place (`OXINFER_METAL_STATES_ASIDE=0`).
 //!
 //! Nemotron-H and the LookAtMyQuant packs, whose tiny checkpoints are the library's tests',
 //! have theirs there (`OXINFER_METAL_FAMILY_TEST=1 cargo test --lib metal_family`).
@@ -189,6 +194,8 @@ const BITS_ONLY: &str = "OXINFER_METAL_FAMILIES_BITS";
 /// step without a token); the first failure is the run's.
 fn rows_of(pool: &EnginePool, prompt: &(dyn Fn(usize) -> Vec<u32> + Sync)) -> anyhow::Result<Steps> {
     let every = std::time::Duration::from_millis(20);
+    // (`OXINFER_METAL_FAMILIES_ALONE=1`: one after the other instead, to compare the two by
+    // their `[bits ...]` lines.)
     if std::env::var_os("OXINFER_METAL_FAMILIES_ALONE").is_some() {
         let mut all = Vec::new();
         for i in 0..ROWS {
