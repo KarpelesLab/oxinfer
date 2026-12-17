@@ -113,6 +113,15 @@ With an RTX 5080 the figures are the same: only the matmuls of long passes go to
 Prompt-lookup rounds run on it (a rejected round replays the delta rule over the kept tokens
 from the recorded inputs): on a tool-calling prompt, 27 tokens in 16 forwards.
 
+On a CUDA device with unified memory (a DGX Spark) a pass of 16 tokens and more hands all its
+matrix products to the device, where the backend's own rule (32 rows and 1e9 of work a
+product) keeps this model's on the host under 53 tokens: the first token of a next turn that
+reads 21 / 25 / 38 tokens comes after 93 to 100 / 98 to 106 / 109 to 118 ms in place of 110
+to 115 / 116 to 122 / 153 to 159, with the bits of a session that held nothing. Not on a card
+with memory of its own, which would hold 2.1 GB of copies for 3% to 10%
+([the measurement](performance.md), `raon::CUDA_FLOOR`). The model has no decode plan on a
+GPU: its steps are the host's, and the load says that its device self-check compared nothing.
+
 ## Not done
 
 - The auxiliary multi-token prediction layer (`mtp/model.safetensors`, one MLA layer of 55M

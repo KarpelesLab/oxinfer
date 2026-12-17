@@ -391,6 +391,19 @@ impl<'a> Loader<'a, '_> {
     }
 }
 
+/// From how many tokens, and from how much work a product (2 * rows * outputs * inputs), a
+/// pass hands its matrix products to a CUDA device with unified memory
+/// ([`crate::gpu::with_matmul_floor`]; the backend's own floor is 32 rows and 1e9, which
+/// keeps every matrix of this model, 1536 wide with an MLP of 6144, on the host under 53
+/// tokens). A next turn that reads 21 / 25 / 38 tokens has its first token after 93 to 100 /
+/// 98 to 106 / 109 to 118 ms with it on a DGX Spark against 110 to 115 / 116 to 122 / 153 to
+/// 159, with the bits of a session that held nothing either way (`examples/turn_time`;
+/// docs/performance.md). A card with memory of its own keeps its floor (it would hold 2.1 GB
+/// of copies for 3% to 10%). Under 16 tokens nothing was measured (the shortest next turn
+/// of the chat format reads 21), so those passes, the drafts' and the decode steps stay on
+/// the host.
+const CUDA_FLOOR: (usize, f64) = (16, 0.0);
+
 impl<'a> RaonModel<'a> {
     pub fn load(cfg: RaonConfig, files: &'a ModelFiles, quant: Quant) -> Result<Self> {
         let quant = Quant::stored(files).unwrap_or(quant);
@@ -730,6 +743,21 @@ impl<'a> RaonModel<'a> {
     /// layer's output. `record`: keep what a rollback inside this pass needs
     /// ([`RaonModel::truncate`]).
     pub fn forward_capture(
+        &self,
+        sess: &mut RaonSession,
+        tokens: &[u32],
+        mm: &[(usize, &[f32])],
+        layers: &[usize],
+        feats: &mut Vec<f32>,
+        record: bool,
+    ) -> Vec<f32> {
+        // (Every product of a pass of 16 tokens and more on the card: [`CUDA_FLOOR`].)
+        crate::gpu::with_matmul_floor(CUDA_FLOOR.0, CUDA_FLOOR.1, || {
+            self.forward_capture_at(sess, tokens, mm, layers, feats, record)
+        })
+    }
+
+    fn forward_capture_at(
         &self,
         sess: &mut RaonSession,
         tokens: &[u32],

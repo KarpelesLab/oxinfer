@@ -32,8 +32,40 @@ pub(crate) mod lamq;
 pub mod train;
 
 const TILE: usize = 64;
+/// The fewest rows and the least work (2 * rows * outputs * inputs) of a single matrix
+/// product that a pass on the host hands to the card ([`crate::gpu::Backend::wants`]: the
+/// families without a device plan for their prompt passes). A family may run its passes
+/// with a lower one ([`crate::gpu::with_matmul_floor`]); `OXINFER_CUDA_MIN_T` and
+/// `OXINFER_CUDA_MIN_FLOPS` set other ones for every model, to measure with
+/// ([`matmul_floor`]).
 const MIN_T: usize = 32;
 const MIN_FLOPS: f64 = 1e9;
+
+/// The floor of this thread's products now: the environment's where it sets one (read once),
+/// else the running pass's own ([`crate::gpu::with_matmul_floor`]: Raon) on a
+/// unified-memory device, else [`MIN_T`] and [`MIN_FLOPS`].
+///
+/// A pass's own floor is not taken on a card with memory of its own. There a product on the
+/// card needs the matrix's copy on it: Raon-1 nano with its floor on an RTX 5080 held 2.1 GB
+/// more of the card (4,317 MiB at the peak of a run against 2,199) and read a first prompt
+/// of 72 tokens in 0.37 to 0.39 s against 0.27 to 0.28 (the copies going up), for next turns
+/// 3% to 10% sooner (125 to 127 ms against 133 to 140 at 21 tokens read). A unified-memory
+/// device reads the weights where the host has them: nothing more is held, the first prompt
+/// is 0.33 s against 0.27, and next turns come 13% to 30% sooner.
+fn matmul_floor() -> (usize, f64) {
+    static ENV: std::sync::OnceLock<(Option<usize>, Option<f64>)> = std::sync::OnceLock::new();
+    let (env_t, env_flops) = *ENV.get_or_init(|| {
+        let env = |name: &str| std::env::var(name).ok();
+        (
+            env("OXINFER_CUDA_MIN_T").and_then(|v| v.parse().ok()).filter(|&t| t >= 1),
+            env("OXINFER_CUDA_MIN_FLOPS")
+                .and_then(|v| v.parse().ok())
+                .filter(|f: &f64| f.is_finite() && *f >= 0.0),
+        )
+    });
+    let (t, flops) = crate::gpu::matmul_floor().filter(|_| integrated()).unwrap_or((MIN_T, MIN_FLOPS));
+    (env_t.unwrap_or(t), env_flops.unwrap_or(flops))
+}
 const VRAM_RESERVE: usize = 512 << 20;
 
 /// Whether the device in use shares the system's memory (`CU_DEVICE_ATTRIBUTE_INTEGRATED`: Jetson,
@@ -3334,7 +3366,8 @@ impl Backend for CudaBackend {
     }
 
     fn wants(&self, n_out: usize, n_in: usize, t: usize) -> bool {
-        t >= MIN_T && n_out.is_multiple_of(TILE) && n_in.is_multiple_of(32) && 2.0 * (t * n_out * n_in) as f64 >= MIN_FLOPS
+        let (min_t, min_flops) = matmul_floor();
+        t >= min_t && n_out.is_multiple_of(TILE) && n_in.is_multiple_of(32) && 2.0 * (t * n_out * n_in) as f64 >= min_flops
     }
 
     fn upload(&self, w: &WeightRef, _n_out: usize, _n_in: usize) -> Option<DeviceWeight> {
@@ -5079,6 +5112,36 @@ mod tests {
                 unsafe { be.cu.cuMemFree_v2(ptr) };
             }
         }
+    }
+
+    /// A pass's own floor for its single matrix products ([`crate::gpu::with_matmul_floor`],
+    /// Raon's): on this thread and for the length of the pass only, and never under the rows
+    /// it names.
+    #[test]
+    fn a_pass_sets_the_floor_of_its_products() {
+        let Some(be) = backend() else { return };
+        if std::env::var_os("OXINFER_CUDA_MIN_T").is_some() || std::env::var_os("OXINFER_CUDA_MIN_FLOPS").is_some() {
+            return;
+        }
+        use crate::gpu::Backend;
+        // Raon-1 nano's MLP at a next turn of 21 tokens: 0.4e9 of work, under the card's floor.
+        assert!(!be.wants(6144, 1536, 21) && be.wants(6144, 1536, 64));
+        // (Taken where the weights are read in place, not on a card that would hold copies.)
+        let taken = integrated();
+        crate::gpu::with_matmul_floor(16, 0.0, || {
+            assert_eq!(be.wants(6144, 1536, 21), taken);
+            assert_eq!(be.wants(1536, 1536, 16), taken);
+            assert!(!be.wants(6144, 1536, 15), "under the floor's rows");
+            assert!(!be.wants(1500, 1536, 21), "a shape without a kernel");
+            // (Another thread's products keep the card's floor.)
+            std::thread::scope(|s| {
+                s.spawn(|| assert!(!be.wants(6144, 1536, 21)));
+            });
+            // (Nested: the inner one, then the outer one again.)
+            crate::gpu::with_matmul_floor(32, 1e12, || assert_eq!(be.wants(6144, 1536, 64), !taken));
+            assert_eq!(be.wants(6144, 1536, 21), taken);
+        });
+        assert!(!be.wants(6144, 1536, 21), "the floor outlived its pass");
     }
 
     /// The prefill plans' tensor-core attention (`dfattn_D`): queries of a step after cached

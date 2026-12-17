@@ -1056,6 +1056,32 @@ pub fn on_cpu<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+thread_local! {
+    static MATMUL_FLOOR: std::cell::Cell<Option<(usize, f64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, a pass of a model that reads its prompts with the host's loop, with this
+/// thread's single matrix products handed to the device from `rows` rows and `flops` of work
+/// (2 * rows * outputs * inputs) on, where the backend has such a floor of its own and takes
+/// a model's ([`matmul_floor`]: CUDA on unified memory, where a product on the device needs
+/// no copy of its matrix; the others keep theirs). For a family whose short passes were
+/// measured faster with it than with the backend's own (docs/performance.md).
+pub(crate) fn with_matmul_floor<R>(rows: usize, flops: f64, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<(usize, f64)>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MATMUL_FLOOR.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(MATMUL_FLOOR.with(|c| c.replace(Some((rows, flops)))));
+    f()
+}
+
+/// [`with_matmul_floor`]'s on this thread, if a pass set one.
+pub(crate) fn matmul_floor() -> Option<(usize, f64)> {
+    MATMUL_FLOOR.with(std::cell::Cell::get)
+}
+
 /// Picks and initialises a backend for the detected platform and the user's preference. `Auto`
 /// tries each detected backend in order (Metal or CUDA, then Vulkan) and falls back to the CPU
 /// when none can start; a device asked for by name that is missing
