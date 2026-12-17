@@ -332,7 +332,7 @@ mod tests {
         let mut file = (head.len() as u64).to_le_bytes().to_vec();
         file.extend_from_slice(head.as_bytes());
         file.extend(data);
-        let dir = std::env::temp_dir().join(format!("oxinfer-usvg-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("usvg-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
         let files = ModelFiles::open(&dir, true).unwrap();

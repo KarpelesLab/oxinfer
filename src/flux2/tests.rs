@@ -4,7 +4,7 @@ use super::*;
 use crate::flux::sched::FlowMatchEuler;
 
 fn tmp(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("oxinfer-flux2-{tag}-{}", std::process::id()))
+    crate::testdir::path(&format!("flux2-{tag}"))
 }
 
 fn options() -> Options {

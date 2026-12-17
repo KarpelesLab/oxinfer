@@ -2108,7 +2108,7 @@ pub(crate) mod tests {
 
     /// A tiny random Depth Pro 2 (a 64-wide 4-block ViT) and focal estimator in a new folder.
     pub(crate) fn tiny(tag: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("oxinfer-dp-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("dp-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let (dim, dims, dd) = (64usize, [8usize, 8, 16, 16], 8usize);
         let cfg = serde_json::json!({

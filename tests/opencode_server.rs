@@ -43,7 +43,7 @@ const CONFIG: &str = r#"{
 
 #[test]
 fn opencode_endpoints() {
-    let base = std::env::temp_dir().join(format!("oxinfer-opencode-server-{}", std::process::id()));
+    let base = oxinfer::testdir::path("opencode-server");
     let _ = std::fs::remove_dir_all(&base);
     let xdg = base.join("xdg");
     std::fs::create_dir_all(&xdg).unwrap();

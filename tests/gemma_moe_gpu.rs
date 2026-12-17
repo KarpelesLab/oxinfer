@@ -64,7 +64,7 @@ fn tiny_gemma_moe() -> PathBuf {
 /// [`tiny_gemma_moe`] whose last `shared` layers read the caches of the last earlier layers of
 /// their kind (Gemma 4 E2B / E4B's KV sharing).
 fn tiny_gemma_moe_shared(shared: usize) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("oxinfer-tiny-gemma-moe-{}-{shared}", std::process::id()));
+    let dir = oxinfer::testdir::path(&format!("tiny-gemma-moe-{shared}"));
     std::fs::create_dir_all(&dir).unwrap();
     let (heads, kv, gkv, hd, ghd, inter) = (2usize, 1usize, 1usize, 256usize, 512usize, 256usize);
     let types = ["sliding_attention", "full_attention", "sliding_attention", "full_attention"];

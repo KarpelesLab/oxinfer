@@ -2383,7 +2383,7 @@ pub(crate) mod tests {
             file.extend_from_slice(head.as_bytes());
             file.extend(&packed);
             file.extend(&scale);
-            let dir = std::env::temp_dir().join(format!("oxinfer-kimi-mxfp4-{}-{case}", std::process::id()));
+            let dir = crate::testdir::path(&format!("kimi-mxfp4-{case}"));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("model.safetensors"), file).unwrap();
             let files = ModelFiles::open(&dir, true).unwrap();
@@ -2453,7 +2453,7 @@ pub(crate) mod tests {
         let mut file = (head.len() as u64).to_le_bytes().to_vec();
         file.extend_from_slice(head.as_bytes());
         file.extend(data);
-        let dir = std::env::temp_dir().join(format!("oxinfer-kimi-mxfp4-moe-{}", std::process::id()));
+        let dir = crate::testdir::path("kimi-mxfp4-moe");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
         let files = ModelFiles::open(&dir, true).unwrap();
@@ -2489,7 +2489,7 @@ pub(crate) mod tests {
     /// SiTU's second beta) changes the logits.
     #[test]
     fn tiny_model() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-kimi-test-{}", std::process::id()));
+        let dir = crate::testdir::path("kimi-test");
         tiny_checkpoint(&dir);
         let files = ModelFiles::open(&dir, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -2549,7 +2549,7 @@ pub(crate) mod tests {
     /// newest, and a position without a checkpoint is refused.
     #[test]
     fn checkpoint_cut_back_matches_fresh() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-kimi-cp-{}", std::process::id()));
+        let dir = crate::testdir::path("kimi-cp");
         tiny_checkpoint(&dir);
         let files = ModelFiles::open(&dir, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();

@@ -453,7 +453,7 @@ mod tests {
     /// run in one pass, in passes of a few tokens and token by token.
     #[test]
     fn tiny_model_matches_definition() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-minicpm5-test-{}", std::process::id()));
+        let dir = crate::testdir::path("minicpm5-test");
         tiny::write(&dir).unwrap();
         let files = ModelFiles::open(&dir, true).unwrap();
         let cfg = QwenConfig::load(&dir).unwrap();

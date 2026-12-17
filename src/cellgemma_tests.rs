@@ -5,7 +5,7 @@ use crate::engine::{Engine, EngineOptions, Flow};
 fn tiny_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("oxinfer-cellgemma-{}", std::process::id()));
+        let dir = crate::testdir::shared("cellgemma");
         let _ = std::fs::remove_dir_all(&dir);
         tiny::write_tiny(&dir, 1).unwrap();
         dir

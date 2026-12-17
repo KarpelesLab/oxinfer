@@ -48,7 +48,7 @@ fn a_request_takes_a_place_it_can_finish_its_reply_in() {
         std::env::set_var("OXINFER_INKLING_SESS_BUDGET", BUDGET);
         std::env::set_var("OXINFER_INKLING_SESS_MIN", "256");
     }
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-ink-room-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cuda-ink-room");
     let _ = std::fs::remove_dir_all(&dir);
     tiny::write_tiny_metal_wide(&dir, 6).unwrap();
     let mut o = EngineOptions::default();

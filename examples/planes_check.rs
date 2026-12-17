@@ -629,12 +629,9 @@ fn main() -> Result<()> {
     oxinfer::gpu::init(&oxinfer::platform::detect(), pref)?;
     oxinfer::pool::init(threads.unwrap_or_else(oxinfer::pool::default_threads));
     // `tiny:KIND`: a tiny random checkpoint of the library's own, written to a temporary folder.
-    let tiny = model.strip_prefix("tiny:").map(|k| {
-        (
-            k.to_string(),
-            std::env::temp_dir().join(format!("oxinfer-planes-{k}-{}", std::process::id())),
-        )
-    });
+    let tiny = model
+        .strip_prefix("tiny:")
+        .map(|k| (k.to_string(), oxinfer::testdir::path(&format!("planes-{k}"))));
     if let Some((kind, d)) = &tiny {
         match kind.as_str() {
             "inkling" => oxinfer::inkling::tiny::write_tiny_metal_wide(d, 7)?,

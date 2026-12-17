@@ -3022,7 +3022,7 @@ pub(crate) mod tests {
         let mut out = (json.len() as u64).to_le_bytes().to_vec();
         out.extend_from_slice(&json);
         out.extend_from_slice(&data);
-        let path = std::env::temp_dir().join(format!("oxinfer-vi-{tag}-{}.safetensors", std::process::id()));
+        let path = crate::testdir::path(&format!("vi-{tag}.safetensors"));
         std::fs::write(&path, out).unwrap();
         path
     }

@@ -714,7 +714,7 @@ mod tests {
     /// unsuffixed copy) is not.
     #[test]
     fn sibling_heads_by_output_size() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-embed-heads-{}", std::process::id()));
+        let dir = crate::testdir::path("embed-heads");
         let _ = std::fs::remove_dir_all(&dir);
         let module = |name: &str, n_in: usize, n_out: usize, weights: bool| {
             let d = dir.join(name);

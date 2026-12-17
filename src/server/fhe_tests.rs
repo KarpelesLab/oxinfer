@@ -12,7 +12,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("oxinfer-fhe-test-{}-{tag}", std::process::id()));
+        let dir = crate::testdir::path(&format!("fhe-test-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         Self(dir)
     }

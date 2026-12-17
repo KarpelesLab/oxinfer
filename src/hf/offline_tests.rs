@@ -99,7 +99,7 @@ fn cfg_of(at: SocketAddr) -> Cfg {
 
 /// A new cache folder for one test, and the folder of `repo` in it.
 fn cache(test: &str, repo: &str) -> (PathBuf, PathBuf) {
-    let root = std::env::temp_dir().join(format!("oxinfer-hf-{test}-{}", std::process::id()));
+    let root = crate::testdir::path(&format!("hf-{test}"));
     let _ = std::fs::remove_dir_all(&root);
     let dir = root.join(repo.replace('/', "--"));
     std::fs::create_dir_all(&dir).unwrap();
@@ -121,7 +121,7 @@ fn renamed_repository_draft_is_told_by_its_header() {
     use crate::deepseek4::tiny;
     use crate::dspark::{Decodes, Fetch};
     const ON_CPU: Fetch = Fetch::DefaultOn(Decodes::CPU);
-    let made = std::env::temp_dir().join(format!("oxinfer-hf-head-made-{}.gguf", std::process::id()));
+    let made = crate::testdir::path("hf-head-made.gguf");
     let cfg = crate::config::DeepSeek4Config::from_json(tiny::v41_json(serde_json::json!({}))).unwrap();
     tiny::write_draft(&made, &cfg, 3, 5).unwrap();
     let ds4 = std::fs::read(&made).unwrap();

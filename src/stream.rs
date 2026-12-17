@@ -2255,7 +2255,7 @@ mod tests {
     fn streamed_forks_keep_reader_until_last_session_drops() {
         use crate::engine::{Engine, EngineOptions, Flow};
 
-        let dir = std::env::temp_dir().join(format!("oxinfer-stream-fork-{}", std::process::id()));
+        let dir = crate::testdir::path("stream-fork");
         crate::qwen::tiny::write_dense(&dir, false).unwrap();
         let mut opts = EngineOptions::default();
         opts.set("device", "cpu").unwrap();
@@ -2306,7 +2306,7 @@ mod tests {
     fn streams_units_of_a_mapped_file() {
         const N: usize = 4;
         const SZ: usize = 1 << 20;
-        let dir = std::env::temp_dir().join(format!("oxinfer-stream-test-{}", std::process::id()));
+        let dir = crate::testdir::path("stream-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("model.safetensors");
         let mut head = String::from("{");
@@ -2507,7 +2507,7 @@ mod tests {
     fn streams_parts_on_demand() {
         const N: usize = 5;
         const SZ: usize = 256 << 10;
-        let dir = std::env::temp_dir().join(format!("oxinfer-stream-parts-{}", std::process::id()));
+        let dir = crate::testdir::path("stream-parts");
         std::fs::create_dir_all(&dir).unwrap();
         let mut head = String::from("{");
         for i in 0..N {
@@ -2591,7 +2591,7 @@ mod tests {
     fn warm_start_keeps_cached_parts() {
         const N: usize = 4;
         const SZ: usize = 256 << 10;
-        let dir = std::env::temp_dir().join(format!("oxinfer-stream-warm-{}", std::process::id()));
+        let dir = crate::testdir::path("stream-warm");
         std::fs::create_dir_all(&dir).unwrap();
         let mut head = String::from("{");
         for i in 0..N {

@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn auto_update_checks_once_per_interval_and_probes_the_directory() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-auto-update-{}", std::process::id()));
+        let dir = crate::testdir::path("auto-update");
         std::fs::create_dir_all(&dir).unwrap();
         // A fresh stamp: no request is made.
         std::fs::write(dir.join("update-check"), b"v0").unwrap();
@@ -495,7 +495,7 @@ mod tests {
         assert!(fallback(&latest, vec![], "8.0.0").is_none());
 
         // Through a feed: an array, newest first; and a lone release without a binary stays.
-        let dir = std::env::temp_dir().join(format!("oxinfer-update-feed-{}", std::process::id()));
+        let dir = crate::testdir::path("update-feed");
         std::fs::create_dir_all(&dir).unwrap();
         let feed = dir.join("releases.json");
         // Tags far above any real version, so the fallback is not older than this binary.
@@ -546,7 +546,7 @@ mod tests {
         let other = compcol::vec::compress_to_vec::<compcol::gzip::Gzip>(&tar("./README.md", b"x")).unwrap();
         assert!(unpack("oxinfer-v1-linux-x86_64.tar.gz", other).is_err());
 
-        let dir = std::env::temp_dir().join(format!("oxinfer-update-test-{}", std::process::id()));
+        let dir = crate::testdir::path("update-test");
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("oxinfer");
         std::fs::write(&exe, b"old").unwrap();

@@ -54,7 +54,7 @@ fn deepseek41_tiny_dspark_on_the_gpu() {
         "moe_intermediate_size": 64, "index_n_heads": 32, "index_head_dim": 128,
         "engram_head_dim": 16, "sliding_window": 4,
     });
-    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-dspark-metal-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("ds41-dspark-metal");
     let cfg = oxinfer::deepseek4::tiny::write_v41(&dir, over).unwrap();
     let path = dir.join("Tiny-DSpark.gguf");
     oxinfer::deepseek4::tiny::write_draft(&path, &cfg, 3, 5).unwrap();
@@ -168,7 +168,7 @@ fn deepseek41_tiny_concurrent_sessions_on_the_gpu() {
         "moe_intermediate_size": 64, "index_n_heads": 32, "index_head_dim": 128,
         "engram_head_dim": 16, "sliding_window": 4,
     });
-    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-batch-metal-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("ds41-batch-metal");
     let cfg = oxinfer::deepseek4::tiny::write_v41(&dir, over).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
     std::fs::remove_dir_all(&dir).ok();

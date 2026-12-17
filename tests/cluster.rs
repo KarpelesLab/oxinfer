@@ -181,7 +181,7 @@ fn ids(v: &Value) -> Vec<String> {
 }
 
 fn tiny_chat(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("oxinfer-cluster-{tag}-{}", std::process::id()));
+    let dir = oxinfer::testdir::path(&format!("cluster-{tag}"));
     oxinfer::inkling::tiny::write_tiny(&dir, 5).unwrap();
     dir
 }
@@ -425,7 +425,7 @@ fn peers_need_the_key() {
 /// last as long as they are given steps.
 #[test]
 fn balancing_and_cancel() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-cluster-sd3-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cluster-sd3");
     oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
     let m = dir.display();
     let mut b = node(&format!("api_key=link; local_admin=0; model=sd3={m},device=cpu"));
@@ -552,7 +552,7 @@ fn balancing_and_cancel() {
 /// front does not count: what a request it has dropped is to it.
 #[test]
 fn a_request_ended_here_is_not_another_servers() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-cluster-sd3-ended-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cluster-sd3-ended");
     oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
     let m = dir.display();
     let b = node(&format!("api_key=link; local_admin=0; model=sd3={m},device=cpu"));
@@ -627,7 +627,7 @@ fn a_request_ended_here_is_not_another_servers() {
 fn models_on_request_and_profiles() {
     // A repo in the cache both machines read (its weights are not real: loading it fails, on
     // the machine that was chosen).
-    let base = std::env::temp_dir().join(format!("oxinfer-cluster-auto-{}", std::process::id()));
+    let base = oxinfer::testdir::path("cluster-auto");
     let _ = std::fs::remove_dir_all(&base);
     let m = base.join("hub/org--model");
     std::fs::create_dir_all(&m).unwrap();

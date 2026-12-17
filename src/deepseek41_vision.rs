@@ -758,9 +758,7 @@ mod tests {
     #[test]
     fn tiny_tower_matches_the_reference() {
         let dump = std::env::var_os("OXINFER_DS41_VISION_DUMP").map(std::path::PathBuf::from);
-        let dir = dump
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("oxinfer-ds41-vision-ref-{}", std::process::id())));
+        let dir = dump.clone().unwrap_or_else(|| crate::testdir::path("ds41-vision-ref"));
         // The vocabulary the reference values were made with (the weights are drawn in order, so
         // the embedding's size moves the tower's): 264, before the tiny tokenizer's marked tokens.
         let over = serde_json::json!({"vocab_size": 264, "engram_token_map": (0..264).map(|i| i % 20).collect::<Vec<i32>>()});
@@ -841,7 +839,7 @@ mod tests {
     #[test]
     fn tiny_tower_layout_and_mmproj() {
         use crate::pixtral::Mmproj;
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-vision-mmproj-{}", std::process::id()));
+        let dir = crate::testdir::path("ds41-vision-mmproj");
         let c = crate::deepseek4::tiny::write_chat_vision(&dir, serde_json::json!({})).unwrap();
         let th = c.hidden_size;
         let (vc, id, side) = load_with(&dir, &Mmproj::Auto).unwrap().unwrap();

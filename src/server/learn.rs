@@ -870,7 +870,7 @@ mod tests {
     /// The logs are appended to and read back by a server started later.
     #[test]
     fn logs_and_index() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-learn-unit-{}", std::process::id()));
+        let dir = crate::testdir::path("learn-unit");
         let _ = std::fs::remove_dir_all(&dir);
         let learn = Learn::new(Some(dir.clone()));
         let ep = |id: &'static str, time: u64, profile: &'static str| Episode {
@@ -935,7 +935,7 @@ mod tests {
         for bad in [None, Some(""), Some("a b"), Some("é"), Some(&*"x".repeat(129))] {
             assert_eq!(session_name(bad), None, "{bad:?}");
         }
-        let dir = std::env::temp_dir().join(format!("oxinfer-learn-sessions-{}", std::process::id()));
+        let dir = crate::testdir::path("learn-sessions");
         let _ = std::fs::remove_dir_all(&dir);
         let learn = Learn::new(Some(dir.clone()));
         let ep = |id: &'static str, time: u64, session: Option<&'static str>| Episode {

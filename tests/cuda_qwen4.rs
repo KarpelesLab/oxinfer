@@ -43,7 +43,7 @@ fn qwen4_decodes_on_the_device() {
         eprintln!("no CUDA device: skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-qwen4-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cuda-qwen4");
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
@@ -70,7 +70,7 @@ fn qwen4_decodes_on_the_device() {
 
     // Looped: Gated DeltaNet, Gated DeltaNet, QSA, Gated DeltaNet, QSA, Gated DeltaNet; layers 2
     // to 4 three times, mixers before 2 and 4.
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-qwen4-loop-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cuda-qwen4-loop");
     let (g, a) = ("linear_attention", "full_attention");
     oxinfer::qwen::tiny::write_qwen4_layers(&dir, false, &[g, g, a, g, a, g]).unwrap();
     let ck = dir.join("loop").join(oxinfer::qwen4_loop::CKPT);
@@ -267,7 +267,7 @@ fn qwen4_multi_token_passes_give_one_token_steps_logits() {
         eprintln!("no CUDA device: skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-qwen4-mt-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cuda-qwen4-mt");
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
     let prompt: Vec<u32> = (0..37u32).map(|i| (i * 37 + 5) % 256).collect();
@@ -513,7 +513,7 @@ fn qwen4_batched_rows_match_one_token_steps() {
         ("base", oxinfer::qwen::tiny::QWEN4_LAYERS.to_vec(), false),
         ("looped", vec![g, g, a, g, a, g], true),
     ] {
-        let dir = std::env::temp_dir().join(format!("oxinfer-cuda-qwen4-rows-{what}-{}", std::process::id()));
+        let dir = oxinfer::testdir::path(&format!("cuda-qwen4-rows-{what}"));
         oxinfer::qwen::tiny::write_qwen4_layers(&dir, false, &layers).unwrap();
         let ck = dir.join("loop").join(oxinfer::qwen4_loop::CKPT);
         if looped {

@@ -44,7 +44,7 @@ fn inkling_tiny_drafter_beside_the_device_target() {
         eprintln!("no CUDA device: skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-ink-draft-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cuda-ink-draft");
     let _ = std::fs::remove_dir_all(&dir);
     tiny::write_tiny_metal(&dir, 4).unwrap();
     // (One layer attending to every position, as the release's; the others to a window.)

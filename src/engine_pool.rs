@@ -1049,7 +1049,7 @@ mod tests {
     /// reply it would have got from the cache in memory.
     #[test]
     fn idle_sessions_over_the_budget_let_go_of_their_caches() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-evict-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-evict");
         let cache = dir.join("pc");
         crate::inkling::tiny::write_tiny(&dir, 3).unwrap();
         let mut plain = EngineOptions::default();
@@ -1115,7 +1115,7 @@ mod tests {
     /// server's tests lost their cache, or a snapshot, once in a few hundred requests.)
     #[test]
     fn a_session_held_without_a_request_is_waited_for() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-tended-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-tended");
         crate::qwen::tiny::write_dense(&dir, false).unwrap();
         let mut opts = EngineOptions::default();
         opts.set("device", "cpu").unwrap();
@@ -1175,7 +1175,7 @@ mod tests {
 
     #[test]
     fn cancelling_a_released_session_does_not_cancel_its_next_request() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-stop-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-stop");
         crate::qwen::tiny::write_dense(&dir, false).unwrap();
         let mut opts = EngineOptions::default();
         opts.set("device", "cpu").unwrap();
@@ -1209,7 +1209,7 @@ mod tests {
     /// other kernels.)
     #[test]
     fn a_reply_does_not_depend_on_the_other_requests() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-beside-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-beside");
         crate::qwen::tiny::write_dense(&dir, false).unwrap();
         let mut opts = EngineOptions::default();
         opts.set("device", "cpu").unwrap();
@@ -1258,7 +1258,7 @@ mod tests {
 
     #[test]
     fn simultaneous_releases_trim_the_pool_and_preserve_the_newest_cache() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-budget-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-budget");
         crate::qwen::tiny::write_dense(&dir, false).unwrap();
         let mut opts = EngineOptions::default();
         opts.set("device", "cpu").unwrap();
@@ -1302,7 +1302,7 @@ mod tests {
 
     #[test]
     fn runtime_lora_strength_requires_the_only_session() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-fork-gain-{}", std::process::id()));
+        let dir = crate::testdir::path("fork-gain");
         let model = dir.join("model");
         let ad = dir.join("adapter");
         crate::qwen::tiny::write(&model, false, false).unwrap();
@@ -1341,7 +1341,7 @@ mod tests {
 
     #[test]
     fn named_adapters_require_all_model_sessions_to_be_in_the_pool() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-owners-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-owners");
         let ad = dir.join("adapter");
         crate::qwen::tiny::write(&dir, false, false).unwrap();
         crate::qwen::tiny::write_adapter(&ad, 11, 0.6).unwrap();
@@ -1369,7 +1369,7 @@ mod tests {
 
     #[test]
     fn snapshot_keys_track_replaced_lora_weights_even_with_the_same_version() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-snapshot-lora-{}", std::process::id()));
+        let dir = crate::testdir::path("snapshot-lora");
         let ad = dir.join("adapter");
         crate::qwen::tiny::write(&dir, false, false).unwrap();
         let mut plain = EngineOptions::default();
@@ -1406,7 +1406,7 @@ mod tests {
     /// on the same weights; replaced and detached without a reload.
     #[test]
     fn adapters_attach_to_a_loaded_model_and_switch_per_request() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-adapters-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-adapters");
         let _ = std::fs::remove_dir_all(&dir);
         let (model, ad1, ad2) = (dir.join("model"), dir.join("a1"), dir.join("a2"));
         crate::qwen::tiny::write(&model, false, false).unwrap();
@@ -1476,7 +1476,7 @@ mod tests {
     /// model loaded with `lora=` and of the base model; replaced and detached without a reload.
     #[test]
     fn inkling_adapters_attach_to_a_loaded_model_and_switch_per_request() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-ink-adapters-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-ink-adapters");
         let _ = std::fs::remove_dir_all(&dir);
         let (model, ad1, ad2) = (dir.join("model"), dir.join("a1"), dir.join("a2"));
         crate::inkling::tiny::write_tiny(&model, 3).unwrap();
@@ -1537,7 +1537,7 @@ mod tests {
     /// loaded with `lora=` or with none, decoded without drafts.
     #[test]
     fn inkling_adapters_attach_while_the_mtp_head_drafts() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-ink-mtp-adapters-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-ink-mtp-adapters");
         let _ = std::fs::remove_dir_all(&dir);
         let (model, ad1, ad2) = (dir.join("model"), dir.join("a1"), dir.join("a2"));
         crate::inkling::tiny::write_tiny(&model, 3).unwrap();
@@ -1599,7 +1599,7 @@ mod tests {
     /// Requests with different adapters do not overlap: one waits for the other to end.
     #[test]
     fn requests_with_different_adapters_take_turns() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-gate-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-gate");
         let _ = std::fs::remove_dir_all(&dir);
         crate::qwen::tiny::write(&dir.join("model"), false, false).unwrap();
         crate::qwen::tiny::write_adapter(&dir.join("a"), 11, 0.6).unwrap();
@@ -1641,7 +1641,7 @@ mod tests {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         use std::time::{Duration, Instant};
 
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-wait-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-wait");
         crate::inkling::tiny::write_tiny(&dir, 3).unwrap();
         let mut o = EngineOptions::default();
         o.set("device", "cpu").unwrap();
@@ -1686,7 +1686,7 @@ mod tests {
     fn concurrent_pool_waiters_switch_in_queue_order() {
         use std::time::Duration;
 
-        let dir = std::env::temp_dir().join(format!("oxinfer-pool-order-{}", std::process::id()));
+        let dir = crate::testdir::path("pool-order");
         crate::inkling::tiny::write_tiny(&dir, 3).unwrap();
         let mut o = EngineOptions::default();
         o.set("device", "cpu").unwrap();

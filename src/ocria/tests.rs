@@ -6,7 +6,7 @@ use crate::onnx::build::{A, model, node, tensor};
 /// Latin and upright, a Latin recognizer whose 32 x 4 stride-4 conv reads "x" on dark columns and
 /// the blank on light ones (charset `["x", "y"]`).
 pub(crate) fn tiny(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("oxinfer-ocria-{}-{name}", std::process::id()));
+    let dir = crate::testdir::path(&format!("ocria-{name}"));
     std::fs::create_dir_all(&dir).unwrap();
     let k = 12.0f32;
     let det = model(

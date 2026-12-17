@@ -6322,7 +6322,7 @@ mod tests {
 
     #[test]
     fn trained_context_reads_the_config_keys() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-trained-ctx-{}", std::process::id()));
+        let dir = crate::testdir::path("trained-ctx");
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("config.json");
         for (json, want) in [
@@ -6342,7 +6342,7 @@ mod tests {
     /// (Qwen3.5-4B-Base: `<think>`, `</think>`): the loaded tokenizer has them.
     #[test]
     fn tokenizer_takes_the_config_tokens() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-config-tokens-{}", std::process::id()));
+        let dir = crate::testdir::path("config-tokens");
         std::fs::create_dir_all(&dir).unwrap();
         let file = r#"{
             "added_tokens": [{"id": 4, "content": "<|end|>", "special": true, "normalized": false}],
@@ -6487,7 +6487,7 @@ mod tests {
     }
 
     fn tiny_inkling(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ink-engine-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("ink-engine-{tag}"));
         crate::inkling::tiny::write_tiny(&dir, 3).unwrap();
         dir
     }
@@ -6588,7 +6588,7 @@ mod tests {
         };
         let day = |t: i64| crate::tools::local_at(t).0[..10].to_string();
         assert_ne!(day(noon), day(noon + 86400));
-        let qwen = std::env::temp_dir().join(format!("oxinfer-default-system-qwen-{}", std::process::id()));
+        let qwen = crate::testdir::path("default-system-qwen");
         crate::qwen::tiny::write(&qwen, false, false).unwrap();
         for (name, dir) in [("inkling", tiny_inkling("default-system")), ("qwen", qwen)] {
             let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
@@ -6682,9 +6682,9 @@ mod tests {
     #[cfg(feature = "media")]
     #[test]
     fn inkling_chat_reuses_the_cache_past_images() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ink-engine-vision-{}", std::process::id()));
+        let dir = crate::testdir::path("ink-engine-vision");
         crate::inkling::tiny::write_tiny_vision(&dir, 3).unwrap();
-        let cache = std::env::temp_dir().join(format!("oxinfer-ink-pc-vision-{}", std::process::id()));
+        let cache = crate::testdir::path("ink-pc-vision");
         let _ = std::fs::remove_dir_all(&cache);
         let pics: Vec<PathBuf> = (0..3u8)
             .map(|i| {
@@ -6776,7 +6776,7 @@ mod tests {
     #[test]
     fn inkling_prompt_cache_restores() {
         let dir = tiny_inkling("pcache");
-        let cache = std::env::temp_dir().join(format!("oxinfer-ink-pc-{}", std::process::id()));
+        let cache = crate::testdir::path("ink-pc");
         let _ = std::fs::remove_dir_all(&cache);
         let mut o = cpu_options();
         o.set("prompt_cache", cache.to_str().unwrap()).unwrap();
@@ -6803,7 +6803,7 @@ mod tests {
     }
 
     fn tiny_deepseek(tag: &str, v41: bool) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-engine-{tag}-{v41}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("ds4-engine-{tag}-{v41}"));
         crate::deepseek4::tiny::write_chat(&dir, v41, serde_json::json!({})).unwrap();
         dir
     }
@@ -6819,9 +6819,9 @@ mod tests {
     #[test]
     fn deepseek41_chat_with_images() {
         use crate::deepseek41_vision::IMAGE_PLACEHOLDER;
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-engine-vision-{}", std::process::id()));
+        let dir = crate::testdir::path("ds41-engine-vision");
         crate::deepseek4::tiny::write_chat_vision(&dir, serde_json::json!({})).unwrap();
-        let cache = std::env::temp_dir().join(format!("oxinfer-ds41-pc-vision-{}", std::process::id()));
+        let cache = crate::testdir::path("ds41-pc-vision");
         let _ = std::fs::remove_dir_all(&cache);
         // 24 x 16 pixels: 12 x 8 patches of 2, 4 x 3 cells, 3 * (4 + 1) + 2 = 17 positions.
         let pics: Vec<PathBuf> = (0..3u8)
@@ -6987,7 +6987,7 @@ mod tests {
     #[test]
     fn deepseek41_gguf_with_mmproj_takes_images() {
         use crate::deepseek4::tiny;
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-engine-gguf-{}", std::process::id()));
+        let dir = crate::testdir::path("ds41-engine-gguf");
         let (ckpt, gguf) = (dir.join("ckpt"), dir.join("gguf"));
         tiny::write_chat_vision(&ckpt, serde_json::json!({})).unwrap();
         // The checkpoint's stop token as the GGUF's header gives it (without one a checkpoint
@@ -7210,7 +7210,7 @@ mod tests {
     fn deepseek41_tool_results_with_images() {
         use crate::deepseek41_vision::IMAGE_PLACEHOLDER;
         use crate::tools::ToolCall;
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-engine-toolimg-{}", std::process::id()));
+        let dir = crate::testdir::path("ds41-engine-toolimg");
         crate::deepseek4::tiny::write_chat_vision(&dir, serde_json::json!({})).unwrap();
         let pic = dir.join("pic.bmp");
         bmp(&pic, 24, 16, 9);
@@ -7295,7 +7295,7 @@ mod tests {
         let (bos, eos) = ("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>");
         let (user, assistant) = ("<｜User｜>", "<｜Assistant｜>");
         for v41 in [false, true] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-ds4-engine-session-{v41}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("ds4-engine-session-{v41}"));
             crate::deepseek4::tiny::write_chat_tasks(&dir, v41, false, serde_json::json!({})).unwrap();
             let load = |think: bool| {
                 let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
@@ -7481,7 +7481,7 @@ mod tests {
     fn deepseek_appended_turns_carry_reminder_and_task() {
         let (eos, user, assistant) = ("<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>");
         for v41 in [false, true] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-ds4-engine-appended-{v41}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("ds4-engine-appended-{v41}"));
             crate::deepseek4::tiny::write_chat_tasks(&dir, v41, false, serde_json::json!({})).unwrap();
             let load = || {
                 let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
@@ -7724,7 +7724,7 @@ mod tests {
     fn deepseek_prompt_cache_restores() {
         for v41 in [false, true] {
             let dir = tiny_deepseek("pcache", v41);
-            let cache = std::env::temp_dir().join(format!("oxinfer-ds4-pc-{v41}-{}", std::process::id()));
+            let cache = crate::testdir::path(&format!("ds4-pc-{v41}"));
             let _ = std::fs::remove_dir_all(&cache);
             let mut o = cpu_options();
             o.set("prompt_cache", cache.to_str().unwrap()).unwrap();
@@ -7770,15 +7770,15 @@ mod tests {
     fn draft_cases(tag: &str) -> Vec<DraftCase> {
         let ink = tiny_inkling(&format!("d{tag}"));
         crate::inkling::tiny::write_tiny_mtp(&ink, 9, &[0, 2]).unwrap();
-        let ds = std::env::temp_dir().join(format!("oxinfer-ds4-engine-d{tag}-{}", std::process::id()));
+        let ds = crate::testdir::path(&format!("ds4-engine-d{tag}"));
         let cfg = crate::deepseek4::tiny::write_chat(&ds, false, serde_json::json!({})).unwrap();
         let draft = ds.join("dspark-draft.gguf");
         crate::deepseek4::tiny::write_draft(&draft, &cfg, 7, 5).unwrap();
-        let ds41 = std::env::temp_dir().join(format!("oxinfer-ds41-engine-d{tag}-{}", std::process::id()));
+        let ds41 = crate::testdir::path(&format!("ds41-engine-d{tag}"));
         let cfg = crate::deepseek4::tiny::write_chat(&ds41, true, serde_json::json!({})).unwrap();
         let draft41 = ds41.join("dspark-draft.gguf");
         crate::deepseek4::tiny::write_draft(&draft41, &cfg, 7, 5).unwrap();
-        let q = std::env::temp_dir().join(format!("oxinfer-q35-engine-d{tag}-{}", std::process::id()));
+        let q = crate::testdir::path(&format!("q35-engine-d{tag}"));
         crate::qwen::tiny::write(&q, false, false).unwrap();
         let qdraft = q.join("dspark-draft");
         crate::qwen::tiny::write_draft(&qdraft, 11).unwrap();
@@ -7856,7 +7856,7 @@ mod tests {
     #[test]
     fn drafts_keep_a_seeds_tokens() {
         let mut cases = draft_cases("seed");
-        let qm = std::env::temp_dir().join(format!("oxinfer-q35-engine-mtp-seed-{}", std::process::id()));
+        let qm = crate::testdir::path("q35-engine-mtp-seed");
         crate::qwen::tiny::write(&qm, false, true).unwrap();
         cases.push(("Qwen3.5 MTP", qm, vec![("mtp", "on".into())]));
         // (Top-k and top-p cuts; the whole vocabulary with a repetition penalty.)
@@ -7920,7 +7920,7 @@ mod tests {
 
     #[test]
     fn snapshot_keys_track_loaded_weights_config_and_cache_precision() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-snapshot-identity-{}", std::process::id()));
+        let dir = crate::testdir::path("snapshot-identity");
         let _ = std::fs::remove_dir_all(&dir);
         crate::qwen::tiny::write_dense(&dir, false).unwrap();
         let mut opts = cpu_options();
@@ -7974,7 +7974,7 @@ mod tests {
 
     #[test]
     fn snapshot_keys_track_draft_replacements_and_options() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-snapshot-draft-{}", std::process::id()));
+        let dir = crate::testdir::path("snapshot-draft");
         let draft = dir.join("dspark-draft");
         crate::qwen::tiny::write(&dir, false, false).unwrap();
         crate::qwen::tiny::write_draft(&draft, 11).unwrap();
@@ -8020,7 +8020,7 @@ mod tests {
     /// the same each way.
     #[test]
     fn deepseek41_default_draft_follows_the_part_cache() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-gate-{}", std::process::id()));
+        let dir = crate::testdir::path("ds41-gate");
         let cfg = crate::deepseek4::tiny::write_chat(&dir, true, serde_json::json!({})).unwrap();
         crate::deepseek4::tiny::write_draft(&dir.join("dspark-tiny.gguf"), &cfg, 7, 5).unwrap();
         // (GPU decoding: the hook's answer or the model's own; the experts' bytes and those the
@@ -8088,7 +8088,7 @@ mod tests {
     #[test]
     fn deepseek41_draft_beside_the_model() {
         for file in ["Tiny-V4.1-DSpark.gguf", "dspark-tiny.gguf"] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-ds41-beside-{}-{}", file.len(), std::process::id()));
+            let dir = crate::testdir::path(&format!("ds41-beside-{}", file.len()));
             let cfg = crate::deepseek4::tiny::write_chat(&dir, true, serde_json::json!({})).unwrap();
             crate::deepseek4::tiny::write_draft(&dir.join(file), &cfg, 7, 5).unwrap();
             let run = |draft: Option<&str>| {
@@ -8153,7 +8153,7 @@ mod tests {
     #[test]
     fn unusable_default_ds4_drafts_decode_plainly() {
         for v41 in [false, true] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-ds4-baddraft-{v41}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("ds4-baddraft-{v41}"));
             let cfg = crate::deepseek4::tiny::write_chat(&dir, v41, serde_json::json!({})).unwrap();
             let run = |draft: Option<&str>| -> Result<Reply> {
                 let mut o = cpu_options();
@@ -8196,7 +8196,7 @@ mod tests {
     /// unless named.
     #[test]
     fn unusable_default_known_draft_decodes_plainly() {
-        let root = std::env::temp_dir().join(format!("oxinfer-q-baddraft-{}", std::process::id()));
+        let root = crate::testdir::path("q-baddraft");
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("Qwen3-4B");
         crate::qwen::tiny::write(&dir, false, false).unwrap();
@@ -8242,7 +8242,7 @@ mod tests {
     /// target does not have.
     #[test]
     fn unusable_default_mla_draft_is_left() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-mla-baddraft-{}", std::process::id()));
+        let dir = crate::testdir::path("mla-baddraft");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let draft = dir.join("dspark-Mistral-Large-4-stub-Q8_0.gguf");
@@ -8299,7 +8299,7 @@ mod tests {
     #[test]
     fn drafts_prompt_cache_restores() {
         for (name, dir, mut with) in draft_cases("pcache") {
-            let cache = std::env::temp_dir().join(format!("oxinfer-draft-pc-{}-{}", name.len(), std::process::id()));
+            let cache = crate::testdir::path(&format!("draft-pc-{}", name.len()));
             let _ = std::fs::remove_dir_all(&cache);
             with.push(("prompt_cache", cache.display().to_string()));
             with.push(("prompt_cache_min_tokens", "8".into()));
@@ -8342,7 +8342,7 @@ mod tests {
     fn interventions_do_not_reuse_or_publish_unedited_snapshots() {
         use crate::intervene::Spec;
 
-        let dir = std::env::temp_dir().join(format!("oxinfer-hook-cache-{}", std::process::id()));
+        let dir = crate::testdir::path("hook-cache");
         crate::qwen::tiny::write_dense(&dir, false).unwrap();
         let cache = dir.join("cache");
         let session = dir.join("saved.oxsnap");
@@ -8399,7 +8399,7 @@ mod tests {
     fn recurrent_chat_calibrates_on_the_full_prompt() {
         use crate::intervene::Spec;
 
-        let dir = std::env::temp_dir().join(format!("oxinfer-hook-calibrate-{}", std::process::id()));
+        let dir = crate::testdir::path("hook-calibrate");
         crate::qwen::tiny::write(&dir, false, false).unwrap();
         let mut opts = cpu_options();
         opts.prompt_cache = Some(dir.join("cache"));
@@ -8426,7 +8426,7 @@ mod tests {
     #[test]
     fn complete_cached_reuses_the_raw_prompt_without_a_chat_template() {
         for recurrent in [false, true] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-raw-cache-{recurrent}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("raw-cache-{recurrent}"));
             if recurrent {
                 crate::qwen::tiny::write(&dir, false, false).unwrap();
             } else {
@@ -8460,7 +8460,7 @@ mod tests {
 
     #[test]
     fn complete_ids_preserves_prompt_and_pending_token() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-complete-ids-{}", std::process::id()));
+        let dir = crate::testdir::path("complete-ids");
         crate::qwen::tiny::write_dense(&dir, false).unwrap();
         let mut e = Engine::load(dir.to_str().unwrap(), &cpu_options()).unwrap();
         e.config_mut().max_tokens = 1;
@@ -8483,7 +8483,7 @@ mod tests {
     #[test]
     fn qwen35_chat_reuses_the_previous_prompt() {
         for (moe, mtp) in [(false, false), (true, false), (false, true), (true, true)] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-q35-engine-{moe}-{mtp}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("q35-engine-{moe}-{mtp}"));
             crate::qwen::tiny::write(&dir, moe, mtp).unwrap();
             let tag = format!("moe {moe}, mtp {mtp}");
             let mut o = cpu_options();
@@ -8574,7 +8574,7 @@ mod tests {
             "qwen4-loop",
         ];
         for name in names {
-            let dir = std::env::temp_dir().join(format!("oxinfer-reuse-{name}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("reuse-{name}"));
             let adapter = dir.join("loop").join(crate::qwen4_loop::CKPT);
             write_reuse_model(name, &dir);
             let checkpointed = matches!(name, "qwen35" | "kimi" | "raon" | "nemotron") || name.starts_with("qwen4");
@@ -8798,7 +8798,7 @@ mod tests {
             serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}),
         );
         for name in ["qwen3", "llama", "qwen35", "ripple", "mistral", "kimi", "raon", "nemotron"] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-reuse-send-{name}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("reuse-send-{name}"));
             write_reuse_model(name, &dir);
             let load = |reuse: &str| {
                 let mut o = cpu_options();
@@ -8909,7 +8909,7 @@ mod tests {
     #[test]
     fn a_reply_does_not_depend_on_the_snapshot_it_starts_from() {
         for name in ["qwen3", "qwen35"] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-reuse-pc-{name}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("reuse-pc-{name}"));
             match name {
                 "qwen35" => crate::qwen::tiny::write(&dir, false, false).unwrap(),
                 _ => crate::qwen::tiny::write_dense(&dir, false).unwrap(),
@@ -8980,7 +8980,7 @@ mod tests {
     #[test]
     fn a_raw_prompt_that_grows_keeps_its_chunks() {
         for name in ["qwen3", "llama", "qwen35", "mistral", "kimi", "raon", "nemotron"] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-reuse-raw-{name}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("reuse-raw-{name}"));
             write_reuse_model(name, &dir);
             let checkpointed = matches!(name, "qwen35" | "kimi" | "raon" | "nemotron");
             let load = || {
@@ -9049,7 +9049,7 @@ mod tests {
     /// without a cache; an engine with the same chunk keeps it.
     #[test]
     fn a_snapshot_read_in_other_passes_is_not_kept() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-reuse-chunks-{}", std::process::id()));
+        let dir = crate::testdir::path("reuse-chunks");
         crate::qwen::tiny::write_dense(&dir, false).unwrap();
         let cache = dir.join("cache");
         let load = |chunk: &str, cached: bool| {
@@ -9091,7 +9091,7 @@ mod tests {
     /// give the same reply.
     #[test]
     fn a_next_turn_does_not_render_the_turns_before() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-reuse-keys-{}", std::process::id()));
+        let dir = crate::testdir::path("reuse-keys");
         crate::qwen::tiny::write_dense(&dir, false).unwrap();
         let load = || {
             let mut o = cpu_options();

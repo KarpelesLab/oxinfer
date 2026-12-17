@@ -300,7 +300,7 @@ mod tests {
             ("token_embd.weight.lora_b", vec![2, 3], seq(6, 0.2)),
             ("blk.0.ffn_norm.weight", vec![3], seq(3, 1.0)),
         ];
-        let dir = std::env::temp_dir().join(format!("oxinfer-lora-gguf-{}", std::process::id()));
+        let dir = crate::testdir::path("lora-gguf");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("adapter.gguf");
         std::fs::write(&path, gguf_file(&meta, &tensors)).unwrap();

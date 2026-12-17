@@ -2268,7 +2268,7 @@ mod tests {
             "<think>",
             "</think>",
         ];
-        let dir = std::env::temp_dir().join(format!("oxinfer-glm5-engine-{}", std::process::id()));
+        let dir = crate::testdir::path("glm5-engine");
         tiny_checkpoint_vocab(&dir, true, 4, 256 + special.len());
         let tok = crate::inkling::tiny::byte_tokenizer(&special, 256);
         std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
@@ -2333,7 +2333,7 @@ mod tests {
         const KEY: &str = "link-key";
         let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
         for flash in [true, false] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-glm5-split-{}-{flash}", std::process::id()));
+            let dir = crate::testdir::path(&format!("glm5-split-{flash}"));
             let cfg = tiny_checkpoint(&dir, flash, 4);
             let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
             let whole: &'static Glm5Model = Box::leak(Box::new(Glm5Model::load(cfg.clone(), files, Quant::Bf16).unwrap()));
@@ -2455,7 +2455,7 @@ mod tests {
         use std::sync::Arc;
         for flash in [true, false] {
             let load = |topk: usize| {
-                let dir = std::env::temp_dir().join(format!("oxinfer-glm5-test-{}-{flash}-{topk}", std::process::id()));
+                let dir = crate::testdir::path(&format!("glm5-test-{flash}-{topk}"));
                 let cfg = tiny_checkpoint(&dir, flash, topk);
                 // Read into memory and leaked: the model borrows the files.
                 let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));

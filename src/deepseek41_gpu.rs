@@ -741,11 +741,7 @@ mod tests {
     /// A small random V4.1 model at the kernels' sizes (512-wide heads, 32 indexer heads of 128,
     /// a 4-token window, the indexer keeping 2) and its checkpoint folder's files.
     fn tiny() -> ModelFiles {
-        let dir = std::env::temp_dir().join(format!(
-            "oxinfer-ds41-gpu-test-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let dir = crate::testdir::path(&format!("ds41-gpu-test-{:?}", std::thread::current().id()));
         super::super::tests::tiny_checkpoint_with(&dir, over());
         let files = ModelFiles::open(&dir, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -755,11 +751,7 @@ mod tests {
     /// [`tiny`] with routed experts of MXFP4 values: packed as DeepSeek releases them, or the
     /// same values as floats.
     fn tiny_mxfp4(packed: bool) -> ModelFiles {
-        let dir = std::env::temp_dir().join(format!(
-            "oxinfer-ds41-gpu-test-mxfp4-{}-{:?}-{packed}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let dir = crate::testdir::path(&format!("ds41-gpu-test-mxfp4-{:?}-{packed}", std::thread::current().id()));
         super::super::tiny::write_v41_mxfp4(&dir, over(), packed).unwrap();
         let files = ModelFiles::open(&dir, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -1272,7 +1264,7 @@ mod tests {
     #[test]
     fn gpu_streamed_misses_are_exact() {
         let Some(be) = own_backend() else { return };
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-gpu-test-stream-{}", std::process::id()));
+        let dir = crate::testdir::path("ds41-gpu-test-stream");
         super::super::tests::tiny_checkpoint_with(&dir, over());
         experts_in_place(&dir);
         let cfg = || super::super::tests::tiny_config(over());
@@ -1431,7 +1423,7 @@ mod tests {
         let m = DeepSeek4Model::load(super::super::tests::tiny_config(over()), &files, Quant::Bf16).unwrap();
         let mut a = prefilled(&m);
         gpu_steps(&m, &mut a, 5, 90, be);
-        let path = std::env::temp_dir().join(format!("oxinfer-ds41-gpu-snap-{}.oxsnap", std::process::id()));
+        let path = crate::testdir::path("ds41-gpu-snap.oxsnap");
         let mut w = SnapWriter::new(std::fs::File::create(&path).unwrap()).unwrap();
         a.write_state(&mut w).unwrap();
         w.finish(serde_json::json!({})).unwrap();

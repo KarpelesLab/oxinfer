@@ -115,7 +115,7 @@ fn a_qwen4_reply_does_not_depend_on_what_its_session_held() {
         eprintln!("no {device} device: skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-gpu-qwen4-reuse-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("gpu-qwen4-reuse");
     let _ = std::fs::remove_dir_all(&dir);
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
     short_passes_run_on_the_device(&dir);

@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn stacks_match_host() {
         let Some(be) = backend() else { return };
-        let dir = std::env::temp_dir().join(format!("oxinfer-sd-vae-cuda-{}", std::process::id()));
+        let dir = crate::testdir::path("sd-vae-cuda");
         let _ = std::fs::remove_dir_all(&dir);
         crate::sd3::tiny::write_tiny_release(&dir).unwrap();
         let vdir = dir.join("vae");

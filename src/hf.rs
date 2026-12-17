@@ -2806,7 +2806,7 @@ mod tests {
 
     #[test]
     fn mmprojs_on_disk() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-mmproj-present-{}", std::process::id()));
+        let dir = crate::testdir::path("mmproj-present");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Q4")).unwrap();
         let m = "Q4/x-Q4-00001-of-00002.gguf";
@@ -2834,7 +2834,7 @@ mod tests {
         // Metal on an M1 to M3 class GPU, a unified-memory CUDA device.
         const ON_STEPS: Fetch = Fetch::DefaultOn(Decodes::STEPS);
         // (A cache folder that does not exist: nothing is there yet.)
-        let cache = std::env::temp_dir().join(format!("oxinfer-no-draft-cache-{}", std::process::id()));
+        let cache = crate::testdir::path("no-draft-cache");
         let draft_of = |repo: &str, names: &[String], quant: &str, how: Fetch| -> Option<String> {
             let list = listing_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
             let dir = cache.join(repo.replace('/', "--"));
@@ -3056,7 +3056,7 @@ mod tests {
         use crate::dspark::{Decodes, Fetch};
         // (Where the load decodes is given: the machine the tests run on does not decide.)
         const ON_CPU: Fetch = Fetch::DefaultOn(Decodes::CPU);
-        let root = std::env::temp_dir().join(format!("oxinfer-draft-fetch-{}", std::process::id()));
+        let root = crate::testdir::path("draft-fetch");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let cfg = crate::config::DeepSeek4Config::from_json(tiny::v41_json(serde_json::json!({}))).unwrap();
@@ -3183,7 +3183,7 @@ mod tests {
     fn cpu_families_fetch_their_draft_on_a_plain_device() {
         use crate::deepseek4::tiny;
         use crate::dspark::{Decodes, Fetch};
-        let root = std::env::temp_dir().join(format!("oxinfer-draft-steps-{}", std::process::id()));
+        let root = crate::testdir::path("draft-steps");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let made = |name: &str, write: &dyn Fn(&Path)| -> Vec<u8> {
@@ -3334,7 +3334,7 @@ mod tests {
                 "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf".to_string()
             )]
         );
-        let dir = std::env::temp_dir().join(format!("oxinfer-ngram-part-{}", std::process::id()));
+        let dir = crate::testdir::path("ngram-part");
         std::fs::create_dir_all(dir.join("ngram")).unwrap();
         list.get_mut("ngram/Qwen4-35B-A3B-ngram-BF16.gguf").unwrap().0 = Some(3);
         std::fs::write(dir.join("ngram/Qwen4-35B-A3B-ngram-BF16.gguf"), b"abc").unwrap();

@@ -680,7 +680,7 @@ mod tests {
     use crate::sampler::{Sampler, argmax};
 
     fn load(tag: &str, moe: bool, mtp: bool) -> (&'static QwenModel<'static>, &'static ModelFiles) {
-        let dir = std::env::temp_dir().join(format!("oxinfer-q35-tiny-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("q35-tiny-{tag}"));
         super::write(&dir, moe, mtp).unwrap();
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
         let cfg = QwenConfig::load(&dir).unwrap();
@@ -831,7 +831,7 @@ mod tests {
         let (a, b) = (toks(40, 4), toks(17, 5));
         for (name, moe) in [("dense", false), ("moe", true)] {
             let (m, _) = load(&format!("dplain-{name}"), moe, false);
-            let dir = std::env::temp_dir().join(format!("oxinfer-q35-tiny-dplain-{name}-draft-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("q35-tiny-dplain-{name}-draft"));
             super::write_draft(&dir, 11).unwrap();
             let df: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
             let draft = Dspark::load(&dir, df, m.cfg.hidden_size, m.cfg.vocab_size, Quant::Bf16).unwrap();
@@ -929,7 +929,7 @@ mod tests {
     fn mtp_plain_turns_keep_the_plain_tokens() {
         use crate::generate::{self, Flow, Start, TextLm};
         let q4 = {
-            let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-plain-{}", std::process::id()));
+            let dir = crate::testdir::path("q4-tiny-plain");
             super::write_qwen4(&dir, false).unwrap();
             let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
             let m: &'static QwenModel<'static> = Box::leak(Box::new(
@@ -1030,7 +1030,7 @@ mod tests {
     fn sampled_mtp_matches_plain_decoding() {
         use crate::generate::{self, Flow, TextLm};
         let q4 = {
-            let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-seeded-{}", std::process::id()));
+            let dir = crate::testdir::path("q4-tiny-seeded");
             super::write_qwen4(&dir, false).unwrap();
             let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
             let m: &'static QwenModel<'static> = Box::leak(Box::new(
@@ -1109,7 +1109,7 @@ mod tests {
     /// own MTP layer gives the plain greedy tokens.
     #[test]
     fn qwen4_release_layout_runs() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-model-{}", std::process::id()));
+        let dir = crate::testdir::path("q4-tiny-model");
         super::write_qwen4(&dir, false).unwrap();
         assert_eq!(crate::config::model_type(&dir).unwrap(), "qwen4_moe");
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
@@ -1159,7 +1159,7 @@ mod tests {
     /// changes the logits.
     #[test]
     fn qwen4_ple_lora() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-ple-lora-{}", std::process::id()));
+        let dir = crate::testdir::path("q4-tiny-ple-lora");
         super::write_qwen4(&dir, false).unwrap();
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
         let cfg = QwenConfig::load(&dir).unwrap();
@@ -1195,7 +1195,7 @@ mod tests {
     /// bound on the distance itself: `examples/planes_check` measures it.)
     #[test]
     fn qwen4_decode_planes_cpu() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-planes-{}", std::process::id()));
+        let dir = crate::testdir::path("q4-tiny-planes");
         super::write_qwen4(&dir, false).unwrap();
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
         let mut m = QwenModel::load(QwenConfig::load(&dir).unwrap(), files, Quant::Q8).unwrap();
@@ -1249,7 +1249,7 @@ mod tests {
     #[test]
     fn qwen4_fp8_ngram_table() {
         let run = |fp8: bool| {
-            let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-fp8{fp8}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("q4-tiny-fp8{fp8}"));
             super::write_qwen4(&dir, fp8).unwrap();
             let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
             let m = QwenModel::load(QwenConfig::load(&dir).unwrap(), files, Quant::Bf16).unwrap();
@@ -1269,7 +1269,7 @@ mod tests {
     #[test]
     fn qwen4_release_layout_chats() {
         use crate::engine::{Engine, EngineOptions, Flow, Message};
-        let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-engine-{}", std::process::id()));
+        let dir = crate::testdir::path("q4-tiny-engine");
         super::write_qwen4(&dir, false).unwrap();
         let tok = crate::engine::load_tokenizer(&dir).unwrap();
         assert_eq!(tok.token_to_id("<|im_end|>"), Some(super::SPECIAL_BASE + 2));
@@ -1308,7 +1308,7 @@ mod tests {
 
     /// The tiny Qwen4 of [`LOOP_LAYERS`] and its loop adapter (`super::write_qwen4_loop`).
     fn loop_model(tag: &str) -> (&'static ModelFiles, std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("oxinfer-q4-tiny-loop-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("q4-tiny-loop-{tag}"));
         super::write_qwen4_layers(&dir, false, &LOOP_LAYERS).unwrap();
         let ck = dir.join("loop").join(crate::qwen4_loop::CKPT);
         super::write_qwen4_loop(&ck, LOOP_CORE, &LOOP_MIXERS, 0.0).unwrap();

@@ -1792,7 +1792,7 @@ mod tests {
     /// The tiny Qwen3.5 checkpoint with heads of 128 (`qwen::tiny::write`): three Gated DeltaNet
     /// layers and a gated attention layer.
     fn tiny(tag: &str) -> QwenModel<'static> {
-        let dir = std::env::temp_dir().join(format!("oxinfer-lora-cuda-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("lora-cuda-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         crate::qwen::tiny::write(&dir, false, false).unwrap();
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
@@ -1960,7 +1960,7 @@ mod tests {
     fn lora_cuda_loop_keeps_the_optimizer_on_the_device() {
         let Some(be) = backend() else { return };
         let m = tiny("loop");
-        let dir = std::env::temp_dir().join(format!("oxinfer-lora-cuda-loop-{}", std::process::id()));
+        let dir = crate::testdir::path("lora-cuda-loop");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (mut el, mut ol) = (String::new(), String::new());

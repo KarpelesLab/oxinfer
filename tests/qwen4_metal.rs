@@ -39,13 +39,13 @@ fn qwen4_tiny_gpu_matches_cpu() {
         eprintln!("[no GPU backend: skipped]");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-q4-metal-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("q4-metal");
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
     check(&dir, None, "base");
     std::fs::remove_dir_all(&dir).ok();
     // Looped: Gated DeltaNet, Gated DeltaNet, QSA, Gated DeltaNet, QSA, Gated DeltaNet; layers 2
     // to 4 three times, mixers before 2 and 4.
-    let dir = std::env::temp_dir().join(format!("oxinfer-q4-metal-loop-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("q4-metal-loop");
     let (g, a) = ("linear_attention", "full_attention");
     oxinfer::qwen::tiny::write_qwen4_layers(&dir, false, &[g, g, a, g, a, g]).unwrap();
     let ck = dir.join("loop").join(oxinfer::qwen4_loop::CKPT);

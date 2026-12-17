@@ -1208,7 +1208,7 @@ pub(crate) mod tests {
     /// A random SNAC decoder with the 24 kHz model's layout (three codebooks of 4096 codes,
     /// rates 8 8 4 2, noise blocks) and 64 decoder channels, in a new temporary directory.
     pub(crate) fn tiny_snac(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("oxinfer-tiny-snac-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("tiny-snac-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let (latent, dd, cd, cs) = (32usize, 64usize, 8usize, 4096usize);
         let rates = [8usize, 8, 4, 2];

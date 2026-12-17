@@ -8,7 +8,7 @@ use crate::safetensors::ModelFiles;
 use std::sync::Arc;
 
 fn tmp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("oxinfer-heretic-{tag}-{}", std::process::id()));
+    let d = crate::testdir::path(&format!("heretic-{tag}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

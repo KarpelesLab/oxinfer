@@ -36,7 +36,7 @@ fn a_session_on_the_host_leaves_the_others_one_pass() {
     };
     // SAFETY: the only test of this binary, before any other thread reads the environment.
     unsafe { std::env::set_var("OXINFER_INKLING_SESS_MAX", "3") };
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-ink-host-row-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cuda-ink-host-row");
     let _ = std::fs::remove_dir_all(&dir);
     tiny::write_tiny_metal_wide(&dir, 6).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();

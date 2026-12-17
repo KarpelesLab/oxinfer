@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("oxinfer-cli-{name}-{}", std::process::id()));
+    let dir = oxinfer::testdir::path(&format!("cli-{name}"));
     fs::create_dir_all(&dir).unwrap();
     dir
 }

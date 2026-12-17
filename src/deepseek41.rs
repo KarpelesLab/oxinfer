@@ -1007,7 +1007,7 @@ pub(super) mod tests {
     /// (docs/deepseek-v4.md): which experts a token got depended on where the steps began.
     #[test]
     fn steps_reach_the_float_pass_cpu() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-planes-{}", std::process::id()));
+        let dir = crate::testdir::path("ds41-planes");
         let over = serde_json::json!({
             "hidden_size": 256, "num_attention_heads": 8, "head_dim": 512, "qk_rope_head_dim": 64,
             "q_lora_rank": 64, "o_lora_rank": 64, "n_routed_experts": 16, "num_experts_per_tok": 4,
@@ -1115,7 +1115,7 @@ pub(super) mod tests {
     /// image tokens' routing bias and their break of the n-grams) changes the logits.
     #[test]
     fn tiny_model() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds41-test-{}", std::process::id()));
+        let dir = crate::testdir::path("ds41-test");
         tiny_checkpoint(&dir);
         let files = ModelFiles::open(&dir, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();

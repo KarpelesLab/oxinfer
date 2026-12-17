@@ -44,7 +44,7 @@ fn tiny_checkpoint(name: &str) -> TinyDir {
 
 /// [`tiny_checkpoint`] with `heads` attention heads.
 fn tiny_checkpoint_heads(name: &str, heads: usize) -> TinyDir {
-    let dir = std::env::temp_dir().join(format!("oxinfer-whisper-tiny-{}-{name}", std::process::id()));
+    let dir = crate::testdir::path(&format!("whisper-tiny-{name}"));
     std::fs::create_dir_all(&dir).unwrap();
     let config = serde_json::json!({
         "model_type": "whisper", "d_model": D, "encoder_layers": 2, "decoder_layers": 2,

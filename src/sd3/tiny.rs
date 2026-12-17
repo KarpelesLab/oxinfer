@@ -507,7 +507,7 @@ mod tests {
 
     #[test]
     fn tiny_sd3_release() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-sd3-tiny-{}", std::process::id()));
+        let dir = crate::testdir::path("sd3-tiny");
         write_tiny_release(&dir).unwrap();
         assert!(crate::sd3::is_sd3_dir(&dir));
         let p = Pipeline::load(

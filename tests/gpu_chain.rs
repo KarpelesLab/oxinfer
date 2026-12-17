@@ -56,7 +56,7 @@ const H: usize = 256;
 const VOCAB: usize = 1500;
 
 fn tmp(tag: &str, cfg: serde_json::Value) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("oxinfer-gpu-chain-{tag}-{}", std::process::id()));
+    let dir = oxinfer::testdir::path(&format!("gpu-chain-{tag}"));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
     dir
@@ -378,7 +378,7 @@ fn qwen35_checkpoints_on_the_device() {
         out
     };
     for moe in [false, true] {
-        let dir = std::env::temp_dir().join(format!("oxinfer-gpu-chain-q35cp-{moe}-{}", std::process::id()));
+        let dir = oxinfer::testdir::path(&format!("gpu-chain-q35cp-{moe}"));
         oxinfer::qwen::tiny::write(&dir, moe, true).unwrap();
         let files = ModelFiles::open(&dir, true).unwrap();
         let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
@@ -455,7 +455,7 @@ fn inkling_sampled_chain_matches_host_steps() {
         return;
     };
     oxinfer::gpu::set_decode_chain(Some(true));
-    let dir = std::env::temp_dir().join(format!("oxinfer-gpu-chain-inkling-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("gpu-chain-inkling");
     oxinfer::inkling::tiny::write_tiny_metal(&dir, 4).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
     let m = Inkling2Model::load(Inkling2Config::load(&dir).unwrap(), &files, Quant::Bf16).unwrap();
@@ -525,7 +525,7 @@ fn inkling_cut_sampling_chain_matches_host_steps() {
         return;
     };
     oxinfer::gpu::set_decode_chain(Some(true));
-    let dir = std::env::temp_dir().join(format!("oxinfer-gpu-chain-inkling-cut-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("gpu-chain-inkling-cut");
     oxinfer::inkling::tiny::write_tiny_metal(&dir, 4).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
     let m = Inkling2Model::load(Inkling2Config::load(&dir).unwrap(), &files, Quant::Bf16).unwrap();
@@ -687,7 +687,7 @@ fn batched_rows_match_one_token_steps() {
 
     // A mixture of experts (4 experts, 2 a token, a gated shared expert) over Gated DeltaNet
     // layers: each row's experts with the one-token kernels' arithmetic.
-    let dir = std::env::temp_dir().join(format!("oxinfer-gpu-chain-q35moe-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("gpu-chain-q35moe");
     oxinfer::qwen::tiny::write(&dir, true, false).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
     for quant in [Quant::Bf16, Quant::Q8] {
@@ -712,7 +712,7 @@ fn inkling_batched_rows_match_one_token_passes() {
         eprintln!("no GPU: skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-gpu-rows-inkling-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("gpu-rows-inkling");
     oxinfer::inkling::tiny::write_tiny_metal(&dir, 5).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
     let m = Inkling2Model::load(Inkling2Config::load(&dir).unwrap(), &files, Quant::Bf16).unwrap();

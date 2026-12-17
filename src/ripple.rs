@@ -758,7 +758,7 @@ pub(crate) mod tests {
     /// mechanism changes the logits.
     #[test]
     fn tiny_model() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ripple-test-{}", std::process::id()));
+        let dir = crate::testdir::path("ripple-test");
         tiny_checkpoint(&dir);
         let files = ModelFiles::open(&dir, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();

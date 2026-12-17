@@ -3,7 +3,7 @@
 use super::*;
 
 fn tmp(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("oxinfer-kandinsky-sr-{tag}-{}", std::process::id()))
+    crate::testdir::path(&format!("kandinsky-sr-{tag}"))
 }
 
 fn options() -> Options {

@@ -2211,7 +2211,7 @@ mod tests {
 
     #[test]
     fn detect_local_folders() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-detect-{}", std::process::id()));
+        let dir = crate::testdir::path("detect");
         let sub = |name: &str, file: &str, body: &str| {
             let d = dir.join(name);
             std::fs::create_dir_all(&d).unwrap();
@@ -2259,7 +2259,7 @@ mod tests {
         assert!(crate::advisor::lookup(id).is_some());
         assert!(auto_name(id));
         assert!(!auto_name("org/name/file.safetensors"));
-        let dir = std::env::temp_dir().join(format!("oxinfer-registry-file-{}", std::process::id()));
+        let dir = crate::testdir::path("registry-file");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(local_path(id, Some(&dir)), None);
         std::fs::create_dir_all(dir.join("SulphurAI--Sulphur-3")).unwrap();
@@ -2275,7 +2275,7 @@ mod tests {
     #[test]
     fn orpheus_kinds_and_bare_gguf_repo() {
         // (A GGUF file is told by `orpheus` anywhere in its path: none in the folder's name.)
-        let dir = std::env::temp_dir().join(format!("oxinfer-speech-kind-{}", std::process::id()));
+        let dir = crate::testdir::path("speech-kind");
         let file = |folder: &str, name: &str, body: &[u8]| {
             let d = dir.join(folder);
             std::fs::create_dir_all(&d).unwrap();

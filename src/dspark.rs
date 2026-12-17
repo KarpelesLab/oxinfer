@@ -4873,7 +4873,7 @@ pub(crate) mod checks {
         assert_eq!(got, want, "{tag}: decoding after the checkpoint");
         eprintln!("[{tag}: {} drafts, {} accepted]", got.1, got.2);
         // A snapshot (with features waiting to join the draft's cache, if any).
-        let path = std::env::temp_dir().join(format!("oxinfer-dspark-cp-{tag}-{}.oxsnap", std::process::id()));
+        let path = crate::testdir::path(&format!("dspark-cp-{tag}.oxsnap"));
         let mut w = SnapWriter::new(std::fs::File::create(&path).unwrap()).unwrap();
         a.write_state(&mut w).unwrap();
         w.finish(serde_json::json!({})).unwrap();
@@ -4942,7 +4942,7 @@ mod tests {
             assert_eq!(Steps::of_name(name), steps, "{name}");
         }
         // By a draft's metadata and by its config, and by the model on disk.
-        let dir = std::env::temp_dir().join(format!("oxinfer-dspark-steps-{}", std::process::id()));
+        let dir = crate::testdir::path("dspark-steps");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (v41, steps) in [(false, Cpu), (true, Metal)] {
@@ -5285,7 +5285,7 @@ mod tests {
     /// every draft, some or none, and keeps the draft's context in step with the target.
     #[test]
     fn greedy_dspark_matches_plain_decoding() {
-        let path = std::env::temp_dir().join(format!("oxinfer-dspark-test-{}.gguf", std::process::id()));
+        let path = crate::testdir::path("dspark-test.gguf");
         toy_draft(&path, None);
         assert!(is_draft(&path));
         let files = ModelFiles::open(&path, true).unwrap();
@@ -5326,13 +5326,13 @@ mod tests {
     /// and stays bounded: for an MLA draft and a sliding-window GQA one.
     #[test]
     fn bounded_context_cache_matches_full_cache() {
-        let path = std::env::temp_dir().join(format!("oxinfer-dspark-window-{}.gguf", std::process::id()));
+        let path = crate::testdir::path("dspark-window.gguf");
         toy_draft(&path, Some(7));
         let files = ModelFiles::open(&path, true).unwrap();
         let d = Dspark::load(&path, &files, H, V, Quant::Bf16).unwrap();
         std::fs::remove_file(&path).ok();
         bounded_cache_check(&d);
-        let dir = std::env::temp_dir().join(format!("oxinfer-dspark-window-hf-{}", std::process::id()));
+        let dir = crate::testdir::path("dspark-window-hf");
         toy_hf_draft(
             &dir,
             serde_json::json!({"layer_types": ["sliding_attention"], "sliding_window": 4}),
@@ -5653,7 +5653,7 @@ mod tests {
     }
 
     fn dspine(tag: &str, dflash: serde_json::Value) -> Result<(ModelFiles, DsparkConfig)> {
-        let dir = std::env::temp_dir().join(format!("oxinfer-dspine-test-{}-{tag}", std::process::id()));
+        let dir = crate::testdir::path(&format!("dspine-test-{tag}"));
         toy_dspine_draft(&dir, dflash, 9);
         let r = (|| Ok((ModelFiles::open(&dir, true)?, load_config(&dir)?)))();
         std::fs::remove_dir_all(&dir).ok();
@@ -5686,7 +5686,7 @@ mod tests {
         ] {
             assert!(dspine(tag, bad).is_err(), "{tag}");
         }
-        let dir = std::env::temp_dir().join(format!("oxinfer-dspine-test-{}-load", std::process::id()));
+        let dir = crate::testdir::path("dspine-test-load");
         toy_dspine_draft(&dir, serde_json::json!({}), 9);
         let d = Dspark::load(&dir, &files, H, V, Quant::Bf16).unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -5756,7 +5756,7 @@ mod tests {
     fn greedy_dspine_matches_plain_decoding() {
         let toy = Toy;
         let (files, _) = dspine("greedy", serde_json::json!({})).unwrap();
-        let dir = std::env::temp_dir().join(format!("oxinfer-dspine-test-{}-greedy-load", std::process::id()));
+        let dir = crate::testdir::path("dspine-test-greedy-load");
         toy_dspine_draft(&dir, serde_json::json!({}), 9);
         let d = Dspark::load(&dir, &files, H, V, Quant::Bf16).unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -5811,7 +5811,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let dir = std::env::temp_dir().join(format!("oxinfer-dspark-hf-test-{}-{i}", std::process::id()));
+            let dir = crate::testdir::path(&format!("dspark-hf-test-{i}"));
             toy_hf_draft(&dir, extra, None);
             assert!(is_draft(&dir));
             let files = ModelFiles::open(&dir, true).unwrap();
@@ -5874,7 +5874,7 @@ mod tests {
     /// drafts are accepted, some rejected).
     #[test]
     fn sampled_dspark_keeps_the_target_distribution() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-dspark-hf-sample-{}", std::process::id()));
+        let dir = crate::testdir::path("dspark-hf-sample");
         toy_hf_draft(&dir, serde_json::json!({}), None);
         let files = ModelFiles::open(&dir, true).unwrap();
         let d = Dspark::load(&dir, &files, H, V, Quant::Bf16).unwrap();
@@ -5927,7 +5927,7 @@ mod tests {
     #[test]
     fn sampled_dspark_matches_plain_decoding() {
         let toy = Toy;
-        let tmp = |tag: &str| std::env::temp_dir().join(format!("oxinfer-dspark-seeded-{tag}-{}", std::process::id()));
+        let tmp = |tag: &str| crate::testdir::path(&format!("dspark-seeded-{tag}"));
         let dir = tmp("hf");
         toy_hf_draft(&dir, serde_json::json!({}), None);
         let hf_files = ModelFiles::open(&dir, true).unwrap();
@@ -6063,7 +6063,7 @@ mod tests {
     /// cut by the calibrated estimate) gives the plain greedy tokens.
     #[test]
     fn cost_aware_dspark_matches_plain_decoding() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-dspark-hf-adaptive-{}", std::process::id()));
+        let dir = crate::testdir::path("dspark-hf-adaptive");
         toy_hf_draft(&dir, serde_json::json!({}), Some(7));
         let files = ModelFiles::open(&dir, true).unwrap();
         let d = Dspark::load(&dir, &files, H, V, Quant::Bf16).unwrap();
@@ -6111,7 +6111,7 @@ mod tests {
     /// drawn under the filter's forked state and verification masks every position.
     #[test]
     fn guided_dspark_matches_guided_plain_decoding() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-dspark-hf-guided-{}", std::process::id()));
+        let dir = crate::testdir::path("dspark-hf-guided");
         toy_hf_draft(&dir, serde_json::json!({}), Some(7));
         let files = ModelFiles::open(&dir, true).unwrap();
         let d = Dspark::load(&dir, &files, H, V, Quant::Bf16).unwrap();
@@ -6181,7 +6181,7 @@ mod tests {
     fn draft_discovery() {
         assert!(["Q8_0", "q4_k_m", "IQ4_XS", "BF16", "UD"].iter().all(|t| is_quant_tag(t)));
         assert!(!["Qwen3", "8B", "it", "Instruct", "Q"].iter().any(|t| is_quant_tag(t)));
-        let root = std::env::temp_dir().join(format!("oxinfer-dspark-find-{}", std::process::id()));
+        let root = crate::testdir::path("dspark-find");
         let model = root.join("Qwen--Qwen3-4B-oxinfer-q4");
         std::fs::create_dir_all(&model).unwrap();
         let gguf_dir = root.join("Qwen--Qwen3-8B-GGUF");

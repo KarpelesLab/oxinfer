@@ -7,7 +7,7 @@ use crate::model::Quant;
 use crate::safetensors::ModelFiles;
 
 fn tiny_dir(tag: &str, wide: bool) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("oxinfer-lora-train35-{tag}-{}", std::process::id()));
+    let dir = crate::testdir::path(&format!("lora-train35-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     if wide {
         crate::qwen::tiny::write(&dir, false, false).unwrap();
@@ -19,7 +19,7 @@ fn tiny_dir(tag: &str, wide: bool) -> PathBuf {
 
 /// [`crate::qwen::tiny::write`]'s MoE checkpoint (4 experts, 2 per token, a gated shared expert).
 fn tiny_moe_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("oxinfer-lora-train35-moe-{tag}-{}", std::process::id()));
+    let dir = crate::testdir::path(&format!("lora-train35-moe-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     crate::qwen::tiny::write(&dir, true, false).unwrap();
     dir

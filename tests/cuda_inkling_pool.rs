@@ -39,7 +39,7 @@ fn sessions_share_the_places_a_device_has() {
     };
     // SAFETY: the only test of this binary, before any other thread reads the environment.
     unsafe { std::env::set_var("OXINFER_INKLING_SESS_MAX", "2") };
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-ink-pool-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cuda-ink-pool");
     let _ = std::fs::remove_dir_all(&dir);
     tiny::write_tiny_metal_wide(&dir, 6).unwrap();
     let mut o = EngineOptions::default();

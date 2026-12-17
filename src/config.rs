@@ -1792,7 +1792,7 @@ mod tests {
     /// `"vision"` bidirectional attention, a MoE block.
     #[test]
     fn gemma4_moe_config() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-cfg-test-{}", std::process::id()));
+        let dir = crate::testdir::path("cfg-test");
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = serde_json::json!({"model_type": "gemma4", "text_config": {
             "hidden_size": 2816, "intermediate_size": 2112, "num_hidden_layers": 6, "num_attention_heads": 16,

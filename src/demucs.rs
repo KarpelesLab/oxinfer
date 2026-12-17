@@ -3301,7 +3301,7 @@ pub(crate) mod tests {
     fn c_api_separates_pcm_and_files() {
         use crate::capi::*;
         use std::ffi::{CStr, CString};
-        let dir = std::env::temp_dir().join(format!("oxinfer-demucs-capi-{}", std::process::id()));
+        let dir = crate::testdir::path("demucs-capi");
         std::fs::create_dir_all(&dir).unwrap();
         let ckpt = dir.join("tiny.th");
         std::fs::write(&ckpt, TINY).unwrap();

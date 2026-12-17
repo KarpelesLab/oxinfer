@@ -2422,7 +2422,7 @@ mod tests {
     fn glp_vectors() {
         use crate::glp::tests::{project_meta, write};
         let host = toy();
-        let dir = std::env::temp_dir().join(format!("oxinfer-glp-{}", std::process::id()));
+        let dir = crate::testdir::path("glp");
         std::fs::create_dir_all(&dir).unwrap();
         let s = std::f32::consts::FRAC_1_SQRT_2;
         let meta = project_meta("1", "4");
@@ -2531,7 +2531,7 @@ mod tests {
 
     #[test]
     fn vectors_round_trip() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-iv-{}", std::process::id()));
+        let dir = crate::testdir::path("iv");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("v.safetensors");
         let mut m = BTreeMap::new();

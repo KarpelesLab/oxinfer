@@ -1867,7 +1867,7 @@ mod tests {
     #[test]
     fn speculative_repetition_penalty_matches_plain_decoding() {
         use crate::engine::{Engine, EngineOptions, Flow};
-        let dir = std::env::temp_dir().join(format!("oxinfer-draft-penalty-{}", std::process::id()));
+        let dir = crate::testdir::path("draft-penalty");
         let draft = dir.join("dspark");
         crate::qwen::tiny::write(&dir, false, true).unwrap();
         crate::qwen::tiny::write_draft(&draft, 2).unwrap();

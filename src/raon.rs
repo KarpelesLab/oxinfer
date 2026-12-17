@@ -1240,7 +1240,7 @@ pub(crate) mod tests {
     /// stochastic, and each mechanism changes the logits.
     #[test]
     fn tiny_model() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-raon-test-{}", std::process::id()));
+        let dir = crate::testdir::path("raon-test");
         tiny_checkpoint(&dir);
         let files = ModelFiles::open(&dir, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -1313,7 +1313,7 @@ pub(crate) mod tests {
     /// newest, and a position without a checkpoint is refused.
     #[test]
     fn checkpoint_cut_back_matches_fresh() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-raon-cp-{}", std::process::id()));
+        let dir = crate::testdir::path("raon-cp");
         tiny_checkpoint(&dir);
         let files = ModelFiles::open(&dir, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();

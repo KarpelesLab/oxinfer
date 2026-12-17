@@ -792,7 +792,7 @@ mod tests {
         use oxideav_core::Frame;
         let media = crate::media::Media::new();
         let ctx = media.context();
-        let file = std::env::temp_dir().join(format!("oxinfer-decode-back-{}-{w}x{h}.{fmt}", std::process::id()));
+        let file = crate::testdir::path(&format!("decode-back-{w}x{h}.{fmt}"));
         std::fs::write(&file, &bytes).unwrap();
         let mut input: Box<dyn oxideav_core::ReadSeek> = Box::new(std::io::Cursor::new(bytes));
         let format = ctx.containers.probe_input(&mut *input, Some(fmt)).unwrap();
@@ -924,7 +924,7 @@ mod tests {
     /// content there is: about 19 dB at QP 20, as for libx264), and the soundtrack's AAC stream.
     #[test]
     fn tiny_minimax_h3_to_mp4() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-h3-mp4-{}", std::process::id()));
+        let dir = crate::testdir::path("h3-mp4");
         crate::minimax_h3::tiny::write_tiny_video_release(&dir).unwrap();
         let pipe = crate::minimax_h3::video::VideoPipeline::load(&dir, &dir.join("text_encoder")).unwrap();
         let mut p = crate::minimax_h3::video::VideoParams::new("A red fox.");

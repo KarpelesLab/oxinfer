@@ -1763,7 +1763,7 @@ mod tests {
     /// A `.gguf` file without the magic is reported as such; other paths are left to the caller.
     #[test]
     fn damaged_gguf_files_are_named() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-gguf-magic-{}", std::process::id()));
+        let dir = crate::testdir::path("gguf-magic");
         std::fs::create_dir_all(&dir).unwrap();
         let (bad, good, other) = (dir.join("zeroed.gguf"), dir.join("ok.gguf"), dir.join("notes.txt"));
         std::fs::write(&bad, [0u8; 64]).unwrap();
@@ -1803,7 +1803,7 @@ mod tests {
 
     #[test]
     fn finds_shared_qwen4_ngram_shard() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-gguf-ngram-{}", std::process::id()));
+        let dir = crate::testdir::path("gguf-ngram");
         let tables = dir.join("ngram");
         std::fs::create_dir_all(&tables).unwrap();
         let first = dir.join("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf");

@@ -1183,7 +1183,7 @@ mod tests {
 
     #[test]
     fn npy_arrays_and_voice_folders() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-zonos-{}", std::process::id()));
+        let dir = crate::testdir::path("zonos");
         let lang = dir.join("English");
         std::fs::create_dir_all(&lang).unwrap();
         let npy = |descr: &str, shape: &str, data: &[u8]| {

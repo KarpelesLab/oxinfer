@@ -33,7 +33,7 @@ fn inkling_device_decoding_after_long_prompt_matches_cpu() {
         eprintln!("[no GPU backend: skipped]");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-metal-split-ink-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("metal-split-ink");
     oxinfer::inkling::tiny::write_tiny_metal(&dir, 7).unwrap();
     let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
     let load = || Inkling2Model::load(Inkling2Config::load(&dir).unwrap(), files, Quant::Bf16).unwrap();

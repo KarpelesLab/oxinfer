@@ -37,7 +37,7 @@ fn inkling_tiny_drafter_on_the_gpu() {
         eprintln!("[no GPU backend: skipped]");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-ink-draft-metal-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("ink-draft-metal");
     let _ = std::fs::remove_dir_all(&dir);
     tiny::write_tiny_metal(&dir, 4).unwrap();
     // (One layer attending to every position, as the release's; the others to a window.)

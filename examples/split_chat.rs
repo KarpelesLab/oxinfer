@@ -101,7 +101,7 @@ fn main() -> Result<()> {
             o.set("listen", "127.0.0.1:0")?;
             o.set("log", "0")?;
             o.set("learn_dir", "none")?;
-            o.cluster.dir = Some(std::env::temp_dir().join(format!("oxinfer-split-chat-{}", std::process::id())));
+            o.cluster.dir = Some(oxinfer::testdir::path("split-chat"));
             o.cluster.join = Some(addr.clone());
             o.cluster.secret = Some(format!("@{file}"));
             let api = oxinfer::server::Api::new(o)?;

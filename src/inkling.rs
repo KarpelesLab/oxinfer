@@ -4308,7 +4308,7 @@ mod tests {
     /// The tiny random Inkling-2-Mini of [`tiny`], loaded with `kv` caches; on the CPU only
     /// unless `device` (then on the accelerator when there is one).
     fn tiny_model(tag: &str, kv: KvCache, device: bool) -> &'static Inkling2Model<'static> {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ink-tiny-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("ink-tiny-{tag}"));
         tiny::write_tiny(&dir, 7).unwrap();
         let cfg = Inkling2Config::load(&dir).unwrap();
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
@@ -4354,7 +4354,7 @@ mod tests {
         for local in [&[0usize, 2][..], &[0, 1, 2]] {
             let tag = format!("dcp{}", local.len());
             let m = tiny_model(&tag, KvCache::F32, false);
-            let dir = std::env::temp_dir().join(format!("oxinfer-ink-tiny-{tag}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("ink-tiny-{tag}"));
             tiny::write_tiny_mtp(&dir, 9, local).unwrap();
             let path = dir.join("mtp.safetensors");
             let df: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&path, true).unwrap()));
@@ -4375,7 +4375,7 @@ mod tests {
     fn gguf_drafts_match_the_release_drafter() {
         use crate::dspark::{Dspark, DsparkDecoder, DsparkOptions};
         let m = tiny_model("dgguf", KvCache::F32, false);
-        let dir = std::env::temp_dir().join(format!("oxinfer-ink-tiny-dgguf-{}", std::process::id()));
+        let dir = crate::testdir::path("ink-tiny-dgguf");
         tiny::write_tiny_mtp(&dir, 9, &[0, 2]).unwrap();
         let ids = tokens(40, 5);
         let draft = |path: &Path| -> (Vec<f32>, Vec<u32>, Vec<usize>) {
@@ -4537,7 +4537,7 @@ mod tests {
     /// ([`route_tape`]), as in [`long_passes_match_one_token_steps_cpu`].
     #[test]
     fn decode_planes_reach_the_float_pass_cpu() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ink-tiny-planes-{}", std::process::id()));
+        let dir = crate::testdir::path("ink-tiny-planes");
         tiny::write_tiny_metal_wide(&dir, 7).unwrap();
         let files = ModelFiles::open(&dir, true).unwrap();
         let load = |planes: usize| {
@@ -4644,7 +4644,7 @@ mod tests {
         let t = tokens(150, 2);
         let mut a = m.new_session();
         run(m, &mut a, &t[..120], 32);
-        let path = std::env::temp_dir().join(format!("oxinfer-ink-snap-{tag}-{}.oxsnap", std::process::id()));
+        let path = crate::testdir::path(&format!("ink-snap-{tag}.oxsnap"));
         let mut w = SnapWriter::new(std::fs::File::create(&path).unwrap()).unwrap();
         a.write_state(&mut w).unwrap();
         w.finish(json!({})).unwrap();

@@ -76,7 +76,7 @@ mod tests {
     #[test]
     fn stacks_match_host() {
         let Some(be) = backend() else { return };
-        let dir = std::env::temp_dir().join(format!("oxinfer-qwen-vae-cuda-{}", std::process::id()));
+        let dir = crate::testdir::path("qwen-vae-cuda");
         let _ = std::fs::remove_dir_all(&dir);
         let (_, base) = crate::longcat_avatar::tiny::write_tiny_release(&dir).unwrap();
         let vae = Vae::load(&base.join("vae"), true).unwrap();

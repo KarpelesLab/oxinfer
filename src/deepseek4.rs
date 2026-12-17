@@ -2827,7 +2827,7 @@ mod tests {
     fn interventions_on_a_tiny_model() {
         use crate::intervene::{self, Ablate, Compiled, Ctx, ExpertRef, NeuronEdit, NeuronOp, Point, Positions, Spec, Steer};
         use std::sync::Arc;
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-iv-test-{}", std::process::id()));
+        let dir = crate::testdir::path("ds4-iv-test");
         let cfg = tiny_checkpoint(&dir);
         let files = ModelFiles::open(&dir, true).unwrap();
         let m = DeepSeek4Model::load(cfg, &files, Quant::Bf16).unwrap();
@@ -3021,7 +3021,7 @@ mod tests {
     fn tiny_models(tag: &str) -> Vec<(&'static str, &'static DeepSeek4Model<'static>)> {
         let mut out = Vec::new();
         for v41 in [false, true] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-ds4-{tag}-{v41}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("ds4-{tag}-{v41}"));
             let cfg = if v41 {
                 tiny::write_v41(&dir, serde_json::json!({})).unwrap()
             } else {
@@ -3050,13 +3050,13 @@ mod tests {
 
     /// The tiny V4 or V4.1 model with its tiny draft ([`tiny::write_draft`]).
     fn tiny_with_draft(tag: &str, v41: bool) -> (DeepSeek4Model<'static>, crate::dspark::Dspark<'static>) {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-{tag}-{v41}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("ds4-{tag}-{v41}"));
         let cfg = if v41 {
             tiny::write_v41(&dir, serde_json::json!({})).unwrap()
         } else {
             tiny::write_v4(&dir, serde_json::json!({})).unwrap()
         };
-        let path = std::env::temp_dir().join(format!("oxinfer-ds4-{tag}-{v41}-draft-{}.gguf", std::process::id()));
+        let path = crate::testdir::path(&format!("ds4-{tag}-{v41}-draft.gguf"));
         tiny::write_draft(&path, &cfg, 3, 5).unwrap();
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));
         let df: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&path, true).unwrap()));
@@ -3121,7 +3121,7 @@ mod tests {
     /// first part, and is a default; in a folder with one model file it does not hide the model.
     #[test]
     fn v41_draft_found_above_the_parts() {
-        let root = std::env::temp_dir().join(format!("oxinfer-ds41-layout-{}", std::process::id()));
+        let root = crate::testdir::path("ds41-layout");
         let parts = root.join("AD-MXFP4");
         std::fs::create_dir_all(&parts).unwrap();
         let first = parts.join("Tiny-AD-MXFP4-00001-of-00002.gguf");
@@ -3248,7 +3248,7 @@ mod tests {
             let mut a = m.new_session();
             run(m, &mut a, &t[..300], 32);
             a.checkpoint(2);
-            let path = std::env::temp_dir().join(format!("oxinfer-ds4-snap-{i}-{}.oxsnap", std::process::id()));
+            let path = crate::testdir::path(&format!("ds4-snap-{i}.oxsnap"));
             let mut w = SnapWriter::new(std::fs::File::create(&path).unwrap()).unwrap();
             a.write_state(&mut w).unwrap();
             w.finish(serde_json::json!({})).unwrap();

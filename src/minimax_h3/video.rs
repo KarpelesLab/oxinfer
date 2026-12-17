@@ -1720,7 +1720,7 @@ mod tests {
         };
         let video: Vec<f32> = (0..2 * 2 * 3 * 8).map(|i| i as f32 * 0.5).collect();
         let audio: Vec<f32> = (0..2 * 3 * 4).map(|i| -(i as f32)).collect();
-        let path = std::env::temp_dir().join(format!("oxinfer_h3_latents_{}.bin", std::process::id()));
+        let path = crate::testdir::path("h3-latents.bin");
         write_latents(&path, g, &video, &audio).unwrap();
         assert_eq!(read_latents(&path, g).unwrap(), (video, audio));
         // Rows of another request are refused.
@@ -1740,7 +1740,7 @@ mod tests {
     fn release_vae_config_in_diffusers_keys() {
         // `FL2VA/video_vae/config.json` and `source/config.json` (abridged) give the keys of the
         // root `vae/config.json` (`AutoencoderKLMiniMaxH3`).
-        let dir = std::env::temp_dir().join(format!("oxinfer-h3-vae-cfg-{}", std::process::id()));
+        let dir = crate::testdir::path("h3-vae-cfg");
         std::fs::create_dir_all(dir.join("source")).unwrap();
         std::fs::write(
             dir.join("config.json"),

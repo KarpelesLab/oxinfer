@@ -40,7 +40,7 @@ fn inkling_verification_passes_are_one_token_passes_bit_for_bit() {
         eprintln!("no CUDA device: skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-ink-exact-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cuda-ink-exact");
     let _ = std::fs::remove_dir_all(&dir);
     tiny::write_tiny_metal_wide(&dir, 6).unwrap();
     let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));

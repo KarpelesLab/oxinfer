@@ -386,7 +386,7 @@ pub(crate) mod tests {
     /// A random Llama checkpoint (tied output layer) in a new temporary directory; `boost`
     /// scales rows of the token table.
     pub(crate) fn tiny_llama(tag: &str, vocab: usize, hidden: usize, layers: usize, seed: u64, boost: &[(usize, f32)]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("oxinfer-tiny-llama-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("tiny-llama-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let (heads, kv, inter) = (4usize, 2usize, 2 * hidden);
         let hd = hidden / heads;

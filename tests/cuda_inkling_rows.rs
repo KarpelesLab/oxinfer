@@ -41,7 +41,7 @@ fn files(tag: &str) -> Option<(&'static ModelFiles, std::path::PathBuf)> {
         eprintln!("no CUDA device: skipped");
         return None;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-ink-rows-{tag}-{}", std::process::id()));
+    let dir = oxinfer::testdir::path(&format!("cuda-ink-rows-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     tiny::write_tiny_metal_wide(&dir, 6).unwrap();
     let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));

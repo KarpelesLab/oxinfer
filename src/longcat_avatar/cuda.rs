@@ -1656,7 +1656,7 @@ mod tests {
     #[test]
     fn stack_matches_cpu() {
         let Some(be) = backend() else { return };
-        let dir = std::env::temp_dir().join(format!("oxinfer-longcat-avatar-cuda-{}", std::process::id()));
+        let dir = crate::testdir::path("longcat-avatar-cuda");
         let _ = std::fs::remove_dir_all(&dir);
         let (avatar, _) = super::super::tiny::write_tiny_release(&dir).unwrap();
         let nets = [

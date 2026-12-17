@@ -17,7 +17,7 @@ impl Drop for TinyDir {
 }
 
 fn tiny_dir(name: &str) -> TinyDir {
-    let dir = std::env::temp_dir().join(format!("oxinfer-cohere-tiny-{}-{name}", std::process::id()));
+    let dir = crate::testdir::path(&format!("cohere-tiny-{name}"));
     tiny::write(&dir).unwrap();
     TinyDir(dir)
 }
@@ -218,7 +218,7 @@ fn metal_device_encoder_matches_host() {
     if crate::gpu::ensure(DevicePref::Auto).ok().flatten().is_none() || crate::gpu::exact() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("oxinfer-cohere-tiny-{}-device", std::process::id()));
+    let dir = crate::testdir::path("cohere-tiny-device");
     tiny::write_encoder(&dir, 320, 2, 256, 3, 9).unwrap();
     let dir = TinyDir(dir);
     let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
@@ -252,7 +252,7 @@ fn device_decoder_matches_host() {
     if crate::gpu::ensure(DevicePref::Auto).ok().flatten().is_none() || crate::gpu::exact() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("oxinfer-cohere-tiny-{}-devdec", std::process::id()));
+    let dir = crate::testdir::path("cohere-tiny-devdec");
     tiny::write_sized(&dir, (32, 2, 48, 3, 5), (128, 4, 2, 32, 192, 2)).unwrap();
     let dir = TinyDir(dir);
     let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();
@@ -294,7 +294,7 @@ fn cuda_device_encoder_matches_host() {
     if crate::gpu::ensure(DevicePref::Auto).ok().flatten().is_none() || crate::gpu::exact() || !is_cuda() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("oxinfer-cohere-tiny-{}-cuda", std::process::id()));
+    let dir = crate::testdir::path("cohere-tiny-cuda");
     tiny::write_encoder(&dir, 320, 2, 256, 3, 9).unwrap();
     let dir = TinyDir(dir);
     let m = CohereAsr::load(&dir.0, Quant::Bf16, Quant::Bf16, true).unwrap();

@@ -531,7 +531,7 @@ mod tests {
     /// without an attention mask (the tiny Stable Diffusion 3.5 release's T5).
     #[test]
     fn batch_matches_single() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-t5-batch-{}", std::process::id()));
+        let dir = crate::testdir::path("t5-batch");
         let _ = std::fs::remove_dir_all(&dir);
         crate::sd3::tiny::write_tiny_release(&dir).unwrap();
         let t5 = super::T5Encoder::load(&dir.join("text_encoder_3"), &dir.join("tokenizer_3"), crate::model::Quant::Bf16).unwrap();

@@ -177,7 +177,7 @@ fn plain_turns_go_back_to_their_checkpoint_on_the_device() {
         eprintln!("no CUDA device: skipped");
         return;
     };
-    let tmp = std::env::temp_dir().join(format!("oxinfer-cuda-plain-turn-{}", std::process::id()));
+    let tmp = oxinfer::testdir::path("cuda-plain-turn");
     for (name, moe) in [("dense", false), ("moe", true)] {
         let dir = tmp.join(name);
         oxinfer::qwen::tiny::write(&dir, moe, true).unwrap();

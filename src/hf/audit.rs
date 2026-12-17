@@ -250,7 +250,7 @@ fn audit_one(a: &mut Audit, spec: &str, kind: &'static str, catalog_gb: Option<f
 fn catalog_listing_audit() {
     let dir = std::env::var_os("OXINFER_AUDIT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("oxinfer-catalog-audit"));
+        .unwrap_or_else(|| crate::testdir::parent().join("catalog-audit"));
     std::fs::create_dir_all(&dir).unwrap();
     let mut a = Audit { dir, asked: 0 };
     let mut rows = Vec::new();

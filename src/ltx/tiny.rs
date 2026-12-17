@@ -496,7 +496,7 @@ mod tests {
     struct TempDir(std::path::PathBuf);
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let d = std::env::temp_dir().join(format!("oxinfer-ltx-{tag}-{}", std::process::id()));
+            let d = crate::testdir::path(&format!("ltx-{tag}"));
             let _ = std::fs::remove_dir_all(&d);
             Self(d)
         }

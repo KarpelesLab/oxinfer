@@ -4375,7 +4375,7 @@ mod tests {
         use crate::lora::attach_switched;
         use crate::safetensors::ModelFiles;
         let Some(be) = backend() else { return };
-        let dir = std::env::temp_dir().join(format!("oxinfer-ink-cuda-lora-{}", std::process::id()));
+        let dir = crate::testdir::path("ink-cuda-lora");
         let _ = std::fs::remove_dir_all(&dir);
         let (model, a1, a2, a3) = (dir.join("model"), dir.join("a1"), dir.join("a2"), dir.join("a3"));
         super::super::tiny::write_tiny_metal(&model, 4).unwrap();

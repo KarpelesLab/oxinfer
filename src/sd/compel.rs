@@ -1483,7 +1483,7 @@ mod tests {
 
     /// The tiny CLIP pair of the SD 3.5 test release (byte-level BPE; 32 and 64 wide).
     pub(crate) fn tiny_clip(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("oxinfer-compel-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("compel-{tag}"));
         crate::sd3::tiny::clip_tokenizer(&dir.join("tokenizer"), "<|endoftext|>").unwrap();
         crate::sd3::tiny::clip_tokenizer(&dir.join("tokenizer_2"), "!").unwrap();
         crate::sd3::tiny::clip_encoder(&dir.join("text_encoder"), 32, "quick_gelu", 0x5d3_0001).unwrap();

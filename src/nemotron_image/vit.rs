@@ -684,7 +684,7 @@ mod tests {
         let cfg = VitConfig::from_json(&config()).unwrap();
         assert_eq!(cfg.mlp, 128); // int(32 * 4 * 2 / 3) = 85, rounded up to 64s
         let t = tensors(cfg.mlp);
-        let dir = std::env::temp_dir().join(format!("oxinfer-tiny-l24sq-{}", std::process::id()));
+        let dir = crate::testdir::path("tiny-l24sq");
         std::fs::create_dir_all(&dir).unwrap();
         write_safetensors(&dir.join("model.safetensors"), &t);
         let files = crate::safetensors::ModelFiles::open(&dir, true).unwrap();

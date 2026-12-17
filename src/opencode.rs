@@ -1111,7 +1111,7 @@ mod tests {
     }
 
     fn temp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("oxinfer-opencode-{tag}-{}", std::process::id()));
+        let d = crate::testdir::path(&format!("opencode-{tag}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

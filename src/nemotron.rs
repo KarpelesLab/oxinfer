@@ -2194,7 +2194,7 @@ pub(crate) mod tests {
     #[test]
     fn passes_layouts_and_overrides_agree() {
         crate::pool::init(3);
-        let base = std::env::temp_dir().join(format!("oxinfer-nemotron-{}", std::process::id()));
+        let base = crate::testdir::path("nemotron");
         let ids: Vec<u32> = (0..41).map(|i| (i * 7 + 3) % 48).collect();
         let mut reference: Option<Vec<f32>> = None;
         for layout in 0..3 {
@@ -2278,7 +2278,7 @@ pub(crate) mod tests {
     /// newest, and a position without a checkpoint is refused.
     #[test]
     fn checkpoint_cut_back_matches_fresh() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-nemotron-cp-{}", std::process::id()));
+        let dir = crate::testdir::path("nemotron-cp");
         crate::pool::init(3);
         let cfg = tiny(&dir, 0);
         let files = ModelFiles::open(&dir, true).unwrap();

@@ -2039,7 +2039,7 @@ mod tests {
 
     #[test]
     fn pre_quantized_round_trip() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-qtest-{}", std::process::id()));
+        let dir = crate::testdir::path("qtest");
         let out = dir.join("out");
         std::fs::create_dir_all(&out).unwrap();
         let (r, c) = (48, 96);
@@ -2101,7 +2101,7 @@ mod tests {
     /// beside a bf16 `.weight_scale` of one factor per output row) load as the scaled values.
     #[test]
     fn fp8_row_scales() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-fp8row-{}", std::process::id()));
+        let dir = crate::testdir::path("fp8row");
         std::fs::create_dir_all(&dir).unwrap();
         let (r, c) = (6usize, 40usize);
         let w: Vec<u8> = (0..r * c)

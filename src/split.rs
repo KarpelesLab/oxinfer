@@ -1245,7 +1245,7 @@ mod tests {
 
     #[test]
     fn split_matches_whole_qwen35() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-split-q35-{}", std::process::id()));
+        let dir = crate::testdir::path("split-q35");
         crate::qwen::tiny::write(&dir, false, false).unwrap();
         // Recurrent layers on both sides (three Gated DeltaNet layers, then attention).
         same_as_whole(&dir, 2);
@@ -1257,7 +1257,7 @@ mod tests {
     #[test]
     fn split_matches_whole_dense() {
         for llama in [false, true] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-split-dense-{llama}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("split-dense-{llama}"));
             crate::qwen::tiny::write_dense(&dir, llama).unwrap();
             same_as_whole(&dir, 1);
             std::fs::remove_dir_all(&dir).ok();
@@ -1274,7 +1274,7 @@ mod tests {
     #[test]
     fn split_matches_whole_quantized() {
         for quant in [Quant::Q8, Quant::Q4] {
-            let dir = std::env::temp_dir().join(format!("oxinfer-split-quant-{quant:?}-{}", std::process::id()));
+            let dir = crate::testdir::path(&format!("split-quant-{quant:?}"));
             crate::qwen::tiny::write_dense(&dir, true).unwrap();
             same_as_whole_quant(&dir, 1, quant);
             same_as_whole_quant(&dir, 2, quant);
@@ -1391,7 +1391,7 @@ mod tests {
     /// The worker refuses another key and another model; a front says what it cannot do.
     #[test]
     fn refusals() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-split-refuse-{}", std::process::id()));
+        let dir = crate::testdir::path("split-refuse");
         crate::qwen::tiny::write(&dir, false, false).unwrap();
         let cfg = QwenConfig::load(&dir).unwrap();
         let w = worker(&dir, 2);
@@ -1430,7 +1430,7 @@ mod tests {
         let e = Engine::load(dir.to_str().unwrap(), &eo).err().unwrap().to_string();
         assert!(e.contains("MTP") && e.contains("not supported"), "{e}");
         // Mixture-of-experts layers are not split.
-        let moe = std::env::temp_dir().join(format!("oxinfer-split-refuse-moe-{}", std::process::id()));
+        let moe = crate::testdir::path("split-refuse-moe");
         crate::qwen::tiny::write(&moe, true, false).unwrap();
         o.from = Some(2);
         let e = err(&o, &moe);
@@ -1444,7 +1444,7 @@ mod tests {
     /// second turn reusing the first one's cache on both sides.
     #[test]
     fn engine_chat_matches_whole() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-split-engine-{}", std::process::id()));
+        let dir = crate::testdir::path("split-engine");
         crate::qwen::tiny::write(&dir, false, false).unwrap();
         let w = worker(&dir, 2);
         let mut quiet = |_: &crate::engine::Delta| Flow::Continue;

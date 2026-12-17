@@ -702,7 +702,7 @@ mod tests {
 
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let d = std::env::temp_dir().join(format!("oxinfer-h3-tiny-{tag}-{}", std::process::id()));
+            let d = crate::testdir::path(&format!("h3-tiny-{tag}"));
             std::fs::remove_dir_all(&d).ok();
             Self(d)
         }

@@ -877,7 +877,7 @@ fn tiny_pack_decodes_on_cuda() {
 ))]
 fn tiny_pack_gpu_check(dev: &str) {
     assert!(crate::gpu::active().is_some(), "no {dev} device");
-    let base = std::env::temp_dir().join(format!("oxinfer-lamq-{dev}-{}", std::process::id()));
+    let base = crate::testdir::path(&format!("lamq-{dev}"));
     let (split, twin) = (base.join("split"), base.join("twin"));
     write_tiny_pack(&split, &twin, true);
     let prompt: Vec<u32> = b"The lighthouse keeper".iter().map(|&b| b as u32).collect();
@@ -929,7 +929,7 @@ fn tiny_pack_gpu_check(dev: &str) {
 
 #[test]
 fn tiny_pack_runs_as_its_dense_twin() {
-    let base = std::env::temp_dir().join(format!("oxinfer-lamq-tiny-{}", std::process::id()));
+    let base = crate::testdir::path("lamq-tiny");
     let (whole, split, twin) = (base.join("whole"), base.join("split"), base.join("twin"));
     let twin2 = base.join("twin2");
     write_tiny_pack(&whole, &twin, false);

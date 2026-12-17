@@ -1050,7 +1050,7 @@ mod tests {
     }
 
     fn tiny_files(tag: &str, c: &ErgoConfig, mxfp4: bool) -> ModelFiles {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ergo-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("ergo-{tag}"));
         tiny_checkpoint(&dir, c, mxfp4);
         let files = ModelFiles::open(&dir, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();

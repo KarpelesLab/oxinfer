@@ -134,7 +134,7 @@ fn request_with(addr: SocketAddr, method: &str, path: &str, headers: &[&str], bo
 /// A temporary model cache: `org--model` (a configuration and a weight file), `org--gguf` (a
 /// GGUF file), and a folder beside the cache that must never be touched.
 fn temp_cache(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let base = std::env::temp_dir().join(format!("oxinfer-webtest-{tag}-{}", std::process::id()));
+    let base = oxinfer::testdir::path(&format!("webtest-{tag}"));
     let _ = std::fs::remove_dir_all(&base);
     let cache = base.join("hub");
     let m = cache.join("org--model");
@@ -757,7 +757,7 @@ struct TinyChat(std::path::PathBuf);
 
 impl TinyChat {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("oxinfer-server-{name}-{}", std::process::id()));
+        let dir = oxinfer::testdir::path(&format!("server-{name}"));
         oxinfer::qwen::tiny::write_dense(&dir, false).unwrap();
         Self(dir)
     }
@@ -1279,7 +1279,7 @@ fn logprobs_streamed_and_repeated() {
 fn prompt_cache_across_restarts() {
     let model = TinyChat::new("restart");
     let chat = model.source();
-    let dir = std::env::temp_dir().join(format!("oxinfer-pc-e2e-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("pc-e2e");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = format!("model=chat={chat}; prompt_cache={}", dir.display());
     let system = "You are a careful assistant for a library. ".repeat(12);
@@ -1375,7 +1375,7 @@ fn raw_cache_across_restarts() {
 /// and third turns still reuse the cache up to the previous prompt.
 #[test]
 fn inkling_chat_reuses_the_cache_after_thinking() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-ink-server-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("ink-server");
     oxinfer::inkling::tiny::write_tiny(&dir, 5).unwrap();
     let s = serve(&format!("model=ink={},device=cpu", dir.display()));
     let ask = |messages: &[Value]| {
@@ -1449,8 +1449,8 @@ fn bmp(w: usize, h: usize, seed: u8) -> Vec<u8> {
 /// the system prompt), and after a restart the last one comes back from the prompt cache.
 #[test]
 fn inkling_agent_conversation_with_images_reuses_the_cache() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-ink-server-vision-{}", std::process::id()));
-    let cache = std::env::temp_dir().join(format!("oxinfer-ink-server-vision-pc-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("ink-server-vision");
+    let cache = oxinfer::testdir::path("ink-server-vision-pc");
     let _ = std::fs::remove_dir_all(&cache);
     oxinfer::inkling::tiny::write_tiny_vision(&dir, 5).unwrap();
     let spec = format!(
@@ -1516,7 +1516,7 @@ fn inkling_agent_conversation_with_images_reuses_the_cache() {
 #[test]
 fn deepseek41_chat_takes_special_tokens_in_messages_as_text() {
     for v41 in [false, true] {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-server-marks-{v41}-{}", std::process::id()));
+        let dir = oxinfer::testdir::path(&format!("ds4-server-marks-{v41}"));
         oxinfer::deepseek4::tiny::write_chat(&dir, v41, json!({})).unwrap();
         let s = serve(&format!("model=ds={},device=cpu", dir.display()));
         // The prompt's tokens: those fed and those found in the cache.
@@ -1555,8 +1555,8 @@ fn deepseek41_chat_takes_special_tokens_in_messages_as_text() {
 /// checkpoint refuses images.
 #[test]
 fn deepseek41_chat_with_images() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-vision-{}", std::process::id()));
-    let plain = std::env::temp_dir().join(format!("oxinfer-ds41-server-novision-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("ds41-server-vision");
+    let plain = oxinfer::testdir::path("ds41-server-novision");
     oxinfer::deepseek4::tiny::write_chat_vision(&dir, json!({})).unwrap();
     oxinfer::deepseek4::tiny::write_chat(&plain, true, json!({})).unwrap();
     let s = serve(&format!(
@@ -1720,8 +1720,8 @@ fn deepseek41_chat_with_images() {
 #[test]
 fn deepseek_requests_follow_the_encoder() {
     for v41 in [false, true] {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-server-req-{v41}-{}", std::process::id()));
-        let plain = std::env::temp_dir().join(format!("oxinfer-ds4-server-req-plain-{v41}-{}", std::process::id()));
+        let dir = oxinfer::testdir::path(&format!("ds4-server-req-{v41}"));
+        let plain = oxinfer::testdir::path(&format!("ds4-server-req-plain-{v41}"));
         oxinfer::deepseek4::tiny::write_chat_tasks(&dir, v41, false, json!({})).unwrap();
         oxinfer::deepseek4::tiny::write_chat(&plain, v41, json!({})).unwrap();
         let s = serve(&format!(
@@ -1907,8 +1907,8 @@ fn other_formats_refuse_deepseek_fields() {
 /// which has no images, refuses them.
 #[test]
 fn deepseek41_tool_results_with_images() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-toolimg-{}", std::process::id()));
-    let v4 = std::env::temp_dir().join(format!("oxinfer-ds4-server-toolimg-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("ds41-server-toolimg");
+    let v4 = oxinfer::testdir::path("ds4-server-toolimg");
     oxinfer::deepseek4::tiny::write_chat_tasks(&dir, true, true, json!({})).unwrap();
     oxinfer::deepseek4::tiny::write_chat(&v4, false, json!({})).unwrap();
     let s = serve(&format!(
@@ -2060,7 +2060,7 @@ fn deepseek41_tool_results_with_images() {
 #[test]
 fn deepseek_chat_follows_the_encoder() {
     for v41 in [false, true] {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-server-enc-{v41}-{}", std::process::id()));
+        let dir = oxinfer::testdir::path(&format!("ds4-server-enc-{v41}"));
         oxinfer::deepseek4::tiny::write_chat(&dir, v41, json!({})).unwrap();
         let s = serve(&format!("model=ds={},device=cpu", dir.display()));
         let post = |path: &str, req: &Value| {
@@ -2174,8 +2174,8 @@ fn deepseek_chat_follows_the_encoder() {
 fn deepseek_chat_reuses_the_cache_after_thinking() {
     let mut plain = Vec::new();
     for (v41, draft) in [(false, false), (true, false), (true, true)] {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ds4-server-{v41}{draft}-{}", std::process::id()));
-        let cache = std::env::temp_dir().join(format!("oxinfer-ds4-server-pc-{v41}{draft}-{}", std::process::id()));
+        let dir = oxinfer::testdir::path(&format!("ds4-server-{v41}{draft}"));
+        let cache = oxinfer::testdir::path(&format!("ds4-server-pc-{v41}{draft}"));
         let _ = std::fs::remove_dir_all(&cache);
         let cfg = oxinfer::deepseek4::tiny::write_chat(&dir, v41, json!({})).unwrap();
         if draft {
@@ -2251,8 +2251,8 @@ fn deepseek_chat_reuses_the_cache_after_thinking() {
 fn qwen35_chat_reuses_the_cache_after_thinking() {
     for (moe, mtp) in [(false, false), (true, true)] {
         let tag = format!("{moe}-{mtp}");
-        let dir = std::env::temp_dir().join(format!("oxinfer-q35-server-{tag}-{}", std::process::id()));
-        let cache = std::env::temp_dir().join(format!("oxinfer-q35-server-pc-{tag}-{}", std::process::id()));
+        let dir = oxinfer::testdir::path(&format!("q35-server-{tag}"));
+        let cache = oxinfer::testdir::path(&format!("q35-server-pc-{tag}"));
         let _ = std::fs::remove_dir_all(&cache);
         oxinfer::qwen::tiny::write(&dir, moe, mtp).unwrap();
         let spec = format!(
@@ -2344,7 +2344,7 @@ fn b64_encode(b: &[u8]) -> String {
 
 /// A folder with only a `model_index.json` / `config.json`: detected as a kind, fails to load.
 fn fake_model(tag: &str, file: &str, body: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("oxinfer-fake-{tag}-{}", std::process::id()));
+    let d = oxinfer::testdir::path(&format!("fake-{tag}"));
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join(file), body).unwrap();
     d
@@ -2544,7 +2544,7 @@ fn events(body: &str) -> Vec<(String, Value)> {
 
 #[test]
 fn sd3_images_with_step_progress() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-sd3-tiny-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("sd3-tiny");
     oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
     let s = serve(&format!("model=sd3={}", dir.display()));
     let a = s.addr();
@@ -2627,7 +2627,7 @@ fn sd3_images_with_step_progress() {
 /// uploaded image is the reference (the output takes its size).
 #[test]
 fn flux2_images_and_edits() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-flux2-tiny-srv-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("flux2-tiny-srv");
     oxinfer::flux2::tiny::write_tiny_release(&dir, true).unwrap();
     let s = serve(&format!("model=flux2={},device=cpu", dir.display()));
     let a = s.addr();
@@ -2682,7 +2682,7 @@ fn flux2_images_and_edits() {
 /// `/v1/images/generations` has no image to upscale.
 #[test]
 fn kandinsky_sr_upscales_an_upload() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-kandinsky-sr-tiny-srv-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("kandinsky-sr-tiny-srv");
     oxinfer::kandinsky_sr::tiny::write_tiny_release(&dir, true).unwrap();
     let s = serve(&format!("model=sr={},device=cpu", dir.display()));
     let a = s.addr();
@@ -2867,7 +2867,7 @@ fn get_bytes(addr: SocketAddr, path: &str) -> (u16, String, Vec<u8>) {
 
 #[test]
 fn video_jobs_with_a_tiny_minimax_h3() {
-    let base = std::env::temp_dir().join(format!("oxinfer-h3-tiny-{}", std::process::id()));
+    let base = oxinfer::testdir::path("h3-tiny");
     let (video, image) = (base.join("video"), base.join("image"));
     oxinfer::minimax_h3::tiny::write_tiny_video_release(&video).unwrap();
     oxinfer::minimax_h3::tiny::write_tiny_image_release(&image).unwrap();
@@ -3024,7 +3024,7 @@ fn video_jobs_with_a_tiny_minimax_h3() {
 
 #[test]
 fn video_jobs_with_a_tiny_ltx() {
-    let base = std::env::temp_dir().join(format!("oxinfer-ltx-tiny-{}", std::process::id()));
+    let base = oxinfer::testdir::path("ltx-tiny");
     oxinfer::ltx::tiny::write_tiny_release(&base).unwrap();
     let s = serve(&format!("model=ltx={}", base.display()));
     let a = s.addr();
@@ -3075,7 +3075,7 @@ fn video_jobs_with_a_tiny_ltx() {
 /// the list; not without `auto_models`, not for another site's page, not past the memory budget.
 #[test]
 fn auto_models_admission() {
-    let base = std::env::temp_dir().join(format!("oxinfer-auto-{}", std::process::id()));
+    let base = oxinfer::testdir::path("auto");
     let _ = std::fs::remove_dir_all(&base);
     let m = base.join("hub/org--model");
     std::fs::create_dir_all(&m).unwrap();
@@ -3212,7 +3212,7 @@ fn json_of(body: &str) -> Value {
 
 #[test]
 fn status_page_and_prompt_cache() {
-    let base = std::env::temp_dir().join(format!("oxinfer-status-{}", std::process::id()));
+    let base = oxinfer::testdir::path("status");
     let _ = std::fs::remove_dir_all(&base);
     let pc = base.join("pc");
     fake_snapshot(&pc, "a", "fp-one", "qwen3", &[1, 2, 3]);
@@ -3358,7 +3358,7 @@ fn wait_request(a: SocketAddr, what: &str, pred: impl Fn(&Value) -> bool) -> Val
 /// SD 3.5 (denoising steps are its stopping points).
 #[test]
 fn cancel_requests_and_unload_models() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-cancel-sd3-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cancel-sd3");
     oxinfer::sd3::tiny::write_tiny_release(&dir).unwrap();
     let s = serve(&format!("web=1; model=sd3={}", dir.display()));
     let a = s.addr();
@@ -3451,7 +3451,7 @@ fn cancel_requests_and_unload_models() {
 fn cancel_chat_and_clear_prompt_cache_with_a_model() {
     let model = TinyChat::new("cancel");
     let chat = model.source();
-    let pc = std::env::temp_dir().join(format!("oxinfer-status-pc-{}", std::process::id()));
+    let pc = oxinfer::testdir::path("status-pc");
     let _ = std::fs::remove_dir_all(&pc);
     fake_snapshot(&pc, "other", "another-model", "gemma3", &[1, 2, 3]);
     let s = serve(&format!("web=1; model=chat={chat}; prompt_cache={}", pc.display()));
@@ -3647,7 +3647,7 @@ fn chats_on_used_sessions_match_alone() {
 /// layer (rounds alone, plain batched steps beside other requests).
 #[test]
 fn qwen4_chats_on_used_sessions_match_alone() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-server-used-qwen4-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("server-used-qwen4");
     oxinfer::qwen::tiny::write_qwen4(&dir, false).unwrap();
     for mtp in [0, 1] {
         used_sessions_match_alone(&format!("{},device=cpu,mtp={mtp},lookup=0", dir.display()));
@@ -3830,7 +3830,7 @@ fn web_load_names_a_listed_model() {
 /// different lengths and prompt lookup on (its default) and off.
 #[test]
 fn deepseek41_concurrent_chats_match_alone() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-parallel-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("ds41-server-parallel");
     oxinfer::deepseek4::tiny::write_chat(&dir, true, json!({})).unwrap();
     let prompts: Vec<String> = (0..4)
         .map(|i| format!("Request {i}. {} Tell me about it.", "The river and the lantern. ".repeat(6 * i + 1)))
@@ -3887,7 +3887,7 @@ fn deepseek41_concurrent_chats_match_alone() {
 /// and drafts again.
 #[test]
 fn qwen_drafts_concurrent_chats_match_alone() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-q35-server-parallel-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("q35-server-parallel");
     oxinfer::qwen::tiny::write(&dir, false, true).unwrap();
     let draft = dir.join("dspark-draft");
     oxinfer::qwen::tiny::write_draft(&draft, 11).unwrap();
@@ -3981,7 +3981,7 @@ fn jsonl(path: &std::path::Path) -> Vec<Value> {
 /// episodes since its last outcome.
 #[test]
 fn outcomes_for_a_session() {
-    let base = std::env::temp_dir().join(format!("oxinfer-learn-session-{}", std::process::id()));
+    let base = oxinfer::testdir::path("learn-session");
     let _ = std::fs::remove_dir_all(&base);
     let (model, learn) = (base.join("model"), base.join("learn"));
     oxinfer::qwen::tiny::write(&model, false, false).unwrap();
@@ -4073,7 +4073,7 @@ fn outcomes_for_a_session() {
 /// not logged.
 #[test]
 fn profiles_log_episodes_take_outcomes_and_switch_adapters() {
-    let base = std::env::temp_dir().join(format!("oxinfer-learn-server-{}", std::process::id()));
+    let base = oxinfer::testdir::path("learn-server");
     let _ = std::fs::remove_dir_all(&base);
     let (model, learn) = (base.join("model"), base.join("learn"));
     oxinfer::qwen::tiny::write(&model, false, false).unwrap();
@@ -4365,7 +4365,7 @@ fn subdirs_of(dir: &std::path::Path) -> Vec<String> {
 /// generated list decoded by the dataset's decoder, a given list, and the request errors.
 #[test]
 fn cellgemma_perturbations() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-server-cellgemma-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("server-cellgemma");
     let _ = std::fs::remove_dir_all(&dir);
     oxinfer::cellgemma::tiny::write_tiny(&dir, 1).unwrap();
     let s = serve(&format!("model=cg={},device=cpu", dir.display()));
@@ -4473,7 +4473,7 @@ fn post_form(addr: SocketAddr, path: &str, fields: &[(&str, &str)], file: &[u8])
 /// refused as the request's fault.
 #[test]
 fn cohere_transcribe_on_the_transcription_route() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-cohere-tiny-srv-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cohere-tiny-srv");
     oxinfer::cohere_asr::tiny::write(&dir).unwrap();
     let s = serve(&format!("model=cohere={}", dir.display()));
     let a = s.addr();
@@ -4517,7 +4517,7 @@ fn cohere_transcribe_on_the_transcription_route() {
 /// encoder keeps it (tools are declared), followed by the call and the result.
 #[test]
 fn deepseek41_tool_round_with_reasoning_sent_back() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-round-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("ds41-server-round");
     oxinfer::deepseek4::tiny::write_chat(&dir, true, json!({})).unwrap();
     let s = serve(&format!("model=ds={},device=cpu", dir.display()));
     let post = |req: &Value| {
@@ -4640,7 +4640,7 @@ fn deepseek41_tool_round_with_reasoning_sent_back() {
 /// replies used to differ from run to run: the speculative test took draws of its own.)
 #[test]
 fn deepseek41_seeded_replies_repeat() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-seeded-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("ds41-server-seeded");
     oxinfer::deepseek4::tiny::write_chat(&dir, true, json!({})).unwrap();
     let s = serve(&format!(
         "model=ds={0},device=cpu; model=plain={0},device=cpu,lookup=off",
@@ -4687,7 +4687,7 @@ fn deepseek41_seeded_replies_repeat() {
 /// rounds take the draws of plain decoding, one per token whatever they drafted.
 #[test]
 fn deepseek41_seeded_replies_repeat_with_a_draft() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-ds41-server-seeded-draft-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("ds41-server-seeded-draft");
     let cfg = oxinfer::deepseek4::tiny::write_chat(&dir, true, json!({})).unwrap();
     oxinfer::deepseek4::tiny::write_draft(&dir.join("dspark-tiny.gguf"), &cfg, 7, 5).unwrap();
     let s = serve(&format!(

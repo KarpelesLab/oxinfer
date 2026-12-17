@@ -133,7 +133,7 @@ fn clients_that_stay_do_not_hold_the_server() {
 /// cluster port. Once some are free again, both ports take connections as before.
 fn both_ports_serve_again_after_running_out() {
     let Some((soft, _)) = fdlimit::limits() else { return };
-    let dir = std::env::temp_dir().join(format!("oxinfer-descriptors-test-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("descriptors-test");
     let _ = std::fs::remove_dir_all(&dir);
     let srv = serve(|o| {
         o.cluster.enabled = true;

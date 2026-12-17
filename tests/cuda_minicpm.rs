@@ -22,7 +22,7 @@ fn minicpm5_decodes_on_the_device() {
         eprintln!("no CUDA device: skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-minicpm5-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cuda-minicpm5");
     tiny::write(&dir).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();

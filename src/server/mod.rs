@@ -2633,7 +2633,7 @@ mod tests {
 
     #[test]
     fn clearing_waits_for_an_in_progress_prompt_cache_flush() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-clear-flush-{}", std::process::id()));
+        let dir = crate::testdir::path("clear-flush");
         let cache = dir.join("cache");
         crate::qwen::tiny::write_dense(&dir, false).unwrap();
         let api = api(&format!(

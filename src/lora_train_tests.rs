@@ -7,7 +7,7 @@ use crate::model::Quant;
 use crate::safetensors::ModelFiles;
 
 fn tiny_dir(tag: &str, llama: bool) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("oxinfer-lora-train-{tag}-{}", std::process::id()));
+    let dir = crate::testdir::path(&format!("lora-train-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     crate::qwen::tiny::write_dense(&dir, llama).unwrap();
     dir
@@ -220,7 +220,7 @@ fn lowest_layer_stops_early() {
 
 #[test]
 fn episodes_and_outcomes() {
-    let dir = std::env::temp_dir().join(format!("oxinfer-lora-train-log-{}", std::process::id()));
+    let dir = crate::testdir::path("lora-train-log");
     std::fs::create_dir_all(&dir).unwrap();
     let (e, o) = (dir.join("episodes.jsonl"), dir.join("outcomes.jsonl"));
     std::fs::write(

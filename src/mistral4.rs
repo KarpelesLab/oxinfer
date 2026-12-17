@@ -1476,7 +1476,7 @@ mod tests {
     /// back to an earlier position goes on as one that never held the rest, bit for bit.
     #[test]
     fn tiny_model() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-mistral4-test-{}", std::process::id()));
+        let dir = crate::testdir::path("mistral4-test");
         let cfg = tiny::write_tiny(&dir, serde_json::json!({})).unwrap();
         let files = ModelFiles::open(&dir, true).unwrap();
         std::fs::remove_dir_all(&dir).ok();

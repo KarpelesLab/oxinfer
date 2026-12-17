@@ -143,7 +143,7 @@ fn tiny_questions() -> Vec<EncodedQuestion> {
 }
 
 fn temp_dir(what: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("oxinfer-clef-{what}-{}", std::process::id()));
+    let d = crate::testdir::path(&format!("clef-{what}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

@@ -490,7 +490,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("oxinfer-longcat-avatar-{name}-{}", std::process::id()));
+        let d = crate::testdir::path(&format!("longcat-avatar-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         d
     }

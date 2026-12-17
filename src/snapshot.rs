@@ -1033,7 +1033,7 @@ mod tests {
     /// temporary file stays.
     #[test]
     fn write_atomic_from_two_threads() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-snapshot-atomic-{}", std::process::id()));
+        let dir = crate::testdir::path("snapshot-atomic");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.bin");
         let gate = std::sync::Barrier::new(2);
@@ -1062,7 +1062,7 @@ mod tests {
     }
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("oxinfer-snap-{name}-{}", std::process::id()));
+        let d = crate::testdir::path(&format!("snap-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         d
     }

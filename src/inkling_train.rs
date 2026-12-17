@@ -2049,7 +2049,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn tiny(tag: &str) -> (PathBuf, Inkling2Model<'static>) {
-        let dir = std::env::temp_dir().join(format!("oxinfer-ink-train-{tag}-{}", std::process::id()));
+        let dir = crate::testdir::path(&format!("ink-train-{tag}"));
         tiny::write_tiny(&dir, 11).unwrap();
         let cfg = Inkling2Config::load(&dir).unwrap();
         let files: &'static ModelFiles = Box::leak(Box::new(ModelFiles::open(&dir, true).unwrap()));

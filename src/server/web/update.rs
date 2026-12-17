@@ -766,7 +766,7 @@ mod tests {
 
         #[test]
         fn a_published_release_is_installed_once_idle() {
-            let dir = std::env::temp_dir().join(format!("oxinfer-web-auto-update-{}", std::process::id()));
+            let dir = crate::testdir::path("web-auto-update");
             let Some(feed) = test_feed(&dir, "v9999.0.0") else { return };
             let api = server(&dir, "", &feed);
             // (Counted, with the moment of the first.)
@@ -815,7 +815,7 @@ mod tests {
 
         #[test]
         fn nothing_is_installed_when_it_should_not_be() {
-            let dir = std::env::temp_dir().join(format!("oxinfer-web-auto-update-not-{}", std::process::id()));
+            let dir = crate::testdir::path("web-auto-update-not");
             let Some(newer) = test_feed(&dir, "v9999.0.0") else { return };
             let checked = |api: &Arc<Api>| lock(&api.web.as_ref().unwrap().updates.check).latest.clone();
             // Driven by hand as well: where the switches are off no thread polls.
@@ -874,7 +874,7 @@ mod tests {
 
         #[test]
         fn the_next_check_is_an_interval_after_the_last_answer() {
-            let dir = std::env::temp_dir().join(format!("oxinfer-web-auto-update-stamp-{}", std::process::id()));
+            let dir = crate::testdir::path("web-auto-update-stamp");
             let Some(feed) = test_feed(&dir, "v9999.0.0") else { return };
             // A stamp ten minutes old holds the answer: no feed is read (this one does not
             // exist), and the next check is due fifty minutes from now, plus the jitter.
@@ -917,7 +917,7 @@ mod tests {
 
     #[test]
     fn refused_while_a_model_loads() {
-        let dir = std::env::temp_dir().join(format!("oxinfer-web-update-{}", std::process::id()));
+        let dir = crate::testdir::path("web-update");
         std::fs::create_dir_all(&dir).unwrap();
         let feed = dir.join("release.json");
         std::fs::write(

@@ -459,7 +459,7 @@ mod tests {
         for i in 0..cfg.num_codebooks - 1 {
             add(format!("audio_decoder_mtp.heads.{i}.weight"), &[v, d]);
         }
-        let path = std::env::temp_dir().join(format!("oxinfer-tiny-fish-tower-{tag}-{}.safetensors", std::process::id()));
+        let path = crate::testdir::path(&format!("tiny-fish-tower-{tag}.safetensors"));
         write_safetensors(&path, &t);
         (cfg, path)
     }

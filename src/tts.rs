@@ -1196,7 +1196,7 @@ mod tests {
 
     #[test]
     fn model_card_languages() {
-        let d = std::env::temp_dir().join(format!("oxinfer-tts-card-{}", std::process::id()));
+        let d = crate::testdir::path("tts-card");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(
             d.join("README.md"),

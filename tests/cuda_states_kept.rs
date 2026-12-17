@@ -159,7 +159,7 @@ fn states_kept_on_the_device_reach_the_host_when_it_reads_them() {
         eprintln!("no CUDA device: skipped");
         return;
     };
-    let tmp = std::env::temp_dir().join(format!("oxinfer-cuda-states-kept-{}", std::process::id()));
+    let tmp = oxinfer::testdir::path("cuda-states-kept");
     for name in ["dense", "moe", "qwen4"] {
         let dir = tmp.join(name);
         match name {

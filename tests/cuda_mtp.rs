@@ -32,7 +32,7 @@ fn mtp_on_the_device_gives_plain_greedy_decoding() {
         eprintln!("no CUDA device: skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("oxinfer-cuda-mtp-{}", std::process::id()));
+    let dir = oxinfer::testdir::path("cuda-mtp");
     oxinfer::qwen::tiny::write(&dir, false, true).unwrap();
     let files = ModelFiles::open(&dir, true).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(&dir).unwrap();
