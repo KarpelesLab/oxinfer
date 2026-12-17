@@ -2372,7 +2372,7 @@ fn ternary(lower: &str) -> bool {
 ///
 /// Kept with the plan builders (`qwen.rs`, `model_gpu.rs`, `qwen4exp.rs`, `nemotron.rs`,
 /// `inkling*.rs`, `deepseek41_gpu.rs`) and the backends' declines (`cuda_decode.rs`): Qwen2 /
-/// Qwen2.5-VL, LFM3, MiniMax, GLM-5.3, Kimi, LongCat, Mistral Large 4, DeepSeek V4.0, ERNIE,
+/// Qwen2.5-VL, LFM3, MiniMax, GLM-5.3, Kimi, LongCat, Mistral Large 4, Mistral 5, DeepSeek V4.0, ERNIE,
 /// Raon, Ripple build no plan; CUDA declines Nemotron-H's (Mamba-2, grouped norms) and has
 /// no DeepSeek V4.1 plan, which Metal has; Ergo runs on the CPU alone; Vulkan has no decode plan.
 pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option<bool> {
@@ -2422,6 +2422,7 @@ pub fn family_decodes(kind: GpuKind, arch: Option<&str>, source: &str) -> Option
         "minimax",
         "deepseek",
         "mistral-large",
+        "nemochonk",
         "ernie",
         "lfm",
         "qwen2",

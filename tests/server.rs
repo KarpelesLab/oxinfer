@@ -4056,6 +4056,108 @@ fn deepseek41_concurrent_chats_match_alone() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Mistral 5 (the tiny one, with its MTP head): four requests at once (`parallel=4`) each get
+/// the reply they get alone (`parallel=1`, one after the other), at temperature 0, with prompts
+/// of different lengths: with prompt lookup (the default), without, and with the MTP head's
+/// drafts; with a tool list on `/v1/chat/completions`, and on `/v1/messages`, streamed or not.
+#[test]
+fn mistral5_concurrent_chats_match_alone() {
+    let dir = oxinfer::testdir::path("mi5-server-parallel");
+    oxinfer::mistral5::tiny::write_engine_model(&dir).unwrap();
+    let prompts: Vec<String> = (0..4)
+        .map(|i| format!("Request {i}. {} Tell me about it.", "The river and the lantern. ".repeat(6 * i + 1)))
+        .collect();
+    let replies = |s: &http::Running, model: &str, at_once: bool| -> Vec<Value> {
+        let addr = s.addr();
+        let model = model.to_string();
+        let ask = move |p: String| {
+            let req = json!({"model": model, "messages": [{"role": "user", "content": p}], "temperature": 0, "max_tokens": 40,
+                "return_token_ids": true});
+            let (st, body) = request(addr, "POST", "/v1/chat/completions", &req.to_string());
+            assert_eq!(st, 200, "{body}");
+            json_of(&body)["choices"][0]["token_ids"].clone()
+        };
+        if at_once {
+            let hs: Vec<_> = prompts
+                .iter()
+                .cloned()
+                .map(|p| {
+                    let ask = ask.clone();
+                    std::thread::spawn(move || ask(p))
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        } else {
+            prompts.iter().cloned().map(ask).collect()
+        }
+    };
+    let names = ["m", "plain", "mtp"];
+    let models = |parallel: usize| {
+        format!(
+            "model=m={0},device=cpu,parallel={parallel}; model=plain={0},device=cpu,lookup=off,parallel={parallel}; \
+             model=mtp={0},device=cpu,mtp=on,parallel={parallel}",
+            dir.display()
+        )
+    };
+    let s = serve(&models(4));
+    let together: Vec<_> = names.iter().map(|n| replies(&s, n, true)).collect();
+    s.stop().unwrap();
+    let s = serve(&models(1));
+    let alone: Vec<_> = names.iter().map(|n| replies(&s, n, false)).collect();
+    for (which, (t, a)) in together.iter().zip(&alone).enumerate() {
+        for (i, (t, a)) in t.iter().zip(a).enumerate() {
+            assert!(
+                a.as_array().is_some_and(|x| !x.is_empty()),
+                "model {}, request {i}: {a}",
+                names[which]
+            );
+            assert_eq!(t, a, "model {}, request {i}", names[which]);
+        }
+    }
+    // The three ways of decoding give one reply.
+    assert_eq!(alone[0], alone[1], "prompt lookup");
+    assert_eq!(alone[2], alone[1], "MTP drafts");
+
+    // Both chat endpoints with a tool list, streamed or not: the same tokens.
+    let a = s.addr();
+    let q = "What is the weather in Paris?";
+    let params = json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]});
+    let oai = |stream: bool| {
+        json!({"model": "plain", "temperature": 0, "max_tokens": 24, "stream": stream,
+            "tools": [{"type": "function", "function": {"name": "get_weather", "description": "The weather in a city", "parameters": params}}],
+            "messages": [{"role": "user", "content": q}]})
+    };
+    let (st, out) = request(a, "POST", "/v1/chat/completions", &oai(false).to_string());
+    assert_eq!(st, 200, "{out}");
+    let v = json_of(&out);
+    let n = v["usage"]["completion_tokens"].as_u64().unwrap();
+    assert!(n > 0 && v["usage"]["prompt_tokens"].as_u64().unwrap() > 20, "{out}");
+    let (st, out) = request(a, "POST", "/v1/chat/completions", &oai(true).to_string());
+    assert_eq!(st, 200, "{out}");
+    assert!(out.contains("data: [DONE]"), "{out}");
+    let ant = |stream: bool| {
+        json!({"model": "plain", "temperature": 0, "max_tokens": 24, "stream": stream,
+            "tools": [{"name": "get_weather", "description": "The weather in a city", "input_schema": params}],
+            "messages": [{"role": "user", "content": q}]})
+    };
+    let (st, out) = request(a, "POST", "/v1/messages", &ant(false).to_string());
+    assert_eq!(st, 200, "{out}");
+    let m = json_of(&out);
+    assert_eq!(m["usage"]["output_tokens"].as_u64(), Some(n), "{out}");
+    // (The same prompt, token for token: all of it but the last token is read from the cache.)
+    let u = &m["usage"];
+    let fed = u["input_tokens"].as_u64().unwrap() + u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    assert_eq!(Some(fed), v["usage"]["prompt_tokens"].as_u64(), "{out}");
+    assert_eq!(u["input_tokens"].as_u64(), Some(1), "{out}");
+    let (st, out) = request(a, "POST", "/v1/messages", &ant(true).to_string());
+    assert_eq!(st, 200, "{out}");
+    for e in ["event: message_start", "event: message_delta", "event: message_stop"] {
+        assert!(out.contains(e), "{e} missing: {out}");
+    }
+    s.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A DSpark draft on a model with recurrent layers (the tiny Qwen3.5, and its MTP head): four
 /// requests at once (`parallel=4`: their replies handed over to plain steps, batched) each get
 /// the reply they get alone (`parallel=1`, one after the other), at temperature 0, and so does
