@@ -147,10 +147,10 @@ int64_t oxi_cache_remove(const char *cache_dir, const char *name);
  *   prompt_reuse=exact|any  what a prompt keeps of its session (default exact: only what a
  *                        session that held nothing computes, read in the prompt's own passes;
  *                        any: the longest shared prefix)
- *   prompt_cut_min=N     tokens a prompt has before its first cut (default 128 with a GPU
- *                        backend, 0 on the CPU; a prefill chunk at most): a shorter system
- *                        prompt is read with the first message in one pass and a shorter
- *                        prompt whole, and they are read again by the next request
+ *   prompt_cut_min=N     tokens a prompt has before its first cut (default 0: every cut; a
+ *                        prefill chunk at most): a shorter system prompt is read with the
+ *                        first message in one pass and a shorter prompt whole, and they are
+ *                        read again by the next request
  *   cache_dir=PATH       where repo ids are downloaded
  *   gpu_exact=0|1        GPU matmuls bit-identical to the CPU (default 0: M5/A19 matrix
  *                        units, half-precision inputs; CUDA prompts of GGUF models in f16

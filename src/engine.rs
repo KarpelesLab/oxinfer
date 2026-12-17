@@ -457,14 +457,16 @@ pub struct EngineOptions {
     /// ([`crate::generate::prompt_cuts_min`]). A system prompt shorter than this is read with
     /// the first message in one pass, and a whole prompt shorter than this in one pass with
     /// its last token, where each cut costs a pass: on a GPU a pass has a floor of time (40 ms
-    /// on Qwen4-35B-A3B on a DGX Spark, the time of 100 more tokens in a longer pass). What is
-    /// not cut is not kept: another conversation with the same short system prompt, the same
-    /// short prompt sent again and the turn after a short conversation read those tokens
-    /// again, fewer than this many. The passes still follow from the prompt and the options
+    /// on Qwen4-35B-A3B on a DGX Spark), so the first prompt after a system prompt no session
+    /// holds is read in half the time or less. What is not cut is not kept: another
+    /// conversation with the same short system prompt, the same short prompt sent again and
+    /// the turn after a short conversation read those tokens again, fewer than this many,
+    /// which costs each of them more than the cut cost once (docs/performance.md, "A minimum
+    /// before a prompt's first cut"). The passes still follow from the prompt and the options
     /// alone, so a reply does not depend on what its session held either way.
     ///
-    /// Default [`crate::generate::default_prompt_cut_min`]: 128 with a GPU backend, 0 on the
-    /// CPU (every cut is made, as before the option). Key `prompt_cut_min`.
+    /// Default 0: every cut is made. For a server whose requests each come with a short
+    /// system prompt of their own, 128. Key `prompt_cut_min`.
     pub prompt_cut_min: Option<usize>,
     /// Qwen4 models: a loop adapter (recurrent depth, see [`crate::qwen4_loop`]): its canonical
     /// checkpoint (`ckpt_best.safetensors` with `ckpt_best.json` beside it), a folder holding it
@@ -3723,9 +3725,7 @@ impl Engine {
             pcache_pending: false,
             checkpoints: opts.prompt_checkpoints.unwrap_or(DEFAULT_PROMPT_CHECKPOINTS),
             exact_reuse: opts.prompt_reuse_exact.unwrap_or(true),
-            cut_min: opts
-                .prompt_cut_min
-                .unwrap_or_else(|| crate::generate::default_prompt_cut_min(gpu.is_some())),
+            cut_min: opts.prompt_cut_min.unwrap_or(0),
             media_texts: Default::default(),
             passes: Vec::new(),
             pass_keys: Vec::new(),

@@ -347,9 +347,9 @@ pub fn prompt_cuts_at(shared: usize, turns: &[usize], skip: usize, len: usize, l
 /// earlier turn's prompt less its last token and the prompt less its own last token when they
 /// are), so a short system prompt is read with the first message in one pass, and a prompt
 /// shorter than `min` whole, its last token in that pass. A device whose passes have a floor
-/// of time reads such a prompt faster ([`default_prompt_cut_min`]), and what is not cut is
-/// not kept: the next prompt reads those tokens again, fewer than `min` of them before its
-/// first cut.
+/// of time reads such a prompt faster, and what is not cut is not kept: the next prompt
+/// reads those tokens again, fewer than `min` of them before its first cut
+/// ([`crate::engine::EngineOptions::prompt_cut_min`], 0 by default: every cut).
 ///
 /// Whether a cut is there follows from its position alone, so two prompts with the same
 /// tokens up to a cut both have it or both lack it, and the passes over a prompt still follow
@@ -360,17 +360,6 @@ pub fn prompt_cuts_min(shared: usize, turns: &[usize], skip: usize, len: usize, 
     cuts.retain(|&b| b >= min);
     cuts
 }
-
-/// Tokens a prompt has before its first cut when none is asked for
-/// ([`crate::engine::EngineOptions::prompt_cut_min`]), of the engine and of the command line:
-/// [`GPU_PROMPT_CUT_MIN`] with a GPU backend (`gpu`), where a pass costs about as much as that
-/// many more tokens in a longer one; 0 on the CPU, whose passes cost what their tokens do.
-pub fn default_prompt_cut_min(gpu: bool) -> usize {
-    if gpu { GPU_PROMPT_CUT_MIN } else { 0 }
-}
-
-/// [`default_prompt_cut_min`] with a GPU backend.
-pub const GPU_PROMPT_CUT_MIN: usize = 128;
 
 /// Where the pass that starts at `start` of a prompt part ending at `to` ends: `chunk` tokens
 /// on, or at `to`; inside a run of the soft tokens `soft` (ascending positions, those of a

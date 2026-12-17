@@ -371,7 +371,7 @@ fn usage() -> ! {
          \x20 --preload            with --mmap, touch all weight pages before starting\n\
          \x20 --profile            print per-operation timing breakdown\n\
          \x20 --prefill-chunk N    tokens per prefill chunk (default 512 on CPU, 1024 with a GPU backend)\n\
-         \x20 --prompt-cut-min N   tokens a prompt has before its first cut (default 0 on CPU, 128 with a GPU backend)\n\
+         \x20 --prompt-cut-min N   tokens a prompt has before its first cut (default 0: every cut)\n\
          \x20 --draft DIR          speculative decoding with a DSpark draft (Qwen, Gemma 4, Mistral Large 4,\n\
          \x20                      DeepSeek V4: a Hugging Face draft folder / repo id or a dflash GGUF; greedy\n\
          \x20                      and sampled, same output distribution; `auto`: the one beside the model or\n\
@@ -2636,11 +2636,6 @@ fn run(mut args: Args) -> Result<()> {
     args.prefill_chunk = Some(
         args.prefill_chunk
             .unwrap_or_else(|| oxinfer::generate::default_prefill_chunk(inkling, gpu.is_some(), device_memory(&args).limits_app())),
-    );
-    // (And one rule for where a prompt is cut, `generate::prompt_cuts_min`.)
-    args.prompt_cut_min = Some(
-        args.prompt_cut_min
-            .unwrap_or_else(|| oxinfer::generate::default_prompt_cut_min(gpu.is_some())),
     );
     if oxinfer::omnigen2::is_omnigen2(&args.model) {
         if !omnigen2_cli::is_understanding(&args) {
