@@ -1367,7 +1367,12 @@ mod tests {
                 .map(|(&t, l)| (t, l.top.iter().map(|&(k, p)| (k, p.to_bits())).collect()))
                 .collect()
         };
-        let system = "You answer briefly and in plain words. ".repeat(12);
+        // A long prompt (over `batch::SHORT_PROMPT` tokens of these tokenizers, one a byte) whose
+        // contexts stay under 512 positions: past that Inkling-2's attention on the CPU reads
+        // the keys in as many slices as keep the cores busy (`attend_grouped`), so the last
+        // bits of a step are those of the pool's thread count, which other lib tests change
+        // while this one runs (`pool::init` in `gradients_do_not_depend_on_the_thread_count`).
+        let system = "You answer briefly and in plain words. ".repeat(8);
         let users = [
             "Name a famous library.",
             "Name a famous library.",
@@ -1417,7 +1422,7 @@ mod tests {
             // The steps wait until every request's first row does: the first step then has
             // them all, whatever the machine's timing. (Left to run, a tiny model's reply of
             // 8 tokens can be over before the next prompt is read: on an M3 Ultra, 1 ms
-            // inside the 23 ms the replies have after a prompt of 483 tokens, `decode_share`,
+            // inside the 23 ms the replies had after a prompt of 483 tokens, `decode_share`,
             // and no step had two rows.)
             let steps = p.group().hold_steps();
             drop(held);
