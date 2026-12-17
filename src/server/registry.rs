@@ -250,6 +250,9 @@ pub(crate) struct Entry {
     used_at: AtomicU64,
     /// Device memory the model took when it was loaded (0: none, or no discrete GPU).
     vram: AtomicU64,
+    /// A request used the model since it was loaded: what a model puts on its device at its
+    /// first request (the weights, when the load's check did not run) is there.
+    served: AtomicBool,
     /// While loaded: what the status page shows of it.
     details: Mutex<Option<Details>>,
     /// The prompt-cache fingerprint of the chat model, once loaded (kept after an unload, so
@@ -295,6 +298,7 @@ impl Entry {
             retired: AtomicBool::new(false),
             used_at: AtomicU64::new(now_ms()),
             vram: AtomicU64::new(0),
+            served: AtomicBool::new(false),
             details: Mutex::new(None),
             fingerprint: Mutex::new(None),
             vision: Mutex::new(None),
@@ -307,6 +311,7 @@ impl Entry {
     /// Forgets the loaded model's figures (it was just unloaded); returns the bytes it counted.
     fn unloaded(&self) -> u64 {
         self.vram.store(0, Ordering::Relaxed);
+        self.served.store(false, Ordering::Relaxed);
         *lock(&self.details) = None;
         self.bytes.swap(0, Ordering::Relaxed)
     }
@@ -1085,6 +1090,7 @@ impl Registry {
         }
         entry.last_used.store(self.clock.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
         entry.used_at.store(now_ms(), Ordering::Relaxed);
+        entry.served.store(true, Ordering::Relaxed);
         Ok(Lease { entry, guard })
     }
 
@@ -1230,7 +1236,10 @@ impl Registry {
     /// Unloads the least recently used idle model that runs on the device, for a request of
     /// another model that found no memory there ([`crate::gpu::decode::add_model_hook`]): a
     /// decode plan, the weights it reads or a session's KV copies. False when no such model
-    /// is idle. The model comes back at its next request (a load).
+    /// is idle. The model comes back at its next request (a load). The models a request used
+    /// go first: one that was only loaded may hold next to nothing there (six Qwen3.5-4B
+    /// preloaded without the load's check: 0.3 GB of the card each, 3.1 GB once used), and
+    /// unloading it would free no room and cost its next request a load.
     pub(crate) fn free_device_model(&self) -> bool {
         let entries = self.all();
         let mut victims: Vec<&Entry> = entries
@@ -1244,7 +1253,7 @@ impl Registry {
                         .is_some_and(|d| d.device.as_deref().is_some_and(|d| d != "cpu"))
             })
             .collect();
-        victims.sort_by_key(|e| e.last_used.load(Ordering::Relaxed));
+        victims.sort_by_key(|e| (!e.served.load(Ordering::Relaxed), e.last_used.load(Ordering::Relaxed)));
         victims
             .into_iter()
             .any(|v| self.drop_model(v, "to make room on the device for a request of another model"))
