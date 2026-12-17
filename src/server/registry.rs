@@ -2005,9 +2005,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The small files of a repository that its kind is told from.
-const PROBE: [&str; 7] = [
+const PROBE: [&str; 8] = [
     "model_index.json",
     "config.json",
+    // (Mistral 5: Mistral's own configuration, no transformers one.)
+    "params.json",
     "modules.json",
     "llm_config.json",
     "vit_config.json",
@@ -2173,7 +2175,7 @@ fn local_path(source: &str, cache_dir: Option<&Path>) -> Option<PathBuf> {
                     .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(&want))
             })
         }
-        None => ["config.json", "model_index.json", "modules.json", "meta.yaml"]
+        None => ["config.json", "model_index.json", "modules.json", "meta.yaml", "params.json"]
             .iter()
             .any(|f| dir.join(f).is_file())
             .then_some(dir),

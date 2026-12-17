@@ -72,6 +72,9 @@ use std::path::Path;
 /// The model type of a Mistral 5 checkpoint in Mistral's layout (it has no `config.json`).
 pub const MODEL_TYPE: &str = "mistral_large5";
 
+/// The small files of a release in Mistral's layout: its configuration and its tokenizer.
+pub const NATIVE_FILES: [&str; 2] = ["params.json", "tekken.json"];
+
 /// Whether `model_type` (or a GGUF architecture) is this family.
 pub fn is_model_type(mt: &str) -> bool {
     matches!(mt, MODEL_TYPE | "nemochonk" | "mistral5")

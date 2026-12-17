@@ -1689,6 +1689,17 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
         .filter(|f| list.contains_key(**f))
         .map(|f| f.to_string())
         .collect();
+    // Mistral 5: Mistral's own files only (`params.json`, the tekken vocabulary), no
+    // transformers configuration.
+    let native = !list.contains_key("config.json") && list.contains_key("params.json");
+    if native {
+        files.extend(
+            crate::mistral5::NATIVE_FILES
+                .iter()
+                .filter(|f| list.contains_key(**f))
+                .map(|f| f.to_string()),
+        );
+    }
     // Qwen4: no tokenizer.json at the top (a tiktoken vocabulary and Python code), the
     // conventional tokenizer and its chat template in `tokenizer-compat/`.
     if !list.contains_key("tokenizer.json") {
@@ -1761,7 +1772,7 @@ fn repo_files(repo: &str, list: &Listing, meta: &mut Meta, dir: Option<&Path>) -
     // config.json's `transformers_weights`) when there is no transformers-named copy.
     let index = ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
         .into_iter()
-        .find(|n| list.contains_key(*n) && (n.starts_with("model") || list.contains_key("config.json")));
+        .find(|n| list.contains_key(*n) && (n.starts_with("model") || list.contains_key("config.json") || native));
     if list.contains_key("model.safetensors") {
         files.push("model.safetensors".into());
     } else if let Some(index) = index {
@@ -2533,6 +2544,41 @@ mod tests {
         assert_eq!(
             crate::model_cache::folder_name("Lightricks/LTX-2.5").unwrap(),
             crate::model_cache::folder_name(f::MIRROR).unwrap()
+        );
+    }
+
+    /// mistralai/NemoChonk-Nano-95B-A7B-Preview: Mistral's own files only, the shards its index
+    /// names.
+    #[test]
+    fn mistral5_native_layout() {
+        let names = [
+            "LICENSE",
+            "README.md",
+            "consolidated-00001-of-00002.safetensors",
+            "consolidated-00002-of-00002.safetensors",
+            "consolidated.safetensors.index.json",
+            "params.json",
+            "tekken.json",
+        ];
+        let index = br#"{"weight_map": {"a": "consolidated-00001-of-00002.safetensors", "b": "consolidated-00002-of-00002.safetensors"}}"#;
+        let got = repo_files(
+            "org/name",
+            &listing_of(&names),
+            &mut |n| match n {
+                "consolidated.safetensors.index.json" => Ok(index.to_vec()),
+                _ => bail!("{n}: not to be read"),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            [
+                "params.json",
+                "tekken.json",
+                "consolidated-00001-of-00002.safetensors",
+                "consolidated-00002-of-00002.safetensors"
+            ]
         );
     }
 

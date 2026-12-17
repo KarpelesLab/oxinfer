@@ -137,6 +137,11 @@ pub fn tiny_params(vocab: usize, over: Value) -> Value {
     j
 }
 
+/// The tiny model with the tokenizer of [`tiny_tekken`], as the engine loads it.
+pub fn write_engine_model(dir: &Path) -> Result<Mistral5Config> {
+    write_tiny(dir, &tiny_params(TINY_VOCAB, json!({})))
+}
+
 enum Data {
     /// Stored as bf16.
     F(Vec<f32>),

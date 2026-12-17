@@ -6471,7 +6471,9 @@ pub fn trained_context(model: &Path) -> Option<usize> {
         return usize::try_from(n).ok().filter(|&n| n > 0);
     }
     let dir = if model.is_dir() { model } else { model.parent()? };
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
+    // (Mistral 5: `params.json`.)
+    let config = std::fs::read(dir.join("config.json")).or_else(|_| std::fs::read(dir.join("params.json")));
+    let v: serde_json::Value = serde_json::from_slice(&config.ok()?).ok()?;
     ["max_position_embeddings", "max_sequence_length", "seq_length", "model_max_length"]
         .iter()
         .find_map(|k| {
@@ -9064,8 +9066,8 @@ mod tests {
     /// tiny dense Qwen3, a tiny Llama, a tiny Ripple and a tiny Mistral (states cut back to
     /// any position; the two for the families off the Qwen path: Mistral, LongCat, Ripple,
     /// Amazon Ergo), and on sessions that go back to checkpoints: a tiny Qwen3.5 (recurrent
-    /// layers), a tiny Kimi and a tiny Raon (KDA / RDA states) and a tiny Nemotron (Mamba
-    /// states) and a tiny Qwen4 (recurrent layers, the n-gram conv state and contexts, the
+    /// layers), a tiny Kimi and a tiny Raon (KDA / RDA states), a tiny Nemotron (Mamba
+    /// states), a tiny Mistral 5 (recurrent states and an indexer's keys) and a tiny Qwen4 (recurrent layers, the n-gram conv state and contexts, the
     /// indexer's keys), plain, with its MTP layer and with a loop adapter (six layers, three
     /// of them run three times on caches of their own). Those hold a checkpoint of the head's
     /// end, of the prompt's last cut and of the last pass end before it.
@@ -9080,6 +9082,7 @@ mod tests {
             "kimi",
             "raon",
             "nemotron",
+            "mistral5",
             "qwen4",
             "qwen4-mtp",
             "qwen4-loop",
@@ -9088,7 +9091,7 @@ mod tests {
             let dir = crate::testdir::path(&format!("reuse-{name}"));
             let adapter = dir.join("loop").join(crate::qwen4_loop::CKPT);
             write_reuse_model(name, &dir);
-            let checkpointed = matches!(name, "qwen35" | "kimi" | "raon" | "nemotron") || name.starts_with("qwen4");
+            let checkpointed = matches!(name, "qwen35" | "kimi" | "raon" | "nemotron" | "mistral5") || name.starts_with("qwen4");
             let load = |reuse: &str| {
                 let mut o = cpu_options();
                 o.set("prefill_chunk", "8").unwrap();
@@ -9278,6 +9281,7 @@ mod tests {
             "kimi" => crate::kimi::tests::write_engine_model(dir),
             "raon" => crate::raon::tests::write_engine_model(dir),
             "nemotron" => crate::nemotron::tests::write_engine_model(dir),
+            "mistral5" => drop(crate::mistral5::tiny::write_engine_model(dir).unwrap()),
             "mistral" => drop(crate::mistral4::tiny::write_tiny(dir, serde_json::json!({})).unwrap()),
             "qwen35" => crate::qwen::tiny::write(dir, false, false).unwrap(),
             "qwen3" | "llama" => crate::qwen::tiny::write_dense(dir, name == "llama").unwrap(),
@@ -9308,6 +9312,7 @@ mod tests {
             "kimi",
             "raon",
             "nemotron",
+            "mistral5",
             "qwen4",
             "deepseek4",
             "deepseek41",
@@ -9327,7 +9332,8 @@ mod tests {
             let written = trained_context(&dir);
             assert_eq!(written, after(&dir), "{name}: as written");
             // With the context a release states.
-            let file = dir.join("config.json");
+            // (Mistral 5 states it in `params.json`.)
+            let file = dir.join(if name == "mistral5" { "params.json" } else { "config.json" });
             let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
             let said = 123_456usize;
             match config.get_mut("text_config").filter(|t| t.is_object()) {
@@ -9363,7 +9369,9 @@ mod tests {
         let schema = crate::constrain::ResponseFormat::JsonSchema(
             serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}),
         );
-        for name in ["qwen3", "llama", "qwen35", "ripple", "mistral", "kimi", "raon", "nemotron"] {
+        for name in [
+            "qwen3", "llama", "qwen35", "ripple", "mistral", "kimi", "raon", "nemotron", "mistral5",
+        ] {
             let dir = crate::testdir::path(&format!("reuse-send-{name}"));
             write_reuse_model(name, &dir);
             let load = |reuse: &str| {
@@ -9442,6 +9450,19 @@ mod tests {
                 sent.push(Message::assistant(r.text.clone()));
             }
             assert!(whole == asks.len() || !as_written, "{name}: {whole}");
+            // (A format that renders whole conversations, Mistral 5's, gives the session's
+            // messages again each turn: what it keeps of the cache is the prefix they share,
+            // counted as cached.)
+            if e.whole_conversations() {
+                let mut a = load("any");
+                a.send(asks[0], &mut quiet).unwrap();
+                let held = a.context_len();
+                let a2 = a.send(asks[1], &mut quiet).unwrap();
+                assert!(a2.stats.cached_tokens > 0 && a2.stats.cached_tokens <= held, "{name}");
+                assert!(a.context_len() > held, "{name}");
+                std::fs::remove_dir_all(&dir).ok();
+                continue;
+            }
             // `prompt_reuse=any`: after the whole cache.
             let mut a = load("any");
             a.send(asks[0], &mut quiet).unwrap();
@@ -9452,7 +9473,7 @@ mod tests {
             assert!(a.context_len() >= held + a2.stats.prompt_tokens, "{name}");
             // Without checkpoints a session that cannot go back otherwise goes on after its
             // cache too.
-            if matches!(name, "qwen35" | "kimi" | "raon" | "nemotron") {
+            if matches!(name, "qwen35" | "kimi" | "raon" | "nemotron" | "mistral5") {
                 let mut o = cpu_options();
                 o.set("prompt_checkpoints", "0").unwrap();
                 let mut e = Engine::load(dir.to_str().unwrap(), &o).unwrap();
@@ -9695,10 +9716,10 @@ mod tests {
     /// checkpoint beside the one of the prompt's last cut: a prompt that grew keeps as much.
     #[test]
     fn a_raw_prompt_that_grows_keeps_its_chunks() {
-        for name in ["qwen3", "llama", "qwen35", "mistral", "kimi", "raon", "nemotron"] {
+        for name in ["qwen3", "llama", "qwen35", "mistral", "kimi", "raon", "nemotron", "mistral5"] {
             let dir = crate::testdir::path(&format!("reuse-raw-{name}"));
             write_reuse_model(name, &dir);
-            let checkpointed = matches!(name, "qwen35" | "kimi" | "raon" | "nemotron");
+            let checkpointed = matches!(name, "qwen35" | "kimi" | "raon" | "nemotron" | "mistral5");
             let load = || {
                 let mut o = cpu_options();
                 o.set("prefill_chunk", "8").unwrap();
@@ -9726,7 +9747,7 @@ mod tests {
                 // one at the last chunk end before that, and at most one older (the default
                 // `prompt_checkpoints` of 2, and one). (Kimi's and Raon's sessions also go
                 // back inside their last pass, which is no checkpoint.)
-                if matches!(name, "qwen35" | "nemotron") {
+                if matches!(name, "qwen35" | "nemotron" | "mistral5") {
                     let at: Vec<usize> = (1..n).filter(|&p| e.lm.reachable(p) == p).collect();
                     let end = (n - 2) / 8 * 8;
                     assert!(at.len() <= DEFAULT_PROMPT_CHECKPOINTS + 1, "{name}: checkpoints at {at:?}");
