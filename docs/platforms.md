@@ -433,9 +433,14 @@ program's), Qwen3.5-4B Q4_K_M (2.7 GB of weights, 3.1 GB of the card once a requ
   holding the card. With the check each load holds its weights, so the load that finds the
   card short unloads the least recently used model ("unloaded m1 (2.7 GB) to make room on the
   GPU"), and a request for an unloaded model loads it again in 1.2 s and runs on the card:
-  1.8 s for the same 96 tokens. Left as found: a request of a model whose weights are not
-  on the card yet, beside idle models of the same server that fill it, still waits and goes
-  to the host when the check was off or left out.
+  1.8 s for the same 96 tokens. A request of a model whose weights are not on the card yet,
+  beside idle models of the same server that fill it, waited and went to the host when the
+  check was off or left out; it now has the least recently used idle model that a request
+  used unloaded ("unloaded m1 (2.7 GB) to make room on the device for a request of another
+  model") and runs on the card: 0.86 s for the 96 tokens of the fifth model in the same run
+  (six preloaded with `OXINFER_GPU_CHECK=0`, four used, the card at 14,659 MiB), where it
+  took 19.2 s. A request that still ends on the host says so (docs/server.md, "A request
+  left to the host").
 - A command-line run did not ask for room before its check (`devcheck::load_rows`; the
   engine's load did): beside the two Qwen models, Gemma's check built what it could of the
   plan (the card's peak 15,085 MiB against 14,823), compared nothing and took 0.49 s. It

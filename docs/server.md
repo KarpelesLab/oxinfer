@@ -1474,6 +1474,56 @@ averages of 5 to 9; the binaries built with `--profile ci`.
   request's first token comes when a reply has ended without turns, and while both are
   still being written with turns of 48 tokens; every reply is its conversation's alone).
 
+##### A request left to the host
+
+December 18, the same card (an RTX 5080, 16 GB, 1.9 to 2.2 GB of it another process's).
+Three ways a request still ended on the host without a word, or after a wait that an idle
+model of the same server made pointless:
+
+- **Idle models give the card too.** Room for a decode plan, for the weights it reads or for
+  a session's copy of its caches was asked of the idle sessions (their copies), then
+  waited for. What is asked last now is the server's least recently used idle model on the
+  device (`gpu::decode::add_model_hook`, `Registry::free_device_model`; "unloaded m1 (2.7
+  GB) to make room on the device for a request of another model"): the models a request
+  used first, since a model that was only loaded may hold next to nothing there. It comes
+  back at its next request, a load. Six Qwen3.5-4B Q4_K_M preloaded with the load's check
+  off, requests of 96 tokens to four of them (the card at 14,659 MiB), then to the fifth:
+  **0.86 s on the card, where it waited 15 s and wrote its reply on the host (19.2 s)**;
+  the sixth 0.87 s, and the first, unloaded for them, 1.8 s with its load. A model in use
+  is never unloaded, and a batched step does not unload one for a row.
+- **A request left to the host says so.** Where the room cannot be made (nothing idle, or
+  the weights and the copy together are more than the card) the request runs on the host,
+  as before, and now tells it in four places, once a request (`batch::on_host`):
+  - stderr: `[device: no memory for the copy of the session's KV caches (3520 MB for 8192
+    positions): this request runs on the host where the device had no room]`, or `no room
+    for the decode plan (N MB free)`;
+  - the request's entry in `GET /api/web/requests` and `/api/web/activity`: `"host": "no
+    memory for ..."` beside `turn`, kept in the finished requests (`recent`);
+  - `GET /health` and `GET /api/web/activity`: `"host_fallbacks": {"count": N, "last":
+    "...", "seconds_ago": S}`, the requests of this process that ran on the host for want
+    of room (`/health` stays `ok`: nothing is wrong with the device);
+  - the response: `usage.host_fallback` with the reason (absent otherwise), and
+    `Stats::host` for the library's caller.
+
+  Gemma 4 26B-A4B UD-IQ2_XXS with a prompt of 8,000 tokens on that card (3.5 GB of copies
+  beside 9.9 GB of weights) is such a request: read on the host at 386 tok/s, with the
+  line above where nothing was printed.
+- **A long prompt's time on the host was page faults**, not the card and not the transfer:
+  [Gemma 4 26B-A4B](gemma-4-26b.md) at 4,000 tokens, 1,228 to 1,414 tok/s in a new session
+  and 7,888 to 7,897 in a session that starts over in its own caches, which is what a
+  server's request that shares nothing with its session's now does for the Gemma family
+  too (`Model::renew_session`).
+
+`tests/cuda_host_fallback.rs` (the tiny Qwen3.5 with `cuda::set_kv_budget` and
+`cuda::set_plan_room` for the card's memory: a request without memory for its copies says
+so once, in its statistics, to the hook and in the count, and not when it runs on the
+device; an idle model is unloaded for a plan without room and the request is the device's;
+through a server, the second model's request has the first unloaded and neither `usage`
+nor `/health` tells of a fallback, and with a card that stays full all of them do).
+Not done: the copy of a session's caches is still sized for the whole context at once
+(powers of two), so a prompt whose copy does not fit runs on the host as a whole rather
+than up to where the card ends.
+
 DeepSeek V4.1 on Metal batches its decode steps the same way (`Plan::pass_each` of
 `src/metal_ds41.rs`, up to 16 rows): the matvecs over all the rows on the exact multi-token
 kernels, everything that touches a session's state (its window, its compressed entries, its

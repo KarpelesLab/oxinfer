@@ -438,11 +438,49 @@ Decoding 184 to 189 tok/s either way. The kernel is 19% to 28% faster at 500 tok
 to 124% at 2,000. Past one pass of the prefill plan (2,048 tokens) the card's part is no
 longer what a prompt costs: the two passes of 4,000 tokens take 260 and 275 ms on the device
 (`OXINFER_CUDA_DECODE_TRACE=1`) and the prompt 2.5 s, the rest on the host between and after
-them (0.3 to 0.6 s and 1.7 to 1.9 s; not attributed further, most likely the 1.8 GB of the
-session's caches coming down from the card, which a unified-memory device does not copy). At
-8,000 tokens the session's copy of its caches (3.7 GB at 8,192 positions) no longer fits beside
-the weights: "no VRAM for the KV caches" under `OXINFER_GPU_PLAN_DEBUG`, nothing without it,
-and the prompt is read on the host at 106 to 152 tok/s; the card was at 15,392 MiB at 4,000.
+them (0.3 to 0.6 s and 1.7 to 1.9 s). At 8,000 tokens the session's copy of its caches (3.7 GB
+at 8,192 positions) no longer fits beside the weights: "no VRAM for the KV caches" under
+`OXINFER_GPU_PLAN_DEBUG`, nothing without it, and the prompt is read on the host at 106 to 152
+tok/s; the card was at 15,392 MiB at 4,000.
+
+**Where the host's time went, and a session that starts over (December 18).** Timers in the
+plan (`OXINFER_CUDA_DECODE_TRACE=1` prints them) put the 2 s on one thing: the first writes
+to the session's caches. A pass of 2,048 tokens brings 0.9 GB of new keys and values down;
+they land in the plan's pinned buffer 2 ms after the kernels that wrote them, and a host
+thread copies them into the session's caches under the later layers' kernels. That copy took
+1.3 to 2.0 s a pass (1.1 to 1.7 s of it the page faults alone, measured by writing zeros
+first; 0.05 s once the pages exist), beside 0.24 to 0.26 s of kernels: a new session's caches
+are memory nothing wrote yet. It is not the transfer, and not huge pages
+(`OXINFER_HUGE_PAGES=0`: 1.3 to 1.6 s). Copying on the pool's threads made it worse (5 to 7 s
+a pass, 300 to 350 tok/s: the faults of many threads on one mapping wait for each other), so
+that was not kept.
+
+What a server pays it for was a choice of the engine's, not the card's: a request that
+shares nothing with its session's conversation started a new session
+(`Engine::start_over`), and so wrote fresh memory at every prompt. A Gemma session now starts
+over in its own caches, as a Qwen session does (`Model::renew_session`: the caches cut to
+nothing, their memory and the device's copies kept, up to 8,192 positions of room; the logits
+after it are a new session's bit for bit, on the host and on the device:
+`tests/gpu_gemma_renew.rs`). `parity_bench ... start_over=1` measures it, best of 3, two
+rounds in turn, tok/s:
+
+| prompt tokens | a new session | a session that starts over |
+|---:|---:|---:|
+| 500 | 5,774 to 6,214 | 6,679 to 6,735 |
+| 2,000 | 989 to 1,604 | 8,295 to 8,327 |
+| 4,000 | 1,228 to 1,414 | 7,888 to 7,897 |
+
+(The 2,000-token row of the table above was a session whose caches the 500-token run had
+grown; here each length runs after a warm-up of its own, so the new session writes 0.9 GB of
+fresh memory at 2,000 too.) A session's first long prompt still pays the faults once: the
+command line, and the first request of each of a server's sessions.
+
+At 8,000 tokens the copy of the caches still does not fit the 16 GB card (3.5 GB for 8,192
+positions beside 9.9 GB of weights and the 1.9 GB another program holds; nothing of the same
+server is idle to unload). The request runs on the host, 386 tok/s for the prompt on this
+build, and now says so: `[device: no memory for the copy of the session's KV caches (3520 MB
+for 8192 positions): this request runs on the host where the device had no room]`, the
+request's entry and `GET /health` (docs/server.md, "A request left to the host").
 
 Against the CPU (`pf_check`, 48 greedy tokens after the first N tokens of `docs/server.md`), on
 this 2-bit file, whose distributions are flatter than the Q4_0's:

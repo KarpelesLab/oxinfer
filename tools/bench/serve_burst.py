@@ -4,11 +4,12 @@
 whether every reply is the text its request gets alone.
 
   tools/bench/serve_burst.py --url http://127.0.0.1:8080 --model m --n 8,16,24 \\
-      --kind identical|shared|distinct --tokens 100|2000 --max-tokens 64 --ref DIR [--alone]
+      --kind identical|shared|distinct|essay --tokens 100|2000 --max-tokens 64 --ref DIR [--alone]
 
 `identical`: the same conversation N times. `shared`: one system prompt of about `--tokens`
 tokens, a different question each. `distinct`: no system prompt, a different user message of
-about `--tokens` tokens each, different from its first word on.
+about `--tokens` tokens each, different from its first word on. `essay`: a different request
+for an essay each, about 30 tokens (a run bound by decoding: `--max-tokens 128`).
 
 `--alone` sends the prompts one after the other instead and writes each reply to `--ref DIR`
 (named by the prompt's hash); without it the burst's replies are compared with the files there.
@@ -55,7 +56,11 @@ def conversations(kind, tokens, n, tag):
     out = []
     for i in range(n):
         q = f"In three sentences, what matters most about {TOPICS[i % len(TOPICS)]}?"
-        if kind == "identical":
+        if kind == "essay":
+            out.append([{"role": "user", "content": f"Write a detailed essay of at least 400 words about "
+                         f"{TOPICS[i % len(TOPICS)]}. Explain the background first, then the main points one by "
+                         "one, and finish with a summary."}])
+        elif kind == "identical":
             out.append([{"role": "system", "content": f"Run {tag}. You answer briefly. Notes:\n{notes(tokens, 0)}"},
                         {"role": "user", "content": f"In three sentences, what matters most about {TOPICS[0]}?"}])
         elif kind == "shared":
@@ -120,7 +125,7 @@ def main():
     ap.add_argument("--url", required=True)
     ap.add_argument("--model", default="m")
     ap.add_argument("--n", default="8,16,24")
-    ap.add_argument("--kind", default="distinct", choices=["identical", "shared", "distinct"])
+    ap.add_argument("--kind", default="distinct", choices=["identical", "shared", "distinct", "essay"])
     ap.add_argument("--tokens", type=int, default=100)
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--tag", default="a")
@@ -176,8 +181,10 @@ def main():
         ptoks = [r["usage"].get("prompt_tokens", 0) for r in res]
         ttft = sorted(r["first"] - r["t0"] for r in res if r["first"])
         bad = [r["status"] for r in res if r["status"] != 200]
+        each = sorted((t - 1) / (r["last"] - r["first"]) for r, t in zip(res, toks) if r["first"] and r["last"] > r["first"])
+        each = f" ({each[0]:.1f} to {each[-1]:.1f} each)" if each else ""
         print(f"{a.kind} ~{a.tokens} N={n}{' alone' if a.alone else ''}: first token min {ttft[0]:.2f} "
-              f"median {ttft[len(ttft) // 2]:.2f} max {ttft[-1]:.2f} s; {sum(toks) / wall:.1f} tok/s in all "
+              f"median {ttft[len(ttft) // 2]:.2f} max {ttft[-1]:.2f} s; {sum(toks) / wall:.1f} tok/s in all{each} "
               f"({sum(toks)} tokens in {wall:.2f} s); prompt tokens {min(ptoks)} to {max(ptoks)}; "
               f"replies equal to alone: {same}{' ; statuses ' + str(bad) if bad else ''}", flush=True)
 

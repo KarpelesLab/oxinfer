@@ -524,32 +524,39 @@ fn prefill_inner<M: TextLm + ?Sized>(
     hs
 }
 
-/// The logits after a prompt's last token, read as a row of the next batched step of the
-/// model's decoding requests ([`crate::batch::decode_step`]) instead of a step of the
-/// request's own: None when the part left to read is not that one token (`ids` longer, soft
-/// tokens), or the request is alone on its model, where [`prefill`] reads it.
+/// The logits after a prompt's last token, read as a decode step ([`crate::batch::decode_step`])
+/// by a request of a model's sessions (a server's, [`crate::engine::EnginePool`]): a row of
+/// the next batched step of the model's decoding requests when there are others, a step of
+/// its own when it is alone. None when the part left to read is not that one token (`ids`
+/// longer, soft tokens, interventions) or the thread is in no group, where [`prefill`] reads
+/// it.
 ///
-/// A prompt's last token is a one-token step by the rule of its cuts ([`prompt_cuts`]), and a
-/// row of a batched step computes what that step computes, so the reply's bits are the same;
-/// what changes is when: the requests that come together each took a step of the model for
-/// that token, one after the other, where one step now gives all of them their first token
-/// (Qwen3.8-27B on a DGX Spark: 71 ms a step whatever its rows up to 8).
+/// A prompt's last token is a one-token pass by the rule of its cuts ([`prompt_cuts`]). The
+/// requests that come together each took a pass of the model for it, one after the other,
+/// where one step now gives all of them their first token (Qwen3.8-27B on a DGX Spark: 71
+/// ms a step whatever its rows up to 8). It is a decode step alone too, so that the first
+/// token does not depend on what else runs: a row computes what a one-token decode step
+/// computes, bit for bit, but [`prefill`]'s one-token pass takes its logits from another
+/// head on a device (`logits_device` after the pass, not the head inside the step), whose
+/// last bits differ. 1 of 24 requests of Qwen3.8-27B on a DGX Spark (CUDA) began "Tacking"
+/// as a row where it began "The" alone, until its lone request read the token as a step.
 ///
-/// With the logits comes the request's registration as a decoding one, which the caller keeps
-/// while it decodes the reply plainly ([`decode`]: its steps are rows of the same steps) and
-/// drops after: the thread is without the model's turn until then, as between two steps of a
-/// decoding loop. Dropped here, the registration took the turn back first, behind the
-/// prompts of every request that came with this one: 24 requests of Qwen3.8-27B with prompts
-/// of 130 tokens had their first tokens computed after 0.4 to 8.6 s and given after 9.3 to
-/// 11.1 s.
+/// With the logits comes the request's registration as a decoding one when the step ran as
+/// a row: the caller keeps it while it decodes the reply plainly ([`decode`]: its steps are
+/// rows of the same steps) and drops it after; the thread is without the model's turn until
+/// then, as between two steps of a decoding loop. Dropped here, the registration took the
+/// turn back first, behind the prompts of every request that came with this one: 24
+/// requests of Qwen3.8-27B with prompts of 130 tokens had their first tokens computed after
+/// 0.4 to 8.6 s and given after 9.3 to 11.1 s. None with a step of the request's own: the
+/// thread holds the turn, and what follows may be rounds.
 pub fn prompt_row<M: TextLm>(
     model: &M,
     sess: &mut M::Sess,
     ids: &[u32],
     overrides: &[(usize, Vec<f32>)],
-) -> Option<(Vec<f32>, crate::batch::Decoding)> {
+) -> Option<(Vec<f32>, Option<crate::batch::Decoding>)> {
     let &[token] = ids else { return None };
-    if !overrides.is_empty() || !crate::batch::contended() || !prompt_rows() {
+    if !overrides.is_empty() || crate::batch::member_id().is_none() || !prompt_rows() {
         return None;
     }
     let base = model.session_len(sess);
@@ -566,17 +573,20 @@ pub fn prompt_row<M: TextLm>(
         let _decode = crate::pool::decode_scope();
         crate::batch::decode_step(model, sess, token)
     };
+    // (A step of its own ran in the request's turn, which it still holds.)
+    let row = (!crate::batch::holding()).then_some(batched);
     if crate::batch::trace() {
         eprintln!(
-            "[prompt's last token: a row, {:.2} ms with its wait]",
+            "[prompt's last token: {}, {:.2} ms with its wait]",
+            if row.is_some() { "a row" } else { "a step of its own" },
             t0.elapsed().as_secs_f64() * 1e3
         );
     }
-    Some((logits, batched))
+    Some((logits, row))
 }
 
-/// `OXINFER_PROMPT_ROW=0`: a prompt's last token is a step of its request's own beside
-/// other requests too, as before December 18, 2026 ([`prompt_row`]).
+/// `OXINFER_PROMPT_ROW=0`: a prompt's last token is a pass of [`prefill`] for every request,
+/// as before December 18, 2026 ([`prompt_row`]).
 fn prompt_rows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("OXINFER_PROMPT_ROW").map_or(true, |v| v != "0"))

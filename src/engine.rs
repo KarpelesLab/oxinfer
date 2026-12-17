@@ -5921,14 +5921,14 @@ impl PendingTurn {
             };
         }
         let d: Decoded = match lm {
-            // (A prompt's last token beside other requests: a row of their next step, where
-            // the reply is decoded plainly.)
+            // (A prompt's last token in a server: a decode step, a row of the other requests'
+            // next step when there are some, where the reply is decoded plainly.)
             Lm::Gemma { model, sess, drafter }
-                if (drafter.is_none() || guided || !sampler.plain_greedy()) && ids.len() == 1 && crate::batch::contended() =>
+                if (drafter.is_none() || guided || !sampler.plain_greedy()) && ids.len() == 1 && crate::batch::member_id().is_some() =>
             {
                 let base = sess.pos;
                 let (logits, row) = match generate::prompt_row(*model, sess, &ids, &overrides) {
-                    Some((l, row)) => (l, Some(row)),
+                    Some(r) => r,
                     None => {
                         let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
                         (model.logits_device(&hs[hs.len() - model.cfg.hidden_size..], 1), None)
@@ -5976,10 +5976,11 @@ impl PendingTurn {
                 for &(p, gh, gw) in &spans {
                     sess.add_vision_span(base + p, gh, gw);
                 }
-                // (A prompt's last token beside other requests: a row of their next step, and
-                // the reply's steps after it without the turn in between: `prompt_row`.)
+                // (A prompt's last token in a server: a decode step, a row of the other
+                // requests' next step when there are some, and then the reply's steps after
+                // it without the turn in between: `prompt_row`.)
                 let (logits, row) = match generate::prompt_row(*model, sess, &ids, &overrides) {
-                    Some((l, row)) => (l, Some(row)),
+                    Some(r) => r,
                     None => {
                         let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
                         // The last row's head on the device when there is one (the CPU's took ~1-4 ms).
@@ -6252,7 +6253,7 @@ impl PendingTurn {
                     lk.opts.max_draft = lk.opts.max_draft.min(model.max_draft());
                 }
                 let (logits, row) = match generate::prompt_row(*model, sess, &ids, &overrides) {
-                    Some((l, row)) => (l, Some(row)),
+                    Some(r) => r,
                     None => {
                         let hs = generate::prefill(*model, sess, &ids, chunk, &overrides);
                         (model.logits(&hs[hs.len() - model.cfg.hidden_size..], 1), None)

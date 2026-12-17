@@ -1052,7 +1052,19 @@ pub fn decode_step<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, to
         ensure_turn();
         return model.forward(sess, &[token]);
     }
-    give_up();
+    // The turn is given up with the row already waiting (a prompt's last token comes here
+    // with the turn: `crate::generate::prompt_row`). Given up first, the turn went to the
+    // next request's prompt before the row was there, and the row, with those of the
+    // requests decoding, waited for that prompt: every first token of a burst came one
+    // prompt late (Qwen3.8-27B on a DGX Spark, 24 requests: the first after 0.89 s for 0.5).
+    let held = CURRENT.with(|c| {
+        let mut b = c.borrow_mut();
+        let c = b.as_mut().filter(|c| c.holding)?;
+        c.holding = false;
+        Some(c.run.take())
+    });
+    let was_held = held.is_some();
+    drop(held);
     let mut st = g.lock();
     st.pending.push(Pending {
         id,
@@ -1062,6 +1074,9 @@ pub fn decode_step<M: crate::generate::TextLm>(model: &M, sess: &mut M::Sess, to
         token,
         run: run_rows::<M>,
     });
+    if was_held {
+        g.end_turn(&mut st);
+    }
     g.cv.notify_all();
     loop {
         if let Some(i) = st.done.iter().position(|d| d.0 == id) {
@@ -1176,6 +1191,45 @@ mod tests {
             "a long prompt waits for the replies"
         );
         assert_eq!(grant(2, 40, Duration::from_millis(10)), Grant::Batch, "the burst's time is over");
+    }
+
+    /// A request that gives its prompt's last token as a row while it holds the turn
+    /// (`generate::prompt_row`) has the row waiting when the turn is free: the step runs
+    /// before the next request's prompt, not after it.
+    #[test]
+    fn a_row_given_with_the_turn_runs_before_the_next_prompt() {
+        let toy = Arc::new(Toy {
+            steps: AtomicUsize::new(0),
+            widest: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
+        });
+        let g = Group::new(BatchOptions {
+            prompt_burst: 0,
+            ..Default::default()
+        });
+        let a = enter(&g);
+        let other = {
+            let (toy, g) = (toy.clone(), g.clone());
+            std::thread::spawn(move || {
+                // A short prompt, waiting for the turn.
+                let _m = join(&g, 40);
+                ensure_turn();
+                toy.steps.load(Ordering::SeqCst)
+            })
+        };
+        let t0 = Instant::now();
+        while g.lock().queue.is_empty() && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!g.lock().queue.is_empty(), "the other request does not wait for the turn");
+        let mut s = 0usize;
+        let l = {
+            let _d = decoding();
+            decode_step(&*toy, &mut s, 5)
+        };
+        assert_eq!(l, vec![6.0]);
+        assert_eq!(other.join().unwrap(), 1, "the next request's prompt went before the row's step");
+        drop(a);
     }
 
     /// A request waiting for the turn as a long prompt goes as a short one once it is told
