@@ -159,6 +159,150 @@ the 27B GGUF (`OXINFER_METAL_MIN_T=1`) a pass cost ~257 submissions with CPU wor
 (~50 ms of submit-and-wait alone), so plain decode dropped from 10.7 to 5.5 tok/s.
 
 
+## When a GPU fails, or computes something else
+
+Two things can go wrong on a GPU that the CPU path does not know: a pass can fail part of the
+way, and a device can return other numbers than the CPU for the same model (a GPU generation or
+a system version the kernels were never run on, a driver fault, a file layout only one of the
+two paths reads right). Both used to be silent. Measured on a Mac Studio (M3 Ultra, 96 GB,
+macOS 27.2) with Qwen4-35B-A3B (unsloth's UD-Q4_K_M, 35.2 GB), December 17.
+
+### The device self-check
+
+When a language model is loaded for a GPU, a fixed sentence (`The capital of France is Paris,
+and the capital of Italy is`: 13 tokens with Qwen's tokenizer) is run through it twice, on the
+device and on the CPU: the prompt as one pass, its last two tokens as decode steps. The three
+next-token distributions are compared (Kullback-Leibler divergence of the device's from the
+CPU's, in nats). Above 0.25 nats, or with a value that is not a number, the device is taken out
+of use for the whole process: every model computes on the CPU from then on, the reason is
+printed as a `WARNING` line and kept (`GET /health` answers `"degraded": true` with it under
+`"warnings"`, the Status view shows it, `oxi_warnings` returns it), and the model's device reads
+`cpu (metal failed its self-check)`. Slow and right rather than fast and wrong.
+
+What rounding alone gives, device against CPU, on the M3 Ultra (`oxinfer doctor`, below; the
+largest of 8 positions, a 13-token and a 611-token prompt):
+
+| Model | largest divergence, nats |
+|---|---|
+| Qwen4-35B-A3B UD-Q4_K_M (unsloth) | 0.0005 |
+| Qwen4-35B-A3B IQ2_S (ISTA-DASLab) | 0.0017 |
+| Qwen4-35B-A3B Q4_K_M (OpenUncensored's single file) | 0.0006; 0.0074 after a 96-token chat prompt |
+| Qwen4-35B-A3B LookAtMyQuant | 0.0000 |
+| Qwen3-8B Q4_K_M | 0.0008 |
+| MiniCPM5-15B-A2.5B Q4_K_M | 0.0033 |
+| Inkling-2-Mini AD-Q4_K | 0.0000 |
+| CellGemma E4B (safetensors) | 0.0000 |
+
+A device whose passes return other values (injected: `OXINFER_METAL_WRONG=1` reverses the hidden
+states and makes them four times too large) is 12.6 to 13.6 nats away on Qwen4-35B-A3B; the
+check catches it, and the 64 tokens that follow are the CPU's (30.0 tok/s in place of 101).
+Without the check the same run printed nine empty lines.
+
+Cost: 0.58 s on Qwen4-35B-A3B on the M3 Ultra, of which about 0.2 s is the first pass's kernel
+start-up that the first prompt would have paid anyway (that prompt's 96 tokens then take 0.15 s
+in place of 0.35 s). It runs by default on Metal. On other backends it runs when asked for:
+a session on a discrete card takes room there, which the server's admission counts, and the
+check has not been measured on one.
+
+| `OXINFER_GPU_CHECK` | |
+|---|---|
+| unset | on for Metal, off elsewhere |
+| `1` | on, any backend |
+| `warn` | on; a disagreement is recorded as a warning and the device stays in use |
+| `0` | off |
+
+`OXINFER_GPU_CHECK_TRACE=1` prints its time and the largest divergence found. Limits: the check
+is three positions of one short prompt. It does not run the prefill kernels of long prompts
+(256 tokens and more: `oxinfer doctor` does), it does not run when the model has no logits to
+read (Amazon Ergo, Unlimited-OCR, Core ML), and a fault that only shows under memory pressure or
+after minutes of use passes it.
+
+### `oxinfer doctor`
+
+`oxinfer doctor --model M` (also `--doctor`; the options of a run that choose the model and the
+device apply) loads the model and prints a report to send when a model's text is wrong on a
+GPU: the machine (`--devices`), the system version, the GPU backend's own account of the device
+(name, the class of kernels chosen, working set, largest buffer, whether matrix units and
+residency sets are in use, the thread limits of the decode kernels that reduce over SIMD groups
+of 32), the model, then the device against the CPU position by position: a short prompt with
+four decode steps, and a 611-token prompt (the prefill kernels) with two. It exits with an error
+when a position differs by more than the tolerance. Nothing of the user's is in the report but
+the model's path. 3.7 s after the load for Qwen4-35B-A3B on the M3 Ultra (0.7 s and 3.0 s).
+
+```
+GPU backend: metal
+  device: Apple M3 Ultra; kernel class m3 (M1-M3, A14-A17) (OXINFER_METAL_TUNE=m3|m5 overrides)
+  memory: working set 77.8 GiB, largest buffer 58.3 GiB, allocated now 0.00 GiB, page 16384 bytes
+  matrix units: on; residency sets: on
+  kernel dec_gdn_rule: up to 1024 threads a group, execution width 32
+short prompt: 13 tokens, the last 4 as decode steps, device then CPU in 0.67 s
+  prompt position    8: likeliest token    6511 (device)    6511 (CPU), 0.00003 nats apart, largest logit difference 0.057: ok
+  step   position    9: likeliest token     314 (device)     314 (CPU), 0.00000 nats apart, largest logit difference 0.060: ok
+verdict: the device agrees with the CPU within rounding on every pass
+```
+
+### Metal failures
+
+A pass on Metal is one or several command buffers. One that comes back in error (the system
+could not wire the memory the pass needs, a timeout, a device fault) used to be taken as "the
+pass did not happen": the pass ran again on the CPU. But the buffers before it had run, and a
+part of the failed one too. The Gated DeltaNet states, which the device updates in place, then
+held a part of the pass, and the KV caches the rows of the buffers that completed: the CPU's
+pass added to both a second time, and every later step on the device was refused because the
+caches were one row ahead, without a word. With failures injected on Qwen4-35B-A3B
+(`OXINFER_METAL_FAIL_AT`, below): one failed buffer gave other text than the clean run and 29 to
+30 tok/s for the rest of the conversation; every third buffer failing on a 6418-token prompt
+gave `ororororor`, every buffer failing `TheTheTheThe`.
+
+Now a failed pass leaves the session as it was before it:
+
+- the rows the completed buffers appended to the KV caches are cut back;
+- for Qwen4 the recurrent states go back to the session's latest checkpoint at or before the
+  position (the start without one) and the tokens since, which the session keeps for its n-gram
+  contexts, run again on the CPU; the next pass is on the device again;
+- other Qwen-family models with recurrent layers (Qwen3.5 / 3.8) do not keep their tokens: a
+  multi-token pass puts back the states it copied before starting, a one-token step those of a
+  checkpoint of that very position; without either, a warning says that this conversation's
+  replies may be wrong until it starts again;
+- a conversation with images since its last checkpoint cannot be replayed (the image embeddings
+  are not kept): the same warning.
+
+The failure is said once, with the system's error text, as a degraded-mode warning (`WARNING`
+on stderr, `GET /health`). With the first buffer of a run failing, the 64 tokens are now those
+of the clean run and decoding stays on the device (101.7 tok/s; the 96-token prompt took 0.96 s
+in place of 0.35 s, its CPU pass); the same with buffers 3, 9 and 20 failing.
+`tests/qwen4_metal_fail.rs` fails each of the first 40 command buffers of a conversation in
+turn, and four sets of several, with and without a checkpoint: every pass's logits stay within
+2.4e-5 of the clean run's (the device against the CPU: 2.4e-5); with the recovery taken out the
+19th buffer already gives logits 5% off.
+
+Why this matters on a smaller Mac: nothing in these runs fails on the 96 GB M3 Ultra, with or
+without the 64 GB choices (`OXINFER_EMULATE_MEM_GB=64`). A report of garbled Qwen4 text on an M2
+Max with 64 GB (v0.0.40) was not reproduced here on any of v0.0.40, v0.0.41 and this build
+([qwen4.md](qwen4.md#the-publishers-gguf)); injected failures are the one way this machine
+produced such text, and a machine with less memory and a slower GPU is where a command buffer
+is likelier to fail. The warning now carries the system's reason when it does.
+
+Not covered: a chain of greedy steps queued ahead (`gpu_chain`) that fails keeps the behaviour
+it had; families outside the Qwen graph (Gemma, DeepSeek, GLM...) have no state the device
+updates in place, so their cut-back caches are all there is to restore.
+
+### Switches for reproducing another machine
+
+For reproducing on one Mac what another would do. None changes a default.
+
+| Variable | |
+|---|---|
+| `OXINFER_EMULATE_MEM_GB=N` | the machine's memory as every decision that reads it sees it (which weights stream, which experts are wrapped per pass, the session cache's share): `64` on a 96 GB machine takes the choices of a 64 GB one. The memory itself is not limited |
+| `OXINFER_METAL_RESIDENCY=0` | no residency sets, as before macOS 15: buffers are bound per pass |
+| `OXINFER_METAL_MAX_BUFFER_GB=N` | a buffer above N GiB is refused, as a device refuses one above its `maxBufferLength` (58.3 GiB on the 96 GB M3 Ultra, about 0.6 of the memory). `OXINFER_METAL_WRAPS=1` prints the wrapped buffers of 256 MB and more: Qwen4-35B-A3B's largest is 0.39 GiB (weights are wrapped tensor by tensor) |
+| `OXINFER_METAL_MMA=0` | no matrix units (every GEMM in f32) |
+| `OXINFER_METAL_TUNE=m3` / `m5` | the kernels of that class of GPU |
+| `OXINFER_METAL_FAIL_AT=N[,M...]` | the Nth, Mth... command buffers of decode passes are reported as failed though they ran |
+| `OXINFER_METAL_WRONG=1` | every decode pass returns wrong hidden states |
+| `OXINFER_METAL_PIPES=1` | prints each kernel's thread limits as its pipeline is made |
+| `OXINFER_GPU_PLAN_DEBUG=1` | prints why a pass was not taken by the device, and a failed buffer's error |
+
 ## CUDA
 
 Measured on an RTX 5080 (16 GB, compute capability 12.0) against a 64-core AVX-512 CPU, with a

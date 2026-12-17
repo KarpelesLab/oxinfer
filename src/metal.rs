@@ -3496,6 +3496,20 @@ impl MetalBackend {
     fn wrap(&self, ptr: *const u8, len: usize) -> Option<Buf> {
         let start = (ptr as usize) & !(PAGE - 1);
         let end = (ptr as usize + len).div_ceil(PAGE) * PAGE;
+        // `OXINFER_METAL_MAX_BUFFER_GB=N` (reproducing a machine with less memory): a buffer
+        // above N GiB is refused, as the device refuses one above its `maxBufferLength`
+        // (about 0.6 of the machine's memory). `OXINFER_METAL_WRAPS=1` prints the large ones.
+        static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        if let Some(max) = *MAX.get_or_init(|| {
+            let gb = std::env::var("OXINFER_METAL_MAX_BUFFER_GB").ok()?.parse::<f64>().ok()?;
+            Some((gb * (1u64 << 30) as f64) as usize)
+        }) && end - start > max
+        {
+            return None;
+        }
+        if end - start >= 256 << 20 && std::env::var_os("OXINFER_METAL_WRAPS").is_some() {
+            eprintln!("[metal wrap: {:.2} GiB]", (end - start) as f64 / (1u64 << 30) as f64);
+        }
         let nocopy: MsgNewBufNoCopy = self.o.msg_send();
         let id = if cfg!(target_abi = "sim") {
             std::ptr::null_mut()

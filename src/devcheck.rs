@@ -10,7 +10,7 @@
 //! device's next-token distribution from the CPU's).
 //!
 //! Rounding alone (half-precision matrix units, another summation order, the quantized formats'
-//! own kernels) stayed below 0.004 nats on the seven models measured on an M3 Ultra
+//! own kernels) stayed below 0.01 nats on the eight models measured on an M3 Ultra
 //! (docs/platforms.md, "The device self-check"); a device that computes something else is off
 //! by nats. [`TOLERANCE_NATS`] sits between the two.
 //!
@@ -22,8 +22,9 @@
 use crate::generate::TextLm;
 
 /// Above this divergence (nats) the device is taken to compute something else than the CPU.
-/// Rounding measured: at most 0.0033 (MiniCPM5-15B Q4_K_M; Qwen4-35B-A3B Q4_K_M 0.0005, IQ2_S
-/// 0.0017) on an M3 Ultra; passes that return other values: 12 to 14 on Qwen4-35B-A3B.
+/// Rounding measured on an M3 Ultra: at most 0.0074 (Qwen4-35B-A3B Q4_K_M after a 96-token
+/// chat prompt; 0.0033 and less on this check's prompt over eight models); passes that return
+/// other values: 12 to 14 on Qwen4-35B-A3B.
 pub const TOLERANCE_NATS: f64 = 0.25;
 
 /// How the device's logits of one position compare with the CPU's.

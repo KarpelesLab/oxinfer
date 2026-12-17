@@ -193,6 +193,25 @@ a local file, and fetched for the repository's name.
 ./target/release/oxinfer --model OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M --mtp -p "..."
 ```
 
+**On Metal** (December 17; Mac Studio, M3 Ultra, 96 GB, macOS 27.2.1; the 36.0 GB file's
+sha256 checked against the repository's). The file was run for a report of garbled text on an
+M2 Max with 64 GB on v0.0.40; none of the runs below is garbled, so the report is not
+reproduced on this machine:
+
+| | Metal | CPU |
+|---|---|---|
+| v0.0.40, v0.0.41 and this build, 96-token chat prompt, 64 greedy tokens | the same sound text on all three (`## Why the Sky Is Blue ... Rayleigh scattering ...`), 85.6-93.1 tok/s | the same 64 tokens, 35.3-35.9 tok/s |
+| next-token logits after the prompt, against this build's CPU | KL 0.0074 nats, the same likeliest token, on all three versions (the three files are byte-identical) | the CPU's own, byte-identical across the three versions |
+| `--image` (a 23x19 JPEG through `mmproj-...-BF16.gguf`, 72 image tokens) | a correct one-sentence description, the same on all three versions | not run |
+| v0.0.40 as a server: a greeting twice, a 120-rule system prompt with 12 tools (twice, then a second turn), four turns, 4 requests at once | all sound, repeats identical | not run |
+| the repository's name in place of the file's path, v0.0.40 (hub asked, and `--offline`) | resolves to the model's file, not the `mtp-` one | |
+| as a 64 GB machine (`OXINFER_EMULATE_MEM_GB=64`, a 48 GB working set, no residency sets): server (greeting, tools, 4 at once), a 6418-token prompt with `--mtp`, an image, `oxinfer doctor` | all sound; 1515 tok/s prompt, 81.0 tok/s; the doctor's 8 positions within 0.0006 nats of the CPU | |
+
+What an M2 Max does differently could not be run here (its GPU generation and its system's
+shader compiler): the load's self-check and `oxinfer doctor`
+([platforms.md](platforms.md#when-a-gpu-fails-or-computes-something-else)) are there to tell on
+the machine itself.
+
 ## Agreement
 
 No transformers on these machines, so no reference run of the release's Python code. The GGUF was
