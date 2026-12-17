@@ -1067,12 +1067,16 @@ pub type RoomHook = Box<dyn Fn() -> Option<bool> + Send + Sync>;
 
 static ROOM_HOOKS: std::sync::Mutex<Vec<RoomHook>> = std::sync::Mutex::new(Vec::new());
 
+/// [`IdleHook::idle`]: the idle sessions of one owner, each as the clock of its last use
+/// and the owner's name for it.
+pub type IdleSessions = Box<dyn Fn() -> Option<Vec<(u64, usize)>> + Send + Sync>;
+
 /// [`add_idle_hook`]: the sessions of one owner that no request runs on.
 pub struct IdleHook {
     /// The sessions no request runs on now, each as the clock of its last use (lower is
     /// older; one clock for every owner) and the owner's name for it. None: the owner is
     /// gone (the hook is then forgotten).
-    pub idle: Box<dyn Fn() -> Option<Vec<(u64, usize)>> + Send + Sync>,
+    pub idle: IdleSessions,
     /// Frees what the session named holds in the device's own memory ([`Slot::release_kv`];
     /// the host keeps the conversation): true when it held any and no request took it
     /// meanwhile.
