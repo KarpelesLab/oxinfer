@@ -11,7 +11,8 @@
 //! two next-token distributions; the timings then mean nothing.)
 //! `OXINFER_ROWS_CPU=1`: on the CPU. `OXINFER_ROWS_PROFILE=1`: the profile of the steps.
 //! `OXINFER_ROWS_CTX=N`: sessions of N tokens instead of 137. `OXINFER_ROWS_KV=f16`: half KV
-//! caches (`kv_cache=f16`).
+//! caches (`kv_cache=f16`), which Qwen-family models keep on the CPU only: with
+//! `OXINFER_ROWS_CPU=1` (on a device the run stops with a line that says so).
 
 use oxinfer::platform::DevicePref;
 use oxinfer::safetensors::ModelFiles;
@@ -28,20 +29,36 @@ fn main() {
         .split(',')
         .map(|v| v.parse().unwrap())
         .collect();
+    // `OXINFER_ROWS_KV`: checked before the model is read (a 27B file takes a minute).
+    let on_cpu = std::env::var_os("OXINFER_ROWS_CPU").is_some();
+    let kv_half = match std::env::var("OXINFER_ROWS_KV").as_deref() {
+        Err(_) | Ok("f32") => false,
+        Ok("f16") if on_cpu => true,
+        Ok("f16") => {
+            eprintln!("OXINFER_ROWS_KV=f16: Qwen-family models keep half caches on the CPU only, add OXINFER_ROWS_CPU=1");
+            std::process::exit(2);
+        }
+        Ok(v) => {
+            eprintln!("OXINFER_ROWS_KV={v}: f16 or f32");
+            std::process::exit(2);
+        }
+    };
     if let Ok(v) = std::env::var("OXINFER_BATCH_FAST") {
         oxinfer::batch::set_fast(v != "0");
     }
     // `OXINFER_ROWS_CPU=1`: the CPU kernels (no device).
-    if std::env::var_os("OXINFER_ROWS_CPU").is_none() {
+    if !on_cpu {
         let plat = oxinfer::platform::detect();
         oxinfer::gpu::init(&plat, DevicePref::Auto).unwrap().expect("a GPU");
     }
     let files = ModelFiles::open(path, false).unwrap();
     let cfg = oxinfer::config::QwenConfig::load(path).unwrap();
     let mut model = oxinfer::qwen::QwenModel::load(cfg, &files, oxinfer::model::Quant::Bf16).unwrap();
-    model
-        .set_kv_half(std::env::var("OXINFER_ROWS_KV").is_ok_and(|v| v == "f16"))
-        .unwrap();
+    if let Err(e) = model.set_kv_half(kv_half) {
+        // (A model whose attention reads its caches other ways.)
+        eprintln!("OXINFER_ROWS_KV=f16: {e:#}");
+        std::process::exit(2);
+    }
     let check = std::env::var_os("ROWS_CHECK").is_some();
     let mut alone: Vec<Vec<f32>> = Vec::new();
     // `OXINFER_ROWS_CTX=N`: sessions of N tokens (137 by default).
@@ -104,7 +121,7 @@ fn main() {
             }
         }
         let as_rows = oxinfer::qwen::QwenModel::gpu_row_steps() - rows0;
-        if b > 1 && std::env::var_os("OXINFER_ROWS_CPU").is_none() && as_rows < steps as u64 + 2 {
+        if b > 1 && !on_cpu && as_rows < steps as u64 + 2 {
             println!(
                 "{b} rows: {as_rows} of {} steps ran as rows of one device step, the others one session after the other",
                 steps + 2
