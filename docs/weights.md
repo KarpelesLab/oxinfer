@@ -271,6 +271,31 @@ On HauhauCS's Qwen3.8-27B Q4_K_P the next-token distribution matches llama.cpp o
 (same top 10, log-probabilities within 0.03, mean 0.013). F32/BF16 GGUFs from llama.cpp's
 converter match transformers to 5e-5. `--save-quantized` does not take GGUF input.
 
+### Tensors the loader does not read
+
+A GGUF tensor is read under the name its family's loader gives it. One without such a name used
+to be dropped without a word, so a file with a layout this version does not know loaded and ran
+with a weight missing. Since December 17:
+
+- a load prints one line per file with how many tensors it does not read and the first four
+  names (`[model.gguf: 2 tensors not read by the qwen3 loader (aux.probe.weight,
+  aux.note.weight)]`); `oxinfer doctor --model M` lists every one, also when the load refused
+  the file;
+- a tensor without a name inside a layer the loader builds (`blk.<l>.` for a layer under the
+  model's count; not the `nextn.` MTP head's) is an error that names it: that is a weight the
+  model's own layers have and this version would ignore. `OXINFER_GGUF_UNKNOWN=warn` loads the
+  file anyway, with the line above;
+- files whose tensors keep their own names (FLUX, SD3, CLIP, T5, the DFlash and DSpark drafts)
+  are not looked at: their loaders ask for what they need by name.
+
+Twelve published models of seven architectures on a DGX Spark have no such tensor (Qwen3.8-27B
+UD-Q4_K_M and UD-Q3_K_XL, Llama-3.2-1B Q4_K_M and Q8_0, Orpheus 3B, MiniCPM5 Q4_K_M,
+GLM-5.3-Flash Q4_K, DeepSeek-V4.1 UD-IQ1_S, Inkling-2-Mini AD-Q4_K and UD-IQ3_XXS,
+Qwen4-35B-A3B UD-Q4_K_M and GSQ-RCO IQ2_S with its n-gram file: 20 files), so nothing changes
+for them. Test: `gguf::tests::unknown_tensors_are_said_and_refused_inside_a_layer`, a tiny qwen3
+file with a tensor outside the layers (a note), then one inside a layer (refused, loaded under
+`warn`).
+
 ### Mixed, low-bit and ternary GGUFs
 
 Files checked in November 2026 (raw prompt of 21 tokens, greedy, CPU; "llama.cpp" is mainline
