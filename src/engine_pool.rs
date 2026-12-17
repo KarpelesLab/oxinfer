@@ -1414,7 +1414,18 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
             }
+            // The steps wait until every request's first row does: the first step then has
+            // them all, whatever the machine's timing. (Left to run, a tiny model's reply of
+            // 8 tokens can be over before the next prompt is read: on an M3 Ultra, 1 ms
+            // inside the 23 ms the replies have after a prompt of 483 tokens, `decode_share`,
+            // and no step had two rows.)
+            let steps = p.group().hold_steps();
             drop(held);
+            while p.group().rows_waiting() < requests.len() && t0.elapsed().as_secs() < 60 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(p.group().rows_waiting(), requests.len(), "the requests' first rows");
+            drop(steps);
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         for (i, (g, a)) in got.iter().zip(&alone).enumerate() {
@@ -1430,7 +1441,7 @@ mod tests {
         }
         assert_eq!(p.group().share().bytes(), 0, "a state outlived the requests that wait for it");
         let st = p.group().stats();
-        assert!(st.rows > st.batches, "no step had several rows: {st:?}");
+        assert_eq!(st.widest, requests.len() as u64, "the first step has every request's row: {st:?}");
     }
 
     #[test]

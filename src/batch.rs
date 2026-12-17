@@ -279,6 +279,8 @@ struct St {
     /// Members waiting for something other requests hold ([`parked`]).
     parked: usize,
     pending: Vec<Pending>,
+    /// Batched steps wait ([`Group::hold_steps`]).
+    steps_held: usize,
     /// Logits of finished batched rows by member (None: the batch failed).
     done: Vec<(u64, Option<Vec<f32>>)>,
     /// What the last batched step that failed panicked with: every row of it ends with that
@@ -313,6 +315,19 @@ pub struct GroupStats {
     pub rows: u64,
     /// Turns given to other jobs.
     pub turns: u64,
+    /// The most rows a step ran.
+    pub widest: u64,
+}
+
+/// [`Group::hold_steps`] while it lives.
+#[doc(hidden)]
+pub struct StepsHeld<'g>(&'g Group);
+
+impl Drop for StepsHeld<'_> {
+    fn drop(&mut self) {
+        self.0.lock().steps_held -= 1;
+        self.0.cv.notify_all();
+    }
 }
 
 const BATCH: u64 = u64::MAX;
@@ -382,6 +397,23 @@ impl Group {
         self.lock().stats
     }
 
+    /// No batched step runs while the returned value lives; the other jobs (prompts) take
+    /// their turns as they come, and the rows wait ([`Group::rows_waiting`]). For tests that
+    /// must know which rows a step has: what a step gathers otherwise depends on how long
+    /// the model's passes take beside the scheduler's waits (a tiny model's step is over
+    /// before the next request's prompt is read on one machine and not on another).
+    #[doc(hidden)]
+    pub fn hold_steps(&self) -> StepsHeld<'_> {
+        self.lock().steps_held += 1;
+        StepsHeld(self)
+    }
+
+    /// The rows waiting for a batched step now.
+    #[doc(hidden)]
+    pub fn rows_waiting(&self) -> usize {
+        self.lock().pending.len()
+    }
+
     fn lock(&self) -> MutexGuard<'_, St> {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -411,9 +443,10 @@ impl Group {
             (_, Some(l)) => self.shared(st).is_none().then_some(l),
             (s, None) => s,
         };
+        let held = st.steps_held > 0;
         match next {
-            Some((id, rem)) if !ready || st.last_batch || self.burst(st, rem) => Grant::Solo(id),
-            _ if ready => Grant::Batch,
+            Some((id, rem)) if !ready || held || st.last_batch || self.burst(st, rem) => Grant::Solo(id),
+            _ if ready && !held => Grant::Batch,
             _ => Grant::Wait,
         }
     }
@@ -609,6 +642,7 @@ impl Group {
         st.last_long = false;
         st.stats.batches += 1;
         st.stats.rows += n as u64;
+        st.stats.widest = st.stats.widest.max(n as u64);
         drop(st);
         // Any failure (a panic in the model) fails the rows instead of leaving them waiting.
         struct Fail<'g>(&'g Group, Vec<u64>);
