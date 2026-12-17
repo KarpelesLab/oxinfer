@@ -9658,6 +9658,27 @@ The server and the command line now agree with each other and with the one-token
 (Qwen4: 24.6 to 25.3 ms a token for 24.8; Inkling-2 Mini: 29.3 to 29.6 for 30.2). The
 replies are the same tokens: the number of threads does not change a step's bits.
 
+**The MTP and DSpark decoders' rounds, timed (December 18).** Their rounds without a draft
+took the decode scope with the lookup's and had not been timed. Same machine, same 200
+greedy tokens, `device=cpu`, a build with the two decoders' scope taken out against the
+current one, twice each on the command line and three requests through `oxinfer serve`:
+
+| | before | after |
+|---|---|---|
+| Qwen4-35B-A3B UD-Q4_K_M `--mtp`, `oxinfer run`, tok/s | 28.2, 31.9 | 37.9, 38.0 |
+| the same, ms a main forward (192 or 193 for 199 tokens) | 33 | 26 |
+| the same through the server (`mtp=1`), ms a token | 31.5 to 34.5 | 25.0 to 25.5 |
+| DeepSeek V4.1 Flash AD-MXFP4 with its DSpark draft, `oxinfer run`, 59 tokens, tok/s | 4.9, 5.0 | 5.0, 5.1 |
+
+On the CPU the cost-aware MTP policy drafts in 12 to 14 of Qwen4's 193 rounds (6 or 7
+drafts of 12 to 14 accepted), so nearly every round is one without a draft and the whole
+reply gains what a lookup reply gained: a fifth less time a token, on the command line and
+through the server.
+The DSpark figure says nothing either way: the 433 GB model streams from storage on this 96
+GB machine (the reply stalled on reads for 65% of its time, 411 to 423 ms a forward), and
+its 27 rounds drafted 34 tokens of which 32 were accepted: few are without a draft, and the
+rounds that verify one keep every thread. No DSpark target that fits in memory is on that machine; its server was not timed.
+
 Where there was no gap, nothing changed. Metal on the same machine (Qwen4 UD-Q4_K_M, 300
 tokens): the server 9.6 ms a token before and after, the command line 101.8 to 103.3 tok/s
 (9.7 to 9.8 ms). A DGX Spark (20 cores, none slower by enough for the decode scope to leave

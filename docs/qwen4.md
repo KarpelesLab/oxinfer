@@ -1596,8 +1596,14 @@ after the load left out), tok/s of all together:
 
 5% at 8 requests, and 8 are no longer slower than 7. `rows_bench` on the CPU after the
 change: 4 / 7 / 8 / 12 / 15 rows 132 / 243 / 234 / 373 / 423 ms a step (best 121 / 204 /
-230 / 327 / 398), 30 / 29 / 34 / 32 / 35 tok/s in all. Not run: the M3 Ultra, more than 8
+230 / 327 / 398), 30 / 29 / 34 / 32 / 35 tok/s in all. Not run: more than 8
 requests through the server, the Qwen3.5 / 3.8 models with experts on real weights.
+
+On the M3 Ultra (December 18; `oxinfer serve --parallel 8`, `device=cpu`, 8 requests of 120
+tokens at once, three rounds, the build before the change against the one after): 52.3 and
+52.8 tok/s in all as 4 + 4, 53.3 and 53.5 as one pass of 8 (the first round after the load
+36.8 and 44.0). 1.5%: the 24 performance cores read the weights of two passes of 4 nearly
+as fast as those of one pass of 8.
 
 ### A batched step per op, and as a graph (December 16, later)
 

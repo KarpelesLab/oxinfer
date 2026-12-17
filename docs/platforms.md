@@ -177,9 +177,13 @@ CPU's, in nats). Above 0.25 nats, or with a value that is not a number, the devi
 of use for the whole process: every model computes on the CPU from then on, the reason is
 printed as a `WARNING` line and kept (`GET /health` answers `"degraded": true` with it under
 `"warnings"`, the Status view shows it, `oxi_warnings` returns it), and the model's device reads
-`cpu (metal failed its self-check)` in `/v1/models`, `/api/web/status` and what a cluster's
-peers are told (it read `metal` until December 18, whatever had happened since the load).
-Slow and right rather than fast and wrong.
+`cpu (metal failed its self-check)` in `GET /api/web/activity` (the Status view) and in what
+a cluster's peers are told; it read `metal` there until December 18, whatever had happened
+since the load. (`GET /v1/models` has no device field: `/health` is where an API client sees
+it.) Slow and right rather than fast and wrong. Through a test server on the M3 Ultra with
+Qwen3-8B Q4_K_M and the fault injected: `/health` `"degraded": true` with the warning (44.91
+nats after the prompt), the model's device `cpu (metal failed its self-check)`, and the
+reply `Red, Blue, Green.`; without the fault `metal` and `"degraded": false`.
 
 On Metal the check then runs the two other ways a reply's tokens are computed, where the
 model has them, as long as 0.5 s of the load has not gone into it:
@@ -261,14 +265,14 @@ the real ones (M3 Ultra, files from the machine's cache, `oxinfer doctor` sound 
 | Qwen4-35B-A3B UD-Q4_K_M (unsloth) | 0.00014 / 0.00052 / none / 0.00000 | 50.3-62.2 / 78.2-110.6 / none / 52.3-67.1 |
 | Qwen4-35B-A3B IQ2_S (ISTA-DASLab) | at most 0.00171 | 50 to 104 |
 | Qwen4-35B-A3B LookAtMyQuant 3.5 | 0.00000 at every position | 9.9-11.6 / 14.4-75.5 / none / 49.0-68.3 |
+| Qwen3.5-0.8B (safetensors, bf16) | 0.00000 at every position | 34.7-39.1 / 77.6-129.9 / 54.7-113.5 / 65.6-73.8 |
 
 These are the first comparisons of Inkling-2 and of a Gemma model on Metal that compare the
 device with the CPU (see below), and CellGemma's first with its `<bos>`. With the fault
 injected each of these loads says `device: cpu (the GPU failed its self-check)` and answers
 in language (Inkling-2 Mini 35 tok/s in place of 88, Qwen4 34 in place of 88, CellGemma 25
 in place of 58 to 69); with the check off the same runs print text that is not language.
-There is no Qwen3.5 or 3.8 file on that machine: the tiny model stands for the family on
-Metal.
+The Qwen3.5 file is the 0.8B checkpoint, fetched for this; no Qwen3.8 file was run on Metal.
 
 What the check costs at load, whole `oxinfer -p "Name three colors." --max-tokens 24 --temp 0`
 runs, twice each (the check's own time in brackets):
@@ -280,13 +284,14 @@ runs, twice each (the check's own time in brackets):
 | Qwen3-8B Q4_K_M | 0.71 | 0.92-0.93 (0.26) | 1.13 (0.46-0.47) | 1.46 (0.79) |
 | Qwen4-35B-A3B UD-Q4_K_M | 0.91-0.93 | 1.31-1.32 (0.58-0.59) | 1.41-1.42 (0.70) | 1.94-1.96 (1.21-1.23) |
 | Qwen4-35B-A3B LookAtMyQuant 3.5 | 2.43-2.63 | 3.32-3.35 (0.96) | 3.62-3.63 (1.24-1.25) | 5.18-5.21 (2.78-2.79) |
+| Qwen3.5-0.8B | 0.42-0.43 | 0.51 (0.12) | 0.59 (0.20-0.21) | 0.69 (0.29-0.30) |
 
-The chain and the rows add 0.10 to 0.34 s to a load. **A prompt pass of 64 tokens is not in
-the load's check**: it adds 0.33 to 1.55 s more (32 tokens 0.21 to 0.66 s, 128 tokens 0.57 to
+The chain and the rows add 0.08 to 0.34 s to a load. **A prompt pass of 64 tokens is not in
+the load's check**: on the models of 8B and more it adds 0.33 to 1.55 s more (32 tokens 0.21 to 0.66 s, 128 tokens 0.57 to
 1.39 s, measured per model), nearly all of it the CPU's half of the comparison (Qwen4: 0.07 s
 on the device, 0.46 s on the CPU), which is over the 0.3 s a load can give to it. The check
 for the prompt kernels of long prompts is `oxinfer doctor` (a 611-token prompt; sound
-devices 0.00000 to 0.00007 nats on that pass on these five models), and
+devices 0.00000 to 0.00007 nats on that pass on these models), and
 `OXINFER_GPU_CHECK_PREFILL=N` adds a pass of N tokens to a load for whoever wants it there.
 
 | `OXINFER_GPU_CHECK` | |
