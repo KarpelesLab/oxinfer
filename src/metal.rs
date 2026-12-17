@@ -3136,8 +3136,13 @@ impl MetalBackend {
         // A residency set (macOS 15 / iOS 18) attached to the queue keeps the MoE expert weights
         // resident: reached through addresses, they would otherwise have to be made resident
         // (`useResources`) on every submission, which costs more than the GEMMs for mapped files.
+        // (`OXINFER_METAL_RESIDENCY=0`: none, as before macOS 15 / iOS 18: every buffer reached
+        // through an address is then named in each submission.)
         let residency = (|| {
             mma.as_ref()?;
+            if std::env::var("OXINFER_METAL_RESIDENCY").as_deref() == Ok("0") {
+                return None;
+            }
             let responds: unsafe extern "C" fn(Id, Sel, Sel) -> u8 = o.msg_send();
             let new_sel = o.sel(c"newResidencySetWithDescriptor:error:");
             if unsafe { responds(device, o.sel(c"respondsToSelector:"), new_sel) } == 0 {
@@ -3271,6 +3276,17 @@ impl MetalBackend {
                 "metal: the pipeline of kernel {name} failed, its users fall back to slower paths: {why}"
             ));
             return None;
+        }
+        if std::env::var_os("OXINFER_METAL_PIPES").is_some() {
+            let u: MsgU = self.o.msg_send();
+            let (mt, w, tm) = unsafe {
+                (
+                    u(p, self.o.sel(c"maxTotalThreadsPerThreadgroup")),
+                    u(p, self.o.sel(c"threadExecutionWidth")),
+                    u(p, self.o.sel(c"staticThreadgroupMemoryLength")),
+                )
+            };
+            eprintln!("[metal pipe {name}: max threads {mt}, width {w}, threadgroup memory {tm}]");
         }
         m.insert(name.to_string(), p);
         Some(p)
@@ -5029,6 +5045,75 @@ impl Backend for MetalBackend {
     fn allocated_memory(&self) -> Option<u64> {
         let f: MsgU = self.o.msg_send();
         Some(unsafe { f(self.device, self.o.sel(c"currentAllocatedSize")) })
+    }
+
+    fn diagnostics(&self) -> Vec<String> {
+        let u: MsgU = self.o.msg_send();
+        let msg0: Msg0 = self.o.msg_send();
+        let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+        // SAFETY: plain property reads of a live device.
+        let (name, max_buf, ws, alloc) = unsafe {
+            (
+                self.o.nsstring_to_string(msg0(self.device, self.o.sel(c"name"))),
+                u(self.device, self.o.sel(c"maxBufferLength")),
+                u(self.device, self.o.sel(c"recommendedMaxWorkingSetSize")),
+                u(self.device, self.o.sel(c"currentAllocatedSize")),
+            )
+        };
+        let mut out = vec![
+            format!(
+                "device: {name}; kernel class {} (OXINFER_METAL_TUNE=m3|m5 overrides)",
+                if gpu_class() == GpuClass::M3 {
+                    "m3 (M1-M3, A14-A17)"
+                } else {
+                    "m5 (M4 and later)"
+                }
+            ),
+            format!(
+                "memory: working set {:.1} GiB, largest buffer {:.1} GiB, allocated now {:.2} GiB, page {} bytes",
+                gb(ws),
+                gb(max_buf),
+                gb(alloc),
+                crate::quant::PAGE
+            ),
+            format!(
+                "matrix units: {}; residency sets: {}",
+                match (&self.mma, &self.mma_error) {
+                    (Some(_), _) => "on".to_string(),
+                    (None, Some(e)) => format!("off ({e})"),
+                    (None, None) => "off (not this GPU, or OXINFER_METAL_MMA=0)".to_string(),
+                },
+                if self.residency.is_some() {
+                    "on"
+                } else {
+                    "off (per-pass bindings)"
+                }
+            ),
+        ];
+        // The decode kernels reduce over SIMD groups of 32 threads in threadgroups of up to
+        // 1024: what the device gives the ones that lean on it.
+        for k in ["dec_gdn_rule", "pf_gdn_rule", "dec_qk_rope_t"] {
+            let Some(p) = self.named_pipeline(k) else {
+                out.push(format!("kernel {k}: no pipeline"));
+                continue;
+            };
+            // SAFETY: property reads of a live pipeline state.
+            let (mt, w) = unsafe {
+                (
+                    u(p, self.o.sel(c"maxTotalThreadsPerThreadgroup")),
+                    u(p, self.o.sel(c"threadExecutionWidth")),
+                )
+            };
+            out.push(format!(
+                "kernel {k}: up to {mt} threads a group, execution width {w}{}",
+                if w == 32 {
+                    ""
+                } else {
+                    " (NOT 32: the kernels' SIMD-group reductions assume 32)"
+                }
+            ));
+        }
+        out
     }
 
     fn measure_bandwidth(&self) -> Option<f64> {

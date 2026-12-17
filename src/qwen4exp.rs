@@ -2457,14 +2457,14 @@ impl<'a> QwenModel<'a> {
             )
         };
         sess.gpu_states_kept = ok;
-        let es = sess.exp.as_mut().unwrap();
         if !ok {
             if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                 eprintln!("[gpu decode step failed at {pos}]");
             }
-            es.toks.truncate(pos);
+            self.exp_failed(ex, sess, pos);
             return None;
         }
+        let es = sess.exp.as_mut().unwrap();
         es.last_wide = cap[..w].to_vec();
         let ratio = es.ratio;
         // The device's pooled key of a block the token ended (for the check).
@@ -2563,9 +2563,7 @@ impl<'a> QwenModel<'a> {
             }
             for s in sess.iter_mut() {
                 let pos = s.pos;
-                if let Some(es) = s.exp.as_mut() {
-                    es.toks.truncate(pos);
-                }
+                self.exp_failed(ex, s, pos);
             }
             return None;
         }
@@ -2582,6 +2580,46 @@ impl<'a> QwenModel<'a> {
             s.pos += 1;
         }
         Some(logits.chunks(v).map(<[f32]>::to_vec).collect())
+    }
+
+    /// After a pass on the device at `pos` returned false: the n-gram contexts are cut back to
+    /// `pos`, and when the device had started on the pass
+    /// ([`crate::gpu::decode::Slot::take_failed`]: a command buffer in error) the session is
+    /// made what it was before it. The recurrent states, which the device updates in place, may
+    /// hold a part of the pass: the session goes back to its latest checkpoint at or before
+    /// `pos` (the start without one: [`crate::qwen::QwenSession::recover`]) and the tokens since,
+    /// which it keeps for its n-gram contexts, run again on the CPU. A session with image
+    /// positions since that checkpoint, or explicit positions, cannot be replayed (their
+    /// embeddings are not kept): its states stay as the device left them, which is said.
+    pub(crate) fn exp_failed(&self, ex: &Exp<'a>, sess: &mut QwenSession, pos: usize) {
+        let Some(es) = sess.exp.as_mut() else { return };
+        es.toks.truncate(pos);
+        if !sess.gpu.take_failed() || sess.pos != pos {
+            return;
+        }
+        let from = sess.recoverable();
+        if sess.positions.is_some() || sess.spans.iter().any(|s| s.start + s.gh * s.gw > from) {
+            sess.gpu_states_kept = false;
+            crate::gpu::warn(
+                "a pass the GPU failed part of the way left a conversation with images between two positions: \
+                 its replies may be wrong until the conversation starts again",
+            );
+            return;
+        }
+        let toks: Vec<u32> = sess.exp.as_ref().map_or(Vec::new(), |e| e.toks[from.min(e.toks.len())..].to_vec());
+        let from = sess.recover();
+        if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            eprintln!(
+                "[a pass failed on the GPU at position {pos}: the session is back at {from}, {} tokens run again on the CPU]",
+                toks.len()
+            );
+        }
+        crate::gpu::on_cpu(|| {
+            for chunk in toks.chunks(512) {
+                self.exp_forward(ex, sess, chunk, &[], false);
+            }
+        });
+        debug_assert_eq!(sess.pos, pos);
     }
 
     /// The RoPE rows of a GPU step of `t` tokens at `pos` (see [`Self::exp_gpu_graph`]): per token
@@ -3048,6 +3086,8 @@ impl<'a> QwenModel<'a> {
                 if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                     eprintln!("[gpu prefill step failed at {p}]");
                 }
+                // (The pass's later tokens, pushed above, come again with the host path.)
+                self.exp_failed(ex, sess, p);
                 break;
             }
             self.exp_gpu_repool(ex, sess, p, m);
@@ -3149,11 +3189,11 @@ impl<'a> QwenModel<'a> {
             )
         };
         sess.gpu_states_kept = ok;
-        let es = sess.exp.as_mut()?;
         if !ok {
-            es.toks.truncate(pos);
+            self.exp_failed(ex, sess, pos);
             return None;
         }
+        let es = sess.exp.as_mut()?;
         es.last_wide.clear();
         for j in 0..t {
             es.last_wide.extend_from_slice(&captured[j * nc..(j + 1) * nc]);

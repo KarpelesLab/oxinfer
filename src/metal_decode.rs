@@ -2027,6 +2027,47 @@ pub(crate) fn run_concurrent(
     run_concurrent_then(b, f, parts, encode, |_| {})
 }
 
+/// The command buffers to report as failed ([`inject_failures`]), and how many were counted.
+static FAIL_AT: std::sync::Mutex<Option<Vec<usize>>> = std::sync::Mutex::new(None);
+static FAIL_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Whether a step's hidden rows are read back wrong ([`inject_wrong`]): 0 unset, 1 on, 2 off.
+static WRONG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tests, and `OXINFER_METAL_FAIL_AT=N[,M...]`: the Nth, Mth... command buffers
+/// [`run_concurrent`] waits for from now on (counted from 1) are reported as failed though they
+/// ran, as a buffer the device gave up on part of the way (out of memory, a timeout) is: what
+/// a failed pass leaves behind is then what the caller recovers from. Empty: none.
+pub(crate) fn inject_failures(at: &[usize]) {
+    *FAIL_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(at.to_vec());
+    FAIL_N.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tests, and `OXINFER_METAL_WRONG=1`: every pass's hidden states come back reversed and four
+/// times too large, as a device that computes something else than the CPU gives them (what the load's
+/// self-check, [`crate::devcheck`], is there to catch).
+pub(crate) fn inject_wrong(on: bool) {
+    WRONG.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn wrong_injected() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match WRONG.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => *ENV.get_or_init(|| std::env::var("OXINFER_METAL_WRONG").is_ok_and(|v| v == "1")),
+    }
+}
+
+fn fail_injected() -> bool {
+    let mut at = FAIL_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let at = at.get_or_insert_with(|| {
+        std::env::var("OXINFER_METAL_FAIL_AT")
+            .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+            .unwrap_or_default()
+    });
+    !at.is_empty() && at.contains(&(FAIL_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1))
+}
+
 /// [`run_concurrent`], calling `after(None)` once every part is committed and `after(Some(j))`
 /// once part j has completed (host work overlapping the GPU's).
 pub(crate) fn run_concurrent_then(
@@ -2055,21 +2096,33 @@ pub(crate) fn run_concurrent_then(
         let mut ok = true;
         for (j, &cb) in cbs.iter().enumerate() {
             (f.void)(cb, f.s_wait);
-            let st = (f.status)(cb, f.s_status);
+            let st = match fail_injected() {
+                true => 5, // MTLCommandBufferStatusError
+                false => (f.status)(cb, f.s_status),
+            };
             if st == 4 {
                 let ta = Instant::now();
                 after(Some(j));
                 t_after += ta.elapsed();
             }
-            if st != 4 && std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+            if st != 4 {
                 let msg0: unsafe extern "C" fn(Id, Sel) -> Id = b.o.msg_send();
                 let err = msg0(cb, b.o.sel(c"error"));
                 let s = if err.is_null() {
-                    String::new()
+                    "no error given".to_string()
                 } else {
                     b.o.nsstring_to_string(msg0(err, b.o.sel(c"localizedDescription")))
                 };
-                eprintln!("[metal decode: command buffer status {st}: {s}]");
+                if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
+                    eprintln!("[metal decode: command buffer status {st}: {s}]");
+                }
+                // Never silent: the pass runs again on the CPU, many times slower, and a device
+                // that fails its command buffers (memory it could not wire, a timeout) keeps
+                // doing so. Recorded once per reason (`GET /health`, the Status view).
+                crate::gpu::warn(format!(
+                    "metal: the GPU failed a pass ({s}); such passes run again on the CPU, much slower, \
+                     after the session went back to states it knows (see docs/platforms.md, Metal failures)"
+                ));
             }
             ok &= st == 4;
         }
@@ -3676,6 +3729,8 @@ struct MetalSlot {
     kv: Vec<KvMirror>,
     /// The recurrent states wrapped in place: (address, length, buffer).
     states: Vec<(usize, usize, Option<Buf>)>,
+    /// A pass of the session failed once the device had started on it ([`slot_take_failed`]).
+    failed: bool,
     release: (MsgVoid, Sel),
 }
 
@@ -3686,6 +3741,24 @@ impl Drop for MetalSlot {
                 unsafe { (self.release.0)(b.id, self.release.1) };
             }
         }
+    }
+}
+
+/// Whether the last pass of the session's slot failed once the device had started on it (a
+/// command buffer in error: out of memory, a timeout, a device fault), and forgets it. The
+/// recurrent states, which the device updates in place, may then hold a part of the pass: the
+/// caller goes back to states it knows ([`crate::qwen::QwenSession::recover`]). The KV caches
+/// are as before the pass (the rows a completed part appended are cut back).
+pub(crate) fn slot_take_failed(s: &mut (dyn std::any::Any + Send + Sync)) -> bool {
+    s.downcast_mut::<MetalSlot>().is_some_and(|m| std::mem::take(&mut m.failed))
+}
+
+/// A step of rows failed once the device had started on it: every row's slot is told (their
+/// host caches get their rows only after a step that completed).
+fn rows_failed(slots: &[*mut MetalSlot]) {
+    for &m in slots {
+        // SAFETY: the rows' slots are distinct and live for the step (`step_rows_impl`).
+        unsafe { (*m).failed = true };
     }
 }
 
@@ -7047,6 +7120,7 @@ impl MetalPlan<'_> {
                     })
                     .collect(),
                 states: Vec::new(),
+                failed: false,
                 release,
             }));
         }
@@ -9805,6 +9879,7 @@ impl MetalPlan<'_> {
             for i in (0..end).filter(|&i| !matches!(self.ops[i], MOp::Barrier) && dec_only(&self.ops[i])) {
                 let (ok, g) = run_concurrent(self.be, &self.f, std::slice::from_ref(&(i..i + 1)), encode);
                 if !ok {
+                    rows_failed(&mss);
                     return false;
                 }
                 pf_note(format!("{b} rows {}", op_kind(&self.ops[i])), g);
@@ -9816,6 +9891,7 @@ impl MetalPlan<'_> {
         } else {
             let (ok, _) = run_concurrent(self.be, &self.f, &parts, encode);
             if !ok {
+                rows_failed(&mss);
                 return false;
             }
         }
@@ -10184,7 +10260,7 @@ impl DecodePlan for MetalPlan<'_> {
         ok
     }
 
-    fn step(&self, slot: &mut Slot, s: Step) -> bool {
+    fn step(&self, slot: &mut Slot, mut s: Step) -> bool {
         let t_start = Instant::now();
         let _g = self.lock.lock().unwrap();
         let t_locked = Instant::now();
@@ -10354,112 +10430,123 @@ impl DecodePlan for MetalPlan<'_> {
                 c.kept = c.len;
             }
         };
-        let (ok, gpu) = if self.gate.is_some() {
-            (self.run_streamed(end, t, &encode), 0.0)
-        } else if let Some(pf) = &self.pf {
-            // One command buffer up to each MoE layer, whose routing is read back first (unless
-            // it is routed on the device).
-            let mut from = 0;
-            let mut ok = true;
-            if pf_prof() {
-                for i in 0..end {
-                    let op = &self.ops[i];
-                    if matches!(op, MOp::Barrier) {
-                        continue;
+        let (ok, gpu) = 'run: {
+            if self.gate.is_some() {
+                (self.run_streamed(end, t, &encode), 0.0)
+            } else if let Some(pf) = &self.pf {
+                // One command buffer up to each MoE layer, whose routing is read back first (unless
+                // it is routed on the device).
+                let mut from = 0;
+                let mut ok = true;
+                if pf_prof() {
+                    for i in 0..end {
+                        let op = &self.ops[i];
+                        if matches!(op, MOp::Barrier) {
+                            continue;
+                        }
+                        if let MOp::PfExperts(x, _) = op
+                            && pf.route.is_none()
+                        {
+                            match self.pf_route(pf, &pf.experts[*x], t) {
+                                Some(r) => pf_run.set(r),
+                                None => break 'run (false, 0.0),
+                            }
+                        }
+                        let kind = op_kind(op);
+                        let (o, g) = run_concurrent(self.be, &self.f, std::slice::from_ref(&(i..i + 1)), |e, r| encode(e, r, &[]));
+                        if !o {
+                            break 'run (false, 0.0);
+                        }
+                        pf_note(kind, g);
                     }
-                    if let MOp::PfExperts(x, _) = op
-                        && pf.route.is_none()
+                    from = end;
+                    // Each chunk's GPU time by kind of op.
+                    eprintln!("[prefill chunk of {t} tokens on the GPU, op by op:]");
+                    pf_report();
+                    pf_reset();
+                }
+                // (Routed on the device: no stops.)
+                let stops: Vec<(usize, usize)> = (from..end)
+                    .filter_map(|i| match self.ops[i] {
+                        MOp::PfExperts(x, _) if pf.route.is_none() => Some((i, x)),
+                        _ => None,
+                    })
+                    .collect();
+                for (i, x) in stops {
                     {
-                        match self.pf_route(pf, &pf.experts[*x], t) {
+                        if i > from {
+                            let done = from;
+                            ok &= run_concurrent_then(
+                                self.be,
+                                &self.f,
+                                std::slice::from_ref(&(from..i)),
+                                |e, r| encode(e, r, &[]),
+                                |p| {
+                                    if p.is_none() {
+                                        sync_kv(done)
+                                    }
+                                },
+                            )
+                            .0;
+                        }
+                        match ok.then(|| self.pf_route(pf, &pf.experts[x], t)).flatten() {
                             Some(r) => pf_run.set(r),
-                            None => return false,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        from = i;
+                    }
+                }
+                if ok && from < end {
+                    // In PF_PARTS command buffers (cut at barriers), for the caches' copies.
+                    let np = std::env::var("OXINFER_PF_PARTS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(PF_PARTS);
+                    // Plus a cut after the last op using a KV cache, so that every cache is copied
+                    // while the GPU runs the rest (the last layer's feed-forward, the head).
+                    let mut cuts: Vec<usize> = (1..np).map(|d| from + (end - from) * d / np).collect();
+                    cuts.push(kv_last.iter().copied().max().unwrap_or(0));
+                    cuts.sort_unstable();
+                    let mut parts: Vec<std::ops::Range<usize>> = Vec::with_capacity(np + 1);
+                    for c in cuts {
+                        let start = parts.last().map_or(from, |r| r.end);
+                        let cut = at(c.max(start));
+                        if cut > start && cut < end {
+                            parts.push(start..cut);
                         }
                     }
-                    let kind = op_kind(op);
-                    let (o, g) = run_concurrent(self.be, &self.f, std::slice::from_ref(&(i..i + 1)), |e, r| encode(e, r, &[]));
-                    if !o {
-                        return false;
-                    }
-                    pf_note(kind, g);
+                    parts.push(parts.last().map_or(from, |r| r.end)..end);
+                    let first = from;
+                    ok &= run_concurrent_then(
+                        self.be,
+                        &self.f,
+                        &parts,
+                        |e, r| encode(e, r, &[]),
+                        |p| match p {
+                            None => sync_kv(first),
+                            Some(j) => sync_kv(parts[j].end),
+                        },
+                    )
+                    .0;
                 }
-                from = end;
-                // Each chunk's GPU time by kind of op.
-                eprintln!("[prefill chunk of {t} tokens on the GPU, op by op:]");
-                pf_report();
-                pf_reset();
+                (ok, 0.0)
+            } else {
+                run_concurrent(self.be, &self.f, &parts, |e, r| encode(e, r, &[]))
             }
-            // (Routed on the device: no stops.)
-            let stops: Vec<(usize, usize)> = (from..end)
-                .filter_map(|i| match self.ops[i] {
-                    MOp::PfExperts(x, _) if pf.route.is_none() => Some((i, x)),
-                    _ => None,
-                })
-                .collect();
-            for (i, x) in stops {
-                {
-                    if i > from {
-                        let done = from;
-                        ok &= run_concurrent_then(
-                            self.be,
-                            &self.f,
-                            std::slice::from_ref(&(from..i)),
-                            |e, r| encode(e, r, &[]),
-                            |p| {
-                                if p.is_none() {
-                                    sync_kv(done)
-                                }
-                            },
-                        )
-                        .0;
-                    }
-                    match ok.then(|| self.pf_route(pf, &pf.experts[x], t)).flatten() {
-                        Some(r) => pf_run.set(r),
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    from = i;
-                }
-            }
-            if ok && from < end {
-                // In PF_PARTS command buffers (cut at barriers), for the caches' copies.
-                let np = std::env::var("OXINFER_PF_PARTS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(PF_PARTS);
-                // Plus a cut after the last op using a KV cache, so that every cache is copied
-                // while the GPU runs the rest (the last layer's feed-forward, the head).
-                let mut cuts: Vec<usize> = (1..np).map(|d| from + (end - from) * d / np).collect();
-                cuts.push(kv_last.iter().copied().max().unwrap_or(0));
-                cuts.sort_unstable();
-                let mut parts: Vec<std::ops::Range<usize>> = Vec::with_capacity(np + 1);
-                for c in cuts {
-                    let start = parts.last().map_or(from, |r| r.end);
-                    let cut = at(c.max(start));
-                    if cut > start && cut < end {
-                        parts.push(start..cut);
-                    }
-                }
-                parts.push(parts.last().map_or(from, |r| r.end)..end);
-                let first = from;
-                ok &= run_concurrent_then(
-                    self.be,
-                    &self.f,
-                    &parts,
-                    |e, r| encode(e, r, &[]),
-                    |p| match p {
-                        None => sync_kv(first),
-                        Some(j) => sync_kv(parts[j].end),
-                    },
-                )
-                .0;
-            }
-            (ok, 0.0)
-        } else {
-            run_concurrent(self.be, &self.f, &parts, |e, r| encode(e, r, &[]))
         };
         if !ok {
+            // The device had started: the rows a completed part gave the host caches go (a pass
+            // run again would append them twice, every later row one position off), the device
+            // copies count as written from `pos` on, and the caller is told that the recurrent
+            // states, updated in place, may hold a part of the pass (`slot_take_failed`).
+            for (m, c) in ms.kv.iter_mut().zip(s.kv.iter_mut()) {
+                c.truncate(pos);
+                m.synced = m.synced.min(pos);
+            }
+            ms.failed = true;
             return false;
         }
         let t_ran = Instant::now();
@@ -10477,7 +10564,7 @@ impl DecodePlan for MetalPlan<'_> {
                     );
                 }
             }
-            if let (Some(l), Some((off, n))) = (s.logits, self.logits)
+            if let (Some(l), Some((off, n))) = (s.logits.as_deref_mut(), self.logits)
                 && want_logits
             {
                 let n = n.min(l.len() / t);
@@ -10497,6 +10584,15 @@ impl DecodePlan for MetalPlan<'_> {
             }
         }
         sync_kv(usize::MAX);
+        if wrong_injected() {
+            // (Reversed and four times too large: far from the right rows on any model.)
+            s.hidden[..t * h].reverse();
+            s.hidden[..t * h].iter_mut().for_each(|v| *v *= 4.0);
+            if let Some(l) = s.logits.as_deref_mut() {
+                l.reverse();
+                l.iter_mut().for_each(|v| *v *= 4.0);
+            }
+        }
         if trace() {
             eprintln!(
                 "[metal decode step: sync {:.0} us (lock {:.0}, kv {:.0}), run {:.0} us, read back {:.0} us]",

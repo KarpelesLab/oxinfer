@@ -338,6 +338,9 @@ impl QwenModel<'_> {
             if crate::batch::trace() {
                 eprintln!("batch: the device plan did not take {b} rows: one after the other");
             }
+            for s in sess.iter_mut() {
+                s.gpu_pass_failed();
+            }
             return None;
         }
         for s in sess.iter_mut() {

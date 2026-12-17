@@ -72,6 +72,7 @@ pub mod deepseek4;
 pub mod deepseek41_vision;
 pub mod demucs;
 pub mod depth_pro;
+pub mod devcheck;
 pub mod drafter;
 pub mod dspark;
 pub mod embed;

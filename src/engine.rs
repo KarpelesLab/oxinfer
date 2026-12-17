@@ -3820,6 +3820,8 @@ impl Engine {
             _arena: Arc::new(arena),
         })
         .map(|mut e| {
+            // (Before the fingerprint, which names the device that computes.)
+            e.self_check();
             e.fingerprint_source = fingerprint_source(&e.info, opts, &e._arena);
             e.fingerprint = fingerprint(&e.fingerprint_source, &e.loras, &e.adapter_tag);
             e
@@ -4641,6 +4643,67 @@ impl Engine {
             Lm::Inkling2Dspark { dec } => crate::intervene::last_logits(dec.model(), ids, chunk, iv.as_ref()),
             #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
             Lm::CoreMl(_) => bail!("reading logits is not supported for Core ML models"),
+        }
+    }
+
+    /// The device against the CPU on this model ([`crate::devcheck`]): `ids` run through a
+    /// fresh session on each, the last `steps` of them as one-token decode steps, and the
+    /// next-token logits compared position by position. Empty when the model computes on the
+    /// CPU already; an error for families whose logits cannot be read.
+    pub fn device_check(&self, ids: &[u32], steps: usize) -> Result<Vec<crate::devcheck::Diff>> {
+        if crate::gpu::active().is_none() {
+            return Ok(Vec::new());
+        }
+        self.tok.validate_ids(ids, self.info.vocab_size)?;
+        if ids.is_empty() {
+            bail!("empty prompt");
+        }
+        let _run = run_lock();
+        let chunk = self.prefill_chunk;
+        use crate::devcheck::compare;
+        Ok(match &self.lm {
+            Lm::Gemma { model, .. } => compare(*model, ids, chunk, steps),
+            Lm::Qwen { model, .. } => compare(*model, ids, chunk, steps),
+            Lm::QwenMtp { dec } => compare(dec.model(), ids, chunk, steps),
+            Lm::Mistral4 { model, .. } => compare(*model, ids, chunk, steps),
+            Lm::Mistral4Dspark { dec } => compare(dec.model(), ids, chunk, steps),
+            Lm::QwenDspark { dec } => compare(dec.model(), ids, chunk, steps),
+            Lm::GemmaDspark { dec } => compare(dec.model(), ids, chunk, steps),
+            Lm::DeepSeek4 { model, .. } => compare(*model, ids, chunk, steps),
+            Lm::Glm5 { model, .. } => compare(*model, ids, chunk, steps),
+            Lm::Longcat { model, .. } => compare(*model, ids, chunk, steps),
+            Lm::Kimi { model, .. } => compare(*model, ids, chunk, steps),
+            Lm::Nemotron { model, .. } => compare(*model, ids, chunk, steps),
+            Lm::Inkling2 { model, .. } => compare(*model, ids, chunk, steps),
+            Lm::Ripple { model, .. } => compare(*model, ids, chunk, steps),
+            Lm::Raon { model, .. } => compare(*model, ids, chunk, steps),
+            Lm::DeepSeek4Dspark { dec } => compare(dec.model(), ids, chunk, steps),
+            Lm::Inkling2Dspark { dec } => compare(dec.model(), ids, chunk, steps),
+            Lm::Ergo { .. } | Lm::UnlimitedOcr { .. } => bail!("the device check is not supported for this model family"),
+            #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+            Lm::CoreMl(_) => bail!("the device check is not supported for Core ML models"),
+        })
+    }
+
+    /// The token ids of `text`, fed as is (no chat template, no special tokens added).
+    pub fn plain_ids(&self, text: &str) -> Result<Vec<u32>> {
+        Ok(self.tok.encode(text, false).map_err(|e| anyhow!("encode: {e}"))?.get_ids().to_vec())
+    }
+
+    /// The load's device self-check ([`crate::devcheck`]): [`crate::devcheck::PROMPT`] with two
+    /// decode steps, on the device and on the CPU. When they disagree beyond rounding the
+    /// device goes out of use for the process ([`crate::gpu::distrust`]; under
+    /// `OXINFER_GPU_CHECK=warn` it is only said: [`crate::devcheck::at_load`]) and
+    /// `info.device` says so.
+    fn self_check(&mut self) {
+        let Some(b) = crate::gpu::active() else { return };
+        let what = self.info.path.display().to_string();
+        let kept = crate::devcheck::at_load(&what, || {
+            let ids = self.plain_ids(crate::devcheck::PROMPT).ok().filter(|i| i.len() >= 4)?;
+            self.device_check(&ids, 2).ok()
+        });
+        if !kept {
+            self.info.device = format!("cpu ({} failed its self-check)", b.name());
         }
     }
 

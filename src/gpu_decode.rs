@@ -996,6 +996,19 @@ impl Slot {
 }
 
 impl Slot {
+    /// Whether the session's last pass on the device failed once the device had started on it
+    /// (Metal: a command buffer in error), and forgets it. The recurrent states the device
+    /// updates in place may then hold a part of that pass; the KV caches are as before it.
+    /// False where a failed pass leaves nothing behind, and after a pass the plan refused
+    /// before it started.
+    pub fn take_failed(&mut self) -> bool {
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+        if let Some(s) = &mut self.0 {
+            return crate::metal::decode::slot_take_failed(&mut **s);
+        }
+        false
+    }
+
     /// Whether the device copy of the session's KV caches must be made, or made anew, larger,
     /// to hold `pos` positions (a discrete CUDA card, where the copy is memory of its own;
     /// false elsewhere and for a session that never ran on the device).

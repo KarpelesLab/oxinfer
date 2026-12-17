@@ -984,6 +984,86 @@ impl QwenSession {
         self.checkpoints.iter().map(|c| c.pos).filter(|&p| p <= len).max().unwrap_or(0)
     }
 
+    /// Copies a checkpoint's recurrent states into the session's own buffers; false (nothing
+    /// written) when it holds other states.
+    fn put_states(&mut self, cp: &Checkpoint) -> bool {
+        let mut states = self.recurrent_states();
+        if states.len() != cp.lens.len() || states.iter().zip(&cp.lens).any(|(a, &n)| a.len() != n) {
+            return false;
+        }
+        let mut from = &cp.states[..];
+        for d in states.iter_mut() {
+            let (s, rest) = from.split_at(d.len());
+            d.copy_from_slice(s);
+            from = rest;
+        }
+        true
+    }
+
+    /// The latest position at or before the current one whose recurrent states the session
+    /// still has: a checkpoint's, else the start (states of zeros).
+    pub(crate) fn recoverable(&self) -> usize {
+        let pos = self.pos;
+        self.checkpoints.iter().map(|c| c.pos).filter(|&p| p <= pos).max().unwrap_or(0)
+    }
+
+    /// After a pass on the device that failed once the device had started on it
+    /// ([`crate::gpu::decode::Slot::take_failed`]): the recurrent states, which the device
+    /// updates in place, may hold a part of that pass. Goes back to [`Self::recoverable`], the
+    /// states a checkpoint's or zeros, everything else cut back as [`Self::cut_to`] cuts it, and
+    /// returns that position: the caller runs the tokens since again.
+    pub(crate) fn recover(&mut self) -> usize {
+        let pos = self.pos;
+        let cp = self.checkpoints.iter().filter(|c| c.pos <= pos).max_by_key(|c| c.pos).cloned();
+        let len = match cp {
+            Some(cp) if self.put_states(&cp) => cp.pos,
+            _ => {
+                for s in self.recurrent_states() {
+                    s.fill(0.0);
+                }
+                0
+            }
+        };
+        for c in self.kv.iter_mut().flatten() {
+            c.truncate(len);
+        }
+        if let Some(e) = &mut self.exp {
+            e.rewind_keys(len);
+        }
+        self.spans.retain(|s| s.start < len);
+        self.pos = len;
+        self.rec_span = None;
+        self.gpu_rec = None;
+        self.gpu_states_kept = false;
+        self.checkpoints.retain(|c| c.pos <= len);
+        len
+    }
+
+    /// After a pass on the device that returned false, for a session whose tokens the model
+    /// does not keep (no Qwen4-Exp state: see `QwenModel::exp_recover` for those): when the
+    /// device had started on the pass ([`crate::gpu::decode::Slot::take_failed`]) and the
+    /// session has recurrent layers, their states go back to a checkpoint of this very
+    /// position if there is one; without one they may hold a part of the failed pass, which
+    /// is said (a degraded-mode warning: the replies of that conversation may be off until it
+    /// starts again). Attention-only sessions need nothing: their caches were cut back.
+    pub(crate) fn gpu_pass_failed(&mut self) {
+        if !self.gpu.take_failed() || (self.gdn.iter().all(Option::is_none) && self.exp.is_none()) {
+            return;
+        }
+        self.gpu_states_kept = false;
+        self.gpu_rec = None;
+        let pos = self.pos;
+        if let Some(cp) = self.checkpoints.iter().find(|c| c.pos == pos).cloned()
+            && self.put_states(&cp)
+        {
+            return;
+        }
+        crate::gpu::warn(
+            "a pass the GPU failed part of the way left a conversation's recurrent states (Gated DeltaNet) \
+             between two positions: its replies may be wrong until the conversation starts again",
+        );
+    }
+
     /// Goes back to position `len`, a checkpoint's (any position without recurrent layers): the
     /// recurrent states are copied back into the session's own buffers (those GPU decoding reads
     /// in place; the device is told they changed) and the KV caches cut back (their device
@@ -2590,6 +2670,7 @@ impl<'a> QwenModel<'a> {
         );
         sess.gpu_states_kept = ok;
         if !ok {
+            sess.gpu_pass_failed();
             return None;
         }
         sess.rec_span = None;
@@ -2726,6 +2807,7 @@ impl<'a> QwenModel<'a> {
                 if std::env::var_os("OXINFER_GPU_PLAN_DEBUG").is_some() {
                     eprintln!("[gpu prefill step failed at {}]", sess.pos);
                 }
+                sess.gpu_pass_failed();
                 break;
             }
             sess.pos += m;
@@ -2936,6 +3018,23 @@ impl<'a> QwenModel<'a> {
         if !ok {
             if std::env::var_os("OXINFER_METAL_TRACE").is_some() {
                 eprintln!("[multi-token GPU step failed: {t} tokens at {}]", sess.pos);
+            }
+            // The device had started: the states from before the pass, when it copied them.
+            let dst: Vec<&mut [f32]> = sess
+                .gdn
+                .iter_mut()
+                .flatten()
+                .flat_map(|g| [&mut g.s[..], &mut g.conv[..]])
+                .collect();
+            if t > 1 && !snap.is_empty() && snap.len() == dst.len() && snap.iter().zip(&dst).all(|(a, b)| a.len() == b.len()) {
+                if sess.gpu.take_failed() {
+                    for (d, s) in dst.into_iter().zip(&snap) {
+                        d.copy_from_slice(s);
+                    }
+                }
+            } else {
+                drop(dst);
+                sess.gpu_pass_failed();
             }
             return None;
         }

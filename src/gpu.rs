@@ -466,6 +466,12 @@ pub trait Backend: Send + Sync {
     fn allocated_memory(&self) -> Option<u64> {
         None
     }
+    /// What the device and the backend's use of it are, a line each, for a report someone
+    /// sends when the device gives wrong results (`oxinfer doctor`): the device's limits, which
+    /// kernels and which memory arrangements this process took. Empty by default.
+    fn diagnostics(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Whether checkpoints are better mapped from their files than read into memory: the device
     /// keeps a copy of every weight it uses in memory it shares with the host (a unified-memory
     /// CUDA device), so the host's own copy would hold the same physical memory a second time,
@@ -959,10 +965,55 @@ pub fn initialized() -> bool {
 }
 
 pub fn active() -> Option<&'static dyn Backend> {
-    if CPU_ONLY.with(|c| c.get()) {
+    if CPU_ONLY.with(|c| c.get()) || DISTRUSTED.load(Ordering::Relaxed) {
         return None;
     }
     ACTIVE.get().and_then(|b| b.as_deref())
+}
+
+/// The installed backend whether or not it is still trusted ([`distrust`]): what the machine
+/// has, for reports. [`active`] is what computes.
+pub fn installed() -> Option<&'static dyn Backend> {
+    ACTIVE.get().and_then(|b| b.as_deref())
+}
+
+/// Tests: the device reports its Nth, Mth... passes' command buffers from now on as failed
+/// though they ran (Metal; nothing elsewhere).
+#[doc(hidden)]
+pub fn inject_failures(_at: &[usize]) {
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    crate::metal::decode::inject_failures(_at);
+}
+
+/// Tests: the device's decode passes return wrong hidden states (Metal; nothing elsewhere).
+#[doc(hidden)]
+pub fn inject_wrong(_on: bool) {
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios"), target_arch = "aarch64"))]
+    crate::metal::decode::inject_wrong(_on);
+}
+
+/// Tests: puts a device taken out of use ([`distrust`]) back in use.
+#[doc(hidden)]
+pub fn trust_again() {
+    DISTRUSTED.store(false, Ordering::Relaxed);
+}
+
+/// Set by [`distrust`].
+static DISTRUSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Takes the device out of use for the rest of the process: [`active`] is None from now on, so
+/// every model computes on the CPU, and `why` is recorded as a degraded-mode warning
+/// ([`warn`]: stderr, `GET /health`, the Status view, `oxi_warnings`). For a device that was
+/// caught giving wrong results ([`crate::devcheck`]): slow and right rather than fast and
+/// wrong.
+pub fn distrust(why: impl Into<String>) {
+    DISTRUSTED.store(true, Ordering::Relaxed);
+    warn(why);
+}
+
+/// Whether the device was taken out of use ([`distrust`]).
+pub fn distrusted() -> bool {
+    DISTRUSTED.load(Ordering::Relaxed)
 }
 
 thread_local! {

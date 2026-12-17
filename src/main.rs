@@ -114,6 +114,8 @@ struct Args {
     kv_cache: Option<oxinfer::inkling::KvCache>,
     profile: bool,
     dump_logits: Option<PathBuf>,
+    /// `oxinfer doctor` / `--doctor`: the device against the CPU on the loaded model.
+    doctor: bool,
     show_tokens: bool,
     prefill_chunk: Option<usize>,
     prompt_cut_min: Option<usize>,
@@ -701,6 +703,9 @@ fn usage() -> ! {
          \x20 --image-tokenizer P  the ViT tokenizer folder or repo (default: NVIDIA's, fetched)\n\
          \x20 --nemo-image K=V     any option by name (vit_precision=f32, structure=free, ...)\n\
          \x20 --devices           list detected CPU features and GPUs, then exit\n\
+         \x20 --doctor            with --model (also `oxinfer doctor --model M`): the GPU against the\n\
+         \x20                     CPU on this model, position by position; a report to send when a\n\
+         \x20                     model's text is wrong on a GPU\n\
          \x20 --version, -V        print the version, then exit
          \x20 --check-update       compare this binary with the latest GitHub release, then exit\n\
          \x20 --update             download the latest release's binary for this platform and replace this\n\
@@ -897,6 +902,7 @@ fn parse_args() -> Result<Args> {
         kv_cache: None,
         profile: false,
         dump_logits: None,
+        doctor: false,
         show_tokens: false,
         prefill_chunk: None,
         prompt_cut_min: None,
@@ -1062,8 +1068,14 @@ fn parse_args() -> Result<Args> {
         ocr: Default::default(),
     };
     let mut it = std::env::args().skip(1);
+    let mut first = true;
     while let Some(k) = it.next() {
         let mut val = || it.next().with_context(|| format!("{k} needs a value"));
+        // `oxinfer doctor --model M`: the subcommand's spelling of `--doctor`.
+        if std::mem::take(&mut first) && k == "doctor" {
+            a.doctor = true;
+            continue;
+        }
         match k.as_str() {
             "--model" | "-m" => a.model = PathBuf::from(val()?),
             "--prompt" | "-p" => {
@@ -1244,6 +1256,7 @@ fn parse_args() -> Result<Args> {
                 a.mmap = true;
             }
             "--devices" => a.devices = true,
+            "--doctor" => a.doctor = true,
             "--models" => a.models = true,
             "--presets" => a.presets = true,
             "--check-update" => a.check_update = true,
@@ -2159,6 +2172,9 @@ fn cli() -> Result<()> {
     if session {
         return run_session(&args);
     }
+    if args.doctor {
+        return run_doctor(&args);
+    }
     if args.decide.is_some() || args.decide_json.is_some() {
         return run_decide(&args);
     }
@@ -2466,6 +2482,36 @@ fn run_session(args: &Args) -> Result<()> {
             n as f64 / 1e6,
             t.elapsed().as_secs_f64()
         );
+    }
+    Ok(())
+}
+
+/// `oxinfer doctor --model M` (`--doctor`): loads the model as a run would and prints
+/// [`oxinfer::devcheck::report`] to stdout: the machine, the GPU backend's account of the
+/// device, and the device's next-token logits against the CPU's on a short and a long prompt,
+/// position by position. For a report to send when a model's text is wrong on a GPU. Fails
+/// (exit code 1) when the device disagrees.
+fn run_doctor(args: &Args) -> Result<()> {
+    use oxinfer::engine::{Engine, EngineOptions};
+    let mut opts = EngineOptions::default();
+    opts.quant = args.quant;
+    opts.mmap = args.mmap;
+    opts.preload = args.preload;
+    opts.device = args.device;
+    opts.prefill_chunk = args.prefill_chunk;
+    opts.cache_dir = args.cache_dir.clone();
+    opts.stream_mode = match (args.stream, args.no_stream) {
+        (true, _) => oxinfer::engine::StreamMode::On,
+        (_, true) => oxinfer::engine::StreamMode::Off,
+        _ => oxinfer::engine::StreamMode::Auto,
+    };
+    // (Its own comparison, with the device left in use whatever it finds.)
+    oxinfer::devcheck::set_mode(oxinfer::devcheck::Mode::Off);
+    let e = Engine::load(&args.model.to_string_lossy(), &opts)?;
+    let (report, ok) = oxinfer::devcheck::report(&e)?;
+    print!("{report}");
+    if !ok {
+        bail!("the device does not compute this model as the CPU does");
     }
     Ok(())
 }
@@ -3052,6 +3098,16 @@ fn run_text<M: oxinfer::dspark::Target + oxinfer::intervene::Host>(
         chunk,
     )? {
         return Ok(());
+    }
+    // The device against the CPU on a few tokens, as an engine's load checks it: a device that
+    // computes something else goes out of use before the first token (`oxinfer::devcheck`).
+    if !iv_requested(&args.iv)
+        && !oxinfer::devcheck::at_load(&args.model.display().to_string(), || {
+            let ids = tok.encode(oxinfer::devcheck::PROMPT, false).ok()?.get_ids().to_vec();
+            (ids.len() >= 4).then(|| oxinfer::devcheck::compare(model, &ids, chunk, 2))
+        })
+    {
+        eprintln!("[device: cpu (the GPU failed its self-check)]");
     }
     let (mm_text, mut mm_feats) = mm;
     let mut sampler = Sampler::new(args.temperature, args.top_k, args.top_p, args.seed)
