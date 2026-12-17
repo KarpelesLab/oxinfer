@@ -2360,11 +2360,33 @@ pub(crate) const GPU_EXACT_ROWS: usize = 256;
 /// Runs `f`, a product of a pass of `t` tokens, with exact GPU operands when `bit` is in
 /// [`gpu_exact_mask`].
 pub(crate) fn gpu_exact<R>(bit: u32, t: usize, f: impl FnOnce() -> R) -> R {
-    if gpu_exact_mask(t) & bit != 0 {
-        crate::gpu::exact_here(f)
-    } else {
-        f()
+    let f = || {
+        if gpu_exact_mask(t) & bit != 0 {
+            crate::gpu::exact_here(f)
+        } else {
+            f()
+        }
+    };
+    if cpu_exact_mask() & bit != 0 && crate::kernels::in_lm_prefill() {
+        use crate::kernels::{PassKernels, PrefillGemm};
+        return PassKernels::current().with_prefill(PrefillGemm::Exact).run(f);
     }
+    f()
+}
+
+/// Attribution (`OXINFER_DS4_CPU_EXACT`, a mask of [`gpu_exact_mask`]'s bits; none by default):
+/// the products of a prompt pass that the CPU, where it runs them, takes on its exact kernels
+/// while the rest of the pass keeps its own (the two int8 planes). To find which of the
+/// products a pass leaves to the CPU beside an accelerator turns a router's tie
+/// (docs/deepseek-v4.md: 16 and 64, the attention's output projection and the experts).
+fn cpu_exact_mask() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("OXINFER_DS4_CPU_EXACT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 /// The DSpark draft of DeepSeek V4 (the `mtp.*` stages of deepseek-ai/DeepSeek-V4-Flash-DSpark)

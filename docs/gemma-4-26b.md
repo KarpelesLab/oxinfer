@@ -308,8 +308,9 @@ draft=none mtp=0`, best of 3, two rounds in turn (load 2 from the job):
 | 6,000 | 657 and 655 | 589 and 589 | 10% |
 | 8,000 | 514 and 514 | 454 and 471 | 8 to 12% |
 
-The precise kernels add about the same time to every token, 0.16 to 0.25 ms (0.17 s of a
-1,000-token prompt, 0.33 s of 2,000, 1.05 s of 6,000), and the share falls with the length
+From 250 tokens on the precise kernels add about the same time to every token, 0.16 to 0.25
+ms (0.17 s of a 1,000-token prompt, 0.32 s of 2,000, 1.04 s of 6,000; 0.5 ms a token at
+100), and the share falls with the length
 because the fast prompt itself slows down: 1.39 s for 2,000 tokens, 9.1 s for 6,000 and 15.6
 s for 8,000, where the matmuls at the rate of a 500-token prompt would take 4.1 s. The rest
 grows with the square of the length (the attention over the whole prompt); it was not
