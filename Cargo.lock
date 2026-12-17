@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "oxinfer"
-version = "0.0.40"
+version = "0.0.41"
 dependencies = [
  "anyhow",
  "compcol 0.7.9",

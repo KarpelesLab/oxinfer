@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.41](https://github.com/KarpelesLab/oxinfer/compare/v0.0.40...v0.0.41) - 2026-12-17
+
+### Added
+
+- *(web)* a wait for room on the card is shown as one
+- *(qwen4)* list OpenUncensored's Qwen4 and the other GGUF repos
+- *(server)* log the adapters a model loads with
+- *(gguf)* take a release's MTP sidecar for --mtp
+- *(lora)* directional-edit files as run-time adapters
+
+### Fixed
+
+- *(cuda)* a full card no longer sends a model to the host for good
+- *(cuda)* a copy that grows alone lets go of the old one first
+- *(cuda)* a drafted session's copies share the card's room too
+- *(gguf)* split merged Qwen4 weights in later parts of a split file
+
+### Other
+
+- *(server)* the fifth round of requests waiting for room
+
 ## [0.0.40](https://github.com/KarpelesLab/oxinfer/compare/v0.0.39...v0.0.40) - 2026-12-17
 
 ### Added
