@@ -444,6 +444,10 @@ pub struct EngineOptions {
     /// others (an MTP head's on a model without recurrent layers) keep what they kept before:
     /// nothing of another prompt, all of their own conversation going on. [`Engine::send`]
     /// follows it too: the engine's own conversation going on is a prompt as any other.
+    /// (With a drafter under [`EngineOptions::fast_verify`] a reply also follows the lengths
+    /// of its rounds in rounding, on a device whose batched kernels round by a pass's length,
+    /// and a decoder keeps its draft policy from one reply to the next: `mtp_fixed` or
+    /// `fast_verify=0` for the bits of a session that held nothing.)
     /// Key `prompt_reuse` (`exact` or `any`).
     pub prompt_reuse_exact: Option<bool>,
     /// Qwen4 models: a loop adapter (recurrent depth, see [`crate::qwen4_loop`]): its canonical

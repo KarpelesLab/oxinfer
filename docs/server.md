@@ -511,6 +511,18 @@ host), a question after a system prompt of 3663 tokens another conversation read
 134 ms (1.62 s). The first prompt of a conversation whose system prompt the session does
 not hold takes two prompt passes and a step for one pass: 211 to 237 ms to the first token
 against 135 to 147 for 82 to 85 tokens.
+With a drafter the rule covers what a session keeps of its prompts, not the lengths of its
+rounds: a decoder keeps its draft policy from one reply to the next (`mtp=1`: the length it
+drafts next and the times and acceptances it measured), and `fast_verify` (the default) runs
+a round on batched kernels that are not batch-invariant, so where they round by the pass's
+length a reply follows its rounds in rounding. Metal takes the fast matvec at every length on
+any GPU but those of M1 to M3 and A14 to A17, and the tiny Qwen4 of
+`tests/gpu_qwen4_reuse.rs` with its MTP layer gave other bits there for a request after
+another question (rounds of 3, 3 and 0 drafts alone, of 1 and 0 on the used session;
+`OXINFER_METAL_TUNE=m5` on an M3 Ultra, and CI's macOS runner, whose paravirtual GPU is of
+that class), with every state restored: the same request with `mtp_fixed=1` (every round the
+same length) or `fast_verify=0` (rounds on the kernels that give a row the same bits at any
+length) has the bits of a session that held nothing, which is what the test holds it to.
 `prompt_reuse=any` (per-model key)
 keeps the longest prefix as before. A raw completion (`/v1/completions`) has no message to cut
 it: its passes end every prefill chunk and before its last token, so a text sent again with
